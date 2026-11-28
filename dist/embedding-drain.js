@@ -32606,6 +32606,58 @@ ${parentKey(ref)}`, { ref, origin });
       ...hasMore ? { cursor: String(lastItemPk) } : {}
     };
   }
+  repairConversationTitles(options) {
+    const provider = requireNonEmpty2(options.provider, "Connector store conversation-title repair provider");
+    const batchSize = normalizeRepairBatchSize(options.batchSize);
+    const counts = {
+      itemsRepaired: 0,
+      ftsRowsRefreshed: 0,
+      chunkEmbeddingInputsInvalidated: 0
+    };
+    const update = this.db.query("UPDATE items SET title = ?, search_text = ? WHERE item_pk = ?");
+    for (const [rawConversationId, rawTitle] of options.titlesByConversationId) {
+      const conversationId = rawConversationId.trim();
+      const title = rawTitle.trim();
+      if (!conversationId || !title)
+        continue;
+      let lastItemPk = 0;
+      for (;; ) {
+        const rows = this.db.query(`
+          SELECT item_pk, title, search_text, mime_type, authored_at, updated_at
+          FROM items
+          WHERE provider = ?
+            AND provider_conversation_id = ?
+            AND parent_local_item_id IS NULL
+            AND tombstoned = 0
+            AND (title IS NULL OR title != ?)
+            AND item_pk > ?
+          ORDER BY item_pk
+          LIMIT ?
+        `).all(provider, conversationId, title, lastItemPk, batchSize);
+        if (rows.length === 0)
+          break;
+        this.db.transaction(() => {
+          for (const row of rows) {
+            lastItemPk = row.item_pk;
+            const nextSearchText = replaceConversationTitleInSearchText(row.search_text, row.title, conversationId, title);
+            update.run(title, nextSearchText, row.item_pk);
+            counts.itemsRepaired += 1;
+            counts.chunkEmbeddingInputsInvalidated += this.reseasonItemEmbeddingInputs(row.item_pk, {
+              title,
+              search_text: nextSearchText,
+              mime_type: row.mime_type,
+              authored_at: row.authored_at,
+              updated_at: row.updated_at
+            });
+            counts.ftsRowsRefreshed += this.refreshFtsForItem(row.item_pk);
+          }
+        })();
+        if (rows.length < batchSize)
+          break;
+      }
+    }
+    return counts;
+  }
   refreshOwnedSearchTextFacets(records, options = {}) {
     if (!Array.isArray(records) || records.length > 1e5) {
       throw new TypeError("Connector store facet refresh accepts at most 100,000 records.");
@@ -39119,6 +39171,23 @@ function normalizeSenderRepairCursor(value, recordCount) {
     throw new Error("Connector store sender repair cursor is invalid.");
   }
   return parsed;
+}
+function replaceConversationTitleInSearchText(searchText, previousTitle, conversationId, nextTitle) {
+  if (!searchText)
+    return nextTitle;
+  const lines = searchText.split(`
+`);
+  let replaced = false;
+  const updated = lines.map((line) => {
+    const trimmed = line.trim();
+    if (trimmed === conversationId || previousTitle && trimmed === previousTitle.trim()) {
+      replaced = true;
+      return nextTitle;
+    }
+    return line;
+  });
+  return replaced ? updated.join(`
+`) : searchText;
 }
 function normalizeRepairBatchSize(value) {
   if (value === undefined)

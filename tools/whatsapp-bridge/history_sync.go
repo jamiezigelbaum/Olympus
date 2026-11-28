@@ -53,11 +53,20 @@ func clientHistoryParser(client *whatsmeow.Client) historyMessageParser {
 // blob and returns how many were spooled. Out-of-scope chats are skipped
 // before any parsing, by the same rule and community lookup live messages use.
 func captureHistorySync(data *waHistorySync.HistorySync, allowed map[string]struct{}, isCommunity communityLookup, parse historyMessageParser, record func(*events.Message) (spoolRecord, bool), spool func(spoolRecord)) int {
+	return captureHistorySyncNamed(data, allowed, isCommunity, nil, parse, record, spool)
+}
+
+func captureHistorySyncNamed(data *waHistorySync.HistorySync, allowed map[string]struct{}, isCommunity communityLookup, onGroupName func(types.JID, string), parse historyMessageParser, record func(*events.Message) (spoolRecord, bool), spool func(spoolRecord)) int {
 	spooled := 0
 	for _, conversation := range data.GetConversations() {
 		chat, err := types.ParseJID(conversation.GetID())
 		if err != nil || chat.IsEmpty() || !captureAllowed(chat, allowed, isCommunity) {
 			continue
+		}
+		if onGroupName != nil && chat.Server == types.GroupServer {
+			if name := strings.TrimSpace(conversation.GetName()); name != "" {
+				onGroupName(chat, name)
+			}
 		}
 		for _, msg := range conversation.GetMessages() {
 			evt, ok := parse(chat, msg)
@@ -74,7 +83,13 @@ func captureHistorySync(data *waHistorySync.HistorySync, allowed map[string]stru
 }
 
 func spoolHistorySync(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, data *waHistorySync.HistorySync) {
-	n := captureHistorySync(data, allowed, communityLookupFor(ctx, client), clientHistoryParser(client),
+	var onGroupName func(types.JID, string)
+	if writer != nil {
+		if cache := groupNamesFor(ctx, client, writer.spoolDir); cache != nil {
+			onGroupName = cache.remember
+		}
+	}
+	n := captureHistorySyncNamed(data, allowed, communityLookupFor(ctx, client), onGroupName, clientHistoryParser(client),
 		func(evt *events.Message) (spoolRecord, bool) { return recordFromMessage(ctx, client, audioStore, evt) },
 		writer.enqueueWait)
 	log.Printf("olympus-whatsapp-bridge: history sync (%s, chunk %d): %d messages from allowed chats", data.GetSyncType(), data.GetChunkOrder(), n)

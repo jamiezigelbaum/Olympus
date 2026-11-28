@@ -226,8 +226,9 @@ replaced, spool write failure) — the daemon is deliberately crash-only.
 - Restarts may re-deliver recent offline messages, producing duplicate spool
   lines. Downstream ingest upserts on the WhatsApp message id, so duplicates
   collapse harmlessly.
-- Group chats spool with an empty `chat_name` (resolving group subjects would
-  need live metadata queries; the connector falls back to the chat JID).
+- Group chats resolve their subject once via `GetJoinedGroups` on connect (with
+  cached `GetGroupInfo` fallback, `GroupInfo` rename events, and `HistorySync`
+  conversation names) and persist the map to `spool/group-names.json` (`0600`).
 - Voice notes, pictures and videos are downloaded into the private local media
   folders (above); no media or message content leaves the host through this
   bridge.

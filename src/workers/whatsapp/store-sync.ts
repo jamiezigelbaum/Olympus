@@ -19,6 +19,7 @@ import { openConnectorStore } from '../../core/source-storage.ts';
 import type { SecretLocationsIndex } from '../classification/secret-locations.ts';
 import type { ConnectorStoreTierClassification } from '../connector-store/tier-placement.ts';
 import {
+  TIER_DOMAIN_ORDER,
   createExistingStoreTierLane,
   mergedTieredLaneRun,
   tieredLaneReceiptCounts,
@@ -46,6 +47,7 @@ import {
   createWhatsAppLiveSourceConnector,
   emptyWhatsAppSpoolPassFindings,
   isWhatsAppSpoolCursor,
+  readWhatsAppGroupNames,
   readWhatsAppLiveCaptureState,
   redactWhatsAppLiveSpoolSecrets,
   whatsAppSpoolLineCursor,
@@ -352,6 +354,7 @@ export function createWhatsAppConnectorStoreSyncHandler(options: {
   if (tierSet.legSpec('secure_local')?.store !== options.store) {
     throw new Error('The WhatsApp tier set\'s secure leg must be the lane\'s own store.');
   }
+  const appliedGroupNamesDigest = new Map<string, string>();
 
   return {
     async pull(request = {}): Promise<WhatsAppConnectorStoreSyncReceipt> {
@@ -433,6 +436,31 @@ export function createWhatsAppConnectorStoreSyncHandler(options: {
               `[olympus:whatsapp] media_fetch_failed reason=${error instanceof Error ? error.name : 'unknown'}`,
             );
           }
+        }
+        // Backfill group names published by the bridge (spool/group-names.json)
+        // onto already-indexed group messages across every mounted tier store.
+        try {
+          const groupNames = readWhatsAppGroupNames(spoolDir);
+          if (groupNames) {
+            for (const domain of TIER_DOMAIN_ORDER) {
+              const legStore = tierSet.store(domain);
+              if (!legStore || appliedGroupNamesDigest.get(legStore.corpusId) === groupNames.digest) continue;
+              const repaired = legStore.repairConversationTitles({
+                provider: 'whatsapp',
+                titlesByConversationId: groupNames.names,
+              });
+              appliedGroupNamesDigest.set(legStore.corpusId, groupNames.digest);
+              if (repaired.itemsRepaired > 0) {
+                console.info(
+                  `[olympus:whatsapp] group_names_backfilled corpus=${legStore.corpusId} items=${repaired.itemsRepaired} fts=${repaired.ftsRowsRefreshed}`,
+                );
+              }
+            }
+          }
+        } catch (error) {
+          console.error(
+            `[olympus:whatsapp] group_names_backfill_failed reason=${error instanceof Error ? error.name : 'unknown'}`,
+          );
         }
       } finally {
         mediaState.close();

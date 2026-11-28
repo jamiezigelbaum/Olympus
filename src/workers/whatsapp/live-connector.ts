@@ -331,9 +331,13 @@ export function createWhatsAppLiveSourceConnector(
     // come from the spool index (the message's newest line and its
     // reactions); a spool the index does not hold yet is scanned.
     const index = WhatsAppSpoolIndex.open(spoolDir);
+    const groupNames = readWhatsAppGroupNames(spoolDir)?.names;
     try {
       const located = index?.newestMessage(providerItemId, chatJid);
-      const indexed = located ? readMessageAt(spoolDir, located.file, located.offset) : undefined;
+      const indexed = withResolvedGroupChatName(
+        located ? readMessageAt(spoolDir, located.file, located.offset) : undefined,
+        groupNames,
+      );
       if (index && indexed && indexed.id === providerItemId && (chatJid === undefined || sameWhatsAppChat(indexed.chatJid, chatJid))) {
         return rawItemFromSpoolMessage(indexed, account, nowIso(), boundedReactionsForTarget(index.reactionsFor(providerItemId), indexed.chatJid));
       }
@@ -344,7 +348,7 @@ export function createWhatsAppLiveSourceConnector(
     const reactionIndex = createWhatsAppReactionIndexBuilder();
     for (const file of listSpoolFiles(spoolDir)) {
       for (const line of spoolFileLines(join(spoolDir, file))) {
-        const message = parseSpoolLine(line);
+        const message = withResolvedGroupChatName(parseSpoolLine(line), groupNames);
         if (message === undefined) continue;
         if (message.reactionTargetId === providerItemId) reactionIndex.add(message);
         if (isWhatsAppReactionLine(message)) continue;
@@ -680,6 +684,59 @@ export function readWhatsAppLiveSpoolStatus(spoolDir: string): WhatsAppLiveSpool
  * message time, read back from the end of the spool (a few megabytes at
  * most, never the whole spool), and the bridge's capture status receipt.
  */
+export const WHATSAPP_GROUP_NAMES_FILE = 'group-names.json';
+
+export interface WhatsAppGroupNamesReceipt {
+  digest: string;
+  names: ReadonlyMap<string, string>;
+}
+
+/**
+ * Reads the bridge's cached group-JID -> group-name map (`spool/group-names.json`).
+ * Returns undefined when the file is absent or has no usable entries.
+ */
+export function readWhatsAppGroupNames(spoolDir: string): WhatsAppGroupNamesReceipt | undefined {
+  const path = join(spoolDir, WHATSAPP_GROUP_NAMES_FILE);
+  if (!existsSync(path)) return undefined;
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    console.warn(`[olympus:whatsapp] group_names_read_failed reason=${error instanceof Error ? error.name : 'unknown'}`);
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    console.warn('[olympus:whatsapp] group_names_parse_failed');
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const groups = (parsed as Record<string, unknown>)['groups'];
+  if (!groups || typeof groups !== 'object' || Array.isArray(groups)) return undefined;
+  const names = new Map<string, string>();
+  for (const [jid, value] of Object.entries(groups as Record<string, unknown>)) {
+    const key = jid.trim();
+    const name = typeof value === 'string' ? value.trim() : '';
+    if (key && name) names.set(key, name);
+  }
+  if (names.size === 0) return undefined;
+  return {
+    digest: createHash('sha256').update(raw).digest('hex'),
+    names,
+  };
+}
+
+function withResolvedGroupChatName(
+  message: SpoolMessage | undefined,
+  groupNames: ReadonlyMap<string, string> | undefined,
+): SpoolMessage | undefined {
+  if (!message || message.chatName || !groupNames) return message;
+  const resolved = groupNames.get(message.chatJid);
+  return resolved ? { ...message, chatName: resolved } : message;
+}
+
 export function readWhatsAppLiveCaptureState(spoolDir: string): {
   newestMessageTimestamp?: string;
   status?: WhatsAppCaptureStatusReceipt;
@@ -973,6 +1030,7 @@ function readSpoolPage(
   const messages: SpoolMessage[] = [];
   const reactions: SpoolMessage[] = [];
   const targets = new Map<string, SpoolMessage | null>();
+  const groupNames = readWhatsAppGroupNames(spoolDir)?.names;
   // A reaction re-emits its target, so the page's item count is its messages
   // plus the targets not already among them. Budgeting against that total is
   // what keeps a page from overshooting the caller's limit. Both sets are
@@ -1022,7 +1080,8 @@ function readSpoolPage(
         }
         const line = record.text;
         if (line.trim() === '') continue;
-        const message = parseSpoolLine(line);
+        const rawMessage = parseSpoolLine(line);
+        const message = withResolvedGroupChatName(rawMessage, groupNames);
         // Malformed line: skipped, cursor still advances (documented gap,
         // counted in the listing's findings).
         if (message === undefined) {
@@ -1040,7 +1099,10 @@ function readSpoolPage(
             // the budget here ends after this reaction, with nothing left to resolve.
             if (index && !pageMessages.has(target) && !targets.has(targetId)) {
               const located = index.newestMessage(targetId);
-              const read = located ? readMessageAt(spoolDir, located.file, located.offset, pass.budget) : undefined;
+              const read = withResolvedGroupChatName(
+                located ? readMessageAt(spoolDir, located.file, located.offset, pass.budget) : undefined,
+                groupNames,
+              );
               targets.set(targetId, read && read.id === targetId ? read : null);
               if (pass.budget.bytesLeft <= 0) return { messages, reactions, position, exhausted: false, budgetReached: true, targets };
             }

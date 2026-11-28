@@ -12251,6 +12251,72 @@ export class LocalConnectorStore {
   }
 
   /**
+   * Backfills conversation titles (and refreshes FTS + embedding input hashes)
+   * for live parent items matching `provider` + `provider_conversation_id`.
+   * Child items keep their own filename/attachment titles untouched.
+   */
+  repairConversationTitles(options: {
+    provider: string;
+    titlesByConversationId: ReadonlyMap<string, string>;
+    batchSize?: number;
+  }): { itemsRepaired: number; ftsRowsRefreshed: number; chunkEmbeddingInputsInvalidated: number } {
+    const provider = requireNonEmpty(options.provider, 'Connector store conversation-title repair provider');
+    const batchSize = normalizeRepairBatchSize(options.batchSize);
+    const counts = {
+      itemsRepaired: 0,
+      ftsRowsRefreshed: 0,
+      chunkEmbeddingInputsInvalidated: 0,
+    };
+    const update = this.db.query('UPDATE items SET title = ?, search_text = ? WHERE item_pk = ?');
+    for (const [rawConversationId, rawTitle] of options.titlesByConversationId) {
+      const conversationId = rawConversationId.trim();
+      const title = rawTitle.trim();
+      if (!conversationId || !title) continue;
+      let lastItemPk = 0;
+      for (;;) {
+        const rows = this.db.query(`
+          SELECT item_pk, title, search_text, mime_type, authored_at, updated_at
+          FROM items
+          WHERE provider = ?
+            AND provider_conversation_id = ?
+            AND parent_local_item_id IS NULL
+            AND tombstoned = 0
+            AND (title IS NULL OR title != ?)
+            AND item_pk > ?
+          ORDER BY item_pk
+          LIMIT ?
+        `).all(provider, conversationId, title, lastItemPk, batchSize) as Array<{
+          item_pk: number;
+          title: string | null;
+          search_text: string | null;
+          mime_type: string | null;
+          authored_at: string | null;
+          updated_at: string | null;
+        }>;
+        if (rows.length === 0) break;
+        this.db.transaction(() => {
+          for (const row of rows) {
+            lastItemPk = row.item_pk;
+            const nextSearchText = replaceConversationTitleInSearchText(row.search_text, row.title, conversationId, title);
+            update.run(title, nextSearchText, row.item_pk);
+            counts.itemsRepaired += 1;
+            counts.chunkEmbeddingInputsInvalidated += this.reseasonItemEmbeddingInputs(row.item_pk, {
+              title,
+              search_text: nextSearchText,
+              mime_type: row.mime_type,
+              authored_at: row.authored_at,
+              updated_at: row.updated_at,
+            });
+            counts.ftsRowsRefreshed += this.refreshFtsForItem(row.item_pk);
+          }
+        })();
+        if (rows.length < batchSize) break;
+      }
+    }
+    return counts;
+  }
+
+  /**
    * Replaces one connector-owned namespace inside search_text without touching
    * content, trust, ownership, placement, or any other metadata. This is the
    * representation-refresh seam for facets whose source truth still lives in
@@ -23796,6 +23862,26 @@ function normalizeSenderRepairCursor(value: string | undefined, recordCount: num
     throw new Error('Connector store sender repair cursor is invalid.');
   }
   return parsed;
+}
+
+function replaceConversationTitleInSearchText(
+  searchText: string | null,
+  previousTitle: string | null,
+  conversationId: string,
+  nextTitle: string,
+): string | null {
+  if (!searchText) return nextTitle;
+  const lines = searchText.split('\n');
+  let replaced = false;
+  const updated = lines.map((line) => {
+    const trimmed = line.trim();
+    if (trimmed === conversationId || (previousTitle && trimmed === previousTitle.trim())) {
+      replaced = true;
+      return nextTitle;
+    }
+    return line;
+  });
+  return replaced ? updated.join('\n') : searchText;
 }
 
 function normalizeRepairBatchSize(value: number | undefined): number {

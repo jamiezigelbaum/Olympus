@@ -1061,8 +1061,15 @@ func handleEvent(ctx context.Context, client *whatsmeow.Client, audioStore *audi
 		if !captureAllowed(v.Info.Chat, allowed, communityLookupFor(ctx, client)) {
 			return
 		}
+		if writer != nil {
+			groupNamesFor(ctx, client, writer.spoolDir)
+		}
 		if rec, ok := recordFromMessage(ctx, client, audioStore, v); ok {
 			writer.enqueue(rec)
+		}
+	case *events.GroupInfo:
+		if v.Name != nil && strings.TrimSpace(v.Name.Name) != "" && writer != nil {
+			groupNamesFor(ctx, client, writer.spoolDir).remember(v.JID, v.Name.Name)
 		}
 	case *events.HistorySync:
 		// The SDK dispatches these from its own history goroutine, never the
@@ -1074,6 +1081,11 @@ func handleEvent(ctx context.Context, client *whatsmeow.Client, audioStore *audi
 	case *events.Connected:
 		writer.markConnected(true)
 		log.Printf("olympus-whatsapp-bridge: connected")
+		if writer != nil {
+			if cache := groupNamesFor(ctx, client, writer.spoolDir); cache != nil {
+				go cache.seedFromJoined()
+			}
+		}
 		// Native capture publishes its startup proof here and nowhere earlier:
 		// Connected means this process authenticated the reused session, so a
 		// receipt can never outrun provider authentication.
@@ -1565,11 +1577,20 @@ func extensionFromMime(mediaMime string) string {
 }
 
 // chatDisplayName resolves a human name for direct chats from the local
-// contact store (an offline read — never a network query). Group names are
-// not resolved: doing so would require live group-metadata queries, and the
-// connector falls back to the chat JID when chat_name is empty.
+// contact store (an offline read) and for group chats from the cached joined-
+// group / GroupInfo map (populated on connect and persisted to
+// spool/group-names.json). Falls back to empty string when unavailable.
 func chatDisplayName(ctx context.Context, client *whatsmeow.Client, chat types.JID) string {
-	if client == nil || client.Store == nil {
+	if client == nil {
+		return ""
+	}
+	if chat.Server == types.GroupServer {
+		if cache := groupNamesFor(ctx, client, ""); cache != nil {
+			return cache.nameFor(chat)
+		}
+		return ""
+	}
+	if client.Store == nil {
 		return ""
 	}
 	return chatDisplayNameFromStores(ctx, client.Store.Contacts, client.Store.LIDs, chat)

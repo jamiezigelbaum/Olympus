@@ -74036,6 +74036,23 @@ function normalizeSenderRepairCursor(value, recordCount) {
   }
   return parsed;
 }
+function replaceConversationTitleInSearchText(searchText, previousTitle, conversationId, nextTitle) {
+  if (!searchText)
+    return nextTitle;
+  const lines = searchText.split(`
+`);
+  let replaced = false;
+  const updated = lines.map((line) => {
+    const trimmed = line.trim();
+    if (trimmed === conversationId || previousTitle && trimmed === previousTitle.trim()) {
+      replaced = true;
+      return nextTitle;
+    }
+    return line;
+  });
+  return replaced ? updated.join(`
+`) : searchText;
+}
 function normalizeRepairBatchSize(value) {
   if (value === undefined)
     return 1000;
@@ -80241,6 +80258,58 @@ ${parentKey(ref)}`, { ref, origin });
         outputDigestSha256: outputDigest.digest("hex"),
         ...hasMore ? { cursor: String(lastItemPk) } : {}
       };
+    }
+    repairConversationTitles(options) {
+      const provider = requireNonEmpty(options.provider, "Connector store conversation-title repair provider");
+      const batchSize = normalizeRepairBatchSize(options.batchSize);
+      const counts = {
+        itemsRepaired: 0,
+        ftsRowsRefreshed: 0,
+        chunkEmbeddingInputsInvalidated: 0
+      };
+      const update = this.db.query("UPDATE items SET title = ?, search_text = ? WHERE item_pk = ?");
+      for (const [rawConversationId, rawTitle] of options.titlesByConversationId) {
+        const conversationId = rawConversationId.trim();
+        const title = rawTitle.trim();
+        if (!conversationId || !title)
+          continue;
+        let lastItemPk = 0;
+        for (;; ) {
+          const rows = this.db.query(`
+          SELECT item_pk, title, search_text, mime_type, authored_at, updated_at
+          FROM items
+          WHERE provider = ?
+            AND provider_conversation_id = ?
+            AND parent_local_item_id IS NULL
+            AND tombstoned = 0
+            AND (title IS NULL OR title != ?)
+            AND item_pk > ?
+          ORDER BY item_pk
+          LIMIT ?
+        `).all(provider, conversationId, title, lastItemPk, batchSize);
+          if (rows.length === 0)
+            break;
+          this.db.transaction(() => {
+            for (const row of rows) {
+              lastItemPk = row.item_pk;
+              const nextSearchText = replaceConversationTitleInSearchText(row.search_text, row.title, conversationId, title);
+              update.run(title, nextSearchText, row.item_pk);
+              counts.itemsRepaired += 1;
+              counts.chunkEmbeddingInputsInvalidated += this.reseasonItemEmbeddingInputs(row.item_pk, {
+                title,
+                search_text: nextSearchText,
+                mime_type: row.mime_type,
+                authored_at: row.authored_at,
+                updated_at: row.updated_at
+              });
+              counts.ftsRowsRefreshed += this.refreshFtsForItem(row.item_pk);
+            }
+          })();
+          if (rows.length < batchSize)
+            break;
+        }
+      }
+      return counts;
     }
     refreshOwnedSearchTextFacets(records, options = {}) {
       if (!Array.isArray(records) || records.length > 1e5) {
@@ -129694,9 +129763,10 @@ function createWhatsAppLiveSourceConnector(options) {
   const fetchItem = async (localItemId) => {
     const { chatJid, providerItemId } = localItemIdParts(localItemId, account);
     const index = WhatsAppSpoolIndex.open(spoolDir);
+    const groupNames = readWhatsAppGroupNames(spoolDir)?.names;
     try {
       const located = index?.newestMessage(providerItemId, chatJid);
-      const indexed = located ? readMessageAt(spoolDir, located.file, located.offset) : undefined;
+      const indexed = withResolvedGroupChatName(located ? readMessageAt(spoolDir, located.file, located.offset) : undefined, groupNames);
       if (index && indexed && indexed.id === providerItemId && (chatJid === undefined || sameWhatsAppChat(indexed.chatJid, chatJid))) {
         return rawItemFromSpoolMessage(indexed, account, nowIso3(), boundedReactionsForTarget(index.reactionsFor(providerItemId), indexed.chatJid));
       }
@@ -129707,7 +129777,7 @@ function createWhatsAppLiveSourceConnector(options) {
     const reactionIndex = createWhatsAppReactionIndexBuilder();
     for (const file of listSpoolFiles(spoolDir)) {
       for (const line of spoolFileLines2(join90(spoolDir, file))) {
-        const message = parseSpoolLine(line);
+        const message = withResolvedGroupChatName(parseSpoolLine(line), groupNames);
         if (message === undefined)
           continue;
         if (message.reactionTargetId === providerItemId)
@@ -129913,6 +129983,49 @@ function readMessageAt(spoolDir, file, offset, budget) {
       budget.bytesLeft -= before - own.bytesLeft;
   }
 }
+function readWhatsAppGroupNames(spoolDir) {
+  const path = join90(spoolDir, WHATSAPP_GROUP_NAMES_FILE);
+  if (!existsSync68(path))
+    return;
+  let raw;
+  try {
+    raw = readFileSync57(path, "utf8");
+  } catch (error) {
+    console.warn(`[olympus:whatsapp] group_names_read_failed reason=${error instanceof Error ? error.name : "unknown"}`);
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    console.warn("[olympus:whatsapp] group_names_parse_failed");
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return;
+  const groups = parsed["groups"];
+  if (!groups || typeof groups !== "object" || Array.isArray(groups))
+    return;
+  const names = new Map;
+  for (const [jid, value] of Object.entries(groups)) {
+    const key = jid.trim();
+    const name = typeof value === "string" ? value.trim() : "";
+    if (key && name)
+      names.set(key, name);
+  }
+  if (names.size === 0)
+    return;
+  return {
+    digest: createHash72("sha256").update(raw).digest("hex"),
+    names
+  };
+}
+function withResolvedGroupChatName(message, groupNames) {
+  if (!message || message.chatName || !groupNames)
+    return message;
+  const resolved = groupNames.get(message.chatJid);
+  return resolved ? { ...message, chatName: resolved } : message;
+}
 function readWhatsAppLiveCaptureState(spoolDir) {
   const newestMessageTimestamp = newestSpoolRecord(spoolDir, listSpoolFiles(spoolDir), (line) => parseSpoolLine(line)?.timestamp);
   const status = readWhatsAppCaptureStatus(spoolDir);
@@ -130117,6 +130230,7 @@ function readSpoolPage(spoolDir, start, limit, pass) {
   const messages = [];
   const reactions = [];
   const targets = new Map;
+  const groupNames = readWhatsAppGroupNames(spoolDir)?.names;
   const reEmitTargets = new Set;
   const pageMessages = new Set;
   const projectedItems = () => messages.length + reEmitTargets.size;
@@ -130165,7 +130279,8 @@ function readSpoolPage(spoolDir, start, limit, pass) {
         const line = record.text;
         if (line.trim() === "")
           continue;
-        const message = parseSpoolLine(line);
+        const rawMessage = parseSpoolLine(line);
+        const message = withResolvedGroupChatName(rawMessage, groupNames);
         if (message === undefined) {
           pass.findings.malformedLines += 1;
           continue;
@@ -130181,7 +130296,7 @@ function readSpoolPage(spoolDir, start, limit, pass) {
               reEmitTargets.add(target);
             if (index && !pageMessages.has(target) && !targets.has(targetId)) {
               const located = index.newestMessage(targetId);
-              const read = located ? readMessageAt(spoolDir, located.file, located.offset, pass.budget) : undefined;
+              const read = withResolvedGroupChatName(located ? readMessageAt(spoolDir, located.file, located.offset, pass.budget) : undefined, groupNames);
               targets.set(targetId, read && read.id === targetId ? read : null);
               if (pass.budget.bytesLeft <= 0)
                 return { messages, reactions, position, exhausted: false, budgetReached: true, targets };
@@ -130813,7 +130928,7 @@ function optionalStringRecord(value) {
 function nowIso3() {
   return new Date().toISOString();
 }
-var WHATSAPP_LIVE_CONNECTOR_ID = "whatsapp-live", CONNECTOR_ID2, PROVIDER = "whatsapp", TEXT_MIME_TYPE = "text/plain", DEFAULT_ACCOUNT = "personal", DEFAULT_PAGE_LIMIT3 = 500, MAX_PAGE_LIMIT3 = 2000, WHATSAPP_SECRET_REDACTED_FLOOR_BASIS = "capture:secret_redacted", DEFAULT_PASS_BYTE_BUDGET, TARGET_READ_CHUNK_BYTES, WHATSAPP_MEDIA_WAITING_STATUS = "waiting_for_disk", CHILD_MEDIA_TYPES, WHATSAPP_FETCHED_MEDIA_TYPES, WHATSAPP_STATUS_CHAT_LABEL = "Status updates", CURSOR3, LEGACY_CURSOR, MEDIA_TEMP, OLDER_MEDIA_TEMP, MEDIA_TEMP_MAX_AGE_MS, MEDIA_TEMP_DEPTH = 2, currentBootNonce;
+var WHATSAPP_LIVE_CONNECTOR_ID = "whatsapp-live", CONNECTOR_ID2, PROVIDER = "whatsapp", TEXT_MIME_TYPE = "text/plain", DEFAULT_ACCOUNT = "personal", DEFAULT_PAGE_LIMIT3 = 500, MAX_PAGE_LIMIT3 = 2000, WHATSAPP_SECRET_REDACTED_FLOOR_BASIS = "capture:secret_redacted", DEFAULT_PASS_BYTE_BUDGET, TARGET_READ_CHUNK_BYTES, WHATSAPP_MEDIA_WAITING_STATUS = "waiting_for_disk", CHILD_MEDIA_TYPES, WHATSAPP_FETCHED_MEDIA_TYPES, WHATSAPP_STATUS_CHAT_LABEL = "Status updates", WHATSAPP_GROUP_NAMES_FILE = "group-names.json", CURSOR3, LEGACY_CURSOR, MEDIA_TEMP, OLDER_MEDIA_TEMP, MEDIA_TEMP_MAX_AGE_MS, MEDIA_TEMP_DEPTH = 2, currentBootNonce;
 var init_live_connector = __esm(() => {
   init_source_inputs();
   init_capture_spool_secrets();
@@ -131505,6 +131620,7 @@ function createWhatsAppConnectorStoreSyncHandler(options) {
   if (tierSet.legSpec("secure_local")?.store !== options.store) {
     throw new Error("The WhatsApp tier set's secure leg must be the lane's own store.");
   }
+  const appliedGroupNamesDigest = new Map;
   return {
     async pull(request = {}) {
       const cursor = sanitizeWhatsAppLiveCursor(tierSet.committedCursor(WHATSAPP_PRODUCT_CONNECTOR_ID)?.cursor ?? options.store.lastCompletedSyncRun(WHATSAPP_PRODUCT_CONNECTOR_ID)?.cursor ?? undefined);
@@ -131562,6 +131678,26 @@ function createWhatsAppConnectorStoreSyncHandler(options) {
           } catch (error) {
             console.error(`[olympus:whatsapp] media_fetch_failed reason=${error instanceof Error ? error.name : "unknown"}`);
           }
+        }
+        try {
+          const groupNames = readWhatsAppGroupNames(spoolDir);
+          if (groupNames) {
+            for (const domain of TIER_DOMAIN_ORDER) {
+              const legStore = tierSet.store(domain);
+              if (!legStore || appliedGroupNamesDigest.get(legStore.corpusId) === groupNames.digest)
+                continue;
+              const repaired = legStore.repairConversationTitles({
+                provider: "whatsapp",
+                titlesByConversationId: groupNames.names
+              });
+              appliedGroupNamesDigest.set(legStore.corpusId, groupNames.digest);
+              if (repaired.itemsRepaired > 0) {
+                console.info(`[olympus:whatsapp] group_names_backfilled corpus=${legStore.corpusId} items=${repaired.itemsRepaired} fts=${repaired.ftsRowsRefreshed}`);
+              }
+            }
+          }
+        } catch (error) {
+          console.error(`[olympus:whatsapp] group_names_backfill_failed reason=${error instanceof Error ? error.name : "unknown"}`);
         }
       } finally {
         mediaState.close();
