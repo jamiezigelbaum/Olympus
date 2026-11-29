@@ -734,7 +734,11 @@ export function createEmailSourceWorker(options: EmailSourceWorkerOptions = {}):
                 while (releaseTickets.size > 256) releaseTickets.delete(releaseTickets.keys().next().value!);
               }
               // A remote caller's output adds its own note (core/remote-result.ts, chatgpt/response-builder.ts).
-              const localNote = caller?.surface !== 'remote'
+              // On local callers, surface the global privacy-check backlog only when the answer
+              // returned no cited evidence, matching per-corpus classificationCoverageNotes so
+              // answered questions from settled sources are not stamped with unrelated backlog notes.
+              const hasCitedEvidence = Array.isArray(result.evidence) && result.evidence.length > 0;
+              const localNote = caller?.surface !== 'remote' && !hasCitedEvidence
                 ? privacyBacklogCoverageNote(readPendingPrivacyItems(options), 'local')
                 : undefined;
               const answered = localNote && typeof result.answer === 'string'

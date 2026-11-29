@@ -42,7 +42,7 @@ import { namesOnlyCoverageNote } from '../../core/names-only-coverage.ts';
 import { runWithLocalInferenceGuard } from '../answer-activity.ts';
 import type { Analyst, AnalystCitation, AnalystOptions, AnalystResult, EvidenceCandidate, EvidencePack } from '../../core/contracts.ts';
 import { analystEvidenceFormat, analystPromptBytes, currentAnalystAbortSignal, noEvidenceAnalystResult, runWithAnalystAbortSignal, withPromptBudget, type AnalystEvidenceFormat } from '../../core/analyst.ts';
-import { isKeywordPreparationGap, partialSearchCoverageNotes, promptFitCoverageGap, RERANK_FALLBACK_GAP, STARTUP_SEARCH_GAP } from '../../core/source-index/partial-search.ts';
+import { isKeywordPreparationGap, isNonFailureCoverageGap, partialSearchCoverageNotes, promptFitCoverageGap, RERANK_FALLBACK_GAP, STARTUP_SEARCH_GAP } from '../../core/source-index/partial-search.ts';
 import { OPENCLAW_DEFAULT_MODEL_LABEL, OPENCLAW_INFER_MAX_PROMPT_BYTES } from '../../core/analyst-openclaw-infer.ts';
 import {
   buildEvidencePackDetailed,
@@ -1530,14 +1530,17 @@ function keptSeatGaps(
   const parts = new Map<EvidenceCandidate['provenance'], { count: number; bytes: number }>();
   const unread = new Set<EvidenceCandidate['provenance']>();
   for (const [index, owner] of gapOwners) {
+    const gap = pack.coverage.extractionGaps[index]!;
+    if (isNonFailureCoverageGap(gap)) continue;
     if (!sent.has(owner)) { unread.add(owner); continue; }
     const part = parts.get(owner) ?? { count: 0, bytes: 0 };
-    part.bytes += utf8ByteLength(pack.coverage.extractionGaps[index]!) + (part.count > 0 ? 2 : 0);
+    part.bytes += utf8ByteLength(gap) + (part.count > 0 ? 2 : 0);
     part.count += 1;
     parts.set(owner, part);
   }
   const summarized = new Set<EvidenceCandidate['provenance']>();
   const gaps = pack.coverage.extractionGaps.flatMap((gap, index) => {
+    if (isNonFailureCoverageGap(gap)) return [];
     const owner = gapOwners.get(index);
     if (owner === undefined) return [gap];
     const seat = sent.get(owner);
@@ -1551,7 +1554,9 @@ function keptSeatGaps(
     const dropped = pack.candidates.length - kept.length;
     gaps.push(`${dropped} more matching item${dropped === 1 ? ' was' : 's were'} not sent; ${unread.size} of them could not be read in full.`);
   }
-  return unread.size === 0 && summarized.size === 0 ? pack.coverage.extractionGaps : gaps;
+  return unread.size === 0 && summarized.size === 0 && gaps.length === pack.coverage.extractionGaps.length
+    ? pack.coverage.extractionGaps
+    : gaps;
 }
 
 const promptFitNotes = new WeakMap<AnalystResult, string>();
@@ -1581,7 +1586,7 @@ function restoreExtractionGaps(result: AnalystResult, pack: EvidencePack, fitted
   const present = new Set(unanswered.map((line) => line.trim()));
   for (const gap of pack.coverage.extractionGaps) {
     const trimmed = gap.trim();
-    if (trimmed && !present.has(trimmed)) {
+    if (trimmed && !isNonFailureCoverageGap(trimmed) && !present.has(trimmed)) {
       present.add(trimmed);
       unanswered.push(trimmed);
     }
@@ -2891,15 +2896,6 @@ function sanitizeReleasedCoverageNotes(
     'affected this answer; ' +
     'raw filenames, paths, and source content were withheld.',
   ];
-}
-
-function isNonFailureCoverageGap(gap: string): boolean {
-  const trimmed = gap.trim();
-  return trimmed.endsWith('stored text was truncated to fit the evidence budget.')
-    || trimmed.endsWith('the item is a container entry and carries no text of its own.')
-    || trimmed.endsWith('its contents are never read.')
-    || trimmed.endsWith("the owner set this item's folder to Names only; its name is searchable and its contents are not read.")
-    || trimmed.endsWith("this item's contents are marked Private; only its name is in this tier.");
 }
 
 function isSourceExtractionGap(gap: string): boolean {

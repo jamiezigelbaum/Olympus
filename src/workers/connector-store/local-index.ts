@@ -19610,7 +19610,25 @@ function withPinnedNewestChatHits(input: {
     const newestInStore = index + 1;
     const at = result.findIndex((hit) => hit.sourceItem.localItemId === row.sourceItem.localItemId);
     if (at >= 0) {
-      result[at] = { ...result[at]!, newestInStore };
+      const existing = result[at]!;
+      const existingCitation = existing.provenance?.citation;
+      const mergedCitation = existing.provenance && (
+        (!existingCitation?.updatedAt && row.updatedAt)
+        || (!existingCitation?.authoredAt && row.authoredAt)
+      )
+        ? {
+            ...existingCitation,
+            ...(!existingCitation?.authoredAt && row.authoredAt ? { authoredAt: row.authoredAt } : {}),
+            ...(!existingCitation?.updatedAt && row.updatedAt ? { updatedAt: row.updatedAt } : {}),
+          }
+        : undefined;
+      result[at] = {
+        ...existing,
+        newestInStore,
+        ...(mergedCitation && existing.provenance
+          ? { provenance: { ...existing.provenance, citation: mergedCitation } }
+          : {}),
+      };
       continue;
     }
     // Evict the lowest unpinned hit: popping the tail would drop the pin

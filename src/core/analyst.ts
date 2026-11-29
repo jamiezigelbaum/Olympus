@@ -33,7 +33,7 @@ import {
 } from './source-index/chunk-selection.ts';
 import { assertEvidencePackModelEligible } from './source-model-policy.ts';
 import { isSecureSensitivity } from './source-index/types.ts';
-import { laneTimeoutGap, timedOutCorpora } from './source-index/partial-search.ts';
+import { isNonFailureCoverageGap, laneTimeoutGap, timedOutCorpora } from './source-index/partial-search.ts';
 import { OperationError } from './operation-error.ts';
 import { evidenceVersionIndex, evidenceVersionsDated, type VersionedEvidenceText } from './evidence-versions.ts';
 
@@ -1238,15 +1238,17 @@ export function analystCoverageBytes(pack: EvidencePack): number {
 
 function formatCoverage(pack: EvidencePack): string {
   const parts = [`Coverage — searched: ${pack.coverage.searchedCorpora.join(', ') || 'none'}`];
-  if (pack.coverage.skippedCorpora.length > 0) {
-    parts.push(`skipped: ${pack.coverage.skippedCorpora.map((s) => `${s.corpusId} (${s.reason})`).join(', ')}`);
+  const relevantSkips = pack.coverage.skippedCorpora.filter((s) => s.reason !== 'not_requested');
+  if (relevantSkips.length > 0) {
+    parts.push(`skipped: ${relevantSkips.map((s) => `${s.corpusId} (${s.reason})`).join(', ')}`);
   }
   const matches = (pack.coverage.matchCounts ?? []).filter((count) => count.matchedItems > 0 || count.atLeast);
   if (matches.length > 0) {
     parts.push(`matches: ${matches.map(formatMatchCount).join(', ')}`);
   }
-  if (pack.coverage.extractionGaps.length > 0) {
-    parts.push(`extraction gaps: ${pack.coverage.extractionGaps.join('; ')}`);
+  const relevantGaps = pack.coverage.extractionGaps.filter((gap) => !isNonFailureCoverageGap(gap));
+  if (relevantGaps.length > 0) {
+    parts.push(`extraction gaps: ${relevantGaps.join('; ')}`);
   }
   return parts.join('; ');
 }
@@ -1689,7 +1691,10 @@ function foldCoverageGaps(pack: EvidencePack, modelUnanswered: readonly string[]
     if (skip.reason === 'not_requested') continue;
     gaps.push(skip.reason === 'lane_timeout' ? laneTimeoutGap(skip.corpusId) : `Skipped ${skip.corpusId}: ${skip.reason}`);
   }
-  for (const gap of pack.coverage.extractionGaps) gaps.push(gap);
+  for (const gap of pack.coverage.extractionGaps) {
+    if (isNonFailureCoverageGap(gap)) continue;
+    gaps.push(gap);
+  }
   const seen = new Set<string>();
   const out: string[] = [];
   for (const gap of gaps) {

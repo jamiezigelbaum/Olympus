@@ -26969,6 +26969,10 @@ function keywordPreparationGap(corpusId) {
 function isKeywordPreparationGap(gap) {
   return gap.startsWith(KEYWORDS_PREFIX);
 }
+function isNonFailureCoverageGap(gap) {
+  const trimmed = gap.trim();
+  return trimmed.endsWith("stored text was truncated to fit the evidence budget.") || trimmed.endsWith("the item is a container entry and carries no text of its own.") || trimmed.endsWith("its contents are never read.") || trimmed.endsWith("the owner set this item's folder to Names only; its name is searchable and its contents are not read.") || trimmed.endsWith("this item's contents are marked Private; only its name is in this tier.");
+}
 function recentItemsTimeoutGap(corpusId) {
   return `${RECENT_PREFIX}${corpusId}; its newest items may be missing from this search. Ask again in a moment.`;
 }
@@ -27708,15 +27712,17 @@ function formatTable(table) {
 }
 function formatCoverage(pack) {
   const parts = [`Coverage — searched: ${pack.coverage.searchedCorpora.join(", ") || "none"}`];
-  if (pack.coverage.skippedCorpora.length > 0) {
-    parts.push(`skipped: ${pack.coverage.skippedCorpora.map((s) => `${s.corpusId} (${s.reason})`).join(", ")}`);
+  const relevantSkips = pack.coverage.skippedCorpora.filter((s) => s.reason !== "not_requested");
+  if (relevantSkips.length > 0) {
+    parts.push(`skipped: ${relevantSkips.map((s) => `${s.corpusId} (${s.reason})`).join(", ")}`);
   }
   const matches = (pack.coverage.matchCounts ?? []).filter((count) => count.matchedItems > 0 || count.atLeast);
   if (matches.length > 0) {
     parts.push(`matches: ${matches.map(formatMatchCount).join(", ")}`);
   }
-  if (pack.coverage.extractionGaps.length > 0) {
-    parts.push(`extraction gaps: ${pack.coverage.extractionGaps.join("; ")}`);
+  const relevantGaps = pack.coverage.extractionGaps.filter((gap) => !isNonFailureCoverageGap(gap));
+  if (relevantGaps.length > 0) {
+    parts.push(`extraction gaps: ${relevantGaps.join("; ")}`);
   }
   return parts.join("; ");
 }
@@ -27949,8 +27955,11 @@ function foldCoverageGaps(pack, modelUnanswered) {
       continue;
     gaps.push(skip.reason === "lane_timeout" ? laneTimeoutGap(skip.corpusId) : `Skipped ${skip.corpusId}: ${skip.reason}`);
   }
-  for (const gap of pack.coverage.extractionGaps)
+  for (const gap of pack.coverage.extractionGaps) {
+    if (isNonFailureCoverageGap(gap))
+      continue;
     gaps.push(gap);
+  }
   const seen = new Set;
   const out = [];
   for (const gap of gaps) {
@@ -71424,7 +71433,18 @@ function withPinnedNewestChatHits(input) {
     const newestInStore = index + 1;
     const at = result.findIndex((hit) => hit.sourceItem.localItemId === row.sourceItem.localItemId);
     if (at >= 0) {
-      result[at] = { ...result[at], newestInStore };
+      const existing = result[at];
+      const existingCitation = existing.provenance?.citation;
+      const mergedCitation = existing.provenance && (!existingCitation?.updatedAt && row.updatedAt || !existingCitation?.authoredAt && row.authoredAt) ? {
+        ...existingCitation,
+        ...!existingCitation?.authoredAt && row.authoredAt ? { authoredAt: row.authoredAt } : {},
+        ...!existingCitation?.updatedAt && row.updatedAt ? { updatedAt: row.updatedAt } : {}
+      } : undefined;
+      result[at] = {
+        ...existing,
+        newestInStore,
+        ...mergedCitation && existing.provenance ? { provenance: { ...existing.provenance, citation: mergedCitation } } : {}
+      };
       continue;
     }
     while (result.length >= limit) {
@@ -115138,17 +115158,22 @@ function keptSeatGaps(pack, kept, gapOwners) {
   const parts = new Map;
   const unread = new Set;
   for (const [index, owner] of gapOwners) {
+    const gap = pack.coverage.extractionGaps[index];
+    if (isNonFailureCoverageGap(gap))
+      continue;
     if (!sent.has(owner)) {
       unread.add(owner);
       continue;
     }
     const part = parts.get(owner) ?? { count: 0, bytes: 0 };
-    part.bytes += utf8ByteLength(pack.coverage.extractionGaps[index]) + (part.count > 0 ? 2 : 0);
+    part.bytes += utf8ByteLength(gap) + (part.count > 0 ? 2 : 0);
     part.count += 1;
     parts.set(owner, part);
   }
   const summarized = new Set;
   const gaps = pack.coverage.extractionGaps.flatMap((gap, index) => {
+    if (isNonFailureCoverageGap(gap))
+      return [];
     const owner = gapOwners.get(index);
     if (owner === undefined)
       return [gap];
@@ -115165,7 +115190,7 @@ function keptSeatGaps(pack, kept, gapOwners) {
     const dropped = pack.candidates.length - kept.length;
     gaps.push(`${dropped} more matching item${dropped === 1 ? " was" : "s were"} not sent; ${unread.size} of them could not be read in full.`);
   }
-  return unread.size === 0 && summarized.size === 0 ? pack.coverage.extractionGaps : gaps;
+  return unread.size === 0 && summarized.size === 0 && gaps.length === pack.coverage.extractionGaps.length ? pack.coverage.extractionGaps : gaps;
 }
 function withUnfittedCoverage(result, pack, fitted, lane = "local") {
   let restored = result;
@@ -115186,7 +115211,7 @@ function restoreExtractionGaps(result, pack, fitted) {
   const present = new Set(unanswered.map((line) => line.trim()));
   for (const gap of pack.coverage.extractionGaps) {
     const trimmed = gap.trim();
-    if (trimmed && !present.has(trimmed)) {
+    if (trimmed && !isNonFailureCoverageGap(trimmed) && !present.has(trimmed)) {
       present.add(trimmed);
       unanswered.push(trimmed);
     }
@@ -116033,10 +116058,6 @@ function sanitizeReleasedCoverageNotes(unanswered, detail, nonPublicPack, releas
   return [
     `${contentGaps.length} non-public ${categoryText} gap${contentGaps.length === 1 ? "" : "s"} ` + "affected this answer; " + "raw filenames, paths, and source content were withheld."
   ];
-}
-function isNonFailureCoverageGap(gap) {
-  const trimmed = gap.trim();
-  return trimmed.endsWith("stored text was truncated to fit the evidence budget.") || trimmed.endsWith("the item is a container entry and carries no text of its own.") || trimmed.endsWith("its contents are never read.") || trimmed.endsWith("the owner set this item's folder to Names only; its name is searchable and its contents are not read.") || trimmed.endsWith("this item's contents are marked Private; only its name is in this tier.");
 }
 function isSourceExtractionGap(gap) {
   return gap !== STARTUP_SEARCH_GAP && gap !== RERANK_FALLBACK_GAP && !isKeywordPreparationGap(gap) && !isNonFailureCoverageGap(gap) && gap.trim().length > 0;
@@ -230232,7 +230253,8 @@ function createEmailSourceWorker(options = {}) {
                 while (releaseTickets.size > 256)
                   releaseTickets.delete(releaseTickets.keys().next().value);
               }
-              const localNote = caller?.surface !== "remote" ? privacyBacklogCoverageNote(readPendingPrivacyItems(options), "local") : undefined;
+              const hasCitedEvidence = Array.isArray(result.evidence) && result.evidence.length > 0;
+              const localNote = caller?.surface !== "remote" && !hasCitedEvidence ? privacyBacklogCoverageNote(readPendingPrivacyItems(options), "local") : undefined;
               const answered = localNote && typeof result.answer === "string" ? { ...result, answer: withCoverageNote(result.answer, localNote) } : result;
               const response = json({ ...answered, ...releaseTicket ? { _release_ticket: releaseTicket } : {} });
               await emitSourceAnswerLatencyRecords({

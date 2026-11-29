@@ -20,10 +20,13 @@ import { scriptedSearchReleaseCheck } from './helpers/scripted-search-release.ts
 const LOCAL_NOTE = 'Olympus is still checking 7 new items for privacy. Until then they are found by exact words only, not by meaning. This can take a while on this computer.';
 const REMOTE_NOTE = 'Olympus is still checking 7 new items for privacy before they can be searched. This can take a while on this computer.';
 
-function answerFixture(answer = 'I have no matching evidence for this question.'): SourceIndexAnswerResult {
+function answerFixture(
+  answer = 'I have no matching evidence for this question.',
+  evidence: SourceIndexAnswerResult['evidence'] = [],
+): SourceIndexAnswerResult {
   return {
     answer,
-    evidence: [],
+    evidence,
     audit: {
       searched_corpora: ['internal.email'],
       skipped_corpora: [],
@@ -37,14 +40,14 @@ function answerFixture(answer = 'I have no matching evidence for this question.'
   } as unknown as SourceIndexAnswerResult;
 }
 
-function harness(pending: number | undefined, answer?: string) {
+function harness(pending: number | undefined, answer?: string, evidence?: SourceIndexAnswerResult['evidence']) {
   const store = new LocalConnectorStore({ dbPath: ':memory:', corpusId: 'internal.email', family: 'email', trustDomain: 'internal', tierLedger: null });
   const worker = createEmailSourceWorker({
     connectorStores: [store],
     sourceAnswer: {
       async answer() {
         recordReleaseManifest({ inputs: [], constraints: { secureDerivativeDefault: 'allow', includeSecureLocalContent: false } });
-        return answerFixture(answer);
+        return answerFixture(answer, evidence);
       },
     },
     sourceAnswerReleaseCheck: scriptedSearchReleaseCheck,
@@ -148,6 +151,23 @@ describe('privacy backlog note on the local paths', () => {
     try {
       const result = await handleMcpCallTool({ method: 'tools/call', params: { name: 'source_index_search', arguments: { corpus_id: 'internal.email', query: 'invoice' } } } as never, context, 'mcp');
       expect((result.content as Array<{ text: string }>)[0]!.text).not.toContain('still checking');
+    } finally { close(); }
+  });
+
+  test('cited local answers omit the global privacy backlog banner', async () => {
+    const citedEvidence = [{
+      corpus_id: 'internal.email',
+      trust_domain: 'internal',
+      family: 'email',
+      provider: 'gmail',
+      provider_item_id: 'msg-1',
+      local_item_id: 'acct:msg-1',
+    }] as SourceIndexAnswerResult['evidence'];
+    const { worker, close } = harness(7, 'The invoice was paid on Tuesday.', citedEvidence);
+    try {
+      const response = await postAnswer(worker, { surface: 'cli' });
+      expect(response.answer).toBe('The invoice was paid on Tuesday.');
+      expect(response.answer).not.toContain('still checking');
     } finally { close(); }
   });
 });

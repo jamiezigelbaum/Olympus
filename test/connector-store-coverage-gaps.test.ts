@@ -440,6 +440,102 @@ describe('connector-store coverage gaps are derived source-agnostically', () => 
     expect(offDomain.pack.candidates).toEqual([]);
     store.close();
   });
+
+  test('Analyst prompt and folded unanswered omit not_requested skips and non-failure budget truncation', async () => {
+    const store = newStore();
+    await store.syncFromConnector(fakeConnector([
+      { id: 'doc-1', name: 'lab-summary.pdf', mimeType: 'application/pdf', text: 'Cholesterol reading 195 mg/dL. '.repeat(30) },
+    ]), { fetchContent: true });
+
+    const registry = buildSourceIndexCorpusRegistry([
+      defineConnectorCorpus({ corpusId: CORPUS_ID, family: 'file', trustDomain: 'secure_local' }),
+      defineConnectorCorpus({ corpusId: 'internal.other.corpus', family: 'email', trustDomain: 'internal' }),
+    ]);
+    const detail = await buildEvidencePackDetailed({
+      question: 'cholesterol reading',
+      maxResults: 5,
+      maxCharsPerCandidate: 60,
+      searchContext: { allowedTrustDomains: ['internal', 'secure_local'] },
+      corpusIds: [CORPUS_ID],
+      registry,
+      adapters: { [CORPUS_ID]: createConnectorStoreCorpusAdapter({ store }) },
+      contentProviders: { [CORPUS_ID]: createConnectorStoreContentProvider({ store }) },
+    });
+    expect(detail.pack.coverage.extractionGaps[0]).toContain('stored text was truncated to fit the evidence budget.');
+
+    const seenPrompts: string[] = [];
+    const analyst = createAnalyst({
+      async complete(request) {
+        seenPrompts.push(request.prompt);
+        return {
+          modelId: 'test-model',
+          text: JSON.stringify({
+            answer: 'Cholesterol reading is 195 mg/dL.',
+            citations: [{ evidence: 1, claim: 'Cholesterol reading is 195 mg/dL.' }],
+            unanswered: [],
+            sufficient: true,
+          }),
+        };
+      },
+    });
+    const result = await analyst.analyze(detail.pack, { localOnly: true });
+    expect(seenPrompts).toHaveLength(1);
+    expect(seenPrompts[0]).not.toContain('not_requested');
+    expect(seenPrompts[0]).not.toContain('stored text was truncated to fit the evidence budget.');
+    expect(result.unanswered).toEqual([]);
+    store.close();
+  });
+
+  test('pinned updated-recency hits preserve fetched_at as updatedAt even when also matched by keyword search', async () => {
+    const store = new LocalConnectorStore({
+      dbPath: join(mkdtempSync(join(tmpdir(), 'connector-store-updated-recency-')), 'store.sqlite'),
+      corpusId: 'internal.fake.bookmarks',
+      family: 'x',
+      trustDomain: 'internal',
+    });
+    const items: RawItem[] = [
+      {
+        identity: {
+          family: 'x',
+          provider: 'x',
+          accountScope: ACCOUNT,
+          providerItemId: 'post-1',
+          localItemId: `${ACCOUNT}:post-1`,
+        },
+        mimeType: 'text/plain',
+        content: { kind: 'text', text: 'A saved bookmark link about robotics and perception.' },
+        metadata: { title: 'Saved bookmark robotics' },
+        fetchedAt: '2026-11-29T16:30:00.000Z',
+      },
+    ];
+    await store.syncFromConnector({
+      id: 'fake_x_connector',
+      family: 'x',
+      async authenticate() {},
+      listItems() {
+        return (async function* () { yield { items, done: true }; })();
+      },
+      async fetchItem(id) {
+        return items.find((item) => item.identity.localItemId === id)!;
+      },
+      classificationSignals() { return {}; },
+    }, { fetchContent: true });
+
+    const corpus = defineConnectorCorpus({ corpusId: store.corpusId, family: 'x', trustDomain: 'internal' });
+    const adapter = createConnectorStoreCorpusAdapter({ store });
+    const response = await adapter({
+      corpus,
+      query: 'saved bookmark robotics',
+      maxResults: 5,
+      context: { allowedTrustDomains: ['internal'] },
+      temporalIntent: true,
+      recencyCount: 5,
+    });
+    expect(response.hits).toHaveLength(1);
+    expect(response.hits[0]?.newestInStore).toBe(1);
+    expect(response.hits[0]?.provenance?.citation?.updatedAt).toBe('2026-11-29T16:30:00.000Z');
+    store.close();
+  });
 });
 
 function newStore(): LocalConnectorStore {

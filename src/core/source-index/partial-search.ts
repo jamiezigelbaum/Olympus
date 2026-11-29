@@ -45,6 +45,22 @@ export function isKeywordPreparationGap(gap: string): boolean {
   return gap.startsWith(KEYWORDS_PREFIX);
 }
 
+/**
+ * Pack coverage notes that reflect normal budget fitting, container entries,
+ * or deliberate scope/tier choices rather than an unreadable source failure.
+ * Keeping them out of the Analyst prompt and folded unanswered gaps prevents
+ * false "readability gap" caveats and unnecessary partial-read prompts on
+ * answered questions while leaving genuine extraction failures intact.
+ */
+export function isNonFailureCoverageGap(gap: string): boolean {
+  const trimmed = gap.trim();
+  return trimmed.endsWith('stored text was truncated to fit the evidence budget.')
+    || trimmed.endsWith('the item is a container entry and carries no text of its own.')
+    || trimmed.endsWith('its contents are never read.')
+    || trimmed.endsWith("the owner set this item's folder to Names only; its name is searchable and its contents are not read.")
+    || trimmed.endsWith("this item's contents are marked Private; only its name is in this tier.");
+}
+
 // A source's newest-items read can be incomplete while its keyword lane answers.
 export const RECENT_ITEMS_CUT_SHORT = 'recent_items_cut_short';
 
