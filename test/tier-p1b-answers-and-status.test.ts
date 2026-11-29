@@ -14,7 +14,13 @@ import {
 } from '../src/workers/connector-store/index.ts';
 import { moveTieredItem } from '../src/workers/connector-store/tier-move.ts';
 import { createTierVisibilityGate } from '../src/workers/connector-store/tier-visibility.ts';
-import { releaseAnalystAnswer } from '../src/workers/source-index/analyst-answer.ts';
+import type { Analyst } from '../src/core/contracts.ts';
+import {
+  createAnalystSourceIndexAnswerHandler,
+  expandSourceAnswerCorpusIds,
+  releaseAnalystAnswer,
+} from '../src/workers/source-index/analyst-answer.ts';
+import { CHAT_SCOPE_FILTER_CODEC } from '../src/workers/chat/chat-scope-filter.ts';
 import { createSourceIndexStatusHandler } from '../src/workers/source-index/status.ts';
 import {
   fixtureSecretParents,
@@ -134,6 +140,78 @@ describe('P1b answers', () => {
     });
     expect(detail.candidateCorpusIds).toEqual([CORPORA.secure_local]);
     expect(detail.pack.candidates[0]?.trustDomain).toBe('secure_local');
+  });
+
+  test('narrowing source_answer to one tier corpus expands to eligible sibling tiers without escalating trust domains', async () => {
+    const tiered = await fixture();
+    const base = lanes(tiered);
+    const tierSiblings = (corpusId: string) => [CORPORA.internal, CORPORA.secure_local].filter((sibling) => sibling !== corpusId);
+
+    // Pure helper checks: allowedTrustDomains always gates which siblings join.
+    expect(expandSourceAnswerCorpusIds([CORPORA.secure_local], base.registry, ['public_safe', 'internal', 'secure_local'], tierSiblings))
+      .toEqual([CORPORA.secure_local, CORPORA.internal]);
+    expect(expandSourceAnswerCorpusIds([CORPORA.secure_local], base.registry, ['public_safe', 'secure_local'], tierSiblings))
+      .toEqual([CORPORA.secure_local]);
+    expect(expandSourceAnswerCorpusIds([CORPORA.internal], base.registry, ['public_safe', 'internal'], tierSiblings))
+      .toEqual([CORPORA.internal]);
+
+    const analyst: Analyst = {
+      async analyze(pack) {
+        return {
+          answer: pack.candidates.length > 0 ? 'The winter orchard plan is to prune the apple trees [1].' : 'Nothing found.',
+          citations: pack.candidates.length > 0
+            ? [{ provenance: pack.candidates[0]!.provenance, claim: 'Prune the apple trees this winter.' }]
+            : [],
+          unanswered: [],
+        };
+      },
+    };
+    const handler = createAnalystSourceIndexAnswerHandler({
+      secureDerivativeDefault: 'allow',
+      analyst,
+      lanes: () => ({ ...base, tierSiblings }),
+    });
+
+    // Narrowing to the Private corpus still searches the Personal sibling (default include_internal=true)
+    // and answers from the Personal orchard plan.
+    const bothTiers = await handler.answer({
+      question: 'pruning apple trees',
+      corpus_id: CORPORA.secure_local,
+      include_secure_local_content: true,
+    });
+    expect(new Set(bothTiers.audit.searched_corpora)).toEqual(new Set([CORPORA.internal, CORPORA.secure_local]));
+    expect(bothTiers.answer).toContain('prune the apple trees');
+
+    // Explicit include_internal=false stays on the Private corpus only.
+    const privateOnly = await handler.answer({
+      question: 'pruning apple trees',
+      corpus_id: CORPORA.secure_local,
+      include_internal: false,
+    });
+    expect(privateOnly.audit.searched_corpora).toEqual([CORPORA.secure_local]);
+
+    // Explicit include_secure_local=false on Personal corpus never escalates to Private sibling.
+    const personalOnly = await handler.answer({
+      question: 'pruning apple trees',
+      corpus_id: CORPORA.internal,
+      include_secure_local: false,
+    });
+    expect(personalOnly.audit.searched_corpora).toEqual([CORPORA.internal]);
+  });
+
+  test('chat scope title matcher treats whatsapp as a stopword alongside telegram', () => {
+    const resolved = CHAT_SCOPE_FILTER_CODEC.resolveConversationId(
+      'Sala Amor WhatsApp group',
+      () => ({
+        truncated: false,
+        candidates: [{ conversationId: '120363000000000000@g.us', title: 'Sala Amor Perfeito 💖🌈' }],
+      }),
+    );
+    expect(resolved).toEqual({
+      kind: 'title',
+      conversationId: '120363000000000000@g.us',
+      resolved: true,
+    });
   });
 });
 

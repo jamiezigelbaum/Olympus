@@ -149,4 +149,5 @@ const CHAT_TITLE_STOPWORDS = new Set([
   'named',
   'conversation',
   'telegram',
+  'whatsapp',
 ]);

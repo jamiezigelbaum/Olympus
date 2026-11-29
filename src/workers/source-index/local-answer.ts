@@ -49,6 +49,7 @@ import {
   type PrivateEvidenceItem,
 } from '../chatgpt/private-answer-contract.ts';
 import {
+  expandSourceAnswerCorpusIds,
   selectedEvidenceItemsFromRequest,
   sourceAnswerCorpusIds,
   type AnalystAnswerLanes,
@@ -178,7 +179,12 @@ export async function answerOnThisComputer(
   if (!question) return { status: 'failed' };
   const request = localAnswerRequest(question, input.selectors);
   const lanes = options.lanes(request);
-  const corpusIds = sourceAnswerCorpusIds(request);
+  const corpusIds = expandSourceAnswerCorpusIds(
+    sourceAnswerCorpusIds(request),
+    lanes.registry,
+    LOCAL_TRUST_DOMAINS,
+    lanes.tierSiblings,
+  );
   const selectedItems = selectedEvidenceItemsFromRequest(request);
   const explicitQuery = request.query?.trim();
   const retrievalStartedAt = Date.now();

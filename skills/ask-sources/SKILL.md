@@ -50,9 +50,13 @@ Use Olympus source tools, not raw stores.
   Omit `corpus_id` so Olympus can search every eligible corpus in one pass.
 - Name `corpus_id` or `corpus_ids` only to intentionally force-narrow because
   the user named a source, a prior result selected a source, or a diagnostic
-  requires it. Do not infer Dropbox from legal, financial, medical, tax, or
-  similar private subject matter; those topics can live in email, files, or
-  protected messages.
+  requires it. Every source (WhatsApp, Telegram, Email, Dropbox, Drive) is
+  tiered per item across Personal (`internal.*`) and Private (`secure_local.*`),
+  so a single chat or folder spans both tiers; when narrowing to one source,
+  include both tiers or rely on Olympus's all-tier source expansion rather than
+  assuming a chat or folder lives in only one tier.
+  Do not infer Dropbox from legal, financial, medical, tax, or similar private
+  subject matter; those topics can live in email, files, or protected messages.
 - Treat `source_answer.answer` as answer-ready. When it directly answers the
   user's question, pass through the answer and its citations cleanly — do not
   add boilerplate "Coverage is incomplete" disclaimers or recite routine audit
@@ -235,7 +239,10 @@ guesses as bookmarks.
 Keep source queries narrow and evidence-oriented:
 
 - prefer concrete terms, names, URLs, or phrases from the user's question
-- include time bounds when the user gives them
+- include `authored_after` / `authored_before` time bounds only when the user
+  gives an explicit date range or timeframe (for example "today", "this week",
+  "in October"); do not invent a tight date cutoff for vague words like
+  "recent" or "latest"
 - target a corpus when the user names the source or when narrowing from a prior
   source result
 - avoid expanding a simple search into unrelated corpora unless the user asked

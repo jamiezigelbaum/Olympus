@@ -169,6 +169,14 @@ export interface AnalystAnswerLanes {
    */
   excludedCorpusIds?: ReadonlySet<string>;
   /**
+   * Per-tier stores (P1b): sibling corpora of the same source across tiers
+   * (for example `internal.*` <-> `secure_local.*`).
+   * Because privacy is judged per item, narrowing `source_answer` to one tier
+   * corpus of a source searches its other eligible tiers too instead of
+   * dropping every item judged into the sibling tier.
+   */
+  tierSiblings?: (corpusId: string) => readonly string[];
+  /**
    * Registered corpora with no store mounted on this computer: nothing here
    * could search them, and nothing here holds them (an answer on this
    * computer does not name them as left out).
@@ -413,6 +421,12 @@ export function createAnalystSourceIndexAnswerHandler(
       if (includeInternal) allowedTrustDomains.push('internal');
       if (includeSecureLocal) allowedTrustDomains.push('secure_local');
       const requestedCorpusIds = sourceAnswerCorpusIds(request);
+      const searchCorpusIds = expandSourceAnswerCorpusIds(
+        requestedCorpusIds,
+        lanes.registry,
+        allowedTrustDomains,
+        lanes.tierSiblings,
+      );
       const bulkGateStartedAt = Date.now();
       const bulkSecureLocalScope = secureLocalApprovalScopeForBulkRequest(
         request,
@@ -505,11 +519,11 @@ export function createAnalystSourceIndexAnswerHandler(
           ...(options.queryPlanner ? { queryPlanner: options.queryPlanner } : {}),
           ...(reranker ? { reranker } : {}),
           maxResults,
-          ...(requestedCorpusIds ? { corpusIds: requestedCorpusIds } : {}),
+          ...(searchCorpusIds ? { corpusIds: searchCorpusIds } : {}),
           searchContext: {
             allowedTrustDomains,
             allowCloudQueries: includeInternal,
-            ...(requestedCorpusIds ? { allowedCorpusIds: requestedCorpusIds } : {}),
+            ...(searchCorpusIds ? { allowedCorpusIds: searchCorpusIds } : {}),
           },
           limitStops: activeLanes.limitStops ?? [],
           registry: activeLanes.registry,
@@ -1102,6 +1116,36 @@ export function sourceAnswerCorpusIds(request: SourceIndexAnswerRequest): string
     ids.map((id) => id.trim()).filter(Boolean).map((id) => canonicalSourceCorpusId(id)),
   )];
   return unique.length > 0 ? unique : undefined;
+}
+
+/**
+ * Expand requested corpora across the source's other tier corpora whose trust
+ * domain is already allowed for this request. Because privacy is judged per
+ * item, a single chat, thread, or folder spans Personal (`internal.*`) and
+ * Private (`secure_local.*`): narrowing `source_answer` to one corpus id of a
+ * source should still search its eligible sibling tiers, matching
+ * `source_index_search`, without ever widening `allowedTrustDomains`.
+ */
+export function expandSourceAnswerCorpusIds(
+  requestedCorpusIds: readonly string[] | undefined,
+  registry: SourceIndexCorpusRegistry,
+  allowedTrustDomains: readonly SourceTrustDomain[],
+  tierSiblings?: (corpusId: string) => readonly string[],
+): string[] | undefined {
+  if (!requestedCorpusIds?.length) return undefined;
+  if (!tierSiblings) return [...requestedCorpusIds];
+  const allowed = new Set(allowedTrustDomains);
+  const expanded = new Set(requestedCorpusIds);
+  for (const corpusId of requestedCorpusIds) {
+    for (const sibling of tierSiblings(corpusId)) {
+      const canonical = canonicalSourceCorpusId(sibling);
+      const definition = registry.get(canonical);
+      if (definition && allowed.has(definition.trustDomain)) {
+        expanded.add(canonical);
+      }
+    }
+  }
+  return [...expanded];
 }
 
 // The caller decides first: include_secure_local true or false, or a request
@@ -3645,7 +3689,12 @@ export async function probePrivateMatch(input: {
       include_secure_local_content: false,
     };
     const lanes = input.lanes(request, 'private_search');
-    const corpusIds = sourceAnswerCorpusIds(request);
+    const corpusIds = expandSourceAnswerCorpusIds(
+      sourceAnswerCorpusIds(request),
+      lanes.registry,
+      ['secure_local'],
+      lanes.tierSiblings,
+    );
     const excluded = lanes.excludedCorpusIds ?? new Set<string>();
     const gate = (hits: SourceIndexRoutedSearchHit[]) => lanes.visibilityGate ? applySourceIndexVisibilityGate(lanes.visibilityGate, hits) : Promise.resolve(hits);
     if (request.selected_items?.length) {

@@ -132,6 +132,8 @@ export interface SourceAnswerLaneDependencies {
   checkSecretLocations?: ReturnType<typeof createTierSecretLocations>['recheck'];
   /** Items still waiting for their tier in a corpus (0 when none or unknown). */
   heldItems?: (corpusId: string) => number;
+  /** Sibling corpora of the same source across tiers (P1b). */
+  tierSiblings?: (corpusId: string) => readonly string[];
   /** A child item's parent, for the label its citation carries (names only, authorized per candidate). */
   parentLabels?: (planFor: SearchAncestorPlanFor) => ParentLabelResolver;
 }
@@ -144,7 +146,10 @@ export function createSourceAnswerLanes(
     deps.ownerQuestions?.retrieving();
     // The scope each corpus is searched under in THIS request, so the
     // Secret locations released beside the answer are confined to it.
-    const selected = sourceAnswerCorpusIds(request);
+    const rawSelected = sourceAnswerCorpusIds(request);
+    const selected = rawSelected && deps.tierSiblings
+      ? [...new Set(rawSelected.flatMap((id) => [id, ...deps.tierSiblings!(id)]))]
+      : rawSelected;
     const ancestorPlans = new Map<string, SearchedSecretCorpus & { readScopeSignature: string }>();
     const ownerPlanFor = (id: string) => {
       const plan = ancestorPlans.get(id);
@@ -237,6 +242,7 @@ export function createSourceAnswerLanes(
       limitStops: deps.limitStops?.() ?? [],
       registry,
       unmountedCorpusIds: new Set(registry.list().map((corpus) => corpus.corpusId).filter((corpusId) => !mounted.has(corpusId))),
+      ...(deps.tierSiblings ? { tierSiblings: deps.tierSiblings } : {}),
       ...(deps.visibilityGate ? { visibilityGate: deps.visibilityGate } : {}),
       ...(deps.parentLabels ? { parentLabels: deps.parentLabels(ancestorPlanFor) } : {}),
       // Only the answer on this computer may release a locator carrying Private parent names.

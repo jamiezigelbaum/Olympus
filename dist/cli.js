@@ -114284,6 +114284,7 @@ function createAnalystSourceIndexAnswerHandler(options) {
     if (includeSecureLocal)
       allowedTrustDomains.push("secure_local");
     const requestedCorpusIds = sourceAnswerCorpusIds(request);
+    const searchCorpusIds = expandSourceAnswerCorpusIds(requestedCorpusIds, lanes.registry, allowedTrustDomains, lanes.tierSiblings);
     const bulkGateStartedAt = Date.now();
     const bulkSecureLocalScope = secureLocalApprovalScopeForBulkRequest(request, includeSecureLocal, lanes.registry);
     const bulkGateMs = Date.now() - bulkGateStartedAt;
@@ -114350,11 +114351,11 @@ function createAnalystSourceIndexAnswerHandler(options) {
         ...options.queryPlanner ? { queryPlanner: options.queryPlanner } : {},
         ...reranker ? { reranker } : {},
         maxResults,
-        ...requestedCorpusIds ? { corpusIds: requestedCorpusIds } : {},
+        ...searchCorpusIds ? { corpusIds: searchCorpusIds } : {},
         searchContext: {
           allowedTrustDomains,
           allowCloudQueries: includeInternal,
-          ...requestedCorpusIds ? { allowedCorpusIds: requestedCorpusIds } : {}
+          ...searchCorpusIds ? { allowedCorpusIds: searchCorpusIds } : {}
         },
         limitStops: activeLanes.limitStops ?? [],
         registry: activeLanes.registry,
@@ -114789,6 +114790,24 @@ function sourceAnswerCorpusIds(request) {
     ids.unshift(request.corpus_id);
   const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean).map((id) => canonicalSourceCorpusId(id)))];
   return unique.length > 0 ? unique : undefined;
+}
+function expandSourceAnswerCorpusIds(requestedCorpusIds, registry, allowedTrustDomains, tierSiblings) {
+  if (!requestedCorpusIds?.length)
+    return;
+  if (!tierSiblings)
+    return [...requestedCorpusIds];
+  const allowed = new Set(allowedTrustDomains);
+  const expanded = new Set(requestedCorpusIds);
+  for (const corpusId of requestedCorpusIds) {
+    for (const sibling of tierSiblings(corpusId)) {
+      const canonical = canonicalSourceCorpusId(sibling);
+      const definition = registry.get(canonical);
+      if (definition && allowed.has(definition.trustDomain)) {
+        expanded.add(canonical);
+      }
+    }
+  }
+  return [...expanded];
 }
 function secureLocalInclusion(request, registry, requestedProvider, routeStatus) {
   if (request.include_secure_local !== undefined)
@@ -116415,7 +116434,7 @@ async function probePrivateMatch(input) {
       include_secure_local_content: false
     };
     const lanes = input.lanes(request, "private_search");
-    const corpusIds = sourceAnswerCorpusIds(request);
+    const corpusIds = expandSourceAnswerCorpusIds(sourceAnswerCorpusIds(request), lanes.registry, ["secure_local"], lanes.tierSiblings);
     const excluded = lanes.excludedCorpusIds ?? new Set;
     const gate = (hits) => lanes.visibilityGate ? applySourceIndexVisibilityGate(lanes.visibilityGate, hits) : Promise.resolve(hits);
     if (request.selected_items?.length) {
@@ -198564,7 +198583,7 @@ async function answerOnThisComputer(input, options) {
     return { status: "failed" };
   const request = localAnswerRequest(question, input.selectors);
   const lanes = options.lanes(request);
-  const corpusIds = sourceAnswerCorpusIds(request);
+  const corpusIds = expandSourceAnswerCorpusIds(sourceAnswerCorpusIds(request), lanes.registry, LOCAL_TRUST_DOMAINS, lanes.tierSiblings);
   const selectedItems = selectedEvidenceItemsFromRequest(request);
   const explicitQuery = request.query?.trim();
   const retrievalStartedAt = Date.now();
@@ -222856,7 +222875,8 @@ var init_chat_scope_filter = __esm(() => {
     "chat",
     "named",
     "conversation",
-    "telegram"
+    "telegram",
+    "whatsapp"
   ]);
 });
 
@@ -249411,7 +249431,8 @@ function createOwnerQuestionActivity(relay, now = Date.now) {
 function createSourceAnswerLanes(deps) {
   return (request, mode) => {
     deps.ownerQuestions?.retrieving();
-    const selected = sourceAnswerCorpusIds(request);
+    const rawSelected = sourceAnswerCorpusIds(request);
+    const selected = rawSelected && deps.tierSiblings ? [...new Set(rawSelected.flatMap((id) => [id, ...deps.tierSiblings(id)]))] : rawSelected;
     const ancestorPlans = new Map;
     const ownerPlanFor = (id) => {
       const plan = ancestorPlans.get(id);
@@ -249480,6 +249501,7 @@ function createSourceAnswerLanes(deps) {
       limitStops: deps.limitStops?.() ?? [],
       registry,
       unmountedCorpusIds: new Set(registry.list().map((corpus) => corpus.corpusId).filter((corpusId) => !mounted.has(corpusId))),
+      ...deps.tierSiblings ? { tierSiblings: deps.tierSiblings } : {},
       ...deps.visibilityGate ? { visibilityGate: deps.visibilityGate } : {},
       ...deps.parentLabels ? { parentLabels: deps.parentLabels(ancestorPlanFor) } : {},
       ...deps.secretLocations ? {
@@ -284604,7 +284626,10 @@ ${key}`;
         parentLabels,
         secretLocations: tierSecretLocations.search,
         checkSecretLocations: tierSecretLocations.recheck,
-        heldItems: (corpusId) => tierLanes.find((candidate) => candidate.corpusIds.has(corpusId))?.ledger.corpusHeldCopyCount(corpusId) ?? 0
+        heldItems: (corpusId) => tierLanes.find((candidate) => candidate.corpusIds.has(corpusId))?.ledger.corpusHeldCopyCount(corpusId) ?? 0,
+        tierSiblings: (corpusId) => [
+          ...tierLanes.find((candidate) => candidate.corpusIds.has(corpusId))?.corpusIds ?? []
+        ].filter((sibling) => sibling !== corpusId)
       })
     });
   })() : undefined;

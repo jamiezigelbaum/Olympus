@@ -3892,6 +3892,9 @@ export async function main(): Promise<void> {
           secretLocations: tierSecretLocations.search,
           checkSecretLocations: tierSecretLocations.recheck,
           heldItems: (corpusId) => tierLanes.find((candidate) => candidate.corpusIds.has(corpusId))?.ledger.corpusHeldCopyCount(corpusId) ?? 0,
+          tierSiblings: (corpusId) => [
+            ...(tierLanes.find((candidate) => candidate.corpusIds.has(corpusId))?.corpusIds ?? []),
+          ].filter((sibling) => sibling !== corpusId),
         }),
       });
     })()
