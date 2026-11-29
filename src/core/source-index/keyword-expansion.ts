@@ -1,9 +1,10 @@
 import { stemmer } from 'stemmer';
 import equivalents from './keyword-equivalents.json';
-// The built-in model expands questions unless OLYMPUS_KEYWORD_EXPANSION_MODEL=owner
-// and the owner's own local Private model is set up: then that model does, and
-// the built-in never stands in for it. No corpus text is passed to either, and
-// no cloud analyst is consulted, even on failure.
+// The owner's own local Private model expands questions when configured (unless
+// OLYMPUS_KEYWORD_EXPANSION_MODEL=built_in); otherwise the built-in model does.
+// When an owner Private model is configured but down, the built-in never stands
+// in for it. No corpus text is passed to either, and no cloud analyst is
+// consulted, even on failure.
 import { registeredBuiltInPrivateModel } from '../../workers/classification/built-in-sniffer.ts';
 import { LocalModelPreempted, runBackgroundInference, runWithLocalInferenceCaller } from '../../workers/answer-activity.ts';
 import type { AnalystModel } from '../analyst.ts';
@@ -28,7 +29,7 @@ const sharedCalls = new WeakMap<AnalystModel, { seen: Set<string>; calls: Set<Sh
 export type OwnerKeywordModel = () => Promise<AnalystModel | 'unavailable' | undefined>;
 let ownerKeywordModel: OwnerKeywordModel | undefined;
 export function registerOwnerKeywordModel(resolve: OwnerKeywordModel | undefined): void { ownerKeywordModel = resolve; }
-export function ownerKeywordExpansionEnabled(): boolean { return process.env.OLYMPUS_KEYWORD_EXPANSION_MODEL === 'owner'; }
+export function ownerKeywordExpansionEnabled(): boolean { return process.env.OLYMPUS_KEYWORD_EXPANSION_MODEL !== 'built_in'; }
 /** How long a search's preparation waits for a translation (an eval sets OLYMPUS_KEYWORD_PREPARE_WAIT_MS to measure the translation itself). */
 export function keywordPrepareWaitMs(): number {
   const set = Number(process.env.OLYMPUS_KEYWORD_PREPARE_WAIT_MS);

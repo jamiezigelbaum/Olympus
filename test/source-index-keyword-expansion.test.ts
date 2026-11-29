@@ -575,9 +575,7 @@ test('a translation that fails is reported as an incomplete keyword preparation,
   expect(fine.incomplete).toBe(false);
 });
 
-// Plan ruling, 2026-11-16 14:33Z: the owner's model can do the translating,
-// behind a switch, so the exception is measured and not argued.
-test("with the switch on, the owner's model translates, waits its turn, and the built-in model never stands in for it", async () => {
+test("the owner's Private model translates by default when configured, built_in opts out, and built-in never stands in when owner model is down", async () => {
   const { registerOwnerKeywordModel } = await import('../src/core/source-index/keyword-expansion.ts');
   let builtInCalls = 0;
   registerBuiltInPrivateModel({ available: () => true, model: { async complete() { builtInCalls++; return { text: '{"spa":{"0":["pequeno"]}}', modelId: 'small' }; } } });
@@ -585,7 +583,7 @@ test("with the switch on, the owner's model translates, waits its turn, and the 
   const owner = { async complete(request: { signal?: AbortSignal }) { ownerSignal = request.signal; return { text: '```json\n{"spa":{"0":["meteorito"],"1":["escribano"]}}\n```', modelId: 'big' }; } };
   let chosen: typeof owner | 'unavailable' | undefined = owner;
   registerOwnerKeywordModel(async () => chosen as never);
-  process.env.OLYMPUS_KEYWORD_EXPANSION_MODEL = 'owner';
+  delete process.env.OLYMPUS_KEYWORD_EXPANSION_MODEL;
   try {
     const status = { incomplete: false };
     const words = await expandSourceIndexKeywords('meteorite scrivener', ['spa'], {}, { waitMs: 5_000, status });
@@ -599,10 +597,15 @@ test("with the switch on, the owner's model translates, waits its turn, and the 
     await expandSourceIndexKeywords('pulsar bailiff', ['spa'], {}, { waitMs: 5_000, status: down });
     expect(down.incomplete).toBe(true);
     expect(builtInCalls).toBe(0);
-    // No owner model at all: the built-in model does it, as before.
+    // No owner model at all: the built-in model does it.
     chosen = undefined;
     await expandSourceIndexKeywords('quasar magistrate', ['spa'], {}, { waitMs: 5_000 });
     expect(builtInCalls).toBe(1);
+    // Explicit built_in opt-out skips the owner model.
+    chosen = owner;
+    process.env.OLYMPUS_KEYWORD_EXPANSION_MODEL = 'built_in';
+    await expandSourceIndexKeywords('nebula constable', ['spa'], {}, { waitMs: 5_000 });
+    expect(builtInCalls).toBe(2);
   } finally {
     delete process.env.OLYMPUS_KEYWORD_EXPANSION_MODEL;
     registerOwnerKeywordModel(undefined);

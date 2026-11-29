@@ -106,9 +106,17 @@ describe('P1b answers', () => {
       },
       releaseSecureContent: true,
     });
-    expect(released.answer).toContain('2 item(s) pending classification in internal.fixture.files, secure_local.fixture.files were searched by keyword only.');
+    expect(released.answer).not.toContain('item(s) pending classification');
     expect(released.answer).toContain('1 Secret(s) matched by location only');
     expect(released.answer).not.toContain(FAKE_AWS_KEY);
+
+    // On a zero-evidence answer, pending classification still surfaces as a coverage note.
+    const emptyReleased = releaseAnalystAnswer({
+      detail: { ...detail, pack: { ...detail.pack, candidates: [] }, candidateCorpusIds: [] },
+      result: { answer: 'Nothing found.', citations: [], unanswered: [] },
+      releaseSecureContent: true,
+    });
+    expect(emptyReleased.answer).toContain('2 item(s) pending classification in internal.fixture.files, secure_local.fixture.files were searched by keyword only.');
   });
 
   test('a superseded copy is never searched or served, and the gate keeps one tier per item', async () => {

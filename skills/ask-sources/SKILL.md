@@ -54,8 +54,13 @@ Use Olympus source tools, not raw stores.
   similar private subject matter; those topics can live in email, files, or
   protected messages.
 - Treat `source_answer.answer` as answer-ready. When it directly answers the
-  user's question, pass it through with its citations and coverage notes
-  instead of re-analyzing the audit or re-synthesizing the source evidence.
+  user's question, pass through the answer and its citations cleanly — do not
+  add boilerplate "Coverage is incomplete" disclaimers or recite routine audit
+  counts (`retrieval_degradations`, `unclassified_items`, `corpus_readability`,
+  or keyword-preparation status) when the question was answered. Mention
+  coverage gaps only when the answer came up empty or clearly incomplete, a
+  directly relevant matched file could not be read, a requested source timed
+  out or was unavailable, or the user specifically asks about coverage.
 - When the result carries `follow_up` (`question`, `options[].label`,
   `options[].narrow`), the first search was weak. Give what was found, ask the
   user `follow_up.question` with the option labels, and on their pick call

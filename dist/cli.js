@@ -26964,6 +26964,9 @@ function promptFitCoverageGap(lane, kept, shortlisted) {
 function keywordPreparationGap(corpusId) {
   return `${KEYWORDS_PREFIX}${corpusId}; this answer uses the available keyword equivalents, so matches in other languages may be missing.`;
 }
+function isKeywordPreparationGap(gap) {
+  return gap.startsWith(KEYWORDS_PREFIX);
+}
 function recentItemsTimeoutGap(corpusId) {
   return `${RECENT_PREFIX}${corpusId}; its newest items may be missing from this search. Ask again in a moment.`;
 }
@@ -26986,14 +26989,15 @@ function timedOutCorpora(coverage) {
     unchecked: named((gap) => gapCorpus(UNCHECKED_PREFIX, gap))
   };
 }
-function partialSearchCoverageNotes(coverage) {
+function partialSearchCoverageNotes(coverage, options = {}) {
   const { stillSearching, partlySearched, newestMissed, unchecked } = timedOutCorpora(coverage);
+  const includeKeywordPrep = options.includeKeywordPrep !== false;
   return [
     ...stillSearching.map(laneTimeoutGap),
     ...partlySearched.map(semanticTimeoutGap),
     ...newestMissed.map(recentItemsTimeoutGap),
     ...unchecked.map(visibilityCheckTimeoutGap),
-    ...[...new Set(coverage.extractionGaps.map((gap) => gapCorpus(KEYWORDS_PREFIX, gap)).filter((id) => id !== undefined))].map(keywordPreparationGap),
+    ...includeKeywordPrep ? [...new Set(coverage.extractionGaps.map((gap) => gapCorpus(KEYWORDS_PREFIX, gap)).filter((id) => id !== undefined))].map(keywordPreparationGap) : [],
     ...coverage.extractionGaps.includes(RERANK_FALLBACK_GAP) ? [RERANK_FALLBACK_GAP] : []
   ];
 }
@@ -57065,7 +57069,7 @@ function registerOwnerKeywordModel(resolve) {
   ownerKeywordModel = resolve;
 }
 function ownerKeywordExpansionEnabled() {
-  return process.env.OLYMPUS_KEYWORD_EXPANSION_MODEL === "owner";
+  return process.env.OLYMPUS_KEYWORD_EXPANSION_MODEL !== "built_in";
 }
 function keywordPrepareWaitMs() {
   const set = Number(process.env.OLYMPUS_KEYWORD_PREPARE_WAIT_MS);
@@ -115714,8 +115718,8 @@ function releaseAnalystAnswer(input) {
     ...input.result.unanswered.length === 0 && releasedEvidenceCount === 0 ? zeroEvidenceCoverageNotes(input.detail.pack) : [],
     ...releasedEvidenceCount === 0 ? corpusReadabilityCoverageNotes(input.detail) : [],
     ...secureLocalExclusionCoverageNotes(input.detail),
-    ...partialSearchCoverageNotes(input.detail.pack.coverage),
-    ...classificationCoverageNotes(input.detail),
+    ...partialSearchCoverageNotes(input.detail.pack.coverage, { includeKeywordPrep: releasedEvidenceCount === 0 }),
+    ...releasedEvidenceCount === 0 ? classificationCoverageNotes(input.detail) : [],
     ...secretLocationCoverageNotes(input.detail)
   ]);
   const safeUnsupportedAnswer = WITHHELD_ANSWERS.noAnswerInText;
@@ -115901,7 +115905,7 @@ function sanitizeReleasedCoverageNotes(unanswered, detail, nonPublicPack) {
   ];
 }
 function isSourceExtractionGap(gap) {
-  return gap !== STARTUP_SEARCH_GAP && gap !== RERANK_FALLBACK_GAP && gap.trim().length > 0;
+  return gap !== STARTUP_SEARCH_GAP && gap !== RERANK_FALLBACK_GAP && !isKeywordPreparationGap(gap) && gap.trim().length > 0;
 }
 function safeUnsupportedCoverageGaps(pack, nonPublicPack) {
   const gaps = pack.coverage.extractionGaps.filter(isSourceExtractionGap);
@@ -116266,7 +116270,7 @@ async function searchReleasedEvidence(input) {
   });
   withheld += released.withheld;
   const coverage = detail.pack.coverage;
-  const cutShort = partialSearchCoverageNotes(coverage);
+  const cutShort = partialSearchCoverageNotes(coverage, { includeKeywordPrep: released.evidence.length === 0 });
   const heldPassages = chunkCoverageNote(remotePack.report);
   if (heldPassages)
     cutShort.push(heldPassages);

@@ -41,6 +41,10 @@ export function keywordPreparationGap(corpusId: string): string {
   return `${KEYWORDS_PREFIX}${corpusId}; this answer uses the available keyword equivalents, so matches in other languages may be missing.`;
 }
 
+export function isKeywordPreparationGap(gap: string): boolean {
+  return gap.startsWith(KEYWORDS_PREFIX);
+}
+
 // A source's newest-items read can be incomplete while its keyword lane answers.
 export const RECENT_ITEMS_CUT_SHORT = 'recent_items_cut_short';
 
@@ -103,14 +107,20 @@ export function timedOutCorpora(coverage: {
 }
 
 /** Coverage notes for search steps that did not finish, naming affected corpora where applicable. */
-export function partialSearchCoverageNotes(coverage: Parameters<typeof timedOutCorpora>[0]): string[] {
+export function partialSearchCoverageNotes(
+  coverage: Parameters<typeof timedOutCorpora>[0],
+  options: { includeKeywordPrep?: boolean } = {},
+): string[] {
   const { stillSearching, partlySearched, newestMissed, unchecked } = timedOutCorpora(coverage);
+  const includeKeywordPrep = options.includeKeywordPrep !== false;
   return [
     ...stillSearching.map(laneTimeoutGap),
     ...partlySearched.map(semanticTimeoutGap),
     ...newestMissed.map(recentItemsTimeoutGap),
     ...unchecked.map(visibilityCheckTimeoutGap),
-    ...[...new Set(coverage.extractionGaps.map(gap => gapCorpus(KEYWORDS_PREFIX, gap)).filter((id): id is string => id !== undefined))].map(keywordPreparationGap),
+    ...(includeKeywordPrep
+      ? [...new Set(coverage.extractionGaps.map(gap => gapCorpus(KEYWORDS_PREFIX, gap)).filter((id): id is string => id !== undefined))].map(keywordPreparationGap)
+      : []),
     ...(coverage.extractionGaps.includes(RERANK_FALLBACK_GAP) ? [RERANK_FALLBACK_GAP] : []),
   ];
 }

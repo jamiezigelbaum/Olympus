@@ -42,7 +42,7 @@ import { namesOnlyCoverageNote } from '../../core/names-only-coverage.ts';
 import { runWithLocalInferenceGuard } from '../answer-activity.ts';
 import type { Analyst, AnalystCitation, AnalystOptions, AnalystResult, EvidenceCandidate, EvidencePack } from '../../core/contracts.ts';
 import { analystEvidenceFormat, analystPromptBytes, currentAnalystAbortSignal, noEvidenceAnalystResult, runWithAnalystAbortSignal, withPromptBudget, type AnalystEvidenceFormat } from '../../core/analyst.ts';
-import { partialSearchCoverageNotes, promptFitCoverageGap, RERANK_FALLBACK_GAP, STARTUP_SEARCH_GAP } from '../../core/source-index/partial-search.ts';
+import { isKeywordPreparationGap, partialSearchCoverageNotes, promptFitCoverageGap, RERANK_FALLBACK_GAP, STARTUP_SEARCH_GAP } from '../../core/source-index/partial-search.ts';
 import { OPENCLAW_DEFAULT_MODEL_LABEL, OPENCLAW_INFER_MAX_PROMPT_BYTES } from '../../core/analyst-openclaw-infer.ts';
 import {
   buildEvidencePackDetailed,
@@ -2549,9 +2549,14 @@ export function releaseAnalystAnswer(input: AnalystReleaseInput): AnalystRelease
         : []),
       ...secureLocalExclusionCoverageNotes(input.detail),
       // Search steps that did not finish are safe to name even when gaps
-      // involving source content are folded into a count (#1305).
-      ...partialSearchCoverageNotes(input.detail.pack.coverage),
-      ...classificationCoverageNotes(input.detail),
+      // involving source content are folded into a count (#1305). Routine
+      // keyword-prep and pending-classification caveats stay in audit when the
+      // question was answered with cited evidence, and surface in the answer
+      // when evidence came up empty.
+      ...partialSearchCoverageNotes(input.detail.pack.coverage, { includeKeywordPrep: releasedEvidenceCount === 0 }),
+      ...(releasedEvidenceCount === 0
+        ? classificationCoverageNotes(input.detail)
+        : []),
       ...secretLocationCoverageNotes(input.detail),
     ],
   );
@@ -2828,7 +2833,10 @@ function sanitizeReleasedCoverageNotes(
 }
 
 function isSourceExtractionGap(gap: string): boolean {
-  return gap !== STARTUP_SEARCH_GAP && gap !== RERANK_FALLBACK_GAP && gap.trim().length > 0;
+  return gap !== STARTUP_SEARCH_GAP
+    && gap !== RERANK_FALLBACK_GAP
+    && !isKeywordPreparationGap(gap)
+    && gap.trim().length > 0;
 }
 
 function safeUnsupportedCoverageGaps(pack: EvidencePack, nonPublicPack: boolean): string[] {
@@ -3391,7 +3399,7 @@ export async function searchReleasedEvidence(input: {
   });
   withheld += released.withheld;
   const coverage = detail.pack.coverage;
-  const cutShort = partialSearchCoverageNotes(coverage);
+  const cutShort = partialSearchCoverageNotes(coverage, { includeKeywordPrep: released.evidence.length === 0 });
   const heldPassages = chunkCoverageNote(remotePack.report);
   if (heldPassages) cutShort.push(heldPassages);
   return {

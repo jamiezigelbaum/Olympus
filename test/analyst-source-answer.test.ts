@@ -3796,16 +3796,26 @@ test('a silent store is named in the released answer, coverage and degradations'
 });
 
 
-test('unfinished keyword preparation is named in the released answer and coverage', async () => {
+test('unfinished keyword preparation stays in audit/coverage on cited answers and surfaces in zero-evidence answers', async () => {
   const lanes = lanesFixture({ internal: ['ready'] });
   const adapter = adapterReturning(['ready']);
   adapter.prepareKeywords = async () => ({ incomplete: true });
   lanes.adapters = { ...lanes.adapters, [INTERNAL]: adapter };
   const { analyst, calls } = scriptedAnalyst(citingFirstCandidate('Available evidence.', 'Available evidence.'));
   const result = await createAnalystSourceIndexAnswerHandler({ analyst, lanes: () => lanes }).answer({ question: 'fixture', include_internal: true, corpus_id: INTERNAL });
-  expect(result.answer).toContain(`Keyword preparation unfinished for ${INTERNAL}`);
+  expect(result.answer).not.toContain(`Keyword preparation unfinished for ${INTERNAL}`);
   expect(calls[0]?.pack.coverage.extractionGaps.some(gap => gap.includes(`Keyword preparation unfinished for ${INTERNAL}`))).toBe(true);
   expect(result.audit.retrieval_degradations).toContainEqual(expect.objectContaining({ lane_name: `${INTERNAL}:keywords`, detail: 'keyword_preparation_incomplete' }));
+
+  const emptyLanes = lanesFixture({ internal: [] });
+  const emptyAdapter = adapterReturning([]);
+  emptyAdapter.prepareKeywords = async () => ({ incomplete: true });
+  emptyLanes.adapters = { ...emptyLanes.adapters, [INTERNAL]: emptyAdapter };
+  const emptyResult = await createAnalystSourceIndexAnswerHandler({
+    analyst: scriptedAnalyst(() => ({ answer: 'Nothing matched.', citations: [], unanswered: [] })).analyst,
+    lanes: () => emptyLanes,
+  }).answer({ question: 'fixture', include_internal: true, corpus_id: INTERNAL });
+  expect(emptyResult.answer).toContain(`Keyword preparation unfinished for ${INTERNAL}`);
 });
 
 test('a search started during startup keeps one coverage note after startup finishes', async () => {
