@@ -52,7 +52,7 @@ describe('source skill runtime context', () => {
     // 2026-09-18; the only email route left is source_answer over ask-sources.
     expect(manifest.skills.map((entry) => entry.name)).not.toContain('ask-email-local');
     expect(skill).toContain('tools:\n  - source_answer\n  - source_index_search');
-    expect(skill).toContain('preserve the citation markers returned');
+    expect(skill).toContain('Never leave\n  orphan numbered footnote markers');
     expect(skill).toContain('concrete query built from those titles');
     expect(skill).toContain('Do not fan out into unbounded');
     expect(skill).toContain('Omit `corpus_id` so Olympus can search every eligible corpus in one pass');

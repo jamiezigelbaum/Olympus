@@ -77,9 +77,13 @@ Use Olympus source tools, not raw stores.
   PDF re-extraction lane (`qa_raster_ocr_vlm_escalation` -> `local_vlm_pdf`).
   If an answer looks OCR-garbled, say that plainly and note that the scheduled
   escalation lane exists. Do not trigger extraction jobs yourself.
-- When composing the visible response, preserve the citation markers returned
-  by `source_answer` for every source-backed claim. Do not paraphrase away
-  citations or replace them with uncited summaries.
+- When composing the visible response, attribute source-backed claims clearly
+  using the real source details from `source_answer.evidence` (sender + date,
+  email subject, document title, or clickable link when available). Never leave
+  orphan numbered footnote markers like `[1]`, `[2, 4]`, or `[7]` in the
+  visible reply when the user cannot see what each number points to; strip raw
+  bracket numbers unless you include a matching numbered source list with real
+  titles, links, or sender/date details.
 - Do not use `bash`, shell commands, local files, raw databases, session logs,
   workspace memory, web search, or web browsing to answer ordinary source
   questions or to rediscover how source tools work. If the user asks what
