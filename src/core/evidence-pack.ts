@@ -28,6 +28,7 @@ import {
 // answer and, for secure_local, a redacted escalation. localOnly is derived
 // downstream from any candidate being secure_local.
 
+import { CHILD_ITEM_ID_SEPARATOR } from './child-item-id.ts';
 import type {
   EvidenceCandidate,
   EvidenceCoverage,
@@ -117,6 +118,10 @@ export interface LocalContentBlock {
   tables?: readonly EvidenceTableBlock[];
   facts?: readonly StructuredEvidenceFact[];
   truncated?: boolean;
+  // Total stored text chunk rows on the item, when known by the content provider.
+  storedChunks?: number;
+  // Stored IANA media type of the item, when known by the content provider.
+  mimeType?: string;
   coverageGaps?: readonly string[];
   // This exact stored item version is held by the source byte-size limit.
   sizeHeld?: boolean;
@@ -562,6 +567,9 @@ async function buildPreparedEvidencePackDetailed(
   const windowSide = conversationWindowPerSide();
   if (windowSide > 0 && !input.selectedItems?.length) {
     hydrated = await withConversationWindows(hydrated, input, windowSide, maxCharsPerCandidate);
+  }
+  if (!input.selectedItems?.length) {
+    hydrated = filterRedundantConversationEmptyWrappers(hydrated);
   }
 
   if (wide) maxBytesPerCandidate = evidenceBytesPerCandidate(hydrated.length, input.maxCharsPerCandidate, input.evidenceByteBudget);
@@ -1393,6 +1401,87 @@ function laneCutShortGaps(
     gaps.push(cut ? cut.gap(corpusId) : semanticLaneSkippedGap(corpusId, degradation.detail));
   }
   return gaps;
+}
+
+const NON_DOCUMENT_CHILD_MIME_EXACT = new Set([
+  'application/octet-stream',
+  'application/pkcs7-signature',
+  'application/x-pkcs7-signature',
+  'application/x-tgsticker',
+  'text/calendar',
+]);
+
+function isNonDocumentChildMime(mimeType: string | undefined): boolean {
+  const mime = mimeType?.trim().toLowerCase() ?? '';
+  if (!mime) return false;
+  return mime.startsWith('image/')
+    || mime.startsWith('video/')
+    || NON_DOCUMENT_CHILD_MIME_EXACT.has(mime);
+}
+
+function conversationScopeKey(item: SourceItemIdentity): string | undefined {
+  const conversationId = item.providerConversationId?.trim();
+  if (!conversationId) return undefined;
+  return `${item.provider}\0${item.accountScope ?? ''}\0${conversationId}`;
+}
+
+function normalizedCandidateTitle(provenance: SourceIndexProvenance): string {
+  return provenance.citation?.title?.trim().toLowerCase() ?? '';
+}
+
+/**
+ * Drop empty-text wrappers and non-document media children from a conversation
+ * that already has readable text items in this same pack.
+ *
+ * In any conversation corpus, an uncaptioned media message carries the shared
+ * conversation title with zero stored text chunks (and its media child carries
+ * image/video bytes rather than text). When the conversation already has
+ * readable messages in the pack, keeping those empty wrappers only displaces
+ * readable context and injects false "stored without text" gaps. Distinct
+ * unreadable document attachments (for example a PDF with its own filename)
+ * and conversations with no readable items at all stay untouched.
+ */
+function filterRedundantConversationEmptyWrappers<
+  T extends {
+    hit: SourceIndexRoutedSearchHit;
+    provenance: SourceIndexProvenance;
+    content?: LocalContentBlock | undefined;
+    policyDenied: boolean;
+  },
+>(hydrated: readonly T[]): T[] {
+  const readableConversations = new Set<string>();
+  const readableConversationTitles = new Set<string>();
+  for (const entry of hydrated) {
+    if (entry.policyDenied || !entry.content) continue;
+    const hasReadableText = entry.content.chunks.length > 0
+      && (entry.content.storedChunks === undefined || entry.content.storedChunks > 0);
+    if (!hasReadableText) continue;
+    const convKey = conversationScopeKey(entry.hit.sourceItem);
+    if (!convKey) continue;
+    readableConversations.add(convKey);
+    const title = normalizedCandidateTitle(entry.provenance);
+    if (title) readableConversationTitles.add(`${convKey}\0${title}`);
+  }
+  if (readableConversations.size === 0) return [...hydrated];
+  return hydrated.filter((entry) => {
+    if (entry.policyDenied) return true;
+    const content = entry.content;
+    if (!content) return true;
+    if (content.namesOnly === true || content.contentPrivate === true || content.sizeHeld === true) return true;
+    const hasTablesOrFacts = (content.tables?.length ?? 0) > 0 || (content.facts?.length ?? 0) > 0;
+    const hasStoredText = content.storedChunks !== undefined
+      ? content.storedChunks > 0
+      : content.chunks.length > 0;
+    if (hasStoredText || hasTablesOrFacts) return true;
+    const item = entry.hit.sourceItem;
+    const convKey = conversationScopeKey(item);
+    if (!convKey || !readableConversations.has(convKey)) return true;
+    const title = normalizedCandidateTitle(entry.provenance);
+    if (title && readableConversationTitles.has(`${convKey}\0${title}`)) return false;
+    const isChild = item.parent !== undefined || item.providerItemId.includes(CHILD_ITEM_ID_SEPARATOR);
+    if (isChild && isNonDocumentChildMime(content.mimeType)) return false;
+    return true;
+  });
 }
 
 function extractionGapFor(

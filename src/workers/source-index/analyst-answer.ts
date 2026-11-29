@@ -2876,10 +2876,20 @@ function sanitizeReleasedCoverageNotes(
   ];
 }
 
+function isNonFailureCoverageGap(gap: string): boolean {
+  const trimmed = gap.trim();
+  return trimmed.endsWith('stored text was truncated to fit the evidence budget.')
+    || trimmed.endsWith('the item is a container entry and carries no text of its own.')
+    || trimmed.endsWith('its contents are never read.')
+    || trimmed.endsWith("the owner set this item's folder to Names only; its name is searchable and its contents are not read.")
+    || trimmed.endsWith("this item's contents are marked Private; only its name is in this tier.");
+}
+
 function isSourceExtractionGap(gap: string): boolean {
   return gap !== STARTUP_SEARCH_GAP
     && gap !== RERANK_FALLBACK_GAP
     && !isKeywordPreparationGap(gap)
+    && !isNonFailureCoverageGap(gap)
     && gap.trim().length > 0;
 }
 

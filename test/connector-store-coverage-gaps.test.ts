@@ -22,15 +22,17 @@ import type {
   SourceConnector,
   SourceConnectorListPage,
 } from '../src/core/contracts.ts';
-import { buildEvidencePack } from '../src/core/evidence-pack.ts';
+import { buildEvidencePack, buildEvidencePackDetailed } from '../src/core/evidence-pack.ts';
 import { buildSourceIndexCorpusRegistry } from '../src/core/source-index/corpus.ts';
 import { buildSourceSensitivity } from '../src/core/source-index/types.ts';
 import {
   LocalConnectorStore,
   connectorStoreCoverageGaps,
   createConnectorStoreContentProvider,
+  createConnectorStoreCorpusAdapter,
   defineConnectorCorpus,
 } from '../src/workers/connector-store/index.ts';
+import { releaseAnalystAnswer } from '../src/workers/source-index/analyst-answer.ts';
 
 const CORPUS_ID = 'secure_local.fake.files';
 const PROVIDER = 'fake_files';
@@ -210,6 +212,137 @@ describe('connector-store coverage gaps are derived source-agnostically', () => 
     // Coverage is folded into unanswered regardless of what the model said, so
     // the owner is told the file exists and was never extracted.
     expect(result.unanswered.join(' ')).toContain('the PDF is stored without extracted text');
+    store.close();
+  });
+
+  test('empty media wrappers and non-document children in a readable conversation do not inject false readability gaps', async () => {
+    const store = new LocalConnectorStore({
+      dbPath: join(mkdtempSync(join(tmpdir(), 'connector-store-conv-gaps-')), 'store.sqlite'),
+      corpusId: 'secure_local.fake.chat',
+      family: 'chat',
+      trustDomain: 'secure_local',
+    });
+    const chatTitle = 'Parent Group';
+    const conversationId = 'group-42';
+    const items: RawItem[] = [
+      {
+        identity: {
+          family: 'chat',
+          provider: 'fake_chat',
+          accountScope: ACCOUNT,
+          providerConversationId: conversationId,
+          providerItemId: 'msg-1',
+          localItemId: `${ACCOUNT}:msg-1`,
+        },
+        mimeType: 'text/plain',
+        content: { kind: 'text', text: 'Road signage and drainage improvements are scheduled for 2027.' },
+        metadata: { title: chatTitle, chat: chatTitle, sentAt: '2026-11-19T10:00:00.000Z' },
+        fetchedAt: '2026-11-19T10:01:00.000Z',
+      },
+      {
+        // Uncaptioned photo parent wrapper: same conversation + shared conversation title, 0 stored text chunks.
+        identity: {
+          family: 'chat',
+          provider: 'fake_chat',
+          accountScope: ACCOUNT,
+          providerConversationId: conversationId,
+          providerItemId: 'msg-2',
+          localItemId: `${ACCOUNT}:msg-2`,
+        },
+        mimeType: 'text/plain',
+        content: { kind: 'metadata_only' },
+        metadata: {
+          title: chatTitle,
+          chat: chatTitle,
+          sentAt: '2026-11-20T10:00:00.000Z',
+          reactions: [{ key: '❤️', count: 1 }],
+        },
+        fetchedAt: '2026-11-20T10:01:00.000Z',
+      },
+      {
+        // Non-document image child of msg-2.
+        identity: {
+          family: 'chat',
+          provider: 'fake_chat',
+          accountScope: ACCOUNT,
+          providerConversationId: conversationId,
+          providerItemId: 'msg-2#child:media',
+          localItemId: `${ACCOUNT}:msg-2#child:media`,
+          parent: { providerItemId: 'msg-2', localItemId: `${ACCOUNT}:msg-2` },
+        },
+        mimeType: 'image/jpeg',
+        content: { kind: 'metadata_only' },
+        metadata: { title: 'IMG_001.jpg', chat: chatTitle, sentAt: '2026-11-20T10:00:00.000Z' },
+        fetchedAt: '2026-11-20T10:01:00.000Z',
+      },
+    ];
+    await store.syncFromConnector({
+      id: 'fake_chat_connector',
+      family: 'chat',
+      async authenticate() {},
+      listItems() {
+        return (async function* () { yield { items, done: true }; })();
+      },
+      async fetchItem(id) {
+        return items.find((item) => item.identity.localItemId === id)!;
+      },
+      classificationSignals() { return {}; },
+    }, { fetchContent: true });
+
+    const registry = buildSourceIndexCorpusRegistry([
+      defineConnectorCorpus({ corpusId: store.corpusId, family: 'chat', trustDomain: 'secure_local' }),
+    ]);
+    const detail = await buildEvidencePackDetailed({
+      question: 'Parent Group',
+      maxResults: 10,
+      searchContext: { allowedTrustDomains: ['secure_local'] },
+      registry,
+      adapters: { [store.corpusId]: createConnectorStoreCorpusAdapter({ store }) },
+      contentProviders: { [store.corpusId]: createConnectorStoreContentProvider({ store }) },
+    });
+
+    expect(detail.pack.candidates).toHaveLength(1);
+    expect(detail.pack.candidates[0]!.provenance.sourceItem.providerItemId).toBe('msg-1');
+    expect(detail.pack.coverage.extractionGaps).toEqual([]);
+    store.close();
+  });
+
+  test('technical non-text attachments (.p7s / .tgs) are excluded from keyword search and budget truncation is not an extraction/readability gap', async () => {
+    const store = newStore();
+    await store.syncFromConnector(fakeConnector([
+      { ...READABLE_NOTE, text: 'a'.repeat(400) },
+      { id: 'sig-1', name: 'retro-notes.p7s', mimeType: 'application/pkcs7-signature' },
+      { id: 'stk-1', name: 'retro-notes.tgs', mimeType: 'application/x-tgsticker' },
+    ]), { fetchContent: true });
+
+    const hits = store.searchItems('retro-notes', 10);
+    expect(hits.map((hit) => hit.sourceItem.providerItemId)).toEqual(['note-1']);
+
+    const registry = buildSourceIndexCorpusRegistry([
+      defineConnectorCorpus({ corpusId: CORPUS_ID, family: 'file', trustDomain: 'secure_local' }),
+    ]);
+    const detail = await buildEvidencePackDetailed({
+      question: 'retro notes',
+      maxResults: 5,
+      maxCharsPerCandidate: 40,
+      searchContext: { allowedTrustDomains: ['secure_local'] },
+      registry,
+      adapters: { [CORPUS_ID]: createConnectorStoreCorpusAdapter({ store }) },
+      contentProviders: { [CORPUS_ID]: createConnectorStoreContentProvider({ store }) },
+    });
+    expect(detail.pack.coverage.extractionGaps).toHaveLength(1);
+    expect(detail.pack.coverage.extractionGaps[0]).toContain('stored text was truncated to fit the evidence budget.');
+
+    const released = releaseAnalystAnswer({
+      detail,
+      result: {
+        answer: 'The retro notes discuss LanceDB [1].',
+        citations: [{ provenance: detail.pack.candidates[0]!.provenance, claim: 'Retro notes.' }],
+        unanswered: ['Only the first 40 characters were shown.'],
+      },
+      releaseSecureContent: true,
+    });
+    expect(released.answer).not.toContain('extraction/readability');
     store.close();
   });
 });

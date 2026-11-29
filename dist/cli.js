@@ -71996,6 +71996,8 @@ function createConnectorStoreContentProvider(options) {
         return {
           sensitivity: buildSourceSensitivity({ trustTier: content.trustTier, trustDomain: store.trustDomain }),
           chunks: content.chunks,
+          storedChunks: content.storedChunks,
+          ...content.mimeType ? { mimeType: content.mimeType } : {},
           ...content.chunkHashes ? { chunkHashes: content.chunkHashes } : {},
           ...content.truncated ? { truncated: true } : {},
           ...coverageGaps.length > 0 ? { coverageGaps } : {},
@@ -74204,7 +74206,7 @@ function sqliteJournalSettingsOf(db) {
 var TIERED_STORE_SET_HANDOFF_CONNECTOR_ID = "tiered_store_set_handoff", DEFAULT_MAX_CHUNK_CHARS = 4000, MAX_MAX_CHUNK_CHARS = 32000, MAX_SEARCH_RESULTS = 50, KEYWORD_CANDIDATE_SCAN_CAP = 1000, KEYWORD_RANKED_BOUND_MIN = 256, KEYWORD_RANKED_BOUND_MAX = 8192, KEYWORD_RANKED_BOUND_ROWS_PER_ITEM = 8, CONCEPT_COUNT_MAX_AGE_MS, KEYWORD_POPULATION_SQL = "SELECT COUNT(*) AS count FROM items WHERE tombstoned = 0", CONCEPT_COUNT_MEMO_LIMIT = 512, CONNECTOR_STORE_FTS_TITLE_WEIGHT = 1.5, EMBEDDING_BATCH_SIZE = 32, MAX_SELECTED_EMBED_ITEM_IDS = 25000, MAX_CONVERSATION_TITLE_LOOKUP_ROWS = 100, MIN_VECTOR_SCORE = 0.18, VECTOR_VISIBILITY_BATCH_SIZE = 200, VECTOR_VISIBILITY_SLICE_MS = 50, CONNECTOR_STORE_CONVERSATION_INDEX = "idx_connector_store_items_conversation_time", CONNECTOR_STORE_CONVERSATION_INDEX_SQL, CONNECTOR_STORE_RECENCY_INDEX = "idx_connector_store_items_recent_live", CONNECTOR_STORE_ACCOUNT_RECENCY_INDEX = "idx_connector_store_items_recent_account_live", CONNECTOR_STORE_PERSONAL_BODY_INDEX = "idx_connector_store_personal_body_order", RECENCY_LIVE_SQL = "tombstoned IS 0", ACCOUNT_RECENCY_LIVE_SQL = "+tombstoned IS 0", CONNECTOR_STORE_RECENCY_INDEX_SQL, PERSONAL_BODY_DATE_SQL = `COALESCE(
   CASE WHEN authored_at GLOB '[0-9][0-9][0-9][0-9]-*' THEN julianday(authored_at) END,
   CASE WHEN updated_at GLOB '[0-9][0-9][0-9][0-9]-*' THEN julianday(updated_at) END,
-  0)`, CONNECTOR_STORE_PERSONAL_BODY_INDEX_SQL, MAX_REQUIRED_CONCEPTS = 3, RARE_CONCEPT_WEIGHT_SHARE = 0.6, READ_RESULT_PROJECTION_LOCATOR_URI, DEFAULT_SEMANTIC_RELEVANCE_BAR = 0.62, CALIBRATED_CONTENT_PREFERENCE_BARS, CALIBRATED_SEMANTIC_RELEVANCE_BARS, CONTAINER_MIME_TYPES, CONTAINER_MIME_TYPES_SQL, VECTOR_BACKEND = "exact_scan", SQLITE_STORE_ID = "connector-store", CONNECTOR_STORE_SQLITE_SCHEMA_VERSION = 18, IMAGE_CONTENT_PRIVATE_ONLY_CONNECTOR_ID = "olympus_image_content_private_only", CHUNK_MEDIA_RETRY_BASE_MS, CHUNK_MEDIA_MAX_ATTEMPTS = 3, MEDIA_JUDGE_MAX_PER_PASS = 200, MEDIA_JUDGE_RETRY_BASE_MS, MEDIA_JUDGE_MAX_ATTEMPTS = 3, MAX_CONSECUTIVE_CONTENT_FETCH_FAILURES = 3, ITEM_VISIBILITY_FEED_RETENTION = 65536, CONNECTOR_STORE_VISIBILITY_TRIGGERS, CONNECTOR_STORE_FTS_MIGRATION, ConnectorStoreExclusionViolationError, ConnectorStoreMetadataOnlyViolationError, ConnectorStoreTierWriteRefusedError, STATUS_COUNTS_MAX_AGE_MS, SEARCH_VECTOR_LANE_MEMO_MS = 60000, IDENTITY_LOOKUP_SLICE = 5000, EXTRACTION_CANDIDATE_WINDOW = 500, EXTRACTION_CANDIDATE_MAX_EXAMINED = 2000, MISSING_EMBEDDING_CHUNK_WINDOW = 20000, SETTLED_UNREADABLE_ITEMS_SLICE = 500, HIDDEN_CHILD_PARENT_SLICE = 500, EMBEDDING_WORK_PAGE_ROWS = 5000, VISIBILITY_HOLD_WAITS = 100, VISIBILITY_HOLD_WAIT_MS = 10, PK_SET_SLICE = 20000, VISIBILITY_PK_FLAGS, TierLedgerUnavailableError, VISIBILITY_MEMBER_BITS, VISIBILITY_PUBLISH_CHUNK = 4096, VISIBILITY_BACKSTOP_MS = 5000, VISIBILITY_LEASE_MS = 30000, VISIBILITY_RETRY_MIN_MS = 1000, VISIBILITY_RETRY_MAX_MS = 60000, LEDGER_VISIBILITY_FEED_RETENTION = 8192, VISIBILITY_TICK_ITEMS = 256, visibilityWritersByLedger, TIER_SET_BINDING_RUN_ID = "tiered-store-set-binding", TIER_SET_BINDING_CONNECTOR_ID = "tiered_store_set_binding", RESTORED_SCOPE_RUN_ID = "restored-source-scope", RESTORED_SCOPE_CONNECTOR_ID = "olympus_restored_scope", TIER_MOVE_CONNECTOR_ID = "olympus_tier_move", NON_SYNC_RUN_CONNECTORS_SQL, LAST_SYNC_RUN_SQL, ConnectorStoreLocatorIdentityIndexNotReadyError, PERSONAL_BODY_CHUNKS_PER_PAGE = 128, PERSONAL_BODY_WATCH_EVENTS, EMBEDDING_PROVIDER_UNAVAILABLE_REASON = "embedding_provider_unavailable", EMBEDDING_ITEMS_FAILED_REASON = "embedding_items_failed", CONNECTOR_STORE_EMBEDDING_LEASE_SUFFIX = ".embedding", CONNECTOR_STORE_EMBEDDING_LEASE_WAIT_MS = 120000, CONNECTOR_STORE_VECTOR_SCAN_PAGE_SIZE = 256, CONNECTOR_STORE_VECTOR_POOL_PAGE_SIZE = 512, CONNECTOR_STORE_CURRENT_EMBEDDING_JOINS_AND_FILTER = `
+  0)`, CONNECTOR_STORE_PERSONAL_BODY_INDEX_SQL, MAX_REQUIRED_CONCEPTS = 3, RARE_CONCEPT_WEIGHT_SHARE = 0.6, READ_RESULT_PROJECTION_LOCATOR_URI, DEFAULT_SEMANTIC_RELEVANCE_BAR = 0.62, CALIBRATED_CONTENT_PREFERENCE_BARS, CALIBRATED_SEMANTIC_RELEVANCE_BARS, CONTAINER_MIME_TYPES, NON_TEXT_ATTACHMENT_MIME_TYPES, NON_SEARCHABLE_MIME_TYPES_SQL, VECTOR_BACKEND = "exact_scan", SQLITE_STORE_ID = "connector-store", CONNECTOR_STORE_SQLITE_SCHEMA_VERSION = 18, IMAGE_CONTENT_PRIVATE_ONLY_CONNECTOR_ID = "olympus_image_content_private_only", CHUNK_MEDIA_RETRY_BASE_MS, CHUNK_MEDIA_MAX_ATTEMPTS = 3, MEDIA_JUDGE_MAX_PER_PASS = 200, MEDIA_JUDGE_RETRY_BASE_MS, MEDIA_JUDGE_MAX_ATTEMPTS = 3, MAX_CONSECUTIVE_CONTENT_FETCH_FAILURES = 3, ITEM_VISIBILITY_FEED_RETENTION = 65536, CONNECTOR_STORE_VISIBILITY_TRIGGERS, CONNECTOR_STORE_FTS_MIGRATION, ConnectorStoreExclusionViolationError, ConnectorStoreMetadataOnlyViolationError, ConnectorStoreTierWriteRefusedError, STATUS_COUNTS_MAX_AGE_MS, SEARCH_VECTOR_LANE_MEMO_MS = 60000, IDENTITY_LOOKUP_SLICE = 5000, EXTRACTION_CANDIDATE_WINDOW = 500, EXTRACTION_CANDIDATE_MAX_EXAMINED = 2000, MISSING_EMBEDDING_CHUNK_WINDOW = 20000, SETTLED_UNREADABLE_ITEMS_SLICE = 500, HIDDEN_CHILD_PARENT_SLICE = 500, EMBEDDING_WORK_PAGE_ROWS = 5000, VISIBILITY_HOLD_WAITS = 100, VISIBILITY_HOLD_WAIT_MS = 10, PK_SET_SLICE = 20000, VISIBILITY_PK_FLAGS, TierLedgerUnavailableError, VISIBILITY_MEMBER_BITS, VISIBILITY_PUBLISH_CHUNK = 4096, VISIBILITY_BACKSTOP_MS = 5000, VISIBILITY_LEASE_MS = 30000, VISIBILITY_RETRY_MIN_MS = 1000, VISIBILITY_RETRY_MAX_MS = 60000, LEDGER_VISIBILITY_FEED_RETENTION = 8192, VISIBILITY_TICK_ITEMS = 256, visibilityWritersByLedger, TIER_SET_BINDING_RUN_ID = "tiered-store-set-binding", TIER_SET_BINDING_CONNECTOR_ID = "tiered_store_set_binding", RESTORED_SCOPE_RUN_ID = "restored-source-scope", RESTORED_SCOPE_CONNECTOR_ID = "olympus_restored_scope", TIER_MOVE_CONNECTOR_ID = "olympus_tier_move", NON_SYNC_RUN_CONNECTORS_SQL, LAST_SYNC_RUN_SQL, ConnectorStoreLocatorIdentityIndexNotReadyError, PERSONAL_BODY_CHUNKS_PER_PAGE = 128, PERSONAL_BODY_WATCH_EVENTS, EMBEDDING_PROVIDER_UNAVAILABLE_REASON = "embedding_provider_unavailable", EMBEDDING_ITEMS_FAILED_REASON = "embedding_items_failed", CONNECTOR_STORE_EMBEDDING_LEASE_SUFFIX = ".embedding", CONNECTOR_STORE_EMBEDDING_LEASE_WAIT_MS = 120000, CONNECTOR_STORE_VECTOR_SCAN_PAGE_SIZE = 256, CONNECTOR_STORE_VECTOR_POOL_PAGE_SIZE = 512, CONNECTOR_STORE_CURRENT_EMBEDDING_JOINS_AND_FILTER = `
   FROM chunk_embeddings emb
   JOIN chunks c ON c.chunk_pk = emb.chunk_pk
   JOIN items i ON i.item_pk = emb.item_pk
@@ -74327,7 +74329,12 @@ var init_local_index = __esm(() => {
     "application/x-directory",
     "application/vnd.google-apps.folder"
   ]);
-  CONTAINER_MIME_TYPES_SQL = CONTAINER_MIME_TYPES.map((type) => `'${type}'`).join(", ");
+  NON_TEXT_ATTACHMENT_MIME_TYPES = Object.freeze([
+    "application/pkcs7-signature",
+    "application/x-pkcs7-signature",
+    "application/x-tgsticker"
+  ]);
+  NON_SEARCHABLE_MIME_TYPES_SQL = [...CONTAINER_MIME_TYPES, ...NON_TEXT_ATTACHMENT_MIME_TYPES].map((type) => `'${type}'`).join(", ");
   CHUNK_MEDIA_RETRY_BASE_MS = 60 * 60000;
   MEDIA_JUDGE_RETRY_BASE_MS = CHUNK_MEDIA_RETRY_BASE_MS;
   CONNECTOR_STORE_VISIBILITY_TRIGGERS = [
@@ -83085,7 +83092,7 @@ ${parentKey(ref)}`, { ref, origin });
         WHERE ${top === undefined ? `connector_store_fts MATCH ?
           AND connector_store_fts.rank MATCH 'bm25(${CONNECTOR_STORE_FTS_TITLE_WEIGHT}, 1.0)'` : "1"}
           AND i.tombstoned = 0
-          AND LOWER(COALESCE(i.mime_type, '')) NOT IN (${CONTAINER_MIME_TYPES_SQL})
+          AND LOWER(COALESCE(i.mime_type, '')) NOT IN (${NON_SEARCHABLE_MIME_TYPES_SQL})
           ${ftsOptions.contentOnly ? "AND connector_store_fts.chunk_pk IS NOT NULL" : ""}
           ${selectedAccount ? "AND i.account_scope = ?" : ""}
           ${selectedFilters.sql}
@@ -113380,6 +113387,9 @@ async function buildPreparedEvidencePackDetailed(input) {
   if (windowSide > 0 && !input.selectedItems?.length) {
     hydrated = await withConversationWindows(hydrated, input, windowSide, maxCharsPerCandidate);
   }
+  if (!input.selectedItems?.length) {
+    hydrated = filterRedundantConversationEmptyWrappers(hydrated);
+  }
   if (wide)
     maxBytesPerCandidate = evidenceBytesPerCandidate(hydrated.length, input.maxCharsPerCandidate, input.evidenceByteBudget);
   for (const { hit, provenance, provider, content, policyDenied } of hydrated) {
@@ -113895,6 +113905,65 @@ function laneCutShortGaps(degradations, input) {
   }
   return gaps;
 }
+function isNonDocumentChildMime(mimeType) {
+  const mime = mimeType?.trim().toLowerCase() ?? "";
+  if (!mime)
+    return false;
+  return mime.startsWith("image/") || mime.startsWith("video/") || NON_DOCUMENT_CHILD_MIME_EXACT.has(mime);
+}
+function conversationScopeKey(item) {
+  const conversationId = item.providerConversationId?.trim();
+  if (!conversationId)
+    return;
+  return `${item.provider}\x00${item.accountScope ?? ""}\x00${conversationId}`;
+}
+function normalizedCandidateTitle(provenance) {
+  return provenance.citation?.title?.trim().toLowerCase() ?? "";
+}
+function filterRedundantConversationEmptyWrappers(hydrated) {
+  const readableConversations = new Set;
+  const readableConversationTitles = new Set;
+  for (const entry of hydrated) {
+    if (entry.policyDenied || !entry.content)
+      continue;
+    const hasReadableText = entry.content.chunks.length > 0 && (entry.content.storedChunks === undefined || entry.content.storedChunks > 0);
+    if (!hasReadableText)
+      continue;
+    const convKey = conversationScopeKey(entry.hit.sourceItem);
+    if (!convKey)
+      continue;
+    readableConversations.add(convKey);
+    const title = normalizedCandidateTitle(entry.provenance);
+    if (title)
+      readableConversationTitles.add(`${convKey}\x00${title}`);
+  }
+  if (readableConversations.size === 0)
+    return [...hydrated];
+  return hydrated.filter((entry) => {
+    if (entry.policyDenied)
+      return true;
+    const content = entry.content;
+    if (!content)
+      return true;
+    if (content.namesOnly === true || content.contentPrivate === true || content.sizeHeld === true)
+      return true;
+    const hasTablesOrFacts = (content.tables?.length ?? 0) > 0 || (content.facts?.length ?? 0) > 0;
+    const hasStoredText = content.storedChunks !== undefined ? content.storedChunks > 0 : content.chunks.length > 0;
+    if (hasStoredText || hasTablesOrFacts)
+      return true;
+    const item = entry.hit.sourceItem;
+    const convKey = conversationScopeKey(item);
+    if (!convKey || !readableConversations.has(convKey))
+      return true;
+    const title = normalizedCandidateTitle(entry.provenance);
+    if (title && readableConversationTitles.has(`${convKey}\x00${title}`))
+      return false;
+    const isChild = item.parent !== undefined || item.providerItemId.includes(CHILD_ITEM_ID_SEPARATOR);
+    if (isChild && isNonDocumentChildMime(content.mimeType))
+      return false;
+    return true;
+  });
+}
 function extractionGapFor(hit, hasProvider, content) {
   const label = locatorLabel(hit);
   if (content?.coverageGaps?.length)
@@ -113944,7 +114013,7 @@ function trustDomainRank2(trustDomain) {
     return 1;
   return 2;
 }
-var SOURCE_MODEL_POLICY_GAP_SUFFIX = "excluded one candidate from model use under current source policy.", MIN_BYTES_PER_CANDIDATE = 400, utf82, RECENCY_COUNT_CUES, RECENCY_COUNT_SKIP, RECENCY_COUNT_WORDS, RECENCY_TIME_UNITS, MAX_REQUESTED_RECENCY_SEATS = 8, MAX_SEARCH_QUERIES = 3, CONVERSATION_WINDOW_ENV = "OLYMPUS_CONVERSATION_WINDOW", CONVERSATION_WINDOW_HITS = 3, CUT_SHORT_LANES;
+var SOURCE_MODEL_POLICY_GAP_SUFFIX = "excluded one candidate from model use under current source policy.", MIN_BYTES_PER_CANDIDATE = 400, utf82, RECENCY_COUNT_CUES, RECENCY_COUNT_SKIP, RECENCY_COUNT_WORDS, RECENCY_TIME_UNITS, MAX_REQUESTED_RECENCY_SEATS = 8, MAX_SEARCH_QUERIES = 3, CONVERSATION_WINDOW_ENV = "OLYMPUS_CONVERSATION_WINDOW", CONVERSATION_WINDOW_HITS = 3, CUT_SHORT_LANES, NON_DOCUMENT_CHILD_MIME_EXACT;
 var init_evidence_pack = __esm(() => {
   init_read_wide();
   init_keyword_context();
@@ -114003,6 +114072,13 @@ var init_evidence_pack = __esm(() => {
     [KEYWORD_PREPARATION_INCOMPLETE, { suffix: ":keywords", gap: keywordPreparationGap }],
     [RECENT_ITEMS_CUT_SHORT, { suffix: ":recency", gap: recentItemsTimeoutGap }],
     [VISIBILITY_CHECK_CUT_SHORT, { suffix: ":visibility", gap: visibilityCheckTimeoutGap }]
+  ]);
+  NON_DOCUMENT_CHILD_MIME_EXACT = new Set([
+    "application/octet-stream",
+    "application/pkcs7-signature",
+    "application/x-pkcs7-signature",
+    "application/x-tgsticker",
+    "text/calendar"
   ]);
 });
 
@@ -115923,8 +115999,12 @@ function sanitizeReleasedCoverageNotes(unanswered, detail, nonPublicPack) {
     `${contentGaps.length} non-public ${categoryText} gap${contentGaps.length === 1 ? "" : "s"} ` + "affected this answer; " + "raw filenames, paths, and source content were withheld."
   ];
 }
+function isNonFailureCoverageGap(gap) {
+  const trimmed = gap.trim();
+  return trimmed.endsWith("stored text was truncated to fit the evidence budget.") || trimmed.endsWith("the item is a container entry and carries no text of its own.") || trimmed.endsWith("its contents are never read.") || trimmed.endsWith("the owner set this item's folder to Names only; its name is searchable and its contents are not read.") || trimmed.endsWith("this item's contents are marked Private; only its name is in this tier.");
+}
 function isSourceExtractionGap(gap) {
-  return gap !== STARTUP_SEARCH_GAP && gap !== RERANK_FALLBACK_GAP && !isKeywordPreparationGap(gap) && gap.trim().length > 0;
+  return gap !== STARTUP_SEARCH_GAP && gap !== RERANK_FALLBACK_GAP && !isKeywordPreparationGap(gap) && !isNonFailureCoverageGap(gap) && gap.trim().length > 0;
 }
 function safeUnsupportedCoverageGaps(pack, nonPublicPack) {
   const gaps = pack.coverage.extractionGaps.filter(isSourceExtractionGap);

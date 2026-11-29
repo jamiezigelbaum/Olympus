@@ -411,7 +411,16 @@ export const CONTAINER_MIME_TYPES: readonly string[] = Object.freeze([
   'application/x-directory',
   'application/vnd.google-apps.folder',
 ]);
-const CONTAINER_MIME_TYPES_SQL = CONTAINER_MIME_TYPES.map((type) => `'${type}'`).join(', ');
+// Technical signature/sticker attachments carry no human-readable text; keep
+// them out of text search alongside container directories.
+const NON_TEXT_ATTACHMENT_MIME_TYPES: readonly string[] = Object.freeze([
+  'application/pkcs7-signature',
+  'application/x-pkcs7-signature',
+  'application/x-tgsticker',
+]);
+const NON_SEARCHABLE_MIME_TYPES_SQL = [...CONTAINER_MIME_TYPES, ...NON_TEXT_ATTACHMENT_MIME_TYPES]
+  .map((type) => `'${type}'`)
+  .join(', ');
 const VECTOR_BACKEND = 'exact_scan';
 const SQLITE_STORE_ID = 'connector-store';
 export { SQLITE_STORE_ID as CONNECTOR_STORE_SQLITE_STORE_ID };
@@ -16911,7 +16920,7 @@ export class LocalConnectorStore {
         WHERE ${top === undefined ? `connector_store_fts MATCH ?
           AND connector_store_fts.rank MATCH 'bm25(${CONNECTOR_STORE_FTS_TITLE_WEIGHT}, 1.0)'` : '1'}
           AND i.tombstoned = 0
-          AND LOWER(COALESCE(i.mime_type, '')) NOT IN (${CONTAINER_MIME_TYPES_SQL})
+          AND LOWER(COALESCE(i.mime_type, '')) NOT IN (${NON_SEARCHABLE_MIME_TYPES_SQL})
           ${ftsOptions.contentOnly ? 'AND connector_store_fts.chunk_pk IS NOT NULL' : ''}
           ${selectedAccount ? 'AND i.account_scope = ?' : ''}
           ${selectedFilters.sql}
@@ -20584,6 +20593,8 @@ export function createConnectorStoreContentProvider(
       return {
         sensitivity: buildSourceSensitivity({ trustTier: content.trustTier, trustDomain: store.trustDomain }),
         chunks: content.chunks,
+        storedChunks: content.storedChunks,
+        ...(content.mimeType ? { mimeType: content.mimeType } : {}),
         ...(content.chunkHashes ? { chunkHashes: content.chunkHashes } : {}),
         ...(content.truncated ? { truncated: true } : {}),
         ...(coverageGaps.length > 0 ? { coverageGaps } : {}),
