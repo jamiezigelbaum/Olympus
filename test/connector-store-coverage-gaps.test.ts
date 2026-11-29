@@ -340,6 +340,7 @@ describe('connector-store coverage gaps are derived source-agnostically', () => 
         citations: [{ provenance: detail.pack.candidates[0]!.provenance, claim: 'Retro notes.' }],
         unanswered: [
           'Skipped internal.other.corpus: not_requested',
+          'Cited but not stated in the answer: Additional paraphrased summary line.',
           ...detail.pack.coverage.extractionGaps,
         ],
       },

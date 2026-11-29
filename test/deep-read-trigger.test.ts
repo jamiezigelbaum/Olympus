@@ -142,6 +142,11 @@ test('an answered question does not start a job even with cut head seats', async
   const f = await fixture(true);
   try {
     expect(await triggerDeepRead(f.detail, { answer: conclusion, citations: [{ provenance: f.detail.pack.candidates[0]!.provenance, claim: conclusion }], unanswered: [] }, f.jobs, undefined, { autoStart: true })).toEqual({});
+    expect(await triggerDeepRead(f.detail, {
+      answer: conclusion,
+      citations: [{ provenance: f.detail.pack.candidates[0]!.provenance, claim: conclusion }],
+      unanswered: ['Cited but not stated in the answer: A paraphrased detail.'],
+    }, f.jobs)).toEqual({});
     expect(f.jobs.status()).toHaveLength(0);
   } finally { f.store.close(); }
 });

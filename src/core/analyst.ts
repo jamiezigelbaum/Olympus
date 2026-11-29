@@ -33,7 +33,7 @@ import {
 } from './source-index/chunk-selection.ts';
 import { assertEvidencePackModelEligible } from './source-model-policy.ts';
 import { isSecureSensitivity } from './source-index/types.ts';
-import { isNonFailureCoverageGap, laneTimeoutGap, timedOutCorpora } from './source-index/partial-search.ts';
+import { CITED_NOT_STATED_PREFIX, isNonFailureCoverageGap, laneTimeoutGap, timedOutCorpora } from './source-index/partial-search.ts';
 import { providerSourceLabel } from './remote-result.ts';
 import { OperationError } from './operation-error.ts';
 import { evidenceVersionIndex, evidenceVersionsDated, type VersionedEvidenceText } from './evidence-versions.ts';
@@ -1429,8 +1429,8 @@ function reconcileCitations(
     // a gap; a claim with none stated loses its citation.
     if (unstated.length < sentences.length || sentences.length === 0) citations.push(citation);
     gaps.push(...(unstated.length === sentences.length
-      ? unstated.length > 0 ? [`Cited but not stated in the answer: ${claim}`] : []
-      : unstated.map((sentence) => `Cited but not stated in the answer: ${sentence}`)));
+      ? unstated.length > 0 ? [`${CITED_NOT_STATED_PREFIX} ${claim}`] : []
+      : unstated.map((sentence) => `${CITED_NOT_STATED_PREFIX} ${sentence}`)));
   }
 
   if (gaps.length === 0) {

@@ -42,7 +42,7 @@ import { namesOnlyCoverageNote } from '../../core/names-only-coverage.ts';
 import { runWithLocalInferenceGuard } from '../answer-activity.ts';
 import type { Analyst, AnalystCitation, AnalystOptions, AnalystResult, EvidenceCandidate, EvidencePack } from '../../core/contracts.ts';
 import { analystEvidenceFormat, analystPromptBytes, currentAnalystAbortSignal, noEvidenceAnalystResult, runWithAnalystAbortSignal, withPromptBudget, type AnalystEvidenceFormat } from '../../core/analyst.ts';
-import { isKeywordPreparationGap, isNonFailureCoverageGap, partialSearchCoverageNotes, promptFitCoverageGap, RERANK_FALLBACK_GAP, STARTUP_SEARCH_GAP } from '../../core/source-index/partial-search.ts';
+import { CITED_NOT_STATED_PREFIX, isKeywordPreparationGap, isNonFailureCoverageGap, partialSearchCoverageNotes, promptFitCoverageGap, RERANK_FALLBACK_GAP, STARTUP_SEARCH_GAP } from '../../core/source-index/partial-search.ts';
 import { OPENCLAW_DEFAULT_MODEL_LABEL, OPENCLAW_INFER_MAX_PROMPT_BYTES } from '../../core/analyst-openclaw-infer.ts';
 import {
   buildEvidencePackDetailed,
@@ -2877,6 +2877,7 @@ function sanitizeReleasedCoverageNotes(
     if (!trimmed || trimmed === RERANK_FALLBACK_GAP) return false;
     if (isNonFailureCoverageGap(trimmed)) return false;
     if (releasedEvidenceCount > 0 && isKeywordPreparationGap(trimmed)) return false;
+    if (releasedEvidenceCount > 0 && trimmed.startsWith(CITED_NOT_STATED_PREFIX)) return false;
     if (trimmed.startsWith('Skipped ') && trimmed.endsWith(': not_requested')) return false;
     return true;
   });

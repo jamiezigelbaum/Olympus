@@ -27007,7 +27007,7 @@ function partialSearchCoverageNotes(coverage, options = {}) {
     ...coverage.extractionGaps.includes(RERANK_FALLBACK_GAP) ? [RERANK_FALLBACK_GAP] : []
   ];
 }
-var SEMANTIC_TIMEOUT_REASONS, PREFIX = "Ran out of time searching by meaning: ", KEYWORD_PREPARATION_INCOMPLETE = "keyword_preparation_incomplete", STARTUP_SEARCH_GAP = "Olympus was still starting when you asked, so the search took longer.", RERANK_FALLBACK_GAP = "The search could not reorder results by relevance this time because that step did not finish. The best source may be missing, and asking again may help.", KEYWORDS_PREFIX = "Keyword preparation unfinished for ", RECENT_ITEMS_CUT_SHORT = "recent_items_cut_short", RECENT_PREFIX = "Ran out of time reading the newest items in ", VISIBILITY_CHECK_CUT_SHORT = "visibility_check_cut_short", UNCHECKED_PREFIX = "Ran out of time checking the privacy of matches in ";
+var SEMANTIC_TIMEOUT_REASONS, PREFIX = "Ran out of time searching by meaning: ", KEYWORD_PREPARATION_INCOMPLETE = "keyword_preparation_incomplete", CITED_NOT_STATED_PREFIX = "Cited but not stated in the answer:", STARTUP_SEARCH_GAP = "Olympus was still starting when you asked, so the search took longer.", RERANK_FALLBACK_GAP = "The search could not reorder results by relevance this time because that step did not finish. The best source may be missing, and asking again may help.", KEYWORDS_PREFIX = "Keyword preparation unfinished for ", RECENT_ITEMS_CUT_SHORT = "recent_items_cut_short", RECENT_PREFIX = "Ran out of time reading the newest items in ", VISIBILITY_CHECK_CUT_SHORT = "visibility_check_cut_short", UNCHECKED_PREFIX = "Ran out of time checking the privacy of matches in ";
 var init_partial_search = __esm(() => {
   SEMANTIC_TIMEOUT_REASONS = new Set(["vector_scan_deadline_exceeded", "vector_scan_store_busy"]);
 });
@@ -29476,7 +29476,7 @@ function reconcileCitations(draft, answer, candidateCount) {
     const unstated = sentences.filter((sentence) => !sentenceIsStated(sentence, stated));
     if (unstated.length < sentences.length || sentences.length === 0)
       citations.push(citation);
-    gaps.push(...unstated.length === sentences.length ? unstated.length > 0 ? [`Cited but not stated in the answer: ${claim}`] : [] : unstated.map((sentence) => `Cited but not stated in the answer: ${sentence}`));
+    gaps.push(...unstated.length === sentences.length ? unstated.length > 0 ? [`${CITED_NOT_STATED_PREFIX} ${claim}`] : [] : unstated.map((sentence) => `${CITED_NOT_STATED_PREFIX} ${sentence}`));
   }
   if (gaps.length === 0) {
     return answer === draft.answer ? draft : { ...draft, answer };
@@ -114209,7 +114209,8 @@ var init_deep_read_refused = __esm(() => {
 
 // src/workers/source-index/deep-read-trigger.ts
 async function triggerDeepRead(detail, result, jobs, onSkippedTooLong, options = {}) {
-  if (result.unanswered.length === 0 && result.citations.length > 0)
+  const actionableUnanswered = result.unanswered.filter((gap) => !gap.trim().startsWith(CITED_NOT_STATED_PREFIX));
+  if (actionableUnanswered.length === 0 && result.citations.length > 0)
     return {};
   const cited = new Set(result.citations.map((citation) => citation.provenance.sourceItem.localItemId));
   const headSeats = (detail.truncatedCandidateIndexes ?? []).flatMap((seat) => {
@@ -114264,6 +114265,7 @@ async function triggerDeepRead(detail, result, jobs, onSkippedTooLong, options =
 }
 var AUTOMATIC_READ_MAX_SECONDS = 900;
 var init_deep_read_trigger = __esm(() => {
+  init_partial_search();
   init_deep_read_refused();
 });
 
@@ -116110,6 +116112,8 @@ function sanitizeReleasedCoverageNotes(unanswered, detail, nonPublicPack, releas
     if (isNonFailureCoverageGap(trimmed))
       return false;
     if (releasedEvidenceCount > 0 && isKeywordPreparationGap(trimmed))
+      return false;
+    if (releasedEvidenceCount > 0 && trimmed.startsWith(CITED_NOT_STATED_PREFIX))
       return false;
     if (trimmed.startsWith("Skipped ") && trimmed.endsWith(": not_requested"))
       return false;

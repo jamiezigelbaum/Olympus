@@ -1,5 +1,6 @@
 import type { AnalystResult } from '../../core/contracts.ts';
 import type { EvidencePackBuildDetail } from '../../core/evidence-pack.ts';
+import { CITED_NOT_STATED_PREFIX } from '../../core/source-index/partial-search.ts';
 import { RESERVED_HEAD_SEATS } from '../../core/source-index/retrieval.ts';
 import { DeepReadRefused } from '../../core/deep-read-refused.ts';
 import type { DeepReadJobs } from '../engine/runtime/deep-read-jobs.ts';
@@ -29,7 +30,10 @@ export async function triggerDeepRead(
   onSkippedTooLong?: (sectionsTotal: number) => void,
   options: { autoStart?: boolean } = {},
 ): Promise<DeepReadTriggerResult> {
-  if (result.unanswered.length === 0 && result.citations.length > 0) return {};
+  const actionableUnanswered = result.unanswered.filter(
+    (gap) => !gap.trim().startsWith(CITED_NOT_STATED_PREFIX),
+  );
+  if (actionableUnanswered.length === 0 && result.citations.length > 0) return {};
   const cited = new Set(result.citations.map(citation => citation.provenance.sourceItem.localItemId));
   const headSeats = (detail.truncatedCandidateIndexes ?? []).flatMap(seat => {
     const candidate = detail.pack.candidates[seat];

@@ -21421,6 +21421,7 @@ var init_deep_read_refused = () => {};
 
 // src/workers/source-index/deep-read-trigger.ts
 var init_deep_read_trigger = __esm(() => {
+  init_partial_search();
   init_deep_read_refused();
 });
 // src/workers/source-index/analyst-answer.ts
