@@ -34,6 +34,7 @@ import {
 import { assertEvidencePackModelEligible } from './source-model-policy.ts';
 import { isSecureSensitivity } from './source-index/types.ts';
 import { isNonFailureCoverageGap, laneTimeoutGap, timedOutCorpora } from './source-index/partial-search.ts';
+import { providerSourceLabel } from './remote-result.ts';
 import { OperationError } from './operation-error.ts';
 import { evidenceVersionIndex, evidenceVersionsDated, type VersionedEvidenceText } from './evidence-versions.ts';
 
@@ -792,7 +793,11 @@ function formatCompactCandidate(
   const when = authored || updated;
   if (when) details.push(`date: ${when}`);
   if (authored && updated && updated !== authored) details.push(`updated: ${updated}`);
-  const source = citation?.sourceLabel?.trim();
+  const rawSource = citation?.sourceLabel?.trim();
+  const mappedSource = rawSource ? providerSourceLabel(rawSource) : undefined;
+  const source = mappedSource && mappedSource.toLowerCase() !== rawSource!.toLowerCase()
+    ? mappedSource
+    : rawSource;
   if (source && source !== title) details.push(`source: ${compactSourceText(source)}`);
   // The whole locator, never split into folder and name: a "where is it"
   // answer quotes the path or link as one string (eval rerun 39).
@@ -1479,16 +1484,84 @@ function absorbStatedText(stated: StatedText, text: string): void {
   for (const key of sentenceKeys(text)) stated.sentences.add(key);
 }
 
+function isLeadingListOrdinal(token: string): boolean {
+  if (token.length < 2 || (!token.endsWith('.') && !token.endsWith(')'))) return false;
+  for (let index = 0; index < token.length - 1; index += 1) {
+    const char = token[index]!;
+    if (char < '0' || char > '9') return false;
+  }
+  return true;
+}
+
+function stripLeadingListPrefix(sentence: string): string | undefined {
+  for (const marker of ['- ', '* ', '• ']) {
+    if (sentence.startsWith(marker)) {
+      const rest = sentence.slice(marker.length).trim();
+      return rest || undefined;
+    }
+  }
+  const space = sentence.indexOf(' ');
+  if (space > 1 && isLeadingListOrdinal(sentence.slice(0, space))) {
+    const rest = sentence.slice(space + 1).trim();
+    return rest || undefined;
+  }
+  return undefined;
+}
+
+// Strip evidence-index citation markers such as " [1]" or " [2, 4]" from a
+// sentence key so an answer citing "[1]" inline still matches its verbatim
+// citation claim without triggering false claim-folding or dropped receipts.
+function stripCitationBrackets(text: string): string {
+  let out = '';
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] === '[' && (index === 0 || text[index - 1] === ' ')) {
+      let end = index + 1;
+      let hasDigit = false;
+      let valid = true;
+      while (end < text.length && text[end] !== ']') {
+        const char = text[end]!;
+        if (char >= '0' && char <= '9') hasDigit = true;
+        else if (char !== ',' && char !== ' ') { valid = false; break; }
+        end += 1;
+      }
+      if (valid && hasDigit && end < text.length && text[end] === ']') {
+        const next = text[end + 1];
+        if (out.endsWith(' ') && (next === undefined || next === ' ' || next === '.' || next === ',' || next === ';' || next === ':' || next === '!' || next === '?')) {
+          out = out.slice(0, -1);
+        }
+        index = end + 1;
+        continue;
+      }
+    }
+    out += text[index]!;
+    index += 1;
+  }
+  return compactSourceText(out);
+}
+
 function sentenceTexts(text: string): string[] {
   const sentences: string[][] = [];
-  let sentenceInitial = true;
-  for (const rawToken of compactSourceText(text).split(' ')) {
-    if (!rawToken) continue;
-    if (sentences.length === 0 || sentenceInitial) sentences.push([]);
-    sentences[sentences.length - 1]!.push(rawToken);
-    sentenceInitial = endsSentence(rawToken);
+  for (const rawLine of text.split('\n')) {
+    const compacted = compactSourceText(rawLine);
+    if (!compacted) continue;
+    const lineTokens = compacted.split(' ');
+    let sentenceInitial: boolean = true;
+    for (let index = 0; index < lineTokens.length; index += 1) {
+      const rawToken = lineTokens[index]!;
+      if (!rawToken) continue;
+      if (sentences.length === 0 || sentenceInitial) sentences.push([]);
+      sentences[sentences.length - 1]!.push(rawToken);
+      const isListPrefix: boolean = sentenceInitial && index + 1 < lineTokens.length && isLeadingListOrdinal(rawToken);
+      sentenceInitial = !isListPrefix && endsSentence(rawToken);
+    }
   }
   return sentences.map((tokens) => tokens.join(' '));
+}
+
+function canonicalSentenceKey(sentence: string): string {
+  const stripped = stripCitationBrackets(sentence);
+  return stripped.endsWith('.') ? stripped.slice(0, -1) : stripped;
 }
 
 function sentenceKeys(text: string): string[] {
@@ -1497,14 +1570,25 @@ function sentenceKeys(text: string): string[] {
   // "!" can be a factorial ("The result is 5!"), "?" withdraws the assertion,
   // a second "." belongs to an ellipsis, and every interior mark can change
   // the proposition, so all of those stay in the key.
-  return sentenceTexts(text).map((key) => key.endsWith('.') ? key.slice(0, -1) : key);
+  const keys: string[] = [];
+  for (const sentence of sentenceTexts(text)) {
+    const key = canonicalSentenceKey(sentence);
+    if (!key) continue;
+    keys.push(key);
+    const withoutList = stripLeadingListPrefix(key);
+    if (withoutList) keys.push(withoutList);
+  }
+  return keys;
 }
 
 // One sentence of a claim is stated exactly when the answer carries it
 // verbatim (sentenceKeys): nothing looser is safe, since shared words, case
 // and punctuation can each change the proposition.
 function sentenceIsStated(sentence: string, stated: StatedText): boolean {
-  return stated.sentences.has(sentence.endsWith('.') ? sentence.slice(0, -1) : sentence);
+  const key = canonicalSentenceKey(sentence);
+  if (stated.sentences.has(key)) return true;
+  const withoutList = stripLeadingListPrefix(key);
+  return withoutList !== undefined && stated.sentences.has(withoutList);
 }
 
 // A claim splits into the facts it carries — the tokens the system prompt
@@ -1662,24 +1746,7 @@ function trimTokenEdgePunctuation(token: string): string {
 }
 
 function countAnswerSentences(answer: string): number {
-  const text = compactSourceText(answer);
-  let sentences = 0;
-  let pending = false;
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index]!;
-    if (char === '.' || char === '!' || char === '?') {
-      // A period inside a value ("7.2", "plan.pdf") is not a sentence end; only
-      // a terminator at the end of the text or before a space is.
-      const next = text[index + 1];
-      if (pending && (next === undefined || next === ' ')) {
-        sentences += 1;
-        pending = false;
-      }
-      continue;
-    }
-    if (char !== ' ') pending = true;
-  }
-  return pending ? sentences + 1 : sentences;
+  return sentenceTexts(answer).length;
 }
 
 // Coverage is first-class: extraction gaps and skipped corpora are always

@@ -27012,6 +27012,1681 @@ var init_partial_search = __esm(() => {
   SEMANTIC_TIMEOUT_REASONS = new Set(["vector_scan_deadline_exceeded", "vector_scan_store_busy"]);
 });
 
+// src/core/source-item-read.ts
+function parseSourceItemReadResult(value) {
+  const fail = () => {
+    throw new OperationError("source_index_error", "Invalid source item read result.");
+  };
+  if (!value || typeof value !== "object")
+    return fail();
+  const r = value;
+  const integer = (n, min) => typeof n === "number" && Number.isSafeInteger(n) && n >= min ? n : fail();
+  if (!Array.isArray(r.pages) || r.pages.length > 3 || !Array.isArray(r.couldNotRead))
+    return fail();
+  const pages = r.pages.map((p) => {
+    if (!p || typeof p !== "object")
+      return fail();
+    const entry = p;
+    if (typeof entry.text !== "string" || entry.text.length > 12000)
+      return fail();
+    return { page: integer(entry.page, 1), text: entry.text };
+  });
+  const couldNotRead = r.couldNotRead.map((code) => typeof code === "string" && SOURCE_ITEM_READ_REFUSALS.includes(code) ? code : fail());
+  if (couldNotRead.some((code) => code !== "window_judging") && pages.length > 0)
+    return fail();
+  if (r.coverageNote !== undefined && typeof r.coverageNote !== "string")
+    return fail();
+  return {
+    pages,
+    totalPages: integer(r.totalPages, 0),
+    totalChars: integer(r.totalChars, 0),
+    couldNotRead,
+    ...r.coverageNote === undefined ? {} : { coverageNote: r.coverageNote },
+    ...r.nextPage === undefined ? {} : { nextPage: integer(r.nextPage, 1) },
+    ...r.etaSeconds === undefined ? {} : { etaSeconds: integer(r.etaSeconds, 0) }
+  };
+}
+var SOURCE_ITEM_READ_REFUSALS;
+var init_source_item_read = __esm(() => {
+  init_operation_error();
+  SOURCE_ITEM_READ_REFUSALS = [
+    "held_until_judged",
+    "content_private",
+    "names_only",
+    "not_in_scope",
+    "extraction_pending",
+    "window_judging",
+    "not_personal",
+    "reading_on_demand",
+    "on_demand_capped"
+  ];
+});
+
+// src/core/app-release-capture.ts
+import { AsyncLocalStorage as AsyncLocalStorage7 } from "node:async_hooks";
+function privateQuestionKey(ref) {
+  if (!ref || typeof ref !== "object")
+    return;
+  const { id, generation } = ref;
+  if (typeof id !== "string" || !id || id.length > 128)
+    return;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1)
+    return;
+  return `${id}#${generation}`;
+}
+function createReleaseCapture() {
+  return { heldBack: 0 };
+}
+function runWithReleaseCapture(capture, fn) {
+  return storage2.run(capture, fn);
+}
+function noteReleasedItems(items, heldBack = 0, withheld = false) {
+  const capture = storage2.getStore();
+  if (!capture)
+    return;
+  capture.items = items.map((item) => ({ ...item }));
+  capture.heldBack = Math.max(0, Math.floor(Number.isFinite(heldBack) ? heldBack : 0));
+  capture.withheld = withheld;
+}
+function boundedString(value, max) {
+  if (typeof value !== "string")
+    return;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, max) : undefined;
+}
+function releasedTierOf(trustDomain) {
+  if (trustDomain === "public_safe")
+    return "public";
+  if (trustDomain === "internal")
+    return "personal";
+  return "private";
+}
+function releasedItemFromEvidence(evidence, source, title) {
+  const shownTitle = boundedString(title, TITLE_MAX);
+  const corpusId = boundedString(evidence.corpus_id, ID_MAX);
+  const provider = boundedString(evidence.provider, ID_MAX);
+  const accountScope = boundedString(evidence.account_scope, ID_MAX);
+  const providerItemId = boundedString(evidence.provider_item_id, ID_MAX);
+  const providerConversationId = boundedString(evidence.provider_conversation_id, ID_MAX);
+  const locator = boundedString(evidence.uri, ID_MAX);
+  return {
+    source: boundedString(source, 80) ?? "Other source",
+    ...shownTitle ? { title: shownTitle } : {},
+    tier: releasedTierOf(evidence.trust_domain),
+    ...corpusId ? { corpusId } : {},
+    ...provider ? { provider } : {},
+    ...accountScope ? { accountScope } : {},
+    ...providerItemId ? { providerItemId } : {},
+    ...providerConversationId ? { providerConversationId } : {},
+    ...locator ? { locator } : {}
+  };
+}
+function appConnectionOf(caller) {
+  if (!caller || caller.surface === "cli")
+    return;
+  const display = boundedString(caller.displayName, 80);
+  const id = boundedString(caller.connectionId, 128);
+  if (caller.surface === "remote") {
+    const known = caller.provider ? PROVIDER_APP_NAMES[caller.provider] : undefined;
+    return { ...id ? { id } : {}, name: known ?? display ?? "An AI app", kind: "app" };
+  }
+  return { ...id ? { id } : {}, name: display ?? "An agent", kind: "agent" };
+}
+function setPrivateAnswerCompletionHook(next) {
+  completionHook = next;
+}
+function notePrivateAnswerCompleted(ref) {
+  try {
+    const key = privateQuestionKey(ref);
+    if (!key)
+      return;
+    completedPrivateAnswers.add(key);
+    while (completedPrivateAnswers.size > COMPLETED_MAX)
+      completedPrivateAnswers.delete(completedPrivateAnswers.values().next().value);
+    completionHook?.(key);
+  } catch {}
+}
+function notePrivateQuestion(ref) {
+  const capture = storage2.getStore();
+  if (capture && ref && privateQuestionKey(ref))
+    capture.privateQuestion = { id: ref.id, generation: ref.generation };
+}
+function setAppReleaseRecorder(next) {
+  recorder = next;
+}
+function recordAppRequest(input) {
+  try {
+    const write = recorder ?? input.fallback;
+    if (!write)
+      return;
+    const connection = appConnectionOf(input.caller);
+    const question = boundedString(input.question, 2000);
+    if (!connection || !question || input.capture.items === undefined)
+      return;
+    const withheld = input.withheldAfter === true || input.capture.withheld === true;
+    const privateQuestionKeyOf = privateQuestionKey(input.privateQuestion ?? input.capture.privateQuestion);
+    write({
+      at: (input.now ?? Date.now)(),
+      connection,
+      question,
+      items: withheld ? [] : input.capture.items,
+      heldBack: input.capture.heldBack + (withheld ? input.capture.items.length : 0),
+      answeredPrivately: privateQuestionKeyOf !== undefined && completedPrivateAnswers.has(privateQuestionKeyOf),
+      withheld,
+      ...privateQuestionKeyOf ? { privateQuestionKey: privateQuestionKeyOf } : {}
+    });
+  } catch {}
+}
+function rememberJobQuestion(jobId, question, now = Date.now()) {
+  if (typeof jobId !== "string" || typeof question !== "string" || !jobId || !question.trim())
+    return;
+  for (const [key, entry] of jobQuestions)
+    if (entry.expires <= now)
+      jobQuestions.delete(key);
+  jobQuestions.set(jobId, { question: question.trim().slice(0, 2000), expires: now + JOB_QUESTION_TTL_MS });
+  while (jobQuestions.size > JOB_QUESTIONS_MAX)
+    jobQuestions.delete(jobQuestions.keys().next().value);
+}
+function jobQuestion(jobId, now = Date.now()) {
+  if (typeof jobId !== "string")
+    return;
+  const entry = jobQuestions.get(jobId);
+  if (!entry || entry.expires <= now)
+    return;
+  return entry.question;
+}
+function forgetJobQuestions() {
+  jobQuestions.clear();
+  completedPrivateAnswers.clear();
+}
+function sourceAnswerQuestion(name, args, status, jobId) {
+  if (name === "source_answer") {
+    const question = typeof args.question === "string" ? args.question : undefined;
+    if (status === "working")
+      rememberJobQuestion(jobId, question);
+    return question;
+  }
+  if (name === "source_answer_result")
+    return jobQuestion(args.job_id);
+  return;
+}
+function recordRemoteOperation(input) {
+  const { operation, args, output } = input;
+  if (operation !== "source_answer" && operation !== "source_answer_result")
+    return;
+  const question = sourceAnswerQuestion(operation, args, output.status, output.job_id);
+  if (output.kind !== "source_answer" || output.status !== "answered" && output.status !== "withheld")
+    return;
+  recordAppRequest({
+    caller: input.caller,
+    question,
+    capture: input.privateQuestion ? { ...input.capture, heldBack: Math.max(1, input.capture.heldBack) } : input.capture,
+    privateQuestion: input.privateQuestion
+  });
+}
+var storage2, TITLE_MAX = 300, ID_MAX = 512, PROVIDER_APP_NAMES, recorder, completionHook, COMPLETED_MAX = 512, completedPrivateAnswers, JOB_QUESTIONS_MAX = 256, JOB_QUESTION_TTL_MS, jobQuestions;
+var init_app_release_capture = __esm(() => {
+  storage2 = new AsyncLocalStorage7;
+  PROVIDER_APP_NAMES = {
+    openai: "ChatGPT",
+    anthropic: "Claude",
+    xai: "Grok",
+    meta: "Meta AI"
+  };
+  completedPrivateAnswers = new Set;
+  JOB_QUESTION_TTL_MS = 30 * 60000;
+  jobQuestions = new Map;
+});
+
+// src/core/parent-label.ts
+function candidateNamesCeiling(candidate) {
+  if (isSecureSensitivity(candidate))
+    return "private";
+  return candidate.trustDomain === "public_safe" ? "public" : "personal";
+}
+function parentNamesMayTravel(names, ceiling) {
+  return TIER_RANK[names] <= TIER_RANK[ceiling];
+}
+function flattened(value, max) {
+  if (typeof value !== "string")
+    return;
+  let text = "";
+  let pendingSpace = false;
+  for (const char of value) {
+    const code = char.codePointAt(0);
+    const blank = code <= 32 || code >= 127 && code <= 160 || code === 8232 || code === 8233;
+    if (blank) {
+      pendingSpace = text.length > 0;
+      continue;
+    }
+    if (pendingSpace)
+      text += " ";
+    pendingSpace = false;
+    text += char;
+  }
+  if (!text)
+    return;
+  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+}
+function labelDate(value) {
+  if (typeof value !== "string")
+    return;
+  const at = Date.parse(value);
+  if (!Number.isFinite(at))
+    return;
+  const date = new Date(at);
+  return `${date.getUTCDate()} ${MONTHS2[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+}
+function parentLabelText(names) {
+  const subject = flattened(names.subject, SUBJECT_MAX_CHARS);
+  const sender = flattened(names.sender, SENDER_MAX_CHARS);
+  const date = labelDate(names.authoredAt);
+  const who = [subject ? `'${subject}'` : undefined, sender ? `from ${sender}` : undefined].filter(Boolean).join(" ");
+  const label = date ? who ? `${who}, ${date}` : date : who;
+  if (!label)
+    return;
+  return label.length > PARENT_LABEL_MAX_CHARS ? `${label.slice(0, PARENT_LABEL_MAX_CHARS - 1).trimEnd()}…` : label;
+}
+function citationTitleWithParent(title, parentLabel) {
+  const label = flattened(parentLabel, PARENT_LABEL_MAX_CHARS);
+  const own = title?.trim();
+  if (!label)
+    return own || undefined;
+  return own ? `${own}, in ${label}` : `In ${label}`;
+}
+function conversationCitationTitle(title, conversationLabel, authorLabel) {
+  if (!conversationLabel)
+    return title;
+  const conversation = `Conversation: ${conversationLabel}`;
+  return [
+    authorLabel ? `From ${authorLabel}` : undefined,
+    title === conversationLabel ? undefined : title,
+    conversation
+  ].filter(Boolean).join(" · ");
+}
+function applyParentLabels(candidates, corpusIds, resolver, scope) {
+  const unchanged = { candidates: [...candidates], dependencies: [] };
+  if (!resolver || candidates.length === 0)
+    return unchanged;
+  let parents;
+  try {
+    parents = resolver(candidates.map((candidate, index) => ({
+      corpusId: corpusIds[index] ?? "",
+      sourceItem: candidate.provenance.sourceItem
+    })), (id) => namesCorpusInScope(id, scope));
+  } catch {
+    return unchanged;
+  }
+  if (parents.length !== candidates.length)
+    return unchanged;
+  const dependencies = [];
+  const labelled = candidates.map((candidate, index) => {
+    const parent = parents[index];
+    if (!parent)
+      return candidate;
+    if (!parentNamesMayTravel(parent.tier, candidateNamesCeiling(candidate)))
+      return candidate;
+    if (!namesCorpusInScope(parent.corpusId, scope))
+      return candidate;
+    const label = parentLabelText(parent);
+    if (!label)
+      return candidate;
+    dependencies.push({
+      candidateIndex: index,
+      corpusId: parent.corpusId,
+      parent: parent.identity,
+      private: parent.tier === "private"
+    });
+    return {
+      ...candidate,
+      provenance: {
+        ...candidate.provenance,
+        citation: { ...candidate.provenance.citation, parentLabel: label }
+      }
+    };
+  });
+  return { candidates: labelled, dependencies };
+}
+function namesCorpusInScope(corpusId, scope) {
+  if (!corpusId || scope.excludedCorpusIds?.has(corpusId))
+    return false;
+  if (scope.allowedCorpusIds && !scope.allowedCorpusIds.includes(corpusId))
+    return false;
+  const domain = scope.domainOf(corpusId);
+  return domain !== undefined && scope.allowedTrustDomains.includes(domain);
+}
+function parentLabelReleaseInputs(dependencies) {
+  const seen = new Map;
+  for (const dependency of dependencies) {
+    const { parent } = dependency;
+    const key = JSON.stringify([dependency.corpusId, parent.provider, parent.accountScope, parent.providerConversationId ?? "", parent.providerItemId]);
+    const existing = seen.get(key);
+    if (existing) {
+      if (dependency.private)
+        existing.privateAtAnswer = true;
+      continue;
+    }
+    seen.set(key, {
+      corpusId: dependency.corpusId,
+      provider: parent.provider,
+      accountScope: parent.accountScope,
+      providerItemId: parent.providerItemId,
+      ...parent.providerConversationId ? { providerConversationId: parent.providerConversationId } : {},
+      privateAtAnswer: dependency.private,
+      layer: "names",
+      dependency: "parent_label"
+    });
+  }
+  return [...seen.values()];
+}
+var TIER_RANK, PARENT_LABEL_MAX_CHARS = 160, SUBJECT_MAX_CHARS = 90, SENDER_MAX_CHARS = 40, MONTHS2;
+var init_parent_label = __esm(() => {
+  init_types();
+  TIER_RANK = { public: 0, personal: 1, private: 2 };
+  MONTHS2 = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December"
+  ];
+});
+
+// src/core/secret-location-note.ts
+function secretLocationCoverageNote(count) {
+  return `${count} Secret(s) matched by location only; their contents are never read into an answer.`;
+}
+function secretLocationAnswer(locations) {
+  if (locations.length === 0)
+    return "";
+  const lead = locations.length === 1 ? "A matching item is stored as a Secret, so Olympus never shows it to an AI, this one included. Open it on this Mac:" : `${locations.length} matching items are stored as Secrets, so Olympus never shows them to an AI, this one included. Open them on this Mac:`;
+  return [lead, ...locations.map((location) => `- ${location.where}`)].join(`
+`);
+}
+function withoutSecretLocationCoverageNotes(answer) {
+  const lines = answer.split(`
+`);
+  if (!lines.some((line) => NOTE_LINE.test(line)))
+    return answer;
+  const kept = lines.filter((line) => !NOTE_LINE.test(line));
+  const heading = kept.lastIndexOf(NOTES_HEADING);
+  if (heading !== -1 && kept.slice(heading + 1).every((line) => !line.startsWith("- "))) {
+    const start = heading > 0 && kept[heading - 1] === "" ? heading - 1 : heading;
+    kept.splice(start, heading + 1 - start);
+  }
+  return kept.join(`
+`).replace(/\s+$/, "");
+}
+var NOTE_LINE, NOTES_HEADING = "Coverage notes:";
+var init_secret_location_note = __esm(() => {
+  NOTE_LINE = /^- \d+ Secret\(s\) matched by location only; their contents are never read into an answer\.$/;
+});
+
+// src/core/privacy-backlog-coverage.ts
+function privacyBacklogCoverageNote(pendingItems, audience = "remote") {
+  if (pendingItems === undefined || !Number.isSafeInteger(pendingItems) || pendingItems <= 0)
+    return;
+  const one = pendingItems === 1;
+  if (audience === "local") {
+    return `Olympus is still checking ${pendingItems} new item${one ? "" : "s"} for privacy. ` + `Until then ${one ? "it is" : "they are"} found by exact words only, not by meaning. ` + "This can take a while on this computer.";
+  }
+  return `Olympus is still checking ${pendingItems} new item${one ? "" : "s"} for privacy before ${one ? "it" : "they"} can be searched. ` + "This can take a while on this computer.";
+}
+function withCoverageNote(answer, note) {
+  if (!note)
+    return answer;
+  if (/\n\nCoverage notes:\n(- [^\n]*\n?)+$/.test(answer))
+    return `${answer.replace(/\s+$/, "")}
+- ${note}`;
+  return `${answer.replace(/\s+$/, "")}
+
+Coverage notes:
+- ${note}`;
+}
+
+// src/core/follow-up.ts
+import { randomBytes as randomBytes8 } from "node:crypto";
+function weakSearch(input) {
+  if (input.cutShort)
+    return { weak: false };
+  if (input.citations === 0)
+    return { weak: true, reason: "no_citations" };
+  const bars = input.bars ?? FOLLOW_UP_WEAK_BARS;
+  const strength = input.strength;
+  if (strength?.rerankBest === undefined || strength.conceptShareBest === undefined)
+    return { weak: false };
+  const below = strength.rerankBest < bars.rerankScore && strength.conceptShareBest < bars.conceptShare && (strength.vectorMarginBest === undefined || strength.vectorMarginBest < bars.vectorMargin);
+  return below ? { weak: true, reason: "low_relevance" } : { weak: false };
+}
+function searchCutShort(input) {
+  return input.skippedReasons.some((reason) => reason === "lane_timeout") || input.degradationReasons.some((reason) => CUT_SHORT_REASONS.has(reason));
+}
+function followUpScopeOptions(candidates) {
+  const groups = new Map;
+  const add = (kind, key, index, init) => {
+    const id = `${kind}\x00${key}`;
+    const group = groups.get(id) ?? { kind, key, corpora: new Set, members: [], ...init };
+    group.corpora.add(candidates[index].corpusId);
+    group.members.push(index);
+    groups.set(id, group);
+  };
+  candidates.forEach((candidate, index) => {
+    if (!candidate.namesReleasable)
+      return;
+    const source = labelName(candidate.source) ?? "Other source";
+    add("source", source, index, { name: source, source, scope: (corpora) => ({ corpus_ids: corpora }) });
+    const conversation = labelName(candidate.conversationLabel);
+    const conversationId = candidate.conversationId?.trim();
+    if (conversation && conversationId) {
+      add("conversation", `${candidate.corpusId}\x00${conversationId}`, index, {
+        name: conversation,
+        source,
+        scope: (corpora) => ({ corpus_ids: corpora, conversation_id: conversationId })
+      });
+    }
+    const author = labelName(candidate.authorLabel);
+    if (author) {
+      add("author", `${source}\x00${author.toLowerCase()}`, index, {
+        name: author,
+        source,
+        scope: (corpora) => ({ corpus_ids: corpora, sender_label: author })
+      });
+    }
+    const year = yearOf(candidate.authoredAt);
+    if (year !== undefined) {
+      add("year", String(year), index, {
+        name: String(year),
+        source,
+        scope: () => ({ authored_after: `${year}-01-01T00:00:00.000Z`, authored_before: `${year}-12-31T23:59:59.999Z` })
+      });
+    }
+  });
+  const ranked = [...groups.values()].sort((left, right) => right.members.length - left.members.length || KIND_ORDER[left.kind] - KIND_ORDER[right.kind] || left.key.localeCompare(right.key));
+  const chosen = [];
+  const seen = new Set;
+  for (const group of ranked) {
+    if (chosen.length >= FOLLOW_UP_MAX_OPTIONS)
+      break;
+    const memberKey = group.members.join(",");
+    if (seen.has(memberKey))
+      continue;
+    const years = group.members.flatMap((index) => {
+      const year = yearOf(candidates[index].authoredAt);
+      return year === undefined ? [] : [year];
+    });
+    const label = optionLabel(group.kind, group.name, group.source, group.members.length, years);
+    if (!label)
+      continue;
+    seen.add(memberKey);
+    chosen.push({ kind: group.kind, label, scope: group.scope([...group.corpora].sort()), members: [...group.members] });
+  }
+  return chosen;
+}
+function followUpQuestion(options) {
+  if (options.length === 0)
+    return;
+  const question = `I didn't find a clear answer. Possible places: ${options.map((option) => option.label).join("; ")}. ` + "Which should I look in, or which person or period?";
+  return secretLabelsInText(question).length > 0 ? undefined : question;
+}
+function buildFollowUp(candidates) {
+  const options = followUpScopeOptions(candidates);
+  const question = followUpQuestion(options);
+  if (!question)
+    return;
+  return {
+    followUp: { question, options: options.map((option) => ({ label: option.label, narrow: issueNarrowHandle(option.scope) })) },
+    contributors: [...new Set(options.flatMap((option) => option.members))].sort((a, b) => a - b)
+  };
+}
+function optionLabel(kind, name, source, count, years) {
+  const items = `${count} ${count === 1 ? "item" : "items"}`;
+  const span = yearSpan(years);
+  const detail = span ? `${items}, ${span}` : items;
+  const label = kind === "conversation" ? `${name} in ${source} (${detail})` : kind === "author" ? `${source} from ${name} (${detail})` : kind === "source" ? `${source} (${detail})` : `${name} (${items})`;
+  return secretLabelsInText(label).length > 0 ? undefined : label;
+}
+function yearSpan(years) {
+  if (years.length === 0)
+    return;
+  const first = Math.min(...years);
+  const last = Math.max(...years);
+  return first === last ? String(first) : `${first} to ${last}`;
+}
+function yearOf(value) {
+  if (!value)
+    return;
+  const time = Date.parse(value);
+  if (!Number.isFinite(time))
+    return;
+  const year = new Date(time).getUTCFullYear();
+  return year >= 1970 && year <= 9999 ? year : undefined;
+}
+function labelName(value) {
+  if (typeof value !== "string")
+    return;
+  const line = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
+  if (!line || secretLabelsInText(value).length > 0)
+    return;
+  const bounded = line.length > LABEL_NAME_MAX_CHARS ? `${line.slice(0, LABEL_NAME_MAX_CHARS - 1).trimEnd()}…` : line;
+  return secretLabelsInText(bounded).length > 0 ? undefined : bounded;
+}
+function isNarrowHandle(value) {
+  return typeof value === "string" && NARROW_HANDLE_PATTERN.test(value);
+}
+function issueNarrowHandle(scope) {
+  const now = clock();
+  for (const [handle, entry] of narrowHandles) {
+    if (entry.expiresAt <= now)
+      narrowHandles.delete(handle);
+  }
+  while (narrowHandles.size >= NARROW_HANDLE_CAPACITY)
+    narrowHandles.delete(narrowHandles.keys().next().value);
+  const handle = `fu_${randomBytes8(18).toString("base64url")}`;
+  narrowHandles.set(handle, { scope: copyScope(scope), expiresAt: now + NARROW_HANDLE_LIFETIME });
+  return handle;
+}
+function resolveNarrowHandle(handle) {
+  if (!isNarrowHandle(handle))
+    return;
+  const entry = narrowHandles.get(handle);
+  if (!entry)
+    return;
+  if (entry.expiresAt <= clock()) {
+    narrowHandles.delete(handle);
+    return;
+  }
+  return copyScope(entry.scope);
+}
+function copyScope(scope) {
+  return {
+    ...scope.corpus_ids?.length ? { corpus_ids: [...scope.corpus_ids] } : {},
+    ...scope.conversation_id ? { conversation_id: scope.conversation_id } : {},
+    ...scope.sender_label ? { sender_label: scope.sender_label } : {},
+    ...scope.authored_after ? { authored_after: scope.authored_after } : {},
+    ...scope.authored_before ? { authored_before: scope.authored_before } : {}
+  };
+}
+function parseFollowUp(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return;
+  const record = value;
+  if (typeof record.question !== "string" || !record.question.trim() || !Array.isArray(record.options))
+    return;
+  const options = record.options.flatMap((option) => {
+    if (!option || typeof option !== "object")
+      return [];
+    const { label, narrow } = option;
+    return typeof label === "string" && label.trim() && isNarrowHandle(narrow) ? [{ label, narrow }] : [];
+  });
+  return options.length > 0 ? { question: record.question, options: options.slice(0, FOLLOW_UP_MAX_OPTIONS) } : undefined;
+}
+var FOLLOW_UP_WEAK_BARS, CUT_SHORT_REASONS, FOLLOW_UP_MAX_OPTIONS = 4, LABEL_NAME_MAX_CHARS = 60, KIND_ORDER, NARROW_HANDLE_PATTERN, NARROW_HANDLE_LIFETIME, NARROW_HANDLE_CAPACITY = 5000, narrowHandles, clock = () => Date.now();
+var init_follow_up = __esm(() => {
+  init_opsec();
+  FOLLOW_UP_WEAK_BARS = Object.freeze({
+    rerankScore: -3,
+    conceptShare: 0.34,
+    vectorMargin: 0.02
+  });
+  CUT_SHORT_REASONS = new Set(["lane_timeout", "semantic_lane_skipped"]);
+  KIND_ORDER = { conversation: 0, author: 1, source: 2, year: 3 };
+  NARROW_HANDLE_PATTERN = /^fu_[A-Za-z0-9_-]{24}$/;
+  NARROW_HANDLE_LIFETIME = 60 * 60 * 1000;
+  narrowHandles = new Map;
+});
+
+// src/core/remote-result.ts
+function providerSourceLabel(provider) {
+  return Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, provider) ? PROVIDER_LABELS[provider] : undefined;
+}
+function sourceLabel(provider, family) {
+  if (typeof provider === "string" && Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, provider))
+    return PROVIDER_LABELS[provider];
+  if (typeof family === "string" && Object.prototype.hasOwnProperty.call(FAMILY_LABELS, family))
+    return FAMILY_LABELS[family];
+  return OTHER_SOURCE_LABEL;
+}
+function oneOf(value, allowed) {
+  return typeof value === "string" && allowed.includes(value) ? value : undefined;
+}
+function withheldParams(operation) {
+  return Object.prototype.hasOwnProperty.call(REMOTE_WITHHELD_PARAMS, operation) ? REMOTE_WITHHELD_PARAMS[operation] ?? [] : [];
+}
+function remoteDeclaredParams(operation, declared) {
+  if (operation === "source_item_read")
+    return ["read_handle", "page", "pages"];
+  if (operation === "source_deep_read")
+    return ["question", "read_handle", "whole", "after", "before", "read"];
+  const withheld = withheldParams(operation);
+  return declared.filter((name) => !withheld.includes(name));
+}
+function remoteToolDescription(operation, description) {
+  return Object.prototype.hasOwnProperty.call(REMOTE_DESCRIPTIONS, operation) ? REMOTE_DESCRIPTIONS[operation] ?? description : description;
+}
+function remoteToolSchema(operation, schema) {
+  if (operation === "source_item_read")
+    return {
+      type: "object",
+      additionalProperties: false,
+      required: ["read_handle"],
+      properties: {
+        read_handle: { type: "string", description: "The read_handle returned for this item on this connection." },
+        page: { type: "integer", minimum: 1, description: "Page to read (default 1)." },
+        pages: { type: "integer", minimum: 1, maximum: 3, description: "Number of pages (default 1)." }
+      }
+    };
+  if (operation === "source_deep_read")
+    return {
+      type: "object",
+      additionalProperties: false,
+      required: ["question", "read_handle"],
+      properties: {
+        question: { type: "string", description: "The question to answer from the whole set." },
+        read_handle: { type: "string", description: "The read_handle of a hit on this connection: the document, or a message of the conversation." },
+        whole: { type: "string", enum: ["item", "conversation"], description: `"conversation" for the hit's whole chat, group or channel; "item" (default) for that document.` },
+        after: { type: "string", description: "For a conversation: only messages on or after this ISO date." },
+        before: { type: "string", description: "For a conversation: only messages before this ISO date." },
+        read: { type: "string", enum: ["all", "relevant_days"], description: "For a conversation: every message, or only the days that mention the question. Left out, the full read runs when it fits in 15 minutes." }
+      }
+    };
+  const withheld = withheldParams(operation);
+  if (withheld.length === 0)
+    return schema;
+  const properties = asRecord3(schema.properties) ?? {};
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  return {
+    ...schema,
+    properties: Object.fromEntries(Object.entries(properties).filter(([name]) => !withheld.includes(name))),
+    required: required.filter((name) => typeof name === "string" && !withheld.includes(name))
+  };
+}
+function remoteWithheldParam(operation, args) {
+  const withheld = withheldParams(operation);
+  return Object.keys(args).filter((name) => withheld.includes(name)).sort()[0];
+}
+async function remoteOperationOutputOffThread(operation, raw, options = {}) {
+  const check = options.releaseCheck;
+  if (!["source_answer", "source_answer_result"].includes(operation) || pendingOutput(raw) || isAnonymousAnswerResult(raw)) {
+    return remoteOperationOutput(operation, raw, options);
+  }
+  if (!check)
+    return remoteOperationOutput(operation, raw, { ...options, releaseCheck: {
+      inputs: (inputs) => inputs.map(() => ({ tier: "unknown", gone: false })),
+      secureDerivativeDefault: () => "approval"
+    } });
+  let verdicts;
+  try {
+    const inputs = (options.releaseManifests ?? []).flatMap((manifest) => manifest.inputs);
+    const chunks = await checkReleaseChunks(check, inputs);
+    verdicts = await (check.inputsOffThread?.(inputs) ?? check.inputs(inputs));
+    if (passagesWithheldAtReleasableTiers(inputs, verdicts, chunks) > 0)
+      verdicts = inputs.map((input, index) => {
+        const tier = verdicts[index];
+        return tier?.tier === "secret" ? tier : { tier: "unknown", gone: false };
+      });
+  } catch {}
+  const verified = {
+    inputs: () => {
+      if (!verdicts)
+        throw new Error("Release unavailable");
+      return verdicts;
+    },
+    secureDerivativeDefault: () => check.secureDerivativeDefault()
+  };
+  return remoteOperationOutput(operation, raw, { ...options, releaseCheck: verified });
+}
+function remoteOperationOutput(operation, raw, options = {}) {
+  const pending = pendingOutput(raw);
+  switch (operation) {
+    case "source_answer":
+      return pending ?? sourceAnswerOutput(raw, options);
+    case "ask_anonymously":
+      return pending ?? anonymousAnswerOutput(raw);
+    case "source_answer_result":
+      return pending ?? (isAnonymousAnswerResult(raw) ? anonymousAnswerOutput(raw) : sourceAnswerOutput(raw, options));
+    case "source_item_read": {
+      const result = parseSourceItemReadResult(raw);
+      if (result.pages.length > 0) {
+        const inputs = (options.releaseManifests ?? []).flatMap((manifest) => manifest.inputs);
+        if (inputs.length !== 1 || inputs[0].layer === "names" || !options.releaseCheck) {
+          throw new OperationError("email_policy_violation", "Current item privacy could not be verified.");
+        }
+        const verdicts = options.releaseCheck.inputs(inputs);
+        if (verdicts.length !== 1 || verdicts[0].gone || verdicts[0].tier !== "public_or_personal") {
+          throw new OperationError("not_personal", "Private item: ask with source_answer");
+        }
+      }
+      if (result.pages.some((page) => secretLabelsInText(page.text).length > 0))
+        throw new OperationError("email_policy_violation", "Item text withheld.");
+      return { ...result };
+    }
+    case "source_deep_read":
+      return { job: deepReadJobOutput(asRecord3(asRecord3(raw)?.job) ?? {}), answerLandsIn: "Olympus Private answers on the owner's computer" };
+    case "source_deep_read_status": {
+      const record = asRecord3(raw) ?? {};
+      if (typeof record.cancelled === "boolean")
+        return { cancelled: record.cancelled };
+      const jobs = Array.isArray(record.jobs) ? record.jobs : [];
+      return { jobs: jobs.map((job) => deepReadJobOutput(asRecord3(job) ?? {})) };
+    }
+    case "source_index_status":
+      return sourceIndexStatusOutput(raw);
+    default:
+      throw new OperationError("invalid_request", `No remote output for operation ${operation}.`);
+  }
+}
+function isAnonymousAnswerResult(raw) {
+  const record = asRecord3(raw);
+  return record !== undefined && typeof record.ok === "boolean" && typeof record.answer !== "string";
+}
+function pendingOutput(raw) {
+  const record = asRecord3(raw);
+  if (record?.status !== "working")
+    return;
+  if (typeof record.job_id !== "string" || !JOB_ID.test(record.job_id) || isSecretLike(record.job_id)) {
+    throw new OperationError("source_index_error", "unexpected pending shape");
+  }
+  const startup = startupProgress();
+  const starting = startupWaitingLine(startup);
+  return {
+    status: "working",
+    job_id: record.job_id,
+    elapsed_ms: wholeNumber(record.elapsed_ms),
+    next_tool: "source_answer_result",
+    message: REMOTE_PENDING_MESSAGE + (starting ? `
+${starting}` : ""),
+    ...startup ? { startup } : {}
+  };
+}
+function remoteDeepReadFields(record, answer) {
+  const localNotice = typeof record.deep_read_notice === "string" ? record.deep_read_notice : undefined;
+  const ordinaryAnswer = localNotice && answer.endsWith(`
+
+${localNotice}`) ? answer.slice(0, -localNotice.length - 2) : answer;
+  const deepRead = asRecord3(record.deep_read);
+  const job = deepRead && typeof deepRead.id === "string" && /^dr_[A-Za-z0-9_-]+$/.test(deepRead.id) && typeof deepRead.sectionsTotal === "number" && Number.isSafeInteger(deepRead.sectionsTotal) && deepRead.sectionsTotal >= 0 ? { id: deepRead.id, sectionsTotal: deepRead.sectionsTotal } : undefined;
+  const refusalReasons = {
+    no_private_model: "No private model is configured.",
+    model_unavailable: "The private model is unavailable.",
+    not_found: "The item is no longer available here.",
+    nothing_readable: "The item has no readable content here.",
+    invalid_set: "The item could not be selected.",
+    too_long: "The full read would exceed the 15-minute automatic reading limit."
+  };
+  const reason = typeof record.deep_read_refused === "string" && Object.hasOwn(refusalReasons, record.deep_read_refused) ? refusalReasons[record.deep_read_refused] : "The full read could not be started.";
+  const remoteNotice = job ? `
+
+Reading the full item for this question; the answer follows in Private answers. Poll source_deep_read_status with the deep_read id.` : localNotice && record.deep_read_refused === "read_in_part" ? `
+
+Some items were read only in part. To read one in full for this question, use source_deep_read with its read_handle.` : localNotice ? `
+
+The full item was not read: ${reason} Use source_deep_read to request the full read.` : "";
+  return { ordinaryAnswer, remoteNotice, job };
+}
+function sourceAnswerOutput(raw, options) {
+  const record = asRecord3(raw);
+  if (!record || typeof record.answer !== "string" || !Array.isArray(record.evidence)) {
+    throw new OperationError("source_index_error", "unexpected answer shape");
+  }
+  const evidence = record.evidence.map(asRecord3).filter((entry) => entry !== undefined);
+  let dropped = new Set;
+  if (options.releaseCheck) {
+    const recheck = recheckRelease(evidence, options.releaseManifests ?? [], options.releaseCheck);
+    if ("withhold" in recheck)
+      return withheldAnswer(recheck.withhold, evidence.length);
+    dropped = recheck.dropped;
+  }
+  const { ordinaryAnswer, remoteNotice, job } = remoteDeepReadFields(record, record.answer);
+  if (isSecretLike(ordinaryAnswer))
+    return withheldAnswer(REMOTE_ANSWER_WITHHELD, evidence.length);
+  const answer = scannedText(withoutSecretLocationCoverageNotes(ordinaryAnswer), MAX_ANSWER, "multiline");
+  if (answer.secret)
+    return withheldAnswer(REMOTE_ANSWER_WITHHELD, evidence.length);
+  const citations = [];
+  const released = [];
+  evidence.forEach((entry, index) => {
+    if (dropped.has(index) || citations.length >= MAX_CITATIONS)
+      return;
+    const citation = citationOutput(entry, options);
+    citations.push(citation);
+    released.push(releasedItemFromEvidence(entry, String(citation.label), typeof citation.title === "string" ? citation.title : undefined));
+  });
+  noteReleasedItems(released);
+  const privacyCoverage = privacyBacklogCoverageNote(options.pendingPrivacyItems);
+  const coverageSuffix = privacyCoverage ? `
+
+Coverage notes:
+- ${privacyCoverage}` : "";
+  const followUp = followUpOutput(record.follow_up);
+  return {
+    kind: "source_answer",
+    status: "answered",
+    answer: (answer.text ?? "").slice(0, MAX_ANSWER - coverageSuffix.length - remoteNotice.length) + coverageSuffix + remoteNotice,
+    ...job ? { deep_read: job } : {},
+    citations,
+    ...followUp ? { follow_up: followUp } : {}
+  };
+}
+function followUpOutput(value) {
+  const followUp = parseFollowUp(value);
+  if (!followUp)
+    return;
+  const question = scannedText(followUp.question, MAX_FOLLOW_UP_QUESTION, "line");
+  if (question.secret || !question.text)
+    return;
+  const options = followUp.options.flatMap((option) => {
+    const label = scannedText(option.label, MAX_TITLE, "line");
+    return label.secret || !label.text ? [] : [{ label: label.text, narrow: option.narrow }];
+  });
+  return options.length > 0 ? { question: question.text, options } : undefined;
+}
+function withRemotePrivateNote(output, answerId, secretMatch = false) {
+  return output.kind === "source_answer" && output.status === "answered" ? { ...output, private_note: remotePrivateNote(answerId, secretMatch) } : output;
+}
+function remotePrivateNote(answerId, secretMatch = false) {
+  const pointer = answerId && PRIVATE_ANSWER_ID.test(answerId) ? `${REMOTE_PRIVATE_NOTE} [Open answer](olympus://open/private/${answerId})` : REMOTE_PRIVATE_NOTE;
+  return secretMatch ? `${pointer} ${REMOTE_SECRET_NOTE}` : pointer;
+}
+function withheldAnswer(message, heldBack = 0) {
+  noteReleasedItems([], heldBack, true);
+  return { kind: "source_answer", status: "withheld", answer: message, citations: [] };
+}
+function recheckRelease(evidence, manifests, check) {
+  if (manifests.length === 0) {
+    console.error("[olympus:remote] release_manifest_missing");
+    return { withhold: REMOTE_ANSWER_UNVERIFIED };
+  }
+  const inputs = manifests.flatMap((manifest) => manifest.inputs.map((input) => ({ input, manifest })));
+  let verdicts;
+  let postureNow;
+  try {
+    verdicts = check.inputs(inputs.map(({ input }) => input));
+    if (verdicts.length !== inputs.length)
+      throw new Error("release check returned the wrong number of verdicts");
+    postureNow = check.secureDerivativeDefault();
+  } catch (error) {
+    console.error(`[olympus:remote] release_check_failed error_message=${boundedLogErrorMessage(error)}`);
+    return { withhold: REMOTE_ANSWER_UNVERIFIED };
+  }
+  if (verdicts.some((verdict) => verdict.tier === "secret"))
+    return { withhold: REMOTE_ANSWER_CHANGED };
+  if (verdicts.some((verdict) => verdict.tier === "unknown" || verdict.pendingDeletion))
+    return { withhold: REMOTE_ANSWER_UNVERIFIED };
+  if (verdicts.some((verdict) => verdict.hiddenByParent === true))
+    return { withhold: REMOTE_ANSWER_UNVERIFIED };
+  for (const [index, { input, manifest }] of inputs.entries()) {
+    const verdict = verdicts[index];
+    if (input.dependency === "parent_label" && verdict.gone)
+      return { withhold: REMOTE_ANSWER_UNVERIFIED };
+    if (!privateInputReleaseAllowed(input, verdict, manifest.constraints, postureNow))
+      return { withhold: input.privateAtAnswer ? REMOTE_ANSWER_WITHHELD : REMOTE_ANSWER_CHANGED };
+  }
+  const dropped = new Set;
+  for (const [index, entry] of evidence.entries()) {
+    const matches = inputs.flatMap(({ input }, position) => citesInput(entry, input) ? [verdicts[position]] : []);
+    if (matches.length === 0) {
+      console.error("[olympus:remote] release_manifest_incomplete");
+      return { withhold: REMOTE_ANSWER_UNVERIFIED };
+    }
+    if (matches.some((verdict) => verdict.gone))
+      dropped.add(index);
+  }
+  return { dropped };
+}
+function citesInput(entry, input) {
+  return input.dependency !== "parent_label" && entry.corpus_id === input.corpusId && entry.provider === input.provider && entry.provider_item_id === input.providerItemId && (typeof entry.provider_conversation_id === "string" && entry.provider_conversation_id ? entry.provider_conversation_id : undefined) === input.providerConversationId;
+}
+function citationOutput(entry, options) {
+  const readHandle = options.issueReadHandle?.(entry);
+  const title = scannedText(entry.title, MAX_TITLE, "line");
+  const date = dateOnly(entry.authored_at) ?? dateOnly(entry.updated_at);
+  const parent = keptText(entry.parent_label, PARENT_LABEL_MAX_CHARS, "line");
+  const conversationTitle = entry.family !== "chat" ? title.text : conversationCitationTitle(title.text, keptText(entry.conversation_label, MAX_TITLE, "line"), keptText(entry.author_label, MAX_TITLE, "line"));
+  const composed = title.secret ? { secret: true } : scannedText(citationTitleWithParent(conversationTitle, parent), MAX_TITLE, "line");
+  return {
+    label: sourceLabel(entry.provider, entry.family),
+    ...readHandle ? { read_handle: readHandle } : {},
+    ...composed.text && !composed.secret ? { title: composed.text } : {},
+    ...date ? { date } : {}
+  };
+}
+function anonymousAnswerOutput(raw) {
+  const record = asRecord3(raw);
+  if (!record || typeof record.ok !== "boolean") {
+    throw new OperationError("email_error", "unexpected anonymous answer shape");
+  }
+  if (record.ok) {
+    if (typeof record.reply !== "string")
+      throw new OperationError("email_error", "unexpected anonymous answer shape");
+    const reply = scannedText(record.reply, MAX_ANSWER, "multiline");
+    const sent = keptText(record.sent, MAX_SENT, "multiline");
+    const route = keptText(record.route, MAX_ROUTE, "line");
+    const note = keptText(record.note, MAX_MESSAGE, "line");
+    const model = typeof record.model === "string" && MODEL_ID.test(record.model) && !isSecretLike(record.model) ? record.model : undefined;
+    const cleanup = oneOf(record.cleanup, CLEANUPS);
+    return {
+      kind: "anonymous_answer",
+      status: "answered",
+      reply: reply.secret ? REMOTE_REPLY_WITHHELD : reply.text ?? "",
+      level: record.level === "strict" ? "strict" : "standard",
+      rewritten: record.rewritten === true,
+      remembered: record.remembered === true,
+      network_identity: oneOf(record.networkIdentity, NETWORK_IDENTITIES) ?? "not_verified",
+      ...cleanup ? { cleanup } : {},
+      ...model ? { model } : {},
+      ...route ? { route } : {},
+      ...sent ? { sent } : {},
+      ...note ? { note } : {},
+      ...typeof record.providerNote === "string" ? { provider_note: REMOTE_PROVIDER_UNKNOWN_NOTE } : {}
+    };
+  }
+  if (record.code === "needs_choice") {
+    const options = asRecord3(record.options);
+    return {
+      kind: "anonymous_answer",
+      status: "needs_choice",
+      message: REMOTE_NEEDS_CHOICE_MESSAGE,
+      options: {
+        suggested_level: options?.suggestedLevel === "strict" ? "strict" : "standard",
+        suggested_cleanup: oneOf(options?.suggestedCleanup, CLEANUPS) ?? "as_written",
+        custom_instruction: options?.customInstruction === true
+      }
+    };
+  }
+  const sent = keptText(record.sent, MAX_SENT, "multiline");
+  const outcome = oneOf(record.outcome, OUTCOMES);
+  const daemonCode = oneOf(record.daemonCode, REMOTE_DAEMON_CODES);
+  return {
+    kind: "anonymous_answer",
+    status: "refused",
+    code: oneOf(record.code, REMOTE_REFUSAL_CODES) ?? "refused",
+    message: keptText(record.message, MAX_MESSAGE, "line") ?? REMOTE_REFUSAL_FALLBACK,
+    ...outcome ? { outcome } : {},
+    ...daemonCode ? { daemon_code: daemonCode } : {},
+    ...sent ? { sent } : {}
+  };
+}
+function sourceIndexStatusOutput(raw) {
+  const record = asRecord3(raw);
+  if (!record || record.kind !== "source_index_status" || !Array.isArray(record.corpora)) {
+    throw new OperationError("source_index_error", "unexpected status shape");
+  }
+  const generatedAt = iso(record.generated_at);
+  const corpora = [];
+  for (const value of record.corpora) {
+    if (corpora.length >= MAX_CORPORA)
+      break;
+    const corpus = asRecord3(value);
+    if (!corpus || typeof corpus.corpus_id !== "string" || corpus.corpus_id.length > 128 || !CORPUS_ID.test(corpus.corpus_id) || isSecretLike(corpus.corpus_id))
+      continue;
+    const retrieval = asRecord3(corpus.retrieval);
+    const mode = oneOf(retrieval?.servable_mode, RETRIEVAL_MODES);
+    const state = oneOf(retrieval?.state, RETRIEVAL_STATES);
+    const reason = state === "degraded" ? oneOf(retrieval?.reason, RETRIEVAL_REASONS) : undefined;
+    const refresh = asRecord3(corpus.last_refresh);
+    const refreshStatus = oneOf(refresh?.status, REFRESH_STATUSES);
+    const completedAt = iso(refresh?.completed_at);
+    const counts = asRecord3(corpus.counts);
+    const trustDomain = oneOf(corpus.trust_domain, TRUST_DOMAINS);
+    corpora.push({
+      corpus_id: corpus.corpus_id,
+      label: sourceLabel(corpus.provider, corpus.family),
+      ...trustDomain ? { trust_domain: trustDomain } : {},
+      configured: corpus.configured === true,
+      ...mode && state ? { retrieval: { mode, state, ...reason ? { reason } : {} } } : {},
+      ...refreshStatus ? { last_refresh: { status: refreshStatus, ...completedAt ? { completed_at: completedAt } : {} } } : {},
+      ...counts ? {
+        counts: {
+          indexed_items: wholeNumber(counts.indexed_items),
+          chunks: wholeNumber(counts.chunks),
+          embedded_chunks: wholeNumber(counts.embedded_chunks)
+        }
+      } : {}
+    });
+  }
+  const privacyCheck = privacyCheckOutput(record.tier_classification);
+  return { kind: "source_index_status", ...generatedAt ? { generated_at: generatedAt } : {}, corpora, ...privacyCheck ? { privacy_check: privacyCheck } : {} };
+}
+function privacyCheckOutput(raw) {
+  const backlog = asRecord3(raw);
+  const waiting = wholeNumber(backlog?.pending_items);
+  if (!backlog || waiting === 0)
+    return;
+  const reason = backlog.awaiting_owner_approval === true ? "awaiting_owner_approval" : typeof backlog.waiting_reason === "string" && Object.hasOwn(PRIVACY_CHECK_WAITS, backlog.waiting_reason) ? PRIVACY_CHECK_WAITS[backlog.waiting_reason] : undefined;
+  return { waiting_items: waiting, ...reason ? { waiting_for: reason } : {} };
+}
+function remoteRetryAfterSeconds(body) {
+  if (!body || typeof body !== "object")
+    return;
+  const value = body.retry_after_seconds;
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 86400 ? value : undefined;
+}
+function remoteErrorCode(error) {
+  if (error instanceof OperationError && Object.prototype.hasOwnProperty.call(REMOTE_ERROR_TEXT, error.code))
+    return error.code;
+  return "internal_error";
+}
+function remoteErrorOutput(error, options = {}) {
+  const code = remoteErrorCode(error);
+  if (code === "invalid_params" && options.declaredParams && error instanceof OperationError) {
+    const param = namedParam(error.message, options.declaredParams);
+    if (param)
+      return { error: code, message: invalidParamMessage(param), param };
+  }
+  const retryAfter = RETRY_AFTER_SECONDS[code];
+  if (retryAfter !== undefined)
+    return { error: code, message: REMOTE_ERROR_TEXT[code], retry_after_seconds: retryAfter };
+  if (!REFERENCED_ERROR_CODES.has(code))
+    return { error: code, message: REMOTE_ERROR_TEXT[code] };
+  const ref = mintErrorRef();
+  const errorClass = error instanceof Error ? error.name : typeof error;
+  console.error(`[olympus:remote] tool_error code=${code} ref=${ref} class=${JSON.stringify(errorClass)} error_message=${boundedLogErrorMessage(error)} origin=${logErrorOrigin(error)}`);
+  return { error: code, message: REMOTE_ERROR_TEXT[code], ref };
+}
+function remoteSurfaceErrorOutput(code) {
+  return { error: code, message: REMOTE_ERROR_TEXT[code] };
+}
+function remoteWithheldParamOutput(param) {
+  if (!PARAM_NAME.test(param))
+    return { error: "invalid_params", message: REMOTE_ERROR_TEXT.invalid_params };
+  return {
+    error: "invalid_params",
+    message: `The ${param} argument is not available to remote agents. Remove it and try again.`,
+    param
+  };
+}
+function invalidParamMessage(param) {
+  return `The ${param} argument was not valid. Check it against the tool's schema and try again.`;
+}
+function namedParam(message, declared) {
+  let best;
+  for (const name of declared) {
+    if (!PARAM_NAME.test(name))
+      continue;
+    const match = new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`).exec(message);
+    if (match && (!best || match.index < best.at))
+      best = { name, at: match.index };
+  }
+  return best?.name;
+}
+function mintErrorRef() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+function deepReadChoicesOutput(choices, count) {
+  if (!choices)
+    return {};
+  const choice = (raw) => {
+    const record = asRecord3(raw);
+    if (!record || count(record.sections) === undefined || count(record.messageCount) === undefined)
+      return;
+    const out = { sections: count(record.sections), messageCount: count(record.messageCount) };
+    for (const key of ["seconds", "days", "totalDays"])
+      if (count(record[key]) !== undefined)
+        out[key] = count(record[key]);
+    return out;
+  };
+  const all = choice(choices.all);
+  if (!all)
+    return {};
+  const relevantDays = choice(choices.relevantDays);
+  return { choices: { all, ...relevantDays ? { relevantDays } : {} } };
+}
+function deepReadJobOutput(job) {
+  const count = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const state = DEEP_READ_STATES.find((entry) => entry === job.state);
+  if (typeof job.id !== "string" || !/^dr_[A-Za-z0-9_-]{8,}$/.test(job.id) || !state) {
+    throw new OperationError("invalid_request", "Unexpected deep read result.");
+  }
+  return {
+    id: job.id,
+    state,
+    sectionsTotal: count(job.sectionsTotal) ?? 0,
+    sectionsDone: count(job.sectionsDone) ?? 0,
+    ...count(job.estimateSecondsLeft) !== undefined ? { estimateSecondsLeft: count(job.estimateSecondsLeft) } : {},
+    ...job.waitingOn === "privacy checks" || job.waitingOn === "your questions" ? { waitingOn: job.waitingOn } : {},
+    ...job.read === "all" || job.read === "relevant_days" ? { read: job.read } : {},
+    ...deepReadChoicesOutput(asRecord3(job.choices), count),
+    ...state === "failed" ? { failure: "The private model stopped before the read finished." } : {}
+  };
+}
+function remoteOutputSchema(operation) {
+  return Object.prototype.hasOwnProperty.call(REMOTE_OUTPUT_SCHEMAS, operation) ? REMOTE_OUTPUT_SCHEMAS[operation] : undefined;
+}
+function isSecretLike(text) {
+  return secretLabelsInText(text).length > 0;
+}
+function scannedText(value, max, mode) {
+  if (typeof value !== "string")
+    return { secret: false };
+  if (isSecretLike(value))
+    return { secret: true };
+  const normalized = mode === "line" ? value.replace(UNSAFE_CHARS, " ").replace(/\s+/g, " ").trim() : value.replace(UNSAFE_CHARS, "");
+  if (isSecretLike(normalized))
+    return { secret: true };
+  const emitted = mode === "line" ? normalized.slice(0, max).trim() : normalized.slice(0, max);
+  if (isSecretLike(emitted))
+    return { secret: true };
+  return emitted ? { text: emitted, secret: false } : { secret: false };
+}
+function keptText(value, max, mode) {
+  const scanned = scannedText(value, max, mode);
+  const text = mode === "multiline" ? scanned.text?.trim() : scanned.text;
+  return text && !scanned.secret ? text : undefined;
+}
+function wholeNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+function iso(value) {
+  if (typeof value !== "string")
+    return;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? new Date(at).toISOString() : undefined;
+}
+function dateOnly(value) {
+  return iso(value)?.slice(0, 10);
+}
+function asRecord3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
+}
+var MAX_ANSWER, MAX_SENT, MAX_TITLE = 400, MAX_FOLLOW_UP_QUESTION = 2000, MAX_ROUTE = 300, MAX_MESSAGE = 2000, MAX_CITATIONS = 50, MAX_CORPORA = 200, JOB_ID, PARAM_NAME, CORPUS_ID, MODEL_ID, UNSAFE_CHARS, REMOTE_PENDING_MESSAGE, REMOTE_ANSWER_CHANGED = "Olympus withheld this answer because an item it drew on has changed privacy level since the answer was written. Ask the question again.", REMOTE_ANSWER_UNVERIFIED = "Olympus withheld this answer because it could not confirm the items it drew on may still be shared. Ask the question again.", REMOTE_PRIVATE_NOTE = "Your answer is in Olympus on your computer.", REMOTE_SECRET_NOTE = "A matching item is a Secret. Open it in Olympus on your computer.", REMOTE_PRIVATE_NOTE_PATTERN = "^Your answer is in Olympus on your computer\\.(?: \\[Open answer\\]\\(olympus://open/private/[A-Za-z0-9_-]{22}\\))?(?: A matching item is a Secret\\. Open it in Olympus on your computer\\.)?$", PRIVATE_ANSWER_ID, REMOTE_ANSWER_WITHHELD = "Olympus withheld this answer under the owner's privacy rules.", REMOTE_REPLY_WITHHELD = "Olympus withheld the reply because it looked like it contained a password, key or token.", REMOTE_REFUSAL_FALLBACK = "Olympus could not ask anonymously.", REMOTE_PROVIDER_UNKNOWN_NOTE = "Olympus does not know which company runs this agent, so it could not make sure the answer came from another company's model.", REMOTE_NEEDS_CHOICE_MESSAGE = "Nothing was sent. Ask the user once: Strict (their model rewrites it into general questions first) or Standard (their words, prepared as they choose: as written, light cleanup, or their own instruction). Then call again with level, and remember=true to keep it.", PROVIDER_LABELS, FAMILY_LABELS, OTHER_SOURCE_LABEL = "Other source", REMOTE_SOURCE_LABELS, REMOTE_REFUSAL_CODES, REMOTE_DAEMON_CODES, REFRESH_STATUSES, TRUST_DOMAINS, RETRIEVAL_MODES, RETRIEVAL_STATES, RETRIEVAL_REASONS, PRIVACY_CHECK_WAITS, NETWORK_IDENTITIES, CLEANUPS, OUTCOMES, REMOTE_WITHHELD_PARAMS, REMOTE_DESCRIPTIONS, REMOTE_ERROR_TEXT, SOURCE_ANSWER_BUSY_RETRY_AFTER_SECONDS = 30, RETRY_AFTER_SECONDS, REMOTE_ERROR_CODES, REFERENCED_ERROR_CODES, PENDING_SCHEMA, CITATION_SCHEMA, SOURCE_ANSWER_SCHEMA, ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, SOURCE_INDEX_STATUS_SCHEMA, REMOTE_ERROR_SCHEMA, DEEP_READ_STATES, DEEP_READ_CHOICE_SCHEMA, DEEP_READ_JOB_SCHEMA, REMOTE_OUTPUT_SCHEMAS;
+var init_remote_result = __esm(() => {
+  init_source_item_read();
+  init_app_release_capture();
+  init_operation_error();
+  init_opsec();
+  init_parent_label();
+  init_release_manifest();
+  init_secret_location_note();
+  init_follow_up();
+  init_startup_progress();
+  MAX_ANSWER = 64 * 1024;
+  MAX_SENT = 16 * 1024;
+  JOB_ID = /^saj_[A-Za-z0-9_-]{43}$/;
+  PARAM_NAME = /^[a-z][a-z0-9_]{0,63}$/;
+  CORPUS_ID = /^[a-z0-9_]+(\.[a-z0-9_-]+)+$/i;
+  MODEL_ID = /^[A-Za-z0-9._:/-]{1,128}$/;
+  UNSAFE_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g;
+  REMOTE_PENDING_MESSAGE = "Olympus is still working on this and it keeps running. " + "Call source_answer_result with this job_id to get the result; repeat while it says working. Do not ask again.";
+  PRIVATE_ANSWER_ID = /^[A-Za-z0-9_-]{22}$/;
+  PROVIDER_LABELS = {
+    gmail: "Gmail",
+    google_drive: "Google Drive",
+    "google-drive": "Google Drive",
+    google_calendar: "Google Calendar",
+    dropbox: "Dropbox",
+    x: "X bookmarks",
+    readwise: "Readwise",
+    telegram: "Telegram",
+    whatsapp: "WhatsApp",
+    whatsapp_personal: "WhatsApp",
+    whatsapp_business: "WhatsApp",
+    apple_messages: "Apple Messages",
+    signal: "Signal",
+    reflect: "Reflect",
+    roam: "Roam",
+    evernote: "Evernote",
+    local_files: "Files on this computer"
+  };
+  FAMILY_LABELS = {
+    email: "Mail",
+    file: "Files",
+    chat: "Messages",
+    note: "Notes",
+    x: "X bookmarks",
+    readwise: "Readwise"
+  };
+  REMOTE_SOURCE_LABELS = Object.freeze([...new Set([
+    ...Object.values(PROVIDER_LABELS),
+    ...Object.values(FAMILY_LABELS),
+    OTHER_SOURCE_LABEL
+  ])].sort());
+  REMOTE_REFUSAL_CODES = Object.freeze([
+    "refused",
+    "anonymous_answers_off",
+    "cancelled",
+    "gate_refused",
+    "internal_error",
+    "invalid_params",
+    "model_same_provider",
+    "question_empty",
+    "question_too_long",
+    "route_not_configured",
+    "secret_detected",
+    "settings_invalid",
+    "settings_stale",
+    "writer_declined",
+    "writer_failed",
+    "invalid_question",
+    "busy",
+    "acknowledgements_incomplete",
+    "funding_date_missing",
+    "funding_date_invalid",
+    "note_expired",
+    "daemon_api_key_missing",
+    "daemon_not_found",
+    "tor_not_found",
+    "unresolved_session",
+    "unresolved_session_other_wallet",
+    "no_unresolved_session",
+    "stranded_processes",
+    "daemon_already_running",
+    "tor_port_busy",
+    "tor_bootstrap_failed",
+    "daemon_start_failed",
+    "daemon_version_unsupported",
+    "daemon_supervisor_unsupported",
+    "relay_mismatch",
+    "key_reuse_on",
+    "key_reuse_unverified",
+    "daemon_keyless",
+    "daemon_identity_failed",
+    "daemon_api_key_rejected",
+    "session_process_exited",
+    "confinement_self_test_failed",
+    "confinement_unavailable",
+    "policy_unavailable",
+    "model_unavailable",
+    "daily_cap_reached",
+    "spend_cap_reached",
+    "state_unavailable",
+    "timeout",
+    "aborted",
+    "redirect_refused",
+    "response_too_large",
+    "invalid_response",
+    "daemon_error",
+    "transport_failed",
+    "teardown_incomplete",
+    "authorization_refused",
+    "session_spent"
+  ].filter((code, index, all) => all.indexOf(code) === index));
+  REMOTE_DAEMON_CODES = Object.freeze([
+    "busy",
+    "request_cancelled",
+    "funding_required",
+    "model_budget_unavailable",
+    "model_policy_unavailable",
+    "invalid_model",
+    "anonymous_access_failed",
+    "upstream_error",
+    "invalid_upstream_response",
+    "withdrawal_pending",
+    "wallet_conflict",
+    "invalid_request_error",
+    "invalid_body",
+    "testnet_password_required",
+    "invalid_api_key",
+    "local_connection_required",
+    "browser_origin_denied",
+    "unrecognized"
+  ]);
+  REFRESH_STATUSES = Object.freeze(["running", "completed", "failed"]);
+  TRUST_DOMAINS = Object.freeze(["public_safe", "internal", "secure_local"]);
+  RETRIEVAL_MODES = Object.freeze(["keyword", "hybrid"]);
+  RETRIEVAL_STATES = Object.freeze(["ready", "degraded"]);
+  RETRIEVAL_REASONS = Object.freeze([
+    "embedding_provider_unavailable",
+    "embedding_provider_not_allowed",
+    "no_current_embedding_artifacts",
+    "embedding_epoch_stale"
+  ]);
+  PRIVACY_CHECK_WAITS = Object.freeze({
+    yielding_to_answers: "yielding_to_answers",
+    breaker_open: "breaker_open",
+    pass_running: "pass_running",
+    pass_stuck: "pass_stuck",
+    awaiting_owner_approval: "awaiting_owner_approval",
+    no_model: "no_model",
+    daily_budget: "judge.daily_calls",
+    cloud_stopped: "cloud_stopped",
+    model_not_answering: "model_not_answering",
+    failed: "failed"
+  });
+  NETWORK_IDENTITIES = Object.freeze(["hidden", "visible", "not_verified"]);
+  CLEANUPS = Object.freeze(["as_written", "light_cleanup", "custom"]);
+  OUTCOMES = Object.freeze(["not_sent", "sent_failed", "unknown"]);
+  REMOTE_WITHHELD_PARAMS = {
+    source_item_read: ["selected_item"],
+    source_deep_read: ["selected_item"],
+    source_index_status: [
+      "conversation_id",
+      "include_sender_aggregation",
+      "max_senders",
+      "include_readiness_ledger",
+      "include_ingestion_ledger",
+      "include_items",
+      "max_items",
+      "query"
+    ]
+  };
+  REMOTE_DESCRIPTIONS = {
+    source_deep_read: [
+      "Read ALL of one document, or one whole group, channel or chat, with the owner's private model on their computer, then answer the question from it.",
+      "For a topic discussed over many messages, days or years, or facts spread through a long file, when a search alone answers poorly.",
+      'Pass the read_handle of a hit from olympus_search or source_answer, whole="conversation" for its whole chat (optionally after/before as ISO dates) or whole="item" for that document.',
+      'A long chat is priced two ways before it starts (job.choices): every message, or only the days that mention the question. The full read runs when it fits in 15 minutes, else the relevant-days read (job.read); read="all" or read="relevant_days" picks one. Tell the user both estimates and which read runs.',
+      "It runs in the background; the answer lands in Olympus Private answers on the owner's computer, not here. Tell the user the estimate and where to look; check progress with source_deep_read_status."
+    ].join(" "),
+    source_deep_read_status: "Progress of deep reads: sections read, time left, what it is waiting on. Pass cancel=true with an id to stop one. Answers are only in Olympus Private answers on the owner's computer.",
+    source_item_read: "Read more of a found Personal item. Pass its read_handle from olympus_search or source_answer. Handles expire after 30 minutes and work only on this connection. Each page is judged before release.",
+    source_index_status: [
+      "Inspect source-index corpus status: each corpus's refresh status and aggregate counts.",
+      "Read-only: it never returns item metadata, sender counts, ledgers, source text, vectors or credentials.",
+      "Legacy extraction filter fields are refused on the connector-store status surface rather than silently returning whole-corpus counts."
+    ].join(" ")
+  };
+  REMOTE_ERROR_TEXT = {
+    not_personal: "Private item: ask with source_answer",
+    invalid_params: "The request was not valid. Check the arguments against the tool's schema and try again.",
+    invalid_request: "The request was not valid. Check the arguments against the tool's schema and try again.",
+    unsupported_filter: "That filter is not supported here.",
+    config_error: "Olympus on the computer needs setup before it can answer.",
+    argus_unreachable: "Olympus could not reach its private analyst. Try again later.",
+    argus_error: "Olympus's private analyst could not answer. Try again later.",
+    email_not_configured: "Olympus on the computer needs setup before it can answer.",
+    email_unreachable: "Olympus could not reach its source worker in time. Try again later.",
+    worker_restarting: "Olympus is restarting. Try again in a moment.",
+    email_error: "Olympus could not complete this request.",
+    email_policy_violation: "Olympus withheld this result under the owner's privacy rules.",
+    source_index_not_enabled: "Searching sources is not turned on in Olympus on the computer.",
+    source_index_policy_violation: "Olympus withheld this result under the owner's privacy rules.",
+    source_index_error: "Olympus could not complete this request.",
+    source_answer_busy: "Olympus is already answering as many questions as it can at once. Wait for the answers in progress (call source_answer_result with their job ids), then ask again.",
+    source_answer_job_not_found: "No Olympus answer with that job_id is available to this connection. It may have expired or Olympus may have restarted. Ask the question again with source_answer.",
+    source_answer_deadline: "The answer did not finish within Olympus's time limit and was stopped. Ask a narrower question, or try again later.",
+    source_answer_too_large: "The finished answer was too large for Olympus to return. Ask a narrower question.",
+    internal_error: "Olympus could not complete this request.",
+    unknown_operation: "Olympus has no operation with that name here.",
+    operation_unavailable: "That operation is not enabled on this Olympus install.",
+    unauthorized: "A connection token is required.",
+    invalid_token: "The connection token is not valid or has been revoked.",
+    remote_connections_unavailable: "Olympus could not check the connection token. Try again later.",
+    not_found: "There is nothing at this path.",
+    method_not_allowed: "That HTTP method is not allowed here.",
+    unsupported_media_type: "The request body must be JSON (Content-Type: application/json).",
+    payload_too_large: "The request body is too large.",
+    olympus_offline: "Olympus is off; try again later."
+  };
+  RETRY_AFTER_SECONDS = {
+    source_answer_busy: SOURCE_ANSWER_BUSY_RETRY_AFTER_SECONDS
+  };
+  REMOTE_ERROR_CODES = Object.freeze(Object.keys(REMOTE_ERROR_TEXT));
+  REFERENCED_ERROR_CODES = new Set([
+    "internal_error",
+    "email_error",
+    "source_index_error",
+    "argus_error",
+    "config_error"
+  ]);
+  PENDING_SCHEMA = {
+    type: "object",
+    description: "Still working: call source_answer_result with job_id, again while it says working.",
+    additionalProperties: false,
+    required: ["status", "job_id", "elapsed_ms", "next_tool", "message"],
+    properties: {
+      status: { const: "working" },
+      job_id: { type: "string", pattern: JOB_ID.source },
+      elapsed_ms: { type: "integer", minimum: 0 },
+      next_tool: { const: "source_answer_result" },
+      message: { type: "string" },
+      startup: {
+        type: "object",
+        additionalProperties: false,
+        required: ["stores_done", "stores_total"],
+        properties: {
+          stores_done: { type: "integer", minimum: 0 },
+          stores_total: { type: "integer", minimum: 1 },
+          estimated_ready_at: { type: "string", format: "date-time" }
+        }
+      }
+    }
+  };
+  CITATION_SCHEMA = {
+    type: "object",
+    additionalProperties: false,
+    required: ["label"],
+    properties: {
+      label: { type: "string", enum: [...REMOTE_SOURCE_LABELS] },
+      read_handle: { type: "string", pattern: "^rh_[A-Za-z0-9_-]{22,}$" },
+      title: { type: "string", maxLength: MAX_TITLE },
+      date: { type: "string", format: "date" }
+    }
+  };
+  SOURCE_ANSWER_SCHEMA = {
+    type: "object",
+    description: 'A source answer: give the answer with its citations. "withheld" carries a fixed sentence to pass on instead. When private_note is present, pass it on as written.',
+    additionalProperties: false,
+    required: ["kind", "status", "answer", "citations"],
+    properties: {
+      kind: { const: "source_answer" },
+      status: { enum: ["answered", "withheld"] },
+      answer: { type: "string", maxLength: MAX_ANSWER },
+      citations: { type: "array", maxItems: MAX_CITATIONS, items: CITATION_SCHEMA },
+      private_note: { type: "string", pattern: REMOTE_PRIVATE_NOTE_PATTERN },
+      deep_read: { type: "object", additionalProperties: false, required: ["id", "sectionsTotal"], properties: { id: { type: "string", pattern: "^dr_[A-Za-z0-9_-]+$" }, sectionsTotal: { type: "integer", minimum: 0 } } }
+    }
+  };
+  ANONYMOUS_ANSWERED_SCHEMA = {
+    type: "object",
+    description: 'The anonymous reply. When rewritten is true, say the question was rewritten first and offer to show "sent". When provider_note is present, pass it on as written.',
+    additionalProperties: false,
+    required: ["kind", "status", "reply", "level", "rewritten", "remembered", "network_identity"],
+    properties: {
+      kind: { const: "anonymous_answer" },
+      status: { const: "answered" },
+      reply: { type: "string", maxLength: MAX_ANSWER },
+      level: { enum: ["strict", "standard"] },
+      rewritten: { type: "boolean" },
+      remembered: { type: "boolean" },
+      network_identity: { enum: [...NETWORK_IDENTITIES] },
+      cleanup: { enum: [...CLEANUPS] },
+      model: { type: "string", pattern: MODEL_ID.source },
+      route: { type: "string", maxLength: MAX_ROUTE },
+      sent: { type: "string", maxLength: MAX_SENT },
+      note: { type: "string", maxLength: MAX_MESSAGE },
+      provider_note: { const: REMOTE_PROVIDER_UNKNOWN_NOTE }
+    }
+  };
+  ANONYMOUS_NEEDS_CHOICE_SCHEMA = {
+    type: "object",
+    description: "Nothing was sent: ask the user once, Strict or Standard, then call again with level (and remember=true to keep it).",
+    additionalProperties: false,
+    required: ["kind", "status", "message", "options"],
+    properties: {
+      kind: { const: "anonymous_answer" },
+      status: { const: "needs_choice" },
+      message: { type: "string" },
+      options: {
+        type: "object",
+        additionalProperties: false,
+        required: ["suggested_level", "suggested_cleanup", "custom_instruction"],
+        properties: {
+          suggested_level: { enum: ["strict", "standard"] },
+          suggested_cleanup: { enum: [...CLEANUPS] },
+          custom_instruction: { type: "boolean" }
+        }
+      }
+    }
+  };
+  ANONYMOUS_REFUSED_SCHEMA = {
+    type: "object",
+    description: "Not answered: tell the user the message in those words. outcome says whether the question left (absent: never handed to the transport).",
+    additionalProperties: false,
+    required: ["kind", "status", "code", "message"],
+    properties: {
+      kind: { const: "anonymous_answer" },
+      status: { const: "refused" },
+      code: { enum: [...REMOTE_REFUSAL_CODES] },
+      message: { type: "string", maxLength: MAX_MESSAGE },
+      outcome: { enum: [...OUTCOMES] },
+      daemon_code: { enum: [...REMOTE_DAEMON_CODES] },
+      sent: { type: "string", maxLength: MAX_SENT }
+    }
+  };
+  SOURCE_INDEX_STATUS_SCHEMA = {
+    type: "object",
+    description: "Per-corpus status and counts.",
+    additionalProperties: false,
+    required: ["kind", "corpora"],
+    properties: {
+      kind: { const: "source_index_status" },
+      generated_at: { type: "string", format: "date-time" },
+      corpora: {
+        type: "array",
+        maxItems: MAX_CORPORA,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["corpus_id", "label", "configured"],
+          properties: {
+            corpus_id: { type: "string", pattern: CORPUS_ID.source, maxLength: 128 },
+            label: { type: "string", enum: [...REMOTE_SOURCE_LABELS] },
+            trust_domain: { enum: [...TRUST_DOMAINS] },
+            configured: { type: "boolean" },
+            retrieval: {
+              type: "object",
+              additionalProperties: false,
+              required: ["mode", "state"],
+              properties: {
+                mode: { enum: [...RETRIEVAL_MODES] },
+                state: { enum: [...RETRIEVAL_STATES] },
+                reason: { enum: [...RETRIEVAL_REASONS], description: "Why a degraded corpus searches by keyword only." }
+              }
+            },
+            last_refresh: {
+              type: "object",
+              additionalProperties: false,
+              required: ["status"],
+              properties: {
+                status: { enum: [...REFRESH_STATUSES] },
+                completed_at: { type: "string", format: "date-time" }
+              }
+            },
+            counts: {
+              type: "object",
+              additionalProperties: false,
+              required: ["indexed_items", "chunks", "embedded_chunks"],
+              properties: {
+                indexed_items: { type: "integer", minimum: 0 },
+                chunks: { type: "integer", minimum: 0 },
+                embedded_chunks: { type: "integer", minimum: 0 }
+              }
+            }
+          }
+        }
+      },
+      privacy_check: {
+        type: "object",
+        additionalProperties: false,
+        required: ["waiting_items"],
+        description: "New items not searchable yet because they wait for the privacy check, and what the check waits for.",
+        properties: {
+          waiting_items: { type: "integer", minimum: 1 },
+          waiting_for: { enum: [...new Set(Object.values(PRIVACY_CHECK_WAITS))] }
+        }
+      }
+    }
+  };
+  REMOTE_ERROR_SCHEMA = {
+    type: "object",
+    additionalProperties: false,
+    required: ["error", "message"],
+    properties: {
+      error: { enum: [...REMOTE_ERROR_CODES], description: "A stable error code." },
+      message: { type: "string", description: "A fixed sentence for this code." },
+      ref: { type: "string", pattern: "^[0-9a-f]{16}$", description: "Where the owner finds this failure in Olympus's log on the computer." },
+      param: { type: "string", pattern: PARAM_NAME.source, description: "The argument at fault, when it is one the operation declares." },
+      retry_after_seconds: {
+        type: "integer",
+        minimum: 1,
+        maximum: 86400,
+        description: "Seconds to wait before trying again, when Olympus is busy or offline; also sent as the HTTP Retry-After header."
+      }
+    }
+  };
+  DEEP_READ_STATES = ["reading", "answering", "done", "failed", "cancelled"];
+  DEEP_READ_CHOICE_SCHEMA = {
+    type: "object",
+    additionalProperties: false,
+    required: ["sections", "messageCount"],
+    properties: {
+      sections: { type: "integer", minimum: 0 },
+      messageCount: { type: "integer", minimum: 0 },
+      seconds: { type: "integer", minimum: 0 },
+      days: { type: "integer", minimum: 0 },
+      totalDays: { type: "integer", minimum: 0 }
+    }
+  };
+  DEEP_READ_JOB_SCHEMA = {
+    type: "object",
+    additionalProperties: false,
+    required: ["id", "state", "sectionsTotal", "sectionsDone"],
+    properties: {
+      id: { type: "string", pattern: "^dr_[A-Za-z0-9_-]{8,}$" },
+      state: { type: "string", enum: [...DEEP_READ_STATES] },
+      sectionsTotal: { type: "integer", minimum: 0 },
+      sectionsDone: { type: "integer", minimum: 0 },
+      estimateSecondsLeft: { type: "integer", minimum: 0 },
+      waitingOn: { type: "string", enum: ["privacy checks", "your questions"] },
+      read: { type: "string", enum: ["all", "relevant_days"] },
+      choices: {
+        type: "object",
+        additionalProperties: false,
+        required: ["all"],
+        properties: { all: DEEP_READ_CHOICE_SCHEMA, relevantDays: DEEP_READ_CHOICE_SCHEMA }
+      },
+      failure: { type: "string" }
+    }
+  };
+  REMOTE_OUTPUT_SCHEMAS = {
+    source_answer: { oneOf: [SOURCE_ANSWER_SCHEMA, PENDING_SCHEMA] },
+    source_answer_result: {
+      oneOf: [SOURCE_ANSWER_SCHEMA, ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, PENDING_SCHEMA]
+    },
+    ask_anonymously: { oneOf: [ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, PENDING_SCHEMA] },
+    source_index_status: SOURCE_INDEX_STATUS_SCHEMA,
+    source_deep_read: {
+      type: "object",
+      additionalProperties: false,
+      required: ["job", "answerLandsIn"],
+      properties: { job: DEEP_READ_JOB_SCHEMA, answerLandsIn: { type: "string" } }
+    },
+    source_deep_read_status: {
+      oneOf: [
+        { type: "object", additionalProperties: false, required: ["jobs"], properties: { jobs: { type: "array", items: DEEP_READ_JOB_SCHEMA } } },
+        { type: "object", additionalProperties: false, required: ["cancelled"], properties: { cancelled: { type: "boolean" } } }
+      ]
+    },
+    source_item_read: {
+      type: "object",
+      additionalProperties: false,
+      required: ["pages", "totalPages", "totalChars", "couldNotRead"],
+      properties: {
+        pages: { type: "array", maxItems: 3, items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["page", "text"],
+          properties: { page: { type: "integer", minimum: 1 }, text: { type: "string", maxLength: 12000 } }
+        } },
+        nextPage: { type: "integer", minimum: 1 },
+        totalPages: { type: "integer", minimum: 0 },
+        totalChars: { type: "integer", minimum: 0 },
+        couldNotRead: { type: "array", items: { type: "string", enum: [...SOURCE_ITEM_READ_REFUSALS] } },
+        etaSeconds: { type: "integer", minimum: 0 }
+      }
+    }
+  };
+});
+
 // src/core/evidence-versions.ts
 function evidenceVersions(items) {
   const shingles = items.map((item) => item.family === undefined || DOCUMENT_FAMILIES.has(item.family) ? shingleSet(item.text) : new Set);
@@ -27107,7 +28782,7 @@ var init_evidence_versions = __esm(() => {
 });
 
 // src/core/analyst.ts
-import { AsyncLocalStorage as AsyncLocalStorage7 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage8 } from "node:async_hooks";
 function refuseLocalOnlyOnOrdinaryCloud(request, providerLabel) {
   if (!request.localOnly)
     return;
@@ -27356,7 +29031,7 @@ function buildCompactAnalystPrompt(pack, notes = [], closing = restatedQuestion(
   const blocks = pack.candidates.flatMap((candidate, index) => view.only && !view.only.includes(index) ? [] : [formatCompactCandidate(candidate, index + 1, versions[index], view.bare ? null : candidate.chunks)]);
   return [`Question: ${pack.question}`, "", "Evidence:", blocks.join(`
 
-`), ...versions.some(Boolean) ? ["", VERSION_INSTRUCTION] : [], "", formatCoverage(pack), ...notesBlock(notes, view.bare ? NOTES_BATCHED_HEADING : NOTES_HEADING), "", closing].join(`
+`), ...versions.some(Boolean) ? ["", VERSION_INSTRUCTION] : [], "", formatCoverage(pack), ...notesBlock(notes, view.bare ? NOTES_BATCHED_HEADING : NOTES_HEADING2), "", closing].join(`
 `);
 }
 function parseReadingNotes(text, shown) {
@@ -27402,7 +29077,9 @@ function formatCompactCandidate(candidate, number, versionNote, passages = candi
     details.push(`date: ${when}`);
   if (authored && updated && updated !== authored)
     details.push(`updated: ${updated}`);
-  const source = citation?.sourceLabel?.trim();
+  const rawSource = citation?.sourceLabel?.trim();
+  const mappedSource = rawSource ? providerSourceLabel(rawSource) : undefined;
+  const source = mappedSource && mappedSource.toLowerCase() !== rawSource.toLowerCase() ? mappedSource : rawSource;
   if (source && source !== title)
     details.push(`source: ${compactSourceText(source)}`);
   const locator = citation?.uri?.trim();
@@ -27527,7 +29204,7 @@ function buildAnalystAuditPrompt(pack, draft, includeLocalPrivateProvenance, com
     "",
     "Reconstruct the answer from every numbered candidate, account for every requested item, then replace the draft if it omitted, misstated, or failed to cite anything.",
     ...unseen.length > 0 ? [`${AUDIT_UNSEEN_AMOUNTS} ${unseen.map((value) => JSON.stringify(value)).join(", ")}${AUDIT_UNSEEN_AMOUNTS_TAIL}`] : [],
-    ...notes.length > 0 ? [...notesBlock(notes, compactChars === null ? NOTES_BATCHED_HEADING : NOTES_HEADING).slice(1), compactChars === null ? AUDIT_BATCHED_NOTES_TAIL : AUDIT_NOTES_TAIL] : [],
+    ...notes.length > 0 ? [...notesBlock(notes, compactChars === null ? NOTES_BATCHED_HEADING : NOTES_HEADING2).slice(1), compactChars === null ? AUDIT_BATCHED_NOTES_TAIL : AUDIT_NOTES_TAIL] : [],
     ...versionInstruction(versions),
     formatCoverage(pack)
   ].join(`
@@ -27822,24 +29499,107 @@ function absorbStatedText(stated, text) {
   for (const key of sentenceKeys(text))
     stated.sentences.add(key);
 }
+function isLeadingListOrdinal(token) {
+  if (token.length < 2 || !token.endsWith(".") && !token.endsWith(")"))
+    return false;
+  for (let index = 0;index < token.length - 1; index += 1) {
+    const char = token[index];
+    if (char < "0" || char > "9")
+      return false;
+  }
+  return true;
+}
+function stripLeadingListPrefix(sentence) {
+  for (const marker of ["- ", "* ", "• "]) {
+    if (sentence.startsWith(marker)) {
+      const rest = sentence.slice(marker.length).trim();
+      return rest || undefined;
+    }
+  }
+  const space = sentence.indexOf(" ");
+  if (space > 1 && isLeadingListOrdinal(sentence.slice(0, space))) {
+    const rest = sentence.slice(space + 1).trim();
+    return rest || undefined;
+  }
+  return;
+}
+function stripCitationBrackets(text) {
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] === "[" && (index === 0 || text[index - 1] === " ")) {
+      let end = index + 1;
+      let hasDigit = false;
+      let valid = true;
+      while (end < text.length && text[end] !== "]") {
+        const char = text[end];
+        if (char >= "0" && char <= "9")
+          hasDigit = true;
+        else if (char !== "," && char !== " ") {
+          valid = false;
+          break;
+        }
+        end += 1;
+      }
+      if (valid && hasDigit && end < text.length && text[end] === "]") {
+        const next = text[end + 1];
+        if (out.endsWith(" ") && (next === undefined || next === " " || next === "." || next === "," || next === ";" || next === ":" || next === "!" || next === "?")) {
+          out = out.slice(0, -1);
+        }
+        index = end + 1;
+        continue;
+      }
+    }
+    out += text[index];
+    index += 1;
+  }
+  return compactSourceText(out);
+}
 function sentenceTexts(text) {
   const sentences = [];
-  let sentenceInitial = true;
-  for (const rawToken of compactSourceText(text).split(" ")) {
-    if (!rawToken)
+  for (const rawLine of text.split(`
+`)) {
+    const compacted = compactSourceText(rawLine);
+    if (!compacted)
       continue;
-    if (sentences.length === 0 || sentenceInitial)
-      sentences.push([]);
-    sentences[sentences.length - 1].push(rawToken);
-    sentenceInitial = endsSentence(rawToken);
+    const lineTokens = compacted.split(" ");
+    let sentenceInitial = true;
+    for (let index = 0;index < lineTokens.length; index += 1) {
+      const rawToken = lineTokens[index];
+      if (!rawToken)
+        continue;
+      if (sentences.length === 0 || sentenceInitial)
+        sentences.push([]);
+      sentences[sentences.length - 1].push(rawToken);
+      const isListPrefix = sentenceInitial && index + 1 < lineTokens.length && isLeadingListOrdinal(rawToken);
+      sentenceInitial = !isListPrefix && endsSentence(rawToken);
+    }
   }
   return sentences.map((tokens) => tokens.join(" "));
 }
+function canonicalSentenceKey(sentence) {
+  const stripped = stripCitationBrackets(sentence);
+  return stripped.endsWith(".") ? stripped.slice(0, -1) : stripped;
+}
 function sentenceKeys(text) {
-  return sentenceTexts(text).map((key) => key.endsWith(".") ? key.slice(0, -1) : key);
+  const keys = [];
+  for (const sentence of sentenceTexts(text)) {
+    const key = canonicalSentenceKey(sentence);
+    if (!key)
+      continue;
+    keys.push(key);
+    const withoutList = stripLeadingListPrefix(key);
+    if (withoutList)
+      keys.push(withoutList);
+  }
+  return keys;
 }
 function sentenceIsStated(sentence, stated) {
-  return stated.sentences.has(sentence.endsWith(".") ? sentence.slice(0, -1) : sentence);
+  const key = canonicalSentenceKey(sentence);
+  if (stated.sentences.has(key))
+    return true;
+  const withoutList = stripLeadingListPrefix(key);
+  return withoutList !== undefined && stated.sentences.has(withoutList);
 }
 function claimShape(claim) {
   const shape = { frame: new Set, facts: new Set };
@@ -27930,23 +29690,7 @@ function trimTokenEdgePunctuation(token) {
   return token.slice(start, end);
 }
 function countAnswerSentences(answer) {
-  const text = compactSourceText(answer);
-  let sentences = 0;
-  let pending = false;
-  for (let index = 0;index < text.length; index += 1) {
-    const char = text[index];
-    if (char === "." || char === "!" || char === "?") {
-      const next = text[index + 1];
-      if (pending && (next === undefined || next === " ")) {
-        sentences += 1;
-        pending = false;
-      }
-      continue;
-    }
-    if (char !== " ")
-      pending = true;
-  }
-  return pending ? sentences + 1 : sentences;
+  return sentenceTexts(answer).length;
 }
 function foldCoverageGaps(pack, modelUnanswered) {
   const gaps = [...modelUnanswered];
@@ -28091,7 +29835,7 @@ function coerceCitation(value) {
 function stripCodeFences(text) {
   return text.replace(/```[a-zA-Z]*\n?/g, "").replace(/```/g, "").trim();
 }
-var analystAbortSignalStorage, CONFLICT_RULE = "- If items give different values for the same thing, give each value with its item's name and date; never pick one silently.", VERSION_INSTRUCTION = 'Items with a "version group:" line have nearly the same text: likely versions of one document. If the question names a date, period or version, answer from that item. Otherwise answer from the newest version and say which version the value comes from by its date; where versions differ, also give the older value with its date.', CLAIM_RULE = `Each citation's "claim" is one sentence copied word for word from "answer": the sentence that item supports. One citation per sentence and item.`, AUTHOR_RULE = 'Attribute a message to its recorded author. "You" as the author means the person asking. A conversation label identifies where the message appeared. If the evidence gives no author, leave the speaker unspecified.', ANALYST_SYSTEM, NOTES_MAX = 12, NOTES_FACT_KINDS = "each value, amount, date, name, condition or exception", NOTES_FIRST_RULE, NOTES_GIVEN_RULE = '- "Reading notes" after the evidence are facts already copied from the items. Check each against its item; "answer" gives every one that answers the question. Drop words to stay short, never facts.', ANALYST_NOTES_SYSTEM_START = "You are reading evidence for a question.", ANALYST_NOTES_SYSTEM, NOTES_FACT_CHARS = 200, NOTES_OUTPUT_CHARS = 1600, NOTES_HEADING = "Reading notes (facts copied from the evidence; check each against its item):", AUDIT_NOTES_TAIL = "The corrected answer states every reading note that the evidence supports and that answers the question.", NOTES_BATCHED_RULE = `- The items are too many to show their text at once. "Reading notes" after the item list are the facts already copied from each item's text: answer from the notes and the item lines only, cite each note's item by its [number], and give every note that answers the question. Drop words to stay short, never facts.`, NOTES_BATCHED_HEADING = "Reading notes (facts copied from each item's text, which is not shown here):", AUDIT_BATCHED_NOTES_TAIL = "The candidates' text is not shown: the reading notes are the facts copied from it. The corrected answer states every reading note that answers the question, cited to its candidate.", compactSystem = (notes = "off") => [
+var analystAbortSignalStorage, CONFLICT_RULE = "- If items give different values for the same thing, give each value with its item's name and date; never pick one silently.", VERSION_INSTRUCTION = 'Items with a "version group:" line have nearly the same text: likely versions of one document. If the question names a date, period or version, answer from that item. Otherwise answer from the newest version and say which version the value comes from by its date; where versions differ, also give the older value with its date.', CLAIM_RULE = `Each citation's "claim" is one sentence copied word for word from "answer": the sentence that item supports. One citation per sentence and item.`, AUTHOR_RULE = 'Attribute a message to its recorded author. "You" as the author means the person asking. A conversation label identifies where the message appeared. If the evidence gives no author, leave the speaker unspecified.', ANALYST_SYSTEM, NOTES_MAX = 12, NOTES_FACT_KINDS = "each value, amount, date, name, condition or exception", NOTES_FIRST_RULE, NOTES_GIVEN_RULE = '- "Reading notes" after the evidence are facts already copied from the items. Check each against its item; "answer" gives every one that answers the question. Drop words to stay short, never facts.', ANALYST_NOTES_SYSTEM_START = "You are reading evidence for a question.", ANALYST_NOTES_SYSTEM, NOTES_FACT_CHARS = 200, NOTES_OUTPUT_CHARS = 1600, NOTES_HEADING2 = "Reading notes (facts copied from the evidence; check each against its item):", AUDIT_NOTES_TAIL = "The corrected answer states every reading note that the evidence supports and that answers the question.", NOTES_BATCHED_RULE = `- The items are too many to show their text at once. "Reading notes" after the item list are the facts already copied from each item's text: answer from the notes and the item lines only, cite each note's item by its [number], and give every note that answers the question. Drop words to stay short, never facts.`, NOTES_BATCHED_HEADING = "Reading notes (facts copied from each item's text, which is not shown here):", AUDIT_BATCHED_NOTES_TAIL = "The candidates' text is not shown: the reading notes are the facts copied from it. The corrected answer states every reading note that answers the question, cited to its candidate.", compactSystem = (notes = "off") => [
   "You are an evidence analyst. Answer the question USING ONLY the numbered evidence below.",
   "Each evidence item starts with its number and name, then its date and source, then its text in source_data.",
   "Rules:",
@@ -28114,7 +29858,7 @@ var analystAbortSignalStorage, CONFLICT_RULE = "- If items give different values
   CLAIM_RULE,
   '"sufficient" is true only when the evidence fully answers the question.'
 ].join(`
-`), ANALYST_COMPACT_SYSTEM, ANALYST_AUDIT_SYSTEM, DEFAULT_ANALYST_MAX_OUTPUT_CHARS = 1600, AUDIT_OUTPUT_HEADROOM_CHARS = 800, DEFAULT_AUDIT_MAX_OUTPUT_CHARS, AUDIT_CHARS_PER_CANDIDATE = 1200, FOLDED_ANSWER_SENTENCE_BUDGET = 5, PARALLEL_CLAIM_FRAME_OVERLAP = 0.5, NOTES_SCHEMA, ANALYST_SCHEMA_MAX_PARTS = 4, ANALYST_SCHEMA_PART_CHARS = 60, ANALYST_SCHEMA_MAX_GAPS = 3, MAX_SCHEMA_CLAIM_CHARS = 80, NO_EVIDENCE_ANSWER = "I have no matching evidence for this question.", analystEvidenceFormats, packPromptBudgets, packEvidenceBatches, promptEncoder, restatedQuestion = (pack) => `Answer this question from the evidence above: ${pack.question}`, notesQuestion = (pack) => `List the facts in the evidence above that answer this question: ${pack.question}`, notesBlock = (notes, heading = NOTES_HEADING) => notes.length > 0 ? ["", heading, ...notes.map((note) => `- [${note.evidence}] ${note.fact}`)] : [], AUDIT_DRAFT_HEADING = "Draft JSON:", AUDIT_UNSEEN_AMOUNTS = "Amounts in the draft that appear nowhere in the evidence:", AUDIT_UNSEEN_AMOUNTS_TAIL = ". Remove each from the answer unless the answer shows how it is computed from cited values.", AUDIT_EVIDENCE_HEADING = "Audit evidence:", ANALYST_EVIDENCE_SCAFFOLDING_LABELS, STOP_WORDS, MEANING_BEARING_MODIFIERS, TOKEN_EDGE_PUNCTUATION;
+`), ANALYST_COMPACT_SYSTEM, ANALYST_AUDIT_SYSTEM, DEFAULT_ANALYST_MAX_OUTPUT_CHARS = 1600, AUDIT_OUTPUT_HEADROOM_CHARS = 800, DEFAULT_AUDIT_MAX_OUTPUT_CHARS, AUDIT_CHARS_PER_CANDIDATE = 1200, FOLDED_ANSWER_SENTENCE_BUDGET = 5, PARALLEL_CLAIM_FRAME_OVERLAP = 0.5, NOTES_SCHEMA, ANALYST_SCHEMA_MAX_PARTS = 4, ANALYST_SCHEMA_PART_CHARS = 60, ANALYST_SCHEMA_MAX_GAPS = 3, MAX_SCHEMA_CLAIM_CHARS = 80, NO_EVIDENCE_ANSWER = "I have no matching evidence for this question.", analystEvidenceFormats, packPromptBudgets, packEvidenceBatches, promptEncoder, restatedQuestion = (pack) => `Answer this question from the evidence above: ${pack.question}`, notesQuestion = (pack) => `List the facts in the evidence above that answer this question: ${pack.question}`, notesBlock = (notes, heading = NOTES_HEADING2) => notes.length > 0 ? ["", heading, ...notes.map((note) => `- [${note.evidence}] ${note.fact}`)] : [], AUDIT_DRAFT_HEADING = "Draft JSON:", AUDIT_UNSEEN_AMOUNTS = "Amounts in the draft that appear nowhere in the evidence:", AUDIT_UNSEEN_AMOUNTS_TAIL = ". Remove each from the answer unless the answer shows how it is computed from cited values.", AUDIT_EVIDENCE_HEADING = "Audit evidence:", ANALYST_EVIDENCE_SCAFFOLDING_LABELS, STOP_WORDS, MEANING_BEARING_MODIFIERS, TOKEN_EDGE_PUNCTUATION;
 var init_analyst = __esm(() => {
   init_read_wide();
   init_opsec();
@@ -28122,9 +29866,10 @@ var init_analyst = __esm(() => {
   init_source_model_policy();
   init_types();
   init_partial_search();
+  init_remote_result();
   init_operation_error();
   init_evidence_versions();
-  analystAbortSignalStorage = new AsyncLocalStorage7;
+  analystAbortSignalStorage = new AsyncLocalStorage8;
   ANALYST_SYSTEM = [
     "You are an evidence analyst. Answer the question USING ONLY the numbered evidence provided.",
     "Rules:",
@@ -28523,7 +30268,7 @@ var init_analyst_openai = __esm(() => {
 });
 
 // src/core/analyst-tinfoil.ts
-import { createHash as createHash7, randomBytes as randomBytes8 } from "node:crypto";
+import { createHash as createHash7, randomBytes as randomBytes9 } from "node:crypto";
 import { readFileSync as readFileSync14 } from "node:fs";
 function readTinfoilStatus(env = process.env) {
   try {
@@ -28553,7 +30298,7 @@ function tinfoilCacheSecret(env = process.env) {
     } catch (error) {
       if (error.code !== "ENOENT")
         throw error;
-      seed = randomBytes8(32).toString("hex");
+      seed = randomBytes9(32).toString("hex");
       writePrivateFileAtomicSync(path, seed);
     }
     return createHash7("sha256").update(`olympus:tinfoil:prompt-cache:v1:${seed}`).digest("hex");
@@ -30258,7 +32003,7 @@ var init_worker_service = __esm(() => {
 });
 
 // src/core/oauth-relay.ts
-import { createHmac as createHmac3, randomBytes as randomBytes9, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
+import { createHmac as createHmac3, randomBytes as randomBytes10, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
 function oauthRelayUrl(env = process.env) {
   const override = env.OLYMPUS_OAUTH_RELAY_URL?.trim();
   if (!override)
@@ -30293,10 +32038,10 @@ function googlePublisherExchangeRefreshUrl(env = process.env) {
   return `${googlePublisherExchangeUrl(env)}/refresh`;
 }
 function createOAuthRelayNonce() {
-  return randomBytes9(32).toString("base64url");
+  return randomBytes10(32).toString("base64url");
 }
 function createOAuthRelayStateKey() {
-  return randomBytes9(32).toString("base64url");
+  return randomBytes10(32).toString("base64url");
 }
 function createOAuthRelayStateKeys() {
   return { current: createOAuthRelayStateKey() };
@@ -34382,7 +36127,7 @@ var init_mail_source_scope = __esm(() => {
 // src/core/connect.ts
 import { Buffer as Buffer2 } from "node:buffer";
 import { spawn as spawn2 } from "node:child_process";
-import { createHash as createHash12, randomBytes as randomBytes10 } from "node:crypto";
+import { createHash as createHash12, randomBytes as randomBytes11 } from "node:crypto";
 import { mkdirSync as mkdirSync9, readFileSync as readFileSync23, rmSync as rmSync4, writeFileSync as writeFileSync6 } from "node:fs";
 import { createServer } from "node:http";
 import { homedir as homedir15 } from "node:os";
@@ -34619,11 +36364,11 @@ async function finishOAuthSourceConnection(options) {
   }
 }
 function createOAuthPkceState() {
-  const verifier = base64Url2(randomBytes10(32));
+  const verifier = base64Url2(randomBytes11(32));
   return {
     verifier,
     challenge: base64Url2(createHash12("sha256").update(verifier).digest()),
-    state: base64Url2(randomBytes10(24))
+    state: base64Url2(randomBytes11(24))
   };
 }
 function prepareOAuthSourceConnection(options, redirectUri, pkce = createOAuthPkceState()) {
@@ -38688,24 +40433,24 @@ function withVision(readiness, vision) {
 }
 function stillImageReadiness() {
   if (!current2)
-    current2 = { readiness: probeStillImageReadiness({ vision: visionReader() }), pinned: false, checkedAt: clock() };
+    current2 = { readiness: probeStillImageReadiness({ vision: visionReader() }), pinned: false, checkedAt: clock2() };
   const front = isMainThread3 && process.env.OLYMPUS_WORKER_ENGINE_ROLE?.trim() === "front";
-  if (!current2.pinned && (front || clock() - current2.checkedAt >= STILL_IMAGE_VISION_RECHECK_MS)) {
-    current2.checkedAt = clock();
+  if (!current2.pinned && (front || clock2() - current2.checkedAt >= STILL_IMAGE_VISION_RECHECK_MS)) {
+    current2.checkedAt = clock2();
     const vision = visionReader();
     if (vision !== current2.readiness.vision)
       current2.readiness = withVision(current2.readiness, vision);
   }
   return current2.readiness;
 }
-var DEFAULT_PROBE_TIMEOUT_MS = 15000, current2, STILL_IMAGE_VISION_RECHECK_MS = 2000, visionReader, clock;
+var DEFAULT_PROBE_TIMEOUT_MS = 15000, current2, STILL_IMAGE_VISION_RECHECK_MS = 2000, visionReader, clock2;
 var init_still_image_readiness = __esm(() => {
   init_image_preparers();
   init_still_image_probe_fixtures();
   init_still_image_formats();
   init_assets();
   visionReader = readVision;
-  clock = Date.now;
+  clock2 = Date.now;
 });
 
 // src/core/source-ingestion-policy.ts
@@ -38833,7 +40578,7 @@ function loadDropboxIngestionPolicy(options = {}) {
   return defaultDropboxIngestionPolicy();
 }
 function parseSourceIngestionPolicy(rawPolicy, label = "source ingestion policy") {
-  const root = asRecord3(rawPolicy);
+  const root = asRecord4(rawPolicy);
   if (!root)
     throw new OperationError("config_error", `${label} must be an object.`);
   if (root.schemaVersion !== SOURCE_INGESTION_POLICY_SCHEMA_VERSION) {
@@ -38845,8 +40590,8 @@ function parseSourceIngestionPolicy(rawPolicy, label = "source ingestion policy"
   if (roots.length === 0)
     throw new OperationError("config_error", `${label}.roots must include at least one root.`);
   const rules = Array.isArray(root.rules) ? root.rules.map((value) => parseRule(value, label)) : [];
-  const syncRecord = asRecord3(root.sync);
-  const contentRecord = asRecord3(root.content);
+  const syncRecord = asRecord4(root.sync);
+  const contentRecord = asRecord4(root.content);
   const policy = {
     schemaVersion: SOURCE_INGESTION_POLICY_SCHEMA_VERSION,
     source,
@@ -38874,7 +40619,7 @@ function dropboxPolicyFullExtractionScopeKeys(policy) {
   return policy.roots.filter((root) => root.default_action === "full_extract").map((root) => root.approved_scope_key);
 }
 function parseRoot(value, label) {
-  const root = asRecord3(value);
+  const root = asRecord4(value);
   if (!root)
     throw new OperationError("config_error", `${label}.roots entries must be objects.`);
   const path = normalizePath(requiredString2(root.path, `${label}.roots.path`));
@@ -38894,8 +40639,8 @@ function approvedScopeKeyContainsPath(approvedScopeKey, path) {
   return path === scopePath || path.startsWith(`${scopePath}/`);
 }
 function parseRule(value, label) {
-  const rule = asRecord3(value);
-  const match = asRecord3(rule?.match);
+  const rule = asRecord4(value);
+  const match = asRecord4(rule?.match);
   if (!rule || !match)
     throw new OperationError("config_error", `${label}.rules entries require match objects.`);
   const parsed = {
@@ -38920,7 +40665,7 @@ function parseRule(value, label) {
   }
   return parsed;
 }
-function asRecord3(value) {
+function asRecord4(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 }
 function requiredString2(value, label) {
@@ -39316,7 +41061,7 @@ function sourceExclusionRuleAppliesToSource(rule, source) {
   return rule.sources.includes("*") || rule.sources.includes(wanted);
 }
 function parseSourceIngestionExclusions(rawExclusions, label = "source ingestion exclusions") {
-  const root = asRecord4(rawExclusions);
+  const root = asRecord5(rawExclusions);
   if (!root)
     throw new OperationError("config_error", `${label} must be an object.`);
   if (root.schemaVersion !== SOURCE_INGESTION_EXCLUSIONS_SCHEMA_VERSION) {
@@ -39338,7 +41083,7 @@ function parseSourceIngestionExclusions(rawExclusions, label = "source ingestion
   return { schemaVersion: SOURCE_INGESTION_EXCLUSIONS_SCHEMA_VERSION, rules };
 }
 function parseRule2(value, label) {
-  const record = asRecord4(value);
+  const record = asRecord5(value);
   if (!record)
     throw new OperationError("config_error", `${label} must be an object.`);
   const id = requiredToken(record.id, `${label}.id`);
@@ -39388,7 +41133,7 @@ function parseRuleMode(value, label) {
 function parseMedia(value, label) {
   if (value === undefined || value === null)
     return;
-  const record = asRecord4(value);
+  const record = asRecord5(value);
   if (!record)
     throw new OperationError("config_error", `${label} must be an object.`);
   const extensions = [...new Set(stringList2(record.extensions).map((entry) => normalizeMediaExtension(entry)).filter((entry) => entry !== undefined))];
@@ -39424,7 +41169,7 @@ function parseFolderIds(value, label) {
   const folders = [];
   const seen = new Set;
   value.forEach((entry, index) => {
-    const record = asRecord4(entry);
+    const record = asRecord5(entry);
     if (!record)
       throw new OperationError("config_error", `${label}[${index}] must be an object with id and name.`);
     const id = requiredBoundedString(record.id, `${label}[${index}].id`, 256);
@@ -39452,7 +41197,7 @@ function loadSourceIngestionExclusions(options = {}) {
     return { schemaVersion: SOURCE_INGESTION_EXCLUSIONS_SCHEMA_VERSION, rules: [] };
   return parseSourceIngestionExclusions(JSON.parse(readFileSync28(path, "utf8")), path);
 }
-function asRecord4(value) {
+function asRecord5(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 }
 function requiredToken(value, label) {
@@ -39756,7 +41501,7 @@ function applyNativeRemoteHandoff(config, env) {
   } catch {
     throw new OperationError("config_error", `${NATIVE_REMOTE_CONFIG_ENV} is not valid JSON.`);
   }
-  const remote = asRecord5(parsed);
+  const remote = asRecord6(parsed);
   if (!remote)
     throw new OperationError("config_error", `${NATIVE_REMOTE_CONFIG_ENV} must hold a JSON object.`);
   config.remote = parseRemoteConfig(remote);
@@ -39792,7 +41537,7 @@ function parseRemoteConfig(remote) {
     if (typeof value === "string" && value.trim())
       parsed[key] = value.trim();
   }
-  const demo = asRecord5(remote.demoConsent);
+  const demo = asRecord6(remote.demoConsent);
   if (demo) {
     parsed.demoConsent = { enabled: demo.enabled === true };
     for (const key of ["username", "passwordHash"]) {
@@ -39806,14 +41551,14 @@ function parseRemoteConfig(remote) {
 function configFromPluginConfig(pluginConfig, options = {}) {
   const requireResolvedWorkerSecrets = options.requireResolvedWorkerSecrets !== false;
   const config = defaultConfig();
-  const root = asRecord5(pluginConfig);
-  const sovereignty = asRecord5(root?.sovereignty);
-  const worker = asRecord5(root?.worker);
-  const identity = asRecord5(root?.identity);
-  const argus = asRecord5(root?.argus);
-  const email = asRecord5(root?.email);
-  const sourceIndex = asRecord5(root?.sourceIndex);
-  const remote = asRecord5(root?.remote);
+  const root = asRecord6(pluginConfig);
+  const sovereignty = asRecord6(root?.sovereignty);
+  const worker = asRecord6(root?.worker);
+  const identity = asRecord6(root?.identity);
+  const argus = asRecord6(root?.argus);
+  const email = asRecord6(root?.email);
+  const sourceIndex = asRecord6(root?.sourceIndex);
+  const remote = asRecord6(root?.remote);
   if (remote)
     config.remote = parseRemoteConfig(remote);
   if (sovereignty) {
@@ -39823,7 +41568,7 @@ function configFromPluginConfig(pluginConfig, options = {}) {
     }
     if (sovereignty.schemaVersion === 1) {
       config.sovereignty.policy = sovereignty;
-    } else if (asRecord5(sovereignty.policy)) {
+    } else if (asRecord6(sovereignty.policy)) {
       config.sovereignty.policy = sovereignty.policy;
     }
   }
@@ -39836,14 +41581,14 @@ function configFromPluginConfig(pluginConfig, options = {}) {
   if (worker && Object.prototype.hasOwnProperty.call(worker, "engineSplitRssRestartMb")) {
     config.worker.engineSplitRssRestartMb = worker.engineSplitRssRestartMb;
   }
-  const service = asRecord5(worker?.service);
+  const service = asRecord6(worker?.service);
   if (service) {
     if (typeof service.enabled === "boolean")
       config.worker.service.enabled = service.enabled;
     if (typeof service.startupTimeoutSeconds === "number") {
       config.worker.service.startupTimeoutSeconds = service.startupTimeoutSeconds;
     }
-    const credentials = asRecord5(service.credentials);
+    const credentials = asRecord6(service.credentials);
     if (credentials) {
       config.worker.service.credentials = parseNativeWorkerCredentials(credentials, requireResolvedWorkerSecrets && config.worker.service.enabled);
     }
@@ -39854,7 +41599,7 @@ function configFromPluginConfig(pluginConfig, options = {}) {
       config.worker.service.executablePath = service.executablePath.trim();
     }
   }
-  const creditMonitor = asRecord5(worker?.creditMonitor);
+  const creditMonitor = asRecord6(worker?.creditMonitor);
   if (creditMonitor) {
     if (typeof creditMonitor.enabled === "boolean")
       config.worker.creditMonitor.enabled = creditMonitor.enabled;
@@ -39863,7 +41608,7 @@ function configFromPluginConfig(pluginConfig, options = {}) {
     }
     if (typeof creditMonitor.intervalSeconds === "number")
       config.worker.creditMonitor.intervalSeconds = creditMonitor.intervalSeconds;
-    const credentials = asRecord5(creditMonitor.credentials);
+    const credentials = asRecord6(creditMonitor.credentials);
     if (credentials)
       config.worker.creditMonitor.credentials = parseNativeCreditCredentials(credentials, requireResolvedWorkerSecrets && config.worker.creditMonitor.enabled);
     for (const key of ["reportPath", "pauseFile"]) {
@@ -39872,12 +41617,12 @@ function configFromPluginConfig(pluginConfig, options = {}) {
         config.worker.creditMonitor[key] = value.trim();
     }
   }
-  const telegramCapture = asRecord5(worker?.telegramCapture);
+  const telegramCapture = asRecord6(worker?.telegramCapture);
   if (telegramCapture) {
     if (typeof telegramCapture.enabled === "boolean") {
       config.worker.telegramCapture.enabled = telegramCapture.enabled;
     }
-    const credentials = asRecord5(telegramCapture.credentials);
+    const credentials = asRecord6(telegramCapture.credentials);
     if (credentials) {
       config.worker.telegramCapture.credentials = parseNativeTelegramCredentials(credentials, requireResolvedWorkerSecrets && config.worker.telegramCapture.enabled);
     }
@@ -39887,7 +41632,7 @@ function configFromPluginConfig(pluginConfig, options = {}) {
         config.worker.telegramCapture[key] = value.trim();
     }
   }
-  const whatsappCapture = asRecord5(worker?.whatsappCapture);
+  const whatsappCapture = asRecord6(worker?.whatsappCapture);
   if (whatsappCapture) {
     if (typeof whatsappCapture.enabled === "boolean") {
       config.worker.whatsappCapture.enabled = whatsappCapture.enabled;
@@ -39898,12 +41643,12 @@ function configFromPluginConfig(pluginConfig, options = {}) {
         config.worker.whatsappCapture[key] = value.trim();
     }
   }
-  const embeddingDrain = asRecord5(worker?.embeddingDrain);
+  const embeddingDrain = asRecord6(worker?.embeddingDrain);
   if (embeddingDrain) {
     if (typeof embeddingDrain.enabled === "boolean") {
       config.worker.embeddingDrain.enabled = embeddingDrain.enabled;
     }
-    const credentials = asRecord5(embeddingDrain.credentials);
+    const credentials = asRecord6(embeddingDrain.credentials);
     if (credentials) {
       config.worker.embeddingDrain.credentials = parseNativeEmbeddingDrainCredentials(credentials, requireResolvedWorkerSecrets && config.worker.embeddingDrain.enabled);
     }
@@ -39919,7 +41664,7 @@ function configFromPluginConfig(pluginConfig, options = {}) {
       throw new OperationError("config_error", "worker.authToken must be resolved to a string before the native worker service starts.");
     }
   }
-  const transcriptionCleanup = asRecord5(worker?.transcriptionCleanup);
+  const transcriptionCleanup = asRecord6(worker?.transcriptionCleanup);
   if (transcriptionCleanup) {
     for (const key of Object.keys(transcriptionCleanup)) {
       if (!["enabled", "bashPath", "tempRoot", "intervalSeconds", "minAgeMinutes", "maxRuntimeSeconds"].includes(key))
@@ -39943,7 +41688,7 @@ function configFromPluginConfig(pluginConfig, options = {}) {
         config.worker.transcriptionCleanup[key] = transcriptionCleanup[key];
     }
   }
-  const scheduler = asRecord5(worker?.scheduler);
+  const scheduler = asRecord6(worker?.scheduler);
   if (scheduler) {
     if (typeof scheduler.enabled === "boolean") {
       config.worker.scheduler.enabled = scheduler.enabled;
@@ -39985,15 +41730,15 @@ function configFromPluginConfig(pluginConfig, options = {}) {
   if (typeof argus?.requestTimeoutSeconds === "number") {
     config.argus.requestTimeoutSeconds = argus.requestTimeoutSeconds;
   }
-  const lanes = asRecord5(argus?.lanes);
-  applyLaneConfig(config, "fast", asRecord5(lanes?.fast));
-  applyLaneConfig(config, "deep", asRecord5(lanes?.deep));
-  if (asRecord5(lanes?.fast)) {
+  const lanes = asRecord6(argus?.lanes);
+  applyLaneConfig(config, "fast", asRecord6(lanes?.fast));
+  applyLaneConfig(config, "deep", asRecord6(lanes?.deep));
+  if (asRecord6(lanes?.fast)) {
     mirrorFastLaneToProfiles(config, ["default_chat", "source_answer"]);
   }
-  const modelProfiles = asRecord5(argus?.modelProfiles);
+  const modelProfiles = asRecord6(argus?.modelProfiles);
   for (const profile of ARGUS_MODEL_PROFILES) {
-    applyModelProfileConfig(config, profile, asRecord5(modelProfiles?.[profile]));
+    applyModelProfileConfig(config, profile, asRecord6(modelProfiles?.[profile]));
   }
   if (typeof root?.argus_default_lane === "string") {
     config.argus.defaultLane = parseLane(root.argus_default_lane);
@@ -40015,9 +41760,9 @@ function configFromPluginConfig(pluginConfig, options = {}) {
   }
   if (flatFastLaneChanged) {
     const targets = [];
-    if (!asRecord5(modelProfiles?.default_chat))
+    if (!asRecord6(modelProfiles?.default_chat))
       targets.push("default_chat");
-    if (!asRecord5(modelProfiles?.source_answer))
+    if (!asRecord6(modelProfiles?.source_answer))
       targets.push("source_answer");
     mirrorFastLaneToProfiles(config, targets);
   }
@@ -40033,7 +41778,7 @@ function configFromPluginConfig(pluginConfig, options = {}) {
   if (typeof sourceIndex?.enabled === "boolean") {
     config.sourceIndex.enabled = sourceIndex.enabled;
   }
-  const corpusRegistry = asRecord5(sourceIndex?.corpusRegistry);
+  const corpusRegistry = asRecord6(sourceIndex?.corpusRegistry);
   if (corpusRegistry) {
     config.sourceIndex.corpusRegistry = parsePublicSourceCorpusRegistryConfig(corpusRegistry);
   }
@@ -40044,25 +41789,25 @@ function configFromPluginConfig(pluginConfig, options = {}) {
       corpora
     });
   }
-  const ingestionExclusions = asRecord5(sourceIndex?.ingestionExclusions);
+  const ingestionExclusions = asRecord6(sourceIndex?.ingestionExclusions);
   if (ingestionExclusions) {
     config.sourceIndex.ingestionExclusions = parseSourceIngestionExclusions(ingestionExclusions, "sourceIndex.ingestionExclusions");
   }
   if (typeof sourceIndex?.ingestionExclusionsPath === "string" && sourceIndex.ingestionExclusionsPath.trim()) {
     config.sourceIndex.ingestionExclusionsPath = sourceIndex.ingestionExclusionsPath.trim();
   }
-  const priceEstimates = asRecord5(sourceIndex?.embeddingPriceEstimates);
+  const priceEstimates = asRecord6(sourceIndex?.embeddingPriceEstimates);
   if (priceEstimates) {
     config.sourceIndex.embeddingPriceEstimates = parseEmbeddingPriceEstimates(priceEstimates);
   }
-  const ingestionPolicies = asRecord5(sourceIndex?.ingestionPolicies);
-  const dropboxPersonal = asRecord5(ingestionPolicies?.dropboxPersonal);
+  const ingestionPolicies = asRecord6(sourceIndex?.ingestionPolicies);
+  const dropboxPersonal = asRecord6(ingestionPolicies?.dropboxPersonal);
   if (dropboxPersonal) {
     config.sourceIndex.ingestionPolicies.dropboxPersonal = {};
     if (typeof dropboxPersonal.policyPath === "string" && dropboxPersonal.policyPath.trim()) {
       config.sourceIndex.ingestionPolicies.dropboxPersonal.policyPath = dropboxPersonal.policyPath.trim();
     }
-    if (asRecord5(dropboxPersonal.policy)) {
+    if (asRecord6(dropboxPersonal.policy)) {
       config.sourceIndex.ingestionPolicies.dropboxPersonal.policy = parseSourceIngestionPolicy(dropboxPersonal.policy, "sourceIndex.ingestionPolicies.dropboxPersonal.policy");
     } else if (dropboxPersonal.schemaVersion === 1) {
       config.sourceIndex.ingestionPolicies.dropboxPersonal.policy = parseSourceIngestionPolicy(dropboxPersonal, "sourceIndex.ingestionPolicies.dropboxPersonal");
@@ -40074,7 +41819,7 @@ function configFromPluginConfig(pluginConfig, options = {}) {
 function parseEmbeddingPriceEstimates(raw) {
   const parsed = {};
   for (const [modelId, value] of Object.entries(raw)) {
-    const entry = asRecord5(value);
+    const entry = asRecord6(value);
     const usd = entry?.usdPerMillionTokens;
     const perMinute = entry?.chunksPerMinute;
     if (!modelId.trim() || typeof usd !== "number" || !Number.isFinite(usd) || usd < 0 || perMinute !== undefined && (typeof perMinute !== "number" || !Number.isFinite(perMinute) || perMinute <= 0)) {
@@ -40600,7 +42345,7 @@ function parseOptionalBooleanEnv(value, name, options = {}) {
     throw error;
   }
 }
-function asRecord5(value) {
+function asRecord6(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 }
 var ARGUS_MODEL_PROFILE_PURPOSES, NATIVE_WORKER_FIXED_CREDENTIAL_ENV_NAMES, NATIVE_TELEGRAM_CREDENTIAL_ENV_NAMES, NATIVE_EMBEDDING_DRAIN_CREDENTIAL_ENV_NAMES, ENGINE_RSS_RESTART_DEFAULT_MB = 3072, DEFAULT_CONFIG2, NATIVE_REMOTE_CONFIG_ENV = "OLYMPUS_NATIVE_REMOTE_CONFIG_JSON", ARGUS_MODEL_PROFILES;
@@ -42411,10 +44156,10 @@ function isBareShareLink(text) {
 // src/workers/classification/tier-classifier.ts
 import { createHash as createHash17 } from "node:crypto";
 function tierRank(tier) {
-  return TIER_RANK[tier];
+  return TIER_RANK2[tier];
 }
 function maxTier(a, b) {
-  return TIER_RANK[a] >= TIER_RANK[b] ? a : b;
+  return TIER_RANK2[a] >= TIER_RANK2[b] ? a : b;
 }
 function conversationOrderedSniffer(sniffer, metadata) {
   const size = metadata.conversationSize;
@@ -43212,7 +44957,7 @@ function namesOf(signals) {
 function slug(value) {
   return SLUG.test(value) ? value : "invalid";
 }
-var CONTENT_NAMES_ONLY_REASON = "content:names_only", CONTENT_NAMES_ONLY_LIFTED_REASON = "content:names_only_lifted", TIER_CLASSIFIER_VERSION = "2026-10-29.p8", TIER_MAP_REVISION = "none", TIER_KEYS, TIER_RANK, HELD_RECORD_PRIORITY = 10, HELD_UNTIL_JUDGED_PRIORITY = -1, NEW_ARRIVAL_PRIORITY = 50, UNDECIDED_TIER_SNIFFER, SNIFFER_NAMES_MAX_CHARS = 400, SNIFFER_EXCERPT_MAX_CHARS = 1200, CONTENT_READ_SNIFFER_FLAG = "content:read", PERSONAL_FIRST_REASON = "content:personal_first", HELD_UNTIL_JUDGED_REASON = "content:held_until_judged", LEGACY_PERSONAL_BODY_REASON = "content:legacy_personal_body", OWNER_OVERRIDE_SECRET_REVIEW_REASON = "content:owner_override_secret_review", OWNER_OVERRIDE_SECRET_CONFIRMED_REASON = "content:owner_override_secret_confirmed", personalContentAuthority, PARENT_CONTEXT_MARKER = `
+var CONTENT_NAMES_ONLY_REASON = "content:names_only", CONTENT_NAMES_ONLY_LIFTED_REASON = "content:names_only_lifted", TIER_CLASSIFIER_VERSION = "2026-10-29.p8", TIER_MAP_REVISION = "none", TIER_KEYS, TIER_RANK2, HELD_RECORD_PRIORITY = 10, HELD_UNTIL_JUDGED_PRIORITY = -1, NEW_ARRIVAL_PRIORITY = 50, UNDECIDED_TIER_SNIFFER, SNIFFER_NAMES_MAX_CHARS = 400, SNIFFER_EXCERPT_MAX_CHARS = 1200, CONTENT_READ_SNIFFER_FLAG = "content:read", PERSONAL_FIRST_REASON = "content:personal_first", HELD_UNTIL_JUDGED_REASON = "content:held_until_judged", LEGACY_PERSONAL_BODY_REASON = "content:legacy_personal_body", OWNER_OVERRIDE_SECRET_REVIEW_REASON = "content:owner_override_secret_review", OWNER_OVERRIDE_SECRET_CONFIRMED_REASON = "content:owner_override_secret_confirmed", personalContentAuthority, PARENT_CONTEXT_MARKER = `
 Parent names (context only): `, PARENT_CONTEXT_MAX_CHARS = 200, NAMES_INPUT_REASON_PREFIX = "metadata:names_input:", NAMES_INPUT_KEYS, FRONT_MATTER_PRIVATE_REASON = "content:rule:front_matter_private", FRONT_MATTER_MAX_LINES = 100, IMAGE_PRIVATE_DEFAULT_REASON = "content:image_private_default", IMAGE_SENSITIVE_REASON_PREFIX = "content:image_sensitive:", IMAGE_ORDINARY_REASON = "content:image_ordinary", IMAGE_TEXT_DECIDES_REASON_PREFIX = "content:image_text_decides:", IMAGE_TEXT_DECIDES_MIN_WORDS = 8, PUBLIC_RETIRED_REASON = "tier:public_retired", RETIRED_SOURCE_PRIOR_REASON = "metadata:prior:source_", SNIFFER_EXCERPT_HEAD_CHARS = 600, SNIFFER_EXCERPT_MAX_FOCUS = 2, SNIFFER_EXCERPT_GAP = " … ", SLUG;
 var init_tier_classifier = __esm(() => {
   init_secret_patterns();
@@ -43220,7 +44965,7 @@ var init_tier_classifier = __esm(() => {
   init_engine();
   init_sender_rules();
   TIER_KEYS = ["public", "private", "secure", "secrets"];
-  TIER_RANK = {
+  TIER_RANK2 = {
     public: 0,
     private: 1,
     secure: 2,
@@ -48011,7 +49756,7 @@ var init_store_reclaim_admission = __esm(() => {
 });
 
 // src/workers/source-index/answer-latency-trace.ts
-import { AsyncLocalStorage as AsyncLocalStorage8 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage9 } from "node:async_hooks";
 import { createHash as createHash18, randomUUID as randomUUID11 } from "node:crypto";
 function poolSqlSite(sql) {
   const shape = sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|--[^\r\n]*|\/\*[\s\S]*?\*\//g, (token) => token.startsWith("--") || token.startsWith("/*") ? " " : "?").replace(/\b(?:0x[\da-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)\b/gi, "N").replace(/\s+/g, " ").trim();
@@ -48191,13 +49936,13 @@ function createSourceAnswerTrace(now = () => new Date) {
   };
 }
 function runWithSourceAnswerTrace(trace, run) {
-  return withStoreReadPriority(() => storage2.run(trace, run));
+  return withStoreReadPriority(() => storage3.run(trace, run));
 }
 function currentSourceAnswerTrace() {
-  return storage2.getStore();
+  return storage3.getStore();
 }
 function sourceAnswerTraceActive() {
-  return storage2.getStore() !== undefined;
+  return storage3.getStore() !== undefined;
 }
 function recordSourceAnswerMainThreadSql(elapsedMs, site) {
   const trace = currentSourceAnswerTrace();
@@ -48536,14 +50281,14 @@ function nonNegativeCount(value) {
 function nonNegativeMs(value) {
   return Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
 }
-var POOL_SQL_SITE_CHARS = 120, POOL_SQL_SITES_KEPT = 5, poolSqlSites, SLOW_MAIN_THREAD_SQL_MS = 250, SLOW_MAIN_THREAD_SQL_KEPT = 20, SITE_TALLY_MS = 25, SITE_TALLY_KEPT = 10, SEAT_ITEM_HASH_HEX = 12, storage2, queryStorage, laneStorage, CONTENT_FREE_ERROR_CLASSES;
+var POOL_SQL_SITE_CHARS = 120, POOL_SQL_SITES_KEPT = 5, poolSqlSites, SLOW_MAIN_THREAD_SQL_MS = 250, SLOW_MAIN_THREAD_SQL_KEPT = 20, SITE_TALLY_MS = 25, SITE_TALLY_KEPT = 10, SEAT_ITEM_HASH_HEX = 12, storage3, queryStorage, laneStorage, CONTENT_FREE_ERROR_CLASSES;
 var init_answer_latency_trace = __esm(() => {
   init_source_answer_jobs();
   init_store_reclaim_admission();
   poolSqlSites = new WeakMap;
-  storage2 = new AsyncLocalStorage8;
-  queryStorage = new AsyncLocalStorage8;
-  laneStorage = new AsyncLocalStorage8;
+  storage3 = new AsyncLocalStorage9;
+  queryStorage = new AsyncLocalStorage9;
+  laneStorage = new AsyncLocalStorage9;
   CONTENT_FREE_ERROR_CLASSES = new Set([
     "AbortError",
     "AnalystUnavailable",
@@ -48563,7 +50308,7 @@ var init_answer_latency_trace = __esm(() => {
 });
 
 // src/core/source-index/read-progress.ts
-import { AsyncLocalStorage as AsyncLocalStorage9 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage10 } from "node:async_hooks";
 function withSourceIndexReadProgress(report, run) {
   return progress2.run(report, run);
 }
@@ -48578,7 +50323,7 @@ function currentSourceIndexReadProgress() {
 }
 var progress2;
 var init_read_progress = __esm(() => {
-  progress2 = new AsyncLocalStorage9;
+  progress2 = new AsyncLocalStorage10;
 });
 
 // src/core/source-index/lane-busy.ts
@@ -48775,7 +50520,7 @@ function send(reader, message, statementTiming, job) {
 function armLostReplyCheck() {
   if (lostReplyCheck !== undefined)
     return;
-  lostReplyCheck = clock2.setTimeout(checkLostReplies, lostReplyCheckMs);
+  lostReplyCheck = clock3.setTimeout(checkLostReplies, lostReplyCheckMs);
 }
 function checkLostReplies() {
   lostReplyCheck = undefined;
@@ -48804,7 +50549,7 @@ async function withOffThreadSnapshot(dbPath, work, options = {}) {
   if (!runtimeHasWorkers())
     throw new Error("off-thread reads are unavailable");
   const generation = releases.get(dbPath) ?? 0;
-  const askedAtMs = clock2.now();
+  const askedAtMs = clock3.now();
   const free = options.noWait ? snapshotThreadNow(dbPath, lane) : undefined;
   if (options.noWait && !free)
     throw new OffThreadReadBusyError;
@@ -48815,7 +50560,7 @@ async function withOffThreadSnapshot(dbPath, work, options = {}) {
     if ((releases.get(dbPath) ?? 0) !== generation)
       throw new OffThreadReadBusyError;
     let snapshot = nextId++;
-    let reserveWaitMs = clock2.now() - askedAtMs;
+    let reserveWaitMs = clock3.now() - askedAtMs;
     const perRead = lane === "background" || options.perRead === true;
     const open = async () => {
       await send(reader, { op: "open", snapshot, path: dbPath, perRead });
@@ -48847,16 +50592,16 @@ async function withOffThreadSnapshot(dbPath, work, options = {}) {
       await moveToFreshWorker();
     }
     if (!perRead)
-      markRead(dbPath, snapshot, { atMs: clock2.now(), lane, site });
+      markRead(dbPath, snapshot, { atMs: clock3.now(), lane, site });
     try {
       return await work(async (query) => {
         const readId = perRead ? -nextId++ : 0;
         if (perRead)
-          markRead(dbPath, readId, { atMs: clock2.now(), lane, site });
+          markRead(dbPath, readId, { atMs: clock3.now(), lane, site });
         if (observeSnapshots)
           observer?.(dbPath, query, { lane, site });
         const report = beginSourceAnswerPoolRead(query.sql, query.site ?? (site === "unknown" ? undefined : site));
-        const sentAtMs = clock2.now();
+        const sentAtMs = clock3.now();
         const queueWaitMs = reserveWaitMs;
         reserveWaitMs = 0;
         let sqlMs;
@@ -48889,10 +50634,10 @@ async function withOffThreadSnapshot(dbPath, work, options = {}) {
             rows = await once();
           }
           noteSourceIndexReadProgress();
-          report?.({ queueWaitMs, runMs: clock2.now() - sentAtMs, sqlMs, cpuMs, outcome: "rows", snapshot: true });
+          report?.({ queueWaitMs, runMs: clock3.now() - sentAtMs, sqlMs, cpuMs, outcome: "rows", snapshot: true });
           return rows;
         } catch (error) {
-          report?.({ queueWaitMs, runMs: clock2.now() - sentAtMs, sqlMs, cpuMs, outcome: "error", snapshot: true });
+          report?.({ queueWaitMs, runMs: clock3.now() - sentAtMs, sqlMs, cpuMs, outcome: "error", snapshot: true });
           throw error;
         } finally {
           laneProgress?.ended?.();
@@ -48947,7 +50692,7 @@ function oldestOffThreadSnapshot(dbPath) {
   for (const entry of open.values())
     if (!oldest || entry.atMs < oldest.atMs)
       oldest = entry;
-  return oldest ? { ageMs: clock2.now() - oldest.atMs, lane: oldest.lane, site: oldest.site } : undefined;
+  return oldest ? { ageMs: clock3.now() - oldest.atMs, lane: oldest.lane, site: oldest.site } : undefined;
 }
 function snapshotThreadNow(store, lane) {
   return live().find((reader) => reader.store === store && reader.lane === lane && !reader.releaseWhenIdle && !reader.job && (lane !== "rescore" || reader.snapshots === 0)) ?? startThread(store, lane);
@@ -49002,16 +50747,16 @@ function readOnPool(dbPath, read, options = {}) {
   const deadlineAtMs = options.deadlineAtMs ?? Number.POSITIVE_INFINITY;
   const waiting = queues.get(dbPath) ?? [];
   const report = beginSourceAnswerPoolRead(read.sql, read.site);
-  if (waiting.length >= READ_POOL_QUEUE_PER_STORE || clock2.now() >= deadlineAtMs) {
+  if (waiting.length >= READ_POOL_QUEUE_PER_STORE || clock3.now() >= deadlineAtMs) {
     report?.({ queueWaitMs: 0, runMs: 0, outcome: "refused" });
     return Promise.reject(new OffThreadReadBusyError);
   }
   return new Promise((resolve, reject) => {
-    const job = { store: dbPath, read, deadlineAtMs, resolve, reject, timer: undefined, lane: currentSourceIndexReadProgress(), enqueuedAtMs: clock2.now(), report };
+    const job = { store: dbPath, read, deadlineAtMs, resolve, reject, timer: undefined, lane: currentSourceIndexReadProgress(), enqueuedAtMs: clock3.now(), report };
     if (benchSqlDir && !read.site)
       job.benchSite = callerSite();
     if (Number.isFinite(deadlineAtMs))
-      job.timer = clock2.setTimeout(() => missedDeadline(job), deadlineAtMs - clock2.now());
+      job.timer = clock3.setTimeout(() => missedDeadline(job), deadlineAtMs - clock3.now());
     waiting.push(job);
     if (!queues.has(dbPath)) {
       queues.set(dbPath, waiting);
@@ -49050,13 +50795,13 @@ function settle(job, outcome) {
   if (job.settled)
     return;
   job.settled = true;
-  clock2.clearTimeout(job.timer);
+  clock3.clearTimeout(job.timer);
   if (job.running) {
     job.running = false;
     job.lane?.ended?.();
   }
   if (job.report) {
-    const now = clock2.now();
+    const now = clock3.now();
     const sentAtMs = job.sentAtMs;
     let ended;
     if ("rows" in outcome)
@@ -49104,7 +50849,7 @@ function dispatch() {
   for (let remaining = turns.length;remaining > 0; remaining -= 1) {
     const store = turns.shift();
     const waiting = queues.get(store);
-    while (waiting.length && clock2.now() >= waiting[0].deadlineAtMs) {
+    while (waiting.length && clock3.now() >= waiting[0].deadlineAtMs) {
       settle(waiting.shift(), { error: new OffThreadReadBusyError });
     }
     if (!waiting.length) {
@@ -49122,7 +50867,7 @@ function dispatch() {
     else
       queues.delete(store);
     job.thread = reader;
-    job.sentAtMs = clock2.now();
+    job.sentAtMs = clock3.now();
     if (job.lane) {
       job.lane();
       job.lane.began?.();
@@ -49133,7 +50878,7 @@ function dispatch() {
     send(reader, { op: "query", path: job.store, sql, params, mode, ...benchSqlDir && { site: site ?? job.benchSite } }, job.report && ((ms, cpuMs) => {
       job.sqlMs = ms;
       job.cpuMs = cpuMs;
-    }), job).then((rows) => settle(job, clock2.now() >= job.deadlineAtMs ? { error: new OffThreadReadBusyError } : { rows }), (error) => {
+    }), job).then((rows) => settle(job, clock3.now() >= job.deadlineAtMs ? { error: new OffThreadReadBusyError } : { rows }), (error) => {
       if (error instanceof OffThreadReadLostError && !job.settled && !job.retried) {
         job.retried = true;
         counters.retries += 1;
@@ -49159,7 +50904,7 @@ function dispatch() {
     });
   }
 }
-var READ_POOL_SIZE = 1, BACKGROUND_READS, READ_POOL_RESCORE_READERS = 3, READ_POOL_QUEUE_PER_STORE = 8, lostReplyCheckMs = 2000, OffThreadReadLostError, OffThreadReadBusyError, REAL_CLOCK, clock2, observer, observeSnapshots = false, workerFactory = (url) => new Worker(url), benchSqlDir, WORKER_SOURCE = `
+var READ_POOL_SIZE = 1, BACKGROUND_READS, READ_POOL_RESCORE_READERS = 3, READ_POOL_QUEUE_PER_STORE = 8, lostReplyCheckMs = 2000, OffThreadReadLostError, OffThreadReadBusyError, REAL_CLOCK, clock3, observer, observeSnapshots = false, workerFactory = (url) => new Worker(url), benchSqlDir, WORKER_SOURCE = `
 import { Database } from 'bun:sqlite';
 import { statSync } from 'node:fs';
 /*ask-bench-init*/
@@ -49328,7 +51073,7 @@ var init_off_thread_reads = __esm(() => {
     setTimeout: (callback, ms) => setTimeout(callback, ms),
     clearTimeout: (timer) => clearTimeout(timer)
   };
-  clock2 = REAL_CLOCK;
+  clock3 = REAL_CLOCK;
   threads = [];
   counters = { starts: 0, terminations: 0, restarts: 0, opens: 0, openMs: 0, lostReplies: 0, retries: 0, lateReplies: 0 };
   startedStores = new Set;
@@ -49351,7 +51096,7 @@ function childProviderItemId(parentProviderItemId, key) {
 var CHILD_ITEM_ID_SEPARATOR = "#child:";
 
 // src/workers/connector-store/child-visibility.ts
-import { AsyncLocalStorage as AsyncLocalStorage10 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage11 } from "node:async_hooks";
 function* visibilityRead(here, offThread) {
   return yield { here, offThread };
 }
@@ -49541,7 +51286,7 @@ function parentIdentityField(child) {
   return identity ? { identity } : {};
 }
 function withSearchVisibilityStores(allowed, read) {
-  searchStores ??= new AsyncLocalStorage10;
+  searchStores ??= new AsyncLocalStorage11;
   return searchStores.run(allowed, read);
 }
 function searchVisibilityScoped() {
@@ -51831,7 +53576,7 @@ var init_embedding_identity = __esm(() => {
 
 // src/workers/source-index/embeddings.ts
 import { Buffer as Buffer3 } from "node:buffer";
-import { AsyncLocalStorage as AsyncLocalStorage11 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage12 } from "node:async_hooks";
 import { createHash as createHash23 } from "node:crypto";
 import { lookup as lookup2 } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
@@ -52692,7 +54437,7 @@ var init_embeddings = __esm(() => {
   init_model_transport();
   init_zkapi_consult_settings();
   init_embedding_identity();
-  priorityQueryEmbedding = new AsyncLocalStorage11;
+  priorityQueryEmbedding = new AsyncLocalStorage12;
   SourceEmbeddingInputsFailedError = class SourceEmbeddingInputsFailedError extends Error {
     failedIndexes;
     reason;
@@ -53475,7 +55220,7 @@ var init_answer_ready_coverage = __esm(() => {
 });
 
 // src/workers/file-extraction/unreadable-files.ts
-import { createHash as createHash24, randomBytes as randomBytes11 } from "node:crypto";
+import { createHash as createHash24, randomBytes as randomBytes12 } from "node:crypto";
 function createUnreadableVerdict(input) {
   return (item) => {
     const located = input.locate(item.ref);
@@ -53707,7 +55452,7 @@ function createUnreadableFiles(options) {
       byToken.get(existing).item = item;
       return existing;
     }
-    const token = randomBytes11(32).toString("base64url");
+    const token = randomBytes12(32).toString("base64url");
     byToken.set(token, { slot, opener, item, expiresAt: at + ttl });
     tokenBySlot.set(slot, token);
     while (byToken.size > MAX_TOKENS) {
@@ -54992,11 +56737,11 @@ function parseSovereigntyConfig(value, label) {
   }
   const modelProfiles = parseProfiles(record.modelProfiles, label);
   const routes = parseRoutes(record.routes, label);
-  const retrievalRecord = asRecord6(record.retrieval);
-  const trustDomainsRecord = asRecord6(retrievalRecord?.trustDomains);
+  const retrievalRecord = asRecord7(record.retrieval);
+  const trustDomainsRecord = asRecord7(retrievalRecord?.trustDomains);
   const trustDomains = {};
   for (const domain of BUILTIN_DOMAINS) {
-    const policy = asRecord6(trustDomainsRecord?.[domain]);
+    const policy = asRecord7(trustDomainsRecord?.[domain]);
     if (policy)
       trustDomains[domain] = parseTrustDomainPolicy(policy, `${label}.retrieval.trustDomains.${domain}`);
   }
@@ -55009,19 +56754,19 @@ function parseSovereigntyConfig(value, label) {
   };
 }
 function unwrapSovereignty(value) {
-  const record = asRecord6(value);
-  if (record?.sovereignty && asRecord6(record.sovereignty)?.schemaVersion === SOVEREIGNTY_SCHEMA_VERSION) {
+  const record = asRecord7(value);
+  if (record?.sovereignty && asRecord7(record.sovereignty)?.schemaVersion === SOVEREIGNTY_SCHEMA_VERSION) {
     return record.sovereignty;
   }
   return value;
 }
 function parseProfiles(value, label) {
-  const record = asRecord6(value);
+  const record = asRecord7(value);
   if (!record)
     throw new OperationError("config_error", `${label}.modelProfiles must be an object.`);
   const profiles = {};
   for (const [id, item] of Object.entries(record)) {
-    const profile = asRecord6(item);
+    const profile = asRecord7(item);
     if (!profile)
       throw new OperationError("config_error", `${label}.modelProfiles.${id} must be an object.`);
     if (profile.apiKey !== undefined || profile.secret !== undefined) {
@@ -55059,16 +56804,16 @@ function parseProfiles(value, label) {
   return profiles;
 }
 function parseRoutes(value, label) {
-  const record = asRecord6(value);
+  const record = asRecord7(value);
   if (!record)
     throw new OperationError("config_error", `${label}.routes must be an object.`);
   const routes = {};
   for (const domain of BUILTIN_DOMAINS) {
-    const route = asRecord6(record[domain]);
+    const route = asRecord7(record[domain]);
     if (!route)
       continue;
     const legacyAnalyst = route.analyst;
-    const poolRecord = asRecord6(route.pool);
+    const poolRecord = asRecord7(route.pool);
     if (legacyAnalyst !== undefined && poolRecord) {
       throw new OperationError("config_error", `${label}.routes.${domain} must use either legacy analyst or pool, not both.`);
     }
@@ -55360,7 +57105,7 @@ function firstExistingSecretRef(env, names) {
 function hasAnyEnv(env, names) {
   return names.some((name) => Boolean(env[name]?.trim()));
 }
-function asRecord6(value) {
+function asRecord7(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 }
 function stringField(record, field, label) {
@@ -56783,7 +58528,7 @@ var init_built_in_sniffer = __esm(() => {
 });
 
 // src/workers/answer-activity.ts
-import { AsyncLocalStorage as AsyncLocalStorage12 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage13 } from "node:async_hooks";
 function currentLocalInferenceCaller() {
   return localInferenceCaller.getStore();
 }
@@ -56791,27 +58536,27 @@ function runWithLocalInferenceCaller(caller, work) {
   return localInferenceCaller.run(caller, work);
 }
 function runPrivacyReleaseInference(work) {
-  privacyReleaseInference ??= new AsyncLocalStorage12;
-  localInferencePriority ??= new AsyncLocalStorage12;
+  privacyReleaseInference ??= new AsyncLocalStorage13;
+  localInferencePriority ??= new AsyncLocalStorage13;
   return privacyReleaseInference.run(true, () => localInferencePriority.run("owner", work));
 }
 function runWithLocalInferenceGuard(guard, work) {
-  localInferenceGuards ??= new AsyncLocalStorage12;
+  localInferenceGuards ??= new AsyncLocalStorage13;
   return localInferenceGuards.run([...localInferenceGuards?.getStore() ?? [], guard], work);
 }
 function runBackgroundInference(work) {
-  localInferencePriority ??= new AsyncLocalStorage12;
+  localInferencePriority ??= new AsyncLocalStorage13;
   return localInferencePriority.run("background", work);
 }
 function runClassificationInference(work) {
-  localInferencePriority ??= new AsyncLocalStorage12;
+  localInferencePriority ??= new AsyncLocalStorage13;
   return localInferencePriority.run(privacyReleaseInference?.getStore() ? "owner" : "maintenance", work);
 }
 function currentLocalInferencePriority() {
   return localInferencePriority?.getStore() ?? "owner";
 }
 function runAtLocalInferencePriority(priority, work) {
-  localInferencePriority ??= new AsyncLocalStorage12;
+  localInferencePriority ??= new AsyncLocalStorage13;
   return localInferencePriority.run(priority, work);
 }
 function createAnswerActivity(onBusy, options = {}) {
@@ -57068,7 +58813,7 @@ var localInferencePriority, localInferenceCaller, privacyReleaseInference, local
 var init_answer_activity = __esm(() => {
   init_model_stream();
   init_model_call_trace();
-  localInferenceCaller = new AsyncLocalStorage12;
+  localInferenceCaller = new AsyncLocalStorage13;
   DEFAULT_ANSWER_LEASE_MS = 20 * 60000;
   LocalModelPreempted = class LocalModelPreempted extends DOMException {
     constructor() {
@@ -58402,1681 +60147,6 @@ var init_media_cache = __esm(() => {
   MEDIA_CACHE_ORPHAN_AGE_MS = 24 * 60 * 60000;
   EXTENSIONS = { "image/jpeg": ".jpg" };
   MEDIA_CACHE_DIR_NAMES = new Set(["media-cache", "olympus-media"]);
-});
-
-// src/core/source-item-read.ts
-function parseSourceItemReadResult(value) {
-  const fail = () => {
-    throw new OperationError("source_index_error", "Invalid source item read result.");
-  };
-  if (!value || typeof value !== "object")
-    return fail();
-  const r = value;
-  const integer = (n, min) => typeof n === "number" && Number.isSafeInteger(n) && n >= min ? n : fail();
-  if (!Array.isArray(r.pages) || r.pages.length > 3 || !Array.isArray(r.couldNotRead))
-    return fail();
-  const pages = r.pages.map((p) => {
-    if (!p || typeof p !== "object")
-      return fail();
-    const entry = p;
-    if (typeof entry.text !== "string" || entry.text.length > 12000)
-      return fail();
-    return { page: integer(entry.page, 1), text: entry.text };
-  });
-  const couldNotRead = r.couldNotRead.map((code) => typeof code === "string" && SOURCE_ITEM_READ_REFUSALS.includes(code) ? code : fail());
-  if (couldNotRead.some((code) => code !== "window_judging") && pages.length > 0)
-    return fail();
-  if (r.coverageNote !== undefined && typeof r.coverageNote !== "string")
-    return fail();
-  return {
-    pages,
-    totalPages: integer(r.totalPages, 0),
-    totalChars: integer(r.totalChars, 0),
-    couldNotRead,
-    ...r.coverageNote === undefined ? {} : { coverageNote: r.coverageNote },
-    ...r.nextPage === undefined ? {} : { nextPage: integer(r.nextPage, 1) },
-    ...r.etaSeconds === undefined ? {} : { etaSeconds: integer(r.etaSeconds, 0) }
-  };
-}
-var SOURCE_ITEM_READ_REFUSALS;
-var init_source_item_read = __esm(() => {
-  init_operation_error();
-  SOURCE_ITEM_READ_REFUSALS = [
-    "held_until_judged",
-    "content_private",
-    "names_only",
-    "not_in_scope",
-    "extraction_pending",
-    "window_judging",
-    "not_personal",
-    "reading_on_demand",
-    "on_demand_capped"
-  ];
-});
-
-// src/core/app-release-capture.ts
-import { AsyncLocalStorage as AsyncLocalStorage13 } from "node:async_hooks";
-function privateQuestionKey(ref) {
-  if (!ref || typeof ref !== "object")
-    return;
-  const { id, generation } = ref;
-  if (typeof id !== "string" || !id || id.length > 128)
-    return;
-  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1)
-    return;
-  return `${id}#${generation}`;
-}
-function createReleaseCapture() {
-  return { heldBack: 0 };
-}
-function runWithReleaseCapture(capture, fn) {
-  return storage3.run(capture, fn);
-}
-function noteReleasedItems(items, heldBack = 0, withheld = false) {
-  const capture = storage3.getStore();
-  if (!capture)
-    return;
-  capture.items = items.map((item) => ({ ...item }));
-  capture.heldBack = Math.max(0, Math.floor(Number.isFinite(heldBack) ? heldBack : 0));
-  capture.withheld = withheld;
-}
-function boundedString(value, max) {
-  if (typeof value !== "string")
-    return;
-  const trimmed = value.trim();
-  return trimmed ? trimmed.slice(0, max) : undefined;
-}
-function releasedTierOf(trustDomain) {
-  if (trustDomain === "public_safe")
-    return "public";
-  if (trustDomain === "internal")
-    return "personal";
-  return "private";
-}
-function releasedItemFromEvidence(evidence, source, title) {
-  const shownTitle = boundedString(title, TITLE_MAX);
-  const corpusId = boundedString(evidence.corpus_id, ID_MAX);
-  const provider = boundedString(evidence.provider, ID_MAX);
-  const accountScope = boundedString(evidence.account_scope, ID_MAX);
-  const providerItemId = boundedString(evidence.provider_item_id, ID_MAX);
-  const providerConversationId = boundedString(evidence.provider_conversation_id, ID_MAX);
-  const locator = boundedString(evidence.uri, ID_MAX);
-  return {
-    source: boundedString(source, 80) ?? "Other source",
-    ...shownTitle ? { title: shownTitle } : {},
-    tier: releasedTierOf(evidence.trust_domain),
-    ...corpusId ? { corpusId } : {},
-    ...provider ? { provider } : {},
-    ...accountScope ? { accountScope } : {},
-    ...providerItemId ? { providerItemId } : {},
-    ...providerConversationId ? { providerConversationId } : {},
-    ...locator ? { locator } : {}
-  };
-}
-function appConnectionOf(caller) {
-  if (!caller || caller.surface === "cli")
-    return;
-  const display = boundedString(caller.displayName, 80);
-  const id = boundedString(caller.connectionId, 128);
-  if (caller.surface === "remote") {
-    const known = caller.provider ? PROVIDER_APP_NAMES[caller.provider] : undefined;
-    return { ...id ? { id } : {}, name: known ?? display ?? "An AI app", kind: "app" };
-  }
-  return { ...id ? { id } : {}, name: display ?? "An agent", kind: "agent" };
-}
-function setPrivateAnswerCompletionHook(next) {
-  completionHook = next;
-}
-function notePrivateAnswerCompleted(ref) {
-  try {
-    const key = privateQuestionKey(ref);
-    if (!key)
-      return;
-    completedPrivateAnswers.add(key);
-    while (completedPrivateAnswers.size > COMPLETED_MAX)
-      completedPrivateAnswers.delete(completedPrivateAnswers.values().next().value);
-    completionHook?.(key);
-  } catch {}
-}
-function notePrivateQuestion(ref) {
-  const capture = storage3.getStore();
-  if (capture && ref && privateQuestionKey(ref))
-    capture.privateQuestion = { id: ref.id, generation: ref.generation };
-}
-function setAppReleaseRecorder(next) {
-  recorder = next;
-}
-function recordAppRequest(input) {
-  try {
-    const write = recorder ?? input.fallback;
-    if (!write)
-      return;
-    const connection = appConnectionOf(input.caller);
-    const question = boundedString(input.question, 2000);
-    if (!connection || !question || input.capture.items === undefined)
-      return;
-    const withheld = input.withheldAfter === true || input.capture.withheld === true;
-    const privateQuestionKeyOf = privateQuestionKey(input.privateQuestion ?? input.capture.privateQuestion);
-    write({
-      at: (input.now ?? Date.now)(),
-      connection,
-      question,
-      items: withheld ? [] : input.capture.items,
-      heldBack: input.capture.heldBack + (withheld ? input.capture.items.length : 0),
-      answeredPrivately: privateQuestionKeyOf !== undefined && completedPrivateAnswers.has(privateQuestionKeyOf),
-      withheld,
-      ...privateQuestionKeyOf ? { privateQuestionKey: privateQuestionKeyOf } : {}
-    });
-  } catch {}
-}
-function rememberJobQuestion(jobId, question, now = Date.now()) {
-  if (typeof jobId !== "string" || typeof question !== "string" || !jobId || !question.trim())
-    return;
-  for (const [key, entry] of jobQuestions)
-    if (entry.expires <= now)
-      jobQuestions.delete(key);
-  jobQuestions.set(jobId, { question: question.trim().slice(0, 2000), expires: now + JOB_QUESTION_TTL_MS });
-  while (jobQuestions.size > JOB_QUESTIONS_MAX)
-    jobQuestions.delete(jobQuestions.keys().next().value);
-}
-function jobQuestion(jobId, now = Date.now()) {
-  if (typeof jobId !== "string")
-    return;
-  const entry = jobQuestions.get(jobId);
-  if (!entry || entry.expires <= now)
-    return;
-  return entry.question;
-}
-function forgetJobQuestions() {
-  jobQuestions.clear();
-  completedPrivateAnswers.clear();
-}
-function sourceAnswerQuestion(name, args, status, jobId) {
-  if (name === "source_answer") {
-    const question = typeof args.question === "string" ? args.question : undefined;
-    if (status === "working")
-      rememberJobQuestion(jobId, question);
-    return question;
-  }
-  if (name === "source_answer_result")
-    return jobQuestion(args.job_id);
-  return;
-}
-function recordRemoteOperation(input) {
-  const { operation, args, output } = input;
-  if (operation !== "source_answer" && operation !== "source_answer_result")
-    return;
-  const question = sourceAnswerQuestion(operation, args, output.status, output.job_id);
-  if (output.kind !== "source_answer" || output.status !== "answered" && output.status !== "withheld")
-    return;
-  recordAppRequest({
-    caller: input.caller,
-    question,
-    capture: input.privateQuestion ? { ...input.capture, heldBack: Math.max(1, input.capture.heldBack) } : input.capture,
-    privateQuestion: input.privateQuestion
-  });
-}
-var storage3, TITLE_MAX = 300, ID_MAX = 512, PROVIDER_APP_NAMES, recorder, completionHook, COMPLETED_MAX = 512, completedPrivateAnswers, JOB_QUESTIONS_MAX = 256, JOB_QUESTION_TTL_MS, jobQuestions;
-var init_app_release_capture = __esm(() => {
-  storage3 = new AsyncLocalStorage13;
-  PROVIDER_APP_NAMES = {
-    openai: "ChatGPT",
-    anthropic: "Claude",
-    xai: "Grok",
-    meta: "Meta AI"
-  };
-  completedPrivateAnswers = new Set;
-  JOB_QUESTION_TTL_MS = 30 * 60000;
-  jobQuestions = new Map;
-});
-
-// src/core/parent-label.ts
-function candidateNamesCeiling(candidate) {
-  if (isSecureSensitivity(candidate))
-    return "private";
-  return candidate.trustDomain === "public_safe" ? "public" : "personal";
-}
-function parentNamesMayTravel(names, ceiling) {
-  return TIER_RANK2[names] <= TIER_RANK2[ceiling];
-}
-function flattened(value, max) {
-  if (typeof value !== "string")
-    return;
-  let text = "";
-  let pendingSpace = false;
-  for (const char of value) {
-    const code = char.codePointAt(0);
-    const blank = code <= 32 || code >= 127 && code <= 160 || code === 8232 || code === 8233;
-    if (blank) {
-      pendingSpace = text.length > 0;
-      continue;
-    }
-    if (pendingSpace)
-      text += " ";
-    pendingSpace = false;
-    text += char;
-  }
-  if (!text)
-    return;
-  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
-}
-function labelDate(value) {
-  if (typeof value !== "string")
-    return;
-  const at = Date.parse(value);
-  if (!Number.isFinite(at))
-    return;
-  const date = new Date(at);
-  return `${date.getUTCDate()} ${MONTHS2[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
-}
-function parentLabelText(names) {
-  const subject = flattened(names.subject, SUBJECT_MAX_CHARS);
-  const sender = flattened(names.sender, SENDER_MAX_CHARS);
-  const date = labelDate(names.authoredAt);
-  const who = [subject ? `'${subject}'` : undefined, sender ? `from ${sender}` : undefined].filter(Boolean).join(" ");
-  const label = date ? who ? `${who}, ${date}` : date : who;
-  if (!label)
-    return;
-  return label.length > PARENT_LABEL_MAX_CHARS ? `${label.slice(0, PARENT_LABEL_MAX_CHARS - 1).trimEnd()}…` : label;
-}
-function citationTitleWithParent(title, parentLabel) {
-  const label = flattened(parentLabel, PARENT_LABEL_MAX_CHARS);
-  const own = title?.trim();
-  if (!label)
-    return own || undefined;
-  return own ? `${own}, in ${label}` : `In ${label}`;
-}
-function conversationCitationTitle(title, conversationLabel, authorLabel) {
-  if (!conversationLabel)
-    return title;
-  const conversation = `Conversation: ${conversationLabel}`;
-  return [
-    authorLabel ? `From ${authorLabel}` : undefined,
-    title === conversationLabel ? undefined : title,
-    conversation
-  ].filter(Boolean).join(" · ");
-}
-function applyParentLabels(candidates, corpusIds, resolver, scope) {
-  const unchanged = { candidates: [...candidates], dependencies: [] };
-  if (!resolver || candidates.length === 0)
-    return unchanged;
-  let parents;
-  try {
-    parents = resolver(candidates.map((candidate, index) => ({
-      corpusId: corpusIds[index] ?? "",
-      sourceItem: candidate.provenance.sourceItem
-    })), (id) => namesCorpusInScope(id, scope));
-  } catch {
-    return unchanged;
-  }
-  if (parents.length !== candidates.length)
-    return unchanged;
-  const dependencies = [];
-  const labelled = candidates.map((candidate, index) => {
-    const parent = parents[index];
-    if (!parent)
-      return candidate;
-    if (!parentNamesMayTravel(parent.tier, candidateNamesCeiling(candidate)))
-      return candidate;
-    if (!namesCorpusInScope(parent.corpusId, scope))
-      return candidate;
-    const label = parentLabelText(parent);
-    if (!label)
-      return candidate;
-    dependencies.push({
-      candidateIndex: index,
-      corpusId: parent.corpusId,
-      parent: parent.identity,
-      private: parent.tier === "private"
-    });
-    return {
-      ...candidate,
-      provenance: {
-        ...candidate.provenance,
-        citation: { ...candidate.provenance.citation, parentLabel: label }
-      }
-    };
-  });
-  return { candidates: labelled, dependencies };
-}
-function namesCorpusInScope(corpusId, scope) {
-  if (!corpusId || scope.excludedCorpusIds?.has(corpusId))
-    return false;
-  if (scope.allowedCorpusIds && !scope.allowedCorpusIds.includes(corpusId))
-    return false;
-  const domain = scope.domainOf(corpusId);
-  return domain !== undefined && scope.allowedTrustDomains.includes(domain);
-}
-function parentLabelReleaseInputs(dependencies) {
-  const seen = new Map;
-  for (const dependency of dependencies) {
-    const { parent } = dependency;
-    const key = JSON.stringify([dependency.corpusId, parent.provider, parent.accountScope, parent.providerConversationId ?? "", parent.providerItemId]);
-    const existing = seen.get(key);
-    if (existing) {
-      if (dependency.private)
-        existing.privateAtAnswer = true;
-      continue;
-    }
-    seen.set(key, {
-      corpusId: dependency.corpusId,
-      provider: parent.provider,
-      accountScope: parent.accountScope,
-      providerItemId: parent.providerItemId,
-      ...parent.providerConversationId ? { providerConversationId: parent.providerConversationId } : {},
-      privateAtAnswer: dependency.private,
-      layer: "names",
-      dependency: "parent_label"
-    });
-  }
-  return [...seen.values()];
-}
-var TIER_RANK2, PARENT_LABEL_MAX_CHARS = 160, SUBJECT_MAX_CHARS = 90, SENDER_MAX_CHARS = 40, MONTHS2;
-var init_parent_label = __esm(() => {
-  init_types();
-  TIER_RANK2 = { public: 0, personal: 1, private: 2 };
-  MONTHS2 = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December"
-  ];
-});
-
-// src/core/secret-location-note.ts
-function secretLocationCoverageNote(count) {
-  return `${count} Secret(s) matched by location only; their contents are never read into an answer.`;
-}
-function secretLocationAnswer(locations) {
-  if (locations.length === 0)
-    return "";
-  const lead = locations.length === 1 ? "A matching item is stored as a Secret, so Olympus never shows it to an AI, this one included. Open it on this Mac:" : `${locations.length} matching items are stored as Secrets, so Olympus never shows them to an AI, this one included. Open them on this Mac:`;
-  return [lead, ...locations.map((location) => `- ${location.where}`)].join(`
-`);
-}
-function withoutSecretLocationCoverageNotes(answer) {
-  const lines = answer.split(`
-`);
-  if (!lines.some((line) => NOTE_LINE.test(line)))
-    return answer;
-  const kept = lines.filter((line) => !NOTE_LINE.test(line));
-  const heading = kept.lastIndexOf(NOTES_HEADING2);
-  if (heading !== -1 && kept.slice(heading + 1).every((line) => !line.startsWith("- "))) {
-    const start = heading > 0 && kept[heading - 1] === "" ? heading - 1 : heading;
-    kept.splice(start, heading + 1 - start);
-  }
-  return kept.join(`
-`).replace(/\s+$/, "");
-}
-var NOTE_LINE, NOTES_HEADING2 = "Coverage notes:";
-var init_secret_location_note = __esm(() => {
-  NOTE_LINE = /^- \d+ Secret\(s\) matched by location only; their contents are never read into an answer\.$/;
-});
-
-// src/core/privacy-backlog-coverage.ts
-function privacyBacklogCoverageNote(pendingItems, audience = "remote") {
-  if (pendingItems === undefined || !Number.isSafeInteger(pendingItems) || pendingItems <= 0)
-    return;
-  const one = pendingItems === 1;
-  if (audience === "local") {
-    return `Olympus is still checking ${pendingItems} new item${one ? "" : "s"} for privacy. ` + `Until then ${one ? "it is" : "they are"} found by exact words only, not by meaning. ` + "This can take a while on this computer.";
-  }
-  return `Olympus is still checking ${pendingItems} new item${one ? "" : "s"} for privacy before ${one ? "it" : "they"} can be searched. ` + "This can take a while on this computer.";
-}
-function withCoverageNote(answer, note) {
-  if (!note)
-    return answer;
-  if (/\n\nCoverage notes:\n(- [^\n]*\n?)+$/.test(answer))
-    return `${answer.replace(/\s+$/, "")}
-- ${note}`;
-  return `${answer.replace(/\s+$/, "")}
-
-Coverage notes:
-- ${note}`;
-}
-
-// src/core/follow-up.ts
-import { randomBytes as randomBytes12 } from "node:crypto";
-function weakSearch(input) {
-  if (input.cutShort)
-    return { weak: false };
-  if (input.citations === 0)
-    return { weak: true, reason: "no_citations" };
-  const bars = input.bars ?? FOLLOW_UP_WEAK_BARS;
-  const strength = input.strength;
-  if (strength?.rerankBest === undefined || strength.conceptShareBest === undefined)
-    return { weak: false };
-  const below = strength.rerankBest < bars.rerankScore && strength.conceptShareBest < bars.conceptShare && (strength.vectorMarginBest === undefined || strength.vectorMarginBest < bars.vectorMargin);
-  return below ? { weak: true, reason: "low_relevance" } : { weak: false };
-}
-function searchCutShort(input) {
-  return input.skippedReasons.some((reason) => reason === "lane_timeout") || input.degradationReasons.some((reason) => CUT_SHORT_REASONS.has(reason));
-}
-function followUpScopeOptions(candidates) {
-  const groups = new Map;
-  const add = (kind, key, index, init) => {
-    const id = `${kind}\x00${key}`;
-    const group = groups.get(id) ?? { kind, key, corpora: new Set, members: [], ...init };
-    group.corpora.add(candidates[index].corpusId);
-    group.members.push(index);
-    groups.set(id, group);
-  };
-  candidates.forEach((candidate, index) => {
-    if (!candidate.namesReleasable)
-      return;
-    const source = labelName(candidate.source) ?? "Other source";
-    add("source", source, index, { name: source, source, scope: (corpora) => ({ corpus_ids: corpora }) });
-    const conversation = labelName(candidate.conversationLabel);
-    const conversationId = candidate.conversationId?.trim();
-    if (conversation && conversationId) {
-      add("conversation", `${candidate.corpusId}\x00${conversationId}`, index, {
-        name: conversation,
-        source,
-        scope: (corpora) => ({ corpus_ids: corpora, conversation_id: conversationId })
-      });
-    }
-    const author = labelName(candidate.authorLabel);
-    if (author) {
-      add("author", `${source}\x00${author.toLowerCase()}`, index, {
-        name: author,
-        source,
-        scope: (corpora) => ({ corpus_ids: corpora, sender_label: author })
-      });
-    }
-    const year = yearOf(candidate.authoredAt);
-    if (year !== undefined) {
-      add("year", String(year), index, {
-        name: String(year),
-        source,
-        scope: () => ({ authored_after: `${year}-01-01T00:00:00.000Z`, authored_before: `${year}-12-31T23:59:59.999Z` })
-      });
-    }
-  });
-  const ranked = [...groups.values()].sort((left, right) => right.members.length - left.members.length || KIND_ORDER[left.kind] - KIND_ORDER[right.kind] || left.key.localeCompare(right.key));
-  const chosen = [];
-  const seen = new Set;
-  for (const group of ranked) {
-    if (chosen.length >= FOLLOW_UP_MAX_OPTIONS)
-      break;
-    const memberKey = group.members.join(",");
-    if (seen.has(memberKey))
-      continue;
-    const years = group.members.flatMap((index) => {
-      const year = yearOf(candidates[index].authoredAt);
-      return year === undefined ? [] : [year];
-    });
-    const label = optionLabel(group.kind, group.name, group.source, group.members.length, years);
-    if (!label)
-      continue;
-    seen.add(memberKey);
-    chosen.push({ kind: group.kind, label, scope: group.scope([...group.corpora].sort()), members: [...group.members] });
-  }
-  return chosen;
-}
-function followUpQuestion(options) {
-  if (options.length === 0)
-    return;
-  const question = `I didn't find a clear answer. Possible places: ${options.map((option) => option.label).join("; ")}. ` + "Which should I look in, or which person or period?";
-  return secretLabelsInText(question).length > 0 ? undefined : question;
-}
-function buildFollowUp(candidates) {
-  const options = followUpScopeOptions(candidates);
-  const question = followUpQuestion(options);
-  if (!question)
-    return;
-  return {
-    followUp: { question, options: options.map((option) => ({ label: option.label, narrow: issueNarrowHandle(option.scope) })) },
-    contributors: [...new Set(options.flatMap((option) => option.members))].sort((a, b) => a - b)
-  };
-}
-function optionLabel(kind, name, source, count, years) {
-  const items = `${count} ${count === 1 ? "item" : "items"}`;
-  const span = yearSpan(years);
-  const detail = span ? `${items}, ${span}` : items;
-  const label = kind === "conversation" ? `${name} in ${source} (${detail})` : kind === "author" ? `${source} from ${name} (${detail})` : kind === "source" ? `${source} (${detail})` : `${name} (${items})`;
-  return secretLabelsInText(label).length > 0 ? undefined : label;
-}
-function yearSpan(years) {
-  if (years.length === 0)
-    return;
-  const first = Math.min(...years);
-  const last = Math.max(...years);
-  return first === last ? String(first) : `${first} to ${last}`;
-}
-function yearOf(value) {
-  if (!value)
-    return;
-  const time = Date.parse(value);
-  if (!Number.isFinite(time))
-    return;
-  const year = new Date(time).getUTCFullYear();
-  return year >= 1970 && year <= 9999 ? year : undefined;
-}
-function labelName(value) {
-  if (typeof value !== "string")
-    return;
-  const line = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
-  if (!line || secretLabelsInText(value).length > 0)
-    return;
-  const bounded = line.length > LABEL_NAME_MAX_CHARS ? `${line.slice(0, LABEL_NAME_MAX_CHARS - 1).trimEnd()}…` : line;
-  return secretLabelsInText(bounded).length > 0 ? undefined : bounded;
-}
-function isNarrowHandle(value) {
-  return typeof value === "string" && NARROW_HANDLE_PATTERN.test(value);
-}
-function issueNarrowHandle(scope) {
-  const now = clock3();
-  for (const [handle, entry] of narrowHandles) {
-    if (entry.expiresAt <= now)
-      narrowHandles.delete(handle);
-  }
-  while (narrowHandles.size >= NARROW_HANDLE_CAPACITY)
-    narrowHandles.delete(narrowHandles.keys().next().value);
-  const handle = `fu_${randomBytes12(18).toString("base64url")}`;
-  narrowHandles.set(handle, { scope: copyScope(scope), expiresAt: now + NARROW_HANDLE_LIFETIME });
-  return handle;
-}
-function resolveNarrowHandle(handle) {
-  if (!isNarrowHandle(handle))
-    return;
-  const entry = narrowHandles.get(handle);
-  if (!entry)
-    return;
-  if (entry.expiresAt <= clock3()) {
-    narrowHandles.delete(handle);
-    return;
-  }
-  return copyScope(entry.scope);
-}
-function copyScope(scope) {
-  return {
-    ...scope.corpus_ids?.length ? { corpus_ids: [...scope.corpus_ids] } : {},
-    ...scope.conversation_id ? { conversation_id: scope.conversation_id } : {},
-    ...scope.sender_label ? { sender_label: scope.sender_label } : {},
-    ...scope.authored_after ? { authored_after: scope.authored_after } : {},
-    ...scope.authored_before ? { authored_before: scope.authored_before } : {}
-  };
-}
-function parseFollowUp(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    return;
-  const record = value;
-  if (typeof record.question !== "string" || !record.question.trim() || !Array.isArray(record.options))
-    return;
-  const options = record.options.flatMap((option) => {
-    if (!option || typeof option !== "object")
-      return [];
-    const { label, narrow } = option;
-    return typeof label === "string" && label.trim() && isNarrowHandle(narrow) ? [{ label, narrow }] : [];
-  });
-  return options.length > 0 ? { question: record.question, options: options.slice(0, FOLLOW_UP_MAX_OPTIONS) } : undefined;
-}
-var FOLLOW_UP_WEAK_BARS, CUT_SHORT_REASONS, FOLLOW_UP_MAX_OPTIONS = 4, LABEL_NAME_MAX_CHARS = 60, KIND_ORDER, NARROW_HANDLE_PATTERN, NARROW_HANDLE_LIFETIME, NARROW_HANDLE_CAPACITY = 5000, narrowHandles, clock3 = () => Date.now();
-var init_follow_up = __esm(() => {
-  init_opsec();
-  FOLLOW_UP_WEAK_BARS = Object.freeze({
-    rerankScore: -3,
-    conceptShare: 0.34,
-    vectorMargin: 0.02
-  });
-  CUT_SHORT_REASONS = new Set(["lane_timeout", "semantic_lane_skipped"]);
-  KIND_ORDER = { conversation: 0, author: 1, source: 2, year: 3 };
-  NARROW_HANDLE_PATTERN = /^fu_[A-Za-z0-9_-]{24}$/;
-  NARROW_HANDLE_LIFETIME = 60 * 60 * 1000;
-  narrowHandles = new Map;
-});
-
-// src/core/remote-result.ts
-function providerSourceLabel(provider) {
-  return Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, provider) ? PROVIDER_LABELS[provider] : undefined;
-}
-function sourceLabel(provider, family) {
-  if (typeof provider === "string" && Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, provider))
-    return PROVIDER_LABELS[provider];
-  if (typeof family === "string" && Object.prototype.hasOwnProperty.call(FAMILY_LABELS, family))
-    return FAMILY_LABELS[family];
-  return OTHER_SOURCE_LABEL;
-}
-function oneOf(value, allowed) {
-  return typeof value === "string" && allowed.includes(value) ? value : undefined;
-}
-function withheldParams(operation) {
-  return Object.prototype.hasOwnProperty.call(REMOTE_WITHHELD_PARAMS, operation) ? REMOTE_WITHHELD_PARAMS[operation] ?? [] : [];
-}
-function remoteDeclaredParams(operation, declared) {
-  if (operation === "source_item_read")
-    return ["read_handle", "page", "pages"];
-  if (operation === "source_deep_read")
-    return ["question", "read_handle", "whole", "after", "before", "read"];
-  const withheld = withheldParams(operation);
-  return declared.filter((name) => !withheld.includes(name));
-}
-function remoteToolDescription(operation, description) {
-  return Object.prototype.hasOwnProperty.call(REMOTE_DESCRIPTIONS, operation) ? REMOTE_DESCRIPTIONS[operation] ?? description : description;
-}
-function remoteToolSchema(operation, schema) {
-  if (operation === "source_item_read")
-    return {
-      type: "object",
-      additionalProperties: false,
-      required: ["read_handle"],
-      properties: {
-        read_handle: { type: "string", description: "The read_handle returned for this item on this connection." },
-        page: { type: "integer", minimum: 1, description: "Page to read (default 1)." },
-        pages: { type: "integer", minimum: 1, maximum: 3, description: "Number of pages (default 1)." }
-      }
-    };
-  if (operation === "source_deep_read")
-    return {
-      type: "object",
-      additionalProperties: false,
-      required: ["question", "read_handle"],
-      properties: {
-        question: { type: "string", description: "The question to answer from the whole set." },
-        read_handle: { type: "string", description: "The read_handle of a hit on this connection: the document, or a message of the conversation." },
-        whole: { type: "string", enum: ["item", "conversation"], description: `"conversation" for the hit's whole chat, group or channel; "item" (default) for that document.` },
-        after: { type: "string", description: "For a conversation: only messages on or after this ISO date." },
-        before: { type: "string", description: "For a conversation: only messages before this ISO date." },
-        read: { type: "string", enum: ["all", "relevant_days"], description: "For a conversation: every message, or only the days that mention the question. Left out, the full read runs when it fits in 15 minutes." }
-      }
-    };
-  const withheld = withheldParams(operation);
-  if (withheld.length === 0)
-    return schema;
-  const properties = asRecord7(schema.properties) ?? {};
-  const required = Array.isArray(schema.required) ? schema.required : [];
-  return {
-    ...schema,
-    properties: Object.fromEntries(Object.entries(properties).filter(([name]) => !withheld.includes(name))),
-    required: required.filter((name) => typeof name === "string" && !withheld.includes(name))
-  };
-}
-function remoteWithheldParam(operation, args) {
-  const withheld = withheldParams(operation);
-  return Object.keys(args).filter((name) => withheld.includes(name)).sort()[0];
-}
-async function remoteOperationOutputOffThread(operation, raw, options = {}) {
-  const check = options.releaseCheck;
-  if (!["source_answer", "source_answer_result"].includes(operation) || pendingOutput(raw) || isAnonymousAnswerResult(raw)) {
-    return remoteOperationOutput(operation, raw, options);
-  }
-  if (!check)
-    return remoteOperationOutput(operation, raw, { ...options, releaseCheck: {
-      inputs: (inputs) => inputs.map(() => ({ tier: "unknown", gone: false })),
-      secureDerivativeDefault: () => "approval"
-    } });
-  let verdicts;
-  try {
-    const inputs = (options.releaseManifests ?? []).flatMap((manifest) => manifest.inputs);
-    const chunks = await checkReleaseChunks(check, inputs);
-    verdicts = await (check.inputsOffThread?.(inputs) ?? check.inputs(inputs));
-    if (passagesWithheldAtReleasableTiers(inputs, verdicts, chunks) > 0)
-      verdicts = inputs.map((input, index) => {
-        const tier = verdicts[index];
-        return tier?.tier === "secret" ? tier : { tier: "unknown", gone: false };
-      });
-  } catch {}
-  const verified = {
-    inputs: () => {
-      if (!verdicts)
-        throw new Error("Release unavailable");
-      return verdicts;
-    },
-    secureDerivativeDefault: () => check.secureDerivativeDefault()
-  };
-  return remoteOperationOutput(operation, raw, { ...options, releaseCheck: verified });
-}
-function remoteOperationOutput(operation, raw, options = {}) {
-  const pending = pendingOutput(raw);
-  switch (operation) {
-    case "source_answer":
-      return pending ?? sourceAnswerOutput(raw, options);
-    case "ask_anonymously":
-      return pending ?? anonymousAnswerOutput(raw);
-    case "source_answer_result":
-      return pending ?? (isAnonymousAnswerResult(raw) ? anonymousAnswerOutput(raw) : sourceAnswerOutput(raw, options));
-    case "source_item_read": {
-      const result = parseSourceItemReadResult(raw);
-      if (result.pages.length > 0) {
-        const inputs = (options.releaseManifests ?? []).flatMap((manifest) => manifest.inputs);
-        if (inputs.length !== 1 || inputs[0].layer === "names" || !options.releaseCheck) {
-          throw new OperationError("email_policy_violation", "Current item privacy could not be verified.");
-        }
-        const verdicts = options.releaseCheck.inputs(inputs);
-        if (verdicts.length !== 1 || verdicts[0].gone || verdicts[0].tier !== "public_or_personal") {
-          throw new OperationError("not_personal", "Private item: ask with source_answer");
-        }
-      }
-      if (result.pages.some((page) => secretLabelsInText(page.text).length > 0))
-        throw new OperationError("email_policy_violation", "Item text withheld.");
-      return { ...result };
-    }
-    case "source_deep_read":
-      return { job: deepReadJobOutput(asRecord7(asRecord7(raw)?.job) ?? {}), answerLandsIn: "Olympus Private answers on the owner's computer" };
-    case "source_deep_read_status": {
-      const record = asRecord7(raw) ?? {};
-      if (typeof record.cancelled === "boolean")
-        return { cancelled: record.cancelled };
-      const jobs = Array.isArray(record.jobs) ? record.jobs : [];
-      return { jobs: jobs.map((job) => deepReadJobOutput(asRecord7(job) ?? {})) };
-    }
-    case "source_index_status":
-      return sourceIndexStatusOutput(raw);
-    default:
-      throw new OperationError("invalid_request", `No remote output for operation ${operation}.`);
-  }
-}
-function isAnonymousAnswerResult(raw) {
-  const record = asRecord7(raw);
-  return record !== undefined && typeof record.ok === "boolean" && typeof record.answer !== "string";
-}
-function pendingOutput(raw) {
-  const record = asRecord7(raw);
-  if (record?.status !== "working")
-    return;
-  if (typeof record.job_id !== "string" || !JOB_ID.test(record.job_id) || isSecretLike(record.job_id)) {
-    throw new OperationError("source_index_error", "unexpected pending shape");
-  }
-  const startup = startupProgress();
-  const starting = startupWaitingLine(startup);
-  return {
-    status: "working",
-    job_id: record.job_id,
-    elapsed_ms: wholeNumber(record.elapsed_ms),
-    next_tool: "source_answer_result",
-    message: REMOTE_PENDING_MESSAGE + (starting ? `
-${starting}` : ""),
-    ...startup ? { startup } : {}
-  };
-}
-function remoteDeepReadFields(record, answer) {
-  const localNotice = typeof record.deep_read_notice === "string" ? record.deep_read_notice : undefined;
-  const ordinaryAnswer = localNotice && answer.endsWith(`
-
-${localNotice}`) ? answer.slice(0, -localNotice.length - 2) : answer;
-  const deepRead = asRecord7(record.deep_read);
-  const job = deepRead && typeof deepRead.id === "string" && /^dr_[A-Za-z0-9_-]+$/.test(deepRead.id) && typeof deepRead.sectionsTotal === "number" && Number.isSafeInteger(deepRead.sectionsTotal) && deepRead.sectionsTotal >= 0 ? { id: deepRead.id, sectionsTotal: deepRead.sectionsTotal } : undefined;
-  const refusalReasons = {
-    no_private_model: "No private model is configured.",
-    model_unavailable: "The private model is unavailable.",
-    not_found: "The item is no longer available here.",
-    nothing_readable: "The item has no readable content here.",
-    invalid_set: "The item could not be selected.",
-    too_long: "The full read would exceed the 15-minute automatic reading limit."
-  };
-  const reason = typeof record.deep_read_refused === "string" && Object.hasOwn(refusalReasons, record.deep_read_refused) ? refusalReasons[record.deep_read_refused] : "The full read could not be started.";
-  const remoteNotice = job ? `
-
-Reading the full item for this question; the answer follows in Private answers. Poll source_deep_read_status with the deep_read id.` : localNotice && record.deep_read_refused === "read_in_part" ? `
-
-Some items were read only in part. To read one in full for this question, use source_deep_read with its read_handle.` : localNotice ? `
-
-The full item was not read: ${reason} Use source_deep_read to request the full read.` : "";
-  return { ordinaryAnswer, remoteNotice, job };
-}
-function sourceAnswerOutput(raw, options) {
-  const record = asRecord7(raw);
-  if (!record || typeof record.answer !== "string" || !Array.isArray(record.evidence)) {
-    throw new OperationError("source_index_error", "unexpected answer shape");
-  }
-  const evidence = record.evidence.map(asRecord7).filter((entry) => entry !== undefined);
-  let dropped = new Set;
-  if (options.releaseCheck) {
-    const recheck = recheckRelease(evidence, options.releaseManifests ?? [], options.releaseCheck);
-    if ("withhold" in recheck)
-      return withheldAnswer(recheck.withhold, evidence.length);
-    dropped = recheck.dropped;
-  }
-  const { ordinaryAnswer, remoteNotice, job } = remoteDeepReadFields(record, record.answer);
-  if (isSecretLike(ordinaryAnswer))
-    return withheldAnswer(REMOTE_ANSWER_WITHHELD, evidence.length);
-  const answer = scannedText(withoutSecretLocationCoverageNotes(ordinaryAnswer), MAX_ANSWER, "multiline");
-  if (answer.secret)
-    return withheldAnswer(REMOTE_ANSWER_WITHHELD, evidence.length);
-  const citations = [];
-  const released = [];
-  evidence.forEach((entry, index) => {
-    if (dropped.has(index) || citations.length >= MAX_CITATIONS)
-      return;
-    const citation = citationOutput(entry, options);
-    citations.push(citation);
-    released.push(releasedItemFromEvidence(entry, String(citation.label), typeof citation.title === "string" ? citation.title : undefined));
-  });
-  noteReleasedItems(released);
-  const privacyCoverage = privacyBacklogCoverageNote(options.pendingPrivacyItems);
-  const coverageSuffix = privacyCoverage ? `
-
-Coverage notes:
-- ${privacyCoverage}` : "";
-  const followUp = followUpOutput(record.follow_up);
-  return {
-    kind: "source_answer",
-    status: "answered",
-    answer: (answer.text ?? "").slice(0, MAX_ANSWER - coverageSuffix.length - remoteNotice.length) + coverageSuffix + remoteNotice,
-    ...job ? { deep_read: job } : {},
-    citations,
-    ...followUp ? { follow_up: followUp } : {}
-  };
-}
-function followUpOutput(value) {
-  const followUp = parseFollowUp(value);
-  if (!followUp)
-    return;
-  const question = scannedText(followUp.question, MAX_FOLLOW_UP_QUESTION, "line");
-  if (question.secret || !question.text)
-    return;
-  const options = followUp.options.flatMap((option) => {
-    const label = scannedText(option.label, MAX_TITLE, "line");
-    return label.secret || !label.text ? [] : [{ label: label.text, narrow: option.narrow }];
-  });
-  return options.length > 0 ? { question: question.text, options } : undefined;
-}
-function withRemotePrivateNote(output, answerId, secretMatch = false) {
-  return output.kind === "source_answer" && output.status === "answered" ? { ...output, private_note: remotePrivateNote(answerId, secretMatch) } : output;
-}
-function remotePrivateNote(answerId, secretMatch = false) {
-  const pointer = answerId && PRIVATE_ANSWER_ID.test(answerId) ? `${REMOTE_PRIVATE_NOTE} [Open answer](olympus://open/private/${answerId})` : REMOTE_PRIVATE_NOTE;
-  return secretMatch ? `${pointer} ${REMOTE_SECRET_NOTE}` : pointer;
-}
-function withheldAnswer(message, heldBack = 0) {
-  noteReleasedItems([], heldBack, true);
-  return { kind: "source_answer", status: "withheld", answer: message, citations: [] };
-}
-function recheckRelease(evidence, manifests, check) {
-  if (manifests.length === 0) {
-    console.error("[olympus:remote] release_manifest_missing");
-    return { withhold: REMOTE_ANSWER_UNVERIFIED };
-  }
-  const inputs = manifests.flatMap((manifest) => manifest.inputs.map((input) => ({ input, manifest })));
-  let verdicts;
-  let postureNow;
-  try {
-    verdicts = check.inputs(inputs.map(({ input }) => input));
-    if (verdicts.length !== inputs.length)
-      throw new Error("release check returned the wrong number of verdicts");
-    postureNow = check.secureDerivativeDefault();
-  } catch (error) {
-    console.error(`[olympus:remote] release_check_failed error_message=${boundedLogErrorMessage(error)}`);
-    return { withhold: REMOTE_ANSWER_UNVERIFIED };
-  }
-  if (verdicts.some((verdict) => verdict.tier === "secret"))
-    return { withhold: REMOTE_ANSWER_CHANGED };
-  if (verdicts.some((verdict) => verdict.tier === "unknown" || verdict.pendingDeletion))
-    return { withhold: REMOTE_ANSWER_UNVERIFIED };
-  if (verdicts.some((verdict) => verdict.hiddenByParent === true))
-    return { withhold: REMOTE_ANSWER_UNVERIFIED };
-  for (const [index, { input, manifest }] of inputs.entries()) {
-    const verdict = verdicts[index];
-    if (input.dependency === "parent_label" && verdict.gone)
-      return { withhold: REMOTE_ANSWER_UNVERIFIED };
-    if (!privateInputReleaseAllowed(input, verdict, manifest.constraints, postureNow))
-      return { withhold: input.privateAtAnswer ? REMOTE_ANSWER_WITHHELD : REMOTE_ANSWER_CHANGED };
-  }
-  const dropped = new Set;
-  for (const [index, entry] of evidence.entries()) {
-    const matches = inputs.flatMap(({ input }, position) => citesInput(entry, input) ? [verdicts[position]] : []);
-    if (matches.length === 0) {
-      console.error("[olympus:remote] release_manifest_incomplete");
-      return { withhold: REMOTE_ANSWER_UNVERIFIED };
-    }
-    if (matches.some((verdict) => verdict.gone))
-      dropped.add(index);
-  }
-  return { dropped };
-}
-function citesInput(entry, input) {
-  return input.dependency !== "parent_label" && entry.corpus_id === input.corpusId && entry.provider === input.provider && entry.provider_item_id === input.providerItemId && (typeof entry.provider_conversation_id === "string" && entry.provider_conversation_id ? entry.provider_conversation_id : undefined) === input.providerConversationId;
-}
-function citationOutput(entry, options) {
-  const readHandle = options.issueReadHandle?.(entry);
-  const title = scannedText(entry.title, MAX_TITLE, "line");
-  const date = dateOnly(entry.authored_at) ?? dateOnly(entry.updated_at);
-  const parent = keptText(entry.parent_label, PARENT_LABEL_MAX_CHARS, "line");
-  const conversationTitle = entry.family !== "chat" ? title.text : conversationCitationTitle(title.text, keptText(entry.conversation_label, MAX_TITLE, "line"), keptText(entry.author_label, MAX_TITLE, "line"));
-  const composed = title.secret ? { secret: true } : scannedText(citationTitleWithParent(conversationTitle, parent), MAX_TITLE, "line");
-  return {
-    label: sourceLabel(entry.provider, entry.family),
-    ...readHandle ? { read_handle: readHandle } : {},
-    ...composed.text && !composed.secret ? { title: composed.text } : {},
-    ...date ? { date } : {}
-  };
-}
-function anonymousAnswerOutput(raw) {
-  const record = asRecord7(raw);
-  if (!record || typeof record.ok !== "boolean") {
-    throw new OperationError("email_error", "unexpected anonymous answer shape");
-  }
-  if (record.ok) {
-    if (typeof record.reply !== "string")
-      throw new OperationError("email_error", "unexpected anonymous answer shape");
-    const reply = scannedText(record.reply, MAX_ANSWER, "multiline");
-    const sent = keptText(record.sent, MAX_SENT, "multiline");
-    const route = keptText(record.route, MAX_ROUTE, "line");
-    const note = keptText(record.note, MAX_MESSAGE, "line");
-    const model = typeof record.model === "string" && MODEL_ID.test(record.model) && !isSecretLike(record.model) ? record.model : undefined;
-    const cleanup = oneOf(record.cleanup, CLEANUPS);
-    return {
-      kind: "anonymous_answer",
-      status: "answered",
-      reply: reply.secret ? REMOTE_REPLY_WITHHELD : reply.text ?? "",
-      level: record.level === "strict" ? "strict" : "standard",
-      rewritten: record.rewritten === true,
-      remembered: record.remembered === true,
-      network_identity: oneOf(record.networkIdentity, NETWORK_IDENTITIES) ?? "not_verified",
-      ...cleanup ? { cleanup } : {},
-      ...model ? { model } : {},
-      ...route ? { route } : {},
-      ...sent ? { sent } : {},
-      ...note ? { note } : {},
-      ...typeof record.providerNote === "string" ? { provider_note: REMOTE_PROVIDER_UNKNOWN_NOTE } : {}
-    };
-  }
-  if (record.code === "needs_choice") {
-    const options = asRecord7(record.options);
-    return {
-      kind: "anonymous_answer",
-      status: "needs_choice",
-      message: REMOTE_NEEDS_CHOICE_MESSAGE,
-      options: {
-        suggested_level: options?.suggestedLevel === "strict" ? "strict" : "standard",
-        suggested_cleanup: oneOf(options?.suggestedCleanup, CLEANUPS) ?? "as_written",
-        custom_instruction: options?.customInstruction === true
-      }
-    };
-  }
-  const sent = keptText(record.sent, MAX_SENT, "multiline");
-  const outcome = oneOf(record.outcome, OUTCOMES);
-  const daemonCode = oneOf(record.daemonCode, REMOTE_DAEMON_CODES);
-  return {
-    kind: "anonymous_answer",
-    status: "refused",
-    code: oneOf(record.code, REMOTE_REFUSAL_CODES) ?? "refused",
-    message: keptText(record.message, MAX_MESSAGE, "line") ?? REMOTE_REFUSAL_FALLBACK,
-    ...outcome ? { outcome } : {},
-    ...daemonCode ? { daemon_code: daemonCode } : {},
-    ...sent ? { sent } : {}
-  };
-}
-function sourceIndexStatusOutput(raw) {
-  const record = asRecord7(raw);
-  if (!record || record.kind !== "source_index_status" || !Array.isArray(record.corpora)) {
-    throw new OperationError("source_index_error", "unexpected status shape");
-  }
-  const generatedAt = iso(record.generated_at);
-  const corpora = [];
-  for (const value of record.corpora) {
-    if (corpora.length >= MAX_CORPORA)
-      break;
-    const corpus = asRecord7(value);
-    if (!corpus || typeof corpus.corpus_id !== "string" || corpus.corpus_id.length > 128 || !CORPUS_ID.test(corpus.corpus_id) || isSecretLike(corpus.corpus_id))
-      continue;
-    const retrieval = asRecord7(corpus.retrieval);
-    const mode = oneOf(retrieval?.servable_mode, RETRIEVAL_MODES);
-    const state = oneOf(retrieval?.state, RETRIEVAL_STATES);
-    const reason = state === "degraded" ? oneOf(retrieval?.reason, RETRIEVAL_REASONS) : undefined;
-    const refresh = asRecord7(corpus.last_refresh);
-    const refreshStatus = oneOf(refresh?.status, REFRESH_STATUSES);
-    const completedAt = iso(refresh?.completed_at);
-    const counts = asRecord7(corpus.counts);
-    const trustDomain = oneOf(corpus.trust_domain, TRUST_DOMAINS);
-    corpora.push({
-      corpus_id: corpus.corpus_id,
-      label: sourceLabel(corpus.provider, corpus.family),
-      ...trustDomain ? { trust_domain: trustDomain } : {},
-      configured: corpus.configured === true,
-      ...mode && state ? { retrieval: { mode, state, ...reason ? { reason } : {} } } : {},
-      ...refreshStatus ? { last_refresh: { status: refreshStatus, ...completedAt ? { completed_at: completedAt } : {} } } : {},
-      ...counts ? {
-        counts: {
-          indexed_items: wholeNumber(counts.indexed_items),
-          chunks: wholeNumber(counts.chunks),
-          embedded_chunks: wholeNumber(counts.embedded_chunks)
-        }
-      } : {}
-    });
-  }
-  const privacyCheck = privacyCheckOutput(record.tier_classification);
-  return { kind: "source_index_status", ...generatedAt ? { generated_at: generatedAt } : {}, corpora, ...privacyCheck ? { privacy_check: privacyCheck } : {} };
-}
-function privacyCheckOutput(raw) {
-  const backlog = asRecord7(raw);
-  const waiting = wholeNumber(backlog?.pending_items);
-  if (!backlog || waiting === 0)
-    return;
-  const reason = backlog.awaiting_owner_approval === true ? "awaiting_owner_approval" : typeof backlog.waiting_reason === "string" && Object.hasOwn(PRIVACY_CHECK_WAITS, backlog.waiting_reason) ? PRIVACY_CHECK_WAITS[backlog.waiting_reason] : undefined;
-  return { waiting_items: waiting, ...reason ? { waiting_for: reason } : {} };
-}
-function remoteRetryAfterSeconds(body) {
-  if (!body || typeof body !== "object")
-    return;
-  const value = body.retry_after_seconds;
-  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 86400 ? value : undefined;
-}
-function remoteErrorCode(error) {
-  if (error instanceof OperationError && Object.prototype.hasOwnProperty.call(REMOTE_ERROR_TEXT, error.code))
-    return error.code;
-  return "internal_error";
-}
-function remoteErrorOutput(error, options = {}) {
-  const code = remoteErrorCode(error);
-  if (code === "invalid_params" && options.declaredParams && error instanceof OperationError) {
-    const param = namedParam(error.message, options.declaredParams);
-    if (param)
-      return { error: code, message: invalidParamMessage(param), param };
-  }
-  const retryAfter = RETRY_AFTER_SECONDS[code];
-  if (retryAfter !== undefined)
-    return { error: code, message: REMOTE_ERROR_TEXT[code], retry_after_seconds: retryAfter };
-  if (!REFERENCED_ERROR_CODES.has(code))
-    return { error: code, message: REMOTE_ERROR_TEXT[code] };
-  const ref = mintErrorRef();
-  const errorClass = error instanceof Error ? error.name : typeof error;
-  console.error(`[olympus:remote] tool_error code=${code} ref=${ref} class=${JSON.stringify(errorClass)} error_message=${boundedLogErrorMessage(error)} origin=${logErrorOrigin(error)}`);
-  return { error: code, message: REMOTE_ERROR_TEXT[code], ref };
-}
-function remoteSurfaceErrorOutput(code) {
-  return { error: code, message: REMOTE_ERROR_TEXT[code] };
-}
-function remoteWithheldParamOutput(param) {
-  if (!PARAM_NAME.test(param))
-    return { error: "invalid_params", message: REMOTE_ERROR_TEXT.invalid_params };
-  return {
-    error: "invalid_params",
-    message: `The ${param} argument is not available to remote agents. Remove it and try again.`,
-    param
-  };
-}
-function invalidParamMessage(param) {
-  return `The ${param} argument was not valid. Check it against the tool's schema and try again.`;
-}
-function namedParam(message, declared) {
-  let best;
-  for (const name of declared) {
-    if (!PARAM_NAME.test(name))
-      continue;
-    const match = new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`).exec(message);
-    if (match && (!best || match.index < best.at))
-      best = { name, at: match.index };
-  }
-  return best?.name;
-}
-function mintErrorRef() {
-  const bytes = new Uint8Array(8);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-function deepReadChoicesOutput(choices, count) {
-  if (!choices)
-    return {};
-  const choice = (raw) => {
-    const record = asRecord7(raw);
-    if (!record || count(record.sections) === undefined || count(record.messageCount) === undefined)
-      return;
-    const out = { sections: count(record.sections), messageCount: count(record.messageCount) };
-    for (const key of ["seconds", "days", "totalDays"])
-      if (count(record[key]) !== undefined)
-        out[key] = count(record[key]);
-    return out;
-  };
-  const all = choice(choices.all);
-  if (!all)
-    return {};
-  const relevantDays = choice(choices.relevantDays);
-  return { choices: { all, ...relevantDays ? { relevantDays } : {} } };
-}
-function deepReadJobOutput(job) {
-  const count = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  const state = DEEP_READ_STATES.find((entry) => entry === job.state);
-  if (typeof job.id !== "string" || !/^dr_[A-Za-z0-9_-]{8,}$/.test(job.id) || !state) {
-    throw new OperationError("invalid_request", "Unexpected deep read result.");
-  }
-  return {
-    id: job.id,
-    state,
-    sectionsTotal: count(job.sectionsTotal) ?? 0,
-    sectionsDone: count(job.sectionsDone) ?? 0,
-    ...count(job.estimateSecondsLeft) !== undefined ? { estimateSecondsLeft: count(job.estimateSecondsLeft) } : {},
-    ...job.waitingOn === "privacy checks" || job.waitingOn === "your questions" ? { waitingOn: job.waitingOn } : {},
-    ...job.read === "all" || job.read === "relevant_days" ? { read: job.read } : {},
-    ...deepReadChoicesOutput(asRecord7(job.choices), count),
-    ...state === "failed" ? { failure: "The private model stopped before the read finished." } : {}
-  };
-}
-function remoteOutputSchema(operation) {
-  return Object.prototype.hasOwnProperty.call(REMOTE_OUTPUT_SCHEMAS, operation) ? REMOTE_OUTPUT_SCHEMAS[operation] : undefined;
-}
-function isSecretLike(text) {
-  return secretLabelsInText(text).length > 0;
-}
-function scannedText(value, max, mode) {
-  if (typeof value !== "string")
-    return { secret: false };
-  if (isSecretLike(value))
-    return { secret: true };
-  const normalized = mode === "line" ? value.replace(UNSAFE_CHARS, " ").replace(/\s+/g, " ").trim() : value.replace(UNSAFE_CHARS, "");
-  if (isSecretLike(normalized))
-    return { secret: true };
-  const emitted = mode === "line" ? normalized.slice(0, max).trim() : normalized.slice(0, max);
-  if (isSecretLike(emitted))
-    return { secret: true };
-  return emitted ? { text: emitted, secret: false } : { secret: false };
-}
-function keptText(value, max, mode) {
-  const scanned = scannedText(value, max, mode);
-  const text = mode === "multiline" ? scanned.text?.trim() : scanned.text;
-  return text && !scanned.secret ? text : undefined;
-}
-function wholeNumber(value) {
-  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
-}
-function iso(value) {
-  if (typeof value !== "string")
-    return;
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? new Date(at).toISOString() : undefined;
-}
-function dateOnly(value) {
-  return iso(value)?.slice(0, 10);
-}
-function asRecord7(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
-}
-var MAX_ANSWER, MAX_SENT, MAX_TITLE = 400, MAX_FOLLOW_UP_QUESTION = 2000, MAX_ROUTE = 300, MAX_MESSAGE = 2000, MAX_CITATIONS = 50, MAX_CORPORA = 200, JOB_ID, PARAM_NAME, CORPUS_ID, MODEL_ID, UNSAFE_CHARS, REMOTE_PENDING_MESSAGE, REMOTE_ANSWER_CHANGED = "Olympus withheld this answer because an item it drew on has changed privacy level since the answer was written. Ask the question again.", REMOTE_ANSWER_UNVERIFIED = "Olympus withheld this answer because it could not confirm the items it drew on may still be shared. Ask the question again.", REMOTE_PRIVATE_NOTE = "Your answer is in Olympus on your computer.", REMOTE_SECRET_NOTE = "A matching item is a Secret. Open it in Olympus on your computer.", REMOTE_PRIVATE_NOTE_PATTERN = "^Your answer is in Olympus on your computer\\.(?: \\[Open answer\\]\\(olympus://open/private/[A-Za-z0-9_-]{22}\\))?(?: A matching item is a Secret\\. Open it in Olympus on your computer\\.)?$", PRIVATE_ANSWER_ID, REMOTE_ANSWER_WITHHELD = "Olympus withheld this answer under the owner's privacy rules.", REMOTE_REPLY_WITHHELD = "Olympus withheld the reply because it looked like it contained a password, key or token.", REMOTE_REFUSAL_FALLBACK = "Olympus could not ask anonymously.", REMOTE_PROVIDER_UNKNOWN_NOTE = "Olympus does not know which company runs this agent, so it could not make sure the answer came from another company's model.", REMOTE_NEEDS_CHOICE_MESSAGE = "Nothing was sent. Ask the user once: Strict (their model rewrites it into general questions first) or Standard (their words, prepared as they choose: as written, light cleanup, or their own instruction). Then call again with level, and remember=true to keep it.", PROVIDER_LABELS, FAMILY_LABELS, OTHER_SOURCE_LABEL = "Other source", REMOTE_SOURCE_LABELS, REMOTE_REFUSAL_CODES, REMOTE_DAEMON_CODES, REFRESH_STATUSES, TRUST_DOMAINS, RETRIEVAL_MODES, RETRIEVAL_STATES, RETRIEVAL_REASONS, PRIVACY_CHECK_WAITS, NETWORK_IDENTITIES, CLEANUPS, OUTCOMES, REMOTE_WITHHELD_PARAMS, REMOTE_DESCRIPTIONS, REMOTE_ERROR_TEXT, SOURCE_ANSWER_BUSY_RETRY_AFTER_SECONDS = 30, RETRY_AFTER_SECONDS, REMOTE_ERROR_CODES, REFERENCED_ERROR_CODES, PENDING_SCHEMA, CITATION_SCHEMA, SOURCE_ANSWER_SCHEMA, ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, SOURCE_INDEX_STATUS_SCHEMA, REMOTE_ERROR_SCHEMA, DEEP_READ_STATES, DEEP_READ_CHOICE_SCHEMA, DEEP_READ_JOB_SCHEMA, REMOTE_OUTPUT_SCHEMAS;
-var init_remote_result = __esm(() => {
-  init_source_item_read();
-  init_app_release_capture();
-  init_operation_error();
-  init_opsec();
-  init_parent_label();
-  init_release_manifest();
-  init_secret_location_note();
-  init_follow_up();
-  init_startup_progress();
-  MAX_ANSWER = 64 * 1024;
-  MAX_SENT = 16 * 1024;
-  JOB_ID = /^saj_[A-Za-z0-9_-]{43}$/;
-  PARAM_NAME = /^[a-z][a-z0-9_]{0,63}$/;
-  CORPUS_ID = /^[a-z0-9_]+(\.[a-z0-9_-]+)+$/i;
-  MODEL_ID = /^[A-Za-z0-9._:/-]{1,128}$/;
-  UNSAFE_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g;
-  REMOTE_PENDING_MESSAGE = "Olympus is still working on this and it keeps running. " + "Call source_answer_result with this job_id to get the result; repeat while it says working. Do not ask again.";
-  PRIVATE_ANSWER_ID = /^[A-Za-z0-9_-]{22}$/;
-  PROVIDER_LABELS = {
-    gmail: "Gmail",
-    google_drive: "Google Drive",
-    "google-drive": "Google Drive",
-    google_calendar: "Google Calendar",
-    dropbox: "Dropbox",
-    x: "X bookmarks",
-    readwise: "Readwise",
-    telegram: "Telegram",
-    whatsapp: "WhatsApp",
-    whatsapp_personal: "WhatsApp",
-    whatsapp_business: "WhatsApp",
-    apple_messages: "Apple Messages",
-    signal: "Signal",
-    reflect: "Reflect",
-    roam: "Roam",
-    evernote: "Evernote",
-    local_files: "Files on this computer"
-  };
-  FAMILY_LABELS = {
-    email: "Mail",
-    file: "Files",
-    chat: "Messages",
-    note: "Notes",
-    x: "X bookmarks",
-    readwise: "Readwise"
-  };
-  REMOTE_SOURCE_LABELS = Object.freeze([...new Set([
-    ...Object.values(PROVIDER_LABELS),
-    ...Object.values(FAMILY_LABELS),
-    OTHER_SOURCE_LABEL
-  ])].sort());
-  REMOTE_REFUSAL_CODES = Object.freeze([
-    "refused",
-    "anonymous_answers_off",
-    "cancelled",
-    "gate_refused",
-    "internal_error",
-    "invalid_params",
-    "model_same_provider",
-    "question_empty",
-    "question_too_long",
-    "route_not_configured",
-    "secret_detected",
-    "settings_invalid",
-    "settings_stale",
-    "writer_declined",
-    "writer_failed",
-    "invalid_question",
-    "busy",
-    "acknowledgements_incomplete",
-    "funding_date_missing",
-    "funding_date_invalid",
-    "note_expired",
-    "daemon_api_key_missing",
-    "daemon_not_found",
-    "tor_not_found",
-    "unresolved_session",
-    "unresolved_session_other_wallet",
-    "no_unresolved_session",
-    "stranded_processes",
-    "daemon_already_running",
-    "tor_port_busy",
-    "tor_bootstrap_failed",
-    "daemon_start_failed",
-    "daemon_version_unsupported",
-    "daemon_supervisor_unsupported",
-    "relay_mismatch",
-    "key_reuse_on",
-    "key_reuse_unverified",
-    "daemon_keyless",
-    "daemon_identity_failed",
-    "daemon_api_key_rejected",
-    "session_process_exited",
-    "confinement_self_test_failed",
-    "confinement_unavailable",
-    "policy_unavailable",
-    "model_unavailable",
-    "daily_cap_reached",
-    "spend_cap_reached",
-    "state_unavailable",
-    "timeout",
-    "aborted",
-    "redirect_refused",
-    "response_too_large",
-    "invalid_response",
-    "daemon_error",
-    "transport_failed",
-    "teardown_incomplete",
-    "authorization_refused",
-    "session_spent"
-  ].filter((code, index, all) => all.indexOf(code) === index));
-  REMOTE_DAEMON_CODES = Object.freeze([
-    "busy",
-    "request_cancelled",
-    "funding_required",
-    "model_budget_unavailable",
-    "model_policy_unavailable",
-    "invalid_model",
-    "anonymous_access_failed",
-    "upstream_error",
-    "invalid_upstream_response",
-    "withdrawal_pending",
-    "wallet_conflict",
-    "invalid_request_error",
-    "invalid_body",
-    "testnet_password_required",
-    "invalid_api_key",
-    "local_connection_required",
-    "browser_origin_denied",
-    "unrecognized"
-  ]);
-  REFRESH_STATUSES = Object.freeze(["running", "completed", "failed"]);
-  TRUST_DOMAINS = Object.freeze(["public_safe", "internal", "secure_local"]);
-  RETRIEVAL_MODES = Object.freeze(["keyword", "hybrid"]);
-  RETRIEVAL_STATES = Object.freeze(["ready", "degraded"]);
-  RETRIEVAL_REASONS = Object.freeze([
-    "embedding_provider_unavailable",
-    "embedding_provider_not_allowed",
-    "no_current_embedding_artifacts",
-    "embedding_epoch_stale"
-  ]);
-  PRIVACY_CHECK_WAITS = Object.freeze({
-    yielding_to_answers: "yielding_to_answers",
-    breaker_open: "breaker_open",
-    pass_running: "pass_running",
-    pass_stuck: "pass_stuck",
-    awaiting_owner_approval: "awaiting_owner_approval",
-    no_model: "no_model",
-    daily_budget: "judge.daily_calls",
-    cloud_stopped: "cloud_stopped",
-    model_not_answering: "model_not_answering",
-    failed: "failed"
-  });
-  NETWORK_IDENTITIES = Object.freeze(["hidden", "visible", "not_verified"]);
-  CLEANUPS = Object.freeze(["as_written", "light_cleanup", "custom"]);
-  OUTCOMES = Object.freeze(["not_sent", "sent_failed", "unknown"]);
-  REMOTE_WITHHELD_PARAMS = {
-    source_item_read: ["selected_item"],
-    source_deep_read: ["selected_item"],
-    source_index_status: [
-      "conversation_id",
-      "include_sender_aggregation",
-      "max_senders",
-      "include_readiness_ledger",
-      "include_ingestion_ledger",
-      "include_items",
-      "max_items",
-      "query"
-    ]
-  };
-  REMOTE_DESCRIPTIONS = {
-    source_deep_read: [
-      "Read ALL of one document, or one whole group, channel or chat, with the owner's private model on their computer, then answer the question from it.",
-      "For a topic discussed over many messages, days or years, or facts spread through a long file, when a search alone answers poorly.",
-      'Pass the read_handle of a hit from olympus_search or source_answer, whole="conversation" for its whole chat (optionally after/before as ISO dates) or whole="item" for that document.',
-      'A long chat is priced two ways before it starts (job.choices): every message, or only the days that mention the question. The full read runs when it fits in 15 minutes, else the relevant-days read (job.read); read="all" or read="relevant_days" picks one. Tell the user both estimates and which read runs.',
-      "It runs in the background; the answer lands in Olympus Private answers on the owner's computer, not here. Tell the user the estimate and where to look; check progress with source_deep_read_status."
-    ].join(" "),
-    source_deep_read_status: "Progress of deep reads: sections read, time left, what it is waiting on. Pass cancel=true with an id to stop one. Answers are only in Olympus Private answers on the owner's computer.",
-    source_item_read: "Read more of a found Personal item. Pass its read_handle from olympus_search or source_answer. Handles expire after 30 minutes and work only on this connection. Each page is judged before release.",
-    source_index_status: [
-      "Inspect source-index corpus status: each corpus's refresh status and aggregate counts.",
-      "Read-only: it never returns item metadata, sender counts, ledgers, source text, vectors or credentials.",
-      "Legacy extraction filter fields are refused on the connector-store status surface rather than silently returning whole-corpus counts."
-    ].join(" ")
-  };
-  REMOTE_ERROR_TEXT = {
-    not_personal: "Private item: ask with source_answer",
-    invalid_params: "The request was not valid. Check the arguments against the tool's schema and try again.",
-    invalid_request: "The request was not valid. Check the arguments against the tool's schema and try again.",
-    unsupported_filter: "That filter is not supported here.",
-    config_error: "Olympus on the computer needs setup before it can answer.",
-    argus_unreachable: "Olympus could not reach its private analyst. Try again later.",
-    argus_error: "Olympus's private analyst could not answer. Try again later.",
-    email_not_configured: "Olympus on the computer needs setup before it can answer.",
-    email_unreachable: "Olympus could not reach its source worker in time. Try again later.",
-    worker_restarting: "Olympus is restarting. Try again in a moment.",
-    email_error: "Olympus could not complete this request.",
-    email_policy_violation: "Olympus withheld this result under the owner's privacy rules.",
-    source_index_not_enabled: "Searching sources is not turned on in Olympus on the computer.",
-    source_index_policy_violation: "Olympus withheld this result under the owner's privacy rules.",
-    source_index_error: "Olympus could not complete this request.",
-    source_answer_busy: "Olympus is already answering as many questions as it can at once. Wait for the answers in progress (call source_answer_result with their job ids), then ask again.",
-    source_answer_job_not_found: "No Olympus answer with that job_id is available to this connection. It may have expired or Olympus may have restarted. Ask the question again with source_answer.",
-    source_answer_deadline: "The answer did not finish within Olympus's time limit and was stopped. Ask a narrower question, or try again later.",
-    source_answer_too_large: "The finished answer was too large for Olympus to return. Ask a narrower question.",
-    internal_error: "Olympus could not complete this request.",
-    unknown_operation: "Olympus has no operation with that name here.",
-    operation_unavailable: "That operation is not enabled on this Olympus install.",
-    unauthorized: "A connection token is required.",
-    invalid_token: "The connection token is not valid or has been revoked.",
-    remote_connections_unavailable: "Olympus could not check the connection token. Try again later.",
-    not_found: "There is nothing at this path.",
-    method_not_allowed: "That HTTP method is not allowed here.",
-    unsupported_media_type: "The request body must be JSON (Content-Type: application/json).",
-    payload_too_large: "The request body is too large.",
-    olympus_offline: "Olympus is off; try again later."
-  };
-  RETRY_AFTER_SECONDS = {
-    source_answer_busy: SOURCE_ANSWER_BUSY_RETRY_AFTER_SECONDS
-  };
-  REMOTE_ERROR_CODES = Object.freeze(Object.keys(REMOTE_ERROR_TEXT));
-  REFERENCED_ERROR_CODES = new Set([
-    "internal_error",
-    "email_error",
-    "source_index_error",
-    "argus_error",
-    "config_error"
-  ]);
-  PENDING_SCHEMA = {
-    type: "object",
-    description: "Still working: call source_answer_result with job_id, again while it says working.",
-    additionalProperties: false,
-    required: ["status", "job_id", "elapsed_ms", "next_tool", "message"],
-    properties: {
-      status: { const: "working" },
-      job_id: { type: "string", pattern: JOB_ID.source },
-      elapsed_ms: { type: "integer", minimum: 0 },
-      next_tool: { const: "source_answer_result" },
-      message: { type: "string" },
-      startup: {
-        type: "object",
-        additionalProperties: false,
-        required: ["stores_done", "stores_total"],
-        properties: {
-          stores_done: { type: "integer", minimum: 0 },
-          stores_total: { type: "integer", minimum: 1 },
-          estimated_ready_at: { type: "string", format: "date-time" }
-        }
-      }
-    }
-  };
-  CITATION_SCHEMA = {
-    type: "object",
-    additionalProperties: false,
-    required: ["label"],
-    properties: {
-      label: { type: "string", enum: [...REMOTE_SOURCE_LABELS] },
-      read_handle: { type: "string", pattern: "^rh_[A-Za-z0-9_-]{22,}$" },
-      title: { type: "string", maxLength: MAX_TITLE },
-      date: { type: "string", format: "date" }
-    }
-  };
-  SOURCE_ANSWER_SCHEMA = {
-    type: "object",
-    description: 'A source answer: give the answer with its citations. "withheld" carries a fixed sentence to pass on instead. When private_note is present, pass it on as written.',
-    additionalProperties: false,
-    required: ["kind", "status", "answer", "citations"],
-    properties: {
-      kind: { const: "source_answer" },
-      status: { enum: ["answered", "withheld"] },
-      answer: { type: "string", maxLength: MAX_ANSWER },
-      citations: { type: "array", maxItems: MAX_CITATIONS, items: CITATION_SCHEMA },
-      private_note: { type: "string", pattern: REMOTE_PRIVATE_NOTE_PATTERN },
-      deep_read: { type: "object", additionalProperties: false, required: ["id", "sectionsTotal"], properties: { id: { type: "string", pattern: "^dr_[A-Za-z0-9_-]+$" }, sectionsTotal: { type: "integer", minimum: 0 } } }
-    }
-  };
-  ANONYMOUS_ANSWERED_SCHEMA = {
-    type: "object",
-    description: 'The anonymous reply. When rewritten is true, say the question was rewritten first and offer to show "sent". When provider_note is present, pass it on as written.',
-    additionalProperties: false,
-    required: ["kind", "status", "reply", "level", "rewritten", "remembered", "network_identity"],
-    properties: {
-      kind: { const: "anonymous_answer" },
-      status: { const: "answered" },
-      reply: { type: "string", maxLength: MAX_ANSWER },
-      level: { enum: ["strict", "standard"] },
-      rewritten: { type: "boolean" },
-      remembered: { type: "boolean" },
-      network_identity: { enum: [...NETWORK_IDENTITIES] },
-      cleanup: { enum: [...CLEANUPS] },
-      model: { type: "string", pattern: MODEL_ID.source },
-      route: { type: "string", maxLength: MAX_ROUTE },
-      sent: { type: "string", maxLength: MAX_SENT },
-      note: { type: "string", maxLength: MAX_MESSAGE },
-      provider_note: { const: REMOTE_PROVIDER_UNKNOWN_NOTE }
-    }
-  };
-  ANONYMOUS_NEEDS_CHOICE_SCHEMA = {
-    type: "object",
-    description: "Nothing was sent: ask the user once, Strict or Standard, then call again with level (and remember=true to keep it).",
-    additionalProperties: false,
-    required: ["kind", "status", "message", "options"],
-    properties: {
-      kind: { const: "anonymous_answer" },
-      status: { const: "needs_choice" },
-      message: { type: "string" },
-      options: {
-        type: "object",
-        additionalProperties: false,
-        required: ["suggested_level", "suggested_cleanup", "custom_instruction"],
-        properties: {
-          suggested_level: { enum: ["strict", "standard"] },
-          suggested_cleanup: { enum: [...CLEANUPS] },
-          custom_instruction: { type: "boolean" }
-        }
-      }
-    }
-  };
-  ANONYMOUS_REFUSED_SCHEMA = {
-    type: "object",
-    description: "Not answered: tell the user the message in those words. outcome says whether the question left (absent: never handed to the transport).",
-    additionalProperties: false,
-    required: ["kind", "status", "code", "message"],
-    properties: {
-      kind: { const: "anonymous_answer" },
-      status: { const: "refused" },
-      code: { enum: [...REMOTE_REFUSAL_CODES] },
-      message: { type: "string", maxLength: MAX_MESSAGE },
-      outcome: { enum: [...OUTCOMES] },
-      daemon_code: { enum: [...REMOTE_DAEMON_CODES] },
-      sent: { type: "string", maxLength: MAX_SENT }
-    }
-  };
-  SOURCE_INDEX_STATUS_SCHEMA = {
-    type: "object",
-    description: "Per-corpus status and counts.",
-    additionalProperties: false,
-    required: ["kind", "corpora"],
-    properties: {
-      kind: { const: "source_index_status" },
-      generated_at: { type: "string", format: "date-time" },
-      corpora: {
-        type: "array",
-        maxItems: MAX_CORPORA,
-        items: {
-          type: "object",
-          additionalProperties: false,
-          required: ["corpus_id", "label", "configured"],
-          properties: {
-            corpus_id: { type: "string", pattern: CORPUS_ID.source, maxLength: 128 },
-            label: { type: "string", enum: [...REMOTE_SOURCE_LABELS] },
-            trust_domain: { enum: [...TRUST_DOMAINS] },
-            configured: { type: "boolean" },
-            retrieval: {
-              type: "object",
-              additionalProperties: false,
-              required: ["mode", "state"],
-              properties: {
-                mode: { enum: [...RETRIEVAL_MODES] },
-                state: { enum: [...RETRIEVAL_STATES] },
-                reason: { enum: [...RETRIEVAL_REASONS], description: "Why a degraded corpus searches by keyword only." }
-              }
-            },
-            last_refresh: {
-              type: "object",
-              additionalProperties: false,
-              required: ["status"],
-              properties: {
-                status: { enum: [...REFRESH_STATUSES] },
-                completed_at: { type: "string", format: "date-time" }
-              }
-            },
-            counts: {
-              type: "object",
-              additionalProperties: false,
-              required: ["indexed_items", "chunks", "embedded_chunks"],
-              properties: {
-                indexed_items: { type: "integer", minimum: 0 },
-                chunks: { type: "integer", minimum: 0 },
-                embedded_chunks: { type: "integer", minimum: 0 }
-              }
-            }
-          }
-        }
-      },
-      privacy_check: {
-        type: "object",
-        additionalProperties: false,
-        required: ["waiting_items"],
-        description: "New items not searchable yet because they wait for the privacy check, and what the check waits for.",
-        properties: {
-          waiting_items: { type: "integer", minimum: 1 },
-          waiting_for: { enum: [...new Set(Object.values(PRIVACY_CHECK_WAITS))] }
-        }
-      }
-    }
-  };
-  REMOTE_ERROR_SCHEMA = {
-    type: "object",
-    additionalProperties: false,
-    required: ["error", "message"],
-    properties: {
-      error: { enum: [...REMOTE_ERROR_CODES], description: "A stable error code." },
-      message: { type: "string", description: "A fixed sentence for this code." },
-      ref: { type: "string", pattern: "^[0-9a-f]{16}$", description: "Where the owner finds this failure in Olympus's log on the computer." },
-      param: { type: "string", pattern: PARAM_NAME.source, description: "The argument at fault, when it is one the operation declares." },
-      retry_after_seconds: {
-        type: "integer",
-        minimum: 1,
-        maximum: 86400,
-        description: "Seconds to wait before trying again, when Olympus is busy or offline; also sent as the HTTP Retry-After header."
-      }
-    }
-  };
-  DEEP_READ_STATES = ["reading", "answering", "done", "failed", "cancelled"];
-  DEEP_READ_CHOICE_SCHEMA = {
-    type: "object",
-    additionalProperties: false,
-    required: ["sections", "messageCount"],
-    properties: {
-      sections: { type: "integer", minimum: 0 },
-      messageCount: { type: "integer", minimum: 0 },
-      seconds: { type: "integer", minimum: 0 },
-      days: { type: "integer", minimum: 0 },
-      totalDays: { type: "integer", minimum: 0 }
-    }
-  };
-  DEEP_READ_JOB_SCHEMA = {
-    type: "object",
-    additionalProperties: false,
-    required: ["id", "state", "sectionsTotal", "sectionsDone"],
-    properties: {
-      id: { type: "string", pattern: "^dr_[A-Za-z0-9_-]{8,}$" },
-      state: { type: "string", enum: [...DEEP_READ_STATES] },
-      sectionsTotal: { type: "integer", minimum: 0 },
-      sectionsDone: { type: "integer", minimum: 0 },
-      estimateSecondsLeft: { type: "integer", minimum: 0 },
-      waitingOn: { type: "string", enum: ["privacy checks", "your questions"] },
-      read: { type: "string", enum: ["all", "relevant_days"] },
-      choices: {
-        type: "object",
-        additionalProperties: false,
-        required: ["all"],
-        properties: { all: DEEP_READ_CHOICE_SCHEMA, relevantDays: DEEP_READ_CHOICE_SCHEMA }
-      },
-      failure: { type: "string" }
-    }
-  };
-  REMOTE_OUTPUT_SCHEMAS = {
-    source_answer: { oneOf: [SOURCE_ANSWER_SCHEMA, PENDING_SCHEMA] },
-    source_answer_result: {
-      oneOf: [SOURCE_ANSWER_SCHEMA, ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, PENDING_SCHEMA]
-    },
-    ask_anonymously: { oneOf: [ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, PENDING_SCHEMA] },
-    source_index_status: SOURCE_INDEX_STATUS_SCHEMA,
-    source_deep_read: {
-      type: "object",
-      additionalProperties: false,
-      required: ["job", "answerLandsIn"],
-      properties: { job: DEEP_READ_JOB_SCHEMA, answerLandsIn: { type: "string" } }
-    },
-    source_deep_read_status: {
-      oneOf: [
-        { type: "object", additionalProperties: false, required: ["jobs"], properties: { jobs: { type: "array", items: DEEP_READ_JOB_SCHEMA } } },
-        { type: "object", additionalProperties: false, required: ["cancelled"], properties: { cancelled: { type: "boolean" } } }
-      ]
-    },
-    source_item_read: {
-      type: "object",
-      additionalProperties: false,
-      required: ["pages", "totalPages", "totalChars", "couldNotRead"],
-      properties: {
-        pages: { type: "array", maxItems: 3, items: {
-          type: "object",
-          additionalProperties: false,
-          required: ["page", "text"],
-          properties: { page: { type: "integer", minimum: 1 }, text: { type: "string", maxLength: 12000 } }
-        } },
-        nextPage: { type: "integer", minimum: 1 },
-        totalPages: { type: "integer", minimum: 0 },
-        totalChars: { type: "integer", minimum: 0 },
-        couldNotRead: { type: "array", items: { type: "string", enum: [...SOURCE_ITEM_READ_REFUSALS] } },
-        etaSeconds: { type: "integer", minimum: 0 }
-      }
-    }
-  };
 });
 
 // src/workers/remote-access-recheck.ts

@@ -1512,4 +1512,79 @@ describe('Analyst capability', () => {
     expect(candidate0.provenance.sourceItem.providerItemId).toBe('doc-1');
     expect(JSON.stringify(redacted)).not.toContain('SECRET');
   });
+
+  test('reconcileCitations matches inline bracketed citations without duplicating sentences or dropping receipts', async () => {
+    const items = Array.from({ length: 6 }, (_, i) => candidate(`msg-${i + 1}`, [`Item ${i + 1} detail.`]));
+    const answer = [
+      'First update on Nov 19 [1].',
+      'Second update on Nov 18 [2].',
+      'Third update on Nov 17 [3].',
+      'Fourth update on Nov 16 [4].',
+      'Fifth update on Nov 15 [5].',
+      'Sixth update on Nov 14 [6].',
+    ].join(' ');
+    const { model } = fakeModel(JSON.stringify({
+      answer,
+      citations: [
+        { evidence: 1, claim: 'First update on Nov 19.' },
+        { evidence: 2, claim: 'Second update on Nov 18.' },
+        { evidence: 3, claim: 'Third update on Nov 17.' },
+        { evidence: 4, claim: 'Fourth update on Nov 16.' },
+        { evidence: 5, claim: 'Fifth update on Nov 15.' },
+        { evidence: 6, claim: 'Sixth update on Nov 14.' },
+      ],
+      unanswered: [],
+      sufficient: true,
+    }));
+    const analyst = createAnalyst(model);
+    const result = await analyst.analyze(pack('Summarize recent updates.', items), { localOnly: false });
+
+    expect(result.answer).toBe(answer);
+    expect(result.citations).toHaveLength(6);
+    expect(result.unanswered).toEqual([]);
+  });
+
+  test('reconcileCitations preserves multiline numbered and bulleted lists', async () => {
+    const items = Array.from({ length: 5 }, (_, i) => candidate(`b-${i + 1}`, [`Link ${i + 1}`]));
+    const answer = [
+      '1. First saved link — https://x.com/i/web/status/101',
+      '2. Second saved link — https://x.com/i/web/status/102',
+      '3. Third saved link — https://x.com/i/web/status/103',
+      '4. Fourth saved link — https://x.com/i/web/status/104',
+      '5. Fifth saved link — https://x.com/i/web/status/105',
+    ].join('\n');
+    const { model } = fakeModel(JSON.stringify({
+      answer,
+      citations: [
+        { evidence: 1, claim: 'First saved link — https://x.com/i/web/status/101' },
+        { evidence: 2, claim: 'Second saved link — https://x.com/i/web/status/102' },
+        { evidence: 3, claim: 'Third saved link — https://x.com/i/web/status/103' },
+        { evidence: 4, claim: 'Fourth saved link — https://x.com/i/web/status/104' },
+        { evidence: 5, claim: 'Fifth saved link — https://x.com/i/web/status/105' },
+      ],
+      unanswered: [],
+      sufficient: true,
+    }));
+    const analyst = createAnalyst(model);
+    const result = await analyst.analyze(pack('List my last 5 links.', items), { localOnly: false });
+
+    expect(result.answer).toBe(answer);
+    expect(result.citations).toHaveLength(5);
+    expect(result.unanswered).toEqual([]);
+  });
+
+  test('compact evidence maps short provider ids through providerSourceLabel', async () => {
+    const { model, calls } = fakeModel(JSON.stringify({
+      answer: 'Saved post.',
+      citations: [{ evidence: 1, claim: 'Saved post.' }],
+      unanswered: [],
+      sufficient: true,
+    }));
+    const analyst = createAnalyst(model, { evidenceFormat: 'compact' });
+    const bookmark = candidate('post-1', ['Saved post text.']);
+    bookmark.provenance.citation = { title: '@alice on X', sourceLabel: 'x', uri: 'https://x.com/i/web/status/1' };
+    await analyst.analyze(pack('List my bookmarks.', [bookmark]), { localOnly: false });
+
+    expect(calls[0]!.prompt).toContain('source: X bookmarks');
+  });
 });

@@ -8202,7 +8202,7 @@ var matchingProvenances = new WeakSet;
 var wideProvenances = new WeakSet;
 
 // src/core/analyst.ts
-import { AsyncLocalStorage as AsyncLocalStorage7 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage8 } from "node:async_hooks";
 
 // node_modules/n-gram/index.js
 var bigram = nGram(2);
@@ -9287,11 +9287,509 @@ function compactPassageWhitespace(text) {
 // src/core/source-index/partial-search.ts
 var SEMANTIC_TIMEOUT_REASONS = new Set(["vector_scan_deadline_exceeded", "vector_scan_store_busy"]);
 
+// src/core/source-item-read.ts
+var SOURCE_ITEM_READ_REFUSALS = [
+  "held_until_judged",
+  "content_private",
+  "names_only",
+  "not_in_scope",
+  "extraction_pending",
+  "window_judging",
+  "not_personal",
+  "reading_on_demand",
+  "on_demand_capped"
+];
+
+// src/core/app-release-capture.ts
+import { AsyncLocalStorage as AsyncLocalStorage7 } from "node:async_hooks";
+var storage2 = new AsyncLocalStorage7;
+var completedPrivateAnswers = new Set;
+var JOB_QUESTION_TTL_MS = 30 * 60000;
+var jobQuestions = new Map;
+
+// src/core/follow-up.ts
+var FOLLOW_UP_WEAK_BARS = Object.freeze({
+  rerankScore: -3,
+  conceptShare: 0.34,
+  vectorMargin: 0.02
+});
+var CUT_SHORT_REASONS = new Set(["lane_timeout", "semantic_lane_skipped"]);
+var NARROW_HANDLE_LIFETIME = 60 * 60 * 1000;
+var narrowHandles = new Map;
+
+// src/core/remote-result.ts
+var MAX_ANSWER = 64 * 1024;
+var MAX_SENT = 16 * 1024;
+var MAX_TITLE = 400;
+var MAX_ROUTE = 300;
+var MAX_MESSAGE = 2000;
+var MAX_CITATIONS = 50;
+var MAX_CORPORA = 200;
+var JOB_ID = /^saj_[A-Za-z0-9_-]{43}$/;
+var PARAM_NAME = /^[a-z][a-z0-9_]{0,63}$/;
+var CORPUS_ID = /^[a-z0-9_]+(\.[a-z0-9_-]+)+$/i;
+var MODEL_ID = /^[A-Za-z0-9._:/-]{1,128}$/;
+var REMOTE_PENDING_MESSAGE = "Olympus is still working on this and it keeps running. " + "Call source_answer_result with this job_id to get the result; repeat while it says working. Do not ask again.";
+var REMOTE_PRIVATE_NOTE_PATTERN = "^Your answer is in Olympus on your computer\\.(?: \\[Open answer\\]\\(olympus://open/private/[A-Za-z0-9_-]{22}\\))?(?: A matching item is a Secret\\. Open it in Olympus on your computer\\.)?$";
+var REMOTE_PROVIDER_UNKNOWN_NOTE = "Olympus does not know which company runs this agent, so it could not make sure the answer came from another company's model.";
+var PROVIDER_LABELS = {
+  gmail: "Gmail",
+  google_drive: "Google Drive",
+  "google-drive": "Google Drive",
+  google_calendar: "Google Calendar",
+  dropbox: "Dropbox",
+  x: "X bookmarks",
+  readwise: "Readwise",
+  telegram: "Telegram",
+  whatsapp: "WhatsApp",
+  whatsapp_personal: "WhatsApp",
+  whatsapp_business: "WhatsApp",
+  apple_messages: "Apple Messages",
+  signal: "Signal",
+  reflect: "Reflect",
+  roam: "Roam",
+  evernote: "Evernote",
+  local_files: "Files on this computer"
+};
+var FAMILY_LABELS = {
+  email: "Mail",
+  file: "Files",
+  chat: "Messages",
+  note: "Notes",
+  x: "X bookmarks",
+  readwise: "Readwise"
+};
+var OTHER_SOURCE_LABEL = "Other source";
+var REMOTE_SOURCE_LABELS = Object.freeze([...new Set([
+  ...Object.values(PROVIDER_LABELS),
+  ...Object.values(FAMILY_LABELS),
+  OTHER_SOURCE_LABEL
+])].sort());
+var REMOTE_REFUSAL_CODES = Object.freeze([
+  "refused",
+  "anonymous_answers_off",
+  "cancelled",
+  "gate_refused",
+  "internal_error",
+  "invalid_params",
+  "model_same_provider",
+  "question_empty",
+  "question_too_long",
+  "route_not_configured",
+  "secret_detected",
+  "settings_invalid",
+  "settings_stale",
+  "writer_declined",
+  "writer_failed",
+  "invalid_question",
+  "busy",
+  "acknowledgements_incomplete",
+  "funding_date_missing",
+  "funding_date_invalid",
+  "note_expired",
+  "daemon_api_key_missing",
+  "daemon_not_found",
+  "tor_not_found",
+  "unresolved_session",
+  "unresolved_session_other_wallet",
+  "no_unresolved_session",
+  "stranded_processes",
+  "daemon_already_running",
+  "tor_port_busy",
+  "tor_bootstrap_failed",
+  "daemon_start_failed",
+  "daemon_version_unsupported",
+  "daemon_supervisor_unsupported",
+  "relay_mismatch",
+  "key_reuse_on",
+  "key_reuse_unverified",
+  "daemon_keyless",
+  "daemon_identity_failed",
+  "daemon_api_key_rejected",
+  "session_process_exited",
+  "confinement_self_test_failed",
+  "confinement_unavailable",
+  "policy_unavailable",
+  "model_unavailable",
+  "daily_cap_reached",
+  "spend_cap_reached",
+  "state_unavailable",
+  "timeout",
+  "aborted",
+  "redirect_refused",
+  "response_too_large",
+  "invalid_response",
+  "daemon_error",
+  "transport_failed",
+  "teardown_incomplete",
+  "authorization_refused",
+  "session_spent"
+].filter((code, index, all) => all.indexOf(code) === index));
+var REMOTE_DAEMON_CODES = Object.freeze([
+  "busy",
+  "request_cancelled",
+  "funding_required",
+  "model_budget_unavailable",
+  "model_policy_unavailable",
+  "invalid_model",
+  "anonymous_access_failed",
+  "upstream_error",
+  "invalid_upstream_response",
+  "withdrawal_pending",
+  "wallet_conflict",
+  "invalid_request_error",
+  "invalid_body",
+  "testnet_password_required",
+  "invalid_api_key",
+  "local_connection_required",
+  "browser_origin_denied",
+  "unrecognized"
+]);
+var REFRESH_STATUSES = Object.freeze(["running", "completed", "failed"]);
+var TRUST_DOMAINS = Object.freeze(["public_safe", "internal", "secure_local"]);
+var RETRIEVAL_MODES = Object.freeze(["keyword", "hybrid"]);
+var RETRIEVAL_STATES = Object.freeze(["ready", "degraded"]);
+var RETRIEVAL_REASONS = Object.freeze([
+  "embedding_provider_unavailable",
+  "embedding_provider_not_allowed",
+  "no_current_embedding_artifacts",
+  "embedding_epoch_stale"
+]);
+var PRIVACY_CHECK_WAITS = Object.freeze({
+  yielding_to_answers: "yielding_to_answers",
+  breaker_open: "breaker_open",
+  pass_running: "pass_running",
+  pass_stuck: "pass_stuck",
+  awaiting_owner_approval: "awaiting_owner_approval",
+  no_model: "no_model",
+  daily_budget: "judge.daily_calls",
+  cloud_stopped: "cloud_stopped",
+  model_not_answering: "model_not_answering",
+  failed: "failed"
+});
+var NETWORK_IDENTITIES = Object.freeze(["hidden", "visible", "not_verified"]);
+var CLEANUPS = Object.freeze(["as_written", "light_cleanup", "custom"]);
+var OUTCOMES = Object.freeze(["not_sent", "sent_failed", "unknown"]);
+var REMOTE_DESCRIPTIONS = {
+  source_deep_read: [
+    "Read ALL of one document, or one whole group, channel or chat, with the owner's private model on their computer, then answer the question from it.",
+    "For a topic discussed over many messages, days or years, or facts spread through a long file, when a search alone answers poorly.",
+    'Pass the read_handle of a hit from olympus_search or source_answer, whole="conversation" for its whole chat (optionally after/before as ISO dates) or whole="item" for that document.',
+    'A long chat is priced two ways before it starts (job.choices): every message, or only the days that mention the question. The full read runs when it fits in 15 minutes, else the relevant-days read (job.read); read="all" or read="relevant_days" picks one. Tell the user both estimates and which read runs.',
+    "It runs in the background; the answer lands in Olympus Private answers on the owner's computer, not here. Tell the user the estimate and where to look; check progress with source_deep_read_status."
+  ].join(" "),
+  source_deep_read_status: "Progress of deep reads: sections read, time left, what it is waiting on. Pass cancel=true with an id to stop one. Answers are only in Olympus Private answers on the owner's computer.",
+  source_item_read: "Read more of a found Personal item. Pass its read_handle from olympus_search or source_answer. Handles expire after 30 minutes and work only on this connection. Each page is judged before release.",
+  source_index_status: [
+    "Inspect source-index corpus status: each corpus's refresh status and aggregate counts.",
+    "Read-only: it never returns item metadata, sender counts, ledgers, source text, vectors or credentials.",
+    "Legacy extraction filter fields are refused on the connector-store status surface rather than silently returning whole-corpus counts."
+  ].join(" ")
+};
+var REMOTE_ERROR_TEXT = {
+  not_personal: "Private item: ask with source_answer",
+  invalid_params: "The request was not valid. Check the arguments against the tool's schema and try again.",
+  invalid_request: "The request was not valid. Check the arguments against the tool's schema and try again.",
+  unsupported_filter: "That filter is not supported here.",
+  config_error: "Olympus on the computer needs setup before it can answer.",
+  argus_unreachable: "Olympus could not reach its private analyst. Try again later.",
+  argus_error: "Olympus's private analyst could not answer. Try again later.",
+  email_not_configured: "Olympus on the computer needs setup before it can answer.",
+  email_unreachable: "Olympus could not reach its source worker in time. Try again later.",
+  worker_restarting: "Olympus is restarting. Try again in a moment.",
+  email_error: "Olympus could not complete this request.",
+  email_policy_violation: "Olympus withheld this result under the owner's privacy rules.",
+  source_index_not_enabled: "Searching sources is not turned on in Olympus on the computer.",
+  source_index_policy_violation: "Olympus withheld this result under the owner's privacy rules.",
+  source_index_error: "Olympus could not complete this request.",
+  source_answer_busy: "Olympus is already answering as many questions as it can at once. Wait for the answers in progress (call source_answer_result with their job ids), then ask again.",
+  source_answer_job_not_found: "No Olympus answer with that job_id is available to this connection. It may have expired or Olympus may have restarted. Ask the question again with source_answer.",
+  source_answer_deadline: "The answer did not finish within Olympus's time limit and was stopped. Ask a narrower question, or try again later.",
+  source_answer_too_large: "The finished answer was too large for Olympus to return. Ask a narrower question.",
+  internal_error: "Olympus could not complete this request.",
+  unknown_operation: "Olympus has no operation with that name here.",
+  operation_unavailable: "That operation is not enabled on this Olympus install.",
+  unauthorized: "A connection token is required.",
+  invalid_token: "The connection token is not valid or has been revoked.",
+  remote_connections_unavailable: "Olympus could not check the connection token. Try again later.",
+  not_found: "There is nothing at this path.",
+  method_not_allowed: "That HTTP method is not allowed here.",
+  unsupported_media_type: "The request body must be JSON (Content-Type: application/json).",
+  payload_too_large: "The request body is too large.",
+  olympus_offline: "Olympus is off; try again later."
+};
+var REMOTE_ERROR_CODES = Object.freeze(Object.keys(REMOTE_ERROR_TEXT));
+var REFERENCED_ERROR_CODES = new Set([
+  "internal_error",
+  "email_error",
+  "source_index_error",
+  "argus_error",
+  "config_error"
+]);
+var PENDING_SCHEMA = {
+  type: "object",
+  description: "Still working: call source_answer_result with job_id, again while it says working.",
+  additionalProperties: false,
+  required: ["status", "job_id", "elapsed_ms", "next_tool", "message"],
+  properties: {
+    status: { const: "working" },
+    job_id: { type: "string", pattern: JOB_ID.source },
+    elapsed_ms: { type: "integer", minimum: 0 },
+    next_tool: { const: "source_answer_result" },
+    message: { type: "string" },
+    startup: {
+      type: "object",
+      additionalProperties: false,
+      required: ["stores_done", "stores_total"],
+      properties: {
+        stores_done: { type: "integer", minimum: 0 },
+        stores_total: { type: "integer", minimum: 1 },
+        estimated_ready_at: { type: "string", format: "date-time" }
+      }
+    }
+  }
+};
+var CITATION_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["label"],
+  properties: {
+    label: { type: "string", enum: [...REMOTE_SOURCE_LABELS] },
+    read_handle: { type: "string", pattern: "^rh_[A-Za-z0-9_-]{22,}$" },
+    title: { type: "string", maxLength: MAX_TITLE },
+    date: { type: "string", format: "date" }
+  }
+};
+var SOURCE_ANSWER_SCHEMA = {
+  type: "object",
+  description: 'A source answer: give the answer with its citations. "withheld" carries a fixed sentence to pass on instead. When private_note is present, pass it on as written.',
+  additionalProperties: false,
+  required: ["kind", "status", "answer", "citations"],
+  properties: {
+    kind: { const: "source_answer" },
+    status: { enum: ["answered", "withheld"] },
+    answer: { type: "string", maxLength: MAX_ANSWER },
+    citations: { type: "array", maxItems: MAX_CITATIONS, items: CITATION_SCHEMA },
+    private_note: { type: "string", pattern: REMOTE_PRIVATE_NOTE_PATTERN },
+    deep_read: { type: "object", additionalProperties: false, required: ["id", "sectionsTotal"], properties: { id: { type: "string", pattern: "^dr_[A-Za-z0-9_-]+$" }, sectionsTotal: { type: "integer", minimum: 0 } } }
+  }
+};
+var ANONYMOUS_ANSWERED_SCHEMA = {
+  type: "object",
+  description: 'The anonymous reply. When rewritten is true, say the question was rewritten first and offer to show "sent". When provider_note is present, pass it on as written.',
+  additionalProperties: false,
+  required: ["kind", "status", "reply", "level", "rewritten", "remembered", "network_identity"],
+  properties: {
+    kind: { const: "anonymous_answer" },
+    status: { const: "answered" },
+    reply: { type: "string", maxLength: MAX_ANSWER },
+    level: { enum: ["strict", "standard"] },
+    rewritten: { type: "boolean" },
+    remembered: { type: "boolean" },
+    network_identity: { enum: [...NETWORK_IDENTITIES] },
+    cleanup: { enum: [...CLEANUPS] },
+    model: { type: "string", pattern: MODEL_ID.source },
+    route: { type: "string", maxLength: MAX_ROUTE },
+    sent: { type: "string", maxLength: MAX_SENT },
+    note: { type: "string", maxLength: MAX_MESSAGE },
+    provider_note: { const: REMOTE_PROVIDER_UNKNOWN_NOTE }
+  }
+};
+var ANONYMOUS_NEEDS_CHOICE_SCHEMA = {
+  type: "object",
+  description: "Nothing was sent: ask the user once, Strict or Standard, then call again with level (and remember=true to keep it).",
+  additionalProperties: false,
+  required: ["kind", "status", "message", "options"],
+  properties: {
+    kind: { const: "anonymous_answer" },
+    status: { const: "needs_choice" },
+    message: { type: "string" },
+    options: {
+      type: "object",
+      additionalProperties: false,
+      required: ["suggested_level", "suggested_cleanup", "custom_instruction"],
+      properties: {
+        suggested_level: { enum: ["strict", "standard"] },
+        suggested_cleanup: { enum: [...CLEANUPS] },
+        custom_instruction: { type: "boolean" }
+      }
+    }
+  }
+};
+var ANONYMOUS_REFUSED_SCHEMA = {
+  type: "object",
+  description: "Not answered: tell the user the message in those words. outcome says whether the question left (absent: never handed to the transport).",
+  additionalProperties: false,
+  required: ["kind", "status", "code", "message"],
+  properties: {
+    kind: { const: "anonymous_answer" },
+    status: { const: "refused" },
+    code: { enum: [...REMOTE_REFUSAL_CODES] },
+    message: { type: "string", maxLength: MAX_MESSAGE },
+    outcome: { enum: [...OUTCOMES] },
+    daemon_code: { enum: [...REMOTE_DAEMON_CODES] },
+    sent: { type: "string", maxLength: MAX_SENT }
+  }
+};
+var SOURCE_INDEX_STATUS_SCHEMA = {
+  type: "object",
+  description: "Per-corpus status and counts.",
+  additionalProperties: false,
+  required: ["kind", "corpora"],
+  properties: {
+    kind: { const: "source_index_status" },
+    generated_at: { type: "string", format: "date-time" },
+    corpora: {
+      type: "array",
+      maxItems: MAX_CORPORA,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["corpus_id", "label", "configured"],
+        properties: {
+          corpus_id: { type: "string", pattern: CORPUS_ID.source, maxLength: 128 },
+          label: { type: "string", enum: [...REMOTE_SOURCE_LABELS] },
+          trust_domain: { enum: [...TRUST_DOMAINS] },
+          configured: { type: "boolean" },
+          retrieval: {
+            type: "object",
+            additionalProperties: false,
+            required: ["mode", "state"],
+            properties: {
+              mode: { enum: [...RETRIEVAL_MODES] },
+              state: { enum: [...RETRIEVAL_STATES] },
+              reason: { enum: [...RETRIEVAL_REASONS], description: "Why a degraded corpus searches by keyword only." }
+            }
+          },
+          last_refresh: {
+            type: "object",
+            additionalProperties: false,
+            required: ["status"],
+            properties: {
+              status: { enum: [...REFRESH_STATUSES] },
+              completed_at: { type: "string", format: "date-time" }
+            }
+          },
+          counts: {
+            type: "object",
+            additionalProperties: false,
+            required: ["indexed_items", "chunks", "embedded_chunks"],
+            properties: {
+              indexed_items: { type: "integer", minimum: 0 },
+              chunks: { type: "integer", minimum: 0 },
+              embedded_chunks: { type: "integer", minimum: 0 }
+            }
+          }
+        }
+      }
+    },
+    privacy_check: {
+      type: "object",
+      additionalProperties: false,
+      required: ["waiting_items"],
+      description: "New items not searchable yet because they wait for the privacy check, and what the check waits for.",
+      properties: {
+        waiting_items: { type: "integer", minimum: 1 },
+        waiting_for: { enum: [...new Set(Object.values(PRIVACY_CHECK_WAITS))] }
+      }
+    }
+  }
+};
+var REMOTE_ERROR_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["error", "message"],
+  properties: {
+    error: { enum: [...REMOTE_ERROR_CODES], description: "A stable error code." },
+    message: { type: "string", description: "A fixed sentence for this code." },
+    ref: { type: "string", pattern: "^[0-9a-f]{16}$", description: "Where the owner finds this failure in Olympus's log on the computer." },
+    param: { type: "string", pattern: PARAM_NAME.source, description: "The argument at fault, when it is one the operation declares." },
+    retry_after_seconds: {
+      type: "integer",
+      minimum: 1,
+      maximum: 86400,
+      description: "Seconds to wait before trying again, when Olympus is busy or offline; also sent as the HTTP Retry-After header."
+    }
+  }
+};
+var DEEP_READ_STATES = ["reading", "answering", "done", "failed", "cancelled"];
+var DEEP_READ_CHOICE_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["sections", "messageCount"],
+  properties: {
+    sections: { type: "integer", minimum: 0 },
+    messageCount: { type: "integer", minimum: 0 },
+    seconds: { type: "integer", minimum: 0 },
+    days: { type: "integer", minimum: 0 },
+    totalDays: { type: "integer", minimum: 0 }
+  }
+};
+var DEEP_READ_JOB_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["id", "state", "sectionsTotal", "sectionsDone"],
+  properties: {
+    id: { type: "string", pattern: "^dr_[A-Za-z0-9_-]{8,}$" },
+    state: { type: "string", enum: [...DEEP_READ_STATES] },
+    sectionsTotal: { type: "integer", minimum: 0 },
+    sectionsDone: { type: "integer", minimum: 0 },
+    estimateSecondsLeft: { type: "integer", minimum: 0 },
+    waitingOn: { type: "string", enum: ["privacy checks", "your questions"] },
+    read: { type: "string", enum: ["all", "relevant_days"] },
+    choices: {
+      type: "object",
+      additionalProperties: false,
+      required: ["all"],
+      properties: { all: DEEP_READ_CHOICE_SCHEMA, relevantDays: DEEP_READ_CHOICE_SCHEMA }
+    },
+    failure: { type: "string" }
+  }
+};
+var REMOTE_OUTPUT_SCHEMAS = {
+  source_answer: { oneOf: [SOURCE_ANSWER_SCHEMA, PENDING_SCHEMA] },
+  source_answer_result: {
+    oneOf: [SOURCE_ANSWER_SCHEMA, ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, PENDING_SCHEMA]
+  },
+  ask_anonymously: { oneOf: [ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, PENDING_SCHEMA] },
+  source_index_status: SOURCE_INDEX_STATUS_SCHEMA,
+  source_deep_read: {
+    type: "object",
+    additionalProperties: false,
+    required: ["job", "answerLandsIn"],
+    properties: { job: DEEP_READ_JOB_SCHEMA, answerLandsIn: { type: "string" } }
+  },
+  source_deep_read_status: {
+    oneOf: [
+      { type: "object", additionalProperties: false, required: ["jobs"], properties: { jobs: { type: "array", items: DEEP_READ_JOB_SCHEMA } } },
+      { type: "object", additionalProperties: false, required: ["cancelled"], properties: { cancelled: { type: "boolean" } } }
+    ]
+  },
+  source_item_read: {
+    type: "object",
+    additionalProperties: false,
+    required: ["pages", "totalPages", "totalChars", "couldNotRead"],
+    properties: {
+      pages: { type: "array", maxItems: 3, items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["page", "text"],
+        properties: { page: { type: "integer", minimum: 1 }, text: { type: "string", maxLength: 12000 } }
+      } },
+      nextPage: { type: "integer", minimum: 1 },
+      totalPages: { type: "integer", minimum: 0 },
+      totalChars: { type: "integer", minimum: 0 },
+      couldNotRead: { type: "array", items: { type: "string", enum: [...SOURCE_ITEM_READ_REFUSALS] } },
+      etaSeconds: { type: "integer", minimum: 0 }
+    }
+  }
+};
+
 // src/core/evidence-versions.ts
 var DOCUMENT_FAMILIES = new Set(["file", "note"]);
 
 // src/core/analyst.ts
-var analystAbortSignalStorage = new AsyncLocalStorage7;
+var analystAbortSignalStorage = new AsyncLocalStorage8;
 var CONFLICT_RULE = "- If items give different values for the same thing, give each value with its item's name and date; never pick one silently.";
 var CLAIM_RULE = `Each citation's "claim" is one sentence copied word for word from "answer": the sentence that item supports. One citation per sentence and item.`;
 var ANALYST_SYSTEM = [
@@ -10017,7 +10515,7 @@ var BUILT_IN_EMBEDDING_MODEL_ID = BUILT_IN_EMBEDDING_ENV_DEFAULT_MODEL.modelId;
 
 // src/workers/source-index/embeddings.ts
 import { Buffer as Buffer2 } from "node:buffer";
-import { AsyncLocalStorage as AsyncLocalStorage8 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage9 } from "node:async_hooks";
 import { createHash as createHash3 } from "node:crypto";
 import { lookup as lookup2 } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
@@ -10157,7 +10655,7 @@ function contaminatedEmbeddingEpoch(modelId, epochId) {
 }
 
 // src/workers/source-index/embeddings.ts
-var priorityQueryEmbedding = new AsyncLocalStorage8;
+var priorityQueryEmbedding = new AsyncLocalStorage9;
 function priorityQueryEmbeddingRequested() {
   return priorityQueryEmbedding.getStore() === true;
 }
@@ -12909,10 +13407,10 @@ var GENERIC_MIME_TYPES = new Set([
 ]);
 
 // src/workers/file-extraction/extractors/command-runner.ts
-import { AsyncLocalStorage as AsyncLocalStorage9 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage10 } from "node:async_hooks";
 import { execFile, spawn as spawn2 } from "node:child_process";
 import { promisify } from "node:util";
-var activeExtraction = new AsyncLocalStorage9;
+var activeExtraction = new AsyncLocalStorage10;
 var execFileAsync = promisify(execFile);
 var resolvedCommands = new Map;
 
@@ -14994,8 +15492,8 @@ function untrackSqliteStoreMemory(db) {
 }
 
 // src/core/source-index/read-progress.ts
-import { AsyncLocalStorage as AsyncLocalStorage10 } from "node:async_hooks";
-var progress2 = new AsyncLocalStorage10;
+import { AsyncLocalStorage as AsyncLocalStorage11 } from "node:async_hooks";
+var progress2 = new AsyncLocalStorage11;
 function noteSourceIndexReadProgress() {
   const report = progress2.getStore();
   if (!report)
@@ -15781,7 +16279,7 @@ function noteFrontLoopStatement(dbPath, site) {
 }
 
 // src/workers/source-index/answer-latency-trace.ts
-import { AsyncLocalStorage as AsyncLocalStorage11 } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage12 } from "node:async_hooks";
 import { createHash as createHash10, randomUUID as randomUUID7 } from "node:crypto";
 
 // src/core/store-reclaim-admission.ts
@@ -15820,9 +16318,9 @@ function poolSqlSite(sql) {
 var SLOW_MAIN_THREAD_SQL_MS = 250;
 var SLOW_MAIN_THREAD_SQL_KEPT = 20;
 var SITE_TALLY_MS = 25;
-var storage2 = new AsyncLocalStorage11;
-var queryStorage = new AsyncLocalStorage11;
-var laneStorage = new AsyncLocalStorage11;
+var storage3 = new AsyncLocalStorage12;
+var queryStorage = new AsyncLocalStorage12;
+var laneStorage = new AsyncLocalStorage12;
 function poolReads(query, corpusId) {
   let reads = query.poolByCorpus.get(corpusId);
   if (!reads) {
@@ -15937,10 +16435,10 @@ var CONTENT_FREE_ERROR_CLASSES = new Set([
   "TypeError"
 ]);
 function currentSourceAnswerTrace() {
-  return storage2.getStore();
+  return storage3.getStore();
 }
 function sourceAnswerTraceActive() {
-  return storage2.getStore() !== undefined;
+  return storage3.getStore() !== undefined;
 }
 function recordSourceAnswerMainThreadSql(elapsedMs, site) {
   const trace = currentSourceAnswerTrace();
@@ -17417,8 +17915,8 @@ var BUILT_IN_SNIFFER_LANE = Object.freeze({
 });
 
 // src/workers/answer-activity.ts
-import { AsyncLocalStorage as AsyncLocalStorage12 } from "node:async_hooks";
-var localInferenceCaller = new AsyncLocalStorage12;
+import { AsyncLocalStorage as AsyncLocalStorage13 } from "node:async_hooks";
+var localInferenceCaller = new AsyncLocalStorage13;
 var DEFAULT_ANSWER_LEASE_MS = 20 * 60000;
 
 // src/core/source-index/keyword-expansion.ts
@@ -22922,506 +23420,6 @@ function overrideFromJson(json) {
 
 // src/workers/remote-access-recheck.ts
 import { AsyncLocalStorage as AsyncLocalStorage14 } from "node:async_hooks";
-
-// src/core/source-item-read.ts
-var SOURCE_ITEM_READ_REFUSALS = [
-  "held_until_judged",
-  "content_private",
-  "names_only",
-  "not_in_scope",
-  "extraction_pending",
-  "window_judging",
-  "not_personal",
-  "reading_on_demand",
-  "on_demand_capped"
-];
-
-// src/core/app-release-capture.ts
-import { AsyncLocalStorage as AsyncLocalStorage13 } from "node:async_hooks";
-var storage3 = new AsyncLocalStorage13;
-var completedPrivateAnswers = new Set;
-var JOB_QUESTION_TTL_MS = 30 * 60000;
-var jobQuestions = new Map;
-
-// src/core/follow-up.ts
-var FOLLOW_UP_WEAK_BARS = Object.freeze({
-  rerankScore: -3,
-  conceptShare: 0.34,
-  vectorMargin: 0.02
-});
-var CUT_SHORT_REASONS = new Set(["lane_timeout", "semantic_lane_skipped"]);
-var NARROW_HANDLE_LIFETIME = 60 * 60 * 1000;
-var narrowHandles = new Map;
-
-// src/core/remote-result.ts
-var MAX_ANSWER = 64 * 1024;
-var MAX_SENT = 16 * 1024;
-var MAX_TITLE = 400;
-var MAX_ROUTE = 300;
-var MAX_MESSAGE = 2000;
-var MAX_CITATIONS = 50;
-var MAX_CORPORA = 200;
-var JOB_ID = /^saj_[A-Za-z0-9_-]{43}$/;
-var PARAM_NAME = /^[a-z][a-z0-9_]{0,63}$/;
-var CORPUS_ID = /^[a-z0-9_]+(\.[a-z0-9_-]+)+$/i;
-var MODEL_ID = /^[A-Za-z0-9._:/-]{1,128}$/;
-var REMOTE_PENDING_MESSAGE = "Olympus is still working on this and it keeps running. " + "Call source_answer_result with this job_id to get the result; repeat while it says working. Do not ask again.";
-var REMOTE_PRIVATE_NOTE_PATTERN = "^Your answer is in Olympus on your computer\\.(?: \\[Open answer\\]\\(olympus://open/private/[A-Za-z0-9_-]{22}\\))?(?: A matching item is a Secret\\. Open it in Olympus on your computer\\.)?$";
-var REMOTE_PROVIDER_UNKNOWN_NOTE = "Olympus does not know which company runs this agent, so it could not make sure the answer came from another company's model.";
-var PROVIDER_LABELS = {
-  gmail: "Gmail",
-  google_drive: "Google Drive",
-  "google-drive": "Google Drive",
-  google_calendar: "Google Calendar",
-  dropbox: "Dropbox",
-  x: "X bookmarks",
-  readwise: "Readwise",
-  telegram: "Telegram",
-  whatsapp: "WhatsApp",
-  whatsapp_personal: "WhatsApp",
-  whatsapp_business: "WhatsApp",
-  apple_messages: "Apple Messages",
-  signal: "Signal",
-  reflect: "Reflect",
-  roam: "Roam",
-  evernote: "Evernote",
-  local_files: "Files on this computer"
-};
-var FAMILY_LABELS = {
-  email: "Mail",
-  file: "Files",
-  chat: "Messages",
-  note: "Notes",
-  x: "X bookmarks",
-  readwise: "Readwise"
-};
-var OTHER_SOURCE_LABEL = "Other source";
-var REMOTE_SOURCE_LABELS = Object.freeze([...new Set([
-  ...Object.values(PROVIDER_LABELS),
-  ...Object.values(FAMILY_LABELS),
-  OTHER_SOURCE_LABEL
-])].sort());
-var REMOTE_REFUSAL_CODES = Object.freeze([
-  "refused",
-  "anonymous_answers_off",
-  "cancelled",
-  "gate_refused",
-  "internal_error",
-  "invalid_params",
-  "model_same_provider",
-  "question_empty",
-  "question_too_long",
-  "route_not_configured",
-  "secret_detected",
-  "settings_invalid",
-  "settings_stale",
-  "writer_declined",
-  "writer_failed",
-  "invalid_question",
-  "busy",
-  "acknowledgements_incomplete",
-  "funding_date_missing",
-  "funding_date_invalid",
-  "note_expired",
-  "daemon_api_key_missing",
-  "daemon_not_found",
-  "tor_not_found",
-  "unresolved_session",
-  "unresolved_session_other_wallet",
-  "no_unresolved_session",
-  "stranded_processes",
-  "daemon_already_running",
-  "tor_port_busy",
-  "tor_bootstrap_failed",
-  "daemon_start_failed",
-  "daemon_version_unsupported",
-  "daemon_supervisor_unsupported",
-  "relay_mismatch",
-  "key_reuse_on",
-  "key_reuse_unverified",
-  "daemon_keyless",
-  "daemon_identity_failed",
-  "daemon_api_key_rejected",
-  "session_process_exited",
-  "confinement_self_test_failed",
-  "confinement_unavailable",
-  "policy_unavailable",
-  "model_unavailable",
-  "daily_cap_reached",
-  "spend_cap_reached",
-  "state_unavailable",
-  "timeout",
-  "aborted",
-  "redirect_refused",
-  "response_too_large",
-  "invalid_response",
-  "daemon_error",
-  "transport_failed",
-  "teardown_incomplete",
-  "authorization_refused",
-  "session_spent"
-].filter((code, index, all) => all.indexOf(code) === index));
-var REMOTE_DAEMON_CODES = Object.freeze([
-  "busy",
-  "request_cancelled",
-  "funding_required",
-  "model_budget_unavailable",
-  "model_policy_unavailable",
-  "invalid_model",
-  "anonymous_access_failed",
-  "upstream_error",
-  "invalid_upstream_response",
-  "withdrawal_pending",
-  "wallet_conflict",
-  "invalid_request_error",
-  "invalid_body",
-  "testnet_password_required",
-  "invalid_api_key",
-  "local_connection_required",
-  "browser_origin_denied",
-  "unrecognized"
-]);
-var REFRESH_STATUSES = Object.freeze(["running", "completed", "failed"]);
-var TRUST_DOMAINS = Object.freeze(["public_safe", "internal", "secure_local"]);
-var RETRIEVAL_MODES = Object.freeze(["keyword", "hybrid"]);
-var RETRIEVAL_STATES = Object.freeze(["ready", "degraded"]);
-var RETRIEVAL_REASONS = Object.freeze([
-  "embedding_provider_unavailable",
-  "embedding_provider_not_allowed",
-  "no_current_embedding_artifacts",
-  "embedding_epoch_stale"
-]);
-var PRIVACY_CHECK_WAITS = Object.freeze({
-  yielding_to_answers: "yielding_to_answers",
-  breaker_open: "breaker_open",
-  pass_running: "pass_running",
-  pass_stuck: "pass_stuck",
-  awaiting_owner_approval: "awaiting_owner_approval",
-  no_model: "no_model",
-  daily_budget: "judge.daily_calls",
-  cloud_stopped: "cloud_stopped",
-  model_not_answering: "model_not_answering",
-  failed: "failed"
-});
-var NETWORK_IDENTITIES = Object.freeze(["hidden", "visible", "not_verified"]);
-var CLEANUPS = Object.freeze(["as_written", "light_cleanup", "custom"]);
-var OUTCOMES = Object.freeze(["not_sent", "sent_failed", "unknown"]);
-var REMOTE_DESCRIPTIONS = {
-  source_deep_read: [
-    "Read ALL of one document, or one whole group, channel or chat, with the owner's private model on their computer, then answer the question from it.",
-    "For a topic discussed over many messages, days or years, or facts spread through a long file, when a search alone answers poorly.",
-    'Pass the read_handle of a hit from olympus_search or source_answer, whole="conversation" for its whole chat (optionally after/before as ISO dates) or whole="item" for that document.',
-    'A long chat is priced two ways before it starts (job.choices): every message, or only the days that mention the question. The full read runs when it fits in 15 minutes, else the relevant-days read (job.read); read="all" or read="relevant_days" picks one. Tell the user both estimates and which read runs.',
-    "It runs in the background; the answer lands in Olympus Private answers on the owner's computer, not here. Tell the user the estimate and where to look; check progress with source_deep_read_status."
-  ].join(" "),
-  source_deep_read_status: "Progress of deep reads: sections read, time left, what it is waiting on. Pass cancel=true with an id to stop one. Answers are only in Olympus Private answers on the owner's computer.",
-  source_item_read: "Read more of a found Personal item. Pass its read_handle from olympus_search or source_answer. Handles expire after 30 minutes and work only on this connection. Each page is judged before release.",
-  source_index_status: [
-    "Inspect source-index corpus status: each corpus's refresh status and aggregate counts.",
-    "Read-only: it never returns item metadata, sender counts, ledgers, source text, vectors or credentials.",
-    "Legacy extraction filter fields are refused on the connector-store status surface rather than silently returning whole-corpus counts."
-  ].join(" ")
-};
-var REMOTE_ERROR_TEXT = {
-  not_personal: "Private item: ask with source_answer",
-  invalid_params: "The request was not valid. Check the arguments against the tool's schema and try again.",
-  invalid_request: "The request was not valid. Check the arguments against the tool's schema and try again.",
-  unsupported_filter: "That filter is not supported here.",
-  config_error: "Olympus on the computer needs setup before it can answer.",
-  argus_unreachable: "Olympus could not reach its private analyst. Try again later.",
-  argus_error: "Olympus's private analyst could not answer. Try again later.",
-  email_not_configured: "Olympus on the computer needs setup before it can answer.",
-  email_unreachable: "Olympus could not reach its source worker in time. Try again later.",
-  worker_restarting: "Olympus is restarting. Try again in a moment.",
-  email_error: "Olympus could not complete this request.",
-  email_policy_violation: "Olympus withheld this result under the owner's privacy rules.",
-  source_index_not_enabled: "Searching sources is not turned on in Olympus on the computer.",
-  source_index_policy_violation: "Olympus withheld this result under the owner's privacy rules.",
-  source_index_error: "Olympus could not complete this request.",
-  source_answer_busy: "Olympus is already answering as many questions as it can at once. Wait for the answers in progress (call source_answer_result with their job ids), then ask again.",
-  source_answer_job_not_found: "No Olympus answer with that job_id is available to this connection. It may have expired or Olympus may have restarted. Ask the question again with source_answer.",
-  source_answer_deadline: "The answer did not finish within Olympus's time limit and was stopped. Ask a narrower question, or try again later.",
-  source_answer_too_large: "The finished answer was too large for Olympus to return. Ask a narrower question.",
-  internal_error: "Olympus could not complete this request.",
-  unknown_operation: "Olympus has no operation with that name here.",
-  operation_unavailable: "That operation is not enabled on this Olympus install.",
-  unauthorized: "A connection token is required.",
-  invalid_token: "The connection token is not valid or has been revoked.",
-  remote_connections_unavailable: "Olympus could not check the connection token. Try again later.",
-  not_found: "There is nothing at this path.",
-  method_not_allowed: "That HTTP method is not allowed here.",
-  unsupported_media_type: "The request body must be JSON (Content-Type: application/json).",
-  payload_too_large: "The request body is too large.",
-  olympus_offline: "Olympus is off; try again later."
-};
-var REMOTE_ERROR_CODES = Object.freeze(Object.keys(REMOTE_ERROR_TEXT));
-var REFERENCED_ERROR_CODES = new Set([
-  "internal_error",
-  "email_error",
-  "source_index_error",
-  "argus_error",
-  "config_error"
-]);
-var PENDING_SCHEMA = {
-  type: "object",
-  description: "Still working: call source_answer_result with job_id, again while it says working.",
-  additionalProperties: false,
-  required: ["status", "job_id", "elapsed_ms", "next_tool", "message"],
-  properties: {
-    status: { const: "working" },
-    job_id: { type: "string", pattern: JOB_ID.source },
-    elapsed_ms: { type: "integer", minimum: 0 },
-    next_tool: { const: "source_answer_result" },
-    message: { type: "string" },
-    startup: {
-      type: "object",
-      additionalProperties: false,
-      required: ["stores_done", "stores_total"],
-      properties: {
-        stores_done: { type: "integer", minimum: 0 },
-        stores_total: { type: "integer", minimum: 1 },
-        estimated_ready_at: { type: "string", format: "date-time" }
-      }
-    }
-  }
-};
-var CITATION_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["label"],
-  properties: {
-    label: { type: "string", enum: [...REMOTE_SOURCE_LABELS] },
-    read_handle: { type: "string", pattern: "^rh_[A-Za-z0-9_-]{22,}$" },
-    title: { type: "string", maxLength: MAX_TITLE },
-    date: { type: "string", format: "date" }
-  }
-};
-var SOURCE_ANSWER_SCHEMA = {
-  type: "object",
-  description: 'A source answer: give the answer with its citations. "withheld" carries a fixed sentence to pass on instead. When private_note is present, pass it on as written.',
-  additionalProperties: false,
-  required: ["kind", "status", "answer", "citations"],
-  properties: {
-    kind: { const: "source_answer" },
-    status: { enum: ["answered", "withheld"] },
-    answer: { type: "string", maxLength: MAX_ANSWER },
-    citations: { type: "array", maxItems: MAX_CITATIONS, items: CITATION_SCHEMA },
-    private_note: { type: "string", pattern: REMOTE_PRIVATE_NOTE_PATTERN },
-    deep_read: { type: "object", additionalProperties: false, required: ["id", "sectionsTotal"], properties: { id: { type: "string", pattern: "^dr_[A-Za-z0-9_-]+$" }, sectionsTotal: { type: "integer", minimum: 0 } } }
-  }
-};
-var ANONYMOUS_ANSWERED_SCHEMA = {
-  type: "object",
-  description: 'The anonymous reply. When rewritten is true, say the question was rewritten first and offer to show "sent". When provider_note is present, pass it on as written.',
-  additionalProperties: false,
-  required: ["kind", "status", "reply", "level", "rewritten", "remembered", "network_identity"],
-  properties: {
-    kind: { const: "anonymous_answer" },
-    status: { const: "answered" },
-    reply: { type: "string", maxLength: MAX_ANSWER },
-    level: { enum: ["strict", "standard"] },
-    rewritten: { type: "boolean" },
-    remembered: { type: "boolean" },
-    network_identity: { enum: [...NETWORK_IDENTITIES] },
-    cleanup: { enum: [...CLEANUPS] },
-    model: { type: "string", pattern: MODEL_ID.source },
-    route: { type: "string", maxLength: MAX_ROUTE },
-    sent: { type: "string", maxLength: MAX_SENT },
-    note: { type: "string", maxLength: MAX_MESSAGE },
-    provider_note: { const: REMOTE_PROVIDER_UNKNOWN_NOTE }
-  }
-};
-var ANONYMOUS_NEEDS_CHOICE_SCHEMA = {
-  type: "object",
-  description: "Nothing was sent: ask the user once, Strict or Standard, then call again with level (and remember=true to keep it).",
-  additionalProperties: false,
-  required: ["kind", "status", "message", "options"],
-  properties: {
-    kind: { const: "anonymous_answer" },
-    status: { const: "needs_choice" },
-    message: { type: "string" },
-    options: {
-      type: "object",
-      additionalProperties: false,
-      required: ["suggested_level", "suggested_cleanup", "custom_instruction"],
-      properties: {
-        suggested_level: { enum: ["strict", "standard"] },
-        suggested_cleanup: { enum: [...CLEANUPS] },
-        custom_instruction: { type: "boolean" }
-      }
-    }
-  }
-};
-var ANONYMOUS_REFUSED_SCHEMA = {
-  type: "object",
-  description: "Not answered: tell the user the message in those words. outcome says whether the question left (absent: never handed to the transport).",
-  additionalProperties: false,
-  required: ["kind", "status", "code", "message"],
-  properties: {
-    kind: { const: "anonymous_answer" },
-    status: { const: "refused" },
-    code: { enum: [...REMOTE_REFUSAL_CODES] },
-    message: { type: "string", maxLength: MAX_MESSAGE },
-    outcome: { enum: [...OUTCOMES] },
-    daemon_code: { enum: [...REMOTE_DAEMON_CODES] },
-    sent: { type: "string", maxLength: MAX_SENT }
-  }
-};
-var SOURCE_INDEX_STATUS_SCHEMA = {
-  type: "object",
-  description: "Per-corpus status and counts.",
-  additionalProperties: false,
-  required: ["kind", "corpora"],
-  properties: {
-    kind: { const: "source_index_status" },
-    generated_at: { type: "string", format: "date-time" },
-    corpora: {
-      type: "array",
-      maxItems: MAX_CORPORA,
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["corpus_id", "label", "configured"],
-        properties: {
-          corpus_id: { type: "string", pattern: CORPUS_ID.source, maxLength: 128 },
-          label: { type: "string", enum: [...REMOTE_SOURCE_LABELS] },
-          trust_domain: { enum: [...TRUST_DOMAINS] },
-          configured: { type: "boolean" },
-          retrieval: {
-            type: "object",
-            additionalProperties: false,
-            required: ["mode", "state"],
-            properties: {
-              mode: { enum: [...RETRIEVAL_MODES] },
-              state: { enum: [...RETRIEVAL_STATES] },
-              reason: { enum: [...RETRIEVAL_REASONS], description: "Why a degraded corpus searches by keyword only." }
-            }
-          },
-          last_refresh: {
-            type: "object",
-            additionalProperties: false,
-            required: ["status"],
-            properties: {
-              status: { enum: [...REFRESH_STATUSES] },
-              completed_at: { type: "string", format: "date-time" }
-            }
-          },
-          counts: {
-            type: "object",
-            additionalProperties: false,
-            required: ["indexed_items", "chunks", "embedded_chunks"],
-            properties: {
-              indexed_items: { type: "integer", minimum: 0 },
-              chunks: { type: "integer", minimum: 0 },
-              embedded_chunks: { type: "integer", minimum: 0 }
-            }
-          }
-        }
-      }
-    },
-    privacy_check: {
-      type: "object",
-      additionalProperties: false,
-      required: ["waiting_items"],
-      description: "New items not searchable yet because they wait for the privacy check, and what the check waits for.",
-      properties: {
-        waiting_items: { type: "integer", minimum: 1 },
-        waiting_for: { enum: [...new Set(Object.values(PRIVACY_CHECK_WAITS))] }
-      }
-    }
-  }
-};
-var REMOTE_ERROR_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["error", "message"],
-  properties: {
-    error: { enum: [...REMOTE_ERROR_CODES], description: "A stable error code." },
-    message: { type: "string", description: "A fixed sentence for this code." },
-    ref: { type: "string", pattern: "^[0-9a-f]{16}$", description: "Where the owner finds this failure in Olympus's log on the computer." },
-    param: { type: "string", pattern: PARAM_NAME.source, description: "The argument at fault, when it is one the operation declares." },
-    retry_after_seconds: {
-      type: "integer",
-      minimum: 1,
-      maximum: 86400,
-      description: "Seconds to wait before trying again, when Olympus is busy or offline; also sent as the HTTP Retry-After header."
-    }
-  }
-};
-var DEEP_READ_STATES = ["reading", "answering", "done", "failed", "cancelled"];
-var DEEP_READ_CHOICE_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["sections", "messageCount"],
-  properties: {
-    sections: { type: "integer", minimum: 0 },
-    messageCount: { type: "integer", minimum: 0 },
-    seconds: { type: "integer", minimum: 0 },
-    days: { type: "integer", minimum: 0 },
-    totalDays: { type: "integer", minimum: 0 }
-  }
-};
-var DEEP_READ_JOB_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["id", "state", "sectionsTotal", "sectionsDone"],
-  properties: {
-    id: { type: "string", pattern: "^dr_[A-Za-z0-9_-]{8,}$" },
-    state: { type: "string", enum: [...DEEP_READ_STATES] },
-    sectionsTotal: { type: "integer", minimum: 0 },
-    sectionsDone: { type: "integer", minimum: 0 },
-    estimateSecondsLeft: { type: "integer", minimum: 0 },
-    waitingOn: { type: "string", enum: ["privacy checks", "your questions"] },
-    read: { type: "string", enum: ["all", "relevant_days"] },
-    choices: {
-      type: "object",
-      additionalProperties: false,
-      required: ["all"],
-      properties: { all: DEEP_READ_CHOICE_SCHEMA, relevantDays: DEEP_READ_CHOICE_SCHEMA }
-    },
-    failure: { type: "string" }
-  }
-};
-var REMOTE_OUTPUT_SCHEMAS = {
-  source_answer: { oneOf: [SOURCE_ANSWER_SCHEMA, PENDING_SCHEMA] },
-  source_answer_result: {
-    oneOf: [SOURCE_ANSWER_SCHEMA, ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, PENDING_SCHEMA]
-  },
-  ask_anonymously: { oneOf: [ANONYMOUS_ANSWERED_SCHEMA, ANONYMOUS_NEEDS_CHOICE_SCHEMA, ANONYMOUS_REFUSED_SCHEMA, PENDING_SCHEMA] },
-  source_index_status: SOURCE_INDEX_STATUS_SCHEMA,
-  source_deep_read: {
-    type: "object",
-    additionalProperties: false,
-    required: ["job", "answerLandsIn"],
-    properties: { job: DEEP_READ_JOB_SCHEMA, answerLandsIn: { type: "string" } }
-  },
-  source_deep_read_status: {
-    oneOf: [
-      { type: "object", additionalProperties: false, required: ["jobs"], properties: { jobs: { type: "array", items: DEEP_READ_JOB_SCHEMA } } },
-      { type: "object", additionalProperties: false, required: ["cancelled"], properties: { cancelled: { type: "boolean" } } }
-    ]
-  },
-  source_item_read: {
-    type: "object",
-    additionalProperties: false,
-    required: ["pages", "totalPages", "totalChars", "couldNotRead"],
-    properties: {
-      pages: { type: "array", maxItems: 3, items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["page", "text"],
-        properties: { page: { type: "integer", minimum: 1 }, text: { type: "string", maxLength: 12000 } }
-      } },
-      nextPage: { type: "integer", minimum: 1 },
-      totalPages: { type: "integer", minimum: 0 },
-      totalChars: { type: "integer", minimum: 0 },
-      couldNotRead: { type: "array", items: { type: "string", enum: [...SOURCE_ITEM_READ_REFUSALS] } },
-      etaSeconds: { type: "integer", minimum: 0 }
-    }
-  }
-};
-
-// src/workers/remote-access-recheck.ts
 function currentAccess(authorized) {
   try {
     return authorized();
