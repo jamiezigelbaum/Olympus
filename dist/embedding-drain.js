@@ -25613,7 +25613,12 @@ var CONTAINER_MIME_TYPES = Object.freeze([
   "application/x-directory",
   "application/vnd.google-apps.folder"
 ]);
-var CONTAINER_MIME_TYPES_SQL = CONTAINER_MIME_TYPES.map((type) => `'${type}'`).join(", ");
+var NON_TEXT_ATTACHMENT_MIME_TYPES = Object.freeze([
+  "application/pkcs7-signature",
+  "application/x-pkcs7-signature",
+  "application/x-tgsticker"
+]);
+var NON_SEARCHABLE_MIME_TYPES_SQL = [...CONTAINER_MIME_TYPES, ...NON_TEXT_ATTACHMENT_MIME_TYPES].map((type) => `'${type}'`).join(", ");
 var SQLITE_STORE_ID = "connector-store";
 var CONNECTOR_STORE_SQLITE_SCHEMA_VERSION = 18;
 var IMAGE_CONTENT_PRIVATE_ONLY_CONNECTOR_ID = "olympus_image_content_private_only";
@@ -35428,7 +35433,7 @@ ${parentKey(ref)}`, { ref, origin });
         WHERE ${top === undefined ? `connector_store_fts MATCH ?
           AND connector_store_fts.rank MATCH 'bm25(${CONNECTOR_STORE_FTS_TITLE_WEIGHT}, 1.0)'` : "1"}
           AND i.tombstoned = 0
-          AND LOWER(COALESCE(i.mime_type, '')) NOT IN (${CONTAINER_MIME_TYPES_SQL})
+          AND LOWER(COALESCE(i.mime_type, '')) NOT IN (${NON_SEARCHABLE_MIME_TYPES_SQL})
           ${ftsOptions.contentOnly ? "AND connector_store_fts.chunk_pk IS NOT NULL" : ""}
           ${selectedAccount ? "AND i.account_scope = ?" : ""}
           ${selectedFilters.sql}
