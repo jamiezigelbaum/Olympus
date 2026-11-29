@@ -92,10 +92,14 @@ test('CLI --deep-read-trigger runs the shared whole-item job and records only co
     if (path === '/props') return Response.json({ n_ctx: 8192 });
     if (path.endsWith('/models')) return Response.json({ data: [{ id: 'synthetic-answer', max_model_len: 8192 }] });
     const body = await request.json() as { model: string };
-    const ordinary = calls++ === 0;
+    // Ordinary local answers run draft + audit when uncited; return "Not found."
+    // for both ordinary calls so the deep-read job is what finds the quote.
+    const ordinary = calls++ < 2;
     return Response.json({ model: body.model, choices: [{ message: { content: JSON.stringify({
       answer: ordinary ? 'Not found.' : quote,
-      citations: ordinary ? [] : [{ evidence: 1, claim: quote }], unanswered: [], sufficient: true,
+      citations: ordinary ? [] : [{ evidence: 1, claim: quote }],
+      unanswered: ordinary ? ['The quote was not in the provided excerpt.'] : [],
+      sufficient: !ordinary,
     }) } }] });
   } });
   try {
