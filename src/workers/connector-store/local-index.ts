@@ -19241,9 +19241,7 @@ export function createConnectorStoreCorpusAdapter(
       publishKeywordLane(emitPartial, keywordLane.rows);
       markStage?.('keyword_relaxation_ms');
       let recencyCut = false;
-      const recencyOrder = request.corpus.recencyLane === 'updated' && !request.temporalIntent
-        ? undefined
-        : request.corpus.recencyLane;
+      const recencyOrder = resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
       const recencyRows = await chatRecencyLaneRows(store, recencyOrder, options.accountScope, filters, request.deadlineAtMs, () => { recencyCut = true; }, searchEligibility);
       markStage?.('recency_read_ms');
       keywordLane = (await refreshSearchTierVisibility(store, keywordLane, [], searchEligibility)).keyword;
@@ -19522,9 +19520,19 @@ const CHAT_RECENCY_WEIGHT = 0.25;
 // get pinned slots instead (2026-07-05 "Test 15" probe).
 const CHAT_RECENCY_PIN_COUNT = 2;
 
+function resolveConnectorStoreRecencyOrder(
+  recencyLane: SourceIndexRecencyLane | undefined,
+  temporalIntent?: boolean,
+): 'authored' | 'updated' | undefined {
+  if (!recencyLane) return undefined;
+  if (recencyLane === 'authored') return 'authored';
+  if (recencyLane === 'authored_temporal') return temporalIntent ? 'authored' : undefined;
+  return temporalIntent ? 'updated' : undefined;
+}
+
 async function chatRecencyLaneRows(
   store: LocalConnectorStore,
-  recencyOrder: SourceIndexRecencyLane | undefined,
+  recencyOrder: 'authored' | 'updated' | undefined,
   accountScope?: string,
   filters?: ConnectorStoreSearchFilters,
   deadlineAtMs?: number,
@@ -19745,9 +19753,7 @@ async function hybridConnectorStoreSearch(
   keywordElapsedMs += Date.now() - relaxStartedAt;
   markStage?.('keyword_relaxation_ms');
   let recencyCut = false;
-  const recencyOrder = request.corpus.recencyLane === 'updated' && !request.temporalIntent
-    ? undefined
-    : request.corpus.recencyLane;
+  const recencyOrder = resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
   const recencyRows = await chatRecencyLaneRows(store, recencyOrder, accountScope, filters, request.deadlineAtMs, () => { recencyCut = true; }, searchEligibility);
   markStage?.('recency_read_ms');
   const checked = await refreshSearchTierVisibility(store, keywordLane, vectorLane.rows, searchEligibility);

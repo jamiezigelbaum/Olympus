@@ -1686,6 +1686,7 @@ function countAnswerSentences(answer: string): number {
 function foldCoverageGaps(pack: EvidencePack, modelUnanswered: readonly string[]): string[] {
   const gaps = [...modelUnanswered];
   for (const skip of pack.coverage.skippedCorpora) {
+    if (skip.reason === 'not_requested') continue;
     gaps.push(skip.reason === 'lane_timeout' ? laneTimeoutGap(skip.corpusId) : `Skipped ${skip.corpusId}: ${skip.reason}`);
   }
   for (const gap of pack.coverage.extractionGaps) gaps.push(gap);

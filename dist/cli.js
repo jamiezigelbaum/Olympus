@@ -3245,6 +3245,8 @@ function defineSourceIndexCorpus(input) {
 function defaultRecencyLaneForFamily(family) {
   if (family === "chat")
     return "authored";
+  if (family === "email")
+    return "authored_temporal";
   if (family === "x")
     return "updated";
   return;
@@ -27943,6 +27945,8 @@ function countAnswerSentences(answer) {
 function foldCoverageGaps(pack, modelUnanswered) {
   const gaps = [...modelUnanswered];
   for (const skip of pack.coverage.skippedCorpora) {
+    if (skip.reason === "not_requested")
+      continue;
     gaps.push(skip.reason === "lane_timeout" ? laneTimeoutGap(skip.corpusId) : `Skipped ${skip.corpusId}: ${skip.reason}`);
   }
   for (const gap of pack.coverage.extractionGaps)
@@ -71191,7 +71195,7 @@ function createConnectorStoreCorpusAdapter(options) {
         publishKeywordLane(emitPartial, keywordLane.rows);
         markStage?.("keyword_relaxation_ms");
         let recencyCut = false;
-        const recencyOrder = request.corpus.recencyLane === "updated" && !request.temporalIntent ? undefined : request.corpus.recencyLane;
+        const recencyOrder = resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
         const recencyRows = await chatRecencyLaneRows(store, recencyOrder, options.accountScope, filters, request.deadlineAtMs, () => {
           recencyCut = true;
         }, searchEligibility);
@@ -71368,6 +71372,15 @@ function createConnectorStoreCorpusAdapter(options) {
   }
   return expanded;
 }
+function resolveConnectorStoreRecencyOrder(recencyLane, temporalIntent) {
+  if (!recencyLane)
+    return;
+  if (recencyLane === "authored")
+    return "authored";
+  if (recencyLane === "authored_temporal")
+    return temporalIntent ? "authored" : undefined;
+  return temporalIntent ? "updated" : undefined;
+}
 async function chatRecencyLaneRows(store, recencyOrder, accountScope, filters, deadlineAtMs, onCutShort, searchEligibility) {
   if (!recencyOrder)
     return [];
@@ -71509,7 +71522,7 @@ async function hybridConnectorStoreSearch(store, provider, request, startedAt, s
   keywordElapsedMs += Date.now() - relaxStartedAt;
   markStage?.("keyword_relaxation_ms");
   let recencyCut = false;
-  const recencyOrder = request.corpus.recencyLane === "updated" && !request.temporalIntent ? undefined : request.corpus.recencyLane;
+  const recencyOrder = resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
   const recencyRows = await chatRecencyLaneRows(store, recencyOrder, accountScope, filters, request.deadlineAtMs, () => {
     recencyCut = true;
   }, searchEligibility);
@@ -113618,6 +113631,9 @@ function requestedRecencyCount(value) {
         best = bounded;
     }
   }
+  if (best === undefined && hasTemporalIntent(value) && tokens.some((token) => SUMMARY_RECENCY_CUES.has(token))) {
+    return DEFAULT_TEMPORAL_SUMMARY_RECENCY_SEATS;
+  }
   return best;
 }
 function questionRequestedRecencyCount(input) {
@@ -114013,7 +114029,7 @@ function trustDomainRank2(trustDomain) {
     return 1;
   return 2;
 }
-var SOURCE_MODEL_POLICY_GAP_SUFFIX = "excluded one candidate from model use under current source policy.", MIN_BYTES_PER_CANDIDATE = 400, utf82, RECENCY_COUNT_CUES, RECENCY_COUNT_SKIP, RECENCY_COUNT_WORDS, RECENCY_TIME_UNITS, MAX_REQUESTED_RECENCY_SEATS = 8, MAX_SEARCH_QUERIES = 3, CONVERSATION_WINDOW_ENV = "OLYMPUS_CONVERSATION_WINDOW", CONVERSATION_WINDOW_HITS = 3, CUT_SHORT_LANES, NON_DOCUMENT_CHILD_MIME_EXACT;
+var SOURCE_MODEL_POLICY_GAP_SUFFIX = "excluded one candidate from model use under current source policy.", MIN_BYTES_PER_CANDIDATE = 400, utf82, RECENCY_COUNT_CUES, RECENCY_COUNT_SKIP, RECENCY_COUNT_WORDS, RECENCY_TIME_UNITS, MAX_REQUESTED_RECENCY_SEATS = 8, SUMMARY_RECENCY_CUES, DEFAULT_TEMPORAL_SUMMARY_RECENCY_SEATS = 6, MAX_SEARCH_QUERIES = 3, CONVERSATION_WINDOW_ENV = "OLYMPUS_CONVERSATION_WINDOW", CONVERSATION_WINDOW_HITS = 3, CUT_SHORT_LANES, NON_DOCUMENT_CHILD_MIME_EXACT;
 var init_evidence_pack = __esm(() => {
   init_read_wide();
   init_keyword_context();
@@ -114068,6 +114084,7 @@ var init_evidence_pack = __esm(() => {
     "year",
     "years"
   ]);
+  SUMMARY_RECENCY_CUES = new Set(["summarize", "summarise", "summary", "recap", "overview", "digest"]);
   CUT_SHORT_LANES = new Map([
     [KEYWORD_PREPARATION_INCOMPLETE, { suffix: ":keywords", gap: keywordPreparationGap }],
     [RECENT_ITEMS_CUT_SHORT, { suffix: ":recency", gap: recentItemsTimeoutGap }],
@@ -114517,26 +114534,33 @@ function createAnalystSourceIndexAnswerHandler(options) {
     let pack = detail.pack;
     const analyzedInputs = [];
     const chunkHoldNotes = new Set;
+    const visibilityGateChanged = async (analysisDetail) => {
+      if (!lanes.visibilityGate)
+        return false;
+      const hits = analysisDetail.pack.candidates.map((candidate, index) => ({
+        corpusId: analysisDetail.candidateCorpusIds[index] ?? "",
+        servingLayer: candidate.chunks.length > 0 || (candidate.tables?.length ?? 0) > 0 || (candidate.facts?.length ?? 0) > 0 ? "content" : "metadata",
+        sourceItem: candidate.provenance.sourceItem,
+        provenance: candidate.provenance,
+        trustDomain: candidate.trustDomain,
+        trustTier: candidate.trustTier,
+        rawExposed: false
+      }));
+      const kept = new Set(await applySourceIndexVisibilityGate(lanes.visibilityGate, hits));
+      return hits.some((hit) => !kept.has(hit));
+    };
+    if (lanes.visibilityGate && await visibilityGateChanged(detail)) {
+      detail = await buildDetail(lanes, initialAttempt);
+      pack = detail.pack;
+    }
     const assertDispatchAllowed = async (analysisDetail) => {
       if (options.releaseCheck) {
         const reason = await answerReleaseWithheldReasonOffThread([{ inputs: releaseInputs(analysisDetail), constraints: releaseConstraints }], options.releaseCheck);
         if (reason)
           throw new OperationError("source_index_policy_violation", reason);
       }
-      if (lanes.visibilityGate) {
-        const hits = analysisDetail.pack.candidates.map((candidate, index) => ({
-          corpusId: analysisDetail.candidateCorpusIds[index] ?? "",
-          servingLayer: candidate.chunks.length > 0 || (candidate.tables?.length ?? 0) > 0 || (candidate.facts?.length ?? 0) > 0 ? "content" : "metadata",
-          sourceItem: candidate.provenance.sourceItem,
-          provenance: candidate.provenance,
-          trustDomain: candidate.trustDomain,
-          trustTier: candidate.trustTier,
-          rawExposed: false
-        }));
-        const kept = new Set(await applySourceIndexVisibilityGate(lanes.visibilityGate, hits));
-        if (hits.some((hit) => !kept.has(hit))) {
-          throw new OperationError("source_index_policy_violation", "Olympus withheld this answer because an item changed privacy tier before analysis.");
-        }
+      if (await visibilityGateChanged(analysisDetail)) {
+        throw new OperationError("source_index_policy_violation", "Olympus withheld this answer because an item changed privacy tier before analysis.");
       }
     };
     const legFitting = (analysisDetail) => {
@@ -115806,7 +115830,7 @@ function releaseAnalystAnswer(input) {
   const originalDraftAnswer = composeReleasedAnswer(input.result.answer, input.result.unanswered);
   const uncitedNonPublicAnswer = !input.result.escalation && nonPublicPack && facts.length === 0 && originalDraftAnswer.trim().length > 0;
   const startupNotes = input.detail.pack.coverage.extractionGaps.includes(STARTUP_SEARCH_GAP) ? [STARTUP_SEARCH_GAP] : [];
-  const releasedUnanswered = appendUniqueCoverageNotes(sanitizeReleasedCoverageNotes(input.result.unanswered, input.detail, nonPublicPack), [
+  const releasedUnanswered = appendUniqueCoverageNotes(sanitizeReleasedCoverageNotes(input.result.unanswered, input.detail, nonPublicPack, releasedEvidenceCount), [
     ...startupNotes,
     ...input.onDemandNotes ?? [],
     ...unreadableMatchedGaps,
@@ -115979,12 +116003,23 @@ function corpusReadabilityCoverageNotes(detail) {
     `Not everything in the searched corpora could be read: ${described.join("; ")}. ` + "Content inside those documents is not searchable, so finding nothing here " + "is not evidence that the material is absent."
   ];
 }
-function sanitizeReleasedCoverageNotes(unanswered, detail, nonPublicPack) {
+function sanitizeReleasedCoverageNotes(unanswered, detail, nonPublicPack, releasedEvidenceCount = 0) {
   if (unanswered.length === 0)
     return [];
   if (!nonPublicPack)
     return [...unanswered];
-  const contentGaps = unanswered.filter((gap) => gap.trim() !== RERANK_FALLBACK_GAP);
+  const contentGaps = unanswered.filter((gap) => {
+    const trimmed = gap.trim();
+    if (!trimmed || trimmed === RERANK_FALLBACK_GAP)
+      return false;
+    if (isNonFailureCoverageGap(trimmed))
+      return false;
+    if (releasedEvidenceCount > 0 && isKeywordPreparationGap(trimmed))
+      return false;
+    if (trimmed.startsWith("Skipped ") && trimmed.endsWith(": not_requested"))
+      return false;
+    return true;
+  });
   if (contentGaps.length === 0)
     return [];
   const categories = new Set(["coverage"]);

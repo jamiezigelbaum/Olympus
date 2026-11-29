@@ -338,11 +338,106 @@ describe('connector-store coverage gaps are derived source-agnostically', () => 
       result: {
         answer: 'The retro notes discuss LanceDB [1].',
         citations: [{ provenance: detail.pack.candidates[0]!.provenance, claim: 'Retro notes.' }],
-        unanswered: ['Only the first 40 characters were shown.'],
+        unanswered: [
+          'Skipped internal.other.corpus: not_requested',
+          ...detail.pack.coverage.extractionGaps,
+        ],
       },
       releaseSecureContent: true,
     });
     expect(released.answer).not.toContain('extraction/readability');
+    expect(released.answer).not.toContain('non-public coverage gap');
+    expect(released.answer).not.toContain('Coverage notes:');
+    store.close();
+  });
+
+  test('email corpora get a temporal recency lane so "Summarize my recent email" surfaces newest messages', async () => {
+    const store = new LocalConnectorStore({
+      dbPath: join(mkdtempSync(join(tmpdir(), 'connector-store-email-recency-')), 'store.sqlite'),
+      corpusId: 'internal.fake.email',
+      family: 'email',
+      trustDomain: 'internal',
+    });
+    const emails: RawItem[] = [
+      {
+        identity: {
+          family: 'email',
+          provider: 'fake_mail',
+          accountScope: ACCOUNT,
+          providerItemId: 'old-2024',
+          localItemId: `${ACCOUNT}:old-2024`,
+        },
+        mimeType: 'text/plain',
+        content: { kind: 'text', text: 'Summary of recent email newsletter archive from 2024.' },
+        metadata: { title: 'Recent email digest 2024', sentAt: '2024-08-01T10:00:00.000Z' },
+        fetchedAt: '2024-08-01T10:01:00.000Z',
+      },
+      {
+        identity: {
+          family: 'email',
+          provider: 'fake_mail',
+          accountScope: ACCOUNT,
+          providerItemId: 'new-today-1',
+          localItemId: `${ACCOUNT}:new-today-1`,
+        },
+        mimeType: 'text/plain',
+        content: { kind: 'text', text: 'Your flight confirmation for Lisbon tomorrow morning.' },
+        metadata: { title: 'Flight confirmation', sentAt: '2026-11-29T16:00:00.000Z' },
+        fetchedAt: '2026-11-29T16:01:00.000Z',
+      },
+      {
+        identity: {
+          family: 'email',
+          provider: 'fake_mail',
+          accountScope: ACCOUNT,
+          providerItemId: 'new-today-2',
+          localItemId: `${ACCOUNT}:new-today-2`,
+        },
+        mimeType: 'text/plain',
+        content: { kind: 'text', text: 'School pickup reminder for Monday afternoon.' },
+        metadata: { title: 'Pickup reminder', sentAt: '2026-11-29T15:00:00.000Z' },
+        fetchedAt: '2026-11-29T15:01:00.000Z',
+      },
+    ];
+    await store.syncFromConnector({
+      id: 'fake_mail_connector',
+      family: 'email',
+      async authenticate() {},
+      listItems() {
+        return (async function* () { yield { items: emails, done: true }; })();
+      },
+      async fetchItem(id) {
+        return emails.find((item) => item.identity.localItemId === id)!;
+      },
+      classificationSignals() { return {}; },
+    }, { fetchContent: true });
+
+    const corpus = defineConnectorCorpus({ corpusId: store.corpusId, family: 'email', trustDomain: 'internal' });
+    expect(corpus.recencyLane).toBe('authored_temporal');
+
+    const registry = buildSourceIndexCorpusRegistry([corpus]);
+    const recent = await buildEvidencePackDetailed({
+      question: 'Summarize my recent email.',
+      maxResults: 10,
+      searchContext: { allowedTrustDomains: ['internal'] },
+      registry,
+      adapters: { [store.corpusId]: createConnectorStoreCorpusAdapter({ store }) },
+      contentProviders: { [store.corpusId]: createConnectorStoreContentProvider({ store }) },
+    });
+    const ids = recent.pack.candidates.map((c) => c.provenance.sourceItem.providerItemId);
+    expect(ids).toContain('new-today-1');
+    expect(ids).toContain('new-today-2');
+
+    // Non-temporal off-domain queries do NOT pull unrelated recent emails.
+    const offDomain = await buildEvidencePackDetailed({
+      question: 'quantum crystallography lattice vibrations',
+      maxResults: 10,
+      searchContext: { allowedTrustDomains: ['internal'] },
+      registry,
+      adapters: { [store.corpusId]: createConnectorStoreCorpusAdapter({ store }) },
+      contentProviders: { [store.corpusId]: createConnectorStoreContentProvider({ store }) },
+    });
+    expect(offDomain.pack.candidates).toEqual([]);
     store.close();
   });
 });

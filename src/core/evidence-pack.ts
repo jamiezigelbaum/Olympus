@@ -888,6 +888,8 @@ const RECENCY_TIME_UNITS = new Set([
   'month', 'months', 'year', 'years',
 ]);
 const MAX_REQUESTED_RECENCY_SEATS = 8;
+const SUMMARY_RECENCY_CUES = new Set(['summarize', 'summarise', 'summary', 'recap', 'overview', 'digest']);
+const DEFAULT_TEMPORAL_SUMMARY_RECENCY_SEATS = 6;
 
 function asciiWordTokens(value: string): string[] {
   const tokens: string[] = [];
@@ -925,6 +927,9 @@ export function requestedRecencyCount(value: string): number | undefined {
       const bounded = Math.min(MAX_REQUESTED_RECENCY_SEATS, parsed);
       if (best === undefined || bounded > best) best = bounded;
     }
+  }
+  if (best === undefined && hasTemporalIntent(value) && tokens.some((token) => SUMMARY_RECENCY_CUES.has(token))) {
+    return DEFAULT_TEMPORAL_SUMMARY_RECENCY_SEATS;
   }
   return best;
 }

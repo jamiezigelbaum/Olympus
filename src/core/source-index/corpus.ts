@@ -12,7 +12,7 @@ import {
 
 export const SOURCE_INDEX_ACTIVATION_MODES = ['lexical_only', 'hybrid_shadow', 'hybrid_primary'] as const;
 export const SOURCE_INDEX_EMBEDDING_POLICIES = ['disabled', 'local_only', 'cloud_allowed_by_policy', 'cloud_allowed'] as const;
-export const SOURCE_INDEX_RECENCY_LANES = ['authored', 'updated'] as const;
+export const SOURCE_INDEX_RECENCY_LANES = ['authored', 'authored_temporal', 'updated'] as const;
 
 export type SourceIndexActivationMode = (typeof SOURCE_INDEX_ACTIVATION_MODES)[number];
 export type SourceIndexCorpusEmbeddingPolicy = (typeof SOURCE_INDEX_EMBEDDING_POLICIES)[number];
@@ -102,6 +102,7 @@ export function defineSourceIndexCorpus(input: SourceIndexCorpusDefinitionInput)
 
 function defaultRecencyLaneForFamily(family: SourceFamily): SourceIndexRecencyLane | undefined {
   if (family === 'chat') return 'authored';
+  if (family === 'email') return 'authored_temporal';
   if (family === 'x') return 'updated';
   return undefined;
 }

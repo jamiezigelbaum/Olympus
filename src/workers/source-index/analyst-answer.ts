@@ -616,6 +616,29 @@ export function createAnalystSourceIndexAnswerHandler(
       let pack = detail.pack;
       const analyzedInputs: ReleaseInput[] = [];
       const chunkHoldNotes = new Set<string>();
+      const visibilityGateChanged = async (analysisDetail: EvidencePackBuildDetail): Promise<boolean> => {
+        if (!lanes.visibilityGate) return false;
+        // The hydrated corpus is the serving layer. A move hides that
+        // copy even when a higher-tier copy is now current elsewhere.
+        const hits: SourceIndexRoutedSearchHit[] = analysisDetail.pack.candidates.map((candidate, index) => ({
+          corpusId: analysisDetail.candidateCorpusIds[index] ?? '',
+          servingLayer: candidate.chunks.length > 0 || (candidate.tables?.length ?? 0) > 0 || (candidate.facts?.length ?? 0) > 0 ? 'content' : 'metadata',
+          sourceItem: candidate.provenance.sourceItem,
+          provenance: candidate.provenance,
+          trustDomain: candidate.trustDomain,
+          trustTier: candidate.trustTier,
+          rawExposed: false,
+        }));
+        const kept = new Set(await applySourceIndexVisibilityGate(lanes.visibilityGate, hits));
+        return hits.some((hit) => !kept.has(hit));
+      };
+      // If a newly arrived item finished moving privacy tiers during initial
+      // retrieval, rebuild once against the fresh settled snapshot before
+      // analysis instead of aborting the answer unnecessarily.
+      if (lanes.visibilityGate && await visibilityGateChanged(detail)) {
+        detail = await buildDetail(lanes, initialAttempt);
+        pack = detail.pack;
+      }
       // Leg fitting is keyed by the candidates of the pack actually analyzed,
       // so a rebuilt pack (the private-outage fallback below) is fitted and its
       // matchCounts restated against its own candidates, never the first build's.
@@ -624,23 +647,9 @@ export function createAnalystSourceIndexAnswerHandler(
           const reason = await answerReleaseWithheldReasonOffThread([{ inputs: releaseInputs(analysisDetail), constraints: releaseConstraints }], options.releaseCheck);
           if (reason) throw new OperationError('source_index_policy_violation', reason);
         }
-        if (lanes.visibilityGate) {
-          // The hydrated corpus is the serving layer. A move hides that
-          // copy even when a higher-tier copy is now current elsewhere.
-          const hits: SourceIndexRoutedSearchHit[] = analysisDetail.pack.candidates.map((candidate, index) => ({
-            corpusId: analysisDetail.candidateCorpusIds[index] ?? '',
-            servingLayer: candidate.chunks.length > 0 || (candidate.tables?.length ?? 0) > 0 || (candidate.facts?.length ?? 0) > 0 ? 'content' : 'metadata',
-            sourceItem: candidate.provenance.sourceItem,
-            provenance: candidate.provenance,
-            trustDomain: candidate.trustDomain,
-            trustTier: candidate.trustTier,
-            rawExposed: false,
-          }));
-          const kept = new Set(await applySourceIndexVisibilityGate(lanes.visibilityGate, hits));
-          if (hits.some((hit) => !kept.has(hit))) {
-            throw new OperationError('source_index_policy_violation',
-              'Olympus withheld this answer because an item changed privacy tier before analysis.');
-          }
+        if (await visibilityGateChanged(analysisDetail)) {
+          throw new OperationError('source_index_policy_violation',
+            'Olympus withheld this answer because an item changed privacy tier before analysis.');
         }
       };
       const legFitting = (analysisDetail: EvidencePackBuildDetail) => {
@@ -2575,7 +2584,7 @@ export function releaseAnalystAnswer(input: AnalystReleaseInput): AnalystRelease
     && originalDraftAnswer.trim().length > 0;
   const startupNotes = input.detail.pack.coverage.extractionGaps.includes(STARTUP_SEARCH_GAP) ? [STARTUP_SEARCH_GAP] : [];
   const releasedUnanswered = appendUniqueCoverageNotes(
-    sanitizeReleasedCoverageNotes(input.result.unanswered, input.detail, nonPublicPack),
+    sanitizeReleasedCoverageNotes(input.result.unanswered, input.detail, nonPublicPack, releasedEvidenceCount),
     [
       ...startupNotes,
       ...(input.onDemandNotes ?? []),
@@ -2854,10 +2863,18 @@ function sanitizeReleasedCoverageNotes(
   unanswered: readonly string[],
   detail: EvidencePackBuildDetail,
   nonPublicPack: boolean,
+  releasedEvidenceCount = 0,
 ): string[] {
   if (unanswered.length === 0) return [];
   if (!nonPublicPack) return [...unanswered];
-  const contentGaps = unanswered.filter((gap) => gap.trim() !== RERANK_FALLBACK_GAP);
+  const contentGaps = unanswered.filter((gap) => {
+    const trimmed = gap.trim();
+    if (!trimmed || trimmed === RERANK_FALLBACK_GAP) return false;
+    if (isNonFailureCoverageGap(trimmed)) return false;
+    if (releasedEvidenceCount > 0 && isKeywordPreparationGap(trimmed)) return false;
+    if (trimmed.startsWith('Skipped ') && trimmed.endsWith(': not_requested')) return false;
+    return true;
+  });
   if (contentGaps.length === 0) return [];
   const categories = new Set<string>(['coverage']);
   if (detail.pack.coverage.extractionGaps.some(isSourceExtractionGap)) {

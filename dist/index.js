@@ -1748,6 +1748,8 @@ function defineSourceIndexCorpus(input) {
 function defaultRecencyLaneForFamily(family) {
   if (family === "chat")
     return "authored";
+  if (family === "email")
+    return "authored_temporal";
   if (family === "x")
     return "updated";
   return;
@@ -21358,7 +21360,7 @@ var init_analyst_openclaw_infer = __esm(() => {
 });
 
 // src/core/evidence-pack.ts
-var utf82, RECENCY_COUNT_CUES, RECENCY_COUNT_SKIP, RECENCY_TIME_UNITS, CUT_SHORT_LANES, NON_DOCUMENT_CHILD_MIME_EXACT;
+var utf82, RECENCY_COUNT_CUES, RECENCY_COUNT_SKIP, RECENCY_TIME_UNITS, SUMMARY_RECENCY_CUES, CUT_SHORT_LANES, NON_DOCUMENT_CHILD_MIME_EXACT;
 var init_evidence_pack = __esm(() => {
   init_read_wide();
   init_keyword_context();
@@ -21398,6 +21400,7 @@ var init_evidence_pack = __esm(() => {
     "year",
     "years"
   ]);
+  SUMMARY_RECENCY_CUES = new Set(["summarize", "summarise", "summary", "recap", "overview", "digest"]);
   CUT_SHORT_LANES = new Map([
     [KEYWORD_PREPARATION_INCOMPLETE, { suffix: ":keywords", gap: keywordPreparationGap }],
     [RECENT_ITEMS_CUT_SHORT, { suffix: ":recency", gap: recentItemsTimeoutGap }],
