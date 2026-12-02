@@ -306,17 +306,17 @@ describe('analyst-backed source_answer handler', () => {
     const result = await handler.answer({ question: 'What do my docs say?' });
 
     // A broad match fills the default 24 candidates, which share the
-    // 40,000-char passage budget.
+    // 96,000-byte pre-fit passage budget (4,000 bytes per candidate).
     expect(result.opsec.release_decision.decision).toBe('allow');
     expect(calls[0]!.pack.candidates).toHaveLength(24);
     expect(contentFetchCalls).toHaveLength(24);
-    expect(contentFetchCalls.every((call) => call.maxChars === 1_666)).toBe(true);
+    expect(contentFetchCalls.every((call) => call.maxChars === 4_000)).toBe(true);
 
     // A caller asking for fewer gets fewer, each at the per-candidate ceiling.
     contentFetchCalls.length = 0;
     await handler.answer({ question: 'What do my docs say?', max_results: 2 });
     expect(calls[1]!.pack.candidates).toHaveLength(2);
-    expect(contentFetchCalls.every((call) => call.maxChars === 3_000)).toBe(true);
+    expect(contentFetchCalls.every((call) => call.maxChars === 6_000)).toBe(true);
   });
 
   test('defaults to one shared hybrid retrieval pass when mode is unspecified', async () => {
