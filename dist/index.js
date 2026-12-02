@@ -25304,18 +25304,23 @@ class EmailClient {
     if (!this.config.email.enabled)
       throw new OperationError("email_not_configured", "Private source worker is disabled.");
     const path = options.action === "start" ? "" : `/${options.action}`;
+    const waitSeconds = options.action === "status" && typeof options.waitSeconds === "number" && Number.isFinite(options.waitSeconds) ? Math.min(120, Math.max(0, Math.floor(options.waitSeconds))) : undefined;
     const body = options.action === "start" ? { question: options.question, set: {
       selected_item: sourceItemReadSelectedItem(options.selectedItem),
       whole: options.whole ?? "item",
       ...options.after ? { after: options.after } : {},
       ...options.before ? { before: options.before } : {},
       ...options.read ? { read: options.read } : {}
-    } } : { ...options.id ? { id: options.id } : {} };
+    } } : {
+      ...options.id ? { id: options.id } : {},
+      ...waitSeconds !== undefined && waitSeconds > 0 ? { wait_seconds: waitSeconds } : {}
+    };
+    const requestTimeoutMs = waitSeconds !== undefined && waitSeconds > 0 ? Math.max(30000, (waitSeconds + 15) * 1000) : undefined;
     const response = asRecord8(await this.transport.requestJson(`${this.config.email.baseUrl}/source/deep-read${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body)
-    }));
+    }, requestTimeoutMs !== undefined ? { timeoutMs: requestTimeoutMs } : undefined));
     assertNoRawEmailFields(response);
     assertNoSourceIndexOperationalLeakFields(response);
     return response;
@@ -33017,15 +33022,15 @@ var operations = [
     name: "source_deep_read",
     cliHints: { name: "source deep read" },
     description: [
-      "Read ALL of one document, or one whole group, channel or chat, with the owner's private model, then answer the question from what it read.",
-      "For questions a search alone answers poorly: a topic discussed over many messages, days or years, or facts spread through a long file.",
-      'Pass the selected_item of a search hit from source_index_search, whole="conversation" for its whole chat (optionally after/before as ISO dates) or whole="item" for that document.',
+      "Read ALL of one document, or one whole group, channel or chat, with the owner's private model, then extract a small bounded, secret-scanned answer to the question without exposing raw source text.",
+      "For questions a quick RAG search answers poorly: facts spread through a long PDF (such as a tax return or lab report) or a topic discussed over many messages.",
+      'Pass an entry from source_answer.evidence or the selected_item of a source_index_search hit, whole="item" for that document (default) or whole="conversation" for its whole chat (optionally after/before as ISO dates).',
       `A long chat is priced two ways before it starts: every message, or only the days that mention the question (a day either side). The full read runs when it fits in 15 minutes, else the relevant-days read; read="all" or read="relevant_days" picks one. Show the owner the job's choiceSummary as is.`,
-      "Runs in the background on the owner's computer and lands in Private answers; this returns the job with its progress. Check it with source_deep_read_status."
+      `Runs on the owner's private model and saves in Private answers; call source_deep_read_status with id and wait_seconds (e.g. 60) to collect the bounded answer once state is "done".`
     ].join(" "),
     params: {
       question: { type: "string", required: true, description: "The question to answer from the whole set." },
-      selected_item: { type: "object", required: true, description: "The selected_item of a source_index_search hit; identifiers only." },
+      selected_item: { type: "object", required: true, description: "An entry from source_answer.evidence or the selected_item of a source_index_search hit; identifiers only." },
       whole: { type: "string", description: `"conversation" (the hit's whole chat, group or channel) or "item" (that document; default).` },
       after: { type: "string", description: "For a conversation: only messages authored on or after this ISO date." },
       before: { type: "string", description: "For a conversation: only messages authored before this ISO date." },
@@ -33056,9 +33061,10 @@ var operations = [
   {
     name: "source_deep_read_status",
     cliHints: { name: "source deep read status" },
-    description: "Progress of deep reads started with source_deep_read: sections read, time left, what it is waiting on, and where the answer landed. Pass cancel=true with an id to stop one.",
+    description: 'Progress and bounded derivative result of deep reads started with source_deep_read. Pass id and wait_seconds (0–120) to wait for a running job to finish and return its small bounded, secret-scanned answer and citations when state is "done" (never raw document content). Pass cancel=true with an id to stop one.',
     params: {
       id: { type: "string", description: "One deep read's id; all recent ones when absent." },
+      wait_seconds: { type: "number", description: "Optional seconds (0–120) to wait for the named job to finish before returning its current status and bounded answer." },
       cancel: { type: "boolean", description: "Stop the deep read named by id." }
     },
     mutating: false,
@@ -33068,7 +33074,19 @@ var operations = [
       const cancel = optionalBoolean(params.cancel, "cancel");
       if (cancel && !id)
         throw new OperationError("invalid_params", "cancel needs the id of a deep read.");
-      return ctx.email.sourceDeepRead({ action: cancel ? "cancel" : "status", ...id ? { id } : {} });
+      const rawWait = params.wait_seconds;
+      let waitSeconds;
+      if (rawWait !== undefined) {
+        if (typeof rawWait !== "number" || !Number.isFinite(rawWait) || rawWait < 0 || rawWait > 120) {
+          throw new OperationError("invalid_params", "wait_seconds must be a number from 0 to 120.");
+        }
+        waitSeconds = Math.floor(rawWait);
+      }
+      return ctx.email.sourceDeepRead({
+        action: cancel ? "cancel" : "status",
+        ...id ? { id } : {},
+        ...waitSeconds !== undefined && !cancel ? { waitSeconds } : {}
+      });
     }
   },
   {

@@ -34,8 +34,16 @@ import { DeepReadRefused } from '../../../core/deep-read-refused.ts';
 export { DeepReadRefused } from '../../../core/deep-read-refused.ts';
 import { runDeepRead, planDeepReadSections, type DeepReadProgress } from '../../../core/deep-read.ts';
 import { conversationCitationTitle } from '../../../core/parent-label.ts';
+import {
+  answerForReleaseDecision,
+  createStructuredEvidenceFact,
+  evaluateReleaseGate,
+  plainTrustWords,
+  secretLabelsInText,
+  WITHHELD_ANSWERS,
+} from '../../../core/opsec.ts';
 import { providerSourceLabel } from '../../../core/remote-result.ts';
-import type { SourceItemIdentity, SourceTrustDomain } from '../../../core/source-index/types.ts';
+import { buildSourceSensitivity, type SourceItemIdentity, type SourceTrustDomain } from '../../../core/source-index/types.ts';
 import type { StoredPrivateAnswer, WaitingQuestionStore } from '../../../core/waiting-private-questions.ts';
 import type { AnalystAnswerLanes } from '../../source-index/analyst-answer.ts';
 import { inboxEvidenceIdentity } from './local-private-answers.ts';
@@ -85,6 +93,12 @@ export type DeepReadModel =
   | { unavailable: true; modelId: string }
   | undefined;
 
+export interface DeepReadCitationView {
+  title?: string;
+  source?: string;
+  date?: string;
+}
+
 export interface DeepReadJobView {
   id: string;
   state: 'reading' | 'answering' | 'done' | 'failed' | 'cancelled';
@@ -104,6 +118,14 @@ export interface DeepReadJobView {
   failure?: string;
   /** The inbox question id the answer landed in. */
   inboxId?: string;
+  /** Bounded, secret-scanned derivative answer from the private model once state === 'done'. Never raw source text. */
+  answer?: string;
+  /** Safe source labels (title, source, date) behind the bounded answer. */
+  citations?: readonly DeepReadCitationView[];
+  /** Secret-free coverage/unanswered notes from the read, if any. */
+  unanswered?: readonly string[];
+  /** Release gate outcome for the bounded derivative answer. */
+  answerRelease?: 'allow' | 'withheld' | 'not_found';
   /** What the read is waiting on right now, when it is waiting. */
   waitingOn?: 'privacy checks' | 'your questions';
   /** The read this job runs. */
@@ -138,7 +160,16 @@ export const DEEP_READ_DAY_HITS = 200;
 
 function deepReadView(job: Job): DeepReadJobView {
   if (job.grantsCurrent()) return { ...job.view };
-  const { inboxId: _inboxId, estimateSecondsLeft: _eta, waitingOn: _waiting, ...view } = job.view;
+  const {
+    inboxId: _inboxId,
+    estimateSecondsLeft: _eta,
+    waitingOn: _waiting,
+    answer: _answer,
+    citations: _citations,
+    unanswered: _unanswered,
+    answerRelease: _answerRelease,
+    ...view
+  } = job.view;
   return {
     ...view,
     state: 'cancelled',
@@ -453,32 +484,114 @@ export function createDeepReadJobs(options: {
   const jobs = new Map<string, Job>();
   const paces = paceBook(options.paceFile);
 
-  function land(view: DeepReadJobView, result: Awaited<ReturnType<typeof runDeepRead>>, candidates: readonly EvidenceCandidate[], corpusIds: readonly string[]): string | undefined {
-    const store = options.inbox();
-    if (!store) return undefined;
+  function citationViewsFor(
+    result: Awaited<ReturnType<typeof runDeepRead>>,
+    candidates: readonly EvidenceCandidate[],
+  ): { cited: EvidenceCandidate[]; citations: DeepReadCitationView[] } {
     const cited = new Map<string, EvidenceCandidate>();
     for (const citation of result.citations) {
       const local = citation.provenance.sourceItem.localItemId;
       const candidate = candidates.find(c => c.provenance.sourceItem.localItemId === local);
       if (candidate && !cited.has(local)) cited.set(local, candidate);
     }
+    const citedList = [...cited.values()];
+    const citations = citedList.map(candidate => {
+      const citation = candidate.provenance.citation;
+      const title = conversationCitationTitle(citation?.title, citation?.conversationLabel, citation?.authorLabel);
+      const source = providerSourceLabel(candidate.provenance.sourceItem.provider);
+      return {
+        ...(title ? { title } : {}),
+        ...(source ? { source } : {}),
+        ...(citation?.authoredAt ? { date: citation.authoredAt.slice(0, 10) } : {}),
+      };
+    });
+    return { cited: citedList, citations };
+  }
+
+  function releaseDeepReadDerivative(
+    view: DeepReadJobView,
+    result: Awaited<ReturnType<typeof runDeepRead>>,
+    candidates: readonly EvidenceCandidate[],
+    citations: readonly DeepReadCitationView[],
+  ): Pick<DeepReadJobView, 'answer' | 'citations' | 'unanswered' | 'answerRelease'> {
+    const footer = readFooter(view, result);
+    if (result.citations.length === 0) {
+      if (secretLabelsInText(result.answer).length > 0) {
+        return {
+          answer: answerForReleaseDecision({
+            decision: 'deny',
+            reasons: ['s5_secret_denied_from_ordinary_output'],
+            requiredApproval: 's5_secret_use',
+          }),
+          answerRelease: 'withheld',
+        };
+      }
+      return {
+        answer: `${WITHHELD_ANSWERS.noAnswerInText}\n\n${footer}`,
+        answerRelease: 'not_found',
+      };
+    }
+    const facts = result.citations.flatMap((citation, index) => {
+      const local = citation.provenance.sourceItem.localItemId;
+      const candidate = candidates.find(c => c.provenance.sourceItem.localItemId === local);
+      const trustTier = candidate?.trustTier ?? 'S4';
+      const trustDomain = candidate?.trustDomain ?? 'secure_local';
+      const claim = citation.claim.trim();
+      if (!claim) return [];
+      const sensitivity = buildSourceSensitivity({ trustTier, trustDomain });
+      return [createStructuredEvidenceFact({
+        factId: `deep-read-${view.id}-${index + 1}`,
+        claim,
+        sourceProvenance: [citation.provenance],
+        sensitivity,
+        confidence: 'medium',
+        extractionKind: 'paraphrase',
+        ...(trustTier !== 'S5' ? { releaseSurface: 'castor_answer' as const } : {}),
+      })];
+    });
+    const draftAnswer = `${plainTrustWords(result.answer)}\n\n${footer}`;
+    const decision = evaluateReleaseGate({
+      facts,
+      draftAnswer,
+      destination: 'calling_agent',
+      action: 'answer',
+      caller: 'worker',
+    });
+    if (decision.decision === 'allow' || decision.decision === 'redact') {
+      const safeUnanswered = result.unanswered
+        .map(note => note.trim())
+        .filter(note => note.length > 0 && secretLabelsInText(note).length === 0);
+      return {
+        answer: draftAnswer,
+        citations,
+        ...(safeUnanswered.length > 0 ? { unanswered: safeUnanswered } : {}),
+        answerRelease: 'allow',
+      };
+    }
+    return {
+      answer: answerForReleaseDecision(decision),
+      answerRelease: 'withheld',
+    };
+  }
+
+  function land(
+    view: DeepReadJobView,
+    result: Awaited<ReturnType<typeof runDeepRead>>,
+    candidates: readonly EvidenceCandidate[],
+    corpusIds: readonly string[],
+    cited: readonly EvidenceCandidate[],
+    citations: readonly DeepReadCitationView[],
+  ): string | undefined {
+    const store = options.inbox();
+    if (!store) return undefined;
     const corpusOf = (candidate: EvidenceCandidate) => corpusIds.find(id => options.lanes()?.registry.get(id)?.trustDomain === candidate.trustDomain) ?? corpusIds[0] ?? '';
     const stored: StoredPrivateAnswer = {
       status: result.citations.length ? 'answered' : 'not_found',
       ...(result.citations.length ? { answer: `${result.answer}\n\n${readFooter(view, result)}` } : {}),
-      citations: [...cited.values()].map(candidate => {
-        const citation = candidate.provenance.citation;
-        const title = conversationCitationTitle(citation?.title, citation?.conversationLabel, citation?.authorLabel);
-        const source = providerSourceLabel(candidate.provenance.sourceItem.provider);
-        return {
-          ...(title ? { title } : {}),
-          ...(source ? { source } : {}),
-          ...(citation?.authoredAt ? { date: citation.authoredAt.slice(0, 10) } : {}),
-        };
-      }),
+      citations: [...citations],
       unanswered: [...result.unanswered],
       leftOut: [],
-      read: [...cited.values()].map(candidate => inboxEvidenceIdentity({ corpusId: corpusOf(candidate), trustDomain: candidate.trustDomain, trustTier: candidate.trustTier, provenance: candidate.provenance })),
+      read: cited.map(candidate => inboxEvidenceIdentity({ corpusId: corpusOf(candidate), trustDomain: candidate.trustDomain, trustTier: candidate.trustTier, provenance: candidate.provenance })),
     };
     const ticket = store.ticket(INBOX_CONNECTION);
     // Recorded and answered in one step, so the inbox's own background answerer never picks it up.
@@ -597,8 +710,14 @@ export function createDeepReadJobs(options: {
         view.finishedAt = now().toISOString(); delete view.estimateSecondsLeft;
         return undefined;
       }
-      const inboxId = land(view, result, reading, corpusIds);
+      const { cited, citations } = citationViewsFor(result, reading);
+      const released = releaseDeepReadDerivative(view, result, reading, citations);
+      const inboxId = land(view, result, reading, corpusIds, cited, citations);
       if (inboxId) view.inboxId = inboxId;
+      if (released.answer !== undefined) view.answer = released.answer;
+      if (released.citations !== undefined) view.citations = released.citations;
+      if (released.unanswered !== undefined) view.unanswered = released.unanswered;
+      if (released.answerRelease !== undefined) view.answerRelease = released.answerRelease;
       view.state = 'done'; view.finishedAt = now().toISOString(); delete view.estimateSecondsLeft;
       if (!inboxId) view.failure = 'The answer could not be saved to Private answers.';
       return result;
@@ -636,6 +755,26 @@ export function createDeepReadJobs(options: {
       return job?.grantsCurrent() ? result : undefined;
     },
     status(id?: string): DeepReadJobView[] {
+      return [...jobs.values()].filter(job => id === undefined || job.view.id === id).reverse().map(deepReadView);
+    },
+    /**
+     * Foreground status wait: holds up to `waitSeconds` (clamped 0..120) for one
+     * job to finish so a calling assistant can receive the bounded derivative
+     * answer without busy-polling. Never cancels or aborts a running read.
+     */
+    async waitStatus(id?: string, waitSeconds?: number): Promise<DeepReadJobView[]> {
+      const clampedSeconds = typeof waitSeconds === 'number' && Number.isFinite(waitSeconds)
+        ? Math.min(120, Math.max(0, Math.floor(waitSeconds)))
+        : 0;
+      if (id && clampedSeconds > 0) {
+        const job = jobs.get(id);
+        if (job && job.completion && (job.view.state === 'reading' || job.view.state === 'answering')) {
+          await Promise.race([
+            job.completion.then(() => undefined, () => undefined),
+            sleep(clampedSeconds * 1000),
+          ]);
+        }
+      }
       return [...jobs.values()].filter(job => id === undefined || job.view.id === id).reverse().map(deepReadView);
     },
     cancel(id: string): boolean {

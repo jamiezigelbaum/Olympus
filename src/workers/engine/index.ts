@@ -3571,7 +3571,9 @@ export function createEmailSourceWorker(options: EmailSourceWorkerOptions = {}):
 
         if (request.method === 'POST' && url.pathname === `${basePath}/source/deep-read/status`) {
           const record = await parseObjectBody(request);
-          return json({ jobs: deepReadJobsOrFail().status(typeof record.id === 'string' ? record.id : undefined) });
+          const id = typeof record.id === 'string' ? record.id : undefined;
+          const waitSeconds = typeof record.wait_seconds === 'number' ? record.wait_seconds : undefined;
+          return json({ jobs: await deepReadJobsOrFail().waitStatus(id, waitSeconds) });
         }
 
         if (request.method === 'POST' && url.pathname === `${basePath}/source/deep-read/cancel`) {

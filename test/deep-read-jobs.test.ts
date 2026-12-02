@@ -231,13 +231,57 @@ describe('deep read jobs', () => {
       model: async () => ({ analyst: analyst([]), promptBytes: 13_500, modelId: 'm' }) });
     const started = await jobs.start('q', { ...set, whole: 'item' });
     expect((await jobs.wait(started.id))?.answer).toContain('heart health');
-    expect(jobs.status(started.id)[0]).toMatchObject({ state: 'done', sectionsDone: 1 });
+    expect(jobs.status(started.id)[0]).toMatchObject({ state: 'done', sectionsDone: 1, answerRelease: 'allow' });
+    expect(jobs.status(started.id)[0]?.answer).toContain('heart health');
+    expect(jobs.status(started.id)[0]?.citations?.length).toBeGreaterThan(0);
     granted = false;
     expect(await jobs.wait(started.id)).toBeUndefined();
     const [view] = jobs.status(started.id);
     expect(view).toMatchObject({ state: 'cancelled', sectionsDone: 0, sectionsTotal: 0, notes: 0,
       choices: { all: { sections: 0, messageCount: 0 } } });
     expect(view?.inboxId).toBeUndefined();
+    expect(view?.answer).toBeUndefined();
+    expect(view?.citations).toBeUndefined();
+    expect(view?.answerRelease).toBeUndefined();
+  });
+
+  test('withholds secret-like text and uncited private text from the bounded deep-read status answer', async () => {
+    const { stores: deepStores, lanes } = fixture(() => 'body');
+    const secretAnalyst: Analyst = {
+      async analyze(pack) {
+        const first = pack.candidates[0]!;
+        return {
+          answer: 'Found api_key=ABCDEFGHIJKLMNOPQRSTUV in the document.',
+          citations: [{ provenance: first.provenance, claim: 'Found api_key=ABCDEFGHIJKLMNOPQRSTUV in the document.' }],
+          unanswered: [],
+        };
+      },
+    };
+    const jobsSecret = createDeepReadJobs({
+      stores: () => deepStores, lanes: () => lanes, inbox: () => inbox(),
+      model: async () => ({ analyst: secretAnalyst, promptBytes: 13_500, modelId: 'm' }),
+    });
+    const secretStart = await jobsSecret.start('key?', { ...set, whole: 'item' });
+    const secretDone = await settled(jobsSecret, secretStart.id);
+    expect(secretDone.state).toBe('done');
+    expect(secretDone.answerRelease).toBe('withheld');
+    expect(secretDone.answer).not.toContain('ABCDEFGHIJKLMNOPQRSTUV');
+    expect(secretDone.citations).toBeUndefined();
+
+    const uncitedAnalyst: Analyst = {
+      async analyze() {
+        return { answer: 'Uncited private claim that must not leak.', citations: [], unanswered: [] };
+      },
+    };
+    const jobsUncited = createDeepReadJobs({
+      stores: () => deepStores, lanes: () => lanes, inbox: () => inbox(),
+      model: async () => ({ analyst: uncitedAnalyst, promptBytes: 13_500, modelId: 'm' }),
+    });
+    const uncitedStart = await jobsUncited.start('missing?', { ...set, whole: 'item' });
+    const uncitedDone = await settled(jobsUncited, uncitedStart.id);
+    expect(uncitedDone.state).toBe('done');
+    expect(uncitedDone.answerRelease).toBe('not_found');
+    expect(uncitedDone.answer).not.toContain('Uncited private claim');
   });
 });
 
@@ -329,8 +373,14 @@ describe('deep read through the engine route and the operation', () => {
     const started = await start.handler(ctx, { question: 'heart?', selected_item: set.selected_item, whole: 'conversation' }) as { job: { id: string; items: number } };
     expect(started.job.items).toBe(16);
     const status = operations.find(o => o.name === 'source_deep_read_status')!;
-    const listed = await status.handler(ctx, { id: started.job.id }) as { jobs: Array<{ id: string }> };
+    const listed = await status.handler(ctx, { id: started.job.id, wait_seconds: 5 }) as {
+      jobs: Array<{ id: string; state: string; answer?: string; citations?: unknown[]; answerRelease?: string }>;
+    };
     expect(listed.jobs.map(job => job.id)).toEqual([started.job.id]);
+    expect(listed.jobs[0]).toMatchObject({ state: 'done', answerRelease: 'allow' });
+    expect(listed.jobs[0]?.answer).toContain('heart health');
+    expect(listed.jobs[0]?.citations?.length).toBeGreaterThan(0);
+    await expect(status.handler(ctx, { id: started.job.id, wait_seconds: 500 })).rejects.toThrow();
     await expect(start.handler(ctx, { question: 'q', selected_item: set.selected_item, whole: 'folder' })).rejects.toThrow();
   });
 });
@@ -341,8 +391,10 @@ describe('deep read on the remote surface', () => {
     const job = { id: 'dr_abcdefghij', state: 'reading', question: 'secret question', setLabel: 'Wellness', items: 16, unreadable: 1, sectionsTotal: 4, sectionsDone: 1, notes: 2, model: 'qwen', startedAt: 'x', estimateSecondsLeft: 60, waitingOn: 'privacy checks' };
     const started = remoteOperationOutput('source_deep_read', { job }, {}) as Record<string, unknown>;
     expect(started).toEqual({ job: { id: 'dr_abcdefghij', state: 'reading', sectionsTotal: 4, sectionsDone: 1, estimateSecondsLeft: 60, waitingOn: 'privacy checks' }, answerLandsIn: "Olympus Private answers on the owner's computer" });
-    const listed = JSON.stringify(remoteOperationOutput('source_deep_read_status', { jobs: [{ ...job, state: 'done', inboxId: 'q1' }] }, {}));
-    for (const hidden of ['secret question', 'Wellness', 'qwen', 'q1', '"items"']) expect(listed).not.toContain(hidden);
+    const listed = JSON.stringify(remoteOperationOutput('source_deep_read_status', {
+      jobs: [{ ...job, state: 'done', inboxId: 'q1', answer: 'BOUNDED PRIVATE ANSWER', citations: [{ title: 'Tax 2024' }], answerRelease: 'allow' }],
+    }, {}));
+    for (const hidden of ['secret question', 'Wellness', 'qwen', 'q1', '"items"', 'BOUNDED PRIVATE ANSWER', 'Tax 2024', 'answerRelease']) expect(listed).not.toContain(hidden);
     expect(remoteOutputSchema('source_deep_read')).toBeDefined();
     expect(() => remoteOperationOutput('source_deep_read', { job: { id: 'nope', state: 'reading' } }, {})).toThrow();
   });

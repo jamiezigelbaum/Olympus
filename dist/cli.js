@@ -152497,18 +152497,23 @@ class EmailClient {
     if (!this.config.email.enabled)
       throw new OperationError("email_not_configured", "Private source worker is disabled.");
     const path = options.action === "start" ? "" : `/${options.action}`;
+    const waitSeconds = options.action === "status" && typeof options.waitSeconds === "number" && Number.isFinite(options.waitSeconds) ? Math.min(120, Math.max(0, Math.floor(options.waitSeconds))) : undefined;
     const body = options.action === "start" ? { question: options.question, set: {
       selected_item: sourceItemReadSelectedItem(options.selectedItem),
       whole: options.whole ?? "item",
       ...options.after ? { after: options.after } : {},
       ...options.before ? { before: options.before } : {},
       ...options.read ? { read: options.read } : {}
-    } } : { ...options.id ? { id: options.id } : {} };
+    } } : {
+      ...options.id ? { id: options.id } : {},
+      ...waitSeconds !== undefined && waitSeconds > 0 ? { wait_seconds: waitSeconds } : {}
+    };
+    const requestTimeoutMs = waitSeconds !== undefined && waitSeconds > 0 ? Math.max(30000, (waitSeconds + 15) * 1000) : undefined;
     const response = asRecord15(await this.transport.requestJson(`${this.config.email.baseUrl}/source/deep-read${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body)
-    }));
+    }, requestTimeoutMs !== undefined ? { timeoutMs: requestTimeoutMs } : undefined));
     assertNoRawEmailFields(response);
     assertNoSourceIndexOperationalLeakFields(response);
     return response;
@@ -170339,15 +170344,15 @@ var init_operations = __esm(() => {
       name: "source_deep_read",
       cliHints: { name: "source deep read" },
       description: [
-        "Read ALL of one document, or one whole group, channel or chat, with the owner's private model, then answer the question from what it read.",
-        "For questions a search alone answers poorly: a topic discussed over many messages, days or years, or facts spread through a long file.",
-        'Pass the selected_item of a search hit from source_index_search, whole="conversation" for its whole chat (optionally after/before as ISO dates) or whole="item" for that document.',
+        "Read ALL of one document, or one whole group, channel or chat, with the owner's private model, then extract a small bounded, secret-scanned answer to the question without exposing raw source text.",
+        "For questions a quick RAG search answers poorly: facts spread through a long PDF (such as a tax return or lab report) or a topic discussed over many messages.",
+        'Pass an entry from source_answer.evidence or the selected_item of a source_index_search hit, whole="item" for that document (default) or whole="conversation" for its whole chat (optionally after/before as ISO dates).',
         `A long chat is priced two ways before it starts: every message, or only the days that mention the question (a day either side). The full read runs when it fits in 15 minutes, else the relevant-days read; read="all" or read="relevant_days" picks one. Show the owner the job's choiceSummary as is.`,
-        "Runs in the background on the owner's computer and lands in Private answers; this returns the job with its progress. Check it with source_deep_read_status."
+        `Runs on the owner's private model and saves in Private answers; call source_deep_read_status with id and wait_seconds (e.g. 60) to collect the bounded answer once state is "done".`
       ].join(" "),
       params: {
         question: { type: "string", required: true, description: "The question to answer from the whole set." },
-        selected_item: { type: "object", required: true, description: "The selected_item of a source_index_search hit; identifiers only." },
+        selected_item: { type: "object", required: true, description: "An entry from source_answer.evidence or the selected_item of a source_index_search hit; identifiers only." },
         whole: { type: "string", description: `"conversation" (the hit's whole chat, group or channel) or "item" (that document; default).` },
         after: { type: "string", description: "For a conversation: only messages authored on or after this ISO date." },
         before: { type: "string", description: "For a conversation: only messages authored before this ISO date." },
@@ -170378,9 +170383,10 @@ var init_operations = __esm(() => {
     {
       name: "source_deep_read_status",
       cliHints: { name: "source deep read status" },
-      description: "Progress of deep reads started with source_deep_read: sections read, time left, what it is waiting on, and where the answer landed. Pass cancel=true with an id to stop one.",
+      description: 'Progress and bounded derivative result of deep reads started with source_deep_read. Pass id and wait_seconds (0–120) to wait for a running job to finish and return its small bounded, secret-scanned answer and citations when state is "done" (never raw document content). Pass cancel=true with an id to stop one.',
       params: {
         id: { type: "string", description: "One deep read's id; all recent ones when absent." },
+        wait_seconds: { type: "number", description: "Optional seconds (0–120) to wait for the named job to finish before returning its current status and bounded answer." },
         cancel: { type: "boolean", description: "Stop the deep read named by id." }
       },
       mutating: false,
@@ -170390,7 +170396,19 @@ var init_operations = __esm(() => {
         const cancel = optionalBoolean2(params.cancel, "cancel");
         if (cancel && !id)
           throw new OperationError("invalid_params", "cancel needs the id of a deep read.");
-        return ctx.email.sourceDeepRead({ action: cancel ? "cancel" : "status", ...id ? { id } : {} });
+        const rawWait = params.wait_seconds;
+        let waitSeconds;
+        if (rawWait !== undefined) {
+          if (typeof rawWait !== "number" || !Number.isFinite(rawWait) || rawWait < 0 || rawWait > 120) {
+            throw new OperationError("invalid_params", "wait_seconds must be a number from 0 to 120.");
+          }
+          waitSeconds = Math.floor(rawWait);
+        }
+        return ctx.email.sourceDeepRead({
+          action: cancel ? "cancel" : "status",
+          ...id ? { id } : {},
+          ...waitSeconds !== undefined && !cancel ? { waitSeconds } : {}
+        });
       }
     },
     {
@@ -202085,7 +202103,16 @@ import { dirname as dirname110 } from "node:path";
 function deepReadView(job) {
   if (job.grantsCurrent())
     return { ...job.view };
-  const { inboxId: _inboxId, estimateSecondsLeft: _eta, waitingOn: _waiting, ...view } = job.view;
+  const {
+    inboxId: _inboxId,
+    estimateSecondsLeft: _eta,
+    waitingOn: _waiting,
+    answer: _answer,
+    citations: _citations,
+    unanswered: _unanswered,
+    answerRelease: _answerRelease,
+    ...view
+  } = job.view;
   return {
     ...view,
     state: "cancelled",
@@ -202352,10 +202379,7 @@ function createDeepReadJobs(options) {
   const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const jobs = new Map;
   const paces = paceBook(options.paceFile);
-  function land(view, result, candidates, corpusIds) {
-    const store = options.inbox();
-    if (!store)
-      return;
+  function citationViewsFor(result, candidates) {
     const cited = new Map;
     for (const citation of result.citations) {
       const local = citation.provenance.sourceItem.localItemId;
@@ -202363,25 +202387,96 @@ function createDeepReadJobs(options) {
       if (candidate && !cited.has(local))
         cited.set(local, candidate);
     }
+    const citedList = [...cited.values()];
+    const citations = citedList.map((candidate) => {
+      const citation = candidate.provenance.citation;
+      const title = conversationCitationTitle(citation?.title, citation?.conversationLabel, citation?.authorLabel);
+      const source = providerSourceLabel(candidate.provenance.sourceItem.provider);
+      return {
+        ...title ? { title } : {},
+        ...source ? { source } : {},
+        ...citation?.authoredAt ? { date: citation.authoredAt.slice(0, 10) } : {}
+      };
+    });
+    return { cited: citedList, citations };
+  }
+  function releaseDeepReadDerivative(view, result, candidates, citations) {
+    const footer = readFooter(view, result);
+    if (result.citations.length === 0) {
+      if (secretLabelsInText(result.answer).length > 0) {
+        return {
+          answer: answerForReleaseDecision({
+            decision: "deny",
+            reasons: ["s5_secret_denied_from_ordinary_output"],
+            requiredApproval: "s5_secret_use"
+          }),
+          answerRelease: "withheld"
+        };
+      }
+      return {
+        answer: `${WITHHELD_ANSWERS.noAnswerInText}
+
+${footer}`,
+        answerRelease: "not_found"
+      };
+    }
+    const facts = result.citations.flatMap((citation, index) => {
+      const local = citation.provenance.sourceItem.localItemId;
+      const candidate = candidates.find((c) => c.provenance.sourceItem.localItemId === local);
+      const trustTier = candidate?.trustTier ?? "S4";
+      const trustDomain = candidate?.trustDomain ?? "secure_local";
+      const claim = citation.claim.trim();
+      if (!claim)
+        return [];
+      const sensitivity = buildSourceSensitivity({ trustTier, trustDomain });
+      return [createStructuredEvidenceFact({
+        factId: `deep-read-${view.id}-${index + 1}`,
+        claim,
+        sourceProvenance: [citation.provenance],
+        sensitivity,
+        confidence: "medium",
+        extractionKind: "paraphrase",
+        ...trustTier !== "S5" ? { releaseSurface: "castor_answer" } : {}
+      })];
+    });
+    const draftAnswer = `${plainTrustWords(result.answer)}
+
+${footer}`;
+    const decision = evaluateReleaseGate({
+      facts,
+      draftAnswer,
+      destination: "calling_agent",
+      action: "answer",
+      caller: "worker"
+    });
+    if (decision.decision === "allow" || decision.decision === "redact") {
+      const safeUnanswered = result.unanswered.map((note) => note.trim()).filter((note) => note.length > 0 && secretLabelsInText(note).length === 0);
+      return {
+        answer: draftAnswer,
+        citations,
+        ...safeUnanswered.length > 0 ? { unanswered: safeUnanswered } : {},
+        answerRelease: "allow"
+      };
+    }
+    return {
+      answer: answerForReleaseDecision(decision),
+      answerRelease: "withheld"
+    };
+  }
+  function land(view, result, candidates, corpusIds, cited, citations) {
+    const store = options.inbox();
+    if (!store)
+      return;
     const corpusOf = (candidate) => corpusIds.find((id) => options.lanes()?.registry.get(id)?.trustDomain === candidate.trustDomain) ?? corpusIds[0] ?? "";
     const stored = {
       status: result.citations.length ? "answered" : "not_found",
       ...result.citations.length ? { answer: `${result.answer}
 
 ${readFooter(view, result)}` } : {},
-      citations: [...cited.values()].map((candidate) => {
-        const citation = candidate.provenance.citation;
-        const title = conversationCitationTitle(citation?.title, citation?.conversationLabel, citation?.authorLabel);
-        const source = providerSourceLabel(candidate.provenance.sourceItem.provider);
-        return {
-          ...title ? { title } : {},
-          ...source ? { source } : {},
-          ...citation?.authoredAt ? { date: citation.authoredAt.slice(0, 10) } : {}
-        };
-      }),
+      citations: [...citations],
       unanswered: [...result.unanswered],
       leftOut: [],
-      read: [...cited.values()].map((candidate) => inboxEvidenceIdentity({ corpusId: corpusOf(candidate), trustDomain: candidate.trustDomain, trustTier: candidate.trustTier, provenance: candidate.provenance }))
+      read: cited.map((candidate) => inboxEvidenceIdentity({ corpusId: corpusOf(candidate), trustDomain: candidate.trustDomain, trustTier: candidate.trustTier, provenance: candidate.provenance }))
     };
     const ticket = store.ticket(INBOX_CONNECTION);
     const ref = store.record(ticket, { retainEachAsk: true, question: `${view.read === "all" ? "Read all of" : "Read the days that mention this in"} ${view.setLabel}: ${view.question}`, surface: "remote", state: "waiting" });
@@ -202519,9 +202614,19 @@ ${readFooter(view, result)}` } : {},
         delete view.estimateSecondsLeft;
         return;
       }
-      const inboxId = land(view, result, reading, corpusIds);
+      const { cited, citations } = citationViewsFor(result, reading);
+      const released = releaseDeepReadDerivative(view, result, reading, citations);
+      const inboxId = land(view, result, reading, corpusIds, cited, citations);
       if (inboxId)
         view.inboxId = inboxId;
+      if (released.answer !== undefined)
+        view.answer = released.answer;
+      if (released.citations !== undefined)
+        view.citations = released.citations;
+      if (released.unanswered !== undefined)
+        view.unanswered = released.unanswered;
+      if (released.answerRelease !== undefined)
+        view.answerRelease = released.answerRelease;
       view.state = "done";
       view.finishedAt = now().toISOString();
       delete view.estimateSecondsLeft;
@@ -202567,6 +202672,23 @@ ${readFooter(view, result)}` } : {},
     status(id) {
       return [...jobs.values()].filter((job) => id === undefined || job.view.id === id).reverse().map(deepReadView);
     },
+    async waitStatus(id, waitSeconds) {
+      const clampedSeconds = typeof waitSeconds === "number" && Number.isFinite(waitSeconds) ? Math.min(120, Math.max(0, Math.floor(waitSeconds))) : 0;
+      if (id && clampedSeconds > 0) {
+        const job = jobs.get(id);
+        if (job && job.completion && (job.view.state === "reading" || job.view.state === "answering")) {
+          await Promise.race([
+            job.completion.then(() => {
+              return;
+            }, () => {
+              return;
+            }),
+            sleep(clampedSeconds * 1000)
+          ]);
+        }
+      }
+      return [...jobs.values()].filter((job) => id === undefined || job.view.id === id).reverse().map(deepReadView);
+    },
     cancel(id) {
       const job = jobs.get(id);
       if (!job || job.view.state === "done" || job.view.state === "failed" || job.view.state === "cancelled")
@@ -202582,7 +202704,9 @@ var init_deep_read_jobs = __esm(() => {
   init_deep_read_refused();
   init_deep_read();
   init_parent_label();
+  init_opsec();
   init_remote_result();
+  init_types();
   init_local_private_answers();
   init_answer_activity();
   init_router();
@@ -232506,7 +232630,9 @@ function createEmailSourceWorker(options = {}) {
         }
         if (request.method === "POST" && url.pathname === `${basePath}/source/deep-read/status`) {
           const record = await parseObjectBody(request);
-          return json({ jobs: deepReadJobsOrFail().status(typeof record.id === "string" ? record.id : undefined) });
+          const id = typeof record.id === "string" ? record.id : undefined;
+          const waitSeconds = typeof record.wait_seconds === "number" ? record.wait_seconds : undefined;
+          return json({ jobs: await deepReadJobsOrFail().waitStatus(id, waitSeconds) });
         }
         if (request.method === "POST" && url.pathname === `${basePath}/source/deep-read/cancel`) {
           const record = await parseObjectBody(request);

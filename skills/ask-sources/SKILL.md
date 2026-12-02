@@ -70,9 +70,14 @@ Use Olympus source tools, not raw stores.
   pass checked excerpts only. Those documents are fully indexed; the quick pass
   only fitted top-matching excerpts into one prompt. If key figures are still
   missing from a specific long document (for example a multi-page tax return or
-  lab report), say plainly that the quick pass only checked excerpts and offer
-  (or start) `source_deep_read` on that document, or ask a targeted follow-up
-  with `selected_items`.
+  lab report), start `source_deep_read` on that document (passing its entry from
+  `source_answer.evidence` or a `source_index_search` hit's `selected_item` with
+  `whole: "item"`), then call `source_deep_read_status` with `id` and
+  `wait_seconds: 60` (and `timeoutMs: 120000`). The private model reads the full
+  document locally and returns only the small bounded, secret-scanned `answer`
+  and `citations` once `state` is `"done"` — zero raw document text is exposed.
+  If it is still reading after 60s, either wait one more round or report its
+  progress and estimate.
 - When a broad multi-year or multi-record question (such as "each of the last
   five years") comes back with some years answered and others missing, do not
   stop at "no usable figure found" when the missing records likely exist in an
@@ -108,7 +113,7 @@ Use Olympus source tools, not raw stores.
   sources say, call the Olympus source tools directly.
 After a search, read a long hit with `source_item_read` before answering from it, passing its `selected_item` and following `nextPage` as needed.
 For a Private hit, ask `source_answer` with `selected_items` instead.
-When the answer needs a whole long document or a long stretch of a chat (a topic discussed over many messages, days or years), start `source_deep_read` with the question and a search hit's `selected_item` (`whole: "conversation"` for its whole group or channel, with `after`/`before` to narrow years). The owner's private model reads all of it in the background and the answer lands in Olympus Private answers; show the user the job's `choiceSummary` as is (both estimates: every message, or only the days that mention the question, and which one runs) and where to find the answer, and check with `source_deep_read_status`. If they want the other read, start again with `read: "all"` or `read: "relevant_days"`. A relevant-days answer says how much it left unread; offer the full read when that matters. Don't start one for a question a search already answers.
+When the answer needs a whole long document or a long stretch of a chat (a topic discussed over many messages, days or years), start `source_deep_read` with the question and either an entry from `source_answer.evidence` or a search hit's `selected_item` (`whole: "item"` for that document, or `whole: "conversation"` for its whole group or channel, with `after`/`before` to narrow years). The owner's private model reads all of it locally (zero raw document text is exposed) and saves it in Olympus Private answers; call `source_deep_read_status` with `id` and `wait_seconds: 60` (and `timeoutMs: 120000`) to collect the small bounded, secret-scanned `answer` and `citations` once `state` is `"done"`. For long chats or reads still running, show the user the job's `choiceSummary` as is (both estimates: every message, or only the days that mention the question, and which one runs) and progress. If they want the other read, start again with `read: "all"` or `read: "relevant_days"`. A relevant-days answer says how much it left unread; offer the full read when that matters. Don't start one for a question a search already answers.
 If the read says `reading_on_demand`, Olympus only had the file's name and is reading it now; read again after `etaSeconds`. `on_demand_capped` means this item's on-demand reads are used up; say so.
 
 - `source_index_search` is for safe result cards, locator lookups, and
