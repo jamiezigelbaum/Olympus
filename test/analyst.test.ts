@@ -1587,4 +1587,74 @@ describe('Analyst capability', () => {
 
     expect(calls[0]!.prompt).toContain('source: X bookmarks');
   });
+
+  test('reconcileCitations matches Markdown emphasis and semicolon-delimited clauses', async () => {
+    const items = [
+      candidate('lab-1', ['Total cholesterol 195 mg/dL on 2026-11-19.']),
+      candidate('lab-2', ['Total cholesterol 204 mg/dL on 2026-05-26.']),
+    ];
+    const answer = '**2026-11-19:** Total cholesterol **195 mg/dL**; **2026-05-26:** Total cholesterol **204 mg/dL**.';
+    const { model } = fakeModel(JSON.stringify({
+      answer,
+      citations: [
+        { evidence: 1, claim: '2026-11-19: Total cholesterol 195 mg/dL.' },
+        { evidence: 2, claim: '2026-05-26: Total cholesterol 204 mg/dL.' },
+      ],
+      unanswered: [],
+      sufficient: true,
+    }));
+    const analyst = createAnalyst(model);
+    const result = await analyst.analyze(pack('List my recent cholesterol results.', items), { localOnly: true });
+
+    expect(result.answer).toBe(answer);
+    expect(result.citations).toHaveLength(2);
+    expect(result.unanswered).toEqual([]);
+  });
+
+  test('audited answer runs one bounded citation-alignment pass when fold drops every citation', async () => {
+    const items = [
+      candidate('lab-1', ['Cholesterol 195 mg/dL on 2026-11-19.'], { tier: 'S4', domain: 'secure_local' }),
+      candidate('lab-2', ['Cholesterol 204 mg/dL on 2026-05-26.'], { tier: 'S4', domain: 'secure_local' }),
+    ];
+    const answer = [
+      'Here are your recent cholesterol results.',
+      'Your November 2026 lab showed total cholesterol of 195 mg/dL.',
+      'Your May 2026 lab showed total cholesterol of 204 mg/dL.',
+      'Both tests were recorded in your lab files.',
+      'No other recent dates were listed.',
+      'Values are reported in mg/dL.',
+    ].join(' ');
+    let step = 0;
+    const { model, calls } = fakeModel(() => {
+      step += 1;
+      if (step <= 2) {
+        // Draft and audit both cite [1] with a paraphrased claim on a 6-sentence answer.
+        return JSON.stringify({
+          answer,
+          citations: [{ evidence: 1, claim: 'Cholesterol was 195 mg/dL in Nov 2026.' }],
+          unanswered: [],
+          sufficient: true,
+        });
+      }
+      // Alignment pass copies the exact sentence from answer, and attempts to sneak in uncited [2].
+      return JSON.stringify({
+        answer,
+        citations: [
+          { evidence: 1, claim: 'Your November 2026 lab showed total cholesterol of 195 mg/dL.' },
+          { evidence: 2, claim: 'Your May 2026 lab showed total cholesterol of 204 mg/dL.' },
+        ],
+        unanswered: [],
+        sufficient: true,
+      });
+    });
+    const analyst = createAnalyst(model, { auditSuspiciousDrafts: true, evidenceFormat: 'compact' });
+    const result = await analyst.analyze(pack('Give me my recent cholesterol results.', items), { localOnly: true });
+
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.prompt).toContain('Cited evidence headers:');
+    // Keeps aligned citation [1], rejects newly introduced evidence [2] not in pre-fold citations.
+    expect(result.citations).toHaveLength(1);
+    expect(result.citations[0]!.provenance.sourceItem.providerItemId).toBe('lab-1');
+    expect(result.unanswered).toEqual([]);
+  });
 });

@@ -28943,8 +28943,29 @@ function createAnalyst(model, createOptions = {}) {
           ...bounded ? { responseSchema: analystResponseSchema(auditMaxOutputChars) } : {}
         });
         parsed = parseAnalystModelOutput(auditCompletion.text) ?? parsed;
+        const preFoldParsed = parsed;
         citedBeforeFold = hasGroundedPartialAnswer(parsed, pack);
         parsed = parsed ? foldCitationClaimsIntoAnswer(parsed, pack.candidates.length) : null;
+        if (citedBeforeFold && preFoldParsed && parsed && parsed.citations.length === 0 && parsed.answer.trim().length > 0) {
+          const allowedEvidence = new Set(preFoldParsed.citations.filter((citation) => citation.evidence >= 1 && citation.evidence <= pack.candidates.length).map((citation) => citation.evidence));
+          const alignmentCompletion = await model.complete({
+            ...base,
+            system: withAuthorRule(ANALYST_AUDIT_SYSTEM, pack),
+            prompt: buildCitationAlignmentPrompt(pack, preFoldParsed, allowedEvidence),
+            maxOutputChars: auditMaxOutputChars,
+            ...bounded ? { responseSchema: analystResponseSchema(auditMaxOutputChars) } : {}
+          });
+          const aligned = parseAnalystModelOutput(alignmentCompletion.text);
+          if (aligned) {
+            const boundedAligned = {
+              ...aligned,
+              citations: aligned.citations.filter((citation) => allowedEvidence.has(citation.evidence))
+            };
+            const reconciled = foldCitationClaimsIntoAnswer(boundedAligned, pack.candidates.length);
+            if (reconciled.citations.length > 0)
+              parsed = reconciled;
+          }
+        }
       }
       const citations = mapCitations(parsed?.citations ?? [], pack.candidates);
       const unanswered = foldCoverageGaps(pack, [
@@ -29182,6 +29203,28 @@ function amountsMissingFrom(rawAnswer, rawEvidence) {
       missing.push(amount);
   }
   return missing;
+}
+function buildCitationAlignmentPrompt(pack, draft, allowedEvidence) {
+  const headers = [...allowedEvidence].sort((left, right) => left - right).flatMap((number) => {
+    const candidate = pack.candidates[number - 1];
+    return candidate ? [formatCompactCandidate(candidate, number, undefined, null)] : [];
+  });
+  return [
+    `Question: ${pack.question}`,
+    "",
+    AUDIT_DRAFT_HEADING,
+    JSON.stringify(draft),
+    "",
+    "Cited evidence headers:",
+    headers.join(`
+
+`),
+    "",
+    'The draft JSON cited valid evidence numbers, but none of its citation "claim" strings matched a sentence in "answer" word for word.',
+    'Keep the grounded answer and only evidence numbers already cited in the draft JSON, and return the JSON with each citation "claim" copied word for word as one exact sentence from "answer" (no paraphrasing, no extra words).',
+    "Do not invent facts, names, dates, values, or new evidence numbers."
+  ].join(`
+`);
 }
 function buildAnalystAuditPrompt(pack, draft, includeLocalPrivateProvenance, compactChars, unseen = [], notes = []) {
   const versions = candidateVersionNotes(pack);
@@ -29577,20 +29620,33 @@ function sentenceTexts(text) {
   }
   return sentences.map((tokens) => tokens.join(" "));
 }
+function stripMarkdownEmphasis(text) {
+  return text.split("**").join("").split("__").join("");
+}
 function canonicalSentenceKey(sentence) {
-  const stripped = stripCitationBrackets(sentence);
+  const stripped = stripCitationBrackets(stripMarkdownEmphasis(sentence));
   return stripped.endsWith(".") ? stripped.slice(0, -1) : stripped;
+}
+function addSentenceKeyVariants(keys, raw) {
+  const key = canonicalSentenceKey(raw);
+  if (!key)
+    return;
+  keys.push(key);
+  const withoutList = stripLeadingListPrefix(key);
+  if (withoutList)
+    keys.push(withoutList);
 }
 function sentenceKeys(text) {
   const keys = [];
   for (const sentence of sentenceTexts(text)) {
-    const key = canonicalSentenceKey(sentence);
-    if (!key)
-      continue;
-    keys.push(key);
-    const withoutList = stripLeadingListPrefix(key);
-    if (withoutList)
-      keys.push(withoutList);
+    addSentenceKeyVariants(keys, sentence);
+    if (sentence.includes("; ")) {
+      for (const clause of sentence.split("; ")) {
+        const trimmed = clause.trim();
+        if (trimmed)
+          addSentenceKeyVariants(keys, trimmed);
+      }
+    }
   }
   return keys;
 }

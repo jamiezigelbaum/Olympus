@@ -581,6 +581,7 @@ export function createAnalyst(model: AnalystModel, createOptions: CreateAnalystO
         // may take that citation away when its claim is the answer reworded
         // and cannot be seated; that is a gap to report, never a reason to
         // throw a grounded answer away (#1590).
+        const preFoldParsed = parsed;
         citedBeforeFold = hasGroundedPartialAnswer(parsed, pack);
         // A weaker local model can occasionally put an exact requested value
         // in a valid citation claim while omitting it from the answer field.
@@ -588,6 +589,41 @@ export function createAnalyst(model: AnalystModel, createOptions: CreateAnalystO
         // lane folds only claims bound to an in-range evidence candidate into
         // the user-visible answer.
         parsed = parsed ? foldCitationClaimsIntoAnswer(parsed, pack.candidates.length) : null;
+        // When reconciliation strips every citation from a grounded cited
+        // answer (for example, paraphrased claims on a 5+ sentence answer),
+        // the release gate would withhold the entire non-public answer as
+        // uncited. Run one bounded alignment pass over the already-audited
+        // answer and cited evidence numbers so claims copy exact sentences
+        // verbatim, still enforced by foldCitationClaimsIntoAnswer.
+        if (
+          citedBeforeFold
+          && preFoldParsed
+          && parsed
+          && parsed.citations.length === 0
+          && parsed.answer.trim().length > 0
+        ) {
+          const allowedEvidence = new Set(
+            preFoldParsed.citations
+              .filter((citation) => citation.evidence >= 1 && citation.evidence <= pack.candidates.length)
+              .map((citation) => citation.evidence),
+          );
+          const alignmentCompletion = await model.complete({
+            ...base,
+            system: withAuthorRule(ANALYST_AUDIT_SYSTEM, pack),
+            prompt: buildCitationAlignmentPrompt(pack, preFoldParsed, allowedEvidence),
+            maxOutputChars: auditMaxOutputChars,
+            ...(bounded ? { responseSchema: analystResponseSchema(auditMaxOutputChars) } : {}),
+          });
+          const aligned = parseAnalystModelOutput(alignmentCompletion.text);
+          if (aligned) {
+            const boundedAligned: ParsedModelOutput = {
+              ...aligned,
+              citations: aligned.citations.filter((citation) => allowedEvidence.has(citation.evidence)),
+            };
+            const reconciled = foldCitationClaimsIntoAnswer(boundedAligned, pack.candidates.length);
+            if (reconciled.citations.length > 0) parsed = reconciled;
+          }
+        }
       }
 
       const citations = mapCitations(parsed?.citations ?? [], pack.candidates);
@@ -947,6 +983,32 @@ export function auditNamedAmountCount(prompt: string): number | undefined {
   } catch {
     return 0;
   }
+}
+
+function buildCitationAlignmentPrompt(
+  pack: EvidencePack,
+  draft: ParsedModelOutput,
+  allowedEvidence: ReadonlySet<number>,
+): string {
+  const headers = [...allowedEvidence]
+    .sort((left, right) => left - right)
+    .flatMap((number) => {
+      const candidate = pack.candidates[number - 1];
+      return candidate ? [formatCompactCandidate(candidate, number, undefined, null)] : [];
+    });
+  return [
+    `Question: ${pack.question}`,
+    '',
+    AUDIT_DRAFT_HEADING,
+    JSON.stringify(draft),
+    '',
+    'Cited evidence headers:',
+    headers.join('\n\n'),
+    '',
+    'The draft JSON cited valid evidence numbers, but none of its citation "claim" strings matched a sentence in "answer" word for word.',
+    'Keep the grounded answer and only evidence numbers already cited in the draft JSON, and return the JSON with each citation "claim" copied word for word as one exact sentence from "answer" (no paraphrasing, no extra words).',
+    'Do not invent facts, names, dates, values, or new evidence numbers.',
+  ].join('\n');
 }
 
 function buildAnalystAuditPrompt(
@@ -1559,9 +1621,21 @@ function sentenceTexts(text: string): string[] {
   return sentences.map((tokens) => tokens.join(' '));
 }
 
+function stripMarkdownEmphasis(text: string): string {
+  return text.split('**').join('').split('__').join('');
+}
+
 function canonicalSentenceKey(sentence: string): string {
-  const stripped = stripCitationBrackets(sentence);
+  const stripped = stripCitationBrackets(stripMarkdownEmphasis(sentence));
   return stripped.endsWith('.') ? stripped.slice(0, -1) : stripped;
+}
+
+function addSentenceKeyVariants(keys: string[], raw: string): void {
+  const key = canonicalSentenceKey(raw);
+  if (!key) return;
+  keys.push(key);
+  const withoutList = stripLeadingListPrefix(key);
+  if (withoutList) keys.push(withoutList);
 }
 
 function sentenceKeys(text: string): string[] {
@@ -1572,11 +1646,13 @@ function sentenceKeys(text: string): string[] {
   // the proposition, so all of those stay in the key.
   const keys: string[] = [];
   for (const sentence of sentenceTexts(text)) {
-    const key = canonicalSentenceKey(sentence);
-    if (!key) continue;
-    keys.push(key);
-    const withoutList = stripLeadingListPrefix(key);
-    if (withoutList) keys.push(withoutList);
+    addSentenceKeyVariants(keys, sentence);
+    if (sentence.includes('; ')) {
+      for (const clause of sentence.split('; ')) {
+        const trimmed = clause.trim();
+        if (trimmed) addSentenceKeyVariants(keys, trimmed);
+      }
+    }
   }
   return keys;
 }
