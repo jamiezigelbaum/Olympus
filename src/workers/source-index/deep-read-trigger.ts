@@ -45,7 +45,10 @@ export async function triggerDeepRead(
   if (!options.autoStart) {
     const titles = [...new Set(headSeats.sort((a, b) => a.seat - b.seat).map(({ candidate }) => candidate.provenance.citation?.title ?? 'a document'))];
     if (titles.length === 0) return {};
-    return { refused: 'read_in_part', notice: `Read only in part: ${titles.map(title => `"${title}"`).join(', ')}. To read one in full for this question, ask for source_deep_read on it.` };
+    return {
+      refused: 'read_in_part',
+      notice: `Quick pass checked excerpts only (full documents are indexed): ${titles.map(title => `"${title}"`).join(', ')}. To read one in full for this question, call source_deep_read on it.`,
+    };
   }
   let firstRefusal: DeepReadTriggerResult | undefined;
   for (const { candidate, corpusId } of headSeats) {
@@ -68,7 +71,7 @@ export async function triggerDeepRead(
       if (!(error instanceof DeepReadRefused)) throw error;
       firstRefusal ??= {
         refused: error.code,
-        notice: `"${title}" was read only in part. ${error.message} Use source_deep_read to request the full read.`,
+        notice: `"${title}" was checked by excerpt only (full document is indexed). ${error.message} Use source_deep_read to request the full read.`,
       };
       if (error.code === 'too_long' && error.sectionsTotal !== undefined) onSkippedTooLong?.(error.sectionsTotal);
       if (error.code === 'no_private_model' || error.code === 'model_unavailable') break;

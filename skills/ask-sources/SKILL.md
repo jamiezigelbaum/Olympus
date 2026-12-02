@@ -65,6 +65,20 @@ Use Olympus source tools, not raw stores.
   coverage gaps only when the answer came up empty or clearly incomplete, a
   directly relevant matched file could not be read, a requested source timed
   out or was unavailable, or the user specifically asks about coverage.
+- Never tell the user a document was "only partially readable" or "unreadable"
+  when Olympus reports `deep_read_refused: "read_in_part"` or says the quick
+  pass checked excerpts only. Those documents are fully indexed; the quick pass
+  only fitted top-matching excerpts into one prompt. If key figures are still
+  missing from a specific long document (for example a multi-page tax return or
+  lab report), say plainly that the quick pass only checked excerpts and offer
+  (or start) `source_deep_read` on that document, or ask a targeted follow-up
+  with `selected_items`.
+- When a broad multi-year or multi-record question (such as "each of the last
+  five years") comes back with some years answered and others missing, do not
+  stop at "no usable figure found" when the missing records likely exist in an
+  indexed source: issue targeted sequential follow-up `source_answer` calls
+  (one at a time, e.g. for each missing year or narrowed to the relevant source
+  once identified) before concluding a year is absent.
 - When the result carries `follow_up` (`question`, `options[].label`,
   `options[].narrow`), the first search was weak. Give what was found, ask the
   user `follow_up.question` with the option labels, and on their pick call

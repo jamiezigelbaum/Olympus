@@ -68,12 +68,13 @@ export const RERANK_PASSAGE_CHARS = 12_000;
 // abandoned and the fused order stands. The clock restarts on every progress
 // report, so a large pool of long candidates is scored to the end.
 export const DEFAULT_RERANK_STALL_MS = 10_000;
-export const DEFAULT_RERANK_POOL_SIZE = 30;
+export const DEFAULT_RERANK_POOL_SIZE = 60;
 // The pool is drawn by store strength: every store's leader, then the
-// strongest stores first, up to this many of each store's ranks. On subset L
-// (13 Nov 2026) this recovered 3 documents and 2 paragraphs the even turns
-// left out of a pool of the same size, losing no document.
-export const RERANK_POOL_STORE_DEPTH = 10;
+// strongest stores first, up to this many of each store's ranks. On a
+// multi-source install (15+ corpora), reserving one leader per corpus leaves
+// enough room in a 60-item pool for the top two or three strongest stores to
+// bring up to 20 candidates each into the cross-encoder.
+export const RERANK_POOL_STORE_DEPTH = 20;
 // Seats added to a reranked pool for the best vector rows across stores, by
 // margin over each store's relevance bar, below the bar included: a store's
 // nearest item that its keyword matches crowd out of its own list can still be

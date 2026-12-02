@@ -66,13 +66,13 @@ test('an unanswered long fixture item starts exactly one whole-item job and read
   } finally { f.store.close(); }
 });
 
-test('by default nothing starts: a gap names every head item read only in part', async () => {
+test('by default nothing starts: a gap names every head item checked by excerpt only', async () => {
   const f = await fixture(true);
   try {
     const result = await triggerDeepRead(f.detail, missing, f.jobs);
     expect(result.job).toBeUndefined();
     expect(f.jobs.status()).toHaveLength(0);
-    expect(result.notice).toContain('Read only in part: "');
+    expect(result.notice).toContain('Quick pass checked excerpts only (full documents are indexed): "');
     expect(result.notice).toContain('source_deep_read');
   } finally { f.store.close(); }
 });
@@ -126,7 +126,7 @@ test('when measured pace puts both seats over the limit, the first file and its 
     expect(skipped[0]).toBeLessThanOrEqual(40);
     expect(result.refused).toBe('too_long');
     const title = f.detail.pack.candidates[0]!.provenance.citation!.title!;
-    expect(result.notice).toContain(`"${title}" was read only in part.`);
+    expect(result.notice).toContain(`"${title}" was checked by excerpt only (full document is indexed).`);
     expect(result.notice).toContain(`about ${skipped[0]! * 16} minutes`);
     expect(result.notice).toContain('source_deep_read');
     expect(result.job).toBeUndefined();

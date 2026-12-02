@@ -4769,7 +4769,7 @@ import { existsSync as existsSync8, readFileSync as readFileSync10 } from "node:
 import { isAbsolute as isAbsolute8, join as join12 } from "node:path";
 
 // src/core/evidence-reranker.ts
-var DEFAULT_RERANK_POOL_SIZE = 30;
+var DEFAULT_RERANK_POOL_SIZE = 60;
 
 // node_modules/@huggingface/tokenizers/dist/tokenizers.mjs
 var DictionarySplitter = class {

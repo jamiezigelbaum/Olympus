@@ -27825,7 +27825,7 @@ ${localNotice}`) ? answer.slice(0, -localNotice.length - 2) : answer;
 
 Reading the full item for this question; the answer follows in Private answers. Poll source_deep_read_status with the deep_read id.` : localNotice && record.deep_read_refused === "read_in_part" ? `
 
-Some items were read only in part. To read one in full for this question, use source_deep_read with its read_handle.` : localNotice ? `
+This quick pass checked excerpts of some long documents (the full documents are indexed). To read one in full for this question, use source_deep_read with its read_handle.` : localNotice ? `
 
 The full item was not read: ${reason} Use source_deep_read to request the full read.` : "";
   return { ordinaryAnswer, remoteNotice, job };
@@ -54823,7 +54823,7 @@ function rerankPoolSize(reranker, maxResults) {
   const pool = Number.isFinite(reranker.poolSize) ? Math.floor(reranker.poolSize) : DEFAULT_RERANK_POOL_SIZE;
   return Math.max(Math.floor(maxResults), Math.min(MAX_RERANK_POOL_SIZE, pool));
 }
-var RERANK_PASSAGE_CHARS = 12000, DEFAULT_RERANK_STALL_MS = 1e4, DEFAULT_RERANK_POOL_SIZE = 30, RERANK_POOL_STORE_DEPTH = 10, DEFAULT_RERANK_POOL_SEMANTIC_SEATS = 6, SEMANTIC_POOL_SEATS_ENV = "OLYMPUS_SEMANTIC_POOL_SEATS", DEFAULT_SEMANTIC_ROWS_PER_STORE = 3, SEMANTIC_ROWS_PER_STORE_ENV = "OLYMPUS_SEMANTIC_ROWS_PER_STORE", outcomeCounts, counted = (result) => {
+var RERANK_PASSAGE_CHARS = 12000, DEFAULT_RERANK_STALL_MS = 1e4, DEFAULT_RERANK_POOL_SIZE = 60, RERANK_POOL_STORE_DEPTH = 20, DEFAULT_RERANK_POOL_SEMANTIC_SEATS = 6, SEMANTIC_POOL_SEATS_ENV = "OLYMPUS_SEMANTIC_POOL_SEATS", DEFAULT_SEMANTIC_ROWS_PER_STORE = 3, SEMANTIC_ROWS_PER_STORE_ENV = "OLYMPUS_SEMANTIC_ROWS_PER_STORE", outcomeCounts, counted = (result) => {
   outcomeCounts[result.audit.outcome] += 1;
   return result;
 }, MAX_RERANK_POOL_SIZE = 400, systemTimers;
@@ -113733,7 +113733,7 @@ function questionHasTemporalIntent(input) {
 }
 function hasTemporalIntent(value) {
   const normalized = value.toLowerCase();
-  return /\b(recent|latest|newest|current|most\s+recent)\b/.test(normalized) || /\blast\s+(\d+|few|couple|several|one|two|three|four|five|six|seven|eight|nine|ten)\b/.test(normalized) || /\bjust\s+(got|get|received|receive|arrived|arrive|came|come|sent|send|landed|land)\b/.test(normalized) || /\bright\s+now\b/.test(normalized) || /\btoday\b/.test(normalized) || /\b(seconds?|minutes?|moments?|hours?)\s+ago\b/.test(normalized);
+  return /\b(recent|latest|newest|current|most\s+recent)\b/.test(normalized) || /\blast\s+(\d+|few|couple|several|one|two|three|four|five|six|seven|eight|nine|ten)\b(?!\s+years?\b)/.test(normalized) || /\bjust\s+(got|get|received|receive|arrived|arrive|came|come|sent|send|landed|land)\b/.test(normalized) || /\bright\s+now\b/.test(normalized) || /\btoday\b/.test(normalized) || /\b(seconds?|minutes?|moments?|hours?)\s+ago\b/.test(normalized);
 }
 function asciiWordTokens(value) {
   const tokens = [];
@@ -114280,7 +114280,10 @@ async function triggerDeepRead(detail, result, jobs, onSkippedTooLong, options =
     const titles = [...new Set(headSeats.sort((a, b) => a.seat - b.seat).map(({ candidate }) => candidate.provenance.citation?.title ?? "a document"))];
     if (titles.length === 0)
       return {};
-    return { refused: "read_in_part", notice: `Read only in part: ${titles.map((title) => `"${title}"`).join(", ")}. To read one in full for this question, ask for source_deep_read on it.` };
+    return {
+      refused: "read_in_part",
+      notice: `Quick pass checked excerpts only (full documents are indexed): ${titles.map((title) => `"${title}"`).join(", ")}. To read one in full for this question, call source_deep_read on it.`
+    };
   }
   let firstRefusal;
   for (const { candidate, corpusId } of headSeats) {
@@ -114309,7 +114312,7 @@ async function triggerDeepRead(detail, result, jobs, onSkippedTooLong, options =
         throw error;
       firstRefusal ??= {
         refused: error.code,
-        notice: `"${title}" was read only in part. ${error.message} Use source_deep_read to request the full read.`
+        notice: `"${title}" was checked by excerpt only (full document is indexed). ${error.message} Use source_deep_read to request the full read.`
       };
       if (error.code === "too_long" && error.sectionsTotal !== undefined)
         onSkippedTooLong?.(error.sectionsTotal);
@@ -116901,7 +116904,7 @@ async function readPrivateEvidenceItem(input) {
     return;
   return content.chunks;
 }
-var DEFAULT_MAX_RESULTS = 24, MAX_EVIDENCE_CANDIDATES = 48, DEFAULT_EVIDENCE_BYTE_BUDGET = 40000, CLOUD_ANALYST_PROMPT_BYTES, TEMPORAL_INTENT_MIN_RESULTS = 8, DEFAULT_MAX_CHARS_PER_CANDIDATE = 3000, DEFAULT_TRUSTED_ANALYST_TIMEOUT_MS = 60000, DEFAULT_LOCAL_ANALYST_TIMEOUT_MS = 60000, DEFAULT_CLOUD_ANALYST_TIMEOUT_MS = 60000, DEFAULT_SELF_HEAL_MAX_MS = 20000, DEFAULT_ON_DEMAND_READ_WAIT_MS = 20000, ON_DEMAND_READ_POLL_MS = 1000, MIN_PROPORTIONAL_PICK_BYTES = 200, MIN_FITTED_BYTES_PER_CANDIDATE = 600, HEAD_SEAT_SHARES = 2, MAX_FITTED_ITEM_GAP_BYTES = 256, promptFitNotes, EMPTY_ROUTE_MESSAGE = "Sovereignty analyst route is empty", EXHAUSTED_ROUTE_MESSAGE = "Sovereignty analyst fallback chain exhausted", MAX_SAFE_REASON_CHARS = 300, TrustedAnalystTimeoutError, RELEASED_EVIDENCE_LABEL_FIELDS, RELEASED_EXCERPT_MAX_CHARS = 1500, PRIVATE_EVIDENCE_MAX_RESULTS = 12, PRIVATE_DEPTH_MAX_PASSAGES = 24, PRIVATE_EVIDENCE_BYTE_BUDGET = 20000, PRIVATE_NEIGHBOURS_MAX = 4;
+var DEFAULT_MAX_RESULTS = 24, MAX_EVIDENCE_CANDIDATES = 48, DEFAULT_EVIDENCE_BYTE_BUDGET = 96000, CLOUD_ANALYST_PROMPT_BYTES, TEMPORAL_INTENT_MIN_RESULTS = 8, DEFAULT_MAX_CHARS_PER_CANDIDATE = 6000, DEFAULT_TRUSTED_ANALYST_TIMEOUT_MS = 60000, DEFAULT_LOCAL_ANALYST_TIMEOUT_MS = 60000, DEFAULT_CLOUD_ANALYST_TIMEOUT_MS = 60000, DEFAULT_SELF_HEAL_MAX_MS = 20000, DEFAULT_ON_DEMAND_READ_WAIT_MS = 20000, ON_DEMAND_READ_POLL_MS = 1000, MIN_PROPORTIONAL_PICK_BYTES = 200, MIN_FITTED_BYTES_PER_CANDIDATE = 600, HEAD_SEAT_SHARES = 2, MAX_FITTED_ITEM_GAP_BYTES = 256, promptFitNotes, EMPTY_ROUTE_MESSAGE = "Sovereignty analyst route is empty", EXHAUSTED_ROUTE_MESSAGE = "Sovereignty analyst fallback chain exhausted", MAX_SAFE_REASON_CHARS = 300, TrustedAnalystTimeoutError, RELEASED_EVIDENCE_LABEL_FIELDS, RELEASED_EXCERPT_MAX_CHARS = 1500, PRIVATE_EVIDENCE_MAX_RESULTS = 12, PRIVATE_DEPTH_MAX_PASSAGES = 24, PRIVATE_EVIDENCE_BYTE_BUDGET = 20000, PRIVATE_NEIGHBOURS_MAX = 4;
 var init_analyst_answer = __esm(() => {
   init_model_stream();
   init_read_wide();

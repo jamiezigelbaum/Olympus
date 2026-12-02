@@ -855,8 +855,11 @@ export function hasTemporalIntent(value: string): boolean {
   // "just got/received", "right now", "today", "N minutes ago", "last N" are
   // recency phrasings (2026-07-05: "did I just get a message..." missed the
   // recent/latest/newest list and evidence stayed relevance-ordered).
+  // Multi-year historical spans ("last five years", "last 3 years") are NOT
+  // short-term recency asks: keep them on the relevance + reranker path so
+  // historical records across years aren't starved by recency round-robin.
   return /\b(recent|latest|newest|current|most\s+recent)\b/.test(normalized)
-    || /\blast\s+(\d+|few|couple|several|one|two|three|four|five|six|seven|eight|nine|ten)\b/.test(normalized)
+    || /\blast\s+(\d+|few|couple|several|one|two|three|four|five|six|seven|eight|nine|ten)\b(?!\s+years?\b)/.test(normalized)
     || /\bjust\s+(got|get|received|receive|arrived|arrive|came|come|sent|send|landed|land)\b/.test(normalized)
     || /\bright\s+now\b/.test(normalized)
     || /\btoday\b/.test(normalized)

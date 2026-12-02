@@ -221,7 +221,10 @@ describe('saved-order recency lane and requested recency counts', () => {
     expect(hasTemporalIntent('Enumerate my last 5 X bookmarks with links.')).toBe(true);
     expect(requestedRecencyCount('Enumerate my last 5 X bookmarks with links.')).toBe(5);
     expect(requestedRecencyCount('Show the latest three saved posts')).toBe(3);
+    expect(hasTemporalIntent('What happened in the last 30 days?')).toBe(true);
     expect(requestedRecencyCount('What happened in the last 30 days?')).toBeUndefined();
+    expect(hasTemporalIntent('Tell me how much I paid in taxes each of the last five years.')).toBe(false);
+    expect(hasTemporalIntent('Summarize my annual reports from the last 3 years.')).toBe(false);
     expect(requestedRecencyCount('Did I just get a message from the clinic?')).toBeUndefined();
   });
 

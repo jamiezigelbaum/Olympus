@@ -297,14 +297,19 @@ export interface SourceAnswerSelfHealResult {
 // MAX_EVIDENCE_CANDIDATES.
 export const DEFAULT_MAX_RESULTS = 24;
 const MAX_EVIDENCE_CANDIDATES = 48;
-const DEFAULT_EVIDENCE_BYTE_BUDGET = 40_000;
+// Pre-fit passage budget across the pack: large enough that 24 candidates each
+// hydrate ~4,000 bytes (letting fitPackToPromptBytes fill larger local/cloud
+// windows and honor HEAD_SEAT_SHARES = 2 instead of pre-clipping every long
+// document to 1,666 bytes), while every leg still fits its exact prompt byte
+// ceiling before dispatch.
+const DEFAULT_EVIDENCE_BYTE_BUDGET = 96_000;
 // Fallback when the local model's served context window is unknown.
 export { DEFAULT_LOCAL_ANALYST_PROMPT_BYTES } from './local-analyst-window.ts';
 // The OpenClaw infer ceiling less a margin for the CLI's own framing.
 const CLOUD_ANALYST_PROMPT_BYTES = OPENCLAW_INFER_MAX_PROMPT_BYTES - 10_000;
 // Candidate floor for temporal questions - see maxResults derivation below.
 const TEMPORAL_INTENT_MIN_RESULTS = 8;
-export const DEFAULT_MAX_CHARS_PER_CANDIDATE = 3_000;
+export const DEFAULT_MAX_CHARS_PER_CANDIDATE = 6_000;
 const DEFAULT_TRUSTED_ANALYST_TIMEOUT_MS = 60_000;
 // Model bytes refresh these idle limits; active generation has no total clock.
 const DEFAULT_LOCAL_ANALYST_TIMEOUT_MS = 60_000;
