@@ -64,6 +64,19 @@ describe('every writing route says where it runs in the split', () => {
   test('no dashboard writer is a prefix route, so each action has its own entry', () => {
     expect(V0_4_PUBLIC_DASHBOARD_ROUTES.filter((route) => route.prefix && !READ_METHODS.has(route.method))).toEqual([]);
   });
+
+  test('every forwarded kind in ENGINE_FORWARDED_ROUTES has a handler on startEngineBackgroundServer', () => {
+    const serverSource = readFileSync(join(import.meta.dir, '../src/workers/engine/server.ts'), 'utf8');
+    const startAt = serverSource.indexOf('startEngineBackgroundServer({');
+    expect(startAt).toBeGreaterThan(0);
+    const handlersAt = serverSource.indexOf('handlers: {', startAt);
+    expect(handlersAt).toBeGreaterThan(startAt);
+    const handlersBlock = serverSource.slice(handlersAt, serverSource.indexOf('\n    });', handlersAt));
+    const missing = Object.keys(ENGINE_FORWARDED_ROUTES)
+      .filter((kind) => !new RegExp(`\\b${kind}\\s*:`).test(handlersBlock))
+      .sort();
+    expect(missing).toEqual([]);
+  });
 });
 
 describe('the worker serves a writing method only on a registered route', () => {

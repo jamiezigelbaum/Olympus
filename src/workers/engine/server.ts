@@ -7249,6 +7249,7 @@ export async function main(): Promise<void> {
         people: ({ request }) => runForwarded(request),
         source_sync: ({ request }) => runForwarded(request),
         source_item_read: ({ request }) => runForwarded(request),
+        deep_read: ({ request }) => runForwarded(request),
         data_export: ({ request }) => runForwarded(request),
         owner_limits: ({ request }) => runForwarded(request),
         // Matched-first judging (#1062, PR #1115) is not in this build yet.

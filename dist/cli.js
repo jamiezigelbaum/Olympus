@@ -287771,6 +287771,7 @@ ${lane.readsAs.accountId ?? ""}` : ""}`;
         people: ({ request }) => runForwarded(request),
         source_sync: ({ request }) => runForwarded(request),
         source_item_read: ({ request }) => runForwarded(request),
+        deep_read: ({ request }) => runForwarded(request),
         data_export: ({ request }) => runForwarded(request),
         owner_limits: ({ request }) => runForwarded(request),
         judge_now: ({ items, budgetMs }) => runChunkJudgment(items, budgetMs),
