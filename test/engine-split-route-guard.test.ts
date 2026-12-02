@@ -14,7 +14,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { V0_4_PUBLIC_DASHBOARD_ROUTES } from '../src/core/public-surface.ts';
-import { ENGINE_FORWARDED_ROUTES, ENGINE_FRONT_ONLY_ROUTES } from '../src/workers/engine-split/commands.ts';
+import { ENGINE_FORWARDED_ROUTES, ENGINE_FRONT_ONLY_ROUTES, parseEngineCommandEnvelope } from '../src/workers/engine-split/commands.ts';
 import { WORKER_WRITE_ROUTES, workerRouteAllowed } from '../src/workers/engine/http/write-routes.ts';
 import { scanFileExtractionAliases, scanWorkerWriteRoutes } from './helpers/worker-route-scan.ts';
 
@@ -76,6 +76,18 @@ describe('every writing route says where it runs in the split', () => {
       .filter((kind) => !new RegExp(`\\b${kind}\\s*:`).test(handlersBlock))
       .sort();
     expect(missing).toEqual([]);
+  });
+
+  test('parseEngineCommandEnvelope accepts every forwarded kind and route in ENGINE_FORWARDED_ROUTES', () => {
+    for (const [kind, paths] of Object.entries(ENGINE_FORWARDED_ROUTES)) {
+      for (const path of paths) {
+        const parsed = parseEngineCommandEnvelope({
+          id: 'cmd_12345678',
+          command: { kind, request: { path, headers: { 'content-type': 'application/json' }, body: '{}' } },
+        });
+        expect<string>(parsed.command.kind).toBe(kind);
+      }
+    }
   });
 });
 

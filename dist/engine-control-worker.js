@@ -1397,6 +1397,7 @@ function parseEngineCommandEnvelope(value) {
     case "capture":
     case "embed_chunks":
     case "source_item_read":
+    case "deep_read":
     case "source_watch":
     case "extraction_queue":
     case "people":
