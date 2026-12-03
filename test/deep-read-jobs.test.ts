@@ -186,6 +186,27 @@ describe('deep read jobs', () => {
     expect((await settled(jobs, started.id)).state).toBe('cancelled');
   });
 
+  test('marks the read as failed when the private model fails every section instead of reporting not_found', async () => {
+    const { stores: deepStores, lanes } = fixture(() => 'body text');
+    const waiting = inbox();
+    const failingSections: Analyst = {
+      async analyze(pack) {
+        if (pack.candidates.length > 0) throw new Error('Compute error');
+        return { answer: 'Nothing here.', citations: [], unanswered: [] };
+      },
+    };
+    const jobs = createDeepReadJobs({
+      stores: () => deepStores, lanes: () => lanes, inbox: () => waiting,
+      model: async () => ({ analyst: failingSections, promptBytes: 13_500, modelId: 'm' }),
+    });
+    const started = await jobs.start('What was said?', set);
+    const done = await settled(jobs, started.id);
+    expect(done.state).toBe('failed');
+    expect(done.failure).toContain('could not read any sections');
+    expect(done.answerRelease).toBeUndefined();
+    expect(done.inboxId).toBeUndefined();
+  });
+
   test('revoking an item grant aborts the active model call and withholds its answer', async () => {
     const { stores: deepStores, lanes } = fixture(() => 'body text');
     const running = Promise.withResolvers<AbortSignal | undefined>();

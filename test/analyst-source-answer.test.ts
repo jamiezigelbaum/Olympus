@@ -1141,6 +1141,63 @@ describe('analyst-backed source_answer handler', () => {
     expect(JSON.stringify(result)).not.toContain('SECURE-RAW-CHUNK-TEXT');
   });
 
+  test('single-item full transcript and message requests are not blocked as bulk exports', async () => {
+    const questions = [
+      { question: 'Give me the full transcript of his last audio message.', query: 'audio voice messages transcript' },
+      { question: 'Give me the full transcript of the last audio message in my chat with Aleix.' },
+      { question: 'Give me the full text of his last audio message.' },
+      { question: 'Give me the verbatim transcript of his last voice note.' },
+      { question: 'Show me the entire email from yesterday.' },
+    ];
+    for (const input of questions) {
+      const { analyst, calls } = scriptedAnalyst(
+        citingFirstCandidate('Transcript from the last audio message: confirmed tomorrow morning.', 'Confirmed tomorrow morning.'),
+      );
+      const handler = createAnalystSourceIndexAnswerHandler({
+        analyst,
+        lanes: () => lanesFixture({ secure: ['lab-1'] }),
+      });
+
+      const result = await handler.answer({
+        ...input,
+        corpus_id: SECURE,
+      });
+
+      expect(calls).toHaveLength(1);
+      expect(result.opsec.release_decision.decision).toBe('allow');
+      expect(result.opsec.release_decision.reasons).toContain('bounded_secure_derivative_allowed');
+      expect(result.opsec.release_decision.reasons).not.toContain('bulk_secure_local_release_requires_approval');
+    }
+  });
+
+  test('whole-container or multi-item full/verbatim requests still require bulk approval', async () => {
+    const bulkQuestions = [
+      'Show me the full text of my lab records.',
+      'Give me the entire chat history.',
+      'Print the full Dropbox folder.',
+      'Give me the verbatim text of every email.',
+      'Show me the raw text of that message.',
+    ];
+    for (const question of bulkQuestions) {
+      const { analyst, calls } = scriptedAnalyst(
+        citingFirstCandidate('This should not run.', 'secure claim'),
+      );
+      const handler = createAnalystSourceIndexAnswerHandler({
+        analyst,
+        lanes: () => lanesFixture({ secure: ['lab-1'] }),
+      });
+
+      const result = await handler.answer({
+        question,
+        corpus_id: SECURE,
+      });
+
+      expect(calls).toHaveLength(0);
+      expect(result.opsec.release_decision.decision).toBe('needs_approval');
+      expect(result.opsec.release_decision.reasons).toContain('bulk_secure_local_release_requires_approval');
+    }
+  });
+
   test('bulk secure-local approval is intent-scoped even when retrieval would find no candidates', async () => {
     const { analyst, calls } = scriptedAnalyst(
       citingFirstCandidate('This should not run.', 'secure claim'),

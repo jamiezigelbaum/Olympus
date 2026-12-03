@@ -1703,13 +1703,27 @@ function secureLocalApprovalScopeForBulkRequest(
 }
 
 function isBulkSecureLocalReleaseRequest(request: SourceIndexAnswerRequest): boolean {
-  const text = stripBulkAndRawDisclosureProhibitions(`${request.question} ${request.query ?? ''}`).toLowerCase();
+  const text = stripBulkAndRawDisclosureProhibitions(
+    [request.question, request.query ?? ''].filter(Boolean).join('\n'),
+  ).toLowerCase();
   if (/\b(export|dump|download|bulk|archive)\b/.test(text)) return true;
-  if (/\b(full text|raw text|verbatim)\b/.test(text)) return true;
-  if (/\b(copy|show|give|list|print|return)\b.{0,50}\b(all|everything|entire|full|raw|verbatim)\b/.test(text)) return true;
-  if (/\b(all|everything|entire|full|raw|verbatim)\b.{0,50}\b(content|text)\b/.test(text)) return true;
+  if (/\braw\s+(?:text|content|data|sources?|records?|files?|messages?|emails?|transcripts?)\b/.test(text)) return true;
+  if (/\b(copy|show|give|list|print|return)\b.{0,50}\b(all|everything|raw)\b/.test(text)) return true;
+  if (/\b(all|everything|raw)\b.{0,50}\b(content|text)\b/.test(text)) return true;
   if (
-    /\b(all|everything|entire|full|raw|verbatim)\b.{0,50}\b(records?|documents?|files|data|source|sources)\b/.test(text)
+    (
+      /\b(entire|full|verbatim)\b.{0,50}\b(records|documents|files|messages|emails|notes|transcripts|entries|items|data|sources)\b/.test(text)
+      || /\b(records|documents|files|messages|emails|notes|transcripts|entries|items|data|sources)\b.{0,50}\b(entire|full|verbatim)\b/.test(text)
+      || /\b(entire|full|verbatim)\s+(?:[a-z0-9_-]+\s+){0,2}(chats?|threads?|conversations?|corpus|corpora|databases?|folders?|mailboxes?|inboxes?|history|histories|vaults?)\b/.test(text)
+      || /\b(all|everything|every)\b.{0,50}\b(entire|full|verbatim)\b/.test(text)
+      || /\b(entire|full|verbatim)\b.{0,50}\b(all|everything|every)\b/.test(text)
+    )
+    && !isBoundedDerivativeQuestion(text)
+  ) {
+    return true;
+  }
+  if (
+    /\b(all|everything|raw)\b.{0,50}\b(records?|documents?|files|data|source|sources)\b/.test(text)
     && !isBoundedDerivativeQuestion(text)
   ) {
     return true;

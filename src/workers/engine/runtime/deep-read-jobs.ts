@@ -710,6 +710,12 @@ export function createDeepReadJobs(options: {
         view.finishedAt = now().toISOString(); delete view.estimateSecondsLeft;
         return undefined;
       }
+      if (result.sectionsTotal > 0 && result.sectionsRead === 0) {
+        view.state = 'failed';
+        view.finishedAt = now().toISOString(); delete view.estimateSecondsLeft;
+        view.failure = 'The private model could not read any sections of this item.';
+        return result;
+      }
       const { cited, citations } = citationViewsFor(result, reading);
       const released = releaseDeepReadDerivative(view, result, reading, citations);
       const inboxId = land(view, result, reading, corpusIds, cited, citations);
