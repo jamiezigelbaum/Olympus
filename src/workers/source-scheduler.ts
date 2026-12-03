@@ -1919,6 +1919,8 @@ export function fileExtractionSchedulerTask(input: {
   planLimit: number;
   batchSize: number;
   mimeTypes?: readonly string[];
+  extractorKind?: string;
+  leaseSeconds?: number;
   maxPlanPages?: number;
   /** Time a pass may keep extracting full batches; see FILE_EXTRACTION_PASS_BUDGET_MS. */
   passBudgetMs?: number;
@@ -1953,12 +1955,13 @@ export function fileExtractionSchedulerTask(input: {
       for (let page = 0; page < maxPages; page += 1) {
         // A page can hold no candidate (a window of items already read), so
         // nothing inside it yields: turn here between pages.
-        await ingestionTurn();
+        if (page > 0) await ingestionTurn();
         const plan = await input.runner.plan({
           ...input.lane,
           limit: input.planLimit,
           policyDecision: 'index_allowed',
           ...(input.mimeTypes ? { mimeTypes: input.mimeTypes } : {}),
+          ...(input.extractorKind ? { extractorKind: input.extractorKind } : {}),
           ...(cursor !== undefined ? { cursor } : {}),
         });
         candidates += plan.candidates;
@@ -1967,7 +1970,7 @@ export function fileExtractionSchedulerTask(input: {
         jobsUnroutable += plan.jobsUnroutable;
         jobsRefused += plan.jobsRefused;
         for (const [reason, count] of Object.entries(plan.candidatesSkipped ?? {})) skipped[reason] = (skipped[reason] ?? 0) + count;
-        for (const kind of plan.extractorKinds) extractorKinds.add(kind);
+        for (const kind of plan.extractorKinds ?? []) extractorKinds.add(kind);
         if (plan.done) {
           done = true;
           cursor = undefined;
@@ -1983,9 +1986,14 @@ export function fileExtractionSchedulerTask(input: {
       // per pass drained a large folder at a few files a minute (Sparta,
       // 2026-11-03: ~900 queued Dropbox jobs, 2 per 15 s). Every job yields
       // the thread (ingestionTurn), so a longer pass does not freeze requests.
-      let run = await input.runner.run({
+      const runBase = {
         ...input.lane,
         limit: input.batchSize,
+        ...(input.extractorKind ? { extractorKind: input.extractorKind } : {}),
+        ...(input.leaseSeconds !== undefined ? { leaseSeconds: input.leaseSeconds } : {}),
+      };
+      let run = await input.runner.run({
+        ...runBase,
         preflightExtractorKinds: [...extractorKinds],
       });
       let processedJobs = run.processedJobs;
@@ -1993,7 +2001,7 @@ export function fileExtractionSchedulerTask(input: {
       for (let batch = 1; batch < maxBatches; batch += 1) {
         if (run.paused || run.processedJobs < input.batchSize) break;
         if (now() - passStartedAt >= passBudgetMs) break;
-        run = await input.runner.run({ ...input.lane, limit: input.batchSize });
+        run = await input.runner.run(runBase);
         processedJobs += run.processedJobs;
         settled.indexed += run.counts.indexed;
         settled.metadata_only += run.counts.metadata_only;
@@ -2548,53 +2556,21 @@ export function createWhatsAppSchedulerSource(input: {
     },
   }];
   if (input.fileExtraction) {
-    tasks.push({
+    tasks.push(fileExtractionSchedulerTask({
       id: 'whatsapp.personal.messages_extract',
-      kind: 'extract',
-      writer: true,
-      run: async (context?: SourceSchedulerTaskRunContext) => {
-        const plan = await input.fileExtraction!.plan({
-          corpusId: WHATSAPP_LIVE_CORPUS_ID,
-          provider: 'whatsapp',
-          accountScope: 'personal',
-          approvedScopeKey: WHATSAPP_EXTRACTION_SCOPE_KEY,
-          limit: input.extractionPlanLimit ?? 25,
-          mimeTypes: ['audio/*', 'video/*'],
-          extractorKind: TRANSCRIPTION_EXTRACTOR_KIND,
-          policyDecision: 'index_allowed',
-          ...(context?.checkpoint ? { cursor: context.checkpoint } : {}),
-        });
-        const run = await input.fileExtraction!.run({
-          corpusId: WHATSAPP_LIVE_CORPUS_ID,
-          provider: 'whatsapp',
-          accountScope: 'personal',
-          approvedScopeKey: WHATSAPP_EXTRACTION_SCOPE_KEY,
-          extractorKind: TRANSCRIPTION_EXTRACTOR_KIND,
-          limit: input.extractionBatchSize ?? 2,
-          leaseSeconds: 1_800,
-        });
-        return {
-          status: plan.jobsQueued > 0 || run.processedJobs > 0 ? 'progress' : 'idle',
-          counts: {
-            candidates_seen: plan.candidates,
-            jobs_queued: plan.jobsQueued,
-            jobs_existing: plan.jobsExisting,
-            jobs_unroutable: plan.jobsUnroutable,
-            jobs_refused: plan.jobsRefused,
-            jobs_processed: run.processedJobs,
-            jobs_indexed: run.counts.indexed,
-            jobs_metadata_only: run.counts.metadata_only,
-            jobs_unsupported: run.counts.skipped_unsupported,
-            jobs_too_large: run.counts.skipped_too_large,
-            jobs_failed_retryable: run.counts.failed_retryable,
-            jobs_failed_terminal: run.counts.failed_terminal,
-          },
-          ...extractionWarnings(plan.jobsRefused, run.paused ? run.pauseReason : undefined),
-          checkpoint: plan.done ? null : plan.nextCursor ?? context?.checkpoint ?? null,
-          ...(run.nextRetryAt !== undefined ? { wakeAt: run.nextRetryAt } : {}),
-        };
+      runner: input.fileExtraction,
+      lane: {
+        corpusId: WHATSAPP_LIVE_CORPUS_ID,
+        provider: 'whatsapp',
+        accountScope: 'personal',
+        approvedScopeKey: WHATSAPP_EXTRACTION_SCOPE_KEY,
       },
-    });
+      planLimit: input.extractionPlanLimit ?? 25,
+      batchSize: input.extractionBatchSize ?? 2,
+      mimeTypes: ['audio/*', 'video/*'],
+      extractorKind: TRANSCRIPTION_EXTRACTOR_KIND,
+      leaseSeconds: 1_800,
+    }));
   }
   return {
     sourceId: SCHEDULER_SOURCE_IDS.whatsapp,

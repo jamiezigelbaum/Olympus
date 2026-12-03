@@ -29005,8 +29005,18 @@ ${buildCompactAnalystPrompt(pack)}${bound}`).length;
 
 ${buildAnalystPrompt(pack, localOnly)}${bound}`).length;
 }
+function hasDistinctSavedUpdated(pack) {
+  return pack.candidates.some((candidate) => {
+    const authored = candidate.provenance.citation?.authoredAt?.trim();
+    const updated = candidate.provenance.citation?.updatedAt?.trim();
+    return Boolean(authored && updated && updated !== authored);
+  });
+}
 function analystSystem(pack, compact, notes = "off") {
-  const system = withAuthorRule(compact ? compactSystem(notes) : ANALYST_SYSTEM, pack);
+  let system = withAuthorRule(compact ? compactSystem(notes) : ANALYST_SYSTEM, pack);
+  if (compact && hasDistinctSavedUpdated(pack))
+    system = `${system}
+${SAVED_UPDATED_RULE}`;
   return isReadWidePack(pack) ? `${system}
 State reading coverage from Coverage matches: read N of M matching items, with M minus N left out; a + marks a lower bound. In evidence means supplied passages, not every page of a file.` : system;
 }
@@ -29100,7 +29110,7 @@ function formatCompactCandidate(candidate, number, versionNote, passages = candi
   if (when)
     details.push(`date: ${when}`);
   if (authored && updated && updated !== authored)
-    details.push(`updated: ${updated}`);
+    details.push(`saved/updated: ${updated}`);
   const rawSource = citation?.sourceLabel?.trim();
   const mappedSource = rawSource ? providerSourceLabel(rawSource) : undefined;
   const source = mappedSource && mappedSource.toLowerCase() !== rawSource.toLowerCase() ? mappedSource : rawSource;
@@ -29899,7 +29909,7 @@ function coerceCitation(value) {
 function stripCodeFences(text) {
   return text.replace(/```[a-zA-Z]*\n?/g, "").replace(/```/g, "").trim();
 }
-var analystAbortSignalStorage, CONFLICT_RULE = "- If items give different values for the same thing, give each value with its item's name and date; never pick one silently.", VERSION_INSTRUCTION = 'Items with a "version group:" line have nearly the same text: likely versions of one document. If the question names a date, period or version, answer from that item. Otherwise answer from the newest version and say which version the value comes from by its date; where versions differ, also give the older value with its date.', CLAIM_RULE = `Each citation's "claim" is one sentence copied word for word from "answer": the sentence that item supports. One citation per sentence and item.`, AUTHOR_RULE = `Attribute a message to its recorded author. "You" as the author means the person asking. A conversation label identifies where the message appeared. If the evidence gives no author, leave the speaker unspecified. When the question asks for a message from or in a conversation with a named person, answer only from items in that person's conversation or authored by that person — never substitute a message from another conversation or from "You" when asked what someone else said.`, ANALYST_SYSTEM, NOTES_MAX = 12, NOTES_FACT_KINDS = "each value, amount, date, name, condition or exception", NOTES_FIRST_RULE, NOTES_GIVEN_RULE = '- "Reading notes" after the evidence are facts already copied from the items. Check each against its item; "answer" gives every one that answers the question. Drop words to stay short, never facts.', ANALYST_NOTES_SYSTEM_START = "You are reading evidence for a question.", ANALYST_NOTES_SYSTEM, NOTES_FACT_CHARS = 200, NOTES_OUTPUT_CHARS = 1600, NOTES_HEADING2 = "Reading notes (facts copied from the evidence; check each against its item):", AUDIT_NOTES_TAIL = "The corrected answer states every reading note that the evidence supports and that answers the question.", NOTES_BATCHED_RULE = `- The items are too many to show their text at once. "Reading notes" after the item list are the facts already copied from each item's text: answer from the notes and the item lines only, cite each note's item by its [number], and give every note that answers the question. Drop words to stay short, never facts.`, NOTES_BATCHED_HEADING = "Reading notes (facts copied from each item's text, which is not shown here):", AUDIT_BATCHED_NOTES_TAIL = "The candidates' text is not shown: the reading notes are the facts copied from it. The corrected answer states every reading note that answers the question, cited to its candidate.", compactSystem = (notes = "off") => [
+var analystAbortSignalStorage, CONFLICT_RULE = "- If items give different values for the same thing, give each value with its item's name and date; never pick one silently.", VERSION_INSTRUCTION = 'Items with a "version group:" line have nearly the same text: likely versions of one document. If the question names a date, period or version, answer from that item. Otherwise answer from the newest version and say which version the value comes from by its date; where versions differ, also give the older value with its date.', CLAIM_RULE = `Each citation's "claim" is one sentence copied word for word from "answer": the sentence that item supports. One citation per sentence and item.`, AUTHOR_RULE = `Attribute a message to its recorded author. "You" as the author means the person asking. A conversation label identifies where the message appeared. If the evidence gives no author, leave the speaker unspecified. When the question asks for a message from or in a conversation with a named person, answer only from items in that person's conversation or authored by that person — never substitute a message from another conversation or from "You" when asked what someone else said.`, SAVED_UPDATED_RULE = 'When an item lists both "date" and "saved/updated", "date" is authored/published time and "saved/updated" is when saved or updated; use "saved/updated" for recently saved asks.', ANALYST_SYSTEM, NOTES_MAX = 12, NOTES_FACT_KINDS = "each value, amount, date, name, condition or exception", NOTES_FIRST_RULE, NOTES_GIVEN_RULE = '- "Reading notes" after the evidence are facts already copied from the items. Check each against its item; "answer" gives every one that answers the question. Drop words to stay short, never facts.', ANALYST_NOTES_SYSTEM_START = "You are reading evidence for a question.", ANALYST_NOTES_SYSTEM, NOTES_FACT_CHARS = 200, NOTES_OUTPUT_CHARS = 1600, NOTES_HEADING2 = "Reading notes (facts copied from the evidence; check each against its item):", AUDIT_NOTES_TAIL = "The corrected answer states every reading note that the evidence supports and that answers the question.", NOTES_BATCHED_RULE = `- The items are too many to show their text at once. "Reading notes" after the item list are the facts already copied from each item's text: answer from the notes and the item lines only, cite each note's item by its [number], and give every note that answers the question. Drop words to stay short, never facts.`, NOTES_BATCHED_HEADING = "Reading notes (facts copied from each item's text, which is not shown here):", AUDIT_BATCHED_NOTES_TAIL = "The candidates' text is not shown: the reading notes are the facts copied from it. The corrected answer states every reading note that answers the question, cited to its candidate.", compactSystem = (notes = "off") => [
   "You are an evidence analyst. Answer the question USING ONLY the numbered evidence below.",
   "Each evidence item starts with its number and name, then its date and source, then its text in source_data.",
   "Rules:",
@@ -117594,6 +117604,7 @@ function defaultXBookmarksLiveSyncConfig(env = process.env) {
     maxCatchupPages: boundedPositiveIntegerEnv2(env.OLYMPUS_SOURCE_INDEX_X_HEAD_MAX_CATCHUP_PAGES, 5, 1, X_BOOKMARKS_HEAD_MAX_LADDER_PAGES),
     headPageSizeLadder: headPageSizeLadderEnv(env.OLYMPUS_SOURCE_INDEX_X_HEAD_PAGE_SIZE_LADDER),
     reconcileMaxItems: boundedPositiveIntegerEnv2(env.OLYMPUS_SOURCE_INDEX_X_RECONCILE_MAX_ITEMS, 25000, 1, 1e5),
+    reconcileRecentWindowItems: Math.min(1000, nonNegativeIntegerEnv(env.OLYMPUS_SOURCE_INDEX_X_RECONCILE_RECENT_WINDOW_ITEMS, 100)),
     reconcileMaxFolders: boundedPositiveIntegerEnv2(env.OLYMPUS_SOURCE_INDEX_X_RECONCILE_MAX_FOLDERS, 500, 1, 5000),
     reconcileMaxPagesPerScope: boundedPositiveIntegerEnv2(env.OLYMPUS_SOURCE_INDEX_X_RECONCILE_MAX_PAGES_PER_SCOPE, 500, 1, 5000),
     reconcilePageSize: boundedPositiveIntegerEnv2(env.OLYMPUS_SOURCE_INDEX_X_RECONCILE_PAGE_SIZE, 80, 20, 100),
@@ -117820,6 +117831,15 @@ class LocalXBookmarksApiUsageStore {
       WHERE x_bookmarks_live_state.reconcile_completed_at IS NULL
         OR excluded.reconcile_completed_at >= x_bookmarks_live_state.reconcile_completed_at
     `).run(requireAccount4(account), now, nonNegativeCount3(counts.itemsSeen), nonNegativeCount3(counts.foldersSeen), nonNegativeCount3(counts.folderMembershipsSeen), Number(proof.globalTraversalExhausted === true), Number(proof.globalVerificationMatched === true), Number(proof.removalAuthoritative === true), coverageScope, Number(proof.windowBoundaryVerified === true), traversalDigestSha256, nonNegativeCount3(counts.traversalCardinality), verificationDigestSha256, nonNegativeCount3(counts.verificationCardinality), nonNegativeCount3(counts.absenceItemsTombstoned), nonNegativeCount3(counts.outOfScopeRemovals), Number(proof.folderInventoryAuthoritative === true), nonNegativeCount3(counts.folderInventoryCoverageGaps), nonNegativeCount3(counts.foldersCarriedForward), nonNegativeCount3(counts.folderMembershipCoverageGaps), Number(proof.folderProviderOutage === true || counts.folderProviderOutage === true), Number(proof.stagedRecoveryCompleted === true), now);
+  }
+  recordRecentReconcile(account, completedAt) {
+    const now = validDate4(completedAt).toISOString();
+    this.db.query(`
+      UPDATE x_bookmarks_live_state
+      SET reconcile_completed_at = ?, updated_at = ?
+      WHERE account_id = ?
+        AND (reconcile_completed_at IS NULL OR reconcile_completed_at <= ?)
+    `).run(now, now, requireAccount4(account), now);
   }
   reserveRequest(input) {
     const account = requireAccount4(input.account);
@@ -118612,7 +118632,7 @@ function createXBookmarksApiSourceConnector(options) {
       if (acquired)
         return latest;
       const provenance = xApiInvocationProvenance(options.provenance);
-      const acquisition = options.mode === "incremental" ? await acquireIncremental(client, cursor, options.usageStore, account, config, clock, provenance, options.hasStoredBookmark) : await withReconcileStateStore(options, env, (stateStore) => acquireReconciliation(client, options.usageStore, stateStore, account, userId, config, attemptedAt, clock, provenance, options.preservationFloorAuthorizationSha256, options.providerWindowBoundaryPolicy ?? X_BOOKMARKS_NO_APPROVED_WINDOW_BOUNDARY));
+      const acquisition = options.mode === "incremental" ? await acquireIncremental(client, cursor, options.usageStore, account, config, clock, provenance, options.hasStoredBookmark) : options.mode === "recent_reconcile" ? await acquireRecentReconciliation(client, options.usageStore, account, config, clock, provenance, options.hasStoredBookmark) : await withReconcileStateStore(options, env, (stateStore) => acquireReconciliation(client, options.usageStore, stateStore, account, userId, config, attemptedAt, clock, provenance, options.preservationFloorAuthorizationSha256, options.providerWindowBoundaryPolicy ?? X_BOOKMARKS_NO_APPROVED_WINDOW_BOUNDARY));
       latest = acquisition.status;
       completedSnapshotAt = acquisition.completedAt;
       snapshot = createXBookmarksSourceConnector({
@@ -118682,7 +118702,14 @@ function grantFencedClient(client, assertGrantCurrent) {
       const page = await client.fetchBookmarksInFolder(folderId, request);
       assertGrantCurrent();
       return page;
-    }
+    },
+    ...client.fetchPostsByIds ? {
+      async fetchPostsByIds(postIds) {
+        const lookup = await client.fetchPostsByIds(postIds);
+        assertGrantCurrent();
+        return lookup;
+      }
+    } : {}
   };
 }
 async function acquireIncremental(client, checkpoint, usage, account, config, clock, provenance, hasStoredBookmark) {
@@ -118750,6 +118777,94 @@ async function acquireIncremental(client, checkpoint, usage, account, config, cl
   } while (!foundPrevious && !truncationDeferred && nextToken && posts.length < catchupItemLimit && headPageSizesUsed.length < catchupPageLimit);
   const warnings = truncationDeferred ? ["x_head_truncation_suspected_deferred_checkpoint_preserved"] : previous && !foundPrevious && nextToken ? ["x_head_catchup_bounded_daily_reconcile_required"] : [];
   return acquisition(posts, true, posts.length > 0, truncationDeferred ? previous : newestId ?? previous, probeRequests + headPageSizesUsed.length, warnings, posts.length, headPageSizesUsed, Number(truncationDeferred));
+}
+async function acquireRecentReconciliation(client, usage, account, config, clock, provenance, hasStoredBookmark) {
+  const windowLimit = Math.max(1, Math.min(config.reconcileRecentWindowItems ?? 100, config.reconcileMaxItems));
+  let apiRequests = 0;
+  let newestId;
+  const seenIds = new Set;
+  const missingPosts = [];
+  let nextToken;
+  if (client.fetchPostsByIds) {
+    const orderedIds = [];
+    while (orderedIds.length < windowLimit) {
+      const remaining = windowLimit - orderedIds.length;
+      const pageSize = Math.min(100, remaining);
+      const page = await guardedPage(usage, account, config, clock, pageSize, true, provenance, 1, (reservedMaxResults) => {
+        apiRequests += 1;
+        return client.fetchBookmarks({
+          maxResults: reservedMaxResults,
+          headOnly: true,
+          ...nextToken ? { paginationToken: nextToken } : {}
+        });
+      }, (value) => distinctResourceIds(value.posts.map((post) => `post:${post.id}`)));
+      newestId ??= page.posts[0]?.id;
+      let added = 0;
+      for (const post of page.posts) {
+        if (orderedIds.length >= windowLimit)
+          break;
+        if (seenIds.has(post.id))
+          continue;
+        seenIds.add(post.id);
+        orderedIds.push(post.id);
+        added += 1;
+      }
+      nextToken = page.nextToken;
+      if (!nextToken || page.posts.length === 0 || added === 0)
+        break;
+    }
+    const missingIds = orderedIds.filter((id) => !hasStoredBookmark?.(id));
+    for (let offset = 0;offset < missingIds.length; ) {
+      const batch = missingIds.slice(offset, offset + 100);
+      let fetchedCount = batch.length;
+      const lookup = await guardedPage(usage, account, config, clock, batch.length, true, provenance, config.richResourceExpansionMultiplier, (reservedMaxResults) => {
+        apiRequests += 1;
+        const requested = batch.slice(0, reservedMaxResults);
+        fetchedCount = requested.length;
+        return client.fetchPostsByIds(requested);
+      }, richPostResourceIds);
+      missingPosts.push(...lookup.posts);
+      offset += Math.max(1, fetchedCount);
+    }
+  } else {
+    while (seenIds.size < windowLimit) {
+      const remaining = windowLimit - seenIds.size;
+      const pageSize = Math.min(100, remaining);
+      const page = await guardedPage(usage, account, config, clock, pageSize, true, provenance, config.richResourceExpansionMultiplier, (reservedMaxResults) => {
+        apiRequests += 1;
+        return client.fetchBookmarks({
+          maxResults: reservedMaxResults,
+          ...nextToken ? { paginationToken: nextToken } : {}
+        });
+      }, richPostResourceIds);
+      newestId ??= page.posts[0]?.id;
+      let added = 0;
+      for (const post of page.posts) {
+        if (seenIds.size >= windowLimit)
+          break;
+        if (seenIds.has(post.id))
+          continue;
+        seenIds.add(post.id);
+        added += 1;
+        if (!hasStoredBookmark?.(post.id))
+          missingPosts.push(post);
+      }
+      nextToken = page.nextToken;
+      if (!nextToken || page.posts.length === 0 || added === 0)
+        break;
+    }
+  }
+  const completedAt = clock().toISOString();
+  const base = acquisition(missingPosts, true, missingPosts.length > 0, newestId, apiRequests, [], seenIds.size);
+  return {
+    ...base,
+    completedAt,
+    status: {
+      ...base.status,
+      mode: "recent_reconcile",
+      coverageScope: "recency_window"
+    }
+  };
 }
 async function acquireReconciliation(client, usage, stateStore, account, providerUserId, config, startedAt, clock, provenance, preservationFloorAuthorizationSha256, providerWindowBoundaryPolicy = X_BOOKMARKS_NO_APPROVED_WINDOW_BOUNDARY) {
   const limits = reconcileLimits(config);
@@ -120340,14 +120455,85 @@ function createXBookmarksConnectorStoreSyncHandler(options) {
     },
     async reconcile(request = {}) {
       const attemptedAt = validAttemptedAt(request.attempted_at, now);
-      if (xApiInvocationProvenance(request.provenance) === "scheduled" && reconcileStateStore) {
+      const provenance = xApiInvocationProvenance(request.provenance);
+      const recentWindowLimit = config.reconcileRecentWindowItems ?? 100;
+      const completedBaseline = reconcileStateStore?.completedSnapshot(account);
+      const watermark = usageStore.completeReconcileWatermark(account);
+      const storedCount = tierSet.openStores().reduce((sum, store) => sum + store.status(undefined, { countsMaxAgeMs: 60000 }).counts.items, 0);
+      const knownAccountItems = Math.max(completedBaseline?.itemsObserved ?? 0, watermark?.items_seen ?? 0, storedCount);
+      const resolvedUserId = options.userId?.trim() || env.OLYMPUS_SOURCE_INDEX_X_USER_ID?.trim();
+      const pendingSnapshot = Boolean(reconcileStateStore && resolvedUserId && reconcileStateStore.pendingCompletedSnapshot(account, resolvedUserId));
+      const knownUnfinished = completedBaseline === undefined && reconcileStateStore?.stagedRecoveryStatus(account, attemptedAt).last_recovery_receipt_sha256 !== undefined;
+      const useRecentWindow = provenance === "scheduled" && recentWindowLimit > 0 && !pendingSnapshot && knownAccountItems > recentWindowLimit && (completedBaseline !== undefined || watermark !== undefined || knownUnfinished || storedCount > recentWindowLimit);
+      if (useRecentWindow) {
+        const usesIdOnly = !options.sourceClient || typeof options.sourceClient.fetchPostsByIds === "function";
+        const perPostResources = usesIdOnly ? 1 : config.richResourceExpansionMultiplier;
+        assertReconcileCanFinishToday({
+          ...reconcileStateStore ? { reconcileStateStore } : {},
+          usageStore,
+          account,
+          config,
+          at: attemptedAt,
+          recentWindowEstimateMicrousd: recentWindowLimit * perPostResources * config.estimatedUnitCostMicrousd
+        });
+        const connector = createXBookmarksApiSourceConnector({
+          ...connectorBase,
+          mode: "recent_reconcile",
+          hasStoredBookmark: (postId) => tierSet.anyLegHasRow({
+            family: "x",
+            provider: X_BOOKMARKS_PROVIDER,
+            accountScope: account,
+            providerItemId: postId,
+            localItemId: xBookmarkLocalItemId(account, postId)
+          }),
+          attemptedAt,
+          provenance
+        });
+        const probed = await connector.probe();
+        let itemsIndexed = 0;
+        let chunksIndexed = 0;
+        let chunksEmbedded = 0;
+        let tieredCounts;
+        if (probed.changed) {
+          const run = await runLane(connector, {
+            placement: X_BOOKMARKS_STORE_PLACEMENT,
+            fetchContent: true
+          }, false);
+          itemsIndexed = run.sync.itemsIndexed;
+          chunksIndexed = run.sync.chunksIndexed;
+          chunksEmbedded = run.embed.chunksEmbedded;
+          tieredCounts = run.tiered;
+        }
+        connector.assertGrantCurrent();
+        const nowDate = validAttemptedAt(undefined, now);
+        const completedAt = nowDate.getTime() < attemptedAt.getTime() ? attemptedAt : nowDate;
+        if (probed.checkpoint) {
+          usageStore.recordHeadCheckpoint(account, probed.checkpoint, completedAt);
+        }
+        usageStore.recordRecentReconcile(account, completedAt);
+        return withGuard({
+          status: itemsIndexed > 0 ? "progress" : "idle",
+          counts: {
+            api_requests: probed.counts.apiRequests,
+            items_seen: probed.counts.itemsSeen,
+            items_indexed: itemsIndexed,
+            chunks_indexed: chunksIndexed,
+            chunks_embedded: chunksEmbedded,
+            recent_window_reconcile: 1,
+            traversal_complete: 1,
+            ...tieredCounts ?? {}
+          },
+          ...probed.warnings.length > 0 ? { warnings: probed.warnings } : {}
+        }, connector.apiUsageStatus(), config);
+      }
+      if (provenance === "scheduled" && reconcileStateStore) {
         assertReconcileCanFinishToday({ reconcileStateStore, usageStore, account, config, at: attemptedAt });
       }
       const connector = createXBookmarksApiSourceConnector({
         ...connectorBase,
         mode: "reconcile",
         attemptedAt,
-        provenance: xApiInvocationProvenance(request.provenance)
+        provenance
       });
       const probed = await connector.probe();
       const coverageScope = probed.coverageScope ?? "account_snapshot";
@@ -120610,19 +120796,37 @@ function headReceiptCounts(counts) {
   return receipt;
 }
 function assertReconcileCanFinishToday(input) {
-  const expected = input.reconcileStateStore.completedSnapshot(input.account)?.itemsObserved;
-  let staged = 0;
-  let verified = 0;
-  try {
-    const progress = input.reconcileStateStore.progress(input.account);
-    staged = progress.itemsStaged;
-    verified = progress.globalVerifyItemsStaged;
-  } catch {}
   const usage = input.usageStore.status({ account: input.account, config: input.config, now: input.at });
   const budget = withOwnerXSpend(input.config, input.at).dailyEstimatedSpendMicrousd;
   const remaining = Math.max(0, budget - usage.estimated_spend_microusd);
+  if (input.recentWindowEstimateMicrousd !== undefined) {
+    if (input.recentWindowEstimateMicrousd <= remaining)
+      return;
+    throw new XBookmarksLiveSyncError({
+      errorKind: "api_request_guard",
+      message: "X bookmarks recent-window check would not finish inside today's budget.",
+      retryAt: nextUtcDay4(input.at),
+      degradedReason: X_RECONCILE_COST_TO_FINISH_GUARD,
+      counts: {
+        limit_stop_limit: budget,
+        limit_stop_used: usage.estimated_spend_microusd,
+        limit_stop_to_continue: input.recentWindowEstimateMicrousd
+      }
+    });
+  }
+  const stateStore = input.reconcileStateStore;
+  if (!stateStore)
+    return;
+  const expected = stateStore.completedSnapshot(input.account)?.itemsObserved;
+  let staged = 0;
+  let verified = 0;
+  try {
+    const progress = stateStore.progress(input.account);
+    staged = progress.itemsStaged;
+    verified = progress.globalVerifyItemsStaged;
+  } catch {}
   const toFinish = expected === undefined ? undefined : (Math.max(0, expected - staged) * RECONCILE_GLOBAL_RESOURCES_PER_POST + Math.max(0, expected - verified) * RECONCILE_VERIFY_RESOURCES_PER_POST) * input.config.estimatedUnitCostMicrousd;
-  const knownUnfinished = expected === undefined && input.reconcileStateStore.stagedRecoveryStatus(input.account, input.at).last_recovery_receipt_sha256 !== undefined;
+  const knownUnfinished = expected === undefined && stateStore.stagedRecoveryStatus(input.account, input.at).last_recovery_receipt_sha256 !== undefined;
   if (expected === undefined ? !knownUnfinished : toFinish <= remaining)
     return;
   throw new XBookmarksLiveSyncError({
@@ -236686,12 +236890,14 @@ function fileExtractionSchedulerTask(input) {
       const skipped = {};
       const extractorKinds = new Set;
       for (let page = 0;page < maxPages; page += 1) {
-        await ingestionTurn();
+        if (page > 0)
+          await ingestionTurn();
         const plan = await input.runner.plan({
           ...input.lane,
           limit: input.planLimit,
           policyDecision: "index_allowed",
           ...input.mimeTypes ? { mimeTypes: input.mimeTypes } : {},
+          ...input.extractorKind ? { extractorKind: input.extractorKind } : {},
           ...cursor !== undefined ? { cursor } : {}
         });
         candidates += plan.candidates;
@@ -236701,7 +236907,7 @@ function fileExtractionSchedulerTask(input) {
         jobsRefused += plan.jobsRefused;
         for (const [reason, count] of Object.entries(plan.candidatesSkipped ?? {}))
           skipped[reason] = (skipped[reason] ?? 0) + count;
-        for (const kind of plan.extractorKinds)
+        for (const kind of plan.extractorKinds ?? [])
           extractorKinds.add(kind);
         if (plan.done) {
           done = true;
@@ -236714,9 +236920,14 @@ function fileExtractionSchedulerTask(input) {
         if (candidates >= input.planLimit)
           break;
       }
-      let run = await input.runner.run({
+      const runBase = {
         ...input.lane,
         limit: input.batchSize,
+        ...input.extractorKind ? { extractorKind: input.extractorKind } : {},
+        ...input.leaseSeconds !== undefined ? { leaseSeconds: input.leaseSeconds } : {}
+      };
+      let run = await input.runner.run({
+        ...runBase,
         preflightExtractorKinds: [...extractorKinds]
       });
       let processedJobs = run.processedJobs;
@@ -236726,7 +236937,7 @@ function fileExtractionSchedulerTask(input) {
           break;
         if (now() - passStartedAt >= passBudgetMs)
           break;
-        run = await input.runner.run({ ...input.lane, limit: input.batchSize });
+        run = await input.runner.run(runBase);
         processedJobs += run.processedJobs;
         settled.indexed += run.counts.indexed;
         settled.metadata_only += run.counts.metadata_only;
@@ -237155,53 +237366,21 @@ function createWhatsAppSchedulerSource(input) {
     }
   }];
   if (input.fileExtraction) {
-    tasks.push({
+    tasks.push(fileExtractionSchedulerTask({
       id: "whatsapp.personal.messages_extract",
-      kind: "extract",
-      writer: true,
-      run: async (context) => {
-        const plan = await input.fileExtraction.plan({
-          corpusId: WHATSAPP_LIVE_CORPUS_ID,
-          provider: "whatsapp",
-          accountScope: "personal",
-          approvedScopeKey: WHATSAPP_EXTRACTION_SCOPE_KEY,
-          limit: input.extractionPlanLimit ?? 25,
-          mimeTypes: ["audio/*", "video/*"],
-          extractorKind: TRANSCRIPTION_EXTRACTOR_KIND,
-          policyDecision: "index_allowed",
-          ...context?.checkpoint ? { cursor: context.checkpoint } : {}
-        });
-        const run = await input.fileExtraction.run({
-          corpusId: WHATSAPP_LIVE_CORPUS_ID,
-          provider: "whatsapp",
-          accountScope: "personal",
-          approvedScopeKey: WHATSAPP_EXTRACTION_SCOPE_KEY,
-          extractorKind: TRANSCRIPTION_EXTRACTOR_KIND,
-          limit: input.extractionBatchSize ?? 2,
-          leaseSeconds: 1800
-        });
-        return {
-          status: plan.jobsQueued > 0 || run.processedJobs > 0 ? "progress" : "idle",
-          counts: {
-            candidates_seen: plan.candidates,
-            jobs_queued: plan.jobsQueued,
-            jobs_existing: plan.jobsExisting,
-            jobs_unroutable: plan.jobsUnroutable,
-            jobs_refused: plan.jobsRefused,
-            jobs_processed: run.processedJobs,
-            jobs_indexed: run.counts.indexed,
-            jobs_metadata_only: run.counts.metadata_only,
-            jobs_unsupported: run.counts.skipped_unsupported,
-            jobs_too_large: run.counts.skipped_too_large,
-            jobs_failed_retryable: run.counts.failed_retryable,
-            jobs_failed_terminal: run.counts.failed_terminal
-          },
-          ...extractionWarnings(plan.jobsRefused, run.paused ? run.pauseReason : undefined),
-          checkpoint: plan.done ? null : plan.nextCursor ?? context?.checkpoint ?? null,
-          ...run.nextRetryAt !== undefined ? { wakeAt: run.nextRetryAt } : {}
-        };
-      }
-    });
+      runner: input.fileExtraction,
+      lane: {
+        corpusId: WHATSAPP_LIVE_CORPUS_ID,
+        provider: "whatsapp",
+        accountScope: "personal",
+        approvedScopeKey: WHATSAPP_EXTRACTION_SCOPE_KEY
+      },
+      planLimit: input.extractionPlanLimit ?? 25,
+      batchSize: input.extractionBatchSize ?? 2,
+      mimeTypes: ["audio/*", "video/*"],
+      extractorKind: TRANSCRIPTION_EXTRACTOR_KIND,
+      leaseSeconds: 1800
+    }));
   }
   return {
     sourceId: SCHEDULER_SOURCE_IDS.whatsapp,

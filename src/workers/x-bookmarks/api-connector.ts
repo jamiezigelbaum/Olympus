@@ -26,6 +26,7 @@ import {
   type XBookmarkFolder,
   type XBookmarkFolderPage,
   type XBookmarkPost,
+  type XBookmarkPostLookupResult,
   type XBookmarkPostPage,
 } from './api.ts';
 import {
@@ -115,10 +116,12 @@ export interface XBookmarksLiveSourceClient {
     paginationToken?: string;
     strictSnapshot?: boolean;
   }): Promise<XBookmarkPostPage>;
+  /** Optional rich-post hydration by ID for bounded recent-window reconciles. */
+  fetchPostsByIds?(postIds: readonly string[]): Promise<XBookmarkPostLookupResult>;
 }
 
 export interface XBookmarksApiConnectorStatus {
-  mode: 'incremental' | 'reconcile';
+  mode: 'incremental' | 'reconcile' | 'recent_reconcile';
   complete: boolean;
   changed: boolean;
   checkpoint?: string;
@@ -208,7 +211,7 @@ export interface XBookmarksReconciliationApplicationOutcome {
 }
 
 export interface XBookmarksApiSourceConnectorOptions {
-  mode: 'incremental' | 'reconcile';
+  mode: 'incremental' | 'reconcile' | 'recent_reconcile';
   account: string;
   attemptedAt: Date;
   /** Who initiated this run; anything but 'operator' fails closed to 'scheduled'. */
@@ -321,12 +324,16 @@ export function createXBookmarksApiSourceConnector(
         ? await acquireIncremental(
             client!, cursor, options.usageStore, account, config, clock, provenance, options.hasStoredBookmark,
           )
-        : await withReconcileStateStore(options, env, (stateStore) => acquireReconciliation(
-            client!, options.usageStore, stateStore, account,
-            userId!, config, attemptedAt, clock, provenance,
-            options.preservationFloorAuthorizationSha256,
-            options.providerWindowBoundaryPolicy ?? X_BOOKMARKS_NO_APPROVED_WINDOW_BOUNDARY,
-          ));
+        : options.mode === 'recent_reconcile'
+          ? await acquireRecentReconciliation(
+              client!, options.usageStore, account, config, clock, provenance, options.hasStoredBookmark,
+            )
+          : await withReconcileStateStore(options, env, (stateStore) => acquireReconciliation(
+              client!, options.usageStore, stateStore, account,
+              userId!, config, attemptedAt, clock, provenance,
+              options.preservationFloorAuthorizationSha256,
+              options.providerWindowBoundaryPolicy ?? X_BOOKMARKS_NO_APPROVED_WINDOW_BOUNDARY,
+            ));
       latest = acquisition.status;
       completedSnapshotAt = acquisition.completedAt;
       snapshot = createXBookmarksSourceConnector({
@@ -424,6 +431,15 @@ function grantFencedClient(
       assertGrantCurrent();
       return page;
     },
+    ...(client.fetchPostsByIds
+      ? {
+          async fetchPostsByIds(postIds: readonly string[]) {
+            const lookup = await client.fetchPostsByIds!(postIds);
+            assertGrantCurrent();
+            return lookup;
+          },
+        }
+      : {}),
   };
 }
 
@@ -573,6 +589,128 @@ async function acquireIncremental(
     headPageSizesUsed,
     Number(truncationDeferred),
   );
+}
+
+/**
+ * Bounded routine reconciliation for an account that already has a large
+ * established bookmark inventory: reads the newest `reconcileRecentWindowItems`
+ * bookmark IDs (ID-only when `fetchPostsByIds` is available, ~$0.10 per 100),
+ * hydrates only IDs absent from the local store, and never re-fetches rich
+ * expansions for thousands of already-indexed bookmarks.
+ */
+async function acquireRecentReconciliation(
+  client: XBookmarksLiveSourceClient,
+  usage: LocalXBookmarksApiUsageStore,
+  account: string,
+  config: XBookmarksLiveSyncConfig,
+  clock: () => Date,
+  provenance: XApiInvocationProvenance,
+  hasStoredBookmark?: (postId: string) => boolean,
+): Promise<Acquisition> {
+  const windowLimit = Math.max(1, Math.min(config.reconcileRecentWindowItems ?? 100, config.reconcileMaxItems));
+  let apiRequests = 0;
+  let newestId: string | undefined;
+  const seenIds = new Set<string>();
+  const missingPosts: XBookmarkPost[] = [];
+  let nextToken: string | undefined;
+
+  if (client.fetchPostsByIds) {
+    const orderedIds: string[] = [];
+    while (orderedIds.length < windowLimit) {
+      const remaining = windowLimit - orderedIds.length;
+      const pageSize = Math.min(100, remaining);
+      const page = await guardedPage(
+        usage, account, config, clock, pageSize, true, provenance, 1,
+        (reservedMaxResults) => {
+          apiRequests += 1;
+          return client.fetchBookmarks({
+            maxResults: reservedMaxResults,
+            headOnly: true,
+            ...(nextToken ? { paginationToken: nextToken } : {}),
+          });
+        },
+        (value) => distinctResourceIds(value.posts.map((post) => `post:${post.id}`)),
+      );
+      newestId ??= page.posts[0]?.id;
+      let added = 0;
+      for (const post of page.posts) {
+        if (orderedIds.length >= windowLimit) break;
+        if (seenIds.has(post.id)) continue;
+        seenIds.add(post.id);
+        orderedIds.push(post.id);
+        added += 1;
+      }
+      nextToken = page.nextToken;
+      if (!nextToken || page.posts.length === 0 || added === 0) break;
+    }
+
+    const missingIds = orderedIds.filter((id) => !hasStoredBookmark?.(id));
+    for (let offset = 0; offset < missingIds.length; ) {
+      const batch = missingIds.slice(offset, offset + 100);
+      let fetchedCount = batch.length;
+      const lookup = await guardedPage(
+        usage, account, config, clock, batch.length, true, provenance,
+        config.richResourceExpansionMultiplier,
+        (reservedMaxResults) => {
+          apiRequests += 1;
+          const requested = batch.slice(0, reservedMaxResults);
+          fetchedCount = requested.length;
+          return client.fetchPostsByIds!(requested);
+        },
+        richPostResourceIds,
+      );
+      missingPosts.push(...lookup.posts);
+      offset += Math.max(1, fetchedCount);
+    }
+  } else {
+    while (seenIds.size < windowLimit) {
+      const remaining = windowLimit - seenIds.size;
+      const pageSize = Math.min(100, remaining);
+      const page = await guardedPage(
+        usage, account, config, clock, pageSize, true, provenance,
+        config.richResourceExpansionMultiplier,
+        (reservedMaxResults) => {
+          apiRequests += 1;
+          return client.fetchBookmarks({
+            maxResults: reservedMaxResults,
+            ...(nextToken ? { paginationToken: nextToken } : {}),
+          });
+        },
+        richPostResourceIds,
+      );
+      newestId ??= page.posts[0]?.id;
+      let added = 0;
+      for (const post of page.posts) {
+        if (seenIds.size >= windowLimit) break;
+        if (seenIds.has(post.id)) continue;
+        seenIds.add(post.id);
+        added += 1;
+        if (!hasStoredBookmark?.(post.id)) missingPosts.push(post);
+      }
+      nextToken = page.nextToken;
+      if (!nextToken || page.posts.length === 0 || added === 0) break;
+    }
+  }
+
+  const completedAt = clock().toISOString();
+  const base = acquisition(
+    missingPosts,
+    true,
+    missingPosts.length > 0,
+    newestId,
+    apiRequests,
+    [],
+    seenIds.size,
+  );
+  return {
+    ...base,
+    completedAt,
+    status: {
+      ...base.status,
+      mode: 'recent_reconcile',
+      coverageScope: 'recency_window',
+    },
+  };
 }
 
 async function acquireReconciliation(

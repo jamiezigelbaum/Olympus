@@ -29,6 +29,7 @@ Personal and `secure` means Private; never substitute one for the other.
 | Raw email should stay out of ordinary cloud-model context | `skills/ask-sources/SKILL.md` |
 | The calling assistant needs an answer from email rather than raw message bodies | `skills/ask-sources/SKILL.md` |
 | User asks to search Telegram, X/Twitter bookmarks, saved/bookmarked tweets/posts, Readwise, Drive/Docs, Dropbox, or another Olympus-indexed source | `skills/ask-sources/SKILL.md` |
+| User asks to search WhatsApp, or asks to transcribe or retrieve the transcript of a voice note or audio message from WhatsApp, Telegram, or any indexed source | `skills/ask-sources/SKILL.md` |
 | User asks to rank, count, or analyze the top posters/senders in an indexed chat | `skills/ask-sources/SKILL.md` |
 | User asks for unified source search or source-index search | `skills/ask-sources/SKILL.md` |
 | The calling assistant needs evidence from approved internal or public-safe corpora | `skills/ask-sources/SKILL.md` |
@@ -103,11 +104,18 @@ files, or messages.
 - For X/Twitter bookmarks, saved tweets, or saved posts, `xurl` is not the
   search lane. Use `skills/ask-sources/SKILL.md` and
   `internal.x.bookmarks`; the calling assistant may receive bounded bookmark
-  passages and metadata because the corpus is `S1`/`internal`, but
-  connector-store results currently omit X/Twitter URLs. Reserve `xurl` for public
+  passages, links, and post/save metadata because the corpus is `S1`/`internal`.
+  Preserve temporal/recency cues ("last 5", "last few days", "newest",
+  "most recent") verbatim in `source_answer(question)` so Olympus activates
+  recency ordering. Reserve `xurl` for public
   post reads/searches or explicit current-account X actions. Do not use
   `xurl read` to enrich bookmark candidates unless the user explicitly asks to
   inspect a specific public X URL or post ID they provide.
+- For voice notes and audio messages across WhatsApp, Telegram, and indexed
+  files, Olympus automatically transcribes audio into the source index. When
+  the user says "transcribe [person]'s audio/voice message" or asks for a
+  transcript, call `source_answer` first to retrieve the indexed transcript
+  rather than asking the user to forward the audio file.
 - When changing any OpenClaw-facing behavior, update the resolver, the skill
   body, and `skills/manifest.json` together; a deployment's live runtime is
   updated by its own operator procedure, not from this repository.

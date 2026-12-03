@@ -226,6 +226,89 @@ describe('WhatsApp canonical product runtime', () => {
       store.close();
     }
   });
+
+  test('whatsapp extraction task uses shared multi-page planning, continueSoon, and boot atStart', async () => {
+    const planCursors: Array<string | undefined> = [];
+    const runCalls: Array<{ extractorKind?: string; leaseSeconds?: number }> = [];
+    let atStartPrepared = 0;
+    const runner = {
+      prepareReadersWithWaitingWork() {
+        atStartPrepared += 1;
+        return ['whisper_transcription'];
+      },
+      async plan(request: { cursor?: string }) {
+        planCursors.push(request.cursor);
+        // Simulate scanning 2 empty pk windows before finding the new audio message on page 3.
+        if (planCursors.length < 3) {
+          return {
+            candidates: 0,
+            jobsQueued: 0,
+            jobsExisting: 0,
+            jobsUnroutable: 0,
+            jobsRefused: 0,
+            extractorKinds: [],
+            nextCursor: String(planCursors.length * 2000),
+            done: false,
+          };
+        }
+        return {
+          candidates: 1,
+          jobsQueued: 1,
+          jobsExisting: 0,
+          jobsUnroutable: 0,
+          jobsRefused: 0,
+          extractorKinds: ['whisper_transcription'],
+          nextCursor: '6000',
+          done: false,
+        };
+      },
+      async run(request: { extractorKind?: string; leaseSeconds?: number }) {
+        runCalls.push({
+          ...(request.extractorKind ? { extractorKind: request.extractorKind } : {}),
+          ...(request.leaseSeconds !== undefined ? { leaseSeconds: request.leaseSeconds } : {}),
+        });
+        return {
+          processedJobs: 1,
+          counts: {
+            indexed: 1,
+            metadata_only: 0,
+            skipped_unsupported: 0,
+            skipped_too_large: 0,
+            failed_retryable: 0,
+            failed_terminal: 0,
+          },
+          paused: false,
+        };
+      },
+    } as unknown as NonNullable<Parameters<typeof createWhatsAppSchedulerSource>[0]['fileExtraction']>;
+
+    const sync = {
+      async pull() {
+        return { status: 'idle' as const, counts: {} };
+      },
+      lastStoreRunCompletedAt: () => undefined,
+    } as unknown as NonNullable<Parameters<typeof createWhatsAppSchedulerSource>[0]['sync']>;
+
+    const source = createWhatsAppSchedulerSource({
+      config: schedulerConfig(),
+      sync,
+      fileExtraction: runner,
+      extractionPlanLimit: 1,
+      extractionBatchSize: 2,
+    })!;
+    const extractTask = source.tasks.find((task) => task.id === 'whatsapp.personal.messages_extract')!;
+    expect(typeof extractTask.atStart).toBe('function');
+    extractTask.atStart?.();
+    expect(atStartPrepared).toBe(1);
+
+    const outcome = await extractTask.run();
+    // Crossed empty scan windows in a single pass instead of sleeping 30m per window.
+    expect(planCursors).toEqual([undefined, '2000', '4000']);
+    expect(runCalls).toEqual([{ extractorKind: 'whisper_transcription', leaseSeconds: 1_800 }]);
+    expect(outcome.status).toBe('progress');
+    expect(outcome.checkpoint).toBe('6000');
+    expect(outcome.continueSoon).toBe(true);
+  });
 });
 
 function fixtureRoot(): string {

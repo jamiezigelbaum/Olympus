@@ -66,6 +66,11 @@ describe('source skill runtime context', () => {
     expect(skill).toContain('legacy `sourceItem`');
     expect(skill).toContain('tools are unavailable, fail clearly');
     expect(resolver).toContain('| User asks to search Telegram, X/Twitter bookmarks, saved/bookmarked tweets/posts, Readwise, Drive/Docs, Dropbox, or another Olympus-indexed source | `skills/ask-sources/SKILL.md` |');
+    expect(resolver).toContain('| User asks to search WhatsApp, or asks to transcribe or retrieve the transcript of a voice note or audio message from WhatsApp, Telegram, or any indexed source | `skills/ask-sources/SKILL.md` |');
+    expect(skill).toContain('automatically transcribes voice notes and audio messages');
+    expect(skill).toContain('Preserve the user\'s temporal and recency cues verbatim');
+    expect(askSources?.description).toContain('WhatsApp');
+    expect(askSources?.description).toContain('voice-note/audio');
     expect(resolver).toContain('| User asks to search, summarize, inspect, or answer questions about Gmail/email | `skills/ask-sources/SKILL.md` |');
     expect(resolver).toContain('use one `source_answer` call and omit');
     expect(resolver).toContain('Do not route legal, financial');

@@ -1657,4 +1657,44 @@ describe('Analyst capability', () => {
     expect(result.citations[0]!.provenance.sourceItem.providerItemId).toBe('lab-1');
     expect(result.unanswered).toEqual([]);
   });
+
+  test('renders distinct saved/updated dates and conditional saved/updated rule in compact prompts', async () => {
+    const item = candidate('saved-1', ['Overview of local reasoning models.'], { tier: 'S1', domain: 'internal' });
+    item.provenance.citation = {
+      ...item.provenance.citation,
+      title: 'Local reasoning post',
+      authoredAt: '2026-11-28T10:00:00.000Z',
+      updatedAt: '2026-12-03T19:00:06.000Z',
+    };
+
+    const { model: compactModel, calls: compactCalls } = fakeModel(() => JSON.stringify({
+      parts: ['recently saved item'],
+      answer: 'Saved on 2026-12-03T19:00:06.000Z (authored 2026-11-28T10:00:00.000Z).',
+      citations: [{ evidence: 1, claim: 'Saved on 2026-12-03T19:00:06.000Z (authored 2026-11-28T10:00:00.000Z).' }],
+      unanswered: [],
+      sufficient: true,
+    }));
+    const compactAnalyst = createAnalyst(compactModel, { evidenceFormat: 'compact' });
+    await compactAnalyst.analyze(pack('List my last saved items', [item]), { localOnly: false });
+    expect(compactCalls[0]!.system).toContain('saved/updated');
+    expect(compactCalls[0]!.prompt).toContain('date: 2026-11-28T10:00:00.000Z · saved/updated: 2026-12-03T19:00:06.000Z');
+
+    // Packs without distinct updatedAt pay zero extra bytes for the rule.
+    const singleDate = candidate('single-1', ['Plain note.'], { tier: 'S1', domain: 'internal' });
+    singleDate.provenance.citation = {
+      ...singleDate.provenance.citation,
+      title: 'Plain note',
+      authoredAt: '2026-12-03T10:00:00.000Z',
+      updatedAt: '2026-12-03T10:00:00.000Z',
+    };
+    const { model: plainModel, calls: plainCalls } = fakeModel(() => JSON.stringify({
+      parts: ['note'],
+      answer: 'Plain note.',
+      citations: [{ evidence: 1, claim: 'Plain note.' }],
+      unanswered: [],
+      sufficient: true,
+    }));
+    await createAnalyst(plainModel, { evidenceFormat: 'compact' }).analyze(pack('What does the note say?', [singleDate]), { localOnly: false });
+    expect(plainCalls[0]!.system).not.toContain('saved/updated');
+  });
 });

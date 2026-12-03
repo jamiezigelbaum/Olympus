@@ -348,14 +348,99 @@ export function createXBookmarksConnectorStoreSyncHandler(
 
     async reconcile(request: XBookmarksReconcileRequest = {}): Promise<XBookmarksLiveSyncResult> {
       const attemptedAt = validAttemptedAt(request.attempted_at, now);
-      if (xApiInvocationProvenance(request.provenance) === 'scheduled' && reconcileStateStore) {
+      const provenance = xApiInvocationProvenance(request.provenance);
+      const recentWindowLimit = config.reconcileRecentWindowItems ?? 100;
+      const completedBaseline = reconcileStateStore?.completedSnapshot(account);
+      const watermark = usageStore.completeReconcileWatermark(account);
+      const storedCount = tierSet.openStores().reduce((sum, store) => sum + store.status(undefined, { countsMaxAgeMs: 60_000 }).counts.items, 0);
+      const knownAccountItems = Math.max(
+        completedBaseline?.itemsObserved ?? 0,
+        watermark?.items_seen ?? 0,
+        storedCount,
+      );
+      const resolvedUserId = options.userId?.trim() || env.OLYMPUS_SOURCE_INDEX_X_USER_ID?.trim();
+      const pendingSnapshot = Boolean(
+        reconcileStateStore && resolvedUserId
+        && reconcileStateStore.pendingCompletedSnapshot(account, resolvedUserId),
+      );
+      const knownUnfinished = completedBaseline === undefined
+        && reconcileStateStore?.stagedRecoveryStatus(account, attemptedAt).last_recovery_receipt_sha256 !== undefined;
+      const useRecentWindow = provenance === 'scheduled'
+        && recentWindowLimit > 0
+        && !pendingSnapshot
+        && knownAccountItems > recentWindowLimit
+        && (completedBaseline !== undefined || watermark !== undefined || knownUnfinished || storedCount > recentWindowLimit);
+
+      if (useRecentWindow) {
+        const usesIdOnly = !options.sourceClient || typeof options.sourceClient.fetchPostsByIds === 'function';
+        const perPostResources = usesIdOnly ? 1 : config.richResourceExpansionMultiplier;
+        assertReconcileCanFinishToday({
+          ...(reconcileStateStore ? { reconcileStateStore } : {}),
+          usageStore,
+          account,
+          config,
+          at: attemptedAt,
+          recentWindowEstimateMicrousd: recentWindowLimit * perPostResources * config.estimatedUnitCostMicrousd,
+        });
+        const connector = createXBookmarksApiSourceConnector({
+          ...connectorBase,
+          mode: 'recent_reconcile',
+          hasStoredBookmark: (postId) => tierSet.anyLegHasRow({
+            family: 'x',
+            provider: X_BOOKMARKS_PROVIDER,
+            accountScope: account,
+            providerItemId: postId,
+            localItemId: xBookmarkLocalItemId(account, postId),
+          }),
+          attemptedAt,
+          provenance,
+        });
+        const probed = await connector.probe();
+        let itemsIndexed = 0;
+        let chunksIndexed = 0;
+        let chunksEmbedded = 0;
+        let tieredCounts: TieredLaneReceiptCounts | undefined;
+        if (probed.changed) {
+          const run = await runLane(connector, {
+            placement: X_BOOKMARKS_STORE_PLACEMENT,
+            fetchContent: true,
+          }, false);
+          itemsIndexed = run.sync.itemsIndexed;
+          chunksIndexed = run.sync.chunksIndexed;
+          chunksEmbedded = run.embed.chunksEmbedded;
+          tieredCounts = run.tiered;
+        }
+        connector.assertGrantCurrent();
+        const nowDate = validAttemptedAt(undefined, now);
+        const completedAt = nowDate.getTime() < attemptedAt.getTime() ? attemptedAt : nowDate;
+        if (probed.checkpoint) {
+          usageStore.recordHeadCheckpoint(account, probed.checkpoint, completedAt);
+        }
+        usageStore.recordRecentReconcile(account, completedAt);
+        return withGuard({
+          status: itemsIndexed > 0 ? 'progress' : 'idle',
+          counts: {
+            api_requests: probed.counts.apiRequests,
+            items_seen: probed.counts.itemsSeen,
+            items_indexed: itemsIndexed,
+            chunks_indexed: chunksIndexed,
+            chunks_embedded: chunksEmbedded,
+            recent_window_reconcile: 1,
+            traversal_complete: 1,
+            ...(tieredCounts ?? {}),
+          },
+          ...(probed.warnings.length > 0 ? { warnings: probed.warnings } : {}),
+        }, connector.apiUsageStatus(), config);
+      }
+
+      if (provenance === 'scheduled' && reconcileStateStore) {
         assertReconcileCanFinishToday({ reconcileStateStore, usageStore, account, config, at: attemptedAt });
       }
       const connector = createXBookmarksApiSourceConnector({
         ...connectorBase,
         mode: 'reconcile',
         attemptedAt,
-        provenance: xApiInvocationProvenance(request.provenance),
+        provenance,
       });
       const probed = await connector.probe();
       const coverageScope = probed.coverageScope ?? 'account_snapshot';
@@ -753,26 +838,43 @@ export const X_RECONCILE_COST_TO_FINISH_GUARD = 'reconcile_cost_to_finish_guard'
  * finish it.
  */
 function assertReconcileCanFinishToday(input: {
-  reconcileStateStore: LocalXBookmarksReconcileStateStore;
+  reconcileStateStore?: LocalXBookmarksReconcileStateStore;
   usageStore: LocalXBookmarksApiUsageStore;
   account: string;
   config: XBookmarksLiveSyncConfig;
   at: Date;
+  recentWindowEstimateMicrousd?: number;
 }): void {
-  const expected = input.reconcileStateStore.completedSnapshot(input.account)?.itemsObserved;
+  const usage = input.usageStore.status({ account: input.account, config: input.config, now: input.at });
+  // Today's budget as the owner may have raised it.
+  const budget = withOwnerXSpend(input.config, input.at).dailyEstimatedSpendMicrousd;
+  const remaining = Math.max(0, budget - usage.estimated_spend_microusd);
+  if (input.recentWindowEstimateMicrousd !== undefined) {
+    if (input.recentWindowEstimateMicrousd <= remaining) return;
+    throw new XBookmarksLiveSyncError({
+      errorKind: 'api_request_guard',
+      message: 'X bookmarks recent-window check would not finish inside today\'s budget.',
+      retryAt: nextUtcDay(input.at),
+      degradedReason: X_RECONCILE_COST_TO_FINISH_GUARD,
+      counts: {
+        limit_stop_limit: budget,
+        limit_stop_used: usage.estimated_spend_microusd,
+        limit_stop_to_continue: input.recentWindowEstimateMicrousd,
+      },
+    });
+  }
+  const stateStore = input.reconcileStateStore;
+  if (!stateStore) return;
+  const expected = stateStore.completedSnapshot(input.account)?.itemsObserved;
   let staged = 0;
   let verified = 0;
   try {
-    const progress = input.reconcileStateStore.progress(input.account);
+    const progress = stateStore.progress(input.account);
     staged = progress.itemsStaged;
     verified = progress.globalVerifyItemsStaged;
   } catch {
     // No traversal under way: a fresh check reads everything.
   }
-  const usage = input.usageStore.status({ account: input.account, config: input.config, now: input.at });
-  // Today's budget as the owner may have raised it.
-  const budget = withOwnerXSpend(input.config, input.at).dailyEstimatedSpendMicrousd;
-  const remaining = Math.max(0, budget - usage.estimated_spend_microusd);
   const toFinish = expected === undefined
     ? undefined
     : (Math.max(0, expected - staged) * RECONCILE_GLOBAL_RESOURCES_PER_POST
@@ -781,7 +883,7 @@ function assertReconcileCanFinishToday(input: {
   // A size never measured is only known to be too big once a check has been
   // thrown away unfinished: a first check (a new install) runs and measures.
   const knownUnfinished = expected === undefined
-    && input.reconcileStateStore.stagedRecoveryStatus(input.account, input.at).last_recovery_receipt_sha256 !== undefined;
+    && stateStore.stagedRecoveryStatus(input.account, input.at).last_recovery_receipt_sha256 !== undefined;
   if (expected === undefined ? !knownUnfinished : toFinish! <= remaining) return;
   throw new XBookmarksLiveSyncError({
     errorKind: 'api_request_guard',

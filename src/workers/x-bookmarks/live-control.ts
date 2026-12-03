@@ -70,6 +70,13 @@ export interface XBookmarksLiveSyncConfig {
   maxCatchupPages: number;
   headPageSizeLadder: readonly number[];
   reconcileMaxItems: number;
+  /**
+   * Bounded newest-first bookmark count checked by routine scheduled reconciles
+   * once an account already holds a larger established baseline (default 100,
+   * costing ~$0.10/day ID-only plus rich fetches for missing IDs only). Set to
+   * 0 to disable the recent-window fast path and always run a full walk.
+   */
+  reconcileRecentWindowItems?: number;
   reconcileMaxFolders: number;
   reconcileMaxPagesPerScope: number;
   reconcilePageSize: number;
@@ -288,6 +295,10 @@ export function defaultXBookmarksLiveSyncConfig(
       env.OLYMPUS_SOURCE_INDEX_X_HEAD_PAGE_SIZE_LADDER,
     ),
     reconcileMaxItems: boundedPositiveIntegerEnv(env.OLYMPUS_SOURCE_INDEX_X_RECONCILE_MAX_ITEMS, 25_000, 1, 100_000),
+    reconcileRecentWindowItems: Math.min(
+      1_000,
+      nonNegativeIntegerEnv(env.OLYMPUS_SOURCE_INDEX_X_RECONCILE_RECENT_WINDOW_ITEMS, 100),
+    ),
     reconcileMaxFolders: boundedPositiveIntegerEnv(env.OLYMPUS_SOURCE_INDEX_X_RECONCILE_MAX_FOLDERS, 500, 1, 5_000),
     reconcileMaxPagesPerScope: boundedPositiveIntegerEnv(env.OLYMPUS_SOURCE_INDEX_X_RECONCILE_MAX_PAGES_PER_SCOPE, 500, 1, 5_000),
     reconcilePageSize: boundedPositiveIntegerEnv(
@@ -727,6 +738,20 @@ export class LocalXBookmarksApiUsageStore {
       Number(proof.stagedRecoveryCompleted === true),
       now,
     );
+  }
+
+  /**
+   * Advance reconcile freshness after a bounded scheduled recent-window check
+   * without overwriting the prior full-snapshot baseline's proof columns.
+   */
+  recordRecentReconcile(account: string, completedAt: Date): void {
+    const now = validDate(completedAt).toISOString();
+    this.db.query(`
+      UPDATE x_bookmarks_live_state
+      SET reconcile_completed_at = ?, updated_at = ?
+      WHERE account_id = ?
+        AND (reconcile_completed_at IS NULL OR reconcile_completed_at <= ?)
+    `).run(now, now, requireAccount(account), now);
   }
 
   reserveRequest(input: {

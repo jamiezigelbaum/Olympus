@@ -1,10 +1,11 @@
 ---
 name: ask-sources
 version: 0.1.0
-description: Search Olympus source-index corpora through calling-assistant-safe source tools; email/Gmail, Dropbox, Telegram, X/Twitter bookmarks, Drive, Readwise, and unified private asks use source_answer unless the user needs locator cards from source_index_search or chat sender counts from source_index_status. Never use bash, raw databases, local files, or shell fallback for ordinary source questions.
+description: Search Olympus source-index corpora through calling-assistant-safe source tools; email/Gmail, Dropbox, WhatsApp, Telegram, X/Twitter bookmarks, Drive, Readwise, indexed voice-note/audio transcripts, and unified private asks use source_answer unless the user needs locator cards from source_index_search or chat sender counts from source_index_status. Never use bash, raw databases, local files, or shell fallback for ordinary source questions.
 triggers:
   - user asks the calling assistant to search across sources, source index, or unified search
-  - user asks the calling assistant to search email, Gmail, Telegram, X bookmarks, Readwise, Drive, Docs, Dropbox, or other Olympus-indexed sources
+  - user asks the calling assistant to search email, Gmail, WhatsApp, Telegram, X bookmarks, Readwise, Drive, Docs, Dropbox, or other Olympus-indexed sources
+  - user asks to transcribe or give the transcript of a voice note, audio message, or recording from WhatsApp, Telegram, or another indexed source
   - user asks to rank, count, or compare posters or senders in an indexed chat
   - user asks about Twitter bookmarks, X bookmarks, saved/bookmarked tweets, or saved/bookmarked posts
   - task needs evidence from approved internal or public-safe source corpora
@@ -57,6 +58,20 @@ Use Olympus source tools, not raw stores.
   assuming a chat or folder lives in only one tier.
   Do not infer Dropbox from legal, financial, medical, tax, or similar private
   subject matter; those topics can live in email, files, or protected messages.
+- Olympus automatically transcribes voice notes and audio messages across
+  indexed messaging and file sources (such as WhatsApp, Telegram, and audio
+  files). When the user says "transcribe [person]'s audio/voice message" or
+  asks for a transcript or exact wording of a voice note or recording, they
+  want the indexed transcript — call `source_answer` first (preserving their
+  phrasing and asking for the full transcript) instead of assuming you need
+  raw audio bytes or asking them to forward the file. Only ask the user to
+  forward audio if Olympus confirms no transcript exists or the audio is
+  untranscribed.
+- Preserve the user's temporal and recency cues verbatim in
+  `source_answer(question)` — phrases like "last 5", "last few days",
+  "newest", "most recent", "latest", or "today" activate Olympus's recency
+  ordering and recency seats. Never strip them into a bare topic query (such
+  as rewriting "list my last 5 AI bookmarks" into "AI bookmarks").
 - Treat `source_answer.answer` as answer-ready. When it directly answers the
   user's question, pass through the answer and its citations cleanly — do not
   add boilerplate "Coverage is incomplete" disclaimers or recite routine audit
@@ -118,8 +133,9 @@ If the read says `reading_on_demand`, Olympus only had the file's name and is re
 
 - `source_index_search` is for safe result cards, locator lookups, and
   diagnostics. It must not return secure-local source text. Internal X
-  connector-store bookmark results may return bounded bookmark passages and
-  metadata, but they omit X/Twitter URLs for now.
+  connector-store bookmark results return bounded bookmark passages, links,
+  and post/save timestamps (`authored_at` for when the post was published and
+  `updated_at` for when it was saved/updated).
 - When the user asks for a Dropbox file path, Finder link, Dropbox link, or
   "where is this file?", the calling assistant must call `source_index_search` with
   `include_locators: true`.
@@ -230,8 +246,7 @@ Good calling-assistant request shape:
 - leave `include_internal_content` true when the user asks the calling assistant to reason
   from, summarize, or answer using bookmark contents. X bookmarks are
   `S1`/`internal`, so the calling assistant may receive bounded bookmark passages, author
-  signals, and folder names. The connector-store result path omits X/Twitter
-  URLs for now.
+  signals, post links, post/save timestamps, and folder names.
 - use `source_index_search` with `corpus_id: internal.x.bookmarks` when the
   user wants result cards, bookmark passages, provenance, folder signals,
   or diagnostics
@@ -245,8 +260,8 @@ Good calling-assistant request shape:
 the current private bookmark corpus. A natural-language request such as "what TV
 shows have I saved in my X bookmarks?" is a source-index request, not an X API
 request. Do not enrich bookmark candidates with `xurl read` in the same answer;
-use the source-index evidence and state that URL fields are not available from
-connector-store results yet. Only use `xurl read` after the user explicitly asks
+use the source-index evidence directly (including any returned links and
+saved/updated timestamps). Only use `xurl read` after the user explicitly asks
 to inspect a specific public X URL or post ID they provide. If the source-index
 lane is stale or incomplete, say that the indexed X
 bookmark corpus is partial and needs the browser-authenticated collector; do not

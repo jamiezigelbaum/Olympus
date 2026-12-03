@@ -122,6 +122,7 @@ const VERSION_INSTRUCTION =
 // answer's own sentence, the local model's claim matches.
 const CLAIM_RULE = 'Each citation\'s "claim" is one sentence copied word for word from "answer": the sentence that item supports. One citation per sentence and item.';
 const AUTHOR_RULE = 'Attribute a message to its recorded author. "You" as the author means the person asking. A conversation label identifies where the message appeared. If the evidence gives no author, leave the speaker unspecified. When the question asks for a message from or in a conversation with a named person, answer only from items in that person\'s conversation or authored by that person — never substitute a message from another conversation or from "You" when asked what someone else said.';
+const SAVED_UPDATED_RULE = 'When an item lists both "date" and "saved/updated", "date" is authored/published time and "saved/updated" is when saved or updated; use "saved/updated" for recently saved asks.';
 
 const ANALYST_SYSTEM = [
   'You are an evidence analyst. Answer the question USING ONLY the numbered evidence provided.',
@@ -694,8 +695,17 @@ export function analystPromptBytes(
   return promptEncoder.encode(`${analystSystem(pack, false)}\n\n${buildAnalystPrompt(pack, localOnly)}${bound}`).length;
 }
 
+function hasDistinctSavedUpdated(pack: EvidencePack): boolean {
+  return pack.candidates.some((candidate) => {
+    const authored = candidate.provenance.citation?.authoredAt?.trim();
+    const updated = candidate.provenance.citation?.updatedAt?.trim();
+    return Boolean(authored && updated && updated !== authored);
+  });
+}
+
 function analystSystem(pack: EvidencePack, compact: boolean, notes: AnalystReadingNotes | 'batched' = 'off'): string {
-  const system = withAuthorRule(compact ? compactSystem(notes) : ANALYST_SYSTEM, pack);
+  let system = withAuthorRule(compact ? compactSystem(notes) : ANALYST_SYSTEM, pack);
+  if (compact && hasDistinctSavedUpdated(pack)) system = `${system}\n${SAVED_UPDATED_RULE}`;
   return isReadWidePack(pack) ? `${system}\nState reading coverage from Coverage matches: read N of M matching items, with M minus N left out; a + marks a lower bound. In evidence means supplied passages, not every page of a file.` : system;
 }
 
@@ -828,7 +838,7 @@ function formatCompactCandidate(
   const updated = citation?.updatedAt?.trim();
   const when = authored || updated;
   if (when) details.push(`date: ${when}`);
-  if (authored && updated && updated !== authored) details.push(`updated: ${updated}`);
+  if (authored && updated && updated !== authored) details.push(`saved/updated: ${updated}`);
   const rawSource = citation?.sourceLabel?.trim();
   const mappedSource = rawSource ? providerSourceLabel(rawSource) : undefined;
   const source = mappedSource && mappedSource.toLowerCase() !== rawSource!.toLowerCase()
