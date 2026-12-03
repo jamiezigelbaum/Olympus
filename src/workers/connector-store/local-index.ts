@@ -10142,7 +10142,7 @@ export class LocalConnectorStore {
     const row = this.db.query(`
       SELECT source_version, content_hash, mime_type, title, locator_uri,
              sender_id, sender_label, sender_is_owner,
-             ${this.childItemColumnsPresent ? 'size_bytes' : 'NULL AS size_bytes'},
+             ${this.childItemColumnsPresent ? 'parent_local_item_id, size_bytes' : 'NULL AS parent_local_item_id, NULL AS size_bytes'},
              authored_at, updated_at, tombstoned
       FROM items
       WHERE provider = ? AND account_scope = ?
@@ -10162,12 +10162,17 @@ export class LocalConnectorStore {
       sender_id: string | null;
       sender_label: string | null;
       sender_is_owner: number | null;
+      parent_local_item_id: string | null;
       authored_at: string | null;
       updated_at: string | null;
       tombstoned: number;
       size_bytes: number | null;
     } | null;
     if (!row || row.tombstoned === 1) return undefined;
+    // Top-level items (such as chat voice notes) own their sender metadata;
+    // child attachments inherit sender from their parent, whose names may be
+    // Private, so child re-emits must not copy parent sender columns forward.
+    const ownSender = row.parent_local_item_id === null;
     return {
       ...(row.size_bytes !== null ? { sizeBytes: row.size_bytes } : {}),
       ...(this.readOnDemand(identity.localItemId, row.source_version ?? '') ? { read_on_demand: true as const } : {}),
@@ -10176,9 +10181,9 @@ export class LocalConnectorStore {
       ...(row.mime_type ? { mimeType: row.mime_type } : {}),
       ...(row.title ? { name: row.title } : {}),
       ...(row.locator_uri ? { locatorUri: row.locator_uri } : {}),
-      ...(row.sender_id ? { senderId: row.sender_id } : {}),
-      ...(row.sender_label ? { senderLabel: row.sender_label } : {}),
-      ...(row.sender_is_owner !== null ? { senderIsOwner: row.sender_is_owner === 1 } : {}),
+      ...(ownSender && row.sender_id ? { senderId: row.sender_id } : {}),
+      ...(ownSender && row.sender_label ? { senderLabel: row.sender_label } : {}),
+      ...(ownSender && row.sender_is_owner !== null ? { senderIsOwner: row.sender_is_owner === 1 } : {}),
       ...(row.authored_at ? { authoredAt: row.authored_at } : {}),
       ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
     };
