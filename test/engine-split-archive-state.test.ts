@@ -1,7 +1,7 @@
 // Regressions for #1324: stores and archive files written after a split front
 // boots must be visible there, and the background must leave its uploads alone.
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createWorkerFetch, createUnixSocketFetch } from '../src/core/worker-transport.ts';
 import { createArchiveImportRuntime } from '../src/workers/archive-import/runtime.ts';
@@ -31,7 +31,7 @@ afterEach(async () => {
 });
 
 async function split(options: { observeFilesystem?: boolean; preload?: string } = {}) {
-  const home = mkdtempSync('/tmp/oas-');
+  const home = realpathSync(mkdtempSync('/tmp/oas-'));
   roots.push(home);
   mkdirSync(join(home, 'run'), { mode: 0o700 });
   const env = {
@@ -137,7 +137,7 @@ async function split(options: { observeFilesystem?: boolean; preload?: string } 
   const front = spawn('front');
   await waitFor(() => front.output().includes('worker listening') || front.child.exitCode !== null, { timeoutMs: 60_000 }).catch((error) => { throw new Error(front.output(), { cause: error }); });
   expect(front.output()).toContain('worker listening');
-  const workerFetch = createWorkerFetch({ platform: 'linux', env });
+  const workerFetch = createWorkerFetch({ env });
   const origin = 'http://127.0.0.1:8010';
   const fetcher = (request: Request) => workerFetch(request);
   const read = async (path: string) => {

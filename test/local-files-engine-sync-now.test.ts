@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildEnvBridgeSovereigntyConfig } from '../src/core/sovereignty.ts';
 import { approveClassifier } from '../src/workers/classification-ledger.ts';
@@ -16,7 +16,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
 
 async function engine(split: boolean, tier: 'private' | 'secure') {
-  const home = mkdtempSync('/tmp/olympus-files-engine-');
+  const home = realpathSync(mkdtempSync('/tmp/olympus-files-engine-'));
   cleanups.push(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, 'run'), { mode: 0o700 });
   const socket = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
@@ -98,7 +98,7 @@ async function engine(split: boolean, tier: 'private' | 'secure') {
     spawn('front');
   } else spawn();
   await waitFor(() => output.includes('worker listening'), { timeoutMs: 30_000 });
-  const workerFetch = createWorkerFetch({ platform: 'linux', env });
+  const workerFetch = createWorkerFetch({ env });
   const call = async (path: string, body?: unknown): Promise<any> => {
     const response = await workerFetch(`http://127.0.0.1:${port}${path}`, {
       method: body === undefined ? 'GET' : 'POST',

@@ -3,7 +3,7 @@
 // front: it reads as empty until the background creates it, and the front never creates it. Spawning tests carry an
 // explicit timeout (test/spawn-timeout-guard.test.ts).
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createWorkerFetch } from '../src/core/worker-transport.ts';
 import { resolvedStorePath } from '../src/core/source-placement.ts';
@@ -44,7 +44,7 @@ function spawnWorker(env: Record<string, string>, role: 'background' | 'front'):
 }
 
 async function startSplit(extraEnv: Record<string, string> = {}, beforeFront?: (env: Record<string, string>) => void) {
-  const home = mkdtempSync(join('/tmp', 'oec-'));
+  const home = realpathSync(mkdtempSync(join('/tmp', 'oec-')));
   roots.push(home);
   mkdirSync(join(home, 'run'), { mode: 0o700 });
   const port = (() => { const server = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } }); const value = server.port; server.stop(true); return value; })();
@@ -75,7 +75,7 @@ async function startSplit(extraEnv: Record<string, string> = {}, beforeFront?: (
   const front = spawnWorker(env, 'front');
   await waitFor(() => front.output().includes('worker listening'), { timeoutMs: 60_000 });
 
-  const workerFetch = createWorkerFetch({ platform: 'linux', env });
+  const workerFetch = createWorkerFetch({ env });
   // The corpora the front serves: index status lists every corpus it knows, and marks the mounted ones configured.
   // Every status the front serves is the background's count, which shows a new store at its next recount; the
   // front says in its log when it has mounted one.
@@ -181,7 +181,7 @@ describe('a store the front may mount', () => {
   // The background creates a store's file before it writes its schema: until then a read-only open throws, so the front
   // waits instead of mounting it (the dashboard answered 500 while it threw).
   test('is readable only once its writer has recorded a schema', () => {
-    const root = mkdtempSync(join('/tmp', 'oec-'));
+    const root = realpathSync(mkdtempSync(join('/tmp', 'oec-')));
     roots.push(root);
     const path = join(root, 'store.sqlite');
     expect(connectorStoreReadableNow(path)).toBe(false);

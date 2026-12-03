@@ -5,7 +5,7 @@
 // serves no HTTP, only its command socket. Spawning tests carry an explicit
 // timeout (test/spawn-timeout-guard.test.ts).
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { connectThisComputerSource } from '../src/core/this-computer.ts';
 import { resolvedStorePath } from '../src/core/source-placement.ts';
@@ -51,7 +51,7 @@ function spawnWorker(env: Record<string, string>, role: 'background' | 'front', 
 describe('the engine split boots as two processes', () => {
   test('the front waits for the background, then serves; the background serves only its socket', async () => {
     // Short paths: a unix socket path has a length limit.
-    const home = mkdtempSync(join('/tmp', 'oes-'));
+    const home = realpathSync(mkdtempSync(join('/tmp', 'oes-')));
     roots.push(home);
     mkdirSync(join(home, 'run'), { mode: 0o700 });
     const port = (() => { const server = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } }); const value = server.port; server.stop(true); return value; })();
@@ -130,7 +130,7 @@ describe('the engine split boots as two processes', () => {
   }, 120_000);
 
   test('the front answers through cleanup and visibility warm-up, then serves its read-only stores on the same socket', async () => {
-    const home = mkdtempSync(join('/tmp', 'oes-'));
+    const home = realpathSync(mkdtempSync(join('/tmp', 'oes-')));
     roots.push(home);
     mkdirSync(join(home, 'run'), { mode: 0o700 });
     const port = (() => { const server = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } }); const value = server.port; server.stop(true); return value; })();
