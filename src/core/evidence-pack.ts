@@ -553,7 +553,7 @@ async function buildPreparedEvidencePackDetailed(
           ...(mappedSource ? { source: mappedSource } : {}),
           ...(citation?.conversationLabel ? { conversation: citation.conversationLabel } : {}),
           ...(citation?.authorLabel ? { author: citation.authorLabel } : {}),
-          ...(citation?.mimeType?.trim().toLowerCase().startsWith('audio/') ? { mediaKind: 'audio transcript' } : {}),
+          ...(entry.provenance.localIds?.mime_type?.trim().toLowerCase().startsWith('audio/') ? { mediaKind: 'audio transcript' } : {}),
         });
       },
       keep: readWide ? scorable.length : input.maxResults,

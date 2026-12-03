@@ -29112,7 +29112,7 @@ function formatCompactCandidate(candidate, number, versionNote, passages = candi
   const author = citation?.authorLabel?.trim();
   if (author)
     details.push(`from: ${compactSourceText(author)}`);
-  if (citation?.mimeType?.trim().toLowerCase().startsWith("audio/"))
+  if (candidate.provenance.localIds?.mime_type?.trim().toLowerCase().startsWith("audio/"))
     details.push("type: audio transcript");
   if (conversation && compactSourceText(conversation) !== title)
     details.push(`conversation: ${compactSourceText(conversation)}`);
@@ -72055,7 +72055,8 @@ function provenanceFromSearchRow(corpusId, row, personName) {
     } : {},
     localIds: {
       corpus_id: corpusId,
-      local_item_id: row.sourceItem.localItemId
+      local_item_id: row.sourceItem.localItemId,
+      ...isAudioMimeType(row.mimeType) ? { mime_type: row.mimeType } : {}
     },
     syncRunId: row.syncRunId,
     citation: {
@@ -72063,7 +72064,6 @@ function provenanceFromSearchRow(corpusId, row, personName) {
       sourceLabel: row.sourceItem.provider,
       ...row.conversationLabel ? { conversationLabel: row.conversationLabel } : {},
       ...authorLabel ? { authorLabel } : {},
-      ...row.mimeType ? { mimeType: row.mimeType } : {},
       ...row.authoredAt ? { authoredAt: row.authoredAt } : {},
       ...row.updatedAt ? { updatedAt: row.updatedAt } : {}
     }
@@ -113705,7 +113705,7 @@ async function buildPreparedEvidencePackDetailed(input) {
           ...mappedSource ? { source: mappedSource } : {},
           ...citation?.conversationLabel ? { conversation: citation.conversationLabel } : {},
           ...citation?.authorLabel ? { author: citation.authorLabel } : {},
-          ...citation?.mimeType?.trim().toLowerCase().startsWith("audio/") ? { mediaKind: "audio transcript" } : {}
+          ...entry.provenance.localIds?.mime_type?.trim().toLowerCase().startsWith("audio/") ? { mediaKind: "audio transcript" } : {}
         });
       },
       keep: readWide ? scorable.length : input.maxResults,

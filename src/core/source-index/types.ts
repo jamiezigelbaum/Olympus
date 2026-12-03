@@ -140,8 +140,6 @@ export interface SourceCitationMetadata {
   conversationLabel?: string;
   /** Message author/sender label; distinct from the conversation label. */
   authorLabel?: string;
-  /** Item media type when known (e.g., audio/ogg for voice notes). */
-  mimeType?: string;
   uri?: string;
   authoredAt?: string;
   updatedAt?: string;

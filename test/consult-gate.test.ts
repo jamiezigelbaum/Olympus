@@ -77,7 +77,6 @@ const FULL_PROVENANCE = {
     sourceLabel: 'leaf-source-label',
     conversationLabel: 'leaf-conversation-label',
     authorLabel: 'leaf-author-label',
-    mimeType: 'leaf-mime-type',
     uri: 'leaf-citation-uri',
     authoredAt: 'leaf-authored-at',
     updatedAt: 'leaf-updated-at',
