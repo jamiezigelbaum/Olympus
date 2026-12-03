@@ -40,6 +40,7 @@ import { SourceModelPolicyDeniedError } from '../../core/source-model-policy.ts'
 import { EVIDENCE_COPY_SIMILARITY, evidenceDateValue, evidenceVersionGroups, evidenceVersions } from '../../core/evidence-versions.ts';
 import type { SourceFamily } from '../../core/source-index/types.ts';
 import { conversationCitationTitle } from '../../core/parent-label.ts';
+import { providerSourceLabel } from '../../core/remote-result.ts';
 import {
   NoPrivateEvidenceError,
   checkPrivateEvidence,
@@ -149,7 +150,7 @@ export interface PrivateSourceLinks {
  */
 export type PanelRelevance = (
   question: string,
-  items: () => Promise<ReadonlyArray<{ title?: string; text: string } | undefined>>,
+  items: () => Promise<ReadonlyArray<{ title?: string; source?: string; authorLabel?: string; text: string } | undefined>>,
   signal?: AbortSignal,
 ) => Promise<readonly number[] | undefined>;
 
@@ -601,6 +602,7 @@ export function privateEvidence(
     const locator = string(hit.locator) ?? string(citation?.uri) ?? string(content?.url);
     const source = string(citation?.sourceLabel) ?? string(sourceItem?.provider);
     const date = string(citation?.authoredAt) ?? string(content?.authoredAt) ?? string(citation?.updatedAt);
+    const updatedAt = string(citation?.updatedAt);
     const family = string(sourceItem?.family) as SourceFamily | undefined;
     sources.push(index);
     items.push({
@@ -612,6 +614,7 @@ export function privateEvidence(
       ...(locator ? { locator } : {}),
       ...(source ? { source } : {}),
       ...(date ? { date } : {}),
+      ...(updatedAt && updatedAt !== date ? { updatedAt } : {}),
       ...(family ? { family } : {}),
     });
   });
@@ -846,14 +849,26 @@ export function embeddingPanelRelevance(
     const offered = await items();
     const present = offered.flatMap((item, index) => (item ? [{ index, item }] : []));
     if (present.length === 0) return undefined;
-    const named = present.filter((entry) => entry.item.title?.trim());
+    const headerOf = (item: { title?: string; source?: string; authorLabel?: string }): string => {
+      const title = item.title?.trim() ?? '';
+      const rawSource = item.source?.trim();
+      const source = rawSource ? (providerSourceLabel(rawSource) ?? rawSource) : undefined;
+      const author = item.authorLabel?.trim();
+      return [
+        source && source !== title ? source : '',
+        title,
+        author && author !== title ? `from: ${author}` : '',
+      ].filter(Boolean).join(' · ');
+    };
+    const named = present.filter((entry) => headerOf(entry.item).length > 0);
     const [titles, texts] = await Promise.all([
       named.length > 0
-        ? model.embed(named.map((entry) => ({ text: entry.item.title!.trim() })), { taskType: 'RETRIEVAL_DOCUMENT' })
+        ? model.embed(named.map((entry) => ({ text: headerOf(entry.item) })), { taskType: 'RETRIEVAL_DOCUMENT' })
         : Promise.resolve([] as number[][]),
       model.embed(present.map(({ item }) => {
+        const header = headerOf(item);
         const head = item.text.slice(0, RELEVANCE_TEXT_CHARS);
-        return { text: item.title ? `${item.title}\n${head}` : head };
+        return { text: header ? `${header}\n${head}` : head };
       }), { taskType: 'RETRIEVAL_DOCUMENT' }),
     ]);
     if (texts.length !== present.length || titles.length !== named.length) return undefined;

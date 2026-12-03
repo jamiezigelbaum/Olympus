@@ -17,7 +17,7 @@ describe('WhatsApp group-name resolution and conversation-title backfill', () =>
     const dataDir = join(dir, 'data');
     mkdirSync(spoolDir, { recursive: true });
     mkdirSync(dataDir, { recursive: true });
-    const env = { OLYMPUS_DATA_DIR: dataDir };
+    const env = { HOME: dir, OLYMPUS_DATA_DIR: dataDir };
     const groupJid = '120363000000000999@g.us';
 
     // Spool two messages captured before group names existed (empty chat_name).
@@ -112,6 +112,71 @@ describe('WhatsApp group-name resolution and conversation-title backfill', () =>
         'WA_MSG_3',
       ]);
       expect(afterThird.every((row) => row.title === 'Sala Amor')).toBe(true);
+    } finally {
+      lane.newStores.internal?.current()?.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('backfills blanked WhatsApp sender metadata from the spool on pull', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'olympus-wa-sender-backfill-'));
+    const spoolDir = join(dir, 'spool');
+    const dataDir = join(dir, 'data');
+    mkdirSync(spoolDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    const env = { HOME: dir, OLYMPUS_DATA_DIR: dataDir };
+
+    writeFileSync(
+      join(spoolDir, '2026-12-03.jsonl'),
+      `${JSON.stringify({
+        id: 'WA_AUDIO_1',
+        chat_jid: '34600000001@s.whatsapp.net',
+        chat_name: 'Luis',
+        sender_jid: '15550000001@s.whatsapp.net',
+        sender_name: 'Jamie',
+        from_me: true,
+        timestamp: '2026-12-03T12:04:24Z',
+        text: 'Voice note transcript.',
+      })}\n`,
+      'utf8',
+    );
+
+    const store = new LocalConnectorStore({
+      dbPath: join(dataDir, 'wa-secure.sqlite'),
+      corpusId: WHATSAPP_LIVE_CORPUS_ID,
+      family: 'chat',
+      trustDomain: 'secure_local',
+    });
+    const lane = createWhatsAppTierLane({ store, env });
+    const firstHandler = createWhatsAppConnectorStoreSyncHandler({
+      store,
+      spoolDir,
+      env,
+      tierSet: lane.set,
+    });
+
+    try {
+      await firstHandler.pull();
+      const targetStore = lane.newStores.internal?.current() ?? store;
+      const { Database } = await import('bun:sqlite');
+      const db = new Database(targetStore.dbPath);
+      db.query('UPDATE items SET sender_id = NULL, sender_label = NULL, sender_is_owner = NULL WHERE provider_item_id = ?').run('WA_AUDIO_1');
+      db.close();
+      expect(targetStore.providerItemIdsWithoutAuthor('whatsapp').has('WA_AUDIO_1')).toBe(true);
+
+      const secondHandler = createWhatsAppConnectorStoreSyncHandler({
+        store,
+        spoolDir,
+        env,
+        tierSet: lane.set,
+      });
+      await secondHandler.pull();
+
+      expect(targetStore.providerItemIdsWithoutAuthor('whatsapp').size).toBe(0);
+      const row = targetStore.searchItemsDetailed('Voice note transcript', 5).rows[0]!;
+      expect(row.senderIsOwner).toBe(true);
+      expect(row.authorLabel).toBe('Jamie');
     } finally {
       lane.newStores.internal?.current()?.close();
       store.close();

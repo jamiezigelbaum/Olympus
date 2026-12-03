@@ -235,9 +235,23 @@ export async function rerankCandidates<T>(options: RerankCandidatesOptions<T>): 
   });
 }
 
-/** The candidate's title and text, whitespace-collapsed and bounded. */
-export function rerankPassage(title: string | undefined, chunks: readonly string[]): string {
-  const parts = [title?.trim() ?? '', ...chunks.map((chunk) => chunk.trim())].filter(Boolean);
+/** The candidate's header metadata, title and text, whitespace-collapsed and bounded. */
+export function rerankPassage(
+  title: string | undefined,
+  chunks: readonly string[],
+  metadata?: { source?: string; conversation?: string; author?: string },
+): string {
+  const cleanTitle = title?.trim() ?? '';
+  const source = metadata?.source?.trim();
+  const conversation = metadata?.conversation?.trim();
+  const author = metadata?.author?.trim();
+  const headerParts = [
+    source && source !== cleanTitle ? source : '',
+    cleanTitle,
+    conversation && conversation !== cleanTitle ? `conversation: ${conversation}` : '',
+    author ? `from: ${author}` : '',
+  ].filter(Boolean);
+  const parts = [headerParts.join(' · '), ...chunks.map((chunk) => chunk.trim())].filter(Boolean);
   return clipPassage(parts.join('\n'));
 }
 

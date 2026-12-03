@@ -3,6 +3,7 @@ import { withKeywordRequestScope } from './source-index/keyword-context.ts';
 import { bindReleaseChunks, copyReleaseChunks } from './release-manifest.ts';
 import { KEYWORD_PREPARATION_INCOMPLETE, keywordPreparationGap, RECENT_ITEMS_CUT_SHORT, RERANK_FALLBACK_GAP, STARTUP_SEARCH_GAP, VISIBILITY_CHECK_CUT_SHORT, recentItemsTimeoutGap, semanticSearchTimedOut, semanticTimeoutGap, visibilityCheckTimeoutGap } from './source-index/partial-search.ts';
 import { startupProgress } from './startup-progress.ts';
+import { providerSourceLabel } from './remote-result.ts';
 import {
   rerankCandidates,
   rerankPassage,
@@ -544,7 +545,16 @@ async function buildPreparedEvidencePackDetailed(
       reranker,
       query: literalSearchQuery(input),
       items: scorable,
-      passageOf: (entry) => rerankPassage(entry.provenance.citation?.title, entry.content?.chunks ?? []),
+      passageOf: (entry) => {
+        const citation = entry.provenance.citation;
+        const rawSource = citation?.sourceLabel?.trim();
+        const mappedSource = rawSource ? (providerSourceLabel(rawSource) ?? rawSource) : undefined;
+        return rerankPassage(citation?.title, entry.content?.chunks ?? [], {
+          ...(mappedSource ? { source: mappedSource } : {}),
+          ...(citation?.conversationLabel ? { conversation: citation.conversationLabel } : {}),
+          ...(citation?.authorLabel ? { author: citation.authorLabel } : {}),
+        });
+      },
       keep: readWide ? scorable.length : input.maxResults,
       ...(input.rerankTimers ? { timers: input.rerankTimers } : {}),
       onScores: (entries, outcome) => {
@@ -891,7 +901,7 @@ const RECENCY_TIME_UNITS = new Set([
   'month', 'months', 'year', 'years',
 ]);
 const MAX_REQUESTED_RECENCY_SEATS = 8;
-const SUMMARY_RECENCY_CUES = new Set(['summarize', 'summarise', 'summary', 'recap', 'overview', 'digest']);
+const SUMMARY_RECENCY_CUES = new Set(['summarize', 'summarise', 'summary', 'summaries', 'recap', 'overview', 'digest']);
 const DEFAULT_TEMPORAL_SUMMARY_RECENCY_SEATS = 6;
 
 function asciiWordTokens(value: string): string[] {

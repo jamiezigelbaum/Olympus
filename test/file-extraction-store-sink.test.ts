@@ -239,6 +239,79 @@ describe('extraction factory store sink', () => {
     }
   });
 
+  test('extraction enrichment preserves stored sender metadata and owner attribution', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'factory-sink-sender-'));
+    const store = new LocalConnectorStore({
+      dbPath: join(dir, 'store.sqlite'),
+      corpusId: 'secure_local.whatsapp.messages',
+      family: 'chat',
+      trustDomain: 'secure_local',
+    });
+    const voiceNote: RawItem = {
+      identity: {
+        family: 'chat',
+        provider: 'whatsapp',
+        accountScope: 'personal',
+        providerConversationId: 'luis@s.whatsapp.net',
+        providerItemId: 'wa-voice-1',
+        localItemId: 'whatsapp:personal:luis@s.whatsapp.net:wa-voice-1',
+        sourceVersion: 'v1',
+      },
+      mimeType: 'audio/ogg',
+      content: { kind: 'metadata_only' },
+      metadata: {
+        title: 'Luis',
+        chat: 'Luis',
+        senderId: 'owner@s.whatsapp.net',
+        senderLabel: 'Jamie',
+        senderIsOwner: true,
+        authoredAt: '2026-12-03T12:04:24Z',
+      },
+      fetchedAt: '2026-12-03T12:04:25Z',
+    };
+    try {
+      await store.syncFromConnector(
+        {
+          ...createConnector([voiceNote], buildSourceSensitivity({ trustTier: 'S4', trustDomain: 'secure_local' })),
+          family: 'chat',
+        },
+        { fetchContent: false, deferMetadataOnlyContent: true },
+      );
+      const sink = createConnectorStoreExtractionSink({
+        store,
+        syncConnectorId: 'whatsapp-extraction',
+        ownerConnectorId: 'seed-connector',
+        ownershipKind: 'observed',
+        classify: () => buildSourceSensitivity({ trustTier: 'S4', trustDomain: 'secure_local' }),
+      });
+      const accepted = await sink.accept({
+        ref: {
+          corpusId: 'secure_local.whatsapp.messages',
+          provider: 'whatsapp',
+          accountScope: 'personal',
+          providerItemId: voiceNote.identity.providerItemId,
+          localItemId: voiceNote.identity.localItemId,
+          sourceVersion: 'v1',
+          mimeType: 'audio/ogg',
+          name: 'Luis',
+          approvedScopeKey: 'whatsapp.personal.messages',
+        },
+        text: 'Transcribed voice note body.',
+        extractorKind: 'whisper_transcription',
+        extractorVersion: '1',
+        fetchedAt: '2026-12-03T12:04:30Z',
+      });
+      expect(accepted.accepted).toBe(true);
+      const snapshot = store.itemMetadataSnapshot(voiceNote.identity)!;
+      expect(snapshot.senderId).toBe('owner@s.whatsapp.net');
+      expect(snapshot.senderLabel).toBe('Jamie');
+      expect(snapshot.senderIsOwner).toBe(true);
+      expect(store.authorCoverage()).toEqual([{ provider: 'whatsapp', items: 1, itemsWithoutAuthor: 0 }]);
+    } finally {
+      store.close();
+    }
+  });
+
   test('preserves the authoritative scoped path while enforcing metadata-only policy', async () => {
     const generation = 'a'.repeat(64);
     const revision = '11111111-1111-4111-8111-111111111111';

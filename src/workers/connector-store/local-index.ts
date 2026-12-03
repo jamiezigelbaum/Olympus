@@ -35,6 +35,7 @@ import { keywordAlternatives, withKeywordAlternatives, keywordExpansionDisabled,
 import { lastKeywordLanguages, storeKeywordLanguages, storeKeywordLanguagesWith } from '../../core/source-index/keyword-languages.ts';
 import { expandSourceIndexKeywords, keywordPrepareWaitMs, withExpandedSourceIndexKeywords } from '../../core/source-index/keyword-expansion.ts';
 import { RECENT_ITEMS_CUT_SHORT } from '../../core/source-index/partial-search.ts';
+import { defaultRecencyLaneForFamily } from '../../core/source-index/corpus.ts';
 import { CONTROL_PATH_SLICE_MS, controlPathHeadroom, ingestionTurn, type ControlPathHeadroom } from '../control-path-headroom.ts';
 import { BACKGROUND_READS, OffThreadReadBusyError, offThreadReadsSupported, openOffThreadSnapshot, READ_POOL_RESCORE_READERS, readInBackground, readOnPool, releaseOffThreadReads, withOffThreadSnapshot, type StoreRead } from './off-thread-reads.ts';
 // The shared connector ingest spine: ONE generic local store that turns any
@@ -3365,6 +3366,9 @@ export interface ConnectorStoreItemMetadataSnapshot {
   mimeType?: string;
   name?: string;
   locatorUri?: string;
+  senderId?: string;
+  senderLabel?: string;
+  senderIsOwner?: boolean;
   authoredAt?: string;
   updatedAt?: string;
 }
@@ -9085,6 +9089,25 @@ export class LocalConnectorStore {
     return authorCoverageRows(this.db.query(read.sql).all(...read.params as never[]) as AuthorCoverageRow[]);
   }
 
+  /**
+   * Provider item ids of active top-level items for `provider` that carry no
+   * sender metadata (the same predicate as `authorCoverage`). Used to repair
+   * rows whose sender columns were blanked by an earlier extraction write.
+   */
+  providerItemIdsWithoutAuthor(provider: string): Set<string> {
+    const rows = this.db.query(`
+      SELECT provider_item_id
+      FROM items
+      WHERE tombstoned = 0
+        AND parent_local_item_id IS NULL
+        AND provider = ?
+        AND (sender_id IS NULL OR TRIM(sender_id) = '')
+        AND (sender_label IS NULL OR TRIM(sender_label) = '')
+        AND sender_is_owner IS NULL
+    `).all(provider) as Array<{ provider_item_id: string }>;
+    return new Set(rows.map((row) => row.provider_item_id));
+  }
+
   /** authorCoverage, read on the store's read thread (the status count runs it on every store). */
   async authorCoverageOffThread(): Promise<Array<{ provider: string; items: number; itemsWithoutAuthor: number }>> {
     if (!offThreadReadsSupported(this.dbPath)) return this.authorCoverage();
@@ -10118,6 +10141,7 @@ export class LocalConnectorStore {
   itemMetadataSnapshot(identity: SourceItemIdentity): ConnectorStoreItemMetadataSnapshot | undefined {
     const row = this.db.query(`
       SELECT source_version, content_hash, mime_type, title, locator_uri,
+             sender_id, sender_label, sender_is_owner,
              ${this.childItemColumnsPresent ? 'size_bytes' : 'NULL AS size_bytes'},
              authored_at, updated_at, tombstoned
       FROM items
@@ -10135,6 +10159,9 @@ export class LocalConnectorStore {
       mime_type: string | null;
       title: string | null;
       locator_uri: string | null;
+      sender_id: string | null;
+      sender_label: string | null;
+      sender_is_owner: number | null;
       authored_at: string | null;
       updated_at: string | null;
       tombstoned: number;
@@ -10149,6 +10176,9 @@ export class LocalConnectorStore {
       ...(row.mime_type ? { mimeType: row.mime_type } : {}),
       ...(row.title ? { name: row.title } : {}),
       ...(row.locator_uri ? { locatorUri: row.locator_uri } : {}),
+      ...(row.sender_id ? { senderId: row.sender_id } : {}),
+      ...(row.sender_label ? { senderLabel: row.sender_label } : {}),
+      ...(row.sender_is_owner !== null ? { senderIsOwner: row.sender_is_owner === 1 } : {}),
       ...(row.authored_at ? { authoredAt: row.authored_at } : {}),
       ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
     };
@@ -16577,12 +16607,15 @@ export class LocalConnectorStore {
     const placeholders = itemPks.map(() => '?').join(', ');
     const selectedAccount = normalizeOptionalAccountScope(accountScope);
     const selectedFilters = connectorStoreFilterSql(filters);
+    const updatedExpr = defaultRecencyLaneForFamily(this.family) === 'updated'
+      ? 'COALESCE(i.updated_at, i.fetched_at, i.indexed_at) AS updated_at'
+      : 'i.updated_at';
     const rows = this.db.query(`
       SELECT
         i.item_pk, i.provider, i.family, i.account_scope, i.provider_item_id, i.provider_thread_id,
         i.provider_conversation_id, i.provider_file_id, i.provider_event_id, i.local_item_id,
         i.source_version, i.title, i.sender_id, i.sender_label, i.sender_is_owner,
-        i.mime_type, i.authored_at, i.updated_at,
+        i.mime_type, i.authored_at, ${updatedExpr},
         i.trust_tier, i.sync_run_id,
         0 AS rank
       FROM items i
@@ -16894,6 +16927,9 @@ export class LocalConnectorStore {
         const atOrAbove = from === undefined ? undefined : 'atOrAbove' in from ? from.atOrAbove : undefined;
         const top = from === undefined ? undefined : bound !== undefined ? 'top' : 'tied';
         const site = top === 'top' ? 'ranked_match_page_bounded' : top === 'tied' ? 'ranked_match_page_tied' : 'ranked_match_page';
+        const updatedExpr = defaultRecencyLaneForFamily(this.family) === 'updated'
+          ? 'COALESCE(i.updated_at, i.fetched_at, i.indexed_at) AS updated_at'
+          : 'i.updated_at';
         return { mode: 'all', site, sql: `
         ${top === undefined ? '' : `WITH ${top} AS MATERIALIZED (
           SELECT rowid AS fts_rowid, rank FROM connector_store_fts
@@ -16905,7 +16941,7 @@ export class LocalConnectorStore {
           i.item_pk, i.provider, i.family, i.account_scope, i.provider_item_id, i.provider_thread_id,
           i.provider_conversation_id, i.provider_file_id, i.provider_event_id, i.local_item_id,
           i.source_version, i.title, i.sender_id, i.sender_label, i.sender_is_owner,
-          i.mime_type, i.authored_at, i.updated_at,
+          i.mime_type, i.authored_at, ${updatedExpr},
           i.trust_tier, i.sync_run_id,
           -- Bare column beside a single MIN(): SQLite takes it from the very row
           -- that produced the minimum, so this is the BEST-RANKING chunk for the

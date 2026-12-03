@@ -49,6 +49,7 @@ import {
   isWhatsAppSpoolCursor,
   readWhatsAppGroupNames,
   readWhatsAppLiveCaptureState,
+  readWhatsAppSpoolSenderRepairRecords,
   redactWhatsAppLiveSpoolSecrets,
   whatsAppSpoolLineCursor,
   type WhatsAppSpoolPassFindings,
@@ -355,6 +356,7 @@ export function createWhatsAppConnectorStoreSyncHandler(options: {
     throw new Error('The WhatsApp tier set\'s secure leg must be the lane\'s own store.');
   }
   const appliedGroupNamesDigest = new Map<string, string>();
+  const repairedMissingAuthorsStores = new Set<string>();
 
   return {
     async pull(request = {}): Promise<WhatsAppConnectorStoreSyncReceipt> {
@@ -460,6 +462,40 @@ export function createWhatsAppConnectorStoreSyncHandler(options: {
         } catch (error) {
           console.error(
             `[olympus:whatsapp] group_names_backfill_failed reason=${error instanceof Error ? error.name : 'unknown'}`,
+          );
+        }
+        // Repair any existing WhatsApp rows whose sender metadata was blanked
+        // by an earlier extraction write (once per store per process).
+        try {
+          const storesToRepair: Array<{ store: LocalConnectorStore; missing: Set<string> }> = [];
+          const allMissing = new Set<string>();
+          for (const domain of TIER_DOMAIN_ORDER) {
+            const legStore = tierSet.store(domain);
+            if (!legStore || repairedMissingAuthorsStores.has(legStore.corpusId)) continue;
+            const missing = legStore.providerItemIdsWithoutAuthor('whatsapp');
+            repairedMissingAuthorsStores.add(legStore.corpusId);
+            if (missing.size === 0) continue;
+            storesToRepair.push({ store: legStore, missing });
+            for (const id of missing) allMissing.add(id);
+          }
+          if (allMissing.size > 0) {
+            const records = readWhatsAppSpoolSenderRepairRecords(spoolDir, account, allMissing);
+            if (records.length > 0) {
+              for (const { store: legStore, missing } of storesToRepair) {
+                const scoped = records.filter((record) => missing.has(record.sourceItem.providerItemId));
+                if (scoped.length === 0) continue;
+                const repaired = legStore.repairSenderMetadata({ records: scoped });
+                if (repaired.counts.itemsRepaired > 0) {
+                  console.info(
+                    `[olympus:whatsapp] sender_metadata_backfilled corpus=${legStore.corpusId} items=${repaired.counts.itemsRepaired}`,
+                  );
+                }
+              }
+            }
+          }
+        } catch (error) {
+          console.error(
+            `[olympus:whatsapp] sender_metadata_backfill_failed reason=${error instanceof Error ? error.name : 'unknown'}`,
           );
         }
       } finally {

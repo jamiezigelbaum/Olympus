@@ -100,7 +100,7 @@ export function defineSourceIndexCorpus(input: SourceIndexCorpusDefinitionInput)
   };
 }
 
-function defaultRecencyLaneForFamily(family: SourceFamily): SourceIndexRecencyLane | undefined {
+export function defaultRecencyLaneForFamily(family: SourceFamily): SourceIndexRecencyLane | undefined {
   if (family === 'chat') return 'authored';
   if (family === 'email') return 'authored_temporal';
   if (family === 'x') return 'updated';

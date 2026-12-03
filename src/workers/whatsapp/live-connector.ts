@@ -1914,6 +1914,48 @@ function localItemIdParts(
   return { providerItemId: rest };
 }
 
+export function readWhatsAppSpoolSenderRepairRecords(
+  spoolDir: string,
+  account: string,
+  targetProviderItemIds: ReadonlySet<string>,
+): Array<{
+  sourceItem: SourceItemIdentity;
+  senderId?: string;
+  senderLabel?: string;
+  senderIsOwner?: boolean;
+}> {
+  if (targetProviderItemIds.size === 0) return [];
+  const files = listSpoolFiles(spoolDir);
+  const byKey = new Map<string, {
+    sourceItem: SourceItemIdentity;
+    senderId?: string;
+    senderLabel?: string;
+    senderIsOwner?: boolean;
+  }>();
+  for (const fileName of files) {
+    const filePath = join(spoolDir, fileName);
+    const lines = spoolFileLines(filePath);
+    for (const line of lines) {
+      const message = parseSpoolLine(line);
+      if (!message || message.secretRedacted || isWhatsAppReactionLine(message)) continue;
+      if (!targetProviderItemIds.has(message.id)) continue;
+      const sourceItem = recordIdentity(message, account);
+      const sender = whatsAppSenderMetadata(message);
+      const senderId = typeof sender['senderId'] === 'string' && sender['senderId'].trim() ? sender['senderId'].trim() : undefined;
+      const senderLabel = typeof sender['senderLabel'] === 'string' && sender['senderLabel'].trim() ? sender['senderLabel'].trim() : undefined;
+      const senderIsOwner = typeof sender['senderIsOwner'] === 'boolean' ? sender['senderIsOwner'] : undefined;
+      if (!senderId && !senderLabel && senderIsOwner === undefined) continue;
+      byKey.set(`${sourceItem.providerConversationId ?? ''}\0${sourceItem.providerItemId}`, {
+        sourceItem,
+        ...(senderId ? { senderId } : {}),
+        ...(senderLabel ? { senderLabel } : {}),
+        ...(senderIsOwner !== undefined ? { senderIsOwner } : {}),
+      });
+    }
+  }
+  return [...byKey.values()];
+}
+
 // --- Small shared helpers ---------------------------------------------------------
 
 function nonEmptyString(value: unknown): string | undefined {

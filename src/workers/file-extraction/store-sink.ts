@@ -285,6 +285,9 @@ function metadataForItem(
   const name = ref.name ?? stored.name;
   const merged: Record<string, unknown> = {
     ...(name ? { name } : {}),
+    ...(stored.senderId ? { senderId: stored.senderId } : {}),
+    ...(stored.senderLabel ? { senderLabel: stored.senderLabel } : {}),
+    ...(stored.senderIsOwner !== undefined ? { senderIsOwner: stored.senderIsOwner } : {}),
     ...(stored.authoredAt ? { authoredAt: stored.authoredAt } : {}),
     ...(stored.updatedAt ? { updatedAt: stored.updatedAt } : {}),
     ...(requested ?? {}),

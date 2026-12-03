@@ -488,6 +488,8 @@ export interface PrivateEvidenceItem {
   source?: string;
   /** ISO date the item was written. */
   date?: string;
+  /** ISO date the item was updated or saved, when distinct from `date`. */
+  updatedAt?: string;
   /** The item's source family ("file", "email"…); "file" when absent. */
   family?: SourceFamily;
 }
@@ -824,6 +826,7 @@ export function privateEvidencePack(question: string, evidence: readonly Private
         ...(item.source ? { sourceLabel: item.source } : {}),
         ...(item.locator ? { uri: item.locator } : {}),
         ...(item.date ? { authoredAt: item.date } : {}),
+        ...(item.updatedAt ? { updatedAt: item.updatedAt } : {}),
       },
     },
     trustTier: 'S4',

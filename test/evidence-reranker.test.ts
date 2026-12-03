@@ -6,6 +6,7 @@ import {
 import {
   DEFAULT_RERANK_STALL_MS,
   rerankCandidates,
+  rerankPassage,
   rerankPoolSize,
   MAX_RERANK_POOL_SIZE,
   type EvidenceReranker,
@@ -333,5 +334,19 @@ describe('WordPieceTokenizer.encodePair', () => {
     expect(pair.ids).toEqual([2, 4, 4, 3, 5, 5, 5, 3]);
     expect(pair.typeIds).toEqual([0, 0, 0, 0, 1, 1, 1, 1]);
     expect(pair.truncated).toBe(true);
+  });
+});
+
+describe('rerankPassage metadata header', () => {
+  test('includes mapped source, conversation, and author when provided', () => {
+    expect(rerankPassage('Luis', ['Voice note transcript'], {
+      source: 'WhatsApp',
+      conversation: 'Luis',
+      author: 'You',
+    })).toBe('WhatsApp · Luis · from: You Voice note transcript');
+    expect(rerankPassage('@karpathy on X', ['New AI post'], {
+      source: 'X bookmarks',
+      author: 'Andrej Karpathy',
+    })).toBe('X bookmarks · @karpathy on X · from: Andrej Karpathy New AI post');
   });
 });
