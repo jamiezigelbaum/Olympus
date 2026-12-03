@@ -609,7 +609,9 @@ function citesInput(entry: Record<string, unknown>, input: ReleaseInput): boolea
 function citationOutput(entry: Record<string, unknown>, options: RemoteOutputOptions): Record<string, unknown> {
   const readHandle = options.issueReadHandle?.(entry);
   const title = scannedText(entry.title, MAX_TITLE, 'line');
-  const date = dateOnly(entry.authored_at) ?? dateOnly(entry.updated_at);
+  const authoredDate = dateOnly(entry.authored_at);
+  const updatedDate = dateOnly(entry.updated_at);
+  const date = authoredDate ?? updatedDate;
   // A child's parent rides in the title text ("lease.pdf, in 'Flat' from Alice"), scanned and capped
   // like the title, so the output schema and the tool lists are unchanged.
   const parent = keptText(entry.parent_label, PARENT_LABEL_MAX_CHARS, 'line');
@@ -626,6 +628,7 @@ function citationOutput(entry: Record<string, unknown>, options: RemoteOutputOpt
     ...(readHandle ? { read_handle: readHandle } : {}),
     ...(composed.text && !composed.secret ? { title: composed.text } : {}),
     ...(date ? { date } : {}),
+    ...(authoredDate && updatedDate && updatedDate !== authoredDate ? { updated: updatedDate } : {}),
   };
 }
 

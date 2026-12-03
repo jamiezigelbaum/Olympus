@@ -274,6 +274,44 @@ describe('remote search: tiers reread before release', () => {
     expect(JSON.stringify(searchToolResult(raw).content)).toContain(SENTENCE);
   });
 
+  test('searchToolResult preserves updated/saved date alongside authored date when they differ', () => {
+    const result = searchToolResult({
+      evidence: [
+        {
+          trust_domain: 'internal',
+          family: 'x',
+          provider: 'x',
+          title: '@researcher',
+          uri: 'https://x.com/researcher/status/12345',
+          authored_at: '2025-11-12T10:00:00Z',
+          updated_at: '2026-12-02T18:30:00Z',
+          excerpt: 'New paper on agent memory.',
+        },
+        {
+          trust_domain: 'internal',
+          family: 'x',
+          provider: 'x',
+          title: '@same_day',
+          uri: 'https://x.com/same_day/status/67890',
+          authored_at: '2026-12-02T09:00:00Z',
+          updated_at: '2026-12-02T18:30:00Z',
+          excerpt: 'Saved the same day it was posted.',
+        },
+      ],
+      coverage: { searched_corpora: 1 },
+    });
+    const evidence = (result.structuredContent as { evidence: Array<Record<string, unknown>> }).evidence;
+    expect(evidence[0]).toMatchObject({
+      date: '2025-11-12',
+      updated: '2026-12-02',
+    });
+    expect(evidence[1]?.date).toBe('2026-12-02');
+    expect(evidence[1]?.updated).toBeUndefined();
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('2025-11-12 · updated 2026-12-02');
+    expect(text).not.toContain('2026-12-02 · updated 2026-12-02');
+  });
+
   test('Personal evidence search withholds a held Private keyword match', async () => {
     const lane = await gardenLane({ id: 'waiting', judge: () => ({ verdict: 'undecided', queued: true }) });
     const query = 'violet turnips';

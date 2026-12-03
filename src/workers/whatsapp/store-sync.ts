@@ -49,6 +49,7 @@ import {
   isWhatsAppSpoolCursor,
   readWhatsAppGroupNames,
   readWhatsAppLiveCaptureState,
+  readWhatsAppSpoolConversationTitles,
   readWhatsAppSpoolSenderRepairRecords,
   redactWhatsAppLiveSpoolSecrets,
   whatsAppSpoolLineCursor,
@@ -357,6 +358,7 @@ export function createWhatsAppConnectorStoreSyncHandler(options: {
   }
   const appliedGroupNamesDigest = new Map<string, string>();
   const repairedMissingAuthorsStores = new Set<string>();
+  const repairedAudioMetadataStores = new Set<string>();
 
   return {
     async pull(request = {}): Promise<WhatsAppConnectorStoreSyncReceipt> {
@@ -496,6 +498,40 @@ export function createWhatsAppConnectorStoreSyncHandler(options: {
         } catch (error) {
           console.error(
             `[olympus:whatsapp] sender_metadata_backfill_failed reason=${error instanceof Error ? error.name : 'unknown'}`,
+          );
+        }
+        // Repair any existing WhatsApp audio rows whose title was clobbered by
+        // an extraction media filename (e.g., "<id>.ogg") or whose search_text
+        // lacks chat/sender/audio cues (once per store per process).
+        try {
+          const audioStoresToRepair: LocalConnectorStore[] = [];
+          const audioConversationIds = new Set<string>();
+          for (const domain of TIER_DOMAIN_ORDER) {
+            const legStore = tierSet.store(domain);
+            if (!legStore || repairedAudioMetadataStores.has(legStore.corpusId)) continue;
+            const needed = legStore.audioItemsNeedingMetadataRepair('whatsapp');
+            repairedAudioMetadataStores.add(legStore.corpusId);
+            if (needed.count === 0) continue;
+            audioStoresToRepair.push(legStore);
+            for (const convId of needed.conversationIds) audioConversationIds.add(convId);
+          }
+          if (audioStoresToRepair.length > 0) {
+            const titlesByConversationId = readWhatsAppSpoolConversationTitles(spoolDir, audioConversationIds);
+            for (const legStore of audioStoresToRepair) {
+              const repaired = legStore.repairAudioItemsMetadata({
+                provider: 'whatsapp',
+                titlesByConversationId,
+              });
+              if (repaired.itemsRepaired > 0) {
+                console.info(
+                  `[olympus:whatsapp] audio_metadata_backfilled corpus=${legStore.corpusId} items=${repaired.itemsRepaired} fts=${repaired.ftsRowsRefreshed}`,
+                );
+              }
+            }
+          }
+        } catch (error) {
+          console.error(
+            `[olympus:whatsapp] audio_metadata_backfill_failed reason=${error instanceof Error ? error.name : 'unknown'}`,
           );
         }
       } finally {

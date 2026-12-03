@@ -3580,8 +3580,10 @@ export async function searchPrivateEvidence(input: {
     const detail = await buildEvidencePackDetailed({
       question,
       maxResults,
-      // Private only, and no query leaves this computer.
-      searchContext: { allowedTrustDomains: ['secure_local'], allowCloudQueries: false },
+      // Private only, and no query leaves this computer. Recency lanes run only
+      // when a Private store actually matched lexically or semantically, so
+      // recency-capable stores never fabricate a Private match on their own.
+      searchContext: { allowedTrustDomains: ['secure_local'], allowCloudQueries: false, requireRelevanceForRecency: true },
       limitStops: lanes.limitStops ?? [],
       registry: lanes.registry,
       adapters,
@@ -3779,6 +3781,7 @@ export async function probePrivateMatch(input: {
           allowedTrustDomains: ['secure_local'],
           allowCloudQueries: false,
           metadataOnly: true,
+          requireRelevanceForRecency: true,
           ...context,
           ...(corpusIds ? { allowedCorpusIds: corpusIds } : {}),
         },

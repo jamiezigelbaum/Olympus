@@ -366,14 +366,17 @@ export function withReservedRecencySeats<T extends {
   pool: readonly T[],
   budget: number,
   requestedSeats = RESERVED_RECENCY_SEATS,
+  storePriority?: ReadonlyMap<string, number>,
 ): { hits: T[]; degradations: RetrievalDegradation[]; recencySeats: number } {
   const desiredSeats = Math.max(RESERVED_RECENCY_SEATS, Math.floor(requestedSeats));
   const seats = Math.min(desiredSeats, Math.max(0, budget - RESERVED_HEAD_SEATS));
   const time = (hit: T) => Date.parse(hit.provenance?.citation?.updatedAt ?? hit.provenance?.citation?.authoredAt ?? '') || 0;
+  const priority = (hit: T) => storePriority?.get(hit.corpusId) ?? Number.MAX_SAFE_INTEGER;
   const newest = pool
     .filter((hit) => hit.newestInStore !== undefined)
     .map((hit, order) => ({ hit, order }))
-    .sort((left, right) => time(right.hit) - time(left.hit)
+    .sort((left, right) => priority(left.hit) - priority(right.hit)
+      || time(right.hit) - time(left.hit)
       || left.hit.newestInStore! - right.hit.newestInStore!
       || left.order - right.order)
     .slice(0, seats)

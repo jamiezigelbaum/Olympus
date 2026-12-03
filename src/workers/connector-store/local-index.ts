@@ -2536,6 +2536,7 @@ export interface ConnectorStoreSearchRow {
   senderId?: string;
   authorLabel?: string;
   senderIsOwner?: boolean;
+  mimeType?: string;
   authoredAt?: string;
   updatedAt?: string;
   syncRunId: string;
@@ -9087,6 +9088,106 @@ export class LocalConnectorStore {
   authorCoverage(): Array<{ provider: string; items: number; itemsWithoutAuthor: number }> {
     const read = this.authorCoverageRead();
     return authorCoverageRows(this.db.query(read.sql).all(...read.params as never[]) as AuthorCoverageRow[]);
+  }
+
+  /**
+   * Returns active top-level audio items for `provider` whose title was
+   * overwritten with an audio filename (e.g., "<id>.ogg") or whose search_text
+   * is missing its sender label or the "audio transcript" search cue.
+   */
+  audioItemsNeedingMetadataRepair(provider: string): { conversationIds: Set<string>; count: number } {
+    const rows = this.db.query(`
+      SELECT provider_conversation_id, title, sender_label, search_text
+      FROM items
+      WHERE tombstoned = 0
+        AND parent_local_item_id IS NULL
+        AND provider = ?
+        AND LOWER(COALESCE(mime_type, '')) LIKE 'audio/%'
+    `).all(provider) as Array<{
+      provider_conversation_id: string | null;
+      title: string | null;
+      sender_label: string | null;
+      search_text: string | null;
+    }>;
+    const conversationIds = new Set<string>();
+    let count = 0;
+    for (const row of rows) {
+      if (!audioRowNeedsMetadataRepair(row)) continue;
+      count += 1;
+      if (row.provider_conversation_id?.trim()) conversationIds.add(row.provider_conversation_id.trim());
+    }
+    return { conversationIds, count };
+  }
+
+  /**
+   * Repairs active top-level audio items whose title was clobbered by an
+   * extraction media filename or whose search_text lacks chat/sender/audio cues.
+   */
+  repairAudioItemsMetadata(options: {
+    provider: string;
+    titlesByConversationId: ReadonlyMap<string, string>;
+    batchSize?: number;
+  }): { itemsRepaired: number; ftsRowsRefreshed: number; chunkEmbeddingInputsInvalidated: number } {
+    const provider = requireNonEmpty(options.provider, 'Connector store audio-metadata repair provider');
+    const batchSize = normalizeRepairBatchSize(options.batchSize);
+    const counts = {
+      itemsRepaired: 0,
+      ftsRowsRefreshed: 0,
+      chunkEmbeddingInputsInvalidated: 0,
+    };
+    const select = this.db.query(`
+      SELECT item_pk, provider_conversation_id, title, sender_label, search_text, mime_type, authored_at, updated_at
+      FROM items
+      WHERE tombstoned = 0
+        AND parent_local_item_id IS NULL
+        AND provider = ?
+        AND LOWER(COALESCE(mime_type, '')) LIKE 'audio/%'
+        AND item_pk > ?
+      ORDER BY item_pk
+      LIMIT ?
+    `);
+    const update = this.db.query('UPDATE items SET title = ?, search_text = ? WHERE item_pk = ?');
+    let lastItemPk = 0;
+    for (;;) {
+      const rows = select.all(provider, lastItemPk, batchSize) as Array<{
+        item_pk: number;
+        provider_conversation_id: string | null;
+        title: string | null;
+        sender_label: string | null;
+        search_text: string | null;
+        mime_type: string | null;
+        authored_at: string | null;
+        updated_at: string | null;
+      }>;
+      if (rows.length === 0) break;
+      const toRepair = rows.filter(audioRowNeedsMetadataRepair);
+      lastItemPk = rows[rows.length - 1]!.item_pk;
+      if (toRepair.length > 0) {
+        this.db.transaction(() => {
+          for (const row of toRepair) {
+            const convId = row.provider_conversation_id?.trim() ?? '';
+            const mappedTitle = convId ? options.titlesByConversationId.get(convId)?.trim() : undefined;
+            const currentTitle = row.title?.trim() ?? '';
+            const titleCorrupted = !currentTitle || isAudioFilenameTitle(currentTitle);
+            const nextTitle = titleCorrupted && mappedTitle ? mappedTitle : (currentTitle || null);
+            const nextSearchText = rebuildAudioSearchText(row.search_text, nextTitle, row.sender_label);
+            if (nextTitle === row.title && nextSearchText === row.search_text) continue;
+            update.run(nextTitle, nextSearchText, row.item_pk);
+            counts.itemsRepaired += 1;
+            counts.chunkEmbeddingInputsInvalidated += this.reseasonItemEmbeddingInputs(row.item_pk, {
+              title: nextTitle,
+              search_text: nextSearchText,
+              mime_type: row.mime_type,
+              authored_at: row.authored_at,
+              updated_at: row.updated_at,
+            });
+            counts.ftsRowsRefreshed += this.refreshFtsForItem(row.item_pk);
+          }
+        })();
+      }
+      if (rows.length < batchSize) break;
+    }
+    return counts;
   }
 
   /**
@@ -19282,7 +19383,9 @@ export function createConnectorStoreCorpusAdapter(
       publishKeywordLane(emitPartial, keywordLane.rows);
       markStage?.('keyword_relaxation_ms');
       let recencyCut = false;
-      const recencyOrder = resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
+      const recencyOrder = request.context.requireRelevanceForRecency && keywordLane.rows.length === 0
+        ? undefined
+        : resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
       const recencyRows = await chatRecencyLaneRows(store, recencyOrder, options.accountScope, filters, request.deadlineAtMs, () => { recencyCut = true; }, searchEligibility);
       markStage?.('recency_read_ms');
       keywordLane = (await refreshSearchTierVisibility(store, keywordLane, [], searchEligibility)).keyword;
@@ -19811,10 +19914,6 @@ async function hybridConnectorStoreSearch(
   if (keywordLane !== keywordResult.lane) publishKeywordLane(emitPartial, keywordLane.rows);
   keywordElapsedMs += Date.now() - relaxStartedAt;
   markStage?.('keyword_relaxation_ms');
-  let recencyCut = false;
-  const recencyOrder = resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
-  const recencyRows = await chatRecencyLaneRows(store, recencyOrder, accountScope, filters, request.deadlineAtMs, () => { recencyCut = true; }, searchEligibility);
-  markStage?.('recency_read_ms');
   const checked = await refreshSearchTierVisibility(store, keywordLane, vectorLane.rows, searchEligibility);
   keywordLane = checked.keyword;
   markStage?.('keyword_revalidation_ms');
@@ -19823,6 +19922,12 @@ async function hybridConnectorStoreSearch(
     ? scoredVectorRows.filter((row) => row.bestCosine >= relevanceBar)
     : scoredVectorRows;
   markStage?.('vector_revalidation_ms');
+  let recencyCut = false;
+  const recencyOrder = request.context.requireRelevanceForRecency && keywordLane.rows.length === 0 && vectorRows.length === 0
+    ? undefined
+    : resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
+  const recencyRows = await chatRecencyLaneRows(store, recencyOrder, accountScope, filters, request.deadlineAtMs, () => { recencyCut = true; }, searchEligibility);
+  markStage?.('recency_read_ms');
   const suppressedBelowBar = scoredVectorRows.length - vectorRows.length;
   const bestCosine = scoredVectorRows.length > 0
     ? roundCosine(Math.max(...scoredVectorRows.map((row) => row.bestCosine)))
@@ -20453,6 +20558,7 @@ function provenanceFromSearchRow(corpusId: string, row: ConnectorStoreSearchRow,
       sourceLabel: row.sourceItem.provider,
       ...(row.conversationLabel ? { conversationLabel: row.conversationLabel } : {}),
       ...(authorLabel ? { authorLabel } : {}),
+      ...(row.mimeType ? { mimeType: row.mimeType } : {}),
       ...(row.authoredAt ? { authoredAt: row.authoredAt } : {}),
       ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
     },
@@ -20918,9 +21024,11 @@ function itemSearchText(
         ? [
           metadataString(item.metadata, 'chat'),
           metadataString(item.metadata, 'sender'),
+          metadataString(item.metadata, 'senderLabel'),
           metadataString(item.metadata, 'from'),
         ]
         : []),
+      ...(isAudioMimeType(item.mimeType) ? ['audio transcript'] : []),
       // Email carries its retrieval signal in the envelope, not only the
       // subject. The legacy email index embedded Subject/From/To/Date; without
       // this branch the shared recipe silently dropped the sender and
@@ -22686,6 +22794,7 @@ function searchRowFromItemRow(row: ItemRow): ConnectorStoreSearchRow {
     ...(row.sender_id ? { senderId: row.sender_id } : {}),
     ...(row.sender_label ? { authorLabel: row.sender_label } : {}),
     ...(row.sender_is_owner !== null ? { senderIsOwner: row.sender_is_owner === 1 } : {}),
+    ...(row.mime_type ? { mimeType: row.mime_type } : {}),
     ...(row.authored_at ? { authoredAt: row.authored_at } : {}),
     ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
     syncRunId: row.sync_run_id,
@@ -23938,6 +24047,54 @@ function normalizeSenderRepairCursor(value: string | undefined, recordCount: num
     throw new Error('Connector store sender repair cursor is invalid.');
   }
   return parsed;
+}
+
+const AUDIO_FILENAME_TITLE_PATTERN = /\.(?:ogg|opus|m4a|mp3|aac|wav|flac|amr|audio)$/i;
+
+function isAudioMimeType(mimeType: string | null | undefined): boolean {
+  return typeof mimeType === 'string' && mimeType.trim().toLowerCase().startsWith('audio/');
+}
+
+function isAudioFilenameTitle(title: string | null | undefined): boolean {
+  return typeof title === 'string' && AUDIO_FILENAME_TITLE_PATTERN.test(title.trim());
+}
+
+function audioRowNeedsMetadataRepair(row: {
+  title: string | null;
+  sender_label: string | null;
+  search_text: string | null;
+}): boolean {
+  const title = row.title?.trim() ?? '';
+  if (!title || isAudioFilenameTitle(title)) return true;
+  const searchLower = (row.search_text ?? '').toLowerCase();
+  if (!searchLower.includes('audio transcript')) return true;
+  const sender = row.sender_label?.trim().toLowerCase();
+  if (sender && !searchLower.includes(sender)) return true;
+  if (!searchLower.includes(title.toLowerCase())) return true;
+  return false;
+}
+
+function rebuildAudioSearchText(
+  existingSearchText: string | null,
+  title: string | null,
+  senderLabel: string | null,
+): string | null {
+  const existingLines = (existingSearchText ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !isAudioFilenameTitle(line));
+  const parts = [title, senderLabel, ...existingLines, 'audio transcript'];
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const part of parts) {
+    const trimmed = part?.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(trimmed);
+  }
+  return unique.length > 0 ? unique.join('\n') : null;
 }
 
 function replaceConversationTitleInSearchText(

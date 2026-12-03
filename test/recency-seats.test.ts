@@ -297,4 +297,33 @@ describe('saved-order recency lane and requested recency counts', () => {
       store.close();
     }
   });
+
+  test('store-relevant recency seats are not starved by newer unmatched chat traffic', () => {
+    expect(requestedRecencyCount('List my newest X bookmarks about AI')).toBe(6);
+    expect(requestedRecencyCount('Review my last few days of X bookmarks')).toBe(6);
+
+    type Hit = { corpusId: string; id: string; newestInStore?: number; provenance?: { citation?: { authoredAt?: string; updatedAt?: string } } };
+    const hit = (corpusId: string, id: string, updatedAt: string, newestInStore?: number): Hit => ({
+      corpusId,
+      id,
+      ...(newestInStore ? { newestInStore } : {}),
+      provenance: { citation: { updatedAt } },
+    });
+    const pool = [
+      hit('internal.x.bookmarks', 'x-old-1', '2026-06-01T00:00:00Z'),
+      hit('internal.x.bookmarks', 'x-old-2', '2026-06-02T00:00:00Z'),
+      hit('internal.x.bookmarks', 'x-old-3', '2026-06-03T00:00:00Z'),
+      hit('internal.whatsapp.messages', 'wa-today-1', '2026-12-03T16:00:00Z', 1),
+      hit('internal.whatsapp.messages', 'wa-today-2', '2026-12-03T15:00:00Z', 2),
+      hit('internal.x.bookmarks', 'x-saved-1', '2026-12-02T20:00:00Z', 1),
+      hit('internal.x.bookmarks', 'x-saved-2', '2026-12-01T20:00:00Z', 2),
+    ];
+    const budgeted = { hits: pool.slice(0, 6), degradations: [] };
+    const priority = new Map([
+      ['internal.x.bookmarks', 0],
+      ['internal.whatsapp.messages', 2],
+    ]);
+    const { hits } = withReservedRecencySeats(budgeted, pool, 6, 2, priority);
+    expect(hits.slice(3, 5).map((h) => h.id)).toEqual(['x-saved-1', 'x-saved-2']);
+  });
 });

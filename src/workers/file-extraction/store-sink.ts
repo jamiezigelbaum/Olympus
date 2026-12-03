@@ -282,11 +282,14 @@ function metadataForItem(
   ref: ExtractionItemRef,
   requested: Readonly<Record<string, unknown>> | undefined,
 ): Readonly<Record<string, unknown>> {
-  const name = ref.name ?? stored.name;
+  // Preserve the item's existing stored title (e.g., a chat conversation name)
+  // rather than letting an extraction ref filename (such as "<id>.ogg")
+  // overwrite it. Fall back to ref.name only when the stored row had no title.
+  const name = stored.name ?? ref.name;
   const merged: Record<string, unknown> = {
     ...(name ? { name } : {}),
     ...(stored.senderId ? { senderId: stored.senderId } : {}),
-    ...(stored.senderLabel ? { senderLabel: stored.senderLabel } : {}),
+    ...(stored.senderLabel ? { senderLabel: stored.senderLabel, sender: stored.senderLabel } : {}),
     ...(stored.senderIsOwner !== undefined ? { senderIsOwner: stored.senderIsOwner } : {}),
     ...(stored.authoredAt ? { authoredAt: stored.authoredAt } : {}),
     ...(stored.updatedAt ? { updatedAt: stored.updatedAt } : {}),

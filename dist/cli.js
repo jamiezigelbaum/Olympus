@@ -27946,7 +27946,9 @@ function citesInput(entry, input) {
 function citationOutput(entry, options) {
   const readHandle = options.issueReadHandle?.(entry);
   const title = scannedText(entry.title, MAX_TITLE, "line");
-  const date = dateOnly(entry.authored_at) ?? dateOnly(entry.updated_at);
+  const authoredDate = dateOnly(entry.authored_at);
+  const updatedDate = dateOnly(entry.updated_at);
+  const date = authoredDate ?? updatedDate;
   const parent = keptText(entry.parent_label, PARENT_LABEL_MAX_CHARS, "line");
   const conversationTitle = entry.family !== "chat" ? title.text : conversationCitationTitle(title.text, keptText(entry.conversation_label, MAX_TITLE, "line"), keptText(entry.author_label, MAX_TITLE, "line"));
   const composed = title.secret ? { secret: true } : scannedText(citationTitleWithParent(conversationTitle, parent), MAX_TITLE, "line");
@@ -27954,7 +27956,8 @@ function citationOutput(entry, options) {
     label: sourceLabel(entry.provider, entry.family),
     ...readHandle ? { read_handle: readHandle } : {},
     ...composed.text && !composed.secret ? { title: composed.text } : {},
-    ...date ? { date } : {}
+    ...date ? { date } : {},
+    ...authoredDate && updatedDate && updatedDate !== authoredDate ? { updated: updatedDate } : {}
   };
 }
 function anonymousAnswerOutput(raw) {
@@ -29109,6 +29112,8 @@ function formatCompactCandidate(candidate, number, versionNote, passages = candi
   const author = citation?.authorLabel?.trim();
   if (author)
     details.push(`from: ${compactSourceText(author)}`);
+  if (citation?.mimeType?.trim().toLowerCase().startsWith("audio/"))
+    details.push("type: audio transcript");
   if (conversation && compactSourceText(conversation) !== title)
     details.push(`conversation: ${compactSourceText(conversation)}`);
   const parent = citation?.parentLabel?.trim();
@@ -54818,11 +54823,13 @@ function rerankPassage(title, chunks, metadata) {
   const source = metadata?.source?.trim();
   const conversation = metadata?.conversation?.trim();
   const author = metadata?.author?.trim();
+  const mediaKind = metadata?.mediaKind?.trim();
   const headerParts = [
     source && source !== cleanTitle ? source : "",
     cleanTitle,
     conversation && conversation !== cleanTitle ? `conversation: ${conversation}` : "",
-    author ? `from: ${author}` : ""
+    author ? `from: ${author}` : "",
+    mediaKind ? `type: ${mediaKind}` : ""
   ].filter(Boolean);
   const parts = [headerParts.join(" · "), ...chunks.map((chunk) => chunk.trim())].filter(Boolean);
   return clipPassage(parts.join(`
@@ -68987,11 +68994,12 @@ function withRestatedBudgetCuts(budgeted, hits) {
     ]
   };
 }
-function withReservedRecencySeats(seated, pool, budget, requestedSeats = RESERVED_RECENCY_SEATS) {
+function withReservedRecencySeats(seated, pool, budget, requestedSeats = RESERVED_RECENCY_SEATS, storePriority) {
   const desiredSeats = Math.max(RESERVED_RECENCY_SEATS, Math.floor(requestedSeats));
   const seats = Math.min(desiredSeats, Math.max(0, budget - RESERVED_HEAD_SEATS));
   const time = (hit) => Date.parse(hit.provenance?.citation?.updatedAt ?? hit.provenance?.citation?.authoredAt ?? "") || 0;
-  const newest = pool.filter((hit) => hit.newestInStore !== undefined).map((hit, order) => ({ hit, order })).sort((left, right) => time(right.hit) - time(left.hit) || left.hit.newestInStore - right.hit.newestInStore || left.order - right.order).slice(0, seats).map(({ hit }) => hit);
+  const priority = (hit) => storePriority?.get(hit.corpusId) ?? Number.MAX_SAFE_INTEGER;
+  const newest = pool.filter((hit) => hit.newestInStore !== undefined).map((hit, order) => ({ hit, order })).sort((left, right) => priority(left.hit) - priority(right.hit) || time(right.hit) - time(left.hit) || left.hit.newestInStore - right.hit.newestInStore || left.order - right.order).slice(0, seats).map(({ hit }) => hit);
   if (newest.length === 0 || seated.hits.length < 1)
     return { ...seated, recencySeats: 0 };
   const hits = [...seated.hits];
@@ -69569,7 +69577,8 @@ function seatRoutedLanes(lanes, options) {
   const budgeted = options.poolAllocation ? applyStrengthPoolBudget(fusedAll, options.maxResults, laneOrder, options.poolAllocation.storeDepth) : applyPerCorpusResultBudget(fusedAll, options.maxResults);
   const pool = fusedAll.map((candidate) => candidate.item);
   const leadered = withReservedLeaderSeats(budgeted, pool, options.maxResults);
-  const recency = options.temporalIntent ? withReservedRecencySeats(leadered, pool, options.maxResults, options.recencyCount) : { ...leadered, recencySeats: 0 };
+  const recencyPriority = recencyStorePriority(lanes);
+  const recency = options.temporalIntent ? withReservedRecencySeats(leadered, pool, options.maxResults, options.recencyCount, recencyPriority) : { ...leadered, recencySeats: 0 };
   if (options.readWide) {
     const taken = new Set(recency.hits.map(routedHitCandidateId));
     const matches = fusedAll.map((candidate) => candidate.item).filter((hit) => lanes.some((lane) => lane.name === hit.corpusId && (!lane.matchingIds || lane.matchingIds.has(routedHitCandidateId(hit)))));
@@ -69604,6 +69613,16 @@ function corpusContributedSecure(corpus, response) {
     return true;
   }
   return positiveCount && (count.secureMatchedItems === undefined || count.secureMatchedItems > 0);
+}
+function recencyStorePriority(lanes) {
+  const priority = new Map;
+  for (const lane of lanes) {
+    const share = lane.relevance?.conceptShare ?? 0;
+    const vector = lane.relevance?.vectorMargin ?? Number.NEGATIVE_INFINITY;
+    const tier = share >= STORE_ORDER_MIN_CONCEPT_SHARE || vector > 0 ? 0 : share > 0 || vector >= 0 ? 1 : 2;
+    priority.set(lane.name, tier);
+  }
+  return priority;
 }
 function storeOrderForQuestion(lanes) {
   const keyword = (lane) => {
@@ -71344,7 +71363,7 @@ function createConnectorStoreCorpusAdapter(options) {
         publishKeywordLane(emitPartial, keywordLane.rows);
         markStage?.("keyword_relaxation_ms");
         let recencyCut = false;
-        const recencyOrder = resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
+        const recencyOrder = request.context.requireRelevanceForRecency && keywordLane.rows.length === 0 ? undefined : resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
         const recencyRows = await chatRecencyLaneRows(store, recencyOrder, options.accountScope, filters, request.deadlineAtMs, () => {
           recencyCut = true;
         }, searchEligibility);
@@ -71681,18 +71700,18 @@ async function hybridConnectorStoreSearch(store, provider, request, startedAt, s
     publishKeywordLane(emitPartial, keywordLane.rows);
   keywordElapsedMs += Date.now() - relaxStartedAt;
   markStage?.("keyword_relaxation_ms");
-  let recencyCut = false;
-  const recencyOrder = resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
-  const recencyRows = await chatRecencyLaneRows(store, recencyOrder, accountScope, filters, request.deadlineAtMs, () => {
-    recencyCut = true;
-  }, searchEligibility);
-  markStage?.("recency_read_ms");
   const checked = await refreshSearchTierVisibility(store, keywordLane, vectorLane.rows, searchEligibility);
   keywordLane = checked.keyword;
   markStage?.("keyword_revalidation_ms");
   const scoredVectorRows = checked.vectors;
   const vectorRows = gateArmed ? scoredVectorRows.filter((row) => row.bestCosine >= relevanceBar) : scoredVectorRows;
   markStage?.("vector_revalidation_ms");
+  let recencyCut = false;
+  const recencyOrder = request.context.requireRelevanceForRecency && keywordLane.rows.length === 0 && vectorRows.length === 0 ? undefined : resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
+  const recencyRows = await chatRecencyLaneRows(store, recencyOrder, accountScope, filters, request.deadlineAtMs, () => {
+    recencyCut = true;
+  }, searchEligibility);
+  markStage?.("recency_read_ms");
   const suppressedBelowBar = scoredVectorRows.length - vectorRows.length;
   const bestCosine = scoredVectorRows.length > 0 ? roundCosine(Math.max(...scoredVectorRows.map((row) => row.bestCosine))) : undefined;
   markStage?.("vector_summary_ms");
@@ -72044,6 +72063,7 @@ function provenanceFromSearchRow(corpusId, row, personName) {
       sourceLabel: row.sourceItem.provider,
       ...row.conversationLabel ? { conversationLabel: row.conversationLabel } : {},
       ...authorLabel ? { authorLabel } : {},
+      ...row.mimeType ? { mimeType: row.mimeType } : {},
       ...row.authoredAt ? { authoredAt: row.authoredAt } : {},
       ...row.updatedAt ? { updatedAt: row.updatedAt } : {}
     }
@@ -72302,8 +72322,10 @@ function itemSearchText(item, title, reactionLine) {
     ...item.identity.family === "chat" ? [
       metadataString(item.metadata, "chat"),
       metadataString(item.metadata, "sender"),
+      metadataString(item.metadata, "senderLabel"),
       metadataString(item.metadata, "from")
     ] : [],
+    ...isAudioMimeType(item.mimeType) ? ["audio transcript"] : [],
     ...item.identity.family === "email" ? [
       metadataString(item.metadata, "from"),
       metadataString(item.metadata, "to")
@@ -73363,6 +73385,7 @@ function searchRowFromItemRow(row) {
     ...row.sender_id ? { senderId: row.sender_id } : {},
     ...row.sender_label ? { authorLabel: row.sender_label } : {},
     ...row.sender_is_owner !== null ? { senderIsOwner: row.sender_is_owner === 1 } : {},
+    ...row.mime_type ? { mimeType: row.mime_type } : {},
     ...row.authored_at ? { authoredAt: row.authored_at } : {},
     ...row.updated_at ? { updatedAt: row.updated_at } : {},
     syncRunId: row.sync_run_id,
@@ -74215,6 +74238,45 @@ function normalizeSenderRepairCursor(value, recordCount) {
   }
   return parsed;
 }
+function isAudioMimeType(mimeType) {
+  return typeof mimeType === "string" && mimeType.trim().toLowerCase().startsWith("audio/");
+}
+function isAudioFilenameTitle(title) {
+  return typeof title === "string" && AUDIO_FILENAME_TITLE_PATTERN.test(title.trim());
+}
+function audioRowNeedsMetadataRepair(row) {
+  const title = row.title?.trim() ?? "";
+  if (!title || isAudioFilenameTitle(title))
+    return true;
+  const searchLower = (row.search_text ?? "").toLowerCase();
+  if (!searchLower.includes("audio transcript"))
+    return true;
+  const sender = row.sender_label?.trim().toLowerCase();
+  if (sender && !searchLower.includes(sender))
+    return true;
+  if (!searchLower.includes(title.toLowerCase()))
+    return true;
+  return false;
+}
+function rebuildAudioSearchText(existingSearchText, title, senderLabel) {
+  const existingLines = (existingSearchText ?? "").split(`
+`).map((line) => line.trim()).filter((line) => line.length > 0 && !isAudioFilenameTitle(line));
+  const parts = [title, senderLabel, ...existingLines, "audio transcript"];
+  const seen = new Set;
+  const unique = [];
+  for (const part of parts) {
+    const trimmed = part?.trim();
+    if (!trimmed)
+      continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key))
+      continue;
+    seen.add(key);
+    unique.push(trimmed);
+  }
+  return unique.length > 0 ? unique.join(`
+`) : null;
+}
 function replaceConversationTitleInSearchText(searchText, previousTitle, conversationId, nextTitle) {
   if (!searchText)
     return nextTitle;
@@ -74417,7 +74479,7 @@ var TIERED_STORE_SET_HANDOFF_CONNECTOR_ID = "tiered_store_set_handoff", DEFAULT_
           AND i.account_scope = json_extract(candidate.value, '$.accountScope')
           AND i.provider_item_id = json_extract(candidate.value, '$.providerItemId')
           AND i.normalized_conversation = COALESCE(json_extract(candidate.value, '$.providerConversationId'), '')
-          AND COALESCE(i.source_version, '') = COALESCE(json_extract(candidate.value, '$.sourceVersion'), '')`, MAX_PERSON_SENDER_IDENTITIES = 500, CONNECTOR_STORE_OWNED_SCHEMA_OBJECTS, CONNECTOR_STORE_V13_CHUNK_COLUMNS, CONNECTOR_STORE_REQUIRED_COLUMNS, CONNECTOR_STORE_EMBEDDING_MODEL_COLUMNS, CONNECTOR_STORE_V4_ITEM_COLUMNS, CONNECTOR_STORE_V5_ITEM_COLUMNS, CONNECTOR_STORE_V7_ITEM_COLUMNS, CONNECTOR_STORE_V9_ITEM_COLUMNS, CONNECTOR_STORE_V12_ITEM_COLUMNS, CONNECTOR_STORE_V15_ITEM_COLUMNS, CONNECTOR_STORE_V18_ITEM_COLUMNS, CONNECTOR_STORE_ITEM_WRITE_CLAIM_COLUMNS, CONNECTOR_STORE_MEDIA_JUDGMENT_COLUMNS, ON_DEMAND_GRANT_EPOCH_TRIGGERS, openShape, PEOPLE_SENDER_PREDICATE = `((i.sender_id IS NOT NULL AND TRIM(i.sender_id) <> '') OR (i.sender_label IS NOT NULL AND TRIM(i.sender_label) <> ''))`, LOCATOR_FOLD_SCAN_MAX_CANDIDATES = 50000, LOCAL_RELAXED_STOPWORDS, TRUST_RECONCILIATION_CURSOR_PATTERN;
+          AND COALESCE(i.source_version, '') = COALESCE(json_extract(candidate.value, '$.sourceVersion'), '')`, MAX_PERSON_SENDER_IDENTITIES = 500, CONNECTOR_STORE_OWNED_SCHEMA_OBJECTS, CONNECTOR_STORE_V13_CHUNK_COLUMNS, CONNECTOR_STORE_REQUIRED_COLUMNS, CONNECTOR_STORE_EMBEDDING_MODEL_COLUMNS, CONNECTOR_STORE_V4_ITEM_COLUMNS, CONNECTOR_STORE_V5_ITEM_COLUMNS, CONNECTOR_STORE_V7_ITEM_COLUMNS, CONNECTOR_STORE_V9_ITEM_COLUMNS, CONNECTOR_STORE_V12_ITEM_COLUMNS, CONNECTOR_STORE_V15_ITEM_COLUMNS, CONNECTOR_STORE_V18_ITEM_COLUMNS, CONNECTOR_STORE_ITEM_WRITE_CLAIM_COLUMNS, CONNECTOR_STORE_MEDIA_JUDGMENT_COLUMNS, ON_DEMAND_GRANT_EPOCH_TRIGGERS, openShape, PEOPLE_SENDER_PREDICATE = `((i.sender_id IS NOT NULL AND TRIM(i.sender_id) <> '') OR (i.sender_label IS NOT NULL AND TRIM(i.sender_label) <> ''))`, LOCATOR_FOLD_SCAN_MAX_CANDIDATES = 50000, LOCAL_RELAXED_STOPWORDS, TRUST_RECONCILIATION_CURSOR_PATTERN, AUDIO_FILENAME_TITLE_PATTERN;
 var init_local_index = __esm(() => {
   init_tier_classifier();
   init_source_connector_labels();
@@ -78336,6 +78398,82 @@ ${parentKey(ref)}`, { ref, origin });
     authorCoverage() {
       const read = this.authorCoverageRead();
       return authorCoverageRows(this.db.query(read.sql).all(...read.params));
+    }
+    audioItemsNeedingMetadataRepair(provider) {
+      const rows = this.db.query(`
+      SELECT provider_conversation_id, title, sender_label, search_text
+      FROM items
+      WHERE tombstoned = 0
+        AND parent_local_item_id IS NULL
+        AND provider = ?
+        AND LOWER(COALESCE(mime_type, '')) LIKE 'audio/%'
+    `).all(provider);
+      const conversationIds = new Set;
+      let count = 0;
+      for (const row of rows) {
+        if (!audioRowNeedsMetadataRepair(row))
+          continue;
+        count += 1;
+        if (row.provider_conversation_id?.trim())
+          conversationIds.add(row.provider_conversation_id.trim());
+      }
+      return { conversationIds, count };
+    }
+    repairAudioItemsMetadata(options) {
+      const provider = requireNonEmpty(options.provider, "Connector store audio-metadata repair provider");
+      const batchSize = normalizeRepairBatchSize(options.batchSize);
+      const counts = {
+        itemsRepaired: 0,
+        ftsRowsRefreshed: 0,
+        chunkEmbeddingInputsInvalidated: 0
+      };
+      const select = this.db.query(`
+      SELECT item_pk, provider_conversation_id, title, sender_label, search_text, mime_type, authored_at, updated_at
+      FROM items
+      WHERE tombstoned = 0
+        AND parent_local_item_id IS NULL
+        AND provider = ?
+        AND LOWER(COALESCE(mime_type, '')) LIKE 'audio/%'
+        AND item_pk > ?
+      ORDER BY item_pk
+      LIMIT ?
+    `);
+      const update = this.db.query("UPDATE items SET title = ?, search_text = ? WHERE item_pk = ?");
+      let lastItemPk = 0;
+      for (;; ) {
+        const rows = select.all(provider, lastItemPk, batchSize);
+        if (rows.length === 0)
+          break;
+        const toRepair = rows.filter(audioRowNeedsMetadataRepair);
+        lastItemPk = rows[rows.length - 1].item_pk;
+        if (toRepair.length > 0) {
+          this.db.transaction(() => {
+            for (const row of toRepair) {
+              const convId = row.provider_conversation_id?.trim() ?? "";
+              const mappedTitle = convId ? options.titlesByConversationId.get(convId)?.trim() : undefined;
+              const currentTitle = row.title?.trim() ?? "";
+              const titleCorrupted = !currentTitle || isAudioFilenameTitle(currentTitle);
+              const nextTitle = titleCorrupted && mappedTitle ? mappedTitle : currentTitle || null;
+              const nextSearchText = rebuildAudioSearchText(row.search_text, nextTitle, row.sender_label);
+              if (nextTitle === row.title && nextSearchText === row.search_text)
+                continue;
+              update.run(nextTitle, nextSearchText, row.item_pk);
+              counts.itemsRepaired += 1;
+              counts.chunkEmbeddingInputsInvalidated += this.reseasonItemEmbeddingInputs(row.item_pk, {
+                title: nextTitle,
+                search_text: nextSearchText,
+                mime_type: row.mime_type,
+                authored_at: row.authored_at,
+                updated_at: row.updated_at
+              });
+              counts.ftsRowsRefreshed += this.refreshFtsForItem(row.item_pk);
+            }
+          })();
+        }
+        if (rows.length < batchSize)
+          break;
+      }
+      return counts;
     }
     providerItemIdsWithoutAuthor(provider) {
       const rows = this.db.query(`
@@ -84954,6 +85092,7 @@ ${parentKey(ref)}`, { ref, origin });
     "why"
   ]);
   TRUST_RECONCILIATION_CURSOR_PATTERN = /^(complete:)?stricter-item-pk:(\d{1,15})$/;
+  AUDIO_FILENAME_TITLE_PATTERN = /\.(?:ogg|opus|m4a|mp3|aac|wav|flac|amr|audio)$/i;
 });
 
 // src/core/source-storage.ts
@@ -113565,7 +113704,8 @@ async function buildPreparedEvidencePackDetailed(input) {
         return rerankPassage(citation?.title, entry.content?.chunks ?? [], {
           ...mappedSource ? { source: mappedSource } : {},
           ...citation?.conversationLabel ? { conversation: citation.conversationLabel } : {},
-          ...citation?.authorLabel ? { author: citation.authorLabel } : {}
+          ...citation?.authorLabel ? { author: citation.authorLabel } : {},
+          ...citation?.mimeType?.trim().toLowerCase().startsWith("audio/") ? { mediaKind: "audio transcript" } : {}
         });
       },
       keep: readWide ? scorable.length : input.maxResults,
@@ -114276,7 +114416,7 @@ var init_evidence_pack = __esm(() => {
     "year",
     "years"
   ]);
-  SUMMARY_RECENCY_CUES = new Set(["summarize", "summarise", "summary", "summaries", "recap", "overview", "digest"]);
+  SUMMARY_RECENCY_CUES = new Set(["summarize", "summarise", "summary", "summaries", "recap", "overview", "digest", "list", "browse", "review"]);
   CUT_SHORT_LANES = new Map([
     [KEYWORD_PREPARATION_INCOMPLETE, { suffix: ":keywords", gap: keywordPreparationGap }],
     [RECENT_ITEMS_CUT_SHORT, { suffix: ":recency", gap: recentItemsTimeoutGap }],
@@ -116655,7 +116795,7 @@ async function searchPrivateEvidence(input) {
       const detail = await buildEvidencePackDetailed({
         question,
         maxResults,
-        searchContext: { allowedTrustDomains: ["secure_local"], allowCloudQueries: false },
+        searchContext: { allowedTrustDomains: ["secure_local"], allowCloudQueries: false, requireRelevanceForRecency: true },
         limitStops: lanes.limitStops ?? [],
         registry: lanes.registry,
         adapters,
@@ -116800,6 +116940,7 @@ async function probePrivateMatch(input) {
           allowedTrustDomains: ["secure_local"],
           allowCloudQueries: false,
           metadataOnly: true,
+          requireRelevanceForRecency: true,
           ...context,
           ...corpusIds ? { allowedCorpusIds: corpusIds } : {}
         },
@@ -120630,11 +120771,11 @@ function buildExtractionRepresentationExpectation(identity, text, mediaSha256) {
   };
 }
 function metadataForItem(stored, ref, requested) {
-  const name = ref.name ?? stored.name;
+  const name = stored.name ?? ref.name;
   const merged = {
     ...name ? { name } : {},
     ...stored.senderId ? { senderId: stored.senderId } : {},
-    ...stored.senderLabel ? { senderLabel: stored.senderLabel } : {},
+    ...stored.senderLabel ? { senderLabel: stored.senderLabel, sender: stored.senderLabel } : {},
     ...stored.senderIsOwner !== undefined ? { senderIsOwner: stored.senderIsOwner } : {},
     ...stored.authoredAt ? { authoredAt: stored.authoredAt } : {},
     ...stored.updatedAt ? { updatedAt: stored.updatedAt } : {},
@@ -131265,6 +131406,28 @@ function readWhatsAppSpoolSenderRepairRecords(spoolDir, account, targetProviderI
   }
   return [...byKey.values()];
 }
+function readWhatsAppSpoolConversationTitles(spoolDir, targetConversationIds) {
+  const titles = new Map;
+  if (targetConversationIds.size === 0)
+    return titles;
+  const files = listSpoolFiles(spoolDir);
+  for (const fileName of files) {
+    const filePath = join90(spoolDir, fileName);
+    const lines = spoolFileLines2(filePath);
+    for (const line of lines) {
+      const message = parseSpoolLine(line);
+      if (!message || message.secretRedacted || isWhatsAppReactionLine(message))
+        continue;
+      if (!targetConversationIds.has(message.chatJid))
+        continue;
+      const status = isWhatsAppStatusBroadcast(message.chatJid);
+      const title = status ? WHATSAPP_STATUS_CHAT_LABEL : message.chatName || whatsAppAddressLabel(message.chatJid) || message.chatJid;
+      if (title.trim())
+        titles.set(message.chatJid, title.trim());
+    }
+  }
+  return titles;
+}
 function nonEmptyString2(value) {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
@@ -131998,6 +132161,7 @@ function createWhatsAppConnectorStoreSyncHandler(options) {
   }
   const appliedGroupNamesDigest = new Map;
   const repairedMissingAuthorsStores = new Set;
+  const repairedAudioMetadataStores = new Set;
   return {
     async pull(request = {}) {
       const cursor = sanitizeWhatsAppLiveCursor(tierSet.committedCursor(WHATSAPP_PRODUCT_CONNECTOR_ID)?.cursor ?? options.store.lastCompletedSyncRun(WHATSAPP_PRODUCT_CONNECTOR_ID)?.cursor ?? undefined);
@@ -132107,6 +132271,36 @@ function createWhatsAppConnectorStoreSyncHandler(options) {
           }
         } catch (error) {
           console.error(`[olympus:whatsapp] sender_metadata_backfill_failed reason=${error instanceof Error ? error.name : "unknown"}`);
+        }
+        try {
+          const audioStoresToRepair = [];
+          const audioConversationIds = new Set;
+          for (const domain of TIER_DOMAIN_ORDER) {
+            const legStore = tierSet.store(domain);
+            if (!legStore || repairedAudioMetadataStores.has(legStore.corpusId))
+              continue;
+            const needed = legStore.audioItemsNeedingMetadataRepair("whatsapp");
+            repairedAudioMetadataStores.add(legStore.corpusId);
+            if (needed.count === 0)
+              continue;
+            audioStoresToRepair.push(legStore);
+            for (const convId of needed.conversationIds)
+              audioConversationIds.add(convId);
+          }
+          if (audioStoresToRepair.length > 0) {
+            const titlesByConversationId = readWhatsAppSpoolConversationTitles(spoolDir, audioConversationIds);
+            for (const legStore of audioStoresToRepair) {
+              const repaired = legStore.repairAudioItemsMetadata({
+                provider: "whatsapp",
+                titlesByConversationId
+              });
+              if (repaired.itemsRepaired > 0) {
+                console.info(`[olympus:whatsapp] audio_metadata_backfilled corpus=${legStore.corpusId} items=${repaired.itemsRepaired} fts=${repaired.ftsRowsRefreshed}`);
+              }
+            }
+          }
+        } catch (error) {
+          console.error(`[olympus:whatsapp] audio_metadata_backfill_failed reason=${error instanceof Error ? error.name : "unknown"}`);
         }
       } finally {
         mediaState.close();
@@ -265074,9 +265268,13 @@ function searchToolResult(raw, options = {}) {
     const url = httpsUrl(item.uri);
     if (url)
       entry.url = url;
-    const date = dateOnly3(item.authored_at) ?? dateOnly3(item.updated_at);
+    const authoredDate = dateOnly3(item.authored_at);
+    const updatedDate = dateOnly3(item.updated_at);
+    const date = authoredDate ?? updatedDate;
     if (date)
       entry.date = date;
+    if (authoredDate && updatedDate && updatedDate !== authoredDate)
+      entry.updated = updatedDate;
     if (typeof item.excerpt === "string" && item.excerpt.trim()) {
       entry.excerpt = item.excerpt.replace(UNSAFE_CHARS2, " ").trim().slice(0, MAX_EXCERPT);
     }
@@ -265131,7 +265329,7 @@ function searchToolResult(raw, options = {}) {
   } else {
     lines.push(panelActive ? PANEL_SEARCH_INSTRUCTION : SEARCH_INSTRUCTION, "");
     for (const entry of evidence) {
-      lines.push(`[${entry.id}] ${[entry.source, entry.title, entry.date, entry.url].filter(Boolean).join(" · ")}`);
+      lines.push(`[${entry.id}] ${[entry.source, entry.title, entry.date, entry.updated ? `updated ${entry.updated}` : undefined, entry.url].filter(Boolean).join(" · ")}`);
       if (entry.excerpt)
         lines.push(entry.excerpt);
       lines.push("");

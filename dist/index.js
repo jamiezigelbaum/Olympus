@@ -21403,7 +21403,7 @@ var init_evidence_pack = __esm(() => {
     "year",
     "years"
   ]);
-  SUMMARY_RECENCY_CUES = new Set(["summarize", "summarise", "summary", "summaries", "recap", "overview", "digest"]);
+  SUMMARY_RECENCY_CUES = new Set(["summarize", "summarise", "summary", "summaries", "recap", "overview", "digest", "list", "browse", "review"]);
   CUT_SHORT_LANES = new Map([
     [KEYWORD_PREPARATION_INCOMPLETE, { suffix: ":keywords", gap: keywordPreparationGap }],
     [RECENT_ITEMS_CUT_SHORT, { suffix: ":recency", gap: recentItemsTimeoutGap }],

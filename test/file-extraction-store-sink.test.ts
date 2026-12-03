@@ -312,6 +312,150 @@ describe('extraction factory store sink', () => {
     }
   });
 
+  test('extraction enrichment preserves chat title instead of clobbering with .ogg filename and indexes audio cue', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'factory-sink-audio-title-'));
+    const store = new LocalConnectorStore({
+      dbPath: join(dir, 'store.sqlite'),
+      corpusId: 'secure_local.whatsapp.messages',
+      family: 'chat',
+      trustDomain: 'secure_local',
+    });
+    const voiceNote: RawItem = {
+      identity: {
+        family: 'chat',
+        provider: 'whatsapp',
+        accountScope: 'personal',
+        providerConversationId: 'aleix@s.whatsapp.net',
+        providerItemId: 'wa-voice-aleix-1',
+        localItemId: 'whatsapp:personal:aleix@s.whatsapp.net:wa-voice-aleix-1',
+        sourceVersion: 'v1',
+      },
+      mimeType: 'audio/ogg; codecs=opus',
+      content: { kind: 'metadata_only' },
+      metadata: {
+        chat: 'Aleix',
+        senderId: 'aleix@s.whatsapp.net',
+        senderLabel: 'Aleix',
+        senderIsOwner: false,
+        authoredAt: '2026-12-02T17:34:18Z',
+      },
+      fetchedAt: '2026-12-02T17:34:20Z',
+    };
+    try {
+      await store.syncFromConnector(
+        {
+          ...createConnector([voiceNote], buildSourceSensitivity({ trustTier: 'S4', trustDomain: 'secure_local' })),
+          family: 'chat',
+        },
+        {
+          placement: { trustTier: 'S4', trustDomain: 'secure_local' },
+          fetchContent: false,
+          deferMetadataOnlyContent: true,
+        },
+      );
+      const sink = createConnectorStoreExtractionSink({
+        store,
+        syncConnectorId: 'whatsapp-extraction',
+        ownerConnectorId: 'seed-connector',
+        ownershipKind: 'observed',
+        classify: () => buildSourceSensitivity({ trustTier: 'S4', trustDomain: 'secure_local' }),
+      });
+      const accepted = await sink.accept({
+        ref: {
+          corpusId: 'secure_local.whatsapp.messages',
+          provider: 'whatsapp',
+          accountScope: 'personal',
+          providerItemId: voiceNote.identity.providerItemId,
+          localItemId: voiceNote.identity.localItemId,
+          sourceVersion: 'v1',
+          mimeType: 'audio/ogg; codecs=opus',
+          // WhatsAppExtractionSource passes basename(locatorUri) for extension detection.
+          name: '3EB0A1B2C3.ogg',
+          approvedScopeKey: 'whatsapp.personal.messages',
+        },
+        text: 'Bon dia Jamie, et passo els detalls del pressupost.',
+        extractorKind: 'whisper_transcription',
+        extractorVersion: '1',
+        fetchedAt: '2026-12-02T17:34:30Z',
+      });
+      expect(accepted.accepted).toBe(true);
+      const snapshot = store.itemMetadataSnapshot(voiceNote.identity)!;
+      expect(snapshot.name).toBe('Aleix');
+      const byName = store.searchItems('Aleix', 5);
+      expect(byName.map((row) => row.sourceItem.providerItemId)).toEqual(['wa-voice-aleix-1']);
+      expect(byName[0]?.title).toBe('Aleix');
+      expect(byName[0]?.mimeType).toBe('audio/ogg; codecs=opus');
+      const byAudio = store.searchItems('audio', 5);
+      expect(byAudio.map((row) => row.sourceItem.providerItemId)).toEqual(['wa-voice-aleix-1']);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('repairAudioItemsMetadata restores .ogg-clobbered WhatsApp voice note titles and FTS searchability', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'factory-sink-audio-repair-'));
+    const store = new LocalConnectorStore({
+      dbPath: join(dir, 'store.sqlite'),
+      corpusId: 'internal.whatsapp.messages',
+      family: 'chat',
+      trustDomain: 'internal',
+    });
+    const corruptedVoiceNote: RawItem = {
+      identity: {
+        family: 'chat',
+        provider: 'whatsapp',
+        accountScope: 'personal',
+        providerConversationId: 'aleix@s.whatsapp.net',
+        providerItemId: 'wa-voice-corrupted',
+        localItemId: 'whatsapp:personal:aleix@s.whatsapp.net:wa-voice-corrupted',
+        sourceVersion: 'v1',
+      },
+      mimeType: 'audio/ogg; codecs=opus',
+      content: { kind: 'text', text: 'El pressupost queda aprovat per dimarts.' },
+      metadata: {
+        name: '3EB09999.ogg',
+        searchText: '3EB09999.ogg',
+        senderId: 'aleix@s.whatsapp.net',
+        senderLabel: 'Aleix',
+        senderIsOwner: false,
+        authoredAt: '2026-12-02T17:34:18Z',
+      },
+      fetchedAt: '2026-12-02T17:34:20Z',
+    };
+    try {
+      await store.syncFromConnector(
+        {
+          ...createConnector([corruptedVoiceNote], buildSourceSensitivity({ trustTier: 'S2', trustDomain: 'internal' })),
+          family: 'chat',
+        },
+        {
+          placement: { trustTier: 'S2', trustDomain: 'internal' },
+          fetchContent: true,
+        },
+      );
+      expect(store.searchItems('Aleix', 5)).toEqual([]);
+      const needed = store.audioItemsNeedingMetadataRepair('whatsapp');
+      expect(needed.count).toBe(1);
+      expect([...needed.conversationIds]).toEqual(['aleix@s.whatsapp.net']);
+
+      const repaired = store.repairAudioItemsMetadata({
+        provider: 'whatsapp',
+        titlesByConversationId: new Map([['aleix@s.whatsapp.net', 'Aleix']]),
+      });
+      expect(repaired.itemsRepaired).toBe(1);
+      expect(repaired.ftsRowsRefreshed).toBeGreaterThanOrEqual(1);
+      expect(store.audioItemsNeedingMetadataRepair('whatsapp').count).toBe(0);
+
+      const byName = store.searchItems('Aleix', 5);
+      expect(byName.map((row) => row.sourceItem.providerItemId)).toEqual(['wa-voice-corrupted']);
+      expect(byName[0]?.title).toBe('Aleix');
+      const byAudio = store.searchItems('audio', 5);
+      expect(byAudio.map((row) => row.sourceItem.providerItemId)).toEqual(['wa-voice-corrupted']);
+    } finally {
+      store.close();
+    }
+  });
+
   test('preserves the authoritative scoped path while enforcing metadata-only policy', async () => {
     const generation = 'a'.repeat(64);
     const revision = '11111111-1111-4111-8111-111111111111';

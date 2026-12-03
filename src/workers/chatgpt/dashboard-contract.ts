@@ -1339,6 +1339,8 @@ export interface SearchEvidence {
   title?: string;
   url?: string;
   date?: string;
+  /** Saved or last-updated date (YYYY-MM-DD) when it differs from `date`. */
+  updated?: string;
   excerpt?: string;
 }
 

@@ -58,6 +58,12 @@ export interface SourceIndexSearchContext {
    * part of what the full metadata match returns.
    */
   lexicalOnly?: boolean;
+  /**
+   * Only run a corpus's recency lane when the corpus already matched the
+   * query lexically or semantically. Used by Private-only probes so a
+   * recency-capable Private store never invents a match for an unrelated query.
+   */
+  requireRelevanceForRecency?: boolean;
 }
 
 export interface SourceIndexSearchRequest {
@@ -924,8 +930,9 @@ export function seatRoutedLanes(
     : applyPerCorpusResultBudget(fusedAll, options.maxResults);
   const pool = fusedAll.map((candidate) => candidate.item);
   const leadered = withReservedLeaderSeats(budgeted, pool, options.maxResults);
+  const recencyPriority = recencyStorePriority(lanes);
   const recency = options.temporalIntent
-    ? withReservedRecencySeats(leadered, pool, options.maxResults, options.recencyCount)
+    ? withReservedRecencySeats(leadered, pool, options.maxResults, options.recencyCount, recencyPriority)
     : { ...leadered, recencySeats: 0 };
   if (options.readWide) {
     const taken = new Set(recency.hits.map(routedHitCandidateId));
@@ -989,6 +996,23 @@ const STORE_ORDER_MIN_CONCEPT_SHARE = RESERVED_LEADER_MIN_CONCEPT_SHARE;
  * paraphrase with no word in common); then config order. Order only: which
  * items may reach which Analyst is decided elsewhere and is unchanged.
  */
+function recencyStorePriority(
+  lanes: ReadonlyArray<{ name: string; relevance?: SourceIndexStoreRelevance }>,
+): ReadonlyMap<string, number> {
+  const priority = new Map<string, number>();
+  for (const lane of lanes) {
+    const share = lane.relevance?.conceptShare ?? 0;
+    const vector = lane.relevance?.vectorMargin ?? Number.NEGATIVE_INFINITY;
+    const tier = share >= STORE_ORDER_MIN_CONCEPT_SHARE || vector > 0
+      ? 0
+      : share > 0 || vector >= 0
+        ? 1
+        : 2;
+    priority.set(lane.name, tier);
+  }
+  return priority;
+}
+
 function storeOrderForQuestion(
   lanes: ReadonlyArray<{ name: string; relevance?: SourceIndexStoreRelevance }>,
 ): ReadonlyMap<string, number> {

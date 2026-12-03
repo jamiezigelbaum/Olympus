@@ -993,8 +993,11 @@ export function searchToolResult(raw: unknown, options: AnswerResultOptions & {
     if (title) entry.title = title;
     const url = httpsUrl(item.uri);
     if (url) entry.url = url;
-    const date = dateOnly(item.authored_at) ?? dateOnly(item.updated_at);
+    const authoredDate = dateOnly(item.authored_at);
+    const updatedDate = dateOnly(item.updated_at);
+    const date = authoredDate ?? updatedDate;
     if (date) entry.date = date;
+    if (authoredDate && updatedDate && updatedDate !== authoredDate) entry.updated = updatedDate;
     if (typeof item.excerpt === 'string' && item.excerpt.trim()) {
       entry.excerpt = item.excerpt.replace(UNSAFE_CHARS, ' ').trim().slice(0, MAX_EXCERPT);
     }
@@ -1046,7 +1049,7 @@ export function searchToolResult(raw: unknown, options: AnswerResultOptions & {
   } else {
     lines.push(panelActive ? PANEL_SEARCH_INSTRUCTION : SEARCH_INSTRUCTION, '');
     for (const entry of evidence) {
-      lines.push(`[${entry.id}] ${[entry.source, entry.title, entry.date, entry.url].filter(Boolean).join(' · ')}`);
+      lines.push(`[${entry.id}] ${[entry.source, entry.title, entry.date, entry.updated ? `updated ${entry.updated}` : undefined, entry.url].filter(Boolean).join(' · ')}`);
       if (entry.excerpt) lines.push(entry.excerpt);
       lines.push('');
     }

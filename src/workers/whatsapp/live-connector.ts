@@ -1956,6 +1956,30 @@ export function readWhatsAppSpoolSenderRepairRecords(
   return [...byKey.values()];
 }
 
+export function readWhatsAppSpoolConversationTitles(
+  spoolDir: string,
+  targetConversationIds: ReadonlySet<string>,
+): Map<string, string> {
+  const titles = new Map<string, string>();
+  if (targetConversationIds.size === 0) return titles;
+  const files = listSpoolFiles(spoolDir);
+  for (const fileName of files) {
+    const filePath = join(spoolDir, fileName);
+    const lines = spoolFileLines(filePath);
+    for (const line of lines) {
+      const message = parseSpoolLine(line);
+      if (!message || message.secretRedacted || isWhatsAppReactionLine(message)) continue;
+      if (!targetConversationIds.has(message.chatJid)) continue;
+      const status = isWhatsAppStatusBroadcast(message.chatJid);
+      const title = status
+        ? WHATSAPP_STATUS_CHAT_LABEL
+        : message.chatName || whatsAppAddressLabel(message.chatJid) || message.chatJid;
+      if (title.trim()) titles.set(message.chatJid, title.trim());
+    }
+  }
+  return titles;
+}
+
 // --- Small shared helpers ---------------------------------------------------------
 
 function nonEmptyString(value: unknown): string | undefined {

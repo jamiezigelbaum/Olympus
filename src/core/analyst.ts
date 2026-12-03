@@ -841,6 +841,7 @@ function formatCompactCandidate(
   if (locator && locator !== title) details.push(`at: ${locator}`);
   const author = citation?.authorLabel?.trim();
   if (author) details.push(`from: ${compactSourceText(author)}`);
+  if (citation?.mimeType?.trim().toLowerCase().startsWith('audio/')) details.push('type: audio transcript');
   if (conversation && compactSourceText(conversation) !== title) details.push(`conversation: ${compactSourceText(conversation)}`);
   const parent = citation?.parentLabel?.trim();
   if (parent) details.push(`part of: ${compactSourceText(parent)}`);

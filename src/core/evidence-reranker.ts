@@ -239,17 +239,19 @@ export async function rerankCandidates<T>(options: RerankCandidatesOptions<T>): 
 export function rerankPassage(
   title: string | undefined,
   chunks: readonly string[],
-  metadata?: { source?: string; conversation?: string; author?: string },
+  metadata?: { source?: string; conversation?: string; author?: string; mediaKind?: string },
 ): string {
   const cleanTitle = title?.trim() ?? '';
   const source = metadata?.source?.trim();
   const conversation = metadata?.conversation?.trim();
   const author = metadata?.author?.trim();
+  const mediaKind = metadata?.mediaKind?.trim();
   const headerParts = [
     source && source !== cleanTitle ? source : '',
     cleanTitle,
     conversation && conversation !== cleanTitle ? `conversation: ${conversation}` : '',
     author ? `from: ${author}` : '',
+    mediaKind ? `type: ${mediaKind}` : '',
   ].filter(Boolean);
   const parts = [headerParts.join(' · '), ...chunks.map((chunk) => chunk.trim())].filter(Boolean);
   return clipPassage(parts.join('\n'));

@@ -553,6 +553,7 @@ async function buildPreparedEvidencePackDetailed(
           ...(mappedSource ? { source: mappedSource } : {}),
           ...(citation?.conversationLabel ? { conversation: citation.conversationLabel } : {}),
           ...(citation?.authorLabel ? { author: citation.authorLabel } : {}),
+          ...(citation?.mimeType?.trim().toLowerCase().startsWith('audio/') ? { mediaKind: 'audio transcript' } : {}),
         });
       },
       keep: readWide ? scorable.length : input.maxResults,
@@ -901,7 +902,7 @@ const RECENCY_TIME_UNITS = new Set([
   'month', 'months', 'year', 'years',
 ]);
 const MAX_REQUESTED_RECENCY_SEATS = 8;
-const SUMMARY_RECENCY_CUES = new Set(['summarize', 'summarise', 'summary', 'summaries', 'recap', 'overview', 'digest']);
+const SUMMARY_RECENCY_CUES = new Set(['summarize', 'summarise', 'summary', 'summaries', 'recap', 'overview', 'digest', 'list', 'browse', 'review']);
 const DEFAULT_TEMPORAL_SUMMARY_RECENCY_SEATS = 6;
 
 function asciiWordTokens(value: string): string[] {

@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import type { RawItem, SourceConnector, SourceConnectorListPage } from '../src/core/contracts.ts';
 import { clipChunksToUtf8Bytes } from '../src/core/evidence-pack.ts';
-import { buildSourceIndexCorpusRegistry } from '../src/core/source-index/corpus.ts';
+import { buildSourceIndexCorpusRegistry, defineSourceIndexCorpus } from '../src/core/source-index/corpus.ts';
 import { sourceIndexFtsTerms } from '../src/core/source-index/fts.ts';
 import {
   LocalConnectorStore,
@@ -227,6 +227,117 @@ describe('the private match floor', () => {
       expect(found.matched).toBe(1);
       expect(found.candidates.filter((candidate) => candidate.neighbour)).toHaveLength(4);
     }, 'secure_local');
+  });
+
+  test('recency-capable Private chat and email stores do not fabricate Private matches on unrelated temporal questions', async () => {
+    const chatStore = new LocalConnectorStore({
+      dbPath: ':memory:',
+      corpusId: 'secure_local.whatsapp.messages',
+      family: 'chat',
+      trustDomain: 'secure_local',
+    });
+    const emailStore = new LocalConnectorStore({
+      dbPath: ':memory:',
+      corpusId: 'secure_local.email.private',
+      family: 'email',
+      trustDomain: 'secure_local',
+    });
+    try {
+      await chatStore.syncFromConnector({
+        id: 'wa-test',
+        family: 'chat',
+        async authenticate() {},
+        async *listItems() {
+          yield {
+            done: true,
+            items: [{
+              identity: {
+                family: 'chat',
+                provider: 'whatsapp',
+                accountScope: 'personal',
+                providerConversationId: 'aleix@s.whatsapp.net',
+                providerItemId: 'wa-1',
+                localItemId: 'whatsapp:personal:aleix@s.whatsapp.net:wa-1',
+                sourceVersion: 'v1',
+              },
+              mimeType: 'text/plain',
+              content: { kind: 'text', text: 'Bon dia, quedem dimarts per dinar.' },
+              metadata: { chat: 'Aleix', sender: 'Aleix', authoredAt: '2026-12-03T12:00:00Z' },
+              fetchedAt: '2026-12-03T12:00:01Z',
+            }],
+          };
+        },
+        async fetchItem() { throw new Error('unused'); },
+        classificationSignals: () => ({}),
+      }, {
+        placement: { trustTier: 'S4', trustDomain: 'secure_local' },
+        fetchContent: true,
+      });
+      await emailStore.syncFromConnector({
+        id: 'mail-test',
+        family: 'email',
+        async authenticate() {},
+        async *listItems() {
+          yield {
+            done: true,
+            items: [{
+              identity: {
+                family: 'email',
+                provider: 'gmail',
+                accountScope: 'personal',
+                providerItemId: 'mail-1',
+                localItemId: 'gmail:personal:mail-1',
+                sourceVersion: 'v1',
+              },
+              mimeType: 'text/plain',
+              content: { kind: 'text', text: 'Your clinic appointment is confirmed for Thursday.' },
+              metadata: { title: 'Clinic confirmation', from: 'clinic@example.test', authoredAt: '2026-12-03T11:00:00Z' },
+              fetchedAt: '2026-12-03T11:00:01Z',
+            }],
+          };
+        },
+        async fetchItem() { throw new Error('unused'); },
+        classificationSignals: () => ({}),
+      }, {
+        placement: { trustTier: 'S4', trustDomain: 'secure_local' },
+        fetchContent: true,
+      });
+
+      const provider = builtInLikeProvider();
+      await chatStore.embedChunks({ provider });
+      await emailStore.embedChunks({ provider });
+
+      const chatCorpus = defineSourceIndexCorpus({ corpusId: chatStore.corpusId, family: 'chat', trustDomain: 'secure_local' });
+      const emailCorpus = defineSourceIndexCorpus({ corpusId: emailStore.corpusId, family: 'email', trustDomain: 'secure_local' });
+      const lanes = (): AnalystAnswerLanes => ({
+        registry: buildSourceIndexCorpusRegistry([chatCorpus, emailCorpus]),
+        adapters: {
+          [chatStore.corpusId]: createConnectorStoreCorpusAdapter({ store: chatStore, embeddingProvider: provider, retrievalMode: 'hybrid', localKeywordFallback: 'private_search' }),
+          [emailStore.corpusId]: createConnectorStoreCorpusAdapter({ store: emailStore, embeddingProvider: provider, retrievalMode: 'hybrid', localKeywordFallback: 'private_search' }),
+        },
+        contentProviders: {
+          [chatStore.corpusId]: createConnectorStoreContentProvider({ store: chatStore }),
+          [emailStore.corpusId]: createConnectorStoreContentProvider({ store: emailStore }),
+        },
+      });
+
+      // Temporal question about an unrelated source must NOT trigger Private recency hits.
+      const unrelated = await searchPrivateEvidence({
+        lanes,
+        question: 'Can you look through my last few days of X bookmarks about AI?',
+      });
+      expect(unrelated).toEqual({ matched: 0, candidates: [] });
+
+      // A genuine Private match still works as expected.
+      const matching = await searchPrivateEvidence({
+        lanes,
+        question: 'Aleix dinar',
+      });
+      expect(matching.matched).toBe(1);
+    } finally {
+      chatStore.close();
+      emailStore.close();
+    }
   });
 });
 
