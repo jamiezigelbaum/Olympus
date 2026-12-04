@@ -28926,7 +28926,7 @@ function createAnalyst(model, createOptions = {}) {
       const evidencePrompt = compact ? buildCompactAnalystPrompt(pack) : buildAnalystPrompt(pack, localOnly);
       const request = {
         ...base,
-        system: analystSystem(pack, compact, arm),
+        system: analystSystem(pack, compact, arm, localOnly),
         prompt: `${compact ? buildCompactAnalystPrompt(pack, notes, restatedQuestion(pack), batched ? { bare: true } : {}) : evidencePrompt}${bounded ? answerLengthLine(analystSchemaAnswerChars(maxOutputChars)) : ""}`,
         maxOutputChars: maxOutputChars + (arm === "first" ? NOTES_OUTPUT_CHARS : 0),
         ...bounded ? { responseSchema: analystResponseSchema(maxOutputChars, arm === "first") } : {}
@@ -29001,7 +29001,7 @@ function analystPromptBytes(pack, options, evidenceFormat = "full", boundedOutpu
 ${buildCompactAnalystPrompt(pack)}${bound}`).length;
   }
   const localOnly = options.localOnly || evidencePackRequiresLocalOnly(pack);
-  return promptEncoder.encode(`${analystSystem(pack, false)}
+  return promptEncoder.encode(`${analystSystem(pack, false, "off", localOnly)}
 
 ${buildAnalystPrompt(pack, localOnly)}${bound}`).length;
 }
@@ -29012,9 +29012,9 @@ function hasDistinctSavedUpdated(pack) {
     return Boolean(authored && updated && updated !== authored);
   });
 }
-function analystSystem(pack, compact, notes = "off") {
+function analystSystem(pack, compact, notes = "off", localOnly = false) {
   let system = withAuthorRule(compact ? compactSystem(notes) : ANALYST_SYSTEM, pack);
-  if (compact && hasDistinctSavedUpdated(pack))
+  if ((compact || !localOnly) && hasDistinctSavedUpdated(pack))
     system = `${system}
 ${SAVED_UPDATED_RULE}`;
   return isReadWidePack(pack) ? `${system}
@@ -29275,7 +29275,7 @@ function formatCandidate(candidate, number, includeLocalPrivateProvenance, versi
   if (localPrivateProvenance) {
     lines.push(`local_private_provenance: ${JSON.stringify(localPrivateProvenance)}`);
   }
-  const citationMetadata = candidateCitationMetadata(candidate);
+  const citationMetadata = candidateCitationMetadata(candidate, !includeLocalPrivateProvenance);
   if (citationMetadata)
     lines.push(`citation_metadata: ${JSON.stringify(citationMetadata)}`);
   if (versionNote)
@@ -29305,7 +29305,7 @@ function formatAuditCandidate(candidate, number, includeLocalPrivateProvenance, 
   if (localPrivateProvenance) {
     lines.push(`local_private_provenance: ${JSON.stringify(localPrivateProvenance)}`);
   }
-  const citationMetadata = candidateCitationMetadata(candidate);
+  const citationMetadata = candidateCitationMetadata(candidate, !includeLocalPrivateProvenance);
   if (citationMetadata)
     lines.push(`citation_metadata: ${JSON.stringify(citationMetadata)}`);
   if (versionNote)
@@ -29400,17 +29400,38 @@ function versionDateLabels(dates) {
     return [date, sameDay ? `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC` : iso.slice(0, 10)];
   }));
 }
-function candidateCitationMetadata(candidate) {
+function candidateCitationMetadata(candidate, includeNonPrivateContext = false) {
   const citation = candidate.provenance.citation;
   const conversation = citation?.conversationLabel?.trim();
   const author = citation?.authorLabel?.trim();
   const parent = citation?.parentLabel?.trim();
-  if (!conversation && !author && !parent)
+  let source;
+  let savedOrUpdatedAt;
+  let mediaType;
+  if (includeNonPrivateContext) {
+    const rawSource = citation?.sourceLabel?.trim();
+    const mappedSource = rawSource ? providerSourceLabel(rawSource) : undefined;
+    const resolvedSource = mappedSource && mappedSource.toLowerCase() !== rawSource.toLowerCase() ? mappedSource : rawSource;
+    const title = citation?.title?.trim();
+    if (resolvedSource && resolvedSource !== title)
+      source = resolvedSource;
+    const authored = citation?.authoredAt?.trim();
+    const updated = citation?.updatedAt?.trim();
+    if (authored && updated && updated !== authored)
+      savedOrUpdatedAt = updated;
+    if (candidate.provenance.localIds?.mime_type?.trim().toLowerCase().startsWith("audio/")) {
+      mediaType = "audio transcript";
+    }
+  }
+  if (!source && !conversation && !author && !parent && !savedOrUpdatedAt && !mediaType)
     return;
   return {
+    ...source ? { source } : {},
     ...conversation ? { conversation } : {},
     ...author ? { author } : {},
-    ...parent ? { parent } : {}
+    ...parent ? { parent } : {},
+    ...savedOrUpdatedAt ? { saved_or_updated_at: savedOrUpdatedAt } : {},
+    ...mediaType ? { media_type: mediaType } : {}
   };
 }
 function candidateLocalPrivateProvenance(candidate) {
@@ -29909,7 +29930,7 @@ function coerceCitation(value) {
 function stripCodeFences(text) {
   return text.replace(/```[a-zA-Z]*\n?/g, "").replace(/```/g, "").trim();
 }
-var analystAbortSignalStorage, CONFLICT_RULE = "- If items give different values for the same thing, give each value with its item's name and date; never pick one silently.", VERSION_INSTRUCTION = 'Items with a "version group:" line have nearly the same text: likely versions of one document. If the question names a date, period or version, answer from that item. Otherwise answer from the newest version and say which version the value comes from by its date; where versions differ, also give the older value with its date.', CLAIM_RULE = `Each citation's "claim" is one sentence copied word for word from "answer": the sentence that item supports. One citation per sentence and item.`, AUTHOR_RULE = `Attribute a message to its recorded author. "You" as the author means the person asking. A conversation label identifies where the message appeared. If the evidence gives no author, leave the speaker unspecified. When the question asks for a message from or in a conversation with a named person, answer only from items in that person's conversation or authored by that person — never substitute a message from another conversation or from "You" when asked what someone else said.`, SAVED_UPDATED_RULE = 'When an item lists both "date" and "saved/updated", "date" is authored/published time and "saved/updated" is when saved or updated; use "saved/updated" for recently saved asks.', ANALYST_SYSTEM, NOTES_MAX = 12, NOTES_FACT_KINDS = "each value, amount, date, name, condition or exception", NOTES_FIRST_RULE, NOTES_GIVEN_RULE = '- "Reading notes" after the evidence are facts already copied from the items. Check each against its item; "answer" gives every one that answers the question. Drop words to stay short, never facts.', ANALYST_NOTES_SYSTEM_START = "You are reading evidence for a question.", ANALYST_NOTES_SYSTEM, NOTES_FACT_CHARS = 200, NOTES_OUTPUT_CHARS = 1600, NOTES_HEADING2 = "Reading notes (facts copied from the evidence; check each against its item):", AUDIT_NOTES_TAIL = "The corrected answer states every reading note that the evidence supports and that answers the question.", NOTES_BATCHED_RULE = `- The items are too many to show their text at once. "Reading notes" after the item list are the facts already copied from each item's text: answer from the notes and the item lines only, cite each note's item by its [number], and give every note that answers the question. Drop words to stay short, never facts.`, NOTES_BATCHED_HEADING = "Reading notes (facts copied from each item's text, which is not shown here):", AUDIT_BATCHED_NOTES_TAIL = "The candidates' text is not shown: the reading notes are the facts copied from it. The corrected answer states every reading note that answers the question, cited to its candidate.", compactSystem = (notes = "off") => [
+var analystAbortSignalStorage, CONFLICT_RULE = "- If items give different values for the same thing, give each value with its item's name and date; never pick one silently.", VERSION_INSTRUCTION = 'Items with a "version group:" line have nearly the same text: likely versions of one document. If the question names a date, period or version, answer from that item. Otherwise answer from the newest version and say which version the value comes from by its date; where versions differ, also give the older value with its date.', CLAIM_RULE = `Each citation's "claim" is one sentence copied word for word from "answer": the sentence that item supports. One citation per sentence and item.`, AUTHOR_RULE = `Attribute a message to its recorded author. "You" as the author means the person asking. A conversation label identifies where the message appeared. If the evidence gives no author, leave the speaker unspecified. When the question asks for a message from or in a conversation with a named person, answer only from items in that person's conversation or authored by that person — never substitute a message from another conversation or from "You" when asked what someone else said.`, SAVED_UPDATED_RULE = 'When an item lists both a date/authored time and "saved/updated" (or "saved_or_updated_at"), the first is authored/published time and "saved/updated" is when saved or updated; use "saved/updated" for recently saved asks.', ANALYST_SYSTEM, NOTES_MAX = 12, NOTES_FACT_KINDS = "each value, amount, date, name, condition or exception", NOTES_FIRST_RULE, NOTES_GIVEN_RULE = '- "Reading notes" after the evidence are facts already copied from the items. Check each against its item; "answer" gives every one that answers the question. Drop words to stay short, never facts.', ANALYST_NOTES_SYSTEM_START = "You are reading evidence for a question.", ANALYST_NOTES_SYSTEM, NOTES_FACT_CHARS = 200, NOTES_OUTPUT_CHARS = 1600, NOTES_HEADING2 = "Reading notes (facts copied from the evidence; check each against its item):", AUDIT_NOTES_TAIL = "The corrected answer states every reading note that the evidence supports and that answers the question.", NOTES_BATCHED_RULE = `- The items are too many to show their text at once. "Reading notes" after the item list are the facts already copied from each item's text: answer from the notes and the item lines only, cite each note's item by its [number], and give every note that answers the question. Drop words to stay short, never facts.`, NOTES_BATCHED_HEADING = "Reading notes (facts copied from each item's text, which is not shown here):", AUDIT_BATCHED_NOTES_TAIL = "The candidates' text is not shown: the reading notes are the facts copied from it. The corrected answer states every reading note that answers the question, cited to its candidate.", compactSystem = (notes = "off") => [
   "You are an evidence analyst. Answer the question USING ONLY the numbered evidence below.",
   "Each evidence item starts with its number and name, then its date and source, then its text in source_data.",
   "Rules:",
@@ -30034,6 +30055,7 @@ var init_analyst = __esm(() => {
     '"parent_label":',
     '"authored_at":',
     '"updated_at":',
+    '"saved_or_updated_at":',
     '"locator":'
   ];
   STOP_WORDS = new Set([

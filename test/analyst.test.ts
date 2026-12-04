@@ -1697,4 +1697,40 @@ describe('Analyst capability', () => {
     await createAnalyst(plainModel, { evidenceFormat: 'compact' }).analyze(pack('What does the note say?', [singleDate]), { localOnly: false });
     expect(plainCalls[0]!.system).not.toContain('saved/updated');
   });
+
+  test('includes mapped source, saved_or_updated_at, and media_type in non-local full prompts', async () => {
+    const savedPost = candidate('saved-x-1', ['Overview of local reasoning models.'], { tier: 'S1', domain: 'internal' });
+    savedPost.provenance.citation = {
+      ...savedPost.provenance.citation,
+      title: 'Post by @researcher',
+      sourceLabel: 'x',
+      authorLabel: '@researcher',
+      authoredAt: '2026-11-28T10:00:00.000Z',
+      updatedAt: '2026-12-04T00:30:04.479Z',
+    };
+    const voiceNote = candidate('voice-1', ['Voice transcript body.'], { tier: 'S1', domain: 'internal' });
+    voiceNote.provenance.localIds = { mime_type: 'audio/ogg' };
+    voiceNote.provenance.citation = {
+      ...voiceNote.provenance.citation,
+      title: 'Chat with friend',
+      sourceLabel: 'whatsapp_personal',
+      authoredAt: '2026-12-03T14:26:00.000Z',
+    };
+
+    const { model, calls } = fakeModel(() => JSON.stringify({
+      answer: 'Saved on 2026-12-04T00:30:04.479Z.',
+      citations: [{ evidence: 1, claim: 'Saved on 2026-12-04T00:30:04.479Z.' }],
+      unanswered: [],
+      sufficient: true,
+    }));
+    const analyst = createAnalyst(model);
+    await analyst.analyze(pack('List my last saved items', [savedPost, voiceNote]), { localOnly: false });
+    expect(calls[0]!.system).toContain('saved_or_updated_at');
+    expect(calls[0]!.prompt).toContain(
+      'citation_metadata: {"source":"X bookmarks","author":"@researcher","saved_or_updated_at":"2026-12-04T00:30:04.479Z"}',
+    );
+    expect(calls[0]!.prompt).toContain(
+      'citation_metadata: {"source":"WhatsApp","media_type":"audio transcript"}',
+    );
+  });
 });

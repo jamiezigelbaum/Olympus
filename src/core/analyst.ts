@@ -122,7 +122,7 @@ const VERSION_INSTRUCTION =
 // answer's own sentence, the local model's claim matches.
 const CLAIM_RULE = 'Each citation\'s "claim" is one sentence copied word for word from "answer": the sentence that item supports. One citation per sentence and item.';
 const AUTHOR_RULE = 'Attribute a message to its recorded author. "You" as the author means the person asking. A conversation label identifies where the message appeared. If the evidence gives no author, leave the speaker unspecified. When the question asks for a message from or in a conversation with a named person, answer only from items in that person\'s conversation or authored by that person — never substitute a message from another conversation or from "You" when asked what someone else said.';
-const SAVED_UPDATED_RULE = 'When an item lists both "date" and "saved/updated", "date" is authored/published time and "saved/updated" is when saved or updated; use "saved/updated" for recently saved asks.';
+const SAVED_UPDATED_RULE = 'When an item lists both a date/authored time and "saved/updated" (or "saved_or_updated_at"), the first is authored/published time and "saved/updated" is when saved or updated; use "saved/updated" for recently saved asks.';
 
 const ANALYST_SYSTEM = [
   'You are an evidence analyst. Answer the question USING ONLY the numbered evidence provided.',
@@ -546,7 +546,7 @@ export function createAnalyst(model: AnalystModel, createOptions: CreateAnalystO
       const evidencePrompt = compact ? buildCompactAnalystPrompt(pack) : buildAnalystPrompt(pack, localOnly);
       const request: AnalystModelRequest = {
         ...base,
-        system: analystSystem(pack, compact, arm),
+        system: analystSystem(pack, compact, arm, localOnly),
         // The bounded schema stops the answer at its bound mid-word; told
         // the bound, the model finishes its last sentence inside it.
         prompt: `${compact ? buildCompactAnalystPrompt(pack, notes, restatedQuestion(pack), batched ? { bare: true } : {}) : evidencePrompt}${
@@ -692,7 +692,7 @@ export function analystPromptBytes(
     return promptEncoder.encode(`${analystSystem(pack, true)}\n\n${buildCompactAnalystPrompt(pack)}${bound}`).length;
   }
   const localOnly = options.localOnly || evidencePackRequiresLocalOnly(pack);
-  return promptEncoder.encode(`${analystSystem(pack, false)}\n\n${buildAnalystPrompt(pack, localOnly)}${bound}`).length;
+  return promptEncoder.encode(`${analystSystem(pack, false, 'off', localOnly)}\n\n${buildAnalystPrompt(pack, localOnly)}${bound}`).length;
 }
 
 function hasDistinctSavedUpdated(pack: EvidencePack): boolean {
@@ -703,9 +703,14 @@ function hasDistinctSavedUpdated(pack: EvidencePack): boolean {
   });
 }
 
-function analystSystem(pack: EvidencePack, compact: boolean, notes: AnalystReadingNotes | 'batched' = 'off'): string {
+function analystSystem(
+  pack: EvidencePack,
+  compact: boolean,
+  notes: AnalystReadingNotes | 'batched' = 'off',
+  localOnly = false,
+): string {
   let system = withAuthorRule(compact ? compactSystem(notes) : ANALYST_SYSTEM, pack);
-  if (compact && hasDistinctSavedUpdated(pack)) system = `${system}\n${SAVED_UPDATED_RULE}`;
+  if ((compact || !localOnly) && hasDistinctSavedUpdated(pack)) system = `${system}\n${SAVED_UPDATED_RULE}`;
   return isReadWidePack(pack) ? `${system}\nState reading coverage from Coverage matches: read N of M matching items, with M minus N left out; a + marks a lower bound. In evidence means supplied passages, not every page of a file.` : system;
 }
 
@@ -1081,6 +1086,7 @@ export const ANALYST_EVIDENCE_SCAFFOLDING_LABELS: readonly string[] = [
   '"parent_label":',
   '"authored_at":',
   '"updated_at":',
+  '"saved_or_updated_at":',
   '"locator":',
 ];
 
@@ -1098,7 +1104,7 @@ function formatCandidate(
   if (localPrivateProvenance) {
     lines.push(`local_private_provenance: ${JSON.stringify(localPrivateProvenance)}`);
   }
-  const citationMetadata = candidateCitationMetadata(candidate);
+  const citationMetadata = candidateCitationMetadata(candidate, !includeLocalPrivateProvenance);
   if (citationMetadata) lines.push(`citation_metadata: ${JSON.stringify(citationMetadata)}`);
   if (versionNote) lines.push(versionNote);
   const sourceInstructionFlags = candidateSourceInstructionFlags(candidate);
@@ -1136,7 +1142,7 @@ function formatAuditCandidate(
   if (localPrivateProvenance) {
     lines.push(`local_private_provenance: ${JSON.stringify(localPrivateProvenance)}`);
   }
-  const citationMetadata = candidateCitationMetadata(candidate);
+  const citationMetadata = candidateCitationMetadata(candidate, !includeLocalPrivateProvenance);
   if (citationMetadata) lines.push(`citation_metadata: ${JSON.stringify(citationMetadata)}`);
   if (versionNote) lines.push(versionNote);
   const sourceInstructionFlags = candidateSourceInstructionFlags(candidate);
@@ -1261,16 +1267,45 @@ function versionDateLabels(dates: readonly string[]): Map<string, string> {
 
 function candidateCitationMetadata(
   candidate: EvidenceCandidate,
-): { conversation?: string; author?: string; parent?: string } | undefined {
+  includeNonPrivateContext = false,
+): {
+  source?: string;
+  conversation?: string;
+  author?: string;
+  parent?: string;
+  saved_or_updated_at?: string;
+  media_type?: string;
+} | undefined {
   const citation = candidate.provenance.citation;
   const conversation = citation?.conversationLabel?.trim();
   const author = citation?.authorLabel?.trim();
   const parent = citation?.parentLabel?.trim();
-  if (!conversation && !author && !parent) return undefined;
+  let source: string | undefined;
+  let savedOrUpdatedAt: string | undefined;
+  let mediaType: string | undefined;
+  if (includeNonPrivateContext) {
+    const rawSource = citation?.sourceLabel?.trim();
+    const mappedSource = rawSource ? providerSourceLabel(rawSource) : undefined;
+    const resolvedSource = mappedSource && mappedSource.toLowerCase() !== rawSource!.toLowerCase()
+      ? mappedSource
+      : rawSource;
+    const title = citation?.title?.trim();
+    if (resolvedSource && resolvedSource !== title) source = resolvedSource;
+    const authored = citation?.authoredAt?.trim();
+    const updated = citation?.updatedAt?.trim();
+    if (authored && updated && updated !== authored) savedOrUpdatedAt = updated;
+    if (candidate.provenance.localIds?.mime_type?.trim().toLowerCase().startsWith('audio/')) {
+      mediaType = 'audio transcript';
+    }
+  }
+  if (!source && !conversation && !author && !parent && !savedOrUpdatedAt && !mediaType) return undefined;
   return {
+    ...(source ? { source } : {}),
     ...(conversation ? { conversation } : {}),
     ...(author ? { author } : {}),
     ...(parent ? { parent } : {}),
+    ...(savedOrUpdatedAt ? { saved_or_updated_at: savedOrUpdatedAt } : {}),
+    ...(mediaType ? { media_type: mediaType } : {}),
   };
 }
 
