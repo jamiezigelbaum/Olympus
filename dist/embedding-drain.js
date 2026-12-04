@@ -8150,7 +8150,7 @@ var SHARED_SECRET_PATTERNS = [
 
 // src/core/release-manifest.ts
 import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
-var RELEASE_CHUNK_JUDGE_BUDGET_MS = 8000;
+var RELEASE_CHUNK_JUDGE_BUDGET_MS = 25000;
 function chunkCoverageNote(result) {
   return result.withheldPassages > 0 ? `${result.withheldPassages} passages from ${result.withheldDocuments} documents are still being checked for privacy and weren't shared. Ask again in a minute.` : undefined;
 }
@@ -36070,7 +36070,7 @@ ${parentKey(ref)}`, { ref, origin });
         return "held_until_judged";
       if (row.metadataTier === "secure" || row.metadataTier === "secrets" || row.contentTier !== "private" || override?.kind === "tier" && override.tier !== "private")
         return "not_personal";
-      if (row.state !== "current" || row.metadataPending || row.contentPending || ledger.rejudgeQuestion(identity) || heldUntilJudged(row.reasons))
+      if (row.state !== "current" || row.metadataPending || row.contentPending || ledger.rejudgeQuestion(identity) || contentHeldForJudgment(row))
         return "held_until_judged";
       if (generation !== undefined && (row.generation !== generation || JSON.stringify(override) !== initialOverride))
         return "held_until_judged";

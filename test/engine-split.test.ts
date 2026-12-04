@@ -21,6 +21,7 @@ import { frontJudgeNow } from '../src/workers/classification/chunk-release.ts';
 import { EngineCommandClient, EngineCommandUnavailableError, OwnerBusyRelay } from '../src/workers/engine-split/client.ts';
 import {
   createEngineCommandHandler,
+  ENGINE_JUDGE_NOW_MAX_BUDGET_MS,
   EngineCommandLedger,
   parseEngineCommandEnvelope,
   type EngineCommand,
@@ -247,8 +248,8 @@ describe('commands from the front to the background', () => {
 
   test('judge_now caps items and budget, and validates chunk identities', () => {
     const item = { provider: 'p', accountScope: 'a', providerItemId: 'i', corpusId: 'internal.test', chunkHashes: ['hash'] };
-    const parse = (items: unknown[], budgetMs: unknown = 8000) => parseEngineCommandEnvelope({ id: 'command-0088', command: { kind: 'judge_now', items, budgetMs } }).command;
-    expect(parse(Array.from({ length: 20 }, () => item), 99_000)).toMatchObject({ kind: 'judge_now', budgetMs: 8000 });
+    const parse = (items: unknown[], budgetMs: unknown = ENGINE_JUDGE_NOW_MAX_BUDGET_MS) => parseEngineCommandEnvelope({ id: 'command-0088', command: { kind: 'judge_now', items, budgetMs } }).command;
+    expect(parse(Array.from({ length: 20 }, () => item), 99_000)).toMatchObject({ kind: 'judge_now', budgetMs: ENGINE_JUDGE_NOW_MAX_BUDGET_MS });
     expect(() => parse(Array.from({ length: 21 }, () => item))).toThrow('1 to 20');
     expect(() => parse([])).toThrow('1 to 20');
     expect(() => parse([{ ...item, chunkHashes: [] }])).toThrow('chunk hashes');

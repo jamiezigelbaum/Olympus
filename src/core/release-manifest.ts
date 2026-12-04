@@ -114,8 +114,9 @@ export interface ChunkReleaseResult {
   withheldDocuments: number;
 }
 
-// Provisional: set from measured built-in 4B time per chunk.
-export const RELEASE_CHUNK_JUDGE_BUDGET_MS = 8_000;
+// Sized from measured built-in 4B window-judging time so a multi-window item
+// (e.g. a 1-3 minute voice note or medium document) clears on the first read.
+export const RELEASE_CHUNK_JUDGE_BUDGET_MS = 25_000;
 
 export function chunkCoverageNote(result: Pick<ChunkReleaseResult, 'withheldPassages' | 'withheldDocuments'>): string | undefined {
   return result.withheldPassages > 0

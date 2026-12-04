@@ -5,6 +5,7 @@ import { storageAccountForCorpus } from '../../core/source-placement.ts';
 import { FileSourceScopeAuthority } from '../source-scope-runtime.ts';
 import { listFileScopeSources } from '../../core/file-scope-sources.ts';
 import { deliverCorpusSearch, DEFER_SEARCH_DELIVERY, SEARCH_GRANT_MATCH } from '../../core/source-index/router.ts';
+import { hasTemporalIntent, requestedRecencyCount } from '../../core/evidence-pack.ts';
 import { scopedEmbeddingOptions } from '../connector-store/embedding-plan.ts';
 import { effectiveItemVerdicts, type TierVisibilityScope } from '../connector-store/tier-visibility.ts';
 import { visibilityHere, withSearchVisibilityStores, type ChildVisibilityStore } from '../connector-store/child-visibility.ts';
@@ -3714,10 +3715,14 @@ export function createEmailSourceWorker(options: EmailSourceWorkerOptions = {}):
                 ...(searchRequest.resultProjector ? { resultProjector: searchRequest.resultProjector } : {}),
                 ...(searchEmbeddingProvider ? { embeddingProvider: searchEmbeddingProvider } : {}),
               });
+              const temporalIntent = hasTemporalIntent(searchRequest.query);
+              const recencyCount = requestedRecencyCount(searchRequest.query);
               const result = await retrySqliteBusy(() => adapter({
                 [DEFER_SEARCH_DELIVERY]: true,
                 query: searchRequest.query,
                 maxResults: searchRequest.maxResults,
+                ...(temporalIntent ? { temporalIntent: true } : {}),
+                ...(recencyCount !== undefined ? { recencyCount } : {}),
                 corpus: defineConnectorCorpus({
                   corpusId: store.corpusId,
                   family: store.family,

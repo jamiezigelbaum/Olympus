@@ -564,7 +564,7 @@ var LEGACY_CREDENTIAL_ASSIGNMENT = new RegExp(String.raw`\b(${LEGACY_KEY_WORDS})
 
 // src/core/release-manifest.ts
 import { AsyncLocalStorage as AsyncLocalStorage2 } from "async_hooks";
-var RELEASE_CHUNK_JUDGE_BUDGET_MS = 8000;
+var RELEASE_CHUNK_JUDGE_BUDGET_MS = 25000;
 var chunkProvenance = new WeakMap;
 var storage = new AsyncLocalStorage2;
 var withheldAnswers = new WeakSet;

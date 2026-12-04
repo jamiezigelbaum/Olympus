@@ -4,6 +4,7 @@ import {
   OPENCLAW_DEFAULT_MODEL_LABEL,
   OpenClawInferError,
   echoesEvidence,
+  openClawSpawnEnv,
   parseInferOutputText,
   safeInferDetail,
   type OpenClawCommandResult,
@@ -224,6 +225,19 @@ describe('openclaw infer analyst model', () => {
     await expect(model.complete({ system: 's', prompt: 'p', localOnly: false })).rejects.toThrow(
       'OpenClaw CLI not found on the worker PATH (openclaw).',
     );
+  });
+
+  test('openClawSpawnEnv prepends the absolute executable directory to PATH so managed node wins', () => {
+    expect(openClawSpawnEnv('openclaw', { PATH: '/usr/bin:/bin' })).toBeUndefined();
+    expect(openClawSpawnEnv('/home/zig/.openclaw/tools/node/bin/openclaw', {
+      PATH: '/home/zig/.openclaw/tools/node/bin:/usr/bin',
+    })).toBeUndefined();
+    const env = openClawSpawnEnv('/home/zig/.openclaw/tools/node/bin/openclaw', {
+      PATH: '/usr/bin:/bin:/home/zig/.openclaw/tools/node/bin',
+      HOME: '/home/zig',
+    });
+    expect(env?.PATH).toBe('/home/zig/.openclaw/tools/node/bin:/usr/bin:/bin');
+    expect(env?.HOME).toBe('/home/zig');
   });
 
   test('throws on ok=false', () => {

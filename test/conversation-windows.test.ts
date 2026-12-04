@@ -141,3 +141,56 @@ describe('a window never raises the answer\'s tier', () => {
     expect(result.candidates.map((candidate) => candidate.provenance.sourceItem.providerItemId)).toEqual(['anchor', 'lower']);
   });
 });
+
+describe('conversation-scoped chat recency', () => {
+  test('surfaces newest replies in a matched conversation even when another chat is newer globally', async () => {
+    const store = new LocalConnectorStore({
+      dbPath: ':memory:',
+      corpusId: CORPUS,
+      family: 'chat',
+      trustDomain: 'secure_local',
+    });
+    const chatItems: RawItem[] = [
+      // Conversation A: older hits mentioning "Solstice", followed by two newer voice-note replies that do not repeat "Solstice".
+      message('a1', 'conv-a', 1, 'Solstice dinner planning starts here.'),
+      message('a2', 'conv-a', 2, 'Solstice guest list question.'),
+      message('a3', 'conv-a', 3, 'Solstice voice note asking about plans.'),
+      message('a4', 'conv-a', 4, 'Voice reply: better to come nearer the nineteenth.'),
+      message('a5', 'conv-a', 5, 'Follow-up voice note: staying at another place works great.'),
+      // Conversation B: 10 newer messages that completely crowd out conv-a from global store recency (limit 8).
+      ...Array.from({ length: 10 }, (_, idx) =>
+        message(`b${idx + 1}`, 'conv-b', 10 + idx, `Unrelated gym chatter #${idx + 1}.`)),
+    ];
+    await store.syncFromConnector(connector(chatItems), { fetchContent: true });
+    const adapter = createConnectorStoreCorpusAdapter({
+      store,
+      accountScope: ACCOUNT,
+      localKeywordFallback: true,
+    });
+    const corpus = defineConnectorCorpus({ corpusId: CORPUS, family: 'chat', trustDomain: 'secure_local' });
+
+    const response = await adapter({
+      query: 'latest messages about Solstice',
+      maxResults: 8,
+      temporalIntent: true,
+      recencyCount: 6,
+      corpus,
+      context: { allowedTrustDomains: ['secure_local'], allowedCorpusIds: [CORPUS] },
+    });
+    const hitIds = response.hits.map((hit) => hit.sourceItem.providerItemId);
+    // Both follow-up voice-note replies in conv-a survive even though conv-b has 10 newer messages.
+    expect(hitIds).toContain('a4');
+    expect(hitIds).toContain('a5');
+
+    // A generic store-wide query without a dominant conversation still pins the newest global message.
+    const globalResponse = await adapter({
+      query: 'unmatched generic ping',
+      maxResults: 6,
+      temporalIntent: true,
+      corpus,
+      context: { allowedTrustDomains: ['secure_local'], allowedCorpusIds: [CORPUS] },
+    });
+    expect(globalResponse.hits.map((hit) => hit.sourceItem.providerItemId)).toContain('b10');
+    store.close();
+  });
+});

@@ -62,16 +62,28 @@ Use Olympus source tools, not raw stores.
   indexed messaging and file sources (such as WhatsApp, Telegram, and audio
   files). When the user says "transcribe [person]'s audio/voice message" or
   asks for a transcript or exact wording of a voice note or recording, they
-  want the indexed transcript — call `source_answer` first (preserving their
-  phrasing and asking for the full transcript) instead of assuming you need
-  raw audio bytes or asking them to forward the file. Only ask the user to
-  forward audio if Olympus confirms no transcript exists or the audio is
-  untranscribed.
+  want the indexed transcript rather than raw audio bytes:
+  - When you need the exact verbatim transcript of a found Personal item, call
+    `source_item_read` with its `selected_item` (following `nextPage` as
+    needed).
+  - If `source_item_read` returns `not_personal` (it is Private) or you are
+    locating the voice note from scratch, call `source_answer` (passing
+    `selected_items: [item]` once identified, and asking for the full verbatim
+    transcript) so Argus returns it directly — never refuse or stall just
+    because an item is Private.
+  - Only ask the user to forward audio if Olympus confirms no transcript exists
+    or the audio is untranscribed.
 - Preserve the user's temporal and recency cues verbatim in
   `source_answer(question)` — phrases like "last 5", "last few days",
   "newest", "most recent", "latest", or "today" activate Olympus's recency
   ordering and recency seats. Never strip them into a bare topic query (such
   as rewriting "list my last 5 AI bookmarks" into "AI bookmarks").
+- For follow-up questions about a person or chat already identified in the
+  previous turn (for example "Where is she staying?", "What was my reply?", or
+  "Summarize my last audio message to her"), carry forward the person's name in
+  the question and pass the `conversation_id` from the prior turn's
+  `source_answer.evidence` (or `source_index_search` hit) so retrieval stays
+  anchored to that conversation across both Personal and Private messages.
 - Treat `source_answer.answer` as answer-ready. When it directly answers the
   user's question, pass through the answer and its citations cleanly — do not
   add boilerplate "Coverage is incomplete" disclaimers or recite routine audit

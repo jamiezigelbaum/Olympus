@@ -753,10 +753,19 @@ export function createAnalystSourceIndexAnswerHandler(
         // Await live authorization and pooled release/tier reads before dispatch.
         // Repeat at every route leg too: an unqueued fallback may start after
         // a model failure, by which time the earlier pack can be disallowed.
-        const live = (analyst: Analyst): Analyst => options.inferenceGuard ? {
+        // A single-item selected_items ask (for example a Private voice-note
+        // transcript requested via Argus) needs headroom beyond the default
+        // 880-char schema cap so the full item is not compressed into a summary.
+        const selectedItemAnswerChars = request.selected_items?.length === 1 ? 6_000 : undefined;
+        const live = (analyst: Analyst): Analyst => (options.inferenceGuard || selectedItemAnswerChars !== undefined) ? {
           async analyze(legPack, legOptions) {
-            await guard();
-            return analyst.analyze(legPack, legOptions);
+            if (options.inferenceGuard) await guard();
+            return analyst.analyze(
+              legPack,
+              selectedItemAnswerChars !== undefined && legOptions.maxAnswerChars === undefined
+                ? { ...legOptions, maxAnswerChars: selectedItemAnswerChars }
+                : legOptions,
+            );
           },
         } : analyst;
         const dispatch = () => routeAnalysis({

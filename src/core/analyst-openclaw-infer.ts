@@ -17,7 +17,7 @@
 // { ok: false, error } on failure.
 
 import { accessSync, constants } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { delimiter, dirname, isAbsolute } from 'node:path';
 import { OperationError } from './operation-error.ts';
 import { resolveOpenClawExecutable } from './openclaw-executable.ts';
 import {
@@ -67,6 +67,26 @@ function resolveOpenClawCommand(): string {
   return resolveOpenClawExecutable() ?? DEFAULT_COMMAND;
 }
 
+/**
+ * Prepend the directory of an absolute `openclaw` executable to `PATH` so its
+ * `#!/usr/bin/env node` shebang resolves OpenClaw's own sibling Node binary
+ * ahead of an older system `node` on minimal service PATHs (which otherwise
+ * fails OpenClaw's managed-Gateway runtime admission check).
+ */
+export function openClawSpawnEnv(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv | undefined {
+  if (!isAbsolute(command)) return undefined;
+  const binDir = dirname(command);
+  if (!binDir) return undefined;
+  const existingPath = env.PATH ?? '';
+  const entries = existingPath ? existingPath.split(delimiter) : [];
+  if (entries[0] === binDir) return undefined;
+  const nextPath = [binDir, ...entries.filter((entry) => entry && entry !== binDir)].join(delimiter);
+  return { ...env, PATH: nextPath };
+}
+
 class SpawnOpenClawRunner implements OpenClawCommandRunner {
   async run(
     command: string,
@@ -76,7 +96,13 @@ class SpawnOpenClawRunner implements OpenClawCommandRunner {
     // On Linux under emulation Bun can report a missing absolute executable as
     // exit 127 rather than a spawn ENOENT. Preserve the same categorical error.
     if (isAbsolute(command)) accessSync(command, constants.X_OK);
-    const child = Bun.spawn([command, ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    const spawnEnv = openClawSpawnEnv(command);
+    const child = Bun.spawn([command, ...args], {
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      ...(spawnEnv ? { env: spawnEnv } : {}),
+    });
     const timeout = options.timeoutMs
       ? setTimeout(() => child.kill(), options.timeoutMs)
       : undefined;

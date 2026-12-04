@@ -122,7 +122,7 @@ import {
   type TierLedgerIdentity,
   type TierSearchLayer,
 } from '../classification/tier-ledger.ts';
-import { arrivalOrderedSniffer, conversationOrderedSniffer, itemHasNonTextContent, classifyContentTier, heldUntilJudged, isImageMediaType, namesDecidedByOwner, ownerRuleMatches, type OwnerTierRule } from '../classification/tier-classifier.ts';
+import { arrivalOrderedSniffer, conversationOrderedSniffer, itemHasNonTextContent, classifyContentTier, contentHeldForJudgment, heldUntilJudged, isImageMediaType, namesDecidedByOwner, ownerRuleMatches, type OwnerTierRule } from '../classification/tier-classifier.ts';
 import type { SourceItemReadResult, SourceItemReadRefusal } from '../../core/source-item-read.ts';
 import { checkReleaseChunks, chunkCoverageNote, RELEASE_CHUNK_JUDGE_BUDGET_MS, type ReleaseCheck, type ReleaseInput, type ReleaseInputVerdict } from '../../core/release-manifest.ts';
 import { currentRemoteReadAccess } from '../remote-access-recheck.ts';
@@ -17812,8 +17812,11 @@ export class LocalConnectorStore {
       if (row.metadataTier === 'secure' || row.metadataTier === 'secrets'
         || row.contentTier !== 'private'
         || (override?.kind === 'tier' && override.tier !== 'private')) return 'not_personal';
+      // `content:held_until_judged` is the lane's standing rule (kept on judged
+      // rows so future edits also hold), not the item's current pending state;
+      // contentHeldForJudgment checks active holds (pending or secret review).
       if (row.state !== 'current' || row.metadataPending || row.contentPending
-        || ledger!.rejudgeQuestion(identity) || heldUntilJudged(row.reasons)) return 'held_until_judged';
+        || ledger!.rejudgeQuestion(identity) || contentHeldForJudgment(row)) return 'held_until_judged';
       if (generation !== undefined && (row.generation !== generation || JSON.stringify(override) !== initialOverride)) return 'held_until_judged';
       if (this.contentHeldPrivate(localItemId)) return 'content_private';
       // A version-bound on-demand grant lifts the names-only layer only; the
@@ -19386,7 +19389,11 @@ export function createConnectorStoreCorpusAdapter(
       const recencyOrder = request.context.requireRelevanceForRecency && keywordLane.rows.length === 0
         ? undefined
         : resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
-      const recencyRows = await chatRecencyLaneRows(store, recencyOrder, options.accountScope, filters, request.deadlineAtMs, () => { recencyCut = true; }, searchEligibility);
+      const recency = await chatRecencyLaneRows(store, recencyOrder, options.accountScope, filters, request.deadlineAtMs, () => { recencyCut = true; }, searchEligibility, {
+        keywordRows: keywordLane.rows,
+        temporalIntent: request.temporalIntent,
+      });
+      const recencyRows = recency.rows;
       markStage?.('recency_read_ms');
       keywordLane = (await refreshSearchTierVisibility(store, keywordLane, [], searchEligibility)).keyword;
       markStage?.('keyword_revalidation_ms');
@@ -19443,6 +19450,7 @@ export function createConnectorStoreCorpusAdapter(
         )),
         limit: request.maxResults,
         ...(request.recencyCount !== undefined ? { recencyCount: request.recencyCount } : {}),
+        ...(recency.pinFloor > CHAT_RECENCY_PIN_COUNT ? { pinFloor: recency.pinFloor } : {}),
         ...(options.resultProjector ? { resultProjector: options.resultProjector } : {}),
         ...(filters?.locatorPathScope ? { locatorPathScope: filters.locatorPathScope } : {}),
       }), keywordLane);
@@ -19657,6 +19665,8 @@ export function createConnectorStoreCorpusAdapter(
 // (capability-not-source): any chat connector store gets it, none of the
 // document/note families pay for it.
 const CHAT_RECENCY_LANE_LIMIT = 8;
+const CHAT_CONVERSATION_RECENCY_LIMIT = 6;
+const CHAT_CONVERSATION_RECENCY_MIN_PINS = 4;
 const CHAT_RECENCY_WEIGHT = 0.25;
 // RRF alone cannot guarantee the newest message survives the final cut: when
 // the query matches many items, older recent+matching candidates are
@@ -19674,6 +19684,56 @@ function resolveConnectorStoreRecencyOrder(
   return temporalIntent ? 'updated' : undefined;
 }
 
+/**
+ * When a chat query clearly targets one conversation (dominant conversation id
+ * among the leading keyword or semantic hits), surface that conversation's own
+ * newest messages alongside store-global recency so activity in unrelated chats
+ * cannot crowd out recent replies in the asked-about conversation.
+ */
+function dominantMatchedConversationId(
+  keywordRows: readonly ConnectorStoreSearchRow[],
+  vectorRows: readonly ConnectorStoreSearchRow[],
+  temporalIntent?: boolean,
+): string | undefined {
+  const topKeyword = keywordRows
+    .slice(0, 8)
+    .map((row) => row.sourceItem.providerConversationId?.trim())
+    .filter((id): id is string => Boolean(id));
+  if (topKeyword.length > 0) {
+    const counts = new Map<string, { count: number; firstIndex: number }>();
+    topKeyword.forEach((id, index) => {
+      const entry = counts.get(id);
+      if (entry) entry.count += 1;
+      else counts.set(id, { count: 1, firstIndex: index });
+    });
+    const ranked = [...counts.entries()].sort((left, right) =>
+      right[1].count - left[1].count || left[1].firstIndex - right[1].firstIndex);
+    const top = ranked[0];
+    const second = ranked[1];
+    if (!top) return undefined;
+    if (top[1].count >= 2 && top[1].count * 2 >= topKeyword.length) return top[0];
+    if (topKeyword.length <= 2 && top[1].count === topKeyword.length) return top[0];
+    if (temporalIntent && top[1].count >= 2 && (!second || top[1].count > second[1].count) && top[1].firstIndex <= 1) {
+      return top[0];
+    }
+    return undefined;
+  }
+  const topVector = vectorRows
+    .slice(0, 4)
+    .map((row) => row.sourceItem.providerConversationId?.trim())
+    .filter((id): id is string => Boolean(id));
+  if (topVector.length < 2) return undefined;
+  const counts = new Map<string, { count: number; firstIndex: number }>();
+  topVector.forEach((id, index) => {
+    const entry = counts.get(id);
+    if (entry) entry.count += 1;
+    else counts.set(id, { count: 1, firstIndex: index });
+  });
+  const top = [...counts.entries()].sort((left, right) =>
+    right[1].count - left[1].count || left[1].firstIndex - right[1].firstIndex)[0];
+  return top && top[1].count >= 2 && top[1].count * 2 >= topVector.length ? top[0] : undefined;
+}
+
 async function chatRecencyLaneRows(
   store: LocalConnectorStore,
   recencyOrder: 'authored' | 'updated' | undefined,
@@ -19682,8 +19742,20 @@ async function chatRecencyLaneRows(
   deadlineAtMs?: number,
   onCutShort?: () => void,
   searchEligibility?: ConnectorStoreSearchEligibility,
-): Promise<ConnectorStoreSearchRow[]> {
-  if (!recencyOrder) return [];
+  matched?: {
+    keywordRows?: readonly ConnectorStoreSearchRow[];
+    vectorRows?: readonly ConnectorStoreSearchRow[];
+    temporalIntent?: boolean | undefined;
+  },
+): Promise<{ rows: ConnectorStoreSearchRow[]; pinFloor: number }> {
+  if (!recencyOrder) return { rows: [], pinFloor: CHAT_RECENCY_PIN_COUNT };
+  const filterEligible = (raw: ConnectorStoreSearchRow[]): ConnectorStoreSearchRow[] => {
+    const eligible = searchEligibility?.(raw);
+    return (eligible ? raw.filter((_, index) => eligible[index]) : raw).map(row => ({ ...row, contentMatched: true }));
+  };
+  const dominantConversationId = recencyOrder === 'authored' && !filters?.conversationId && matched
+    ? dominantMatchedConversationId(matched.keywordRows ?? [], matched.vectorRows ?? [], matched.temporalIntent)
+    : undefined;
   // Full lane depth regardless of maxResults: the lane feeds FUSION, not the
   // final cut. Capping it at maxResults=3 dropped a message that was only 4
   // items deep minutes after it arrived (2026-07-05 probe). It reads last, so
@@ -19691,9 +19763,31 @@ async function chatRecencyLaneRows(
   // without one, it held the whole lane past the router's cut and the keyword
   // rows already read were dropped with it (#1305). Busy, it is left out and
   // its audit says so, so the answer names the source (#1460).
-  const rows = await store.recentItemsOffThread(CHAT_RECENCY_LANE_LIMIT, accountScope, filters, deadlineAtMs, onCutShort, recencyOrder);
-  const eligible = searchEligibility?.(rows);
-  return (eligible ? rows.filter((_, index) => eligible[index]) : rows).map(row => ({ ...row, contentMatched: true }));
+  const globalRows = filterEligible(
+    await store.recentItemsOffThread(CHAT_RECENCY_LANE_LIMIT, accountScope, filters, deadlineAtMs, onCutShort, recencyOrder),
+  );
+  if (!dominantConversationId) return { rows: globalRows, pinFloor: CHAT_RECENCY_PIN_COUNT };
+  const conversationRows = filterEligible(
+    await store.recentItemsOffThread(
+      CHAT_CONVERSATION_RECENCY_LIMIT,
+      accountScope,
+      { ...filters, conversationId: dominantConversationId },
+      deadlineAtMs,
+      onCutShort,
+      recencyOrder,
+    ),
+  );
+  if (conversationRows.length === 0) return { rows: globalRows, pinFloor: CHAT_RECENCY_PIN_COUNT };
+  const seen = new Set(conversationRows.map((row) => row.sourceItem.localItemId));
+  const merged = [
+    ...conversationRows,
+    ...globalRows.filter((row) => !seen.has(row.sourceItem.localItemId)),
+  ].slice(0, CHAT_RECENCY_LANE_LIMIT);
+  const pinFloor = Math.min(
+    CHAT_RECENCY_LANE_LIMIT,
+    Math.min(conversationRows.length, CHAT_CONVERSATION_RECENCY_MIN_PINS) + CHAT_RECENCY_PIN_COUNT,
+  );
+  return { rows: merged, pinFloor };
 }
 
 function connectorStoreHitFromRow(
@@ -19737,13 +19831,17 @@ function withPinnedNewestChatHits(input: {
   hits: SourceIndexSearchHit[];
   limit: number;
   recencyCount?: number;
+  pinFloor?: number;
   resultProjector?: ConnectorStoreResultProjector;
   locatorPathScope?: string;
 }): SourceIndexSearchHit[] {
   const limit = Math.max(1, Math.min(Math.floor(input.limit), MAX_SEARCH_RESULTS));
-  const requestedPins = input.recencyCount !== undefined
-    ? Math.max(CHAT_RECENCY_PIN_COUNT, Math.min(CHAT_RECENCY_LANE_LIMIT, Math.floor(input.recencyCount)))
+  const basePins = input.pinFloor !== undefined
+    ? Math.max(CHAT_RECENCY_PIN_COUNT, Math.min(CHAT_RECENCY_LANE_LIMIT, Math.floor(input.pinFloor)))
     : CHAT_RECENCY_PIN_COUNT;
+  const requestedPins = input.recencyCount !== undefined
+    ? Math.max(basePins, Math.min(CHAT_RECENCY_LANE_LIMIT, Math.floor(input.recencyCount)))
+    : basePins;
   const pinCount = Math.min(requestedPins, input.hits.length ? limit - 1 : limit, input.recencyRows.length);
   if (pinCount === 0) return input.hits;
   const result = [...input.hits];
@@ -19926,7 +20024,12 @@ async function hybridConnectorStoreSearch(
   const recencyOrder = request.context.requireRelevanceForRecency && keywordLane.rows.length === 0 && vectorRows.length === 0
     ? undefined
     : resolveConnectorStoreRecencyOrder(request.corpus.recencyLane, request.temporalIntent);
-  const recencyRows = await chatRecencyLaneRows(store, recencyOrder, accountScope, filters, request.deadlineAtMs, () => { recencyCut = true; }, searchEligibility);
+  const recency = await chatRecencyLaneRows(store, recencyOrder, accountScope, filters, request.deadlineAtMs, () => { recencyCut = true; }, searchEligibility, {
+    keywordRows: keywordLane.rows,
+    vectorRows,
+    temporalIntent: request.temporalIntent,
+  });
+  const recencyRows = recency.rows;
   markStage?.('recency_read_ms');
   const suppressedBelowBar = scoredVectorRows.length - vectorRows.length;
   const bestCosine = scoredVectorRows.length > 0
@@ -19979,6 +20082,7 @@ async function hybridConnectorStoreSearch(
     )),
     limit: maxResults,
     ...(request.recencyCount !== undefined ? { recencyCount: request.recencyCount } : {}),
+    ...(recency.pinFloor > CHAT_RECENCY_PIN_COUNT ? { pinFloor: recency.pinFloor } : {}),
     ...(resultProjector ? { resultProjector } : {}),
     ...(filters?.locatorPathScope ? { locatorPathScope: filters.locatorPathScope } : {}),
   }), keywordLane);

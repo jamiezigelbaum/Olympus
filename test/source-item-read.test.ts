@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { LocalConnectorStore } from '../src/workers/connector-store/local-index.ts';
 import { TierLedger } from '../src/workers/classification/tier-ledger.ts';
 import type { OwnerTierRule } from '../src/workers/classification/tier-classifier.ts';
-import type { ReleaseCheck, ReleaseInput } from '../src/core/release-manifest.ts';
+import { RELEASE_CHUNK_JUDGE_BUDGET_MS, type ReleaseCheck, type ReleaseInput } from '../src/core/release-manifest.ts';
 import { registerInstalledTierClassification } from '../src/workers/classification/installed-tier-classification-registry.ts';
 import { fixtureConnector, fixtureItem, tempDir } from './helpers/tier-fixtures.ts';
 import { defaultConfig } from '../src/core/config.ts';
@@ -80,7 +80,7 @@ test('allowed pages contain whole stored chunks in order, with bounded pages and
     expect(page.text).toBe(text);
   }
   expect(f.calls.flatMap(c => c.inputs.flatMap(i => i.chunkHashes ?? []))).toEqual(chunks.map(c => c.content_hash));
-  expect(f.calls.every(c => c.budgetMs === 8000)).toBe(true);
+  expect(f.calls.every(c => c.budgetMs === RELEASE_CHUNK_JUDGE_BUDGET_MS)).toBe(true);
 });
 
 for (const verdict of ['unread', 'Private'] as const) {
@@ -213,13 +213,18 @@ test('search skill directs long-hit reads and Private selected-item answers', ()
 });
 
 
-test('stored hold reason and live account/filter boundaries refuse without text', async () => {
+test('stored lane-hold marker allows settled Personal reads while active holds and scope boundaries refuse without text', async () => {
   const f = await fixture();
   refused(await f.read(f.item.identity.localItemId, { scope: () => ({ allowed: true, accountScope: 'other' }) }), 'not_in_scope');
   refused(await f.read(f.item.identity.localItemId, { scope: () => ({ allowed: true, filters: { provider: 'other' } }) }), 'not_in_scope');
   refused(await f.read(f.item.identity.localItemId, { scope: () => ({ allowed: true, contentFilters: { provider: 'other' } }) }), 'names_only');
   const row = f.ledger.getCurrent(f.item.identity)!;
+  // `content:held_until_judged` is the lane's standing rule (kept on settled
+  // rows so future edits also hold), so a settled Personal row stays readable.
   f.ledgerDb.query('UPDATE tier_items SET reasons_json = ?').run(JSON.stringify([...row.reasons, 'content:held_until_judged']));
+  expect((await f.read(f.item.identity.localItemId)).pages).toHaveLength(1);
+  // Active holds (secret review or contentPending) still refuse without text.
+  f.ledgerDb.query('UPDATE tier_items SET reasons_json = ?').run(JSON.stringify([...row.reasons, 'content:owner_override_secret_review']));
   refused(await f.read(f.item.identity.localItemId), 'held_until_judged');
 });
 
