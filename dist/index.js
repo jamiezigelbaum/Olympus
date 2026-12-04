@@ -9199,6 +9199,7 @@ function resolveOpenClawExecutable(options = {}) {
 }
 function openClawWellKnownPaths(home) {
   return [
+    join27(home, ".openclaw", "tools", "node", "bin", "openclaw"),
     "/opt/homebrew/bin/openclaw",
     "/usr/local/bin/openclaw",
     join27(home, ".local", "bin", "openclaw"),

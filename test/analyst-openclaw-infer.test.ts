@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   createOpenClawInferAnalystModel,
   OPENCLAW_DEFAULT_MODEL_LABEL,
@@ -238,6 +241,33 @@ describe('openclaw infer analyst model', () => {
     });
     expect(env?.PATH).toBe('/home/zig/.openclaw/tools/node/bin:/usr/bin:/bin');
     expect(env?.HOME).toBe('/home/zig');
+  });
+
+  test('openClawSpawnEnv follows a symlinked openclaw wrapper and puts its sibling managed node dir first on PATH', () => {
+    const root = mkdtempSync(join(tmpdir(), 'olympus-openclaw-env-'));
+    try {
+      const wrapperDir = join(root, 'usr-local-bin');
+      const managedDir = join(root, 'managed-node', 'bin');
+      const pkgDir = join(root, 'managed-node', 'lib', 'node_modules', 'openclaw');
+      mkdirSync(wrapperDir, { recursive: true });
+      mkdirSync(managedDir, { recursive: true });
+      mkdirSync(pkgDir, { recursive: true });
+      const nodeBin = join(managedDir, 'node');
+      const entryScript = join(pkgDir, 'openclaw.mjs');
+      writeFileSync(nodeBin, '#!/bin/sh\nexit 0\n');
+      chmodSync(nodeBin, 0o755);
+      writeFileSync(entryScript, '#!/usr/bin/env node\n');
+      chmodSync(entryScript, 0o755);
+      const managedLink = join(managedDir, 'openclaw');
+      symlinkSync('../lib/node_modules/openclaw/openclaw.mjs', managedLink);
+      const wrapperLink = join(wrapperDir, 'openclaw');
+      symlinkSync(managedLink, wrapperLink);
+
+      const env = openClawSpawnEnv(wrapperLink, { PATH: '/usr/bin:/bin' });
+      expect(env?.PATH?.split(':')[0]).toBe(managedDir);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test('throws on ok=false', () => {

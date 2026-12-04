@@ -16,8 +16,8 @@
 // stdout is a JSON object: { ok, provider, model, outputs: [{ text }] }, or
 // { ok: false, error } on failure.
 
-import { accessSync, constants } from 'node:fs';
-import { delimiter, dirname, isAbsolute } from 'node:path';
+import { accessSync, constants, existsSync, lstatSync, readlinkSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { OperationError } from './operation-error.ts';
 import { resolveOpenClawExecutable } from './openclaw-executable.ts';
 import {
@@ -67,9 +67,40 @@ function resolveOpenClawCommand(): string {
   return resolveOpenClawExecutable() ?? DEFAULT_COMMAND;
 }
 
+function hasSiblingNode(dir: string): boolean {
+  const candidate = join(dir, 'node');
+  return existsSync(candidate) && (lstatSync(candidate).isFile() || lstatSync(candidate).isSymbolicLink());
+}
+
 /**
- * Prepend the directory of an absolute `openclaw` executable to `PATH` so its
- * `#!/usr/bin/env node` shebang resolves OpenClaw's own sibling Node binary
+ * Collect candidate bin directories along an absolute `openclaw` command's
+ * symlink chain (e.g. `/usr/local/bin/openclaw` ->
+ * `~/.openclaw/tools/node/bin/openclaw` -> `.../openclaw.mjs`), preferring any
+ * directory that holds a sibling `node` binary ahead of plain symlink dirs.
+ */
+function openClawBinDirs(command: string): string[] {
+  const seen = new Set<string>();
+  const withNode: string[] = [];
+  const other: string[] = [];
+  let current = command;
+  for (let hop = 0; hop < 8; hop += 1) {
+    const dir = dirname(current);
+    if (dir && !seen.has(dir)) {
+      seen.add(dir);
+      if (hasSiblingNode(dir)) withNode.push(dir);
+      else other.push(dir);
+    }
+    if (!existsSync(current) || !lstatSync(current).isSymbolicLink()) break;
+    const linkTarget = readlinkSync(current);
+    current = isAbsolute(linkTarget) ? linkTarget : resolve(dir, linkTarget);
+  }
+  return [...withNode, ...other];
+}
+
+/**
+ * Prepend the directory of an absolute `openclaw` executable (and its symlink
+ * target's bin directory when it ships a sibling `node`) to `PATH` so its
+ * `#!/usr/bin/env node` shebang resolves OpenClaw's own managed Node binary
  * ahead of an older system `node` on minimal service PATHs (which otherwise
  * fails OpenClaw's managed-Gateway runtime admission check).
  */
@@ -78,12 +109,14 @@ export function openClawSpawnEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv | undefined {
   if (!isAbsolute(command)) return undefined;
-  const binDir = dirname(command);
-  if (!binDir) return undefined;
+  const binDirs = openClawBinDirs(command);
+  if (binDirs.length === 0) return undefined;
   const existingPath = env.PATH ?? '';
-  const entries = existingPath ? existingPath.split(delimiter) : [];
-  if (entries[0] === binDir) return undefined;
-  const nextPath = [binDir, ...entries.filter((entry) => entry && entry !== binDir)].join(delimiter);
+  const entries = existingPath ? existingPath.split(delimiter).filter(Boolean) : [];
+  const alreadyFirst = binDirs.every((dir, index) => entries[index] === dir);
+  if (alreadyFirst) return undefined;
+  const binDirSet = new Set(binDirs);
+  const nextPath = [...binDirs, ...entries.filter((entry) => !binDirSet.has(entry))].join(delimiter);
   return { ...env, PATH: nextPath };
 }
 

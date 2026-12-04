@@ -49,6 +49,7 @@ export function resolveOpenClawExecutable(options: ResolveOpenClawExecutableOpti
 
 export function openClawWellKnownPaths(home: string): string[] {
   return [
+    join(home, '.openclaw', 'tools', 'node', 'bin', 'openclaw'),
     '/opt/homebrew/bin/openclaw',
     '/usr/local/bin/openclaw',
     join(home, '.local', 'bin', 'openclaw'),
