@@ -1,0 +1,412 @@
+// Store contract (Plan 3.1, 3.2, R8, R9, R10, R15, P10, P17, P21).
+// Interfaces only. Implemented by lane L1 (`memory-core/src/store/`).
+
+import type {
+  Account,
+  AccountStatus,
+  Change,
+  ChangeActor,
+  Chunk,
+  Conversation,
+  ConversationCard,
+  ConversationKind,
+  CountBucket,
+  DisambiguationCandidate,
+  ExtractStatus,
+  Folder,
+  FolderCard,
+  GroupingKind,
+  Identity,
+  IdentityKind,
+  IdentityNameSource,
+  Item,
+  ItemFilter,
+  ItemPersonRole,
+  ItemStatus,
+  Level,
+  ListGroupBy,
+  ListSort,
+  MediaKind,
+  MessageKind,
+  OwnerRule,
+  OwnerRuleKind,
+  OwnerRuleOrigin,
+  OwnerRuleTargetKind,
+  PeopleExclusion,
+  Person,
+  ReadScope,
+  Spending,
+  SpendingJob,
+  StaleAccountRef,
+  SyncMode,
+  TierSource,
+  TotalMatching,
+  WorkFailure,
+  WorkStage,
+} from '../types.ts';
+
+export interface UpsertChunkInput {
+  readonly id?: string;
+  readonly last_item_id?: string | null;
+  readonly chunk_index: number;
+  readonly start_char: number;
+  readonly end_char: number;
+  readonly heading?: string | null;
+  readonly text: string;
+  readonly text_hash: string;
+  readonly media_path?: string | null;
+  readonly media_sha256?: string | null;
+  readonly embedding?: Uint8Array | null;
+  readonly embedding_model?: string | null;
+  readonly embedding_dim?: number | null;
+  readonly index_version: string;
+}
+
+export interface UpsertItemInput {
+  readonly account_id: string;
+  readonly source: string;
+  readonly part?: string;
+  readonly external_id: string;
+  readonly parent_item_id?: string | null;
+  readonly conversation_id?: string | null;
+  readonly media_kind: MediaKind;
+  readonly message_kind?: MessageKind;
+  readonly title?: string | null;
+  readonly sender_identity_id?: string | null;
+  readonly is_from_me?: boolean;
+  readonly forwarded_from?: string | null;
+  readonly quoted_author?: string | null;
+  readonly canonical_url?: string | null;
+  readonly body_text?: string | null;
+  readonly body_hash?: string | null;
+  readonly authored_at?: number | null;
+  readonly saved_at?: number;
+  readonly saved_at_estimated?: boolean;
+  readonly status?: ItemStatus;
+  readonly superseded_by?: string | null;
+  readonly deleted_at?: number | null;
+  readonly tier?: Level;
+  readonly tier_source?: TierSource;
+  readonly tier_model?: string | null;
+  readonly judge_version?: string | null;
+  readonly judged_hash?: string | null;
+  readonly judged_at?: number | null;
+  readonly screened_hash?: string | null;
+  readonly secret_detected?: boolean;
+  readonly extract_status?: ExtractStatus;
+  readonly extract_partial?: boolean;
+  readonly extract_model?: string | null;
+  readonly extract_error?: string | null;
+  readonly metadata_json?: string;
+  readonly folder_ids?: readonly string[];
+  readonly people?: readonly { readonly person_id: string; readonly role: ItemPersonRole }[];
+  readonly reply_to_external_ids?: readonly string[];
+  readonly chunks?: readonly UpsertChunkInput[];
+}
+
+export interface UpsertItemResult {
+  readonly item: Item;
+  readonly created: boolean;
+  readonly body_changed: boolean;
+  readonly chunks_replaced: boolean;
+  readonly purged_derived: boolean;
+  readonly released_media_sha256s: readonly string[];
+}
+
+export interface ScopedItem extends Item {
+  /** True when the item's tier exceeds the caller's ReadScope and content fields were withheld. */
+  readonly content_withheld: boolean;
+}
+
+export interface StoreListItemsQuery {
+  readonly filter?: ItemFilter;
+  readonly sort?: ListSort;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+
+export interface StoreListItemsResult {
+  readonly items: readonly ScopedItem[];
+  readonly total_matching: TotalMatching;
+  readonly next_cursor: string | null;
+  readonly omitted_secure_count: number;
+}
+
+export interface StoreListConversationsQuery {
+  readonly filter?: ItemFilter;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+
+export interface StoreListFoldersQuery {
+  readonly filter?: ItemFilter;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+
+export interface StoreFtsQuery {
+  readonly query: string;
+  readonly filter?: ItemFilter;
+  readonly limit: number;
+}
+
+export interface StoreFtsHit {
+  readonly item_id: string;
+  readonly chunk_id: string;
+  readonly rank: number;
+  readonly start_char: number;
+  readonly end_char: number;
+  readonly heading: string | null;
+  readonly tier: Level;
+  /** Null whenever item tier exceeds the caller's ReadScope. */
+  readonly snippet: string | null;
+}
+
+export interface ScopedEdge {
+  readonly src_id: string;
+  readonly dst_id: string;
+  readonly kind: 'replies_to';
+  /** Computed at read time as max(src.tier, dst.tier); never stored on edges (R10). */
+  readonly effective_tier: Level;
+  readonly content_withheld: boolean;
+}
+
+export interface StoreCoverageStats {
+  readonly searched_sources: readonly string[];
+  readonly pending_extract_count: number;
+  readonly pending_judge_count: number;
+  readonly parked_failure_count: number;
+  readonly unreadable_count: number;
+  readonly partial_extract_count: number;
+  readonly stale_accounts: readonly StaleAccountRef[];
+}
+
+export interface UpsertAccountInput {
+  readonly id?: string;
+  readonly source: string;
+  readonly part?: string;
+  readonly external_account_id: string;
+  readonly display_name: string;
+  readonly status?: AccountStatus;
+  readonly cursor_json?: string;
+  readonly config_json?: string;
+}
+
+export interface AccountHealthPatch {
+  readonly status?: AccountStatus;
+  readonly cursor_json?: string;
+  readonly config_json?: string;
+  readonly last_success_at?: number | null;
+  readonly last_attempt_at?: number | null;
+  readonly next_attempt_at?: number | null;
+  readonly consecutive_failures?: number;
+  readonly last_error?: string | null;
+}
+
+export interface UpsertConversationInput {
+  readonly id?: string;
+  readonly account_id: string;
+  readonly external_id: string;
+  readonly parent_conversation_id?: string | null;
+  readonly kind: ConversationKind;
+  readonly title: string;
+  readonly last_item_at?: number | null;
+  readonly metadata_json?: string;
+}
+
+export interface UpsertFolderInput {
+  readonly id?: string;
+  readonly account_id: string;
+  readonly external_id: string;
+  readonly grouping_kind?: GroupingKind;
+  readonly name: string;
+  readonly parent_folder_id?: string | null;
+  readonly path?: string | null;
+  readonly sync_mode?: SyncMode | null;
+  readonly metadata_json?: string;
+}
+
+export interface UpsertPersonInput {
+  readonly id?: string;
+  readonly display_name: string;
+  readonly is_owner?: boolean;
+  readonly is_exchanged?: boolean;
+}
+
+export interface UpsertIdentityInput {
+  readonly id?: string;
+  readonly person_id: string;
+  readonly kind: IdentityKind;
+  readonly value_norm: string;
+  readonly display_name?: string | null;
+  readonly name_source?: IdentityNameSource;
+  readonly is_shared?: boolean;
+  readonly link_reason: string;
+  readonly source: string;
+}
+
+export interface UpsertOwnerRuleInput {
+  readonly id?: string;
+  readonly target_kind: OwnerRuleTargetKind;
+  readonly target_id: string;
+  readonly rule_kind: OwnerRuleKind;
+  readonly tier?: Level | null;
+  readonly value_json?: string;
+  readonly source_origin: OwnerRuleOrigin;
+}
+
+export interface NextPendingWorkOptions {
+  readonly limit: number;
+  readonly now_ms: number;
+  readonly active_index_version?: string;
+  readonly priority_item_ids?: readonly string[];
+}
+
+export interface PendingWorkItem {
+  readonly item_id: string;
+  readonly account_id: string;
+  readonly source: string;
+  readonly media_kind: MediaKind;
+  readonly body_hash: string | null;
+  readonly authored_at: number | null;
+  readonly saved_at: number;
+  readonly priority: boolean;
+}
+
+export interface RecordWorkFailureInput {
+  readonly item_id: string;
+  readonly stage: WorkStage;
+  readonly error: string;
+  readonly now_ms: number;
+}
+
+export interface RecordChangeInput {
+  readonly id?: string;
+  readonly actor: ChangeActor;
+  readonly op: string;
+  readonly target_kind: string;
+  readonly target_id: string;
+  readonly before_json: string;
+  readonly after_json: string;
+}
+
+export interface RecordSpendingInput {
+  readonly id?: string;
+  readonly bucket: string;
+  readonly job?: SpendingJob | null;
+  readonly model_short_name?: string | null;
+  readonly day_utc: string;
+  readonly cost_microusd: number;
+  readonly units?: number;
+}
+
+export interface Store {
+  // Lifecycle
+  close(): Promise<void>;
+
+  // Single authoritative write path (R8)
+  upsertItem(input: UpsertItemInput): Promise<UpsertItemResult>;
+  replaceChunks(
+    itemId: string,
+    chunks: readonly UpsertChunkInput[],
+  ): Promise<{ readonly released_media_sha256s: readonly string[] }>;
+
+  // Scoped reads: every item/chunk/search/edge read requires a ReadScope (R15)
+  getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
+  getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]>;
+  listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult>;
+  listConversations(
+    scope: ReadScope,
+    query: StoreListConversationsQuery,
+  ): Promise<readonly ConversationCard[]>;
+  listFolders(scope: ReadScope, query: StoreListFoldersQuery): Promise<readonly FolderCard[]>;
+  countItems(
+    scope: ReadScope,
+    filter: ItemFilter,
+    groupBy?: ListGroupBy,
+  ): Promise<{ readonly exact_count: number; readonly buckets: readonly CountBucket[] }>;
+  getConversationWindow(
+    scope: ReadScope,
+    conversationId: string,
+    limit: number,
+    beforeTimestampMs?: number,
+  ): Promise<readonly ScopedItem[]>;
+  getChunksForItem(scope: ReadScope, itemId: string): Promise<readonly Chunk[]>;
+  searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<readonly StoreFtsHit[]>;
+  searchNames(
+    scope: ReadScope,
+    query: string,
+    limit?: number,
+  ): Promise<readonly DisambiguationCandidate[]>;
+  getReplyEdges(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedEdge[]>;
+  getCoverageStats(scope: ReadScope, filter?: ItemFilter): Promise<StoreCoverageStats>;
+
+  // Accounts, conversations, folders, people
+  upsertAccount(input: UpsertAccountInput): Promise<Account>;
+  getAccount(accountId: string): Promise<Account | null>;
+  listAccounts(filter?: {
+    readonly source?: string;
+    readonly status?: AccountStatus;
+  }): Promise<readonly Account[]>;
+  updateAccountHealth(accountId: string, patch: AccountHealthPatch): Promise<Account>;
+  upsertConversation(input: UpsertConversationInput): Promise<Conversation>;
+  upsertFolder(input: UpsertFolderInput): Promise<Folder>;
+  upsertPerson(input: UpsertPersonInput): Promise<Person>;
+  upsertIdentity(input: UpsertIdentityInput): Promise<Identity>;
+  getPersonWithIdentities(
+    personId: string,
+  ): Promise<{ readonly person: Person; readonly identities: readonly Identity[] } | null>;
+  findPeopleByQuery(query: string): Promise<readonly Person[]>;
+  addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
+  listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
+
+  // Owner rules (raising rules update matching items in the same transaction, R40)
+  upsertOwnerRule(
+    input: UpsertOwnerRuleInput,
+  ): Promise<{ readonly rule: OwnerRule; readonly affected_item_count: number }>;
+  deleteOwnerRule(
+    ruleId: string,
+  ): Promise<{ readonly deleted: boolean; readonly affected_item_count: number }>;
+  listOwnerRules(filter?: {
+    readonly target_kind?: OwnerRuleTargetKind;
+    readonly target_id?: string;
+    readonly rule_kind?: OwnerRuleKind;
+  }): Promise<readonly OwnerRule[]>;
+
+  // Derived queue "next work" reads and failure tracking (Plan 3.2, R9)
+  nextPendingWork(
+    stage: WorkStage,
+    options: NextPendingWorkOptions,
+  ): Promise<readonly PendingWorkItem[]>;
+  recordWorkFailure(input: RecordWorkFailureInput): Promise<WorkFailure>;
+  clearWorkFailure(itemId: string, stage: WorkStage): Promise<void>;
+  listWorkFailures(filter?: {
+    readonly stage?: WorkStage;
+    readonly parked?: boolean;
+    readonly limit?: number;
+  }): Promise<readonly WorkFailure[]>;
+
+  // Undo ledger (`changes`, Plan 11.6)
+  recordChange(input: RecordChangeInput): Promise<Change>;
+  getChange(changeId: string): Promise<Change | null>;
+  getLatestUndoableChange(): Promise<Change | null>;
+  markChangeUndone(changeId: string, undoneAt: number): Promise<Change>;
+  listChanges(limit?: number): Promise<readonly Change[]>;
+
+  // Spending ledger (`spending`, Plan 11.6)
+  recordSpending(input: RecordSpendingInput): Promise<Spending>;
+  getDailySpending(
+    bucket: string,
+    dayUtc: string,
+  ): Promise<{
+    readonly bucket: string;
+    readonly day_utc: string;
+    readonly total_microusd: number;
+    readonly total_units: number;
+  }>;
+  listSpending(filter?: {
+    readonly bucket?: string;
+    readonly day_utc?: string;
+    readonly limit?: number;
+  }): Promise<readonly Spending[]>;
+}

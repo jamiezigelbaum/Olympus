@@ -1,0 +1,111 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "olympus-v2",
+      "devDependencies": {
+        "@types/js-yaml": "^4.0.9",
+        "@types/node": "^22.15.0",
+        "typescript": "^5.9.3",
+      },
+    },
+    "packages/dashboard": {
+      "name": "@olympus/dashboard",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+        "@olympus/olympus": "workspace:*",
+      },
+    },
+    "packages/extract": {
+      "name": "@olympus/extract",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "packages/lifecycle": {
+      "name": "@olympus/lifecycle",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "packages/memory-core": {
+      "name": "@olympus/memory-core",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "js-yaml": "^4.1.0",
+      },
+    },
+    "packages/models": {
+      "name": "@olympus/models",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "packages/olympus": {
+      "name": "@olympus/olympus",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "packages/relay-bridge": {
+      "name": "@olympus/relay-bridge",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+        "@olympus/olympus": "workspace:*",
+      },
+    },
+    "proving-ground": {
+      "name": "@olympus/proving-ground",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+        "@olympus/olympus": "workspace:*",
+      },
+    },
+    "tools/migrate-v1": {
+      "name": "@olympus/migrate-v1",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+  },
+  "packages": {
+    "@olympus/dashboard": ["@olympus/dashboard@workspace:packages/dashboard"],
+
+    "@olympus/extract": ["@olympus/extract@workspace:packages/extract"],
+
+    "@olympus/lifecycle": ["@olympus/lifecycle@workspace:packages/lifecycle"],
+
+    "@olympus/memory-core": ["@olympus/memory-core@workspace:packages/memory-core"],
+
+    "@olympus/migrate-v1": ["@olympus/migrate-v1@workspace:tools/migrate-v1"],
+
+    "@olympus/models": ["@olympus/models@workspace:packages/models"],
+
+    "@olympus/olympus": ["@olympus/olympus@workspace:packages/olympus"],
+
+    "@olympus/proving-ground": ["@olympus/proving-ground@workspace:proving-ground"],
+
+    "@olympus/relay-bridge": ["@olympus/relay-bridge@workspace:packages/relay-bridge"],
+
+    "@types/js-yaml": ["@types/js-yaml@4.0.9", "", {}, "sha512-k4MGaQl5TGo/iipqb2UDG2UwjXziSWkh0uysQelTlJpX1qGlpUZYm8PnO4DxG1qBomtJUdYJ6qR6xdIah10JLg=="],
+
+    "@types/node": ["@types/node@22.20.7", "", { "dependencies": { "undici-types": "~6.21.0" } }, "sha512-F/Mcc4pD3YwXQCG50hb8BjB5RmrOere6hge7n2XHf0V8tpkZOVEjwYv9Ql7n0MpMn8Bv7+q12P9w6UHsBm0Sfw=="],
+
+    "argparse": ["argparse@2.0.1", "", {}, "sha512-8+9WqebbFzpX9OR+Wa6O29asIogeRMzcGtAINdpMHHyAg10f05aSFVBbcEqGf/PXw1EjAZ+q2/bEBg3DvurK3Q=="],
+
+    "js-yaml": ["js-yaml@4.3.3", "", { "dependencies": { "argparse": "^2.0.1" }, "bin": { "js-yaml": "bin/js-yaml.js" } }, "sha512-Ba8qCsNXxvfnGJyExbqwstn5IFwq8XC2HkzWmJasttDy0B+wDPhZ6CfwcSpSUcgjChic8VBPQG0yumFhofT0rQ=="],
+
+    "typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],
+
+    "undici-types": ["undici-types@6.21.0", "", {}, "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ=="],
+  }
+}

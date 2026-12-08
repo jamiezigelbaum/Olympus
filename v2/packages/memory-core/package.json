@@ -1,0 +1,21 @@
+{
+  "name": "@olympus/memory-core",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./conformance": "./conformance/index.ts",
+    "./conformance/store": "./conformance/store.ts",
+    "./conformance/vector-index": "./conformance/vector-index.ts",
+    "./conformance/model-provider": "./conformance/model-provider.ts",
+    "./conformance/connector": "./conformance/connector.ts",
+    "./conformance/extractor": "./conformance/extractor.ts",
+    "./conformance/credential-store": "./conformance/credential-store.ts",
+    "./conformance/surface-client": "./conformance/surface-client.ts"
+  },
+  "dependencies": {
+    "js-yaml": "^4.1.0"
+  }
+}

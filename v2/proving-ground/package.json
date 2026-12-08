@@ -1,0 +1,11 @@
+{
+  "name": "@olympus/proving-ground",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@olympus/memory-core": "workspace:*",
+    "@olympus/olympus": "workspace:*"
+  }
+}

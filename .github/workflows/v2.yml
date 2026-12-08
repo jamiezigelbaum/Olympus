@@ -1,0 +1,53 @@
+name: v2
+
+on:
+  push:
+    branches:
+      - v2-m1
+      - 'lane/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: v2 typecheck, boundaries, and dual-runtime tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: v2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install v2 workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Type-check every v2 package
+        run: bun run typecheck
+
+      - name: Check boundaries self-test
+        run: bun run check:boundaries:self-test
+
+      - name: Check boundaries
+        run: bun run check:boundaries
+
+      - name: Run tests under Bun
+        run: bun run test:bun
+
+      - name: Run tests under Node 26
+        run: bun run test:node
