@@ -407,6 +407,10 @@ export interface ItemFilter {
   author?: string;
   /** Answered from `items.is_from_me` (freeze review section L). */
   from_me?: boolean;
+  /** Matches live, non-Secret child items whose `parent_item_id` equals this item id (L0 Amendment 4). */
+  parent_item_id?: string;
+  /** When true, matches items with at least one live, non-Secret child; when false, matches items with none (L0 Amendment 4). */
+  has_attachment?: boolean;
   media_kind?: MediaKind | MediaKind[];
   date_field?: 'authored_at' | 'saved_at';
   after?: number;
