@@ -67,18 +67,27 @@ export interface UpsertChunkInput {
 }
 
 /**
- * Content-only write input (freeze review section A, L0 Amendment 4).
+ * Content-only write input (freeze review section A, L0 Amendments 4 & 5).
  * Callers cannot pass any privacy level, tier_source, judge, or secret-screen fields:
  * the Store computes the item's level inside its single write transaction.
  *
- * Child-to-parent metadata inheritance (L0 Amendment 4, guarantee for store and queue lanes):
- * When `parent_item_id` is set and references an existing parent item, any omitted/null/empty
- * metadata among conversation (`conversation_id`), sender (`sender_identity_id`, `is_from_me`,
- * and `people` entries with `role: 'sender'`), recipients (`people` entries with `role: 'recipient'`),
- * folders (`folder_ids`), and dates (`authored_at`, `saved_at`, `saved_at_estimated`) is copied
- * from the parent inside the same write transaction so any filter finding an email also finds
- * its attachments. A child's privacy level (`tier`) is NEVER inherited from its parent: it is
- * still screened, checked against owner rules, and judged on its own content.
+ * Parent-child metadata and rule guarantees (L0 Amendments 4 & 5, store and queue lanes):
+ * - Missing parent refused (Amendment 5): when `parent_item_id` is set, the parent item MUST
+ *   already exist in the store; otherwise the write is refused and no orphan row is written.
+ * - Metadata inheritance and following (Amendments 4 & 5): when a child omits (or leaves
+ *   null/empty) conversation (`conversation_id`), sender (`sender_identity_id`, `is_from_me`,
+ *   and `people` entries with `role: 'sender'`), recipients (`people` entries with
+ *   `role: 'recipient'`), folders (`folder_ids`), or dates (`authored_at`, `saved_at`,
+ *   `saved_at_estimated`), the Store fills them from the parent inside the same write
+ *   transaction so any filter finding an email also finds its attachments. A child's folders
+ *   and conversation continue to follow its parent's for as long as the child has none of its
+ *   own: when a later write changes the parent's folders or conversation, its children update
+ *   in the same transaction and owner rules are applied to them again (e.g., moving an email
+ *   under a Secure label raises its PDF attachment in the same transaction).
+ * - Privacy level (Amendments 4 & 5): a child is still screened and judged on its own content
+ *   (it never inherits its parent's judged level or an owner click lowering its parent), while
+ *   owner rules matching its inherited folders/conversation and any item rule naming its parent
+ *   (upward only: raising a child, never lowering one) also govern the child.
  */
 export interface UpsertItemInput {
   readonly account_id: string;
@@ -357,6 +366,12 @@ export interface UpsertIdentityInput {
   readonly source: string;
 }
 
+/**
+ * Owner rule write input (R40, L0 Amendment 5).
+ * When `target_kind` is `'item'` and `rule_kind` is `'tier'`, the rule also covers the target
+ * item's children upward only: it can raise a child's level in the same transaction, never lower
+ * one, and removing the rule lets each child fall back to its own judged level.
+ */
 export interface UpsertOwnerRuleInput {
   readonly id?: string;
   readonly target_kind: OwnerRuleTargetKind;
@@ -416,19 +431,27 @@ export interface Store {
   // Lifecycle
   close(): Promise<void>;
 
-  // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A, L0 Amendment 4).
-  // Child metadata inheritance guarantee (store and queue lanes):
-  // - In `upsertItem` and `importSettledItem`, when `parent_item_id` references an existing parent row
-  //   and the child has no conversation (`conversation_id`), sender (`sender_identity_id`, `is_from_me`,
-  //   `item_people` sender rows), recipients (`item_people` recipient rows), folders (`folder_ids`),
-  //   or dates (`authored_at`, `saved_at`, `saved_at_estimated`) of its own, the Store copies those
-  //   missing values from the parent at write time inside the same transaction, so any filter that
-  //   finds an email also finds what was attached to it.
-  // - Connectors and queue ingest MUST write parent items before their children so the parent exists
-  //   when the child is upserted. `recordExtractResult` preserves inherited metadata when body text
-  //   arrives later.
-  // - A child's privacy level (`tier`) is NEVER inherited from its parent's level; its level is still
-  //   screened and judged on its own content.
+  // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A, L0 Amendments 4 & 5).
+  // Parent-child guarantees (store and queue lanes):
+  // 1. Missing parent refused (Amendment 5): in `upsertItem` and `importSettledItem`, a child whose
+  //    `parent_item_id` is not already in the store is refused (rejected) and never written without
+  //    its parent. The spine orders each ingest batch parent-first; a child that still has no parent
+  //    in the store is a failed item, counted, never a silent orphan.
+  // 2. Metadata inheritance and following (Amendments 4 & 5): when a child has no conversation
+  //    (`conversation_id`), sender (`sender_identity_id`, `is_from_me`, `item_people` sender rows),
+  //    recipients (`item_people` recipient rows), folders (`folder_ids`), or dates (`authored_at`,
+  //    `saved_at`, `saved_at_estimated`) of its own, the Store fills those missing values from its
+  //    parent inside the same write transaction so any filter finding an email also finds its
+  //    attachments. `recordExtractResult` preserves inherited metadata when body text arrives later.
+  //    Furthermore, a child's folders and conversation follow its parent's for as long as the child
+  //    has none of its own: when a later write changes the parent's folders or conversation, those
+  //    children update in the same transaction and owner rules are applied to them again (e.g., an
+  //    email moved under a Secure label raises its PDF attachment in the same transaction).
+  // 3. Privacy level and parent item rules (Amendments 4 & 5): a child is always screened and judged
+  //    on its own content — it never inherits its parent's judged level or an owner click lowering
+  //    its parent — while owner rules matching its inherited folders/conversation and any item rule
+  //    naming its parent (upward only; see `upsertOwnerRule` / `deleteOwnerRule`) apply in the same
+  //    transaction.
   upsertItem(input: UpsertItemInput): Promise<UpsertItemResult>;
   recordJudgeVerdict(input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult>;
   recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
@@ -509,8 +532,18 @@ export interface Store {
   addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
   listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
-  // Owner rules (raising rules update matching items in the same transaction, R40).
+  // Owner rules (raising rules update matching items in the same transaction, R40, L0 Amendment 5).
   // Rule 3: upsertOwnerRule and deleteOwnerRule callable only under `olympus/src/gate/` and `tools/migrate-v1/`.
+  // Parent-child item-rule propagation (Amendment 5):
+  // - A tier rule that names one item (`target_kind: 'item'`) also covers that item's children,
+  //   upward only: it can raise a child's level, never lower one.
+  // - Marking an email Secure via `upsertOwnerRule` makes its attachments Secure in the same
+  //   transaction.
+  // - Removing that rule via `deleteOwnerRule` re-evaluates the parent and its children in the
+  //   same transaction, letting each child fall back to its own judged level (subject to any
+  //   other still-active rules and P10 Secret immutability).
+  // - Lowering a parent item via an owner click (`target_kind: 'item'`, e.g. to Private) lowers
+  //   only that parent item and leaves any Secure (or Secret) child at its own level.
   upsertOwnerRule(
     input: UpsertOwnerRuleInput,
   ): Promise<{ readonly rule: OwnerRule; readonly affected_item_count: number }>;

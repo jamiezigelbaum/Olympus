@@ -213,6 +213,29 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
       console.error('SELF-TEST FAIL [rule 7 — JSON ask filter pass case]: unexpected breaches:', jsonAsksPassReport.breaches);
     }
 
+    // 1e. Rule 9 SQL integers in store/**: level values (10, 20, 30), bound parameters (LIMIT ?), <= 2, and // number-ok pass
+    const sqlNumbersPassDir = makeCleanTree(tempRoot, 'rule9-sql-numbers-pass');
+    writeFixture(
+      sqlNumbersPassDir,
+      'packages/memory-core/src/store/sql-ok.ts',
+      [
+        'export function validSql(col: string) {',
+        "  const q1 = 'SELECT id FROM items WHERE tier != 30 LIMIT ?';",
+        '  const q2 = `SELECT id FROM items WHERE tier IN (0, 10, 20, 30) AND ${col} = 1 LIMIT 2`;',
+        "  const q3 = 'SELECT id FROM items LIMIT 50'; // number-ok: bounded diagnostic query",
+        "  const label = 'exact-float32';",
+        '  return { q1, q2, q3, label };',
+        '}',
+      ].join('\n') + '\n',
+    );
+    const sqlNumbersPassReport = runChecks({ rootDir: sqlNumbersPassDir });
+    if (sqlNumbersPassReport.breaches.length === 0 && sqlNumbersPassReport.numberOkByPackage['packages/memory-core'] === 1) {
+      console.log('SELF-TEST PASS [rule 9 — SQL tier != 30, LIMIT ?, levels 10/20/30, and // number-ok pass]: 0 breaches');
+    } else {
+      ok = false;
+      console.error('SELF-TEST FAIL [rule 9 — SQL numbers pass case]: unexpected result:', sqlNumbersPassReport);
+    }
+
     // 2. Planted must-catch scenarios covering all 10 rules + E, H, I + Codex AST bypasses
     const mustCatch: readonly {
       rule: number;
@@ -578,6 +601,26 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
               'declare function sleep(ms: number): Promise<void>;',
               'export async function retry(attempt: number) {',
               '  await sleep(attempt * 2000);',
+              '}',
+            ].join('\n') + '\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 9,
+        label: 'SQL integer > 2 in store/** (LIMIT 100, template snippet 16, PRAGMA 5000)',
+        minCount: 4,
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'packages/memory-core/src/store/bad-sql.ts',
+            [
+              'export function badSql(col: string) {',
+              "  const q1 = 'SELECT id FROM items WHERE tier != 30 LIMIT 100';",
+              "  const q2 = `SELECT id, snippet(chunks_fts, 0, '[', ']', '...', 16) FROM chunks_fts WHERE ${col} = ? LIMIT 50`;",
+              "  const q3 = 'PRAGMA busy_timeout = 5000';",
+              '  return { q1, q2, q3 };',
               '}',
             ].join('\n') + '\n',
           );
