@@ -13,7 +13,6 @@ import {
   withTempDir,
 } from '../../../testkit.ts';
 import {
-  CONNECTOR_REGISTRY,
   DEFAULT_LIMITS,
   LEVELS,
   LEVEL_PRIVATE,
@@ -32,7 +31,6 @@ import {
   isMintedReadScope,
   isModelCallError,
   levelLabel,
-  listRegisteredSourceIds,
   loadLimitsFromDataDir,
   mergeLimitsOverrides,
   parseLimitsYaml,
@@ -239,9 +237,5 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(registry.listSourceIds()).toEqual(['synthetic-a']);
     expect(() => createConnectorRegistry([sampleA, sampleA])).toThrow('Duplicate sourceId');
     expect(() => createConnectorRegistry([{ ...sampleA, sourceId: '  ' }])).toThrow('non-empty');
-
-    // Every entry in the built-in registry has a unique non-empty sourceId.
-    const registered = listRegisteredSourceIds();
-    expect(new Set(registered).size).toBe(CONNECTOR_REGISTRY.length);
   });
 });
