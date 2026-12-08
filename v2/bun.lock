@@ -10,6 +10,20 @@
         "typescript": "^5.9.3",
       },
     },
+    "connectors/whatsapp": {
+      "name": "@olympus/connector-whatsapp",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "connectors/x": {
+      "name": "@olympus/connector-x",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
     "packages/dashboard": {
       "name": "@olympus/dashboard",
       "version": "2.0.0-alpha.0",
@@ -82,6 +96,10 @@
     },
   },
   "packages": {
+    "@olympus/connector-whatsapp": ["@olympus/connector-whatsapp@workspace:connectors/whatsapp"],
+
+    "@olympus/connector-x": ["@olympus/connector-x@workspace:connectors/x"],
+
     "@olympus/dashboard": ["@olympus/dashboard@workspace:packages/dashboard"],
 
     "@olympus/extract": ["@olympus/extract@workspace:packages/extract"],
