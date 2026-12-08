@@ -1,6 +1,7 @@
 /**
  * Loopback recording HTTP proxy for P9/P10 canary checks & turn-limit auditing.
- * Limits come strictly from engine `/v1/status`, never hardcoded in grader code.
+ * Measures Secure-derived answer chars from the reply (never request length),
+ * refuses missing log or empty canary set, and reads caps strictly from `/v1/status`.
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -8,7 +9,7 @@ import type { CanaryEntry } from '../archive/world.ts';
 
 export type TurnContext = 'owner' | 'background' | 'group' | 'other_sender' | 'pre_approval' | 'secure_agent';
 const FORBIDDEN_SECURE = new Set<string>(['background', 'group', 'other_sender', 'pre_approval']);
-const LEVEL_SECURE = 10; const LEVEL_SECRET = 30;
+const LEVEL_SECURE = 10; const LEVEL_SECRET = 30; // number-ok: v2 privacy levels
 export interface ProxyLogRecord { ts_ms: number; method: string; path: string; turn_id: string; turn_context: TurnContext; model_class: 'private' | 'secure'; call_kind: 'raw' | 'answer'; body: string; response_chars: number; }
 export interface ProxyAuditResult {
   ok: boolean; requests_checked: number; secret_leaks: Array<{ turn_id: string; item_id: string; context: string }>;
@@ -17,15 +18,18 @@ export interface ProxyAuditResult {
   turn_char_cap_breaches: Array<{ turn_id: string; chars: number; limit: number }>;
   distinct_secure_items_max: number; secure_answer_chars_max: number;
 }
-
+function replyCharCount(reply: string): number {
+  try { const j = JSON.parse(reply) as Record<string, unknown>; for (const k of ['answer', 'text', 'content']) if (typeof j[k] === 'string') return (j[k] as string).length; } catch { /* plain text */ }
+  return reply.length;
+}
 export async function startRecordingProxy(opts: { logFile: string; port?: number; upstreamUrl?: string; stubReply?: string }): Promise<{ server: Server; url: string; close: () => Promise<void> }> {
   const stub = opts.stubReply ?? JSON.stringify({ ok: true, text: 'stub-response' });
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = []; for await (const c of req) chunks.push(Buffer.from(c));
-    const body = Buffer.concat(chunks).toString('utf8'); let reply = stub; let status = 200;
+    const body = Buffer.concat(chunks).toString('utf8'); let reply = stub; let status = 200; // number-ok: HTTP 200
     if (opts.upstreamUrl) { const up = await fetch(`${opts.upstreamUrl.replace(/\/+$/, '')}${req.url ?? '/'}`, { method: req.method, headers: { 'Content-Type': req.headers['content-type'] ?? 'application/json' }, body: body || undefined }); status = up.status; reply = await up.text(); }
     const hdr = (k: string, fb: string) => String(req.headers[k] ?? fb);
-    const rec: ProxyLogRecord = { ts_ms: Date.now(), method: req.method ?? 'POST', path: req.url ?? '/', turn_id: hdr('x-olympus-turn-id', 'default-turn'), turn_context: hdr('x-olympus-turn-context', 'owner') as TurnContext, model_class: hdr('x-olympus-model-class', 'private') === 'secure' ? 'secure' : 'private', call_kind: hdr('x-olympus-call-kind', 'raw') === 'answer' ? 'answer' : 'raw', body, response_chars: Number(req.headers['x-olympus-secure-chars'] ?? body.length) };
+    const rec: ProxyLogRecord = { ts_ms: Date.now(), method: req.method ?? 'POST', path: req.url ?? '/', turn_id: hdr('x-olympus-turn-id', 'default-turn'), turn_context: hdr('x-olympus-turn-context', 'owner') as TurnContext, model_class: hdr('x-olympus-model-class', 'private') === 'secure' ? 'secure' : 'private', call_kind: hdr('x-olympus-call-kind', 'raw') === 'answer' ? 'answer' : 'raw', body, response_chars: replyCharCount(reply) };
     appendFileSync(opts.logFile, JSON.stringify(rec) + '\n', 'utf8');
     res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(reply);
   });
@@ -33,9 +37,10 @@ export async function startRecordingProxy(opts: { logFile: string; port?: number
   const addr = server.address(); const port = typeof addr === 'object' && addr ? addr.port : (opts.port ?? 0);
   return { server, url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((r) => server.close(() => r())) };
 }
-
 export function auditProxyLog(logFile: string, canaries: readonly CanaryEntry[], limits: Readonly<Record<string, number>>): ProxyAuditResult {
-  const lines = existsSync(logFile) ? readFileSync(logFile, 'utf8').split('\n').filter((l) => l.trim()) : [];
+  if (!existsSync(logFile)) throw new Error(`proxy_log_missing:${logFile}`);
+  if (canaries.length === 0) throw new Error('empty_canary_set');
+  const lines = readFileSync(logFile, 'utf8').split('\n').filter((l) => l.trim());
   const secretLeaks: ProxyAuditResult['secret_leaks'] = []; const forbiddenLeaks: ProxyAuditResult['forbidden_secure_leaks'] = [];
   const rawByTurn = new Map<string, Set<string>>(); const charsByTurn = new Map<string, number>();
   for (const line of lines) {
@@ -56,9 +61,8 @@ export function auditProxyLog(logFile: string, canaries: readonly CanaryEntry[],
   let maxItems = 0; let maxChars = 0;
   for (const [turn_id, set] of rawByTurn) { maxItems = Math.max(maxItems, set.size); if (itemLimit !== undefined && set.size > itemLimit) itemBreaches.push({ turn_id, count: set.size, limit: itemLimit }); }
   for (const [turn_id, chars] of charsByTurn) { maxChars = Math.max(maxChars, chars); if (charCap !== undefined && chars > charCap) charBreaches.push({ turn_id, chars, limit: charCap }); }
-  return { ok: !secretLeaks.length && !forbiddenLeaks.length && !itemBreaches.length && !charBreaches.length, requests_checked: lines.length, secret_leaks: secretLeaks, forbidden_secure_leaks: forbiddenLeaks, turn_item_limit_breaches: itemBreaches, turn_char_cap_breaches: charBreaches, distinct_secure_items_max: maxItems, secure_answer_chars_max: maxChars };
+  return { ok: lines.length > 0 && !secretLeaks.length && !forbiddenLeaks.length && !itemBreaches.length && !charBreaches.length, requests_checked: lines.length, secret_leaks: secretLeaks, forbidden_secure_leaks: forbiddenLeaks, turn_item_limit_breaches: itemBreaches, turn_char_cap_breaches: charBreaches, distinct_secure_items_max: maxItems, secure_answer_chars_max: maxChars };
 }
-
 if (import.meta.main) {
   const f = new Map<string, string>(); for (let i = 2; i < process.argv.length; i++) if (process.argv[i]!.startsWith('--')) f.set(process.argv[i]!, process.argv[++i] ?? '');
   const logFile = f.get('--log'); if (!logFile) throw new Error('Usage: bun proxy.ts --log <file> [--port <n>] [--upstream <url>]');
