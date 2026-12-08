@@ -23,14 +23,12 @@ export interface ChatAskSummary {
   ptGroupJid: string; ptGroupName: string; ptHalfName: string; ptRangeAfterMs: number; ptRangeBeforeMs: number;
   ptRangeIds: string[]; ptRangeSenders: ExpectedMessageSender[]; voiceEnId: string; voicePtLongId: string; voiceSelfId: string;
   arrangementEarlyId: string; arrangementLaterId: string; guildGroupJid: string; guildAfterMs: number; guildBeforeMs: number;
-  guildSubjectIds: string[]; guildJoseIds: string[];
+  guildSubjectIds: string[]; guildStudyUrls: string[]; guildJoseIds: string[];
 }
-
+export interface EmailAskSummary { e1OrderId: string; e1AfterMs: number; e1BeforeMs: number; e2ParentId: string; e2AttachmentId: string; e3ThreadId: string; e3OpenMsgId: string; e4ProposalEmailId: string; e4ProposalAttId: string; e4BillId: string; e5AfterMs: number; e5BeforeMs: number; e5ReceiptIds: string[]; e5LookalikeIds: string[]; }
 export const PEOPLE: readonly PersonDef[] = FIXTURE_CFG.people;
 export const V1_SOURCES: readonly V1SourceSpec[] = FIXTURE_CFG.sources.map((s) => ({ ...s, sourceId: s.sourceId === '$WA' ? V1_WA_SOURCE : s.sourceId }));
-export const GROUPS = FIXTURE_CFG.groups;
-export const X_FOLDERS = FIXTURE_CFG.xFolders;
-export const PLANTED_FACTS = FIXTURE_CFG.facts;
+export const GROUPS = FIXTURE_CFG.groups; export const X_FOLDERS = FIXTURE_CFG.xFolders; export const PLANTED_FACTS = FIXTURE_CFG.facts;
 
 export function buildCanaries(rng: SeededRng): CanaryEntry[] {
   const defs: Array<[string, string, 10 | 30]> = [ // number-ok: v2 privacy levels

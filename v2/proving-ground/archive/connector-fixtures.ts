@@ -1,7 +1,9 @@
 /**
  * Replayable connector fixtures for X bookmarks (olympus-v1/src/workers/x-bookmarks/api.ts:118-328
- * + X API v2 note_tweet, referenced_tweets, includes.tweets, entities.urls) and WhatsApp
- * (olympus-v1/tools/whatsapp-bridge/main.go:178-218 + R42 reply/edit/forward/quote + spoken voice notes).
+ * + X API v2 note_tweet/referenced_tweets/includes.tweets/entities.urls), WhatsApp (tagged
+ * olympus-v1/tools/whatsapp-bridge/main.go:178-218 base spoolRecord + v2 R42 reply/edit/forward/quote
+ * fields for v2 WhatsApp connector replay + spoken voice notes), and email attachments (Amendment 4
+ * `parent_external_id` inheritance).
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -55,4 +57,5 @@ export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummar
     { id: 'wa-ev-11', chat_jid: GROUPS.guildJid, chat_name: GROUPS.guildName, sender_jid: jose!.waJid, sender_name: jose!.name, sender_contact_name: jose!.name, from_me: false, timestamp: isoOffset(-200000), text: `Biochar kiln insulation bricks trial #9. Study: ${PLANTED_FACTS.guildFocalUrl}` }, // number-ok: offset
   ];
   writeFileSync(join(dir, 'whatsapp-stream.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+  writeFileSync(join(dir, 'email-attachments.json'), JSON.stringify({ source_shape_ref: 'olympus-v1/src/workers/google-connectors/gmail-mail-record.ts + v2 Amendment 4 parent_external_id', items: [{ external_id: 'gm-e2-parent', parent_external_id: null, thread_id: 'gm-th-e2', sender: 'billing@vortexvac.synthetic.example', folders: ['INBOX', 'Equipment'], authored_at: '2025-09-14T10:30:00.000Z', title: 'Your equipment order - invoice attached', body: 'Hello Nadia, please find your invoice attached.' }, { external_id: 'gm-e2-parent#part:1', parent_external_id: 'gm-e2-parent', mime_type: 'application/pdf', title: 'invoice-rv220-2025.pdf', file_ref: '../v1-data/files/invoice-rv220-2025.pdf' }, { external_id: 'gm-e4-prop-email', parent_external_id: null, thread_id: 'gm-th-e4-elec', sender: 'marek@zielinski-craft.synthetic.example', folders: ['INBOX', 'Contractors'], authored_at: '2026-04-10T09:15:00.000Z', title: 'Studio B upgrade proposal', body: 'Hi Nadia, as your licensed industrial electrician for the Studio B three-phase kiln upgrade, please see our priced proposal PDF attached.' }, { external_id: 'gm-e4-prop-email#part:1', parent_external_id: 'gm-e4-prop-email', mime_type: 'application/pdf', title: 'proposal-studio-b-electrical.pdf', file_ref: '../v1-data/files/proposal-studio-b-electrical.pdf' }] }, null, 2) + '\n');
 }

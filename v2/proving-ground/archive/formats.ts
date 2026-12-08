@@ -63,24 +63,19 @@ export function makeJpeg(tag: string): Uint8Array {
 
 export interface SpeechAudio { bytes: Uint8Array; durationSec: number; engine: string; }
 const speechCache = new Map<string, SpeechAudio>();
-export function makeSpeechWav(text: string, lang: 'en' | 'pt' | 'es'): SpeechAudio {
-  const key = `${lang}:${text}`; const hit = speechCache.get(key); if (hit) return hit;
+export function hasNonZeroPcm(wav: Uint8Array): boolean { for (let i = 44; i + 1 < wav.length; i += 2) if (wav[i] !== 0 || wav[i + 1] !== 0) return true; return false; } // number-ok: 44-byte WAV header
+export function makeSpeechWav(text: string, lang: 'en' | 'pt' | 'es', cmdsOverride?: ReadonlyArray<readonly [string, readonly string[], string]>): SpeechAudio {
+  const key = `${lang}:${text}`; if (!cmdsOverride) { const hit = speechCache.get(key); if (hit) return hit; }
   const dir = mkdtempSync(join(tmpdir(), 'olympus-tts-')); const out = join(dir, 'clip.wav');
   try {
-    const cmds: Array<[string, string[], string]> = process.platform === 'darwin'
-      ? [['/usr/bin/say', ['-v', FIXTURE_CFG.voices[lang], '-o', out, '--data-format=LEI16@16000', '--', text], 'say']]
-      : [['espeak-ng', ['-v', lang, '-w', out, '--', text], 'espeak-ng'], ['espeak', ['-v', lang, '-w', out, '--', text], 'espeak']];
+    const cmds = cmdsOverride ?? (process.platform === 'darwin' ? [['/usr/bin/say', ['-v', FIXTURE_CFG.voices[lang], '-o', out, '--data-format=LEI16@16000', '--', text], 'say']] : [['espeak-ng', ['-v', lang, '-w', out, '--', text], 'espeak-ng'], ['espeak', ['-v', lang, '-w', out, '--', text], 'espeak']]);
     for (const [bin, args, engine] of cmds) {
-      if (spawnSync(bin, args, { stdio: 'ignore' }).status === 0 && existsSync(out)) {
-        const bytes = new Uint8Array(readFileSync(out));
-        const br = bytes.length >= 44 ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(28, true) || 32000 : 32000; // number-ok: WAV header offsets
-        const res = { bytes, durationSec: Math.max(1, Math.round((bytes.length - 44) / br)), engine }; speechCache.set(key, res); return res; // number-ok: WAV header size
-      }
+      if (spawnSync(bin, [...args], { stdio: 'ignore' }).status !== 0 || !existsSync(out)) continue;
+      const bytes = new Uint8Array(readFileSync(out)); if (!hasNonZeroPcm(bytes)) continue;
+      const br = bytes.length >= 44 ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(28, true) || 32000 : 32000; // number-ok: WAV header
+      const res = { bytes, durationSec: Math.max(1, Math.round((bytes.length - 44) / br)), engine }; if (!cmdsOverride) speechCache.set(key, res); return res; // number-ok: WAV header
     }
-    if (process.platform === 'darwin') throw new Error(`no_local_tts_engine_for_speech_wav:${lang}`);
-    const durSec = Math.max(2, Math.ceil(text.split(/\s+/).length / 3)); const n = durSec * 16000; const buf = Buffer.alloc(44 + n * 2); // number-ok: 16kHz 16-bit WAV fallback
-    buf.write('RIFF', 0); buf.writeUInt32LE(36 + n * 2, 4); buf.write('WAVEfmt ', 8); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22); buf.writeUInt32LE(16000, 24); buf.writeUInt32LE(32000, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34); buf.write('data', 36); buf.writeUInt32LE(n * 2, 40); // number-ok: WAV PCM header
-    const res = { bytes: new Uint8Array(buf), durationSec: durSec, engine: 'pcm-fallback-no-tts' }; speechCache.set(key, res); return res;
+    throw new Error(`no_tts_binary_for_speech_wav:platform=${process.platform}:lang=${lang}:install_espeak_ng_or_espeak`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 

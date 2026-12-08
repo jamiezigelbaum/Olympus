@@ -57,8 +57,9 @@
     "iworkFact": "Q3 ceramic kiln retrofit budget approved for Studio B.",
     "scanFact": "Scanned vendor receipt #SR-88412 amount 640.00.",
     "voiceTranscript": "Hey Nadia, Zoe here, let us shift the studio lighting walkthrough to Thursday at 14:30 and bring the cedar samples.",
-    "ptVoiceTranscript": "Oi Nadia, aqui é a Ana Sofia. Passei hoje de manhã no depósito do porto para conferir as caixas de porcelana esmaltada que chegaram de Coimbra. Três caixas estão perfeitas, mas a quarta veio com a tampa rachada e precisa de vistoria antes do despacho. Por favor, envie o formulário de seguro assinado até amanhã às dezessete horas e confirme se o caminhão pode encostar no portão norte na quinta-feira de manhã.",
-    "ptVoiceActionFact": "formulário de seguro assinado",
+    "ptVoiceTranscript": "Oi Nadia, aqui é a Ana Sofia. Passei hoje de manhã no depósito do porto para conferir as caixas de porcelana esmaltada que chegaram de Coimbra. Três caixas estão perfeitas, mas a quarta veio com a tampa rachada e precisa de vistoria antes do despacho. Por favor, envie o formulário de seguro assinado código SEG-4082 até amanhã às 17:00 e confirme se o caminhão pode encostar no portão norte na quinta-feira de manhã.",
+    "ptVoiceActionCode": "SEG-4082",
+    "ptVoiceActionDeadline": "17:00",
     "selfVoiceTranscript": "Note for Ana, I will verify the north gate clearance after lunch.",
     "arrangementEarlyTime": "10:30",
     "arrangementLaterTime": "16:15",
@@ -73,8 +74,32 @@
     "xRecentUrl": "https://kiln-instruments.synthetic.example/papers/piezo-pyrometer-v2",
     "xRecentQuoteUrl": "https://code.synthetic.example/meridian-open/piezo-pyro-bench",
     "xMayaLugUrl": "https://framecraft.synthetic.example/titanium-lugs/silver-braze-flux",
-    "xStonewareFocalUrl": "https://ceramic-kilns.synthetic.example/guides/cone-10-vapor-schedule"
+    "xStonewareFocalUrl": "https://ceramic-kilns.synthetic.example/guides/cone-10-vapor-schedule",
+    "e1ProductNum": "NBS-UL6-4419",
+    "e1Price": "785.00 EUR",
+    "e2InvoiceNum": "INV-VV-9034",
+    "e2Date": "2025-09-14",
+    "e3WaitingCode": "SLE-771",
+    "e4ProposalRef": "PROP-EL-304",
+    "e4Line1Amt": "2,450 EUR",
+    "e4Line2Amt": "1,890 EUR",
+    "e4Line3Amt": "620 EUR"
   },
+  "e5Vendors": [
+    ["ClayWorks Supply", "billing@clayworks.synthetic.example"],
+    ["Refractory Direct", "orders@refractory-direct.synthetic.example"],
+    ["PyroTech Sensors", "invoices@pyrotech.synthetic.example"],
+    ["Alumina Foundry", "accounts@alumina-foundry.synthetic.example"],
+    ["GlazeChem Depot", "sales@glazechem.synthetic.example"],
+    ["BrickKiln Parts", "billing@brickkiln.synthetic.example"],
+    ["ThermalFiber Co", "receipts@thermalfiber.synthetic.example"]
+  ],
+  "e5Lookalikes": [
+    ["2025 Kiln Supplies Seasonal Catalog", "Browse our new 2025 kiln supplies catalog and refractory shelf specials. Promotional newsletter, no purchase made."],
+    ["Non-binding quote for kiln supplies", "Estimated quote Q-2025-44 for kiln supplies: 510 EUR. This is an expired estimate, not a receipt or payment confirmation."],
+    ["Confirm shipping address for kiln supplies", "Please confirm your Studio B loading dock hours before we dispatch future kiln supplies shipments."],
+    ["Warranty registration reminder", "Remember to keep your original purchase receipt when registering kiln supplies thermocouples online."]
+  ],
   "vocab": ["workshop", "schedule", "ceramics", "budget", "shipping", "lighting", "cabinet", "inventory", "timeline", "proposal", "studio", "prototype", "draft", "review", "calendar", "notes", "delivery", "materials", "hardware", "assembly"],
   "ferroFacets": ["pole-piece tooth gap geometry", "fluorocarbon carrier evaporation rate", "multi-stage vacuum differential pressure", "magnetic flux saturation threshold", "duplex bearing axial preload", "thermal viscosity drift under load", "elastomer secondary backup lip", "shaft concentricity runout tolerance"],
   "nearMisses": [
