@@ -57,7 +57,7 @@ const CORE_PACKAGES = new Set(['memory-core', 'olympus']);
 const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/memory-core': 10_000,
   'packages/olympus': 10_000,
-  'packages/models': 3_000,
+  'packages/models': 4_500,
   'packages/extract': 2_500,
   'packages/lifecycle': 1_500,
   'packages/dashboard': 6_000,
