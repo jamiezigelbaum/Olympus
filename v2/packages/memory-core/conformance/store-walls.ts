@@ -18,11 +18,7 @@ export interface StoreWallsHelpers {
   readonly makeStore: StoreFactory;
   readonly makeOptions: () => StoreFactoryOptions;
   readonly seedAccount: (store: Store) => Promise<string>;
-  readonly settlePrivateViaJudge: (
-    store: Store,
-    itemId: string,
-    bodyHash: string,
-  ) => Promise<void>;
+  readonly settlePrivateViaJudge: (store: Store, itemId: string, bodyHash: string) => Promise<void>;
 }
 
 /**
@@ -241,10 +237,7 @@ export function registerStoreWallsConformance(helpers: StoreWallsHelpers): void 
           await settlePrivateViaJudge(store, bystander.item_id, 'h-10-bystander');
 
           for (const scope of [privateScope, elevatedScope]) {
-            for (const qv of [
-              new Float32Array([1, 0, 0, 0]),
-              new Float32Array([0, 0, 1, 0]),
-            ]) {
+            for (const qv of [new Float32Array([1, 0, 0, 0]), new Float32Array([0, 0, 1, 0])]) {
               const vecRes = await store.searchVectors(scope, { vector: qv, limit: 10 });
               const ghost = vecRes.hits.some(
                 (h) => h.chunk_id === 'ch-10-ghost-v1' || h.chunk_id === 'ch-10-ghost-v2',

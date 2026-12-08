@@ -18,8 +18,10 @@ import {
 } from './store-attachments-helpers.ts';
 
 export function registerStoreAttachmentRulesConformance(helpers: StoreAttachmentsHelpers): void {
-  const withStore = (prefix: string, fn: (store: Store, dir: string) => Promise<void>): Promise<void> =>
-    withAttachmentStore(helpers, prefix, fn);
+  const withStore = (
+    prefix: string,
+    fn: (store: Store, dir: string) => Promise<void>,
+  ): Promise<void> => withAttachmentStore(helpers, prefix, fn);
 
   const withReader = (dir: string, fn: (reader: Store) => Promise<void>): Promise<void> =>
     withAttachmentReader(helpers, dir, fn);
@@ -31,17 +33,56 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
     await withStore('olympus-store-a5-moved-email-', async (store, dir) => {
       const accountId = await helpers.seedAccount(store);
       const privateScope = createPrivateReadScope('conformance-a5-moved-priv');
-      const elevatedScope = makeElevated('conformance-a5-moved-sec', 'verify moved-email child content stays intact at level 10');
+      const elevatedScope = makeElevated(
+        'conformance-a5-moved-sec',
+        'verify moved-email child content stays intact at level 10',
+      );
 
-      const inboxLabel = await store.upsertFolder({ account_id: accountId, external_id: 'lbl-inbox', grouping_kind: 'label', name: 'Inbox' });
-      const secureLabel = await store.upsertFolder({ account_id: accountId, external_id: 'lbl-tax-secure', grouping_kind: 'label', name: 'Tax' });
-      const ownLabel = await store.upsertFolder({ account_id: accountId, external_id: 'lbl-own-archive', grouping_kind: 'label', name: 'Archive' });
-      const convInitial = await store.upsertConversation({ account_id: accountId, external_id: 'thread-initial', kind: 'thread', title: 'Initial Thread' });
-      const convMoved = await store.upsertConversation({ account_id: accountId, external_id: 'thread-moved', kind: 'thread', title: 'Tax Filing Thread' });
-      const convOwn = await store.upsertConversation({ account_id: accountId, external_id: 'thread-own', kind: 'thread', title: 'Own Attachment Thread' });
+      const inboxLabel = await store.upsertFolder({
+        account_id: accountId,
+        external_id: 'lbl-inbox',
+        grouping_kind: 'label',
+        name: 'Inbox',
+      });
+      const secureLabel = await store.upsertFolder({
+        account_id: accountId,
+        external_id: 'lbl-tax-secure',
+        grouping_kind: 'label',
+        name: 'Tax',
+      });
+      const ownLabel = await store.upsertFolder({
+        account_id: accountId,
+        external_id: 'lbl-own-archive',
+        grouping_kind: 'label',
+        name: 'Archive',
+      });
+      const convInitial = await store.upsertConversation({
+        account_id: accountId,
+        external_id: 'thread-initial',
+        kind: 'thread',
+        title: 'Initial Thread',
+      });
+      const convMoved = await store.upsertConversation({
+        account_id: accountId,
+        external_id: 'thread-moved',
+        kind: 'thread',
+        title: 'Tax Filing Thread',
+      });
+      const convOwn = await store.upsertConversation({
+        account_id: accountId,
+        external_id: 'thread-own',
+        kind: 'thread',
+        title: 'Own Attachment Thread',
+      });
 
       // Owner rule set beforehand: this label is always Secure.
-      await store.upsertOwnerRule({ target_kind: 'label', target_id: secureLabel.id, rule_kind: 'tier', tier: LEVEL_SECURE, source_origin: 'dashboard' });
+      await store.upsertOwnerRule({
+        target_kind: 'label',
+        target_id: secureLabel.id,
+        rule_kind: 'tier',
+        tier: LEVEL_SECURE,
+        source_origin: 'dashboard',
+      });
 
       const emailDate = Date.UTC(2026, 6, 1, 9, 0);
       const baseEmail = {
@@ -56,7 +97,11 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
         saved_at: emailDate,
         extract_status: 'ready' as const,
       };
-      const email = await store.upsertItem({ ...baseEmail, conversation_id: convInitial.id, folder_ids: [inboxLabel.id] });
+      const email = await store.upsertItem({
+        ...baseEmail,
+        conversation_id: convInitial.id,
+        folder_ids: [inboxLabel.id],
+      });
       await helpers.settlePrivateViaJudge(store, email.item_id, 'hash-a5-email');
 
       // Child with no folders/conversation of its own follows the parent.
@@ -99,7 +144,11 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
       expect(beforePdf?.conversation_id).toBe(convInitial.id);
 
       // Move the email under the Secure label and into a new conversation (body unchanged).
-      const movedEmail = await store.upsertItem({ ...baseEmail, conversation_id: convMoved.id, folder_ids: [secureLabel.id] });
+      const movedEmail = await store.upsertItem({
+        ...baseEmail,
+        conversation_id: convMoved.id,
+        folder_ids: [secureLabel.id],
+      });
       expect(movedEmail.item_id).toBe(email.item_id);
       expect(movedEmail.tier).toBe(LEVEL_SECURE);
 
@@ -125,7 +174,9 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
         expect(underInbox.has(email.item_id)).toBe(false);
         expect(underInbox.has(pdfFollowing.item_id)).toBe(false);
 
-        const inMovedConv = await reader.listMatchingItemIds(privateScope, { conversation_id: convMoved.id });
+        const inMovedConv = await reader.listMatchingItemIds(privateScope, {
+          conversation_id: convMoved.id,
+        });
         expect(inMovedConv.has(email.item_id)).toBe(true);
         expect(inMovedConv.has(pdfFollowing.item_id)).toBe(true);
         expect(inMovedConv.has(attWithOwn.item_id)).toBe(false);
@@ -144,7 +195,10 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
   test('A5: a child written before its parent exists in the store is refused and leaves no orphan', async () => {
     await withStore('olympus-store-a5-missing-parent-', async (store) => {
       const accountId = await helpers.seedAccount(store);
-      const elevatedScope = makeElevated('conformance-a5-orphan-check', 'verify refused child leaves no orphan row');
+      const elevatedScope = makeElevated(
+        'conformance-a5-orphan-check',
+        'verify refused child leaves no orphan row',
+      );
 
       await expect(
         store.upsertItem({
@@ -179,7 +233,9 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
         }),
       ).rejects.toThrow();
 
-      const listed = await store.listItems(elevatedScope, { limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT });
+      const listed = await store.listItems(elevatedScope, {
+        limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+      });
       expect(listed.items).toHaveLength(0);
       const fts = await store.searchFts(elevatedScope, {
         query: 'ORPHAN_BODY_CANARY_NEVER_WRITTEN',
@@ -210,7 +266,9 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
         body_hash: 'hash-child-ok',
         extract_status: 'ready',
       });
-      expect((await store.getItem(elevatedScope, child.item_id))?.parent_item_id).toBe(parent.item_id);
+      expect((await store.getItem(elevatedScope, child.item_id))?.parent_item_id).toBe(
+        parent.item_id,
+      );
     });
   });
 
@@ -218,7 +276,10 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
     await withStore('olympus-store-a5-item-rule-raise-', async (store, dir) => {
       const seeded = await seedEmailWithTwoAttachments(store, helpers);
       const privateScope = createPrivateReadScope('conformance-a5-raise-priv');
-      const elevatedScope = makeElevated('conformance-a5-raise-sec', 'verify attachment text intact while raised by parent item rule');
+      const elevatedScope = makeElevated(
+        'conformance-a5-raise-sec',
+        'verify attachment text intact while raised by parent item rule',
+      );
 
       await helpers.settlePrivateViaJudge(store, seeded.attInvoiceId, 'hash-att-invoice');
       await helpers.settlePrivateViaJudge(store, seeded.attProposalId, 'hash-att-proposal');
@@ -235,22 +296,43 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
       });
       await settleSecureViaJudge(store, attAlreadySecure.item_id, 'hash-att-judged-secure');
 
-      expect((await store.getItem(privateScope, seeded.attInvoiceId))?.body_text).toBe(INVOICE_CANARY);
-      expect((await store.getItem(privateScope, seeded.attProposalId))?.body_text).toBe(PROPOSAL_CANARY);
-      expect((await store.getItem(privateScope, attAlreadySecure.item_id))?.content_withheld).toBe(true);
+      expect((await store.getItem(privateScope, seeded.attInvoiceId))?.body_text).toBe(
+        INVOICE_CANARY,
+      );
+      expect((await store.getItem(privateScope, seeded.attProposalId))?.body_text).toBe(
+        PROPOSAL_CANARY,
+      );
+      expect((await store.getItem(privateScope, attAlreadySecure.item_id))?.content_withheld).toBe(
+        true,
+      );
 
-      const ruleRes = await store.upsertOwnerRule({ target_kind: 'item', target_id: seeded.emailWithAttId, rule_kind: 'tier', tier: LEVEL_SECURE, source_origin: 'dashboard' });
+      const ruleRes = await store.upsertOwnerRule({
+        target_kind: 'item',
+        target_id: seeded.emailWithAttId,
+        rule_kind: 'tier',
+        tier: LEVEL_SECURE,
+        source_origin: 'dashboard',
+      });
       expect(ruleRes.affected_item_count).toBeGreaterThanOrEqual(3);
 
       await withReader(dir, async (reader) => {
-        for (const id of [seeded.emailWithAttId, seeded.attInvoiceId, seeded.attProposalId, attAlreadySecure.item_id]) {
+        for (const id of [
+          seeded.emailWithAttId,
+          seeded.attInvoiceId,
+          seeded.attProposalId,
+          attAlreadySecure.item_id,
+        ]) {
           const itemPriv = await reader.getItem(privateScope, id);
           expect(itemPriv?.tier).toBe(LEVEL_SECURE);
           expect(itemPriv?.body_text).toBeNull();
           expect(itemPriv?.content_withheld).toBe(true);
         }
-        expect((await reader.getItem(elevatedScope, seeded.attInvoiceId))?.body_text).toBe(INVOICE_CANARY);
-        expect((await reader.getItem(elevatedScope, seeded.attProposalId))?.body_text).toBe(PROPOSAL_CANARY);
+        expect((await reader.getItem(elevatedScope, seeded.attInvoiceId))?.body_text).toBe(
+          INVOICE_CANARY,
+        );
+        expect((await reader.getItem(elevatedScope, seeded.attProposalId))?.body_text).toBe(
+          PROPOSAL_CANARY,
+        );
       });
 
       const delRes = await store.deleteOwnerRule(ruleRes.rule.id);
@@ -284,7 +366,10 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
     await withStore('olympus-store-a5-item-rule-lower-', async (store, dir) => {
       const accountId = await helpers.seedAccount(store);
       const privateScope = createPrivateReadScope('conformance-a5-lower-priv');
-      const elevatedScope = makeElevated('conformance-a5-lower-sec', 'verify Secure attachment stays readable only at level 10 after parent is lowered');
+      const elevatedScope = makeElevated(
+        'conformance-a5-lower-sec',
+        'verify Secure attachment stays readable only at level 10 after parent is lowered',
+      );
 
       const emailDate = Date.UTC(2026, 6, 3, 12, 0);
       const emailBody = 'Parent email body lowered by owner click.';
@@ -333,7 +418,13 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
         expect(before?.content_withheld).toBe(true);
       }
 
-      const lowerRes = await store.upsertOwnerRule({ target_kind: 'item', target_id: emailSecure.item_id, rule_kind: 'tier', tier: LEVEL_PRIVATE, source_origin: 'dashboard' });
+      const lowerRes = await store.upsertOwnerRule({
+        target_kind: 'item',
+        target_id: emailSecure.item_id,
+        rule_kind: 'tier',
+        tier: LEVEL_PRIVATE,
+        source_origin: 'dashboard',
+      });
       expect(lowerRes.affected_item_count).toBeGreaterThanOrEqual(1);
 
       await withReader(dir, async (reader) => {

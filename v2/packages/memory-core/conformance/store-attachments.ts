@@ -255,7 +255,9 @@ export function registerStoreAttachmentsConformance(helpers: StoreAttachmentsHel
           expect(afterBatch.has(secretAtt.item_id)).toBe(false);
           const refreshedEmail = afterBatch.get(seeded.emailWithAttId);
           expect(refreshedEmail?.attachment_count).toBe(2);
-          const refreshedMap = new Map((refreshedEmail?.attachments ?? []).map((a) => [a.item_id, a]));
+          const refreshedMap = new Map(
+            (refreshedEmail?.attachments ?? []).map((a) => [a.item_id, a]),
+          );
           expect(refreshedMap.get(seeded.attInvoiceId)?.secure).toBe(false);
           expect(refreshedMap.get(seeded.attProposalId)?.secure).toBe(true);
         }

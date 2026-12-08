@@ -37,7 +37,8 @@ export const isTextScannedFile = (rel: string): boolean =>
   /\.(ts|tsx|mts|cts|js|mjs|cjs|sql|yaml|yml|md|json)$/.test(rel);
 export const isSrcFile = (rel: string): boolean => /(^|\/)src\//.test(rel) && isCodeFile(rel);
 export const isAuthoredCode = (rel: string): boolean =>
-  isCodeFile(rel) && (isSrcFile(rel) || /(^|\/)conformance\//.test(rel) || rel.startsWith('scripts/'));
+  isCodeFile(rel) &&
+  (isSrcFile(rel) || /(^|\/)conformance\//.test(rel) || rel.startsWith('scripts/'));
 export const isTestOrConformance = (rel: string): boolean =>
   /(^|\/)(test|conformance)\//.test(rel) || /\.test\.ts$/.test(rel);
 export const isProductScope = (rel: string): boolean =>

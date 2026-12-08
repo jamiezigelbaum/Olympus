@@ -112,7 +112,9 @@ export function runChecks(options: CheckOptions): CheckReport {
       const rule9 = prepareRule9File({ rootDir, rel, owner, sf, rawLines, numberOkByPackage, add });
 
       const checkRule4 =
-        sourceIds.length > 0 && rel.startsWith('packages/') && rel !== 'packages/memory-core/src/connectors/registry.ts';
+        sourceIds.length > 0 &&
+        rel.startsWith('packages/') &&
+        rel !== 'packages/memory-core/src/connectors/registry.ts';
       const checkRule5 =
         modelTokens.length > 0 &&
         !rel.startsWith('packages/models/src/providers/') &&
@@ -188,10 +190,15 @@ if (isMain) {
     const { runBoundarySelfTest } = await import('./check-boundaries-selftest.ts');
     process.exit(runBoundarySelfTest(runChecks) ? 0 : 1);
   }
-  const report = runChecks({ rootDir: args.rootDir, asksPath: args.asksPath, checksumsPath: args.checksumsPath });
+  const report = runChecks({
+    rootDir: args.rootDir,
+    asksPath: args.asksPath,
+    checksumsPath: args.checksumsPath,
+  });
   for (const note of report.notes) console.log(note);
   for (const warn of report.warnings) console.warn(warn);
-  for (const b of report.breaches) console.error(`rule ${b.rule}: ${b.path}:${b.line}: ${b.reason}`);
+  for (const b of report.breaches)
+    console.error(`rule ${b.rule}: ${b.path}:${b.line}: ${b.reason}`);
   if (report.breaches.length > 0) {
     console.error(`check-boundaries failed with ${report.breaches.length} breach(es).`);
     process.exit(1);

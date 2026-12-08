@@ -32,7 +32,8 @@ export function checkImportEdges(params: {
 
   for (const edge of edges) {
     if (edge.isDynamicUnresolved) {
-      if (rel !== 'testkit.ts') add(1, rel, edge.line, 'unresolved dynamic import/require at v2 boundary');
+      if (rel !== 'testkit.ts')
+        add(1, rel, edge.line, 'unresolved dynamic import/require at v2 boundary');
       continue;
     }
     const spec = edge.specifier!;
@@ -65,7 +66,10 @@ export function checkImportEdges(params: {
       if (importedPkg && importedPkg !== 'memory-core') {
         add(2, rel, edge.line, `memory-core must not import workspace package "${importedPkg}"`);
       }
-      if (resolvedRel && (resolvedRel.startsWith('connectors/') || resolvedRel.startsWith('tools/'))) {
+      if (
+        resolvedRel &&
+        (resolvedRel.startsWith('connectors/') || resolvedRel.startsWith('tools/'))
+      ) {
         add(2, rel, edge.line, `memory-core must not import "${resolvedRel}"`);
       }
       if (
@@ -79,8 +83,19 @@ export function checkImportEdges(params: {
     }
 
     const coreName = owner?.startsWith('packages/') ? owner.slice('packages/'.length) : null;
-    if (coreName && CORE_PACKAGES.has(coreName) && importedPkg && SIDE_PACKAGES.has(importedPkg) && !edge.isTypeOnly) {
-      add(2, rel, edge.line, `core package "${coreName}" value-imports side package "${importedPkg}" (must be type-only)`);
+    if (
+      coreName &&
+      CORE_PACKAGES.has(coreName) &&
+      importedPkg &&
+      SIDE_PACKAGES.has(importedPkg) &&
+      !edge.isTypeOnly
+    ) {
+      add(
+        2,
+        rel,
+        edge.line,
+        `core package "${coreName}" value-imports side package "${importedPkg}" (must be type-only)`,
+      );
     }
 
     if (isSurface) {
@@ -88,16 +103,27 @@ export function checkImportEdges(params: {
         add(2, rel, edge.line, `surface imports database driver "${spec}"`);
       } else if (!edge.isTypeOnly) {
         const directStore =
-          /(^|\/)store(\/|\.ts|$)/.test(spec) || (resolvedRel !== null && resolvedRel.includes('/store/'));
+          /(^|\/)store(\/|\.ts|$)/.test(spec) ||
+          (resolvedRel !== null && resolvedRel.includes('/store/'));
         if (directStore) {
-          add(2, rel, edge.line, `surface imports store "${spec}" (surfaces must call /v1 API only)`);
+          add(
+            2,
+            rel,
+            edge.line,
+            `surface imports store "${spec}" (surfaces must call /v1 API only)`,
+          );
         } else {
           const targetFile = resolveExistingRelFile(rootDir, rel, spec, knownFiles);
           const transitiveHit = targetFile
             ? moduleReExportsStorage(targetFile, rootDir, edgesByFile, knownFiles)
             : null;
           if (transitiveHit) {
-            add(2, rel, edge.line, `surface value-imports barrel "${spec}" re-exporting storage ("${transitiveHit}")`);
+            add(
+              2,
+              rel,
+              edge.line,
+              `surface value-imports barrel "${spec}" re-exporting storage ("${transitiveHit}")`,
+            );
           }
         }
       }
@@ -105,9 +131,15 @@ export function checkImportEdges(params: {
 
     if (isConnectorProd) {
       const isPublicCore = spec === '@olympus/memory-core';
-      const isOwnFile = resolvedRel !== null && (resolvedRel === owner || resolvedRel.startsWith(`${owner}/`));
+      const isOwnFile =
+        resolvedRel !== null && (resolvedRel === owner || resolvedRel.startsWith(`${owner}/`));
       if (!isPublicCore && !isOwnFile) {
-        add(2, rel, edge.line, `connector "${owner}" imports "${spec}" (only "@olympus/memory-core" and its own files are allowed)`);
+        add(
+          2,
+          rel,
+          edge.line,
+          `connector "${owner}" imports "${spec}" (only "@olympus/memory-core" and its own files are allowed)`,
+        );
       }
     }
   }
@@ -119,13 +151,19 @@ export function checkConnectorFetchNode(
   line: number,
   add: AddBreach,
 ): void {
-  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'fetch') {
+  if (
+    ts.isCallExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === 'fetch'
+  ) {
     add(2, rel, line, 'connector calls global fetch() (must use ctx.http)');
   } else if (
     ts.isPropertyAccessExpression(node) &&
     node.name.text === 'fetch' &&
     ts.isIdentifier(node.expression) &&
-    (node.expression.text === 'globalThis' || node.expression.text === 'window' || node.expression.text === 'self')
+    (node.expression.text === 'globalThis' ||
+      node.expression.text === 'window' ||
+      node.expression.text === 'self')
   ) {
     add(2, rel, line, `connector accesses ${node.expression.text}.fetch (must use ctx.http)`);
   }

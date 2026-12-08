@@ -2,11 +2,7 @@
 // (L0 Amendments 6 & 9). Split from conformance/store.ts to stay well under 800 lines.
 
 import { expect, test, withTempDir } from '../../../testkit.ts';
-import type {
-  ChunkMemberInput,
-  Store,
-  UpsertChunkInput,
-} from '../src/contracts/store.ts';
+import type { ChunkMemberInput, Store, UpsertChunkInput } from '../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../src/limits.ts';
 import {
   LEVEL_PRIVATE,
@@ -29,11 +25,7 @@ export interface StoreIsolationHelpers {
   readonly makeStore: StoreFactory;
   readonly makeOptions: () => StoreFactoryOptions;
   readonly seedAccount: (store: Store) => Promise<string>;
-  readonly settlePrivateViaJudge: (
-    store: Store,
-    itemId: string,
-    bodyHash: string,
-  ) => Promise<void>;
+  readonly settlePrivateViaJudge: (store: Store, itemId: string, bodyHash: string) => Promise<void>;
 }
 
 const VEC_SURVIVOR = new Float32Array([1, 0, 0, 0]);
@@ -369,9 +361,7 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
           });
           expect(
             afterFtsOrig.hits.map((h) => ({ item_id: h.item_id, chunk_id: h.chunk_id })),
-          ).toEqual(
-            beforeFtsOrig.hits.map((h) => ({ item_id: h.item_id, chunk_id: h.chunk_id })),
-          );
+          ).toEqual(beforeFtsOrig.hits.map((h) => ({ item_id: h.item_id, chunk_id: h.chunk_id })));
           const afterFtsAborted = await store.searchFts(privateScope, {
             query: abortedToken,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,

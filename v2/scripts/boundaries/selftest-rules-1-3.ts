@@ -21,7 +21,11 @@ export const RULES_1_3_MUST_CATCH: readonly MustCatchCase[] = [
     label: 'surface importing barrel that re-exports store (relative and @olympus/)',
     minCount: 2,
     setup: (dir) => {
-      writeFixture(dir, 'packages/memory-core/src/barrel.ts', "export { ok } from './store/db.ts';\n");
+      writeFixture(
+        dir,
+        'packages/memory-core/src/barrel.ts',
+        "export { ok } from './store/db.ts';\n",
+      );
       writeFixture(dir, 'packages/memory-core/src/index.ts', "export { ok } from './barrel.ts';\n");
       writeFixture(
         dir,
@@ -110,7 +114,8 @@ export const RULES_1_3_MUST_CATCH: readonly MustCatchCase[] = [
   },
   {
     rule: 3,
-    label: 'other mutating SQL, ATTACH, disallowed PRAGMAs, and non-builtin SQLite driver in tools/migrate-v1/src/read/ caught',
+    label:
+      'other mutating SQL, ATTACH, disallowed PRAGMAs, and non-builtin SQLite driver in tools/migrate-v1/src/read/ caught',
     minCount: 11,
     setup: (dir) => {
       writeFixture(
@@ -126,7 +131,7 @@ export const RULES_1_3_MUST_CATCH: readonly MustCatchCase[] = [
           "  'CREATE TABLE tmp (id INTEGER)',",
           "  'ALTER TABLE items ADD COLUMN x TEXT',",
           "  'DROP TABLE items',",
-          "  \"ATTACH DATABASE 'other.sqlite' AS other\",",
+          '  "ATTACH DATABASE \'other.sqlite\' AS other",',
           "  'PRAGMA journal_mode = WAL',",
           "  'PRAGMA query_only = OFF',",
           "  'SELECT id FROM items; INSERT INTO items (id) VALUES (1)',",

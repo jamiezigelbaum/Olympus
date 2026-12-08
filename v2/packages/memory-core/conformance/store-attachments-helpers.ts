@@ -17,7 +17,11 @@ export const INVOICE_CANARY = 'CONFIDENTIAL_INVOICE_AMOUNT_42000';
 export const PROPOSAL_CANARY = 'CONFIDENTIAL_PROPOSAL_TERMS_OMEGA';
 export const JUDGED_SECURE_CANARY = 'CONFIDENTIAL_BOARD_MEMO_GAMMA';
 
-export async function settleSecureViaJudge(store: Store, itemId: string, bodyHash: string): Promise<void> {
+export async function settleSecureViaJudge(
+  store: Store,
+  itemId: string,
+  bodyHash: string,
+): Promise<void> {
   const verdict = await store.recordJudgeVerdict({
     item_id: itemId,
     judged_hash: bodyHash,

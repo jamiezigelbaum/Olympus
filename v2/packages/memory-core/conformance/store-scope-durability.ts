@@ -29,7 +29,11 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
         });
 
         expect(() =>
-          createElevatedReadScope({ maxLevel: LEVEL_SECRET as never, callerId: 'bad', reason: 'secret' }),
+          createElevatedReadScope({
+            maxLevel: LEVEL_SECRET as never,
+            callerId: 'bad',
+            reason: 'secret',
+          }),
         ).toThrow();
 
         const secureWrite = await store.upsertItem({
@@ -132,7 +136,9 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
         await settlePrivateViaJudge(store, itemRes.item_id, 'hash-tax');
 
         const privateScope = createPrivateReadScope('conformance-r40');
-        expect((await store.getItem(privateScope, itemRes.item_id))?.body_text).toBe('Private until folder rule raises it');
+        expect((await store.getItem(privateScope, itemRes.item_id))?.body_text).toBe(
+          'Private until folder rule raises it',
+        );
 
         const ruleRes = await store.upsertOwnerRule({
           target_kind: 'folder',
@@ -202,7 +208,9 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
         expect(reopened?.id).toBe(itemRes.item_id);
         expect(reopened?.body_text).toBe('Must survive reopen');
         expect((await store2.getChange(change.id))?.id).toBe(change.id);
-        expect((await store2.getDailySpending('synthetic-bucket', '2026-01-05')).total_microusd).toBe(1000);
+        expect(
+          (await store2.getDailySpending('synthetic-bucket', '2026-01-05')).total_microusd,
+        ).toBe(1000);
       } finally {
         await store2.close();
       }
@@ -225,7 +233,10 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
         });
 
         const now = Date.UTC(2026, 0, 6);
-        const pending = await store.nextPendingWork('extract', { limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT, now_ms: now });
+        const pending = await store.nextPendingWork('extract', {
+          limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+          now_ms: now,
+        });
         expect(pending.some((p) => p.item_id === itemRes.item_id)).toBe(true);
 
         let lastFailure;
@@ -238,7 +249,11 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
           });
         }
         expect(lastFailure?.parked).toBe(true);
-        expect((await store.listWorkFailures({ stage: 'extract', parked: true })).some((f) => f.item_id === itemRes.item_id)).toBe(true);
+        expect(
+          (await store.listWorkFailures({ stage: 'extract', parked: true })).some(
+            (f) => f.item_id === itemRes.item_id,
+          ),
+        ).toBe(true);
       } finally {
         await store.close();
       }

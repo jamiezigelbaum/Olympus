@@ -678,9 +678,7 @@ export interface Store {
   //   `changes` row (before and after worked out by the Store) in the same transaction and
   //   returns `change_id`.
   // - `undoOwnerRuleChange` restores the rule and marks the change undone in one transaction.
-  upsertOwnerRule(
-    input: UpsertOwnerRuleInput,
-  ): Promise<{
+  upsertOwnerRule(input: UpsertOwnerRuleInput): Promise<{
     readonly rule: OwnerRule;
     readonly affected_item_count: number;
     readonly change_id?: string;

@@ -42,12 +42,21 @@ export function createRule8Tracker(): Rule8Tracker {
       if (isAuthoredCode(rel)) {
         const lineCount = countPhysicalLines(raw);
         if (lineCount > FILE_FAIL_LINES) {
-          add(8, rel, lineCount, `file has ${lineCount} lines (exceeds hard limit of ${FILE_FAIL_LINES})`);
+          add(
+            8,
+            rel,
+            lineCount,
+            `file has ${lineCount} lines (exceeds hard limit of ${FILE_FAIL_LINES})`,
+          );
         } else if (lineCount > FILE_WARN_LINES && isSrcFile(rel)) {
-          warnings.push(`rule 8 (note): ${rel}: ${lineCount} lines (> ${FILE_WARN_LINES}, list for split-or-keep)`);
+          warnings.push(
+            `rule 8 (note): ${rel}: ${lineCount} lines (> ${FILE_WARN_LINES}, list for split-or-keep)`,
+          );
         }
         if (isSrcFile(rel) && owner) {
-          const map = owner.startsWith('connectors/') ? connectorSrcLineCounts : packageSrcLineCounts;
+          const map = owner.startsWith('connectors/')
+            ? connectorSrcLineCounts
+            : packageSrcLineCounts;
           map.set(owner, (map.get(owner) ?? 0) + lineCount);
         }
       }
@@ -56,16 +65,28 @@ export function createRule8Tracker(): Rule8Tracker {
     finalize(rootDir, add) {
       for (const [pkg, ceiling] of Object.entries(PACKAGE_CEILINGS)) {
         const total = packageSrcLineCounts.get(pkg) ?? 0;
-        if (total > ceiling) add(8, pkg, total, `package src/ has ${total} lines (exceeds ceiling ${ceiling})`);
+        if (total > ceiling)
+          add(8, pkg, total, `package src/ has ${total} lines (exceeds ceiling ${ceiling})`);
       }
       for (const [conn, total] of connectorSrcLineCounts.entries()) {
         if (total > CONNECTOR_FAIL_LINES) {
-          add(8, conn, total, `connector src/ has ${total} lines (exceeds ceiling ${CONNECTOR_FAIL_LINES})`);
+          add(
+            8,
+            conn,
+            total,
+            `connector src/ has ${total} lines (exceeds ceiling ${CONNECTOR_FAIL_LINES})`,
+          );
         } else if (total > CONNECTOR_NOTE_LINES) {
           const hasNotes =
             existsSync(join(rootDir, conn, 'PROVIDER_NOTES.md')) ||
             existsSync(join(rootDir, conn, 'provider-notes.md'));
-          if (!hasNotes) add(8, conn, total, `connector src/ has ${total} lines (> ${CONNECTOR_NOTE_LINES}) without PROVIDER_NOTES.md`);
+          if (!hasNotes)
+            add(
+              8,
+              conn,
+              total,
+              `connector src/ has ${total} lines (> ${CONNECTOR_NOTE_LINES}) without PROVIDER_NOTES.md`,
+            );
         }
       }
     },

@@ -63,7 +63,8 @@ export const RULES_4_10_MUST_CATCH: readonly MustCatchCase[] = [
   },
   {
     rule: 7,
-    label: 'JSON ask file bans question and follow_up.question text while ignoring filter source id',
+    label:
+      'JSON ask file bans question and follow_up.question text while ignoring filter source id',
     minCount: 2,
     setup: (dir) => {
       const asksFile = join(dir, 'asks.practice.json');
@@ -172,7 +173,8 @@ export const RULES_4_10_MUST_CATCH: readonly MustCatchCase[] = [
   },
   {
     rule: 9,
-    label: 'DEFAULT_LIMITS import, renamed re-export, and property/bracket read in product code (A8)',
+    label:
+      'DEFAULT_LIMITS import, renamed re-export, and property/bracket read in product code (A8)',
     minCount: 5,
     setup: (dir) => {
       writeFixture(
@@ -198,7 +200,8 @@ export const RULES_4_10_MUST_CATCH: readonly MustCatchCase[] = [
   },
   {
     rule: 9,
-    label: 'no fallback (?? DEFAULT_LIMITS) and optional limits?: / Limits | undefined in product deps (A8)',
+    label:
+      'no fallback (?? DEFAULT_LIMITS) and optional limits?: / Limits | undefined in product deps (A8)',
     minCount: 4,
     setup: (dir) => {
       writeFixture(

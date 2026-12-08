@@ -73,9 +73,15 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         for (const scope of [privateScope, elevatedScope]) {
           expect(await store.getItem(scope, secretRes.item_id)).toBeNull();
           expect(await store.getChunksForItem(scope, secretRes.item_id)).toHaveLength(0);
-          const ftsNew = await store.searchFts(scope, { query: SCRIPTED_SECRET_CANARY, limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT });
+          const ftsNew = await store.searchFts(scope, {
+            query: SCRIPTED_SECRET_CANARY,
+            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
+          });
           expect(ftsNew.hits.some((h) => h.item_id === secretRes.item_id)).toBe(false);
-          const ftsOld = await store.searchFts(scope, { query: 'CLEAN_PRE_SECRET_MARKER', limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT });
+          const ftsOld = await store.searchFts(scope, {
+            query: 'CLEAN_PRE_SECRET_MARKER',
+            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
+          });
           expect(ftsOld.hits.some((h) => h.item_id === secretRes.item_id)).toBe(false);
         }
 

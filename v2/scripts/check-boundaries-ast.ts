@@ -5,10 +5,7 @@
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 
-export const BUILTIN_SQLITE_DRIVER_PACKAGES = new Set([
-  'bun:sqlite',
-  'node:sqlite',
-]);
+export const BUILTIN_SQLITE_DRIVER_PACKAGES = new Set(['bun:sqlite', 'node:sqlite']);
 
 export const SQL_DRIVER_PACKAGES = new Set([
   ...BUILTIN_SQLITE_DRIVER_PACKAGES,
@@ -216,7 +213,14 @@ export function resolveExistingRelFile(
   }
   const base = resolveImportRelativeToV2(rootDir, relFile, spec);
   if (base === null || base.startsWith('..')) return null;
-  for (const c of [base, `${base}.ts`, `${base}.mts`, `${base}.js`, `${base}/index.ts`, `${base}/index.js`]) {
+  for (const c of [
+    base,
+    `${base}.ts`,
+    `${base}.mts`,
+    `${base}.js`,
+    `${base}/index.ts`,
+    `${base}/index.js`,
+  ]) {
     if (knownFiles.has(c)) return c;
   }
   return null;
@@ -302,7 +306,10 @@ export function isSafeNumericLiteral(node: ts.NumericLiteral, value: number, rel
     }
     if (ts.isPropertyAccessExpression(callee)) {
       const m = callee.name.text;
-      if ((m === 'toString' || m === 'padStart' || m === 'padEnd') && parent.arguments[0] === node) {
+      if (
+        (m === 'toString' || m === 'padStart' || m === 'padEnd') &&
+        parent.arguments[0] === node
+      ) {
         return true;
       }
     }
@@ -352,7 +359,11 @@ export function isSafeNumericLiteral(node: ts.NumericLiteral, value: number, rel
   if (rel === 'packages/memory-core/src/types.ts') {
     let cur: ts.Node | undefined = parent;
     while (cur) {
-      if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && cur.name.text.startsWith('LEVEL_')) {
+      if (
+        ts.isVariableDeclaration(cur) &&
+        ts.isIdentifier(cur.name) &&
+        cur.name.text.startsWith('LEVEL_')
+      ) {
         return true;
       }
       if (
@@ -494,11 +505,19 @@ export function findSqlViolation(text: string, allowReadOnly: boolean): string |
 
 export function matchedMethodReference(node: ts.Node, names: ReadonlySet<string>): string | null {
   if (ts.isPropertyAccessExpression(node) && names.has(node.name.text)) return node.name.text;
-  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && names.has(node.expression.text)) {
+  if (
+    ts.isCallExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    names.has(node.expression.text)
+  ) {
     return node.expression.text;
   }
   if (ts.isBindingElement(node)) {
-    if (node.propertyName && ts.isIdentifier(node.propertyName) && names.has(node.propertyName.text)) {
+    if (
+      node.propertyName &&
+      ts.isIdentifier(node.propertyName) &&
+      names.has(node.propertyName.text)
+    ) {
       return node.propertyName.text;
     }
     if (!node.propertyName && ts.isIdentifier(node.name) && names.has(node.name.text)) {
@@ -519,7 +538,10 @@ type SqlStringNode = ts.StringLiteral | ts.NoSubstitutionTemplateLiteral | ts.Te
 function isDirectSqlCallArg(node: SqlStringNode): boolean {
   const parent = node.parent;
   if (!parent || !ts.isCallExpression(parent) || parent.arguments[0] !== node) return false;
-  return ts.isPropertyAccessExpression(parent.expression) && SQL_CALL_METHODS.has(parent.expression.name.text);
+  return (
+    ts.isPropertyAccessExpression(parent.expression) &&
+    SQL_CALL_METHODS.has(parent.expression.name.text)
+  );
 }
 
 function looksLikeSqlText(text: string): boolean {
@@ -530,7 +552,11 @@ interface DecodedSegment {
   readonly chars: readonly { readonly ch: string; readonly pos: number }[];
 }
 
-function decodeJsLiteralSegment(raw: string, startPos: number, isTemplate: boolean): DecodedSegment {
+function decodeJsLiteralSegment(
+  raw: string,
+  startPos: number,
+  isTemplate: boolean,
+): DecodedSegment {
   const chars: { ch: string; pos: number }[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i]!;
@@ -568,10 +594,14 @@ function extractSqlSegments(sf: ts.SourceFile, node: SqlStringNode): readonly De
   }
   const out: DecodedSegment[] = [];
   const headStart = node.head.getStart(sf) + 1;
-  out.push(decodeJsLiteralSegment(sf.text.slice(headStart, node.head.getEnd() - 2), headStart, true));
+  out.push(
+    decodeJsLiteralSegment(sf.text.slice(headStart, node.head.getEnd() - 2), headStart, true),
+  );
   for (const span of node.templateSpans) {
     const litStart = span.literal.getStart(sf) + 1;
-    const litEnd = ts.isTemplateTail(span.literal) ? span.literal.getEnd() - 1 : span.literal.getEnd() - 2;
+    const litEnd = ts.isTemplateTail(span.literal)
+      ? span.literal.getEnd() - 1
+      : span.literal.getEnd() - 2;
     out.push(decodeJsLiteralSegment(sf.text.slice(litStart, litEnd), litStart, true));
   }
   return out;
@@ -582,8 +612,12 @@ const isSqlIdentOrDot = (ch: string | undefined): boolean =>
 const isSqlNumberPrefix = (ch: string | undefined): boolean =>
   ch !== undefined && /[a-zA-Z0-9_.$:?]/.test(ch);
 
-export function findSqlIntegerViolations(sf: ts.SourceFile, node: SqlStringNode): readonly SqlIntegerHit[] {
-  const combined = staticStringValue(node) ?? (ts.isTemplateExpression(node) ? templateSqlText(node) : '');
+export function findSqlIntegerViolations(
+  sf: ts.SourceFile,
+  node: SqlStringNode,
+): readonly SqlIntegerHit[] {
+  const combined =
+    staticStringValue(node) ?? (ts.isTemplateExpression(node) ? templateSqlText(node) : '');
   if (!isDirectSqlCallArg(node) && !looksLikeSqlText(combined)) return [];
 
   const hits: SqlIntegerHit[] = [];

@@ -226,8 +226,14 @@ export function mergeLimitsOverrides(
     }
   }
   if (approvedRaises !== undefined) {
-    if (approvedRaises === null || typeof approvedRaises !== 'object' || Array.isArray(approvedRaises)) {
-      throw new Error('approvedRaises must be a mapping of limit names to non-negative integer values');
+    if (
+      approvedRaises === null ||
+      typeof approvedRaises !== 'object' ||
+      Array.isArray(approvedRaises)
+    ) {
+      throw new Error(
+        'approvedRaises must be a mapping of limit names to non-negative integer values',
+      );
     }
   }
 
@@ -284,13 +290,15 @@ export function mergeLimitsOverrides(
   }
 
   const values = Object.freeze(merged) as Limits;
-  const entries: ResolvedLimitEntry[] = (Object.keys(DEFAULT_LIMITS) as LimitName[]).map((name) => ({
-    name,
-    value: values[name],
-    defaultValue: DEFAULT_LIMITS[name],
-    overridden: name in appliedOverrides,
-    requiresOwnerTapToRaise: OWNER_TAP_TO_RAISE_LIMITS.has(name),
-  }));
+  const entries: ResolvedLimitEntry[] = (Object.keys(DEFAULT_LIMITS) as LimitName[]).map(
+    (name) => ({
+      name,
+      value: values[name],
+      defaultValue: DEFAULT_LIMITS[name],
+      overridden: name in appliedOverrides,
+      requiresOwnerTapToRaise: OWNER_TAP_TO_RAISE_LIMITS.has(name),
+    }),
+  );
 
   return {
     values,

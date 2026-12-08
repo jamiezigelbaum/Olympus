@@ -13,7 +13,11 @@ export function runPassSelfTests(
 
   // 1. Clean tree + must-pass cases (E safe places, H identifier non-match, D.3 test/conformance, A.4/A.5 allowed callers, inline type import)
   const cleanDir = makeCleanTree(tempRoot, 'clean');
-  writeFixture(cleanDir, 'connectors/files/src/index.ts', "import type { Connector } from '@olympus/memory-core';\nimport { helper } from './helper.ts';\nexport type C = Connector;\nexport { helper };\n");
+  writeFixture(
+    cleanDir,
+    'connectors/files/src/index.ts',
+    "import type { Connector } from '@olympus/memory-core';\nimport { helper } from './helper.ts';\nexport type C = Connector;\nexport { helper };\n",
+  );
   writeFixture(cleanDir, 'connectors/files/src/helper.ts', 'export const helper = 1;\n');
   writeFixture(
     cleanDir,
@@ -61,8 +65,13 @@ export function runPassSelfTests(
   );
 
   const cleanReport = runChecks({ rootDir: cleanDir });
-  if (cleanReport.breaches.length === 0 && cleanReport.numberOkByPackage['packages/olympus'] === 1) {
-    console.log('SELF-TEST PASS [clean tree + safe places + allowed callers]: 0 breaches (number-ok tracked: packages/olympus=1)');
+  if (
+    cleanReport.breaches.length === 0 &&
+    cleanReport.numberOkByPackage['packages/olympus'] === 1
+  ) {
+    console.log(
+      'SELF-TEST PASS [clean tree + safe places + allowed callers]: 0 breaches (number-ok tracked: packages/olympus=1)',
+    );
   } else {
     ok = false;
     console.error('SELF-TEST FAIL [clean tree]: unexpected result:', cleanReport);
@@ -86,10 +95,15 @@ export function runPassSelfTests(
   );
   const migratorReadReport = runChecks({ rootDir: migratorReadDir });
   if (migratorReadReport.breaches.length === 0) {
-    console.log('SELF-TEST PASS [rule 3 — migrator read/ SELECT + PRAGMA query_only + built-in SQLite drivers]: 0 breaches');
+    console.log(
+      'SELF-TEST PASS [rule 3 — migrator read/ SELECT + PRAGMA query_only + built-in SQLite drivers]: 0 breaches',
+    );
   } else {
     ok = false;
-    console.error('SELF-TEST FAIL [rule 3 — migrator read/ pass case]: unexpected breaches:', migratorReadReport.breaches);
+    console.error(
+      'SELF-TEST FAIL [rule 3 — migrator read/ pass case]: unexpected breaches:',
+      migratorReadReport.breaches,
+    );
   }
 
   // 1c. Rule 3 proving-ground exemptions: SELECT/PRAGMA query_only in grader/test/ & m0/, and built-in driver + writes in archive/v1-writer.ts pass
@@ -102,7 +116,7 @@ export function runPassSelfTests(
       'export function writeFixtureStore(path: string) {',
       '  const db = new Database(path);',
       "  db.exec('PRAGMA journal_mode = DELETE; CREATE TABLE items (id TEXT PRIMARY KEY);');",
-      "  db.exec(\"INSERT INTO items (id) VALUES ('item-1')\");",
+      '  db.exec("INSERT INTO items (id) VALUES (\'item-1\')");',
       '  return db;',
       '}',
     ].join('\n') + '\n',
@@ -134,10 +148,15 @@ export function runPassSelfTests(
   );
   const pgPassReport = runChecks({ rootDir: pgPassDir });
   if (pgPassReport.breaches.length === 0) {
-    console.log('SELF-TEST PASS [rule 3 — archive/v1-writer.ts write + grader/test/ & m0/ SELECT/PRAGMA query_only]: 0 breaches');
+    console.log(
+      'SELF-TEST PASS [rule 3 — archive/v1-writer.ts write + grader/test/ & m0/ SELECT/PRAGMA query_only]: 0 breaches',
+    );
   } else {
     ok = false;
-    console.error('SELF-TEST FAIL [rule 3 — proving-ground pass case]: unexpected breaches:', pgPassReport.breaches);
+    console.error(
+      'SELF-TEST FAIL [rule 3 — proving-ground pass case]: unexpected breaches:',
+      pgPassReport.breaches,
+    );
   }
 
   // 1d. Rule 7 JSON asks: filter values (source ids, dates, names) do not become banned strings
@@ -179,10 +198,15 @@ export function runPassSelfTests(
   );
   const jsonAsksPassReport = runChecks({ rootDir: jsonAsksPassDir, asksPath: jsonAsksPassFile });
   if (jsonAsksPassReport.breaches.length === 0) {
-    console.log('SELF-TEST PASS [rule 7 — JSON ask filter source id/date/name not banned]: 0 breaches');
+    console.log(
+      'SELF-TEST PASS [rule 7 — JSON ask filter source id/date/name not banned]: 0 breaches',
+    );
   } else {
     ok = false;
-    console.error('SELF-TEST FAIL [rule 7 — JSON ask filter pass case]: unexpected breaches:', jsonAsksPassReport.breaches);
+    console.error(
+      'SELF-TEST FAIL [rule 7 — JSON ask filter pass case]: unexpected breaches:',
+      jsonAsksPassReport.breaches,
+    );
   }
 
   // 1e. Rule 9 SQL integers in store/**: level values (10, 20, 30), bound parameters (LIMIT ?), <= 2, and // number-ok pass
@@ -201,11 +225,19 @@ export function runPassSelfTests(
     ].join('\n') + '\n',
   );
   const sqlNumbersPassReport = runChecks({ rootDir: sqlNumbersPassDir });
-  if (sqlNumbersPassReport.breaches.length === 0 && sqlNumbersPassReport.numberOkByPackage['packages/memory-core'] === 1) {
-    console.log('SELF-TEST PASS [rule 9 — SQL tier != 30, LIMIT ?, levels 10/20/30, and // number-ok pass]: 0 breaches');
+  if (
+    sqlNumbersPassReport.breaches.length === 0 &&
+    sqlNumbersPassReport.numberOkByPackage['packages/memory-core'] === 1
+  ) {
+    console.log(
+      'SELF-TEST PASS [rule 9 — SQL tier != 30, LIMIT ?, levels 10/20/30, and // number-ok pass]: 0 breaches',
+    );
   } else {
     ok = false;
-    console.error('SELF-TEST FAIL [rule 9 — SQL numbers pass case]: unexpected result:', sqlNumbersPassReport);
+    console.error(
+      'SELF-TEST FAIL [rule 9 — SQL numbers pass case]: unexpected result:',
+      sqlNumbersPassReport,
+    );
   }
 
   // 1f. Rule 9 DEFAULT_LIMITS allowed places: test, conformance, testkit.ts, proving-ground, and memory-core/src/index.ts re-export
@@ -237,10 +269,15 @@ export function runPassSelfTests(
   );
   const defaultLimitsPassReport = runChecks({ rootDir: defaultLimitsPassDir });
   if (defaultLimitsPassReport.breaches.length === 0) {
-    console.log('SELF-TEST PASS [rule 9 — DEFAULT_LIMITS allowed in test, conformance, testkit, proving-ground, and index.ts re-export]: 0 breaches');
+    console.log(
+      'SELF-TEST PASS [rule 9 — DEFAULT_LIMITS allowed in test, conformance, testkit, proving-ground, and index.ts re-export]: 0 breaches',
+    );
   } else {
     ok = false;
-    console.error('SELF-TEST FAIL [rule 9 — DEFAULT_LIMITS pass case]: unexpected breaches:', defaultLimitsPassReport.breaches);
+    console.error(
+      'SELF-TEST FAIL [rule 9 — DEFAULT_LIMITS pass case]: unexpected breaches:',
+      defaultLimitsPassReport.breaches,
+    );
   }
 
   return ok;

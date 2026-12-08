@@ -2,7 +2,11 @@
 // Runs through v2/testkit.ts on both Bun and Node.
 
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import type { SecretScreen, SecretScreenInput, SecretScreenResult } from '../src/contracts/secret-screen.ts';
+import type {
+  SecretScreen,
+  SecretScreenInput,
+  SecretScreenResult,
+} from '../src/contracts/secret-screen.ts';
 import type {
   Store,
   StoreDeps,
@@ -25,11 +29,7 @@ import {
   runStoreExportsConformance,
 } from './store-walls.ts';
 
-export {
-  assertStoreModuleExports,
-  collectStoreModuleExportIssues,
-  runStoreExportsConformance,
-};
+export { assertStoreModuleExports, collectStoreModuleExportIssues, runStoreExportsConformance };
 
 export type StoreFactoryOptions = StoreDeps;
 
@@ -53,7 +53,9 @@ export function createScriptedSecretScreen(
   rulesVersion = 'scripted-v1',
 ): SecretScreen {
   const maskString = (s: string): string => s.split(canary).join('[REDACTED]');
-  const maskRecord = (rec: Readonly<Record<string, unknown>> | null): Readonly<Record<string, unknown>> | null => {
+  const maskRecord = (
+    rec: Readonly<Record<string, unknown>> | null,
+  ): Readonly<Record<string, unknown>> | null => {
     if (!rec) return null;
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(rec)) out[k] = typeof v === 'string' ? maskString(v) : v;
@@ -94,7 +96,11 @@ async function seedAccount(store: Store): Promise<string> {
   return account.id;
 }
 
-async function settlePrivateViaJudge(store: Store, itemId: string, bodyHash: string): Promise<void> {
+async function settlePrivateViaJudge(
+  store: Store,
+  itemId: string,
+  bodyHash: string,
+): Promise<void> {
   const verdict = await store.recordJudgeVerdict({
     item_id: itemId,
     judged_hash: bodyHash,

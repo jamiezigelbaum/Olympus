@@ -12,11 +12,7 @@ import {
   type ModelRouter,
   type ModelRunResult,
 } from '../src/contracts/model-provider.ts';
-import type {
-  CreateQueue,
-  QueueDeps,
-  SourceFreshnessErrorCode,
-} from '../src/contracts/queue.ts';
+import type { CreateQueue, QueueDeps, SourceFreshnessErrorCode } from '../src/contracts/queue.ts';
 import type { SortStage } from '../src/contracts/sort-stage.ts';
 import type {
   RecordJudgeVerdictInput,
@@ -75,10 +71,7 @@ function makeFastLimits(): Limits {
 
 function makeNoopModelRouter(): ModelRouter {
   return {
-    async run<J extends ModelJob>(
-      job: J,
-      _input: ModelJobInputMap[J],
-    ): Promise<ModelRunResult<J>> {
+    async run<J extends ModelJob>(job: J, _input: ModelJobInputMap[J]): Promise<ModelRunResult<J>> {
       throw new ModelCallError(`No scripted model for job "${job}"`, {
         kind: 'unavailable',
         provider: 'synthetic-provider',
@@ -132,7 +125,10 @@ function makeOnAskDescriptor(sourceId: string): SourceDescriptor {
 
 function buildDeps(
   harness: QueueConformanceHarness,
-  overrides: Partial<QueueDeps> & { readonly sortStage: SortStage; readonly elevatedScope: ReadScope },
+  overrides: Partial<QueueDeps> & {
+    readonly sortStage: SortStage;
+    readonly elevatedScope: ReadScope;
+  },
 ): QueueDeps {
   const connectors = overrides.connectors ?? [];
   return {
@@ -141,8 +137,7 @@ function buildDeps(
     extractors: overrides.extractors ?? [],
     sortStage: overrides.sortStage,
     connectorRegistry:
-      overrides.connectorRegistry ??
-      createConnectorRegistry(connectors.map((c) => c.descriptor)),
+      overrides.connectorRegistry ?? createConnectorRegistry(connectors.map((c) => c.descriptor)),
     credentialStore: overrides.credentialStore ?? harness.credentialStore,
     limits: overrides.limits ?? makeFastLimits(),
     elevatedScope: overrides.elevatedScope,
@@ -181,10 +176,7 @@ async function seedPendingItem(
   return { accountId: account.id, itemId: res.item_id };
 }
 
-export function runQueueConformance(
-  makeQueue: QueueConformanceFactory,
-  label = 'Queue',
-): void {
+export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 'Queue'): void {
   describe(`${label} conformance`, () => {
     test('D/A2: refuses an unminted elevatedScope and status() returns content-free counts', async () => {
       await withTempDir('olympus-queue-status-', async (dir) => {
@@ -280,9 +272,7 @@ export function runQueueConformance(
             },
           };
 
-          const queue = harness.createQueue(
-            buildDeps(harness, { sortStage, elevatedScope }),
-          );
+          const queue = harness.createQueue(buildDeps(harness, { sortStage, elevatedScope }));
           await queue.start();
           try {
             await waitUntil(async () => {

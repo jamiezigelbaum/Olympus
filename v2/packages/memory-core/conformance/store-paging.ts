@@ -181,16 +181,86 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
         const rangeStart = Date.UTC(2026, 4, 1, 12);
         const rangeEnd = Date.UTC(2026, 4, 7);
         const specs = [
-          { ext: 'm3', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 4) },
-          { ext: 'm1', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 2) },
-          { ext: 'm5', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 6) },
-          { ext: 'm2', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 3) },
-          { ext: 'm4', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 5) },
-          { ext: 'too-early', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 1) },
-          { ext: 'too-late', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 10) },
-          { ext: 'other-author', conv: convA.id, sender: bobId.id, person: bob.id, fromMe: false, ts: Date.UTC(2026, 4, 4, 1) },
-          { ext: 'other-conv', conv: convB.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 4, 2) },
-          { ext: 'from-owner', conv: convA.id, sender: null, person: null, fromMe: true, ts: Date.UTC(2026, 4, 4, 3) },
+          {
+            ext: 'm3',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 4),
+          },
+          {
+            ext: 'm1',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 2),
+          },
+          {
+            ext: 'm5',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 6),
+          },
+          {
+            ext: 'm2',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 3),
+          },
+          {
+            ext: 'm4',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 5),
+          },
+          {
+            ext: 'too-early',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 1),
+          },
+          {
+            ext: 'too-late',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 10),
+          },
+          {
+            ext: 'other-author',
+            conv: convA.id,
+            sender: bobId.id,
+            person: bob.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 4, 1),
+          },
+          {
+            ext: 'other-conv',
+            conv: convB.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 4, 2),
+          },
+          {
+            ext: 'from-owner',
+            conv: convA.id,
+            sender: null,
+            person: null,
+            fromMe: true,
+            ts: Date.UTC(2026, 4, 4, 3),
+          },
         ];
         const byExt: Record<string, string> = {};
         for (const s of specs) {
@@ -334,9 +404,7 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
 
           const scope = createPrivateReadScope('conformance-r10');
           const edges = await store.getReplyEdges(scope, [child.item_id]);
-          const edge = edges.find(
-            (e) => e.src_id === child.item_id && e.dst_id === parent.item_id,
-          );
+          const edge = edges.find((e) => e.src_id === child.item_id && e.dst_id === parent.item_id);
           expect(edge?.effective_tier).toBe(LEVEL_SECURE);
           expect(edge?.content_withheld).toBe(true);
 

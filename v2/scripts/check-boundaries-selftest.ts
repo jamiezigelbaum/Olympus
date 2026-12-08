@@ -5,11 +5,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  makeCleanTree,
-  runMustCatchCases,
-  writeFixture,
-} from './boundaries/selftest-fixtures.ts';
+import { makeCleanTree, runMustCatchCases, writeFixture } from './boundaries/selftest-fixtures.ts';
 import { runPassSelfTests } from './boundaries/selftest-pass.ts';
 import { RULES_1_3_MUST_CATCH } from './boundaries/selftest-rules-1-3.ts';
 import { RULES_4_10_MUST_CATCH } from './boundaries/selftest-rules-4-10.ts';

@@ -30,7 +30,11 @@ export function makeCleanTree(tempRoot: string, name: string): string {
     'packages/memory-core/src/limits.ts',
     'export const LIMITS_MAX_COUNT = 75;\nexport const DEFAULT_LIMITS = { LIST_DEFAULT_LIMIT: 20 } as const;\n',
   );
-  writeFixture(dir, 'packages/memory-core/src/connectors/registry.ts', 'export function createConnectorRegistry() { return {}; }\n');
+  writeFixture(
+    dir,
+    'packages/memory-core/src/connectors/registry.ts',
+    'export function createConnectorRegistry() { return {}; }\n',
+  );
   writeFixture(dir, 'packages/memory-core/src/store/db.ts', 'export const ok = true;\n');
   writeFixture(dir, 'packages/olympus/src/gate/scope.ts', 'export const ok = true;\n');
   writeFixture(dir, 'packages/olympus/src/surfaces/cli/main.ts', 'export const ok = true;\n');

@@ -102,7 +102,12 @@ export function prepareRule3File(params: {
       for (const b of edge.namedBindings) {
         if (b.imported === 'createElevatedReadScope' && !b.isTypeOnly) {
           elevatedAliases.add(b.local);
-          add(3, rel, edge.line, `${edge.kind === 'export' ? 're-exports' : 'imports'} createElevatedReadScope outside olympus/src/gate/**`);
+          add(
+            3,
+            rel,
+            edge.line,
+            `${edge.kind === 'export' ? 're-exports' : 'imports'} createElevatedReadScope outside olympus/src/gate/**`,
+          );
         }
       }
     }
@@ -138,9 +143,16 @@ export function checkRule3AstNode(
   }
 
   if (!ctx.allowElevatedScope && !ctx.inCoreIndex && !ctx.isChecker) {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && ctx.elevatedAliases.has(node.expression.text)) {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      ctx.elevatedAliases.has(node.expression.text)
+    ) {
       add(3, rel, line, 'calls createElevatedReadScope (maxLevel > 0) outside olympus/src/gate/**');
-    } else if (ts.isPropertyAccessExpression(node) && node.name.text === 'createElevatedReadScope') {
+    } else if (
+      ts.isPropertyAccessExpression(node) &&
+      node.name.text === 'createElevatedReadScope'
+    ) {
       add(3, rel, line, 'accesses createElevatedReadScope outside olympus/src/gate/**');
     } else if (
       (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) &&
@@ -152,12 +164,22 @@ export function checkRule3AstNode(
     }
   }
 
-  if (!ctx.allowImportSettled && !ctx.isChecker && matchedMethodReference(node, IMPORT_SETTLED_METHODS)) {
+  if (
+    !ctx.allowImportSettled &&
+    !ctx.isChecker &&
+    matchedMethodReference(node, IMPORT_SETTLED_METHODS)
+  ) {
     add(3, rel, line, 'references importSettledItem outside tools/migrate-v1/**');
   }
 
   if (!ctx.allowOwnerRuleWrite && !ctx.isChecker) {
     const ruleWrite = matchedMethodReference(node, OWNER_RULE_WRITE_METHODS);
-    if (ruleWrite) add(3, rel, line, `references ${ruleWrite} outside olympus/src/gate/** and tools/migrate-v1/**`);
+    if (ruleWrite)
+      add(
+        3,
+        rel,
+        line,
+        `references ${ruleWrite} outside olympus/src/gate/** and tools/migrate-v1/**`,
+      );
   }
 }

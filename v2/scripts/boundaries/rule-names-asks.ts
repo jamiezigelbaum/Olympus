@@ -23,9 +23,18 @@ const RULE_6_EXEMPT = new Set([
 // Constructed dynamically so this module itself holds zero banned tokens.
 const BANNED_OLD_PATTERNS: readonly { readonly regex: RegExp; readonly label: string }[] = [
   { regex: new RegExp(`\\b${['pers', 'onal'].join('')}\\b`, 'i'), label: 'old lowest-level name' },
-  { regex: new RegExp(`\\b${['clo', 'ud'].join('')}[ _-]?${['mod', 'el'].join('')}s?\\b`, 'i'), label: 'old private-model name' },
-  { regex: new RegExp(`\\b${['clo', 'ud'].join('')}[ _-]?${['age', 'nt'].join('')}s?\\b`, 'i'), label: 'old private-agent name' },
-  { regex: new RegExp(`\\b${['front', 'ier'].join('')}[ _-]${['clo', 'ud'].join('')}\\b`, 'i'), label: 'old frontier lane name' },
+  {
+    regex: new RegExp(`\\b${['clo', 'ud'].join('')}[ _-]?${['mod', 'el'].join('')}s?\\b`, 'i'),
+    label: 'old private-model name',
+  },
+  {
+    regex: new RegExp(`\\b${['clo', 'ud'].join('')}[ _-]?${['age', 'nt'].join('')}s?\\b`, 'i'),
+    label: 'old private-agent name',
+  },
+  {
+    regex: new RegExp(`\\b${['front', 'ier'].join('')}[ _-]${['clo', 'ud'].join('')}\\b`, 'i'),
+    label: 'old frontier lane name',
+  },
   { regex: /\bS[0-3]\b/, label: 'legacy S-code' },
 ];
 
@@ -56,7 +65,10 @@ export function collectSourceIds(rootDir: string): string[] {
   }
   const registryFile = join(rootDir, 'packages/memory-core/src/connectors/registry.ts');
   if (existsSync(registryFile)) {
-    const sf = parseSourceFile('packages/memory-core/src/connectors/registry.ts', readFileSync(registryFile, 'utf8'));
+    const sf = parseSourceFile(
+      'packages/memory-core/src/connectors/registry.ts',
+      readFileSync(registryFile, 'utf8'),
+    );
     const visit = (node: ts.Node): void => {
       if (
         ts.isPropertyAssignment(node) &&
@@ -81,7 +93,9 @@ export function collectModelAndProviderTokens(rootDir: string): string[] {
   const providersDir = join(rootDir, 'packages/models/src/providers');
   if (existsSync(providersDir)) {
     for (const file of walkFiles(providersDir)) {
-      const stem = toPosix(relative(providersDir, file)).split('/')[0]!.replace(/\.(ts|js|mjs)$/, '');
+      const stem = toPosix(relative(providersDir, file))
+        .split('/')[0]!
+        .replace(/\.(ts|js|mjs)$/, '');
       if (stem.length >= 3 && !ignoreGeneric.has(stem.toLowerCase())) tokens.add(stem);
       const text = readFileSync(file, 'utf8');
       let hm: RegExpExecArray | null;
@@ -96,7 +110,9 @@ export function collectModelAndProviderTokens(rootDir: string): string[] {
       for (const rawLine of readFileSync(file, 'utf8').split('\n')) {
         const line = rawLine.replace(/#.*$/, '').trim();
         if (!line) continue;
-        const field = /^(?:short_name|provider|provider_model_id)\s*:\s*['"]?([^'"\s]+)['"]?/i.exec(line);
+        const field = /^(?:short_name|provider|provider_model_id)\s*:\s*['"]?([^'"\s]+)['"]?/i.exec(
+          line,
+        );
         if (field && field[1]!.length >= 3 && !ignoreGeneric.has(field[1]!.toLowerCase())) {
           tokens.add(field[1]!);
         }
@@ -108,7 +124,11 @@ export function collectModelAndProviderTokens(rootDir: string): string[] {
   return [...tokens];
 }
 
-function collectQuestionStringsFromJson(value: unknown, out: string[], inQuestionContext: boolean): void {
+function collectQuestionStringsFromJson(
+  value: unknown,
+  out: string[],
+  inQuestionContext: boolean,
+): void {
   if (typeof value === 'string') {
     if (inQuestionContext) {
       const trimmed = value.trim();
@@ -148,12 +168,16 @@ export function collectAskStrings(asksPath: string): string[] {
   const asks: string[] = [];
   if (asksPath.toLowerCase().endsWith('.json')) {
     const parsed: unknown = JSON.parse(raw);
-    const isTopLevelStringList = Array.isArray(parsed) && parsed.every((x) => typeof x === 'string');
+    const isTopLevelStringList =
+      Array.isArray(parsed) && parsed.every((x) => typeof x === 'string');
     collectQuestionStringsFromJson(parsed, asks, isTopLevelStringList);
     return [...new Set(asks)];
   }
   for (const rawLine of raw.split('\n')) {
-    const cleaned = rawLine.replace(/^\s*[-*0-9.)#]+\s*/, '').replace(/^["']|["']$/g, '').trim();
+    const cleaned = rawLine
+      .replace(/^\s*[-*0-9.)#]+\s*/, '')
+      .replace(/^["']|["']$/g, '')
+      .trim();
     if (cleaned.length >= 16) asks.push(cleaned);
   }
   return [...new Set(asks)];
@@ -173,7 +197,12 @@ export function checkRule4AstNode(
     for (const sourceId of sourceIds) {
       const sid = sourceId.toLowerCase();
       if (lower === sid || lower.startsWith(`${sid}.`)) {
-        add(4, rel, line, `references source id "${sourceId}" outside connector folder and registry`);
+        add(
+          4,
+          rel,
+          line,
+          `references source id "${sourceId}" outside connector folder and registry`,
+        );
       }
     }
   }
@@ -200,19 +229,23 @@ export function checkRule5AstNode(
         const hit =
           lower === tok ||
           (staticStringValue(node) !== null &&
-            new RegExp(`(?:^|[^a-z0-9_-])${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9_-])`, 'i').test(text));
-        if (hit) add(5, rel, line, `references model or provider "${token}" outside models.yaml and providers/`);
+            new RegExp(
+              `(?:^|[^a-z0-9_-])${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9_-])`,
+              'i',
+            ).test(text));
+        if (hit)
+          add(
+            5,
+            rel,
+            line,
+            `references model or provider "${token}" outside models.yaml and providers/`,
+          );
       }
     }
   }
 }
 
-export function checkRule7AstNode(
-  node: ts.Node,
-  rel: string,
-  line: number,
-  add: AddBreach,
-): void {
+export function checkRule7AstNode(node: ts.Node, rel: string, line: number, add: AddBreach): void {
   if (ts.isIdentifier(node) && CLASSIFIER_NAMES.has(node.text)) {
     add(7, rel, line, `question-classifier identifier "${node.text}" found in src/`);
   } else if (ts.isRegularExpressionLiteral(node) && QUESTION_PATTERN_RE.test(node.text)) {
@@ -237,7 +270,11 @@ export function checkRule4Yaml(
   sourceIds: readonly string[],
   add: AddBreach,
 ): void {
-  if ((rel.endsWith('.yaml') || rel.endsWith('.yml')) && rel.startsWith('packages/') && sourceIds.length > 0) {
+  if (
+    (rel.endsWith('.yaml') || rel.endsWith('.yml')) &&
+    rel.startsWith('packages/') &&
+    sourceIds.length > 0
+  ) {
     for (let i = 0; i < rawLines.length; i += 1) {
       const vm = /:\s*['"]?([a-z0-9._-]+)['"]?\s*$/i.exec(rawLines[i]!.replace(/#.*$/, ''));
       if (!vm) continue;
@@ -245,18 +282,19 @@ export function checkRule4Yaml(
       for (const sourceId of sourceIds) {
         const sid = sourceId.toLowerCase();
         if (val === sid || val.startsWith(`${sid}.`)) {
-          add(4, rel, i + 1, `YAML references source id "${sourceId}" outside connector folder and registry`);
+          add(
+            4,
+            rel,
+            i + 1,
+            `YAML references source id "${sourceId}" outside connector folder and registry`,
+          );
         }
       }
     }
   }
 }
 
-export function checkRule6Lines(
-  rel: string,
-  rawLines: readonly string[],
-  add: AddBreach,
-): void {
+export function checkRule6Lines(rel: string, rawLines: readonly string[], add: AddBreach): void {
   if (!RULE_6_EXEMPT.has(rel)) {
     for (let i = 0; i < rawLines.length; i += 1) {
       const lineText = rawLines[i]!;
@@ -284,7 +322,9 @@ export function checkRule7AskText(
     for (const ask of askStrings) {
       const normAsk = ask.replace(/\s+/g, ' ').toLowerCase();
       if (normalizedFile.includes(normAsk)) {
-        const idx = rawLines.findIndex((l) => l.toLowerCase().includes(normAsk.slice(0, Math.min(24, normAsk.length))));
+        const idx = rawLines.findIndex((l) =>
+          l.toLowerCase().includes(normAsk.slice(0, Math.min(24, normAsk.length))),
+        );
         add(7, rel, idx >= 0 ? idx + 1 : 1, `contains practice ask text "${ask.slice(0, 48)}..."`);
       }
     }
