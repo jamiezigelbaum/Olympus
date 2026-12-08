@@ -1,0 +1,475 @@
+// Engine local loopback HTTP API types (`/v1/*`, Plan 5.2, 6, 11.8, 11.10, 11.11).
+// Reuses all verb and domain types from `@olympus/memory-core`; never restates them.
+
+import type {
+  AccountStatus,
+  AnswerInput,
+  AnswerResult,
+  ApprovalPromptRef,
+  CallerContext,
+  Level,
+  LimitName,
+  ListInput,
+  ListResult,
+  ModelJob,
+  ModelJobAssignment,
+  NormalizedBatch,
+  OwnerRule,
+  OwnerRuleTargetKind,
+  Person,
+  ReadInput,
+  ReadResult,
+  ResolvedLimitEntry,
+  SearchInput,
+  SearchResult,
+  SyncMode,
+  VerbOutcome,
+} from '@olympus/memory-core';
+
+// --- Canonical /v1 route paths ---
+
+export const ENGINE_V1_ROUTES = {
+  verbList: '/v1/verbs/list',
+  verbRead: '/v1/verbs/read',
+  verbSearch: '/v1/verbs/search',
+  verbAnswer: '/v1/verbs/answer',
+  manage: '/v1/manage',
+  approvals: '/v1/approvals',
+  approvalById: '/v1/approvals/:approval_id',
+  approvalDecide: '/v1/approvals/:approval_id/decide',
+  ingest: '/v1/ingest',
+  status: '/v1/status',
+  health: '/v1/health',
+  unlockStatus: '/v1/unlock/status',
+  unlockChallenge: '/v1/unlock/challenge',
+  unlockVerifyPasskey: '/v1/unlock/verify-passkey',
+  unlockVerifyPhrase: '/v1/unlock/verify-phrase',
+  unlockRevoke: '/v1/unlock/revoke',
+} as const;
+
+// --- Shared error envelope ---
+
+export type ApiErrorCode =
+  | 'unauthorized'
+  | 'forbidden'
+  | 'not_found'
+  | 'bad_request'
+  | 'unlock_required'
+  | 'fresh_touch_required'
+  | 'approval_required'
+  | 'spending_cap_reached'
+  | 'rate_limited'
+  | 'engine_unavailable'
+  | 'internal_error';
+
+export interface ApiErrorResponse {
+  readonly ok: false;
+  readonly error: {
+    readonly code: ApiErrorCode;
+    readonly message: string;
+    readonly detail?: Readonly<Record<string, unknown>>;
+  };
+}
+
+// --- /v1/verbs/{list,read,search,answer} ---
+
+export interface VerbListRequest {
+  readonly input: ListInput;
+  readonly caller: CallerContext;
+  readonly call_id?: string;
+}
+export type VerbListResponse = VerbOutcome<ListResult>;
+
+export interface VerbReadRequest {
+  readonly input: ReadInput;
+  readonly caller: CallerContext;
+  readonly call_id?: string;
+}
+export type VerbReadResponse = VerbOutcome<ReadResult>;
+
+export interface VerbSearchRequest {
+  readonly input: SearchInput;
+  readonly caller: CallerContext;
+  readonly call_id?: string;
+}
+export type VerbSearchResponse = VerbOutcome<SearchResult>;
+
+export interface VerbAnswerRequest {
+  readonly input: AnswerInput;
+  readonly caller: CallerContext;
+  readonly call_id?: string;
+}
+export type VerbAnswerResponse = VerbOutcome<AnswerResult>;
+
+// --- /v1/manage/* (Plan 5.2: single tagged union for both Arm A and Arm B of M0 test 6) ---
+
+export type SecureSendMode = 'send_it' | 'ask_me_first';
+
+export type ManageStatusOp = {
+  readonly action: 'status';
+  readonly detail?: 'summary' | 'full';
+};
+
+export type ManageDoctorOp = {
+  readonly action: 'doctor';
+  readonly fix?: boolean;
+};
+
+export type ManageSetupOp = {
+  readonly action: 'setup';
+  readonly op:
+    | 'connect_source'
+    | 'disconnect_source'
+    | 'sync_now'
+    | 'set_folder_sync_mode'
+    | 'import_archive'
+    | 'open_dashboard_link'
+    | 'set_limit'
+    | 'set_policy'
+    | 'continue_spending_cap'
+    | 'register_secure_agent'
+    | 'revoke_secure_agent';
+  readonly source?: string;
+  readonly account_id?: string;
+  readonly folder_id?: string;
+  readonly sync_mode?: SyncMode | null;
+  readonly archive_path?: string;
+  readonly limit_name?: LimitName;
+  readonly limit_value?: number;
+  readonly policy_prompt?: string;
+  readonly secure_send_mode?: SecureSendMode;
+  readonly bucket?: string;
+  readonly new_daily_cap_microusd?: number;
+  readonly agent_name?: string;
+};
+
+export type ManagePrivacyOp = {
+  readonly action: 'privacy';
+  readonly op:
+    | 'set_item_level'
+    | 'set_rule'
+    | 'remove_rule'
+    | 'inspect_item'
+    | 'sample_labelled'
+    | 'list_rules';
+  readonly item_id?: string;
+  readonly level?: Level;
+  readonly target_kind?: OwnerRuleTargetKind;
+  readonly target_id?: string;
+  readonly rule_id?: string;
+  readonly sample_size?: number;
+};
+
+export type ManagePeopleOp = {
+  readonly action: 'people';
+  readonly op: 'list' | 'merge' | 'split' | 'rename' | 'not_the_same' | 'tag_about';
+  readonly person_id?: string;
+  readonly other_person_id?: string;
+  readonly identity_id?: string;
+  readonly display_name?: string;
+  readonly target_kind?: 'item' | 'folder';
+  readonly target_id?: string;
+};
+
+export type ManageModelsOp = {
+  readonly action: 'models';
+  readonly op: 'show' | 'set_job_models';
+  readonly job?: ModelJob;
+  readonly model_short_names?: readonly string[];
+};
+
+export type ManageUndoOp = {
+  readonly action: 'undo';
+  readonly change_id?: string;
+};
+
+export type ManageOperation =
+  | ManageStatusOp
+  | ManageDoctorOp
+  | ManageSetupOp
+  | ManagePrivacyOp
+  | ManagePeopleOp
+  | ManageModelsOp
+  | ManageUndoOp;
+
+export type ManageAction = ManageOperation['action'];
+
+export interface ManageRequest {
+  readonly operation: ManageOperation;
+  readonly caller: CallerContext;
+  readonly call_id?: string;
+}
+
+export interface DoctorCheck {
+  readonly name: string;
+  readonly status: 'ok' | 'warn' | 'fail';
+  readonly message: string;
+}
+
+export interface LabelSampleEntry {
+  readonly item_id: string;
+  readonly source: string;
+  readonly title: string | null;
+  readonly level: Level;
+  readonly tier_source: string;
+  readonly reason?: string;
+}
+
+export type ManageResult =
+  | {
+      readonly action: 'status';
+      readonly summary: string;
+      readonly data: StatusResponse;
+    }
+  | {
+      readonly action: 'doctor';
+      readonly summary: string;
+      readonly checks: readonly DoctorCheck[];
+      readonly passkeys: readonly PasskeySummary[];
+    }
+  | {
+      readonly action: 'setup';
+      readonly summary: string;
+      readonly change_id?: string;
+      readonly dashboard_url?: string;
+      readonly approval_required?: ApprovalPromptRef;
+      readonly detail?: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly action: 'privacy';
+      readonly summary: string;
+      readonly change_id?: string;
+      readonly rules?: readonly OwnerRule[];
+      readonly sample?: readonly LabelSampleEntry[];
+      readonly approval_required?: ApprovalPromptRef;
+      readonly detail?: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly action: 'people';
+      readonly summary: string;
+      readonly change_id?: string;
+      readonly people?: readonly Person[];
+      readonly approval_required?: ApprovalPromptRef;
+    }
+  | {
+      readonly action: 'models';
+      readonly summary: string;
+      readonly change_id?: string;
+      readonly assignments: readonly ModelJobAssignment[];
+      readonly test_score?: Readonly<Record<string, number | string>>;
+      readonly approval_required?: ApprovalPromptRef;
+    }
+  | {
+      readonly action: 'undo';
+      readonly summary: string;
+      readonly undone_change_id?: string;
+      readonly approval_required?: ApprovalPromptRef;
+    };
+
+export type ManageResponse = VerbOutcome<ManageResult>;
+
+// --- /v1/approvals/* (Plan 6, 11.8, 11.11, R18) ---
+
+export type ApprovalKind =
+  | 'send_secure'
+  | 'lower_level'
+  | 'connect_source'
+  | 'move_model_to_provider'
+  | 'continue_spending_cap'
+  | 'raise_privacy_limit'
+  | 'register_secure_agent'
+  | 'scheduled_job_grant';
+
+export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
+
+export type ApprovalDecisionChannel = 'openclaw' | 'mcp_elicitation' | 'dashboard_touch';
+
+export interface ApprovalRecord {
+  readonly approval_id: string;
+  readonly kind: ApprovalKind;
+  readonly status: ApprovalStatus;
+  readonly request_hash: string;
+  readonly caller_label: string;
+  readonly summary: string;
+  readonly metadata: Readonly<Record<string, unknown>>;
+  readonly created_at: number;
+  readonly expires_at: number;
+  readonly decided_at: number | null;
+  readonly decided_by?: ApprovalDecisionChannel;
+}
+
+export interface ListApprovalsResponse {
+  readonly approvals: readonly ApprovalRecord[];
+}
+
+export interface GetApprovalResponse {
+  readonly approval: ApprovalRecord;
+}
+
+export interface DecideApprovalRequest {
+  readonly decision: 'approve' | 'deny';
+  readonly channel: ApprovalDecisionChannel;
+  readonly unlock_session_id?: string;
+}
+
+export interface DecideApprovalResponse {
+  readonly approval: ApprovalRecord;
+}
+
+// --- /v1/ingest (Plan 11.8, 11.10, R31) ---
+
+export interface IngestRequest {
+  readonly account_id: string;
+  readonly source: string;
+  readonly part: string;
+  readonly batch: NormalizedBatch;
+}
+
+export interface IngestItemError {
+  readonly external_id: string;
+  readonly message: string;
+}
+
+export interface IngestResponse {
+  readonly accepted: number;
+  readonly created: number;
+  readonly updated: number;
+  readonly rejected: number;
+  readonly errors?: readonly IngestItemError[];
+}
+
+// --- /v1/status (Plan 5.2, 10, 11.8, 13) ---
+
+export type NeedsYouKind =
+  | 'reconnect_source'
+  | 'pending_approval'
+  | 'spending_cap'
+  | 'retry_model_download';
+
+export interface NeedsYouItem {
+  readonly id: string;
+  readonly kind: NeedsYouKind;
+  readonly title: string;
+  readonly detail: string;
+  readonly action_label: string;
+  readonly target_id: string;
+}
+
+export interface StatusSourceEntry {
+  readonly account_id: string;
+  readonly source: string;
+  readonly part: string;
+  readonly display_name: string;
+  readonly status: AccountStatus;
+  readonly last_success_at: number | null;
+  readonly item_count: number;
+  readonly pending_extract: number;
+  readonly pending_judge: number;
+  readonly parked_failures: number;
+}
+
+export interface StatusSpendingEntry {
+  readonly bucket: string;
+  readonly day_utc: string;
+  readonly spent_microusd: number;
+  readonly cap_microusd: number | null;
+  readonly cap_reached: boolean;
+}
+
+export interface StatusInProgress {
+  readonly extracting: number;
+  readonly judging: number;
+  readonly embedding: number;
+  readonly downloading_models: number;
+  readonly estimated_remaining_ms: number | null;
+}
+
+export interface StatusResponse {
+  readonly engine_version: string;
+  readonly uptime_ms: number;
+  readonly summary_line: string;
+  readonly sources: readonly StatusSourceEntry[];
+  readonly needs_you: readonly NeedsYouItem[];
+  readonly in_progress: StatusInProgress;
+  readonly spending: readonly StatusSpendingEntry[];
+  readonly models: readonly ModelJobAssignment[];
+  readonly limits: readonly ResolvedLimitEntry[];
+}
+
+// --- /v1/health (Plan 11.8, P16) ---
+
+export interface HealthResponse {
+  readonly status: 'ok' | 'degraded' | 'starting';
+  readonly ready_for_reads: boolean;
+  readonly engine_version: string;
+  readonly uptime_ms: number;
+  readonly pid: number;
+  readonly started_at: number;
+}
+
+// --- /v1/unlock/* (Plan 11.11, engine side only) ---
+
+export type UnlockMethod = 'passkey' | 'phrase';
+
+export interface PasskeySummary {
+  readonly credential_id: string;
+  readonly rp_id: string;
+  readonly label: string;
+  readonly created_at: number;
+  readonly last_used_at: number | null;
+}
+
+export interface UnlockStatusResponse {
+  readonly claimed: boolean;
+  readonly unlocked: boolean;
+  readonly fresh_touch: boolean;
+  readonly session_expires_at: number | null;
+  readonly fresh_touch_expires_at: number | null;
+  readonly methods: readonly UnlockMethod[];
+  readonly passkeys: readonly PasskeySummary[];
+}
+
+export interface UnlockChallengeRequest {
+  readonly purpose: 'register' | 'authenticate' | 'fresh_touch';
+  readonly rp_id: string;
+  readonly origin: string;
+  readonly label?: string;
+}
+
+export interface UnlockChallengeResponse {
+  readonly challenge_id: string;
+  readonly challenge: string;
+  readonly rp_id: string;
+  readonly options_json: string;
+  readonly expires_at: number;
+}
+
+export interface UnlockVerifyPasskeyRequest {
+  readonly challenge_id: string;
+  readonly response_json: string;
+  readonly label?: string;
+  readonly session_id?: string;
+}
+
+export interface UnlockVerifyPhraseRequest {
+  readonly purpose: 'setup' | 'authenticate' | 'fresh_touch';
+  readonly phrase: string;
+  readonly session_id?: string;
+}
+
+export interface UnlockSessionResponse {
+  readonly session_id: string;
+  readonly method: UnlockMethod;
+  readonly created_at: number;
+  readonly expires_at: number;
+  readonly last_touch_at: number;
+  readonly fresh_touch_expires_at: number;
+}
+
+export interface UnlockRevokeRequest {
+  readonly session_id: string;
+}
+
+export interface UnlockRevokeResponse {
+  readonly revoked: boolean;
+}

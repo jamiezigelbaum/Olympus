@@ -1,0 +1,25 @@
+{
+  "name": "olympus-v2",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "connectors/*",
+    "tools/*",
+    "proving-ground"
+  ],
+  "scripts": {
+    "typecheck": "bunx tsc --noEmit -p tsconfig.json && bunx tsc --noEmit -p packages/memory-core/tsconfig.json && bunx tsc --noEmit -p packages/olympus/tsconfig.json && bunx tsc --noEmit -p packages/models/tsconfig.json && bunx tsc --noEmit -p packages/extract/tsconfig.json && bunx tsc --noEmit -p packages/lifecycle/tsconfig.json && bunx tsc --noEmit -p packages/dashboard/tsconfig.json && bunx tsc --noEmit -p packages/relay-bridge/tsconfig.json && bunx tsc --noEmit -p tools/migrate-v1/tsconfig.json",
+    "check:boundaries": "bun scripts/check-boundaries.ts",
+    "check:boundaries:self-test": "bun scripts/check-boundaries.ts --self-test",
+    "test:bun": "bun test",
+    "test:node": "find packages connectors tools -name '*.test.ts' 2>/dev/null | sort | xargs node --test"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.9.3"
+  }
+}

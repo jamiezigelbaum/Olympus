@@ -1,0 +1,14 @@
+{
+  "name": "@olympus/olympus",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./api-types": "./src/engine/api-types.ts"
+  },
+  "dependencies": {
+    "@olympus/memory-core": "workspace:*"
+  }
+}

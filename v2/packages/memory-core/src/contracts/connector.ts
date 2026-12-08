@@ -1,0 +1,252 @@
+// Connector contract: SourceDescriptor, normalized item batch, connector context,
+// typed HTTP errors, sign-in lifecycle, and spend reporting (Plan section 9, R23, R31, R34, R42).
+// Interfaces only.
+
+import type { LimitName } from '../limits.ts';
+import type {
+  ConversationKind,
+  GroupingKind,
+  IdentityKind,
+  IdentityNameSource,
+  ItemStatus,
+  MediaKind,
+  MessageKind,
+  OwnerRuleTargetKind,
+} from '../types.ts';
+
+export type SourceAuthSpec =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'api_key'; readonly label: string; readonly help_url?: string }
+  | {
+      readonly kind: 'oauth2';
+      readonly authUrl: string;
+      readonly tokenUrl: string;
+      readonly scopes: readonly string[];
+      readonly pkce: boolean;
+      readonly clientAuth: 'none' | 'header' | 'body';
+      readonly extraAuthParams?: Readonly<Record<string, string>>;
+      readonly dcr?: boolean;
+    }
+  | { readonly kind: 'custom_session'; readonly label: string };
+
+export interface SourceCapabilities {
+  readonly folders: boolean;
+  readonly conversations: boolean;
+  readonly labels: boolean;
+  readonly senders: boolean;
+  readonly media: boolean;
+  readonly children: boolean;
+}
+
+export type SourceFreshnessSpec =
+  | { readonly mode: 'interval'; readonly intervalMs: number }
+  | {
+      readonly mode: 'on_ask';
+      readonly minAskAgeMs: number;
+      readonly askWaitMs: number;
+      readonly scheduledIntervalMs?: number;
+    }
+  | { readonly mode: 'push' };
+
+export type SourceCostModel =
+  | { readonly kind: 'free' }
+  | {
+      readonly kind: 'metered';
+      readonly bucket: string;
+      readonly estimated_microusd_per_item: number;
+      readonly daily_cap_limit_name?: LimitName;
+    };
+
+export interface SourcePartDescriptor {
+  readonly partId: string;
+  readonly displayName: string;
+  readonly recordKind: MediaKind;
+  readonly freshness: SourceFreshnessSpec;
+  readonly costModel: SourceCostModel;
+}
+
+export interface SourceDescriptor {
+  readonly sourceId: string;
+  readonly displayName: string;
+  readonly logoSvg: string;
+  readonly auth: SourceAuthSpec;
+  readonly capabilities: SourceCapabilities;
+  readonly ruleGroupings: readonly OwnerRuleTargetKind[];
+  readonly parts: readonly SourcePartDescriptor[];
+}
+
+// --- Normalized item batch (R31, R42) ---
+
+export interface NormalizedSenderIdentity {
+  readonly kind: IdentityKind;
+  readonly value_norm: string;
+  readonly display_name?: string | null;
+  readonly name_source: IdentityNameSource;
+  readonly is_shared?: boolean;
+  readonly link_reason?: string;
+}
+
+export interface NormalizedSenderFact {
+  readonly identities: readonly NormalizedSenderIdentity[];
+  readonly is_from_me: boolean;
+  readonly forwarded_from?: string | null;
+  readonly quoted_author?: string | null;
+}
+
+export interface NormalizedConversation {
+  readonly external_id: string;
+  readonly parent_external_id?: string | null;
+  readonly kind: ConversationKind;
+  readonly title: string;
+  readonly last_item_at?: number | null;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface NormalizedFolder {
+  readonly external_id: string;
+  readonly grouping_kind: GroupingKind;
+  readonly name: string;
+  readonly parent_external_id?: string | null;
+  readonly path?: string | null;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface NormalizedAttachmentRef {
+  readonly url?: string;
+  readonly local_path?: string;
+  readonly mime_type: string;
+  readonly filename?: string;
+  readonly size_bytes?: number;
+}
+
+export interface NormalizedItem {
+  readonly part: string;
+  readonly external_id: string;
+  readonly parent_external_id?: string | null;
+  readonly conversation_external_id?: string | null;
+  readonly folder_external_ids?: readonly string[];
+  readonly reply_to_external_ids?: readonly string[];
+  readonly media_kind: MediaKind;
+  readonly message_kind?: MessageKind;
+  readonly title?: string | null;
+  readonly sender?: NormalizedSenderFact | null;
+  readonly recipients?: readonly NormalizedSenderIdentity[];
+  readonly canonical_url?: string | null;
+  readonly body_text?: string | null;
+  readonly authored_at?: number | null;
+  readonly saved_at: number;
+  readonly saved_at_estimated?: boolean;
+  readonly status?: ItemStatus;
+  readonly superseded_by_external_id?: string | null;
+  readonly attachment_ref?: NormalizedAttachmentRef;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface NormalizedBatch {
+  readonly conversations?: readonly NormalizedConversation[];
+  readonly folders?: readonly NormalizedFolder[];
+  readonly items: readonly NormalizedItem[];
+  readonly cursor?: Readonly<Record<string, unknown>>;
+  readonly done?: boolean;
+}
+
+// --- Connector HTTP with typed errors (R34) ---
+
+export type ConnectorHttpOutcome =
+  | 'ok'
+  | 'auth_expired'
+  | 'rate_limited'
+  | 'transient'
+  | 'item_bad';
+
+export interface ConnectorHttpRequest {
+  readonly method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  readonly url: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: string | Uint8Array;
+  readonly signal?: AbortSignal;
+}
+
+export type ConnectorHttpResponse =
+  | {
+      readonly outcome: 'ok';
+      readonly status: number;
+      readonly headers: Readonly<Record<string, string>>;
+      readonly bodyText: string;
+      readonly bodyBytes?: Uint8Array;
+    }
+  | { readonly outcome: 'auth_expired'; readonly status: number; readonly message: string }
+  | {
+      readonly outcome: 'rate_limited';
+      readonly status: number;
+      readonly retryAfterMs: number | null;
+      readonly message: string;
+    }
+  | { readonly outcome: 'transient'; readonly status: number | null; readonly message: string }
+  | { readonly outcome: 'item_bad'; readonly status: number; readonly message: string };
+
+export interface ConnectorSpendInput {
+  readonly bucket: string;
+  readonly cost_microusd: number;
+  readonly units: number;
+}
+
+export interface ConnectorContext {
+  readonly accountId: string;
+  readonly sourceId: string;
+  readonly partId: string;
+  readonly signal: AbortSignal;
+  nowMs(): number;
+  http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
+  getCursor(): Promise<Readonly<Record<string, unknown>>>;
+  saveCursor(cursor: Readonly<Record<string, unknown>>): Promise<void>;
+  isKnownExternalId(externalId: string): Promise<boolean>;
+  emit(batch: NormalizedBatch): Promise<{ readonly accepted: number }>;
+  recordSpend(entry: ConnectorSpendInput): Promise<void>;
+  getCredential(key: string): Promise<string | null>;
+  saveCredential(key: string, value: string): Promise<void>;
+}
+
+// --- Sign-in lifecycle (R23) ---
+
+export type AuthBeginResult =
+  | { readonly kind: 'redirect'; readonly authUrl: string; readonly state: string }
+  | {
+      readonly kind: 'qr' | 'code' | 'instructions';
+      readonly prompt: string;
+      readonly data?: string;
+      readonly sessionId: string;
+    }
+  | { readonly kind: 'none' };
+
+export interface AuthCompleteInput {
+  readonly code?: string;
+  readonly state?: string;
+  readonly apiKey?: string;
+  readonly sessionId?: string;
+  readonly params?: Readonly<Record<string, string>>;
+}
+
+export interface AuthSessionState {
+  readonly status: 'ok' | 'auth_expired' | 'needs_owner';
+  readonly external_account_id?: string;
+  readonly display_name?: string;
+  readonly message?: string;
+}
+
+export interface ConnectorSyncResult {
+  readonly outcome: ConnectorHttpOutcome;
+  readonly items_emitted: number;
+  readonly retry_after_ms?: number | null;
+  readonly message?: string;
+}
+
+export interface Connector {
+  readonly descriptor: SourceDescriptor;
+  beginAuth(ctx: ConnectorContext): Promise<AuthBeginResult>;
+  completeAuth(ctx: ConnectorContext, input: AuthCompleteInput): Promise<AuthSessionState>;
+  refreshAuth(ctx: ConnectorContext): Promise<AuthSessionState>;
+  revokeAuth(ctx: ConnectorContext): Promise<void>;
+  validateAuth(ctx: ConnectorContext): Promise<AuthSessionState>;
+  sync(ctx: ConnectorContext): Promise<ConnectorSyncResult>;
+}

@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.base.json",
+  "include": ["testkit.ts", "scripts/**/*.ts"]
+}
