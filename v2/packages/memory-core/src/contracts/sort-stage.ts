@@ -87,10 +87,7 @@ export interface SortStageResult {
  *   makes the item undecided.
  */
 export interface SortStage {
-  sort(
-    items: readonly SortStageItem[],
-    options?: SortStageOptions,
-  ): Promise<SortStageResult>;
+  sort(items: readonly SortStageItem[], options?: SortStageOptions): Promise<SortStageResult>;
 }
 
 /** Dependency injection shape for composing SortStage (no Store, no ReadScope, no singletons). */
