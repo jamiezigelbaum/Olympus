@@ -8,6 +8,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@olympus/memory-core": "workspace:*"
+    "@olympus/memory-core": "workspace:*",
+    "tinfoil": "1.4.0"
   }
 }

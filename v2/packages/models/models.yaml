@@ -1,0 +1,214 @@
+# Shipped default secure model catalog and six-job routing chains (Plan 7, R46).
+# Owner overrides live in <data_dir>/models.yaml and merge over this file at start.
+# Every provider_model_id below is confirmed from provider docs or v1-archive tested choices.
+
+models:
+  tinfoil-kimi-k3-1-pro:
+    provider: tinfoil
+    provider_model_id: kimi-k3-1-pro
+    trust_kind: sealed_hardware
+    trust_label: "sealed hardware, checked by Olympus on each connection"
+    context_window: 131072
+    capabilities:
+      vision: true
+      structured_output: true
+    quirks:
+      reasoning_effort: low
+      pricing_microusd_per_1m_in: 4000000
+      pricing_microusd_per_1m_out: 20000000
+
+  tinfoil-glm-5-3:
+    provider: tinfoil
+    provider_model_id: glm-5-3
+    trust_kind: sealed_hardware
+    trust_label: "sealed hardware, checked by Olympus on each connection"
+    context_window: 131072
+    capabilities:
+      structured_output: true
+    quirks:
+      reasoning_effort: low
+      pricing_microusd_per_1m_in: 1800000
+      pricing_microusd_per_1m_out: 5750000
+
+  tinfoil-deepseek-v4-1-flash:
+    provider: tinfoil
+    provider_model_id: deepseek-v4-1-flash
+    trust_kind: sealed_hardware
+    trust_label: "sealed hardware, checked by Olympus on each connection"
+    context_window: 131072
+    capabilities:
+      structured_output: true
+    quirks:
+      disable_thinking: true
+      reasoning_effort: none
+      chat_template_kwargs:
+        thinking: false
+      pricing_microusd_per_1m_in: 600000
+      pricing_microusd_per_1m_out: 1450000
+
+  tinfoil-decision-medium:
+    provider: tinfoil
+    provider_model_id: decision-medium
+    trust_kind: sealed_hardware
+    trust_label: "sealed hardware, checked by Olympus on each connection"
+    context_window: 32768
+    capabilities:
+      structured_output: true
+    quirks:
+      tinfoil_endpoint: decisions
+      pricing_microusd_per_1m_in: 60000
+      pricing_microusd_per_1m_out: 0
+
+  venice-kimi-k3:
+    provider: venice
+    provider_model_id: kimi-k3
+    trust_kind: provider_promise
+    trust_label: "the provider's promise"
+    context_window: 131072
+    capabilities:
+      vision: true
+      structured_output: true
+    quirks:
+      venice_mode: private
+      disable_thinking: false
+
+  venice-deepseek-v4-flash:
+    provider: venice
+    provider_model_id: deepseek-v4-flash-0731
+    trust_kind: provider_promise
+    trust_label: "the provider's promise"
+    context_window: 131072
+    capabilities:
+      structured_output: true
+    quirks:
+      venice_mode: private
+      disable_thinking: true
+
+  venice-qwen3-vl-235b:
+    provider: venice
+    provider_model_id: qwen3-vl-235b-a22b
+    trust_kind: provider_promise
+    trust_label: "the provider's promise"
+    context_window: 131072
+    capabilities:
+      vision: true
+      structured_output: true
+    quirks:
+      venice_mode: private
+      disable_thinking: true
+
+  venice-tee-qwen3-5-122b:
+    provider: venice
+    provider_model_id: tee-qwen3-5-122b-a10b
+    trust_kind: provider_promise
+    trust_label: "the provider's promise"
+    context_window: 131072
+    capabilities:
+      structured_output: true
+    quirks:
+      venice_mode: tee
+      disable_thinking: true
+
+  local-qwen3-5-4b:
+    provider: local
+    provider_model_id: qwen3.5-4b-q4_k_m-e87f176
+    trust_kind: local
+    trust_label: "on this computer"
+    context_window: 12288
+    capabilities:
+      structured_output: true
+    min_ram_gb: 15
+    quirks:
+      runner: llama-server
+      disable_thinking: true
+      download:
+        name: Qwen3.5-4B-Q4_K_M.gguf
+        url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf"
+        bytes: 2740937888
+        sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+
+  local-qwen3-5-2b:
+    provider: local
+    provider_model_id: qwen3.5-2b-q4_k_m-f6d5376
+    trust_kind: local
+    trust_label: "on this computer"
+    context_window: 12288
+    capabilities:
+      structured_output: true
+    min_ram_gb: 7
+    quirks:
+      runner: llama-server
+      disable_thinking: true
+      download:
+        name: Qwen3.5-2B-Q4_K_M.gguf
+        url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
+        bytes: 1280835840
+        sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"
+
+  local-embeddinggemma-2:
+    provider: local
+    provider_model_id: embeddinggemma-2-litert-24d962e
+    trust_kind: local
+    trust_label: "on this computer"
+    context_window: 2048
+    capabilities:
+      image_embed: true
+    min_ram_gb: 2
+    calibration_set: v1-embeddinggemma-2-2026-10
+    calibrated_thresholds:
+      relevance_bar: 0.73
+      photo_margin_high: 0.04
+      photo_margin_low: 0.025
+    quirks:
+      runner: embed-stdio
+      dimension: 768
+      vision_tokens_per_image: 140
+      download:
+        name: embeddinggemma-2-740m.litertlm
+        url: "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/24d962e906c7d332c6428e71c9676855024569e2/embeddinggemma-2-740m.litertlm"
+        bytes: 484622336
+        sha256: "e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c"
+
+jobs:
+  # Tinfoil stands first among providers wherever a Tinfoil entry exists; embed stays local.
+  sort:
+    - tinfoil-decision-medium
+    - venice-deepseek-v4-flash
+    - local-qwen3-5-4b
+    - local-qwen3-5-2b
+  answer:
+    - tinfoil-kimi-k3-1-pro
+    - tinfoil-glm-5-3
+    - tinfoil-deepseek-v4-1-flash
+    - venice-kimi-k3
+    - local-qwen3-5-4b
+    - local-qwen3-5-2b
+  embed:
+    - local-embeddinggemma-2
+  rerank: []
+  transcribe: []
+  see:
+    - tinfoil-kimi-k3-1-pro
+    - venice-qwen3-vl-235b
+    - venice-kimi-k3
+
+job_calibration:
+  sort:
+    status: uncalibrated
+    note: "Pending v2 sort calibration run against the owner labelled set (P19a)."
+  answer:
+    status: uncalibrated
+    note: "Pending v2 answer evaluation run against the confirmed ask list (P18)."
+  embed:
+    status: calibrated
+    calibration_set: v1-embeddinggemma-2-2026-10
+    note: "Relevance bar 0.73 and photo margins 0.04/0.025 calibrated on v1 EmbeddingGemma 2."
+  rerank:
+    status: uncalibrated
+    note: "Reranker runner lands in Milestone 2."
+  transcribe:
+    status: uncalibrated
+    note: "Whisper runner lands in Milestone 2."
+  see:
+    status: uncalibrated
+    note: "Pending vision extraction evaluation in Milestone 2."
