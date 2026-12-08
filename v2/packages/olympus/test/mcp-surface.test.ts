@@ -1,20 +1,25 @@
-// L5b tests: local MCP SurfaceClient conformance + stdio MCP server behavior (both runtimes).
+// L5b tests: local MCP SurfaceClient conformance + official MCP SDK stdio server behavior.
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import {
+  SUPPORTED_PROTOCOL_VERSIONS,
+  type CallToolResult,
+} from '@modelcontextprotocol/sdk/types.js';
+import { mergeLimitsOverrides } from '@olympus/memory-core';
 import { afterAll, beforeAll, describe, expect, test, withTempDir } from '../../../testkit.ts';
-import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { runSurfaceClientConformance } from '../../memory-core/conformance/surface-client.ts';
 import { ENGINE_V1_ROUTES } from '../src/engine/api-types.ts';
-import { TOOL_DEFINITIONS, createToolTable } from '../src/surfaces/tools.ts';
+import { createToolTable } from '../src/surfaces/tools.ts';
 import {
   ENGINE_DOWN_MESSAGE,
   createMcpServer,
   createMcpSurfaceClient,
   resolveSurfaceTokenPath,
   startMcpStdioServer,
-  type JsonRpcResponse,
-  type McpToolCallResult,
+  type McpServerConfig,
 } from '../src/surfaces/mcp/index.ts';
 import {
   APPROVAL_PLAIN_MSG,
@@ -38,22 +43,59 @@ runSurfaceClientConformance(
   'L5b MCP SurfaceClient',
 );
 
-describe('L5b local MCP server', () => {
-  test('tools/list matches tools.ts verbatim (prefixed names, descriptions, and schemas)', async () => {
-    const expectedTools = createToolTable({ sourceIds: ['synth_mail', 'synth_docs'] });
-    const client = createMcpSurfaceClient({ baseUrl: sharedEngine.url, token: 'oly_test_mcp_token' });
-    const server = createMcpServer({ client, toolTableOptions: { sourceIds: ['synth_mail', 'synth_docs'] } });
+async function withMcpClient<T>(
+  config: McpServerConfig,
+  fn: (client: Client) => Promise<T>,
+): Promise<T> {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const mcpServer = createMcpServer(config);
+  const mcpClient = new Client({ name: 'test-mcp-client', version: '1.0.0' });
+  await mcpServer.connect(serverTransport);
+  await mcpClient.connect(clientTransport);
+  try {
+    return await fn(mcpClient);
+  } finally {
+    await mcpClient.close();
+    await mcpServer.close();
+  }
+}
 
-    const listResp = await server.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-    const listed = (listResp?.result as { tools: Array<{ name: string; description: string; inputSchema: unknown }> }).tools;
+function textBlocks(res: CallToolResult): string[] {
+  return res.content
+    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+    .map((block) => block.text);
+}
 
-    expect(listed).toHaveLength(TOOL_DEFINITIONS.length);
-    expect(listed.map((t) => t.name)).toEqual(expectedTools.map((t) => t.name));
-    expect(listed.map((t) => t.description)).toEqual(expectedTools.map((t) => t.description));
-    expect(listed.map((t) => t.inputSchema)).toEqual(expectedTools.map((t) => t.inputSchema));
+describe('L5b local MCP server (official MIT MCP SDK)', () => {
+  test('tools/list builds tool table from StatusResponse.limits (Amendment 8) and matches tools.ts verbatim', async () => {
+    const customLimits = { LIST_DEFAULT_LIMIT: 7, SEARCH_DEFAULT_LIMIT: 11 } as const;
+    const engine = await startFakeEngine({ limitOverrides: customLimits });
+    try {
+      const expectedLimits = mergeLimitsOverrides(customLimits).entries;
+      const registry = { listSourceIds: () => ['synth_mail', 'synth_docs'] };
+      const expectedTools = createToolTable({ limits: expectedLimits, registry });
+      const surfaceClient = createMcpSurfaceClient({
+        baseUrl: engine.url,
+        token: 'oly_test_mcp_token',
+      });
+
+      await withMcpClient({ client: surfaceClient, registry }, async (mcpClient) => {
+        const listed = (await mcpClient.listTools()).tools;
+        expect(listed).toHaveLength(expectedTools.length);
+        expect(listed.map((t) => t.name)).toEqual(expectedTools.map((t) => t.name));
+        expect(listed.map((t) => t.description)).toEqual(expectedTools.map((t) => t.description));
+        expect(listed.map((t) => t.inputSchema)).toEqual(expectedTools.map((t) => t.inputSchema));
+        const listSchema = listed.find((t) => t.name === 'olympus_list')?.inputSchema as unknown as {
+          properties: { limit: { description: string } };
+        };
+        expect(listSchema.properties.limit.description).toContain('default 7');
+      });
+    } finally {
+      await engine.close();
+    }
   });
 
-  test('reads bearer token from surface token path and sends TurnFacts only (never surface/token/secure-agent claims)', async () => {
+  test('reads bearer token from surface token path and sends TurnFacts only', async () => {
     await withTempDir('olympus-mcp-tok-', async (dir) => {
       const tokenPath = resolveSurfaceTokenPath(dir, 'mcp');
       await mkdir(dirname(tokenPath), { recursive: true });
@@ -61,28 +103,28 @@ describe('L5b local MCP server', () => {
 
       const engine = await startFakeEngine();
       try {
-        const client = createMcpSurfaceClient({ baseUrl: engine.url, dataDir: dir });
-        const server = createMcpServer({ client, sessionId: 'sess-mcp-1' });
-        const resp = await server.handleMessage({
-          jsonrpc: '2.0', id: 2, method: 'tools/call',
-          params: { name: 'olympus_list', arguments: { parent_item_id: 'item-priv-1', has_attachment: true, from_me: false } },
-        });
-        const callResult = resp?.result as McpToolCallResult;
-        expect(callResult.isError).toBeUndefined();
+        const surfaceClient = createMcpSurfaceClient({ baseUrl: engine.url, dataDir: dir });
+        await withMcpClient({ client: surfaceClient, sessionId: 'sess-mcp-1' }, async (mcp) => {
+          const callRes = (await mcp.callTool({
+            name: 'olympus_list',
+            arguments: { parent_item_id: 'item-priv-1', has_attachment: true, from_me: false },
+          })) as CallToolResult;
+          expect(callRes.isError).toBeUndefined();
 
-        const req = engine.requests.at(-1)!;
-        expect(req.path).toBe(ENGINE_V1_ROUTES.verbList);
-        expect(req.authHeader).toBe('Bearer oly_test_mcp_token');
-        const body = req.body as { input: Record<string, unknown>; turn: Record<string, unknown> };
-        expect(body.input.parent_item_id).toBe('item-priv-1');
-        expect(body.input.has_attachment).toBe(true);
-        expect(body.input.from_me).toBe(false);
-        expect(body.turn.session_kind).toBe('local_mcp');
-        expect(body.turn.sender_is_owner).toBe(true);
-        expect(body.turn.supports_direct_send).toBe(false);
-        expect('surface' in body.turn).toBe(false);
-        expect('surface_token_id' in body.turn).toBe(false);
-        expect('is_secure_model_agent' in body.turn).toBe(false);
+          const req = engine.requests.at(-1)!;
+          expect(req.path).toBe(ENGINE_V1_ROUTES.verbList);
+          expect(req.authHeader).toBe('Bearer oly_test_mcp_token');
+          const body = req.body as { input: Record<string, unknown>; turn: Record<string, unknown> };
+          expect(body.input.parent_item_id).toBe('item-priv-1');
+          expect(body.input.has_attachment).toBe(true);
+          expect(body.input.from_me).toBe(false);
+          expect(body.turn.session_kind).toBe('local_mcp');
+          expect(body.turn.sender_is_owner).toBe(true);
+          expect(body.turn.supports_direct_send).toBe(false);
+          expect('surface' in body.turn).toBe(false);
+          expect('surface_token_id' in body.turn).toBe(false);
+          expect('is_secure_model_agent' in body.turn).toBe(false);
+        });
       } finally {
         await engine.close();
       }
@@ -94,46 +136,62 @@ describe('L5b local MCP server', () => {
       asyncOnceRoutes: [ENGINE_V1_ROUTES.verbAnswer, ENGINE_V1_ROUTES.manage],
     });
     try {
-      const client = createMcpSurfaceClient({ baseUrl: engine.url, token: 'oly_test_mcp_token' });
-      const server = createMcpServer({ client });
-
-      const firstAns = await server.handleMessage({
-        jsonrpc: '2.0', id: 10, method: 'tools/call',
-        params: { name: 'olympus_answer', arguments: { question: 'What happened?' } },
+      const surfaceClient = createMcpSurfaceClient({
+        baseUrl: engine.url,
+        token: 'oly_test_mcp_token',
       });
-      const firstPayload = JSON.parse((firstAns?.result as McpToolCallResult).content[0]!.text) as { status: string; call_id: string };
-      expect(firstPayload.status).toBe('running');
-      expect(firstPayload.call_id.length).toBeGreaterThan(0);
+      await withMcpClient({ client: surfaceClient }, async (mcp) => {
+        const firstAns = (await mcp.callTool({
+          name: 'olympus_answer',
+          arguments: { question: 'What happened?' },
+        })) as CallToolResult;
+        const firstPayload = JSON.parse(textBlocks(firstAns)[0]!) as {
+          status: string;
+          call_id: string;
+        };
+        expect(firstPayload.status).toBe('running');
+        expect(firstPayload.call_id.length).toBeGreaterThan(0);
 
-      const secondAns = await server.handleMessage({
-        jsonrpc: '2.0', id: 11, method: 'tools/call',
-        params: { name: 'olympus_answer', arguments: { question: 'What happened?', call_id: firstPayload.call_id } },
-      });
-      const secondPayload = JSON.parse((secondAns?.result as McpToolCallResult).content[0]!.text) as { status: string; answer: string };
-      expect(secondPayload.status).toBe('done');
-      expect(secondPayload.answer).toBe('Safe synthesized answer.');
+        const secondAns = (await mcp.callTool({
+          name: 'olympus_answer',
+          arguments: { question: 'What happened?', call_id: firstPayload.call_id },
+        })) as CallToolResult;
+        const secondPayload = JSON.parse(textBlocks(secondAns)[0]!) as {
+          status: string;
+          answer: string;
+        };
+        expect(secondPayload.status).toBe('done');
+        expect(secondPayload.answer).toBe('Safe synthesized answer.');
 
-      const firstMgmt = await server.handleMessage({
-        jsonrpc: '2.0', id: 12, method: 'tools/call',
-        params: { name: 'olympus_manage', arguments: { action: 'doctor' } },
-      });
-      const mgmtRunning = JSON.parse((firstMgmt?.result as McpToolCallResult).content[0]!.text) as { status: string; call_id: string };
-      expect(mgmtRunning.status).toBe('running');
+        const firstMgmt = (await mcp.callTool({
+          name: 'olympus_manage',
+          arguments: { action: 'doctor' },
+        })) as CallToolResult;
+        const mgmtRunning = JSON.parse(textBlocks(firstMgmt)[0]!) as {
+          status: string;
+          call_id: string;
+        };
+        expect(mgmtRunning.status).toBe('running');
 
-      const secondMgmt = await server.handleMessage({
-        jsonrpc: '2.0', id: 13, method: 'tools/call',
-        params: { name: 'olympus_manage', arguments: { action: 'doctor', call_id: mgmtRunning.call_id } },
+        const secondMgmt = (await mcp.callTool({
+          name: 'olympus_manage',
+          arguments: { action: 'doctor', call_id: mgmtRunning.call_id },
+        })) as CallToolResult;
+        const mgmtDone = JSON.parse(textBlocks(secondMgmt)[0]!) as {
+          status: string;
+          action: string;
+        };
+        expect(mgmtDone.status).toBe('done');
+        expect(mgmtDone.action).toBe('doctor');
       });
-      const mgmtDone = JSON.parse((secondMgmt?.result as McpToolCallResult).content[0]!.text) as { status: string; action: string };
-      expect(mgmtDone.status).toBe('done');
-      expect(mgmtDone.action).toBe('doctor');
     } finally {
       await engine.close();
     }
   });
 
-  test('passes verbatim read text byte for byte with length, unchanged instruction, and secure marker', async () => {
-    const exactVerbatim = '  Line 1\twith\ttabs\r\nLine 2: "quotes" & \\backslashes\\ — café 🚀\n\nTrailing spaces   ';
+  test('passes verbatim read text byte for byte with length, unchanged instruction, and engine marker', async () => {
+    const exactVerbatim =
+      '  Line 1\twith\ttabs\r\nLine 2: "quotes" & \\backslashes\\ — café 🚀\n\nTrailing spaces   ';
     const engine = await startFakeEngine({
       includeSecure: true,
       mode: 'send_it',
@@ -141,41 +199,92 @@ describe('L5b local MCP server', () => {
       verbatimText: exactVerbatim,
     });
     try {
-      const client = createMcpSurfaceClient({ baseUrl: engine.url, token: 'oly_test_mcp_token' });
-      const server = createMcpServer({ client });
-
-      const resp = await server.handleMessage({
-        jsonrpc: '2.0', id: 20, method: 'tools/call',
-        params: { name: 'olympus_read', arguments: { item_ids: ['item-sec-1'] } },
+      const surfaceClient = createMcpSurfaceClient({
+        baseUrl: engine.url,
+        token: 'oly_test_mcp_token',
       });
-      const res = resp?.result as McpToolCallResult;
-      expect(res.isError).toBeUndefined();
-      expect(res.content.length).toBeGreaterThanOrEqual(3);
-      expect(res.content[0]!.text).toContain('Secure, sent at your request');
-      expect(res.content[1]!.text).toContain(`${exactVerbatim.length} chars`);
-      expect(res.content[1]!.text).toContain('Show the following text unchanged');
-      expect(res.content[1]!.text).toContain('secure: true');
-      expect(res.content[1]!.text).toContain('parent=item-parent-1');
-      expect(res.content[1]!.text).toContain('deck.pdf');
-      // Exact byte-for-byte identity on the verbatim block.
-      expect(Buffer.from(res.content[2]!.text, 'utf8').equals(Buffer.from(exactVerbatim, 'utf8'))).toBe(true);
+      await withMcpClient({ client: surfaceClient }, async (mcp) => {
+        const res = (await mcp.callTool({
+          name: 'olympus_read',
+          arguments: { item_ids: ['item-sec-1'] },
+        })) as CallToolResult;
+        expect(res.isError).toBeUndefined();
+        const blocks = textBlocks(res);
+        expect(blocks.length).toBeGreaterThanOrEqual(3);
+        expect(blocks[0]!).toBe('Secure, sent at your request');
+        expect(blocks[1]!).toContain(`${exactVerbatim.length} chars`);
+        expect(blocks[1]!).toContain('Show the following text unchanged');
+        expect(blocks[1]!).toContain('secure: true');
+        expect(blocks[1]!).toContain('parent=item-parent-1');
+        expect(blocks[1]!).toContain('deck.pdf');
+        expect(Buffer.from(blocks[2]!, 'utf8').equals(Buffer.from(exactVerbatim, 'utf8'))).toBe(
+          true,
+        );
+      });
     } finally {
       await engine.close();
     }
   });
 
-  test('truncated verbatim read above TOOL_RESULT_VERBATIM_MAX_CHARS surfaces the exact-text link', async () => {
-    const engine = await startFakeEngine({ readMode: 'truncated' });
+  test('verbatim renderer keeps ordered messages and never invents a Secure marker the engine omitted', async () => {
+    const engine = await startFakeEngine({
+      includeSecure: true,
+      mode: 'send_it',
+      readMode: 'verbatim_with_messages',
+      verbatimText: 'EXACT_VERBATIM_BODY',
+      omitSecureMarker: true,
+    });
     try {
-      const client = createMcpSurfaceClient({ baseUrl: engine.url, token: 'oly_test_mcp_token' });
-      const server = createMcpServer({ client });
-      const resp = await server.handleMessage({
-        jsonrpc: '2.0', id: 21, method: 'tools/call',
-        params: { name: 'olympus_read', arguments: { item_ids: ['item-priv-1'] } },
+      const surfaceClient = createMcpSurfaceClient({
+        baseUrl: engine.url,
+        token: 'oly_test_mcp_secure_agent',
       });
-      const text = (resp?.result as McpToolCallResult).content.map((c) => c.text).join('\n');
-      expect(text).toContain(String(DEFAULT_LIMITS.TOOL_RESULT_VERBATIM_MAX_CHARS));
-      expect(text).toContain('http://127.0.0.1:41900/item/item-priv-1');
+      await withMcpClient({ client: surfaceClient }, async (mcp) => {
+        const res = (await mcp.callTool({
+          name: 'olympus_read',
+          arguments: { item_ids: ['item-sec-1'] },
+        })) as CallToolResult;
+        expect(res.isError).toBeUndefined();
+        const blocks = textBlocks(res);
+        const joined = blocks.join('\n');
+        // No invented marker when the engine omitted secure_marker.
+        expect(joined).not.toContain('Secure, sent at your request');
+        // Exact verbatim body survives byte for byte.
+        expect(blocks).toContain('EXACT_VERBATIM_BODY');
+        // Ordered messages survive verbatim rendering in exact order.
+        const msgBlock = blocks.find((b) => b.includes('First ordered message'));
+        expect(msgBlock).toBeDefined();
+        const parsed = JSON.parse(msgBlock!) as {
+          messages: Array<{ item_id: string; formatted_line: string }>;
+        };
+        expect(parsed.messages.map((m) => m.item_id)).toEqual(['msg-1', 'msg-2']);
+        expect(parsed.messages[0]!.formatted_line).toBe('[Alice] First ordered message');
+        expect(parsed.messages[1]!.formatted_line).toBe('[Bob] Second ordered message');
+      });
+    } finally {
+      await engine.close();
+    }
+  });
+
+  test('truncated verbatim read uses TOOL_RESULT_VERBATIM_MAX_CHARS from StatusResponse.limits', async () => {
+    const engine = await startFakeEngine({
+      readMode: 'truncated',
+      limitOverrides: { TOOL_RESULT_VERBATIM_MAX_CHARS: 1234 },
+    });
+    try {
+      const surfaceClient = createMcpSurfaceClient({
+        baseUrl: engine.url,
+        token: 'oly_test_mcp_token',
+      });
+      await withMcpClient({ client: surfaceClient }, async (mcp) => {
+        const res = (await mcp.callTool({
+          name: 'olympus_read',
+          arguments: { item_ids: ['item-priv-1'] },
+        })) as CallToolResult;
+        const text = textBlocks(res).join('\n');
+        expect(text).toContain('1234');
+        expect(text).toContain('http://localhost:41900/item/item-priv-1');
+      });
     } finally {
       await engine.close();
     }
@@ -184,26 +293,55 @@ describe('L5b local MCP server', () => {
   test('Ask me first shows ONLY the engine plain how-to-approve message and nothing else', async () => {
     const engine = await startFakeEngine({ includeSecure: true, mode: 'ask_me_first' });
     try {
-      const client = createMcpSurfaceClient({ baseUrl: engine.url, token: 'oly_test_mcp_token' });
-      const server = createMcpServer({ client });
-
-      const readResp = await server.handleMessage({
-        jsonrpc: '2.0', id: 30, method: 'tools/call',
-        params: { name: 'olympus_read', arguments: { item_ids: ['item-sec-1'] } },
+      const surfaceClient = createMcpSurfaceClient({
+        baseUrl: engine.url,
+        token: 'oly_test_mcp_token',
       });
-      const readRes = readResp?.result as McpToolCallResult;
-      expect(readRes.isError).toBeUndefined();
-      expect(readRes.content).toHaveLength(1);
-      expect(readRes.content[0]!.text).toBe(APPROVAL_PLAIN_MSG);
-      expect(readRes.content[0]!.text).not.toContain(SECURE_CANARY);
+      await withMcpClient({ client: surfaceClient }, async (mcp) => {
+        const readRes = (await mcp.callTool({
+          name: 'olympus_read',
+          arguments: { item_ids: ['item-sec-1'] },
+        })) as CallToolResult;
+        expect(readRes.isError).toBeUndefined();
+        const readBlocks = textBlocks(readRes);
+        expect(readBlocks).toHaveLength(1);
+        expect(readBlocks[0]!).toBe(APPROVAL_PLAIN_MSG);
+        expect(readBlocks[0]!).not.toContain(SECURE_CANARY);
 
-      const ansResp = await server.handleMessage({
-        jsonrpc: '2.0', id: 31, method: 'tools/call',
-        params: { name: 'olympus_answer', arguments: { question: 'Summarize the plan' } },
+        const ansRes = (await mcp.callTool({
+          name: 'olympus_answer',
+          arguments: { question: 'Summarize the plan' },
+        })) as CallToolResult;
+        const ansBlocks = textBlocks(ansRes);
+        expect(ansBlocks).toHaveLength(1);
+        expect(ansBlocks[0]!).toBe(APPROVAL_PLAIN_MSG);
       });
-      const ansRes = ansResp?.result as McpToolCallResult;
-      expect(ansRes.content).toHaveLength(1);
-      expect(ansRes.content[0]!.text).toBe(APPROVAL_PLAIN_MSG);
+    } finally {
+      await engine.close();
+    }
+  });
+
+  test('Amendment 9: withheld search hit shows Secure approval message and preserves item candidates', async () => {
+    const engine = await startFakeEngine({ withheldSearchHit: true, itemCandidate: true });
+    try {
+      const surfaceClient = createMcpSurfaceClient({
+        baseUrl: engine.url,
+        token: 'oly_test_mcp_token',
+      });
+      await withMcpClient({ client: surfaceClient }, async (mcp) => {
+        const res = (await mcp.callTool({
+          name: 'olympus_search',
+          arguments: { query: 'quarterly' },
+        })) as CallToolResult;
+        const blocks = textBlocks(res);
+        expect(blocks[0]!).toContain('Secure, needs your approval');
+        const payload = JSON.parse(blocks[1]!) as {
+          hits: Array<{ content_withheld?: boolean }>;
+          candidates?: Array<{ kind: string; id: string }>;
+        };
+        expect(payload.hits[0]!.content_withheld).toBe(true);
+        expect(payload.candidates?.[0]?.kind).toBe('item');
+      });
     } finally {
       await engine.close();
     }
@@ -212,84 +350,163 @@ describe('L5b local MCP server', () => {
   test('strips direct_send_handoff from engine read results before returning', async () => {
     const engine = await startFakeEngine({ readMode: 'direct_send_leak' });
     try {
-      const client = createMcpSurfaceClient({ baseUrl: engine.url, token: 'oly_test_mcp_token' });
-      const server = createMcpServer({ client });
-      const resp = await server.handleMessage({
-        jsonrpc: '2.0', id: 32, method: 'tools/call',
-        params: { name: 'olympus_read', arguments: { item_ids: ['item-priv-1'] } },
+      const surfaceClient = createMcpSurfaceClient({
+        baseUrl: engine.url,
+        token: 'oly_test_mcp_token',
       });
-      const text = (resp?.result as McpToolCallResult).content.map((c) => c.text).join('\n');
-      expect(text).not.toContain('direct_send_handoff');
-      expect(text).not.toContain('secret-owner-chat-id');
-      expect(text).not.toContain('INTERNAL_HANDOFF_TEXT');
+      await withMcpClient({ client: surfaceClient }, async (mcp) => {
+        const res = (await mcp.callTool({
+          name: 'olympus_read',
+          arguments: { item_ids: ['item-priv-1'] },
+        })) as CallToolResult;
+        const text = textBlocks(res).join('\n');
+        expect(text).not.toContain('direct_send_handoff');
+        expect(text).not.toContain('secret-owner-chat-id');
+        expect(text).not.toContain('INTERNAL_HANDOFF_TEXT');
+      });
     } finally {
       await engine.close();
     }
   });
 
-  test('engine down (HTTP 503 and closed TCP port) returns the single plain ENGINE_DOWN_MESSAGE', async () => {
-    const engine = await startFakeEngine({ return503: true });
+  test('engine down (HTTP 503, closed TCP port, and fresh install with missing bearer) returns ENGINE_DOWN_MESSAGE', async () => {
+    const engine503 = await startFakeEngine({ return503: true });
     try {
-      const client = createMcpSurfaceClient({ baseUrl: engine.url, token: 'oly_test_mcp_token' });
-      const health = await client.health();
+      const client503 = createMcpSurfaceClient({
+        baseUrl: engine503.url,
+        token: 'oly_test_mcp_token',
+      });
+      const health = await client503.health();
       expect(health.reachable).toBe(false);
       expect(health.message).toBe(ENGINE_DOWN_MESSAGE);
 
-      const server = createMcpServer({ client });
-      const resp = await server.handleMessage({
-        jsonrpc: '2.0', id: 40, method: 'tools/call',
-        params: { name: 'olympus_list', arguments: {} },
+      await withMcpClient({ client: client503 }, async (mcp) => {
+        const res = (await mcp.callTool({
+          name: 'olympus_list',
+          arguments: {},
+        })) as CallToolResult;
+        expect(res.isError).toBe(true);
+        expect(textBlocks(res)[0]!).toBe(ENGINE_DOWN_MESSAGE);
       });
-      const res = resp?.result as McpToolCallResult;
-      expect(res.isError).toBe(true);
-      expect(res.content[0]!.text).toBe(ENGINE_DOWN_MESSAGE);
     } finally {
-      await engine.close();
+      await engine503.close();
     }
 
-    // Closed TCP port (real ECONNREFUSED).
-    const closedUrl = engine.url;
-    const deadClient = createMcpSurfaceClient({ baseUrl: closedUrl, token: 'oly_test_mcp_token' });
-    expect((await deadClient.health()).message).toBe(ENGINE_DOWN_MESSAGE);
-    const deadServer = createMcpServer({ client: deadClient });
-    const deadResp = await deadServer.handleMessage({
-      jsonrpc: '2.0', id: 41, method: 'tools/call',
-      params: { name: 'olympus_read', arguments: { item_ids: ['x'] } },
+    // Closed TCP port with token (real ECONNREFUSED; no reserved source ID in item_ids).
+    const closedUrl = engine503.url;
+    const deadClient = createMcpSurfaceClient({
+      baseUrl: closedUrl,
+      token: 'oly_test_mcp_token',
     });
-    const deadRes = deadResp?.result as McpToolCallResult;
-    expect(deadRes.isError).toBe(true);
-    expect(deadRes.content[0]!.text).toBe(ENGINE_DOWN_MESSAGE);
+    expect((await deadClient.health()).message).toBe(ENGINE_DOWN_MESSAGE);
+    await withMcpClient({ client: deadClient }, async (mcp) => {
+      const res = (await mcp.callTool({
+        name: 'olympus_read',
+        arguments: { item_ids: ['item-down-1'] },
+      })) as CallToolResult;
+      expect(res.isError).toBe(true);
+      expect(textBlocks(res)[0]!).toBe(ENGINE_DOWN_MESSAGE);
+    });
+
+    // Fresh install: NO bearer token file AND engine down must report ENGINE_DOWN_MESSAGE first.
+    await withTempDir('olympus-mcp-fresh-down-', async (emptyDir) => {
+      const freshDead = createMcpSurfaceClient({ baseUrl: closedUrl, dataDir: emptyDir });
+      await withMcpClient({ client: freshDead }, async (mcp) => {
+        const res = (await mcp.callTool({
+          name: 'olympus_list',
+          arguments: {},
+        })) as CallToolResult;
+        expect(res.isError).toBe(true);
+        expect(textBlocks(res)[0]!).toBe(ENGINE_DOWN_MESSAGE);
+      });
+
+      // When the engine IS up with no bearer token, reports missing bearer.
+      const freshUp = createMcpSurfaceClient({ baseUrl: sharedEngine.url, dataDir: emptyDir });
+      await withMcpClient({ client: freshUp }, async (mcp) => {
+        const res = (await mcp.callTool({
+          name: 'olympus_list',
+          arguments: {},
+        })) as CallToolResult;
+        expect(res.isError).toBe(true);
+        expect(textBlocks(res)[0]!).toContain('No bearer token found for mcp');
+      });
+    });
   });
 
-  test('stdio JSON-RPC 2.0 transport handles initialize, ping, tools/list, and parse/unknown errors', async () => {
+  test('stdio MCP SDK transport negotiates protocolVersion (rejects echoing unsupported versions) and handles ping/unknown tools', async () => {
     const input = new PassThrough();
     const output = new PassThrough();
     const lines: string[] = [];
     output.setEncoding('utf8');
-    output.on('data', (chunk: string) => {
-      for (const line of chunk.split('\n')) if (line.trim()) lines.push(line);
-    });
 
-    const client = createMcpSurfaceClient({ baseUrl: sharedEngine.url, token: 'oly_test_mcp_token' });
-    const handle = startMcpStdioServer({ client }, { input, output });
+    const waitForLines = (count: number): Promise<void> =>
+      new Promise((resolveWait, rejectWait) => {
+        if (lines.length >= count) {
+          resolveWait();
+          return;
+        }
+        const timer = setTimeout(() => rejectWait(new Error(`Timed out waiting for ${count} lines`)), 2000);
+        const onData = (chunk: string) => {
+          for (const line of chunk.split('\n')) {
+            if (line.trim()) {
+              lines.push(line);
+            }
+          }
+          if (lines.length >= count) {
+            clearTimeout(timer);
+            output.off('data', onData);
+            resolveWait();
+          }
+        };
+        output.on('data', onData);
+      });
+
+    const surfaceClient = createMcpSurfaceClient({
+      baseUrl: sharedEngine.url,
+      token: 'oly_test_mcp_token',
+    });
+    const handle = await startMcpStdioServer({ client: surfaceClient }, { input, output });
     try {
-      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } })}\n`);
+      const wait3 = waitForLines(3);
+      // Request an unsupported protocolVersion: SDK must negotiate to a supported version, never echo '1999-01-01'.
+      input.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '1999-01-01',
+            capabilities: {},
+            clientInfo: { name: 'probe', version: '0.0.1' },
+          },
+        })}\n`,
+      );
       input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
       input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' })}\n`);
-      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'unknown_tool' } })}\n`);
-      input.write('{bad json\n');
+      input.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'unknown_tool', arguments: {} },
+        })}\n`,
+      );
 
-      await new Promise((r) => setTimeout(r, 60));
-      const parsed = lines.map((l) => JSON.parse(l) as JsonRpcResponse);
-      expect(parsed).toHaveLength(4);
+      await wait3;
+      const parsed = lines.map(
+        (l) => JSON.parse(l) as { id: number; result?: Record<string, unknown>; error?: { code: number } },
+      );
+      expect(parsed).toHaveLength(3);
       expect(parsed[0]!.id).toBe(1);
-      expect((parsed[0]!.result as { protocolVersion: string }).protocolVersion).toBe('2025-03-26');
+      const negotiated = parsed[0]!.result?.protocolVersion as string;
+      expect(negotiated).not.toBe('1999-01-01');
+      expect(SUPPORTED_PROTOCOL_VERSIONS).toContain(negotiated);
       expect(parsed[1]!.id).toBe(2);
       expect(parsed[1]!.result).toEqual({});
+      expect(parsed[2]!.id).toBe(3);
       expect(parsed[2]!.error?.code).toBe(-32602);
-      expect(parsed[3]!.error?.code).toBe(-32700);
     } finally {
-      handle.close();
+      await handle.close();
       input.end();
       output.end();
     }

@@ -1,161 +1,351 @@
-// Local MCP stdio server for Claude Code and local MCP hosts (Plan 5, 6, 11.8, R18, R27, R36).
+// Local MCP stdio server built on the official MIT-licensed MCP TypeScript SDK
+// (Plan 5, 6, 11.8, R18, R27, R36, Amendment 8 & 9).
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { createInterface } from 'node:readline';
+import type { Readable, Writable } from 'node:stream';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import {
-  DEFAULT_LIMITS,
-  type AnswerInput, type ApprovalPromptRef, type ListInput, type ReadInput, type ReadResult,
-  type SearchInput, type SurfaceClient, type TurnFacts, type VerbOutcome,
+  CallToolRequestSchema,
+  ErrorCode,
+  ListToolsRequestSchema,
+  McpError,
+  type CallToolResult,
+  type TextContent,
+} from '@modelcontextprotocol/sdk/types.js';
+import type {
+  AnswerInput,
+  ApprovalPromptRef,
+  ConnectorRegistryView,
+  ListInput,
+  ReadInput,
+  ReadResult,
+  SearchHit,
+  SearchInput,
+  SearchResult,
+  TurnFacts,
+  VerbOutcome,
 } from '@olympus/memory-core';
 import { ENGINE_V1_ROUTES, type ManageOperation } from '../../engine/api-types.ts';
-import { createToolTable, getToolDefinition, type OlympusToolDefinition, type ToolTableOptions } from '../tools.ts';
 import {
-  ENGINE_DOWN_MESSAGE, EngineApiError, EngineUnavailableError,
-  createEngineSurfaceClient, type EngineSurfaceClientOptions,
+  createToolTable,
+  getToolDefinition,
+  type OlympusToolDefinition,
+  type OlympusToolName,
+  type OlympusToolRoute,
+} from '../tools.ts';
+import {
+  ENGINE_DOWN_MESSAGE,
+  EngineApiError,
+  EngineUnavailableError,
+  createEngineSurfaceClient,
+  findLimitValue,
+  type EngineSurfaceClient,
+  type EngineSurfaceClientOptions,
 } from './client.ts';
 
-const PROTOCOL_VERSION = '2025-03-26';
 const FALLBACK_APPROVAL =
-  'Approval is required before Secure content can be shown. Approve this request in Olympus when the approval page is available.';
-const JSONRPC_ERR = { parse: -32700, invalidReq: -32600, noMethod: -32601, badParams: -32602 } as const; // number-ok: JSON-RPC 2.0 standard error codes
+  'Approval is required before Secure content can be shown. ' +
+  'Approve this request in Olympus when the approval page is available.';
 
-export interface McpTextContent { readonly type: 'text'; readonly text: string }
-export interface McpToolCallResult { readonly content: readonly McpTextContent[]; readonly isError?: boolean }
-export interface JsonRpcResponse {
-  readonly jsonrpc: '2.0'; readonly id: string | number | null;
-  readonly result?: unknown; readonly error?: { readonly code: number; readonly message: string };
-}
+const KNOWN_TOOL_ROUTES: Readonly<Record<OlympusToolName, OlympusToolRoute>> = {
+  olympus_list: ENGINE_V1_ROUTES.verbList,
+  olympus_read: ENGINE_V1_ROUTES.verbRead,
+  olympus_search: ENGINE_V1_ROUTES.verbSearch,
+  olympus_answer: ENGINE_V1_ROUTES.verbAnswer,
+  olympus_manage: ENGINE_V1_ROUTES.manage,
+};
+
+export type McpTextContent = TextContent;
+export type McpToolCallResult = CallToolResult;
+
 export interface McpServerConfig {
-  readonly client: SurfaceClient; readonly serverName?: string; readonly serverVersion?: string;
-  readonly sessionId?: string; readonly tools?: readonly OlympusToolDefinition[]; readonly toolTableOptions?: ToolTableOptions;
-}
-export interface McpServer {
-  readonly tools: readonly OlympusToolDefinition[]; readonly sessionId: string;
-  handleMessage(raw: unknown): Promise<JsonRpcResponse | null>;
+  readonly client: EngineSurfaceClient;
+  readonly serverName?: string;
+  readonly serverVersion?: string;
+  readonly sessionId?: string;
+  readonly registry?: Pick<ConnectorRegistryView, 'listSourceIds'>;
+  readonly tools?: readonly OlympusToolDefinition[];
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+export interface OlympusMcpServer {
+  readonly server: Server;
+  readonly sessionId: string;
+  connect(transport: Transport): Promise<void>;
+  close(): Promise<void>;
+  listTools(): Promise<readonly OlympusToolDefinition[]>;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
 const textResult = (text: string, isError = false): McpToolCallResult =>
-  isError ? { content: [{ type: 'text', text }], isError: true } : { content: [{ type: 'text', text }] };
+  isError
+    ? { content: [{ type: 'text', text }], isError: true }
+    : { content: [{ type: 'text', text }] };
 
-function formatVerbatimRead(res: ReadResult & { readonly status: 'done' }): McpToolCallResult {
+const isContentWithheldHit = (hit: SearchHit): boolean =>
+  (hit as { readonly content_withheld?: unknown }).content_withheld === true;
+
+function formatVerbatimRead(
+  res: ReadResult & { readonly status: 'done' },
+  verbatimMaxChars: number | null,
+): McpToolCallResult {
   const blocks: McpTextContent[] = [];
-  const header = [
-    res.secure_marker ?? (res.items.some((i) => i.secure) ? 'Secure, sent at your request (secure: true).' : ''),
+  const headerLines = [
+    res.secure_marker ?? '',
     res.omitted_secure_count > 0 ? `Omitted Secure items: ${res.omitted_secure_count}.` : '',
     res.next_cursor ? `next_cursor: ${res.next_cursor}` : '',
+    res.denied_reason ? `denied_reason: ${res.denied_reason}` : '',
   ].filter(Boolean);
-  if (header.length > 0) blocks.push({ type: 'text', text: header.join('\n') });
+  if (headerLines.length > 0) {
+    blocks.push({ type: 'text', text: headerLines.join('\n') });
+  }
 
   for (const item of res.items) {
     const label = item.title ? `${item.item_id} (${item.title})` : item.item_id;
+    const attachments = item.attachments
+      .map((a) => `${a.item_id}:${a.title ?? a.media_kind}`)
+      .join(', ');
     const meta = [
       item.secure ? 'secure: true' : '',
-      item.parent_item_id ? `parent=${item.parent_item_id}${item.parent_title ? ` (${item.parent_title})` : ''}` : '',
-      item.attachments.length > 0 ? `attachments=[${item.attachments.map((a) => `${a.item_id}:${a.title ?? a.media_kind}`).join(', ')}]` : '',
-    ].filter(Boolean).join(', ');
+      item.parent_item_id
+        ? `parent=${item.parent_item_id}${item.parent_title ? ` (${item.parent_title})` : ''}`
+        : '',
+      attachments ? `attachments=[${attachments}]` : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
     const metaSuffix = meta ? `, ${meta}` : '';
-    if (item.omitted_reason === 'truncated_to_link' || (item.verbatim && item.text === null && item.exact_text_url)) {
-      blocks.push({ type: 'text', text: `Item ${label} (${item.total_chars} chars, exceeds ${DEFAULT_LIMITS.TOOL_RESULT_VERBATIM_MAX_CHARS} chars${metaSuffix}). Exact text link: ${item.exact_text_url ?? '(unavailable)'}` });
+
+    if (
+      item.omitted_reason === 'truncated_to_link' ||
+      (item.verbatim && item.text === null && item.exact_text_url)
+    ) {
+      const capText =
+        verbatimMaxChars !== null ? `, exceeds ${verbatimMaxChars} chars` : '';
+      const linkText = item.exact_text_url ?? '(unavailable)';
+      blocks.push({
+        type: 'text',
+        text: `Item ${label} (${item.total_chars} chars${capText}${metaSuffix}). Exact text link: ${linkText}`,
+      });
     } else if (item.verbatim && item.text !== null) {
       const link = item.exact_text_url ? ` Exact text link: ${item.exact_text_url}` : '';
-      blocks.push({ type: 'text', text: `Verbatim text (${item.text.length} chars, item ${label}${metaSuffix}). Show the following text unchanged.${link}` });
+      blocks.push({
+        type: 'text',
+        text:
+          `Verbatim text (${item.text.length} chars, item ${label}${metaSuffix}). ` +
+          `Show the following text unchanged.${link}`,
+      });
       blocks.push({ type: 'text', text: item.text });
-    } else blocks.push({ type: 'text', text: JSON.stringify(item) });
+    } else {
+      blocks.push({ type: 'text', text: JSON.stringify(item) });
+    }
+  }
+
+  if (res.messages && res.messages.length > 0) {
+    blocks.push({ type: 'text', text: JSON.stringify({ messages: res.messages }) });
+  }
+  if (res.direct_send) {
+    blocks.push({ type: 'text', text: JSON.stringify({ direct_send: res.direct_send }) });
   }
   return { content: blocks };
 }
 
-function formatOutcome(route: string, outcome: VerbOutcome<unknown>): McpToolCallResult {
-  if (outcome.status === 'running') return textResult(JSON.stringify(outcome));
+function formatOutcome(
+  route: OlympusToolRoute,
+  outcome: VerbOutcome<unknown>,
+  verbatimMaxChars: number | null,
+): McpToolCallResult {
+  if (outcome.status === 'running') {
+    return textResult(JSON.stringify(outcome));
+  }
   const ref = (outcome as { readonly approval_required?: unknown }).approval_required;
-  if (isRecord(ref) && typeof ref.summary === 'string') return textResult((ref as unknown as ApprovalPromptRef).summary.trim() || FALLBACK_APPROVAL);
+  if (isRecord(ref) && typeof ref.summary === 'string') {
+    const prompt = ref as unknown as ApprovalPromptRef;
+    return textResult(prompt.summary.trim() || FALLBACK_APPROVAL);
+  }
   if (route === ENGINE_V1_ROUTES.verbRead) {
     const readOutcome = outcome as ReadResult & { readonly status: 'done' };
-    if (readOutcome.items.some((item) => item.verbatim)) return formatVerbatimRead(readOutcome);
+    if (readOutcome.items.some((item) => item.verbatim)) {
+      return formatVerbatimRead(readOutcome, verbatimMaxChars);
+    }
+  }
+  if (route === ENGINE_V1_ROUTES.verbSearch) {
+    const searchOutcome = outcome as SearchResult & { readonly status: 'done' };
+    const withheld = searchOutcome.hits.filter(isContentWithheldHit);
+    if (withheld.length > 0) {
+      const notice = withheld
+        .map((h) => `Item ${h.item_id} (${h.title ?? '(untitled)'}): Secure, needs your approval.`)
+        .join('\n');
+      return {
+        content: [
+          { type: 'text', text: notice },
+          { type: 'text', text: JSON.stringify(outcome) },
+        ],
+      };
+    }
   }
   return textResult(JSON.stringify(outcome));
 }
 
-export const createMcpSurfaceClient = (options: Omit<EngineSurfaceClientOptions, 'surfaceKind'> = {}) =>
-  createEngineSurfaceClient({ ...options, surfaceKind: 'mcp' });
+export function createMcpSurfaceClient(
+  options: Omit<EngineSurfaceClientOptions, 'surfaceKind'> = {},
+): EngineSurfaceClient {
+  return createEngineSurfaceClient({ ...options, surfaceKind: 'mcp' });
+}
 
-export function createMcpServer(config: McpServerConfig): McpServer {
-  const tools = config.tools ?? createToolTable(config.toolTableOptions);
+export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
   const sessionId = config.sessionId ?? `mcp_${randomUUID()}`;
-  const serverInfo = { name: config.serverName ?? 'olympus', version: config.serverVersion ?? '2.0.0-alpha.0' };
-  const turn = (): TurnFacts => ({
-    session_id: sessionId, session_kind: 'local_mcp', sender_is_owner: true,
-    supports_direct_send: false, approval_channel: 'approval_page',
+  const server = new Server(
+    {
+      name: config.serverName ?? 'olympus',
+      version: config.serverVersion ?? '2.0.0-alpha.0',
+    },
+    { capabilities: { tools: { listChanged: false } } },
+  );
+
+  let cachedTools: readonly OlympusToolDefinition[] | null = config.tools ?? null;
+  let cachedVerbatimMaxChars: number | null = null;
+
+  async function ensureEngineState(): Promise<{
+    readonly tools: readonly OlympusToolDefinition[];
+    readonly verbatimMaxChars: number | null;
+  }> {
+    if (cachedTools !== null && cachedVerbatimMaxChars !== null) {
+      return { tools: cachedTools, verbatimMaxChars: cachedVerbatimMaxChars };
+    }
+    const status = await config.client.status();
+    cachedVerbatimMaxChars = findLimitValue(status.limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
+    if (cachedTools === null) {
+      cachedTools = createToolTable({ limits: status.limits, registry: config.registry });
+    }
+    return { tools: cachedTools, verbatimMaxChars: cachedVerbatimMaxChars };
+  }
+
+  async function listTools(): Promise<readonly OlympusToolDefinition[]> {
+    if (config.tools) {
+      return config.tools;
+    }
+    const state = await ensureEngineState();
+    return state.tools;
+  }
+
+  const makeTurn = (): TurnFacts => ({
+    session_id: sessionId,
+    session_kind: 'local_mcp',
+    sender_is_owner: true,
+    supports_direct_send: false,
+    approval_channel: 'approval_page',
   });
-  const dispatch: Record<string, (args: Record<string, unknown>, t: TurnFacts) => Promise<VerbOutcome<unknown>>> = {
+
+  const dispatch: Readonly<
+    Record<OlympusToolRoute, (args: Record<string, unknown>, t: TurnFacts) => Promise<VerbOutcome<unknown>>>
+  > = {
     [ENGINE_V1_ROUTES.verbList]: (a, t) => config.client.list(a as unknown as ListInput, t),
     [ENGINE_V1_ROUTES.verbRead]: (a, t) => config.client.read(a as unknown as ReadInput, t),
     [ENGINE_V1_ROUTES.verbSearch]: (a, t) => config.client.search(a as unknown as SearchInput, t),
     [ENGINE_V1_ROUTES.verbAnswer]: (a, t) => config.client.answer(a as unknown as AnswerInput, t),
     [ENGINE_V1_ROUTES.manage]: (a, t) => {
       const { call_id: rawCid, ...op } = a;
-      return config.client.manage(op as unknown as ManageOperation, t, typeof rawCid === 'string' && rawCid.trim() ? rawCid : undefined);
+      const cid = typeof rawCid === 'string' && rawCid.trim().length > 0 ? rawCid : undefined;
+      return config.client.manage(op as unknown as ManageOperation, t, cid);
     },
   };
 
-  async function invokeTool(tool: OlympusToolDefinition, args: Record<string, unknown>): Promise<McpToolCallResult> {
-    try { return formatOutcome(tool.route, await dispatch[tool.route]!(args, turn())); }
-    catch (err) {
-      if (err instanceof EngineUnavailableError) return textResult(ENGINE_DOWN_MESSAGE, true);
-      if (err instanceof EngineApiError && err.code === 'approval_required') return textResult(err.message.trim() || FALLBACK_APPROVAL);
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    try {
+      const tools = await listTools();
+      return {
+        tools: tools.map(({ name, description, inputSchema }) => ({
+          name,
+          description,
+          inputSchema: inputSchema as {
+            type: 'object';
+            properties?: Record<string, object>;
+            required?: string[];
+          },
+        })),
+      };
+    } catch (err) {
+      if (err instanceof EngineUnavailableError) {
+        throw new McpError(ErrorCode.InternalError, ENGINE_DOWN_MESSAGE);
+      }
+      throw err;
+    }
+  });
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const name = request.params.name;
+    const args = isRecord(request.params.arguments) ? request.params.arguments : {};
+
+    let route: OlympusToolRoute | undefined;
+    let verbatimMaxChars = cachedVerbatimMaxChars;
+
+    if (cachedTools !== null) {
+      route = getToolDefinition(name, cachedTools)?.route;
+    } else {
+      route = KNOWN_TOOL_ROUTES[name as OlympusToolName];
+    }
+
+    if (!route) {
+      throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
+    }
+
+    try {
+      const outcome = await dispatch[route](args, makeTurn());
+      if (
+        route === ENGINE_V1_ROUTES.verbRead &&
+        outcome.status === 'done' &&
+        verbatimMaxChars === null &&
+        (outcome as unknown as ReadResult).items.some(
+          (i) => i.omitted_reason === 'truncated_to_link' || (i.verbatim && i.text === null),
+        )
+      ) {
+        const status = await config.client.status();
+        verbatimMaxChars = findLimitValue(status.limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
+        cachedVerbatimMaxChars = verbatimMaxChars;
+      }
+      return formatOutcome(route, outcome, verbatimMaxChars);
+    } catch (err) {
+      if (err instanceof EngineUnavailableError) {
+        return textResult(ENGINE_DOWN_MESSAGE, true);
+      }
+      if (err instanceof EngineApiError && err.code === 'approval_required') {
+        return textResult(err.message.trim() || FALLBACK_APPROVAL);
+      }
       return textResult(err instanceof Error ? err.message : 'Tool call failed', true);
     }
-  }
+  });
 
   return {
-    tools, sessionId,
-    async handleMessage(raw: unknown): Promise<JsonRpcResponse | null> {
-      if (!isRecord(raw)) return { jsonrpc: '2.0', id: null, error: { code: JSONRPC_ERR.invalidReq, message: 'Invalid Request' } };
-      const id = raw.id === undefined ? null : (raw.id as string | number | null);
-      if (raw.method === 'initialize') {
-        const pv = isRecord(raw.params) && typeof raw.params.protocolVersion === 'string' && raw.params.protocolVersion ? raw.params.protocolVersion : PROTOCOL_VERSION;
-        return { jsonrpc: '2.0', id, result: { protocolVersion: pv, capabilities: { tools: { listChanged: false } }, serverInfo } };
-      }
-      if (raw.method === 'notifications/initialized' || raw.method === 'notifications/cancelled') return null;
-      if (raw.method === 'ping') return { jsonrpc: '2.0', id, result: {} };
-      if (raw.method === 'tools/list') {
-        return { jsonrpc: '2.0', id, result: { tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) } };
-      }
-      if (raw.method === 'tools/call') {
-        const params = isRecord(raw.params) ? raw.params : {};
-        const name = typeof params.name === 'string' ? params.name : '';
-        const tool = getToolDefinition(name, tools);
-        if (!tool) return { jsonrpc: '2.0', id, error: { code: JSONRPC_ERR.badParams, message: `Unknown tool: ${name}` } };
-        return { jsonrpc: '2.0', id, result: await invokeTool(tool, isRecord(params.arguments) ? params.arguments : {}) };
-      }
-      return raw.id === undefined ? null : { jsonrpc: '2.0', id, error: { code: JSONRPC_ERR.noMethod, message: `Method not found: ${String(raw.method ?? '')}` } };
-    },
+    server,
+    sessionId,
+    connect: (transport: Transport) => server.connect(transport),
+    close: () => server.close(),
+    listTools,
   };
 }
 
-export function startMcpStdioServer(
+export async function startMcpStdioServer(
   config: McpServerConfig,
-  io: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream } = { input: process.stdin, output: process.stdout },
-): { readonly server: McpServer; close(): void } {
-  const server = createMcpServer(config);
-  const rl = createInterface({ input: io.input, crlfDelay: Infinity });
-  let pending = Promise.resolve();
-  rl.on('line', (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    pending = pending.then(async () => {
-      let parsed: unknown;
-      try { parsed = JSON.parse(trimmed); } catch {
-        io.output.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: JSONRPC_ERR.parse, message: 'Parse error' } })}\n`);
-        return;
-      }
-      const resp = await server.handleMessage(parsed);
-      if (resp !== null) io.output.write(`${JSON.stringify(resp)}\n`);
-    });
-  });
-  return { server, close: () => rl.close() };
+  io?: { readonly input?: Readable; readonly output?: Writable },
+): Promise<{ readonly server: OlympusMcpServer; close(): Promise<void> }> {
+  const mcpServer = createMcpServer(config);
+  const transport = new StdioServerTransport(io?.input, io?.output);
+  await mcpServer.connect(transport);
+  return {
+    server: mcpServer,
+    close: () => mcpServer.close(),
+  };
 }
 
-const isMain = typeof process !== 'undefined' && process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
-if (isMain) startMcpStdioServer({ client: createMcpSurfaceClient() });
+const isMain =
+  typeof process !== 'undefined' &&
+  typeof process.argv[1] === 'string' &&
+  resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
+
+if (isMain) {
+  await startMcpStdioServer({ client: createMcpSurfaceClient() });
+}

@@ -10,6 +10,7 @@
     "./contracts": "./src/contracts.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@olympus/memory-core": "workspace:*"
   }
 }
