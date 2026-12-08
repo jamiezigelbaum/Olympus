@@ -1,0 +1,360 @@
+// TypeScript AST helpers for v2/scripts/check-boundaries.ts.
+// Provides a single structural parser layer so multiline imports/re-exports, inline type imports,
+// aliases, safe numeric-literal contexts, and env-var destructuring are verified accurately.
+
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import ts from 'typescript';
+
+export const SQL_DRIVER_PACKAGES = new Set([
+  'bun:sqlite',
+  'better-sqlite3',
+  'node:sqlite',
+  'sqlite3',
+  'pg',
+  'postgres',
+]);
+
+const DEFAULT_LIMITS_FALLBACK_CAP = 75;
+
+export const toPosix = (p: string): string => p.split(sep).join('/');
+
+export function lineOf(sf: ts.SourceFile, pos: number): number {
+  return sf.getLineAndCharacterOfPosition(pos).line + 1;
+}
+
+export function parseSourceFile(rel: string, raw: string): ts.SourceFile {
+  const kind = rel.endsWith('.tsx')
+    ? ts.ScriptKind.TSX
+    : rel.endsWith('.js') || rel.endsWith('.mjs') || rel.endsWith('.cjs')
+      ? ts.ScriptKind.JS
+      : ts.ScriptKind.TS;
+  return ts.createSourceFile(rel, raw, ts.ScriptTarget.Latest, true, kind);
+}
+
+export interface ModuleEdge {
+  readonly line: number;
+  readonly kind: 'import' | 'export' | 'dynamic';
+  readonly specifier: string | null;
+  readonly isTypeOnly: boolean;
+  readonly isDynamicUnresolved: boolean;
+  readonly namedBindings: readonly {
+    readonly imported: string;
+    readonly local: string;
+    readonly isTypeOnly: boolean;
+  }[];
+}
+
+export function extractModuleEdges(sf: ts.SourceFile): ModuleEdge[] {
+  const edges: ModuleEdge[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const clause = node.importClause;
+      const named: { imported: string; local: string; isTypeOnly: boolean }[] = [];
+      let isTypeOnly = Boolean(clause?.isTypeOnly);
+      if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          named.push({
+            imported: (el.propertyName ?? el.name).text,
+            local: el.name.text,
+            isTypeOnly: isTypeOnly || el.isTypeOnly,
+          });
+        }
+        if (!clause.name && named.length > 0 && named.every((n) => n.isTypeOnly)) {
+          isTypeOnly = true;
+        }
+      }
+      edges.push({
+        line: lineOf(sf, node.getStart(sf)),
+        kind: 'import',
+        specifier: node.moduleSpecifier.text,
+        isTypeOnly,
+        isDynamicUnresolved: false,
+        namedBindings: named,
+      });
+    } else if (
+      ts.isExportDeclaration(node) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      const named: { imported: string; local: string; isTypeOnly: boolean }[] = [];
+      let isTypeOnly = node.isTypeOnly;
+      if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+        for (const el of node.exportClause.elements) {
+          named.push({
+            imported: (el.propertyName ?? el.name).text,
+            local: el.name.text,
+            isTypeOnly: isTypeOnly || el.isTypeOnly,
+          });
+        }
+        if (named.length > 0 && named.every((n) => n.isTypeOnly)) isTypeOnly = true;
+      }
+      edges.push({
+        line: lineOf(sf, node.getStart(sf)),
+        kind: 'export',
+        specifier: node.moduleSpecifier.text,
+        isTypeOnly,
+        isDynamicUnresolved: false,
+        namedBindings: named,
+      });
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteral(node.moduleReference.expression)
+    ) {
+      edges.push({
+        line: lineOf(sf, node.getStart(sf)),
+        kind: 'import',
+        specifier: node.moduleReference.expression.text,
+        isTypeOnly: node.isTypeOnly,
+        isDynamicUnresolved: false,
+        namedBindings: [],
+      });
+    } else if (ts.isCallExpression(node)) {
+      const isDynImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+      if ((isDynImport || isRequire) && node.arguments.length > 0) {
+        const arg = node.arguments[0]!;
+        if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+          edges.push({
+            line: lineOf(sf, node.getStart(sf)),
+            kind: 'dynamic',
+            specifier: arg.text,
+            isTypeOnly: false,
+            isDynamicUnresolved: false,
+            namedBindings: [],
+          });
+        } else {
+          edges.push({
+            line: lineOf(sf, node.getStart(sf)),
+            kind: 'dynamic',
+            specifier: null,
+            isTypeOnly: false,
+            isDynamicUnresolved: true,
+            namedBindings: [],
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return edges;
+}
+
+export function resolveImportRelativeToV2(
+  rootDir: string,
+  relFile: string,
+  spec: string,
+): string | null {
+  if (!spec.startsWith('.')) return null;
+  return toPosix(relative(rootDir, resolve(dirname(join(rootDir, relFile)), spec)));
+}
+
+export function resolveExistingRelFile(
+  rootDir: string,
+  relFile: string,
+  spec: string,
+  knownFiles: ReadonlySet<string>,
+): string | null {
+  if (spec.startsWith('@olympus/')) {
+    const rest = spec.slice('@olympus/'.length);
+    const [pkg, ...sub] = rest.split('/');
+    const base =
+      sub.length > 0 ? `packages/${pkg}/${sub.join('/')}` : `packages/${pkg}/src/index.ts`;
+    for (const c of [base, `${base}.ts`, `${base}/index.ts`]) {
+      if (knownFiles.has(c)) return c;
+    }
+    return null;
+  }
+  const base = resolveImportRelativeToV2(rootDir, relFile, spec);
+  if (base === null || base.startsWith('..')) return null;
+  for (const c of [base, `${base}.ts`, `${base}.mts`, `${base}.js`, `${base}/index.ts`, `${base}/index.js`]) {
+    if (knownFiles.has(c)) return c;
+  }
+  return null;
+}
+
+export function moduleReExportsStorage(
+  startRel: string,
+  rootDir: string,
+  edgesByFile: ReadonlyMap<string, readonly ModuleEdge[]>,
+  knownFiles: ReadonlySet<string>,
+  visited = new Set<string>(),
+): string | null {
+  if (visited.has(startRel)) return null;
+  visited.add(startRel);
+  if (startRel.includes('/store/')) return startRel;
+  const edges = edgesByFile.get(startRel);
+  if (!edges) return null;
+  for (const edge of edges) {
+    if (edge.kind !== 'export' || edge.isTypeOnly || !edge.specifier) continue;
+    if (SQL_DRIVER_PACKAGES.has(edge.specifier) || /(^|\/)store(\/|\.ts|$)/.test(edge.specifier)) {
+      return edge.specifier;
+    }
+    const target = resolveExistingRelFile(rootDir, startRel, edge.specifier, knownFiles);
+    if (target) {
+      const hit = moduleReExportsStorage(target, rootDir, edgesByFile, knownFiles, visited);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export function inspectLimitsAuthority(sf: ts.SourceFile): { count: number | null; cap: number } {
+  let count: number | null = null;
+  let cap = DEFAULT_LIMITS_FALLBACK_CAP;
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      if (node.name.text === 'LIMITS_MAX_COUNT' && ts.isNumericLiteral(node.initializer)) {
+        const parsed = Number(node.initializer.text.replace(/_/g, ''));
+        if (Number.isInteger(parsed) && parsed > 0) cap = parsed;
+      }
+      if (node.name.text === 'DEFAULT_LIMITS') {
+        let expr: ts.Expression = node.initializer;
+        while (
+          ts.isAsExpression(expr) ||
+          ts.isSatisfiesExpression(expr) ||
+          ts.isParenthesizedExpression(expr)
+        ) {
+          expr = expr.expression;
+        }
+        if (ts.isObjectLiteralExpression(expr)) {
+          count = expr.properties.filter((p) => ts.isPropertyAssignment(p)).length;
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return { count, cap };
+}
+
+function isStatusExpr(expr: ts.Expression): boolean {
+  if (ts.isIdentifier(expr)) return expr.text === 'status' || expr.text === 'statusCode';
+  if (ts.isPropertyAccessExpression(expr)) {
+    return expr.name.text === 'status' || expr.name.text === 'statusCode';
+  }
+  return false;
+}
+
+export function isSafeNumericLiteral(node: ts.NumericLiteral, value: number, rel: string): boolean {
+  const parent = node.parent;
+  if (!parent) return false;
+
+  // 1. Index: arr[3]
+  if (ts.isElementAccessExpression(parent) && parent.argumentExpression === node) {
+    return true;
+  }
+
+  // 2. Radix or pad width: parseInt(s, 16), n.toString(16), s.padStart(4, '0'), s.padEnd(4, '0')
+  if (ts.isCallExpression(parent)) {
+    const callee = parent.expression;
+    if (ts.isIdentifier(callee) && callee.text === 'parseInt' && parent.arguments[1] === node) {
+      return true;
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      const m = callee.name.text;
+      if ((m === 'toString' || m === 'padStart' || m === 'padEnd') && parent.arguments[0] === node) {
+        return true;
+      }
+    }
+  }
+
+  // 3. Unit conversion factor beside * or / where the OTHER operand is not a numeric literal
+  if (ts.isBinaryExpression(parent)) {
+    const op = parent.operatorToken.kind;
+    const isMulDiv =
+      op === ts.SyntaxKind.AsteriskToken ||
+      op === ts.SyntaxKind.SlashToken ||
+      op === ts.SyntaxKind.AsteriskEqualsToken ||
+      op === ts.SyntaxKind.SlashEqualsToken;
+    if (isMulDiv) {
+      const other = parent.left === node ? parent.right : parent.left;
+      if (!ts.isNumericLiteral(other)) return true;
+    }
+  }
+
+  // 4. HTTP status (100..599) beside `status` / `statusCode`
+  if (value >= 100 && value <= 599) {
+    if (
+      ts.isPropertyAssignment(parent) &&
+      ts.isIdentifier(parent.name) &&
+      (parent.name.text === 'status' || parent.name.text === 'statusCode') &&
+      parent.initializer === node
+    ) {
+      return true;
+    }
+    if (ts.isBinaryExpression(parent)) {
+      const other = parent.left === node ? parent.right : parent.left;
+      if (isStatusExpr(other)) return true;
+    }
+    if (
+      ts.isCaseClause(parent) &&
+      parent.expression === node &&
+      parent.parent &&
+      ts.isCaseBlock(parent.parent) &&
+      ts.isSwitchStatement(parent.parent.parent) &&
+      isStatusExpr(parent.parent.parent.expression)
+    ) {
+      return true;
+    }
+  }
+
+  // 5. Level constants in packages/memory-core/src/types.ts
+  if (rel === 'packages/memory-core/src/types.ts') {
+    let cur: ts.Node | undefined = parent;
+    while (cur) {
+      if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && cur.name.text.startsWith('LEVEL_')) {
+        return true;
+      }
+      if (
+        ts.isTypeAliasDeclaration(cur) &&
+        (cur.name.text === 'Level' || cur.name.text === 'ReadableLevel')
+      ) {
+        return true;
+      }
+      cur = cur.parent;
+    }
+  }
+
+  return false;
+}
+
+export function isEnvRoot(node: ts.Node): boolean {
+  return (
+    ts.isPropertyAccessExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    (node.expression.text === 'process' || node.expression.text === 'Bun') &&
+    node.name.text === 'env'
+  );
+}
+
+export function isModuleSpecifierNode(node: ts.Node): boolean {
+  const p = node.parent;
+  if (!p) return false;
+  if (ts.isImportDeclaration(p) && p.moduleSpecifier === node) return true;
+  if (ts.isExportDeclaration(p) && p.moduleSpecifier === node) return true;
+  if (ts.isExternalModuleReference(p) && p.expression === node) return true;
+  return false;
+}
+
+export function staticStringValue(node: ts.Node): string | null {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
+  return null;
+}
+
+export function matchedMethodReference(node: ts.Node, names: ReadonlySet<string>): string | null {
+  if (ts.isPropertyAccessExpression(node) && names.has(node.name.text)) return node.name.text;
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && names.has(node.expression.text)) {
+    return node.expression.text;
+  }
+  if (ts.isBindingElement(node)) {
+    if (node.propertyName && ts.isIdentifier(node.propertyName) && names.has(node.propertyName.text)) {
+      return node.propertyName.text;
+    }
+    if (!node.propertyName && ts.isIdentifier(node.name) && names.has(node.name.text)) {
+      return node.name.text;
+    }
+  }
+  return null;
+}

@@ -5,8 +5,10 @@ import type {
   AccountStatus,
   AnswerInput,
   AnswerResult,
+  ApprovalDecisionChannel,
   ApprovalPromptRef,
-  CallerContext,
+  DirectSendHandoff,
+  ItemFilter,
   Level,
   LimitName,
   ListInput,
@@ -18,13 +20,17 @@ import type {
   OwnerRuleTargetKind,
   Person,
   ReadInput,
+  ReadOrder,
   ReadResult,
   ResolvedLimitEntry,
   SearchInput,
   SearchResult,
   SyncMode,
+  TurnFacts,
   VerbOutcome,
 } from '@olympus/memory-core';
+
+export type { ApprovalDecisionChannel, ItemFilter, ReadOrder };
 
 // --- Canonical /v1 route paths ---
 
@@ -37,6 +43,7 @@ export const ENGINE_V1_ROUTES = {
   approvals: '/v1/approvals',
   approvalById: '/v1/approvals/:approval_id',
   approvalDecide: '/v1/approvals/:approval_id/decide',
+  deliveryAck: '/v1/delivery/:delivery_id/ack',
   ingest: '/v1/ingest',
   status: '/v1/status',
   health: '/v1/health',
@@ -44,6 +51,7 @@ export const ENGINE_V1_ROUTES = {
   unlockChallenge: '/v1/unlock/challenge',
   unlockVerifyPasskey: '/v1/unlock/verify-passkey',
   unlockVerifyPhrase: '/v1/unlock/verify-phrase',
+  unlockRedeemLink: '/v1/unlock/redeem-link',
   unlockRevoke: '/v1/unlock/revoke',
 } as const;
 
@@ -72,32 +80,35 @@ export interface ApiErrorResponse {
 }
 
 // --- /v1/verbs/{list,read,search,answer} ---
+// Wire requests carry TurnFacts only (freeze review C.1). Surface identity, token id,
+// and is_secure_model_agent come strictly from the authenticated bearer token (SurfaceTokenRecord).
+// Each verb carries its single canonical `call_id` inside `input`.
 
 export interface VerbListRequest {
   readonly input: ListInput;
-  readonly caller: CallerContext;
-  readonly call_id?: string;
+  readonly turn: TurnFacts;
 }
 export type VerbListResponse = VerbOutcome<ListResult>;
 
 export interface VerbReadRequest {
   readonly input: ReadInput;
-  readonly caller: CallerContext;
-  readonly call_id?: string;
+  readonly turn: TurnFacts;
 }
-export type VerbReadResponse = VerbOutcome<ReadResult>;
+/** Host-only wire result for /v1/verbs/read; surfaces execute direct_send_handoff and strip it before returning to the agent. */
+export interface EngineReadResult extends ReadResult {
+  readonly direct_send_handoff?: DirectSendHandoff;
+}
+export type VerbReadResponse = VerbOutcome<EngineReadResult>;
 
 export interface VerbSearchRequest {
   readonly input: SearchInput;
-  readonly caller: CallerContext;
-  readonly call_id?: string;
+  readonly turn: TurnFacts;
 }
 export type VerbSearchResponse = VerbOutcome<SearchResult>;
 
 export interface VerbAnswerRequest {
   readonly input: AnswerInput;
-  readonly caller: CallerContext;
-  readonly call_id?: string;
+  readonly turn: TurnFacts;
 }
 export type VerbAnswerResponse = VerbOutcome<AnswerResult>;
 
@@ -196,7 +207,7 @@ export type ManageAction = ManageOperation['action'];
 
 export interface ManageRequest {
   readonly operation: ManageOperation;
-  readonly caller: CallerContext;
+  readonly turn: TurnFacts;
   readonly call_id?: string;
 }
 
@@ -282,8 +293,6 @@ export type ApprovalKind =
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
 
-export type ApprovalDecisionChannel = 'openclaw' | 'mcp_elicitation' | 'dashboard_touch';
-
 export interface ApprovalRecord {
   readonly approval_id: string;
   readonly kind: ApprovalKind;
@@ -306,14 +315,30 @@ export interface GetApprovalResponse {
   readonly approval: ApprovalRecord;
 }
 
+/**
+ * Approval decision request (freeze review C.3 & C.4).
+ * The engine refuses any `channel` not listed in the authenticated token's `approval_channels`.
+ * Dashboard unlock sessions travel exclusively via the HTTP session cookie, never as a JSON field.
+ */
 export interface DecideApprovalRequest {
   readonly decision: 'approve' | 'deny';
   readonly channel: ApprovalDecisionChannel;
-  readonly unlock_session_id?: string;
 }
 
 export interface DecideApprovalResponse {
   readonly approval: ApprovalRecord;
+}
+
+// --- /v1/delivery/:delivery_id/ack (Plan 6, P8, P11) ---
+
+export interface DeliveryAckRequest {
+  readonly status: 'sent' | 'failed';
+  readonly error?: string;
+  readonly parts_sent?: number;
+}
+
+export interface DeliveryAckResponse {
+  readonly acknowledged: true;
 }
 
 // --- /v1/ingest (Plan 11.8, 11.10, R31) ---
@@ -394,6 +419,8 @@ export interface StatusResponse {
   readonly spending: readonly StatusSpendingEntry[];
   readonly models: readonly ModelJobAssignment[];
   readonly limits: readonly ResolvedLimitEntry[];
+  /** Tap-to-raise privacy limits whose limits.yaml value exceeded the owner-approved cap (freeze review F). */
+  readonly unapproved_limit_raises?: readonly LimitName[];
 }
 
 // --- /v1/health (Plan 11.8, P16) ---
@@ -429,9 +456,13 @@ export interface UnlockStatusResponse {
   readonly passkeys: readonly PasskeySummary[];
 }
 
+/**
+ * WebAuthn challenge request (freeze review C.4).
+ * The engine validates `origin` against its own allowlist and derives `rp_id` itself;
+ * a caller may never supply `rp_id`.
+ */
 export interface UnlockChallengeRequest {
   readonly purpose: 'register' | 'authenticate' | 'fresh_touch';
-  readonly rp_id: string;
   readonly origin: string;
   readonly label?: string;
 }
@@ -444,21 +475,37 @@ export interface UnlockChallengeResponse {
   readonly expires_at: number;
 }
 
+/** Unlock session always travels via HTTP session cookie, never in JSON (freeze review C.4). */
 export interface UnlockVerifyPasskeyRequest {
   readonly challenge_id: string;
   readonly response_json: string;
   readonly label?: string;
-  readonly session_id?: string;
 }
 
+/** Unlock session always travels via HTTP session cookie, never in JSON (freeze review C.4). */
 export interface UnlockVerifyPhraseRequest {
   readonly purpose: 'setup' | 'authenticate' | 'fresh_touch';
   readonly phrase: string;
-  readonly session_id?: string;
+}
+
+/**
+ * Single-use dashboard link redemption (Plan 11.11).
+ * A link never unlocks a browser on its own: the engine binds redemption to the HTTP session cookie
+ * and returns `unlocked: false` when the browser has no active unlock session.
+ */
+export interface RedeemOneTimeLinkRequest {
+  readonly token: string;
+}
+
+export interface RedeemOneTimeLinkResponse {
+  readonly valid: boolean;
+  readonly target_path?: string;
+  readonly unlocked: boolean;
+  readonly fresh_touch_required: boolean;
+  readonly expires_at?: number;
 }
 
 export interface UnlockSessionResponse {
-  readonly session_id: string;
   readonly method: UnlockMethod;
   readonly created_at: number;
   readonly expires_at: number;
@@ -466,8 +513,9 @@ export interface UnlockSessionResponse {
   readonly fresh_touch_expires_at: number;
 }
 
+/** Revokes the caller's cookie-bound unlock session (or all sessions when `all` is true). */
 export interface UnlockRevokeRequest {
-  readonly session_id: string;
+  readonly all?: boolean;
 }
 
 export interface UnlockRevokeResponse {
