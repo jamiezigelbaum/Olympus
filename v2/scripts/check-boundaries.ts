@@ -13,6 +13,7 @@ import {
   BUILTIN_SQLITE_DRIVER_PACKAGES,
   SQL_DRIVER_PACKAGES,
   extractModuleEdges,
+  findSqlIntegerViolations,
   findSqlViolation,
   inspectLimitsAuthority,
   isEnvRoot,
@@ -617,6 +618,14 @@ export function runChecks(options: CheckOptions): CheckReport {
             const rawLine = rawLines[line - 1] ?? '';
             if (!NUMBER_OK_COMMENT_RE.test(rawLine) && !isSafeNumericLiteral(node, value, rel)) {
               add(9, rel, line, `bare integer literal ${node.text} (> 2) outside limits.ts (move to limits.ts or justify with // number-ok: <reason>)`);
+            }
+          }
+        }
+        if (checkRule9Numbers && inStore && !isModuleSpecifierNode(node) && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateExpression(node))) {
+          const endLineOk = NUMBER_OK_COMMENT_RE.test(rawLines[lineOf(sf, node.getEnd() - 1) - 1] ?? '');
+          for (const hit of findSqlIntegerViolations(sf, node)) {
+            if (!endLineOk && !NUMBER_OK_COMMENT_RE.test(rawLines[hit.line - 1] ?? '')) {
+              add(9, rel, hit.line, `bare integer ${hit.text} (> 2) inside SQL string in store/** (bind from limits.ts, use level 10/20/30, or add // number-ok: <reason>)`);
             }
           }
         }

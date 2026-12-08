@@ -75,6 +75,12 @@ import {
   runSortStageConformance,
   runVerbsConformance,
 } from '../conformance/index.ts';
+import {
+  QUEUE_CONTRACT_METHODS,
+  STORE_CONTRACT_METHODS,
+  VERBS_CONTRACT_METHODS,
+  collectSideDoorIssues,
+} from '../conformance/no-side-doors.ts';
 
 describe('L0 memory-core contracts, types, and limits', () => {
   let hookCount = 0;
@@ -376,5 +382,79 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(hitShape.parent_title).toBe('Q4 Invoice');
     expect(readShape.attachments).toHaveLength(1);
     expect(batchMethod).toBeUndefined();
+  });
+
+  test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
+    expect(STORE_CONTRACT_METHODS).toHaveLength(48);
+    expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer']);
+    expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
+
+    // Clean plain object and clean class with JS #private state pass.
+    const cleanPlainVerbs = {
+      list: async () => ({ status: 'done' }),
+      read: async () => ({ status: 'done' }),
+      search: async () => ({ status: 'done' }),
+      answer: async () => ({ status: 'done' }),
+    };
+    expect(collectSideDoorIssues(cleanPlainVerbs, VERBS_CONTRACT_METHODS, 'Verbs')).toEqual([]);
+
+    class CleanQueue {
+      #secret = { prepare: () => null };
+      async start() { void this.#secret; }
+      async stop() {}
+      async requestFreshness() {}
+      async status() {}
+    }
+    expect(collectSideDoorIssues(new CleanQueue(), QUEUE_CONTRACT_METHODS, 'Queue')).toEqual([]);
+
+    // Extra own method, extra prototype method, missing method, DB handle, vector index, and nested handle all fail.
+    const withExtraOwn = { ...cleanPlainVerbs, importSettledBatch: async () => [] };
+    expect(
+      collectSideDoorIssues(withExtraOwn, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('importSettledBatch'),
+      ),
+    ).toBe(true);
+
+    class LeakyProtoQueue extends CleanQueue {
+      explainPendingWork() {
+        return [];
+      }
+    }
+    expect(
+      collectSideDoorIssues(new LeakyProtoQueue(), QUEUE_CONTRACT_METHODS, 'Queue').some((m) =>
+        m.includes('explainPendingWork'),
+      ),
+    ).toBe(true);
+
+    const missingMethod = { list: async () => {}, read: async () => {}, search: async () => {} };
+    expect(
+      collectSideDoorIssues(missingMethod, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('missing') && m.includes('answer'),
+      ),
+    ).toBe(true);
+
+    const withDbHandle = { ...cleanPlainVerbs, db: { prepare: () => null, exec: () => null } };
+    expect(
+      collectSideDoorIssues(withDbHandle, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('database handle'),
+      ),
+    ).toBe(true);
+
+    const withVectorIndex = {
+      ...cleanPlainVerbs,
+      vectorIndex: { name: 'exact', search: async () => [], upsert: async () => {} },
+    };
+    expect(
+      collectSideDoorIssues(withVectorIndex, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('vector index'),
+      ),
+    ).toBe(true);
+
+    const withNestedDb = { ...cleanPlainVerbs, internals: { db: { prepare: () => null } } };
+    expect(
+      collectSideDoorIssues(withNestedDb, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('database handle'),
+      ),
+    ).toBe(true);
   });
 });
