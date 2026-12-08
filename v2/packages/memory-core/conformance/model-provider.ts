@@ -9,16 +9,21 @@ import {
   type ModelProvider,
   type ModelSpec,
 } from '../src/contracts/model-provider.ts';
+import { DEFAULT_LIMITS, type Limits } from '../src/limits.ts';
 import { LEVEL_PRIVATE, LEVEL_SECURE } from '../src/types.ts';
+
+export interface ModelProviderFactoryOptions {
+  readonly limits: Limits;
+}
 
 export interface ModelProviderTestHarness {
   readonly provider: ModelProvider;
   specForJob(job: ModelJob): ModelSpec | null;
 }
 
-export type ModelProviderFactory = () =>
-  | ModelProviderTestHarness
-  | Promise<ModelProviderTestHarness>;
+export type ModelProviderFactory = (
+  options: ModelProviderFactoryOptions,
+) => ModelProviderTestHarness | Promise<ModelProviderTestHarness>;
 
 async function runSampleJob(
   provider: ModelProvider,
@@ -115,9 +120,13 @@ export function runModelProviderConformance(
   makeProvider: ModelProviderFactory,
   label = 'ModelProvider',
 ): void {
+  const makeOptions = (): ModelProviderFactoryOptions => ({
+    limits: Object.freeze({ ...DEFAULT_LIMITS }),
+  });
+
   describe(`${label} conformance`, () => {
     test('declares valid provider identity, trust metadata, and supportedJobs subset', async () => {
-      const { provider } = await makeProvider();
+      const { provider } = await makeProvider(makeOptions());
       expect(provider.providerId.length).toBeGreaterThan(0);
       expect(provider.trustLabel.length).toBeGreaterThan(0);
       expect(provider.supportedJobs.length).toBeGreaterThan(0);
@@ -127,7 +136,7 @@ export function runModelProviderConformance(
     });
 
     test('isAvailable reports structured availability for every advertised job', async () => {
-      const { provider, specForJob } = await makeProvider();
+      const { provider, specForJob } = await makeProvider(makeOptions());
       expect(provider.supportedJobs.length).toBeGreaterThan(0);
       for (const job of provider.supportedJobs) {
         const spec = specForJob(job);
@@ -138,7 +147,7 @@ export function runModelProviderConformance(
     });
 
     test('run returns typed output, model_short_name, latency_ms, and spend for every advertised job', async () => {
-      const { provider, specForJob } = await makeProvider();
+      const { provider, specForJob } = await makeProvider(makeOptions());
       expect(provider.supportedJobs.length).toBeGreaterThan(0);
       for (const job of provider.supportedJobs) {
         const spec = specForJob(job);
@@ -148,7 +157,7 @@ export function runModelProviderConformance(
     });
 
     test('G/M0 test 5: aborted run on a supported job rejects with ModelCallError(kind: cancelled)', async () => {
-      const { provider, specForJob } = await makeProvider();
+      const { provider, specForJob } = await makeProvider(makeOptions());
       const job = provider.supportedJobs[0];
       expect(job).toBeDefined();
       const spec = job ? specForJob(job) : null;

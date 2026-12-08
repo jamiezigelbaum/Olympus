@@ -4,7 +4,7 @@
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import type { SecretScreen, SecretScreenInput, SecretScreenResult } from '../src/contracts/secret-screen.ts';
 import type { Store, UpsertChunkInput, UpsertItemInput } from '../src/contracts/store.ts';
-import { DEFAULT_LIMITS } from '../src/limits.ts';
+import { DEFAULT_LIMITS, type Limits } from '../src/limits.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
@@ -22,6 +22,7 @@ export type { ScopedVectorSearch, StoreConformanceOptions };
 
 export interface StoreFactoryOptions {
   readonly secretScreen: SecretScreen;
+  readonly limits: Limits;
 }
 
 export type StoreFactory = (
@@ -91,7 +92,10 @@ async function settlePrivateViaJudge(store: Store, itemId: string, bodyHash: str
 }
 
 export function runStoreConformance(makeStore: StoreFactory, label = 'Store', conformanceOptions?: StoreConformanceOptions): void {
-  const makeOptions = (): StoreFactoryOptions => ({ secretScreen: createScriptedSecretScreen() });
+  const makeOptions = (): StoreFactoryOptions => ({
+    secretScreen: createScriptedSecretScreen(),
+    limits: Object.freeze({ ...DEFAULT_LIMITS }),
+  });
 
   describe(`${label} conformance`, () => {
     test('A.1/R8: content write ignores smuggled tier, stays content-free, keeps monotonic saved_at, resets on edit', async () => {
@@ -361,6 +365,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store', co
         let cleanItemId = '';
         const storeV1 = await makeStore(dir, {
           secretScreen: createScriptedSecretScreen('SECRET_V1_ONLY_TOKEN', 'scripted-v1'),
+          limits: Object.freeze({ ...DEFAULT_LIMITS }),
         });
         try {
           const accountId = await seedAccount(storeV1);
@@ -423,6 +428,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store', co
         // Reopen with updated SecretScreen rules that now match `v2Canary`.
         const storeV2 = await makeStore(dir, {
           secretScreen: createScriptedSecretScreen(v2Canary, 'scripted-v2'),
+          limits: Object.freeze({ ...DEFAULT_LIMITS }),
         });
         try {
           const resHit = await storeV2.rescreenItem(hitItemId);

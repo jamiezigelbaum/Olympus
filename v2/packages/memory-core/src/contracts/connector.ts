@@ -2,7 +2,7 @@
 // typed HTTP errors, sign-in lifecycle, and spend reporting (Plan section 9, R23, R31, R34, R42).
 // Interfaces and constants only.
 
-import type { LimitName } from '../limits.ts';
+import type { LimitName, Limits } from '../limits.ts';
 import type {
   ConversationKind,
   GroupingKind,
@@ -247,6 +247,14 @@ export interface ConnectorContext {
   readonly sourceId: string;
   readonly partId: string;
   readonly signal: AbortSignal;
+  /**
+   * The merged, frozen limits object (defaults, then `<data_dir>/limits.yaml`, then approved
+   * raises) that the queue holds (L0 Amendment 8). A connector reads every tunable number from
+   * here; a provider's own cap (the largest page the provider allows) is not a limit — it is a
+   * named constant in the connector's own file with `// number-ok: <the provider's rule>` and a
+   * line in its provider notes, and the page size used is the smaller of the two.
+   */
+  readonly limits: Limits;
   nowMs(): number;
   http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
   getCursor(): Promise<Readonly<Record<string, unknown>>>;
