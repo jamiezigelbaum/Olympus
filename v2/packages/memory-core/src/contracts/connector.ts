@@ -14,13 +14,25 @@ import type {
   OwnerRuleTargetKind,
 } from '../types.ts';
 
+export interface ApiKeyPlacement {
+  readonly in: 'header' | 'query';
+  readonly name: string;
+  readonly prefix?: string;
+}
+
 export type SourceAuthSpec =
   | { readonly kind: 'none' }
-  | { readonly kind: 'api_key'; readonly label: string; readonly help_url?: string }
+  | {
+      readonly kind: 'api_key';
+      readonly label: string;
+      readonly placement: ApiKeyPlacement;
+      readonly help_url?: string;
+    }
   | {
       readonly kind: 'oauth2';
       readonly authUrl: string;
       readonly tokenUrl: string;
+      readonly revocationUrl?: string;
       readonly scopes: readonly string[];
       readonly pkce: boolean;
       readonly clientAuth: 'none' | 'header' | 'body';
@@ -38,13 +50,12 @@ export interface SourceCapabilities {
   readonly children: boolean;
 }
 
+/** Freshness schedule referencing named limits from limits.ts (never raw numbers, freeze review B.6). */
 export type SourceFreshnessSpec =
-  | { readonly mode: 'interval'; readonly intervalMs: number }
+  | { readonly mode: 'interval'; readonly intervalLimit: LimitName }
   | {
       readonly mode: 'on_ask';
-      readonly minAskAgeMs: number;
-      readonly askWaitMs: number;
-      readonly scheduledIntervalMs?: number;
+      readonly scheduledIntervalLimit?: LimitName;
     }
   | { readonly mode: 'push' };
 
@@ -99,6 +110,8 @@ export interface NormalizedConversation {
   readonly kind: ConversationKind;
   readonly title: string;
   readonly last_item_at?: number | null;
+  /** Group/chat member roster, including participants who have never sent a message (Plan 8). */
+  readonly participants?: readonly NormalizedSenderIdentity[];
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
@@ -191,6 +204,20 @@ export interface ConnectorSpendInput {
   readonly units: number;
 }
 
+/** Encrypted per-account state store exposed ONLY to `custom_session` connectors (freeze review B.4). */
+export interface CustomSessionStore {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  keys(): Promise<readonly string[]>;
+}
+
+/**
+ * Spine-supplied runtime context for connectors (freeze review B).
+ * - `http` automatically signs requests from stored credentials per SourceAuthSpec and refreshes once before reporting `auth_expired`.
+ * - No credential getters/setters exist; declarative connectors never see a credential.
+ * - Cursors advance exclusively inside `emit({ ..., cursor })` in the batch's transaction.
+ */
 export interface ConnectorContext {
   readonly accountId: string;
   readonly sourceId: string;
@@ -199,30 +226,29 @@ export interface ConnectorContext {
   nowMs(): number;
   http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
   getCursor(): Promise<Readonly<Record<string, unknown>>>;
-  saveCursor(cursor: Readonly<Record<string, unknown>>): Promise<void>;
   isKnownExternalId(externalId: string): Promise<boolean>;
   emit(batch: NormalizedBatch): Promise<{ readonly accepted: number }>;
   recordSpend(entry: ConnectorSpendInput): Promise<void>;
-  getCredential(key: string): Promise<string | null>;
-  saveCredential(key: string, value: string): Promise<void>;
+  /** Provided by the spine ONLY when `descriptor.auth.kind === 'custom_session'`; undefined otherwise. */
+  readonly sessionStore?: CustomSessionStore;
 }
 
-// --- Sign-in lifecycle (R23) ---
+export interface CustomSessionContext extends ConnectorContext {
+  readonly sessionStore: CustomSessionStore;
+}
+
+// --- Custom-session sign-in lifecycle (ONLY for `auth.kind === 'custom_session'`, freeze review B.4) ---
 
 export type AuthBeginResult =
-  | { readonly kind: 'redirect'; readonly authUrl: string; readonly state: string }
   | {
       readonly kind: 'qr' | 'code' | 'instructions';
       readonly prompt: string;
       readonly data?: string;
       readonly sessionId: string;
-    }
-  | { readonly kind: 'none' };
+    };
 
 export interface AuthCompleteInput {
   readonly code?: string;
-  readonly state?: string;
-  readonly apiKey?: string;
   readonly sessionId?: string;
   readonly params?: Readonly<Record<string, string>>;
 }
@@ -234,6 +260,18 @@ export interface AuthSessionState {
   readonly message?: string;
 }
 
+export interface CustomSessionAuth {
+  begin(ctx: CustomSessionContext): Promise<AuthBeginResult>;
+  complete(ctx: CustomSessionContext, input: AuthCompleteInput): Promise<AuthSessionState>;
+  validate(ctx: CustomSessionContext): Promise<AuthSessionState>;
+  revoke(ctx: CustomSessionContext): Promise<void>;
+}
+
+export interface ConnectorAccountIdentity {
+  readonly external_account_id: string;
+  readonly display_name: string;
+}
+
 export interface ConnectorSyncResult {
   readonly outcome: ConnectorHttpOutcome;
   readonly items_emitted: number;
@@ -243,10 +281,9 @@ export interface ConnectorSyncResult {
 
 export interface Connector {
   readonly descriptor: SourceDescriptor;
-  beginAuth(ctx: ConnectorContext): Promise<AuthBeginResult>;
-  completeAuth(ctx: ConnectorContext, input: AuthCompleteInput): Promise<AuthSessionState>;
-  refreshAuth(ctx: ConnectorContext): Promise<AuthSessionState>;
-  revokeAuth(ctx: ConnectorContext): Promise<void>;
-  validateAuth(ctx: ConnectorContext): Promise<AuthSessionState>;
   sync(ctx: ConnectorContext): Promise<ConnectorSyncResult>;
+  /** Optional: reads the signed-in external account id and display name via signed `ctx.http`. */
+  identify?(ctx: ConnectorContext): Promise<ConnectorAccountIdentity>;
+  /** Present ONLY when `descriptor.auth.kind === 'custom_session'`. Declarative sources omit it. */
+  readonly session?: CustomSessionAuth;
 }

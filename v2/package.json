@@ -15,7 +15,7 @@
     "check:boundaries": "bun scripts/check-boundaries.ts",
     "check:boundaries:self-test": "bun scripts/check-boundaries.ts --self-test",
     "test:bun": "bun test",
-    "test:node": "find packages connectors tools -name '*.test.ts' 2>/dev/null | sort | xargs node --test"
+    "test:node": "find packages connectors tools proving-ground -name '*.test.ts' 2>/dev/null | sort | xargs node --test"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",

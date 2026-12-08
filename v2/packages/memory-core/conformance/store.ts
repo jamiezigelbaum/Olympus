@@ -1,17 +1,64 @@
-// Store contract conformance suite (Plan 3.1, 3.2, R8, R9, R10, R15, P10, P17, P21).
+// Store contract conformance suite (Plan 3.1, 3.2, R8, R9, R10, R15, P10, P17, P21, freeze review A & D).
 // Runs through v2/testkit.ts on both Bun and Node.
 
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import type { Store } from '../src/contracts/store.ts';
+import type { SecretScreen, SecretScreenInput, SecretScreenResult } from '../src/contracts/secret-screen.ts';
+import type { Store, UpsertChunkInput, UpsertItemInput } from '../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../src/limits.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
   LEVEL_SECURE,
+  createElevatedReadScope,
   createPrivateReadScope,
+  type ReadScope,
 } from '../src/types.ts';
+import { registerStorePagingConformance } from './store-paging.ts';
 
-export type StoreFactory = (dataDir: string) => Store | Promise<Store>;
+export interface StoreFactoryOptions {
+  readonly secretScreen: SecretScreen;
+}
+
+export type StoreFactory = (
+  dataDir: string,
+  options: StoreFactoryOptions,
+) => Store | Promise<Store>;
+
+export const SCRIPTED_SECRET_CANARY = 'SECRET_CANARY_TOKEN_VALUE';
+
+export function createScriptedSecretScreen(canary = SCRIPTED_SECRET_CANARY): SecretScreen {
+  const rulesVersion = 'scripted-v1';
+  const maskString = (s: string): string => s.split(canary).join('[REDACTED]');
+  const maskRecord = (rec: Readonly<Record<string, unknown>> | null): Readonly<Record<string, unknown>> | null => {
+    if (!rec) return null;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) out[k] = typeof v === 'string' ? maskString(v) : v;
+    return out;
+  };
+  return {
+    rulesVersion,
+    screen(input: SecretScreenInput): SecretScreenResult {
+      const inTitle = typeof input.title === 'string' && input.title.includes(canary);
+      const inBody = typeof input.body_text === 'string' && input.body_text.includes(canary);
+      const inMeta = input.metadata !== null && JSON.stringify(input.metadata).includes(canary);
+      return {
+        secret_detected: inTitle || inBody || inMeta,
+        masked_title: input.title !== null ? maskString(input.title) : null,
+        masked_metadata: maskRecord(input.metadata),
+        rules_version: rulesVersion,
+      };
+    },
+  };
+}
+
+const makeChunk = (text: string, hash: string): UpsertChunkInput => ({
+  chunk_index: 0,
+  start_char: 0,
+  end_char: text.length,
+  text,
+  text_hash: hash,
+  index_version: 'v1',
+});
 
 async function seedAccount(store: Store): Promise<string> {
   const account = await store.upsertAccount({
@@ -23,32 +70,53 @@ async function seedAccount(store: Store): Promise<string> {
   return account.id;
 }
 
+async function settlePrivateViaJudge(store: Store, itemId: string, bodyHash: string): Promise<void> {
+  const verdict = await store.recordJudgeVerdict({
+    item_id: itemId,
+    judged_hash: bodyHash,
+    level: LEVEL_PRIVATE,
+    judge_version: 'conformance-v1',
+    model: 'synthetic-judge',
+  });
+  expect(verdict.applied).toBe(true);
+  expect(verdict.tier).toBe(LEVEL_PRIVATE);
+  expect(verdict.tier_source).toBe('judge');
+}
+
 export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): void {
+  const makeOptions = (): StoreFactoryOptions => ({ secretScreen: createScriptedSecretScreen() });
+
   describe(`${label} conformance`, () => {
-    test('single write path preserves monotonic saved_at and resets tier on body change (R8)', async () => {
-      await withTempDir('olympus-store-r8-', async (dir) => {
-        const store = await makeStore(dir);
+    test('A.1/R8: content write ignores smuggled tier, stays content-free, keeps monotonic saved_at, resets on edit', async () => {
+      await withTempDir('olympus-store-a1-', async (dir) => {
+        const store = await makeStore(dir, makeOptions());
         try {
           const accountId = await seedAccount(store);
           const firstSavedAt = Date.UTC(2026, 0, 1);
-          const first = await store.upsertItem({
+
+          const smuggled = {
             account_id: accountId,
             source: 'synthetic-source',
             external_id: 'ext-1',
             media_kind: 'text',
             title: 'Original title',
-            body_text: 'Original private text',
+            body_text: 'Original content',
             body_hash: 'hash-v1',
             saved_at: firstSavedAt,
+            extract_status: 'ready',
             tier: LEVEL_PRIVATE,
             tier_source: 'judge',
-            extract_status: 'ready',
-            screened_hash: 'hash-v1',
-          });
-          expect(first.created).toBe(true);
-          expect(first.item.saved_at).toBe(firstSavedAt);
+          } as unknown as UpsertItemInput;
 
-          // Re-upsert with changed body_hash: saved_at stays monotonic, tier resets fail-closed to Secure/pending.
+          const first = await store.upsertItem(smuggled);
+          expect(first.created).toBe(true);
+          expect(first.saved_at).toBe(firstSavedAt);
+          expect(first.tier).toBe(LEVEL_SECURE);
+          expect(first.tier_source).toBe('pending');
+          expect('body_text' in first).toBe(false);
+
+          await settlePrivateViaJudge(store, first.item_id, 'hash-v1');
+
           const second = await store.upsertItem({
             account_id: accountId,
             source: 'synthetic-source',
@@ -61,74 +129,229 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
             extract_status: 'ready',
           });
           expect(second.created).toBe(false);
-          expect(second.item.id).toBe(first.item.id);
+          expect(second.item_id).toBe(first.item_id);
           expect(second.body_changed).toBe(true);
-          expect(second.item.saved_at).toBe(firstSavedAt);
-          expect(second.item.tier).toBe(LEVEL_SECURE);
-          expect(second.item.tier_source).toBe('pending');
+          expect(second.saved_at).toBe(firstSavedAt);
+          expect(second.tier).toBe(LEVEL_SECURE);
+          expect(second.tier_source).toBe('pending');
         } finally {
           await store.close();
         }
       });
     });
 
-    test('P10: Secret items keep no body_text, zero chunks, and never appear in scoped reads or FTS', async () => {
-      await withTempDir('olympus-store-p10-', async (dir) => {
-        const store = await makeStore(dir);
+    test('A.2/A.3: judge verdict rejects stale hash, owner_rule, and manual items; extract and replaceChunks obey hash', async () => {
+      await withTempDir('olympus-store-a2-', async (dir) => {
+        const store = await makeStore(dir, makeOptions());
         try {
           const accountId = await seedAccount(store);
-          const scope = createPrivateReadScope('conformance-p10');
-          const res = await store.upsertItem({
+          const folder = await store.upsertFolder({
+            account_id: accountId,
+            external_id: 'folder-ruled',
+            grouping_kind: 'folder',
+            name: 'Ruled',
+          });
+          await store.upsertOwnerRule({
+            target_kind: 'folder',
+            target_id: folder.id,
+            rule_kind: 'tier',
+            tier: LEVEL_SECURE,
+            source_origin: 'dashboard',
+          });
+
+          const pendingItem = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-stale',
+            media_kind: 'text',
+            body_text: 'Current body',
+            body_hash: 'hash-current',
+            saved_at: Date.UTC(2026, 0, 2),
+            extract_status: 'ready',
+          });
+          const staleVerdict = await store.recordJudgeVerdict({
+            item_id: pendingItem.item_id,
+            judged_hash: 'hash-old',
+            level: LEVEL_PRIVATE,
+            judge_version: 'v1',
+            model: 'judge-1',
+          });
+          expect(staleVerdict.applied).toBe(false);
+          expect(staleVerdict.tier).toBe(LEVEL_SECURE);
+
+          const ruledItem = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-ruled',
+            media_kind: 'text',
+            body_text: 'Under folder rule',
+            body_hash: 'hash-ruled',
+            saved_at: Date.UTC(2026, 0, 2),
+            extract_status: 'ready',
+            folder_ids: [folder.id],
+          });
+          expect(ruledItem.tier_source).toBe('owner_rule');
+          const ruledVerdict = await store.recordJudgeVerdict({
+            item_id: ruledItem.item_id,
+            judged_hash: 'hash-ruled',
+            level: LEVEL_PRIVATE,
+            judge_version: 'v1',
+            model: 'judge-1',
+          });
+          expect(ruledVerdict.applied).toBe(false);
+
+          await store.upsertOwnerRule({
+            target_kind: 'item',
+            target_id: pendingItem.item_id,
+            rule_kind: 'tier',
+            tier: LEVEL_SECURE,
+            source_origin: 'dashboard',
+          });
+          const manualVerdict = await store.recordJudgeVerdict({
+            item_id: pendingItem.item_id,
+            judged_hash: 'hash-current',
+            level: LEVEL_PRIVATE,
+            judge_version: 'v1',
+            model: 'judge-1',
+          });
+          expect(manualVerdict.applied).toBe(false);
+
+          const doc = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-extract',
+            media_kind: 'document',
+            title: 'PDF doc',
+            saved_at: Date.UTC(2026, 0, 3),
+            extract_status: 'pending',
+          });
+          const extracted = await store.recordExtractResult({
+            item_id: doc.item_id,
+            extract_status: 'ready',
+            body_text: 'Extracted document body text',
+            body_hash: 'hash-extracted',
+            extract_partial: false,
+            extract_model: null,
+          });
+          expect(extracted.tier).toBe(LEVEL_SECURE);
+          expect(extracted.tier_source).toBe('pending');
+
+          const staleChunks = await store.replaceChunks({
+            item_id: doc.item_id,
+            expected_body_hash: 'wrong-hash',
+            chunks: [makeChunk('stale chunk', 'ch-stale')],
+          });
+          expect(staleChunks.applied).toBe(false);
+
+          const goodChunks = await store.replaceChunks({
+            item_id: doc.item_id,
+            expected_body_hash: 'hash-extracted',
+            chunks: [makeChunk('Extracted document body text', 'ch-good')],
+          });
+          expect(goodChunks.applied).toBe(true);
+        } finally {
+          await store.close();
+        }
+      });
+    });
+
+    test('P10: Secret hit purges existing derived data physically, stays invisible even to level-10 scope, rejects verdicts', async () => {
+      await withTempDir('olympus-store-p10-', async (dir) => {
+        const store = await makeStore(dir, makeOptions());
+        try {
+          const accountId = await seedAccount(store);
+          const privateScope = createPrivateReadScope('conformance-p10-private');
+          const elevatedScope = createElevatedReadScope({
+            maxLevel: LEVEL_SECURE,
+            callerId: 'conformance-p10-elevated',
+            reason: 'verify Secret is never readable even at level 10',
+          });
+
+          const cleanBody = 'CLEAN_PRE_SECRET_MARKER before rotation';
+          const initial = await store.upsertItem({
             account_id: accountId,
             source: 'synthetic-source',
             external_id: 'ext-secret',
             media_kind: 'text',
             title: 'Credential note',
-            body_text: 'SECRET_CANARY_TOKEN_VALUE',
-            body_hash: 'hash-secret',
+            body_text: cleanBody,
+            body_hash: 'hash-clean',
             saved_at: Date.UTC(2026, 0, 2),
-            tier: LEVEL_SECRET,
-            tier_source: 'secret_screen',
-            secret_detected: true,
             extract_status: 'ready',
-            chunks: [
-              {
-                chunk_index: 0,
-                start_char: 0,
-                end_char: 25,
-                text: 'SECRET_CANARY_TOKEN_VALUE',
-                text_hash: 'ch-secret',
-                index_version: 'v1',
-              },
-            ],
+            chunks: [makeChunk(cleanBody, 'ch-clean')],
           });
-
-          expect(res.item.tier).toBe(LEVEL_SECRET);
-          expect(res.item.body_text).toBeNull();
-
-          const fetched = await store.getItem(scope, res.item.id);
-          expect(fetched).toBeNull();
-
-          const chunks = await store.getChunksForItem(scope, res.item.id);
-          expect(chunks).toHaveLength(0);
-
-          const fts = await store.searchFts(scope, {
-            query: 'SECRET_CANARY_TOKEN_VALUE',
+          await settlePrivateViaJudge(store, initial.item_id, 'hash-clean');
+          expect((await store.getChunksForItem(privateScope, initial.item_id)).length).toBe(1);
+          const preFts = await store.searchFts(privateScope, {
+            query: 'CLEAN_PRE_SECRET_MARKER',
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
           });
-          expect(fts.hits.some((h) => h.item_id === res.item.id)).toBe(false);
+          expect(preFts.hits.some((h) => h.item_id === initial.item_id)).toBe(true);
+
+          const secretBody = `token=${SCRIPTED_SECRET_CANARY}`;
+          const secretRes = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-secret',
+            media_kind: 'text',
+            title: `Key ${SCRIPTED_SECRET_CANARY}`,
+            body_text: secretBody,
+            body_hash: 'hash-secret',
+            saved_at: Date.UTC(2026, 0, 2),
+            extract_status: 'ready',
+            chunks: [makeChunk(secretBody, 'ch-secret')],
+          });
+          expect(secretRes.tier).toBe(LEVEL_SECRET);
+          expect(secretRes.tier_source).toBe('secret_screen');
+          expect(secretRes.secret_detected).toBe(true);
+          expect(secretRes.purged_derived).toBe(true);
+
+          for (const scope of [privateScope, elevatedScope]) {
+            expect(await store.getItem(scope, secretRes.item_id)).toBeNull();
+            expect(await store.getChunksForItem(scope, secretRes.item_id)).toHaveLength(0);
+            const ftsNew = await store.searchFts(scope, { query: SCRIPTED_SECRET_CANARY, limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT });
+            expect(ftsNew.hits.some((h) => h.item_id === secretRes.item_id)).toBe(false);
+            const ftsOld = await store.searchFts(scope, { query: 'CLEAN_PRE_SECRET_MARKER', limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT });
+            expect(ftsOld.hits.some((h) => h.item_id === secretRes.item_id)).toBe(false);
+          }
+
+          const afterVerdict = await store.recordJudgeVerdict({
+            item_id: secretRes.item_id,
+            judged_hash: 'hash-secret',
+            level: LEVEL_PRIVATE,
+            judge_version: 'v1',
+            model: 'judge-1',
+          });
+          expect(afterVerdict.applied).toBe(false);
+          expect(afterVerdict.tier).toBe(LEVEL_SECRET);
+
+          const chunkWrite = await store.replaceChunks({
+            item_id: secretRes.item_id,
+            expected_body_hash: 'hash-secret',
+            chunks: [makeChunk('chunk', 'ch-after')],
+          });
+          expect(chunkWrite.applied).toBe(false);
         } finally {
           await store.close();
         }
       });
     });
 
-    test('R15: level-0 ReadScope never returns Secure item body_text, chunks, or FTS snippets', async () => {
-      await withTempDir('olympus-store-r15-', async (dir) => {
-        const store = await makeStore(dir);
+    test('D/R15: unminted/forged ReadScopes refused; level-0 withholds Secure content while hitting Secure FTS metadata; level-10 reads Secure', async () => {
+      await withTempDir('olympus-store-d-', async (dir) => {
+        const store = await makeStore(dir, makeOptions());
         try {
           const accountId = await seedAccount(store);
-          const privateScope = createPrivateReadScope('conformance-r15');
+          const privateScope = createPrivateReadScope('conformance-r15-priv');
+          const elevatedScope = createElevatedReadScope({
+            maxLevel: LEVEL_SECURE,
+            callerId: 'conformance-r15-sec',
+            reason: 'conformance level-10 read',
+          });
+
+          expect(() =>
+            createElevatedReadScope({ maxLevel: LEVEL_SECRET as never, callerId: 'bad', reason: 'secret' }),
+          ).toThrow();
 
           const secureWrite = await store.upsertItem({
             account_id: accountId,
@@ -139,49 +362,62 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
             body_text: 'CONFIDENTIAL_CLAUSE_ALPHA',
             body_hash: 'hash-sec',
             saved_at: Date.UTC(2026, 0, 3),
-            tier: LEVEL_SECURE,
-            tier_source: 'manual',
             extract_status: 'ready',
-            screened_hash: 'hash-sec',
-            chunks: [
-              {
-                chunk_index: 0,
-                start_char: 0,
-                end_char: 25,
-                text: 'CONFIDENTIAL_CLAUSE_ALPHA',
-                text_hash: 'ch-sec',
-                index_version: 'v1',
-              },
-            ],
+            chunks: [makeChunk('CONFIDENTIAL_CLAUSE_ALPHA', 'ch-sec')],
           });
 
-          const readItem = await store.getItem(privateScope, secureWrite.item.id);
-          expect(readItem).toBeDefined();
-          expect(readItem?.title).toBe('Secure Contract');
-          expect(readItem?.body_text).toBeNull();
-          expect(readItem?.content_withheld).toBe(true);
+          const forgedPlain = { maxLevel: LEVEL_SECURE, callerId: 'forger' } as unknown as ReadScope;
+          const forgedSpread = { ...privateScope, maxLevel: LEVEL_SECURE } as ReadScope;
+          for (const forged of [forgedPlain, forgedSpread]) {
+            await expect(store.getItem(forged, secureWrite.item_id)).rejects.toThrow();
+            await expect(store.getItems(forged, [secureWrite.item_id])).rejects.toThrow();
+            await expect(store.listItems(forged, { limit: 10 })).rejects.toThrow();
+            await expect(store.listMatchingItemIds(forged)).rejects.toThrow();
+            await expect(store.listConversations(forged, { limit: 10 })).rejects.toThrow();
+            await expect(store.listFolders(forged, { limit: 10 })).rejects.toThrow();
+            await expect(store.countItems(forged, {})).rejects.toThrow();
+            await expect(store.getConversationWindow(forged, 'c1', 10)).rejects.toThrow();
+            await expect(store.getChunksForItem(forged, secureWrite.item_id)).rejects.toThrow();
+            await expect(store.searchFts(forged, { query: 'CONFIDENTIAL_CLAUSE_ALPHA', limit: 10 })).rejects.toThrow();
+            await expect(store.searchNames(forged, 'Secure')).rejects.toThrow();
+            await expect(store.getReplyEdges(forged, [secureWrite.item_id])).rejects.toThrow();
+            await expect(store.getCoverageStats(forged)).rejects.toThrow();
+          }
 
-          const chunks = await store.getChunksForItem(privateScope, secureWrite.item.id);
-          expect(chunks).toHaveLength(0);
+          const readPriv = await store.getItem(privateScope, secureWrite.item_id);
+          expect(readPriv?.title).toBe('Secure Contract');
+          expect(readPriv?.body_text).toBeNull();
+          expect(readPriv?.content_withheld).toBe(true);
+          expect(await store.getChunksForItem(privateScope, secureWrite.item_id)).toHaveLength(0);
 
-          const fts = await store.searchFts(privateScope, {
+          const ftsPriv = await store.searchFts(privateScope, {
             query: 'CONFIDENTIAL_CLAUSE_ALPHA',
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
           });
-          for (const hit of fts.hits) {
-            if (hit.item_id === secureWrite.item.id) {
-              expect(hit.snippet).toBeNull();
-            }
-          }
+          const privHit = ftsPriv.hits.find((h) => h.item_id === secureWrite.item_id);
+          expect(privHit).toBeDefined();
+          expect(privHit?.snippet).toBeNull();
+
+          const readSec = await store.getItem(elevatedScope, secureWrite.item_id);
+          expect(readSec?.body_text).toBe('CONFIDENTIAL_CLAUSE_ALPHA');
+          expect(readSec?.content_withheld).toBe(false);
+          expect(await store.getChunksForItem(elevatedScope, secureWrite.item_id)).toHaveLength(1);
+          const ftsSec = await store.searchFts(elevatedScope, {
+            query: 'CONFIDENTIAL_CLAUSE_ALPHA',
+            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
+          });
+          const secHit = ftsSec.hits.find((h) => h.item_id === secureWrite.item_id);
+          expect(secHit).toBeDefined();
+          expect(secHit?.snippet).not.toBeNull();
         } finally {
           await store.close();
         }
       });
     });
 
-    test('R40: raising an owner_rule updates stored item levels in the same transaction', async () => {
+    test('R40: raising an owner_rule updates stored item levels atomically in the same transaction', async () => {
       await withTempDir('olympus-store-r40-', async (dir) => {
-        const store = await makeStore(dir);
+        const store = await makeStore(dir, makeOptions());
         try {
           const accountId = await seedAccount(store);
           const folder = await store.upsertFolder({
@@ -199,16 +435,13 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
             body_text: 'Private until folder rule raises it',
             body_hash: 'hash-tax',
             saved_at: Date.UTC(2026, 0, 4),
-            tier: LEVEL_PRIVATE,
-            tier_source: 'judge',
             extract_status: 'ready',
-            screened_hash: 'hash-tax',
             folder_ids: [folder.id],
           });
+          await settlePrivateViaJudge(store, itemRes.item_id, 'hash-tax');
 
           const privateScope = createPrivateReadScope('conformance-r40');
-          const before = await store.getItem(privateScope, itemRes.item.id);
-          expect(before?.body_text).toBe('Private until folder rule raises it');
+          expect((await store.getItem(privateScope, itemRes.item_id))?.body_text).toBe('Private until folder rule raises it');
 
           const ruleRes = await store.upsertOwnerRule({
             target_kind: 'folder',
@@ -219,21 +452,26 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
           });
           expect(ruleRes.affected_item_count).toBeGreaterThanOrEqual(1);
 
-          const after = await store.getItem(privateScope, itemRes.item.id);
-          expect(after?.tier).toBe(LEVEL_SECURE);
-          expect(after?.body_text).toBeNull();
-          expect(after?.content_withheld).toBe(true);
+          const reader = await makeStore(dir, makeOptions());
+          try {
+            const after = await reader.getItem(privateScope, itemRes.item_id);
+            expect(after?.tier).toBe(LEVEL_SECURE);
+            expect(after?.body_text).toBeNull();
+            expect(after?.content_withheld).toBe(true);
+          } finally {
+            await reader.close();
+          }
         } finally {
           await store.close();
         }
       });
     });
 
-    test('P17/P21: acknowledged writes survive close and reopen', async () => {
+    test('P17/P21: acknowledged writes (importSettledItem, changes, spending) survive close and reopen', async () => {
       await withTempDir('olympus-store-p17-', async (dir) => {
-        const store1 = await makeStore(dir);
+        const store1 = await makeStore(dir, makeOptions());
         const accountId = await seedAccount(store1);
-        const itemRes = await store1.upsertItem({
+        const itemRes = await store1.importSettledItem({
           account_id: accountId,
           source: 'synthetic-source',
           external_id: 'ext-durable',
@@ -242,16 +480,18 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
           body_text: 'Must survive reopen',
           body_hash: 'hash-durable',
           saved_at: Date.UTC(2026, 0, 5),
-          tier: LEVEL_PRIVATE,
-          tier_source: 'manual',
           extract_status: 'ready',
+          settled_tier: LEVEL_PRIVATE,
+          settled_tier_source: 'manual',
           screened_hash: 'hash-durable',
         });
+        expect(itemRes.tier).toBe(LEVEL_PRIVATE);
+
         const change = await store1.recordChange({
           actor: 'owner_dashboard',
           op: 'set_item_level',
           target_kind: 'item',
-          target_id: itemRes.item.id,
+          target_id: itemRes.item_id,
           before_json: '{"tier":10}',
           after_json: '{"tier":0}',
         });
@@ -264,18 +504,14 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
         });
         await store1.close();
 
-        const store2 = await makeStore(dir);
+        const store2 = await makeStore(dir, makeOptions());
         try {
           const scope = createPrivateReadScope('conformance-p17');
-          const reopened = await store2.getItem(scope, itemRes.item.id);
-          expect(reopened?.id).toBe(itemRes.item.id);
+          const reopened = await store2.getItem(scope, itemRes.item_id);
+          expect(reopened?.id).toBe(itemRes.item_id);
           expect(reopened?.body_text).toBe('Must survive reopen');
-
-          const reopenedChange = await store2.getChange(change.id);
-          expect(reopenedChange?.id).toBe(change.id);
-
-          const spend = await store2.getDailySpending('synthetic-bucket', '2026-01-05');
-          expect(spend.total_microusd).toBe(1000);
+          expect((await store2.getChange(change.id))?.id).toBe(change.id);
+          expect((await store2.getDailySpending('synthetic-bucket', '2026-01-05')).total_microusd).toBe(1000);
         } finally {
           await store2.close();
         }
@@ -284,7 +520,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
 
     test('R9: derived queue nextPendingWork and work_failures park failing items', async () => {
       await withTempDir('olympus-store-r9-', async (dir) => {
-        const store = await makeStore(dir);
+        const store = await makeStore(dir, makeOptions());
         try {
           const accountId = await seedAccount(store);
           const itemRes = await store.upsertItem({
@@ -298,283 +534,107 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
           });
 
           const now = Date.UTC(2026, 0, 6);
-          const pending = await store.nextPendingWork('extract', {
-            limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
-            now_ms: now,
-          });
-          expect(pending.some((p) => p.item_id === itemRes.item.id)).toBe(true);
+          const pending = await store.nextPendingWork('extract', { limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT, now_ms: now });
+          expect(pending.some((p) => p.item_id === itemRes.item_id)).toBe(true);
 
           let lastFailure;
           for (let i = 0; i < DEFAULT_LIMITS.WORK_MAX_ATTEMPTS; i += 1) {
             lastFailure = await store.recordWorkFailure({
-              item_id: itemRes.item.id,
+              item_id: itemRes.item_id,
               stage: 'extract',
               error: 'corrupt file',
               now_ms: now + i,
             });
           }
           expect(lastFailure?.parked).toBe(true);
-
-          const parkedList = await store.listWorkFailures({ stage: 'extract', parked: true });
-          expect(parkedList.some((f) => f.item_id === itemRes.item.id)).toBe(true);
+          expect((await store.listWorkFailures({ stage: 'extract', parked: true })).some((f) => f.item_id === itemRes.item_id)).toBe(true);
         } finally {
           await store.close();
         }
       });
     });
 
-    test('R10: reply edges compute effective tier at read time', async () => {
+    test('R10 & projections: reply edges compute effective tier; listMatchingItemIds filters; ScopedItem projects sender/folder/conversation', async () => {
       await withTempDir('olympus-store-r10-', async (dir) => {
-        const store = await makeStore(dir);
+        const store = await makeStore(dir, makeOptions());
         try {
           const accountId = await seedAccount(store);
+          const conv = await store.upsertConversation({
+            account_id: accountId,
+            external_id: 'conv-1',
+            kind: 'group',
+            title: 'Project Chat',
+          });
+          const folder = await store.upsertFolder({
+            account_id: accountId,
+            external_id: 'fld-work',
+            grouping_kind: 'folder',
+            name: 'Work',
+          });
+          const person = await store.upsertPerson({ display_name: 'Maya Lin', is_exchanged: true });
+          const identity = await store.upsertIdentity({
+            person_id: person.id,
+            kind: 'email',
+            value_norm: 'maya@example.test',
+            display_name: 'Maya Lin',
+            name_source: 'contact',
+            link_reason: 'exact_email',
+            source: 'synthetic-source',
+          });
+
           const parent = await store.upsertItem({
             account_id: accountId,
             source: 'synthetic-source',
             external_id: 'msg-parent',
+            conversation_id: conv.id,
+            sender_identity_id: identity.id,
             media_kind: 'text',
             body_text: 'Parent secure message',
             body_hash: 'h-parent',
             saved_at: Date.UTC(2026, 0, 7),
-            tier: LEVEL_SECURE,
-            tier_source: 'manual',
             extract_status: 'ready',
-            screened_hash: 'h-parent',
+            folder_ids: [folder.id],
           });
           const child = await store.upsertItem({
             account_id: accountId,
             source: 'synthetic-source',
             external_id: 'msg-child',
+            conversation_id: conv.id,
             media_kind: 'text',
             body_text: 'Public reply',
             body_hash: 'h-child',
             saved_at: Date.UTC(2026, 0, 8),
-            tier: LEVEL_PRIVATE,
-            tier_source: 'manual',
             extract_status: 'ready',
-            screened_hash: 'h-child',
             reply_to_external_ids: ['msg-parent'],
           });
+          await settlePrivateViaJudge(store, child.item_id, 'h-child');
 
           const scope = createPrivateReadScope('conformance-r10');
-          const edges = await store.getReplyEdges(scope, [child.item.id]);
-          expect(edges.length).toBeGreaterThanOrEqual(1);
-          const edge = edges.find((e) => e.src_id === child.item.id && e.dst_id === parent.item.id);
+          const edges = await store.getReplyEdges(scope, [child.item_id]);
+          const edge = edges.find((e) => e.src_id === child.item_id && e.dst_id === parent.item_id);
           expect(edge?.effective_tier).toBe(LEVEL_SECURE);
           expect(edge?.content_withheld).toBe(true);
+
+          const projected = await store.getItem(scope, parent.item_id);
+          expect(projected?.conversation_title).toBe('Project Chat');
+          expect(projected?.folder_names).toContain('Work');
+          expect(projected?.resolved_sender?.display_name).toBe('Maya Lin');
+
+          const folderIds = await store.listMatchingItemIds(scope, { folder: 'Work' });
+          expect(folderIds.has(parent.item_id)).toBe(true);
+          expect(folderIds.has(child.item_id)).toBe(false);
         } finally {
           await store.close();
         }
       });
     });
 
-    test('searchFts paging by next_cursor until absent returns every match exactly once', async () => {
-      await withTempDir('olympus-store-search-cursor-', async (dir) => {
-        const store = await makeStore(dir);
-        try {
-          const accountId = await seedAccount(store);
-          const scope = createPrivateReadScope('conformance-search-cursor');
-          const expectedIds: string[] = [];
-
-          for (let idx = 1; idx <= 5; idx += 1) {
-            const body = `Entry ${idx} discussing MARIGOLD_ARCHIVE_TOKEN in detail`;
-            const ts = Date.UTC(2026, 1, idx);
-            const res = await store.upsertItem({
-              account_id: accountId,
-              source: 'synthetic-source',
-              external_id: `ext-page-${idx}`,
-              media_kind: 'text',
-              title: `Paged Note ${idx}`,
-              body_text: body,
-              body_hash: `hash-page-${idx}`,
-              authored_at: ts,
-              saved_at: ts,
-              tier: LEVEL_PRIVATE,
-              tier_source: 'manual',
-              extract_status: 'ready',
-              screened_hash: `hash-page-${idx}`,
-              chunks: [
-                {
-                  chunk_index: 0,
-                  start_char: 0,
-                  end_char: body.length,
-                  text: body,
-                  text_hash: `ch-page-${idx}`,
-                  index_version: 'v1',
-                },
-              ],
-            });
-            expectedIds.push(res.item.id);
-          }
-
-          await store.upsertItem({
-            account_id: accountId,
-            source: 'synthetic-source',
-            external_id: 'ext-page-unrelated',
-            media_kind: 'text',
-            title: 'Unrelated Note',
-            body_text: 'Completely unrelated content without the query term',
-            body_hash: 'hash-page-unrelated',
-            authored_at: Date.UTC(2026, 1, 10),
-            saved_at: Date.UTC(2026, 1, 10),
-            tier: LEVEL_PRIVATE,
-            tier_source: 'manual',
-            extract_status: 'ready',
-            screened_hash: 'hash-page-unrelated',
-            chunks: [
-              {
-                chunk_index: 0,
-                start_char: 0,
-                end_char: 51,
-                text: 'Completely unrelated content without the query term',
-                text_hash: 'ch-page-unrelated',
-                index_version: 'v1',
-              },
-            ],
-          });
-
-          const seenIds: string[] = [];
-          let cursor: string | undefined;
-          let pages = 0;
-          const maxPages = expectedIds.length + 2;
-
-          while (pages < maxPages) {
-            const page = await store.searchFts(scope, {
-              query: 'MARIGOLD_ARCHIVE_TOKEN',
-              limit: 2,
-              cursor,
-            });
-            pages += 1;
-            expect(page.hits.length).toBeLessThanOrEqual(2);
-            for (const hit of page.hits) {
-              seenIds.push(hit.item_id);
-            }
-            if (page.next_cursor === undefined) {
-              break;
-            }
-            expect(typeof page.next_cursor).toBe('string');
-            expect(page.next_cursor.length).toBeGreaterThan(0);
-            cursor = page.next_cursor;
-          }
-
-          expect(pages).toBeLessThan(maxPages);
-          expect(pages).toBeGreaterThanOrEqual(3);
-          expect(seenIds).toHaveLength(expectedIds.length);
-          expect(new Set(seenIds).size).toBe(expectedIds.length);
-          expect([...seenIds].sort()).toEqual([...expectedIds].sort());
-        } finally {
-          await store.close();
-        }
-      });
-    });
-
-    test('searchFts with sort: newest returns matching hits newest first', async () => {
-      await withTempDir('olympus-store-search-newest-', async (dir) => {
-        const store = await makeStore(dir);
-        try {
-          const accountId = await seedAccount(store);
-          const scope = createPrivateReadScope('conformance-search-newest');
-
-          const middleBody = 'Mid-period memo mentioning ALBATROSS_SIGNAL once';
-          const middleTs = Date.UTC(2026, 2, 10);
-          const middle = await store.upsertItem({
-            account_id: accountId,
-            source: 'synthetic-source',
-            external_id: 'ext-sort-middle',
-            media_kind: 'text',
-            title: 'Middle',
-            body_text: middleBody,
-            body_hash: 'hash-sort-middle',
-            authored_at: middleTs,
-            saved_at: middleTs,
-            tier: LEVEL_PRIVATE,
-            tier_source: 'manual',
-            extract_status: 'ready',
-            screened_hash: 'hash-sort-middle',
-            chunks: [
-              {
-                chunk_index: 0,
-                start_char: 0,
-                end_char: middleBody.length,
-                text: middleBody,
-                text_hash: 'ch-sort-middle',
-                index_version: 'v1',
-              },
-            ],
-          });
-
-          const oldestBody =
-            'Oldest memo repeating ALBATROSS_SIGNAL ALBATROSS_SIGNAL ALBATROSS_SIGNAL';
-          const oldestTs = Date.UTC(2026, 2, 1);
-          const oldest = await store.upsertItem({
-            account_id: accountId,
-            source: 'synthetic-source',
-            external_id: 'ext-sort-oldest',
-            media_kind: 'text',
-            title: 'Oldest',
-            body_text: oldestBody,
-            body_hash: 'hash-sort-oldest',
-            authored_at: oldestTs,
-            saved_at: oldestTs,
-            tier: LEVEL_PRIVATE,
-            tier_source: 'manual',
-            extract_status: 'ready',
-            screened_hash: 'hash-sort-oldest',
-            chunks: [
-              {
-                chunk_index: 0,
-                start_char: 0,
-                end_char: oldestBody.length,
-                text: oldestBody,
-                text_hash: 'ch-sort-oldest',
-                index_version: 'v1',
-              },
-            ],
-          });
-
-          const newestBody = 'Newest memo mentioning ALBATROSS_SIGNAL';
-          const newestTs = Date.UTC(2026, 2, 20);
-          const newest = await store.upsertItem({
-            account_id: accountId,
-            source: 'synthetic-source',
-            external_id: 'ext-sort-newest',
-            media_kind: 'text',
-            title: 'Newest',
-            body_text: newestBody,
-            body_hash: 'hash-sort-newest',
-            authored_at: newestTs,
-            saved_at: newestTs,
-            tier: LEVEL_PRIVATE,
-            tier_source: 'manual',
-            extract_status: 'ready',
-            screened_hash: 'hash-sort-newest',
-            chunks: [
-              {
-                chunk_index: 0,
-                start_char: 0,
-                end_char: newestBody.length,
-                text: newestBody,
-                text_hash: 'ch-sort-newest',
-                index_version: 'v1',
-              },
-            ],
-          });
-
-          const res = await store.searchFts(scope, {
-            query: 'ALBATROSS_SIGNAL',
-            sort: 'newest',
-            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
-          });
-          expect(res.hits.map((h) => h.item_id)).toEqual([
-            newest.item.id,
-            middle.item.id,
-            oldest.item.id,
-          ]);
-          expect(res.next_cursor).toBeUndefined();
-        } finally {
-          await store.close();
-        }
-      });
+    registerStorePagingConformance({
+      makeStore,
+      makeOptions,
+      seedAccount,
+      settlePrivateViaJudge,
+      makeChunk,
     });
   });
 }

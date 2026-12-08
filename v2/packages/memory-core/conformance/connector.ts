@@ -1,4 +1,4 @@
-// Connector contract conformance suite (Plan section 9, R23, R31, R34, R42).
+// Connector contract conformance suite (Plan section 9, R23, R31, R34, R42, freeze review section B).
 // Drives a connector exclusively through a scripted context (zero network calls).
 
 import { describe, expect, test } from '../../../testkit.ts';
@@ -10,6 +10,8 @@ import type {
   ConnectorHttpRequest,
   ConnectorHttpResponse,
   ConnectorSpendInput,
+  CustomSessionContext,
+  CustomSessionStore,
   NormalizedBatch,
 } from '../src/contracts/connector.ts';
 
@@ -18,8 +20,11 @@ export interface ScriptedConnectorOptions {
   readonly partId?: string;
   readonly initialCursor?: Readonly<Record<string, unknown>>;
   readonly knownExternalIds?: ReadonlySet<string>;
-  readonly initialCredentials?: Readonly<Record<string, string>>;
+  readonly initialSessionData?: Readonly<Record<string, string>>;
+  readonly includeSessionStore?: boolean;
   readonly authCompleteInput?: AuthCompleteInput;
+  /** Minimum items expected from the happy-path sync fixture (defaults to 1 so no-ops fail). */
+  readonly expectedMinItems?: number;
   readonly httpHandler?: (
     req: ConnectorHttpRequest,
     callIndex: number,
@@ -29,10 +34,10 @@ export interface ScriptedConnectorOptions {
 export interface ScriptedConnectorContextHandle {
   readonly ctx: ConnectorContext;
   readonly emittedBatches: NormalizedBatch[];
-  readonly savedCursors: Readonly<Record<string, unknown>>[];
+  readonly committedCursors: Readonly<Record<string, unknown>>[];
   readonly spendRecords: ConnectorSpendInput[];
   readonly httpCalls: ConnectorHttpRequest[];
-  readonly credentials: Map<string, string>;
+  readonly sessionData?: Map<string, string>;
 }
 
 export function createScriptedConnectorContext(
@@ -40,15 +45,35 @@ export function createScriptedConnectorContext(
   options: ScriptedConnectorOptions = {},
 ): ScriptedConnectorContextHandle {
   const emittedBatches: NormalizedBatch[] = [];
-  const savedCursors: Readonly<Record<string, unknown>>[] = [];
+  const committedCursors: Readonly<Record<string, unknown>>[] = [];
   const spendRecords: ConnectorSpendInput[] = [];
   const httpCalls: ConnectorHttpRequest[] = [];
-  const credentials = new Map<string, string>(Object.entries(options.initialCredentials ?? {}));
   let currentCursor: Readonly<Record<string, unknown>> = options.initialCursor ?? {};
   const knownIds = options.knownExternalIds ?? new Set<string>();
   const ac = new AbortController();
 
-  const ctx: ConnectorContext = {
+  let sessionData: Map<string, string> | undefined;
+  let sessionStore: CustomSessionStore | undefined;
+  if (options.includeSessionStore) {
+    sessionData = new Map<string, string>(Object.entries(options.initialSessionData ?? {}));
+    const storeMap = sessionData;
+    sessionStore = {
+      async get(key: string): Promise<string | null> {
+        return storeMap.get(key) ?? null;
+      },
+      async set(key: string, value: string): Promise<void> {
+        storeMap.set(key, value);
+      },
+      async delete(key: string): Promise<boolean> {
+        return storeMap.delete(key);
+      },
+      async keys(): Promise<readonly string[]> {
+        return [...storeMap.keys()];
+      },
+    };
+  }
+
+  const ctxBase: ConnectorContext = {
     accountId: options.accountId ?? 'acct-scripted',
     sourceId,
     partId: options.partId ?? 'default',
@@ -70,41 +95,38 @@ export function createScriptedConnectorContext(
     async getCursor(): Promise<Readonly<Record<string, unknown>>> {
       return currentCursor;
     },
-    async saveCursor(cursor: Readonly<Record<string, unknown>>): Promise<void> {
-      currentCursor = cursor;
-      savedCursors.push(cursor);
-    },
     async isKnownExternalId(externalId: string): Promise<boolean> {
       return knownIds.has(externalId);
     },
     async emit(batch: NormalizedBatch): Promise<{ readonly accepted: number }> {
       emittedBatches.push(batch);
+      if (batch.cursor !== undefined) {
+        currentCursor = batch.cursor;
+        committedCursors.push(batch.cursor);
+      }
       return { accepted: batch.items.length };
     },
     async recordSpend(entry: ConnectorSpendInput): Promise<void> {
       spendRecords.push(entry);
     },
-    async getCredential(key: string): Promise<string | null> {
-      return credentials.get(key) ?? null;
-    },
-    async saveCredential(key: string, value: string): Promise<void> {
-      credentials.set(key, value);
-    },
+    ...(sessionStore ? { sessionStore } : {}),
   };
 
   return {
-    ctx,
+    ctx: ctxBase,
     emittedBatches,
-    savedCursors,
+    committedCursors,
     spendRecords,
     httpCalls,
-    credentials,
+    ...(sessionData ? { sessionData } : {}),
   };
 }
 
 export interface ConnectorTestHarness {
   readonly connector: Connector;
   readonly script?: ScriptedConnectorOptions;
+  /** Optional second script exercising a deleted/tombstone item (`status: 'deleted'`). */
+  readonly tombstoneScript?: ScriptedConnectorOptions;
 }
 
 export type ConnectorFactory = () => ConnectorTestHarness | Promise<ConnectorTestHarness>;
@@ -114,58 +136,101 @@ export function runConnectorConformance(
   label = 'Connector',
 ): void {
   describe(`${label} conformance`, () => {
-    test('exports valid declarative SourceDescriptor (R34)', async () => {
+    test('B.1/B.6: exports valid declarative SourceDescriptor with named limits and no session on declarative auth', async () => {
       const { connector } = await makeConnector();
       const d = connector.descriptor;
       expect(d.sourceId.length).toBeGreaterThan(0);
       expect(d.displayName.length).toBeGreaterThan(0);
       expect(d.logoSvg.length).toBeGreaterThan(0);
       expect(d.parts.length).toBeGreaterThan(0);
+
+      if (d.auth.kind === 'custom_session') {
+        expect(connector.session).toBeDefined();
+      } else {
+        expect(connector.session).toBeUndefined();
+      }
+      if (d.auth.kind === 'api_key') {
+        expect(['header', 'query']).toContain(d.auth.placement.in);
+        expect(d.auth.placement.name.length).toBeGreaterThan(0);
+      }
+
+      const knownLimits = new Set<string>(Object.keys(DEFAULT_LIMITS));
       for (const part of d.parts) {
         expect(part.partId.length).toBeGreaterThan(0);
+        if (part.freshness.mode === 'interval') {
+          expect(knownLimits.has(part.freshness.intervalLimit)).toBe(true);
+        } else if (part.freshness.mode === 'on_ask' && part.freshness.scheduledIntervalLimit) {
+          expect(knownLimits.has(part.freshness.scheduledIntervalLimit)).toBe(true);
+        }
       }
     });
 
-    test('sign-in lifecycle executes against scripted context (R23)', async () => {
+    test('B.3/B.4/B.5: scripted context exposes no credential or saveCursor; custom_session or identify runs cleanly', async () => {
       const { connector, script } = await makeConnector();
-      const handle = createScriptedConnectorContext(connector.descriptor.sourceId, script);
+      const isCustom = connector.descriptor.auth.kind === 'custom_session';
+      const handle = createScriptedConnectorContext(connector.descriptor.sourceId, {
+        ...script,
+        includeSessionStore: isCustom,
+      });
 
-      const begin = await connector.beginAuth(handle.ctx);
-      expect(['redirect', 'qr', 'code', 'instructions', 'none']).toContain(begin.kind);
+      expect('getCredential' in handle.ctx).toBe(false);
+      expect('saveCredential' in handle.ctx).toBe(false);
+      expect('saveCursor' in handle.ctx).toBe(false);
+      if (!isCustom) {
+        expect('sessionStore' in handle.ctx).toBe(false);
+      }
 
-      const completed = await connector.completeAuth(handle.ctx, script?.authCompleteInput ?? {});
-      expect(['ok', 'auth_expired', 'needs_owner']).toContain(completed.status);
-
-      const validated = await connector.validateAuth(handle.ctx);
-      expect(['ok', 'auth_expired', 'needs_owner']).toContain(validated.status);
-
-      const refreshed = await connector.refreshAuth(handle.ctx);
-      expect(['ok', 'auth_expired', 'needs_owner']).toContain(refreshed.status);
-
-      await connector.revokeAuth(handle.ctx);
+      if (isCustom) {
+        expect(connector.session).toBeDefined();
+        const sessionCtx = handle.ctx as CustomSessionContext;
+        const begin = await connector.session!.begin(sessionCtx);
+        expect(['qr', 'code', 'instructions']).toContain(begin.kind);
+        const completed = await connector.session!.complete(
+          sessionCtx,
+          script?.authCompleteInput ?? {},
+        );
+        expect(['ok', 'auth_expired', 'needs_owner']).toContain(completed.status);
+        const validated = await connector.session!.validate(sessionCtx);
+        expect(['ok', 'auth_expired', 'needs_owner']).toContain(validated.status);
+        await connector.session!.revoke(sessionCtx);
+      } else if (connector.identify) {
+        const identity = await connector.identify(handle.ctx);
+        expect(identity.external_account_id.length).toBeGreaterThan(0);
+        expect(identity.display_name.length).toBeGreaterThan(0);
+      }
     });
 
-    test('sync emits normalized batches through scripted context without network', async () => {
+    test('sync emits fixture items, advances cursor only through emit(), and reports exact emitted count', async () => {
       const { connector, script } = await makeConnector();
+      const isCustom = connector.descriptor.auth.kind === 'custom_session';
       const partId = script?.partId ?? connector.descriptor.parts[0]?.partId ?? 'default';
       const handle = createScriptedConnectorContext(connector.descriptor.sourceId, {
         ...script,
         partId,
+        includeSessionStore: isCustom,
       });
 
       const result = await connector.sync(handle.ctx);
-      expect(['ok', 'auth_expired', 'rate_limited', 'transient', 'item_bad']).toContain(
-        result.outcome,
-      );
-      expect(result.items_emitted).toBeGreaterThanOrEqual(0);
+      expect(result.outcome).toBe('ok');
+      const totalEmitted = handle.emittedBatches.reduce((sum, b) => sum + b.items.length, 0);
+      expect(result.items_emitted).toBe(totalEmitted);
+      expect(totalEmitted).toBeGreaterThanOrEqual(script?.expectedMinItems ?? 1);
+
+      // If the connector emitted a cursor, verify getCursor() reflects the last emitted batch cursor.
+      if (handle.committedCursors.length > 0) {
+        const resumedCursor = await handle.ctx.getCursor();
+        expect(resumedCursor).toEqual(handle.committedCursors[handle.committedCursors.length - 1]);
+      }
     });
 
     test('R42: emitted messaging/email items include sender identities and is_from_me', async () => {
       const { connector, script } = await makeConnector();
+      const isCustom = connector.descriptor.auth.kind === 'custom_session';
       const partId = script?.partId ?? connector.descriptor.parts[0]?.partId ?? 'default';
       const handle = createScriptedConnectorContext(connector.descriptor.sourceId, {
         ...script,
         partId,
+        includeSessionStore: isCustom,
       });
 
       await connector.sync(handle.ctx);
@@ -182,23 +247,30 @@ export function runConnectorConformance(
       }
     });
 
-    test('handles auth_expired and rate_limited outcomes cleanly', async () => {
-      const { connector, script } = await makeConnector();
+    test('propagates auth_expired and rate_limited outcomes (does not silently report ok)', async () => {
+      const { connector, script, tombstoneScript } = await makeConnector();
+      const isCustom = connector.descriptor.auth.kind === 'custom_session';
       const partId = script?.partId ?? connector.descriptor.parts[0]?.partId ?? 'default';
 
       const expiredHandle = createScriptedConnectorContext(connector.descriptor.sourceId, {
         ...script,
         partId,
+        includeSessionStore: isCustom,
         httpHandler: () => ({ outcome: 'auth_expired', status: 401, message: 'token expired' }),
       });
       const expiredRes = await connector.sync(expiredHandle.ctx);
-      expect(['ok', 'auth_expired', 'rate_limited', 'transient', 'item_bad']).toContain(
-        expiredRes.outcome,
-      );
+      if (expiredHandle.httpCalls.length > 0) {
+        expect(expiredRes.outcome).toBe('auth_expired');
+      } else {
+        expect(['ok', 'auth_expired', 'rate_limited', 'transient', 'item_bad']).toContain(
+          expiredRes.outcome,
+        );
+      }
 
       const rateHandle = createScriptedConnectorContext(connector.descriptor.sourceId, {
         ...script,
         partId,
+        includeSessionStore: isCustom,
         httpHandler: () => ({
           outcome: 'rate_limited',
           status: 429,
@@ -207,9 +279,27 @@ export function runConnectorConformance(
         }),
       });
       const rateRes = await connector.sync(rateHandle.ctx);
-      expect(['ok', 'auth_expired', 'rate_limited', 'transient', 'item_bad']).toContain(
-        rateRes.outcome,
-      );
+      if (rateHandle.httpCalls.length > 0) {
+        expect(rateRes.outcome).toBe('rate_limited');
+      } else {
+        expect(['ok', 'auth_expired', 'rate_limited', 'transient', 'item_bad']).toContain(
+          rateRes.outcome,
+        );
+      }
+
+      if (tombstoneScript) {
+        const tombHandle = createScriptedConnectorContext(connector.descriptor.sourceId, {
+          ...tombstoneScript,
+          partId: tombstoneScript.partId ?? partId,
+          includeSessionStore: isCustom,
+        });
+        const tombRes = await connector.sync(tombHandle.ctx);
+        expect(tombRes.outcome).toBe('ok');
+        const hasDeleted = tombHandle.emittedBatches.some((b) =>
+          b.items.some((i) => i.status === 'deleted'),
+        );
+        expect(hasDeleted).toBe(true);
+      }
     });
   });
 }
