@@ -29,7 +29,8 @@ async function main() {
   });
 
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  const lines = rl[Symbol.asyncIterator]();
+  // The native library logs to stdout too ("INFO: Loaded OpenCL library" on GPU): read only protocol lines.
+  const lines = (async function* () { for await (const l of rl) if (l.startsWith('{')) yield l; })();
 
   const readyLine = await lines.next();
   if (readyLine.done) {

@@ -120,8 +120,13 @@ function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: S
         const hasMediaSha = columnExists(db, 'chunks', 'media_sha256');
         const hasSearchText = columnExists(db, 'items', 'search_text');
 
-        // Cap per-store scan cleanly using deterministic order so huge stores stay fast
-        const rows = db
+        // Cap per-store scan cleanly using deterministic order so huge stores stay fast.
+        // Photo chunks get their own capped query: in a big store they can sit past the
+        // first rows, and an unfiltered cap then samples no photo at all.
+        const mediaFilter = hasMediaPath || hasMediaSha
+          ? `AND (${[hasMediaPath ? 'c.media_path IS NOT NULL' : '', hasMediaSha ? 'c.media_sha256 IS NOT NULL' : ''].filter(Boolean).join(' OR ')})`
+          : null;
+        const rowsFor = (extra: string) => db
           .query(
             `SELECT i.title, ${hasSearchText ? 'i.search_text' : 'NULL AS search_text'},
                     i.mime_type, i.authored_at, i.updated_at,
@@ -134,6 +139,7 @@ function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: S
              JOIN items i ON i.item_pk = c.item_pk
              WHERE i.tombstoned = 0
                AND (c.embedding_input_hash IS NULL OR e.content_hash = c.embedding_input_hash)
+               ${extra}
              LIMIT 4000`,
           )
           .all() as Array<{
@@ -147,14 +153,21 @@ function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: S
             media_sha256: string | null;
             embedding: Uint8Array;
           }>;
+        const rows = rowsFor('');
+        const mediaRows = mediaFilter ? rowsFor(mediaFilter) : [];
 
-        for (const r of rows) {
+        for (const [r, fromMediaQuery] of [
+          ...rows.map((row) => [row, false] as const),
+          ...mediaRows.map((row) => [row, true] as const),
+        ]) {
           if (!r.embedding || r.embedding.byteLength < 16) continue;
           const vec = decodeFloat32Vector(r.embedding);
           const embedText = buildV1EmbeddingText(r);
           const prompt = formatV1DocumentPrompt(r.title, embedText);
 
           if (r.media_sha256 || r.media_path) {
+            // Photos come from the photo-only query, so none is counted twice.
+            if (!fromMediaQuery) continue;
             const resolved = resolveMediaCachePhoto(dataDir, r.media_sha256, r.media_path);
             if (resolved) {
               photoPool.push({
@@ -241,7 +254,8 @@ async function runBunHelperArm(
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  const iter = rl[Symbol.asyncIterator]();
+  // The native library logs to stdout too ("INFO: Loaded OpenCL library" on GPU): read only protocol lines.
+  const iter = (async function* () { for await (const l of rl) if (l.startsWith('{')) yield l; })();
 
   const readyLine = await iter.next();
   if (readyLine.done) {

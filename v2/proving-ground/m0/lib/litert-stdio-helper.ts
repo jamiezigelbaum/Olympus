@@ -160,10 +160,13 @@ function main(): void {
       args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr],
       returns: FFIType.ptr,
     },
-    litert_lm_embedding_batch_delete: { args: [FFIType.ptr], returns: FFIType.void },
-    litert_lm_embedding_batch_get_count: { args: [FFIType.ptr], returns: FFIType.u64 },
-    litert_lm_embedding_batch_get_dimension: { args: [FFIType.ptr], returns: FFIType.u64 },
-    litert_lm_embedding_batch_get_values: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
+    // LiteRT-LM 0.18 (v1's pinned runtime) returns a responses list: one
+    // response per item, each with its own size and values.
+    litert_lm_embedding_responses_get_size: { args: [FFIType.ptr], returns: FFIType.u64 },
+    litert_lm_embedding_responses_get_at: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
+    litert_lm_embedding_response_get_size: { args: [FFIType.ptr], returns: FFIType.u64 },
+    litert_lm_embedding_response_get_values: { args: [FFIType.ptr], returns: FFIType.ptr },
+    litert_lm_embedding_responses_delete: { args: [FFIType.ptr], returns: FFIType.void },
   }).symbols;
 
   const wantVision = settings.vision ?? true;
@@ -257,15 +260,18 @@ function main(): void {
       );
       if (!batch) throw new Error('compute_batch_failed');
       try {
-        const outDim = Number(lib.litert_lm_embedding_batch_get_dimension(batch));
-        const valPtr = lib.litert_lm_embedding_batch_get_values(batch, 0n);
+        if (Number(lib.litert_lm_embedding_responses_get_size(batch)) !== 1) throw new Error('response_count_mismatch');
+        const response = lib.litert_lm_embedding_responses_get_at(batch, 0n);
+        if (!response) throw new Error('empty_embedding');
+        const outDim = Number(lib.litert_lm_embedding_response_get_size(response));
+        const valPtr = lib.litert_lm_embedding_response_get_values(response);
         if (!valPtr || outDim <= 0) throw new Error('empty_embedding');
         const view = new Float32Array(toArrayBuffer(valPtr, 0, outDim * 4));
         const copy = new Float32Array(view);
         l2NormalizeInPlace(copy);
         return { dim: outDim, vec: copy };
       } finally {
-        lib.litert_lm_embedding_batch_delete(batch);
+        lib.litert_lm_embedding_responses_delete(batch);
       }
     } finally {
       for (const p of inputPtrs) {
