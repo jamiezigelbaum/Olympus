@@ -6,83 +6,132 @@ import type { ScheduledJobContext, SessionKind, TurnFacts } from '@olympus/memor
 import type { OpenClawCronJob, OpenClawCronService, OpenClawToolContext } from './types.ts';
 
 const SEGMENT_KINDS: Readonly<Record<string, SessionKind>> = {
-  group: 'group', channel: 'channel', cron: 'cron', subagent: 'subagent',
-  acp: 'acp', hook: 'hook', hooks: 'hook', heartbeat: 'heartbeat',
+  group: 'group',
+  channel: 'channel',
+  cron: 'cron',
+  subagent: 'subagent',
+  acp: 'acp',
+  hook: 'hook',
+  hooks: 'hook',
+  heartbeat: 'heartbeat',
 };
+
 const TRIGGER_KINDS: Readonly<Record<string, SessionKind>> = {
-  cron: 'cron', heartbeat: 'heartbeat', subagent: 'subagent', acp: 'acp', hook: 'hook', hooks: 'hook',
+  cron: 'cron',
+  heartbeat: 'heartbeat',
+  subagent: 'subagent',
+  acp: 'acp',
+  hook: 'hook',
+  hooks: 'hook',
 };
 
-const nonEmpty = (v: unknown): string | undefined =>
-  typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+function nonEmpty(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
 
-function classifySession(ctx: OpenClawToolContext | undefined): { kind: SessionKind; validDirectKey: boolean } {
+function classifySession(
+  ctx: OpenClawToolContext | undefined,
+): { kind: SessionKind; validDirectKey: boolean } {
   if (!ctx) return { kind: 'owner_dm', validDirectKey: false };
+
   const chatType = (nonEmpty(ctx.chatType) ?? nonEmpty(ctx.conversationType))?.toLowerCase();
-  if (ctx.isGroup === true || chatType === 'group') return { kind: 'group', validDirectKey: false };
-  if (chatType === 'channel') return { kind: 'channel', validDirectKey: false };
+  if (ctx.isGroup === true || chatType === 'group') {
+    return { kind: 'group', validDirectKey: false };
+  }
+  if (chatType === 'channel') {
+    return { kind: 'channel', validDirectKey: false };
+  }
 
   const key = nonEmpty(ctx.sessionKey)?.toLowerCase();
   const keyValid = Boolean(key && key !== 'global' && key !== 'unknown');
   if (keyValid && key) {
     for (const seg of key.split(':')) {
-      if (SEGMENT_KINDS[seg]) return { kind: SEGMENT_KINDS[seg]!, validDirectKey: false };
+      const segKind = SEGMENT_KINDS[seg];
+      if (segKind) return { kind: segKind, validDirectKey: false };
     }
   }
+
   const triggerKind = TRIGGER_KINDS[nonEmpty(ctx.trigger)?.toLowerCase() ?? ''];
   if (triggerKind) return { kind: triggerKind, validDirectKey: false };
 
   const provKind = nonEmpty(ctx.inputProvenance?.kind)?.toLowerCase();
   const sourceTool = nonEmpty(ctx.inputProvenance?.sourceTool)?.toLowerCase();
-  if (provKind === 'inter_session') return { kind: 'subagent', validDirectKey: false };
+  if (provKind === 'inter_session') {
+    return { kind: 'subagent', validDirectKey: false };
+  }
   if (provKind === 'internal_system') {
     if (sourceTool === 'heartbeat') return { kind: 'heartbeat', validDirectKey: false };
-    if (sourceTool === 'cron' || nonEmpty(ctx.inputProvenance?.jobId)) return { kind: 'cron', validDirectKey: false };
+    if (sourceTool === 'cron' || nonEmpty(ctx.inputProvenance?.jobId)) {
+      return { kind: 'cron', validDirectKey: false };
+    }
     return { kind: 'hook', validDirectKey: false };
   }
+
   return { kind: 'owner_dm', validDirectKey: keyValid };
 }
 
-/** Resolves `instructions_hash` from `getCron().list()` (`payload.message` only, never assembled prompt). */
+/**
+ * Resolves `instructions_hash` from `getCron().list()` using `payload.message` verbatim
+ * as stored (zero trimming or normalising; never hashes the assembled prompt).
+ */
 export async function resolveScheduledJob(
   jobId: string | undefined,
   cronService: OpenClawCronService | undefined,
 ): Promise<ScheduledJobContext | null> {
-  const id = nonEmpty(jobId);
-  if (!id || !cronService) return null;
+  if (typeof jobId !== 'string' || jobId.length === 0 || !cronService) {
+    return null;
+  }
+
   let jobs: readonly OpenClawCronJob[];
-  try { jobs = await cronService.list(); } catch { return null; }
+  try {
+    jobs = await cronService.list();
+  } catch {
+    return null;
+  }
   if (!Array.isArray(jobs)) return null;
-  const job = jobs.find((entry) => nonEmpty(entry?.id) === id || nonEmpty(entry?.jobId) === id);
-  const message = nonEmpty(job?.payload?.message);
-  if (!message) return null;
-  return { job_id: id, instructions_hash: createHash('sha256').update(message, 'utf8').digest('hex') };
+
+  const job = jobs.find((entry) => entry?.id === jobId || entry?.jobId === jobId);
+  const rawMessage = job?.payload?.message;
+  if (typeof rawMessage !== 'string' || rawMessage.trim().length === 0) {
+    return null;
+  }
+
+  const instructionsHash = createHash('sha256').update(rawMessage, 'utf8').digest('hex');
+  return { job_id: jobId, instructions_hash: instructionsHash };
 }
 
-/** Maps OpenClaw tool/hook context to strict TurnFacts; missing fields never guess owner status. */
+/** Maps OpenClaw tool context to strict TurnFacts; missing fields never guess owner status. */
 export async function extractTurnFacts(
   ctx: OpenClawToolContext | undefined,
   cronService?: OpenClawCronService,
 ): Promise<TurnFacts> {
   const { kind, validDirectKey } = classifySession(ctx);
   const ownerFlag = Boolean(
-    ctx && ctx.senderIsOwner !== false && ctx.requester?.senderIsOwner !== false &&
-    (ctx.senderIsOwner === true || ctx.requester?.senderIsOwner === true),
+    ctx &&
+      ctx.senderIsOwner !== false &&
+      ctx.requester?.senderIsOwner !== false &&
+      (ctx.senderIsOwner === true || ctx.requester?.senderIsOwner === true),
   );
-  const ownerTurn = kind === 'owner_dm' && validDirectKey && ownerFlag &&
+  const ownerTurn =
+    kind === 'owner_dm' &&
+    validDirectKey &&
+    ownerFlag &&
     nonEmpty(ctx?.inputProvenance?.kind)?.toLowerCase() === 'external_user';
-  const scheduled_job =
+
+  const scheduledJob =
     kind === 'cron' || kind === 'heartbeat'
       ? await resolveScheduledJob(ctx?.inputProvenance?.jobId, cronService)
       : null;
-  const turn_id = nonEmpty(ctx?.turnId) ?? nonEmpty(ctx?.runId);
+  const turnId = nonEmpty(ctx?.turnId) ?? nonEmpty(ctx?.runId);
 
   return sanitizeTurnFacts({
     session_id: nonEmpty(ctx?.sessionId) ?? nonEmpty(ctx?.sessionKey) ?? '',
-    ...(turn_id ? { turn_id } : {}),
+    ...(turnId ? { turn_id: turnId } : {}),
     session_kind: kind,
     sender_is_owner: ownerTurn,
-    scheduled_job,
+    scheduled_job: scheduledJob,
     supports_direct_send: ownerTurn,
     approval_channel: 'openclaw_card',
   });
@@ -90,25 +139,36 @@ export async function extractTurnFacts(
 
 /** Strips any extra keys so wire requests carry strictly TurnFacts only (freeze review C.1). */
 export function sanitizeTurnFacts(turn: TurnFacts): TurnFacts {
+  const scheduledJob =
+    turn.scheduled_job === undefined
+      ? undefined
+      : turn.scheduled_job === null
+        ? null
+        : {
+            job_id: turn.scheduled_job.job_id,
+            instructions_hash: turn.scheduled_job.instructions_hash,
+          };
+
   return {
     session_id: turn.session_id,
     ...(turn.turn_id !== undefined ? { turn_id: turn.turn_id } : {}),
     session_kind: turn.session_kind,
     sender_is_owner: Boolean(turn.sender_is_owner),
-    ...(turn.scheduled_job !== undefined
-      ? {
-          scheduled_job: turn.scheduled_job === null
-            ? null
-            : { job_id: turn.scheduled_job.job_id, instructions_hash: turn.scheduled_job.instructions_hash },
-        }
-      : {}),
+    ...(scheduledJob !== undefined ? { scheduled_job: scheduledJob } : {}),
     supports_direct_send: Boolean(turn.supports_direct_send),
     approval_channel: turn.approval_channel,
   };
 }
 
-/** Unidentified models always count as private (R18; Milestone 4 wires verifySecureModelSlots for R21). */
-export function isPrivateModelAgent(openClawConfig?: unknown, verifySecureModelSlots?: (cfg: unknown) => boolean): boolean {
+/** Unidentified models count as private (R18; M4 wires verifySecureModelSlots for R21). */
+export function isPrivateModelAgent(
+  openClawConfig?: unknown,
+  verifySecureModelSlots?: (cfg: unknown) => boolean,
+): boolean {
   if (!verifySecureModelSlots) return true;
-  try { return verifySecureModelSlots(openClawConfig) !== true; } catch { return true; }
+  try {
+    return verifySecureModelSlots(openClawConfig) !== true;
+  } catch {
+    return true;
+  }
 }

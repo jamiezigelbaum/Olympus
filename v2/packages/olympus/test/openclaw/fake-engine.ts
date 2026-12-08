@@ -2,12 +2,16 @@
 // Used by L5a SurfaceClient conformance and OpenClaw plugin tests (zero real data).
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type {
-  ApprovalPromptRef,
-  DirectSendHandoff,
-  ItemCard,
-  ReadItemPayload,
-  TurnFacts,
+import {
+  DEFAULT_LIMITS,
+  mergeLimitsOverrides,
+  type ApprovalPromptRef,
+  type DirectSendHandoff,
+  type ItemCard,
+  type LimitName,
+  type ReadItemPayload,
+  type SearchHit,
+  type TurnFacts,
 } from '@olympus/memory-core';
 import {
   ENGINE_V1_ROUTES,
@@ -17,6 +21,7 @@ import {
   type EngineReadResult,
   type HealthResponse,
   type ManageRequest,
+  type StatusResponse,
   type VerbAnswerRequest,
   type VerbListRequest,
   type VerbReadRequest,
@@ -35,6 +40,12 @@ export interface FakeEngineOptions {
   readonly askMeFirst?: boolean;
   readonly directSendHandoff?: DirectSendHandoff;
   readonly runningPollsBeforeDone?: number;
+  readonly limitOverrides?: Partial<Record<LimitName, number>>;
+  readonly failDeliveryAck?: boolean;
+  readonly standingJobGrants?: readonly { readonly job_id: string; readonly instructions_hash: string }[];
+  readonly searchHits?: readonly (SearchHit & { readonly content_withheld?: boolean; readonly tier?: number })[];
+  readonly searchCandidates?: readonly { readonly kind: string; readonly id: string; readonly title: string }[];
+  readonly redirectTarget?: string;
 }
 
 export interface FakeEngineHandle {
@@ -42,9 +53,14 @@ export interface FakeEngineHandle {
   readonly requests: RecordedEngineRequest[];
   readonly approvals: Map<string, ApprovalRecord>;
   readonly deliveryAcks: { readonly delivery_id: string; readonly ack: DeliveryAckRequest }[];
+  readonly appliedMutations: ManageRequest[];
   setAskMeFirst(enabled: boolean): void;
   setDirectSendHandoff(handoff: DirectSendHandoff | undefined): void;
   setRunningPollsBeforeDone(polls: number): void;
+  setFailDeliveryAck(fail: boolean): void;
+  setStandingJobGrants(grants: readonly { readonly job_id: string; readonly instructions_hash: string }[]): void;
+  setRedirectTarget(target: string | undefined): void;
+  seedApproval(record: ApprovalRecord): void;
   close(): Promise<void>;
 }
 
@@ -135,12 +151,18 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
   const requests: RecordedEngineRequest[] = [];
   const approvals = new Map<string, ApprovalRecord>();
   const deliveryAcks: { readonly delivery_id: string; readonly ack: DeliveryAckRequest }[] = [];
+  const appliedMutations: ManageRequest[] = [];
   const pollCounts = new Map<string, number>();
 
   let askMeFirst = options.askMeFirst ?? false;
   let directSendHandoff = options.directSendHandoff;
   let runningPollsBeforeDone = options.runningPollsBeforeDone ?? 0;
+  let failDeliveryAck = options.failDeliveryAck ?? false;
+  let standingJobGrants = [...(options.standingJobGrants ?? [])];
+  let redirectTarget = options.redirectTarget;
   let approvalSeq = 0;
+
+  const resolvedLimits = mergeLimitsOverrides(options.limitOverrides ?? {});
 
   const hasApproved = (requestHash: string): boolean => {
     for (const rec of approvals.values()) {
@@ -149,10 +171,19 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     return false;
   };
 
+  const hasStandingJobGrant = (turn: TurnFacts | undefined): boolean => {
+    const job = turn?.scheduled_job;
+    if (!job) return false;
+    return standingJobGrants.some(
+      (g) => g.job_id === job.job_id && g.instructions_hash === job.instructions_hash,
+    );
+  };
+
   const makePendingApproval = (
     kind: ApprovalRecord['kind'],
     requestHash: string,
     summary: string,
+    metadata: Readonly<Record<string, unknown>>,
   ): ApprovalPromptRef => {
     for (const rec of approvals.values()) {
       if (rec.request_hash === requestHash && rec.status === 'pending') {
@@ -174,9 +205,9 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       request_hash: requestHash,
       caller_label: 'openclaw',
       summary,
-      metadata: { item_title: 'Lease Clause Draft' },
+      metadata,
       created_at: now,
-      expires_at: now + 600_000,
+      expires_at: now + DEFAULT_LIMITS.APPROVAL_EXPIRY_MS,
       decided_at: null,
     };
     approvals.set(approval_id, record);
@@ -196,6 +227,13 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     const body = rawBody.length > 0 ? (JSON.parse(rawBody) as unknown) : undefined;
     requests.push({ method, path, authorization: auth, body });
 
+    if (redirectTarget) {
+      res.statusCode = 302;
+      res.setHeader('Location', redirectTarget);
+      res.end();
+      return;
+    }
+
     if (options.expectedBearer && auth !== `Bearer ${options.expectedBearer}`) {
       sendJson(res, 401, { ok: false, error: { code: 'unauthorized', message: 'Invalid bearer token.' } });
       return;
@@ -211,6 +249,33 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
         started_at: Date.now(),
       };
       sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'GET' && path === ENGINE_V1_ROUTES.status) {
+      const payload: StatusResponse = {
+        engine_version: '2.0.0-test',
+        uptime_ms: 1000,
+        summary_line: 'All sources healthy.',
+        sources: [],
+        needs_you: [],
+        in_progress: {
+          extracting: 0,
+          judging: 0,
+          embedding: 0,
+          downloading_models: 0,
+          estimated_remaining_ms: null,
+        },
+        spending: [],
+        models: [],
+        limits: resolvedLimits.entries,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'GET' && path === ENGINE_V1_ROUTES.approvals) {
+      sendJson(res, 200, { approvals: [...approvals.values()] });
       return;
     }
 
@@ -236,11 +301,14 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     if (method === 'POST' && path.startsWith('/v1/delivery/') && path.endsWith('/ack')) {
       const delivery_id = decodeURIComponent(path.slice('/v1/delivery/'.length, -'/ack'.length));
       deliveryAcks.push({ delivery_id, ack: body as DeliveryAckRequest });
+      if (failDeliveryAck) {
+        sendJson(res, 500, { ok: false, error: { code: 'internal_error', message: 'Delivery ack store unavailable.' } });
+        return;
+      }
       sendJson(res, 200, { acknowledged: true });
       return;
     }
 
-    // Async call_id simulation for verbs
     if (method === 'POST' && (path.startsWith('/v1/verbs/') || path === ENGINE_V1_ROUTES.manage)) {
       const payload = body as { input?: { call_id?: string }; call_id?: string };
       const incomingCallId = payload.input?.call_id ?? payload.call_id;
@@ -277,12 +345,32 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
         sendJson(res, 200, { status: 'done', items: [], omitted_secure_count: 0 });
         return;
       }
+      const isJobTurn = reqBody.turn.session_kind === 'cron' || reqBody.turn.session_kind === 'heartbeat';
+      if (isJobTurn && !hasStandingJobGrant(reqBody.turn)) {
+        const jobHash = `job:${reqBody.turn.scheduled_job?.job_id ?? 'none'}:${reqBody.turn.scheduled_job?.instructions_hash ?? 'none'}`;
+        if (!hasApproved(jobHash)) {
+          const approval_required = makePendingApproval(
+            'scheduled_job_grant',
+            jobHash,
+            'Scheduled job requires standing owner approval for Secure content',
+            { tool_name: 'olympus_read', item_ids: reqBody.input.item_ids ?? [] },
+          );
+          sendJson(res, 200, {
+            status: 'done',
+            items: [],
+            omitted_secure_count: 1,
+            approval_required,
+          });
+          return;
+        }
+      }
       const reqHash = `read:${JSON.stringify(reqBody.input.item_ids ?? reqBody.input.filter ?? [])}`;
       if (askMeFirst && !hasApproved(reqHash)) {
         const approval_required = makePendingApproval(
           'send_secure',
           reqHash,
           'Read Secure document "Lease Clause Draft" (demo-docs)',
+          { tool_name: 'olympus_read', item_ids: reqBody.input.item_ids ?? [] },
         );
         sendJson(res, 200, {
           status: 'done',
@@ -294,7 +382,15 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       }
       const result: { status: 'done' } & EngineReadResult = {
         status: 'done',
-        items: reqBody.input.send_to_owner && directSendHandoff ? [] : [SAMPLE_READ_ITEM],
+        items: reqBody.input.send_to_owner && directSendHandoff
+          ? []
+          : [
+              {
+                ...SAMPLE_READ_ITEM,
+                item_id: reqBody.input.item_ids?.[0] ?? SAMPLE_READ_ITEM.item_id,
+                text: `Synthetic verbatim text for ${reqBody.input.item_ids?.[0] ?? SAMPLE_READ_ITEM.item_id}.`,
+              },
+            ],
         ...(reqBody.input.filter ? { messages: [], next_cursor: 'cursor-page-2' } : {}),
         ...(reqBody.input.send_to_owner && directSendHandoff ? { direct_send_handoff: directSendHandoff } : {}),
         secure_marker: 'Secure, sent at your request',
@@ -316,12 +412,14 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
         });
         return;
       }
+      const hits = options.searchHits ?? [];
       sendJson(res, 200, {
         status: 'done',
-        hits: [],
-        total_matching: 0,
+        hits,
+        total_matching: hits.length,
         facets: { by_source: [], by_year: [], by_person: [] },
         pool_capped: false,
+        ...(options.searchCandidates ? { candidates: options.searchCandidates } : {}),
       });
       return;
     }
@@ -361,6 +459,12 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
             'lower_level',
             reqHash,
             `Lower "Lease Clause Draft" (${reqBody.operation.item_id ?? 'item'}) to Private`,
+            {
+              tool_name: 'olympus_manage',
+              action: 'privacy',
+              op: 'set_item_level',
+              item_id: reqBody.operation.item_id,
+            },
           );
           sendJson(res, 200, {
             status: 'done',
@@ -371,6 +475,7 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
           return;
         }
       }
+      appliedMutations.push(reqBody);
       sendJson(res, 200, {
         status: 'done',
         action: reqBody.operation.action,
@@ -392,9 +497,14 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     requests,
     approvals,
     deliveryAcks,
+    appliedMutations,
     setAskMeFirst(enabled) { askMeFirst = enabled; },
     setDirectSendHandoff(handoff) { directSendHandoff = handoff; },
     setRunningPollsBeforeDone(polls) { runningPollsBeforeDone = polls; },
+    setFailDeliveryAck(fail) { failDeliveryAck = fail; },
+    setStandingJobGrants(grants) { standingJobGrants = [...grants]; },
+    setRedirectTarget(target) { redirectTarget = target; },
+    seedApproval(record) { approvals.set(record.approval_id, record); },
     close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
   };
 }
