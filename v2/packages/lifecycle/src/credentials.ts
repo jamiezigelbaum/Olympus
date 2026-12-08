@@ -1,16 +1,11 @@
 // Encrypted credential store (`credentials.enc`) implementing L0's CredentialStore contract
 // (Plan 3.3, R12). AES-256-GCM envelope with OS keyring (macOS Keychain via `security -i`,
 // Linux Secret Service via `secret-tool`), systemd encrypted credential, and `0600` key-file
-// fallback. Never prints, logs, or leaks secret/key values.
+// fallback. Single-writer OS hold via `holdDataFolder`; in-process serialization via promise
+// chains. Never prints, logs, or leaks secret/key values.
 
 import { spawnSync } from 'node:child_process';
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
-  randomBytes,
-  randomUUID,
-} from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -22,7 +17,6 @@ import {
   readFileSync,
   renameSync,
   unlinkSync,
-  watch,
   writeSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -32,6 +26,7 @@ import type {
   CredentialStore,
   Limits,
 } from '@olympus/memory-core';
+import { holdDataFolder } from './data-folder-hold.ts';
 
 export type CredentialKeyBackend =
   | 'macos-keychain'
@@ -75,6 +70,7 @@ export interface FileCredentialStoreOptions {
   readonly systemdCredentialsDir?: string;
   readonly keyBackend?: 'auto' | 'keyring' | 'systemd-cred' | 'key-file';
   readonly keyring?: KeyringAdapter;
+  readonly keyringCommand?: string;
   readonly platform?: NodeJS.Platform;
   /** Optional hook invoked after temp-file fsync and before atomic rename (for crash tests). */
   readonly onBeforeAtomicRename?: (targetPath: string, tmpPath: string) => void;
@@ -88,6 +84,8 @@ export type CredentialErrorCode =
   | 'credentials_path_unsafe'
   | 'credentials_key_missing'
   | 'credentials_key_invalid'
+  | 'credentials_key_backend_mismatch'
+  | 'credentials_keyring_stalled'
   | 'credentials_envelope_invalid'
   | 'credentials_decrypt_failed'
   | 'credentials_write_failed';
@@ -128,7 +126,6 @@ const TAG_BYTES = 16; // number-ok: AES-GCM 128-bit auth tag length
 const MODE_FILE_PRIVATE = 0o600; // number-ok: POSIX owner-read/write file mode
 const MODE_DIR_PRIVATE = 0o700; // number-ok: POSIX owner-only directory mode
 const MODE_GROUP_OTHER_MASK = 0o077; // number-ok: POSIX group/other permission bitmask
-const KEYRING_CMD_TIMEOUT_MS = 5_000; // number-ok: OS keyring CLI stall guard pending L0 limit row
 const MACOS_ERR_SEC_ITEM_NOT_FOUND = 44; // number-ok: macOS security CLI item-not-found exit code
 const KEYRING_SERVICE = 'olympus-credentials';
 const SYSTEMD_CRED_FILENAME = 'olympus-credentials.key';
@@ -152,10 +149,32 @@ const DEFAULT_IO: CredentialFileIo = {
   unlinkSync,
 };
 
-const inProcessLockWaiters = new Map<string, Set<() => void>>();
+const writeChains = new Map<string, Promise<void>>();
+const refreshChains = new Map<string, Promise<void>>();
 
 function fail(code: CredentialErrorCode, msg: string): never {
   throw new CredentialStoreError(code, msg);
+}
+
+async function serializeByKey<T>(
+  chains: Map<string, Promise<void>>,
+  key: string,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const prev = chains.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolveGate) => {
+    release = resolveGate;
+  });
+  const tail = prev.then(() => gate);
+  chains.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (chains.get(key) === tail) chains.delete(key);
+  }
 }
 
 function toNullProtoRecords(raw: Record<string, StoredRecord>): Record<string, StoredRecord> {
@@ -252,150 +271,45 @@ function writeFileAtomicSync(
   }
 }
 
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
-  }
-}
-
-function tryAcquireLockFile(lockPath: string): 'acquired' | 'busy' | 'empty' {
-  try {
-    const fd = openSync(lockPath, 'wx', MODE_FILE_PRIVATE);
-    try {
-      const buf = Buffer.from(`${process.pid}\n`, 'utf8');
-      writeAllSync(DEFAULT_IO, fd, buf);
-    } finally {
-      closeSync(fd);
-    }
-    return 'acquired';
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-  }
-  let raw = '';
-  try {
-    raw = readFileSync(lockPath, 'utf8').trim();
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'empty';
-    return 'busy';
-  }
-  if (!raw) return 'empty';
-  const pid = parseInt(raw, 10);
-  if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && !isPidAlive(pid)) {
-    const stalePath = `${lockPath}.stale.${randomUUID()}`;
-    try {
-      renameSync(lockPath, stalePath);
-      safeUnlink(DEFAULT_IO, stalePath);
-      return 'empty';
-    } catch {
-      return 'busy';
-    }
-  }
-  return 'busy';
-}
-
-function notifyLockWaiters(lockPath: string): void {
-  const waiters = inProcessLockWaiters.get(lockPath);
-  if (!waiters) return;
-  inProcessLockWaiters.delete(lockPath);
-  for (const wake of waiters) {
-    wake();
-  }
-}
-
-function releaseLockFile(lockPath: string): void {
-  try {
-    unlinkSync(lockPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  } finally {
-    notifyLockWaiters(lockPath);
-  }
-}
-
-function waitForLockRelease(lockPath: string, immediateRetry: boolean): Promise<void> {
-  return new Promise<void>((resolveWait) => {
-    let settled = false;
-    let watcher: ReturnType<typeof watch> | null = null;
-    const wake = (): void => {
-      if (settled) return;
-      settled = true;
-      const set = inProcessLockWaiters.get(lockPath);
-      if (set) {
-        set.delete(wake);
-        if (set.size === 0) inProcessLockWaiters.delete(lockPath);
-      }
-      if (watcher) {
-        try {
-          watcher.close();
-        } catch {
-          // Ignore close error on already-closed watcher.
-        }
-        watcher = null;
-      }
-      resolveWait();
-    };
-    let set = inProcessLockWaiters.get(lockPath);
-    if (!set) {
-      set = new Set();
-      inProcessLockWaiters.set(lockPath, set);
-    }
-    set.add(wake);
-    try {
-      watcher = watch(dirname(lockPath), () => wake());
-      watcher.on('error', () => wake());
-    } catch {
-      setImmediate(wake);
-    }
-    if (immediateRetry || !existsSync(lockPath)) {
-      setImmediate(wake);
-    }
-  });
-}
-
-async function withFileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
-  mkdirSync(dirname(lockPath), { recursive: true, mode: MODE_DIR_PRIVATE });
-  while (true) {
-    const state = tryAcquireLockFile(lockPath);
-    if (state === 'acquired') break;
-    await waitForLockRelease(lockPath, state === 'empty');
-  }
-  try {
-    return await fn();
-  } finally {
-    releaseLockFile(lockPath);
-  }
-}
-
-function runCli(
+function runKeyringCli(
+  backend: 'macos-keychain' | 'linux-secret-service',
   cmd: string,
   args: readonly string[],
   timeoutMs: number,
   input?: string,
 ) {
-  return spawnSync(cmd, [...args], {
+  const res = spawnSync(cmd, [...args], {
     input,
     encoding: 'utf8',
     timeout: timeoutMs,
     killSignal: 'SIGKILL',
   });
+  const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  if (errCode === 'ETIMEDOUT' || (res.status === null && res.signal === 'SIGKILL')) {
+    fail(
+      'credentials_keyring_stalled',
+      `OS keyring (${backend}) did not answer within ${timeoutMs}ms (KEYRING_COMMAND_STALL_MS)`,
+    );
+  }
+  return res;
 }
 
 function resolveDefaultKeyring(
   targetPlatform: NodeJS.Platform,
   timeoutMs: number,
+  commandOverride?: string,
 ): KeyringAdapter | null {
   if (targetPlatform === 'darwin') {
+    const bin = commandOverride ?? '/usr/bin/security';
     return {
       backend: 'macos-keychain',
       get(service, account) {
         if (!SAFE_LABEL_RE.test(service) || !SAFE_LABEL_RE.test(account)) {
           return { status: 'unavailable' };
         }
-        const res = runCli(
-          '/usr/bin/security',
+        const res = runKeyringCli(
+          'macos-keychain',
+          bin,
           ['find-generic-password', '-a', account, '-s', service, '-w'],
           timeoutMs,
         );
@@ -418,20 +332,22 @@ function resolveDefaultKeyring(
         }
         // Pass secret via `security -i` stdin so the wrapping key never appears in process argv.
         const stdin = `add-generic-password -U -a ${account} -s ${service} -w ${value}\n`;
-        const res = runCli('/usr/bin/security', ['-i'], timeoutMs, stdin);
+        const res = runKeyringCli('macos-keychain', bin, ['-i'], timeoutMs, stdin);
         return !res.error && res.status === 0 ? 'ok' : 'unavailable';
       },
     };
   }
   if (targetPlatform === 'linux') {
+    const bin = commandOverride ?? 'secret-tool';
     return {
       backend: 'linux-secret-service',
       get(service, account) {
         if (!SAFE_LABEL_RE.test(service) || !SAFE_LABEL_RE.test(account)) {
           return { status: 'unavailable' };
         }
-        const res = runCli(
-          'secret-tool',
+        const res = runKeyringCli(
+          'linux-secret-service',
+          bin,
           ['lookup', 'service', service, 'account', account],
           timeoutMs,
         );
@@ -449,8 +365,9 @@ function resolveDefaultKeyring(
           return 'unavailable';
         }
         // `secret-tool store` reads the secret exclusively from stdin (never argv).
-        const res = runCli(
-          'secret-tool',
+        const res = runKeyringCli(
+          'linux-secret-service',
+          bin,
           ['store', '--label=Olympus Credentials Key', 'service', service, 'account', account],
           timeoutMs,
           value,
@@ -460,6 +377,17 @@ function resolveDefaultKeyring(
     };
   }
   return null;
+}
+
+function matchesRequestedMode(
+  mode: 'auto' | 'keyring' | 'systemd-cred' | 'key-file',
+  backend: CredentialKeyBackend,
+): boolean {
+  if (mode === 'auto') return true;
+  if (mode === 'keyring') {
+    return backend === 'macos-keychain' || backend === 'linux-secret-service';
+  }
+  return mode === backend;
 }
 
 function sanitizeMetadata(meta?: CredentialMetadata): CredentialMetadata | undefined {
@@ -473,6 +401,7 @@ function sanitizeMetadata(meta?: CredentialMetadata): CredentialMetadata | undef
 export class FileCredentialStore implements CredentialStore {
   readonly credentialsPath: string;
   readonly keyFilePath: string;
+  private readonly dataDir: string;
   private readonly limits: Limits;
   private readonly systemdKeyPath: string | null;
   private readonly keyBackendMode: 'auto' | 'keyring' | 'systemd-cred' | 'key-file';
@@ -480,12 +409,19 @@ export class FileCredentialStore implements CredentialStore {
   private readonly keyringAccount: string;
   private readonly onBeforeAtomicRename?: (targetPath: string, tmpPath: string) => void;
   private readonly io: CredentialFileIo;
-  private readonly writeLockPath: string;
 
   constructor(options: FileCredentialStoreOptions) {
-    if (!options.limits || typeof options.limits !== 'object') {
-      fail('credentials_key_invalid', 'merged limits object is required');
+    if (
+      !options.limits ||
+      typeof options.limits !== 'object' ||
+      typeof options.limits.KEYRING_COMMAND_STALL_MS !== 'number'
+    ) {
+      fail(
+        'credentials_key_invalid',
+        'merged limits object with KEYRING_COMMAND_STALL_MS is required',
+      );
     }
+    this.dataDir = options.dataDir;
     this.limits = options.limits;
     const absDir = resolve(options.dataDir);
     const targetPlatform = options.platform ?? process.platform;
@@ -502,17 +438,17 @@ export class FileCredentialStore implements CredentialStore {
       this.keyBackendMode === 'key-file' || this.keyBackendMode === 'systemd-cred';
     this.keyring =
       options.keyring ??
-      (skipKeyring ? null : resolveDefaultKeyring(targetPlatform, KEYRING_CMD_TIMEOUT_MS));
+      (skipKeyring
+        ? null
+        : resolveDefaultKeyring(
+            targetPlatform,
+            this.limits.KEYRING_COMMAND_STALL_MS,
+            options.keyringCommand,
+          ));
     const pathHash = createHash('sha256').update(this.credentialsPath, 'utf8').digest('hex');
     this.keyringAccount = `store-${pathHash}`;
     this.onBeforeAtomicRename = options.onBeforeAtomicRename;
     this.io = options.io ? { ...DEFAULT_IO, ...options.io } : DEFAULT_IO;
-    this.writeLockPath = `${this.credentialsPath}.write.lock`;
-  }
-
-  private refreshLockPath(accountId: string): string {
-    const acctHash = createHash('sha256').update(accountId, 'utf8').digest('hex');
-    return `${this.credentialsPath}.refresh.${acctHash}.lock`;
   }
 
   private readSystemdKey(): Buffer | null {
@@ -525,13 +461,19 @@ export class FileCredentialStore implements CredentialStore {
   }
 
   private resolveKeyForBackend(backend: CredentialKeyBackend): Buffer {
+    if (!matchesRequestedMode(this.keyBackendMode, backend)) {
+      fail(
+        'credentials_key_backend_mismatch',
+        `existing credentials file requires key backend "${backend}", refusing "${this.keyBackendMode}"`,
+      );
+    }
     if (backend === 'macos-keychain' || backend === 'linux-secret-service') {
       if (!this.keyring || this.keyring.backend !== backend) {
-        fail('credentials_key_missing', 'OS keyring backend unavailable');
+        fail('credentials_key_missing', `OS keyring backend "${backend}" unavailable`);
       }
       const res = this.keyring.get(KEYRING_SERVICE, this.keyringAccount);
       if (res.status !== 'ok') {
-        fail('credentials_key_missing', 'wrapping key not found in OS keyring');
+        fail('credentials_key_missing', `wrapping key not found in OS keyring "${backend}"`);
       }
       return parseKeyMaterial(Buffer.from(res.value, 'utf8'));
     }
@@ -697,7 +639,7 @@ export class FileCredentialStore implements CredentialStore {
   }
 
   private serializeWrite<T>(fn: () => T): Promise<T> {
-    return withFileLock(this.writeLockPath, async () => fn());
+    return serializeByKey(writeChains, this.credentialsPath, fn);
   }
 
   async get(key: string): Promise<CredentialRecord | null> {
@@ -716,6 +658,7 @@ export class FileCredentialStore implements CredentialStore {
   async set(key: string, secret: string, metadata?: CredentialMetadata): Promise<void> {
     if (!SAFE_KEY_RE.test(key)) fail('credentials_invalid_key', 'invalid credential key');
     if (!secret) fail('credentials_invalid_secret', 'credential secret must be non-empty');
+    holdDataFolder(this.dataDir);
     await this.serializeWrite(() => {
       const existing = this.readExisting();
       const records = existing
@@ -733,6 +676,7 @@ export class FileCredentialStore implements CredentialStore {
 
   async delete(key: string): Promise<boolean> {
     if (!SAFE_KEY_RE.test(key)) fail('credentials_invalid_key', 'invalid credential key');
+    holdDataFolder(this.dataDir);
     return this.serializeWrite(() => {
       const existing = this.readExisting();
       if (!existing || !Object.hasOwn(existing.payload.records, key)) return false;
@@ -752,7 +696,8 @@ export class FileCredentialStore implements CredentialStore {
 
   async withRefreshLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
     if (!accountId.trim()) fail('credentials_invalid_key', 'accountId must be non-empty');
-    return withFileLock(this.refreshLockPath(accountId), fn);
+    holdDataFolder(this.dataDir);
+    return serializeByKey(refreshChains, `${this.credentialsPath}\0${accountId}`, fn);
   }
 
   /** Exposed read-only view of the injected merged limits object. */
