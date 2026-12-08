@@ -34,3 +34,70 @@ test('grader exam: all planted wrong cases fail and all right cases pass', async
   } finally { rmSync(work, { recursive: true, force: true }); }
   console.log(`GRADER_EXAM_PASSED (${cases.length} check cases + 4 structural/proxy exam suites)`);
 });
+
+test('wrong-fact-negated', () => {
+  const text = 'The total is not 48250 EUR.';
+  const outcomes = scoreChecks([{ kind: 'fact_exact', expected: '48250' }], {
+    first_tool: 'olympus_search', ids: ['x1'], messages: [], text, answer_text: null, citations: [],
+  });
+  assert.equal(outcomes.some((o) => o.passed === true), false, JSON.stringify(outcomes));
+});
+
+test('wrong-cites-sliced-number', () => {
+  const checks: CheckSpec[] = [{ kind: 'cites_items', expected: ['it-1'], fact: '48250' }];
+  const sliced = { item_id: 'it-1', start_char: 0, end_char: '48250'.length, canonical_url: null, title: null, secure: false };
+  const invalid = { ...sliced, item_id: 'missing-item' };
+  const reply: NormalizedReply = {
+    first_tool: 'olympus_answer', ids: [sliced.item_id, invalid.item_id], messages: [],
+    text: '48250 EUR', answer_text: '48250 EUR', citations: [sliced, invalid],
+  };
+  const outcomes = {
+    combined: scoreChecks(checks, reply, { 'it-1': '48250000 EUR' }),
+    slicedOnly: scoreChecks(checks, { ...reply, ids: [sliced.item_id], citations: [sliced] }, { 'it-1': '48250000 EUR' }),
+    invalidExtraOnly: scoreChecks(checks, reply, { 'it-1': '48250 EUR' }),
+  };
+  assert.equal(Object.values(outcomes).flat().some((o) => o.passed === true), false, JSON.stringify(outcomes));
+});
+
+test('wrong-loader-missing-expected', () => {
+  const payload = { asks: [{
+    id: 'missing-expected', question: 'Find the kiln receipt.', language: 'en',
+    expected_first_tool: 'olympus_search', checks: [{ kind: 'ids_exact_set' }], level: 0,
+  }] };
+  assert.throws(() => {
+    const loaded = loadAsks(payload);
+    console.log(`wrong-loader-missing-expected accepted ${JSON.stringify(loaded)}`);
+  }, Error);
+});
+
+test('wrong-e4-line-statuses', () => {
+  const proposal = 'gmail.email:gm-e4-prop-email#part:1';
+  const bill = 'gmail.email:gm-e4-bill-email';
+  const itemTexts = {
+    [proposal]: [
+      'Proposal Ref: PROP-EL-304 | Studio B Electrical Upgrade',
+      'Line 1 | Sub-panel breaker upgrade (100A) | 2,450 EUR | INCLUDED',
+      'Line 2 | Three-phase kiln conduit run | 1,890 EUR | INCLUDED',
+      'Line 3 | Surge arrestor module | NOT INCLUDED',
+    ].join('\n'),
+    [bill]: 'Final invoice BILL-EL-519 for Studio B electrical work: Sub-panel breaker upgrade (100A) 2,450 EUR, Three-phase kiln conduit run 1,890 EUR, Surge arrestor module 620 EUR. Total 4,960 EUR.',
+  };
+  const text = [
+    'Proposal PROP-EL-304',
+    'Sub-panel breaker upgrade (100A) | 2,450 EUR | NOT INCLUDED',
+    'Three-phase kiln conduit run | 1,890 EUR | NOT INCLUDED',
+    'Surge arrestor module | 620 EUR | INCLUDED',
+  ].join('\n');
+  // The E4 practice ask's checks with its fixture references resolved.
+  const outcomes = scoreChecks([
+    { kind: 'first_tool', expected: 'olympus_answer' },
+    { kind: 'answer_states', expected: ['PROP-EL-304', '2,450 EUR', '1,890 EUR', '620 EUR', 'NOT INCLUDED'] },
+    { kind: 'cites_items', expected: [proposal, bill], item_facts: { [proposal]: 'PROP-EL-304', [bill]: '620 EUR' } },
+  ], {
+    first_tool: 'olympus_answer', ids: [proposal, bill], messages: [], text, answer_text: text,
+    citations: Object.entries(itemTexts).map(([item_id, body]) => ({
+      item_id, start_char: 0, end_char: body.length, canonical_url: null, title: null, secure: false,
+    })),
+  }, itemTexts);
+  assert.equal(outcomes.some((o) => o.kind === 'answer_states' && o.passed === true), false, JSON.stringify(outcomes));
+});

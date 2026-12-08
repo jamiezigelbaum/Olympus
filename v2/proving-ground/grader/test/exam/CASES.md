@@ -29,6 +29,10 @@ Every audit finding is first added here as a planted wrong case, seen failing (o
 | `wrong-record-empty-evidence` | record validator | `targets: [{}]`, `must_hold: [{}]`, and 1-sample zero RSS slope |
 | `wrong-record-heldout-leak` | record validator | Held-out row carrying copied filter string or extra non-structural key |
 | `wrong-proxy-cross-call-turn-cap` | proxy audit | 6,500-char private-model answer in a Secure-touched turn without repeating canary |
+| `wrong-fact-negated` | `fact_exact` | “The total is not 48250 EUR” earned `{"kind":"fact_exact","passed":true}`. Prose belongs in `not_graded`. |
+| `wrong-cites-sliced-number` | `cites_items` | A span covering only `48250` in stored `48250000` and an extra citation to a missing item earned `{"kind":"cites_items","passed":true}` together and separately. |
+| `wrong-loader-missing-expected` | loader | `loadAsks` returned an ask with `"checks":[{"kind":"ids_exact_set"}]`. A missing `expected` field must cause a load error. |
+| `wrong-e4-line-statuses` | `answer_states` | E4 reversed all three proposal inclusion statuses and still earned `[{"kind":"first_tool","passed":true},{"kind":"answer_states","passed":true},{"kind":"cites_items","passed":true}]`. Prose belongs in `not_graded`. |
 
 ## Planted Right Cases (Must Pass)
 
