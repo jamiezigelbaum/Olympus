@@ -35,17 +35,23 @@ import {
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
+  type AttachmentSummary,
   type CreateQueue,
   type CreateSortStage,
   type CreateVerbs,
   type FreshnessReport,
   type FreshnessRequestOptions,
+  type ItemAttachmentInfo,
+  type ItemCard,
+  type ItemFilter,
   type Queue,
   type QueueDeps,
   type QueueStageCounts,
   type QueueState,
   type QueueStatus,
+  type ReadItemPayload,
   type ReadScope,
+  type SearchHit,
   type SortStage,
   type SortStageDeps,
   type SortStageItem,
@@ -54,6 +60,7 @@ import {
   type SourceDescriptor,
   type SourceFreshnessEntry,
   type SourceFreshnessOutcome,
+  type Store,
   type VerbCallOptions,
   type Verbs,
   type VerbsDeps,
@@ -293,5 +300,50 @@ describe('L0 memory-core contracts, types, and limits', () => {
       sortStageVerdict?: SortStageVerdict;
     } = {};
     expect(Object.keys(typeChecks)).toHaveLength(0);
+  });
+
+  test('Amendment 4: exposes parent/attachment fields on cards, read, filter, and batched Store.getItemAttachments', () => {
+    const filter: ItemFilter = {
+      parent_item_id: 'email-1',
+      has_attachment: true,
+    };
+    const attachment: AttachmentSummary = {
+      item_id: 'att-1',
+      title: 'invoice.pdf',
+      media_kind: 'document',
+      extract_status: 'ready',
+      secure: true,
+    };
+    const info: ItemAttachmentInfo = {
+      item_id: 'email-1',
+      parent_item_id: null,
+      parent_title: null,
+      attachment_count: 1,
+      attachments: [attachment],
+    };
+    const cardShape: Pick<ItemCard, 'parent_item_id' | 'parent_title' | 'attachment_count'> = {
+      parent_item_id: null,
+      parent_title: null,
+      attachment_count: 1,
+    };
+    const hitShape: Pick<SearchHit, 'parent_item_id' | 'parent_title' | 'attachment_count'> = {
+      parent_item_id: 'email-1',
+      parent_title: 'Q4 Invoice',
+      attachment_count: 0,
+    };
+    const readShape: Pick<ReadItemPayload, 'parent_item_id' | 'parent_title' | 'attachments'> = {
+      parent_item_id: null,
+      parent_title: null,
+      attachments: [attachment],
+    };
+    const batchMethod: Store['getItemAttachments'] | undefined = undefined;
+
+    expect(filter.parent_item_id).toBe('email-1');
+    expect(filter.has_attachment).toBe(true);
+    expect(info.attachment_count).toBe(1);
+    expect(cardShape.attachment_count).toBe(1);
+    expect(hitShape.parent_title).toBe('Q4 Invoice');
+    expect(readShape.attachments).toHaveLength(1);
+    expect(batchMethod).toBeUndefined();
   });
 });
