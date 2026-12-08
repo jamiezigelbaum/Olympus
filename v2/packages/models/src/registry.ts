@@ -3,12 +3,12 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import yaml from 'js-yaml';
 import {
-  MODEL_JOBS, type ModelAvailability, type ModelCapabilities, type ModelJob,
+  DEFAULT_LIMITS, MODEL_JOBS, type Limits, type ModelAvailability, type ModelCapabilities, type ModelJob,
   type ModelJobAssignment, type ModelSpec, type ModelTrustKind,
 } from '@olympus/memory-core';
 import { KNOWN_PROVIDERS } from './providers/index.ts';
-import { parseYaml } from './yaml.ts';
 
 export const TRUST_LABELS: Readonly<Record<ModelTrustKind, string>> = Object.freeze({
   local: 'on this computer',
@@ -19,6 +19,26 @@ export const TRUST_LABELS: Readonly<Record<ModelTrustKind, string>> = Object.fre
 const VALID_JOBS: ReadonlySet<string> = new Set(MODEL_JOBS);
 const CAP_KEYS: ReadonlySet<string> = new Set(['vision', 'image_embed', 'structured_output']);
 const EMBED_THRESHOLDS = ['relevance_bar', 'photo_margin_high', 'photo_margin_low'] as const;
+export const MODEL_CAP_QUIRK_KEYS = [
+  'max_batch_items', 'max_audio_bytes', 'max_audio_seconds', 'max_image_bytes', 'max_input_chars',
+] as const;
+export type ModelCapQuirkKey = (typeof MODEL_CAP_QUIRK_KEYS)[number];
+
+export function readModelCapQuirk(spec: ModelSpec, key: ModelCapQuirkKey): number | undefined {
+  const val = spec.quirks?.[key];
+  return typeof val === 'number' && Number.isInteger(val) && val > 0 ? val : undefined;
+}
+
+export function getTranscribeChunkLimits(
+  spec: ModelSpec,
+  limits: Limits = DEFAULT_LIMITS,
+): { readonly maxSeconds: number; readonly maxBytes: number | null } {
+  const quirkSec = readModelCapQuirk(spec, 'max_audio_seconds');
+  return {
+    maxSeconds: quirkSec !== undefined ? Math.min(limits.AUDIO_CHUNK_MAX_SECONDS, quirkSec) : limits.AUDIO_CHUNK_MAX_SECONDS,
+    maxBytes: readModelCapQuirk(spec, 'max_audio_bytes') ?? null,
+  };
+}
 
 export interface JobCalibrationStatus { readonly status: 'calibrated' | 'uncalibrated' | 'not_applicable'; readonly calibration_set?: string; readonly note?: string; }
 export interface ModelsRegistry {
@@ -82,6 +102,12 @@ function validateModelEntry(shortName: string, raw: unknown, allowedProviders: R
   let quirks: Readonly<Record<string, unknown>> | undefined;
   if (raw.quirks !== undefined && raw.quirks !== null) {
     if (!isRecord(raw.quirks)) fail(`Model "${shortName}": quirks must be a mapping`);
+    for (const key of MODEL_CAP_QUIRK_KEYS) {
+      const val = raw.quirks[key];
+      if (val !== undefined && val !== null && (typeof val !== 'number' || !Number.isInteger(val) || val <= 0)) {
+        fail(`Model "${shortName}": quirk "${key}" must be a positive integer`);
+      }
+    }
     quirks = Object.freeze({ ...raw.quirks });
   }
   let thresholds: Readonly<Record<string, number>> | undefined;
@@ -219,12 +245,19 @@ export function buildModelsRegistry(
   });
 }
 
+function loadYamlDocument(text: string, label: string): unknown {
+  try { return yaml.load(text); }
+  catch (err) { fail(`Failed to parse ${label}: ${err instanceof Error ? err.message : String(err)}`); }
+}
+
 export function parseModelsYaml(
   defaultsYaml: string,
   overridesYaml?: string,
   options?: { readonly photoSearchEnabled?: boolean; readonly allowedProviders?: ReadonlySet<string> },
 ): ModelsRegistry {
-  return buildModelsRegistry(parseYaml(defaultsYaml), overridesYaml?.trim() ? parseYaml(overridesYaml) : undefined, options);
+  const defaultsRaw = loadYamlDocument(defaultsYaml, 'default models.yaml');
+  const overridesRaw = overridesYaml?.trim() ? loadYamlDocument(overridesYaml, 'owner models.yaml') : undefined;
+  return buildModelsRegistry(defaultsRaw, overridesRaw, options);
 }
 
 export async function loadModelsRegistry(options: LoadModelsOptions = {}): Promise<ModelsRegistry> {

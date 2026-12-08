@@ -2,11 +2,14 @@
 
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import {
+  getTranscribeChunkLimits,
   loadModelsRegistry,
   ModelsConfigError,
   parseModelsYaml,
+  readModelCapQuirk,
   TRUST_LABELS,
 } from '../src/index.ts';
 
@@ -53,6 +56,7 @@ describe('models.yaml loader and validation', () => {
     expect(reg.jobs.embed).toHaveLength(1);
     expect(reg.jobs.embed[0]?.trust_kind).toBe('local');
     expect(reg.jobs.embed[0]?.calibrated_thresholds?.relevance_bar).toBe(0.73);
+    expect(readModelCapQuirk(reg.jobs.embed[0]!, 'max_batch_items')).toBe(32);
     expect(reg.jobCalibration.sort.status).toBe('uncalibrated');
     expect(reg.jobCalibration.answer.status).toBe('uncalibrated');
     expect(reg.jobCalibration.embed.status).toBe('calibrated');
@@ -158,5 +162,30 @@ jobs:
     try { parseModelsYaml(bad); } catch (err) { caught = err; }
     expect(caught instanceof ModelsConfigError).toBe(true);
     expect(caught instanceof Error ? caught.message : '').toContain('trust_label');
+  });
+
+  test('validates provider cap quirks and computes transcribe chunk limits from AUDIO_CHUNK_MAX_SECONDS', () => {
+    const withCaps = MINIMAL_VALID_YAML.replace(
+      'structured_output: true',
+      'structured_output: true\n    quirks:\n      max_audio_bytes: 25000000\n      max_audio_seconds: 300\n      max_image_bytes: 10000000\n      max_batch_items: 16',
+    );
+    const reg = parseModelsYaml(withCaps);
+    const spec = reg.models['tinfoil-main']!;
+    expect(readModelCapQuirk(spec, 'max_audio_bytes')).toBe(25_000_000);
+    expect(readModelCapQuirk(spec, 'max_image_bytes')).toBe(10_000_000);
+    expect(readModelCapQuirk(spec, 'max_batch_items')).toBe(16);
+    expect(getTranscribeChunkLimits(spec, DEFAULT_LIMITS)).toEqual({ maxSeconds: 300, maxBytes: 25_000_000 });
+    expect(getTranscribeChunkLimits(reg.models['local-embed']!, DEFAULT_LIMITS)).toEqual({
+      maxSeconds: DEFAULT_LIMITS.AUDIO_CHUNK_MAX_SECONDS,
+      maxBytes: null,
+    });
+
+    const badCap = MINIMAL_VALID_YAML.replace(
+      'structured_output: true',
+      'structured_output: true\n    quirks:\n      max_audio_bytes: 0',
+    );
+    expect(() => parseModelsYaml(badCap)).toThrow(/max_audio_bytes.*positive integer/);
+
+    expect(() => parseModelsYaml('models: [unclosed')).toThrow(/Failed to parse default models\.yaml/);
   });
 });

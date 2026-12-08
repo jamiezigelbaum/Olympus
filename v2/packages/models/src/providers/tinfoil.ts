@@ -2,11 +2,11 @@
 
 import { AttestationError, SecureClient, TinfoilError } from 'tinfoil';
 import {
-  DEFAULT_LIMITS, LEVEL_PRIVATE, LEVEL_SECURE, type Limits, type ModelAvailability, type ModelCallOptions,
-  type ModelJob, type ModelJobInputMap, type ModelProvider, type ModelRunResult, type ModelSpec, type SortJobInput, type SortVerdict,
+  DEFAULT_LIMITS, LEVEL_PRIVATE, LEVEL_SECURE, isModelCallError,
+  type Limits, type ModelAvailability, type ModelCallOptions, type ModelJob, type ModelJobInputMap,
+  type ModelProvider, type ModelRunResult, type ModelSpec, type SortJobInput, type SortVerdict,
 } from '@olympus/memory-core';
-import { callError, cancelledError, isModelCallError } from '../errors.ts';
-import { classifyHttpError, computeTokenSpend, runOpenAICompatJob, wrapTransportError } from './shared.ts';
+import { assertMaxInputChars, cancelledError, classifyHttpError, computeTokenSpend, modelError, runOpenAICompatJob, wrapTransportError } from './shared.ts';
 
 export interface TinfoilAttestedClient { ready(): Promise<void>; readonly fetch: typeof fetch; }
 export interface TinfoilProviderOptions {
@@ -25,7 +25,7 @@ async function waitAttestedReady(client: TinfoilAttestedClient, timeoutMs: numbe
     await Promise.race([
       client.ready(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(callError('stalled', 'tinfoil', shortName, true, `Tinfoil enclave attestation timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer = setTimeout(() => reject(modelError('stalled', 'tinfoil', shortName, true, `Tinfoil enclave attestation timed out after ${timeoutMs}ms`)), timeoutMs);
         if (typeof timer === 'object' && 'unref' in timer) timer.unref();
         onAbort = () => reject(cancelledError('tinfoil', shortName, signal?.reason));
         signal?.addEventListener('abort', onAbort, { once: true });
@@ -35,7 +35,7 @@ async function waitAttestedReady(client: TinfoilAttestedClient, timeoutMs: numbe
     if (isModelCallError(err)) throw err;
     const msg = redactKey(err instanceof Error ? err.message : String(err), apiKey);
     if (err instanceof AttestationError || err instanceof TinfoilError || /attest|enclave|verif|signature|measurement/i.test(msg)) {
-      throw callError('provider_error', 'tinfoil', shortName, false, `Tinfoil sealed-hardware attestation check failed; refusing to send: ${msg}`, err);
+      throw modelError('provider_error', 'tinfoil', shortName, false, `Tinfoil sealed-hardware attestation check failed; refusing to send: ${msg}`, err);
     }
     throw wrapTransportError(err, 'tinfoil', shortName, signal);
   } finally { if (timer !== undefined) clearTimeout(timer); if (onAbort) signal?.removeEventListener('abort', onAbort); }
@@ -45,12 +45,14 @@ async function runDecisionSort(client: TinfoilAttestedClient, apiKey: string, sp
   const started = Date.now(), verdicts: SortVerdict[] = [];
   for (const item of input.items) {
     if (options?.signal?.aborted) throw cancelledError('tinfoil', spec.short_name, options.signal.reason);
+    const bodyText = [item.title, item.metadata_summary, item.text].filter(Boolean).join('\n');
+    assertMaxInputChars([bodyText], spec, 'tinfoil');
     let res: Response;
     try {
       res = await client.fetch('/v1/decisions', {
         method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, signal: options?.signal, redirect: 'error',
         body: JSON.stringify({
-          model: spec.provider_model_id, input: [item.title, item.metadata_summary, item.text].filter(Boolean).join('\n'),
+          model: spec.provider_model_id, input: bodyText,
           questions: [{ type: 'choice', name: 'level', instructions: input.policy_prompt, choices: [{ value: 'Private' }, { value: 'Secure' }] }],
         }),
       });
@@ -77,7 +79,7 @@ export function createTinfoilProvider(options: TinfoilProviderOptions = {}): Mod
     async isAvailable(): Promise<ModelAvailability> { return apiKey ? { available: true } : { available: false, reason: 'No Tinfoil API key configured' }; },
     async run<J extends ModelJob>(job: J, spec: ModelSpec, input: ModelJobInputMap[J], callOptions?: ModelCallOptions): Promise<ModelRunResult<J>> {
       if (callOptions?.signal?.aborted) throw cancelledError('tinfoil', spec.short_name, callOptions.signal.reason);
-      if (!apiKey) throw callError('unavailable', 'tinfoil', spec.short_name, false, 'No Tinfoil API key configured');
+      if (!apiKey) throw modelError('unavailable', 'tinfoil', spec.short_name, false, 'No Tinfoil API key configured');
       const attested = getClient();
       await waitAttestedReady(attested, limits.MODEL_CONNECT_TIMEOUT_MS, spec.short_name, apiKey, callOptions?.signal);
       if (job === 'sort' && spec.quirks?.tinfoil_endpoint === 'decisions') {
@@ -87,12 +89,12 @@ export function createTinfoilProvider(options: TinfoilProviderOptions = {}): Mod
         try { return await attested.fetch(new URL(String(url), TINFOIL_ORIGIN).pathname, { ...init, redirect: 'error' }); }
         catch (err) {
           if (err instanceof AttestationError || err instanceof TinfoilError) {
-            throw callError('provider_error', 'tinfoil', spec.short_name, false, `Tinfoil attested request refused: ${redactKey(err.message, apiKey)}`, err);
+            throw modelError('provider_error', 'tinfoil', spec.short_name, false, `Tinfoil attested request refused: ${redactKey(err.message, apiKey)}`, err);
           }
           throw err;
         }
       };
-      return runOpenAICompatJob(job, spec, input, { providerId: 'tinfoil', baseUrl: `${TINFOIL_ORIGIN}/v1`, apiKey, fetchImpl: attestedFetch, spendBucket: 'providers' }, callOptions);
+      return runOpenAICompatJob(job, spec, input, { providerId: 'tinfoil', baseUrl: `${TINFOIL_ORIGIN}/v1`, apiKey, fetchImpl: attestedFetch, spendBucket: 'providers', limits }, callOptions);
     },
   };
 }

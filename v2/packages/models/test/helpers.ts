@@ -96,8 +96,15 @@ export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse):
     return;
   }
   if (req.url === '/v1/rerank' && req.method === 'POST') {
+    const body = JSON.parse(req.body) as { documents?: string[] };
+    const docs = body.documents ?? [];
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ results: [{ index: 0, relevance_score: 0.92 }, { index: 1, relevance_score: 0.12 }] }));
+    res.end(JSON.stringify({
+      results: docs.map((doc, index) => ({
+        index,
+        relevance_score: /invoice|target/i.test(doc) ? 0.95 : Math.max(0.05, 0.5 - index * 0.1),
+      })),
+    }));
     return;
   }
   if (req.url === '/v1/audio/transcriptions' && req.method === 'POST') {
@@ -115,14 +122,18 @@ export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse):
   res.end('not found');
 }
 
-export async function writeFakeEmbedHelperScript(dir: string): Promise<string> {
-  const scriptPath = join(dir, 'fake-embed-helper.mjs');
+export async function writeFakeEmbedHelperScript(dir: string, options: { readonly emitProgress?: boolean } = {}): Promise<string> {
+  const scriptPath = join(dir, options.emitProgress ? 'fake-embed-progress.mjs' : 'fake-embed-helper.mjs');
+  const progressLine = options.emitProgress
+    ? `process.stdout.write(JSON.stringify({ id: req.id, progress: true }) + '\\n');`
+    : '';
   const script = `
 import { createInterface } from 'node:readline';
 process.stdout.write(JSON.stringify({ ready: true, device: 'cpu', vision: true }) + '\\n');
 const rl = createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   const req = JSON.parse(line);
+  ${progressLine}
   const dim = 4;
   const arr = new Float32Array(req.items.length * dim);
   for (let i = 0; i < req.items.length; i += 1) {

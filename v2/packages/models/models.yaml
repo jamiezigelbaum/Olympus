@@ -1,6 +1,7 @@
 # Shipped default secure model catalog and six-job routing chains (Plan 7, R46).
 # Owner overrides live in <data_dir>/models.yaml and merge over this file at start.
 # Every provider_model_id below is confirmed from provider docs or v1-archive tested choices.
+# Provider byte/length/batch caps live under each model's quirks (never in limits.ts).
 
 models:
   tinfoil-kimi-k3-1-pro:
@@ -163,6 +164,7 @@ models:
       runner: embed-stdio
       dimension: 768
       vision_tokens_per_image: 140
+      max_batch_items: 32
       download:
         name: embeddinggemma-2-740m.litertlm
         url: "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/24d962e906c7d332c6428e71c9676855024569e2/embeddinggemma-2-740m.litertlm"

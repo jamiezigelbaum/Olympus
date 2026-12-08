@@ -1,15 +1,17 @@
 // Provider conformance suite (L0) + adapter-specific security/behaviour checks for all 4 providers.
 
+import { existsSync } from 'node:fs';
+import { unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { AttestationError } from 'tinfoil';
 import { runModelProviderConformance } from '@olympus/memory-core/conformance/model-provider';
-import { LEVEL_PRIVATE, type ModelJob, type ModelSpec } from '@olympus/memory-core';
+import { isModelCallError, LEVEL_PRIVATE, type ModelJob, type ModelSpec } from '@olympus/memory-core';
 import { afterAll, beforeAll, describe, expect, makeTempDir, test, type TempDirHandle } from '../../../testkit.ts';
 import {
   createLocalProvider,
   createServerProvider,
   createTinfoilProvider,
   createVeniceProvider,
-  isModelCallError,
   LocalRunnerSupervisor,
   TRUST_LABELS,
 } from '../src/index.ts';
@@ -19,6 +21,7 @@ let fakeServer: FakeModelServer;
 let tempDir: TempDirHandle;
 let embedHelperScript: string;
 let supervisor: LocalRunnerSupervisor;
+const createdConformanceFixtures: string[] = [];
 
 function specFor(provider: string, job: ModelJob): ModelSpec {
   if (provider === 'local' && job === 'embed') {
@@ -49,6 +52,16 @@ function specFor(provider: string, job: ModelJob): ModelSpec {
 }
 
 beforeAll(async () => {
+  // L0's conformance suite passes /tmp/synthetic.wav and /tmp/synthetic.jpg to transcribe/see.
+  for (const [p, bytes] of [
+    ['/tmp/synthetic.wav', Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'binary')],
+    ['/tmp/synthetic.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xd9])],
+  ] as const) {
+    if (!existsSync(p)) {
+      await writeFile(p, bytes);
+      createdConformanceFixtures.push(p);
+    }
+  }
   fakeServer = await startFakeModelServer();
   tempDir = await makeTempDir('olympus-models-providers-');
   embedHelperScript = await writeFakeEmbedHelperScript(tempDir.dir);
@@ -60,6 +73,7 @@ beforeAll(async () => {
         kind: 'llama-server',
         baseUrl: fakeServer.baseUrl,
         apiKey: 'local-test-key',
+        isAlive: () => true,
         stop: async () => undefined,
       }),
     },
@@ -70,6 +84,9 @@ afterAll(async () => {
   await supervisor.stopAll();
   await fakeServer.close();
   await tempDir.cleanup();
+  for (const p of createdConformanceFixtures) {
+    await unlink(p).catch(() => undefined);
+  }
 });
 
 // --- L0 ModelProvider conformance suite against all 4 adapters ---
@@ -220,6 +237,136 @@ describe('Provider-specific guarantees', () => {
         expect(caught.provider).toBe(p.providerId);
         expect(caught.retryable).toBe(false);
       }
+    }
+  });
+
+  test('enforces provider byte/length cap quirks before sending (max_audio_bytes, max_image_bytes, max_input_chars)', async () => {
+    const serverProvider = createServerProvider({ baseUrl: fakeServer.baseUrl, apiKey: 'srv-key' });
+    const audioPath = join(tempDir.dir, 'oversized.wav');
+    await writeFile(audioPath, Buffer.alloc(64, 1));
+    const reqCountBefore = fakeServer.requests.length;
+
+    let audioErr: unknown;
+    try {
+      await serverProvider.run(
+        'transcribe',
+        { ...specFor('server', 'transcribe'), quirks: { max_audio_bytes: 32 } },
+        { audio_path: audioPath },
+      );
+    } catch (err) {
+      audioErr = err;
+    }
+    expect(isModelCallError(audioErr)).toBe(true);
+    if (isModelCallError(audioErr)) {
+      expect(audioErr.kind).toBe('provider_error');
+      expect(audioErr.message).toContain('max_audio_bytes');
+    }
+
+    let imgErr: unknown;
+    try {
+      await serverProvider.run(
+        'see',
+        { ...specFor('server', 'see'), quirks: { max_image_bytes: 4 } },
+        { image_bytes: new Uint8Array(16), mime_type: 'image/jpeg', prompt: 'read' },
+      );
+    } catch (err) {
+      imgErr = err;
+    }
+    expect(isModelCallError(imgErr)).toBe(true);
+    if (isModelCallError(imgErr)) {
+      expect(imgErr.kind).toBe('provider_error');
+      expect(imgErr.message).toContain('max_image_bytes');
+    }
+
+    let charErr: unknown;
+    try {
+      await serverProvider.run(
+        'rerank',
+        { ...specFor('server', 'rerank'), quirks: { max_input_chars: 5 } },
+        { query: 'q', documents: [{ id: 'd1', text: 'too long text' }] },
+      );
+    } catch (err) {
+      charErr = err;
+    }
+    expect(isModelCallError(charErr)).toBe(true);
+    if (isModelCallError(charErr)) expect(charErr.message).toContain('max_input_chars');
+    // None of the refused calls reached the HTTP server.
+    expect(fakeServer.requests.length).toBe(reqCountBefore);
+  });
+
+  test('splits embed and rerank into bounded batches from quirks.max_batch_items and fires onProgress after each batch', async () => {
+    // 1. Local embed-stdio splits 5 items into 3 batches (2 + 2 + 1).
+    const localProvider = createLocalProvider({ supervisor });
+    let embedTicks = 0;
+    const embedRes = await localProvider.run(
+      'embed',
+      { ...specFor('local', 'embed'), quirks: { runner: 'embed-stdio', max_batch_items: 2 } },
+      {
+        items: [
+          { id: 'e1', text: 'a' }, { id: 'e2', text: 'b' },
+          { id: 'e3', text: 'c' }, { id: 'e4', text: 'd' },
+          { id: 'e5', text: 'e' },
+        ],
+      },
+      { onProgress: () => { embedTicks += 1; } },
+    );
+    expect(embedRes.output.vectors.map((v) => v.id)).toEqual(['e1', 'e2', 'e3', 'e4', 'e5']);
+    expect(embedTicks).toBe(3);
+
+    // 2. Rerank splits 5 documents into 3 batches (2 + 2 + 1), merges scores descending, and respects top_n.
+    const serverProvider = createServerProvider({ baseUrl: fakeServer.baseUrl, apiKey: 'srv-key' });
+    const reqsBefore = fakeServer.requests.length;
+    let rerankTicks = 0;
+    const rerankRes = await serverProvider.run(
+      'rerank',
+      { ...specFor('server', 'rerank'), quirks: { max_batch_items: 2 } },
+      {
+        query: 'invoice',
+        top_n: 2,
+        documents: [
+          { id: 'd1', text: 'pasta recipe' },
+          { id: 'd2', text: 'garden notes' },
+          { id: 'd3', text: 'meeting agenda' },
+          { id: 'd4', text: 'Invoice #999 target' },
+          { id: 'd5', text: 'weather report' },
+        ],
+      },
+      { onProgress: () => { rerankTicks += 1; } },
+    );
+    expect(fakeServer.requests.length - reqsBefore).toBe(3);
+    expect(rerankTicks).toBe(3);
+    expect(rerankRes.output.results).toHaveLength(2);
+    expect(rerankRes.output.results[0]?.id).toBe('d4');
+  });
+
+  test('transcribe consumes SSE streaming progress when provider streams', async () => {
+    const sseServer = await startFakeModelServer((req, res) => {
+      if (req.url === '/v1/audio/transcriptions') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ delta: 'Hello ' })}\n\n`);
+        res.write(`data: ${JSON.stringify({ delta: 'world.' })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    try {
+      const serverProvider = createServerProvider({ baseUrl: sseServer.baseUrl, apiKey: 'k' });
+      const wavPath = join(tempDir.dir, 'stream.wav');
+      await writeFile(wavPath, Buffer.from('RIFF', 'utf8'));
+      let ticks = 0;
+      const out = await serverProvider.run(
+        'transcribe',
+        specFor('server', 'transcribe'),
+        { audio_path: wavPath },
+        { onProgress: () => { ticks += 1; } },
+      );
+      expect(out.output.text).toBe('Hello world.');
+      expect(ticks).toBeGreaterThanOrEqual(1);
+    } finally {
+      await sseServer.close();
     }
   });
 });

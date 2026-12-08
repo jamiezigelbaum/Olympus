@@ -4,11 +4,10 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DEFAULT_LIMITS, type ModelSpec } from '@olympus/memory-core';
+import { DEFAULT_LIMITS, isModelCallError, type ModelSpec } from '@olympus/memory-core';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import {
   downloadPinnedArtifact,
-  isModelCallError,
   LocalRunnerSupervisor,
   TRUST_LABELS,
   type DownloadProgressEvent,
@@ -143,6 +142,22 @@ describe('LocalRunnerSupervisor', () => {
       sup.registerRunner('whisper', async () => ({ kind: 'whisper', stop: async () => undefined }));
       const whisperSpec: ModelSpec = { ...spec, short_name: 'local-whisper', quirks: { runner: 'whisper' } };
       expect(sup.checkAvailability(whisperSpec).available).toBe(true);
+
+      // Liveness progress: child stdout progress lines report via onProgress, and dead runners restart on next use.
+      const progressHelper = await writeFakeEmbedHelperScript(dir, { emitProgress: true });
+      const liveSup = new LocalRunnerSupervisor({
+        embedHelperCommand: [process.execPath, progressHelper],
+        getFreeRamBytes: () => 16 * 1024 * 1024 * 1024,
+      });
+      let progressEvents = 0;
+      await liveSup.withRunner(spec, undefined, async (handle) => {
+        if (handle.kind !== 'embed-stdio' || !('embed' in handle)) throw new Error('expected embed-stdio');
+        expect(handle.isAlive()).toBe(true);
+        await handle.embed({ items: [{ id: 'p1', text: 'hello' }] }, undefined, () => { progressEvents += 1; });
+      });
+      // One child liveness progress line + one vector completion progress tick.
+      expect(progressEvents).toBeGreaterThanOrEqual(2);
+      await liveSup.stopAll();
       await sup.stopAll();
     });
   });
