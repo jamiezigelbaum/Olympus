@@ -12,8 +12,11 @@ import {
   type ModelRouter,
   type ModelRunResult,
 } from '../src/contracts/model-provider.ts';
-import type { CreateQueue, QueueDeps } from '../src/contracts/queue.ts';
-import type { SecretScreen } from '../src/contracts/secret-screen.ts';
+import type {
+  CreateQueue,
+  QueueDeps,
+  SourceFreshnessErrorCode,
+} from '../src/contracts/queue.ts';
 import type { SortStage } from '../src/contracts/sort-stage.ts';
 import type { RecordJudgeVerdictInput, RecordWorkFailureInput, Store } from '../src/contracts/store.ts';
 import type { VectorIndex } from '../src/contracts/vector-index.ts';
@@ -24,14 +27,13 @@ import {
   createElevatedReadScope,
   type ReadScope,
 } from '../src/types.ts';
-import { createScriptedSecretScreen } from './store.ts';
+import { registerQueueStageConformance } from './queue-stages.ts';
 
 export interface QueueConformanceHarness {
   readonly store: Store;
   readonly createQueue: CreateQueue;
   readonly vectorIndex: VectorIndex;
   readonly credentialStore: CredentialStore;
-  readonly secretScreen?: SecretScreen;
   readonly cleanup?: () => void | Promise<void>;
 }
 
@@ -136,7 +138,6 @@ function buildDeps(
     vectorIndex: overrides.vectorIndex ?? harness.vectorIndex,
     extractors: overrides.extractors ?? [],
     sortStage: overrides.sortStage,
-    secretScreen: overrides.secretScreen ?? harness.secretScreen ?? createScriptedSecretScreen(),
     connectorRegistry:
       overrides.connectorRegistry ??
       createConnectorRegistry(connectors.map((c) => c.descriptor)),
@@ -193,7 +194,7 @@ export function runQueueConformance(
 
           const noopSort: SortStage = {
             async sort() {
-              return [];
+              return { verdicts: [], undecided: [] };
             },
           };
 
@@ -263,14 +264,17 @@ export function runQueueConformance(
                   retryable: true,
                 });
               }
-              return items.map((item) => ({
-                item_id: item.item_id,
-                judged_hash: item.body_hash,
-                level: LEVEL_PRIVATE,
-                judge_version: 'conformance-v1',
-                model: 'synthetic-sort',
-                reason: 'benign after re-queue',
-              }));
+              return {
+                verdicts: items.map((item) => ({
+                  item_id: item.item_id,
+                  judged_hash: item.body_hash,
+                  level: LEVEL_PRIVATE,
+                  judge_version: 'conformance-v1',
+                  model: 'synthetic-sort',
+                  reason: 'benign after re-queue',
+                })),
+                undecided: [],
+              };
             },
           };
 
@@ -371,7 +375,7 @@ export function runQueueConformance(
                   });
                 }
               }
-              return out;
+              return { verdicts: out, undecided: [] };
             },
           };
 
@@ -530,14 +534,17 @@ export function runQueueConformance(
 
           const sortStage: SortStage = {
             async sort(items) {
-              return items.map((item) => ({
-                item_id: item.item_id,
-                judged_hash: item.body_hash,
-                level: LEVEL_PRIVATE,
-                judge_version: 'conformance-v1',
-                model: 'synthetic-sort',
-                reason: 'benign',
-              }));
+              return {
+                verdicts: items.map((item) => ({
+                  item_id: item.item_id,
+                  judged_hash: item.body_hash,
+                  level: LEVEL_PRIVATE,
+                  judge_version: 'conformance-v1',
+                  model: 'synthetic-sort',
+                  reason: 'benign',
+                })),
+                undecided: [],
+              };
             },
           };
 
@@ -584,12 +591,23 @@ export function runQueueConformance(
       });
     });
 
-    test('P14/A2: requestFreshness reports per source and never throws for one source failure', async () => {
+    test('P14/A2-fix: requestFreshness reports closed error codes, never leaks provider text, and never throws for one source failure', async () => {
       await withTempDir('olympus-queue-fresh-', async (dir) => {
         const harness = await makeQueue(dir);
         try {
           const okSourceId = 'synthetic-fresh-ok';
           const failSourceId = 'synthetic-fresh-fail';
+          const authSourceId = 'synthetic-fresh-auth';
+          const noConnSourceId = 'synthetic-fresh-missing';
+          const rawErrCanary = 'PROVIDER_RAW_ERROR_CANARY_NEVER_LEAK';
+          const rawAuthCanary = 'PROVIDER_AUTH_DETAIL_CANARY_NEVER_LEAK';
+          const validErrorCodes: readonly SourceFreshnessErrorCode[] = [
+            'auth_expired',
+            'rate_limited',
+            'transient',
+            'item_bad',
+            'no_connector',
+          ];
 
           const okConnector: Connector = {
             descriptor: makeOnAskDescriptor(okSourceId),
@@ -615,7 +633,18 @@ export function runQueueConformance(
           const failConnector: Connector = {
             descriptor: makeOnAskDescriptor(failSourceId),
             async sync() {
-              throw new Error('simulated upstream failure');
+              throw new Error(`${rawErrCanary} simulated upstream failure`);
+            },
+          };
+
+          const authConnector: Connector = {
+            descriptor: makeOnAskDescriptor(authSourceId),
+            async sync() {
+              return {
+                outcome: 'auth_expired',
+                items_emitted: 0,
+                message: `${rawAuthCanary} oauth token revoked`,
+              };
             },
           };
 
@@ -631,10 +660,22 @@ export function runQueueConformance(
             external_account_id: 'acct-fail',
             display_name: 'Failing Source',
           });
+          await harness.store.upsertAccount({
+            source: authSourceId,
+            part: 'default',
+            external_account_id: 'acct-auth',
+            display_name: 'Expired Auth Source',
+          });
+          await harness.store.upsertAccount({
+            source: noConnSourceId,
+            part: 'default',
+            external_account_id: 'acct-missing',
+            display_name: 'Unwired Source',
+          });
 
           const noopSort: SortStage = {
             async sort() {
-              return [];
+              return { verdicts: [], undecided: [] };
             },
           };
 
@@ -642,15 +683,20 @@ export function runQueueConformance(
             buildDeps(harness, {
               sortStage: noopSort,
               elevatedScope: makeElevatedScope('conformance-queue-fresh'),
-              connectors: [okConnector, failConnector],
+              connectors: [okConnector, failConnector, authConnector],
               connectorRegistry: createConnectorRegistry([
                 okConnector.descriptor,
                 failConnector.descriptor,
+                authConnector.descriptor,
+                makeOnAskDescriptor(noConnSourceId),
               ]),
             }),
           );
 
           const report = await queue.requestFreshness(undefined, { force: true });
+          const serialized = JSON.stringify(report);
+          expect(serialized).not.toContain(rawErrCanary);
+          expect(serialized).not.toContain(rawAuthCanary);
           expect(report.all_fresh).toBe(false);
 
           const okEntry = report.sources.find((s) => s.source === okSourceId);
@@ -661,11 +707,31 @@ export function runQueueConformance(
           const failEntry = report.sources.find((s) => s.source === failSourceId);
           expect(failEntry).toBeDefined();
           expect(failEntry?.outcome).toBe('failed');
-          expect((failEntry?.error ?? '').length).toBeGreaterThan(0);
+          expect(failEntry?.error).toBeDefined();
+          expect(validErrorCodes).toContain(failEntry!.error!);
+
+          const authEntry = report.sources.find((s) => s.source === authSourceId);
+          expect(authEntry).toBeDefined();
+          expect(authEntry?.outcome).toBe('failed');
+          expect(authEntry?.error).toBe('auth_expired');
+
+          const noConnEntry = report.sources.find((s) => s.source === noConnSourceId);
+          expect(noConnEntry).toBeDefined();
+          expect(noConnEntry?.outcome).toBe('failed');
+          expect(noConnEntry?.error).toBe('no_connector');
         } finally {
           await harness.cleanup?.();
         }
       });
+    });
+
+    registerQueueStageConformance({
+      makeQueue,
+      buildDeps,
+      makeElevatedScope,
+      seedPendingItem,
+      waitUntil,
+      sleepMs,
     });
   });
 }

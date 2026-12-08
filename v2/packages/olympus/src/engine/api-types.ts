@@ -7,6 +7,7 @@ import type {
   AnswerResult,
   ApprovalDecisionChannel,
   ApprovalPromptRef,
+  AttachmentSummary,
   DirectSendHandoff,
   ItemFilter,
   Level,
@@ -30,7 +31,7 @@ import type {
   VerbOutcome,
 } from '@olympus/memory-core';
 
-export type { ApprovalDecisionChannel, ItemFilter, ReadOrder };
+export type { ApprovalDecisionChannel, AttachmentSummary, ItemFilter, ReadOrder };
 
 // --- Canonical /v1 route paths ---
 
