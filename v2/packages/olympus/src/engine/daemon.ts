@@ -1,7 +1,13 @@
-// Single engine daemon lifecycle: opens store, serves reads before background work, handles SIGTERM (Plan 11.8, P16, P21, R27, freeze review D/F).
+// Single engine daemon lifecycle: opens store, composes Verbs/Queue factories, serves reads before background work, handles SIGTERM (Plan 11.8, P16, P21, R27, freeze review D/F, Amendment 2).
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { loadLimitsFromDataDir, type ResolvedLimits, type Store } from '@olympus/memory-core';
+import {
+  loadLimitsFromDataDir,
+  type Queue,
+  type ResolvedLimits,
+  type Store,
+  type Verbs,
+} from '@olympus/memory-core';
 import type { HealthResponse } from './api-types.ts';
 import type { EngineDependencies } from './deps.ts';
 import { startLoopbackHttpServer, type LoopbackHttpServer } from './http-server.ts';
@@ -21,6 +27,7 @@ export interface EngineDaemonConfig {
 export interface EngineDaemon {
   readonly dataDir: string; readonly port: number; readonly url: string;
   readonly policy: PolicyStore; readonly tokens: TokenManager; readonly unlock: UnlockManager;
+  readonly verbs: Verbs; readonly queue: Queue | null;
   getLimits(): ResolvedLimits; reloadLimits(): Promise<ResolvedLimits>;
   getHealth(): HealthResponse; stop(): Promise<void>;
 }
@@ -52,6 +59,36 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   let readyForReads = false;
   let server: LoopbackHttpServer | null = null;
 
+  // Gate mints the single elevated read scope at start (freeze review D, Amendment 2).
+  // Queue receives it via QueueDeps.elevatedScope; Verbs stays scope-per-call per L0's VerbsDeps.
+  const elevatedScope = config.deps.gate.mintEngineBackgroundReadScope();
+  config.deps.onBackgroundScope?.(elevatedScope);
+
+  const queue: Queue | null = config.deps.queue
+    ? config.deps.queue.createQueue({
+        ...config.deps.queue.deps,
+        store,
+        models: config.deps.models,
+        vectorIndex: config.deps.vectorIndex,
+        connectorRegistry: config.deps.connectorRegistry,
+        credentialStore: config.deps.credentials,
+        limits: resolvedLimits.values,
+        elevatedScope,
+        nowMs,
+      })
+    : null;
+
+  const verbs: Verbs = config.deps.createVerbs({
+    ...config.deps.verbsOptions,
+    store,
+    vectorIndex: config.deps.vectorIndex,
+    models: config.deps.models,
+    limits: resolvedLimits.values,
+    connectorRegistry: config.deps.connectorRegistry,
+    ...(queue ? { freshness: queue } : {}),
+    nowMs,
+  });
+
   const tokens = createTokenManager(config.deps.credentials, nowMs);
   const allowedOrigins = [...(config.allowedOrigins ?? [])];
   const unlock = await createUnlockManager({ dataDir, getLimits: () => resolvedLimits.values, allowedOrigins, verifier: config.passkeyVerifier, nowMs });
@@ -64,7 +101,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   });
 
   const router = createEngineRouter({
-    dataDir, engineVersion, deps: config.deps, policy, tokens, unlock, waiter,
+    dataDir, engineVersion, deps: config.deps, verbs, queue, policy, tokens, unlock, waiter,
     getLimits: () => resolvedLimits, reloadLimits, getHealth,
     getPort: () => server?.port ?? requestedPort, isStoreOpen: () => store !== null, nowMs,
   });
@@ -74,13 +111,11 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   if (!allowedOrigins.includes(localOrigin)) allowedOrigins.push(localOrigin);
   readyForReads = true;
 
-  // Background work starts ONLY after reads are live (P16). Gate mints the single elevated read scope (freeze review D).
+  // Background queue work starts ONLY after HTTP reads are live (P16).
   let stopped = false;
   const bgStarted = Promise.resolve().then(async () => {
-    if (stopped || (!config.deps.queue && !config.deps.onBackgroundScope)) return;
-    const backgroundScope = config.deps.gate.mintEngineBackgroundReadScope();
-    config.deps.onBackgroundScope?.(backgroundScope);
-    await config.deps.queue?.start(backgroundScope);
+    if (stopped || !queue) return;
+    await queue.start();
   });
 
   let stopPromise: Promise<void> | null = null;
@@ -92,7 +127,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     stopPromise = (async () => {
       if (onSignal) { process.off('SIGTERM', onSignal); process.off('SIGINT', onSignal); }
       await bgStarted.catch(() => {});
-      await config.deps.queue?.stop();
+      await queue?.stop();
       waiter.clear();
       if (server) await server.close();
       if (store) { const s = store; store = null; await s.close(); }
@@ -105,5 +140,5 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     process.on('SIGINT', onSignal);
   }
 
-  return { dataDir, port: server.port, url: server.url, policy, tokens, unlock, getLimits: () => resolvedLimits, reloadLimits, getHealth, stop };
+  return { dataDir, port: server.port, url: server.url, policy, tokens, unlock, verbs, queue, getLimits: () => resolvedLimits, reloadLimits, getHealth, stop };
 }

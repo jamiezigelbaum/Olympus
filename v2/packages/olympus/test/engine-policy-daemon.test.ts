@@ -102,6 +102,31 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         });
         expect(listRes.status).toBe(200);
 
+        // Verify factory composition (Amendment 2): QueueDeps received the single gate-minted elevatedScope,
+        // VerbsDeps received store/models/vectorIndex/limits/connectorRegistry and freshness wired to queue.
+        expect(harness.capturedQueueDeps).not.toBeNull();
+        expect(harness.capturedQueueDeps?.elevatedScope).toBe(harness.backgroundScopes[0]);
+        expect(harness.capturedQueueDeps?.credentialStore).toBe(harness.deps.credentials);
+        expect(harness.capturedQueueDeps?.models).toBe(harness.deps.models);
+        expect(harness.capturedQueueDeps?.vectorIndex).toBe(harness.deps.vectorIndex);
+        expect(harness.capturedVerbsDeps).not.toBeNull();
+        expect(harness.capturedVerbsDeps?.store).toBe(harness.capturedQueueDeps?.store);
+        expect(daemon.queue).not.toBeNull();
+        expect(harness.capturedVerbsDeps?.freshness).toBe(daemon.queue ?? undefined);
+
+        // /v1/status reads content-free stage counts directly from Queue.status().
+        harness.queueStages.extract = { pending: 2, in_flight: 1, retrying: 0, parked: 0 };
+        harness.queueStages.judge = { pending: 4, in_flight: 1, retrying: 1, parked: 0 };
+        harness.queueStages.embed = { pending: 3, in_flight: 0, retrying: 0, parked: 0 };
+        const stRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.status}`, {
+          headers: { Authorization: `Bearer ${tok}` },
+        });
+        expect(stRes.status).toBe(200);
+        const stJson = (await stRes.json()) as { in_progress: { extracting: number; judging: number; embedding: number } };
+        expect(stJson.in_progress.extracting).toBe(3);
+        expect(stJson.in_progress.judging).toBe(6);
+        expect(stJson.in_progress.embedding).toBe(3);
+
         // Wait for background startup to complete and verify the ONE gate-minted scope was passed to queue & judge hook.
         await new Promise((r) => setTimeout(r, 160));
         expect(harness.queueEvents).toContain('start:begin:10');
@@ -115,6 +140,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         await daemon.stop();
       }
       expect(harness.queueEvents).toContain('stop');
+      expect(harness.lifecycleEvents).toEqual(['queue:stop', 'store:close']);
     });
   });
 

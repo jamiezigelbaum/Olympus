@@ -3,8 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
   DEFAULT_LIMITS, requiresOwnerTapToRaise,
-  type ApprovalChannel, type ApprovalDecisionChannel, type LimitName,
-  type ResolvedLimits, type SessionKind, type TurnFacts, type VerbOutcome,
+  type ApprovalChannel, type ApprovalDecisionChannel, type LimitName, type Queue,
+  type QueueStageCounts, type ResolvedLimits, type SessionKind, type TurnFacts,
+  type VerbOutcome, type Verbs,
 } from '@olympus/memory-core';
 import {
   ENGINE_V1_ROUTES, type ApiErrorCode, type ApiErrorResponse, type DecideApprovalRequest,
@@ -26,7 +27,7 @@ const FORBIDDEN_TURN = ['surface', 'surface_token_id', 'is_secure_model_agent', 
 
 interface TrackedCall {
   readonly ownerTokenId: string; readonly promise: Promise<VerbOutcome<unknown>>;
-  done: boolean; outcome?: VerbOutcome<unknown>; error?: unknown; finishedAt?: number;
+  done: boolean; timedOut: boolean; outcome?: VerbOutcome<unknown>; error?: unknown; finishedAt?: number;
 }
 export interface CallWaitRegistry {
   runOrPoll<T>(callId: string | undefined, ownerTokenId: string, fn: () => Promise<VerbOutcome<T>>): Promise<VerbOutcome<T>>;
@@ -43,11 +44,11 @@ export function createCallWaitRegistry(getBudgetMs: () => number, getTtlMs: () =
       if (tracked && tracked.ownerTokenId !== ownerTokenId) throw new UnlockError('forbidden', 'call_id belongs to another surface token');
       if (!tracked) {
         const promise = Promise.resolve().then(fn);
-        tracked = { ownerTokenId, promise, done: false };
+        tracked = { ownerTokenId, promise, done: false, timedOut: false };
         calls.set(id, tracked);
         void promise.then(
           (res) => {
-            if (res.status === 'running') { calls.delete(id); return; }
+            if (res.status === 'running' && !tracked!.timedOut) { calls.delete(id); return; }
             tracked!.done = true; tracked!.outcome = res; tracked!.finishedAt = nowMs();
           },
           (err) => { tracked!.done = true; tracked!.error = err; tracked!.finishedAt = nowMs(); },
@@ -63,7 +64,9 @@ export function createCallWaitRegistry(getBudgetMs: () => number, getTtlMs: () =
         }),
       ]);
       if (timer !== undefined) clearTimeout(timer);
-      return race.kind === 'settled' ? (race.value as VerbOutcome<T>) : { status: 'running', call_id: id };
+      if (race.kind === 'settled') return race.value as VerbOutcome<T>;
+      tracked.timedOut = true;
+      return { status: 'running', call_id: id };
     },
     clear: () => calls.clear(),
   };
@@ -71,6 +74,7 @@ export function createCallWaitRegistry(getBudgetMs: () => number, getTtlMs: () =
 
 export interface RouteRuntime {
   readonly dataDir: string; readonly engineVersion: string; readonly deps: EngineDependencies;
+  readonly verbs: Verbs; readonly queue: Queue | null;
   readonly policy: PolicyStore; readonly tokens: TokenManager; readonly unlock: UnlockManager;
   readonly waiter: CallWaitRegistry; readonly getLimits: () => ResolvedLimits;
   readonly reloadLimits: () => Promise<ResolvedLimits>; readonly getHealth: () => HealthResponse;
@@ -120,17 +124,25 @@ export function createEngineRouter(rt: RouteRuntime): (req: HttpRequestContext) 
     if (!chk.fresh_touch) throw new UnlockError('fresh_touch_required', 'Fresh touch required');
   };
 
+  const stageActive = (s?: QueueStageCounts): number => (s ? s.pending + s.in_flight + s.retrying : 0);
   const buildStatus = async (): Promise<StatusResponse> => {
     const limits = rt.getLimits();
     const health = rt.getHealth();
     const sources = (await rt.deps.statusCollector?.getSources?.()) ?? [];
     const needs_you = (await rt.deps.statusCollector?.getNeedsYou?.()) ?? [];
     const spending = (await rt.deps.statusCollector?.getSpending?.()) ?? [];
-    const in_progress = (await rt.deps.queue?.getInProgress()) ?? { extracting: 0, judging: 0, embedding: 0, downloading_models: 0, estimated_remaining_ms: null };
+    const qs = rt.queue ? await rt.queue.status() : null;
+    const in_progress = {
+      extracting: stageActive(qs?.stages.extract),
+      judging: stageActive(qs?.stages.judge),
+      embedding: stageActive(qs?.stages.embed),
+      downloading_models: (await rt.deps.statusCollector?.getDownloadingModels?.()) ?? 0,
+      estimated_remaining_ms: (await rt.deps.statusCollector?.getEstimatedRemainingMs?.()) ?? null,
+    };
     return {
       engine_version: rt.engineVersion, uptime_ms: health.uptime_ms,
       summary_line: needs_you.length > 0 ? `${needs_you.length} item(s) need you` : 'All sources healthy',
-      sources, needs_you, in_progress, spending, models: rt.deps.models?.listJobAssignments() ?? [], limits: limits.entries,
+      sources, needs_you, in_progress, spending, models: rt.deps.models.listJobAssignments(), limits: limits.entries,
       ...(limits.unapprovedRaises.length > 0 ? { unapproved_limit_raises: limits.unapprovedRaises } : {}),
     };
   };
@@ -175,8 +187,8 @@ export function createEngineRouter(rt: RouteRuntime): (req: HttpRequestContext) 
       if (!targetId) return errorResponse('bad_request', 'Token id is required');
       return (await rt.tokens.revoke(targetId)) ? okJson({ status: 'done', action: 'setup', summary: `Revoked token ${targetId}` } satisfies VerbOutcome<ManageResult>) : errorResponse('not_found', 'Token not found');
     }
-    if (!rt.deps.verbs.manage) return errorResponse('not_found', `Manage action "${op.action}" not wired`);
-    return okJson(await rt.waiter.runOrPoll(callId, auth.record.id, () => rt.deps.verbs.manage!(op, caller, callId)));
+    if (!rt.deps.manage) return errorResponse('not_found', `Manage action "${op.action}" not wired`);
+    return okJson(await rt.waiter.runOrPoll(callId, auth.record.id, () => rt.deps.manage!.manage(op, caller, callId)));
   };
 
   return async (req: HttpRequestContext): Promise<HttpResponseSpec> => {
@@ -203,10 +215,10 @@ export function createEngineRouter(rt: RouteRuntime): (req: HttpRequestContext) 
         const caller = rt.deps.gate.buildCallerContext(auth.record, validateTurn(body.turn, auth));
         const callId = typeof body.input.call_id === 'string' ? body.input.call_id : undefined;
         const dispatch: Record<string, () => Promise<VerbOutcome<unknown>>> = {
-          [ENGINE_V1_ROUTES.verbList]: () => rt.deps.verbs.list(body.input as never, caller),
-          [ENGINE_V1_ROUTES.verbRead]: () => rt.deps.verbs.read(body.input as never, caller),
-          [ENGINE_V1_ROUTES.verbSearch]: () => rt.deps.verbs.search(body.input as never, caller),
-          [ENGINE_V1_ROUTES.verbAnswer]: () => rt.deps.verbs.answer(body.input as never, caller),
+          [ENGINE_V1_ROUTES.verbList]: () => rt.deps.gate.list(rt.verbs, caller, body.input as never),
+          [ENGINE_V1_ROUTES.verbRead]: () => rt.deps.gate.read(rt.verbs, caller, body.input as never),
+          [ENGINE_V1_ROUTES.verbSearch]: () => rt.deps.gate.search(rt.verbs, caller, body.input as never),
+          [ENGINE_V1_ROUTES.verbAnswer]: () => rt.deps.gate.answer(rt.verbs, caller, body.input as never),
         };
         const runner = dispatch[req.path];
         return runner ? okJson(await rt.waiter.runOrPoll(callId, auth.record.id, runner)) : errorResponse('not_found', 'Unknown verb route');

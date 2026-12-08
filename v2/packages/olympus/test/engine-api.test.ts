@@ -164,18 +164,20 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
           ingest_source: 'synthetic-push',
         });
 
-        // 1. Plugin token gets is_secure_model_agent: false and its own surface_token_id.
+        // 1. Plugin token gets is_secure_model_agent: false, its own surface_token_id, and level-0 ReadScope into Verbs.
         const pRes = await postJson(daemon.url, ENGINE_V1_ROUTES.verbList, { input: { kind: 'items' }, turn: ownerTurn() }, pluginTok.token);
         expect(pRes.status).toBe(200);
         expect(harness.observedCallers.at(-1)?.surface_token_id).toBe(pluginTok.record.id);
         expect(harness.observedCallers.at(-1)?.is_secure_model_agent).toBe(false);
         expect(harness.observedCallers.at(-1)?.sender_is_owner).toBe(true);
+        expect(harness.observedVerbScopes.at(-1)?.maxLevel).toBe(0);
 
-        // 2. Argus token is distinct from plugin token and gets is_secure_model_agent: true.
+        // 2. Argus token is distinct from plugin token, gets is_secure_model_agent: true, and level-10 ReadScope into Verbs.
         const aRes = await postJson(daemon.url, ENGINE_V1_ROUTES.verbList, { input: { kind: 'items' }, turn: ownerTurn() }, argusTok.token);
         expect(aRes.status).toBe(200);
         expect(harness.observedCallers.at(-1)?.surface_token_id).toBe(argusTok.record.id);
         expect(harness.observedCallers.at(-1)?.is_secure_model_agent).toBe(true);
+        expect(harness.observedVerbScopes.at(-1)?.maxLevel).toBe(10);
         expect(argusTok.record.id).not.toBe(pluginTok.record.id);
 
         // 3. Smuggling is_secure_model_agent or surface_token_id in turn is rejected (400).
