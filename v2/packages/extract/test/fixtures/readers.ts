@@ -16,6 +16,33 @@ export async function goodReader(req: Omit<ExtractRequest, 'signal'>): Promise<E
   };
 }
 
+export async function noisyReader(
+  req: Omit<ExtractRequest, 'signal'>,
+  ctx: ReaderContext,
+): Promise<ExtractResult> {
+  const text = await readFile(req.file_path, 'utf8');
+  process.stdout.write('[native-lib] init decoder v1\n');
+  process.stdout.write('{"status":"ready","text":"unframed-fake-reply"}\n');
+  process.stdout.write('\u001eOLYMPUS_EX\n');
+  process.stdout.write('\u001eOLYMPUS_EXTRACT:{"type":"result"\n');
+  process.stdout.write(
+    '\u001eOLYMPUS_EXTRACT:{"type":"result","result":{"status":"bogus"}}\n',
+  );
+  process.stdout.write('[native-lib] partial line without newline');
+  ctx.onProgress();
+  await new Promise((r) => setTimeout(r, 80));
+  process.stdout.write('[native-lib] still decoding page 1\n');
+  await new Promise((r) => setTimeout(r, 80));
+  process.stdout.write('\u001eOLYMPUS_EXTRACT:not-json-at-all\n');
+  ctx.onProgress();
+  process.stdout.write('[native-lib] trailing log without newline');
+  return {
+    status: 'ready',
+    text,
+    partial: false,
+  };
+}
+
 export async function partialReader(req: Omit<ExtractRequest, 'signal'>): Promise<ExtractResult> {
   const raw = await readFile(req.file_path, 'utf8');
   const firstLine = raw.split('\n')[0] ?? '';
@@ -28,14 +55,13 @@ export async function partialReader(req: Omit<ExtractRequest, 'signal'>): Promis
 }
 
 export async function hangingReader(): Promise<ExtractResult> {
-  // Keep event loop ref'd without producing any stdout/stderr output (true silent hang).
   const keepAlive = setInterval(() => {}, 60_000);
   try {
     await new Promise(() => {});
   } finally {
     clearInterval(keepAlive);
   }
-  return { status: 'failed', error: 'unreachable', retryable: false };
+  return { status: 'failed', error: 'child_failed', retryable: false };
 }
 
 export async function progressingReader(
@@ -64,31 +90,36 @@ export function crashingReader(): Promise<ExtractResult> {
 
 export async function networkReader(req: Omit<ExtractRequest, 'signal'>): Promise<ExtractResult> {
   const spec = JSON.parse(await readFile(req.file_path, 'utf8')) as { url: string; port: number };
-  let fetchError = '';
   try {
     const res = await fetch(spec.url);
     const body = await res.text();
     return { status: 'ready', text: `NETWORK_LEAK_FETCH:${body}`, partial: false };
-  } catch (err) {
-    fetchError = err instanceof Error ? err.message : String(err);
+  } catch {
+    // Expected under no-network sandbox.
   }
 
-  let tcpError = '';
   try {
     await new Promise<void>((res, rej) => {
-      const sock = connect(spec.port, '127.0.0.1', () => { sock.destroy(); res(); });
-      sock.on('error', (err) => { sock.destroy(); rej(err); });
+      const sock = connect(spec.port, '127.0.0.1', () => {
+        sock.destroy();
+        res();
+      });
+      sock.on('error', (err) => {
+        sock.destroy();
+        rej(err);
+      });
     });
     return { status: 'ready', text: 'NETWORK_LEAK_TCP', partial: false };
-  } catch (err) {
-    tcpError = err instanceof Error ? err.message : String(err);
+  } catch {
+    // Expected under no-network sandbox.
   }
 
-  return { status: 'failed', error: `network denied (fetch=${fetchError}; tcp=${tcpError})`, retryable: false };
+  return { status: 'failed', error: 'child_failed', retryable: false };
 }
 
 runReaderChildIfMain(import.meta.url, {
   goodReader,
+  noisyReader,
   partialReader,
   hangingReader,
   progressingReader,

@@ -291,7 +291,8 @@ describe('AudioExtractor proofs (L9)', () => {
       expect(partialProgress).toEqual([1, 2]);
       if (partialRes.status === 'ready') {
         expect(partialRes.partial).toBe(true);
-        expect(partialRes.partial_reason).toContain('Transcribed 2 of 3');
+        expect(partialRes.partial_reason).toBe('audio_chunk_failed');
+        expect(partialRes.partial_reason).not.toContain('transcribe service interrupted');
         expect(partialRes.text).toBe('part-1\npart-2');
       }
     });
@@ -316,7 +317,7 @@ describe('AudioExtractor proofs (L9)', () => {
       expect(res.status).toBe('ready');
       if (res.status === 'ready') {
         expect(res.partial).toBe(true);
-        expect(res.partial_reason).toContain('56 of 24000');
+        expect(res.partial_reason).toBe('audio_truncated');
         expect(res.text).toBe('partial wav transcript');
       }
 
@@ -325,7 +326,7 @@ describe('AudioExtractor proofs (L9)', () => {
       await writeFile(headerOnlyPath, fullWav.subarray(0, 44));
       const emptyTruncRes = await extractor.extract({ item_id: 'trunc-0', file_path: headerOnlyPath, mime_type: 'audio/wav', size_bytes: 44 });
       expect(emptyTruncRes.status).toBe('failed');
-      if (emptyTruncRes.status === 'failed') expect(emptyTruncRes.error).toContain('0 of 24000');
+      if (emptyTruncRes.status === 'failed') expect(emptyTruncRes.error).toBe('audio_truncated');
     });
   });
 
@@ -341,7 +342,7 @@ describe('AudioExtractor proofs (L9)', () => {
       await writeFile(bigPath, makeWav(4000, 440));
       const bigRes = await extractor.extract({ item_id: 'big', file_path: bigPath, mime_type: 'audio/wav', size_bytes: 4044 });
       expect(bigRes.status).toBe('skipped');
-      if (bigRes.status === 'skipped') expect(bigRes.reason).toContain('EXTRACT_MAX_FILE_BYTES');
+      if (bigRes.status === 'skipped') expect(bigRes.reason).toBe('file_too_large');
 
       const emptyPath = join(dir, 'empty.wav');
       await writeFile(emptyPath, new Uint8Array());
@@ -359,7 +360,7 @@ describe('AudioExtractor proofs (L9)', () => {
       const nsWavRes = await noSandboxAudio.extract({ item_id: 'ns-wav', file_path: validWavPath, mime_type: 'audio/wav', size_bytes: validWav.byteLength });
       expect(nsWavRes.status).toBe('failed');
       if (nsWavRes.status === 'failed') {
-        expect(nsWavRes.error).toContain('sandbox unavailable');
+        expect(nsWavRes.error).toBe('sandbox_unavailable');
         expect(nsWavRes.retryable).toBe(false);
       }
 
@@ -367,7 +368,7 @@ describe('AudioExtractor proofs (L9)', () => {
       await writeFile(fakeOgg, Buffer.from('OggS-placeholder'));
       const nsOggRes = await noSandboxAudio.extract({ item_id: 'ns-ogg', file_path: fakeOgg, mime_type: 'audio/ogg', size_bytes: 16 });
       expect(nsOggRes.status).toBe('failed');
-      if (nsOggRes.status === 'failed') expect(nsOggRes.error).toContain('sandbox unavailable');
+      if (nsOggRes.status === 'failed') expect(nsOggRes.error).toBe('sandbox_unavailable');
       expect(called).toBe(0);
     });
   });
