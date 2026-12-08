@@ -1,0 +1,17 @@
+{
+  "name": "olympus-v2-m0-proving-ground",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@kreuzberg/node": "^4.10.2",
+    "better-sqlite3": "^13.2.0",
+    "exceljs": "^4.4.0",
+    "fflate": "^0.8.4",
+    "mammoth": "^1.13.1",
+    "pg": "^8.23.1",
+    "postal-mime": "^4.2.1",
+    "sqlite-vec": "^0.1.9",
+    "unpdf": "^3.0.0"
+  }
+}
