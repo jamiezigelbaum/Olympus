@@ -235,7 +235,9 @@ function makeMatchers<T>(actual: T, negated: boolean): SyncMatchers<T> {
         thrown = err;
       }
       if (negated) {
-        check(!threw, `Expected function not to throw, but threw ${String(thrown)}`);
+        if (threw) {
+          assert.fail(`Expected function not to throw, but threw ${String(thrown)}`);
+        }
         return;
       }
       if (!threw) {

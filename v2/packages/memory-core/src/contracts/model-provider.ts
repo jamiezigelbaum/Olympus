@@ -216,6 +216,71 @@ export interface ModelAvailability {
   readonly reason?: string;
 }
 
+// --- Typed model call errors (freeze review G, Plan section 7) ---
+
+export type ModelCallErrorKind =
+  | 'unavailable'
+  | 'cap_reached'
+  | 'stalled'
+  | 'cancelled'
+  | 'bad_output'
+  | 'provider_error';
+
+export interface ModelCallErrorOptions {
+  readonly kind: ModelCallErrorKind;
+  readonly provider: string;
+  readonly model_short_name: string;
+  readonly retryable: boolean;
+  /** Present when a failed call still incurred provider billing (e.g. stalled or bad_output). */
+  readonly spend?: ModelSpendReport;
+  readonly cause?: unknown;
+}
+
+export class ModelCallError extends Error {
+  readonly kind: ModelCallErrorKind;
+  readonly provider: string;
+  readonly model_short_name: string;
+  readonly retryable: boolean;
+  readonly spend?: ModelSpendReport;
+
+  constructor(message: string, options: ModelCallErrorOptions) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'ModelCallError';
+    this.kind = options.kind;
+    this.provider = options.provider;
+    this.model_short_name = options.model_short_name;
+    this.retryable = options.retryable;
+    if (options.spend !== undefined) {
+      this.spend = options.spend;
+    }
+  }
+}
+
+export function isModelCallError(err: unknown): err is ModelCallError {
+  return err instanceof ModelCallError;
+}
+
+// --- Narrow spending-cap ledger injected into ModelRouter (Plan 11.6) ---
+
+export interface ModelSpendCapStatus {
+  readonly allowed: boolean;
+  readonly bucket: string;
+  readonly spent_microusd: number;
+  readonly cap_microusd: number | null;
+}
+
+export interface ModelSpendLedger {
+  checkDailyCap(bucket: string, dayUtc: string): Promise<ModelSpendCapStatus>;
+  recordSpend(entry: {
+    readonly bucket: string;
+    readonly job: ModelJob;
+    readonly model_short_name: string;
+    readonly day_utc: string;
+    readonly cost_microusd: number;
+    readonly units?: number;
+  }): Promise<void>;
+}
+
 export interface ModelProvider {
   readonly providerId: string;
   readonly trustKind: ModelTrustKind;

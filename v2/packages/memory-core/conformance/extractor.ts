@@ -10,6 +10,8 @@ export interface ExtractorTestHarness {
   readonly sampleContent?: Uint8Array | string;
   readonly sampleFilename?: string;
   readonly sampleMimeType?: string;
+  /** Optional substring that must appear in the extracted text for the sample fixture. */
+  readonly expectedTextSubstring?: string;
 }
 
 export type ExtractorFactory = () => ExtractorTestHarness | Promise<ExtractorTestHarness>;
@@ -28,15 +30,17 @@ export function runExtractorConformance(
       }
     });
 
-    test('extract returns a structured ready/skipped/failed result for sample input', async () => {
+    test('extract returns status ready with extracted text for valid sample fixture (rejects no-op skipped)', async () => {
       await withTempDir('olympus-extract-', async (dir) => {
         const harness = await makeExtractor();
         const filename = harness.sampleFilename ?? 'sample.txt';
-        const mimeType = harness.sampleMimeType ?? harness.extractor.supportedMimeTypes[0] ?? 'text/plain';
+        const mimeType =
+          harness.sampleMimeType ?? harness.extractor.supportedMimeTypes[0] ?? 'text/plain';
         const content = harness.sampleContent ?? 'Synthetic sample content for extraction.';
         const filePath = join(dir, filename);
         await writeFile(filePath, content);
-        const sizeBytes = typeof content === 'string' ? Buffer.byteLength(content) : content.byteLength;
+        const sizeBytes =
+          typeof content === 'string' ? Buffer.byteLength(content) : content.byteLength;
 
         const result = await harness.extractor.extract({
           item_id: 'item-extract-1',
@@ -45,15 +49,19 @@ export function runExtractorConformance(
           filename,
           size_bytes: sizeBytes,
         });
-        expect(['ready', 'skipped', 'failed']).toContain(result.status);
+        expect(result.status).toBe('ready');
         if (result.status === 'ready') {
           expect(typeof result.text).toBe('string');
+          expect(result.text.trim().length).toBeGreaterThan(0);
           expect(typeof result.partial).toBe('boolean');
+          if (harness.expectedTextSubstring) {
+            expect(result.text).toContain(harness.expectedTextSubstring);
+          }
         }
       });
     });
 
-    test('extract reports failed or skipped cleanly for a missing file without crashing', async () => {
+    test('extract reports failed cleanly for a missing file without throwing uncaught', async () => {
       const { extractor } = await makeExtractor();
       const mimeType = extractor.supportedMimeTypes[0] ?? 'text/plain';
       const result = await extractor.extract({
@@ -62,7 +70,7 @@ export function runExtractorConformance(
         mime_type: mimeType,
         size_bytes: 0,
       });
-      expect(['failed', 'skipped']).toContain(result.status);
+      expect(result.status).toBe('failed');
     });
   });
 }

@@ -6,7 +6,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./api-types": "./src/engine/api-types.ts"
+    "./api-types": "./src/engine/api-types.ts",
+    "./contracts": "./src/contracts.ts"
   },
   "dependencies": {
     "@olympus/memory-core": "workspace:*"

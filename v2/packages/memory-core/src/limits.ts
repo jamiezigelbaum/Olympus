@@ -48,8 +48,8 @@ export const DEFAULT_LIMITS = {
   DIRECT_SEND_MAX_INLINE_PARTS: 3,
   // 19. Max chars per Telegram direct-send part (room for header under 4,096)
   DIRECT_SEND_PART_MAX_CHARS: 3_800,
-  // 20. MCP `read` verbatim cutoff before link-only fallback (set by M0 test 13)
-  TOOL_RESULT_VERBATIM_MAX_CHARS: 30_000,
+  // 20. MCP `read` verbatim cutoff before link-only fallback (M0 test 13, locked 8 Dec: 45,000)
+  TOOL_RESULT_VERBATIM_MAX_CHARS: 45_000,
   // 21. Single-use dashboard link expiry (5 min, R39); the link carries no unlock of its own (section 11.11)
   ONE_TIME_DASHBOARD_LINK_TTL_MS: 300_000,
   // 22. Browser unlock session lifetime (30 days, R18)
@@ -136,6 +136,12 @@ export const DEFAULT_LIMITS = {
   UNDO_HISTORY_MAX_DAYS: 90,
   // 63. How long one touch covers the taps that prove it is him (10 min, section 11.11)
   UNLOCK_FRESH_TOUCH_MS: 600_000,
+  // 64. Default polling interval for frequent interval-mode sources (15 min, freeze review B.6)
+  SYNC_INTERVAL_FREQUENT_MS: 900_000,
+  // 65. Default polling interval for daily interval/scheduled sources (24 h, freeze review B.6)
+  SYNC_INTERVAL_DAILY_MS: 86_400_000,
+  // 66. The longest stretch of audio given to one transcribe call; a starting value tuned on the proving ground (seconds only; freeze review M)
+  AUDIO_CHUNK_MAX_SECONDS: 600,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;
@@ -168,6 +174,16 @@ export function assertLimitsCountWithinCap(
 // Fail fast at load time if the table ever grows past the 75-entry cap.
 assertLimitsCountWithinCap(DEFAULT_LIMITS);
 
+export type ApprovedLimitRaises = Readonly<Partial<Record<LimitName, number>>>;
+
+export interface UnapprovedLimitRaise {
+  readonly name: LimitName;
+  readonly requested: number;
+  readonly applied: number;
+  readonly defaultValue: number;
+  readonly approvedCap: number | null;
+}
+
 export interface ResolvedLimitEntry {
   readonly name: LimitName;
   readonly value: number;
@@ -180,37 +196,83 @@ export interface ResolvedLimits {
   readonly values: Limits;
   readonly overrides: Readonly<Partial<Record<LimitName, number>>>;
   readonly overriddenNames: readonly LimitName[];
+  readonly unapprovedRaises: readonly LimitName[];
+  readonly unapprovedRaiseDetails: readonly UnapprovedLimitRaise[];
   readonly entries: readonly ResolvedLimitEntry[];
+}
+
+function assertNonNegativeInteger(key: string, val: unknown, sourceLabel: string): number {
+  if (typeof val !== 'number' || !Number.isFinite(val) || !Number.isInteger(val) || val < 0) {
+    throw new Error(
+      `Invalid value for limit "${key}" in ${sourceLabel}: expected a non-negative integer, got ${JSON.stringify(val)}`,
+    );
+  }
+  return val;
 }
 
 export function mergeLimitsOverrides(
   overrides: unknown,
+  approvedRaises?: ApprovedLimitRaises,
 ): ResolvedLimits {
-  if (overrides !== null && overrides !== undefined) {
-    if (typeof overrides !== 'object' || Array.isArray(overrides)) {
+  if (overrides !== undefined) {
+    if (overrides === null || typeof overrides !== 'object' || Array.isArray(overrides)) {
       throw new Error('limits.yaml must contain a YAML mapping of limit names to integer values');
+    }
+  }
+  if (approvedRaises !== undefined) {
+    if (approvedRaises === null || typeof approvedRaises !== 'object' || Array.isArray(approvedRaises)) {
+      throw new Error('approvedRaises must be a mapping of limit names to non-negative integer values');
     }
   }
 
   const raw = (overrides ?? {}) as Record<string, unknown>;
   const knownKeys = new Set<string>(Object.keys(DEFAULT_LIMITS));
+  const validatedApproved = new Map<LimitName, number>();
+  if (approvedRaises) {
+    for (const [key, val] of Object.entries(approvedRaises)) {
+      if (val === undefined) continue;
+      if (!knownKeys.has(key)) {
+        throw new Error(`Unknown limit name in approvedRaises: "${key}"`);
+      }
+      validatedApproved.set(key as LimitName, assertNonNegativeInteger(key, val, 'approvedRaises'));
+    }
+  }
+
   const merged: Record<string, number> = { ...DEFAULT_LIMITS };
   const appliedOverrides: Partial<Record<LimitName, number>> = {};
   const overriddenNames: LimitName[] = [];
+  const unapprovedRaises: LimitName[] = [];
+  const unapprovedRaiseDetails: UnapprovedLimitRaise[] = [];
 
   for (const [key, val] of Object.entries(raw)) {
     if (!knownKeys.has(key)) {
       throw new Error(`Unknown limit name in limits.yaml: "${key}"`);
     }
-    if (typeof val !== 'number' || !Number.isFinite(val) || !Number.isInteger(val) || val < 0) {
-      throw new Error(
-        `Invalid value for limit "${key}" in limits.yaml: expected a non-negative integer, got ${JSON.stringify(val)}`,
-      );
-    }
+    const requested = assertNonNegativeInteger(key, val, 'limits.yaml');
     const name = key as LimitName;
-    merged[name] = val;
-    if (val !== DEFAULT_LIMITS[name]) {
-      appliedOverrides[name] = val;
+    const defaultValue = DEFAULT_LIMITS[name];
+    let applied = requested;
+
+    if (OWNER_TAP_TO_RAISE_LIMITS.has(name) && requested > defaultValue) {
+      const approvedCap = validatedApproved.get(name);
+      const effectiveCap =
+        approvedCap !== undefined && approvedCap > defaultValue ? approvedCap : defaultValue;
+      if (requested > effectiveCap) {
+        applied = effectiveCap;
+        unapprovedRaises.push(name);
+        unapprovedRaiseDetails.push({
+          name,
+          requested,
+          applied,
+          defaultValue,
+          approvedCap: approvedCap !== undefined && approvedCap > defaultValue ? approvedCap : null,
+        });
+      }
+    }
+
+    merged[name] = applied;
+    if (applied !== defaultValue) {
+      appliedOverrides[name] = applied;
       overriddenNames.push(name);
     }
   }
@@ -228,31 +290,45 @@ export function mergeLimitsOverrides(
     values,
     overrides: Object.freeze(appliedOverrides),
     overriddenNames: Object.freeze(overriddenNames),
+    unapprovedRaises: Object.freeze(unapprovedRaises),
+    unapprovedRaiseDetails: Object.freeze(unapprovedRaiseDetails),
     entries: Object.freeze(entries),
   };
 }
 
-export function parseLimitsYaml(yamlText: string): ResolvedLimits {
-  const trimmed = yamlText.trim();
-  if (trimmed.length === 0) {
-    return mergeLimitsOverrides(undefined);
+function hasOnlyBlankOrCommentLines(yamlText: string): boolean {
+  for (const line of yamlText.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0 && !trimmed.startsWith('#')) {
+      return false;
+    }
   }
-  const parsed = yaml.load(trimmed);
-  if (parsed === null || parsed === undefined) {
-    return mergeLimitsOverrides(undefined);
-  }
-  return mergeLimitsOverrides(parsed);
+  return true;
 }
 
-export async function loadLimitsFromDataDir(dataDir: string): Promise<ResolvedLimits> {
+export function parseLimitsYaml(
+  yamlText: string,
+  approvedRaises?: ApprovedLimitRaises,
+): ResolvedLimits {
+  if (hasOnlyBlankOrCommentLines(yamlText)) {
+    return mergeLimitsOverrides(undefined, approvedRaises);
+  }
+  const parsed = yaml.load(yamlText);
+  return mergeLimitsOverrides(parsed, approvedRaises);
+}
+
+export async function loadLimitsFromDataDir(
+  dataDir: string,
+  approvedRaises?: ApprovedLimitRaises,
+): Promise<ResolvedLimits> {
   const filePath = join(dataDir, 'limits.yaml');
   try {
     const text = await readFile(filePath, 'utf8');
-    return parseLimitsYaml(text);
+    return parseLimitsYaml(text, approvedRaises);
   } catch (err) {
     const code = (err as { code?: unknown } | null)?.code;
     if (code === 'ENOENT') {
-      return mergeLimitsOverrides(undefined);
+      return mergeLimitsOverrides(undefined, approvedRaises);
     }
     throw err;
   }

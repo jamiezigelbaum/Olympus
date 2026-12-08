@@ -1,5 +1,5 @@
-// L0 unit tests for limits, levels, ReadScope, connector registry, and testkit dual-runtime support.
-// Runs green under both `bun test` and `node --test` via v2/testkit.ts.
+// L0 unit tests for limits, levels, runtime-minted ReadScope, ModelCallError, connector registry,
+// and testkit dual-runtime support. Runs green under both `bun test` and `node --test`.
 
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -21,16 +21,24 @@ import {
   LEVEL_SECRET,
   LEVEL_SECURE,
   LIMITS_MAX_COUNT,
+  ModelCallError,
   OWNER_TAP_TO_RAISE_LIMITS,
   assertLimitsCountWithinCap,
+  assertMintedReadScope,
+  createConnectorRegistry,
+  createElevatedReadScope,
   createPrivateReadScope,
   isLevel,
+  isMintedReadScope,
+  isModelCallError,
   levelLabel,
   listRegisteredSourceIds,
   loadLimitsFromDataDir,
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
+  type ReadScope,
+  type SourceDescriptor,
 } from '../src/index.ts';
 
 describe('L0 memory-core contracts, types, and limits', () => {
@@ -63,18 +71,50 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(levelLabel(LEVEL_SECRET)).toBe('Secret');
   });
 
-  test('createPrivateReadScope creates a frozen level-0 scope', () => {
-    const scope = createPrivateReadScope('test-surface');
-    expect(scope.maxLevel).toBe(0);
-    expect(scope.callerId).toBe('test-surface');
-    expect(Object.isFrozen(scope)).toBe(true);
+  test('D: ReadScope runtime minting accepts minted scopes and rejects forged/spread/Secret scopes', () => {
+    const priv = createPrivateReadScope('test-surface');
+    expect(priv.maxLevel).toBe(0);
+    expect(priv.callerId).toBe('test-surface');
+    expect(Object.isFrozen(priv)).toBe(true);
+    expect(isMintedReadScope(priv)).toBe(true);
+    expect(() => assertMintedReadScope(priv)).not.toThrow();
     expect(() => createPrivateReadScope('   ')).toThrow('callerId');
+
+    const sec = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'test-gate',
+      reason: 'unit test',
+    });
+    expect(sec.maxLevel).toBe(10);
+    expect(Object.isFrozen(sec)).toBe(true);
+    expect(isMintedReadScope(sec)).toBe(true);
+    expect(() => assertMintedReadScope(sec)).not.toThrow();
+
+    // Forged plain object and spread copy of a real scope are both rejected.
+    const forgedPlain = { maxLevel: LEVEL_SECURE, callerId: 'forger' } as unknown as ReadScope;
+    const forgedSpread = { ...priv, maxLevel: LEVEL_SECURE } as ReadScope;
+    expect(isMintedReadScope(forgedPlain)).toBe(false);
+    expect(isMintedReadScope(forgedSpread)).toBe(false);
+    expect(() => assertMintedReadScope(forgedPlain)).toThrow('Unminted');
+    expect(() => assertMintedReadScope(forgedSpread)).toThrow('Unminted');
+
+    // Secret (30) can never be minted.
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_SECRET as never,
+        callerId: 'test-gate',
+        reason: 'secret attempt',
+      }),
+    ).toThrow('Invalid readable maxLevel');
   });
 
-  test('limits table has exactly 63 entries within the 75 cap and flags rows 12, 14, 15', () => {
+  test('limits table has 66 entries within the 75 cap and flags rows 12, 14, 15', () => {
     const count = assertLimitsCountWithinCap(DEFAULT_LIMITS);
-    expect(count).toBe(63);
+    expect(count).toBe(66);
     expect(count).toBeLessThanOrEqual(LIMITS_MAX_COUNT);
+    expect(DEFAULT_LIMITS.SYNC_INTERVAL_FREQUENT_MS).toBe(900_000);
+    expect(DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS).toBe(86_400_000);
+    expect(DEFAULT_LIMITS.AUDIO_CHUNK_MAX_SECONDS).toBe(600);
 
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_FLOW_CHARS')).toBe(true);
@@ -82,7 +122,6 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(OWNER_TAP_TO_RAISE_LIMITS.size).toBe(3);
     expect(requiresOwnerTapToRaise('LIST_DEFAULT_LIMIT')).toBe(false);
 
-    // Count check fails above 75
     const tooMany: Record<string, number> = {};
     for (let i = 0; i < LIMITS_MAX_COUNT + 1; i += 1) {
       tooMany[`LIMIT_${i}`] = i;
@@ -90,32 +129,49 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(() => assertLimitsCountWithinCap(tooMany)).toThrow('exceeds cap');
   });
 
-  test('parseLimitsYaml and loadLimitsFromDataDir merge owner overrides and mark changed keys', async () => {
-    const parsed = parseLimitsYaml(
+  test('F: file edits alone cannot raise tap-to-raise privacy limits; lowering and approved raises work', async () => {
+    // Without approvedRaises, raising row 14 falls back to default and reports unapprovedRaises.
+    const unapproved = parseLimitsYaml(
       [
         '# Owner overrides',
         'LIST_DEFAULT_LIMIT: 40',
         'PRIVATE_MODEL_ANSWER_FLOW_CHARS: 2000',
+        'PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN: 2',
       ].join('\n'),
     );
-    expect(parsed.values.LIST_DEFAULT_LIMIT).toBe(40);
-    expect(parsed.values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(2000);
-    expect(parsed.values.LIST_MAX_LIMIT).toBe(DEFAULT_LIMITS.LIST_MAX_LIMIT);
-    expect(parsed.overriddenNames).toEqual([
+    expect(unapproved.values.LIST_DEFAULT_LIMIT).toBe(40);
+    expect(unapproved.values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(
+      DEFAULT_LIMITS.PRIVATE_MODEL_ANSWER_FLOW_CHARS,
+    );
+    expect(unapproved.values.PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN).toBe(2);
+    expect(unapproved.unapprovedRaises).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
+    expect(unapproved.overriddenNames).toEqual([
       'LIST_DEFAULT_LIMIT',
-      'PRIVATE_MODEL_ANSWER_FLOW_CHARS',
+      'PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN',
     ]);
-    const entry = parsed.entries.find((e) => e.name === 'PRIVATE_MODEL_ANSWER_FLOW_CHARS');
-    expect(entry?.overridden).toBe(true);
-    expect(entry?.requiresOwnerTapToRaise).toBe(true);
+
+    // With partial approvedRaises, the limit counts only up to the approved cap and reports the excess.
+    const capped = mergeLimitsOverrides(
+      { PRIVATE_MODEL_ANSWER_FLOW_CHARS: 3000 },
+      { PRIVATE_MODEL_ANSWER_FLOW_CHARS: 2000 },
+    );
+    expect(capped.values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(2000);
+    expect(capped.unapprovedRaises).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
+
+    // With sufficient approvedRaises, the raise applies cleanly with zero unapprovedRaises.
+    const approved = mergeLimitsOverrides(
+      { PRIVATE_MODEL_ANSWER_FLOW_CHARS: 2000 },
+      { PRIVATE_MODEL_ANSWER_FLOW_CHARS: 2500 },
+    );
+    expect(approved.values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(2000);
+    expect(approved.unapprovedRaises).toHaveLength(0);
+    expect(approved.overriddenNames).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
 
     await withTempDir('olympus-limits-', async (dir) => {
-      // Missing file returns defaults
       const fromEmpty = await loadLimitsFromDataDir(dir);
       expect(fromEmpty.overriddenNames).toHaveLength(0);
-      expect(fromEmpty.values.LIST_DEFAULT_LIMIT).toBe(DEFAULT_LIMITS.LIST_DEFAULT_LIMIT);
+      expect(fromEmpty.unapprovedRaises).toHaveLength(0);
 
-      // Present limits.yaml overrides defaults
       await writeFile(join(dir, 'limits.yaml'), 'SEARCH_DEFAULT_LIMIT: 30\n', 'utf8');
       const fromFile = await loadLimitsFromDataDir(dir);
       expect(fromFile.values.SEARCH_DEFAULT_LIMIT).toBe(30);
@@ -123,16 +179,69 @@ describe('L0 memory-core contracts, types, and limits', () => {
     });
   });
 
-  test('limits merge rejects unknown names and invalid types', () => {
+  test('limits merge rejects unknown names, invalid types, and explicit YAML null', () => {
     expect(() => mergeLimitsOverrides({ NOT_A_REAL_LIMIT: 5 })).toThrow('Unknown limit name');
     expect(() => mergeLimitsOverrides({ LIST_DEFAULT_LIMIT: 'twenty' })).toThrow('Invalid value');
     expect(() => mergeLimitsOverrides({ LIST_DEFAULT_LIMIT: -1 })).toThrow('Invalid value');
     expect(() => mergeLimitsOverrides({ LIST_DEFAULT_LIMIT: 2.5 })).toThrow('Invalid value');
     expect(() => mergeLimitsOverrides(['bad'])).toThrow('mapping');
+    expect(() => mergeLimitsOverrides(null)).toThrow('mapping');
+    expect(() => parseLimitsYaml('null\n')).toThrow('mapping');
+    expect(() => parseLimitsYaml('# comment only\n\n')).not.toThrow();
   });
 
-  test('connector registry starts empty in L0', () => {
-    expect(CONNECTOR_REGISTRY).toHaveLength(0);
-    expect(listRegisteredSourceIds()).toHaveLength(0);
+  test('G: ModelCallError preserves kind, provider, model_short_name, retryable, and optional spend', () => {
+    const err = new ModelCallError('stream stalled', {
+      kind: 'stalled',
+      provider: 'local',
+      model_short_name: 'demo-sort',
+      retryable: true,
+      spend: { bucket: 'local', cost_microusd: 0, input_tokens: 120 },
+    });
+    expect(err instanceof Error).toBe(true);
+    expect(isModelCallError(err)).toBe(true);
+    expect(err.kind).toBe('stalled');
+    expect(err.provider).toBe('local');
+    expect(err.model_short_name).toBe('demo-sort');
+    expect(err.retryable).toBe(true);
+    expect(err.spend?.input_tokens).toBe(120);
+    expect(isModelCallError(new Error('plain'))).toBe(false);
+  });
+
+  test('connector registry supports composition-time descriptors and enforces unique sourceIds', () => {
+    const sampleA: SourceDescriptor = {
+      sourceId: 'synthetic-a',
+      displayName: 'Synthetic A',
+      logoSvg: '<svg/>',
+      auth: { kind: 'none' },
+      capabilities: {
+        folders: false,
+        conversations: false,
+        labels: false,
+        senders: false,
+        media: false,
+        children: false,
+      },
+      ruleGroupings: ['source'],
+      parts: [
+        {
+          partId: 'default',
+          displayName: 'Default',
+          recordKind: 'text',
+          freshness: { mode: 'interval', intervalLimit: 'SYNC_INTERVAL_DAILY_MS' },
+          costModel: { kind: 'free' },
+        },
+      ],
+    };
+    const registry = createConnectorRegistry([sampleA]);
+    expect(registry.find('synthetic-a')?.displayName).toBe('Synthetic A');
+    expect(registry.find('missing')).toBeUndefined();
+    expect(registry.listSourceIds()).toEqual(['synthetic-a']);
+    expect(() => createConnectorRegistry([sampleA, sampleA])).toThrow('Duplicate sourceId');
+    expect(() => createConnectorRegistry([{ ...sampleA, sourceId: '  ' }])).toThrow('non-empty');
+
+    // Every entry in the built-in registry has a unique non-empty sourceId.
+    const registered = listRegisteredSourceIds();
+    expect(new Set(registered).size).toBe(CONNECTOR_REGISTRY.length);
   });
 });
