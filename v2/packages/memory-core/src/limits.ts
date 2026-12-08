@@ -48,8 +48,8 @@ export const DEFAULT_LIMITS = {
   DIRECT_SEND_MAX_INLINE_PARTS: 3,
   // 19. Max chars per Telegram direct-send part (room for header under 4,096)
   DIRECT_SEND_PART_MAX_CHARS: 3_800,
-  // 20. MCP `read` verbatim cutoff before link-only fallback (set by M0 test 13)
-  TOOL_RESULT_VERBATIM_MAX_CHARS: 30_000,
+  // 20. MCP `read` verbatim cutoff before link-only fallback (M0 test 13, locked 8 Dec: 45,000)
+  TOOL_RESULT_VERBATIM_MAX_CHARS: 45_000,
   // 21. Single-use dashboard link expiry (5 min, R39); the link carries no unlock of its own (section 11.11)
   ONE_TIME_DASHBOARD_LINK_TTL_MS: 300_000,
   // 22. Browser unlock session lifetime (30 days, R18)
