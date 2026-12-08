@@ -5,16 +5,28 @@
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 
-export const SQL_DRIVER_PACKAGES = new Set([
+export const BUILTIN_SQLITE_DRIVER_PACKAGES = new Set([
   'bun:sqlite',
-  'better-sqlite3',
   'node:sqlite',
+]);
+
+export const SQL_DRIVER_PACKAGES = new Set([
+  ...BUILTIN_SQLITE_DRIVER_PACKAGES,
+  'better-sqlite3',
   'sqlite3',
   'pg',
   'postgres',
 ]);
 
+const SQL_MUTATING_RE =
+  /^(?:WITH\s+(?:RECURSIVE\s+)?[a-z_][a-z0-9_]*\s+AS\s*\([\s\S]*\)\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b|INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO\s+|REPLACE\s+INTO\s+|UPDATE\s+(?:OR\s+[A-Z]+\s+)?[a-z_"`\[][a-z0-9_."`\[\]]*\s+SET\s+|DELETE\s+FROM\s+|CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?(?:UNIQUE\s+|VIRTUAL\s+)?(?:TABLE|INDEX|VIEW|TRIGGER)\s+|ALTER\s+TABLE\s+|DROP\s+(?:TABLE|INDEX|VIEW|TRIGGER)\s+|ATTACH\s+(?:DATABASE\s+(?:'[^']*'|"[^"]*"|\S+)|(?:'[^']*'|"[^"]*"|\S+)\s+AS\s+[a-z_"`\[]))/i;
+const SQL_PRAGMA_RE = /^PRAGMA\s+[a-z_][a-z0-9_]*/i;
+const SQL_ALLOWED_READONLY_PRAGMA_RE = /^PRAGMA\s+query_only(?:\s*=\s*(?:ON|1|TRUE))?$/i;
+const SQL_SELECT_RE =
+  /^(?:SELECT\s+[\s\S]+?\s+FROM\s+|SELECT\s+\d+\s*$|WITH\s+(?:RECURSIVE\s+)?[a-z_][a-z0-9_]*\s+AS\s*\([\s\S]*\)\s*SELECT\b)/i;
+
 const DEFAULT_LIMITS_FALLBACK_CAP = 75;
+const UNIT_FACTORS = new Set([60, 100, 1_000, 1_024, 3_600, 86_400, 1_000_000]);
 
 export const toPosix = (p: string): string => p.split(sep).join('/');
 
@@ -260,8 +272,8 @@ export function isSafeNumericLiteral(node: ts.NumericLiteral, value: number, rel
     }
   }
 
-  // 3. Unit conversion factor beside * or / where the OTHER operand is not a numeric literal
-  if (ts.isBinaryExpression(parent)) {
+  // 3. Unit conversion factor (60, 100, 1000, 1024, 3600, 86400, 1000000) beside * or / where the OTHER operand is not a numeric literal
+  if (UNIT_FACTORS.has(value) && ts.isBinaryExpression(parent)) {
     const op = parent.operatorToken.kind;
     const isMulDiv =
       op === ts.SyntaxKind.AsteriskToken ||
@@ -340,6 +352,107 @@ export function isModuleSpecifierNode(node: ts.Node): boolean {
 
 export function staticStringValue(node: ts.Node): string | null {
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
+  return null;
+}
+
+export function templateSqlText(node: ts.TemplateExpression): string {
+  let out = node.head.text;
+  for (const span of node.templateSpans) {
+    out += `__expr__${span.literal.text}`;
+  }
+  return out;
+}
+
+function stripLeadingSqlComments(stmt: string): string {
+  let s = stmt.trimStart();
+  while (true) {
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n');
+      s = nl === -1 ? '' : s.slice(nl + 1).trimStart();
+    } else if (s.startsWith('/*')) {
+      const end = s.indexOf('*/', 2);
+      s = end === -1 ? '' : s.slice(end + 2).trimStart();
+    } else {
+      break;
+    }
+  }
+  return s.trimEnd();
+}
+
+function splitSqlStatements(sql: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        if (next === "'") i += 1;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        if (next === '"') i += 1;
+        else inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      i += 1;
+    } else if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === ';') {
+      const part = stripLeadingSqlComments(sql.slice(start, i));
+      if (part.length > 0) out.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = stripLeadingSqlComments(sql.slice(start));
+  if (tail.length > 0) out.push(tail);
+  return out;
+}
+
+export function findSqlViolation(text: string, allowReadOnly: boolean): string | null {
+  for (const stmt of splitSqlStatements(text)) {
+    if (SQL_MUTATING_RE.test(stmt)) {
+      return allowReadOnly
+        ? 'disallowed SQL statement in read-only SQLite exemption (only SELECT and PRAGMA query_only are allowed)'
+        : 'SQL statement found outside memory-core/src/store/**';
+    }
+    if (SQL_PRAGMA_RE.test(stmt)) {
+      if (allowReadOnly && SQL_ALLOWED_READONLY_PRAGMA_RE.test(stmt)) continue;
+      return allowReadOnly
+        ? 'disallowed PRAGMA in read-only SQLite exemption (only PRAGMA query_only is allowed)'
+        : 'SQL statement found outside memory-core/src/store/**';
+    }
+    if (SQL_SELECT_RE.test(stmt)) {
+      if (allowReadOnly) continue;
+      return 'SQL statement found outside memory-core/src/store/**';
+    }
+  }
   return null;
 }
 
