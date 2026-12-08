@@ -1,0 +1,11 @@
+{
+  "id": "olympus-m0-test13-truncation",
+  "name": "Olympus M0 Test 13 Truncation Probe",
+  "version": "0.1.0",
+  "description": "Milestone 0 Test 13 probe returning 50,000 characters with a numbered marker every 1,000 characters.",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}
