@@ -15,6 +15,7 @@ export const SQL_DRIVER_PACKAGES = new Set([
 ]);
 
 const DEFAULT_LIMITS_FALLBACK_CAP = 75;
+const UNIT_FACTORS = new Set([60, 100, 1_000, 1_024, 3_600, 86_400, 1_000_000]);
 
 export const toPosix = (p: string): string => p.split(sep).join('/');
 
@@ -260,8 +261,8 @@ export function isSafeNumericLiteral(node: ts.NumericLiteral, value: number, rel
     }
   }
 
-  // 3. Unit conversion factor beside * or / where the OTHER operand is not a numeric literal
-  if (ts.isBinaryExpression(parent)) {
+  // 3. Unit conversion factor (60, 100, 1000, 1024, 3600, 86400, 1000000) beside * or / where the OTHER operand is not a numeric literal
+  if (UNIT_FACTORS.has(value) && ts.isBinaryExpression(parent)) {
     const op = parent.operatorToken.kind;
     const isMulDiv =
       op === ts.SyntaxKind.AsteriskToken ||

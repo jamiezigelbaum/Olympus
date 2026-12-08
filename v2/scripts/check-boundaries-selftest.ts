@@ -293,6 +293,23 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
         },
       },
       {
+        rule: 9,
+        label: 'non-unit-factor multiplication (sleep(attempt * 2000))',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'packages/olympus/src/engine/bad-backoff.ts',
+            [
+              'declare function sleep(ms: number): Promise<void>;',
+              'export async function retry(attempt: number) {',
+              '  await sleep(attempt * 2000);',
+              '}',
+            ].join('\n') + '\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
         rule: 10,
         label: 'protected-file checksum mismatch and empty manifest',
         setup: (dir) => {
