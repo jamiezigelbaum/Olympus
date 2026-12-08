@@ -14,7 +14,10 @@
     "./conformance/connector": "./conformance/connector.ts",
     "./conformance/extractor": "./conformance/extractor.ts",
     "./conformance/credential-store": "./conformance/credential-store.ts",
-    "./conformance/surface-client": "./conformance/surface-client.ts"
+    "./conformance/surface-client": "./conformance/surface-client.ts",
+    "./conformance/verbs": "./conformance/verbs.ts",
+    "./conformance/queue": "./conformance/queue.ts",
+    "./conformance/sort-stage": "./conformance/sort-stage.ts"
   },
   "dependencies": {
     "js-yaml": "^4.1.0"
