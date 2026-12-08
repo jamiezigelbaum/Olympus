@@ -72,6 +72,7 @@ export function createLocalProvider(options: LocalProviderOptions): ModelProvide
     supervisor: options.supervisor,
     preflight: {
       kind: 'local',
+      proofLifetime: 'connection',
       check: (spec) => options.supervisor.checkAvailability(spec),
     },
   });

@@ -64,22 +64,30 @@ function verifyVeniceModelList(
   bodyText: string,
   spec: ModelSpec,
 ): TrustCheckResult {
-  const deny = (detail: string): TrustCheckResult => ({
+  const deny = (detail: string, retryable = false): TrustCheckResult => ({
     ok: false,
     reason: `${detail}; nothing was sent`,
+    retryable,
   });
   if (status < 200 || status >= 300) {
-    return deny(`Venice model list returned HTTP ${status} for "${spec.provider_model_id}"`);
+    const retryable = status === 429 || status >= 500;
+    return deny(
+      `Venice model list returned HTTP ${status} for "${spec.provider_model_id}"`,
+      retryable,
+    );
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(bodyText);
   } catch {
-    return deny(`Venice model list returned invalid JSON for "${spec.provider_model_id}"`);
+    return deny(
+      `Venice model list returned invalid JSON for "${spec.provider_model_id}"`,
+      true,
+    );
   }
   const data = (parsed as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) {
-    return deny(`Venice model list missing data array for "${spec.provider_model_id}"`);
+    return deny(`Venice model list missing data array for "${spec.provider_model_id}"`, true);
   }
   const found = data.find(
     (item): item is { id?: string; model_spec?: { privacy?: string } } =>
@@ -113,6 +121,7 @@ export function createVeniceProvider(options: VeniceProviderOptions): ModelProvi
       kind: 'http',
       path: '/models?type=all',
       method: 'GET',
+      proofLifetime: 'recheck',
       verify: verifyVeniceModelList,
     },
     extraChatBody: (spec) => ({

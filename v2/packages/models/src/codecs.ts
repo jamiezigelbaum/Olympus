@@ -1,13 +1,15 @@
 // Pure request/response codecs, strict sort parser, and prepared media validators.
 // Zero network calls, zero timers, zero provider names.
 
+import { readFile } from 'node:fs/promises';
 import {
   LEVEL_PRIVATE, LEVEL_SECURE, ModelCallError,
   type AnswerJobCitation, type AnswerJobInput, type EmbedJobInput, type Limits,
   type ModelCallErrorKind, type ModelJob, type ModelJobInputMap, type ModelJobOutputMap,
   type ModelSpec, type ModelSpendReport, type RerankJobInput, type RerankScore,
-  type SortJobInput, type SortJobOutput, type SortVerdict, type SortVerdictLevel,
-  type TranscribeJobOutput, type TranscribeSegment,
+  type SeeJobInput, type SortJobInput, type SortJobOutput, type SortVerdict,
+  type SortVerdictLevel, type TranscribeJobInput, type TranscribeJobOutput,
+  type TranscribeSegment,
 } from '@olympus/memory-core';
 
 export const FIXED_SEE_INSTRUCTION =
@@ -44,6 +46,7 @@ export interface HttpJobStep {
   readonly path: string;
   readonly payload: StepPayload;
   readonly fallbackInputChars: number;
+  readonly maxOutputTokens?: number;
   readonly audioSeconds?: number;
   readonly imageCount?: number;
   parseJson(data: unknown): StepParseResult;
@@ -136,6 +139,45 @@ export function validateImageMimeType(mimeType: string, spec: ModelSpec): string
     throw modelError('provider_error', spec, false, `Unsupported image mime_type "${mimeType}"`);
   }
   return normalized;
+}
+
+async function readLocalInputFile(filePath: string, spec: ModelSpec): Promise<Buffer> {
+  try {
+    return await readFile(filePath);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const msg = `Failed to read file for ${spec.short_name}: ${raw}`;
+    throw modelError('provider_error', spec, false, msg, err);
+  }
+}
+
+export async function prepareMedia<J extends ModelJob>(
+  job: J,
+  spec: ModelSpec,
+  input: ModelJobInputMap[J],
+  limits: Limits,
+): Promise<PreparedMedia> {
+  if (job === 'transcribe') {
+    const req = input as TranscribeJobInput;
+    const audioBytes = await readLocalInputFile(req.audio_path, spec);
+    const { durationSeconds } = validatePreparedWav(audioBytes, spec, limits, req.mime_type);
+    return { audioBytes, audioDurationSeconds: durationSeconds };
+  }
+  if (job === 'see') {
+    const req = input as SeeJobInput;
+    const imageMimeType = validateImageMimeType(req.mime_type, spec);
+    const imageBytes = req.image_bytes
+      ? Buffer.from(req.image_bytes)
+      : req.image_path
+        ? await readLocalInputFile(req.image_path, spec)
+        : null;
+    if (!imageBytes) {
+      throw modelError('provider_error', spec, false, 'See job requires image_bytes or image_path');
+    }
+    assertMaxImageBytes(imageBytes.byteLength, spec);
+    return { imageBytes, imageMimeType };
+  }
+  return {};
 }
 
 /** Validates lane L9 prepared WAV: 16 kHz mono 16-bit LE PCM, metadata stripped, <= row 66. */
@@ -299,6 +341,7 @@ function chatStep(
   fallbackInputChars: number,
   parseText: (text: string) => unknown,
   imageCount?: number,
+  maxOutputTokens?: number,
 ): HttpJobStep {
   return {
     path: '/chat/completions',
@@ -313,6 +356,7 @@ function chatStep(
       },
     },
     fallbackInputChars,
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(imageCount !== undefined ? { imageCount } : {}),
     parseJson(data) {
       const r = data as RawChat | null;
@@ -338,6 +382,29 @@ function chatStep(
       };
     },
   };
+}
+
+export function consumeSseLine(
+  raw: string,
+  step: HttpJobStep,
+  spec: ModelSpec,
+  acc: StreamAccumulator,
+): void {
+  const line = raw.trim();
+  if (!line.startsWith('data:')) {
+    return;
+  }
+  const payload = line.slice(line.indexOf(':') + 1).trim();
+  if (!payload || payload === '[DONE]') {
+    return;
+  }
+  let parsedPayload: unknown;
+  try {
+    parsedPayload = JSON.parse(payload);
+  } catch (err) {
+    throw modelError('bad_output', spec, false, 'Malformed SSE JSON', err);
+  }
+  step.parseSseEvent!(parsedPayload, acc);
 }
 
 /** Pure builder for OpenAI-compatible HTTP job plans shared across adapters. */
@@ -387,10 +454,18 @@ export function buildOpenAIJobPlan<J extends ModelJob>(
       ...(req.max_output_tokens !== undefined ? { max_tokens: req.max_output_tokens } : {}),
       messages: [{ role: 'system', content: req.system_prompt }, { role: 'user', content: usr }],
     };
-    const step = chatStep(spec, body, extras, req.system_prompt.length + usr.length, (text) => ({
-      text,
-      citations: extractCitations(text, req),
-    }));
+    const step = chatStep(
+      spec,
+      body,
+      extras,
+      req.system_prompt.length + usr.length,
+      (text) => ({
+        text,
+        citations: extractCitations(text, req),
+      }),
+      undefined,
+      req.max_output_tokens,
+    );
     return { steps: [step], assemble: (v) => v[0] as ModelJobOutputMap[J] };
   }
 

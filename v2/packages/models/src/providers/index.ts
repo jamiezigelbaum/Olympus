@@ -3,6 +3,7 @@
 import type { ModelProvider } from '@olympus/memory-core';
 import { createLocalProvider, localDescriptor, type LocalProviderOptions } from './local.ts';
 import { createServerProvider, serverDescriptor, type ServerProviderOptions } from './server.ts';
+import { createSpendGate, type SpendGate } from './spend-gate.ts';
 import {
   createTinfoilProvider,
   tinfoilDescriptor,
@@ -29,12 +30,14 @@ import {
 
 export {
   bindProviderRuntime,
+  createSpendGate,
   getProviderUnconfiguredReason,
   providerHasLedger,
   PRICING_QUIRK_KEYS,
   type AdmitContext,
   type PricingQuirkKey,
   type ProviderDescriptor,
+  type SpendGate,
 };
 export { createLocalProvider, localDescriptor, type LocalProviderOptions };
 export { createServerProvider, serverDescriptor, type ServerProviderOptions };

@@ -176,7 +176,7 @@ runModelProviderConformance(
 // --- Structural single-sender & Amendment 8 checks ---
 
 describe('Structural single-sender and limits invariants', () => {
-  test('only src/providers/transport.ts sends requests, uses timers, or writes to the spend ledger (excluding local-runner)', () => {
+  test('only transport.ts sends requests or uses timers, and only spend-gate.ts touches the spend ledger (excluding local-runner)', () => {
     const srcRoot = fileURLToPath(new URL('../src', import.meta.url));
     const files: string[] = [];
     const walk = (dir: string): void => {
@@ -217,9 +217,17 @@ describe('Structural single-sender and limits invariants', () => {
               }
             } else if (ts.isPropertyAccessExpression(node.expression)) {
               const prop = node.expression.name.text;
-              if (prop === 'fetch' || prop === 'request' || ledgerMethods.has(prop)) {
+              if (prop === 'fetch' || prop === 'request') {
                 violations.push(`${rel}: calls .${prop}() outside transport.ts`);
               }
+            }
+          }
+        }
+        if (rel !== 'providers/spend-gate.ts') {
+          if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+            const prop = node.expression.name.text;
+            if (ledgerMethods.has(prop)) {
+              violations.push(`${rel}: calls .${prop}() outside spend-gate.ts`);
             }
           }
         }

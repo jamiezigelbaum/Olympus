@@ -162,6 +162,7 @@ export function createTinfoilProvider(options: TinfoilProviderOptions): ModelPro
     pathPrefix: '/v1',
     preflight: {
       kind: 'attested',
+      proofLifetime: 'connection',
       getClient,
       isTrustFailure: (err) => err instanceof AttestationError || err instanceof ConfigurationError,
       formatTrustFailure: (err) => {

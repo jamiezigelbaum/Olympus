@@ -9,7 +9,11 @@ import {
 } from '@olympus/memory-core';
 import { cancelledError } from './codecs.ts';
 import {
-  bindProviderRuntime, getProviderUnconfiguredReason, isBilledProvider, providerHasLedger,
+  bindProviderRuntime,
+  createSpendGate,
+  getProviderUnconfiguredReason,
+  isBilledProvider,
+  providerHasLedger,
 } from './providers/index.ts';
 import { ModelsConfigError, type ModelsRegistry } from './registry.ts';
 
@@ -38,9 +42,11 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
   const spendBucket = options.spendBucket ?? DEFAULT_SPEND_BUCKET;
   const now = options.now ?? Date.now;
 
+  const spendGate = createSpendGate({ limits, now });
+
   const providerMap = new Map<string, ModelProvider>();
   for (const raw of options.providers) {
-    const bound = bindProviderRuntime(raw, { limits, spending, spendBucket, now });
+    const bound = bindProviderRuntime(raw, { limits, spending, spendBucket, now, spendGate });
     providerMap.set(bound.providerId, bound);
     if (
       isBilledProvider(bound.providerId) &&

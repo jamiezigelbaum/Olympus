@@ -1,21 +1,44 @@
-// Single request sender for @olympus/models (L3 step-back).
+// Single request sender for @olympus/models (L3 step-back + fix round).
 // Sole file in src/ that sends network requests, runs preflight/trust checks,
-// meters billed requests to the ledger, arms stream stall timers, or builds media bodies.
+// arms stall timers, or builds media bodies. Spend accounting lives in spend-gate.ts.
 
-import { readFile } from 'node:fs/promises';
 import {
   isModelCallError,
-  type EmbedJobInput, type EmbedOutputItem, type Limits, type ModelAvailability,
-  type ModelCallOptions, type ModelJob, type ModelJobInputMap, type ModelJobOutputMap,
-  type ModelProvider, type ModelRunResult, type ModelSpec, type ModelSpendReport,
-  type ModelTrustKind, type SeeJobInput, type TranscribeJobInput,
+  type EmbedJobInput,
+  type EmbedOutputItem,
+  type ModelAvailability,
+  type ModelCallOptions,
+  type ModelJob,
+  type ModelJobInputMap,
+  type ModelJobOutputMap,
+  type ModelProvider,
+  type ModelRunResult,
+  type ModelSpec,
+  type ModelSpendReport,
+  type ModelTrustKind,
 } from '@olympus/memory-core';
 import {
-  FIXED_AUDIO_FILENAME, FIXED_AUDIO_MIME, assertMaxImageBytes, buildEmbedBatches,
-  buildOpenAIJobPlan, cancelledError, modelError, readNonNegativeQuirk, validateImageMimeType,
-  validatePreparedWav, type HttpJobPlan, type HttpJobStep, type PreparedMedia,
-  type StepParseResult, type StreamAccumulator, type TokenUsage,
+  FIXED_AUDIO_FILENAME,
+  FIXED_AUDIO_MIME,
+  buildEmbedBatches,
+  buildOpenAIJobPlan,
+  cancelledError,
+  consumeSseLine,
+  modelError,
+  prepareMedia,
+  type HttpJobPlan,
+  type HttpJobStep,
+  type StepParseResult,
+  type StreamAccumulator,
+  type TokenUsage,
 } from '../codecs.ts';
+import {
+  attachSpend,
+  computeStepSpend,
+  createSpendGate,
+  mergeSpend,
+  type SpendReservation,
+} from './spend-gate.ts';
 import type { BillingBinding, ProviderAdapter } from './types.ts';
 
 const DEFAULT_SPEND_BUCKET = 'providers';
@@ -29,14 +52,21 @@ interface InternalMeta {
   readonly unconfiguredReason?: string;
   readonly hasLedger: boolean;
 }
+
 interface TransportProvider extends ModelProvider {
   readonly [INTERNAL_META]: InternalMeta;
   readonly [INTERNAL_BIND]: (binding: BillingBinding) => ModelProvider;
 }
+
 type PreflightOutcome =
   | { readonly status: 'reachable'; readonly verifiedTrustKind: ModelTrustKind }
   | { readonly status: 'unavailable'; readonly reason: string }
-  | { readonly status: 'trust_mismatch'; readonly reason: string };
+  | { readonly status: 'failed'; readonly reason: string; readonly retryable: boolean };
+
+interface PreflightRecord {
+  readonly verifiedTrustKind: ModelTrustKind;
+  readonly verifiedAtMs: number;
+}
 
 interface EndpointConfig {
   readonly baseUrl: string;
@@ -46,12 +76,28 @@ interface EndpointConfig {
   readonly redirectError?: boolean;
 }
 
-const utcDay = (ms: number): string => new Date(ms).toISOString().split('T')[0]!;
+interface BodyReadBase {
+  readonly job: ModelJob;
+  readonly spec: ModelSpec;
+  readonly reqStartedMs: number;
+  readonly firstByteStallMs: number;
+  readonly streamStallMs: number;
+  readonly reqAc: AbortController;
+  readonly signal?: AbortSignal;
+}
+
+interface BodyReadOptions extends BodyReadBase {
+  readonly onChunk: (chunkText: string) => void;
+  readonly onProgress?: () => void;
+}
+
 const specKey = (s: ModelSpec): string =>
   `${s.short_name}\0${s.provider_model_id}\0${s.trust_kind}`;
 
 function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
-  if (typeof timer === 'object' && 'unref' in timer) timer.unref();
+  if (typeof timer === 'object' && 'unref' in timer) {
+    timer.unref();
+  }
 }
 
 function errMsg(err: unknown, apiKey?: string): string {
@@ -69,65 +115,32 @@ function isLoopbackUrl(rawUrl: string): boolean {
   }
 }
 
-function attachSpend(err: ReturnType<typeof modelError>, spend?: ModelSpendReport) {
-  if (!spend) return err;
-  const spec = { provider: err.provider, short_name: err.model_short_name } as ModelSpec;
-  return modelError(err.kind, spec, err.retryable, err.message, err.cause, spend);
-}
-
-function computeStepSpend(
-  spec: ModelSpec,
-  billed: boolean,
-  bucket: string,
-  m: {
-    readonly usage?: TokenUsage;
-    readonly fallbackInputChars: number;
-    readonly fallbackOutputChars: number;
-    readonly audioSeconds?: number;
-    readonly imageCount?: number;
-  },
-): ModelSpendReport {
-  const inTok =
-    m.usage?.inputTokens ?? (billed ? Math.max(1, Math.ceil(m.fallbackInputChars / 2)) : undefined);
-  const outTok =
-    m.usage?.outputTokens ??
-    (billed && m.fallbackOutputChars > 0 ? Math.ceil(m.fallbackOutputChars / 2) : undefined);
-  const meta = {
-    ...(inTok !== undefined ? { input_tokens: inTok } : {}),
-    ...(outTok !== undefined ? { output_tokens: outTok } : {}),
-    ...(m.audioSeconds !== undefined ? { audio_seconds: m.audioSeconds } : {}),
-    ...(m.imageCount !== undefined ? { image_count: m.imageCount } : {}),
-  };
-  if (!billed) return { bucket, cost_microusd: 0, ...meta };
-  const inRate = readNonNegativeQuirk(spec, 'pricing_microusd_per_1m_in') ?? 0;
-  const outRate = readNonNegativeQuirk(spec, 'pricing_microusd_per_1m_out') ?? 0;
-  const audioRate = readNonNegativeQuirk(spec, 'pricing_microusd_per_audio_second') ?? 0;
-  const imageRate = readNonNegativeQuirk(spec, 'pricing_microusd_per_image') ?? 0;
-  const callRate = readNonNegativeQuirk(spec, 'pricing_microusd_per_call') ?? 0;
-  const raw =
-    ((inTok ?? 0) * inRate + (outTok ?? 0) * outRate) / 1_000_000 +
-    (m.audioSeconds ?? 0) * audioRate +
-    (m.imageCount ?? 0) * imageRate +
-    callRate;
-  return { bucket, cost_microusd: Math.max(1, Math.ceil(raw)), ...meta };
-}
-
-function mergeSpend(base: ModelSpendReport | undefined, d: ModelSpendReport): ModelSpendReport {
-  if (!base) return d;
-  const add = (a?: number, b?: number) =>
-    a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
-  const inT = add(base.input_tokens, d.input_tokens);
-  const outT = add(base.output_tokens, d.output_tokens);
-  const aud = add(base.audio_seconds, d.audio_seconds);
-  const img = add(base.image_count, d.image_count);
-  return {
-    bucket: d.bucket,
-    cost_microusd: base.cost_microusd + d.cost_microusd,
-    ...(inT !== undefined ? { input_tokens: inT } : {}),
-    ...(outT !== undefined ? { output_tokens: outT } : {}),
-    ...(aud !== undefined ? { audio_seconds: aud } : {}),
-    ...(img !== undefined ? { image_count: img } : {}),
-  };
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  abortSignal: AbortSignal,
+  onAbort?: () => void,
+): Promise<T> {
+  promise.catch(() => undefined);
+  let listener: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_, reject) => {
+    const fire = (): void => {
+      onAbort?.();
+      reject(abortSignal.reason);
+    };
+    if (abortSignal.aborted) {
+      fire();
+      return;
+    }
+    listener = fire;
+    abortSignal.addEventListener('abort', fire, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (listener) {
+      abortSignal.removeEventListener('abort', listener);
+    }
+  }
 }
 
 /** Sole media-request FormData builder: fixed filename & mime, zero metadata. */
@@ -139,64 +152,46 @@ function buildMediaAudioForm(modelId: string, wavBytes: Buffer): FormData {
   return form;
 }
 
-async function readLocalInputFile(filePath: string, spec: ModelSpec): Promise<Buffer> {
-  try {
-    return await readFile(filePath);
-  } catch (err) {
-    const msg = `Failed to read file for ${spec.short_name}: ${errMsg(err)}`;
-    throw modelError('provider_error', spec, false, msg, err);
-  }
+function firstByteStallMessage(job: ModelJob, spec: ModelSpec, waitMs: number): string {
+  return (
+    `Model request stalled waiting for first byte on "${job}" ` +
+    `(${spec.provider}/${spec.short_name}) after ${waitMs}ms`
+  );
 }
 
-async function prepareMedia<J extends ModelJob>(
-  job: J,
-  spec: ModelSpec,
-  input: ModelJobInputMap[J],
-  limits: Limits,
-): Promise<PreparedMedia> {
-  if (job === 'transcribe') {
-    const req = input as TranscribeJobInput;
-    const audioBytes = await readLocalInputFile(req.audio_path, spec);
-    const { durationSeconds } = validatePreparedWav(audioBytes, spec, limits, req.mime_type);
-    return { audioBytes, audioDurationSeconds: durationSeconds };
-  }
-  if (job === 'see') {
-    const req = input as SeeJobInput;
-    const imageMimeType = validateImageMimeType(req.mime_type, spec);
-    const imageBytes = req.image_bytes
-      ? Buffer.from(req.image_bytes)
-      : req.image_path
-        ? await readLocalInputFile(req.image_path, spec)
-        : null;
-    if (!imageBytes) {
-      throw modelError('provider_error', spec, false, 'See job requires image_bytes or image_path');
-    }
-    assertMaxImageBytes(imageBytes.byteLength, spec);
-    return { imageBytes, imageMimeType };
-  }
-  return {};
+function betweenBytesStallMessage(job: ModelJob, spec: ModelSpec, waitMs: number): string {
+  return (
+    `Model response stalled between bytes on "${job}" ` +
+    `(${spec.provider}/${spec.short_name}) after ${waitMs}ms`
+  );
 }
 
-/** Sole place in the package where MODEL_STREAM_STALL_MS is armed (event streams only). */
-async function readSseStream(
-  res: Response,
-  step: HttpJobStep,
-  stallMs: number,
-  job: ModelJob,
-  spec: ModelSpec,
-  signal?: AbortSignal,
-  onProgress?: () => void,
-): Promise<{ readonly parsed: StepParseResult; readonly outputChars: number }> {
-  if (!step.parseSseEvent || !step.finalizeSse) {
-    throw modelError('bad_output', spec, false, `${spec.short_name}: unexpected stream`);
+/** Single body reader loop for every content response (SSE streams and JSON/text bodies). */
+async function readResponseBody(res: Response, opts: BodyReadOptions): Promise<void> {
+  if (!res.body) {
+    return;
   }
-  const reader = res.body!.getReader();
+  const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  const acc: StreamAccumulator = { text: '' };
-  let buf = '';
+  let gotFirstByte = false;
 
   async function nextChunk() {
-    if (signal?.aborted) throw cancelledError(spec, signal.reason);
+    if (opts.signal?.aborted) {
+      throw cancelledError(opts.spec, opts.signal.reason);
+    }
+    const waitMs = gotFirstByte
+      ? opts.streamStallMs
+      : Math.max(0, opts.firstByteStallMs - (Date.now() - opts.reqStartedMs));
+    const stallMsg = gotFirstByte
+      ? betweenBytesStallMessage(opts.job, opts.spec, opts.streamStallMs)
+      : firstByteStallMessage(opts.job, opts.spec, opts.firstByteStallMs);
+    if (!gotFirstByte && waitMs === 0) {
+      const err = modelError('stalled', opts.spec, true, stallMsg);
+      opts.reqAc.abort(err);
+      await reader.cancel(err).catch(() => undefined);
+      throw err;
+    }
+
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     let guardErr: ReturnType<typeof modelError> | null = null;
@@ -204,63 +199,101 @@ async function readSseStream(
       const cancelWith = (err: ReturnType<typeof modelError>): void => {
         guardErr = err;
         reject(err);
+        opts.reqAc.abort(err);
         void reader.cancel(err).catch(() => undefined);
       };
-      const stallMsg =
-        `Model stream stalled on "${job}" (${spec.provider}/${spec.short_name}) after ${stallMs}ms`;
-      timer = setTimeout(() => cancelWith(modelError('stalled', spec, true, stallMsg)), stallMs);
+      timer = setTimeout(
+        () => cancelWith(modelError('stalled', opts.spec, true, stallMsg)),
+        waitMs,
+      );
       unrefTimer(timer);
-      onAbort = () => cancelWith(cancelledError(spec, signal?.reason));
-      signal?.addEventListener('abort', onAbort, { once: true });
+      onAbort = () => cancelWith(cancelledError(opts.spec, opts.signal?.reason));
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
     });
+
     try {
       const readPromise = reader.read();
       readPromise.catch(() => undefined);
-      const res = await Promise.race([readPromise, guard]);
-      if (guardErr) throw guardErr;
-      return res;
+      const chunk = await Promise.race([readPromise, guard]);
+      if (guardErr) {
+        throw guardErr;
+      }
+      return chunk;
     } catch (err) {
-      if (signal?.aborted) throw cancelledError(spec, signal.reason);
-      if (guardErr) throw guardErr;
-      if (isModelCallError(err)) throw err;
-      throw modelError('provider_error', spec, true, `Stream: ${errMsg(err)}`, err);
+      if (opts.signal?.aborted) {
+        throw cancelledError(opts.spec, opts.signal.reason);
+      }
+      if (guardErr) {
+        throw guardErr;
+      }
+      if (isModelCallError(err)) {
+        throw err;
+      }
+      throw modelError('provider_error', opts.spec, true, `Stream: ${errMsg(err)}`, err);
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener('abort', onAbort);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      if (onAbort) {
+        opts.signal?.removeEventListener('abort', onAbort);
+      }
     }
   }
 
   try {
     while (true) {
       const { done, value } = await nextChunk();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(line.indexOf(':') + 1).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let parsedPayload: unknown;
-        try {
-          parsedPayload = JSON.parse(payload);
-        } catch (err) {
-          throw modelError('bad_output', spec, false, 'Malformed SSE JSON', err);
+      if (done) {
+        const tail = decoder.decode();
+        if (tail) {
+          opts.onChunk(tail);
         }
-        step.parseSseEvent(parsedPayload, acc);
+        break;
       }
-      onProgress?.();
-      if (signal?.aborted) {
-        await reader.cancel(signal.reason).catch(() => undefined);
-        throw cancelledError(spec, signal.reason);
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      gotFirstByte = true;
+      opts.onChunk(decoder.decode(value, { stream: true }));
+      opts.onProgress?.();
+      if (opts.signal?.aborted) {
+        opts.reqAc.abort(opts.signal.reason);
+        await reader.cancel(opts.signal.reason).catch(() => undefined);
+        throw cancelledError(opts.spec, opts.signal.reason);
       }
     }
-    return { parsed: step.finalizeSse(acc), outputChars: acc.text.length };
   } finally {
     reader.releaseLock();
   }
+}
+
+async function readSseBody(
+  res: Response,
+  step: HttpJobStep,
+  base: BodyReadBase,
+  onProgress?: () => void,
+): Promise<{ readonly parsed: StepParseResult; readonly outputChars: number }> {
+  if (!step.parseSseEvent || !step.finalizeSse) {
+    throw modelError('bad_output', base.spec, false, `${base.spec.short_name}: unexpected stream`);
+  }
+  const acc: StreamAccumulator = { text: '' };
+  let buf = '';
+  await readResponseBody(res, {
+    ...base,
+    onProgress,
+    onChunk(chunkText) {
+      buf += chunkText;
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const raw of lines) {
+        consumeSseLine(raw, step, base.spec, acc);
+      }
+    },
+  });
+  if (buf.trim().length > 0) {
+    consumeSseLine(buf, step, base.spec, acc);
+  }
+  return { parsed: step.finalizeSse(acc), outputChars: acc.text.length };
 }
 
 export function createTransportProvider(
@@ -275,19 +308,27 @@ export function createTransportProvider(
     adapter.spendBucket ??
     (billed ? DEFAULT_SPEND_BUCKET : LOCAL_SPEND_BUCKET);
   const now = binding?.now ?? Date.now;
-  const preflightState = new Map<string, ModelTrustKind>();
+  const spendGate = binding?.spendGate ?? createSpendGate({ limits, now });
+  const preflightState = new Map<string, PreflightRecord>();
 
-  function verifyTrust(spec: ModelSpec, verified: ModelTrustKind): PreflightOutcome {
+  function verifyTrust(
+    spec: ModelSpec,
+    verified: ModelTrustKind,
+    verifiedAtMs: number,
+  ): PreflightOutcome {
     if (verified !== spec.trust_kind) {
+      preflightState.delete(specKey(spec));
       const msg = `${spec.provider} verified "${verified}", not "${spec.trust_kind}"`;
-      return { status: 'trust_mismatch', reason: `${msg}; nothing was sent` };
+      return { status: 'failed', reason: `${msg}; nothing was sent`, retryable: false };
     }
-    preflightState.set(specKey(spec), verified);
+    preflightState.set(specKey(spec), { verifiedTrustKind: verified, verifiedAtMs });
     return { status: 'reachable', verifiedTrustKind: verified };
   }
 
   async function runPreflight(spec: ModelSpec, signal?: AbortSignal): Promise<PreflightOutcome> {
-    if (signal?.aborted) throw cancelledError(spec, signal.reason);
+    if (signal?.aborted) {
+      throw cancelledError(spec, signal.reason);
+    }
     if (!adapter.configured) {
       const fallback = `Provider "${adapter.descriptor.providerId}" not configured`;
       return { status: 'unavailable', reason: adapter.unconfiguredReason ?? fallback };
@@ -298,12 +339,13 @@ export function createTransportProvider(
       if (!check.available) {
         return { status: 'unavailable', reason: check.reason ?? 'Local runner unavailable' };
       }
-      return verifyTrust(spec, 'local');
+      return verifyTrust(spec, 'local', now());
     }
 
     const timeoutMs = limits.MODEL_CONNECT_TIMEOUT_MS;
     const ac = new AbortController();
     let timedOut = false;
+    let headersArrived = false;
     const onAbort = (): void => ac.abort(signal?.reason);
     signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
@@ -313,31 +355,53 @@ export function createTransportProvider(
     unrefTimer(timer);
 
     try {
+      const checkedAtMs = now();
       if (plan.kind === 'attested') {
-        const abortRace = new Promise<never>((_, rej) => {
-          ac.signal.addEventListener('abort', () => rej(ac.signal.reason), { once: true });
-        });
-        await Promise.race([plan.getClient().ready(), abortRace]);
-        if (signal?.aborted) throw cancelledError(spec, signal.reason);
-        return verifyTrust(spec, 'sealed_hardware');
+        await raceWithAbort(plan.getClient().ready(), ac.signal);
+        if (signal?.aborted) {
+          throw cancelledError(spec, signal.reason);
+        }
+        return verifyTrust(spec, 'sealed_hardware', checkedAtMs);
       }
+
       const fetchFn = adapter.fetchImpl ?? fetch;
       const url = `${(adapter.baseUrl ?? '').replace(/\/+$/, '')}${plan.path}`;
       const headers: Record<string, string> = adapter.apiKey
         ? { Authorization: `Bearer ${adapter.apiKey}` }
         : {};
       const res = await fetchFn(url, { method: plan.method, headers, signal: ac.signal });
-      const bodyText = await res.text();
-      if (signal?.aborted) throw cancelledError(spec, signal.reason);
+      headersArrived = true;
+      const bodyText = await raceWithAbort(res.text(), ac.signal, () => {
+        void res.body?.cancel(ac.signal.reason).catch(() => undefined);
+      });
+      if (signal?.aborted) {
+        throw cancelledError(spec, signal.reason);
+      }
+
       const trust = plan.verify(res.status, bodyText, spec);
-      return trust.ok
-        ? verifyTrust(spec, trust.verifiedTrustKind)
-        : { status: 'trust_mismatch', reason: trust.reason };
+      if (!trust.ok) {
+        preflightState.delete(specKey(spec));
+        return {
+          status: 'failed',
+          reason: trust.reason,
+          retryable: trust.retryable === true,
+        };
+      }
+      return verifyTrust(spec, trust.verifiedTrustKind, checkedAtMs);
     } catch (err) {
-      if (signal?.aborted) throw cancelledError(spec, signal.reason);
+      preflightState.delete(specKey(spec));
+      if (signal?.aborted) {
+        throw cancelledError(spec, signal.reason);
+      }
+      if (headersArrived) {
+        const reason = timedOut
+          ? `${spec.provider} preflight body timed out after ${timeoutMs}ms`
+          : `${spec.provider} preflight body failed: ${errMsg(err, adapter.apiKey)}`;
+        return { status: 'failed', reason, retryable: true };
+      }
       if (plan.kind === 'attested' && plan.isTrustFailure(err)) {
         const reason = errMsg(new Error(plan.formatTrustFailure(err)), adapter.apiKey);
-        return { status: 'trust_mismatch', reason };
+        return { status: 'failed', reason, retryable: false };
       }
       const reason = timedOut
         ? `${spec.provider} preflight timed out after ${timeoutMs}ms`
@@ -350,34 +414,27 @@ export function createTransportProvider(
   }
 
   async function ensurePreflight(spec: ModelSpec, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) throw cancelledError(spec, signal.reason);
-    if (preflightState.get(specKey(spec)) === spec.trust_kind) return;
+    if (signal?.aborted) {
+      throw cancelledError(spec, signal.reason);
+    }
+    const cached = preflightState.get(specKey(spec));
+    const ages = adapter.preflight.proofLifetime === 'recheck';
+    const ageMs = cached ? now() - cached.verifiedAtMs : -1;
+    const fresh =
+      cached !== undefined &&
+      cached.verifiedTrustKind === spec.trust_kind &&
+      (!ages || (ageMs >= 0 && ageMs < limits.MODEL_TRUST_RECHECK_MS));
+    if (fresh) {
+      return;
+    }
     const outcome = await runPreflight(spec, signal);
-    if (outcome.status === 'reachable') return;
+    if (outcome.status === 'reachable') {
+      return;
+    }
     if (outcome.status === 'unavailable') {
       throw modelError('unavailable', spec, true, outcome.reason);
     }
-    throw modelError('provider_error', spec, false, outcome.reason);
-  }
-
-  async function checkCapIfBilled(
-    spec: ModelSpec,
-    signal: AbortSignal | undefined,
-    totalSpend: ModelSpendReport | undefined,
-  ): Promise<void> {
-    if (!billed) return;
-    if (!spending) {
-      const msg = `ModelSpendLedger is required for billed provider "${spec.provider}"`;
-      throw modelError('provider_error', spec, false, msg, undefined, totalSpend);
-    }
-    const day = utcDay(now());
-    const cap = await spending.checkDailyCap(spendBucket, day);
-    if (signal?.aborted) throw cancelledError(spec, signal.reason, totalSpend);
-    const limit = cap.cap_microusd ?? limits.PROVIDER_DAILY_CAP_MICROUSD;
-    if (!cap.allowed || cap.spent_microusd >= limit) {
-      const msg = `Daily cap reached (${cap.spent_microusd}/${limit} microUSD on ${day})`;
-      throw modelError('cap_reached', spec, false, msg, undefined, totalSpend);
-    }
+    throw modelError('provider_error', spec, outcome.retryable, outcome.reason);
   }
 
   async function executeHttpPlan<J extends ModelJob>(
@@ -394,8 +451,9 @@ export function createTransportProvider(
     let totalSpend: ModelSpendReport | undefined;
 
     for (const step of plan.steps) {
-      if (signal?.aborted) throw cancelledError(spec, signal.reason, totalSpend);
-      await checkCapIfBilled(spec, signal, totalSpend);
+      if (signal?.aborted) {
+        throw cancelledError(spec, signal.reason, totalSpend);
+      }
 
       const url = ep.pathPrefix
         ? `${ep.pathPrefix}${step.path}`
@@ -411,24 +469,79 @@ export function createTransportProvider(
         body = buildMediaAudioForm(step.payload.modelId, step.payload.wavBytes);
       }
 
+      let reservation: SpendReservation | null = null;
+      if (billed) {
+        if (!spending) {
+          const msg = `ModelSpendLedger is required for billed provider "${spec.provider}"`;
+          throw modelError('provider_error', spec, false, msg, undefined, totalSpend);
+        }
+        const estimate = computeStepSpend(spec, true, spendBucket, {
+          fallbackInputChars: step.fallbackInputChars,
+          fallbackOutputChars: 0,
+          estimatedOutputTokens: step.maxOutputTokens,
+          audioSeconds: step.audioSeconds,
+          imageCount: step.imageCount,
+        });
+        reservation = await spendGate.admit({
+          bucket: spendBucket,
+          ledger: spending,
+          spec,
+          estimateMicrousd: estimate.cost_microusd,
+          signal,
+          priorSpend: totalSpend,
+        });
+      }
+
       let stepUsage: TokenUsage | undefined;
       let stepOutChars = 0;
       let stepAudioSec = step.audioSeconds;
       let stepError: ReturnType<typeof modelError> | null = null;
       let stepVal: unknown;
 
+      const reqAc = new AbortController();
+      const onCallerAbort = (): void => reqAc.abort(signal?.reason);
+      signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+      const firstByteStallMs = limits.MODEL_FIRST_BYTE_STALL_MS;
+      const streamStallMs = limits.MODEL_STREAM_STALL_MS;
+      const reqStartedMs = Date.now();
+      const bodyReadBase: BodyReadBase = {
+        job,
+        spec,
+        reqStartedMs,
+        firstByteStallMs,
+        streamStallMs,
+        reqAc,
+        signal,
+      };
+      let firstByteTimedOut = false;
+      let firstByteTimer: ReturnType<typeof setTimeout> | undefined;
+
       try {
         let res: Response;
+        firstByteTimer = setTimeout(() => {
+          firstByteTimedOut = true;
+          reqAc.abort(new Error(`First-byte stall after ${firstByteStallMs}ms`));
+        }, firstByteStallMs);
+        unrefTimer(firstByteTimer);
+
         try {
-          res = await ep.fetchFn(url, {
+          const reqInit: RequestInit = {
             method: 'POST',
             headers,
             body,
-            signal,
+            signal: reqAc.signal,
             ...(ep.redirectError ? { redirect: 'error' as const } : {}),
-          });
+          };
+          res = await raceWithAbort(ep.fetchFn(url, reqInit), reqAc.signal);
         } catch (err) {
-          if (signal?.aborted) throw cancelledError(spec, signal.reason);
+          if (signal?.aborted) {
+            throw cancelledError(spec, signal.reason);
+          }
+          if (firstByteTimedOut) {
+            const msg = firstByteStallMessage(job, spec, firstByteStallMs);
+            throw modelError('stalled', spec, true, msg, err);
+          }
           if (adapter.preflight.kind === 'attested' && adapter.preflight.isTrustFailure(err)) {
             const msg = errMsg(new Error(adapter.preflight.formatTrustFailure(err)), ep.apiKey);
             throw modelError('provider_error', spec, false, msg, err);
@@ -436,45 +549,82 @@ export function createTransportProvider(
           preflightState.delete(key);
           const msg = `${spec.provider} dropped: ${errMsg(err, ep.apiKey)}`;
           throw modelError('provider_error', spec, true, msg, err);
+        } finally {
+          if (firstByteTimer !== undefined) {
+            clearTimeout(firstByteTimer);
+            firstByteTimer = undefined;
+          }
         }
 
         if (!res.ok) {
-          const detail = errMsg(new Error((await res.text().catch(() => '')).trim()), ep.apiKey);
+          let errBody = '';
+          try {
+            await readResponseBody(res, {
+              ...bodyReadBase,
+              onChunk(chunk) {
+                errBody += chunk;
+              },
+            });
+          } catch (readErr) {
+            if (signal?.aborted) {
+              throw cancelledError(spec, signal.reason);
+            }
+            void readErr;
+          }
+          const detail = errMsg(new Error(errBody.trim()), ep.apiKey);
           const retry = res.status === 429 || res.status >= 500;
           const msg = `${spec.provider} HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
           throw modelError('provider_error', spec, retry, msg);
         }
 
-        if ((res.headers.get('content-type') ?? '').includes('text/event-stream') && res.body) {
-          const s = await readSseStream(
-            res, step, limits.MODEL_STREAM_STALL_MS, job, spec, signal, callOptions?.onProgress,
-          );
+        const isSse = (res.headers.get('content-type') ?? '').includes('text/event-stream');
+        if (isSse && res.body) {
+          const s = await readSseBody(res, step, bodyReadBase, callOptions?.onProgress);
           stepVal = s.parsed.value;
           stepUsage = s.parsed.usage;
           stepOutChars = s.parsed.outputChars ?? s.outputChars;
-          if (s.parsed.audioSeconds !== undefined) stepAudioSec = s.parsed.audioSeconds;
+          if (s.parsed.audioSeconds !== undefined) {
+            stepAudioSec = s.parsed.audioSeconds;
+          }
         } else {
+          let rawText = '';
+          await readResponseBody(res, {
+            ...bodyReadBase,
+            onChunk(chunk) {
+              rawText += chunk;
+            },
+          });
           let data: unknown;
           try {
-            data = await res.json();
+            data = JSON.parse(rawText);
           } catch (err) {
-            if (signal?.aborted) throw cancelledError(spec, signal.reason);
-            const isSyntax = err instanceof SyntaxError;
-            const kind = isSyntax ? 'bad_output' : 'provider_error';
-            throw modelError(kind, spec, !isSyntax, errMsg(err), err);
+            if (signal?.aborted) {
+              throw cancelledError(spec, signal.reason);
+            }
+            throw modelError('bad_output', spec, false, errMsg(err), err);
           }
           const parsed = step.parseJson(data);
           stepVal = parsed.value;
           stepUsage = parsed.usage;
           stepOutChars = parsed.outputChars ?? 0;
-          if (parsed.audioSeconds !== undefined) stepAudioSec = parsed.audioSeconds;
+          if (parsed.audioSeconds !== undefined) {
+            stepAudioSec = parsed.audioSeconds;
+          }
           callOptions?.onProgress?.();
         }
       } catch (err) {
-        if (signal?.aborted) stepError = cancelledError(spec, signal.reason);
-        else if (isModelCallError(err)) stepError = err;
-        else stepError = modelError('provider_error', spec, false, errMsg(err, ep.apiKey), err);
+        if (signal?.aborted) {
+          stepError = cancelledError(spec, signal.reason);
+        } else if (isModelCallError(err)) {
+          stepError = err;
+        } else {
+          stepError = modelError('provider_error', spec, false, errMsg(err, ep.apiKey), err);
+        }
       } finally {
+        if (firstByteTimer !== undefined) {
+          clearTimeout(firstByteTimer);
+        }
+        signal?.removeEventListener('abort', onCallerAbort);
         const stepSpend = computeStepSpend(spec, billed, spendBucket, {
           usage: stepUsage,
           fallbackInputChars: step.fallbackInputChars,
@@ -483,24 +633,24 @@ export function createTransportProvider(
           imageCount: step.imageCount,
         });
         totalSpend = mergeSpend(totalSpend, stepSpend);
-        if (billed && spending) {
+        if (reservation !== null) {
           const units =
             (stepSpend.input_tokens ?? 0) +
             (stepSpend.output_tokens ?? 0) +
             (stepSpend.audio_seconds ?? 0) +
             (stepSpend.image_count ?? 0);
-          await spending.recordSpend({
-            bucket: spendBucket,
+          await spendGate.settle(reservation, {
             job,
             model_short_name: spec.short_name,
-            day_utc: utcDay(now()),
             cost_microusd: stepSpend.cost_microusd,
             units,
           });
         }
       }
 
-      if (stepError) throw attachSpend(stepError, totalSpend);
+      if (stepError) {
+        throw attachSpend(stepError, totalSpend);
+      }
       values.push(stepVal);
     }
 
@@ -541,7 +691,9 @@ export function createTransportProvider(
       callOptions?: ModelCallOptions,
     ): Promise<ModelRunResult<J>> {
       const signal = callOptions?.signal;
-      if (signal?.aborted) throw cancelledError(spec, signal.reason);
+      if (signal?.aborted) {
+        throw cancelledError(spec, signal.reason);
+      }
       const started = Date.now();
       await ensurePreflight(spec, signal);
       const media = await prepareMedia(job, spec, input, limits);
@@ -554,7 +706,9 @@ export function createTransportProvider(
             }
             const vectors: EmbedOutputItem[] = [];
             for (const batch of buildEmbedBatches(input as EmbedJobInput, spec)) {
-              if (signal?.aborted) throw cancelledError(spec, signal.reason);
+              if (signal?.aborted) {
+                throw cancelledError(spec, signal.reason);
+              }
               if (!handle.isAlive()) {
                 preflightState.delete(specKey(spec));
                 throw modelError('provider_error', spec, true, 'Local embed runner exited');
@@ -577,7 +731,9 @@ export function createTransportProvider(
             }
             const plan = buildOpenAIJobPlan(job, spec, input, limits, media);
             const ep: EndpointConfig = {
-              baseUrl: handle.baseUrl, apiKey: handle.apiKey, fetchFn: adapter.fetchImpl ?? fetch,
+              baseUrl: handle.baseUrl,
+              apiKey: handle.apiKey,
+              fetchFn: adapter.fetchImpl ?? fetch,
             };
             return await executeHttpPlan(job, spec, plan, ep, started, callOptions);
           }
@@ -614,7 +770,9 @@ export function bindProviderRuntime(
 
 export function getProviderUnconfiguredReason(provider: ModelProvider): string | null {
   const meta = (provider as Partial<TransportProvider>)[INTERNAL_META];
-  if (!meta || meta.configured) return null;
+  if (!meta || meta.configured) {
+    return null;
+  }
   return meta.unconfiguredReason ?? `Provider "${provider.providerId}" is not configured`;
 }
 

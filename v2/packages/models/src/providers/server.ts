@@ -56,6 +56,7 @@ export function createServerProvider(options: ServerProviderOptions): ModelProvi
       kind: 'http',
       path: '/models',
       method: 'GET',
+      proofLifetime: 'connection',
       verify: () => ({ ok: true, verifiedTrustKind: 'provider_promise' }),
     },
   });

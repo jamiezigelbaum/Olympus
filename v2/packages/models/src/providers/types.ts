@@ -12,6 +12,7 @@ import type {
 } from '@olympus/memory-core';
 import { readNonNegativeQuirk, type HttpJobPlan, type PreparedMedia } from '../codecs.ts';
 import type { LocalRunnerSupervisor } from '../local-runner/supervisor.ts';
+import type { SpendGate } from './spend-gate.ts';
 
 export interface AdmitContext {
   readonly photoSearchEnabled: boolean;
@@ -29,7 +30,9 @@ export interface ProviderDescriptor {
 
 export type TrustCheckResult =
   | { readonly ok: true; readonly verifiedTrustKind: ModelTrustKind }
-  | { readonly ok: false; readonly reason: string };
+  | { readonly ok: false; readonly reason: string; readonly retryable?: boolean };
+
+export type TrustProofLifetime = 'recheck' | 'connection';
 
 export interface AttestedClientHandle {
   ready(): Promise<void>;
@@ -41,16 +44,19 @@ export type PreflightSpec =
       readonly kind: 'http';
       readonly path: string;
       readonly method: 'GET' | 'HEAD';
+      readonly proofLifetime: TrustProofLifetime;
       verify(status: number, bodyText: string, spec: ModelSpec): TrustCheckResult;
     }
   | {
       readonly kind: 'attested';
+      readonly proofLifetime: TrustProofLifetime;
       getClient(): AttestedClientHandle;
       isTrustFailure(err: unknown): boolean;
       formatTrustFailure(err: unknown): string;
     }
   | {
       readonly kind: 'local';
+      readonly proofLifetime: TrustProofLifetime;
       check(spec: ModelSpec): ModelAvailability;
     };
 
@@ -82,6 +88,7 @@ export interface BillingBinding {
   readonly spending?: ModelSpendLedger;
   readonly spendBucket: string;
   readonly now: () => number;
+  readonly spendGate?: SpendGate;
 }
 
 const EMBED_THRESHOLDS = ['relevance_bar', 'photo_margin_high', 'photo_margin_low'] as const;
