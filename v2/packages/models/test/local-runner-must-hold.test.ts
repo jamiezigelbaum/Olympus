@@ -90,6 +90,7 @@ async function withHelper(
   await withTempDir('olympus-must-hold-runner-', async (dir) => {
     const helper = await writeHelper(dir, noisy);
     const supervisor = new LocalRunnerSupervisor({
+      limits: DEFAULT_LIMITS,
       embedHelperCommand: [process.execPath, helper],
     });
     try {
