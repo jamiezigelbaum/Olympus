@@ -46,6 +46,19 @@ export interface ApprovalPromptRef {
   readonly summary: string;
 }
 
+/**
+ * Metadata summary of a child item (e.g. an email attachment) returned on `read`
+ * and batched store attachment reads (L0 Amendment 4).
+ * Names and kinds are metadata and show at any minted scope; content stays under the scope.
+ */
+export interface AttachmentSummary {
+  readonly item_id: string;
+  readonly title: string | null;
+  readonly media_kind: MediaKind;
+  readonly extract_status: ExtractStatus;
+  readonly secure: boolean;
+}
+
 // --- Verb 1: list ---
 
 export type ListKind = 'items' | 'conversations' | 'folders' | 'count';
@@ -69,6 +82,9 @@ export interface ItemCard {
   readonly media_kind: MediaKind;
   readonly message_kind: MessageKind;
   readonly title: string | null;
+  readonly parent_item_id: string | null;
+  readonly parent_title: string | null;
+  readonly attachment_count: number;
   readonly sender: ResolvedSender | null;
   readonly conversation_id: string | null;
   readonly conversation_title: string | null;
@@ -157,6 +173,9 @@ export interface ReadItemPayload {
   readonly part: string;
   readonly media_kind: MediaKind;
   readonly title: string | null;
+  readonly parent_item_id: string | null;
+  readonly parent_title: string | null;
+  readonly attachments: readonly AttachmentSummary[];
   readonly sender: ResolvedSender | null;
   readonly authored_at: number | null;
   readonly saved_at: number;
@@ -272,6 +291,9 @@ export interface SearchHit {
   readonly part: string;
   readonly media_kind: MediaKind;
   readonly title: string | null;
+  readonly parent_item_id: string | null;
+  readonly parent_title: string | null;
+  readonly attachment_count: number;
   readonly sender: ResolvedSender | null;
   readonly conversation_id: string | null;
   readonly conversation_title: string | null;
