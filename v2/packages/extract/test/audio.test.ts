@@ -227,7 +227,7 @@ describe('AudioExtractor proofs (L9)', () => {
       if (res.status === 'ready') {
         expect(res.partial).toBe(false);
         expect(res.text).toBe('phrase-1\nphrase-2\nphrase-3');
-        expect(res.sections?.length).toBe(3);
+        expect(res.sections).toBeUndefined();
       }
     });
   });
@@ -266,8 +266,7 @@ describe('AudioExtractor proofs (L9)', () => {
       if (fullRes.status === 'ready') {
         expect(fullRes.partial).toBe(false);
         expect(fullRes.text).toBe('segment-1\nsegment-2\nsegment-3');
-        expect(fullRes.sections?.[1]?.start_char).toBe(10);
-        expect(fullRes.sections?.[1]?.end_char).toBe(19);
+        expect(fullRes.sections).toBeUndefined();
       }
     });
   });

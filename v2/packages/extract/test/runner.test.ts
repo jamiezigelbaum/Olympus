@@ -46,7 +46,7 @@ describe('ExtractRunner proofs (L9)', () => {
       if (ok.status === 'ready') {
         expect(ok.text).toBe(content);
         expect(ok.partial).toBe(false);
-        expect(ok.sections?.length).toBe(1);
+        expect(ok.sections).toBeUndefined();
       }
 
       const unrouted = await runner.extract({
@@ -105,12 +105,12 @@ describe('ExtractRunner proofs (L9)', () => {
 
   test('does not kill a reader that emits progress past EXTRACT_CHILD_STALL_MS (silence, never total time)', async () => {
     await withTempDir('olympus-l9-progress-', async (dir) => {
-      // 10 ticks * 120ms = ~1200ms active work (> 2x the 500ms stall window) with zero-import child boot.
+      // 10 ticks * 300ms = ~3000ms active work (2x the 1500ms stall window) with headroom for parallel child boot.
       const filePath = join(dir, 'prog.txt');
-      await writeFile(filePath, '10,120', 'utf8');
+      await writeFile(filePath, '10,300', 'utf8');
       const runner = createExtractRunner({
         readers: [{ name: 'prog-reader', supportedMimeTypes: ['text/plain'], modulePath: PROGRESS_MODULE }],
-        limits: { EXTRACT_CHILD_STALL_MS: 500 },
+        limits: { EXTRACT_CHILD_STALL_MS: 1500 },
       });
       const res = await runner.extract({
         item_id: 'item-prog',

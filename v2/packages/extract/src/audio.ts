@@ -1,5 +1,6 @@
-// Audio preparation, silence-aware chunking, and transcription extractor (Plan 4.2, R23, P14).
-// All file parsing, 16 kHz mono re-encoding, silencedetect, and slicing run inside the no-network sandbox.
+// P9 pre-screen media exception (Plan P9): `transcribe` (like `see`) may meet unscreened audio only because it has no text layer.
+// Calls go through the router with stripped audio plus one fixed instruction (no metadata); output enters only ExtractResult.text.
+// Audio preparation, silence-aware chunking, and transcription inside the no-network sandbox (Plan 4.2, R23, P14).
 
 import { spawn } from 'node:child_process';
 import { mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
@@ -7,8 +8,8 @@ import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
-import type { ExtractRequest, ExtractResult, ExtractSection, Extractor, Limits, ModelRouter } from '@olympus/memory-core';
-import { normalizeMime, readStdinJson, resolveNoNetworkSandbox, runSandboxedChild, validateExtractInput, writeStdoutLine } from './runner.ts';
+import type { ExtractRequest, ExtractResult, Extractor, Limits, ModelRouter } from '@olympus/memory-core';
+import { normalizeMime, readStdinJson, resolveNoNetworkSandbox, runPreScreenMediaModel, runSandboxedChild, validateExtractInput, writeStdoutLine } from './runner.ts';
 import type { SandboxProbe, SandboxResolution } from './runner.ts';
 
 export const AUDIO_MIME_TYPES = [
@@ -32,7 +33,7 @@ export interface AudioProgress { readonly item_id: string; readonly completedChu
 export interface AudioExtractorOptions {
   readonly models: Pick<ModelRouter, 'run'>; readonly name?: string;
   readonly limits?: Partial<Pick<Limits, 'EXTRACT_MAX_FILE_BYTES' | 'EXTRACT_CHILD_STALL_MS' | 'AUDIO_CHUNK_MAX_SECONDS'>>;
-  readonly languageHint?: string; readonly priority?: 'interactive' | 'background';
+  readonly priority?: 'interactive' | 'background';
   readonly ffmpegCommand?: string; readonly sandbox?: SandboxProbe; readonly onProgress?: (progress: AudioProgress) => void;
 }
 interface PreparedChunk { readonly path: string; readonly startSec: number; readonly endSec: number; readonly cutAtSilence: boolean; }
@@ -121,16 +122,11 @@ const isRetryableModelError = (err: unknown, aborted: boolean): boolean =>
   aborted || (err && typeof err === 'object' && 'retryable' in err ? Boolean((err as { retryable?: unknown }).retryable) : true);
 
 export function createAudioExtractor(options: AudioExtractorOptions): Extractor {
-  const maxFileBytes = options.limits?.EXTRACT_MAX_FILE_BYTES ?? DEFAULT_LIMITS.EXTRACT_MAX_FILE_BYTES;
-  const stallMs = options.limits?.EXTRACT_CHILD_STALL_MS ?? DEFAULT_LIMITS.EXTRACT_CHILD_STALL_MS;
-  const maxChunkSeconds = options.limits?.AUDIO_CHUNK_MAX_SECONDS ?? DEFAULT_LIMITS.AUDIO_CHUNK_MAX_SECONDS;
-  const ffmpegCmd = options.ffmpegCommand ?? 'ffmpeg', probe = options.sandbox ?? resolveNoNetworkSandbox;
+  const maxFileBytes = options.limits?.EXTRACT_MAX_FILE_BYTES ?? DEFAULT_LIMITS.EXTRACT_MAX_FILE_BYTES, stallMs = options.limits?.EXTRACT_CHILD_STALL_MS ?? DEFAULT_LIMITS.EXTRACT_CHILD_STALL_MS;
+  const maxChunkSeconds = options.limits?.AUDIO_CHUNK_MAX_SECONDS ?? DEFAULT_LIMITS.AUDIO_CHUNK_MAX_SECONDS, ffmpegCmd = options.ffmpegCommand ?? 'ffmpeg', probe = options.sandbox ?? resolveNoNetworkSandbox;
   let cachedSandbox: SandboxResolution | null = null;
   const getSandbox = (): SandboxResolution => (cachedSandbox ??= probe(process.platform));
-  const supports = (mimeType: string, filename?: string): boolean => {
-    const norm = normalizeMime(mimeType);
-    return norm.startsWith('audio/') || ((!norm || norm === 'application/octet-stream') && Boolean(filename && AUDIO_EXTENSIONS.has(extname(filename).toLowerCase())));
-  };
+  const supports = (mimeType: string, filename?: string): boolean => { const norm = normalizeMime(mimeType); return norm.startsWith('audio/') || ((!norm || norm === 'application/octet-stream') && Boolean(filename && AUDIO_EXTENSIONS.has(extname(filename).toLowerCase()))); };
 
   return {
     name: options.name ?? 'audio-extractor', supportedMimeTypes: AUDIO_MIME_TYPES, supports,
@@ -143,7 +139,6 @@ export function createAudioExtractor(options: AudioExtractorOptions): Extractor 
       if (checked.sizeBytes === 0) return { status: 'skipped', reason: 'Audio file is empty' };
       const sandbox = getSandbox();
       if (!sandbox.ok) return { status: 'failed', error: sandbox.reason, retryable: false };
-
       let tempDir: string | null = null;
       try {
         tempDir = await mkdtemp(join(tmpdir(), 'olympus-audio-'));
@@ -151,10 +146,7 @@ export function createAudioExtractor(options: AudioExtractorOptions): Extractor 
         const childRes = await runSandboxedChild({
           sandbox, command: process.execPath, args: [AUDIO_SELF, PREP_FLAG], stallMs, label: 'audio preparation', signal: req.signal,
           stdinText: `${JSON.stringify({ inputPath: req.file_path, outDir: tempDir, maxChunkSeconds, ffmpegCmd })}\n`,
-          onStdoutLine: (line) => {
-            if (!line.startsWith(AUDIO_IPC)) return;
-            try { const m = JSON.parse(line.slice(AUDIO_IPC.length)) as { type?: string; result?: PrepResult }; if (m.type === 'prep' && m.result) prepBox.value = m.result; } catch { /* ignore */ }
-          },
+          onStdoutLine: (line) => { if (!line.startsWith(AUDIO_IPC)) return; try { const m = JSON.parse(line.slice(AUDIO_IPC.length)) as { type?: string; result?: PrepResult }; if (m.type === 'prep' && m.result) prepBox.value = m.result; } catch { /* ignore */ } },
         });
         if (childRes.aborted) return { status: 'failed', error: 'Audio preparation aborted', retryable: true };
         if (childRes.stalled) return { status: 'failed', error: `Audio preparation stalled after ${stallMs}ms of silence`, retryable: true };
@@ -163,41 +155,32 @@ export function createAudioExtractor(options: AudioExtractorOptions): Extractor 
         if (prepared.status === 'empty') return { status: 'skipped', reason: prepared.reason };
         if (prepared.status === 'failed') return { status: 'failed', error: prepared.error, retryable: false };
 
-        const parts: string[] = [], sections: ExtractSection[] = [];
-        let cursor = 0, modelUsed: string | null = null;
+        const parts: string[] = [];
+        let modelUsed: string | null = null;
         for (let i = 0; i < prepared.chunks.length; i += 1) {
           const chunk = prepared.chunks[i]!;
           try {
             if (req.signal?.aborted) throw new Error('Audio transcription aborted');
-            const runRes = await options.models.run('transcribe', { audio_path: chunk.path, mime_type: 'audio/wav', language_hint: options.languageHint }, { signal: req.signal, priority: options.priority });
-            modelUsed = runRes.model_short_name;
-            const text = runRes.output.text.trim();
-            if (text.length > 0) {
-              if (parts.length > 0) cursor += 1;
-              const startChar = cursor; cursor += text.length; parts.push(text);
-              sections.push({ heading: prepared.chunks.length > 1 ? `Audio chunk ${i + 1}/${prepared.chunks.length}` : null, text, start_char: startChar, end_char: cursor });
-            }
+            const runRes = await runPreScreenMediaModel(options.models, { job: 'transcribe', audio_path: chunk.path, mime_type: 'audio/wav', hasTextLayer: false, signal: req.signal, priority: options.priority }, maxFileBytes);
+            modelUsed = runRes.model_used;
+            if (runRes.text.length > 0) parts.push(runRes.text);
             options.onProgress?.({ item_id: req.item_id, completedChunks: i + 1, totalChunks: prepared.chunks.length, startSec: chunk.startSec, endSec: chunk.endSec, cutAtSilence: chunk.cutAtSilence });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            if (parts.length > 0) {
-              const reason = `Transcribed ${i} of ${prepared.chunks.length} audio chunks; chunk ${i + 1} failed: ${msg}`;
-              return { status: 'ready', text: parts.join('\n'), partial: true, partial_reason: prepared.partialReason ? `${prepared.partialReason}; ${reason}` : reason, sections, model_used: modelUsed };
-            }
+            if (parts.length > 0) { const reason = `Transcribed ${i} of ${prepared.chunks.length} audio chunks; chunk ${i + 1} failed: ${msg}`; return { status: 'ready', text: parts.join('\n'), partial: true, partial_reason: prepared.partialReason ? `${prepared.partialReason}; ${reason}` : reason, model_used: modelUsed }; }
             return { status: 'failed', error: `Audio transcription failed: ${msg}`, retryable: isRetryableModelError(err, Boolean(req.signal?.aborted)) };
           }
         }
-        return { status: 'ready', text: parts.join('\n'), partial: prepared.partial, ...(prepared.partialReason ? { partial_reason: prepared.partialReason } : {}), sections, model_used: modelUsed };
-      } catch (err) {
-        return { status: 'failed', error: `Audio extraction failed: ${err instanceof Error ? err.message : String(err)}`, retryable: false };
-      } finally { if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {}); }
+        return { status: 'ready', text: parts.join('\n'), partial: prepared.partial, ...(prepared.partialReason ? { partial_reason: prepared.partialReason } : {}), model_used: modelUsed };
+      } catch (err) { return { status: 'failed', error: `Audio extraction failed: ${err instanceof Error ? err.message : String(err)}`, retryable: false }; }
+      finally { if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {}); }
     },
   };
 }
 
 function runFfmpegInSandbox(ffmpegCmd: string, inputPath: string, outPath: string, tick: () => void): Promise<{ ok: boolean; silenceStderr: string; error: string }> {
   return new Promise((res) => {
-    const proc = spawn(ffmpegCmd, ['-y', '-nostdin', '-hide_banner', '-i', inputPath, '-af', SILENCE_FILTER, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-progress', 'pipe:1', outPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(ffmpegCmd, ['-y', '-nostdin', '-hide_banner', '-i', inputPath, '-map_metadata', '-1', '-af', SILENCE_FILTER, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-progress', 'pipe:1', outPath], { stdio: ['ignore', 'pipe', 'pipe'] });
     let silenceStderr = '', errBuf = '', lastErr = '';
     const ingest = (l: string): void => { if (l.includes('silence_start:') || l.includes('silence_end:')) silenceStderr += `${l}\n`; if (l.trim()) lastErr = l.trim(); };
     proc.stdout.on('data', () => tick());
@@ -227,9 +210,7 @@ async function runAudioPrepChild(): Promise<void> {
   if (!normInfo) return send({ status: 'failed', error: 'Prepared audio is not a valid PCM WAV file' });
   if (normInfo.dataSize === 0) return send({ status: 'empty', reason: 'Audio contains no sample data' });
   const plans = planAudioChunks(normInfo, maxChunkSeconds, parseSilenceDetectOutput(conv.silenceStderr, normInfo.durationSeconds));
-  const chunks: PreparedChunk[] = plans.length === 1
-    ? [{ path: normalizedPath, startSec: plans[0]!.startSec, endSec: plans[0]!.endSec, cutAtSilence: false }]
-    : [];
+  const chunks: PreparedChunk[] = plans.length === 1 ? [{ path: normalizedPath, startSec: plans[0]!.startSec, endSec: plans[0]!.endSec, cutAtSilence: false }] : [];
   if (plans.length > 1) {
     for (const plan of plans) {
       const chunkPath = join(outDir, `chunk-${plan.index}.wav`);
