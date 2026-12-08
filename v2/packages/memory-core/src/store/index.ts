@@ -41,29 +41,42 @@ export async function openStoreWithVectorIndex(
   const vecImpl = new ExactFloat32VectorIndex(db);
   const onVec = (ops: VectorOps): void => { vecImpl.applyPostCommit(ops); };
 
-  const store: Store = Object.freeze({
+  const storeImpl: Store = {
     ...createStoreReaders(db, limits),
     ...createStoreEntities(db, limits),
-    close: async () => { db.close(); },
-    upsertItem: async (input) => runItemWrite(db, options.secretScreen, { kind: 'upsert', input }, onVec),
-    recordJudgeVerdict: async (input) => runItemWrite(db, options.secretScreen, { kind: 'verdict', input }, onVec),
-    recordExtractResult: async (input) => runItemWrite(db, options.secretScreen, { kind: 'extract', input }, onVec),
-    importSettledItem: async (input) => runItemWrite(db, options.secretScreen, { kind: 'import_settled', input }, onVec),
-    replaceChunks: async (input) => runItemWrite(db, options.secretScreen, { kind: 'replace_chunks', input }, onVec),
-    rescreenItem: async (itemId) => runItemWrite(db, options.secretScreen, { kind: 'rescreen', itemId }, onVec),
+    close: async () => {
+      db.close();
+    },
+    upsertItem: async (input) =>
+      runItemWrite(db, options.secretScreen, { kind: 'upsert', input }, onVec),
+    recordJudgeVerdict: async (input) =>
+      runItemWrite(db, options.secretScreen, { kind: 'verdict', input }, onVec),
+    recordExtractResult: async (input) =>
+      runItemWrite(db, options.secretScreen, { kind: 'extract', input }, onVec),
+    importSettledItem: async (input) =>
+      runItemWrite(db, options.secretScreen, { kind: 'import_settled', input }, onVec),
+    replaceChunks: async (input) =>
+      runItemWrite(db, options.secretScreen, { kind: 'replace_chunks', input }, onVec),
+    rescreenItem: async (itemId) =>
+      runItemWrite(db, options.secretScreen, { kind: 'rescreen', itemId }, onVec),
     upsertOwnerRule: async (input) => {
       const outcome = applyUpsertOwnerRule(db, input);
       onVec(outcome.vectorOps);
-      if (outcome.purgedSecret) checkpointAfterSecretPurge(db);
+      if (outcome.purgedSecret) {
+        checkpointAfterSecretPurge(db);
+      }
       return outcome.result;
     },
     deleteOwnerRule: async (ruleId) => {
       const outcome = applyDeleteOwnerRule(db, ruleId);
       onVec(outcome.vectorOps);
-      if (outcome.purgedSecret) checkpointAfterSecretPurge(db);
+      if (outcome.purgedSecret) {
+        checkpointAfterSecretPurge(db);
+      }
       return outcome.result;
     },
-  });
+  };
+  const store: Store = Object.freeze(storeImpl);
 
   return { store, vectorIndex: vecImpl.asVectorIndex() };
 }
@@ -72,6 +85,12 @@ export async function openStore(dataDir: string, options: OpenStoreOptions): Pro
   return (await openStoreWithVectorIndex(dataDir, options)).store;
 }
 
-export { openDatabase, type OpenDatabaseOptions, type SqliteDatabase, type SqliteStatement, type SqlParam } from './driver.ts';
+export {
+  openDatabase,
+  type OpenDatabaseOptions,
+  type SqliteDatabase,
+  type SqliteStatement,
+  type SqlParam,
+} from './driver.ts';
 export { runMigrations } from './migrate.ts';
 export { createExactFloat32VectorIndex } from './vectors.ts';

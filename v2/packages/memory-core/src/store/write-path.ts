@@ -40,13 +40,12 @@ function syncChunks(
   if (del.changes > 0 || chunks !== null) vectorOps.deletedItemIds.push(itemId);
   if (chunks?.length) {
     const ins = db.prepare(`INSERT INTO chunks(id, item_id, last_item_id, chunk_index, start_char, end_char, heading, text, text_hash, media_path, media_sha256, embedding, embedding_model, embedding_dim, index_version, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, 'write_ins_chunk');
-    const effSt = db.prepare('SELECT is_live, effective_tier FROM chunk_effective_levels WHERE chunk_id = ?', 'write_ch_eff');
     for (const c of chunks) {
       const cid = c.id ?? randomUUID();
       const emb = c.embedding ?? null;
       ins.run(cid, itemId, c.last_item_id ?? null, c.chunk_index, c.start_char, c.end_char, c.heading ?? null, c.text, c.text_hash, c.media_path ?? null, c.media_sha256 ?? null, emb, c.embedding_model ?? null, c.embedding_dim ?? null, c.index_version, now);
       if (emb && emb.byteLength > 0) {
-        const eff = effSt.get<{ is_live: number; effective_tier: number }>(cid);
+        const eff = db.prepare('SELECT is_live, effective_tier FROM chunk_effective_levels WHERE chunk_id = ?', 'write_ch_eff').get<{ is_live: number; effective_tier: number }>(cid);
         if (!eff || (eff.is_live === 1 && eff.effective_tier !== LEVEL_SECRET)) {
           vectorOps.upserted.push({
             entry: { chunk_id: cid, item_id: itemId, vector: new Float32Array(emb.buffer.slice(emb.byteOffset, emb.byteOffset + emb.byteLength)), index_version: c.index_version },
@@ -194,6 +193,11 @@ function writeItemContent(
   }
   if (tier === LEVEL_SECRET) body = null;
 
+  let prePurge: { readonly hadChunks: boolean; readonly released: string[] } | null = null;
+  if (ex && (status !== 'live' || tier === LEVEL_SECRET)) {
+    prePurge = purgeDerivedForItems(db, [itemId], vectorOps);
+  }
+
   db.prepare(
     `INSERT INTO items(id, account_id, source, part, external_id, parent_item_id, conversation_id, media_kind, message_kind, title, sender_identity_id, is_from_me, forwarded_from, quoted_author, canonical_url, body_text, body_hash, authored_at, saved_at, saved_at_estimated, updated_at, status, superseded_by, deleted_at, tier, tier_source, tier_model, judge_version, judged_hash, judged_at, screened_hash, extract_status, extract_partial, extract_model, extract_error, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET part = excluded.part, parent_item_id = excluded.parent_item_id, conversation_id = excluded.conversation_id, media_kind = excluded.media_kind, message_kind = excluded.message_kind, title = excluded.title, sender_identity_id = excluded.sender_identity_id, is_from_me = excluded.is_from_me, forwarded_from = excluded.forwarded_from, quoted_author = excluded.quoted_author, canonical_url = excluded.canonical_url, body_text = excluded.body_text, body_hash = excluded.body_hash, authored_at = excluded.authored_at, saved_at_estimated = excluded.saved_at_estimated, updated_at = excluded.updated_at, status = excluded.status, superseded_by = excluded.superseded_by, deleted_at = excluded.deleted_at, tier = excluded.tier, tier_source = excluded.tier_source, tier_model = excluded.tier_model, judge_version = excluded.judge_version, judged_hash = excluded.judged_hash, judged_at = excluded.judged_at, screened_hash = excluded.screened_hash, extract_status = excluded.extract_status, extract_partial = excluded.extract_partial, extract_model = excluded.extract_model, extract_error = excluded.extract_error, metadata_json = excluded.metadata_json`,
     'write_upsert_item',
@@ -205,9 +209,23 @@ function writeItemContent(
     pick(isExt ? cmd.input.extract_model : u?.extract_model, ex?.extract_model ?? null), pick(isExt ? cmd.input.extract_error : u?.extract_error, ex?.extract_error ?? null), metaJson,
   );
 
-  if (isImp && cmd.input.settled_tier_source === 'judge' && (cmd.input.settled_tier === LEVEL_PRIVATE || cmd.input.settled_tier === LEVEL_SECURE) && cmd.input.judged_hash) {
-    db.prepare('INSERT OR REPLACE INTO item_judge_verdicts(item_id, judged_hash, level, judge_version, tier_model, judged_at) VALUES (?, ?, ?, ?, ?, ?)', 'write_imp_jv')
-      .run(itemId, cmd.input.judged_hash, cmd.input.settled_tier, cmd.input.judge_version ?? '', cmd.input.tier_model ?? '', cmd.input.judged_at ?? now);
+  if (
+    isImp &&
+    cmd.input.settled_tier_source === 'judge' &&
+    (cmd.input.settled_tier === LEVEL_PRIVATE || cmd.input.settled_tier === LEVEL_SECURE) &&
+    (cmd.input.judged_hash ?? bodyHash)
+  ) {
+    db.prepare(
+      'INSERT OR REPLACE INTO item_judge_verdicts(item_id, judged_hash, level, judge_version, tier_model, judged_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'write_imp_jv',
+    ).run(
+      itemId,
+      cmd.input.judged_hash ?? bodyHash!,
+      cmd.input.settled_tier,
+      cmd.input.judge_version ?? '',
+      cmd.input.tier_model ?? '',
+      cmd.input.judged_at ?? now,
+    );
   }
   if (!isExt && parent) db.prepare('INSERT OR REPLACE INTO child_inheritance(item_id, follows_conv, follows_folders) VALUES (?, ?, ?)', 'write_inh').run(itemId, followsConv, followsFolders);
   if (convId && status === 'live') db.prepare('UPDATE conversations SET last_item_at = MAX(COALESCE(last_item_at, 0), ?) WHERE id = ?', 'write_conv_ts').run(authoredAt ?? savedAt, convId);
@@ -234,7 +252,7 @@ function writeItemContent(
   let purgedSecret = tier === LEVEL_SECRET;
   let releasedMedia: string[] = [];
   if (status !== 'live' || tier === LEVEL_SECRET) {
-    const p = purgeDerivedForItems(db, [itemId], vectorOps);
+    const p = prePurge ?? purgeDerivedForItems(db, [itemId], vectorOps);
     purgedDerived = p.hadChunks || Boolean(cmd.input.chunks?.length) || tier === LEVEL_SECRET;
     releasedMedia = p.released;
   } else if (cmd.input.chunks !== undefined) {

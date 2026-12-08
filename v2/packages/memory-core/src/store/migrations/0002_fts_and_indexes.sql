@@ -332,3 +332,8 @@ SELECT i.id, COALESCE(i.authored_at, i.saved_at) FROM items i
 WHERE i.status = 'live' AND i.extract_status = 'ready' AND i.body_hash IS NOT NULL
   AND i.screened_hash = i.body_hash AND i.tier != 30
   AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.item_id = i.id);
+
+INSERT OR IGNORE INTO item_judge_verdicts(item_id, judged_hash, level, judge_version, tier_model, judged_at)
+SELECT id, judged_hash, tier, COALESCE(judge_version, ''), COALESCE(tier_model, ''), COALESCE(judged_at, updated_at)
+FROM items
+WHERE tier_source = 'judge' AND judged_hash IS NOT NULL AND tier IN (0, 10);

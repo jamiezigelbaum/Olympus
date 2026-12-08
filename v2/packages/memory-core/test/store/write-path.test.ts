@@ -3,7 +3,7 @@
 
 import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen, SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
-import { openStore } from '../../src/store/index.ts';
+import { openStore, openStoreWithVectorIndex } from '../../src/store/index.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
@@ -346,9 +346,9 @@ describe('Store single write path and rule precedence', () => {
 
       // Reopen store and verify vector persisted in chunks
       await store.close();
-      const reopened = await openStore(dir, opts());
+      const { store: reopened, vectorIndex } = await openStoreWithVectorIndex(dir, opts());
       try {
-        const hits = await reopened.vectorIndex.search(new Float32Array([1, 0, 0, 0]), 5);
+        const hits = await vectorIndex.search(new Float32Array([1, 0, 0, 0]), 5);
         expect(hits.map((h) => h.item_id)).toEqual([child.item_id]);
 
         // Turning item Secret purges vector from both SQLite and in-memory index
@@ -361,7 +361,7 @@ describe('Store single write path and rule precedence', () => {
           body_hash: 'h-child-secret',
           extract_status: 'ready',
         });
-        const afterHits = await reopened.vectorIndex.search(new Float32Array([1, 0, 0, 0]), 5);
+        const afterHits = await vectorIndex.search(new Float32Array([1, 0, 0, 0]), 5);
         expect(afterHits).toHaveLength(0);
 
         // Secret parent hides edge even to level-10 scope

@@ -2,18 +2,20 @@
 import { strict as assert } from 'node:assert';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-// @ts-ignore Bun's built-in SQLite module has no declaration in this workspace.
-import { Database } from 'bun:sqlite';
 import { test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
-import { openStoreWithVectorIndex } from '../../src/store/index.ts';
+import { openDatabase, openStoreWithVectorIndex } from '../../src/store/index.ts';
 import { LEVEL_SECRET, LEVEL_SECURE, createElevatedReadScope } from '../../src/types.ts';
 
 async function checkpoint(path: string): Promise<void> {
-  const connection = new Database(path);
+  const connection = await openDatabase(path);
   try {
-    const result = connection.query('PRAGMA wal_checkpoint(TRUNCATE)').get();
-    assert.deepEqual(result, { busy: 0, log: 0, checkpointed: 0 });
+    const result = connection.pragma('wal_checkpoint(TRUNCATE)') as {
+      busy: number;
+      log: number;
+      checkpointed: number;
+    }[];
+    assert.deepEqual(result[0], { busy: 0, log: 0, checkpointed: 0 });
   } finally {
     connection.close();
   }
