@@ -26,7 +26,6 @@ import type { Extractor } from './extractor.ts';
 import type { ModelRouter } from './model-provider.ts';
 import type { SortStage } from './sort-stage.ts';
 import type { Store } from './store.ts';
-import type { VectorIndex } from './vector-index.ts';
 
 /**
  * Options for `Queue.requestFreshness()`.
@@ -115,7 +114,6 @@ export interface Queue {
 export interface QueueDeps {
   readonly store: Store;
   readonly models: ModelRouter;
-  readonly vectorIndex: VectorIndex;
   readonly extractors: readonly Extractor[];
   readonly sortStage: SortStage;
   readonly connectorRegistry: ConnectorRegistryView;
