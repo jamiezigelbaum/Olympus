@@ -38,13 +38,3 @@ export function createConnectorRegistry(
     },
   });
 }
-
-export const CONNECTOR_REGISTRY: ConnectorRegistry = Object.freeze([]);
-
-export function findSourceDescriptor(sourceId: string): SourceDescriptor | undefined {
-  return CONNECTOR_REGISTRY.find((entry) => entry.sourceId === sourceId);
-}
-
-export function listRegisteredSourceIds(): readonly string[] {
-  return CONNECTOR_REGISTRY.map((entry) => entry.sourceId);
-}
