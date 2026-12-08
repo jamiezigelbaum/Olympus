@@ -1,8 +1,8 @@
 // Connector contract: SourceDescriptor, normalized item batch, connector context,
 // typed HTTP errors, sign-in lifecycle, and spend reporting (Plan section 9, R23, R31, R34, R42).
-// Interfaces only.
+// Interfaces and constants only.
 
-import type { LimitName } from '../limits.ts';
+import type { LimitName, Limits } from '../limits.ts';
 import type {
   ConversationKind,
   GroupingKind,
@@ -86,7 +86,15 @@ export interface SourceDescriptor {
   readonly parts: readonly SourcePartDescriptor[];
 }
 
-// --- Normalized item batch (R31, R42) ---
+// --- Normalized item batch (R31, R42, L0 Amendment 7) ---
+
+/**
+ * Sentinel value for `NormalizedSenderFact.forwarded_from` when a source flags a message as
+ * forwarded without giving who originally sent it (for example, a messaging source that
+ * exposes only a forwarded flag). The sender remains the forwarder and the origin is never
+ * guessed. The one shared message formatter prints "forwarded" for this value.
+ */
+export const FORWARDED_ORIGIN_UNKNOWN = '[unknown]' as const;
 
 export interface NormalizedSenderIdentity {
   readonly kind: IdentityKind;
@@ -100,6 +108,13 @@ export interface NormalizedSenderIdentity {
 export interface NormalizedSenderFact {
   readonly identities: readonly NormalizedSenderIdentity[];
   readonly is_from_me: boolean;
+  /**
+   * Original author of a forwarded message when given by the source, or
+   * `FORWARDED_ORIGIN_UNKNOWN` when the source reports only that the message was forwarded
+   * without giving the origin (null/undefined when not forwarded). The sender (`identities` /
+   * `is_from_me`) is the forwarder; the origin is never guessed. The one shared message
+   * formatter prints "forwarded" for `FORWARDED_ORIGIN_UNKNOWN`.
+   */
   readonly forwarded_from?: string | null;
   readonly quoted_author?: string | null;
 }
@@ -135,9 +150,18 @@ export interface NormalizedAttachmentRef {
 export interface NormalizedItem {
   readonly part: string;
   readonly external_id: string;
+  /**
+   * Parts of an item only (attachments, embedded files) — never a reaction or an edit
+   * (L0 Amendment 7). A reaction is not a child; it points at its target with a reply edge
+   * (`reply_to_external_ids`), which may name a message not in the store.
+   */
   readonly parent_external_id?: string | null;
   readonly conversation_external_id?: string | null;
   readonly folder_external_ids?: readonly string[];
+  /**
+   * Deterministic reply targets (including reactions pointing at their target message,
+   * L0 Amendment 7). May name an `external_id` not in the store.
+   */
   readonly reply_to_external_ids?: readonly string[];
   readonly media_kind: MediaKind;
   readonly message_kind?: MessageKind;
@@ -223,6 +247,14 @@ export interface ConnectorContext {
   readonly sourceId: string;
   readonly partId: string;
   readonly signal: AbortSignal;
+  /**
+   * The merged, frozen limits object (defaults, then `<data_dir>/limits.yaml`, then approved
+   * raises) that the queue holds (L0 Amendment 8). A connector reads every tunable number from
+   * here; a provider's own cap (the largest page the provider allows) is not a limit — it is a
+   * named constant in the connector's own file with `// number-ok: <the provider's rule>` and a
+   * line in its provider notes, and the page size used is the smaller of the two.
+   */
+  readonly limits: Limits;
   nowMs(): number;
   http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
   getCursor(): Promise<Readonly<Record<string, unknown>>>;
@@ -239,13 +271,12 @@ export interface CustomSessionContext extends ConnectorContext {
 
 // --- Custom-session sign-in lifecycle (ONLY for `auth.kind === 'custom_session'`, freeze review B.4) ---
 
-export type AuthBeginResult =
-  | {
-      readonly kind: 'qr' | 'code' | 'instructions';
-      readonly prompt: string;
-      readonly data?: string;
-      readonly sessionId: string;
-    };
+export type AuthBeginResult = {
+  readonly kind: 'qr' | 'code' | 'instructions';
+  readonly prompt: string;
+  readonly data?: string;
+  readonly sessionId: string;
+};
 
 export interface AuthCompleteInput {
   readonly code?: string;

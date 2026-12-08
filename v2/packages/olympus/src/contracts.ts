@@ -30,10 +30,7 @@ export interface UndoOwnerRuleChange {
 }
 
 /** Discriminated union of owner-rule mutations accepted by `OwnerRuleWriter.apply`. */
-export type OwnerRuleChange =
-  | SetOwnerRuleChange
-  | DeleteOwnerRuleChange
-  | UndoOwnerRuleChange;
+export type OwnerRuleChange = SetOwnerRuleChange | DeleteOwnerRuleChange | UndoOwnerRuleChange;
 
 export interface OwnerRuleAppliedResult {
   readonly status: 'applied';
