@@ -32,6 +32,7 @@ import {
   prepareRule3File,
 } from './boundaries/rule-storage-gate.ts';
 import {
+  CARRIED_RULE_DATA,
   isCheckerFile,
   isCodeFile,
   isSrcFile,
@@ -107,6 +108,7 @@ export function runChecks(options: CheckOptions): CheckReport {
       const isTestFile = isTestOrConformance(rel);
       const isChecker = isCheckerFile(rel);
       const isConnectorProd = Boolean(owner?.startsWith('connectors/')) && !isTestFile;
+      const isCarried = CARRIED_RULE_DATA.has(rel);
 
       const rule3 = prepareRule3File({ rootDir, rel, edges, add });
       const rule9 = prepareRule9File({ rootDir, rel, owner, sf, rawLines, numberOkByPackage, add });
@@ -119,7 +121,8 @@ export function runChecks(options: CheckOptions): CheckReport {
         modelTokens.length > 0 &&
         !rel.startsWith('packages/models/src/providers/') &&
         !rel.startsWith('packages/models/test/') &&
-        !isChecker;
+        !isChecker &&
+        !isCarried;
       const checkRule7Ast = isSrcFile(rel) && !isChecker;
 
       const visit = (node: ts.Node): void => {
@@ -129,16 +132,18 @@ export function runChecks(options: CheckOptions): CheckReport {
         if (checkRule4) checkRule4AstNode(node, rel, line, sourceIds, add);
         if (checkRule5) checkRule5AstNode(node, rel, line, modelTokens, add);
         if (checkRule7Ast) checkRule7AstNode(node, rel, line, add);
-        checkRule9AstNode({
-          node,
-          sf,
-          rel,
-          line,
-          rawLines,
-          inStore: rule3.inStore,
-          flags: rule9,
-          add,
-        });
+        if (!isCarried) {
+          checkRule9AstNode({
+            node,
+            sf,
+            rel,
+            line,
+            rawLines,
+            inStore: rule3.inStore,
+            flags: rule9,
+            add,
+          });
+        }
         ts.forEachChild(node, visit);
       };
       visit(sf);

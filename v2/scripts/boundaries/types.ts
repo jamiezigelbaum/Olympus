@@ -67,3 +67,9 @@ export function walkFiles(dir: string, out: string[] = []): string[] {
   }
   return out;
 }
+
+// Carried rule data (Amendment 12): rules 5 and 9 do not read it, and rule 8's per-file limit does
+// not apply (its lines still count toward the package ceiling). By exact path only.
+export const CARRIED_RULE_DATA: ReadonlySet<string> = new Set([
+  'packages/memory-core/src/secrets/patterns.ts',
+]);

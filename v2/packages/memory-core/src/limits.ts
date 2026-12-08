@@ -148,6 +148,8 @@ export const DEFAULT_LIMITS = {
   MODEL_TRUST_RECHECK_MS: 600_000,
   // 69. Interval between health checks while a local model server starts
   LOCAL_MODEL_START_POLL_MS: 1_000,
+  // 71. How long the credential store waits on the operating system's keyring command before it reports the keyring as not answering (Amendment 12)
+  KEYRING_COMMAND_STALL_MS: 15_000,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;

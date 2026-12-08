@@ -242,4 +242,28 @@ export const RULES_4_10_MUST_CATCH: readonly MustCatchCase[] = [
       return { rootDir: dir, checksumsPath: checksumsFile };
     },
   },
+  {
+    rule: 9,
+    label: 'a number above 2 in secrets/index.ts still fails (only patterns.ts is carried, A12)',
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'packages/memory-core/src/secrets/index.ts',
+        'export const stallMs = 30000;\n',
+      );
+      return { rootDir: dir };
+    },
+  },
+  {
+    rule: 8,
+    label: 'a second file over 800 lines in secrets/ still fails (A12)',
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'packages/memory-core/src/secrets/huge.ts',
+        Array.from({ length: 805 }, (_, i) => `export const v${i} = true;`).join('\n') + '\n',
+      );
+      return { rootDir: dir };
+    },
+  },
 ];

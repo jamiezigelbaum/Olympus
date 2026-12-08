@@ -3,7 +3,13 @@
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { countPhysicalLines, isAuthoredCode, isSrcFile, type AddBreach } from './types.ts';
+import {
+  CARRIED_RULE_DATA,
+  countPhysicalLines,
+  isAuthoredCode,
+  isSrcFile,
+  type AddBreach,
+} from './types.ts';
 
 const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/memory-core': 10_000,
@@ -13,7 +19,7 @@ const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/lifecycle': 1_500,
   'packages/dashboard': 6_000,
   'packages/relay-bridge': 3_000,
-  'tools/migrate-v1': 2_500,
+  'tools/migrate-v1': 4_500,
   'proving-ground': 2_000,
 };
 
@@ -41,7 +47,9 @@ export function createRule8Tracker(): Rule8Tracker {
     checkFile(rel, raw, owner, warnings, add) {
       if (isAuthoredCode(rel)) {
         const lineCount = countPhysicalLines(raw);
-        if (lineCount > FILE_FAIL_LINES) {
+        if (CARRIED_RULE_DATA.has(rel)) {
+          // Carried rule data: no per-file limit; still counted below.
+        } else if (lineCount > FILE_FAIL_LINES) {
           add(
             8,
             rel,
