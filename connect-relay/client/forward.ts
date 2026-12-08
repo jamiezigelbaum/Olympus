@@ -17,7 +17,7 @@
 import { DIRECTORY_MCP_PATH } from '../shared/directory-tools.ts';
 import { PRIVATE_ANSWER_PATH_PATTERN } from '../shared/private-answer.ts';
 
-/** Must equal RELAYED_REQUEST_HEADER in src/core/remote-access.ts (a test holds them equal). */
+/** Must equal RELAYED_REQUEST_HEADER in v1-archive:src/core/remote-access.ts (a test holds them equal). */
 export const RELAY_HEADER = 'x-olympus-relay';
 
 export const FORWARDED_PATHS = ['/mcp', DIRECTORY_MCP_PATH, '/connect/token', '/connect/revoke'] as const;
@@ -36,12 +36,12 @@ const BROWSER_GET_PATHS: readonly RegExp[] = [
  * The private answer panel's one-time collection and its source-open
  * request, POST only and exactly `/private/oly2p.<installId>.<secret>` or
  * that path plus `/open`, with no query
- * (src/workers/chatgpt/private-answer-jobs.ts). Nothing else under the prefix.
+ * (v1-archive:src/workers/chatgpt/private-answer-jobs.ts). Nothing else under the prefix.
  */
 const POST_PATH_PATTERNS: readonly RegExp[] = [PRIVATE_ANSWER_PATH_PATTERN];
 /**
  * Reviewer sign-in, forwarded only by a demo install (its data directory
- * carries the demo marker; src/core/remote-access.ts `demoInstallMarked`).
+ * carries the demo marker; v1-archive:src/core/remote-access.ts `demoInstallMarked`).
  */
 export const DEMO_AUTHORIZE_PATH = '/connect/demo/authorize';
 export const FORWARDED_METHODS = new Set(['GET', 'POST', 'DELETE']);

@@ -13,5 +13,5 @@
     "resolveJsonModule": true,
     "types": ["bun-types"]
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "eval/**/*.ts"]
+  "include": ["connect-relay/**/*.ts", "scripts/**/*.ts"]
 }

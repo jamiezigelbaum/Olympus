@@ -11,7 +11,7 @@ import { installTag } from '../server/log.ts';
 import { installAuthMessage } from '../shared/protocol.ts';
 import { mintCredential, AUTHENTICATED_RESPONSE_HEADER } from '../shared/tokens.ts';
 import { parseRequestLogEntry, type RequestLogEntry } from '../shared/request-log.ts';
-import { createTestClock, waitFor } from '../../test/helpers/test-clock.ts';
+import { createTestClock, waitFor } from './helpers/test-clock.ts';
 
 const HOST = 'mcp.olympus.test';
 const cleanup: Array<() => unknown> = [];

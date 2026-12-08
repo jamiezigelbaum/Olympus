@@ -1,6 +1,6 @@
 /**
  * What an MCP request was, for the one log line the engine
- * (src/workers/remote-mcp.ts) and the connect relay (server/relay.ts) each
+ * (v1-archive:src/workers/remote-mcp.ts) and the connect relay (server/relay.ts) each
  * write per request: method names from a fixed list and Olympus tool names,
  * never client-written text.
  */

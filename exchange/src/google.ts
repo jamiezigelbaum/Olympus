@@ -173,7 +173,7 @@ async function readBoundedText(
 /**
  * `grant_type=authorization_code` — the PKCE exchange, plus the confidential
  * client's secret Google requires from a Web-application client even with
- * PKCE (docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Why this exists").
+ * PKCE (v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Why this exists").
  */
 export async function exchangeGoogleAuthorizationCode(
   credentials: GoogleExchangeCredentials,

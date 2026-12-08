@@ -19,9 +19,9 @@
  * A private-answer job id names one answer the ChatGPT private-answer panel
  * may collect, once, directly from `https://<relay>/private/<id>`: the relay
  * routes it to the install that minted it, and only that engine knows the
- * job (single use, ten minutes; src/workers/chatgpt/private-answer-jobs.ts).
+ * job (single use, ten minutes; v1-archive:src/workers/chatgpt/private-answer-jobs.ts).
  * The answer itself is end-to-end sealed to a key the panel generates, so the
- * relay forwards ciphertext only (docs/design/chatgpt-plugin.md, "Private
+ * relay forwards ciphertext only (v1-archive:docs/design/chatgpt-plugin.md, "Private
  * answer panel").
  *
  * `<secret>` is 32 random bytes, base64url (43 characters). The relay never
@@ -98,7 +98,7 @@ export const SIGNIN_BRIDGE_PATH = '/connect/signin';
 /**
  * The install a provider sign-in's bounced callback belongs to, when the
  * engine started it for ChatGPT: its signed `state` names a nonce of the form
- * `<installId>_<random>` (src/core/oauth-relay.ts). The relay reads only that
+ * `<installId>_<random>` (v1-archive:src/core/oauth-relay.ts). The relay reads only that
  * prefix to route; the engine verifies the signature, nonce and origin.
  */
 export function oauthHandbackInstallId(state: string | null | undefined): string | undefined {

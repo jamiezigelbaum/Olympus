@@ -1,9 +1,9 @@
 name: WhatsApp bridge release build
 
 # The prebuilt WhatsApp bridges a release ships (Apple silicon and Linux x64),
-# so pairing needs no Go or C compiler. Run it on the exact release commit; publish its
-# artifact with scripts/publish-release-to-site.ts --whatsapp-bridge, which
-# refuses a bridge whose name is not the fingerprint of the tarball's source.
+# so pairing needs no Go or C compiler. Run it on the exact release commit;
+# publish its artifact with scripts/publish-release-to-site.ts --whatsapp-bridge,
+# which refuses a bridge whose name is not the fingerprint of the tarball's source.
 
 on:
   workflow_dispatch:
@@ -11,11 +11,8 @@ on:
       ref:
         description: Full 40-character commit SHA of the release
         required: true
-  # Every main, release branch and tag push, so every test build from main has the bridge its
-  # installer places (Sparta 2026-11-15: a main build changed the bridge fingerprint and shipped none,
-  # and WhatsApp capture never started). The release check fetches whatsapp-bridge-<platform>-<sha>.
   push:
-    branches: [main, 'claude/**']
+    branches: [main]
     tags: ['v*']
 
 permissions:
@@ -36,7 +33,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version-file: .bun-version
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: tools/whatsapp-bridge/go.mod
@@ -59,7 +56,15 @@ jobs:
           # The installer supports macOS 13 and later.
           MACOSX_DEPLOYMENT_TARGET: '13.0'
         run: |
-          name="$(bun src/core/whatsapp-bridge-name.ts tools/whatsapp-bridge)"
+          if [ -f scripts/whatsapp-bridge-name.ts ]; then
+            bridge_name_script=scripts/whatsapp-bridge-name.ts
+          elif [ -f src/core/whatsapp-bridge-name.ts ]; then
+            bridge_name_script=src/core/whatsapp-bridge-name.ts
+          else
+            echo "Missing WhatsApp bridge naming script." >&2
+            exit 1
+          fi
+          name="$(bun "$bridge_name_script" tools/whatsapp-bridge)"
           mkdir -p out
           (cd tools/whatsapp-bridge && go build -trimpath -o "../../out/$name-darwin-arm64" .)
           file "out/$name-darwin-arm64" | grep -q 'Mach-O 64-bit executable arm64'
@@ -70,6 +75,7 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 90
+
   linux-x64:
     # 22.04's glibc (2.35), so the bridge runs on the Linux hosts Olympus supports.
     runs-on: ubuntu-22.04
@@ -85,7 +91,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version-file: .bun-version
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: tools/whatsapp-bridge/go.mod
@@ -102,7 +108,15 @@ jobs:
           GOOS: linux
           GOARCH: amd64
         run: |
-          name="$(bun src/core/whatsapp-bridge-name.ts tools/whatsapp-bridge)"
+          if [ -f scripts/whatsapp-bridge-name.ts ]; then
+            bridge_name_script=scripts/whatsapp-bridge-name.ts
+          elif [ -f src/core/whatsapp-bridge-name.ts ]; then
+            bridge_name_script=src/core/whatsapp-bridge-name.ts
+          else
+            echo "Missing WhatsApp bridge naming script." >&2
+            exit 1
+          fi
+          name="$(bun "$bridge_name_script" tools/whatsapp-bridge)"
           mkdir -p out
           (cd tools/whatsapp-bridge && go build -trimpath -o "../../out/$name-linux-x64" .)
           file "out/$name-linux-x64" | grep -q 'ELF 64-bit LSB .*x86-64'

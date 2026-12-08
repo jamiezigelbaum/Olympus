@@ -123,7 +123,7 @@ async function connectSubmittedDemo(relay: RelayHandle, target: string, identity
     heartbeatMs: 500,
     backoff: { minMs: 50, maxMs: 200 },
     onStatus: (status) => statuses.push(status),
-    // A demo-marked install forwards its sign-in path too (src/core/remote-relay-runtime.ts).
+    // A demo-marked install forwards its sign-in path too (v1-archive:src/core/remote-relay-runtime.ts).
     forwardedPaths: [...FORWARDED_PATHS, DEMO_AUTHORIZE_PATH],
   });
   client.start();

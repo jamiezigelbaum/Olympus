@@ -2,7 +2,7 @@
   "name": "olympus-google-exchange",
   "private": true,
   "version": "1.0.0",
-  "description": "Cloudflare Worker: publisher-side Google OAuth token exchange for Olympus. See docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md.",
+  "description": "Cloudflare Worker: publisher-side Google OAuth token exchange for Olympus. See https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md.",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",

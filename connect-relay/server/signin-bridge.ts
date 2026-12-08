@@ -5,7 +5,7 @@
  * `http://127.0.0.1:<port>/go/<hand-off id>`.
  *
  * Google sign-in runs on that computer (owner decision 2026-10-13,
- * docs/ops/OAUTH_RELAY.md): the engine there redirects to Google, and Google
+ * v1-archive:docs/ops/OAUTH_RELAY.md): the engine there redirects to Google, and Google
  * returns to the engine on loopback, so the relay never sees a code or a
  * token. The engine sends a relayed visit of its `/go/<id>` link here
  * instead of spending it; only the direct visit on the computer does.

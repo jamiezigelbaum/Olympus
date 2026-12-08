@@ -7,7 +7,7 @@
  * the `STATS_TOKEN` Worker secret, sent either as `Authorization: Bearer` or,
  * so a non-technical owner can bookmark it, as `?token=`. A browser (an
  * `Accept` header naming text/html) gets a small readable page; anything else
- * gets JSON. docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md states the residual risk of
+ * gets JSON. v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md states the residual risk of
  * a token in a URL.
  */
 

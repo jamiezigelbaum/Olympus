@@ -1,7 +1,7 @@
 # Olympus's Google token-exchange endpoint.
 #
 # Contract, threat model, and the owner runbook for every step below:
-# docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md.
+# https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md.
 #
 # This file carries NO secrets. `GOOGLE_CLIENT_SECRET` is set with
 # `wrangler secret put GOOGLE_CLIENT_SECRET` after `wrangler deploy`, and never
@@ -12,7 +12,7 @@ main = "src/index.ts"
 compatibility_date = "2024-09-23"
 
 # One Worker Route on the zone the relay already lives on
-# (docs/ops/OAUTH_RELAY.md). Cloudflare resolves a Worker Route ahead of a
+# (https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/docs/ops/OAUTH_RELAY.md). Cloudflare resolves a Worker Route ahead of a
 # Pages custom domain on the same zone for any path the route matches, so this
 # coexists with the relay's Pages project without a new subdomain, DNS record,
 # or certificate. See the runbook's "Hostname and routing" section for why
@@ -41,7 +41,8 @@ RATE_LIMIT_WINDOW_SECONDS = "60"
 # distinct users over its whole lifetime, and sends the 101st to Google's own
 # error page, never back to Olympus. src/user-count.ts counts distinct accounts
 # from each successful sign-in; GET /exchange/stats reports "full" once the
-# reported number reaches GOOGLE_FULL_AT. Docs: docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md,
+# reported number reaches GOOGLE_FULL_AT. Docs:
+# https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md,
 # "User cap counter".
 #
 # Added to the counted number: accounts Google counts that this Worker did not
