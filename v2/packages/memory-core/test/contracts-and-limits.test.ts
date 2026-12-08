@@ -13,7 +13,6 @@ import {
   withTempDir,
 } from '../../../testkit.ts';
 import {
-  CONNECTOR_REGISTRY,
   DEFAULT_LIMITS,
   LEVELS,
   LEVEL_PRIVATE,
@@ -32,14 +31,50 @@ import {
   isMintedReadScope,
   isModelCallError,
   levelLabel,
-  listRegisteredSourceIds,
   loadLimitsFromDataDir,
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
+  type AttachmentSummary,
+  type CreateQueue,
+  type CreateSortStage,
+  type CreateVerbs,
+  type FreshnessReport,
+  type FreshnessRequestOptions,
+  type ItemAttachmentInfo,
+  type ItemCard,
+  type ItemFilter,
+  type Queue,
+  type QueueDeps,
+  type QueueStageCounts,
+  type QueueState,
+  type QueueStatus,
+  type ReadItemPayload,
   type ReadScope,
+  type RescreenItemResult,
+  type SearchHit,
+  type SortStage,
+  type SortStageDeps,
+  type SortStageItem,
+  type SortStageOptions,
+  type SortStageResult,
+  type SortStageUndecided,
+  type SortStageUndecidedKind,
+  type SortStageVerdict,
   type SourceDescriptor,
+  type SourceFreshnessEntry,
+  type SourceFreshnessErrorCode,
+  type SourceFreshnessOutcome,
+  type Store,
+  type VerbCallOptions,
+  type Verbs,
+  type VerbsDeps,
 } from '../src/index.ts';
+import {
+  runQueueConformance,
+  runSortStageConformance,
+  runVerbsConformance,
+} from '../conformance/index.ts';
 
 describe('L0 memory-core contracts, types, and limits', () => {
   let hookCount = 0;
@@ -239,9 +274,107 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(registry.listSourceIds()).toEqual(['synthetic-a']);
     expect(() => createConnectorRegistry([sampleA, sampleA])).toThrow('Duplicate sourceId');
     expect(() => createConnectorRegistry([{ ...sampleA, sourceId: '  ' }])).toThrow('non-empty');
+  });
 
-    // Every entry in the built-in registry has a unique non-empty sourceId.
-    const registered = listRegisteredSourceIds();
-    expect(new Set(registered).size).toBe(CONNECTOR_REGISTRY.length);
+  test('Amendment 2: exports Verbs, Queue, SortStage contracts from src/index and conformance suites from conformance/index', () => {
+    expect(typeof runVerbsConformance).toBe('function');
+    expect(typeof runQueueConformance).toBe('function');
+    expect(typeof runSortStageConformance).toBe('function');
+
+    // Type-level check that all Amendment 2 contracts and dependency shapes are reachable from @olympus/memory-core.
+    const typeChecks: {
+      verbs?: Verbs;
+      verbsDeps?: VerbsDeps;
+      createVerbs?: CreateVerbs;
+      verbCallOptions?: VerbCallOptions;
+      queue?: Queue;
+      queueDeps?: QueueDeps;
+      createQueue?: CreateQueue;
+      queueStatus?: QueueStatus;
+      queueStageCounts?: QueueStageCounts;
+      queueState?: QueueState;
+      freshnessReport?: FreshnessReport;
+      freshnessOptions?: FreshnessRequestOptions;
+      freshnessEntry?: SourceFreshnessEntry;
+      freshnessErrorCode?: SourceFreshnessErrorCode;
+      freshnessOutcome?: SourceFreshnessOutcome;
+      sortStage?: SortStage;
+      sortStageDeps?: SortStageDeps;
+      createSortStage?: CreateSortStage;
+      sortStageItem?: SortStageItem;
+      sortStageOptions?: SortStageOptions;
+      sortStageVerdict?: SortStageVerdict;
+      sortStageUndecided?: SortStageUndecided;
+      sortStageUndecidedKind?: SortStageUndecidedKind;
+      sortStageResult?: SortStageResult;
+      rescreenItemResult?: RescreenItemResult;
+    } = {};
+    expect(Object.keys(typeChecks)).toHaveLength(0);
+
+    // Compile-time invariants from Amendment 2 corrections:
+    // 1. SortStage.sort returns Promise<SortStageResult> ({ verdicts, undecided }).
+    type SortReturnCheck = ReturnType<SortStage['sort']> extends Promise<SortStageResult> ? true : never;
+    const sortReturnOk: SortReturnCheck = true;
+    // 2. QueueDeps never carries secretScreen; Store exposes rescreenItem.
+    type NoQueueSecretScreen = 'secretScreen' extends keyof QueueDeps ? never : true;
+    const noQueueSecretScreenOk: NoQueueSecretScreen = true;
+    const rescreenMethod: Store['rescreenItem'] | undefined = undefined;
+    // 3. FreshnessRequestOptions has no waitBudgetMs; SourceFreshnessEntry.error is closed SourceFreshnessErrorCode.
+    type NoWaitBudget = 'waitBudgetMs' extends keyof FreshnessRequestOptions ? never : true;
+    const noWaitBudgetOk: NoWaitBudget = true;
+    type FreshnessErrorCheck =
+      Exclude<SourceFreshnessEntry['error'], undefined> extends SourceFreshnessErrorCode ? true : never;
+    const freshnessErrorOk: FreshnessErrorCheck = true;
+
+    expect(sortReturnOk).toBe(true);
+    expect(noQueueSecretScreenOk).toBe(true);
+    expect(rescreenMethod).toBeUndefined();
+    expect(noWaitBudgetOk).toBe(true);
+    expect(freshnessErrorOk).toBe(true);
+  });
+
+  test('Amendment 4: exposes parent/attachment fields on cards, read, filter, and batched Store.getItemAttachments', () => {
+    const filter: ItemFilter = {
+      parent_item_id: 'email-1',
+      has_attachment: true,
+    };
+    const attachment: AttachmentSummary = {
+      item_id: 'att-1',
+      title: 'invoice.pdf',
+      media_kind: 'document',
+      extract_status: 'ready',
+      secure: true,
+    };
+    const info: ItemAttachmentInfo = {
+      item_id: 'email-1',
+      parent_item_id: null,
+      parent_title: null,
+      attachment_count: 1,
+      attachments: [attachment],
+    };
+    const cardShape: Pick<ItemCard, 'parent_item_id' | 'parent_title' | 'attachment_count'> = {
+      parent_item_id: null,
+      parent_title: null,
+      attachment_count: 1,
+    };
+    const hitShape: Pick<SearchHit, 'parent_item_id' | 'parent_title' | 'attachment_count'> = {
+      parent_item_id: 'email-1',
+      parent_title: 'Q4 Invoice',
+      attachment_count: 0,
+    };
+    const readShape: Pick<ReadItemPayload, 'parent_item_id' | 'parent_title' | 'attachments'> = {
+      parent_item_id: null,
+      parent_title: null,
+      attachments: [attachment],
+    };
+    const batchMethod: Store['getItemAttachments'] | undefined = undefined;
+
+    expect(filter.parent_item_id).toBe('email-1');
+    expect(filter.has_attachment).toBe(true);
+    expect(info.attachment_count).toBe(1);
+    expect(cardShape.attachment_count).toBe(1);
+    expect(hitShape.parent_title).toBe('Q4 Invoice');
+    expect(readShape.attachments).toHaveLength(1);
+    expect(batchMethod).toBeUndefined();
   });
 });

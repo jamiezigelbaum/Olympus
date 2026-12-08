@@ -26,7 +26,7 @@ function makeCleanTree(tempRoot: string, name: string): string {
     'packages/memory-core/src/limits.ts',
     'export const LIMITS_MAX_COUNT = 75;\nexport const DEFAULT_LIMITS = { LIST_DEFAULT_LIMIT: 20 } as const;\n',
   );
-  writeFixture(dir, 'packages/memory-core/src/connectors/registry.ts', 'export const CONNECTOR_REGISTRY = [];\n');
+  writeFixture(dir, 'packages/memory-core/src/connectors/registry.ts', 'export function createConnectorRegistry() { return {}; }\n');
   writeFixture(dir, 'packages/memory-core/src/store/db.ts', 'export const ok = true;\n');
   writeFixture(dir, 'packages/olympus/src/gate/scope.ts', 'export const ok = true;\n');
   writeFixture(dir, 'packages/olympus/src/surfaces/cli/main.ts', 'export const ok = true;\n');
@@ -94,6 +94,123 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
     } else {
       ok = false;
       console.error('SELF-TEST FAIL [clean tree]: unexpected result:', cleanReport);
+    }
+
+    // 1b. Rule 3 migrator read/ exemption: SELECT, PRAGMA query_only, and built-in SQLite drivers pass
+    const migratorReadDir = makeCleanTree(tempRoot, 'migrator-read-pass');
+    writeFixture(
+      migratorReadDir,
+      'tools/migrate-v1/src/read/v1-sql.ts',
+      [
+        'export async function readV1(useBun: boolean, cols: string) {',
+        "  const driver = useBun ? await import('bun:sqlite') : await import('node:sqlite');",
+        "  const pragmaOn = 'PRAGMA query_only = ON;';",
+        "  const pragmaRead = 'PRAGMA query_only';",
+        "  const query = 'SELECT id, title FROM items WHERE tombstoned = 0';",
+        '  const dynQuery = `SELECT id, ${cols} FROM items ORDER BY id ASC`;',
+        '  return { driver, pragmaOn, pragmaRead, query, dynQuery };',
+        '}',
+      ].join('\n') + '\n',
+    );
+    const migratorReadReport = runChecks({ rootDir: migratorReadDir });
+    if (migratorReadReport.breaches.length === 0) {
+      console.log('SELF-TEST PASS [rule 3 — migrator read/ SELECT + PRAGMA query_only + built-in SQLite drivers]: 0 breaches');
+    } else {
+      ok = false;
+      console.error('SELF-TEST FAIL [rule 3 — migrator read/ pass case]: unexpected breaches:', migratorReadReport.breaches);
+    }
+
+    // 1c. Rule 3 proving-ground exemptions: SELECT/PRAGMA query_only in grader/test/ & m0/, and built-in driver + writes in archive/v1-writer.ts pass
+    const pgPassDir = makeCleanTree(tempRoot, 'proving-ground-rule3-pass');
+    writeFixture(
+      pgPassDir,
+      'proving-ground/archive/v1-writer.ts',
+      [
+        "import { Database } from 'bun:sqlite';",
+        'export function writeFixtureStore(path: string) {',
+        '  const db = new Database(path);',
+        "  db.exec('PRAGMA journal_mode = DELETE; CREATE TABLE items (id TEXT PRIMARY KEY);');",
+        "  db.exec(\"INSERT INTO items (id) VALUES ('item-1')\");",
+        '  return db;',
+        '}',
+      ].join('\n') + '\n',
+    );
+    writeFixture(
+      pgPassDir,
+      'proving-ground/grader/test/verify.test.ts',
+      [
+        "import { Database } from 'bun:sqlite';",
+        'export function countItems(path: string) {',
+        '  const db = new Database(path, { readonly: true });',
+        "  db.exec('PRAGMA query_only = ON;');",
+        "  return db.query('SELECT COUNT(*) as n FROM items').get();",
+        '}',
+      ].join('\n') + '\n',
+    );
+    writeFixture(
+      pgPassDir,
+      'proving-ground/m0/lib/v1-sql.ts',
+      [
+        "import { Database } from 'bun:sqlite';",
+        'export function openRo(path: string) {',
+        '  const db = new Database(path, { readonly: true });',
+        "  db.exec('PRAGMA query_only = ON;');",
+        "  db.query('SELECT 1 FROM sqlite_master LIMIT 1').get();",
+        '  return db;',
+        '}',
+      ].join('\n') + '\n',
+    );
+    const pgPassReport = runChecks({ rootDir: pgPassDir });
+    if (pgPassReport.breaches.length === 0) {
+      console.log('SELF-TEST PASS [rule 3 — archive/v1-writer.ts write + grader/test/ & m0/ SELECT/PRAGMA query_only]: 0 breaches');
+    } else {
+      ok = false;
+      console.error('SELF-TEST FAIL [rule 3 — proving-ground pass case]: unexpected breaches:', pgPassReport.breaches);
+    }
+
+    // 1d. Rule 7 JSON asks: filter values (source ids, dates, names) do not become banned strings
+    const jsonAsksPassDir = makeCleanTree(tempRoot, 'rule7-json-filter-pass');
+    const jsonAsksPassFile = join(jsonAsksPassDir, 'asks.practice.json');
+    writeFileSync(
+      jsonAsksPassFile,
+      JSON.stringify(
+        {
+          schema_version: 1,
+          asks: [
+            {
+              id: 'ask-filter-1',
+              question: 'What did Dr. Novak say about the Lisbon invoice?',
+              filter: {
+                source: 'whatsapp.messages',
+                after: '2026-01-01T00:00:00.000Z',
+                author: 'Dr. Helena Novak-Vargas',
+              },
+              follow_up: {
+                question: 'Which ceramic kiln schedule did she attach?',
+              },
+            },
+          ],
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+    writeFixture(
+      jsonAsksPassDir,
+      'packages/olympus/src/engine/filter-values-ok.ts',
+      [
+        "export const src = 'whatsapp.messages';",
+        "export const since = '2026-01-01T00:00:00.000Z';",
+        "export const author = 'Dr. Helena Novak-Vargas';",
+      ].join('\n') + '\n',
+    );
+    const jsonAsksPassReport = runChecks({ rootDir: jsonAsksPassDir, asksPath: jsonAsksPassFile });
+    if (jsonAsksPassReport.breaches.length === 0) {
+      console.log('SELF-TEST PASS [rule 7 — JSON ask filter source id/date/name not banned]: 0 breaches');
+    } else {
+      ok = false;
+      console.error('SELF-TEST FAIL [rule 7 — JSON ask filter pass case]: unexpected breaches:', jsonAsksPassReport.breaches);
     }
 
     // 2. Planted must-catch scenarios covering all 10 rules + E, H, I + Codex AST bypasses
@@ -197,6 +314,132 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
         },
       },
       {
+        rule: 3,
+        label: 'INSERT in tools/migrate-v1/src/read/ caught',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'tools/migrate-v1/src/read/bad-insert.ts',
+            "export const q = 'INSERT INTO items (id) VALUES (1)';\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'other mutating SQL, ATTACH, disallowed PRAGMAs, and non-builtin SQLite driver in tools/migrate-v1/src/read/ caught',
+        minCount: 11,
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'tools/migrate-v1/src/read/bad-mutating.ts',
+            [
+              "import Database from 'better-sqlite3';",
+              'export const statements = [',
+              '  Database,',
+              "  'UPDATE items SET level = 0 WHERE id = 1',",
+              "  'DELETE FROM items WHERE id = 1',",
+              "  'REPLACE INTO items (id) VALUES (1)',",
+              "  'CREATE TABLE tmp (id INTEGER)',",
+              "  'ALTER TABLE items ADD COLUMN x TEXT',",
+              "  'DROP TABLE items',",
+              "  \"ATTACH DATABASE 'other.sqlite' AS other\",",
+              "  'PRAGMA journal_mode = WAL',",
+              "  'PRAGMA query_only = OFF',",
+              "  'SELECT id FROM items; INSERT INTO items (id) VALUES (1)',",
+              '];',
+            ].join('\n') + '\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'SELECT in tools/migrate-v1/src/write/ caught',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'tools/migrate-v1/src/write/bad-select.ts',
+            "export const q = 'SELECT id, title FROM items';\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'built-in SQLite driver in tools/migrate-v1/src/write/ caught',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'tools/migrate-v1/src/write/bad-driver.ts',
+            "import { Database } from 'bun:sqlite';\nexport { Database };\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'INSERT and disallowed PRAGMA in proving-ground/grader/test/ caught',
+        minCount: 2,
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'proving-ground/grader/test/bad-write.test.ts',
+            "export const q1 = 'INSERT INTO items (id) VALUES (1)';\nexport const q2 = 'PRAGMA journal_mode = WAL';\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'INSERT in proving-ground/m0/ caught',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'proving-ground/m0/bad-write.ts',
+            "export const q = 'INSERT INTO items (id) VALUES (1)';\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'SELECT in proving-ground/grader/src/ caught',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'proving-ground/grader/src/bad-select.ts',
+            "export const q = 'SELECT id, title FROM items';\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'write and SQLite driver in proving-ground/archive/ outside v1-writer.ts caught',
+        minCount: 2,
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'proving-ground/archive/other.ts',
+            "import { Database } from 'bun:sqlite';\nexport const db = Database;\nexport const q = 'INSERT INTO items (id) VALUES (1)';\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'non-builtin SQLite driver in proving-ground/archive/v1-writer.ts caught',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'proving-ground/archive/v1-writer.ts',
+            "import Database from 'better-sqlite3';\nexport { Database };\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
         rule: 4,
         label: 'quoted source id outside connector folder and registry (H)',
         setup: (dir) => {
@@ -253,6 +496,38 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
         },
       },
       {
+        rule: 7,
+        label: 'JSON ask file bans question and follow_up.question text while ignoring filter source id',
+        minCount: 2,
+        setup: (dir) => {
+          const asksFile = join(dir, 'asks.practice.json');
+          writeFileSync(
+            asksFile,
+            JSON.stringify({
+              schema_version: 1,
+              asks: [
+                {
+                  id: 'ask-1',
+                  question: 'What did Dr. Novak say about the Lisbon invoice?',
+                  filter: { source: 'whatsapp.messages', author: 'Dr. Helena Novak-Vargas' },
+                  follow_up: { question: 'Which ceramic kiln schedule did she attach?' },
+                },
+              ],
+            }),
+            'utf8',
+          );
+          writeFixture(
+            dir,
+            'packages/olympus/src/engine/bad-json-ask.ts',
+            [
+              'export const q1 = "What did Dr. Novak say about the Lisbon invoice?";',
+              'export const q2 = "Which ceramic kiln schedule did she attach?";',
+            ].join('\n') + '\n',
+          );
+          return { rootDir: dir, asksPath: asksFile };
+        },
+      },
+      {
         rule: 8,
         label: 'file exceeding 800 physical lines',
         setup: (dir) => {
@@ -286,6 +561,23 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
               '  if (items.length > 500) return { requestTimeout, stallMs, cfg, TIMEOUT_MS, MAX_RETRIES, pageSize };',
               '  const { OLYMPUS_SECRET_FLAG } = process.env;',
               '  return OLYMPUS_SECRET_FLAG;',
+              '}',
+            ].join('\n') + '\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 9,
+        label: 'non-unit-factor multiplication (sleep(attempt * 2000))',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'packages/olympus/src/engine/bad-backoff.ts',
+            [
+              'declare function sleep(ms: number): Promise<void>;',
+              'export async function retry(attempt: number) {',
+              '  await sleep(attempt * 2000);',
               '}',
             ].join('\n') + '\n',
           );
