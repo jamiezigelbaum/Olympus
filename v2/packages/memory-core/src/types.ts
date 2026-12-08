@@ -50,7 +50,7 @@ export function levelLabel(level: Level): LevelName | 'Reserved' {
   }
 }
 
-// --- Branded ReadScope (R15, check-boundaries rule 3) ---
+// --- Runtime-minted ReadScope (R15, freeze review D, check-boundaries rule 3) ---
 
 declare const READ_SCOPE_BRAND: unique symbol;
 
@@ -61,6 +61,17 @@ export interface ReadScope {
   readonly reason?: string;
 }
 
+/** Module-private registry of minted ReadScopes so plain/spread objects are rejected at runtime. */
+const MINTED_READ_SCOPES = new WeakSet<object>();
+
+function isReadableLevel(level: unknown): level is ReadableLevel {
+  return (
+    level === LEVEL_PRIVATE ||
+    level === LEVEL_SECURE ||
+    level === LEVEL_RESERVED_LOCAL
+  );
+}
+
 /**
  * Constructs a Private-only (level 0) ReadScope. Any caller may construct one.
  */
@@ -68,15 +79,17 @@ export function createPrivateReadScope(callerId: string): ReadScope {
   if (!callerId.trim()) {
     throw new Error('ReadScope requires a non-empty callerId');
   }
-  return Object.freeze({
+  const scope = Object.freeze({
     maxLevel: LEVEL_PRIVATE,
     callerId,
   }) as ReadScope;
+  MINTED_READ_SCOPES.add(scope);
+  return scope;
 }
 
 /**
  * Sole constructor for a ReadScope with maxLevel > 0.
- * Enforced by check-boundaries rule 3: only `olympus/src/gate/**` may call this.
+ * Enforced by check-boundaries rule 3: only `olympus/src/gate/**` (plus tests/conformance) may call this.
  * Secret (30) is never readable and is rejected at runtime.
  */
 export function createElevatedReadScope(params: {
@@ -90,18 +103,38 @@ export function createElevatedReadScope(params: {
   if (!params.reason.trim()) {
     throw new Error('Elevated ReadScope requires a non-empty reason');
   }
-  if (
-    params.maxLevel !== LEVEL_PRIVATE &&
-    params.maxLevel !== LEVEL_SECURE &&
-    params.maxLevel !== LEVEL_RESERVED_LOCAL
-  ) {
+  if (!isReadableLevel(params.maxLevel)) {
     throw new Error(`Invalid readable maxLevel for ReadScope: ${String(params.maxLevel)}`);
   }
-  return Object.freeze({
+  const scope = Object.freeze({
     maxLevel: params.maxLevel,
     callerId: params.callerId,
     reason: params.reason,
   }) as ReadScope;
+  MINTED_READ_SCOPES.add(scope);
+  return scope;
+}
+
+/** Returns true iff `value` was minted by createPrivateReadScope or createElevatedReadScope and is < Secret. */
+export function isMintedReadScope(value: unknown): value is ReadScope {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  if (!MINTED_READ_SCOPES.has(value)) {
+    return false;
+  }
+  const candidate = value as { readonly maxLevel?: unknown };
+  return isReadableLevel(candidate.maxLevel);
+}
+
+/**
+ * Runtime boundary guard called first by every scoped Store method (freeze review D).
+ * Rejects unminted plain objects, spread copies, and any scope attempting level 30.
+ */
+export function assertMintedReadScope(scope: ReadScope): void {
+  if (!isMintedReadScope(scope)) {
+    throw new Error('Unminted or invalid ReadScope rejected');
+  }
 }
 
 // --- Schema row types (Plan section 3.1, 0001_initial.sql) ---
@@ -401,291 +434,5 @@ export interface FormattedMessage {
   readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'deleted';
 }
 
-// --- Uniform async wait shape (R36) ---
-
-export interface RunningResult {
-  readonly status: 'running';
-  readonly call_id: string;
-  readonly stage?: string;
-  readonly message?: string;
-}
-
-export type VerbOutcome<T> = ({ readonly status: 'done' } & T) | RunningResult;
-
-// --- Four verbs: list, read, search, answer (Plan 5.1, 11.9) ---
-
-export type TotalMatching = number | '1000+';
-
-export interface DisambiguationCandidate {
-  readonly kind: 'conversation' | 'folder' | 'person';
-  readonly id: string;
-  readonly title: string;
-  readonly source?: string;
-  readonly detail?: string;
-  readonly possibly_same?: boolean;
-}
-
-export interface ApprovalPromptRef {
-  readonly approval_id: string;
-  readonly approval_url: string;
-  readonly expires_at: number;
-  readonly summary: string;
-}
-
-export type ListKind = 'items' | 'conversations' | 'folders' | 'count';
-export type ListGroupBy = 'source' | 'folder' | 'chat' | 'person' | 'year';
-export type ListSort = 'newest_saved' | 'newest_authored' | 'oldest_authored';
-
-export interface ListInput extends ItemFilter {
-  kind?: ListKind;
-  group_by?: ListGroupBy;
-  sort?: ListSort;
-  limit?: number;
-  cursor?: string;
-  call_id?: string;
-}
-
-export interface ItemCard {
-  readonly item_id: string;
-  readonly source: string;
-  readonly part: string;
-  readonly account_id: string;
-  readonly media_kind: MediaKind;
-  readonly message_kind: MessageKind;
-  readonly title: string | null;
-  readonly sender: ResolvedSender | null;
-  readonly conversation_id: string | null;
-  readonly conversation_title: string | null;
-  readonly folder_names: readonly string[];
-  readonly canonical_url: string | null;
-  readonly authored_at: number | null;
-  readonly saved_at: number;
-  readonly saved_at_estimated: boolean;
-  readonly secure: boolean;
-  readonly tier_source: TierSource;
-  readonly extract_status: ExtractStatus;
-  readonly preview: string | null;
-}
-
-export interface ConversationCard {
-  readonly conversation_id: string;
-  readonly account_id: string;
-  readonly source: string;
-  readonly kind: ConversationKind;
-  readonly title: string;
-  readonly parent_conversation_id: string | null;
-  readonly last_item_at: number | null;
-  readonly item_count: number;
-}
-
-export interface FolderCard {
-  readonly folder_id: string;
-  readonly account_id: string;
-  readonly source: string;
-  readonly grouping_kind: GroupingKind;
-  readonly name: string;
-  readonly path: string | null;
-  readonly parent_folder_id: string | null;
-  readonly sync_mode: SyncMode | null;
-  readonly item_count: number;
-}
-
-export interface CountBucket {
-  readonly key: string;
-  readonly label: string;
-  readonly count: number;
-}
-
-export interface ListResult {
-  readonly kind: ListKind;
-  readonly items?: readonly ItemCard[];
-  readonly conversations?: readonly ConversationCard[];
-  readonly folders?: readonly FolderCard[];
-  readonly counts?: readonly CountBucket[];
-  readonly total_matching: TotalMatching;
-  readonly exact_count?: number;
-  readonly next_cursor: string | null;
-  readonly candidates?: readonly DisambiguationCandidate[];
-  readonly omitted_secure_count?: number;
-}
-
-export interface ReadSpan {
-  readonly item_id: string;
-  readonly start_char: number;
-  readonly end_char: number;
-  readonly widen?: 'none' | 'section';
-}
-
-export interface ReadInput {
-  item_ids?: readonly string[];
-  conversation_id?: string;
-  last_n?: number;
-  span?: ReadSpan;
-  send_to_owner?: boolean;
-  call_id?: string;
-}
-
-export interface ReadItemPayload {
-  readonly item_id: string;
-  readonly source: string;
-  readonly part: string;
-  readonly media_kind: MediaKind;
-  readonly title: string | null;
-  readonly sender: ResolvedSender | null;
-  readonly authored_at: number | null;
-  readonly saved_at: number;
-  readonly canonical_url: string | null;
-  readonly secure: boolean;
-  readonly verbatim: boolean;
-  readonly text: string | null;
-  readonly start_char: number;
-  readonly end_char: number;
-  readonly total_chars: number;
-  readonly heading: string | null;
-  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'truncated_to_link';
-  readonly exact_text_url?: string | null;
-}
-
-export interface DirectSendReceipt {
-  readonly sent: true;
-  readonly chars: number;
-  readonly parts: number;
-}
-
-export interface ReadResult {
-  readonly items: readonly ReadItemPayload[];
-  readonly messages?: readonly FormattedMessage[];
-  readonly direct_send?: DirectSendReceipt;
-  readonly secure_marker?: string;
-  readonly omitted_secure_count: number;
-  readonly approval_required?: ApprovalPromptRef;
-  readonly denied_reason?: string;
-}
-
-export type SearchSort = 'relevance' | 'newest';
-
-export interface SearchInput {
-  query: string;
-  filter?: ItemFilter;
-  /** `'newest'` orders the reranker's kept set by date, newest first. Defaults to `'relevance'`. */
-  sort?: SearchSort;
-  limit?: number;
-  cursor?: string;
-  call_id?: string;
-}
-
-export interface CitationSpan {
-  readonly item_id: string;
-  readonly start_char: number;
-  readonly end_char: number;
-  readonly canonical_url?: string | null;
-}
-
-export interface SearchFacetBucket {
-  readonly key: string;
-  readonly label: string;
-  readonly count: TotalMatching;
-}
-
-export interface SearchFacets {
-  readonly by_source: readonly SearchFacetBucket[];
-  readonly by_year: readonly SearchFacetBucket[];
-  readonly by_person: readonly SearchFacetBucket[];
-}
-
-export interface ReplyContext {
-  readonly direction: 'parent' | 'reply';
-  readonly item_id: string;
-  readonly title: string | null;
-  readonly sender: ResolvedSender | null;
-  readonly authored_at: number | null;
-  readonly secure: boolean;
-  readonly snippet: string | null;
-}
-
-export type PersonMatchTag = 'sent_by' | 'mentions' | 'possibly_about';
-
-export interface SearchHit {
-  readonly item_id: string;
-  readonly chunk_id: string | null;
-  readonly score: number;
-  readonly source: string;
-  readonly part: string;
-  readonly media_kind: MediaKind;
-  readonly title: string | null;
-  readonly sender: ResolvedSender | null;
-  readonly conversation_id: string | null;
-  readonly conversation_title: string | null;
-  readonly authored_at: number | null;
-  readonly saved_at: number;
-  readonly canonical_url: string | null;
-  readonly secure: boolean;
-  readonly snippet: string | null;
-  readonly span: CitationSpan;
-  readonly heading: string | null;
-  readonly replies_to: readonly ReplyContext[];
-  readonly person_tag?: PersonMatchTag;
-}
-
-export interface SearchResult {
-  readonly hits: readonly SearchHit[];
-  readonly total_matching: TotalMatching;
-  readonly facets: SearchFacets;
-  /** Absent when no further hits remain. */
-  readonly next_cursor?: string;
-  /** True when a candidate pool was full, so "everything" cannot be promised. */
-  readonly pool_capped: boolean;
-  readonly candidates?: readonly DisambiguationCandidate[];
-}
-
-export interface AnswerInput {
-  question: string;
-  item_ids?: readonly string[];
-  filter?: ItemFilter;
-  conversation_id?: string;
-  deep_read?: boolean;
-  call_id?: string;
-}
-
-export interface AnswerCitation {
-  readonly item_id: string;
-  readonly start_char: number;
-  readonly end_char: number;
-  readonly canonical_url: string | null;
-  readonly title: string | null;
-  readonly secure: boolean;
-}
-
-export interface StaleAccountRef {
-  readonly account_id: string;
-  readonly source: string;
-  readonly display_name: string;
-  readonly status: AccountStatus;
-  readonly last_success_at: number | null;
-}
-
-export interface AnswerCoverage {
-  readonly searched_sources: readonly string[];
-  readonly items_considered: number;
-  readonly pending_extract_count: number;
-  readonly pending_judge_count: number;
-  readonly parked_failure_count: number;
-  readonly unreadable_count: number;
-  readonly partial_extract_count: number;
-  readonly stale_accounts: readonly StaleAccountRef[];
-  readonly deep_read_sections_read?: number;
-  readonly deep_read_truncated?: boolean;
-  readonly omitted_secure_count?: number;
-}
-
-export interface AnswerResult {
-  readonly answer: string;
-  readonly citations: readonly AnswerCitation[];
-  readonly coverage: AnswerCoverage;
-  readonly model_used: string;
-  readonly secure: boolean;
-  readonly secure_marker?: string;
-  readonly truncated_at_turn_cap?: boolean;
-  readonly continuation_hint?: string;
-  readonly approval_required?: ApprovalPromptRef;
-}
+// Re-export the four verbs' inputs and results from verb-types.ts (freeze review section J).
+export type * from './verb-types.ts';

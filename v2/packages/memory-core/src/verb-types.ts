@@ -1,0 +1,342 @@
+// Four core verbs' inputs and results, async wait shape (R36), and direct-send shapes (Plan 5.1, 6, 11.9).
+// Split from types.ts per freeze review section J to keep each file concise.
+
+import type {
+  AccountStatus,
+  ConversationKind,
+  ExtractStatus,
+  GroupingKind,
+  ItemFilter,
+  MediaKind,
+  MessageKind,
+  ResolvedSender,
+  SyncMode,
+  TierSource,
+} from './types.ts';
+
+// --- Uniform async wait shape (R36) ---
+
+export interface RunningResult {
+  readonly status: 'running';
+  readonly call_id: string;
+  readonly stage?: string;
+  readonly message?: string;
+}
+
+export type VerbOutcome<T> = ({ readonly status: 'done' } & T) | RunningResult;
+
+// --- Shared verb response shapes ---
+
+/** Exact count or capped sentinel derived from TOTAL_MATCHING_CAP (e.g. "1000+"). */
+export type TotalMatching = number | `${number}+`;
+
+export interface DisambiguationCandidate {
+  readonly kind: 'conversation' | 'folder' | 'person';
+  readonly id: string;
+  readonly title: string;
+  readonly source?: string;
+  readonly detail?: string;
+  readonly possibly_same?: boolean;
+}
+
+export interface ApprovalPromptRef {
+  readonly approval_id: string;
+  readonly approval_url: string;
+  readonly expires_at: number;
+  readonly summary: string;
+}
+
+// --- Verb 1: list ---
+
+export type ListKind = 'items' | 'conversations' | 'folders' | 'count';
+export type ListGroupBy = 'source' | 'folder' | 'chat' | 'person' | 'year';
+export type ListSort = 'newest_saved' | 'newest_authored' | 'oldest_authored';
+
+export interface ListInput extends ItemFilter {
+  kind?: ListKind;
+  group_by?: ListGroupBy;
+  sort?: ListSort;
+  limit?: number;
+  cursor?: string;
+  call_id?: string;
+}
+
+export interface ItemCard {
+  readonly item_id: string;
+  readonly source: string;
+  readonly part: string;
+  readonly account_id: string;
+  readonly media_kind: MediaKind;
+  readonly message_kind: MessageKind;
+  readonly title: string | null;
+  readonly sender: ResolvedSender | null;
+  readonly conversation_id: string | null;
+  readonly conversation_title: string | null;
+  readonly folder_names: readonly string[];
+  readonly canonical_url: string | null;
+  readonly authored_at: number | null;
+  readonly saved_at: number;
+  readonly saved_at_estimated: boolean;
+  readonly secure: boolean;
+  readonly tier_source: TierSource;
+  readonly extract_status: ExtractStatus;
+  readonly preview: string | null;
+}
+
+export interface ConversationCard {
+  readonly conversation_id: string;
+  readonly account_id: string;
+  readonly source: string;
+  readonly kind: ConversationKind;
+  readonly title: string;
+  readonly parent_conversation_id: string | null;
+  readonly last_item_at: number | null;
+  readonly item_count: number;
+}
+
+export interface FolderCard {
+  readonly folder_id: string;
+  readonly account_id: string;
+  readonly source: string;
+  readonly grouping_kind: GroupingKind;
+  readonly name: string;
+  readonly path: string | null;
+  readonly parent_folder_id: string | null;
+  readonly sync_mode: SyncMode | null;
+  readonly item_count: number;
+}
+
+export interface CountBucket {
+  readonly key: string;
+  readonly label: string;
+  readonly count: number;
+}
+
+export interface ListResult {
+  readonly kind: ListKind;
+  readonly items?: readonly ItemCard[];
+  readonly conversations?: readonly ConversationCard[];
+  readonly folders?: readonly FolderCard[];
+  readonly counts?: readonly CountBucket[];
+  readonly total_matching: TotalMatching;
+  readonly exact_count?: number;
+  readonly next_cursor: string | null;
+  readonly candidates?: readonly DisambiguationCandidate[];
+  readonly omitted_secure_count?: number;
+}
+
+// --- Verb 2: read ---
+
+export interface ReadSpan {
+  readonly item_id: string;
+  readonly start_char: number;
+  readonly end_char: number;
+  readonly widen?: 'none' | 'section';
+}
+
+export interface ReadInput {
+  item_ids?: readonly string[];
+  conversation_id?: string;
+  last_n?: number;
+  span?: ReadSpan;
+  send_to_owner?: boolean;
+  call_id?: string;
+}
+
+export interface ReadItemPayload {
+  readonly item_id: string;
+  readonly source: string;
+  readonly part: string;
+  readonly media_kind: MediaKind;
+  readonly title: string | null;
+  readonly sender: ResolvedSender | null;
+  readonly authored_at: number | null;
+  readonly saved_at: number;
+  readonly canonical_url: string | null;
+  readonly secure: boolean;
+  readonly verbatim: boolean;
+  readonly text: string | null;
+  readonly start_char: number;
+  readonly end_char: number;
+  readonly total_chars: number;
+  readonly heading: string | null;
+  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'truncated_to_link';
+  readonly exact_text_url?: string | null;
+}
+
+/** Exact agent-facing receipt returned when send_to_owner delivers directly (Plan 6, R18). */
+export interface DirectSendReceipt {
+  readonly sent: true;
+  readonly chars: number;
+  readonly parts: number;
+}
+
+/** Single formatted message part for host-only durable direct send (Plan 6, P8, P11). */
+export interface DirectSendPart {
+  readonly index: number;
+  readonly total: number;
+  readonly text: string;
+}
+
+/** Attachment payload when inline parts exceed DIRECT_SEND_MAX_INLINE_PARTS. */
+export interface DirectSendAttachment {
+  readonly filename: string;
+  readonly mime_type: 'text/plain';
+  readonly content: string;
+}
+
+/**
+ * Host-only direct-send handoff produced by the engine from policy.json's owner target.
+ * Surfaces execute the outbound send, acknowledge via /v1/delivery/:delivery_id/ack,
+ * and return only `receipt` to the agent (never exposing owner_target or parts to the model).
+ */
+export interface DirectSendHandoff {
+  readonly delivery_id: string;
+  readonly owner_target: string;
+  readonly mode: 'inline_parts' | 'text_attachment';
+  readonly parts: readonly DirectSendPart[];
+  readonly attachment?: DirectSendAttachment;
+  readonly receipt: DirectSendReceipt;
+}
+
+export interface ReadResult {
+  readonly items: readonly ReadItemPayload[];
+  readonly messages?: readonly import('./types.ts').FormattedMessage[];
+  readonly direct_send?: DirectSendReceipt;
+  readonly secure_marker?: string;
+  readonly omitted_secure_count: number;
+  readonly approval_required?: ApprovalPromptRef;
+  readonly denied_reason?: string;
+}
+
+// --- Verb 3: search ---
+
+export type SearchSort = 'relevance' | 'newest';
+
+export interface SearchInput {
+  query: string;
+  filter?: ItemFilter;
+  /** `'newest'` orders the reranker's kept set by date, newest first. Defaults to `'relevance'`. */
+  sort?: SearchSort;
+  limit?: number;
+  cursor?: string;
+  call_id?: string;
+}
+
+export interface CitationSpan {
+  readonly item_id: string;
+  readonly start_char: number;
+  readonly end_char: number;
+  readonly canonical_url?: string | null;
+}
+
+export interface SearchFacetBucket {
+  readonly key: string;
+  readonly label: string;
+  readonly count: TotalMatching;
+}
+
+export interface SearchFacets {
+  readonly by_source: readonly SearchFacetBucket[];
+  readonly by_year: readonly SearchFacetBucket[];
+  readonly by_person: readonly SearchFacetBucket[];
+}
+
+export interface ReplyContext {
+  readonly direction: 'parent' | 'reply';
+  readonly item_id: string;
+  readonly title: string | null;
+  readonly sender: ResolvedSender | null;
+  readonly authored_at: number | null;
+  readonly secure: boolean;
+  readonly snippet: string | null;
+}
+
+export type PersonMatchTag = 'sent_by' | 'mentions' | 'possibly_about';
+
+export interface SearchHit {
+  readonly item_id: string;
+  readonly chunk_id: string | null;
+  readonly score: number;
+  readonly source: string;
+  readonly part: string;
+  readonly media_kind: MediaKind;
+  readonly title: string | null;
+  readonly sender: ResolvedSender | null;
+  readonly conversation_id: string | null;
+  readonly conversation_title: string | null;
+  readonly authored_at: number | null;
+  readonly saved_at: number;
+  readonly canonical_url: string | null;
+  readonly secure: boolean;
+  readonly snippet: string | null;
+  readonly span: CitationSpan;
+  readonly heading: string | null;
+  readonly replies_to: readonly ReplyContext[];
+  readonly person_tag?: PersonMatchTag;
+}
+
+export interface SearchResult {
+  readonly hits: readonly SearchHit[];
+  readonly total_matching: TotalMatching;
+  readonly facets: SearchFacets;
+  /** Absent when no further hits remain. */
+  readonly next_cursor?: string;
+  /** True when a candidate pool was full, so "everything" cannot be promised. */
+  readonly pool_capped: boolean;
+  readonly candidates?: readonly DisambiguationCandidate[];
+}
+
+// --- Verb 4: answer ---
+
+export interface AnswerInput {
+  question: string;
+  item_ids?: readonly string[];
+  filter?: ItemFilter;
+  conversation_id?: string;
+  deep_read?: boolean;
+  call_id?: string;
+}
+
+export interface AnswerCitation {
+  readonly item_id: string;
+  readonly start_char: number;
+  readonly end_char: number;
+  readonly canonical_url: string | null;
+  readonly title: string | null;
+  readonly secure: boolean;
+}
+
+export interface StaleAccountRef {
+  readonly account_id: string;
+  readonly source: string;
+  readonly display_name: string;
+  readonly status: AccountStatus;
+  readonly last_success_at: number | null;
+}
+
+export interface AnswerCoverage {
+  readonly searched_sources: readonly string[];
+  readonly items_considered: number;
+  readonly pending_extract_count: number;
+  readonly pending_judge_count: number;
+  readonly parked_failure_count: number;
+  readonly unreadable_count: number;
+  readonly partial_extract_count: number;
+  readonly stale_accounts: readonly StaleAccountRef[];
+  readonly deep_read_sections_read?: number;
+  readonly deep_read_truncated?: boolean;
+  readonly omitted_secure_count?: number;
+}
+
+export interface AnswerResult {
+  readonly answer: string;
+  readonly citations: readonly AnswerCitation[];
+  readonly coverage: AnswerCoverage;
+  readonly model_used: string;
+  readonly secure: boolean;
+  readonly secure_marker?: string;
+  readonly truncated_at_turn_cap?: boolean;
+  readonly continuation_hint?: string;
+  readonly approval_required?: ApprovalPromptRef;
+}

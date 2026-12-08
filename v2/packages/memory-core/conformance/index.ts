@@ -1,5 +1,11 @@
-export { runStoreConformance } from './store.ts';
-export type { StoreFactory } from './store.ts';
+export {
+  SCRIPTED_SECRET_CANARY,
+  createScriptedSecretScreen,
+  runStoreConformance,
+} from './store.ts';
+export type { StoreFactory, StoreFactoryOptions } from './store.ts';
+export { runSecretScreenConformance } from './secret-screen.ts';
+export type { SecretScreenFactory, SecretScreenTestHarness } from './secret-screen.ts';
 export { runVectorIndexConformance } from './vector-index.ts';
 export type { VectorIndexFactory } from './vector-index.ts';
 export { runModelProviderConformance } from './model-provider.ts';

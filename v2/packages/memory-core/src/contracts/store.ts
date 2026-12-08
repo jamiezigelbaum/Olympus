@@ -1,6 +1,7 @@
 // Store contract (Plan 3.1, 3.2, R8, R9, R10, R15, P10, P17, P21).
 // Interfaces only. Implemented by lane L1 (`memory-core/src/store/`).
 
+import type { SortVerdictLevel } from './model-provider.ts';
 import type {
   Account,
   AccountStatus,
@@ -35,6 +36,7 @@ import type {
   PeopleExclusion,
   Person,
   ReadScope,
+  ResolvedSender,
   SearchSort,
   Spending,
   SpendingJob,
@@ -63,6 +65,11 @@ export interface UpsertChunkInput {
   readonly index_version: string;
 }
 
+/**
+ * Content-only write input (freeze review section A).
+ * Callers cannot pass any privacy level, tier_source, judge, or secret-screen fields:
+ * the Store computes the item's level inside its single write transaction.
+ */
 export interface UpsertItemInput {
   readonly account_id: string;
   readonly source: string;
@@ -86,14 +93,6 @@ export interface UpsertItemInput {
   readonly status?: ItemStatus;
   readonly superseded_by?: string | null;
   readonly deleted_at?: number | null;
-  readonly tier?: Level;
-  readonly tier_source?: TierSource;
-  readonly tier_model?: string | null;
-  readonly judge_version?: string | null;
-  readonly judged_hash?: string | null;
-  readonly judged_at?: number | null;
-  readonly screened_hash?: string | null;
-  readonly secret_detected?: boolean;
   readonly extract_status?: ExtractStatus;
   readonly extract_partial?: boolean;
   readonly extract_model?: string | null;
@@ -105,8 +104,15 @@ export interface UpsertItemInput {
   readonly chunks?: readonly UpsertChunkInput[];
 }
 
+/** Content-free receipt returned by Store item write methods (never returns body_text unscoped). */
 export interface UpsertItemResult {
-  readonly item: Item;
+  readonly item_id: string;
+  readonly tier: Level;
+  readonly tier_source: TierSource;
+  readonly saved_at: number;
+  readonly body_hash: string | null;
+  readonly screened_hash: string | null;
+  readonly secret_detected: boolean;
   readonly created: boolean;
   readonly body_changed: boolean;
   readonly chunks_replaced: boolean;
@@ -114,9 +120,70 @@ export interface UpsertItemResult {
   readonly released_media_sha256s: readonly string[];
 }
 
+/** Judge verdict write (freeze review A.2). Applies only when body_hash matches and tier_source is pending. */
+export interface RecordJudgeVerdictInput {
+  readonly item_id: string;
+  readonly judged_hash: string;
+  readonly level: SortVerdictLevel;
+  readonly judge_version: string;
+  readonly model: string;
+  readonly judged_at?: number;
+}
+
+export interface RecordJudgeVerdictResult {
+  readonly applied: boolean;
+  readonly item_id: string;
+  readonly tier: Level;
+  readonly tier_source: TierSource;
+}
+
+/** Extract-stage write (freeze review A.3). Enters the same write transaction and secret screen as upsertItem. */
+export interface RecordExtractResultInput {
+  readonly item_id: string;
+  readonly extract_status: ExtractStatus;
+  readonly body_text?: string | null;
+  readonly body_hash?: string | null;
+  readonly extract_partial?: boolean;
+  readonly extract_model?: string | null;
+  readonly extract_error?: string | null;
+  readonly chunks?: readonly UpsertChunkInput[];
+}
+
+/**
+ * Migrator import of settled v1 levels (freeze review A.4).
+ * Enforced by check-boundaries rule 3: callable only under `tools/migrate-v1/` (and tests/conformance).
+ */
+export interface ImportSettledItemInput extends UpsertItemInput {
+  readonly settled_tier: Level;
+  readonly settled_tier_source: TierSource;
+  readonly tier_model?: string | null;
+  readonly judge_version?: string | null;
+  readonly judged_hash?: string | null;
+  readonly judged_at?: number | null;
+  readonly screened_hash?: string | null;
+}
+
+/** Hash-checked chunk replacement so stale queue workers cannot overwrite newer text. */
+export interface ReplaceChunksInput {
+  readonly item_id: string;
+  readonly expected_body_hash: string;
+  readonly chunks: readonly UpsertChunkInput[];
+}
+
+export interface ReplaceChunksResult {
+  readonly applied: boolean;
+  readonly released_media_sha256s: readonly string[];
+}
+
 export interface ScopedItem extends Item {
   /** True when the item's tier exceeds the caller's ReadScope and content fields were withheld. */
   readonly content_withheld: boolean;
+  /** Resolved sender projection from identities/people (Plan 8, R42). */
+  readonly resolved_sender: ResolvedSender | null;
+  /** Resolved conversation title when conversation_id is set. */
+  readonly conversation_title: string | null;
+  /** Resolved folder/label/tag/notebook names attached to this item. */
+  readonly folder_names: readonly string[];
 }
 
 export interface StoreListItemsQuery {
@@ -313,17 +380,20 @@ export interface Store {
   // Lifecycle
   close(): Promise<void>;
 
-  // Single authoritative write path (R8)
+  // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A)
   upsertItem(input: UpsertItemInput): Promise<UpsertItemResult>;
-  replaceChunks(
-    itemId: string,
-    chunks: readonly UpsertChunkInput[],
-  ): Promise<{ readonly released_media_sha256s: readonly string[] }>;
+  recordJudgeVerdict(input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult>;
+  recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
+  /** Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance). */
+  importSettledItem(input: ImportSettledItemInput): Promise<UpsertItemResult>;
+  replaceChunks(input: ReplaceChunksInput): Promise<ReplaceChunksResult>;
 
-  // Scoped reads: every item/chunk/search/edge read requires a ReadScope (R15)
+  // Scoped reads: every method calls assertMintedReadScope(scope) first (R15, freeze review D)
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
   getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]>;
   listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult>;
+  /** Returns live, non-Secret item IDs matching `filter` for pre-filtered VectorIndex.search. */
+  listMatchingItemIds(scope: ReadScope, filter?: ItemFilter): Promise<ReadonlySet<string>>;
   listConversations(
     scope: ReadScope,
     query: StoreListConversationsQuery,
@@ -369,7 +439,8 @@ export interface Store {
   addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
   listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
-  // Owner rules (raising rules update matching items in the same transaction, R40)
+  // Owner rules (raising rules update matching items in the same transaction, R40).
+  // Rule 3: upsertOwnerRule and deleteOwnerRule callable only under `olympus/src/gate/` and `tools/migrate-v1/`.
   upsertOwnerRule(
     input: UpsertOwnerRuleInput,
   ): Promise<{ readonly rule: OwnerRule; readonly affected_item_count: number }>;

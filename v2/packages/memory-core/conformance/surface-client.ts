@@ -1,36 +1,50 @@
-// SurfaceClient contract conformance suite (Plan 4.2, 6, 11.8, R18, R27, R37).
+// SurfaceClient contract conformance suite (Plan 4.2, 6, 11.8, R18, R27, R37, freeze review C).
 
 import { describe, expect, test } from '../../../testkit.ts';
-import type { CallerContext, SurfaceClient } from '../src/contracts/surface-client.ts';
+import type { SurfaceClient, TurnFacts } from '../src/contracts/surface-client.ts';
+import type { VerbOutcome } from '../src/types.ts';
 
 export type SurfaceClientFactory = () => SurfaceClient | Promise<SurfaceClient>;
 
-function ownerCaller(surface: SurfaceClient['surfaceKind']): CallerContext {
+function ownerTurn(surface: SurfaceClient['surfaceKind']): TurnFacts {
   return {
-    surface,
-    surface_token_id: 'tok-owner',
     session_id: 'sess-owner',
     turn_id: 'turn-1',
     session_kind: surface === 'mcp' ? 'local_mcp' : 'owner_dm',
     sender_is_owner: true,
-    is_secure_model_agent: false,
     supports_direct_send: surface === 'openclaw',
     approval_channel: surface === 'openclaw' ? 'openclaw_card' : 'approval_page',
   };
 }
 
-function nonOwnerGroupCaller(surface: SurfaceClient['surfaceKind']): CallerContext {
+function nonOwnerGroupTurn(): TurnFacts {
   return {
-    surface,
-    surface_token_id: 'tok-other',
     session_id: 'sess-group',
     turn_id: 'turn-group-1',
     session_kind: 'group',
     sender_is_owner: false,
-    is_secure_model_agent: false,
     supports_direct_send: false,
     approval_channel: 'approval_page',
   };
+}
+
+const MAX_POLL_STEPS = 5;
+
+async function awaitDone<T>(
+  invoke: (callId?: string) => Promise<VerbOutcome<T>>,
+): Promise<{ readonly status: 'done' } & T> {
+  let callId: string | undefined;
+  for (let step = 0; step < MAX_POLL_STEPS; step += 1) {
+    const res = await invoke(callId);
+    if (res.status === 'done') {
+      return res;
+    }
+    expect(res.status).toBe('running');
+    expect(typeof res.call_id).toBe('string');
+    expect(res.call_id.length).toBeGreaterThan(0);
+    callId = res.call_id;
+  }
+  throw new Error(`Verb did not reach status: 'done' within ${MAX_POLL_STEPS} polls`);
 }
 
 export function runSurfaceClientConformance(
@@ -45,36 +59,46 @@ export function runSurfaceClientConformance(
       expect(typeof health.reachable).toBe('boolean');
     });
 
-    test('four verbs return valid VerbOutcome shapes (done or running with call_id)', async () => {
+    test('four verbs and manage take TurnFacts only and complete to status: done', async () => {
       const client = await makeClient();
-      const caller = ownerCaller(client.surfaceKind);
+      const turn = ownerTurn(client.surfaceKind);
+      expect('surface' in turn).toBe(false);
+      expect('surface_token_id' in turn).toBe(false);
+      expect('is_secure_model_agent' in turn).toBe(false);
 
-      const listRes = await client.list({ kind: 'items' }, caller);
-      expect(['done', 'running']).toContain(listRes.status);
+      const listRes = await awaitDone((call_id) => client.list({ kind: 'items', call_id }, turn));
+      expect(listRes.status).toBe('done');
 
-      const readRes = await client.read({ item_ids: [] }, caller);
-      expect(['done', 'running']).toContain(readRes.status);
+      const readRes = await awaitDone((call_id) => client.read({ item_ids: [], call_id }, turn));
+      expect(readRes.status).toBe('done');
 
-      const searchRes = await client.search({ query: 'synthetic' }, caller);
-      expect(['done', 'running']).toContain(searchRes.status);
+      const searchRes = await awaitDone((call_id) =>
+        client.search({ query: 'synthetic', call_id }, turn),
+      );
+      expect(searchRes.status).toBe('done');
 
-      const answerRes = await client.answer({ question: 'synthetic question' }, caller);
-      expect(['done', 'running']).toContain(answerRes.status);
+      const answerRes = await awaitDone((call_id) =>
+        client.answer({ question: 'synthetic question', call_id }, turn),
+      );
+      expect(answerRes.status).toBe('done');
+
+      const manageRes = await awaitDone((call_id) =>
+        client.manage({ action: 'status' }, turn, call_id),
+      );
+      expect(manageRes.status).toBe('done');
     });
 
-    test('R18: non-owner / group caller receives empty denial (other people get nothing)', async () => {
+    test('R18: non-owner / group caller completes with empty denial (other people get nothing)', async () => {
       const client = await makeClient();
-      const other = nonOwnerGroupCaller(client.surfaceKind);
+      const other = nonOwnerGroupTurn();
 
-      const listRes = await client.list({ kind: 'items' }, other);
-      if (listRes.status === 'done') {
-        expect(listRes.items ?? []).toHaveLength(0);
-      }
+      const listRes = await awaitDone((call_id) => client.list({ kind: 'items', call_id }, other));
+      expect(listRes.items ?? []).toHaveLength(0);
 
-      const searchRes = await client.search({ query: 'anything' }, other);
-      if (searchRes.status === 'done') {
-        expect(searchRes.hits).toHaveLength(0);
-      }
+      const searchRes = await awaitDone((call_id) =>
+        client.search({ query: 'anything', call_id }, other),
+      );
+      expect(searchRes.hits).toHaveLength(0);
     });
   });
 }
