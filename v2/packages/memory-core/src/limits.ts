@@ -148,6 +148,8 @@ export const DEFAULT_LIMITS = {
   MODEL_TRUST_RECHECK_MS: 600_000,
   // 69. Interval between health checks while a local model server starts
   LOCAL_MODEL_START_POLL_MS: 1_000,
+  // 70. Largest JSON body the engine API reads on any route except `/v1/ingest` (1 MiB)
+  API_REQUEST_MAX_BYTES: 1_048_576,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;
