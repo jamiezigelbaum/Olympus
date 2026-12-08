@@ -3,7 +3,12 @@ export {
   createScriptedSecretScreen,
   runStoreConformance,
 } from './store.ts';
-export type { StoreFactory, StoreFactoryOptions } from './store.ts';
+export type {
+  ScopedVectorSearch,
+  StoreConformanceOptions,
+  StoreFactory,
+  StoreFactoryOptions,
+} from './store.ts';
 export { runSecretScreenConformance } from './secret-screen.ts';
 export type { SecretScreenFactory, SecretScreenTestHarness } from './secret-screen.ts';
 export { runVectorIndexConformance } from './vector-index.ts';
