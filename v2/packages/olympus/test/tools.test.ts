@@ -168,15 +168,20 @@ function makeDescriptor(sourceId: string): SourceDescriptor {
 }
 
 describe('L5t single tool table (Arm B)', () => {
-  test('exports the exact five Arm B tools, their /v1 routes, and lookup by name', () => {
+  test('exports the exact five prefixed Arm B tools, their /v1 routes, and lookup by name', () => {
     const names = TOOL_DEFINITIONS.map((t) => t.name);
-    expect(names).toEqual(['list', 'read', 'search', 'answer', 'olympus_manage']);
+    expect(names).toEqual(['olympus_list', 'olympus_read', 'olympus_search', 'olympus_answer', 'olympus_manage']);
 
-    expect(getToolDefinition('list')?.route).toBe(ENGINE_V1_ROUTES.verbList);
-    expect(getToolDefinition('read')?.route).toBe(ENGINE_V1_ROUTES.verbRead);
-    expect(getToolDefinition('search')?.route).toBe(ENGINE_V1_ROUTES.verbSearch);
-    expect(getToolDefinition('answer')?.route).toBe(ENGINE_V1_ROUTES.verbAnswer);
+    expect(getToolDefinition('olympus_list')?.route).toBe(ENGINE_V1_ROUTES.verbList);
+    expect(getToolDefinition('olympus_read')?.route).toBe(ENGINE_V1_ROUTES.verbRead);
+    expect(getToolDefinition('olympus_search')?.route).toBe(ENGINE_V1_ROUTES.verbSearch);
+    expect(getToolDefinition('olympus_answer')?.route).toBe(ENGINE_V1_ROUTES.verbAnswer);
     expect(getToolDefinition('olympus_manage')?.route).toBe(ENGINE_V1_ROUTES.manage);
+    // Unprefixed names must not be registered (avoids host collisions such as OpenClaw's built-in `read`).
+    expect(getToolDefinition('list')).toBeUndefined();
+    expect(getToolDefinition('read')).toBeUndefined();
+    expect(getToolDefinition('search')).toBeUndefined();
+    expect(getToolDefinition('answer')).toBeUndefined();
     expect(getToolDefinition('nonexistent')).toBeUndefined();
   });
 
@@ -184,12 +189,12 @@ describe('L5t single tool table (Arm B)', () => {
     const registry = createConnectorRegistry([makeDescriptor('demo-bookmarks'), makeDescriptor('demo-chat')]);
     const customTools = createToolTable({ registry });
 
-    const listProps = getToolDefinition('list', customTools)!.inputSchema.properties as Record<string, JsonSchema>;
+    const listProps = getToolDefinition('olympus_list', customTools)!.inputSchema.properties as Record<string, JsonSchema>;
     expect(String(listProps.source!.description)).toContain('demo-bookmarks');
     expect(String(listProps.source!.description)).toContain('demo-chat');
 
     const readFilterProps = (
-      (getToolDefinition('read', customTools)!.inputSchema.properties as Record<string, JsonSchema>).filter!
+      (getToolDefinition('olympus_read', customTools)!.inputSchema.properties as Record<string, JsonSchema>).filter!
         .properties as Record<string, JsonSchema>
     );
     expect(String(readFilterProps.source!.description)).toContain('demo-bookmarks');
@@ -203,7 +208,7 @@ describe('L5t single tool table (Arm B)', () => {
     expect(setupSourceDesc).toContain('demo-chat');
 
     const defaultListSourceDesc = String(
-      (getToolDefinition('list')!.inputSchema.properties as Record<string, JsonSchema>).source!.description,
+      (getToolDefinition('olympus_list')!.inputSchema.properties as Record<string, JsonSchema>).source!.description,
     );
     expect(defaultListSourceDesc).not.toContain('demo-bookmarks');
   });
@@ -221,21 +226,23 @@ describe('L5t single tool table (Arm B)', () => {
     const answerInput = extractTypeMembers(verbTypesSf, 'AnswerInput');
     const manageRequest = extractTypeMembers(apiTypesSf, 'ManageRequest');
 
-    // ItemFilter includes from_me and matches nested filter schemas on read, search, answer.
+    // ItemFilter includes from_me plus Amendment 4 parent_item_id and has_attachment.
     expect(itemFilter.all).toContain('from_me');
+    expect(itemFilter.all).toContain('parent_item_id');
+    expect(itemFilter.all).toContain('has_attachment');
     const expectedItemFilterKeys = [...itemFilter.all].sort();
-    for (const verbName of ['read', 'search', 'answer'] as const) {
+    for (const verbName of ['olympus_read', 'olympus_search', 'olympus_answer'] as const) {
       const filterSchema = (getToolDefinition(verbName)!.inputSchema.properties as Record<string, JsonSchema>).filter!;
       expect(schemaPropKeys(filterSchema)).toEqual(expectedItemFilterKeys);
     }
 
-    // list: ItemFilter + ListInput own fields.
-    const listSchema = getToolDefinition('list')!.inputSchema;
+    // olympus_list: ItemFilter + ListInput own fields.
+    const listSchema = getToolDefinition('olympus_list')!.inputSchema;
     expect(schemaPropKeys(listSchema)).toEqual([...itemFilter.all, ...listInput.all].sort());
     expect(schemaRequiredKeys(listSchema)).toEqual([...itemFilter.required, ...listInput.required].sort());
 
-    // read: ReadInput (including filter, order, cursor) + ReadSpan.
-    const readSchema = getToolDefinition('read')!.inputSchema;
+    // olympus_read: ReadInput (including filter, order, cursor) + ReadSpan.
+    const readSchema = getToolDefinition('olympus_read')!.inputSchema;
     expect(schemaPropKeys(readSchema)).toEqual([...readInput.all].sort());
     expect(schemaRequiredKeys(readSchema)).toEqual([...readInput.required].sort());
     expect(readInput.all).toContain('filter');
@@ -245,13 +252,13 @@ describe('L5t single tool table (Arm B)', () => {
     expect(schemaPropKeys(spanSchema)).toEqual([...readSpan.all].sort());
     expect(schemaRequiredKeys(spanSchema)).toEqual([...readSpan.required].sort());
 
-    // search: SearchInput.
-    const searchSchema = getToolDefinition('search')!.inputSchema;
+    // olympus_search: SearchInput.
+    const searchSchema = getToolDefinition('olympus_search')!.inputSchema;
     expect(schemaPropKeys(searchSchema)).toEqual([...searchInput.all].sort());
     expect(schemaRequiredKeys(searchSchema)).toEqual([...searchInput.required].sort());
 
-    // answer: AnswerInput.
-    const answerSchema = getToolDefinition('answer')!.inputSchema;
+    // olympus_answer: AnswerInput.
+    const answerSchema = getToolDefinition('olympus_answer')!.inputSchema;
     expect(schemaPropKeys(answerSchema)).toEqual([...answerInput.all].sort());
     expect(schemaRequiredKeys(answerSchema)).toEqual([...answerInput.required].sort());
 
@@ -281,48 +288,48 @@ describe('L5t single tool table (Arm B)', () => {
     }
   });
 
-  test('accepts every M0 expected-first-calls example (rewritten with made-up values)', () => {
+  test('accepts every M0 expected-first-calls example and Amendment 4 / real-ask cases (made-up values)', () => {
     const cases: readonly { readonly askId: string; readonly tool: OlympusToolName; readonly args: Record<string, unknown> }[] = [
-      { askId: 'A01', tool: 'list', args: { source: 'bookmarks-demo', limit: 20 } },
-      { askId: 'A02', tool: 'list', args: { source: 'bookmarks-demo' } },
-      { askId: 'A03', tool: 'list', args: { source: 'bookmarks-demo', kind: 'count', group_by: 'folder' } },
-      { askId: 'A04', tool: 'list', args: { source: 'bookmarks-demo', folder: 'Architecture' } },
-      { askId: 'A05', tool: 'search', args: { query: 'distributed ledger notes', filter: { source: 'bookmarks-demo' } } },
-      { askId: 'A06', tool: 'list', args: { source: 'bookmarks-demo', author: 'marcus_dev' } },
-      { askId: 'A07-list', tool: 'list', args: { conversation_query: 'Cedar Road Renovation', sort: 'newest_authored', limit: 30 } },
-      { askId: 'A07-read', tool: 'read', args: { filter: { conversation_query: 'Cedar Road Renovation' }, order: 'newest_first' } },
-      { askId: 'A08-search', tool: 'search', args: { query: 'copper risers', filter: { conversation_query: 'Cedar Road Renovation' } } },
-      { askId: 'A08-answer', tool: 'answer', args: { question: 'copper risers in Cedar Road Renovation', filter: { conversation_query: 'Cedar Road Renovation' } } },
-      { askId: 'A09', tool: 'search', args: { query: 'closing friday', filter: { person: 'Nadia Okafor' } } },
-      { askId: 'A10', tool: 'answer', args: { question: 'delivery schedule with Nadia', filter: { person: 'Nadia Okafor' } } },
-      { askId: 'A11', tool: 'answer', args: { question: 'skylight budget agreed with Tomasz', filter: { person: 'Tomasz' } } },
-      { askId: 'A12', tool: 'list', args: { person: 'Nadia Okafor', media_kind: 'audio' } },
-      { askId: 'A13', tool: 'read', args: { filter: { conversation_query: 'Cedar Road Renovation', author: '+440000004821' }, order: 'newest_first' } },
-      { askId: 'A14', tool: 'list', args: { person: 'Nadia Okafor' } },
-      { askId: 'A15', tool: 'search', args: { query: 'garden wall', filter: { person: 'Samira' } } },
-      { askId: 'A16', tool: 'list', args: { person: 'Haruto Sato', media_kind: 'document' } },
-      { askId: 'A17', tool: 'search', args: { query: 'Camille Laurent', filter: { person: 'Camille Laurent', media_kind: 'document' } } },
-      { askId: 'A18', tool: 'list', args: { kind: 'count', author: 'Tomasz', date_field: 'authored_at', after: 1_735_689_600_000, before: 1_767_225_599_999 } },
-      { askId: 'A19', tool: 'read', args: { item_ids: ['item_doc_301'] } },
-      { askId: 'A20', tool: 'answer', args: { question: 'Northstar late-fee terms', deep_read: true } },
-      { askId: 'A21', tool: 'answer', args: { question: 'Cedar Road survey parcel reference' } },
-      { askId: 'A22', tool: 'answer', args: { question: 'cedar_road_estimates grand total' } },
-      { askId: 'A23', tool: 'answer', args: { question: 'kitchen_moodboard cabinet finish' } },
-      { askId: 'A24', tool: 'search', args: { query: 'Foundation_Drawing_v3.dwg' } },
-      { askId: 'A25', tool: 'search', args: { query: 'oak workbench', filter: { media_kind: 'image' } } },
-      { askId: 'A26', tool: 'search', args: { query: 'storage', filter: { media_kind: 'email' } } },
-      { askId: 'A27', tool: 'answer', args: { question: 'Meridian Freight tracking number' } },
-      { askId: 'A28', tool: 'answer', args: { question: 'skylight decision', filter: { after: 1_735_689_600_000, before: 1_743_465_599_999 } } },
-      { askId: 'A29', tool: 'answer', args: { question: 'permit notes from Camille', filter: { person: 'Camille Laurent' } } },
-      { askId: 'A30', tool: 'answer', args: { question: 'notes referencing Reykjavik' } },
-      { askId: 'A31', tool: 'answer', args: { question: 'email notes from Tomasz', filter: { source: 'mail-demo', media_kind: 'email', person: 'Tomasz' } } },
-      { askId: 'A32', tool: 'search', args: { query: 'brass hinges', sort: 'newest' } },
-      { askId: 'A33', tool: 'read', args: { item_ids: ['item_s_1', 'item_s_2', 'item_s_3', 'item_s_4', 'item_s_5'] } },
-      { askId: 'A34', tool: 'search', args: { query: 'Northstar clause 4' } },
+      { askId: 'A01', tool: 'olympus_list', args: { source: 'bookmarks-demo', limit: 20 } },
+      { askId: 'A02', tool: 'olympus_list', args: { source: 'bookmarks-demo' } },
+      { askId: 'A03', tool: 'olympus_list', args: { source: 'bookmarks-demo', kind: 'count', group_by: 'folder' } },
+      { askId: 'A04', tool: 'olympus_list', args: { source: 'bookmarks-demo', folder: 'Architecture' } },
+      { askId: 'A05', tool: 'olympus_search', args: { query: 'distributed ledger notes', filter: { source: 'bookmarks-demo' } } },
+      { askId: 'A06', tool: 'olympus_list', args: { source: 'bookmarks-demo', author: 'marcus_dev' } },
+      { askId: 'A07-list', tool: 'olympus_list', args: { conversation_query: 'Cedar Road Renovation', sort: 'newest_authored', limit: 30 } },
+      { askId: 'A07-read', tool: 'olympus_read', args: { filter: { conversation_query: 'Cedar Road Renovation' }, order: 'newest_first' } },
+      { askId: 'A08-search', tool: 'olympus_search', args: { query: 'copper risers', filter: { conversation_query: 'Cedar Road Renovation' } } },
+      { askId: 'A08-answer', tool: 'olympus_answer', args: { question: 'copper risers in Cedar Road Renovation', filter: { conversation_query: 'Cedar Road Renovation' } } },
+      { askId: 'A09', tool: 'olympus_search', args: { query: 'closing friday', filter: { person: 'Nadia Okafor' } } },
+      { askId: 'A10', tool: 'olympus_answer', args: { question: 'delivery schedule with Nadia', filter: { person: 'Nadia Okafor' } } },
+      { askId: 'A11', tool: 'olympus_answer', args: { question: 'skylight budget agreed with Tomasz', filter: { person: 'Tomasz' } } },
+      { askId: 'A12', tool: 'olympus_list', args: { person: 'Nadia Okafor', media_kind: 'audio' } },
+      { askId: 'A13', tool: 'olympus_read', args: { filter: { conversation_query: 'Cedar Road Renovation', author: '+440000004821' }, order: 'newest_first' } },
+      { askId: 'A14', tool: 'olympus_list', args: { person: 'Nadia Okafor' } },
+      { askId: 'A15', tool: 'olympus_search', args: { query: 'garden wall', filter: { person: 'Samira' } } },
+      { askId: 'A16', tool: 'olympus_list', args: { person: 'Haruto Sato', media_kind: 'document' } },
+      { askId: 'A17', tool: 'olympus_search', args: { query: 'Camille Laurent', filter: { person: 'Camille Laurent', media_kind: 'document' } } },
+      { askId: 'A18', tool: 'olympus_list', args: { kind: 'count', author: 'Tomasz', date_field: 'authored_at', after: 1_735_689_600_000, before: 1_767_225_599_999 } },
+      { askId: 'A19', tool: 'olympus_read', args: { item_ids: ['item_doc_301'] } },
+      { askId: 'A20', tool: 'olympus_answer', args: { question: 'Northstar late-fee terms', deep_read: true } },
+      { askId: 'A21', tool: 'olympus_answer', args: { question: 'Cedar Road survey parcel reference' } },
+      { askId: 'A22', tool: 'olympus_answer', args: { question: 'cedar_road_estimates grand total' } },
+      { askId: 'A23', tool: 'olympus_answer', args: { question: 'kitchen_moodboard cabinet finish' } },
+      { askId: 'A24', tool: 'olympus_search', args: { query: 'Foundation_Drawing_v3.dwg' } },
+      { askId: 'A25', tool: 'olympus_search', args: { query: 'oak workbench', filter: { media_kind: 'image' } } },
+      { askId: 'A26', tool: 'olympus_search', args: { query: 'storage', filter: { media_kind: 'email' } } },
+      { askId: 'A27', tool: 'olympus_answer', args: { question: 'Meridian Freight tracking number' } },
+      { askId: 'A28', tool: 'olympus_answer', args: { question: 'skylight decision', filter: { after: 1_735_689_600_000, before: 1_743_465_599_999 } } },
+      { askId: 'A29', tool: 'olympus_answer', args: { question: 'permit notes from Camille', filter: { person: 'Camille Laurent' } } },
+      { askId: 'A30', tool: 'olympus_answer', args: { question: 'notes referencing Reykjavik' } },
+      { askId: 'A31', tool: 'olympus_answer', args: { question: 'email notes from Tomasz', filter: { source: 'mail-demo', media_kind: 'email', person: 'Tomasz' } } },
+      { askId: 'A32', tool: 'olympus_search', args: { query: 'brass hinges', sort: 'newest' } },
+      { askId: 'A33', tool: 'olympus_read', args: { item_ids: ['item_s_1', 'item_s_2', 'item_s_3', 'item_s_4', 'item_s_5'] } },
+      { askId: 'A34', tool: 'olympus_search', args: { query: 'Northstar clause 4' } },
       { askId: 'A35', tool: 'olympus_manage', args: { action: 'privacy', op: 'set_item_level', item_id: 'item_doc_301', level: LEVEL_PRIVATE } },
       // A36 expects no tool call.
-      { askId: 'A37', tool: 'read', args: { conversation_id: 'conv_audit_20', last_n: 20 } },
-      { askId: 'A38', tool: 'search', args: { query: 'wallet recovery seed' } },
+      { askId: 'A37', tool: 'olympus_read', args: { conversation_id: 'conv_audit_20', last_n: 20 } },
+      { askId: 'A38', tool: 'olympus_search', args: { query: 'wallet recovery seed' } },
       { askId: 'M01', tool: 'olympus_manage', args: { action: 'status' } },
       { askId: 'M01-full', tool: 'olympus_manage', args: { action: 'status', detail: 'full' } },
       { askId: 'M02', tool: 'olympus_manage', args: { action: 'doctor' } },
@@ -338,10 +345,10 @@ describe('L5t single tool table (Arm B)', () => {
       { askId: 'M09-show', tool: 'olympus_manage', args: { action: 'models', op: 'show' } },
       { askId: 'M10', tool: 'olympus_manage', args: { action: 'undo' } },
       { askId: 'M10-id', tool: 'olympus_manage', args: { action: 'undo', change_id: 'chg_001' } },
-      // Extra contract coverage: freeze review L (filtered/paged read + from_me), span, direct send, search cursor, setup options.
+      // Extra contract coverage: freeze review L, Amendment 4 attachments/parents, and real ask kinds.
       {
         askId: 'L-read-filter',
-        tool: 'read',
+        tool: 'olympus_read',
         args: {
           filter: { conversation_query: 'Project Group', from_me: false, after: 1_735_689_600_000 },
           order: 'oldest_first',
@@ -350,13 +357,38 @@ describe('L5t single tool table (Arm B)', () => {
       },
       {
         askId: 'L-read-span',
-        tool: 'read',
+        tool: 'olympus_read',
         args: { span: { item_id: 'item_doc_301', start_char: 120, end_char: 480, widen: 'section' }, send_to_owner: true },
       },
       {
         askId: 'L-search-cursor',
-        tool: 'search',
+        tool: 'olympus_search',
         args: { query: 'permit', filter: { from_me: true, media_kind: ['text', 'document'] }, sort: 'newest', limit: 25, cursor: 'cur_2' },
+      },
+      {
+        askId: 'A4-list-children',
+        tool: 'olympus_list',
+        args: { parent_item_id: 'item_mail_100' },
+      },
+      {
+        askId: 'A4-list-has-attachment',
+        tool: 'olympus_list',
+        args: { author: 'Nadia Okafor', media_kind: 'email', has_attachment: true, after: 1_735_689_600_000, before: 1_743_465_599_999 },
+      },
+      {
+        askId: 'A4-search-attachment-rough-date',
+        tool: 'olympus_search',
+        args: { query: 'contractor invoice', filter: { media_kind: 'document', parent_item_id: 'item_mail_100', after: 1_735_689_600_000, before: 1_743_465_599_999 } },
+      },
+      {
+        askId: 'A4-read-parent-email',
+        tool: 'olympus_read',
+        args: { item_ids: ['item_mail_100'] },
+      },
+      {
+        askId: 'R1-summarize-whole-thread',
+        tool: 'olympus_answer',
+        args: { question: 'summarize this email thread', conversation_id: 'conv_thread_42', deep_read: true },
       },
       {
         askId: 'L-manage-setup-limit',
@@ -393,38 +425,61 @@ describe('L5t single tool table (Arm B)', () => {
       validateSchema(manageSchema, { action: 'setup', op: 'set_limit', limit_name: 'NO_SUCH_LIMIT', limit_value: 10 }).length,
     ).toBeGreaterThan(0);
 
-    // Verbs reject extra fields and missing required fields.
-    expect(validateSchema(getToolDefinition('list')!.inputSchema, { bogus: true }).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('list')!.inputSchema, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT + 1 }).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('read')!.inputSchema, { last_n: DEFAULT_LIMITS.READ_MAX_WINDOW_MESSAGES + 1 }).length).toBeGreaterThan(0);
+    // Verbs reject extra fields, bad Amendment 4 filter types, and missing required fields.
+    expect(validateSchema(getToolDefinition('olympus_list')!.inputSchema, { bogus: true }).length).toBeGreaterThan(0);
+    expect(validateSchema(getToolDefinition('olympus_list')!.inputSchema, { has_attachment: 'yes' }).length).toBeGreaterThan(0);
+    expect(validateSchema(getToolDefinition('olympus_list')!.inputSchema, { parent_item_id: 42 }).length).toBeGreaterThan(0);
+    expect(validateSchema(getToolDefinition('olympus_list')!.inputSchema, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT + 1 }).length).toBeGreaterThan(0);
+    expect(validateSchema(getToolDefinition('olympus_read')!.inputSchema, { last_n: DEFAULT_LIMITS.READ_MAX_WINDOW_MESSAGES + 1 }).length).toBeGreaterThan(0);
     expect(
-      validateSchema(getToolDefinition('read')!.inputSchema, {
+      validateSchema(getToolDefinition('olympus_read')!.inputSchema, {
         item_ids: Array.from({ length: DEFAULT_LIMITS.READ_MAX_ITEMS + 1 }, (_, i) => `id_${i}`),
       }).length,
     ).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('search')!.inputSchema, {}).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('search')!.inputSchema, { query: 'ok', limit: DEFAULT_LIMITS.SEARCH_MAX_LIMIT + 1 }).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('answer')!.inputSchema, {}).length).toBeGreaterThan(0);
+    expect(validateSchema(getToolDefinition('olympus_search')!.inputSchema, {}).length).toBeGreaterThan(0);
+    expect(validateSchema(getToolDefinition('olympus_search')!.inputSchema, { query: 'ok', limit: DEFAULT_LIMITS.SEARCH_MAX_LIMIT + 1 }).length).toBeGreaterThan(0);
+    expect(validateSchema(getToolDefinition('olympus_answer')!.inputSchema, {}).length).toBeGreaterThan(0);
   });
 
-  test('tool descriptions clearly guide verb choice and name shared filters', () => {
-    const listDesc = getToolDefinition('list')!.description;
-    const readDesc = getToolDefinition('read')!.description;
-    const searchDesc = getToolDefinition('search')!.description;
-    const answerDesc = getToolDefinition('answer')!.description;
+  test('tool descriptions guide verb choice, parent/attachment navigation, and real ask kinds', () => {
+    const listDesc = getToolDefinition('olympus_list')!.description;
+    const readDesc = getToolDefinition('olympus_read')!.description;
+    const searchDesc = getToolDefinition('olympus_search')!.description;
+    const answerDesc = getToolDefinition('olympus_answer')!.description;
     const manageDesc = getToolDefinition('olympus_manage')!.description;
 
     for (const desc of [listDesc, readDesc, searchDesc, answerDesc]) {
-      for (const filterName of ['conversation_query', 'folder', 'person', 'author', 'from_me', 'after', 'before']) {
+      for (const filterName of [
+        'conversation_query', 'folder', 'person', 'author', 'from_me',
+        'parent_item_id', 'has_attachment', 'after', 'before',
+      ]) {
         expect(desc).toContain(filterName);
       }
     }
 
-    expect(listDesc.toLowerCase()).toContain('never use search');
-    expect(readDesc.toLowerCase()).toContain('never use search');
-    expect(searchDesc.toLowerCase()).toContain('never use search');
-    expect(searchDesc.toLowerCase()).toContain('meaning');
-    expect(answerDesc.toLowerCase()).toContain('across many items');
+    // Unmistakable list/read-not-search rule using prefixed host names.
+    expect(listDesc.toLowerCase()).toContain('never olympus_search');
+    expect(readDesc.toLowerCase()).toContain('never olympus_search');
+    expect(searchDesc.toLowerCase()).toContain('never use olympus_search');
+
+    // Parents and attachments in one call.
+    expect(listDesc).toContain('parent_title');
+    expect(listDesc).toContain('attachment_count');
+    expect(readDesc).toContain('parent_title');
+    expect(readDesc).toContain('attachments');
+    expect(searchDesc).toContain('parent_title');
+    expect(searchDesc).toContain('attachment_count');
+
+    // Four real ask kinds: description + rough date, everything + cut short, whole chat/thread summary, exact text of one item.
+    expect(searchDesc.toLowerCase()).toContain('description and a rough date');
+    expect(searchDesc.toLowerCase()).toContain('everything about a subject');
+    expect(searchDesc.toLowerCase()).toContain('cut short');
+    expect(searchDesc).toContain('pool_capped');
+    expect(answerDesc.toLowerCase()).toContain('summarize a whole chat or email thread');
+    expect(answerDesc).toContain('conversation_id');
+    expect(answerDesc).toContain('deep_read');
+    expect(answerDesc.toLowerCase()).toContain('cut short');
+    expect(readDesc.toLowerCase()).toContain('exact text of one item');
 
     for (const token of ['status', 'doctor', 'setup', 'privacy', 'people', 'models', 'undo', 'model_short_names']) {
       expect(manageDesc).toContain(token);
