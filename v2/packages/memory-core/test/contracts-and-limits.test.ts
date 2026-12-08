@@ -37,9 +37,34 @@ import {
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
+  type CreateQueue,
+  type CreateSortStage,
+  type CreateVerbs,
+  type FreshnessReport,
+  type FreshnessRequestOptions,
+  type Queue,
+  type QueueDeps,
+  type QueueStageCounts,
+  type QueueState,
+  type QueueStatus,
   type ReadScope,
+  type SortStage,
+  type SortStageDeps,
+  type SortStageItem,
+  type SortStageOptions,
+  type SortStageVerdict,
   type SourceDescriptor,
+  type SourceFreshnessEntry,
+  type SourceFreshnessOutcome,
+  type VerbCallOptions,
+  type Verbs,
+  type VerbsDeps,
 } from '../src/index.ts';
+import {
+  runQueueConformance,
+  runSortStageConformance,
+  runVerbsConformance,
+} from '../conformance/index.ts';
 
 describe('L0 memory-core contracts, types, and limits', () => {
   let hookCount = 0;
@@ -243,5 +268,36 @@ describe('L0 memory-core contracts, types, and limits', () => {
     // Every entry in the built-in registry has a unique non-empty sourceId.
     const registered = listRegisteredSourceIds();
     expect(new Set(registered).size).toBe(CONNECTOR_REGISTRY.length);
+  });
+
+  test('Amendment 2: exports Verbs, Queue, SortStage contracts from src/index and conformance suites from conformance/index', () => {
+    expect(typeof runVerbsConformance).toBe('function');
+    expect(typeof runQueueConformance).toBe('function');
+    expect(typeof runSortStageConformance).toBe('function');
+
+    // Type-level check that all Amendment 2 contracts and dependency shapes are reachable from @olympus/memory-core.
+    const typeChecks: {
+      verbs?: Verbs;
+      verbsDeps?: VerbsDeps;
+      createVerbs?: CreateVerbs;
+      verbCallOptions?: VerbCallOptions;
+      queue?: Queue;
+      queueDeps?: QueueDeps;
+      createQueue?: CreateQueue;
+      queueStatus?: QueueStatus;
+      queueStageCounts?: QueueStageCounts;
+      queueState?: QueueState;
+      freshnessReport?: FreshnessReport;
+      freshnessOptions?: FreshnessRequestOptions;
+      freshnessEntry?: SourceFreshnessEntry;
+      freshnessOutcome?: SourceFreshnessOutcome;
+      sortStage?: SortStage;
+      sortStageDeps?: SortStageDeps;
+      createSortStage?: CreateSortStage;
+      sortStageItem?: SortStageItem;
+      sortStageOptions?: SortStageOptions;
+      sortStageVerdict?: SortStageVerdict;
+    } = {};
+    expect(Object.keys(typeChecks)).toHaveLength(0);
   });
 });
