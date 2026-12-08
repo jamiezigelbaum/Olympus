@@ -8,7 +8,7 @@ import {
   type ModelSpec,
 } from '@olympus/memory-core';
 
-const FRAME_SEPARATOR = '\x1e';
+export const FRAME_SEPARATOR = '\x1e';
 
 export interface TrackedChild {
   readonly child: ChildProcess;

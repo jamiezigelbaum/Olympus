@@ -1,12 +1,11 @@
 // Local runner supervisor: single-flight start, child tracking, RAM check, idle shutdown.
 
 import { freemem } from 'node:os';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
-import {
-  downloadPinnedArtifact,
-  extractPinnedArtifact,
-  type DownloadProgressEvent,
-} from './downloader.ts';
+import { resolveModelAssets, type DownloadProgressEvent } from './downloader.ts';
+import { buildEmbedCommand } from './embed-config.ts';
 import {
   localCancel,
   localErr,
@@ -14,14 +13,7 @@ import {
   unrefTimer,
   type TrackedChild,
 } from './process.ts';
-import {
-  spawnLlamaServer,
-  spawnStdioEmbedRunner,
-  type CustomRunnerHandle,
-  type EmbedRunnerHandle,
-  type HttpRunnerHandle,
-  type RunnerHandle,
-} from './runners.ts';
+import { spawnLlamaServer, spawnStdioEmbedRunner, type RunnerHandle } from './runners.ts';
 
 export {
   spawnStdioEmbedRunner,
@@ -29,9 +21,12 @@ export {
   type EmbedRunnerHandle,
   type HttpRunnerHandle,
   type RunnerHandle,
-};
+} from './runners.ts';
 
 const bytesToGiB = (bytes: number): number => bytes / 1024 / 1024 / 1024;
+const SHIPPED_EMBED_HELPER_PATH = resolve(
+  fileURLToPath(new URL('./embed-helper.ts', import.meta.url)),
+);
 
 export type RunnerFactory = (
   spec: ModelSpec,
@@ -39,6 +34,8 @@ export type RunnerFactory = (
     readonly limits: Limits;
     readonly signal?: AbortSignal;
     readonly modelPath: string | null;
+    readonly libraryPath?: string | null;
+    readonly cacheDir?: string | null;
   },
 ) => Promise<RunnerHandle>;
 
@@ -52,6 +49,7 @@ export interface LocalRunnerSupervisorOptions {
   readonly llamaServerBin?: string;
   readonly modelsDir?: string;
   readonly modelPathResolver?: (spec: ModelSpec) => string | null;
+  readonly libraryPathResolver?: (spec: ModelSpec) => string | null;
   readonly fetchImpl?: typeof fetch;
   readonly onDownloadProgress?: (event: DownloadProgressEvent) => void;
   readonly now?: () => number;
@@ -74,38 +72,32 @@ interface PendingStart {
 }
 
 export class LocalRunnerSupervisor {
+  private readonly opts: LocalRunnerSupervisorOptions;
   private readonly limits: Limits;
   private readonly getFreeRamBytes: () => number;
+  private readonly now: () => number;
   private readonly factories = new Map<string, RunnerFactory>();
   private readonly active = new Map<string, ActiveRunner>();
   private readonly starting = new Map<string, PendingStart>();
   private readonly stopping = new Map<string, Promise<void>>();
   private readonly trackedChildren = new Map<string, Set<TrackedChild>>();
-  private readonly modelsDir?: string;
-  private readonly modelPathResolver?: (spec: ModelSpec) => string | null;
-  private readonly fetchImpl?: typeof fetch;
-  private readonly onDownloadProgress?: (event: DownloadProgressEvent) => void;
-  private readonly now: () => number;
 
   constructor(options: LocalRunnerSupervisorOptions) {
     if (!options?.limits) {
       throw new Error('LocalRunnerSupervisor requires limits');
     }
+    this.opts = options;
     this.limits = options.limits;
     this.getFreeRamBytes = options.getFreeRamBytes ?? freemem;
-    this.modelsDir = options.modelsDir;
-    this.modelPathResolver = options.modelPathResolver;
-    this.fetchImpl = options.fetchImpl;
-    this.onDownloadProgress = options.onDownloadProgress;
     this.now = options.now ?? Date.now;
 
     this.factories.set('embed-stdio', (spec, ctx) => {
-      const cfg = options.embedHelperCommand;
-      const base = typeof cfg === 'function' ? cfg(spec, ctx.modelPath) : (cfg ?? []);
-      const cmd =
-        typeof cfg === 'function' || !ctx.modelPath || base.length === 0
-          ? base
-          : [...base, '--model', ctx.modelPath];
+      const cmd = buildEmbedCommand(
+        options.embedHelperCommand,
+        SHIPPED_EMBED_HELPER_PATH,
+        spec,
+        ctx,
+      );
       return spawnStdioEmbedRunner(
         cmd,
         spec,
@@ -125,7 +117,8 @@ export class LocalRunnerSupervisor {
         ctx.modelPath,
         spec,
         ctx.limits.MODEL_CONNECT_TIMEOUT_MS,
-        this.fetchImpl ?? fetch,
+        ctx.limits.LOCAL_MODEL_START_POLL_MS,
+        options.fetchImpl ?? fetch,
         ctx.signal,
         (tracked) => this.trackChild(spec.short_name, tracked),
       );
@@ -162,12 +155,10 @@ export class LocalRunnerSupervisor {
     if (minRamGb > 0) {
       const freeGb = bytesToGiB(this.getFreeRamBytes());
       if (freeGb < minRamGb) {
-        return {
-          available: false,
-          reason:
-            `Insufficient free RAM for ${spec.short_name}: need ${minRamGb} GB, ` +
-            `only ${freeGb.toFixed(1)} GB free`,
-        };
+        const msg =
+          `Insufficient free RAM for ${spec.short_name}: need ${minRamGb} GB, ` +
+          `only ${freeGb.toFixed(1)} GB free`;
+        return { available: false, reason: msg };
       }
     }
     return { available: true };
@@ -195,28 +186,6 @@ export class LocalRunnerSupervisor {
     await Promise.all([...children].map((tracked) => tracked.terminate(graceMs)));
   }
 
-  private async ensureModelPath(spec: ModelSpec, signal?: AbortSignal): Promise<string | null> {
-    const artifact = extractPinnedArtifact(spec);
-    if (artifact && this.modelsDir) {
-      try {
-        return await downloadPinnedArtifact(artifact, {
-          spec,
-          destDir: this.modelsDir,
-          limits: this.limits,
-          signal,
-          onProgress: this.onDownloadProgress,
-          fetchImpl: this.fetchImpl,
-        });
-      } catch (err) {
-        if (signal?.aborted) throw localCancel(spec, signal.reason);
-        const message = err instanceof Error ? err.message : String(err);
-        const text = `Failed to fetch pinned artifact for "${spec.short_name}": ${message}`;
-        throw localErr('unavailable', spec, true, text, err);
-      }
-    }
-    return this.modelPathResolver ? this.modelPathResolver(spec) : null;
-  }
-
   private markInUse(entry: ActiveRunner): ActiveRunner {
     if (entry.idleTimer !== undefined) {
       clearTimeout(entry.idleTimer);
@@ -240,7 +209,7 @@ export class LocalRunnerSupervisor {
 
     const startPromise = (async (): Promise<ActiveRunner> => {
       try {
-        const modelPath = await this.ensureModelPath(spec, controller.signal);
+        const assets = await resolveModelAssets(spec, this.opts, controller.signal);
         if (pending.stopped || this.starting.get(key) !== pending) {
           throw localCancel(spec, controller.signal.reason);
         }
@@ -254,7 +223,9 @@ export class LocalRunnerSupervisor {
           handle = await factory(spec, {
             limits: this.limits,
             signal: controller.signal,
-            modelPath,
+            modelPath: assets.modelPath,
+            libraryPath: assets.libraryPath,
+            cacheDir: assets.cacheDir,
           });
         } catch (err) {
           if (controller.signal.aborted) throw localCancel(spec, controller.signal.reason);

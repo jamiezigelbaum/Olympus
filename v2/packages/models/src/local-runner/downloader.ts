@@ -1,16 +1,23 @@
 // Checksummed artifact downloader: pinned URL, SHA-256, atomic rename, Range resume, progress.
 
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, rename, stat, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createReadStream } from 'node:fs';
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import type { Limits, ModelSpec } from '@olympus/memory-core';
+import { localCancel, localErr } from './process.ts';
+import { extractZipEntry } from './zip.ts';
 
 export interface PinnedArtifact {
   readonly name: string;
   readonly url: string;
   readonly bytes: number;
   readonly sha256: string;
+}
+
+export interface PinnedRuntimeArtifact extends PinnedArtifact {
+  readonly archiveEntry?: string;
+  readonly extractedName?: string;
 }
 
 export type DownloadStatus = 'downloading' | 'verifying' | 'verified' | 'failed';
@@ -33,28 +40,40 @@ export interface DownloadOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
-export function extractPinnedArtifact(spec: ModelSpec): PinnedArtifact | null {
-  const raw = spec.quirks?.download;
+function parsePinnedArtifact(raw: unknown): PinnedArtifact | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
+  const { name, url, bytes, sha256 } = raw as Record<string, unknown>;
   if (
-    typeof rec.name !== 'string' ||
-    !rec.name.trim() ||
-    typeof rec.url !== 'string' ||
-    !rec.url.trim() ||
-    typeof rec.bytes !== 'number' ||
-    !Number.isInteger(rec.bytes) ||
-    rec.bytes < 0 ||
-    typeof rec.sha256 !== 'string' ||
-    !rec.sha256.trim()
+    typeof name !== 'string' || !name.trim() ||
+    typeof url !== 'string' || !url.trim() ||
+    typeof bytes !== 'number' || !Number.isInteger(bytes) || bytes < 0 ||
+    typeof sha256 !== 'string' || !sha256.trim()
   ) {
     return null;
   }
+  return { name: name.trim(), url: url.trim(), bytes, sha256: sha256.trim() };
+}
+
+export function extractPinnedArtifact(spec: ModelSpec): PinnedArtifact | null {
+  return parsePinnedArtifact(spec.quirks?.download);
+}
+
+export function extractPinnedRuntimeArtifact(
+  spec: ModelSpec,
+  platformKey: string = `${process.platform}-${process.arch}`,
+): PinnedRuntimeArtifact | null {
+  const map = spec.quirks?.runtime_downloads;
+  if (typeof map !== 'object' || map === null || Array.isArray(map)) return null;
+  const raw = (map as Record<string, unknown>)[platformKey];
+  const base = parsePinnedArtifact(raw);
+  if (!base) return null;
+  const rec = raw as Record<string, unknown>;
+  const entry = typeof rec.archive_entry === 'string' ? rec.archive_entry.trim() : '';
+  const extracted = typeof rec.extracted_name === 'string' ? rec.extracted_name.trim() : '';
   return {
-    name: rec.name.trim(),
-    url: rec.url.trim(),
-    bytes: rec.bytes,
-    sha256: rec.sha256.trim(),
+    ...base,
+    ...(entry ? { archiveEntry: entry } : {}),
+    ...(extracted ? { extractedName: extracted } : {}),
   };
 }
 
@@ -82,15 +101,12 @@ export async function downloadPinnedArtifact(
   artifact: PinnedArtifact,
   options: DownloadOptions,
 ): Promise<string> {
-  if (!options.limits) {
-    throw new Error('downloadPinnedArtifact requires limits');
-  }
+  if (!options.limits) throw new Error('downloadPinnedArtifact requires limits');
   const { limits } = options;
   const fetchImpl = options.fetchImpl ?? fetch;
   const finalPath = join(options.destDir, artifact.name);
   const partPath = `${finalPath}.part`;
   const expectedSha = artifact.sha256.toLowerCase();
-
   const emit = (status: DownloadStatus, bytesDownloaded: number, error?: string): void => {
     options.onProgress?.({
       model_short_name: options.spec.short_name,
@@ -123,24 +139,18 @@ export async function downloadPinnedArtifact(
     resumeOffset = 0;
   }
 
-  if (options.signal?.aborted) {
-    throw new Error(`Download cancelled for ${artifact.name}`);
-  }
-
+  if (options.signal?.aborted) throw new Error(`Download cancelled for ${artifact.name}`);
   const controller = new AbortController();
   let stallReason: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
-
   const arm = (ms: number, waitingOn: string): void => {
     if (timer !== undefined) clearTimeout(timer);
     timer = setTimeout(() => {
-      stallReason =
-        `Download stalled waiting for ${waitingOn} (${artifact.name}) after ${ms}ms`;
+      stallReason = `Download stalled waiting for ${waitingOn} (${artifact.name}) after ${ms}ms`;
       controller.abort(new Error(stallReason));
     }, ms);
     if (typeof timer === 'object' && 'unref' in timer) timer.unref();
   };
-
   const onAbort = (): void => controller.abort(options.signal?.reason);
   options.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -158,27 +168,23 @@ export async function downloadPinnedArtifact(
 
     const reader = res.body?.getReader();
     if (!reader) throw new Error(`Empty response body for ${artifact.name}`);
-    const out = createWriteStream(partPath, { flags: appending ? 'a' : 'w' });
+    const fh = await open(partPath, appending ? 'a' : 'w');
     try {
       while (true) {
         arm(limits.MODEL_STREAM_STALL_MS, 'download chunk');
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
-          await new Promise<void>((resWrite, rejWrite) => {
-            out.write(value, (err) => (err ? rejWrite(err) : resWrite()));
-          });
+          await fh.write(value);
           downloaded += value.byteLength;
           emit('downloading', downloaded);
         }
       }
-      await new Promise<void>((resEnd, rejEnd) => {
-        out.end((err?: Error | null) => (err ? rejEnd(err) : resEnd()));
-      });
     } catch (err) {
-      out.destroy();
       await reader.cancel().catch(() => undefined);
       throw err;
+    } finally {
+      await fh.close().catch(() => undefined);
     }
 
     if (timer !== undefined) clearTimeout(timer);
@@ -208,4 +214,88 @@ export async function downloadPinnedArtifact(
     if (timer !== undefined) clearTimeout(timer);
     options.signal?.removeEventListener('abort', onAbort);
   }
+}
+
+export async function downloadPinnedRuntimeArtifact(
+  artifact: PinnedRuntimeArtifact,
+  options: DownloadOptions,
+): Promise<string> {
+  const archivePath = await downloadPinnedArtifact(artifact, options);
+  if (!artifact.archiveEntry) {
+    return archivePath;
+  }
+  const outDir = join(options.destDir, 'runtime', artifact.sha256.toLowerCase());
+  const fileName = artifact.extractedName ?? basename(artifact.archiveEntry);
+  const outPath = join(outDir, fileName);
+  if ((await fileSizeOrZero(outPath)) > 0) {
+    return outPath;
+  }
+  await mkdir(outDir, { recursive: true });
+  const archiveBytes = await readFile(archivePath);
+  const extracted = extractZipEntry(archiveBytes, artifact.archiveEntry);
+  if (!extracted) {
+    throw new Error(`Archive ${artifact.name} does not contain ${artifact.archiveEntry}`);
+  }
+  const partPath = `${outPath}.part`;
+  await writeFile(partPath, extracted);
+  await rename(partPath, outPath);
+  return outPath;
+}
+
+export async function resolveModelAssets(
+  spec: ModelSpec,
+  opts: {
+    readonly limits: Limits;
+    readonly modelsDir?: string;
+    readonly modelPathResolver?: (spec: ModelSpec) => string | null;
+    readonly libraryPathResolver?: (spec: ModelSpec) => string | null;
+    readonly fetchImpl?: typeof fetch;
+    readonly onDownloadProgress?: (event: DownloadProgressEvent) => void;
+  },
+  signal?: AbortSignal,
+): Promise<{
+  readonly modelPath: string | null;
+  readonly libraryPath: string | null;
+  readonly cacheDir: string | null;
+}> {
+  const dlOpts = opts.modelsDir
+    ? {
+        spec,
+        destDir: opts.modelsDir,
+        limits: opts.limits,
+        signal,
+        onProgress: opts.onDownloadProgress,
+        fetchImpl: opts.fetchImpl,
+      }
+    : null;
+  const fetchOne = async (label: string, run: () => Promise<string>): Promise<string> => {
+    try {
+      return await run();
+    } catch (err) {
+      if (signal?.aborted) throw localCancel(spec, signal.reason);
+      const detail = err instanceof Error ? err.message : String(err);
+      throw localErr(
+        'unavailable',
+        spec,
+        true,
+        `Failed to fetch pinned ${label} for "${spec.short_name}": ${detail}`,
+        err,
+      );
+    }
+  };
+  const artifact = extractPinnedArtifact(spec);
+  const modelPath =
+    artifact && dlOpts
+      ? await fetchOne('artifact', () => downloadPinnedArtifact(artifact, dlOpts))
+      : (opts.modelPathResolver?.(spec) ?? null);
+  const runtime = extractPinnedRuntimeArtifact(spec);
+  const libraryPath = opts.libraryPathResolver
+    ? opts.libraryPathResolver(spec)
+    : runtime && dlOpts
+      ? await fetchOne('runtime library', () => downloadPinnedRuntimeArtifact(runtime, dlOpts))
+      : modelPath && runtime?.extractedName
+        ? join(dirname(modelPath), runtime.extractedName)
+        : null;
+  const cacheDir = opts.modelsDir ? join(opts.modelsDir, 'cache') : null;
+  return { modelPath, libraryPath, cacheDir };
 }

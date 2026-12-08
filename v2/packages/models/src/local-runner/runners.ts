@@ -15,8 +15,6 @@ import {
   type TrackedChild,
 } from './process.ts';
 
-const HEALTH_POLL_INTERVAL_SECONDS = 1;
-
 export interface EmbedRunnerHandle {
   readonly kind: 'embed-stdio';
   embed(
@@ -46,18 +44,13 @@ export interface CustomRunnerHandle {
 export type RunnerHandle = EmbedRunnerHandle | HttpRunnerHandle | CustomRunnerHandle;
 
 function encodeEmbedItem(item: EmbedJobInput['items'][number]): Record<string, unknown> {
+  const bytes = item.image_bytes
+    ? Buffer.from(item.image_bytes.buffer, item.image_bytes.byteOffset, item.image_bytes.byteLength)
+    : null;
   return {
     text: item.text ?? '',
     ...(item.image_path ? { image: item.image_path } : {}),
-    ...(item.image_bytes
-      ? {
-          image_bytes: Buffer.from(
-            item.image_bytes.buffer,
-            item.image_bytes.byteOffset,
-            item.image_bytes.byteLength,
-          ).toString('base64'),
-        }
-      : {}),
+    ...(bytes ? { image_bytes: bytes.toString('base64') } : {}),
     ...(item.task ? { task: item.task } : {}),
   };
 }
@@ -95,6 +88,7 @@ export function spawnStdioEmbedRunner(
     let closing = false;
     let settled = false;
     let supportsCancel = false;
+    let startupFatal: string | null = null;
     const pending = new Map<number, PendingEmbedRequest>();
 
     const isAlive = (): boolean => !closing && !tracked.isExited();
@@ -111,36 +105,42 @@ export function spawnStdioEmbedRunner(
       child.stdin?.end();
       reject(err);
     };
+    const killHelper = (): void => {
+      closing = true;
+      rl.close();
+      child.stdin?.end();
+      void tracked.terminate(connectMs);
+    };
     const failProcess = (err: Error): void => {
       if (!ready) {
         failStartup(err);
-      } else {
-        closing = true;
-        rl.close();
-        failAll(err);
+        return;
       }
+      closing = true;
+      rl.close();
+      failAll(err);
     };
-    const onStartAbort = (): void => {
+    const abortStart = (err: Error): void => {
       if (ready) return;
       closing = true;
       void tracked.terminate(connectMs);
-      failStartup(localCancel(spec, signal?.reason));
+      failStartup(err);
     };
+    const onStartAbort = (): void => abortStart(localCancel(spec, signal?.reason));
 
     signal?.addEventListener('abort', onStartAbort, { once: true });
     const startupTimer = setTimeout(() => {
-      if (ready) return;
-      closing = true;
-      void tracked.terminate(connectMs);
-      const msg = `Embed helper startup timed out after ${connectMs}ms`;
-      failStartup(localErr('unavailable', spec, true, msg));
+      const msg = `Embed helper timed out after ${connectMs}ms`;
+      abortStart(localErr('unavailable', spec, true, msg));
     }, connectMs);
     unrefTimer(startupTimer);
 
     child.on('error', (err) => {
+      if (startupFatal !== null) return;
       failProcess(localErr('unavailable', spec, false, `Embed helper failed: ${err.message}`, err));
     });
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
+      if (startupFatal !== null) return;
       const msg = `Embed helper exited (code ${String(code)})`;
       failProcess(localErr('unavailable', spec, true, msg));
     });
@@ -163,15 +163,10 @@ export function spawnStdioEmbedRunner(
               try {
                 child.stdin!.write(`${JSON.stringify({ cancel: id })}\n`);
               } catch {
-                closing = true;
-                rl.close();
-                void tracked.terminate(connectMs);
+                killHelper();
               }
             } else {
-              closing = true;
-              rl.close();
-              child.stdin?.end();
-              void tracked.terminate(connectMs);
+              killHelper();
             }
             rej(localCancel(spec, callSig?.reason));
           };
@@ -199,10 +194,8 @@ export function spawnStdioEmbedRunner(
         });
       },
       async stop(): Promise<void> {
-        closing = true;
-        rl.close();
-        child.stdin?.end();
-        await tracked.terminate(connectMs);
+        killHelper();
+        await tracked.exitPromise;
       },
     };
 
@@ -218,9 +211,14 @@ export function spawnStdioEmbedRunner(
           signal?.removeEventListener('abort', onStartAbort);
           resolve(handle);
         } else if (typeof msg.fatal === 'string') {
+          const fatalReason = msg.fatal;
+          startupFatal = fatalReason;
           closing = true;
-          void tracked.terminate(connectMs);
-          failStartup(localErr('unavailable', spec, false, `Embed helper fatal: ${msg.fatal}`));
+          clearTimeout(startupTimer);
+          signal?.removeEventListener('abort', onStartAbort);
+          void tracked.terminate(connectMs).finally(() => {
+            failStartup(localErr('unavailable', spec, false, `Embed helper fatal: ${fatalReason}`));
+          });
         }
         return;
       }
@@ -268,6 +266,7 @@ export async function spawnLlamaServer(
   modelPath: string,
   spec: ModelSpec,
   connectMs: number,
+  startPollMs: number,
   fetchImpl: typeof fetch,
   signal?: AbortSignal,
   onChildSpawned?: (tracked: TrackedChild) => void,
@@ -295,14 +294,14 @@ export async function spawnLlamaServer(
   const baseUrl = `http://127.0.0.1:${port}/v1`;
   const healthUrl = `http://127.0.0.1:${port}/health`;
   const deadline = Date.now() + connectMs;
-  const pollIntervalMs = Math.min(connectMs, HEALTH_POLL_INTERVAL_SECONDS * 1_000);
-
+  const pollIntervalMs = Math.min(connectMs, startPollMs);
   const deadlineController = new AbortController();
   const onAbort = (): void => deadlineController.abort(signal?.reason);
   signal?.addEventListener('abort', onAbort, { once: true });
-  const deadlineTimer = setTimeout(() => {
-    deadlineController.abort(new Error('Connect deadline exceeded'));
-  }, connectMs);
+  const deadlineTimer = setTimeout(
+    () => deadlineController.abort(new Error('Connect deadline exceeded')),
+    connectMs,
+  );
   unrefTimer(deadlineTimer);
 
   const checkStartupState = async (): Promise<void> => {
