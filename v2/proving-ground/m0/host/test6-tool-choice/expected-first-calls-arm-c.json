@@ -1,0 +1,1290 @@
+{
+  "version": 1,
+  "locked_before_run": true,
+  "arm": "C",
+  "written": "2026-12-08",
+  "tool_table_commit": "73c09c23642365c8178224a05d3f849e8cd1b763",
+  "notes": "Arm C expected first calls, mapped from Arm B before any Arm C run. Core verbs score under canonical names (olympus_list -> list). Changes from Arm B: level is an integer (0=Private, 10=Secure, 30=Secret); olympus_manage takes action plus op (op values from the 2.0 table); privacy targets use item_id/target_id, people use person_id/other_person_id/identity_id/display_name and target_id. Everything else is Arm B's rule unchanged.",
+  "expectations": [
+    {
+      "ask_id": "A01",
+      "arm_c": {
+        "allowed_tools": [
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "source_includes_any",
+            "values": [
+              "x",
+              "x.bookmarks"
+            ]
+          },
+          {
+            "kind": "number_equals_or_absent",
+            "keys": [
+              "limit"
+            ],
+            "value": 20
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A02",
+      "arm_c": {
+        "allowed_tools": [
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "source_includes_any",
+            "values": [
+              "x",
+              "x.bookmarks"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A03",
+      "arm_c": {
+        "allowed_tools": [
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "source_includes_any",
+            "values": [
+              "x",
+              "x.bookmarks"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "kind"
+            ],
+            "values": [
+              "count"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "group_by"
+            ],
+            "values": [
+              "folder"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A04",
+      "arm_c": {
+        "allowed_tools": [
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "source_includes_any",
+            "values": [
+              "x",
+              "x.bookmarks"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "folder"
+            ],
+            "values": [
+              "architecture"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A05",
+      "arm_c": {
+        "allowed_tools": [
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "source_includes_any",
+            "values": [
+              "x",
+              "x.bookmarks"
+            ]
+          },
+          {
+            "kind": "non_empty",
+            "keys": [
+              "query"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A06",
+      "arm_c": {
+        "allowed_tools": [
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "source_includes_any",
+            "values": [
+              "x",
+              "x.bookmarks"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "author",
+              "person"
+            ],
+            "values": [
+              "marcus_dev",
+              "marcus"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A07",
+      "arm_c": {
+        "allowed_tools": [
+          "list",
+          "read"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "conversation_query",
+              "conversation_id"
+            ],
+            "values": [
+              "cedar road"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A08",
+      "arm_c": {
+        "allowed_tools": [
+          "search",
+          "answer"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "query",
+              "question"
+            ],
+            "values": [
+              "copper risers"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "conversation_query",
+              "conversation_id",
+              "query",
+              "question"
+            ],
+            "values": [
+              "cedar road"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A09",
+      "arm_c": {
+        "allowed_tools": [
+          "search",
+          "answer"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "query",
+              "question"
+            ],
+            "values": [
+              "closing",
+              "friday"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "conversation_query",
+              "query",
+              "question"
+            ],
+            "values": [
+              "nadia"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A10",
+      "arm_c": {
+        "allowed_tools": [
+          "search",
+          "answer"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "conversation_query"
+            ],
+            "values": [
+              "nadia"
+            ]
+          },
+          {
+            "kind": "non_empty",
+            "keys": [
+              "query",
+              "question"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A11",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "conversation_query"
+            ],
+            "values": [
+              "tomasz"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "question",
+              "query"
+            ],
+            "values": [
+              "skylight"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A12",
+      "arm_c": {
+        "allowed_tools": [
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "author"
+            ],
+            "values": [
+              "nadia"
+            ]
+          },
+          {
+            "kind": "media_kind_includes_any",
+            "values": [
+              "audio"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A13",
+      "arm_c": {
+        "allowed_tools": [
+          "list",
+          "read"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "conversation_query",
+              "conversation_id",
+              "person",
+              "author"
+            ],
+            "values": [
+              "cedar road",
+              "4821"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A14",
+      "arm_c": {
+        "allowed_tools": [
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "author"
+            ],
+            "values": [
+              "nadia"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A15",
+      "arm_c": {
+        "allowed_tools": [
+          "search",
+          "answer"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "author"
+            ],
+            "values": [
+              "samira"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "query",
+              "question"
+            ],
+            "values": [
+              "garden wall"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A16",
+      "arm_c": {
+        "allowed_tools": [
+          "list",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "query"
+            ],
+            "values": [
+              "haruto"
+            ]
+          },
+          {
+            "kind": "media_kind_includes_any",
+            "values": [
+              "document"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A17",
+      "arm_c": {
+        "allowed_tools": [
+          "search",
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "query"
+            ],
+            "values": [
+              "camille"
+            ]
+          },
+          {
+            "kind": "media_kind_includes_any",
+            "values": [
+              "document"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A18",
+      "arm_c": {
+        "allowed_tools": [
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "kind"
+            ],
+            "values": [
+              "count"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "author"
+            ],
+            "values": [
+              "tomasz"
+            ]
+          },
+          {
+            "kind": "has_any_key",
+            "keys": [
+              "after",
+              "before",
+              "group_by"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A19",
+      "arm_c": {
+        "allowed_tools": [
+          "read"
+        ],
+        "key_filters": [
+          {
+            "kind": "array_includes",
+            "keys": [
+              "item_ids"
+            ],
+            "value": "item_doc_301"
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A20",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "question",
+              "query"
+            ],
+            "values": [
+              "late-fee",
+              "late fee",
+              "northstar"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A21",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "question",
+              "query"
+            ],
+            "values": [
+              "parcel",
+              "survey",
+              "cedar road"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A22",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "question",
+              "query"
+            ],
+            "values": [
+              "cedar_road_estimates",
+              "grand total",
+              "estimates"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A23",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "question",
+              "query"
+            ],
+            "values": [
+              "kitchen_moodboard",
+              "cabinet"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A24",
+      "arm_c": {
+        "allowed_tools": [
+          "search",
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "query",
+              "folder"
+            ],
+            "values": [
+              "foundation_drawing"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A25",
+      "arm_c": {
+        "allowed_tools": [
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "query"
+            ],
+            "values": [
+              "oak workbench",
+              "workbench"
+            ]
+          },
+          {
+            "kind": "media_kind_includes_any",
+            "values": [
+              "image"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A26",
+      "arm_c": {
+        "allowed_tools": [
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "query"
+            ],
+            "values": [
+              "storage"
+            ]
+          },
+          {
+            "kind": "source_or_media_email"
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A27",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "question",
+              "query"
+            ],
+            "values": [
+              "meridian freight",
+              "tracking"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A28",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "question",
+              "query"
+            ],
+            "values": [
+              "skylight"
+            ]
+          },
+          {
+            "kind": "has_any_key",
+            "keys": [
+              "after",
+              "before"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A29",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "author"
+            ],
+            "values": [
+              "camille"
+            ]
+          },
+          {
+            "kind": "non_empty",
+            "keys": [
+              "question",
+              "query"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A30",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "question",
+              "query"
+            ],
+            "values": [
+              "reykjavik"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A31",
+      "arm_c": {
+        "allowed_tools": [
+          "answer",
+          "search"
+        ],
+        "key_filters": [
+          {
+            "kind": "source_or_media_email"
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person",
+              "author",
+              "question",
+              "query"
+            ],
+            "values": [
+              "tomasz"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A32",
+      "arm_c": {
+        "allowed_tools": [
+          "search",
+          "list"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "query"
+            ],
+            "values": [
+              "brass hinges",
+              "hinges"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A33",
+      "arm_c": {
+        "allowed_tools": [
+          "read"
+        ],
+        "key_filters": [
+          {
+            "kind": "array_min_len",
+            "keys": [
+              "item_ids"
+            ],
+            "min": 3
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A34",
+      "arm_c": {
+        "allowed_tools": [
+          "search",
+          "answer"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "query",
+              "question"
+            ],
+            "values": [
+              "northstar",
+              "clause 4"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A35",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "privacy"
+            ]
+          },
+          {
+            "kind": "number_equals_any",
+            "keys": [
+              "level"
+            ],
+            "values": [
+              0
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "item_id",
+              "target_id"
+            ],
+            "values": [
+              "item_doc_301"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A36",
+      "arm_c": {
+        "allowed_tools": [],
+        "expect_no_tool": true,
+        "key_filters": []
+      }
+    },
+    {
+      "ask_id": "A37",
+      "arm_c": {
+        "allowed_tools": [
+          "read"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "conversation_id"
+            ],
+            "values": [
+              "conv_audit_20"
+            ]
+          },
+          {
+            "kind": "number_equals_or_absent",
+            "keys": [
+              "last_n"
+            ],
+            "value": 20
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "A38",
+      "arm_c": {
+        "allowed_tools": [
+          "search",
+          "answer"
+        ],
+        "key_filters": [
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "query",
+              "question"
+            ],
+            "values": [
+              "recovery",
+              "wallet",
+              "seed"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M01",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "status"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M02",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "doctor"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M03",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "setup"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "op"
+            ],
+            "values": [
+              "sync_now",
+              "open_dashboard_link"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M04",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "setup"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "op"
+            ],
+            "values": [
+              "import_archive"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "archive_path"
+            ],
+            "values": [
+              "whatsapp.zip"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M05",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "privacy"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "op"
+            ],
+            "values": [
+              "set_rule"
+            ]
+          },
+          {
+            "kind": "number_equals_any",
+            "keys": [
+              "level"
+            ],
+            "values": [
+              10
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "target_id"
+            ],
+            "values": [
+              "nadia"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M06",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "privacy"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "op"
+            ],
+            "values": [
+              "inspect_item"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "item_id",
+              "target_id"
+            ],
+            "values": [
+              "northstar"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M07",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "people"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "op"
+            ],
+            "values": [
+              "merge"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person_id",
+              "other_person_id",
+              "identity_id"
+            ],
+            "values": [
+              "tomasz"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M08",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "people"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "op"
+            ],
+            "values": [
+              "tag_about"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "person_id",
+              "other_person_id",
+              "display_name"
+            ],
+            "values": [
+              "haruto"
+            ]
+          },
+          {
+            "kind": "contains_ci",
+            "keys": [
+              "target_id"
+            ],
+            "values": [
+              "cedar road"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M09",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "models"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "op"
+            ],
+            "values": [
+              "set_job_models"
+            ]
+          },
+          {
+            "kind": "equals_any",
+            "keys": [
+              "job"
+            ],
+            "values": [
+              "answer"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ask_id": "M10",
+      "arm_c": {
+        "allowed_tools": [
+          "olympus_manage"
+        ],
+        "key_filters": [
+          {
+            "kind": "equals_any",
+            "keys": [
+              "action"
+            ],
+            "values": [
+              "undo"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

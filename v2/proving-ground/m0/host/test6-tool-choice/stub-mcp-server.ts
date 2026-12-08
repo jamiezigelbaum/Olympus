@@ -25,7 +25,7 @@ import {
   type McpServerConfig,
 } from '../common/mcp-stdio-http.ts';
 import { cannedResponseForCall } from './canned-responses.ts';
-import { toolsForArm, type ToolArm } from './tool-defs.ts';
+import { parseToolArm, toolsForArm, type ToolArm } from './tool-defs.ts';
 
 export interface StubCallLogEntry {
   ts_ms: number;
@@ -76,9 +76,9 @@ if (import.meta.main) {
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--arm') {
-      const val = (argv[++i] ?? '').toUpperCase();
-      if (val !== 'A' && val !== 'B') {
-        console.error('Error: --arm must be A or B');
+      const val = parseToolArm(argv[++i]);
+      if (!val) {
+        console.error('Error: --arm must be A, B or C');
         process.exit(2);
       }
       arm = val;

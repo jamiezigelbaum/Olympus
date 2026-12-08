@@ -14,7 +14,7 @@ import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { cannedResponseForCall } from './canned-responses.ts';
 import type { AskRunTrace, RecordedToolCall } from './scorer.ts';
-import { toOpenAiTools, type ToolArm } from './tool-defs.ts';
+import { parseToolArm, toOpenAiTools, type ToolArm } from './tool-defs.ts';
 
 export interface AskItem {
   ask_id: string;
@@ -132,7 +132,7 @@ if (import.meta.main) {
     const f = argv[i];
     if (f === '--endpoint') endpointUrl = argv[++i] ?? '';
     else if (f === '--model') model = argv[++i] ?? '';
-    else if (f === '--arm') arm = (argv[++i] ?? 'A').toUpperCase() === 'B' ? 'B' : 'A';
+    else if (f === '--arm') arm = parseToolArm(argv[++i]) ?? 'A';
     else if (f === '--rounds') rounds = Math.max(1, Number(argv[++i] ?? '1'));
     else if (f === '--api-key-env') apiKeyEnv = argv[++i] ?? '';
     else if (f === '--tool-prefix') toolPrefix = argv[++i] || undefined;
@@ -143,7 +143,7 @@ if (import.meta.main) {
 
   if (!endpointUrl || !model || !outPath) {
     console.error(
-      'Usage: run-openai-compat.ts --endpoint <url> --model <model> --arm A|B --rounds <n> --out <traces.jsonl> [--api-key-env <ENV>] [--tool-prefix olympus_]',
+      'Usage: run-openai-compat.ts --endpoint <url> --model <model> --arm A|B|C --rounds <n> --out <traces.jsonl> [--api-key-env <ENV>] [--tool-prefix olympus_]',
     );
     process.exit(2);
   }

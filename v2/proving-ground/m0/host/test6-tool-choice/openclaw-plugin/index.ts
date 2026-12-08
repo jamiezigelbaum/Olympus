@@ -9,7 +9,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { cannedResponseForCall } from '../canned-responses.ts';
-import { toolsForArm, type ToolArm } from '../tool-defs.ts';
+import { parseToolArm, toolsForArm, type ToolArm } from '../tool-defs.ts';
 
 interface OpenClawPluginApi {
   pluginConfig?: unknown;
@@ -26,10 +26,7 @@ function parsePluginConfig(raw: unknown): { arm: ToolArm; logPath: string; toolP
   const rec = (raw && typeof raw === 'object' && !Array.isArray(raw))
     ? (raw as Record<string, unknown>)
     : {};
-  const armRaw = typeof rec.arm === 'string'
-    ? rec.arm.toUpperCase()
-    : (process.env.OLYMPUS_M0_TEST6_ARM ?? 'A').toUpperCase();
-  const arm: ToolArm = armRaw === 'B' ? 'B' : 'A';
+  const arm: ToolArm = parseToolArm(typeof rec.arm === 'string' ? rec.arm : process.env.OLYMPUS_M0_TEST6_ARM) ?? 'A';
   const logPath =
     (typeof rec.logPath === 'string' && rec.logPath.trim())
     || process.env.OLYMPUS_M0_TEST6_LOG?.trim()
@@ -45,7 +42,7 @@ export function createTest6OpenClawPlugin() {
   return {
     id: 'olympus-m0-test6-stub',
     name: 'Olympus M0 Test 6 Stub',
-    description: 'Zero-data Arm A / Arm B stub tool server for M0 Test 6.',
+    description: 'Zero-data Arm A / B / C stub tool server for M0 Test 6.',
     register(api: OpenClawPluginApi): void {
       const { arm, logPath, toolPrefix } = parsePluginConfig(api.pluginConfig);
       for (const tool of toolsForArm(arm, toolPrefix)) {

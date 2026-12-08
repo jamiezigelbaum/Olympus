@@ -31,9 +31,10 @@
         "type": "string",
         "enum": [
           "A",
-          "B"
+          "B",
+          "C"
         ],
-        "description": "Tool surface arm: A (11 tools) or B (5 tools)."
+        "description": "Tool surface arm: A (11 tools), B (5 tools) or C (the real 2.0 table, 5 prefixed tools)."
       },
       "logPath": {
         "type": "string",

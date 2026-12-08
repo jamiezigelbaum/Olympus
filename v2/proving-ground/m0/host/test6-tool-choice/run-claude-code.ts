@@ -14,7 +14,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { AskItem } from './run-openai-compat.ts';
 import type { AskRunTrace, RecordedToolCall } from './scorer.ts';
 import type { StubCallLogEntry } from './stub-mcp-server.ts';
-import type { ToolArm } from './tool-defs.ts';
+import { parseToolArm, type ToolArm } from './tool-defs.ts';
 
 export function buildClaudeMcpConfig(options: {
   bunBin: string;
@@ -77,7 +77,7 @@ if (import.meta.main) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const f = argv[i];
-    if (f === '--arm') arm = (argv[++i] ?? 'A').toUpperCase() === 'B' ? 'B' : 'A';
+    if (f === '--arm') arm = parseToolArm(argv[++i]) ?? 'A';
     else if (f === '--out') outPath = argv[++i] ?? '';
     else if (f === '--model-label') modelLabel = argv[++i] ?? modelLabel;
     else if (f === '--claude-bin') claudeBin = argv[++i] ?? claudeBin;
@@ -88,7 +88,7 @@ if (import.meta.main) {
   }
 
   if (!outPath) {
-    console.error('Usage: run-claude-code.ts --arm A|B --out <traces.jsonl> [--rounds 1] [--model-label claude-code] [--tool-prefix olympus_]');
+    console.error('Usage: run-claude-code.ts --arm A|B|C --out <traces.jsonl> [--rounds 1] [--model-label claude-code] [--tool-prefix olympus_]');
     process.exit(2);
   }
 

@@ -24,8 +24,9 @@ import { buildLongPrompt, runCancelProbe } from './test5-cancel-probe/cancel-pro
 
 import { createTest6OpenClawPlugin } from './test6-tool-choice/openclaw-plugin/index.ts';
 import { runAskAgainstOpenAiEndpoint, type AskItem } from './test6-tool-choice/run-openai-compat.ts';
-import { scoreAllTraces, type AskRunTrace, type RubricFile } from './test6-tool-choice/scorer.ts';
+import { mergeArmCRubric, scoreAllTraces, type ArmCRubricFile, type AskRunTrace, type RubricFile } from './test6-tool-choice/scorer.ts';
 import { createTest6McpConfig } from './test6-tool-choice/stub-mcp-server.ts';
+import { ARM_C_TOOL_TABLE } from './test6-tool-choice/arm-c-tool-table.ts';
 import { toolsForArm } from './test6-tool-choice/tool-defs.ts';
 
 import { runMoveGoogle } from './test9-signin-move/move-google.ts';
@@ -459,6 +460,50 @@ describe('Test 6: Tool choice stub, asks, rubric, runner, and scorer', () => {
 
     expect(armB.right_first_call).toBe(2); // M01 + M05
     expect(armB.management_right_pct).toBe(100);
+  });
+
+  test('Arm C serves the pinned 2.0 table and scores mapped rules plus schema validity', () => {
+    const base = join(dirname(import.meta.path), 'test6-tool-choice');
+    const rubric = JSON.parse(readFileSync(join(base, 'expected-first-calls.json'), 'utf8')) as RubricFile;
+    const rubricC = JSON.parse(readFileSync(join(base, 'expected-first-calls-arm-c.json'), 'utf8')) as ArmCRubricFile;
+    mergeArmCRubric(rubric, rubricC);
+    expect(rubricC.locked_before_run).toBe(true);
+    expect(rubricC.expectations.map((e) => e.ask_id)).toEqual(rubric.expectations.map((e) => e.ask_id));
+
+    expect(ARM_C_TOOL_TABLE.source_commit).toBe('73c09c23642365c8178224a05d3f849e8cd1b763');
+    expect(toolsForArm('C').map((t) => t.name)).toEqual([
+      'olympus_list', 'olympus_read', 'olympus_search', 'olympus_answer', 'olympus_manage',
+    ]);
+    const dir = makeTmpDir('m0-t6c-');
+    const registered: string[] = [];
+    createTest6OpenClawPlugin().register({
+      pluginConfig: { arm: 'C', logPath: join(dir, 'oc-c.jsonl') },
+      registerTool(t) {
+        registered.push(t.name);
+      },
+    });
+    rmSync(dir, { recursive: true, force: true });
+    expect(registered).toEqual(toolsForArm('C').map((t) => t.name));
+
+    const traces: AskRunTrace[] = [
+      // Right, schema-valid.
+      { ask_id: 'A01', arm: 'C', model: 'm', round: 1, calls: [{ tool: 'olympus_list', arguments: { source: 'x', limit: 20 } }] },
+      // Right tool and filters, but `after` as a string fails the schema (epoch ms number).
+      { ask_id: 'A28', arm: 'C', model: 'm', round: 1, calls: [{ tool: 'olympus_answer', arguments: { question: 'skylight?', filter: { after: '2026-01-01' } } }] },
+      // Integer level: right.
+      { ask_id: 'M05', arm: 'C', model: 'm', round: 1, calls: [{ tool: 'olympus_manage', arguments: { action: 'privacy', op: 'set_rule', level: 10, target_kind: 'person', target_id: 'Nadia Okafor' } }] },
+      // Arm B words on Arm C: missing filters and schema-invalid.
+      { ask_id: 'A35', arm: 'C', model: 'm', round: 1, calls: [{ tool: 'olympus_manage', arguments: { action: 'privacy', operation: 'set_item_level', level: 'Private', item_id: 'item_doc_301' } }] },
+    ];
+    const report = scoreAllTraces(rubric, traces);
+    const c = report.aggregates.find((a) => a.arm === 'C')!;
+    expect(c.right_first_call).toBe(3);
+    expect(c.right_tool_missing_filter).toBe(1);
+    expect(c.first_call_schema_checked).toBe(4);
+    expect(c.first_call_schema_invalid).toBe(2);
+    const a35 = report.scored_runs.find((r) => r.ask_id === 'A35')!;
+    expect(a35.first_call_schema_errors).toEqual(['operation:additional', 'level:type']);
+    expect(report.scored_runs.find((r) => r.ask_id === 'A28')!.first_call_schema_errors).toEqual(['filter.after:type']);
   });
 });
 

@@ -8,11 +8,25 @@
  *
  * Arm A (11 tools): list, read, search, answer + 7 separate management tools.
  * Arm B (5 tools):  list, read, search, answer + 1 multiplexed `olympus_manage`.
+ * Arm C (5 tools):  the real 2.0 table (olympus_list/read/search/answer/manage), generated
+ *                   from a pinned lane commit into arm-c-tool-table.ts. Names are always prefixed.
  */
 
 import type { McpToolDefinition } from '../common/mcp-stdio-http.ts';
+import { ARM_C_TOOL_TABLE } from './arm-c-tool-table.ts';
 
-export type ToolArm = 'A' | 'B';
+export type ToolArm = 'A' | 'B' | 'C';
+
+export function parseToolArm(raw: string | undefined): ToolArm | null {
+  const v = (raw ?? '').trim().toUpperCase();
+  return v === 'A' || v === 'B' || v === 'C' ? v : null;
+}
+
+export const ARM_C_TOOLS: readonly McpToolDefinition[] = ARM_C_TOOL_TABLE.tools.map((t) => ({
+  name: t.name,
+  description: t.description,
+  inputSchema: t.inputSchema,
+}));
 
 const MEDIA_KINDS = ['text', 'audio', 'image', 'document', 'bookmark', 'email', 'video'] as const;
 
@@ -400,6 +414,7 @@ export function canonicalToolName(name: string): string {
 }
 
 export function toolsForArm(arm: ToolArm, toolPrefix?: string): readonly McpToolDefinition[] {
+  if (arm === 'C') return ARM_C_TOOLS;
   const tools = arm === 'A'
     ? [...CORE_VERBS, ...ARM_A_MANAGEMENT_TOOLS]
     : [...CORE_VERBS, ARM_B_MANAGEMENT_TOOL];

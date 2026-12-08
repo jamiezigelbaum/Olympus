@@ -13,7 +13,8 @@
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import { canonicalToolName, type ToolArm } from './tool-defs.ts';
+import { schemaErrors } from './json-schema-check.ts';
+import { canonicalToolName, toolsForArm, OLYMPUS_TOOL_PREFIX, type ToolArm } from './tool-defs.ts';
 
 export type FilterRule =
   | { kind: 'source_includes_any'; values: string[] }
@@ -24,6 +25,7 @@ export type FilterRule =
   | { kind: 'non_empty'; keys: string[] }
   | { kind: 'has_any_key'; keys: string[] }
   | { kind: 'number_equals_or_absent'; keys: string[]; value: number }
+  | { kind: 'number_equals_any'; keys: string[]; values: number[] }
   | { kind: 'array_includes'; keys: string[]; value: string }
   | { kind: 'array_min_len'; keys: string[]; min: number };
 
@@ -39,6 +41,7 @@ export interface AskExpectation {
   is_list_or_read_ask: boolean;
   arm_a: ArmExpectation;
   arm_b: ArmExpectation;
+  arm_c?: ArmExpectation;
   rationale: string;
 }
 
@@ -79,6 +82,9 @@ export interface ScoredRun {
   failed_rules: string[];
   extra_calls: number;
   served_by_list_or_read: boolean;
+  /** null when there was no first call or its tool is not in the arm's table. */
+  first_call_schema_valid: boolean | null;
+  first_call_schema_errors: string[];
 }
 
 export interface ArmModelAggregate {
@@ -98,6 +104,8 @@ export interface ArmModelAggregate {
   management_runs: number;
   management_right_first_call: number;
   management_right_pct: number;
+  first_call_schema_checked: number;
+  first_call_schema_invalid: number;
 }
 
 export interface Test6ScoreReport {
@@ -110,6 +118,8 @@ export interface Test6ScoreReport {
     arm_a_minus_arm_b_points: number | null;
     arm_a_p20_pct: number | null;
     arm_b_p20_pct: number | null;
+    arm_c_right_pct: number | null;
+    arm_c_p20_pct: number | null;
   }>;
   scored_runs: ScoredRun[];
 }
@@ -188,6 +198,11 @@ export function evaluateFilterRule(args: Record<string, unknown>, rule: FilterRu
       if (candidates.length === 0) return true;
       return candidates.some((v) => typeof v === 'number' && v === rule.value);
     }
+    case 'number_equals_any': {
+      return rule.keys.some((k) =>
+        getFieldCandidates(args, k).some((v) => typeof v === 'number' && rule.values.includes(v)),
+      );
+    }
     case 'array_includes': {
       const target = rule.value.toLowerCase();
       return rule.keys.some((k) =>
@@ -204,8 +219,40 @@ export function evaluateFilterRule(args: Record<string, unknown>, rule: FilterRu
   }
 }
 
+/** Schema of the tool as the model called it (prefixed or bare), from the arm's own table. */
+function schemaForCall(arm: ToolArm, tool: string): Record<string, unknown> | null {
+  const tables = arm === 'C' ? [toolsForArm('C')] : [toolsForArm(arm), toolsForArm(arm, OLYMPUS_TOOL_PREFIX)];
+  for (const table of tables) {
+    const hit = table.find((t) => t.name === tool);
+    if (hit) return hit.inputSchema;
+  }
+  return null;
+}
+
 export function scoreTrace(trace: AskRunTrace, exp: AskExpectation): ScoredRun {
-  const armExp = trace.arm === 'A' ? exp.arm_a : exp.arm_b;
+  const run = scoreTraceVerdict(trace, exp);
+  const first = trace.calls[0];
+  const schema = first ? schemaForCall(trace.arm, first.tool) : null;
+  const errors = schema ? schemaErrors(first!.arguments ?? {}, schema) : [];
+  return {
+    ...run,
+    failed_rules: run.failed_rules.map((f) => f.slice(0, 40)),
+    first_call_schema_valid: schema ? errors.length === 0 : null,
+    first_call_schema_errors: errors,
+  };
+}
+
+function armExpectation(arm: ToolArm, exp: AskExpectation): ArmExpectation {
+  if (arm === 'A') return exp.arm_a;
+  if (arm === 'B') return exp.arm_b;
+  if (!exp.arm_c) throw new Error(`rubric has no arm_c for ${exp.ask_id}: pass --rubric-c`);
+  return exp.arm_c;
+}
+
+type VerdictRun = Omit<ScoredRun, 'first_call_schema_valid' | 'first_call_schema_errors'>;
+
+function scoreTraceVerdict(trace: AskRunTrace, exp: AskExpectation): VerdictRun {
+  const armExp = armExpectation(trace.arm, exp);
   // Prefixed runs (olympus_list, ...) score against the same locked rubric.
   const calls = trace.calls.map((c) => ({ ...c, tool: canonicalToolName(c.tool) }));
   const first = calls[0];
@@ -332,6 +379,8 @@ export function scoreAllTraces(rubric: RubricFile, traces: readonly AskRunTrace[
     const listReadServed = listReadRuns.filter((r) => r.served_by_list_or_read).length;
     const mgmtRuns = runs.filter((r) => r.category === 'management');
     const mgmtRight = mgmtRuns.filter((r) => r.verdict === 'right_first_call').length;
+    const schemaChecked = runs.filter((r) => r.first_call_schema_valid !== null).length;
+    const schemaInvalid = runs.filter((r) => r.first_call_schema_valid === false).length;
 
     aggregates.push({
       model,
@@ -350,6 +399,8 @@ export function scoreAllTraces(rubric: RubricFile, traces: readonly AskRunTrace[
       management_runs: mgmtRuns.length,
       management_right_first_call: mgmtRight,
       management_right_pct: roundPct(mgmtRight, mgmtRuns.length),
+      first_call_schema_checked: schemaChecked,
+      first_call_schema_invalid: schemaInvalid,
     });
   }
 
@@ -357,6 +408,7 @@ export function scoreAllTraces(rubric: RubricFile, traces: readonly AskRunTrace[
   const armDeltas = models.map((model) => {
     const a = aggregates.find((x) => x.model === model && x.arm === 'A');
     const b = aggregates.find((x) => x.model === model && x.arm === 'B');
+    const c = aggregates.find((x) => x.model === model && x.arm === 'C');
     return {
       model,
       arm_a_right_pct: a ? a.right_first_call_pct : null,
@@ -364,6 +416,8 @@ export function scoreAllTraces(rubric: RubricFile, traces: readonly AskRunTrace[
       arm_a_minus_arm_b_points: a && b ? Math.round((a.right_first_call_pct - b.right_first_call_pct) * 100) / 100 : null,
       arm_a_p20_pct: a ? a.list_read_p20_pct : null,
       arm_b_p20_pct: b ? b.list_read_p20_pct : null,
+      arm_c_right_pct: c ? c.right_first_call_pct : null,
+      arm_c_p20_pct: c ? c.list_read_p20_pct : null,
     };
   });
 
@@ -373,6 +427,21 @@ export function scoreAllTraces(rubric: RubricFile, traces: readonly AskRunTrace[
     arm_deltas_by_model: armDeltas,
     scored_runs: scoredRuns,
   };
+}
+
+export interface ArmCRubricFile {
+  locked_before_run: boolean;
+  expectations: Array<{ ask_id: string; arm_c: ArmExpectation }>;
+}
+
+/** Adds the separately locked Arm C expectations to the A/B rubric (every ask must be covered). */
+export function mergeArmCRubric(rubric: RubricFile, armC: ArmCRubricFile): void {
+  const byId = new Map(armC.expectations.map((e) => [e.ask_id, e.arm_c]));
+  for (const exp of rubric.expectations) {
+    const c = byId.get(exp.ask_id);
+    if (!c) throw new Error(`Arm C rubric is missing ${exp.ask_id}`);
+    exp.arm_c = c;
+  }
 }
 
 export function parseTraceJsonl(text: string): AskRunTrace[] {
@@ -390,16 +459,19 @@ if (import.meta.main) {
   let rubricPath = '';
   const tracePaths: string[] = [];
   let outPath = '';
+  let rubricCPath = '';
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--rubric') rubricPath = args[++i] ?? '';
     else if (args[i] === '--traces') tracePaths.push(args[++i] ?? '');
     else if (args[i] === '--out') outPath = args[++i] ?? '';
+    else if (args[i] === '--rubric-c') rubricCPath = args[++i] ?? '';
   }
   if (!rubricPath || tracePaths.length === 0) {
-    console.error('Usage: scorer.ts --rubric <expected-first-calls.json> --traces <traces.jsonl> [--traces ...] [--out <score.json>]');
+    console.error('Usage: scorer.ts --rubric <expected-first-calls.json> --traces <traces.jsonl> [--traces ...] [--rubric-c <expected-first-calls-arm-c.json>] [--out <score.json>]');
     process.exit(2);
   }
   const rubric = JSON.parse(readFileSync(rubricPath, 'utf8')) as RubricFile;
+  if (rubricCPath) mergeArmCRubric(rubric, JSON.parse(readFileSync(rubricCPath, 'utf8')) as ArmCRubricFile);
   const traces: AskRunTrace[] = [];
   for (const p of tracePaths) {
     traces.push(...parseTraceJsonl(readFileSync(p, 'utf8')));
