@@ -10,10 +10,13 @@ test('L8 fixture helpers respect the SQLite and SQL boundaries', () =>
     mkdirSync(join(rootDir, laneTests), { recursive: true });
     cpSync(dirname(fileURLToPath(import.meta.url)), join(rootDir, laneTests), { recursive: true });
 
-    const violations = runChecks({ rootDir }).breaches
-      .filter(({ path, rule }) => rule === 3 && path.startsWith(`${laneTests}/`));
+    const violations = runChecks({ rootDir }).breaches.filter(
+      ({ path, rule }) => rule === 3 && path.startsWith(`${laneTests}/`),
+    );
     if (violations.length) {
-      const sample = violations.slice(0, 4).map(({ path, line, reason }) => `${path}:${line}: ${reason}`);
+      const sample = violations
+        .slice(0, 4)
+        .map(({ path, line, reason }) => `${path}:${line}: ${reason}`);
       fail(`${violations.length} L8 test files' rule 3 violations\n${sample.join('\n')}`);
     }
   }));

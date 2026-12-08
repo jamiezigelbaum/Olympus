@@ -3,16 +3,30 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE, type Level } from '@olympus/memory-core';
 import { SeededRng } from '../../../proving-ground/m0/lib/rng.ts';
-import { afterAll, beforeAll, expect, fail, makeTempDir, test, type TempDirHandle } from '../../../testkit.ts';
+import {
+  afterAll,
+  beforeAll,
+  expect,
+  fail,
+  makeTempDir,
+  test,
+  type TempDirHandle,
+} from '../../../testkit.ts';
 import { readV1SourceBatches } from '../src/read/index.ts';
-import { ARCHIVE_LEVEL_SOURCE, plantArchiveLevelRecords, type ArchiveLevelRecord } from './v1-fixture-helper.ts';
+import {
+  ARCHIVE_LEVEL_SOURCE,
+  plantArchiveLevelRecords,
+  type ArchiveLevelRecord,
+} from './v1-fixture-helper.ts';
 
 type Evidence = { record: ArchiveLevelRecord; level: Level };
 type Scenario = { id: string; base: Evidence[]; additions: Evidence[] };
 type FixtureCase = { id: string; records: readonly ArchiveLevelRecord[] };
 
 const SEED = 0x8c1a55;
-const GENERATE_ARCHIVE = fileURLToPath(new URL('../../../proving-ground/archive/generate.ts', import.meta.url));
+const GENERATE_ARCHIVE = fileURLToPath(
+  new URL('../../../proving-ground/archive/generate.ts', import.meta.url),
+);
 const SHORT = 'A synthetic workshop note.';
 const LONG = `Workshop${' '.repeat(1_200)}note.`;
 const LEDGER_LOW: Evidence = {
@@ -20,11 +34,23 @@ const LEDGER_LOW: Evidence = {
   level: LEVEL_PRIVATE,
 };
 
-function copy(domain: 'internal' | 'public_safe' | 'secure_local', body: string, state: 'current' | 'superseded'): Evidence {
-  return { record: { kind: 'copy', domain, body, state }, level: domain === 'secure_local' ? LEVEL_SECURE : LEVEL_PRIVATE };
+function copy(
+  domain: 'internal' | 'public_safe' | 'secure_local',
+  body: string,
+  state: 'current' | 'superseded',
+): Evidence {
+  return {
+    record: { kind: 'copy', domain, body, state },
+    level: domain === 'secure_local' ? LEVEL_SECURE : LEVEL_PRIVATE,
+  };
 }
 
-function window(file: 'internal' | 'secure_local', body: string, level: Level, version: string): Evidence {
+function window(
+  file: 'internal' | 'secure_local',
+  body: string,
+  level: Level,
+  version: string,
+): Evidence {
   const tier = level === LEVEL_SECRET ? 'secrets' : level === LEVEL_SECURE ? 'secure' : 'private';
   return { record: { kind: 'window', file, body, tier, version }, level };
 }
@@ -41,7 +67,10 @@ const scenarios: Scenario[] = Array.from({ length: 320 }, (_, trial) => {
   const single = [copy(lower, SHORT, 'current'), LEDGER_LOW];
   const rank = ranks[rng.int(ranks.length)]!;
   const sidecar = rng.int(2) ? 'internal' : 'secure_local';
-  const noisyWindows = [window(sidecar, body, LEVEL_PRIVATE, 'older'), window(sidecar, body, rank, 'newer')];
+  const noisyWindows = [
+    window(sidecar, body, LEVEL_PRIVATE, 'older'),
+    window(sidecar, body, rank, 'newer'),
+  ];
 
   // Rotate the decisive signal so one always-present Secret record cannot hide a dropped record.
   switch (trial % 5) {
@@ -50,26 +79,37 @@ const scenarios: Scenario[] = Array.from({ length: 320 }, (_, trial) => {
     case 1: {
       const raisedColumn = rng.int(2) ? 'metadata' : 'content';
       return {
-        id: `split-ledger-${trial}`, base: rng.int(2) ? dual : single,
-        additions: [{
-          record: {
-            kind: 'ledger', file: lower, metadata: 'private', content: 'private',
-            [raisedColumn]: 'secrets',
+        id: `split-ledger-${trial}`,
+        base: rng.int(2) ? dual : single,
+        additions: [
+          {
+            record: {
+              kind: 'ledger',
+              file: lower,
+              metadata: 'private',
+              content: 'private',
+              [raisedColumn]: 'secrets',
+            },
+            level: LEVEL_SECRET,
           },
-          level: LEVEL_SECRET,
-        }],
+        ],
       };
     }
     case 2:
       return {
-        id: `secret-location-${trial}`, base: rng.int(2) ? dual : single,
+        id: `secret-location-${trial}`,
+        base: rng.int(2) ? dual : single,
         additions: [{ record: { kind: 'location', file: lower }, level: LEVEL_SECRET }],
       };
     case 3:
-      return { id: `verdict-versions-${trial}`, base: dual, additions: [
-        window('secure_local', upperBody, LEVEL_SECRET, 'older'),
-        window(sidecar, upperBody, rank, 'newer'),
-      ] };
+      return {
+        id: `verdict-versions-${trial}`,
+        base: dual,
+        additions: [
+          window('secure_local', upperBody, LEVEL_SECRET, 'older'),
+          window(sidecar, upperBody, rank, 'newer'),
+        ],
+      };
     default:
       return {
         id: `added-copy-${trial}`,
@@ -88,12 +128,16 @@ const fixtures: FixtureCase[] = scenarios.flatMap(({ id, base, additions }) => {
     { id: `class-reversed-${id}`, records: records([...full].reverse()) },
     { id: `class-shuffled-${id}`, records: records(rng.shuffle(full)) },
     ...additions.map((_, index) => ({
-      id: `class-added-${index}-${id}`, records: records(rng.shuffle([...base, additions[index]!])),
+      id: `class-added-${index}-${id}`,
+      records: records(rng.shuffle([...base, additions[index]!])),
     })),
   ];
 });
 
-for (const [label, body] of [['short', SHORT], ['long', LONG]] as const) {
+for (const [label, body] of [
+  ['short', SHORT],
+  ['long', LONG],
+] as const) {
   const item = copy('internal', body, 'current').record;
   fixtures.push(
     { id: `class-missing-ledger-${label}`, records: [item] },
@@ -105,12 +149,17 @@ let temp: TempDirHandle;
 let settled: ReturnType<typeof collect>;
 
 function collect(root: string) {
-  const entries = [...readV1SourceBatches(root, { v1Sources: [ARCHIVE_LEVEL_SOURCE] })].flatMap(({ batch, settlements }) =>
-    batch.items.filter(({ external_id }) => external_id.startsWith('class-')).map((item) => {
-      const settlement = settlements.find(({ external_id }) => external_id === item.external_id);
-      if (!settlement) fail(`No settlement for ${item.external_id}`);
-      return [item.external_id, { item, settlement }] as const;
-    }),
+  const entries = [...readV1SourceBatches(root, { v1Sources: [ARCHIVE_LEVEL_SOURCE] })].flatMap(
+    ({ batch, settlements }) =>
+      batch.items
+        .filter(({ external_id }) => external_id.startsWith('class-'))
+        .map((item) => {
+          const settlement = settlements.find(
+            ({ external_id }) => external_id === item.external_id,
+          );
+          if (!settlement) fail(`No settlement for ${item.external_id}`);
+          return [item.external_id, { item, settlement }] as const;
+        }),
   );
   const items = new Map(entries);
   expect(entries.map(([id]) => id).sort()).toEqual(fixtures.map(({ id }) => id).sort());
@@ -119,7 +168,15 @@ function collect(root: string) {
 
 beforeAll(async () => {
   temp = await makeTempDir('olympus-l8-level-class-');
-  execFileSync(process.execPath, [GENERATE_ARCHIVE, '--seed', String(SEED), '--scale', 'small', '--out', temp.dir]);
+  execFileSync(process.execPath, [
+    GENERATE_ARCHIVE,
+    '--seed',
+    String(SEED),
+    '--scale',
+    'small',
+    '--out',
+    temp.dir,
+  ]);
   const root = join(temp.dir, 'v1-data');
   plantArchiveLevelRecords(root, fixtures);
   settled = collect(root);
@@ -153,28 +210,44 @@ for (const [kind, finding] of [
       const prefixes = additions.map((addition, index) => {
         const after = settled.get(`class-added-${index}-${id}`)!.settlement;
         const minimum = highest([...base, addition]);
-        const settlesHold = before.rejudge_pending && before.tier === LEVEL_SECURE && !after.rejudge_pending;
+        const settlesHold =
+          before.rejudge_pending && before.tier === LEVEL_SECURE && !after.rejudge_pending;
         if (after.tier !== minimum || (after.tier < before.tier && !settlesHold)) {
-          failures.push(`${id} added ${index}: expected ${minimum}, saw ${after.tier} (before ${before.tier})`);
+          failures.push(
+            `${id} added ${index}: expected ${minimum}, saw ${after.tier} (before ${before.tier})`,
+          );
         }
         return after;
       });
       for (const ordering of ['full', 'reversed', 'shuffled']) {
         const { item, settlement } = settled.get(`class-${ordering}-${id}`)!;
-        const lowersSettled = prefixes.some(({ tier, rejudge_pending }) => settlement.tier < tier &&
-          !(rejudge_pending && tier === LEVEL_SECURE && !settlement.rejudge_pending));
+        const lowersSettled = prefixes.some(
+          ({ tier, rejudge_pending }) =>
+            settlement.tier < tier &&
+            !(rejudge_pending && tier === LEVEL_SECURE && !settlement.rejudge_pending),
+        );
         if (settlement.tier !== expected || lowersSettled) {
-          failures.push(`${id} ${ordering}: expected ${expected}, saw ${settlement.tier} (after ${prefixes.map(({ tier }) => tier).join(', ')})`);
+          failures.push(
+            `${id} ${ordering}: expected ${expected}, saw ${settlement.tier} (after ${prefixes.map(({ tier }) => tier).join(', ')})`,
+          );
         }
-        if (expected === LEVEL_SECRET && (
-          item.body_text != null || item.title != null || item.canonical_url != null ||
-          item.conversation_external_id != null || settlement.chunks.length || !settlement.secret_tombstone
-        )) {
-          failures.push(`${id} ${ordering}: expected a Secret tombstone without body, names or chunks`);
+        if (
+          expected === LEVEL_SECRET &&
+          (item.body_text != null ||
+            item.title != null ||
+            item.canonical_url != null ||
+            item.conversation_external_id != null ||
+            settlement.chunks.length ||
+            !settlement.secret_tombstone)
+        ) {
+          failures.push(
+            `${id} ${ordering}: expected a Secret tombstone without body, names or chunks`,
+          );
         }
       }
     }
-    if (failures.length) fail(`Seed ${SEED}: ${failures.length} violations\n${failures.slice(0, 6).join('\n')}`);
+    if (failures.length)
+      fail(`Seed ${SEED}: ${failures.length} violations\n${failures.slice(0, 6).join('\n')}`);
   });
 }
 

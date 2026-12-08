@@ -31,7 +31,15 @@ let archive: string;
 
 beforeAll(async () => {
   temp = await makeTempDir('olympus-l8-stepback-');
-  execFileSync(process.execPath, [GENERATE_ARCHIVE, '--seed', '42', '--scale', 'small', '--out', temp.dir]);
+  execFileSync(process.execPath, [
+    GENERATE_ARCHIVE,
+    '--seed',
+    '42',
+    '--scale',
+    'small',
+    '--out',
+    temp.dir,
+  ]);
   archive = join(temp.dir, 'v1-data');
 });
 
@@ -55,17 +63,24 @@ function localItem(snapshot: V1DataRootSnapshot, id: string) {
 function withPathRule(target: string, tier: Level, run: () => void) {
   const file = join(archive, 'olympus-config', 'tier-rules.json');
   const savedRules = readFileSync(file);
-  const legacyTier = Object.keys(V1_LEDGER_TIER_MAP).find((key) => V1_LEDGER_TIER_MAP[key] === tier);
+  const legacyTier = Object.keys(V1_LEDGER_TIER_MAP).find(
+    (key) => V1_LEDGER_TIER_MAP[key] === tier,
+  );
   if (!legacyTier) fail(`No v1 encoding for level ${tier}`);
   try {
-    writeFileSync(file, JSON.stringify({
-      rules: [{
-        id: 'class-rule-floor',
-        tier: legacyTier,
-        strength: 'force',
-        match: { pathPrefix: target },
-      }],
-    }));
+    writeFileSync(
+      file,
+      JSON.stringify({
+        rules: [
+          {
+            id: 'class-rule-floor',
+            tier: legacyTier,
+            strength: 'force',
+            match: { pathPrefix: target },
+          },
+        ],
+      }),
+    );
     run();
   } finally {
     writeFileSync(file, savedRules);
@@ -100,10 +115,15 @@ test('Wall 1: a manual item choice is yielded as a frozen owner-rule input', () 
   const snapshot = readLocal(archive);
   expect(localItem(snapshot, 'case-long-manual').settlement.tier).toBe(LEVEL_PRIVATE);
   const itemRules: UpsertOwnerRuleInput[] = snapshot.ownerRules.map(({ ruleInput }) => ruleInput);
-  expect(itemRules.some((rule) =>
-    rule.target_kind === 'item' && rule.rule_kind === 'tier' && rule.tier === LEVEL_PRIVATE &&
-    rule.source_origin === 'migrator',
-  )).toBe(true);
+  expect(
+    itemRules.some(
+      (rule) =>
+        rule.target_kind === 'item' &&
+        rule.rule_kind === 'tier' &&
+        rule.tier === LEVEL_PRIVATE &&
+        rule.source_origin === 'migrator',
+    ),
+  ).toBe(true);
 });
 
 for (const [direction, tier] of [
@@ -117,7 +137,9 @@ for (const [direction, tier] of [
     expect(current.item.canonical_url).toBe(RULE_TARGET);
     withPathRule(RULE_TARGET, tier, () => {
       const snapshot = readLocal(archive);
-      const decision = snapshot.ownerRules.find(({ ruleInput }) => ruleInput.id === 'class-rule-floor')?.ruleInput;
+      const decision = snapshot.ownerRules.find(
+        ({ ruleInput }) => ruleInput.id === 'class-rule-floor',
+      )?.ruleInput;
       expect(decision?.tier).toBe(tier);
       expect(decision?.target_id).toBe(RULE_TARGET);
       const { item, settlement } = localItem(snapshot, 'lf-scan-pdf');
@@ -156,7 +178,8 @@ test('Wall 3: a caller root symlink is pinned before the first open', () => {
   });
   const result = [...snapshot.batches()];
   expect(opened[0]).toBe(realpathSync(join(archive, 'olympus-config', 'tier-rules.json')));
-  const item = result.flatMap(({ batch }) => batch.items)
+  const item = result
+    .flatMap(({ batch }) => batch.items)
     .find(({ external_id }) => external_id === expected.item.external_id);
   expect(item).toEqual(expected.item);
 });
@@ -178,7 +201,9 @@ test('Wall 3: reports both the real caller root and real discovered roots', () =
 
   const discovered: RootReport = readV1DataRoot(root) as V1DataRootSnapshot & RootReport;
   const named: RootReport = readV1DataRoot(link) as V1DataRootSnapshot & RootReport;
-  expect(discovered.roots?.slice().sort()).toEqual([realpathSync(root), realpathSync(config)].sort());
+  expect(discovered.roots?.slice().sort()).toEqual(
+    [realpathSync(root), realpathSync(config)].sort(),
+  );
   expect(named.roots).toContain(realpathSync(root));
   expect(named.roots).toEqual(named.roots?.map((path) => realpathSync(path)));
 });
@@ -198,7 +223,12 @@ test('Wall 3: an automatically discovered config symlink is skipped and reported
   expect(snapshot.skippedRoots).toContain(join(realpathSync(home), '.olympus'));
 });
 
-for (const relation of ['equals', 'contains', 'lies inside', 'has a discovered root inside'] as const) {
+for (const relation of [
+  'equals',
+  'contains',
+  'lies inside',
+  'has a discovered root inside',
+] as const) {
   test(`Wall 3: refuses a v1 root whose real path ${relation} the v2 data folder`, () => {
     const parent = join(temp.dir, `overlap-${relation}`);
     const child = join(parent, 'nested');

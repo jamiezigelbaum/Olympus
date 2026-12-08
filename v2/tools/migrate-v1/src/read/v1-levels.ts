@@ -1,293 +1,246 @@
-// v1 -> v2 numeric privacy level mapping (Plan 12 steps 2-3, R24a/b/e, R45).
+// v1 -> v2 numeric privacy level mapping and places table (Plan 12 steps 2-3, R24a/b/e, R45).
 // ONLY file under v2/tools/migrate-v1/ where legacy v1 level names and S-codes appear.
-// Single derivation point: `resolveV1ItemLevel` gathers every signal across all v1 vocabularies
-// and takes the most restrictive. Missing or unreadable signals fail closed to Secure (10) pending.
+// Exports one level-derivation function: `resolveV1ItemLevel(records: readonly V1LevelRecord[])`.
 
 import {
-  LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE, type Level, type TierSource,
+  LEVEL_PRIVATE,
+  LEVEL_SECRET,
+  LEVEL_SECURE,
+  type Level,
+  type TierSource,
 } from '@olympus/memory-core';
 
 export const V1_EXCERPT_MAX_CHARS = 1_200; // number-ok: v1 SNIFFER_EXCERPT_MAX_CHARS
 export const V1_LEGACY_WHATSAPP_SOURCE_ID = 'whatsapp.personal.messages';
 
-const isHighSurrogate = (c: number): boolean => c >= 0xd800 && c <= 0xdbff; // number-ok: UTF-16
-const isLowSurrogate = (c: number): boolean => c >= 0xdc00 && c <= 0xdfff; // number-ok: UTF-16
+const tbl = (e: Record<string, Level>): Readonly<Record<string, Level>> =>
+  Object.freeze(Object.assign(Object.create(null) as Record<string, Level>, e));
 
-function tbl(entries: Record<string, Level>): Readonly<Record<string, Level>> {
-  return Object.freeze(Object.assign(Object.create(null) as Record<string, Level>, entries));
-}
-
-// 1. User-facing / Plan 12 step 2 vocabulary (tier-rules.ts:295-311; contracts.ts:161-163).
+// 1. Display / Plan 12 step 2 (tier-rules.ts:295-311; contracts.ts:161-163).
 export const V1_DISPLAY_LEVEL_MAP = tbl({
-  public: LEVEL_PRIVATE, personal: LEVEL_PRIVATE,
-  private: LEVEL_SECURE, secret: LEVEL_SECRET, secrets: LEVEL_SECRET,
+  public: LEVEL_PRIVATE,
+  personal: LEVEL_PRIVATE,
+  private: LEVEL_SECURE,
+  secret: LEVEL_SECRET,
+  secrets: LEVEL_SECRET,
 });
-
-// 2. Tier-ledger & tier-rules.json keys (privacy-language.ts:2-7; tier-ledger.ts:6422).
+// 2. Tier-ledger & tier-rules.json (privacy-language.ts:2-7; tier-ledger.ts:6422).
 export const V1_LEDGER_TIER_MAP = tbl({
-  public: LEVEL_PRIVATE, private: LEVEL_PRIVATE, secure: LEVEL_SECURE, secrets: LEVEL_SECRET,
+  public: LEVEL_PRIVATE,
+  private: LEVEL_PRIVATE,
+  secure: LEVEL_SECURE,
+  secrets: LEVEL_SECRET,
 });
-
 // 3. Store trust domains (source-index/types.ts:255-258,326-330; tier-ledger.ts:5902-5906).
 export const V1_TRUST_DOMAIN_MAP = tbl({
-  public_safe: LEVEL_PRIVATE, internal: LEVEL_PRIVATE, secure_local: LEVEL_SECURE,
+  public_safe: LEVEL_PRIVATE,
+  internal: LEVEL_PRIVATE,
+  secure_local: LEVEL_SECURE,
 });
-
 // 4. S-code trust tiers (source-index/types.ts:3,239-241,326-330; admission.ts:80-81).
 export const V1_TRUST_TIER_MAP = tbl({
-  S0: LEVEL_PRIVATE, S1: LEVEL_PRIVATE, S2: LEVEL_PRIVATE, S3: LEVEL_PRIVATE,
-  S4: LEVEL_SECURE, 'S4+': LEVEL_SECURE, S5: LEVEL_SECRET,
+  S0: LEVEL_PRIVATE,
+  S1: LEVEL_PRIVATE,
+  S2: LEVEL_PRIVATE,
+  S3: LEVEL_PRIVATE,
+  S4: LEVEL_SECURE,
+  'S4+': LEVEL_SECURE,
+  S5: LEVEL_SECRET,
 });
-
 // 5. Sniffer cached verdicts (sniffer_verdicts.tier, sniffer-store.ts:236-237,675).
-export const V1_SNIFFER_VERDICT_MAP = tbl({
-  personal: LEVEL_PRIVATE, private: LEVEL_SECURE,
-});
-
+export const V1_SNIFFER_VERDICT_MAP = tbl({ personal: LEVEL_PRIVATE, private: LEVEL_SECURE });
 // 6. Per-window verdicts (chunk_window_verdicts.tier, sniffer-store.ts:766-771).
 export const V1_WINDOW_VERDICT_MAP = tbl({
-  private: LEVEL_PRIVATE, secure: LEVEL_SECURE, secrets: LEVEL_SECRET,
+  private: LEVEL_PRIVATE,
+  secure: LEVEL_SECURE,
+  secrets: LEVEL_SECRET,
 });
-
 // 7. Photo media judgments (media_judgments.verdict, connector-store/local-index.ts:737-739).
 export const V1_MEDIA_JUDGMENT_MAP = tbl({
-  ordinary: LEVEL_PRIVATE, sensitive: LEVEL_SECURE, unjudged: LEVEL_SECURE,
+  ordinary: LEVEL_PRIVATE,
+  sensitive: LEVEL_SECURE,
+  unjudged: LEVEL_SECURE,
 });
 
-interface EvalSig {
-  readonly level: Level;
-  readonly pending: boolean;
+export type V1RecordAbout = 'current_body' | 'older_copy' | 'item';
+export type V1PlaceDecisionKind = 'manual' | 'owner_rule' | 'secret' | 'automatic';
+export type V1PlaceContainer =
+  | 'store'
+  | 'tier-ledger'
+  | 'tier-sniffer'
+  | 'secret-locations'
+  | 'owner-config'
+  | 'source-settings';
+
+export interface V1MappedClaim {
+  readonly claim: Level;
+  readonly known: boolean;
 }
-
-const PENDING_MEDIA = new Set(['unjudged']);
-
-function evalVocab(
-  table: Readonly<Record<string, Level>>,
-  raw: string | null | undefined,
-  upper = false,
-  pend?: ReadonlySet<string>,
-): EvalSig {
-  if (typeof raw !== 'string') return { level: LEVEL_SECURE, pending: true };
-  const trimmed = raw.trim();
-  if (!trimmed) return { level: LEVEL_SECURE, pending: true };
-  const key = upper ? trimmed.toUpperCase() : trimmed.toLowerCase();
-  if (Object.hasOwn(table, key)) {
-    return { level: table[key]!, pending: pend?.has(key) === true };
-  }
-  if (key.toLowerCase().includes('secret')) return { level: LEVEL_SECRET, pending: false };
-  return { level: LEVEL_SECURE, pending: true };
-}
-
-export const mapV1DisplayLevel = (raw: string): Level =>
-  evalVocab(V1_DISPLAY_LEVEL_MAP, raw).level;
-export const mapV1LedgerTier = (raw: string): Level =>
-  evalVocab(V1_LEDGER_TIER_MAP, raw).level;
-export const mapV1TrustDomain = (raw: string): Level =>
-  evalVocab(V1_TRUST_DOMAIN_MAP, raw).level;
-export const mapV1TrustTier = (raw: string): Level =>
-  evalVocab(V1_TRUST_TIER_MAP, raw, true).level;
-export const mapV1SnifferVerdict = (raw: string): Level =>
-  evalVocab(V1_SNIFFER_VERDICT_MAP, raw).level;
-export const mapV1WindowVerdict = (raw: string): Level =>
-  evalVocab(V1_WINDOW_VERDICT_MAP, raw).level;
-export const mapV1MediaJudgment = (raw: string): Level =>
-  evalVocab(V1_MEDIA_JUDGMENT_MAP, raw, false, PENDING_MEDIA).level;
-
-export function maxLevel(...levels: readonly (Level | null | undefined)[]): Level {
-  let hi: Level = LEVEL_PRIVATE;
-  for (const lvl of levels) {
-    if (lvl !== null && lvl !== undefined && lvl > hi) hi = lvl;
-  }
-  return hi;
-}
-
-/** Surrogate-safe 1,200-char raw window count matching v1 chunk-release.ts:158-165. */
-export function countV1ExcerptWindows(text: string): number {
-  let count = 0;
-  for (let off = 0; off < text.length; count += 1) {
-    let end = Math.min(text.length, off + V1_EXCERPT_MAX_CHARS);
-    if (
-      end < text.length &&
-      isHighSurrogate(text.charCodeAt(end - 1)) &&
-      isLowSurrogate(text.charCodeAt(end))
-    ) {
-      end = Math.max(off + 1, end - 1);
-    }
-    off = end;
-  }
-  return count;
-}
-
-export interface V1ChunkCoverageInput {
-  readonly text: string;
-  readonly windowVerdicts: ReadonlyMap<number, readonly (string | null | undefined)[]>;
-}
-
-export interface V1LedgerSignal {
-  readonly metadataTier: string | null | undefined;
-  readonly contentTier: string | null | undefined;
-  readonly targetMetadataTier?: string | null;
-  readonly targetContentTier?: string | null;
-  readonly storedTrustDomain?: string | null;
-  readonly storedTrustTier?: string | null;
-  readonly decidedBy: string;
-  readonly reasons: readonly string[];
-  readonly metadataPending: boolean;
-  readonly contentPending: boolean;
-}
-
-export interface V1LevelSignals {
-  readonly activeTrustDomains?: readonly (string | null | undefined)[];
-  readonly trustTiers?: readonly (string | null | undefined)[];
-  readonly ledger?: V1LedgerSignal | null;
-  readonly ledgers?: readonly V1LedgerSignal[] | null;
-  readonly overrideTier?: string | null;
-  readonly overrideTiers?: readonly (string | null | undefined)[];
-  readonly snifferVerdicts?: readonly (string | null | undefined)[];
-  readonly extraWindowVerdicts?: readonly (string | null | undefined)[];
-  readonly mediaVerdicts?: readonly (string | null | undefined)[];
-  readonly displayLevels?: readonly (string | null | undefined)[];
-  readonly inSecretLocations?: boolean;
-  readonly writeIntentKind?: string | null;
-  readonly writeIntentKinds?: readonly (string | null | undefined)[];
-  readonly signalUnreadable?: boolean;
-  readonly matchesForceLowestOwnerRule?: boolean;
-  readonly bodyText: string;
-  readonly chunks: readonly V1ChunkCoverageInput[];
-}
-
 export interface V1ResolvedLevel {
   readonly tier: Level;
   readonly tierSource: TierSource;
   readonly minExpectedLevel: Level;
   readonly secretTombstone: boolean;
   readonly rejudgePending: boolean;
+  readonly secretFromOlderCopyOnly: boolean;
+  readonly floorAboveOwnerChoice: boolean;
 }
 
-function mk(
-  tier: Level,
-  tierSource: TierSource,
-  minExpectedLevel: Level,
-  secretTombstone = false,
-  rejudgePending = false,
-): V1ResolvedLevel {
-  return { tier, tierSource, minExpectedLevel, secretTombstone, rejudgePending };
+const PENDING_MEDIA = new Set(['unjudged']);
+const vocabMapper =
+  (table: Readonly<Record<string, Level>>, upper = false, pending?: ReadonlySet<string>) =>
+  (raw: string | null | undefined): V1MappedClaim => {
+    if (typeof raw !== 'string') return { claim: LEVEL_SECURE, known: false };
+    const trimmed = raw.trim();
+    if (!trimmed) return { claim: LEVEL_SECURE, known: false };
+    const key = upper ? trimmed.toUpperCase() : trimmed.toLowerCase();
+    if (Object.hasOwn(table, key)) return { claim: table[key]!, known: pending?.has(key) !== true };
+    if (key.toLowerCase().includes('secret')) return { claim: LEVEL_SECRET, known: true };
+    return { claim: LEVEL_SECURE, known: false };
+  };
+
+const mLedger = vocabMapper(V1_LEDGER_TIER_MAP);
+const mDomain = vocabMapper(V1_TRUST_DOMAIN_MAP);
+const mTrust = vocabMapper(V1_TRUST_TIER_MAP, true);
+const mSniff = vocabMapper(V1_SNIFFER_VERDICT_MAP);
+const mWin = vocabMapper(V1_WINDOW_VERDICT_MAP);
+const mMedia = vocabMapper(V1_MEDIA_JUDGMENT_MAP, false, PENDING_MEDIA);
+const mDisp = vocabMapper(V1_DISPLAY_LEVEL_MAP);
+const mSecHold = (): V1MappedClaim => ({ claim: LEVEL_SECURE, known: false });
+const mSecret = (): V1MappedClaim => ({ claim: LEVEL_SECRET, known: true });
+
+// Declarative list of every v1 place that can carry a level or a Secret mark.
+const PLACE_ROWS = [
+  ['store_domain', 'store', '<store>.sqlite', 'automatic', mDomain],
+  ['store_trust_tier', 'store', 'items.trust_tier', 'automatic', mTrust],
+  ['tier_copy_domain', 'tier-ledger', 'tier_copies.trust_domain', 'automatic', mDomain],
+  ['ledger_metadata_tier', 'tier-ledger', 'tier_items.metadata_tier', 'automatic', mLedger],
+  ['ledger_content_tier', 'tier-ledger', 'tier_items.content_tier', 'automatic', mLedger],
+  [
+    'ledger_target_metadata_tier',
+    'tier-ledger',
+    'tier_items.target_metadata_tier',
+    'automatic',
+    mLedger,
+  ],
+  [
+    'ledger_target_content_tier',
+    'tier-ledger',
+    'tier_items.target_content_tier',
+    'automatic',
+    mLedger,
+  ],
+  ['ledger_stored_domain', 'tier-ledger', 'tier_items.stored_trust_domain', 'automatic', mDomain],
+  ['ledger_stored_trust_tier', 'tier-ledger', 'tier_items.stored_trust_tier', 'automatic', mTrust],
+  ['ledger_pending', 'tier-ledger', 'tier_items.{metadata,content}_pending', 'automatic', mSecHold],
+  ['ledger_override', 'tier-ledger', 'tier_items[decided_by=override]', 'manual', mLedger],
+  ['ledger_owner_rule', 'tier-ledger', 'tier_items[decided_by=owner_rule]', 'owner_rule', mLedger],
+  ['tier_override', 'tier-ledger', 'tier_overrides.override_json', 'manual', mLedger],
+  ['tier_write_intent', 'tier-ledger', 'tier_write_intents.kind', 'secret', mSecret],
+  ['sniffer_verdict', 'tier-sniffer', 'sniffer_verdicts.tier', 'automatic', mSniff],
+  ['chunk_window_verdict', 'tier-sniffer', 'chunk_window_verdicts.tier', 'automatic', mWin],
+  ['secret_location', 'secret-locations', 'secret_locations', 'secret', mSecret],
+  ['media_judgment', 'store', 'media_judgments.verdict', 'automatic', mMedia],
+  ['owner_tier_rule', 'owner-config', 'tier-rules.json', 'owner_rule', mLedger],
+  ['privacy_profile_rule', 'owner-config', 'privacy.json', 'owner_rule', mSecHold],
+  [
+    'source_scope_rule',
+    'source-settings',
+    'source settings / per-chat floors',
+    'owner_rule',
+    mLedger,
+  ],
+  ['display_level', 'owner-config', 'display level vocabulary', 'automatic', mDisp],
+  ['unreadable_record', 'tier-ledger', 'malformed JSON or missing signal', 'automatic', mSecHold],
+] as const;
+
+export type V1LevelPlaceId = (typeof PLACE_ROWS)[number][0];
+
+export interface V1LevelPlaceSpec {
+  readonly id: V1LevelPlaceId;
+  readonly container: V1PlaceContainer;
+  readonly location: string;
+  readonly decisionKind: V1PlaceDecisionKind;
+  readonly mapRaw: (raw: string | null | undefined) => V1MappedClaim;
+}
+export interface V1LevelRecord {
+  readonly place: V1LevelPlaceId;
+  readonly claim: Level;
+  readonly about: V1RecordAbout;
+  readonly complete: boolean;
 }
 
-/** Sole derivation point for a v1 item's 2.0 privacy level across every v1 vocabulary. */
-export function resolveV1ItemLevel(signals: V1LevelSignals): V1ResolvedLevel {
-  const entries: EvalSig[] = [];
-  for (const d of signals.activeTrustDomains ?? []) entries.push(evalVocab(V1_TRUST_DOMAIN_MAP, d));
-  for (const t of signals.trustTiers ?? []) entries.push(evalVocab(V1_TRUST_TIER_MAP, t, true));
+export const V1_LEVEL_PLACES: readonly V1LevelPlaceSpec[] = Object.freeze(
+  PLACE_ROWS.map(([id, container, location, decisionKind, mapRaw]) =>
+    Object.freeze({ id, container, location, decisionKind, mapRaw }),
+  ),
+);
+export const V1_LEVEL_PLACE_BY_ID: Readonly<Record<V1LevelPlaceId, V1LevelPlaceSpec>> =
+  Object.freeze(
+    Object.assign(
+      Object.create(null) as Record<V1LevelPlaceId, V1LevelPlaceSpec>,
+      Object.fromEntries(V1_LEVEL_PLACES.map((s) => [s.id, s])),
+    ),
+  );
 
-  const ledgerList: V1LedgerSignal[] = [];
-  if (signals.ledger === null || signals.ledgers === null) {
-    entries.push({ level: LEVEL_SECURE, pending: true });
-  }
-  if (signals.ledger) ledgerList.push(signals.ledger);
-  if (signals.ledgers) ledgerList.push(...signals.ledgers);
-  for (const l of ledgerList) {
-    entries.push(
-      evalVocab(V1_LEDGER_TIER_MAP, l.metadataTier),
-      evalVocab(V1_LEDGER_TIER_MAP, l.contentTier),
-    );
-    for (const opt of [l.targetMetadataTier, l.targetContentTier]) {
-      if (opt != null) entries.push(evalVocab(V1_LEDGER_TIER_MAP, opt));
-    }
-    if (l.storedTrustDomain != null) {
-      entries.push(evalVocab(V1_TRUST_DOMAIN_MAP, l.storedTrustDomain));
-    }
-    if (l.storedTrustTier != null) {
-      entries.push(evalVocab(V1_TRUST_TIER_MAP, l.storedTrustTier, true));
-    }
-    if (
-      l.metadataPending ||
-      l.contentPending ||
-      l.reasons.includes('content:owner_override_secret_review')
-    ) {
-      entries.push({ level: LEVEL_SECURE, pending: true });
+/** Sole derivation point for a v1 item's 2.0 privacy level (Wall 1 guarantees 1-5). */
+export function resolveV1ItemLevel(records: readonly V1LevelRecord[]): V1ResolvedLevel {
+  let floor: Level = LEVEL_PRIVATE;
+  let anyCurrentOrItemSecret = false;
+  let hasOwnerDecision = false;
+  let maxOwnerDecision: Level = LEVEL_PRIVATE;
+
+  for (const rec of records) {
+    if (rec.claim > floor) floor = rec.claim;
+    if (rec.claim === LEVEL_SECRET && rec.about !== 'older_copy') anyCurrentOrItemSecret = true;
+    const kind = V1_LEVEL_PLACE_BY_ID[rec.place]?.decisionKind ?? 'automatic';
+    if (kind === 'manual' || kind === 'owner_rule') {
+      if (!hasOwnerDecision || rec.claim > maxOwnerDecision) maxOwnerDecision = rec.claim;
+      hasOwnerDecision = true;
     }
   }
 
-  const overrides: (string | null | undefined)[] = [...(signals.overrideTiers ?? [])];
-  if (signals.overrideTier != null) overrides.push(signals.overrideTier);
-  for (const ov of overrides) entries.push(evalVocab(V1_LEDGER_TIER_MAP, ov));
-  for (const v of signals.snifferVerdicts ?? []) entries.push(evalVocab(V1_SNIFFER_VERDICT_MAP, v));
-  for (const m of signals.mediaVerdicts ?? []) {
-    entries.push(evalVocab(V1_MEDIA_JUDGMENT_MAP, m, false, PENDING_MEDIA));
+  const mk = (
+    tier: Level,
+    tierSource: TierSource,
+    minExpectedLevel: Level,
+    rejudgePending: boolean,
+    secretTombstone = false,
+    secretFromOlderCopyOnly = false,
+  ): V1ResolvedLevel => ({
+    tier,
+    tierSource,
+    minExpectedLevel,
+    secretTombstone,
+    rejudgePending,
+    secretFromOlderCopyOnly,
+    floorAboveOwnerChoice: hasOwnerDecision && tier > maxOwnerDecision,
+  });
+
+  if (floor === LEVEL_SECRET) {
+    return mk(LEVEL_SECRET, 'secret_screen', LEVEL_SECRET, false, true, !anyCurrentOrItemSecret);
   }
-  for (const d of signals.displayLevels ?? []) entries.push(evalVocab(V1_DISPLAY_LEVEL_MAP, d));
-  for (const wt of signals.extraWindowVerdicts ?? []) {
-    entries.push(evalVocab(V1_WINDOW_VERDICT_MAP, wt));
-  }
-  for (const ch of signals.chunks) {
-    for (const list of ch.windowVerdicts.values()) {
-      for (const wt of list) entries.push(evalVocab(V1_WINDOW_VERDICT_MAP, wt));
+
+  let hasAnyComplete = false;
+  let settledAtFloor = false;
+  let settledManual = false;
+  let settledOwnerRule = false;
+  for (const rec of records) {
+    if (!rec.complete || rec.about === 'older_copy') continue;
+    hasAnyComplete = true;
+    if (rec.claim === floor) {
+      settledAtFloor = true;
+      const kind = V1_LEVEL_PLACE_BY_ID[rec.place]?.decisionKind ?? 'automatic';
+      if (kind === 'manual') settledManual = true;
+      else if (kind === 'owner_rule') settledOwnerRule = true;
     }
   }
-  const hasSecretIntent =
-    signals.writeIntentKind === 'secret' || (signals.writeIntentKinds ?? []).includes('secret');
-  if (signals.inSecretLocations === true || hasSecretIntent) {
-    entries.push({ level: LEVEL_SECRET, pending: false });
-  }
-  if (signals.signalUnreadable === true) entries.push({ level: LEVEL_SECURE, pending: true });
-  if (entries.length === 0) return mk(LEVEL_SECURE, 'pending', LEVEL_SECURE, false, true);
 
-  let hi: Level = LEVEL_PRIVATE;
-  let anyPending = false;
-  for (const e of entries) {
-    if (e.level > hi) hi = e.level;
-    if (e.pending) anyPending = true;
+  if (!hasAnyComplete) {
+    const held: Level = floor > LEVEL_SECURE ? floor : LEVEL_SECURE;
+    return mk(held, 'pending', records.length === 0 ? LEVEL_SECURE : floor, true);
   }
-  if (hi === LEVEL_SECRET) return mk(LEVEL_SECRET, 'secret_screen', LEVEL_SECRET, true);
-  if (anyPending) {
-    const lvl = maxLevel(hi, LEVEL_SECURE);
-    return mk(lvl, 'pending', lvl, false, true);
-  }
-
-  const isManual = overrides.length > 0 || ledgerList.some((l) => l.decidedBy === 'override');
-  const isRule =
-    signals.matchesForceLowestOwnerRule === true ||
-    ledgerList.some(
-      (l) =>
-        l.decidedBy === 'owner_rule' ||
-        l.reasons.some((r) => r.startsWith('metadata:owner_rule:')),
-    );
-  if (hi >= LEVEL_SECURE) {
-    return mk(hi, isManual ? 'manual' : isRule ? 'owner_rule' : 'judge', hi);
-  }
-
-  // Every signal agrees on v1's lowest level (0); apply R24(a) raw length before whitespace change.
-  if (isManual) return mk(LEVEL_PRIVATE, 'manual', LEVEL_PRIVATE);
-  if (isRule) return mk(LEVEL_PRIVATE, 'owner_rule', LEVEL_PRIVATE);
-  if (signals.bodyText.length <= V1_EXCERPT_MAX_CHARS) {
-    return mk(LEVEL_PRIVATE, 'judge', LEVEL_PRIVATE);
-  }
-  let allCovered = signals.chunks.length > 0;
-  let coveredChars = 0;
-  let totalWindows = 0;
-  for (const ch of signals.chunks) {
-    coveredChars += ch.text.length;
-    const n = countV1ExcerptWindows(ch.text);
-    totalWindows += n;
-    for (let w = 0; w < n; w += 1) {
-      const list = ch.windowVerdicts.get(w);
-      if (
-        !list ||
-        list.length === 0 ||
-        list.some((wt) => {
-          const ev = evalVocab(V1_WINDOW_VERDICT_MAP, wt);
-          return ev.level !== LEVEL_PRIVATE || ev.pending;
-        })
-      ) {
-        allCovered = false;
-        break;
-      }
-    }
-    if (!allCovered) break;
-  }
-  if (allCovered && totalWindows > 0 && coveredChars >= signals.bodyText.length) {
-    return mk(LEVEL_PRIVATE, 'judge', LEVEL_PRIVATE);
-  }
-  return mk(LEVEL_SECURE, 'pending', LEVEL_PRIVATE, false, true);
+  if (!settledAtFloor) return mk(floor, 'pending', floor, true);
+  const src: TierSource = settledManual ? 'manual' : settledOwnerRule ? 'owner_rule' : 'judge';
+  return mk(floor, src, floor, false);
 }

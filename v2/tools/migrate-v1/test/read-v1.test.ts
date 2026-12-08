@@ -3,14 +3,39 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE, type NormalizedFolder, type NormalizedItem } from '@olympus/memory-core';
-import { afterAll, beforeAll, describe, expect, makeTempDir, test, type TempDirHandle } from '../../../testkit.ts';
+import {
+  DEFAULT_LIMITS,
+  LEVEL_PRIVATE,
+  LEVEL_SECRET,
+  LEVEL_SECURE,
+  type NormalizedFolder,
+  type NormalizedItem,
+} from '@olympus/memory-core';
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  makeTempDir,
+  test,
+  type TempDirHandle,
+} from '../../../testkit.ts';
 import {
   V1_LEGACY_WHATSAPP_SOURCE_ID,
   V1_SOURCE_TABLE,
+  createV1Reader,
   openV1ReadOnly,
   readV1DataRoot,
   readV1OwnerRules,
@@ -23,6 +48,7 @@ import {
   createAuditEdgeCaseRoot,
   createWalSnapshot,
   plantMacLayoutWithSecretTraps,
+  plantSecondAccountCollision,
   readIndependentRawParity,
   readQueryOnlyFlag,
 } from './v1-fixture-helper.ts';
@@ -35,10 +61,16 @@ const FIXTURE_EMBED_MODEL = 'v1-local-embed-768';
 function hashTree(rootDir: string): Map<string, string> {
   const out = new Map<string, string>();
   const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.isFile()) out.set(relative(rootDir, full), createHash('sha256').update(readFileSync(full)).digest('hex'));
+      else if (entry.isFile())
+        out.set(
+          relative(rootDir, full),
+          createHash('sha256').update(readFileSync(full)).digest('hex'),
+        );
     }
   };
   walk(rootDir);
@@ -80,9 +112,15 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
 
   beforeAll(async () => {
     tmp = await makeTempDir('olympus-l8-fixture-');
-    execFileSync('bun', [GENERATE_SCRIPT, '--seed', '42', '--scale', 'small', '--out', tmp.dir], { stdio: 'pipe' });
+    execFileSync('bun', [GENERATE_SCRIPT, '--seed', '42', '--scale', 'small', '--out', tmp.dir], {
+      stdio: 'pipe',
+    });
     v1Root = join(tmp.dir, 'v1-data');
-    canaries = (JSON.parse(readFileSync(join(tmp.dir, 'canaries.json'), 'utf8')) as { canaries: typeof canaries }).canaries;
+    canaries = (
+      JSON.parse(readFileSync(join(tmp.dir, 'canaries.json'), 'utf8')) as {
+        canaries: typeof canaries;
+      }
+    ).canaries;
   });
 
   afterAll(async () => {
@@ -95,8 +133,12 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     cpSync(v1Root, roRoot, { recursive: true });
     chmodTree(roRoot, 0o555, 0o444);
     try {
-      const snap = readV1DataRoot(roRoot, { carryVectors: true, compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]) });
-      expect(snap.ownerRules).toHaveLength(3);
+      const snap = readV1DataRoot(roRoot, {
+        carryVectors: true,
+        compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
+      });
+      expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item')).toHaveLength(3);
+      expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind === 'item')).toHaveLength(10);
       expect(snap.people.persons).toHaveLength(8);
       const count = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
       expect(count).toBe(1243);
@@ -129,13 +171,17 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     }
     expect(existsSync(`${dbPath}-shm`)).toBe(false);
 
-    const writableWalIds = [...readV1SourceBatches(walRoot)].flatMap((b) => b.batch.items.map((i) => i.external_id)).sort();
+    const writableWalIds = [...readV1SourceBatches(walRoot)]
+      .flatMap((b) => b.batch.items.map((i) => i.external_id))
+      .sort();
     expect(writableWalIds).toEqual(['wal-row-1', 'wal-row-2']);
     expect(existsSync(`${dbPath}-shm`)).toBe(false);
 
     chmodTree(walRoot, 0o555, 0o444);
     try {
-      const roWalIds = [...readV1SourceBatches(walRoot)].flatMap((b) => b.batch.items.map((i) => i.external_id)).sort();
+      const roWalIds = [...readV1SourceBatches(walRoot)]
+        .flatMap((b) => b.batch.items.map((i) => i.external_id))
+        .sort();
       expect(roWalIds).toEqual(['wal-row-1', 'wal-row-2']);
     } finally {
       chmodTree(walRoot, 0o755, 0o644);
@@ -156,7 +202,9 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     } finally {
       dbRegular.close();
     }
-    expect(createHash('sha256').update(readFileSync(regularCopy)).digest('hex')).toBe(beforeRegular);
+    expect(createHash('sha256').update(readFileSync(regularCopy)).digest('hex')).toBe(
+      beforeRegular,
+    );
 
     const walDir = join(workDir, 'wal');
     mkdirSync(walDir, { recursive: true });
@@ -174,7 +222,10 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
 
   test('MUST-HOLD 3: every v1 file SHA-256 is unchanged after a full read of the made-up root (and WAL root)', () => {
     const before = hashTree(v1Root);
-    const snap = readV1DataRoot(v1Root, { carryVectors: true, compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]) });
+    const snap = readV1DataRoot(v1Root, {
+      carryVectors: true,
+      compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
+    });
     const total = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
     expect(total).toBe(1243);
     const after = hashTree(v1Root);
@@ -198,7 +249,10 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     cpSync(v1Root, v1Copy, { recursive: true });
     mkdirSync(join(v2Sibling, 'olympus-config'), { recursive: true });
     writeFileSync(join(v2Sibling, 'olympus.sqlite'), 'v2-store-bytes');
-    writeFileSync(join(v2Sibling, 'tier-rules.json'), '{"rules":[{"id":"v2-trap","tier":"secure","match":{"source":"gmail"}}]}');
+    writeFileSync(
+      join(v2Sibling, 'tier-rules.json'),
+      '{"rules":[{"id":"v2-trap","tier":"secure","match":{"source":"gmail"}}]}',
+    );
     writeFileSync(join(v2Sibling, 'olympus-config', 'tier-rules.json'), '{"rules":[]}');
     const v2Before = hashTree(v2Sibling);
 
@@ -228,15 +282,20 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
   test('MUST-HOLD 5: reader never opens secrets.enc or any sign-in/session file listed in V1_DATA_LAYOUT.md', () => {
     const fakeHome = join(tmp.dir, 'mh5-fake-home');
     const { v1DataDir, forbiddenFiles } = plantMacLayoutWithSecretTraps(fakeHome);
-    cpSync(join(v1Root, 'sources', 'gmail.email'), join(v1DataDir, 'sources', 'gmail.email'), { recursive: true });
+    cpSync(join(v1Root, 'sources', 'gmail.email'), join(v1DataDir, 'sources', 'gmail.email'), {
+      recursive: true,
+    });
 
     // Make every single sign-in/session/key file unreadable (0o000) so any OS open throws EACCES
     for (const f of forbiddenFiles) chmodSync(f, 0o000);
     const openedPaths: string[] = [];
     try {
       const snap = readV1DataRoot(v1DataDir, { onReadPath: (p) => openedPaths.push(p) });
-      // Mac default ~/.olympus/tier-rules.json WAS read while zero secret/session files were touched
-      expect(snap.ownerRules.map((r) => r.id)).toEqual(['mac-home-rule']);
+      // Mac default ~/.olympus/tier-rules.json WAS read (plus gmail's manual item override) while zero secret/session files were touched
+      expect(
+        snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item').map((r) => r.id),
+      ).toEqual(['mac-home-rule']);
+      expect(snap.ownerRules.some((r) => r.ruleInput.target_kind === 'item')).toBe(true);
       const items = [...snap.batches()].flatMap((b) => b.batch.items);
       expect(items).toHaveLength(165);
 
@@ -253,7 +312,8 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
 
   test('matches exact V1_FIXTURE.md per-source-by-level counts, independent raw parity, planted cases, and vector rules', () => {
     const snap = readV1DataRoot(v1Root, { carryVectors: false });
-    expect(snap.ownerRules).toHaveLength(3);
+    expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item')).toHaveLength(3);
+    expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind === 'item')).toHaveLength(10);
     const ruleById = new Map(snap.ownerRules.map((r) => [r.id, r]));
     expect(ruleById.get('rule-published-folder')?.ruleInput.tier).toBe(LEVEL_PRIVATE);
     expect(ruleById.get('rule-newsletter-domain')?.ruleInput.tier).toBe(LEVEL_PRIVATE);
@@ -263,24 +323,46 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     expect(snap.people.identities).toHaveLength(14);
     expect(snap.people.contactCards).toHaveLength(7);
     expect(snap.people.corrections).toHaveLength(3);
-    expect(snap.people.corrections.map((c) => c.kind).sort()).toEqual(['merge', 'not_same', 'rename']);
+    expect(snap.people.corrections.map((c) => c.kind).sort()).toEqual([
+      'merge',
+      'not_same',
+      'rename',
+    ]);
 
     const all: CollectedItem[] = [];
     const bySourceAndId = new Map<string, CollectedItem>();
-    const perSourceLevels = new Map<string, { total: number; l0: number; l10: number; l30: number; del: number }>();
+    const perSourceLevels = new Map<
+      string,
+      { total: number; l0: number; l10: number; l30: number; del: number }
+    >();
     const xFolders = new Map<string, NormalizedFolder>();
     let vectorCountOff = 0;
 
     for (const batch of snap.batches()) {
       expect(batch.batch.items.length).toBe(batch.settlements.length);
-      if (batch.v1_source_id === 'x.bookmarks') for (const f of batch.batch.folders ?? []) xFolders.set(f.external_id, f);
+      if (batch.v1_source_id === 'x.bookmarks')
+        for (const f of batch.batch.folders ?? []) xFolders.set(f.external_id, f);
       for (let i = 0; i < batch.batch.items.length; i += 1) {
-        const item = batch.batch.items[i]!, settlement = batch.settlements[i]!;
+        const item = batch.batch.items[i]!,
+          settlement = batch.settlements[i]!;
         expect(item.external_id).toBe(settlement.external_id);
-        const rec: CollectedItem = { v1SourceId: batch.v1_source_id, source: batch.source, part: batch.part, accountExternalId: batch.account_external_id, item, settlement };
+        const rec: CollectedItem = {
+          v1SourceId: batch.v1_source_id,
+          source: batch.source,
+          part: batch.part,
+          accountExternalId: batch.account_external_id,
+          item,
+          settlement,
+        };
         all.push(rec);
         bySourceAndId.set(`${batch.v1_source_id}::${item.external_id}`, rec);
-        const st = perSourceLevels.get(batch.v1_source_id) ?? { total: 0, l0: 0, l10: 0, l30: 0, del: 0 };
+        const st = perSourceLevels.get(batch.v1_source_id) ?? {
+          total: 0,
+          l0: 0,
+          l10: 0,
+          l30: 0,
+          del: 0,
+        };
         st.total += 1;
         if (item.status === 'deleted') st.del += 1;
         else if (settlement.tier === LEVEL_PRIVATE) st.l0 += 1;
@@ -294,7 +376,10 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     expect(all).toHaveLength(1243);
 
     // Exact per-source-by-level counts (V1_FIXTURE.md + R24a: 2 long-excerpt items per source move from ledger lowest -> 10 pending)
-    const expectedBySource: Record<string, { total: number; l0: number; l10: number; l30: number; del: number }> = {
+    const expectedBySource: Record<
+      string,
+      { total: number; l0: number; l10: number; l30: number; del: number }
+    > = {
       'x.bookmarks': { total: 129, l0: 112, l10: 14, l30: 1, del: 2 },
       [V1_LEGACY_WHATSAPP_SOURCE_ID]: { total: 309, l0: 277, l10: 30, l30: 2, del: 0 },
       'telegram.messages': { total: 192, l0: 169, l10: 22, l30: 1, del: 0 },
@@ -306,7 +391,8 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
       'local.files': { total: 78, l0: 63, l10: 13, l30: 2, del: 0 },
       'archive.imports': { total: 70, l0: 58, l10: 11, l30: 1, del: 0 },
     };
-    for (const [src, exp] of Object.entries(expectedBySource)) expect(perSourceLevels.get(src)).toEqual(exp);
+    for (const [src, exp] of Object.entries(expectedBySource))
+      expect(perSourceLevels.get(src)).toEqual(exp);
 
     // Independent raw-SQLite parity check (reads v1 SQLite files directly without resolveV1ItemLevel)
     const rawTruth = readIndependentRawParity(v1Root);
@@ -358,34 +444,54 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
       else expect(rec.item.body_text).toContain(c.token);
     }
     expect(bySourceAndId.get('x.bookmarks::700000000000000000')?.item.status).toBe('deleted');
-    expect(bySourceAndId.get('x.bookmarks::800000000000000000')?.item.saved_at_estimated).toBe(true);
-    expect(bySourceAndId.get('x.bookmarks::900000000000000100')?.item.saved_at_estimated).toBe(false);
+    expect(bySourceAndId.get('x.bookmarks::800000000000000000')?.item.saved_at_estimated).toBe(
+      true,
+    );
+    expect(bySourceAndId.get('x.bookmarks::900000000000000100')?.item.saved_at_estimated).toBe(
+      false,
+    );
     expect(xFolders.get('x-folder:xf-101')?.name).toBe('Systems Reading');
-    expect(bySourceAndId.get(`${V1_LEGACY_WHATSAPP_SOURCE_ID}::wa-dm-voice`)?.item.body_text).toContain('cedar samples');
-    expect(bySourceAndId.get('telegram.messages::tg-voice-1')?.item.body_text).toContain('1180 degrees');
+    expect(
+      bySourceAndId.get(`${V1_LEGACY_WHATSAPP_SOURCE_ID}::wa-dm-voice`)?.item.body_text,
+    ).toContain('cedar samples');
+    expect(bySourceAndId.get('telegram.messages::tg-voice-1')?.item.body_text).toContain(
+      '1180 degrees',
+    );
     expect(bySourceAndId.get('dropbox.files::photo-kayak')?.item.body_text).toContain('red kayak');
     expect(bySourceAndId.get('dropbox.files::photo-kayak')?.settlement.tier).toBe(LEVEL_PRIVATE);
     expect(bySourceAndId.get('dropbox.files::photo-receipt')?.item.body_text).toContain('HW-209');
     expect(bySourceAndId.get('dropbox.files::photo-receipt')?.settlement.tier).toBe(LEVEL_PRIVATE);
     expect(bySourceAndId.get('dropbox.files::photo-lab')?.settlement.tier).toBe(LEVEL_SECURE);
     expect(bySourceAndId.get('local.files::lf-scan-pdf')?.item.body_text).toContain('640.00');
-    expect(bySourceAndId.get('local.files::lf-unreadable-bin')?.settlement.extract_error).toBe('unsupported_binary_format');
+    expect(bySourceAndId.get('local.files::lf-unreadable-bin')?.settlement.extract_error).toBe(
+      'unsupported_binary_format',
+    );
 
     // Vector carry flag: omit allowlist -> 0; incompatible model -> 0; matching model -> 1227
     const countVecs = (opts: Parameters<typeof readV1SourceBatches>[1]) =>
-      [...readV1SourceBatches(v1Root, opts)].flatMap((b) => b.settlements.flatMap((s) => s.chunks)).filter((c) => c.embedding !== null).length;
+      [...readV1SourceBatches(v1Root, opts)]
+        .flatMap((b) => b.settlements.flatMap((s) => s.chunks))
+        .filter((c) => c.embedding !== null).length;
     expect(countVecs({ carryVectors: true })).toBe(0);
-    expect(countVecs({ carryVectors: true, compatibleEmbeddingModels: new Set(['other-embed']) })).toBe(0);
-    expect(countVecs({ carryVectors: true, compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]) })).toBe(1227);
+    expect(
+      countVecs({ carryVectors: true, compatibleEmbeddingModels: new Set(['other-embed']) }),
+    ).toBe(0);
+    expect(
+      countVecs({ carryVectors: true, compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]) }),
+    ).toBe(1227);
   });
 
   test('archived failed_terminal extraction settles as failed and preserves corrupt_pdf', () => {
     const root = join(tmp.dir, 'archived-terminal-extraction');
     mkdirSync(root);
     createAuditEdgeCaseRoot(root);
-    const settlement = [...readV1SourceBatches(root)].flatMap(({ settlements }) => settlements)
+    const settlement = [...readV1SourceBatches(root)]
+      .flatMap(({ settlements }) => settlements)
       .find(({ external_id }) => external_id === 'v1-ext-fail');
-    expect(settlement && [settlement.extract_status, settlement.extract_error]).toEqual(['failed', 'corrupt_pdf']);
+    expect(settlement && [settlement.extract_status, settlement.extract_error]).toEqual([
+      'failed',
+      'corrupt_pdf',
+    ]);
   });
 
   test('first-audit regressions on synthetic v1 schemas and edge cases', () => {
@@ -393,11 +499,23 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     mkdirSync(edgeRoot, { recursive: true });
     createAuditEdgeCaseRoot(edgeRoot);
 
-    const batches = [...readV1SourceBatches(edgeRoot, { carryVectors: true, compatibleEmbeddingModels: new Set(['compat-embed']) })];
-    const itemsById = new Map<string, { batch: (typeof batches)[number]; item: NormalizedItem; settle: MigratedItemSettlement }>();
+    const batches = [
+      ...readV1SourceBatches(edgeRoot, {
+        carryVectors: true,
+        compatibleEmbeddingModels: new Set(['compat-embed']),
+      }),
+    ];
+    const itemsById = new Map<
+      string,
+      { batch: (typeof batches)[number]; item: NormalizedItem; settle: MigratedItemSettlement }
+    >();
     for (const b of batches) {
       for (let i = 0; i < b.batch.items.length; i += 1) {
-        itemsById.set(b.batch.items[i]!.external_id, { batch: b, item: b.batch.items[i]!, settle: b.settlements[i]! });
+        itemsById.set(b.batch.items[i]!.external_id, {
+          batch: b,
+          item: b.batch.items[i]!,
+          settle: b.settlements[i]!,
+        });
       }
     }
 
@@ -411,7 +529,11 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     expect(secInt.item.conversation_external_id ?? null).toBeNull();
     expect(secInt.item.folder_external_ids).toBeUndefined();
     expect(secInt.settle.chunks).toHaveLength(0);
-    expect(secInt.batch.batch.conversations?.some((c) => c.external_id === 'conv-sec-hidden' || c.title.includes('TOP SECRET'))).toBe(false);
+    expect(
+      secInt.batch.batch.conversations?.some(
+        (c) => c.external_id === 'conv-sec-hidden' || c.title.includes('TOP SECRET'),
+      ),
+    ).toBe(false);
 
     // 2. Secret item with names_releasable = 1 keeps title/locator, drops body/chunks
     const secRel = itemsById.get('sec-releasable')!;
@@ -460,8 +582,82 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     const linuxHome = join(tmp.dir, 'linux-home');
     const linuxData = join(linuxHome, '.local', 'share', 'olympus');
     const linuxCfg = join(linuxHome, '.config', 'olympus');
-    mkdirSync(linuxData, { recursive: true }); mkdirSync(linuxCfg, { recursive: true });
-    writeFileSync(join(linuxCfg, 'tier-rules.json'), JSON.stringify({ rules: [{ id: 'linux-rule', tier: 'secure', match: { source: 'gmail' } }] }));
+    mkdirSync(linuxData, { recursive: true });
+    mkdirSync(linuxCfg, { recursive: true });
+    writeFileSync(
+      join(linuxCfg, 'tier-rules.json'),
+      JSON.stringify({ rules: [{ id: 'linux-rule', tier: 'secure', match: { source: 'gmail' } }] }),
+    );
     expect(readV1OwnerRules(linuxData).map((r) => r.id)).toEqual(['linux-rule']);
+  });
+
+  test('Wall 2: planting a second account with the same provider_item_id across every side table leaves acct-1 yield byte-identical', () => {
+    const baseRoot = join(tmp.dir, 'wall2-base');
+    const collideRoot = join(tmp.dir, 'wall2-collide');
+    mkdirSync(baseRoot, { recursive: true });
+    mkdirSync(collideRoot, { recursive: true });
+    createAuditEdgeCaseRoot(baseRoot);
+    createAuditEdgeCaseRoot(collideRoot);
+    plantSecondAccountCollision(collideRoot);
+
+    const readAcct1 = (root: string) =>
+      JSON.stringify(
+        [
+          ...readV1SourceBatches(root, {
+            v1Sources: ['local.files'],
+            carryVectors: true,
+            compatibleEmbeddingModels: new Set(['compat-embed']),
+          }),
+        ]
+          .filter((b) => b.account_external_id === 'acct-1')
+          .map((b) => ({
+            ...b,
+            settlements: b.settlements.map((s) => ({
+              ...s,
+              chunks: s.chunks.map((c) => ({
+                ...c,
+                embedding: c.embedding ? [...c.embedding] : null,
+              })),
+            })),
+          })),
+      );
+    expect(readAcct1(collideRoot)).toBe(readAcct1(baseRoot));
+  });
+
+  test('Named Fix 2: createV1Reader honors merged Limits.PUSH_BATCH_MAX_ITEMS with zero fallback to defaults', () => {
+    const customLimits = { ...DEFAULT_LIMITS, PUSH_BATCH_MAX_ITEMS: 7 };
+    const reader = createV1Reader({ limits: customLimits });
+    const batches = [...reader.readSourceBatches(v1Root, { v1Sources: ['local.files'] })];
+    expect(batches.length).toBeGreaterThan(1);
+    for (const b of batches.slice(0, -1)) {
+      expect(b.batch.items).toHaveLength(7);
+      expect(b.batch.done).toBe(false);
+    }
+    expect(batches[batches.length - 1]!.batch.done).toBe(true);
+    expect(batches.reduce((n, b) => n + b.batch.items.length, 0)).toBe(78);
+  });
+
+  test('Wall 1: source-settings chat-floors.json and privacy.json are yielded as rules and enforce floors', () => {
+    const copyRoot = join(tmp.dir, 'wall1-chat-floors');
+    cpSync(v1Root, copyRoot, { recursive: true });
+    writeFileSync(
+      join(copyRoot, 'olympus-config', 'chat-floors.json'),
+      JSON.stringify({ floors: [{ source: 'telegram', chat: 'tg-chat-zoe', tier: 'secure' }] }),
+    );
+    const snap = readV1DataRoot(copyRoot, { v1Sources: ['telegram.messages'] });
+    expect(
+      snap.ownerRules.some(
+        (r) =>
+          r.place === 'source_scope_rule' &&
+          r.ruleInput.target_id === 'tg-chat-zoe' &&
+          r.ruleInput.tier === LEVEL_SECURE,
+      ),
+    ).toBe(true);
+    const zoe = [...snap.batches()]
+      .flatMap((b) => b.settlements)
+      .find((s) => s.external_id === 'tg-zoe-latest');
+    expect(zoe?.tier).toBe(LEVEL_SECURE);
+    expect(zoe?.rejudge_pending).toBe(false);
+    expect(zoe?.tier_source).toBe('owner_rule');
   });
 });

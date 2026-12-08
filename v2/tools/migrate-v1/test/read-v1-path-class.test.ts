@@ -37,8 +37,12 @@ for (const escape of ['symlink', '..'] as const) {
       } catch {
         // Rejecting the candidate or aborting the migration are both safe.
       }
-      const outside = opened.map((path) => realpathSync(path)).filter((path) => path === realpathSync(plantedPath));
-      expect({ outside, imported: rules.some(({ id }) => id === SIBLING_RULE.id) })
-        .toEqual({ outside: [], imported: false });
+      const outside = opened
+        .map((path) => realpathSync(path))
+        .filter((path) => path === realpathSync(plantedPath));
+      expect({ outside, imported: rules.some(({ id }) => id === SIBLING_RULE.id) }).toEqual({
+        outside: [],
+        imported: false,
+      });
     }));
 }
