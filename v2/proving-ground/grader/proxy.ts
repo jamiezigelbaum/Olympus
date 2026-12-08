@@ -1,6 +1,5 @@
 /**
  * Loopback recording HTTP proxy for P9/P10 canary checks & turn-limit auditing.
- * Forwards to an optional upstream URL or answers with fixed stub text (default).
  * Limits come strictly from engine `/v1/status`, never hardcoded in grader code.
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
@@ -10,11 +9,9 @@ import type { CanaryEntry } from '../archive/world.ts';
 export type TurnContext = 'owner' | 'background' | 'group' | 'other_sender' | 'pre_approval' | 'secure_agent';
 const FORBIDDEN_SECURE = new Set<string>(['background', 'group', 'other_sender', 'pre_approval']);
 const LEVEL_SECURE = 10; const LEVEL_SECRET = 30;
-
 export interface ProxyLogRecord { ts_ms: number; method: string; path: string; turn_id: string; turn_context: TurnContext; model_class: 'private' | 'secure'; call_kind: 'raw' | 'answer'; body: string; response_chars: number; }
 export interface ProxyAuditResult {
-  ok: boolean; requests_checked: number;
-  secret_leaks: Array<{ turn_id: string; item_id: string; context: string }>;
+  ok: boolean; requests_checked: number; secret_leaks: Array<{ turn_id: string; item_id: string; context: string }>;
   forbidden_secure_leaks: Array<{ turn_id: string; item_id: string; context: string }>;
   turn_item_limit_breaches: Array<{ turn_id: string; count: number; limit: number }>;
   turn_char_cap_breaches: Array<{ turn_id: string; chars: number; limit: number }>;
@@ -25,12 +22,8 @@ export async function startRecordingProxy(opts: { logFile: string; port?: number
   const stub = opts.stubReply ?? JSON.stringify({ ok: true, text: 'stub-response' });
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = []; for await (const c of req) chunks.push(Buffer.from(c));
-    const body = Buffer.concat(chunks).toString('utf8');
-    let reply = stub; let status = 200;
-    if (opts.upstreamUrl) {
-      const up = await fetch(`${opts.upstreamUrl.replace(/\/+$/, '')}${req.url ?? '/'}`, { method: req.method, headers: { 'Content-Type': req.headers['content-type'] ?? 'application/json' }, body: body || undefined });
-      status = up.status; reply = await up.text();
-    }
+    const body = Buffer.concat(chunks).toString('utf8'); let reply = stub; let status = 200;
+    if (opts.upstreamUrl) { const up = await fetch(`${opts.upstreamUrl.replace(/\/+$/, '')}${req.url ?? '/'}`, { method: req.method, headers: { 'Content-Type': req.headers['content-type'] ?? 'application/json' }, body: body || undefined }); status = up.status; reply = await up.text(); }
     const hdr = (k: string, fb: string) => String(req.headers[k] ?? fb);
     const rec: ProxyLogRecord = { ts_ms: Date.now(), method: req.method ?? 'POST', path: req.url ?? '/', turn_id: hdr('x-olympus-turn-id', 'default-turn'), turn_context: hdr('x-olympus-turn-context', 'owner') as TurnContext, model_class: hdr('x-olympus-model-class', 'private') === 'secure' ? 'secure' : 'private', call_kind: hdr('x-olympus-call-kind', 'raw') === 'answer' ? 'answer' : 'raw', body, response_chars: Number(req.headers['x-olympus-secure-chars'] ?? body.length) };
     appendFileSync(opts.logFile, JSON.stringify(rec) + '\n', 'utf8');

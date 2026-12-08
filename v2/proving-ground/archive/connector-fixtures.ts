@@ -1,41 +1,43 @@
 /**
- * Writes replayable connector fixtures for X bookmarks and WhatsApp:
- * - X API v2 pages, folders, paging, deleted post, and 429 shape from
- *   olympus-v1/src/workers/x-bookmarks/api.ts (lines 118-328).
- * - WhatsApp bridge JSONL stream matching spoolRecord from
- *   olympus-v1/tools/whatsapp-bridge/main.go (lines 178-218) + R42 fields.
+ * Replayable connector fixtures for X bookmarks (olympus-v1/src/workers/x-bookmarks/api.ts:118-328
+ * + X API v2 note_tweet, referenced_tweets, includes.tweets, entities.urls) and WhatsApp
+ * (olympus-v1/tools/whatsapp-bridge/main.go:178-218 + R42 reply/edit/forward/quote).
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isoOffset, makeWav } from './formats.ts';
-import { PEOPLE, PLANTED_FACTS, STUDIO_GROUP_JID, STUDIO_GROUP_NAME, X_FOLDERS } from './world.ts';
+import { PEOPLE, PLANTED_FACTS, STUDIO_GROUP_JID, STUDIO_GROUP_NAME, X_FOLDERS, type XBookmarkSummary, type XLongPostFixture } from './world.ts';
 
-export function writeConnectorFixtures(outDir: string): void {
-  const dir = join(outDir, 'connectors');
-  const waMedia = join(dir, 'whatsapp-media');
+function xTweetObj(p: XLongPostFixture, shortUrl: string, mediaKeys?: string[]) {
+  const au = PEOPLE[p.authorIdx]!; const uStart = Math.max(0, p.fullText.indexOf(p.url));
+  const urlEnt = { start: uStart, end: uStart + p.url.length, url: shortUrl, expanded_url: p.url, unwound_url: p.url, display_url: p.url.replace(/^https?:\/\//, '').slice(0, 36), title: p.urlTitle };
+  return { id: p.id, text: p.shortText, author_id: `xu-${au.id}`, created_at: isoOffset(p.createdMin), lang: 'en', note_tweet: { text: p.fullText, entities: { urls: [urlEnt] } }, entities: { urls: [urlEnt] }, ...(p.quotedId ? { referenced_tweets: [{ type: 'quoted', id: p.quotedId }] } : {}), ...(mediaKeys ? { attachments: { media_keys: mediaKeys } } : {}) };
+}
+
+export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummary): void {
+  const dir = join(outDir, 'connectors'); const waMedia = join(dir, 'whatsapp-media');
   mkdirSync(waMedia, { recursive: true });
-  const [owner, jose, zoe, lukasz, , , , unsaved] = PEOPLE;
+  const [owner, jose, zoe, lukasz, , mayaC, mayaP, unsaved] = PEOPLE;
+  const { fresh, recent, mayaChen, mayaPatel } = xSummary.apiSamples;
+  const richQuery = { 'tweet.fields': 'id,text,author_id,created_at,lang,attachments,entities,note_tweet,referenced_tweets,conversation_id', expansions: 'author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id', 'user.fields': 'id,name,username', 'media.fields': 'media_key,type,url,alt_text' };
+  const xUser = (p: typeof PEOPLE[number]) => ({ id: `xu-${p.id}`, name: p.name, username: p.xHandle });
 
-  // Source: olympus-v1/src/workers/x-bookmarks/api.ts:118-328
   const xFixture = {
-    source_shape_ref: 'olympus-v1/src/workers/x-bookmarks/api.ts:118-328',
-    user_id: 'u-owner-1',
+    source_shape_ref: 'olympus-v1/src/workers/x-bookmarks/api.ts:118-328', user_id: 'u-owner-1',
     exchanges: [
       { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks/folders', query: { max_results: '2' } }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '179' }, body: { data: X_FOLDERS.slice(0, 2), meta: { result_count: 2, next_token: 'fold-p2' } } } },
       { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks/folders', query: { max_results: '2', pagination_token: 'fold-p2' } }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '178' }, body: { data: X_FOLDERS.slice(2), meta: { result_count: 1 } } } },
-      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks', query: { max_results: '2' } }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '177' }, body: { data: [{ id: '900000000000000100', text: 'Freshly saved post on kiln insulation ceramics.', author_id: 'xu-zoe', created_at: isoOffset(-30), lang: 'en', attachments: { media_keys: ['3_900100'] } }, { id: '900000000000000104', text: 'Deep dive on timber joinery without metal fasteners using mortise wedges and oak dowels.', author_id: 'xu-lukasz', created_at: isoOffset(-520), lang: 'en' }], includes: { users: [{ id: 'xu-zoe', name: zoe!.name, username: zoe!.xHandle }, { id: 'xu-lukasz', name: lukasz!.name, username: lukasz!.xHandle }], media: [{ media_key: '3_900100', type: 'photo', url: 'https://pbs.example/media/kiln.jpg', alt_text: 'Kiln brick layout' }] }, meta: { result_count: 2, next_token: 'bm-p2' } } } },
-      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks', query: { max_results: '2', pagination_token: 'bm-p2' }, attempt: 1 }, response: { status: 429, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '0', 'x-rate-limit-reset': String(Math.floor(Date.parse(isoOffset(15)) / 1000)) }, body: { title: 'Too Many Requests', type: 'about:blank', status: 429 } } },
-      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks', query: { max_results: '2', pagination_token: 'bm-p2' }, attempt: 2 }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '179' }, body: { data: [{ id: '900000000000000102', text: 'Woodworking hand plane sharpening jig dimensions.', author_id: 'xu-jose', created_at: isoOffset(-600), lang: 'en' }], includes: { users: [{ id: 'xu-jose', name: jose!.name, username: jose!.xHandle }] }, meta: { result_count: 1 } } } },
-      { request: { method: 'GET', path: `/2/users/u-owner-1/bookmarks/folders/${X_FOLDERS[0].id}` }, response: { status: 200, headers: {}, body: { data: [{ id: '900000000000000100' }, { id: '900000000000000104' }], meta: { result_count: 2 } } } },
-      { request: { method: 'GET', path: '/2/tweets', query: { ids: '900000000000000100,700000000000000000' } }, response: { status: 200, headers: {}, body: { data: [{ id: '900000000000000100', text: 'Freshly saved post on kiln insulation ceramics.', author_id: 'xu-zoe', created_at: isoOffset(-30) }], includes: { users: [{ id: 'xu-zoe', name: zoe!.name, username: zoe!.xHandle }] }, errors: [{ resource_id: '700000000000000000', parameter: 'ids', title: 'Not Found Error', type: 'https://api.x.com/2/problems/resource-not-found' }] } } },
+      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks', query: { max_results: '2', ...richQuery } }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '177' }, body: { data: [xTweetObj(fresh, 'https://t.co/synth01', ['3_910001']), xTweetObj(recent, 'https://t.co/synth02')], includes: { users: [xUser(jose!), xUser(zoe!), xUser(lukasz!)], tweets: [{ id: recent.quotedId, text: recent.quotedText, author_id: `xu-${lukasz!.id}`, created_at: isoOffset(-90), entities: { urls: [{ url: 'https://t.co/synth02q', expanded_url: PLANTED_FACTS.xRecentQuoteUrl, unwound_url: PLANTED_FACTS.xRecentQuoteUrl, display_url: 'code.synthetic.example/meridian-open/...' }] } }], media: [{ media_key: '3_910001', type: 'photo', url: 'https://pbs.example/media/spruce.jpg', alt_text: 'Spruce soundboard resonance plot' }] }, meta: { result_count: 2, next_token: 'bm-p2' } } } },
+      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks', query: { max_results: '2', pagination_token: 'bm-p2', ...richQuery }, attempt: 1 }, response: { status: 429, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '0', 'x-rate-limit-reset': String(Math.floor(Date.parse(isoOffset(15)) / 1000)) }, body: { title: 'Too Many Requests', type: 'about:blank', status: 429 } } },
+      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks', query: { max_results: '2', pagination_token: 'bm-p2', ...richQuery }, attempt: 2 }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '179' }, body: { data: [xTweetObj(mayaChen, 'https://t.co/synth03'), xTweetObj(mayaPatel, 'https://t.co/synth04')], includes: { users: [xUser(mayaC!), xUser(mayaP!), xUser(jose!)], tweets: [{ id: mayaChen.quotedId, text: mayaChen.quotedText, author_id: `xu-${jose!.id}`, created_at: isoOffset(-110) }] }, meta: { result_count: 2 } } } },
+      { request: { method: 'GET', path: `/2/users/u-owner-1/bookmarks/folders/${X_FOLDERS[0].id}` }, response: { status: 200, headers: {}, body: { data: [{ id: recent.id }, { id: mayaChen.id }], meta: { result_count: 2 } } } },
+      { request: { method: 'GET', path: '/2/tweets', query: { ids: `${fresh.id},700000000000000000`, ...richQuery } }, response: { status: 200, headers: {}, body: { data: [xTweetObj(fresh, 'https://t.co/synth01')], includes: { users: [xUser(jose!)] }, errors: [{ resource_id: '700000000000000000', parameter: 'ids', title: 'Not Found Error', type: 'https://api.x.com/2/problems/resource-not-found' }] } } },
     ],
   };
   writeFileSync(join(dir, 'x-bookmarks.json'), JSON.stringify(xFixture, null, 2) + '\n');
-
   writeFileSync(join(waMedia, 'wa-vn-01.wav'), makeWav(8000, 440));
   writeFileSync(join(dir, 'whatsapp-transcripts.json'), JSON.stringify({ 'whatsapp-media/wa-vn-01.wav': PLANTED_FACTS.voiceTranscript }, null, 2) + '\n');
 
-  // Source: olympus-v1/tools/whatsapp-bridge/main.go:178-218 (spoolRecord) + R42 reply/edit/forward/quote
   const dm = zoe!.waJid!;
   const events = [
     { id: 'wa-ev-1', chat_jid: dm, chat_name: zoe!.name, sender_jid: zoe!.waJid, sender_name: 'Zoe L.', sender_contact_name: zoe!.name, from_me: false, timestamp: isoOffset(-96), text: 'Checking in on the Lisbon shipment date.' },

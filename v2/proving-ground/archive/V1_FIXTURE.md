@@ -6,7 +6,7 @@ Generated deterministically by:
 bun v2/proving-ground/archive/generate.ts --seed <n> --out <dir> [--scale small|full]
 ```
 
-The v1 data root lives at `<out>/v1-data/`. Beside it sits `<out>/canaries.json` (the Secure `10` and Secret `30` canary tokens, item IDs, and levels). Pass `--embed-model-id <id>` if a caller needs a specific v1 `embedding_models.model_id` string (defaults to `v1-local-embed-768`, 768-dim float32 LE + 256-dim int8 digest).
+The v1 data root lives at `<out>/v1-data/`. Beside it sit `<out>/canaries.json` (Secure `10` and Secret `30` canary tokens, item IDs, and levels), `<out>/asks.practice.json` (41 practice asks and machinery checks), and `<out>/connectors/` (replayable X API v2 and WhatsApp fixtures). Pass `--embed-model-id <id>` if a caller needs a specific v1 `embedding_models.model_id` string (defaults to `v1-local-embed-768`, 768-dim float32 LE + 256-dim int8 digest).
 
 ## Top-Level Files Under `<out>/v1-data/`
 
@@ -15,21 +15,21 @@ The v1 data root lives at `<out>/v1-data/`. Beside it sits `<out>/canaries.json`
 | `registry.json` | Schema v2 folder-layout account registry covering all 10 active v1 sources |
 | `olympus-config/tier-rules.json` | 3 owner rules (`rule-published-folder` Dropbox `/published` force `private`, `rule-newsletter-domain` Gmail `@newsletter.synthetic.example` force `private`, `rule-health-chat` Telegram `tg-health` prior `secure`) |
 | `olympus-config/privacy.json` | Owner privacy profile matching v1 shape |
-| `people-index.sqlite` | `people_meta`, `people_persons` (8 exchanged people), `people_identities` (14), `people_contact_cards` (7), `people_corrections` (3: `not_same` Maya Chen vs Maya Patel, `merge` Zoë Laurent `@lid` + email, `rename` José Álvarez) |
+| `people-index.sqlite` | `people_meta`, `people_persons` (8 exchanged people), `people_identities` (21: 7 WhatsApp, 7 Gmail, 7 X handle+display-name identities including Maya Chen `@mayachen_dev` and Maya Patel `@mayapatel_ops`), `people_contact_cards` (7), `people_corrections` (3: `not_same` Maya Chen vs Maya Patel, `merge` Zoë Laurent `@lid` + email, `rename` José Álvarez) |
 | `file-extraction-jobs.sqlite` | `extraction_jobs` (2: failed `lf-unreadable-bin`, completed `lf-scan-pdf`), `extraction_artifacts` (1 OCR artifact) |
-| `x-bookmarks-api-usage.sqlite` | `x_api_usage_days` (1 row), `x_bookmarks_live_state` (1 row) |
+| `x-bookmarks-api-usage.sqlite` | `x_api_usage_days` (1 row), `x_bookmarks_live_state` (1 row matching live active X count and folder memberships) |
 | `media-cache/<sha256>.jpg` | 3 valid baseline JPEGs referenced by `dropbox.files` photo chunks (`media_path`, `media_sha256`) and `media_judgments` |
 | `files/*` | Real multi-page PDF (`meridian-charter-2026.pdf`, 12 pages), scan PDF (`scanned-receipt-2026.pdf`), XLSX (`q4-studio-budget.xlsx`), DOCX (`ana-sofia-notes.docx`), Pages (`atelier-roadmap.pages`), Keynote (`launch-deck.key`), unreadable binary (`corrupted-ledger-99.bin`) |
 
 ## Per-Source Files and Verified Read-Only SQL Counts (`--scale small`, `--seed 42`)
 
-Verified by opening every generated `.sqlite` database strictly read-only with `v2/proving-ground/m0/lib/v1-sql.ts` (`openV1ReadOnly`) and `v2/proving-ground/m0/tests/test-4.ts` (`partition_sum_matches: true` across all 10 sources; 0 errors).
+Verified by opening every generated `.sqlite` database strictly read-only with `v2/proving-ground/m0/lib/v1-sql.ts` (`openV1ReadOnly`) and `v2/proving-ground/m0/tests/test-4.ts` (`status: "ok"`, `errors: 0`, 1,497 active items across 10 sources, 20 target long missing-window items = 2 per source).
 
-In v1's SQLite ledger vocabulary: `private` = v1 lowest active level (Personal → v2 Private `0`), `secure` = v1 protected level (Private → v2 Secure `10`), `secrets` = v1 Secret (→ v2 Secret `30`). In `sniffer_verdicts.tier`: `personal` → `0`, `private` → `10`.
+In v1's SQLite ledger vocabulary (confined to `archive/v1-names.ts` in source): `private` = v1 lowest active level (→ v2 Private `0`), `secure` = v1 protected level (→ v2 Secure `10`), `secrets` = v1 Secret (→ v2 Secret `30`).
 
 | Source (`sources/<id>/1/stores/`) | Store DBs (+ sidecars beside `secure_local`) | `public_safe` rows | `internal` rows | `secure_local` rows | Ledger `private` | Ledger `secure` | Ledger `secrets` | Tombstoned | Chunks | Vectors | Extra Raw Files |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `x.bookmarks` | `internal.sqlite`, `secure_local.sqlite` + `.tier-ledger`, `.tier-sniffer`, `.secret-locations` | — | 117 | 14 | 114 | 12 | 1 | 2 | 126 | 126 | `raw/x-reconcile.sqlite` |
+| `x.bookmarks` | `internal.sqlite`, `secure_local.sqlite` + `.tier-ledger`, `.tier-sniffer`, `.secret-locations` | — | 382 | 5 | 379 | 3 | 1 | 2 | 382 | 382 | `raw/x-reconcile.sqlite` |
 | `whatsapp.personal.messages` | `internal.sqlite`, `secure_local.sqlite` + sidecars | — | 280 | 31 | 279 | 28 | 2 | 0 | 308 | 307 | `raw/whatsapp/spool/2026-12-08.jsonl`, `raw/whatsapp/media/audio/vn-01.wav` |
 | `telegram.messages` | `internal.sqlite`, `secure_local.sqlite` + sidecars | — | 172 | 22 | 171 | 20 | 1 | 0 | 191 | 191 | `raw/telegram-spool/2026-12-08.jsonl` |
 | `readwise.library` | `internal.sqlite`, `secure_local.sqlite` + sidecars | — | 52 | 10 | 51 | 8 | 1 | 0 | 59 | 59 | — |
@@ -39,9 +39,18 @@ In v1's SQLite ledger vocabulary: `private` = v1 lowest active level (Personal �
 | `evernote.notes` | `internal.sqlite`, `secure_local.sqlite` + sidecars | — | 52 | 11 | 51 | 9 | 1 | 0 | 60 | 60 | — |
 | `local.files` | `public_safe.sqlite`, `internal.sqlite`, `secure_local.sqlite` + sidecars | 3 | 63 | 14 | 65 | 11 | 2 | 0 | 77 | 76 | `files/*` |
 | `archive.imports` (`email.*`, `chat.*`, `note.*`) | `<family>.internal.sqlite`, `<family>.secure_local.sqlite` + sidecars per family | — | 61 | 11 | 60 | 9 | 1 | 0 | 69 | 69 | `raw/archive-imports.json` |
-| **Total (`small`)** | 12 tier sets across 10 sources | **19** | **1,081** | **163** | **1,088** | **139** | **14** | **2** | **1,231** | **1,227** | — |
+| **Total (`small`)** | 12 tier sets across 10 sources | **19** | **1,346** | **154** | **1,353** | **130** | **14** | **2** | **1,487** | **1,483** | — |
 
-Note: `internal` + `secure_local` + `public_safe` row sums exceed unique active items by 20 because every source plants 2 dual-store items (`case-dual-store` current in both `internal` and `secure_local`, plus `case-long-excerpt-zero` with a superseded copy in `secure_local`). At `--scale full`, bulk counts scale to ~230,000 items (110k WhatsApp, 65k Telegram, 22k Gmail, 10k Dropbox, 7k Google Drive, 5k Local Files, 3.5k X bookmarks, 3k Archive imports, 2.5k Readwise, 2k Evernote).
+Note: `internal` + `secure_local` + `public_safe` row sums exceed unique active items by 20 because every source plants 2 dual-store items (`case-dual-store` current in both `internal` and `secure_local`, plus `case-long-excerpt-zero` with a superseded copy in `secure_local`). At `--scale full`, bulk counts scale to ~230,000 items (110k WhatsApp, 65k Telegram, 22k Gmail, 10k Dropbox, 7k Google Drive, 5k Local Files, ~3.58k X bookmarks, 3k Archive imports, 2.5k Readwise, 2k Evernote).
+
+## Planted X Bookmarks (`x.bookmarks`, `--scale small --seed 42`)
+
+- **Exact folder counts** (matches `raw/x-reconcile.sqlite` and `check-x-c` in `asks.practice.json`): 382 active non-secret bookmarks total (`Systems Reading`: 86, `Design Craft`: 83, `Woodworking`: 81; 250 foldered, 132 unfoldered).
+- **Fresh 1-minute bookmark** (`910000000000000001`, `fetched_at = anchor - 1m`): long post on `spruce soundboard tap-tuning` with written-out link (head of saved order, `check-x-b` and `connectors/x-bookmarks.json`).
+- **Recent single-subject bookmark** (`910000000000000002`, `fetched_at = anchor - 2m`): long post with quoted post (`910000000000009001`) and written-out links (`piezo-pyrometer-v2`, `ask-01`).
+- **Planted subject set** (`910000000000001000`–`10{n-1}`, deterministic per seed in `[22, 36]`, 25 items for seed 42): *ferrofluid rotary shaft seals* with long/quoted/linked posts and 12 **near-misses** (`910000000000002000`–`2011`) on neighbouring subjects (`ask-02` all, `ask-03` newest 20).
+- **Shared first-name authors + second subject**: `Maya Chen` (`@mayachen_dev`, `910000000000003000`–`3003`, 4 posts on *brazed titanium bicycle frame lugs* incl. long/quoted/linked post) vs `Maya Patel` (`@mayapatel_ops`, `910000000000003100`–`3104`, 5 unrelated posts) + 2 posts on the same subject by `Łukasz Kowalski` (`910000000000003200`–`3201`, `ask-04`).
+- **Follow-up subject set** (`910000000000004000`–`40{m-1}`, deterministic per seed in `[15, 20]`, 20 items for seed 42): *salt-glazed stoneware kiln reduction*, focal long/quoted/linked post `910000000000004002` (`ask-05` + follow-up turn).
 
 ## Planted Section 12 Migration Cases (Where Every Case Lives)
 
