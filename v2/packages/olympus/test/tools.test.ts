@@ -542,4 +542,19 @@ describe('L5t single tool table (Arm B)', () => {
     console.log(`[L5t] 10-source tool table size: ${totalChars} chars (${breakdown})`);
     expect(totalChars).toBeGreaterThan(0);
   });
+
+  test('wire payload with default limits matches 73c09c236 fixture byte for byte', () => {
+    const tools = createToolTable({ limits: DEFAULT_LIMITS });
+    const wire = tools.map(({ name, description, inputSchema }) => ({
+      name,
+      description,
+      inputSchema,
+    }));
+    const actual = JSON.stringify(wire);
+    const fixturePath = resolve(dirname(fileURLToPath(import.meta.url)), 'tools-wire-73c09c236.json');
+    const expected = readFileSync(fixturePath, 'utf8').trimEnd();
+
+    expect(actual).toBe(expected);
+    expect(Buffer.compare(Buffer.from(actual, 'utf8'), Buffer.from(expected, 'utf8'))).toBe(0);
+  });
 });
