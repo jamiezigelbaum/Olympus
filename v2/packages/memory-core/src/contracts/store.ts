@@ -5,6 +5,7 @@ import type { SortVerdictLevel } from './model-provider.ts';
 import type {
   Account,
   AccountStatus,
+  AttachmentSummary,
   Change,
   ChangeActor,
   Chunk,
@@ -66,9 +67,27 @@ export interface UpsertChunkInput {
 }
 
 /**
- * Content-only write input (freeze review section A).
+ * Content-only write input (freeze review section A, L0 Amendments 4 & 5).
  * Callers cannot pass any privacy level, tier_source, judge, or secret-screen fields:
  * the Store computes the item's level inside its single write transaction.
+ *
+ * Parent-child metadata and rule guarantees (L0 Amendments 4 & 5, store and queue lanes):
+ * - Missing parent refused (Amendment 5): when `parent_item_id` is set, the parent item MUST
+ *   already exist in the store; otherwise the write is refused and no orphan row is written.
+ * - Metadata inheritance and following (Amendments 4 & 5): when a child omits (or leaves
+ *   null/empty) conversation (`conversation_id`), sender (`sender_identity_id`, `is_from_me`,
+ *   and `people` entries with `role: 'sender'`), recipients (`people` entries with
+ *   `role: 'recipient'`), folders (`folder_ids`), or dates (`authored_at`, `saved_at`,
+ *   `saved_at_estimated`), the Store fills them from the parent inside the same write
+ *   transaction so any filter finding an email also finds its attachments. A child's folders
+ *   and conversation continue to follow its parent's for as long as the child has none of its
+ *   own: when a later write changes the parent's folders or conversation, its children update
+ *   in the same transaction and owner rules are applied to them again (e.g., moving an email
+ *   under a Secure label raises its PDF attachment in the same transaction).
+ * - Privacy level (Amendments 4 & 5): a child is still screened and judged on its own content
+ *   (it never inherits its parent's judged level or an owner click lowering its parent), while
+ *   owner rules matching its inherited folders/conversation and any item rule naming its parent
+ *   (upward only: raising a child, never lowering one) also govern the child.
  */
 export interface UpsertItemInput {
   readonly account_id: string;
@@ -175,6 +194,18 @@ export interface ReplaceChunksResult {
   readonly released_media_sha256s: readonly string[];
 }
 
+/** Content-free receipt returned by `Store.rescreenItem` (L0 Amendment 2 correction). */
+export interface RescreenItemResult {
+  readonly applied: boolean;
+  readonly item_id: string;
+  readonly tier: Level;
+  readonly tier_source: TierSource;
+  readonly screened_hash: string | null;
+  readonly secret_detected: boolean;
+  readonly purged_derived: boolean;
+  readonly released_media_sha256s: readonly string[];
+}
+
 export interface ScopedItem extends Item {
   /** True when the item's tier exceeds the caller's ReadScope and content fields were withheld. */
   readonly content_withheld: boolean;
@@ -245,6 +276,20 @@ export interface ScopedEdge {
   /** Computed at read time as max(src.tier, dst.tier); never stored on edges (R10). */
   readonly effective_tier: Level;
   readonly content_withheld: boolean;
+}
+
+/**
+ * Batched parent and attachment metadata for one live, non-Secret item (L0 Amendment 4).
+ * Returned by `Store.getItemAttachments(scope, itemIds)` so a page of cards (`ItemCard`,
+ * `SearchHit`) or `read` payloads (`ReadItemPayload`) is filled in one batched store read
+ * rather than one query per card.
+ */
+export interface ItemAttachmentInfo {
+  readonly item_id: string;
+  readonly parent_item_id: string | null;
+  readonly parent_title: string | null;
+  readonly attachment_count: number;
+  readonly attachments: readonly AttachmentSummary[];
 }
 
 export interface StoreCoverageStats {
@@ -321,6 +366,12 @@ export interface UpsertIdentityInput {
   readonly source: string;
 }
 
+/**
+ * Owner rule write input (R40, L0 Amendment 5).
+ * When `target_kind` is `'item'` and `rule_kind` is `'tier'`, the rule also covers the target
+ * item's children upward only: it can raise a child's level in the same transaction, never lower
+ * one, and removing the rule lets each child fall back to its own judged level.
+ */
 export interface UpsertOwnerRuleInput {
   readonly id?: string;
   readonly target_kind: OwnerRuleTargetKind;
@@ -380,13 +431,43 @@ export interface Store {
   // Lifecycle
   close(): Promise<void>;
 
-  // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A)
+  // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A, L0 Amendments 4 & 5).
+  // Parent-child guarantees (store and queue lanes):
+  // 1. Missing parent refused (Amendment 5): in `upsertItem` and `importSettledItem`, a child whose
+  //    `parent_item_id` is not already in the store is refused (rejected) and never written without
+  //    its parent. The spine orders each ingest batch parent-first; a child that still has no parent
+  //    in the store is a failed item, counted, never a silent orphan.
+  // 2. Metadata inheritance and following (Amendments 4 & 5): when a child has no conversation
+  //    (`conversation_id`), sender (`sender_identity_id`, `is_from_me`, `item_people` sender rows),
+  //    recipients (`item_people` recipient rows), folders (`folder_ids`), or dates (`authored_at`,
+  //    `saved_at`, `saved_at_estimated`) of its own, the Store fills those missing values from its
+  //    parent inside the same write transaction so any filter finding an email also finds its
+  //    attachments. `recordExtractResult` preserves inherited metadata when body text arrives later.
+  //    Furthermore, a child's folders and conversation follow its parent's for as long as the child
+  //    has none of its own: when a later write changes the parent's folders or conversation, those
+  //    children update in the same transaction and owner rules are applied to them again (e.g., an
+  //    email moved under a Secure label raises its PDF attachment in the same transaction).
+  // 3. Privacy level and parent item rules (Amendments 4 & 5): a child is always screened and judged
+  //    on its own content — it never inherits its parent's judged level or an owner click lowering
+  //    its parent — while owner rules matching its inherited folders/conversation and any item rule
+  //    naming its parent (upward only; see `upsertOwnerRule` / `deleteOwnerRule`) apply in the same
+  //    transaction.
   upsertItem(input: UpsertItemInput): Promise<UpsertItemResult>;
   recordJudgeVerdict(input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult>;
   recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
   /** Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance). */
   importSettledItem(input: ImportSettledItemInput): Promise<UpsertItemResult>;
   replaceChunks(input: ReplaceChunksInput): Promise<ReplaceChunksResult>;
+  /**
+   * Re-runs the Store's in-transaction secret screen on an existing item's stored title, body, and metadata.
+   * On a hit, promotes the item to Secret (`tier_source: 'secret_screen'`), masks title/metadata, clears
+   * `body_text`, and physically purges chunks, FTS rows, and chunk embeddings (`purged_derived: true`).
+   * On a clean result, preserves existing `tier`/`tier_source` and updates `screened_hash`.
+   * Returns `applied: false` when the item does not exist, is deleted, or is already Secret.
+   * Called by the queue for `nextPendingWork('screen')`; a rules update forces a rescreen by clearing
+   * `screened_hash` (no new schema column).
+   */
+  rescreenItem(itemId: string): Promise<RescreenItemResult>;
 
   // Scoped reads: every method calls assertMintedReadScope(scope) first (R15, freeze review D)
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
@@ -418,6 +499,18 @@ export interface Store {
     limit?: number,
   ): Promise<readonly DisambiguationCandidate[]>;
   getReplyEdges(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedEdge[]>;
+  /**
+   * Batched read of parent metadata and child attachment summaries for a page of item IDs (L0 Amendment 4).
+   * Fills `parent_item_id`, `parent_title`, `attachment_count`, and `attachments` in one batched store read,
+   * never one query per card. Calls `assertMintedReadScope(scope)` first (including for an empty list).
+   * Omits missing, non-live, and Secret items; excludes non-live and Secret children from `attachment_count`
+   * and `attachments`; sets `parent_title` to null when no live, non-Secret parent exists.
+   * Child names and kinds (`AttachmentSummary`) are metadata and show at any minted scope; content stays under the scope.
+   */
+  getItemAttachments(
+    scope: ReadScope,
+    itemIds: readonly string[],
+  ): Promise<ReadonlyMap<string, ItemAttachmentInfo>>;
   getCoverageStats(scope: ReadScope, filter?: ItemFilter): Promise<StoreCoverageStats>;
 
   // Accounts, conversations, folders, people
@@ -439,8 +532,18 @@ export interface Store {
   addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
   listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
-  // Owner rules (raising rules update matching items in the same transaction, R40).
+  // Owner rules (raising rules update matching items in the same transaction, R40, L0 Amendment 5).
   // Rule 3: upsertOwnerRule and deleteOwnerRule callable only under `olympus/src/gate/` and `tools/migrate-v1/`.
+  // Parent-child item-rule propagation (Amendment 5):
+  // - A tier rule that names one item (`target_kind: 'item'`) also covers that item's children,
+  //   upward only: it can raise a child's level, never lower one.
+  // - Marking an email Secure via `upsertOwnerRule` makes its attachments Secure in the same
+  //   transaction.
+  // - Removing that rule via `deleteOwnerRule` re-evaluates the parent and its children in the
+  //   same transaction, letting each child fall back to its own judged level (subject to any
+  //   other still-active rules and P10 Secret immutability).
+  // - Lowering a parent item via an owner click (`target_kind: 'item'`, e.g. to Private) lowers
+  //   only that parent item and leaves any Secure (or Secret) child at its own level.
   upsertOwnerRule(
     input: UpsertOwnerRuleInput,
   ): Promise<{ readonly rule: OwnerRule; readonly affected_item_count: number }>;

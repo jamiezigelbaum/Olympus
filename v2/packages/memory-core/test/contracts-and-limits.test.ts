@@ -35,25 +35,37 @@ import {
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
+  type AttachmentSummary,
   type CreateQueue,
   type CreateSortStage,
   type CreateVerbs,
   type FreshnessReport,
   type FreshnessRequestOptions,
+  type ItemAttachmentInfo,
+  type ItemCard,
+  type ItemFilter,
   type Queue,
   type QueueDeps,
   type QueueStageCounts,
   type QueueState,
   type QueueStatus,
+  type ReadItemPayload,
   type ReadScope,
+  type RescreenItemResult,
+  type SearchHit,
   type SortStage,
   type SortStageDeps,
   type SortStageItem,
   type SortStageOptions,
+  type SortStageResult,
+  type SortStageUndecided,
+  type SortStageUndecidedKind,
   type SortStageVerdict,
   type SourceDescriptor,
   type SourceFreshnessEntry,
+  type SourceFreshnessErrorCode,
   type SourceFreshnessOutcome,
+  type Store,
   type VerbCallOptions,
   type Verbs,
   type VerbsDeps,
@@ -63,6 +75,12 @@ import {
   runSortStageConformance,
   runVerbsConformance,
 } from '../conformance/index.ts';
+import {
+  QUEUE_CONTRACT_METHODS,
+  STORE_CONTRACT_METHODS,
+  VERBS_CONTRACT_METHODS,
+  collectSideDoorIssues,
+} from '../conformance/no-side-doors.ts';
 
 describe('L0 memory-core contracts, types, and limits', () => {
   let hookCount = 0;
@@ -284,6 +302,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       freshnessReport?: FreshnessReport;
       freshnessOptions?: FreshnessRequestOptions;
       freshnessEntry?: SourceFreshnessEntry;
+      freshnessErrorCode?: SourceFreshnessErrorCode;
       freshnessOutcome?: SourceFreshnessOutcome;
       sortStage?: SortStage;
       sortStageDeps?: SortStageDeps;
@@ -291,7 +310,151 @@ describe('L0 memory-core contracts, types, and limits', () => {
       sortStageItem?: SortStageItem;
       sortStageOptions?: SortStageOptions;
       sortStageVerdict?: SortStageVerdict;
+      sortStageUndecided?: SortStageUndecided;
+      sortStageUndecidedKind?: SortStageUndecidedKind;
+      sortStageResult?: SortStageResult;
+      rescreenItemResult?: RescreenItemResult;
     } = {};
     expect(Object.keys(typeChecks)).toHaveLength(0);
+
+    // Compile-time invariants from Amendment 2 corrections:
+    // 1. SortStage.sort returns Promise<SortStageResult> ({ verdicts, undecided }).
+    type SortReturnCheck = ReturnType<SortStage['sort']> extends Promise<SortStageResult> ? true : never;
+    const sortReturnOk: SortReturnCheck = true;
+    // 2. QueueDeps never carries secretScreen; Store exposes rescreenItem.
+    type NoQueueSecretScreen = 'secretScreen' extends keyof QueueDeps ? never : true;
+    const noQueueSecretScreenOk: NoQueueSecretScreen = true;
+    const rescreenMethod: Store['rescreenItem'] | undefined = undefined;
+    // 3. FreshnessRequestOptions has no waitBudgetMs; SourceFreshnessEntry.error is closed SourceFreshnessErrorCode.
+    type NoWaitBudget = 'waitBudgetMs' extends keyof FreshnessRequestOptions ? never : true;
+    const noWaitBudgetOk: NoWaitBudget = true;
+    type FreshnessErrorCheck =
+      Exclude<SourceFreshnessEntry['error'], undefined> extends SourceFreshnessErrorCode ? true : never;
+    const freshnessErrorOk: FreshnessErrorCheck = true;
+
+    expect(sortReturnOk).toBe(true);
+    expect(noQueueSecretScreenOk).toBe(true);
+    expect(rescreenMethod).toBeUndefined();
+    expect(noWaitBudgetOk).toBe(true);
+    expect(freshnessErrorOk).toBe(true);
+  });
+
+  test('Amendment 4: exposes parent/attachment fields on cards, read, filter, and batched Store.getItemAttachments', () => {
+    const filter: ItemFilter = {
+      parent_item_id: 'email-1',
+      has_attachment: true,
+    };
+    const attachment: AttachmentSummary = {
+      item_id: 'att-1',
+      title: 'invoice.pdf',
+      media_kind: 'document',
+      extract_status: 'ready',
+      secure: true,
+    };
+    const info: ItemAttachmentInfo = {
+      item_id: 'email-1',
+      parent_item_id: null,
+      parent_title: null,
+      attachment_count: 1,
+      attachments: [attachment],
+    };
+    const cardShape: Pick<ItemCard, 'parent_item_id' | 'parent_title' | 'attachment_count'> = {
+      parent_item_id: null,
+      parent_title: null,
+      attachment_count: 1,
+    };
+    const hitShape: Pick<SearchHit, 'parent_item_id' | 'parent_title' | 'attachment_count'> = {
+      parent_item_id: 'email-1',
+      parent_title: 'Q4 Invoice',
+      attachment_count: 0,
+    };
+    const readShape: Pick<ReadItemPayload, 'parent_item_id' | 'parent_title' | 'attachments'> = {
+      parent_item_id: null,
+      parent_title: null,
+      attachments: [attachment],
+    };
+    const batchMethod: Store['getItemAttachments'] | undefined = undefined;
+
+    expect(filter.parent_item_id).toBe('email-1');
+    expect(filter.has_attachment).toBe(true);
+    expect(info.attachment_count).toBe(1);
+    expect(cardShape.attachment_count).toBe(1);
+    expect(hitShape.parent_title).toBe('Q4 Invoice');
+    expect(readShape.attachments).toHaveLength(1);
+    expect(batchMethod).toBeUndefined();
+  });
+
+  test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
+    expect(STORE_CONTRACT_METHODS).toHaveLength(48);
+    expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer']);
+    expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
+
+    // Clean plain object and clean class with JS #private state pass.
+    const cleanPlainVerbs = {
+      list: async () => ({ status: 'done' }),
+      read: async () => ({ status: 'done' }),
+      search: async () => ({ status: 'done' }),
+      answer: async () => ({ status: 'done' }),
+    };
+    expect(collectSideDoorIssues(cleanPlainVerbs, VERBS_CONTRACT_METHODS, 'Verbs')).toEqual([]);
+
+    class CleanQueue {
+      #secret = { prepare: () => null };
+      async start() { void this.#secret; }
+      async stop() {}
+      async requestFreshness() {}
+      async status() {}
+    }
+    expect(collectSideDoorIssues(new CleanQueue(), QUEUE_CONTRACT_METHODS, 'Queue')).toEqual([]);
+
+    // Extra own method, extra prototype method, missing method, DB handle, vector index, and nested handle all fail.
+    const withExtraOwn = { ...cleanPlainVerbs, importSettledBatch: async () => [] };
+    expect(
+      collectSideDoorIssues(withExtraOwn, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('importSettledBatch'),
+      ),
+    ).toBe(true);
+
+    class LeakyProtoQueue extends CleanQueue {
+      explainPendingWork() {
+        return [];
+      }
+    }
+    expect(
+      collectSideDoorIssues(new LeakyProtoQueue(), QUEUE_CONTRACT_METHODS, 'Queue').some((m) =>
+        m.includes('explainPendingWork'),
+      ),
+    ).toBe(true);
+
+    const missingMethod = { list: async () => {}, read: async () => {}, search: async () => {} };
+    expect(
+      collectSideDoorIssues(missingMethod, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('missing') && m.includes('answer'),
+      ),
+    ).toBe(true);
+
+    const withDbHandle = { ...cleanPlainVerbs, db: { prepare: () => null, exec: () => null } };
+    expect(
+      collectSideDoorIssues(withDbHandle, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('database handle'),
+      ),
+    ).toBe(true);
+
+    const withVectorIndex = {
+      ...cleanPlainVerbs,
+      vectorIndex: { name: 'exact', search: async () => [], upsert: async () => {} },
+    };
+    expect(
+      collectSideDoorIssues(withVectorIndex, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('vector index'),
+      ),
+    ).toBe(true);
+
+    const withNestedDb = { ...cleanPlainVerbs, internals: { db: { prepare: () => null } } };
+    expect(
+      collectSideDoorIssues(withNestedDb, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('database handle'),
+      ),
+    ).toBe(true);
   });
 });
