@@ -3,13 +3,32 @@
   "name": "Olympus M0 Test 6 Stub",
   "version": "0.1.0",
   "description": "Zero-data Arm A / Arm B stub tool server for Milestone 0 Test 6.",
+  "contracts": {
+    "tools": [
+      "list",
+      "read",
+      "search",
+      "answer",
+      "olympus_status",
+      "olympus_doctor",
+      "olympus_setup",
+      "olympus_privacy",
+      "olympus_people",
+      "olympus_models",
+      "olympus_undo",
+      "olympus_manage"
+    ]
+  },
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
     "properties": {
       "arm": {
         "type": "string",
-        "enum": ["A", "B"],
+        "enum": [
+          "A",
+          "B"
+        ],
         "description": "Tool surface arm: A (11 tools) or B (5 tools)."
       },
       "logPath": {

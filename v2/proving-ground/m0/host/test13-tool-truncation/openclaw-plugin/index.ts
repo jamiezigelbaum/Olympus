@@ -10,7 +10,7 @@ import {
   DEFAULT_STEP_CHARS,
   DEFAULT_TOTAL_CHARS,
 } from '../payload.ts';
-import { TRUNCATION_TOOL_DEF } from '../mcp-server.ts';
+import { TRUNCATION_TOOL_DEF } from '../tool-def.ts';
 
 interface OpenClawPluginApi {
   registerTool(tool: {

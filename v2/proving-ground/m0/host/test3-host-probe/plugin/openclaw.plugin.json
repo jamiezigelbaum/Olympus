@@ -3,6 +3,14 @@
   "name": "Olympus M0 Host Probe",
   "version": "0.1.0",
   "description": "Harmless Milestone 0 Test 3 probe plugin recording sanitized OpenClaw tool and hook contexts.",
+  "contracts": {
+    "tools": [
+      "m0_host_probe"
+    ],
+    "conversationAccess": [
+      "read"
+    ]
+  },
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
