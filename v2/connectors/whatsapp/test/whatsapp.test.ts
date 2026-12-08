@@ -220,11 +220,12 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
     expect(ev1.sender?.identities.some((i) => i.name_source === 'contact' && i.display_name === zoe!.name)).toBe(true);
     expect(ev1.sender?.identities.some((i) => i.name_source === 'profile' && i.display_name === 'Zoe L.')).toBe(true);
 
-    // Owner's own reply + quote (wa-ev-2)
+    // Owner's own reply + quote (wa-ev-2): quoted_text is dropped so a Secure quote never leaks
     const ev2 = byId.get('wa-ev-2')!;
     expect(ev2.sender?.is_from_me).toBe(true);
     expect(ev2.sender?.quoted_author).toBe(zoe!.name);
     expect(ev2.reply_to_external_ids).toEqual(['wa-ev-1']);
+    expect(ev2.metadata?.['quoted_text']).toBeUndefined();
     expect(ev2.sender?.identities[0]?.value_norm).toBe(owner!.phone);
     expect(ev2.body_text).toContain(PLANTED_FACTS.dmQuotePhrase);
     expect((ev2.metadata?.['unknown_facts'] as string[] | undefined) ?? []).not.toContain('quoted_author');

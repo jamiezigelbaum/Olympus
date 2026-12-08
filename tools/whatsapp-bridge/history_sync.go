@@ -68,10 +68,19 @@ func captureHistorySyncNamed(data *waHistorySync.HistorySync, allowed map[string
 				onGroupName(chat, name)
 			}
 		}
+		convAlt := historyConversationAltJID(chat, conversation)
 		for _, msg := range conversation.GetMessages() {
 			evt, ok := parse(chat, msg)
 			if !ok {
 				continue
+			}
+			if !convAlt.IsEmpty() {
+				if evt.Info.RecipientAlt.IsEmpty() && isCounterpartUserJID(evt.Info.Chat, convAlt) {
+					evt.Info.RecipientAlt = convAlt
+				}
+				if !evt.Info.IsFromMe && evt.Info.SenderAlt.IsEmpty() && isCounterpartUserJID(evt.Info.Sender, convAlt) {
+					evt.Info.SenderAlt = convAlt
+				}
 			}
 			if rec, ok := record(evt); ok {
 				spool(rec)
@@ -89,8 +98,9 @@ func spoolHistorySync(ctx context.Context, client *whatsmeow.Client, audioStore 
 			onGroupName = cache.remember
 		}
 	}
+	lookups := lookupsFromClient(ctx, client, historySyncLIDLookup(data))
 	n := captureHistorySyncNamed(data, allowed, communityLookupFor(ctx, client), onGroupName, clientHistoryParser(client),
-		func(evt *events.Message) (spoolRecord, bool) { return recordFromMessage(ctx, client, audioStore, evt) },
+		func(evt *events.Message) (spoolRecord, bool) { return buildSpoolRecord(ctx, lookups, audioStore, evt) },
 		writer.enqueueWait)
 	log.Printf("olympus-whatsapp-bridge: history sync (%s, chunk %d): %d messages from allowed chats", data.GetSyncType(), data.GetChunkOrder(), n)
 }

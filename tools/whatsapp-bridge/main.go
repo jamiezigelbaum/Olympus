@@ -3,7 +3,7 @@
 // Connects to WhatsApp as a linked device (whatsmeow, unofficial client — a
 // risk the owner explicitly accepted) and appends one JSON line per incoming or
 // outgoing message to a local spool. The TypeScript side
-// (src/workers/whatsapp/live-connector.ts) reads the spool; the shared
+// (v2/connectors/whatsapp/) reads the spool; the shared
 // connector-store machinery does storage and search. This process is the ONLY
 // part of Olympus that talks to WhatsApp.
 //
@@ -18,8 +18,12 @@
 //
 // Spool format: ${state dir}/spool/YYYY-MM-DD.jsonl, one JSON object per line:
 //
-//	{"id","chat_jid","chat_name","sender_jid","sender_name","from_me",
-//	 "timestamp" (RFC3339), "text", "mentions" (only when mentions resolve),
+//	{"record_version":2,"id","chat_jid","chat_alt_jid","chat_alt_source","chat_name",
+//	 "sender_jid","sender_alt_jid","sender_alt_source","sender_name","sender_contact_name",
+//	 "from_me","timestamp" (RFC3339), "text", "mentions" (only when mentions resolve),
+//	 "quoted_message_id","quoted_author_jid","quoted_author_alt_jid","quoted_author_alt_source",
+//	 "forwarded","forwarded_channel_jid","forwarded_channel_name",
+//	 "message_kind","edited_target_id" (edit lines only),
 //	 "preview_title","preview_description","preview_url" (only when present),
 //	 "media_type" (only on non-text lines),
 //	 "reaction_target_id","reaction_target_chat_jid","reaction_key",
@@ -173,37 +177,54 @@ func isCanonicalLowerUUID(value string) bool {
 	return true
 }
 
-// spoolRecord is the wire format of one spool line. Field names are a frozen
-// contract with src/workers/whatsapp/live-connector.ts — do not rename.
+// spoolRecord is the wire format of one spool line. Field names are a contract
+// with v2/connectors/whatsapp/ — fields are added, never renamed or removed.
 type spoolRecord struct {
-	ID         string `json:"id"`
-	ChatJID    string `json:"chat_jid"`
-	ChatName   string `json:"chat_name"`
-	SenderJID  string `json:"sender_jid"`
-	SenderName string `json:"sender_name"`
+	// Schema version of this record. Absent on older spools (v1); 2 adds
+	// sender/chat alt ids with provenance, quote id + author ids (never text),
+	// forward flag + channel, and edit records.
+	RecordVersion   int    `json:"record_version,omitempty"`
+	ID              string `json:"id"`
+	ChatJID         string `json:"chat_jid"`
+	ChatAltJID      string `json:"chat_alt_jid,omitempty"`
+	ChatAltSource   string `json:"chat_alt_source,omitempty"`
+	ChatName        string `json:"chat_name"`
+	SenderJID       string `json:"sender_jid"`
+	SenderAltJID    string `json:"sender_alt_jid,omitempty"`
+	SenderAltSource string `json:"sender_alt_source,omitempty"`
+	SenderName      string `json:"sender_name"`
 	// The sender's name as saved in this phone's contacts, which is what a
 	// chat export shows; absent for the owner and for a sender not saved.
-	SenderContactName    string            `json:"sender_contact_name,omitempty"`
-	FromMe               bool              `json:"from_me"`
-	Timestamp            string            `json:"timestamp"`
-	Text                 string            `json:"text"`
-	Mentions             map[string]string `json:"mentions,omitempty"`
-	PreviewTitle         string            `json:"preview_title,omitempty"`
-	PreviewDescription   string            `json:"preview_description,omitempty"`
-	PreviewURL           string            `json:"preview_url,omitempty"`
-	MediaType            string            `json:"media_type,omitempty"`
-	MediaPath            string            `json:"media_path,omitempty"`
-	MediaMime            string            `json:"media_mime,omitempty"`
-	MediaDurationSeconds uint32            `json:"media_duration_seconds,omitempty"`
-	MediaSizeBytes       int64             `json:"media_size_bytes,omitempty"`
-	DownloadStatus       string            `json:"download_status,omitempty"`
-	MediaKey             string            `json:"media_key,omitempty"`
-	MediaDirectPath      string            `json:"media_direct_path,omitempty"`
-	MediaFileSHA256      string            `json:"media_file_sha256,omitempty"`
-	MediaFileEncSHA256   string            `json:"media_file_enc_sha256,omitempty"`
-	MediaKeyTimestamp    int64             `json:"media_key_timestamp,omitempty"`
-	// Set by Olympus on a line it cleared as Secrets (live-connector.ts), so a
-	// replay of the line is judged Secrets again.
+	SenderContactName     string            `json:"sender_contact_name,omitempty"`
+	FromMe                bool              `json:"from_me"`
+	Timestamp             string            `json:"timestamp"`
+	Text                  string            `json:"text"`
+	Mentions              map[string]string `json:"mentions,omitempty"`
+	QuotedMessageID       string            `json:"quoted_message_id,omitempty"`
+	QuotedAuthorJID       string            `json:"quoted_author_jid,omitempty"`
+	QuotedAuthorAltJID    string            `json:"quoted_author_alt_jid,omitempty"`
+	QuotedAuthorAltSource string            `json:"quoted_author_alt_source,omitempty"`
+	Forwarded             bool              `json:"forwarded,omitempty"`
+	ForwardedChannelJID   string            `json:"forwarded_channel_jid,omitempty"`
+	ForwardedChannelName  string            `json:"forwarded_channel_name,omitempty"`
+	MessageKind           string            `json:"message_kind,omitempty"`
+	EditedTargetID        string            `json:"edited_target_id,omitempty"`
+	PreviewTitle          string            `json:"preview_title,omitempty"`
+	PreviewDescription    string            `json:"preview_description,omitempty"`
+	PreviewURL            string            `json:"preview_url,omitempty"`
+	MediaType             string            `json:"media_type,omitempty"`
+	MediaPath             string            `json:"media_path,omitempty"`
+	MediaMime             string            `json:"media_mime,omitempty"`
+	MediaDurationSeconds  uint32            `json:"media_duration_seconds,omitempty"`
+	MediaSizeBytes        int64             `json:"media_size_bytes,omitempty"`
+	DownloadStatus        string            `json:"download_status,omitempty"`
+	MediaKey              string            `json:"media_key,omitempty"`
+	MediaDirectPath       string            `json:"media_direct_path,omitempty"`
+	MediaFileSHA256       string            `json:"media_file_sha256,omitempty"`
+	MediaFileEncSHA256    string            `json:"media_file_enc_sha256,omitempty"`
+	MediaKeyTimestamp     int64             `json:"media_key_timestamp,omitempty"`
+	// Set by Olympus on a line it cleared as Secrets, so a replay of the line
+	// is judged Secrets again.
 	SecretRedacted bool `json:"secret_redacted,omitempty"`
 	// Reaction payload. Present only on media_type "reaction" lines, which stay
 	// empty-text records with every required field populated so an older
@@ -1109,47 +1130,7 @@ func reportFatal(fatalEvents chan<- string, reason string) {
 }
 
 func recordFromMessage(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, evt *events.Message) (spoolRecord, bool) {
-	text, mediaType, ok := classifyPayload(evt.Message)
-	if !ok {
-		return spoolRecord{}, false
-	}
-	text, mentions := resolveMessageMentions(ctx, client, evt.Message, text)
-	info := evt.Info
-	rec := spoolRecord{
-		ID:         string(info.ID),
-		ChatJID:    info.Chat.String(),
-		ChatName:   chatDisplayName(ctx, client, info.Chat),
-		SenderJID:  info.Sender.String(),
-		SenderName: info.PushName,
-		FromMe:     info.IsFromMe,
-		SenderContactName: func() string {
-			if info.IsFromMe {
-				return ""
-			}
-			return senderSavedName(ctx, client, info.Sender)
-		}(),
-		Timestamp: info.Timestamp.UTC().Format(time.RFC3339),
-		Text:      text,
-		Mentions:  mentions,
-		MediaType: mediaType,
-	}
-	rec.applyLinkPreview(evt.Message.GetExtendedTextMessage())
-	rec.applyReaction(evt.Message.GetReactionMessage())
-	if audio := evt.Message.GetAudioMessage(); audio != nil {
-		rec.applyAudioCapture(audioStore.capture(ctx, rec.ChatJID, rec.ID, audio))
-	}
-	// Pictures and videos are saved too, whatever their size, so the
-	// extraction factory can read them as their message's media.
-	if audioStore != nil {
-		if image := evt.Message.GetImageMessage(); image != nil && audioStore.images != nil {
-			rec.applyAudioCapture(audioStore.images.captureMedia(ctx, rec.ChatJID, rec.ID, image, 0))
-		} else if video := evt.Message.GetVideoMessage(); video != nil && audioStore.video != nil {
-			rec.applyAudioCapture(audioStore.video.captureMedia(ctx, rec.ChatJID, rec.ID, video, video.GetSeconds()))
-		} else if note := evt.Message.GetPtvMessage(); note != nil && audioStore.video != nil {
-			rec.applyAudioCapture(audioStore.video.captureMedia(ctx, rec.ChatJID, rec.ID, note, note.GetSeconds()))
-		}
-	}
-	return rec, true
+	return buildSpoolRecord(ctx, lookupsFromClient(ctx, client, nil), audioStore, evt)
 }
 
 func (rec *spoolRecord) applyLinkPreview(ext *waE2E.ExtendedTextMessage) {
@@ -1278,26 +1259,7 @@ func resolveMessageMentions(ctx context.Context, client *whatsmeow.Client, msg *
 }
 
 func mentionedJIDsFromMessage(msg *waE2E.Message) []string {
-	if msg == nil {
-		return nil
-	}
-	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		return ext.GetContextInfo().GetMentionedJID()
-	}
-	// A caption mentions people the same way a text message does.
-	switch {
-	case msg.GetImageMessage() != nil:
-		return msg.GetImageMessage().GetContextInfo().GetMentionedJID()
-	case msg.GetVideoMessage() != nil:
-		return msg.GetVideoMessage().GetContextInfo().GetMentionedJID()
-	case msg.GetPtvMessage() != nil:
-		return msg.GetPtvMessage().GetContextInfo().GetMentionedJID()
-	case msg.GetDocumentMessage() != nil:
-		return msg.GetDocumentMessage().GetContextInfo().GetMentionedJID()
-	case captionedDocument(msg) != nil:
-		return captionedDocument(msg).GetContextInfo().GetMentionedJID()
-	}
-	return nil
+	return messageContextInfo(msg).GetMentionedJID()
 }
 
 // captionedDocument is the document inside the wrapper WhatsApp uses for a

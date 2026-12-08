@@ -13,15 +13,23 @@ const MIME_MAP: Readonly<Partial<Record<MediaKind, string>>> = {
   audio: 'audio/ogg', image: 'image/jpeg', video: 'video/mp4', text: 'text/plain',
 };
 const MESSAGE_KINDS = new Set<MessageKind>(['message', 'reaction', 'edit', 'system']);
+// `quoted_text` is intentionally omitted: a quoted Secure message must not ride inside a reply.
 const PASS_META_KEYS = [
-  'quoted_text', 'mentions', 'preview_title', 'preview_description', 'media_type',
-  'media_duration_seconds', 'download_status', 'media_key', 'media_direct_path',
-  'media_file_sha256', 'media_file_enc_sha256', 'media_key_timestamp', 'edited_target_id',
-  'reaction_key', 'reaction_removed', 'reaction_target_id', 'reaction_sender_timestamp_ms',
+  'record_version', 'sender_alt_source', 'chat_alt_source', 'quoted_author_alt_source',
+  'forwarded_channel_jid', 'forwarded_channel_name', 'mentions', 'preview_title',
+  'preview_description', 'media_type', 'media_duration_seconds', 'download_status', 'media_key',
+  'media_direct_path', 'media_file_sha256', 'media_file_enc_sha256', 'media_key_timestamp',
+  'edited_target_id', 'reaction_key', 'reaction_removed', 'reaction_target_id',
+  'reaction_sender_timestamp_ms',
+] as const;
+const PASS_JID_KEYS = [
+  'chat_alt_jid', 'quoted_author_jid', 'quoted_author_alt_jid', 'reaction_target_chat_jid',
+] as const;
+const FWD_KEYS = [
+  'forwarded_from', 'forwarded', 'is_forwarded', 'forwarded_channel_name', 'forwarded_channel_jid',
 ] as const;
 
 export type RawBridgeEvent = Readonly<Record<string, unknown>> & { id: string; chat_jid: string };
-
 export const nonEmpty = (v: unknown): string | undefined =>
   typeof v === 'string' && v.trim() ? v.trim() : undefined;
 export const verbatimTitle = (v: unknown): string | undefined =>
@@ -49,15 +57,12 @@ const convKind = (j: string): ConversationKind =>
   isGroupJid(j) ? 'group' : isChannelJid(j) ? 'channel' : 'dm';
 const unsavedLidLabel = (lid: string): string =>
   `Unsaved WhatsApp contact ·${/\d{1,4}$/.exec(lid.slice(0, lid.indexOf('@')))?.[0] ?? lid}`;
-const cleanName = (raw: unknown): string | null => {
-  const s = nonEmpty(raw);
-  return s && !JID_LIKE_RE.test(s) ? s : null;
-};
+const cleanName = (raw: unknown): string | null =>
+  nonEmpty(raw) && !JID_LIKE_RE.test(nonEmpty(raw)!) ? nonEmpty(raw)! : null;
 const toPhoneJid = (raw: unknown): string => {
-  const norm = normalizeJid(raw);
-  if (isPhoneJid(norm)) return norm;
-  const digits = norm.replace(/^\+/, '');
-  return /^\d+$/.test(digits) ? `${digits}@s.whatsapp.net` : '';
+  const n = normalizeJid(raw);
+  return isPhoneJid(n) ? n : /^\d+$/.test(n.replace(/^\+/, ''))
+    ? `${n.replace(/^\+/, '')}@s.whatsapp.net` : '';
 };
 const sortedEntries = (entries: Iterable<[string, string]>): Record<string, string> =>
   Object.fromEntries([...entries].sort(([a], [b]) => a.localeCompare(b)));
@@ -70,14 +75,12 @@ export class LidDirectory {
       if (typeof v === 'string') this.learnPair(k, v);
     }
     for (const [k, v] of Object.entries(asRecord(dmIds) ?? {})) {
-      const nk = normalizeJid(k);
-      const nv = normalizeJid(v);
+      const [nk, nv] = [normalizeJid(k), normalizeJid(v)];
       if (nk && nv) this.dmConvIds.set(nk, nv);
     }
   }
   learnPair(a: unknown, b: unknown): void {
-    const na = normalizeJid(a);
-    const nb = normalizeJid(b);
+    const [na, nb] = [normalizeJid(a), normalizeJid(b)];
     const [lid, other] = isLidJid(na) ? [na, nb] : isLidJid(nb) ? [nb, na] : ['', ''];
     const pn = lid ? toPhoneJid(other) : '';
     if (!lid || !pn) return;
@@ -87,8 +90,10 @@ export class LidDirectory {
   learnFromEvent(evt: RawBridgeEvent): void {
     const sender = normalizeJid(evt['sender_jid']);
     const chat = normalizeJid(evt['chat_jid']);
-    const refs = [evt['sender_phone_jid'], evt['sender_alt_jid'], evt['sender_lid']];
+    const refs = [evt['sender_alt_jid'], evt['sender_phone_jid'], evt['sender_lid']];
     for (const ref of refs) this.learnPair(sender, ref);
+    if (isUserJid(chat)) this.learnPair(chat, evt['chat_alt_jid']);
+    this.learnPair(evt['quoted_author_jid'], evt['quoted_author_alt_jid']);
     if (evt['from_me'] !== true && isUserJid(chat)) {
       this.learnPair(sender, chat);
       for (const ref of refs) this.learnPair(chat, ref);
@@ -135,67 +140,68 @@ export function parseSpoolFileListing(bodyText: string): readonly string[] {
     .sort((a, b) => a.localeCompare(b));
 }
 
-export function parseSpoolLines(lines: readonly string[]): readonly RawBridgeEvent[] {
-  const events: RawBridgeEvent[] = [];
-  for (const rawLine of lines) {
-    const rec = parseJsonObject(rawLine.trim());
-    if (nonEmpty(rec['id']) && nonEmpty(rec['chat_jid'])) events.push(rec as RawBridgeEvent);
-  }
-  return events;
-}
+export const parseSpoolLines = (lines: readonly string[]): readonly RawBridgeEvent[] =>
+  lines
+    .map((raw) => parseJsonObject(raw.trim()))
+    .filter((r): r is RawBridgeEvent => Boolean(nonEmpty(r['id']) && nonEmpty(r['chat_jid'])));
 
 function buildSenderFact(
   evt: RawBridgeEvent, lids: LidDirectory, selfJid: string, selfLid: string, redact: boolean,
 ) {
   const isFromMe = evt['from_me'] === true;
-  const chatJid = normalizeJid(evt['chat_jid']);
-  const rawSender = normalizeJid(evt['sender_jid']);
-  const effective = isUserJid(rawSender)
-    ? rawSender
-    : isFromMe ? (selfJid || selfLid) : isUserJid(chatJid) ? chatJid : '';
-  const rawPhone = isPhoneJid(effective) ? effective : toPhoneJid(evt['sender_phone_jid']);
-  const rawLid = isLidJid(effective) ? effective : normalizeJid(evt['sender_lid']);
+  const [rawSender, chatJid] = [normalizeJid(evt['sender_jid']), normalizeJid(evt['chat_jid'])];
+  const eff = isUserJid(rawSender)
+    ? rawSender : isFromMe ? (selfJid || selfLid) : isUserJid(chatJid) ? chatJid : '';
+  const [alt, altSrc] = [normalizeJid(evt['sender_alt_jid']), nonEmpty(evt['sender_alt_source'])];
+  const altReason = altSrc ? `whatsapp_alt_${altSrc}` : 'whatsapp_lid_map';
+  const initPn = isPhoneJid(eff)
+    ? eff : isPhoneJid(alt) ? alt : toPhoneJid(evt['sender_phone_jid']);
+  const rawLid = isLidJid(eff) ? eff : isLidJid(alt) ? alt : normalizeJid(evt['sender_lid']);
   const initLid = isLidJid(rawLid) ? rawLid : '';
-  const selfP = isFromMe && isPhoneJid(selfJid) ? selfJid : '';
-  const selfL = isFromMe && isLidJid(selfLid) ? selfLid : '';
-  const phoneJid = rawPhone || lids.counterpartFor(initLid) || selfP;
-  const lidJid = initLid || lids.counterpartFor(phoneJid) || selfL;
-
-  const contact = cleanName(evt['sender_contact_name']);
-  const profile = cleanName(evt['sender_name']);
+  const phoneJid = initPn || lids.counterpartFor(initLid)
+    || (isFromMe && isPhoneJid(selfJid) ? selfJid : '');
+  const lidJid = initLid || lids.counterpartFor(phoneJid)
+    || (isFromMe && isLidJid(selfLid) ? selfLid : '');
+  const [contact, profile] = [cleanName(evt['sender_contact_name']), cleanName(evt['sender_name'])];
   const phone = phoneFromJid(phoneJid);
-  const raw = phone ?? (lidJid ? unsavedLidLabel(lidJid) : effective || 'WhatsApp System');
+  const raw = phone ?? (lidJid ? unsavedLidLabel(lidJid) : eff || 'WhatsApp System');
   const bestName = contact ?? profile ?? raw;
   const bestSrc: IdentityNameSource = contact ? 'contact' : profile ? 'profile' : 'raw';
-  const distinctProfile = profile && profile !== bestName ? profile : null;
-  const phoneReason = isLidJid(effective) ? 'whatsapp_lid_map' : 'whatsapp_phone_jid';
-
+  const distinctProf = profile && profile !== bestName ? profile : null;
+  const pnReason = isPhoneJid(eff)
+    ? 'whatsapp_phone_jid' : isPhoneJid(alt) ? altReason : 'whatsapp_lid_map';
+  const lidReason = isLidJid(eff)
+    ? 'whatsapp_lid' : isLidJid(alt) ? altReason : 'whatsapp_lid_map';
   const identities: NormalizedSenderIdentity[] = [];
-  let profileUsed = bestSrc === 'profile';
+  let profUsed = bestSrc === 'profile';
   const pushId = (kind: IdentityKind, value: string, allowProf: boolean, reason: string) => {
-    const useProf = allowProf && Boolean(distinctProfile) && !profileUsed;
-    if (useProf) profileUsed = true;
+    const useProf = allowProf && Boolean(distinctProf) && !profUsed;
+    if (useProf) profUsed = true;
     identities.push({
-      kind, value_norm: value, display_name: useProf ? distinctProfile! : bestName,
+      kind, value_norm: value, display_name: useProf ? distinctProf! : bestName,
       name_source: useProf ? 'profile' : bestSrc, link_reason: reason,
     });
   };
-  if (phone) pushId('phone', phone, false, phoneReason);
-  if (lidJid) {
-    pushId('whatsapp_lid', lidJid, Boolean(phone), phone ? 'whatsapp_lid_map' : 'whatsapp_lid');
-  }
-  if (phoneJid) pushId('provider_id', phoneJid, true, phoneReason);
+  if (phone) pushId('phone', phone, false, pnReason);
+  if (lidJid) pushId('whatsapp_lid', lidJid, Boolean(phone), lidReason);
+  if (phoneJid) pushId('provider_id', phoneJid, true, pnReason);
   if (identities.length === 0) {
-    const sys = !effective;
+    const sys = !eff;
     identities.push({
-      kind: 'provider_id', value_norm: sys ? 'system@whatsapp' : effective,
+      kind: 'provider_id', value_norm: sys ? 'system@whatsapp' : eff,
       display_name: sys ? 'WhatsApp System' : bestName, name_source: sys ? 'raw' : bestSrc,
       ...(sys ? { is_shared: true } : {}), link_reason: sys ? 'whatsapp_system' : 'whatsapp_jid',
     });
   }
-  const hasFwd = evt['forwarded'] === true || evt['is_forwarded'] === true;
-  const fwd = nonEmpty(evt['forwarded_from']) ?? (hasFwd ? FORWARDED_ORIGIN_UNKNOWN : undefined);
-  const quoted = nonEmpty(evt['quoted_author']);
+  const fwdDirect = nonEmpty(evt['forwarded_from'])
+    ?? nonEmpty(evt['forwarded_channel_name']) ?? nonEmpty(evt['forwarded_channel_jid']);
+  const fwdFlag = evt['forwarded'] === true || evt['is_forwarded'] === true;
+  const fwd = fwdDirect ?? (fwdFlag ? FORWARDED_ORIGIN_UNKNOWN : undefined);
+  const qJid = normalizeJid(evt['quoted_author_jid']);
+  const qAlt = qJid
+    ? (normalizeJid(evt['quoted_author_alt_jid']) || lids.counterpartFor(qJid) || '') : '';
+  const quoted = nonEmpty(evt['quoted_author'])
+    ?? (qJid ? (phoneFromJid(qJid) ?? phoneFromJid(qAlt) ?? qJid) : undefined);
   return {
     sender: {
       identities, is_from_me: isFromMe,
@@ -207,11 +213,11 @@ function buildSenderFact(
   };
 }
 
-function parseTimestamp(ts: unknown): number | null {
-  if (typeof ts === 'number') return Number.isFinite(ts) ? ts : null;
-  const ms = typeof ts === 'string' && ts.trim() ? Date.parse(ts) : NaN;
+const parseTimestamp = (ts: unknown): number | null => {
+  const ms = typeof ts === 'number'
+    ? ts : (typeof ts === 'string' && ts.trim() ? Date.parse(ts) : NaN);
   return Number.isFinite(ms) ? ms : null;
-}
+};
 
 export function normalizeBridgeEvents(
   events: readonly RawBridgeEvent[],
@@ -222,8 +228,7 @@ export function normalizeBridgeEvents(
 ): { conversations: readonly NormalizedConversation[]; items: readonly NormalizedItem[] } {
   for (const evt of events) {
     opts.lids.learnFromEvent(evt);
-    const chat = normalizeJid(evt.chat_jid);
-    const title = verbatimTitle(evt['chat_name']);
+    const [chat, title] = [normalizeJid(evt.chat_jid), verbatimTitle(evt['chat_name'])];
     if (chat && title !== undefined) opts.groupNames.set(chat, title);
   }
   type Acc = {
@@ -251,17 +256,17 @@ export function normalizeBridgeEvents(
     const mediaKind: MediaKind =
       isSecret || messageKind === 'reaction' ? 'text' : (MEDIA_KIND_MAP[mediaType] ?? 'text');
     const isDeleted = !isSecret && (
-      evt['deleted'] === true || evt['revoked'] === true || evt['status'] === 'deleted' ||
-      (messageKind === 'reaction' && evt['reaction_removed'] === true)
+      evt['deleted'] === true || evt['revoked'] === true || evt['status'] === 'deleted'
+      || (messageKind === 'reaction' && evt['reaction_removed'] === true)
     );
     const rawEventId = evt.id.trim();
     const externalId = messageKind === 'edit' && editedTarget ? editedTarget : rawEventId;
-    const knownTitle = opts.groupNames.get(chatJid) ?? opts.groupNames.get(rawChat) ??
-      (peer ? opts.groupNames.get(peer) : undefined) ?? rawTitle ?? '';
+    const knownTitle = opts.groupNames.get(chatJid) ?? opts.groupNames.get(rawChat)
+      ?? (peer ? opts.groupNames.get(peer) : undefined) ?? rawTitle ?? '';
     const dmPeer = !sender.is_from_me && !isGroupJid(chatJid)
       ? (names.contact ?? names.profile ?? names.raw) : '';
-    const fallback = phoneFromJid(chatJid) ?? (peer ? phoneFromJid(peer) : null) ??
-      (isLidJid(chatJid) ? unsavedLidLabel(chatJid) : chatJid);
+    const fallback = phoneFromJid(chatJid) ?? (peer ? phoneFromJid(peer) : null)
+      ?? (isLidJid(chatJid) ? unsavedLidLabel(chatJid) : chatJid);
     const conv = convMap.get(chatJid) ?? {
       kind: convKind(chatJid), title: knownTitle || dmPeer || fallback,
       lastItemAt: authoredAt, participants: new Map(),
@@ -297,22 +302,23 @@ export function normalizeBridgeEvents(
       : text.length > 0 ? text : null;
     const localPath = nonEmpty(evt['media_path']);
     const size = evt['media_size_bytes'];
-    const defMime = MIME_MAP[mediaKind] ?? 'application/octet-stream';
-    const attachmentRef: NormalizedAttachmentRef | undefined = !isDeleted && localPath
-      ? {
-          local_path: localPath, mime_type: nonEmpty(evt['media_mime']) ?? defMime,
-          ...(typeof size === 'number' && size > 0 ? { size_bytes: size } : {}),
-        }
-      : undefined;
+    const attachmentRef: NormalizedAttachmentRef | undefined = !isDeleted && localPath ? {
+      local_path: localPath,
+      mime_type: nonEmpty(evt['media_mime']) ?? MIME_MAP[mediaKind] ?? 'application/octet-stream',
+      ...(typeof size === 'number' && size > 0 ? { size_bytes: size } : {}),
+    } : undefined;
+    const quotedId = nonEmpty(evt['quoted_message_id']) ?? nonEmpty(evt['reply_to_id']);
     const reactTo = messageKind === 'reaction' ? nonEmpty(evt['reaction_target_id']) : undefined;
-    const rawTargets = [reactTo, nonEmpty(evt['reply_to_id'])];
-    const replyTargets = [...new Set(rawTargets.filter((v): v is string => Boolean(v)))];
-    const fwdVals = [evt['forwarded_from'], evt['forwarded'], evt['is_forwarded']];
-    const noEdit = evt['message_kind'] === undefined && mediaType !== 'reaction' && !editedTarget;
+    const replyTargets = [...new Set([reactTo, quotedId].filter((v): v is string => Boolean(v)))];
+    const isV2 = typeof evt['record_version'] === 'number' && evt['record_version'] >= 2;
+    const hasFwd = FWD_KEYS.some((k) => evt[k] !== undefined);
+    const hasEdit =
+      evt['message_kind'] !== undefined || mediaType === 'reaction' || Boolean(editedTarget);
     const unknownFacts = [
-      fwdVals.every((v) => v === undefined) ? 'forwarded_from' : '',
-      evt['quoted_author'] === undefined ? 'quoted_author' : '',
-      noEdit ? 'edit_state' : '', unmappedLid ? 'sender_phone_jid' : '',
+      !isV2 && !hasFwd ? 'forwarded_from' : '',
+      isV2 ? (quotedId && !sender.quoted_author ? 'quoted_author' : '')
+        : (!sender.quoted_author ? 'quoted_author' : ''),
+      !isV2 && !hasEdit ? 'edit_state' : '', unmappedLid ? 'sender_phone_jid' : '',
     ].filter(Boolean);
     const metadata: Record<string, unknown> = {
       sender_names: names,
@@ -320,12 +326,8 @@ export function normalizeBridgeEvents(
       ...(messageKind === 'edit' && editedTarget && editedTarget !== rawEventId
         ? { edit_event_id: rawEventId } : {}),
     };
-    for (const key of PASS_META_KEYS) {
-      if (evt[key] !== undefined && evt[key] !== '') metadata[key] = evt[key];
-    }
-    if (nonEmpty(evt['reaction_target_chat_jid'])) {
-      metadata['reaction_target_chat_jid'] = normalizeJid(evt['reaction_target_chat_jid']);
-    }
+    for (const k of PASS_META_KEYS) if (evt[k] !== undefined && evt[k] !== '') metadata[k] = evt[k];
+    for (const k of PASS_JID_KEYS) if (nonEmpty(evt[k])) metadata[k] = normalizeJid(evt[k]);
     const url = nonEmpty(evt['preview_url']);
     items.push({
       ...base, body_text: bodyText, metadata,
