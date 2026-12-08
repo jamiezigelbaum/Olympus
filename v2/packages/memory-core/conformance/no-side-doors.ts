@@ -29,6 +29,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   getConversationWindow: true,
   getChunksForItem: true,
   searchFts: true,
+  searchVectors: true,
   searchNames: true,
   getReplyEdges: true,
   getItemAttachments: true,
@@ -49,6 +50,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   // Owner rules
   upsertOwnerRule: true,
   deleteOwnerRule: true,
+  undoOwnerRuleChange: true,
   listOwnerRules: true,
   // Derived queue
   nextPendingWork: true,

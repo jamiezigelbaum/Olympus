@@ -5,10 +5,10 @@
 //   bun scripts/check-boundaries.ts [--root <v2-dir>] [--asks <file>] [--checksums <file>]
 //   bun scripts/check-boundaries.ts --self-test
 
-import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
+import { checkChecksums } from './check-boundaries-checksums.ts';
 import {
   BUILTIN_SQLITE_DRIVER_PACKAGES,
   SQL_DRIVER_PACKAGES,
@@ -19,8 +19,10 @@ import {
   isEnvRoot,
   isModuleSpecifierNode,
   isSafeNumericLiteral,
+  isUnitTestFile,
   lineOf,
   matchedMethodReference,
+  matchedStoreInternalImport,
   moduleReExportsStorage,
   parseSourceFile,
   resolveExistingRelFile,
@@ -87,7 +89,11 @@ const BANNED_OLD_PATTERNS: readonly { readonly regex: RegExp; readonly label: st
 
 const ALLOWED_ENV_VARS = new Set(['OLYMPUS_DATA_DIR', 'OLYMPUS_PORT']);
 const IMPORT_SETTLED_METHODS = new Set(['importSettledItem']);
-const OWNER_RULE_WRITE_METHODS = new Set(['upsertOwnerRule', 'deleteOwnerRule']);
+const OWNER_RULE_WRITE_METHODS = new Set([
+  'upsertOwnerRule',
+  'deleteOwnerRule',
+  'undoOwnerRuleChange',
+]);
 const CLASSIFIER_NAMES = new Set([
   'classifyQuestion',
   'questionClassifier',
@@ -250,64 +256,6 @@ function collectAskStrings(asksPath: string): string[] {
     if (cleaned.length >= 16) asks.push(cleaned);
   }
   return [...new Set(asks)];
-}
-
-function checkChecksums(
-  rootDir: string,
-  checksumsPath: string,
-  add: (rule: number, path: string, line: number, reason: string) => void,
-): void {
-  if (!existsSync(checksumsPath)) {
-    add(10, checksumsPath, 1, 'checksums manifest file does not exist');
-    return;
-  }
-  const rawChecksums = readFileSync(checksumsPath, 'utf8').trim();
-  const expectedEntries: [string, string][] = [];
-  let manifestBad = rawChecksums.length === 0;
-  if (!manifestBad && rawChecksums.startsWith('{')) {
-    try {
-      const obj = JSON.parse(rawChecksums) as unknown;
-      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-        manifestBad = true;
-      } else {
-        for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-          if (typeof v !== 'string' || !/^[a-f0-9]{64}$/i.test(v)) {
-            manifestBad = true;
-            break;
-          }
-          expectedEntries.push([k, v.toLowerCase()]);
-        }
-      }
-    } catch {
-      manifestBad = true;
-    }
-  } else if (!manifestBad) {
-    for (const line of rawChecksums.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const m = /^([a-f0-9]{64})\s+\*?(.+)$/i.exec(trimmed);
-      if (!m) {
-        manifestBad = true;
-        break;
-      }
-      expectedEntries.push([m[2]!.trim(), m[1]!.toLowerCase()]);
-    }
-  }
-  if (manifestBad || expectedEntries.length === 0) {
-    add(10, checksumsPath, 1, 'checksums manifest is empty or malformed');
-    return;
-  }
-  for (const [relTarget, expectedSha] of expectedEntries) {
-    const absTarget = resolve(rootDir, relTarget);
-    if (!existsSync(absTarget) || !statSync(absTarget).isFile()) {
-      add(10, relTarget, 1, 'protected file is missing');
-      continue;
-    }
-    const actualSha = createHash('sha256').update(readFileSync(absTarget)).digest('hex');
-    if (actualSha !== expectedSha) {
-      add(10, relTarget, 1, `protected-file checksum mismatch (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`);
-    }
-  }
 }
 
 export function runChecks(options: CheckOptions): CheckReport {
@@ -475,8 +423,29 @@ export function runChecks(options: CheckOptions): CheckReport {
           edge.kind !== 'export' &&
           edge.specifier !== null &&
           BUILTIN_SQLITE_DRIVER_PACKAGES.has(edge.specifier);
-        if (!inStore && edge.specifier && SQL_DRIVER_PACKAGES.has(edge.specifier) && !allowedBuiltinSqliteDriver) {
-          add(3, rel, edge.line, `imports SQL driver "${edge.specifier}" outside memory-core/src/store/**`);
+        if (
+          !inStore &&
+          edge.specifier &&
+          SQL_DRIVER_PACKAGES.has(edge.specifier) &&
+          !allowedBuiltinSqliteDriver
+        ) {
+          add(
+            3,
+            rel,
+            edge.line,
+            `imports SQL driver "${edge.specifier}" outside memory-core/src/store/**`,
+          );
+        }
+        if (!inStore && !isUnitTestFile(rel) && !isChecker && edge.specifier) {
+          const internalMod = matchedStoreInternalImport(rootDir, rel, edge.specifier);
+          if (internalMod !== null) {
+            add(
+              3,
+              rel,
+              edge.line,
+              `imports store internal "${internalMod}" outside memory-core/src/store/**`,
+            );
+          }
         }
         if (!allowElevatedScope && !inCoreIndex) {
           for (const b of edge.namedBindings) {

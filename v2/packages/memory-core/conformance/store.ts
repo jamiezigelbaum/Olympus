@@ -3,8 +3,13 @@
 
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import type { SecretScreen, SecretScreenInput, SecretScreenResult } from '../src/contracts/secret-screen.ts';
-import type { Store, UpsertChunkInput, UpsertItemInput } from '../src/contracts/store.ts';
-import { DEFAULT_LIMITS, type Limits } from '../src/limits.ts';
+import type {
+  Store,
+  StoreDeps,
+  UpsertChunkInput,
+  UpsertItemInput,
+} from '../src/contracts/store.ts';
+import { DEFAULT_LIMITS } from '../src/limits.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
@@ -15,15 +20,23 @@ import {
 } from '../src/types.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
 import { registerStoreEditsConformance } from './store-edits-reactions.ts';
-import { registerStoreIsolationConformance, type ScopedVectorSearch, type StoreConformanceOptions } from './store-isolation.ts';
+import { registerStoreIsolationConformance } from './store-isolation.ts';
+import { registerStoreMembersConformance } from './store-members.ts';
 import { registerStorePagingConformance } from './store-paging.ts';
+import {
+  assertStoreModuleExports,
+  collectStoreModuleExportIssues,
+  registerStoreWallsConformance,
+  runStoreExportsConformance,
+} from './store-walls.ts';
 
-export type { ScopedVectorSearch, StoreConformanceOptions };
+export {
+  assertStoreModuleExports,
+  collectStoreModuleExportIssues,
+  runStoreExportsConformance,
+};
 
-export interface StoreFactoryOptions {
-  readonly secretScreen: SecretScreen;
-  readonly limits: Limits;
-}
+export type StoreFactoryOptions = StoreDeps;
 
 export type StoreFactory = (
   dataDir: string,
@@ -91,7 +104,7 @@ async function settlePrivateViaJudge(store: Store, itemId: string, bodyHash: str
   expect(verdict.tier_source).toBe('judge');
 }
 
-export function runStoreConformance(makeStore: StoreFactory, label = 'Store', conformanceOptions?: StoreConformanceOptions): void {
+export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): void {
   const makeOptions = (): StoreFactoryOptions => ({
     secretScreen: createScriptedSecretScreen(),
     limits: Object.freeze({ ...DEFAULT_LIMITS }),
@@ -253,6 +266,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store', co
             chunks: [makeChunk('stale chunk', 'ch-stale')],
           });
           expect(staleChunks.applied).toBe(false);
+          expect(staleChunks.reason).toBe('stale_body');
 
           const goodChunks = await store.replaceChunks({
             item_id: doc.item_id,
@@ -529,7 +543,15 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store', co
             await expect(store.countItems(forged, {})).rejects.toThrow();
             await expect(store.getConversationWindow(forged, 'c1', 10)).rejects.toThrow();
             await expect(store.getChunksForItem(forged, secureWrite.item_id)).rejects.toThrow();
-            await expect(store.searchFts(forged, { query: 'CONFIDENTIAL_CLAUSE_ALPHA', limit: 10 })).rejects.toThrow();
+            await expect(
+              store.searchFts(forged, { query: 'CONFIDENTIAL_CLAUSE_ALPHA', limit: 10 }),
+            ).rejects.toThrow();
+            await expect(
+              store.searchVectors(forged, {
+                vector: new Float32Array([1, 0, 0, 0]),
+                limit: 10,
+              }),
+            ).rejects.toThrow();
             await expect(store.searchNames(forged, 'Secure')).rejects.toThrow();
             await expect(store.getReplyEdges(forged, [secureWrite.item_id])).rejects.toThrow();
             await expect(store.getItemAttachments(forged, [secureWrite.item_id])).rejects.toThrow();
@@ -548,6 +570,8 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store', co
           });
           const privHit = ftsPriv.hits.find((h) => h.item_id === secureWrite.item_id);
           expect(privHit).toBeDefined();
+          expect(privHit?.content_withheld).toBe(true);
+          expect(privHit?.heading).toBeNull();
           expect(privHit?.snippet).toBeNull();
 
           const readSec = await store.getItem(elevatedScope, secureWrite.item_id);
@@ -560,6 +584,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store', co
           });
           const secHit = ftsSec.hits.find((h) => h.item_id === secureWrite.item_id);
           expect(secHit).toBeDefined();
+          expect(secHit?.content_withheld).toBe(false);
           expect(secHit?.snippet).not.toBeNull();
         } finally {
           await store.close();
@@ -706,85 +731,12 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store', co
       });
     });
 
-    test('R10 & projections: reply edges compute effective tier; listMatchingItemIds filters; ScopedItem projects sender/folder/conversation', async () => {
-      await withTempDir('olympus-store-r10-', async (dir) => {
-        const store = await makeStore(dir, makeOptions());
-        try {
-          const accountId = await seedAccount(store);
-          const conv = await store.upsertConversation({
-            account_id: accountId,
-            external_id: 'conv-1',
-            kind: 'group',
-            title: 'Project Chat',
-          });
-          const folder = await store.upsertFolder({
-            account_id: accountId,
-            external_id: 'fld-work',
-            grouping_kind: 'folder',
-            name: 'Work',
-          });
-          const person = await store.upsertPerson({ display_name: 'Maya Lin', is_exchanged: true });
-          const identity = await store.upsertIdentity({
-            person_id: person.id,
-            kind: 'email',
-            value_norm: 'maya@example.test',
-            display_name: 'Maya Lin',
-            name_source: 'contact',
-            link_reason: 'exact_email',
-            source: 'synthetic-source',
-          });
-
-          const parent = await store.upsertItem({
-            account_id: accountId,
-            source: 'synthetic-source',
-            external_id: 'msg-parent',
-            conversation_id: conv.id,
-            sender_identity_id: identity.id,
-            media_kind: 'text',
-            body_text: 'Parent secure message',
-            body_hash: 'h-parent',
-            saved_at: Date.UTC(2026, 0, 7),
-            extract_status: 'ready',
-            folder_ids: [folder.id],
-          });
-          const child = await store.upsertItem({
-            account_id: accountId,
-            source: 'synthetic-source',
-            external_id: 'msg-child',
-            conversation_id: conv.id,
-            media_kind: 'text',
-            body_text: 'Public reply',
-            body_hash: 'h-child',
-            saved_at: Date.UTC(2026, 0, 8),
-            extract_status: 'ready',
-            reply_to_external_ids: ['msg-parent'],
-          });
-          await settlePrivateViaJudge(store, child.item_id, 'h-child');
-
-          const scope = createPrivateReadScope('conformance-r10');
-          const edges = await store.getReplyEdges(scope, [child.item_id]);
-          const edge = edges.find((e) => e.src_id === child.item_id && e.dst_id === parent.item_id);
-          expect(edge?.effective_tier).toBe(LEVEL_SECURE);
-          expect(edge?.content_withheld).toBe(true);
-
-          const projected = await store.getItem(scope, parent.item_id);
-          expect(projected?.conversation_title).toBe('Project Chat');
-          expect(projected?.folder_names).toContain('Work');
-          expect(projected?.resolved_sender?.display_name).toBe('Maya Lin');
-
-          const folderIds = await store.listMatchingItemIds(scope, { folder: 'Work' });
-          expect(folderIds.has(parent.item_id)).toBe(true);
-          expect(folderIds.has(child.item_id)).toBe(false);
-        } finally {
-          await store.close();
-        }
-      });
-    });
-
     const shared = { makeStore, makeOptions, seedAccount, settlePrivateViaJudge, makeChunk };
     registerStorePagingConformance(shared);
     registerStoreAttachmentsConformance(shared);
     registerStoreEditsConformance(shared);
-    registerStoreIsolationConformance({ ...shared, label, conformanceOptions });
+    registerStoreIsolationConformance({ ...shared, label });
+    registerStoreMembersConformance(shared);
+    registerStoreWallsConformance(shared);
   });
 }

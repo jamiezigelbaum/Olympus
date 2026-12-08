@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { CheckOptions, CheckReport } from './check-boundaries.ts';
+import { runAmendment9SelfTests } from './check-boundaries-selftest-a9.ts';
 
 function writeFixture(baseDir: string, relPath: string, content: string): void {
   const full = join(baseDir, relPath);
@@ -750,6 +751,10 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
           report.breaches,
         );
       }
+    }
+
+    if (!runAmendment9SelfTests({ tempRoot, makeCleanTree, writeFixture, runChecks })) {
+      ok = false;
     }
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });

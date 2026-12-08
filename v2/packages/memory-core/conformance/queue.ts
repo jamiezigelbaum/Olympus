@@ -18,8 +18,11 @@ import type {
   SourceFreshnessErrorCode,
 } from '../src/contracts/queue.ts';
 import type { SortStage } from '../src/contracts/sort-stage.ts';
-import type { RecordJudgeVerdictInput, RecordWorkFailureInput, Store } from '../src/contracts/store.ts';
-import type { VectorIndex } from '../src/contracts/vector-index.ts';
+import type {
+  RecordJudgeVerdictInput,
+  RecordWorkFailureInput,
+  Store,
+} from '../src/contracts/store.ts';
 import { DEFAULT_LIMITS, type Limits } from '../src/limits.ts';
 import {
   LEVEL_PRIVATE,
@@ -33,7 +36,6 @@ import { registerQueueStageConformance } from './queue-stages.ts';
 export interface QueueConformanceHarness {
   readonly store: Store;
   readonly createQueue: CreateQueue;
-  readonly vectorIndex: VectorIndex;
   readonly credentialStore: CredentialStore;
   readonly cleanup?: () => void | Promise<void>;
 }
@@ -136,7 +138,6 @@ function buildDeps(
   return {
     store: overrides.store ?? harness.store,
     models: overrides.models ?? makeNoopModelRouter(),
-    vectorIndex: overrides.vectorIndex ?? harness.vectorIndex,
     extractors: overrides.extractors ?? [],
     sortStage: overrides.sortStage,
     connectorRegistry:
