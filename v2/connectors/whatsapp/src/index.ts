@@ -1,167 +1,254 @@
-import {
-  DEFAULT_LIMITS, type AuthBeginResult, type AuthCompleteInput, type AuthSessionState, type Connector,
-  type ConnectorAccountIdentity, type ConnectorContext, type ConnectorSyncResult, type CustomSessionContext,
-  type CustomSessionStore, type SourceDescriptor,
+import type {
+  AuthBeginResult, AuthCompleteInput, AuthSessionState, Connector, ConnectorAccountIdentity,
+  ConnectorContext, ConnectorHttpResponse, ConnectorSyncResult, CustomSessionContext,
+  CustomSessionStore, SourceDescriptor,
 } from '@olympus/memory-core';
-import { LidDirectory, nonEmpty, normalizeJid } from './jids.ts';
-import { normalizeBridgeEvents, parseJsonObject, parseSpoolPayload } from './normalize.ts';
+import {
+  LidDirectory, asRecord, nonEmpty, normalizeBridgeEvents, normalizeJid, parseJsonObject,
+  parseSpoolFileListing, parseSpoolLines, verbatimTitle,
+} from './normalize.ts';
 
-export const WHATSAPP_SOURCE_ID = 'whatsapp';
-export const WHATSAPP_MESSAGES_PART_ID = 'messages';
-export const DEFAULT_BRIDGE_BASE_URL = 'http://127.0.0.1/bridge/whatsapp';
-export const WHATSAPP_LOGO_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 0 0-7.8 13.5L3 21l4.7-1.2A9 9 0 1 0 12 3Z"/><path d="M9.5 8.8c.2-.4.4-.4.7-.4h.5c.2 0 .4.1.5.4l.7 1.6c.1.2.1.4-.1.6l-.5.6c-.1.1-.2.3-.1.5.4.8 1.2 1.6 2 2 .2.1.4 0 .5-.1l.6-.5c.2-.2.4-.2.6-.1l1.6.7c.3.1.4.3.4.5v.5c0 .3 0 .5-.4.7-.6.3-1.7.5-3.1-.1-1.6-.7-3.4-2.5-4.1-4.1-.6-1.4-.4-2.5-.1-3.1Z"/></svg>';
-
-export interface WhatsAppConnectorOptions { readonly bridgeBaseUrl?: string }
-
+export const DEFAULT_STATE_DIR_URL = 'file:///whatsapp-live';
+export type WhatsAppConnectorOptions = { readonly stateDirUrl?: string };
 export const WHATSAPP_DESCRIPTOR: SourceDescriptor = {
-  sourceId: WHATSAPP_SOURCE_ID, displayName: 'WhatsApp', logoSvg: WHATSAPP_LOGO_SVG,
+  sourceId: 'whatsapp', displayName: 'WhatsApp',
+  logoSvg:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">' +
+    '<path stroke="currentColor" d="M12 3a9 9 0 0 0-7.8 13.5L3 21l4.7-1.2A9 9 0 1 0 12 3Z"/></svg>',
   auth: { kind: 'custom_session', label: 'WhatsApp Linked Device (QR)' },
-  capabilities: { folders: false, conversations: true, labels: false, senders: true, media: true, children: true },
+  capabilities: {
+    folders: false, conversations: true, labels: false, senders: true, media: true, children: true,
+  },
   ruleGroupings: ['source', 'account', 'conversation', 'person'],
-  parts: [{ partId: WHATSAPP_MESSAGES_PART_ID, displayName: 'Messages', recordKind: 'text', freshness: { mode: 'interval', intervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' }, costModel: { kind: 'free' } }],
+  parts: [{
+    partId: 'messages', displayName: 'Messages', recordKind: 'text',
+    freshness: { mode: 'interval', intervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
+    costModel: { kind: 'free' },
+  }],
 };
+const SK = {
+  url: 'state_dir_url', pair: 'pairing_session_id', acct: 'external_account_id',
+  name: 'display_name', lid: 'self_lid', paired: 'paired',
+} as const;
+const AUTH_EXPIRED = new Set(['auth_expired', 'logged_out', 'link_rejected']);
+const PASSKEY_STATUSES = new Set(['unsupported_link_step', 'unsupported_passkey_verification']);
+type NonOkRes = Exclude<ConnectorHttpResponse, { outcome: 'ok' }>;
+type JsonRec = Record<string, unknown> | null;
+const okSession = (acct?: string, name?: string): AuthSessionState => ({
+  status: 'ok',
+  ...(acct ? { external_account_id: acct } : {}),
+  ...(name ? { display_name: name } : {}),
+});
+const authErr = (res: NonOkRes): AuthSessionState => ({
+  status: res.outcome === 'auth_expired' ? 'auth_expired' : 'needs_owner', message: res.message,
+});
+const syncErr = (res: NonOkRes, emitted: number): ConnectorSyncResult => ({
+  outcome: res.outcome, items_emitted: emitted,
+  ...(res.outcome === 'rate_limited' ? { retry_after_ms: res.retryAfterMs } : {}),
+  message: res.message,
+});
+const isExpired = (ps: JsonRec): boolean =>
+  ps?.['logged_out'] === true || AUTH_EXPIRED.has(nonEmpty(ps?.['status']) ?? '');
+const isReady = (rd: JsonRec): boolean => rd?.['paired'] === true && rd['connected'] === true;
 
-const SK = { url: 'bridge_url', pair: 'pairing_session_id', acct: 'external_account_id', name: 'display_name', lid: 'self_lid', paired: 'paired' } as const;
-
-function seedGroupNames(target: Map<string, string>, raw: unknown): void {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (nonEmpty(v)) target.set(normalizeJid(k), nonEmpty(v)!);
+function mergeGroupNames(target: Map<string, string>, raw: unknown): void {
+  const obj = asRecord(raw);
+  for (const [k, v] of Object.entries(asRecord(obj?.['groups']) ?? obj ?? {})) {
+    const title = verbatimTitle(v);
+    if (title !== undefined) target.set(normalizeJid(k), title);
+  }
 }
 
-async function resolveAccountFromBody(body: Record<string, unknown>, store?: CustomSessionStore): Promise<{ acct?: string; name?: string; lid?: string }> {
-  const rawAcct = nonEmpty(body['external_account_id']) ?? nonEmpty(body['jid']) ?? (await store?.get(SK.acct)) ?? '';
+async function resolveAccount(
+  sources: readonly (JsonRec | undefined)[], store?: CustomSessionStore,
+) {
+  const pick = (...keys: string[]) =>
+    sources.reduce<string | undefined>(
+      (acc, src) => acc ?? keys.map((k) => nonEmpty(src?.[k])).find(Boolean), undefined,
+    );
+  const rawAcct = pick('external_account_id', 'jid') ?? (await store?.get(SK.acct)) ?? '';
   const acct = normalizeJid(rawAcct) || rawAcct || undefined;
-  const name = nonEmpty(body['display_name']) ?? (await store?.get(SK.name)) ?? acct;
-  const lid = normalizeJid(nonEmpty(body['lid']) ?? nonEmpty(body['self_lid'])) || undefined;
+  const name = pick('display_name') ?? (await store?.get(SK.name)) ?? acct;
+  const lid = normalizeJid(pick('lid', 'self_lid') ?? (await store?.get(SK.lid))) || undefined;
   return { acct, name, lid };
 }
 
-const okSession = (acct?: string, name?: string): AuthSessionState => ({
-  status: 'ok', ...(acct ? { external_account_id: acct } : {}), ...(name ? { display_name: name } : {}),
-});
+async function readJsonFiles(ctx: ConnectorContext, root: string, paths: readonly string[]) {
+  const files: JsonRec[] = [];
+  for (const rel of paths) {
+    const res = await ctx.http({ method: 'GET', url: `${root}/${rel}`, signal: ctx.signal });
+    if (res.outcome === 'ok') files.push(parseJsonObject(res.bodyText));
+    else if (res.outcome === 'item_bad') files.push(null);
+    else return { ok: false as const, res };
+  }
+  return { ok: true as const, files };
+}
 
 export function createWhatsAppConnector(options: WhatsAppConnectorOptions = {}): Connector {
-  const baseUrlOf = async (ctx: ConnectorContext): Promise<string> =>
-    ((await ctx.sessionStore?.get(SK.url))?.trim() || options.bridgeBaseUrl?.trim() || DEFAULT_BRIDGE_BASE_URL).replace(/\/+$/, '');
-
+  const stateUrlOf = async (ctx: ConnectorContext): Promise<string> => {
+    const saved = (await ctx.sessionStore?.get(SK.url))?.trim();
+    return (saved || options.stateDirUrl?.trim() || DEFAULT_STATE_DIR_URL).replace(/\/+$/, '');
+  };
   return {
     descriptor: WHATSAPP_DESCRIPTOR,
     session: {
       async begin(ctx: CustomSessionContext): Promise<AuthBeginResult> {
-        const res = await ctx.http({ method: 'POST', url: `${await baseUrlOf(ctx)}/session/pair`, signal: ctx.signal });
+        const root = await stateUrlOf(ctx);
         const fallbackId = `wa-pair-${ctx.nowMs()}`;
-        if (res.outcome !== 'ok') return { kind: 'instructions', prompt: res.message, sessionId: fallbackId };
-        const body = parseJsonObject(res.bodyText), sessionId = nonEmpty(body['session_id']) ?? fallbackId;
-        if (nonEmpty(body['status']) === 'unsupported_link_step' || nonEmpty(body['step']) === 'passkey_prologue_request') {
-          return { kind: 'instructions', prompt: nonEmpty(body['prompt']) ?? 'WhatsApp requested passkey verification, which headless linking does not support.', sessionId };
-        }
-        await ctx.sessionStore.set(SK.pair, sessionId);
-        const qrData = nonEmpty(body['qr_code']) ?? nonEmpty(body['qr']) ?? nonEmpty(body['qr_path']);
-        return { kind: 'qr', prompt: nonEmpty(body['prompt']) ?? 'Scan this QR in WhatsApp: Settings > Linked Devices > Link a Device', ...(qrData ? { data: qrData } : {}), sessionId };
-      },
-
-      async complete(ctx: CustomSessionContext, input: AuthCompleteInput): Promise<AuthSessionState> {
-        const sessionId = input.sessionId ?? (await ctx.sessionStore.get(SK.pair)) ?? '';
-        const res = await ctx.http({
-          method: 'POST', url: `${await baseUrlOf(ctx)}/session/complete`, headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ session_id: sessionId, code: input.code, params: input.params }), signal: ctx.signal,
+        const instr = (prompt: string, sessionId = fallbackId): AuthBeginResult => ({
+          kind: 'instructions', prompt, sessionId,
         });
-        if (res.outcome !== 'ok') return { status: res.outcome === 'auth_expired' ? 'auth_expired' : 'needs_owner', message: res.message };
-        const body = parseJsonObject(res.bodyText), status = nonEmpty(body['status']);
-        const proof = body['proof'] as Record<string, unknown> | undefined;
-        const proofOk = !proof || (proof['authenticated'] === true && proof['device_persisted'] === true);
-        if ((status === 'ok' || status === 'ready' || body['paired'] === true) && proofOk) {
-          const { acct, name, lid } = await resolveAccountFromBody(body, ctx.sessionStore);
-          await ctx.sessionStore.set(SK.paired, 'true');
-          if (acct) await ctx.sessionStore.set(SK.acct, acct);
-          if (name) await ctx.sessionStore.set(SK.name, name);
-          if (lid) await ctx.sessionStore.set(SK.lid, lid);
-          await ctx.sessionStore.delete(SK.pair);
-          return okSession(acct, name);
+        const read = await readJsonFiles(ctx, root, ['pairing-status.json']);
+        if (!read.ok) return instr(read.res.message);
+        const ps = read.files[0] ?? null;
+        if (
+          PASSKEY_STATUSES.has(nonEmpty(ps?.['status']) ?? '') ||
+          nonEmpty(ps?.['step']) === 'passkey_prologue_request'
+        ) {
+          const msg = 'WhatsApp requested passkey verification (unsupported headlessly).';
+          return instr(nonEmpty(ps?.['prompt']) ?? msg, nonEmpty(ps?.['session_id']) ?? fallbackId);
         }
-        return status === 'auth_expired' || status === 'logged_out'
-          ? { status: 'auth_expired', message: nonEmpty(body['message']) ?? 'WhatsApp session expired' }
-          : { status: 'needs_owner', message: nonEmpty(body['message']) ?? 'WhatsApp pairing not yet confirmed on the phone' };
+        const qrRes = await ctx.http({ method: 'GET', url: `${root}/qr.txt`, signal: ctx.signal });
+        if (qrRes.outcome !== 'ok' || !qrRes.bodyText.trim()) {
+          return instr('Run olympus-whatsapp-bridge --pair-only to write qr.txt, then scan it.');
+        }
+        await ctx.sessionStore.set(SK.pair, fallbackId);
+        return {
+          kind: 'qr', data: qrRes.bodyText, sessionId: fallbackId,
+          prompt: 'Scan this QR in WhatsApp: Settings > Linked Devices > Link a Device',
+        };
       },
-
+      async complete(ctx: CustomSessionContext, input: AuthCompleteInput) {
+        const read = await readJsonFiles(ctx, await stateUrlOf(ctx), [
+          'pairing-status.json', 'native-service-readiness.json',
+        ]);
+        if (!read.ok) return authErr(read.res);
+        const [ps, rd] = read.files;
+        if (isExpired(ps ?? null)) {
+          return { status: 'auth_expired', message: nonEmpty(ps?.['message']) ?? 'Rejected' };
+        }
+        const st = nonEmpty(ps?.['status']);
+        const proof = asRecord(ps?.['proof']);
+        const proofOk =
+          !proof || (proof['authenticated'] === true && proof['device_persisted'] === true);
+        if (!(((st === 'ready' || st === 'ok') && proofOk) || isReady(rd ?? null))) {
+          return { status: 'needs_owner', message: nonEmpty(ps?.['message']) ?? 'Not paired yet' };
+        }
+        const { acct, name, lid } = await resolveAccount(
+          [asRecord(input.params), ps, rd], ctx.sessionStore,
+        );
+        for (const [k, v] of [
+          [SK.paired, 'true'], [SK.acct, acct], [SK.name, name], [SK.lid, lid],
+        ] as const) {
+          if (v) await ctx.sessionStore.set(k, v);
+        }
+        await ctx.sessionStore.delete(SK.pair);
+        return okSession(acct, name);
+      },
       async validate(ctx: CustomSessionContext): Promise<AuthSessionState> {
-        const res = await ctx.http({ method: 'GET', url: `${await baseUrlOf(ctx)}/session/status`, signal: ctx.signal });
-        if (res.outcome !== 'ok') return { status: res.outcome === 'auth_expired' ? 'auth_expired' : 'needs_owner', message: res.message };
-        const body = parseJsonObject(res.bodyText), status = nonEmpty(body['status']);
-        if (body['logged_out'] === true || status === 'auth_expired' || status === 'logged_out') {
+        const read = await readJsonFiles(ctx, await stateUrlOf(ctx), [
+          'pairing-status.json', 'native-service-readiness.json', 'spool/capture-status.json',
+        ]);
+        if (!read.ok) return authErr(read.res);
+        const [ps, rd, cs] = read.files;
+        if (isExpired(ps ?? null)) {
           await ctx.sessionStore.delete(SK.paired);
-          return { status: 'auth_expired', message: nonEmpty(body['message']) ?? 'Logged out by linked phone' };
+          return { status: 'auth_expired', message: nonEmpty(ps?.['message']) ?? 'Logged out' };
         }
-        const paired = (await ctx.sessionStore.get(SK.paired)) === 'true';
-        if (body['paired'] === true || body['connected'] === true || status === 'ok' || (status === undefined && body['paired'] === undefined && paired)) {
-          const { acct, name } = await resolveAccountFromBody(body, ctx.sessionStore);
+        if (isReady(rd ?? null) || cs?.['connected'] === true) {
+          const { acct, name } = await resolveAccount([rd, ps], ctx.sessionStore);
           return okSession(acct, name);
         }
-        return { status: 'needs_owner', message: nonEmpty(body['message']) ?? 'WhatsApp device is not paired' };
+        return { status: 'needs_owner', message: 'WhatsApp bridge is not paired or connected' };
       },
-
       async revoke(ctx: CustomSessionContext): Promise<void> {
-        await ctx.http({ method: 'POST', url: `${await baseUrlOf(ctx)}/session/unlink`, signal: ctx.signal });
+        const url = `${await stateUrlOf(ctx)}/session.db`;
+        const res = await ctx.http({ method: 'DELETE', url, signal: ctx.signal });
+        if (res.outcome !== 'ok') {
+          throw new Error(`WhatsApp unlink failed (${res.outcome}): ${res.message}`);
+        }
+        const body = parseJsonObject(res.bodyText);
+        const st = nonEmpty(body['status']);
+        if (
+          body['ok'] === false || body['unlinked'] === false || st === 'error' || st === 'failed'
+        ) {
+          const msg = nonEmpty(body['error']) ?? nonEmpty(body['message']) ?? 'unlink refused';
+          throw new Error(`WhatsApp unlink failed: ${msg}`);
+        }
         for (const key of await ctx.sessionStore.keys()) await ctx.sessionStore.delete(key);
       },
     },
-
     async identify(ctx: ConnectorContext): Promise<ConnectorAccountIdentity> {
-      const storedId = await ctx.sessionStore?.get(SK.acct), storedName = await ctx.sessionStore?.get(SK.name);
-      if (storedId && storedName) return { external_account_id: storedId, display_name: storedName };
-      const res = await ctx.http({ method: 'GET', url: `${await baseUrlOf(ctx)}/session/status`, signal: ctx.signal });
-      if (res.outcome !== 'ok') throw new Error(`WhatsApp account identity unavailable: ${res.message}`);
-      const { acct, name } = await resolveAccountFromBody(parseJsonObject(res.bodyText), ctx.sessionStore);
+      const { acct, name } = await resolveAccount([], ctx.sessionStore);
+      if (acct && name) return { external_account_id: acct, display_name: name };
+      const read = await readJsonFiles(ctx, await stateUrlOf(ctx), ['spool/capture-status.json']);
+      if (!read.ok) throw new Error(`WhatsApp account identity unavailable: ${read.res.message}`);
       const id = acct || ctx.accountId;
       return { external_account_id: id, display_name: name ?? id };
     },
-
     async sync(ctx: ConnectorContext): Promise<ConnectorSyncResult> {
-      const base = await baseUrlOf(ctx), initial = await ctx.getCursor();
-      let spoolCursor = typeof initial['spool_cursor'] === 'string' ? initial['spool_cursor'] : '';
-      const lids = new LidDirectory(), groupNames = new Map<string, string>();
-      lids.seed(initial['lid_map']);
-      seedGroupNames(groupNames, initial['group_names']);
-      let selfJid = normalizeJid(await ctx.sessionStore?.get(SK.acct));
-      let selfLid = normalizeJid(await ctx.sessionStore?.get(SK.lid));
+      const root = await stateUrlOf(ctx);
+      const batchCap = ctx.limits.PUSH_BATCH_MAX_ITEMS;
+      const initial = await ctx.getCursor();
+      let spoolFile = typeof initial['spool_file'] === 'string' ? initial['spool_file'] : '';
+      const rl = initial['spool_line'];
+      let spoolLine = typeof rl === 'number' && Number.isInteger(rl) && rl >= 0 ? rl : 0;
+      const lids = new LidDirectory(initial['lid_map'], initial['dm_conv_ids']);
+      const groupNames = new Map<string, string>();
+      mergeGroupNames(groupNames, initial['group_names']);
+      const selfJid = normalizeJid(await ctx.sessionStore?.get(SK.acct));
+      const selfLid = normalizeJid(await ctx.sessionStore?.get(SK.lid));
       let totalEmitted = 0;
-
-      while (!ctx.signal.aborted) {
-        const url = spoolCursor ? `${base}/events?cursor=${encodeURIComponent(spoolCursor)}` : `${base}/events`;
-        const res = await ctx.http({ method: 'GET', url, signal: ctx.signal });
-        if (res.outcome !== 'ok') {
-          return { outcome: res.outcome, items_emitted: totalEmitted, ...(res.outcome === 'rate_limited' ? { retry_after_ms: res.retryAfterMs } : {}), message: res.message };
+      const gn = await readJsonFiles(ctx, root, ['spool/group-names.json']);
+      if (!gn.ok) return syncErr(gn.res, 0);
+      if (gn.files[0]) mergeGroupNames(groupNames, gn.files[0]);
+      const listRes = await ctx.http({ method: 'GET', url: `${root}/spool/`, signal: ctx.signal });
+      if (listRes.outcome !== 'ok') return syncErr(listRes, 0);
+      const allFiles = parseSpoolFileListing(listRes.bodyText);
+      const curIdx = spoolFile ? allFiles.indexOf(spoolFile) : -1;
+      const filesToRead = !spoolFile
+        ? allFiles : curIdx >= 0 ? allFiles.slice(curIdx) : allFiles.filter((f) => f > spoolFile);
+      for (let fi = 0; fi < filesToRead.length && !ctx.signal.aborted; fi += 1) {
+        const file = filesToRead[fi]!;
+        const url = `${root}/spool/${encodeURIComponent(file)}`;
+        const fileRes = await ctx.http({ method: 'GET', url, signal: ctx.signal });
+        if (fileRes.outcome !== 'ok') return syncErr(fileRes, totalEmitted);
+        const lastNl = fileRes.bodyText.lastIndexOf('\n');
+        const terminated = lastNl === -1 ? [] : fileRes.bodyText.slice(0, lastNl).split('\n');
+        const start = file === spoolFile && terminated.length >= spoolLine ? spoolLine : 0;
+        const { conversations, items } = normalizeBridgeEvents(
+          parseSpoolLines(terminated.slice(start)),
+          {
+            partId: ctx.partId || 'messages', lids, groupNames, selfJid, selfLid,
+            nowMs: () => ctx.nowMs(),
+          },
+        );
+        const nextCursor: Record<string, unknown> = {
+          spool_file: file, spool_line: terminated.length, lid_map: lids.exportMap(),
+          group_names: Object.fromEntries(groupNames), dm_conv_ids: lids.exportDmConvIds(),
+        };
+        const isLastFile = fi === filesToRead.length - 1;
+        if (items.length === 0) {
+          if (conversations.length > 0 || file !== spoolFile || terminated.length !== spoolLine) {
+            await ctx.emit({ conversations, items: [], cursor: nextCursor, done: isLastFile });
+          }
+        } else {
+          const step = batchCap > 0 ? batchCap : items.length;
+          for (let off = 0; off < items.length && !ctx.signal.aborted; off += step) {
+            const slice = items.slice(off, off + step);
+            const isLast = off + step >= items.length;
+            await ctx.emit({
+              ...(off === 0 ? { conversations } : {}), items: slice,
+              ...(isLast ? { cursor: nextCursor, done: isLastFile } : {}),
+            });
+            totalEmitted += slice.length;
+          }
         }
-        const page = parseSpoolPayload(res.bodyText, res.headers);
-        if (page.lidMap) lids.seed(page.lidMap);
-        seedGroupNames(groupNames, page.groupNames);
-        if (page.selfJid) selfJid = normalizeJid(page.selfJid);
-        if (page.selfLid) selfLid = normalizeJid(page.selfLid);
-
-        const { conversations, items } = normalizeBridgeEvents(page.events, {
-          partId: ctx.partId || WHATSAPP_MESSAGES_PART_ID, lids, groupNames, selfJid, selfLid, nowMs: () => ctx.nowMs(),
-        });
-        const nextSpool = page.nextCursor ?? spoolCursor;
-        const nextCursor: Record<string, unknown> = { spool_cursor: nextSpool, lid_map: lids.exportMap(), group_names: Object.fromEntries(groupNames.entries()) };
-
-        const batchSize = DEFAULT_LIMITS.PUSH_BATCH_MAX_ITEMS;
-        if (items.length === 0 && (conversations.length > 0 || nextSpool !== spoolCursor)) {
-          await ctx.emit({ conversations, items: [], cursor: nextCursor, done: page.done });
-        }
-        for (let offset = 0; offset < items.length; offset += batchSize) {
-          const slice = items.slice(offset, offset + batchSize), isLast = offset + batchSize >= items.length;
-          await ctx.emit({ ...(offset === 0 ? { conversations } : {}), items: slice, ...(isLast ? { cursor: nextCursor, done: page.done } : {}) });
-          totalEmitted += slice.length;
-        }
-        if (page.done || !page.nextCursor || page.nextCursor === spoolCursor) break;
-        spoolCursor = page.nextCursor;
+        spoolFile = file;
+        spoolLine = terminated.length;
       }
       return { outcome: 'ok', items_emitted: totalEmitted };
     },
   };
 }
-
 export const whatsappConnector: Connector = createWhatsAppConnector();
-export { LidDirectory, buildSenderFact, cleanDisplayName, conversationKindForJid, normalizeJid, phoneFromJid, unsavedLidLabel, type SenderNamesRecord } from './jids.ts';
-export { normalizeBridgeEvents, parseSpoolPayload, type ParsedSpoolPage, type RawWhatsAppBridgeEvent } from './normalize.ts';
