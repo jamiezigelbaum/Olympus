@@ -379,7 +379,16 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     expect(countVecs({ carryVectors: true, compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]) })).toBe(1227);
   });
 
-  test('regression proof for all audit BLOCKING findings on synthetic v1 schemas and edge cases', () => {
+  test('archived failed_terminal extraction settles as failed and preserves corrupt_pdf', () => {
+    const root = join(tmp.dir, 'archived-terminal-extraction');
+    mkdirSync(root);
+    createAuditEdgeCaseRoot(root);
+    const settlement = [...readV1SourceBatches(root)].flatMap(({ settlements }) => settlements)
+      .find(({ external_id }) => external_id === 'v1-ext-fail');
+    expect(settlement && [settlement.extract_status, settlement.extract_error]).toEqual(['failed', 'corrupt_pdf']);
+  });
+
+  test('first-audit regressions on synthetic v1 schemas and edge cases', () => {
     const edgeRoot = join(tmp.dir, 'audit-edge-root');
     mkdirSync(edgeRoot, { recursive: true });
     createAuditEdgeCaseRoot(edgeRoot);
@@ -429,11 +438,6 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     expect(itemsById.get('vec-good')!.settle.chunks[0]?.embedding).not.toBeNull();
     expect(itemsById.get('vec-bad-hash')!.settle.chunks[0]?.embedding).toBeNull();
     expect(itemsById.get('vec-incompat')!.settle.chunks[0]?.embedding).toBeNull();
-
-    // 7. Archived v1 extraction schema (`last_error_kind`, no `error` / `text_preview`)
-    const extFail = itemsById.get('v1-ext-fail')!;
-    expect(extFail.settle.extract_status).toBe('failed');
-    expect(extFail.settle.extract_error).toBe('corrupt_pdf');
 
     // 8. Missing media_judgments row -> Secure (10) pending
     const missingImg = itemsById.get('photo-missing-judgment')!;

@@ -164,7 +164,7 @@ export function createArchivedV1ExtractionDb(dataDir: string): string {
       PRIMARY KEY (corpus_id, local_item_id, artifact_index)
     );
   `);
-  db.run(`INSERT INTO extraction_jobs VALUES ('j-fail','c1','local_files','acct-1','k','v1-ext-fail','l1','pdf','1','allow','failed','corrupt_pdf','2026-12-08T00:00:00Z','2026-12-08T00:01:00Z')`);
+  db.run(`INSERT INTO extraction_jobs VALUES ('j-fail','c1','local_files','acct-1','k','v1-ext-fail','l1','pdf','1','allow','failed_terminal','corrupt_pdf','2026-12-08T00:00:00Z','2026-12-08T00:01:00Z')`);
   db.run(`INSERT INTO extraction_jobs VALUES ('j-ok','c1','local_files','acct-1','k','v1-ext-ok','l2','ocr','1','allow','completed',NULL,'2026-12-08T00:00:00Z','2026-12-08T00:01:00Z')`);
   db.run(`INSERT INTO extraction_artifacts VALUES ('c1','l2',0,'j-ok','ocr','1','page_text',42,'2026-12-08T00:01:00Z')`);
   db.close();
@@ -370,4 +370,90 @@ export function readIndependentRawParity(v1Root: string): Map<string, { readonly
     }
   }
   return out;
+}
+
+type ArchiveDomain = 'public_safe' | 'internal' | 'secure_local';
+export type ArchiveLevelRecord =
+  | { kind: 'copy'; domain: ArchiveDomain; body: string; state: 'current' | 'superseded' }
+  | { kind: 'ledger'; file: ArchiveDomain; metadata: string; content: string }
+  | { kind: 'window'; file: ArchiveDomain; body: string; tier: string; version: string }
+  | { kind: 'location'; file: ArchiveDomain };
+
+export const ARCHIVE_LEVEL_SOURCE = 'local.files';
+
+export function plantArchiveLevelRecords(
+  root: string,
+  cases: readonly { id: string; records: readonly ArchiveLevelRecord[] }[],
+): void {
+  const stores = join(root, 'sources', ARCHIVE_LEVEL_SOURCE, '1', 'stores');
+  // Clone the archive's sidecars before opening any write transactions.
+  for (const domain of ['internal', 'public_safe']) {
+    for (const kind of ['tier-ledger', 'tier-sniffer', 'secret-locations']) {
+      copyFileSync(join(stores, `secure_local.${kind}.sqlite`), join(stores, `${domain}.${kind}.sqlite`));
+    }
+  }
+
+  const dbs = new Map<string, RawRwDb>();
+  const open = (domain: ArchiveDomain, sidecar?: 'tier-ledger' | 'tier-sniffer' | 'secret-locations') => {
+    const path = join(stores, sidecar ? `${domain}.${sidecar}.sqlite` : `${domain}.sqlite`);
+    const cached = dbs.get(path);
+    if (cached) return cached;
+    const db = openRw(path);
+    dbs.set(path, db);
+    db.exec('BEGIN');
+    return db;
+  };
+
+  const provider = 'local_files', account = 'acct-1', conversation = 'class-level-records';
+  const ts = '2026-12-08T12:00:00Z';
+
+  try {
+    for (const { id, records } of cases) {
+      const key = [provider, account, conversation, id];
+      for (const record of records) {
+        switch (record.kind) {
+          case 'copy': {
+            const { domain, body, state } = record;
+            const db = open(domain);
+            const hash = sha256(body);
+            db.run(`INSERT INTO items
+              (provider, family, account_scope, provider_conversation_id, provider_item_id, local_item_id,
+               title, mime_type, fetched_at, indexed_at, content_hash, trust_tier, sync_run_id)
+              VALUES (?, 'file', ?, ?, ?, ?, ?, 'text/plain', ?, ?, ?, ?, 'run-1')`,
+              ...key, id, id, ts, ts, hash, domain === 'secure_local' ? HIGH_TRUST : LOW_TRUST);
+            db.run(`INSERT INTO chunks (item_pk, chunk_index, bounded_text, content_hash, indexed_at)
+              VALUES (last_insert_rowid(), 0, ?, ?, ?)`, body, hash, ts);
+            open('secure_local', 'tier-ledger').run(`INSERT INTO tier_copies
+              (provider, account_scope, conversation_key, provider_item_id, corpus_id, trust_domain, layers, copy_state, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, 'both', ?, ?)`, ...key, domain, domain, state, ts);
+            break;
+          }
+          case 'ledger':
+            open(record.file, 'tier-ledger').run(`INSERT INTO tier_items
+              (provider, account_scope, conversation_key, provider_item_id, family, metadata_tier, content_tier,
+               decided_by, reasons_json, engine_version, map_revision, decided_at)
+              VALUES (?, ?, ?, ?, 'file', ?, ?, 'sniffer', '[]', 'archive', 'none', ?)`,
+              ...key, record.metadata, record.content, ts);
+            break;
+          case 'window': {
+            const hash = sha256(record.body);
+            open(record.file, 'tier-sniffer').run(
+              'INSERT INTO chunk_window_verdicts VALUES (?, ?, ?, ?, ?, 0, ?)',
+              subjKey(provider, account, conversation, id), hash, `model-${record.version}`,
+              `prompt-${record.version}`, hash, record.tier,
+            );
+            break;
+          }
+          case 'location':
+            open(record.file, 'secret-locations').run(`INSERT INTO secret_locations
+              (provider, account_scope, conversation_key, provider_item_id, finding_kinds_json, detected_at)
+              VALUES (?, ?, ?, ?, '[]', ?)`, ...key, ts);
+            break;
+        }
+      }
+    }
+    for (const db of dbs.values()) db.exec('COMMIT');
+  } finally {
+    for (const db of dbs.values()) db.close();
+  }
 }
