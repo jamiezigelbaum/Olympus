@@ -35,8 +35,9 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
 - **Folder memberships:** `GET /2/users/{id}/bookmarks/folders/{folder_id}` (paginated)
   returns post IDs only (no tweet fields). Synced on first run and then once per
   `ctx.limits.SYNC_INTERVAL_DAILY_MS` (default 24 h) so `on_ask` head checks stay cheap. Any
-  HTTP error (including `item_bad` / 400) on a folder-membership page fails the folder refresh
-  and reports that error rather than clearing existing memberships.
+  HTTP error (including `item_bad` / 400) or HTTP 200 payload containing a non-empty `errors[]`
+  array on a folder or folder-membership page fails the folder refresh and reports `item_bad`
+  rather than clearing existing memberships.
 - **Post lookup (dead-stub / folder-only recovery):** `GET /2/tweets?ids=...` (up to `100`
   IDs) resolves unseen or changed folder IDs and surfaces unavailable posts in `errors[]`.
 
@@ -50,10 +51,12 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
   `walk_offset`, `lookup_ids`, and pending folder deltas in the cursor for lossless resume.
 - **Pricing (`https://docs.x.com/x-api/getting-started/pricing`, Plan P7 / R3 / R34):**
   Each call is priced by kind from `X_COST_MICROUSD_BY_CALL`:
-  - `owned_read`: owned-account bookmark, folder, and `/users/me` reads bill at **$0.001 per
-    returned resource** (`1_000` microUSD/resource).
+  - `owned_read`: owned-account bookmark and folder reads bill at **$0.001 per returned
+    resource** (`1_000` microUSD/resource).
   - `post_lookup`: `GET /2/tweets?ids=...` lookups bill at the post-read rate of **$0.005 per
     returned post** (`5_000` microUSD/post).
+  - `user_read`: `GET /2/users/me` bills at the user-read rate of **$0.010 per returned user**
+    (`10_000` microUSD/user; X omits `/2/users/me` from owned-account reads).
   X documents same-day UTC deduplication as a **soft guarantee**, so conservative spend
   tracking accounts for every returned resource. Freshness is `on_ask` +
   `SYNC_INTERVAL_DAILY_MS` (~$0.01/check + ~$0.01/day scheduled, <= $0.25/day typical). Every
@@ -66,9 +69,10 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
   assigns strictly decreasing millisecond timestamps `walk_anchor_ms - walk_offset`
   (`saved_at_estimated: false`), advancing `walk_anchor_ms` past `high_water_ms` on new syncs
   so live save order is preserved across pages and incremental runs. Already-known bookmarks
-  re-emitted for folder membership changes keep their original `saved_at` (never bumped to
-  the new walk's anchor) so they stay behind newer unchanged bookmarks. `authored_at` holds
-  `Date.parse(created_at)`.
+  re-emitted for folder membership changes keep their original `saved_at` from `known_saved_at`
+  (never bumped to the new walk's anchor or rewritten); if the stored date is absent from
+  `known_saved_at`, `saved_at` is omitted so the store keeps its stored date. `authored_at`
+  holds `Date.parse(created_at)`.
 - **Dead stubs -> tombstones:** Deleted, suspended, or protected posts either arrive as empty
   stub rows (no text, no media, no quoted post) or appear in `errors[]` (`resource-not-found`
   / `not-authorized-for-resource`, excluding expansion errors on `referenced_tweets.id`,

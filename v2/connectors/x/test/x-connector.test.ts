@@ -337,10 +337,15 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     );
     expect(mayaChen.sender?.identities[0]!.display_name).toBe(PEOPLE[5]!.name);
 
-    // Every paid owned-read call recorded spend at 1_000 microUSD per returned item.
+    // /2/users/me bills at user_read (10_000 microUSD); owned reads bill at 1_000 microUSD/item.
     const spendTotal = [...run1.spendRecords, ...run2.spendRecords];
     expect(spendTotal.length).toBeGreaterThanOrEqual(6);
-    for (const entry of spendTotal) {
+    expect(spendTotal[0]).toEqual({
+      bucket: 'x.bookmarks',
+      units: 1,
+      cost_microusd: X_COST_MICROUSD_BY_CALL.user_read,
+    });
+    for (const entry of spendTotal.slice(1)) {
       expect(entry.bucket).toBe('x.bookmarks');
       expect(entry.cost_microusd).toBe(entry.units * X_COST_MICROUSD_BY_CALL.owned_read);
     }
@@ -376,11 +381,13 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
               author_id: 'u-owner-1',
               created_at: '2026-01-10T01:00:00Z',
               entities: {
-                urls: [{
-                  url: 'https://t.co/abc123',
-                  expanded_url: 'https://example.org/spec',
-                  unwound_url: 'https://example.org/spec/full',
-                }],
+                urls: [
+                  {
+                    url: 'https://t.co/abc123',
+                    expanded_url: 'https://example.org/spec',
+                    unwound_url: 'https://example.org/spec/full',
+                  },
+                ],
               },
             },
             ...[...knownIds].map((id) => ({ id, text: `Known ${id}`, author_id: 'xu-1' })),
@@ -478,12 +485,14 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
               referenced_tweets: [{ type: 'quoted', id: '99999' }],
             },
           ],
-          errors: [{
-            resource_id: '99999',
-            parameter: 'referenced_tweets.id',
-            title: 'Not Found Error',
-            type: 'https://api.x.com/2/problems/resource-not-found',
-          }],
+          errors: [
+            {
+              resource_id: '99999',
+              parameter: 'referenced_tweets.id',
+              title: 'Not Found Error',
+              type: 'https://api.x.com/2/problems/resource-not-found',
+            },
+          ],
           meta: { result_count: 2 },
         }),
     });
@@ -591,11 +600,13 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const res = await xConnector.sync(handle.ctx);
     expect(res.outcome).toBe('ok');
     expect(res.items_emitted).toBe(100);
-    expect(handle.spendRecords).toEqual([{
-      bucket: 'x.bookmarks',
-      units: 100,
-      cost_microusd: X_COST_MICROUSD_BY_CALL.post_lookup * 100,
-    }]);
+    expect(handle.spendRecords).toEqual([
+      {
+        bucket: 'x.bookmarks',
+        units: 100,
+        cost_microusd: X_COST_MICROUSD_BY_CALL.post_lookup * 100,
+      },
+    ]);
   });
 
   test('B4: caps bookmarks/folders max_results and /2/tweets chunks at X max (100)', async () => {
@@ -652,8 +663,13 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
 
     const day1Cursor = await day1.ctx.getCursor();
     const knownAll = new Set([
-      '910000000000000001', '910000000000000002', '910000000000003000',
-      '910000000000003100', 'k-old-1', 'k-old-2', 'k-old-3',
+      '910000000000000001',
+      '910000000000000002',
+      '910000000000003000',
+      '910000000000003100',
+      'k-old-1',
+      'k-old-2',
+      'k-old-3',
     ]);
     const day2Time = Date.UTC(2026, 0, 11);
     const day2 = createScriptedConnectorContext('x', {
@@ -732,7 +748,10 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
       folders_synced_at: Date.UTC(2026, 0, 10) - DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS,
     };
     const knownAll = new Set([
-      '910000000000000001', '910000000000000002', '910000000000003000', '910000000000003100',
+      '910000000000000001',
+      '910000000000000002',
+      '910000000000003000',
+      '910000000000003100',
     ]);
 
     // Case 1: HTTP 400 on page 1 of folder xf-101.
@@ -777,9 +796,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     expect(page2Res.outcome).toBe('item_bad');
     expect(page2Res.items_emitted).toBe(0);
     expect(day2Page2.emittedBatches).toHaveLength(0);
-    expect((await day2Page2.ctx.getCursor()).known_folder_map).toEqual(
-      day1Cursor.known_folder_map,
-    );
+    expect((await day2Page2.ctx.getCursor()).known_folder_map).toEqual(day1Cursor.known_folder_map);
   });
 
   test('B1: daily folder refresh reconciles additions/removals, skips unchanged', async () => {
@@ -794,8 +811,16 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     expect(day1Res.outcome).toBe('ok');
     const day1Cursor = await day1.ctx.getCursor();
     const knownAll = new Set([
-      '910000000000000001', '910000000000000002', '910000000000003000',
-      '910000000000003100', 'k-old-1', 'k-old-2', 'k-old-3', 'k-old-4', 'k-old-5', 'k-deep-ai',
+      '910000000000000001',
+      '910000000000000002',
+      '910000000000003000',
+      '910000000000003100',
+      'k-old-1',
+      'k-old-2',
+      'k-old-3',
+      'k-old-4',
+      'k-old-5',
+      'k-deep-ai',
     ]);
 
     // Day 2: add known fresh (in-walk) & k-deep-ai (beyond stop) to xf-101; remove mayaChen.
@@ -812,11 +837,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
         const url = new URL(req.url);
         if (url.pathname === `/2/users/${lhFixture.user_id}/bookmarks/folders/xf-101`) {
           return okJson({
-            data: [
-              { id: '910000000000000001' },
-              { id: '910000000000000002' },
-              { id: 'k-deep-ai' },
-            ],
+            data: [{ id: '910000000000000001' }, { id: '910000000000000002' }, { id: 'k-deep-ai' }],
             meta: { result_count: 3 },
           });
         }
@@ -875,17 +896,17 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
         const url = new URL(req.url);
         if (url.pathname === `/2/users/${lhFixture.user_id}/bookmarks/folders/xf-101`) {
           return okJson({
-            data: [
-              { id: '910000000000000001' },
-              { id: '910000000000000002' },
-              { id: 'k-deep-ai' },
-            ],
+            data: [{ id: '910000000000000001' }, { id: '910000000000000002' }, { id: 'k-deep-ai' }],
             meta: { result_count: 3 },
           });
         }
         if (url.pathname === `/2/users/${lhFixture.user_id}/bookmarks`) {
           const walkIds = [
-            '910000000000000001', '910000000000000002', 'k-old-1', 'k-old-2', 'k-old-3',
+            '910000000000000001',
+            '910000000000000002',
+            'k-old-1',
+            'k-old-2',
+            'k-old-3',
           ];
           return okJson({
             data: walkIds.map((id) => ({ id, text: `Known ${id}`, author_id: 'xu-1' })),
