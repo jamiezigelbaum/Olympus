@@ -1,5 +1,10 @@
-// VectorIndex contract (Plan 3.4, M0 test 2 seam).
+// VectorIndex contract (Plan 3.4, M0 test 2 seam, L0 Amendment 9).
 // Interfaces only. First implementation: exact float32 scan (`memory-core/src/store/vectors.ts`).
+//
+// Engine used inside the store (`memory-core/src/store/`) only:
+// - No package outside `memory-core/src/store/` holds a `VectorIndex`.
+// - Embeddings are written only with their chunks through the Store's chunk write.
+// - Scoped callers search vectors exclusively through `Store.searchVectors(scope, query)`.
 
 export interface VectorEntry {
   readonly chunk_id: string;

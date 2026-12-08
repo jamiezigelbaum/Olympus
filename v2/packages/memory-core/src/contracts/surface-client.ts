@@ -117,23 +117,14 @@ export interface SurfaceDeliveryAckInput {
   readonly parts_sent?: number;
 }
 
-export interface SurfaceClient<
-  TManageOp = SurfaceManageInput,
-  TManageRes = SurfaceManageResult,
-> {
+export interface SurfaceClient<TManageOp = SurfaceManageInput, TManageRes = SurfaceManageResult> {
   readonly surfaceKind: SurfaceKind;
   health(): Promise<SurfaceHealth>;
   list(input: ListInput, turn: TurnFacts): Promise<VerbOutcome<ListResult>>;
   read(input: ReadInput, turn: TurnFacts): Promise<VerbOutcome<ReadResult>>;
   search(input: SearchInput, turn: TurnFacts): Promise<VerbOutcome<SearchResult>>;
   answer(input: AnswerInput, turn: TurnFacts): Promise<VerbOutcome<AnswerResult>>;
-  manage(
-    operation: TManageOp,
-    turn: TurnFacts,
-    callId?: string,
-  ): Promise<VerbOutcome<TManageRes>>;
+  manage(operation: TManageOp, turn: TurnFacts, callId?: string): Promise<VerbOutcome<TManageRes>>;
   decideApproval(input: SurfaceApprovalDecisionInput): Promise<SurfaceApprovalDecisionResult>;
-  acknowledgeDirectSend?(
-    input: SurfaceDeliveryAckInput,
-  ): Promise<{ readonly acknowledged: true }>;
+  acknowledgeDirectSend?(input: SurfaceDeliveryAckInput): Promise<{ readonly acknowledged: true }>;
 }
