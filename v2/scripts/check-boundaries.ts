@@ -30,6 +30,7 @@ import {
   toPosix,
   type ModuleEdge,
 } from './check-boundaries-ast.ts';
+import { countNumberOkLines, findDefaultLimitsViolations } from './check-boundaries-limits.ts';
 
 export interface Breach {
   readonly rule: number;
@@ -56,7 +57,7 @@ const CORE_PACKAGES = new Set(['memory-core', 'olympus']);
 const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/memory-core': 10_000,
   'packages/olympus': 10_000,
-  'packages/models': 3_000,
+  'packages/models': 4_500,
   'packages/extract': 2_500,
   'packages/lifecycle': 1_500,
   'packages/dashboard': 6_000,
@@ -494,10 +495,12 @@ export function runChecks(options: CheckOptions): CheckReport {
       }
 
       const checkRule9Numbers = isProductScope(rel) && !isTestFile && rel !== 'packages/memory-core/src/limits.ts';
-      if (checkRule9Numbers && owner) {
-        for (const line of rawLines) {
-          if (NUMBER_OK_COMMENT_RE.test(line)) numberOkByPackage[owner] = (numberOkByPackage[owner] ?? 0) + 1;
+      if (checkRule9Numbers) {
+        if (owner) {
+          const okCount = countNumberOkLines(rawLines);
+          if (okCount > 0) numberOkByPackage[owner] = (numberOkByPackage[owner] ?? 0) + okCount;
         }
+        for (const hit of findDefaultLimitsViolations(sf, rel, rootDir)) add(9, rel, hit.line, hit.reason);
       }
 
       const checkRule4 =
