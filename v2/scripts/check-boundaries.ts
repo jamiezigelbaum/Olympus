@@ -10,8 +10,10 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import {
+  BUILTIN_SQLITE_DRIVER_PACKAGES,
   SQL_DRIVER_PACKAGES,
   extractModuleEdges,
+  findSqlViolation,
   inspectLimitsAuthority,
   isEnvRoot,
   isModuleSpecifierNode,
@@ -23,6 +25,7 @@ import {
   resolveExistingRelFile,
   resolveImportRelativeToV2,
   staticStringValue,
+  templateSqlText,
   toPosix,
   type ModuleEdge,
 } from './check-boundaries-ast.ts';
@@ -91,8 +94,6 @@ const CLASSIFIER_NAMES = new Set([
   'parseQuestionIntent',
 ]);
 const QUESTION_PATTERN_RE = /\b(?:what|when|who|where|how\s+many|list\s+my|show\s+my|find\s+my)\b/i;
-const SQL_STATEMENT_RE =
-  /^\s*(?:SELECT\s+[\s\S]{1,240}\s+FROM\s+|WITH\s+(?:RECURSIVE\s+)?[a-z_][a-z0-9_]*\s+AS\s*\([\s\S]*?\)\s*(?:SELECT|INSERT|UPDATE|DELETE)\b|INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO\s+|REPLACE\s+INTO\s+|UPDATE\s+[a-z_][a-z0-9_]*\s+SET\s+|DELETE\s+FROM\s+|CREATE\s+(?:UNIQUE\s+|VIRTUAL\s+)?(?:TABLE|INDEX)\s+|ALTER\s+TABLE\s+|DROP\s+(?:TABLE|INDEX)\s+|PRAGMA\s+[a-z_][a-z0-9_]*)/i;
 const NUMBER_OK_COMMENT_RE = /\/\/\s*number-ok:\s*\S/;
 
 const isCodeFile = (rel: string): boolean => /\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(rel);
@@ -415,6 +416,7 @@ export function runChecks(options: CheckOptions): CheckReport {
       const inStore = rel.startsWith('packages/memory-core/src/store/');
       const inGate = rel.startsWith('packages/olympus/src/gate/');
       const inMigrator = rel.startsWith('tools/migrate-v1/');
+      const inMigratorRead = rel.startsWith('tools/migrate-v1/src/read/');
       const inContracts = rel.startsWith('packages/memory-core/src/contracts/');
       const inTypesDef = rel === 'packages/memory-core/src/types.ts';
       const inCoreIndex = rel === 'packages/memory-core/src/index.ts';
@@ -428,7 +430,12 @@ export function runChecks(options: CheckOptions): CheckReport {
 
       const elevatedAliases = new Set<string>(['createElevatedReadScope']);
       for (const edge of edges) {
-        if (!inStore && edge.specifier && SQL_DRIVER_PACKAGES.has(edge.specifier)) {
+        const allowedMigratorDriver =
+          inMigratorRead &&
+          edge.kind !== 'export' &&
+          edge.specifier !== null &&
+          BUILTIN_SQLITE_DRIVER_PACKAGES.has(edge.specifier);
+        if (!inStore && edge.specifier && SQL_DRIVER_PACKAGES.has(edge.specifier) && !allowedMigratorDriver) {
           add(3, rel, edge.line, `imports SQL driver "${edge.specifier}" outside memory-core/src/store/**`);
         }
         if (!allowElevatedScope && !inCoreIndex) {
@@ -480,11 +487,11 @@ export function runChecks(options: CheckOptions): CheckReport {
         }
 
         if (!inStore && !isChecker && !isModuleSpecifierNode(node)) {
-          const text = staticStringValue(node);
-          if (text !== null && SQL_STATEMENT_RE.test(text)) {
-            add(3, rel, line, 'SQL statement found outside memory-core/src/store/**');
-          } else if (ts.isTemplateExpression(node) && SQL_STATEMENT_RE.test(node.head.text)) {
-            add(3, rel, line, 'SQL template statement found outside memory-core/src/store/**');
+          const sqlText =
+            staticStringValue(node) ?? (ts.isTemplateExpression(node) ? templateSqlText(node) : null);
+          if (sqlText !== null) {
+            const sqlViolation = findSqlViolation(sqlText, inMigratorRead);
+            if (sqlViolation) add(3, rel, line, sqlViolation);
           }
         }
 

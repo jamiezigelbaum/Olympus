@@ -26,7 +26,7 @@ function makeCleanTree(tempRoot: string, name: string): string {
     'packages/memory-core/src/limits.ts',
     'export const LIMITS_MAX_COUNT = 75;\nexport const DEFAULT_LIMITS = { LIST_DEFAULT_LIMIT: 20 } as const;\n',
   );
-  writeFixture(dir, 'packages/memory-core/src/connectors/registry.ts', 'export const CONNECTOR_REGISTRY = [];\n');
+  writeFixture(dir, 'packages/memory-core/src/connectors/registry.ts', 'export function createConnectorRegistry() { return {}; }\n');
   writeFixture(dir, 'packages/memory-core/src/store/db.ts', 'export const ok = true;\n');
   writeFixture(dir, 'packages/olympus/src/gate/scope.ts', 'export const ok = true;\n');
   writeFixture(dir, 'packages/olympus/src/surfaces/cli/main.ts', 'export const ok = true;\n');
@@ -94,6 +94,30 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
     } else {
       ok = false;
       console.error('SELF-TEST FAIL [clean tree]: unexpected result:', cleanReport);
+    }
+
+    // 1b. Rule 3 migrator read/ exemption: SELECT, PRAGMA query_only, and built-in SQLite drivers pass
+    const migratorReadDir = makeCleanTree(tempRoot, 'migrator-read-pass');
+    writeFixture(
+      migratorReadDir,
+      'tools/migrate-v1/src/read/v1-sql.ts',
+      [
+        'export async function readV1(useBun: boolean, cols: string) {',
+        "  const driver = useBun ? await import('bun:sqlite') : await import('node:sqlite');",
+        "  const pragmaOn = 'PRAGMA query_only = ON;';",
+        "  const pragmaRead = 'PRAGMA query_only';",
+        "  const query = 'SELECT id, title FROM items WHERE tombstoned = 0';",
+        '  const dynQuery = `SELECT id, ${cols} FROM items ORDER BY id ASC`;',
+        '  return { driver, pragmaOn, pragmaRead, query, dynQuery };',
+        '}',
+      ].join('\n') + '\n',
+    );
+    const migratorReadReport = runChecks({ rootDir: migratorReadDir });
+    if (migratorReadReport.breaches.length === 0) {
+      console.log('SELF-TEST PASS [rule 3 — migrator read/ SELECT + PRAGMA query_only + built-in SQLite drivers]: 0 breaches');
+    } else {
+      ok = false;
+      console.error('SELF-TEST FAIL [rule 3 — migrator read/ pass case]: unexpected breaches:', migratorReadReport.breaches);
     }
 
     // 2. Planted must-catch scenarios covering all 10 rules + E, H, I + Codex AST bypasses
@@ -192,6 +216,70 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
             dir,
             'packages/olympus/src/privacy/bad-rules.ts',
             'export async function setRule(store: { upsertOwnerRule: () => void; deleteOwnerRule: () => void }) { store.upsertOwnerRule(); store.deleteOwnerRule(); }\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'INSERT in tools/migrate-v1/src/read/ caught',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'tools/migrate-v1/src/read/bad-insert.ts',
+            "export const q = 'INSERT INTO items (id) VALUES (1)';\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'other mutating SQL, ATTACH, disallowed PRAGMAs, and non-builtin SQLite driver in tools/migrate-v1/src/read/ caught',
+        minCount: 11,
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'tools/migrate-v1/src/read/bad-mutating.ts',
+            [
+              "import Database from 'better-sqlite3';",
+              'export const statements = [',
+              '  Database,',
+              "  'UPDATE items SET level = 0 WHERE id = 1',",
+              "  'DELETE FROM items WHERE id = 1',",
+              "  'REPLACE INTO items (id) VALUES (1)',",
+              "  'CREATE TABLE tmp (id INTEGER)',",
+              "  'ALTER TABLE items ADD COLUMN x TEXT',",
+              "  'DROP TABLE items',",
+              "  \"ATTACH DATABASE 'other.sqlite' AS other\",",
+              "  'PRAGMA journal_mode = WAL',",
+              "  'PRAGMA query_only = OFF',",
+              "  'SELECT id FROM items; INSERT INTO items (id) VALUES (1)',",
+              '];',
+            ].join('\n') + '\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'SELECT in tools/migrate-v1/src/write/ caught',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'tools/migrate-v1/src/write/bad-select.ts',
+            "export const q = 'SELECT id, title FROM items';\n",
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 3,
+        label: 'built-in SQLite driver in tools/migrate-v1/src/write/ caught',
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'tools/migrate-v1/src/write/bad-driver.ts',
+            "import { Database } from 'bun:sqlite';\nexport { Database };\n",
           );
           return { rootDir: dir };
         },
