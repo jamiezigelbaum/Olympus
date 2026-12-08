@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  static:
+    name: static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check human-only commit authorship
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          BASE="$BASE_SHA"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            RANGE="HEAD~1..HEAD"
+          else
+            RANGE="$BASE..$HEAD_SHA"
+          fi
+          if git log "$RANGE" --format='%an <%ae>%n%cn <%ce>%n%B' | grep -iE '(co-authored-by:.*(claude|anthropic|codex|openai|gemini|copilot|bot)|@(anthropic|openai)\.com)'; then
+            echo "Commit attribution check failed: AI author or Co-authored-by trailer detected." >&2
+            exit 1
+          fi
+
+      - name: Check credential patterns
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          BASE="$BASE_SHA"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="$(git rev-parse HEAD~1)"
+          fi
+          bun scripts/credential-pattern-check.ts --base "$BASE" --head "$HEAD_SHA"
+
+      - name: Typecheck
+        run: |
+          bun x tsc --noEmit
+          bun run typecheck:connect-relay
+          bun run typecheck:exchange
+
+      - name: Run v2 boundary check (once present)
+        run: |
+          if [ -f v2/scripts/check-boundaries.ts ]; then
+            bun v2/scripts/check-boundaries.ts
+          else
+            echo "v2/scripts/check-boundaries.ts not yet created; skipping."
+          fi
+
+  relay:
+    name: relay tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+
+      - run: bun install --frozen-lockfile
+      - run: bun run test:connect-relay
+
+  exchange:
+    name: exchange tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+
+      - run: bun install --frozen-lockfile
+      - run: bun run test:exchange
+
+  bridge:
+    name: Go bridge tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: tools/whatsapp-bridge/go.mod
+
+      - name: Test and build WhatsApp bridge
+        env:
+          GOTOOLCHAIN: local
+          TMPDIR: /tmp
+        run: |
+          BRIDGE_NAME="$(bun scripts/whatsapp-bridge-name.ts tools/whatsapp-bridge)"
+          cd tools/whatsapp-bridge
+          go test -count=1 ./...
+          go build -o "/tmp/${BRIDGE_NAME}" .

@@ -276,7 +276,7 @@ Not live until the 1.1.0 site publish. The original findings:
   in both.
 - Recipients: "xAI (Grok and Grok Bot)" / "Anthropic and xAI provide Claude,
   Grok and Grok Bot". Grok Bot signs in with Cursor's client (Anysphere's
-  app, `src/workers/remote-oauth/pinned-clients.ts`), and the marketplace is
+  app, [`src/workers/remote-oauth/pinned-clients.ts`](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/src/workers/remote-oauth/pinned-clients.ts)), and the marketplace is
   run by Anysphere. Proposed: "Anthropic (Claude), xAI (Grok), and Anysphere
   (Cursor and Grok Bot, with the models they use) receive …". Who operates
   Grok Bot could not be confirmed from a public page (x.ai/bot answered

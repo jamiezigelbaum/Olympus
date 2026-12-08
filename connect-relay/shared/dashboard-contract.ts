@@ -6,8 +6,8 @@
  * the relay never claims `not_installed`: it offers Connect, and the install
  * link for when Olympus is not on the Mac. The relay builds separately from the
  * engine, so this is a copy of the minimal shape; the contract itself is
- * src/workers/chatgpt/dashboard-contract.ts, and
- * test/relay-dashboard-contract.test.ts holds this copy assignable to it with
+ * v1-archive:src/workers/chatgpt/dashboard-contract.ts, and
+ * v1-archive:test/relay-dashboard-contract.test.ts held this copy assignable to it with
  * the same tool name and resource URI.
  */
 export const DASHBOARD_TOOL_NAME = 'olympus_dashboard';

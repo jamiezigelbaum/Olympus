@@ -143,7 +143,7 @@ or credentials). Credentials live in 1Password, never in this repository.
 
 The 5 positive and 3 negative cases, the commerce statement and the release
 notes live in `plugin.json` (`extensions.com.openai.review` and
-`.publication`); `test/chatgpt-plugin-package.test.ts` pins their shape.
+`.publication`); [`test/chatgpt-plugin-package.test.ts`](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/test/chatgpt-plugin-package.test.ts) pins their shape.
 Data: `demo-data/` (README has the file-to-tier map). Never add a negative
 case that could spend money (a zkAPI ask is a spend).
 
@@ -177,7 +177,7 @@ Identity and listing
       organization "Open Coordination Unlimited, Inc." (unverified names are
       rejected; if the portal wants an exact match, use the full name in
       `interface.developerName`). Both fields are pinned in
-      `test/chatgpt-plugin-package.test.ts`.
+      [`test/chatgpt-plugin-package.test.ts`](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/test/chatgpt-plugin-package.test.ts).
 - [ ] Submitter has org owner or Apps Management Write (`api.apps.write`).
 - [ ] Website, support, privacy and terms URLs are live over HTTPS
       (`site/`, deployed with `site/deploy/deploy.sh`).
@@ -212,12 +212,7 @@ Package
       relay answers registration itself, without state, only for ChatGPT
       return addresses, with the ChatGPT client every engine already pins
       (connect-relay/server/client-registration.ts).
-- [ ] The build under review is published to the site:
-      `bun scripts/publish-release-to-site.ts` (packages the beta.11 Google
-      Desktop client, the source default: owner decision 2026-10-03),
-      then `site/deploy/deploy.sh --dry-run` and `site/deploy/deploy.sh`.
-      `curl -fsSL https://olympusplugin.ai/install.sh | grep '^OLYMPUS_VERSION='`
-      shows the version in `plugin.json`.
+- [ ] The build under review is published to the site by the archived procedure: [v1-archive:docs/ENGINEERING_PROCESS.md#version-numbers-and-releases](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/docs/ENGINEERING_PROCESS.md#version-numbers-and-releases).
 - [ ] Fresh-install test on a clean macOS user on Apple silicon: the one
       command ends with Olympus running; ChatGPT desktop → add the plugin →
       "Connect Olympus" → Approve on the Mac → connect Dropbox → a Personal
@@ -315,9 +310,9 @@ Reviewer demo
   after each deploy and rolls back on a failure
   (`connect-relay/deploy/reviewer-check.ts`). Engines serve the same pinned
   listing on `/openai/mcp` once connected (tool calls run the current code;
-  `src/workers/chatgpt/directory-surface.ts`), and CI holds the current
-  handlers to the submitted schemas and runs the submitted pages against
-  current results (`test/chatgpt-directory-approved.test.ts`). A new
+  v1 implementation in [`src/workers/chatgpt/directory-surface.ts`](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/src/workers/chatgpt/directory-surface.ts)), and on `v1-archive` CI held the
+  handlers to the submitted schemas and ran the submitted pages against
+  current results ([`test/chatgpt-directory-approved.test.ts`](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/test/chatgpt-directory-approved.test.ts)). A new
   submission replaces the pinned listing from the submitted commit, together
   with its digests and the golden recording.
 - [ ] Demo engine has anonymous questions on, with a funded zkAPI account

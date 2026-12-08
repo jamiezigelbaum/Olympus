@@ -31,7 +31,7 @@ import { claudeAppDomain } from '../shared/mcp-app-client.ts';
  *   ciphertext it holds no key for (shared/private-answer.ts).
  *   `POST /private/<job id>/ask` (same CORS, same routing, a 16 KiB body)
  *   carries a private question sealed to the Mac's job key
- *   (src/workers/chatgpt/private-question-contract.ts).
+ *   (v1-archive:src/workers/chatgpt/private-question-contract.ts).
  *   `POST /private/<job id>/open` (same CORS, same routing) asks the Mac to
  *   open one of that answer's sources, by a token only the decrypted answer
  *   carries; the relay learns a token only when the panel uses it, so it
@@ -1064,7 +1064,7 @@ export async function startRelay(config: RelayConfig): Promise<RelayHandle> {
     session.send({ type: 'ready', installId, features: [RELAY_FEATURE_SURFACES, RELAY_FEATURE_REQUEST_LOG] });
     if (requestLog) for (const entry of offlineRequestLog.take(installId)) session.send({ type: 'request-log', ...entry });
     // `legacy_auth` sessions are what the legacy window still serves: the
-    // operator closes it once none appear (docs/design/chatgpt-plugin.md).
+    // operator closes it once none appear (v1-archive:docs/design/chatgpt-plugin.md).
     log('session_ready', { install: installTag(installId), ...(scheme === AUTH_LEGACY ? { legacy_auth: true } : {}) });
   };
 

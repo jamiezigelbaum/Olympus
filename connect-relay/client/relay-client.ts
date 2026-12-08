@@ -83,7 +83,7 @@ export interface RelayClientOptions {
   readonly forwardedPaths?: readonly string[];
   /**
    * The engine's current offline tool-list mapping for this install
-   * (src/workers/relay-surfaces.ts), or undefined when it cannot be read
+   * (v1-archive:src/workers/relay-surfaces.ts), or undefined when it cannot be read
    * right now (nothing is sent then; the relay keeps what it had).
    */
   readonly surfaces?: () => Promise<readonly SurfaceEntry[] | undefined>;

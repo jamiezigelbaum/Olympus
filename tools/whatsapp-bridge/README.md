@@ -2,8 +2,8 @@
 
 Read-only personal-WhatsApp capture daemon. Connects as a **linked device**
 via [whatsmeow](https://github.com/tulir/whatsmeow) and appends every incoming
-and outgoing text message to a local JSONL spool. The TypeScript connector
-(`src/workers/whatsapp/live-connector.ts`) reads the spool; the shared
+and outgoing text message to a local JSONL spool. The v1 TypeScript connector
+([`src/workers/whatsapp/live-connector.ts`](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/src/workers/whatsapp/live-connector.ts)) reads the spool; the shared
 connector-store machinery does storage and search. Nothing else in Olympus
 talks to WhatsApp.
 
@@ -24,7 +24,7 @@ retries in a way that looks like automation.
 
 whatsmeow is MPL-2.0 and pulls in `go.mau.fi/libsignal`, which is GPL-3.0.
 Olympus ships this bridge as source and builds it on the user's computer
-(`buildWhatsAppBridge` in `src/core/messaging-pairing.ts`), which keeps the
+(`buildWhatsAppBridge` in [`src/core/messaging-pairing.ts`](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/src/core/messaging-pairing.ts)), which keeps the
 rest of Olympus under MIT. Never publish or host a prebuilt bridge binary: a
 binary that links libsignal is a GPL-3.0 work that needs the GPL text and a
 source offer.
@@ -195,13 +195,9 @@ categorically rather than advertising a service that is not actually ready.
 
 ## Run as a service (systemd)
 
-The private host uses the repo-owned user-systemd installer. It runs the Go tests,
-builds the checked-in source to a candidate binary, atomically installs it,
-preserves the existing linked-device state, tightens session-file modes, and
-enables the capture producer for login/reboot recovery:
+The v1 user-systemd section, with its installer command, is at the `v1-archive` tag: [v1-archive:tools/whatsapp-bridge/README.md#run-as-a-service-systemd](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/tools/whatsapp-bridge/README.md#run-as-a-service-systemd). Check the service with:
 
 ```sh
-bash scripts/ops/install-private-host-whatsapp-bridge-systemd.sh
 systemctl --user status olympus-whatsapp-bridge.service --no-pager
 ```
 

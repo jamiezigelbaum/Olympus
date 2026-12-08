@@ -1,6 +1,6 @@
 /**
  * Google sign-in on the computer (owner decision 2026-10-13,
- * docs/ops/OAUTH_RELAY.md): a ChatGPT "Connect Gmail" link reaches the relay,
+ * v1-archive:docs/ops/OAUTH_RELAY.md): a ChatGPT "Connect Gmail" link reaches the relay,
  * the engine sends that relayed visit to the relay's `/connect/signin` page
  * without spending the link, and the page sends the browser to the engine on
  * loopback, where the direct visit spends it and redirects to Google.
@@ -17,8 +17,8 @@ import { SIGNIN_BRIDGE_PATH, mintCredential } from '../shared/tokens.ts';
 import { MemoryInstallRegistry } from '../server/registry.ts';
 import { startRelay, type RelayHandle } from '../server/relay.ts';
 import { signinBridge } from '../server/signin-bridge.ts';
-import { createChatGptHandoffHandler, createChatGptHandoffs } from '../../src/workers/chatgpt/handoff.ts';
-import { withRequestPeer } from '../../src/core/request-peer.ts';
+import { createChatGptHandoffHandler, createChatGptHandoffs } from './helpers/handoff.ts';
+import { withRequestPeer } from './helpers/request-peer.ts';
 
 setDefaultTimeout(20_000);
 

@@ -3,7 +3,7 @@
  *
  * This is an abuse-control speed bump, not the security boundary: the
  * boundary is PKCE plus the provider's own consent screen
- * (docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Threat model"). KV reads and writes
+ * (v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Threat model"). KV reads and writes
  * are not atomic, so two concurrent requests can both read the same count
  * before either writes back — a request can occasionally slip through one
  * over the limit. That is an accepted, documented gap: closing it exactly
@@ -18,7 +18,7 @@
  * error from `get` or `put`) may ever take down the one endpoint that makes
  * the Google publisher flow work: that would turn an abuse control into an
  * outage generator, which is the opposite of what it exists to prevent. The
- * runbook (docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md) makes creating and binding
+ * runbook (v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md) makes creating and binding
  * the KV namespace a required owner setup step precisely because gaps here
  * fail open rather than loud.
  */

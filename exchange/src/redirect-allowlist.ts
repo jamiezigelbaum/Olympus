@@ -12,12 +12,12 @@
  *
  * 1. An exact match against one of the configured relay URLs (normally just
  *    the one production relay, `https://auth.olympusplugin.ai/oauth/callback/`
- *    — see docs/ops/OAUTH_RELAY.md).
+ *    — see v1-archive:docs/ops/OAUTH_RELAY.md).
  * 2. A loopback `http://` redirect (`127.0.0.1`, `localhost`, `[::1]`, any
  *    port, any path), mirroring the relay page's own origin rules.
  *
  * Form 2 is defense in depth, not an expected code path: in Olympus's current
- * worker design (docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Why the worker never
+ * worker design (v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Why the worker never
  * sends a loopback redirect_uri here") a loopback dashboard uses the Desktop
  * pilot client directly against Google and never reaches this endpoint at
  * all. It is accepted anyway so that a future change to that routing does not

@@ -1,7 +1,7 @@
 /**
  * The ChatGPT plugin directory's MCP endpoint, shared by the relay (which
  * answers it without an engine: relay-mcp.ts) and the engine (which serves it:
- * src/workers/chatgpt/directory-surface.ts).
+ * v1-archive:src/workers/chatgpt/directory-surface.ts).
  *
  * A published directory plugin's MCP URL can never change, and OpenAI rescans
  * it daily: a tool listed there reaches directory users without another
@@ -22,7 +22,7 @@ export const DIRECTORY_MCP_PATH = '/openai/mcp';
 
 /**
  * The read-only tools a demo sign-in grant gets on the remote surface
- * (src/workers/remote-mcp.ts), and the relay's offline list for a
+ * (v1-archive:src/workers/remote-mcp.ts), and the relay's offline list for a
  * per-app demo install's credentials (server/relay-mcp.ts).
  */
 export const DEMO_GRANT_REMOTE_TOOLS: readonly string[] = Object.freeze(['olympus_search', 'source_index_status']);

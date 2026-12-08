@@ -7,7 +7,7 @@
  * returns to Olympus, so the only place that can see the wall coming is this
  * Worker — it is the one component that watches every successful consent.
  *
- * How it counts: the publisher flows request `openid` (src/core/connect.ts),
+ * How it counts: the publisher flows request `openid` (v1-archive:src/core/connect.ts),
  * so Google's authorization_code token response carries an `id_token` whose
  * `sub` names the account. That token reached this Worker straight from
  * Google's token endpoint over TLS inside this same request, so its signature
