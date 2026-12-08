@@ -685,6 +685,7 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
 
       const handleV1 = await openHandle(helpers, dir, {
         secretScreen: createScriptedSecretScreen('SECRET_GONE_RESCREEN_V1_ONLY', 'scripted-v1'),
+        limits: Object.freeze({ ...DEFAULT_LIMITS }),
       });
       try {
         fx = await seedSecretGoneFixture(
@@ -701,6 +702,7 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
 
       const handleV2 = await openHandle(helpers, dir, {
         secretScreen: createScriptedSecretScreen(uniqueToken, 'scripted-v2'),
+        limits: Object.freeze({ ...DEFAULT_LIMITS }),
       });
       try {
         const res = await handleV2.store.rescreenItem(fx.targetId);
