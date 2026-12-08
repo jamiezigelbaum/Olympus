@@ -27,8 +27,10 @@ export type StoreFactory = (
 
 export const SCRIPTED_SECRET_CANARY = 'SECRET_CANARY_TOKEN_VALUE';
 
-export function createScriptedSecretScreen(canary = SCRIPTED_SECRET_CANARY): SecretScreen {
-  const rulesVersion = 'scripted-v1';
+export function createScriptedSecretScreen(
+  canary = SCRIPTED_SECRET_CANARY,
+  rulesVersion = 'scripted-v1',
+): SecretScreen {
   const maskString = (s: string): string => s.split(canary).join('[REDACTED]');
   const maskRecord = (rec: Readonly<Record<string, unknown>> | null): Readonly<Record<string, unknown>> | null => {
     if (!rec) return null;
@@ -334,6 +336,144 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
           expect(chunkWrite.applied).toBe(false);
         } finally {
           await store.close();
+        }
+      });
+    });
+
+    test('P10/A2-fix: rescreenItem promotes newly-matching Secret item and purges text, chunks, FTS rows, and vectors', async () => {
+      await withTempDir('olympus-store-rescreen-', async (dir) => {
+        const v2Canary = 'RESCREEN_V2_NEW_SECRET_TOKEN';
+        const hitBody = `rotated secret ${v2Canary} inside stored note`;
+        const cleanBody = 'RESCREEN_CLEAN_BODY_REMAINS_INTACT';
+        const sampleEmbedding = new Uint8Array(new Float32Array([0.5, 0.5, 0.5, 0.5]).buffer);
+        const privateScope = createPrivateReadScope('conformance-rescreen-priv');
+        const elevatedScope = createElevatedReadScope({
+          maxLevel: LEVEL_SECURE,
+          callerId: 'conformance-rescreen-sec',
+          reason: 'verify rescreened Secret item is invisible even at level 10',
+        });
+
+        let hitItemId = '';
+        let cleanItemId = '';
+        const storeV1 = await makeStore(dir, {
+          secretScreen: createScriptedSecretScreen('SECRET_V1_ONLY_TOKEN', 'scripted-v1'),
+        });
+        try {
+          const accountId = await seedAccount(storeV1);
+          const hitWrite = await storeV1.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-rescreen-hit',
+            media_kind: 'text',
+            title: `Key ${v2Canary}`,
+            body_text: hitBody,
+            body_hash: 'hash-rescreen-hit',
+            saved_at: Date.UTC(2026, 0, 9),
+            extract_status: 'ready',
+            chunks: [
+              {
+                ...makeChunk(hitBody, 'ch-rescreen-hit'),
+                embedding: sampleEmbedding,
+                embedding_model: 'synthetic-embed',
+                embedding_dim: 4,
+              },
+            ],
+          });
+          const cleanWrite = await storeV1.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-rescreen-clean',
+            media_kind: 'text',
+            title: 'Clean note',
+            body_text: cleanBody,
+            body_hash: 'hash-rescreen-clean',
+            saved_at: Date.UTC(2026, 0, 9),
+            extract_status: 'ready',
+            chunks: [
+              {
+                ...makeChunk(cleanBody, 'ch-rescreen-clean'),
+                embedding: sampleEmbedding,
+                embedding_model: 'synthetic-embed',
+                embedding_dim: 4,
+              },
+            ],
+          });
+          hitItemId = hitWrite.item_id;
+          cleanItemId = cleanWrite.item_id;
+          expect(hitWrite.secret_detected).toBe(false);
+          await settlePrivateViaJudge(storeV1, hitItemId, 'hash-rescreen-hit');
+          await settlePrivateViaJudge(storeV1, cleanItemId, 'hash-rescreen-clean');
+
+          const preChunks = await storeV1.getChunksForItem(privateScope, hitItemId);
+          expect(preChunks).toHaveLength(1);
+          expect(preChunks[0]?.embedding).not.toBeNull();
+          const preFts = await storeV1.searchFts(privateScope, {
+            query: v2Canary,
+            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
+          });
+          expect(preFts.hits.some((h) => h.item_id === hitItemId)).toBe(true);
+        } finally {
+          await storeV1.close();
+        }
+
+        // Reopen with updated SecretScreen rules that now match `v2Canary`.
+        const storeV2 = await makeStore(dir, {
+          secretScreen: createScriptedSecretScreen(v2Canary, 'scripted-v2'),
+        });
+        try {
+          const resHit = await storeV2.rescreenItem(hitItemId);
+          expect(resHit.applied).toBe(true);
+          expect(resHit.item_id).toBe(hitItemId);
+          expect(resHit.tier).toBe(LEVEL_SECRET);
+          expect(resHit.tier_source).toBe('secret_screen');
+          expect(resHit.secret_detected).toBe(true);
+          expect(resHit.purged_derived).toBe(true);
+
+          for (const scope of [privateScope, elevatedScope]) {
+            expect(await storeV2.getItem(scope, hitItemId)).toBeNull();
+            expect(await storeV2.getChunksForItem(scope, hitItemId)).toHaveLength(0);
+            const ftsAfter = await storeV2.searchFts(scope, {
+              query: v2Canary,
+              limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
+            });
+            expect(ftsAfter.hits.some((h) => h.item_id === hitItemId)).toBe(false);
+          }
+
+          const verdictAfter = await storeV2.recordJudgeVerdict({
+            item_id: hitItemId,
+            judged_hash: 'hash-rescreen-hit',
+            level: LEVEL_PRIVATE,
+            judge_version: 'v1',
+            model: 'judge-1',
+          });
+          expect(verdictAfter.applied).toBe(false);
+          expect(verdictAfter.tier).toBe(LEVEL_SECRET);
+
+          const chunksAfter = await storeV2.replaceChunks({
+            item_id: hitItemId,
+            expected_body_hash: 'hash-rescreen-hit',
+            chunks: [makeChunk('restored chunk', 'ch-after-rescreen')],
+          });
+          expect(chunksAfter.applied).toBe(false);
+
+          const resClean = await storeV2.rescreenItem(cleanItemId);
+          expect(resClean.applied).toBe(true);
+          expect(resClean.tier).toBe(LEVEL_PRIVATE);
+          expect(resClean.tier_source).toBe('judge');
+          expect(resClean.secret_detected).toBe(false);
+          expect(resClean.purged_derived).toBe(false);
+          const cleanItemAfter = await storeV2.getItem(privateScope, cleanItemId);
+          expect(cleanItemAfter?.body_text).toBe(cleanBody);
+          const cleanChunksAfter = await storeV2.getChunksForItem(privateScope, cleanItemId);
+          expect(cleanChunksAfter).toHaveLength(1);
+          expect(cleanChunksAfter[0]?.embedding).not.toBeNull();
+
+          const resMissing = await storeV2.rescreenItem('non-existent-item-id');
+          expect(resMissing.applied).toBe(false);
+          expect(resMissing.secret_detected).toBe(false);
+          expect(resMissing.purged_derived).toBe(false);
+        } finally {
+          await storeV2.close();
         }
       });
     });

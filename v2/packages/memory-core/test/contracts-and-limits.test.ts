@@ -51,14 +51,19 @@ import {
   type QueueStatus,
   type ReadItemPayload,
   type ReadScope,
+  type RescreenItemResult,
   type SearchHit,
   type SortStage,
   type SortStageDeps,
   type SortStageItem,
   type SortStageOptions,
+  type SortStageResult,
+  type SortStageUndecided,
+  type SortStageUndecidedKind,
   type SortStageVerdict,
   type SourceDescriptor,
   type SourceFreshnessEntry,
+  type SourceFreshnessErrorCode,
   type SourceFreshnessOutcome,
   type Store,
   type VerbCallOptions,
@@ -291,6 +296,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       freshnessReport?: FreshnessReport;
       freshnessOptions?: FreshnessRequestOptions;
       freshnessEntry?: SourceFreshnessEntry;
+      freshnessErrorCode?: SourceFreshnessErrorCode;
       freshnessOutcome?: SourceFreshnessOutcome;
       sortStage?: SortStage;
       sortStageDeps?: SortStageDeps;
@@ -298,8 +304,33 @@ describe('L0 memory-core contracts, types, and limits', () => {
       sortStageItem?: SortStageItem;
       sortStageOptions?: SortStageOptions;
       sortStageVerdict?: SortStageVerdict;
+      sortStageUndecided?: SortStageUndecided;
+      sortStageUndecidedKind?: SortStageUndecidedKind;
+      sortStageResult?: SortStageResult;
+      rescreenItemResult?: RescreenItemResult;
     } = {};
     expect(Object.keys(typeChecks)).toHaveLength(0);
+
+    // Compile-time invariants from Amendment 2 corrections:
+    // 1. SortStage.sort returns Promise<SortStageResult> ({ verdicts, undecided }).
+    type SortReturnCheck = ReturnType<SortStage['sort']> extends Promise<SortStageResult> ? true : never;
+    const sortReturnOk: SortReturnCheck = true;
+    // 2. QueueDeps never carries secretScreen; Store exposes rescreenItem.
+    type NoQueueSecretScreen = 'secretScreen' extends keyof QueueDeps ? never : true;
+    const noQueueSecretScreenOk: NoQueueSecretScreen = true;
+    const rescreenMethod: Store['rescreenItem'] | undefined = undefined;
+    // 3. FreshnessRequestOptions has no waitBudgetMs; SourceFreshnessEntry.error is closed SourceFreshnessErrorCode.
+    type NoWaitBudget = 'waitBudgetMs' extends keyof FreshnessRequestOptions ? never : true;
+    const noWaitBudgetOk: NoWaitBudget = true;
+    type FreshnessErrorCheck =
+      Exclude<SourceFreshnessEntry['error'], undefined> extends SourceFreshnessErrorCode ? true : never;
+    const freshnessErrorOk: FreshnessErrorCheck = true;
+
+    expect(sortReturnOk).toBe(true);
+    expect(noQueueSecretScreenOk).toBe(true);
+    expect(rescreenMethod).toBeUndefined();
+    expect(noWaitBudgetOk).toBe(true);
+    expect(freshnessErrorOk).toBe(true);
   });
 
   test('Amendment 4: exposes parent/attachment fields on cards, read, filter, and batched Store.getItemAttachments', () => {
