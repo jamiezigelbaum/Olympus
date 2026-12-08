@@ -1,12 +1,7 @@
 // Single owner-rule precedence resolver (Plan 3.2, R8, R40, A5).
 // Called by both single-item writes and bulk rule mutations via RuleLookup.
 
-import {
-  LEVEL_SECURE,
-  type Level,
-  type OwnerRuleTargetKind,
-  type TierSource,
-} from '../types.ts';
+import { LEVEL_SECURE, type Level, type OwnerRuleTargetKind, type TierSource } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 
 export interface ItemRuleContext {
@@ -67,7 +62,7 @@ export function loadRuleLookup(db: SqliteDatabase): RuleLookup {
   };
   const rows = db
     .prepare(
-      "SELECT target_kind, target_id, tier FROM owner_rules " +
+      'SELECT target_kind, target_id, tier FROM owner_rules ' +
         "WHERE rule_kind = 'tier' AND tier IS NOT NULL",
       'rule_load_all',
     )
@@ -131,10 +126,7 @@ function resolveParentItemRuleTierWithLookup(
   if (!parentItemId || lookup.rules.item.size === 0) return null;
   const hit = lookup.parentItemCache.get(parentItemId);
   if (hit !== undefined) return hit;
-  const st = db.prepare(
-    'SELECT parent_item_id AS pid FROM items WHERE id = ?',
-    'rule_parent_item',
-  );
+  const st = db.prepare('SELECT parent_item_id AS pid FROM items WHERE id = ?', 'rule_parent_item');
   const seen = new Set<string>();
   let cur: string | null = parentItemId;
   let maxTier: Level | null = null;
@@ -171,7 +163,11 @@ function resolveOwnRuleTierWithLookup(
   if (ctx.conversationId) {
     take(
       chainRuleCached(
-        db, 'conversations', ctx.conversationId, lookup.rules.conversation, lookup.convCache,
+        db,
+        'conversations',
+        ctx.conversationId,
+        lookup.rules.conversation,
+        lookup.convCache,
       ),
     );
   }
@@ -237,7 +233,7 @@ export function resolveEffectiveTierWithLookup(
         }
       : { tier: LEVEL_SECURE, tierSource: 'pending', ...NULL_VERDICT };
   }
-  if (own?.tierSource === 'manual' || !ctx.parentItemId) return base;
+  if (!ctx.parentItemId) return base;
   const pTier = resolveParentItemRuleTierWithLookup(db, ctx.parentItemId, lookup);
   if (
     pTier !== null &&

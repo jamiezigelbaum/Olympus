@@ -2,19 +2,32 @@
 
 import { createHash } from 'node:crypto';
 import type { ScopedItem, UpsertChunkInput } from '../contracts/store.ts';
-import type { Chunk, Identity, IdentityNameSource, Person, ResolvedSender, TotalMatching, WorkFailure } from '../types.ts';
+import type {
+  Chunk,
+  Identity,
+  IdentityNameSource,
+  Person,
+  ResolvedSender,
+  TotalMatching,
+  WorkFailure,
+} from '../types.ts';
 
 export const hashItemId = (accountId: string, externalId: string): string =>
   createHash('sha256').update(accountId).update('\0').update(externalId).digest('hex');
 
-export const sha256Text = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+export const sha256Text = (text: string): string =>
+  createHash('sha256').update(text, 'utf8').digest('hex');
 
 export function parseJsonObject(raw: string | undefined): Record<string, unknown> {
   if (!raw || raw === '{}') return {};
   try {
-    const p = JSON.parse(raw) as unknown;
-    return p && typeof p === 'object' && !Array.isArray(p) ? (p as Record<string, unknown>) : {};
-  } catch { return {}; }
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 export const encodeCursor = (payload: Record<string, unknown>): string =>
@@ -22,41 +35,67 @@ export const encodeCursor = (payload: Record<string, unknown>): string =>
 
 export function decodeCursor<T extends Record<string, unknown>>(cursor: string): T {
   try {
-    const p = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as unknown;
-    if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error();
-    return p as T;
-  } catch { throw new Error('Invalid pagination cursor'); }
+    const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Cursor is not an object');
+    }
+    return parsed as T;
+  } catch {
+    throw new Error('Invalid pagination cursor');
+  }
 }
 
 export const formatTotalMatching = (count: number, cap: number): TotalMatching =>
   count > cap ? (`${cap}+` as TotalMatching) : count;
 
-export const toUint8Array = (v: unknown): Uint8Array | null =>
-  v instanceof Uint8Array ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : v instanceof ArrayBuffer ? new Uint8Array(v) : null;
+export const toUint8Array = (v: unknown): Uint8Array | null => {
+  if (v instanceof Uint8Array) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  return null;
+};
 
-export function validateChunkOffsets(chunks: readonly UpsertChunkInput[], bodyText: string | null): void {
+export function validateChunkOffsets(
+  chunks: readonly UpsertChunkInput[],
+  bodyText: string | null,
+): void {
   const maxLen = bodyText === null ? 0 : bodyText.length;
   for (const c of chunks) {
-    if (!Number.isInteger(c.start_char) || !Number.isInteger(c.end_char) || c.start_char < 0 || c.end_char < c.start_char) {
+    if (
+      !Number.isInteger(c.start_char) ||
+      !Number.isInteger(c.end_char) ||
+      c.start_char < 0 ||
+      c.end_char < c.start_char
+    ) {
       throw new RangeError(`Invalid chunk character range [${c.start_char}, ${c.end_char})`);
     }
-    if (c.last_item_id == null && c.end_char > maxLen) {
-      throw new RangeError(`Chunk end_char ${c.end_char} exceeds body_text UTF-16 length ${maxLen}`);
+    const isStretch = (c.members !== undefined && c.members.length > 1) || c.last_item_id != null;
+    if (!isStretch && c.end_char > maxLen) {
+      throw new RangeError(
+        `Chunk end_char ${c.end_char} exceeds body_text UTF-16 length ${maxLen}`,
+      );
     }
   }
 }
 
 export const mapPerson = (r: Record<string, unknown>): Person => ({
-  ...(r as unknown as Person), is_owner: Number(r.is_owner) === 1, is_exchanged: Number(r.is_exchanged) === 1,
+  ...(r as unknown as Person),
+  is_owner: Number(r.is_owner) === 1,
+  is_exchanged: Number(r.is_exchanged) === 1,
 });
+
 export const mapIdentity = (r: Record<string, unknown>): Identity => ({
-  ...(r as unknown as Identity), is_shared: Number(r.is_shared) === 1,
+  ...(r as unknown as Identity),
+  is_shared: Number(r.is_shared) === 1,
 });
+
 export const mapChunk = (r: Record<string, unknown>): Chunk => ({
-  ...(r as unknown as Chunk), embedding: toUint8Array(r.embedding),
+  ...(r as unknown as Chunk),
+  embedding: toUint8Array(r.embedding),
 });
+
 export const mapWorkFailure = (r: Record<string, unknown>): WorkFailure => ({
-  ...(r as unknown as WorkFailure), parked: Number(r.parked) === 1,
+  ...(r as unknown as WorkFailure),
+  parked: Number(r.parked) === 1,
 });
 
 export function buildResolvedSender(r: Record<string, unknown>): ResolvedSender | null {
@@ -65,24 +104,62 @@ export function buildResolvedSender(r: Record<string, unknown>): ResolvedSender 
   const forwarded = r.forwarded_from == null ? null : String(r.forwarded_from);
   const quoted = r.quoted_author == null ? null : String(r.quoted_author);
   if (Number(r.is_from_me) === 1) {
-    return { person_id: personId, identity_id: identityId, is_from_me: true, display_name: 'You', name_source: 'owner', forwarded_from: forwarded, quoted_author: quoted };
+    return {
+      person_id: personId,
+      identity_id: identityId,
+      is_from_me: true,
+      display_name: 'You',
+      name_source: 'owner',
+      forwarded_from: forwarded,
+      quoted_author: quoted,
+    };
   }
   if (!identityId) return null;
   const idSrc = (r.sender_name_source as IdentityNameSource | null) ?? 'raw';
   const idName = r.sender_identity_name == null ? null : String(r.sender_identity_name);
   const perName = r.sender_person_name == null ? null : String(r.sender_person_name);
   const valNorm = r.sender_value_norm == null ? null : String(r.sender_value_norm);
-  const [displayName, nameSource]: [string, ResolvedSender['name_source']] =
-    idSrc === 'contact' && idName ? [idName, 'contact']
-    : perName ? [perName, idSrc === 'contact' ? 'contact' : 'profile']
-    : idName ? [idName, idSrc]
-    : valNorm ? [valNorm, 'raw']
-    : ['Unknown', 'fallback'];
-  return { person_id: personId, identity_id: identityId, is_from_me: false, display_name: displayName, name_source: nameSource, forwarded_from: forwarded, quoted_author: quoted };
+  let displayName: string;
+  let nameSource: ResolvedSender['name_source'];
+  if (idSrc === 'contact' && idName) {
+    displayName = idName;
+    nameSource = 'contact';
+  } else if (perName) {
+    displayName = perName;
+    nameSource = idSrc === 'contact' ? 'contact' : 'profile';
+  } else if (idName) {
+    displayName = idName;
+    nameSource = idSrc;
+  } else if (valNorm) {
+    displayName = valNorm;
+    nameSource = 'raw';
+  } else {
+    displayName = 'Unknown';
+    nameSource = 'fallback';
+  }
+  return {
+    person_id: personId,
+    identity_id: identityId,
+    is_from_me: false,
+    display_name: displayName,
+    name_source: nameSource,
+    forwarded_from: forwarded,
+    quoted_author: quoted,
+  };
 }
 
-export function mapScopedItem(r: Record<string, unknown>, folderNames: readonly string[]): ScopedItem {
-  const { sender_person_id: _1, sender_identity_name: _2, sender_name_source: _3, sender_value_norm: _4, sender_person_name: _5, ...base } = r;
+export function mapScopedItem(
+  r: Record<string, unknown>,
+  folderNames: readonly string[],
+): ScopedItem {
+  const {
+    sender_person_id: _1,
+    sender_identity_name: _2,
+    sender_name_source: _3,
+    sender_value_norm: _4,
+    sender_person_name: _5,
+    ...base
+  } = r;
   return {
     ...(base as unknown as ScopedItem),
     is_from_me: Number(r.is_from_me) === 1,

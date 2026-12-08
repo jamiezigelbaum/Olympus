@@ -1,96 +1,77 @@
-// SQLite-backed Store entry point (Plan 3.1, 3.2, 3.4, R8, R15, freeze review A & D).
-// Exposes strictly the frozen Store and VectorIndex interfaces with no side doors.
+// SQLite-backed Store entry point (Plan 3.1, 3.2, 3.4, R8, R15, Amendments 8 & 9).
+// Wall 3: `openStore` is the store's sole value export; `deps.limits` is required.
 
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { SecretScreen } from '../contracts/secret-screen.ts';
-import type { Store } from '../contracts/store.ts';
-import type { VectorIndex } from '../contracts/vector-index.ts';
-import { DEFAULT_LIMITS, type Limits } from '../limits.ts';
+import type { Store, StoreDeps } from '../contracts/store.ts';
 import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
 import { runMigrations } from './migrate.ts';
 import { createStoreReaders } from './reads.ts';
-import { applyDeleteOwnerRule, applyUpsertOwnerRule, checkpointAfterSecretPurge } from './rules.ts';
+import {
+  applyDeleteOwnerRule,
+  applyUndoOwnerRuleChange,
+  applyUpsertOwnerRule,
+  checkpointAfterSecretPurge,
+} from './rules.ts';
 import { ExactFloat32VectorIndex, type VectorOps } from './vectors.ts';
 import { runItemWrite } from './write-path.ts';
 
-export interface OpenStoreOptions {
-  readonly secretScreen: SecretScreen;
-  readonly limits?: Limits;
-  readonly dbFilename?: string;
-  readonly readonly?: boolean;
-  readonly onSlowSql?: (name: string, durationMs: number) => void;
-}
-
-export async function openStoreWithVectorIndex(
-  dataDir: string,
-  options: OpenStoreOptions,
-): Promise<{ readonly store: Store; readonly vectorIndex: VectorIndex }> {
-  const limits = options.limits ?? DEFAULT_LIMITS;
-  if (!options.readonly) mkdirSync(dataDir, { recursive: true });
-  const dbPath = join(dataDir, options.dbFilename ?? 'olympus.db');
+export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store> {
+  if (!deps || !deps.limits || typeof deps.limits !== 'object') {
+    throw new Error('openStore requires deps.limits');
+  }
+  const { limits, secretScreen } = deps;
+  if (!deps.readonly) mkdirSync(dataDir, { recursive: true });
+  const dbPath = join(dataDir, deps.dbFilename ?? 'olympus.db');
   const db = await openDatabase(dbPath, {
-    busyTimeoutMs: limits.DB_BUSY_TIMEOUT_MS,
-    readonly: options.readonly,
-    slowSqlLogMs: limits.SLOW_SQL_LOG_MS,
-    onSlowSql: options.onSlowSql,
+    limits,
+    readonly: deps.readonly,
+    onSlowSql: deps.onSlowSql,
   });
-  if (!options.readonly) runMigrations(db);
+  if (!deps.readonly) runMigrations(db);
 
-  const vecImpl = new ExactFloat32VectorIndex(db);
-  const onVec = (ops: VectorOps): void => { vecImpl.applyPostCommit(ops); };
+  const vectors = new ExactFloat32VectorIndex();
+  vectors.loadFromDatabase(db);
+  const onVec = (ops: VectorOps): void => {
+    vectors.applyPostCommit(ops);
+  };
 
   const storeImpl: Store = {
-    ...createStoreReaders(db, limits),
+    ...createStoreReaders(db, limits, vectors),
     ...createStoreEntities(db, limits),
     close: async () => {
       db.close();
     },
-    upsertItem: async (input) =>
-      runItemWrite(db, options.secretScreen, { kind: 'upsert', input }, onVec),
+    upsertItem: async (input) => runItemWrite(db, secretScreen, { kind: 'upsert', input }, onVec),
     recordJudgeVerdict: async (input) =>
-      runItemWrite(db, options.secretScreen, { kind: 'verdict', input }, onVec),
+      runItemWrite(db, secretScreen, { kind: 'verdict', input }, onVec),
     recordExtractResult: async (input) =>
-      runItemWrite(db, options.secretScreen, { kind: 'extract', input }, onVec),
+      runItemWrite(db, secretScreen, { kind: 'extract', input }, onVec),
     importSettledItem: async (input) =>
-      runItemWrite(db, options.secretScreen, { kind: 'import_settled', input }, onVec),
+      runItemWrite(db, secretScreen, { kind: 'import_settled', input }, onVec),
     replaceChunks: async (input) =>
-      runItemWrite(db, options.secretScreen, { kind: 'replace_chunks', input }, onVec),
+      runItemWrite(db, secretScreen, { kind: 'replace_chunks', input }, onVec),
     rescreenItem: async (itemId) =>
-      runItemWrite(db, options.secretScreen, { kind: 'rescreen', itemId }, onVec),
+      runItemWrite(db, secretScreen, { kind: 'rescreen', itemId }, onVec),
     upsertOwnerRule: async (input) => {
       const outcome = applyUpsertOwnerRule(db, input);
       onVec(outcome.vectorOps);
-      if (outcome.purgedSecret) {
-        checkpointAfterSecretPurge(db);
-      }
+      if (outcome.purgedSecret) checkpointAfterSecretPurge(db);
       return outcome.result;
     },
-    deleteOwnerRule: async (ruleId) => {
-      const outcome = applyDeleteOwnerRule(db, ruleId);
+    deleteOwnerRule: async (ruleId, change) => {
+      const outcome = applyDeleteOwnerRule(db, ruleId, change);
       onVec(outcome.vectorOps);
-      if (outcome.purgedSecret) {
-        checkpointAfterSecretPurge(db);
-      }
+      if (outcome.purgedSecret) checkpointAfterSecretPurge(db);
+      return outcome.result;
+    },
+    undoOwnerRuleChange: async (changeId, nowMs) => {
+      const outcome = applyUndoOwnerRuleChange(db, changeId, nowMs);
+      onVec(outcome.vectorOps);
+      if (outcome.purgedSecret) checkpointAfterSecretPurge(db);
       return outcome.result;
     },
   };
-  const store: Store = Object.freeze(storeImpl);
-
-  return { store, vectorIndex: vecImpl.asVectorIndex() };
+  return Object.freeze(storeImpl);
 }
-
-export async function openStore(dataDir: string, options: OpenStoreOptions): Promise<Store> {
-  return (await openStoreWithVectorIndex(dataDir, options)).store;
-}
-
-export {
-  openDatabase,
-  type OpenDatabaseOptions,
-  type SqliteDatabase,
-  type SqliteStatement,
-  type SqlParam,
-} from './driver.ts';
-export { runMigrations } from './migrate.ts';
-export { createExactFloat32VectorIndex } from './vectors.ts';

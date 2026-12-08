@@ -17,9 +17,8 @@ function cString(value: string) {
 
 function pendingStatementStatus(path: string, sql: string, params: readonly unknown[]) {
   // Bun's JS statement wrapper does not expose sqlite3_stmt_status.
-  const pathToLibrary = process.platform === 'darwin'
-    ? '/usr/lib/libsqlite3.dylib'
-    : 'libsqlite3.so.0';
+  const pathToLibrary =
+    process.platform === 'darwin' ? '/usr/lib/libsqlite3.dylib' : 'libsqlite3.so.0';
   const lib = dlopen(pathToLibrary, {
     sqlite3_open_v2: { args: ['ptr', 'ptr', 'i32', 'ptr'], returns: 'i32' },
     sqlite3_prepare_v2: { args: ['ptr', 'ptr', 'i32', 'ptr', 'ptr'], returns: 'i32' },
@@ -77,7 +76,8 @@ async function seed(store: Store, accountId: string, from: number, to: number) {
   }
 }
 
-storeTest('idle embed plans have no SCAN and statement work stays flat at 10x',
+storeTest(
+  'idle embed plans have no SCAN and statement work stays flat at 10x',
   async (store, dir) => {
     const owner = await account(store);
     const path = join(dir, 'olympus.db');

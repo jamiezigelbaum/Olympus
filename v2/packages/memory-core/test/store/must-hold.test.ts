@@ -8,8 +8,10 @@
 import { join } from 'node:path';
 import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
+import { DEFAULT_LIMITS } from '../../src/limits.ts';
+import { openDatabase } from '../../src/store/driver.ts';
 import { explainPendingWork } from '../../src/store/entities.ts';
-import { openDatabase, openStore, openStoreWithVectorIndex } from '../../src/store/index.ts';
+import { openStore } from '../../src/store/index.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECURE,
@@ -17,24 +19,37 @@ import {
   createPrivateReadScope,
 } from '../../src/types.ts';
 
-const opts = () => ({ secretScreen: createScriptedSecretScreen() });
+const opts = () => ({ secretScreen: createScriptedSecretScreen(), limits: DEFAULT_LIMITS });
 
 describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
   test('Plan 3.4 completeness: filtered listItems, searchFts, and VectorIndex equal exhaustive scan at 0.1%, 1%, 10%, 100%', async () => {
     await withTempDir('olympus-completeness-', async (dir) => {
-      const { store, vectorIndex } = await openStoreWithVectorIndex(dir, opts());
+      const store = await openStore(dir, opts());
       try {
         const acct = await store.upsertAccount({
           source: 'syn-comp',
           external_account_id: 'c1',
           display_name: 'Comp Account',
         });
-        const f01 = await store.upsertFolder({ account_id: acct.id, external_id: 'f01', name: 'Sel01' });
-        const f1 = await store.upsertFolder({ account_id: acct.id, external_id: 'f1', name: 'Sel1' });
-        const f10 = await store.upsertFolder({ account_id: acct.id, external_id: 'f10', name: 'Sel10' });
+        const f01 = await store.upsertFolder({
+          account_id: acct.id,
+          external_id: 'f01',
+          name: 'Sel01',
+        });
+        const f1 = await store.upsertFolder({
+          account_id: acct.id,
+          external_id: 'f1',
+          name: 'Sel1',
+        });
+        const f10 = await store.upsertFolder({
+          account_id: acct.id,
+          external_id: 'f10',
+          name: 'Sel10',
+        });
 
         const total = 1000;
-        const groundTruth: { id: string; chunkId: string; folders: string[]; vec: Float32Array }[] = [];
+        const groundTruth: { id: string; chunkId: string; folders: string[]; vec: Float32Array }[] =
+          [];
         const baseTs = Date.UTC(2026, 3, 1);
 
         for (let i = 0; i < total; i += 1) {
@@ -160,8 +175,10 @@ describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
           const allowedIds = await store.listMatchingItemIds(scope, filter);
           expect(allowedIds).toEqual(expectedIdSet);
           const topK = Math.min(20, c.expectedCount);
-          const vecHits = await vectorIndex.search(queryVec, topK, {
-            allowed_item_ids: allowedIds,
+          const vecRes = await store.searchVectors(scope, {
+            vector: queryVec,
+            limit: topK,
+            filter,
             index_version: 'v1',
           });
           const expectedTopK = [...expectedRows]
@@ -171,7 +188,7 @@ describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
             )
             .slice(0, topK)
             .map((r) => r.id);
-          expect(vecHits.map((h) => h.item_id)).toEqual(expectedTopK);
+          expect(vecRes.hits.map((h) => h.item_id)).toEqual(expectedTopK);
         }
       } finally {
         await store.close();
@@ -222,7 +239,10 @@ describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
         }
 
         const qOpts = { limit: 20, now_ms: Date.now(), active_index_version: 'v1' };
-        const roDb = await openDatabase(join(dir, 'olympus.db'), { readonly: true });
+        const roDb = await openDatabase(join(dir, 'olympus.db'), {
+          limits: DEFAULT_LIMITS,
+          readonly: true,
+        });
         try {
           for (const stage of ['extract', 'screen', 'judge', 'embed'] as const) {
             const pending = await store.nextPendingWork(stage, qOpts);
@@ -230,17 +250,18 @@ describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
             const plan = explainPendingWork(roDb, stage, qOpts);
             console.log(`[EXPLAIN QUERY PLAN ${stage}]`, plan.join(' | '));
             const joined = plan.join('\n');
-            expect(joined).not.toMatch(/\bSCAN (?:i|items)\b(?! USING INDEX)/);
-            expect(joined).not.toMatch(/\bSCAN (?:c|chunks)\b(?! USING INDEX)/);
+            if (stage === 'embed') {
+              expect(joined).not.toMatch(/\bSCAN\b/i);
+            } else {
+              expect(joined).not.toMatch(/\bSCAN (?:i|items)\b(?! USING INDEX)/);
+            }
           }
 
           expect(explainPendingWork(roDb, 'extract', qOpts).join(' ')).toContain('idx_q_extract');
           expect(explainPendingWork(roDb, 'screen', qOpts).join(' ')).toContain('idx_q_screen');
           expect(explainPendingWork(roDb, 'judge', qOpts).join(' ')).toContain('idx_q_judge');
           const embedPlan = explainPendingWork(roDb, 'embed', qOpts).join(' ');
-          expect(embedPlan).toContain('idx_q_embed_chunks');
-          expect(embedPlan).toContain('idx_q_embed_version');
-          expect(embedPlan).toContain('items_without_chunks');
+          expect(embedPlan).toContain('item_embed_state');
         } finally {
           roDb.close();
         }

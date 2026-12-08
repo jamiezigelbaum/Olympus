@@ -10,7 +10,10 @@ const change = { actor: 'owner_dashboard', op: 'upsert_owner_rule' } as const;
 
 function rule(id: string) {
   return {
-    target_kind: 'item', target_id: id, rule_kind: 'tier', source_origin: 'dashboard',
+    target_kind: 'item',
+    target_id: id,
+    rule_kind: 'tier',
+    source_origin: 'dashboard',
   } as const;
 }
 
@@ -36,9 +39,10 @@ storeTest('a rule and one change row are committed, restored and marked', async 
   const now = saved.created_at + 1;
   assert.equal((await store.undoOwnerRuleChange(saved.id, now)).undone, true);
   const restored = await store.listOwnerRules();
-  assert.deepEqual(restored.map(({ id, tier }) => ({ id, tier })), [
-    { id: before.rule.id, tier: LEVEL_PRIVATE },
-  ]);
+  assert.deepEqual(
+    restored.map(({ id, tier }) => ({ id, tier })),
+    [{ id: before.rule.id, tier: LEVEL_PRIVATE }],
+  );
   assert.equal((await store.getItem(high, item.item_id))?.tier, LEVEL_PRIVATE);
   assert.equal((await store.getChange(saved.id))?.undone_at, now);
   assert.equal((await store.undoOwnerRuleChange(saved.id, now + 1)).undone, false);
@@ -60,9 +64,15 @@ storeTest('a failed change insert rolls back the rule and its effect', async (st
   } finally {
     db.close();
   }
-  await assert.rejects(() => store.upsertOwnerRule({
-    ...rule(item.item_id), tier: LEVEL_SECURE, change,
-  }), /fixture change insert failed/);
+  await assert.rejects(
+    () =>
+      store.upsertOwnerRule({
+        ...rule(item.item_id),
+        tier: LEVEL_SECURE,
+        change,
+      }),
+    /fixture change insert failed/,
+  );
   assert.deepEqual(await store.listOwnerRules(), []);
   assert.deepEqual(await store.listChanges(), []);
   assert.equal((await store.getItem(high, item.item_id))?.tier, LEVEL_PRIVATE);

@@ -1,5 +1,6 @@
--- 0002: FTS5 tables (with secure-delete), trigram name search, chunk effective-level view,
--- parent-child / judge-verdict helper tables, derived queue partial indexes, and backfill (Plan 3.1, 3.2).
+-- 0002: FTS5 tables (with secure-delete), trigram name search, explicit chunk_members,
+-- chunk effective-level view over chunk_members, parent-child / judge-verdict / embed-state
+-- helper tables, derived queue partial indexes, and backfill (Plan 3.1, 3.2, Amendment 9).
 -- Does not alter any column of 0001_initial.sql.
 
 -- 1. Full-text search over chunks (unicode61 with Latin diacritic folding, 2/3-char prefixes, secure-delete for P10)
@@ -164,44 +165,39 @@ CREATE TRIGGER trg_items_names_ad AFTER DELETE ON items BEGIN
   DELETE FROM names_fts_entries WHERE entity_kind = 'item' AND entity_id = old.id;
 END;
 
--- 3. Single effective-level definition for every chunk (single-item or chat stretch, R15, R35)
+-- 3. Explicit chunk membership and single effective-level relation (Wall 1, Amendment 9)
+-- A chunk's level is always the highest level among its named members; never computed from dates.
+CREATE TABLE chunk_members (
+  chunk_id TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+  item_id  TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  PRIMARY KEY (chunk_id, item_id)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_chunk_members_item ON chunk_members(item_id, chunk_id);
+
 CREATE VIEW chunk_effective_levels AS
 SELECT
   c.rowid AS chunk_rowid,
   c.id AS chunk_id,
   c.item_id,
-  c.last_item_id,
   CASE
-    WHEN i1.status != 'live' THEN 0
-    WHEN c.last_item_id IS NULL THEN 1
-    WHEN EXISTS (SELECT 1 FROM items i2 WHERE i2.id = c.last_item_id AND i2.status = 'live') THEN 1
+    WHEN EXISTS (SELECT 1 FROM chunk_members cm WHERE cm.chunk_id = c.id)
+      AND NOT EXISTS (
+        SELECT 1
+        FROM chunk_members cm
+        JOIN items m ON m.id = cm.item_id
+        WHERE cm.chunk_id = c.id AND m.status != 'live'
+      )
+    THEN 1
     ELSE 0
   END AS is_live,
-  CASE
-    WHEN c.last_item_id IS NULL THEN i1.tier
-    ELSE MAX(
-      i1.tier,
-      COALESCE((
-        SELECT MAX(m.tier)
-        FROM items i2
-        JOIN items m ON (
-          m.id = i2.id OR (
-            i1.conversation_id IS NOT NULL
-            AND i2.conversation_id = i1.conversation_id
-            AND m.conversation_id = i1.conversation_id
-            AND (m.status = 'live' OR m.tier = 30)
-            AND (
-              ((COALESCE(m.authored_at, m.saved_at), m.id) BETWEEN (COALESCE(i1.authored_at, i1.saved_at), i1.id) AND (COALESCE(i2.authored_at, i2.saved_at), i2.id))
-              OR ((COALESCE(m.authored_at, m.saved_at), m.id) BETWEEN (COALESCE(i2.authored_at, i2.saved_at), i2.id) AND (COALESCE(i1.authored_at, i1.saved_at), i1.id))
-            )
-          )
-        )
-        WHERE i2.id = c.last_item_id
-      ), 30)
-    )
-  END AS effective_tier
-FROM chunks c
-JOIN items i1 ON i1.id = c.item_id;
+  COALESCE((
+    SELECT MAX(m.tier)
+    FROM chunk_members cm
+    JOIN items m ON m.id = cm.item_id
+    WHERE cm.chunk_id = c.id
+  ), 30) AS effective_tier
+FROM chunks c;
 
 -- 4. Helper tables for parent-child following (Amendment 5) and judged-verdict recall on rule removal
 CREATE TABLE child_inheritance (
@@ -219,7 +215,7 @@ CREATE TABLE item_judge_verdicts (
   judged_at     INTEGER NOT NULL
 ) WITHOUT ROWID;
 
--- 5. Derived queue partial indexes (Plan 3.2: zero full-table scans when idle)
+-- 5. Derived queue partial indexes and O(1) idle embed-state index (Plan 3.2, Fix 3)
 CREATE INDEX idx_q_extract
   ON items(COALESCE(authored_at, saved_at) DESC, id DESC)
   WHERE status = 'live' AND extract_status = 'pending';
@@ -234,56 +230,96 @@ CREATE INDEX idx_q_judge
   WHERE status = 'live' AND extract_status = 'ready' AND screened_hash = body_hash
     AND tier != 30 AND tier_source = 'pending';
 
-CREATE INDEX idx_q_embed_chunks ON chunks(item_id, index_version) WHERE embedding IS NULL;
-CREATE INDEX idx_q_embed_version ON chunks(index_version, item_id);
 CREATE INDEX idx_chunks_media_sha256 ON chunks(media_sha256) WHERE media_sha256 IS NOT NULL;
-CREATE INDEX idx_chunks_stretch ON chunks(last_item_id) WHERE last_item_id IS NOT NULL;
 
-CREATE TABLE items_without_chunks (
-  item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
-  sort_ts INTEGER NOT NULL
+-- Tracks each eligible item's embedded index_version(s), or '' when it has no embedded chunk.
+-- Querying index_version < active OR index_version > active is O(1) with zero SCAN when idle.
+CREATE TABLE item_embed_state (
+  index_version TEXT NOT NULL,
+  item_id       TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  PRIMARY KEY (index_version, item_id)
 ) WITHOUT ROWID;
 
-CREATE INDEX idx_items_without_chunks_sort ON items_without_chunks(sort_ts DESC, item_id DESC);
+CREATE INDEX idx_item_embed_state_item ON item_embed_state(item_id, index_version);
 
-CREATE TRIGGER trg_items_wo_chunks_ai AFTER INSERT ON items
+CREATE TRIGGER trg_items_embed_ai AFTER INSERT ON items
 WHEN new.status = 'live' AND new.extract_status = 'ready' AND new.body_hash IS NOT NULL
   AND new.screened_hash = new.body_hash AND new.tier != 30 BEGIN
-  INSERT OR IGNORE INTO items_without_chunks(item_id, sort_ts)
-  VALUES (new.id, COALESCE(new.authored_at, new.saved_at));
+  INSERT OR IGNORE INTO item_embed_state(index_version, item_id) VALUES ('', new.id);
 END;
 
-CREATE TRIGGER trg_items_wo_chunks_au AFTER UPDATE OF status, extract_status, body_hash, screened_hash, tier ON items
+CREATE TRIGGER trg_items_embed_au AFTER UPDATE OF status, extract_status, body_hash, screened_hash, tier ON items
 WHEN old.status != new.status OR old.extract_status != new.extract_status
   OR old.body_hash IS NOT new.body_hash OR old.screened_hash IS NOT new.screened_hash
   OR (old.tier = 30) != (new.tier = 30) BEGIN
-  DELETE FROM items_without_chunks WHERE item_id = new.id;
-  INSERT OR IGNORE INTO items_without_chunks(item_id, sort_ts)
-  SELECT new.id, COALESCE(new.authored_at, new.saved_at)
-  WHERE new.status = 'live' AND new.extract_status = 'ready' AND new.body_hash IS NOT NULL
-    AND new.screened_hash = new.body_hash AND new.tier != 30
-    AND NOT EXISTS (SELECT 1 FROM chunks WHERE item_id = new.id);
+  DELETE FROM item_embed_state WHERE item_id = new.id;
+  INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
+  SELECT DISTINCT c.index_version, new.id
+  FROM chunk_members cm
+  JOIN chunks c ON c.id = cm.chunk_id
+  WHERE cm.item_id = new.id
+    AND c.embedding IS NOT NULL
+    AND new.status = 'live' AND new.extract_status = 'ready'
+    AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash AND new.tier != 30;
+  INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
+  SELECT '', new.id
+  WHERE new.status = 'live' AND new.extract_status = 'ready'
+    AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash AND new.tier != 30
+    AND NOT EXISTS (
+      SELECT 1 FROM chunk_members cm
+      JOIN chunks c ON c.id = cm.chunk_id
+      WHERE cm.item_id = new.id AND c.embedding IS NOT NULL
+    );
 END;
 
-CREATE TRIGGER trg_chunks_wo_ai AFTER INSERT ON chunks BEGIN
-  DELETE FROM items_without_chunks WHERE item_id = new.item_id;
+CREATE TRIGGER trg_cm_embed_ai AFTER INSERT ON chunk_members BEGIN
+  DELETE FROM item_embed_state
+  WHERE item_id = new.item_id
+    AND index_version = ''
+    AND EXISTS (SELECT 1 FROM chunks c WHERE c.id = new.chunk_id AND c.embedding IS NOT NULL);
+  INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
+  SELECT c.index_version, new.item_id
+  FROM chunks c
+  JOIN items i ON i.id = new.item_id
+  WHERE c.id = new.chunk_id
+    AND c.embedding IS NOT NULL
+    AND i.status = 'live' AND i.extract_status = 'ready'
+    AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30;
 END;
 
-CREATE TRIGGER trg_chunks_wo_ad AFTER DELETE ON chunks BEGIN
-  INSERT OR IGNORE INTO items_without_chunks(item_id, sort_ts)
-  SELECT i.id, COALESCE(i.authored_at, i.saved_at)
-  FROM items i
-  WHERE i.id IN (old.item_id, old.last_item_id)
+CREATE TRIGGER trg_chunks_embed_bd BEFORE DELETE ON chunks
+WHEN old.embedding IS NOT NULL BEGIN
+  DELETE FROM item_embed_state
+  WHERE index_version = old.index_version
+    AND item_id IN (SELECT item_id FROM chunk_members WHERE chunk_id = old.id)
+    AND NOT EXISTS (
+      SELECT 1 FROM chunk_members cm2
+      JOIN chunks c2 ON c2.id = cm2.chunk_id
+      WHERE cm2.item_id = item_embed_state.item_id
+        AND c2.id != old.id
+        AND c2.embedding IS NOT NULL
+        AND c2.index_version = old.index_version
+    );
+  INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
+  SELECT '', i.id
+  FROM chunk_members cm
+  JOIN items i ON i.id = cm.item_id
+  WHERE cm.chunk_id = old.id
     AND i.status = 'live' AND i.extract_status = 'ready'
     AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30
-    AND NOT EXISTS (SELECT 1 FROM chunks WHERE item_id = i.id);
+    AND NOT EXISTS (
+      SELECT 1 FROM chunk_members cm2
+      JOIN chunks c2 ON c2.id = cm2.chunk_id
+      WHERE cm2.item_id = i.id
+        AND c2.id != old.id
+        AND c2.embedding IS NOT NULL
+    );
 END;
 
 -- 6. Read, paging, parent-child, rule-raise, and ledger indexes
 CREATE INDEX idx_items_live_saved ON items(saved_at DESC, id DESC) WHERE status = 'live' AND tier != 30;
 CREATE INDEX idx_items_live_authored ON items(COALESCE(authored_at, saved_at) DESC, id DESC) WHERE status = 'live' AND tier != 30;
 CREATE INDEX idx_items_conv_time ON items(conversation_id, COALESCE(authored_at, saved_at) DESC, id DESC) WHERE status = 'live' AND tier != 30;
-CREATE INDEX idx_items_conv_all ON items(conversation_id, COALESCE(authored_at, saved_at), id) WHERE conversation_id IS NOT NULL;
 CREATE INDEX idx_items_parent ON items(parent_item_id) WHERE parent_item_id IS NOT NULL;
 CREATE INDEX idx_items_account ON items(account_id) WHERE status = 'live';
 CREATE INDEX idx_items_source ON items(source) WHERE status = 'live';
@@ -304,6 +340,9 @@ CREATE INDEX idx_changes_undoable ON changes(created_at DESC) WHERE undone_at IS
 -- 7. Backfill any rows already present in 0001 tables before 0002 ran
 INSERT INTO chunks_fts(rowid, text, heading)
 SELECT rowid, text, COALESCE(heading, '') FROM chunks;
+
+INSERT OR IGNORE INTO chunk_members(chunk_id, item_id)
+SELECT id, item_id FROM chunks;
 
 INSERT OR IGNORE INTO names_fts_entries(entity_kind, entity_id, target_id, name, source, detail)
 SELECT 'person', id, id, display_name, '', NULL FROM people
@@ -327,11 +366,24 @@ INSERT OR IGNORE INTO names_fts_entries(entity_kind, entity_id, target_id, name,
 SELECT 'item', id, id, title, source, media_kind FROM items
 WHERE status = 'live' AND tier != 30 AND title IS NOT NULL AND title != '';
 
-INSERT OR IGNORE INTO items_without_chunks(item_id, sort_ts)
-SELECT i.id, COALESCE(i.authored_at, i.saved_at) FROM items i
-WHERE i.status = 'live' AND i.extract_status = 'ready' AND i.body_hash IS NOT NULL
-  AND i.screened_hash = i.body_hash AND i.tier != 30
-  AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.item_id = i.id);
+INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
+SELECT DISTINCT c.index_version, cm.item_id
+FROM chunk_members cm
+JOIN chunks c ON c.id = cm.chunk_id
+JOIN items i ON i.id = cm.item_id
+WHERE c.embedding IS NOT NULL
+  AND i.status = 'live' AND i.extract_status = 'ready'
+  AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30;
+
+INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
+SELECT '', i.id FROM items i
+WHERE i.status = 'live' AND i.extract_status = 'ready'
+  AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30
+  AND NOT EXISTS (
+    SELECT 1 FROM chunk_members cm
+    JOIN chunks c ON c.id = cm.chunk_id
+    WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
+  );
 
 INSERT OR IGNORE INTO item_judge_verdicts(item_id, judged_hash, level, judge_version, tier_model, judged_at)
 SELECT id, judged_hash, tier, COALESCE(judge_version, ''), COALESCE(tier_model, ''), COALESCE(judged_at, updated_at)

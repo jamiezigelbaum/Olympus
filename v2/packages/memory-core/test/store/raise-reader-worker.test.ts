@@ -4,6 +4,7 @@ import { strict as assert } from 'node:assert';
 import { once } from 'node:events';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
+import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openStore } from '../../src/store/index.ts';
 import { LEVEL_PRIVATE, LEVEL_SECURE, createPrivateReadScope } from '../../src/types.ts';
 
@@ -24,7 +25,11 @@ interface ReaderReport {
 
 async function runReader({ dir, phase, targetId }: ReaderInput): Promise<void> {
   const phaseFlag = new Int32Array(phase);
-  const reader = await openStore(dir, { secretScreen: createScriptedSecretScreen(), readonly: true });
+  const reader = await openStore(dir, {
+    secretScreen: createScriptedSecretScreen(),
+    limits: DEFAULT_LIMITS,
+    readonly: true,
+  });
   const scope = createPrivateReadScope('rule-raise-worker');
   const report: ReaderReport = { readsDuringRaise: 0, maxReadDuringRaiseMs: 0 };
   const read = async () => {
@@ -49,7 +54,10 @@ async function runReader({ dir, phase, targetId }: ReaderInput): Promise<void> {
       await read();
       if (before === RAISING && Atomics.load(phaseFlag, 0) === RAISING) {
         report.readsDuringRaise++;
-        report.maxReadDuringRaiseMs = Math.max(report.maxReadDuringRaiseMs, performance.now() - start);
+        report.maxReadDuringRaiseMs = Math.max(
+          report.maxReadDuringRaiseMs,
+          performance.now() - start,
+        );
       }
     }
     assert.equal(await read(), LEVEL_SECURE);
@@ -65,14 +73,21 @@ if (!isMainThread) {
   const { test, withTempDir } = await import('../../../../testkit.ts');
   test('raises 50,000 of 230,000 rows while a separate Bun worker completes reads', async () => {
     await withTempDir('l1-worker-raise-', async (dir) => {
-      const store = await openStore(dir, { secretScreen: createScriptedSecretScreen() });
+      const store = await openStore(dir, {
+        secretScreen: createScriptedSecretScreen(),
+        limits: DEFAULT_LIMITS,
+      });
       let worker: Worker | undefined;
       try {
         const account = await store.upsertAccount({
-          source: 'synthetic-scale', external_account_id: 'scale', display_name: 'Synthetic account',
+          source: 'synthetic-scale',
+          external_account_id: 'scale',
+          display_name: 'Synthetic account',
         });
         const folder = await store.upsertFolder({
-          account_id: account.id, external_id: 'target', name: 'Target folder',
+          account_id: account.id,
+          external_id: 'target',
+          name: 'Target folder',
         });
         const seedStart = performance.now();
         let targetId = '';
@@ -80,11 +95,18 @@ if (!isMainThread) {
         for (let index = 0; index < total; index++) {
           const key = `scale-${index}`;
           const item = await store.importSettledItem({
-            account_id: account.id, source: 'synthetic-scale', external_id: key, media_kind: 'text',
-            body_text: index === 0 ? 'Target sample' : null, body_hash: key,
-            saved_at: 1_000 + index, extract_status: index === 0 ? 'ready' : 'skipped',
+            account_id: account.id,
+            source: 'synthetic-scale',
+            external_id: key,
+            media_kind: 'text',
+            body_text: index === 0 ? 'Target sample' : null,
+            body_hash: key,
+            saved_at: 1_000 + index,
+            extract_status: index === 0 ? 'ready' : 'skipped',
             folder_ids: index < targets ? [folder.id] : [],
-            settled_tier: LEVEL_PRIVATE, settled_tier_source: 'judge', screened_hash: key,
+            settled_tier: LEVEL_PRIVATE,
+            settled_tier_source: 'judge',
+            screened_hash: key,
           });
           if (index === 0) targetId = item.item_id;
           if (index === targets) untouchedId = item.item_id;
@@ -95,7 +117,9 @@ if (!isMainThread) {
 
         const phase = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT);
         const phaseFlag = new Int32Array(phase);
-        worker = new Worker(new URL(import.meta.url), { workerData: { dir, phase, targetId } satisfies ReaderInput });
+        worker = new Worker(new URL(import.meta.url), {
+          workerData: { dir, phase, targetId } satisfies ReaderInput,
+        });
         assert.deepEqual(await once(worker, 'message'), ['ready']);
         const reportEvent = once(worker, 'message');
         void reportEvent.catch(() => {});
@@ -105,19 +129,27 @@ if (!isMainThread) {
         let raised;
         try {
           raised = await store.upsertOwnerRule({
-            target_kind: 'folder', target_id: folder.id, rule_kind: 'tier',
-            tier: LEVEL_SECURE, source_origin: 'dashboard',
+            target_kind: 'folder',
+            target_id: folder.id,
+            rule_kind: 'tier',
+            tier: LEVEL_SECURE,
+            source_origin: 'dashboard',
           });
         } finally {
           Atomics.store(phaseFlag, 0, DONE);
         }
         const raiseMs = performance.now() - start;
-        const [report] = await reportEvent as [ReaderReport];
-        console.log(`[L1 metric] seed ${seedMs.toFixed(1)} ms, raise ${raiseMs.toFixed(1)} ms, ` +
-          `${report.readsDuringRaise} overlapping reads, slowest overlapping read ${report.maxReadDuringRaiseMs.toFixed(2)} ms`);
+        const [report] = (await reportEvent) as [ReaderReport];
+        console.log(
+          `[L1 metric] seed ${seedMs.toFixed(1)} ms, raise ${raiseMs.toFixed(1)} ms, ` +
+            `${report.readsDuringRaise} overlapping reads, slowest overlapping read ${report.maxReadDuringRaiseMs.toFixed(2)} ms`,
+        );
 
         assert.equal(raised.affected_item_count, targets);
-        assert.ok(report.readsDuringRaise > 0, 'worker must complete a read while the raise is in progress');
+        assert.ok(
+          report.readsDuringRaise > 0,
+          'worker must complete a read while the raise is in progress',
+        );
         const raisedSample = await store.getItem(scope, targetId);
         assert.equal(raisedSample?.tier, LEVEL_SECURE);
         assert.equal(raisedSample?.tier_source, 'owner_rule');

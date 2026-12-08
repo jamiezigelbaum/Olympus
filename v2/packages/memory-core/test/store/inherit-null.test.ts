@@ -6,15 +6,21 @@ storeTest('a child inherits sender and authored date for explicit nulls', async 
   const owner = await account(store);
   const person = await store.upsertPerson({ display_name: 'Synthetic Sender' });
   const sender = await store.upsertIdentity({
-    person_id: person.id, kind: 'email', value_norm: 'sender@example.test',
-    link_reason: 'fixture', source: 'synthetic',
+    person_id: person.id,
+    kind: 'email',
+    value_norm: 'sender@example.test',
+    link_reason: 'fixture',
+    source: 'synthetic',
   });
   const parent = await message(store, owner.id, 'parent', {
-    sender_identity_id: sender.id, authored_at: 4_000,
+    sender_identity_id: sender.id,
+    authored_at: 4_000,
   });
   const omitted = await message(store, owner.id, 'omitted', { parent_item_id: parent.item_id });
   const nulled = await message(store, owner.id, 'nulled', {
-    parent_item_id: parent.item_id, sender_identity_id: null, authored_at: null,
+    parent_item_id: parent.item_id,
+    sender_identity_id: null,
+    authored_at: null,
   });
   const read = async (id: string) => {
     const item = await store.getItem(high, id);

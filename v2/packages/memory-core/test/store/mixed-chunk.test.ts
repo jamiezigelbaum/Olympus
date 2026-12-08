@@ -1,8 +1,18 @@
 // Wall 1 and wall 2: mixed stretches use the highest member level on every read.
 import { strict as assert } from 'node:assert';
 import {
-  account, assertVisible, assertWithheld, chunk, high, indexVersion, low, message,
-  replace, storeTest, stretch, vector,
+  account,
+  assertVisible,
+  assertWithheld,
+  chunk,
+  high,
+  indexVersion,
+  low,
+  message,
+  replace,
+  storeTest,
+  stretch,
+  vector,
 } from './stepback-fixtures.ts';
 
 storeTest('a mixed chunk is withheld at Private and visible at Secure', async (store) => {
@@ -17,7 +27,9 @@ storeTest('a mixed chunk is withheld at Private and visible at Secure', async (s
     assertWithheld(fts, data.id, ...canaries);
   }
   const vectors = await store.searchVectors(low, {
-    vector, limit: 10, index_version: indexVersion,
+    vector,
+    limit: 10,
+    index_version: indexVersion,
   });
   assertWithheld(vectors, data.id, ...canaries);
   await assertVisible(store, high, first, data, 'midstretchcanary');

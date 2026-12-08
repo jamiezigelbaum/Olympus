@@ -3,7 +3,8 @@ import { strict as assert } from 'node:assert';
 import { test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
 import type { Store, UpsertChunkInput } from '../../src/contracts/store.ts';
-import { openStore, openStoreWithVectorIndex } from '../../src/store/index.ts';
+import { DEFAULT_LIMITS } from '../../src/limits.ts';
+import { openStore } from '../../src/store/index.ts';
 import { LEVEL_SECURE, createElevatedReadScope } from '../../src/types.ts';
 
 // Frozen Store surface. The conformance helper is not present at this revision.
@@ -25,6 +26,7 @@ const storeMethods = {
   getConversationWindow: true,
   getChunksForItem: true,
   searchFts: true,
+  searchVectors: true,
   searchNames: true,
   getReplyEdges: true,
   getItemAttachments: true,
@@ -43,6 +45,7 @@ const storeMethods = {
   listPeopleExclusions: true,
   upsertOwnerRule: true,
   deleteOwnerRule: true,
+  undoOwnerRuleChange: true,
   listOwnerRules: true,
   nextPendingWork: true,
   recordWorkFailure: true,
@@ -60,7 +63,10 @@ const storeMethods = {
 
 test('the Store exposes exactly the frozen Store methods', async () => {
   await withTempDir('l1-store-surface-', async (dir) => {
-    const store = await openStore(dir, { secretScreen: createScriptedSecretScreen() });
+    const store = await openStore(dir, {
+      secretScreen: createScriptedSecretScreen(),
+      limits: DEFAULT_LIMITS,
+    });
     try {
       assert.deepEqual(Object.getOwnPropertySymbols(store), []);
       assert.deepEqual(Object.getOwnPropertyNames(store).sort(), Object.keys(storeMethods).sort());
@@ -69,7 +75,10 @@ test('the Store exposes exactly the frozen Store methods', async () => {
         assert.equal(typeof descriptor?.value, 'function', key);
       }
       const prototype = Object.getPrototypeOf(store);
-      assert.ok(prototype === Object.prototype || prototype === null, 'additional prototype surface');
+      assert.ok(
+        prototype === Object.prototype || prototype === null,
+        'additional prototype surface',
+      );
     } finally {
       await store.close();
     }
@@ -78,37 +87,75 @@ test('the Store exposes exactly the frozen Store methods', async () => {
 
 test('a chunk insert failure rolls back FTS and vector search to their pre-write state', async () => {
   await withTempDir('l1-replace-rollback-', async (dir) => {
-    const { store, vectorIndex } = await openStoreWithVectorIndex(dir, { secretScreen: createScriptedSecretScreen() });
+    const store = await openStore(dir, {
+      secretScreen: createScriptedSecretScreen(),
+      limits: DEFAULT_LIMITS,
+    });
     try {
       const account = await store.upsertAccount({
-        source: 'synthetic', external_account_id: 'rollback', display_name: 'Synthetic account',
+        source: 'synthetic',
+        external_account_id: 'rollback',
+        display_name: 'Synthetic account',
       });
-      const scope = createElevatedReadScope({ maxLevel: LEVEL_SECURE, callerId: 'rollback', reason: 'verify synthetic indexes' });
+      const scope = createElevatedReadScope({
+        maxLevel: LEVEL_SECURE,
+        callerId: 'rollback',
+        reason: 'verify synthetic indexes',
+      });
       const indexVersion = 'rollback-v1';
       const originalVector = new Float32Array([1, 0]);
       const replacementVector = new Float32Array([0, 1]);
-      const makeChunk = (id: string, text: string, vector: Float32Array, index = 0): UpsertChunkInput => ({
-        id, text, chunk_index: index, start_char: 0, end_char: text.length,
-        text_hash: `hash-${id}`, index_version: indexVersion,
-        embedding: new Uint8Array(vector.buffer), embedding_dim: vector.length,
+      const makeChunk = (
+        id: string,
+        text: string,
+        vector: Float32Array,
+        index = 0,
+      ): UpsertChunkInput => ({
+        id,
+        text,
+        chunk_index: index,
+        start_char: 0,
+        end_char: text.length,
+        text_hash: `hash-${id}`,
+        index_version: indexVersion,
+        embedding: new Uint8Array(vector.buffer),
+        embedding_dim: vector.length,
       });
       const original = makeChunk('original-chunk', 'originalcanary', originalVector);
       const collision = makeChunk('occupied-chunk', 'othercanary', replacementVector);
-      const write = (externalId: string, chunk: UpsertChunkInput) => store.upsertItem({
-        account_id: account.id, source: 'synthetic', external_id: externalId,
-        media_kind: 'text', body_text: 'Synthetic body long enough for every test chunk',
-        body_hash: `hash-${externalId}`, extract_status: 'ready', chunks: [chunk],
-      });
+      const write = (externalId: string, chunk: UpsertChunkInput) =>
+        store.upsertItem({
+          account_id: account.id,
+          source: 'synthetic',
+          external_id: externalId,
+          media_kind: 'text',
+          body_text: 'Synthetic body long enough for every test chunk',
+          body_hash: `hash-${externalId}`,
+          extract_status: 'ready',
+          chunks: [chunk],
+        });
       const target = await write('target', original);
       await write('other', collision);
 
       const search = async () => {
-        const filter = { allowed_item_ids: await store.listMatchingItemIds(scope), index_version: indexVersion };
         return {
           originalFts: (await store.searchFts(scope, { query: original.text, limit: 5 })).hits,
-          replacementFts: (await store.searchFts(scope, { query: 'replacementcanary', limit: 5 })).hits,
-          originalVectors: await vectorIndex.search(originalVector, 5, filter),
-          replacementVectors: await vectorIndex.search(replacementVector, 5, filter),
+          replacementFts: (await store.searchFts(scope, { query: 'replacementcanary', limit: 5 }))
+            .hits,
+          originalVectors: (
+            await store.searchVectors(scope, {
+              vector: originalVector,
+              limit: 5,
+              index_version: indexVersion,
+            })
+          ).hits,
+          replacementVectors: (
+            await store.searchVectors(scope, {
+              vector: replacementVector,
+              limit: 5,
+              index_version: indexVersion,
+            })
+          ).hits,
         };
       };
       const before = await search();
@@ -119,13 +166,17 @@ test('a chunk insert failure rolls back FTS and vector search to their pre-write
 
       // Both replacements have valid offsets and distinct IDs. The second collides with
       // another item's chunk after the first insert and the deletion of the original.
-      await assert.rejects(store.replaceChunks({
-        item_id: target.item_id, expected_body_hash: 'hash-target',
-        chunks: [
-          makeChunk('replacement-chunk', 'replacementcanary', replacementVector),
-          makeChunk(collision.id!, 'collisioncanary', replacementVector, 1),
-        ],
-      }), /unique|constraint/i);
+      await assert.rejects(
+        store.replaceChunks({
+          item_id: target.item_id,
+          expected_body_hash: 'hash-target',
+          chunks: [
+            makeChunk('replacement-chunk', 'replacementcanary', replacementVector),
+            makeChunk(collision.id!, 'collisioncanary', replacementVector, 1),
+          ],
+        }),
+        /unique|constraint/i,
+      );
       assert.deepEqual(await search(), before);
     } finally {
       await store.close();

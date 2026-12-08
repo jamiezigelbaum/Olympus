@@ -18,7 +18,7 @@ for (let batch = 0; batch < 4; batch++) {
         let state = seed;
         const random = (bound: number) => {
           state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-          return Math.floor(state / 0x1_0000_0000 * bound);
+          return Math.floor((state / 0x1_0000_0000) * bound);
         };
         const tiers = [LEVEL_PRIVATE, LEVEL_SECURE, LEVEL_RESERVED_LOCAL] as const;
         const mismatches: object[] = [];
@@ -31,21 +31,34 @@ for (let batch = 0; batch < 4; batch++) {
           const rule = (
             target_kind: UpsertOwnerRuleInput['target_kind'],
             target_id: string,
-            tier: typeof tiers[number],
+            tier: (typeof tiers)[number],
           ): UpsertOwnerRuleInput => ({
-            target_kind, target_id, tier, rule_kind: 'tier', source_origin: 'dashboard',
+            target_kind,
+            target_id,
+            tier,
+            rule_kind: 'tier',
+            source_origin: 'dashboard',
           });
           const setup = async (store: Store) => {
             await store.upsertAccount({
-              id: accountId, source: 'synthetic', external_account_id: accountId,
+              id: accountId,
+              source: 'synthetic',
+              external_account_id: accountId,
               display_name: accountId,
             });
             const folders = [
-              [root, null], [branch, root], [leaf, branch], [sibling, root],
+              [root, null],
+              [branch, root],
+              [leaf, branch],
+              [sibling, root],
             ] as const;
             for (const [id, parent_folder_id] of folders) {
               await store.upsertFolder({
-                id, account_id: accountId, external_id: id, name: id, parent_folder_id,
+                id,
+                account_id: accountId,
+                external_id: id,
+                name: id,
+                parent_folder_id,
               });
             }
           };
@@ -73,9 +86,14 @@ for (let batch = 0; batch < 4; batch++) {
           for (const [n, folders] of memberships.entries()) {
             const parentIndex = parentIndexes[n];
             const input: UpsertItemInput = {
-              account_id: accountId, source: 'synthetic', external_id: `item-${n}`,
-              media_kind: 'text', body_text: `Synthetic payload ${n}`, body_hash: `hash-${n}`,
-              extract_status: 'ready', folder_ids: folders,
+              account_id: accountId,
+              source: 'synthetic',
+              external_id: `item-${n}`,
+              media_kind: 'text',
+              body_text: `Synthetic payload ${n}`,
+              body_hash: `hash-${n}`,
+              extract_status: 'ready',
+              folder_ids: folders,
               parent_item_id: parentIndex == null ? null : existing[parentIndex]!.item_id,
             };
             inputs.push(input);
@@ -111,8 +129,15 @@ for (let batch = 0; batch < 4; batch++) {
             }
             if (actual !== newlyWritten.tier || (expected !== undefined && actual !== expected)) {
               mismatches.push({
-                case: index, item: input.external_id, parentIndexes, itemTiers,
-                initialRules, raise, expected, bulk: actual, fresh: newlyWritten.tier,
+                case: index,
+                item: input.external_id,
+                parentIndexes,
+                itemTiers,
+                initialRules,
+                raise,
+                expected,
+                bulk: actual,
+                fresh: newlyWritten.tier,
               });
             }
           }

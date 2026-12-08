@@ -3,7 +3,8 @@
 
 import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen, SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
-import { openStore, openStoreWithVectorIndex } from '../../src/store/index.ts';
+import { DEFAULT_LIMITS } from '../../src/limits.ts';
+import { openStore } from '../../src/store/index.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
@@ -12,7 +13,7 @@ import {
   createPrivateReadScope,
 } from '../../src/types.ts';
 
-const opts = () => ({ secretScreen: createScriptedSecretScreen() });
+const opts = () => ({ secretScreen: createScriptedSecretScreen(), limits: DEFAULT_LIMITS });
 
 describe('Store single write path and rule precedence', () => {
   test('owner rule precedence: manual > child folder > parent folder & max across groupings > account > source > judge', async () => {
@@ -215,21 +216,48 @@ describe('Store single write path and rule precedence', () => {
           store.replaceChunks({
             item_id: itemA.item_id,
             expected_body_hash: 'h-a',
-            chunks: [{ chunk_index: 0, start_char: 0, end_char: 9, text: body, text_hash: 't', index_version: 'v1' }],
+            chunks: [
+              {
+                chunk_index: 0,
+                start_char: 0,
+                end_char: 9,
+                text: body,
+                text_hash: 't',
+                index_version: 'v1',
+              },
+            ],
           }),
         ).rejects.toThrow();
         await expect(
           store.replaceChunks({
             item_id: itemA.item_id,
             expected_body_hash: 'h-a',
-            chunks: [{ chunk_index: 0, start_char: -1, end_char: 3, text: 'Hi ', text_hash: 't', index_version: 'v1' }],
+            chunks: [
+              {
+                chunk_index: 0,
+                start_char: -1,
+                end_char: 3,
+                text: 'Hi ',
+                text_hash: 't',
+                index_version: 'v1',
+              },
+            ],
           }),
         ).rejects.toThrow();
         await expect(
           store.replaceChunks({
             item_id: itemA.item_id,
             expected_body_hash: 'h-a',
-            chunks: [{ chunk_index: 0, start_char: 5, end_char: 2, text: '', text_hash: 't', index_version: 'v1' }],
+            chunks: [
+              {
+                chunk_index: 0,
+                start_char: 5,
+                end_char: 2,
+                text: '',
+                text_hash: 't',
+                index_version: 'v1',
+              },
+            ],
           }),
         ).rejects.toThrow();
 
@@ -238,15 +266,39 @@ describe('Store single write path and rule precedence', () => {
           item_id: itemA.item_id,
           expected_body_hash: 'h-a',
           chunks: [
-            { chunk_index: 0, start_char: 0, end_char: 5, text: 'Hi 🚀', text_hash: 't1', media_sha256: 'sha-shared', index_version: 'v1' },
-            { chunk_index: 1, start_char: 5, end_char: 8, text: ' ok', text_hash: 't2', media_sha256: 'sha-only-a', index_version: 'v1' },
+            {
+              chunk_index: 0,
+              start_char: 0,
+              end_char: 5,
+              text: 'Hi 🚀',
+              text_hash: 't1',
+              media_sha256: 'sha-shared',
+              index_version: 'v1',
+            },
+            {
+              chunk_index: 1,
+              start_char: 5,
+              end_char: 8,
+              text: ' ok',
+              text_hash: 't2',
+              media_sha256: 'sha-only-a',
+              index_version: 'v1',
+            },
           ],
         });
         await store.replaceChunks({
           item_id: itemB.item_id,
           expected_body_hash: 'h-b',
           chunks: [
-            { chunk_index: 0, start_char: 0, end_char: 8, text: body, text_hash: 't3', media_sha256: 'sha-shared', index_version: 'v1' },
+            {
+              chunk_index: 0,
+              start_char: 0,
+              end_char: 8,
+              text: body,
+              text_hash: 't3',
+              media_sha256: 'sha-shared',
+              index_version: 'v1',
+            },
           ],
         });
 
@@ -299,17 +351,19 @@ describe('Store single write path and rule precedence', () => {
         body_hash: 'h-child',
         extract_status: 'ready',
         reply_to_external_ids: ['parent-1'],
-        chunks: [{
-          id: 'ch-child',
-          chunk_index: 0,
-          start_char: 0,
-          end_char: 10,
-          text: 'Reply text',
-          text_hash: 'h-child',
-          embedding: new Uint8Array(new Float32Array([1, 0, 0, 0]).buffer),
-          embedding_dim: 4,
-          index_version: 'v1',
-        }],
+        chunks: [
+          {
+            id: 'ch-child',
+            chunk_index: 0,
+            start_char: 0,
+            end_char: 10,
+            text: 'Reply text',
+            text_hash: 'h-child',
+            embedding: new Uint8Array(new Float32Array([1, 0, 0, 0]).buffer),
+            embedding_dim: 4,
+            index_version: 'v1',
+          },
+        ],
       });
       await store.recordJudgeVerdict({
         item_id: child.item_id,
@@ -346,10 +400,13 @@ describe('Store single write path and rule precedence', () => {
 
       // Reopen store and verify vector persisted in chunks
       await store.close();
-      const { store: reopened, vectorIndex } = await openStoreWithVectorIndex(dir, opts());
+      const reopened = await openStore(dir, opts());
       try {
-        const hits = await vectorIndex.search(new Float32Array([1, 0, 0, 0]), 5);
-        expect(hits.map((h) => h.item_id)).toEqual([child.item_id]);
+        const hits = await reopened.searchVectors(scope, {
+          vector: new Float32Array([1, 0, 0, 0]),
+          limit: 5,
+        });
+        expect(hits.hits.map((h) => h.item_id)).toEqual([child.item_id]);
 
         // Turning item Secret purges vector from both SQLite and in-memory index
         await reopened.upsertItem({
@@ -361,8 +418,11 @@ describe('Store single write path and rule precedence', () => {
           body_hash: 'h-child-secret',
           extract_status: 'ready',
         });
-        const afterHits = await vectorIndex.search(new Float32Array([1, 0, 0, 0]), 5);
-        expect(afterHits).toHaveLength(0);
+        const afterHits = await reopened.searchVectors(scope, {
+          vector: new Float32Array([1, 0, 0, 0]),
+          limit: 5,
+        });
+        expect(afterHits.hits).toHaveLength(0);
 
         // Secret parent hides edge even to level-10 scope
         const secScope = createElevatedReadScope({

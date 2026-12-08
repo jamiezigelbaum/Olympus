@@ -10,13 +10,10 @@ import { join } from 'node:path';
 import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
+import { openDatabase } from '../../src/store/driver.ts';
 import { createStoreEntities } from '../../src/store/entities.ts';
-import {
-  openDatabase,
-  openStore,
-  openStoreWithVectorIndex,
-  runMigrations,
-} from '../../src/store/index.ts';
+import { openStore } from '../../src/store/index.ts';
+import { runMigrations } from '../../src/store/migrate.ts';
 import { runItemWrite } from '../../src/store/write-path.ts';
 import {
   LEVEL_PRIVATE,
@@ -26,7 +23,7 @@ import {
   createPrivateReadScope,
 } from '../../src/types.ts';
 
-const opts = () => ({ secretScreen: createScriptedSecretScreen() });
+const opts = () => ({ secretScreen: createScriptedSecretScreen(), limits: DEFAULT_LIMITS });
 
 describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offsets, Secret rule purge)', () => {
   test('Audit #4: regular and priority embed work obey Plan 3.2 NOT EXISTS predicate identically', async () => {
@@ -176,11 +173,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
           limit: 20,
           now_ms: now + 100,
           active_index_version: 'v2',
-          priority_item_ids: [
-            fullyEmbedded.item_id,
-            hasCurrentPlusNull.item_id,
-            noChunks.item_id,
-          ],
+          priority_item_ids: [fullyEmbedded.item_id, hasCurrentPlusNull.item_id, noChunks.item_id],
         });
         expect(priority.filter((w) => w.priority).map((w) => w.item_id)).toEqual([
           noChunks.item_id,
@@ -196,7 +189,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
   test('Audit #5: 0002 migration backfills existing 0001 chunks and names, and searchNames includes item titles', async () => {
     await withTempDir('l1-0002-backfill-', async (dir) => {
       const dbPath = join(dir, 'olympus.db');
-      const rawDb = await openDatabase(dbPath);
+      const rawDb = await openDatabase(dbPath, { limits: DEFAULT_LIMITS });
       const screen = createScriptedSecretScreen();
       let liveItemId = '';
       let noChunkItemId = '';
@@ -434,7 +427,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
 
   test('Audit #3: raising a folder rule to Secret purges chunks, stretches, vectors, and raw DB bytes', async () => {
     await withTempDir('l1-secret-rule-purge-', async (dir) => {
-      const { store, vectorIndex } = await openStoreWithVectorIndex(dir, opts());
+      const store = await openStore(dir, opts());
       try {
         const acct = await store.upsertAccount({
           source: 'syn-sec-rule',
@@ -511,6 +504,10 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
               embedding: vecBytes,
               embedding_dim: 4,
               index_version: 'v1',
+              members: [
+                { item_id: anchor.item_id, body_hash: 'h-anchor' },
+                { item_id: target.item_id, body_hash: 'h-target' },
+              ],
             },
           ],
         });
@@ -533,7 +530,9 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
         expect(await store.getChunksForItem(secScope, target.item_id)).toHaveLength(0);
         expect(await store.getChunksForItem(secScope, anchor.item_id)).toHaveLength(0);
         expect((await store.searchFts(secScope, { query: token, limit: 10 })).hits).toHaveLength(0);
-        expect(await vectorIndex.search(vec, 10)).toHaveLength(0);
+        expect((await store.searchVectors(secScope, { vector: vec, limit: 10 })).hits).toHaveLength(
+          0,
+        );
 
         const dbPath = join(dir, 'olympus.db');
         for (const suffix of ['', '-wal', '-shm']) {

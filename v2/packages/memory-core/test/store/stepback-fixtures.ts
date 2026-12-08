@@ -6,7 +6,10 @@ import type { Store, UpsertChunkInput, UpsertItemInput } from '../../src/contrac
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openStore } from '../../src/store/index.ts';
 import {
-  createElevatedReadScope, createPrivateReadScope, LEVEL_PRIVATE, LEVEL_SECURE,
+  createElevatedReadScope,
+  createPrivateReadScope,
+  LEVEL_PRIVATE,
+  LEVEL_SECURE,
   type ReadScope,
 } from '../../src/types.ts';
 
@@ -14,7 +17,9 @@ export const indexVersion = 'fixture-v1';
 export const vector = new Float32Array([1, 0]);
 export const low = createPrivateReadScope('l1-private');
 export const high = createElevatedReadScope({
-  maxLevel: LEVEL_SECURE, callerId: 'l1-secure', reason: 'Read synthetic fixtures',
+  maxLevel: LEVEL_SECURE,
+  callerId: 'l1-secure',
+  reason: 'Read synthetic fixtures',
 });
 export const deps = { secretScreen: createScriptedSecretScreen(), limits: DEFAULT_LIMITS };
 
@@ -33,13 +38,18 @@ export function storeTest(name: string, run: (store: Store, dir: string) => Prom
 
 export async function account(store: Store, id = 'fixture') {
   return store.upsertAccount({
-    source: 'synthetic', external_account_id: id, display_name: id,
+    source: 'synthetic',
+    external_account_id: id,
+    display_name: id,
   });
 }
 
 export async function chat(store: Store, accountId: string, id: string) {
   return store.upsertConversation({
-    account_id: accountId, external_id: id, kind: 'group', title: id,
+    account_id: accountId,
+    external_id: id,
+    kind: 'group',
+    title: id,
   });
 }
 
@@ -51,14 +61,22 @@ export async function message(
   level: typeof LEVEL_PRIVATE | typeof LEVEL_SECURE = LEVEL_PRIVATE,
 ) {
   const input = {
-    account_id: accountId, source: 'synthetic', external_id: id, media_kind: 'text',
-    body_text: `Synthetic message ${id}`, body_hash: `hash-${id}`, extract_status: 'ready',
+    account_id: accountId,
+    source: 'synthetic',
+    external_id: id,
+    media_kind: 'text',
+    body_text: `Synthetic message ${id}`,
+    body_hash: `hash-${id}`,
+    extract_status: 'ready',
     ...fields,
   } as const;
   const item = await store.upsertItem(input);
   const verdict = await store.recordJudgeVerdict({
-    item_id: item.item_id, judged_hash: input.body_hash!, level,
-    judge_version: 'fixture', model: 'synthetic',
+    item_id: item.item_id,
+    judged_hash: input.body_hash!,
+    level,
+    judge_version: 'fixture',
+    model: 'synthetic',
   });
   assert.equal(verdict.applied, true);
   assert.equal(verdict.tier, level);
@@ -69,9 +87,16 @@ export type Message = Awaited<ReturnType<typeof message>>;
 
 export function chunk(id: string, text: string, members?: readonly Message[]) {
   return {
-    id, text, text_hash: `chunk-hash-${id}`, heading: 'fixtureheadingcanary',
-    chunk_index: 0, start_char: 0, end_char: text.length, index_version: indexVersion,
-    embedding: new Uint8Array(vector.buffer), embedding_dim: vector.length,
+    id,
+    text,
+    text_hash: `chunk-hash-${id}`,
+    heading: 'fixtureheadingcanary',
+    chunk_index: 0,
+    start_char: 0,
+    end_char: text.length,
+    index_version: indexVersion,
+    embedding: new Uint8Array(vector.buffer),
+    embedding_dim: vector.length,
     ...(members && {
       last_item_id: members.at(-1)!.item_id,
       members: members.map(({ item_id, body_hash }) => ({ item_id, body_hash })),
@@ -81,7 +106,9 @@ export function chunk(id: string, text: string, members?: readonly Message[]) {
 
 export function replace(store: Store, anchor: Message, ...chunks: UpsertChunkInput[]) {
   return store.replaceChunks({
-    item_id: anchor.item_id, expected_body_hash: anchor.body_hash, chunks,
+    item_id: anchor.item_id,
+    expected_body_hash: anchor.body_hash,
+    chunks,
   });
 }
 
@@ -92,13 +119,22 @@ export async function stretch(
   const owner = await account(store);
   const room = await chat(store, owner.id, 'stretch');
   const first = await message(store, owner.id, 'opening', {
-    conversation_id: room.id, authored_at: 1_000,
+    conversation_id: room.id,
+    authored_at: 1_000,
   });
-  const middle = await message(store, owner.id, 'midstretchcanary', {
-    conversation_id: room.id, authored_at: 2_000,
-  }, middleLevel);
+  const middle = await message(
+    store,
+    owner.id,
+    'midstretchcanary',
+    {
+      conversation_id: room.id,
+      authored_at: 2_000,
+    },
+    middleLevel,
+  );
   const last = await message(store, owner.id, 'closing', {
-    conversation_id: room.id, authored_at: 3_000,
+    conversation_id: room.id,
+    authored_at: 3_000,
   });
   return { owner, room, first, middle, last, members: [first, middle, last] };
 }
@@ -108,7 +144,10 @@ export function assertWithheld(
   id: string,
   ...canaries: string[]
 ) {
-  assert.deepEqual(result.hits.map((hit) => hit.chunk_id), [id]);
+  assert.deepEqual(
+    result.hits.map((hit) => hit.chunk_id),
+    [id],
+  );
   const hit = result.hits[0]!;
   assert.ok(hit.tier >= LEVEL_SECURE);
   assert.equal(hit.content_withheld, true);
@@ -122,18 +161,30 @@ export function assertWithheld(
 }
 
 export async function assertVisible(
-  store: Store, scope: ReadScope, row: Message, data: ReturnType<typeof chunk>, query: string,
+  store: Store,
+  scope: ReadScope,
+  row: Message,
+  data: ReturnType<typeof chunk>,
+  query: string,
 ) {
   const fts = await store.searchFts(scope, { query, limit: 10 });
-  assert.deepEqual(fts.hits.map((hit) => hit.chunk_id), [data.id]);
+  assert.deepEqual(
+    fts.hits.map((hit) => hit.chunk_id),
+    [data.id],
+  );
   assert.equal(fts.hits[0]?.content_withheld, false);
   assert.ok(fts.hits[0]?.snippet?.includes(query));
   assert.equal(fts.hits[0]?.heading, data.heading);
 
   const vectors = await store.searchVectors(scope, {
-    vector, limit: 10, index_version: indexVersion,
+    vector,
+    limit: 10,
+    index_version: indexVersion,
   });
-  assert.deepEqual(vectors.hits.map((hit) => hit.chunk_id), [data.id]);
+  assert.deepEqual(
+    vectors.hits.map((hit) => hit.chunk_id),
+    [data.id],
+  );
   assert.equal(vectors.hits[0]?.content_withheld, false);
   // A9 vector hits carry IDs. Read the corresponding content through the same scope.
   const chunks = await store.getChunksForItem(scope, row.item_id);

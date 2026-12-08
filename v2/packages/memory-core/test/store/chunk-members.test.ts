@@ -8,8 +8,19 @@ import { SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
 import type { ChunkWriteRefusal, Store } from '../../src/contracts/store.ts';
 import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE } from '../../src/types.ts';
 import {
-  assertVisible, assertWithheld, chat, chunk, high, indexVersion, low, message,
-  replace, storeTest, stretch, vector, type Message,
+  assertVisible,
+  assertWithheld,
+  chat,
+  chunk,
+  high,
+  indexVersion,
+  low,
+  message,
+  replace,
+  storeTest,
+  stretch,
+  vector,
+  type Message,
 } from './stepback-fixtures.ts';
 
 const canary = 'midstretchcanary';
@@ -19,7 +30,9 @@ async function bytesContain(dir: string, token: string) {
   const db = new Database(path);
   try {
     assert.deepEqual(db.query('PRAGMA wal_checkpoint(TRUNCATE)').get(), {
-      busy: 0, log: 0, checkpointed: 0,
+      busy: 0,
+      log: 0,
+      checkpointed: 0,
     });
   } finally {
     db.close();
@@ -41,7 +54,8 @@ async function bytesContain(dir: string, token: string) {
 
 async function promoteToSecret(store: Store, middle: Message) {
   const result = await store.upsertItem({
-    ...middle.input, body_text: `${middle.input.body_text} ${SCRIPTED_SECRET_CANARY}`,
+    ...middle.input,
+    body_text: `${middle.input.body_text} ${SCRIPTED_SECRET_CANARY}`,
     body_hash: 'secret-edit-hash',
   });
   assert.equal(result.item_id, middle.item_id);
@@ -64,12 +78,15 @@ storeTest('a stretch read before a middle member turned Secret is stale', async 
   await promoteToSecret(store, middle);
   const bytesAfterPurge = await bytesContain(dir, canary);
   const result = await replace(store, first, old);
-  assert.deepEqual({
-    applied: result.applied,
-    reason: result.reason,
-    bytesAfterPurge,
-    bytesAfterReplay: await bytesContain(dir, canary),
-  }, { applied: false, reason: 'stale_member', bytesAfterPurge: [], bytesAfterReplay: [] });
+  assert.deepEqual(
+    {
+      applied: result.applied,
+      reason: result.reason,
+      bytesAfterPurge,
+      bytesAfterReplay: await bytesContain(dir, canary),
+    },
+    { applied: false, reason: 'stale_member', bytesAfterPurge: [], bytesAfterReplay: [] },
+  );
   await assertAbsent(store, [first, middle]);
 });
 
@@ -85,13 +102,18 @@ storeTest('Secret purge removes every naming chunk and requeues peers', async (s
 
   await promoteToSecret(store, middle);
   const pending = await store.nextPendingWork('embed', opts);
-  assert.deepEqual({
-    before: before.map((item) => item.item_id),
-    after: new Set(pending.map((item) => item.item_id)),
-    filesWithCanary: await bytesContain(dir, canary),
-  }, {
-    before: [], after: new Set([first.item_id, last.item_id]), filesWithCanary: [],
-  });
+  assert.deepEqual(
+    {
+      before: before.map((item) => item.item_id),
+      after: new Set(pending.map((item) => item.item_id)),
+      filesWithCanary: await bytesContain(dir, canary),
+    },
+    {
+      before: [],
+      after: new Set([first.item_id, last.item_id]),
+      filesWithCanary: [],
+    },
+  );
   await assertAbsent(store, [first, middle, last]);
 });
 
@@ -114,7 +136,8 @@ storeTest('a member still governs its chunk after its date and chat move', async
     await assertVisible(store, high, first, data, canary);
   }
   await promoteToSecret(store, {
-    ...middle, input: { ...moved, conversation_id: other.id },
+    ...middle,
+    input: { ...moved, conversation_id: other.id },
   });
   assert.deepEqual(await bytesContain(dir, canary), []);
   await assertAbsent(store, [first, middle]);
@@ -124,9 +147,16 @@ storeTest('an unlisted Secure message inside the date range changes nothing', as
   const { owner, room, first, members } = await stretch(store, LEVEL_PRIVATE);
   const data = chunk('unlisted-message', canary, members);
   assert.equal((await replace(store, first, data)).applied, true);
-  await message(store, owner.id, 'unlisted', {
-    authored_at: 1_500, conversation_id: room.id,
-  }, LEVEL_SECURE);
+  await message(
+    store,
+    owner.id,
+    'unlisted',
+    {
+      authored_at: 1_500,
+      conversation_id: room.id,
+    },
+    LEVEL_SECURE,
+  );
   const result = await store.searchFts(low, { query: canary, limit: 10 });
   assert.equal(result.hits[0]?.tier, LEVEL_PRIVATE);
   await assertVisible(store, low, first, data, canary);
@@ -143,22 +173,28 @@ for (const [kind, reason] of refusals) {
     const { owner, first, last } = await stretch(store);
     const other = await chat(store, owner.id, 'outside');
     const outsider = await message(store, owner.id, 'outsider', {
-      conversation_id: other.id, authored_at: 1_500,
+      conversation_id: other.id,
+      authored_at: 1_500,
     });
     const data = chunk('refused-members', 'refusedchunkcanary', [first, last]);
     const secret = await store.upsertItem({
-      ...first.input, external_id: 'secret', body_hash: 'known-secret-hash',
+      ...first.input,
+      external_id: 'secret',
+      body_hash: 'known-secret-hash',
       body_text: SCRIPTED_SECRET_CANARY,
     });
     assert.equal(secret.tier, LEVEL_SECRET);
-    const bad = kind === 'Secret'
-      ? { item_id: secret.item_id, body_hash: 'known-secret-hash' }
-      : kind === 'foreign conversation'
-        ? { item_id: outsider.item_id, body_hash: outsider.body_hash }
-        : { item_id: 'unknown-id', body_hash: 'unknown-hash' };
+    const bad =
+      kind === 'Secret'
+        ? { item_id: secret.item_id, body_hash: 'known-secret-hash' }
+        : kind === 'foreign conversation'
+          ? { item_id: outsider.item_id, body_hash: outsider.body_hash }
+          : { item_id: 'unknown-id', body_hash: 'unknown-hash' };
     const good = chunk('valid-first', 'firstcanary');
     const result = await replace(store, first, good, {
-      ...data, chunk_index: 1, members: [...data.members!, bad],
+      ...data,
+      chunk_index: 1,
+      members: [...data.members!, bad],
     });
     assert.equal(result.applied, false);
     assert.equal(result.reason, reason);

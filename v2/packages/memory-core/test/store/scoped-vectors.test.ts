@@ -3,8 +3,18 @@ import { strict as assert } from 'node:assert';
 import { SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
 import { LEVEL_SECRET, type ItemFilter } from '../../src/types.ts';
 import {
-  account, assertVisible, assertWithheld, chat, chunk, high, low, message, replace,
-  storeTest, stretch, vector,
+  account,
+  assertVisible,
+  assertWithheld,
+  chat,
+  chunk,
+  high,
+  low,
+  message,
+  replace,
+  storeTest,
+  stretch,
+  vector,
 } from './stepback-fixtures.ts';
 
 storeTest('both searches withhold mixed hits and release pure Private content', async (store) => {
@@ -30,7 +40,8 @@ storeTest('Secret promotion makes the item disappear from both searches', async 
   const data = chunk('secret-vector', item.input.body_text!);
   assert.equal((await replace(store, item, data)).applied, true);
   const receipt = await store.upsertItem({
-    ...item.input, body_text: `${data.text} ${SCRIPTED_SECRET_CANARY}`,
+    ...item.input,
+    body_text: `${data.text} ${SCRIPTED_SECRET_CANARY}`,
     body_hash: 'secret-edit',
   });
   assert.equal(receipt.tier, LEVEL_SECRET);
@@ -47,7 +58,10 @@ storeTest('a late embedding for a deleted chunk cannot resurrect its ID', async 
   const data = chunk('deleted-vector', item.input.body_text!);
   assert.equal((await replace(store, item, data)).applied, true);
   const chunks = await store.getChunksForItem(high, item.item_id);
-  assert.deepEqual(chunks.map(({ id }) => id), [data.id]);
+  assert.deepEqual(
+    chunks.map(({ id }) => id),
+    [data.id],
+  );
   await store.upsertItem({ ...item.input, status: 'deleted', deleted_at: 2_000 });
   assert.deepEqual(await store.getChunksForItem(high, item.item_id), []);
   assert.equal((await replace(store, item, data)).applied, false);
@@ -61,16 +75,22 @@ storeTest('both searches filter before applying the same limit', async (store) =
   const expected: string[] = [];
   const term = 'filterparitycanary';
   const bodies = [`${term} ${term} ${term}`, term, term, `${term} extra words here`];
-  const embeddings = [vector, new Float32Array([0.8, 0.6]),
-    new Float32Array([0.6, 0.8]), new Float32Array([0, 1])];
+  const embeddings = [
+    vector,
+    new Float32Array([0.8, 0.6]),
+    new Float32Array([0.6, 0.8]),
+    new Float32Array([0, 1]),
+  ];
   for (const [n, conversation] of [outside, room, room, room].entries()) {
     const item = await message(store, owner.id, `parity-${n}`, {
-      conversation_id: conversation.id, body_text: bodies[n],
+      conversation_id: conversation.id,
+      body_text: bodies[n],
     });
     const data = chunk(`parity-chunk-${n}`, item.input.body_text!);
     // The excluded hit ranks first. The third eligible hit ranks last in both searches.
     const write = await replace(store, item, {
-      ...data, embedding: new Uint8Array(embeddings[n]!.buffer),
+      ...data,
+      embedding: new Uint8Array(embeddings[n]!.buffer),
     });
     assert.equal(write.applied, true);
     if (n === 1 || n === 2) {
