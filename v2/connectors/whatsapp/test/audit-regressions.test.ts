@@ -1,10 +1,17 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DEFAULT_LIMITS,
   FORWARDED_ORIGIN_UNKNOWN,
-  LEVEL_SECRET,
   type ConnectorHttpRequest,
   type ConnectorHttpResponse,
   type CustomSessionContext,
@@ -22,7 +29,11 @@ function makeLocalStateDirHandler(
     const custom = override?.(req);
     if (custom) return custom;
     if (!req.url.startsWith('file://')) {
-      return { outcome: 'item_bad', status: 400, message: `expected file:// state-dir URL, got ${req.url}` };
+      return {
+        outcome: 'item_bad',
+        status: 400,
+        message: `expected file:// state-dir URL, got ${req.url}`,
+      };
     }
     if (!req.url.startsWith(rootPrefix) && req.url !== rootPrefix.slice(0, -1)) {
       return { outcome: 'item_bad', status: 403, message: `URL escapes stateDir: ${req.url}` };
@@ -42,11 +53,15 @@ function makeLocalStateDirHandler(
         bodyText: JSON.stringify(readdirSync(targetPath).sort()),
       };
     }
+    const bodyBytes = new Uint8Array(readFileSync(targetPath));
     return {
       outcome: 'ok',
       status: 200,
-      headers: { 'content-type': 'text/plain; charset=utf-8' },
-      bodyText: readFileSync(targetPath, 'utf8'),
+      headers: {
+        'content-type': targetPath.endsWith('.png') ? 'image/png' : 'text/plain; charset=utf-8',
+      },
+      bodyText: new TextDecoder().decode(bodyBytes),
+      bodyBytes,
     };
   };
 }
@@ -86,8 +101,11 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
           connected: true,
         }),
       );
-      writeFileSync(join(stateDir, 'qr.txt'), '█▀▀█\n█▄▄█\n');
-      writeFileSync(join(stateDir, 'pairing-status.json'), JSON.stringify({ status: 'ready' }));
+      writeFileSync(
+        join(stateDir, 'qr.png'),
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      );
+      writeFileSync(join(stateDir, 'pairing-status.json'), JSON.stringify({ status: 'linked' }));
 
       const line1 = JSON.stringify({
         id: 'sp-1',
@@ -116,7 +134,11 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
       const handle1 = createScriptedConnectorContext('whatsapp', {
         partId: 'messages',
         includeSessionStore: true,
-        initialSessionData: { state_dir_url: stateDirUrl, external_account_id: '15550000@s.whatsapp.net', display_name: 'Owner' },
+        initialSessionData: {
+          state_dir_url: stateDirUrl,
+          external_account_id: '15550000@s.whatsapp.net',
+          display_name: 'Owner',
+        },
         httpHandler: makeLocalStateDirHandler(stateDir),
       });
 
@@ -124,7 +146,9 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
       expect(res1.outcome).toBe('ok');
       expect(res1.items_emitted).toBe(1);
       expect(handle1.httpCalls.every((c) => c.url.startsWith('file://'))).toBe(true);
-      expect(handle1.emittedBatches.flatMap((b) => b.conversations ?? [])[0]?.title).toBe('  ✦ Café ✦  ');
+      expect(handle1.emittedBatches.flatMap((b) => b.conversations ?? [])[0]?.title).toBe(
+        '  ✦ Café ✦  ',
+      );
 
       const cursor1 = await handle1.ctx.getCursor();
       expect(cursor1['spool_file']).toBe('2026-12-08.jsonl');
@@ -148,22 +172,29 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
         partId: 'messages',
         includeSessionStore: true,
         initialCursor: cursor1,
-        initialSessionData: { state_dir_url: stateDirUrl, external_account_id: '15550000@s.whatsapp.net', display_name: 'Owner' },
+        initialSessionData: {
+          state_dir_url: stateDirUrl,
+          external_account_id: '15550000@s.whatsapp.net',
+          display_name: 'Owner',
+        },
         httpHandler: makeLocalStateDirHandler(stateDir),
       });
       const res2 = await connector.sync(handle2.ctx);
       expect(res2.outcome).toBe('ok');
       expect(res2.items_emitted).toBe(2);
-      expect(handle2.emittedBatches.flatMap((b) => b.items).map((i) => i.external_id)).toEqual(['sp-2', 'sp-3']);
+      expect(handle2.emittedBatches.flatMap((b) => b.items).map((i) => i.external_id)).toEqual([
+        'sp-2',
+        'sp-3',
+      ]);
       const cursor2 = await handle2.ctx.getCursor();
       expect(cursor2['spool_file']).toBe('2026-12-09.jsonl');
       expect(cursor2['spool_line']).toBe(1);
 
-      // Session lifecycle reads real bridge files (qr.txt, pairing-status.json, native-service-readiness.json)
+      // Session lifecycle reads real bridge files (qr.png, pairing-status.json, native-service-readiness.json)
       const sessionCtx = handle2.ctx as CustomSessionContext;
       const began = await connector.session!.begin(sessionCtx);
       expect(began.kind).toBe('qr');
-      expect(began.data).toContain('█▀▀█');
+      expect(began.data).toContain('data:image/png;base64,');
       const validated = await connector.session!.validate(sessionCtx);
       expect(validated.status).toBe('ok');
     });
@@ -200,7 +231,10 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
           text: 'Forwarded: Edited: > Zoe said hi',
         },
       ];
-      writeFileSync(join(spoolDir, '2026-12-08.jsonl'), bareLines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      writeFileSync(
+        join(spoolDir, '2026-12-08.jsonl'),
+        bareLines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+      );
 
       const handle = createScriptedConnectorContext('whatsapp', {
         partId: 'messages',
@@ -211,7 +245,9 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
       const res = await whatsappConnector.sync(handle.ctx);
       expect(res.outcome).toBe('ok');
 
-      const b2 = handle.emittedBatches.flatMap((b) => b.items).find((i) => i.external_id === 'b-2')!;
+      const b2 = handle.emittedBatches
+        .flatMap((b) => b.items)
+        .find((i) => i.external_id === 'b-2')!;
       expect(b2.message_kind).toBe('message');
       expect(b2.sender?.forwarded_from).toBeUndefined();
       expect(b2.sender?.quoted_author).toBeUndefined();
@@ -278,7 +314,10 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
         timestamp: '2026-12-08T10:15:00Z',
         text: 'Subsequent message under phone JID',
       });
-      writeFileSync(join(spoolDir, '2026-12-08.jsonl'), `${page1Line}\n${page2LineA}\n${page2LineB}\n`);
+      writeFileSync(
+        join(spoolDir, '2026-12-08.jsonl'),
+        `${page1Line}\n${page2LineA}\n${page2LineB}\n`,
+      );
 
       const h2 = createScriptedConnectorContext('whatsapp', {
         partId: 'messages',
@@ -308,7 +347,12 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
       { outcome: 'rate_limited', status: 429, retryAfterMs: 1000, message: 'slow down' },
       { outcome: 'auth_expired', status: 401, message: 'unauthorized' },
       { outcome: 'item_bad', status: 400, message: 'bad request' },
-      { outcome: 'ok', status: 200, headers: {}, bodyText: JSON.stringify({ ok: false, error: 'unlink_failed' }) },
+      {
+        outcome: 'ok',
+        status: 200,
+        headers: {},
+        bodyText: JSON.stringify({ ok: false, error: 'unlink_failed' }),
+      },
     ];
 
     for (const failure of failures) {
@@ -325,12 +369,14 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
       const sessionCtx = handle.ctx as CustomSessionContext;
       await expect(whatsappConnector.session!.revoke(sessionCtx)).rejects.toThrow();
       expect(await sessionCtx.sessionStore.get('paired')).toBe('true');
-      expect(await sessionCtx.sessionStore.get('external_account_id')).toBe('15550000@s.whatsapp.net');
+      expect(await sessionCtx.sessionStore.get('external_account_id')).toBe(
+        '15550000@s.whatsapp.net',
+      );
       expect((await sessionCtx.sessionStore.keys()).length).toBe(4);
     }
   });
 
-  test('Finding 5: secret_redacted record preserves Secret floor (level 30, no body, no leaked metadata, not ordinary deleted tombstone)', async () => {
+  test('Finding 5 (Fable 23:27Z ruling): secret_redacted records are skipped, counted in sync result, never upserted, and never carry tier_floor', async () => {
     await withTempDir('olympus-l7-secret-', async (stateDir) => {
       const spoolDir = join(stateDir, 'spool');
       mkdirSync(spoolDir, { recursive: true });
@@ -355,7 +401,17 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
         media_path: 'media/secret.ogg',
         secret_redacted: true,
       });
-      writeFileSync(join(spoolDir, '2026-12-08.jsonl'), `${secretLine}\n`);
+      const normalLine = JSON.stringify({
+        id: 'wa-ok-1',
+        chat_jid: '15550100@s.whatsapp.net',
+        chat_name: 'Zoë Laurent',
+        sender_jid: '15550100@s.whatsapp.net',
+        sender_name: 'Zoe L.',
+        from_me: false,
+        timestamp: '2026-12-08T12:01:00Z',
+        text: 'Normal follow-up',
+      });
+      writeFileSync(join(spoolDir, '2026-12-08.jsonl'), `${secretLine}\n${normalLine}\n`);
 
       const handle = createScriptedConnectorContext('whatsapp', {
         partId: 'messages',
@@ -365,20 +421,32 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
       });
       const res = await whatsappConnector.sync(handle.ctx);
       expect(res.outcome).toBe('ok');
+      expect(res.items_emitted).toBe(1);
+      expect(res.message).toContain('1');
+      expect(res.message).toContain('redacted');
 
-      const item = handle.emittedBatches.flatMap((b) => b.items)[0]!;
-      expect(item.status).toBe('live');
-      expect(item.body_text).toBeNull();
-      expect(item.title).toBeUndefined();
-      expect(item.canonical_url).toBeUndefined();
-      expect(item.attachment_ref).toBeUndefined();
-      expect(item.sender?.forwarded_from).toBeUndefined();
-      expect(item.sender?.quoted_author).toBeUndefined();
-      expect(item.metadata).toEqual({
-        secret_redacted: true,
-        tier_floor: LEVEL_SECRET,
-        tier_floor_basis: 'capture:secret_redacted',
+      const items = handle.emittedBatches.flatMap((b) => b.items);
+      expect(items.map((i) => i.external_id)).toEqual(['wa-ok-1']);
+      expect(items[0]?.metadata?.['tier_floor']).toBeUndefined();
+      expect(items[0]?.metadata?.['tier_floor_basis']).toBeUndefined();
+      expect((await handle.ctx.getCursor())['spool_line']).toBe(2);
+
+      // Spool with only a redacted line emits 0 items, counts it, and advances the cursor
+      writeFileSync(join(spoolDir, '2026-12-09.jsonl'), `${secretLine}\n`);
+      const handle2 = createScriptedConnectorContext('whatsapp', {
+        partId: 'messages',
+        includeSessionStore: true,
+        initialCursor: await handle.ctx.getCursor(),
+        initialSessionData: { state_dir_url: stateDirUrl },
+        httpHandler: makeLocalStateDirHandler(stateDir),
       });
+      const res2 = await whatsappConnector.sync(handle2.ctx);
+      expect(res2.outcome).toBe('ok');
+      expect(res2.items_emitted).toBe(0);
+      expect(res2.message).toContain('1');
+      expect(handle2.emittedBatches.flatMap((b) => b.items)).toHaveLength(0);
+      expect((await handle2.ctx.getCursor())['spool_file']).toBe('2026-12-09.jsonl');
+      expect((await handle2.ctx.getCursor())['spool_line']).toBe(1);
     });
   });
 
@@ -443,38 +511,63 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
 
       // 1. Reverse DM: phone first, LID second -> keeps phone conversation ID
       const p1 = JSON.stringify({
-        id: 'rev-1', chat_jid: '15550200@s.whatsapp.net', chat_name: 'Sam', sender_jid: '15550200@s.whatsapp.net',
-        sender_name: 'Sam', from_me: false, timestamp: '2026-12-08T10:00:00Z', text: 'One',
+        id: 'rev-1',
+        chat_jid: '15550200@s.whatsapp.net',
+        chat_name: 'Sam',
+        sender_jid: '15550200@s.whatsapp.net',
+        sender_name: 'Sam',
+        from_me: false,
+        timestamp: '2026-12-08T10:00:00Z',
+        text: 'One',
       });
       writeFileSync(join(spoolDir, '2026-12-08.jsonl'), `${p1}\n`);
       const h1 = createScriptedConnectorContext('whatsapp', {
-        partId: 'messages', includeSessionStore: true, initialSessionData: { state_dir_url: stateDirUrl },
+        partId: 'messages',
+        includeSessionStore: true,
+        initialSessionData: { state_dir_url: stateDirUrl },
         httpHandler: makeLocalStateDirHandler(stateDir),
       });
       await whatsappConnector.sync(h1.ctx);
       const revConv1 = h1.emittedBatches.flatMap((b) => b.items)[0]!.conversation_external_id;
 
       const p2 = JSON.stringify({
-        id: 'rev-2', chat_jid: '88@lid', chat_name: '', sender_jid: '88@lid', sender_phone_jid: '15550200@s.whatsapp.net',
-        sender_name: 'Sam', from_me: false, timestamp: '2026-12-08T10:05:00Z', text: 'Two',
+        id: 'rev-2',
+        chat_jid: '88@lid',
+        chat_name: '',
+        sender_jid: '88@lid',
+        sender_phone_jid: '15550200@s.whatsapp.net',
+        sender_name: 'Sam',
+        from_me: false,
+        timestamp: '2026-12-08T10:05:00Z',
+        text: 'Two',
       });
       writeFileSync(join(spoolDir, '2026-12-08.jsonl'), `${p1}\n${p2}\n`);
       const h2 = createScriptedConnectorContext('whatsapp', {
-        partId: 'messages', includeSessionStore: true, initialCursor: await h1.ctx.getCursor(),
-        initialSessionData: { state_dir_url: stateDirUrl }, httpHandler: makeLocalStateDirHandler(stateDir),
+        partId: 'messages',
+        includeSessionStore: true,
+        initialCursor: await h1.ctx.getCursor(),
+        initialSessionData: { state_dir_url: stateDirUrl },
+        httpHandler: makeLocalStateDirHandler(stateDir),
       });
       await whatsappConnector.sync(h2.ctx);
       expect(h2.emittedBatches.flatMap((b) => b.items)[0]?.conversation_external_id).toBe(revConv1);
 
       // 2. Truncated spool file recovery (file replaced with 1 line when cursor was at line 2) + merged limits batching
       const r1 = JSON.stringify({
-        id: 'rec-1', chat_jid: '15550200@s.whatsapp.net', sender_jid: '15550200@s.whatsapp.net',
-        from_me: false, timestamp: '2026-12-08T11:00:00Z', text: 'Recovered 1',
+        id: 'rec-1',
+        chat_jid: '15550200@s.whatsapp.net',
+        sender_jid: '15550200@s.whatsapp.net',
+        from_me: false,
+        timestamp: '2026-12-08T11:00:00Z',
+        text: 'Recovered 1',
       });
       writeFileSync(join(spoolDir, '2026-12-08.jsonl'), `${r1}\n`);
       const h3 = createScriptedConnectorContext('whatsapp', {
-        partId: 'messages', includeSessionStore: true, initialCursor: await h2.ctx.getCursor(),
-        initialSessionData: { state_dir_url: stateDirUrl }, httpHandler: makeLocalStateDirHandler(stateDir),
+        partId: 'messages',
+        includeSessionStore: true,
+        initialCursor: await h2.ctx.getCursor(),
+        initialSessionData: { state_dir_url: stateDirUrl },
+        httpHandler: makeLocalStateDirHandler(stateDir),
       });
       const res3 = await whatsappConnector.sync(h3.ctx);
       expect(res3.items_emitted).toBe(1);
@@ -482,13 +575,30 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
 
       // 3. Vanished cursor file + merged limits batching via ctx.limits (PUSH_BATCH_MAX_ITEMS: 1)
       rmSync(join(spoolDir, '2026-12-08.jsonl'), { force: true });
-      const n1 = JSON.stringify({ id: 'n-1', chat_jid: '15550200@s.whatsapp.net', sender_jid: '15550200@s.whatsapp.net', from_me: false, timestamp: '2026-12-09T09:00:00Z', text: 'Next 1' });
-      const n2 = JSON.stringify({ id: 'n-2', chat_jid: '15550200@s.whatsapp.net', sender_jid: '15550200@s.whatsapp.net', from_me: false, timestamp: '2026-12-09T09:01:00Z', text: 'Next 2' });
+      const n1 = JSON.stringify({
+        id: 'n-1',
+        chat_jid: '15550200@s.whatsapp.net',
+        sender_jid: '15550200@s.whatsapp.net',
+        from_me: false,
+        timestamp: '2026-12-09T09:00:00Z',
+        text: 'Next 1',
+      });
+      const n2 = JSON.stringify({
+        id: 'n-2',
+        chat_jid: '15550200@s.whatsapp.net',
+        sender_jid: '15550200@s.whatsapp.net',
+        from_me: false,
+        timestamp: '2026-12-09T09:01:00Z',
+        text: 'Next 2',
+      });
       writeFileSync(join(spoolDir, '2026-12-09.jsonl'), `${n1}\n${n2}\n`);
       const limitedConn = createWhatsAppConnector({ stateDirUrl });
       const h4 = createScriptedConnectorContext('whatsapp', {
-        partId: 'messages', includeSessionStore: true, initialCursor: await h3.ctx.getCursor(),
-        initialSessionData: { state_dir_url: stateDirUrl }, httpHandler: makeLocalStateDirHandler(stateDir),
+        partId: 'messages',
+        includeSessionStore: true,
+        initialCursor: await h3.ctx.getCursor(),
+        initialSessionData: { state_dir_url: stateDirUrl },
+        httpHandler: makeLocalStateDirHandler(stateDir),
         limits: Object.freeze({ ...DEFAULT_LIMITS, PUSH_BATCH_MAX_ITEMS: 1 }),
       });
       const res4 = await limitedConn.sync(h4.ctx);
@@ -584,6 +694,83 @@ describe('L7 audit regression suite (Findings 1-5 & 8)', () => {
       expect((fwdItem.metadata?.['unknown_facts'] as string[] | undefined) ?? []).not.toContain(
         'forwarded_from',
       );
+    });
+  });
+
+  test('Fix pass 2: stdout ready receipt, failed pairing rejection, POST /unlink receipt, and single JSON-array listing format', async () => {
+    await withTempDir('olympus-l7-fp2-', async (stateDir) => {
+      const spoolDir = join(stateDir, 'spool');
+      mkdirSync(spoolDir, { recursive: true });
+      const root = pathToFileURL(stateDir).href;
+
+      // 1. Pairing complete accepts stdout ready receipt even before pairing-status.json exists
+      const hReady = createScriptedConnectorContext('whatsapp', {
+        includeSessionStore: true,
+        initialSessionData: { state_dir_url: root },
+        httpHandler: makeLocalStateDirHandler(stateDir),
+      });
+      const readyRes = await whatsappConnector.session!.complete(
+        hReady.ctx as CustomSessionContext,
+        {
+          params: {
+            receipt: JSON.stringify({
+              event: 'ready',
+              status: 'ready',
+              proof: { authenticated: true, device_persisted: true },
+              capture_started: false,
+            }),
+          },
+        },
+      );
+      expect(readyRes.status).toBe('ok');
+
+      // 2. Pairing complete rejects failed pairing-status.json even if a ready receipt is passed
+      writeFileSync(
+        join(stateDir, 'pairing-status.json'),
+        JSON.stringify({ status: 'failed', reason: 'pairing_timeout' }),
+      );
+      const failRes = await whatsappConnector.session!.complete(
+        hReady.ctx as CustomSessionContext,
+        {},
+      );
+      expect(failRes.status).toBe('needs_owner');
+      expect(failRes.message).toBe('pairing_timeout');
+
+      // 3. Unlink sends POST <root>/unlink (never DELETE session.db) and clears only on recognized receipt
+      let unlinkReq: ConnectorHttpRequest | undefined;
+      const hUnlink = createScriptedConnectorContext('whatsapp', {
+        includeSessionStore: true,
+        initialSessionData: { state_dir_url: root, paired: 'true' },
+        httpHandler: (req) => {
+          unlinkReq = req;
+          return { outcome: 'ok', status: 200, headers: {}, bodyText: '{"unlinked":true}' };
+        },
+      });
+      await whatsappConnector.session!.revoke(hUnlink.ctx as CustomSessionContext);
+      expect(unlinkReq?.method).toBe('POST');
+      expect(unlinkReq?.url).toBe(`${root}/unlink`);
+      expect(await (hUnlink.ctx as CustomSessionContext).sessionStore.keys()).toEqual([]);
+
+      // 4. Single listing format: non-array spool directory body yields 0 files (no legacy fallback)
+      const hList = createScriptedConnectorContext('whatsapp', {
+        partId: 'messages',
+        includeSessionStore: true,
+        initialSessionData: { state_dir_url: root },
+        httpHandler: (req) => {
+          if (req.url === `${root}/spool/`) {
+            return {
+              outcome: 'ok',
+              status: 200,
+              headers: {},
+              bodyText: JSON.stringify({ files: ['2026-12-08.jsonl'] }),
+            };
+          }
+          return makeLocalStateDirHandler(stateDir)(req);
+        },
+      });
+      const listSync = await whatsappConnector.sync(hList.ctx);
+      expect(listSync.outcome).toBe('ok');
+      expect(listSync.items_emitted).toBe(0);
     });
   });
 });

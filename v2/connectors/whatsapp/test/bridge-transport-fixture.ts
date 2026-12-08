@@ -75,7 +75,7 @@ export async function fileSession(
       return (await read())[key] ?? null;
     },
     async set(key, value) {
-      await save({ ...await read(), [key]: value });
+      await save({ ...(await read()), [key]: value });
     },
     async delete(key) {
       const values = await read();

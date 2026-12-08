@@ -69,12 +69,14 @@ test('Pairing begin presents the PNG from the --pair-only QR receipt', async () 
 test('Pairing complete accepts the --pair-only linked status and ready receipt', async () => {
   await withTempDir('l7-pair-ready-', async (dir) => {
     const stdout = runBridgeFixture(bridge, dir, 'linked');
-    expect(stdout).toContain(JSON.stringify({
-      capture_started: false,
-      event: 'ready',
-      proof: { authenticated: true, device_persisted: true },
-      status: 'ready',
-    }));
+    expect(stdout).toContain(
+      JSON.stringify({
+        capture_started: false,
+        event: 'ready',
+        proof: { authenticated: true, device_persisted: true },
+        status: 'ready',
+      }),
+    );
     const connector = createWhatsAppConnector({ stateDirUrl: pathToFileURL(dir).href });
     const { ctx } = createScriptedConnectorContext('whatsapp', {
       httpHandler: fetchThroughContext,
