@@ -1,21 +1,23 @@
-// Scoped SQL read operations (Plan 3.1, 3.2, 5.1, R7, R10, R15, freeze review D & L).
+// Scoped SQL read operations (Plan 3.1, 3.2, 5.1, R7, R10, R15, freeze review D & L, Amendment 4).
 // Every reader asserts a runtime-minted ReadScope and enforces scope directly in SQL.
 
 import type {
-  ScopedEdge, ScopedItem, StoreCoverageStats, StoreFtsHit, StoreFtsQuery, StoreFtsResult,
+  ItemAttachmentInfo, ScopedEdge, ScopedItem, StoreCoverageStats, StoreFtsHit, StoreFtsQuery, StoreFtsResult,
   StoreListConversationsQuery, StoreListFoldersQuery, StoreListItemsQuery, StoreListItemsResult,
 } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import {
-  LEVEL_SECRET, assertMintedReadScope, type Chunk, type ConversationCard, type CountBucket,
-  type DisambiguationCandidate, type FolderCard, type ItemFilter, type Level, type ListGroupBy,
-  type ListSort, type ReadScope, type StaleAccountRef,
+  LEVEL_PRIVATE, LEVEL_SECRET, assertMintedReadScope, type AttachmentSummary, type Chunk, type ConversationCard,
+  type CountBucket, type DisambiguationCandidate, type ExtractStatus, type FolderCard, type ItemFilter, type Level,
+  type ListGroupBy, type ListSort, type MediaKind, type ReadScope, type StaleAccountRef,
 } from '../types.ts';
 import type { SqliteDatabase, SqlParam } from './driver.ts';
 import { buildFtsQuery, buildItemFilterSql, buildTrigramQuery, escapeLike, placeholders, pushInFilter } from './filters.ts';
 import { decodeCursor, encodeCursor, formatTotalMatching, mapChunk, mapScopedItem } from './helpers.ts';
 
 const SCOPED_ITEM_SELECT = `SELECT i.id, i.account_id, i.source, i.part, i.external_id, i.parent_item_id, i.conversation_id, i.media_kind, i.message_kind, i.title, i.sender_identity_id, i.is_from_me, i.forwarded_from, i.quoted_author, i.canonical_url, CASE WHEN i.tier <= ? THEN i.body_text ELSE NULL END AS body_text, i.body_hash, i.authored_at, i.saved_at, i.saved_at_estimated, i.updated_at, i.status, i.superseded_by, i.deleted_at, i.tier, i.tier_source, i.tier_model, i.judge_version, i.judged_hash, i.judged_at, i.screened_hash, i.extract_status, i.extract_partial, i.extract_model, i.extract_error, i.metadata_json, CASE WHEN i.tier > ? THEN 1 ELSE 0 END AS content_withheld, c.title AS conversation_title, sid.person_id AS sender_person_id, sid.display_name AS sender_identity_name, sid.name_source AS sender_name_source, sid.value_norm AS sender_value_norm, sp.display_name AS sender_person_name FROM items i LEFT JOIN conversations c ON c.id = i.conversation_id LEFT JOIN identities sid ON sid.id = i.sender_identity_id LEFT JOIN people sp ON sp.id = sid.person_id`;
+const ONE_SECOND = 1;
+const MS_PER_SECOND = ONE_SECOND * 1_000;
 
 function hydrate(db: SqliteDatabase, rows: readonly Record<string, unknown>[]): ScopedItem[] {
   if (!rows.length) return [];
@@ -130,12 +132,15 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       const p: SqlParam[] = [LEVEL_SECRET, ...b.params];
       const exact_count = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM items i WHERE ${w}`, 'read_count').get<{ cnt: number }>(...p)?.cnt ?? 0);
       if (!groupBy) return { exact_count, buckets: [] };
-      const sqlBy: Record<ListGroupBy, string> = {
+      if (groupBy === 'year') {
+        const sql = `SELECT strftime('%Y', COALESCE(i.authored_at, i.saved_at) / ?, 'unixepoch') AS key, strftime('%Y', COALESCE(i.authored_at, i.saved_at) / ?, 'unixepoch') AS label, COUNT(*) AS count FROM items i WHERE ${w} GROUP BY key ORDER BY key DESC`;
+        return { exact_count, buckets: db.prepare(sql, 'read_count_yr').all<CountBucket>(MS_PER_SECOND, MS_PER_SECOND, ...p) };
+      }
+      const sqlBy: Record<Exclude<ListGroupBy, 'year'>, string> = {
         source: `SELECT i.source AS key, i.source AS label, COUNT(*) AS count FROM items i WHERE ${w} GROUP BY i.source ORDER BY count DESC, key ASC`,
         folder: `SELECT f.id AS key, f.name AS label, COUNT(*) AS count FROM items i JOIN item_folders ifd ON ifd.item_id = i.id JOIN folders f ON f.id = ifd.folder_id WHERE ${w} GROUP BY f.id, f.name ORDER BY count DESC, key ASC`,
         chat: `SELECT c.id AS key, c.title AS label, COUNT(*) AS count FROM items i JOIN conversations c ON c.id = i.conversation_id WHERE ${w} GROUP BY c.id, c.title ORDER BY count DESC, key ASC`,
         person: `SELECT p.id AS key, p.display_name AS label, COUNT(DISTINCT i.id) AS count FROM items i JOIN item_people ip ON ip.item_id = i.id JOIN people p ON p.id = ip.person_id WHERE ${w} GROUP BY p.id, p.display_name ORDER BY count DESC, key ASC`,
-        year: `SELECT strftime('%Y', COALESCE(i.authored_at, i.saved_at) / 1000, 'unixepoch') AS key, strftime('%Y', COALESCE(i.authored_at, i.saved_at) / 1000, 'unixepoch') AS label, COUNT(*) AS count FROM items i WHERE ${w} GROUP BY key ORDER BY key DESC`,
       };
       return { exact_count, buckets: db.prepare(sqlBy[groupBy], 'read_count_grp').all<CountBucket>(...p) };
     },
@@ -150,7 +155,7 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
     },
     async getChunksForItem(scope: ReadScope, itemId: string): Promise<readonly Chunk[]> {
       assertMintedReadScope(scope);
-      return db.prepare(`SELECT c.* FROM chunks c JOIN items i ON i.id = c.item_id WHERE c.item_id = ? AND i.status = 'live' AND i.tier != ? AND i.tier <= ? ORDER BY c.chunk_index ASC`, 'read_chunks')
+      return db.prepare(`SELECT c.* FROM chunks c JOIN chunk_effective_levels cel ON cel.chunk_id = c.id WHERE c.item_id = ? AND cel.is_live = 1 AND cel.effective_tier != ? AND cel.effective_tier <= ? ORDER BY c.chunk_index ASC`, 'read_chunks')
         .all<Record<string, unknown>>(itemId, LEVEL_SECRET, scope.maxLevel).map(mapChunk);
     },
     async searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult> {
@@ -160,8 +165,8 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       const sort = query.sort ?? 'relevance';
       const limit = Math.max(1, Math.min(query.limit, limits.SEARCH_FTS_CANDIDATES));
       const b = buildItemFilterSql(query.filter, 'i');
-      const inC = ['chunks_fts MATCH ?', "i.status = 'live'", 'i.tier != ?', ...b.clauses];
-      const inP: SqlParam[] = [scope.maxLevel, ftsExpr, LEVEL_SECRET, ...b.params];
+      const inC = ['chunks_fts MATCH ?', 'cel.is_live = 1', 'cel.effective_tier != ?', ...b.clauses];
+      const inP: SqlParam[] = [scope.maxLevel, scope.maxLevel, ftsExpr, LEVEL_SECRET, ...b.params];
       let outW = '';
       const outP: SqlParam[] = [];
       if (query.cursor) {
@@ -172,7 +177,7 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       }
       const ord = sort === 'newest' ? 'ORDER BY sort_ts DESC, chunk_id DESC' : 'ORDER BY bm25_score ASC, chunk_id ASC';
       const rows = db.prepare(
-        `WITH scored AS (SELECT c.item_id, c.id AS chunk_id, bm25(chunks_fts) AS bm25_score, COALESCE(i.authored_at, i.saved_at) AS sort_ts, c.start_char, c.end_char, c.heading, i.tier, CASE WHEN i.tier <= ? THEN snippet(chunks_fts, 0, '[', ']', '...', 16) ELSE NULL END AS snippet FROM chunks_fts JOIN chunks c ON c.rowid = chunks_fts.rowid JOIN items i ON i.id = c.item_id WHERE ${inC.join(' AND ')}) SELECT * FROM scored ${outW} ${ord} LIMIT ?`,
+        `WITH scored AS (SELECT c.item_id, c.id AS chunk_id, bm25(chunks_fts) AS bm25_score, COALESCE(i.authored_at, i.saved_at) AS sort_ts, c.start_char, c.end_char, CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading, cel.effective_tier AS tier, CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet FROM chunks_fts JOIN chunks c ON c.rowid = chunks_fts.rowid JOIN chunk_effective_levels cel ON cel.chunk_id = c.id JOIN items i ON i.id = c.item_id WHERE ${inC.join(' AND ')}) SELECT * FROM scored ${outW} ${ord} LIMIT ?`,
         'read_fts',
       ).all<Record<string, unknown>>(...inP, ...outP, limit + 1);
       const hasMore = rows.length > limit;
@@ -195,8 +200,8 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       const bounded = Math.max(1, Math.min(limit, limits.LIST_MAX_LIMIT));
       const tri = buildTrigramQuery(t);
       const rows = tri
-        ? db.prepare(`SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail FROM names_trigram_fts nf JOIN names_fts_entries ne ON ne.rowid = nf.rowid WHERE names_trigram_fts MATCH ? AND ne.entity_kind != 'item' LIMIT ?`, 'read_names_tri').all<{ entity_kind: string; target_id: string; name: string; source: string; detail: string | null }>(tri, bounded * 2)
-        : db.prepare(`SELECT entity_kind, target_id, name, source, detail FROM names_fts_entries WHERE LOWER(name) LIKE ? ESCAPE '\\' AND entity_kind != 'item' LIMIT ?`, 'read_names_like').all<{ entity_kind: string; target_id: string; name: string; source: string; detail: string | null }>(`%${escapeLike(t.toLowerCase())}%`, bounded * 2);
+        ? db.prepare(`SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail FROM names_trigram_fts nf JOIN names_fts_entries ne ON ne.rowid = nf.rowid WHERE names_trigram_fts MATCH ? LIMIT ?`, 'read_names_tri').all<{ entity_kind: string; target_id: string; name: string; source: string; detail: string | null }>(tri, bounded * 2)
+        : db.prepare(`SELECT entity_kind, target_id, name, source, detail FROM names_fts_entries WHERE LOWER(name) LIKE ? ESCAPE '\\' LIMIT ?`, 'read_names_like').all<{ entity_kind: string; target_id: string; name: string; source: string; detail: string | null }>(`%${escapeLike(t.toLowerCase())}%`, bounded * 2);
       const seen = new Set<string>();
       const raw: { kind: DisambiguationCandidate['kind']; id: string; title: string; source?: string; detail?: string }[] = [];
       const perCnt = new Map<string, number>();
@@ -220,6 +225,25 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       ).all<{ src_id: string; dst_id: string; kind: 'replies_to'; effective_tier: Level; content_withheld: number }>(
         scope.maxLevel, ...itemIds, ...itemIds, LEVEL_SECRET, LEVEL_SECRET,
       ).map((r) => ({ ...r, content_withheld: Number(r.content_withheld) === 1 }));
+    },
+    async getItemAttachments(scope: ReadScope, itemIds: readonly string[]): Promise<ReadonlyMap<string, ItemAttachmentInfo>> {
+      assertMintedReadScope(scope);
+      const out = new Map<string, { item_id: string; parent_item_id: string | null; parent_title: string | null; attachment_count: number; attachments: AttachmentSummary[] }>();
+      if (!itemIds.length) return out;
+      const uniq = [...new Set(itemIds)];
+      const rows = db.prepare(
+        `SELECT i.id AS item_id, i.parent_item_id, CASE WHEN p.id IS NOT NULL AND p.status = 'live' AND p.tier != ? THEN p.title ELSE NULL END AS parent_title, c.id AS child_id, c.title AS child_title, c.media_kind AS child_media_kind, c.extract_status AS child_extract_status, c.tier AS child_tier FROM items i LEFT JOIN items p ON p.id = i.parent_item_id LEFT JOIN items c ON c.parent_item_id = i.id AND c.status = 'live' AND c.tier != ? WHERE i.id IN (${placeholders(uniq.length)}) AND i.status = 'live' AND i.tier != ? ORDER BY i.id ASC, COALESCE(c.authored_at, c.saved_at) ASC, c.id ASC`,
+        'read_item_attachments',
+      ).all<{ item_id: string; parent_item_id: string | null; parent_title: string | null; child_id: string | null; child_title: string | null; child_media_kind: MediaKind | null; child_extract_status: ExtractStatus | null; child_tier: number | null }>(LEVEL_SECRET, LEVEL_SECRET, ...uniq, LEVEL_SECRET);
+      for (const r of rows) {
+        let entry = out.get(r.item_id);
+        if (!entry) { entry = { item_id: r.item_id, parent_item_id: r.parent_item_id, parent_title: r.parent_title, attachment_count: 0, attachments: [] }; out.set(r.item_id, entry); }
+        if (r.child_id !== null) {
+          entry.attachments.push({ item_id: r.child_id, title: r.child_title, media_kind: r.child_media_kind!, extract_status: r.child_extract_status!, secure: Number(r.child_tier) > LEVEL_PRIVATE });
+          entry.attachment_count = entry.attachments.length;
+        }
+      }
+      return out;
     },
     async getCoverageStats(scope: ReadScope, filter?: ItemFilter): Promise<StoreCoverageStats> {
       assertMintedReadScope(scope);

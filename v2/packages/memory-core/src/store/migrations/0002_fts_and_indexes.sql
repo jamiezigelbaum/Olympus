@@ -1,7 +1,8 @@
--- 0002: FTS5 tables, trigram name search, derived queue partial indexes, and query indexes (Plan 3.1, 3.2).
+-- 0002: FTS5 tables (with secure-delete), trigram name search, chunk effective-level view,
+-- parent-child / judge-verdict helper tables, derived queue partial indexes, and backfill (Plan 3.1, 3.2).
 -- Does not alter any column of 0001_initial.sql.
 
--- 1. Full-text search over chunks (unicode61 with Latin diacritic folding and 2/3-char prefixes)
+-- 1. Full-text search over chunks (unicode61 with Latin diacritic folding, 2/3-char prefixes, secure-delete for P10)
 CREATE VIRTUAL TABLE chunks_fts USING fts5(
   text,
   heading,
@@ -10,6 +11,7 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
   tokenize='unicode61 remove_diacritics 2',
   prefix='2 3'
 );
+INSERT INTO chunks_fts(chunks_fts, rank) VALUES ('secure-delete', 1);
 
 CREATE TRIGGER trg_chunks_fts_ai AFTER INSERT ON chunks BEGIN
   INSERT INTO chunks_fts(rowid, text, heading)
@@ -46,6 +48,7 @@ CREATE VIRTUAL TABLE names_trigram_fts USING fts5(
   content_rowid='rowid',
   tokenize='trigram'
 );
+INSERT INTO names_trigram_fts(names_trigram_fts, rank) VALUES ('secure-delete', 1);
 
 CREATE TRIGGER trg_names_fts_ai AFTER INSERT ON names_fts_entries BEGIN
   INSERT INTO names_trigram_fts(rowid, name) VALUES (new.rowid, new.name);
@@ -161,7 +164,62 @@ CREATE TRIGGER trg_items_names_ad AFTER DELETE ON items BEGIN
   DELETE FROM names_fts_entries WHERE entity_kind = 'item' AND entity_id = old.id;
 END;
 
--- 3. Derived queue partial indexes (Plan 3.2: zero full-table scans when idle)
+-- 3. Single effective-level definition for every chunk (single-item or chat stretch, R15, R35)
+CREATE VIEW chunk_effective_levels AS
+SELECT
+  c.rowid AS chunk_rowid,
+  c.id AS chunk_id,
+  c.item_id,
+  c.last_item_id,
+  CASE
+    WHEN i1.status != 'live' THEN 0
+    WHEN c.last_item_id IS NULL THEN 1
+    WHEN EXISTS (SELECT 1 FROM items i2 WHERE i2.id = c.last_item_id AND i2.status = 'live') THEN 1
+    ELSE 0
+  END AS is_live,
+  CASE
+    WHEN c.last_item_id IS NULL THEN i1.tier
+    ELSE MAX(
+      i1.tier,
+      COALESCE((
+        SELECT MAX(m.tier)
+        FROM items i2
+        JOIN items m ON (
+          m.id = i2.id OR (
+            i1.conversation_id IS NOT NULL
+            AND i2.conversation_id = i1.conversation_id
+            AND m.conversation_id = i1.conversation_id
+            AND (m.status = 'live' OR m.tier = 30)
+            AND (
+              ((COALESCE(m.authored_at, m.saved_at), m.id) BETWEEN (COALESCE(i1.authored_at, i1.saved_at), i1.id) AND (COALESCE(i2.authored_at, i2.saved_at), i2.id))
+              OR ((COALESCE(m.authored_at, m.saved_at), m.id) BETWEEN (COALESCE(i2.authored_at, i2.saved_at), i2.id) AND (COALESCE(i1.authored_at, i1.saved_at), i1.id))
+            )
+          )
+        )
+        WHERE i2.id = c.last_item_id
+      ), 30)
+    )
+  END AS effective_tier
+FROM chunks c
+JOIN items i1 ON i1.id = c.item_id;
+
+-- 4. Helper tables for parent-child following (Amendment 5) and judged-verdict recall on rule removal
+CREATE TABLE child_inheritance (
+  item_id         TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  follows_conv    INTEGER NOT NULL DEFAULT 0,
+  follows_folders INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE TABLE item_judge_verdicts (
+  item_id       TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  judged_hash   TEXT NOT NULL,
+  level         INTEGER NOT NULL CHECK (level IN (0, 10)),
+  judge_version TEXT NOT NULL,
+  tier_model    TEXT NOT NULL,
+  judged_at     INTEGER NOT NULL
+) WITHOUT ROWID;
+
+-- 5. Derived queue partial indexes (Plan 3.2: zero full-table scans when idle)
 CREATE INDEX idx_q_extract
   ON items(COALESCE(authored_at, saved_at) DESC, id DESC)
   WHERE status = 'live' AND extract_status = 'pending';
@@ -179,6 +237,7 @@ CREATE INDEX idx_q_judge
 CREATE INDEX idx_q_embed_chunks ON chunks(item_id, index_version) WHERE embedding IS NULL;
 CREATE INDEX idx_q_embed_version ON chunks(index_version, item_id);
 CREATE INDEX idx_chunks_media_sha256 ON chunks(media_sha256) WHERE media_sha256 IS NOT NULL;
+CREATE INDEX idx_chunks_stretch ON chunks(last_item_id) WHERE last_item_id IS NOT NULL;
 
 CREATE TABLE items_without_chunks (
   item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
@@ -214,15 +273,18 @@ CREATE TRIGGER trg_chunks_wo_ad AFTER DELETE ON chunks BEGIN
   INSERT OR IGNORE INTO items_without_chunks(item_id, sort_ts)
   SELECT i.id, COALESCE(i.authored_at, i.saved_at)
   FROM items i
-  WHERE i.id = old.item_id AND i.status = 'live' AND i.extract_status = 'ready'
+  WHERE i.id IN (old.item_id, old.last_item_id)
+    AND i.status = 'live' AND i.extract_status = 'ready'
     AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30
-    AND NOT EXISTS (SELECT 1 FROM chunks WHERE item_id = old.item_id);
+    AND NOT EXISTS (SELECT 1 FROM chunks WHERE item_id = i.id);
 END;
 
--- 4. Read, paging, rule-raise, and ledger indexes (avoid keying non-Secret indexes on tier so 0->10 raises do zero B-tree churn)
+-- 6. Read, paging, parent-child, rule-raise, and ledger indexes
 CREATE INDEX idx_items_live_saved ON items(saved_at DESC, id DESC) WHERE status = 'live' AND tier != 30;
 CREATE INDEX idx_items_live_authored ON items(COALESCE(authored_at, saved_at) DESC, id DESC) WHERE status = 'live' AND tier != 30;
 CREATE INDEX idx_items_conv_time ON items(conversation_id, COALESCE(authored_at, saved_at) DESC, id DESC) WHERE status = 'live' AND tier != 30;
+CREATE INDEX idx_items_conv_all ON items(conversation_id, COALESCE(authored_at, saved_at), id) WHERE conversation_id IS NOT NULL;
+CREATE INDEX idx_items_parent ON items(parent_item_id) WHERE parent_item_id IS NOT NULL;
 CREATE INDEX idx_items_account ON items(account_id) WHERE status = 'live';
 CREATE INDEX idx_items_source ON items(source) WHERE status = 'live';
 CREATE INDEX idx_items_sender ON items(sender_identity_id) WHERE status = 'live' AND tier != 30;
@@ -238,3 +300,35 @@ CREATE INDEX idx_folders_account ON folders(account_id, name);
 CREATE INDEX idx_folders_parent ON folders(parent_folder_id) WHERE parent_folder_id IS NOT NULL;
 CREATE INDEX idx_spending_bucket_day ON spending(bucket, day_utc);
 CREATE INDEX idx_changes_undoable ON changes(created_at DESC) WHERE undone_at IS NULL;
+
+-- 7. Backfill any rows already present in 0001 tables before 0002 ran
+INSERT INTO chunks_fts(rowid, text, heading)
+SELECT rowid, text, COALESCE(heading, '') FROM chunks;
+
+INSERT OR IGNORE INTO names_fts_entries(entity_kind, entity_id, target_id, name, source, detail)
+SELECT 'person', id, id, display_name, '', NULL FROM people
+WHERE display_name IS NOT NULL AND display_name != '';
+
+INSERT OR IGNORE INTO names_fts_entries(entity_kind, entity_id, target_id, name, source, detail)
+SELECT 'identity', id, person_id, display_name, source, value_norm FROM identities
+WHERE display_name IS NOT NULL AND display_name != '';
+
+INSERT OR IGNORE INTO names_fts_entries(entity_kind, entity_id, target_id, name, source, detail)
+SELECT 'conversation', c.id, c.id, c.title, COALESCE(a.source, ''), c.kind
+FROM conversations c LEFT JOIN accounts a ON a.id = c.account_id
+WHERE c.title IS NOT NULL AND c.title != '';
+
+INSERT OR IGNORE INTO names_fts_entries(entity_kind, entity_id, target_id, name, source, detail)
+SELECT 'folder', f.id, f.id, f.name, COALESCE(a.source, ''), COALESCE(f.path, f.grouping_kind)
+FROM folders f LEFT JOIN accounts a ON a.id = f.account_id
+WHERE f.name IS NOT NULL AND f.name != '';
+
+INSERT OR IGNORE INTO names_fts_entries(entity_kind, entity_id, target_id, name, source, detail)
+SELECT 'item', id, id, title, source, media_kind FROM items
+WHERE status = 'live' AND tier != 30 AND title IS NOT NULL AND title != '';
+
+INSERT OR IGNORE INTO items_without_chunks(item_id, sort_ts)
+SELECT i.id, COALESCE(i.authored_at, i.saved_at) FROM items i
+WHERE i.status = 'live' AND i.extract_status = 'ready' AND i.body_hash IS NOT NULL
+  AND i.screened_hash = i.body_hash AND i.tier != 30
+  AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.item_id = i.id);

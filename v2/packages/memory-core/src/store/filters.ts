@@ -1,6 +1,6 @@
 // Parameterized SQL filter builder for ItemFilter and safe FTS5 query formatters.
 
-import type { ItemFilter } from '../types.ts';
+import { LEVEL_SECRET, type ItemFilter } from '../types.ts';
 import type { SqlParam } from './driver.ts';
 
 export interface BuiltFilter { readonly clauses: string[]; readonly params: SqlParam[]; }
@@ -73,6 +73,12 @@ export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilte
     params.push(a, a, a, a, a, a, a, a, a);
   }
   if (filter.from_me !== undefined) { clauses.push(`${alias}.is_from_me = ?`); params.push(filter.from_me ? 1 : 0); }
+  if (filter.parent_item_id !== undefined) { clauses.push(`${alias}.parent_item_id = ?`); params.push(filter.parent_item_id); }
+  if (filter.has_attachment !== undefined) {
+    const ex = `EXISTS (SELECT 1 FROM items ch WHERE ch.parent_item_id = ${alias}.id AND ch.status = 'live' AND ch.tier != ?)`;
+    clauses.push(filter.has_attachment ? ex : `NOT ${ex}`);
+    params.push(LEVEL_SECRET);
+  }
   pushInFilter(clauses, params, `${alias}.media_kind`, filter.media_kind);
 
   const dateCol = filter.date_field === 'saved_at' ? `${alias}.saved_at` : `COALESCE(${alias}.authored_at, ${alias}.saved_at)`;

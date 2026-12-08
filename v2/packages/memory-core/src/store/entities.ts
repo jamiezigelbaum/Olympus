@@ -23,6 +23,12 @@ const STAGE_COND: Record<WorkStage, string> = {
 };
 const STAGE_IDX: Record<Exclude<WorkStage, 'embed'>, string> = { extract: 'idx_q_extract', screen: 'idx_q_screen', judge: 'idx_q_judge' };
 
+function embedNeedsWork(activeVer: string | undefined): { readonly sql: string; readonly params: SqlParam[] } {
+  return activeVer !== undefined
+    ? { sql: 'AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.item_id = i.id AND c.embedding IS NOT NULL AND c.index_version = ?)', params: [activeVer] }
+    : { sql: 'AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.item_id = i.id AND c.embedding IS NOT NULL)', params: [] };
+}
+
 export function buildPendingWorkQuery(stage: WorkStage, options: NextPendingWorkOptions): { readonly sql: string; readonly params: SqlParam[] } {
   const limit = Math.max(1, options.limit);
   const wfJoin = 'LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = ?';
@@ -36,10 +42,16 @@ export function buildPendingWorkQuery(stage: WorkStage, options: NextPendingWork
   }
   const ver = options.active_index_version;
   const verSql = ver !== undefined ? 'UNION ALL SELECT item_id FROM chunks WHERE index_version < ? UNION ALL SELECT item_id FROM chunks WHERE index_version > ?' : '';
+  const need = embedNeedsWork(ver);
   return {
-    sql: `WITH cand(item_id) AS MATERIALIZED (SELECT DISTINCT item_id FROM (SELECT item_id FROM chunks WHERE embedding IS NULL ${verSql} UNION ALL SELECT item_id FROM items_without_chunks)) SELECT ${cols} FROM cand CROSS JOIN items i ON i.id = cand.item_id ${wfJoin} WHERE i.status = 'live' AND ${STAGE_COND.embed} AND ${wfOk} ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC LIMIT ?`,
-    params: ver !== undefined ? [ver, ver, stage, options.now_ms, limit] : [stage, options.now_ms, limit],
+    sql: `WITH cand(item_id) AS MATERIALIZED (SELECT DISTINCT item_id FROM (SELECT item_id FROM chunks WHERE embedding IS NULL ${verSql} UNION ALL SELECT item_id FROM items_without_chunks)) SELECT ${cols} FROM cand CROSS JOIN items i ON i.id = cand.item_id ${wfJoin} WHERE i.status = 'live' AND ${STAGE_COND.embed} ${need.sql} AND ${wfOk} ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC LIMIT ?`,
+    params: ver !== undefined ? [ver, ver, stage, ...need.params, options.now_ms, limit] : [stage, ...need.params, options.now_ms, limit],
   };
+}
+
+export function explainPendingWork(db: SqliteDatabase, stage: WorkStage, options: NextPendingWorkOptions): readonly string[] {
+  const q = buildPendingWorkQuery(stage, options);
+  return db.prepare(`EXPLAIN QUERY PLAN ${q.sql}`, `explain_${stage}`).all<{ detail: string }>(...q.params).map((r) => String(r.detail));
 }
 
 export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
@@ -135,8 +147,9 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
       const seen = new Set<string>();
       if (opts.priority_item_ids?.length) {
         const pids = opts.priority_item_ids;
-        const pRows = db.prepare(`SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at FROM items i LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = ? WHERE i.id IN (${placeholders(pids.length)}) AND i.status = 'live' AND ${STAGE_COND[stage]} AND (wf.item_id IS NULL OR (wf.parked = 0 AND wf.next_attempt_at <= ?)) ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC LIMIT ?`, 'queue_priority')
-          .all<Record<string, unknown>>(stage, ...pids, opts.now_ms, limit);
+        const need = stage === 'embed' ? embedNeedsWork(opts.active_index_version) : { sql: '', params: [] as SqlParam[] };
+        const pRows = db.prepare(`SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at FROM items i LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = ? WHERE i.id IN (${placeholders(pids.length)}) AND i.status = 'live' AND ${STAGE_COND[stage]} ${need.sql} AND (wf.item_id IS NULL OR (wf.parked = 0 AND wf.next_attempt_at <= ?)) ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC LIMIT ?`, 'queue_priority')
+          .all<Record<string, unknown>>(stage, ...pids, ...need.params, opts.now_ms, limit);
         for (const r of pRows) { const it = mapRow(r, true); seen.add(it.item_id); out.push(it); }
         if (out.length >= limit) return out;
       }

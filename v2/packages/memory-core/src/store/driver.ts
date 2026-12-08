@@ -120,8 +120,10 @@ export async function openDatabase(dbPath: string, opts: OpenDatabaseOptions = {
   if (readonly) db.pragma('query_only = ON');
   else {
     // WAL + synchronous = FULL ensures every acknowledged write survives kill -9 and crash (P21).
+    // secure_delete = ON zeroes freed pages/cells immediately so Secret purges leave 0 raw bytes (P10).
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = FULL');
+    db.pragma('secure_delete = ON');
     db.pragma('temp_store = MEMORY');
   }
   return db;
