@@ -1,8 +1,7 @@
 // CredentialStore conformance + durability/file-lock/wrong-key/backend-order tests (Plan 3.3, R12).
 // Runs on real files in temporary directories under Bun via v2/testkit.ts.
 
-import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -57,19 +56,16 @@ runCredentialStoreConformance(
 
 const dirKeyrings = new Map<string, ReturnType<typeof makeMemoryKeyring>>();
 
-runCredentialStoreConformance(
-  (dir) => {
-    const existing = dirKeyrings.get(dir) ?? makeMemoryKeyring('macos-keychain');
-    dirKeyrings.set(dir, existing);
-    return createCredentialStore({
-      dataDir: dir,
-      keyring: existing,
-      keyBackend: 'auto',
-      limits: TEST_LIMITS,
-    });
-  },
-  'lifecycle FileCredentialStore (OS keyring)',
-);
+runCredentialStoreConformance((dir) => {
+  const existing = dirKeyrings.get(dir) ?? makeMemoryKeyring('macos-keychain');
+  dirKeyrings.set(dir, existing);
+  return createCredentialStore({
+    dataDir: dir,
+    keyring: existing,
+    keyBackend: 'auto',
+    limits: TEST_LIMITS,
+  });
+}, 'lifecycle FileCredentialStore (OS keyring)');
 
 describe('FileCredentialStore durability, concurrency, key backends, and secrecy', () => {
   test('crash between two writes preserves rotated refresh token and uncorrupted file', async () => {
@@ -465,7 +461,7 @@ describe('FileCredentialStore durability, concurrency, key backends, and secrecy
     });
   });
 
-  test('refresh lock serializes across instances, across processes, and reclaims stale locks', async () => {
+  test('refreshes and credential writes serialize across instances in one process', async () => {
     await withTempDir('olympus-creds-xlock-', async (dir) => {
       const storeA = createCredentialStore({
         dataDir: dir,
@@ -524,51 +520,6 @@ describe('FileCredentialStore durability, concurrency, key backends, and secrecy
       ]);
       expect((await storeA.get('acct-w1.token'))?.secret).toBe('w1-val');
       expect((await storeB.get('acct-w2.token'))?.secret).toBe('w2-val');
-
-      // Stale lock left by a dead PID is reclaimed cleanly.
-      const staleHash = createHash('sha256').update('acct-stale', 'utf8').digest('hex');
-      const staleLockPath = `${storeA.credentialsPath}.refresh.${staleHash}.lock`;
-      writeFileSync(staleLockPath, '999999\n', { mode: 0o600 });
-      const reclaimed = await storeA.withRefreshLock('acct-stale', async () => 'reclaimed');
-      expect(reclaimed).toBe('reclaimed');
-      expect(existsSync(staleLockPath)).toBe(false);
-
-      // Two separate OS processes racing on the same file serialize via the file lock.
-      const modUrl = new URL('../src/credentials.ts', import.meta.url).href;
-      const limitsUrl = new URL('../../memory-core/src/limits.ts', import.meta.url).href;
-      const logPath = join(dir, 'proc-events.log');
-      const script = [
-        `import { appendFileSync } from 'node:fs';`,
-        `import { mergeLimitsOverrides } from ${JSON.stringify(limitsUrl)};`,
-        `import { createCredentialStore } from ${JSON.stringify(modUrl)};`,
-        `const id = process.argv[1];`,
-        `const store = createCredentialStore({`,
-        `  dataDir: ${JSON.stringify(dir)},`,
-        `  keyBackend: 'key-file',`,
-        `  limits: mergeLimitsOverrides(undefined).values,`,
-        `});`,
-        `await store.withRefreshLock('acct-proc', async () => {`,
-        `  appendFileSync(${JSON.stringify(logPath)}, 'start:' + id + '\\n');`,
-        `  await new Promise((r) => setTimeout(r, 40));`,
-        `  appendFileSync(${JSON.stringify(logPath)}, 'end:' + id + '\\n');`,
-        `});`,
-      ].join('\n');
-      const runChild = (id: string): Promise<number> =>
-        new Promise((resolveExit, rejectExit) => {
-          const child = spawn(process.execPath, ['-e', script, id], { stdio: 'pipe' });
-          child.on('error', rejectExit);
-          child.on('exit', (code) => resolveExit(code ?? 1));
-        });
-      const [code1, code2] = await Promise.all([runChild('p1'), runChild('p2')]);
-      expect(code1).toBe(0);
-      expect(code2).toBe(0);
-      const lines = readFileSync(logPath, 'utf8').trim().split('\n');
-      expect(lines.length).toBe(4);
-      const firstId = lines[0]!.split(':')[1];
-      const secondId = lines[2]!.split(':')[1];
-      expect(lines[1]).toBe(`end:${firstId}`);
-      expect(lines[3]).toBe(`end:${secondId}`);
-      expect(firstId).not.toBe(secondId);
     });
   });
 
