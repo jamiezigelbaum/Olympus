@@ -18,12 +18,15 @@ import {
   type Limits,
   type SourceDescriptor,
 } from '@olympus/memory-core';
-import { ENGINE_V1_ROUTES } from '../src/engine/api-types.ts';
+import { ENGINE_V1_ROUTES, type ManageAction } from '../src/engine/api-types.ts';
 import * as toolsModule from '../src/surfaces/tools.ts';
 import {
+  MANAGE_OP_FIELDS,
   createToolTable,
   getToolDefinition,
   type JsonSchema,
+  type ManageActionSpec,
+  type ManageFieldSpec,
   type OlympusToolName,
   type ToolTableOptions,
 } from '../src/surfaces/tools.ts';
@@ -139,6 +142,63 @@ function extractTypeMembers(sf: ts.SourceFile, typeName: string): { all: string[
     }
   }
   throw new Error(`Type "${typeName}" not found in ${sf.fileName}`);
+}
+
+function extractStringLiterals(typeNode: ts.TypeNode): string[] {
+  if (ts.isLiteralTypeNode(typeNode) && ts.isStringLiteral(typeNode.literal)) {
+    return [typeNode.literal.text];
+  }
+  if (ts.isUnionTypeNode(typeNode)) {
+    return typeNode.types.flatMap(extractStringLiterals);
+  }
+  throw new Error(`Expected string literal or union, got kind ${typeNode.kind}`);
+}
+
+interface FrozenManageActionAst {
+  readonly action: string;
+  readonly ops: readonly string[] | null;
+  readonly payloadFields: readonly string[];
+}
+
+function extractFrozenManageActions(sf: ts.SourceFile): readonly FrozenManageActionAst[] {
+  const memberTypeNames: string[] = [];
+  for (const stmt of sf.statements) {
+    if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === 'ManageOperation' && ts.isUnionTypeNode(stmt.type)) {
+      for (const branch of stmt.type.types) {
+        if (ts.isTypeReferenceNode(branch) && ts.isIdentifier(branch.typeName)) {
+          memberTypeNames.push(branch.typeName.text);
+        }
+      }
+    }
+  }
+  if (memberTypeNames.length === 0) {
+    throw new Error('ManageOperation union not found');
+  }
+
+  return memberTypeNames.map((typeName) => {
+    for (const stmt of sf.statements) {
+      if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === typeName && ts.isTypeLiteralNode(stmt.type)) {
+        let action: string | null = null;
+        let ops: readonly string[] | null = null;
+        const payloadFields: string[] = [];
+        for (const member of stmt.type.members) {
+          if (!ts.isPropertySignature(member) || !member.name || !member.type) continue;
+          const name = ts.isIdentifier(member.name) || ts.isStringLiteral(member.name) ? member.name.text : null;
+          if (!name) continue;
+          if (name === 'action') {
+            action = extractStringLiterals(member.type)[0] ?? null;
+          } else if (name === 'op') {
+            ops = extractStringLiterals(member.type);
+          } else {
+            payloadFields.push(name);
+          }
+        }
+        if (!action) throw new Error(`Missing action literal on ${typeName}`);
+        return { action, ops, payloadFields };
+      }
+    }
+    throw new Error(`Type "${typeName}" not found`);
+  });
 }
 
 function schemaPropKeys(schema: JsonSchema): string[] {
@@ -556,5 +616,126 @@ describe('L5t single tool table (Arm B)', () => {
 
     expect(actual).toBe(expected);
     expect(Buffer.compare(Buffer.from(actual, 'utf8'), Buffer.from(expected, 'utf8'))).toBe(0);
+  });
+
+  test('MANAGE_OP_FIELDS covers every action and op on frozen ManageOperation with valid subset rules', () => {
+    const apiTypesSf = parseTsFile('packages/olympus/src/engine/api-types.ts');
+    const frozenActions = extractFrozenManageActions(apiTypesSf);
+
+    expect(Object.keys(MANAGE_OP_FIELDS).sort()).toEqual(frozenActions.map((a) => a.action).sort());
+
+    const assertFieldSpec = (label: string, spec: ManageFieldSpec, frozenFields: ReadonlySet<string>): void => {
+      const allowedSet = new Set(spec.allowed);
+      const requiredSet = new Set(spec.required);
+      expect(allowedSet.size).toBe(spec.allowed.length);
+      expect(requiredSet.size).toBe(spec.required.length);
+      for (const field of spec.allowed) {
+        expect(frozenFields.has(field)).toBe(true);
+        expect(field).not.toBe('action');
+        expect(field).not.toBe('op');
+        expect(field).not.toBe('call_id');
+      }
+      for (const field of spec.required) {
+        expect(frozenFields.has(field)).toBe(true);
+        expect(allowedSet.has(field)).toBe(true);
+      }
+      expect(label.length).toBeGreaterThan(0);
+    };
+
+    for (const frozen of frozenActions) {
+      const actionSpec: ManageActionSpec = MANAGE_OP_FIELDS[frozen.action as ManageAction];
+      const frozenFieldSet = new Set(frozen.payloadFields);
+
+      if (frozen.ops === null) {
+        expect(actionSpec.requiresOp).toBe(false);
+        if (!actionSpec.requiresOp) {
+          assertFieldSpec(frozen.action, actionSpec.fields, frozenFieldSet);
+          expect([...actionSpec.fields.allowed].sort()).toEqual([...frozen.payloadFields].sort());
+        }
+      } else {
+        expect(actionSpec.requiresOp).toBe(true);
+        if (actionSpec.requiresOp) {
+          const tableOps = Object.keys(actionSpec.ops);
+          expect(tableOps.sort()).toEqual([...frozen.ops].sort());
+          const coveredFields = new Set<string>();
+          for (const [opName, opSpec] of Object.entries(actionSpec.ops) as [string, ManageFieldSpec][]) {
+            assertFieldSpec(`${frozen.action}.${opName}`, opSpec, frozenFieldSet);
+            for (const f of opSpec.allowed) coveredFields.add(f);
+          }
+          expect([...coveredFields].sort()).toEqual([...frozen.payloadFields].sort());
+        }
+      }
+    }
+  });
+
+  test('MANAGE_OP_FIELDS catches missing op, invalid op, and out-of-op fields without changing schema', () => {
+    const checkOp = (payload: Record<string, unknown>): string | null => {
+      const action = payload.action as ManageAction;
+      const spec: ManageActionSpec = MANAGE_OP_FIELDS[action];
+      if (!spec.requiresOp) {
+        if (payload.op !== undefined) return `action ${action} takes no op`;
+        const allowed = new Set<string>(spec.fields.allowed);
+        for (const req of spec.fields.required) {
+          if (!(req in payload) || payload[req] === undefined) return `missing required field ${req}`;
+        }
+        for (const key of Object.keys(payload)) {
+          if (key === 'action' || key === 'call_id') continue;
+          if (!allowed.has(key)) return `field ${key} not allowed for ${action}`;
+        }
+        return null;
+      }
+      const ops = spec.ops as Readonly<Record<string, ManageFieldSpec | undefined>>;
+      const opName = typeof payload.op === 'string' ? payload.op : '';
+      const opSpec = ops[opName];
+      if (!opSpec) return `invalid or missing op; valid ops: ${Object.keys(ops).join(', ')}`;
+      const allowed = new Set<string>(opSpec.allowed);
+      for (const req of opSpec.required) {
+        if (!(req in payload) || payload[req] === undefined) return `missing required field ${req}`;
+      }
+      for (const key of Object.keys(payload)) {
+        if (key === 'action' || key === 'op' || key === 'call_id') continue;
+        if (!allowed.has(key)) return `field ${key} not allowed for ${action}.${opName}`;
+      }
+      return null;
+    };
+
+    // Valid calls across every action pass both the flat schema and MANAGE_OP_FIELDS.
+    const validCalls: readonly Record<string, unknown>[] = [
+      { action: 'status' },
+      { action: 'status', detail: 'full' },
+      { action: 'doctor', fix: true },
+      { action: 'setup', op: 'sync_now', source: 'mail-demo' },
+      { action: 'setup', op: 'set_folder_sync_mode', folder_id: 'fld_1', sync_mode: null },
+      { action: 'setup', op: 'set_limit', limit_name: 'LIST_DEFAULT_LIMIT', limit_value: 25, call_id: 'c_1' },
+      { action: 'setup', op: 'open_dashboard_link' },
+      { action: 'privacy', op: 'set_item_level', item_id: 'item_1', level: LEVEL_PRIVATE },
+      { action: 'privacy', op: 'set_rule', target_kind: 'person', target_id: 'p_1', level: LEVEL_SECURE },
+      { action: 'people', op: 'merge', person_id: 'p_1', other_person_id: 'p_2' },
+      { action: 'people', op: 'split', person_id: 'p_1', identity_id: 'id_1', display_name: 'Alex' },
+      { action: 'models', op: 'show' },
+      { action: 'models', op: 'set_job_models', job: 'answer', model_short_names: ['demo-answer'] },
+      { action: 'undo', change_id: 'chg_1' },
+    ];
+    const manageSchema = getToolDefinition('olympus_manage', buildDefaultTable())!.inputSchema;
+    for (const call of validCalls) {
+      expect(validateSchema(manageSchema, call)).toEqual([]);
+      expect(checkOp(call)).toBeNull();
+    }
+
+    // Invalid op/field combos are still accepted by the flat wire schema, and refused via MANAGE_OP_FIELDS.
+    const invalidCalls: readonly Record<string, unknown>[] = [
+      { action: 'models' },
+      { action: 'models', op: 'unknown_op' },
+      { action: 'models', op: 'show', job: 'answer' },
+      { action: 'models', op: 'set_job_models', job: 'answer' },
+      { action: 'setup', op: 'set_limit', limit_name: 'LIST_DEFAULT_LIMIT', limit_value: 25, item_id: 'item_extra' },
+      { action: 'privacy', op: 'remove_rule' },
+      { action: 'status', op: 'show' },
+      { action: 'undo', fix: true },
+    ];
+    for (const call of invalidCalls) {
+      expect(validateSchema(manageSchema, call)).toEqual([]);
+      expect(checkOp(call)).not.toBeNull();
+    }
   });
 });
