@@ -22,6 +22,7 @@ export function buildClaudeMcpConfig(options: {
   arm: ToolArm;
   logPath: string;
   sessionTag: string;
+  toolPrefix?: string;
 }): Record<string, unknown> {
   return {
     mcpServers: {
@@ -36,6 +37,7 @@ export function buildClaudeMcpConfig(options: {
           options.logPath,
           '--session-tag',
           options.sessionTag,
+          ...(options.toolPrefix ? ['--tool-prefix', options.toolPrefix] : []),
         ],
       },
     },
@@ -69,6 +71,7 @@ if (import.meta.main) {
   let modelLabel = 'claude-code';
   let claudeBin = 'claude';
   let rounds = 1;
+  let toolPrefix: string | undefined;
   let asksPath = join(dirname(import.meta.path), 'asks.json');
   let promptPath = join(dirname(import.meta.path), 'system-prompt.md');
 
@@ -79,12 +82,13 @@ if (import.meta.main) {
     else if (f === '--model-label') modelLabel = argv[++i] ?? modelLabel;
     else if (f === '--claude-bin') claudeBin = argv[++i] ?? claudeBin;
     else if (f === '--rounds') rounds = Math.max(1, Number(argv[++i] ?? '1'));
+    else if (f === '--tool-prefix') toolPrefix = argv[++i] || undefined;
     else if (f === '--asks') asksPath = argv[++i] ?? asksPath;
     else if (f === '--system-prompt') promptPath = argv[++i] ?? promptPath;
   }
 
   if (!outPath) {
-    console.error('Usage: run-claude-code.ts --arm A|B --out <traces.jsonl> [--rounds 1] [--model-label claude-code]');
+    console.error('Usage: run-claude-code.ts --arm A|B --out <traces.jsonl> [--rounds 1] [--model-label claude-code] [--tool-prefix olympus_]');
     process.exit(2);
   }
 
@@ -108,6 +112,7 @@ if (import.meta.main) {
               arm,
               logPath: callLogPath,
               sessionTag: tag,
+              ...(toolPrefix ? { toolPrefix } : {}),
             }),
             null,
             2,

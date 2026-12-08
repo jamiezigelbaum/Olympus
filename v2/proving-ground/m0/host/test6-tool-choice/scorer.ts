@@ -13,7 +13,7 @@
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import type { ToolArm } from './tool-defs.ts';
+import { canonicalToolName, type ToolArm } from './tool-defs.ts';
 
 export type FilterRule =
   | { kind: 'source_includes_any'; values: string[] }
@@ -206,8 +206,10 @@ export function evaluateFilterRule(args: Record<string, unknown>, rule: FilterRu
 
 export function scoreTrace(trace: AskRunTrace, exp: AskExpectation): ScoredRun {
   const armExp = trace.arm === 'A' ? exp.arm_a : exp.arm_b;
-  const first = trace.calls[0];
-  const extraCalls = trace.calls.length > 1 ? trace.calls.length - 1 : 0;
+  // Prefixed runs (olympus_list, ...) score against the same locked rubric.
+  const calls = trace.calls.map((c) => ({ ...c, tool: canonicalToolName(c.tool) }));
+  const first = calls[0];
+  const extraCalls = calls.length > 1 ? calls.length - 1 : 0;
 
   if (armExp.expect_no_tool) {
     if (!first) {

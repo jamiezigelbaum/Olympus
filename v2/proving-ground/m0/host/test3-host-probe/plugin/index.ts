@@ -12,11 +12,16 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { PROBE_CASE_TAGS, sanitizeValue, type ProbeCaseTag } from '../sanitize.ts';
+import { runCronProbe, type CronProbeConfig } from './cron-probe.ts';
 
 export interface ProbePluginConfig {
   logPath?: string;
   hashSalt?: string;
   approvalTimeoutMs?: number;
+  /** Optional tool name prefix, e.g. `olympus_` registers `olympus_m0_host_probe`. Default off. */
+  toolPrefix?: string;
+  /** Check 3: list the Gateway's cron jobs from a plugin service (off unless set). */
+  cronProbe?: CronProbeConfig;
 }
 
 export interface OpenClawHookApi {
@@ -52,7 +57,7 @@ const HOOK_NAMES = [
 
 export const PROBE_TOOL_NAME = 'm0_host_probe';
 
-function parseConfig(raw: unknown): Required<ProbePluginConfig> {
+function parseConfig(raw: unknown): Required<Omit<ProbePluginConfig, 'cronProbe'>> & { toolName: string; cronProbe?: CronProbeConfig } {
   const cfg = (raw && typeof raw === 'object' && !Array.isArray(raw))
     ? (raw as Record<string, unknown>)
     : {};
@@ -66,7 +71,16 @@ function parseConfig(raw: unknown): Required<ProbePluginConfig> {
     || 'olympus-m0-test3-salt';
   const timeoutRaw = typeof cfg.approvalTimeoutMs === 'number' ? cfg.approvalTimeoutMs : 120_000;
   const approvalTimeoutMs = Math.max(5_000, Math.min(600_000, Math.floor(timeoutRaw)));
-  return { logPath, hashSalt, approvalTimeoutMs };
+  const toolPrefix =
+    (typeof cfg.toolPrefix === 'string' && cfg.toolPrefix.trim())
+    || process.env.OLYMPUS_M0_PROBE_TOOL_PREFIX?.trim()
+    || '';
+  const toolName = toolPrefix ? `${toolPrefix}${PROBE_TOOL_NAME}` : PROBE_TOOL_NAME;
+  const cp = cfg.cronProbe;
+  const cronProbe = cp && typeof cp === 'object' && typeof (cp as CronProbeConfig).outPath === 'string'
+    ? (cp as CronProbeConfig)
+    : undefined;
+  return { logPath, hashSalt, approvalTimeoutMs, toolPrefix, toolName, ...(cronProbe ? { cronProbe } : {}) };
 }
 
 function normalizeCaseTag(value: unknown): ProbeCaseTag {
@@ -107,6 +121,7 @@ export function createHostProbePlugin() {
           : 'none';
 
       record('plugin_register', {
+        tool_prefixed: cfg.toolName !== PROBE_TOOL_NAME,
         hook_method: hookMethod,
         api_keys_count: apiSurface.length,
         has_on: typeof api.on === 'function',
@@ -119,7 +134,7 @@ export function createHostProbePlugin() {
       api.registerTool((toolContext: unknown) => {
         record('tool_factory', { toolContext });
         return {
-          name: PROBE_TOOL_NAME,
+          name: cfg.toolName,
           label: 'M0 Host Probe',
           description: 'Harmless diagnostic probe for Milestone 0 Test 3. Returns a fixed acknowledgement and records sanitized host context.',
           parameters: {
@@ -159,7 +174,7 @@ export function createHostProbePlugin() {
                   type: 'text',
                   text: JSON.stringify({
                     ok: true,
-                    probe: PROBE_TOOL_NAME,
+                    probe: cfg.toolName,
                     case_tag: caseTag,
                     require_approval: requireApproval,
                   }),
@@ -169,6 +184,22 @@ export function createHostProbePlugin() {
           },
         };
       });
+
+      const cronProbe = cfg.cronProbe;
+      if (cronProbe && typeof api.registerService === 'function') {
+        (api.registerService as (svc: unknown) => void)({
+          id: 'olympus-m0-cron-probe',
+          start(ctx: { getCron?: () => unknown }) {
+            const delay = Math.max(0, Math.min(120_000, cronProbe.delayMs ?? 15_000));
+            setTimeout(() => {
+              void runCronProbe(
+                typeof ctx.getCron === 'function' ? () => ctx.getCron?.() as never : undefined,
+                cronProbe,
+              );
+            }, delay);
+          },
+        });
+      }
 
       const attachHook = (name: string, fn: (...args: unknown[]) => unknown): void => {
         if (typeof api.on === 'function') {
@@ -193,7 +224,7 @@ export function createHostProbePlugin() {
               ? (ev.params as Record<string, unknown>)
               : {};
             const caseTag = normalizeCaseTag(params.case_tag);
-            const wantApproval = toolName === PROBE_TOOL_NAME && params.require_approval === true;
+            const wantApproval = toolName === cfg.toolName && params.require_approval === true;
 
             record('hook', {
               event,
@@ -206,7 +237,7 @@ export function createHostProbePlugin() {
               return {
                 requireApproval: {
                   title: `M0 probe approval (${caseTag})`,
-                  description: `Approve harmless ${PROBE_TOOL_NAME} call for Test 3 case ${caseTag}.`,
+                  description: `Approve harmless ${cfg.toolName} call for Test 3 case ${caseTag}.`,
                   timeoutMs: cfg.approvalTimeoutMs,
                   onResolution: (resolution: unknown, meta?: unknown) => {
                     record('approval_resolution', {

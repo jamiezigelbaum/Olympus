@@ -164,6 +164,7 @@ const SAFE_ENUM_VALUES = new Set([
   'thread',
   'main',
   'm0_host_probe',
+  'olympus_m0_host_probe',
   'allow-once',
   'allow-always',
   'allow',

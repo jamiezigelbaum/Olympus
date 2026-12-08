@@ -5,6 +5,7 @@
  */
 
 import type { McpToolCallResult } from '../common/mcp-stdio-http.ts';
+import { canonicalToolName } from './tool-defs.ts';
 
 function okJson(payload: unknown): McpToolCallResult {
   return {
@@ -13,7 +14,7 @@ function okJson(payload: unknown): McpToolCallResult {
 }
 
 export function cannedResponseForCall(toolName: string, args: Record<string, unknown>): McpToolCallResult {
-  switch (toolName) {
+  switch (canonicalToolName(toolName)) {
     case 'list': {
       const kind = typeof args.kind === 'string' ? args.kind : 'items';
       if (kind === 'count') {

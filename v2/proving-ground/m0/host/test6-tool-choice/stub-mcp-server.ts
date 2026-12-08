@@ -12,6 +12,9 @@
  *
  *   # HTTP mode:
  *   bun run v2/proving-ground/m0/host/test6-tool-choice/stub-mcp-server.ts --arm B --http 4316 --log /tmp/t6-b.jsonl
+ *
+ *   # Prefixed names (olympus_list, olympus_read, ...):
+ *   ... --arm B --tool-prefix olympus_
  */
 
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -34,15 +37,16 @@ export interface StubCallLogEntry {
 
 export function createTest6McpConfig(options: {
   arm: ToolArm;
+  toolPrefix?: string;
   logPath?: string;
   sessionTag?: string;
   onRecord?: (entry: StubCallLogEntry) => void;
 }): McpServerConfig {
-  const { arm, logPath, sessionTag, onRecord } = options;
+  const { arm, toolPrefix, logPath, sessionTag, onRecord } = options;
   return {
     name: `olympus-m0-test6-arm-${arm.toLowerCase()}`,
     version: '0.1.0',
-    tools: toolsForArm(arm),
+    tools: toolsForArm(arm, toolPrefix),
     onToolCall(name, args) {
       const entry: StubCallLogEntry = {
         ts_ms: Date.now(),
@@ -67,6 +71,7 @@ if (import.meta.main) {
   let logPath: string | undefined;
   let httpPort: number | undefined;
   let sessionTag: string | undefined;
+  let toolPrefix: string | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
@@ -87,11 +92,14 @@ if (import.meta.main) {
       }
     } else if (flag === '--session-tag') {
       sessionTag = argv[++i];
+    } else if (flag === '--tool-prefix') {
+      toolPrefix = argv[++i] || undefined;
     }
   }
 
   const config = createTest6McpConfig({
     arm,
+    ...(toolPrefix ? { toolPrefix } : {}),
     ...(logPath ? { logPath } : {}),
     ...(sessionTag ? { sessionTag } : {}),
   });

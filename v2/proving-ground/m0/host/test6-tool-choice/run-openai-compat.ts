@@ -47,10 +47,11 @@ export async function runAskAgainstOpenAiEndpoint(options: {
   systemPrompt: string;
   maxTurns?: number;
   fetchImpl?: typeof fetch;
+  toolPrefix?: string;
 }): Promise<AskRunTrace> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const maxTurns = options.maxTurns ?? 3;
-  const tools = toOpenAiTools(options.arm);
+  const tools = toOpenAiTools(options.arm, options.toolPrefix);
   const recordedCalls: RecordedToolCall[] = [];
 
   const messages: Array<Record<string, unknown>> = [
@@ -122,6 +123,7 @@ if (import.meta.main) {
   let arm: ToolArm = 'A';
   let rounds = 1;
   let apiKeyEnv = '';
+  let toolPrefix: string | undefined;
   let asksPath = join(dirname(import.meta.path), 'asks.json');
   let promptPath = join(dirname(import.meta.path), 'system-prompt.md');
   let outPath = '';
@@ -133,6 +135,7 @@ if (import.meta.main) {
     else if (f === '--arm') arm = (argv[++i] ?? 'A').toUpperCase() === 'B' ? 'B' : 'A';
     else if (f === '--rounds') rounds = Math.max(1, Number(argv[++i] ?? '1'));
     else if (f === '--api-key-env') apiKeyEnv = argv[++i] ?? '';
+    else if (f === '--tool-prefix') toolPrefix = argv[++i] || undefined;
     else if (f === '--asks') asksPath = argv[++i] ?? asksPath;
     else if (f === '--system-prompt') promptPath = argv[++i] ?? promptPath;
     else if (f === '--out') outPath = argv[++i] ?? '';
@@ -140,7 +143,7 @@ if (import.meta.main) {
 
   if (!endpointUrl || !model || !outPath) {
     console.error(
-      'Usage: run-openai-compat.ts --endpoint <url> --model <model> --arm A|B --rounds <n> --out <traces.jsonl> [--api-key-env <ENV>]',
+      'Usage: run-openai-compat.ts --endpoint <url> --model <model> --arm A|B --rounds <n> --out <traces.jsonl> [--api-key-env <ENV>] [--tool-prefix olympus_]',
     );
     process.exit(2);
   }
@@ -160,6 +163,7 @@ if (import.meta.main) {
         round,
         ask,
         systemPrompt,
+        ...(toolPrefix ? { toolPrefix } : {}),
       });
       appendFileSync(outPath, JSON.stringify(trace) + '\n', 'utf8');
     }

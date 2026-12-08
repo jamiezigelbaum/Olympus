@@ -120,6 +120,8 @@ ssh -N -L 18090:127.0.0.1:8090 <delphi-ssh-host>
 
 ### Test 6 — Tool Choice: Arm A vs Arm B (Proving Ground Gateway + `xanthos` Claude Code)
 
+**Prefixed names (8 Dec):** every runner, the stub server (`--tool-prefix olympus_`) and the OpenClaw stub plugin (`"toolPrefix": "olympus_"`) can register `olympus_list`, `olympus_read`, `olympus_search`, `olympus_answer` (`olympus_manage` is unchanged). Default off. The scorer maps prefixed names back to the locked rubric. The test 3 probe takes the same `toolPrefix` (registers `olympus_m0_host_probe`; driver `--tool-name olympus_m0_host_probe`) and an optional `cronProbe` config (`{"outPath": ..., "editJobName": ...}`) that lists cron jobs from a Gateway service and edits one test job's message.
+
 All 48 asks (`asks.json`) and expected first calls (`expected-first-calls.json`, `EXPECTED_FIRST_CALLS.md`) are locked before any run.
 
 1. **Venice secure model (1 round per arm, fresh session per ask):**

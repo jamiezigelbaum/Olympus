@@ -374,17 +374,43 @@ export const ARM_B_MANAGEMENT_TOOL: McpToolDefinition = {
   },
 };
 
-export function toolsForArm(arm: ToolArm): readonly McpToolDefinition[] {
-  return arm === 'A'
-    ? [...CORE_VERBS, ...ARM_A_MANAGEMENT_TOOLS]
-    : [...CORE_VERBS, ARM_B_MANAGEMENT_TOOL];
+/**
+ * Optional name prefix (`--tool-prefix olympus_`). OpenClaw's Codex runtime
+ * refuses a plugin tool named `read` (it clashes with the host's own), so the
+ * shipped names are olympus_list / olympus_read / olympus_search /
+ * olympus_answer / olympus_manage. A name that already carries the prefix is
+ * left alone. Default off: the unprefixed runs are unchanged.
+ */
+export const OLYMPUS_TOOL_PREFIX = 'olympus_';
+
+const CORE_VERB_NAMES: ReadonlySet<string> = new Set(['list', 'read', 'search', 'answer']);
+
+export function prefixToolName(name: string, prefix?: string): string {
+  if (!prefix || name.startsWith(prefix)) return name;
+  return prefix + name;
 }
 
-export function toOpenAiTools(arm: ToolArm): Array<{
+/** Maps a prefixed core verb (olympus_list) back to the rubric's name (list). */
+export function canonicalToolName(name: string): string {
+  if (name.startsWith(OLYMPUS_TOOL_PREFIX)) {
+    const rest = name.slice(OLYMPUS_TOOL_PREFIX.length);
+    if (CORE_VERB_NAMES.has(rest)) return rest;
+  }
+  return name;
+}
+
+export function toolsForArm(arm: ToolArm, toolPrefix?: string): readonly McpToolDefinition[] {
+  const tools = arm === 'A'
+    ? [...CORE_VERBS, ...ARM_A_MANAGEMENT_TOOLS]
+    : [...CORE_VERBS, ARM_B_MANAGEMENT_TOOL];
+  return toolPrefix ? tools.map((t) => ({ ...t, name: prefixToolName(t.name, toolPrefix) })) : tools;
+}
+
+export function toOpenAiTools(arm: ToolArm, toolPrefix?: string): Array<{
   type: 'function';
   function: { name: string; description: string; parameters: Record<string, unknown> };
 }> {
-  return toolsForArm(arm).map((t) => ({
+  return toolsForArm(arm, toolPrefix).map((t) => ({
     type: 'function',
     function: {
       name: t.name,

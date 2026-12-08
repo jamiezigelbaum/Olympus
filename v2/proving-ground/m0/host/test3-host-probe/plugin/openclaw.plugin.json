@@ -5,7 +5,8 @@
   "description": "Harmless Milestone 0 Test 3 probe plugin recording sanitized OpenClaw tool and hook contexts.",
   "contracts": {
     "tools": [
-      "m0_host_probe"
+      "m0_host_probe",
+      "olympus_m0_host_probe"
     ],
     "conversationAccess": [
       "read"
@@ -28,6 +29,31 @@
         "minimum": 5000,
         "maximum": 600000,
         "description": "Timeout in milliseconds for Test 3 requireApproval requests."
+      },
+      "toolPrefix": {
+        "type": "string",
+        "description": "Optional tool name prefix, e.g. olympus_ registers olympus_m0_host_probe. Default off."
+      },
+      "cronProbe": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "outPath"
+        ],
+        "properties": {
+          "outPath": {
+            "type": "string"
+          },
+          "editJobName": {
+            "type": "string"
+          },
+          "delayMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 120000
+          }
+        },
+        "description": "Check 3: from a Gateway service, list cron jobs and edit one test job's message. Off unless set."
       }
     }
   }

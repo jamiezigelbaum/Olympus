@@ -22,7 +22,7 @@ interface OpenClawPluginApi {
   }): void;
 }
 
-function parsePluginConfig(raw: unknown): { arm: ToolArm; logPath: string } {
+function parsePluginConfig(raw: unknown): { arm: ToolArm; logPath: string; toolPrefix?: string } {
   const rec = (raw && typeof raw === 'object' && !Array.isArray(raw))
     ? (raw as Record<string, unknown>)
     : {};
@@ -34,7 +34,11 @@ function parsePluginConfig(raw: unknown): { arm: ToolArm; logPath: string } {
     (typeof rec.logPath === 'string' && rec.logPath.trim())
     || process.env.OLYMPUS_M0_TEST6_LOG?.trim()
     || `/tmp/olympus-m0-test6-arm-${arm.toLowerCase()}.jsonl`;
-  return { arm, logPath };
+  const toolPrefix =
+    (typeof rec.toolPrefix === 'string' && rec.toolPrefix.trim())
+    || process.env.OLYMPUS_M0_TEST6_TOOL_PREFIX?.trim()
+    || undefined;
+  return toolPrefix ? { arm, logPath, toolPrefix } : { arm, logPath };
 }
 
 export function createTest6OpenClawPlugin() {
@@ -43,8 +47,8 @@ export function createTest6OpenClawPlugin() {
     name: 'Olympus M0 Test 6 Stub',
     description: 'Zero-data Arm A / Arm B stub tool server for M0 Test 6.',
     register(api: OpenClawPluginApi): void {
-      const { arm, logPath } = parsePluginConfig(api.pluginConfig);
-      for (const tool of toolsForArm(arm)) {
+      const { arm, logPath, toolPrefix } = parsePluginConfig(api.pluginConfig);
+      for (const tool of toolsForArm(arm, toolPrefix)) {
         api.registerTool({
           name: tool.name,
           label: tool.name,

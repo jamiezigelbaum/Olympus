@@ -16,7 +16,11 @@
       "olympus_people",
       "olympus_models",
       "olympus_undo",
-      "olympus_manage"
+      "olympus_manage",
+      "olympus_list",
+      "olympus_read",
+      "olympus_search",
+      "olympus_answer"
     ]
   },
   "configSchema": {
@@ -34,6 +38,10 @@
       "logPath": {
         "type": "string",
         "description": "JSONL path where tool calls are recorded."
+      },
+      "toolPrefix": {
+        "type": "string",
+        "description": "Optional tool name prefix, e.g. olympus_ (olympus_list, olympus_read, ...). Default off."
       }
     }
   }
