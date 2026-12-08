@@ -5,6 +5,7 @@ import type { SortVerdictLevel } from './model-provider.ts';
 import type {
   Account,
   AccountStatus,
+  AttachmentSummary,
   Change,
   ChangeActor,
   Chunk,
@@ -66,9 +67,18 @@ export interface UpsertChunkInput {
 }
 
 /**
- * Content-only write input (freeze review section A).
+ * Content-only write input (freeze review section A, L0 Amendment 4).
  * Callers cannot pass any privacy level, tier_source, judge, or secret-screen fields:
  * the Store computes the item's level inside its single write transaction.
+ *
+ * Child-to-parent metadata inheritance (L0 Amendment 4, guarantee for store and queue lanes):
+ * When `parent_item_id` is set and references an existing parent item, any omitted/null/empty
+ * metadata among conversation (`conversation_id`), sender (`sender_identity_id`, `is_from_me`,
+ * and `people` entries with `role: 'sender'`), recipients (`people` entries with `role: 'recipient'`),
+ * folders (`folder_ids`), and dates (`authored_at`, `saved_at`, `saved_at_estimated`) is copied
+ * from the parent inside the same write transaction so any filter finding an email also finds
+ * its attachments. A child's privacy level (`tier`) is NEVER inherited from its parent: it is
+ * still screened, checked against owner rules, and judged on its own content.
  */
 export interface UpsertItemInput {
   readonly account_id: string;
@@ -247,6 +257,20 @@ export interface ScopedEdge {
   readonly content_withheld: boolean;
 }
 
+/**
+ * Batched parent and attachment metadata for one live, non-Secret item (L0 Amendment 4).
+ * Returned by `Store.getItemAttachments(scope, itemIds)` so a page of cards (`ItemCard`,
+ * `SearchHit`) or `read` payloads (`ReadItemPayload`) is filled in one batched store read
+ * rather than one query per card.
+ */
+export interface ItemAttachmentInfo {
+  readonly item_id: string;
+  readonly parent_item_id: string | null;
+  readonly parent_title: string | null;
+  readonly attachment_count: number;
+  readonly attachments: readonly AttachmentSummary[];
+}
+
 export interface StoreCoverageStats {
   readonly searched_sources: readonly string[];
   readonly pending_extract_count: number;
@@ -380,7 +404,19 @@ export interface Store {
   // Lifecycle
   close(): Promise<void>;
 
-  // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A)
+  // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A, L0 Amendment 4).
+  // Child metadata inheritance guarantee (store and queue lanes):
+  // - In `upsertItem` and `importSettledItem`, when `parent_item_id` references an existing parent row
+  //   and the child has no conversation (`conversation_id`), sender (`sender_identity_id`, `is_from_me`,
+  //   `item_people` sender rows), recipients (`item_people` recipient rows), folders (`folder_ids`),
+  //   or dates (`authored_at`, `saved_at`, `saved_at_estimated`) of its own, the Store copies those
+  //   missing values from the parent at write time inside the same transaction, so any filter that
+  //   finds an email also finds what was attached to it.
+  // - Connectors and queue ingest MUST write parent items before their children so the parent exists
+  //   when the child is upserted. `recordExtractResult` preserves inherited metadata when body text
+  //   arrives later.
+  // - A child's privacy level (`tier`) is NEVER inherited from its parent's level; its level is still
+  //   screened and judged on its own content.
   upsertItem(input: UpsertItemInput): Promise<UpsertItemResult>;
   recordJudgeVerdict(input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult>;
   recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
@@ -418,6 +454,18 @@ export interface Store {
     limit?: number,
   ): Promise<readonly DisambiguationCandidate[]>;
   getReplyEdges(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedEdge[]>;
+  /**
+   * Batched read of parent metadata and child attachment summaries for a page of item IDs (L0 Amendment 4).
+   * Fills `parent_item_id`, `parent_title`, `attachment_count`, and `attachments` in one batched store read,
+   * never one query per card. Calls `assertMintedReadScope(scope)` first (including for an empty list).
+   * Omits missing, non-live, and Secret items; excludes non-live and Secret children from `attachment_count`
+   * and `attachments`; sets `parent_title` to null when no live, non-Secret parent exists.
+   * Child names and kinds (`AttachmentSummary`) are metadata and show at any minted scope; content stays under the scope.
+   */
+  getItemAttachments(
+    scope: ReadScope,
+    itemIds: readonly string[],
+  ): Promise<ReadonlyMap<string, ItemAttachmentInfo>>;
   getCoverageStats(scope: ReadScope, filter?: ItemFilter): Promise<StoreCoverageStats>;
 
   // Accounts, conversations, folders, people

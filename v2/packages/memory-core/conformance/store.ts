@@ -13,6 +13,7 @@ import {
   createPrivateReadScope,
   type ReadScope,
 } from '../src/types.ts';
+import { registerStoreAttachmentsConformance } from './store-attachments.ts';
 import { registerStorePagingConformance } from './store-paging.ts';
 
 export interface StoreFactoryOptions {
@@ -381,6 +382,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
             await expect(store.searchFts(forged, { query: 'CONFIDENTIAL_CLAUSE_ALPHA', limit: 10 })).rejects.toThrow();
             await expect(store.searchNames(forged, 'Secure')).rejects.toThrow();
             await expect(store.getReplyEdges(forged, [secureWrite.item_id])).rejects.toThrow();
+            await expect(store.getItemAttachments(forged, [secureWrite.item_id])).rejects.toThrow();
             await expect(store.getCoverageStats(forged)).rejects.toThrow();
           }
 
@@ -630,6 +632,14 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     });
 
     registerStorePagingConformance({
+      makeStore,
+      makeOptions,
+      seedAccount,
+      settlePrivateViaJudge,
+      makeChunk,
+    });
+
+    registerStoreAttachmentsConformance({
       makeStore,
       makeOptions,
       seedAccount,

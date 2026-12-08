@@ -2,8 +2,7 @@
 // Plain data + lookup only — zero transport code, zero hardcoded source IDs, zero bare limits.
 
 import {
-  DEFAULT_LIMITS, LEVEL_PRIVATE, LEVEL_RESERVED_LOCAL, LEVEL_SECRET, LEVEL_SECURE,
-  MODEL_JOBS, listRegisteredSourceIds,
+  DEFAULT_LIMITS, LEVEL_PRIVATE, LEVEL_RESERVED_LOCAL, LEVEL_SECRET, LEVEL_SECURE, MODEL_JOBS,
   type AnswerInput, type ConnectorRegistryView, type ItemFilter, type ListInput,
   type MediaKind, type OwnerRuleTargetKind, type ReadInput, type ReadSpan,
   type SearchInput, type SyncMode,
@@ -16,7 +15,7 @@ import {
 } from '../engine/api-types.ts';
 
 export type JsonSchema = Readonly<Record<string, unknown>>;
-export type OlympusToolName = 'list' | 'read' | 'search' | 'answer' | 'olympus_manage';
+export type OlympusToolName = 'olympus_list' | 'olympus_read' | 'olympus_search' | 'olympus_answer' | 'olympus_manage';
 export type OlympusToolRoute =
   (typeof ENGINE_V1_ROUTES)['verbList' | 'verbRead' | 'verbSearch' | 'verbAnswer' | 'manage'];
 
@@ -40,7 +39,7 @@ const SYNC_MODES: readonly SyncMode[] = ['full', 'names_only', 'skip'];
 const LEVEL_VALUES = [LEVEL_PRIVATE, LEVEL_SECURE, LEVEL_RESERVED_LOCAL, LEVEL_SECRET] as const;
 const LIMIT_NAMES = Object.keys(DEFAULT_LIMITS);
 const FILTER_NAMES =
-  'source, account_id, conversation_id, conversation_query, folder, person, author, from_me, media_kind, date_field, after, before';
+  'source, account_id, conversation_id, conversation_query, folder, person, author, from_me, parent_item_id, has_attachment, media_kind, date_field, after, before';
 
 const str = (description?: string): JsonSchema => (description ? { type: 'string', description } : { type: 'string' });
 const bool = (description: string): JsonSchema => ({ type: 'boolean', description });
@@ -62,11 +61,8 @@ const obj = <T extends object>(
   required?: readonly (keyof T & string)[],
   description?: string,
 ): JsonSchema => ({
-  type: 'object',
-  additionalProperties: false,
-  ...(description && { description }),
-  ...(required && { required: [...required] }),
-  properties,
+  type: 'object', additionalProperties: false,
+  ...(description && { description }), ...(required && { required: [...required] }), properties,
 });
 const tool = (
   name: OlympusToolName, route: OlympusToolRoute, description: string, inputSchema: JsonSchema,
@@ -103,6 +99,8 @@ function buildItemFilterProperties(sourceIds: readonly string[]): Record<keyof I
     person: str('Person name, handle, phone, or email across all sources (includes document mentions).'),
     author: str('Sender or author only (excludes recipients and mentions).'),
     from_me: bool('Filter by whether the item was sent by the owner.'),
+    parent_item_id: str('Match child items attached to this parent item ID (e.g., attachments of an email).'),
+    has_attachment: bool('When true, match items with at least one attachment; when false, match items with none.'),
     media_kind: oneOf(
       [strEnum(MEDIA_KINDS), { type: 'array', items: strEnum(MEDIA_KINDS) }],
       'Media kind(s): text, audio, image, document, bookmark, email, or video.',
@@ -176,13 +174,13 @@ function buildManageVariants(sourceIds: readonly string[]): Record<ManageAction,
 }
 
 export function createToolTable(options?: ToolTableOptions): readonly OlympusToolDefinition[] {
-  const sourceIds = options?.sourceIds ?? options?.registry?.listSourceIds() ?? listRegisteredSourceIds();
+  const sourceIds = options?.sourceIds ?? options?.registry?.listSourceIds() ?? [];
   const filterProps = buildItemFilterProperties(sourceIds);
   const filter = obj<ItemFilter>(filterProps, undefined, `Filter by ${FILTER_NAMES}.`);
 
   return Object.freeze([
-    tool('list', ENGINE_V1_ROUTES.verbList,
-      `Browse metadata or exact counts for items, conversations, or folders without calling a model. Use for requests that name a chat, folder, sender, person, source, media_kind, from_me, or date range, or ask for newest/recent items or counts (kind="count", group_by) — never use search for those. Always pass the matching filters (${FILTER_NAMES}). Not for verbatim text (use read) or multi-item synthesis (use answer).`,
+    tool('olympus_list', ENGINE_V1_ROUTES.verbList,
+      `Browse metadata or exact counts for items, conversations, or folders without calling a model. Use for asks that name a chat, folder, sender, person, source, media_kind, from_me, has_attachment, parent_item_id, or date range without a topic query, or ask for newest/recent items or counts (kind="count", group_by) — always use olympus_list or olympus_read, never olympus_search, for those. Pass parent_item_id to list an item's attachments in one call, or has_attachment=true with sender/date filters; every card returns parent_item_id, parent_title, and attachment_count (and attachments inherit their parent's sender, conversation, folder, and dates). Check total_matching and next_cursor and say honestly when results were cut short. Always pass matching filters (${FILTER_NAMES}). Not for exact full text (use olympus_read) or multi-item synthesis (use olympus_answer).`,
       obj<ListInput>({
         ...filterProps,
         kind: strEnum(['items', 'conversations', 'folders', 'count'], 'What to list (default items).'),
@@ -193,8 +191,8 @@ export function createToolTable(options?: ToolTableOptions): readonly OlympusToo
         call_id: CALL_ID,
       }),
     ),
-    tool('read', ENGINE_V1_ROUTES.verbRead,
-      `Read exact verbatim stored text without calling a model: item_ids, a span, last_n of a conversation_id, or paged messages by filter (${FILTER_NAMES}) with order and cursor. Use for quotes, transcripts, chats, or filtered date/sender ranges — never use search when a chat, folder, sender, person, or date range is named. Not for browsing/counts (use list) or multi-item synthesis (use answer).`,
+    tool('olympus_read', ENGINE_V1_ROUTES.verbRead,
+      `Read the exact verbatim stored text of one item or up to ${DEFAULT_LIMITS.READ_MAX_ITEMS} item_ids, a character span, last_n messages of a conversation_id, or paged messages by filter (${FILTER_NAMES}) with order and cursor without calling a model. Use for the exact text of one item, quotes, transcripts, chats, or filtered sender/person/date ranges — always use olympus_list or olympus_read, never olympus_search, when a chat, folder, sender, person, or date range is named without a topic query. Each read item includes parent_item_id, parent_title, and attachments (so reading a parent lists its attachments in one call, and passing item_ids=[parent_item_id] reads an attachment's parent in one call). Not for browsing/counts (use olympus_list) or summarizing a whole thread or multi-item synthesis (use olympus_answer).`,
       obj<ReadInput>({
         item_ids: strArray(`Item IDs to read verbatim (max ${DEFAULT_LIMITS.READ_MAX_ITEMS}).`, DEFAULT_LIMITS.READ_MAX_ITEMS),
         conversation_id: str('Conversation ID to read in order.'),
@@ -210,10 +208,10 @@ export function createToolTable(options?: ToolTableOptions): readonly OlympusToo
         call_id: CALL_ID,
       }),
     ),
-    tool('search', ENGINE_V1_ROUTES.verbSearch,
-      `Find items by words, phrases, filenames, or meaning without synthesis. Use only for keyword or semantic queries; never use search for requests that name a chat, folder, sender, person, source, or date range without a topic query (use list or read with filters instead). Narrow with filter (${FILTER_NAMES}), sort ("relevance" or "newest"), and cursor. Not for answering questions across many items (use answer).`,
+    tool('olympus_search', ENGINE_V1_ROUTES.verbSearch,
+      `Find items by words, phrases, filenames, description, or meaning without synthesis. Use to find one thing by description and a rough date (combine query with filter after/before, media_kind, has_attachment, parent_item_id, person, or author) or to find everything about a subject (page with next_cursor and check pool_capped and total_matching, saying honestly when results were cut short). Every hit returns parent_item_id, parent_title, and attachment_count, and attachments inherit their parent's filters so finding an attachment or its parent item takes one call. Never use olympus_search for asks that name a chat, folder, sender, person, source, or date range without a topic or description query — use olympus_list or olympus_read with filters instead. Narrow with filter (${FILTER_NAMES}), sort ("relevance" or "newest"), and cursor. Not for exact full item text (use olympus_read) or synthesizing/summarizing across many items (use olympus_answer).`,
       obj<SearchInput>({
-        query: str('Words, phrase, filename, or concept to search for.'),
+        query: str('Words, phrase, filename, description, or concept to search for.'),
         filter,
         sort: strEnum(['relevance', 'newest'], 'Hit ordering (default relevance).'),
         limit: int(`Max hits (default ${DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT}, max ${DEFAULT_LIMITS.SEARCH_MAX_LIMIT}).`, 1, DEFAULT_LIMITS.SEARCH_MAX_LIMIT),
@@ -221,14 +219,14 @@ export function createToolTable(options?: ToolTableOptions): readonly OlympusToo
         call_id: CALL_ID,
       }, ['query']),
     ),
-    tool('answer', ENGINE_V1_ROUTES.verbAnswer,
-      `Synthesize a cited answer to a question across many items using a secure model, reporting coverage gaps and model_used. Set deep_read=true for long documents, whole chats, or large folders. Narrow with item_ids, conversation_id, or filter (${FILTER_NAMES}) whenever a chat, folder, sender, person, source, or date range is named. Not for browsing/counts (use list), verbatim text (use read), or simple keyword lookup (use search).`,
+    tool('olympus_answer', ENGINE_V1_ROUTES.verbAnswer,
+      `Synthesize a cited answer across many items using a secure model, reporting coverage gaps and model_used. To summarize a whole chat or email thread, pass conversation_id with deep_read=true; also set deep_read=true for long documents or large folders. Use to gather and synthesize everything about a subject, and say honestly when the result was cut short or incomplete by reporting coverage gaps, deep_read_truncated, truncated_at_turn_cap, and omitted_secure_count. Narrow with item_ids, conversation_id, or filter (${FILTER_NAMES}) whenever a chat, folder, sender, person, source, attachment filter, or rough date range is named. Not for browsing/counts (use olympus_list), the exact verbatim text of one item (use olympus_read), or simple lookup by words or description (use olympus_search).`,
       obj<AnswerInput>({
         question: str('Question to answer from stored evidence with citations.'),
         item_ids: strArray('Optional explicit item IDs to reason over.'),
         filter,
-        conversation_id: str('Optional conversation ID to answer over.'),
-        deep_read: bool('Read long documents, whole chats, or folders in sections.'),
+        conversation_id: str('Optional conversation ID to summarize or answer over.'),
+        deep_read: bool('Read long documents, whole chats, email threads, or folders in sections.'),
         call_id: CALL_ID,
       }, ['question']),
     ),
