@@ -1,0 +1,176 @@
+// Crash-safety test for policy.json (kill -9), startup read-before-background order (P16),
+// gate-minted background ReadScope (Freeze Review D), service files, and doctor (R17).
+
+import { spawn } from 'node:child_process';
+import { readdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { describe, expect, test, withTempDir } from '../../../testkit.ts';
+import { isMintedReadScope, LEVEL_SECURE } from '@olympus/memory-core';
+import {
+  createPolicyStore,
+  ENGINE_V1_ROUTES,
+  renderLaunchdAgentPlist,
+  renderSystemdUserUnit,
+  startEngineDaemon,
+  type HealthResponse,
+} from '../src/engine/index.ts';
+import {
+  createFakeEngineHarness,
+  createSoftAuthenticator,
+  createTestWebAuthnVerifier,
+} from './engine-test-helpers.ts';
+
+describe('policy.json crash safety, daemon startup, service files, and doctor', () => {
+  test('policy.json acknowledged write survives immediate SIGKILL (kill -9)', async () => {
+    await withTempDir('olympus-l4-kill9-', async (dir) => {
+      const policyModule = resolve(import.meta.dirname, '../src/engine/policy.ts');
+      const script = `
+        import { createPolicyStore } from ${JSON.stringify(policyModule)};
+        const store = await createPolicyStore(${JSON.stringify(dir)});
+        await store.update({
+          policy_prompt: 'Keep medical and legal files secure',
+          secure_send_mode: 'ask_me_first',
+          owner_direct_send_target: 'tg:owner-synthetic-42',
+          spending_caps_microusd: { synthetic_bucket: 750000 },
+        });
+        process.stdout.write('ACK\\n');
+        setInterval(() => {}, 10000);
+      `;
+
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      await new Promise<void>((resolveAck, rejectAck) => {
+        let out = '';
+        let err = '';
+        child.stdout.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+          if (out.includes('ACK')) resolveAck();
+        });
+        child.stderr.on('data', (chunk: Buffer) => { err += chunk.toString('utf8'); });
+        child.once('exit', (code) => {
+          if (!out.includes('ACK')) rejectAck(new Error(`Child exited early (${String(code)}): ${err}`));
+        });
+      });
+
+      // Immediately kill -9 the writer process right after write acknowledgment.
+      child.kill('SIGKILL');
+      await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+
+      // Fresh PolicyStore reads exact acknowledged state with zero leftover .tmp files.
+      const reopened = await createPolicyStore(dir);
+      const p = reopened.get();
+      expect(p.policy_prompt).toBe('Keep medical and legal files secure');
+      expect(p.secure_send_mode).toBe('ask_me_first');
+      expect(p.owner_direct_send_target).toBe('tg:owner-synthetic-42');
+      expect(p.spending_caps_microusd.synthetic_bucket).toBe(750_000);
+
+      const files = await readdir(dir);
+      expect(files).toEqual(['policy.json']);
+    });
+  });
+
+  test('P16 & Freeze Review D: daemon serves reads before background queue finishes and passes gate-minted scope', async () => {
+    await withTempDir('olympus-l4-start-', async (dir) => {
+      const harness = createFakeEngineHarness({ queueStartDelayMs: 120 });
+      const receivedJudgeScopes: unknown[] = [];
+
+      const daemon = await startEngineDaemon({
+        dataDir: dir,
+        port: 0,
+        deps: {
+          ...harness.deps,
+          onBackgroundScope: (scope) => receivedJudgeScopes.push(scope),
+        },
+      });
+      try {
+        // Immediately ready for health + list BEFORE queue start finishes!
+        expect(harness.queueEvents).not.toContain('start:end');
+        const h = (await (await fetch(`${daemon.url}${ENGINE_V1_ROUTES.health}`)).json()) as HealthResponse;
+        expect(h.status).toBe('ok');
+        expect(h.ready_for_reads).toBe(true);
+
+        const tok = (await daemon.tokens.issue({ surface: 'openclaw', label: 'Plugin' })).token;
+        const listRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.verbList}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({
+            input: { kind: 'items' },
+            turn: { session_id: 's1', session_kind: 'owner_dm', sender_is_owner: true, supports_direct_send: true, approval_channel: 'openclaw_card' },
+          }),
+        });
+        expect(listRes.status).toBe(200);
+
+        // Wait for background startup to complete and verify the ONE gate-minted scope was passed to queue & judge hook.
+        await new Promise((r) => setTimeout(r, 160));
+        expect(harness.queueEvents).toContain('start:begin:10');
+        expect(harness.queueEvents).toContain('start:end');
+        expect(harness.backgroundScopes).toHaveLength(1);
+        expect(receivedJudgeScopes).toHaveLength(1);
+        expect(receivedJudgeScopes[0]).toBe(harness.backgroundScopes[0]);
+        expect(isMintedReadScope(harness.backgroundScopes[0])).toBe(true);
+        expect(harness.backgroundScopes[0]?.maxLevel).toBe(LEVEL_SECURE);
+      } finally {
+        await daemon.stop();
+      }
+      expect(harness.queueEvents).toContain('stop');
+    });
+  });
+
+  test('service files (systemd & launchd) and doctor report tokens, passkeys with add day, and R17 warning', async () => {
+    const unit = renderSystemdUserUnit({ execPath: '/usr/local/bin/olympus-engine', dataDir: '/var/lib/olympus', port: 41_900 });
+    expect(unit).toContain('ExecStart=/usr/local/bin/olympus-engine');
+    expect(unit).toContain('OLYMPUS_DATA_DIR=/var/lib/olympus');
+    expect(unit).toContain('OLYMPUS_PORT=41900');
+    expect(unit).toContain('UMask=0077');
+
+    const plist = renderLaunchdAgentPlist({ execPath: '/usr/local/bin/olympus-engine', dataDir: '/Users/demo/.olympus', port: 41_900 });
+    expect(plist).toContain('<string>ai.olympusplugin.engine</string>');
+    expect(plist).toContain('<key>OLYMPUS_DATA_DIR</key>');
+    expect(plist).toContain('<string>41900</string>');
+
+    await withTempDir('olympus-l4-doctor-', async (dir) => {
+      const fixedNow = Date.UTC(2026, 11, 8, 18, 0, 0);
+      const harness = createFakeEngineHarness({ unsandboxedDetected: true });
+      const daemon = await startEngineDaemon({
+        dataDir: dir,
+        port: 0,
+        deps: harness.deps,
+        passkeyVerifier: createTestWebAuthnVerifier(),
+        nowMs: () => fixedNow,
+      });
+      try {
+        const dashTok = (await daemon.tokens.issue({ surface: 'dashboard', label: 'Dash' })).token;
+        const origin = `http://localhost:${daemon.port}`;
+        const auth = createSoftAuthenticator('localhost', origin);
+        const ch = await daemon.unlock.createChallenge({ purpose: 'register', origin, label: 'YubiKey', sessionCookie: null });
+        await daemon.unlock.verifyPasskey({ challenge_id: ch.challenge_id, response_json: auth.register(ch.challenge), sessionCookie: null });
+
+        const res = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.manage}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dashTok}` },
+          body: JSON.stringify({
+            operation: { action: 'doctor' },
+            turn: { session_id: 'd1', session_kind: 'dashboard', sender_is_owner: true, supports_direct_send: false, approval_channel: 'approval_page' },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const doc = (await res.json()) as {
+          checks: Array<{ name: string; status: string; message: string }>;
+          passkeys: Array<{ label: string; created_at: number }>;
+        };
+        expect(doc.checks.find((c) => c.name === 'engine')?.status).toBe('ok');
+        expect(doc.checks.find((c) => c.name === 'store')?.status).toBe('ok');
+        expect(doc.checks.find((c) => c.name === 'surface_tokens')?.status).toBe('ok');
+        expect(doc.checks.find((c) => c.name === 'passkeys')?.message).toContain('2026-12-08');
+        expect(doc.checks.find((c) => c.name === 'os_shell_isolation')?.status).toBe('warn');
+        expect(doc.checks.find((c) => c.name === 'os_shell_isolation')?.message).toContain('cannot inspect');
+        expect(doc.passkeys).toHaveLength(1);
+        expect(doc.passkeys[0]?.label).toBe('YubiKey');
+      } finally {
+        await daemon.stop();
+      }
+    });
+  });
+});
