@@ -1,0 +1,73 @@
+// Rule 8 boundary checks: per-file 400/800 line limits, connector 300/600 line ceilings,
+// and per-package src/ line ceilings (Plan 4.1, 4.3).
+
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { countPhysicalLines, isAuthoredCode, isSrcFile, type AddBreach } from './types.ts';
+
+const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
+  'packages/memory-core': 10_000,
+  'packages/olympus': 10_000,
+  'packages/models': 4_500,
+  'packages/extract': 2_500,
+  'packages/lifecycle': 1_500,
+  'packages/dashboard': 6_000,
+  'packages/relay-bridge': 3_000,
+  'tools/migrate-v1': 2_500,
+  'proving-ground': 2_000,
+};
+
+const FILE_WARN_LINES = 400;
+const FILE_FAIL_LINES = 800;
+const CONNECTOR_NOTE_LINES = 300;
+const CONNECTOR_FAIL_LINES = 600;
+
+export interface Rule8Tracker {
+  checkFile(
+    rel: string,
+    raw: string,
+    owner: string | null,
+    warnings: string[],
+    add: AddBreach,
+  ): void;
+  finalize(rootDir: string, add: AddBreach): void;
+}
+
+export function createRule8Tracker(): Rule8Tracker {
+  const packageSrcLineCounts = new Map<string, number>();
+  const connectorSrcLineCounts = new Map<string, number>();
+
+  return {
+    checkFile(rel, raw, owner, warnings, add) {
+      if (isAuthoredCode(rel)) {
+        const lineCount = countPhysicalLines(raw);
+        if (lineCount > FILE_FAIL_LINES) {
+          add(8, rel, lineCount, `file has ${lineCount} lines (exceeds hard limit of ${FILE_FAIL_LINES})`);
+        } else if (lineCount > FILE_WARN_LINES && isSrcFile(rel)) {
+          warnings.push(`rule 8 (note): ${rel}: ${lineCount} lines (> ${FILE_WARN_LINES}, list for split-or-keep)`);
+        }
+        if (isSrcFile(rel) && owner) {
+          const map = owner.startsWith('connectors/') ? connectorSrcLineCounts : packageSrcLineCounts;
+          map.set(owner, (map.get(owner) ?? 0) + lineCount);
+        }
+      }
+    },
+
+    finalize(rootDir, add) {
+      for (const [pkg, ceiling] of Object.entries(PACKAGE_CEILINGS)) {
+        const total = packageSrcLineCounts.get(pkg) ?? 0;
+        if (total > ceiling) add(8, pkg, total, `package src/ has ${total} lines (exceeds ceiling ${ceiling})`);
+      }
+      for (const [conn, total] of connectorSrcLineCounts.entries()) {
+        if (total > CONNECTOR_FAIL_LINES) {
+          add(8, conn, total, `connector src/ has ${total} lines (exceeds ceiling ${CONNECTOR_FAIL_LINES})`);
+        } else if (total > CONNECTOR_NOTE_LINES) {
+          const hasNotes =
+            existsSync(join(rootDir, conn, 'PROVIDER_NOTES.md')) ||
+            existsSync(join(rootDir, conn, 'provider-notes.md'));
+          if (!hasNotes) add(8, conn, total, `connector src/ has ${total} lines (> ${CONNECTOR_NOTE_LINES}) without PROVIDER_NOTES.md`);
+        }
+      }
+    },
+  };
+}

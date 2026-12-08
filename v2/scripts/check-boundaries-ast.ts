@@ -18,6 +18,38 @@ export const SQL_DRIVER_PACKAGES = new Set([
   'postgres',
 ]);
 
+const STORE_INTERNAL_MODULES = new Set([
+  'packages/memory-core/src/store/driver.ts',
+  'packages/memory-core/src/store/migrate.ts',
+  'packages/memory-core/src/store/vectors.ts',
+]);
+const STORE_INTERNAL_SPEC_RE =
+  /(?:^|\/)store\/(driver|migrate|vectors)(?:\.(?:ts|tsx|mts|cts|js|mjs|cjs))?$/;
+
+export function matchedStoreInternalImport(
+  rootDir: string,
+  relFile: string,
+  spec: string,
+): string | null {
+  const resolved = resolveImportRelativeToV2(rootDir, relFile, spec);
+  if (resolved !== null) {
+    const normalized = resolved.replace(/\.(?:tsx|mts|cts|js|mjs|cjs)$/, '.ts');
+    const withExt = normalized.endsWith('.ts') ? normalized : `${normalized}.ts`;
+    if (STORE_INTERNAL_MODULES.has(withExt)) {
+      return withExt.slice('packages/memory-core/src/'.length);
+    }
+  }
+  const match = STORE_INTERNAL_SPEC_RE.exec(spec);
+  if (match) {
+    return `store/${match[1]!}.ts`;
+  }
+  return null;
+}
+
+export function isUnitTestFile(rel: string): boolean {
+  return /(^|\/)test\//.test(rel) || /\.test\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(rel);
+}
+
 const SQL_MUTATING_RE =
   /^(?:WITH\s+(?:RECURSIVE\s+)?[a-z_][a-z0-9_]*\s+AS\s*\([\s\S]*\)\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b|INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO\s+|REPLACE\s+INTO\s+|UPDATE\s+(?:OR\s+[A-Z]+\s+)?[a-z_"`\[][a-z0-9_."`\[\]]*\s+SET\s+|DELETE\s+FROM\s+|CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?(?:UNIQUE\s+|VIRTUAL\s+)?(?:TABLE|INDEX|VIEW|TRIGGER)\s+|ALTER\s+TABLE\s+|DROP\s+(?:TABLE|INDEX|VIEW|TRIGGER)\s+|ATTACH\s+(?:DATABASE\s+(?:'[^']*'|"[^"]*"|\S+)|(?:'[^']*'|"[^"]*"|\S+)\s+AS\s+[a-z_"`\[]))/i;
 const SQL_PRAGMA_RE = /^PRAGMA\s+[a-z_][a-z0-9_]*/i;

@@ -1,7 +1,9 @@
 // Store contract (Plan 3.1, 3.2, R8, R9, R10, R15, P10, P17, P21).
 // Interfaces only. Implemented by lane L1 (`memory-core/src/store/`).
 
+import type { Limits } from '../limits.ts';
 import type { SortVerdictLevel } from './model-provider.ts';
+import type { SecretScreen } from './secret-screen.ts';
 import type {
   Account,
   AccountStatus,
@@ -49,8 +51,39 @@ import type {
   WorkStage,
 } from '../types.ts';
 
+/**
+ * One member item whose text a chunk holds, paired with the `body_hash` the chunker read
+ * (L0 Amendment 9).
+ */
+export interface ChunkMemberInput {
+  readonly item_id: string;
+  readonly body_hash: string;
+}
+
+/**
+ * Closed refusal reason returned when a chunk write cannot be applied (L0 Amendment 9).
+ */
+export type ChunkWriteRefusal =
+  | 'stale_body'
+  | 'stale_member'
+  | 'member_not_eligible'
+  | 'member_outside_conversation';
+
+/**
+ * Chunk payload written through `replaceChunks` or riding on an item write (L0 Amendment 9).
+ *
+ * Member and level guarantee (holds wherever `chunks` ride on another write):
+ * - `members` names every item whose text the chunk holds, with the `body_hash` the chunker read.
+ *   Absent means the anchor item alone; when present it includes the anchor.
+ * - Before any text is written, the Store checks every member: exists, live, not Secret, same
+ *   account and conversation as the anchor, and current `body_hash` equal to the one given. If
+ *   any check fails, nothing is written.
+ * - A chunk's level is the highest level among its members and is never worked out from dates.
+ * - `last_item_id` is for display only and decides nothing.
+ */
 export interface UpsertChunkInput {
   readonly id?: string;
+  /** Display-only tail item id for a chat stretch; decides nothing for level or purging. */
   readonly last_item_id?: string | null;
   readonly chunk_index: number;
   readonly start_char: number;
@@ -64,6 +97,11 @@ export interface UpsertChunkInput {
   readonly embedding_model?: string | null;
   readonly embedding_dim?: number | null;
   readonly index_version: string;
+  /**
+   * Every item whose text this chunk holds, with the `body_hash` the chunker read.
+   * Absent means the anchor item alone; when present it includes the anchor.
+   */
+  readonly members?: readonly ChunkMemberInput[];
 }
 
 /**
@@ -160,6 +198,7 @@ export interface UpsertItemInput {
    * target message (L0 Amendment 7). May name an `external_id` not in the store.
    */
   readonly reply_to_external_ids?: readonly string[];
+  /** Same member checks as `replaceChunks` hold when chunks ride on `upsertItem` (Amendment 9). */
   readonly chunks?: readonly UpsertChunkInput[];
 }
 
@@ -205,6 +244,7 @@ export interface RecordExtractResultInput {
   readonly extract_partial?: boolean;
   readonly extract_model?: string | null;
   readonly extract_error?: string | null;
+  /** Same member checks as `replaceChunks` hold when chunks ride on this write (Amendment 9). */
   readonly chunks?: readonly UpsertChunkInput[];
 }
 
@@ -231,6 +271,8 @@ export interface ReplaceChunksInput {
 
 export interface ReplaceChunksResult {
   readonly applied: boolean;
+  /** Present when `applied` is false; closed refusal reason for the rejected chunk write. */
+  readonly reason?: ChunkWriteRefusal;
   readonly released_media_sha256s: readonly string[];
 }
 
@@ -291,15 +333,25 @@ export interface StoreFtsQuery {
   readonly cursor?: string;
 }
 
+/**
+ * Scoped full-text search hit (L0 Amendment 9).
+ * For a chunk above the reader's level, the hit carries ids, rank, the chunk's level (`tier`),
+ * and `content_withheld: true`, and never text, a snippet, or a heading (`snippet: null`,
+ * `heading: null`). `getChunksForItem` returns no such chunk. Nothing exists for Secret.
+ */
 export interface StoreFtsHit {
   readonly item_id: string;
   readonly chunk_id: string;
   readonly rank: number;
   readonly start_char: number;
   readonly end_char: number;
+  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
   readonly heading: string | null;
+  /** The chunk's level (the highest among its members), not the item's. */
   readonly tier: Level;
-  /** Null whenever item tier exceeds the caller's ReadScope. */
+  /** True whenever the chunk's level exceeds the caller's ReadScope. */
+  readonly content_withheld: boolean;
+  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
   readonly snippet: string | null;
 }
 
@@ -307,6 +359,33 @@ export interface StoreFtsResult {
   readonly hits: readonly StoreFtsHit[];
   /** Absent when no further FTS hits remain. */
   readonly next_cursor?: string;
+}
+
+export interface StoreVectorQuery {
+  readonly vector: Float32Array;
+  readonly limit: number;
+  readonly filter?: ItemFilter;
+  readonly index_version?: string;
+}
+
+/**
+ * Scoped vector search hit (L0 Amendment 9).
+ * For a chunk above the reader's level, the hit carries ids, score, the chunk's level (`tier`),
+ * and `content_withheld: true`, and never text, a snippet, or a heading. `getChunksForItem`
+ * returns no such chunk. Nothing exists for Secret.
+ */
+export interface StoreVectorHit {
+  readonly item_id: string;
+  readonly chunk_id: string;
+  readonly score: number;
+  /** The chunk's level (the highest among its members). */
+  readonly tier: Level;
+  /** True whenever the chunk's level exceeds the caller's ReadScope. */
+  readonly content_withheld: boolean;
+}
+
+export interface StoreVectorResult {
+  readonly hits: readonly StoreVectorHit[];
 }
 
 export interface ScopedEdge {
@@ -420,6 +499,11 @@ export interface UpsertOwnerRuleInput {
   readonly tier?: Level | null;
   readonly value_json?: string;
   readonly source_origin: OwnerRuleOrigin;
+  /**
+   * When present, the Store writes the `changes` row (working out before and after itself) in
+   * the same transaction as the rule change and returns its `change_id` (L0 Amendment 9).
+   */
+  readonly change?: { readonly actor: ChangeActor; readonly op: string };
 }
 
 export interface NextPendingWorkOptions {
@@ -515,7 +599,7 @@ export interface Store {
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
   getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]>;
   listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult>;
-  /** Returns live, non-Secret item IDs matching `filter` for pre-filtered VectorIndex.search. */
+  /** Returns live, non-Secret item IDs matching `filter`. */
   listMatchingItemIds(scope: ReadScope, filter?: ItemFilter): Promise<ReadonlySet<string>>;
   listConversations(
     scope: ReadScope,
@@ -535,6 +619,7 @@ export interface Store {
   ): Promise<readonly ScopedItem[]>;
   getChunksForItem(scope: ReadScope, itemId: string): Promise<readonly Chunk[]>;
   searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult>;
+  searchVectors(scope: ReadScope, query: StoreVectorQuery): Promise<StoreVectorResult>;
   searchNames(
     scope: ReadScope,
     query: string,
@@ -574,8 +659,10 @@ export interface Store {
   addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
   listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
-  // Owner rules (raising rules update matching items in the same transaction, R40, L0 Amendment 5).
-  // Rule 3: upsertOwnerRule and deleteOwnerRule callable only under `olympus/src/gate/` and `tools/migrate-v1/`.
+  // Owner rules (raising rules update matching items in the same transaction, R40,
+  // L0 Amendments 5 & 9).
+  // Rule 3: `upsertOwnerRule`, `deleteOwnerRule`, and `undoOwnerRuleChange` are callable only
+  // under `olympus/src/gate/` and `tools/migrate-v1/` (plus tests/conformance).
   // Parent-child item-rule propagation (Amendment 5):
   // - A tier rule that names one item (`target_kind: 'item'`) also covers that item's children,
   //   upward only: it can raise a child's level, never lower one.
@@ -586,12 +673,30 @@ export interface Store {
   //   other still-active rules and P10 Secret immutability).
   // - Lowering a parent item via an owner click (`target_kind: 'item'`, e.g. to Private) lowers
   //   only that parent item and leaves any Secure (or Secret) child at its own level.
+  // Atomic undo ledger (Amendment 9):
+  // - When `change` is passed to `upsertOwnerRule` or `deleteOwnerRule`, the Store writes the
+  //   `changes` row (before and after worked out by the Store) in the same transaction and
+  //   returns `change_id`.
+  // - `undoOwnerRuleChange` restores the rule and marks the change undone in one transaction.
   upsertOwnerRule(
     input: UpsertOwnerRuleInput,
-  ): Promise<{ readonly rule: OwnerRule; readonly affected_item_count: number }>;
+  ): Promise<{
+    readonly rule: OwnerRule;
+    readonly affected_item_count: number;
+    readonly change_id?: string;
+  }>;
   deleteOwnerRule(
     ruleId: string,
-  ): Promise<{ readonly deleted: boolean; readonly affected_item_count: number }>;
+    change?: { readonly actor: ChangeActor; readonly op: string },
+  ): Promise<{
+    readonly deleted: boolean;
+    readonly affected_item_count: number;
+    readonly change_id?: string;
+  }>;
+  undoOwnerRuleChange(
+    changeId: string,
+    nowMs: number,
+  ): Promise<{ readonly undone: boolean; readonly affected_item_count: number }>;
   listOwnerRules(filter?: {
     readonly target_kind?: OwnerRuleTargetKind;
     readonly target_id?: string;
@@ -611,7 +716,8 @@ export interface Store {
     readonly limit?: number;
   }): Promise<readonly WorkFailure[]>;
 
-  // Undo ledger (`changes`, Plan 11.6)
+  // Undo ledger (`changes`, Plan 11.6). `recordChange` and `markChangeUndone` stay for
+  // changes that touch nothing else; owner rule writes use `change` and `undoOwnerRuleChange`.
   recordChange(input: RecordChangeInput): Promise<Change>;
   getChange(changeId: string): Promise<Change | null>;
   getLatestUndoableChange(): Promise<Change | null>;
@@ -635,3 +741,20 @@ export interface Store {
     readonly limit?: number;
   }): Promise<readonly Spending[]>;
 }
+
+/**
+ * Dependency injection shape for `openStore` (L0 Amendments 8 & 9).
+ */
+export interface StoreDeps {
+  readonly secretScreen: SecretScreen;
+  readonly limits: Limits;
+  readonly dbFilename?: string;
+  readonly readonly?: boolean;
+  readonly onSlowSql?: (name: string, durationMs: number) => void;
+}
+
+/**
+ * Factory type for the store package (`@olympus/memory-core/store`).
+ * `openStore` is the store's only value export (L0 Amendment 9).
+ */
+export type OpenStore = (dataDir: string, deps: StoreDeps) => Promise<Store>;
