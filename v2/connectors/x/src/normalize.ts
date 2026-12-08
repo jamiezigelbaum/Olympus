@@ -84,17 +84,17 @@ function expandTweetText(post: JsonRec, postId: string): { text: string; urls: s
   return { text, urls };
 }
 
-export function makeTombstone(postId: string, savedAt: number, folderIds: readonly string[], reason: string): NormalizedItem {
+export function makeTombstone(postId: string, savedAt: number, folderIds: readonly string[] | undefined, reason: string): NormalizedItem {
   return {
     part: X_PART_BOOKMARKS, external_id: postId, media_kind: 'bookmark', message_kind: 'message', status: 'deleted',
     canonical_url: `https://x.com/i/web/status/${postId}`, body_text: null, saved_at: savedAt, saved_at_estimated: false,
-    ...(folderIds.length > 0 ? { folder_external_ids: [...folderIds] } : {}),
+    ...(folderIds !== undefined ? { folder_external_ids: [...folderIds] } : {}),
     metadata: { unavailable_reason: reason },
   };
 }
 
 export function normalizeBookmarkPost(
-  post: JsonRec, page: ParsedPostsPage, ownerUserId: string, savedAt: number, folderIds: readonly string[],
+  post: JsonRec, page: ParsedPostsPage, ownerUserId: string, savedAt: number, folderIds?: readonly string[],
 ): NormalizedItem {
   const postId = idStr(post.id)!;
   const expanded = expandTweetText(post, postId);
@@ -137,7 +137,7 @@ export function normalizeBookmarkPost(
     title, canonical_url: `https://x.com/i/web/status/${postId}`, body_text: bodyText,
     authored_at: Number.isFinite(createdMs) ? createdMs : null, saved_at: savedAt, saved_at_estimated: false,
     ...(sender ? { sender } : {}),
-    ...(folderIds.length > 0 ? { folder_external_ids: [...folderIds] } : {}),
+    ...(folderIds !== undefined ? { folder_external_ids: [...folderIds] } : {}),
     metadata: {
       ...(lang ? { lang } : {}), ...(conversationId ? { conversation_id: conversationId } : {}),
       ...(quotedId ? { quoted_post_id: quotedId } : {}), ...(urls.length > 0 ? { urls } : {}),
