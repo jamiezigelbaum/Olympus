@@ -67,11 +67,14 @@ export interface UpsertChunkInput {
 }
 
 /**
- * Content-only write input (freeze review section A, L0 Amendments 4 & 5).
+ * Content-only write input (freeze review section A, L0 Amendments 4, 5 & 7).
  * Callers cannot pass any privacy level, tier_source, judge, or secret-screen fields:
  * the Store computes the item's level inside its single write transaction.
  *
- * Parent-child metadata and rule guarantees (L0 Amendments 4 & 5, store and queue lanes):
+ * Parent-child metadata and rule guarantees (L0 Amendments 4, 5 & 7, store and queue lanes):
+ * - Parts only (Amendment 7): `parent_item_id` is for parts of an item only (attachments,
+ *   embedded files). A reaction or an edit is never a child. A reaction points at its target
+ *   with a reply edge (`reply_to_external_ids`), which may name a message not in the store.
  * - Missing parent refused (Amendment 5): when `parent_item_id` is set, the parent item MUST
  *   already exist in the store; otherwise the write is refused and no orphan row is written.
  * - Metadata inheritance and following (Amendments 4 & 5): when a child omits (or leaves
@@ -88,19 +91,52 @@ export interface UpsertChunkInput {
  *   (it never inherits its parent's judged level or an owner click lowering its parent), while
  *   owner rules matching its inherited folders/conversation and any item rule naming its parent
  *   (upward only: raising a child, never lowering one) also govern the child.
+ *
+ * Edit writes and hand-set level survival (L0 Amendment 7):
+ * - Edit (`message_kind: 'edit'`): a write with `message_kind: 'edit'` whose `external_id`
+ *   (same `account_id`, `source`, `part`) already exists replaces only that item's text
+ *   (`body_text` and `body_hash`, replacing stored chunks with any supplied `chunks` or clearing
+ *   existing chunks if omitted), through the same path as any changed body: new hash, screened
+ *   in the write transaction, earlier judge verdicts stale, chunks replaced, pending (`Secure`)
+ *   again unless an owner rule or a manual level governs it (then the rule's level stands,
+ *   subject to in-transaction secret screening where a secret hit still becomes `Secret`, as for
+ *   any write); it sets `edited_at` (epoch ms) in the item's `metadata_json` while keeping
+ *   existing metadata keys. Every other stored field stays: dates (`authored_at`, `saved_at`,
+ *   `saved_at_estimated`), sender (`sender_identity_id`, `is_from_me`, `forwarded_from`,
+ *   `quoted_author`, `people`), conversation (`conversation_id`), folders (`folder_ids`), media
+ *   (`media_kind`, `title`, `canonical_url`), reply edges (`edges`), children (items whose
+ *   `parent_item_id` points at this item), and stored kind (`message_kind`).
+ * - Edit of an unknown id: if no item has that `(account_id, source, part, external_id)`, the
+ *   write is stored as `message_kind: 'message'` with what it carries. `'edit'` is never a
+ *   stored `message_kind`.
+ * - Hand-set level survival: for any text change (ordinary content write or `edit` write), an
+ *   owner rule or hand-set item level survives the change — an item lowered to `Private` by an
+ *   item rule stays `Private` unless the new text triggers the secret screen (in which case it
+ *   becomes `Secret` and purges derived data), and an item raised by an item rule stays raised.
  */
 export interface UpsertItemInput {
   readonly account_id: string;
   readonly source: string;
   readonly part?: string;
   readonly external_id: string;
+  /**
+   * Parts of an item only (attachments, embedded files); never a reaction or an edit
+   * (L0 Amendment 7). A reaction points at its target with a reply edge
+   * (`reply_to_external_ids`), which may name a message not in the store.
+   */
   readonly parent_item_id?: string | null;
   readonly conversation_id?: string | null;
   readonly media_kind: MediaKind;
+  /** Input kind; `'edit'` updates text only (or stores as `'message'`) and is never stored. */
   readonly message_kind?: MessageKind;
   readonly title?: string | null;
   readonly sender_identity_id?: string | null;
   readonly is_from_me?: boolean;
+  /**
+   * Original author when supplied by the source, or `FORWARDED_ORIGIN_UNKNOWN` when the source
+   * reports only a forward flag (L0 Amendment 7). The sender is the forwarder; the origin is
+   * never guessed.
+   */
   readonly forwarded_from?: string | null;
   readonly quoted_author?: string | null;
   readonly canonical_url?: string | null;
@@ -119,6 +155,10 @@ export interface UpsertItemInput {
   readonly metadata_json?: string;
   readonly folder_ids?: readonly string[];
   readonly people?: readonly { readonly person_id: string; readonly role: ItemPersonRole }[];
+  /**
+   * Deterministic reply edges (`kind: 'replies_to'`), including reactions pointing at their
+   * target message (L0 Amendment 7). May name an `external_id` not in the store.
+   */
   readonly reply_to_external_ids?: readonly string[];
   readonly chunks?: readonly UpsertChunkInput[];
 }
@@ -431,7 +471,9 @@ export interface Store {
   // Lifecycle
   close(): Promise<void>;
 
-  // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A, L0 Amendments 4 & 5).
+  // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A,
+  // L0 Amendments 4, 5 & 7). See `UpsertItemInput` for the edit-write, parts-only, and
+  // hand-set level survival guarantees (Amendment 7).
   // Parent-child guarantees (store and queue lanes):
   // 1. Missing parent refused (Amendment 5): in `upsertItem` and `importSettledItem`, a child whose
   //    `parent_item_id` is not already in the store is refused (rejected) and never written without
