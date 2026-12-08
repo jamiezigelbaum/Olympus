@@ -1,45 +1,62 @@
 // Owner's own OpenAI-compatible model server adapter (Plan 7, R46).
+// Pure data + pure functions; transport.ts sends all requests.
 
-import type {
-  Limits, ModelAvailability, ModelCallOptions, ModelJob, ModelJobInputMap, ModelProvider, ModelRunResult, ModelSpec,
-} from '@olympus/memory-core';
-import { cancelledError, modelError, probeOpenAIModels, runOpenAICompatJob, wrapAdapterError } from './shared.ts';
+import type { Limits, ModelJob, ModelProvider, ModelSpec } from '@olympus/memory-core';
+import { createTransportProvider } from './transport.ts';
+import {
+  admitBaseJob,
+  admitBaseModel,
+  type AdmitContext,
+  type ProviderDescriptor,
+} from './types.ts';
 
 export interface ServerProviderOptions {
   readonly baseUrl?: string;
   readonly apiKey?: string;
   readonly fetchImpl?: typeof fetch;
   readonly supportedJobs?: readonly ModelJob[];
-  readonly limits?: Limits;
+  readonly limits: Limits;
 }
 
 const DEFAULT_SERVER_JOBS: readonly ModelJob[] = ['answer', 'sort', 'rerank', 'see', 'transcribe'];
 
-export function createServerProvider(options: ServerProviderOptions = {}): ModelProvider {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  return {
-    providerId: 'server',
-    trustKind: 'provider_promise',
-    trustLabel: "the provider's promise",
-    supportedJobs: options.supportedJobs ?? DEFAULT_SERVER_JOBS,
+export const serverDescriptor: ProviderDescriptor = {
+  providerId: 'server',
+  trustKind: 'provider_promise',
+  trustLabel: "the provider's promise",
+  billed: false,
+  supportedJobs: DEFAULT_SERVER_JOBS,
 
-    async isAvailable(spec: ModelSpec, signal?: AbortSignal): Promise<ModelAvailability> {
-      if (signal?.aborted) throw cancelledError(spec, signal.reason);
-      if (!options.baseUrl?.trim()) return { available: false, reason: 'No owner model server URL configured' };
-      return probeOpenAIModels(options.baseUrl, options.apiKey, fetchImpl, spec, signal);
-    },
+  admitModel(spec: ModelSpec): string | null {
+    return admitBaseModel(serverDescriptor, spec);
+  },
 
-    async run<J extends ModelJob>(job: J, spec: ModelSpec, input: ModelJobInputMap[J], callOptions?: ModelCallOptions): Promise<ModelRunResult<J>> {
-      try {
-        if (callOptions?.signal?.aborted) throw cancelledError(spec, callOptions.signal.reason);
-        if (!options.baseUrl?.trim()) throw modelError('unavailable', spec, false, 'No owner model server URL configured');
-        return await runOpenAICompatJob(job, spec, input, {
-          providerId: 'server', baseUrl: options.baseUrl, apiKey: options.apiKey, fetchImpl, spendBucket: 'local',
-          ...(options.limits ? { limits: options.limits } : {}),
-        }, callOptions);
-      } catch (err) {
-        throw wrapAdapterError(err, spec, callOptions?.signal);
-      }
+  admit(spec: ModelSpec, job: ModelJob, context: AdmitContext): string | null {
+    return (
+      serverDescriptor.admitModel(spec) ??
+      admitBaseJob(serverDescriptor, spec, job, context)
+    );
+  },
+};
+
+export function createServerProvider(options: ServerProviderOptions): ModelProvider {
+  const baseUrl = options.baseUrl?.trim() ?? '';
+  const descriptor = options.supportedJobs
+    ? { ...serverDescriptor, supportedJobs: options.supportedJobs }
+    : serverDescriptor;
+  return createTransportProvider({
+    descriptor,
+    configured: baseUrl.length > 0,
+    unconfiguredReason: 'No owner model server URL configured',
+    baseUrl,
+    apiKey: options.apiKey,
+    fetchImpl: options.fetchImpl,
+    limits: options.limits,
+    preflight: {
+      kind: 'http',
+      path: '/models',
+      method: 'GET',
+      verify: () => ({ ok: true, verifiedTrustKind: 'provider_promise' }),
     },
-  };
+  });
 }

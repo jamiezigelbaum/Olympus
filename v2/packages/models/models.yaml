@@ -2,6 +2,7 @@
 # Owner overrides live in <data_dir>/models.yaml and merge over this file at start.
 # Every provider_model_id below is confirmed from provider docs or v1-archive tested choices.
 # Provider byte/length/batch caps live under each model's quirks (never in limits.ts).
+# Trust labels are verified at runtime by each provider's preflight (no self-declared trust fields).
 
 models:
   tinfoil-kimi-k3-1-pro:
@@ -70,7 +71,6 @@ models:
       vision: true
       structured_output: true
     quirks:
-      venice_mode: private
       disable_thinking: false
       pricing_microusd_per_1m_in: 3750000
       pricing_microusd_per_1m_out: 18750000
@@ -84,7 +84,6 @@ models:
     capabilities:
       structured_output: true
     quirks:
-      venice_mode: private
       disable_thinking: true
       pricing_microusd_per_1m_in: 130000
       pricing_microusd_per_1m_out: 260000
@@ -99,7 +98,6 @@ models:
       vision: true
       structured_output: true
     quirks:
-      venice_mode: private
       disable_thinking: true
       pricing_microusd_per_1m_in: 210000
       pricing_microusd_per_1m_out: 1900000
@@ -166,12 +164,12 @@ models:
         sha256: "e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c"
 
 jobs:
-  # Tinfoil stands first among providers wherever a Tinfoil entry exists; embed stays local.
+  # Tinfoil stands first for sort only once it passes the owner labelled set (P19a; conductor reorders).
   sort:
-    - tinfoil-decision-medium
     - venice-deepseek-v4-flash
     - local-qwen3-5-4b
     - local-qwen3-5-2b
+    - tinfoil-decision-medium
   answer:
     - tinfoil-kimi-k3-1-pro
     - tinfoil-glm-5-3

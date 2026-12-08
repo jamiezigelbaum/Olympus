@@ -57,9 +57,14 @@ export async function startFakeModelServer(handler?: FakeRouteHandler): Promise<
 }
 
 export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse): void {
-  if (req.url === '/v1/models' && req.method === 'GET') {
+  const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+  if (pathname === '/v1/models' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ data: [{ id: 'fake-model' }] }));
+    res.end(
+      JSON.stringify({
+        data: [{ id: 'fake-model', type: 'text', model_spec: { privacy: 'private' } }],
+      }),
+    );
     return;
   }
   if (req.url === '/v1/decisions' && req.method === 'POST') {
@@ -123,7 +128,7 @@ export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse):
 }
 
 /** Generates a valid 16-bit mono PCM WAV buffer of the requested duration in seconds. */
-export function makeSyntheticPcmWav(durationSec: number, sampleRate = 8000): Buffer {
+export function makeSyntheticPcmWav(durationSec: number, sampleRate = 16000): Buffer {
   const numChannels = 1;
   const bitsPerSample = 16;
   const blockAlign = (numChannels * bitsPerSample) / 8;

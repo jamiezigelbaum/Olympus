@@ -1,11 +1,11 @@
-// Loader, override merge, earned trust-label, mode, and pricing validation tests for models.yaml (Plan 7, R46).
+// Loader, override merge, adapter-delegated admission, and pricing validation tests for models.yaml.
 
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import {
-  getTranscribeChunkLimits,
+  getTranscribeAudioLimits,
   isBilledProvider,
   loadModelsRegistry,
   ModelsConfigError,
@@ -43,6 +43,8 @@ models:
       relevance_bar: 0.73
       photo_margin_high: 0.04
       photo_margin_low: 0.025
+    quirks:
+      runner: embed-stdio
 jobs:
   sort: [tinfoil-main]
   answer: [tinfoil-main]
@@ -52,12 +54,12 @@ jobs:
   see: [tinfoil-main]
 `;
 
-describe('models.yaml loader and validation', () => {
-  test('loads shipped default models.yaml with Tinfoil first, local embed, earned trust labels, and confirmed pricing', async () => {
+describe('models.yaml loader and adapter admission', () => {
+  test('loads shipped default models.yaml with Tinfoil default on answer/see, verified sort order, local embed, and no venice_mode', async () => {
     const reg = await loadModelsRegistry();
     expect(reg.jobs.answer[0]?.provider).toBe('tinfoil');
-    expect(reg.jobs.sort[0]?.provider).toBe('tinfoil');
     expect(reg.jobs.see[0]?.provider).toBe('tinfoil');
+    expect(reg.jobs.sort[0]?.provider).toBe('venice');
     expect(reg.jobs.embed).toHaveLength(1);
     expect(reg.jobs.embed[0]?.trust_kind).toBe('local');
     expect(reg.jobs.embed[0]?.calibrated_thresholds?.relevance_bar).toBe(0.73);
@@ -66,7 +68,6 @@ describe('models.yaml loader and validation', () => {
     expect(reg.jobCalibration.answer.status).toBe('uncalibrated');
     expect(reg.jobCalibration.embed.status).toBe('calibrated');
 
-    // Every billed entry in shipped models.yaml must have positive pricing.
     for (const spec of Object.values(reg.models)) {
       if (isBilledProvider(spec.provider)) {
         const inP = readModelPriceQuirk(spec, 'pricing_microusd_per_1m_in') ?? 0;
@@ -74,7 +75,7 @@ describe('models.yaml loader and validation', () => {
         expect(inP + outP).toBeGreaterThan(0);
       }
       if (spec.provider === 'venice') {
-        expect(spec.quirks?.venice_mode).toBe('private');
+        expect(spec.quirks?.venice_mode).toBeUndefined();
         expect(spec.trust_kind).toBe('provider_promise');
       }
     }
@@ -114,7 +115,6 @@ jobs:
   });
 
   test('earned trust labels: refuses unearned local/sealed_hardware claims across providers', () => {
-    // Server cannot claim local or sealed_hardware.
     const serverAsLocal = `
 models:
   srv:
@@ -127,7 +127,6 @@ jobs: { sort: [], answer: [srv], embed: [], rerank: [], transcribe: [], see: [] 
 `;
     expect(() => parseModelsYaml(serverAsLocal)).toThrow(/cannot claim trust_kind "local"/);
 
-    // Venice cannot claim sealed_hardware or local.
     const veniceAsSealed = `
 models:
   v:
@@ -136,52 +135,61 @@ models:
     trust_kind: sealed_hardware
     trust_label: "${TRUST_LABELS.sealed_hardware}"
     context_window: 8192
-    quirks: { venice_mode: private, pricing_microusd_per_1m_in: 1000, pricing_microusd_per_1m_out: 2000 }
+    quirks: { pricing_microusd_per_1m_in: 1000, pricing_microusd_per_1m_out: 2000 }
 jobs: { sort: [], answer: [v], embed: [], rerank: [], transcribe: [], see: [] }
 `;
     expect(() => parseModelsYaml(veniceAsSealed)).toThrow(/cannot claim trust_kind "sealed_hardware"/);
 
-    // Tinfoil cannot claim local or provider_promise.
     const tinfoilAsPromise = MINIMAL_VALID_YAML
       .replace('trust_kind: sealed_hardware', 'trust_kind: provider_promise')
       .replace(`trust_label: "${TRUST_LABELS.sealed_hardware}"`, `trust_label: "${TRUST_LABELS.provider_promise}"`);
     expect(() => parseModelsYaml(tinfoilAsPromise)).toThrow(/cannot claim trust_kind "provider_promise"/);
 
-    // Local cannot claim sealed_hardware.
     const localAsSealed = MINIMAL_VALID_YAML
       .replace('trust_kind: local', 'trust_kind: sealed_hardware')
       .replace(`trust_label: "${TRUST_LABELS.local}"`, `trust_label: "${TRUST_LABELS.sealed_hardware}"`);
     expect(() => parseModelsYaml(localAsSealed)).toThrow(/cannot claim trust_kind "sealed_hardware"/);
   });
 
-  test('Venice Milestone 1 mode enforcement: refuses tee, e2ee, anonymized, and missing mode at load', () => {
-    for (const badMode of ['tee', 'e2ee', 'anonymized']) {
-      const bad = `
+  test('refuses self-declared venice_mode and unverified Venice TEE/E2EE model ids at load', () => {
+    const withMode = `
 models:
-  v-bad:
+  v-mode:
     provider: venice
-    provider_model_id: tee-qwen3-5-122b-a10b
+    provider_model_id: kimi-k3
     trust_kind: provider_promise
-    trust_label: "${TRUST_LABELS.provider_promise}"
     context_window: 131072
     quirks:
-      venice_mode: ${badMode}
+      venice_mode: private
       pricing_microusd_per_1m_in: 500000
       pricing_microusd_per_1m_out: 1000000
-jobs: { sort: [], answer: [v-bad], embed: [], rerank: [], transcribe: [], see: [] }
+jobs: { sort: [], answer: [v-mode], embed: [], rerank: [], transcribe: [], see: [] }
 `;
-      expect(() => parseModelsYaml(bad)).toThrow(new RegExp(badMode));
+    expect(() => parseModelsYaml(withMode)).toThrow(/venice_mode/);
+
+    for (const modelId of ['tee-qwen3-5-122b-a10b', 'e2ee-deepseek-v4']) {
+      const sealed = `
+models:
+  v-sealed:
+    provider: venice
+    provider_model_id: ${modelId}
+    trust_kind: provider_promise
+    context_window: 131072
+    quirks:
+      pricing_microusd_per_1m_in: 500000
+      pricing_microusd_per_1m_out: 1000000
+jobs: { sort: [], answer: [v-sealed], embed: [], rerank: [], transcribe: [], see: [] }
+`;
+      expect(() => parseModelsYaml(sealed)).toThrow(/attestation/i);
     }
   });
 
   test('pricing required at load for every billed provider entry', () => {
-    // Missing pricing on Tinfoil entry.
     const noPrice = MINIMAL_VALID_YAML
       .replace('pricing_microusd_per_1m_in: 4000000', '# removed')
       .replace('pricing_microusd_per_1m_out: 20000000', '# removed');
     expect(() => parseModelsYaml(noPrice)).toThrow(/requires positive pricing/);
 
-    // Zero pricing on Venice entry.
     const zeroPrice = `
 models:
   v-zero:
@@ -191,14 +199,12 @@ models:
     trust_label: "${TRUST_LABELS.provider_promise}"
     context_window: 131072
     quirks:
-      venice_mode: private
       pricing_microusd_per_1m_in: 0
       pricing_microusd_per_1m_out: 0
 jobs: { sort: [], answer: [v-zero], embed: [], rerank: [], transcribe: [], see: [] }
 `;
     expect(() => parseModelsYaml(zeroPrice)).toThrow(/requires positive pricing/);
 
-    // Per-unit pricing (audio second) is accepted.
     const unitPrice = `
 models:
   tf-whisper:
@@ -219,7 +225,7 @@ jobs: { sort: [], answer: [], embed: [], rerank: [], transcribe: [tf-whisper], s
     expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('provider: tinfoil', 'provider: openai-frontier'))).toThrow(/unsupported provider "openai-frontier"/);
   });
 
-  test('refuses entries lacking required job capabilities, thresholds, or embed locality', () => {
+  test('refuses entries lacking required job capabilities, thresholds, runner support, or embed locality', () => {
     expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('vision: true', 'vision: false'))).toThrow(/Job "see" entry "tinfoil-main".*vision/);
     expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('context_window: 131072', '# removed'))).toThrow(/Job "answer" entry "tinfoil-main".*context_window/);
     expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('structured_output: true', 'structured_output: false'))).toThrow(/Job "sort" entry "tinfoil-main".*structured_output/);
@@ -237,12 +243,32 @@ jobs: { sort: [], answer: [], embed: [], rerank: [], transcribe: [tf-whisper], s
       .replace('trust_kind: local', 'trust_kind: provider_promise')
       .replace(`trust_label: "${TRUST_LABELS.local}"`, `trust_label: "${TRUST_LABELS.provider_promise}"`);
     expect(() => parseModelsYaml(remoteEmbed)).toThrow(/embed models must run locally/);
+
+    const decisionAsAnswer = `
+models:
+  tf-dec:
+    provider: tinfoil
+    provider_model_id: decision-medium
+    trust_kind: sealed_hardware
+    context_window: 32768
+    capabilities: { structured_output: true }
+    quirks: { tinfoil_endpoint: decisions, pricing_microusd_per_1m_in: 60000, pricing_microusd_per_1m_out: 0 }
+jobs: { answer: [tf-dec] }
+`;
+    expect(() => parseModelsYaml(decisionAsAnswer)).toThrow(/only supports "sort"/);
   });
 
-  test('refuses mismatched trust_label and validates cap quirks + transcribe chunk limits', () => {
-    const badLabel = MINIMAL_VALID_YAML.replace(`trust_label: "${TRUST_LABELS.sealed_hardware}"`, `trust_label: "${TRUST_LABELS.provider_promise}"`);
+  test('refuses mismatched trust_label and validates cap quirks + transcribe audio limits', () => {
+    const badLabel = MINIMAL_VALID_YAML.replace(
+      `trust_label: "${TRUST_LABELS.sealed_hardware}"`,
+      `trust_label: "${TRUST_LABELS.provider_promise}"`,
+    );
     let caught: unknown;
-    try { parseModelsYaml(badLabel); } catch (err) { caught = err; }
+    try {
+      parseModelsYaml(badLabel);
+    } catch (err) {
+      caught = err;
+    }
     expect(caught instanceof ModelsConfigError).toBe(true);
 
     const withCaps = MINIMAL_VALID_YAML.replace(
@@ -254,10 +280,16 @@ jobs: { sort: [], answer: [], embed: [], rerank: [], transcribe: [tf-whisper], s
     expect(readModelCapQuirk(spec, 'max_audio_bytes')).toBe(25_000_000);
     expect(readModelCapQuirk(spec, 'max_image_bytes')).toBe(10_000_000);
     expect(readModelCapQuirk(spec, 'max_batch_items')).toBe(16);
-    expect(getTranscribeChunkLimits(spec, DEFAULT_LIMITS)).toEqual({ maxSeconds: 300, maxBytes: 25_000_000 });
-    expect(getTranscribeChunkLimits(reg.models['local-embed']!, DEFAULT_LIMITS)).toEqual({ maxSeconds: DEFAULT_LIMITS.AUDIO_CHUNK_MAX_SECONDS, maxBytes: null });
+    expect(getTranscribeAudioLimits(spec, DEFAULT_LIMITS)).toEqual({ maxSeconds: 300, maxBytes: 25_000_000 });
+    expect(getTranscribeAudioLimits(reg.models['local-embed']!, DEFAULT_LIMITS)).toEqual({
+      maxSeconds: DEFAULT_LIMITS.AUDIO_CHUNK_MAX_SECONDS,
+      maxBytes: null,
+    });
 
-    const badCap = MINIMAL_VALID_YAML.replace('pricing_microusd_per_1m_out: 20000000', 'pricing_microusd_per_1m_out: 20000000\n      max_audio_bytes: 0');
+    const badCap = MINIMAL_VALID_YAML.replace(
+      'pricing_microusd_per_1m_out: 20000000',
+      'pricing_microusd_per_1m_out: 20000000\n      max_audio_bytes: 0',
+    );
     expect(() => parseModelsYaml(badCap)).toThrow(/max_audio_bytes.*positive integer/);
     expect(() => parseModelsYaml('models: [unclosed')).toThrow(/Failed to parse default models\.yaml/);
   });
