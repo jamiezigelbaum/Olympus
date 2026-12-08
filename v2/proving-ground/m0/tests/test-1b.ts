@@ -334,10 +334,18 @@ async function main(): Promise<void> {
       { name: 'node_processes', run: (p) => runNodeArm('processes', p, durationSec, workerCount, initialRows, seed, outDir) },
     ];
 
-    for (const s of specs) {
+    // M0_1B_PARALLEL=1 runs the four arms at the same time (each on its own
+    // database), so a two-hour-per-arm run takes two hours in all.
+    const parallel = process.env.M0_1B_PARALLEL === '1';
+    const runSpec = async (s: (typeof specs)[number]) => {
       const dbPath = join(workDir, `${s.name}.sqlite`);
       seedV2Db(dbPath, initialRows);
-      const res = await s.run(dbPath);
+      return s.run(dbPath);
+    };
+    const results: Arm1bResult[] = [];
+    if (parallel) results.push(...(await Promise.all(specs.map(runSpec))));
+    else for (const s of specs) results.push(await runSpec(s));
+    for (const res of results) {
       if (res.status !== 'ok') errors.push(makeError(res.reason_code, 'tests/test-1b.ts', 274));
       arms.push(res);
     }
