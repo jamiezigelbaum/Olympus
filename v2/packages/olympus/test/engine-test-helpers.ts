@@ -29,11 +29,17 @@ import {
   type VectorIndex,
   type VerbsDeps,
 } from '@olympus/memory-core';
+import {
+  createScriptedSecretScreen,
+  type StoreFactory,
+} from '@olympus/memory-core/conformance/store';
 import type {
   ApprovalRecord,
   EngineDependencies,
   EngineGate,
   EngineQueueExtraDeps,
+  ManageOperation,
+  ManageResponse,
   PasskeyVerifier,
 } from '../src/engine/index.ts';
 
@@ -52,12 +58,10 @@ export function createMemoryCredentialStore(): CredentialStore {
   };
 }
 
-export function createFakeStoreHandle(onClose?: () => void): { store: Store; isClosed: () => boolean } {
-  let closed = false;
-  const store = {
-    async close() { closed = true; onClose?.(); },
-  } as unknown as Store;
-  return { store, isClosed: () => closed };
+async function openFixtureStore(dir: string): Promise<Store> {
+  // Stage L1's store beside the same core contracts when testing before the lanes merge.
+  const { openStore }: { openStore: StoreFactory } = await import('@olympus/memory-core/store');
+  return openStore(dir, { secretScreen: createScriptedSecretScreen() });
 }
 
 function createFakeVectorIndex(): VectorIndex {
@@ -103,7 +107,8 @@ export interface FakeEngineHarness {
   answerCompletedCount: number;
 }
 
-export function createFakeEngineHarness(opts?: {
+export function createFakeEngineHarness(opts: {
+  readonly dataDir: string;
   readonly credentials?: CredentialStore;
   readonly queueStartDelayMs?: number;
   readonly unsandboxedDetected?: boolean;
@@ -143,7 +148,13 @@ export function createFakeEngineHarness(opts?: {
   const isDeniedCaller = (caller: CallerContext): boolean =>
     !caller.sender_is_owner && (caller.session_kind === 'group' || caller.session_kind === 'channel');
 
+  const manage = async (
+    _caller: CallerContext,
+    _operation: ManageOperation,
+    execute: () => Promise<ManageResponse>,
+  ): Promise<ManageResponse> => execute();
   const gate: EngineGate = {
+    ...{ manage },
     buildCallerContext(token: SurfaceTokenRecord, turn: TurnFacts): CallerContext {
       const ctx: CallerContext = {
         ...turn,
@@ -286,7 +297,9 @@ export function createFakeEngineHarness(opts?: {
   };
 
   const sortStage: SortStage = {
-    async sort() { return []; },
+    async sort() {
+      return { verdicts: [], undecided: [] };
+    },
   };
   // Typed via EngineQueueExtraDeps so removing secretScreen from QueueDeps on v2-m1 costs zero edits.
   const queueExtra = {
@@ -301,7 +314,16 @@ export function createFakeEngineHarness(opts?: {
   } as EngineQueueExtraDeps;
 
   (harness as { deps: EngineDependencies }).deps = {
-    openStore: async () => createFakeStoreHandle(() => lifecycleEvents.push('store:close')).store,
+    async openStore() {
+      const store = await openFixtureStore(opts.dataDir);
+      return {
+        ...store,
+        async close() {
+          await store.close();
+          lifecycleEvents.push('store:close');
+        },
+      };
+    },
     vectorIndex: createFakeVectorIndex(),
     models: createFakeModelRouter(),
     credentials,

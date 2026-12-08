@@ -73,7 +73,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
 
   test('P16 & Freeze Review D: daemon serves reads before background queue finishes and passes gate-minted scope', async () => {
     await withTempDir('olympus-l4-start-', async (dir) => {
-      const harness = createFakeEngineHarness({ queueStartDelayMs: 120 });
+      const harness = createFakeEngineHarness({ dataDir: dir, queueStartDelayMs: 120 });
       const receivedJudgeScopes: unknown[] = [];
 
       const daemon = await startEngineDaemon({
@@ -158,7 +158,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
 
     await withTempDir('olympus-l4-doctor-', async (dir) => {
       const fixedNow = Date.UTC(2026, 11, 8, 18, 0, 0);
-      const harness = createFakeEngineHarness({ unsandboxedDetected: true });
+      const harness = createFakeEngineHarness({ dataDir: dir, unsandboxedDetected: true });
       const daemon = await startEngineDaemon({
         dataDir: dir,
         port: 0,

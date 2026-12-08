@@ -59,7 +59,7 @@ describe('Engine /v1 HTTP API conforms to SurfaceClient', () => {
 
   beforeAll(async () => {
     tmp = await makeTempDir('olympus-l4-conf-');
-    const harness = createFakeEngineHarness();
+    const harness = createFakeEngineHarness({ dataDir: tmp.dir });
     daemon = await startEngineDaemon({ dataDir: tmp.dir, port: 0, deps: harness.deps });
     openclawToken = (await daemon.tokens.issue({ surface: 'openclaw', label: 'OpenClaw Conformance' })).token;
   });
@@ -102,7 +102,7 @@ describe('Engine /v1 HTTP API conforms to SurfaceClient', () => {
 describe('Engine routes, token isolation, call_id wait, and limits (Freeze Review C & F)', () => {
   test('401 with no extra details on missing, wrong, or revoked bearer token', async () => {
     await withTempDir('olympus-l4-auth-', async (dir) => {
-      const harness = createFakeEngineHarness();
+      const harness = createFakeEngineHarness({ dataDir: dir });
       const daemon = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness.deps });
       try {
         const issued = await daemon.tokens.issue({ surface: 'openclaw', label: 'Plugin' });
@@ -133,7 +133,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
 
   test('token isolation: Argus vs plugin, CLI cannot vouch owner, request body cannot smuggle CallerContext or channel', async () => {
     await withTempDir('olympus-l4-iso-', async (dir) => {
-      const harness = createFakeEngineHarness();
+      const harness = createFakeEngineHarness({ dataDir: dir });
       harness.approvals.set('apr-1', {
         approval_id: 'apr-1',
         kind: 'send_secure',
@@ -272,7 +272,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
       // Configure tiny wait budget and TTL via limits.yaml (non-tap limits).
       await writeFile(join(dir, 'limits.yaml'), 'SURFACE_WAIT_BUDGET_MS: 20\nASYNC_CALL_TTL_MS: 200\n', 'utf8');
       let now = 1_700_000_000_000;
-      const harness = createFakeEngineHarness();
+      const harness = createFakeEngineHarness({ dataDir: dir });
       harness.slowAnswerDelayMs = 80;
 
       const daemon = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness.deps, nowMs: () => now });
@@ -360,7 +360,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
   test('Freeze review F: file edit cannot raise privacy limits; status and doctor report unapprovedRaises until dashboard tap approves', async () => {
     await withTempDir('olympus-l4-limits-', async (dir) => {
       await writeFile(join(dir, 'limits.yaml'), 'PRIVATE_MODEL_ANSWER_FLOW_CHARS: 3000\nLIST_DEFAULT_LIMIT: 25\n', 'utf8');
-      const harness = createFakeEngineHarness();
+      const harness = createFakeEngineHarness({ dataDir: dir });
       const daemon = await startEngineDaemon({
         dataDir: dir,
         port: 0,

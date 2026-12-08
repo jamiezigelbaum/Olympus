@@ -43,7 +43,7 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
   test('claim, UV required, origin/RP ID rules, session renewal, fresh-touch, stricter-no-touch, expiry, link without session, reset', async () => {
     await withTempDir('olympus-l4-unlock-', async (dir) => {
       let now = 1_760_000_000_000;
-      const harness = createFakeEngineHarness();
+      const harness = createFakeEngineHarness({ dataDir: dir });
       harness.approvals.set('apr-touch', {
         approval_id: 'apr-touch',
         kind: 'send_secure',
@@ -254,7 +254,7 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
 
   test('phrase fallback stores salted slow hash only (never plaintext) and supports unlock + revoke', async () => {
     await withTempDir('olympus-l4-phrase-', async (dir) => {
-      const harness = createFakeEngineHarness();
+      const harness = createFakeEngineHarness({ dataDir: dir });
       const daemon = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness.deps });
       try {
         const dashTok = (await daemon.tokens.issue({ surface: 'dashboard', label: 'Dash' })).token;
