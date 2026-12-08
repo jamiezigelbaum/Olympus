@@ -27,6 +27,10 @@ const SQL_SELECT_RE =
 
 const DEFAULT_LIMITS_FALLBACK_CAP = 75;
 const UNIT_FACTORS = new Set([60, 100, 1_000, 1_024, 3_600, 86_400, 1_000_000]);
+const SQL_LEVEL_VALUES = new Set([10, 20, 30]);
+const SQL_FRAGMENT_RE =
+  /(?:^\s*(?:SELECT|EXPLAIN|VACUUM|REINDEX|ANALYZE)\b|\bLIMIT\s+(?:\d+|\?)|\bOFFSET\s+(?:\d+|\?)|\b(?:WHERE|HAVING)\s+|\b(?:ORDER|GROUP)\s+BY\s+|\b(?:INNER|LEFT|RIGHT|CROSS)?\s*JOIN\s+|\bON\s+CONFLICT\b|\bCASE\s+WHEN\b|\b(?:NOT\s+)?EXISTS\s*\(\s*SELECT\b|\b(?:snippet|bm25|coalesce|substr|count)\s*\(|^\s*(?:AND|OR)\s+[a-z_][a-z0-9_.]*\s*(?:!=|<>|<=|>=|=|<|>|\bIN\b|\bIS\b|\bLIKE\b|\bBETWEEN\b))/i;
+const SQL_CALL_METHODS = new Set(['prepare', 'exec', 'query']);
 
 export const toPosix = (p: string): string => p.split(sep).join('/');
 
@@ -470,4 +474,156 @@ export function matchedMethodReference(node: ts.Node, names: ReadonlySet<string>
     }
   }
   return null;
+}
+
+export interface SqlIntegerHit {
+  readonly text: string;
+  readonly value: number;
+  readonly line: number;
+}
+
+type SqlStringNode = ts.StringLiteral | ts.NoSubstitutionTemplateLiteral | ts.TemplateExpression;
+
+function isDirectSqlCallArg(node: SqlStringNode): boolean {
+  const parent = node.parent;
+  if (!parent || !ts.isCallExpression(parent) || parent.arguments[0] !== node) return false;
+  return ts.isPropertyAccessExpression(parent.expression) && SQL_CALL_METHODS.has(parent.expression.name.text);
+}
+
+function looksLikeSqlText(text: string): boolean {
+  return findSqlViolation(text, false) !== null || SQL_FRAGMENT_RE.test(text);
+}
+
+interface DecodedSegment {
+  readonly chars: readonly { readonly ch: string; readonly pos: number }[];
+}
+
+function decodeJsLiteralSegment(raw: string, startPos: number, isTemplate: boolean): DecodedSegment {
+  const chars: { ch: string; pos: number }[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (ch === '\\' && i + 1 < raw.length) {
+      const next = raw[i + 1]!;
+      const mapped =
+        next === 'n'
+          ? '\n'
+          : next === 'r'
+            ? '\r'
+            : next === 't'
+              ? '\t'
+              : next === "'" || next === '"' || next === '`' || next === '\\'
+                ? next
+                : !isTemplate && next === '\n'
+                  ? ''
+                  : next;
+      if (mapped.length > 0) chars.push({ ch: mapped, pos: startPos + i });
+      i += 1;
+      continue;
+    }
+    chars.push({ ch, pos: startPos + i });
+  }
+  return { chars };
+}
+
+function extractSqlSegments(sf: ts.SourceFile, node: SqlStringNode): readonly DecodedSegment[] {
+  if (ts.isStringLiteral(node)) {
+    const start = node.getStart(sf) + 1;
+    return [decodeJsLiteralSegment(sf.text.slice(start, node.getEnd() - 1), start, false)];
+  }
+  if (ts.isNoSubstitutionTemplateLiteral(node)) {
+    const start = node.getStart(sf) + 1;
+    return [decodeJsLiteralSegment(sf.text.slice(start, node.getEnd() - 1), start, true)];
+  }
+  const out: DecodedSegment[] = [];
+  const headStart = node.head.getStart(sf) + 1;
+  out.push(decodeJsLiteralSegment(sf.text.slice(headStart, node.head.getEnd() - 2), headStart, true));
+  for (const span of node.templateSpans) {
+    const litStart = span.literal.getStart(sf) + 1;
+    const litEnd = ts.isTemplateTail(span.literal) ? span.literal.getEnd() - 1 : span.literal.getEnd() - 2;
+    out.push(decodeJsLiteralSegment(sf.text.slice(litStart, litEnd), litStart, true));
+  }
+  return out;
+}
+
+const isSqlIdentOrDot = (ch: string | undefined): boolean =>
+  ch !== undefined && /[a-zA-Z0-9_.]/.test(ch);
+const isSqlNumberPrefix = (ch: string | undefined): boolean =>
+  ch !== undefined && /[a-zA-Z0-9_.$:?]/.test(ch);
+
+export function findSqlIntegerViolations(sf: ts.SourceFile, node: SqlStringNode): readonly SqlIntegerHit[] {
+  const combined = staticStringValue(node) ?? (ts.isTemplateExpression(node) ? templateSqlText(node) : '');
+  if (!isDirectSqlCallArg(node) && !looksLikeSqlText(combined)) return [];
+
+  const hits: SqlIntegerHit[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (const seg of extractSqlSegments(sf, node)) {
+    const { chars } = seg;
+    for (let i = 0; i < chars.length; i += 1) {
+      const ch = chars[i]!.ch;
+      const next = chars[i + 1]?.ch;
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i += 1;
+        }
+        continue;
+      }
+      if (inSingle) {
+        if (ch === "'") {
+          if (next === "'") i += 1;
+          else inSingle = false;
+        }
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '"') {
+          if (next === '"') i += 1;
+          else inDouble = false;
+        }
+        continue;
+      }
+      if (ch === '-' && next === '-') {
+        inLineComment = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = true;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        continue;
+      }
+      if (ch >= '0' && ch <= '9') {
+        const startIdx = i;
+        let digits = ch;
+        while (i + 1 < chars.length && chars[i + 1]!.ch >= '0' && chars[i + 1]!.ch <= '9') {
+          i += 1;
+          digits += chars[i]!.ch;
+        }
+        const prevCh = chars[startIdx - 1]?.ch;
+        const afterCh = chars[i + 1]?.ch;
+        if (isSqlNumberPrefix(prevCh) || isSqlIdentOrDot(afterCh)) continue;
+        const value = Number(digits);
+        if (Number.isInteger(value) && value > 2 && !SQL_LEVEL_VALUES.has(value)) {
+          hits.push({ text: digits, value, line: lineOf(sf, chars[startIdx]!.pos) });
+        }
+      }
+    }
+  }
+  return hits;
 }

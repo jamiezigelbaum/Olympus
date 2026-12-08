@@ -27,6 +27,7 @@ import {
   createElevatedReadScope,
   type ReadScope,
 } from '../src/types.ts';
+import { QUEUE_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
 import { registerQueueStageConformance } from './queue-stages.ts';
 
 export interface QueueConformanceHarness {
@@ -719,6 +720,30 @@ export function runQueueConformance(
           expect(noConnEntry).toBeDefined();
           expect(noConnEntry?.outcome).toBe('failed');
           expect(noConnEntry?.error).toBe('no_connector');
+        } finally {
+          await harness.cleanup?.();
+        }
+      });
+    });
+
+    test('A6: no side doors — exposes only frozen Queue methods and no db, vector index, or extra function handles', async () => {
+      await withTempDir('olympus-queue-no-side-doors-', async (dir) => {
+        const harness = await makeQueue(dir);
+        try {
+          const noopSort: SortStage = {
+            async sort() {
+              return { verdicts: [], undecided: [] };
+            },
+          };
+          const queue = harness.createQueue(
+            buildDeps(harness, {
+              sortStage: noopSort,
+              elevatedScope: makeElevatedScope('conformance-queue-no-side-doors'),
+            }),
+          );
+          assertNoSideDoors(queue, QUEUE_CONTRACT_METHODS, label);
+          const status = await queue.status();
+          expect(['idle', 'running', 'stopping', 'stopped']).toContain(status.state);
         } finally {
           await harness.cleanup?.();
         }
