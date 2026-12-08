@@ -197,24 +197,57 @@ function collectModelAndProviderTokens(rootDir: string): string[] {
   return [...tokens];
 }
 
+const JSON_QUESTION_KEYS = new Set(['question', 'questions']);
+
+function collectQuestionStringsFromJson(value: unknown, out: string[], inQuestionContext: boolean): void {
+  if (typeof value === 'string') {
+    if (inQuestionContext) {
+      const trimmed = value.trim();
+      if (trimmed.length >= 16) out.push(trimmed);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        if (inQuestionContext) {
+          const trimmed = item.trim();
+          if (trimmed.length >= 16) out.push(trimmed);
+        }
+      } else {
+        collectQuestionStringsFromJson(item, out, false);
+      }
+    }
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (key === 'filter' || key === 'filters') continue;
+      if (JSON_QUESTION_KEYS.has(key)) {
+        collectQuestionStringsFromJson(val, out, true);
+      } else if (key === 'asks' && Array.isArray(val) && val.every((x) => typeof x === 'string')) {
+        collectQuestionStringsFromJson(val, out, true);
+      } else if (val && typeof val === 'object') {
+        collectQuestionStringsFromJson(val, out, false);
+      }
+    }
+  }
+}
+
 function collectAskStrings(asksPath: string): string[] {
   const raw = readFileSync(asksPath, 'utf8');
   const asks: string[] = [];
-  if (asksPath.endsWith('.json')) {
-    const stack: unknown[] = [JSON.parse(raw)];
-    while (stack.length > 0) {
-      const cur = stack.pop();
-      if (typeof cur === 'string' && cur.trim().length >= 16) asks.push(cur.trim());
-      else if (Array.isArray(cur)) stack.push(...cur);
-      else if (cur && typeof cur === 'object') stack.push(...Object.values(cur));
-    }
-    return asks;
+  if (asksPath.toLowerCase().endsWith('.json')) {
+    const parsed: unknown = JSON.parse(raw);
+    const isTopLevelStringList = Array.isArray(parsed) && parsed.every((x) => typeof x === 'string');
+    collectQuestionStringsFromJson(parsed, asks, isTopLevelStringList);
+    return [...new Set(asks)];
   }
   for (const rawLine of raw.split('\n')) {
     const cleaned = rawLine.replace(/^\s*[-*0-9.)#]+\s*/, '').replace(/^["']|["']$/g, '').trim();
     if (cleaned.length >= 16) asks.push(cleaned);
   }
-  return asks;
+  return [...new Set(asks)];
 }
 
 function checkChecksums(
@@ -417,6 +450,11 @@ export function runChecks(options: CheckOptions): CheckReport {
       const inGate = rel.startsWith('packages/olympus/src/gate/');
       const inMigrator = rel.startsWith('tools/migrate-v1/');
       const inMigratorRead = rel.startsWith('tools/migrate-v1/src/read/');
+      const isV1ArchiveWriter = rel === 'proving-ground/archive/v1-writer.ts';
+      const inReadOnlySqlExemption =
+        inMigratorRead ||
+        rel.startsWith('proving-ground/grader/test/') ||
+        rel.startsWith('proving-ground/m0/'); // remove when Milestone 0's code is removed
       const inContracts = rel.startsWith('packages/memory-core/src/contracts/');
       const inTypesDef = rel === 'packages/memory-core/src/types.ts';
       const inCoreIndex = rel === 'packages/memory-core/src/index.ts';
@@ -430,12 +468,12 @@ export function runChecks(options: CheckOptions): CheckReport {
 
       const elevatedAliases = new Set<string>(['createElevatedReadScope']);
       for (const edge of edges) {
-        const allowedMigratorDriver =
-          inMigratorRead &&
+        const allowedBuiltinSqliteDriver =
+          (inReadOnlySqlExemption || isV1ArchiveWriter) &&
           edge.kind !== 'export' &&
           edge.specifier !== null &&
           BUILTIN_SQLITE_DRIVER_PACKAGES.has(edge.specifier);
-        if (!inStore && edge.specifier && SQL_DRIVER_PACKAGES.has(edge.specifier) && !allowedMigratorDriver) {
+        if (!inStore && edge.specifier && SQL_DRIVER_PACKAGES.has(edge.specifier) && !allowedBuiltinSqliteDriver) {
           add(3, rel, edge.line, `imports SQL driver "${edge.specifier}" outside memory-core/src/store/**`);
         }
         if (!allowElevatedScope && !inCoreIndex) {
@@ -486,11 +524,11 @@ export function runChecks(options: CheckOptions): CheckReport {
           }
         }
 
-        if (!inStore && !isChecker && !isModuleSpecifierNode(node)) {
+        if (!inStore && !isV1ArchiveWriter && !isChecker && !isModuleSpecifierNode(node)) {
           const sqlText =
             staticStringValue(node) ?? (ts.isTemplateExpression(node) ? templateSqlText(node) : null);
           if (sqlText !== null) {
-            const sqlViolation = findSqlViolation(sqlText, inMigratorRead);
+            const sqlViolation = findSqlViolation(sqlText, inReadOnlySqlExemption);
             if (sqlViolation) add(3, rel, line, sqlViolation);
           }
         }

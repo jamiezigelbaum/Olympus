@@ -21,7 +21,7 @@ export const SQL_DRIVER_PACKAGES = new Set([
 const SQL_MUTATING_RE =
   /^(?:WITH\s+(?:RECURSIVE\s+)?[a-z_][a-z0-9_]*\s+AS\s*\([\s\S]*\)\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b|INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO\s+|REPLACE\s+INTO\s+|UPDATE\s+(?:OR\s+[A-Z]+\s+)?[a-z_"`\[][a-z0-9_."`\[\]]*\s+SET\s+|DELETE\s+FROM\s+|CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?(?:UNIQUE\s+|VIRTUAL\s+)?(?:TABLE|INDEX|VIEW|TRIGGER)\s+|ALTER\s+TABLE\s+|DROP\s+(?:TABLE|INDEX|VIEW|TRIGGER)\s+|ATTACH\s+(?:DATABASE\s+(?:'[^']*'|"[^"]*"|\S+)|(?:'[^']*'|"[^"]*"|\S+)\s+AS\s+[a-z_"`\[]))/i;
 const SQL_PRAGMA_RE = /^PRAGMA\s+[a-z_][a-z0-9_]*/i;
-const SQL_ALLOWED_MIGRATOR_PRAGMA_RE = /^PRAGMA\s+query_only(?:\s*=\s*(?:ON|1|TRUE))?$/i;
+const SQL_ALLOWED_READONLY_PRAGMA_RE = /^PRAGMA\s+query_only(?:\s*=\s*(?:ON|1|TRUE))?$/i;
 const SQL_SELECT_RE =
   /^(?:SELECT\s+[\s\S]+?\s+FROM\s+|SELECT\s+\d+\s*$|WITH\s+(?:RECURSIVE\s+)?[a-z_][a-z0-9_]*\s+AS\s*\([\s\S]*\)\s*SELECT\b)/i;
 
@@ -439,13 +439,13 @@ export function findSqlViolation(text: string, allowReadOnly: boolean): string |
   for (const stmt of splitSqlStatements(text)) {
     if (SQL_MUTATING_RE.test(stmt)) {
       return allowReadOnly
-        ? 'disallowed SQL statement in tools/migrate-v1/src/read/** (only SELECT and PRAGMA query_only are allowed)'
+        ? 'disallowed SQL statement in read-only SQLite exemption (only SELECT and PRAGMA query_only are allowed)'
         : 'SQL statement found outside memory-core/src/store/**';
     }
     if (SQL_PRAGMA_RE.test(stmt)) {
-      if (allowReadOnly && SQL_ALLOWED_MIGRATOR_PRAGMA_RE.test(stmt)) continue;
+      if (allowReadOnly && SQL_ALLOWED_READONLY_PRAGMA_RE.test(stmt)) continue;
       return allowReadOnly
-        ? 'disallowed PRAGMA in tools/migrate-v1/src/read/** (only PRAGMA query_only is allowed)'
+        ? 'disallowed PRAGMA in read-only SQLite exemption (only PRAGMA query_only is allowed)'
         : 'SQL statement found outside memory-core/src/store/**';
     }
     if (SQL_SELECT_RE.test(stmt)) {
