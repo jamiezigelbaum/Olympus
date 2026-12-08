@@ -1,0 +1,115 @@
+// Queue contract (Plan 3.2, 9, R9, P12, P14, L0 Amendment 2).
+// Interfaces only. Implemented by lane L11 (`memory-core/src/queue/`).
+//
+// Invariants:
+// - Only the queue holds the Store for derived background work.
+// - The queue reads pending items using the single elevated ReadScope minted by the gate at startup
+//   (never minting a scope itself), hands item text to SortStage, and writes verdicts through
+//   Store.recordJudgeVerdict() with the hash it read.
+// - stop() resolves only after all in-flight writes have settled.
+// - status() returns content-free counts only.
+// - requestFreshness() reports per source and never throws for one source's failure.
+// - ModelCallError(kind: 'cancelled') re-queues work without recording a failure.
+// - Repeatedly failing items park in work_failures at WORK_MAX_ATTEMPTS.
+
+import type { ConnectorRegistryView } from '../connectors/registry.ts';
+import type { Limits } from '../limits.ts';
+import type { ItemFilter, ReadScope, WorkStage } from '../types.ts';
+import type { Connector } from './connector.ts';
+import type { CredentialStore } from './credential-store.ts';
+import type { Extractor } from './extractor.ts';
+import type { ModelRouter } from './model-provider.ts';
+import type { SecretScreen } from './secret-screen.ts';
+import type { SortStage } from './sort-stage.ts';
+import type { Store } from './store.ts';
+import type { VectorIndex } from './vector-index.ts';
+
+export interface FreshnessRequestOptions {
+  readonly signal?: AbortSignal;
+  /** Max wait before returning timed_out while sync finishes in the background; defaults to limits.ON_ASK_FRESHNESS_WAIT_MS. */
+  readonly waitBudgetMs?: number;
+  /** Bypass ON_ASK_FRESHNESS_MIN_AGE_MS (e.g. explicit owner "Sync now"). */
+  readonly force?: boolean;
+}
+
+export type SourceFreshnessOutcome =
+  | 'fresh'
+  | 'synced'
+  | 'timed_out'
+  | 'failed'
+  | 'cap_reached'
+  | 'skipped';
+
+export interface SourceFreshnessEntry {
+  readonly source: string;
+  readonly part: string;
+  readonly account_id: string | null;
+  readonly outcome: SourceFreshnessOutcome;
+  readonly items_emitted: number;
+  readonly checked_at: number;
+  readonly error?: string;
+}
+
+export interface FreshnessReport {
+  readonly sources: readonly SourceFreshnessEntry[];
+  /** True when every targeted source ended in 'fresh', 'synced', or 'skipped'. */
+  readonly all_fresh: boolean;
+}
+
+export interface QueueStageCounts {
+  readonly pending: number;
+  readonly in_flight: number;
+  readonly retrying: number;
+  readonly parked: number;
+}
+
+export type QueueState = 'idle' | 'running' | 'stopping' | 'stopped';
+
+/** Content-free queue counts; never carries item bodies, titles, senders, or content snippets. */
+export interface QueueStatus {
+  readonly state: QueueState;
+  readonly stages: Readonly<Record<WorkStage, QueueStageCounts>>;
+  readonly in_flight_writes: number;
+  readonly active_syncs: number;
+  readonly total_pending: number;
+  readonly total_parked: number;
+  readonly preempted_count: number;
+}
+
+export interface Queue {
+  start(): Promise<void>;
+  /** Stops scheduling new work and resolves only once all in-flight writes have settled. */
+  stop(): Promise<void>;
+  /** Checks on_ask freshness for sources matching `filter`; reports per source and never throws for one source's failure. */
+  requestFreshness(
+    filter?: ItemFilter,
+    options?: FreshnessRequestOptions,
+  ): Promise<FreshnessReport>;
+  /** Returns content-free counts across all derived queue stages and active syncs. */
+  status(): Promise<QueueStatus>;
+}
+
+/**
+ * Dependency injection shape for composing Queue at engine startup (no singletons).
+ * `elevatedScope` must be a gate-minted ReadScope (verified via `assertMintedReadScope`).
+ */
+export interface QueueDeps {
+  readonly store: Store;
+  readonly models: ModelRouter;
+  readonly vectorIndex: VectorIndex;
+  readonly extractors: readonly Extractor[];
+  readonly sortStage: SortStage;
+  readonly secretScreen: SecretScreen;
+  readonly connectorRegistry: ConnectorRegistryView;
+  readonly credentialStore: CredentialStore;
+  readonly limits: Limits;
+  readonly elevatedScope: ReadScope;
+  /** Optional in-process Connector instances matched by `descriptor.sourceId` for scheduled and on_ask syncs. */
+  readonly connectors?: readonly Connector[];
+  /** Active chunker + embedding index version for pending embed selection. */
+  readonly activeIndexVersion?: string;
+  /** Optional injectable clock (epoch ms); defaults to Date.now. */
+  readonly nowMs?: () => number;
+}
+
+export type CreateQueue = (deps: QueueDeps) => Queue;
