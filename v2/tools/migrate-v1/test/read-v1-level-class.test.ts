@@ -144,25 +144,33 @@ for (const [kind, finding] of [
   test(`settlement keeps the most restrictive signal from ${finding} in every record order`, () => {
     const failures: string[] = [];
     for (const { id, base, additions } of scenarios.filter(({ id }) => id.startsWith(`${kind}-`))) {
-      const before = settled.get(`class-base-${id}`)!.settlement.tier;
-      if (before !== highest(base)) failures.push(`${id} baseline: expected ${highest(base)}, saw ${before}`);
+      const before = settled.get(`class-base-${id}`)!.settlement;
+      if (before.tier !== highest(base)) {
+        failures.push(`${id} baseline: expected ${highest(base)}, saw ${before.tier}`);
+      }
 
       const expected = highest([...base, ...additions]);
       const prefixes = additions.map((addition, index) => {
-        const tier = settled.get(`class-added-${index}-${id}`)!.settlement.tier;
+        const after = settled.get(`class-added-${index}-${id}`)!.settlement;
         const minimum = highest([...base, addition]);
-        if (tier !== minimum || tier < before) {
-          failures.push(`${id} added ${index}: expected ${minimum}, saw ${tier} (before ${before})`);
+        const settlesHold = before.rejudge_pending && before.tier === LEVEL_SECURE && !after.rejudge_pending;
+        if (after.tier !== minimum || (after.tier < before.tier && !settlesHold)) {
+          failures.push(`${id} added ${index}: expected ${minimum}, saw ${after.tier} (before ${before.tier})`);
         }
-        return tier;
+        return after;
       });
       for (const ordering of ['full', 'reversed', 'shuffled']) {
         const { item, settlement } = settled.get(`class-${ordering}-${id}`)!;
-        if (settlement.tier !== expected || prefixes.some((tier) => settlement.tier < tier)) {
-          failures.push(`${id} ${ordering}: expected ${expected}, saw ${settlement.tier} (after ${prefixes.join(', ')})`);
+        const lowersSettled = prefixes.some(({ tier, rejudge_pending }) => settlement.tier < tier &&
+          !(rejudge_pending && tier === LEVEL_SECURE && !settlement.rejudge_pending));
+        if (settlement.tier !== expected || lowersSettled) {
+          failures.push(`${id} ${ordering}: expected ${expected}, saw ${settlement.tier} (after ${prefixes.map(({ tier }) => tier).join(', ')})`);
         }
-        if (expected === LEVEL_SECRET && (item.body_text !== null || settlement.chunks.length || !settlement.secret_tombstone)) {
-          failures.push(`${id} ${ordering}: expected a Secret tombstone without body or chunks`);
+        if (expected === LEVEL_SECRET && (
+          item.body_text != null || item.title != null || item.canonical_url != null ||
+          item.conversation_external_id != null || settlement.chunks.length || !settlement.secret_tombstone
+        )) {
+          failures.push(`${id} ${ordering}: expected a Secret tombstone without body, names or chunks`);
         }
       }
     }
@@ -170,12 +178,16 @@ for (const [kind, finding] of [
   });
 }
 
-for (const body of ['short', 'long']) {
-  test(`adding the first low ledger signal never lowers a pending item with a ${body} body`, () => {
+for (const [body, tier, pending] of [
+  ['short', LEVEL_PRIVATE, false],
+  ['long', LEVEL_SECURE, true],
+] as const) {
+  test(`the first low ledger signal settles a Secure hold only when complete for the ${body} body`, () => {
     const before = settled.get(`class-missing-ledger-${body}`)!.settlement;
     const after = settled.get(`class-added-ledger-${body}`)!.settlement;
     expect(before.tier).toBe(LEVEL_SECURE);
     expect(before.rejudge_pending).toBe(true);
-    expect(after.tier).toBeGreaterThanOrEqual(before.tier);
+    expect(after.tier).toBe(tier);
+    expect(after.rejudge_pending).toBe(pending);
   });
 }

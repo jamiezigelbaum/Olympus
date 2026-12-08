@@ -408,6 +408,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, and lead must-hold
     expect(secInt.item.body_text).toBeNull();
     expect(secInt.item.title).toBeNull();
     expect(secInt.item.canonical_url).toBeNull();
+    expect(secInt.item.conversation_external_id ?? null).toBeNull();
     expect(secInt.item.folder_external_ids).toBeUndefined();
     expect(secInt.settle.chunks).toHaveLength(0);
     expect(secInt.batch.batch.conversations?.some((c) => c.external_id === 'conv-sec-hidden' || c.title.includes('TOP SECRET'))).toBe(false);
