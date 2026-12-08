@@ -15,9 +15,12 @@
     "check:boundaries": "bun scripts/check-boundaries.ts",
     "check:boundaries:self-test": "bun scripts/check-boundaries.ts --self-test",
     "test:bun": "bun test",
-    "test:node": "find packages connectors tools proving-ground -name '*.test.ts' 2>/dev/null | sort | xargs node --test"
+    "test:node": "find packages connectors tools proving-ground -name '*.test.ts' 2>/dev/null | sort | xargs node --test",
+    "format": "biome format --write .",
+    "format:check": "biome format ."
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^22.15.0",
     "typescript": "^5.9.3"

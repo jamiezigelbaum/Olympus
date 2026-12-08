@@ -142,6 +142,14 @@ export const DEFAULT_LIMITS = {
   SYNC_INTERVAL_DAILY_MS: 86_400_000,
   // 66. The longest stretch of audio given to one transcribe call; a starting value tuned on the proving ground (seconds only; freeze review M)
   AUDIO_CHUNK_MAX_SECONDS: 600,
+  // 67. Stall timer: silence from sending a model request to the first byte of its response (10 min; a starting value, tuned on the proving ground)
+  MODEL_FIRST_BYTE_STALL_MS: 600_000,
+  // 68. How long a trust check that rests on a provider's own list stays good before it is run again (10 min)
+  MODEL_TRUST_RECHECK_MS: 600_000,
+  // 69. Interval between health checks while a local model server starts
+  LOCAL_MODEL_START_POLL_MS: 1_000,
+  // 71. How long the credential store waits on the operating system's keyring command before it reports the keyring as not answering (Amendment 12)
+  KEYRING_COMMAND_STALL_MS: 15_000,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;
@@ -220,8 +228,14 @@ export function mergeLimitsOverrides(
     }
   }
   if (approvedRaises !== undefined) {
-    if (approvedRaises === null || typeof approvedRaises !== 'object' || Array.isArray(approvedRaises)) {
-      throw new Error('approvedRaises must be a mapping of limit names to non-negative integer values');
+    if (
+      approvedRaises === null ||
+      typeof approvedRaises !== 'object' ||
+      Array.isArray(approvedRaises)
+    ) {
+      throw new Error(
+        'approvedRaises must be a mapping of limit names to non-negative integer values',
+      );
     }
   }
 
@@ -278,13 +292,15 @@ export function mergeLimitsOverrides(
   }
 
   const values = Object.freeze(merged) as Limits;
-  const entries: ResolvedLimitEntry[] = (Object.keys(DEFAULT_LIMITS) as LimitName[]).map((name) => ({
-    name,
-    value: values[name],
-    defaultValue: DEFAULT_LIMITS[name],
-    overridden: name in appliedOverrides,
-    requiresOwnerTapToRaise: OWNER_TAP_TO_RAISE_LIMITS.has(name),
-  }));
+  const entries: ResolvedLimitEntry[] = (Object.keys(DEFAULT_LIMITS) as LimitName[]).map(
+    (name) => ({
+      name,
+      value: values[name],
+      defaultValue: DEFAULT_LIMITS[name],
+      overridden: name in appliedOverrides,
+      requiresOwnerTapToRaise: OWNER_TAP_TO_RAISE_LIMITS.has(name),
+    }),
+  );
 
   return {
     values,
