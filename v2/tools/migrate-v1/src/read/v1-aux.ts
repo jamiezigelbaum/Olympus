@@ -1,13 +1,16 @@
 // Read-only readers for v1 auxiliary data: owner rules, people corrections, extraction/OCR jobs, and X folders.
 
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, relative, resolve } from 'node:path';
 import { LEVEL_PRIVATE, type OwnerRuleTargetKind, type UpsertOwnerRuleInput } from '@olympus/memory-core';
 import { mapV1LedgerTier } from './v1-levels.ts';
-import { tableExists, withV1Db } from './v1-sql.ts';
+import { inferHomeFromV1DataDir } from './v1-sources.ts';
+import { columnExists, readV1TextFile, tableExists, withV1Db } from './v1-sql.ts';
 
 export type V1RuleMatchKind = 'pathPrefix' | 'folderKey' | 'chat' | 'label' | 'sender' | 'source';
 export interface MigratedOwnerRule { readonly id: string; readonly source: string | null; readonly strength: 'prior' | 'force'; readonly match: { readonly kind: V1RuleMatchKind; readonly value: string }; readonly ruleInput: UpsertOwnerRuleInput; }
+export interface V1OwnerRulesOptions { readonly ownerConfigDir?: string; readonly homeDir?: string; }
 export interface V1PersonRecord { readonly personId: string; readonly displayName: string; readonly isOwner: boolean; }
 export interface V1IdentityRecord { readonly identityKey: string; readonly provider: string; readonly senderId: string | null; readonly senderLabel: string | null; readonly keys: readonly string[]; readonly names: readonly string[]; readonly isOwner: boolean; readonly personId: string; readonly linkReason: string | null; }
 export interface V1ContactCardRecord { readonly cardId: string; readonly name: string | null; readonly keys: readonly string[]; }
@@ -17,26 +20,32 @@ export interface V1ExtractionInfo { readonly status: string; readonly error: str
 
 const MATCH_TO_TARGET: Readonly<Record<V1RuleMatchKind, OwnerRuleTargetKind>> = { pathPrefix: 'folder', folderKey: 'folder', chat: 'conversation', label: 'label', sender: 'person', source: 'source' };
 const parseJsonStrings = (raw: string | null): string[] => { if (!raw) return []; try { const p = JSON.parse(raw); return Array.isArray(p) ? p.filter((x): x is string => typeof x === 'string') : []; } catch { return []; } };
+const isInsideDir = (child: string, parent: string): boolean => { const rel = relative(resolve(parent), resolve(child)); return rel === '' || (!rel.startsWith('..') && !rel.startsWith('/')); };
 
 function parseRuleMatch(raw: unknown): MigratedOwnerRule['match'] | null {
   if (!raw || typeof raw !== 'object') return null;
   const rec = raw as Record<string, unknown>;
-  if (typeof rec.kind === 'string' && typeof rec.value === 'string' && rec.kind in MATCH_TO_TARGET) return { kind: rec.kind as V1RuleMatchKind, value: rec.value };
+  if (typeof rec.kind === 'string' && typeof rec.value === 'string' && Object.hasOwn(MATCH_TO_TARGET, rec.kind)) return { kind: rec.kind as V1RuleMatchKind, value: rec.value };
   for (const kind of Object.keys(MATCH_TO_TARGET) as V1RuleMatchKind[]) if (typeof rec[kind] === 'string' && rec[kind].trim()) return { kind, value: rec[kind] };
   return null;
 }
 
-export function readV1OwnerRules(dataDir: string): MigratedOwnerRule[] {
-  const filePath = [join(dataDir, 'olympus-config', 'tier-rules.json'), join(dataDir, 'tier-rules.json')].find(existsSync);
+export function readV1OwnerRules(dataDir: string, options: V1OwnerRulesOptions = {}): MigratedOwnerRule[] {
+  const cands: string[] = [...(options.ownerConfigDir ? [join(options.ownerConfigDir, 'tier-rules.json')] : []), join(dataDir, 'olympus-config', 'tier-rules.json'), join(dataDir, 'tier-rules.json')];
+  const inf = inferHomeFromV1DataDir(dataDir);
+  if (inf) { const p = [join(inf.home, '.olympus', 'tier-rules.json'), join(inf.home, '.config', 'olympus', 'tier-rules.json')]; cands.push(...(inf.standaloneLinux ? p.reverse() : p)); }
+  const home = options.homeDir ?? homedir();
+  if (options.homeDir || (home && isInsideDir(dataDir, home))) cands.push(join(home, '.olympus', 'tier-rules.json'), join(home, '.config', 'olympus', 'tier-rules.json'));
+  const filePath = cands.find(existsSync);
   if (!filePath) return [];
-  const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { rules?: unknown[] };
+  const parsed = JSON.parse(readV1TextFile(filePath)) as { rules?: unknown[] };
   if (!Array.isArray(parsed.rules)) return [];
   const out: MigratedOwnerRule[] = [];
   for (const entry of parsed.rules) {
     if (!entry || typeof entry !== 'object') continue;
-    const r = entry as Record<string, unknown>; const match = parseRuleMatch(r.match);
+    const r = entry as Record<string, unknown>, match = parseRuleMatch(r.match);
     if (typeof r.id !== 'string' || typeof r.tier !== 'string' || !match) continue;
-    const tier = mapV1LedgerTier(r.tier); const strength = r.strength === 'force' ? 'force' : 'prior'; const source = typeof r.source === 'string' ? r.source : null;
+    const tier = mapV1LedgerTier(r.tier), strength = r.strength === 'force' ? 'force' : 'prior', source = typeof r.source === 'string' ? r.source : null;
     out.push({ id: r.id, source, strength, match, ruleInput: { id: r.id, target_kind: MATCH_TO_TARGET[match.kind], target_id: match.value, rule_kind: 'tier', tier, value_json: JSON.stringify({ strength, v1_match_kind: match.kind, ...(source ? { v1_source: source } : {}) }), source_origin: 'migrator' } });
   }
   return out;
@@ -47,14 +56,10 @@ export function matchesForceLowestOwnerRule(
   item: { readonly provider: string; readonly locatorUri: string | null; readonly senderLabel: string | null; readonly senderId: string | null; readonly folderKeys: readonly string[]; readonly labels: readonly string[] },
 ): boolean {
   for (const r of rules) {
-    if (r.strength !== 'force' || r.ruleInput.tier !== LEVEL_PRIVATE) continue;
-    if (r.source && r.source.toLowerCase() !== item.provider.toLowerCase()) continue;
+    if (r.strength !== 'force' || r.ruleInput.tier !== LEVEL_PRIVATE || (r.source && r.source.toLowerCase() !== item.provider.toLowerCase())) continue;
     const val = r.match.value.trim().toLowerCase();
     if (r.match.kind === 'source' && val === item.provider.toLowerCase()) return true;
-    if (r.match.kind === 'pathPrefix' && item.locatorUri) {
-      const pfx = val.replace(/\/+$/, ''); const loc = item.locatorUri.trim().toLowerCase();
-      if (loc === pfx || loc.startsWith(`${pfx}/`)) return true;
-    }
+    if (r.match.kind === 'pathPrefix' && item.locatorUri) { const pfx = val.replace(/\/+$/, ''), loc = item.locatorUri.trim().toLowerCase(); if (loc === pfx || loc.startsWith(`${pfx}/`)) return true; }
     if ((r.match.kind === 'folderKey' || r.match.kind === 'chat') && item.folderKeys.some((k) => k.toLowerCase() === val)) return true;
     if (r.match.kind === 'label' && item.labels.some((l) => l.toLowerCase() === val)) return true;
     if (r.match.kind === 'sender') {
@@ -80,15 +85,21 @@ export function readV1People(dataDir: string): MigratedPeopleData {
 }
 
 export function readV1ExtractionJobs(dataDir: string): Map<string, V1ExtractionInfo> {
-  const out = new Map<string, V1ExtractionInfo>();
-  const dbPath = join(dataDir, 'file-extraction-jobs.sqlite');
+  const out = new Map<string, V1ExtractionInfo>(), dbPath = join(dataDir, 'file-extraction-jobs.sqlite');
   if (!existsSync(dbPath)) return out;
   return withV1Db(dbPath, (db) => {
     if (!tableExists(db, 'extraction_jobs')) return out;
     const art = new Map<string, string>();
-    if (tableExists(db, 'extraction_artifacts')) for (const a of db.all<{ job_id: string; text_preview: string | null }>('SELECT job_id, text_preview FROM extraction_artifacts')) if (a.text_preview) art.set(a.job_id, a.text_preview);
-    for (const j of db.all<{ job_id: string; provider: string; provider_item_id: string; status: string; error: string | null }>('SELECT job_id, provider, provider_item_id, status, error FROM extraction_jobs')) {
-      out.set(`${j.provider}\0${j.provider_item_id}`, { status: j.status, error: j.error, ocrText: art.get(j.job_id) ?? null });
+    if (tableExists(db, 'extraction_artifacts') && columnExists(db, 'extraction_artifacts', 'text_preview')) {
+      for (const a of db.all<{ job_id: string; text_preview: string | null }>('SELECT job_id, text_preview FROM extraction_artifacts')) if (a.text_preview) art.set(a.job_id, a.text_preview);
+    }
+    const errCol = columnExists(db, 'extraction_jobs', 'last_error_kind') ? 'last_error_kind' : columnExists(db, 'extraction_jobs', 'error') ? 'error' : 'NULL';
+    const scopeCol = columnExists(db, 'extraction_jobs', 'account_scope') ? 'account_scope' : 'NULL';
+    const orderBy = columnExists(db, 'extraction_jobs', 'updated_at') ? ' ORDER BY updated_at ASC' : '';
+    for (const j of db.all<{ job_id: string; provider: string; account_scope: string | null; provider_item_id: string; status: string; err: string | null }>(`SELECT job_id, provider, ${scopeCol} AS account_scope, provider_item_id, status, ${errCol} AS err FROM extraction_jobs${orderBy}`)) {
+      const info: V1ExtractionInfo = { status: j.status, error: j.err, ocrText: art.get(j.job_id) ?? null };
+      if (j.account_scope) out.set(`${j.provider}\0${j.account_scope}\0${j.provider_item_id}`, info);
+      out.set(`${j.provider}\0${j.provider_item_id}`, info);
     }
     return out;
   });
