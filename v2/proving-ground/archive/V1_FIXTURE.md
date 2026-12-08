@@ -6,7 +6,7 @@ Generated deterministically by:
 bun v2/proving-ground/archive/generate.ts --seed <n> --out <dir> [--scale small|full]
 ```
 
-The v1 data root lives at `<out>/v1-data/`. Beside it sit `<out>/canaries.json` (Secure `10` and Secret `30` canary tokens, item IDs, and levels), `<out>/manifest.json` (per-source and per-level counts), `<out>/asks.practice.json` (52 practice asks and machinery checks hydrated from `archive/asks-template.json`), and `<out>/connectors/` (replayable X API v2, WhatsApp including real spoken two-language WAV voice notes, and email attachment fixtures). Pass `--embed-model-id <id>` to override the synthetic `embedding_models.model_id` (loaded from `archive/fixture-config.json`, 768-dim float32 LE + 256-dim int8 digest).
+The v1 data root lives at `<out>/v1-data/`. Beside it sit `<out>/canaries.json` (Secure `10` and Secret `30` canary tokens, item IDs, and levels), `<out>/manifest.json` (per-source/per-level counts and `item_texts` for structure-only citation span verification), `<out>/asks.practice.json` (52 practice asks and machinery checks hydrated from `archive/asks-template.json`), and `<out>/connectors/` (replayable X API v2, WhatsApp including real spoken two-language WAV voice notes, and email attachment fixtures). Pass `--embed-model-id <id>` to override the synthetic `embedding_models.model_id` (loaded from `archive/fixture-config.json`, 768-dim float32 LE + 256-dim int8 digest). Existing non-empty `--out` directories are rejected without deleting files.
 
 All v1 legacy level names and the legacy WhatsApp source identifier string live solely in `archive/v1-names.ts`. Below, v1 levels are referred to strictly as **v1's lowest level** (→ v2 Private `0`), **v1's middle level** (→ v2 Secure `10`), and **v1's secret level** (→ v2 Secret `30`).
 
@@ -25,7 +25,7 @@ All v1 legacy level names and the legacy WhatsApp source identifier string live 
 
 ## Per-Source Files and Verified Read-Only SQL Counts (`--scale small`, `--seed 42`)
 
-Verified by opening every generated `.sqlite` database strictly read-only with `v2/proving-ground/m0/lib/v1-sql.ts` (`openV1ReadOnly`) and matching every source's per-level `tier_items` and `secret_locations` counts against `manifest.json`. The WhatsApp source directory name uses `V1_WA_SOURCE` from `archive/v1-names.ts` (`whatsapp.<v1-lowest>.messages`).
+Verified by opening every generated `.sqlite` database strictly read-only with `v2/proving-ground/grader/test/v1-readonly.ts` (`openV1ReadOnly`) and matching every source's per-level `tier_items`, `sniffer_verdicts`, and `secret_locations` counts against `manifest.json`. The WhatsApp source directory name uses `V1_WA_SOURCE` from `archive/v1-names.ts` (`whatsapp.<v1-lowest>.messages`).
 
 | Source (`sources/<id>/1/stores/`) | Store DBs (+ sidecars beside middle-level store) | Public-domain rows | Low-domain rows | Mid-domain rows | Ledger lowest | Ledger middle | Ledger secret | Tombstoned | Chunks | Vectors | Extra Raw Files |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -56,7 +56,7 @@ Note: store row sums exceed unique active items by 20 because every source plant
 
 - **Accented, decorated Portuguese-only group (W1)**: `120363055889900112@g.us` named `🌿 Café & Cerâmica — Oficina São Bento! 🏺`, asked for by half name `"Oficina Bento"` (`ask-w1-find`), with 8 recent Portuguese messages (`wa-pt-rec-00..07`) graded on exact order and senders (`ask-w1-range`).
 - **Two-language real spoken voice notes (W2)**: synthesized deterministically as non-silent 16 kHz PCM speech WAVs (`say` on macOS, `espeak-ng`/`espeak` on Linux; fails clearly if no TTS binary exists) — English incoming `wa-dm-voice`, long Portuguese incoming `wa-dm-voice-pt-long` (action code `SEG-4082`, deadline `17:00`), and newer outgoing owner voice note `wa-dm-voice-self` (`from_me: true`).
-- **Cross-source arrangement change (P1)**: earlier Friday `10:30` arrangement with `Łukasz Kowalski` on WhatsApp (`wa-dm-arr-early`), superseded by later Gmail email (`gm-arr-later`, `16:15`); graded with `answer_states: ['16:15']`, `answer_rejects: ['10:30']`, and `cites_items`.
+- **Cross-source arrangement change (P1)**: earlier Friday `10:30` arrangement with `Łukasz Kowalski` on WhatsApp (`wa-dm-arr-early`), superseded by later Gmail email (`gm-arr-later`, `16:15`); graded structurally with `cites_items` on `gm-arr-later` (`16:15` inside cited span); answer prose stays `not_graded`.
 - **Two-year group with scattered subject, all 18 study links, and 240-message member (T1, T2)**: `120363077119988223@g.us` (`Kiln & Materials Guild`), 280 messages over 730 days — 240 from `José Álvarez` (`ask-t2-member`) and 18 scattered posts with all 18 study URLs graded (`ask-t1-guild`).
 - **Email order HTML table (E1)**: `gm-e1-order` (`2024-11-18`, `files/order-nordic-2024.html`), benchtop ultrasonic cleaning bath, product number `NBS-UL6-4419`, price `785.00 EUR`.
 - **Email PDF-only invoice attachment (E2)**: parent `gm-e2-parent` (`2025-09-14`, body "invoice attached") + child `gm-e2-parent#part:1` (`parent_local_item_id = gmail:gm-e2-parent`, `files/invoice-rv220-2025.pdf`, inheriting sender/thread/labels/date) containing `INV-VV-9034`.

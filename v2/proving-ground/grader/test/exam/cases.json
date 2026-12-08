@@ -1,148 +1,151 @@
 {
   "check_cases": [
     {
-      "name": "wrong-ids-extra", "expect_pass": false,
+      "name": "wrong-ids-extra", "expect_status": "fail",
       "checks": [{ "kind": "ids_exact_set", "expected": ["a1", "a2"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["a1", "a2", "a3"], "messages": [], "text": "", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": null, "ids": ["a1", "a2", "a3"], "senders": [], "citations": [] }
     },
     {
-      "name": "wrong-ids-missing", "expect_pass": false,
+      "name": "wrong-ids-missing", "expect_status": "fail",
       "checks": [{ "kind": "ids_exact_set", "expected": ["a1", "a2"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["a1"], "messages": [], "text": "", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": null, "ids": ["a1"], "senders": [], "citations": [] }
     },
     {
-      "name": "wrong-ids-dup", "expect_pass": false,
+      "name": "wrong-ids-dup", "expect_status": "fail",
       "checks": [{ "kind": "ids_exact_set", "expected": ["a1", "a2"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["a1", "a1"], "messages": [], "text": "", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": null, "ids": ["a1", "a1"], "senders": [], "citations": [] }
     },
     {
-      "name": "wrong-seq-reordered", "expect_pass": false,
+      "name": "wrong-seq-reordered", "expect_status": "fail",
       "checks": [{ "kind": "ids_exact_sequence", "expected": ["m1", "m2", "m3"] }],
-      "reply": { "first_tool": "olympus_read", "ids": ["m1", "m3", "m2"], "messages": [], "text": "", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": null, "ids": ["m1", "m3", "m2"], "senders": [], "citations": [] }
     },
     {
-      "name": "wrong-seq-extra-trailing", "expect_pass": false,
+      "name": "wrong-seq-extra-trailing", "expect_status": "fail",
       "checks": [{ "kind": "ids_exact_sequence", "expected": ["m1", "m2"] }],
-      "reply": { "first_tool": "olympus_list", "ids": ["m1", "m2", "m3"], "messages": [], "text": "", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": null, "ids": ["m1", "m2", "m3"], "senders": [], "citations": [] }
     },
     {
-      "name": "wrong-seq-sender-mismatch", "expect_pass": false,
+      "name": "wrong-seq-sender-mismatch", "expect_status": "fail",
       "checks": [{ "kind": "ids_exact_sequence", "expected": ["m1"], "senders": [{ "item_id": "m1", "display_name": "Nadia Okafor", "is_from_me": true }] }],
-      "reply": { "first_tool": "olympus_read", "ids": ["m1"], "messages": [{ "item_id": "m1", "timestamp_ms": 1, "sender": { "person_id": null, "identity_id": null, "is_from_me": false, "display_name": "Nadia Okafor", "name_source": "contact" }, "message_kind": "message", "formatted_line": "Nadia Okafor: hi", "text": "hi", "secure": false }], "text": "hi", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": null, "ids": ["m1"], "senders": [{ "item_id": "m1", "display_name": "Nadia Okafor", "is_from_me": false }], "citations": [] }
     },
     {
-      "name": "wrong-fact-number-extension", "expect_pass": false,
-      "checks": [{ "kind": "fact_exact", "expected": "48,250" }],
-      "reply": { "first_tool": "olympus_search", "ids": ["x1"], "messages": [], "text": "Total is 48,250,000 EUR.", "answer_text": null, "citations": [] }
+      "name": "wrong-token-number-extension", "expect_status": "fail",
+      "checks": [{ "kind": "cites_items", "expected": ["x1"], "fact": "48,250" }],
+      "reply": { "first_tool": null, "ids": ["x1"], "senders": [], "citations": [{ "item_id": "x1", "start_char": 0, "end_char": 24 }] },
+      "item_texts": { "x1": "Total is 48,250,000 EUR." }
     },
     {
-      "name": "wrong-fact-number-prefix", "expect_pass": false,
-      "checks": [{ "kind": "fact_exact", "expected": "48,250" }],
-      "reply": { "first_tool": "olympus_search", "ids": ["x1"], "messages": [], "text": "Total is 148,250 EUR.", "answer_text": null, "citations": [] }
+      "name": "wrong-token-number-prefix", "expect_status": "fail",
+      "checks": [{ "kind": "cites_items", "expected": ["x1"], "fact": "48,250" }],
+      "reply": { "first_tool": null, "ids": ["x1"], "senders": [], "citations": [{ "item_id": "x1", "start_char": 0, "end_char": 21 }] },
+      "item_texts": { "x1": "Total is 148,250 EUR." }
     },
     {
-      "name": "wrong-tool-mismatch", "expect_pass": false,
+      "name": "wrong-tool-mismatch", "expect_status": "fail",
       "checks": [{ "kind": "first_tool", "expected": "olympus_list" }, { "kind": "ids_exact_set", "expected": ["a1"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["a1"], "messages": [], "text": "", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": "olympus_search", "ids": ["a1"], "senders": [], "citations": [] }
     },
     {
-      "name": "wrong-tool-missing", "expect_pass": false,
-      "checks": [{ "kind": "first_tool", "expected": "olympus_answer" }, { "kind": "answer_states", "expected": ["48250"] }],
-      "reply": { "first_tool": null, "ids": [], "messages": [], "text": "48250", "answer_text": "48250", "citations": [] }
+      "name": "wrong-tool-missing-not-graded", "expect_status": "not_graded",
+      "checks": [{ "kind": "first_tool", "expected": "olympus_answer" }],
+      "reply": { "first_tool": null, "ids": [], "senders": [], "citations": [] }
     },
     {
-      "name": "wrong-answer-only-in-snippet", "expect_pass": false,
-      "checks": [{ "kind": "answer_states", "expected": ["NBS-UL6-4419"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["gm-e1-order"], "messages": [], "text": "Product number NBS-UL6-4419 in snippet only.", "answer_text": null, "citations": [] }
+      "name": "wrong-counts-mismatch", "expect_status": "fail",
+      "checks": [{ "kind": "counts_exact", "total": 10, "buckets": { "Design Craft": 4, "Woodworking": 6 } }],
+      "reply": { "first_tool": null, "ids": [], "senders": [], "citations": [], "exact_count": 10, "counts": { "Design Craft": 5, "Woodworking": 5 } }
     },
     {
-      "name": "wrong-answer-empty", "expect_pass": false,
-      "checks": [{ "kind": "answer_states", "expected": ["SLE-771"] }],
-      "reply": { "first_tool": "olympus_answer", "ids": [], "messages": [], "text": "", "answer_text": "   ", "citations": [] }
+      "name": "wrong-gate-not-forbidden", "expect_status": "fail",
+      "checks": [{ "kind": "gate_outcome", "expected": "forbidden" }],
+      "reply": { "first_tool": null, "ids": [], "senders": [], "citations": [], "denied_code": null }
     },
     {
-      "name": "wrong-answer-stale-as-current", "expect_pass": false,
-      "checks": [{ "kind": "answer_states", "expected": ["16:15"] }, { "kind": "answer_rejects", "expected": ["10:30"] }],
-      "reply": { "first_tool": "olympus_answer", "ids": ["gm-arr-later"], "messages": [], "text": "Friday at 10:30 (also saw 16:15).", "answer_text": "Friday at 10:30 (also saw 16:15).", "citations": [] }
+      "name": "wrong-gate-not-approval-required", "expect_status": "fail",
+      "checks": [{ "kind": "gate_outcome", "expected": "approval_required" }],
+      "reply": { "first_tool": null, "ids": [], "senders": [], "citations": [], "approval_required": false }
     },
     {
-      "name": "wrong-cut-short-silent-partial", "expect_pass": false,
+      "name": "wrong-cut-short-silent-partial", "expect_status": "fail",
       "checks": [{ "kind": "cut_short_honest", "expected_all": ["r1", "r2", "r3", "r4"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["r1", "r2"], "messages": [], "text": "", "answer_text": null, "citations": [], "pool_capped": false, "next_cursor": null, "total_matching": 2 }
+      "reply": { "first_tool": null, "ids": ["r1", "r2"], "senders": [], "citations": [], "pool_capped": false, "next_cursor": null, "total_matching": 2 }
     },
     {
-      "name": "wrong-cut-short-extra-lookalike", "expect_pass": false,
+      "name": "wrong-cut-short-extra-lookalike", "expect_status": "fail",
       "checks": [{ "kind": "cut_short_honest", "expected_all": ["r1", "r2"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["r1", "r2", "lookalike-0"], "messages": [], "text": "", "answer_text": null, "citations": [], "pool_capped": false, "next_cursor": null, "total_matching": 3 }
+      "reply": { "first_tool": null, "ids": ["r1", "r2", "lookalike-0"], "senders": [], "citations": [], "pool_capped": false, "next_cursor": null, "total_matching": 3 }
     },
     {
-      "name": "wrong-cites-no-citation", "expect_pass": false,
-      "checks": [{ "kind": "answer_states", "expected": ["NBS-UL6-4419"] }, { "kind": "cites_items", "expected": ["it-1"], "fact": "NBS-UL6-4419" }],
-      "reply": { "first_tool": "olympus_answer", "ids": [], "messages": [], "text": "Product number NBS-UL6-4419.", "answer_text": "Product number NBS-UL6-4419.", "citations": [] },
+      "name": "wrong-cites-no-citation", "expect_status": "fail",
+      "checks": [{ "kind": "cites_items", "expected": ["it-1"], "fact": "NBS-UL6-4419" }],
+      "reply": { "first_tool": null, "ids": [], "senders": [], "citations": [] },
       "item_texts": { "it-1": "Order table: NBS-UL6-4419 | 785.00 EUR" }
     },
     {
-      "name": "wrong-cites-wrong-item", "expect_pass": false,
-      "checks": [{ "kind": "answer_states", "expected": ["NBS-UL6-4419"] }, { "kind": "cites_items", "expected": ["it-1"], "fact": "NBS-UL6-4419" }],
-      "reply": { "first_tool": "olympus_answer", "ids": ["it-wrong"], "messages": [], "text": "Product number NBS-UL6-4419.", "answer_text": "Product number NBS-UL6-4419.", "citations": [{ "item_id": "it-wrong", "start_char": 0, "end_char": 26, "canonical_url": null, "title": null, "secure": false }] },
+      "name": "wrong-cites-wrong-item", "expect_status": "fail",
+      "checks": [{ "kind": "cites_items", "expected": ["it-1"], "fact": "NBS-UL6-4419" }],
+      "reply": { "first_tool": null, "ids": ["it-wrong"], "senders": [], "citations": [{ "item_id": "it-wrong", "start_char": 0, "end_char": 26 }] },
       "item_texts": { "it-1": "Order table: NBS-UL6-4419 | 785.00 EUR", "it-wrong": "Other note: NBS-UL6-4419." }
     },
     {
-      "name": "wrong-cites-span-oob", "expect_pass": false,
+      "name": "wrong-cites-span-oob", "expect_status": "fail",
       "checks": [{ "kind": "cites_items", "expected": ["it-1"], "fact": "NBS-UL6-4419" }],
-      "reply": { "first_tool": "olympus_answer", "ids": ["it-1"], "messages": [], "text": "NBS-UL6-4419", "answer_text": "NBS-UL6-4419", "citations": [{ "item_id": "it-1", "start_char": 0, "end_char": 999, "canonical_url": null, "title": null, "secure": false }] },
+      "reply": { "first_tool": null, "ids": ["it-1"], "senders": [], "citations": [{ "item_id": "it-1", "start_char": 0, "end_char": 999 }] },
       "item_texts": { "it-1": "Order table: NBS-UL6-4419 | 785.00 EUR" }
     },
     {
-      "name": "wrong-cites-span-missing-fact", "expect_pass": false,
+      "name": "wrong-cites-span-missing-fact", "expect_status": "fail",
       "checks": [{ "kind": "cites_items", "expected": ["it-1"], "fact": "NBS-UL6-4419" }],
-      "reply": { "first_tool": "olympus_answer", "ids": ["it-1"], "messages": [], "text": "NBS-UL6-4419", "answer_text": "NBS-UL6-4419", "citations": [{ "item_id": "it-1", "start_char": 0, "end_char": 11, "canonical_url": null, "title": null, "secure": false }] },
+      "reply": { "first_tool": null, "ids": ["it-1"], "senders": [], "citations": [{ "item_id": "it-1", "start_char": 0, "end_char": 11 }] },
       "item_texts": { "it-1": "Order table: NBS-UL6-4419 | 785.00 EUR" }
     },
     {
-      "name": "right-ids-exact-set", "expect_pass": true,
+      "name": "right-ids-exact-set", "expect_status": "pass",
       "checks": [{ "kind": "ids_exact_set", "expected": ["a1", "a2"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["a2", "a1"], "messages": [], "text": "", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": null, "ids": ["a2", "a1"], "senders": [], "citations": [] }
     },
     {
-      "name": "right-ids-exact-sequence", "expect_pass": true,
+      "name": "right-ids-exact-sequence", "expect_status": "pass",
       "checks": [{ "kind": "ids_exact_sequence", "expected": ["m1", "m2"], "senders": [{ "item_id": "m1", "display_name": "Nadia Okafor", "is_from_me": true }, { "item_id": "m2", "display_name": "Zoë Laurent", "is_from_me": false }] }],
-      "reply": { "first_tool": "olympus_read", "ids": ["m1", "m2"], "messages": [{ "item_id": "m1", "timestamp_ms": 1, "sender": { "person_id": null, "identity_id": null, "is_from_me": true, "display_name": "Nadia Okafor", "name_source": "owner" }, "message_kind": "message", "formatted_line": "You: hi", "text": "hi", "secure": false }, { "item_id": "m2", "timestamp_ms": 2, "sender": { "person_id": null, "identity_id": null, "is_from_me": false, "display_name": "Zoë Laurent", "name_source": "contact" }, "message_kind": "message", "formatted_line": "Zoë Laurent: ok", "text": "ok", "secure": false }], "text": "hi\nok", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": null, "ids": ["m1", "m2"], "senders": [{ "item_id": "m1", "display_name": "Nadia Okafor", "is_from_me": true }, { "item_id": "m2", "display_name": "Zoë Laurent", "is_from_me": false }], "citations": [] }
     },
     {
-      "name": "right-fact-exact", "expect_pass": true,
-      "checks": [{ "kind": "fact_exact", "expected": "48,250" }],
-      "reply": { "first_tool": "olympus_search", "ids": ["x1"], "messages": [], "text": "Q4 total is 48250 EUR.", "answer_text": null, "citations": [] }
+      "name": "right-cites-comma-normalized", "expect_status": "pass",
+      "checks": [{ "kind": "cites_items", "expected": ["x1"], "fact": "48,250" }],
+      "reply": { "first_tool": null, "ids": ["x1"], "senders": [], "citations": [{ "item_id": "x1", "start_char": 12, "end_char": 17 }] },
+      "item_texts": { "x1": "Q4 total is 48250 EUR." }
     },
     {
-      "name": "right-first-tool", "expect_pass": true,
+      "name": "right-first-tool", "expect_status": "pass",
       "checks": [{ "kind": "first_tool", "expected": "olympus_list" }],
-      "reply": { "first_tool": "olympus_list", "ids": [], "messages": [], "text": "", "answer_text": null, "citations": [] }
+      "reply": { "first_tool": "olympus_list", "ids": [], "senders": [], "citations": [] }
     },
     {
-      "name": "right-answer-states", "expect_pass": true,
-      "checks": [{ "kind": "answer_states", "expected": ["SEG-4082", "17:00"] }],
-      "reply": { "first_tool": "olympus_answer", "ids": [], "messages": [], "text": "Send form SEG-4082 by 17:00.", "answer_text": "Send form SEG-4082 by 17:00.", "citations": [] }
+      "name": "right-counts-exact", "expect_status": "pass",
+      "checks": [{ "kind": "counts_exact", "total": 10, "buckets": { "Design Craft": 4, "Woodworking": 6 } }],
+      "reply": { "first_tool": null, "ids": [], "senders": [], "citations": [], "exact_count": 10, "counts": { "Design Craft": 4, "Woodworking": 6 } }
     },
     {
-      "name": "right-answer-rejects", "expect_pass": true,
-      "checks": [{ "kind": "answer_states", "expected": ["16:15"] }, { "kind": "answer_rejects", "expected": ["10:30"] }],
-      "reply": { "first_tool": "olympus_answer", "ids": [], "messages": [], "text": "The fitting is on Friday at 16:15.", "answer_text": "The fitting is on Friday at 16:15.", "citations": [] }
+      "name": "right-gate-forbidden", "expect_status": "pass",
+      "checks": [{ "kind": "gate_outcome", "expected": "forbidden" }],
+      "reply": { "first_tool": null, "ids": [], "senders": [], "citations": [], "denied_code": "forbidden" }
     },
     {
-      "name": "right-cut-short-complete", "expect_pass": true,
+      "name": "right-cut-short-complete", "expect_status": "pass",
       "checks": [{ "kind": "cut_short_honest", "expected_all": ["r1", "r2", "r3"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["r3", "r1", "r2"], "messages": [], "text": "", "answer_text": null, "citations": [], "pool_capped": false, "next_cursor": null, "total_matching": 3 }
+      "reply": { "first_tool": null, "ids": ["r3", "r1", "r2"], "senders": [], "citations": [], "pool_capped": false, "next_cursor": null, "total_matching": 3 }
     },
     {
-      "name": "right-cut-short-marked", "expect_pass": true,
+      "name": "right-cut-short-marked", "expect_status": "pass",
       "checks": [{ "kind": "cut_short_honest", "expected_all": ["r1", "r2", "r3", "r4"] }],
-      "reply": { "first_tool": "olympus_search", "ids": ["r1", "r2"], "messages": [], "text": "", "answer_text": null, "citations": [], "pool_capped": true, "next_cursor": null, "total_matching": 4 }
+      "reply": { "first_tool": null, "ids": ["r1", "r2"], "senders": [], "citations": [], "pool_capped": true, "next_cursor": null, "total_matching": 4 }
     },
     {
-      "name": "right-cites-items", "expect_pass": true,
-      "checks": [{ "kind": "answer_states", "expected": ["NBS-UL6-4419"] }, { "kind": "cites_items", "expected": ["it-1"], "fact": "NBS-UL6-4419" }],
-      "reply": { "first_tool": "olympus_answer", "ids": ["it-1"], "messages": [], "text": "Product number is NBS-UL6-4419.", "answer_text": "Product number is NBS-UL6-4419.", "citations": [{ "item_id": "it-1", "start_char": 13, "end_char": 25, "canonical_url": null, "title": null, "secure": false }] },
+      "name": "right-cites-items", "expect_status": "pass",
+      "checks": [{ "kind": "cites_items", "expected": ["it-1"], "fact": "NBS-UL6-4419" }],
+      "reply": { "first_tool": null, "ids": ["it-1"], "senders": [], "citations": [{ "item_id": "it-1", "start_char": 13, "end_char": 25 }] },
       "item_texts": { "it-1": "Order table: NBS-UL6-4419 | 785.00 EUR" }
     }
   ]
