@@ -50,7 +50,6 @@ writeFileSync(
   join(lhStateDir, 'spool', 'capture-status.json'),
   JSON.stringify({ kind: 'whatsapp_capture_status', updated_at: '2026-12-08T12:00:00Z', connected: true, dropped_messages: 0 }),
 );
-writeFileSync(join(lhStateDir, 'session.db'), '');
 
 const tombstoneStateDir = mkdtempSync(join(tmpdir(), 'olympus-l7-tomb-'));
 mkdirSync(join(tombstoneStateDir, 'spool'), { recursive: true });
@@ -87,9 +86,10 @@ function makeStateDirHttpHandler(stateDir: string) {
       return { outcome: 'item_bad', status: 403, message: `unexpected URL ${req.url}` };
     }
     const target = fileURLToPath(req.url);
-    if (req.method === 'DELETE') {
-      if (existsSync(target)) rmSync(target, { force: true });
-      return { outcome: 'ok', status: 200, headers: {}, bodyText: '' };
+    if (req.method !== 'GET') {
+      // Only a receipt for generic connector conformance. The bridge transport
+      // regression separately exercises the real unlink command under its lock.
+      return { outcome: 'ok', status: 200, headers: {}, bodyText: '{"unlinked":true}' };
     }
     if (!existsSync(target)) {
       return { outcome: 'item_bad', status: 404, message: `not found: ${target}` };

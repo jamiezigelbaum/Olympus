@@ -28,10 +28,6 @@ function makeLocalStateDirHandler(
       return { outcome: 'item_bad', status: 403, message: `URL escapes stateDir: ${req.url}` };
     }
     const targetPath = fileURLToPath(req.url);
-    if (req.method === 'DELETE') {
-      if (existsSync(targetPath)) rmSync(targetPath, { force: true });
-      return { outcome: 'ok', status: 200, headers: {}, bodyText: '' };
-    }
     if (req.method !== 'GET') {
       return { outcome: 'item_bad', status: 405, message: `unsupported method ${req.method}` };
     }
