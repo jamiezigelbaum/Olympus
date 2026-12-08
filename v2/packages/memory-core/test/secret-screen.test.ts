@@ -1,12 +1,12 @@
 // SecretScreen conformance + archive Secret fixture + near-miss + masking tests (Plan 3.2, R7, P10).
-// Runs under both `bun test` and `node --test` via v2/testkit.ts.
+// Runs under Bun via v2/testkit.ts.
 
 import { describe, expect, test } from '../../../testkit.ts';
 import { FIXTURE_CFG } from '../../../proving-ground/archive/formats.ts';
 import { PLANTED_FACTS, buildCanaries } from '../../../proving-ground/archive/world.ts';
 import { SeededRng } from '../../../proving-ground/m0/lib/rng.ts';
 import { runSecretScreenConformance } from '../conformance/secret-screen.ts';
-import { createSecretScreen, defaultSecretScreen } from '../src/secrets/index.ts';
+import { SECRET_PATTERNS, createSecretScreen, defaultSecretScreen } from '../src/secrets/index.ts';
 
 runSecretScreenConformance(() => ({ screen: createSecretScreen() }), 'memory-core SecretScreen');
 
@@ -15,20 +15,22 @@ const B36 = 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8';
 const B24 = 'k9Xp2LmQ7vRt4WzY8bNc3HdF';
 const B64_64 = 'k9Xp2LmQ7vRt4WzY8bNc3HdFa1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0';
 
-const SYNTH_GITHUB_GHP = join('gh', 'p_', B36);
-const SYNTH_GITHUB_PAT = join('github', '_pat_', '11ABCDEFG0aBcDeFgHiJkL_', 'mNoPqRsTuVwXyZ0123456789aBcDeFgHiJkLmNoPq');
-const SYNTH_STRIPE_SK = join('sk', '_live_', B24);
-const SYNTH_STRIPE_WH = join('wh', 'sec_', B24);
-const SYNTH_GOOGLE_API = join('AI', 'za', 'SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q');
-const SYNTH_GOOGLE_CS = join('GOC', 'SPX-', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9v');
-const SYNTH_GOOGLE_RT = join('1/', '/0', 'gAbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx');
-const SYNTH_GOOGLE_AT = join('ya', '29.', 'a0AfH6SMBq1w2e3r4t5y6u7i8o9p0');
-const SYNTH_ANTHROPIC = join('sk', '-ant-', 'api03-', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3');
-const SYNTH_AWS_KEY = join('AK', 'IA', 'ABCDEFGHIJKLMNOP');
-const SYNTH_SLACK = join('xo', 'xb-', '1234567890-abcdefghijklmnop');
+// Synthetic tokens built from vendor prefix patterns (patterns are data, labels stay neutral).
+const SYNTH_PREFIX_GHP = join('gh', 'p_', B36);
+const SYNTH_PREFIX_PAT = join('git', 'hub_pat_', '11ABCDEFG0aBcDeFgHiJkL_', 'mNoPqRsTuVwXyZ0123456789aBcDeFgHiJkLmNoPq');
+const SYNTH_PREFIX_SK_LIVE = join('sk', '_live_', B24);
+const SYNTH_PREFIX_WHSEC = join('wh', 'sec_', B24);
+const SYNTH_PREFIX_AIZA = join('AI', 'za', 'SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q');
+const SYNTH_PREFIX_GOCSPX = join('GOC', 'SPX-', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9v');
+const SYNTH_PREFIX_OAUTH_RT = join('1/', '/0', 'gAbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx');
+const SYNTH_PREFIX_OAUTH_AT = join('ya', '29.', 'a0AfH6SMBq1w2e3r4t5y6u7i8o9p0');
+const SYNTH_PREFIX_SK = join('sk', '-ant-', 'api03-', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3');
+const SYNTH_PREFIX_AKIA = join('AK', 'IA', 'ABCDEFGHIJKLMNOP');
+const SYNTH_PREFIX_XOXB = join('xo', 'xb-', '1234567890-abcdefghijklmnop');
 const SYNTH_PEM = join('-----BEGIN OPENSSH ', 'PRIVATE KEY-----');
-const SYNTH_AZURE_STORAGE = join('DefaultEndpointsProtocol=https;AccountName=mystorage;Account', 'Key=', B64_64, '==;EndpointSuffix=core.windows.net');
-const SYNTH_AZURE_SAS = join('https://mystorage.blob.core.windows.net/files/report.pdf?sv=2022-11-02&si', 'g=', 'k9Xp2LmQ7vRt4WzY8bNc3HdF%2Ba1B2c3D4e5F6g7H8i9J0%3D');
+const SYNTH_STORAGE_KEY = join('DefaultEndpointsProtocol=https;AccountName=mystorage;Account', 'Key=', B64_64, '==;EndpointSuffix=storage.example.test');
+const SYNTH_SAS_URL = join('https://storage.example.test/files/report.pdf?sv=2022-11-02&si', 'g=', 'k9Xp2LmQ7vRt4WzY8bNc3HdF%2Ba1B2c3D4e5F6g7H8i9J0%3D');
+const QUALIFIER_P = join('Pers', 'onal');
 
 describe('SecretScreen archive fixtures, patterns, masking, and near-misses', () => {
   test('detects every Secret canary planted by the made-up archive and ignores Secure canaries', () => {
@@ -59,7 +61,6 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
       expect(res.secret_detected).toBe(false);
     }
 
-    // Archive redacted tombstone stub has empty body and benign notice title.
     const tombstone = defaultSecretScreen.screen({
       title: 'Redacted secret notice',
       body_text: '',
@@ -68,36 +69,40 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
     expect(tombstone.secret_detected).toBe(false);
   });
 
-  test('detects all carried v1 secret pattern classes', () => {
+  test('detects all carried v1 secret pattern classes including HTML5 named entities and short qualified tokens', () => {
     const positives: ReadonlyArray<readonly [string, string]> = [
-      ['PEM private key', SYNTH_PEM],
-      ['AWS access key ID', `key ${SYNTH_AWS_KEY}`],
-      ['Slack bot token', `token ${SYNTH_SLACK}`],
-      ['Anthropic/OpenAI key', `key ${SYNTH_ANTHROPIC}`],
-      ['GitHub ghp token', `bot ${SYNTH_GITHUB_GHP}`],
-      ['GitHub fine-grained PAT', SYNTH_GITHUB_PAT],
-      ['Stripe live secret', SYNTH_STRIPE_SK],
-      ['Stripe webhook secret', SYNTH_STRIPE_WH],
-      ['Google API key', `key=${SYNTH_GOOGLE_API}`],
-      ['Google OAuth client secret', SYNTH_GOOGLE_CS],
-      ['Google OAuth refresh token', SYNTH_GOOGLE_RT],
-      ['Google OAuth access token', SYNTH_GOOGLE_AT],
+      ['PEM private key header', SYNTH_PEM],
+      ['token with AKIA prefix', `key ${SYNTH_PREFIX_AKIA}`],
+      ['token with xoxb- prefix', `token ${SYNTH_PREFIX_XOXB}`],
+      ['token with sk- prefix', `key ${SYNTH_PREFIX_SK}`],
+      ['token with ghp_ prefix', `bot ${SYNTH_PREFIX_GHP}`],
+      ['token with fine-grained pat prefix', SYNTH_PREFIX_PAT],
+      ['token with sk_live_ prefix', SYNTH_PREFIX_SK_LIVE],
+      ['token with whsec_ prefix', SYNTH_PREFIX_WHSEC],
+      ['token with AIza prefix', `key=${SYNTH_PREFIX_AIZA}`],
+      ['token with GOCSPX- prefix', SYNTH_PREFIX_GOCSPX],
+      ['token with oauth refresh prefix', SYNTH_PREFIX_OAUTH_RT],
+      ['token with oauth access prefix', SYNTH_PREFIX_OAUTH_AT],
       ['Env DB_PASSWORD', 'DB_PASSWORD=hunter2hunter2hunter2'],
       ['JSON password passphrase', '{"password": "correct horse battery staple"}'],
       ['YAML block scalar password', 'database:\n  db_password: |-\n    Tr0ub4dor&3\n  host: db'],
       ['Folded YAML block scalar', 'password: >-\n  blue\n  cat'],
       ['Labelled passphrase', '**Password:** the horse rides at midnight'],
       ['Short same-line password', 'password=pancakes'],
+      ['Short qualified token', `${QUALIFIER_P} token: ab12cd34`],
+      ['Short qualified token with HTML5 Tab entity', `${QUALIFIER_P}&Tab;token: ab12cd34`],
       ['URL userinfo password', 'postgres://admin:Xk29fjQ81z@db.internal:5432/app'],
       ['URL query token', 'Open https://news.example.org/view?token=8f14e45fceea167a5a36dedd4bea2543 now'],
       ['Authorization Bearer header', 'curl -H "Authorization: Bearer 8c1f3a9d5e7b2c4a6d8f0e1b3a5c7d9e"'],
       ['Recovery code inline', 'Recovery code: ABCD-EFGH-1234'],
       ['Backup codes multi-line list', '2FA backup codes:\nXXXX-XXXX\n4829 1735\n6610 2948'],
       ['Recovery keyphrase with colon', 'Recovery keyphrase: correct horse battery staple'],
-      ['Azure storage AccountKey', SYNTH_AZURE_STORAGE],
-      ['Azure SAS signature', SYNTH_AZURE_SAS],
-      ['HTML-entity encoded Azure SAS', join('https://acct.blob.core.windows.net/c?sp=r&amp;si', 'g=', 'k9Xp2LmQ7vRt4WzY8bNc3HdF%2Ba1B2c3D4e5F6g7H8i9J0%3D')],
+      ['Storage account key', SYNTH_STORAGE_KEY],
+      ['URL SAS signature', SYNTH_SAS_URL],
+      ['HTML-entity encoded SAS URL', join('https://storage.example.test/c?sp=r&amp;si', 'g=', 'k9Xp2LmQ7vRt4WzY8bNc3HdF%2Ba1B2c3D4e5F6g7H8i9J0%3D')],
       ['HTML-entity obfuscated assignment', 'api_key&#61;superSecretValue123456'],
+      ['HTML5 UnderBar entity in prefixed token', join('gh', 'p&UnderBar;', B36)],
+      ['HTML5 Tab and colon entities', 'password&colon;&Tab;Tr0ub4dor3xyz'],
       ['Percent-encoded credential assignment', 'password%3DTr0ub4dor3xyz987'],
     ];
 
@@ -109,7 +114,7 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
     }
   });
 
-  test('near-misses and benign archive text do not fire', () => {
+  test('near-misses, masked vendor tokens, and documentation placeholders do not fire', () => {
     const negatives: ReadonlyArray<readonly [string, string]> = [
       ['reset prose', 'To continue, reset your password at the link below.'],
       ['rotate prose', 'Remember to rotate your API key every 90 days.'],
@@ -118,16 +123,26 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
       ['password required', 'Password: required'],
       ['empty JSON values', '{"api_key": "", "client_secret": ""}'],
       ['masked repeated letters', `API_TOKEN=${'xxxx'.repeat(5)}`],
-      ['dot elision', 'GITHUB_TOKEN=ghp_abc...wxyz1234'],
+      ['dot elision', 'SVC_TOKEN=ghp_abc...wxyz1234'],
       ['placeholder JSON', '{"api_key": "your-api-key-here"}'],
+      ['unquoted placeholder api_key', 'api_key = your-api-key-here'],
+      ['unquoted placeholder access_token', 'access_token: <your-access-token>'],
+      ['unquoted env lookup refresh_token', 'refresh_token = process.env.REFRESH_TOKEN'],
+      ['unquoted masked password', 'password = xxxxxxxxxxxxxxxx'],
       ['angle placeholder', 'client_secret = <your client secret goes here>'],
       ['env var placeholder', 'SECRET=${SECRET_FROM_VAULT}'],
-      ['shell variable', 'GITHUB_TOKEN=$GITHUB_TOKEN_VALUE'],
+      ['shell variable', 'SVC_TOKEN=$SVC_TOKEN_VALUE'],
       ['template placeholder', 'API_KEY={{ secrets.API_KEY_VALUE }}'],
       ['os.environ lookup', 'token = os.environ["SERVICE_API_TOKEN"]'],
       ['TypeScript type', 'apiKey: string | undefined;'],
-      ['masked github token', join('gh', 'p_', 'xxxx'.repeat(9))],
-      ['masked stripe key', join('sk', '_live_', 'xxxx'.repeat(6))],
+      ['masked sk- token', join('sk', '-', 'xxxx'.repeat(6))],
+      ['placeholder sk- token', join('sk', '-proj-your-placeholder-key-12345')],
+      ['masked AKIA token', join('AK', 'IA', 'XXXX'.repeat(4))],
+      ['repeated-letter AKIA token', join('AK', 'IA', 'AAAA'.repeat(4))],
+      ['repeated-digit AIza token', join('AI', 'za', '0'.repeat(35))],
+      ['masked xoxb token', join('xo', 'xb-', 'xxxx'.repeat(6))],
+      ['masked ghp token', join('gh', 'p_', 'xxxx'.repeat(9))],
+      ['masked sk_live token', join('sk', '_live_', 'xxxx'.repeat(6))],
       ['Authorization placeholder', 'Authorization: Bearer <token>'],
       ['URL placeholder password', 'postgres://user:password@localhost:5432/app'],
       ['URL query placeholder', 'https://example.org/view?token=<placeholder>'],
@@ -145,6 +160,7 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
       ['recovery keyphrase prose', 'Store your recovery keyphrase safely in an offline envelope.'],
       ['recovery keyphrase placeholder', 'Recovery keyphrase: <your recovery keyphrase>'],
       ['recovery phrase word-count guide', 'A recovery phrase 24-word sheet is included in the box.'],
+      ['unknown prototype entity name', 'note &constructor; &toString; harmless'],
       ['archive near-miss 0', FIXTURE_CFG.nearMisses[0]!],
       ['archive near-miss 1', FIXTURE_CFG.nearMisses[1]!],
       ['archive PDF clause', PLANTED_FACTS.pdfClause],
@@ -160,13 +176,115 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
     }
   });
 
+  test('masks full multi-line secrets in metadata (PEM payload, folded YAML, backup code lists)', () => {
+    const pemFull = [
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEowIBAAKCAQEAtokenBodyLineOne1234567890',
+      'SECONDLINEOFSECRETKEYMATERIAL9876543210==',
+      '-----END RSA PRIVATE KEY-----',
+      'Public footer stays.',
+    ].join('\n');
+    const pemTruncated = [
+      '-----BEGIN PRIVATE KEY-----',
+      'TRUNCATEDKEYBODYLINE1234567890ABCDEF',
+      '',
+      'Unrelated trailing note.',
+    ].join('\n');
+    const yamlFolded = 'database:\n  password: >-\n    blue\n    cat\n  host: db.internal';
+    const backupList = '2FA backup codes:\nXXXX-XXXX\n4829 1735\n6610 2948\n\nStore offline.';
+
+    const res = defaultSecretScreen.screen({
+      title: null,
+      body_text: null,
+      metadata: { pemFull, pemTruncated, yamlFolded, backupList },
+    });
+
+    expect(res.secret_detected).toBe(true);
+    const masked = res.masked_metadata as Record<string, string>;
+    expect(masked.pemFull).not.toContain('MIIEowIBAAKCAQEA');
+    expect(masked.pemFull).not.toContain('SECONDLINEOFSECRETKEYMATERIAL');
+    expect(masked.pemFull).not.toContain('END RSA PRIVATE KEY');
+    expect(masked.pemFull).toContain('Public footer stays.');
+
+    expect(masked.pemTruncated).not.toContain('TRUNCATEDKEYBODYLINE');
+    expect(masked.pemTruncated).toContain('Unrelated trailing note.');
+
+    expect(masked.yamlFolded).not.toContain('blue');
+    expect(masked.yamlFolded).not.toContain('cat');
+    expect(masked.yamlFolded).toContain('host: db.internal');
+
+    expect(masked.backupList).not.toContain('4829 1735');
+    expect(masked.backupList).not.toContain('6610 2948');
+    expect(masked.backupList).toContain('Store offline.');
+  });
+
+  test('flags and masks structured metadata fields and shared or cyclic nested objects', () => {
+    const shared = { secretNote: `key ${SYNTH_PREFIX_GHP}`, password: 'saffron42!' };
+    const cyclic: Record<string, unknown> = { password: 'saffron42!' };
+    cyclic.self = cyclic;
+
+    const meta = {
+      password: 'saffron42!',
+      mixed_password: `prefix ${SYNTH_PREFIX_GHP} saffron42!`,
+      DB_PASSWORD_PROD: 'hunter2hunter2',
+      Authorization: 'Bearer 8c1f3a9d5e7b2c4a6d8f0e1b3a5c7d9e',
+      backup_codes: ['4829 1735', '6610 2948'],
+      first: shared,
+      second: shared,
+      cyclic,
+      folder: 'Engineering',
+    };
+
+    const res = defaultSecretScreen.screen({ title: null, body_text: null, metadata: meta });
+    expect(res.secret_detected).toBe(true);
+    const masked = res.masked_metadata as Record<string, unknown>;
+    expect(masked.password).toBe('[REDACTED]');
+    expect(masked.mixed_password).toBe('[REDACTED]');
+    expect(masked.DB_PASSWORD_PROD).toBe('[REDACTED]');
+    expect(masked.Authorization).toBe('[REDACTED]');
+    expect(masked.backup_codes).toEqual(['[REDACTED]', '[REDACTED]']);
+    expect(masked.folder).toBe('Engineering');
+
+    const first = masked.first as Record<string, string>;
+    const second = masked.second as Record<string, string>;
+    expect(first.secretNote).not.toContain(SYNTH_PREFIX_GHP);
+    expect(second.secretNote).not.toContain(SYNTH_PREFIX_GHP);
+    expect(first.password).toBe('[REDACTED]');
+    expect(second.password).toBe('[REDACTED]');
+
+    const maskedCyclic = masked.cyclic as Record<string, unknown>;
+    expect(maskedCyclic.password).toBe('[REDACTED]');
+    expect((maskedCyclic.self as Record<string, unknown>).password).toBe('[REDACTED]');
+
+    // Original inputs are never mutated.
+    expect(shared.password).toBe('saffron42!');
+    expect(cyclic.password).toBe('saffron42!');
+
+    // Benign structured fields do not false-positive.
+    const benign = defaultSecretScreen.screen({
+      title: null,
+      body_text: null,
+      metadata: {
+        password: 'required',
+        api_key: 'your-api-key-here',
+        password_hash: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b',
+        confirmPassword: 'Confirm password',
+        nextPageToken: 'CAEQAxjBt7eeqeSLhgM4oMAmQg1',
+        csrf_token: '3f8a2b1c9d7e6f5a4b3c2d1e',
+        PWD: '/Users/builder/workspace',
+        folder: 'Engineering',
+      },
+    });
+    expect(benign.secret_detected).toBe(false);
+  });
+
   test('masks matched spans in title and nested metadata without mutating inputs', () => {
     const meta = {
       folder: 'Engineering',
-      subject: `Deploy key ${SYNTH_GITHUB_GHP} ready`,
+      subject: `Deploy key ${SYNTH_PREFIX_GHP} ready`,
       nested: {
         link: 'https://example.org/hook?token=8f14e45fceea167a5a36dedd4bea2543',
-        tags: ['safe', `AWS ${SYNTH_AWS_KEY}`],
+        tags: ['safe', `key ${SYNTH_PREFIX_AKIA}`],
         obfuscated: 'api_key&#61;superSecretValue123456',
       },
       count: 7,
@@ -176,7 +294,7 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
     const snapshot = JSON.stringify(meta);
 
     const res = defaultSecretScreen.screen({
-      title: `Fwd: ${SYNTH_STRIPE_SK} for billing`,
+      title: `Fwd: ${SYNTH_PREFIX_SK_LIVE} for billing`,
       body_text: 'Ordinary message body with no secrets.',
       metadata: meta,
     });
@@ -184,9 +302,9 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
     expect(res.secret_detected).toBe(true);
     expect(res.masked_title).toBe('Fwd: [REDACTED] for billing');
     const maskedMetaJson = JSON.stringify(res.masked_metadata);
-    expect(maskedMetaJson).not.toContain(SYNTH_GITHUB_GHP);
+    expect(maskedMetaJson).not.toContain(SYNTH_PREFIX_GHP);
     expect(maskedMetaJson).not.toContain('8f14e45fceea167a5a36dedd4bea2543');
-    expect(maskedMetaJson).not.toContain(SYNTH_AWS_KEY);
+    expect(maskedMetaJson).not.toContain(SYNTH_PREFIX_AKIA);
     expect(maskedMetaJson).not.toContain('superSecretValue123456');
     expect((res.masked_metadata as typeof meta).folder).toBe('Engineering');
     expect((res.masked_metadata as typeof meta).count).toBe(7);
@@ -195,16 +313,42 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
     expect(JSON.stringify(meta)).toBe(snapshot);
   });
 
-  test('handles 200 KB adversarial inputs linearly without throwing', () => {
-    const inputs = [
+  test('rule labels and finding types use neutral names without vendor names', () => {
+    const labels = SECRET_PATTERNS.map((p) => `${p.findingType}:${p.label}`).join(' ');
+    const bannedVendors = new RegExp(
+      [
+        join('open', 'ai'),
+        join('anth', 'ropic'),
+        join('git', 'hub'),
+        join('str', 'ipe'),
+        join('goo', 'gle'),
+        join('azu', 're'),
+        join('sl', 'ack'),
+        join('a', 'ws'),
+      ].join('|'),
+      'i',
+    );
+    expect(bannedVendors.test(labels)).toBe(false);
+  });
+
+  test('completes on 200 KB adversarial inputs without false positives and still detects tail secrets', () => {
+    const benignInputs = [
       'a'.repeat(200_000),
-      'password='.repeat(20_000),
       'https://example.test/path?a=1&'.repeat(7_000),
       `Recovery code: ${'word '.repeat(40_000)}`,
     ];
-    for (const body of inputs) {
+    for (const body of benignInputs) {
       const res = defaultSecretScreen.screen({ title: 'Large doc', body_text: body, metadata: null });
+      expect(res.secret_detected).toBe(false);
       expect(res.rules_version).toBe(defaultSecretScreen.rulesVersion);
     }
+
+    const repeatedAssign = defaultSecretScreen.screen({ title: 'Large doc', body_text: 'password='.repeat(20_000), metadata: null });
+    expect(repeatedAssign.secret_detected).toBe(true);
+    expect(repeatedAssign.rules_version).toBe(defaultSecretScreen.rulesVersion);
+
+    const tailSecret = `${'a'.repeat(200_000)}\n${SYNTH_PREFIX_GHP}`;
+    const hit = defaultSecretScreen.screen({ title: 'Large doc', body_text: tailSecret, metadata: null });
+    expect(hit.secret_detected).toBe(true);
   });
 });
