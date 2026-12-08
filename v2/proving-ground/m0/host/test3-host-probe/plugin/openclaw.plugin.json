@@ -1,0 +1,26 @@
+{
+  "id": "olympus-m0-host-probe",
+  "name": "Olympus M0 Host Probe",
+  "version": "0.1.0",
+  "description": "Harmless Milestone 0 Test 3 probe plugin recording sanitized OpenClaw tool and hook contexts.",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "logPath": {
+        "type": "string",
+        "description": "Path to JSONL output file for sanitized probe events."
+      },
+      "hashSalt": {
+        "type": "string",
+        "description": "Salt used to hash all observed IDs."
+      },
+      "approvalTimeoutMs": {
+        "type": "integer",
+        "minimum": 5000,
+        "maximum": 600000,
+        "description": "Timeout in milliseconds for Test 3 requireApproval requests."
+      }
+    }
+  }
+}
