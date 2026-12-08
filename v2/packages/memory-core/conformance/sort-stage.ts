@@ -34,7 +34,10 @@ function makeSyntheticSortSpec(contextWindow = 4096): ModelSpec {
 }
 
 function createScriptedSortRouter(
-  handler: (input: SortJobInput, options?: ModelCallOptions) => SortJobOutput | Promise<SortJobOutput>,
+  handler: (
+    input: SortJobInput,
+    options?: ModelCallOptions,
+  ) => SortJobOutput | Promise<SortJobOutput>,
   spec: ModelSpec = makeSyntheticSortSpec(),
 ): { readonly router: ModelRouter; readonly calls: SortJobInput[] } {
   const calls: SortJobInput[] = [];
@@ -149,10 +152,24 @@ export function runSortStageConformance(
       const mixedRouter = createScriptedSortRouter((input) => ({
         verdicts: input.items.flatMap((w) => {
           if (w.item_id === 'item-good') {
-            return [{ item_id: w.item_id, window_index: w.window_index, level: LEVEL_PRIVATE, reason: 'public' }];
+            return [
+              {
+                item_id: w.item_id,
+                window_index: w.window_index,
+                level: LEVEL_PRIVATE,
+                reason: 'public',
+              },
+            ];
           }
           if (w.item_id === 'item-bad-level') {
-            return [{ item_id: w.item_id, window_index: w.window_index, level: 99 as never, reason: 'corrupted' }];
+            return [
+              {
+                item_id: w.item_id,
+                window_index: w.window_index,
+                level: 99 as never,
+                reason: 'corrupted',
+              },
+            ];
           }
           return [];
         }),
@@ -211,17 +228,20 @@ export function runSortStageConformance(
 
       const seenTexts: string[] = [];
       const smallWindowSpec = makeSyntheticSortSpec(512);
-      const { router } = createScriptedSortRouter((input) => ({
-        verdicts: input.items.map((w) => {
-          seenTexts.push(w.text);
-          return {
-            item_id: w.item_id,
-            window_index: w.window_index,
-            level: w.text.includes(tailMarker) ? LEVEL_SECURE : LEVEL_PRIVATE,
-            reason: w.text.includes(tailMarker) ? 'sensitive tail window' : 'benign window',
-          };
+      const { router } = createScriptedSortRouter(
+        (input) => ({
+          verdicts: input.items.map((w) => {
+            seenTexts.push(w.text);
+            return {
+              item_id: w.item_id,
+              window_index: w.window_index,
+              level: w.text.includes(tailMarker) ? LEVEL_SECURE : LEVEL_PRIVATE,
+              reason: w.text.includes(tailMarker) ? 'sensitive tail window' : 'benign window',
+            };
+          }),
         }),
-      }), smallWindowSpec);
+        smallWindowSpec,
+      );
 
       const stage = await makeSortStage({
         models: router,
@@ -262,12 +282,27 @@ export function runSortStageConformance(
         (input) => ({
           verdicts: input.items.map((w) => {
             if (w.text.includes(tailMarker)) {
-              return { item_id: w.item_id, window_index: w.window_index, level: LEVEL_SECURE, reason: 'sensitive tail' };
+              return {
+                item_id: w.item_id,
+                window_index: w.window_index,
+                level: LEVEL_SECURE,
+                reason: 'sensitive tail',
+              };
             }
             if (w.window_index === 0) {
-              return { item_id: w.item_id, window_index: w.window_index, level: 99 as never, reason: 'corrupted w0' };
+              return {
+                item_id: w.item_id,
+                window_index: w.window_index,
+                level: 99 as never,
+                reason: 'corrupted w0',
+              };
             }
-            return { item_id: w.item_id, window_index: w.window_index, level: LEVEL_PRIVATE, reason: 'benign' };
+            return {
+              item_id: w.item_id,
+              window_index: w.window_index,
+              level: LEVEL_PRIVATE,
+              reason: 'benign',
+            };
           }),
         }),
         smallWindowSpec,
@@ -295,7 +330,14 @@ export function runSortStageConformance(
         (input) => ({
           verdicts: input.items.flatMap((w) =>
             w.window_index === 0
-              ? [{ item_id: w.item_id, window_index: w.window_index, level: LEVEL_PRIVATE, reason: 'benign w0' }]
+              ? [
+                  {
+                    item_id: w.item_id,
+                    window_index: w.window_index,
+                    level: LEVEL_PRIVATE,
+                    reason: 'benign w0',
+                  },
+                ]
               : [],
           ),
         }),

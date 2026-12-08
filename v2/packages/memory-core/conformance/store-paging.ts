@@ -4,7 +4,7 @@
 import { expect, test, withTempDir } from '../../../testkit.ts';
 import type { Store, UpsertChunkInput } from '../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../src/limits.ts';
-import { createPrivateReadScope } from '../src/types.ts';
+import { LEVEL_SECURE, createPrivateReadScope } from '../src/types.ts';
 import type { StoreFactory, StoreFactoryOptions } from './store.ts';
 
 export interface StorePagingHelpers {
@@ -181,16 +181,86 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
         const rangeStart = Date.UTC(2026, 4, 1, 12);
         const rangeEnd = Date.UTC(2026, 4, 7);
         const specs = [
-          { ext: 'm3', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 4) },
-          { ext: 'm1', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 2) },
-          { ext: 'm5', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 6) },
-          { ext: 'm2', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 3) },
-          { ext: 'm4', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 5) },
-          { ext: 'too-early', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 1) },
-          { ext: 'too-late', conv: convA.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 10) },
-          { ext: 'other-author', conv: convA.id, sender: bobId.id, person: bob.id, fromMe: false, ts: Date.UTC(2026, 4, 4, 1) },
-          { ext: 'other-conv', conv: convB.id, sender: aliceId.id, person: alice.id, fromMe: false, ts: Date.UTC(2026, 4, 4, 2) },
-          { ext: 'from-owner', conv: convA.id, sender: null, person: null, fromMe: true, ts: Date.UTC(2026, 4, 4, 3) },
+          {
+            ext: 'm3',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 4),
+          },
+          {
+            ext: 'm1',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 2),
+          },
+          {
+            ext: 'm5',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 6),
+          },
+          {
+            ext: 'm2',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 3),
+          },
+          {
+            ext: 'm4',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 5),
+          },
+          {
+            ext: 'too-early',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 1),
+          },
+          {
+            ext: 'too-late',
+            conv: convA.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 10),
+          },
+          {
+            ext: 'other-author',
+            conv: convA.id,
+            sender: bobId.id,
+            person: bob.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 4, 1),
+          },
+          {
+            ext: 'other-conv',
+            conv: convB.id,
+            sender: aliceId.id,
+            person: alice.id,
+            fromMe: false,
+            ts: Date.UTC(2026, 4, 4, 2),
+          },
+          {
+            ext: 'from-owner',
+            conv: convA.id,
+            sender: null,
+            person: null,
+            fromMe: true,
+            ts: Date.UTC(2026, 4, 4, 3),
+          },
         ];
         const byExt: Record<string, string> = {};
         for (const s of specs) {
@@ -270,4 +340,86 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
       }
     });
   });
+
+  test(
+    'R10 & projections: reply edges compute effective tier; listMatchingItemIds filters;' +
+      ' ScopedItem projects sender/folder/conversation',
+    async () => {
+      await withTempDir('olympus-store-r10-', async (dir) => {
+        const store = await makeStore(dir, makeOptions());
+        try {
+          const accountId = await seedAccount(store);
+          const conv = await store.upsertConversation({
+            account_id: accountId,
+            external_id: 'conv-1',
+            kind: 'group',
+            title: 'Project Chat',
+          });
+          const folder = await store.upsertFolder({
+            account_id: accountId,
+            external_id: 'fld-work',
+            grouping_kind: 'folder',
+            name: 'Work',
+          });
+          const person = await store.upsertPerson({
+            display_name: 'Maya Lin',
+            is_exchanged: true,
+          });
+          const identity = await store.upsertIdentity({
+            person_id: person.id,
+            kind: 'email',
+            value_norm: 'maya@example.test',
+            display_name: 'Maya Lin',
+            name_source: 'contact',
+            link_reason: 'exact_email',
+            source: 'synthetic-source',
+          });
+
+          const parent = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'msg-parent',
+            conversation_id: conv.id,
+            sender_identity_id: identity.id,
+            media_kind: 'text',
+            body_text: 'Parent secure message',
+            body_hash: 'h-parent',
+            saved_at: Date.UTC(2026, 0, 7),
+            extract_status: 'ready',
+            folder_ids: [folder.id],
+          });
+          const child = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'msg-child',
+            conversation_id: conv.id,
+            media_kind: 'text',
+            body_text: 'Public reply',
+            body_hash: 'h-child',
+            saved_at: Date.UTC(2026, 0, 8),
+            extract_status: 'ready',
+            reply_to_external_ids: ['msg-parent'],
+          });
+          await settlePrivateViaJudge(store, child.item_id, 'h-child');
+
+          const scope = createPrivateReadScope('conformance-r10');
+          const edges = await store.getReplyEdges(scope, [child.item_id]);
+          const edge = edges.find((e) => e.src_id === child.item_id && e.dst_id === parent.item_id);
+          expect(edge?.effective_tier).toBe(LEVEL_SECURE);
+          expect(edge?.content_withheld).toBe(true);
+
+          const projected = await store.getItem(scope, parent.item_id);
+          expect(projected?.conversation_title).toBe('Project Chat');
+          expect(projected?.folder_names).toContain('Work');
+          expect(projected?.resolved_sender?.display_name).toBe('Maya Lin');
+
+          const folderIds = await store.listMatchingItemIds(scope, { folder: 'Work' });
+          expect(folderIds.has(parent.item_id)).toBe(true);
+          expect(folderIds.has(child.item_id)).toBe(false);
+        } finally {
+          await store.close();
+        }
+      });
+    },
+  );
 }
