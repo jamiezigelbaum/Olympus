@@ -2,9 +2,16 @@
 
 import { describe, expect, test } from '../../../testkit.ts';
 import type { SurfaceClient, TurnFacts } from '../src/contracts/surface-client.ts';
+import { DEFAULT_LIMITS, type Limits } from '../src/limits.ts';
 import type { VerbOutcome } from '../src/types.ts';
 
-export type SurfaceClientFactory = () => SurfaceClient | Promise<SurfaceClient>;
+export interface SurfaceClientFactoryOptions {
+  readonly limits: Limits;
+}
+
+export type SurfaceClientFactory = (
+  options: SurfaceClientFactoryOptions,
+) => SurfaceClient | Promise<SurfaceClient>;
 
 function ownerTurn(surface: SurfaceClient['surfaceKind']): TurnFacts {
   return {
@@ -51,16 +58,20 @@ export function runSurfaceClientConformance(
   makeClient: SurfaceClientFactory,
   label = 'SurfaceClient',
 ): void {
+  const makeOptions = (): SurfaceClientFactoryOptions => ({
+    limits: Object.freeze({ ...DEFAULT_LIMITS }),
+  });
+
   describe(`${label} conformance`, () => {
     test('health reports reachable status through engine API', async () => {
-      const client = await makeClient();
+      const client = await makeClient(makeOptions());
       expect(['openclaw', 'mcp', 'cli', 'dashboard', 'relay']).toContain(client.surfaceKind);
       const health = await client.health();
       expect(typeof health.reachable).toBe('boolean');
     });
 
     test('four verbs and manage take TurnFacts only and complete to status: done', async () => {
-      const client = await makeClient();
+      const client = await makeClient(makeOptions());
       const turn = ownerTurn(client.surfaceKind);
       expect('surface' in turn).toBe(false);
       expect('surface_token_id' in turn).toBe(false);
@@ -89,7 +100,7 @@ export function runSurfaceClientConformance(
     });
 
     test('R18: non-owner / group caller completes with empty denial (other people get nothing)', async () => {
-      const client = await makeClient();
+      const client = await makeClient(makeOptions());
       const other = nonOwnerGroupTurn();
 
       const listRes = await awaitDone((call_id) => client.list({ kind: 'items', call_id }, other));

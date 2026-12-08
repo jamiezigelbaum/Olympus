@@ -213,6 +213,64 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
       console.error('SELF-TEST FAIL [rule 7 — JSON ask filter pass case]: unexpected breaches:', jsonAsksPassReport.breaches);
     }
 
+    // 1e. Rule 9 SQL integers in store/**: level values (10, 20, 30), bound parameters (LIMIT ?), <= 2, and // number-ok pass
+    const sqlNumbersPassDir = makeCleanTree(tempRoot, 'rule9-sql-numbers-pass');
+    writeFixture(
+      sqlNumbersPassDir,
+      'packages/memory-core/src/store/sql-ok.ts',
+      [
+        'export function validSql(col: string) {',
+        "  const q1 = 'SELECT id FROM items WHERE tier != 30 LIMIT ?';",
+        '  const q2 = `SELECT id FROM items WHERE tier IN (0, 10, 20, 30) AND ${col} = 1 LIMIT 2`;',
+        "  const q3 = 'SELECT id FROM items LIMIT 50'; // number-ok: bounded diagnostic query",
+        "  const label = 'exact-float32';",
+        '  return { q1, q2, q3, label };',
+        '}',
+      ].join('\n') + '\n',
+    );
+    const sqlNumbersPassReport = runChecks({ rootDir: sqlNumbersPassDir });
+    if (sqlNumbersPassReport.breaches.length === 0 && sqlNumbersPassReport.numberOkByPackage['packages/memory-core'] === 1) {
+      console.log('SELF-TEST PASS [rule 9 — SQL tier != 30, LIMIT ?, levels 10/20/30, and // number-ok pass]: 0 breaches');
+    } else {
+      ok = false;
+      console.error('SELF-TEST FAIL [rule 9 — SQL numbers pass case]: unexpected result:', sqlNumbersPassReport);
+    }
+
+    // 1f. Rule 9 DEFAULT_LIMITS allowed places: test, conformance, testkit.ts, proving-ground, and memory-core/src/index.ts re-export
+    const defaultLimitsPassDir = makeCleanTree(tempRoot, 'rule9-default-limits-pass');
+    writeFixture(
+      defaultLimitsPassDir,
+      'packages/memory-core/src/index.ts',
+      "export * from './limits.ts';\nexport { DEFAULT_LIMITS } from './limits.ts';\n",
+    );
+    writeFixture(
+      defaultLimitsPassDir,
+      'packages/memory-core/test/limits-allowed.test.ts',
+      "import { DEFAULT_LIMITS } from '../src/limits.ts';\nexport const n = DEFAULT_LIMITS.LIST_DEFAULT_LIMIT;\n",
+    );
+    writeFixture(
+      defaultLimitsPassDir,
+      'packages/memory-core/conformance/limits-allowed.ts',
+      "import { DEFAULT_LIMITS } from '../src/limits.ts';\nexport interface Opts { readonly limits?: typeof DEFAULT_LIMITS; }\nexport const d = DEFAULT_LIMITS;\n",
+    );
+    writeFixture(
+      defaultLimitsPassDir,
+      'testkit.ts',
+      "import { DEFAULT_LIMITS } from './packages/memory-core/src/limits.ts';\nexport const d = DEFAULT_LIMITS;\n",
+    );
+    writeFixture(
+      defaultLimitsPassDir,
+      'proving-ground/limits-allowed.ts',
+      "import { DEFAULT_LIMITS } from '../packages/memory-core/src/limits.ts';\nexport const d = DEFAULT_LIMITS;\n",
+    );
+    const defaultLimitsPassReport = runChecks({ rootDir: defaultLimitsPassDir });
+    if (defaultLimitsPassReport.breaches.length === 0) {
+      console.log('SELF-TEST PASS [rule 9 — DEFAULT_LIMITS allowed in test, conformance, testkit, proving-ground, and index.ts re-export]: 0 breaches');
+    } else {
+      ok = false;
+      console.error('SELF-TEST FAIL [rule 9 — DEFAULT_LIMITS pass case]: unexpected breaches:', defaultLimitsPassReport.breaches);
+    }
+
     // 2. Planted must-catch scenarios covering all 10 rules + E, H, I + Codex AST bypasses
     const mustCatch: readonly {
       rule: number;
@@ -578,6 +636,73 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
               'declare function sleep(ms: number): Promise<void>;',
               'export async function retry(attempt: number) {',
               '  await sleep(attempt * 2000);',
+              '}',
+            ].join('\n') + '\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 9,
+        label: 'SQL integer > 2 in store/** (LIMIT 100, template snippet 16, PRAGMA 5000)',
+        minCount: 4,
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'packages/memory-core/src/store/bad-sql.ts',
+            [
+              'export function badSql(col: string) {',
+              "  const q1 = 'SELECT id FROM items WHERE tier != 30 LIMIT 100';",
+              "  const q2 = `SELECT id, snippet(chunks_fts, 0, '[', ']', '...', 16) FROM chunks_fts WHERE ${col} = ? LIMIT 50`;",
+              "  const q3 = 'PRAGMA busy_timeout = 5000';",
+              '  return { q1, q2, q3 };',
+              '}',
+            ].join('\n') + '\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 9,
+        label: 'DEFAULT_LIMITS import, renamed re-export, and property/bracket read in product code (A8)',
+        minCount: 5,
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'connectors/acme/src/bad-limits.ts',
+            [
+              "import { DEFAULT_LIMITS } from '@olympus/memory-core';",
+              'export const stop = DEFAULT_LIMITS.CONNECTOR_OVERLAP_STOP_ITEMS;',
+            ].join('\n') + '\n',
+          );
+          writeFixture(
+            dir,
+            'packages/olympus/src/engine/bad-reexport.ts',
+            [
+              "export { DEFAULT_LIMITS as FALLBACK_LIMITS } from '@olympus/memory-core';",
+              "import * as core from '@olympus/memory-core';",
+              'export const a = core.DEFAULT_LIMITS.LIST_DEFAULT_LIMIT;',
+              "export const b = core['DEFAULT_LIMITS'];",
+            ].join('\n') + '\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
+        rule: 9,
+        label: 'no fallback (?? DEFAULT_LIMITS) and optional limits?: / Limits | undefined in product deps (A8)',
+        minCount: 4,
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'packages/models/src/bad-deps.ts',
+            [
+              "import type { Limits } from '@olympus/memory-core';",
+              'export interface RouterDeps { readonly limits?: Limits; }',
+              'export interface StoreOpts { readonly limits: Limits | undefined; }',
+              'export function createRouter(deps: RouterDeps, limits?: Limits) {',
+              '  const active = deps.limits ?? DEFAULT_LIMITS;',
+              '  return { active, limits };',
               '}',
             ].join('\n') + '\n',
           );

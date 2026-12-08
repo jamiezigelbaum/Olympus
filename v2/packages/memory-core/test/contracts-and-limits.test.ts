@@ -14,6 +14,7 @@ import {
 } from '../../../testkit.ts';
 import {
   DEFAULT_LIMITS,
+  FORWARDED_ORIGIN_UNKNOWN,
   LEVELS,
   LEVEL_PRIVATE,
   LEVEL_RESERVED_LOCAL,
@@ -36,14 +37,20 @@ import {
   parseLimitsYaml,
   requiresOwnerTapToRaise,
   type AttachmentSummary,
+  type Connector,
+  type ConnectorContext,
   type CreateQueue,
   type CreateSortStage,
   type CreateVerbs,
+  type CustomSessionContext,
   type FreshnessReport,
   type FreshnessRequestOptions,
+  type Item,
   type ItemAttachmentInfo,
   type ItemCard,
   type ItemFilter,
+  type Limits,
+  type NormalizedSenderFact,
   type Queue,
   type QueueDeps,
   type QueueStageCounts,
@@ -52,6 +59,7 @@ import {
   type ReadItemPayload,
   type ReadScope,
   type RescreenItemResult,
+  type ResolvedSender,
   type SearchHit,
   type SortStage,
   type SortStageDeps,
@@ -66,15 +74,30 @@ import {
   type SourceFreshnessErrorCode,
   type SourceFreshnessOutcome,
   type Store,
+  type UpsertItemInput,
   type VerbCallOptions,
   type Verbs,
   type VerbsDeps,
 } from '../src/index.ts';
 import {
+  createScriptedConnectorContext,
+  runConnectorConformance,
   runQueueConformance,
   runSortStageConformance,
   runVerbsConformance,
+  verifyConnectorFollowsChangedLimit,
+  type ConnectorTestHarness,
+  type ExtractorFactoryOptions,
+  type ModelProviderFactoryOptions,
+  type StoreFactoryOptions,
+  type SurfaceClientFactoryOptions,
 } from '../conformance/index.ts';
+import {
+  QUEUE_CONTRACT_METHODS,
+  STORE_CONTRACT_METHODS,
+  VERBS_CONTRACT_METHODS,
+  collectSideDoorIssues,
+} from '../conformance/no-side-doors.ts';
 
 describe('L0 memory-core contracts, types, and limits', () => {
   let hookCount = 0;
@@ -377,4 +400,369 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(readShape.attachments).toHaveLength(1);
     expect(batchMethod).toBeUndefined();
   });
+
+  test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
+    expect(STORE_CONTRACT_METHODS).toHaveLength(48);
+    expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer']);
+    expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
+
+    // Clean plain object and clean class with JS #private state pass.
+    const cleanPlainVerbs = {
+      list: async () => ({ status: 'done' }),
+      read: async () => ({ status: 'done' }),
+      search: async () => ({ status: 'done' }),
+      answer: async () => ({ status: 'done' }),
+    };
+    expect(collectSideDoorIssues(cleanPlainVerbs, VERBS_CONTRACT_METHODS, 'Verbs')).toEqual([]);
+
+    class CleanQueue {
+      #secret = { prepare: () => null };
+      async start() { void this.#secret; }
+      async stop() {}
+      async requestFreshness() {}
+      async status() {}
+    }
+    expect(collectSideDoorIssues(new CleanQueue(), QUEUE_CONTRACT_METHODS, 'Queue')).toEqual([]);
+
+    // Extra own method, extra prototype method, missing method, DB handle, vector index, and nested handle all fail.
+    const withExtraOwn = { ...cleanPlainVerbs, importSettledBatch: async () => [] };
+    expect(
+      collectSideDoorIssues(withExtraOwn, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('importSettledBatch'),
+      ),
+    ).toBe(true);
+
+    class LeakyProtoQueue extends CleanQueue {
+      explainPendingWork() {
+        return [];
+      }
+    }
+    expect(
+      collectSideDoorIssues(new LeakyProtoQueue(), QUEUE_CONTRACT_METHODS, 'Queue').some((m) =>
+        m.includes('explainPendingWork'),
+      ),
+    ).toBe(true);
+
+    const missingMethod = { list: async () => {}, read: async () => {}, search: async () => {} };
+    expect(
+      collectSideDoorIssues(missingMethod, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('missing') && m.includes('answer'),
+      ),
+    ).toBe(true);
+
+    const withDbHandle = { ...cleanPlainVerbs, db: { prepare: () => null, exec: () => null } };
+    expect(
+      collectSideDoorIssues(withDbHandle, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('database handle'),
+      ),
+    ).toBe(true);
+
+    const withVectorIndex = {
+      ...cleanPlainVerbs,
+      vectorIndex: { name: 'exact', search: async () => [], upsert: async () => {} },
+    };
+    expect(
+      collectSideDoorIssues(withVectorIndex, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('vector index'),
+      ),
+    ).toBe(true);
+
+    const withNestedDb = { ...cleanPlainVerbs, internals: { db: { prepare: () => null } } };
+    expect(
+      collectSideDoorIssues(withNestedDb, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
+        m.includes('database handle'),
+      ),
+    ).toBe(true);
+  });
+
+  test(
+    'Amendment 7: exports FORWARDED_ORIGIN_UNKNOWN for forwarded_from across contract types',
+    () => {
+    expect(typeof FORWARDED_ORIGIN_UNKNOWN).toBe('string');
+    expect(FORWARDED_ORIGIN_UNKNOWN.length).toBeGreaterThan(0);
+
+    const senderFact: NormalizedSenderFact = {
+      identities: [],
+      is_from_me: false,
+      forwarded_from: FORWARDED_ORIGIN_UNKNOWN,
+    };
+    const upsertFwd: UpsertItemInput['forwarded_from'] = FORWARDED_ORIGIN_UNKNOWN;
+    const itemFwd: Item['forwarded_from'] = FORWARDED_ORIGIN_UNKNOWN;
+    const resolvedFwd: ResolvedSender['forwarded_from'] = FORWARDED_ORIGIN_UNKNOWN;
+
+    expect(senderFact.forwarded_from).toBe(FORWARDED_ORIGIN_UNKNOWN);
+    expect(upsertFwd).toBe(FORWARDED_ORIGIN_UNKNOWN);
+    expect(itemFwd).toBe(FORWARDED_ORIGIN_UNKNOWN);
+    expect(resolvedFwd).toBe(FORWARDED_ORIGIN_UNKNOWN);
+  });
+
+  test('Amendment 8: ConnectorContext and factory options require Limits and conformance catches default-limits contexts', async () => {
+    type RequiredLimits<T extends { readonly limits: Limits }> =
+      undefined extends T['limits'] ? never : true;
+    const checks: readonly [
+      RequiredLimits<ConnectorContext>,
+      RequiredLimits<CustomSessionContext>,
+      RequiredLimits<QueueDeps>,
+      RequiredLimits<SortStageDeps>,
+      RequiredLimits<VerbsDeps>,
+      RequiredLimits<StoreFactoryOptions>,
+      RequiredLimits<ModelProviderFactoryOptions>,
+      RequiredLimits<ExtractorFactoryOptions>,
+      RequiredLimits<SurfaceClientFactoryOptions>,
+    ] = [true, true, true, true, true, true, true, true, true];
+    expect(checks.every(Boolean)).toBe(true);
+
+    const makeSyntheticHarness = (ignoreCtxLimits = false): ConnectorTestHarness => {
+      const descriptor: SourceDescriptor = {
+        sourceId: 'synthetic-paging',
+        displayName: 'Synthetic Paging',
+        logoSvg: '<svg/>',
+        auth: { kind: 'none' },
+        capabilities: {
+          folders: false,
+          conversations: false,
+          labels: false,
+          senders: false,
+          media: false,
+          children: false,
+        },
+        ruleGroupings: ['source'],
+        parts: [
+          {
+            partId: 'default',
+            displayName: 'Default',
+            recordKind: 'bookmark',
+            freshness: { mode: 'interval', intervalLimit: 'SYNC_INTERVAL_DAILY_MS' },
+            costModel: { kind: 'free' },
+          },
+        ],
+      };
+
+      const connector: Connector = {
+        descriptor,
+        async sync(ctx) {
+          const overlapStop = ignoreCtxLimits
+            ? DEFAULT_LIMITS.CONNECTOR_OVERLAP_STOP_ITEMS
+            : ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS;
+          let contiguousKnown = 0;
+          let totalEmitted = 0;
+          let nextUrl: string | null = 'https://synthetic.test/page/1';
+          while (nextUrl) {
+            const res = await ctx.http({ method: 'GET', url: nextUrl });
+            if (res.outcome !== 'ok') {
+              return { outcome: res.outcome, items_emitted: totalEmitted };
+            }
+            const page = JSON.parse(res.bodyText) as {
+              readonly items: readonly { readonly id: string; readonly title: string }[];
+              readonly next?: string | null;
+            };
+            const batchItems = [];
+            let stopped = false;
+            for (const row of page.items) {
+              if (await ctx.isKnownExternalId(row.id)) {
+                contiguousKnown += 1;
+                if (contiguousKnown >= overlapStop) {
+                  stopped = true;
+                  break;
+                }
+              } else {
+                contiguousKnown = 0;
+              }
+              batchItems.push({
+                part: 'default',
+                external_id: row.id,
+                media_kind: 'bookmark' as const,
+                title: row.title,
+                body_text: row.title,
+                saved_at: ctx.nowMs(),
+              });
+            }
+            if (batchItems.length > 0) {
+              const emitted = await ctx.emit({
+                items: batchItems,
+                cursor: { page: nextUrl },
+                done: stopped || !page.next,
+              });
+              totalEmitted += emitted.accepted;
+            }
+            nextUrl = stopped ? null : (page.next ?? null);
+          }
+          return { outcome: 'ok', items_emitted: totalEmitted };
+        },
+      };
+
+      const twoPageHttp = (_req: unknown, callIndex: number) => {
+        if (callIndex === 0) {
+          return {
+            outcome: 'ok' as const,
+            status: 200,
+            headers: {},
+            bodyText: JSON.stringify({
+              items: [
+                { id: 'item-new-1', title: 'New 1' },
+                { id: 'item-known-1', title: 'Known 1' },
+              ],
+              next: 'https://synthetic.test/page/2',
+            }),
+          };
+        }
+        return {
+          outcome: 'ok' as const,
+          status: 200,
+          headers: {},
+          bodyText: JSON.stringify({
+            items: [{ id: 'item-older-2', title: 'Older 2' }],
+            next: null,
+          }),
+        };
+      };
+
+      return {
+        connector,
+        script: { httpHandler: twoPageHttp },
+        limitsScript: {
+          limitName: 'CONNECTOR_OVERLAP_STOP_ITEMS',
+          overrideValue: 1,
+          makeScript: () => ({
+            knownExternalIds: new Set(['item-known-1']),
+            httpHandler: twoPageHttp,
+          }),
+          assertBehaviour: (overridden, baseline) => {
+            expect(overridden.handle.httpCalls).toHaveLength(1);
+            expect(overridden.result.items_emitted).toBe(1);
+            expect(baseline.handle.httpCalls).toHaveLength(2);
+            expect(baseline.result.items_emitted).toBe(3);
+          },
+        },
+      };
+    };
+
+    // 1. Compliant connector passes with scripted context delivering changed limits.
+    await verifyConnectorFollowsChangedLimit(makeSyntheticHarness(false));
+
+    // 2. Fails against a context that ignores options.limits and hands over DEFAULT_LIMITS.
+    await expect(
+      verifyConnectorFollowsChangedLimit(makeSyntheticHarness(false), (sourceId, opts) =>
+        createScriptedConnectorContext(sourceId, {
+          ...opts,
+          limits: Object.freeze({ ...DEFAULT_LIMITS }),
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // 3. Fails against a connector that ignores ctx.limits and reads DEFAULT_LIMITS instead.
+    await expect(
+      verifyConnectorFollowsChangedLimit(makeSyntheticHarness(true)),
+    ).rejects.toThrow();
+  });
 });
+
+runConnectorConformance(() => {
+  const descriptor: SourceDescriptor = {
+    sourceId: 'synthetic-conformance',
+    displayName: 'Synthetic Conformance',
+    logoSvg: '<svg/>',
+    auth: { kind: 'none' },
+    capabilities: {
+      folders: false,
+      conversations: false,
+      labels: false,
+      senders: false,
+      media: false,
+      children: false,
+    },
+    ruleGroupings: ['source'],
+    parts: [
+      {
+        partId: 'default',
+        displayName: 'Default',
+        recordKind: 'bookmark',
+        freshness: { mode: 'interval', intervalLimit: 'SYNC_INTERVAL_DAILY_MS' },
+        costModel: { kind: 'free' },
+      },
+    ],
+  };
+
+  const twoPageHttp = (_req: unknown, callIndex: number) => ({
+    outcome: 'ok' as const,
+    status: 200,
+    headers: {},
+    bodyText: JSON.stringify(
+      callIndex === 0
+        ? {
+            items: [
+              { id: 'c-new-1', title: 'First' },
+              { id: 'c-known-1', title: 'Already Known' },
+            ],
+            next: 'https://synthetic.test/p2',
+          }
+        : {
+            items: [{ id: 'c-older-2', title: 'Second' }],
+            next: null,
+          },
+    ),
+  });
+
+  const connector: Connector = {
+    descriptor,
+    async sync(ctx) {
+      let contiguousKnown = 0;
+      let totalEmitted = 0;
+      let nextUrl: string | null = 'https://synthetic.test/p1';
+      while (nextUrl) {
+        const res = await ctx.http({ method: 'GET', url: nextUrl });
+        if (res.outcome !== 'ok') {
+          return { outcome: res.outcome, items_emitted: totalEmitted };
+        }
+        const page = JSON.parse(res.bodyText) as {
+          readonly items: readonly { readonly id: string; readonly title: string }[];
+          readonly next?: string | null;
+        };
+        const batchItems = [];
+        let stopped = false;
+        for (const row of page.items) {
+          if (await ctx.isKnownExternalId(row.id)) {
+            contiguousKnown += 1;
+            if (contiguousKnown >= ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS) {
+              stopped = true;
+              break;
+            }
+          } else {
+            contiguousKnown = 0;
+          }
+          batchItems.push({
+            part: 'default',
+            external_id: row.id,
+            media_kind: 'bookmark' as const,
+            title: row.title,
+            body_text: row.title,
+            saved_at: ctx.nowMs(),
+          });
+        }
+        if (batchItems.length > 0) {
+          const emitted = await ctx.emit({
+            items: batchItems,
+            cursor: { page: nextUrl },
+            done: stopped || !page.next,
+          });
+          totalEmitted += emitted.accepted;
+        }
+        nextUrl = stopped ? null : (page.next ?? null);
+      }
+      return { outcome: 'ok', items_emitted: totalEmitted };
+    },
+  };
+
+  return {
+    connector,
+    script: { httpHandler: twoPageHttp },
+    limitsScript: {
+      limitName: 'CONNECTOR_OVERLAP_STOP_ITEMS',
+      overrideValue: 1,
+      makeScript: () => ({
+        knownExternalIds: new Set(['c-known-1']),
+        httpHandler: twoPageHttp,
+      }),
+    },
+  };
+}, 'SyntheticConnector (L0 A8)');

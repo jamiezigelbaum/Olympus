@@ -10,6 +10,7 @@ import {
   type ReadScope,
   type VerbOutcome,
 } from '../src/types.ts';
+import { VERBS_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
 
 export interface VerbsSeededFixture {
   readonly privateItemId: string;
@@ -295,6 +296,22 @@ export function runVerbsConformance(
           );
           expect(countRes.kind).toBe('count');
           expect(countRes.exact_count ?? 0).toBeGreaterThanOrEqual(2);
+        } finally {
+          await harness.cleanup?.();
+        }
+      });
+    });
+
+    test('A6: no side doors — exposes only frozen Verbs methods and no db, vector index, or extra function handles', async () => {
+      await withTempDir('olympus-verbs-no-side-doors-', async (dir) => {
+        const harness = await makeVerbs(dir);
+        try {
+          assertNoSideDoors(harness.verbs, VERBS_CONTRACT_METHODS, label);
+          const privateScope = createPrivateReadScope('conformance-verbs-no-side-doors');
+          const res = await awaitVerbDone((call_id) =>
+            harness.verbs.list(privateScope, { kind: 'items', call_id }),
+          );
+          expect(res.status).toBe('done');
         } finally {
           await harness.cleanup?.();
         }
