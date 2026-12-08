@@ -37,6 +37,9 @@ jobs:
       - name: Install v2 workspace dependencies
         run: bun install --frozen-lockfile
 
+      - name: Formatter check (Biome, width 100)
+        run: bun run format:check
+
       - name: Type-check every v2 package
         run: bun run typecheck
 

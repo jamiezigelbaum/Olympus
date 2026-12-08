@@ -31,7 +31,7 @@ export type VerbOutcome<T> = ({ readonly status: 'done' } & T) | RunningResult;
 export type TotalMatching = number | `${number}+`;
 
 export interface DisambiguationCandidate {
-  readonly kind: 'conversation' | 'folder' | 'person';
+  readonly kind: 'conversation' | 'folder' | 'person' | 'item';
   readonly id: string;
   readonly title: string;
   readonly source?: string;
