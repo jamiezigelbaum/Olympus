@@ -1,7 +1,7 @@
 // Tests for the single Arm B tool table (v2/packages/olympus/src/surfaces/tools.ts).
-// Verifies: exact AST parity with frozen request types, acceptance of all M0 Test 6
-// expected-first-calls examples (made-up values), rejection of malformed/cross-action inputs,
-// runtime connector-registry source injection, and verb-selection descriptions. Both runtimes.
+// Verifies: exact AST parity with frozen request types, flat olympus_manage, levels 0/10/30 only,
+// no shipped-default schema ceilings, registry-only source IDs, Amendment 8 required limits,
+// acceptance of all M0 Test 6 expected-first-calls (including A17 search + list), and 10-source size.
 
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -11,17 +11,21 @@ import { describe, expect, test } from '../../../testkit.ts';
 import {
   DEFAULT_LIMITS,
   LEVEL_PRIVATE,
+  LEVEL_SECRET,
   LEVEL_SECURE,
   createConnectorRegistry,
+  mergeLimitsOverrides,
+  type Limits,
   type SourceDescriptor,
 } from '@olympus/memory-core';
 import { ENGINE_V1_ROUTES } from '../src/engine/api-types.ts';
+import * as toolsModule from '../src/surfaces/tools.ts';
 import {
-  TOOL_DEFINITIONS,
   createToolTable,
   getToolDefinition,
   type JsonSchema,
   type OlympusToolName,
+  type ToolTableOptions,
 } from '../src/surfaces/tools.ts';
 
 // --- Minimal strict JSON Schema validator covering every keyword used in tools.ts ---
@@ -167,53 +171,93 @@ function makeDescriptor(sourceId: string): SourceDescriptor {
   };
 }
 
+function buildDefaultTable() {
+  return createToolTable({ limits: DEFAULT_LIMITS } as ToolTableOptions);
+}
+
 describe('L5t single tool table (Arm B)', () => {
-  test('exports the exact five prefixed Arm B tools, their /v1 routes, and lookup by name', () => {
-    const names = TOOL_DEFINITIONS.map((t) => t.name);
+  test('exports the five prefixed Arm B tools via createToolTable, removes TOOL_DEFINITIONS, and looks up by name', () => {
+    expect('TOOL_DEFINITIONS' in toolsModule).toBe(false);
+    expect(() => createToolTable({} as unknown as ToolTableOptions)).toThrow();
+
+    const tools = buildDefaultTable();
+    const names = tools.map((t) => t.name);
     expect(names).toEqual(['olympus_list', 'olympus_read', 'olympus_search', 'olympus_answer', 'olympus_manage']);
 
-    expect(getToolDefinition('olympus_list')?.route).toBe(ENGINE_V1_ROUTES.verbList);
-    expect(getToolDefinition('olympus_read')?.route).toBe(ENGINE_V1_ROUTES.verbRead);
-    expect(getToolDefinition('olympus_search')?.route).toBe(ENGINE_V1_ROUTES.verbSearch);
-    expect(getToolDefinition('olympus_answer')?.route).toBe(ENGINE_V1_ROUTES.verbAnswer);
-    expect(getToolDefinition('olympus_manage')?.route).toBe(ENGINE_V1_ROUTES.manage);
+    expect(getToolDefinition('olympus_list', tools)?.route).toBe(ENGINE_V1_ROUTES.verbList);
+    expect(getToolDefinition('olympus_read', tools)?.route).toBe(ENGINE_V1_ROUTES.verbRead);
+    expect(getToolDefinition('olympus_search', tools)?.route).toBe(ENGINE_V1_ROUTES.verbSearch);
+    expect(getToolDefinition('olympus_answer', tools)?.route).toBe(ENGINE_V1_ROUTES.verbAnswer);
+    expect(getToolDefinition('olympus_manage', tools)?.route).toBe(ENGINE_V1_ROUTES.manage);
     // Unprefixed names must not be registered (avoids host collisions such as OpenClaw's built-in `read`).
-    expect(getToolDefinition('list')).toBeUndefined();
-    expect(getToolDefinition('read')).toBeUndefined();
-    expect(getToolDefinition('search')).toBeUndefined();
-    expect(getToolDefinition('answer')).toBeUndefined();
-    expect(getToolDefinition('nonexistent')).toBeUndefined();
+    expect(getToolDefinition('list', tools)).toBeUndefined();
+    expect(getToolDefinition('read', tools)).toBeUndefined();
+    expect(getToolDefinition('search', tools)).toBeUndefined();
+    expect(getToolDefinition('answer', tools)).toBeUndefined();
+    expect(getToolDefinition('nonexistent', tools)).toBeUndefined();
   });
 
-  test('takes source IDs from the connector registry at runtime without hardcoding them', () => {
+  test('takes limits from Limits or StatusResponse.limits and never reads DEFAULT_LIMITS in tools.ts', () => {
+    const toolsSource = readFileSync(resolve(V2_ROOT, 'packages/olympus/src/surfaces/tools.ts'), 'utf8');
+    expect(toolsSource).not.toContain('DEFAULT_LIMITS');
+
+    const customLimits: Limits = {
+      ...DEFAULT_LIMITS,
+      LIST_DEFAULT_LIMIT: 15,
+      LIST_MAX_LIMIT: 250,
+      READ_MAX_ITEMS: 25,
+      READ_DEFAULT_WINDOW_MESSAGES: 40,
+      READ_MAX_WINDOW_MESSAGES: 400,
+      SEARCH_DEFAULT_LIMIT: 15,
+      SEARCH_MAX_LIMIT: 120,
+    };
+    const fromLimits = createToolTable({ limits: customLimits } as ToolTableOptions);
+    const listProps = getToolDefinition('olympus_list', fromLimits)!.inputSchema.properties as Record<string, JsonSchema>;
+    const readProps = getToolDefinition('olympus_read', fromLimits)!.inputSchema.properties as Record<string, JsonSchema>;
+    const searchProps = getToolDefinition('olympus_search', fromLimits)!.inputSchema.properties as Record<string, JsonSchema>;
+
+    expect(String(listProps.limit!.description)).toContain('250');
+    expect(String(readProps.item_ids!.description)).toContain('25');
+    expect(String(readProps.last_n!.description)).toContain('400');
+    expect(String(searchProps.limit!.description)).toContain('120');
+
+    // Surfaces build from StatusResponse.limits (`readonly ResolvedLimitEntry[]`).
+    const resolved = mergeLimitsOverrides({ LIST_MAX_LIMIT: 310, SEARCH_MAX_LIMIT: 140 });
+    const fromEntries = createToolTable({ limits: resolved.entries } as ToolTableOptions);
+    const entryListProps = getToolDefinition('olympus_list', fromEntries)!.inputSchema.properties as Record<string, JsonSchema>;
+    const entrySearchProps = getToolDefinition('olympus_search', fromEntries)!.inputSchema.properties as Record<string, JsonSchema>;
+    expect(String(entryListProps.limit!.description)).toContain('310');
+    expect(String(entrySearchProps.limit!.description)).toContain('140');
+
+    // Incomplete ResolvedLimitEntry[] fails loudly instead of falling back to defaults.
+    expect(() => createToolTable({ limits: [] } as ToolTableOptions)).toThrow();
+  });
+
+  test('uses the connector registry as the sole source list and never advertises an id absent from it', () => {
     const registry = createConnectorRegistry([makeDescriptor('demo-bookmarks'), makeDescriptor('demo-chat')]);
-    const customTools = createToolTable({ registry });
+    const customTools = createToolTable({
+      limits: DEFAULT_LIMITS,
+      registry,
+      sourceIds: ['rogue-source'],
+    } as unknown as ToolTableOptions);
 
-    const listProps = getToolDefinition('olympus_list', customTools)!.inputSchema.properties as Record<string, JsonSchema>;
-    expect(String(listProps.source!.description)).toContain('demo-bookmarks');
-    expect(String(listProps.source!.description)).toContain('demo-chat');
+    const serialized = JSON.stringify(customTools);
+    expect(serialized).toContain('demo-bookmarks');
+    expect(serialized).toContain('demo-chat');
+    expect(serialized).not.toContain('rogue-source');
 
-    const readFilterProps = (
-      (getToolDefinition('olympus_read', customTools)!.inputSchema.properties as Record<string, JsonSchema>).filter!
-        .properties as Record<string, JsonSchema>
-    );
-    expect(String(readFilterProps.source!.description)).toContain('demo-bookmarks');
-
-    const manageVariants = getToolDefinition('olympus_manage', customTools)!.inputSchema.oneOf as readonly JsonSchema[];
-    const setupVariant = manageVariants.find(
-      (v) => ((v.properties as Record<string, JsonSchema>).action!.enum as string[])[0] === 'setup',
-    )!;
-    const setupSourceDesc = String((setupVariant.properties as Record<string, JsonSchema>).source!.description);
-    expect(setupSourceDesc).toContain('demo-bookmarks');
-    expect(setupSourceDesc).toContain('demo-chat');
-
-    const defaultListSourceDesc = String(
-      (getToolDefinition('olympus_list')!.inputSchema.properties as Record<string, JsonSchema>).source!.description,
-    );
-    expect(defaultListSourceDesc).not.toContain('demo-bookmarks');
+    const emptyTools = createToolTable({
+      limits: DEFAULT_LIMITS,
+      registry: createConnectorRegistry([]),
+    } as ToolTableOptions);
+    const emptySerialized = JSON.stringify(emptyTools);
+    expect(emptySerialized).not.toContain('demo-bookmarks');
+    expect(emptySerialized).not.toContain('demo-chat');
+    expect(emptySerialized).not.toContain('rogue-source');
   });
 
-  test('every field in each frozen request type appears in its schema and no extra field does', () => {
+  test('every field in each frozen request type appears in its schema and no extra field does, with flat olympus_manage', () => {
+    const tools = buildDefaultTable();
     const typesSf = parseTsFile('packages/memory-core/src/types.ts');
     const verbTypesSf = parseTsFile('packages/memory-core/src/verb-types.ts');
     const apiTypesSf = parseTsFile('packages/olympus/src/engine/api-types.ts');
@@ -232,63 +276,121 @@ describe('L5t single tool table (Arm B)', () => {
     expect(itemFilter.all).toContain('has_attachment');
     const expectedItemFilterKeys = [...itemFilter.all].sort();
     for (const verbName of ['olympus_read', 'olympus_search', 'olympus_answer'] as const) {
-      const filterSchema = (getToolDefinition(verbName)!.inputSchema.properties as Record<string, JsonSchema>).filter!;
+      const filterSchema = (getToolDefinition(verbName, tools)!.inputSchema.properties as Record<string, JsonSchema>).filter!;
       expect(schemaPropKeys(filterSchema)).toEqual(expectedItemFilterKeys);
     }
 
     // olympus_list: ItemFilter + ListInput own fields.
-    const listSchema = getToolDefinition('olympus_list')!.inputSchema;
+    const listSchema = getToolDefinition('olympus_list', tools)!.inputSchema;
     expect(schemaPropKeys(listSchema)).toEqual([...itemFilter.all, ...listInput.all].sort());
     expect(schemaRequiredKeys(listSchema)).toEqual([...itemFilter.required, ...listInput.required].sort());
 
     // olympus_read: ReadInput (including filter, order, cursor) + ReadSpan.
-    const readSchema = getToolDefinition('olympus_read')!.inputSchema;
+    const readSchema = getToolDefinition('olympus_read', tools)!.inputSchema;
     expect(schemaPropKeys(readSchema)).toEqual([...readInput.all].sort());
     expect(schemaRequiredKeys(readSchema)).toEqual([...readInput.required].sort());
-    expect(readInput.all).toContain('filter');
-    expect(readInput.all).toContain('order');
-    expect(readInput.all).toContain('cursor');
     const spanSchema = (readSchema.properties as Record<string, JsonSchema>).span!;
     expect(schemaPropKeys(spanSchema)).toEqual([...readSpan.all].sort());
     expect(schemaRequiredKeys(spanSchema)).toEqual([...readSpan.required].sort());
 
     // olympus_search: SearchInput.
-    const searchSchema = getToolDefinition('olympus_search')!.inputSchema;
+    const searchSchema = getToolDefinition('olympus_search', tools)!.inputSchema;
     expect(schemaPropKeys(searchSchema)).toEqual([...searchInput.all].sort());
     expect(schemaRequiredKeys(searchSchema)).toEqual([...searchInput.required].sort());
 
     // olympus_answer: AnswerInput.
-    const answerSchema = getToolDefinition('olympus_answer')!.inputSchema;
+    const answerSchema = getToolDefinition('olympus_answer', tools)!.inputSchema;
     expect(schemaPropKeys(answerSchema)).toEqual([...answerInput.all].sort());
     expect(schemaRequiredKeys(answerSchema)).toEqual([...answerInput.required].sort());
 
-    // olympus_manage: all 7 Manage*Op variants (+ optional call_id from ManageRequest).
+    // olympus_manage: flat object with action, op, and the exact union of all 7 Manage*Op fields + call_id.
     expect(manageRequest.all).toContain('call_id');
-    const manageVariants = getToolDefinition('olympus_manage')!.inputSchema.oneOf as readonly JsonSchema[];
-    expect(manageVariants).toHaveLength(7);
+    const manageSchema = getToolDefinition('olympus_manage', tools)!.inputSchema;
+    expect(manageSchema.oneOf).toBeUndefined();
+    expect(manageSchema.type).toBe('object');
+    expect(manageSchema.additionalProperties).toBe(false);
+    expect(schemaRequiredKeys(manageSchema)).toEqual(['action']);
 
-    const expectedOps: readonly [string, string][] = [
-      ['status', 'ManageStatusOp'],
-      ['doctor', 'ManageDoctorOp'],
-      ['setup', 'ManageSetupOp'],
-      ['privacy', 'ManagePrivacyOp'],
-      ['people', 'ManagePeopleOp'],
-      ['models', 'ManageModelsOp'],
-      ['undo', 'ManageUndoOp'],
-    ];
+    const expectedManageKeys = new Set<string>(['call_id']);
+    for (const tsName of [
+      'ManageStatusOp',
+      'ManageDoctorOp',
+      'ManageSetupOp',
+      'ManagePrivacyOp',
+      'ManagePeopleOp',
+      'ManageModelsOp',
+      'ManageUndoOp',
+    ]) {
+      for (const key of extractTypeMembers(apiTypesSf, tsName).all) {
+        expectedManageKeys.add(key);
+      }
+    }
+    expect(schemaPropKeys(manageSchema)).toEqual([...expectedManageKeys].sort());
 
-    for (const [actionName, tsName] of expectedOps) {
-      const frozen = extractTypeMembers(apiTypesSf, tsName);
-      const variant = manageVariants.find(
-        (v) => ((v.properties as Record<string, JsonSchema>).action!.enum as string[])[0] === actionName,
-      );
-      expect(variant).toBeDefined();
-      expect(schemaPropKeys(variant!)).toEqual([...frozen.all, 'call_id'].sort());
-      expect(schemaRequiredKeys(variant!)).toEqual([...frozen.required].sort());
+    // limit_name is a plain string, not an enum of all 66 limit names.
+    const manageProps = manageSchema.properties as Record<string, JsonSchema>;
+    expect(manageProps.limit_name!.type).toBe('string');
+    expect(manageProps.limit_name!.enum).toBeUndefined();
+  });
+
+  test('privacy levels accept 0, 10, and 30 only and reject 20', () => {
+    const tools = buildDefaultTable();
+    const manageSchema = getToolDefinition('olympus_manage', tools)!.inputSchema;
+
+    expect(
+      validateSchema(manageSchema, { action: 'privacy', op: 'set_item_level', item_id: 'item_1', level: 20 }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      validateSchema(manageSchema, { action: 'privacy', op: 'set_item_level', item_id: 'item_1', level: 5 }).length,
+    ).toBeGreaterThan(0);
+
+    const manageProps = manageSchema.properties as Record<string, JsonSchema>;
+    expect(manageProps.level!.enum).toEqual([LEVEL_PRIVATE, LEVEL_SECURE, LEVEL_SECRET]);
+    expect(manageProps.level!.enum).not.toContain(20);
+
+    for (const level of [LEVEL_PRIVATE, LEVEL_SECURE, LEVEL_SECRET]) {
+      expect(
+        validateSchema(manageSchema, { action: 'privacy', op: 'set_item_level', item_id: 'item_1', level }),
+      ).toEqual([]);
     }
   });
 
-  test('accepts every M0 expected-first-calls example and Amendment 4 / real-ask cases (made-up values)', () => {
+  test('does not enforce shipped defaults as schema ceilings across list, read, and search', () => {
+    const tools = buildDefaultTable();
+    const listSchema = getToolDefinition('olympus_list', tools)!.inputSchema;
+    const readSchema = getToolDefinition('olympus_read', tools)!.inputSchema;
+    const searchSchema = getToolDefinition('olympus_search', tools)!.inputSchema;
+
+    // Values above the shipped defaults pass because the engine's resolved limits are authoritative.
+    expect(validateSchema(listSchema, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT + 1 })).toEqual([]);
+    expect(validateSchema(readSchema, { last_n: DEFAULT_LIMITS.READ_MAX_WINDOW_MESSAGES + 1 })).toEqual([]);
+    expect(
+      validateSchema(readSchema, {
+        item_ids: Array.from({ length: DEFAULT_LIMITS.READ_MAX_ITEMS + 1 }, (_, i) => `id_${i}`),
+      }),
+    ).toEqual([]);
+    expect(validateSchema(searchSchema, { query: 'notes', limit: DEFAULT_LIMITS.SEARCH_MAX_LIMIT + 1 })).toEqual([]);
+
+    // Non-positive integers, bad types, unknown fields, and missing required fields are still rejected.
+    expect(validateSchema(listSchema, { limit: 0 }).length).toBeGreaterThan(0);
+    expect(validateSchema(readSchema, { last_n: 0 }).length).toBeGreaterThan(0);
+    expect(validateSchema(searchSchema, { query: 'notes', limit: 0 }).length).toBeGreaterThan(0);
+    expect(validateSchema(listSchema, { bogus: true }).length).toBeGreaterThan(0);
+    expect(validateSchema(listSchema, { has_attachment: 'yes' }).length).toBeGreaterThan(0);
+    expect(validateSchema(listSchema, { parent_item_id: 42 }).length).toBeGreaterThan(0);
+    expect(validateSchema(searchSchema, {}).length).toBeGreaterThan(0);
+    expect(validateSchema(getToolDefinition('olympus_answer', tools)!.inputSchema, {}).length).toBeGreaterThan(0);
+    expect(validateSchema(getToolDefinition('olympus_manage', tools)!.inputSchema, {}).length).toBeGreaterThan(0);
+    expect(
+      validateSchema(getToolDefinition('olympus_manage', tools)!.inputSchema, { action: 'bogus' }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      validateSchema(getToolDefinition('olympus_manage', tools)!.inputSchema, { action: 'models', bogus_field: 1 }).length,
+    ).toBeGreaterThan(0);
+  });
+
+  test('accepts every M0 expected-first-calls example (including A17 search and list) and Amendment 4 cases', () => {
+    const tools = buildDefaultTable();
     const cases: readonly { readonly askId: string; readonly tool: OlympusToolName; readonly args: Record<string, unknown> }[] = [
       { askId: 'A01', tool: 'olympus_list', args: { source: 'bookmarks-demo', limit: 20 } },
       { askId: 'A02', tool: 'olympus_list', args: { source: 'bookmarks-demo' } },
@@ -308,7 +410,8 @@ describe('L5t single tool table (Arm B)', () => {
       { askId: 'A14', tool: 'olympus_list', args: { person: 'Nadia Okafor' } },
       { askId: 'A15', tool: 'olympus_search', args: { query: 'garden wall', filter: { person: 'Samira' } } },
       { askId: 'A16', tool: 'olympus_list', args: { person: 'Haruto Sato', media_kind: 'document' } },
-      { askId: 'A17', tool: 'olympus_search', args: { query: 'Camille Laurent', filter: { person: 'Camille Laurent', media_kind: 'document' } } },
+      { askId: 'A17-search', tool: 'olympus_search', args: { query: 'Camille Laurent', filter: { person: 'Camille Laurent', media_kind: 'document' } } },
+      { askId: 'A17-list', tool: 'olympus_list', args: { person: 'Camille Laurent', media_kind: 'document' } },
       { askId: 'A18', tool: 'olympus_list', args: { kind: 'count', author: 'Tomasz', date_field: 'authored_at', after: 1_735_689_600_000, before: 1_767_225_599_999 } },
       { askId: 'A19', tool: 'olympus_read', args: { item_ids: ['item_doc_301'] } },
       { askId: 'A20', tool: 'olympus_answer', args: { question: 'Northstar late-fee terms', deep_read: true } },
@@ -365,11 +468,7 @@ describe('L5t single tool table (Arm B)', () => {
         tool: 'olympus_search',
         args: { query: 'permit', filter: { from_me: true, media_kind: ['text', 'document'] }, sort: 'newest', limit: 25, cursor: 'cur_2' },
       },
-      {
-        askId: 'A4-list-children',
-        tool: 'olympus_list',
-        args: { parent_item_id: 'item_mail_100' },
-      },
+      { askId: 'A4-list-children', tool: 'olympus_list', args: { parent_item_id: 'item_mail_100' } },
       {
         askId: 'A4-list-has-attachment',
         tool: 'olympus_list',
@@ -380,11 +479,7 @@ describe('L5t single tool table (Arm B)', () => {
         tool: 'olympus_search',
         args: { query: 'contractor invoice', filter: { media_kind: 'document', parent_item_id: 'item_mail_100', after: 1_735_689_600_000, before: 1_743_465_599_999 } },
       },
-      {
-        askId: 'A4-read-parent-email',
-        tool: 'olympus_read',
-        args: { item_ids: ['item_mail_100'] },
-      },
+      { askId: 'A4-read-parent-email', tool: 'olympus_read', args: { item_ids: ['item_mail_100'] } },
       {
         askId: 'R1-summarize-whole-thread',
         tool: 'olympus_answer',
@@ -403,86 +498,48 @@ describe('L5t single tool table (Arm B)', () => {
     ];
 
     for (const c of cases) {
-      const def = getToolDefinition(c.tool)!;
+      const def = getToolDefinition(c.tool, tools)!;
       const errors = validateSchema(def.inputSchema, c.args);
       expect(errors).toEqual([]);
     }
   });
 
-  test('rejects missing required fields, cross-action fields, unknown fields, and out-of-range limits', () => {
-    const manageSchema = getToolDefinition('olympus_manage')!.inputSchema;
-    // M0 Test 6 regression: models action sent without op must be rejected.
-    expect(validateSchema(manageSchema, { action: 'models' }).length).toBeGreaterThan(0);
-    // Cross-action field leak must be rejected.
-    expect(
-      validateSchema(manageSchema, { action: 'models', op: 'show', archive_path: '/tmp/a.zip' }).length,
-    ).toBeGreaterThan(0);
-    // Invalid numeric level or unknown limit name must be rejected.
-    expect(
-      validateSchema(manageSchema, { action: 'privacy', op: 'set_item_level', item_id: 'i1', level: 5 }).length,
-    ).toBeGreaterThan(0);
-    expect(
-      validateSchema(manageSchema, { action: 'setup', op: 'set_limit', limit_name: 'NO_SUCH_LIMIT', limit_value: 10 }).length,
-    ).toBeGreaterThan(0);
+  test('keeps descriptions concise with the list/read-not-search rule and prints 10-source size', () => {
+    const tenSourceIds = [
+      'demo-chat', 'demo-mail', 'demo-drive', 'demo-files', 'demo-notes',
+      'demo-clips', 'demo-forum', 'demo-docs', 'demo-photos', 'demo-voice',
+    ];
+    const tenSources = createConnectorRegistry(tenSourceIds.map((id) => makeDescriptor(id)));
+    const tools = createToolTable({ limits: DEFAULT_LIMITS, registry: tenSources } as ToolTableOptions);
 
-    // Verbs reject extra fields, bad Amendment 4 filter types, and missing required fields.
-    expect(validateSchema(getToolDefinition('olympus_list')!.inputSchema, { bogus: true }).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('olympus_list')!.inputSchema, { has_attachment: 'yes' }).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('olympus_list')!.inputSchema, { parent_item_id: 42 }).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('olympus_list')!.inputSchema, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT + 1 }).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('olympus_read')!.inputSchema, { last_n: DEFAULT_LIMITS.READ_MAX_WINDOW_MESSAGES + 1 }).length).toBeGreaterThan(0);
-    expect(
-      validateSchema(getToolDefinition('olympus_read')!.inputSchema, {
-        item_ids: Array.from({ length: DEFAULT_LIMITS.READ_MAX_ITEMS + 1 }, (_, i) => `id_${i}`),
-      }).length,
-    ).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('olympus_search')!.inputSchema, {}).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('olympus_search')!.inputSchema, { query: 'ok', limit: DEFAULT_LIMITS.SEARCH_MAX_LIMIT + 1 }).length).toBeGreaterThan(0);
-    expect(validateSchema(getToolDefinition('olympus_answer')!.inputSchema, {}).length).toBeGreaterThan(0);
-  });
+    const listDesc = getToolDefinition('olympus_list', tools)!.description;
+    const readDesc = getToolDefinition('olympus_read', tools)!.description;
+    const searchDesc = getToolDefinition('olympus_search', tools)!.description;
+    const answerDesc = getToolDefinition('olympus_answer', tools)!.description;
+    const manageDesc = getToolDefinition('olympus_manage', tools)!.description;
 
-  test('tool descriptions guide verb choice, parent/attachment navigation, and real ask kinds', () => {
-    const listDesc = getToolDefinition('olympus_list')!.description;
-    const readDesc = getToolDefinition('olympus_read')!.description;
-    const searchDesc = getToolDefinition('olympus_search')!.description;
-    const answerDesc = getToolDefinition('olympus_answer')!.description;
-    const manageDesc = getToolDefinition('olympus_manage')!.description;
-
-    for (const desc of [listDesc, readDesc, searchDesc, answerDesc]) {
-      for (const filterName of [
-        'conversation_query', 'folder', 'person', 'author', 'from_me',
-        'parent_item_id', 'has_attachment', 'after', 'before',
-      ]) {
-        expect(desc).toContain(filterName);
-      }
-    }
-
-    // Unmistakable list/read-not-search rule using prefixed host names.
-    expect(listDesc.toLowerCase()).toContain('never olympus_search');
-    expect(readDesc.toLowerCase()).toContain('never olympus_search');
+    // Rule test 6 showed is needed: named chat/folder/sender/person/date goes to list/read, not search.
+    expect(listDesc.toLowerCase()).toContain('olympus_search');
+    expect(readDesc.toLowerCase()).toContain('olympus_search');
     expect(searchDesc.toLowerCase()).toContain('never use olympus_search');
 
-    // Parents and attachments in one call.
-    expect(listDesc).toContain('parent_title');
-    expect(listDesc).toContain('attachment_count');
-    expect(readDesc).toContain('parent_title');
-    expect(readDesc).toContain('attachments');
-    expect(searchDesc).toContain('parent_title');
-    expect(searchDesc).toContain('attachment_count');
-
-    // Four real ask kinds: description + rough date, everything + cut short, whole chat/thread summary, exact text of one item.
-    expect(searchDesc.toLowerCase()).toContain('description and a rough date');
-    expect(searchDesc.toLowerCase()).toContain('everything about a subject');
-    expect(searchDesc.toLowerCase()).toContain('cut short');
-    expect(searchDesc).toContain('pool_capped');
-    expect(answerDesc.toLowerCase()).toContain('summarize a whole chat or email thread');
-    expect(answerDesc).toContain('conversation_id');
-    expect(answerDesc).toContain('deep_read');
-    expect(answerDesc.toLowerCase()).toContain('cut short');
-    expect(readDesc.toLowerCase()).toContain('exact text of one item');
-
-    for (const token of ['status', 'doctor', 'setup', 'privacy', 'people', 'models', 'undo', 'model_short_names']) {
-      expect(manageDesc).toContain(token);
+    // Descriptions must not dump schema field lists or result field names.
+    for (const desc of [listDesc, readDesc, searchDesc, answerDesc]) {
+      expect(desc).not.toContain('conversation_query');
+      expect(desc).not.toContain('parent_item_id');
+      expect(desc).not.toContain('total_matching');
+      expect(desc).not.toContain('attachment_count');
     }
+
+    // Manage description states the owner-tap rule once without enumerating gated ops.
+    expect(manageDesc.toLowerCase()).toContain("owner's tap");
+    expect(manageDesc).not.toContain('limit_name');
+
+    // Print the wire size with 10 sources (soft target ~10,050 chars; never assert a size number).
+    const wire = tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+    const totalChars = JSON.stringify(wire).length;
+    const breakdown = wire.map((t) => `${t.name}=${JSON.stringify(t).length}`).join(', ');
+    console.log(`[L5t] 10-source tool table size: ${totalChars} chars (${breakdown})`);
+    expect(totalChars).toBeGreaterThan(0);
   });
 });
