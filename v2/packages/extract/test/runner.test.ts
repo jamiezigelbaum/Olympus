@@ -2,14 +2,16 @@
 // Runs under both `bun test` and `node --test` via v2/testkit.ts.
 
 import { createServer } from 'node:http';
-import { writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runExtractorConformance } from '@olympus/memory-core/conformance/extractor';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import { createExtractRunner, resolveNoNetworkSandbox } from '../src/runner.ts';
+import { buildSystemdRunCommand, createExtractRunner, resolveNoNetworkSandbox, runSandboxedChild } from '../src/runner.ts';
 
 const FIXTURES_MODULE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'readers.ts');
+const PROGRESS_MODULE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'progress-reader.mjs');
 
 runExtractorConformance(
   () => ({
@@ -103,18 +105,18 @@ describe('ExtractRunner proofs (L9)', () => {
 
   test('does not kill a reader that emits progress past EXTRACT_CHILD_STALL_MS (silence, never total time)', async () => {
     await withTempDir('olympus-l9-progress-', async (dir) => {
+      // 10 ticks * 120ms = ~1200ms active work (> 2x the 500ms stall window) with zero-import child boot.
       const filePath = join(dir, 'prog.txt');
-      // 10 ticks * 80ms = ~800ms total (> 2x the 350ms stall window)
-      await writeFile(filePath, '10,80', 'utf8');
+      await writeFile(filePath, '10,120', 'utf8');
       const runner = createExtractRunner({
-        readers: [{ name: 'prog-reader', supportedMimeTypes: ['text/plain'], modulePath: FIXTURES_MODULE, exportName: 'progressingReader' }],
-        limits: { EXTRACT_CHILD_STALL_MS: 350 },
+        readers: [{ name: 'prog-reader', supportedMimeTypes: ['text/plain'], modulePath: PROGRESS_MODULE }],
+        limits: { EXTRACT_CHILD_STALL_MS: 500 },
       });
       const res = await runner.extract({
         item_id: 'item-prog',
         file_path: filePath,
         mime_type: 'text/plain',
-        size_bytes: 5,
+        size_bytes: 6,
       });
       expect(res.status).toBe('ready');
       if (res.status === 'ready') {
@@ -235,6 +237,61 @@ describe('ExtractRunner proofs (L9)', () => {
         expect(res.error).toMatch(/aborted/i);
         expect(res.retryable).toBe(true);
       }
+    });
+  });
+
+  test('systemd-run command binds a named transient unit and stall-kill invokes unit cleanup on detached readers', async () => {
+    const killed: { unit: string; userMode: boolean }[] = [];
+    const sysCmd = buildSystemdRunCommand('/bin/echo', ['hi'], false, (unit, userMode) => { killed.push({ unit, userMode }); });
+    const usrCmd = buildSystemdRunCommand('/bin/echo', ['hi'], true, (unit, userMode) => { killed.push({ unit, userMode }); });
+    expect(sysCmd.command).toBe('systemd-run');
+    expect(sysCmd.args).toContain('--unit');
+    expect(sysCmd.args).toContain('PrivateNetwork=yes');
+    expect(sysCmd.args).toContain('KillMode=control-group');
+    expect(usrCmd.args[0]).toBe('--user');
+    sysCmd.cleanup?.();
+    usrCmd.cleanup?.();
+    expect(killed.length).toBe(2);
+    expect(killed[0]!.unit).not.toBe(killed[1]!.unit);
+    expect(killed[0]!.userMode).toBe(false);
+    expect(killed[1]!.userMode).toBe(true);
+
+    // Prove runSandboxedChild calls SandboxCommand.cleanup on stall so a reader outside the wrapper's process group dies too
+    await withTempDir('olympus-l9-systemd-kill-', async (dir) => {
+      const pidFile = join(dir, 'escaped.pid');
+      let escapedPid = 0;
+      const escaped = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { detached: true, stdio: 'ignore' });
+      escapedPid = escaped.pid ?? 0;
+      escaped.unref();
+      expect(escapedPid).toBeGreaterThan(0);
+      await writeFile(pidFile, String(escapedPid), 'utf8');
+
+      let cleanupRan = false;
+      const res = await runSandboxedChild({
+        sandbox: {
+          ok: true,
+          backend: 'custom',
+          wrap: (cmd, args) => ({
+            command: cmd,
+            args,
+            backend: 'custom',
+            cleanup: () => {
+              cleanupRan = true;
+              try { process.kill(escapedPid, 'SIGKILL'); } catch { /* already dead */ }
+            },
+          }),
+        },
+        command: process.execPath,
+        args: ['-e', 'setInterval(() => {}, 60000)'],
+        stallMs: 250,
+        label: 'escaped-unit-test',
+      });
+      expect(res.stalled).toBe(true);
+      expect(cleanupRan).toBe(true);
+      await new Promise((r) => setTimeout(r, 80));
+      let alive = true;
+      try { process.kill(Number(await readFile(pidFile, 'utf8')), 0); } catch { alive = false; }
+      expect(alive).toBe(false);
     });
   });
 });

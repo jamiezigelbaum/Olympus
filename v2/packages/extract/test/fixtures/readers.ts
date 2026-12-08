@@ -3,6 +3,7 @@
 import { readFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import type { ExtractRequest, ExtractResult } from '@olympus/memory-core';
+import { runReaderChildIfMain } from '../../src/runner.ts';
 import type { ReaderContext } from '../../src/runner.ts';
 
 export async function goodReader(req: Omit<ExtractRequest, 'signal'>): Promise<ExtractResult> {
@@ -85,3 +86,13 @@ export async function networkReader(req: Omit<ExtractRequest, 'signal'>): Promis
 
   return { status: 'failed', error: `network denied (fetch=${fetchError}; tcp=${tcpError})`, retryable: false };
 }
+
+runReaderChildIfMain(import.meta.url, {
+  goodReader,
+  partialReader,
+  hangingReader,
+  progressingReader,
+  throwingReader,
+  crashingReader,
+  networkReader,
+});

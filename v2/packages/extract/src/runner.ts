@@ -4,48 +4,33 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import type { ExtractRequest, ExtractResult, Extractor, Limits, PreparedMediaInfo } from '@olympus/memory-core';
 
 export type SandboxBackend = 'darwin-sandbox-exec' | 'linux-unshare' | 'linux-systemd-run' | 'custom';
-export interface SandboxCommand { readonly command: string; readonly args: readonly string[]; readonly backend: SandboxBackend; }
+export interface SandboxCommand { readonly command: string; readonly args: readonly string[]; readonly backend: SandboxBackend; readonly cleanup?: () => void; }
 export type SandboxResolution =
   | { readonly ok: true; readonly backend: SandboxBackend; readonly wrap: (cmd: string, args: readonly string[]) => SandboxCommand }
   | { readonly ok: false; readonly reason: string };
 export type SandboxProbe = (platform: NodeJS.Platform) => SandboxResolution;
 export interface ReaderContext { readonly onProgress: () => void; }
 export type ReaderFn = (req: Omit<ExtractRequest, 'signal'>, ctx: ReaderContext) => Promise<ExtractResult> | ExtractResult;
-
+export type ReaderHandler = ReaderFn | Extractor;
 export interface RegisteredReader {
-  readonly name: string;
-  readonly supportedMimeTypes: readonly string[];
-  readonly supports?: (mimeType: string, filename?: string) => boolean;
-  readonly modulePath: string;
-  readonly exportName?: string;
+  readonly name: string; readonly supportedMimeTypes: readonly string[];
+  readonly supports?: (mimeType: string, filename?: string) => boolean; readonly modulePath: string; readonly exportName?: string;
 }
-
 export interface ExtractRunnerOptions {
-  readonly name?: string;
-  readonly readers?: readonly RegisteredReader[];
-  readonly limits?: Partial<Pick<Limits, 'EXTRACT_MAX_FILE_BYTES' | 'EXTRACT_CHILD_STALL_MS'>>;
-  readonly sandbox?: SandboxProbe;
+  readonly name?: string; readonly readers?: readonly RegisteredReader[];
+  readonly limits?: Partial<Pick<Limits, 'EXTRACT_MAX_FILE_BYTES' | 'EXTRACT_CHILD_STALL_MS'>>; readonly sandbox?: SandboxProbe;
 }
-
 export interface ExtractRunner extends Extractor { register(reader: RegisteredReader): void; }
-
 export interface SandboxedChildOptions {
-  readonly sandbox: SandboxResolution;
-  readonly command: string;
-  readonly args: readonly string[];
-  readonly stallMs: number;
-  readonly label: string;
-  readonly stdinText?: string;
-  readonly signal?: AbortSignal;
-  readonly onStdoutLine?: (line: string) => void;
-  readonly onActivity?: () => void;
+  readonly sandbox: SandboxResolution; readonly command: string; readonly args: readonly string[];
+  readonly stallMs: number; readonly label: string; readonly stdinText?: string; readonly signal?: AbortSignal;
+  readonly onStdoutLine?: (line: string) => void; readonly onStderrLine?: (line: string) => void; readonly onActivity?: () => void;
 }
-
 export interface SandboxedChildResult {
   readonly ok: boolean; readonly exitCode: number | null; readonly signal: NodeJS.Signals | null;
   readonly stalled: boolean; readonly aborted: boolean; readonly stderrTail: string; readonly error?: string;
@@ -54,33 +39,59 @@ export interface SandboxedChildResult {
 const MACOS_PROFILE = '(version 1) (allow default) (deny network*)';
 const CHILD_FLAG = '--olympus-extract-child';
 const IPC_PREFIX = '\u001eOLYMPUS_EXTRACT:';
-const RUNNER_SELF = resolve(fileURLToPath(import.meta.url));
+let systemdUnitSeq = 0;
+
+export const normalizeMime = (mime: string): string => (mime.split(';')[0] ?? '').trim().toLowerCase();
+export async function readStdinJson<T>(): Promise<T> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)));
+  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T;
+}
+export const writeStdoutLine = (line: string): Promise<void> =>
+  new Promise((res, rej) => { process.stdout.write(`${line}\n`, (err) => (err ? rej(err) : res())); });
 
 function probeBinary(cmd: string, args: readonly string[]): { ok: true } | { ok: false; reason: string } {
   const res = spawnSync(cmd, [...args], { stdio: 'pipe' });
-  if (!res.error && res.status === 0) return { ok: true };
-  return { ok: false, reason: res.error?.message || res.stderr?.toString('utf8').trim() || `exit ${String(res.status)}` };
+  return !res.error && res.status === 0
+    ? { ok: true }
+    : { ok: false, reason: res.error?.message || res.stderr?.toString('utf8').trim() || `exit ${String(res.status)}` };
+}
+
+/** Builds a systemd-run transient service command whose cleanup kills the service cgroup directly. */
+export function buildSystemdRunCommand(
+  cmd: string, args: readonly string[], userMode: boolean, killUnit?: (unit: string, isUser: boolean) => void,
+): SandboxCommand {
+  systemdUnitSeq += 1;
+  const unit = `olympus-extract-${process.pid}-${systemdUnitSeq}.service`;
+  const scope = userMode ? ['--user'] : [];
+  const killer = killUnit ?? ((u: string, isUser: boolean) => {
+    spawnSync('systemctl', [...(isUser ? ['--user'] : []), 'kill', '--signal=SIGKILL', '--kill-who=all', u], { stdio: 'ignore' });
+  });
+  return {
+    command: 'systemd-run', backend: 'linux-systemd-run', cleanup: () => killer(unit, userMode),
+    args: [...scope, '--unit', unit, '--pipe', '--wait', '--collect', '-p', 'PrivateNetwork=yes', '-p', 'KillMode=control-group', '--', cmd, ...args],
+  };
 }
 
 export function resolveNoNetworkSandbox(platform: NodeJS.Platform = process.platform): SandboxResolution {
   if (platform === 'darwin') {
-    const cmd = '/usr/bin/sandbox-exec';
-    const check = probeBinary(cmd, ['-p', MACOS_PROFILE, 'true']);
+    const cmd = '/usr/bin/sandbox-exec', check = probeBinary(cmd, ['-p', MACOS_PROFILE, 'true']);
     if (!check.ok) return { ok: false, reason: `macOS no-network sandbox (${cmd}) unavailable: ${check.reason}` };
     return { ok: true, backend: 'darwin-sandbox-exec', wrap: (t, a) => ({ command: cmd, args: ['-p', MACOS_PROFILE, t, ...a], backend: 'darwin-sandbox-exec' }) };
   }
   if (platform === 'linux') {
-    const candidates: readonly { cmd: string; prefix: readonly string[]; backend: SandboxBackend; label: string }[] = [
-      { cmd: 'unshare', prefix: ['-n', '--'], backend: 'linux-unshare', label: 'unshare -n' },
-      { cmd: 'unshare', prefix: ['-U', '-r', '-n', '--'], backend: 'linux-unshare', label: 'unshare -U -r -n' },
-      { cmd: 'systemd-run', prefix: ['--pipe', '--wait', '--collect', '-p', 'PrivateNetwork=yes', '--'], backend: 'linux-systemd-run', label: 'systemd-run' },
-      { cmd: 'systemd-run', prefix: ['--user', '--pipe', '--wait', '--collect', '-p', 'PrivateNetwork=yes', '--'], backend: 'linux-systemd-run', label: 'systemd-run --user' },
-    ];
     const failures: string[] = [];
-    for (const c of candidates) {
-      const check = probeBinary(c.cmd, [...c.prefix, 'true']);
-      if (check.ok) return { ok: true, backend: c.backend, wrap: (t, a) => ({ command: c.cmd, args: [...c.prefix, t, ...a], backend: c.backend }) };
-      failures.push(`${c.label}: ${check.reason}`);
+    for (const [label, prefix] of [['unshare -n', ['-n', '--']], ['unshare -U -r -n', ['-U', '-r', '-n', '--']]] as const) {
+      const check = probeBinary('unshare', [...prefix, 'true']);
+      if (check.ok) return { ok: true, backend: 'linux-unshare', wrap: (t, a) => ({ command: 'unshare', args: [...prefix, t, ...a], backend: 'linux-unshare' }) };
+      failures.push(`${label}: ${check.reason}`);
+    }
+    const ctlCheck = probeBinary('systemctl', ['--version']);
+    for (const [label, userMode] of [['systemd-run', false], ['systemd-run --user', true]] as const) {
+      if (!ctlCheck.ok) { failures.push(`${label}: systemctl unavailable (${ctlCheck.reason})`); continue; }
+      const probe = buildSystemdRunCommand('true', [], userMode), check = probeBinary(probe.command, probe.args);
+      if (check.ok) return { ok: true, backend: 'linux-systemd-run', wrap: (t, a) => buildSystemdRunCommand(t, a, userMode) };
+      failures.push(`${label}: ${check.reason}`);
     }
     return { ok: false, reason: `Linux no-network sandbox unavailable (${failures.join('; ')})` };
   }
@@ -89,18 +100,13 @@ export function resolveNoNetworkSandbox(platform: NodeJS.Platform = process.plat
 
 /** Validates regular-file existence and EXTRACT_MAX_FILE_BYTES before launching work. */
 export async function validateExtractInput(
-  req: ExtractRequest,
-  maxFileBytes: number,
+  req: ExtractRequest, maxFileBytes: number,
 ): Promise<{ readonly ok: true; readonly sizeBytes: number } | { readonly ok: false; readonly result: ExtractResult }> {
-  if (req.size_bytes > maxFileBytes) {
-    return { ok: false, result: { status: 'skipped', reason: `File exceeds EXTRACT_MAX_FILE_BYTES (${req.size_bytes} > ${maxFileBytes})` } };
-  }
+  if (req.size_bytes > maxFileBytes) return { ok: false, result: { status: 'skipped', reason: `File exceeds EXTRACT_MAX_FILE_BYTES (${req.size_bytes} > ${maxFileBytes})` } };
   try {
     const st = await stat(req.file_path);
     if (!st.isFile()) return { ok: false, result: { status: 'failed', error: `Input path is not a regular file: ${req.file_path}`, retryable: false } };
-    if (st.size > maxFileBytes) {
-      return { ok: false, result: { status: 'skipped', reason: `File exceeds EXTRACT_MAX_FILE_BYTES (${st.size} > ${maxFileBytes})` } };
-    }
+    if (st.size > maxFileBytes) return { ok: false, result: { status: 'skipped', reason: `File exceeds EXTRACT_MAX_FILE_BYTES (${st.size} > ${maxFileBytes})` } };
     return { ok: true, sizeBytes: st.size };
   } catch (err) {
     return { ok: false, result: { status: 'failed', error: `Cannot stat input file: ${err instanceof Error ? err.message : String(err)}`, retryable: false } };
@@ -114,36 +120,37 @@ export function runSandboxedChild(opts: SandboxedChildOptions): Promise<Sandboxe
   return new Promise((resolvePromise) => {
     const detached = process.platform !== 'win32';
     const child = spawn(wrapped.command, [...wrapped.args], { stdio: ['pipe', 'pipe', 'pipe'], detached });
-    let settled = false, stalled = false, aborted = false, stdoutBuf = '';
-    const stderrLines: string[] = [];
+    let settled = false, stalled = false, aborted = false, stdoutBuf = '', stderrBuf = '', lastStderrLine = '';
     let timer: ReturnType<typeof setTimeout> | null = null;
     const killTree = (): void => {
+      try { wrapped.cleanup?.(); } catch { /* best-effort sandbox unit cleanup */ }
       try { if (detached && child.pid) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); }
       catch { try { child.kill('SIGKILL'); } catch { /* already exited */ } }
     };
     const clearTimer = (): void => { if (timer !== null) { clearTimeout(timer); timer = null; } };
     const resetTimer = (): void => { clearTimer(); timer = setTimeout(() => { stalled = true; killTree(); }, opts.stallMs); timer.unref?.(); };
     const onAbort = (): void => { aborted = true; killTree(); };
+    const feed = (buf: string, onLine?: (l: string) => void, trackErr = false): string => {
+      for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        if (trackErr && line.trim()) lastStderrLine = line.trim();
+        onLine?.(line);
+      }
+      return buf;
+    };
     const finish = (exitCode: number | null, sig: NodeJS.Signals | null, spawnErr?: string): void => {
       if (settled) return;
       settled = true; clearTimer(); opts.signal?.removeEventListener('abort', onAbort);
       if (stdoutBuf.length > 0) { opts.onStdoutLine?.(stdoutBuf); stdoutBuf = ''; }
-      resolvePromise({ ok: !spawnErr && !stalled && !aborted && exitCode === 0, exitCode, signal: sig, stalled, aborted, stderrTail: stderrLines.slice(-2).join(' | '), error: spawnErr });
+      if (stderrBuf.length > 0) { if (stderrBuf.trim()) lastStderrLine = stderrBuf.trim(); opts.onStderrLine?.(stderrBuf); stderrBuf = ''; }
+      resolvePromise({ ok: !spawnErr && !stalled && !aborted && exitCode === 0, exitCode, signal: sig, stalled, aborted, stderrTail: lastStderrLine, error: spawnErr });
     };
     opts.signal?.addEventListener('abort', onAbort, { once: true });
     resetTimer();
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      resetTimer(); opts.onActivity?.(); stdoutBuf += chunk;
-      for (let nl = stdoutBuf.indexOf('\n'); nl >= 0; nl = stdoutBuf.indexOf('\n')) {
-        opts.onStdoutLine?.(stdoutBuf.slice(0, nl)); stdoutBuf = stdoutBuf.slice(nl + 1);
-      }
-    });
+    child.stdout.on('data', (chunk: string) => { resetTimer(); opts.onActivity?.(); stdoutBuf = feed(stdoutBuf + chunk, opts.onStdoutLine); });
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      resetTimer(); opts.onActivity?.();
-      for (const l of chunk.split('\n')) { const t = l.trim(); if (t) { stderrLines.push(t); if (stderrLines.length > 2) stderrLines.shift(); } }
-    });
+    child.stderr.on('data', (chunk: string) => { resetTimer(); opts.onActivity?.(); stderrBuf = feed(stderrBuf + chunk, opts.onStderrLine, true); });
     child.stdin.on('error', () => { /* ignore EPIPE if child exited early */ });
     if (opts.stdinText !== undefined) child.stdin.write(opts.stdinText);
     child.stdin.end();
@@ -152,7 +159,6 @@ export function runSandboxedChild(opts: SandboxedChildOptions): Promise<Sandboxe
   });
 }
 
-const normalizeMime = (mime: string): string => (mime.split(';')[0] ?? '').trim().toLowerCase();
 const mimeMatches = (pattern: string, mime: string): boolean => {
   const p = normalizeMime(pattern), m = normalizeMime(mime);
   return p === '*/*' || p === m || (p.endsWith('/*') && m.startsWith(p.slice(0, -1)));
@@ -199,48 +205,40 @@ export function createExtractRunner(options: ExtractRunnerOptions = {}): Extract
       const sandbox = getSandbox();
       if (!sandbox.ok) return { status: 'failed', error: sandbox.reason, retryable: false };
 
-      let parsedResult: ExtractResult | null = null;
+      const box: { result: ExtractResult | null } = { result: null };
       const payload = JSON.stringify({
-        modulePath: reader.modulePath, exportName: reader.exportName ?? 'default',
+        exportName: reader.exportName ?? 'default',
         req: { item_id: req.item_id, file_path: req.file_path, mime_type: req.mime_type, filename: req.filename, size_bytes: checked.sizeBytes },
       });
       const childRes = await runSandboxedChild({
-        sandbox, command: process.execPath, args: [RUNNER_SELF, CHILD_FLAG], stallMs,
+        sandbox, command: process.execPath, args: [resolve(reader.modulePath), CHILD_FLAG], stallMs,
         label: `extractor "${reader.name}"`, stdinText: `${payload}\n`, signal: req.signal,
         onStdoutLine: (line) => {
           if (!line.startsWith(IPC_PREFIX)) return;
-          try {
-            const msg = JSON.parse(line.slice(IPC_PREFIX.length)) as { type?: string; result?: unknown };
-            if (msg.type === 'result') parsedResult = normalizeExtractResult(msg.result);
-          } catch { /* ignore malformed IPC line */ }
+          try { const m = JSON.parse(line.slice(IPC_PREFIX.length)) as { type?: string; result?: unknown }; if (m.type === 'result') box.result = normalizeExtractResult(m.result); } catch { /* ignore */ }
         },
       });
       if (childRes.aborted) return { status: 'failed', error: `Extraction aborted while running "${reader.name}"`, retryable: true };
       if (childRes.stalled) return { status: 'failed', error: `Extractor child "${reader.name}" stalled after ${stallMs}ms of silence`, retryable: true };
-      if (childRes.ok && parsedResult !== null) return parsedResult;
+      if (childRes.ok && box.result !== null) return box.result;
       const detail = childRes.error || childRes.stderrTail || (childRes.signal ? `signal ${childRes.signal}` : `exit ${String(childRes.exitCode)}`);
       return { status: 'failed', error: `Extractor child "${reader.name}" failed: ${detail}`, retryable: childRes.signal !== null };
     },
   };
 }
 
-async function runChildWorker(): Promise<void> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-  const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { modulePath: string; exportName: string; req: Omit<ExtractRequest, 'signal'> };
-  const specifier = payload.modulePath.startsWith('file://') ? payload.modulePath : pathToFileURL(resolve(payload.modulePath)).href;
-  const target = ((await import(specifier)) as Record<string, unknown>)[payload.exportName];
-  const ctx: ReaderContext = { onProgress: () => { process.stdout.write(`${IPC_PREFIX}${JSON.stringify({ type: 'progress' })}\n`); } };
-  ctx.onProgress();
-  let result: ExtractResult;
-  if (typeof target === 'function') result = await (target as ReaderFn)(payload.req, ctx);
-  else if (target && typeof target === 'object' && typeof (target as Extractor).extract === 'function') {
-    result = await (target as { extract: ReaderFn }).extract(payload.req, ctx);
-  } else throw new Error(`Reader export "${payload.exportName}" in ${payload.modulePath} is neither a function nor an Extractor`);
-  const line = `${IPC_PREFIX}${JSON.stringify({ type: 'result', result })}\n`;
-  await new Promise<void>((res, rej) => { process.stdout.write(line, (err) => (err ? rej(err) : res())); });
-}
-
-if (process.argv[1] && resolve(process.argv[1]) === RUNNER_SELF && process.argv.includes(CHILD_FLAG)) {
-  runChildWorker().catch((err) => { process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`); process.exit(1); });
+/** Child-side IPC entrypoint called at the bottom of a reader module (avoids dynamic import). */
+export function runReaderChildIfMain(moduleUrl: string, handlers: ReaderHandler | Readonly<Record<string, ReaderHandler>>): void {
+  if (!process.argv[1] || resolve(process.argv[1]) !== resolve(fileURLToPath(moduleUrl)) || !process.argv.includes(CHILD_FLAG)) return;
+  (async () => {
+    const { exportName, req } = await readStdinJson<{ exportName: string; req: Omit<ExtractRequest, 'signal'> }>();
+    const target = typeof handlers === 'function' || ('extract' in handlers && typeof handlers.extract === 'function')
+      ? handlers : (handlers as Readonly<Record<string, ReaderHandler>>)[exportName];
+    const ctx: ReaderContext = { onProgress: () => { process.stdout.write(`${IPC_PREFIX}{"type":"progress"}\n`); } };
+    ctx.onProgress();
+    const result = typeof target === 'function' ? await target(req, ctx)
+      : target && typeof target === 'object' && typeof target.extract === 'function' ? await (target as { extract: ReaderFn }).extract(req, ctx)
+      : (() => { throw new Error(`Reader export "${exportName}" is neither a function nor an Extractor`); })();
+    await writeStdoutLine(`${IPC_PREFIX}${JSON.stringify({ type: 'result', result })}`);
+  })().catch((err) => { process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`); process.exit(1); });
 }
