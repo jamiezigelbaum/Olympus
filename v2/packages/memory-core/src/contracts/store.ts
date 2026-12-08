@@ -185,6 +185,18 @@ export interface ReplaceChunksResult {
   readonly released_media_sha256s: readonly string[];
 }
 
+/** Content-free receipt returned by `Store.rescreenItem` (L0 Amendment 2 correction). */
+export interface RescreenItemResult {
+  readonly applied: boolean;
+  readonly item_id: string;
+  readonly tier: Level;
+  readonly tier_source: TierSource;
+  readonly screened_hash: string | null;
+  readonly secret_detected: boolean;
+  readonly purged_derived: boolean;
+  readonly released_media_sha256s: readonly string[];
+}
+
 export interface ScopedItem extends Item {
   /** True when the item's tier exceeds the caller's ReadScope and content fields were withheld. */
   readonly content_withheld: boolean;
@@ -423,6 +435,16 @@ export interface Store {
   /** Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance). */
   importSettledItem(input: ImportSettledItemInput): Promise<UpsertItemResult>;
   replaceChunks(input: ReplaceChunksInput): Promise<ReplaceChunksResult>;
+  /**
+   * Re-runs the Store's in-transaction secret screen on an existing item's stored title, body, and metadata.
+   * On a hit, promotes the item to Secret (`tier_source: 'secret_screen'`), masks title/metadata, clears
+   * `body_text`, and physically purges chunks, FTS rows, and chunk embeddings (`purged_derived: true`).
+   * On a clean result, preserves existing `tier`/`tier_source` and updates `screened_hash`.
+   * Returns `applied: false` when the item does not exist, is deleted, or is already Secret.
+   * Called by the queue for `nextPendingWork('screen')`; a rules update forces a rescreen by clearing
+   * `screened_hash` (no new schema column).
+   */
+  rescreenItem(itemId: string): Promise<RescreenItemResult>;
 
   // Scoped reads: every method calls assertMintedReadScope(scope) first (R15, freeze review D)
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
