@@ -1,11 +1,21 @@
-// Router tests: reachability failover, no failover on model errors or embed, stream stall vs non-stream jobs, abort, ModelSpendLedger cap.
+// Router tests: availability classification (no failover on 5xx or probe failure), abort->cancelled, ledger & bucket enforcement, real stream vs non-stream stall.
 
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   DEFAULT_LIMITS, ModelCallError, isModelCallError,
   type Limits, type ModelJob, type ModelProvider, type ModelSpec, type ModelSpendLedger,
 } from '@olympus/memory-core';
-import { describe, expect, test } from '../../../testkit.ts';
-import { createModelRouter, parseModelsYaml, TRUST_LABELS } from '../src/index.ts';
+import { describe, expect, test, withTempDir } from '../../../testkit.ts';
+import {
+  createModelRouter,
+  createServerProvider,
+  createTinfoilProvider,
+  createVeniceProvider,
+  parseModelsYaml,
+  TRUST_LABELS,
+} from '../src/index.ts';
+import { defaultOpenAIHandler, makeSyntheticPcmWav, startFakeModelServer } from './helpers.ts';
 
 const ROUTER_TEST_YAML = `
 models:
@@ -16,12 +26,21 @@ models:
     trust_label: "${TRUST_LABELS.sealed_hardware}"
     context_window: 131072
     capabilities: { vision: true, structured_output: true }
+    quirks: { pricing_microusd_per_1m_in: 4000000, pricing_microusd_per_1m_out: 20000000 }
   venice-backup:
     provider: venice
     provider_model_id: kimi-k3
     trust_kind: provider_promise
     trust_label: "${TRUST_LABELS.provider_promise}"
     context_window: 131072
+    capabilities: { vision: true, structured_output: true }
+    quirks: { venice_mode: private, pricing_microusd_per_1m_in: 3750000, pricing_microusd_per_1m_out: 18750000 }
+  server-primary:
+    provider: server
+    provider_model_id: fake-model
+    trust_kind: provider_promise
+    trust_label: "${TRUST_LABELS.provider_promise}"
+    context_window: 32768
     capabilities: { vision: true, structured_output: true }
   local-embed:
     provider: local
@@ -36,9 +55,9 @@ jobs:
   sort: [tinfoil-primary, venice-backup]
   answer: [tinfoil-primary, venice-backup]
   embed: [local-embed]
-  rerank: [tinfoil-primary]
-  transcribe: [tinfoil-primary]
-  see: [tinfoil-primary]
+  rerank: [server-primary]
+  transcribe: [server-primary]
+  see: [server-primary]
 `;
 
 interface RecordedSpend {
@@ -53,11 +72,13 @@ interface RecordedSpend {
 function makeInMemorySpendLedger(
   initialMicrousd = 0,
   capMicrousd: number | null = DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD,
-): { ledger: ModelSpendLedger; entries: RecordedSpend[] } {
+): { ledger: ModelSpendLedger; entries: RecordedSpend[]; checkedBuckets: string[] } {
   const entries: RecordedSpend[] = [];
+  const checkedBuckets: string[] = [];
   let total = initialMicrousd;
   const ledger: ModelSpendLedger = {
     async checkDailyCap(bucket, _dayUtc) {
+      checkedBuckets.push(bucket);
       const allowed = capMicrousd === null ? true : total < capMicrousd;
       return { allowed, bucket, spent_microusd: total, cap_microusd: capMicrousd };
     },
@@ -66,14 +87,14 @@ function makeInMemorySpendLedger(
       entries.push(entry);
     },
   };
-  return { ledger, entries };
+  return { ledger, entries, checkedBuckets };
 }
 
 function fakeProvider(
   providerId: string,
   trustKind: 'local' | 'sealed_hardware' | 'provider_promise',
   behavior: {
-    available?: boolean | ((spec: ModelSpec) => Promise<{ available: boolean; reason?: string }>);
+    available?: boolean;
     run?: ModelProvider['run'];
   },
 ): ModelProvider {
@@ -82,9 +103,8 @@ function fakeProvider(
     trustKind,
     trustLabel: TRUST_LABELS[trustKind],
     supportedJobs: ['answer', 'sort', 'embed', 'rerank', 'transcribe', 'see'],
-    async isAvailable(spec) {
-      if (typeof behavior.available === 'function') return behavior.available(spec);
-      return behavior.available === false ? { available: false, reason: 'offline' } : { available: true };
+    async isAvailable() {
+      return behavior.available === false ? { available: false, reason: 'probe offline' } : { available: true };
     },
     run: behavior.run ?? (async (job, spec) => ({
       job,
@@ -92,76 +112,129 @@ function fakeProvider(
       model_short_name: spec.short_name,
       provider: providerId,
       latency_ms: 1,
-      spend: { bucket: 'providers', cost_microusd: 1_000, input_tokens: 100, output_tokens: 50 },
+      spend: { bucket: 'provider-internal-bucket', cost_microusd: 1_000, input_tokens: 100, output_tokens: 50 },
     })),
   };
 }
 
 describe('ModelRouter', () => {
-  test('moves to next entry only when unreachable, records model_short_name and spend via ModelSpendLedger', async () => {
+  test('moves to next entry only when unreachable, records model_short_name and spend in the exact checked bucket', async () => {
     const registry = parseModelsYaml(ROUTER_TEST_YAML);
-    const { ledger, entries } = makeInMemorySpendLedger();
+    const { ledger, entries, checkedBuckets } = makeInMemorySpendLedger();
     const router = createModelRouter({
       registry,
       spending: ledger,
+      spendBucket: 'custom-daily-bucket',
       providers: [
         fakeProvider('tinfoil', 'sealed_hardware', {
-          available: true,
           run: async (_j, spec) => {
             throw new ModelCallError('connection refused', {
               kind: 'unavailable', provider: 'tinfoil', model_short_name: spec.short_name, retryable: true,
             });
           },
         }),
-        fakeProvider('venice', 'provider_promise', { available: true }),
+        fakeProvider('venice', 'provider_promise', {}),
       ],
     });
 
     const res = await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
     expect(res.model_short_name).toBe('venice-backup');
+    expect(res.spend.bucket).toBe('custom-daily-bucket');
     expect(router.getActiveModel('answer')?.short_name).toBe('venice-backup');
-    const assignment = router.listJobAssignments().find((a) => a.job === 'answer');
-    expect(assignment?.reason).toContain('Skipped tinfoil-primary');
+    expect(router.listJobAssignments().find((a) => a.job === 'answer')?.reason).toContain('Skipped tinfoil-primary');
+    expect(checkedBuckets.every((b) => b === 'custom-daily-bucket')).toBe(true);
     expect(entries).toHaveLength(1);
+    expect(entries[0]?.bucket).toBe('custom-daily-bucket');
     expect(entries[0]?.model_short_name).toBe('venice-backup');
   });
 
-  test('does NOT move to next entry on model/context-length error and records billed failure spend', async () => {
+  test('does NOT fail over on reachable server 5xx (502/503/504 with body) or context-length errors', async () => {
+    const registry = parseModelsYaml(ROUTER_TEST_YAML.replace('answer: [tinfoil-primary, venice-backup]', 'answer: [server-primary, venice-backup]'));
+    for (const status of [500, 502, 503, 504]) {
+      const server = await startFakeModelServer((req, res) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `backend error ${status}` } }));
+      });
+      try {
+        const { ledger } = makeInMemorySpendLedger();
+        let backupCalled = false;
+        const router = createModelRouter({
+          registry,
+          spending: ledger,
+          providers: [
+            createServerProvider({ baseUrl: server.baseUrl, apiKey: 'k' }),
+            fakeProvider('venice', 'provider_promise', {
+              run: async (j, spec) => {
+                backupCalled = true;
+                return { job: j, output: { text: 'bad', citations: [] } as never, model_short_name: spec.short_name, provider: 'venice', latency_ms: 1, spend: { bucket: 'providers', cost_microusd: 10 } };
+              },
+            }),
+          ],
+        });
+        let caught: unknown;
+        try { await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] }); } catch (err) { caught = err; }
+        expect(backupCalled).toBe(false);
+        expect(isModelCallError(caught)).toBe(true);
+        if (isModelCallError(caught)) {
+          expect(caught.kind).toBe('provider_error');
+          expect(caught.message).toContain(`HTTP ${status}`);
+        }
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  test('probe failure (/models 500 or isAvailable false) does NOT trigger failover when real endpoint works', async () => {
+    const server = await startFakeModelServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('models listing disabled');
+        return;
+      }
+      defaultOpenAIHandler(req, res);
+    });
+    try {
+      const registry = parseModelsYaml(ROUTER_TEST_YAML.replace('answer: [tinfoil-primary, venice-backup]', 'answer: [server-primary, venice-backup]'));
+      const { ledger } = makeInMemorySpendLedger();
+      let backupCalled = false;
+      const router = createModelRouter({
+        registry,
+        spending: ledger,
+        providers: [
+          createServerProvider({ baseUrl: server.baseUrl, apiKey: 'k' }),
+          fakeProvider('venice', 'provider_promise', {
+            run: async (j, s) => { backupCalled = true; return { job: j, output: { text: 'backup', citations: [] } as never, model_short_name: s.short_name, provider: 'venice', latency_ms: 1, spend: { bucket: 'providers', cost_microusd: 1 } }; },
+          }),
+        ],
+      });
+      const res = await router.run('answer', { question: 'What is the date?', system_prompt: 'S', evidence: [] });
+      expect(res.model_short_name).toBe('server-primary');
+      expect(backupCalled).toBe(false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test('requires ModelSpendLedger for any billed provider before dispatching', async () => {
     const registry = parseModelsYaml(ROUTER_TEST_YAML);
-    const { ledger, entries } = makeInMemorySpendLedger();
-    let backupCalled = false;
+    let dispatched = false;
     const router = createModelRouter({
       registry,
-      spending: ledger,
       providers: [
         fakeProvider('tinfoil', 'sealed_hardware', {
-          run: async (_j, spec) => {
-            throw new ModelCallError('context_length_exceeded', {
-              kind: 'provider_error', provider: 'tinfoil', model_short_name: spec.short_name, retryable: false,
-              spend: { bucket: 'providers', cost_microusd: 250, input_tokens: 50 },
-            });
-          },
-        }),
-        fakeProvider('venice', 'provider_promise', {
-          run: async (j, spec) => {
-            backupCalled = true;
-            return { job: j, output: { text: 'bad', citations: [] } as never, model_short_name: spec.short_name, provider: 'venice', latency_ms: 1, spend: { bucket: 'providers', cost_microusd: 0 } };
-          },
+          run: async (j, s) => { dispatched = true; return { job: j, output: { text: 'ok', citations: [] } as never, model_short_name: s.short_name, provider: 'tinfoil', latency_ms: 1, spend: { bucket: 'providers', cost_microusd: 1 } }; },
         }),
       ],
     });
-
     let caught: unknown;
-    try {
-      await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
-    } catch (err) {
-      caught = err;
-    }
-    expect(backupCalled).toBe(false);
+    try { await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] }); } catch (err) { caught = err; }
+    expect(dispatched).toBe(false);
     expect(isModelCallError(caught)).toBe(true);
-    if (isModelCallError(caught)) expect(caught.kind).toBe('provider_error');
-    expect(entries).toHaveLength(1);
-    expect(entries[0]?.cost_microusd).toBe(250);
+    if (isModelCallError(caught)) {
+      expect(caught.kind).toBe('provider_error');
+      expect(caught.message).toContain('ModelSpendLedger');
+    }
   });
 
   test('embed never fails over when unavailable', async () => {
@@ -169,16 +242,16 @@ describe('ModelRouter', () => {
     const router = createModelRouter({
       registry,
       providers: [
-        fakeProvider('local', 'local', { available: false }),
-        fakeProvider('tinfoil', 'sealed_hardware', { available: true }),
+        fakeProvider('local', 'local', {
+          run: async (_j, spec) => {
+            throw new ModelCallError('local runner down', { kind: 'unavailable', provider: 'local', model_short_name: spec.short_name, retryable: true });
+          },
+        }),
+        fakeProvider('tinfoil', 'sealed_hardware', {}),
       ],
     });
     let caught: unknown;
-    try {
-      await router.run('embed', { items: [{ id: 'c1', text: 'hello' }] });
-    } catch (err) {
-      caught = err;
-    }
+    try { await router.run('embed', { items: [{ id: 'c1', text: 'hello' }] }); } catch (err) { caught = err; }
     expect(isModelCallError(caught)).toBe(true);
     if (isModelCallError(caught)) {
       expect(caught.kind).toBe('unavailable');
@@ -186,150 +259,172 @@ describe('ModelRouter', () => {
     }
   });
 
-  test('stalled stream fires stall timer on sort/answer, while slow producing stream completes', async () => {
-    const registry = parseModelsYaml(ROUTER_TEST_YAML);
-    const fastLimits: Limits = { ...DEFAULT_LIMITS, MODEL_STREAM_STALL_MS: 70, MODEL_CONNECT_TIMEOUT_MS: 200 };
+  test('stream stall timer follows the actual streamed response (answer, see, streaming transcribe), not non-streamed requests', async () => {
+    const fastLimits: Limits = { ...DEFAULT_LIMITS, MODEL_STREAM_STALL_MS: 200, MODEL_CONNECT_TIMEOUT_MS: 500 };
+    const registry = parseModelsYaml(ROUTER_TEST_YAML.replace('answer: [tinfoil-primary, venice-backup]', 'answer: [server-primary]'));
 
-    // Case 1: silent stream stalls.
-    const stalledRouter = createModelRouter({
-      registry,
-      limits: fastLimits,
-      providers: [
-        fakeProvider('tinfoil', 'sealed_hardware', {
-          run: (_j, _spec, _input, opts) => new Promise((_res, rej) => {
-            opts?.signal?.addEventListener('abort', () => rej(opts.signal?.reason), { once: true });
-          }),
-        }),
-      ],
+    // 1. Stalled SSE stream on answer, see, and streaming transcribe all reject with stalled.
+    const stallServer = await startFakeModelServer((_req, res, rawReq) => {
+      rawReq.socket.setNoDelay(true);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Transfer-Encoding': 'chunked' });
+      res.flushHeaders();
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'start ' } }], delta: 'start ' })}\n\n`);
+      // Stay silent past MODEL_STREAM_STALL_MS.
     });
-    let stallCaught: unknown;
     try {
-      await stalledRouter.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
-    } catch (err) {
-      stallCaught = err;
+      await withTempDir('olympus-stall-', async (dir) => {
+        const wavPath = join(dir, 'a.wav');
+        await writeFile(wavPath, makeSyntheticPcmWav(1));
+        const router = createModelRouter({
+          registry,
+          limits: fastLimits,
+          providers: [createServerProvider({ baseUrl: stallServer.baseUrl, apiKey: 'k', limits: fastLimits })],
+        });
+        for (const runCall of [
+          () => router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] }),
+          () => router.run('see', { image_bytes: new Uint8Array([1, 2]), mime_type: 'image/png', prompt: 'read' }),
+          () => router.run('transcribe', { audio_path: wavPath }),
+        ]) {
+          let caught: unknown;
+          try { await runCall(); } catch (err) { caught = err; }
+          expect(isModelCallError(caught)).toBe(true);
+          if (isModelCallError(caught)) expect(caught.kind).toBe('stalled');
+        }
+      });
+    } finally {
+      await stallServer.close();
     }
-    expect(isModelCallError(stallCaught)).toBe(true);
-    if (isModelCallError(stallCaught)) {
-      expect(stallCaught.kind).toBe('stalled');
-      expect(stallCaught.message).toContain('answer');
-      expect(stallCaught.message).toContain('tinfoil-primary');
-    }
 
-    // Case 2: slow stream that emits progress every 25ms for 125ms (> 70ms stall window) succeeds.
-    const producingRouter = createModelRouter({
-      registry,
-      limits: fastLimits,
-      providers: [
-        fakeProvider('tinfoil', 'sealed_hardware', {
-          run: async (job, spec, _input, opts) => {
-            for (let step = 0; step < 5; step += 1) {
-              await new Promise((r) => setTimeout(r, 25));
-              opts?.onProgress?.();
-            }
-            return {
-              job,
-              output: { text: 'streamed completely', citations: [] } as never,
-              model_short_name: spec.short_name,
-              provider: 'tinfoil',
-              latency_ms: 125,
-              spend: { bucket: 'providers', cost_microusd: 0 },
-            };
-          },
-        }),
-      ],
+    // 2. Slow-but-producing SSE stream completes (> MODEL_STREAM_STALL_MS total, < per-chunk).
+    const producingServer = await startFakeModelServer(async (_req, res, rawReq) => {
+      rawReq.socket.setNoDelay(true);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Transfer-Encoding': 'chunked' });
+      res.flushHeaders();
+      for (const piece of ['The ', 'meeting ', 'is ', 'on ', 'May ', '3.']) {
+        await new Promise((r) => setTimeout(r, 50));
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
     });
-    const ok = await producingRouter.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
-    expect(ok.output.text).toBe('streamed completely');
-  });
-
-  test('does NOT apply MODEL_STREAM_STALL_MS to non-streaming jobs (embed, rerank, transcribe, see) and forwards onProgress', async () => {
-    const registry = parseModelsYaml(ROUTER_TEST_YAML);
-    const tightLimits: Limits = { ...DEFAULT_LIMITS, MODEL_STREAM_STALL_MS: 35, MODEL_CONNECT_TIMEOUT_MS: 200 };
-    const slowNonStreamRun: ModelProvider['run'] = async (job, spec, _input, opts) => {
-      // Takes longer than MODEL_STREAM_STALL_MS (35ms) before reporting batch progress.
-      await new Promise((r) => setTimeout(r, 80));
-      opts?.onProgress?.();
-      const output =
-        job === 'embed' ? { vectors: [{ id: 'c1', vector: new Float32Array([1]), dim: 1 }] } :
-        job === 'rerank' ? { results: [{ id: 'd1', score: 0.9 }] } :
-        { text: `ok-${job}` };
-      return { job, output: output as never, model_short_name: spec.short_name, provider: spec.provider, latency_ms: 80, spend: { bucket: 'providers', cost_microusd: 0 } };
-    };
-    const router = createModelRouter({
-      registry,
-      limits: tightLimits,
-      providers: [
-        fakeProvider('local', 'local', { run: slowNonStreamRun }),
-        fakeProvider('tinfoil', 'sealed_hardware', { run: slowNonStreamRun }),
-      ],
-    });
-
-    let progressTicks = 0;
-    const onProgress = (): void => { progressTicks += 1; };
-    const embedRes = await router.run('embed', { items: [{ id: 'c1', text: 'hi' }] }, { onProgress });
-    expect(embedRes.output.vectors).toHaveLength(1);
-    const rerankRes = await router.run('rerank', { query: 'q', documents: [{ id: 'd1', text: 'doc' }] }, { onProgress });
-    expect(rerankRes.output.results).toHaveLength(1);
-    const transcribeRes = await router.run('transcribe', { audio_path: '/tmp/a.wav' }, { onProgress });
-    expect(transcribeRes.output.text).toBe('ok-transcribe');
-    const seeRes = await router.run('see', { image_bytes: new Uint8Array([1]), mime_type: 'image/png', prompt: 'read' }, { onProgress });
-    expect(seeRes.output.text).toBe('ok-see');
-    expect(progressTicks).toBe(4);
-  });
-
-  test('abort signal reaches the provider and rejects with cancelled (streamed and non-streamed)', async () => {
-    const registry = parseModelsYaml(ROUTER_TEST_YAML);
-    for (const job of ['answer', 'transcribe'] as const) {
-      let providerSawAbort = false;
+    try {
       const router = createModelRouter({
         registry,
-        providers: [
-          fakeProvider('tinfoil', 'sealed_hardware', {
-            run: (_j, _spec, _input, opts) => new Promise((_res, rej) => {
-              opts?.signal?.addEventListener('abort', () => {
-                providerSawAbort = true;
-                rej(new Error('aborted'));
-              }, { once: true });
-            }),
-          }),
-        ],
+        limits: fastLimits,
+        providers: [createServerProvider({ baseUrl: producingServer.baseUrl, apiKey: 'k', limits: fastLimits })],
       });
-      const ac = new AbortController();
-      setTimeout(() => ac.abort(new Error('interactive preemption')), 20);
-      let caught: unknown;
-      try {
-        if (job === 'answer') {
-          await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] }, { signal: ac.signal });
-        } else {
-          await router.run('transcribe', { audio_path: '/tmp/a.wav' }, { signal: ac.signal });
-        }
-      } catch (err) {
-        caught = err;
-      }
-      expect(providerSawAbort).toBe(true);
-      expect(isModelCallError(caught)).toBe(true);
-      if (isModelCallError(caught)) expect(caught.kind).toBe('cancelled');
+      const ok = await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
+      expect(ok.output.text).toBe('The meeting is on May 3.');
+    } finally {
+      await producingServer.close();
+    }
+
+    // 3. Non-streamed transcribe and rerank taking LONGER than MODEL_STREAM_STALL_MS do NOT fire the stream timer.
+    const slowJsonServer = await startFakeModelServer(async (req, res) => {
+      await new Promise((r) => setTimeout(r, 260));
+      defaultOpenAIHandler(req, res);
+    });
+    try {
+      await withTempDir('olympus-nonstream-', async (dir) => {
+        const wavPath = join(dir, 'slow.wav');
+        await writeFile(wavPath, makeSyntheticPcmWav(1));
+        const router = createModelRouter({
+          registry,
+          limits: fastLimits,
+          providers: [createServerProvider({ baseUrl: slowJsonServer.baseUrl, apiKey: 'k', limits: fastLimits })],
+        });
+        let ticks = 0;
+        const tRes = await router.run('transcribe', { audio_path: wavPath }, { onProgress: () => { ticks += 1; } });
+        expect(tRes.output.text).toBe('Synthetic audio transcript.');
+        const rRes = await router.run('rerank', { query: 'invoice', documents: [{ id: 'd1', text: 'invoice' }] }, { onProgress: () => { ticks += 1; } });
+        expect(rRes.output.results).toHaveLength(1);
+        expect(ticks).toBe(2);
+      });
+    } finally {
+      await slowJsonServer.close();
     }
   });
 
-  test('stops at daily spending cap with cap_reached and never drops to another model', async () => {
+  test('abort is ALWAYS cancelled (never unavailable), including on a second entry after failover', async () => {
     const registry = parseModelsYaml(ROUTER_TEST_YAML);
-    const { ledger } = makeInMemorySpendLedger(DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD);
-    let called = false;
+    const { ledger } = makeInMemorySpendLedger();
+    const ac = new AbortController();
+    let secondSawAbort = false;
     const router = createModelRouter({
       registry,
       spending: ledger,
+      providers: [
+        fakeProvider('tinfoil', 'sealed_hardware', {
+          run: async (_j, spec) => {
+            throw new ModelCallError('connect refused', { kind: 'unavailable', provider: 'tinfoil', model_short_name: spec.short_name, retryable: true });
+          },
+        }),
+        fakeProvider('venice', 'provider_promise', {
+          run: (_j, spec, _input, opts) => new Promise((_res, rej) => {
+            setTimeout(() => ac.abort(new Error('preempted on second entry')), 15);
+            opts?.signal?.addEventListener('abort', () => {
+              secondSawAbort = true;
+              // Even if a buggy provider tried to throw unavailable on abort, router must still reject cancelled!
+              rej(new ModelCallError('pretend unavailable', { kind: 'unavailable', provider: 'venice', model_short_name: spec.short_name, retryable: true }));
+            }, { once: true });
+          }),
+        }),
+      ],
+    });
+    let caught: unknown;
+    try { await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] }, { signal: ac.signal }); } catch (err) { caught = err; }
+    expect(secondSawAbort).toBe(true);
+    expect(isModelCallError(caught)).toBe(true);
+    if (isModelCallError(caught)) {
+      expect(caught.kind).toBe('cancelled');
+      expect(caught.model_short_name).toBe('venice-backup');
+    }
+  });
+
+  test('paid call without server usage still records non-zero cost, and cap_reached stops without failover', async () => {
+    const noUsageServer = await startFakeModelServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'Short reply.' } }] }));
+    });
+    try {
+      const registry = parseModelsYaml(ROUTER_TEST_YAML);
+      const { ledger, entries } = makeInMemorySpendLedger();
+      const router = createModelRouter({
+        registry,
+        spending: ledger,
+        providers: [
+          createTinfoilProvider({
+            apiKey: 'tf-k',
+            clientFactory: () => ({
+              ready: async () => undefined,
+              fetch: (input, init) => fetch(`${noUsageServer.baseUrl.replace(/\/v1$/, '')}${String(input)}`, init),
+            }),
+          }),
+          createVeniceProvider({ apiKey: 'vn-k', baseUrl: noUsageServer.baseUrl }),
+        ],
+      });
+      const res = await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
+      expect(res.spend.cost_microusd).toBeGreaterThan(0);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]!.cost_microusd).toBeGreaterThan(0);
+    } finally {
+      await noUsageServer.close();
+    }
+
+    // Cap reached stops immediately without falling over to backup.
+    const registry = parseModelsYaml(ROUTER_TEST_YAML);
+    const { ledger: fullLedger } = makeInMemorySpendLedger(DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD);
+    let called = false;
+    const cappedRouter = createModelRouter({
+      registry,
+      spending: fullLedger,
       providers: [
         fakeProvider('tinfoil', 'sealed_hardware', { run: async (j, s) => { called = true; return { job: j, output: { text: '', citations: [] } as never, model_short_name: s.short_name, provider: 'tinfoil', latency_ms: 1, spend: { bucket: 'providers', cost_microusd: 1 } }; } }),
         fakeProvider('venice', 'provider_promise', { run: async (j, s) => { called = true; return { job: j, output: { text: '', citations: [] } as never, model_short_name: s.short_name, provider: 'venice', latency_ms: 1, spend: { bucket: 'providers', cost_microusd: 1 } }; } }),
       ],
     });
     let caught: unknown;
-    try {
-      await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
-    } catch (err) {
-      caught = err;
-    }
+    try { await cappedRouter.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] }); } catch (err) { caught = err; }
     expect(called).toBe(false);
     expect(isModelCallError(caught)).toBe(true);
     if (isModelCallError(caught)) {

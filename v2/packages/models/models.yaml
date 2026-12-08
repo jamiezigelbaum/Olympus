@@ -72,6 +72,8 @@ models:
     quirks:
       venice_mode: private
       disable_thinking: false
+      pricing_microusd_per_1m_in: 3750000
+      pricing_microusd_per_1m_out: 18750000
 
   venice-deepseek-v4-flash:
     provider: venice
@@ -84,6 +86,8 @@ models:
     quirks:
       venice_mode: private
       disable_thinking: true
+      pricing_microusd_per_1m_in: 130000
+      pricing_microusd_per_1m_out: 260000
 
   venice-qwen3-vl-235b:
     provider: venice
@@ -97,18 +101,8 @@ models:
     quirks:
       venice_mode: private
       disable_thinking: true
-
-  venice-tee-qwen3-5-122b:
-    provider: venice
-    provider_model_id: tee-qwen3-5-122b-a10b
-    trust_kind: provider_promise
-    trust_label: "the provider's promise"
-    context_window: 131072
-    capabilities:
-      structured_output: true
-    quirks:
-      venice_mode: tee
-      disable_thinking: true
+      pricing_microusd_per_1m_in: 210000
+      pricing_microusd_per_1m_out: 1900000
 
   local-qwen3-5-4b:
     provider: local

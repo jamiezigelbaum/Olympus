@@ -1,4 +1,4 @@
-// Shared local fake HTTP server and synthetic stdio embed helper for L3 tests.
+// Shared local fake HTTP server, synthetic PCM WAV generator, and fake stdio embed helper for L3 tests.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { writeFile } from 'node:fs/promises';
@@ -122,26 +122,80 @@ export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse):
   res.end('not found');
 }
 
-export async function writeFakeEmbedHelperScript(dir: string, options: { readonly emitProgress?: boolean } = {}): Promise<string> {
-  const scriptPath = join(dir, options.emitProgress ? 'fake-embed-progress.mjs' : 'fake-embed-helper.mjs');
-  const progressLine = options.emitProgress
-    ? `process.stdout.write(JSON.stringify({ id: req.id, progress: true }) + '\\n');`
+/** Generates a valid 16-bit mono PCM WAV buffer of the requested duration in seconds. */
+export function makeSyntheticPcmWav(durationSec: number, sampleRate = 8000): Buffer {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const byteRate = sampleRate * blockAlign;
+  const dataLen = Math.round(durationSec * sampleRate) * blockAlign;
+  const buf = Buffer.alloc(44 + dataLen);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataLen, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(numChannels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataLen, 40);
+  for (let i = 0; i < dataLen; i += 2) buf.writeInt16LE((i % 200) - 100, 44 + i);
+  return buf;
+}
+
+export interface FakeEmbedHelperOptions {
+  readonly fileName?: string;
+  readonly emitProgress?: boolean;
+  readonly supportsCancel?: boolean;
+  readonly delayMs?: number;
+  readonly recordFile?: string;
+}
+
+export async function writeFakeEmbedHelperScript(dir: string, options: FakeEmbedHelperOptions = {}): Promise<string> {
+  const name = options.fileName ?? (options.emitProgress ? 'fake-embed-progress.mjs' : 'fake-embed-helper.mjs');
+  const scriptPath = join(dir, name);
+  const recordLine = options.recordFile
+    ? `appendFileSync(${JSON.stringify(options.recordFile)}, JSON.stringify(ev) + '\\n');`
     : '';
   const script = `
+import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-process.stdout.write(JSON.stringify({ ready: true, device: 'cpu', vision: true }) + '\\n');
+const record = (ev) => { ${recordLine} };
+record({ event: 'start', argv: process.argv.slice(2), pid: process.pid });
+process.stdout.write(JSON.stringify({ ready: true, device: 'cpu', vision: true, supports_cancel: ${options.supportsCancel ? 'true' : 'false'} }) + '\\n');
+const timers = new Map();
 const rl = createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   const req = JSON.parse(line);
-  ${progressLine}
-  const dim = 4;
-  const arr = new Float32Array(req.items.length * dim);
-  for (let i = 0; i < req.items.length; i += 1) {
-    const base = i * dim;
-    arr[base] = 0.5; arr[base + 1] = 0.25; arr[base + 2] = 0.125; arr[base + 3] = 0.75;
+  record({ event: 'message', req });
+  if (typeof req.cancel === 'number') {
+    const t = timers.get(req.cancel);
+    if (t) { clearTimeout(t); timers.delete(req.cancel); }
+    record({ event: 'cancelled', id: req.cancel });
+    return;
   }
-  const b64 = Buffer.from(arr.buffer).toString('base64');
-  process.stdout.write(JSON.stringify({ id: req.id, vectors: b64, dimension: dim }) + '\\n');
+  const finish = () => {
+    timers.delete(req.id);
+    ${options.emitProgress ? "process.stdout.write(JSON.stringify({ id: req.id, progress: true }) + '\\n');" : ''}
+    const dim = 4;
+    const arr = new Float32Array(req.items.length * dim);
+    for (let i = 0; i < req.items.length; i += 1) {
+      const base = i * dim;
+      arr[base] = 0.5; arr[base + 1] = 0.25; arr[base + 2] = 0.125; arr[base + 3] = 0.75;
+    }
+    const b64 = Buffer.from(arr.buffer).toString('base64');
+    process.stdout.write(JSON.stringify({ id: req.id, vectors: b64, dimension: dim }) + '\\n');
+  };
+  const delay = ${options.delayMs ?? 0};
+  if (delay > 0) {
+    timers.set(req.id, setTimeout(finish, delay));
+  } else {
+    finish();
+  }
 });
 `;
   await writeFile(scriptPath, script, 'utf8');

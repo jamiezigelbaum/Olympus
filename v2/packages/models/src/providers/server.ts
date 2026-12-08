@@ -3,7 +3,7 @@
 import type {
   Limits, ModelAvailability, ModelCallOptions, ModelJob, ModelJobInputMap, ModelProvider, ModelRunResult, ModelSpec,
 } from '@olympus/memory-core';
-import { cancelledError, modelError, probeOpenAIModels, runOpenAICompatJob } from './shared.ts';
+import { cancelledError, modelError, probeOpenAIModels, runOpenAICompatJob, wrapAdapterError } from './shared.ts';
 
 export interface ServerProviderOptions {
   readonly baseUrl?: string;
@@ -19,22 +19,27 @@ export function createServerProvider(options: ServerProviderOptions = {}): Model
   const fetchImpl = options.fetchImpl ?? fetch;
   return {
     providerId: 'server',
-    trustKind: 'local',
-    trustLabel: 'on this computer',
+    trustKind: 'provider_promise',
+    trustLabel: "the provider's promise",
     supportedJobs: options.supportedJobs ?? DEFAULT_SERVER_JOBS,
 
-    async isAvailable(_spec: ModelSpec, signal?: AbortSignal): Promise<ModelAvailability> {
+    async isAvailable(spec: ModelSpec, signal?: AbortSignal): Promise<ModelAvailability> {
+      if (signal?.aborted) throw cancelledError(spec, signal.reason);
       if (!options.baseUrl?.trim()) return { available: false, reason: 'No owner model server URL configured' };
-      return probeOpenAIModels(options.baseUrl, options.apiKey, fetchImpl, signal);
+      return probeOpenAIModels(options.baseUrl, options.apiKey, fetchImpl, spec, signal);
     },
 
     async run<J extends ModelJob>(job: J, spec: ModelSpec, input: ModelJobInputMap[J], callOptions?: ModelCallOptions): Promise<ModelRunResult<J>> {
-      if (callOptions?.signal?.aborted) throw cancelledError('server', spec.short_name, callOptions.signal.reason);
-      if (!options.baseUrl?.trim()) throw modelError('unavailable', 'server', spec.short_name, false, 'No owner model server URL configured');
-      return runOpenAICompatJob(job, spec, input, {
-        providerId: 'server', baseUrl: options.baseUrl, apiKey: options.apiKey, fetchImpl, spendBucket: 'local',
-        ...(options.limits ? { limits: options.limits } : {}),
-      }, callOptions);
+      try {
+        if (callOptions?.signal?.aborted) throw cancelledError(spec, callOptions.signal.reason);
+        if (!options.baseUrl?.trim()) throw modelError('unavailable', spec, false, 'No owner model server URL configured');
+        return await runOpenAICompatJob(job, spec, input, {
+          providerId: 'server', baseUrl: options.baseUrl, apiKey: options.apiKey, fetchImpl, spendBucket: 'local',
+          ...(options.limits ? { limits: options.limits } : {}),
+        }, callOptions);
+      } catch (err) {
+        throw wrapAdapterError(err, spec, callOptions?.signal);
+      }
     },
   };
 }

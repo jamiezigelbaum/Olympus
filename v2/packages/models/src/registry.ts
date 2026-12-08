@@ -8,7 +8,7 @@ import {
   DEFAULT_LIMITS, MODEL_JOBS, type Limits, type ModelAvailability, type ModelCapabilities, type ModelJob,
   type ModelJobAssignment, type ModelSpec, type ModelTrustKind,
 } from '@olympus/memory-core';
-import { KNOWN_PROVIDERS } from './providers/index.ts';
+import { KNOWN_PROVIDERS, getProviderPolicy } from './providers/base.ts';
 
 export const TRUST_LABELS: Readonly<Record<ModelTrustKind, string>> = Object.freeze({
   local: 'on this computer',
@@ -19,47 +19,33 @@ export const TRUST_LABELS: Readonly<Record<ModelTrustKind, string>> = Object.fre
 const VALID_JOBS: ReadonlySet<string> = new Set(MODEL_JOBS);
 const CAP_KEYS: ReadonlySet<string> = new Set(['vision', 'image_embed', 'structured_output']);
 const EMBED_THRESHOLDS = ['relevance_bar', 'photo_margin_high', 'photo_margin_low'] as const;
-export const MODEL_CAP_QUIRK_KEYS = [
-  'max_batch_items', 'max_audio_bytes', 'max_audio_seconds', 'max_image_bytes', 'max_input_chars',
-] as const;
+export const MODEL_CAP_QUIRK_KEYS = ['max_batch_items', 'max_audio_bytes', 'max_audio_seconds', 'max_image_bytes', 'max_input_chars'] as const;
 export type ModelCapQuirkKey = (typeof MODEL_CAP_QUIRK_KEYS)[number];
+export const MODEL_PRICING_QUIRK_KEYS = ['pricing_microusd_per_1m_in', 'pricing_microusd_per_1m_out', 'pricing_microusd_per_audio_second', 'pricing_microusd_per_image', 'pricing_microusd_per_call'] as const;
+export type ModelPricingQuirkKey = (typeof MODEL_PRICING_QUIRK_KEYS)[number];
 
 export function readModelCapQuirk(spec: ModelSpec, key: ModelCapQuirkKey): number | undefined {
   const val = spec.quirks?.[key];
   return typeof val === 'number' && Number.isInteger(val) && val > 0 ? val : undefined;
 }
-
-export function getTranscribeChunkLimits(
-  spec: ModelSpec,
-  limits: Limits = DEFAULT_LIMITS,
-): { readonly maxSeconds: number; readonly maxBytes: number | null } {
+export function readModelPriceQuirk(spec: ModelSpec, key: ModelPricingQuirkKey): number | undefined {
+  const val = spec.quirks?.[key];
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : undefined;
+}
+export function getTranscribeChunkLimits(spec: ModelSpec, limits: Limits = DEFAULT_LIMITS): { readonly maxSeconds: number; readonly maxBytes: number | null } {
   const quirkSec = readModelCapQuirk(spec, 'max_audio_seconds');
-  return {
-    maxSeconds: quirkSec !== undefined ? Math.min(limits.AUDIO_CHUNK_MAX_SECONDS, quirkSec) : limits.AUDIO_CHUNK_MAX_SECONDS,
-    maxBytes: readModelCapQuirk(spec, 'max_audio_bytes') ?? null,
-  };
+  return { maxSeconds: quirkSec !== undefined ? Math.min(limits.AUDIO_CHUNK_MAX_SECONDS, quirkSec) : limits.AUDIO_CHUNK_MAX_SECONDS, maxBytes: readModelCapQuirk(spec, 'max_audio_bytes') ?? null };
 }
 
 export interface JobCalibrationStatus { readonly status: 'calibrated' | 'uncalibrated' | 'not_applicable'; readonly calibration_set?: string; readonly note?: string; }
 export interface ModelsRegistry {
-  readonly models: Readonly<Record<string, ModelSpec>>;
-  readonly jobs: Readonly<Record<ModelJob, readonly ModelSpec[]>>;
-  readonly jobShortNames: Readonly<Record<ModelJob, readonly string[]>>;
-  readonly calibrationSets: Readonly<Record<string, string>>;
-  readonly jobCalibration: Readonly<Record<ModelJob, JobCalibrationStatus>>;
-  readonly overriddenModels: readonly string[];
-  readonly overriddenJobs: readonly ModelJob[];
+  readonly models: Readonly<Record<string, ModelSpec>>; readonly jobs: Readonly<Record<ModelJob, readonly ModelSpec[]>>;
+  readonly jobShortNames: Readonly<Record<ModelJob, readonly string[]>>; readonly calibrationSets: Readonly<Record<string, string>>;
+  readonly jobCalibration: Readonly<Record<ModelJob, JobCalibrationStatus>>; readonly overriddenModels: readonly string[]; readonly overriddenJobs: readonly ModelJob[];
   describeAssignments(availability?: Readonly<Record<string, ModelAvailability>>): readonly ModelJobAssignment[];
 }
-export interface LoadModelsOptions {
-  readonly defaultFilePath?: string;
-  readonly dataDir?: string;
-  readonly photoSearchEnabled?: boolean;
-  readonly allowedProviders?: ReadonlySet<string>;
-}
-export class ModelsConfigError extends Error {
-  constructor(message: string) { super(message); this.name = 'ModelsConfigError'; }
-}
+export interface LoadModelsOptions { readonly defaultFilePath?: string; readonly dataDir?: string; readonly photoSearchEnabled?: boolean; readonly allowedProviders?: ReadonlySet<string>; }
+export class ModelsConfigError extends Error { constructor(message: string) { super(message); this.name = 'ModelsConfigError'; } }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 function fail(msg: string): never { throw new ModelsConfigError(msg); }
@@ -76,6 +62,13 @@ function parseCapabilities(shortName: string, raw: unknown): ModelCapabilities {
   return Object.freeze(out);
 }
 
+function validatePricing(spec: ModelSpec): void {
+  const inPrice = readModelPriceQuirk(spec, 'pricing_microusd_per_1m_in'), outPrice = readModelPriceQuirk(spec, 'pricing_microusd_per_1m_out');
+  const hasToken = inPrice !== undefined && outPrice !== undefined && (inPrice > 0 || outPrice > 0);
+  const hasUnit = (readModelPriceQuirk(spec, 'pricing_microusd_per_audio_second') ?? 0) > 0 || (readModelPriceQuirk(spec, 'pricing_microusd_per_image') ?? 0) > 0 || (readModelPriceQuirk(spec, 'pricing_microusd_per_call') ?? 0) > 0;
+  if (!hasToken && !hasUnit) fail(`Model "${spec.short_name}": billed provider "${spec.provider}" requires positive pricing in quirks (pricing_microusd_per_1m_in + pricing_microusd_per_1m_out, or per-unit pricing)`);
+}
+
 function validateModelEntry(shortName: string, raw: unknown, allowedProviders: ReadonlySet<string>): { readonly spec: ModelSpec; readonly calibrationSet?: string } {
   if (!shortName.trim() || /\s/.test(shortName)) fail(`Invalid model short name "${shortName}"`);
   if (!isRecord(raw)) fail(`Model "${shortName}": entry must be a mapping`);
@@ -85,8 +78,16 @@ function validateModelEntry(shortName: string, raw: unknown, allowedProviders: R
   if (typeof providerModelId !== 'string' || !providerModelId.trim()) fail(`Model "${shortName}": missing non-empty provider_model_id`);
   const trustKind = raw.trust_kind;
   if (trustKind !== 'local' && trustKind !== 'sealed_hardware' && trustKind !== 'provider_promise') fail(`Model "${shortName}": invalid trust_kind "${String(trustKind)}"`);
-  const expectedLabel = TRUST_LABELS[trustKind];
-  const trustLabel = raw.trust_label ?? expectedLabel;
+
+  // Trust label must be earned by provider + mode + transport, never freely declared.
+  const policy = getProviderPolicy(provider);
+  if (policy) {
+    if (!policy.allowedTrustKinds.has(trustKind)) fail(`Model "${shortName}": provider "${provider}" cannot claim trust_kind "${trustKind}" (allowed: ${[...policy.allowedTrustKinds].join(', ')})`);
+  } else if (trustKind === 'local' || trustKind === 'sealed_hardware') {
+    fail(`Model "${shortName}": provider "${provider}" cannot claim trust_kind "${trustKind}" without a verified adapter policy`);
+  }
+
+  const expectedLabel = TRUST_LABELS[trustKind], trustLabel = raw.trust_label ?? expectedLabel;
   if (trustLabel !== expectedLabel) fail(`Model "${shortName}": trust_label "${String(trustLabel)}" must be "${expectedLabel}" for trust_kind "${trustKind}"`);
   let contextWindow: number | undefined;
   if (raw.context_window !== undefined && raw.context_window !== null) {
@@ -104,9 +105,11 @@ function validateModelEntry(shortName: string, raw: unknown, allowedProviders: R
     if (!isRecord(raw.quirks)) fail(`Model "${shortName}": quirks must be a mapping`);
     for (const key of MODEL_CAP_QUIRK_KEYS) {
       const val = raw.quirks[key];
-      if (val !== undefined && val !== null && (typeof val !== 'number' || !Number.isInteger(val) || val <= 0)) {
-        fail(`Model "${shortName}": quirk "${key}" must be a positive integer`);
-      }
+      if (val !== undefined && val !== null && (typeof val !== 'number' || !Number.isInteger(val) || val <= 0)) fail(`Model "${shortName}": quirk "${key}" must be a positive integer`);
+    }
+    for (const key of MODEL_PRICING_QUIRK_KEYS) {
+      const val = raw.quirks[key];
+      if (val !== undefined && val !== null && (typeof val !== 'number' || !Number.isFinite(val) || val < 0)) fail(`Model "${shortName}": quirk "${key}" must be a non-negative finite number`);
     }
     quirks = Object.freeze({ ...raw.quirks });
   }
@@ -127,6 +130,9 @@ function validateModelEntry(shortName: string, raw: unknown, allowedProviders: R
     ...(contextWindow !== undefined ? { context_window: contextWindow } : {}), capabilities,
     ...(minRamGb !== undefined ? { min_ram_gb: minRamGb } : {}), ...(quirks ? { quirks } : {}), ...(thresholds ? { calibrated_thresholds: thresholds } : {}),
   });
+  const policyErr = policy?.validateSpec?.(spec);
+  if (policyErr) fail(policyErr);
+  if (policy?.billed) validatePricing(spec);
   return { spec, ...(calibrationSet ? { calibrationSet } : {}) };
 }
 
@@ -137,36 +143,33 @@ function validateJobEntry(job: ModelJob, spec: ModelSpec, calibrationSet: string
   if (job === 'embed') {
     if (spec.trust_kind !== 'local') fail(`Job "embed" entry "${spec.short_name}": embed models must run locally on this computer`);
     if (photoSearchEnabled && spec.capabilities.image_embed !== true) fail(`Job "embed" entry "${spec.short_name}": model lacks required capability "image_embed" while photo search is on`);
-    for (const key of EMBED_THRESHOLDS) {
-      if (spec.calibrated_thresholds?.[key] === undefined) fail(`Job "embed" entry "${spec.short_name}": missing required calibrated threshold "${key}"`);
-    }
+    for (const key of EMBED_THRESHOLDS) if (spec.calibrated_thresholds?.[key] === undefined) fail(`Job "embed" entry "${spec.short_name}": missing required calibrated threshold "${key}"`);
     if (!calibrationSet) fail(`Job "embed" entry "${spec.short_name}": missing calibration_set for calibrated thresholds`);
   }
 }
 
 export function buildModelsRegistry(
-  defaultsRaw: unknown,
-  overridesRaw?: unknown,
+  defaultsRaw: unknown, overridesRaw?: unknown,
   options: { readonly photoSearchEnabled?: boolean; readonly allowedProviders?: ReadonlySet<string> } = {},
 ): ModelsRegistry {
   if (!isRecord(defaultsRaw)) fail('Default models.yaml must be a YAML mapping');
   if (overridesRaw !== undefined && overridesRaw !== null && !isRecord(overridesRaw)) fail('Owner models.yaml override must be a YAML mapping');
-  const photoSearchEnabled = options.photoSearchEnabled ?? true;
-  const allowedProviders = options.allowedProviders ?? KNOWN_PROVIDERS;
+  const photoSearchEnabled = options.photoSearchEnabled ?? true, allowedProviders = options.allowedProviders ?? KNOWN_PROVIDERS;
   const overrides = isRecord(overridesRaw) ? overridesRaw : {};
-
   const mergedRaw: Record<string, unknown> = isRecord(defaultsRaw.models) ? { ...defaultsRaw.models } : {};
   const overriddenModels: string[] = [];
   if (overrides.models !== undefined && overrides.models !== null) {
     if (!isRecord(overrides.models)) fail('Owner models.yaml "models" section must be a mapping');
     for (const [k, v] of Object.entries(overrides.models)) {
-      mergedRaw[k] = isRecord(v) && isRecord(mergedRaw[k]) ? { ...(mergedRaw[k] as Record<string, unknown>), ...v } : v;
+      const base = mergedRaw[k];
+      mergedRaw[k] = isRecord(v) && isRecord(base)
+        ? { ...base, ...v, ...(isRecord(base.quirks) && isRecord(v.quirks) ? { quirks: { ...base.quirks, ...v.quirks } } : {}), ...(isRecord(base.capabilities) && isRecord(v.capabilities) ? { capabilities: { ...base.capabilities, ...v.capabilities } } : {}) }
+        : v;
       overriddenModels.push(k);
     }
   }
 
-  const models: Record<string, ModelSpec> = {};
-  const calibrationSets: Record<string, string> = {};
+  const models: Record<string, ModelSpec> = {}, calibrationSets: Record<string, string> = {};
   for (const [name, entry] of Object.entries(mergedRaw)) {
     const parsed = validateModelEntry(name, entry, allowedProviders);
     models[name] = parsed.spec;
@@ -181,9 +184,7 @@ export function buildModelsRegistry(
     if (!VALID_JOBS.has(key)) fail(`Unknown job "${key}" in models.yaml (only ${MODEL_JOBS.join(', ')} are allowed)`);
   }
 
-  const jobs = {} as Record<ModelJob, readonly ModelSpec[]>;
-  const jobShortNames = {} as Record<ModelJob, readonly string[]>;
-  const overriddenJobs: ModelJob[] = [];
+  const jobs = {} as Record<ModelJob, readonly ModelSpec[]>, jobShortNames = {} as Record<ModelJob, readonly string[]>, overriddenJobs: ModelJob[] = [];
   for (const job of MODEL_JOBS) {
     const hasOv = Object.prototype.hasOwnProperty.call(ovJobs, job);
     if (hasOv) overriddenJobs.push(job);
@@ -197,26 +198,19 @@ export function buildModelsRegistry(
       const spec = models[item];
       if (!spec) fail(`Job "${job}" entry "${item}": unknown model short name`);
       validateJobEntry(job, spec, calibrationSets[item], photoSearchEnabled);
-      specs.push(spec);
-      names.push(item);
+      specs.push(spec); names.push(item);
     }
-    jobs[job] = Object.freeze(specs);
-    jobShortNames[job] = Object.freeze(names);
+    jobs[job] = Object.freeze(specs); jobShortNames[job] = Object.freeze(names);
   }
 
-  const calSource = overrides.job_calibration ?? defaultsRaw.job_calibration;
-  const rawCal: Record<string, unknown> = isRecord(calSource) ? calSource : {};
+  const calSource = overrides.job_calibration ?? defaultsRaw.job_calibration, rawCal: Record<string, unknown> = isRecord(calSource) ? calSource : {};
   const jobCalibration = {} as Record<ModelJob, JobCalibrationStatus>;
   for (const job of MODEL_JOBS) {
     const e = rawCal[job];
     if (isRecord(e)) {
       const s = e.status;
       if (s !== 'calibrated' && s !== 'uncalibrated' && s !== 'not_applicable') fail(`job_calibration.${job}: invalid status "${String(s)}"`);
-      jobCalibration[job] = Object.freeze({
-        status: s,
-        ...(typeof e.calibration_set === 'string' ? { calibration_set: e.calibration_set } : {}),
-        ...(typeof e.note === 'string' ? { note: e.note } : {}),
-      });
+      jobCalibration[job] = Object.freeze({ status: s, ...(typeof e.calibration_set === 'string' ? { calibration_set: e.calibration_set } : {}), ...(typeof e.note === 'string' ? { note: e.note } : {}) });
     } else jobCalibration[job] = Object.freeze({ status: 'uncalibrated' });
   }
 
@@ -251,8 +245,7 @@ function loadYamlDocument(text: string, label: string): unknown {
 }
 
 export function parseModelsYaml(
-  defaultsYaml: string,
-  overridesYaml?: string,
+  defaultsYaml: string, overridesYaml?: string,
   options?: { readonly photoSearchEnabled?: boolean; readonly allowedProviders?: ReadonlySet<string> },
 ): ModelsRegistry {
   const defaultsRaw = loadYamlDocument(defaultsYaml, 'default models.yaml');

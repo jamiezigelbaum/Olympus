@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rename, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DEFAULT_LIMITS, type Limits } from '@olympus/memory-core';
+import { DEFAULT_LIMITS, type Limits, type ModelSpec } from '@olympus/memory-core';
 
 export interface PinnedArtifact { readonly name: string; readonly url: string; readonly bytes: number; readonly sha256: string; }
 export type DownloadStatus = 'downloading' | 'verifying' | 'verified' | 'failed';
@@ -13,8 +13,21 @@ export interface DownloadProgressEvent {
   readonly total_bytes: number; readonly status: DownloadStatus; readonly error?: string;
 }
 export interface DownloadOptions {
-  readonly modelShortName: string; readonly destDir: string; readonly signal?: AbortSignal;
+  readonly spec: ModelSpec; readonly destDir: string; readonly signal?: AbortSignal;
   readonly onProgress?: (event: DownloadProgressEvent) => void; readonly fetchImpl?: typeof fetch; readonly limits?: Limits;
+}
+
+export function extractPinnedArtifact(spec: ModelSpec): PinnedArtifact | null {
+  const raw = spec.quirks?.download;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.name !== 'string' || !rec.name.trim() ||
+    typeof rec.url !== 'string' || !rec.url.trim() ||
+    typeof rec.bytes !== 'number' || !Number.isInteger(rec.bytes) || rec.bytes < 0 ||
+    typeof rec.sha256 !== 'string' || !rec.sha256.trim()
+  ) return null;
+  return { name: rec.name.trim(), url: rec.url.trim(), bytes: rec.bytes, sha256: rec.sha256.trim() };
 }
 
 export function sha256File(filePath: string): Promise<string> {
@@ -33,7 +46,7 @@ export async function downloadPinnedArtifact(artifact: PinnedArtifact, options: 
   const limits = options.limits ?? DEFAULT_LIMITS, fetchImpl = options.fetchImpl ?? fetch;
   const finalPath = join(options.destDir, artifact.name), partPath = `${finalPath}.part`, expectedSha = artifact.sha256.toLowerCase();
   const emit = (status: DownloadStatus, bytesDownloaded: number, error?: string): void => {
-    options.onProgress?.({ model_short_name: options.modelShortName, artifact_name: artifact.name, bytes_downloaded: bytesDownloaded, total_bytes: artifact.bytes, status, ...(error !== undefined ? { error } : {}) });
+    options.onProgress?.({ model_short_name: options.spec.short_name, artifact_name: artifact.name, bytes_downloaded: bytesDownloaded, total_bytes: artifact.bytes, status, ...(error !== undefined ? { error } : {}) });
   };
   await mkdir(options.destDir, { recursive: true });
   const existingFinal = await fileSizeOrZero(finalPath);
