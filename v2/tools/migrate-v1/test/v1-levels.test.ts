@@ -326,5 +326,26 @@ describe('v1-levels single derivation point (R24e, R45)', () => {
     expect(resolveV1ItemLevel({ activeTrustDomains: [LOW_DOMAIN], trustTiers: [SECRET_TRUST_TIER], overrideTier: LOW_LEDGER, bodyText: 'short', chunks: [] }).tier).toBe(LEVEL_SECRET);
     expect(resolveV1ItemLevel({ activeTrustDomains: [LOW_DOMAIN], snifferVerdicts: [HIGH_SNIFFER, LOW_SNIFFER], bodyText: 'short', chunks: [] }).tier).toBe(LEVEL_SECURE);
     expect(resolveV1ItemLevel({ activeTrustDomains: [LOW_DOMAIN], mediaVerdicts: [LOW_MEDIA, HIGH_MEDIA], bodyText: 'short', chunks: [] }).tier).toBe(LEVEL_SECURE);
+
+    // Multi-ledger, extraWindowVerdicts, and long-body monotonicity (for any non-empty signal set)
+    const longText = `a${' '.repeat(V1_EXCERPT_MAX_CHARS)}b`;
+    for (let trial = 0; trial < 200; trial += 1) {
+      const size = 1 + Math.floor(rng() * 6);
+      const base: AtomicSignal[] = Array.from({ length: size }, () => pick(universe));
+      const added = pick(universe);
+      const makeLong = (sigs: readonly AtomicSignal[]): V1LevelSignals => {
+        const built = buildInput(sigs);
+        return {
+          ...built,
+          extraWindowVerdicts: sigs.filter((s) => s.kind === 'window').map((s) => s.raw),
+          bodyText: longText,
+          chunks: [{ text: longText, windowVerdicts: new Map() }],
+        };
+      };
+      const baseRes = resolveV1ItemLevel(makeLong(base));
+      const extRes = resolveV1ItemLevel(makeLong([...base, added]));
+      expect(baseRes.tier).toBeGreaterThanOrEqual(LEVEL_SECURE);
+      expect(extRes.tier).toBeGreaterThanOrEqual(baseRes.tier);
+    }
   });
 });
