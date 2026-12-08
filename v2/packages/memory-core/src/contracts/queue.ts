@@ -3,12 +3,17 @@
 //
 // Invariants:
 // - Only the queue holds the Store for derived background work.
+// - The queue never screens directly; secret screening happens only inside Store's write
+//   transactions. For `nextPendingWork('screen')`, the queue calls `Store.rescreenItem(item_id)`.
 // - The queue reads pending items using the single elevated ReadScope minted by the gate at startup
-//   (never minting a scope itself), hands item text to SortStage, and writes verdicts through
-//   Store.recordJudgeVerdict() with the hash it read.
+//   (never minting a scope itself), hands item text to SortStage, and writes returned `verdicts`
+//   through `Store.recordJudgeVerdict()` with the hash it read. For `undecided` items it writes
+//   no verdict and records a failed `'judge'` attempt so the item stays pending (already treated
+//   as Secure) and parks at `WORK_MAX_ATTEMPTS`.
 // - stop() resolves only after all in-flight writes have settled.
 // - status() returns content-free counts only.
-// - requestFreshness() reports per source and never throws for one source's failure.
+// - requestFreshness() waits up to `limits.ON_ASK_FRESHNESS_WAIT_MS` (limits row 45), reports per
+//   source using closed error codes (never raw provider text), and never throws for one source's failure.
 // - ModelCallError(kind: 'cancelled') re-queues work without recording a failure.
 // - Repeatedly failing items park in work_failures at WORK_MAX_ATTEMPTS.
 
@@ -19,15 +24,17 @@ import type { Connector } from './connector.ts';
 import type { CredentialStore } from './credential-store.ts';
 import type { Extractor } from './extractor.ts';
 import type { ModelRouter } from './model-provider.ts';
-import type { SecretScreen } from './secret-screen.ts';
 import type { SortStage } from './sort-stage.ts';
 import type { Store } from './store.ts';
 import type { VectorIndex } from './vector-index.ts';
 
+/**
+ * Options for `Queue.requestFreshness()`.
+ * The wait budget before returning `'timed_out'` while sync finishes in the background is
+ * always `limits.ON_ASK_FRESHNESS_WAIT_MS` (limits row 45) and nowhere else.
+ */
 export interface FreshnessRequestOptions {
   readonly signal?: AbortSignal;
-  /** Max wait before returning timed_out while sync finishes in the background; defaults to limits.ON_ASK_FRESHNESS_WAIT_MS. */
-  readonly waitBudgetMs?: number;
   /** Bypass ON_ASK_FRESHNESS_MIN_AGE_MS (e.g. explicit owner "Sync now"). */
   readonly force?: boolean;
 }
@@ -40,6 +47,17 @@ export type SourceFreshnessOutcome =
   | 'cap_reached'
   | 'skipped';
 
+/**
+ * Closed reason code for a failed freshness check (never raw provider text,
+ * because freshness reports can reach tool results read by a private model).
+ */
+export type SourceFreshnessErrorCode =
+  | 'auth_expired'
+  | 'rate_limited'
+  | 'transient'
+  | 'item_bad'
+  | 'no_connector';
+
 export interface SourceFreshnessEntry {
   readonly source: string;
   readonly part: string;
@@ -47,7 +65,7 @@ export interface SourceFreshnessEntry {
   readonly outcome: SourceFreshnessOutcome;
   readonly items_emitted: number;
   readonly checked_at: number;
-  readonly error?: string;
+  readonly error?: SourceFreshnessErrorCode;
 }
 
 export interface FreshnessReport {
@@ -92,6 +110,7 @@ export interface Queue {
 /**
  * Dependency injection shape for composing Queue at engine startup (no singletons).
  * `elevatedScope` must be a gate-minted ReadScope (verified via `assertMintedReadScope`).
+ * Deliberately carries no `SecretScreen`: screening runs exclusively inside `Store`.
  */
 export interface QueueDeps {
   readonly store: Store;
@@ -99,7 +118,6 @@ export interface QueueDeps {
   readonly vectorIndex: VectorIndex;
   readonly extractors: readonly Extractor[];
   readonly sortStage: SortStage;
-  readonly secretScreen: SecretScreen;
   readonly connectorRegistry: ConnectorRegistryView;
   readonly credentialStore: CredentialStore;
   readonly limits: Limits;
