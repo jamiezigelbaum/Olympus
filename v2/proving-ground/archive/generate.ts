@@ -5,6 +5,8 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { SeededRng } from '../m0/lib/rng.ts';
+import { writePracticeAsks } from './asks.ts';
+import { writeConnectorFixtures } from './connector-fixtures.ts';
 import { writeV1DataRoot } from './v1-writer.ts';
 import { buildCanaries, type ArchiveScale } from './world.ts';
 
@@ -36,8 +38,10 @@ export function generateArchive(opts: { seed: number; outDir: string; scale: Arc
   const canaries = buildCanaries(rng);
   const v1Root = join(opts.outDir, 'v1-data');
   const summary = writeV1DataRoot({ v1Root, rng, scale: opts.scale, canaries, embedModelId: opts.embedModelId });
+  writeConnectorFixtures(opts.outDir);
+  const asks = writePracticeAsks(opts.outDir, canaries);
   writeFileSync(join(opts.outDir, 'canaries.json'), JSON.stringify({ seed: opts.seed, scale: opts.scale, canaries }, null, 2) + '\n');
-  console.log(JSON.stringify({ seed: opts.seed, scale: opts.scale, outDir: opts.outDir, totalItems: summary.totalItems, canaries: canaries.length, perSource: summary.perSource }));
+  console.log(JSON.stringify({ seed: opts.seed, scale: opts.scale, outDir: opts.outDir, totalItems: summary.totalItems, asks: asks.length, canaries: canaries.length, perSource: summary.perSource }));
 }
 
 if (import.meta.main) {
