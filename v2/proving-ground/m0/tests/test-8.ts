@@ -208,7 +208,7 @@ const HAS_PDFTOTEXT = commandExists('pdftotext');
 const HAS_PDFTOPPM = commandExists('pdftoppm');
 const HAS_TESSERACT = commandExists('tesseract');
 
-async function runReader(reader: ReaderId, filePath: string): Promise<ReaderOutcome> {
+async function runReader(reader: ReaderId, filePath: string, format: FileFormat): Promise<ReaderOutcome> {
   if (!existsSync(filePath)) return { ok: false, text: '', errorCode: 'file_missing' };
   const st = statSync(filePath);
   if (st.size > MAX_FILE_BYTES) return { ok: false, text: '', errorCode: 'file_too_large' };
@@ -216,7 +216,10 @@ async function runReader(reader: ReaderId, filePath: string): Promise<ReaderOutc
   try {
     switch (reader) {
       case 'xberg': {
-        const res = await extractFile(filePath, null, null);
+        // Xberg runs OCR only when given an OCR config; without one an image-only PDF yields no text.
+        // Scans get the same engine and language as the tesseract arm.
+        const config = format === 'scan_pdf' ? { ocr: { backend: 'tesseract', language: 'eng' } } : null;
+        const res = await extractFile(filePath, null, config);
         const text = (res?.content ?? '').trim();
         return text ? { ok: true, text, errorCode: 'none' } : { ok: false, text: '', errorCode: 'empty_output' };
       }
@@ -467,7 +470,7 @@ async function main(): Promise<void> {
 
       for (const f of files) {
         const t1 = nowMs();
-        const res = await runReader(reader, f.path);
+        const res = await runReader(reader, f.path, fmt);
         const dt = nowMs() - t1;
         times.push(dt);
         if (res.ok) {
