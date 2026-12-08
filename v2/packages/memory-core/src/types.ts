@@ -246,13 +246,24 @@ export interface Item {
   readonly source: string;
   readonly part: string;
   readonly external_id: string;
+  /**
+   * Parts of an item only (attachments, embedded files); never a reaction or an edit
+   * (L0 Amendment 7). A reaction points at its target via a reply edge (`edges`), which may
+   * name a message not in the store.
+   */
   readonly parent_item_id: string | null;
   readonly conversation_id: string | null;
   readonly media_kind: MediaKind;
+  /** Stored kind (`'edit'` is input-only on `UpsertItemInput`, never stored; Amendment 7). */
   readonly message_kind: MessageKind;
   readonly title: string | null;
   readonly sender_identity_id: string | null;
   readonly is_from_me: boolean;
+  /**
+   * Original author when supplied by the source, or `FORWARDED_ORIGIN_UNKNOWN` when the source
+   * reports only a forward flag (L0 Amendment 7). The sender is the forwarder; the origin is
+   * never guessed. The one shared message formatter prints "forwarded" for it.
+   */
   readonly forwarded_from: string | null;
   readonly quoted_author: string | null;
   readonly canonical_url: string | null;
@@ -425,6 +436,11 @@ export interface ResolvedSender {
   readonly is_from_me: boolean;
   readonly display_name: string;
   readonly name_source: IdentityNameSource | 'owner' | 'fallback';
+  /**
+   * Original author when supplied by the source, or `FORWARDED_ORIGIN_UNKNOWN` when the source
+   * reports only a forward flag (L0 Amendment 7). The one shared message formatter prints
+   * "forwarded" for `FORWARDED_ORIGIN_UNKNOWN`.
+   */
   readonly forwarded_from?: string | null;
   readonly quoted_author?: string | null;
 }

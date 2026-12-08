@@ -14,6 +14,7 @@ import {
   type ReadScope,
 } from '../src/types.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
+import { registerStoreEditsConformance } from './store-edits-reactions.ts';
 import { registerStoreIsolationConformance, type ScopedVectorSearch, type StoreConformanceOptions } from './store-isolation.ts';
 import { registerStorePagingConformance } from './store-paging.ts';
 
@@ -777,6 +778,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store', co
     const shared = { makeStore, makeOptions, seedAccount, settlePrivateViaJudge, makeChunk };
     registerStorePagingConformance(shared);
     registerStoreAttachmentsConformance(shared);
+    registerStoreEditsConformance(shared);
     registerStoreIsolationConformance({ ...shared, label, conformanceOptions });
   });
 }

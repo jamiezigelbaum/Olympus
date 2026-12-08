@@ -14,6 +14,7 @@ import {
 } from '../../../testkit.ts';
 import {
   DEFAULT_LIMITS,
+  FORWARDED_ORIGIN_UNKNOWN,
   LEVELS,
   LEVEL_PRIVATE,
   LEVEL_RESERVED_LOCAL,
@@ -41,9 +42,11 @@ import {
   type CreateVerbs,
   type FreshnessReport,
   type FreshnessRequestOptions,
+  type Item,
   type ItemAttachmentInfo,
   type ItemCard,
   type ItemFilter,
+  type NormalizedSenderFact,
   type Queue,
   type QueueDeps,
   type QueueStageCounts,
@@ -52,6 +55,7 @@ import {
   type ReadItemPayload,
   type ReadScope,
   type RescreenItemResult,
+  type ResolvedSender,
   type SearchHit,
   type SortStage,
   type SortStageDeps,
@@ -66,6 +70,7 @@ import {
   type SourceFreshnessErrorCode,
   type SourceFreshnessOutcome,
   type Store,
+  type UpsertItemInput,
   type VerbCallOptions,
   type Verbs,
   type VerbsDeps,
@@ -456,5 +461,26 @@ describe('L0 memory-core contracts, types, and limits', () => {
         m.includes('database handle'),
       ),
     ).toBe(true);
+  });
+
+  test(
+    'Amendment 7: exports FORWARDED_ORIGIN_UNKNOWN for forwarded_from across contract types',
+    () => {
+    expect(typeof FORWARDED_ORIGIN_UNKNOWN).toBe('string');
+    expect(FORWARDED_ORIGIN_UNKNOWN.length).toBeGreaterThan(0);
+
+    const senderFact: NormalizedSenderFact = {
+      identities: [],
+      is_from_me: false,
+      forwarded_from: FORWARDED_ORIGIN_UNKNOWN,
+    };
+    const upsertFwd: UpsertItemInput['forwarded_from'] = FORWARDED_ORIGIN_UNKNOWN;
+    const itemFwd: Item['forwarded_from'] = FORWARDED_ORIGIN_UNKNOWN;
+    const resolvedFwd: ResolvedSender['forwarded_from'] = FORWARDED_ORIGIN_UNKNOWN;
+
+    expect(senderFact.forwarded_from).toBe(FORWARDED_ORIGIN_UNKNOWN);
+    expect(upsertFwd).toBe(FORWARDED_ORIGIN_UNKNOWN);
+    expect(itemFwd).toBe(FORWARDED_ORIGIN_UNKNOWN);
+    expect(resolvedFwd).toBe(FORWARDED_ORIGIN_UNKNOWN);
   });
 });
