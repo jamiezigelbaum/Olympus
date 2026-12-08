@@ -2,7 +2,7 @@
 // Drives a connector exclusively through a scripted context (zero network calls).
 
 import { describe, expect, test } from '../../../testkit.ts';
-import { DEFAULT_LIMITS } from '../src/limits.ts';
+import { DEFAULT_LIMITS, type LimitName, type Limits } from '../src/limits.ts';
 import type {
   AuthCompleteInput,
   Connector,
@@ -10,6 +10,7 @@ import type {
   ConnectorHttpRequest,
   ConnectorHttpResponse,
   ConnectorSpendInput,
+  ConnectorSyncResult,
   CustomSessionContext,
   CustomSessionStore,
   NormalizedBatch,
@@ -25,6 +26,8 @@ export interface ScriptedConnectorOptions {
   readonly authCompleteInput?: AuthCompleteInput;
   /** Minimum items expected from the happy-path sync fixture (defaults to 1 so no-ops fail). */
   readonly expectedMinItems?: number;
+  /** Optional merged Limits override for this scripted run; defaults to frozen DEFAULT_LIMITS. */
+  readonly limits?: Limits;
   readonly httpHandler?: (
     req: ConnectorHttpRequest,
     callIndex: number,
@@ -73,11 +76,18 @@ export function createScriptedConnectorContext(
     };
   }
 
+  const limits: Limits = options.limits
+    ? Object.isFrozen(options.limits)
+      ? options.limits
+      : Object.freeze({ ...options.limits })
+    : Object.freeze({ ...DEFAULT_LIMITS });
+
   const ctxBase: ConnectorContext = {
     accountId: options.accountId ?? 'acct-scripted',
     sourceId,
     partId: options.partId ?? 'default',
     signal: ac.signal,
+    limits,
     nowMs: () => Date.UTC(2026, 0, 10),
     async http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse> {
       const index = httpCalls.length;
@@ -122,14 +132,129 @@ export function createScriptedConnectorContext(
   };
 }
 
+export type ScriptedConnectorContextBuilder = (
+  sourceId: string,
+  options?: ScriptedConnectorOptions,
+) => ScriptedConnectorContextHandle;
+
+/**
+ * Script proving a connector reads `ctx.limits` and changes behaviour when a limit row
+ * (for example `CONNECTOR_OVERLAP_STOP_ITEMS`) is changed from `DEFAULT_LIMITS` (L0 Amendment 8).
+ */
+export interface ConnectorLimitsScript {
+  readonly limitName: LimitName;
+  readonly overrideValue: number;
+  readonly makeScript: () => Omit<ScriptedConnectorOptions, 'limits'>;
+  readonly assertBehaviour?: (
+    overridden: {
+      readonly handle: ScriptedConnectorContextHandle;
+      readonly result: ConnectorSyncResult;
+    },
+    baseline: {
+      readonly handle: ScriptedConnectorContextHandle;
+      readonly result: ConnectorSyncResult;
+    },
+  ) => void;
+}
+
 export interface ConnectorTestHarness {
   readonly connector: Connector;
   readonly script?: ScriptedConnectorOptions;
   /** Optional second script exercising a deleted/tombstone item (`status: 'deleted'`). */
   readonly tombstoneScript?: ScriptedConnectorOptions;
+  /** Script proving connector behaviour follows a changed row in `ctx.limits` (L0 Amendment 8). */
+  readonly limitsScript?: ConnectorLimitsScript;
 }
 
 export type ConnectorFactory = () => ConnectorTestHarness | Promise<ConnectorTestHarness>;
+
+export async function verifyConnectorFollowsChangedLimit(
+  harness: ConnectorTestHarness,
+  buildContext: ScriptedConnectorContextBuilder = createScriptedConnectorContext,
+): Promise<void> {
+  const { connector, script, limitsScript } = harness;
+  const isCustom = connector.descriptor.auth.kind === 'custom_session';
+  const partId = script?.partId ?? connector.descriptor.parts[0]?.partId ?? 'default';
+
+  const limitName: LimitName = limitsScript?.limitName ?? 'CONNECTOR_OVERLAP_STOP_ITEMS';
+  const defaultValue = DEFAULT_LIMITS[limitName];
+  const overrideValue =
+    limitsScript?.overrideValue ?? (defaultValue > 1 ? 1 : defaultValue + 1);
+  expect(overrideValue).not.toBe(defaultValue);
+
+  const changedLimits: Limits = Object.freeze({
+    ...DEFAULT_LIMITS,
+    [limitName]: overrideValue,
+  });
+
+  const baseChangedOpts = limitsScript ? limitsScript.makeScript() : (script ?? {});
+  const changedHandle = buildContext(connector.descriptor.sourceId, {
+    ...baseChangedOpts,
+    partId: baseChangedOpts.partId ?? partId,
+    includeSessionStore: isCustom,
+    limits: changedLimits,
+  });
+
+  // Context must expose the frozen changed limits object (fails against a context handing over defaults).
+  expect(Object.isFrozen(changedHandle.ctx.limits)).toBe(true);
+  expect(changedHandle.ctx.limits[limitName]).toBe(overrideValue);
+  expect(changedHandle.ctx.limits[limitName]).not.toBe(defaultValue);
+
+  const readLimitKeys = new Set<string>();
+  const observedLimits = new Proxy(changedHandle.ctx.limits, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string') {
+        readLimitKeys.add(prop);
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const observedCtx: ConnectorContext = {
+    ...changedHandle.ctx,
+    limits: observedLimits,
+  };
+
+  const changedRes = await connector.sync(observedCtx);
+  expect(['ok', 'auth_expired', 'rate_limited', 'transient', 'item_bad']).toContain(
+    changedRes.outcome,
+  );
+
+  if (!limitsScript) {
+    throw new Error(
+      'ConnectorTestHarness.limitsScript is required to prove connector behaviour follows changed ctx.limits (L0 Amendment 8)',
+    );
+  }
+
+  expect(readLimitKeys.has(limitName)).toBe(true);
+
+  const baseDefaultOpts = limitsScript.makeScript();
+  const defaultHandle = buildContext(connector.descriptor.sourceId, {
+    ...baseDefaultOpts,
+    partId: baseDefaultOpts.partId ?? partId,
+    includeSessionStore: isCustom,
+    limits: Object.freeze({ ...DEFAULT_LIMITS }),
+  });
+  expect(defaultHandle.ctx.limits[limitName]).toBe(defaultValue);
+
+  const defaultRes = await connector.sync(defaultHandle.ctx);
+
+  if (limitsScript.assertBehaviour) {
+    limitsScript.assertBehaviour(
+      { handle: changedHandle, result: changedRes },
+      { handle: defaultHandle, result: defaultRes },
+    );
+  } else {
+    const behaviourChanged =
+      changedRes.items_emitted !== defaultRes.items_emitted ||
+      changedRes.outcome !== defaultRes.outcome ||
+      changedHandle.httpCalls.length !== defaultHandle.httpCalls.length ||
+      changedHandle.emittedBatches.length !== defaultHandle.emittedBatches.length ||
+      changedHandle.spendRecords.length !== defaultHandle.spendRecords.length ||
+      JSON.stringify(changedHandle.committedCursors) !==
+        JSON.stringify(defaultHandle.committedCursors);
+    expect(behaviourChanged).toBe(true);
+  }
+}
 
 export function runConnectorConformance(
   makeConnector: ConnectorFactory,
@@ -300,6 +425,11 @@ export function runConnectorConformance(
         );
         expect(hasDeleted).toBe(true);
       }
+    });
+
+    test('A8: context built with a changed limit row shows it to the connector and behaviour follows it', async () => {
+      const harness = await makeConnector();
+      await verifyConnectorFollowsChangedLimit(harness);
     });
   });
 }
