@@ -90,7 +90,7 @@ export function runSortStageConformance(
         getPolicyPrompt: () => 'Keep medical and finance records Secure.',
       });
 
-      expect(await stage.sort([])).toEqual([]);
+      expect(await stage.sort([])).toEqual({ verdicts: [], undecided: [] });
       expect(calls).toHaveLength(0);
 
       const items: SortStageItem[] = [
@@ -108,10 +108,11 @@ export function runSortStageConformance(
         },
       ];
 
-      const verdicts = await stage.sort(items);
-      expect(verdicts).toHaveLength(2);
-      const vPriv = verdicts.find((v) => v.item_id === 'item-priv');
-      const vSec = verdicts.find((v) => v.item_id === 'item-sec');
+      const res = await stage.sort(items);
+      expect(res.undecided).toHaveLength(0);
+      expect(res.verdicts).toHaveLength(2);
+      const vPriv = res.verdicts.find((v) => v.item_id === 'item-priv');
+      const vSec = res.verdicts.find((v) => v.item_id === 'item-sec');
 
       expect(vPriv?.judged_hash).toBe('hash-priv-1');
       expect(vPriv?.level).toBe(LEVEL_PRIVATE);
@@ -124,28 +125,64 @@ export function runSortStageConformance(
       expect((vSec?.judge_version ?? '').length).toBeGreaterThan(0);
     });
 
-    test('P19a: missing, malformed, out-of-range, or bad_output responses stay Secure (level 10)', async () => {
-      const item: SortStageItem = {
-        item_id: 'item-uncertain',
-        body_hash: 'hash-uncertain',
-        title: 'Ambiguous note',
-        body_text: 'Unclear note that must never default to Private.',
+    test('P19a/A2-fix: malformed or missing output yields undecided (no verdict) while the rest of the batch keeps theirs', async () => {
+      const goodItem: SortStageItem = {
+        item_id: 'item-good',
+        body_hash: 'hash-good',
+        title: 'Garden schedule',
+        body_text: 'Public community garden schedule.',
+      };
+      const badLevelItem: SortStageItem = {
+        item_id: 'item-bad-level',
+        body_hash: 'hash-bad-level',
+        title: 'Corrupted verdict note',
+        body_text: 'Ordinary note whose model verdict has an invalid level.',
+      };
+      const missingItem: SortStageItem = {
+        item_id: 'item-missing',
+        body_hash: 'hash-missing',
+        title: 'Omitted note',
+        body_text: 'Ordinary note omitted by the model.',
       };
 
-      // Case 1: model omits the item from verdicts.
-      const missingRouter = createScriptedSortRouter(() => ({ verdicts: [] }));
-      const stageMissing = await makeSortStage({
-        models: missingRouter.router,
+      // Case 1: mixed batch — one valid verdict, one invalid numeric level, one omitted item.
+      const mixedRouter = createScriptedSortRouter((input) => ({
+        verdicts: input.items.flatMap((w) => {
+          if (w.item_id === 'item-good') {
+            return [{ item_id: w.item_id, window_index: w.window_index, level: LEVEL_PRIVATE, reason: 'public' }];
+          }
+          if (w.item_id === 'item-bad-level') {
+            return [{ item_id: w.item_id, window_index: w.window_index, level: 99 as never, reason: 'corrupted' }];
+          }
+          return [];
+        }),
+      }));
+      const stageMixed = await makeSortStage({
+        models: mixedRouter.router,
         limits: DEFAULT_LIMITS,
         getPolicyPrompt: () => 'Keep sensitive notes Secure.',
       });
-      const resMissing = await stageMissing.sort([item]);
-      expect(resMissing).toHaveLength(1);
-      expect(resMissing[0]?.item_id).toBe('item-uncertain');
-      expect(resMissing[0]?.judged_hash).toBe('hash-uncertain');
-      expect(resMissing[0]?.level).toBe(LEVEL_SECURE);
+      const mixedRes = await stageMixed.sort([goodItem, badLevelItem, missingItem]);
+      expect(mixedRes.verdicts).toHaveLength(1);
+      expect(mixedRes.verdicts[0]?.item_id).toBe('item-good');
+      expect(mixedRes.verdicts[0]?.judged_hash).toBe('hash-good');
+      expect(mixedRes.verdicts[0]?.level).toBe(LEVEL_PRIVATE);
 
-      // Case 2: model rejects with ModelCallError(kind: 'bad_output').
+      expect(mixedRes.undecided).toHaveLength(2);
+      const uBad = mixedRes.undecided.find((u) => u.item_id === 'item-bad-level');
+      const uMissing = mixedRes.undecided.find((u) => u.item_id === 'item-missing');
+      expect(uBad).toEqual({
+        item_id: 'item-bad-level',
+        judged_hash: 'hash-bad-level',
+        kind: 'bad_output',
+      });
+      expect(uMissing).toEqual({
+        item_id: 'item-missing',
+        judged_hash: 'hash-missing',
+        kind: 'missing',
+      });
+
+      // Case 2: model rejects with ModelCallError(kind: 'bad_output') -> undecided, no verdict.
       const badOutRouter = createScriptedSortRouter(() => {
         throw new ModelCallError('unparseable verdict JSON', {
           kind: 'bad_output',
@@ -159,31 +196,14 @@ export function runSortStageConformance(
         limits: DEFAULT_LIMITS,
         getPolicyPrompt: () => 'Keep sensitive notes Secure.',
       });
-      const resBadOut = await stageBadOut.sort([item]);
-      expect(resBadOut).toHaveLength(1);
-      expect(resBadOut[0]?.level).toBe(LEVEL_SECURE);
-      expect(resBadOut[0]?.judged_hash).toBe('hash-uncertain');
-
-      // Case 3: model emits an invalid numeric level.
-      const invalidLevelRouter = createScriptedSortRouter((input) => ({
-        verdicts: input.items.map((w) => ({
-          item_id: w.item_id,
-          window_index: w.window_index,
-          level: 99 as never,
-          reason: 'corrupted level',
-        })),
-      }));
-      const stageInvalid = await makeSortStage({
-        models: invalidLevelRouter.router,
-        limits: DEFAULT_LIMITS,
-        getPolicyPrompt: () => 'Keep sensitive notes Secure.',
-      });
-      const resInvalid = await stageInvalid.sort([item]);
-      expect(resInvalid).toHaveLength(1);
-      expect(resInvalid[0]?.level).toBe(LEVEL_SECURE);
+      const resBadOut = await stageBadOut.sort([badLevelItem]);
+      expect(resBadOut.verdicts).toHaveLength(0);
+      expect(resBadOut.undecided).toEqual([
+        { item_id: 'item-bad-level', judged_hash: 'hash-bad-level', kind: 'bad_output' },
+      ]);
     });
 
-    test('R24: long items are windowed across the full body and highest window tier wins', async () => {
+    test('R24/A2-fix: windowed items settle Secure if any window is Secure, otherwise any unreadable window makes it undecided', async () => {
       const tailMarker = 'SENSITIVE_TAIL_BANK_ACCOUNT_CLAUSE';
       const filler = 'Public annual report filler paragraph with benign facts. '.repeat(120);
       const longSecureBody = `${filler}\n${tailMarker}\n`;
@@ -219,9 +239,10 @@ export function runSortStageConformance(
       ]);
       expect(seenTexts.some((t) => t.includes(tailMarker))).toBe(true);
       expect(seenTexts.length).toBeGreaterThan(1);
-      expect(secureRes).toHaveLength(1);
-      expect(secureRes[0]?.level).toBe(LEVEL_SECURE);
-      expect(secureRes[0]?.judged_hash).toBe('hash-long-sec');
+      expect(secureRes.undecided).toHaveLength(0);
+      expect(secureRes.verdicts).toHaveLength(1);
+      expect(secureRes.verdicts[0]?.level).toBe(LEVEL_SECURE);
+      expect(secureRes.verdicts[0]?.judged_hash).toBe('hash-long-sec');
 
       const privateRes = await stage.sort([
         {
@@ -231,9 +252,72 @@ export function runSortStageConformance(
           body_text: longPrivateBody,
         },
       ]);
-      expect(privateRes).toHaveLength(1);
-      expect(privateRes[0]?.level).toBe(LEVEL_PRIVATE);
-      expect(privateRes[0]?.judged_hash).toBe('hash-long-priv');
+      expect(privateRes.undecided).toHaveLength(0);
+      expect(privateRes.verdicts).toHaveLength(1);
+      expect(privateRes.verdicts[0]?.level).toBe(LEVEL_PRIVATE);
+      expect(privateRes.verdicts[0]?.judged_hash).toBe('hash-long-priv');
+
+      // Window 0 unreadable (invalid level) + tail window Secure -> any window Secure settles it Secure.
+      const mixedWinRouter = createScriptedSortRouter(
+        (input) => ({
+          verdicts: input.items.map((w) => {
+            if (w.text.includes(tailMarker)) {
+              return { item_id: w.item_id, window_index: w.window_index, level: LEVEL_SECURE, reason: 'sensitive tail' };
+            }
+            if (w.window_index === 0) {
+              return { item_id: w.item_id, window_index: w.window_index, level: 99 as never, reason: 'corrupted w0' };
+            }
+            return { item_id: w.item_id, window_index: w.window_index, level: LEVEL_PRIVATE, reason: 'benign' };
+          }),
+        }),
+        smallWindowSpec,
+      );
+      const stageMixedWin = await makeSortStage({
+        models: mixedWinRouter.router,
+        limits: DEFAULT_LIMITS,
+        getPolicyPrompt: () => 'Keep financial accounts Secure.',
+      });
+      const mixedWinRes = await stageMixedWin.sort([
+        {
+          item_id: 'item-long-sec-partial-bad',
+          body_hash: 'hash-long-sec-partial-bad',
+          title: 'Long report with one bad window',
+          body_text: longSecureBody,
+        },
+      ]);
+      expect(mixedWinRes.undecided).toHaveLength(0);
+      expect(mixedWinRes.verdicts).toHaveLength(1);
+      expect(mixedWinRes.verdicts[0]?.level).toBe(LEVEL_SECURE);
+      expect(mixedWinRes.verdicts[0]?.judged_hash).toBe('hash-long-sec-partial-bad');
+
+      // No window Secure, one window unreadable (missing) -> undecided, never settled Private.
+      const missingWinRouter = createScriptedSortRouter(
+        (input) => ({
+          verdicts: input.items.flatMap((w) =>
+            w.window_index === 0
+              ? [{ item_id: w.item_id, window_index: w.window_index, level: LEVEL_PRIVATE, reason: 'benign w0' }]
+              : [],
+          ),
+        }),
+        smallWindowSpec,
+      );
+      const stageMissingWin = await makeSortStage({
+        models: missingWinRouter.router,
+        limits: DEFAULT_LIMITS,
+        getPolicyPrompt: () => 'Keep financial accounts Secure.',
+      });
+      const missingWinRes = await stageMissingWin.sort([
+        {
+          item_id: 'item-long-missing-win',
+          body_hash: 'hash-long-missing-win',
+          title: 'Long report with missing tail verdict',
+          body_text: longPrivateBody,
+        },
+      ]);
+      expect(missingWinRes.verdicts).toHaveLength(0);
+      expect(missingWinRes.undecided).toEqual([
+        { item_id: 'item-long-missing-win', judged_hash: 'hash-long-missing-win', kind: 'missing' },
+      ]);
     });
 
     test('P12/M0 test 5: aborted sort rejects with ModelCallError(kind: cancelled) so queue can re-queue', async () => {
