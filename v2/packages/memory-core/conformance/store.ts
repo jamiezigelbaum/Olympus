@@ -14,7 +14,10 @@ import {
   type ReadScope,
 } from '../src/types.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
+import { registerStoreIsolationConformance, type ScopedVectorSearch, type StoreConformanceOptions } from './store-isolation.ts';
 import { registerStorePagingConformance } from './store-paging.ts';
+
+export type { ScopedVectorSearch, StoreConformanceOptions };
 
 export interface StoreFactoryOptions {
   readonly secretScreen: SecretScreen;
@@ -86,7 +89,7 @@ async function settlePrivateViaJudge(store: Store, itemId: string, bodyHash: str
   expect(verdict.tier_source).toBe('judge');
 }
 
-export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): void {
+export function runStoreConformance(makeStore: StoreFactory, label = 'Store', conformanceOptions?: StoreConformanceOptions): void {
   const makeOptions = (): StoreFactoryOptions => ({ secretScreen: createScriptedSecretScreen() });
 
   describe(`${label} conformance`, () => {
@@ -771,20 +774,9 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
       });
     });
 
-    registerStorePagingConformance({
-      makeStore,
-      makeOptions,
-      seedAccount,
-      settlePrivateViaJudge,
-      makeChunk,
-    });
-
-    registerStoreAttachmentsConformance({
-      makeStore,
-      makeOptions,
-      seedAccount,
-      settlePrivateViaJudge,
-      makeChunk,
-    });
+    const shared = { makeStore, makeOptions, seedAccount, settlePrivateViaJudge, makeChunk };
+    registerStorePagingConformance(shared);
+    registerStoreAttachmentsConformance(shared);
+    registerStoreIsolationConformance({ ...shared, label, conformanceOptions });
   });
 }
