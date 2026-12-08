@@ -108,12 +108,13 @@ describe('L0 memory-core contracts, types, and limits', () => {
     ).toThrow('Invalid readable maxLevel');
   });
 
-  test('limits table has 65 entries within the 75 cap and flags rows 12, 14, 15', () => {
+  test('limits table has 66 entries within the 75 cap and flags rows 12, 14, 15', () => {
     const count = assertLimitsCountWithinCap(DEFAULT_LIMITS);
-    expect(count).toBe(65);
+    expect(count).toBe(66);
     expect(count).toBeLessThanOrEqual(LIMITS_MAX_COUNT);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_FREQUENT_MS).toBe(900_000);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS).toBe(86_400_000);
+    expect(DEFAULT_LIMITS.AUDIO_CHUNK_MAX_SECONDS).toBe(600);
 
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_FLOW_CHARS')).toBe(true);

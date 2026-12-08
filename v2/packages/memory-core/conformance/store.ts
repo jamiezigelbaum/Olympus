@@ -13,6 +13,7 @@ import {
   createPrivateReadScope,
   type ReadScope,
 } from '../src/types.ts';
+import { registerStorePagingConformance } from './store-paging.ts';
 
 export interface StoreFactoryOptions {
   readonly secretScreen: SecretScreen;
@@ -628,102 +629,12 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
       });
     });
 
-    test('searchFts paging by next_cursor until absent returns every match exactly once', async () => {
-      await withTempDir('olympus-store-search-cursor-', async (dir) => {
-        const store = await makeStore(dir, makeOptions());
-        try {
-          const accountId = await seedAccount(store);
-          const scope = createPrivateReadScope('conformance-search-cursor');
-          const expectedIds: string[] = [];
-
-          for (let idx = 1; idx <= 5; idx += 1) {
-            const body = `Entry ${idx} discussing MARIGOLD_ARCHIVE_TOKEN in detail`;
-            const ts = Date.UTC(2026, 1, idx);
-            const res = await store.upsertItem({
-              account_id: accountId,
-              source: 'synthetic-source',
-              external_id: `ext-page-${idx}`,
-              media_kind: 'text',
-              title: `Paged Note ${idx}`,
-              body_text: body,
-              body_hash: `hash-page-${idx}`,
-              authored_at: ts,
-              saved_at: ts,
-              extract_status: 'ready',
-              chunks: [makeChunk(body, `ch-page-${idx}`)],
-            });
-            await settlePrivateViaJudge(store, res.item_id, `hash-page-${idx}`);
-            expectedIds.push(res.item_id);
-          }
-
-          const seenIds: string[] = [];
-          let cursor: string | undefined;
-          let pages = 0;
-          const maxPages = expectedIds.length + 2;
-
-          while (pages < maxPages) {
-            const page = await store.searchFts(scope, { query: 'MARIGOLD_ARCHIVE_TOKEN', limit: 2, cursor });
-            pages += 1;
-            expect(page.hits.length).toBeLessThanOrEqual(2);
-            for (const hit of page.hits) seenIds.push(hit.item_id);
-            if (page.next_cursor === undefined) break;
-            expect(typeof page.next_cursor).toBe('string');
-            expect(page.next_cursor.length).toBeGreaterThan(0);
-            cursor = page.next_cursor;
-          }
-
-          expect(pages).toBeLessThan(maxPages);
-          expect(pages).toBeGreaterThanOrEqual(3);
-          expect(seenIds).toHaveLength(expectedIds.length);
-          expect(new Set(seenIds).size).toBe(expectedIds.length);
-          expect([...seenIds].sort()).toEqual([...expectedIds].sort());
-        } finally {
-          await store.close();
-        }
-      });
-    });
-
-    test('searchFts with sort: newest returns matching hits newest first', async () => {
-      await withTempDir('olympus-store-search-newest-', async (dir) => {
-        const store = await makeStore(dir, makeOptions());
-        try {
-          const accountId = await seedAccount(store);
-          const scope = createPrivateReadScope('conformance-search-newest');
-          const specs = [
-            { id: 'ext-sort-middle', title: 'Middle', body: 'Mid memo ALBATROSS_SIGNAL once', ts: Date.UTC(2026, 2, 10) },
-            { id: 'ext-sort-oldest', title: 'Oldest', body: 'Oldest ALBATROSS_SIGNAL ALBATROSS_SIGNAL ALBATROSS_SIGNAL', ts: Date.UTC(2026, 2, 1) },
-            { id: 'ext-sort-newest', title: 'Newest', body: 'Newest memo ALBATROSS_SIGNAL', ts: Date.UTC(2026, 2, 20) },
-          ];
-          const ids: Record<string, string> = {};
-          for (const s of specs) {
-            const res = await store.upsertItem({
-              account_id: accountId,
-              source: 'synthetic-source',
-              external_id: s.id,
-              media_kind: 'text',
-              title: s.title,
-              body_text: s.body,
-              body_hash: `hash-${s.id}`,
-              authored_at: s.ts,
-              saved_at: s.ts,
-              extract_status: 'ready',
-              chunks: [makeChunk(s.body, `ch-${s.id}`)],
-            });
-            await settlePrivateViaJudge(store, res.item_id, `hash-${s.id}`);
-            ids[s.title] = res.item_id;
-          }
-
-          const res = await store.searchFts(scope, {
-            query: 'ALBATROSS_SIGNAL',
-            sort: 'newest',
-            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
-          });
-          expect(res.hits.map((h) => h.item_id)).toEqual([ids['Newest'], ids['Middle'], ids['Oldest']]);
-          expect(res.next_cursor).toBeUndefined();
-        } finally {
-          await store.close();
-        }
-      });
+    registerStorePagingConformance({
+      makeStore,
+      makeOptions,
+      seedAccount,
+      settlePrivateViaJudge,
+      makeChunk,
     });
   });
 }

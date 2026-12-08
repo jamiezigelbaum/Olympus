@@ -184,6 +184,19 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
         },
       },
       {
+        rule: 3,
+        label: 'owner-rule store write called from olympus/src/privacy/ (A.7)',
+        minCount: 2,
+        setup: (dir) => {
+          writeFixture(
+            dir,
+            'packages/olympus/src/privacy/bad-rules.ts',
+            'export async function setRule(store: { upsertOwnerRule: () => void; deleteOwnerRule: () => void }) { store.upsertOwnerRule(); store.deleteOwnerRule(); }\n',
+          );
+          return { rootDir: dir };
+        },
+      },
+      {
         rule: 4,
         label: 'quoted source id outside connector folder and registry (H)',
         setup: (dir) => {

@@ -134,10 +134,18 @@ export interface ReadSpan {
   readonly widen?: 'none' | 'section';
 }
 
+export type ReadOrder = 'newest_first' | 'oldest_first';
+
 export interface ReadInput {
   item_ids?: readonly string[];
   conversation_id?: string;
   last_n?: number;
+  /** Filtered message read (by chat, sender, person, date range, etc.) returned in `messages` up to window/text limits (freeze review section L). */
+  filter?: ItemFilter;
+  /** Ordering for filtered `read` calls (`'newest_first' | 'oldest_first'`). */
+  order?: ReadOrder;
+  /** Continuation cursor returned by a prior filtered `read` call. */
+  cursor?: string;
   span?: ReadSpan;
   send_to_owner?: boolean;
   call_id?: string;
@@ -202,6 +210,8 @@ export interface DirectSendHandoff {
 export interface ReadResult {
   readonly items: readonly ReadItemPayload[];
   readonly messages?: readonly import('./types.ts').FormattedMessage[];
+  /** Absent when no further messages remain for a filtered `read` (freeze review section L). */
+  readonly next_cursor?: string;
   readonly direct_send?: DirectSendReceipt;
   readonly secure_marker?: string;
   readonly omitted_secure_count: number;

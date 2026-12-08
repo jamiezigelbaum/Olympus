@@ -405,6 +405,8 @@ export interface ItemFilter {
   folder?: string;
   person?: string;
   author?: string;
+  /** Answered from `items.is_from_me` (freeze review section L). */
+  from_me?: boolean;
   media_kind?: MediaKind | MediaKind[];
   date_field?: 'authored_at' | 'saved_at';
   after?: number;

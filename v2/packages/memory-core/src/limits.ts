@@ -140,6 +140,8 @@ export const DEFAULT_LIMITS = {
   SYNC_INTERVAL_FREQUENT_MS: 900_000,
   // 65. Default polling interval for daily interval/scheduled sources (24 h, freeze review B.6)
   SYNC_INTERVAL_DAILY_MS: 86_400_000,
+  // 66. The longest stretch of audio given to one transcribe call; a starting value tuned on the proving ground (seconds only; freeze review M)
+  AUDIO_CHUNK_MAX_SECONDS: 600,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;

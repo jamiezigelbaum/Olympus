@@ -8,6 +8,7 @@ import type {
   ApprovalDecisionChannel,
   ApprovalPromptRef,
   DirectSendHandoff,
+  ItemFilter,
   Level,
   LimitName,
   ListInput,
@@ -19,6 +20,7 @@ import type {
   OwnerRuleTargetKind,
   Person,
   ReadInput,
+  ReadOrder,
   ReadResult,
   ResolvedLimitEntry,
   SearchInput,
@@ -28,7 +30,7 @@ import type {
   VerbOutcome,
 } from '@olympus/memory-core';
 
-export type { ApprovalDecisionChannel };
+export type { ApprovalDecisionChannel, ItemFilter, ReadOrder };
 
 // --- Canonical /v1 route paths ---
 
