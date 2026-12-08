@@ -10,6 +10,7 @@
     "./contracts": "./src/contracts.ts"
   },
   "dependencies": {
-    "@olympus/memory-core": "workspace:*"
+    "@olympus/memory-core": "workspace:*",
+    "@simplewebauthn/server": "^14.1.0"
   }
 }

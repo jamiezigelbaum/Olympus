@@ -1,43 +1,111 @@
-// Handed-in interfaces wired by the engine daemon (Plan 3.3, 4.2, 11.8, freeze review C/D/F, Amendment 2).
-// Verbs and Queue use L0's frozen contracts (`Verbs`, `VerbsDeps`, `CreateVerbs`, `Queue`, `QueueDeps`, `CreateQueue`).
-// Engine-local interfaces exist only where L0 defines none: gate, manage, ingest, status collector, and shell probe.
+// Handed-in interfaces wired by the engine daemon
+// (Plan 3.3, 4.2, 11.8, freeze review C/D/F, Amendments 2 & 8).
+// Verbs and Queue use L0's frozen contracts (`Verbs`, `VerbsDeps`, `CreateVerbs`,
+// `Queue`, `QueueDeps`, `CreateQueue`).
 import type {
-  AnswerInput, AnswerResult, ApprovalDecisionChannel, CallerContext, ConnectorRegistryView,
-  CreateQueue, CreateVerbs, CredentialStore, ListInput, ListResult, ModelRouter, QueueDeps,
-  ReadInput, ReadScope, SearchInput, SearchResult, Store, SurfaceTokenRecord, TurnFacts,
-  VectorIndex, VerbOutcome, Verbs, VerbsDeps,
+  AnswerInput,
+  AnswerResult,
+  ApprovalDecisionChannel,
+  CallerContext,
+  ConnectorContext,
+  ConnectorRegistryView,
+  CreateQueue,
+  CreateVerbs,
+  CredentialStore,
+  Limits,
+  ListInput,
+  ListResult,
+  ModelRouter,
+  QueueDeps,
+  ReadInput,
+  ReadScope,
+  SearchInput,
+  SearchResult,
+  Store,
+  SurfaceTokenRecord,
+  TurnFacts,
+  VectorIndex,
+  VerbOutcome,
+  Verbs,
+  VerbsDeps,
 } from '@olympus/memory-core';
 import type {
-  ApprovalRecord, DeliveryAckRequest, DeliveryAckResponse, EngineReadResult, IngestRequest,
-  IngestResponse, ManageOperation, ManageResult, NeedsYouItem, StatusSourceEntry,
+  ApprovalRecord,
+  DeliveryAckRequest,
+  DeliveryAckResponse,
+  EngineReadResult,
+  IngestRequest,
+  IngestResponse,
+  ManageOperation,
+  ManageResult,
+  NeedsYouItem,
+  SecureSendMode,
+  StatusSourceEntry,
   StatusSpendingEntry,
 } from './api-types.ts';
+
+export interface ManageGateContext {
+  readonly currentSecureSendMode: SecureSendMode;
+  readonly dashboardUnlocked: boolean;
+  readonly dashboardFreshTouch: boolean;
+}
 
 /** Engine-local gate seam (L0 defines OwnerRuleWriter only, not the full Gate interface). */
 export interface EngineGate {
   buildCallerContext(token: SurfaceTokenRecord, turn: TurnFacts): CallerContext;
   mintEngineBackgroundReadScope(): ReadScope;
   list(verbs: Verbs, caller: CallerContext, input: ListInput): Promise<VerbOutcome<ListResult>>;
-  read(verbs: Verbs, caller: CallerContext, input: ReadInput): Promise<VerbOutcome<EngineReadResult>>;
-  search(verbs: Verbs, caller: CallerContext, input: SearchInput): Promise<VerbOutcome<SearchResult>>;
-  answer(verbs: Verbs, caller: CallerContext, input: AnswerInput): Promise<VerbOutcome<AnswerResult>>;
+  read(
+    verbs: Verbs,
+    caller: CallerContext,
+    input: ReadInput,
+  ): Promise<VerbOutcome<EngineReadResult>>;
+  search(
+    verbs: Verbs,
+    caller: CallerContext,
+    input: SearchInput,
+  ): Promise<VerbOutcome<SearchResult>>;
+  answer(
+    verbs: Verbs,
+    caller: CallerContext,
+    input: AnswerInput,
+  ): Promise<VerbOutcome<AnswerResult>>;
+  manage(
+    caller: CallerContext,
+    operation: ManageOperation,
+    execute: () => Promise<VerbOutcome<ManageResult>>,
+    context: ManageGateContext,
+  ): Promise<VerbOutcome<ManageResult>>;
   listApprovals(): Promise<readonly ApprovalRecord[]>;
   getApproval(approvalId: string): Promise<ApprovalRecord | null>;
-  decideApproval(id: string, decision: 'approve' | 'deny', channel: ApprovalDecisionChannel, callerToken: SurfaceTokenRecord): Promise<ApprovalRecord>;
-  acknowledgeDelivery(deliveryId: string, ack: DeliveryAckRequest, callerToken: SurfaceTokenRecord): Promise<DeliveryAckResponse>;
+  decideApproval(
+    id: string,
+    decision: 'approve' | 'deny',
+    channel: ApprovalDecisionChannel,
+    callerToken: SurfaceTokenRecord,
+  ): Promise<ApprovalRecord>;
+  acknowledgeDelivery(
+    deliveryId: string,
+    ack: DeliveryAckRequest,
+    callerToken: SurfaceTokenRecord,
+  ): Promise<DeliveryAckResponse>;
 }
 
-/** Engine-local seam for manage actions delegated outside the engine (privacy, people, models, undo, connector setup). */
+/** Seam for manage actions delegated outside the engine (privacy, people, models, undo, setup). */
 export interface EngineManageHandler {
-  manage(operation: ManageOperation, caller: CallerContext, callId?: string): Promise<VerbOutcome<ManageResult>>;
+  manage(
+    operation: ManageOperation,
+    caller: CallerContext,
+    callId?: string,
+  ): Promise<VerbOutcome<ManageResult>>;
 }
 
-/** Engine-local seam for `/v1/ingest` push batches (L0 has no ingest handler interface). */
+/** Seam for `/v1/ingest` push batches (L0 has no ingest handler interface). */
 export interface EngineIngestHandler {
   ingest(request: IngestRequest, callerToken: SurfaceTokenRecord): Promise<IngestResponse>;
 }
 
-/** Engine-local seam for `/v1/status` projections not owned by `Queue.status()` or `ModelRouter`. */
+/** Seam for `/v1/status` projections not owned by `Queue.status()` or `ModelRouter`. */
 export interface EngineStatusCollector {
   getSources?(): Promise<readonly StatusSourceEntry[]>;
   getNeedsYou?(): Promise<readonly NeedsYouItem[]>;
@@ -51,10 +119,23 @@ export interface UnsandboxedShellObservation {
   readonly detail: string;
 }
 
-/** Extra queue deps forwarded to L0's `CreateQueue`; derived from `QueueDeps` so upstream field removals cost zero engine edits. */
+/** ConnectorContext guaranteed to carry the engine's merged Limits (Amendment 8). */
+export type EngineConnectorContext = ConnectorContext & { readonly limits: Limits };
+
+/** Input fields for building a connector context with the engine's merged Limits attached. */
+export type EngineConnectorContextInput = Omit<ConnectorContext, 'limits'>;
+
+/** Extra queue deps forwarded to L0's `CreateQueue`. */
 export type EngineQueueExtraDeps = Omit<
   QueueDeps,
-  'store' | 'models' | 'vectorIndex' | 'connectorRegistry' | 'credentialStore' | 'limits' | 'elevatedScope' | 'nowMs'
+  | 'store'
+  | 'models'
+  | 'vectorIndex'
+  | 'connectorRegistry'
+  | 'credentialStore'
+  | 'limits'
+  | 'elevatedScope'
+  | 'nowMs'
 >;
 
 export interface EngineQueueConfig {
@@ -69,9 +150,10 @@ export type EngineVerbsOptions = Omit<
 >;
 
 export interface EngineDependencies {
-  readonly openStore: () => Promise<Store>;
+  readonly openStore: (limits: Limits) => Promise<Store>;
   readonly vectorIndex: VectorIndex;
   readonly models: ModelRouter;
+  readonly createModels?: (limits: Limits) => ModelRouter | Promise<ModelRouter>;
   readonly credentials: CredentialStore;
   readonly connectorRegistry: ConnectorRegistryView;
   readonly gate: EngineGate;

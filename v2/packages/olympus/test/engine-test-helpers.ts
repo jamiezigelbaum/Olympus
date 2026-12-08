@@ -13,6 +13,7 @@ import {
   type CredentialMetadata,
   type CredentialRecord,
   type CredentialStore,
+  type Limits,
   type ModelJob,
   type ModelJobInputMap,
   type ModelRouter,
@@ -58,10 +59,11 @@ export function createMemoryCredentialStore(): CredentialStore {
   };
 }
 
-async function openFixtureStore(dir: string): Promise<Store> {
+async function openFixtureStore(dir: string, limits: Limits): Promise<Store> {
   // Stage L1's store beside the same core contracts when testing before the lanes merge.
   const { openStore }: { openStore: StoreFactory } = await import('@olympus/memory-core/store');
-  return openStore(dir, { secretScreen: createScriptedSecretScreen() });
+  const options = { secretScreen: createScriptedSecretScreen(), limits };
+  return openStore(dir, options);
 }
 
 function createFakeVectorIndex(): VectorIndex {
@@ -314,8 +316,8 @@ export function createFakeEngineHarness(opts: {
   } as EngineQueueExtraDeps;
 
   (harness as { deps: EngineDependencies }).deps = {
-    async openStore() {
-      const store = await openFixtureStore(opts.dataDir);
+    async openStore(limits) {
+      const store = await openFixtureStore(opts.dataDir, limits);
       return {
         ...store,
         async close() {

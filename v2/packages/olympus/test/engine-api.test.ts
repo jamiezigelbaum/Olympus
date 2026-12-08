@@ -107,10 +107,14 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
       try {
         const issued = await daemon.tokens.issue({ surface: 'openclaw', label: 'Plugin' });
 
-        // Health is reachable without auth.
-        const h = await getJson(daemon.url, ENGINE_V1_ROUTES.health);
-        expect(h.status).toBe(200);
-        expect(((await h.json()) as HealthResponse).ready_for_reads).toBe(true);
+        // Anonymous health reports only status; authenticated health reports full details.
+        const hAnon = await getJson(daemon.url, ENGINE_V1_ROUTES.health);
+        expect(hAnon.status).toBe(200);
+        expect(await hAnon.json()).toEqual({ status: 'ok' });
+
+        const hAuth = await getJson(daemon.url, ENGINE_V1_ROUTES.health, issued.token);
+        expect(hAuth.status).toBe(200);
+        expect(((await hAuth.json()) as HealthResponse).ready_for_reads).toBe(true);
 
         // Missing token -> 401
         const r1 = await getJson(daemon.url, ENGINE_V1_ROUTES.status);
@@ -267,69 +271,57 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
     });
   });
 
-  test('async wait by call_id: returns running past budget, survives client disconnect, isolates across tokens, evicts after TTL', async () => {
+  test('call_id passthrough: maps running to HTTP without caching, passes current turn to gate, never cancels on disconnect', async () => {
     await withTempDir('olympus-l4-wait-', async (dir) => {
-      // Configure tiny wait budget and TTL via limits.yaml (non-tap limits).
-      await writeFile(join(dir, 'limits.yaml'), 'SURFACE_WAIT_BUDGET_MS: 20\nASYNC_CALL_TTL_MS: 200\n', 'utf8');
-      let now = 1_700_000_000_000;
       const harness = createFakeEngineHarness({ dataDir: dir });
       harness.slowAnswerDelayMs = 80;
+      const seenCallIds: Array<string | undefined> = [];
 
-      const daemon = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness.deps, nowMs: () => now });
+      const daemon = await startEngineDaemon({
+        dataDir: dir,
+        port: 0,
+        deps: {
+          ...harness.deps,
+          gate: {
+            ...harness.deps.gate,
+            async answer(verbs, caller, input) {
+              seenCallIds.push(input.call_id);
+              if (input.call_id === 'call-running-1' && seenCallIds.length === 1) {
+                return { status: 'running', call_id: 'call-running-1' };
+              }
+              return harness.deps.gate.answer(verbs, caller, input);
+            },
+          },
+        },
+      });
       try {
         const tokA = await daemon.tokens.issue({ surface: 'openclaw', label: 'A' });
-        const tokB = await daemon.tokens.issue({ surface: 'mcp', label: 'B' });
 
-        // First call returns { status: 'running', call_id } after budget expires.
+        // Downstream { status: 'running', call_id } maps directly to HTTP 200 and is never cached.
         const first = await postJson(
           daemon.url,
           ENGINE_V1_ROUTES.verbAnswer,
-          { input: { question: 'synthetic slow' }, turn: ownerTurn() },
+          { input: { question: 'synthetic slow', call_id: 'call-running-1' }, turn: ownerTurn() },
           tokA.token,
         );
         expect(first.status).toBe(200);
-        const firstBody = (await first.json()) as { status: string; call_id?: string };
-        expect(firstBody.status).toBe('running');
-        expect(typeof firstBody.call_id).toBe('string');
+        expect(await first.json()).toEqual({ status: 'running', call_id: 'call-running-1' });
 
-        // Another token cannot steal call_id.
-        const steal = await postJson(
-          daemon.url,
-          ENGINE_V1_ROUTES.verbAnswer,
-          { input: { question: 'synthetic slow', call_id: firstBody.call_id }, turn: ownerTurn() },
-          tokB.token,
-        );
-        expect(steal.status).toBe(403);
-
-        // Wait for background answer to settle, then poll with call_id -> returns completed result without re-running.
-        await new Promise((r) => setTimeout(r, 110));
-        expect(harness.answerCompletedCount).toBe(1);
-
+        // Re-call with the same call_id goes through the gate again and receives the finished result.
+        harness.slowAnswerDelayMs = 0;
         const second = await postJson(
           daemon.url,
           ENGINE_V1_ROUTES.verbAnswer,
-          { input: { question: 'synthetic slow', call_id: firstBody.call_id }, turn: ownerTurn() },
+          { input: { question: 'synthetic slow', call_id: 'call-running-1' }, turn: ownerTurn() },
           tokA.token,
         );
         expect(second.status).toBe(200);
         const secondBody = (await second.json()) as { status: string; answer?: string };
         expect(secondBody.status).toBe('done');
         expect(secondBody.answer).toBe('synthetic answer #1');
-        expect(harness.answerCompletedCount).toBe(1);
+        expect(seenCallIds).toEqual(['call-running-1', 'call-running-1']);
 
-        // Advance clock past ASYNC_CALL_TTL_MS -> old entry evicted, same call_id runs fresh.
-        harness.slowAnswerDelayMs = 0;
-        now += 500;
-        const afterTtl = await postJson(
-          daemon.url,
-          ENGINE_V1_ROUTES.verbAnswer,
-          { input: { question: 'synthetic slow', call_id: firstBody.call_id }, turn: ownerTurn() },
-          tokA.token,
-        );
-        expect(afterTtl.status).toBe(200);
-        expect(harness.answerCompletedCount).toBe(2);
-
-        // Client disconnect never cancels a running call.
+        // Client disconnect never cancels an in-flight verb call.
         harness.slowAnswerDelayMs = 80;
         const ac = new AbortController();
         setTimeout(() => ac.abort(), 10);
@@ -337,20 +329,15 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
           fetch(`${daemon.url}${ENGINE_V1_ROUTES.verbAnswer}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokA.token}` },
-            body: JSON.stringify({ input: { question: 'disconnect-test', call_id: 'call-disconnect-1' }, turn: ownerTurn() }),
+            body: JSON.stringify({
+              input: { question: 'disconnect-test', call_id: 'call-disconnect-1' },
+              turn: ownerTurn(),
+            }),
             signal: ac.signal,
           }),
         ).rejects.toThrow();
         await new Promise((r) => setTimeout(r, 110));
-        expect(harness.answerCompletedCount).toBe(3);
-        const recovered = await postJson(
-          daemon.url,
-          ENGINE_V1_ROUTES.verbAnswer,
-          { input: { question: 'disconnect-test', call_id: 'call-disconnect-1' }, turn: ownerTurn() },
-          tokA.token,
-        );
-        expect(recovered.status).toBe(200);
-        expect(((await recovered.json()) as { answer?: string }).answer).toBe('synthetic answer #3');
+        expect(harness.answerCompletedCount).toBe(2);
       } finally {
         await daemon.stop();
       }

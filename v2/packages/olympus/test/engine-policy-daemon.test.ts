@@ -87,11 +87,15 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       try {
         // Immediately ready for health + list BEFORE queue start finishes!
         expect(harness.queueEvents).not.toContain('start:end');
-        const h = (await (await fetch(`${daemon.url}${ENGINE_V1_ROUTES.health}`)).json()) as HealthResponse;
-        expect(h.status).toBe('ok');
-        expect(h.ready_for_reads).toBe(true);
+        const hAnon = (await (await fetch(`${daemon.url}${ENGINE_V1_ROUTES.health}`)).json()) as { status: string };
+        expect(hAnon).toEqual({ status: 'ok' });
 
         const tok = (await daemon.tokens.issue({ surface: 'openclaw', label: 'Plugin' })).token;
+        const h = (await (await fetch(`${daemon.url}${ENGINE_V1_ROUTES.health}`, {
+          headers: { Authorization: `Bearer ${tok}` },
+        })).json()) as HealthResponse;
+        expect(h.status).toBe('ok');
+        expect(h.ready_for_reads).toBe(true);
         const listRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.verbList}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
