@@ -562,10 +562,15 @@ export interface ReadResult {
   readonly denied_reason?: string;
 }
 
+export type SearchSort = 'relevance' | 'newest';
+
 export interface SearchInput {
   query: string;
   filter?: ItemFilter;
+  /** `'newest'` orders the reranker's kept set by date, newest first. Defaults to `'relevance'`. */
+  sort?: SearchSort;
   limit?: number;
+  cursor?: string;
   call_id?: string;
 }
 
@@ -626,6 +631,10 @@ export interface SearchResult {
   readonly hits: readonly SearchHit[];
   readonly total_matching: TotalMatching;
   readonly facets: SearchFacets;
+  /** Absent when no further hits remain. */
+  readonly next_cursor?: string;
+  /** True when a candidate pool was full, so "everything" cannot be promised. */
+  readonly pool_capped: boolean;
   readonly candidates?: readonly DisambiguationCandidate[];
 }
 

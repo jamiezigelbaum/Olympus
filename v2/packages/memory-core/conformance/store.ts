@@ -112,11 +112,11 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
           const chunks = await store.getChunksForItem(scope, res.item.id);
           expect(chunks).toHaveLength(0);
 
-          const hits = await store.searchFts(scope, {
+          const fts = await store.searchFts(scope, {
             query: 'SECRET_CANARY_TOKEN_VALUE',
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
           });
-          expect(hits.some((h) => h.item_id === res.item.id)).toBe(false);
+          expect(fts.hits.some((h) => h.item_id === res.item.id)).toBe(false);
         } finally {
           await store.close();
         }
@@ -168,7 +168,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
             query: 'CONFIDENTIAL_CLAUSE_ALPHA',
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
           });
-          for (const hit of fts) {
+          for (const hit of fts.hits) {
             if (hit.item_id === secureWrite.item.id) {
               expect(hit.snippet).toBeNull();
             }
@@ -362,6 +362,215 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
           const edge = edges.find((e) => e.src_id === child.item.id && e.dst_id === parent.item.id);
           expect(edge?.effective_tier).toBe(LEVEL_SECURE);
           expect(edge?.content_withheld).toBe(true);
+        } finally {
+          await store.close();
+        }
+      });
+    });
+
+    test('searchFts paging by next_cursor until absent returns every match exactly once', async () => {
+      await withTempDir('olympus-store-search-cursor-', async (dir) => {
+        const store = await makeStore(dir);
+        try {
+          const accountId = await seedAccount(store);
+          const scope = createPrivateReadScope('conformance-search-cursor');
+          const expectedIds: string[] = [];
+
+          for (let idx = 1; idx <= 5; idx += 1) {
+            const body = `Entry ${idx} discussing MARIGOLD_ARCHIVE_TOKEN in detail`;
+            const ts = Date.UTC(2026, 1, idx);
+            const res = await store.upsertItem({
+              account_id: accountId,
+              source: 'synthetic-source',
+              external_id: `ext-page-${idx}`,
+              media_kind: 'text',
+              title: `Paged Note ${idx}`,
+              body_text: body,
+              body_hash: `hash-page-${idx}`,
+              authored_at: ts,
+              saved_at: ts,
+              tier: LEVEL_PRIVATE,
+              tier_source: 'manual',
+              extract_status: 'ready',
+              screened_hash: `hash-page-${idx}`,
+              chunks: [
+                {
+                  chunk_index: 0,
+                  start_char: 0,
+                  end_char: body.length,
+                  text: body,
+                  text_hash: `ch-page-${idx}`,
+                  index_version: 'v1',
+                },
+              ],
+            });
+            expectedIds.push(res.item.id);
+          }
+
+          await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-page-unrelated',
+            media_kind: 'text',
+            title: 'Unrelated Note',
+            body_text: 'Completely unrelated content without the query term',
+            body_hash: 'hash-page-unrelated',
+            authored_at: Date.UTC(2026, 1, 10),
+            saved_at: Date.UTC(2026, 1, 10),
+            tier: LEVEL_PRIVATE,
+            tier_source: 'manual',
+            extract_status: 'ready',
+            screened_hash: 'hash-page-unrelated',
+            chunks: [
+              {
+                chunk_index: 0,
+                start_char: 0,
+                end_char: 51,
+                text: 'Completely unrelated content without the query term',
+                text_hash: 'ch-page-unrelated',
+                index_version: 'v1',
+              },
+            ],
+          });
+
+          const seenIds: string[] = [];
+          let cursor: string | undefined;
+          let pages = 0;
+          const maxPages = expectedIds.length + 2;
+
+          while (pages < maxPages) {
+            const page = await store.searchFts(scope, {
+              query: 'MARIGOLD_ARCHIVE_TOKEN',
+              limit: 2,
+              cursor,
+            });
+            pages += 1;
+            expect(page.hits.length).toBeLessThanOrEqual(2);
+            for (const hit of page.hits) {
+              seenIds.push(hit.item_id);
+            }
+            if (page.next_cursor === undefined) {
+              break;
+            }
+            expect(typeof page.next_cursor).toBe('string');
+            expect(page.next_cursor.length).toBeGreaterThan(0);
+            cursor = page.next_cursor;
+          }
+
+          expect(pages).toBeLessThan(maxPages);
+          expect(pages).toBeGreaterThanOrEqual(3);
+          expect(seenIds).toHaveLength(expectedIds.length);
+          expect(new Set(seenIds).size).toBe(expectedIds.length);
+          expect([...seenIds].sort()).toEqual([...expectedIds].sort());
+        } finally {
+          await store.close();
+        }
+      });
+    });
+
+    test('searchFts with sort: newest returns matching hits newest first', async () => {
+      await withTempDir('olympus-store-search-newest-', async (dir) => {
+        const store = await makeStore(dir);
+        try {
+          const accountId = await seedAccount(store);
+          const scope = createPrivateReadScope('conformance-search-newest');
+
+          const middleBody = 'Mid-period memo mentioning ALBATROSS_SIGNAL once';
+          const middleTs = Date.UTC(2026, 2, 10);
+          const middle = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-sort-middle',
+            media_kind: 'text',
+            title: 'Middle',
+            body_text: middleBody,
+            body_hash: 'hash-sort-middle',
+            authored_at: middleTs,
+            saved_at: middleTs,
+            tier: LEVEL_PRIVATE,
+            tier_source: 'manual',
+            extract_status: 'ready',
+            screened_hash: 'hash-sort-middle',
+            chunks: [
+              {
+                chunk_index: 0,
+                start_char: 0,
+                end_char: middleBody.length,
+                text: middleBody,
+                text_hash: 'ch-sort-middle',
+                index_version: 'v1',
+              },
+            ],
+          });
+
+          const oldestBody =
+            'Oldest memo repeating ALBATROSS_SIGNAL ALBATROSS_SIGNAL ALBATROSS_SIGNAL';
+          const oldestTs = Date.UTC(2026, 2, 1);
+          const oldest = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-sort-oldest',
+            media_kind: 'text',
+            title: 'Oldest',
+            body_text: oldestBody,
+            body_hash: 'hash-sort-oldest',
+            authored_at: oldestTs,
+            saved_at: oldestTs,
+            tier: LEVEL_PRIVATE,
+            tier_source: 'manual',
+            extract_status: 'ready',
+            screened_hash: 'hash-sort-oldest',
+            chunks: [
+              {
+                chunk_index: 0,
+                start_char: 0,
+                end_char: oldestBody.length,
+                text: oldestBody,
+                text_hash: 'ch-sort-oldest',
+                index_version: 'v1',
+              },
+            ],
+          });
+
+          const newestBody = 'Newest memo mentioning ALBATROSS_SIGNAL';
+          const newestTs = Date.UTC(2026, 2, 20);
+          const newest = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: 'ext-sort-newest',
+            media_kind: 'text',
+            title: 'Newest',
+            body_text: newestBody,
+            body_hash: 'hash-sort-newest',
+            authored_at: newestTs,
+            saved_at: newestTs,
+            tier: LEVEL_PRIVATE,
+            tier_source: 'manual',
+            extract_status: 'ready',
+            screened_hash: 'hash-sort-newest',
+            chunks: [
+              {
+                chunk_index: 0,
+                start_char: 0,
+                end_char: newestBody.length,
+                text: newestBody,
+                text_hash: 'ch-sort-newest',
+                index_version: 'v1',
+              },
+            ],
+          });
+
+          const res = await store.searchFts(scope, {
+            query: 'ALBATROSS_SIGNAL',
+            sort: 'newest',
+            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
+          });
+          expect(res.hits.map((h) => h.item_id)).toEqual([
+            newest.item.id,
+            middle.item.id,
+            oldest.item.id,
+          ]);
+          expect(res.next_cursor).toBeUndefined();
         } finally {
           await store.close();
         }

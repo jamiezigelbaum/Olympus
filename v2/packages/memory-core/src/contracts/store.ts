@@ -35,6 +35,7 @@ import type {
   PeopleExclusion,
   Person,
   ReadScope,
+  SearchSort,
   Spending,
   SpendingJob,
   StaleAccountRef,
@@ -147,7 +148,9 @@ export interface StoreListFoldersQuery {
 export interface StoreFtsQuery {
   readonly query: string;
   readonly filter?: ItemFilter;
+  readonly sort?: SearchSort;
   readonly limit: number;
+  readonly cursor?: string;
 }
 
 export interface StoreFtsHit {
@@ -160,6 +163,12 @@ export interface StoreFtsHit {
   readonly tier: Level;
   /** Null whenever item tier exceeds the caller's ReadScope. */
   readonly snippet: string | null;
+}
+
+export interface StoreFtsResult {
+  readonly hits: readonly StoreFtsHit[];
+  /** Absent when no further FTS hits remain. */
+  readonly next_cursor?: string;
 }
 
 export interface ScopedEdge {
@@ -332,7 +341,7 @@ export interface Store {
     beforeTimestampMs?: number,
   ): Promise<readonly ScopedItem[]>;
   getChunksForItem(scope: ReadScope, itemId: string): Promise<readonly Chunk[]>;
-  searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<readonly StoreFtsHit[]>;
+  searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult>;
   searchNames(
     scope: ReadScope,
     query: string,
