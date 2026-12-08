@@ -18,6 +18,7 @@ import { walkFiles, type AddBreach } from './types.ts';
 const RULE_6_EXEMPT = new Set([
   'tools/migrate-v1/src/read/v1-levels.ts',
   'proving-ground/archive/v1-names.ts',
+  'proving-ground/archive/V1_FIXTURE.md',
 ]);
 
 // Constructed dynamically so this module itself holds zero banned tokens.

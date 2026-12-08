@@ -280,5 +280,27 @@ export function runPassSelfTests(
     );
   }
 
+  // Amendment 12: secrets/patterns.ts is carried rule data (rules 5, 9 and the per-file limit skip it).
+  const carriedDir = makeCleanTree(tempRoot, 'carried-rule-data');
+  writeFixture(
+    carriedDir,
+    'packages/memory-core/src/secrets/patterns.ts',
+    Array.from({ length: 805 }, (_, i) => `export const p${i} = { minLength: ${i + 20} };`).join(
+      '\n',
+    ) + '\n',
+  );
+  const carriedReport = runChecks({ rootDir: carriedDir });
+  if (carriedReport.breaches.length === 0) {
+    console.log(
+      'SELF-TEST PASS [rules 8, 9 — carried secrets/patterns.ts: numbers and 805 lines allowed (A12)]: 0 breaches',
+    );
+  } else {
+    ok = false;
+    console.error(
+      'SELF-TEST FAIL [rules 8, 9 — carried secrets/patterns.ts pass case]: unexpected breaches:',
+      carriedReport.breaches,
+    );
+  }
+
   return ok;
 }
