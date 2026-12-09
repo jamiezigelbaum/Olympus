@@ -26,7 +26,7 @@ const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/relay-bridge': 3_000,
   // Working ceiling: the measured size at L8's merge (lead 18:08Z); the final one comes from its
   // size review.
-  'tools/migrate-v1': 4_965,
+  'tools/migrate-v1': 4_783,
   // Working ceiling: the measured size of the grader and the made-up archive after the grader's
   // slimming round (Amendment 55; 6,359 at Amendment 50); final at Gate 1. A package with no src/
   // folder is counted by its non-test .ts files.
