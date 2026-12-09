@@ -41,7 +41,9 @@ import {
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
+  secureUnitKey,
   type AnswerCoverage,
+  type ApplyOwnerRuleChangeResult,
   type AttachmentSummary,
   type ChunkMemberInput,
   type ChunkWriteRefusal,
@@ -60,9 +62,14 @@ import {
   type CreateSortStage,
   type CreateVerbs,
   type CustomSessionContext,
+  type DeleteOwnerRuleChange,
   type DisambiguationCandidate,
   type FreshnessReport,
   type FreshnessRequestOptions,
+  type IngestEnvelope,
+  type IngestHandler,
+  type IngestItemError,
+  type IngestResponse,
   type Item,
   type ItemAttachmentInfo,
   type ItemCard,
@@ -72,6 +79,8 @@ import {
   type NormalizedConversation,
   type NormalizedSenderFact,
   type OpenStore,
+  type OwnerRuleChange,
+  type OwnerRuleChangeCheck,
   type PendingWorkItem,
   type Queue,
   type QueueDeps,
@@ -79,12 +88,15 @@ import {
   type QueueState,
   type QueueStatus,
   type ReadItemPayload,
+  type ReadResult,
   type ReadScope,
   type ReplaceChunksResult,
   type RescreenItemResult,
   type ResolvedSender,
   type SearchFacets,
   type SearchHit,
+  type SecureUnitRef,
+  type SetOwnerRuleChange,
   type SortStage,
   type SortStageDeps,
   type SortStageItem,
@@ -93,6 +105,7 @@ import {
   type SortStageUndecided,
   type SortStageUndecidedKind,
   type SortStageVerdict,
+  type SourceAuthSpec,
   type SourceDescriptor,
   type SourceFreshnessEntry,
   type SourceFreshnessErrorCode,
@@ -105,6 +118,7 @@ import {
   type StoreVectorHit,
   type StoreVectorQuery,
   type StoreVectorResult,
+  type UndoOwnerRuleChange,
   type UpsertChunkInput,
   type UpsertConversationInput,
   type UpsertItemInput,
@@ -114,6 +128,7 @@ import {
   type Verbs,
   type VerbsDeps,
 } from '../src/index.ts';
+import { verifyConnectorSync } from '../conformance/connector.ts';
 import {
   assertStoreModuleExports,
   collectStoreModuleExportIssues,
@@ -138,6 +153,7 @@ import {
   VERBS_CONTRACT_METHODS,
   collectSideDoorIssues,
 } from '../conformance/no-side-doors.ts';
+import { extractScopedStoreMethods } from '../conformance/store-scope-units.ts';
 
 describe('L0 memory-core contracts, types, and limits', () => {
   let hookCount = 0;
@@ -320,6 +336,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       displayName: 'Synthetic A',
       logoSvg: '<svg/>',
       auth: { kind: 'none' },
+      http: { signed: [] },
       capabilities: {
         folders: false,
         conversations: false,
@@ -453,7 +470,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
-    expect(STORE_CONTRACT_METHODS).toHaveLength(51);
+    expect(STORE_CONTRACT_METHODS).toHaveLength(53);
     expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
@@ -571,6 +588,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
         displayName: 'Synthetic Paging',
         logoSvg: '<svg/>',
         auth: { kind: 'none' },
+        http: { signed: [], open: ['https://synthetic.test'] },
         capabilities: {
           folders: false,
           conversations: false,
@@ -1139,14 +1157,216 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(pendingShape.kind).toBe('remote');
     expect(journalState.originals_owed).toBe(0);
   });
+
+  test('Amendment 21 (1/2): memory-core exports IngestEnvelope, IngestItemError, IngestResponse, and IngestHandler', async () => {
+    const envelope: IngestEnvelope = {
+      account_id: 'acct-1',
+      source: 'synthetic-source',
+      part: 'default',
+    };
+    const itemError: IngestItemError = {
+      external_id: 'ext-bad',
+      message: 'missing saved_at',
+    };
+    const response: IngestResponse = {
+      accepted: 1,
+      created: 1,
+      updated: 0,
+      rejected: 1,
+      errors: [itemError],
+    };
+    const handler: IngestHandler = {
+      async ingest(env) {
+        expect(env.account_id).toBe('acct-1');
+        return response;
+      },
+    };
+    const out = await handler.ingest(
+      envelope,
+      { items: [] },
+      {
+        id: 'tok-1',
+        surface: 'cli',
+        label: 'cli',
+        is_secure_model_agent: false,
+        may_vouch_owner_turn: true,
+        approval_channels: [],
+        created_at: 1,
+        revoked_at: null,
+      },
+    );
+    expect(out.accepted).toBe(1);
+    expect(out.errors?.[0]?.external_id).toBe('ext-bad');
+  });
+
+  test('Amendment 24 (part A): secureUnitKey, ReadScope.secureUnits minting rules, and scoped method extraction', () => {
+    expect(secureUnitKey({ id: 'item-1', conversation_id: 'chat-42' })).toBe('conv:chat-42');
+    expect(secureUnitKey({ id: 'item-1', conversation_id: null })).toBe('item:item-1');
+
+    const priv = createPrivateReadScope('a24-priv');
+    expect('secureUnits' in priv).toBe(false);
+    expect(priv.secureUnits).toBeUndefined();
+
+    const unrestricted = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-sec',
+      reason: 'unrestricted secure scope',
+    });
+    expect('secureUnits' in unrestricted).toBe(false);
+    expect(unrestricted.secureUnits).toBeUndefined();
+
+    const inputSet = new Set(['conv:chat-1', 'item:item-2']);
+    const unitScoped = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-units',
+      reason: 'under raw secure limit',
+      secureUnits: inputSet,
+    });
+    expect(Object.isFrozen(unitScoped)).toBe(true);
+    expect(isMintedReadScope(unitScoped)).toBe(true);
+    expect(() => assertMintedReadScope(unitScoped)).not.toThrow();
+    expect(unitScoped.secureUnits?.has('conv:chat-1')).toBe(true);
+    expect(unitScoped.secureUnits?.has('item:item-2')).toBe(true);
+    // Copying: mutating the caller's set after minting must not affect the minted scope.
+    inputSet.add('item:sneaky');
+    expect(unitScoped.secureUnits?.has('item:sneaky')).toBe(false);
+
+    // Empty set is allowed.
+    const emptyScoped = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-empty',
+      reason: 'empty secureUnits allowed',
+      secureUnits: new Set<string>(),
+    });
+    expect(emptyScoped.secureUnits?.size).toBe(0);
+    expect(isMintedReadScope(emptyScoped)).toBe(true);
+
+    // Non-Secure maxLevel with secureUnits throws.
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_PRIVATE,
+        callerId: 'a24-bad',
+        reason: 'private with secureUnits',
+        secureUnits: new Set(['item:1']),
+      }),
+    ).toThrow(/LEVEL_SECURE|secureUnits/i);
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_RESERVED_LOCAL,
+        callerId: 'a24-bad',
+        reason: 'reserved with secureUnits',
+        secureUnits: new Set(['item:1']),
+      }),
+    ).toThrow(/LEVEL_SECURE|secureUnits/i);
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_SECRET as never,
+        callerId: 'a24-bad',
+        reason: 'secret with secureUnits',
+        secureUnits: new Set(['item:1']),
+      }),
+    ).toThrow();
+
+    // Hand-made and spread objects carrying secureUnits are rejected as unminted.
+    const forgedPlain = {
+      maxLevel: LEVEL_SECURE,
+      callerId: 'forger',
+      reason: 'forged',
+      secureUnits: new Set(['item:1']),
+    } as unknown as ReadScope;
+    const forgedSpread = { ...unrestricted, secureUnits: new Set(['item:1']) } as ReadScope;
+    const forgedCopy = { ...unitScoped } as ReadScope;
+    for (const forged of [forgedPlain, forgedSpread, forgedCopy]) {
+      expect(isMintedReadScope(forged)).toBe(false);
+      expect(() => assertMintedReadScope(forged)).toThrow('Unminted');
+    }
+
+    // Scoped method extraction from contracts/store.ts finds all 15 ReadScope methods.
+    const scopedMethods = extractScopedStoreMethods();
+    expect(scopedMethods).toHaveLength(15);
+    expect(scopedMethods).toContain('getItem');
+    expect(scopedMethods).toContain('listItems');
+    expect(scopedMethods).toContain('searchFts');
+    expect(scopedMethods).toContain('searchVectors');
+    expect(scopedMethods).toContain('getReplyEdges');
+    expect(scopedMethods).toContain('getCoverageStats');
+  });
+
+  test('Amendment 24 (part B): VerbCallOptions.probe, SecureUnitRef, and ReadResult.secure_units', () => {
+    const opts: VerbCallOptions = { probe: true };
+    const unitChat: SecureUnitRef = { unit: 'conv:chat-1', title: 'Private Thread' };
+    const unitStandalone: SecureUnitRef = { unit: 'item:doc-7', title: null };
+    const probeResult: ReadResult = {
+      items: [],
+      omitted_secure_count: 2,
+      secure_units: [unitChat, unitStandalone],
+    };
+    const normalResult: ReadResult = {
+      items: [],
+      omitted_secure_count: 0,
+    };
+
+    expect(opts.probe).toBe(true);
+    expect(probeResult.secure_units).toEqual([unitChat, unitStandalone]);
+    expect(probeResult.omitted_secure_count).toBe(2);
+    expect(normalResult.secure_units).toBeUndefined();
+  });
+
+  test('Amendment 24 (part C): OwnerRuleChange shapes, check/apply result types, and Store methods', () => {
+    const setChange: SetOwnerRuleChange = {
+      kind: 'set_rule',
+      rule: {
+        target_kind: 'folder',
+        target_id: 'fld-1',
+        rule_kind: 'tier',
+        tier: LEVEL_SECURE,
+        source_origin: 'agent',
+      },
+      summary: 'Raise folder to Secure',
+    };
+    const delChange: DeleteOwnerRuleChange = {
+      kind: 'delete_rule',
+      rule_id: 'rule-1',
+    };
+    const undoChange: UndoOwnerRuleChange = {
+      kind: 'undo',
+      change_id: 'chg-1',
+    };
+    const allChanges: readonly OwnerRuleChange[] = [setChange, delChange, undoChange];
+    const check: OwnerRuleChangeCheck = { found: true, lowers: false };
+    const applied: ApplyOwnerRuleChangeResult = {
+      status: 'applied',
+      rule: null,
+      affected_item_count: 1,
+      change_id: 'chg-2',
+    };
+    const needsTap: ApplyOwnerRuleChangeResult = { status: 'needs_tap' };
+    const notFound: ApplyOwnerRuleChangeResult = { status: 'not_found' };
+    const applyRef: Store['applyOwnerRuleChange'] | undefined = undefined;
+    const checkRef: Store['checkOwnerRuleChange'] | undefined = undefined;
+
+    expect(allChanges).toHaveLength(3);
+    expect(check.found).toBe(true);
+    expect(applied.status).toBe('applied');
+    expect(needsTap.status).toBe('needs_tap');
+    expect(notFound.status).toBe('not_found');
+    expect(applyRef).toBeUndefined();
+    expect(checkRef).toBeUndefined();
+    expect(STORE_CONTRACT_METHODS).toContain('applyOwnerRuleChange');
+    expect(STORE_CONTRACT_METHODS).toContain('checkOwnerRuleChange');
+  });
 });
 
-runConnectorConformance(() => {
+function makeSyntheticConformanceHarness(opts?: {
+  readonly omitHttp?: boolean;
+  readonly auth?: SourceAuthSpec;
+}): ConnectorTestHarness {
   const descriptor: SourceDescriptor = {
     sourceId: 'synthetic-conformance',
     displayName: 'Synthetic Conformance',
     logoSvg: '<svg/>',
-    auth: { kind: 'none' },
+    auth: opts?.auth ?? { kind: 'none' },
+    ...(opts?.omitHttp ? {} : { http: { signed: [], open: ['https://synthetic.test'] } }),
     capabilities: {
       folders: false,
       conversations: false,
@@ -1249,7 +1469,47 @@ runConnectorConformance(() => {
       }),
     },
   };
-}, 'SyntheticConnector (L0 A8)');
+}
+
+runConnectorConformance(() => makeSyntheticConformanceHarness(), 'SyntheticConnector (L0 A8)');
+
+describe('Amendment 21: conformance sync catches connector whose http is omitted', () => {
+  test('suite synthetic connector with http taken away fails the sync conformance case', async () => {
+    await verifyConnectorSync(makeSyntheticConformanceHarness());
+    await expect(
+      verifyConnectorSync(makeSyntheticConformanceHarness({ omitHttp: true })),
+    ).rejects.toThrow();
+
+    // A signed source that forgets `http` also compiles cleanly and fails its conformance sync.
+    const signedNoHttp = makeSyntheticConformanceHarness({
+      omitHttp: true,
+      auth: {
+        kind: 'oauth2',
+        authUrl: 'https://auth.synthetic.test/authorize',
+        tokenUrl: 'https://auth.synthetic.test/token',
+        scopes: ['read'],
+        pkce: true,
+        clientAuth: 'none',
+      },
+    });
+    expect(signedNoHttp.connector.descriptor.http).toBeUndefined();
+    await expect(verifyConnectorSync(signedNoHttp)).rejects.toThrow();
+
+    let handlerCalls = 0;
+    const handle = createScriptedConnectorContext(signedNoHttp.connector.descriptor.sourceId, {
+      auth: signedNoHttp.connector.descriptor.auth,
+      httpHandler: () => {
+        handlerCalls += 1;
+        return { outcome: 'ok', status: 200, headers: {}, bodyText: '{}' };
+      },
+    });
+    const result = await signedNoHttp.connector.sync(handle.ctx);
+    expect(result.outcome).toBe('item_bad');
+    expect(result.items_emitted).toBe(0);
+    expect(handlerCalls).toBe(0);
+    expect(handle.httpCalls).toHaveLength(0);
+  });
+});
 
 runConnectorConformance(() => {
   const descriptor: SourceDescriptor = {
