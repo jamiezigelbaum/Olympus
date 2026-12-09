@@ -1,0 +1,12 @@
+[
+  {
+    "file": "packages/lifecycle/src/credentials.ts",
+    "call": "unlinkSync",
+    "reason": "Removes the exclusive temp file created by writeFileAtomicSync when writing or renaming a credential file fails."
+  },
+  {
+    "file": "packages/models/src/local-runner/downloader.ts",
+    "call": "unlink",
+    "reason": "Removes the caller's .part download file or failed extracted runtime binary inside destDir before retrying."
+  }
+]
