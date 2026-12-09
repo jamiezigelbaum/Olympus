@@ -13,6 +13,7 @@ import {
 import { VERBS_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
 import type { StoreFactory } from './store.ts';
 import { registerVerbsProbeConformance } from './verbs-probe.ts';
+import { registerVerbsSearchDoorConformance } from './verbs-search-door.ts';
 
 export interface VerbsFoldersAndNamesOnlyFixture {
   /** Parent folder containing `videoChildFolderId` (and no matching video items directly). */
@@ -471,5 +472,6 @@ export function runVerbsConformance(makeVerbs: VerbsFactory, label = 'Verbs'): v
     });
 
     registerVerbsProbeConformance(makeVerbs);
+    registerVerbsSearchDoorConformance(makeVerbs);
   });
 }

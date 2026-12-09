@@ -274,6 +274,7 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         });
 
         const accountId = await seedAccount(storeV1);
+        await storeV1.setActiveIndexVersion('v1');
         const secretWrite = await storeV1.upsertItem({
           account_id: accountId,
           source: 'synthetic-source',
