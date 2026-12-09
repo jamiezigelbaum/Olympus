@@ -84,12 +84,14 @@ import {
   type QueueState,
   type QueueStatus,
   type ReadItemPayload,
+  type ReadResult,
   type ReadScope,
   type ReplaceChunksResult,
   type RescreenItemResult,
   type ResolvedSender,
   type SearchFacets,
   type SearchHit,
+  type SecureUnitRef,
   type SortStage,
   type SortStageDeps,
   type SortStageItem,
@@ -1282,6 +1284,26 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(scopedMethods).toContain('searchVectors');
     expect(scopedMethods).toContain('getReplyEdges');
     expect(scopedMethods).toContain('getCoverageStats');
+  });
+
+  test('Amendment 24 (part B): VerbCallOptions.probe, SecureUnitRef, and ReadResult.secure_units', () => {
+    const opts: VerbCallOptions = { probe: true };
+    const unitChat: SecureUnitRef = { unit: 'conv:chat-1', title: 'Private Thread' };
+    const unitStandalone: SecureUnitRef = { unit: 'item:doc-7', title: null };
+    const probeResult: ReadResult = {
+      items: [],
+      omitted_secure_count: 2,
+      secure_units: [unitChat, unitStandalone],
+    };
+    const normalResult: ReadResult = {
+      items: [],
+      omitted_secure_count: 0,
+    };
+
+    expect(opts.probe).toBe(true);
+    expect(probeResult.secure_units).toEqual([unitChat, unitStandalone]);
+    expect(probeResult.omitted_secure_count).toBe(2);
+    expect(normalResult.secure_units).toBeUndefined();
   });
 });
 
