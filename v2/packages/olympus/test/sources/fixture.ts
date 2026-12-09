@@ -18,6 +18,7 @@ import {
   accountHelperFolder,
   createConnectorRegistry,
   DEFAULT_LIMITS,
+  isCustomSessionContext,
   LEVEL_PRIVATE,
 } from '@olympus/memory-core';
 import { createScriptedSecretScreen } from '@olympus/memory-core/conformance/store';
@@ -185,7 +186,35 @@ function recordingCredentials(beforeWrite?: (step: string) => void) {
   };
 }
 
-function provider(holdToken: boolean) {
+export interface SourceDoor {
+  readonly name: string;
+  readonly write: boolean;
+}
+
+export type Revocation = 'confirmed' | 'failed' | 'timed out' | 'undeclared';
+
+function recordDoors<T extends object>(
+  target: T,
+  prefix: string,
+  writes: readonly string[],
+  visit: NonNullable<FixtureOptions['visit']>,
+): T {
+  return new Proxy(
+    { ...target },
+    {
+      get(object, property) {
+        const value = Reflect.get(object, property);
+        if (typeof value !== 'function' || typeof property !== 'string') return value;
+        return async (...args: unknown[]) => {
+          await visit({ name: `${prefix}.${property}`, write: writes.includes(property) });
+          return Reflect.apply(value, object, args);
+        };
+      },
+    },
+  );
+}
+
+function provider(options: FixtureOptions) {
   const requests: { path: string; authorization: string | null; body: string }[] = [];
   const undeclaredRequests: string[] = [];
   const tokenEntered = Promise.withResolvers<void>();
@@ -210,14 +239,26 @@ function provider(holdToken: boolean) {
           return Response.redirect(undeclared.url, 307);
         }
         tokenEntered.resolve();
-        if (holdToken) await tokenRelease.promise;
+        if (options.holdToken) await tokenRelease.promise;
+        try {
+          await options.visit?.({ name: 'provider.token', write: false });
+        } catch {
+          return new Response('synthetic token rejection', { status: 400 });
+        }
         return Response.json({
           access_token: access,
           refresh_token: refresh,
           token_type: 'Bearer',
         });
       }
-      return new Response(path === '/revoke' ? null : 'synthetic provider');
+      if (path === '/revoke') {
+        if (options.revocation === 'failed') {
+          return new Response('synthetic revocation rejected', { status: 400 });
+        }
+        if (options.revocation === 'timed out') await tokenRelease.promise;
+        return new Response(null);
+      }
+      return new Response('synthetic provider');
     },
   });
   return { server, requests, undeclared, undeclaredRequests, tokenEntered, tokenRelease };
@@ -236,6 +277,10 @@ async function absentFromFiles(dir: string, values: readonly string[]): Promise<
 
 interface FixtureOptions {
   holdToken?: boolean;
+  visit?: (door: SourceDoor) => void | Promise<void>;
+  afterManage?: (operation: ManageOperation) => void;
+  stallPair?: boolean;
+  revocation?: Revocation;
   runPair?: boolean;
   failUnlink?: boolean;
   freshness?: Queue['requestFreshness'];
@@ -244,16 +289,23 @@ interface FixtureOptions {
 
 async function startFixture(dataDir: string, options: FixtureOptions) {
   const credentials = recordingCredentials(options.beforeWrite);
-  const { server, requests, undeclared, undeclaredRequests, tokenEntered, tokenRelease } = provider(
-    options.holdToken ?? false,
-  );
+  const { server, requests, undeclared, undeclaredRequests, tokenEntered, tokenRelease } =
+    provider(options);
+  const visit = options.visit;
+  if (options.stallPair || options.revocation === 'timed out') {
+    const stallLimit = limits.LOCAL_MODEL_START_POLL_MS;
+    await writeFile(
+      join(dataDir, 'limits.yaml'),
+      `HELPER_COMMAND_STALL_MS: ${stallLimit}\nCONNECTOR_HTTP_STALL_MS: ${stallLimit}\n`,
+    );
+  }
   const origin = server.url.origin;
   const oauth = fakeConnector({
     ...descriptor(oauthSource, {
       kind: 'oauth2',
       authUrl: origin + '/authorize',
       tokenUrl: origin + '/token',
-      revocationUrl: origin + '/revoke',
+      ...(options.revocation === 'undeclared' ? {} : { revocationUrl: origin + '/revoke' }),
       scopes: ['fixture.read'],
       pkce: true,
       clientAuth: 'header',
@@ -263,9 +315,18 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
   const sessionCalls: string[] = [];
   const helperOutput: string[] = [];
   const helperProgram = join(dataDir, helperPath);
-  await writeFile(helperProgram, 'console.log(process.argv.at(-1));');
+  await writeFile(
+    helperProgram,
+    options.stallPair
+      ? 'setInterval(() => {}, Number(process.argv.at(-2)));'
+      : 'console.log(process.argv.at(-1));',
+  );
   async function runHelper(ctx: Parameters<CustomSessionAuth['begin']>[0], action: string) {
+    await visit?.({ name: `helper.${action}`, write: false });
     const result = await ctx.local?.run(action);
+    if (options.stallPair) {
+      helperOutput.push(result?.outcome === 'transient' ? result.message : 'helper did not stall');
+    }
     if (result?.outcome === 'ok' && result.exit_code === 0) {
       helperOutput.push(result.output.trim());
       return true;
@@ -275,6 +336,7 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
   const unlinkFailure = 'synthetic unlink provider text';
   const custom: CustomSessionAuth = {
     async begin(ctx) {
+      await visit?.({ name: 'connector.begin', write: false });
       sessionCalls.push('begin');
       if (options.runPair) {
         if (!(await runHelper(ctx, 'pair'))) {
@@ -288,6 +350,7 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
       return { kind: 'qr', prompt: 'Scan to pair', data: pairing, sessionId: 'fixture-pairing' };
     },
     async complete(ctx) {
+      await visit?.({ name: 'connector.complete', write: false });
       sessionCalls.push('complete');
       const status = await ctx.local?.read(join(handover, handoverFile));
       if (status?.outcome !== 'ok' || !new TextDecoder().decode(status.bytes).includes('paired')) {
@@ -301,6 +364,7 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
       };
     },
     async validate(ctx) {
+      await visit?.({ name: 'connector.validate', write: false });
       sessionCalls.push('validate');
       return { status: (await ctx.sessionStore.get('session')) === session ? 'ok' : 'needs_owner' };
     },
@@ -329,7 +393,10 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
   let realGate: Gate | undefined;
   const nowMs = () => now;
   const install = await allocateTestInstall(dataDir);
-  const { deps } = createFakeEngineHarness({ dataDir, credentials: credentials.store });
+  const credentialDoor = visit
+    ? recordDoors(credentials.store, 'credential', ['set', 'delete'], visit)
+    : credentials.store;
+  const { deps } = createFakeEngineHarness({ dataDir, credentials: credentialDoor });
   const logs: string[] = [];
   const methods = ['log', 'info', 'warn', 'error', 'debug'] as const;
   const original = methods.map((method) => [method, console[method]] as const);
@@ -388,7 +455,10 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
                 [helperName]: {
                   program: process.execPath,
                   actions: {
-                    pair: { args: [helperProgram, 'pair'], wait: true },
+                    pair: {
+                      args: [helperProgram, String(limits.HELPER_COMMAND_STALL_MS), 'pair'],
+                      wait: true,
+                    },
                     unlink: { args: [helperProgram, 'unlink'], wait: true },
                   },
                 },
@@ -409,12 +479,40 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
           const { executor, signInDoor } = createSourceOperations({
             ...parts,
             connectors,
+            store: visit
+              ? recordDoors(parts.store, 'account', ['upsertAccount', 'updateAccountHealth'], visit)
+              : parts.store,
             credentialStore: parts.credentials,
+            queue: visit
+              ? {
+                  ...parts.queue,
+                  async withConnector(accountId, fn) {
+                    await visit({ name: 'queue.withConnector', write: false });
+                    return parts.queue.withConnector(accountId, async (connector, ctx) => {
+                      await visit({ name: 'queue.connectorContext', write: false });
+                      if (!isCustomSessionContext(ctx)) return fn(connector, ctx);
+                      const sessionStore = recordDoors(ctx.sessionStore, 'session', [], visit);
+                      return fn(connector, { ...ctx, sessionStore });
+                    });
+                  },
+                }
+              : parts.queue,
             signInCallbackPath: ENGINE_V1_ROUTES.signInCallback,
             ...{ signInOpenPath: ENGINE_V1_ROUTES.signInOpen },
           });
           return {
-            executors: [executor],
+            executors: [
+              options.afterManage
+                ? {
+                    ...executor,
+                    execute(...args) {
+                      const result = executor.execute(...args);
+                      options.afterManage?.(args[0]);
+                      return result;
+                    },
+                  }
+                : executor,
+            ],
             signInDoor: {
               // L4 requires the method at boot. On the first build this branch
               // only reports the missing seam if the test reaches the open route.
@@ -479,7 +577,11 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
         const bearer = token ?? (await issue(engine, 'cli'));
         return fetch(new URL(ENGINE_V1_ROUTES.signInSecret, base), {
           method: 'POST',
-          headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' },
+          headers: {
+            authorization: `Bearer ${bearer}`,
+            'content-type': 'application/json',
+            connection: 'close',
+          },
           body: JSON.stringify({
             kind: 'oauth_app',
             source: oauthSource,
@@ -495,7 +597,8 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
       ) {
         const url = new URL(ENGINE_V1_ROUTES.signInCallback, base);
         url.search = new URLSearchParams({ state, ...params }).toString();
-        const response = await fetch(url, { headers: cookie ? { cookie } : undefined });
+        const headers = { connection: 'close', ...(cookie ? { cookie } : {}) };
+        const response = await fetch(url, { headers });
         return { status: response.status, text: await response.text() };
       },
       async plantHandover(accountId: string) {
@@ -555,7 +658,7 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
 export async function openSignIn(base: string, address: URL) {
   assert.equal(address.origin, new URL(base).origin, 'Expected the engine sign-in open address');
   assert.equal(address.pathname, ENGINE_V1_ROUTES.signInOpen);
-  const response = await fetch(address, { redirect: 'manual' });
+  const response = await fetch(address, { redirect: 'manual', headers: { connection: 'close' } });
   const location = response.headers.get('location');
   assert.ok(location, 'Engine sign-in open route did not redirect');
   const provider = new URL(location);
