@@ -220,6 +220,10 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           expect(typeof status.in_flight_writes).toBe('number');
           expect(typeof status.active_syncs).toBe('number');
           expect(typeof status.preempted_count).toBe('number');
+          expect(
+            status.journal_clear_owed_since === null ||
+              typeof status.journal_clear_owed_since === 'number',
+          ).toBe(true);
           for (const stage of ['extract', 'screen', 'judge', 'embed'] as const) {
             expect(typeof status.stages[stage].pending).toBe('number');
             expect(typeof status.stages[stage].in_flight).toBe('number');
