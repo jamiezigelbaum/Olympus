@@ -48,7 +48,7 @@ func TestCaptureRefusesUnpairedStoreBeforeConnecting(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = container.Close() })
 
-	err = startCapture(stateDir, spoolDir, map[string]struct{}{"*": {}}, container, deps)
+	err = startCapture(stateDir, spoolDir, "", map[string]struct{}{"*": {}}, container, deps)
 	if err == nil || err.Error() != "session_not_paired" {
 		t.Fatalf("unpaired store err = %v, want session_not_paired", err)
 	}
@@ -1040,8 +1040,11 @@ func TestRunPairOnlyPairsAndNeverStartsCapture(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(stateDir, sessionDBName)); err != nil {
 		t.Fatalf("pairing needs the session store: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, spoolDirName)); !os.IsNotExist(err) {
-		t.Fatalf("pair-only created a spool dir: %v", err)
+	if names := handoverRecordNames(t, filepath.Join(stateDir, spoolDirName)); len(names) != 0 {
+		t.Fatalf("pair-only published hand-over records: %v", names)
+	}
+	if leaves := auditLeaves(t, filepath.Join(stateDir, spoolDirName, spoolTmpDirName)); len(leaves) != 0 {
+		t.Fatalf("pair-only left a run leaf behind: %v", leaves)
 	}
 }
 

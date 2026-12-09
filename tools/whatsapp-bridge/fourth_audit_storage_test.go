@@ -121,8 +121,9 @@ func auditRegularFiles(t *testing.T, root string, visit func(string, []byte)) {
 	}
 }
 
-// Read only whole fixture records, including ones whose batch had yet to
-// rename. A crash can leave an unterminated final line.
+// Read only whole fixture records that are either published in spool/ or in a
+// ready batch directory (spool/.tmp/<leaf>/ready/<id>/records.jsonl). Per
+// Ruling 1, unready batches under building/ are discarded on restart.
 func auditWholeRecords(t *testing.T, spool string, skip map[string]string, publishedOnly bool) map[string]spoolRecord {
 	t.Helper()
 	records := make(map[string]spoolRecord)
@@ -132,6 +133,13 @@ func auditWholeRecords(t *testing.T, spool string, skip map[string]string, publi
 		}
 		if publishedOnly && (filepath.Dir(path) != spool || !strings.HasSuffix(path, ".jsonl")) {
 			return
+		}
+		if !publishedOnly && filepath.Dir(path) != spool {
+			rel, err := filepath.Rel(spool, path)
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			if err != nil || len(parts) != 5 || parts[0] != ".tmp" || !auditLeafShape.MatchString(parts[1]) || parts[2] != "ready" || parts[4] != "records.jsonl" {
+				return
+			}
 		}
 		for {
 			line, rest, complete := bytes.Cut(raw, []byte{'\n'})

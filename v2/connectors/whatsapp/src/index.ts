@@ -206,10 +206,19 @@ export function createWhatsAppConnector(): M.Connector {
       let [total, skipped] = [0, 0];
 
       for (let fi = 0; fi < files.length && !ctx.signal.aborted; fi += 1) {
-        const rel = `${HANDOVER}/${files[fi]!}`;
+        const file = files[fi]!;
+        const rel = `${HANDOVER}/${file}`;
         const readRes = await local.read(rel);
         if (readRes.outcome !== 'ok') return syncErr(readRes, total, skipped);
         const norm = N.normalizeRecordFile(readRes.bytes, partId);
+        if (!norm) {
+          return {
+            outcome: 'item_bad',
+            items_emitted: total,
+            message: `Invalid WhatsApp record file: ${file}`,
+            ...(skipped > 0 ? { items_skipped: skipped } : {}),
+          };
+        }
         skipped += norm.skipped;
         const step = batchCap > 0 ? batchCap : Math.max(1, norm.items.length);
         const limit = norm.items.length || 1;
@@ -223,7 +232,10 @@ export function createWhatsAppConnector(): M.Connector {
           total += slice.length;
         }
         if (ctx.signal.aborted) break;
-        for (const target of [...norm.mediaPaths.filter((p) => localRelInside(p, HANDOVER)), rel]) {
+        for (const target of [
+          ...norm.mediaPaths.filter((p) => localRelInside(p, N.MEDIA_DIR)),
+          rel,
+        ]) {
           const rm = await local.remove(target);
           if (rm.outcome !== 'ok') return syncErr(rm, total, skipped);
         }

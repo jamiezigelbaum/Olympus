@@ -8,7 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +18,9 @@ const (
 	bridgeDirTagName    = ".olympus-bridge-owned"
 	bridgeDirTagContent = "olympus-whatsapp-bridge-owned-v1\n"
 	spoolTmpDirName     = ".tmp"
+	lockFileName        = "bridge.lock"
+	pairingStatusName   = "pairing-status.json"
+	waitingDBName       = "media-waiting.db"
 	dirScanPageSize     = 256
 )
 
@@ -32,28 +35,57 @@ type removeKind int
 
 const (
 	removeFileInLeaf removeKind = iota
+	removeDirInLeaf
 	removeLeafTree
 	removeRootStateFile
 )
 
-// bridgeRootStateFiles lists the exact fixed bridge state filenames allowed to
-// be removed directly in stateDir. The bridge never walks stateDir to remove.
-var bridgeRootStateFiles = []string{
-	sessionDBName,
-	sessionDBName + "-wal",
-	sessionDBName + "-shm",
-	sessionDBName + "-journal",
-	mediaWaitingFileName,
-	groupNamesFileName,
-	captureStatusName,
-	"pairing-status.json",
-	readinessName,
-	qrPNGFileName,
-	qrFileName,
-	spoolSeqName,
+type replaceKind int
+
+const (
+	replaceRootStateFile replaceKind = iota
+	replaceFileInLeaf
+)
+
+type rootFilePolicy struct {
+	write  bool
+	remove bool
 }
 
-func isRootStateFile(name string) bool { return slices.Contains(bridgeRootStateFiles, name) }
+// bridgeRootFiles is the closed table of filenames the bridge may write,
+// replace, or remove directly in stateDir (Rule 7). The bridge never walks
+// stateDir to remove.
+var bridgeRootFiles = map[string]rootFilePolicy{
+	lockFileName:               {write: true, remove: false},
+	sessionDBName:              {write: true, remove: true},
+	sessionDBName + "-wal":     {write: true, remove: true},
+	sessionDBName + "-shm":     {write: true, remove: true},
+	sessionDBName + "-journal": {write: true, remove: true},
+	waitingDBName:              {write: true, remove: true},
+	waitingDBName + "-wal":     {write: true, remove: true},
+	waitingDBName + "-shm":     {write: true, remove: true},
+	waitingDBName + "-journal": {write: true, remove: true},
+	captureStatusName:          {write: true, remove: true},
+	pairingStatusName:          {write: true, remove: true},
+	readinessName:              {write: true, remove: true},
+	qrPNGFileName:              {write: true, remove: true},
+	qrFileName:                 {write: false, remove: true},
+	spoolSeqName:               {write: true, remove: true},
+	groupNamesFileName:         {write: true, remove: true},
+}
+
+func isKnownRootFile(name string) bool {
+	_, ok := bridgeRootFiles[name]
+	return ok
+}
+
+func canWriteRootFile(name string) bool {
+	return bridgeRootFiles[name].write
+}
+
+func canRemoveRootFile(name string) bool {
+	return bridgeRootFiles[name].remove
+}
 
 func checkHelperBaseName(name string) error {
 	if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
@@ -324,10 +356,11 @@ func isTaggedLeafDir(parent *os.Root, name string) bool {
 	return tagged
 }
 
-// forEachTaggedLeaf visits every tagged 32-hex leaf under parentRel in bounded
-// pages; visit may remove the leaf it is given.
+// forEachTaggedLeaf visits and removes every tagged 32-hex leaf under parentRel
+// in bounded pages without retaining a set of visited names (Rule 8). Each
+// visit must settle and remove the leaf it is given; an entry that cannot be
+// settled stops the bridge with an error.
 func forEachTaggedLeaf(stateDir string, parentRel []string, visit func(leaf string) error) error {
-	seen := map[string]struct{}{}
 	for {
 		parent, err := openTaggedParent(stateDir, parentRel...)
 		if err != nil {
@@ -341,7 +374,7 @@ func forEachTaggedLeaf(stateDir string, parentRel []string, visit func(leaf stri
 			if len(page) >= dirScanPageSize {
 				return nil
 			}
-			if _, ok := seen[name]; !ok && isTaggedLeafDir(parent, name) {
+			if isTaggedLeafDir(parent, name) {
 				page = append(page, name)
 			}
 			return nil
@@ -350,27 +383,102 @@ func forEachTaggedLeaf(stateDir string, parentRel []string, visit func(leaf stri
 		if err != nil || len(page) == 0 {
 			return err
 		}
+		sort.Strings(page)
 		for _, leaf := range page {
-			seen[leaf] = struct{}{}
 			if err := visit(leaf); err != nil {
 				return err
+			}
+			checkParent, perr := openTaggedParent(stateDir, parentRel...)
+			if perr != nil {
+				if errors.Is(perr, os.ErrNotExist) {
+					return nil
+				}
+				return perr
+			}
+			stillPresent := isTaggedLeafDir(checkParent, leaf)
+			_ = checkParent.Close()
+			if stillPresent {
+				return fmt.Errorf("could not settle leaf %s", leaf)
 			}
 		}
 	}
 }
 
-// removeBridgeOwned is the bridge's single filesystem remover (Rule 7).
-// Ownership is a place, never the shape of a filename. Three cases only:
-//  1. removeFileInLeaf: one regular file inside a verified tagged 32-hex leaf.
-//  2. removeLeafTree:   one verified tagged 32-hex leaf tree whole.
-//  3. removeRootStateFile: one exact fixed state filename in stateDir.
+// removeBridgeOwned routes every unlink/rmdir through removeBridgeOwnedAt.
+func removeBridgeOwned(stateDir string, kind removeKind, parentRel []string, leaf string, fileRel []string) error {
+	return removeBridgeOwnedAt(stateDir, kind, parentRel, leaf, fileRel, nil)
+}
+
+// removeBridgeOwnedAt is the bridge's single caller of unlink and rmdir (Rule 7).
+// Ownership is a place, never the shape of a filename. Four closed cases only:
+//  1. removeFileInLeaf:    one regular file inside a verified tagged 32-hex leaf.
+//  2. removeDirInLeaf:     one subdirectory tree inside a verified tagged 32-hex leaf.
+//  3. removeLeafTree:      one verified tagged 32-hex leaf tree whole.
+//  4. removeRootStateFile: one exact removable filename in bridgeRootFiles.
 //
 // The bridge never removes anything published in spool/.
-func removeBridgeOwned(stateDir string, kind removeKind, parentRel []string, leaf string, fileRel []string) error {
+func removeBridgeOwnedAt(stateDir string, kind removeKind, parentRel []string, leaf string, fileRel []string, onWrite func(string)) error {
+	unlinkOrRmdir := func(r *os.Root, name string) error {
+		return r.Remove(name)
+	}
+	removeRegular := func(r *os.Root, name string) error {
+		if err := checkHelperBaseName(name); err != nil {
+			return err
+		}
+		info, err := r.Lstat(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular removal %q", name)
+		}
+		return unlinkOrRmdir(r, name)
+	}
+	var removeTree func(dir *os.Root, deferTag bool) error
+	removeTree = func(dir *os.Root, deferTag bool) error {
+		for {
+			removedAny := false
+			err := forEachRootDirName(dir, func(name string) error {
+				if deferTag && name == bridgeDirTagName {
+					return nil
+				}
+				info, err := dir.Lstat(name)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						return nil
+					}
+					return err
+				}
+				if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+					sub, err := dir.OpenRoot(name)
+					if err != nil {
+						return err
+					}
+					serr := removeTree(sub, false)
+					_ = sub.Close()
+					if serr != nil {
+						return serr
+					}
+				}
+				if err := unlinkOrRmdir(dir, name); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				removedAny = true
+				return nil
+			})
+			if err != nil || !removedAny {
+				return err
+			}
+		}
+	}
+
 	switch kind {
-	case removeFileInLeaf:
+	case removeFileInLeaf, removeDirInLeaf:
 		if len(fileRel) == 0 {
-			return errors.New("leaf file path cannot be empty")
+			return errors.New("leaf path cannot be empty")
 		}
 		cur, err := openTaggedLeaf(stateDir, parentRel, leaf)
 		if err != nil {
@@ -391,7 +499,23 @@ func removeBridgeOwned(stateDir string, kind removeKind, parentRel []string, lea
 				return err
 			}
 		}
-		return removeRegularInRoot(cur, fileRel[len(fileRel)-1])
+		target := fileRel[len(fileRel)-1]
+		if kind == removeFileInLeaf {
+			return removeRegular(cur, target)
+		}
+		sub, err := openNoFollowDir(cur, target)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		err = removeTree(sub, false)
+		_ = sub.Close()
+		if err != nil {
+			return err
+		}
+		return unlinkOrRmdir(cur, target)
 
 	case removeLeafTree:
 		if !isAllowedLeafParent(parentRel) || !isHex32(leaf) {
@@ -416,15 +540,22 @@ func removeBridgeOwned(stateDir string, kind removeKind, parentRel []string, lea
 			_ = leafRoot.Close()
 			return errDirNotBridgeOwned
 		}
-		err = removeLeafContents(leafRoot)
-		_ = leafRoot.Close()
-		if err != nil {
+		if err := removeTree(leafRoot, true); err != nil {
+			_ = leafRoot.Close()
 			return err
 		}
-		return parentRoot.Remove(leaf)
+		if onWrite != nil {
+			onWrite("leaf_during_removal")
+		}
+		err = unlinkOrRmdir(leafRoot, bridgeDirTagName)
+		_ = leafRoot.Close()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return unlinkOrRmdir(parentRoot, leaf)
 
 	case removeRootStateFile:
-		if len(fileRel) != 1 || !isRootStateFile(fileRel[0]) {
+		if len(fileRel) != 1 || !canRemoveRootFile(fileRel[0]) {
 			return fmt.Errorf("refusing unrecognized helper root removal %v", fileRel)
 		}
 		root, err := openHelperDirRoot(stateDir)
@@ -435,60 +566,9 @@ func removeBridgeOwned(stateDir string, kind removeKind, parentRel []string, lea
 			return err
 		}
 		defer root.Close()
-		return removeRegularInRoot(root, fileRel[0])
+		return removeRegular(root, fileRel[0])
 	}
 	return errors.New("unknown removal kind")
-}
-
-func removeRegularInRoot(root *os.Root, name string) error {
-	if err := checkHelperBaseName(name); err != nil {
-		return err
-	}
-	info, err := root.Lstat(name)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing non-regular removal %q", name)
-	}
-	return root.Remove(name)
-}
-
-func removeLeafContents(dir *os.Root) error {
-	for {
-		removedAny := false
-		err := forEachRootDirName(dir, func(name string) error {
-			info, err := dir.Lstat(name)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				return err
-			}
-			if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-				sub, err := dir.OpenRoot(name)
-				if err != nil {
-					return err
-				}
-				serr := removeLeafContents(sub)
-				_ = sub.Close()
-				if serr != nil {
-					return serr
-				}
-			}
-			if err := dir.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			removedAny = true
-			return nil
-		})
-		if err != nil || !removedAny {
-			return err
-		}
-	}
 }
 
 func checkRegularOrAbsent(root *os.Root, name string) error {
@@ -502,11 +582,83 @@ func checkRegularOrAbsent(root *os.Root, name string) error {
 	return nil
 }
 
+// replaceBridgeOwned is the bridge's single caller of Rename onto a destination
+// that may already exist (Rule 7). Two closed cases only:
+//  1. replaceRootStateFile: dstRel is an exact writable root filename in bridgeRootFiles.
+//  2. replaceFileInLeaf:    dstRel is a regular file inside a verified tagged leaf.
+func replaceBridgeOwned(stateDir string, kind replaceKind, srcRel, dstRel string) error {
+	stateRoot, err := openHelperDirRoot(stateDir)
+	if err != nil {
+		return err
+	}
+	defer stateRoot.Close()
+	switch kind {
+	case replaceRootStateFile:
+		if err := checkHelperBaseName(dstRel); err != nil {
+			return err
+		}
+		if !canWriteRootFile(dstRel) {
+			return fmt.Errorf("refusing unrecognized helper root write %q", dstRel)
+		}
+		if err := checkRegularOrAbsent(stateRoot, dstRel); err != nil {
+			return err
+		}
+	case replaceFileInLeaf:
+		parts := strings.Split(dstRel, "/")
+		var parentRel []string
+		var leaf string
+		var rest []string
+		switch {
+		case len(parts) >= 3 && parts[0] == historyPendingDir:
+			parentRel, leaf, rest = historyPendingRel, parts[1], parts[2:]
+		case len(parts) >= 4 && parts[0] == spoolDirName && parts[1] == spoolTmpDirName:
+			parentRel, leaf, rest = spoolTmpRel, parts[2], parts[3:]
+		default:
+			return fmt.Errorf("refusing replace outside bridge leaf: %q", dstRel)
+		}
+		cur, err := openTaggedLeaf(stateDir, parentRel, leaf)
+		if err != nil {
+			return err
+		}
+		for _, part := range rest[:len(rest)-1] {
+			next, err := openNoFollowDir(cur, part)
+			_ = cur.Close()
+			if err != nil {
+				return err
+			}
+			cur = next
+		}
+		err = checkRegularOrAbsent(cur, rest[len(rest)-1])
+		_ = cur.Close()
+		if err != nil {
+			return err
+		}
+	default:
+		return errors.New("unknown replace kind")
+	}
+	return stateRoot.Rename(srcRel, dstRel)
+}
+
+// renameToNewInRoot moves src to dst inside root only when dst does not exist.
+// It never replaces an existing file or directory.
+func renameToNewInRoot(root *os.Root, src, dst string) error {
+	if _, err := root.Lstat(dst); err == nil {
+		return fmt.Errorf("refusing to overwrite existing %q: %w", dst, os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return root.Rename(src, dst)
+}
+
 // writeFileAtomicInDir writes payload to name inside stateDir without following
-// any symlink. The temporary file lives inside spool/.tmp/<leaf>/atomic/.
+// any symlink. name must be a writable entry in bridgeRootFiles. The temporary
+// file lives inside spool/.tmp/<leaf>/atomic/.
 func writeFileAtomicInDir(stateDir, leaf, name string, payload []byte, beforeRename func()) error {
 	if err := checkHelperBaseName(name); err != nil {
 		return err
+	}
+	if !canWriteRootFile(name) {
+		return fmt.Errorf("refusing unrecognized helper root write %q", name)
 	}
 	stateRoot, err := openHelperDirRoot(stateDir)
 	if err != nil {
@@ -551,11 +703,8 @@ func writeFileAtomicInDir(stateDir, leaf, name string, payload []byte, beforeRen
 	if beforeRename != nil {
 		beforeRename()
 	}
-	if err := checkRegularOrAbsent(stateRoot, name); err != nil {
-		return err
-	}
 	srcRel := spoolDirName + "/" + spoolTmpDirName + "/" + useLeaf + "/atomic/" + tmpName
-	if err := stateRoot.Rename(srcRel, name); err != nil {
+	if err := replaceBridgeOwned(stateDir, replaceRootStateFile, srcRel, name); err != nil {
 		return err
 	}
 	renamed = true
@@ -606,7 +755,7 @@ func countUnrecognizedHelperFiles(stateDir string) int {
 		}
 		if info.Mode()&os.ModeSymlink == 0 &&
 			((info.IsDir() && (name == spoolDirName || name == historyPendingDir)) ||
-				(info.Mode().IsRegular() && (isRootStateFile(name) || name == "bridge.lock"))) {
+				(info.Mode().IsRegular() && isKnownRootFile(name))) {
 			return nil
 		}
 		count++
@@ -688,19 +837,28 @@ func countUnrecognizedInMedia(spoolRoot *os.Root) int {
 	return count
 }
 
-// clearHelperState removes fixed helper-owned state files and tagged leaves
-// when unlinking an account, strictly through the single remover without
-// walking stateDir or following symlinks.
-func clearHelperState(stateDir string) {
+// clearHelperState removes removable root state files from the closed table
+// and, when includeLeaves is true (caller holds the session lock), tagged
+// history-pending leaves. Strictly through the single remover without walking
+// stateDir or following symlinks.
+func clearHelperState(stateDir string, includeLeaves bool) {
 	if stateDir == "" {
 		return
 	}
-	for _, name := range bridgeRootStateFiles {
+	names := make([]string, 0, len(bridgeRootFiles))
+	for name, policy := range bridgeRootFiles {
+		if policy.remove {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		_ = removeBridgeOwned(stateDir, removeRootStateFile, nil, "", []string{name})
 	}
-	for _, parent := range [][]string{spoolTmpRel, historyPendingRel} {
-		_ = forEachTaggedLeaf(stateDir, parent, func(leaf string) error {
-			return removeBridgeOwned(stateDir, removeLeafTree, parent, leaf, nil)
-		})
+	if !includeLeaves {
+		return
 	}
+	_ = forEachTaggedLeaf(stateDir, historyPendingRel, func(leaf string) error {
+		return removeBridgeOwned(stateDir, removeLeafTree, historyPendingRel, leaf, nil)
+	})
 }

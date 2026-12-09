@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -214,11 +215,15 @@ func (store *audioMediaStore) downloadPath(ctx context.Context, chatJID string, 
 	if err != nil {
 		return "", 0, err
 	}
-	if err := kindRoot.Rename(tmpName, chosen); err != nil {
-		return "", 0, err
+	if _, statErr := kindRoot.Lstat(chosen); errors.Is(statErr, os.ErrNotExist) {
+		if err := renameToNewInRoot(kindRoot, tmpName, chosen); err != nil {
+			return "", 0, err
+		}
+		finalRel = append(append([]string(nil), subParts...), chosen)
+		keep = true
+	} else if statErr != nil {
+		return "", 0, statErr
 	}
-	finalRel = append(append([]string(nil), subParts...), chosen)
-	keep = true
 	if store.onWrite != nil {
 		store.onWrite("media_temp")
 	}
@@ -274,60 +279,126 @@ func leafMediaRel(mediaPath string) ([]string, bool) {
 	return parts[1:], true
 }
 
-// linkMediaFromLeaf links a media file downloaded into spool/.tmp/<leaf>/media/...
-// into its hand-over location spool/media/... without overwriting an existing file.
-func linkMediaFromLeaf(stateDir, leaf, mediaPath string) (bool, []string, error) {
+// moveMediaIntoBatch moves one downloaded media file from the run leaf's
+// staging folder (spool/.tmp/<leaf>/media/<kind>/<file>) into a batch directory
+// being built (spool/.tmp/<leaf>/building/<batchID>/media/<kind>/<file>).
+func moveMediaIntoBatch(leafRoot *os.Root, batchID, mediaPath string) error {
 	relParts, ok := leafMediaRel(mediaPath)
-	if !ok || leaf == "" {
-		return false, nil, nil
+	if !ok {
+		return nil
 	}
-	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, leaf)
-	if err != nil {
-		return false, nil, err
-	}
-	cur := leafRoot
-	for _, part := range relParts[:len(relParts)-1] {
-		next, err := openNoFollowDir(cur, part)
-		_ = cur.Close()
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return false, nil, nil
-			}
-			return false, nil, err
-		}
-		cur = next
-	}
-	info, err := cur.Lstat(relParts[len(relParts)-1])
-	_ = cur.Close()
+	srcRel := strings.Join(relParts, "/")
+	info, err := leafRoot.Lstat(srcRel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil, nil
+			return nil
 		}
-		return false, nil, err
+		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return false, nil, fmt.Errorf("non-regular staged media %q", mediaPath)
+		return fmt.Errorf("non-regular staged media %q", mediaPath)
 	}
-	parentRel := append([]string{spoolDirName}, relParts[:len(relParts)-1]...)
-	dstDir, err := ensureTaggedParent(stateDir, parentRel...)
+	dstParentParts := append([]string{"building", batchID}, relParts[:len(relParts)-1]...)
+	dstParent, err := ensureSubdirInLeaf(leafRoot, dstParentParts...)
 	if err != nil {
-		return false, nil, err
+		return err
 	}
-	_ = dstDir.Close()
+	_ = dstParent.Close()
+	dstRel := "building/" + batchID + "/" + srcRel
+	if _, err := leafRoot.Lstat(dstRel); err == nil {
+		return nil
+	}
+	return renameToNewInRoot(leafRoot, srcRel, dstRel)
+}
+
+// linkBatchMediaToHandover hard-links every media file held in a ready batch
+// directory (spool/.tmp/<leaf>/ready/<batchID>/media/<kind>/<file>) into the
+// hand-over's media place (spool/media/<kind>/<file>). A link already present
+// with identical bytes is treated as done.
+func linkBatchMediaToHandover(stateDir, leaf, batchID string, onWrite func(string)) (int, error) {
+	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, leaf)
+	if err != nil {
+		return 0, err
+	}
+	defer leafRoot.Close()
+	readyRoot, err := openNoFollowDir(leafRoot, "ready")
+	if err != nil {
+		return 0, err
+	}
+	defer readyRoot.Close()
+	batchRoot, err := openNoFollowDir(readyRoot, batchID)
+	if err != nil {
+		return 0, err
+	}
+	defer batchRoot.Close()
+	mediaRoot, err := openNoFollowDir(batchRoot, "media")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	defer mediaRoot.Close()
+
 	spoolRoot, err := openTaggedParent(stateDir, spoolDirName)
 	if err != nil {
-		return false, nil, err
+		return 0, err
 	}
 	defer spoolRoot.Close()
-	srcRel := spoolTmpDirName + "/" + leaf + "/" + strings.Join(relParts, "/")
-	dstRel := strings.Join(relParts, "/")
-	if err := spoolRoot.Link(srcRel, dstRel); err != nil {
-		if errors.Is(err, os.ErrExist) && sameRootFileContent(spoolRoot, dstRel, srcRel) {
-			return true, relParts, nil
+
+	linked := 0
+	for _, kind := range []string{"audio", "images", "video"} {
+		kindRoot, err := openNoFollowDir(mediaRoot, kind)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return linked, err
 		}
-		return false, nil, err
+		var names []string
+		err = forEachRootDirName(kindRoot, func(name string) error {
+			info, lerr := kindRoot.Lstat(name)
+			if lerr != nil {
+				return lerr
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return fmt.Errorf("non-regular batch media %q", name)
+			}
+			names = append(names, name)
+			return nil
+		})
+		_ = kindRoot.Close()
+		if err != nil {
+			return linked, err
+		}
+		if len(names) == 0 {
+			continue
+		}
+		sort.Strings(names)
+		dstDir, err := ensureTaggedParent(stateDir, spoolDirName, "media", kind)
+		if err != nil {
+			return linked, err
+		}
+		_ = dstDir.Close()
+		for _, name := range names {
+			srcRel := spoolTmpDirName + "/" + leaf + "/ready/" + batchID + "/media/" + kind + "/" + name
+			dstRel := "media/" + kind + "/" + name
+			if err := spoolRoot.Link(srcRel, dstRel); err != nil {
+				if !(errors.Is(err, os.ErrExist) && sameRootFileContent(spoolRoot, dstRel, srcRel)) {
+					return linked, err
+				}
+			}
+			linked++
+			if onWrite != nil {
+				onWrite("batch_media_linked")
+			}
+		}
+		syncDir(filepath.Join(stateDir, spoolDirName, "media", kind))
 	}
-	return true, relParts, nil
+	if linked > 0 && onWrite != nil {
+		onWrite("media_after_link")
+	}
+	return linked, nil
 }
 
 func sameRootFileContent(root *os.Root, a string, b string) bool {

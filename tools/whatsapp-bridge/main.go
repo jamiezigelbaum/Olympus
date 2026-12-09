@@ -42,7 +42,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -190,12 +189,14 @@ func main() {
 // (and optional clock, disk-space, stop signal, or write hook) and call run()
 // directly — the exact function main() calls with nothing between.
 type bridgeDeps struct {
-	newClient      func(device *store.Device, logger waLog.Logger) providerClient
-	now            func() time.Time
-	space          func(dir string) (free uint64, total uint64, err error)
-	stop           <-chan struct{}
-	writeHook      func(point string)
-	checkWAVersion func(ctx context.Context)
+	newClient       func(device *store.Device, logger waLog.Logger) providerClient
+	now             func() time.Time
+	space           func(dir string) (free uint64, total uint64, err error)
+	stop            <-chan struct{}
+	writeHook       func(point string)
+	checkWAVersion  func(ctx context.Context)
+	WaitingPageSize int
+	WaitingRowsRead func(int)
 	// Optional mode overrides kept for narrow dispatch/locking unit tests.
 	listChats func(stateDir string, container *sqlstore.Container) error
 	unlink    func(stateDir string, container *sqlstore.Container) error
@@ -228,6 +229,37 @@ func fillBridgeDeps(deps bridgeDeps) bridgeDeps {
 	return deps
 }
 
+// acquireBridgeRun is the single lock-taking entry point for every bridge mode
+// (Ruling 2). Holding the session lock, it verifies the spool/.tmp parent,
+// settles and removes every earlier leaf, and creates this run's one leaf.
+// The returned release function removes this run's leaf and releases the lock.
+func acquireBridgeRun(stateDir string, onWrite func(string)) (string, func(), error) {
+	unlock, err := holdBridgeSessionLock(stateDir)
+	if err != nil {
+		return "", nil, err
+	}
+	tmpRoot, err := ensureTaggedParent(stateDir, spoolDirName, spoolTmpDirName)
+	if err != nil {
+		unlock()
+		return "", nil, fmt.Errorf("preparing spool temp parent: %w", err)
+	}
+	_ = tmpRoot.Close()
+	if err := settleEarlierLeaves(stateDir, onWrite); err != nil {
+		unlock()
+		return "", nil, err
+	}
+	runLeaf, err := createTaggedLeaf(stateDir, spoolTmpRel)
+	if err != nil {
+		unlock()
+		return "", nil, err
+	}
+	release := func() {
+		_ = removeBridgeOwnedAt(stateDir, removeLeafTree, spoolTmpRel, runLeaf, nil, onWrite)
+		unlock()
+	}
+	return runLeaf, release, nil
+}
+
 // run parses the command line and starts exactly one mode:
 //
 //	--pair-only         pair or verify the linked device, then exit; never captures
@@ -237,8 +269,8 @@ func fillBridgeDeps(deps bridgeDeps) bridgeDeps {
 //
 // Only the two environment names in WhatsApp's row of the engine's table of
 // helpers are read here (OLYMPUS_WHATSAPP_STATE_DIR and
-// OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS). A missing folder or scope fails before
-// touching disk or any provider.
+// OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS). A missing or relative folder or missing
+// scope fails before touching disk or any provider.
 func run(args []string, deps bridgeDeps) error {
 	deps = fillBridgeDeps(deps)
 	flags := flag.NewFlagSet("olympus-whatsapp-bridge", flag.ContinueOnError)
@@ -290,7 +322,7 @@ func run(args []string, deps bridgeDeps) error {
 		if info, err := os.Lstat(dbPath); err != nil || !info.Mode().IsRegular() {
 			return errors.New("session_not_paired")
 		}
-		release, err := holdBridgeSessionLock(stateDir)
+		runLeaf, release, err := acquireBridgeRun(stateDir, deps.writeHook)
 		if err != nil {
 			return err
 		}
@@ -305,18 +337,19 @@ func run(args []string, deps bridgeDeps) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		return runListChatsModeWith(ctx, container, stateDir, deps)
+		return runListChatsModeWith(ctx, container, stateDir, runLeaf, deps)
 	}
 
 	if *unlink {
 		dbPath := filepath.Join(stateDir, sessionDBName)
 		if info, err := os.Lstat(dbPath); err != nil || !info.Mode().IsRegular() {
-			// Nothing was ever linked from here.
-			clearHelperState(stateDir)
+			// Nothing was ever linked from here; no lock taken so no leaf is touched.
+			emptyWaitingStore(stateDir, deps.WaitingRowsRead)
+			clearHelperState(stateDir, false)
 			fmt.Println(`{"unlinked":true}`)
 			return nil
 		}
-		release, err := holdBridgeSessionLock(stateDir)
+		_, release, err := acquireBridgeRun(stateDir, deps.writeHook)
 		if err != nil {
 			return err
 		}
@@ -335,13 +368,14 @@ func run(args []string, deps bridgeDeps) error {
 			return err
 		}
 		_ = container.Close()
-		clearHelperState(stateDir)
+		emptyWaitingStore(stateDir, deps.WaitingRowsRead)
+		clearHelperState(stateDir, true)
 		fmt.Println(`{"unlinked":true}`)
 		return nil
 	}
 
 	if *pairOnly {
-		release, err := holdBridgeSessionLock(stateDir)
+		runLeaf, release, err := acquireBridgeRun(stateDir, deps.writeHook)
 		if err != nil {
 			return err
 		}
@@ -355,60 +389,27 @@ func run(args []string, deps bridgeDeps) error {
 		if deps.pairOnly != nil {
 			return deps.pairOnly(stateDir, container)
 		}
-		tmpRoot, err := ensureTaggedParent(stateDir, spoolDirName, spoolTmpDirName)
-		if err != nil {
-			return err
-		}
-		_ = tmpRoot.Close()
-		if err := settleEarlierLeaves(stateDir, nil); err != nil {
-			return err
-		}
-		runLeaf, err := createTaggedLeaf(stateDir, spoolTmpRel)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			_ = removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, runLeaf, nil)
-		}()
 		return runPairOnlyModeWith(stateDir, runLeaf, container, deps)
 	}
 
-	release, err := holdBridgeSessionLock(stateDir)
+	runLeaf, release, err := acquireBridgeRun(stateDir, deps.writeHook)
 	if err != nil {
 		return err
 	}
 	defer release()
 
 	spoolDir := filepath.Join(stateDir, spoolDirName)
-	if deps.capture != nil {
-		spoolRoot, err := ensureTaggedParent(stateDir, spoolDirName)
-		if err != nil {
-			return fmt.Errorf("creating spool dir %s: %w", spoolDir, err)
-		}
-		_ = spoolRoot.Close()
-		dbPath := filepath.Join(stateDir, sessionDBName)
-		container, err := openSessionContainer(dbPath)
-		if err != nil {
-			return fmt.Errorf("opening session store %s: %w", dbPath, err)
-		}
-		defer container.Close()
-		return deps.capture(stateDir, spoolDir, allowed, container)
-	}
-
-	tmpRoot, err := ensureTaggedParent(stateDir, spoolDirName, spoolTmpDirName)
-	if err != nil {
-		return fmt.Errorf("preparing spool temp parent: %w", err)
-	}
-	_ = tmpRoot.Close()
-
 	dbPath := filepath.Join(stateDir, sessionDBName)
 	container, err := openSessionContainer(dbPath)
 	if err != nil {
 		return fmt.Errorf("opening session store %s: %w", dbPath, err)
 	}
 	defer container.Close()
+	if deps.capture != nil {
+		return deps.capture(stateDir, spoolDir, allowed, container)
+	}
 
-	return startCapture(stateDir, spoolDir, allowed, container, deps)
+	return startCapture(stateDir, spoolDir, runLeaf, allowed, container, deps)
 }
 
 // runPairOnlyModeWith is the --pair-only entry point: it builds a client whose
@@ -728,7 +729,7 @@ func writePairingStatusWith(stateDir, leaf string, status map[string]string, onW
 	if onWrite != nil {
 		beforeRename = func() { onWrite("pairing_status") }
 	}
-	_ = writeFileAtomicInDir(stateDir, leaf, "pairing-status.json", append(data, '\n'), beforeRename)
+	_ = writeFileAtomicInDir(stateDir, leaf, pairingStatusName, append(data, '\n'), beforeRename)
 }
 
 func pairingReceiptReady(authenticated bool, currentID, persistedID *types.JID) bool {
@@ -799,12 +800,13 @@ func existingSessionConnectedLogLine() string {
 	return "olympus-whatsapp-bridge: connected with existing session"
 }
 
-// startCapture runs the one 2.0 capture mode (--capture-approved). It refuses
-// an unpaired store before touching capture state, recovers/clears all temp
-// files and prunes out-of-scope waiting media before starting capture, enforces
-// one scope gate on every road into the hand-over, and exits cleanly on signal,
-// deps.stop, or a fatal session event.
-func startCapture(stateDir string, spoolDir string, allowed map[string]struct{}, container *sqlstore.Container, deps bridgeDeps) error {
+// startCapture runs the one 2.0 capture mode (--capture-approved). Earlier
+// leaves have already been settled and runLeaf created by acquireBridgeRun.
+// It refuses an unpaired store, prunes out-of-scope waiting media, enforces
+// scope where each record is made, publishes one name record per approved chat
+// in the group-name snapshot, and exits cleanly on signal, deps.stop, or a
+// fatal session event.
+func startCapture(stateDir, spoolDir, runLeaf string, allowed map[string]struct{}, container *sqlstore.Container, deps bridgeDeps) error {
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -822,44 +824,33 @@ func startCapture(stateDir string, spoolDir string, allowed map[string]struct{},
 	allow := newScopeGate(allowed, communityLookupFor(runCtx, client))
 
 	writer := newSpoolWriter(spoolDir)
+	writer.leaf = runLeaf
 	writer.now = deps.now
-	writer.allow = allow
 	writer.onWrite = deps.writeHook
+	writer.status.leaf = runLeaf
 	writer.status.now = deps.now
 	writer.status.onWrite = deps.writeHook
 
 	audioStore := newAudioMediaStore(stateDir, client)
+	defer audioStore.close()
 	audioStore.allow = allow
+	audioStore.allowed = allowed
+	audioStore.setLeaf(runLeaf)
 	audioStore.floor.space = deps.space
 	audioStore.floor.status = writer.status
 	audioStore.floor.onWrite = deps.writeHook
+	audioStore.floor.configureWaiting(deps.WaitingPageSize, deps.WaitingRowsRead)
 	audioStore.setWriteHook(deps.writeHook)
 
 	cache := groupNamesFor(runCtx, client, stateDir)
+	var initialNames map[string]string
 	if cache != nil {
+		cache.leaf = runLeaf
+		cache.allow = allow
 		cache.now = deps.now
 		cache.onWrite = deps.writeHook
 		cache.publish = writer.enqueue
-	}
-
-	// Settle and remove every earlier run leaf under the session lock before
-	// anything else is written, then create this run's one leaf.
-	if err := settleEarlierLeaves(stateDir, writer); err != nil {
-		return err
-	}
-	runLeaf, err := createTaggedLeaf(stateDir, spoolTmpRel)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, runLeaf, nil)
-	}()
-
-	writer.leaf = runLeaf
-	writer.status.leaf = runLeaf
-	audioStore.setLeaf(runLeaf)
-	if cache != nil {
-		cache.leaf = runLeaf
+		initialNames = cache.cloneNames()
 	}
 
 	audioStore.pruneWaiting()
@@ -889,10 +880,14 @@ func startCapture(stateDir string, spoolDir string, allowed map[string]struct{},
 	}
 	log.Print(existingSessionConnectedLogLine())
 
-	// Drain kept history and waiting media under the current scope.
+	// Publish one name record per approved chat in the startup snapshot
+	// (Ruling 3), then drain kept history and waiting media under the current scope.
 	bg.Add(1)
 	go func() {
 		defer bg.Done()
+		if cache != nil {
+			cache.publishApprovedSnapshot(initialNames, allow, writer.enqueueWait)
+		}
 		drainKeptHistory(runCtx, client, audioStore, writer, allowed, stateDir)
 		audioStore.drainWaiting(runCtx, writer.enqueueWait)
 	}()
@@ -1000,17 +995,17 @@ func writeReadinessReceiptWith(stateDir, leaf string, onWrite func(string)) erro
 	return writeFileAtomicInDir(stateDir, leaf, readinessName, append(payload, '\n'), beforeRename)
 }
 
-func writeFileAtomicPrivate(path string, payload []byte) error {
-	return writeFileAtomicInDir(filepath.Dir(path), "", filepath.Base(path), payload, nil)
-}
-
 // resolveStateDir validates the handed-in helper folder. The 2.0 bridge has no
-// fallback directory and never opens a legacy home folder.
+// fallback directory, refuses relative paths, and never opens a legacy home folder.
 func resolveStateDir(raw string, create bool) (string, error) {
 	dir := strings.TrimSpace(raw)
 	if dir == "" {
 		return "", errors.New("state_dir_required")
 	}
+	if !filepath.IsAbs(dir) {
+		return "", errors.New("state_dir_must_be_absolute")
+	}
+	dir = filepath.Clean(dir)
 	if info, err := os.Lstat(dir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return "", errors.New("state_dir_invalid")
@@ -1372,11 +1367,18 @@ type audioMediaStore struct {
 	// The free-space floor and the downloads waiting for it, shared by every kind (media_waiting.go).
 	floor   *mediaFloor
 	allow   scopeGate
+	allowed map[string]struct{}
 	onWrite func(string)
 	// Pictures and videos are saved beside the voice notes inside the hand-over,
 	// each kind in its own folder (nil: that kind keeps metadata only).
 	images *audioMediaStore
 	video  *audioMediaStore
+}
+
+func (store *audioMediaStore) close() {
+	if store != nil && store.floor != nil {
+		store.floor.close()
+	}
 }
 
 func (store *audioMediaStore) setLeaf(leaf string) {
@@ -1665,14 +1667,9 @@ func helperDirOf(spoolDir string) string {
 	return clean
 }
 
-// spoolSeqPath keeps the monotonic batch counter beside session.db (outside the
-// hand-over so emptying spool/ never resets the sequence).
-func spoolSeqPath(spoolDir string) string {
-	clean := filepath.Clean(spoolDir)
-	if filepath.Base(clean) == spoolDirName {
-		return filepath.Join(filepath.Dir(clean), spoolSeqName)
-	}
-	return filepath.Join(clean, "."+spoolSeqName)
+// spoolSeqPath is the one counter path in the state folder root (Rule 7).
+func spoolSeqPath(stateDir string) string {
+	return filepath.Join(stateDir, spoolSeqName)
 }
 
 func readSpoolSeq(path string) uint64 {
@@ -1688,45 +1685,28 @@ func readSpoolSeq(path string) uint64 {
 }
 
 // spoolWriter serializes all hand-over writes through one goroutine. Each batch
-// becomes one complete file written in the run's leaf spool/.tmp/<leaf>/batches/,
-// fsynced, its media linked into spool/media/, and renamed into spool/ under a
-// monotonically increasing counter name.
+// is built inside the run's leaf as one directory (building/<id>/) holding its
+// records.jsonl and media files, marked ready by one rename (ready/<id>/), and
+// published by publishReadyBatch. Scope is checked only where a record is made.
 type spoolWriter struct {
-	spoolDir string
-	seqPath  string
-	leaf     string
-	seq      uint64
-	records  chan spoolRecord
-	done     chan struct{}
-	status   *captureStatus
-	now      func() time.Time
-	allow    scopeGate
-	onWrite  func(string)
+	spoolDir     string
+	leaf         string
+	leafBatchSeq uint64
+	records      chan spoolRecord
+	done         chan struct{}
+	status       *captureStatus
+	now          func() time.Time
+	onWrite      func(string)
 }
 
 func newSpoolWriter(spoolDir string) *spoolWriter {
-	seqPath := spoolSeqPath(spoolDir)
 	return &spoolWriter{
 		spoolDir: spoolDir,
-		seqPath:  seqPath,
-		seq:      readSpoolSeq(seqPath),
 		records:  make(chan spoolRecord, spoolQueueSize),
 		done:     make(chan struct{}),
 		status:   newCaptureStatus(spoolDir),
 		now:      time.Now,
 	}
-}
-
-func (w *spoolWriter) allowRecord(rec spoolRecord) bool {
-	if w == nil || w.allow == nil {
-		return true
-	}
-	chat, err := types.ParseJID(rec.ChatJID)
-	if err == nil && !chat.IsEmpty() && w.allow(chat) {
-		return true
-	}
-	w.removeStagedMedia(w.leaf, rec.MediaPath)
-	return false
 }
 
 func (w *spoolWriter) removeStagedMedia(leaf, mediaPath string) {
@@ -1741,9 +1721,6 @@ func (w *spoolWriter) removeStagedMedia(leaf, mediaPath string) {
 }
 
 func (w *spoolWriter) enqueue(rec spoolRecord) {
-	if !w.allowRecord(rec) {
-		return
-	}
 	select {
 	case w.records <- rec:
 	default:
@@ -1806,95 +1783,133 @@ func (w *spoolWriter) close() {
 }
 
 // settleEarlierLeaves settles and removes every earlier tagged leaf under
-// spool/.tmp/ before a run creates its own leaf. Whole kept history
-// notifications are moved into history-pending/, and whole records in earlier
-// batch temps are published under the current scope with their media linked
-// from the same leaf; torn trailing lines are dropped.
-func settleEarlierLeaves(stateDir string, writer *spoolWriter) error {
+// spool/.tmp/ before a run creates its own leaf (Rulings 1 and 2). It moves
+// staged history notifications, publishes each ready batch directory in order
+// without reading any record, and removes each leaf tree whole.
+func settleEarlierLeaves(stateDir string, onWrite func(string)) error {
 	return forEachTaggedLeaf(stateDir, spoolTmpRel, func(oldLeaf string) error {
 		if err := moveStagedHistoryFromLeaf(stateDir, oldLeaf); err != nil {
 			return err
 		}
-		hasBatches, err := settleBatchesInLeaf(stateDir, oldLeaf, writer)
-		if err != nil {
+		if err := settleReadyBatchesInLeaf(stateDir, oldLeaf, onWrite); err != nil {
 			return err
 		}
-		if writer == nil && hasBatches {
-			return nil
-		}
-		return removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, oldLeaf, nil)
+		return removeBridgeOwnedAt(stateDir, removeLeafTree, spoolTmpRel, oldLeaf, nil, onWrite)
 	})
 }
 
-func settleBatchesInLeaf(stateDir, oldLeaf string, writer *spoolWriter) (bool, error) {
-	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, oldLeaf)
-	if err != nil {
-		return false, nil
+func settleReadyBatchesInLeaf(stateDir, oldLeaf string, onWrite func(string)) error {
+	for {
+		leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, oldLeaf)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		readyRoot, err := openNoFollowDir(leafRoot, "ready")
+		_ = leafRoot.Close()
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		var nextBatch string
+		err = forEachRootDirName(readyRoot, func(name string) error {
+			info, lerr := readyRoot.Lstat(name)
+			if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return nil
+			}
+			if nextBatch == "" || name < nextBatch {
+				nextBatch = name
+			}
+			return nil
+		})
+		_ = readyRoot.Close()
+		if err != nil || nextBatch == "" {
+			return err
+		}
+		if err := publishReadyBatch(stateDir, oldLeaf, nextBatch, onWrite); err != nil {
+			return err
+		}
 	}
-	defer leafRoot.Close()
-	batchesRoot, err := openNoFollowDir(leafRoot, "batches")
+}
+
+// publishReadyBatch is the single publisher of a ready batch directory
+// spool/.tmp/<leaf>/ready/<batchID>/ (Ruling 1): link each media file into
+// spool/media/, move records.jsonl into spool/<seq>.jsonl, then remove the
+// ready batch directory. If records.jsonl is already gone (a crash after the
+// record move), it skips publishing and removes the leftover directory.
+func publishReadyBatch(stateDir, leaf, batchID string, onWrite func(string)) error {
+	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, leaf)
+	if err != nil {
+		return err
+	}
+	readyRoot, err := openNoFollowDir(leafRoot, "ready")
+	_ = leafRoot.Close()
+	if err != nil {
+		return err
+	}
+	batchRoot, err := openNoFollowDir(readyRoot, batchID)
+	_ = readyRoot.Close()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return nil
 		}
-		return false, err
+		return err
 	}
-	defer batchesRoot.Close()
+	recInfo, err := batchRoot.Lstat("records.jsonl")
+	_ = batchRoot.Close()
+	if errors.Is(err, os.ErrNotExist) {
+		return removeBridgeOwned(stateDir, removeDirInLeaf, spoolTmpRel, leaf, []string{"ready", batchID})
+	}
+	if err != nil {
+		return err
+	}
+	if recInfo.Mode()&os.ModeSymlink != 0 || !recInfo.Mode().IsRegular() {
+		return fmt.Errorf("non-regular ready batch record file in %s", batchID)
+	}
 
-	hasBatches := false
-	err = forEachRootDirName(batchesRoot, func(name string) error {
-		info, lerr := batchesRoot.Lstat(name)
-		if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return nil
+	if _, err := linkBatchMediaToHandover(stateDir, leaf, batchID, onWrite); err != nil {
+		return err
+	}
+
+	spoolRoot, err := openTaggedParent(stateDir, spoolDirName)
+	if err != nil {
+		return err
+	}
+	defer spoolRoot.Close()
+
+	seqPath := spoolSeqPath(stateDir)
+	next := readSpoolSeq(seqPath) + 1
+	for {
+		finalBase := fmt.Sprintf("%020d.jsonl", next)
+		if _, statErr := spoolRoot.Lstat(finalBase); errors.Is(statErr, os.ErrNotExist) {
+			break
 		}
-		hasBatches = true
-		if writer == nil {
-			return nil
-		}
-		f, oerr := batchesRoot.Open(name)
-		if oerr != nil {
-			return oerr
-		}
-		defer f.Close()
-		reader := bufio.NewReader(f)
-		var whole []spoolRecord
-		for {
-			line, rerr := reader.ReadBytes('\n')
-			if rerr != nil {
-				// Any trailing bytes without a terminating newline are a torn
-				// last record and are dropped.
-				break
-			}
-			trimmed := strings.TrimSpace(string(line))
-			if trimmed == "" {
-				continue
-			}
-			var rec spoolRecord
-			if json.Unmarshal([]byte(trimmed), &rec) == nil && rec.ID != "" && rec.ChatJID != "" {
-				whole = append(whole, rec)
-				if len(whole) >= spoolQueueSize {
-					if perr := writer.writeSingleBatch(whole, oldLeaf, true); perr != nil {
-						return perr
-					}
-					whole = whole[:0]
-				}
-			}
-		}
-		if len(whole) > 0 {
-			if perr := writer.writeSingleBatch(whole, oldLeaf, true); perr != nil {
-				return perr
-			}
-		}
-		return nil
-	})
-	return hasBatches, err
+		next++
+	}
+	var beforeSeqRename func()
+	if onWrite != nil {
+		beforeSeqRename = func() { onWrite("spool_seq") }
+	}
+	if err := writeFileAtomicInDir(stateDir, leaf, spoolSeqName, []byte(fmt.Sprintf("%d\n", next)), beforeSeqRename); err != nil {
+		return fmt.Errorf("persisting spool sequence %s: %w", seqPath, err)
+	}
+	finalBase := fmt.Sprintf("%020d.jsonl", next)
+	srcRel := spoolTmpDirName + "/" + leaf + "/ready/" + batchID + "/records.jsonl"
+	if err := renameToNewInRoot(spoolRoot, srcRel, finalBase); err != nil {
+		return fmt.Errorf("publishing batch %s: %w", finalBase, err)
+	}
+	syncDir(filepath.Join(stateDir, spoolDirName))
+	if onWrite != nil {
+		onWrite("batch_after_record_move")
+	}
+	return removeBridgeOwned(stateDir, removeDirInLeaf, spoolTmpRel, leaf, []string{"ready", batchID})
 }
 
 func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
-	return w.writeSingleBatch(batch, w.leaf, false)
-}
-
-func (w *spoolWriter) writeSingleBatch(batch []spoolRecord, leaf string, settling bool) error {
 	if len(batch) == 0 {
 		return nil
 	}
@@ -1903,19 +1918,14 @@ func (w *spoolWriter) writeSingleBatch(batch []spoolRecord, leaf string, settlin
 		clock = time.Now
 	}
 	nowStr := clock().UTC().Format(time.RFC3339Nano)
-	allowedBatch := make([]spoolRecord, 0, len(batch))
-	for _, rec := range batch {
-		if !w.allowRecord(rec) {
-			continue
-		}
+	prepared := make([]spoolRecord, len(batch))
+	for i, rec := range batch {
 		if rec.SavedAt == "" {
 			rec.SavedAt = nowStr
 		}
-		allowedBatch = append(allowedBatch, rec)
+		prepared[i] = rec
 	}
-	if len(allowedBatch) == 0 {
-		return nil
-	}
+
 	helperDir := helperDirOf(w.spoolDir)
 	tmpParent, err := ensureTaggedParent(helperDir, spoolDirName, spoolTmpDirName)
 	if err != nil {
@@ -1923,7 +1933,7 @@ func (w *spoolWriter) writeSingleBatch(batch []spoolRecord, leaf string, settlin
 	}
 	_ = tmpParent.Close()
 
-	useLeaf := leaf
+	useLeaf := w.leaf
 	if useLeaf == "" {
 		useLeaf, err = createTaggedLeaf(helperDir, spoolTmpRel)
 		if err != nil {
@@ -1938,126 +1948,84 @@ func (w *spoolWriter) writeSingleBatch(batch []spoolRecord, leaf string, settlin
 		return err
 	}
 	defer leafRoot.Close()
-	subdir := "batches"
-	if settling {
-		subdir = "settle"
-	}
-	batchDir, err := ensureSubdirInLeaf(leafRoot, subdir)
-	if err != nil {
-		return err
-	}
-	defer batchDir.Close()
 
-	suffix, err := randomHex(8)
+	w.leafBatchSeq++
+	batchID := fmt.Sprintf("%020d", w.leafBatchSeq)
+	buildDir, err := ensureSubdirInLeaf(leafRoot, "building", batchID)
 	if err != nil {
 		return err
 	}
-	tmpBase := suffix + ".tmp"
-	tmp, err := batchDir.OpenFile(tmpBase, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, 0o600)
-	if err != nil {
-		return fmt.Errorf("creating batch temp in %s: %w", w.spoolDir, err)
-	}
-	renamed := false
+	defer buildDir.Close()
+	promoted := false
 	defer func() {
-		if !renamed {
-			_ = removeBridgeOwned(helperDir, removeFileInLeaf, spoolTmpRel, useLeaf, []string{subdir, tmpBase})
+		if !promoted {
+			_ = removeBridgeOwned(helperDir, removeDirInLeaf, spoolTmpRel, useLeaf, []string{"building", batchID})
 		}
 	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
+
+	for _, rec := range prepared {
+		if rec.MediaPath != "" {
+			if err := moveMediaIntoBatch(leafRoot, batchID, rec.MediaPath); err != nil {
+				return fmt.Errorf("staging batch media %s: %w", rec.MediaPath, err)
+			}
+		}
+	}
+
+	recFile, err := buildDir.OpenFile("records.jsonl", os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, 0o600)
+	if err != nil {
+		return fmt.Errorf("creating batch records in %s: %w", w.spoolDir, err)
+	}
+	if err := recFile.Chmod(0o600); err != nil {
+		_ = recFile.Close()
 		return err
 	}
-	for i, rec := range allowedBatch {
+	for i, rec := range prepared {
 		line, err := json.Marshal(rec)
 		if err != nil {
-			_ = tmp.Close()
+			_ = recFile.Close()
 			return fmt.Errorf("encoding spool record: %w", err)
 		}
-		if !settling && w.onWrite != nil && i == len(allowedBatch)-1 && len(line) > 2 {
+		if w.onWrite != nil && i == len(prepared)-1 && len(line) > 2 {
 			half := len(line) / 2
-			if _, err := tmp.Write(line[:half]); err != nil {
-				_ = tmp.Close()
-				return fmt.Errorf("writing batch temp %s: %w", tmpBase, err)
+			if _, err := recFile.Write(line[:half]); err != nil {
+				_ = recFile.Close()
+				return fmt.Errorf("writing batch records %s: %w", batchID, err)
 			}
 			w.onWrite("batch_temp_before_sync")
-			if _, err := tmp.Write(append(line[half:], '\n')); err != nil {
-				_ = tmp.Close()
-				return fmt.Errorf("writing batch temp %s: %w", tmpBase, err)
+			if _, err := recFile.Write(append(line[half:], '\n')); err != nil {
+				_ = recFile.Close()
+				return fmt.Errorf("writing batch records %s: %w", batchID, err)
 			}
 			continue
 		}
-		if _, err := tmp.Write(append(line, '\n')); err != nil {
-			_ = tmp.Close()
-			return fmt.Errorf("writing batch temp %s: %w", tmpBase, err)
+		if _, err := recFile.Write(append(line, '\n')); err != nil {
+			_ = recFile.Close()
+			return fmt.Errorf("writing batch records %s: %w", batchID, err)
 		}
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("fsync %s: %w", tmpBase, err)
+	if err := recFile.Sync(); err != nil {
+		_ = recFile.Close()
+		return fmt.Errorf("fsync batch %s: %w", batchID, err)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("closing %s: %w", tmpBase, err)
+	if err := recFile.Close(); err != nil {
+		return fmt.Errorf("closing batch %s: %w", batchID, err)
 	}
-	if !settling && w.onWrite != nil {
-		w.onWrite("batch_temp_after_sync")
-	}
+	syncDir(filepath.Join(helperDir, spoolDirName, spoolTmpDirName, useLeaf, "building", batchID))
 
-	// Link every media file named by this batch from the leaf into spool/media/
-	// before renaming the batch in.
-	var linkedMedia [][]string
-	for _, rec := range allowedBatch {
-		if rec.MediaPath == "" {
-			continue
-		}
-		linked, leafRel, lerr := linkMediaFromLeaf(helperDir, useLeaf, rec.MediaPath)
-		if lerr != nil {
-			return fmt.Errorf("linking media %s: %w", rec.MediaPath, lerr)
-		}
-		if linked {
-			linkedMedia = append(linkedMedia, leafRel)
-		}
-	}
-	if len(linkedMedia) > 0 && !settling && w.onWrite != nil {
-		w.onWrite("media_after_link")
-	}
-
-	spoolRoot, err := openTaggedParent(helperDir, spoolDirName)
+	readyParent, err := ensureSubdirInLeaf(leafRoot, "ready")
 	if err != nil {
 		return err
 	}
-	defer spoolRoot.Close()
-
-	next := w.seq
-	if onDisk := readSpoolSeq(w.seqPath); onDisk > next {
-		next = onDisk
+	_ = readyParent.Close()
+	if err := renameToNewInRoot(leafRoot, "building/"+batchID, "ready/"+batchID); err != nil {
+		return fmt.Errorf("marking batch ready %s: %w", batchID, err)
 	}
-	next++
-	for {
-		finalBase := fmt.Sprintf("%020d.jsonl", next)
-		if _, statErr := spoolRoot.Lstat(finalBase); errors.Is(statErr, os.ErrNotExist) {
-			break
-		}
-		next++
+	promoted = true
+	syncDir(filepath.Join(helperDir, spoolDirName, spoolTmpDirName, useLeaf, "ready"))
+	if w.onWrite != nil {
+		w.onWrite("batch_temp_after_sync")
 	}
-	var beforeSeqRename func()
-	if !settling && w.onWrite != nil {
-		beforeSeqRename = func() { w.onWrite("spool_seq") }
-	}
-	if err := writeFileAtomicInDir(filepath.Dir(w.seqPath), useLeaf, filepath.Base(w.seqPath), []byte(fmt.Sprintf("%d\n", next)), beforeSeqRename); err != nil {
-		return fmt.Errorf("persisting spool sequence %s: %w", w.seqPath, err)
-	}
-	w.seq = next
-	finalBase := fmt.Sprintf("%020d.jsonl", next)
-	srcRel := spoolTmpDirName + "/" + useLeaf + "/" + subdir + "/" + tmpBase
-	if err := spoolRoot.Rename(srcRel, finalBase); err != nil {
-		return fmt.Errorf("publishing batch %s: %w", finalBase, err)
-	}
-	renamed = true
-	syncDir(w.spoolDir)
-	for _, rel := range linkedMedia {
-		_ = removeBridgeOwned(helperDir, removeFileInLeaf, spoolTmpRel, useLeaf, rel)
-	}
-	return nil
+	return publishReadyBatch(helperDir, useLeaf, batchID, w.onWrite)
 }
 
 // --- Pairing QR ---------------------------------------------------------------

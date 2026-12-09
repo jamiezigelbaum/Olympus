@@ -127,19 +127,38 @@ func keepHistorySyncNotification(stateDir, messageID string, notif *waE2E.Histor
 	return err
 }
 
+// ensureHistoryPendingLeaf returns the one tagged leaf under history-pending/,
+// reusing an existing leaf when present or creating one otherwise (Ruling 2).
+func ensureHistoryPendingLeaf(stateDir string) (string, error) {
+	parent, err := ensureTaggedParent(stateDir, historyPendingRel...)
+	if err != nil {
+		return "", err
+	}
+	var existing string
+	err = forEachRootDirName(parent, func(name string) error {
+		if existing == "" && isTaggedLeafDir(parent, name) {
+			existing = name
+		}
+		return nil
+	})
+	_ = parent.Close()
+	if err != nil {
+		return "", err
+	}
+	if existing != "" {
+		return existing, nil
+	}
+	return createTaggedLeaf(stateDir, historyPendingRel)
+}
+
 // keepHistorySyncNotificationWith stages one notification in the run's leaf
-// spool/.tmp/<runLeaf>/history/ and moves it into a tagged leaf under
-// history-pending/<histLeaf>/.
+// spool/.tmp/<runLeaf>/history/ and moves it into the tagged leaf under
+// history-pending/<histLeaf>/ via replaceBridgeOwned.
 func keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, messageID string, notif *waE2E.HistorySyncNotification, onWrite func(string)) (string, error) {
 	data, err := proto.Marshal(notif)
 	if err != nil {
 		return histLeaf, err
 	}
-	stateRoot, err := openHelperDirRoot(stateDir)
-	if err != nil {
-		return histLeaf, err
-	}
-	defer stateRoot.Close()
 
 	useRunLeaf := runLeaf
 	if useRunLeaf == "" {
@@ -182,14 +201,14 @@ func keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, messageID stri
 	}
 	useHistLeaf := histLeaf
 	if useHistLeaf == "" {
-		useHistLeaf, err = createTaggedLeaf(stateDir, historyPendingRel)
+		useHistLeaf, err = ensureHistoryPendingLeaf(stateDir)
 		if err != nil {
 			return histLeaf, err
 		}
 	}
 	srcRel := spoolDirName + "/" + spoolTmpDirName + "/" + useRunLeaf + "/history/" + tmpName
 	dstRel := historyPendingDir + "/" + useHistLeaf + "/" + name
-	if err := stateRoot.Rename(srcRel, dstRel); err != nil {
+	if err := replaceBridgeOwned(stateDir, replaceFileInLeaf, srcRel, dstRel); err != nil {
 		return useHistLeaf, err
 	}
 	renamed = true
@@ -198,7 +217,7 @@ func keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, messageID stri
 }
 
 // moveStagedHistoryFromLeaf moves any whole protobuf notification left inside
-// an earlier run leaf's history/ directory into a tagged leaf under
+// an earlier run leaf's history/ directory into the tagged leaf under
 // history-pending/ before the earlier run leaf is removed whole.
 func moveStagedHistoryFromLeaf(stateDir, oldLeaf string) error {
 	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, oldLeaf)
@@ -234,7 +253,7 @@ func moveStagedHistoryFromLeaf(stateDir, oldLeaf string) error {
 		}
 		if histLeaf == "" {
 			var cerr error
-			histLeaf, cerr = createTaggedLeaf(stateDir, historyPendingRel)
+			histLeaf, cerr = ensureHistoryPendingLeaf(stateDir)
 			if cerr != nil {
 				return cerr
 			}
@@ -250,9 +269,7 @@ func moveStagedHistoryFromLeaf(stateDir, oldLeaf string) error {
 		}
 		srcRel := spoolDirName + "/" + spoolTmpDirName + "/" + oldLeaf + "/history/" + name
 		dstRel := historyPendingDir + "/" + histLeaf + "/" + target
-		if _, statErr := stateRoot.Lstat(dstRel); errors.Is(statErr, os.ErrNotExist) {
-			_ = stateRoot.Rename(srcRel, dstRel)
-		}
+		_ = renameToNewInRoot(stateRoot, srcRel, dstRel)
 		return nil
 	})
 	if histLeaf != "" {
@@ -303,10 +320,32 @@ func drainKeptHistoryWith(
 	spool func(*waHistorySync.HistorySync),
 ) {
 	now := time.Now()
-	_ = forEachTaggedLeaf(stateDir, historyPendingRel, func(leaf string) error {
-		drainHistoryLeaf(ctx, stateDir, leaf, now, download, deleteMedia, spool)
-		return nil
-	})
+	for {
+		parent, err := openTaggedParent(stateDir, historyPendingRel...)
+		if err != nil {
+			return
+		}
+		var page []string
+		_ = forEachRootDirName(parent, func(name string) error {
+			if len(page) < dirScanPageSize && isTaggedLeafDir(parent, name) {
+				page = append(page, name)
+			}
+			return nil
+		})
+		_ = parent.Close()
+		if len(page) == 0 {
+			return
+		}
+		removedAny := false
+		for _, leaf := range page {
+			if drainHistoryLeaf(ctx, stateDir, leaf, now, download, deleteMedia, spool) {
+				removedAny = true
+			}
+		}
+		if !removedAny {
+			return
+		}
+	}
 }
 
 func drainHistoryLeaf(
@@ -316,20 +355,20 @@ func drainHistoryLeaf(
 	download func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error),
 	deleteMedia func(context.Context, *waE2E.HistorySyncNotification),
 	spool func(*waHistorySync.HistorySync),
-) {
+) bool {
 	parentRoot, err := openTaggedParent(stateDir, historyPendingDir)
 	if err != nil {
-		return
+		return false
 	}
 	leafInfo, lerr := parentRoot.Lstat(leaf)
 	_ = parentRoot.Close()
 	if lerr != nil {
-		return
+		return false
 	}
 	leafExpired := now.Sub(leafInfo.ModTime()) > historyPendingMaxAge
 	leafRoot, err := openTaggedLeaf(stateDir, historyPendingRel, leaf)
 	if err != nil {
-		return
+		return false
 	}
 	anyKept := false
 	_ = forEachRootDirName(leafRoot, func(name string) error {
@@ -367,16 +406,15 @@ func drainHistoryLeaf(
 	})
 	_ = leafRoot.Close()
 	if !anyKept || leafExpired {
-		_ = removeBridgeOwned(stateDir, removeLeafTree, historyPendingRel, leaf, nil)
+		return removeBridgeOwned(stateDir, removeLeafTree, historyPendingRel, leaf, nil) == nil
 	}
+	return false
 }
 
-// enqueueWait spools a history line without dropping it: history arrives in
-// its own goroutine, never on the live event loop, so it may wait for room.
+// enqueueWait spools a record without dropping it: history, snapshot name
+// replay, and waiting media run off the live event loop, so they may wait for
+// queue room. Scope was already checked where the record was made (Ruling 1).
 func (w *spoolWriter) enqueueWait(rec spoolRecord) {
-	if !w.allowRecord(rec) {
-		return
-	}
 	w.records <- rec
 }
 

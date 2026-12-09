@@ -15,7 +15,7 @@ export const chatLid = peer.waLid!;
 export const plantedTexts = ['fixture-orange-moon', 'fixture-blue-harbour'];
 export const fixtureText = plantedTexts.join(' ');
 export const fixtureId = 'l7-handover-message';
-export const fixtureMedia = 'spool/fixture-voice.ogg';
+export const fixtureMedia = 'spool/media/audio/fixture-voice.ogg';
 
 const workspace = await makeTempDir('l7-handover-binary-');
 const bridge = await buildBridgeFixture(workspace.dir).catch(async (error: unknown) => {
@@ -56,7 +56,7 @@ export async function writeBridgeHandover(
   );
   // Plant bytes before the Go fixture publishes the record that names them.
   if (media) {
-    await mkdir(join(helper, handover), { recursive: true });
+    await mkdir(join(helper, handover, 'media', 'audio'), { recursive: true });
     await writeFile(join(helper, fixtureMedia), 'fixture voice bytes');
     // The existing fixture creates spool itself. Run it separately and move its
     // complete batch into place after the media, as the helper would publish it.

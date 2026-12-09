@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -35,7 +35,12 @@ function makeSeededHelperDir(streamContent?: string): string {
   if (streamContent !== undefined) {
     writeFileSync(join(dir, 'spool', '00000000000000000001.jsonl'), streamContent);
   } else {
-    copyFileSync(lhStreamPath, join(dir, 'spool', '00000000000000000001.jsonl'));
+    // Map LH's legacy whatsapp-media/ paths into the hand-over's media place (Ruling 4).
+    const mapped = readFileSync(lhStreamPath, 'utf8').replaceAll(
+      '"whatsapp-media/',
+      '"spool/media/audio/',
+    );
+    writeFileSync(join(dir, 'spool', '00000000000000000001.jsonl'), mapped);
   }
   writeFileSync(
     join(dir, 'qr.png'),
@@ -249,7 +254,7 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
     expect(ev4.media_kind).toBe('audio');
     expect(ev4.body_text).toBeNull();
     expect(ev4.sender?.is_from_me).toBe(false);
-    expect(ev4.attachment_ref?.local_path).toBe('whatsapp-media/wa-vn-en-01.wav');
+    expect(ev4.attachment_ref?.local_path).toBe('spool/media/audio/wa-vn-en-01.wav');
     expect(ev4.attachment_ref?.mime_type).toBe('audio/wav');
     expect(ev4.metadata?.['media_duration_seconds']).toBe(
       lhTranscripts['whatsapp-media/wa-vn-en-01.wav']!.duration_seconds,
@@ -261,7 +266,7 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
     expect(ev4b.media_kind).toBe('audio');
     expect(ev4b.body_text).toBeNull();
     expect(ev4b.sender?.is_from_me).toBe(false);
-    expect(ev4b.attachment_ref?.local_path).toBe('whatsapp-media/wa-vn-pt-long.wav');
+    expect(ev4b.attachment_ref?.local_path).toBe('spool/media/audio/wa-vn-pt-long.wav');
     expect(ev4b.metadata?.['media_duration_seconds']).toBe(
       lhTranscripts['whatsapp-media/wa-vn-pt-long.wav']!.duration_seconds,
     );
@@ -270,7 +275,7 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
     expect(ev4c.media_kind).toBe('audio');
     expect(ev4c.body_text).toBeNull();
     expect(ev4c.sender?.is_from_me).toBe(true);
-    expect(ev4c.attachment_ref?.local_path).toBe('whatsapp-media/wa-vn-self-01.wav');
+    expect(ev4c.attachment_ref?.local_path).toBe('spool/media/audio/wa-vn-self-01.wav');
     expect(ev4c.metadata?.['media_duration_seconds']).toBe(
       lhTranscripts['whatsapp-media/wa-vn-self-01.wav']!.duration_seconds,
     );
@@ -328,18 +333,15 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
 
       writeFileSync(
         join(spoolDir, '00000000000000000001.jsonl'),
-        [
-          'not-valid-json-line',
-          JSON.stringify({
-            id: 'wa-sys-1',
-            chat_jid: GROUPS.studioJid,
-            chat_name: GROUPS.studioName,
-            from_me: false,
-            timestamp: '2026-12-08T11:00:00.000Z',
-            text: 'Group subject updated',
-            message_kind: 'system',
-          }),
-        ].join('\n') + '\n',
+        JSON.stringify({
+          id: 'wa-sys-1',
+          chat_jid: GROUPS.studioJid,
+          chat_name: GROUPS.studioName,
+          from_me: false,
+          timestamp: '2026-12-08T11:00:00.000Z',
+          text: 'Group subject updated',
+          message_kind: 'system',
+        }) + '\n',
       );
       writeFileSync(
         join(spoolDir, '00000000000000000002.jsonl'),

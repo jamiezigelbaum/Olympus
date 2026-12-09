@@ -10,21 +10,24 @@ package main
 //     writes). Its message is still handed over at once with
 //     download_status "waiting_for_disk" and NO media keys, hashes, or
 //     direct path on the record.
-//   - Keys stay inside the helper: the bridge keeps its own waiting list
-//     beside session.db (media-waiting.json, mode 0600, no message text),
-//     fetches waiting media when disk room returns and at startup, and hands
-//     over a follow-up record for the same message id naming the completed
-//     hand-over media file.
+//   - Keys stay inside the helper: media waiting for disk room lives in the
+//     bridge's own SQLite file beside session.db (media-waiting.db, mode 0600,
+//     no message text), never loaded whole into memory (Rule 8). Adding is one
+//     insert, fetching reads bounded pages, finishing is one delete, pruning
+//     by scope is one SQL statement (or paged distinct-group prune when a
+//     community lookup is required), and unlink empties the table.
 //   - The capture status receipt says media is waiting for disk space, with
 //     no count, while media is waiting and the volume is below the floor.
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,10 +36,10 @@ import (
 )
 
 const (
-	mediaWaitingStatus   = "waiting_for_disk"
-	mediaWaitingFileName = "media-waiting.json"
-	diskFloorMinBytes    = 5 * 1024 * 1024 * 1024
-	diskFloorShare       = 20 // one twentieth: 5% of the volume
+	mediaWaitingStatus     = "waiting_for_disk"
+	defaultWaitingPageSize = 64
+	diskFloorMinBytes      = 5 * 1024 * 1024 * 1024
+	diskFloorShare         = 20 // one twentieth: 5% of the volume
 	// How often the status looks again whether the volume has room.
 	diskWatchInterval = time.Minute
 )
@@ -49,6 +52,17 @@ var diskCheckEveryBytes int64 = 64 * 1024 * 1024
 
 var errWaitingForDisk = errors.New("waiting for disk space")
 
+const waitingSchemaSQL = `
+CREATE TABLE IF NOT EXISTS media_waiting (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	chat_jid TEXT NOT NULL,
+	msg_id TEXT NOT NULL,
+	entry_json TEXT NOT NULL,
+	UNIQUE(chat_jid, msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_media_waiting_chat ON media_waiting(chat_jid);
+`
+
 // diskFloor is the free space the volume keeps: the larger of 5 GB and 5% of it.
 func diskFloor(total uint64) uint64 {
 	share := total / diskFloorShare
@@ -58,31 +72,36 @@ func diskFloor(total uint64) uint64 {
 	return diskFloorMinBytes
 }
 
-// waitingMediaEntry is kept in the helper's own waiting list beside session.db.
-// It carries only what the bridge needs to download the media later and hand
-// over a follow-up record for the same message id: never message text.
+// waitingMediaEntry is kept in the helper's own SQLite waiting table beside
+// session.db. It carries only what the bridge needs to download the media
+// later and hand over a follow-up record for the same message id: never text.
 type waitingMediaEntry struct {
-	ID                   string `json:"id"`
-	ChatJID              string `json:"chat_jid"`
-	ChatAltJID           string `json:"chat_alt_jid,omitempty"`
-	ChatAltSource        string `json:"chat_alt_source,omitempty"`
-	ChatName             string `json:"chat_name,omitempty"`
-	SenderJID            string `json:"sender_jid"`
-	SenderAltJID         string `json:"sender_alt_jid,omitempty"`
-	SenderAltSource      string `json:"sender_alt_source,omitempty"`
-	SenderName           string `json:"sender_name,omitempty"`
-	SenderContactName    string `json:"sender_contact_name,omitempty"`
-	FromMe               bool   `json:"from_me"`
-	Timestamp            string `json:"timestamp"`
-	MediaType            string `json:"media_type"`
-	MediaMime            string `json:"media_mime,omitempty"`
-	MediaDurationSeconds uint32 `json:"media_duration_seconds,omitempty"`
-	MediaSizeBytes       int64  `json:"media_size_bytes,omitempty"`
-	MediaKey             string `json:"media_key,omitempty"`
-	MediaDirectPath      string `json:"media_direct_path"`
-	MediaFileSHA256      string `json:"media_file_sha256,omitempty"`
-	MediaFileEncSHA256   string `json:"media_file_enc_sha256,omitempty"`
-	MediaKeyTimestamp    int64  `json:"media_key_timestamp,omitempty"`
+	ID                   string
+	ChatJID              string
+	ChatAltJID           string
+	ChatAltSource        string
+	ChatName             string
+	SenderJID            string
+	SenderAltJID         string
+	SenderAltSource      string
+	SenderName           string
+	SenderContactName    string
+	FromMe               bool
+	Timestamp            string
+	MediaType            string
+	MediaMime            string
+	MediaDurationSeconds uint32
+	MediaSizeBytes       int64
+	MediaKey             string
+	MediaDirectPath      string
+	MediaFileSHA256      string
+	MediaFileEncSHA256   string
+	MediaKeyTimestamp    int64
+}
+
+type waitingMediaRow struct {
+	seq   int64
+	entry waitingMediaEntry
 }
 
 func waitingEntryFor(rec spoolRecord, media capturableMedia, seconds uint32) waitingMediaEntry {
@@ -111,32 +130,153 @@ func waitingEntryFor(rec spoolRecord, media capturableMedia, seconds uint32) wai
 	}
 }
 
-// mediaFloor is the one floor the three media stores share, plus the bridge's
-// own persisted waiting list beside session.db.
+// mediaFloor is the one floor the three media stores share, plus the handle to
+// the bridge's SQLite waiting table beside session.db.
 type mediaFloor struct {
-	dir         string
-	waitingPath string
-	leaf        string
-	space       func(dir string) (free uint64, total uint64, err error)
-	status      *captureStatus
-	onRoom      func()
-	onWrite     func(string)
-	mu          sync.Mutex
-	// A capture or a download met the floor since the volume last had room.
+	stateDir   string
+	dir        string
+	dbPath     string
+	leaf       string
+	pageSize   int
+	onRowsRead func(int)
+	space      func(dir string) (free uint64, total uint64, err error)
+	status     *captureStatus
+	onRoom     func()
+	onWrite    func(string)
+
+	mu       sync.Mutex
+	db       *sql.DB
 	metFloor bool
 	drainMu  sync.Mutex
 }
 
 func newMediaFloor(stateDir string) *mediaFloor {
-	f := &mediaFloor{
-		dir:         filepath.Join(stateDir, spoolDirName, "media"),
-		waitingPath: filepath.Join(stateDir, mediaWaitingFileName),
-		space:       defaultVolumeSpace,
+	return &mediaFloor{
+		stateDir: stateDir,
+		dir:      filepath.Join(stateDir, spoolDirName, "media"),
+		dbPath:   filepath.Join(stateDir, waitingDBName),
+		pageSize: defaultWaitingPageSize,
+		space:    defaultVolumeSpace,
 	}
-	if len(f.loadWaiting()) > 0 {
-		f.metFloor = true
+}
+
+func (q *mediaFloor) configureWaiting(pageSize int, onRowsRead func(int)) {
+	if q == nil {
+		return
 	}
-	return f
+	q.mu.Lock()
+	if pageSize > 0 {
+		q.pageSize = pageSize
+	}
+	q.onRowsRead = onRowsRead
+	q.mu.Unlock()
+}
+
+func (q *mediaFloor) close() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	db := q.db
+	q.db = nil
+	q.mu.Unlock()
+	if db != nil {
+		_ = db.Close()
+	}
+}
+
+func (q *mediaFloor) observeRows(n int) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	fn := q.onRowsRead
+	q.mu.Unlock()
+	if fn != nil {
+		fn(n)
+	}
+}
+
+func (q *mediaFloor) waitingPageSize() int {
+	if q == nil {
+		return defaultWaitingPageSize
+	}
+	q.mu.Lock()
+	n := q.pageSize
+	q.mu.Unlock()
+	if n <= 0 {
+		return defaultWaitingPageSize
+	}
+	return n
+}
+
+func openWaitingSQLite(stateDir string, create bool) (*sql.DB, error) {
+	if stateDir == "" || !canWriteRootFile(waitingDBName) {
+		return nil, os.ErrNotExist
+	}
+	stateRoot, err := openHelperDirRoot(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	defer stateRoot.Close()
+	for _, name := range []string{
+		waitingDBName,
+		waitingDBName + "-wal",
+		waitingDBName + "-shm",
+		waitingDBName + "-journal",
+	} {
+		if err := checkRegularOrAbsent(stateRoot, name); err != nil {
+			return nil, err
+		}
+	}
+	if !create {
+		if _, err := stateRoot.Lstat(waitingDBName); err != nil {
+			return nil, err
+		}
+	}
+	dbPath := filepath.Join(stateDir, waitingDBName)
+	db, err := sql.Open("sqlite3", "file:"+dbPath+"?_busy_timeout=5000")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if create {
+		if _, err := db.Exec(waitingSchemaSQL); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		_ = os.Chmod(dbPath, 0o600)
+	}
+	return db, nil
+}
+
+func (q *mediaFloor) openDBLocked(create bool) (*sql.DB, error) {
+	if q.db != nil {
+		return q.db, nil
+	}
+	db, err := openWaitingSQLite(q.stateDir, create)
+	if err != nil {
+		return nil, err
+	}
+	q.db = db
+	return db, nil
+}
+
+// emptyWaitingStore clears every row from media-waiting.db on --unlink with
+// one statement (Ruling 5).
+func emptyWaitingStore(stateDir string, onRowsRead func(int)) {
+	db, err := openWaitingSQLite(stateDir, false)
+	if err != nil {
+		if onRowsRead != nil && errors.Is(err, os.ErrNotExist) {
+			onRowsRead(0)
+		}
+		return
+	}
+	defer db.Close()
+	_, _ = db.Exec("DELETE FROM media_waiting")
+	if onRowsRead != nil {
+		onRowsRead(0)
+	}
 }
 
 // hasRoom says whether the volume holding dir is above the floor. A volume
@@ -173,76 +313,115 @@ func (q *mediaFloor) noteWaiting() {
 	}
 }
 
-// addWaiting persists one media fetch entry beside session.db (no message text).
+func (q *mediaFloor) hasWaiting() bool {
+	if q == nil || q.stateDir == "" {
+		return false
+	}
+	q.mu.Lock()
+	db, err := q.openDBLocked(false)
+	if err != nil {
+		q.mu.Unlock()
+		return false
+	}
+	rows, qerr := db.Query("SELECT 1 FROM media_waiting LIMIT 1")
+	stepped := 0
+	found := false
+	if qerr == nil {
+		for rows.Next() {
+			stepped++
+			found = true
+		}
+		_ = rows.Close()
+	}
+	q.mu.Unlock()
+	q.observeRows(stepped)
+	return found
+}
+
+// addWaiting persists one media fetch entry into media-waiting.db with one
+// INSERT statement (never message text, never loading the table whole).
 func (q *mediaFloor) addWaiting(entry waitingMediaEntry) {
-	if q == nil || q.waitingPath == "" || entry.ID == "" {
+	if q == nil || q.stateDir == "" || entry.ID == "" {
+		return
+	}
+	encoded, err := json.Marshal(entry)
+	if err != nil {
 		return
 	}
 	q.mu.Lock()
-	entries := q.loadWaitingLocked()
-	replaced := false
-	for i := range entries {
-		if entries[i].ID == entry.ID && entries[i].ChatJID == entry.ChatJID {
-			entries[i] = entry
-			replaced = true
-			break
-		}
+	db, err := q.openDBLocked(true)
+	if err != nil {
+		q.mu.Unlock()
+		return
 	}
-	if !replaced {
-		entries = append(entries, entry)
+	onWrite := q.onWrite
+	_, err = db.Exec(
+		`INSERT INTO media_waiting (chat_jid, msg_id, entry_json) VALUES (?, ?, ?)
+		 ON CONFLICT(chat_jid, msg_id) DO UPDATE SET entry_json = excluded.entry_json`,
+		entry.ChatJID, entry.ID, string(encoded),
+	)
+	if err == nil {
+		q.metFloor = true
 	}
-	q.saveWaitingLocked(entries)
-	q.metFloor = true
 	q.mu.Unlock()
-	if q.status != nil {
+	q.observeRows(0)
+	if onWrite != nil {
+		onWrite("media_waiting")
+	}
+	if err == nil && q.status != nil {
 		q.status.setMediaWaiting(true)
 	}
 }
 
-func (q *mediaFloor) loadWaiting() []waitingMediaEntry {
-	if q == nil || q.waitingPath == "" {
-		return nil
-	}
+func (q *mediaFloor) readWaitingPage(afterSeq int64, limit int) ([]waitingMediaRow, error) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.loadWaitingLocked()
+	db, err := q.openDBLocked(false)
+	if err != nil {
+		q.mu.Unlock()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	rows, err := db.Query(
+		`SELECT seq, entry_json FROM media_waiting WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
+		afterSeq, limit,
+	)
+	if err != nil {
+		q.mu.Unlock()
+		return nil, err
+	}
+	var page []waitingMediaRow
+	stepped := 0
+	for rows.Next() {
+		stepped++
+		var row waitingMediaRow
+		var raw string
+		if serr := rows.Scan(&row.seq, &raw); serr != nil {
+			_ = rows.Close()
+			q.mu.Unlock()
+			q.observeRows(stepped)
+			return nil, serr
+		}
+		if uerr := json.Unmarshal([]byte(raw), &row.entry); uerr == nil {
+			page = append(page, row)
+		}
+	}
+	rerr := rows.Err()
+	_ = rows.Close()
+	q.mu.Unlock()
+	q.observeRows(stepped)
+	return page, rerr
 }
 
-func (q *mediaFloor) loadWaitingLocked() []waitingMediaEntry {
-	if q.waitingPath == "" {
-		return nil
+func (q *mediaFloor) deleteWaitingBySeq(seq int64) {
+	q.mu.Lock()
+	db, err := q.openDBLocked(false)
+	if err == nil {
+		_, _ = db.Exec("DELETE FROM media_waiting WHERE seq = ?", seq)
 	}
-	raw, err := os.ReadFile(q.waitingPath)
-	if err != nil {
-		return nil
-	}
-	var entries []waitingMediaEntry
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return nil
-	}
-	return entries
-}
-
-func (q *mediaFloor) saveWaitingLocked(entries []waitingMediaEntry) {
-	if q.waitingPath == "" {
-		return
-	}
-	if len(entries) == 0 {
-		_ = removeBridgeOwned(filepath.Dir(q.waitingPath), removeRootStateFile, nil, "", []string{mediaWaitingFileName})
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(q.waitingPath), 0o700); err != nil {
-		return
-	}
-	payload, err := json.Marshal(entries)
-	if err != nil {
-		return
-	}
-	var beforeRename func()
-	if q.onWrite != nil {
-		beforeRename = func() { q.onWrite("media_waiting") }
-	}
-	_ = writeFileAtomicInDir(filepath.Dir(q.waitingPath), q.leaf, filepath.Base(q.waitingPath), append(payload, '\n'), beforeRename)
+	q.mu.Unlock()
+	q.observeRows(0)
 }
 
 // watch clears the status and fetches waiting media once the volume has room
@@ -312,39 +491,148 @@ func (store *audioMediaStore) entryAllowed(chatJID string) bool {
 	return store.allow(chat)
 }
 
-// pruneWaiting removes entries in media-waiting.json for chats outside the
-// scope in force at startup before any deferred download can run.
+// pruneWaiting removes entries in media-waiting.db for chats outside the scope
+// in force at startup before any deferred download can run (Ruling 5).
 func (store *audioMediaStore) pruneWaiting() {
-	if store == nil || store.floor == nil || store.allow == nil {
+	if store == nil || store.floor == nil || (store.allow == nil && store.allowed == nil) {
 		return
 	}
-	store.floor.mu.Lock()
-	entries := store.floor.loadWaitingLocked()
-	var kept []waitingMediaEntry
-	changed := false
-	for _, entry := range entries {
-		if store.entryAllowed(entry.ChatJID) {
-			kept = append(kept, entry)
-		} else {
-			changed = true
+	q := store.floor
+	if store.allowed != nil {
+		if _, all := store.allowed["*"]; all {
+			return
 		}
+		store.pruneWaitingBySQL(store.allowed)
+	} else {
+		store.pruneWaitingPaged("")
 	}
-	if changed {
-		store.floor.saveWaitingLocked(kept)
-		if len(kept) == 0 {
-			store.floor.metFloor = false
-		}
+	stillWaiting := q.hasWaiting()
+	q.mu.Lock()
+	if !stillWaiting {
+		q.metFloor = false
 	}
-	waiting := store.floor.metFloor
-	store.floor.mu.Unlock()
-	if changed && store.floor.status != nil {
-		store.floor.status.setMediaWaiting(waiting)
+	waiting := q.metFloor
+	q.mu.Unlock()
+	if q.status != nil {
+		q.status.setMediaWaiting(waiting)
 	}
 }
 
-// drainWaiting fetches media from the helper's waiting list once disk room is
-// available, handing over a follow-up record for each completed file (same
-// message id, helper-relative path inside the hand-over, no keys).
+func (store *audioMediaStore) pruneWaitingBySQL(allowed map[string]struct{}) {
+	q := store.floor
+	_, allowDM := allowed[kindTokenPrefix+chatKindDM]
+	_, allowGroup := allowed[kindTokenPrefix+chatKindGroup]
+	_, allowCommunity := allowed[kindTokenPrefix+chatKindCommunity]
+
+	var exact []any
+	for token := range allowed {
+		if token != "*" && !strings.HasPrefix(token, kindTokenPrefix) {
+			exact = append(exact, token)
+		}
+	}
+	var keepClauses []string
+	var args []any
+	if len(exact) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(exact)), ",")
+		keepClauses = append(keepClauses, "chat_jid IN ("+placeholders+")")
+		args = append(args, exact...)
+	}
+	if allowDM {
+		keepClauses = append(keepClauses, "((chat_jid LIKE '%@s.whatsapp.net' OR chat_jid LIKE '%@lid') AND chat_jid NOT LIKE '@%')")
+	}
+	if allowGroup || allowCommunity {
+		keepClauses = append(keepClauses, "(chat_jid LIKE '%@g.us' AND chat_jid NOT LIKE '@%')")
+	}
+
+	q.mu.Lock()
+	db, err := q.openDBLocked(false)
+	if err != nil {
+		q.mu.Unlock()
+		return
+	}
+	if len(keepClauses) == 0 {
+		_, _ = db.Exec("DELETE FROM media_waiting")
+	} else {
+		_, _ = db.Exec("DELETE FROM media_waiting WHERE NOT ("+strings.Join(keepClauses, " OR ")+")", args...)
+	}
+	q.mu.Unlock()
+	q.observeRows(0)
+
+	// When only one of group/community is enabled, page distinct remaining group
+	// JIDs so community membership can be checked without loading the table whole.
+	if allowGroup != allowCommunity && store.allow != nil {
+		store.pruneWaitingPaged("%@g.us")
+	}
+}
+
+func (store *audioMediaStore) pruneWaitingPaged(likeFilter string) {
+	q := store.floor
+	pageSize := q.waitingPageSize()
+	afterChat := ""
+	for {
+		q.mu.Lock()
+		db, err := q.openDBLocked(false)
+		if err != nil {
+			q.mu.Unlock()
+			return
+		}
+		var rows *sql.Rows
+		if likeFilter != "" {
+			rows, err = db.Query(
+				"SELECT DISTINCT chat_jid FROM media_waiting WHERE chat_jid LIKE ? AND chat_jid > ? ORDER BY chat_jid ASC LIMIT ?",
+				likeFilter, afterChat, pageSize,
+			)
+		} else {
+			rows, err = db.Query(
+				"SELECT DISTINCT chat_jid FROM media_waiting WHERE chat_jid > ? ORDER BY chat_jid ASC LIMIT ?",
+				afterChat, pageSize,
+			)
+		}
+		if err != nil {
+			q.mu.Unlock()
+			return
+		}
+		var chats []string
+		stepped := 0
+		for rows.Next() {
+			stepped++
+			var chat string
+			if serr := rows.Scan(&chat); serr == nil {
+				chats = append(chats, chat)
+			}
+		}
+		_ = rows.Close()
+		q.mu.Unlock()
+		q.observeRows(stepped)
+		if len(chats) == 0 {
+			return
+		}
+		afterChat = chats[len(chats)-1]
+		var disallowed []any
+		for _, chat := range chats {
+			if !store.entryAllowed(chat) {
+				disallowed = append(disallowed, chat)
+			}
+		}
+		if len(disallowed) > 0 {
+			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(disallowed)), ",")
+			q.mu.Lock()
+			if db, err := q.openDBLocked(false); err == nil {
+				_, _ = db.Exec("DELETE FROM media_waiting WHERE chat_jid IN ("+placeholders+")", disallowed...)
+			}
+			q.mu.Unlock()
+			q.observeRows(0)
+		}
+		if len(chats) < pageSize {
+			return
+		}
+	}
+}
+
+// drainWaiting fetches media from media-waiting.db one bounded page at a time
+// once disk room is available, checking scope before each fetch, handing over
+// a follow-up record for each completed file (no keys), and deleting finished
+// rows one by one.
 func (store *audioMediaStore) drainWaiting(ctx context.Context, emit func(spoolRecord)) {
 	if store == nil || store.floor == nil || store.downloader == nil {
 		return
@@ -357,76 +645,77 @@ func (store *audioMediaStore) drainWaiting(ctx context.Context, emit func(spoolR
 		store.floor.noteWaiting()
 		return
 	}
-	entries := store.floor.loadWaiting()
-	if len(entries) == 0 {
-		return
-	}
 
-	var remaining []waitingMediaEntry
+	pageSize := store.floor.waitingPageSize()
+	var afterSeq int64
 	hitFloor := false
-	for i, entry := range entries {
+drainPages:
+	for {
 		if ctx.Err() != nil {
-			remaining = append(remaining, entries[i:]...)
 			break
 		}
-		if !store.entryAllowed(entry.ChatJID) {
-			continue
-		}
-		target := store.forMediaType(entry.MediaType)
-		if target == nil || entry.MediaDirectPath == "" {
-			continue
-		}
-		path, size, err := target.downloadPath(ctx, entry.ChatJID, entry.ID, entry.MediaMime, waitingMediaRequest(entry))
-		if errors.Is(err, errWaitingForDisk) {
-			hitFloor = true
-			remaining = append(remaining, entries[i:]...)
+		page, err := store.floor.readWaitingPage(afterSeq, pageSize)
+		if err != nil || len(page) == 0 {
 			break
 		}
-		if err != nil {
-			if !permanentDownloadError(err) {
-				remaining = append(remaining, entry)
+		for _, row := range page {
+			afterSeq = row.seq
+			if ctx.Err() != nil {
+				break drainPages
 			}
-			continue
+			entry := row.entry
+			if !store.entryAllowed(entry.ChatJID) {
+				store.floor.deleteWaitingBySeq(row.seq)
+				continue
+			}
+			target := store.forMediaType(entry.MediaType)
+			if target == nil || entry.MediaDirectPath == "" {
+				store.floor.deleteWaitingBySeq(row.seq)
+				continue
+			}
+			path, size, derr := target.downloadPath(ctx, entry.ChatJID, entry.ID, entry.MediaMime, waitingMediaRequest(entry))
+			if errors.Is(derr, errWaitingForDisk) {
+				hitFloor = true
+				break drainPages
+			}
+			if derr != nil {
+				if permanentDownloadError(derr) {
+					store.floor.deleteWaitingBySeq(row.seq)
+				}
+				continue
+			}
+			followUp := spoolRecord{
+				RecordVersion:        spoolRecordVersion,
+				ID:                   entry.ID,
+				ChatJID:              entry.ChatJID,
+				ChatAltJID:           entry.ChatAltJID,
+				ChatAltSource:        entry.ChatAltSource,
+				ChatName:             entry.ChatName,
+				SenderJID:            entry.SenderJID,
+				SenderAltJID:         entry.SenderAltJID,
+				SenderAltSource:      entry.SenderAltSource,
+				SenderName:           entry.SenderName,
+				SenderContactName:    entry.SenderContactName,
+				FromMe:               entry.FromMe,
+				Timestamp:            entry.Timestamp,
+				MediaType:            entry.MediaType,
+				MediaPath:            path,
+				MediaMime:            entry.MediaMime,
+				MediaDurationSeconds: entry.MediaDurationSeconds,
+				MediaSizeBytes:       size,
+				DownloadStatus:       "ok",
+			}
+			if emit != nil {
+				emit(followUp)
+			}
+			store.floor.deleteWaitingBySeq(row.seq)
 		}
-		followUp := spoolRecord{
-			RecordVersion:        spoolRecordVersion,
-			ID:                   entry.ID,
-			ChatJID:              entry.ChatJID,
-			ChatAltJID:           entry.ChatAltJID,
-			ChatAltSource:        entry.ChatAltSource,
-			ChatName:             entry.ChatName,
-			SenderJID:            entry.SenderJID,
-			SenderAltJID:         entry.SenderAltJID,
-			SenderAltSource:      entry.SenderAltSource,
-			SenderName:           entry.SenderName,
-			SenderContactName:    entry.SenderContactName,
-			FromMe:               entry.FromMe,
-			Timestamp:            entry.Timestamp,
-			MediaType:            entry.MediaType,
-			MediaPath:            path,
-			MediaMime:            entry.MediaMime,
-			MediaDurationSeconds: entry.MediaDurationSeconds,
-			MediaSizeBytes:       size,
-			DownloadStatus:       "ok",
-		}
-		if emit != nil {
-			emit(followUp)
+		if len(page) < pageSize {
+			break
 		}
 	}
 
 	store.floor.mu.Lock()
-	// Preserve any entries added concurrently while we were downloading.
-	current := store.floor.loadWaitingLocked()
-	processed := make(map[string]struct{}, len(entries))
-	for _, e := range entries {
-		processed[e.ChatJID+"\x00"+e.ID] = struct{}{}
-	}
-	for _, e := range current {
-		if _, seen := processed[e.ChatJID+"\x00"+e.ID]; !seen {
-			remaining = append(remaining, e)
-		}
-	}
-	store.floor.saveWaitingLocked(remaining)
 	store.floor.metFloor = hitFloor
 	store.floor.mu.Unlock()
 	if store.floor.status != nil {

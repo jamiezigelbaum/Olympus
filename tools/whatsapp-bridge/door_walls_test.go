@@ -604,7 +604,7 @@ func TestDoorTempFilesDoNotOutliveStartAfterKillBeforeAndAfterSync(t *testing.T)
 		}
 	})
 
-	t.Run("killed before sync drops torn last record and removes media temp on restart", func(t *testing.T) {
+	t.Run("killed before ready discards unready batch and removes media temp on restart", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "helper")
 		seedPairedSession(t, stateDir)
 		err := runKillChild(t, stateDir, chatA.String(), "capture", "media_temp",
@@ -618,17 +618,18 @@ func TestDoorTempFilesDoNotOutliveStartAfterKillBeforeAndAfterSync(t *testing.T)
 			t.Fatalf("expected one leftover run leaf after kill during media write, got %v", leaves)
 		}
 
-		// Also plant a batch temp with 1 whole record + 1 torn trailing line inside that earlier leaf.
-		batchesDir := filepath.Join(tmpDir, leaves[0], "batches")
-		if err := os.MkdirAll(batchesDir, 0o700); err != nil {
+		// Plant an unready batch directory inside that earlier leaf; per Ruling 1,
+		// unready batches are discarded when the earlier leaf is settled and removed.
+		buildingDir := filepath.Join(tmpDir, leaves[0], "building", "00000000000000000001")
+		if err := os.MkdirAll(buildingDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		wholeLine, _ := json.Marshal(spoolRecord{
-			RecordVersion: 2, ID: "recovered-whole", ChatJID: chatA.String(),
-			SenderJID: chatA.String(), Timestamp: "2026-12-08T10:00:00Z", Text: "WHOLE_BEFORE_TORN",
+			RecordVersion: 2, ID: "unready-whole", ChatJID: chatA.String(),
+			SenderJID: chatA.String(), Timestamp: "2026-12-08T10:00:00Z", Text: "UNREADY_BEFORE_TORN",
 		})
 		batchContent := append(append(wholeLine, '\n'), []byte(`{"id":"torn-last","chat_jid":"1555`)...)
-		if err := os.WriteFile(filepath.Join(batchesDir, "torn.tmp"), batchContent, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(buildingDir, "records.jsonl"), batchContent, 0o600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -638,15 +639,8 @@ func TestDoorTempFilesDoNotOutliveStartAfterKillBeforeAndAfterSync(t *testing.T)
 			t.Fatalf("run leaf outlived restart: %v", after)
 		}
 		recs := readAllHandoverRecords(t, spoolDir)
-		var ids []string
-		for _, r := range recs {
-			ids = append(ids, r.ID)
-		}
-		if !slices.Contains(ids, "recovered-whole") {
-			t.Fatalf("whole record before torn tail was lost: %v", ids)
-		}
-		if slices.Contains(ids, "torn-last") {
-			t.Fatalf("torn last record was published: %v", ids)
+		if len(recs) != 0 {
+			t.Fatalf("unready batch was published on restart: %+v", recs)
 		}
 	})
 }
@@ -657,15 +651,15 @@ func TestDoorScopeCheckedAcrossAllThreeRoadsOnScopeShrink(t *testing.T) {
 	chatA := types.NewJID("15551230001", types.DefaultUserServer)
 	chatB := types.NewJID("15551230002", types.DefaultUserServer)
 
-	t.Run("road 1: queued live batch temp and fresh live message for removed chat are dropped", func(t *testing.T) {
+	t.Run("road 1: ready batch captured under prior scope delivers while fresh traffic for narrowed chat is dropped", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "helper")
 		seedPairedSession(t, stateDir)
-		// Run 1 under chatA: killed after batch sync with chatA record + media on disk.
+		// Run 1 under chatA: killed after batch is ready with chatA record + media on disk.
 		err := runKillChild(t, stateDir, chatA.String(), "capture", "batch_temp_after_sync",
 			"L7_DOOR_TEXT_MARKER=CHAT_A_LIVE_MARKER", "L7_DOOR_MEDIA_MARKER=CHAT_A_MEDIA_MARKER")
 		assertKilledBySIGKILL(t, err, "batch_temp_after_sync")
 
-		// Run 2 under chatB only: chatA's recovered batch is dropped and fresh chatA traffic is neither fetched nor written.
+		// Run 2 under chatB only: chatA's ready batch settles (Ruling 1) while fresh chatA traffic is neither fetched nor written.
 		client := runDoorCapture(t, stateDir, chatB.String(), time.Now, testVolume, func(c *scriptedProviderClient, stop chan struct{}) {
 			c.defaultData = []byte("SHOULD_NOT_DOWNLOAD_A")
 			c.onConnect = func(c *scriptedProviderClient) error {
@@ -680,8 +674,12 @@ func TestDoorScopeCheckedAcrossAllThreeRoadsOnScopeShrink(t *testing.T) {
 			t.Fatalf("downloaded %d media files for out-of-scope chat A", client.downloadCount())
 		}
 		recs := readAllHandoverRecords(t, filepath.Join(stateDir, spoolDirName))
-		if len(recs) != 1 || recs[0].ChatJID != chatB.String() || recs[0].ID != "live-b-allowed" {
-			t.Fatalf("unexpected records after scope shrink: %+v", recs)
+		var ids []string
+		for _, r := range recs {
+			ids = append(ids, r.ID)
+		}
+		if slices.Contains(ids, "live-a-after-shrink") || !slices.Contains(ids, "live-b-allowed") {
+			t.Fatalf("unexpected records after scope shrink: %v", ids)
 		}
 	})
 
@@ -754,8 +752,8 @@ func TestDoorScopeCheckedAcrossAllThreeRoadsOnScopeShrink(t *testing.T) {
 		for _, name := range handoverRecordNames(t, spoolDir) {
 			_ = os.Remove(filepath.Join(spoolDir, name))
 		}
-		if _, err := os.Stat(filepath.Join(stateDir, mediaWaitingFileName)); err != nil {
-			t.Fatalf("expected media-waiting.json after low-disk run: %v", err)
+		if got := waitingRowCount(t, stateDir); got != 1 {
+			t.Fatalf("expected 1 waiting row in media-waiting.db after low-disk run, got %d", got)
 		}
 
 		// Run 2 under chatB only with disk room restored: chatA MUST be pruned and NEVER fetched.
@@ -773,8 +771,8 @@ func TestDoorScopeCheckedAcrossAllThreeRoadsOnScopeShrink(t *testing.T) {
 		if recs := readAllHandoverRecords(t, spoolDir); len(recs) != 0 {
 			t.Fatalf("deferred drain published out-of-scope chatA records: %+v", recs)
 		}
-		if _, err := os.Stat(filepath.Join(stateDir, mediaWaitingFileName)); !os.IsNotExist(err) {
-			t.Fatalf("out-of-scope entry survived in media-waiting.json: %v", err)
+		if got := waitingRowCount(t, stateDir); got != 0 {
+			t.Fatalf("out-of-scope entry survived in media-waiting.db: %d rows", got)
 		}
 	})
 }
@@ -844,8 +842,8 @@ func TestDoorMediaCompletenessNoKeysAndLaterDownloads(t *testing.T) {
 	if got := string(handoverFileBytes(t, filepath.Join(stateDir, seenOK["live-2"]))); got != "LIVE_VOICE_BYTES" {
 		t.Fatalf("live media bytes = %q", got)
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, mediaWaitingFileName)); !os.IsNotExist(err) {
-		t.Fatalf("media-waiting.json still exists after drain: %v", err)
+	if got := waitingRowCount(t, stateDir); got != 0 {
+		t.Fatalf("media-waiting.db still has %d rows after drain", got)
 	}
 }
 

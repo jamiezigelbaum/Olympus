@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,7 @@ type groupNameCache struct {
 	loaded     bool
 	lookup     func(chat types.JID) (*types.GroupInfo, error)
 	listJoined func() ([]*types.GroupInfo, error)
+	allow      scopeGate
 	publish    func(spoolRecord)
 	now        func() time.Time
 	onWrite    func(string)
@@ -157,12 +159,54 @@ func (c *groupNameCache) remember(chat types.JID, rawName string) {
 	snapshot := c.cloneNamesLocked()
 	dir := c.spoolDir
 	leaf := c.leaf
+	allow := c.allow
 	publish := c.publish
 	clock := c.now
+	onWrite := c.onWrite
 	c.mu.Unlock()
 	c.persistSnapshot(snapshot, dir, leaf)
-	if publish != nil {
+	if onWrite != nil {
+		onWrite("group_names_after_write")
+	}
+	if publish != nil && (allow == nil || allow(chat)) {
 		publish(newGroupNameRecord(chat, clean, clock))
+	}
+}
+
+func (c *groupNameCache) cloneNames() map[string]string {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cloneNamesLocked()
+}
+
+// publishApprovedSnapshot publishes one standalone name record for each
+// approved chat in the given snapshot (loaded from group-names.json at start,
+// Ruling 3) so a kill between writing group-names.json and enqueuing a name
+// record never loses the title.
+func (c *groupNameCache) publishApprovedSnapshot(snapshot map[string]string, allow scopeGate, publish func(spoolRecord)) {
+	if c == nil || publish == nil || len(snapshot) == 0 {
+		return
+	}
+	c.mu.Lock()
+	clock := c.now
+	c.mu.Unlock()
+	keys := make([]string, 0, len(snapshot))
+	for k := range snapshot {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		chat, err := types.ParseJID(k)
+		if err != nil || chat.Server != types.GroupServer || chat.User == "" {
+			continue
+		}
+		if allow != nil && !allow(chat) {
+			continue
+		}
+		publish(newGroupNameRecord(chat, snapshot[k], clock))
 	}
 }
 

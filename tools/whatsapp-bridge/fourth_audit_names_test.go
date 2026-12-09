@@ -50,8 +50,14 @@ func TestFourthAuditNameChangesPublishOnAllFourRoads(t *testing.T) {
 		}
 
 		if road == "joined groups" {
-			// Each connect seeds asynchronously. Let the run join its worker
-			// before changing the provider's joined-group result.
+			// Each connect seeds asynchronously. Under Ruling 3, every capturing
+			// start also replays one name record per approved chat in the snapshot.
+			expected := [][]named{
+				{{group.String(), "Studio"}},
+				{{group.String(), "Studio"}, {group.String(), "Studio"}},
+				{{group.String(), "Studio"}, {group.String(), "Studio"}, {group.String(), "Studio"}, {group.String(), "Workshop"}},
+				{{group.String(), "Studio"}, {group.String(), "Studio"}, {group.String(), "Studio"}, {group.String(), "Workshop"}, {group.String(), "Workshop"}},
+			}
 			for i, name := range names {
 				runDoorCapture(t, helper, scope, time.Now, testVolume, func(c *scriptedProviderClient, stop chan struct{}) {
 					c.joined = []*types.GroupInfo{groupInfo(group, name)}
@@ -61,7 +67,15 @@ func TestFourthAuditNameChangesPublishOnAllFourRoads(t *testing.T) {
 						return nil
 					}
 				})
-				check(i + 1)
+				var got []named
+				for _, record := range readAllHandoverRecords(t, spool) {
+					if record.ChatName != "" && record.Text == "" {
+						got = append(got, named{record.ChatJID, record.ChatName})
+					}
+				}
+				if !reflect.DeepEqual(got, expected[i]) {
+					t.Errorf("%s after %d events: standalone names = %v, want %v", road, i+1, got, expected[i])
+				}
 			}
 			continue
 		}

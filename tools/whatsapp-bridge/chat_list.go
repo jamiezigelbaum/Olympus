@@ -31,10 +31,10 @@ type availableChats struct {
 // registered, and no spool or message content is read or written here. A
 // history-sync notification that arrives is kept, undownloaded, for capture.
 func runListChatsMode(ctx context.Context, container *sqlstore.Container, stateDir string) error {
-	return runListChatsModeWith(ctx, container, stateDir, defaultBridgeDeps())
+	return runListChatsModeWith(ctx, container, stateDir, "", defaultBridgeDeps())
 }
 
-func runListChatsModeWith(ctx context.Context, container *sqlstore.Container, stateDir string, deps bridgeDeps) error {
+func runListChatsModeWith(ctx context.Context, container *sqlstore.Container, stateDir, runLeaf string, deps bridgeDeps) error {
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return errors.New("session_store_failed")
@@ -43,7 +43,7 @@ func runListChatsModeWith(ctx context.Context, container *sqlstore.Container, st
 		return errors.New("session_not_paired")
 	}
 	client := deps.newClient(device, waLog.Noop)
-	keepHistoryForCapture(client, stateDir, "", deps.writeHook)
+	keepHistoryForCapture(client, stateDir, runLeaf, deps.writeHook)
 	defer client.Disconnect()
 	stopCancellation := context.AfterFunc(ctx, client.Disconnect)
 	defer stopCancellation()

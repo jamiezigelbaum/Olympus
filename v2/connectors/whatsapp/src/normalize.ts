@@ -1,8 +1,9 @@
-import { FORWARDED_ORIGIN_UNKNOWN } from '@olympus/memory-core';
+import { FORWARDED_ORIGIN_UNKNOWN, localRelInside } from '@olympus/memory-core';
 import type * as M from '@olympus/memory-core';
 
+export const MEDIA_DIR = 'spool/media';
 const JID_RE = /@(?:s\.whatsapp\.net|lid|g\.us|c\.us|broadcast|newsletter)$/i;
-const utf8 = new TextDecoder();
+const utf8 = new TextDecoder('utf-8', { fatal: true });
 const MSG_KINDS = new Set(['message', 'reaction', 'edit', 'system']);
 // `quoted_text` and all five media fetch/decrypt fields are omitted by contract.
 const PASS_META = (
@@ -58,10 +59,35 @@ export const parseJsonObject = (raw: string | undefined): Record<string, unknown
   }
 };
 
-export const parseSpoolLines = (lines: readonly string[]): readonly RawBridgeEvent[] =>
-  lines
-    .map((r) => parseJsonObject(r.trim()))
-    .filter((r): r is RawBridgeEvent => Boolean(nonEmpty(r['id']) && nonEmpty(r['chat_jid'])));
+function isKnownRecord(r: Record<string, unknown>): boolean {
+  if (!nonEmpty(r['id']) || !nonEmpty(r['chat_jid'])) return false;
+  const rk = r['record_kind'];
+  if (rk !== undefined && rk !== '' && rk !== 'chat_name') return false;
+  if (rk === 'chat_name' && verbatimTitle(r['chat_name']) === undefined) return false;
+  const mk = r['message_kind'];
+  if (mk !== undefined && mk !== '' && (typeof mk !== 'string' || !MSG_KINDS.has(mk))) return false;
+  const mp = r['media_path'];
+  return mp === undefined || mp === '' || (typeof mp === 'string' && localRelInside(mp, MEDIA_DIR));
+}
+
+function parseRecordFile(bytes: Uint8Array): readonly RawBridgeEvent[] | null {
+  try {
+    let text = utf8.decode(bytes);
+    if (text.endsWith('\n')) text = text.slice(0, -1);
+    if (!text.length) return null;
+    const events: RawBridgeEvent[] = [];
+    for (const raw of text.split('\n')) {
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      if (!line.trim()) return null;
+      const rec = asRecord(JSON.parse(line));
+      if (!rec || !isKnownRecord(rec)) return null;
+      events.push(rec as RawBridgeEvent);
+    }
+    return events;
+  } catch {
+    return null;
+  }
+}
 
 function resolveChat(evt: RawBridgeEvent, sJids: readonly string[]) {
   const raw = normalizeJid(evt.chat_jid);
@@ -128,7 +154,8 @@ const parseMs = (v: unknown) => {
 };
 
 export function normalizeRecordFile(bytes: Uint8Array, partId: string) {
-  const events = parseSpoolLines(utf8.decode(bytes).split('\n'));
+  const events = parseRecordFile(bytes);
+  if (!events) return null;
   type Acc = {
     c: M.NormalizedConversation;
     p: Map<string, M.NormalizedSenderIdentity>;

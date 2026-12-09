@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,26 @@ func (d *streamingDownloader) DownloadMediaWithPathToFile(_ context.Context, _ s
 		}
 	}
 	return d.err
+}
+
+func waitingRowCount(t *testing.T, stateDir string) int {
+	t.Helper()
+	path := filepath.Join(stateDir, waitingDBName)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return 0
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM media_waiting").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
 }
 
 func stagedMediaInLeaf(t *testing.T, helperDir, leaf, kind string) []string {
@@ -120,13 +141,16 @@ func TestBelowTheFloorTheMessageIsKeptAndItsMediaWaits(t *testing.T) {
 	if downloader.calls != 0 {
 		t.Fatalf("a download was started below the floor")
 	}
-	// Waiting list lives beside session.db (outside spool/) and carries no message text.
-	waitingRaw, err := os.ReadFile(filepath.Join(dir, mediaWaitingFileName))
+	// Waiting list lives in media-waiting.db beside session.db (outside spool/) and carries no message text.
+	if got := waitingRowCount(t, dir); got != 1 {
+		t.Fatalf("waiting rows = %d, want 1", got)
+	}
+	waitingRaw, err := os.ReadFile(filepath.Join(dir, waitingDBName))
 	if err != nil {
-		t.Fatalf("waiting list missing: %v", err)
+		t.Fatalf("waiting db missing: %v", err)
 	}
 	if strings.Contains(string(waitingRaw), "the harbour") {
-		t.Fatalf("waiting list leaked message text: %s", waitingRaw)
+		t.Fatalf("waiting db leaked message text")
 	}
 	if files := stagedMediaInLeaf(t, dir, store.floor.leaf, "images"); len(files) != 0 {
 		t.Fatalf("staged media left: %v", files)
@@ -262,8 +286,8 @@ func TestWaitingMediaDownloadsWhenRoomReturnsAndEmitsFollowUpWithoutKeys(t *test
 			t.Fatalf("follow-up record leaked %q: %s", forbidden, encoded)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(helper, mediaWaitingFileName)); !os.IsNotExist(err) {
-		t.Fatalf("waiting list was not cleared after drain: %v", err)
+	if got := waitingRowCount(t, helper); got != 0 {
+		t.Fatalf("waiting list was not cleared after drain: %d rows", got)
 	}
 	if status.receipt().MediaWaitingForDisk {
 		t.Fatal("status still reports media waiting after drain")
@@ -295,8 +319,8 @@ func TestWaitingMediaDrainsAtStartAcrossRestart(t *testing.T) {
 	if len(emitted) != 1 || emitted[0].ID != "wait-restart-1" || emitted[0].DownloadStatus != "ok" {
 		t.Fatalf("restarted drain emitted = %#v", emitted)
 	}
-	if _, err := os.Stat(filepath.Join(helper, mediaWaitingFileName)); !os.IsNotExist(err) {
-		t.Fatalf("waiting list survived startup drain: %v", err)
+	if got := waitingRowCount(t, helper); got != 0 {
+		t.Fatalf("waiting list survived startup drain: %d rows", got)
 	}
 }
 
@@ -314,13 +338,13 @@ func TestWaitingMediaKeepsTransientFailureAndDropsPermanentFailure(t *testing.T)
 	free = testVolume
 	downloader.err = errors.New("connection reset by peer")
 	store.drainWaiting(context.Background(), nil)
-	if got := store.floor.loadWaiting(); len(got) != 1 {
-		t.Fatalf("transient error dropped waiting entry: %#v", got)
+	if got := waitingRowCount(t, helper); got != 1 {
+		t.Fatalf("transient error dropped waiting entry: %d rows", got)
 	}
 
 	downloader.err = fmt.Errorf("download: %w", whatsmeow.ErrInvalidMediaSHA256)
 	store.drainWaiting(context.Background(), nil)
-	if got := store.floor.loadWaiting(); len(got) != 0 {
-		t.Fatalf("permanent error kept waiting entry: %#v", got)
+	if got := waitingRowCount(t, helper); got != 0 {
+		t.Fatalf("permanent error kept waiting entry: %d rows", got)
 	}
 }

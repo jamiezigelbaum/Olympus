@@ -37,8 +37,9 @@ async function emitBatches(ctx: ConnectorContext) {
 test('the same hand-over files emit identical bytes after clock, cursor and helper files change', async () => {
   await withTempDir('l7-record-only-', async (dir) => {
     const helper = await helperFolder(dir);
-    const media = 'spool/fixture-voice.ogg';
+    const media = 'spool/media/audio/fixture-voice.ogg';
     const records = ['spool/000000000001.jsonl', 'spool/000000000002.jsonl'] as const;
+    await mkdir(join(helper, 'spool', 'media', 'audio'), { recursive: true });
     await writeFile(join(helper, media), 'unchanged voice bytes');
     await writeFile(join(helper, records[0]), JSON.stringify(message) + '\n');
     await writeFile(

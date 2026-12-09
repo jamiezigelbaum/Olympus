@@ -36,7 +36,12 @@ test('Sync empties the hand-over and removes media after emit and before the rec
 
     expect(result.outcome).toBe('ok');
     expect(committed).toBe(true);
-    expect((await readdir(join(helper, handover))).filter((n) => !n.startsWith('.'))).toEqual([]);
+    expect(
+      (await readdir(join(helper, handover))).filter(
+        (n) => !n.startsWith('.') && n.endsWith('.jsonl'),
+      ),
+    ).toEqual([]);
+    expect(await readdir(join(helper, handover, 'media', 'audio'))).toEqual([]);
     expect(removed).toHaveLength(2);
     expect(removed[0]).toBe(fixtureMedia);
   });

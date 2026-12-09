@@ -208,8 +208,9 @@ describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped
   test('Legacy secret_redacted records are skipped, reported via items_skipped (not message), never upserted, and still drained from hand-over', async () => {
     await withTempDir('olympus-l7-secret-', async (helperDir) => {
       const spoolDir = join(helperDir, 'spool');
-      mkdirSync(spoolDir, { recursive: true });
-      writeFileSync(join(spoolDir, 'secret.ogg'), 'secret audio bytes');
+      const audioDir = join(spoolDir, 'media', 'audio');
+      mkdirSync(audioDir, { recursive: true });
+      writeFileSync(join(audioDir, 'secret.ogg'), 'secret audio bytes');
 
       const secretLine = JSON.stringify({
         id: 'wa-sec-1',
@@ -222,7 +223,7 @@ describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped
         timestamp: '2026-12-08T12:00:00Z',
         text: 'should-never-appear-if-present',
         media_type: 'audio',
-        media_path: 'spool/secret.ogg',
+        media_path: 'spool/media/audio/secret.ogg',
         secret_redacted: true,
       });
       const normalLine = JSON.stringify({
@@ -248,7 +249,8 @@ describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped
       expect(res.items_emitted).toBe(1);
       expect(res.items_skipped).toBe(1);
       expect(res.message).toBeUndefined();
-      expect(readdirSync(spoolDir)).toEqual([]);
+      expect(readdirSync(spoolDir).filter((n) => n.endsWith('.jsonl'))).toEqual([]);
+      expect(readdirSync(audioDir)).toEqual([]);
 
       const items = handle.emittedBatches.flatMap((b) => b.items);
       expect(items.map((i) => i.external_id)).toEqual(['wa-ok-1']);
@@ -268,7 +270,8 @@ describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped
       expect(res2.items_skipped).toBe(1);
       expect(res2.message).toBeUndefined();
       expect(handle2.emittedBatches.flatMap((b) => b.items)).toHaveLength(0);
-      expect(readdirSync(spoolDir)).toEqual([]);
+      expect(readdirSync(spoolDir).filter((n) => n.endsWith('.jsonl'))).toEqual([]);
+      expect(readdirSync(audioDir)).toEqual([]);
     });
   });
 
