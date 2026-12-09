@@ -9,12 +9,21 @@ import {
   isModuleSpecifierNode,
   isSafeNumericLiteral,
   lineOf,
-  staticStringValue,
 } from '../check-boundaries-ast.ts';
 import { countNumberOkLines, findDefaultLimitsViolations } from '../check-boundaries-limits.ts';
 import { isProductScope, isTestOrConformance, type AddBreach } from './types.ts';
 
-const ALLOWED_ENV_VARS = new Set(['OLYMPUS_DATA_DIR', 'OLYMPUS_PORT']);
+// Only these entry points read the environment, the home folder, the temporary folder or the
+// working directory, and hand the values down (lead 9 Dec 04:38Z; Amendment 22). An addition is
+// asked of the lead.
+export const ENTRY_POINTS = new Set([
+  'packages/olympus/src/engine/main.ts',
+  'packages/olympus/src/surfaces/cli/main.ts',
+  'packages/olympus/src/surfaces/mcp/server.ts',
+  'packages/olympus/src/surfaces/openclaw/plugin.ts',
+  'tools/migrate-v1/src/main.ts',
+]);
+const AMBIENT_CALLS = new Set(['homedir', 'tmpdir']);
 const NUMBER_OK_COMMENT_RE = /\/\/\s*number-ok:\s*\S/;
 
 export interface Rule9FileFlags {
@@ -57,7 +66,11 @@ export function prepareRule9File(params: {
   return {
     checkRule9Numbers,
     // Amendment 23's checker line: a test may read the environment (to show a child inherits nothing).
-    checkRule9Env: isProductScope(rel) && !/(^|\/)test\//.test(rel) && !/\.test\.ts$/.test(rel),
+    checkRule9Env:
+      isProductScope(rel) &&
+      !/(^|\/)test\//.test(rel) &&
+      !/\.test\.ts$/.test(rel) &&
+      !ENTRY_POINTS.has(rel),
   };
 }
 
@@ -109,59 +122,32 @@ export function checkRule9AstNode(params: {
   }
 
   if (flags.checkRule9Env && isEnvRoot(node)) {
-    const parent = node.parent;
-    if (parent && ts.isPropertyAccessExpression(parent) && parent.expression === node) {
-      if (!ALLOWED_ENV_VARS.has(parent.name.text)) {
-        add(
-          9,
-          rel,
-          line,
-          `reads disallowed env var "${parent.name.text}" (only OLYMPUS_DATA_DIR and OLYMPUS_PORT are allowed)`,
-        );
-      }
-    } else if (parent && ts.isElementAccessExpression(parent) && parent.expression === node) {
-      const key = staticStringValue(parent.argumentExpression);
-      if (key === null || !ALLOWED_ENV_VARS.has(key)) {
-        add(
-          9,
-          rel,
-          line,
-          'reads disallowed or dynamic env var via bracket access (only OLYMPUS_DATA_DIR and OLYMPUS_PORT are allowed)',
-        );
-      }
-    } else if (parent && ts.isVariableDeclaration(parent) && parent.initializer === node) {
-      if (ts.isObjectBindingPattern(parent.name)) {
-        for (const el of parent.name.elements) {
-          if (el.dotDotDotToken) {
-            add(9, rel, line, 'rest-destructures process.env / Bun.env (disallowed)');
-            continue;
-          }
-          const key = el.propertyName
-            ? ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
-              ? el.propertyName.text
-              : null
-            : ts.isIdentifier(el.name)
-              ? el.name.text
-              : null;
-          if (key === null || !ALLOWED_ENV_VARS.has(key)) {
-            add(
-              9,
-              rel,
-              line,
-              `destructures disallowed env var "${String(key)}" (only OLYMPUS_DATA_DIR and OLYMPUS_PORT are allowed)`,
-            );
-          }
-        }
-      } else {
-        add(
-          9,
-          rel,
-          line,
-          'aliases process.env / Bun.env (only direct OLYMPUS_DATA_DIR and OLYMPUS_PORT reads are allowed)',
-        );
-      }
-    } else {
-      add(9, rel, line, 'passes or reads process.env / Bun.env without an allowed variable name');
+    add(
+      9,
+      rel,
+      line,
+      'reads process.env / Bun.env below an entry point (take the value from the caller)',
+    );
+  }
+  if (flags.checkRule9Env && ts.isCallExpression(node)) {
+    const callee = node.expression;
+    const name = ts.isIdentifier(callee)
+      ? callee.text
+      : ts.isPropertyAccessExpression(callee)
+        ? callee.name.text
+        : null;
+    const isCwd =
+      ts.isPropertyAccessExpression(callee) &&
+      ts.isIdentifier(callee.expression) &&
+      callee.expression.text === 'process' &&
+      callee.name.text === 'cwd';
+    if (isCwd || (name !== null && AMBIENT_CALLS.has(name))) {
+      add(
+        9,
+        rel,
+        line,
+        `calls ${isCwd ? 'process.cwd' : name}() below an entry point (take the value from the caller)`,
+      );
     }
   }
 }
