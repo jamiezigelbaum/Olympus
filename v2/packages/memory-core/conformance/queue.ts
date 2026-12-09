@@ -314,22 +314,25 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           let staleVerdictApplied = false;
           let freshSortRan = false;
 
-          const observedStore: Store = new Proxy(harness.store, {
-            get(target, prop, receiver) {
-              if (prop === 'recordJudgeVerdict') {
-                return async (input: RecordJudgeVerdictInput) => {
-                  const res = await target.recordJudgeVerdict(input);
-                  if (input.item_id === itemId && input.judged_hash === 'hash-v1') {
-                    staleVerdictAttempted = true;
-                    staleVerdictApplied = res.applied;
-                  }
-                  return res;
-                };
-              }
-              const value = Reflect.get(target, prop, receiver);
-              return typeof value === 'function' ? value.bind(target) : value;
+          const observedStore: Store = new Proxy(
+            { ...harness.store },
+            {
+              get(target, prop, receiver) {
+                if (prop === 'recordJudgeVerdict') {
+                  return async (input: RecordJudgeVerdictInput) => {
+                    const res = await target.recordJudgeVerdict(input);
+                    if (input.item_id === itemId && input.judged_hash === 'hash-v1') {
+                      staleVerdictAttempted = true;
+                      staleVerdictApplied = res.applied;
+                    }
+                    return res;
+                  };
+                }
+                const value = Reflect.get(target, prop, receiver);
+                return typeof value === 'function' ? value.bind(target) : value;
+              },
             },
-          });
+          );
 
           const sortStage: SortStage = {
             async sort(items) {
@@ -419,21 +422,24 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           let clockMs = Date.UTC(2026, 0, 10);
 
           // Advance virtual clock past backoff right after each failure so all attempts run promptly on a real Store.
-          const clockedStore: Store = new Proxy(harness.store, {
-            get(target, prop, receiver) {
-              if (prop === 'recordWorkFailure') {
-                return async (input: RecordWorkFailureInput) => {
-                  const res = await target.recordWorkFailure(input);
-                  if (!res.parked && res.next_attempt_at >= clockMs) {
-                    clockMs = res.next_attempt_at + 1;
-                  }
-                  return res;
-                };
-              }
-              const value = Reflect.get(target, prop, receiver);
-              return typeof value === 'function' ? value.bind(target) : value;
+          const clockedStore: Store = new Proxy(
+            { ...harness.store },
+            {
+              get(target, prop, receiver) {
+                if (prop === 'recordWorkFailure') {
+                  return async (input: RecordWorkFailureInput) => {
+                    const res = await target.recordWorkFailure(input);
+                    if (!res.parked && res.next_attempt_at >= clockMs) {
+                      clockMs = res.next_attempt_at + 1;
+                    }
+                    return res;
+                  };
+                }
+                const value = Reflect.get(target, prop, receiver);
+                return typeof value === 'function' ? value.bind(target) : value;
+              },
             },
-          });
+          );
 
           let sortAttempts = 0;
           const sortStage: SortStage = {
@@ -508,25 +514,28 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           });
           let writeSettled = false;
 
-          const gatedStore: Store = new Proxy(harness.store, {
-            get(target, prop, receiver) {
-              if (prop === 'recordJudgeVerdict') {
-                return async (input: RecordJudgeVerdictInput) => {
-                  if (input.item_id === itemId) {
-                    markWriteEntered();
-                    await writeGate;
-                  }
-                  const res = await target.recordJudgeVerdict(input);
-                  if (input.item_id === itemId) {
-                    writeSettled = true;
-                  }
-                  return res;
-                };
-              }
-              const value = Reflect.get(target, prop, receiver);
-              return typeof value === 'function' ? value.bind(target) : value;
+          const gatedStore: Store = new Proxy(
+            { ...harness.store },
+            {
+              get(target, prop, receiver) {
+                if (prop === 'recordJudgeVerdict') {
+                  return async (input: RecordJudgeVerdictInput) => {
+                    if (input.item_id === itemId) {
+                      markWriteEntered();
+                      await writeGate;
+                    }
+                    const res = await target.recordJudgeVerdict(input);
+                    if (input.item_id === itemId) {
+                      writeSettled = true;
+                    }
+                    return res;
+                  };
+                }
+                const value = Reflect.get(target, prop, receiver);
+                return typeof value === 'function' ? value.bind(target) : value;
+              },
             },
-          });
+          );
 
           const sortStage: SortStage = {
             async sort(items) {

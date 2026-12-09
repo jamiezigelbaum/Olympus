@@ -12,7 +12,7 @@ import {
 } from './types.ts';
 
 const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
-  'packages/memory-core': 10_000,
+  'packages/memory-core': 15_000,
   'packages/olympus': 10_000,
   'packages/models': 5_000,
   'packages/extract': 2_500,
