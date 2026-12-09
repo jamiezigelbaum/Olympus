@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
   mergeLimitsOverrides,
+  type ApprovalDecisionChannel,
   type ApprovalPromptRef,
   type DirectSendHandoff,
   type ItemCard,
@@ -15,6 +16,8 @@ import {
 } from '@olympus/memory-core';
 import {
   ENGINE_V1_ROUTES,
+  type ApprovalCheckRequest,
+  type ApprovalCheckResponse,
   type ApprovalRecord,
   type DecideApprovalRequest,
   type DeliveryAckRequest,
@@ -28,16 +31,8 @@ import {
   type VerbSearchRequest,
 } from '../../src/engine/api-types.ts';
 
-// Amendment 13 wire shape, pending in api-types.ts when these tests were written.
-export const APPROVAL_CHECK_PATH = '/v1/approvals/check';
-export type ApprovalCheckRequest =
-  | ({ readonly verb: 'read' } & VerbReadRequest)
-  | ({ readonly verb: 'answer' } & VerbAnswerRequest)
-  | ({ readonly verb: 'manage' } & ManageRequest);
-
-export interface ApprovalCheckResponse {
-  readonly approval_required?: ApprovalPromptRef;
-}
+export const APPROVAL_CHECK_PATH = ENGINE_V1_ROUTES.approvalCheck;
+export const NON_OWNER_READ_REFUSAL = { items: [], omitted_secure_count: 0 };
 
 function sortObjectKeys(_key: string, value: unknown): unknown {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
@@ -62,6 +57,7 @@ export interface RecordedEngineRequest {
 export interface FakeEngineOptions {
   readonly expectedBearer?: string;
   readonly askMeFirst?: boolean;
+  readonly approvalChannels?: readonly ApprovalDecisionChannel[];
   readonly directSendHandoff?: DirectSendHandoff;
   readonly runningPollsBeforeDone?: number;
   readonly limitOverrides?: Partial<Record<LimitName, number>>;
@@ -192,6 +188,7 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
   const appliedMutations: ManageRequest[] = [];
   const pollCounts = new Map<string, number>();
 
+  const approvalChannels = options.approvalChannels ?? ['openclaw'];
   let askMeFirst = options.askMeFirst ?? false;
   let directSendHandoff = options.directSendHandoff;
   let runningPollsBeforeDone = options.runningPollsBeforeDone ?? 0;
@@ -387,6 +384,16 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
         return;
       }
       const reqBody = body as DecideApprovalRequest;
+      if (!approvalChannels.includes(reqBody.channel)) {
+        sendJson(res, 403, {
+          ok: false,
+          error: {
+            code: 'forbidden',
+            message: 'Approval channel is not registered for this token.',
+          },
+        });
+        return;
+      }
       const updated: ApprovalRecord = {
         ...existing,
         status: reqBody.decision === 'approve' ? 'approved' : 'denied',
@@ -451,7 +458,7 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     if (method === 'POST' && path === ENGINE_V1_ROUTES.verbRead) {
       const reqBody = body as VerbReadRequest;
       if (isNonOwnerCaller(reqBody.turn)) {
-        sendJson(res, 200, { status: 'done', items: [], omitted_secure_count: 0 });
+        sendJson(res, 200, { status: 'done', ...NON_OWNER_READ_REFUSAL });
         return;
       }
       const isJobTurn =
