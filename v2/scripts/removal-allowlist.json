@@ -18,5 +18,15 @@
     "file": "packages/memory-core/src/connectors/local-files.ts",
     "call": "unlink",
     "reason": "ConnectorLocal.remove: removes one checked regular file inside the account's hand-over folder, at the relative path the connector names; a link or anything outside the hand-over is refused."
+  },
+  {
+    "file": "packages/olympus/src/engine/policy.ts",
+    "call": "unlink",
+    "reason": "Removes the atomic writer's own temp file beside the policy file when writing or renaming it fails."
+  },
+  {
+    "file": "packages/olympus/src/engine/unlock.ts",
+    "call": "unlink",
+    "reason": "Removes unlock.json during a terminal reset, under the data folder's hold."
   }
 ]
