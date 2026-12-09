@@ -45,6 +45,7 @@ const storeMethods = {
   joinPeople: true,
   getPersonWithIdentities: true,
   findPeopleByQuery: true,
+  ensureOwnerPerson: true,
   addPeopleExclusion: true,
   listPeopleExclusions: true,
   applyOwnerRuleChange: true,

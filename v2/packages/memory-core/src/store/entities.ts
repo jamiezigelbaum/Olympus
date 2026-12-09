@@ -46,7 +46,6 @@ import {
   parseItemOriginal,
 } from './helpers.ts';
 import { applyJoinPeople, applyUpsertIdentity, findIdentityByKey } from './people.ts';
-import type { VectorOps } from './vectors.ts';
 
 function readActiveIndexVersion(db: SqliteDatabase): string | null {
   const row = db
@@ -75,38 +74,42 @@ function setActiveEmbedVersion(
       'embed_ver_set',
     ).run(version);
     db.prepare("DELETE FROM work_owed WHERE stage = 'embed'", 'embed_owed_clear').run();
-    const inserted = db
+    db.prepare(
+      `INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+       SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
+              COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
+       FROM items i
+       LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'embed'
+       WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready'
+         AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash
+         AND (
+           NOT EXISTS (
+             SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+             WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
+               AND c.index_version = ?
+           )
+           OR EXISTS (
+             SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+             WHERE cm.item_id = i.id AND c.embedding IS NULL
+               AND c.index_version = ?
+           )
+         )`,
+      'embed_owed_rebuild',
+    ).run(version, version);
+    const totalRow = db
       .prepare(
-        `INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
-         SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
-                COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
-         FROM items i
-         LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'embed'
-         WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready'
-           AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash
-           AND (
-             NOT EXISTS (
-               SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
-               WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
-                 AND c.index_version = ?
-             )
-             OR EXISTS (
-               SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
-               WHERE cm.item_id = i.id AND c.embedding IS NULL
-                 AND c.index_version = ?
-             )
-             OR EXISTS (
-               SELECT 1 FROM chunks c
-               JOIN chunk_members cm ON cm.chunk_id = c.id
-               JOIN items m ON m.id = cm.item_id
-               WHERE c.item_id = i.id AND m.id != i.id
-                 AND (i.conversation_id IS NULL OR m.conversation_id IS NOT i.conversation_id)
-             )
-           )`,
-        'embed_owed_rebuild',
+        `SELECT (
+           (SELECT COUNT(*) FROM work_owed WHERE stage = 'embed')
+           + (SELECT COUNT(*) FROM embed_rechunk_owed r
+              WHERE NOT EXISTS (
+                SELECT 1 FROM work_owed w
+                WHERE w.stage = 'embed' AND w.item_id = r.item_id
+              ))
+         ) AS cnt`,
+        'embed_owed_count',
       )
-      .run(version, version);
-    return { changed: true, embed_owed: inserted.changes };
+      .get<{ cnt: number }>();
+    return { changed: true, embed_owed: Number(totalRow?.cnt ?? 0) };
   })();
 }
 
@@ -115,7 +118,6 @@ export function createStoreEntities(
   limits: Limits,
   afterWrite?: () => void,
   readonly = false,
-  onVec?: (ops: VectorOps) => void,
 ) {
   const written = <T>(res: T): T => {
     afterWrite?.();
@@ -206,9 +208,7 @@ export function createStoreEntities(
     },
 
     async upsertConversation(i: UpsertConversationInput): Promise<Conversation> {
-      const outcome = applyUpsertConversation(db, i);
-      onVec?.(outcome.vectorOps);
-      return written(outcome.conversation);
+      return written(applyUpsertConversation(db, i));
     },
 
     async upsertFolder(i: UpsertFolderInput): Promise<Folder> {
@@ -290,12 +290,11 @@ export function createStoreEntities(
       intoPersonId: string,
       reason: string,
     ): Promise<JoinPeopleResult> {
-      const outcome = applyJoinPeople(db, fromPersonId, intoPersonId, reason);
-      if (outcome.result.status === 'joined') {
-        onVec?.(outcome.vectorOps);
+      const result = applyJoinPeople(db, fromPersonId, intoPersonId, reason);
+      if (result.status === 'joined') {
         afterWrite?.();
       }
-      return outcome.result;
+      return result;
     },
 
     async getPersonWithIdentities(personId: string) {
@@ -310,21 +309,53 @@ export function createStoreEntities(
       return { person: mapPerson(row), identities };
     },
 
-    async findPeopleByQuery(query: string): Promise<readonly Person[]> {
+    async findPeopleByQuery(query: string, limit: number): Promise<readonly Person[]> {
       const trimmed = query.trim();
       if (!trimmed) return [];
+      const bounded = Math.max(0, Math.min(Math.floor(limit), limits.LIST_MAX_LIMIT));
+      if (bounded === 0) return [];
       const like = `%${escapeLike(trimmed.toLowerCase())}%`;
       return db
         .prepare(
-          `SELECT DISTINCT p.* FROM people p LEFT JOIN identities i ON i.person_id = p.id
+          `SELECT p.* FROM people p
            WHERE LOWER(p.display_name) LIKE ? ESCAPE '\\'
-              OR LOWER(COALESCE(i.display_name, '')) LIKE ? ESCAPE '\\'
-              OR LOWER(COALESCE(i.value_norm, '')) LIKE ? ESCAPE '\\'
-           ORDER BY p.display_name ASC`,
+              OR EXISTS (
+                SELECT 1 FROM identities i
+                WHERE i.person_id = p.id
+                  AND (LOWER(COALESCE(i.display_name, '')) LIKE ? ESCAPE '\\'
+                    OR LOWER(COALESCE(i.value_norm, '')) LIKE ? ESCAPE '\\')
+              )
+           ORDER BY p.display_name ASC, p.id ASC
+           LIMIT ?`,
           'people_query',
         )
-        .all<Record<string, unknown>>(like, like, like)
+        .all<Record<string, unknown>>(like, like, like, bounded)
         .map(mapPerson);
+    },
+
+    async ensureOwnerPerson(): Promise<Person> {
+      const existing = db
+        .prepare('SELECT * FROM people WHERE is_owner = 1 LIMIT 1', 'person_get_owner')
+        .get<Record<string, unknown>>();
+      if (existing) return mapPerson(existing);
+      if (readonly) {
+        throw new Error('Cannot create owner person on a read-only store');
+      }
+      const row = db.transaction(() => {
+        const inside = db
+          .prepare('SELECT * FROM people WHERE is_owner = 1 LIMIT 1', 'person_get_owner')
+          .get<Record<string, unknown>>();
+        if (inside) return inside;
+        const now = Date.now();
+        return db
+          .prepare(
+            `INSERT INTO people(id, display_name, is_owner, is_exchanged, created_at, updated_at)
+             VALUES (?, 'You', 1, 1, ?, ?) RETURNING *`,
+            'person_insert_owner',
+          )
+          .get<Record<string, unknown>>(randomUUID(), now, now)!;
+      })();
+      return written(mapPerson(row));
     },
 
     async addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion> {
@@ -404,17 +435,37 @@ export function createStoreEntities(
       const seen = new Set<string>();
       if (opts.priority_item_ids?.length) {
         const pids = opts.priority_item_ids;
-        const pRows = db
-          .prepare(
-            `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
-             FROM work_owed w
-             JOIN items i ON i.id = w.item_id
-             WHERE w.stage = ? AND w.item_id IN (${placeholders(pids.length)})
-               AND w.parked = 0 AND w.ready_at <= ?
-             ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
-            'queue_priority',
-          )
-          .all<Record<string, unknown>>(stage, ...pids, opts.now_ms, limit);
+        const ph = placeholders(pids.length);
+        const pRows =
+          stage === 'embed'
+            ? db
+                .prepare(
+                  `WITH owed(item_id, sort_ts) AS (
+                     SELECT item_id, sort_ts FROM work_owed
+                     WHERE stage = 'embed' AND item_id IN (${ph}) AND parked = 0 AND ready_at <= ?
+                     UNION
+                     SELECT r.item_id, r.sort_ts FROM embed_rechunk_owed r
+                     WHERE r.item_id IN (${ph}) AND r.parked = 0 AND r.ready_at <= ?
+                       AND EXISTS (SELECT 1 FROM embed_active_version v WHERE v.id = 1 AND v.index_version IS NOT NULL)
+                   )
+                   SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at
+                   FROM owed
+                   JOIN items i ON i.id = owed.item_id
+                   ORDER BY owed.sort_ts DESC, owed.item_id DESC LIMIT ?`,
+                  'queue_priority_embed',
+                )
+                .all<Record<string, unknown>>(...pids, opts.now_ms, ...pids, opts.now_ms, limit)
+            : db
+                .prepare(
+                  `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
+                   FROM work_owed w
+                   JOIN items i ON i.id = w.item_id
+                   WHERE w.stage = ? AND w.item_id IN (${ph})
+                     AND w.parked = 0 AND w.ready_at <= ?
+                   ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
+                  'queue_priority',
+                )
+                .all<Record<string, unknown>>(stage, ...pids, opts.now_ms, limit);
         for (const r of pRows) {
           const item = mapRow(r, true);
           seen.add(item.item_id);
@@ -423,25 +474,65 @@ export function createStoreEntities(
         if (out.length >= limit) return out;
       }
       const fetchLimit = limit + seen.size;
-      const rows = db
-        .prepare(
-          `WITH cand(item_id, sort_ts) AS (
-             SELECT item_id, sort_ts FROM (
-               SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
-               WHERE stage = ? AND parked = 0 AND ready_at = 0
-               ORDER BY sort_ts DESC, item_id DESC LIMIT ?
-             )
-             UNION ALL
-             SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
-             WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
-           )
-           SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
-           FROM cand
-           JOIN items i ON i.id = cand.item_id
-           ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
-          `queue_${stage}`,
-        )
-        .all<Record<string, unknown>>(stage, fetchLimit, stage, opts.now_ms, fetchLimit);
+      const rows =
+        stage === 'embed'
+          ? db
+              .prepare(
+                `WITH cand(item_id, sort_ts) AS (
+                   SELECT item_id, sort_ts FROM (
+                     SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+                     WHERE stage = 'embed' AND parked = 0 AND ready_at = 0
+                     ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+                   )
+                   UNION
+                   SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+                   WHERE stage = 'embed' AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+                   UNION
+                   SELECT item_id, sort_ts FROM (
+                     SELECT r.item_id, r.sort_ts
+                     FROM embed_rechunk_owed r INDEXED BY idx_embed_rechunk_owed_now
+                     WHERE r.parked = 0 AND r.ready_at = 0
+                       AND EXISTS (SELECT 1 FROM embed_active_version v WHERE v.id = 1 AND v.index_version IS NOT NULL)
+                     ORDER BY r.sort_ts DESC, r.item_id DESC LIMIT ?
+                   )
+                   UNION
+                   SELECT r.item_id, r.sort_ts
+                   FROM embed_rechunk_owed r INDEXED BY idx_embed_rechunk_owed_retry
+                   WHERE r.parked = 0 AND r.ready_at > 0 AND r.ready_at <= ?
+                     AND EXISTS (SELECT 1 FROM embed_active_version v WHERE v.id = 1 AND v.index_version IS NOT NULL)
+                 )
+                 SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at
+                 FROM cand
+                 JOIN items i ON i.id = cand.item_id
+                 ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+                'queue_embed',
+              )
+              .all<Record<string, unknown>>(
+                fetchLimit,
+                opts.now_ms,
+                fetchLimit,
+                opts.now_ms,
+                fetchLimit,
+              )
+          : db
+              .prepare(
+                `WITH cand(item_id, sort_ts) AS (
+                   SELECT item_id, sort_ts FROM (
+                     SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+                     WHERE stage = ? AND parked = 0 AND ready_at = 0
+                     ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+                   )
+                   UNION ALL
+                   SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+                   WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+                 )
+                 SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
+                 FROM cand
+                 JOIN items i ON i.id = cand.item_id
+                 ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+                `queue_${stage}`,
+              )
+              .all<Record<string, unknown>>(stage, fetchLimit, stage, opts.now_ms, fetchLimit);
       for (const r of rows) {
         const id = String(r.id);
         if (!seen.has(id)) {

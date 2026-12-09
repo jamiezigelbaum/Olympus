@@ -27,7 +27,6 @@ import {
 } from './chunks.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { hasOriginalsTable, originalKindFromRaw, parseJsonObject, sha256Text } from './helpers.ts';
-import type { VectorOps } from './vectors.ts';
 import { resolveWriteTier, type DbItemRow } from './write-helpers.ts';
 
 const EDIT_ITEM_SQL = `UPDATE items SET
@@ -48,7 +47,6 @@ export function writeEditExisting(
   ex: DbItemRow,
   input: UpsertItemInput,
   now: number,
-  vectorOps: VectorOps,
 ): UpsertItemResult {
   const candBody = input.body_text !== undefined ? input.body_text : ex.body_text;
   const bodyHash =
@@ -145,23 +143,23 @@ export function writeEditExisting(
   };
 
   if (ex.status !== 'live' || resolved.tier === LEVEL_SECRET) {
-    const purged = purgeDerivedForItems(db, [ex.id], vectorOps);
+    const purged = purgeDerivedForItems(db, [ex.id]);
     purgedDerived =
       purged.hadChunks || Boolean(input.chunks?.length) || resolved.tier === LEVEL_SECRET;
     for (const sha of purged.released) releasedSet.add(sha);
   } else if (input.chunks !== undefined) {
     if (bodyChanged) {
-      const del = deleteChunksForMembers(db, [ex.id], vectorOps);
+      const del = deleteChunksForMembers(db, [ex.id]);
       for (const sha of del.released) releasedSet.add(sha);
     }
-    const writeRes = writeChunksForItem(db, anchor, input.chunks, now, vectorOps);
+    const writeRes = writeChunksForItem(db, anchor, input.chunks, now);
     if (!writeRes.applied) {
       throw new Error(`Chunk write refused: ${writeRes.reason ?? 'member_not_eligible'}`);
     }
     for (const sha of writeRes.released) releasedSet.add(sha);
     chunksReplaced = true;
   } else {
-    const del = deleteChunksForMembers(db, [ex.id], vectorOps);
+    const del = deleteChunksForMembers(db, [ex.id]);
     purgedDerived = del.hadChunks;
     for (const sha of del.released) releasedSet.add(sha);
   }
@@ -233,7 +231,6 @@ export function handleVerdict(
 export function handleReplaceChunks(
   db: SqliteDatabase,
   input: ReplaceChunksInput,
-  vectorOps: VectorOps,
 ): ReplaceChunksResult {
   const ex = db
     .prepare(
@@ -247,7 +244,7 @@ export function handleReplaceChunks(
   if (ex.body_hash !== input.expected_body_hash) {
     return { applied: false, reason: 'stale_body', released_media_sha256s: [] };
   }
-  const written = writeChunksForItem(db, ex, input.chunks, Date.now(), vectorOps);
+  const written = writeChunksForItem(db, ex, input.chunks, Date.now());
   if (!written.applied) {
     return { applied: false, reason: written.reason, released_media_sha256s: [] };
   }
@@ -258,7 +255,6 @@ export function handleRescreen(
   db: SqliteDatabase,
   secretScreen: SecretScreen,
   itemId: string,
-  vectorOps: VectorOps,
 ): RescreenItemResult {
   const ex = db.prepare('SELECT * FROM items WHERE id = ?', 'rescreen_get').get<DbItemRow>(itemId);
   if (!ex || ex.status !== 'live' || ex.tier === LEVEL_SECRET) {
@@ -295,7 +291,7 @@ export function handleRescreen(
       now,
       ex.id,
     );
-    const purged = purgeDerivedForItems(db, [ex.id], vectorOps);
+    const purged = purgeDerivedForItems(db, [ex.id]);
     return {
       applied: true,
       item_id: ex.id,

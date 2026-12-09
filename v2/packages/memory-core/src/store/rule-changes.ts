@@ -36,9 +36,7 @@ import {
   recordRuleChangeRow,
   targetSelector,
   type CandidateItemRow,
-  type RuleMutationOutcome,
 } from './rules.ts';
-import { createVectorOps } from './vectors.ts';
 
 export interface ApplyOwnerRuleChangeOpts {
   readonly tap: 'given' | 'none';
@@ -358,14 +356,13 @@ export function applyOwnerRuleChangeTx(
   db: SqliteDatabase,
   change: OwnerRuleChange,
   opts: ApplyOwnerRuleChangeOpts,
-): RuleMutationOutcome<ApplyOwnerRuleChangeResult> {
+): ApplyOwnerRuleChangeResult {
   if (change.kind === 'set_rule') validateUpsertRuleInput(change.rule);
-  const vectorOps = createVectorOps();
-  return db.transaction<RuleMutationOutcome<ApplyOwnerRuleChangeResult>>(() => {
+  return db.transaction<ApplyOwnerRuleChangeResult>(() => {
     const plan = planOwnerRuleChange(db, change);
-    if (!plan.found) return { result: { status: 'not_found' }, vectorOps };
+    if (!plan.found) return { status: 'not_found' };
     if (wouldPlanLower(db, plan) && opts.tap !== 'given') {
-      return { result: { status: 'needs_tap' }, vectorOps };
+      return { status: 'needs_tap' };
     }
 
     const changeSpec = { actor: opts.actor, op: opts.op };
@@ -395,7 +392,7 @@ export function applyOwnerRuleChangeTx(
       let affected = 0;
       if (plan.ruleKind === 'tier' && (nextTier !== null || plan.beforeTier !== null)) {
         const sel = targetSelector(plan.targetKind, plan.targetId);
-        affected = recomputeByWhere(db, sel.sql, sel.params, opts.nowMs, vectorOps);
+        affected = recomputeByWhere(db, sel.sql, sel.params, opts.nowMs);
       }
       const changeId = recordRuleChangeRow(
         db,
@@ -406,13 +403,10 @@ export function applyOwnerRuleChangeTx(
         opts.nowMs,
       );
       return {
-        result: {
-          status: 'applied',
-          rule,
-          affected_item_count: affected,
-          change_id: changeId,
-        },
-        vectorOps,
+        status: 'applied',
+        rule,
+        affected_item_count: affected,
+        change_id: changeId,
       };
     }
 
@@ -421,7 +415,7 @@ export function applyOwnerRuleChangeTx(
       let affected = 0;
       if (plan.ruleKind === 'tier') {
         const sel = targetSelector(plan.targetKind, plan.targetId);
-        affected = recomputeByWhere(db, sel.sql, sel.params, opts.nowMs, vectorOps);
+        affected = recomputeByWhere(db, sel.sql, sel.params, opts.nowMs);
       }
       const changeId = recordRuleChangeRow(
         db,
@@ -432,13 +426,10 @@ export function applyOwnerRuleChangeTx(
         opts.nowMs,
       );
       return {
-        result: {
-          status: 'applied',
-          rule: null,
-          affected_item_count: affected,
-          change_id: changeId,
-        },
-        vectorOps,
+        status: 'applied',
+        rule: null,
+        affected_item_count: affected,
+        change_id: changeId,
       };
     }
 
@@ -473,7 +464,7 @@ export function applyOwnerRuleChangeTx(
     let affected = 0;
     if (plan.ruleKind === 'tier') {
       const sel = targetSelector(plan.targetKind, plan.targetId);
-      affected = recomputeByWhere(db, sel.sql, sel.params, opts.nowMs, vectorOps);
+      affected = recomputeByWhere(db, sel.sql, sel.params, opts.nowMs);
     }
     db.prepare(
       'UPDATE changes SET undone_at = ? WHERE id = ? AND undone_at IS NULL',
@@ -481,13 +472,10 @@ export function applyOwnerRuleChangeTx(
     ).run(opts.nowMs, plan.changeRow.id);
 
     return {
-      result: {
-        status: 'applied',
-        rule: restoredRule,
-        affected_item_count: affected,
-        change_id: plan.changeRow.id,
-      },
-      vectorOps,
+      status: 'applied',
+      rule: restoredRule,
+      affected_item_count: affected,
+      change_id: plan.changeRow.id,
     };
   })();
 }

@@ -6,7 +6,6 @@ import type { ChunkMemberInput, ChunkWriteRefusal, UpsertChunkInput } from '../c
 import { LEVEL_SECRET, type ItemStatus, type Level } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { hasOriginalsTable, validateChunkOffsets } from './helpers.ts';
-import type { VectorOps } from './vectors.ts';
 
 export interface ChunkAnchor {
   readonly id: string;
@@ -44,6 +43,16 @@ function hasChunkMembersTable(db: SqliteDatabase): boolean {
     .prepare(
       "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'chunk_members'",
       'ch_has_members',
+    )
+    .get<{ ok: number }>();
+  return row !== undefined;
+}
+
+function hasRechunkOwedTable(db: SqliteDatabase): boolean {
+  const row = db
+    .prepare(
+      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'embed_rechunk_owed'",
+      'ch_has_rechunk',
     )
     .get<{ ok: number }>();
   return row !== undefined;
@@ -151,7 +160,6 @@ export function writeChunksForItem(
   anchor: ChunkAnchor,
   chunks: readonly UpsertChunkInput[],
   now: number,
-  vectorOps: VectorOps,
 ): ChunkWriteOutcome {
   validateChunkOffsets(chunks, anchor.body_text);
   const validation = validateAllChunkMembers(db, anchor, chunks);
@@ -165,12 +173,8 @@ export function writeChunksForItem(
   const shas = new Set<string>();
   for (const row of prev) {
     if (row.media_sha256) shas.add(row.media_sha256);
-    vectorOps.deletedChunkIds.push(row.id);
   }
   const del = db.prepare('DELETE FROM chunks WHERE item_id = ?', 'ch_del_anchor').run(anchor.id);
-  if (del.changes > 0 || chunks.length > 0) {
-    vectorOps.deletedItemIds.push(anchor.id);
-  }
 
   if (chunks.length > 0) {
     const insChunk = db.prepare(
@@ -212,17 +216,11 @@ export function writeChunksForItem(
           insMember.run(cid, memberId);
         }
       }
-      if (emb && emb.byteLength >= Float32Array.BYTES_PER_ELEMENT) {
-        vectorOps.upserted.push({
-          chunk_id: cid,
-          item_id: anchor.id,
-          vector: new Float32Array(
-            emb.buffer.slice(emb.byteOffset, emb.byteOffset + emb.byteLength),
-          ),
-          index_version: chunk.index_version,
-        });
-      }
     }
+  }
+
+  if (hasRechunkOwedTable(db)) {
+    db.prepare('DELETE FROM embed_rechunk_owed WHERE item_id = ?', 'ch_clr_rechunk').run(anchor.id);
   }
 
   return {
@@ -236,7 +234,6 @@ export function writeChunksForItem(
 export function deleteChunksForMembers(
   db: SqliteDatabase,
   itemIds: readonly string[],
-  vectorOps: VectorOps,
 ): PurgeResult {
   if (itemIds.length === 0) return { hadChunks: false, released: [] };
   const byAnchor = db.prepare('SELECT id, media_sha256 FROM chunks WHERE item_id = ?', 'ch_by_anc');
@@ -268,7 +265,6 @@ export function deleteChunksForMembers(
   const delChunk = db.prepare('DELETE FROM chunks WHERE id = ?', 'ch_del_one');
   for (const cid of chunkIds) {
     delChunk.run(cid);
-    vectorOps.deletedChunkIds.push(cid);
   }
   return {
     hadChunks: chunkIds.size > 0,
@@ -279,13 +275,9 @@ export function deleteChunksForMembers(
 /**
  * Purges every chunk (anchored or stretch member) and work_failures row for Secret/non-live items.
  */
-export function purgeDerivedForItems(
-  db: SqliteDatabase,
-  itemIds: readonly string[],
-  vectorOps: VectorOps,
-): PurgeResult {
+export function purgeDerivedForItems(db: SqliteDatabase, itemIds: readonly string[]): PurgeResult {
   if (itemIds.length === 0) return { hadChunks: false, released: [] };
-  const purged = deleteChunksForMembers(db, itemIds, vectorOps);
+  const purged = deleteChunksForMembers(db, itemIds);
   const delWf = db.prepare('DELETE FROM work_failures WHERE item_id = ?', 'purge_del_wf');
   const hasJv =
     db
@@ -307,7 +299,6 @@ export function purgeDerivedForItems(
     delWf.run(id);
     delJv?.run(id);
     clrOrig?.run(id);
-    vectorOps.deletedItemIds.push(id);
   }
   return purged;
 }

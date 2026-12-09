@@ -23,7 +23,6 @@ import {
   resolveOwnRuleTier,
   resolveParentItemRuleTier,
 } from './rule-resolver.ts';
-import { createVectorOps, type VectorOps } from './vectors.ts';
 
 export {
   purgeDerivedForItems,
@@ -31,11 +30,6 @@ export {
   resolveOwnRuleTier,
   resolveParentItemRuleTier,
 };
-
-export interface RuleMutationOutcome<T> {
-  readonly result: T;
-  readonly vectorOps: VectorOps;
-}
 
 export interface RuleChangeSpec {
   readonly actor: ChangeActor;
@@ -168,7 +162,6 @@ export function recomputeByWhere(
   whereSql: string,
   whereParams: readonly SqlParam[],
   now: number,
-  vectorOps: VectorOps,
 ): number {
   const lookup = loadRuleLookup(db);
   const baseWhere = `items.status = 'live' AND items.tier != ${LEVEL_SECRET} AND items.tier_source != 'secret_screen' AND (${whereSql})`;
@@ -240,7 +233,7 @@ export function recomputeByWhere(
       affected += 1;
     }
   }
-  if (secretIds.length > 0) purgeDerivedForItems(db, secretIds, vectorOps);
+  if (secretIds.length > 0) purgeDerivedForItems(db, secretIds);
   return affected;
 }
 
@@ -273,38 +266,29 @@ export function recomputeItems(
   db: SqliteDatabase,
   itemIds: readonly string[],
   now: number,
-  vectorOps: VectorOps,
 ): number {
   if (!itemIds.length) return 0;
-  return recomputeByWhere(
-    db,
-    `items.id IN (${placeholders(itemIds.length)})`,
-    [...itemIds],
-    now,
-    vectorOps,
-  );
+  return recomputeByWhere(db, `items.id IN (${placeholders(itemIds.length)})`, [...itemIds], now);
 }
 
 export function recomputeConversationSubtree(
   db: SqliteDatabase,
   conversationId: string,
   now: number,
-  vectorOps: VectorOps,
 ): number {
   const sel = targetSelector('conversation', conversationId);
-  return recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
+  return recomputeByWhere(db, sel.sql, sel.params, now);
 }
 
 export function applyUpsertOwnerRule(
   db: SqliteDatabase,
   input: UpsertOwnerRuleInput,
-): RuleMutationOutcome<{
+): {
   readonly rule: OwnerRule;
   readonly affected_item_count: number;
   readonly change_id?: string;
-}> {
+} {
   const now = Date.now();
-  const vectorOps = createVectorOps();
   return db.transaction(() => {
     const prevRule =
       db
@@ -340,7 +324,7 @@ export function applyUpsertOwnerRule(
     let affected = 0;
     if (input.rule_kind === 'tier' && nextTier !== null) {
       const sel = targetSelector(input.target_kind, input.target_id);
-      affected = recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
+      affected = recomputeByWhere(db, sel.sql, sel.params, now);
     }
 
     const changeId = input.change
@@ -348,12 +332,9 @@ export function applyUpsertOwnerRule(
       : undefined;
 
     return {
-      result: {
-        rule,
-        affected_item_count: affected,
-        ...(changeId !== undefined ? { change_id: changeId } : {}),
-      },
-      vectorOps,
+      rule,
+      affected_item_count: affected,
+      ...(changeId !== undefined ? { change_id: changeId } : {}),
     };
   })();
 }
@@ -362,40 +343,33 @@ export function applyDeleteOwnerRule(
   db: SqliteDatabase,
   ruleId: string,
   change?: RuleChangeSpec,
-): RuleMutationOutcome<{
+): {
   readonly deleted: boolean;
   readonly affected_item_count: number;
   readonly change_id?: string;
-}> {
+} {
   const now = Date.now();
-  const vectorOps = createVectorOps();
   return db.transaction(() => {
     const rule = db
       .prepare('SELECT * FROM owner_rules WHERE id = ?', 'rule_get_del')
       .get<OwnerRule>(ruleId);
     if (!rule) {
-      return {
-        result: { deleted: false, affected_item_count: 0 },
-        vectorOps,
-      };
+      return { deleted: false, affected_item_count: 0 };
     }
 
     db.prepare('DELETE FROM owner_rules WHERE id = ?', 'rule_del').run(ruleId);
     let affected = 0;
     if (rule.rule_kind === 'tier') {
       const sel = targetSelector(rule.target_kind, rule.target_id);
-      affected = recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
+      affected = recomputeByWhere(db, sel.sql, sel.params, now);
     }
 
     const changeId = change ? recordRuleChangeRow(db, change, rule.id, rule, null, now) : undefined;
 
     return {
-      result: {
-        deleted: true,
-        affected_item_count: affected,
-        ...(changeId !== undefined ? { change_id: changeId } : {}),
-      },
-      vectorOps,
+      deleted: true,
+      affected_item_count: affected,
+      ...(changeId !== undefined ? { change_id: changeId } : {}),
     };
   })();
 }
@@ -413,14 +387,13 @@ export function applyUndoOwnerRuleChange(
   db: SqliteDatabase,
   changeId: string,
   nowMs: number,
-): RuleMutationOutcome<{ readonly undone: boolean; readonly affected_item_count: number }> {
-  const vectorOps = createVectorOps();
+): { readonly undone: boolean; readonly affected_item_count: number } {
   return db.transaction(() => {
     const row = db
       .prepare('SELECT * FROM changes WHERE id = ?', 'rule_undo_get')
       .get<Change>(changeId);
     if (!row || row.undone_at !== null || row.target_kind !== 'owner_rule') {
-      return { result: { undone: false, affected_item_count: 0 }, vectorOps };
+      return { undone: false, affected_item_count: 0 };
     }
 
     const beforeRule = parseRuleSnapshot(row.before_json);
@@ -453,7 +426,7 @@ export function applyUndoOwnerRuleChange(
     const targetRule = beforeRule ?? afterRule;
     if (targetRule && targetRule.rule_kind === 'tier') {
       const sel = targetSelector(targetRule.target_kind, targetRule.target_id);
-      affected = recomputeByWhere(db, sel.sql, sel.params, nowMs, vectorOps);
+      affected = recomputeByWhere(db, sel.sql, sel.params, nowMs);
     }
 
     db.prepare(
@@ -461,9 +434,6 @@ export function applyUndoOwnerRuleChange(
       'rule_undo_mk',
     ).run(nowMs, changeId);
 
-    return {
-      result: { undone: true, affected_item_count: affected },
-      vectorOps,
-    };
+    return { undone: true, affected_item_count: affected };
   })();
 }

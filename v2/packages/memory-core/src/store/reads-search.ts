@@ -50,7 +50,7 @@ import {
   parseProtectedMembers,
   sqlMaxLevelForScope,
 } from './helpers.ts';
-import type { ExactFloat32VectorIndex } from './vectors.ts';
+import { scanVectorsPaged } from './vectors.ts';
 
 const ONE_SECOND = 1;
 const MS_PER_SECOND = ONE_SECOND * 1_000;
@@ -68,11 +68,7 @@ function toCandidateKind(entityKind: string): DisambiguationCandidate['kind'] {
   }
 }
 
-export function createStoreSearchReaders(
-  db: SqliteDatabase,
-  limits: Limits,
-  vectors: ExactFloat32VectorIndex,
-) {
+export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
   return {
     async searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult> {
       assertMintedReadScope(scope);
@@ -175,19 +171,11 @@ export function createStoreSearchReaders(
           .get<{ index_version: string | null }>()?.index_version ?? null;
       if (activeVersion === null) return { hits: [] };
       const limit = Math.min(query.limit, limits.SEARCH_VECTOR_CANDIDATES);
-      const b = buildItemFilterSql(query.filter, 'i');
-      let allowedItemIds: ReadonlySet<string> | undefined;
-      if (b.clauses.length > 0) {
-        const where = ["i.status = 'live'", 'i.tier != ?', ...b.clauses].join(' AND ');
-        const rows = db
-          .prepare(`SELECT i.id FROM items i WHERE ${where}`, 'read_vec_filter')
-          .all<{ id: string }>(LEVEL_SECRET, ...b.params);
-        if (rows.length === 0) return { hits: [] };
-        allowedItemIds = new Set(rows.map((r) => r.id));
-      }
-      const ranked = vectors.searchSync(query.vector, limit, {
-        allowed_item_ids: allowedItemIds,
-        index_version: activeVersion,
+      const ranked = await scanVectorsPaged(db, limits, {
+        vector: query.vector,
+        limit,
+        activeVersion,
+        filter: query.filter,
       });
       if (ranked.length === 0) return { hits: [] };
 

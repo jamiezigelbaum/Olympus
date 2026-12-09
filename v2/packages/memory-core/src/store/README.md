@@ -1,0 +1,4 @@
+# Store Design Notes
+
+- **Search by meaning (`vectors.ts`):** Vectors stay in `chunks.embedding` as the single holder and are scanned in `VECTOR_SCAN_PAGE_ROWS` (2,048) pages via `idx_chunks_vec_ver` cross-joined to `items` (checking active index version, live/non-Secret eligibility across all chunk members, and `ItemFilter` in SQL, yielding between pages); on 200,000 made-up 768-dim float32 vectors this took 1.71 s median warm (62.6 MB RSS, 4.6 ms `openStore`).
+- **Recorded re-chunk debt (`embed_rechunk_owed`):** Event-driven re-chunk debt from moved chunk members lives in its own `embed_rechunk_owed` table—written only by `trg_items_conv_move_owed_embed_au` and cleared only by the anchor's chunk write in `writeChunksForItem`—so coverage recomputations on `work_owed` never touch it while `nextPendingWork('embed')` and `setActiveIndexVersion` union both tables without duplicates.

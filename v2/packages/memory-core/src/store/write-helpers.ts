@@ -25,7 +25,6 @@ import {
   resolveOwnRuleTier,
   resolveParentItemRuleTier,
 } from './rules.ts';
-import type { VectorOps } from './vectors.ts';
 
 export type DbItemRow = Omit<Item, 'is_from_me' | 'saved_at_estimated' | 'extract_partial'> & {
   readonly is_from_me: number;
@@ -156,7 +155,6 @@ export function propagateParentChanges(
   convId: string | null,
   folderIds: readonly string[],
   now: number,
-  vectorOps: VectorOps,
 ): void {
   const descendants = queryItemDescendants(db, rootId);
   if (descendants.length === 0) return;
@@ -195,7 +193,7 @@ export function propagateParentChanges(
     }
     if (desc.status === 'live') liveIds.push(desc.id);
   }
-  if (liveIds.length > 0) recomputeItems(db, liveIds, now, vectorOps);
+  if (liveIds.length > 0) recomputeItems(db, liveIds, now);
 }
 
 export interface TierResolutionResult {
