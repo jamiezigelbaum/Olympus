@@ -12,6 +12,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   // Lifecycle
   close: true,
   settleJournal: true,
+  placeOriginal: true,
   // Single write path
   upsertItem: true,
   recordJudgeVerdict: true,

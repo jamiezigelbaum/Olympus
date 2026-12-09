@@ -819,4 +819,11 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
     const noRecordSpend: 'recordSpend' extends keyof ConnectorContext ? never : true = true;
     expect(noRecordSpend).toBe(true);
   });
+
+  test('Amendment 37: Store.placeOriginal answers placed, not_wanted or failed', () => {
+    type Answer = Awaited<ReturnType<Store['placeOriginal']>>;
+    const answers: readonly Answer[] = ['placed', 'not_wanted', 'failed'];
+    expect(answers).toHaveLength(3);
+    expect(STORE_CONTRACT_METHODS).toContain('placeOriginal');
+  });
 });
