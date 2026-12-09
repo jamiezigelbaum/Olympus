@@ -64,7 +64,6 @@ export type SourceCostModel =
   | {
       readonly kind: 'metered';
       readonly bucket: string;
-      readonly estimated_microusd_per_item: number;
       readonly daily_cap_limit_name?: LimitName;
     };
 
@@ -248,12 +247,33 @@ export type ConnectorHttpOutcome =
   | 'transient'
   | 'item_bad';
 
+/** What a provider billed for one request, read from its answer (L0 Amendment 34). */
+export interface ConnectorBilled {
+  readonly units: number;
+  readonly cost_microusd: number;
+}
+
+/**
+ * A metered request's price (L0 Amendment 34). `max_cost_microusd`: the most the request can cost,
+ * said before it is sent (0 for a call the provider does not bill). `billed`: the pure function
+ * that reads what the provider billed from an `ok` answer; required when the maximum is above 0.
+ * The bucket is the part's, from its cost model; a request names none.
+ */
+export interface ConnectorRequestSpend {
+  readonly max_cost_microusd: number;
+  readonly billed?: (
+    res: Extract<ConnectorHttpResponse, { readonly outcome: 'ok' }>,
+  ) => ConnectorBilled;
+}
+
 export interface ConnectorHttpRequest {
   readonly method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   readonly url: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string | Uint8Array;
   readonly signal?: AbortSignal;
+  /** Required on a request of a metered part (L0 Amendment 34); see `ConnectorContext.http`. */
+  readonly spend?: ConnectorRequestSpend;
 }
 
 export type ConnectorHttpResponse =
@@ -273,12 +293,6 @@ export type ConnectorHttpResponse =
     }
   | { readonly outcome: 'transient'; readonly status: number | null; readonly message: string }
   | { readonly outcome: 'item_bad'; readonly status: number; readonly message: string };
-
-export interface ConnectorSpendInput {
-  readonly bucket: string;
-  readonly cost_microusd: number;
-  readonly units: number;
-}
 
 /** Encrypted per-account state store exposed ONLY to `custom_session` connectors (freeze review B.4). */
 export interface CustomSessionStore {
@@ -302,7 +316,11 @@ export interface ConnectorLocalEntry {
 }
 
 export type ConnectorLocalFailure =
-  /** Not there, not that kind, a path the folder does not hold, or an action the helper does not have. */
+  /**
+   * Not there, not that kind, a path the folder does not hold, an action the helper does not
+   * have, a `list` of anything but the hand-over, or a `read` of a file above
+   * `EXTRACT_MAX_FILE_BYTES` (L0 Amendment 35).
+   */
   | { readonly outcome: 'item_bad'; readonly message: string }
   /** Could not be read or run now. */
   | { readonly outcome: 'transient'; readonly message: string };
@@ -340,15 +358,18 @@ export type ConnectorHelperRunResult =
  *   after that `emit` returns removes each media file those records named and then the record
  *   file. It keeps no position inside a file, and nothing may depend on reading a file again
  *   after its removal.
- * - `rel` is a relative path with `/` between segments. The empty string is the folder itself and
- *   is valid for `list` only. A leading `/`, a `..` or `.` segment, an empty segment, a backslash
+ * - `rel` is a relative path with `/` between segments. A leading `/`, a `..` or `.` segment, an empty segment, a backslash
  *   or a NUL makes the call `item_bad` before the disk is touched. One function decides this,
  *   `checkLocalRelPath`, and every implementation calls it.
  * - A target is used only when its real path lies inside the folder's real path, which is worked
  *   out once when the context is made. A link is listed as `other` and is never followed, by
  *   `list` or by `read`.
- * - `list` returns one directory's entries, sorted by name in byte order. It does not descend.
- * - `read` returns a whole regular file.
+ * - `list` answers for the descriptor's `handover` directory only: `rel` must equal `handover`.
+ *   Any other `rel`, the empty string included, is `item_bad` before the disk is touched
+ *   (L0 Amendment 35). It returns that directory's entries, sorted by name in byte order, and
+ *   does not descend.
+ * - `read` returns a whole regular file of at most `EXTRACT_MAX_FILE_BYTES`. A larger one is
+ *   `item_bad`, decided from its size before a byte is read, never cut (L0 Amendment 35).
  * - `remove` unlinks one regular file inside the hand-over: `rel` must lie under the descriptor's
  *   `handover`, at least one segment deeper, decided by one function, `localRelInside`. Anywhere
  *   else in the helper's folder is `item_bad` and nothing is removed. A directory, a link or
@@ -409,12 +430,27 @@ export interface ConnectorContext {
    * - The sign-in addresses in `SourceAuthSpec` (`authUrl`, `tokenUrl`, `revocationUrl`) are the
    *   spine's own requests and are not in this list.
    * - One pure function decides origin and signing eligibility: `checkConnectorUrl`.
+   *
+   * Spend (L0 Amendment 34). What is recorded for a bucket and day never passes its cap:
+   * - A request of a metered part carries `spend`; one that does not, or whose maximum is above 0
+   *   with no `billed`, is answered `item_bad` before anything is sent.
+   * - It is sent only while recorded plus held plus its own maximum is no more than the day's cap;
+   *   otherwise it is answered `rate_limited` ("Daily spend cap reached") before anything is sent.
+   *   The maximum is held from that check until the request ends.
+   * - The hold ends once, where the request ends, in one step with the booking, and no other
+   *   request of the bucket comes between: an `ok` answer handed to the connector books what
+   *   `billed` says; an answer with a success status whose body the spine refused (over the size
+   *   cap), or a `billed` that throws or gives anything but two whole numbers of 0 or more, books
+   *   the maximum; no answer, or the provider's own error status, books nothing.
+   * - No hold lives between requests and none is ended at a sync's end. The connector has no
+   *   second call that books. The freshness check reads recorded plus held.
+   * - Accepted: a provider that bills above the stated maximum is booked what `billed` says; a
+   *   kill between an answer and its booking loses that one request's spend.
    */
   http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
   getCursor(): Promise<Readonly<Record<string, unknown>>>;
   isKnownExternalId(externalId: string): Promise<boolean>;
   emit(batch: NormalizedBatch): Promise<{ readonly accepted: number }>;
-  recordSpend(entry: ConnectorSpendInput): Promise<void>;
   /** Provided by the spine ONLY when `descriptor.auth.kind === 'custom_session'`; undefined otherwise. */
   readonly sessionStore?: CustomSessionStore;
   /** Provided by the spine ONLY when the descriptor declares `local`; undefined otherwise. */

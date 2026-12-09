@@ -12,13 +12,14 @@ import {
   type Connector,
   type ConnectorContext,
   type ConnectorHelperRunResult,
+  type ConnectorBilled,
   type ConnectorHttpRequest,
+  type ConnectorRequestSpend,
   type ConnectorHttpResponse,
   type ConnectorLocal,
   type ConnectorLocalListResult,
   type ConnectorLocalReadResult,
   type ConnectorLocalRemoveResult,
-  type ConnectorSpendInput,
   type ConnectorSyncResult,
   type CustomSessionContext,
   type CustomSessionStore,
@@ -105,10 +106,27 @@ export interface ScriptedConnectorContextHandle {
   readonly ctx: ConnectorContext;
   readonly emittedBatches: NormalizedBatch[];
   readonly committedCursors: Readonly<Record<string, unknown>>[];
-  readonly spendRecords: ConnectorSpendInput[];
+  /** What the scripted `http` booked by Amendment 34's rule (ok answers with `spend`). */
+  readonly spendRecords: ConnectorBilled[];
   readonly httpCalls: ConnectorHttpRequest[];
   readonly localCalls: ScriptedConnectorLocalCall[];
   readonly sessionData?: Map<string, string>;
+}
+
+/** Amendment 34's booking for an `ok` answer: what `billed` says, or the maximum when it fails. */
+function scriptedBilled(
+  spend: ConnectorRequestSpend,
+  res: Extract<ConnectorHttpResponse, { readonly outcome: 'ok' }>,
+): ConnectorBilled {
+  const max: ConnectorBilled = { units: 0, cost_microusd: spend.max_cost_microusd };
+  if (!spend.billed) return max;
+  try {
+    const b = spend.billed(res);
+    const whole = (n: unknown): boolean => Number.isInteger(n) && (n as number) >= 0;
+    return whole(b.units) && whole(b.cost_microusd) ? b : max;
+  } catch {
+    return max;
+  }
 }
 
 export function createScriptedConnectorContext(
@@ -117,7 +135,7 @@ export function createScriptedConnectorContext(
 ): ScriptedConnectorContextHandle {
   const emittedBatches: NormalizedBatch[] = [];
   const committedCursors: Readonly<Record<string, unknown>>[] = [];
-  const spendRecords: ConnectorSpendInput[] = [];
+  const spendRecords: ConnectorBilled[] = [];
   const httpCalls: ConnectorHttpRequest[] = [];
   const localCalls: ScriptedConnectorLocalCall[] = [];
   const localCallEmitCounts: number[] = [];
@@ -157,9 +175,15 @@ export function createScriptedConnectorContext(
     local = {
       async list(rel: string): Promise<ConnectorLocalListResult> {
         recordLocal({ kind: 'list', arg: rel });
-        const reason = checkLocalRelPath(rel, true);
+        const reason = checkLocalRelPath(rel, false);
         if (reason !== null) {
           return { outcome: 'item_bad', message: reason };
+        }
+        if (rel !== handover) {
+          return {
+            outcome: 'item_bad',
+            message: `local list answers for handover "${handover}" only (Amendment 35)`,
+          };
         }
         if (!handler?.list) {
           return { outcome: 'item_bad', message: 'no local list handler configured' };
@@ -231,15 +255,14 @@ export function createScriptedConnectorContext(
       }
       const index = httpCalls.length;
       httpCalls.push(prepared.request);
-      if (options.httpHandler) {
-        return await options.httpHandler(prepared.request, index);
+      const res: ConnectorHttpResponse = options.httpHandler
+        ? await options.httpHandler(prepared.request, index)
+        : { outcome: 'ok', status: 200, headers: {}, bodyText: '{}' };
+      const spend = prepared.request.spend;
+      if (spend && res.outcome === 'ok') {
+        spendRecords.push(scriptedBilled(spend, res));
       }
-      return {
-        outcome: 'ok',
-        status: 200,
-        headers: {},
-        bodyText: '{}',
-      };
+      return res;
     },
     async getCursor(): Promise<Readonly<Record<string, unknown>>> {
       return currentCursor;
@@ -258,9 +281,6 @@ export function createScriptedConnectorContext(
         committedCursors.push(batch.cursor);
       }
       return { accepted: batch.items.length };
-    },
-    async recordSpend(entry: ConnectorSpendInput): Promise<void> {
-      spendRecords.push(entry);
     },
     ...(sessionStore ? { sessionStore } : {}),
     ...(local ? { local } : {}),

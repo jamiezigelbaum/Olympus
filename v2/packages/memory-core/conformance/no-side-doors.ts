@@ -42,6 +42,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   listAccounts: true,
   updateAccountHealth: true,
   upsertConversation: true,
+  findConversation: true,
   upsertFolder: true,
   upsertPerson: true,
   upsertIdentity: true,
