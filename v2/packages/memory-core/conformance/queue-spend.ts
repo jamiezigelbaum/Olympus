@@ -107,7 +107,7 @@ async function runMetered(
         },
       };
       const queue = harness.createQueue(
-        helpers.buildDeps(harness, {
+        helpers.buildDeps(harness, dir, {
           connectors: [connector],
           sortStage: {
             async sort() {

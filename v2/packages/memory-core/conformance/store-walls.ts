@@ -13,6 +13,7 @@ import {
 } from '../src/types.ts';
 import { makeEmbeddedChunk } from './store-isolation.ts';
 import type { StoreFactory, StoreFactoryOptions } from './store.ts';
+import { allOwnerRules } from './owner-rules-pages.ts';
 
 export interface StoreWallsHelpers {
   readonly makeStore: StoreFactory;
@@ -300,7 +301,7 @@ export function registerStoreWallsConformance(helpers: StoreWallsHelpers): void 
           expect(typeof upsertRes.change_id).toBe('string');
           expect(upsertRes.change_id!.length).toBeGreaterThan(0);
 
-          const rulesAfterUpsert = await store.listOwnerRules({
+          const rulesAfterUpsert = await allOwnerRules(store, {
             target_kind: 'folder',
             target_id: folder.id,
           });
@@ -323,7 +324,7 @@ export function registerStoreWallsConformance(helpers: StoreWallsHelpers): void 
           expect(undo1.affected_item_count).toBeGreaterThanOrEqual(1);
 
           expect(
-            await store.listOwnerRules({ target_kind: 'folder', target_id: folder.id }),
+            await allOwnerRules(store, { target_kind: 'folder', target_id: folder.id }),
           ).toHaveLength(0);
           const restoredItem = await store.getItem(privateScope, item.item_id);
           expect(restoredItem?.tier).toBe(LEVEL_PRIVATE);

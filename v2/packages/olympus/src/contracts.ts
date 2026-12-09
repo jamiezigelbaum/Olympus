@@ -1,4 +1,5 @@
-// Internal contracts between modules inside `@olympus/olympus` (freeze review A.7, Amendment 11).
+// Internal contracts between modules inside `@olympus/olympus`
+// (freeze review A.7, Amendments 11, 43).
 // Holds types and the one `EngineApiError` class — no other implementation.
 //
 // `olympus/src/privacy/` (lane L13) resolves what an owner rule means and calls
@@ -21,6 +22,7 @@ import type {
   ReadScope,
   SearchInput,
   SearchResult,
+  Store,
   SurfaceTokenRecord,
   TurnFacts,
   VerbOutcome,
@@ -104,12 +106,12 @@ export interface GateCaller {
  * Seam between the engine (caller) and `olympus/src/gate/` (lane L12, implementer).
  * The engine calls `Gate` and nothing else on an owner-facing route.
  *
- * Rules (Amendment 11):
+ * Rules (Amendments 11, 43):
  * - Every method takes the caller, and no method returns owner data without one.
  * - The gate is the one place that decides who the owner is and whether a tap came with a request;
  *   `CallerContext` is built inside it.
- * - A caller who is not the owner gets each method's empty answer (no items, no approvals, `null`),
- *   never an error that tells "not allowed" from "nothing there".
+ * - A caller who is not the owner gets each method's empty answer (no items, no approvals, empty
+ *   list, `null`), never an error that tells "not allowed" from "nothing there".
  * - The gate does not take the verbs per call; it is built with them.
  */
 export interface Gate {
@@ -174,19 +176,62 @@ export interface Gate {
     deliveryId: string,
     ack: DeliveryAckRequest,
   ): Promise<DeliveryAckResponse>;
+  /**
+   * Items that need the owner's attention for `/v1/status` (Amendment 43).
+   * Answered only to the owner like every owner-facing answer; any other caller gets an empty
+   * list.
+   */
+  needsYou(caller: GateCaller): Promise<readonly NeedsYouItem[]>;
 }
 
-/** Dependencies the engine hands to `GateModule.createGate` when building the gate. */
+/**
+ * Dependencies the engine hands to `GateModule.createGate` when building the gate
+ * (Amendments 11, 43).
+ */
 export interface GateEngineDeps {
+  readonly store: Store;
+  readonly dataDir: string;
+  readonly dashboardBaseUrl: string;
   readonly verbs: Verbs;
   readonly policy: PolicyReader;
-  /** The engine's own settings: status, doctor, the dashboard link, limits, policy, secure-agent tokens. */
-  readonly settings: ManageExecutor;
+  /**
+   * All management executors, made by the engine from its made parts: the engine's own settings
+   * executor (status, doctor, the dashboard link, limits, policy, secure-agent tokens) as one
+   * entry alongside the other lanes' executors.
+   */
+  readonly executors: readonly ManageExecutor[];
   readonly limits: Limits;
   readonly nowMs: () => number;
 }
 
-/** Startup seam implemented by `olympus/src/gate/` (lane L12) to mint the engine's one background scope and create `Gate`. */
+/**
+ * Startup seam implemented by `olympus/src/gate/` (lane L12) to mint the engine's one background
+ * scope and create `Gate`.
+ *
+ * Engine startup order (Amendment 43):
+ * - Nothing the engine is handed is built before the engine has loaded its limits, and nothing is
+ *   built on first use.
+ * - Every part that needs the limits, the store, the models, the queue, or the gate is handed to
+ *   the engine as a function of them.
+ * - The daemon calls each function once, in one written order:
+ *   1. limits
+ *   2. credentials
+ *   3. store
+ *   4. models (with the spend ledger over the store)
+ *   5. the background scope (`mintEngineBackgroundReadScope`)
+ *   6. extractors
+ *   7. queue
+ *   8. verbs
+ *   9. settings
+ *   10. executors
+ *   11. gate (`createGate`)
+ *   12. ingest handler
+ *   13. status parts
+ * - A function that throws stops the start.
+ * - One engine for a folder in one process: a second start on a folder this process already runs
+ *   is refused with the same typed message as the folder's hold (`data_folder_locked`); the claim
+ *   ends at `stop`.
+ */
 export interface GateModule {
   /** Minted once, before the queue is built. */
   mintEngineBackgroundReadScope(): ReadScope;
@@ -274,10 +319,9 @@ export type {
   IngestResponse,
 } from '@olympus/memory-core';
 
-/** Seam for `/v1/status` projections not owned by `Queue.status()` or `ModelRouter`. */
+/** Seam for `/v1/status` projections not owned by `Queue.status()`, `ModelRouter`, or `Gate`. */
 export interface StatusParts {
   sources(): Promise<readonly StatusSourceEntry[]>;
-  needsYou(): Promise<readonly NeedsYouItem[]>;
   spending(): Promise<readonly StatusSpendingEntry[]>;
   downloadingModels(): Promise<number>;
   estimatedRemainingMs(): Promise<number | null>;

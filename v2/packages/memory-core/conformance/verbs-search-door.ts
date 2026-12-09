@@ -270,7 +270,7 @@ export function registerVerbsSearchDoorConformance(makeVerbs: VerbsFactory): voi
             value_norm: 'alice.m@example.test',
             display_name: 'Alice Merriweather',
             name_source: 'contact',
-            link_reason: 'seed',
+            link_reason: 'explicit_link',
             source: VERBS_A26_SOURCE,
           });
           const bobIdentity = await store.upsertIdentity({
@@ -279,7 +279,7 @@ export function registerVerbsSearchDoorConformance(makeVerbs: VerbsFactory): voi
             value_norm: 'bob.p@example.test',
             display_name: 'Bob Park',
             name_source: 'contact',
-            link_reason: 'seed',
+            link_reason: 'explicit_link',
             source: VERBS_A26_SOURCE,
           });
 

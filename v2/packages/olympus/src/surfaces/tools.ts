@@ -216,7 +216,7 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
       sample_labelled: fieldSpec([], ['sample_size']),
       list_rules: fieldSpec(
         [],
-        ['target_kind', 'target', 'target_id'],
+        ['target_kind', 'target', 'target_id', 'limit', 'cursor'],
         [pair('target', 'target_id', false)],
       ),
     }),
