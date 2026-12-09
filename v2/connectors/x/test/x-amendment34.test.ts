@@ -68,6 +68,7 @@ async function syncArchive() {
     const run = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
       http: signedHttp,
+      initialCursor: { lookup_ids: [fixture.folderOnly.id, fixture.unavailableId] },
       httpHandler: (req) => {
         const path = new URL(req.url).pathname;
         const reply =

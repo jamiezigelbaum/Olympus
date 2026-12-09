@@ -70,7 +70,13 @@ async function firstSync() {
   });
   expect((await source.sync(run.ctx)).outcome).toBe('ok');
   const items = run.emittedBatches.flatMap((batch) => batch.items);
-  const bookmark = items.find((item) => item.folder_external_ids?.includes(firstFolder.id));
+  const firstFolderIds = new Set(
+    run.emittedBatches
+      .flatMap((batch) => batch.folder_members ?? [])
+      .filter((entry) => entry.folder_external_id === firstFolder.id)
+      .flatMap((entry) => entry.item_external_ids),
+  );
+  const bookmark = items.find((item) => firstFolderIds.has(item.external_id));
   if (!bookmark) {
     throw new Error('The archive replay must yield a bookmark in the first folder');
   }
@@ -106,24 +112,22 @@ test('N1: a folder page with HTTP 200 and errors reports failure and keeps membe
   });
 
   const result = await source.sync({ ...run.ctx, nowMs: () => refreshAt });
-  const memberships = run.emittedBatches
-    .flatMap((batch) => batch.items)
-    .filter((item) => item.external_id === bookmark.external_id)
-    .flatMap((item) => (item.folder_external_ids === undefined ? [] : [item.folder_external_ids]));
+  const clearedFirstFolder = run.emittedBatches
+    .flatMap((batch) => batch.folder_members ?? [])
+    .some((entry) => entry.folder_external_id === firstFolder.id && entry.last);
   expect({
     outcome: result.outcome,
     reportedError: Boolean(result.message),
-    folders: memberships.at(-1) ?? bookmark.folder_external_ids,
-  }).toEqual({ outcome: 'item_bad', reportedError: true, folders: bookmark.folder_external_ids });
+    clearedFirstFolder,
+  }).toEqual({ outcome: 'item_bad', reportedError: true, clearedFirstFolder: false });
 });
 
-test('N2: joining a folder keeps the stored save date missing from known_saved_at', async () => {
+test('N2: joining a folder keeps the stored save date without item rewrites', async () => {
   const { bookmark, cursor, knownExternalIds, refreshAt } = await firstSync();
-  const { known_saved_at: _missingSavedDates, ...cursorWithoutSavedDates } = cursor;
   const run = createScriptedConnectorContext('x', {
     partId: 'bookmarks',
     http: source.descriptor.http,
-    initialCursor: cursorWithoutSavedDates,
+    initialCursor: cursor,
     knownExternalIds,
     httpHandler: (req) => {
       if (new URL(req.url).pathname === folderPath(secondFolder.id)) {
@@ -134,12 +138,15 @@ test('N2: joining a folder keeps the stored save date missing from known_saved_a
   });
 
   expect((await source.sync({ ...run.ctx, nowMs: () => refreshAt })).outcome).toBe('ok');
-  const update = run.emittedBatches
+  const rewritten = run.emittedBatches
     .flatMap((batch) => batch.items)
     .find((item) => item.external_id === bookmark.external_id);
-  expect(update?.folder_external_ids).toContain(secondFolder.id);
-  // Compare the connector's proposed date with the original date from the first sync.
-  expect(update?.saved_at ?? bookmark.saved_at).toBe(bookmark.saved_at);
+  const joined = run.emittedBatches
+    .flatMap((batch) => batch.folder_members ?? [])
+    .find((entry) => entry.folder_external_id === secondFolder.id && entry.last);
+  expect(rewritten).toBeUndefined();
+  expect(joined?.item_external_ids).toContain(bookmark.external_id);
+  expect(bookmark.saved_at_estimated).toBe(true);
 });
 
 test('N3: GET /2/users/me records spend at the published user-read price', async () => {

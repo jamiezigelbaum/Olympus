@@ -12,6 +12,7 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
   - Client auth: HTTP Basic header (`clientAuth: 'header'`) for confidential X apps, PKCE
     required (`pkce: true`).
   - Scopes (matching v1): `tweet.read`, `users.read`, `bookmark.read`, `offline.access`.
+  - **Signed HTTP host (Amendment 21):** `http: { signed: ['https://api.x.com'] }`.
   - **Refresh-token rotation quirk:** X rotates refresh tokens on every refresh; a concurrent
     refresh revokes the live session. The spine's per-account refresh lock prevents races,
     and the connector never handles credentials.
@@ -19,60 +20,79 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
   immutable numeric user ID (`data.id`) used in all `/2/users/{id}/...` paths. Cached in
   `cursor.user_id` after first resolution.
 
-## Endpoints, Provider Caps, and Paging
+## Endpoints, Provider Caps, and the Membership Door (Amendment 38)
 - **Provider page and lookup maximum (`X_API_MAX_RESULTS = 100`):** X API v2 caps
-  `max_results` at `100` on `GET /2/users/{id}/bookmarks` (range `1`–`100`) and
-  `GET /2/users/{id}/bookmarks/folders`, and caps `ids` at `100` comma-separated post IDs on
-  `GET /2/tweets` (X API v2 docs: `https://docs.x.com/x-api/bookmarks/get-bookmarks`,
-  `https://docs.x.com/x-api/posts/get-posts`). This is a provider fact, held as a named
-  constant in `src/index.ts` (not a limits row or descriptor field).
+  `max_results` at `100` on `GET /2/users/{id}/bookmarks` (range `1`–`100`),
+  `GET /2/users/{id}/bookmarks/folders`, and
+  `GET /2/users/{id}/bookmarks/folders/{folder_id}`, and caps `ids` at `100` comma-separated
+  post IDs on `GET /2/tweets` (X API v2 docs: `https://docs.x.com/x-api/bookmarks/get-bookmarks`,
+  `https://docs.x.com/x-api/posts/get-posts`). Held as a named constant in `src/index.ts`.
 - **Bookmarks list:** `GET /2/users/{id}/bookmarks` (`max_results` up to `100`, forward
   paging via `meta.next_token` -> `pagination_token`). Bookmarks do **not** support
   `since_id`, so incremental sync stops paging once `ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS`
   (default `5`) contiguous known external IDs are seen.
-- **Bookmark folders:** `GET /2/users/{id}/bookmarks/folders` (`max_results` up to `100`,
-  paginated) lists `{ id, name }`.
-- **Folder memberships:** `GET /2/users/{id}/bookmarks/folders/{folder_id}` (paginated)
-  returns post IDs only (no tweet fields). Synced on first run and then once per
-  `ctx.limits.SYNC_INTERVAL_DAILY_MS` (default 24 h) so `on_ask` head checks stay cheap. Any
-  HTTP error (including `item_bad` / 400) or HTTP 200 payload containing a non-empty `errors[]`
-  array on a folder or folder-membership page fails the folder refresh and reports `item_bad`
-  rather than clearing existing memberships.
-- **Post lookup (dead-stub / folder-only recovery):** `GET /2/tweets?ids=...` (up to `100`
-  IDs) resolves unseen or changed folder IDs and surfaces unavailable posts in `errors[]`.
+- **Folder catalog:** `GET /2/users/{id}/bookmarks/folders` (`max_results` up to `100`,
+  paginated) lists `{ id, name }` and emits `NormalizedFolder` rows (`grouping_kind: 'folder'`).
+  Synced on first run and then once per `ctx.limits.SYNC_INTERVAL_DAILY_MS` (default 24 h) so
+  `on_ask` head checks stay cheap. The folder list is user configuration and is held whole in
+  `cursor.known_folder_ids`.
+- **Folder membership door (`NormalizedBatch.folder_members`, Amendment 38):**
+  `GET /2/users/{id}/bookmarks/folders/{folder_id}` sends `max_results` equal to the
+  connector's page size and returns post IDs only (no tweet fields). Membership changes send
+  **no item writes** and trigger **no `/2/tweets` lookups**. Each membership page emits
+  `NormalizedFolderMembers` entries (`{ folder_external_id, part: 'bookmarks',
+  item_external_ids, listing, last }`, chunked to `ctx.limits.PUSH_BATCH_MAX_ITEMS`) stamped
+  with a fresh pass-wide `listing` UUID. `last: true` is sent only on a folder's final page,
+  so the store removes un-stamped memberships in one set write. Removed folders (present in
+  `known_folder_ids`, absent from the fresh catalog) are cleared at pass completion with an
+  empty `last: true` entry without querying their deleted ID. Any HTTP error (including
+  `item_bad` / 400), HTTP 200 payload with non-empty `errors[]`, or worker kill between pages
+  stops before emitting `last: true`, leaving existing memberships intact until a resumed or
+  retried pass finishes.
+- **Explicit post lookup (`GET /2/tweets?ids=...`):** Runs only when posts are explicitly
+  asked for by ID via `cursor.lookup_ids`, never for folder memberships. Requests are bounded
+  by the exported named constant `X_LOOKUP_BATCH_SIZE = 10` (holding at most $0.05 per call,
+  1/10 of the $0.50 daily cap).
+- **O(1) cursor (rule 8):** The cursor holds only `user_id`, `high_water_ms`,
+  `folders_synced_at`, `known_folder_ids` (configuration), an in-progress bookmark walk
+  (`phase`, `walk_anchor_ms`, `walk_offset`, `emitted_in_walk`, `next_token`,
+  `consecutive_known`), an in-progress folder pass (`next_folder_ids`, `folder_index`,
+  `folder_token`, `folder_listing`), and remaining explicit `lookup_ids`. Nothing in the
+  cursor or in memory is keyed by a bookmark or grows with bookmark or membership count.
 
-## Rate Limits and Pay-Per-Use Pricing
+## Rate Limits and Pay-Per-Use Pricing (Amendment 34)
 - **Rate limits (`https://docs.x.com/x-api/fundamentals/rate-limits`):** 15-minute per-user
   windows: **180 req/15 min** on `/2/users/{id}/bookmarks` and **50 req/15 min** per folder
   endpoint (`/2/users/{id}/bookmarks/folders` and `/2/users/{id}/bookmarks/folders/{folder_id}`;
   headers `x-rate-limit-limit`, `x-rate-limit-remaining`, `x-rate-limit-reset`). On
   `rate_limited` (429) or `auth_expired` (401), the connector stops and returns that typed
-  outcome; completed pages already emitted persist `phase`, `next_token`, `walk_anchor_ms`,
-  `walk_offset`, `lookup_ids`, and pending folder deltas in the cursor for lossless resume.
-- **Pricing (`https://docs.x.com/x-api/getting-started/pricing`, Plan P7 / R3 / R34):**
-  Each call is priced by kind from `X_COST_MICROUSD_BY_CALL`:
-  - `owned_read`: owned-account bookmark and folder reads bill at **$0.001 per returned
-    resource** (`1_000` microUSD/resource).
-  - `post_lookup`: `GET /2/tweets?ids=...` lookups bill at the post-read rate of **$0.005 per
-    returned post** (`5_000` microUSD/post).
-  - `user_read`: `GET /2/users/me` bills at the user-read rate of **$0.010 per returned user**
-    (`10_000` microUSD/user; X omits `/2/users/me` from owned-account reads).
+  outcome; completed pages already emitted persist the active phase cursor for lossless resume.
+- **Per-request spend declaration (Amendment 34, `https://docs.x.com/x-api/getting-started/pricing`):**
+  Every paid request passes `spend: { max_cost_microusd, billed }` on `ctx.http(...)`. The
+  spine reserves `max_cost_microusd` against `X_BOOKMARKS_DAILY_CAP_MICROUSD` ($0.50/day in
+  `limits.ts`) before sending and settles actual `billed(res)` on `ok` responses. Call prices
+  from `X_COST_MICROUSD_BY_CALL`:
+  - `owned_read`: bookmarks, folder catalog, and folder membership pages declare
+    `max_cost_microusd = pageSize * 1_000` ($0.001/resource) and bill `data.length * 1_000`
+    (`0` on empty `data`).
+  - `post_lookup`: `GET /2/tweets?ids=...` declares `max_cost_microusd = chunk.length * 5_000`
+    ($0.005/post, <= $0.05 per call via `X_LOOKUP_BATCH_SIZE = 10`) and bills
+    `data.length * 5_000` (`0` when all requested IDs are unavailable in `errors[]`).
+  - `user_read`: `GET /2/users/me` declares `max_cost_microusd = 10_000` ($0.010/user) and
+    bills `10_000` when a valid user is returned (`0` otherwise).
   X documents same-day UTC deduplication as a **soft guarantee**, so conservative spend
-  tracking accounts for every returned resource. Freshness is `on_ask` +
-  `SYNC_INTERVAL_DAILY_MS` (~$0.01/check + ~$0.01/day scheduled, <= $0.25/day typical). Every
-  paid call reports spend through `ctx.recordSpend`; the $0.50/day hard cap is
-  `X_BOOKMARKS_DAILY_CAP_MICROUSD` in `limits.ts`, enforced by the spine.
+  tracking bills every returned resource. Freshness is `on_ask` + `SYNC_INTERVAL_DAILY_MS`
+  (~$0.01/check + ~$0.01/day scheduled, <= $0.25/day typical).
 
-## Save Order, Folders, Dead Stubs, and Rich Fields
-- **Monotonic `saved_at`:** X returns bookmarks in reverse bookmark-save order (newest saved
-  first) and omits any `bookmarked_at` field. For newly discovered bookmarks, the connector
-  assigns strictly decreasing millisecond timestamps `walk_anchor_ms - walk_offset`
-  (`saved_at_estimated: false`), advancing `walk_anchor_ms` past `high_water_ms` on new syncs
-  so live save order is preserved across pages and incremental runs. Already-known bookmarks
-  re-emitted for folder membership changes keep their original `saved_at` from `known_saved_at`
-  (never bumped to the new walk's anchor or rewritten); if the stored date is absent from
-  `known_saved_at`, `saved_at` is omitted so the store keeps its stored date. `authored_at`
-  holds `Date.parse(created_at)`.
+## Save Order, Dead Stubs, and Rich Fields
+- **Estimated monotonic `saved_at` (Amendment 38):** X returns bookmarks in reverse
+  bookmark-save order (newest saved first) and omits any `bookmarked_at` field. Every emitted
+  item carries `saved_at = walk_anchor_ms - walk_offset` with **`saved_at_estimated: true`**,
+  advancing `walk_anchor_ms` past `high_water_ms` on new syncs so save order is preserved
+  across pages and incremental runs. Under Amendment 38, a write with
+  `saved_at_estimated: true` never replaces the save date of an item the store already holds,
+  and an item write omitting `folder_external_ids` leaves its folders untouched.
+  `authored_at` holds `Date.parse(created_at)`.
 - **Dead stubs -> tombstones:** Deleted, suspended, or protected posts either arrive as empty
   stub rows (no text, no media, no quoted post) or appear in `errors[]` (`resource-not-found`
   / `not-authorized-for-resource`, excluding expansion errors on `referenced_tweets.id`,
@@ -81,12 +101,10 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
 - **Rich fields for asks:** Requests `tweet.fields`, `expansions`, `user.fields`, and
   `media.fields` for full text (`note_tweet.text`), expanded links (`unwound_url ??
   expanded_url` on post and quoted post), quoted posts (`includes.tweets` + `includes.users`,
-  setting `sender.quoted_author`), author identities (`sender.identities` with `handle` and
-  `provider_id`, `display_name`, and `is_from_me`), and `folder_external_ids` +
-  `NormalizedFolder` rows (`grouping_kind: 'folder'`).
+  setting `sender.quoted_author`), and author identities (`sender.identities` with `handle` and
+  `provider_id`, `display_name`, and `is_from_me`).
 
 ## Size Note
-Connector `src/` is split into `descriptor.ts` (declarative metadata and call-kind price
-table), `normalize.ts` (X API v2 payload parsing and rich normalization), and `index.ts`
-(paging, monotonic `saved_at`, daily folder refresh, spend reporting, and error propagation),
-against the 400-line soft target and 600-line ceiling.
+Connector `src/` is split into `index.ts` (descriptor, price table, HTTP/Amendment 34 spend,
+paging, Amendment 38 folder membership door, and explicit lookups) and `normalize.ts` (X API
+v2 payload parsing and rich normalization), under the 400-line target.

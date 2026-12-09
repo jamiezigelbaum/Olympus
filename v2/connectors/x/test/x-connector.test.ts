@@ -251,7 +251,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const connector = createXConnector({ pageSize: 2 });
     const handler = makeLhReplayHandler(lhFixture, { includeRateLimitOnFirstPage2: true });
 
-    // Pass 1: fetches /users/me, folders, memberships, bookmarks page 1, then hits 429 on page 2.
+    // Pass 1: fetches /users/me and bookmarks page 1, then hits 429 on page 2.
     const run1 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
       http: X_SOURCE_DESCRIPTOR.http,
@@ -262,17 +262,13 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     expect(res1.items_emitted).toBe(2);
     expect(res1.retry_after_ms).toBe(DEFAULT_LIMITS.WORK_RETRY_BASE_MS);
     expect(run1.emittedBatches).toHaveLength(1);
-    expect(run1.emittedBatches[0]!.folders).toHaveLength(3);
-    expect(run1.emittedBatches[0]!.folders!.map((f) => f.name)).toEqual(
-      X_FOLDERS.map((f) => f.name),
-    );
     expect(run1.emittedBatches[0]!.done).toBe(false);
 
     const pausedCursor = await run1.ctx.getCursor();
     expect(pausedCursor.next_token).toBe('bm-p2');
     expect(pausedCursor.user_id).toBe(lhFixture.user_id);
 
-    // Pass 2: resumes from committed cursor without re-fetching /users/me or folders.
+    // Pass 2: resumes bookmarks page 2 without re-fetching /users/me, then runs the folder pass.
     const run2 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
       http: X_SOURCE_DESCRIPTOR.http,
@@ -282,15 +278,19 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const res2 = await connector.sync(run2.ctx);
     expect(res2.outcome).toBe('ok');
     expect(res2.items_emitted).toBe(2);
-    expect(run2.httpCalls).toHaveLength(1);
     expect(new URL(run2.httpCalls[0]!.url).pathname).toBe(
       `/2/users/${lhFixture.user_id}/bookmarks`,
     );
     expect(new URL(run2.httpCalls[0]!.url).searchParams.get('pagination_token')).toBe('bm-p2');
+    expect(run2.httpCalls.some((c) => new URL(c.url).pathname === '/2/users/me')).toBe(false);
+    const emittedFolders = run2.emittedBatches.flatMap((b) => b.folders ?? []);
+    expect(emittedFolders).toHaveLength(3);
+    expect(emittedFolders.map((f) => f.name)).toEqual(X_FOLDERS.map((f) => f.name));
 
     const finalCursor = await run2.ctx.getCursor();
     expect(finalCursor.next_token).toBeUndefined();
-    expect(finalCursor.pending_folder_map).toBeUndefined();
+    expect(finalCursor.known_folder_map).toBeUndefined();
+    expect(finalCursor.known_saved_at).toBeUndefined();
     expect(typeof finalCursor.folders_synced_at).toBe('number');
     expect(typeof finalCursor.high_water_ms).toBe('number');
 
@@ -306,12 +306,13 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
       NormalizedItem,
     ];
 
-    // Monotonic save order preserved across pages AND across 429 resume.
+    // Monotonic save order preserved across pages AND across 429 resume (all estimated).
     expect(fresh.saved_at).toBeGreaterThan(recent.saved_at);
     expect(recent.saved_at).toBeGreaterThan(mayaChen.saved_at);
     expect(mayaChen.saved_at).toBeGreaterThan(mayaPatel.saved_at);
     for (const item of allItems) {
-      expect(item.saved_at_estimated).toBe(false);
+      expect(item.saved_at_estimated).toBe(true);
+      expect(item.folder_external_ids).toBeUndefined();
       expect(item.status).toBe('live');
       expect(item.body_text).not.toContain(FIXTURE_CFG.shortUrlBase);
     }
@@ -323,15 +324,19 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     );
     expect(JSON.stringify(fresh.metadata)).toContain('Spruce soundboard resonance plot');
 
-    // Quoted post + quoted links + quoted_author + folder membership preserved.
+    // Quoted post + quoted links + quoted_author + folder membership through folder_members door.
     expect(recent.body_text).toContain(PLANTED_FACTS.xRecentUrl);
     expect(recent.body_text).toContain('across four 1260 C firings');
     expect(recent.body_text).toContain(PLANTED_FACTS.xRecentQuoteUrl);
     expect(recent.sender?.quoted_author).toBe(`@${PEOPLE[3]!.xHandle}`);
-    expect(recent.folder_external_ids).toEqual(['xf-101']);
+    const xf101Members = run2.emittedBatches
+      .flatMap((b) => b.folder_members ?? [])
+      .filter((m) => m.folder_external_id === 'xf-101')
+      .flatMap((m) => m.item_external_ids);
+    expect(xf101Members).toContain(recent.external_id);
+    expect(xf101Members).toContain(mayaChen.external_id);
 
-    // Page-2 item keeps folder membership across 429 resume + author identity.
-    expect(mayaChen.folder_external_ids).toEqual(['xf-101']);
+    // Page-2 item author identity preserved across 429 resume.
     expect(mayaChen.body_text).toContain('alpha-case embrittlement');
     expect(mayaChen.sender?.is_from_me).toBe(false);
     expect(mayaChen.sender?.identities.map((i) => i.kind)).toEqual(['handle', 'provider_id']);
@@ -437,17 +442,18 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
       new URL(c.url).pathname.endsWith('/bookmarks/folders'),
     );
     expect(fetchedFolders).toBe(true);
-    expect(handle.emittedBatches[0]!.folders).toHaveLength(3);
+    expect(handle.emittedBatches.flatMap((b) => b.folders ?? [])).toHaveLength(3);
   });
 
   test('deleted post via /2/tweets and dead stub emit tombstones; expansion skip', async () => {
     const connector = createXConnector({ pageSize: 2 });
     const lhHandler = makeLhReplayHandler(lhFixture);
 
-    // 1. Folder references deleted ID 700000000000000000 -> /2/tweets lookup emits tombstone.
+    // 1. Explicit lookup for deleted ID 700000000000000000 -> /2/tweets lookup emits tombstone.
     const handle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
       http: X_SOURCE_DESCRIPTOR.http,
+      initialCursor: { user_id: lhFixture.user_id, lookup_ids: ['700000000000000000'] },
       httpHandler: (req) => {
         const url = new URL(req.url);
         if (url.pathname === `/2/users/${lhFixture.user_id}/bookmarks/folders/xf-101`) {
@@ -471,7 +477,12 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     expect(tombstone).toBeDefined();
     expect(tombstone!.status).toBe('deleted');
     expect(tombstone!.body_text).toBeNull();
-    expect(tombstone!.folder_external_ids).toEqual(['xf-101']);
+    expect(tombstone!.saved_at_estimated).toBe(true);
+    const xf101 = handle.emittedBatches
+      .flatMap((b) => b.folder_members ?? [])
+      .filter((m) => m.folder_external_id === 'xf-101')
+      .flatMap((m) => m.item_external_ids);
+    expect(xf101).toContain('700000000000000000');
 
     // 2. Empty dead-stub row emits tombstone; referenced_tweets.id expansion error does not.
     const stubHandle = createScriptedConnectorContext('x', {
@@ -730,22 +741,21 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     });
     const day2Res = await connector.sync({ ...day2.ctx, nowMs: () => day2Time });
     expect(day2Res.outcome).toBe('ok');
+    expect(day2Res.items_emitted).toBe(0);
+    expect(day2.httpCalls.some((c) => new URL(c.url).pathname === '/2/tweets')).toBe(false);
 
-    const day2ById = new Map(
-      day2.emittedBatches.flatMap((b) => b.items).map((i) => [i.external_id, i]),
-    );
-    expect(day2ById.has('910000000000000001')).toBe(false);
-
-    const updatedRecent = day2ById.get('910000000000000002');
-    expect(updatedRecent?.folder_external_ids).toEqual(['xf-101', 'xf-102']);
-    expect(updatedRecent?.saved_at).toBe(recentSavedAt);
-    expect(updatedRecent!.saved_at).toBeLessThan(freshSavedAt);
-
-    const updatedMayaPatel = day2ById.get('910000000000003100');
-    expect(updatedMayaPatel?.folder_external_ids).toEqual(['xf-101']);
-    expect(updatedMayaPatel?.saved_at).toBe(mayaPatelSavedAt);
-    expect(updatedMayaPatel!.saved_at).toBeLessThan(freshSavedAt);
-    expect(updatedMayaPatel!.saved_at).toBeLessThan(recentSavedAt);
+    const day2Members = day2.emittedBatches.flatMap((b) => b.folder_members ?? []);
+    const xf101 = day2Members.find((m) => m.folder_external_id === 'xf-101' && m.last);
+    const xf102 = day2Members.find((m) => m.folder_external_id === 'xf-102' && m.last);
+    expect(xf101?.item_external_ids).toEqual([
+      '910000000000000002',
+      '910000000000003000',
+      '910000000000003100',
+    ]);
+    expect(xf102?.item_external_ids).toEqual(['910000000000000002']);
+    expect(day1ById.get('910000000000003100')!.saved_at_estimated).toBe(true);
+    expect(mayaPatelSavedAt).toBeLessThan(recentSavedAt);
+    expect(recentSavedAt).toBeLessThan(freshSavedAt);
   });
 
   test('B9: HTTP 400 (item_bad) on folder page reports error and keeps memberships', async () => {
@@ -788,8 +798,13 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const day2Res = await connector.sync(day2.ctx);
     expect(day2Res.outcome).toBe('item_bad');
     expect(day2Res.items_emitted).toBe(0);
-    expect(day2.emittedBatches).toHaveLength(0);
-    expect((await day2.ctx.getCursor()).known_folder_map).toEqual(day1Cursor.known_folder_map);
+    expect(day2.emittedBatches.some((b) => b.done)).toBe(false);
+    expect(
+      day2.emittedBatches
+        .flatMap((b) => b.folder_members ?? [])
+        .some((m) => m.folder_external_id === 'xf-101' && m.last),
+    ).toBe(false);
+    expect((await day2.ctx.getCursor()).folders_synced_at).toBe(staleCursor.folders_synced_at);
 
     // Case 2: Page 1 of folder xf-101 returns 200 with next_token, page 2 returns HTTP 400.
     const day2Page2 = createScriptedConnectorContext('x', {
@@ -814,8 +829,13 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const page2Res = await connector.sync(day2Page2.ctx);
     expect(page2Res.outcome).toBe('item_bad');
     expect(page2Res.items_emitted).toBe(0);
-    expect(day2Page2.emittedBatches).toHaveLength(0);
-    expect((await day2Page2.ctx.getCursor()).known_folder_map).toEqual(day1Cursor.known_folder_map);
+    expect(day2Page2.emittedBatches.some((b) => b.done)).toBe(false);
+    const xf101Entries = day2Page2.emittedBatches
+      .flatMap((b) => b.folder_members ?? [])
+      .filter((m) => m.folder_external_id === 'xf-101');
+    expect(xf101Entries).toHaveLength(1);
+    expect(xf101Entries[0]!.last).toBe(false);
+    expect((await day2Page2.ctx.getCursor()).folders_synced_at).toBe(staleCursor.folders_synced_at);
   });
 
   test('B1: daily folder refresh reconciles additions/removals, skips unchanged', async () => {
@@ -884,25 +904,23 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
           });
         }
         if (url.pathname === '/2/tweets') {
-          const ids = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
-          return okJson({
-            data: ids.map((id) => ({ id, text: `Resolved ${id}`, author_id: 'xu-1' })),
-            includes: { users: [{ id: 'xu-1', name: 'José Álvarez', username: 'jose_alvarez' }] },
-          });
+          throw new Error('Must not call /2/tweets for folder membership reconciliation');
         }
         return baseHandler(req);
       },
     });
     const day2Res = await connector.sync(day2.ctx);
     expect(day2Res.outcome).toBe('ok');
+    expect(day2Res.items_emitted).toBe(0);
     expect(page2Fetched).toBe(false);
-    const byId = new Map(
-      day2.emittedBatches.flatMap((b) => b.items).map((i) => [i.external_id, i]),
-    );
-    expect(byId.get('910000000000000001')?.folder_external_ids).toEqual(['xf-101']);
-    expect(byId.get('k-deep-ai')?.folder_external_ids).toEqual(['xf-101']);
-    expect(byId.get('910000000000003000')?.folder_external_ids).toEqual([]);
-    expect(byId.has('910000000000000002')).toBe(false);
+    const day2Xf101 = day2.emittedBatches
+      .flatMap((b) => b.folder_members ?? [])
+      .find((m) => m.folder_external_id === 'xf-101' && m.last);
+    expect(day2Xf101?.item_external_ids).toEqual([
+      '910000000000000001',
+      '910000000000000002',
+      'k-deep-ai',
+    ]);
 
     // Day 3: daily refresh with no folder changes emits 0 items and makes 0 /2/tweets calls.
     const day2Cursor = await day2.ctx.getCursor();
@@ -951,20 +969,9 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const baseHandler = makeLhReplayHandler(lhFixture);
     let tweetsAttempt = 0;
 
-    // Folder xf-101 has 3 folder-only posts (2 chunks of 2); each chunk hits 429 once.
+    // Explicit lookup for 3 posts (2 chunks of 2); each chunk hits 429 once.
     const handler = (req: ConnectorHttpRequest): ConnectorHttpResponse => {
       const url = new URL(req.url);
-      if (url.pathname === `/2/users/${lhFixture.user_id}/bookmarks/folders/xf-101`) {
-        return okJson({
-          data: [
-            { id: '910000000000000002' },
-            { id: 'fold-only-1' },
-            { id: 'fold-only-2' },
-            { id: 'fold-only-3' },
-          ],
-          meta: { result_count: 4 },
-        });
-      }
       if (url.pathname === '/2/tweets') {
         tweetsAttempt += 1;
         const ids = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
@@ -977,17 +984,18 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
           };
         }
         return okJson({
-          data: ids.map((id) => ({ id, text: `Folder-only post ${id}`, author_id: 'xu-1' })),
+          data: ids.map((id) => ({ id, text: `Lookup post ${id}`, author_id: 'xu-1' })),
           includes: { users: [{ id: 'xu-1', name: 'José Álvarez', username: 'jose_alvarez' }] },
         });
       }
       return baseHandler(req);
     };
 
-    // Pass 1: completes bookmark walk (4 items), then hits 429 on /2/tweets chunk 1.
+    // Pass 1: completes bookmark walk (4 items) and folders, then hits 429 on /2/tweets chunk 1.
     const run1 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
       http: X_SOURCE_DESCRIPTOR.http,
+      initialCursor: { lookup_ids: ['fold-only-1', 'fold-only-2', 'fold-only-3'] },
       httpHandler: handler,
     });
     const res1 = await connector.sync(run1.ctx);
@@ -1010,7 +1018,6 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     expect(chunk1Items.map((i) => i.external_id)).toEqual(['fold-only-1', 'fold-only-2']);
     expect(chunk1Items[0]!.saved_at).toBeLessThan(lastWalkItem.saved_at);
     expect(chunk1Items[1]!.saved_at).toBeLessThan(chunk1Items[0]!.saved_at);
-    expect(chunk1Items[0]!.folder_external_ids).toEqual(['xf-101']);
 
     // Pass 3: resumes straight into /2/tweets chunk 2 and finishes with decreasing saved_at.
     const run3 = createScriptedConnectorContext('x', {
@@ -1027,7 +1034,6 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const chunk2Item = run3.emittedBatches.flatMap((b) => b.items)[0]!;
     expect(chunk2Item.external_id).toBe('fold-only-3');
     expect(chunk2Item.saved_at).toBeLessThan(chunk1Items[1]!.saved_at);
-    expect(chunk2Item.folder_external_ids).toEqual(['xf-101']);
     const doneCursor = await run3.ctx.getCursor();
     expect(doneCursor.lookup_ids).toBeUndefined();
     expect(doneCursor.phase).toBeUndefined();
