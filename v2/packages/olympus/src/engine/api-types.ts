@@ -31,7 +31,9 @@ import type {
   VerbOutcome,
 } from '@olympus/memory-core';
 
-export type { ApprovalDecisionChannel, AttachmentSummary, ItemFilter, ReadOrder };
+import type { SecureSendMode } from '../contracts.ts';
+
+export type { ApprovalDecisionChannel, AttachmentSummary, ItemFilter, ReadOrder, SecureSendMode };
 
 // --- Canonical /v1 route paths ---
 
@@ -114,8 +116,6 @@ export interface VerbAnswerRequest {
 export type VerbAnswerResponse = VerbOutcome<AnswerResult>;
 
 // --- /v1/manage/* (Plan 5.2: single tagged union for both Arm A and Arm B of M0 test 6) ---
-
-export type SecureSendMode = 'send_it' | 'ask_me_first';
 
 export type ManageStatusOp = {
   readonly action: 'status';
@@ -290,7 +290,8 @@ export type ApprovalKind =
   | 'continue_spending_cap'
   | 'raise_privacy_limit'
   | 'register_secure_agent'
-  | 'scheduled_job_grant';
+  | 'scheduled_job_grant'
+  | 'switch_to_send_it';
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
 
