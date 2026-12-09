@@ -5,7 +5,6 @@ import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
   LEVEL_SECURE,
-  MODEL_JOBS,
   type AnswerInput,
   type ConnectorRegistryView,
   type ItemFilter,
@@ -18,7 +17,6 @@ import {
   type ReadSpan,
   type ResolvedLimitEntry,
   type SearchInput,
-  type SyncMode,
 } from '@olympus/memory-core';
 import {
   ENGINE_V1_ROUTES,
@@ -108,16 +106,7 @@ const RULE_TARGET_KINDS: readonly OwnerRuleTargetKind[] = [
   'person',
   'item',
 ];
-const SYNC_MODES: readonly SyncMode[] = ['full', 'names_only', 'skip'];
-const MANAGE_ACTIONS: readonly ManageAction[] = [
-  'status',
-  'doctor',
-  'setup',
-  'privacy',
-  'people',
-  'models',
-  'undo',
-];
+const MANAGE_ACTIONS: readonly ManageAction[] = ['status', 'doctor', 'setup', 'privacy', 'undo'];
 const LEVEL_VALUES = [LEVEL_PRIVATE, LEVEL_SECURE, LEVEL_SECRET] as const;
 
 const scalar =
@@ -188,18 +177,10 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
       connect_source: fieldSpec(['source'], ['source', 'account_id']),
       disconnect_source: fieldSpec([], ['source', 'account_id']),
       sync_now: fieldSpec([], ['source', 'account_id']),
-      set_folder_sync_mode: fieldSpec(
-        ['sync_mode'],
-        ['folder', 'folder_id', 'sync_mode'],
-        [pair('folder', 'folder_id')],
-      ),
-      import_archive: fieldSpec(['archive_path'], ['archive_path', 'source']),
       open_dashboard_link: fieldSpec([]),
       set_limit: fieldSpec(['limit_name', 'limit_value']),
       set_policy: fieldSpec([], ['policy_prompt', 'secure_send_mode']),
       continue_spending_cap: fieldSpec(['bucket'], ['bucket', 'new_daily_cap_microusd']),
-      register_secure_agent: fieldSpec(['agent_name']),
-      revoke_secure_agent: fieldSpec(['agent_name']),
     }),
   }),
   privacy: Object.freeze({
@@ -213,50 +194,11 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
       ),
       remove_rule: fieldSpec(['rule_id']),
       inspect_item: fieldSpec([], ['item', 'item_id'], [pair('item', 'item_id')]),
-      sample_labelled: fieldSpec([], ['sample_size']),
       list_rules: fieldSpec(
         [],
         ['target_kind', 'target', 'target_id', 'limit', 'cursor'],
         [pair('target', 'target_id', false)],
       ),
-    }),
-  }),
-  people: Object.freeze({
-    requiresOp: true,
-    ops: Object.freeze({
-      list: fieldSpec([], ['limit', 'cursor']),
-      merge: fieldSpec(
-        [],
-        ['person', 'person_id', 'other_person', 'other_person_id'],
-        [pair('person', 'person_id'), pair('other_person', 'other_person_id')],
-      ),
-      split: fieldSpec(
-        ['identity_id'],
-        ['person', 'person_id', 'identity_id', 'display_name'],
-        [pair('person', 'person_id')],
-      ),
-      rename: fieldSpec(
-        ['display_name'],
-        ['person', 'person_id', 'display_name'],
-        [pair('person', 'person_id')],
-      ),
-      not_the_same: fieldSpec(
-        [],
-        ['person', 'person_id', 'other_person', 'other_person_id'],
-        [pair('person', 'person_id'), pair('other_person', 'other_person_id')],
-      ),
-      tag_about: fieldSpec(
-        ['target_kind'],
-        ['person', 'person_id', 'target_kind', 'target', 'target_id'],
-        [pair('person', 'person_id'), pair('target', 'target_id')],
-      ),
-    }),
-  }),
-  models: Object.freeze({
-    requiresOp: true,
-    ops: Object.freeze({
-      show: fieldSpec([]),
-      set_job_models: fieldSpec(['job', 'model_short_names']),
     }),
   }),
   undo: Object.freeze({ requiresOp: false, fields: fieldSpec([], ['change_id']) }),
@@ -288,7 +230,7 @@ function formatManageOpDescription(): string {
   }
   return (
     `${groups.join('; ')}. ` +
-    'Targets (person, other_person, folder, target, item) take a name; ' +
+    'Targets (target, item) take a name; ' +
     'an earlier *_id works instead (never both); multiple matches return candidates unchanged.'
   );
 }
@@ -361,17 +303,12 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     fix: bool('For doctor.'),
     source: str(sourceDescription(sourceIds, false)),
     account_id: str(),
-    folder: str('Folder name or path.'),
-    folder_id: priorId('folder', 'folder'),
-    sync_mode: oneOf([strEnum(SYNC_MODES), { type: 'null' }]),
-    archive_path: str(),
     limit_name: str(),
     limit_value: int(undefined, 0),
     policy_prompt: str(),
     secure_send_mode: strEnum(['send_it', 'ask_me_first']),
     bucket: str(),
     new_daily_cap_microusd: int(undefined, 0),
-    agent_name: str(),
     item: str('Item title.'),
     item_id: priorId('item', 'item'),
     level: {
@@ -379,21 +316,12 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
       enum: [...LEVEL_VALUES],
       description: `${LEVEL_PRIVATE}=Private, ${LEVEL_SECURE}=Secure, ${LEVEL_SECRET}=Secret.`,
     },
-    target_kind: strEnum(RULE_TARGET_KINDS, 'Rule target kind (tag_about: folder or item).'),
+    target_kind: strEnum(RULE_TARGET_KINDS, 'Rule target kind.'),
     target: str('Target name.'),
     target_id: priorId('target', 'target'),
     rule_id: str(),
-    sample_size: int(undefined, 1),
-    person: str('Person name.'),
-    person_id: priorId('person', 'person'),
-    other_person: str('Other person name.'),
-    other_person_id: priorId('other person', 'other_person'),
-    identity_id: str(),
-    display_name: str(),
-    limit: int('Page size for people list.', 1),
-    cursor: str('Next page cursor for people list.'),
-    job: strEnum(MODEL_JOBS, 'For set_job_models.'),
-    model_short_names: strArray('Ordered names for set_job_models.'),
+    limit: int('Page size for list_rules.', 1),
+    cursor: str('Next page cursor for list_rules.'),
     change_id: str('For undo.'),
     call_id: CALL_ID,
   };
@@ -504,8 +432,8 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
     tool(
       'olympus_manage',
       ENGINE_V1_ROUTES.manage,
-      'Manage Olympus on owner turns: status, doctor, setup, privacy, people, models, or undo. ' +
-        'Pass op and fields for setup, privacy, people, and models. Give targets by name directly ' +
+      'Manage Olympus on owner turns: status, doctor, setup, privacy, or undo. ' +
+        'Pass op and fields for setup and privacy. Give targets by name directly ' +
         '(no lookup first); an ID from an earlier result is accepted instead (never both), and ' +
         "several matches return candidates with nothing changed. Some changes need the owner's " +
         'tap; the result says when.',
