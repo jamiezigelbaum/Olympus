@@ -1,0 +1,1365 @@
+{
+  "tag": "v1-archive",
+  "commit": "20afa0e38169a6f271849947839f31561619a4e6",
+  "method": "CREATE TABLE declarations and additive migrations in the tagged v1 stores used by the reader or archive. SQLite pragma_table_xinfo includes generated columns. This inventory excludes indexes, triggers, and SQLite-managed tables.",
+  "tables": {
+    "chunk_embeddings": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23187-23196"
+      ],
+      "columns": [
+        "chunk_pk",
+        "model_id",
+        "item_pk",
+        "content_hash",
+        "embedding",
+        "embedded_at"
+      ]
+    },
+    "chunk_media_failures": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:830-835"
+      ],
+      "columns": [
+        "media_sha256",
+        "reason",
+        "failed_at",
+        "attempts"
+      ]
+    },
+    "chunk_media_releases": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:821-824"
+      ],
+      "columns": [
+        "media_sha256",
+        "media_path"
+      ]
+    },
+    "chunk_vector_digest": {
+      "sources": [
+        "src/workers/connector-store/vector-digest.ts:8-15"
+      ],
+      "columns": [
+        "chunk_pk",
+        "model_id",
+        "item_pk",
+        "account_scope",
+        "digest"
+      ]
+    },
+    "chunk_vector_digest_meta": {
+      "sources": [
+        "src/workers/connector-store/vector-digest.ts:18-20"
+      ],
+      "columns": [
+        "model_id",
+        "cursor_rowid",
+        "completed"
+      ]
+    },
+    "chunk_window_verdicts": {
+      "sources": [
+        "src/workers/classification/sniffer-store.ts:766-772"
+      ],
+      "columns": [
+        "subject_key",
+        "content_hash",
+        "model_id",
+        "prompt_version",
+        "material_hash",
+        "window_index",
+        "tier"
+      ]
+    },
+    "chunks": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23167-23177",
+        "src/workers/connector-store/local-index.ts:579",
+        "src/workers/connector-store/local-index.ts:580"
+      ],
+      "columns": [
+        "chunk_pk",
+        "item_pk",
+        "chunk_index",
+        "bounded_text",
+        "content_hash",
+        "embedding_input_hash",
+        "indexed_at",
+        "media_path",
+        "media_sha256"
+      ]
+    },
+    "connector_store_fts": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:12683-12689"
+      ],
+      "columns": [
+        "title",
+        "bounded_text",
+        "item_pk",
+        "chunk_pk",
+        "connector_store_fts",
+        "rank"
+      ]
+    },
+    "connector_store_fts_rows": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23905-23909"
+      ],
+      "columns": [
+        "fts_rowid",
+        "item_pk",
+        "chunk_pk"
+      ]
+    },
+    "embedding_models": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23948-23957"
+      ],
+      "columns": [
+        "model_id",
+        "provider",
+        "dimension",
+        "embedding_backend",
+        "embedding_epoch",
+        "cloud_embedding_eligible",
+        "created_at"
+      ]
+    },
+    "extraction_artifacts": {
+      "sources": [
+        "src/workers/file-extraction/job-store.ts:2568-2582"
+      ],
+      "columns": [
+        "corpus_id",
+        "local_item_id",
+        "artifact_index",
+        "job_id",
+        "extractor_kind",
+        "extractor_version",
+        "artifact_kind",
+        "structural_ref_json",
+        "confidence",
+        "warnings_json",
+        "chars",
+        "derived_at"
+      ]
+    },
+    "extraction_claim_grants": {
+      "sources": [
+        "src/workers/file-extraction/job-store.ts:2604-2608"
+      ],
+      "columns": [
+        "grant_id",
+        "authority_id",
+        "last_ordinal"
+      ]
+    },
+    "extraction_jobs": {
+      "sources": [
+        "src/workers/file-extraction/job-store.ts:2527-2561",
+        "src/workers/file-extraction/job-store.ts:2590",
+        "src/workers/file-extraction/job-store.ts:2603"
+      ],
+      "columns": [
+        "job_id",
+        "corpus_id",
+        "provider",
+        "account_scope",
+        "approved_scope_key",
+        "provider_item_id",
+        "local_item_id",
+        "source_version",
+        "content_hash",
+        "name",
+        "mime_type",
+        "size_bytes",
+        "extractor_kind",
+        "extractor_version",
+        "policy_decision",
+        "status",
+        "priority",
+        "max_bytes_per_file",
+        "attempts",
+        "leased_by_hash",
+        "leased_until",
+        "last_error_hash",
+        "last_error_kind",
+        "next_retry_at",
+        "janitor_requeue_count",
+        "janitor_terminal_requeue_count",
+        "janitor_requeued_at",
+        "janitor_requeue_reason",
+        "temp_bytes_cleaned",
+        "created_at",
+        "updated_at",
+        "lease_token",
+        "lease_grant_ordinal"
+      ]
+    },
+    "extraction_unroutable_items": {
+      "sources": [
+        "src/workers/file-extraction/job-store.ts:2696-2708"
+      ],
+      "columns": [
+        "corpus_id",
+        "provider",
+        "account_scope",
+        "approved_scope_key",
+        "local_item_id",
+        "provider_item_id",
+        "source_version",
+        "content_hash",
+        "mime_type",
+        "seen_at"
+      ]
+    },
+    "image_media_reads": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:839-843"
+      ],
+      "columns": [
+        "item_pk",
+        "read_at"
+      ]
+    },
+    "item_locator_identities": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23963-23970"
+      ],
+      "columns": [
+        "item_pk",
+        "provider",
+        "account_scope",
+        "normalized_conversation",
+        "normalized_locator"
+      ]
+    },
+    "item_owners": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23846-23858"
+      ],
+      "columns": [
+        "item_pk",
+        "connector_id",
+        "ownership_kind",
+        "first_seen_sync_run_id",
+        "last_seen_sync_run_id",
+        "first_seen_at",
+        "last_seen_at"
+      ]
+    },
+    "item_text_versions": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:786-791"
+      ],
+      "columns": [
+        "item_pk",
+        "source_version",
+        "recorded_at"
+      ]
+    },
+    "item_visibility_feed": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:655-661"
+      ],
+      "columns": [
+        "seq",
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id"
+      ]
+    },
+    "item_write_claims": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23889-23899"
+      ],
+      "columns": [
+        "item_pk",
+        "claim_scope",
+        "claim_authority",
+        "claim_ordinal",
+        "claim_holder",
+        "claim_generation",
+        "accepted_at"
+      ]
+    },
+    "items": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23096-23126",
+        "src/workers/connector-store/local-index.ts:614",
+        "src/workers/connector-store/local-index.ts:517",
+        "src/workers/connector-store/local-index.ts:518",
+        "src/workers/connector-store/local-index.ts:519",
+        "src/workers/connector-store/local-index.ts:542",
+        "src/workers/connector-store/local-index.ts:568",
+        "src/workers/connector-store/local-index.ts:569",
+        "src/workers/connector-store/local-index.ts:570",
+        "src/workers/connector-store/local-index.ts:716",
+        "src/workers/connector-store/local-index.ts:717",
+        "src/workers/connector-store/local-index.ts:718",
+        "src/workers/connector-store/local-index.ts:719"
+      ],
+      "columns": [
+        "item_pk",
+        "provider",
+        "family",
+        "account_scope",
+        "provider_item_id",
+        "provider_thread_id",
+        "provider_conversation_id",
+        "normalized_conversation",
+        "provider_file_id",
+        "provider_event_id",
+        "local_item_id",
+        "source_version",
+        "title",
+        "search_text",
+        "locator_uri",
+        "mime_type",
+        "authored_at",
+        "updated_at",
+        "fetched_at",
+        "indexed_at",
+        "content_hash",
+        "trust_tier",
+        "tombstoned",
+        "deleted_at",
+        "sync_run_id",
+        "classification_labels_json",
+        "sender_id",
+        "sender_label",
+        "sender_is_owner",
+        "reactions_json",
+        "source_scope_generation",
+        "source_scope_revision",
+        "source_scope_folder_keys_json",
+        "parent_local_item_id",
+        "deferred_locator",
+        "bytes_available",
+        "size_bytes"
+      ]
+    },
+    "known_job_ledgers": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6745-6748"
+      ],
+      "columns": [
+        "path",
+        "seen_at"
+      ]
+    },
+    "legacy_body_watch": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:8161-8161"
+      ],
+      "columns": [
+        "item_pk",
+        "token"
+      ]
+    },
+    "locator_identity_index_state": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23979-23983"
+      ],
+      "columns": [
+        "singleton",
+        "cursor_item_pk",
+        "completed"
+      ]
+    },
+    "media_judgments": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:737-749"
+      ],
+      "columns": [
+        "media_sha256",
+        "verdict",
+        "category",
+        "margin",
+        "scores_json",
+        "judge_id",
+        "reason",
+        "judged_at",
+        "tier_applied",
+        "attempts",
+        "tier_checked_at"
+      ]
+    },
+    "on_demand_grant_acquisitions": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:611-611"
+      ],
+      "columns": [
+        "local_item_id",
+        "epoch"
+      ]
+    },
+    "on_demand_grant_epoch": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:610-610"
+      ],
+      "columns": [
+        "id",
+        "epoch"
+      ]
+    },
+    "on_demand_item_reads": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:23703-23705"
+      ],
+      "columns": [
+        "local_item_id",
+        "source_version",
+        "read_on_demand"
+      ]
+    },
+    "on_demand_reads": {
+      "sources": [
+        "src/workers/file-extraction/job-store.ts:692-696"
+      ],
+      "columns": [
+        "corpus_id",
+        "provider_item_id",
+        "job_id",
+        "reason",
+        "requester",
+        "question_id",
+        "reserved_bytes",
+        "created_at"
+      ]
+    },
+    "on_demand_waiting": {
+      "sources": [
+        "src/workers/file-extraction/job-store.ts:699-702"
+      ],
+      "columns": [
+        "question_id",
+        "corpus_id",
+        "provider_item_id"
+      ]
+    },
+    "people_contact_cards": {
+      "sources": [
+        "src/core/people-index.ts:181-186"
+      ],
+      "columns": [
+        "card_id",
+        "name",
+        "keys_json",
+        "updated_at"
+      ]
+    },
+    "people_corrections": {
+      "sources": [
+        "src/core/people-index.ts:173-180",
+        "src/core/people-index.ts:198"
+      ],
+      "columns": [
+        "correction_id",
+        "kind",
+        "identity_a",
+        "identity_b",
+        "name",
+        "created_at",
+        "corpus_ids_json"
+      ]
+    },
+    "people_identities": {
+      "sources": [
+        "src/core/people-index.ts:151-163"
+      ],
+      "columns": [
+        "identity_key",
+        "provider",
+        "sender_id",
+        "sender_label",
+        "keys_json",
+        "names_json",
+        "is_owner",
+        "item_count",
+        "person_id",
+        "corpus_ids_json",
+        "link_reason"
+      ]
+    },
+    "people_meta": {
+      "sources": [
+        "src/core/people-index.ts:150-150"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ]
+    },
+    "people_persons": {
+      "sources": [
+        "src/core/people-index.ts:165-172"
+      ],
+      "columns": [
+        "person_id",
+        "display_name",
+        "is_owner",
+        "name_shareable",
+        "item_count",
+        "linked_by_json"
+      ]
+    },
+    "schema_version": {
+      "sources": [
+        "src/core/sqlite-migrations.ts:267-272"
+      ],
+      "columns": [
+        "store_id",
+        "version",
+        "applied_at",
+        "compatible_version"
+      ]
+    },
+    "secret_item_redaction_claims": {
+      "sources": [
+        "src/workers/file-extraction/job-store.ts:2640-2647",
+        "src/workers/file-extraction/job-names.ts:59"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "provider_item_id",
+        "claimant",
+        "claimed_at"
+      ]
+    },
+    "secret_item_redactions": {
+      "sources": [
+        "src/workers/file-extraction/job-store.ts:2622-2629",
+        "src/workers/file-extraction/job-names.ts:58"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "provider_item_id",
+        "local_item_id",
+        "redacted_at"
+      ]
+    },
+    "secret_locations": {
+      "sources": [
+        "src/workers/classification/secret-locations.ts:534-549"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "locator",
+        "title",
+        "names_releasable",
+        "folder_keys_json",
+        "scope_generation",
+        "scope_revision",
+        "finding_kinds_json",
+        "content_hash",
+        "detected_at"
+      ]
+    },
+    "secret_redaction_retirement": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6773-6782"
+      ],
+      "columns": [
+        "id",
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "job_ledger_paths_json",
+        "recorded_at"
+      ]
+    },
+    "secret_restored_rereads": {
+      "sources": [
+        "src/workers/file-extraction/job-store.ts:2648-2650",
+        "src/workers/file-extraction/job-store.ts:2676",
+        "src/workers/file-extraction/job-names.ts:60"
+      ],
+      "columns": [
+        "job_id",
+        "reason"
+      ]
+    },
+    "secret_side_store_debt": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6704-6713"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "local_item_id",
+        "job_ledger_paths_json",
+        "recorded_at"
+      ]
+    },
+    "secret_side_store_scrubs": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6724-6731",
+        "src/workers/classification/tier-ledger.ts:6749",
+        "src/workers/classification/tier-ledger.ts:6750"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "revision",
+        "cleared_generation",
+        "cleared_revision"
+      ]
+    },
+    "sniffer_questions": {
+      "sources": [
+        "src/workers/classification/sniffer-store.ts:682-696",
+        "src/workers/classification/sniffer-store.ts:704",
+        "src/workers/classification/sniffer-store.ts:727",
+        "src/workers/classification/sniffer-store.ts:734",
+        "src/workers/classification/sniffer-store.ts:745"
+      ],
+      "columns": [
+        "question_pk",
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "pass",
+        "material_hash",
+        "map_revision",
+        "material",
+        "flags_json",
+        "attempts",
+        "queued_at",
+        "priority",
+        "held_sniffer_id",
+        "content_hash",
+        "conversation_order"
+      ]
+    },
+    "sniffer_scan": {
+      "sources": [
+        "src/workers/classification/sniffer-store.ts:717-720",
+        "src/workers/classification/sniffer-store.ts:746"
+      ],
+      "columns": [
+        "scan_key",
+        "priority",
+        "queued_at",
+        "question_pk",
+        "candidate_pk",
+        "conversation_order"
+      ]
+    },
+    "sniffer_schedule": {
+      "sources": [
+        "src/workers/classification/sniffer-store.ts:706-706"
+      ],
+      "columns": [
+        "id",
+        "dispatches"
+      ]
+    },
+    "sniffer_verdicts": {
+      "sources": [
+        "src/workers/classification/sniffer-store.ts:670-681",
+        "src/workers/classification/sniffer-store.ts:735",
+        "src/workers/classification/sniffer-store.ts:736"
+      ],
+      "columns": [
+        "material_hash",
+        "model_id",
+        "prompt_version",
+        "map_revision",
+        "tier",
+        "category",
+        "confidence",
+        "fail_safe",
+        "decided_at",
+        "content_hash",
+        "model_subject"
+      ]
+    },
+    "store_totals": {
+      "sources": [
+        "src/workers/connector-store/store-totals.ts:81-84"
+      ],
+      "columns": [
+        "name",
+        "n"
+      ]
+    },
+    "store_totals_state": {
+      "sources": [
+        "src/workers/connector-store/store-totals.ts:85-89"
+      ],
+      "columns": [
+        "id",
+        "reconciled_at",
+        "drift"
+      ]
+    },
+    "sync_runs": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:12644-12656"
+      ],
+      "columns": [
+        "sync_run_id",
+        "corpus_id",
+        "connector_id",
+        "status",
+        "cursor",
+        "items_seen",
+        "items_indexed",
+        "started_at",
+        "completed_at",
+        "error",
+        "audit_receipt_sha256"
+      ]
+    },
+    "tier_copies": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6596-6611"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "corpus_id",
+        "trust_domain",
+        "layers",
+        "copy_state",
+        "embed_hold",
+        "generation",
+        "superseded_by_generation",
+        "previous_layers",
+        "updated_at"
+      ]
+    },
+    "tier_history": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6556-6569"
+      ],
+      "columns": [
+        "history_pk",
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "generation",
+        "metadata_tier",
+        "content_tier",
+        "decided_by",
+        "reasons_json",
+        "state",
+        "decided_at"
+      ]
+    },
+    "tier_items": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6504-6533",
+        "src/workers/classification/tier-ledger.ts:6678",
+        "src/workers/classification/tier-ledger.ts:6679",
+        "src/workers/classification/tier-ledger.ts:6680",
+        "src/workers/classification/tier-ledger.ts:6693"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "family",
+        "metadata_tier",
+        "content_tier",
+        "generation",
+        "decided_by",
+        "reasons_json",
+        "engine_version",
+        "map_revision",
+        "model_id",
+        "previous_metadata_tier",
+        "previous_content_tier",
+        "state",
+        "target_metadata_tier",
+        "target_content_tier",
+        "stored_trust_domain",
+        "stored_trust_tier",
+        "content_read",
+        "metadata_pending",
+        "content_pending",
+        "metadata_forced",
+        "metadata_flagged",
+        "decided_at",
+        "routed",
+        "move_attempts",
+        "rejudged_key",
+        "rejudge_json",
+        "owner_prior_json"
+      ]
+    },
+    "tier_label_gaps": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:7026-7028"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id"
+      ]
+    },
+    "tier_label_rule_matches": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:7014-7021"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "rule_key",
+        "item_key",
+        "walk_id"
+      ]
+    },
+    "tier_ledger_meta": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6591-6594"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ]
+    },
+    "tier_migration_proposals": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6631-6656"
+      ],
+      "columns": [
+        "plan_id",
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "family",
+        "from_corpus_id",
+        "from_trust_domain",
+        "kind",
+        "metadata_tier",
+        "content_tier",
+        "decision_json",
+        "chunks",
+        "estimated_chunks_to_embed",
+        "estimated_tokens",
+        "item_fingerprint",
+        "expected_generation",
+        "batch_keys_json",
+        "status",
+        "batch_id",
+        "moved_generation",
+        "outcome_json",
+        "updated_at"
+      ]
+    },
+    "tier_overrides": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6579-6587"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "override_json",
+        "set_at"
+      ]
+    },
+    "tier_set_cursors": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6613-6619"
+      ],
+      "columns": [
+        "set_id",
+        "connector_id",
+        "cursor",
+        "committed_at"
+      ]
+    },
+    "tier_unseen_deletions": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6833-6839"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id"
+      ]
+    },
+    "tier_visibility_changes": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6852-6856",
+        "src/workers/classification/tier-ledger.ts:6978",
+        "src/workers/classification/tier-ledger.ts:6979"
+      ],
+      "columns": [
+        "seq",
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "corpus_id",
+        "affects"
+      ]
+    },
+    "tier_visibility_lease": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:672-676"
+      ],
+      "columns": [
+        "id",
+        "owner",
+        "expires_at"
+      ]
+    },
+    "tier_visibility_members": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:662-671"
+      ],
+      "columns": [
+        "generation",
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "flags",
+        "item_pks_json"
+      ]
+    },
+    "tier_visibility_state": {
+      "sources": [
+        "src/workers/connector-store/local-index.ts:677-684"
+      ],
+      "columns": [
+        "id",
+        "corpus_id",
+        "ledger_id",
+        "generation",
+        "ledger_cursor",
+        "store_cursor"
+      ]
+    },
+    "tier_write_intents": {
+      "sources": [
+        "src/workers/classification/tier-ledger.ts:6818-6832"
+      ],
+      "columns": [
+        "provider",
+        "account_scope",
+        "conversation_key",
+        "provider_item_id",
+        "local_item_id",
+        "source_version",
+        "kind",
+        "location",
+        "connector_id",
+        "written_at",
+        "body_version",
+        "item_family"
+      ]
+    },
+    "x_api_request_reservations": {
+      "sources": [
+        "src/workers/x-bookmarks/live-control.ts:1412-1419",
+        "src/workers/x-bookmarks/live-control.ts:1533",
+        "src/workers/x-bookmarks/live-control.ts:1536",
+        "src/workers/x-bookmarks/live-control.ts:1557"
+      ],
+      "columns": [
+        "reservation_id",
+        "account_id",
+        "utc_day",
+        "max_resources",
+        "requested_at",
+        "api_request_counted",
+        "dispatch_by",
+        "provenance"
+      ]
+    },
+    "x_api_usage_days": {
+      "sources": [
+        "src/workers/x-bookmarks/live-control.ts:1398-1411"
+      ],
+      "columns": [
+        "account_id",
+        "utc_day",
+        "api_requests",
+        "resource_reads",
+        "estimated_billable_resources",
+        "estimated_spend_microusd",
+        "rate_limit_limit",
+        "rate_limit_remaining",
+        "rate_limit_reset_at",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "x_api_usage_resources": {
+      "sources": [
+        "src/workers/x-bookmarks/live-control.ts:1420-1427"
+      ],
+      "columns": [
+        "account_id",
+        "utc_day",
+        "resource_hash",
+        "first_seen_at"
+      ]
+    },
+    "x_bookmarks_live_state": {
+      "sources": [
+        "src/workers/x-bookmarks/live-control.ts:1428-1434",
+        "src/workers/x-bookmarks/live-control.ts:1442",
+        "src/workers/x-bookmarks/live-control.ts:1443",
+        "src/workers/x-bookmarks/live-control.ts:1444",
+        "src/workers/x-bookmarks/live-control.ts:1452",
+        "src/workers/x-bookmarks/live-control.ts:1454",
+        "src/workers/x-bookmarks/live-control.ts:1463",
+        "src/workers/x-bookmarks/live-control.ts:1472",
+        "src/workers/x-bookmarks/live-control.ts:1474",
+        "src/workers/x-bookmarks/live-control.ts:1476",
+        "src/workers/x-bookmarks/live-control.ts:1478",
+        "src/workers/x-bookmarks/live-control.ts:1487",
+        "src/workers/x-bookmarks/live-control.ts:1496",
+        "src/workers/x-bookmarks/live-control.ts:1499",
+        "src/workers/x-bookmarks/live-control.ts:1502",
+        "src/workers/x-bookmarks/live-control.ts:1505",
+        "src/workers/x-bookmarks/live-control.ts:1507",
+        "src/workers/x-bookmarks/live-control.ts:1510",
+        "src/workers/x-bookmarks/live-control.ts:1512",
+        "src/workers/x-bookmarks/live-control.ts:1514",
+        "src/workers/x-bookmarks/live-control.ts:1523",
+        "src/workers/x-bookmarks/live-control.ts:1545"
+      ],
+      "columns": [
+        "account_id",
+        "head_checkpoint",
+        "head_completed_at",
+        "reconcile_completed_at",
+        "updated_at",
+        "reconcile_items_seen",
+        "reconcile_folders_seen",
+        "reconcile_folder_memberships_seen",
+        "reconcile_global_traversal_exhausted",
+        "reconcile_removal_authoritative",
+        "reconcile_global_verification_matched",
+        "reconcile_folder_inventory_authoritative",
+        "reconcile_folder_inventory_coverage_gaps",
+        "reconcile_folders_carried_forward",
+        "reconcile_folder_membership_coverage_gaps",
+        "reconcile_staged_recovery_completed",
+        "reconcile_coverage_scope",
+        "reconcile_window_boundary_verified",
+        "reconcile_traversal_digest_sha256",
+        "reconcile_traversal_cardinality",
+        "reconcile_verification_digest_sha256",
+        "reconcile_verification_cardinality",
+        "reconcile_absence_items_tombstoned",
+        "reconcile_out_of_scope_removals",
+        "reconcile_folder_provider_outage",
+        "head_truncation_deferred_at"
+      ]
+    },
+    "x_folder_facet_refresh_authority": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3263-3269"
+      ],
+      "columns": [
+        "account_id",
+        "lease_generation",
+        "embedding_provider_fingerprint_sha256",
+        "embedding_invalidation_required"
+      ]
+    },
+    "x_folder_facet_refresh_progress": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3217-3235",
+        "src/workers/x-bookmarks/reconcile-state.ts:3243",
+        "src/workers/x-bookmarks/reconcile-state.ts:3244",
+        "src/workers/x-bookmarks/reconcile-state.ts:3252",
+        "src/workers/x-bookmarks/reconcile-state.ts:3254"
+      ],
+      "columns": [
+        "account_id",
+        "provider_user_id",
+        "source_inventory_sha256",
+        "algorithm_version",
+        "status",
+        "cursor",
+        "items_scanned",
+        "items_refreshed",
+        "items_unchanged",
+        "items_missing",
+        "fts_rows_refreshed",
+        "chunk_embedding_inputs_invalidated",
+        "chunks_embedded",
+        "chunks_embedding_current",
+        "started_at",
+        "updated_at",
+        "completed_at",
+        "run_token",
+        "lease_expires_at",
+        "embedding_provider_fingerprint_sha256",
+        "lease_generation"
+      ]
+    },
+    "x_reconcile_completed_folders": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3109-3122"
+      ],
+      "columns": [
+        "account_id",
+        "folder_id",
+        "name",
+        "ordinal",
+        "membership_last_requested",
+        "membership_last_returned",
+        "membership_token_exhausted",
+        "membership_ambiguous",
+        "inventory_carried_forward"
+      ]
+    },
+    "x_reconcile_completed_memberships": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3123-3133"
+      ],
+      "columns": [
+        "account_id",
+        "folder_id",
+        "post_id"
+      ]
+    },
+    "x_reconcile_completed_posts": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3099-3108"
+      ],
+      "columns": [
+        "account_id",
+        "post_id",
+        "post_json",
+        "ordinal",
+        "is_global"
+      ]
+    },
+    "x_reconcile_completed_snapshots": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3078-3098",
+        "src/workers/x-bookmarks/reconcile-state.ts:3179",
+        "src/workers/x-bookmarks/reconcile-state.ts:3182",
+        "src/workers/x-bookmarks/reconcile-state.ts:3185",
+        "src/workers/x-bookmarks/reconcile-state.ts:3187",
+        "src/workers/x-bookmarks/reconcile-state.ts:3190",
+        "src/workers/x-bookmarks/reconcile-state.ts:3192",
+        "src/workers/x-bookmarks/reconcile-state.ts:3195",
+        "src/workers/x-bookmarks/reconcile-state.ts:3207",
+        "src/workers/x-bookmarks/reconcile-state.ts:3295",
+        "src/workers/x-bookmarks/reconcile-state.ts:3297",
+        "src/workers/x-bookmarks/reconcile-state.ts:3299",
+        "src/workers/x-bookmarks/reconcile-state.ts:3301",
+        "src/workers/x-bookmarks/reconcile-state.ts:3303"
+      ],
+      "columns": [
+        "account_id",
+        "observed_at",
+        "completed_at",
+        "applied_at",
+        "provider_user_id",
+        "snapshot_kind",
+        "application_status",
+        "source_receipt_sha256",
+        "checkpoint",
+        "items_seen",
+        "folders_seen",
+        "memberships_seen",
+        "folder_posts_absent_from_global",
+        "global_removal_authoritative",
+        "global_verification_matched",
+        "folder_inventory_authoritative",
+        "folder_inventory_coverage_gaps",
+        "folders_carried_forward",
+        "folder_membership_coverage_gaps",
+        "coverage_scope",
+        "window_boundary_verified",
+        "window_boundary_algorithm_version",
+        "traversal_digest_sha256",
+        "traversal_cardinality",
+        "verification_digest_sha256",
+        "verification_cardinality",
+        "folder_provider_outage",
+        "page_size_80_requests",
+        "page_size_50_requests",
+        "page_size_20_requests",
+        "page_size_other_requests",
+        "truncation_retries"
+      ]
+    },
+    "x_reconcile_completed_window_removals": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3305-3314"
+      ],
+      "columns": [
+        "account_id",
+        "post_id",
+        "post_json",
+        "ordinal"
+      ]
+    },
+    "x_reconcile_deferred_window_removals": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3337-3344"
+      ],
+      "columns": [
+        "account_id",
+        "post_id",
+        "first_deferred_at",
+        "last_deferred_at",
+        "deferred_against_observed_at"
+      ]
+    },
+    "x_reconcile_recovery_receipts": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3153-3161"
+      ],
+      "columns": [
+        "account_id",
+        "recovered_at",
+        "recovery_mode",
+        "failure_class",
+        "staged_digest_sha256",
+        "completed_baseline_sha256",
+        "receipt_sha256"
+      ]
+    },
+    "x_reconcile_runs": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3013-3034",
+        "src/workers/x-bookmarks/reconcile-state.ts:3141",
+        "src/workers/x-bookmarks/reconcile-state.ts:3142",
+        "src/workers/x-bookmarks/reconcile-state.ts:3143",
+        "src/workers/x-bookmarks/reconcile-state.ts:3169",
+        "src/workers/x-bookmarks/reconcile-state.ts:3172",
+        "src/workers/x-bookmarks/reconcile-state.ts:3175",
+        "src/workers/x-bookmarks/reconcile-state.ts:3177",
+        "src/workers/x-bookmarks/reconcile-state.ts:3204",
+        "src/workers/x-bookmarks/reconcile-state.ts:3285",
+        "src/workers/x-bookmarks/reconcile-state.ts:3287",
+        "src/workers/x-bookmarks/reconcile-state.ts:3289",
+        "src/workers/x-bookmarks/reconcile-state.ts:3291",
+        "src/workers/x-bookmarks/reconcile-state.ts:3293",
+        "src/workers/x-bookmarks/reconcile-state.ts:3322"
+      ],
+      "columns": [
+        "account_id",
+        "run_id",
+        "provider_user_id",
+        "compatibility_hash",
+        "phase",
+        "global_next_token",
+        "global_pages",
+        "global_verify_next_token",
+        "global_verify_pages",
+        "global_verification_matches",
+        "folder_next_token",
+        "folder_pages",
+        "membership_folder_ordinal",
+        "membership_next_token",
+        "membership_pages",
+        "folder_posts_absent_from_global",
+        "global_removal_authoritative",
+        "folder_inventory_authoritative",
+        "started_at",
+        "updated_at",
+        "failure_class",
+        "failure_count",
+        "failed_at",
+        "coverage_scope",
+        "window_boundary_verified",
+        "window_boundary_algorithm_version",
+        "global_boundary_fingerprint_sha256",
+        "folder_provider_outage",
+        "page_size_80_requests",
+        "page_size_50_requests",
+        "page_size_20_requests",
+        "page_size_other_requests",
+        "truncation_retries",
+        "post_retry_page_size"
+      ]
+    },
+    "x_reconcile_stage_folders": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3053-3066"
+      ],
+      "columns": [
+        "account_id",
+        "folder_id",
+        "name",
+        "ordinal",
+        "membership_last_requested",
+        "membership_last_returned",
+        "membership_token_exhausted",
+        "membership_ambiguous",
+        "inventory_carried_forward"
+      ]
+    },
+    "x_reconcile_stage_memberships": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3067-3077"
+      ],
+      "columns": [
+        "account_id",
+        "folder_id",
+        "post_id"
+      ]
+    },
+    "x_reconcile_stage_posts": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3035-3044"
+      ],
+      "columns": [
+        "account_id",
+        "post_id",
+        "post_json",
+        "ordinal",
+        "is_global"
+      ]
+    },
+    "x_reconcile_stage_tokens": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3144-3152"
+      ],
+      "columns": [
+        "account_id",
+        "scope_kind",
+        "scope_id",
+        "token"
+      ]
+    },
+    "x_reconcile_stage_verify_posts": {
+      "sources": [
+        "src/workers/x-bookmarks/reconcile-state.ts:3045-3052"
+      ],
+      "columns": [
+        "account_id",
+        "post_id",
+        "ordinal"
+      ]
+    }
+  }
+}
