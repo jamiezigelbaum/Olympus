@@ -2,8 +2,18 @@ import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import ts from 'typescript';
 import type { createV1Reader } from '../src/read/index.ts';
-import { openV1ReadOnly, prepareV1WorkDir, type V1ReadContext } from '../src/read/v1-sql.ts';
+import {
+  openV1ReadOnly,
+  prepareV1WorkDir,
+  V1_READ_PAGE_SIZE,
+  type V1ReadContext,
+} from '../src/read/v1-sql.ts';
 import auditSql from './reader-sql-audit-statements.json' with { type: 'json' };
+import {
+  prepareSqlVariants,
+  prepareVerdictVariants,
+  type VariantBuilders,
+} from './reader-sql-variants.ts';
 import schema from './v1-archive-schema.json' with { type: 'json' };
 
 const sourceDir = new URL('../src/read/', import.meta.url);
@@ -113,32 +123,38 @@ function matchesOrigin(sql: string, [first, ...rest]: string[]): boolean {
   return true;
 }
 
-export function runSchemaProbe(factory: typeof createV1Reader, openEmptyDatabase: () => AuditDb) {
-  const { deps, models } = JSON.parse(process.argv[2]!) as {
-    deps: Parameters<typeof factory>[0];
-    models: string[];
-  };
+export function runSchemaProbe(
+  factory: typeof createV1Reader,
+  openEmptyDatabase: () => AuditDb,
+  builders: VariantBuilders,
+) {
+  const args = JSON.parse(process.argv[2]!) as
+    | { deps: Parameters<typeof factory>[0]; models: string[] }
+    | { shard: number; shards: number };
   let readerError: string | undefined;
-  try {
-    for (const root of deps.v1Roots) {
-      const reader = factory({ ...deps, v1Roots: [root] });
-      for (const _ of reader
-        .readDataRoot(root, {
-          carryVectors: true,
-          compatibleEmbeddingModels: new Set(models),
-        })
-        .pages()) {
-        // Drain both streams. Preparation is observed before SQLite executes.
-      }
-    }
-  } catch (error) {
-    readerError = String(error);
-  }
   const uncovered: string[] = [];
-  for (const { constructed, fragments, ...statement } of sqlOrigins()) {
-    if (!constructed) preparations.set(statement.sql, statement);
-    else if (![...preparations.keys()].some((sql) => matchesOrigin(sql, fragments))) {
-      uncovered.push(`${statement.at}: ${fragments.join('…')}`);
+  if ('deps' in args) {
+    const { deps, models } = args;
+    try {
+      for (const root of deps.v1Roots) {
+        const reader = factory({ ...deps, v1Roots: [root] });
+        for (const _ of reader
+          .readDataRoot(root, {
+            carryVectors: true,
+            compatibleEmbeddingModels: new Set(models),
+          })
+          .pages()) {
+          // Drain both streams. Preparation is observed before SQLite executes.
+        }
+      }
+    } catch (error) {
+      readerError = String(error);
+    }
+    for (const { constructed, fragments, ...statement } of sqlOrigins()) {
+      if (!constructed) preparations.set(statement.sql, statement);
+      else if (![...preparations.keys()].some((sql) => matchesOrigin(sql, fragments))) {
+        uncovered.push(`${statement.at}: ${fragments.join('…')}`);
+      }
     }
   }
   const db = openEmptyDatabase();
@@ -151,21 +167,31 @@ export function runSchemaProbe(factory: typeof createV1Reader, openEmptyDatabase
       );
     }
     const failures: string[] = [];
-    for (const { sql, at } of preparations.values()) {
+    let prepared = 0;
+    let failed = 0;
+    const prepare = (sql: string, at: string) => {
       try {
         db.prepare(sql).finalize();
+        prepared++;
       } catch (error) {
-        failures.push(`${at}: ${String(error)}\n  ${sql}`);
+        failed++;
+        if (failures.length < 5) failures.push(`${at}: ${String(error)}\n  ${sql}`);
       }
+    };
+    if ('deps' in args) {
+      for (const { sql, at } of preparations.values()) prepare(sql, at);
+      prepareSqlVariants(builders, V1_READ_PAGE_SIZE, prepare);
+    } else {
+      prepareVerdictVariants(
+        builders,
+        V1_READ_PAGE_SIZE,
+        (sql) => prepare(sql, 'v1-verdicts.ts:queryVerdictOneRow'),
+        args.shard,
+        args.shards,
+      );
     }
-    console.log(
-      JSON.stringify({
-        readerError,
-        failures: failures.sort(),
-        prepared: preparations.size,
-        uncovered,
-      }),
-    );
+    if (failed > failures.length) failures.push(`${failed} statements failed to prepare`);
+    console.log(JSON.stringify({ readerError, failures, prepared, uncovered }));
   } finally {
     db.close();
   }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { V1_FORMAT } from '../../../proving-ground/archive/formats.ts';
 import { writeV1Store } from '../../../proving-ground/archive/v1-writer.ts';
 import { SeededRng } from '../../../proving-ground/archive/util.ts';
@@ -18,8 +19,27 @@ import {
 import { inspectArchiveSchema } from './reader-sql-audit.ts';
 import { IDS, PAGE_SIZE, plantPages } from './reader-sql-fixtures.ts';
 
+const runProbe = promisify(execFile);
+
+type ProbeArgs =
+  | { deps: ReturnType<typeof doorDeps>; models: string[] }
+  | { shard: number; shards: number };
+
+async function checkPreparations(entry: string, args: ProbeArgs) {
+  const { stdout } = await runProbe(process.execPath, [entry, JSON.stringify(args)]);
+  const { readerError, failures, prepared, uncovered } = JSON.parse(stdout) as {
+    readerError?: string;
+    failures: string[];
+    prepared: number;
+    uncovered: string[];
+  };
+  assert.ok(prepared > 0);
+  assert.deepEqual([...uncovered, ...failures, ...(readerError ? [readerError] : [])], []);
+  console.log(`Prepared ${prepared} reader SQL statements against v1-archive`);
+}
+
 test('TEST A: SQLite prepares the reader SQL on the empty tagged v1 schema', () =>
-  withTempDir('l8-tagged-reader-sql-', (dir) => {
+  withTempDir('l8-tagged-reader-sql-', async (dir) => {
     const paths = makePaths(dir);
     const { models } = plantPages(paths.root);
     // v1's key includes the conversation. These rows share a provider ID
@@ -39,27 +59,22 @@ test('TEST A: SQLite prepares the reader SQL on the empty tagged v1 schema', () 
       chunks: [],
     });
     const { entry } = prepareReader(join(dir, 'reader'), PAGE_SIZE, undefined, 'schema');
-    const result = spawnSync(
-      process.execPath,
-      [
-        entry,
-        JSON.stringify({
-          deps: doorDeps(paths),
-          models: [...models, V1_FORMAT.defaultEmbedModel],
-        }),
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.equal(result.status, 0, result.stderr);
-    const { readerError, failures, prepared, uncovered } = JSON.parse(result.stdout) as {
-      readerError?: string;
-      failures: string[];
-      prepared: number;
-      uncovered: string[];
-    };
-    assert.ok(prepared > 0);
-    assert.deepEqual([...uncovered, ...failures, ...(readerError ? [readerError] : [])], []);
+    await checkPreparations(entry, {
+      deps: doorDeps(paths),
+      models: [...models, V1_FORMAT.defaultEmbedModel],
+    });
   }));
+
+// Keep each slice of the exact subject/hash-width matrix within the same
+// per-test timeout as the rest of the migrator suite.
+const verdictShards = 8;
+for (let shard = 0; shard < verdictShards; shard++) {
+  test(`TEST A: SQLite prepares verdict page widths (slice ${shard + 1} of ${verdictShards})`, () =>
+    withTempDir('l8-tagged-verdict-sql-', async (dir) => {
+      const { entry } = prepareReader(join(dir, 'reader'), undefined, undefined, 'schema');
+      await checkPreparations(entry, { shard, shards: verdictShards });
+    }));
+}
 
 test('TEST B: the generated archive uses only tagged v1 tables and columns', () =>
   withTempDir('l8-generated-schema-', async (dir) => {
