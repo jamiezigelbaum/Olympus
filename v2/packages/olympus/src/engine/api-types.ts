@@ -10,6 +10,7 @@ import type {
   AttachmentSummary,
   DirectSendHandoff,
   DisambiguationCandidate,
+  IngestEnvelope,
   ItemFilter,
   Level,
   LimitName,
@@ -386,26 +387,17 @@ export interface DeliveryAckResponse {
   readonly acknowledged: true;
 }
 
-// --- /v1/ingest (Plan 11.8, 11.10, R31) ---
+// --- /v1/ingest (Plan 11.8, 11.10, R31, L0 Amendment 21) ---
 
-export interface IngestRequest {
-  readonly account_id: string;
-  readonly source: string;
-  readonly part: string;
+export type {
+  IngestEnvelope,
+  IngestHandler,
+  IngestItemError,
+  IngestResponse,
+} from '@olympus/memory-core';
+
+export interface IngestRequest extends IngestEnvelope {
   readonly batch: NormalizedBatch;
-}
-
-export interface IngestItemError {
-  readonly external_id: string;
-  readonly message: string;
-}
-
-export interface IngestResponse {
-  readonly accepted: number;
-  readonly created: number;
-  readonly updated: number;
-  readonly rejected: number;
-  readonly errors?: readonly IngestItemError[];
 }
 
 // --- /v1/status (Plan 5.2, 10, 11.8, 13) ---

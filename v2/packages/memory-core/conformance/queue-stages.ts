@@ -64,27 +64,30 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
         let clockMs = Date.UTC(2026, 0, 11);
         const verdictAttemptedIds: string[] = [];
 
-        const observedStore: Store = new Proxy(harness.store, {
-          get(target, prop, receiver) {
-            if (prop === 'recordJudgeVerdict') {
-              return async (input: RecordJudgeVerdictInput) => {
-                verdictAttemptedIds.push(input.item_id);
-                return target.recordJudgeVerdict(input);
-              };
-            }
-            if (prop === 'recordWorkFailure') {
-              return async (input: RecordWorkFailureInput) => {
-                const res = await target.recordWorkFailure(input);
-                if (!res.parked && res.next_attempt_at >= clockMs) {
-                  clockMs = res.next_attempt_at + 1;
-                }
-                return res;
-              };
-            }
-            const value = Reflect.get(target, prop, receiver);
-            return typeof value === 'function' ? value.bind(target) : value;
+        const observedStore: Store = new Proxy(
+          { ...harness.store },
+          {
+            get(target, prop, receiver) {
+              if (prop === 'recordJudgeVerdict') {
+                return async (input: RecordJudgeVerdictInput) => {
+                  verdictAttemptedIds.push(input.item_id);
+                  return target.recordJudgeVerdict(input);
+                };
+              }
+              if (prop === 'recordWorkFailure') {
+                return async (input: RecordWorkFailureInput) => {
+                  const res = await target.recordWorkFailure(input);
+                  if (!res.parked && res.next_attempt_at >= clockMs) {
+                    clockMs = res.next_attempt_at + 1;
+                  }
+                  return res;
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
           },
-        });
+        );
 
         const sortStage: SortStage = {
           async sort(items) {
@@ -186,37 +189,40 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
         const elevatedScope = makeElevatedScope('conformance-queue-rescreen');
         const rescreenedIds: string[] = [];
 
-        const observedStore: Store = new Proxy(harness.store, {
-          get(target, prop, receiver) {
-            if (prop === 'nextPendingWork') {
-              return async (stage: WorkStage, options: NextPendingWorkOptions) => {
-                if (stage === 'screen' && !rescreenedIds.includes(itemId)) {
-                  return [
-                    {
-                      item_id: itemId,
-                      account_id: accountId,
-                      source: 'synthetic-source',
-                      media_kind: 'text' as const,
-                      body_hash: 'hash-screen-1',
-                      authored_at: null,
-                      saved_at: Date.UTC(2026, 0, 10),
-                      priority: false,
-                    },
-                  ];
-                }
-                return target.nextPendingWork(stage, options);
-              };
-            }
-            if (prop === 'rescreenItem') {
-              return async (targetItemId: string) => {
-                rescreenedIds.push(targetItemId);
-                return target.rescreenItem(targetItemId);
-              };
-            }
-            const value = Reflect.get(target, prop, receiver);
-            return typeof value === 'function' ? value.bind(target) : value;
+        const observedStore: Store = new Proxy(
+          { ...harness.store },
+          {
+            get(target, prop, receiver) {
+              if (prop === 'nextPendingWork') {
+                return async (stage: WorkStage, options: NextPendingWorkOptions) => {
+                  if (stage === 'screen' && !rescreenedIds.includes(itemId)) {
+                    return [
+                      {
+                        item_id: itemId,
+                        account_id: accountId,
+                        source: 'synthetic-source',
+                        media_kind: 'text' as const,
+                        body_hash: 'hash-screen-1',
+                        authored_at: null,
+                        saved_at: Date.UTC(2026, 0, 10),
+                        priority: false,
+                      },
+                    ];
+                  }
+                  return target.nextPendingWork(stage, options);
+                };
+              }
+              if (prop === 'rescreenItem') {
+                return async (targetItemId: string) => {
+                  rescreenedIds.push(targetItemId);
+                  return target.rescreenItem(targetItemId);
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
           },
-        });
+        );
 
         const noopSort: SortStage = {
           async sort() {
@@ -262,18 +268,21 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
 
         // 1. Store answering a timestamp: status().journal_clear_owed_since carries it after one idle cycle.
         let owedCalls = 0;
-        const owedStore: Store = new Proxy(harness.store, {
-          get(target, prop, receiver) {
-            if (prop === 'settleJournal') {
-              return async () => {
-                owedCalls += 1;
-                return { clear_owed_since: owedSince };
-              };
-            }
-            const value = Reflect.get(target, prop, receiver);
-            return typeof value === 'function' ? value.bind(target) : value;
+        const owedStore: Store = new Proxy(
+          { ...harness.store },
+          {
+            get(target, prop, receiver) {
+              if (prop === 'settleJournal') {
+                return async () => {
+                  owedCalls += 1;
+                  return { clear_owed_since: owedSince };
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
           },
-        });
+        );
         const queueOwed = harness.createQueue(
           buildDeps(harness, {
             store: owedStore,
@@ -294,18 +303,21 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
 
         // 2. Store answering null: status().journal_clear_owed_since is null after one idle cycle.
         let nullCalls = 0;
-        const nullStore: Store = new Proxy(harness.store, {
-          get(target, prop, receiver) {
-            if (prop === 'settleJournal') {
-              return async () => {
-                nullCalls += 1;
-                return { clear_owed_since: null };
-              };
-            }
-            const value = Reflect.get(target, prop, receiver);
-            return typeof value === 'function' ? value.bind(target) : value;
+        const nullStore: Store = new Proxy(
+          { ...harness.store },
+          {
+            get(target, prop, receiver) {
+              if (prop === 'settleJournal') {
+                return async () => {
+                  nullCalls += 1;
+                  return { clear_owed_since: null };
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
           },
-        });
+        );
         const queueNull = harness.createQueue(
           buildDeps(harness, {
             store: nullStore,
@@ -379,34 +391,37 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
           releaseWrite = resolve;
         });
 
-        const gatedStore: Store = new Proxy(harness.store, {
-          get(target, prop, receiver) {
-            if (prop === 'settleJournal') {
-              return async () => {
-                workSettleCalls += 1;
-                if (workInFlight) calledWhileInFlight = true;
-                return { clear_owed_since: null };
-              };
-            }
-            if (prop === 'recordJudgeVerdict') {
-              return async (input: RecordJudgeVerdictInput) => {
-                if (input.item_id === workItemId) {
-                  markWriteEntered();
-                  await writeGate;
-                }
-                try {
-                  return await target.recordJudgeVerdict(input);
-                } finally {
+        const gatedStore: Store = new Proxy(
+          { ...harness.store },
+          {
+            get(target, prop, receiver) {
+              if (prop === 'settleJournal') {
+                return async () => {
+                  workSettleCalls += 1;
+                  if (workInFlight) calledWhileInFlight = true;
+                  return { clear_owed_since: null };
+                };
+              }
+              if (prop === 'recordJudgeVerdict') {
+                return async (input: RecordJudgeVerdictInput) => {
                   if (input.item_id === workItemId) {
-                    workInFlight = false;
+                    markWriteEntered();
+                    await writeGate;
                   }
-                }
-              };
-            }
-            const value = Reflect.get(target, prop, receiver);
-            return typeof value === 'function' ? value.bind(target) : value;
+                  try {
+                    return await target.recordJudgeVerdict(input);
+                  } finally {
+                    if (input.item_id === workItemId) {
+                      workInFlight = false;
+                    }
+                  }
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
           },
-        });
+        );
 
         const gatedSort: SortStage = {
           async sort(items) {
