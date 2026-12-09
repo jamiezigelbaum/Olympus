@@ -12,6 +12,7 @@ import {
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect } from '../../../testkit.ts';
+import { sqlBuilderExports } from './reader-sql-variants.ts';
 
 export function prepareReader(
   dir: string,
@@ -63,6 +64,13 @@ export function prepareReader(
     return true;
   }
 
+  if (probe === 'schema') {
+    for (const { file } of declarations) {
+      const current = readFileSync(file, 'utf8');
+      writeFileSync(file, `${current}\n${sqlBuilderExports(file.split('/').pop()!, current)}\n`);
+    }
+  }
+
   const changedCommonPageSize = changeLimit(/\bconst V1_READ_PAGE_SIZE = [\d_]+\b/, pageSize);
   const changedBatchBytes = changeLimit(
     /\bconst V1_[A-Z_]*BATCH[A-Z_]*BYTES[A-Z_]* = [\d_]+\b/,
@@ -74,8 +82,21 @@ export function prepareReader(
     `
     import { createV1Reader } from './index.ts';
     import { ${run} } from ${helper};
-    ${probe === 'schema' ? "import { openEmptyAuditDb } from './v1-sql.ts';" : ''}
-    ${run}(createV1Reader${probe === 'schema' ? ', openEmptyAuditDb' : ''});
+    ${
+      probe === 'schema'
+        ? `
+    import { openEmptyAuditDb, auditPage, auditInWhere } from './v1-sql.ts';
+    import { auditConv, auditVerdict } from './v1-verdicts.ts';
+    import { auditItemKeys, auditExistsKey, auditLedger, auditEmbed, auditItems, auditChunks } from './v1-sidecars.ts';
+    import { auditJobs, auditFolders } from './v1-aux.ts';
+    ${run}(createV1Reader, openEmptyAuditDb, {
+      page: auditPage, inWhere: auditInWhere, conv: auditConv, verdict: auditVerdict,
+      itemKeys: auditItemKeys, existsKey: auditExistsKey, ledger: auditLedger,
+      embed: auditEmbed, items: auditItems, chunks: auditChunks, jobs: auditJobs, folders: auditFolders,
+    });
+    `
+        : `${run}(createV1Reader);`
+    }
   `,
   );
   return { entry, changedCommonPageSize, changedBatchBytes };

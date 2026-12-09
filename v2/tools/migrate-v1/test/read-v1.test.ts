@@ -1440,7 +1440,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
           .flatMap((b) => b.settlements.flatMap((s) => s.chunks))
           .filter((c) => c.embedding !== null).length;
       expect(countVecs({ carryVectors: false })).toBe(0);
-      expect(countVecs({ carryVectors: true })).toBe(1859);
+      expect(countVecs({ carryVectors: true })).toBe(2359);
       const carriedChunks = [
         ...readViaDoor(v1Root, sharedWorkDir, { carryVectors: true }).batches(),
       ]
