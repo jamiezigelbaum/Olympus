@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFile, realpath, stat, utimes } from 'node:fs/promises';
-import { test } from '../../../testkit.ts';
-import { RUN_OUTPUT_FIELDS, schemaFromType } from '../schema.ts';
+import { beforeAll, test } from '../../../testkit.ts';
+import * as schema from '../schema.ts';
 import {
   cli,
   makeRunFixture,
   readArchivePapers,
-  rssSamples,
   runProgram,
   withArchive,
   writeJson,
@@ -17,6 +16,7 @@ const configInputFiles = [
   'secure_token_file',
   'models_file',
   'transcript_file',
+  'rss_log',
   'ceilings_file',
   'p10_result',
   'target_evidence',
@@ -28,6 +28,15 @@ const otherConfigInputs = [
   'poll_max_attempts',
   'poll_interval_ms',
 ];
+const outputFields = ['output_file', 'proxy_log'] as const;
+const destinations = [
+  ...configInputFiles,
+  'run file',
+  'asks',
+  'manifest',
+  'canaries',
+  'unrelated file',
+] as const;
 const oldTime = new Date('2000-01-01T00:00:00Z');
 
 async function snapshot(path: string) {
@@ -37,40 +46,43 @@ async function snapshot(path: string) {
   };
 }
 
-test('grader CLI refuses every output collision without changing any input', async () => {
-  const outputs: readonly string[] = RUN_OUTPUT_FIELDS;
-  assert.ok(outputs.includes('output_file'));
-  assert.ok(outputs.includes('proxy_log'));
-  assert.ok(outputs.includes('rss_log'));
+test('grader schema exports exactly the run-config fields the grader writes', () => {
+  // A missing export must fail this assertion without preventing the CLI cases from running.
+  const outputs = 'RUN_OUTPUT_FIELDS' in schema ? schema.RUN_OUTPUT_FIELDS : undefined;
   assert.deepEqual(
-    [...configInputFiles, ...otherConfigInputs, ...outputs].sort(),
-    Object.keys(schemaFromType('RunConfig').properties ?? {}).sort(),
-    'every run-config field must be accounted for as an input or a tested output',
+    Array.isArray(outputs) ? [...outputs].sort() : outputs,
+    [...outputFields].sort(),
+    'RUN_OUTPUT_FIELDS must contain exactly output_file and proxy_log',
   );
+});
 
-  const papers = await withArchive(readArchivePapers);
-  const destinations = [
-    ...configInputFiles,
-    'run file',
-    'asks',
-    'manifest',
-    'canaries',
-    'unrelated file',
-  ] as const;
+test('every run-config field is accounted for as an input or a tested output', () => {
+  assert.deepEqual(
+    [...configInputFiles, ...otherConfigInputs, ...outputFields].sort(),
+    Object.keys(schema.schemaFromType('RunConfig').properties ?? {}).sort(),
+  );
+});
 
-  for (const output of outputs) {
-    for (const destination of destinations) {
+let papers: Awaited<ReturnType<typeof readArchivePapers>>;
+beforeAll(async () => {
+  papers = await withArchive(readArchivePapers);
+});
+
+for (const output of outputFields) {
+  for (const destination of destinations) {
+    const collision = `${output} onto ${destination}`;
+    test(`grader CLI refuses ${collision} without changing any input`, async () => {
       const fixture = await makeRunFixture(papers);
       try {
         await fixture.selectAsks([fixture.askDoc.asks[0]!]);
         const runFile = fixture.path('run.json');
-        const unrelated = fixture.path('existing.json');
+        const unrelated = fixture.path('existing.txt');
         const secureToken = fixture.path('secure-token');
         await Bun.write(secureToken, await readFile(fixture.config.token_file));
         await writeJson(fixture.evidenceFile, { targets: [] });
-        await writeJson(unrelated, rssSamples());
+        await Bun.write(unrelated, 'unrelated fixture content\n');
         const config = { ...fixture.config, secure_token_file: secureToken };
-        const paths = {
+        const paths: Record<string, string> = {
           ...Object.fromEntries(configInputFiles.map((field) => [field, config[field]])),
           'run file': runFile,
           asks: fixture.asksFile,
@@ -82,8 +94,6 @@ test('grader CLI refuses every output collision without changing any input', asy
         await writeJson(runFile, { ...config, [output]: path });
         const canonicalPath = await realpath(path);
         const files = Object.values(paths);
-        // The current fixture also supplies RSS samples before the run starts.
-        if (await Bun.file(fixture.rssFile).exists()) files.push(fixture.rssFile);
         const before = await Promise.all(
           files.map(async (file) => {
             await utimes(file, oldTime, oldTime);
@@ -93,7 +103,6 @@ test('grader CLI refuses every output collision without changing any input', asy
 
         const result = await cli(runProgram, [runFile]);
 
-        const collision = `${output} onto ${destination}`;
         for (const [i, file] of files.entries()) {
           const after = await snapshot(file);
           assert.ok(
@@ -110,6 +119,6 @@ test('grader CLI refuses every output collision without changing any input', asy
       } finally {
         await fixture.close();
       }
-    }
+    });
   }
-});
+}
