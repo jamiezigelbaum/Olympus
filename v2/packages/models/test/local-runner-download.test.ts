@@ -13,10 +13,7 @@ import {
   LocalRunnerSupervisor,
   type DownloadProgressEvent,
 } from '@olympus/models';
-import {
-  extractEmbedHelperConfig,
-  parseEmbedHelperConfig,
-} from '../src/local-runner/embed-config.ts';
+import { parseEmbedHelperConfig, resolveEmbedEntry } from '../src/local-runner/embed-config.ts';
 import { prepareEmbedItem } from '../src/local-runner/embed-helper.ts';
 import { extractZipEntry } from '../src/local-runner/zip.ts';
 import { startFakeModelServer } from './helpers.ts';
@@ -253,19 +250,18 @@ describe('Shipped embed helper and runtime wheel downloads', () => {
   test('models.yaml embedding entry carries all M0 1a settings and pinned runtime downloads', async () => {
     const registry = await loadModelsRegistry();
     const spec = registry.jobs.embed[0]!;
-    const raw = extractEmbedHelperConfig(spec);
-    expect(raw).not.toBeNull();
-    const parsed = parseEmbedHelperConfig(raw);
-    expect(typeof parsed).toBe('object');
-    if (typeof parsed === 'string') throw new Error(parsed);
+    const resolved = resolveEmbedEntry(spec);
+    expect(typeof resolved).toBe('object');
+    if (typeof resolved === 'string') throw new Error(resolved);
+    const parsed = resolved.config;
     expect(parsed.dimension).toBe(768);
     expect(parsed.vision_tokens_per_image).toBe(140);
     expect(parsed.max_input_length).toBe(2048);
     expect(parsed.min_input_length).toBe(128);
     expect(parsed.max_image_bytes).toBe(16_777_216);
     expect(parsed.num_threads).toBe(2);
-    expect(parsed.activation_data_type).toBe(0);
-    expect(parsed.overflow_strategy).toBe(0);
+    expect(parsed.activation_data_type).toBe('float32');
+    expect(parsed.overflow_strategy).toBe('chunk_and_average');
     expect(parsed.normalize).toBe(true);
     expect(parsed.min_log_level).toBe(4);
     expect(parsed.query_prefix).toBe('task: search result | query: ');
@@ -290,8 +286,9 @@ describe('Shipped embed helper and runtime wheel downloads', () => {
   test('prepareEmbedItem applies task prefixes and refuses invalid or conflicting fields', async () => {
     const registry = await loadModelsRegistry();
     const spec = registry.jobs.embed[0]!;
-    const cfg = parseEmbedHelperConfig(extractEmbedHelperConfig(spec));
-    if (typeof cfg === 'string') throw new Error(cfg);
+    const resolved = resolveEmbedEntry(spec);
+    if (typeof resolved === 'string') throw new Error(resolved);
+    const cfg = resolved.config;
 
     expect(prepareEmbedItem({ text: 'garden wall', task: 'query' }, true, cfg).text).toBe(
       'task: search result | query: garden wall',
@@ -299,26 +296,36 @@ describe('Shipped embed helper and runtime wheel downloads', () => {
     expect(prepareEmbedItem({ text: 'garden wall', task: 'document' }, true, cfg).text).toBe(
       'title: none | text: garden wall',
     );
-    expect(prepareEmbedItem({ text: 'garden wall' }, true, cfg).text).toBe('garden wall');
+    expect(() =>
+      prepareEmbedItem({ id: 'missing-task-item', text: 'garden wall' }, true, cfg),
+    ).toThrow(/missing-task-item.*task/i);
     const b64 = Buffer.from([1, 2, 3]).toString('base64');
-    const imgOnly = prepareEmbedItem({ text: '', image_bytes: b64 }, true, cfg);
-    expect(imgOnly.text).toBe('');
+    const imgOnly = prepareEmbedItem({ text: '', image_bytes: b64, task: 'document' }, true, cfg);
+    expect(imgOnly.text).toBe('title: none | text: ');
     expect(imgOnly.imageBuf?.byteLength).toBe(3);
 
     expect(() => prepareEmbedItem({ text: 'hi', task: 'bogus' }, true, cfg)).toThrow(
       /Unsupported embed task/,
     );
     expect(() =>
-      prepareEmbedItem({ text: 'hi', image: '/tmp/a.jpg', image_bytes: b64 }, true, cfg),
+      prepareEmbedItem(
+        { text: 'hi', image: '/tmp/a.jpg', image_bytes: b64, task: 'document' },
+        true,
+        cfg,
+      ),
     ).toThrow(/both image_path and image_bytes/);
-    expect(() => prepareEmbedItem({ text: 'hi', image_bytes: '' }, true, cfg)).toThrow(/empty/);
-    expect(() => prepareEmbedItem({ text: 'hi', image: '' }, true, cfg)).toThrow(/non-empty/);
+    expect(() =>
+      prepareEmbedItem({ text: 'hi', image_bytes: '', task: 'document' }, true, cfg),
+    ).toThrow(/empty/);
+    expect(() => prepareEmbedItem({ text: 'hi', image: '', task: 'document' }, true, cfg)).toThrow(
+      /non-empty/,
+    );
     expect(() => prepareEmbedItem({ text: '', task: 'document' }, true, cfg)).toThrow(
       /non-empty text or an image/,
     );
-    expect(() => prepareEmbedItem({ text: 'hi', extra: true }, true, cfg)).toThrow(
-      /Unsupported embed item field/,
-    );
+    expect(() =>
+      prepareEmbedItem({ text: 'hi', extra: true, task: 'document' }, true, cfg),
+    ).toThrow(/Unsupported embed item field/);
   });
 
   test('refuses runtime archive missing extracted_sha256 and refuses tampered library before dlopen', async () => {
