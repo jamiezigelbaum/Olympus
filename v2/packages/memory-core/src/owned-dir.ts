@@ -90,18 +90,31 @@ function currentUid(): number | null {
   return typeof process.getuid === 'function' ? process.getuid() : null;
 }
 
-function hasExactTag(dirPath: string, expectedTag: Buffer): boolean {
+type TagState = 'exact' | 'partial' | 'missing' | 'other';
+
+function readTagState(dirPath: string, expectedTag: Buffer): TagState {
   const tagPath = join(dirPath, TAG_NAME);
   const stat = lstatSync(tagPath, { throwIfNoEntry: false });
-  if (!stat || !stat.isFile() || stat.size !== expectedTag.length) return false;
+  if (!stat) return 'missing';
+  if (!stat.isFile()) return 'other';
+  if (stat.size === expectedTag.length) {
+    return Buffer.compare(readFileSync(tagPath), expectedTag) === 0 ? 'exact' : 'other';
+  }
+  if (stat.size > expectedTag.length) return 'other';
+  const uid = currentUid();
+  if (uid !== null && stat.uid !== uid) return 'other';
+  if ((stat.mode & NON_OWNER_MASK) !== 0) return 'other';
   const bytes = readFileSync(tagPath);
-  return Buffer.compare(bytes, expectedTag) === 0;
+  return Buffer.compare(bytes, expectedTag.subarray(0, bytes.length)) === 0 ? 'partial' : 'other';
 }
 
-function isOwnedRealDir(
+function hasExactTag(dirPath: string, expectedTag: Buffer): boolean {
+  return readTagState(dirPath, expectedTag) === 'exact';
+}
+
+function isOwnedDirStructure(
   dirPath: string,
   expectedRealPath: string,
-  expectedTag: Buffer,
   expectedIdentity: { readonly dev: number; readonly ino: number } | null,
 ): { readonly dev: number; readonly ino: number } | null {
   const stat = lstatSync(dirPath, { throwIfNoEntry: false });
@@ -116,8 +129,18 @@ function isOwnedRealDir(
   if (uid !== null && stat.uid !== uid) return null;
   if ((stat.mode & NON_OWNER_MASK) !== 0) return null;
   if (realpathSync(dirPath) !== expectedRealPath) return null;
-  if (!hasExactTag(dirPath, expectedTag)) return null;
   return { dev: stat.dev, ino: stat.ino };
+}
+
+function isOwnedRealDir(
+  dirPath: string,
+  expectedRealPath: string,
+  expectedTag: Buffer,
+  expectedIdentity: { readonly dev: number; readonly ino: number } | null,
+): { readonly dev: number; readonly ino: number } | null {
+  const identity = isOwnedDirStructure(dirPath, expectedRealPath, expectedIdentity);
+  if (!identity || !hasExactTag(dirPath, expectedTag)) return null;
+  return identity;
 }
 
 function withRemoved(error: unknown, removed: readonly string[]): Error {
@@ -203,15 +226,31 @@ export function openOwnedDir(spec: OwnedDirSpec): OwnedDir {
   } else {
     identity = isOwnedRealDir(target, target, expectedTag, null);
     if (!identity) {
-      throw new OwnedDirError('owned_dir_not_ours', target);
+      const struct = isOwnedDirStructure(target, target, null);
+      if (!struct) throw new OwnedDirError('owned_dir_not_ours', target);
+      const entries = readdirSync(target);
+      const tagPath = join(target, TAG_NAME);
+      if (entries.length === 0) {
+        writeFileSync(tagPath, expectedTag, { flag: 'wx', mode: TAG_MODE });
+      } else if (
+        entries.length === 1 &&
+        entries[0] === TAG_NAME &&
+        readTagState(target, expectedTag) === 'partial'
+      ) {
+        writeFileSync(tagPath, expectedTag, { mode: TAG_MODE });
+      } else {
+        throw new OwnedDirError('owned_dir_not_ours', target);
+      }
+      identity = isOwnedRealDir(target, target, expectedTag, struct);
+      if (!identity) throw new OwnedDirError('owned_dir_not_ours', target);
     }
   }
 
   const ownedPath = target;
   const ownedIdentity = identity;
 
-  // Rule 5: check every entry before reaping empty untagged generated directories.
-  const emptyOrphans: string[] = [];
+  // Rule 5: check every entry before reaping empty or mid-tag-write interrupted leaves.
+  const orphans: Array<{ readonly path: string; readonly unlinkTag: boolean }> = [];
   for (const name of readdirSync(ownedPath).sort()) {
     if (name === TAG_NAME) continue;
     const entryPath = join(ownedPath, name);
@@ -222,15 +261,22 @@ export function openOwnedDir(spec: OwnedDirSpec): OwnedDir {
     if (stat.dev !== ownedIdentity.dev) {
       throw new OwnedDirError('owned_dir_other_device', entryPath);
     }
-    if (hasExactTag(entryPath, expectedTag)) continue;
-    if (readdirSync(entryPath).length === 0) {
-      emptyOrphans.push(entryPath);
+    const tagState = readTagState(entryPath, expectedTag);
+    if (tagState === 'exact') continue;
+    const leafEntries = readdirSync(entryPath);
+    if (leafEntries.length === 0) {
+      orphans.push({ path: entryPath, unlinkTag: false });
+      continue;
+    }
+    if (leafEntries.length === 1 && leafEntries[0] === TAG_NAME && tagState === 'partial') {
+      orphans.push({ path: entryPath, unlinkTag: true });
       continue;
     }
     throw new OwnedDirError('owned_dir_stranger', entryPath);
   }
-  for (const orphan of emptyOrphans) {
-    rmdirSync(orphan);
+  for (const orphan of orphans) {
+    if (orphan.unlinkTag) unlinkSync(join(orphan.path, TAG_NAME));
+    rmdirSync(orphan.path);
   }
 
   const verify = (): void => {
