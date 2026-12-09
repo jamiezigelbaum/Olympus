@@ -27,10 +27,10 @@ const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   // Working ceiling: the measured size at L8's merge (lead 18:08Z); the final one comes from its
   // size review.
   'tools/migrate-v1': 4_965,
-  // Working ceiling: the measured size of the grader and the made-up archive at the grader's merge
-  // (Amendment 50); final at Gate 1. A package with no src/ folder is counted by its non-test .ts
-  // files.
-  'proving-ground': 6_359,
+  // Working ceiling: the measured size of the grader and the made-up archive after the grader's
+  // slimming round (Amendment 55; 6,359 at Amendment 50); final at Gate 1. A package with no src/
+  // folder is counted by its non-test .ts files.
+  'proving-ground': 6_200,
 };
 
 // Milestone 0's code is left out of the proving ground's count until it is removed.
