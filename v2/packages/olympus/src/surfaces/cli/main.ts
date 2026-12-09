@@ -5,14 +5,13 @@ import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
-  AnswerInput,
+  ItemFilter,
+  LimitName,
   ListGroupBy,
-  ListInput,
   ListKind,
   ListSort,
-  ReadInput,
   ReadOrder,
-  SearchInput,
+  ResolvedLimitEntry,
   SearchSort,
   TurnFacts,
   VerbOutcome,
@@ -23,6 +22,7 @@ import {
   ENGINE_DOWN_MESSAGE,
   EngineUnavailableError,
   createEngineSurfaceClient,
+  findLimitValue,
   readInstallFacts,
   resolveSurfaceInstall,
   type EngineSurfaceClient,
@@ -56,11 +56,9 @@ import {
   type CliSetupProvisioner,
 } from './setup.ts';
 
-export function createCliSurfaceClient(
+export const createCliSurfaceClient = (
   options: Omit<EngineSurfaceClientOptions, 'surfaceKind'> = {},
-): EngineSurfaceClient {
-  return createEngineSurfaceClient({ ...options, surfaceKind: 'cli' });
-}
+): EngineSurfaceClient => createEngineSurfaceClient({ ...options, surfaceKind: 'cli' });
 
 export interface RunCliOptions {
   readonly client?: EngineSurfaceClient;
@@ -77,6 +75,62 @@ export interface RunCliResult {
 
 const KNOWN_COMMANDS = new Set(['setup', 'status', 'doctor', 'list', 'read', 'search', 'answer']);
 const USAGE = 'Usage: olympus <setup|status|doctor|list|read|search|answer> [options] [--json]\n';
+const LIMITS_UNAVAILABLE_NOTE = 'Engine is not answering with limits; defaults are not shown.';
+
+const VERB_HELP: Readonly<
+  Record<string, readonly [string, readonly [string, string, LimitName?, LimitName?][]]>
+> = {
+  list: ['', [['--limit <n>', 'Max rows', 'LIST_DEFAULT_LIMIT', 'LIST_MAX_LIMIT']]],
+  read: [
+    ' [item_id...]',
+    [
+      ['--item-id <id>', 'Item IDs to read', undefined, 'READ_MAX_ITEMS'],
+      [
+        '--last-n <n>',
+        'Recent messages',
+        'READ_DEFAULT_WINDOW_MESSAGES',
+        'READ_MAX_WINDOW_MESSAGES',
+      ],
+    ],
+  ],
+  search: [' <query>', [['--limit <n>', 'Max hits', 'SEARCH_DEFAULT_LIMIT', 'SEARCH_MAX_LIMIT']]],
+  answer: [
+    ' <question>',
+    [['--item-id <id>', 'Item IDs to answer from', undefined, 'READ_MAX_ITEMS']],
+  ],
+};
+
+async function formatCommandHelp(
+  command: string,
+  getClient: () => EngineSurfaceClient,
+): Promise<string> {
+  const spec = VERB_HELP[command];
+  const usage = `Usage: olympus ${command}${spec?.[0] ?? ''} [options] [--json]`;
+  if (!spec) {
+    return `${usage}\n`;
+  }
+  let entries: readonly ResolvedLimitEntry[] | null = null;
+  let note: string | null = null;
+  try {
+    entries = (await getClient().limits()).limits;
+  } catch (err) {
+    note = err instanceof EngineUnavailableError ? ENGINE_DOWN_MESSAGE : LIMITS_UNAVAILABLE_NOTE;
+  }
+  const lines = [
+    usage,
+    ...spec[1].map(([flag, label, defKey, maxKey]) => {
+      const parts = entries
+        ? [
+            defKey ? `default ${findLimitValue(entries, defKey)}` : '',
+            maxKey ? `max ${findLimitValue(entries, maxKey)}` : '',
+          ].filter(Boolean)
+        : [];
+      return `  ${flag}  ${label}${parts.length > 0 ? ` (${parts.join(', ')})` : ''}`;
+    }),
+    ...(note ? [note] : []),
+  ];
+  return `${lines.join('\n')}\n`;
+}
 
 export async function runCli(
   argv: readonly string[],
@@ -90,17 +144,29 @@ export async function runCli(
     return { exitCode: 2, stdout: '', stderr: `${msg}\n` };
   }
   const asJson = p.bools.get('json') === true;
-  if (!p.command || p.bools.get('help') === true) {
+  if (!p.command) {
     return { exitCode: 0, stdout: USAGE, stderr: '' };
   }
   if (!KNOWN_COMMANDS.has(p.command)) {
     return { exitCode: 2, stdout: '', stderr: `Unknown command: ${p.command}\n${USAGE}` };
   }
 
+  const getClient = (): EngineSurfaceClient =>
+    options.client ??
+    createCliSurfaceClient(
+      resolveSurfaceInstall(
+        { dataDir: flagStr(p, 'data-dir'), port: flagInt(p, 'port') },
+        options.installFacts,
+      ),
+    );
+
   const emit = <T>(data: T, formatPlain: (value: T) => string): RunCliResult =>
     formatCliOutput(data, asJson, formatPlain);
 
   try {
+    if (p.bools.get('help') === true) {
+      return { exitCode: 0, stdout: await formatCommandHelp(p.command, getClient), stderr: '' };
+    }
     if (p.command === 'setup') {
       const res = await runCliSetup({
         dataDir: flagStr(p, 'data-dir'),
@@ -111,19 +177,7 @@ export async function runCli(
       return emit(res, formatSetupPlain);
     }
 
-    const client =
-      options.client ??
-      (() => {
-        const install = resolveSurfaceInstall(
-          { dataDir: flagStr(p, 'data-dir'), port: flagInt(p, 'port') },
-          options.installFacts,
-        );
-        return createCliSurfaceClient({
-          dataDir: install.dataDir,
-          host: install.host,
-          port: install.port,
-        });
-      })();
+    const client = getClient();
     const turn: TurnFacts = {
       session_id: options.sessionId ?? `cli_${randomUUID()}`,
       session_kind: 'cli',
@@ -131,65 +185,82 @@ export async function runCli(
       supports_direct_send: false,
       approval_channel: 'approval_page',
     };
-    const callId = flagStr(p, 'call-id');
-
-    const runVerb = async <T>(
-      invoke: (cid?: string) => Promise<VerbOutcome<T>>,
-      format: (r: T) => string,
-    ): Promise<RunCliResult> => {
-      // Single wait budget (R36): return running result and call_id immediately on first timeout.
-      const out = await invoke(callId);
-      if (out.status === 'running') {
-        return emit(out, (r) => `Still running (call_id: ${r.call_id})\n`);
-      }
-      return emit(out, format);
+    const optStr = (k: string): string | undefined => flagStr(p, k) || undefined;
+    const optFilter = (): ItemFilter | undefined => {
+      const f = parseItemFilter(p);
+      return Object.keys(f).length > 0 ? f : undefined;
     };
+    const callId = optStr('call-id');
+    const limitFor = async (
+      flag: string,
+      name: LimitName,
+      apply = true,
+    ): Promise<number | undefined> =>
+      flagInt(p, flag) ??
+      (apply && !callId ? findLimitValue((await client.limits()).limits, name) : undefined);
+    // Single wait budget (R36): return running result and call_id immediately on first timeout.
+    const finish = <T, U = T>(
+      out: VerbOutcome<T>,
+      format: (r: U) => string,
+      select: (r: T) => U = (r) => r as unknown as U,
+    ): RunCliResult =>
+      out.status === 'running'
+        ? emit(out, (r) => `Still running (call_id: ${r.call_id})\n`)
+        : emit(select(out), format);
 
     switch (p.command) {
-      case 'status': {
-        const res = await client.status();
-        return emit(res, formatStatusPlain);
-      }
+      case 'status':
+        return finish(
+          await client.manageTyped({ action: 'status' }, turn, callId),
+          formatStatusPlain,
+          (r) => (r as Extract<ManageResult, { readonly action: 'status' }>).data,
+        );
       case 'doctor':
-        return await runVerb(
-          (cid) =>
-            client.manageTyped(
-              { action: 'doctor', ...(p.bools.get('fix') ? { fix: true } : {}) },
-              turn,
-              cid,
-            ),
+        return finish(
+          await client.manageTyped(
+            { action: 'doctor', ...(p.bools.get('fix') ? { fix: true } : {}) },
+            turn,
+            callId,
+          ),
           (r) => formatDoctorPlain(r as Extract<ManageResult, { readonly action: 'doctor' }>),
         );
-      case 'list': {
-        const base: ListInput = {
-          ...parseItemFilter(p),
-          ...(flagStr(p, 'kind') ? { kind: flagStr(p, 'kind') as ListKind } : {}),
-          ...(flagStr(p, 'group-by') ? { group_by: flagStr(p, 'group-by') as ListGroupBy } : {}),
-          ...(flagStr(p, 'sort') ? { sort: flagStr(p, 'sort') as ListSort } : {}),
-          ...(flagInt(p, 'limit') !== undefined ? { limit: flagInt(p, 'limit') } : {}),
-          ...(flagStr(p, 'cursor') ? { cursor: flagStr(p, 'cursor') } : {}),
-        };
-        return await runVerb(
-          (cid) => client.list({ ...base, ...(cid ? { call_id: cid } : {}) }, turn),
+      case 'list':
+        return finish(
+          await client.list(
+            {
+              ...parseItemFilter(p),
+              kind: optStr('kind') as ListKind | undefined,
+              group_by: optStr('group-by') as ListGroupBy | undefined,
+              sort: optStr('sort') as ListSort | undefined,
+              limit: await limitFor('limit', 'LIST_DEFAULT_LIMIT'),
+              cursor: optStr('cursor'),
+              call_id: callId,
+            },
+            turn,
+          ),
           formatListPlain,
         );
-      }
       case 'read': {
-        const filter = parseItemFilter(p);
+        const filter = optFilter();
         const itemIds = [...(flagList(p, 'item-id') ?? []), ...p.positionals];
-        const base: ReadInput = {
-          ...(itemIds.length > 0 ? { item_ids: itemIds } : {}),
-          ...(flagStr(p, 'conversation-id')
-            ? { conversation_id: flagStr(p, 'conversation-id') }
-            : {}),
-          ...(flagInt(p, 'last-n') !== undefined ? { last_n: flagInt(p, 'last-n') } : {}),
-          ...(Object.keys(filter).length > 0 ? { filter } : {}),
-          ...(flagStr(p, 'order') ? { order: flagStr(p, 'order') as ReadOrder } : {}),
-          ...(flagStr(p, 'cursor') ? { cursor: flagStr(p, 'cursor') } : {}),
-          ...(flagStr(p, 'span') ? { span: parseSpan(flagStr(p, 'span')!) } : {}),
-        };
-        return await runVerb(
-          (cid) => client.read({ ...base, ...(cid ? { call_id: cid } : {}) }, turn),
+        const conversationId = optStr('conversation-id');
+        const span = optStr('span') ? parseSpan(optStr('span')!) : undefined;
+        const needsWindow =
+          itemIds.length === 0 && !span && (conversationId !== undefined || filter !== undefined);
+        return finish(
+          await client.read(
+            {
+              ...(itemIds.length > 0 ? { item_ids: itemIds } : {}),
+              conversation_id: conversationId,
+              last_n: await limitFor('last-n', 'READ_DEFAULT_WINDOW_MESSAGES', needsWindow),
+              filter,
+              order: optStr('order') as ReadOrder | undefined,
+              cursor: optStr('cursor'),
+              span,
+              call_id: callId,
+            },
+            turn,
+          ),
           formatReadPlain,
         );
       }
@@ -198,16 +269,18 @@ export async function runCli(
         if (!query) {
           return { exitCode: 2, stdout: '', stderr: 'search requires a query\n' };
         }
-        const filter = parseItemFilter(p);
-        const base: SearchInput = {
-          query,
-          ...(Object.keys(filter).length > 0 ? { filter } : {}),
-          ...(flagStr(p, 'sort') ? { sort: flagStr(p, 'sort') as SearchSort } : {}),
-          ...(flagInt(p, 'limit') !== undefined ? { limit: flagInt(p, 'limit') } : {}),
-          ...(flagStr(p, 'cursor') ? { cursor: flagStr(p, 'cursor') } : {}),
-        };
-        return await runVerb(
-          (cid) => client.search({ ...base, ...(cid ? { call_id: cid } : {}) }, turn),
+        return finish(
+          await client.search(
+            {
+              query,
+              filter: optFilter(),
+              sort: optStr('sort') as SearchSort | undefined,
+              limit: await limitFor('limit', 'SEARCH_DEFAULT_LIMIT'),
+              cursor: optStr('cursor'),
+              call_id: callId,
+            },
+            turn,
+          ),
           formatSearchPlain,
         );
       }
@@ -216,19 +289,19 @@ export async function runCli(
         if (!question) {
           return { exitCode: 2, stdout: '', stderr: 'answer requires a question\n' };
         }
-        const filter = parseItemFilter(p);
         const itemIds = flagList(p, 'item-id');
-        const base: AnswerInput = {
-          question,
-          ...(itemIds && itemIds.length > 0 ? { item_ids: itemIds } : {}),
-          ...(Object.keys(filter).length > 0 ? { filter } : {}),
-          ...(flagStr(p, 'conversation-id')
-            ? { conversation_id: flagStr(p, 'conversation-id') }
-            : {}),
-          ...(p.bools.get('deep-read') ? { deep_read: true } : {}),
-        };
-        return await runVerb(
-          (cid) => client.answer({ ...base, ...(cid ? { call_id: cid } : {}) }, turn),
+        return finish(
+          await client.answer(
+            {
+              question,
+              ...(itemIds && itemIds.length > 0 ? { item_ids: itemIds } : {}),
+              filter: optFilter(),
+              conversation_id: optStr('conversation-id'),
+              ...(p.bools.get('deep-read') ? { deep_read: true } : {}),
+              call_id: callId,
+            },
+            turn,
+          ),
           formatAnswerPlain,
         );
       }
@@ -236,15 +309,7 @@ export async function runCli(
         return { exitCode: 2, stdout: '', stderr: `Unknown command: ${p.command}\n${USAGE}` };
     }
   } catch (err) {
-    if (err instanceof CliSetupError) {
-      return asJson
-        ? {
-            exitCode: 1,
-            stdout: formatJson({ ok: false, error: err.message, created: err.created }),
-            stderr: '',
-          }
-        : { exitCode: 1, stdout: '', stderr: formatSetupErrorPlain(err) };
-    }
+    const isSetup = err instanceof CliSetupError;
     const msg =
       err instanceof EngineUnavailableError
         ? ENGINE_DOWN_MESSAGE
@@ -252,17 +317,24 @@ export async function runCli(
           ? err.message
           : String(err);
     return asJson
-      ? { exitCode: 1, stdout: formatJson({ ok: false, error: msg }), stderr: '' }
-      : { exitCode: 1, stdout: '', stderr: `${msg}\n` };
+      ? {
+          exitCode: 1,
+          stdout: formatJson({
+            ok: false,
+            error: msg,
+            ...(isSetup ? { created: err.created } : {}),
+          }),
+          stderr: '',
+        }
+      : { exitCode: 1, stdout: '', stderr: isSetup ? formatSetupErrorPlain(err) : `${msg}\n` };
   }
 }
 
-const isMain =
+if (
   typeof process !== 'undefined' &&
   typeof process.argv[1] === 'string' &&
-  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+) {
   const res = await runCli(process.argv.slice(2), {
     installFacts: readInstallFacts(process.platform, homedir(), process.env),
     setupProvisioner: DEFAULT_SETUP_PROVISIONER,

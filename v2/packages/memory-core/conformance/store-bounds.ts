@@ -80,6 +80,10 @@ const SCOPED_BOUND_SPECS: Record<ScopedStoreMethodName, ScopedBoundSpec> = {
     // Single-id read; no id list or limit parameter.
   },
 
+  explainItemLevel: async () => {
+    // Single-id read; no id list or limit parameter (Amendment 48).
+  },
+
   getItems: async ({ store, scope, limits, sqlLog }) => {
     const atCap = await store.getItems(scope, makeSyntheticIds(limits.TOTAL_MATCHING_CAP, 'gi'));
     expect(Array.isArray(atCap)).toBe(true);
