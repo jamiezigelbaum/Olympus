@@ -31,6 +31,7 @@ export interface CreateConnectorLocalOptions {
   readonly store: Store;
   readonly limits: Limits;
   readonly signal: AbortSignal;
+  readonly getSignal?: () => AbortSignal;
   readonly helpers?: HelperTable;
   readonly beforeAction?: (accountId: string, helper: string, action: string) => Promise<void>;
   readonly onDetachedStart?: (child: ChildProcess) => void;
@@ -188,7 +189,7 @@ export function createConnectorLocal(opts: CreateConnectorLocalOptions): Connect
         rootReal: helperCheck.fullPath,
         configJson: acct?.config_json ?? '{}',
         limits: opts.limits,
-        signal: opts.signal,
+        signal: opts.getSignal ? opts.getSignal() : opts.signal,
         onDetachedStart: opts.onDetachedStart,
       });
     },

@@ -10,6 +10,7 @@ import { walkPathUnderDataDir } from '../layout-walk.ts';
 import type { ModelRunResult } from '../contracts/model-provider.ts';
 import type { ItemOriginal, RecordExtractResultInput, ScopedItem } from '../contracts/store.ts';
 import { type OwnedDir, OwnedDirError, openOwnedDir } from '../owned-dir.ts';
+import { EXTRACT_ERROR_CODES, type ExtractErrorCode, type WorkFailureCode } from '../types.ts';
 import { handleStageErr, type StageContext, withStageFlight } from './stages.ts';
 
 const OWNER_FILE_MODE = 0o600; // number-ok: POSIX owner-only file permissions
@@ -30,9 +31,15 @@ export interface ExtractFileHandle {
 
 type ResolveExtractOutcome =
   | { readonly kind: 'file'; readonly file: ExtractFileHandle }
-  | { readonly kind: 'skip'; readonly reason: string }
-  | { readonly kind: 'retry'; readonly error: Error }
-  | { readonly kind: 'failed'; readonly error: string };
+  | { readonly kind: 'skip'; readonly reason: ExtractErrorCode }
+  | { readonly kind: 'retry'; readonly code: WorkFailureCode }
+  | { readonly kind: 'failed'; readonly error: ExtractErrorCode };
+
+function toExtractErrorCode(raw: string | null | undefined): ExtractErrorCode {
+  return raw !== undefined && raw !== null && Object.hasOwn(EXTRACT_ERROR_CODES, raw)
+    ? (raw as ExtractErrorCode)
+    : 'failed';
+}
 
 export function openExtractWorkDir(dataDir: string): OwnedDir {
   return openOwnedDir({
@@ -64,11 +71,11 @@ async function resolveExtractFile(
       leaf: 'file',
     });
     if (!check.ok) {
-      if (check.notFound) return { kind: 'retry', error: new Error('original_missing') };
+      if (check.notFound) return { kind: 'retry', code: 'original_missing' };
       if (check.failure.outcome === 'transient') {
-        return { kind: 'retry', error: new Error('original_stat_failed') };
+        return { kind: 'retry', code: 'original_unreadable' };
       }
-      return { kind: 'failed', error: 'original_not_regular_file' };
+      return { kind: 'failed', error: 'not_regular_file' };
     }
     const size = check.stat!.size;
     if (size > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
@@ -92,7 +99,7 @@ async function resolveExtractFile(
     return { kind: 'skip', reason: 'too_large' };
   }
   const descriptor = ctx.connectorRegistry.find(item.source);
-  if (!descriptor) return { kind: 'retry', error: new Error('missing_connector_descriptor') };
+  if (!descriptor) return { kind: 'retry', code: 'no_connector' };
   const http = createConnectorHttp({
     accountId: item.account_id,
     auth: descriptor.auth,
@@ -104,15 +111,18 @@ async function resolveExtractFile(
     maxBytes: ctx.limits.EXTRACT_MAX_FILE_BYTES,
   });
   const res = await http({ method: 'GET', url: original.url });
-  if (ctx.signal.aborted) return { kind: 'retry', error: new Error('cancelled') };
+  if (ctx.signal.aborted) return { kind: 'retry', code: 'cancelled' };
   if (res.outcome !== 'ok') {
     if (res.outcome === 'item_bad' && res.status === 413) {
       return { kind: 'skip', reason: 'too_large' };
     }
     if (res.outcome === 'item_bad' && res.status !== 404) {
-      return { kind: 'failed', error: res.message };
+      return { kind: 'failed', error: 'failed' };
     }
-    return { kind: 'retry', error: new Error(res.message) };
+    return {
+      kind: 'retry',
+      code: res.status === 404 ? 'original_missing' : 'original_unreadable',
+    };
   }
   const bytes = res.bodyBytes ?? new TextEncoder().encode(res.bodyText);
   if (bytes.byteLength > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
@@ -124,7 +134,7 @@ async function resolveExtractFile(
     workDir = ctx.extractWorkDir ?? openExtractWorkDir(ctx.dataDir);
     leaf = workDir.makeLeaf(EXTRACT_WORK_LEAF_PREFIX);
   } catch (err) {
-    if (err instanceof OwnedDirError) return { kind: 'failed', error: err.code };
+    if (err instanceof OwnedDirError) return { kind: 'failed', error: 'work_folder' };
     throw err;
   }
   const tempPath = join(leaf, EXTRACT_WORK_FILENAME);
@@ -132,7 +142,7 @@ async function resolveExtractFile(
     await writeFile(tempPath, bytes, { mode: OWNER_FILE_MODE });
   } catch (err) {
     workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
-    if (err instanceof OwnedDirError) return { kind: 'failed', error: err.code };
+    if (err instanceof OwnedDirError) return { kind: 'failed', error: 'work_folder' };
     throw err;
   }
   return {
@@ -150,10 +160,21 @@ async function resolveExtractFile(
 }
 
 const writeExtract = (ctx: StageContext, input: RecordExtractResultInput) =>
-  ctx.trackedWrite(() => ctx.store.recordExtractResult(input));
+  ctx.trackedWrite(() =>
+    ctx.store.recordExtractResult({
+      ...input,
+      ...(input.extract_error !== undefined && input.extract_error !== null
+        ? { extract_error: toExtractErrorCode(input.extract_error) }
+        : {}),
+    }),
+  );
 
 const skipExtract = (ctx: StageContext, itemId: string, reason: string) =>
-  writeExtract(ctx, { item_id: itemId, extract_status: 'skipped', extract_error: reason });
+  writeExtract(ctx, {
+    item_id: itemId,
+    extract_status: 'skipped',
+    extract_error: toExtractErrorCode(reason),
+  });
 
 async function processExtractFile(
   ctx: StageContext,
@@ -184,12 +205,12 @@ async function processExtractFile(
     } else if (res.status === 'skipped') {
       await skipExtract(ctx, item.id, res.reason);
     } else if (res.retryable) {
-      await ctx.recordFailure(item.id, 'extract', new Error(res.error));
+      await ctx.recordFailure(item.id, 'extract', 'extract_failed');
     } else {
       await writeExtract(ctx, {
         item_id: item.id,
         extract_status: 'failed',
-        extract_error: res.error,
+        extract_error: toExtractErrorCode(res.error),
       });
     }
     return;
@@ -263,7 +284,7 @@ export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
         continue;
       }
       if (resolved.kind === 'retry') {
-        await ctx.recordFailure(item.id, 'extract', resolved.error);
+        await ctx.recordFailure(item.id, 'extract', resolved.code);
         continue;
       }
       if (resolved.kind === 'failed') {

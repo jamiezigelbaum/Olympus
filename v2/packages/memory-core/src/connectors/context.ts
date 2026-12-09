@@ -6,6 +6,7 @@ import type {
   ConnectorHttpRequest,
   ConnectorHttpResponse,
   ConnectorLocal,
+  CustomSessionStore,
   SourceCostModel,
   SourceDescriptor,
   SourcePartDescriptor,
@@ -50,6 +51,8 @@ export interface CreateConnectorContextOptions {
     action: string,
   ) => Promise<void>;
   readonly onDetachedHelper?: (child: ChildProcess) => void;
+  readonly local?: ConnectorLocal;
+  readonly sessionStore?: CustomSessionStore;
 }
 
 export async function isDailySpendCapReached(
@@ -65,7 +68,7 @@ export async function isDailySpendCapReached(
   return spent.total_microusd >= limits[costModel.daily_cap_limit_name];
 }
 
-function unconfiguredLocal(): ConnectorLocal {
+export function unconfiguredLocal(): ConnectorLocal {
   const fail = async () => ({
     outcome: 'item_bad' as const,
     message: 'local helper folder not configured',
@@ -134,20 +137,25 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
   }
 
   const local: ConnectorLocal | undefined = opts.descriptor.local
-    ? opts.dataDir
-      ? createConnectorLocal({
-          accountId: opts.account.id,
-          localSpec: opts.descriptor.local,
-          dataDir: opts.dataDir,
-          store: opts.store,
-          limits,
-          signal: opts.signal,
-          helpers: opts.helpers,
-          beforeAction: opts.beforeHelperAction,
-          onDetachedStart: opts.onDetachedHelper,
-        })
-      : unconfiguredLocal()
+    ? (opts.local ??
+      (opts.dataDir
+        ? createConnectorLocal({
+            accountId: opts.account.id,
+            localSpec: opts.descriptor.local,
+            dataDir: opts.dataDir,
+            store: opts.store,
+            limits,
+            signal: opts.signal,
+            helpers: opts.helpers,
+            beforeAction: opts.beforeHelperAction,
+            onDetachedStart: opts.onDetachedHelper,
+          })
+        : unconfiguredLocal()))
     : undefined;
+  const sessionStore: CustomSessionStore | undefined =
+    opts.descriptor.auth.kind === 'custom_session'
+      ? (opts.sessionStore ?? createCustomSessionStore(opts.credentialStore, opts.account.id))
+      : undefined;
 
   const ctx: ConnectorContext = {
     accountId: opts.account.id,
@@ -192,9 +200,7 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
       }
       return { accepted: res.accepted };
     },
-    ...(opts.descriptor.auth.kind === 'custom_session'
-      ? { sessionStore: createCustomSessionStore(opts.credentialStore, opts.account.id) }
-      : {}),
+    ...(sessionStore ? { sessionStore } : {}),
     ...(local ? { local } : {}),
   };
 
