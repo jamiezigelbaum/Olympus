@@ -29,8 +29,8 @@ function tagText(tagOwner = owner): string {
   return `${signature}\n# Created by ${tagOwner}\n`;
 }
 
-function writeTag(dir: string, text = tagText()): void {
-  writeFileSync(join(dir, tag), text, { flag: 'wx' });
+function writeTag(dir: string, contents: string | Buffer = tagText()): void {
+  writeFileSync(join(dir, tag), contents, { flag: 'wx', mode: 0o600 });
 }
 
 function generatedName(prefix = 'piece'): string {
@@ -214,7 +214,6 @@ describe('2. open creates or adopts one owner-only directory', () => {
       'link to another tagged directory',
       (path, { root }) => symlinkSync(taggedDir(join(root, 'elsewhere')), path),
     ],
-    ['empty owner directory before its tag write', makeDir],
     ['untagged owner directory with a caller file', plantDir],
     ['directory readable by another user', (path) => chmodSync(taggedDir(path), 0o744)],
   ];
@@ -235,8 +234,6 @@ describe('3. open checks the exact tag bytes', () => {
 
   const wrongTags = [
     ['other owner', tagText('@fixture/other')],
-    ['empty tag after exclusive create', ''],
-    ['interrupted tag write', `${signature}\n# Created by `],
     ['extra bytes', `${tagText()}${strangerText}\n`],
   ] as const;
   for (const [name, contents] of wrongTags) {
@@ -330,6 +327,56 @@ describe('4. makeLeaf and leaves require generated names and tags', () => {
 });
 
 describe('5. reopen handles generated interruption states', () => {
+  const fullTag = Buffer.from(tagText());
+  const partialTag = fullTag.subarray(0, fullTag.length - 1);
+  const interruptedTags = [
+    ['before writing its tag', undefined],
+    ['after creating a zero-byte tag', Buffer.alloc(0)],
+    ['part way through writing its tag', partialTag],
+  ] as const;
+
+  for (const [stage, contents] of interruptedTags) {
+    fixtureTest(`open finishes the fixed directory interrupted ${stage}`, (f) => {
+      const before = disk(f.root);
+      makeDir(f.owned);
+      if (contents !== undefined) writeTag(f.owned, contents);
+      const original = lstatSync(f.owned);
+
+      const dir = f.open();
+      expect(dir.path).toBe(f.owned);
+      expect(lstatSync(f.owned).ino).toBe(original.ino);
+      expect(readFileSync(join(f.owned, tag))).toEqual(fullTag);
+      expect(readdirSync(f.owned)).toEqual([tag]);
+      expect(disk(f.root, f.owned)).toEqual(before);
+    });
+
+    fixtureTest(`open removes a generated leaf interrupted ${stage}`, (f) => {
+      const dir = f.open();
+      const kept = dir.makeLeaf('keep');
+      writeFileSync(join(kept, 'sentinel'), payload);
+      const before = disk(f.root);
+      const interrupted = makeDir(join(dir.path, generatedName()));
+      if (contents !== undefined) writeTag(interrupted, contents);
+
+      f.open();
+      assertMissing(interrupted);
+      expect(disk(f.root)).toEqual(before);
+    });
+  }
+
+  fixtureTest('open refuses a fixed directory with a tag prefix and a caller file', (f) => {
+    plantDir(f.owned, f);
+    writeTag(f.owned, partialTag);
+    assertRefusal(f.root, 'owned_dir_not_ours', f.owned, f.open);
+  });
+
+  fixtureTest('open refuses a generated leaf with a tag prefix and a caller file', (f) => {
+    const leaf = join(f.open().path, generatedName());
+    plantDir(leaf, f);
+    writeTag(leaf, partialTag);
+    assertRefusal(f.root, 'owned_dir_stranger', leaf, f.open);
+  });
+
   for (const [name, plant] of strangerKinds) {
     fixtureTest(`open refuses a stranger ${name} before removing an empty orphan`, (f) => {
       f.open();
@@ -351,34 +398,21 @@ describe('5. reopen handles generated interruption states', () => {
     assertRefusal(f.root, 'owned_dir_stranger', stranger, f.open);
   });
 
-  for (const [stage, contents] of [
-    ['an empty', ''],
-    ['a partially written', signature],
-  ] as const) {
-    fixtureTest(`open preserves a generated directory with ${stage} tag`, (f) => {
-      const stranger = makeDir(join(f.open().path, generatedName()));
-      writeTag(stranger, contents);
-      assertRefusal(f.root, 'owned_dir_stranger', stranger, f.open);
-    });
-  }
-
   fixtureTest('open preserves a generated directory with a different owner tag', (f) => {
     const stranger = makeDir(join(f.open().path, generatedName()));
     writeTag(stranger, tagText('@fixture/other'));
     assertRefusal(f.root, 'owned_dir_stranger', stranger, f.open);
   });
 
-  fixtureTest('open reaps only empty untagged leaves after mkdir or tag unlink', (f) => {
+  fixtureTest('open reaps an empty generated leaf after its tag is unlinked', (f) => {
     const dir = f.open();
     const kept = dir.makeLeaf('keep');
     writeFileSync(join(kept, 'sentinel'), payload);
     const expected = disk(f.root);
-    const interruptedCreate = makeDir(join(dir.path, generatedName()));
     const interruptedRemoval = dir.makeLeaf('used');
     unlinkSync(join(interruptedRemoval, tag));
     const reopened = f.open();
     expect(reopened.leaves()).toEqual([kept]);
-    assertMissing(interruptedCreate);
     assertMissing(interruptedRemoval);
     expect(disk(f.root)).toEqual(expected);
   });
