@@ -8,6 +8,11 @@ import type {
   StoreFtsHit,
   StoreFtsQuery,
   StoreFtsResult,
+  StoreSearchCount,
+  StoreSearchCountQuery,
+  StoreTitleHit,
+  StoreTitleQuery,
+  StoreTitleResult,
   StoreVectorHit,
   StoreVectorQuery,
   StoreVectorResult,
@@ -24,20 +29,30 @@ import {
   type Level,
   type MediaKind,
   type ReadScope,
+  type SearchFacetBucket,
   type StaleAccountRef,
 } from '../types.ts';
 import type { SqliteDatabase, SqlParam } from './driver.ts';
 import {
-  buildFtsQuery,
   buildItemFilterSql,
+  buildSearchMatchParts,
   buildTrigramQuery,
   escapeLike,
   expandSearchNameKinds,
   placeholders,
   pushInFilter,
 } from './filters.ts';
-import { decodeCursor, encodeCursor, isContentWithheld, sqlMaxLevelForScope } from './helpers.ts';
+import {
+  decodeCursor,
+  encodeCursor,
+  formatTotalMatching,
+  isContentWithheld,
+  sqlMaxLevelForScope,
+} from './helpers.ts';
 import type { ExactFloat32VectorIndex } from './vectors.ts';
+
+const ONE_SECOND = 1;
+const MS_PER_SECOND = ONE_SECOND * 1_000;
 
 function toCandidateKind(entityKind: string): DisambiguationCandidate['kind'] {
   switch (entityKind) {
@@ -60,11 +75,11 @@ export function createStoreSearchReaders(
   return {
     async searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult> {
       assertMintedReadScope(scope);
-      const ftsExpr = buildFtsQuery(query.query);
-      if (!ftsExpr) return { hits: [] };
+      const parts = buildSearchMatchParts(query.query, query.filter, 'i');
+      if (!parts.ftsExpr) return { hits: [] };
       const sort = query.sort ?? 'relevance';
       const limit = Math.max(1, Math.min(query.limit, limits.SEARCH_FTS_CANDIDATES));
-      const b = buildItemFilterSql(query.filter, 'i');
+      const b = parts.filterSql;
       const sqlMax = sqlMaxLevelForScope(scope);
       const inC = [
         'chunks_fts MATCH ?',
@@ -72,7 +87,7 @@ export function createStoreSearchReaders(
         'cel.effective_tier != ?',
         ...b.clauses,
       ];
-      const inP: SqlParam[] = [sqlMax, sqlMax, ftsExpr, LEVEL_SECRET, ...b.params];
+      const inP: SqlParam[] = [sqlMax, sqlMax, parts.ftsExpr, LEVEL_SECRET, ...b.params];
       let outW = '';
       const outP: SqlParam[] = [];
       if (query.cursor) {
@@ -152,6 +167,11 @@ export function createStoreSearchReaders(
     async searchVectors(scope: ReadScope, query: StoreVectorQuery): Promise<StoreVectorResult> {
       assertMintedReadScope(scope);
       if (query.limit <= 0) return { hits: [] };
+      const activeVersion =
+        db
+          .prepare('SELECT index_version FROM embed_active_version WHERE id = 1', 'embed_ver_get')
+          .get<{ index_version: string | null }>()?.index_version ?? null;
+      if (activeVersion === null) return { hits: [] };
       const limit = Math.min(query.limit, limits.SEARCH_VECTOR_CANDIDATES);
       const b = buildItemFilterSql(query.filter, 'i');
       let allowedItemIds: ReadonlySet<string> | undefined;
@@ -165,15 +185,20 @@ export function createStoreSearchReaders(
       }
       const ranked = vectors.searchSync(query.vector, limit, {
         allowed_item_ids: allowedItemIds,
-        index_version: query.index_version,
+        index_version: activeVersion,
       });
       if (ranked.length === 0) return { hits: [] };
 
       const chunkIds = ranked.map((h) => h.chunk_id);
+      const sqlMax = sqlMaxLevelForScope(scope);
       const levelRows = db
         .prepare(
-          `SELECT cel.chunk_id, cel.is_live, cel.effective_tier, i.id AS item_id, i.conversation_id
+          `SELECT cel.chunk_id, cel.is_live, cel.effective_tier, i.id AS item_id, i.conversation_id,
+             c.start_char, c.end_char,
+             CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading,
+             CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet
            FROM chunk_effective_levels cel
+           JOIN chunks c ON c.id = cel.chunk_id
            JOIN items i ON i.id = cel.item_id
            WHERE cel.chunk_id IN (${placeholders(chunkIds.length)})`,
           'read_vec_levels',
@@ -184,7 +209,11 @@ export function createStoreSearchReaders(
           effective_tier: number;
           item_id: string;
           conversation_id: string | null;
-        }>(...chunkIds);
+          start_char: number;
+          end_char: number;
+          heading: string | null;
+          snippet: string | null;
+        }>(sqlMax, sqlMax, ...chunkIds);
       const levelByChunk = new Map(levelRows.map((r) => [r.chunk_id, r]));
 
       const hits: StoreVectorHit[] = [];
@@ -192,18 +221,165 @@ export function createStoreSearchReaders(
         const meta = levelByChunk.get(hit.chunk_id);
         if (!meta || meta.is_live !== 1 || Number(meta.effective_tier) === LEVEL_SECRET) continue;
         const tier = Number(meta.effective_tier) as Level;
+        const withheld = isContentWithheld(scope, tier, {
+          id: meta.item_id,
+          conversation_id: meta.conversation_id,
+        });
         hits.push({
           item_id: hit.item_id,
           chunk_id: hit.chunk_id,
           score: hit.score,
+          start_char: Number(meta.start_char),
+          end_char: Number(meta.end_char),
+          heading: withheld || meta.heading === null ? null : String(meta.heading),
           tier,
-          content_withheld: isContentWithheld(scope, tier, {
-            id: meta.item_id,
-            conversation_id: meta.conversation_id,
-          }),
+          content_withheld: withheld,
+          snippet: withheld || meta.snippet === null ? null : String(meta.snippet),
         });
       }
       return { hits };
+    },
+
+    async searchTitles(scope: ReadScope, query: StoreTitleQuery): Promise<StoreTitleResult> {
+      assertMintedReadScope(scope);
+      if (query.limit <= 0) return { hits: [] };
+      const parts = buildSearchMatchParts(query.query, query.filter, 'i');
+      if (!parts.titleOrFolderSql || !parts.titleSql) return { hits: [] };
+      const bounded = Math.min(query.limit, limits.SEARCH_FTS_CANDIDATES);
+      const clauses = [
+        "i.status = 'live'",
+        'i.tier != ?',
+        parts.titleOrFolderSql,
+        ...parts.filterSql.clauses,
+      ];
+      const rows = db
+        .prepare(
+          `SELECT i.id AS item_id,
+             CASE WHEN ${parts.titleSql} THEN 2 ELSE 1 END AS rank
+           FROM items i
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY rank DESC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+           LIMIT ?`,
+          'read_search_titles',
+        )
+        .all<{ item_id: string; rank: number }>(
+          ...parts.titleParams,
+          LEVEL_SECRET,
+          ...parts.titleOrFolderParams,
+          ...parts.filterSql.params,
+          bounded,
+        );
+      const hits: StoreTitleHit[] = rows.map((r) => ({
+        item_id: r.item_id,
+        rank: Number(r.rank),
+      }));
+      return { hits };
+    },
+
+    async countSearchMatches(
+      scope: ReadScope,
+      query: StoreSearchCountQuery,
+    ): Promise<StoreSearchCount> {
+      assertMintedReadScope(scope);
+      const parts = buildSearchMatchParts(query.query, query.filter, 'i');
+      const empty: StoreSearchCount = {
+        total_matching: 0,
+        facets: { by_source: [], by_year: [], by_person: [], by_folder: [] },
+      };
+      const matchBranches: string[] = [];
+      const matchParams: SqlParam[] = [];
+      if (parts.ftsExpr) {
+        matchBranches.push(
+          `i.id IN (
+             SELECT c.item_id FROM chunks_fts
+             JOIN chunks c ON c.rowid = chunks_fts.rowid
+             JOIN chunk_effective_levels cel ON cel.chunk_id = c.id
+             WHERE chunks_fts MATCH ? AND cel.is_live = 1 AND cel.effective_tier != ?
+           )`,
+        );
+        matchParams.push(parts.ftsExpr, LEVEL_SECRET);
+      }
+      if (parts.titleOrFolderSql) {
+        matchBranches.push(parts.titleOrFolderSql);
+        matchParams.push(...parts.titleOrFolderParams);
+      }
+      if (matchBranches.length === 0) return empty;
+
+      const whereClauses = [
+        "i.status = 'live'",
+        'i.tier != ?',
+        `(${matchBranches.join(' OR ')})`,
+        ...parts.filterSql.clauses,
+      ];
+      const cte =
+        'WITH matched AS (' +
+        'SELECT i.id, i.source, i.sender_identity_id, COALESCE(i.authored_at, i.saved_at) AS ts ' +
+        `FROM items i WHERE ${whereClauses.join(' AND ')})`;
+      const cteParams: SqlParam[] = [LEVEL_SECRET, ...matchParams, ...parts.filterSql.params];
+      const cap = limits.TOTAL_MATCHING_CAP;
+      const facetLimit = limits.LIST_MAX_LIMIT;
+      const fmtBuckets = (
+        rows: readonly { key: string; label: string; cnt: number }[],
+      ): SearchFacetBucket[] =>
+        rows.map((r) => ({
+          key: r.key,
+          label: r.label,
+          count: formatTotalMatching(Number(r.cnt), cap),
+        }));
+
+      const totalRow = db
+        .prepare(`${cte} SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM matched LIMIT ?)`, 'cnt_srch_t')
+        .get<{ cnt: number }>(...cteParams, cap + 1);
+      const bySource = db
+        .prepare(
+          `${cte} SELECT source AS key, source AS label, COUNT(*) AS cnt FROM matched GROUP BY source ORDER BY cnt DESC, key ASC LIMIT ?`,
+          'cnt_srch_src',
+        )
+        .all<{ key: string; label: string; cnt: number }>(...cteParams, facetLimit);
+      const byYear = db
+        .prepare(
+          `${cte} SELECT strftime('%Y', ts / ?, 'unixepoch') AS key, strftime('%Y', ts / ?, 'unixepoch') AS label, COUNT(*) AS cnt FROM matched GROUP BY key ORDER BY cnt DESC, key DESC LIMIT ?`,
+          'cnt_srch_yr',
+        )
+        .all<{ key: string; label: string; cnt: number }>(
+          ...cteParams,
+          MS_PER_SECOND,
+          MS_PER_SECOND,
+          facetLimit,
+        );
+      const byPerson = db
+        .prepare(
+          `${cte}, mp AS (
+             SELECT m.id AS item_id, ip.person_id FROM matched m JOIN item_people ip ON ip.item_id = m.id
+             UNION
+             SELECT m.id AS item_id, idn.person_id FROM matched m JOIN identities idn ON idn.id = m.sender_identity_id
+           )
+           SELECT p.id AS key, p.display_name AS label, COUNT(*) AS cnt
+           FROM mp JOIN people p ON p.id = mp.person_id
+           GROUP BY p.id, p.display_name ORDER BY cnt DESC, key ASC LIMIT ?`,
+          'cnt_srch_per',
+        )
+        .all<{ key: string; label: string; cnt: number }>(...cteParams, facetLimit);
+      const byFolder = db
+        .prepare(
+          `${cte} SELECT f.id AS key, f.name AS label, COUNT(DISTINCT m.id) AS cnt
+           FROM matched m
+           JOIN item_folders ifd ON ifd.item_id = m.id
+           JOIN folders f ON f.id = ifd.folder_id
+           GROUP BY f.id, f.name ORDER BY cnt DESC, key ASC LIMIT ?`,
+          'cnt_srch_fld',
+        )
+        .all<{ key: string; label: string; cnt: number }>(...cteParams, facetLimit);
+
+      return {
+        total_matching: formatTotalMatching(Number(totalRow?.cnt ?? 0), cap),
+        facets: {
+          by_source: fmtBuckets(bySource),
+          by_year: fmtBuckets(byYear),
+          by_person: fmtBuckets(byPerson),
+          by_folder: fmtBuckets(byFolder),
+        },
+      };
     },
 
     async searchNames(

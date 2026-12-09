@@ -238,6 +238,7 @@ export function sqlMaxLevelForScope(scope: ReadScope): Level {
 export function mapScopedItem(
   r: Record<string, unknown>,
   folderNames: readonly string[],
+  namesOnly: boolean,
   scope: ReadScope,
 ): ScopedItem {
   const {
@@ -246,6 +247,7 @@ export function mapScopedItem(
     sender_name_source: _3,
     sender_value_norm: _4,
     sender_person_name: _5,
+    _has_body_text: _6,
     ...base
   } = r;
   const tier = Number(r.tier) as Level;
@@ -264,5 +266,6 @@ export function mapScopedItem(
     resolved_sender: buildResolvedSender(r),
     conversation_title: r.conversation_title == null ? null : String(r.conversation_title),
     folder_names: folderNames,
+    names_only: namesOnly,
   };
 }
