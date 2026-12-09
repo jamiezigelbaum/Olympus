@@ -61,6 +61,10 @@ const categories: readonly {
   readonly secure?: JudgeCategory;
 }[] = [
   { value: 'work', label: 'listed', private: 'work', secure: 'work' },
+  { value: 'Health', label: 'Health', secure: 'health' },
+  { value: ' health ', label: 'health with surrounding spaces', secure: 'health' },
+  { value: 'Mental Health', label: 'Mental Health', secure: 'therapy' },
+  { value: 'mental-health', label: 'mental-health', secure: 'therapy' },
   { value: ' Mental-Health ', label: 'synonym', secure: 'therapy' },
   { value: 'unlisted', label: 'unlisted', secure: 'other' },
   { value: undefined, label: 'absent' },
@@ -84,7 +88,7 @@ const privateEntry = {
   tier: 'private',
   category: 'work',
   ownRecord: false,
-  privateKind: 'none',
+  secureKind: 'none',
   confidence: 0.5,
 };
 const secureEntry = {
@@ -92,7 +96,7 @@ const secureEntry = {
   tier: 'secure',
   category: 'health',
   ownRecord: true,
-  privateKind: 'health',
+  secureKind: 'health',
   confidence: 1,
 };
 const privateVerdict: JudgeReplyVerdict = {
@@ -195,7 +199,7 @@ export function runJudgeReplyConformance(read = readJudgeReply): void {
         [
           '{"verdicts":[{"i":1,"category":',
           '"health"|"therapy"|"financial"|"legal"|"identity"|"intimate"|"family"|',
-          '"work"|"reference"|"ordinary"|"other","ownRecord":true|false,"privateKind":',
+          '"work"|"reference"|"ordinary"|"other","ownRecord":true|false,"secureKind":',
           '"none"|"health"|"therapy"|"financial"|"legal"|"identity"|"intimate"|"family"|"other",',
           '"confidence":<number from 0 to 1>,"tier":"private"|"secure"}]}',
         ].join(''),
@@ -210,13 +214,34 @@ export function runJudgeReplyConformance(read = readJudgeReply): void {
 
     for (const tier of tiers) {
       for (const record of records) {
+        test(`legacy privateKind is absent for tier=${tier.label}, ownRecord=${record.label}`, () => {
+          const text = reply({
+            i: 1,
+            tier: tier.value,
+            ownRecord: record.value,
+            privateKind: 'none',
+            category: 'health',
+            confidence: 1,
+          });
+          const wanted =
+            tier.value === 'secure' && record.value === undefined
+              ? new Map([[1, { ...secureVerdict, index: 1 }]])
+              : new Map();
+          expect(read(text, new Set([1]))).toEqual(wanted);
+        });
+      }
+    }
+
+    // The lowest level is answered only when the tier is `private` and `secureKind` is `none`.
+    for (const tier of tiers) {
+      for (const record of records) {
         for (const kind of kinds) {
           for (const category of categories) {
             for (const confidence of confidences) {
               const label = [
                 `tier=${tier.label}`,
                 `ownRecord=${record.label}`,
-                `privateKind=${kind.label}`,
+                `secureKind=${kind.label}`,
                 `category=${category.label}`,
                 `confidence=${confidence.label}`,
               ].join(', ');
@@ -225,7 +250,7 @@ export function runJudgeReplyConformance(read = readJudgeReply): void {
                   i: 1,
                   tier: tier.value,
                   ownRecord: record.value,
-                  privateKind: kind.value,
+                  secureKind: kind.value,
                   category: category.value,
                   confidence: confidence.value,
                 });
