@@ -98,11 +98,32 @@ interface StoredApproval {
   readonly caller_label: string;
   readonly summary: string;
   readonly metadata: Readonly<Record<string, unknown>>;
+  readonly units?: readonly string[];
   readonly created_at: number;
   readonly expires_at: number;
   decided_at: number | null;
   decided_by?: ApprovalDecisionChannel;
   consumed: boolean;
+}
+
+function normalizeUnits(units: readonly string[] | undefined): readonly string[] | undefined {
+  if (!units || units.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const unit of units) {
+    if (typeof unit === 'string' && unit.length > 0 && !seen.has(unit)) {
+      seen.add(unit);
+      out.push(unit);
+    }
+  }
+  return out.length > 0 ? Object.freeze(out) : undefined;
+}
+
+/** Reads the immutable Secure unit list kept on an approval record, if any. */
+export function approvedUnitsOf(record: ApprovalRecord): readonly string[] | undefined {
+  const raw = record.metadata['units'];
+  if (!Array.isArray(raw)) return undefined;
+  return normalizeUnits(raw.filter((v): v is string => typeof v === 'string'));
 }
 
 function toPublicRecord(rec: StoredApproval): ApprovalRecord {
@@ -129,6 +150,7 @@ export interface ApprovalStore {
     readonly kind: ApprovalKind;
     readonly summary: string;
     readonly metadata?: Readonly<Record<string, unknown>>;
+    readonly units?: readonly string[];
     readonly nowMs: number;
   }): ApprovalRecord;
   findExistingPending(callerKey: string, requestHash: string, nowMs: number): ApprovalRecord | null;
@@ -168,7 +190,16 @@ export function createApprovalStore(params: {
   };
 
   return {
-    getOrCreatePending({ callerKey, callerLabel, requestHash, kind, summary, metadata, nowMs }) {
+    getOrCreatePending({
+      callerKey,
+      callerLabel,
+      requestHash,
+      kind,
+      summary,
+      metadata,
+      units,
+      nowMs,
+    }) {
       for (const rec of records.values()) {
         refreshExpiry(rec, nowMs);
         if (
@@ -179,6 +210,11 @@ export function createApprovalStore(params: {
           return toPublicRecord(rec);
         }
       }
+      const normalizedUnits = normalizeUnits(units);
+      const storedMetadata: Record<string, unknown> = metadata ? { ...metadata } : {};
+      if (normalizedUnits !== undefined) {
+        storedMetadata['units'] = normalizedUnits;
+      }
       const created: StoredApproval = {
         approval_id: `apr_${randomUUID()}`,
         kind,
@@ -187,7 +223,8 @@ export function createApprovalStore(params: {
         caller_key: callerKey,
         caller_label: callerLabel,
         summary,
-        metadata: metadata ? { ...metadata } : {},
+        metadata: Object.freeze(storedMetadata),
+        units: normalizedUnits,
         created_at: nowMs,
         expires_at: nowMs + limits.APPROVAL_EXPIRY_MS,
         decided_at: null,

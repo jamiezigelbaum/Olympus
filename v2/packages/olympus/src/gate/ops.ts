@@ -233,6 +233,9 @@ export async function resolveImportArchivePath(
   if (!importRoot || importRoot.trim().length === 0) {
     throw new EngineApiError('bad_request', 'Import root is not configured.');
   }
+  if (!isAbsolute(importRoot)) {
+    throw new EngineApiError('bad_request', 'Configured import_root must be an absolute path.');
+  }
 
   let realRoot: string;
   try {

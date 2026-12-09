@@ -52,9 +52,19 @@ function splitExactText(unit: DeliverableUnit, maxPartChars: number): readonly s
   return slices;
 }
 
-function sanitizeFilename(title: string): string {
-  const cleaned = title.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
-  return `${cleaned.length > 0 ? cleaned : 'olympus-text'}.txt`;
+const ATTACHMENT_FILENAME_STEM_MAX = 80; // number-ok: safe cross-platform attachment filename stem length
+
+/**
+ * Produces a safe `.txt` attachment filename from an untrusted item title (Amendment 22).
+ * Removes path separators, dots, control characters, and bounds length; never reaches a model.
+ */
+export function sanitizeAttachmentFilename(title: string): string {
+  const stem = title
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, ATTACHMENT_FILENAME_STEM_MAX)
+    .replace(/[-_]+$/g, '');
+  return `${stem.length > 0 ? stem : 'olympus-text'}.txt`;
 }
 
 /** Collects raw text units identically from either `items` or `messages` (never `formatted_line`). */
@@ -117,7 +127,7 @@ export function buildDirectSendHandoff(params: {
       mode: 'text_attachment',
       parts: [],
       attachment: {
-        filename: sanitizeFilename(units[0]?.title ?? 'olympus-text'),
+        filename: sanitizeAttachmentFilename(units[0]?.title ?? 'olympus-text'),
         mime_type: 'text/plain',
         content: units.map((u) => u.text).join('\n\n'),
       },

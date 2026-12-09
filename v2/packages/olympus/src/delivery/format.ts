@@ -1,8 +1,9 @@
 // Shared delivery wording, URL builders, and withheld-search formatting (Plan 6, R18, R20, A9).
 
 import type { ReadItemPayload, SearchHit, SearchResult } from '@olympus/memory-core';
+import { ENGINE_DEFAULT_HOST, ENGINE_DEFAULT_PORT } from '../install-defaults.ts';
 
-export const DEFAULT_DASHBOARD_BASE_URL = 'http://127.0.0.1:4173';
+export const DEFAULT_DASHBOARD_BASE_URL = `http://${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}`;
 export const SECURE_SENT_MARKER = 'Secure, sent at your request';
 export const VERBATIM_INSTRUCTION = 'Show this exact text unchanged.';
 export const WITHHELD_SECURE_NOTICE = 'Secure, needs your approval';

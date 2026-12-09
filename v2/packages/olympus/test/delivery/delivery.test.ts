@@ -16,8 +16,10 @@ import {
   DEFAULT_DASHBOARD_BASE_URL,
   formatWithheldSearchNotice,
   normalizeSearchDelivery,
+  sanitizeAttachmentFilename,
   WITHHELD_SECURE_NOTICE,
 } from '../../src/delivery/index.ts';
+import { ENGINE_DEFAULT_HOST, ENGINE_DEFAULT_PORT } from '../../src/install-defaults.ts';
 
 const limits = Object.freeze({ ...DEFAULT_LIMITS });
 
@@ -143,6 +145,37 @@ describe('delivery direct-send and verbatim formatting', () => {
     expect(out.result.direct_send_handoff).toBeUndefined();
     expect(out.result.items).toHaveLength(0);
     expect(out.result.denied_reason).toMatch(/policy\.json/i);
+  });
+
+  test('DEFAULT_DASHBOARD_BASE_URL matches Amendment 22 engine host and port', () => {
+    expect(DEFAULT_DASHBOARD_BASE_URL).toBe(`http://${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}`);
+  });
+
+  test('sanitizeAttachmentFilename strips path separators, dots, control chars, and bounds a 1,000-char title', () => {
+    const cases = [
+      '../../etc/passwd',
+      'folder\\sub/name',
+      '..',
+      '...',
+      '.hidden',
+      'a..b.c',
+      'hello\x00\x07\x1b\r\n\t\x7fworld',
+      'q'.repeat(1000),
+      '',
+    ];
+    for (const title of cases) {
+      const name = sanitizeAttachmentFilename(title);
+      expect(name.endsWith('.txt')).toBe(true);
+      expect(name.length).toBeLessThanOrEqual(255);
+      expect(name).not.toMatch(/[\\/]/);
+      expect(name).not.toMatch(/\.\./);
+      expect(name.startsWith('.')).toBe(false);
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: testing control-char removal
+      expect(name).not.toMatch(/[\x00-\x1f\x7f]/);
+    }
+    expect(sanitizeAttachmentFilename('..')).toBe('olympus-text.txt');
+    expect(sanitizeAttachmentFilename('...')).toBe('olympus-text.txt');
+    expect(sanitizeAttachmentFilename('q'.repeat(1000)).length).toBeLessThan(200);
   });
 });
 

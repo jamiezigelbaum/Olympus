@@ -1,4 +1,4 @@
-// GateModule entry point and public gate exports (Amendments 11, 13, 15).
+// GateModule entry point and public gate exports (Amendments 11, 13, 15, 22, Wall 1).
 
 import type { ReadScope } from '@olympus/memory-core';
 import type { Gate, GateEngineDeps, GateModule } from '../contracts.ts';
@@ -6,6 +6,7 @@ import { createGateBundle, type GateBundle, type GateExtraDeps } from './gate.ts
 import { mintBackgroundScope } from './scope.ts';
 
 export {
+  approvedUnitsOf,
   callerBindingKey,
   createApprovalStore,
   hashGateRequest,
@@ -30,14 +31,19 @@ export {
 export { createOwnerRuleEngine, type OwnerRuleEngine } from './rules.ts';
 export { mintBackgroundScope, mintCallerScope, type GateScopeLevel } from './scope.ts';
 export {
+  ASKER_PERMISSIONS,
   assertCanDecideApproval,
-  buildCallerContext,
-  classifyCaller,
   createStandingJobGrantStore,
-  isFreshDashboardTouch,
-  isOwnerTurn,
+  STANDING_JOB_GRANTS_FILENAME,
+  whoAsks,
+  type AgentTrust,
+  type ApprovalDecisionRight,
+  type Asker,
+  type AskerColumn,
+  type AskerKind,
+  type AskerPermissions,
+  type ScopeRight,
   type StandingJobGrantStore,
-  type TurnClassification,
 } from './turn.ts';
 
 /**

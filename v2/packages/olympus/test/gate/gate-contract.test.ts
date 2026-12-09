@@ -20,6 +20,8 @@ import {
   type ManageExecutor,
 } from '../../src/contracts.ts';
 import {
+  approvedUnitsOf,
+  createApprovalStore,
   createGateBundle,
   getOwnerTapSpec,
   mintEngineBackgroundReadScope,
@@ -544,5 +546,77 @@ describe('Scheduled jobs, turn fallback window, whole-chat counting, CLI, and se
         getOwnerTapSpec({ action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' })?.kind,
       ).toBe('switch_to_send_it');
     });
+  });
+});
+
+describe('Approval units, absolute path checks, and Wall 1 structural invariants', () => {
+  test('approval record preserves its units immutably through decide and claimApproved', () => {
+    const store = createApprovalStore({
+      limits: DEFAULT_LIMITS,
+      dashboardBaseUrl: 'http://127.0.0.1:41900',
+    });
+    const pending = store.getOrCreatePending({
+      callerKey: 'tok|sess',
+      callerLabel: 'Fixture host',
+      requestHash: 'hash-1',
+      kind: 'send_secure',
+      summary: 'Send Secure content',
+      units: ['item:a', 'conv:c1', 'item:a'],
+      nowMs: 1000,
+    });
+    expect(approvedUnitsOf(pending)).toEqual(['item:a', 'conv:c1']);
+
+    // Re-requesting the same pending card never widens its units.
+    const repeat = store.getOrCreatePending({
+      callerKey: 'tok|sess',
+      callerLabel: 'Fixture host',
+      requestHash: 'hash-1',
+      kind: 'send_secure',
+      summary: 'Send Secure content',
+      units: ['item:a', 'conv:c1', 'item:extra'],
+      nowMs: 1001,
+    });
+    expect(repeat.approval_id).toBe(pending.approval_id);
+    expect(approvedUnitsOf(repeat)).toEqual(['item:a', 'conv:c1']);
+
+    const approved = store.decide(pending.approval_id, 'approve', 'openclaw', 1002);
+    expect(approvedUnitsOf(approved)).toEqual(['item:a', 'conv:c1']);
+
+    const claimed = required(store.claimApproved('tok|sess', 'hash-1', 1003));
+    expect(approvedUnitsOf(claimed)).toEqual(['item:a', 'conv:c1']);
+    expect(store.claimApproved('tok|sess', 'hash-1', 1004)).toBeNull();
+  });
+
+  test('createGateBundle stops at start on a relative importRoot or dataDir naming the setting', () => {
+    const unused = () => Promise.reject(new Error('unexpected'));
+    const base = {
+      verbs: {
+        list: unused,
+        read: unused,
+        search: unused,
+        answer: unused,
+        resolveNames: unused,
+      },
+      policy: {
+        get: (): EnginePolicy => ({
+          version: 1,
+          policy_prompt: '',
+          secure_send_mode: 'ask_me_first',
+          owner_direct_send_target: null,
+          spending_caps_microusd: {},
+          approved_limit_raises: {},
+          updated_at: 0,
+        }),
+      },
+      settings: { handles: () => false, execute: unused },
+      limits: DEFAULT_LIMITS,
+      nowMs: Date.now,
+    };
+    expect(() => createGateBundle({ ...base, importRoot: 'relative/imports' })).toThrow(
+      /import_root.*absolute/i,
+    );
+    expect(() => createGateBundle({ ...base, dataDir: 'relative/data' })).toThrow(
+      /dataDir.*absolute/i,
+    );
   });
 });

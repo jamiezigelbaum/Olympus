@@ -4,6 +4,7 @@ export { createAuditLogger, type AuditLogger, type SecureAuditEntry } from './au
 export {
   applyReadDelivery,
   buildDirectSendHandoff,
+  sanitizeAttachmentFilename,
   type ReadDeliveryOptions,
   type ReadDeliveryOutcome,
 } from './direct-send.ts';

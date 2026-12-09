@@ -15,7 +15,7 @@ import {
   type VerbOutcome,
   type Verbs,
 } from '@olympus/memory-core';
-import type { GateCaller, PolicyReader } from '../contracts.ts';
+import type { PolicyReader } from '../contracts.ts';
 import {
   ANSWER_TURN_CAP_HINT,
   applyReadDelivery,
@@ -27,6 +27,7 @@ import type { EngineReadResult } from '../engine/api-types.ts';
 import { callerBindingKey, hashGateRequest, type ApprovalStore } from './approvals.ts';
 import type { TurnCapTracker } from './caps.ts';
 import { mintCallerScope } from './scope.ts';
+import type { Asker } from './turn.ts';
 
 export interface SecureUnitsResult {
   readonly unitByItemId: ReadonlyMap<string, string>;
@@ -305,8 +306,7 @@ export async function finalizeReadDelivery(params: {
 }
 
 export async function finalizeSecureAnswer(params: {
-  readonly caller: GateCaller;
-  readonly context: CallerContext;
+  readonly asker: Asker;
   readonly input: AnswerInput;
   readonly outcome: { readonly status: 'done' } & AnswerResult;
   readonly skipCaps: boolean;
@@ -319,7 +319,8 @@ export async function finalizeSecureAnswer(params: {
   readonly audit: AuditLogger;
   readonly nowMs: () => number;
 }): Promise<VerbOutcome<AnswerResult>> {
-  const { caller, context, input, outcome, skipCaps, skipMarker, requiresApprovalMode } = params;
+  const { asker, input, outcome, skipCaps, skipMarker, requiresApprovalMode } = params;
+  const { context } = asker;
   const { policy, limits, caps, approvals, audit } = params;
   const now = params.nowMs();
   const mode = policy.get().secure_send_mode;
@@ -358,7 +359,7 @@ export async function finalizeSecureAnswer(params: {
     if (!claimed) {
       const pending = approvals.getOrCreatePending({
         callerKey,
-        callerLabel: caller.token.label,
+        callerLabel: asker.callerLabel,
         requestHash,
         kind: 'send_secure',
         summary: `Send Secure-derived answer (${effectiveLen} chars) to private model`,

@@ -1,4 +1,4 @@
-// Single gate decision function shared by read, answer, manage, and checkApproval (Amendment 13).
+// Single gate decision function shared by read, answer, manage, and checkApproval (Amendment 13, Wall 1).
 
 import {
   LEVEL_PRIVATE,
@@ -13,7 +13,6 @@ import {
 } from '@olympus/memory-core';
 import {
   EngineApiError,
-  type GateCaller,
   type ManageExecutor,
   type PolicyReader,
   type TapProof,
@@ -26,12 +25,7 @@ import { attachResolvedLabels, resolveManageTargets } from './manage-names.ts';
 import { resolveImportArchivePath, resolveRequiredTapFromTable } from './ops.ts';
 import { inspectSecureReadMetadata } from './read-helpers.ts';
 import { mintCallerScope } from './scope.ts';
-import {
-  classifyCaller,
-  isFreshDashboardTouch,
-  type StandingJobGrantStore,
-  type TurnClassification,
-} from './turn.ts';
+import type { Asker } from './turn.ts';
 
 export type DecisionRequest =
   | { readonly verb: 'read'; readonly input: ReadInput }
@@ -43,27 +37,22 @@ export type GateDecision =
   | { readonly kind: 'refused' }
   | { readonly kind: 'refuse_direct_send'; readonly reason: string }
   | { readonly kind: 'no_tap_needed' }
-  | {
-      readonly kind: 'flow_private';
-      readonly context: CallerContext;
-      readonly classification: TurnClassification;
-    }
+  | { readonly kind: 'flow_private'; readonly asker: Asker }
   | {
       readonly kind: 'refuse_cap';
-      readonly context: CallerContext;
+      readonly asker: Asker;
       readonly reason: string;
     }
   | {
       readonly kind: 'needs_approval';
-      readonly context: CallerContext;
+      readonly asker: Asker;
       readonly prompt: ApprovalPromptRef;
       readonly action?: ManageOperation['action'];
       readonly summary?: string;
     }
   | {
       readonly kind: 'flow_secure';
-      readonly context: CallerContext;
-      readonly classification: TurnClassification;
+      readonly asker: Asker;
       readonly skipCaps: boolean;
       readonly skipMarker: boolean;
       readonly requiresApprovalMode: boolean;
@@ -87,70 +76,53 @@ export interface GateDecisionDeps {
   readonly importRoot?: string;
   readonly approvals: ApprovalStore;
   readonly caps: TurnCapTracker;
-  readonly standingGrants: StandingJobGrantStore;
   readonly findExecutor: (op: ManageOperation) => ManageExecutor;
 }
 
 export interface GateDecisionEngine {
-  decide(
-    caller: GateCaller,
-    request: DecisionRequest,
-    mode: 'execute' | 'check',
-  ): Promise<GateDecision>;
-  maybeCreateJobGrant(
-    caller: GateCaller,
-    context: CallerContext,
-    omittedSecureCount: number,
-  ): ApprovalPromptRef | undefined;
+  decide(asker: Asker, request: DecisionRequest, mode: 'execute' | 'check'): Promise<GateDecision>;
+  maybeCreateJobGrant(asker: Asker, omittedSecureCount: number): ApprovalPromptRef | undefined;
 }
 
 export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEngine {
-  const { verbs, policy, nowMs, store, importRoot, approvals, caps, standingGrants, findExecutor } =
-    deps;
+  const { verbs, policy, nowMs, store, importRoot, approvals, caps, findExecutor } = deps;
 
-  const needsInteractiveApproval = (
-    context: CallerContext,
-    classification: TurnClassification,
-  ): boolean =>
-    classification === 'owner_turn' &&
-    !context.is_secure_model_agent &&
-    (policy.get().secure_send_mode === 'ask_me_first' || context.surface === 'cli');
+  const needsInteractiveApproval = (asker: Asker): boolean =>
+    asker.permissions.readFollowsSetting &&
+    (policy.get().secure_send_mode === 'ask_me_first' || asker.context.surface === 'cli');
 
   const decideRead = async (
-    caller: GateCaller,
-    context: CallerContext,
-    classification: TurnClassification,
+    asker: Asker,
     input: ReadInput,
     mode: 'execute' | 'check',
   ): Promise<GateDecision> => {
+    const { context } = asker;
+    if (asker.permissions.read === 'none') return { kind: 'other_person' };
     if (
       input.send_to_owner === true &&
       context.supports_direct_send &&
-      classification !== 'owner_turn'
+      !asker.permissions.directSend
     ) {
       return mode === 'check'
         ? { kind: 'refused' }
         : { kind: 'refuse_direct_send', reason: 'Direct send requires an owner turn.' };
     }
-    if (classification === 'background') {
-      return mode === 'check'
-        ? { kind: 'no_tap_needed' }
-        : { kind: 'flow_private', context, classification };
+    if (asker.permissions.read === 'private') {
+      return mode === 'check' ? { kind: 'no_tap_needed' } : { kind: 'flow_private', asker };
     }
-    if (context.is_secure_model_agent) {
+    if (!asker.permissions.readCapped) {
       return mode === 'check'
         ? { kind: 'no_tap_needed' }
         : {
             kind: 'flow_secure',
-            context,
-            classification,
+            asker,
             skipCaps: true,
             skipMarker: true,
             requiresApprovalMode: false,
           };
     }
 
-    const requiresApprovalMode = needsInteractiveApproval(context, classification);
+    const requiresApprovalMode = needsInteractiveApproval(asker);
     const now = nowMs();
     const callerKey = callerBindingKey(context);
     const requestHash = hashGateRequest('read', input);
@@ -170,16 +142,14 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
       store,
     });
     if (units.length === 0) {
-      return mode === 'check'
-        ? { kind: 'no_tap_needed' }
-        : { kind: 'flow_private', context, classification };
+      return mode === 'check' ? { kind: 'no_tap_needed' } : { kind: 'flow_private', asker };
     }
 
     const previewBudget = caps.inspectReadUnits(context, units, now);
     if (previewBudget.allowedUnits.size === 0) {
       return mode === 'check'
         ? { kind: 'refused' }
-        : { kind: 'refuse_cap', context, reason: FOURTH_ITEM_REFUSAL };
+        : { kind: 'refuse_cap', asker, reason: FOURTH_ITEM_REFUSAL };
     }
 
     if (
@@ -190,26 +160,26 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
         titles.length > 0 ? titles.join(', ') : `${previewBudget.allowedUnits.size} Secure item(s)`;
       const pending = approvals.getOrCreatePending({
         callerKey,
-        callerLabel: caller.token.label,
+        callerLabel: asker.callerLabel,
         requestHash,
         kind: 'send_secure',
         summary: `Send Secure content (${label}) to private model`,
         metadata: { item_count: previewBudget.allowedUnits.size },
+        units: Array.from(previewBudget.allowedUnits),
         nowMs: now,
       });
-      return { kind: 'needs_approval', context, prompt: approvals.toPromptRef(pending) };
+      return { kind: 'needs_approval', asker, prompt: approvals.toPromptRef(pending) };
     }
 
     // Reserve eligible raw Secure units atomically before any Secure text is fetched.
     const reserved = caps.reserveReadUnits(context, units, now);
     if (reserved.allowedUnits.size === 0) {
-      return { kind: 'refuse_cap', context, reason: FOURTH_ITEM_REFUSAL };
+      return { kind: 'refuse_cap', asker, reason: FOURTH_ITEM_REFUSAL };
     }
 
     return {
       kind: 'flow_secure',
-      context,
-      classification,
+      asker,
       skipCaps: false,
       skipMarker: false,
       requiresApprovalMode,
@@ -220,14 +190,13 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
   };
 
   const decideManage = async (
-    caller: GateCaller,
-    context: CallerContext,
-    classification: TurnClassification,
+    asker: Asker,
     rawOp: ManageOperation,
     mode: 'execute' | 'check',
     callId?: string,
   ): Promise<GateDecision> => {
-    if (classification !== 'owner_turn') return { kind: 'other_person' };
+    if (!asker.permissions.manage) return { kind: 'other_person' };
+    const { context } = asker;
     let resolved: Awaited<ReturnType<typeof resolveManageTargets>>;
     let operation: ManageOperation;
     let executor: ManageExecutor;
@@ -256,7 +225,7 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
     const now = nowMs();
     const callerKey = callerBindingKey(context);
     const requestHash = hashGateRequest('manage', operation);
-    const freshTouch = isFreshDashboardTouch(caller);
+    const freshTouch = asker.freshTouch;
     const tableTap = resolveRequiredTapFromTable(operation, deps.limits);
 
     const holdTap = (req: {
@@ -278,7 +247,7 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
         missingLabels.length > 0 ? `${req.summary} (${missingLabels.join(', ')})` : req.summary;
       const pending = approvals.getOrCreatePending({
         callerKey,
-        callerLabel: caller.token.label,
+        callerLabel: asker.callerLabel,
         requestHash,
         kind: req.kind,
         summary,
@@ -287,7 +256,7 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
       });
       return {
         kind: 'needs_approval',
-        context,
+        asker,
         action: operation.action,
         summary,
         prompt: approvals.toPromptRef(pending),
@@ -321,44 +290,42 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
   };
 
   return {
-    async decide(caller, request, mode) {
-      const { context, classification } = classifyCaller(caller, standingGrants);
-      if (classification === 'other_person') return { kind: 'other_person' };
+    async decide(asker, request, mode) {
+      if (asker.kind === 'nobody') return { kind: 'other_person' };
       if (request.verb === 'read') {
-        return decideRead(caller, context, classification, request.input, mode);
+        return decideRead(asker, request.input, mode);
       }
       if (request.verb === 'answer') {
-        if (classification === 'background') {
-          return mode === 'check'
-            ? { kind: 'no_tap_needed' }
-            : { kind: 'flow_private', context, classification };
+        if (asker.permissions.read === 'none') return { kind: 'other_person' };
+        if (asker.permissions.read === 'private') {
+          return mode === 'check' ? { kind: 'no_tap_needed' } : { kind: 'flow_private', asker };
         }
         if (mode === 'check') {
-          if (classification !== 'owner_turn' || context.is_secure_model_agent) {
+          if (!asker.permissions.readFollowsSetting) {
             return { kind: 'no_tap_needed' };
           }
           const existing = approvals.findExistingPending(
-            callerBindingKey(context),
+            callerBindingKey(asker.context),
             hashGateRequest('answer', request.input),
             nowMs(),
           );
           return existing
-            ? { kind: 'needs_approval', context, prompt: approvals.toPromptRef(existing) }
+            ? { kind: 'needs_approval', asker, prompt: approvals.toPromptRef(existing) }
             : { kind: 'no_tap_needed' };
         }
         return {
           kind: 'flow_secure',
-          context,
-          classification,
-          skipCaps: context.is_secure_model_agent,
-          skipMarker: context.is_secure_model_agent,
-          requiresApprovalMode: needsInteractiveApproval(context, classification),
+          asker,
+          skipCaps: !asker.permissions.readCapped,
+          skipMarker: !asker.permissions.readCapped,
+          requiresApprovalMode: needsInteractiveApproval(asker),
         };
       }
-      return decideManage(caller, context, classification, request.operation, mode, request.callId);
+      return decideManage(asker, request.operation, mode, request.callId);
     },
 
-    maybeCreateJobGrant(caller, context, omittedSecureCount) {
+    maybeCreateJobGrant(asker, omittedSecureCount) {
+      const { context } = asker;
       const job = context.scheduled_job;
       if (
         omittedSecureCount <= 0 ||
@@ -369,7 +336,7 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
       }
       const pending = approvals.getOrCreatePending({
         callerKey: callerBindingKey(context),
-        callerLabel: caller.token.label,
+        callerLabel: asker.callerLabel,
         requestHash: hashGateRequest('owner_rule', {
           kind: 'scheduled_job_grant',
           job_id: job.job_id,

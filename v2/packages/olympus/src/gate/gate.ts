@@ -1,5 +1,6 @@
-// Core Gate implementation (Plan 6, P6, P8, P9, P10, R15, R18, R20, R21, R38, Amendments 11, 13, 15).
+// Core Gate implementation (Plan 6, P6, P8, P9, P10, R15, R18, R20, R21, R38, Amendments 11, 13, 15, 22, Wall 1).
 
+import { isAbsolute } from 'node:path';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECURE,
@@ -10,7 +11,6 @@ import {
 import {
   EngineApiError,
   type Gate,
-  type GateCaller,
   type GateEngineDeps,
   type ManageExecutor,
   type OwnerRuleWriter,
@@ -54,8 +54,10 @@ import { createOwnerRuleEngine } from './rules.ts';
 import { mintCallerScope } from './scope.ts';
 import {
   assertCanDecideApproval,
-  classifyCaller,
   createStandingJobGrantStore,
+  whoAsks,
+  type Asker,
+  type ScopeRight,
   type StandingJobGrantStore,
 } from './turn.ts';
 
@@ -79,10 +81,16 @@ export interface GateBundle {
 
 export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBundle {
   const { verbs, policy, settings, limits, nowMs, store, dataDir, importRoot } = engine;
+  if (importRoot !== undefined && !isAbsolute(importRoot)) {
+    throw new Error(`import_root must be an absolute path: ${importRoot}`);
+  }
+  if (dataDir !== undefined && !isAbsolute(dataDir)) {
+    throw new Error(`dataDir must be an absolute path: ${dataDir}`);
+  }
   const dashboardBaseUrl = engine.dashboardBaseUrl ?? DEFAULT_DASHBOARD_BASE_URL;
   const approvals = createApprovalStore({ limits, dashboardBaseUrl });
   const caps = createTurnCapTracker(limits);
-  const standingGrants = engine.standingGrants ?? createStandingJobGrantStore();
+  const standingGrants = engine.standingGrants ?? createStandingJobGrantStore(dataDir, nowMs);
   const audit = createAuditLogger({ dataDir, limits });
   const ruleEngine = store ? createOwnerRuleEngine({ store, approvals, nowMs }) : null;
 
@@ -106,50 +114,44 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
     importRoot,
     approvals,
     caps,
-    standingGrants,
     findExecutor,
   });
 
-  const listOrSearchScope = (
-    context: ReturnType<typeof classifyCaller>['context'],
-    classification: ReturnType<typeof classifyCaller>['classification'],
-    reason: string,
-  ) => {
-    const level =
-      context.is_secure_model_agent &&
-      (classification === 'owner_turn' || classification === 'owner_job')
-        ? LEVEL_SECURE
-        : LEVEL_PRIVATE;
-    return mintCallerScope(callerIdLabel(context), level, reason);
-  };
+  const browseScope = (asker: Asker, right: Exclude<ScopeRight, 'none'>, reason: string) =>
+    mintCallerScope(
+      callerIdLabel(asker.context),
+      right === 'secure' ? LEVEL_SECURE : LEVEL_PRIVATE,
+      reason,
+    );
 
   const readDeps = { policy, limits, dashboardBaseUrl, audit, nowMs };
 
   const gate: Gate = {
     async list(caller, rawInput) {
-      const { context, classification } = classifyCaller(caller, standingGrants);
-      if (classification === 'other_person') return emptyListResult(rawInput);
+      const asker = whoAsks(caller, standingGrants);
+      if (asker.permissions.browse === 'none') return emptyListResult(rawInput);
       const { scope: _forged, ...input } = rawInput as typeof rawInput & { scope?: unknown };
       return verbs.list(
-        listOrSearchScope(context, classification, 'secure-model agent list'),
+        browseScope(asker, asker.permissions.browse, 'secure-model agent list'),
         input,
       );
     },
 
     async search(caller, rawInput) {
-      const { context, classification } = classifyCaller(caller, standingGrants);
-      if (classification === 'other_person') return emptySearchResult();
+      const asker = whoAsks(caller, standingGrants);
+      if (asker.permissions.browse === 'none') return emptySearchResult();
       const { scope: _forged, ...input } = rawInput as typeof rawInput & { scope?: unknown };
       const out = await verbs.search(
-        listOrSearchScope(context, classification, 'secure-model agent search'),
+        browseScope(asker, asker.permissions.browse, 'secure-model agent search'),
         input,
       );
       return out.status === 'done' ? { status: 'done', ...normalizeSearchDelivery(out) } : out;
     },
 
     async read(caller, rawInput) {
+      const asker = whoAsks(caller, standingGrants);
       const input = sanitizeReadInput(rawInput);
-      const decision = await decisions.decide(caller, { verb: 'read', input }, 'execute');
+      const decision = await decisions.decide(asker, { verb: 'read', input }, 'execute');
       if (decision.kind === 'other_person') {
         return { status: 'done', items: [], omitted_secure_count: 0 };
       }
@@ -163,28 +165,24 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
       }
       if (decision.kind === 'flow_private') {
         const res = await verbs.read(
-          mintCallerScope(callerIdLabel(decision.context), LEVEL_PRIVATE),
+          mintCallerScope(callerIdLabel(decision.asker.context), LEVEL_PRIVATE),
           input,
         );
         if (res.status !== 'done') return res;
-        const jobPrompt = decisions.maybeCreateJobGrant(
-          caller,
-          decision.context,
-          res.omitted_secure_count,
-        );
+        const jobPrompt = decisions.maybeCreateJobGrant(decision.asker, res.omitted_secure_count);
         return finalizeReadDelivery({
           ...readDeps,
-          context: decision.context,
+          context: decision.asker.context,
           input,
           result: jobPrompt ? { ...res, approval_required: jobPrompt } : res,
-          isOwnerTurn: decision.classification === 'owner_turn',
+          isOwnerTurn: decision.asker.permissions.directSend,
           secureIds: [],
           skipMarker: true,
         });
       }
       if (decision.kind === 'refuse_cap' || decision.kind === 'needs_approval') {
         const probeOutcome = await verbs.read(
-          mintCallerScope(callerIdLabel(decision.context), LEVEL_PRIVATE),
+          mintCallerScope(callerIdLabel(decision.asker.context), LEVEL_PRIVATE),
           input,
         );
         if (probeOutcome.status !== 'done') return probeOutcome;
@@ -209,13 +207,12 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
         return { status: 'done', items: [], omitted_secure_count: 0 };
       }
 
-      const callerId = callerIdLabel(decision.context);
+      const { context } = decision.asker;
+      const callerId = callerIdLabel(context);
       const secureScope = mintCallerScope(
         callerId,
         LEVEL_SECURE,
-        decision.context.is_secure_model_agent
-          ? 'secure-model agent read'
-          : 'owner-authorized secure read',
+        context.is_secure_model_agent ? 'secure-model agent read' : 'owner-authorized secure read',
       );
       let readOutcome: Awaited<ReturnType<typeof verbs.read>>;
       if (
@@ -258,44 +255,43 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
       ];
       return finalizeReadDelivery({
         ...readDeps,
-        context: decision.context,
+        context,
         input,
         result: boundedResult,
-        isOwnerTurn: decision.classification === 'owner_turn',
+        isOwnerTurn: decision.asker.permissions.directSend,
         secureIds,
         skipMarker: decision.skipMarker,
       });
     },
 
     async answer(caller, rawInput) {
+      const asker = whoAsks(caller, standingGrants);
       const input = sanitizeAnswerInput(rawInput);
-      const decision = await decisions.decide(caller, { verb: 'answer', input }, 'execute');
+      const decision = await decisions.decide(asker, { verb: 'answer', input }, 'execute');
       if (decision.kind === 'other_person') return emptyAnswerResult();
       if (decision.kind === 'flow_private') {
         const res = await verbs.answer(
-          mintCallerScope(callerIdLabel(decision.context), LEVEL_PRIVATE),
+          mintCallerScope(callerIdLabel(decision.asker.context), LEVEL_PRIVATE),
           input,
         );
         if (res.status !== 'done') return res;
         const jobPrompt = decisions.maybeCreateJobGrant(
-          caller,
-          decision.context,
+          decision.asker,
           res.coverage.omitted_secure_count ?? 0,
         );
         return jobPrompt ? { ...res, approval_required: jobPrompt } : res;
       }
       if (decision.kind !== 'flow_secure') return emptyAnswerResult();
 
-      const { context, skipCaps, skipMarker, requiresApprovalMode } = decision;
+      const { asker: secureAsker, skipCaps, skipMarker, requiresApprovalMode } = decision;
       const outcome = await verbs.answer(
-        mintCallerScope(callerIdLabel(context), LEVEL_SECURE, 'owner answer synthesis'),
+        mintCallerScope(callerIdLabel(secureAsker.context), LEVEL_SECURE, 'owner answer synthesis'),
         input,
       );
       if (outcome.status !== 'done' || !outcome.secure) return outcome;
       return finalizeSecureAnswer({
         ...readDeps,
-        caller,
-        context,
+        asker: secureAsker,
         input,
         outcome,
         skipCaps,
@@ -307,8 +303,9 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
     },
 
     async manage(caller, operation, callId) {
+      const asker = whoAsks(caller, standingGrants);
       const decision = await decisions.decide(
-        caller,
+        asker,
         { verb: 'manage', operation, callId },
         'execute',
       );
@@ -328,34 +325,30 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
     },
 
     async checkApproval(caller, request: ApprovalCheckRequest): Promise<ApprovalPromptRef | null> {
-      const effectiveCaller: GateCaller =
-        caller.turn !== null || (caller.token.surface === 'dashboard' && caller.unlock.unlocked)
-          ? caller
-          : { ...caller, turn: request.turn };
+      const asker = whoAsks(caller, standingGrants, request.turn);
       const req =
         request.verb === 'read'
           ? { verb: 'read' as const, input: sanitizeReadInput(request.input) }
           : request.verb === 'answer'
             ? { verb: 'answer' as const, input: sanitizeAnswerInput(request.input) }
             : { verb: 'manage' as const, operation: request.operation };
-      const decision = await decisions.decide(effectiveCaller, req, 'check');
+      const decision = await decisions.decide(asker, req, 'check');
       return decision.kind === 'needs_approval' ? decision.prompt : null;
     },
 
     async listApprovals(caller): Promise<readonly ApprovalRecord[]> {
-      return classifyCaller(caller, standingGrants).classification === 'owner_turn'
-        ? approvals.list(nowMs())
-        : [];
+      const asker = whoAsks(caller, standingGrants);
+      return asker.permissions.manage ? approvals.list(nowMs()) : [];
     },
 
     async getApproval(caller, approvalId): Promise<ApprovalRecord | null> {
-      return classifyCaller(caller, standingGrants).classification === 'owner_turn'
-        ? approvals.get(approvalId, nowMs())
-        : null;
+      const asker = whoAsks(caller, standingGrants);
+      return asker.permissions.manage ? approvals.get(approvalId, nowMs()) : null;
     },
 
     async decideApproval(caller, approvalId, decision, channel: ApprovalDecisionChannel) {
-      assertCanDecideApproval(caller, channel);
+      const asker = whoAsks(caller, standingGrants);
+      assertCanDecideApproval(asker, channel);
       const updated = approvals.decide(approvalId, decision, channel, nowMs());
       if (updated.kind === 'scheduled_job_grant' && decision === 'approve') {
         const jobId = updated.metadata['job_id'];
@@ -372,12 +365,13 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
       deliveryId,
       ack: DeliveryAckRequest,
     ): Promise<DeliveryAckResponse> {
-      if (caller.token.revoked_at !== null) {
+      const asker = whoAsks(caller, standingGrants);
+      if (asker.tokenRevoked) {
         throw new EngineApiError('unauthorized', 'Token revoked.');
       }
       const ok = await audit.acknowledgeDelivery({
         deliveryId,
-        surfaceTokenId: caller.token.id,
+        surfaceTokenId: asker.tokenId,
         ack,
         nowMs: nowMs(),
       });
