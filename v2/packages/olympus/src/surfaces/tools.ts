@@ -196,7 +196,7 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
       inspect_item: fieldSpec([], ['item', 'item_id'], [pair('item', 'item_id')]),
       list_rules: fieldSpec(
         [],
-        ['target_kind', 'target', 'target_id'],
+        ['target_kind', 'target', 'target_id', 'limit', 'cursor'],
         [pair('target', 'target_id', false)],
       ),
     }),
