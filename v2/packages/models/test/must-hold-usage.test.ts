@@ -4,7 +4,6 @@ import type { ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import {
-  LEVEL_SECURE,
   MODEL_JOBS,
   ModelCallError,
   type ModelJob,
@@ -17,7 +16,9 @@ import { bucket, finishStream, fixture, http, json } from './must-hold-endings-f
 
 const itemId = 'fixture-item';
 const text = 'Synthetic reply';
-const verdicts = [{ item_id: itemId, window_index: 0, level: LEVEL_SECURE, reason: text }];
+const verdicts = [
+  { i: 1, category: 'work', ownRecord: false, privateKind: 'none', confidence: 1, tier: 'private' },
+];
 const choices = (content: string) => ({ choices: [{ message: { content } }] });
 const deltas = (content: string) => ({ choices: [{ delta: { content } }] });
 const rank = { results: [{ index: 0, relevance_score: 1 }] };
