@@ -54,7 +54,6 @@ import {
   buildSenderFact,
   choosePrimaryCopy,
   collectItemLevelRecords,
-  collectSubjectKeys,
   inferConvKind,
   parseJsonArr,
   parseMs,
@@ -363,20 +362,13 @@ function* readTierSetBatches(
       const primarySubj = row
         ? v1SubjectKey(row.provider, row.account_scope, row.conv, row.provider_item_id)
         : null;
-      const subjectKeys = collectSubjectKeys(
-        { provider, account_scope: account, provider_item_id: itemId },
-        allCopies,
-        ledgerFacts,
-        tierCopyFacts,
-        secRows,
-      );
       const hashes = [
         ...new Set([
           ...chosenChunks.map((c) => c.content_hash),
           ...(row?.content_hash ? [row.content_hash] : []),
         ]),
       ];
-      const { snifferFacts, windowFacts } = loaded.queryVerdicts(subjectKeys, primarySubj, hashes);
+      const { snifferFacts, windowFacts } = loaded.queryVerdicts(primarySubj, hashes);
 
       const { policy, defaultMatch } = resolveV1ItemPolicy(appliedSettings, {
         v1SourceId: set.spec.v1SourceId,
