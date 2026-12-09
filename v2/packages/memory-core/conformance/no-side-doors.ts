@@ -49,6 +49,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   joinPeople: true,
   getPersonWithIdentities: true,
   findPeopleByQuery: true,
+  ensureOwnerPerson: true,
   addPeopleExclusion: true,
   listPeopleExclusions: true,
   // Owner rules
