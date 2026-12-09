@@ -39,6 +39,7 @@ import {
 } from './args.ts';
 import {
   formatAnswerPlain,
+  formatCliOutput,
   formatDoctorPlain,
   formatJson,
   formatListPlain,
@@ -90,11 +91,8 @@ export async function runCli(
     return { exitCode: 2, stdout: '', stderr: `Unknown command: ${p.command}\n${USAGE}` };
   }
 
-  const emit = (data: unknown, plain: string): RunCliResult => ({
-    exitCode: 0,
-    stdout: asJson ? formatJson(data) : plain,
-    stderr: '',
-  });
+  const emit = <T>(data: T, formatPlain: (value: T) => string): RunCliResult =>
+    formatCliOutput(data, asJson, formatPlain);
 
   try {
     if (p.command === 'setup') {
@@ -104,7 +102,7 @@ export async function runCli(
         installFacts: options.installFacts,
         provisioner: options.setupProvisioner,
       });
-      return emit(res, formatSetupPlain(res));
+      return emit(res, formatSetupPlain);
     }
 
     const client =
@@ -136,15 +134,15 @@ export async function runCli(
       // Single wait budget (R36): return running result and call_id immediately on first timeout.
       const out = await invoke(callId);
       if (out.status === 'running') {
-        return emit(out, `Still running (call_id: ${out.call_id})\n`);
+        return emit(out, (r) => `Still running (call_id: ${r.call_id})\n`);
       }
-      return emit(out, format(out));
+      return emit(out, format);
     };
 
     switch (p.command) {
       case 'status': {
         const res = await client.status();
-        return emit(res, formatStatusPlain(res));
+        return emit(res, formatStatusPlain);
       }
       case 'doctor':
         return await runVerb(

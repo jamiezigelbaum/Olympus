@@ -1,12 +1,13 @@
 // Plain-text and JSON output formatters for the local CLI (Plan 11.11, R17, Amendment 9).
-// Pure presentation only: never scrubs or mutates engine responses (the gate owns privacy).
-import type {
-  AnswerResult,
-  DisambiguationCandidate,
-  ListResult,
-  ReadResult,
-  SearchHit,
-  SearchResult,
+// One output gate enforces Milestone 1 CLI Secure withholding across plain and --json modes.
+import {
+  LEVEL_SECURE,
+  type AnswerResult,
+  type DisambiguationCandidate,
+  type ListResult,
+  type ReadResult,
+  type SearchHit,
+  type SearchResult,
 } from '@olympus/memory-core';
 import type { ManageResult, StatusResponse } from '../../engine/api-types.ts';
 import type { CliSetupResult } from './setup.ts';
@@ -14,9 +15,92 @@ import type { CliSetupResult } from './setup.ts';
 export const CLI_SECURE_NOTICE =
   'Secure, needs your approval. Approval from the command line arrives with the dashboard.';
 
+const SECURE_TEXT_KEYS = new Set([
+  'answer',
+  'body_text',
+  'content',
+  'formatted_line',
+  'preview',
+  'snippet',
+  'text',
+]);
+
+const isSecureLevel = (value: unknown): boolean =>
+  (typeof value === 'number' && value >= LEVEL_SECURE) || value === 'Secure' || value === 'Secret';
+
+const isSecureRecord = (rec: Readonly<Record<string, unknown>>): boolean =>
+  rec.secure === true ||
+  rec.content_withheld === true ||
+  rec.omitted_reason === 'secure_withheld' ||
+  isSecureLevel(rec.tier) ||
+  isSecureLevel(rec.level);
+
+export function withholdSecureForCli<T>(value: T): T {
+  const walk = (node: unknown): { readonly value: unknown; readonly withheld: boolean } => {
+    if (Array.isArray(node)) {
+      let anyWithheld = false;
+      const mapped = node.map((entry) => {
+        const next = walk(entry);
+        if (next.withheld) {
+          anyWithheld = true;
+        }
+        return next.value;
+      });
+      return { value: mapped, withheld: anyWithheld };
+    }
+    if (typeof node !== 'object' || node === null) {
+      return { value: node, withheld: false };
+    }
+    const rec = node as Record<string, unknown>;
+    const selfSecure = isSecureRecord(rec);
+    let anyWithheld = selfSecure;
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(rec)) {
+      if (selfSecure && SECURE_TEXT_KEYS.has(key)) {
+        out[key] = CLI_SECURE_NOTICE;
+        continue;
+      }
+      if (selfSecure && (key === 'heading' || key === 'exact_text_url')) {
+        out[key] = null;
+        continue;
+      }
+      if (key === 'secure_marker') {
+        continue;
+      }
+      const next = walk(val);
+      if (next.withheld) {
+        anyWithheld = true;
+      }
+      out[key] = next.value;
+    }
+    if (selfSecure && ('omitted_reason' in rec || 'verbatim' in rec || 'formatted_line' in rec)) {
+      out.omitted_reason = 'secure_withheld';
+    }
+    if (!anyWithheld && 'secure_marker' in rec) {
+      out.secure_marker = rec.secure_marker;
+    }
+    return { value: out, withheld: anyWithheld };
+  };
+  return walk(value).value as T;
+}
+
+export function formatCliOutput<T>(
+  data: T,
+  asJson: boolean,
+  formatPlain: (value: T) => string,
+): { readonly exitCode: 0; readonly stdout: string; readonly stderr: '' } {
+  const safe = withholdSecureForCli(data);
+  return {
+    exitCode: 0,
+    stdout: asJson ? formatJson(safe) : formatPlain(safe),
+    stderr: '',
+  };
+}
+
 const isWithheldSearchHit = (hit: SearchHit): boolean =>
   (hit as { readonly content_withheld?: unknown }).content_withheld === true ||
-  (hit.secure && hit.snippet === null);
+  hit.secure ||
+  hit.snippet === CLI_SECURE_NOTICE;
 
 function formatCandidates(candidates?: readonly DisambiguationCandidate[]): string[] {
   if (!candidates || candidates.length === 0) {
@@ -85,7 +169,7 @@ export function formatListPlain(res: ListResult): string {
     lines.push(
       `  ${item.item_id} | ${item.source} | ${item.title ?? '(untitled)'}${secureTag}${parentTag}${attTag}`,
     );
-    if (item.secure && item.preview === null) {
+    if (item.secure || item.preview === CLI_SECURE_NOTICE) {
       hasWithheldSecure = true;
     }
   }
@@ -126,7 +210,11 @@ export function formatReadPlain(res: ReadResult): string {
         .join(', ');
       lines.push(`Attachments: ${attList}`);
     }
-    if (item.omitted_reason === 'secure_withheld' || (item.secure && item.text === null)) {
+    if (
+      item.omitted_reason === 'secure_withheld' ||
+      item.secure ||
+      item.text === CLI_SECURE_NOTICE
+    ) {
       lines.push(CLI_SECURE_NOTICE);
     } else if (item.text !== null) {
       lines.push(item.text);
@@ -137,10 +225,7 @@ export function formatReadPlain(res: ReadResult): string {
     }
   }
   for (const msg of res.messages ?? []) {
-    if (
-      msg.omitted_reason === 'secure_withheld' ||
-      (msg.secure && msg.text === null && msg.formatted_line === null)
-    ) {
+    if (msg.omitted_reason === 'secure_withheld' || msg.secure || msg.text === CLI_SECURE_NOTICE) {
       lines.push(`[${msg.sender.display_name}] ${CLI_SECURE_NOTICE}`);
     } else {
       lines.push(msg.formatted_line ?? `${msg.sender.display_name}: ${msg.text ?? ''}`);

@@ -151,8 +151,12 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
   }
   const platform: 'darwin' | 'linux' = rawPlatform ?? 'linux';
 
-  // 1. Install the engine service file (no-op if identical on a repeat run).
+  // 1. Render service file and verify the OS service manager exists before writing anything.
   const spec = await provisioner.renderServiceFile({ platform, homeDir, dataDir, port });
+  const pathEnv = options.pathEnv ?? options.installFacts?.env.PATH;
+  const program = platform === 'darwin' ? 'launchctl' : 'systemctl';
+  const programPath = provisioner.startEngine ? null : await resolveProgramOnPath(program, pathEnv);
+
   if ((await readFileIfPresent(spec.path)) !== spec.content) {
     await mkdir(dirname(spec.path), { recursive: true });
     await writeFile(spec.path, spec.content, 'utf8');
@@ -162,15 +166,12 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
   if (provisioner.startEngine) {
     await provisioner.startEngine({ platform, servicePath: spec.path, dataDir, port });
   } else {
-    const pathEnv = options.pathEnv ?? options.installFacts?.env.PATH;
-    const program = platform === 'darwin' ? 'launchctl' : 'systemctl';
-    const programPath = await resolveProgramOnPath(program, pathEnv);
     const args =
       platform === 'darwin'
         ? ['load', '-w', spec.path]
         : ['--user', 'enable', '--now', basename(spec.path)];
     try {
-      await execFileAsync(programPath, args, {
+      await execFileAsync(programPath!, args, {
         env: { HOME: homeDir, PATH: pathEnv ?? '' },
       });
     } catch (err) {

@@ -613,4 +613,82 @@ describe('L5b command line (`olympus`)', () => {
       }
     });
   });
+
+  test('CLI output gate withholds Secret-tiered records and preserves extra engine result fields', async () => {
+    const baseClient = createCliSurfaceClient({
+      baseUrl: sharedEngine.url,
+      token: 'oly_test_cli_token',
+    });
+    const secretClient = {
+      ...baseClient,
+      async search() {
+        return {
+          status: 'done' as const,
+          total_matching: 1,
+          pool_capped: false,
+          facets: { by_source: [], by_folder: [], by_year: [], by_person: [] },
+          extra_engine_field: 'passthrough-value',
+          hits: [
+            {
+              item_id: 'item-secret-1',
+              chunk_id: 'c1',
+              score: 0.9,
+              source: 'synth_mail',
+              part: 'inbox',
+              media_kind: 'email' as const,
+              title: 'Vault Note',
+              parent_item_id: null,
+              parent_title: null,
+              attachment_count: 0,
+              sender: null,
+              conversation_id: null,
+              conversation_title: null,
+              authored_at: 1_700_000_000_000,
+              saved_at: 1_700_000_000_000,
+              canonical_url: null,
+              secure: false,
+              tier: 30,
+              snippet: SECURE_CANARY,
+              span: { item_id: 'item-secret-1', start_char: 0, end_char: 10 },
+              heading: 'SECRET_HEADING',
+              replies_to: [
+                {
+                  direction: 'parent' as const,
+                  item_id: 'item-parent-sec',
+                  title: 'Parent',
+                  sender: null,
+                  authored_at: 1_700_000_000_000,
+                  secure: true,
+                  snippet: SECURE_CANARY,
+                },
+              ],
+            },
+          ],
+        };
+      },
+    };
+
+    const plain = await runCli(['search', 'vault'], { client: secretClient });
+    expect(plain.exitCode).toBe(0);
+    expect(plain.stdout).not.toContain(SECURE_CANARY);
+    expect(plain.stdout).not.toContain('SECRET_HEADING');
+    expect(plain.stdout).toContain(CLI_SECURE_NOTICE);
+
+    const asJson = await runCli(['search', 'vault', '--json'], { client: secretClient });
+    expect(asJson.exitCode).toBe(0);
+    expect(asJson.stdout).not.toContain(SECURE_CANARY);
+    expect(asJson.stdout).not.toContain('SECRET_HEADING');
+    const parsed = JSON.parse(asJson.stdout) as {
+      extra_engine_field: string;
+      hits: Array<{
+        snippet: string;
+        heading: string | null;
+        replies_to: Array<{ snippet: string }>;
+      }>;
+    };
+    expect(parsed.extra_engine_field).toBe('passthrough-value');
+    expect(parsed.hits[0]!.snippet).toBe(CLI_SECURE_NOTICE);
+    expect(parsed.hits[0]!.heading).toBeNull();
+    expect(parsed.hits[0]!.replies_to[0]!.snippet).toBe(CLI_SECURE_NOTICE);
+  });
 });
