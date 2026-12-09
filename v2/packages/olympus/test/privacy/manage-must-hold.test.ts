@@ -1,6 +1,7 @@
 import { expect, test, withTempDir } from '../../../../testkit.ts';
 import {
   type CallerContext,
+  type Limits,
   type OpenStore,
   type OwnerRuleChange,
   type OwnerRuleTargetKind,
@@ -20,6 +21,7 @@ import {
   type TapProof,
 } from '../../src/contracts.ts';
 import type { ManageOperation } from '../../src/engine/api-types.ts';
+import { createPrivacyExecutor } from '../../src/privacy/index.ts';
 
 const source = 'synthetic-source';
 const secretMarker = 'SYNTHETIC_SCREEN_MATCH';
@@ -33,12 +35,6 @@ const caller: CallerContext = {
   surface_token_id: 'fixture-owner-token',
   is_secure_model_agent: false,
 };
-type CreatePrivacyExecutor = (deps: {
-  store: Store;
-  ruleWriter: OwnerRuleWriter;
-  readScope: ReadScope;
-}) => ManageExecutor;
-
 type Fixture = {
   store: Store;
   reader: Store;
@@ -46,16 +42,21 @@ type Fixture = {
   accountId: string;
   manage: (operation: ManageOperation, proof?: TapProof) => ReturnType<ManageExecutor['execute']>;
   submitted: OwnerRuleChange[];
+  limits: Limits;
 };
 
-async function withPrivacy(run: (fixture: Fixture) => Promise<void>) {
-  // @ts-ignore The lane's public entry does not exist on the tests-first baseline.
-  const privacy = await import('../../src/privacy/index.ts');
-  const createPrivacyExecutor: CreatePrivacyExecutor = privacy.createPrivacyExecutor;
+type StoreOptions = {
+  limits?: Limits;
+  onSlowSql?: Parameters<OpenStore>[1]['onSlowSql'];
+  wrapStore?: (store: Store) => Store;
+};
+
+async function withPrivacy(run: (fixture: Fixture) => Promise<void>, options: StoreOptions = {}) {
   const { openStore } = await import('@olympus/memory-core/store');
   await withTempDir('olympus-privacy-', async (dir) => {
     const deps: Parameters<OpenStore>[1] = {
-      limits: DEFAULT_LIMITS,
+      limits: options.limits ?? DEFAULT_LIMITS,
+      ...(options.onSlowSql ? { onSlowSql: options.onSlowSql } : {}),
       secretScreen: {
         rulesVersion: 'fixture-screen',
         screen({ body_text, title, metadata }) {
@@ -75,7 +76,11 @@ async function withPrivacy(run: (fixture: Fixture) => Promise<void>) {
         external_account_id: 'fixture-account',
         display_name: 'Fixture account',
       });
-      const reader = await openStore(dir, { ...deps, readonly: true });
+      const reader = await openStore(dir, {
+        limits: deps.limits,
+        secretScreen: deps.secretScreen,
+        readonly: true,
+      });
       try {
         const scope = createElevatedReadScope({
           maxLevel: LEVEL_SECURE,
@@ -105,13 +110,27 @@ async function withPrivacy(run: (fixture: Fixture) => Promise<void>) {
             return result;
           },
         };
-        const executor = createPrivacyExecutor({ store, ruleWriter, readScope: scope });
+        const executorDeps = {
+          store: options.wrapStore?.(store) ?? store,
+          ruleWriter,
+          readScope: scope,
+          limits: deps.limits,
+        };
+        const executor = createPrivacyExecutor(executorDeps);
         async function manage(operation: ManageOperation, proof: TapProof = 'none') {
           expect(executor.handles(operation)).toBe(true);
           tap = proof;
           return executor.execute(operation, caller, proof);
         }
-        await run({ store, reader, scope, accountId: account.id, manage, submitted });
+        await run({
+          store,
+          reader,
+          scope,
+          accountId: account.id,
+          manage,
+          submitted,
+          limits: deps.limits,
+        });
       } finally {
         await reader.close();
       }
@@ -176,6 +195,12 @@ async function seedItem(
   return row;
 }
 
+async function readRules(f: Fixture, filter: Parameters<Store['listOwnerRules']>[0] = null) {
+  const page = await f.reader.listOwnerRules(filter, { limit: f.limits.STORE_PAGE_ROWS });
+  expect(page.next_cursor).toBeNull();
+  return page.rules;
+}
+
 async function itemRow(f: Fixture, id: string) {
   return f.reader.getItem(f.scope, id);
 }
@@ -193,6 +218,14 @@ function changeId(result: Awaited<ReturnType<Fixture['manage']>>): string {
     throw new Error('Expected a privacy change receipt');
   }
   return outcome.change_id;
+}
+
+function privacyOutcome(result: Awaited<ReturnType<Fixture['manage']>>) {
+  const outcome = completed(result);
+  if (outcome.action !== 'privacy') {
+    throw new Error('Expected a privacy outcome');
+  }
+  return outcome;
 }
 
 async function notFound(f: Fixture, operation: ManageOperation) {
@@ -231,12 +264,12 @@ test('must-hold: lowering without a tap writes nothing', async () => {
     const folderId = await folder(f, 'Banking');
     const item = await seedItem(f, 'Statement', { folder_ids: [folderId] }, LEVEL_SECURE);
     completed(await f.manage(setRule('folder', folderId, LEVEL_SECURE)));
-    const rules = await f.reader.listOwnerRules();
+    const rules = await readRules(f);
     const changes = await f.reader.listChanges();
     const before = await itemRow(f, item.item_id);
     const lower = setRule('folder', folderId, LEVEL_PRIVATE);
     expect((await f.manage(lower)).status).toBe('needs_tap');
-    expect(await f.reader.listOwnerRules()).toEqual(rules);
+    expect(await readRules(f)).toEqual(rules);
     expect(await f.reader.listChanges()).toEqual(changes);
     expect(await itemRow(f, item.item_id)).toEqual(before);
     completed(await f.manage(lower, 'given'));
@@ -245,26 +278,68 @@ test('must-hold: lowering without a tap writes nothing', async () => {
 });
 
 test('must-hold: a rule raise commits the rule items and receipt together', async () => {
-  await withPrivacy(async (f) => {
-    const folderId = await folder(f, 'Contracts');
-    const fields = { folder_ids: [folderId] };
-    const first = await seedItem(f, 'Draft', fields, LEVEL_PRIVATE);
-    const second = await seedItem(f, 'Final', fields, LEVEL_PRIVATE);
-    const id = changeId(await f.manage(setRule('folder', folderId, LEVEL_SECURE)));
-    expect(f.submitted).toHaveLength(1);
-    expect(f.submitted[0]?.kind).toBe('set_rule');
-    const [rule] = await f.reader.listOwnerRules({ target_kind: 'folder', target_id: folderId });
-    const change = await f.reader.getChange(id);
-    expect(rule?.tier).toBe(LEVEL_SECURE);
-    expect(change?.target_id).toBe(folderId);
-    expect(JSON.parse(change!.before_json)).toBeNull();
-    expect(JSON.parse(change!.after_json).tier).toBe(LEVEL_SECURE);
-    for (const item of [first, second]) {
-      const row = await itemRow(f, item.item_id);
-      expect(row?.tier).toBe(LEVEL_SECURE);
-      expect(row?.tier_source).toBe('owner_rule');
-    }
-  });
+  let failReceiptWrite = false;
+  const fault = new Error('injected receipt write failure');
+  await withPrivacy(
+    async (f) => {
+      const folderId = await folder(f, 'Contracts');
+      const fields = { folder_ids: [folderId] };
+      const first = await seedItem(f, 'Draft', fields, LEVEL_PRIVATE);
+      const second = await seedItem(f, 'Final', fields, LEVEL_PRIVATE);
+      const raise = setRule('folder', folderId, LEVEL_SECURE);
+      const before = await Promise.all([
+        itemRow(f, first.item_id),
+        itemRow(f, second.item_id),
+        readRules(f),
+        f.reader.listChanges(),
+      ]);
+
+      failReceiptWrite = true;
+      try {
+        expect(await f.manage(raise).catch((error: unknown) => error)).toBe(fault);
+      } finally {
+        failReceiptWrite = false;
+      }
+      expect(
+        await Promise.all([
+          itemRow(f, first.item_id),
+          itemRow(f, second.item_id),
+          readRules(f),
+          f.reader.listChanges(),
+        ]),
+      ).toEqual(before);
+
+      const reply = await f.manage(raise);
+      const id = changeId(reply);
+      const outcome = privacyOutcome(reply);
+      expect(outcome.detail?.affected_item_count).toBe(2);
+      expect(f.submitted).toHaveLength(2);
+      expect(f.submitted[0]?.kind).toBe('set_rule');
+      const [[rule], change, firstRow, secondRow] = await Promise.all([
+        readRules(f, { target_kind: 'folder', target_id: folderId }),
+        f.reader.getChange(id),
+        itemRow(f, first.item_id),
+        itemRow(f, second.item_id),
+      ]);
+      expect(rule?.tier).toBe(LEVEL_SECURE);
+      expect(change?.id).toBe(id);
+      expect(JSON.parse(change!.before_json)).toBeNull();
+      expect(JSON.parse(change!.after_json).tier).toBe(LEVEL_SECURE);
+      for (const row of [firstRow, secondRow]) {
+        expect(row?.tier).toBe(LEVEL_SECURE);
+        expect(row?.tier_source).toBe('owner_rule');
+      }
+      // The conductor left this store contract discrepancy open.
+      expect(change?.target_id).toBe(folderId);
+    },
+    {
+      limits: { ...DEFAULT_LIMITS, SLOW_SQL_LOG_MS: 0 },
+      onSlowSql(name) {
+        // The real store reports this statement inside the transaction, after updating the items.
+        if (failReceiptWrite && name === 'rule_ins_change') throw fault;
+      },
+    },
+  );
 });
 
 test('must-hold: removing a rule returns its items to pending judgment', async () => {
@@ -274,9 +349,9 @@ test('must-hold: removing a rule returns its items to pending judgment', async (
     completed(await f.manage(setRule('folder', folderId, LEVEL_SECURE)));
     const options = { limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT, now_ms: Date.now() };
     expect(await f.reader.nextPendingWork('judge', options)).toEqual([]);
-    const [rule] = await f.reader.listOwnerRules();
+    const [rule] = await readRules(f);
     completed(await f.manage({ action: 'privacy', op: 'remove_rule', rule_id: rule!.id }, 'given'));
-    expect(await f.reader.listOwnerRules()).toEqual([]);
+    expect(await readRules(f)).toEqual([]);
     expect((await itemRow(f, item.item_id))?.tier_source).toBe('pending');
     expect((await f.reader.nextPendingWork('judge', options)).map((row) => row.item_id)).toEqual([
       item.item_id,
@@ -297,7 +372,7 @@ test('must-hold: undo restores the prior level and marks the change after a tap'
       const result = completed(await f.manage(operation, 'given'));
       expect(result.action === 'undo' && result.undone_change_id).toBe(id);
       expect((await itemRow(f, item.item_id))?.tier).toBe(LEVEL_PRIVATE);
-      expect(await f.reader.listOwnerRules()).toEqual([]);
+      expect(await readRules(f)).toEqual([]);
       expect((await f.reader.getChange(id))?.undone_at).toBeGreaterThan(0);
     });
   }
@@ -326,33 +401,153 @@ test('must-hold: a parent item rule raises attachments and never lowers them', a
     const secureChild = await seedItem(f, 'Restricted appendix', childFields, LEVEL_SECURE);
     completed(await f.manage(setItem(parent.item_id, LEVEL_SECURE)));
     expect((await itemRow(f, privateChild.item_id))?.tier).toBe(LEVEL_SECURE);
+    expect((await itemRow(f, secureChild.item_id))?.tier).toBe(LEVEL_SECURE);
     completed(await f.manage(setItem(parent.item_id, LEVEL_PRIVATE), 'given'));
     expect((await itemRow(f, parent.item_id))?.tier).toBe(LEVEL_PRIVATE);
+    expect((await itemRow(f, privateChild.item_id))?.tier).toBe(LEVEL_PRIVATE);
     expect((await itemRow(f, secureChild.item_id))?.tier).toBe(LEVEL_SECURE);
   });
 });
 
 test('must-hold: inspect_item reports the deciding rule and hides Secret or removed items', async () => {
-  await withPrivacy(async (f) => {
-    const folderId = await folder(f, 'Deciding folder');
-    const visible = await seedItem(f, 'Visible item', { folder_ids: [folderId] });
-    const secret = await seedItem(f, 'Screened item', { body_text: secretMarker });
-    const removed = await seedItem(f, 'Removed item');
-    await seedItem(f, 'Removed item', { status: 'deleted', deleted_at: Date.now() });
-    completed(await f.manage(setRule('source', source, LEVEL_SECURE)));
-    completed(await f.manage(setRule('folder', folderId, LEVEL_SECURE)));
-    const [rule] = await f.reader.listOwnerRules({ target_kind: 'folder', target_id: folderId });
+  const calls: Parameters<Store['listOwnerRules']>[] = [];
+  await withPrivacy(
+    async (f) => {
+      const folderId = await folder(f, 'Deciding folder');
+      const visible = await seedItem(f, 'Visible item', { folder_ids: [folderId] });
+      const secret = await seedItem(f, 'Screened item', { body_text: secretMarker });
+      const removed = await seedItem(f, 'Removed item');
+      await seedItem(f, 'Removed item', { status: 'deleted', deleted_at: Date.now() });
+      completed(await f.manage(setRule('source', source, LEVEL_SECURE)));
+      completed(await f.manage(setRule('folder', folderId, LEVEL_SECURE)));
+      const [rule] = await readRules(f, { target_kind: 'folder', target_id: folderId });
 
-    const outcome = completed(await f.manage(inspect(visible.item_id)));
-    if (outcome.action !== 'privacy') {
-      throw new Error('Expected a privacy inspection');
-    }
-    expect(outcome.detail?.level).toBe(LEVEL_SECURE);
-    expect(outcome.detail?.tier_source).toBe('owner_rule');
-    const decidingRule = outcome.detail?.rule as { id: string } | undefined;
-    expect(decidingRule?.id).toBe(rule!.id);
-    await notFound(f, inspect(secret.item_id));
-    await notFound(f, inspect(removed.item_id));
-    await notFound(f, inspect('missing-item'));
-  });
+      calls.length = 0;
+      const outcome = privacyOutcome(await f.manage(inspect(visible.item_id)));
+      expect(outcome.detail?.level).toBe(LEVEL_SECURE);
+      expect(outcome.detail?.tier_source).toBe('owner_rule');
+      const decidingRule = outcome.detail?.rule as { id: string } | undefined;
+      expect(decidingRule?.id).toBe(rule!.id);
+      expect(calls.length).toBeGreaterThan(0);
+      const targetIds = new Set([visible.item_id, folderId, f.accountId, source]);
+      for (const [filter] of calls) {
+        expect(targetIds.has(filter?.target_id ?? '')).toBe(true);
+      }
+      await notFound(f, inspect(secret.item_id));
+      await notFound(f, inspect(removed.item_id));
+      await notFound(f, inspect('missing-item'));
+    },
+    {
+      wrapStore: (store) => ({
+        ...store,
+        listOwnerRules(...args) {
+          calls.push(args);
+          return store.listOwnerRules(...args);
+        },
+      }),
+    },
+  );
+});
+
+test('must-hold: inspect_item reports one consistent rule and level', async () => {
+  let raiseBetweenReads: (() => Promise<void>) | undefined;
+  let raced = false;
+  await withPrivacy(
+    async (f) => {
+      const item = await seedItem(f, 'Manual privacy choice', {}, LEVEL_PRIVATE);
+      completed(await f.manage(setItem(item.item_id, LEVEL_PRIVATE), 'given'));
+      raiseBetweenReads = async () => {
+        completed(await f.manage(setItem(item.item_id, LEVEL_SECURE)));
+      };
+
+      const [inspection] = await Promise.allSettled([f.manage(inspect(item.item_id))]);
+      expect(raced).toBe(true);
+      const [rule] = await readRules(f, { target_kind: 'item', target_id: item.item_id });
+      expect(rule?.tier).toBe(LEVEL_SECURE);
+      if (inspection.status === 'rejected') {
+        const error: unknown = inspection.reason;
+        if (!(error instanceof EngineApiError)) throw error;
+        expect(String(error.code)).toBe('changing');
+        expect(error.detail?.level).toBeUndefined();
+        expect(error.detail?.rule).toBeUndefined();
+        return;
+      }
+      const outcome = privacyOutcome(inspection.value);
+      expect(outcome.detail?.rule).toEqual(rule);
+      expect(outcome.detail?.tier_source).toBe('manual');
+      expect(outcome.detail?.level).toBe(LEVEL_SECURE);
+    },
+    {
+      wrapStore: (store) => ({
+        ...store,
+        async listOwnerRules(filter, page) {
+          if (!raced && raiseBetweenReads) {
+            raced = true;
+            await raiseBetweenReads();
+          }
+          if (page) return store.listOwnerRules(filter, page);
+
+          // Serve the pre-A41 reader here so the race reaches the stale reply on this baseline.
+          const legacy = await store.listOwnerRules(filter, {
+            limit: DEFAULT_LIMITS.STORE_PAGE_ROWS,
+          });
+          return Object.assign([...legacy.rules], legacy);
+        },
+      }),
+    },
+  );
+});
+
+test('must-hold: list_rules reads one bounded page and resumes from its cursor', async () => {
+  const calls: Parameters<Store['listOwnerRules']>[] = [];
+  await withPrivacy(
+    async (f) => {
+      const limit = DEFAULT_LIMITS.LIST_DEFAULT_LIMIT;
+      const expectedIds: string[] = [];
+      for (let index = 0; index < limit + 1; index += 1) {
+        const folderId = await folder(f, `Fixture folder ${index}`);
+        const { rule } = await f.store.upsertOwnerRule({
+          target_kind: 'folder',
+          target_id: folderId,
+          rule_kind: 'tier',
+          source_origin: 'dashboard',
+          tier: LEVEL_SECURE,
+        });
+        expectedIds.push(rule.id);
+      }
+      expectedIds.sort();
+
+      const operation = { action: 'privacy', op: 'list_rules', target_kind: 'folder' } as const;
+      const [found] = await Promise.allSettled([f.manage({ ...operation, limit })]);
+      expect(calls).toEqual([[{ target_kind: 'folder' }, { limit }]]);
+      if (found.status === 'rejected') throw found.reason;
+      const first = privacyOutcome(found.value);
+      expect(first.rules?.map((rule) => rule.id)).toEqual(expectedIds.slice(0, limit));
+      const cursor = first.next_cursor;
+      expect(cursor).toBeTruthy();
+
+      const last = privacyOutcome(await f.manage({ ...operation, limit, cursor: cursor! }));
+      expect(last.rules?.map((rule) => rule.id)).toEqual(expectedIds.slice(limit));
+      expect(last.next_cursor).toBeUndefined();
+
+      const byDefault = privacyOutcome(await f.manage(operation));
+      const defaultLimit = f.limits.LIST_DEFAULT_LIMIT;
+      expect(byDefault.rules?.map((rule) => rule.id)).toEqual(expectedIds.slice(0, defaultLimit));
+      expect(calls).toEqual([
+        [{ target_kind: 'folder' }, { limit }],
+        [{ target_kind: 'folder' }, { limit, cursor }],
+        [{ target_kind: 'folder' }, { limit: defaultLimit }],
+      ]);
+    },
+    {
+      limits: { ...DEFAULT_LIMITS, LIST_DEFAULT_LIMIT: 1 },
+      wrapStore: (store) => ({
+        ...store,
+        listOwnerRules(...args) {
+          calls.push(args);
+          return store.listOwnerRules(...args);
+        },
+      }),
+    },
+  );
 });

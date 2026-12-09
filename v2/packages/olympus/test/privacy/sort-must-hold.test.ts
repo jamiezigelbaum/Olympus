@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, test } from '../../../../testkit.ts';
 import {
   type CreateSortStage,
@@ -54,7 +55,7 @@ function fixtureError(kind: 'bad_output' | 'provider_error') {
   });
 }
 
-async function sortFixture(reply: (input: SortJobInput) => SortJobOutput) {
+async function sortFixture(reply: (input: SortJobInput) => SortJobOutput, ownerPolicy = policy) {
   // @ts-ignore The lane's public entry does not exist on the tests-first baseline.
   const privacy = await import('../../src/privacy/index.ts');
   const createSortStage: CreateSortStage = privacy.createSortStage;
@@ -76,7 +77,11 @@ async function sortFixture(reply: (input: SortJobInput) => SortJobOutput) {
     getActiveModel: (job) => (job === 'sort' ? model : null),
     listJobAssignments: () => [{ job: 'sort', active: model, chain: [model], reason: 'fixture' }],
   };
-  const stage = createSortStage({ models, limits: DEFAULT_LIMITS, getPolicyPrompt: () => policy });
+  const stage = createSortStage({
+    models,
+    limits: DEFAULT_LIMITS,
+    getPolicyPrompt: () => ownerPolicy,
+  });
   return { stage, calls };
 }
 
@@ -149,4 +154,22 @@ test('must-hold: an overlong item stays pending without sending an excerpt', asy
   expect(result.undecided).toHaveLength(1);
   expect(result.undecided[0]?.item_id).toBe(item.item_id);
   expect(result.undecided[0]?.judged_hash).toBe(item.body_hash);
+});
+
+test('must-hold: sort sends the exact v1 judge prompt with translated levels', async () => {
+  // SNIFFER_SYSTEM_PROMPT from v1-archive:src/workers/classification/sniffer.ts.
+  const original = await readFile(new URL('./v1-sort-prompt.txt', import.meta.url), 'utf8');
+  const oldLowest = ['pers', 'onal'].join('');
+  const oldLevels = new RegExp(`\\b(${oldLowest}|private)\\b`, 'gi');
+  const expected = original.replace(oldLevels, (word) => {
+    const mapped = word.toLowerCase() === oldLowest ? 'private' : 'secure';
+    if (word === word.toUpperCase()) return mapped.toUpperCase();
+    if (word === word.toLowerCase()) return mapped;
+    return mapped[0]!.toUpperCase() + mapped.slice(1);
+  });
+
+  const { stage, calls } = await sortFixture(decide, '');
+  await stage.sort([item]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.policy_prompt).toBe(expected);
 });
