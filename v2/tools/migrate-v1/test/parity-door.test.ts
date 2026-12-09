@@ -29,7 +29,7 @@ for (const scale of ['small', 'full'] as const) {
       );
       const rows: ParityRow[] = [];
       const result = await successful(p, { onParityRow: (row) => rows.push(row) });
-      const stored = inspectDb(p.dataDir);
+      const stored = await inspectDb(p.dataDir);
       const byId = new Map(stored.items.map((row) => [row.id, row]));
       const seen = new Set<string>();
       assert.ok(old.some((item) => item.secret));

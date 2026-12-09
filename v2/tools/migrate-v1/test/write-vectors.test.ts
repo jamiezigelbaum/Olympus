@@ -15,7 +15,7 @@ import {
   v1VectorModel,
   watchStore,
 } from './write-door-fixtures.ts';
-import { inspectDb } from './write-store-evidence.ts';
+import { evidenceScope, inspectDb } from './write-store-evidence.ts';
 import * as core from '@olympus/memory-core';
 
 const weights = 'e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c';
@@ -116,7 +116,7 @@ for (const policy of ['shipped', 'checksum', 'space'] as const) {
       });
       // The later embed ruling assigns activation to the engine's first start.
       assert.equal(activations, 0);
-      const data = inspectDb(p.dataDir);
+      const data = await inspectDb(p.dataDir);
       const versions = new Set<string>();
       let carried = 0;
       for (const fixture of fixtures) {
@@ -174,6 +174,26 @@ for (const policy of ['shipped', 'checksum', 'space'] as const) {
           const { changed, embed_owed } = await store.setActiveIndexVersion(version);
           assert.equal(changed, true);
           assert.equal(embed_owed, result.counts.owedVectors);
+
+          const vectorHits = await store.searchVectors(evidenceScope, {
+            vector: new Float32Array(vector.buffer, vector.byteOffset, dimension),
+            limit: fixtures.length,
+          });
+          assert.deepEqual(
+            vectorHits.hits.map(({ item_id }) => item_id).sort(),
+            data.items
+              .filter(({ external_id }) => ['good', 'other-epoch'].includes(external_id))
+              .map(({ id }) => id)
+              .sort(),
+          );
+          const ftsHits = await store.searchFts(evidenceScope, {
+            query: 'workshop',
+            limit: fixtures.length,
+          });
+          assert.deepEqual(
+            ftsHits.hits.map(({ item_id }) => item_id).sort(),
+            data.items.map(({ id }) => id).sort(),
+          );
         } finally {
           await store.close();
         }

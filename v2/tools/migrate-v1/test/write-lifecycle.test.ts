@@ -135,13 +135,13 @@ for (const scale of ['small', 'full'] as const) {
       assert.ok(Object.keys(sourceBefore).length > 0);
       assert.equal((await child(p, 'run').result()).status, 0);
       assert.deepEqual(fileHashes(p.root), sourceBefore);
-      const first = snapshotDigest(p.dataDir);
+      const first = await snapshotDigest(p.dataDir);
       assert.ok(first.items > 0);
       const replay = await child(p, 'run').result();
       assert.equal(replay.status, 0);
       assert.equal(replay.report.writes, 0);
       assert.ok(replay.report.codes.includes('no_changes'));
-      assert.deepEqual(snapshotDigest(p.dataDir), first);
+      assert.deepEqual(await snapshotDigest(p.dataDir), first);
       assert.deepEqual(fileHashes(p.root), sourceBefore);
 
       const interrupted = paths(join(dir, 'interrupted'), p.root);
@@ -153,11 +153,12 @@ for (const scale of ['small', 'full'] as const) {
         await job.proc.exited;
       }
       assert.equal(job.proc.signalCode, 'SIGKILL');
-      assert.ok(snapshotDigest(interrupted.dataDir).items > 0, 'kill occurred after a commit');
-      assert.ok(snapshotDigest(interrupted.dataDir).items < first.items, 'kill was partial');
+      const partial = await snapshotDigest(interrupted.dataDir);
+      assert.ok(partial.items > 0, 'kill occurred after a commit');
+      assert.ok(partial.items < first.items, 'kill was partial');
       assert.deepEqual(fileHashes(p.root), sourceBefore);
       assert.equal((await child(interrupted, 'run').result()).status, 0);
-      assert.deepEqual(snapshotDigest(interrupted.dataDir), first);
+      assert.deepEqual(await snapshotDigest(interrupted.dataDir), first);
       assert.deepEqual(fileHashes(p.root), sourceBefore);
     }));
 }

@@ -20,7 +20,7 @@ import {
   successful,
   watchStore,
 } from './write-door-fixtures.ts';
-import { inspectDb } from './write-store-evidence.ts';
+import { evidenceScope, inspectDb, withEvidenceStore } from './write-store-evidence.ts';
 
 const forbiddenWrites = new Set(['upsertItem', 'recordExtractResult', 'recordJudgeVerdict']);
 const parentKey = 'gm-e2-parent';
@@ -72,7 +72,7 @@ test('Store doors: settled import, owner rules and explicit people corrections, 
       'addPeopleExclusion',
     ])
       assert.ok(calls.has(method), method);
-    const items = inspectDb(p.dataDir).items;
+    const items = (await inspectDb(p.dataDir)).items;
     const parent = items.find((item) => item.external_id === parentKey);
     const child = items.find((item) => item.external_id === childKey);
     assert.ok(parent && child);
@@ -217,15 +217,17 @@ test('Originals use placeOriginal after commit, preserve v1 bytes and count miss
         })),
       })),
       openStore: watchStore(
-        (method, [input]) => {
+        async (method, [input]) => {
           if (method !== 'placeOriginal') return;
           const { item_id } = input as { item_id: string };
           if (item_id !== committed.get(parentKey)) return;
-          const row = inspectDb(p.dataDir).items.find((item) => item.id === item_id);
+          const row = await withEvidenceStore(p.dataDir, (store) =>
+            store.getItem(evidenceScope, item_id),
+          );
           assert.ok(row);
           assert.equal(existsSync(accountOriginalPath(p.dataDir, row.account_id, item_id)), false);
         },
-        (method, [input], outcome) => {
+        async (method, [input], outcome) => {
           if (method === 'importSettledItem') {
             const item = input as ImportSettledItemInput;
             committed.set(item.external_id, (outcome as UpsertItemResult).item_id);
@@ -236,7 +238,10 @@ test('Originals use placeOriginal after commit, preserve v1 bytes and count miss
           const { item_id } = input as { item_id: string };
           if (item_id !== committed.get(parentKey)) return;
           assert.equal(outcome, 'placed');
-          const row = inspectDb(p.dataDir).items.find((item) => item.id === item_id)!;
+          const row = await withEvidenceStore(p.dataDir, (store) =>
+            store.getItem(evidenceScope, item_id),
+          );
+          assert.ok(row);
           const destination = accountOriginalPath(p.dataDir, row.account_id, row.id);
           assert.equal(readFileSync(destination, 'utf8'), bytes);
           assert.notEqual(statSync(destination).ino, statSync(original).ino);
@@ -298,7 +303,7 @@ test('Extract errors stop as closed codes, Secret metadata and hashes are stripp
         assert.deepEqual(JSON.parse(item.metadata_json ?? '{}'), {});
       }),
     });
-    const data = inspectDb(p.dataDir);
+    const data = await inspectDb(p.dataDir);
     const find = (id: string) => {
       const row = data.items.find((item) => item.external_id === id);
       assert.ok(row, id);
