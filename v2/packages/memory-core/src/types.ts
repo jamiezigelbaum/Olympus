@@ -362,6 +362,10 @@ export type ItemStatus = 'live' | 'superseded' | 'deleted';
  * writer also writes `extract_error`, mapped from what v1 stored, never carried. Each list's last
  * member is "anything else". A code added later is a one-line amendment.
  */
+/**
+ * The list holds the reasons an item has no text (L0 Amendment 47 part 3). An item read in part is
+ * `ready` with `extract_partial` true and no `extract_error`; there is no code for a partial read.
+ */
 export const EXTRACT_ERROR_CODES = {
   no_file: 'the item names no file to read',
   too_large: 'the file is above EXTRACT_MAX_FILE_BYTES',
