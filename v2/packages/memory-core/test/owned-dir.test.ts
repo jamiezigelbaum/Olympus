@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -515,7 +516,99 @@ function assertReport(result: OwnedRemoval, expected: readonly string[]): void {
   for (const path of result.removed) assertMissing(path);
 }
 
-describe('9. removal reports match disk paths and refusals report codes and paths', () => {
+function leafPaths(path: string): string[] {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (!stat.isDirectory()) return [path];
+  return [path, ...readdirSync(path).flatMap((name) => leafPaths(join(path, name)))];
+}
+
+function assertFailedRemoval(
+  leaf: string,
+  blocked: string,
+  remove: () => OwnedRemoval,
+): readonly string[] {
+  const before = leafPaths(leaf);
+  let thrown: unknown;
+  try {
+    remove();
+  } catch (error) {
+    thrown = error;
+  }
+  if (!(thrown instanceof Error)) fail('Expected removal to throw');
+  const after = leafPaths(leaf);
+  expect(after).toContain(blocked);
+  const removed = (thrown as Error & Partial<OwnedRemoval>).removed;
+  if (!Array.isArray(removed)) fail('Expected the error to carry its removed paths');
+  expect(after.filter((path) => !before.includes(path))).toEqual([]);
+  assertReport(
+    { removed },
+    before.filter((path) => !after.includes(path)),
+  );
+  return removed;
+}
+
+describe('9. removal throws on failure and reports completed work', () => {
+  fixtureTest('whole-tree removal reports partial progress and can finish on retry', (f) => {
+    const dir = f.open();
+    const expected = disk(f.root);
+    const leaf = dir.makeLeaf('scratch');
+    writeFileSync(join(leaf, 'a-first'), payload);
+    const blockedDir = makeDir(join(leaf, 'z-blocked'));
+    const blockedFile = join(blockedDir, 'kept');
+    writeFileSync(blockedFile, payload);
+    writeFileSync(join(leaf, 'b-second'), payload);
+
+    chmodSync(blockedDir, 0o500);
+    try {
+      const removed = assertFailedRemoval(leaf, blockedFile, () => dir.removeLeafTree(leaf));
+      expect(removed.length).toBeGreaterThan(0);
+      expect(readFileSync(blockedFile)).toEqual(payload);
+    } finally {
+      if (lstatSync(blockedDir, { throwIfNoEntry: false })) chmodSync(blockedDir, 0o700);
+    }
+
+    const remaining = leafPaths(leaf);
+    assertReport(dir.removeLeafTree(leaf), remaining);
+    expect(disk(f.root)).toEqual(expected);
+  });
+
+  fixtureTest('by-name removal reports failure and can finish on retry', (f) => {
+    const dir = f.open();
+    const expected = disk(f.root);
+    const leaf = dir.makeLeaf('stage');
+    const names = ['a-first', 'z-blocked'];
+    const first = join(leaf, 'a-first');
+    const blocked = join(leaf, 'z-blocked');
+    writeFileSync(first, payload);
+    writeFileSync(blocked, payload);
+
+    // macOS can deny unlink for one regular file. A read-only parent is
+    // the POSIX permission failure on the Linux runner.
+    const protect = (enabled: boolean) => {
+      if (process.platform === 'darwin') {
+        execFileSync('/usr/bin/chflags', [enabled ? 'uchg' : 'nouchg', blocked]);
+      } else {
+        chmodSync(leaf, enabled ? 0o500 : 0o700);
+      }
+    };
+    protect(true);
+    try {
+      const removed = assertFailedRemoval(leaf, blocked, () => dir.removeLeafFiles(leaf, names));
+      expect(removed).toEqual(process.platform === 'darwin' ? [first] : []);
+      expect(readFileSync(blocked)).toEqual(payload);
+    } finally {
+      if (lstatSync(blocked, { throwIfNoEntry: false })) protect(false);
+    }
+
+    const remaining = leafPaths(leaf);
+    const remainingNames = names.filter((name) => remaining.includes(join(leaf, name)));
+    assertReport(dir.removeLeafFiles(leaf, remainingNames), remaining);
+    expect(disk(f.root)).toEqual(expected);
+  });
+});
+
+describe('10. removal reports match disk paths and refusals report codes and paths', () => {
   fixtureTest('by-name report lists files, tag and empty leaf in removal order', (f) => {
     const dir = f.open();
     const expected = disk(f.root);
