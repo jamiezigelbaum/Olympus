@@ -34,6 +34,9 @@ type captureStatusReceipt struct {
 	LastDroppedAt   string `json:"last_dropped_at,omitempty"`
 	// Media is waiting for disk space (media_waiting.go): said, never counted.
 	MediaWaitingForDisk bool `json:"media_waiting_for_disk,omitempty"`
+	// Entries found in the helper folder or bridge subdirectories that the
+	// bridge did not generate and therefore left untouched (Rule 7).
+	UnrecognizedFiles int `json:"unrecognized_files,omitempty"`
 }
 
 type captureStatus struct {
@@ -48,6 +51,7 @@ type captureStatus struct {
 	dropped          int64
 	lastDropped      time.Time
 	mediaWaiting     bool
+	unrecognized     int
 	writeFailed      bool
 }
 
@@ -114,6 +118,21 @@ func (s *captureStatus) setMediaWaiting(waiting bool) {
 	}
 }
 
+// setUnrecognizedFiles records how many non-bridge entries were found and left
+// untouched under the helper folder.
+func (s *captureStatus) setUnrecognizedFiles(count int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	changed := s.unrecognized != count
+	s.unrecognized = count
+	s.mu.Unlock()
+	if changed {
+		s.poke()
+	}
+}
+
 // recordDrop never blocks: it runs on the provider's event loop.
 func (s *captureStatus) recordDrop() {
 	if s == nil {
@@ -139,6 +158,7 @@ func (s *captureStatus) receipt() captureStatusReceipt {
 		Connected:           s.connected,
 		DroppedMessages:     s.dropped,
 		MediaWaitingForDisk: s.mediaWaiting,
+		UnrecognizedFiles:   s.unrecognized,
 	}
 	if !s.connectedThrough.IsZero() {
 		receipt.ConnectedThrough = s.connectedThrough.UTC().Format(time.RFC3339)

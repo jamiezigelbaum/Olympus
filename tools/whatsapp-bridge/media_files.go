@@ -191,127 +191,131 @@ func processAlive(pid int) bool {
 // sweepTemps removes the media temps a bridge that was killed left behind:
 // one whose writer is gone (its pid dead, or of another boot), or an older
 // build's past mediaTempMaxAge. A temp whose writer is alive in this boot
-// stays, however long its download stalls.
+// stays, however long its download stalls. Operates only inside bridge-owned
+// tagged media directories without following symlinks.
 func (store *audioMediaStore) sweepTemps(now time.Time) {
 	if store == nil {
 		return
 	}
 	for _, each := range []*audioMediaStore{store, store.images, store.video} {
-		if each == nil {
+		if each == nil || len(each.relDir) == 0 {
 			continue
 		}
-		entries, err := os.ReadDir(each.dir)
+		root, err := openOwnedDirRoot(each.helperDir, each.relDir...)
 		if err != nil {
 			continue
 		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if !entry.Type().IsRegular() || !isMediaTemp(name) {
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil {
-				continue
-			}
-			if pid, boot, named := mediaTempWriter(name); named {
-				if boot == bootNonce && (pid == os.Getpid() || processAlive(pid)) {
+		names, err := readRootDirNames(root)
+		if err == nil {
+			for _, name := range names {
+				if !isMediaTemp(name) {
 					continue
 				}
-			} else if now.Sub(info.ModTime()) < mediaTempMaxAge {
-				continue
+				info, err := root.Lstat(name)
+				if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+					continue
+				}
+				if pid, boot, named := mediaTempWriter(name); named {
+					if boot == bootNonce && (pid == os.Getpid() || processAlive(pid)) {
+						continue
+					}
+				} else if now.Sub(info.ModTime()) < mediaTempMaxAge {
+					continue
+				}
+				_ = removeBridgeOwned(each.helperDir, each.relDir, name)
 			}
-			_ = os.Remove(filepath.Join(each.dir, name))
 		}
+		_ = root.Close()
 	}
 }
 
 // sweepAllStartupTemps unconditionally removes every media temp file in the
 // hand-over at bridge start, once the bridge holds the session lock and before
-// any capture download begins. Never follows symlinks.
+// any capture download begins. Only touches bridge-owned tagged directories
+// and never follows symlinks.
 func (store *audioMediaStore) sweepAllStartupTemps() {
 	if store == nil {
 		return
 	}
 	for _, each := range []*audioMediaStore{store, store.images, store.video} {
-		if each == nil {
+		if each == nil || len(each.relDir) == 0 {
 			continue
 		}
-		root, err := openHelperDirRoot(each.dir)
+		root, err := openOwnedDirRoot(each.helperDir, each.relDir...)
 		if err != nil {
 			continue
 		}
-		entries, err := os.ReadDir(each.dir)
-		if err == nil {
-			for _, entry := range entries {
-				name := entry.Name()
-				if !isMediaTemp(name) {
-					continue
-				}
-				if info, err := root.Lstat(name); err == nil && info.Mode().IsRegular() {
-					_ = root.Remove(name)
-				}
+		names, err := readRootDirNames(root)
+		_ = root.Close()
+		if err != nil {
+			continue
+		}
+		for _, name := range names {
+			if isMediaTemp(name) {
+				_ = removeBridgeOwned(each.helperDir, each.relDir, name)
 			}
 		}
-		_ = root.Close()
 	}
 }
 
-// sweepOrphanMedia removes completed media files inside spool/media/ that are
-// not referenced by any published batch file in spoolDir (e.g. left behind
-// when a kill tore a batch temp or dropped an out-of-scope record at start).
+// sweepOrphanMedia removes completed bridge-generated media files inside
+// bridge-owned tagged spool/media/* directories that are not referenced by any
+// published batch file in spoolDir. Never follows symlinks or touches caller files.
 func (store *audioMediaStore) sweepOrphanMedia(spoolDir string) {
 	if store == nil || store.helperDir == "" {
 		return
 	}
 	referenced := map[string]struct{}{}
-	if entries, err := os.ReadDir(spoolDir); err == nil {
-		for _, entry := range entries {
-			name := entry.Name()
-			if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".jsonl") {
-				continue
-			}
-			raw, err := os.ReadFile(filepath.Join(spoolDir, name))
-			if err != nil {
-				continue
-			}
-			for _, line := range bytes.Split(raw, []byte("\n")) {
-				trimmed := bytes.TrimSpace(line)
-				if len(trimmed) == 0 {
+	if spoolRoot, err := openHelperDirRoot(spoolDir); err == nil {
+		if names, err := readRootDirNames(spoolRoot); err == nil {
+			for _, name := range names {
+				if !isPublishedBatchName(name) {
 					continue
 				}
-				var rec spoolRecord
-				if json.Unmarshal(trimmed, &rec) == nil && rec.MediaPath != "" {
-					referenced[filepath.ToSlash(filepath.Clean(rec.MediaPath))] = struct{}{}
-				}
-			}
-		}
-	}
-	for _, each := range []*audioMediaStore{store, store.images, store.video} {
-		if each == nil {
-			continue
-		}
-		root, err := openHelperDirRoot(each.dir)
-		if err != nil {
-			continue
-		}
-		entries, err := os.ReadDir(each.dir)
-		if err == nil {
-			for _, entry := range entries {
-				name := entry.Name()
-				info, err := root.Lstat(name)
-				if err != nil || !info.Mode().IsRegular() {
+				info, err := spoolRoot.Lstat(name)
+				if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 					continue
 				}
-				rel, err := filepath.Rel(store.helperDir, filepath.Join(each.dir, name))
+				raw, err := spoolRoot.ReadFile(name)
 				if err != nil {
 					continue
 				}
-				if _, ok := referenced[filepath.ToSlash(filepath.Clean(rel))]; !ok {
-					_ = root.Remove(name)
+				for _, line := range bytes.Split(raw, []byte("\n")) {
+					trimmed := bytes.TrimSpace(line)
+					if len(trimmed) == 0 {
+						continue
+					}
+					var rec spoolRecord
+					if json.Unmarshal(trimmed, &rec) == nil && rec.MediaPath != "" {
+						referenced[filepath.ToSlash(filepath.Clean(rec.MediaPath))] = struct{}{}
+					}
 				}
 			}
 		}
+		_ = spoolRoot.Close()
+	}
+	for _, each := range []*audioMediaStore{store, store.images, store.video} {
+		if each == nil || len(each.relDir) == 0 {
+			continue
+		}
+		root, err := openOwnedDirRoot(each.helperDir, each.relDir...)
+		if err != nil {
+			continue
+		}
+		names, err := readRootDirNames(root)
 		_ = root.Close()
+		if err != nil {
+			continue
+		}
+		for _, name := range names {
+			if !isBridgeMediaFileName(name) {
+				continue
+			}
+			rel := filepath.ToSlash(filepath.Join(append(append([]string(nil), each.relDir...), name)...))
+			if _, ok := referenced[rel]; !ok {
+				_ = removeBridgeOwned(each.helperDir, each.relDir, name)
+			}
+		}
 	}
 }
 
@@ -323,19 +327,33 @@ func (store *audioMediaStore) download(ctx context.Context, chatJID string, mess
 }
 
 func (store *audioMediaStore) downloadPath(ctx context.Context, chatJID string, messageID string, mediaMime string, request mediaRequest) (string, int64, error) {
-	if err := os.MkdirAll(store.dir, 0o700); err != nil {
+	if store.helperDir == "" || len(store.relDir) == 0 {
+		return store.downloadStandalonePath(ctx, chatJID, messageID, mediaMime, request)
+	}
+	dirRoot, err := ensureOwnedDir(store.helperDir, store.relDir...)
+	if err != nil {
 		return "", 0, err
+	}
+	defer dirRoot.Close()
+	if !hasOwnedDirTag(dirRoot) {
+		return "", 0, errDirNotBridgeOwned
 	}
 	if !store.floor.hasRoom(store.dir) {
 		return "", 0, errWaitingForDisk
 	}
 	stem := mediaFileStem(chatJID, messageID)
-	tmp, err := os.CreateTemp(store.dir, mediaTempPattern(stem))
+	suffix, err := randomTempSuffix()
 	if err != nil {
 		return "", 0, err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	tmpName := fmt.Sprintf("%s%d-%s-%s-%s%s", mediaTempPrefix, os.Getpid(), bootNonce, stem, suffix, mediaTempSuffix)
+	tmp, err := dirRoot.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, 0o600)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() {
+		_ = removeBridgeOwned(store.helperDir, store.relDir, tmpName)
+	}()
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
 		return "", 0, err
@@ -360,53 +378,129 @@ func (store *audioMediaStore) downloadPath(ctx context.Context, chatJID string, 
 	if store.onWrite != nil {
 		store.onWrite("media_temp")
 	}
-	path, err := store.linkTemp(tmpPath, stem, extensionFromMime(mediaMime))
+	finalName, err := linkTempInRoot(dirRoot, tmpName, stem, extensionFromMime(mediaMime))
 	if err != nil {
 		return "", 0, err
 	}
-	if store.helperDir != "" {
-		rel, err := filepath.Rel(store.helperDir, path)
-		if err != nil {
-			return "", 0, err
-		}
-		return filepath.ToSlash(rel), info.Size(), nil
-	}
-	return path, info.Size(), nil
+	rel := filepath.ToSlash(filepath.Join(append(append([]string(nil), store.relDir...), finalName)...))
+	return rel, info.Size(), nil
 }
 
-// linkTemp gives a finished temp its final name (see the header).
-func (store *audioMediaStore) linkTemp(tmpPath string, stem string, ext string) (string, error) {
+// downloadStandalonePath serves standalone unit-test audioMediaStore values
+// created with a direct dir and no helperDir, staging temps inside a tagged
+// sibling .olympus-tmp directory and cleaning up through removeBridgeOwned.
+func (store *audioMediaStore) downloadStandalonePath(ctx context.Context, chatJID string, messageID string, mediaMime string, request mediaRequest) (string, int64, error) {
+	if err := os.MkdirAll(store.dir, 0o700); err != nil {
+		return "", 0, err
+	}
+	if !store.floor.hasRoom(store.dir) {
+		return "", 0, errWaitingForDisk
+	}
+	parentDir := filepath.Dir(store.dir)
+	leafDir := filepath.Base(store.dir)
+	parentRoot, err := openHelperDirRoot(parentDir)
+	if err != nil {
+		return "", 0, err
+	}
+	defer parentRoot.Close()
+	tmpRoot, err := ensureOwnedDir(parentDir, bridgeTempDirName)
+	if err != nil {
+		return "", 0, err
+	}
+	defer tmpRoot.Close()
+	stem := mediaFileStem(chatJID, messageID)
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return "", 0, err
+	}
+	tmpName := fmt.Sprintf("%s%d-%s-%s-%s%s", mediaTempPrefix, os.Getpid(), bootNonce, stem, suffix, mediaTempSuffix)
+	tmp, err := tmpRoot.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, 0o600)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() {
+		_ = removeBridgeOwned(parentDir, []string{bridgeTempDirName}, tmpName)
+		_ = removeBridgeOwned(parentDir, nil, bridgeTempDirName)
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return "", 0, err
+	}
+	file := &floorFile{file: tmp, floor: store.floor, dir: store.dir}
+	if err := store.downloader.DownloadMediaWithPathToFile(ctx, request.directPath, request.encSHA256, request.fileSHA256, request.mediaKey, request.mediaType, "", false, file); err != nil {
+		tmp.Close()
+		return "", 0, err
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		tmp.Close()
+		return "", 0, err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", 0, err
+	}
+	if store.onWrite != nil {
+		store.onWrite("media_temp")
+	}
+	ext := extensionFromMime(mediaMime)
+	srcRel := bridgeTempDirName + "/" + tmpName
 	for attempt := 0; attempt < audioMediaNameAttempts; attempt++ {
 		name := stem + ext
 		if attempt > 0 {
 			name = fmt.Sprintf("%s-%d%s", stem, attempt, ext)
 		}
-		path := filepath.Join(store.dir, name)
-		err := os.Link(tmpPath, path)
+		dstRel := leafDir + "/" + name
+		err := parentRoot.Link(srcRel, dstRel)
 		if err == nil {
-			return path, nil
+			return filepath.Join(store.dir, name), info.Size(), nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", 0, err
+		}
+		if sameRootFileContent(parentRoot, dstRel, srcRel) {
+			return filepath.Join(store.dir, name), info.Size(), nil
+		}
+	}
+	return "", 0, fmt.Errorf("no free media file name for %s", stem)
+}
+
+// linkTempInRoot gives a finished temp its final name inside dirRoot without
+// overwriting an existing file or following symlinks.
+func linkTempInRoot(dirRoot *os.Root, tmpName string, stem string, ext string) (string, error) {
+	for attempt := 0; attempt < audioMediaNameAttempts; attempt++ {
+		name := stem + ext
+		if attempt > 0 {
+			name = fmt.Sprintf("%s-%d%s", stem, attempt, ext)
+		}
+		err := dirRoot.Link(tmpName, name)
+		if err == nil {
+			return name, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return "", err
 		}
-		if sameFileContent(path, tmpPath) {
-			return path, nil
+		if sameRootFileContent(dirRoot, name, tmpName) {
+			return name, nil
 		}
 	}
 	return "", fmt.Errorf("no free media file name for %s", stem)
 }
 
-func sameFileContent(a string, b string) bool {
-	left, err := fileDigest(a)
+func sameRootFileContent(root *os.Root, a string, b string) bool {
+	left, err := rootFileDigest(root, a)
 	if err != nil {
 		return false
 	}
-	right, err := fileDigest(b)
+	right, err := rootFileDigest(root, b)
 	return err == nil && bytes.Equal(left, right)
 }
 
-func fileDigest(path string) ([]byte, error) {
-	file, err := os.Open(path)
+func rootFileDigest(root *os.Root, name string) ([]byte, error) {
+	file, err := root.Open(name)
 	if err != nil {
 		return nil, err
 	}

@@ -203,9 +203,11 @@ func TestStartSweepsTempsAKilledBridgeLeftBehind(t *testing.T) {
 	dir := t.TempDir()
 	store := newAudioMediaStore(dir, &fakeDownloader{})
 	images := filepath.Join(dir, spoolDirName, "media", "images")
-	if err := os.MkdirAll(images, 0o700); err != nil {
+	owned, err := ensureOwnedDir(dir, spoolDirName, "media", "images")
+	if err != nil {
 		t.Fatal(err)
 	}
+	_ = owned.Close()
 	write := func(name string, age time.Duration) string {
 		path := filepath.Join(images, name)
 		if err := os.WriteFile(path, []byte("left behind"), 0o600); err != nil {

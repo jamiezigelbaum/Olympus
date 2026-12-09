@@ -312,15 +312,13 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
     expect(ev8.sender?.identities[0]?.name_source).toBe('raw');
     expect(ev8.metadata?.['unknown_facts']).toContain('sender_phone_jid');
 
-    // Cursor holds only group_names — no spool_file, spool_line, lid_map, or dm_conv_ids
+    // Cursor holds no spool_file, spool_line, lid_map, dm_conv_ids, or group_names
     const savedCursor = await handle.ctx.getCursor();
     expect(savedCursor['spool_file']).toBeUndefined();
     expect(savedCursor['spool_line']).toBeUndefined();
     expect(savedCursor['lid_map']).toBeUndefined();
     expect(savedCursor['dm_conv_ids']).toBeUndefined();
-    expect((savedCursor['group_names'] as Record<string, string>)[GROUPS.ptJid]).toBe(
-      GROUPS.ptName,
-    );
+    expect(savedCursor['group_names']).toBeUndefined();
   });
 
   test('drains multi-file hand-over in byte order, drops all five media fetch fields from metadata, and reports passkey/logged-out/idle session states', async () => {

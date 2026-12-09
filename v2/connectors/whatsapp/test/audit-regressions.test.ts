@@ -12,7 +12,7 @@ import { WHATSAPP_DESCRIPTOR, createWhatsAppConnector, whatsappConnector } from 
 import { makeLocalHandler } from './bridge-transport-fixture.ts';
 
 describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped, and session lifecycle)', () => {
-  test('Reads hand-over batches via ctx.local in name order, drains them, ignores dotfiles, and reads group-names.json from helper root', async () => {
+  test('Reads hand-over batches via ctx.local in name order, drains them, ignores dotfiles, and ignores group-names.json', async () => {
     await withTempDir('olympus-l7-spool-', async (helperDir) => {
       const spoolDir = join(helperDir, 'spool');
       mkdirSync(spoolDir, { recursive: true });
@@ -22,7 +22,7 @@ describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped
         JSON.stringify({
           version: 1,
           updated_at: '2026-12-08T10:00:00Z',
-          groups: { '1203630111@g.us': '  ✦ Café ✦  ' },
+          groups: { '1203630111@g.us': 'Ignored Disk Title' },
         }),
       );
       writeFileSync(
@@ -54,7 +54,7 @@ describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped
       const line1 = JSON.stringify({
         id: 'sp-1',
         chat_jid: '1203630111@g.us',
-        chat_name: '',
+        chat_name: '  ✦ Café ✦  ',
         sender_jid: '15550101@s.whatsapp.net',
         sender_name: 'Alice',
         from_me: false,
@@ -272,7 +272,7 @@ describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped
     });
   });
 
-  test('Verbatim group titles preserve outer spaces across events and cursor resume', async () => {
+  test('Verbatim group titles preserve outer spaces in records and omit title when a later record carries no name', async () => {
     await withTempDir('olympus-l7-title-', async (helperDir) => {
       const spoolDir = join(helperDir, 'spool');
       mkdirSync(spoolDir, { recursive: true });
@@ -301,7 +301,7 @@ describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped
       await whatsappConnector.sync(h1.ctx);
       expect(h1.emittedBatches.flatMap((b) => b.conversations ?? [])[0]?.title).toBe(exactTitle);
 
-      // Next sync: event omits chat_name -> title comes from persisted cursor group_names verbatim
+      // Next sync: event omits chat_name -> no title is carried in the cursor or invented from JID
       writeFileSync(
         join(spoolDir, '00000000000000000002.jsonl'),
         JSON.stringify({
@@ -324,7 +324,7 @@ describe('L7 regression suite (ctx.local hand-over, aliases, keys, items_skipped
         localHandler: makeLocalHandler(helperDir),
       });
       await whatsappConnector.sync(h2.ctx);
-      expect(h2.emittedBatches.flatMap((b) => b.conversations ?? [])[0]?.title).toBe(exactTitle);
+      expect(h2.emittedBatches.flatMap((b) => b.conversations ?? [])[0]?.title).toBe('');
     });
   });
 

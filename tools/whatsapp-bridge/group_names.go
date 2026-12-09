@@ -132,19 +132,28 @@ func (c *groupNameCache) cloneNamesLocked() map[string]string {
 	return out
 }
 
+type namedGroup struct {
+	JID  types.JID
+	Name string
+}
+
 func (c *groupNameCache) remember(chat types.JID, rawName string) {
+	_, _ = c.rememberChanged(chat, rawName)
+}
+
+func (c *groupNameCache) rememberChanged(chat types.JID, rawName string) (string, bool) {
 	if chat.Server != types.GroupServer || chat.User == "" {
-		return
+		return "", false
 	}
 	clean := sanitizeGroupName(rawName)
 	if clean == "" {
-		return
+		return "", false
 	}
 	key := normalizeChatJID(chat.String())
 	c.mu.Lock()
 	if c.names[key] == clean {
 		c.mu.Unlock()
-		return
+		return clean, false
 	}
 	c.names[key] = clean
 	delete(c.failed, key)
@@ -152,18 +161,20 @@ func (c *groupNameCache) remember(chat types.JID, rawName string) {
 	dir := c.spoolDir
 	c.mu.Unlock()
 	c.persistSnapshot(snapshot, dir)
+	return clean, true
 }
 
-func (c *groupNameCache) seedFromJoined() {
+func (c *groupNameCache) seedFromJoined() []namedGroup {
 	if c.listJoined == nil {
-		return
+		return nil
 	}
 	groups, err := c.listJoined()
 	if err != nil || len(groups) == 0 {
-		return
+		return nil
 	}
 	c.mu.Lock()
 	changed := false
+	var updates []namedGroup
 	for _, group := range groups {
 		if group == nil || group.JID.Server != types.GroupServer || group.JID.User == "" {
 			continue
@@ -177,6 +188,7 @@ func (c *groupNameCache) seedFromJoined() {
 			c.names[key] = clean
 			delete(c.failed, key)
 			changed = true
+			updates = append(updates, namedGroup{JID: group.JID, Name: clean})
 		}
 	}
 	var snapshot map[string]string
@@ -188,6 +200,7 @@ func (c *groupNameCache) seedFromJoined() {
 	if len(snapshot) > 0 {
 		c.persistSnapshot(snapshot, dir)
 	}
+	return updates
 }
 
 func (c *groupNameCache) nameFor(chat types.JID) string {

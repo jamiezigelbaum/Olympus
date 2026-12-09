@@ -47,14 +47,6 @@ const syncErr = (r: M.ConnectorLocalFailure, items_emitted: number, skipped: num
 });
 const toB64 = (b: Uint8Array) => btoa(Array.from(b, (c) => String.fromCharCode(c)).join(''));
 
-function mergeGroups(target: Map<string, string>, raw: unknown): void {
-  const obj = N.asRecord(raw);
-  for (const [k, v] of Object.entries(N.asRecord(obj?.['groups']) ?? obj ?? {})) {
-    const [jid, title] = [N.normalizeJid(k), N.verbatimTitle(v)];
-    if (N.isGrp(jid) && title !== undefined) target.set(jid, title);
-  }
-}
-
 async function resolveAccount(srcs: (JsonRec | undefined)[], store?: M.CustomSessionStore) {
   const pick = (...ks: string[]) => srcs.map((s) => N.pickStr(s, ...ks)).find(Boolean);
   const raw = pick('external_account_id', 'jid') ?? (await store?.get('external_account_id')) ?? '';
@@ -192,11 +184,6 @@ export function createWhatsAppConnector(): M.Connector {
     async sync(ctx) {
       const local = ctx.local;
       if (!local) return { outcome: 'item_bad', items_emitted: 0, message: 'Missing ctx.local' };
-      const gn = new Map<string, string>();
-      mergeGroups(gn, (await ctx.getCursor())['group_names']);
-      const gnRead = await readJsons(local, ['group-names.json']);
-      if (!gnRead.ok) return syncErr(gnRead.res, 0, 0);
-      if (gnRead.files[0]) mergeGroups(gn, gnRead.files[0]);
 
       const listRes = await local.list(HANDOVER);
       if (listRes.outcome !== 'ok') {
@@ -219,7 +206,6 @@ export function createWhatsAppConnector(): M.Connector {
       const selfLid = N.normalizeJid(await ctx.sessionStore?.get('self_lid'));
       const nc: N.NormCtx = {
         partId: ctx.partId || 'messages',
-        gn,
         selfJid,
         selfLid,
       };
@@ -234,13 +220,12 @@ export function createWhatsAppConnector(): M.Connector {
           nc,
         );
         skipped += norm.skipped;
-        const nextCursor = gn.size > 0 ? { group_names: N.sortObj(gn) } : {};
         const step = batchCap > 0 ? batchCap : Math.max(1, norm.items.length);
         const limit = norm.items.length || 1;
         for (let off = 0; off < limit && !ctx.signal.aborted; off += step) {
           const slice = norm.items.slice(off, off + step);
           const end = off + step >= norm.items.length;
-          const tail = end ? { cursor: nextCursor, done: fi === files.length - 1 } : {};
+          const tail = end ? { cursor: {}, done: fi === files.length - 1 } : {};
           const head =
             off === 0 && norm.conversations.length ? { conversations: norm.conversations } : {};
           await ctx.emit({ ...head, items: slice, ...tail });

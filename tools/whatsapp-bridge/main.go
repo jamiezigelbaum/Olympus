@@ -60,6 +60,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -345,6 +346,7 @@ func run(args []string, deps bridgeDeps) error {
 		}
 		defer release()
 		sweepHelperTemps(stateDir)
+		recoverHistoryPendingTemps(stateDir)
 		dbPath := filepath.Join(stateDir, sessionDBName)
 		container, err := openSessionContainer(dbPath)
 		if err != nil {
@@ -364,12 +366,11 @@ func run(args []string, deps bridgeDeps) error {
 	defer release()
 
 	spoolDir := filepath.Join(stateDir, spoolDirName)
-	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+	spoolRoot, err := ensureOwnedDir(stateDir, spoolDirName)
+	if err != nil {
 		return fmt.Errorf("creating spool dir %s: %w", spoolDir, err)
 	}
-	if err := os.Chmod(spoolDir, 0o700); err != nil {
-		return fmt.Errorf("making spool dir %s owner-only: %w", spoolDir, err)
-	}
+	_ = spoolRoot.Close()
 
 	dbPath := filepath.Join(stateDir, sessionDBName)
 	container, err := openSessionContainer(dbPath)
@@ -810,14 +811,16 @@ func startCapture(stateDir string, spoolDir string, allowed map[string]struct{},
 		cache.onWrite = deps.writeHook
 	}
 
-	// Startup cleanup and recovery before any capture begins (items 2 and 3).
+	// Startup cleanup and recovery before any capture begins (items 2, 3, and Rule 7).
 	sweepHelperTemps(stateDir)
+	recoverHistoryPendingTemps(stateDir)
 	audioStore.sweepAllStartupTemps()
 	if err := writer.recoverBatchTemps(); err != nil {
 		return err
 	}
 	audioStore.sweepOrphanMedia(spoolDir)
 	audioStore.pruneWaiting()
+	writer.status.setUnrecognizedFiles(countUnrecognizedHelperFiles(stateDir))
 
 	audioStore.floor.onRoom = func() { audioStore.drainWaiting(runCtx, writer.enqueueWait) }
 	go audioStore.floor.watch(runCtx)
@@ -857,6 +860,7 @@ func startCapture(stateDir string, spoolDir string, allowed map[string]struct{},
 		case reason := <-fatalEvents:
 			cancel()
 			client.Disconnect()
+			bg.Wait()
 			writer.close()
 			return errors.New(reason)
 		}
@@ -870,11 +874,13 @@ func startCapture(stateDir string, spoolDir string, allowed map[string]struct{},
 		log.Printf("olympus-whatsapp-bridge: received %v, shutting down", s)
 		cancel()
 		client.Disconnect()
+		bg.Wait()
 		writer.close()
 		return nil
 	case reason := <-fatalEvents:
 		cancel()
 		client.Disconnect()
+		bg.Wait()
 		writer.close()
 		return errors.New(reason)
 	}
@@ -1010,7 +1016,9 @@ func handleEventWithBG(ctx context.Context, client providerClient, audioStore *a
 		}
 	case *events.GroupInfo:
 		if v.Name != nil && strings.TrimSpace(v.Name.Name) != "" && writer != nil {
-			groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)).remember(v.JID, v.Name.Name)
+			if name, changed := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)).rememberChanged(v.JID, v.Name.Name); changed {
+				writer.enqueue(newGroupNameRecord(v.JID, name, writer.now))
+			}
 		}
 	case *events.HistorySync:
 		// The SDK dispatches these from its own history goroutine, never the
@@ -1024,14 +1032,19 @@ func handleEventWithBG(ctx context.Context, client providerClient, audioStore *a
 		log.Printf("olympus-whatsapp-bridge: connected")
 		if writer != nil {
 			if cache := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)); cache != nil {
+				seed := func() {
+					for _, g := range cache.seedFromJoined() {
+						writer.enqueue(newGroupNameRecord(g.JID, g.Name, writer.now))
+					}
+				}
 				if bg != nil {
 					bg.Add(1)
 					go func() {
 						defer bg.Done()
-						cache.seedFromJoined()
+						seed()
 					}()
 				} else {
-					go cache.seedFromJoined()
+					go seed()
 				}
 			}
 		}
@@ -1044,6 +1057,28 @@ func handleEventWithBG(ctx context.Context, client providerClient, audioStore *a
 	case *events.StreamReplaced:
 		writer.markConnected(false)
 		reportFatal(fatalEvents, "stream replaced: another client connected with this session; restarting")
+	}
+}
+
+var groupNameRecordSeq atomic.Uint64
+
+// newGroupNameRecord emits a standalone hand-over record whenever a group's
+// subject is newly learned or changed, so the connector derives titles strictly
+// from record bytes without reading group-names.json.
+func newGroupNameRecord(chat types.JID, name string, now func() time.Time) spoolRecord {
+	if now == nil {
+		now = time.Now
+	}
+	ts := now().UTC()
+	seq := groupNameRecordSeq.Add(1)
+	return spoolRecord{
+		RecordVersion: spoolRecordVersion,
+		ID:            fmt.Sprintf("group-name:%s:%d:%d", chat.String(), ts.UnixNano(), seq),
+		ChatJID:       chat.String(),
+		ChatName:      name,
+		Timestamp:     ts.Format(time.RFC3339),
+		SavedAt:       ts.Format(time.RFC3339Nano),
+		MessageKind:   "system",
 	}
 }
 
@@ -1279,6 +1314,7 @@ func contactInfoDisplayName(contact types.ContactInfo) string {
 type audioMediaStore struct {
 	helperDir  string
 	dir        string
+	relDir     []string
 	downloader mediaDownloader
 	// The free-space floor and the downloads waiting for it, shared by every kind (media_waiting.go).
 	floor   *mediaFloor
@@ -1326,10 +1362,11 @@ func newAudioMediaStore(stateDir string, downloader mediaDownloader) *audioMedia
 	return &audioMediaStore{
 		helperDir:  stateDir,
 		dir:        filepath.Join(mediaRoot, "audio"),
+		relDir:     []string{spoolDirName, "media", "audio"},
 		downloader: downloader,
 		floor:      floor,
-		images:     &audioMediaStore{helperDir: stateDir, dir: filepath.Join(mediaRoot, "images"), downloader: downloader, floor: floor},
-		video:      &audioMediaStore{helperDir: stateDir, dir: filepath.Join(mediaRoot, "video"), downloader: downloader, floor: floor},
+		images:     &audioMediaStore{helperDir: stateDir, dir: filepath.Join(mediaRoot, "images"), relDir: []string{spoolDirName, "media", "images"}, downloader: downloader, floor: floor},
+		video:      &audioMediaStore{helperDir: stateDir, dir: filepath.Join(mediaRoot, "video"), relDir: []string{spoolDirName, "media", "video"}, downloader: downloader, floor: floor},
 	}
 }
 
@@ -1647,18 +1684,11 @@ func (w *spoolWriter) removeDisallowedMedia(mediaPath string) {
 		return
 	}
 	clean := filepath.ToSlash(filepath.Clean(mediaPath))
-	rel, ok := strings.CutPrefix(clean, spoolDirName+"/")
-	if !ok || rel == "" || strings.HasPrefix(rel, "..") {
+	parts := strings.Split(clean, "/")
+	if len(parts) < 2 {
 		return
 	}
-	root, err := openHelperDirRoot(w.spoolDir)
-	if err != nil {
-		return
-	}
-	defer root.Close()
-	if info, err := root.Lstat(rel); err == nil && info.Mode().IsRegular() {
-		_ = root.Remove(rel)
-	}
+	_ = removeBridgeOwned(helperDirOf(w.spoolDir), parts[:len(parts)-1], parts[len(parts)-1])
 }
 
 func (w *spoolWriter) enqueue(rec spoolRecord) {
@@ -1728,27 +1758,27 @@ func (w *spoolWriter) close() {
 // recoverBatchTemps finishes every leftover .batch-*.tmp from an earlier killed
 // run before capture starts: complete newline-terminated JSON records are
 // published as the next batch through rule 3 (w.writeBatch), any torn last
-// record is dropped, and the temp file is removed.
+// record is dropped, and the temp file is removed through the single remover.
 func (w *spoolWriter) recoverBatchTemps() error {
-	root, err := openHelperDirRoot(w.spoolDir)
+	helperDir := helperDirOf(w.spoolDir)
+	root, err := openOwnedDirRoot(helperDir, spoolDirName)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errDirNotBridgeOwned) {
 			return nil
 		}
 		return err
 	}
 	defer root.Close()
-	entries, err := os.ReadDir(w.spoolDir)
+	entries, err := readRootDirNames(root)
 	if err != nil {
 		return err
 	}
 	var names []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, ".batch-") || !strings.HasSuffix(name, ".tmp") {
+	for _, name := range entries {
+		if !isBatchTempName(name) {
 			continue
 		}
-		if info, err := root.Lstat(name); err == nil && info.Mode().IsRegular() {
+		if info, err := root.Lstat(name); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
 			names = append(names, name)
 		}
 	}
@@ -1756,7 +1786,7 @@ func (w *spoolWriter) recoverBatchTemps() error {
 	for _, name := range names {
 		raw, err := root.ReadFile(name)
 		if err != nil {
-			_ = root.Remove(name)
+			_ = removeBridgeOwned(helperDir, []string{spoolDirName}, name)
 			continue
 		}
 		var whole []spoolRecord
@@ -1777,7 +1807,7 @@ func (w *spoolWriter) recoverBatchTemps() error {
 				return err
 			}
 		}
-		_ = root.Remove(name)
+		_ = removeBridgeOwned(helperDir, []string{spoolDirName}, name)
 	}
 	return nil
 }
@@ -1824,7 +1854,7 @@ func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
 	renamed := false
 	defer func() {
 		if !renamed {
-			_ = root.Remove(tmpBase)
+			_ = removeBridgeOwned(helperDirOf(w.spoolDir), []string{spoolDirName}, tmpBase)
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
@@ -1915,7 +1945,7 @@ func writeQRPNGWith(code string, stateDir string, onWrite func(string)) (string,
 }
 
 func removePairOnlyQR(stateDir string) {
-	if err := removeRegularInDir(stateDir, qrPNGFileName); err != nil {
+	if err := removeBridgeOwned(stateDir, nil, qrPNGFileName); err != nil {
 		log.Print("olympus-whatsapp-bridge: could not remove pairing QR")
 	}
 }

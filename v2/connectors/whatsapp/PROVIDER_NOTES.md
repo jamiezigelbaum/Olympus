@@ -53,7 +53,7 @@ CLI flags are mutually exclusive (combining incompatible flags exits with `incom
 
 ## 5. Groups, Verbatim Titles, Media, and Waiting List
 
-- Group subjects are persisted to `group-names.json` in the helper root. The connector preserves all accents, diacritics, punctuation, emoji decoration, and outer spaces verbatim (only empty/whitespace-only strings are ignored).
+- Group subjects are carried in each group record (`chat_name`) by the bridge (and a learned or renamed group emits a standalone group-name record); `group-names.json` stays the bridge's own memory and is never read by the connector, and `group_names` is never kept in the cursor. A group with no `chat_name` yet has an empty title until a name record arrives. The connector preserves all accents, diacritics, punctuation, emoji decoration, and outer spaces verbatim (only empty/whitespace-only strings are ignored).
 - **FOLLOW-UP (Go bridge group titles):** `tools/whatsapp-bridge/group_names.go:59` (`sanitizeGroupName`) currently strips outer spaces and collapses internal whitespace via `strings.Fields` before caching/writing group titles. Tracked as a follow-up.
 - **Media in the hand-over**: voice notes, images, and videos download into `spool/media/{audio,images,video}/` under dot-prefixed temp files, fsynced and linked into place before the record that names them is written, and named in `media_path` as a POSIX path relative to the helper folder (`spool/media/...`).
 - **Voice notes**: emitted with `media_kind: 'audio'`, `body_text: null`, and `attachment_ref: { local_path, mime_type, size_bytes }` so the shared extraction/transcription queue (`transcribe` job) transcribes them verbatim in whatever language was spoken. This connector never transcribes audio.
@@ -72,7 +72,7 @@ CLI flags are mutually exclusive (combining incompatible flags exits with `incom
 | **Calendar events & RSVPs** (`EventMessage`, `EventResponseMessage`, `EventInviteMessage`) | `EventMessage` spools only `media_type: "event"` with `text: ""`; RSVPs and invites return `ok=false`. | Emits a `metadata_only` item with `mediaType: "event"`. |
 | **Document bytes & metadata** (`DocumentMessage`, `DocumentWithCaptionMessage`) | Spools `media_type: "document"` plus caption in `text`, without downloading document bytes. | Indexes only the caption as text. |
 | **Interactive / business / payment / invite / album / pin / call / AI messages** | All fall through `classifyPayload` with `ok=false` and are dropped before reaching the spool. | Never seen by v1. |
-| **Group lifecycle & history system stubs** (`events.GroupInfo`; `WebMessageInfo.MessageStubType`) | `GroupInfo` updates `group-names.json`; history stubs without a `Message` payload are dropped. | Reads updated group subjects from `group-names.json`. |
+| **Group lifecycle & history system stubs** (`events.GroupInfo`; `WebMessageInfo.MessageStubType`) | `GroupInfo` updates the bridge's `group-names.json` memory and emits a standalone group-name record into `spool/`; history stubs without a `Message` payload are dropped. | Reads updated group subjects from `group-names.json`. |
 | **Receipts, starred flag, forwarding score, cross-chat quote `RemoteJID`, verified business name** | Dropped before spooling. | Ignored by v1. |
 
 - **Delete for everyone:** `ProtocolMessage_REVOKE` (or `REVOKE`/`ADMIN_REVOKE` stub) falls through `classifyPayload` with `ok=false`.
@@ -82,7 +82,7 @@ CLI flags are mutually exclusive (combining incompatible flags exits with `incom
 Under Olympus 2.0's connector boundary (`v2/scripts/boundaries/rule-imports.ts`), connector source imports only `@olympus/memory-core` and its own modules, never `node:*` or global `fetch`, and never builds `file:` URLs or calls `ctx.http`.
 
 - `WHATSAPP_DESCRIPTOR.local = { helper: 'whatsapp-bridge', handover: 'spool' }`.
-- `ctx.local.read`: reads `pairing-status.json`, `native-service-readiness.json`, `capture-status.json`, `group-names.json`, `qr.png`, and `spool/<batch>.jsonl`.
+- `ctx.local.read`: reads `pairing-status.json`, `native-service-readiness.json`, `capture-status.json`, `qr.png`, and `spool/<batch>.jsonl` (when building a batch, reads only the record files in `spool/`).
 - `ctx.local.list('spool')`: lists complete hand-over files in byte order (excluding dotfiles).
 - `ctx.local.remove(rel)`: removes media files and record files strictly inside `spool/` (`localRelInside`) after `emit` returns.
 - `ctx.local.run('pair')` / `ctx.local.run('unlink')`: invokes the engine's fixed helper actions by name with zero connector-supplied arguments or environment variables.

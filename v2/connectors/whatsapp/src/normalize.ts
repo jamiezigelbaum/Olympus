@@ -48,8 +48,6 @@ const toPn = (raw: unknown) => {
   const n = normalizeJid(raw);
   return isPn(n) ? n : /^\+?\d+$/.test(n) ? `${n.replace(/^\+/, '')}@s.whatsapp.net` : '';
 };
-export const sortObj = (es: Iterable<[string, string]>) =>
-  Object.fromEntries([...es].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 export const parseJsonObject = (raw: string | undefined): Record<string, unknown> => {
   try {
@@ -125,7 +123,6 @@ function buildSender(evt: RawBridgeEvent, sJids: readonly string[], selfJ: strin
 
 export type NormCtx = {
   partId: string;
-  gn: Map<string, string>;
   selfJid: string;
   selfLid: string;
 };
@@ -161,39 +158,58 @@ export function normalizeEvents(events: readonly RawBridgeEvent[], c: NormCtx) {
     ];
     const { chat, alias } = resolveChat(evt, sJids);
     const rawT = verbatimTitle(evt['chat_name']);
-    if (isGrp(chat) && rawT !== undefined) c.gn.set(chat, rawT);
-    const { sender, names, unmappedLid } = buildSender(evt, sJids, c.selfJid, c.selfLid);
     const at = parseMs(evt['timestamp']);
-    const savedAt = parseMs(evt['saved_at']) ?? at ?? 0;
     const ed = nonEmpty(evt['edited_target_id']);
     const mt = typeof evt['media_type'] === 'string' ? evt['media_type'] : '';
     const mk0 = String(evt['message_kind']);
     const mkDef = mt === 'reaction' ? 'reaction' : ed ? 'edit' : 'message';
     const mk = (MSG_KINDS.has(mk0) ? mk0 : mkDef) as M.MessageKind;
-    const isM = /^(audio|image|video|document)$/.test(mt);
-    const mDef = MEDIA_ALT[mt] ?? (isM ? mt : 'text');
-    const mKind = (mk === 'reaction' ? 'text' : mDef) as M.MediaKind;
     const rm = mk === 'reaction' && evt['reaction_removed'] === true;
     const del =
       evt['deleted'] === true || evt['revoked'] === true || evt['status'] === 'deleted' || rm;
+    const txt = typeof evt['text'] === 'string' ? evt['text'] : '';
+    const kind: M.ConversationKind = isGrp(chat) ? 'group' : isChan(chat) ? 'channel' : 'dm';
+    const nameOnly =
+      isGrp(chat) &&
+      rawT !== undefined &&
+      !txt &&
+      !mt &&
+      !ed &&
+      !del &&
+      !lp &&
+      !nonEmpty(evt['reaction_key']) &&
+      !sJids.some(Boolean);
+    let entry = convMap.get(chat);
+    if (nameOnly) {
+      if (!entry) {
+        const c0 = { external_id: chat, kind, title: rawT, last_item_at: at };
+        convMap.set(chat, (entry = { c: c0, p: new Map(), a: new Set() }));
+      }
+      const prevAt = entry.c.last_item_at;
+      const last = at !== null && (prevAt == null || at > prevAt) ? at : prevAt;
+      entry.c = { ...entry.c, title: rawT, last_item_at: last };
+      continue;
+    }
+    const { sender, names, unmappedLid } = buildSender(evt, sJids, c.selfJid, c.selfLid);
+    const savedAt = parseMs(evt['saved_at']) ?? at ?? 0;
+    const isM = /^(audio|image|video|document)$/.test(mt);
+    const mDef = MEDIA_ALT[mt] ?? (isM ? mt : 'text');
+    const mKind = (mk === 'reaction' ? 'text' : mDef) as M.MediaKind;
     const rawId = evt.id.trim();
-    const known = (isGrp(chat) ? c.gn.get(chat) : undefined) ?? rawT ?? '';
     const dmP =
       sender.is_from_me || isGrp(chat) ? '' : (names.contact ?? names.profile ?? names.raw);
     const fb = phoneOf(chat) ?? (isLid(chat) ? unsavedLid(chat) : chat);
-    const kind: M.ConversationKind = isGrp(chat) ? 'group' : isChan(chat) ? 'channel' : 'dm';
-    let entry = convMap.get(chat);
+    const title = isGrp(chat) ? (rawT ?? '') : (rawT ?? '') || dmP || fb;
     if (!entry) {
-      const c0 = { external_id: chat, kind, title: known || dmP || fb, last_item_at: at };
+      const c0 = { external_id: chat, kind, title, last_item_at: at };
       convMap.set(chat, (entry = { c: c0, p: new Map(), a: new Set() }));
     }
     if (alias && alias !== chat) entry.a.add(alias);
     const prevAt = entry.c.last_item_at;
     const last = at !== null && (prevAt == null || at > prevAt) ? at : prevAt;
-    entry.c = { ...entry.c, title: known || entry.c.title, last_item_at: last };
+    entry.c = { ...entry.c, title: rawT || entry.c.title, last_item_at: last };
     const p0 = sender.identities[0];
     if (p0 && !p0.is_shared) entry.p.set(`${p0.kind}:${p0.value_norm}`, p0);
-    const txt = typeof evt['text'] === 'string' ? evt['text'] : '';
     const rawBody = mKind === 'audio' ? (nonEmpty(txt) ?? null) : txt || null;
     const body = del ? null : mk === 'reaction' ? (nonEmpty(evt['reaction_key']) ?? null) : rawBody;
     const sz = evt['media_size_bytes'];

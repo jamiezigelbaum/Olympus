@@ -13,9 +13,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -125,10 +127,6 @@ func keepHistorySyncNotification(stateDir, messageID string, notif *waE2E.Histor
 }
 
 func keepHistorySyncNotificationWith(stateDir, messageID string, notif *waE2E.HistorySyncNotification, onWrite func(string)) error {
-	dir := filepath.Join(stateDir, historyPendingDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	data, err := proto.Marshal(notif)
 	if err != nil {
 		return err
@@ -138,7 +136,50 @@ func keepHistorySyncNotificationWith(stateDir, messageID string, notif *waE2E.Hi
 	if onWrite != nil {
 		beforeRename = func() { onWrite("history_staging") }
 	}
-	return writeFileAtomicInDir(dir, name, data, beforeRename)
+	return writeFileAtomicInOwnedDir(stateDir, []string{historyPendingDir}, name, data, beforeRename)
+}
+
+// recoverHistoryPendingTemps finishes synced history-staging temp files left
+// by a kill between fsync and rename, and drops torn or duplicate temps through
+// the single remover. Never follows symlinks or touches unrecognized files.
+func recoverHistoryPendingTemps(stateDir string) {
+	histRoot, err := openOwnedDirRoot(stateDir, historyPendingDir)
+	if err != nil {
+		return
+	}
+	defer histRoot.Close()
+	names, err := readRootDirNames(histRoot)
+	if err != nil {
+		return
+	}
+	sort.Strings(names)
+	dirPath := filepath.Join(stateDir, historyPendingDir)
+	for _, name := range names {
+		target, ok := historyTempTargetName(name)
+		if !ok {
+			continue
+		}
+		info, err := histRoot.Lstat(name)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		raw, err := histRoot.ReadFile(name)
+		var notif waE2E.HistorySyncNotification
+		valid := err == nil && len(raw) > 0 && proto.Unmarshal(raw, &notif) == nil &&
+			(notif.GetDirectPath() != "" || len(notif.GetInitialHistBootstrapInlinePayload()) > 0)
+		if valid {
+			if _, statErr := histRoot.Lstat(target); errors.Is(statErr, os.ErrNotExist) {
+				if histRoot.Rename(name, target) == nil {
+					if dirFile, derr := os.Open(dirPath); derr == nil {
+						_ = dirFile.Sync()
+						_ = dirFile.Close()
+					}
+					continue
+				}
+			}
+		}
+		_ = removeBridgeOwned(stateDir, []string{historyPendingDir}, name)
+	}
 }
 
 func safeHistoryFileName(messageID string) string {
@@ -161,28 +202,34 @@ type keptHistoryNotification struct {
 }
 
 func readKeptHistoryNotifications(stateDir string, now time.Time) []keptHistoryNotification {
-	dir := filepath.Join(stateDir, historyPendingDir)
-	entries, err := os.ReadDir(dir)
+	histRoot, err := openOwnedDirRoot(stateDir, historyPendingDir)
 	if err != nil {
 		return nil
 	}
+	defer histRoot.Close()
+	names, err := readRootDirNames(histRoot)
+	if err != nil {
+		return nil
+	}
+	sort.Strings(names)
+	dir := filepath.Join(stateDir, historyPendingDir)
 	var kept []keptHistoryNotification
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pb") || strings.HasPrefix(entry.Name(), ".") {
+	for _, name := range names {
+		if !isHistoryNotificationFileName(name) {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		data, err := os.ReadFile(path)
+		info, err := histRoot.Lstat(name)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := histRoot.ReadFile(name)
 		var notif waE2E.HistorySyncNotification
 		if err != nil || proto.Unmarshal(data, &notif) != nil {
-			_ = os.Remove(path)
+			_ = removeBridgeOwned(stateDir, []string{historyPendingDir}, name)
 			continue
 		}
-		age := time.Duration(0)
-		if info, err := entry.Info(); err == nil {
-			age = now.Sub(info.ModTime())
-		}
-		kept = append(kept, keptHistoryNotification{path: path, notif: &notif, age: age})
+		age := now.Sub(info.ModTime())
+		kept = append(kept, keptHistoryNotification{path: filepath.Join(dir, name), notif: &notif, age: age})
 	}
 	return kept
 }
@@ -215,12 +262,13 @@ func drainKeptHistoryWith(
 	deleteMedia func(context.Context, *waE2E.HistorySyncNotification),
 	spool func(*waHistorySync.HistorySync),
 ) {
+	recoverHistoryPendingTemps(stateDir)
 	for _, kept := range readKeptHistoryNotifications(stateDir, time.Now()) {
 		data, err := download(ctx, kept.notif)
 		if err != nil {
 			log.Printf("olympus-whatsapp-bridge: kept history sync could not be read yet (%v)", err)
 			if kept.age > historyPendingMaxAge {
-				_ = os.Remove(kept.path)
+				_ = removeBridgeOwned(stateDir, []string{historyPendingDir}, filepath.Base(kept.path))
 			}
 			continue
 		}
@@ -230,12 +278,9 @@ func drainKeptHistoryWith(
 		if deleteMedia != nil {
 			deleteMedia(ctx, kept.notif)
 		}
-		_ = os.Remove(kept.path)
+		_ = removeBridgeOwned(stateDir, []string{historyPendingDir}, filepath.Base(kept.path))
 	}
-	dir := filepath.Join(stateDir, historyPendingDir)
-	if entries, err := os.ReadDir(dir); err == nil && len(entries) == 0 {
-		_ = os.Remove(dir)
-	}
+	_ = removeBridgeOwned(stateDir, nil, historyPendingDir)
 }
 
 // enqueueWait spools a history line without dropping it: history arrives in

@@ -227,7 +227,7 @@ func (q *mediaFloor) saveWaitingLocked(entries []waitingMediaEntry) {
 		return
 	}
 	if len(entries) == 0 {
-		_ = os.Remove(q.waitingPath)
+		_ = removeBridgeOwned(filepath.Dir(q.waitingPath), nil, mediaWaitingFileName)
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(q.waitingPath), 0o700); err != nil {
