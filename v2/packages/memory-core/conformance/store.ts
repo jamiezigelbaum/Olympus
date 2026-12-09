@@ -18,6 +18,7 @@ import { LEVEL_PRIVATE, LEVEL_SECURE } from '../src/types.ts';
 import { registerStoreA31Conformance } from './store-a31.ts';
 import { registerStoreA32Conformance } from './store-a32.ts';
 import { registerStoreA33Conformance } from './store-a33.ts';
+import { registerStoreA37Conformance } from './store-a37.ts';
 import { registerStoreActiveIndexConformance } from './store-active-index.ts';
 import { registerStoreAliasesConformance } from './store-aliases.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
@@ -317,6 +318,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     registerStoreOriginalsConformance(shared);
     registerStoreA32Conformance(shared);
     registerStoreA33Conformance(shared);
+    registerStoreA37Conformance(shared);
     registerStoreScopeUnitsConformance(shared);
     registerStoreRuleChangesConformance(shared);
     registerStoreActiveIndexConformance(shared);
