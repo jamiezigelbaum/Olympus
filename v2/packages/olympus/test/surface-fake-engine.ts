@@ -242,8 +242,7 @@ export async function startFakeEngine(
       }
       const turn = body.turn as TurnFacts;
       // Engine gate enforces Milestone 1 CLI Secure withholding (unless deliberate fault injected).
-      const withholdSecureForCaller =
-        tokenInfo.surface === 'cli' && !options.unsafeLeakSecureToCli;
+      const withholdSecureForCaller = tokenInfo.surface === 'cli' && !options.unsafeLeakSecureToCli;
 
       const callId =
         path === ENGINE_V1_ROUTES.manage
@@ -580,7 +579,7 @@ export async function startFakeEngine(
           status: 'done',
           total_matching: denied ? 0 : 1,
           pool_capped: false,
-          facets: { by_source: [], by_year: [], by_person: [] },
+          facets: { by_source: [], by_folder: [], by_year: [], by_person: [] },
           hits: denied ? [] : [hitBase],
           ...(options.itemCandidate
             ? {
@@ -627,6 +626,7 @@ export async function startFakeEngine(
             parked_failure_count: 0,
             unreadable_count: 0,
             partial_extract_count: 0,
+            names_only_count: 0,
             stale_accounts: [],
             ...(withheld ? { omitted_secure_count: 1 } : {}),
           },

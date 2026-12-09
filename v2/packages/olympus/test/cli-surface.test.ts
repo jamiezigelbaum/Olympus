@@ -1,14 +1,24 @@
 // L5b tests: CLI SurfaceClient conformance, R36 single wait,
 // single-gate privacy enforcement (with deliberate-break receipt), Amendment 8 & 9, engine down.
-import { writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { runSurfaceClientConformance } from '../../memory-core/conformance/surface-client.ts';
 import { ENGINE_V1_ROUTES, type IngestRequest } from '../src/engine/api-types.ts';
 import { ENGINE_DOWN_MESSAGE, resolveSurfaceTokenPath } from '../src/surfaces/mcp/client.ts';
-import { CLI_SECURE_NOTICE, createCliSurfaceClient, runCli } from '../src/surfaces/cli/index.ts';
-import { SECURE_CANARY, startFakeEngine, type FakeEngineHandle } from './surface-fake-engine.ts';
+import {
+  CLI_SECURE_NOTICE,
+  createCliSurfaceClient,
+  runCli,
+  type CliSetupProvisioner,
+} from '../src/surfaces/cli/index.ts';
+import {
+  SECURE_CANARY,
+  startFakeEngine,
+  type FakeEngineHandle,
+  type FakeTokenInfo,
+} from './surface-fake-engine.ts';
 
 let sharedEngine: FakeEngineHandle;
 
@@ -399,6 +409,70 @@ describe('L5b command line (`olympus`)', () => {
       ]);
       expect(freshUp.exitCode).toBe(1);
       expect(freshUp.stderr.trim()).toContain('No bearer token found for cli');
+    });
+  });
+
+  test('setup repeat run changes nothing and unreachable or rejected auth leaves no token behind', async () => {
+    await withTempDir('olympus-cli-setup-idempotent-', async (dir) => {
+      const tokens: Record<string, FakeTokenInfo> = {};
+      const engine = await startFakeEngine({ tokens });
+      try {
+        const dataDir = join(dir, 'data');
+        const servicePath = join(dir, 'service', 'engine');
+        const flags = ['--data-dir', dataDir, '--port', String(engine.port)];
+        let issuedCount = 0;
+        let registerToken = false;
+        const provisioner: CliSetupProvisioner = {
+          homeDir: dir,
+          renderServiceFile: () => ({ path: servicePath, content: 'service-unit\n' }),
+          startEngine: async () => {},
+          issueCliToken: async () => {
+            issuedCount += 1;
+            const tok = `oly_cli_tok_${issuedCount}`;
+            if (registerToken) {
+              tokens[tok] = { surface: 'cli' };
+            }
+            return { token: tok };
+          },
+        };
+
+        // First attempt returns an unregistered token: status fails and setup cleans up the token file.
+        const rejected = await runCli(['setup', ...flags], { setupProvisioner: provisioner });
+        expect(rejected.exitCode).toBe(1);
+        const tokenPath = resolveSurfaceTokenPath(dataDir, 'cli');
+        await expect(readFile(tokenPath, 'utf8')).rejects.toThrow();
+
+        // Retry with valid token succeeds, then a second run leaves service and token untouched.
+        registerToken = true;
+        const first = await runCli(['setup', ...flags, '--json'], {
+          setupProvisioner: provisioner,
+        });
+        expect(first.exitCode).toBe(0);
+        expect((JSON.parse(first.stdout) as { token_created: boolean }).token_created).toBe(true);
+        const serviceStatBefore = await stat(servicePath);
+        const tokenBefore = await readFile(tokenPath, 'utf8');
+
+        const second = await runCli(['setup', ...flags, '--json'], {
+          setupProvisioner: provisioner,
+        });
+        expect(second.exitCode).toBe(0);
+        expect((JSON.parse(second.stdout) as { token_created: boolean }).token_created).toBe(false);
+        expect(issuedCount).toBe(2);
+        expect((await stat(servicePath)).mtimeMs).toBe(serviceStatBefore.mtimeMs);
+        expect(await readFile(tokenPath, 'utf8')).toBe(tokenBefore);
+
+        // Unreachable engine fails before issuing a token.
+        const closedPort = await pickFreePort();
+        const unreachable = await runCli(
+          ['setup', '--data-dir', join(dir, 'down-data'), '--port', String(closedPort)],
+          { setupProvisioner: provisioner },
+        );
+        expect(unreachable.exitCode).toBe(1);
+        expect(unreachable.stderr.trim()).toBe(ENGINE_DOWN_MESSAGE);
+        expect(issuedCount).toBe(2);
+      } finally {
+        await engine.close();
+      }
     });
   });
 });

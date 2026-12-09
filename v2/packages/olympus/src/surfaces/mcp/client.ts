@@ -127,10 +127,7 @@ export async function readSurfaceToken(tokenPath: string): Promise<string | null
   }
 }
 
-export function findLimitValue(
-  entries: readonly ResolvedLimitEntry[],
-  name: LimitName,
-): number {
+export function findLimitValue(entries: readonly ResolvedLimitEntry[], name: LimitName): number {
   const entry = entries.find((item) => item.name === name);
   if (!entry || !Number.isFinite(entry.value) || entry.value < 0) {
     throw new Error(`Engine status did not report limit "${name}"`);
@@ -239,8 +236,7 @@ export function createEngineSurfaceClient(
     body?: unknown,
     requireAuth = true,
   ): Promise<T> {
-    const token =
-      options.token !== undefined ? options.token : await readSurfaceToken(tokenPath);
+    const token = options.token !== undefined ? options.token : await readSurfaceToken(tokenPath);
     if (!token && requireAuth) {
       // Check reachability before reporting missing bearer so a fresh install gets ENGINE_DOWN_MESSAGE.
       await sendJson<HealthResponse>('GET', ENGINE_V1_ROUTES.health, undefined, null);
@@ -305,9 +301,11 @@ export function createEngineSurfaceClient(
     answer: (input: AnswerInput, turn: TurnFacts) =>
       postVerb<AnswerInput, AnswerResult>(ENGINE_V1_ROUTES.verbAnswer, input, turn),
     manage: async (op, turn, callId) =>
-      (await manageTyped(normalizeManageOp(op), turn, callId)) as unknown as VerbOutcome<
-        SurfaceManageResult
-      >,
+      (await manageTyped(
+        normalizeManageOp(op),
+        turn,
+        callId,
+      )) as unknown as VerbOutcome<SurfaceManageResult>,
     manageTyped,
     async decideApproval(
       input: SurfaceApprovalDecisionInput,

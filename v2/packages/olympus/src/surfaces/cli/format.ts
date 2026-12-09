@@ -68,10 +68,7 @@ export function formatStatusPlain(res: StatusResponse): string {
 export function formatDoctorPlain(
   res: Extract<ManageResult, { readonly action: 'doctor' }>,
 ): string {
-  const lines = [
-    res.summary,
-    ...res.checks.map((c) => `[${c.status}] ${c.name}: ${c.message}`),
-  ];
+  const lines = [res.summary, ...res.checks.map((c) => `[${c.status}] ${c.name}: ${c.message}`)];
   if (res.passkeys.length > 0) {
     lines.push(`Passkeys: ${res.passkeys.map((p) => `${p.label} (${p.rp_id})`).join(', ')}`);
   }
@@ -161,9 +158,7 @@ export function formatReadPlain(res: ReadResult): string {
 
 export function formatSearchPlain(res: SearchResult): string {
   const capped = res.pool_capped ? ', pool capped' : '';
-  const lines = [
-    `search: ${res.hits.length} hit(s) (${res.total_matching} total${capped})`,
-  ];
+  const lines = [`search: ${res.hits.length} hit(s) (${res.total_matching} total${capped})`];
   for (const hit of res.hits) {
     const title = hit.title ?? '(untitled)';
     if (isWithheldSearchHit(hit)) {
@@ -197,9 +192,7 @@ export function formatAnswerPlain(res: AnswerResult): string {
     lines.push(`Citations: ${cites}`);
   }
   if ((res.coverage.omitted_secure_count ?? 0) > 0) {
-    lines.push(
-      `Omitted Secure items: ${res.coverage.omitted_secure_count} (${CLI_SECURE_NOTICE})`,
-    );
+    lines.push(`Omitted Secure items: ${res.coverage.omitted_secure_count} (${CLI_SECURE_NOTICE})`);
   }
   lines.push(`Model: ${res.model_used} (${res.coverage.items_considered} item(s) considered)`);
   return `${lines.join('\n')}\n`;

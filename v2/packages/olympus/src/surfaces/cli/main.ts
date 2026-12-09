@@ -47,7 +47,7 @@ import {
   formatSetupPlain,
   formatStatusPlain,
 } from './format.ts';
-import { runCliSetup, type CliSetupProvisioner } from './setup.ts';
+import { DEFAULT_SETUP_PROVISIONER, runCliSetup, type CliSetupProvisioner } from './setup.ts';
 
 export function createCliSurfaceClient(
   options: Omit<EngineSurfaceClientOptions, 'surfaceKind'> = {},
@@ -322,7 +322,9 @@ const isMain =
   resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
 
 if (isMain) {
-  const res = await runCli(process.argv.slice(2));
+  const res = await runCli(process.argv.slice(2), {
+    setupProvisioner: DEFAULT_SETUP_PROVISIONER,
+  });
   if (res.stdout) {
     process.stdout.write(res.stdout);
   }

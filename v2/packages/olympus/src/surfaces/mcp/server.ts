@@ -32,7 +32,6 @@ import {
   createToolTable,
   getToolDefinition,
   type OlympusToolDefinition,
-  type OlympusToolName,
   type OlympusToolRoute,
 } from '../tools.ts';
 import {
@@ -48,14 +47,6 @@ import {
 const FALLBACK_APPROVAL =
   'Approval is required before Secure content can be shown. ' +
   'Approve this request in Olympus when the approval page is available.';
-
-const KNOWN_TOOL_ROUTES: Readonly<Record<OlympusToolName, OlympusToolRoute>> = {
-  olympus_list: ENGINE_V1_ROUTES.verbList,
-  olympus_read: ENGINE_V1_ROUTES.verbRead,
-  olympus_search: ENGINE_V1_ROUTES.verbSearch,
-  olympus_answer: ENGINE_V1_ROUTES.verbAnswer,
-  olympus_manage: ENGINE_V1_ROUTES.manage,
-};
 
 export type McpTextContent = TextContent;
 export type McpToolCallResult = CallToolResult;
@@ -123,8 +114,7 @@ function formatVerbatimRead(
       item.omitted_reason === 'truncated_to_link' ||
       (item.verbatim && item.text === null && item.exact_text_url)
     ) {
-      const capText =
-        verbatimMaxChars !== null ? `, exceeds ${verbatimMaxChars} chars` : '';
+      const capText = verbatimMaxChars !== null ? `, exceeds ${verbatimMaxChars} chars` : '';
       const linkText = item.exact_text_url ?? '(unavailable)';
       blocks.push({
         type: 'text',
@@ -241,7 +231,10 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
   });
 
   const dispatch: Readonly<
-    Record<OlympusToolRoute, (args: Record<string, unknown>, t: TurnFacts) => Promise<VerbOutcome<unknown>>>
+    Record<
+      OlympusToolRoute,
+      (args: Record<string, unknown>, t: TurnFacts) => Promise<VerbOutcome<unknown>>
+    >
   > = {
     [ENGINE_V1_ROUTES.verbList]: (a, t) => config.client.list(a as unknown as ListInput, t),
     [ENGINE_V1_ROUTES.verbRead]: (a, t) => config.client.read(a as unknown as ReadInput, t),
@@ -280,20 +273,22 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
     const name = request.params.name;
     const args = isRecord(request.params.arguments) ? request.params.arguments : {};
 
-    let route: OlympusToolRoute | undefined;
-    let verbatimMaxChars = cachedVerbatimMaxChars;
-
-    if (cachedTools !== null) {
-      route = getToolDefinition(name, cachedTools)?.route;
-    } else {
-      route = KNOWN_TOOL_ROUTES[name as OlympusToolName];
-    }
-
-    if (!route) {
-      throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
-    }
-
     try {
+      let tools: readonly OlympusToolDefinition[];
+      let verbatimMaxChars = cachedVerbatimMaxChars;
+      if (cachedTools !== null) {
+        tools = cachedTools;
+      } else {
+        const state = await ensureEngineState();
+        tools = state.tools;
+        verbatimMaxChars = state.verbatimMaxChars;
+      }
+
+      const route = getToolDefinition(name, tools)?.route;
+      if (!route) {
+        throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
+      }
+
       const outcome = await dispatch[route](args, makeTurn());
       if (
         route === ENGINE_V1_ROUTES.verbRead &&
@@ -309,6 +304,9 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
       }
       return formatOutcome(route, outcome, verbatimMaxChars);
     } catch (err) {
+      if (err instanceof McpError) {
+        throw err;
+      }
       if (err instanceof EngineUnavailableError) {
         return textResult(ENGINE_DOWN_MESSAGE, true);
       }

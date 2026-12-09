@@ -85,7 +85,8 @@ describe('L5b local MCP server (official MIT MCP SDK)', () => {
         expect(listed.map((t) => t.name)).toEqual(expectedTools.map((t) => t.name));
         expect(listed.map((t) => t.description)).toEqual(expectedTools.map((t) => t.description));
         expect(listed.map((t) => t.inputSchema)).toEqual(expectedTools.map((t) => t.inputSchema));
-        const listSchema = listed.find((t) => t.name === 'olympus_list')?.inputSchema as unknown as {
+        const listSchema = listed.find((t) => t.name === 'olympus_list')
+          ?.inputSchema as unknown as {
           properties: { limit: { description: string } };
         };
         expect(listSchema.properties.limit.description).toContain('default 7');
@@ -114,7 +115,10 @@ describe('L5b local MCP server (official MIT MCP SDK)', () => {
           const req = engine.requests.at(-1)!;
           expect(req.path).toBe(ENGINE_V1_ROUTES.verbList);
           expect(req.authHeader).toBe('Bearer oly_test_mcp_token');
-          const body = req.body as { input: Record<string, unknown>; turn: Record<string, unknown> };
+          const body = req.body as {
+            input: Record<string, unknown>;
+            turn: Record<string, unknown>;
+          };
           expect(body.input.parent_item_id).toBe('item-priv-1');
           expect(body.input.has_attachment).toBe(true);
           expect(body.input.from_me).toBe(false);
@@ -445,7 +449,10 @@ describe('L5b local MCP server (official MIT MCP SDK)', () => {
           resolveWait();
           return;
         }
-        const timer = setTimeout(() => rejectWait(new Error(`Timed out waiting for ${count} lines`)), 2000);
+        const timer = setTimeout(
+          () => rejectWait(new Error(`Timed out waiting for ${count} lines`)),
+          2000,
+        );
         const onData = (chunk: string) => {
           for (const line of chunk.split('\n')) {
             if (line.trim()) {
@@ -494,7 +501,12 @@ describe('L5b local MCP server (official MIT MCP SDK)', () => {
 
       await wait3;
       const parsed = lines.map(
-        (l) => JSON.parse(l) as { id: number; result?: Record<string, unknown>; error?: { code: number } },
+        (l) =>
+          JSON.parse(l) as {
+            id: number;
+            result?: Record<string, unknown>;
+            error?: { code: number };
+          },
       );
       expect(parsed).toHaveLength(3);
       expect(parsed[0]!.id).toBe(1);
