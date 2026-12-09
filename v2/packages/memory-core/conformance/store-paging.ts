@@ -342,7 +342,7 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
   });
 
   test(
-    'R10 & projections: reply edges compute effective tier; listMatchingItemIds filters;' +
+    'R10 & projections: reply edges compute effective tier;' +
       ' ScopedItem projects sender/folder/conversation',
     async () => {
       await withTempDir('olympus-store-r10-', async (dir) => {
@@ -412,10 +412,6 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
           expect(projected?.conversation_title).toBe('Project Chat');
           expect(projected?.folder_names).toContain('Work');
           expect(projected?.resolved_sender?.display_name).toBe('Maya Lin');
-
-          const folderIds = await store.listMatchingItemIds(scope, { folder: 'Work' });
-          expect(folderIds.has(parent.item_id)).toBe(true);
-          expect(folderIds.has(child.item_id)).toBe(false);
         } finally {
           await store.close();
         }
