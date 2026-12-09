@@ -1,3 +1,5 @@
+// Class door: Gate.read and Gate.acknowledgeDelivery. Exact bytes and targeting are checked
+// at handoff; the receipt and sent reason are checked after the host acknowledges.
 import { expect, test } from '../../../../../testkit.ts';
 import { done, owner, ownerTarget, privateText, required, withGate } from './fixture.ts';
 
@@ -24,7 +26,7 @@ test('must-hold: direct send uses only the policy target and preserves exact byt
     const part = required(handoff.parts[0]).text;
     expect(part).toContain('Exact delivery fixture');
     expect(Buffer.from(part.slice(-privateText.length))).toEqual(Buffer.from(privateText));
-    expect(handoff.receipt).toEqual({ sent: true, chars: privateText.length, parts: 1 });
+    expect(result.direct_send).toBeUndefined();
     const { direct_send_handoff: _handoff, ...agentResult } = result;
     expect(JSON.stringify(agentResult)).not.toContain(privateText.trim());
     expect(result.items).toHaveLength(1);
@@ -32,7 +34,22 @@ test('must-hold: direct send uses only the policy target and preserves exact byt
     expect(sentItem.item_id).toBe(item.item_id);
     expect(sentItem.text).toBeNull();
     expect(sentItem.heading).toBeNull();
-    expect(sentItem.omitted_reason).toBe('sent_to_owner');
+    expect(sentItem.omitted_reason).toBe('send_not_confirmed');
+
+    const acknowledgement = await gate.acknowledgeDelivery(
+      { ...caller, turn },
+      handoff.delivery_id,
+      { status: 'sent', parts_sent: handoff.parts.length },
+    );
+    expect(acknowledgement.acknowledged).toBe(true);
+    expect(acknowledgement.result.direct_send).toEqual({
+      sent: true,
+      chars: privateText.length,
+      parts: 1,
+    });
+    expect(acknowledgement.result.items).toEqual([
+      { ...sentItem, omitted_reason: 'sent_to_owner' },
+    ]);
 
     const noDirectSend = owner({ supports_direct_send: false });
     const fallback = done(await gate.read(noDirectSend, input));
