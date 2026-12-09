@@ -3,6 +3,7 @@
 // single withholding predicate (`isContentWithheld`) using level read in the same statement.
 
 import type {
+  ItemLevelReason,
   ScopedItem,
   StoreChunkWindow,
   StoreListConversationsQuery,
@@ -48,6 +49,7 @@ import {
   sqlMaxLevelForScope,
 } from './helpers.ts';
 import { createStoreSearchReaders } from './reads-search.ts';
+import { explainItemLevelSql } from './rule-resolver.ts';
 
 function scopedItemSelect(metaOnly: boolean): string {
   return (
@@ -141,6 +143,11 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
         )
         .get<Record<string, unknown>>(...s.head, itemId, LEVEL_SECRET);
       return row ? (hydrate(db, [row], scope, limits)[0] ?? null) : null;
+    },
+
+    async explainItemLevel(scope: ReadScope, itemId: string): Promise<ItemLevelReason | null> {
+      assertMintedReadScope(scope);
+      return explainItemLevelSql(db, itemId);
     },
 
     async getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]> {
