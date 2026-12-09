@@ -6,8 +6,10 @@ import type {
   AccountStatus,
   AttachmentSummary,
   ChangeActor,
+  ConversationCard,
   ConversationKind,
   ExtractStatus,
+  FolderCard,
   GroupingKind,
   IdentityKind,
   IdentityNameSource,
@@ -19,10 +21,12 @@ import type {
   ListSort,
   MediaKind,
   MessageKind,
+  OwnerRule,
   OwnerRuleKind,
   OwnerRuleOrigin,
   OwnerRuleTargetKind,
   ResolvedSender,
+  SearchFacets,
   SearchSort,
   SpendingJob,
   StaleAccountRef,
@@ -305,6 +309,12 @@ export interface ScopedItem extends Item {
   readonly conversation_title: string | null;
   /** Resolved folder/label/tag/notebook names attached to this item. */
   readonly folder_names: readonly string[];
+  /**
+   * True exactly when the item has no text and a folder that holds it is stored by name only:
+   * the folder's own `sync_mode`, or the nearest ancestor's that sets one. Worked out by the
+   * store in the read. No caller matches folder names.
+   */
+  readonly names_only: boolean;
 }
 
 export interface StoreListItemsQuery {
@@ -327,10 +337,48 @@ export interface StoreListConversationsQuery {
   readonly cursor?: string;
 }
 
+export interface StoreListConversationsResult {
+  readonly conversations: readonly ConversationCard[];
+  readonly total_matching: TotalMatching;
+  readonly next_cursor: string | null;
+}
+
 export interface StoreListFoldersQuery {
   readonly filter?: ItemFilter;
   readonly limit: number;
   readonly cursor?: string;
+}
+
+export interface StoreListFoldersResult {
+  readonly folders: readonly FolderCard[];
+  readonly total_matching: TotalMatching;
+  readonly next_cursor: string | null;
+}
+
+export interface StoreTitleQuery {
+  readonly query: string;
+  readonly filter?: ItemFilter;
+  /** Capped at `SEARCH_FTS_CANDIDATES`. */
+  readonly limit: number;
+}
+
+export interface StoreTitleHit {
+  readonly item_id: string;
+  readonly rank: number;
+}
+
+export interface StoreTitleResult {
+  readonly hits: readonly StoreTitleHit[];
+}
+
+export interface StoreSearchCountQuery {
+  readonly query: string;
+  readonly filter?: ItemFilter;
+}
+
+export interface StoreSearchCount {
+  readonly total_matching: TotalMatching;
+  readonly facets: SearchFacets;
 }
 
 export interface StoreFtsQuery {
@@ -373,23 +421,29 @@ export interface StoreVectorQuery {
   readonly vector: Float32Array;
   readonly limit: number;
   readonly filter?: ItemFilter;
-  readonly index_version?: string;
 }
 
 /**
- * Scoped vector search hit (L0 Amendment 9).
- * For a chunk above the reader's level, the hit carries ids, score, the chunk's level (`tier`),
- * and `content_withheld: true`, and never text, a snippet, or a heading. `getChunksForItem`
- * returns no such chunk. Nothing exists for Secret.
+ * Scoped vector search hit (L0 Amendments 9 & 26).
+ * For a chunk above the reader's level, the hit carries ids, score, offsets, the chunk's level
+ * (`tier`), and `content_withheld: true`, and never text, a snippet, or a heading
+ * (`snippet: null`, `heading: null`). `getChunksForItem` returns no such chunk. Nothing exists
+ * for Secret.
  */
 export interface StoreVectorHit {
   readonly item_id: string;
   readonly chunk_id: string;
   readonly score: number;
+  readonly start_char: number;
+  readonly end_char: number;
+  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  readonly heading: string | null;
   /** The chunk's level (the highest among its members). */
   readonly tier: Level;
   /** True whenever the chunk's level exceeds the caller's ReadScope. */
   readonly content_withheld: boolean;
+  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  readonly snippet: string | null;
 }
 
 export interface StoreVectorResult {
@@ -495,6 +549,18 @@ export interface UpsertIdentityInput {
   readonly source: string;
 }
 
+export interface IdentityKey {
+  readonly kind: IdentityKind;
+  readonly value_norm: string;
+  /** Ignored for a strong kind. */
+  readonly source: string;
+}
+
+export type JoinPeopleResult =
+  | { readonly status: 'joined'; readonly affected_item_count: number }
+  | { readonly status: 'same' }
+  | { readonly status: 'refused'; readonly reason: 'excluded' | 'not_found' | 'from_is_owner' };
+
 /**
  * Owner rule write input (R40, L0 Amendment 5).
  * When `target_kind` is `'item'` and `rule_kind` is `'tier'`, the rule also covers the target
@@ -516,10 +582,50 @@ export interface UpsertOwnerRuleInput {
   readonly change?: { readonly actor: ChangeActor; readonly op: string };
 }
 
+/** Set or replace an owner rule (including a single-item rule with `target_kind: 'item'`). */
+export interface SetOwnerRuleChange {
+  readonly kind: 'set_rule';
+  readonly rule: UpsertOwnerRuleInput;
+  readonly summary?: string;
+}
+
+/** Delete an existing owner rule by id (e.g. returning a grouping to "Judge each item"). */
+export interface DeleteOwnerRuleChange {
+  readonly kind: 'delete_rule';
+  readonly rule_id: string;
+  readonly summary?: string;
+}
+
+/** Undo a previously recorded owner-rule change (by id, or the latest undoable change when omitted). */
+export interface UndoOwnerRuleChange {
+  readonly kind: 'undo';
+  readonly change_id?: string;
+  readonly summary?: string;
+}
+
+/** Discriminated union of owner-rule mutations accepted by `Store.applyOwnerRuleChange` and `OwnerRuleWriter.apply`. */
+export type OwnerRuleChange = SetOwnerRuleChange | DeleteOwnerRuleChange | UndoOwnerRuleChange;
+
+export interface OwnerRuleChangeCheck {
+  /** False for a delete or an undo that names something not there. */
+  readonly found: boolean;
+  /** Applying the change now would lower: see `Store.applyOwnerRuleChange`. */
+  readonly lowers: boolean;
+}
+
+export type ApplyOwnerRuleChangeResult =
+  | {
+      readonly status: 'applied';
+      readonly rule: OwnerRule | null;
+      readonly affected_item_count: number;
+      readonly change_id: string;
+    }
+  | { readonly status: 'needs_tap' }
+  | { readonly status: 'not_found' };
+
 export interface NextPendingWorkOptions {
   readonly limit: number;
   readonly now_ms: number;
-  readonly active_index_version?: string;
   readonly priority_item_ids?: readonly string[];
 }
 

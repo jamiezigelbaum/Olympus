@@ -9,11 +9,9 @@ import type {
   ChangeActor,
   Chunk,
   Conversation,
-  ConversationCard,
   CountBucket,
   DisambiguationCandidate,
   Folder,
-  FolderCard,
   Identity,
   ItemFilter,
   ListGroupBy,
@@ -30,9 +28,14 @@ import type {
 import type { SecretScreen } from './secret-screen.ts';
 import type {
   AccountHealthPatch,
+  ApplyOwnerRuleChangeResult,
+  IdentityKey,
   ImportSettledItemInput,
   ItemAttachmentInfo,
+  JoinPeopleResult,
   NextPendingWorkOptions,
+  OwnerRuleChange,
+  OwnerRuleChangeCheck,
   PendingWorkItem,
   RecordChangeInput,
   RecordExtractResultInput,
@@ -49,9 +52,15 @@ import type {
   StoreFtsQuery,
   StoreFtsResult,
   StoreListConversationsQuery,
+  StoreListConversationsResult,
   StoreListFoldersQuery,
+  StoreListFoldersResult,
   StoreListItemsQuery,
   StoreListItemsResult,
+  StoreSearchCount,
+  StoreSearchCountQuery,
+  StoreTitleQuery,
+  StoreTitleResult,
   StoreVectorQuery,
   StoreVectorResult,
   UpsertAccountInput,
@@ -167,17 +176,25 @@ export interface Store {
    */
   rescreenItem(itemId: string): Promise<RescreenItemResult>;
 
-  // Scoped reads: every method calls assertMintedReadScope(scope) first (R15, freeze review D)
+  // Scoped reads (R15, freeze review D, L0 Amendments 24 & 26):
+  // - Every method taking a `ReadScope` calls `assertMintedReadScope(scope)` first.
+  // - One predicate decides whether a row's content is withheld, and every method that takes a
+  //   `ReadScope` uses it: a row above Private is returned with its content only if
+  //   `scope.maxLevel >= row.tier` and, when `scope.secureUnits` is present,
+  //   `scope.secureUnits.has(secureUnitKey(row))`. Every other row above Private is returned
+  //   byte-identical to what a Private scope returns for it, and every count in the result agrees.
+  // - The level is read in the same statement as the content.
+  // - Every scoped read is bounded by a named limit. A set of items that a caller returns, counts
+  //   or groups is selected by one read that takes the scope, the filter and the query together
+  //   (L0 Amendment 26).
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
   getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]>;
   listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult>;
-  /** Returns live, non-Secret item IDs matching `filter`. */
-  listMatchingItemIds(scope: ReadScope, filter?: ItemFilter): Promise<ReadonlySet<string>>;
   listConversations(
     scope: ReadScope,
     query: StoreListConversationsQuery,
-  ): Promise<readonly ConversationCard[]>;
-  listFolders(scope: ReadScope, query: StoreListFoldersQuery): Promise<readonly FolderCard[]>;
+  ): Promise<StoreListConversationsResult>;
+  listFolders(scope: ReadScope, query: StoreListFoldersQuery): Promise<StoreListFoldersResult>;
   countItems(
     scope: ReadScope,
     filter: ItemFilter,
@@ -192,6 +209,24 @@ export interface Store {
   getChunksForItem(scope: ReadScope, itemId: string): Promise<readonly Chunk[]>;
   searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult>;
   searchVectors(scope: ReadScope, query: StoreVectorQuery): Promise<StoreVectorResult>;
+  /**
+   * Items found by name (L0 Amendment 26). An item matches when every word of the query is in
+   * its title, or every word is in the name or path of one folder that holds it; case and
+   * accents do not matter, and a word may be part of a longer one. The scope's check, the
+   * filter and the match are one statement. Live items only; a Secret item is never matched.
+   * A title is metadata, so a hit comes back at any minted scope. This is how a file held by
+   * name only is found by its name, kind, date and place.
+   */
+  searchTitles(scope: ReadScope, query: StoreTitleQuery): Promise<StoreTitleResult>;
+  /**
+   * How many items match a search, and how they group (L0 Amendment 26). An item matches when
+   * `searchFts` or `searchTitles` would match it under the same filter, and it counts once.
+   * Items whose text the scope withholds are counted; Secret items never. Each number is exact
+   * below TOTAL_MATCHING_CAP and the cap's sentinel from there. Each facet lists at most
+   * LIST_MAX_LIMIT buckets, largest first. One function builds the match for the two searches
+   * and for this count.
+   */
+  countSearchMatches(scope: ReadScope, query: StoreSearchCountQuery): Promise<StoreSearchCount>;
   searchNames(
     scope: ReadScope,
     query: string,
@@ -247,7 +282,28 @@ export interface Store {
   upsertConversation(input: UpsertConversationInput): Promise<Conversation>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
   upsertPerson(input: UpsertPersonInput): Promise<Person>;
+  /**
+   * Identities and people (L0 Amendment 25):
+   * - Key. A strong identity (`STRONG_IDENTITY_KINDS`) is one row per (kind, value_norm) across
+   *   every source. Any other identity is one row per (source, kind, value_norm). The table
+   *   holds this.
+   * - `findIdentity` finds a row by its key and nothing else.
+   * - `upsertIdentity` never moves a row to another person and never changes its `source`. On an
+   *   existing key it updates `display_name`, `name_source`, `is_shared` and `link_reason` as
+   *   before and returns the row as it stands; the caller reads `person_id` from the result.
+   * - `joinPeople` is the one function that makes two people one, in one transaction: every
+   *   identity, every `item_people` row and every owner rule that named `from` (as its target,
+   *   or inside a `person_about` or `person_correction` value) names `into`; a duplicate row is
+   *   dropped; the exclusions of both stand for `into`; `into.is_exchanged` is true if either
+   *   was; `from`'s row is removed. Refused, nothing written: the pair is excluded, either is
+   *   missing, or `from` is the owner. `from === into` returns `same`.
+   * - Rules never get weaker by a join: after it every item's stored level equals the level
+   *   worked out from nothing for the people it now names. Where both people had a rule of the
+   *   same kind, the more private one stands.
+   */
   upsertIdentity(input: UpsertIdentityInput): Promise<Identity>;
+  findIdentity(key: IdentityKey): Promise<Identity | null>;
+  joinPeople(fromPersonId: string, intoPersonId: string, reason: string): Promise<JoinPeopleResult>;
   getPersonWithIdentities(
     personId: string,
   ): Promise<{ readonly person: Person; readonly identities: readonly Identity[] } | null>;
@@ -256,17 +312,18 @@ export interface Store {
   listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
   // Owner rules (raising rules update matching items in the same transaction, R40,
-  // L0 Amendments 5 & 9).
+  // L0 Amendments 5, 9 & 24).
   // Rule 3: `upsertOwnerRule`, `deleteOwnerRule`, and `undoOwnerRuleChange` are callable only
-  // under `olympus/src/gate/` and `tools/migrate-v1/` (plus tests/conformance).
+  // under `tools/migrate-v1/` (plus tests and conformance); the gate uses `applyOwnerRuleChange`
+  // and `checkOwnerRuleChange` and nothing else.
   // Parent-child item-rule propagation (Amendment 5):
   // - A tier rule that names one item (`target_kind: 'item'`) also covers that item's children,
   //   upward only: it can raise a child's level, never lower one.
-  // - Marking an email Secure via `upsertOwnerRule` makes its attachments Secure in the same
+  // - Marking an email Secure via an owner rule makes its attachments Secure in the same
   //   transaction.
-  // - Removing that rule via `deleteOwnerRule` re-evaluates the parent and its children in the
-  //   same transaction, letting each child fall back to its own judged level (subject to any
-  //   other still-active rules and P10 Secret immutability).
+  // - Removing that rule re-evaluates the parent and its children in the same transaction, letting
+  //   each child fall back to its own judged level (subject to any other still-active rules and
+  //   P10 Secret immutability).
   // - Lowering a parent item via an owner click (`target_kind: 'item'`, e.g. to Private) lowers
   //   only that parent item and leaves any Secure (or Secret) child at its own level.
   // Atomic undo ledger (Amendment 9):
@@ -274,11 +331,37 @@ export interface Store {
   //   `changes` row (before and after worked out by the Store) in the same transaction and
   //   returns `change_id`.
   // - `undoOwnerRuleChange` restores the rule and marks the change undone in one transaction.
+  /**
+   * One transaction (L0 Amendment 24): works out whether the change lowers, then either applies it
+   * and writes its `changes` row, or returns `needs_tap` having written nothing.
+   *
+   * A change lowers when either is true:
+   * - for its target, the rule in force after ranks below the rule in force before, where the ranks
+   *   are: a Private rule 0, no rule (each item judged) 1, a Secure rule 2, a Secret rule 3;
+   * - applying it would leave at least one item at a lower level than it has now.
+   * A change that lowers is applied only with `tap: 'given'`.
+   *
+   * The actor and the op written to the `changes` row are `opts`'; a `change` inside `rule` is
+   * ignored. Bad input (a tier that is not a level) throws as `upsertOwnerRule` does today.
+   */
+  applyOwnerRuleChange(
+    change: OwnerRuleChange,
+    opts: {
+      readonly tap: 'given' | 'none';
+      readonly actor: ChangeActor;
+      readonly op: string;
+      readonly nowMs: number;
+    },
+  ): Promise<ApplyOwnerRuleChangeResult>;
+  /** The same working-out as `applyOwnerRuleChange`, and no write. */
+  checkOwnerRuleChange(change: OwnerRuleChange): Promise<OwnerRuleChangeCheck>;
+  /** Callable only under `tools/migrate-v1/` (plus tests and conformance); the gate uses `applyOwnerRuleChange` and `checkOwnerRuleChange` and nothing else. */
   upsertOwnerRule(input: UpsertOwnerRuleInput): Promise<{
     readonly rule: OwnerRule;
     readonly affected_item_count: number;
     readonly change_id?: string;
   }>;
+  /** Callable only under `tools/migrate-v1/` (plus tests and conformance); the gate uses `applyOwnerRuleChange` and `checkOwnerRuleChange` and nothing else. */
   deleteOwnerRule(
     ruleId: string,
     change?: { readonly actor: ChangeActor; readonly op: string },
@@ -287,6 +370,7 @@ export interface Store {
     readonly affected_item_count: number;
     readonly change_id?: string;
   }>;
+  /** Callable only under `tools/migrate-v1/` (plus tests and conformance); the gate uses `applyOwnerRuleChange` and `checkOwnerRuleChange` and nothing else. */
   undoOwnerRuleChange(
     changeId: string,
     nowMs: number,
@@ -298,6 +382,21 @@ export interface Store {
   }): Promise<readonly OwnerRule[]>;
 
   // Derived queue "next work" reads and failure tracking (Plan 3.2, R9)
+  /**
+   * The active index version (chunker and embedding model) is a fact the store holds
+   * (L0 Amendment 25). One write changes it; nothing else names it.
+   * - `setActiveIndexVersion` writes the version and marks what the embed stage owes for it, in
+   *   one transaction. It is the only statement in the store that walks items for the embed
+   *   stage. The same version again writes nothing and walks nothing (`changed: false`).
+   *   A read-only store refuses it.
+   * - `nextPendingWork` takes no version and writes nothing, on a writable or a read-only store,
+   *   at every stage. With no active version set, the embed stage owes nothing.
+   * - `searchVectors` searches the active version. With none set it returns no hits.
+   */
+  getActiveIndexVersion(): Promise<string | null>;
+  setActiveIndexVersion(
+    version: string,
+  ): Promise<{ readonly changed: boolean; readonly embed_owed: number }>;
   nextPendingWork(
     stage: WorkStage,
     options: NextPendingWorkOptions,

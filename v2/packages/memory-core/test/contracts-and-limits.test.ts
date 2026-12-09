@@ -41,7 +41,9 @@ import {
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
+  secureUnitKey,
   type AnswerCoverage,
+  type ApplyOwnerRuleChangeResult,
   type AttachmentSummary,
   type ChunkMemberInput,
   type ChunkWriteRefusal,
@@ -60,6 +62,7 @@ import {
   type CreateSortStage,
   type CreateVerbs,
   type CustomSessionContext,
+  type DeleteOwnerRuleChange,
   type DisambiguationCandidate,
   type FreshnessReport,
   type FreshnessRequestOptions,
@@ -76,6 +79,8 @@ import {
   type NormalizedConversation,
   type NormalizedSenderFact,
   type OpenStore,
+  type OwnerRuleChange,
+  type OwnerRuleChangeCheck,
   type PendingWorkItem,
   type Queue,
   type QueueDeps,
@@ -83,12 +88,15 @@ import {
   type QueueState,
   type QueueStatus,
   type ReadItemPayload,
+  type ReadResult,
   type ReadScope,
   type ReplaceChunksResult,
   type RescreenItemResult,
   type ResolvedSender,
   type SearchFacets,
   type SearchHit,
+  type SecureUnitRef,
+  type SetOwnerRuleChange,
   type SortStage,
   type SortStageDeps,
   type SortStageItem,
@@ -110,6 +118,7 @@ import {
   type StoreVectorHit,
   type StoreVectorQuery,
   type StoreVectorResult,
+  type UndoOwnerRuleChange,
   type UpsertChunkInput,
   type UpsertConversationInput,
   type UpsertItemInput,
@@ -144,6 +153,7 @@ import {
   VERBS_CONTRACT_METHODS,
   collectSideDoorIssues,
 } from '../conformance/no-side-doors.ts';
+import { extractScopedStoreMethods } from '../conformance/store-scope-units.ts';
 
 describe('L0 memory-core contracts, types, and limits', () => {
   let hookCount = 0;
@@ -212,9 +222,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
     ).toThrow('Invalid readable maxLevel');
   });
 
-  test('limits table has 72 entries within the 75 cap and flags rows 12, 14, 15', () => {
+  test('limits table has 73 entries within the 75 cap and flags rows 12, 14, 15', () => {
     const count = assertLimitsCountWithinCap(DEFAULT_LIMITS);
-    expect(count).toBe(72);
+    expect(count).toBe(73);
     expect(count).toBeLessThanOrEqual(LIMITS_MAX_COUNT);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_FREQUENT_MS).toBe(900_000);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS).toBe(86_400_000);
@@ -225,6 +235,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(DEFAULT_LIMITS.API_REQUEST_MAX_BYTES).toBe(1_048_576);
     expect(DEFAULT_LIMITS.KEYRING_COMMAND_STALL_MS).toBe(15_000);
     expect(DEFAULT_LIMITS.HELPER_COMMAND_STALL_MS).toBe(60_000);
+    expect(DEFAULT_LIMITS.SNIPPET_MAX_CHARS).toBe(200);
 
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_FLOW_CHARS')).toBe(true);
@@ -233,6 +244,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(requiresOwnerTapToRaise('LIST_DEFAULT_LIMIT')).toBe(false);
     expect(requiresOwnerTapToRaise('API_REQUEST_MAX_BYTES')).toBe(false);
     expect(requiresOwnerTapToRaise('HELPER_COMMAND_STALL_MS')).toBe(false);
+    expect(requiresOwnerTapToRaise('SNIPPET_MAX_CHARS')).toBe(false);
 
     const tooMany: Record<string, number> = {};
     for (let i = 0; i < LIMITS_MAX_COUNT + 1; i += 1) {
@@ -460,7 +472,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
-    expect(STORE_CONTRACT_METHODS).toHaveLength(51);
+    expect(STORE_CONTRACT_METHODS).toHaveLength(58);
     expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
@@ -766,14 +778,17 @@ describe('L0 memory-core contracts, types, and limits', () => {
       const vecQuery: StoreVectorQuery = {
         vector: new Float32Array([1, 0, 0, 0]),
         limit: 5,
-        index_version: 'v1',
       };
       const vecHit: StoreVectorHit = {
         item_id: 'i1',
         chunk_id: 'c1',
         score: 0.99,
+        start_char: 0,
+        end_char: 5,
+        heading: null,
         tier: LEVEL_SECURE,
         content_withheld: true,
+        snippet: null,
       };
       const vecRes: StoreVectorResult = { hits: [vecHit] };
       const ruleInput: UpsertOwnerRuleInput = {
@@ -1187,6 +1202,214 @@ describe('L0 memory-core contracts, types, and limits', () => {
     );
     expect(out.accepted).toBe(1);
     expect(out.errors?.[0]?.external_id).toBe('ext-bad');
+  });
+
+  test('Amendment 24 (part A): secureUnitKey, ReadScope.secureUnits minting rules, and scoped method extraction', () => {
+    expect(secureUnitKey({ id: 'item-1', conversation_id: 'chat-42' })).toBe('conv:chat-42');
+    expect(secureUnitKey({ id: 'item-1', conversation_id: null })).toBe('item:item-1');
+
+    const priv = createPrivateReadScope('a24-priv');
+    expect('secureUnits' in priv).toBe(false);
+    expect(priv.secureUnits).toBeUndefined();
+
+    const unrestricted = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-sec',
+      reason: 'unrestricted secure scope',
+    });
+    expect('secureUnits' in unrestricted).toBe(false);
+    expect(unrestricted.secureUnits).toBeUndefined();
+
+    const inputSet = new Set(['conv:chat-1', 'item:item-2']);
+    const unitScoped = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-units',
+      reason: 'under raw secure limit',
+      secureUnits: inputSet,
+    });
+    expect(Object.isFrozen(unitScoped)).toBe(true);
+    expect(isMintedReadScope(unitScoped)).toBe(true);
+    expect(() => assertMintedReadScope(unitScoped)).not.toThrow();
+    const units = unitScoped.secureUnits;
+    expect(units).toBeDefined();
+    expect(units instanceof Set).toBe(false);
+    expect(Object.isFrozen(units)).toBe(true);
+    expect(units?.has('conv:chat-1')).toBe(true);
+    expect(units?.has('item:item-2')).toBe(true);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+    // Repeated iteration works cleanly.
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    // Type-level check: secureUnits is a read-only interface, not a ReadonlySet backed by a Set.
+    type ScopeUnits = NonNullable<ReadScope['secureUnits']>;
+    type AssertFalse<T extends false> = T;
+    const _notReadonlySet: AssertFalse<ScopeUnits extends ReadonlySet<string> ? true : false> =
+      false;
+    const _noAddMethod: AssertFalse<'add' extends keyof ScopeUnits ? true : false> = false;
+    expect(_notReadonlySet).toBe(false);
+    expect(_noAddMethod).toBe(false);
+
+    // Copying: mutating the caller's set after minting must not affect the minted scope.
+    inputSet.add('item:sneaky');
+    expect(units?.has('item:sneaky')).toBe(false);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    // Tamper resistance: Set.prototype.add.call and cast-and-add cannot widen the minted scope.
+    expect(() => Set.prototype.add.call(units, 'item:tampered-proto')).toThrow();
+    expect(units?.has('item:tampered-proto')).toBe(false);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    expect(() => (units as unknown as Set<string>).add('item:tampered-cast')).toThrow();
+    expect(units?.has('item:tampered-cast')).toBe(false);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    expect(() => Set.prototype.delete.call(units, 'conv:chat-1')).toThrow();
+    expect(() => Set.prototype.clear.call(units)).toThrow();
+    expect(units?.has('conv:chat-1')).toBe(true);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    // A minted scope's secureUnits view can itself be passed to createElevatedReadScope.
+    const copiedFromView = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-units-copy',
+      reason: 'copy from ReadonlySecureUnits view',
+      secureUnits: units,
+    });
+    expect(copiedFromView.secureUnits?.size).toBe(2);
+    expect(copiedFromView.secureUnits ? [...copiedFromView.secureUnits] : []).toEqual([
+      'conv:chat-1',
+      'item:item-2',
+    ]);
+
+    // Empty set is allowed.
+    const emptyScoped = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-empty',
+      reason: 'empty secureUnits allowed',
+      secureUnits: new Set<string>(),
+    });
+    expect(emptyScoped.secureUnits?.size).toBe(0);
+    expect(emptyScoped.secureUnits ? [...emptyScoped.secureUnits] : null).toEqual([]);
+    expect(isMintedReadScope(emptyScoped)).toBe(true);
+
+    // Non-Secure maxLevel with secureUnits throws.
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_PRIVATE,
+        callerId: 'a24-bad',
+        reason: 'private with secureUnits',
+        secureUnits: new Set(['item:1']),
+      }),
+    ).toThrow(/LEVEL_SECURE|secureUnits/i);
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_RESERVED_LOCAL,
+        callerId: 'a24-bad',
+        reason: 'reserved with secureUnits',
+        secureUnits: new Set(['item:1']),
+      }),
+    ).toThrow(/LEVEL_SECURE|secureUnits/i);
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_SECRET as never,
+        callerId: 'a24-bad',
+        reason: 'secret with secureUnits',
+        secureUnits: new Set(['item:1']),
+      }),
+    ).toThrow();
+
+    // Hand-made and spread objects carrying secureUnits are rejected as unminted.
+    const forgedPlain = {
+      maxLevel: LEVEL_SECURE,
+      callerId: 'forger',
+      reason: 'forged',
+      secureUnits: new Set(['item:1']),
+    } as unknown as ReadScope;
+    const forgedSpread = { ...unrestricted, secureUnits: new Set(['item:1']) } as ReadScope;
+    const forgedCopy = { ...unitScoped } as ReadScope;
+    for (const forged of [forgedPlain, forgedSpread, forgedCopy]) {
+      expect(isMintedReadScope(forged)).toBe(false);
+      expect(() => assertMintedReadScope(forged)).toThrow('Unminted');
+    }
+
+    // Scoped method extraction from contracts/store.ts finds all 16 ReadScope methods.
+    const scopedMethods = extractScopedStoreMethods();
+    expect(scopedMethods).toHaveLength(16);
+    expect(scopedMethods).toContain('getItem');
+    expect(scopedMethods).toContain('listItems');
+    expect(scopedMethods).toContain('searchFts');
+    expect(scopedMethods).toContain('searchVectors');
+    expect(scopedMethods).toContain('getReplyEdges');
+    expect(scopedMethods).toContain('getCoverageStats');
+  });
+
+  test('Amendment 24 (part B): VerbCallOptions.probe, SecureUnitRef, and ReadResult.secure_units', () => {
+    const opts: VerbCallOptions = { probe: true };
+    const unitChat: SecureUnitRef = { unit: 'conv:chat-1', title: 'Private Thread' };
+    const unitStandalone: SecureUnitRef = { unit: 'item:doc-7', title: null };
+    const probeResult: ReadResult = {
+      items: [],
+      omitted_secure_count: 2,
+      secure_units: [unitChat, unitStandalone],
+    };
+    const normalResult: ReadResult = {
+      items: [],
+      omitted_secure_count: 0,
+    };
+
+    expect(opts.probe).toBe(true);
+    expect(probeResult.secure_units).toEqual([unitChat, unitStandalone]);
+    expect(probeResult.omitted_secure_count).toBe(2);
+    expect(normalResult.secure_units).toBeUndefined();
+  });
+
+  test('Amendment 24 (part C): OwnerRuleChange shapes, check/apply result types, and Store methods', () => {
+    const setChange: SetOwnerRuleChange = {
+      kind: 'set_rule',
+      rule: {
+        target_kind: 'folder',
+        target_id: 'fld-1',
+        rule_kind: 'tier',
+        tier: LEVEL_SECURE,
+        source_origin: 'agent',
+      },
+      summary: 'Raise folder to Secure',
+    };
+    const delChange: DeleteOwnerRuleChange = {
+      kind: 'delete_rule',
+      rule_id: 'rule-1',
+    };
+    const undoChange: UndoOwnerRuleChange = {
+      kind: 'undo',
+      change_id: 'chg-1',
+    };
+    const allChanges: readonly OwnerRuleChange[] = [setChange, delChange, undoChange];
+    const check: OwnerRuleChangeCheck = { found: true, lowers: false };
+    const applied: ApplyOwnerRuleChangeResult = {
+      status: 'applied',
+      rule: null,
+      affected_item_count: 1,
+      change_id: 'chg-2',
+    };
+    const needsTap: ApplyOwnerRuleChangeResult = { status: 'needs_tap' };
+    const notFound: ApplyOwnerRuleChangeResult = { status: 'not_found' };
+    const applyRef: Store['applyOwnerRuleChange'] | undefined = undefined;
+    const checkRef: Store['checkOwnerRuleChange'] | undefined = undefined;
+
+    expect(allChanges).toHaveLength(3);
+    expect(check.found).toBe(true);
+    expect(applied.status).toBe('applied');
+    expect(needsTap.status).toBe('needs_tap');
+    expect(notFound.status).toBe('not_found');
+    expect(applyRef).toBeUndefined();
+    expect(checkRef).toBeUndefined();
+    expect(STORE_CONTRACT_METHODS).toContain('applyOwnerRuleChange');
+    expect(STORE_CONTRACT_METHODS).toContain('checkOwnerRuleChange');
   });
 });
 
