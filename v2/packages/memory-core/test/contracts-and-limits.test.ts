@@ -23,6 +23,9 @@ import {
   LIMITS_MAX_COUNT,
   ModelCallError,
   OWNER_TAP_TO_RAISE_LIMITS,
+  accountFolder,
+  accountHelperFolder,
+  accountOriginalPath,
   assertLimitsCountWithinCap,
   assertMintedReadScope,
   checkLocalRelPath,
@@ -64,10 +67,12 @@ import {
   type ItemAttachmentInfo,
   type ItemCard,
   type ItemFilter,
+  type ItemOriginal,
   type Limits,
   type NormalizedConversation,
   type NormalizedSenderFact,
   type OpenStore,
+  type PendingWorkItem,
   type Queue,
   type QueueDeps,
   type QueueStageCounts,
@@ -103,6 +108,7 @@ import {
   type UpsertChunkInput,
   type UpsertConversationInput,
   type UpsertItemInput,
+  type UpsertItemResult,
   type UpsertOwnerRuleInput,
   type VerbCallOptions,
   type Verbs,
@@ -848,8 +854,11 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 16: StoreJournalState, Store.settleJournal, and QueueStatus.journal_clear_owed_since', () => {
-    const clean: StoreJournalState = { clear_owed_since: null };
-    const owed: StoreJournalState = { clear_owed_since: Date.UTC(2026, 11, 9, 0, 21) };
+    const clean: StoreJournalState = { clear_owed_since: null, originals_owed: 0 };
+    const owed: StoreJournalState = {
+      clear_owed_since: Date.UTC(2026, 11, 9, 0, 21),
+      originals_owed: 0,
+    };
     type SettleReturn =
       ReturnType<Store['settleJournal']> extends Promise<StoreJournalState> ? true : never;
     const settleReturnOk: SettleReturn = true;
@@ -1045,6 +1054,90 @@ describe('L0 memory-core contracts, types, and limits', () => {
         items: [],
       }),
     ).not.toBeNull();
+  });
+
+  test('Amendment 18 (2/2): account-files.ts path builders table test and ItemOriginal contracts', () => {
+    const dataDir = '/var/olympus-data';
+    const validCases: readonly {
+      readonly accountId: string;
+      readonly itemId: string;
+    }[] = [
+      { accountId: 'acct-1', itemId: 'item-1' },
+      { accountId: 'acct_2', itemId: 'item_2' },
+      { accountId: 'A0_b-9', itemId: 'Z9_y-0' },
+    ];
+    for (const row of validCases) {
+      expect(accountFolder(dataDir, row.accountId)).toBe(join(dataDir, 'accounts', row.accountId));
+      expect(accountHelperFolder(dataDir, row.accountId)).toBe(
+        join(dataDir, 'accounts', row.accountId, 'helper'),
+      );
+      expect(accountOriginalPath(dataDir, row.accountId, row.itemId)).toBe(
+        join(dataDir, 'accounts', row.accountId, 'originals', row.itemId),
+      );
+    }
+
+    const badIds: readonly { readonly label: string; readonly id: string }[] = [
+      { label: 'empty id', id: '' },
+      { label: 'dot-dot', id: '..' },
+      { label: 'single dot', id: '.' },
+      { label: 'forward slash', id: 'a/b' },
+      { label: 'backslash', id: 'a\\b' },
+      { label: 'embedded NUL', id: 'a\0b' },
+      { label: 'only NUL', id: '\0' },
+      { label: 'whitespace', id: 'acct 1' },
+      { label: 'dot inside id', id: 'acct.1' },
+    ];
+    const expectRangeError = (fn: () => unknown): void => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught instanceof RangeError).toBe(true);
+    };
+
+    for (const row of badIds) {
+      expectRangeError(() => accountFolder(dataDir, row.id));
+      expectRangeError(() => accountHelperFolder(dataDir, row.id));
+      expectRangeError(() => accountOriginalPath(dataDir, row.id, 'item-1'));
+      expectRangeError(() => accountOriginalPath(dataDir, 'acct-1', row.id));
+    }
+
+    const localOrig: ItemOriginal = {
+      kind: 'local',
+      mime_type: 'audio/ogg',
+      filename: 'voice.ogg',
+      size_bytes: 1024,
+    };
+    const remoteOrig: ItemOriginal = {
+      kind: 'remote',
+      url: 'https://provider.test/file/1',
+      mime_type: 'application/pdf',
+    };
+    const upsertLocal: UpsertItemInput = {
+      account_id: 'acct-1',
+      source: 'synthetic-source',
+      external_id: 'ext-1',
+      media_kind: 'audio',
+      original: localOrig,
+    };
+    const upsertClear: UpsertItemInput = {
+      account_id: 'acct-1',
+      source: 'synthetic-source',
+      external_id: 'ext-1',
+      media_kind: 'audio',
+      original: null,
+    };
+    const resShape: UpsertItemResult['original'] = 'local';
+    const pendingShape: PendingWorkItem['original'] = remoteOrig;
+    const journalState: StoreJournalState = { clear_owed_since: null, originals_owed: 0 };
+
+    expect(upsertLocal.original?.kind).toBe('local');
+    expect(upsertClear.original).toBeNull();
+    expect(resShape).toBe('local');
+    expect(pendingShape.kind).toBe('remote');
+    expect(journalState.originals_owed).toBe(0);
   });
 });
 

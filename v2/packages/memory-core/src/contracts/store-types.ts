@@ -86,6 +86,29 @@ export interface UpsertChunkInput {
 }
 
 /**
+ * What the store keeps about an item's original file (L0 Amendment 18). Plumbing for the
+ * extract stage and for release; never returned by a scoped read, a card, a hit or a payload.
+ * 'local': the bytes are in this account's originals folder under the item's id
+ * (accountOriginalPath). No path is stored.
+ * 'remote': the bytes are fetched from `url` through the account's signed http when the
+ * extract stage needs them, and are not kept.
+ */
+export type ItemOriginal =
+  | {
+      readonly kind: 'local';
+      readonly mime_type: string;
+      readonly filename?: string;
+      readonly size_bytes?: number;
+    }
+  | {
+      readonly kind: 'remote';
+      readonly url: string;
+      readonly mime_type: string;
+      readonly filename?: string;
+      readonly size_bytes?: number;
+    };
+
+/**
  * Content-only write input (freeze review section A, L0 Amendments 4, 5 & 7).
  * Callers cannot pass any privacy level, tier_source, judge, or secret-screen fields:
  * the Store computes the item's level inside its single write transaction.
@@ -181,6 +204,8 @@ export interface UpsertItemInput {
   readonly reply_to_external_ids?: readonly string[];
   /** Same member checks as `replaceChunks` hold when chunks ride on `upsertItem` (Amendment 9). */
   readonly chunks?: readonly UpsertChunkInput[];
+  /** undefined: keep what the item has. null: the item has no original from now on. */
+  readonly original?: ItemOriginal | null;
 }
 
 /** Content-free receipt returned by Store item write methods (never returns body_text unscoped). */
@@ -197,6 +222,8 @@ export interface UpsertItemResult {
   readonly chunks_replaced: boolean;
   readonly purged_derived: boolean;
   readonly released_media_sha256s: readonly string[];
+  /** What the item has after this write. null: none, or released by this write. */
+  readonly original: 'local' | 'remote' | null;
 }
 
 /** Judge verdict write (freeze review A.2). Applies only when body_hash matches and tier_source is pending. */
@@ -505,6 +532,8 @@ export interface PendingWorkItem {
   readonly authored_at: number | null;
   readonly saved_at: number;
   readonly priority: boolean;
+  /** Present for stage 'extract' when the item has one. */
+  readonly original?: ItemOriginal;
 }
 
 export interface RecordWorkFailureInput {

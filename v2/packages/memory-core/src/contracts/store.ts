@@ -66,19 +66,23 @@ import type {
 
 export type * from './store-types.ts';
 
-/** What a Secret purge still owes the journal file (L0 Amendment 16). */
+/** What a Secret purge or release still owes the journal file and disk (L0 Amendments 16 & 18). */
 export interface StoreJournalState {
   /**
-   * null: no file in the data folder holds text that a purge removed.
-   * Otherwise the time (epoch ms) since which a clear of the journal file has been owed.
+   * null: no file in the data folder holds text that a purge removed and `originals_owed` is 0.
+   * Otherwise the time (epoch ms) since which a clear of the journal file or owed originals has
+   * been owed.
    */
   readonly clear_owed_since: number | null;
+  /** Local originals a purge or a release still owes the disk. 0 when none. */
+  readonly originals_owed: number;
 }
 
 export interface Store {
   // Lifecycle
   close(): Promise<void>;
   /**
+   * Journal clear (L0 Amendment 16):
    * - A write that makes an item Secret removes its text from every table, index and database page
    *   inside the write transaction. From the commit no read returns it. This never waits.
    * - The old pages may still be in the journal file. The store records that a clear is owed in
@@ -93,6 +97,30 @@ export interface Store {
    * - The store's own reads are single statements run to their end, so inside one engine a clear
    *   follows its write within the longest single read. Only a program outside the engine can keep
    *   it owed.
+   *
+   * Item originals and disk debt (L0 Amendment 18):
+   * - An item's original lives exactly as long as its text may. The one function that removes an
+   *   item's text for good (it becomes Secret by any road: the screen in an item write, the screen
+   *   in `recordExtractResult`, `rescreenItem`, an owner rule; or the item's row is removed) also
+   *   clears its `original` in the same transaction. A write with `original: null` does the same
+   *   for that item.
+   * - The database writes the debt. When a cleared original was `local`, a row naming the account
+   *   and the item is written in that same transaction by the database itself (as the journal's
+   *   debt is), not by a caller that remembers to.
+   * - One function pays it, at the journal's moments. The function that settles the journal also
+   *   removes each owed file, `accountOriginalPath(dataDir, account, item)`, and nothing else on
+   *   disk: a regular file is unlinked, a missing file counts as paid, anything else there (a
+   *   directory, a link) stays owed. It runs wherever the journal's clear runs, and
+   *   `settleJournal()` reports what is left in `originals_owed`. `clear_owed_since` is null only
+   *   when the journal is clear and `originals_owed` is 0. A file that cannot be removed never
+   *   throws and never blocks a write.
+   * - Removal and a new original cannot cross. The removal happens while the store holds its
+   *   write lock. A write that gives an item a `local` original cancels what was owed for that
+   *   item in the same transaction. The caller puts the new file in place only after that write
+   *   commits.
+   * - No scoped read returns `original`. `nextPendingWork('extract')` is the one place it comes
+   *   out.
+   * - A late extract result for an item that is Secret stores no text.
    */
   settleJournal(): Promise<StoreJournalState>;
 
