@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { embedSpaceId, parseModelsYaml } from '../../../packages/models/src/registry.ts';
+import { encodeFloat32Vector } from '../../../proving-ground/archive/util.ts';
+import { writeV1Ledger, writeV1Store } from '../../../proving-ground/archive/v1-writer.ts';
+import { test, withTempDir } from '../../../testkit.ts';
+import { BODY, TIMESTAMP, ledgerRow, storeRows, storeStem } from './reader-door-fixtures.ts';
+import {
+  migrationDoor,
+  paths,
+  realStore,
+  successful,
+  v1VectorModel,
+  watchStore,
+} from './write-door-fixtures.ts';
+import { inspectDb } from './write-store-evidence.ts';
+import * as core from '@olympus/memory-core';
+
+const weights = 'e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c';
+const dimension = 768; // v1's stored vector format
+const epoch = 'fixture-epoch-unrelated-to-v2';
+const vector = encodeFloat32Vector(
+  Float32Array.from({ length: dimension }, (_, i) => (i % 2 ? 0.25 : -0.5)),
+);
+
+function vectorArchive(root: string) {
+  const fixtures = [
+    { id: 'good' },
+    { id: 'other-epoch', epoch: 'other-fixture-epoch' },
+    { id: 'model', modelId: 'made-up-other-vector' },
+    { id: 'provider', provider: 'made-up-provider' },
+    { id: 'backend', backend: 'made-up-backend' },
+    { id: 'dimension', dim: dimension - 1 },
+    { id: 'stale-hash', stale: true },
+    { id: 'missing-input-hash', missingHash: true },
+    { id: 'stored-length', bytes: vector.slice(0, -Float32Array.BYTES_PER_ELEMENT) },
+    { id: 'absent', absent: true },
+  ];
+  // Each case has a separate account and store slot so the same v1 model id can
+  // have different model-table facts, with exactly one changed fact per bad row.
+  for (const [i, fixture] of fixtures.entries()) {
+    const subject = { id: fixture.id, account: 'fixture-account-' + i };
+    const rows = storeRows(subject, BODY + ' ' + fixture.id);
+    const stem = storeStem(root).replace('/1/stores/', `/${i + 1}/stores/`);
+    const piece = rows.chunks[0]!;
+    const modelId = fixture.modelId ?? v1VectorModel;
+    writeV1Store(stem + '.sqlite', {
+      ...rows,
+      chunks: [
+        { ...piece, embedding_input_hash: fixture.missingHash ? null : piece.embedding_input_hash },
+      ],
+      embedding_models: [
+        {
+          model_id: modelId,
+          provider: fixture.provider ?? 'built-in',
+          embedding_backend: fixture.backend ?? 'local',
+          dimension: fixture.dim ?? dimension,
+          embedding_epoch: fixture.epoch ?? epoch,
+          cloud_embedding_eligible: 0,
+          created_at: TIMESTAMP,
+        },
+      ],
+      chunk_embeddings: fixture.absent
+        ? []
+        : [
+            {
+              chunk_pk: piece.chunk_pk,
+              item_pk: piece.item_pk,
+              content_hash: fixture.stale
+                ? 'f'.repeat(piece.content_hash.length)
+                : piece.embedding_input_hash,
+              model_id: modelId,
+              embedding: fixture.bytes ?? vector,
+              embedded_at: TIMESTAMP,
+            },
+          ],
+    });
+    writeV1Ledger(stem + '.tier-ledger.sqlite', { tier_items: [ledgerRow(subject)] });
+  }
+  return fixtures;
+}
+
+for (const policy of ['shipped', 'checksum', 'space'] as const) {
+  test(`Vectors (${policy}): carry unchanged bytes only on four stored facts, pinned weights and matching space`, () =>
+    withTempDir('l14-vectors-', async (dir) => {
+      migrationDoor();
+      const p = paths(dir);
+      const fixtures = vectorArchive(p.root);
+      const file = fileURLToPath(new URL('../../../packages/models/models.yaml', import.meta.url));
+      const shipped = readFileSync(file, 'utf8');
+      assert.ok(shipped.includes(weights));
+      const shippedModelsFile = join(dir, 'shipped.yaml');
+      const modelsFile = join(dir, 'effective.yaml');
+      const shippedText =
+        policy === 'checksum' ? shipped.replace(weights, 'a'.repeat(weights.length)) : shipped;
+      const effectiveText =
+        policy === 'space'
+          ? shippedText.replace(/^(\s*document_prefix:).*$/m, '$1 "made-up prefix "')
+          : shippedText;
+      const shippedSpace = embedSpaceId(parseModelsYaml(shippedText).jobs.embed[0]!);
+      const effectiveSpace = embedSpaceId(parseModelsYaml(effectiveText).jobs.embed[0]!);
+      assert.equal(shippedSpace === effectiveSpace, policy !== 'space');
+      writeFileSync(shippedModelsFile, shippedText);
+      writeFileSync(modelsFile, effectiveText);
+      let activations = 0;
+      const rows = new Map<string, readonly string[]>();
+      const result = await successful(p, {
+        shippedModelsFile,
+        modelsFile,
+        onParityRow: (row) => rows.set(row.v1Id, row.codes),
+        openStore: watchStore((method) => {
+          if (method === 'setActiveIndexVersion') activations++;
+        }),
+      });
+      // The later embed ruling assigns activation to the engine's first start.
+      assert.equal(activations, 0);
+      const data = inspectDb(p.dataDir);
+      const versions = new Set<string>();
+      let carried = 0;
+      for (const fixture of fixtures) {
+        const item = data.items.find((row) => row.external_id === fixture.id);
+        assert.ok(item, fixture.id);
+        const chunks = data.chunks.filter((chunk) => chunk.item_id === item.id);
+        assert.equal(chunks.length, 1, fixture.id);
+        const chunk = chunks[0]!;
+        if (policy === 'shipped' && ['good', 'other-epoch'].includes(fixture.id)) {
+          assert.deepEqual([...(chunk.embedding ?? [])], [...vector], fixture.id);
+          assert.ok(chunk.index_version);
+          versions.add(chunk.index_version);
+          carried++;
+        } else {
+          assert.equal(chunk.embedding, null, fixture.id);
+          const reason =
+            policy === 'space'
+              ? 'embed_space_changed'
+              : policy === 'checksum'
+                ? 'embed_weights_changed'
+                : 'vector_owed';
+          assert.ok(rows.get(fixture.id)?.includes(reason), fixture.id);
+        }
+      }
+      assert.equal(result.counts.carriedVectors, carried);
+      assert.equal(result.counts.owedVectors, fixtures.length - carried);
+      if (policy === 'shipped') {
+        assert.equal(versions.size, 1);
+        assert.equal(result.counts.vectorEpochs[epoch], 1);
+        assert.equal(result.counts.vectorEpochs['other-fixture-epoch'], 1);
+        // Exercise the post-migration handoff once on the same real store.
+        const store = await (await realStore())(p.dataDir, {
+          limits: core.DEFAULT_LIMITS,
+          secretScreen: {
+            rulesVersion: 'fixture',
+            screen: () => ({
+              secret_detected: false,
+              masked_title: null,
+              masked_metadata: null,
+              rules_version: 'fixture',
+            }),
+          },
+        });
+        try {
+          assert.equal(await store.getActiveIndexVersion(), null);
+          const makeIndexVersion = (core as { makeIndexVersion?: (spaceId: string) => string })
+            .makeIndexVersion;
+          assert.equal(
+            typeof makeIndexVersion,
+            'function',
+            'memory-core must export the shared index version maker',
+          );
+          const version = makeIndexVersion!(shippedSpace);
+          assert.deepEqual([...versions], [version]);
+          const { changed, embed_owed } = await store.setActiveIndexVersion(version);
+          assert.equal(changed, true);
+          assert.equal(embed_owed, result.counts.owedVectors);
+        } finally {
+          await store.close();
+        }
+      }
+    }));
+}
