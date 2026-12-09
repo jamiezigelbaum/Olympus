@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEFAULT_LIMITS,
   ModelCallError,
+  type ModelCallOptions,
   type ModelJob,
   type ModelJobInputMap,
   type ModelSpendLedger,
@@ -39,7 +40,7 @@ const answer = {
 const outputTokenPrice = 2;
 export const reservation = answer.max_output_tokens * outputTokenPrice;
 export const usageCost = outputTokenPrice;
-const model = 'fixture-chat';
+export const fixtureModelId = 'fixture-chat';
 const context = limits.ANSWER_CONTEXT_RESERVE_TOKENS * 2;
 
 export const http = {
@@ -81,7 +82,7 @@ export function redirect(res: ServerResponse, location: string) {
 }
 
 export function list(res: ServerResponse, privacy = 'private') {
-  json(res, { data: [{ id: model, type: 'text', model_spec: { privacy } }] });
+  json(res, { data: [{ id: fixtureModelId, type: 'text', model_spec: { privacy } }] });
 }
 
 export function answerWithUsage(res: ServerResponse) {
@@ -96,8 +97,8 @@ export function partialJson(res: ServerResponse, status: number = http.ok) {
   res.write('{"fixture":');
 }
 
-export async function resetAfterHeaders(res: ServerResponse, socket: Socket) {
-  partialJson(res);
+export async function resetAfterHeaders(res: ServerResponse, socket: Socket, write = partialJson) {
+  write(res);
   // Let Bun receive the partial body before closing the connection.
   await delay(Math.min(limits.MODEL_CONNECT_TIMEOUT_MS, limits.MODEL_STREAM_STALL_MS) / 2);
   socket.destroy();
@@ -127,6 +128,7 @@ export async function fixture(
     inputTokenPrice?: number;
     audioPrice?: number;
     imagePrice?: number;
+    maxInputChars?: number;
   } = {},
 ) {
   const rows: SpendRow[] = [];
@@ -167,22 +169,24 @@ export async function fixture(
 models:
   primary:
     provider: venice
-    provider_model_id: ${model}
+    provider_model_id: ${fixtureModelId}
     trust_kind: provider_promise
     context_window: ${context}
     capabilities:
       structured_output: true
       vision: true
     quirks:
+      ${options.maxInputChars === undefined ? '' : `max_input_chars: ${options.maxInputChars}`}
       pricing_microusd_per_1m_in: ${tokensPerMillion * (options.inputTokenPrice ?? 0)}
       pricing_microusd_per_1m_out: ${tokensPerMillion * outputTokenPrice}
       pricing_microusd_per_audio_second: ${options.audioPrice ?? 0}
       pricing_microusd_per_image: ${options.imagePrice ?? 0}
   backup:
     provider: server
-    provider_model_id: ${model}
+    provider_model_id: ${fixtureModelId}
     trust_kind: provider_promise
     context_window: ${context}
+    ${options.maxInputChars === undefined ? '' : `quirks: { max_input_chars: ${options.maxInputChars} }`}
 jobs:
   sort: [primary]
   answer: [primary, backup]
@@ -190,12 +194,17 @@ jobs:
   transcribe: [primary]
   see: [primary]
 `);
-  function router(withBackup: boolean, probeUnsupportedHttpJob = false) {
+  function router(withBackup: boolean, probeUnsupportedHttpJob = false, noEntries = false) {
     return createModelRouter({
       // Exercise run's refusal directly using an externally assembled registry.
-      registry: probeUnsupportedHttpJob
-        ? { ...registry, jobs: { ...registry.jobs, embed: registry.jobs.answer } }
-        : registry,
+      registry: {
+        ...registry,
+        jobs: noEntries
+          ? { sort: [], answer: [], embed: [], rerank: [], transcribe: [], see: [] }
+          : probeUnsupportedHttpJob
+            ? { ...registry.jobs, embed: registry.jobs.answer }
+            : registry.jobs,
+      },
       providers: [
         createVeniceProvider({
           baseUrl: primary.baseUrl,
@@ -222,9 +231,21 @@ jobs:
     rows,
     traffic,
     run,
-    runJob<J extends ModelJob>(job: J, input: ModelJobInputMap[J]) {
-      const target = job === 'embed' ? unsupported : routed;
-      return target.run(job, input).catch(typedError);
+    runJob<J extends ModelJob>(
+      job: J,
+      input: ModelJobInputMap[J],
+      options?: ModelCallOptions,
+      route: 'normal' | 'primary' | 'empty' = 'normal',
+    ) {
+      const target =
+        route === 'empty'
+          ? router(true, false, true)
+          : route === 'primary'
+            ? router(false)
+            : job === 'embed'
+              ? unsupported
+              : routed;
+      return target.run(job, input, options).catch(typedError);
     },
     runWithoutEntry() {
       return routed.run('embed', { items: [] }).catch(typedError);

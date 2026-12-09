@@ -7,6 +7,7 @@
 // sort reasons are listed categories — ModelRouter.run('sort'), loopback HTTP
 // Tinfoil decisions encode the same sort job — ModelRouter.run('sort'), loopback HTTP
 // sort decode failures carry no reply text — ModelRouter.run('sort'), loopback HTTP
+// sort decode failures name undecided item indices — ModelRouter.run('sort'), loopback HTTP
 // shipped sort excludes the decisions model — loadModelsRegistry()
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -357,7 +358,7 @@ test('must-hold: one bad sort entry leaves the others intact', async () => {
 });
 
 test('must-hold: sort reasons are listed categories', async () => {
-  const { models, runSort, server } = await sortFixture();
+  const { models, decisions, runSort, server } = await sortFixture();
   try {
     const categories = [...JUDGE_CATEGORIES, 'The sender wrote something only the judge saw.'];
     const reasons = [];
@@ -367,7 +368,15 @@ test('must-hold: sort reasons are listed categories', async () => {
       const result = await runSort(models, input, chat(reply([secure])));
       reasons.push(result instanceof ModelCallError ? result.kind : result[0]?.reason);
     }
-    expect(reasons).toEqual([...JUDGE_CATEGORIES, 'other']);
+    const choices = [
+      [privateChoice, secureChoice],
+      [privateChoice, { ...secureChoice, probability: 1 }],
+    ];
+    for (const probabilities of choices) {
+      const result = await runSort(decisions, input, decision(probabilities));
+      reasons.push(result instanceof ModelCallError ? result.kind : result[0]?.reason);
+    }
+    expect(reasons).toEqual([...JUDGE_CATEGORIES, 'other', 'other', 'other']);
   } finally {
     await server.close();
   }
@@ -509,7 +518,7 @@ test('must-hold: sort decode failures carry no reply text', async () => {
         indexMissing:
           result instanceof ModelCallError &&
           fixture.name.endsWith('text verdict tier') &&
-          !texts.some((text) => /\bindex\s+1\b/i.test(text)),
+          !texts.some((text) => /\bindex\s+0\b/i.test(text)),
         echoesCanary: texts.some((text) => text.includes(canary)),
       });
     }
@@ -521,6 +530,63 @@ test('must-hold: sort decode failures carry no reply text', async () => {
       return kind !== 'bad_output' && kind !== 'omitted';
     });
     if (wrongKinds.length > 0) fail(JSON.stringify(wrongKinds));
+  } finally {
+    await server.close();
+  }
+});
+
+test('must-hold: sort decode failures name undecided item indices', async () => {
+  const { models, decisions, runSort, server } = await sortFixture();
+  try {
+    const cases = [
+      {
+        name: 'one-item decisions, malformed JSON',
+        router: decisions,
+        supplied: input,
+        body: '{',
+        sse: false,
+        indices: [0],
+      },
+      {
+        name: 'one-item decisions, missing probability',
+        router: decisions,
+        supplied: input,
+        body: decision([privateChoice]),
+        sse: false,
+        indices: [0],
+      },
+      {
+        name: 'batch text, missing chat envelope',
+        router: models,
+        supplied: batch,
+        body: '{}',
+        sse: false,
+        indices: [0, 1],
+      },
+      {
+        name: 'batch text, malformed stream event',
+        router: models,
+        supplied: batch,
+        body: 'data: {\n\n',
+        sse: true,
+        indices: [0, 1],
+      },
+    ];
+    const actual = [];
+    for (const { name, router, supplied, body, sse } of cases) {
+      const result = await runSort(router, supplied, body, sse);
+      if (!(result instanceof ModelCallError)) fail(`${name}: expected a decode failure`);
+      // These indices refer to input positions, independent of the items' window indices.
+      const positions =
+        result.message.match(
+          /\b(?:index|indices|indexes)\b[^\d]*(\d+(?:(?:\s*[,;&]\s*|\s+and\s+)(?:index\s+)?\d+)*)/gi,
+        ) ?? [];
+      const indices = positions.flatMap((part) => (part.match(/\d+/g) ?? []).map(Number));
+      actual.push({ name, kind: result.kind, indices });
+    }
+    expect(actual).toEqual(
+      cases.map(({ name, indices }) => ({ name, kind: 'bad_output', indices })),
+    );
   } finally {
     await server.close();
   }
