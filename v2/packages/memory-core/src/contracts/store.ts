@@ -176,13 +176,19 @@ export interface Store {
    */
   rescreenItem(itemId: string): Promise<RescreenItemResult>;
 
-  // Scoped reads (R15, freeze review D, L0 Amendments 24 & 26):
+  // Scoped reads (R15, freeze review D, L0 Amendments 24, 26 & 30):
   // - Every method taking a `ReadScope` calls `assertMintedReadScope(scope)` first.
   // - One predicate decides whether a row's content is withheld, and every method that takes a
-  //   `ReadScope` uses it: a row above Private is returned with its content only if
-  //   `scope.maxLevel >= row.tier` and, when `scope.secureUnits` is present,
-  //   `scope.secureUnits.has(secureUnitKey(row))`. Every other row above Private is returned
-  //   byte-identical to what a Private scope returns for it, and every count in the result agrees.
+  //   `ReadScope` uses it. For a metadata scope (`scope.metadataOnly === true`), the predicate
+  //   answers "withheld" first, for every row, a Private one too. Otherwise, a row above Private
+  //   is returned with its content only if `scope.maxLevel >= row.tier` and, when
+  //   `scope.secureUnits` is present, `scope.secureUnits.has(secureUnitKey(row))`. Every other row
+  //   above Private is returned byte-identical to what a Private scope returns for it, and every
+  //   count in the result agrees.
+  // - Content is `body_text`, a chunk's `text` and `heading`, and every snippet. Under a metadata
+  //   scope each comes back as it does for a withheld row, `content_withheld` is true on every
+  //   row, and every other field, every count, the order and every cursor are what a Private scope
+  //   returns for the same call. The statement reads no text: text is never read and then dropped.
   // - The level is read in the same statement as the content.
   // - Every scoped read is bounded by a named limit. A set of items that a caller returns, counts
   //   or groups is selected by one read that takes the scope, the filter and the query together
