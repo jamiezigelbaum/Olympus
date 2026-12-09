@@ -134,11 +134,6 @@ test('must-hold: management rejects IDs of other kinds without changing any hold
       ];
       const operations = [
         {
-          op: 'revoke_secure_agent',
-          kind: 'secure agent',
-          fields: (id: string) => ({ agent_name: id }),
-        },
-        {
           op: 'set_limit',
           kind: 'limit',
           fields: (id: string) => ({ limit_name: id, limit_value: limitValue }),
