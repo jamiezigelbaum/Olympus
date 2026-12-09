@@ -28,6 +28,7 @@ import { registerStorePagingConformance } from './store-paging.ts';
 import { registerStoreRuleChangesConformance } from './store-rule-changes.ts';
 import { registerStoreScopeDurabilityConformance } from './store-scope-durability.ts';
 import { registerStoreScopeUnitsConformance } from './store-scope-units.ts';
+import { registerStoreSearchDoorConformance } from './store-search-door.ts';
 import { registerStoreSecretScreenConformance } from './store-secret-screen.ts';
 import {
   assertStoreModuleExports,
@@ -312,5 +313,6 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     registerStoreRuleChangesConformance(shared);
     registerStoreActiveIndexConformance(shared);
     registerStoreIdentitiesConformance(shared);
+    registerStoreSearchDoorConformance(shared);
   });
 }

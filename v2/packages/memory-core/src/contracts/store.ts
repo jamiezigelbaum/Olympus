@@ -9,11 +9,9 @@ import type {
   ChangeActor,
   Chunk,
   Conversation,
-  ConversationCard,
   CountBucket,
   DisambiguationCandidate,
   Folder,
-  FolderCard,
   Identity,
   ItemFilter,
   ListGroupBy,
@@ -54,9 +52,15 @@ import type {
   StoreFtsQuery,
   StoreFtsResult,
   StoreListConversationsQuery,
+  StoreListConversationsResult,
   StoreListFoldersQuery,
+  StoreListFoldersResult,
   StoreListItemsQuery,
   StoreListItemsResult,
+  StoreSearchCount,
+  StoreSearchCountQuery,
+  StoreTitleQuery,
+  StoreTitleResult,
   StoreVectorQuery,
   StoreVectorResult,
   UpsertAccountInput,
@@ -172,7 +176,7 @@ export interface Store {
    */
   rescreenItem(itemId: string): Promise<RescreenItemResult>;
 
-  // Scoped reads (R15, freeze review D, L0 Amendment 24):
+  // Scoped reads (R15, freeze review D, L0 Amendments 24 & 26):
   // - Every method taking a `ReadScope` calls `assertMintedReadScope(scope)` first.
   // - One predicate decides whether a row's content is withheld, and every method that takes a
   //   `ReadScope` uses it: a row above Private is returned with its content only if
@@ -180,16 +184,17 @@ export interface Store {
   //   `scope.secureUnits.has(secureUnitKey(row))`. Every other row above Private is returned
   //   byte-identical to what a Private scope returns for it, and every count in the result agrees.
   // - The level is read in the same statement as the content.
+  // - Every scoped read is bounded by a named limit. A set of items that a caller returns, counts
+  //   or groups is selected by one read that takes the scope, the filter and the query together
+  //   (L0 Amendment 26).
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
   getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]>;
   listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult>;
-  /** Returns live, non-Secret item IDs matching `filter`. */
-  listMatchingItemIds(scope: ReadScope, filter?: ItemFilter): Promise<ReadonlySet<string>>;
   listConversations(
     scope: ReadScope,
     query: StoreListConversationsQuery,
-  ): Promise<readonly ConversationCard[]>;
-  listFolders(scope: ReadScope, query: StoreListFoldersQuery): Promise<readonly FolderCard[]>;
+  ): Promise<StoreListConversationsResult>;
+  listFolders(scope: ReadScope, query: StoreListFoldersQuery): Promise<StoreListFoldersResult>;
   countItems(
     scope: ReadScope,
     filter: ItemFilter,
@@ -204,6 +209,24 @@ export interface Store {
   getChunksForItem(scope: ReadScope, itemId: string): Promise<readonly Chunk[]>;
   searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult>;
   searchVectors(scope: ReadScope, query: StoreVectorQuery): Promise<StoreVectorResult>;
+  /**
+   * Items found by name (L0 Amendment 26). An item matches when every word of the query is in
+   * its title, or every word is in the name or path of one folder that holds it; case and
+   * accents do not matter, and a word may be part of a longer one. The scope's check, the
+   * filter and the match are one statement. Live items only; a Secret item is never matched.
+   * A title is metadata, so a hit comes back at any minted scope. This is how a file held by
+   * name only is found by its name, kind, date and place.
+   */
+  searchTitles(scope: ReadScope, query: StoreTitleQuery): Promise<StoreTitleResult>;
+  /**
+   * How many items match a search, and how they group (L0 Amendment 26). An item matches when
+   * `searchFts` or `searchTitles` would match it under the same filter, and it counts once.
+   * Items whose text the scope withholds are counted; Secret items never. Each number is exact
+   * below TOTAL_MATCHING_CAP and the cap's sentinel from there. Each facet lists at most
+   * LIST_MAX_LIMIT buckets, largest first. One function builds the match for the two searches
+   * and for this count.
+   */
+  countSearchMatches(scope: ReadScope, query: StoreSearchCountQuery): Promise<StoreSearchCount>;
   searchNames(
     scope: ReadScope,
     query: string,

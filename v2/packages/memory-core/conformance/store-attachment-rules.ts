@@ -165,18 +165,37 @@ export function registerStoreAttachmentRulesConformance(helpers: StoreAttachment
         expect(afterPdfSec?.body_text).toBe(INVOICE_CANARY);
         expect(afterPdfSec?.content_withheld).toBe(false);
 
-        const underTax = await reader.listMatchingItemIds(privateScope, { folder: 'Tax' });
+        const underTax = new Set(
+          (
+            await reader.listItems(privateScope, {
+              filter: { folder: 'Tax' },
+              limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+            })
+          ).items.map((i) => i.id),
+        );
         expect(underTax.has(email.item_id)).toBe(true);
         expect(underTax.has(pdfFollowing.item_id)).toBe(true);
         expect(underTax.has(attWithOwn.item_id)).toBe(false);
 
-        const underInbox = await reader.listMatchingItemIds(privateScope, { folder: 'Inbox' });
+        const underInbox = new Set(
+          (
+            await reader.listItems(privateScope, {
+              filter: { folder: 'Inbox' },
+              limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+            })
+          ).items.map((i) => i.id),
+        );
         expect(underInbox.has(email.item_id)).toBe(false);
         expect(underInbox.has(pdfFollowing.item_id)).toBe(false);
 
-        const inMovedConv = await reader.listMatchingItemIds(privateScope, {
-          conversation_id: convMoved.id,
-        });
+        const inMovedConv = new Set(
+          (
+            await reader.listItems(privateScope, {
+              filter: { conversation_id: convMoved.id },
+              limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+            })
+          ).items.map((i) => i.id),
+        );
         expect(inMovedConv.has(email.item_id)).toBe(true);
         expect(inMovedConv.has(pdfFollowing.item_id)).toBe(true);
         expect(inMovedConv.has(attWithOwn.item_id)).toBe(false);

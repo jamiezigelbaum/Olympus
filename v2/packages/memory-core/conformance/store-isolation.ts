@@ -575,8 +575,8 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
           expect(privVecMixed!.content_withheld).toBe(true);
           expect(privVecMixed!.score).toBeGreaterThan(0.9);
           expect('text' in privVecMixed!).toBe(false);
-          expect('snippet' in privVecMixed!).toBe(false);
-          expect('heading' in privVecMixed!).toBe(false);
+          expect(privVecMixed!.snippet).toBeNull();
+          expect(privVecMixed!.heading).toBeNull();
 
           const privVecPure = await store.searchVectors(privateScope, {
             vector: VEC_SURVIVOR,

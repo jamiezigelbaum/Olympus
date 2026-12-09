@@ -180,22 +180,6 @@ const SCOPED_METHOD_SPECS: Record<ScopedStoreMethodName, ScopedMethodSpec> = {
     callWithForged: (store, forged) => store.listItems(forged, { limit: 10 }),
   },
 
-  listMatchingItemIds: {
-    async verify({ store, priv, sec, scopeS, scopeEmpty, scopeFull, raised }) {
-      const [rPriv, rSec, rS, rEmpty] = await Promise.all([
-        store.listMatchingItemIds(priv),
-        store.listMatchingItemIds(sec),
-        store.listMatchingItemIds(scopeS),
-        store.listMatchingItemIds(scopeEmpty),
-      ]);
-      expectByteIdentical(rEmpty, rPriv);
-      expectByteIdentical(rS, rPriv);
-      expectByteIdentical(rS, rSec);
-      if (!raised) expectByteIdentical(await store.listMatchingItemIds(scopeFull), rSec);
-    },
-    callWithForged: (store, forged) => store.listMatchingItemIds(forged),
-  },
-
   listConversations: {
     async verify({ store, priv, sec, scopeS, scopeEmpty, scopeFull, raised }) {
       const query = { limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT };
@@ -375,14 +359,57 @@ const SCOPED_METHOD_SPECS: Record<ScopedStoreMethodName, ScopedMethodSpec> = {
         if (hit.tier > LEVEL_PRIVATE && !fx.allowedSetS.has(unit)) {
           expectByteIdentical(hit, privByChunk.get(hit.chunk_id));
           expect(hit.content_withheld).toBe(true);
+          expect(hit.snippet).toBeNull();
+          expect(hit.heading).toBeNull();
         } else {
           expectByteIdentical(hit, secByChunk.get(hit.chunk_id));
           expect(hit.content_withheld).toBe(false);
+          expect(hit.snippet).not.toBeNull();
         }
+      }
+      const serialized = JSON.stringify(rS);
+      for (const canary of fx.outOfSCanaries) expect(serialized).not.toContain(canary);
+      if (raised) {
+        for (const canary of fx.raisedCanaries) expect(serialized).not.toContain(canary);
       }
     },
     callWithForged: (store, forged) =>
       store.searchVectors(forged, { vector: QUERY_VEC, limit: 10 }),
+  },
+
+  searchTitles: {
+    async verify({ store, priv, sec, scopeS, scopeEmpty, scopeFull, raised }) {
+      const query = { query: 'A24', limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT };
+      const [rPriv, rSec, rS, rEmpty] = await Promise.all([
+        store.searchTitles(priv, query),
+        store.searchTitles(sec, query),
+        store.searchTitles(scopeS, query),
+        store.searchTitles(scopeEmpty, query),
+      ]);
+      expectByteIdentical(rEmpty, rPriv);
+      expectByteIdentical(rS, rPriv);
+      expectByteIdentical(rS, rSec);
+      if (!raised) expectByteIdentical(await store.searchTitles(scopeFull, query), rSec);
+    },
+    callWithForged: (store, forged) => store.searchTitles(forged, { query: 'A24', limit: 10 }),
+  },
+
+  countSearchMatches: {
+    async verify({ store, priv, sec, scopeS, scopeEmpty, scopeFull, raised }) {
+      const query = { query: SHARED_FTS_TOKEN };
+      const [rPriv, rSec, rS, rEmpty] = await Promise.all([
+        store.countSearchMatches(priv, query),
+        store.countSearchMatches(sec, query),
+        store.countSearchMatches(scopeS, query),
+        store.countSearchMatches(scopeEmpty, query),
+      ]);
+      expectByteIdentical(rEmpty, rPriv);
+      expectByteIdentical(rS, rPriv);
+      expectByteIdentical(rS, rSec);
+      if (!raised) expectByteIdentical(await store.countSearchMatches(scopeFull, query), rSec);
+    },
+    callWithForged: (store, forged) =>
+      store.countSearchMatches(forged, { query: SHARED_FTS_TOKEN }),
   },
 
   searchNames: {

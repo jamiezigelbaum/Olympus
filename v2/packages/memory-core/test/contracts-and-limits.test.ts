@@ -470,7 +470,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
-    expect(STORE_CONTRACT_METHODS).toHaveLength(57);
+    expect(STORE_CONTRACT_METHODS).toHaveLength(58);
     expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
@@ -781,8 +781,12 @@ describe('L0 memory-core contracts, types, and limits', () => {
         item_id: 'i1',
         chunk_id: 'c1',
         score: 0.99,
+        start_char: 0,
+        end_char: 5,
+        heading: null,
         tier: LEVEL_SECURE,
         content_withheld: true,
+        snippet: null,
       };
       const vecRes: StoreVectorResult = { hits: [vecHit] };
       const ruleInput: UpsertOwnerRuleInput = {
@@ -1280,9 +1284,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
       expect(() => assertMintedReadScope(forged)).toThrow('Unminted');
     }
 
-    // Scoped method extraction from contracts/store.ts finds all 15 ReadScope methods.
+    // Scoped method extraction from contracts/store.ts finds all 16 ReadScope methods.
     const scopedMethods = extractScopedStoreMethods();
-    expect(scopedMethods).toHaveLength(15);
+    expect(scopedMethods).toHaveLength(16);
     expect(scopedMethods).toContain('getItem');
     expect(scopedMethods).toContain('listItems');
     expect(scopedMethods).toContain('searchFts');

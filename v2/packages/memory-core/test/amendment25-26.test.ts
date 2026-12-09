@@ -3,13 +3,23 @@
 
 import { describe, expect, test } from '../../../testkit.ts';
 import {
+  LEVEL_PRIVATE,
   STRONG_IDENTITY_KINDS,
   isStrongIdentityKind,
   type IdentityKey,
   type JoinPeopleResult,
   type NextPendingWorkOptions,
   type QueueDeps,
+  type ScopedItem,
   type Store,
+  type StoreListConversationsResult,
+  type StoreListFoldersResult,
+  type StoreSearchCount,
+  type StoreSearchCountQuery,
+  type StoreTitleHit,
+  type StoreTitleQuery,
+  type StoreTitleResult,
+  type StoreVectorHit,
   type StoreVectorQuery,
   type VerbsDeps,
 } from '../src/index.ts';
@@ -74,5 +84,59 @@ describe('L0 Amendments 25 & 26 contracts', () => {
     expect(joinRef).toBeUndefined();
     expect(STORE_CONTRACT_METHODS).toContain('findIdentity');
     expect(STORE_CONTRACT_METHODS).toContain('joinPeople');
+  });
+
+  test('Amendment 26 (store side): searchTitles, countSearchMatches, paged lists, vector hit snippet/offsets, ScopedItem.names_only, no listMatchingItemIds', () => {
+    type NoListMatchingIds = 'listMatchingItemIds' extends keyof Store ? never : true;
+    type ListConvsPaged =
+      ReturnType<Store['listConversations']> extends Promise<StoreListConversationsResult>
+        ? true
+        : never;
+    type ListFoldersPaged =
+      ReturnType<Store['listFolders']> extends Promise<StoreListFoldersResult> ? true : never;
+    type SearchTitlesOk =
+      ReturnType<Store['searchTitles']> extends Promise<StoreTitleResult> ? true : never;
+    type CountMatchesOk =
+      ReturnType<Store['countSearchMatches']> extends Promise<StoreSearchCount> ? true : never;
+    type ScopedNamesOnlyOk = ScopedItem['names_only'] extends boolean ? true : never;
+
+    const checks: readonly [
+      NoListMatchingIds,
+      ListConvsPaged,
+      ListFoldersPaged,
+      SearchTitlesOk,
+      CountMatchesOk,
+      ScopedNamesOnlyOk,
+    ] = [true, true, true, true, true, true];
+    expect(checks.every(Boolean)).toBe(true);
+
+    const titleQuery: StoreTitleQuery = { query: 'budget', limit: 20 };
+    const titleHit: StoreTitleHit = { item_id: 'i1', rank: 1 };
+    const titleRes: StoreTitleResult = { hits: [titleHit] };
+    const countQuery: StoreSearchCountQuery = { query: 'budget' };
+    const countRes: StoreSearchCount = {
+      total_matching: 1,
+      facets: { by_source: [], by_year: [], by_person: [], by_folder: [] },
+    };
+    const vecHit: StoreVectorHit = {
+      item_id: 'i1',
+      chunk_id: 'c1',
+      score: 0.9,
+      start_char: 0,
+      end_char: 10,
+      heading: 'Intro',
+      tier: LEVEL_PRIVATE,
+      content_withheld: false,
+      snippet: 'Budget 2026',
+    };
+
+    expect(titleQuery.limit).toBe(20);
+    expect(titleRes.hits).toHaveLength(1);
+    expect(countQuery.query).toBe('budget');
+    expect(countRes.total_matching).toBe(1);
+    expect(vecHit.snippet).toBe('Budget 2026');
+    expect(STORE_CONTRACT_METHODS).not.toContain('listMatchingItemIds');
+    expect(STORE_CONTRACT_METHODS).toContain('searchTitles');
+    expect(STORE_CONTRACT_METHODS).toContain('countSearchMatches');
   });
 });

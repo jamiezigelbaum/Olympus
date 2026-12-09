@@ -59,14 +59,14 @@ export function registerStoreFoldersConformance(helpers: StoreCoreHelpers): void
             await settlePrivateViaJudge(store, res.item_id, hash);
           }
 
-          const folders = await store.listFolders(scope, {
+          const foldersRes = await store.listFolders(scope, {
             filter: { media_kind: 'video' },
             limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
           });
-          const childCard = folders.find((f) => f.folder_id === childFolder.id);
+          const childCard = foldersRes.folders.find((f) => f.folder_id === childFolder.id);
           expect(childCard).toBeDefined();
           expect(childCard?.item_count).toBe(2);
-          expect(folders.some((f) => f.folder_id === parentFolder.id)).toBe(false);
+          expect(foldersRes.folders.some((f) => f.folder_id === parentFolder.id)).toBe(false);
 
           const counted = await store.countItems(scope, { media_kind: 'video' }, 'folder');
           expect(counted.exact_count).toBe(2);
