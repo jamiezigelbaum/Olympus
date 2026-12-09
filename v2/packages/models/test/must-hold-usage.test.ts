@@ -11,14 +11,12 @@ import {
   type ModelSpendReport,
 } from '@olympus/memory-core';
 import { expect, fail, test, withTempDir } from '../../../testkit.ts';
-import { makeSyntheticPcmWav } from './helpers.ts';
+import { judgeVerdict, makeSyntheticPcmWav } from './helpers.ts';
 import { bucket, finishStream, fixture, http, json } from './must-hold-endings-fixture.ts';
 
 const itemId = 'fixture-item';
 const text = 'Synthetic reply';
-const verdicts = [
-  { i: 1, category: 'work', ownRecord: false, privateKind: 'none', confidence: 1, tier: 'private' },
-];
+const verdicts = [judgeVerdict];
 const choices = (content: string) => ({ choices: [{ message: { content } }] });
 const deltas = (content: string) => ({ choices: [{ delta: { content } }] });
 const rank = { results: [{ index: 0, relevance_score: 1 }] };

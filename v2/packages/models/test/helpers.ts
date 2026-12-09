@@ -57,14 +57,14 @@ export async function startFakeModelServer(handler?: FakeRouteHandler): Promise<
   };
 }
 
-// The carried judge requires all six fields on each verdict.
+// An ordinary item in the carried judge's Amendment 52 reply format.
 export const judgeVerdict = {
   i: 1,
   category: 'work',
   ownRecord: false,
-  privateKind: 'none',
+  secureKind: 'none',
   confidence: 1,
-  tier: 'per' + 'sonal',
+  tier: 'private',
 };
 
 export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse): void {
