@@ -551,9 +551,35 @@ export interface RecordSpendingInput {
   readonly units?: number;
 }
 
+/** What a Secret purge still owes the journal file (L0 Amendment 16). */
+export interface StoreJournalState {
+  /**
+   * null: no file in the data folder holds text that a purge removed.
+   * Otherwise the time (epoch ms) since which a clear of the journal file has been owed.
+   */
+  readonly clear_owed_since: number | null;
+}
+
 export interface Store {
   // Lifecycle
   close(): Promise<void>;
+  /**
+   * - A write that makes an item Secret removes its text from every table, index and database page
+   *   inside the write transaction. From the commit no read returns it. This never waits.
+   * - The old pages may still be in the journal file. The store records that a clear is owed in
+   *   the same transaction, truncates the journal in one function that reads the checkpoint's own
+   *   answer, and counts the clear as done only when that answer says the checkpoint was not
+   *   blocked and the journal is empty.
+   * - The store tries the clear after the write that owes it (waiting as any write waits), after
+   *   every later write while it is owed (without waiting), when a store is opened for writing, at
+   *   `close()`, and in this method (waiting). A read-only store never tries; this method then
+   *   only reports.
+   * - This method returns what is still owed. It never throws for a blocked clear.
+   * - The store's own reads are single statements run to their end, so inside one engine a clear
+   *   follows its write within the longest single read. Only a program outside the engine can keep
+   *   it owed.
+   */
+  settleJournal(): Promise<StoreJournalState>;
 
   // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A,
   // L0 Amendments 4, 5 & 7). See `UpsertItemInput` for the edit-write, parts-only, and
@@ -587,7 +613,8 @@ export interface Store {
   /**
    * Re-runs the Store's in-transaction secret screen on an existing item's stored title, body, and metadata.
    * On a hit, promotes the item to Secret (`tier_source: 'secret_screen'`), masks title/metadata, clears
-   * `body_text`, and physically purges chunks, FTS rows, and chunk embeddings (`purged_derived: true`).
+   * `body_text`, and purges chunks, FTS rows, and chunk embeddings from the tables, the indexes and the
+   * database pages (`purged_derived: true`); the journal file follows by the rules above.
    * On a clean result, preserves existing `tier`/`tier_source` and updates `screened_hash`.
    * Returns `applied: false` when the item does not exist, is deleted, or is already Secret.
    * Called by the queue for `nextPendingWork('screen')`; a rules update forces a rescreen by clearing
