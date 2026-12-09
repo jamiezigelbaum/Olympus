@@ -1,0 +1,113 @@
+# Rsync filter rules for copying Sparta's Olympus v1 data root to proving ground.
+# Usage (after stopping olympus-worker.service on Sparta):
+#   rsync -aH --info=progress2 --filter='merge copy-filter.rsync' \
+#     ~/.local/share/openclaw/olympus/ ~/olympus-prof/m0-copy/
+# Then separately copy ONLY privacy.json and tier-rules.json:
+#   mkdir -p ~/olympus-prof/m0-copy/olympus-config
+#   cp -p ~/.olympus/privacy.json ~/.olympus/tier-rules.json ~/olympus-prof/m0-copy/olympus-config/
+#   (On receipted standalone Linux, source those two files from ~/.config/olympus/ instead.)
+
+# --- 1. HARD EXCLUDES: sign-ins, sessions, pairings, keys ---
+- /connect-relay/
+- /credential-broker-state.json*
+- /remote-connections.sqlite*
+- /sources/*/*/session/
+- /sources/whatsapp.personal.messages/*/raw/whatsapp/session.db*
+- /sources/whatsapp.personal.messages/*/raw/whatsapp/qr.*
+- /whatsapp-live/session.db*
+- /whatsapp-live/qr.*
+- /telegram/
+
+# --- 2. HARD EXCLUDES: locks, sockets, runtime, logs, scratch ---
+- /engine/
+- /engine-run/
+- /backup-staging/
+- /.trash/
+- /extraction-spool/
+- /sources/*/*/raw/extraction-spool/
+- /sources/*/*/raw/telegram-gateway/
+- /sources/*/*/raw/telegram-spool-drain/
+- /sources/*/*/raw/watch/
+- /sources/*/*/raw/evernote-pass.json
+- /sources/*/*/raw/archive-import-requests.json
+- /sources/*/*/raw/telegram-spool/.capture-*
+- /sources/*/*/raw/whatsapp/spool/capture-status.json
+- /sources/*/*/stores/*.embedding-sweep-idle.json
+- /sources/*/*/stores/*.pre-schema-*.bak*
+- /sources/*/*/stores/*.embedding-prefilter*
+- /media-cache/*.refs/
+- /models/built-in-reasoning/
+- /models/built-in-transcription/
+- **/*.lock
+- **/*.lock.db
+- **/*.lock.db-*
+- **/*.sock
+- **/*.tmp
+- **/*.partial
+- /tier-migration/
+- /app-release-log.sqlite*
+- /waiting-private-questions.sqlite*
+- /source-dashboard.sqlite*
+- /source-scheduler.sqlite*
+- /source-watches.sqlite*
+- /connection-requests.json*
+- /*-index.sqlite*
+- /*.jsonl
+- /boot-progress.json
+- /front-progress.json
+- /engine-heartbeat.json*
+- /engine-background-status.json
+- /source-status-snapshot.json
+- /source-ingestion-doctor-state.json
+- /upgrade-in-flight.json
+- /limits.json
+- /judge-*.json
+- /judge-*.sqlite*
+- /deep-read-pace.json
+- /tier-sniffer-budget.json
+- /tinfoil-*
+- /*-daily-request-budget.json*
+- /local-files/
+
+# --- 3. ALLOWLIST INCLUDES ---
++ /registry.json
++ /people-index.sqlite*
++ /file-extraction-jobs.sqlite*
++ /x-bookmarks-api-usage.sqlite*
++ /*connector-store.sqlite*
++ /*.tier-ledger.sqlite*
++ /*.tier-sniffer.sqlite*
++ /*.secret-locations.sqlite*
++ /reflect-notes.sqlite*
++ /roam-notes.sqlite*
++ /media-cache/
++ /media-cache/*.jpg
++ /models/
++ /models/built-in-embedding/***
++ /sources/
++ /sources/*/
++ /sources/*/*/
++ /sources/*/*/stores/
++ /sources/*/*/stores/*.sqlite
++ /sources/*/*/stores/*.sqlite-wal
++ /sources/*/*/stores/*.sqlite-shm
++ /sources/*/*/stores/*.sqlite-journal
++ /sources/*/*/stores/*.tier-ledger.sqlite*
++ /sources/*/*/stores/*.tier-sniffer.sqlite*
++ /sources/*/*/stores/*.secret-locations.sqlite*
++ /sources/*/*/raw/
++ /sources/telegram.messages/*/raw/telegram-spool/
++ /sources/telegram.messages/*/raw/telegram-spool/*.jsonl
++ /sources/telegram.messages/*/raw/telegram-spool/media/***
++ /sources/whatsapp.personal.messages/*/raw/whatsapp/
++ /sources/whatsapp.personal.messages/*/raw/whatsapp/spool/
++ /sources/whatsapp.personal.messages/*/raw/whatsapp/spool/*.jsonl
++ /sources/whatsapp.personal.messages/*/raw/whatsapp/media/***
++ /sources/whatsapp.personal.messages/*/raw/whatsapp/history-pending/***
++ /sources/archive.imports/*/raw/archive-imports.json
++ /sources/archive.imports/*/raw/archive-media-bindings.sqlite*
++ /sources/archive.imports/*/raw/archive-staging/***
++ /sources/x.bookmarks/*/raw/x-reconcile.sqlite*
+
+# --- 4. DEFAULT DENY EVERYTHING ELSE ---
+- *
