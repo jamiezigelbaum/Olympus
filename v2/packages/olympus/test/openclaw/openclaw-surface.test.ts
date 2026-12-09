@@ -646,5 +646,30 @@ describe('OpenClaw surface: call_id polling, Amendment 9 withheld search hits, e
         installFacts: { ...baseFacts, env: { [ENV_PORT]: 'not-a-port' } },
       }).register(badEnvHost.api),
     ).toThrow();
+
+    // Reserved v1 tunnel port 28090 is also refused via OLYMPUS_PORT, string port, and baseUrl.
+    const reservedEnvHost = createCodexRuntimeHost();
+    expect(() =>
+      createOpenClawPlugin({
+        fetchImpl: probeFetch,
+        installFacts: { ...baseFacts, env: { [ENV_PORT]: '28090' } },
+      }).register(reservedEnvHost.api),
+    ).toThrow(/\bOLYMPUS_PORT\b/i);
+
+    const reservedStringPortHost = createCodexRuntimeHost({ pluginConfig: { port: '28090' } });
+    expect(() =>
+      createOpenClawPlugin({ fetchImpl: probeFetch, installFacts: baseFacts }).register(
+        reservedStringPortHost.api,
+      ),
+    ).toThrow(/\bport\b/i);
+
+    const reservedBaseUrlHost = createCodexRuntimeHost({
+      pluginConfig: { baseUrl: 'http://127.0.0.1:28090' },
+    });
+    expect(() =>
+      createOpenClawPlugin({ fetchImpl: probeFetch, installFacts: baseFacts }).register(
+        reservedBaseUrlHost.api,
+      ),
+    ).toThrow(/\bport\b/i);
   });
 });

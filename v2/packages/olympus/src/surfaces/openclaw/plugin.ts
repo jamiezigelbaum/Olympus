@@ -23,6 +23,7 @@ import {
   ENGINE_UNAVAILABLE_MESSAGE,
   EngineApiError,
   EngineUnavailableError,
+  REFUSAL_MESSAGES,
   createOpenClawClient,
   fetchEngineStatus,
   limitsFromStatusEntries,
@@ -115,14 +116,14 @@ function formatSearchResult(result: SearchResult): OpenClawToolResult {
   return textResult(JSON.stringify(decorated), result);
 }
 
-function formatError(err: unknown): OpenClawToolResult {
+function formatError(err: unknown, signal?: AbortSignal): OpenClawToolResult {
   if (err instanceof EngineUnavailableError) {
     return textResult(ENGINE_UNAVAILABLE_MESSAGE, undefined, true);
   }
-  if (err instanceof EngineApiError) {
-    return textResult(err.message, { code: err.code, message: err.message }, true);
-  }
-  throw err;
+  if (!(err instanceof EngineApiError) && signal?.aborted) throw err;
+  const code = err instanceof EngineApiError ? err.code : 'internal_error';
+  const message = err instanceof EngineApiError ? err.message : REFUSAL_MESSAGES.internal_error;
+  return textResult(message, { code, message }, true);
 }
 
 function executeViaClient(
@@ -380,7 +381,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                   const outcome = await executeViaClient(rt, toolName, params, turn, signal);
                   return await formatDoneResult(rt, toolName, outcome);
                 } catch (err) {
-                  return formatError(err);
+                  return formatError(err, signal);
                 }
               },
             };

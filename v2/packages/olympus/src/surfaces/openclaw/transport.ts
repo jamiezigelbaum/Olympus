@@ -3,12 +3,12 @@ import type { LimitName, Limits, ResolvedLimitEntry } from '@olympus/memory-core
 import {
   ENGINE_V1_ROUTES,
   type ApiErrorCode,
-  type ApiErrorResponse,
   type StatusResponse,
 } from '../../engine/api-types.ts';
 import {
   ENGINE_DEFAULT_HOST,
   ENGINE_DEFAULT_PORT,
+  ENV_PORT,
   resolveInstall,
   type InstallFacts,
 } from '../../install-defaults.ts';
@@ -16,6 +16,7 @@ import type { OpenClawTransportOptions } from './types.ts';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const DIGITS_ONLY_RE = /^[0-9]+$/;
+const REFUSED_RESERVED_PORT = 28090; // number-ok: reserved v1 tunnel port refused on L5a
 
 const REQUIRED_SURFACE_LIMITS: readonly LimitName[] = [
   'SURFACE_WAIT_BUDGET_MS',
@@ -31,20 +32,24 @@ const REQUIRED_SURFACE_LIMITS: readonly LimitName[] = [
   'SEARCH_MAX_LIMIT',
 ];
 
-const UNAVAILABLE_CODES = new Set([
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'ENOENT',
-  'ENOTFOUND',
-  'EHOSTUNREACH',
-  'EPIPE',
-  'UND_ERR_CONNECT_TIMEOUT',
-  'UND_ERR_SOCKET',
-]);
-
 export const ENGINE_UNAVAILABLE_MESSAGE =
   "Olympus isn't running on this machine. " +
   'Start it with `olympus start` (or check `olympus status`).';
+
+export const REFUSAL_MESSAGES: Readonly<Record<ApiErrorCode, string>> = {
+  bad_request: 'The Olympus engine rejected this request as invalid.',
+  unauthorized:
+    'The Olympus engine refused this surface token. Check that Olympus and OpenClaw are paired.',
+  forbidden: 'The Olympus engine refused this request.',
+  unlock_required: 'Olympus is locked. The owner needs to unlock Olympus before continuing.',
+  fresh_touch_required: 'Olympus requires a fresh owner touch in the dashboard before continuing.',
+  approval_required: 'Owner approval is required before Olympus can continue.',
+  spending_cap_reached: 'Olympus reached its spending cap for this request.',
+  not_found: 'The requested Olympus item or route was not found.',
+  rate_limited: 'The Olympus engine is rate limiting requests. Try again shortly.',
+  engine_unavailable: ENGINE_UNAVAILABLE_MESSAGE,
+  internal_error: 'The Olympus engine encountered an internal error.',
+};
 
 export class EngineUnavailableError extends Error {
   readonly code = 'engine_unavailable' as const;
@@ -57,28 +62,25 @@ export class EngineUnavailableError extends Error {
 export class EngineApiError extends Error {
   readonly code: ApiErrorCode;
   readonly httpStatus: number;
-  readonly detail?: Readonly<Record<string, unknown>>;
 
   constructor(params: {
     readonly code: ApiErrorCode;
     readonly status: number;
     readonly message: string;
-    readonly detail?: Readonly<Record<string, unknown>>;
   }) {
     super(params.message);
     this.name = 'EngineApiError';
     this.code = params.code;
     this.httpStatus = params.status;
-    this.detail = params.detail;
   }
 }
 
-function isConnectionError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (err.name === 'TypeError') return true;
-  const { code, cause } = err as { code?: unknown; cause?: unknown };
-  if (typeof code === 'string' && UNAVAILABLE_CODES.has(code)) return true;
-  return cause !== undefined && cause !== err && isConnectionError(cause);
+function assertNotReservedPort(port: number, setting: string): void {
+  if (port === REFUSED_RESERVED_PORT) {
+    throw new Error(
+      `Refused ${setting}: port ${REFUSED_RESERVED_PORT} is reserved and cannot be used for the Olympus 2.0 engine.`,
+    );
+  }
 }
 
 /** Validates and normalises an engine base URL to a strict loopback HTTP origin (R27). */
@@ -108,6 +110,9 @@ export function assertLoopbackBaseUrl(rawUrl: string): string {
       status: 400,
       message: 'Olympus engine baseUrl must be a loopback HTTP origin.',
     });
+  }
+  if (parsed.port.length > 0) {
+    assertNotReservedPort(Number(parsed.port), 'baseUrl port');
   }
   return parsed.origin;
 }
@@ -142,11 +147,46 @@ export function limitsFromStatusEntries(entries: readonly ResolvedLimitEntry[]):
   return Object.freeze(record) as Limits;
 }
 
-function isApiErrorBody(value: unknown): value is ApiErrorResponse {
-  if (!value || typeof value !== 'object') return false;
-  const rec = value as Record<string, unknown>;
-  const err = rec.error as Record<string, unknown> | undefined;
-  return rec.ok === false && typeof err?.code === 'string' && typeof err?.message === 'string';
+function refusalKindFromStatus(status: number): ApiErrorCode {
+  switch (status) {
+    case 400:
+      return 'bad_request';
+    case 401:
+      return 'unauthorized';
+    case 403:
+      return 'forbidden';
+    case 404:
+      return 'not_found';
+    case 429:
+      return 'rate_limited';
+    case 503:
+      return 'engine_unavailable';
+    default:
+      return 'internal_error';
+  }
+}
+
+function extractKnownErrorCode(parsed: unknown): ApiErrorCode | undefined {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const rec = parsed as Record<string, unknown>;
+  if (rec.ok !== false) return undefined;
+  const err = rec.error;
+  if (!err || typeof err !== 'object' || Array.isArray(err)) return undefined;
+  const code = (err as Record<string, unknown>).code;
+  if (typeof code === 'string' && Object.hasOwn(REFUSAL_MESSAGES, code)) {
+    return code as ApiErrorCode;
+  }
+  return undefined;
+}
+
+function refusalError(status: number, parsed: unknown): EngineUnavailableError | EngineApiError {
+  const code = extractKnownErrorCode(parsed) ?? refusalKindFromStatus(status);
+  if (code === 'engine_unavailable') return new EngineUnavailableError();
+  return new EngineApiError({
+    code,
+    status,
+    message: REFUSAL_MESSAGES[code],
+  });
 }
 
 export interface TransportCallOptions {
@@ -190,8 +230,7 @@ export async function transportJson<T>(
     });
   } catch (err) {
     if (signal?.aborted) throw err;
-    if (isConnectionError(err)) throw new EngineUnavailableError();
-    throw err;
+    throw new EngineUnavailableError();
   }
 
   if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
@@ -203,7 +242,15 @@ export async function transportJson<T>(
     });
   }
 
-  const rawText = await response.text();
+  let rawText: string;
+  try {
+    rawText = await response.text();
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    if (!response.ok) throw refusalError(response.status, undefined);
+    throw new EngineUnavailableError();
+  }
+
   let parsed: unknown;
   if (rawText.length > 0) {
     try {
@@ -214,20 +261,13 @@ export async function transportJson<T>(
   }
 
   if (!response.ok) {
-    if (isApiErrorBody(parsed)) {
-      if (parsed.error.code === 'engine_unavailable') throw new EngineUnavailableError();
-      throw new EngineApiError({
-        code: parsed.error.code,
-        status: response.status,
-        message: parsed.error.message,
-        detail: parsed.error.detail,
-      });
-    }
-    if (response.status === 503) throw new EngineUnavailableError();
+    throw refusalError(response.status, parsed);
+  }
+  if (rawText.length > 0 && parsed === undefined) {
     throw new EngineApiError({
       code: 'internal_error',
       status: response.status,
-      message: `Olympus engine request failed with HTTP ${response.status}.`,
+      message: REFUSAL_MESSAGES.internal_error,
     });
   }
   return parsed as T;
@@ -254,15 +294,23 @@ export function resolveTransportOptions(
       : {};
   const cfgBase = typeof cfg.baseUrl === 'string' ? cfg.baseUrl.trim() || undefined : undefined;
   const cfgPort = parseConfigPort(cfg.port);
+  if (cfgPort !== undefined) {
+    assertNotReservedPort(cfgPort, 'pluginConfig.port');
+  }
   const cfgToken =
     typeof cfg.bearerToken === 'string' ? cfg.bearerToken.trim() || undefined : undefined;
   let baseUrl = options.baseUrl ?? cfgBase;
   if (baseUrl === undefined && installFacts) {
     const install = resolveInstall(cfgPort !== undefined ? { port: cfgPort } : {}, installFacts);
+    assertNotReservedPort(install.port, cfgPort !== undefined ? 'pluginConfig.port' : ENV_PORT);
     baseUrl = `http://${install.host}:${install.port}`;
   } else if (baseUrl === undefined && cfgPort !== undefined) {
     const install = resolveInstall({ port: cfgPort }, { platform: 'linux', home: '/', env: {} });
+    assertNotReservedPort(install.port, 'pluginConfig.port');
     baseUrl = `http://${install.host}:${install.port}`;
+  }
+  if (baseUrl !== undefined) {
+    baseUrl = assertLoopbackBaseUrl(baseUrl);
   }
   const bearerToken = options.bearerToken ?? cfgToken;
   return {

@@ -46,6 +46,7 @@ export {
   ENGINE_UNAVAILABLE_MESSAGE,
   EngineApiError,
   EngineUnavailableError,
+  REFUSAL_MESSAGES,
   assertLoopbackBaseUrl,
   fetchEngineStatus,
   limitsFromStatusEntries,
@@ -202,7 +203,7 @@ export async function waitForVerbOutcome<T>(
       throw new EngineApiError({
         code: 'engine_unavailable',
         status: 504,
-        message: `Olympus call ${callId} did not finish within the wait window.`,
+        message: 'Olympus call did not finish within the wait window.',
       });
     }
   }
