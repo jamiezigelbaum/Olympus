@@ -152,52 +152,6 @@ export function readV1ManualChoiceRules(
   return { rules, counts };
 }
 
-/** Returns EVERY owner rule matching this item, with zero filtering on tier direction or strength. */
-export function matchingOwnerRules(
-  rules: readonly MigratedOwnerRule[],
-  item: {
-    readonly provider: string;
-    readonly conv: string;
-    readonly locatorUri: string | null;
-    readonly senderLabel: string | null;
-    readonly senderId: string | null;
-    readonly folderKeys: readonly string[];
-    readonly labels: readonly string[];
-  },
-): MigratedOwnerRule[] {
-  const matched: MigratedOwnerRule[] = [];
-  const prov = item.provider.toLowerCase();
-  const conv = item.conv.trim().toLowerCase();
-  for (const r of rules) {
-    if (r.match.kind === 'item' || (r.source && r.source.toLowerCase() !== prov)) continue;
-    const val = r.match.value.trim().toLowerCase();
-    let hit = false;
-    if (r.match.kind === 'source') hit = val === prov;
-    else if (r.match.kind === 'pathPrefix' && item.locatorUri) {
-      const pfx = val.replace(/\/+$/, '');
-      const loc = item.locatorUri.trim().toLowerCase();
-      hit = loc === pfx || loc.startsWith(`${pfx}/`);
-    } else if (r.match.kind === 'folderKey')
-      hit = item.folderKeys.some((k) => k.toLowerCase() === val);
-    else if (r.match.kind === 'chat')
-      hit = conv === val || item.folderKeys.some((k) => k.toLowerCase() === val);
-    else if (r.match.kind === 'label') hit = item.labels.some((l) => l.toLowerCase() === val);
-    else if (r.match.kind === 'sender') {
-      const addr = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i
-        .exec(item.senderLabel ?? item.senderId ?? '')?.[0]
-        .toLowerCase();
-      if (addr) {
-        const dom = addr.split('@')[1] ?? '';
-        hit = val.startsWith('@')
-          ? dom === val.slice(1) || dom.endsWith(`.${val.slice(1)}`)
-          : addr === val;
-      }
-    }
-    if (hit) matched.push(r);
-  }
-  return matched;
-}
-
 function* streamPeopleKind<K extends keyof MigratedPeopleData, Key = string>(
   db: ReturnType<typeof openV1ReadOnly>,
   kind: K,
@@ -322,9 +276,18 @@ export function openV1ExtractionReader(
   const artSql =
     "SELECT text_preview FROM extraction_artifacts WHERE job_id = ? AND text_preview IS NOT NULL AND text_preview != '' ORDER BY rowid DESC LIMIT 1";
 
+  const provHasJob = new Map<string, boolean>();
+  const hasProv = (prov: string) => {
+    let ok = provHasJob.get(prov);
+    if (ok === undefined) {
+      ok = Boolean(db.get('SELECT 1 FROM extraction_jobs WHERE provider = ? LIMIT 1', prov));
+      provHasJob.set(prov, ok);
+    }
+    return ok;
+  };
   return {
     lookupItem(key) {
-      if (!hasAnyJob) return null;
+      if (!hasAnyJob || !hasProv(key.provider)) return null;
       const params: unknown[] = [key.provider, key.providerItemId];
       if (hasAccountScope) params.push(key.account);
       if (hasSourceVersion) params.push(key.sourceVersion);

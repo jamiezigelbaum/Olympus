@@ -21,7 +21,6 @@ import {
   type TierSource,
 } from '@olympus/memory-core';
 import {
-  matchingOwnerRules,
   openV1ExtractionReader,
   openV1XFolderReader,
   readV1ManualChoiceRules,
@@ -34,7 +33,7 @@ import {
   makeEmptyFileYieldCounts,
   resolveV1FileState,
   resolveV1FolderMode,
-  resolveV1FolderModeMatch,
+  resolveV1ItemPolicy,
   resolveV1YieldLevel,
   resolveV1YieldRow,
   type V1FileStateCount,
@@ -63,17 +62,12 @@ import {
 import {
   loadV1Settings,
   type MigratedOwnerRule,
+  type V1AppliedSettingsEntry,
   type V1EntryOutcomeCount,
-  type V1FolderModeSettings,
   type V1IgnoredSettingsCopy,
   type V1SettingsEntryCount,
 } from './v1-settings.ts';
-import {
-  openV1TierSetSession,
-  v1SubjectKey,
-  type SnifferVerdictRow,
-  type WindowVerdictRow,
-} from './v1-sidecars.ts';
+import { openV1TierSetSession, v1SubjectKey } from './v1-sidecars.ts';
 import {
   discoverV1TierSets,
   inferV2MediaKind,
@@ -185,8 +179,6 @@ export interface V1Reader {
 }
 
 const FAILED_EXTRACT = new Set(['failed', 'failed_terminal', 'failed_retryable']);
-const EMPTY_INTENT = Object.freeze({ secretCount: 0, hasDeletion: false });
-const utf8Bytes = (s: string | null | undefined): number => (s ? Buffer.byteLength(s, 'utf8') : 0);
 
 interface BatchBuf {
   items: MigratedItem[];
@@ -196,14 +188,23 @@ interface BatchBuf {
   bytes: number;
 }
 
+/** Walks the whole yielded value and counts every string (UTF-8) and byte buffer, whatever its name. */
+function measureValueBytes(value: unknown): number {
+  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8');
+  if (value instanceof Uint8Array) return value.byteLength;
+  if (!value || typeof value !== 'object') return 0;
+  let total = 0;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) total += measureValueBytes(value[i]);
+    return total;
+  }
+  const rec = value as Record<string, unknown>;
+  for (const key in rec) if (Object.hasOwn(rec, key)) total += measureValueBytes(rec[key]);
+  return total;
+}
+
 function measureItemBytes(item: MigratedItem, settlement: MigratedItemSettlement): number {
-  let bytes =
-    utf8Bytes(item.body_text) +
-    utf8Bytes(item.title) +
-    utf8Bytes(item.canonical_url) +
-    utf8Bytes(settlement.extract_error);
-  for (const ch of settlement.chunks) bytes += utf8Bytes(ch.text) + (ch.embedding?.byteLength ?? 0);
-  return bytes;
+  return measureValueBytes(item) + measureValueBytes(settlement);
 }
 
 function flushBuf(
@@ -239,8 +240,7 @@ function flushBuf(
 
 function* readTierSetBatches(
   set: V1TierSet,
-  ownerRules: readonly MigratedOwnerRule[],
-  folderModeSettings: V1FolderModeSettings,
+  appliedSettings: readonly V1AppliedSettingsEntry[],
   extractionReader: V1ExtractionReader,
   report: V1ReadReport,
   opts: {
@@ -264,253 +264,231 @@ function* readTierSetBatches(
   };
 
   try {
-    for (const page of session.streamItemPages(opts.batchSize)) {
-      for (const k of page.keys) {
-        const allCopies = page.groups.get(k) ?? [];
-        const secRows = page.secrets.get(k) ?? [];
-        if (allCopies.length === 0 && secRows.length === 0) continue;
-        const ledgerRows = page.ledger.get(k) ?? [];
-        const tierCopyRows = page.tierCopies.get(k) ?? [];
-        const overrideEntries = page.overrides.get(k) ?? [];
-        const intentFact = page.intentFacts.get(k) ?? EMPTY_INTENT;
-        if (
-          intentFact.hasDeletion &&
-          intentFact.secretCount === 0 &&
-          secRows.length === 0 &&
-          !allCopies.some((c) => c.row.tombstoned === 1)
-        ) {
-          continue;
+    for (const loaded of session.streamItems(opts.batchSize)) {
+      const { allCopies, ledgerRows, tierCopyRows, overrideEntries, intentFact, secRows } = loaded;
+      if (!allCopies.length && !secRows.length) continue;
+      if (
+        intentFact.hasDeletion &&
+        !intentFact.hasSecret &&
+        !secRows.length &&
+        !allCopies.some((c) => c.row.tombstoned === 1)
+      )
+        continue;
+
+      const activeCopies = allCopies.filter((c) => c.active);
+      const governing = activeCopies.length ? activeCopies : allCopies;
+      const primary = governing.length ? choosePrimaryCopy(governing) : null;
+      const [row, sec] = [primary?.row ?? null, secRows[0] ?? null];
+      const account = row?.account_scope || sec?.account_scope || 'acct-1';
+      const chosenChunks = primary
+        ? primary.chunks.length
+          ? primary.chunks
+          : (governing.find((c) => c.chunks.length > 0)?.chunks ?? [])
+        : [];
+      const fKeys = row ? parseJsonArr(row.folder_keys_json).values : [];
+      const labels = row ? parseJsonArr(row.labels_json).values : [];
+      const [provider, itemId] = [
+        row?.provider ?? sec!.provider,
+        row?.provider_item_id ?? sec!.provider_item_id,
+      ];
+      const conv = row?.conv ?? sec?.conversation_key ?? '';
+      const locator = row ? row.locator_uri : (sec?.locator ?? null);
+      const authoredMs = row ? parseMs(row.authored_at) : null;
+      const savedAt = row
+        ? (parseMs(row.fetched_at) ?? parseMs(row.indexed_at) ?? authoredMs ?? 0)
+        : (parseMs(sec?.detected_at ?? null) ?? 0);
+      const ext = row
+        ? extractionReader.lookupItem({
+            account: row.account_scope,
+            provider: row.provider,
+            providerItemId: row.provider_item_id,
+            sourceVersion: row.source_version ?? '',
+          })
+        : null;
+      const rawBody =
+        !row || row.tombstoned === 1
+          ? ''
+          : chosenChunks.length
+            ? chosenChunks.map((c) => c.bounded_text).join('')
+            : (ext?.ocrText ?? '');
+      const primarySubj = row
+        ? v1SubjectKey(row.provider, row.account_scope, row.conv, row.provider_item_id)
+        : null;
+      const subjectKeys = collectSubjectKeys(allCopies, ledgerRows, tierCopyRows, secRows);
+      const hashes = [
+        ...new Set([
+          ...chosenChunks.map((c) => c.content_hash),
+          ...(row?.content_hash ? [row.content_hash] : []),
+        ]),
+      ];
+      const { snifferFacts, windowFacts } = loaded.queryVerdicts(subjectKeys, primarySubj, hashes);
+
+      const { policy, defaultMatch } = resolveV1ItemPolicy(appliedSettings, {
+        v1SourceId: set.spec.v1SourceId,
+        provider,
+        conv,
+        path: locator,
+        folders: fKeys,
+        labels,
+        sender: row?.sender_label ?? row?.sender_id ?? null,
+        receivedMs: authoredMs ?? savedAt,
+        mimeType: row?.mime_type ?? null,
+        sizeBytes: row?.size_bytes ?? null,
+      });
+
+      const levelRecords = collectItemLevelRecords({
+        allCopies,
+        tierCopyRows,
+        ledgerRows,
+        overrideEntries,
+        intentFact,
+        secRows,
+        snifferFacts,
+        windowFacts,
+        chosenChunks,
+        primarySubj,
+        rawBody,
+        hasWindowVerdict: loaded.hasWindowVerdict,
+        matchedRules: policy.rules,
+        onRecordRead: (place) => {
+          report.levelRecordCounts[place].recordsRead += 1;
+        },
+      });
+      const resolved = resolveV1ItemLevel(levelRecords);
+      for (const rec of levelRecords) report.levelRecordCounts[rec.place].recordsHandedOff += 1;
+      if (resolved.secretFromOlderCopyOnly) report.secretFromOlderCopyCount += 1;
+      if (resolved.floorAboveOwnerChoice) report.floorAboveOwnerChoiceCount += 1;
+
+      // Single row lookup: every yielded field and count bucket comes strictly from yieldRow.
+      const yieldRow = resolveV1YieldRow({
+        hasStoreRow: row !== null,
+        isDeleted: row?.tombstoned === 1,
+        isSecret: resolved.tier === LEVEL_SECRET,
+      });
+
+      const accessMode = policy.access?.mode ?? defaultMatch?.syncMode ?? null;
+      const underNamesOnly = accessMode === 'names_only' || accessMode === 'skip';
+      const isFile = isV1FileSource(set.spec.v1SourceId) || row?.family === 'file';
+      const neverRead =
+        ledgerRows.some((l) => l.content_read === 0) ||
+        row?.bytes_available === 0 ||
+        ext?.status === 'metadata_only' ||
+        ext?.policyDecision === 'metadata_only';
+      const fileState = yieldRow.carryFileStateId
+        ? resolveV1FileState({
+            underNamesOnly,
+            hasText: rawBody.length > 0,
+            hasFailedExtract: ext !== null && FAILED_EXTRACT.has(ext.status),
+            neverRead,
+          })
+        : null;
+      const fileStateId = fileState && isFile ? fileState.id : null;
+      if (isFile) report.fileYieldCounts[yieldRow.count] += 1;
+      if (fileStateId) report.fileStateCounts[fileStateId].count += 1;
+
+      const buildStandard = (status: 'live' | 'deleted') => {
+        const outIds = [...new Set([...fKeys, ...labels])];
+        if (isFile && yieldRow.carryText && underNamesOnly && !fKeys.length) {
+          const fallbackDir = locator && dirname(locator) !== '.' ? dirname(locator) : 'names-only';
+          const fb = policy.access?.key ?? defaultMatch?.key ?? fallbackDir;
+          if (!outIds.includes(fb)) outIds.unshift(fb);
         }
-
-        const snifferVerdicts: SnifferVerdictRow[] = [];
-        const windowRows: WindowVerdictRow[] = [];
-        for (const sk of collectSubjectKeys(allCopies, ledgerRows, tierCopyRows, secRows)) {
-          const sv = page.snifferBySubj.get(sk);
-          if (sv) snifferVerdicts.push(...sv);
-          const wv = page.windowsBySubj.get(sk);
-          if (wv) windowRows.push(...wv);
-        }
-
-        const activeCopies = allCopies.filter((c) => c.active);
-        const governing = activeCopies.length > 0 ? activeCopies : allCopies;
-        const primary = governing.length > 0 ? choosePrimaryCopy(governing) : null;
-        const row = primary?.row ?? null;
-        const sec = secRows[0] ?? null;
-        const account = row?.account_scope || sec?.account_scope || 'acct-1';
-        const chosenChunks = primary
-          ? primary.chunks.length > 0
-            ? primary.chunks
-            : (governing.find((c) => c.chunks.length > 0)?.chunks ?? [])
-          : [];
-        const fKeys = row ? parseJsonArr(row.folder_keys_json).values : [];
-        const labels = row ? parseJsonArr(row.labels_json).values : [];
-        const provider = row?.provider ?? sec!.provider;
-        const itemId = row?.provider_item_id ?? sec!.provider_item_id;
-        const conv = row?.conv ?? sec?.conversation_key ?? '';
-        const locator = row ? row.locator_uri : (sec?.locator ?? null);
-        const ext = row
-          ? extractionReader.lookupItem({
-              account: row.account_scope,
-              provider: row.provider,
-              providerItemId: row.provider_item_id,
-              sourceVersion: row.source_version ?? '',
-            })
+        const mediaKind = row
+          ? inferV2MediaKind(row.mime_type, set.spec, set.family)
+          : set.spec.defaultMediaKind;
+        const sender = row
+          ? buildSenderFact(row.sender_id, row.sender_label, row.sender_is_owner)
           : null;
-        const rawBody =
-          !row || row.tombstoned === 1
-            ? ''
-            : chosenChunks.length > 0
-              ? chosenChunks.map((c) => c.bounded_text).join('')
-              : (ext?.ocrText ?? '');
-        const primarySubj = row
-          ? v1SubjectKey(row.provider, row.account_scope, row.conv, row.provider_item_id)
-          : null;
-        const matchedRules = matchingOwnerRules(ownerRules, {
-          provider,
-          conv,
-          locatorUri: locator,
-          senderLabel: row?.sender_label ?? null,
-          senderId: row?.sender_id ?? null,
-          folderKeys: fKeys,
-          labels,
-        });
-        const levelRecords = collectItemLevelRecords({
-          allCopies,
-          tierCopyRows,
-          ledgerRows,
-          overrideEntries,
-          intentFact,
-          secRows,
-          snifferVerdicts,
-          windowRows,
-          chosenChunks,
-          primarySubj,
-          primaryContentHash: row?.content_hash ?? null,
-          rawBody,
-          hasWindowVerdict: page.hasWindowVerdict,
-          matchedRules,
-          onRecordRead: (place) => {
-            report.levelRecordCounts[place].recordsRead += 1;
-          },
-        });
-        const resolved = resolveV1ItemLevel(levelRecords);
-        for (const rec of levelRecords) report.levelRecordCounts[rec.place].recordsHandedOff += 1;
-        if (resolved.secretFromOlderCopyOnly) report.secretFromOlderCopyCount += 1;
-        if (resolved.floorAboveOwnerChoice) report.floorAboveOwnerChoiceCount += 1;
-
-        // Single row lookup: every yielded field and count bucket comes strictly from yieldRow.
-        const yieldRow = resolveV1YieldRow({
-          hasStoreRow: row !== null,
-          isDeleted: row?.tombstoned === 1,
-          isSecret: resolved.tier === LEVEL_SECRET,
-        });
-        const authoredMs = row ? parseMs(row.authored_at) : null;
-        const savedAt = row
-          ? (parseMs(row.fetched_at) ?? parseMs(row.indexed_at) ?? authoredMs ?? 0)
-          : (parseMs(sec?.detected_at ?? null) ?? 0);
-
-        const pathScope = resolveV1FolderModeMatch(
-          folderModeSettings,
-          set.spec.v1SourceId,
-          provider,
-          locator,
-        );
-        const fKeyModes = fKeys.map((fk) =>
-          resolveV1FolderMode(folderModeSettings, set.spec.v1SourceId, provider, fk),
-        );
-        const underNamesOnly =
-          pathScope?.syncMode === 'names_only' ||
-          pathScope?.syncMode === 'skip' ||
-          fKeyModes.includes('names_only') ||
-          fKeyModes.includes('skip');
-        const isFile = isV1FileSource(set.spec.v1SourceId) || row?.family === 'file';
-        const fileState = yieldRow.carryFileStateId
-          ? resolveV1FileState({
-              underNamesOnly,
-              hasText: rawBody.length > 0,
-              hasFailedExtract: ext !== null && FAILED_EXTRACT.has(ext.status),
-              neverRead:
-                ledgerRows.some((l) => l.content_read === 0) ||
-                row?.bytes_available === 0 ||
-                ext?.status === 'metadata_only' ||
-                ext?.policyDecision === 'metadata_only',
-            })
-          : null;
-        const fileStateId = fileState && isFile ? fileState.id : null;
-        if (isFile) report.fileYieldCounts[yieldRow.count] += 1;
-        if (fileStateId) report.fileStateCounts[fileStateId].count += 1;
-
-        const buildStandard = (status: 'live' | 'deleted') => {
-          const outIds = [...new Set([...fKeys, ...labels])];
-          if (yieldRow.carryText && underNamesOnly && fKeys.length === 0) {
-            const fb =
-              pathScope?.key ??
-              (locator && dirname(locator) !== '.' ? dirname(locator) : 'names-only');
-            if (!outIds.includes(fb)) outIds.unshift(fb);
-          }
-          return {
-            item: {
-              part,
-              external_id: itemId,
-              conversation_external_id: conv || null,
-              ...(outIds.length > 0 ? { folder_external_ids: outIds } : {}),
-              media_kind: row
-                ? inferV2MediaKind(row.mime_type, set.spec, set.family)
-                : set.spec.defaultMediaKind,
-              title: row ? row.title : null,
-              ...(row
-                ? { sender: buildSenderFact(row.sender_id, row.sender_label, row.sender_is_owner) }
-                : {}),
-              canonical_url: locator,
-              body_text: yieldRow.carryText && fileState?.keepText ? rawBody : null,
-              authored_at: authoredMs,
-              saved_at: savedAt,
-              ...(row
-                ? { saved_at_estimated: primary!.connectorId === 'x_bookmarks_archive' }
-                : {}),
-              status,
-            } as MigratedItem,
-            folders: outIds.map((fid): MigratedFolder => {
-              const m = resolveV1FolderMode(folderModeSettings, set.spec.v1SourceId, provider, fid);
-              return {
-                external_id: fid,
-                grouping_kind: set.spec.groupingKind,
-                name: xFolderReader.lookupFolder(account, fid) ?? fid,
-                ...(m ? { sync_mode: m } : {}),
-              };
-            }),
-            conv:
-              row && conv
-                ? ({
-                    external_id: conv,
-                    kind: inferConvKind(conv, set.spec.defaultConversationKind),
-                    title: row.title ?? conv,
-                  } as NormalizedConversation)
-                : null,
-          };
-        };
-        const emitted = (
-          {
-            secret_tombstone: () => ({
-              item: buildSecretItem({ externalId: itemId, part, authoredAt: authoredMs, savedAt }),
-              folders: [] as MigratedFolder[],
-              conv: null as NormalizedConversation | null,
-            }),
-            deleted_item: () => buildStandard('deleted'),
-            live_item: () => buildStandard('live'),
-          } satisfies Record<V1YieldRow['yields'], () => unknown>
-        )[yieldRow.yields]();
-        const settlement: MigratedItemSettlement = {
-          external_id: itemId,
-          tier: resolveV1YieldLevel(yieldRow.levelRule, resolved.tier),
-          tier_source: resolved.tierSource,
-          rejudge_pending: yieldRow.carryRejudge && resolved.rejudgePending,
-          secret_tombstone: yieldRow.secretTombstone,
-          file_state_id: fileStateId,
-          extract_status: yieldRow.carryText ? (fileState?.extractStatus ?? 'skipped') : 'skipped',
-          extract_error:
-            yieldRow.carryExtractError && fileState?.keepError
-              ? (ext?.error ?? 'extract_failed')
+        return {
+          item: {
+            part,
+            external_id: itemId,
+            conversation_external_id: conv || null,
+            ...(outIds.length ? { folder_external_ids: outIds } : {}),
+            media_kind: mediaKind,
+            title: row ? row.title : null,
+            ...(row ? { sender } : {}),
+            canonical_url: locator,
+            body_text: yieldRow.carryText && fileState?.keepText ? rawBody : null,
+            authored_at: authoredMs,
+            saved_at: savedAt,
+            ...(row ? { saved_at_estimated: primary!.connectorId === 'x_bookmarks_archive' } : {}),
+            status,
+          } as MigratedItem,
+          folders: outIds.map((fid): MigratedFolder => {
+            const m = resolveV1FolderMode(appliedSettings, set.spec.v1SourceId, provider, fid);
+            return {
+              external_id: fid,
+              grouping_kind: set.spec.groupingKind,
+              name: xFolderReader.lookupFolder(account, fid) ?? fid,
+              ...(m ? { sync_mode: m } : {}),
+            };
+          }),
+          conv:
+            row && conv
+              ? ({
+                  external_id: conv,
+                  kind: inferConvKind(conv, set.spec.defaultConversationKind),
+                  title: row.title ?? conv,
+                } as NormalizedConversation)
               : null,
-          chunks:
-            yieldRow.carryChunks && fileState?.keepText ? buildMigratedChunks(chosenChunks) : [],
-          level_records: levelRecords,
-          v1_parity: {
-            v1_source_id: set.spec.v1SourceId,
-            v1_provider: provider,
-            v1_trust_domains:
-              allCopies.length > 0
-                ? [...new Set(allCopies.map((c) => c.domain))]
-                : ['secure_local'],
-            min_expected_level: resolved.minExpectedLevel,
-          },
         };
+      };
+      const emitted = (
+        {
+          secret_tombstone: () => ({
+            item: buildSecretItem({ externalId: itemId, part, authoredAt: authoredMs, savedAt }),
+            folders: [] as MigratedFolder[],
+            conv: null as NormalizedConversation | null,
+          }),
+          deleted_item: () => buildStandard('deleted'),
+          live_item: () => buildStandard('live'),
+        } satisfies Record<V1YieldRow['yields'], () => unknown>
+      )[yieldRow.yields]();
+      const keepText = Boolean(fileState?.keepText);
+      const trustDomains = allCopies.length
+        ? [...new Set(allCopies.map((c) => c.domain))]
+        : (['secure_local'] as const);
+      const settlement: MigratedItemSettlement = {
+        external_id: itemId,
+        tier: resolveV1YieldLevel(yieldRow.levelRule, resolved.tier),
+        tier_source: resolved.tierSource,
+        rejudge_pending: yieldRow.carryRejudge && resolved.rejudgePending,
+        secret_tombstone: yieldRow.secretTombstone,
+        file_state_id: fileStateId,
+        extract_status: yieldRow.carryText ? (fileState?.extractStatus ?? 'skipped') : 'skipped',
+        extract_error:
+          yieldRow.carryExtractError && fileState?.keepError
+            ? (ext?.error ?? 'extract_failed')
+            : null,
+        chunks: yieldRow.carryChunks && keepText ? buildMigratedChunks(chosenChunks) : [],
+        level_records: levelRecords,
+        v1_parity: {
+          v1_source_id: set.spec.v1SourceId,
+          v1_provider: provider,
+          v1_trust_domains: trustDomains,
+          min_expected_level: resolved.minExpectedLevel,
+        },
+      };
 
-        const itemBytes = measureItemBytes(emitted.item, settlement);
-        if (
-          activeAccount !== null &&
-          buf.items.length > 0 &&
-          (activeAccount !== account ||
-            buf.items.length >= opts.batchSize ||
-            buf.bytes + itemBytes > V1_BATCH_MAX_BYTES)
-        ) {
-          yield flushBuf(set, part, activeAccount, buf, false);
-        }
-        activeAccount = account;
-        for (const folder of emitted.folders) {
-          if (!buf.folders.has(folder.external_id)) buf.folders.set(folder.external_id, folder);
-        }
-        if (emitted.conv && !buf.convs.has(emitted.conv.external_id)) {
-          buf.convs.set(emitted.conv.external_id, emitted.conv);
-        }
-        buf.items.push(emitted.item);
-        buf.settlements.push(settlement);
-        buf.bytes += itemBytes;
-      }
+      const itemBytes = measureItemBytes(emitted.item, settlement);
+      const overCap =
+        activeAccount !== account ||
+        buf.items.length >= opts.batchSize ||
+        buf.bytes + itemBytes > V1_BATCH_MAX_BYTES;
+      if (activeAccount !== null && buf.items.length > 0 && overCap)
+        yield flushBuf(set, part, activeAccount, buf, false);
+      activeAccount = account;
+      for (const f of emitted.folders)
+        if (!buf.folders.has(f.external_id)) buf.folders.set(f.external_id, f);
+      if (emitted.conv && !buf.convs.has(emitted.conv.external_id))
+        buf.convs.set(emitted.conv.external_id, emitted.conv);
+      buf.items.push(emitted.item);
+      buf.settlements.push(settlement);
+      buf.bytes += itemBytes;
     }
-    if (activeAccount !== null && buf.items.length > 0) {
+    if (activeAccount !== null && buf.items.length > 0)
       yield flushBuf(set, part, activeAccount, buf, true);
-    }
   } finally {
     session.close();
     xFolderReader.close();
@@ -521,23 +499,19 @@ function assertDeps(deps: V1ReaderDeps): Limits {
   const req = (cond: boolean, msg: string) => {
     if (!cond) throw new Error(msg);
   };
+  const nonEmpty = (v: unknown) => typeof v === 'string' && Boolean(v.trim());
   req(Boolean(deps && typeof deps === 'object'), 'v1_deps_required: missing V1ReaderDeps');
   const lim = deps.limits as Partial<Limits> | undefined;
   req(Boolean(lim && typeof lim === 'object'), 'v1_limits_required: missing merged Limits');
+  const cap = lim?.PUSH_BATCH_MAX_ITEMS;
   req(
-    typeof lim?.PUSH_BATCH_MAX_ITEMS === 'number' &&
-      Number.isInteger(lim.PUSH_BATCH_MAX_ITEMS) &&
-      lim.PUSH_BATCH_MAX_ITEMS >= 1,
+    typeof cap === 'number' && Number.isInteger(cap) && cap >= 1,
     'v1_limits_invalid: PUSH_BATCH_MAX_ITEMS must be a positive integer',
   );
   req(Array.isArray(deps.v1Roots), 'v1_roots_required: missing v1Roots');
+  req(nonEmpty(deps.v2DataDir), 'v1_v2_data_dir_required: missing v2DataDir');
   req(
-    typeof deps.v2DataDir === 'string' && Boolean(deps.v2DataDir.trim()),
-    'v1_v2_data_dir_required: missing v2DataDir',
-  );
-  req(
-    deps.ownerConfigDir === null ||
-      (typeof deps.ownerConfigDir === 'string' && Boolean(deps.ownerConfigDir.trim())),
+    deps.ownerConfigDir === null || nonEmpty(deps.ownerConfigDir),
     'v1_owner_config_dir_required: ownerConfigDir must be a non-empty path or null',
   );
   return deps.limits;
@@ -559,7 +533,7 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
 
   const readDataRoot = (dataDir: string, options: ReadV1Options = {}): V1DataRootSnapshot => {
     assertAbsolutePath(dataDir, 'dataDir');
-    if (frozenRootSet.roots.length === 0)
+    if (!frozenRootSet.roots.length)
       throw new Error('v1_roots_required: cannot read with an empty v1Roots allowlist');
     const maxBatch = limits.PUSH_BATCH_MAX_ITEMS;
     if (options.batchSize !== undefined) {
@@ -572,12 +546,12 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
     }
     const batchSize = options.batchSize ?? maxBatch;
     const primaryRoot = resolveV1PathInRoots(dataDir, frozenRootSet.roots);
-    const resolvedRoots = frozenRootSet.byPrimary.get(primaryRoot);
-    if (!resolvedRoots)
+    const foundRoots = frozenRootSet.byPrimary.get(primaryRoot);
+    if (!foundRoots)
       throw new Error(
         `v1_root_not_in_allowlist: ${dataDir} (${primaryRoot}) is not one of the configured v1Roots`,
       );
-    const activeRoots = resolvedRoots;
+    const activeRoots = foundRoots;
 
     const stagedStores: V1StagedStoreReport[] = [];
     const ctx: V1ReadContext = {
@@ -587,32 +561,27 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
       stagedSeen: new Set(),
     };
     const filter = options.v1Sources ? new Set(options.v1Sources) : null;
-    const settings = loadV1Settings(activeRoots, ctx, {
-      ownerConfigDir: frozenRootSet.ownerConfigDir,
-      homeConfigRoots: frozenRootSet.homeConfigRoots,
-    });
+    const { ownerConfigDir, homeConfigRoots, whatsappStateDir, whatsappLegacyDirs } = frozenRootSet;
+    const settings = loadV1Settings(activeRoots, ctx, { ownerConfigDir, homeConfigRoots });
     const tierSets = discoverV1TierSets(activeRoots, ctx, {
-      whatsappStateDir: frozenRootSet.whatsappStateDir,
-      extraWhatsappDirs: frozenRootSet.whatsappLegacyDirs,
+      whatsappStateDir,
+      extraWhatsappDirs: whatsappLegacyDirs,
     }).filter((s) => !filter || filter.has(s.spec.v1SourceId));
-    const { rules: manualRules, counts: manualChoiceCounts } = readV1ManualChoiceRules(
-      tierSets,
-      ctx,
-    );
-    const ownerRules = [...settings.ownerRules, ...manualRules];
+    const manual = readV1ManualChoiceRules(tierSets, ctx);
+    const ownerRules = [...settings.ownerRules, ...manual.rules];
     const levelRecordCounts = Object.fromEntries(
       V1_LEVEL_PLACES.map((s) => [s.id, { recordsRead: 0, recordsHandedOff: 0 }]),
     ) as Record<V1LevelPlaceId, V1LevelPlaceCount>;
-
+    const { roots, skippedRoots } = frozenRootSet;
     const report: V1ReadReport = {
-      roots: frozenRootSet.roots,
-      skippedRoots: frozenRootSet.skippedRoots,
+      roots,
+      skippedRoots,
       levelRecordCounts,
       ownerRulesReadCount: ownerRules.length,
       ownerRulesYieldedCount: ownerRules.length,
       settingsEntryCounts: settings.settingsEntryCounts,
       ignoredSettingsCopies: settings.ignoredSettingsCopies,
-      manualChoiceCounts,
+      manualChoiceCounts: manual.counts,
       fileStateCounts: makeEmptyFileStateCounts(),
       fileYieldCounts: makeEmptyFileYieldCounts(),
       stagedStores,
@@ -623,29 +592,21 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
     function* batches(): Generator<MigratedSourceBatch, void, void> {
       const extractionReader = openV1ExtractionReader(activeRoots, ctx);
       try {
-        for (const set of tierSets) {
-          yield* readTierSetBatches(
-            set,
-            ownerRules,
-            settings.folderModeSettings,
-            extractionReader,
-            report,
-            {
-              carryVectors: options.carryVectors === true,
-              compatibleModels: options.compatibleEmbeddingModels,
-              batchSize,
-              ctx,
-            },
-          );
-        }
+        const bOpts = {
+          carryVectors: options.carryVectors === true,
+          compatibleModels: options.compatibleEmbeddingModels,
+          batchSize,
+          ctx,
+        };
+        for (const set of tierSets)
+          yield* readTierSetBatches(set, settings.appliedEntries, extractionReader, report, bOpts);
       } finally {
         extractionReader.close();
       }
     }
-
     return {
-      roots: frozenRootSet.roots,
-      skippedRoots: frozenRootSet.skippedRoots,
+      roots,
+      skippedRoots,
       report,
       ownerRules,
       tierSets,

@@ -12,6 +12,28 @@ import {
 
 export const V1_EXCERPT_MAX_CHARS = 1_200; // number-ok: v1 SNIFFER_EXCERPT_MAX_CHARS
 export const V1_LEGACY_WHATSAPP_SOURCE_ID = 'whatsapp.personal.messages';
+export const V1_GMAIL_CATEGORY_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  primary: 'CATEGORY_PERSONAL',
+  social: 'CATEGORY_SOCIAL',
+  promotions: 'CATEGORY_PROMOTIONS',
+  updates: 'CATEGORY_UPDATES',
+  forums: 'CATEGORY_FORUMS',
+});
+
+/** Builds SQLite CASE expressions matching vocabMapper semantics for single-row SQL verdict queries. */
+export function sqlLevelCaseExpr(
+  table: Readonly<Record<string, Level>>,
+  col: string,
+): { readonly claimSql: string; readonly knownSql: string } {
+  const norm = `LOWER(TRIM(COALESCE(${col}, '')))`;
+  const entries = Object.entries(table);
+  const claimWhen = entries.map(([k, lvl]) => `WHEN '${k.toLowerCase()}' THEN ${lvl}`).join(' ');
+  const knownWhen = entries.map(([k]) => `WHEN '${k.toLowerCase()}' THEN 1`).join(' ');
+  return {
+    claimSql: `CASE ${norm} ${claimWhen} ELSE CASE WHEN INSTR(${norm}, 'secret') > 0 THEN ${LEVEL_SECRET} ELSE ${LEVEL_SECURE} END END`,
+    knownSql: `CASE ${norm} ${knownWhen} ELSE CASE WHEN INSTR(${norm}, 'secret') > 0 THEN 1 ELSE 0 END END`,
+  };
+}
 
 const tbl = (e: Record<string, Level>): Readonly<Record<string, Level>> =>
   Object.freeze(Object.assign(Object.create(null) as Record<string, Level>, e));
@@ -24,20 +46,17 @@ export const V1_DISPLAY_LEVEL_MAP = tbl({
   secret: LEVEL_SECRET,
   secrets: LEVEL_SECRET,
 });
-// 2. Tier-ledger & tier-rules.json (privacy-language.ts:2-7; tier-ledger.ts:6422).
 export const V1_LEDGER_TIER_MAP = tbl({
   public: LEVEL_PRIVATE,
   private: LEVEL_PRIVATE,
   secure: LEVEL_SECURE,
   secrets: LEVEL_SECRET,
 });
-// 3. Store trust domains (source-index/types.ts:255-258,326-330; tier-ledger.ts:5902-5906).
 export const V1_TRUST_DOMAIN_MAP = tbl({
   public_safe: LEVEL_PRIVATE,
   internal: LEVEL_PRIVATE,
   secure_local: LEVEL_SECURE,
 });
-// 4. S-code trust tiers (source-index/types.ts:3,239-241,326-330; admission.ts:80-81).
 export const V1_TRUST_TIER_MAP = tbl({
   S0: LEVEL_PRIVATE,
   S1: LEVEL_PRIVATE,
@@ -47,15 +66,12 @@ export const V1_TRUST_TIER_MAP = tbl({
   'S4+': LEVEL_SECURE,
   S5: LEVEL_SECRET,
 });
-// 5. Sniffer cached verdicts (sniffer_verdicts.tier, sniffer-store.ts:236-237,675).
 export const V1_SNIFFER_VERDICT_MAP = tbl({ personal: LEVEL_PRIVATE, private: LEVEL_SECURE });
-// 6. Per-window verdicts (chunk_window_verdicts.tier, sniffer-store.ts:766-771).
 export const V1_WINDOW_VERDICT_MAP = tbl({
   private: LEVEL_PRIVATE,
   secure: LEVEL_SECURE,
   secrets: LEVEL_SECRET,
 });
-// 7. Photo media judgments (media_judgments.verdict, connector-store/local-index.ts:737-739).
 export const V1_MEDIA_JUDGMENT_MAP = tbl({
   ordinary: LEVEL_PRIVATE,
   sensitive: LEVEL_SECURE,
@@ -109,34 +125,23 @@ const mDisp = vocabMapper(V1_DISPLAY_LEVEL_MAP);
 const mSecHold = (): V1MappedClaim => ({ claim: LEVEL_SECURE, known: false });
 const mSecret = (): V1MappedClaim => ({ claim: LEVEL_SECRET, known: true });
 
+const TL = 'tier-ledger';
 // Declarative list of every v1 place that can carry a level or a Secret mark.
 const PLACE_ROWS = [
   ['store_domain', 'store', '<store>.sqlite', 'automatic', mDomain],
   ['store_trust_tier', 'store', 'items.trust_tier', 'automatic', mTrust],
-  ['tier_copy_domain', 'tier-ledger', 'tier_copies.trust_domain', 'automatic', mDomain],
-  ['ledger_metadata_tier', 'tier-ledger', 'tier_items.metadata_tier', 'automatic', mLedger],
-  ['ledger_content_tier', 'tier-ledger', 'tier_items.content_tier', 'automatic', mLedger],
-  [
-    'ledger_target_metadata_tier',
-    'tier-ledger',
-    'tier_items.target_metadata_tier',
-    'automatic',
-    mLedger,
-  ],
-  [
-    'ledger_target_content_tier',
-    'tier-ledger',
-    'tier_items.target_content_tier',
-    'automatic',
-    mLedger,
-  ],
-  ['ledger_stored_domain', 'tier-ledger', 'tier_items.stored_trust_domain', 'automatic', mDomain],
-  ['ledger_stored_trust_tier', 'tier-ledger', 'tier_items.stored_trust_tier', 'automatic', mTrust],
-  ['ledger_pending', 'tier-ledger', 'tier_items.{metadata,content}_pending', 'automatic', mSecHold],
-  ['ledger_override', 'tier-ledger', 'tier_items[decided_by=override]', 'manual', mLedger],
-  ['ledger_owner_rule', 'tier-ledger', 'tier_items[decided_by=owner_rule]', 'owner_rule', mLedger],
-  ['tier_override', 'tier-ledger', 'tier_overrides.override_json', 'manual', mLedger],
-  ['tier_write_intent', 'tier-ledger', 'tier_write_intents.kind', 'secret', mSecret],
+  ['tier_copy_domain', TL, 'tier_copies.trust_domain', 'automatic', mDomain],
+  ['ledger_metadata_tier', TL, 'tier_items.metadata_tier', 'automatic', mLedger],
+  ['ledger_content_tier', TL, 'tier_items.content_tier', 'automatic', mLedger],
+  ['ledger_target_metadata_tier', TL, 'tier_items.target_metadata_tier', 'automatic', mLedger],
+  ['ledger_target_content_tier', TL, 'tier_items.target_content_tier', 'automatic', mLedger],
+  ['ledger_stored_domain', TL, 'tier_items.stored_trust_domain', 'automatic', mDomain],
+  ['ledger_stored_trust_tier', TL, 'tier_items.stored_trust_tier', 'automatic', mTrust],
+  ['ledger_pending', TL, 'tier_items.{metadata,content}_pending', 'automatic', mSecHold],
+  ['ledger_override', TL, 'tier_items[decided_by=override]', 'manual', mLedger],
+  ['ledger_owner_rule', TL, 'tier_items[decided_by=owner_rule]', 'owner_rule', mLedger],
+  ['tier_override', TL, 'tier_overrides.override_json', 'manual', mLedger],
+  ['tier_write_intent', TL, 'tier_write_intents.kind', 'secret', mSecret],
   ['sniffer_verdict', 'tier-sniffer', 'sniffer_verdicts.tier', 'automatic', mSniff],
   ['chunk_window_verdict', 'tier-sniffer', 'chunk_window_verdicts.tier', 'automatic', mWin],
   ['secret_location', 'secret-locations', 'secret_locations', 'secret', mSecret],
@@ -151,7 +156,7 @@ const PLACE_ROWS = [
     mLedger,
   ],
   ['display_level', 'owner-config', 'display level vocabulary', 'automatic', mDisp],
-  ['unreadable_record', 'tier-ledger', 'malformed JSON or missing signal', 'automatic', mSecHold],
+  ['unreadable_record', TL, 'malformed JSON or missing signal', 'automatic', mSecHold],
 ] as const;
 
 export type V1LevelPlaceId = (typeof PLACE_ROWS)[number][0];
@@ -217,14 +222,15 @@ export function resolveV1ItemLevel(records: readonly V1LevelRecord[]): V1Resolve
     floorAboveOwnerChoice: hasOwnerDecision && tier > maxOwnerDecision,
   });
 
-  if (floor === LEVEL_SECRET) {
+  if (floor === LEVEL_SECRET)
     return mk(LEVEL_SECRET, 'secret_screen', LEVEL_SECRET, false, true, !anyCurrentOrItemSecret);
-  }
 
-  let hasAnyComplete = false;
-  let settledAtFloor = false;
-  let settledManual = false;
-  let settledOwnerRule = false;
+  let [hasAnyComplete, settledAtFloor, settledManual, settledOwnerRule] = [
+    false,
+    false,
+    false,
+    false,
+  ];
   for (const rec of records) {
     if (!rec.complete || rec.about === 'older_copy') continue;
     hasAnyComplete = true;

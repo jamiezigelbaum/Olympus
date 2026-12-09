@@ -10,7 +10,6 @@ import {
   type Level,
   type NormalizedSenderFact,
 } from '@olympus/memory-core';
-import type { MigratedOwnerRule } from './v1-settings.ts';
 import {
   V1_EXCERPT_MAX_CHARS,
   V1_LEVEL_PLACE_BY_ID,
@@ -18,6 +17,7 @@ import {
   type V1LevelRecord,
   type V1RecordAbout,
 } from './v1-levels.ts';
+import type { MigratedOwnerRule } from './v1-settings.ts';
 import {
   v1SubjectKey,
   type IntentFact,
@@ -25,10 +25,10 @@ import {
   type OverrideEntry,
   type RawChunk,
   type SecretLocRow,
-  type SnifferVerdictRow,
+  type SnifferFact,
   type StoreCopy,
   type TierCopyRow,
-  type WindowVerdictRow,
+  type WindowFact,
 } from './v1-sidecars.ts';
 import type { V1TrustDomainName } from './v1-sources.ts';
 
@@ -44,7 +44,6 @@ export interface MigratedChunk {
   readonly embedding_model: string | null;
   readonly embedding_dim: number | null;
 }
-
 export interface MigratedSecretItem {
   readonly external_id: string;
   readonly part: string;
@@ -85,19 +84,12 @@ export function buildSenderFact(
   if (!senderId && !senderLabel && isOwner === null) return null;
   const raw = senderId?.trim() || senderLabel?.trim() || '';
   if (!raw) return { identities: [], is_from_me: isOwner === 1 };
-  let kind: IdentityKind = 'provider_id';
-  let value = raw;
+  let [kind, value]: [IdentityKind, string] = ['provider_id', raw];
   if (raw.endsWith('@lid')) kind = 'whatsapp_lid';
-  else if (raw.endsWith('@s.whatsapp.net')) {
-    kind = 'phone';
-    value = `+${raw.slice(0, -'@s.whatsapp.net'.length)}`;
-  } else if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
-    kind = 'email';
-    value = raw.toLowerCase();
-  } else if (raw.startsWith('@')) {
-    kind = 'handle';
-    value = raw.slice(1).toLowerCase();
-  }
+  else if (raw.endsWith('@s.whatsapp.net'))
+    [kind, value] = ['phone', `+${raw.slice(0, -'@s.whatsapp.net'.length)}`];
+  else if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) [kind, value] = ['email', raw.toLowerCase()];
+  else if (raw.startsWith('@')) [kind, value] = ['handle', raw.slice(1).toLowerCase()];
   return {
     identities: [
       {
@@ -116,17 +108,18 @@ export function buildMigratedChunks(chunks: readonly RawChunk[]): MigratedChunk[
   return chunks.map((c) => {
     const start = off;
     off += c.bounded_text.length;
+    const mediaPath = c.media_sha256
+      ? `${c.media_sha256.toLowerCase()}.jpg`
+      : c.media_path
+        ? basename(c.media_path)
+        : null;
     return {
       chunk_index: c.chunk_index,
       start_char: start,
       end_char: off,
       text: c.bounded_text,
       text_hash: c.content_hash,
-      media_path: c.media_sha256
-        ? `${c.media_sha256.toLowerCase()}.jpg`
-        : c.media_path
-          ? basename(c.media_path)
-          : null,
+      media_path: mediaPath,
       media_sha256: c.media_sha256,
       embedding: c.embedding,
       embedding_model: c.embedding_model,
@@ -145,13 +138,18 @@ export function collectSubjectKeys(
   secRows: readonly SecretLocRow[],
 ): string[] {
   const seen = new Set<string>();
-  const add = (p: string, a: string, c: string, id: string) => seen.add(v1SubjectKey(p, a, c, id));
+  const out: string[] = [];
+  const add = (p: string, a: string, c: string, id: string) => {
+    const k = `${p}\0${a}\0${c}\0${id}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push(v1SubjectKey(p, a, c, id));
+  };
   for (const c of copies)
     add(c.row.provider, c.row.account_scope, c.row.conv, c.row.provider_item_id);
-  for (const r of [...ledgerRows, ...tierCopyRows, ...secRows]) {
+  for (const r of [...ledgerRows, ...tierCopyRows, ...secRows])
     add(r.provider, r.account_scope, r.conversation_key ?? '', r.provider_item_id);
-  }
-  return [...seen];
+  return out;
 }
 
 export function choosePrimaryCopy(copies: readonly StoreCopy[]): StoreCopy {
@@ -164,8 +162,8 @@ export function choosePrimaryCopy(copies: readonly StoreCopy[]): StoreCopy {
   return best;
 }
 
-const isHighSurrogate = (c: number): boolean => c >= 0xd800 && c <= 0xdbff; // number-ok: UTF-16
-const isLowSurrogate = (c: number): boolean => c >= 0xdc00 && c <= 0xdfff; // number-ok: UTF-16
+const isHighSurrogate = (c: number) => c >= 0xd800 && c <= 0xdbff; // number-ok: UTF-16
+const isLowSurrogate = (c: number) => c >= 0xdc00 && c <= 0xdfff; // number-ok: UTF-16
 
 /** Surrogate-safe 1,200-char raw window count matching v1 chunk-release.ts:158-165. */
 export function countV1ExcerptWindows(text: string): number {
@@ -176,9 +174,8 @@ export function countV1ExcerptWindows(text: string): number {
       end < text.length &&
       isHighSurrogate(text.charCodeAt(end - 1)) &&
       isLowSurrogate(text.charCodeAt(end))
-    ) {
+    )
       end = Math.max(off + 1, end - 1);
-    }
     off = end;
   }
   return count;
@@ -210,16 +207,13 @@ function areCurrentWindowsComplete(
   subj: string | null,
   hasWindowVerdict: (subj: string, contentHash: string, windowIndex: number) => boolean,
 ): boolean {
-  if (!subj || chunks.length === 0) return false;
-  let covered = 0;
-  let total = 0;
+  if (!subj || !chunks.length) return false;
+  let [covered, total] = [0, 0];
   for (const ch of chunks) {
     covered += ch.bounded_text.length;
     const n = countV1ExcerptWindows(ch.bounded_text);
     total += n;
-    for (let w = 0; w < n; w += 1) {
-      if (!hasWindowVerdict(subj, ch.content_hash, w)) return false;
-    }
+    for (let w = 0; w < n; w += 1) if (!hasWindowVerdict(subj, ch.content_hash, w)) return false;
   }
   return total > 0 && covered >= rawBody.length;
 }
@@ -231,11 +225,10 @@ export interface CollectLevelInput {
   readonly overrideEntries: readonly OverrideEntry[];
   readonly intentFact: IntentFact;
   readonly secRows: readonly SecretLocRow[];
-  readonly snifferVerdicts: readonly SnifferVerdictRow[];
-  readonly windowRows: readonly WindowVerdictRow[];
+  readonly snifferFacts: readonly SnifferFact[];
+  readonly windowFacts: readonly WindowFact[];
   readonly chosenChunks: readonly RawChunk[];
   readonly primarySubj: string | null;
-  readonly primaryContentHash: string | null;
   readonly rawBody: string;
   readonly hasWindowVerdict: (subj: string, contentHash: string, windowIndex: number) => boolean;
   readonly matchedRules: readonly MigratedOwnerRule[];
@@ -263,14 +256,13 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
     mapAdd('store_domain', c.domain, about, false);
     mapAdd('store_trust_tier', c.row.trust_tier, about, false);
   }
-  for (const tc of p.tierCopyRows) {
+  for (const tc of p.tierCopyRows)
     mapAdd(
       'tier_copy_domain',
       tc.trust_domain,
       tc.copy_state === 'current' ? 'current_body' : 'older_copy',
       false,
     );
-  }
   for (const l of p.ledgerRows) {
     const reasons = parseJsonArr(l.reasons_json);
     const pending =
@@ -292,50 +284,40 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
         isOv || isRule || m.claim >= LEVEL_SECURE || p.rawBody.length <= V1_EXCERPT_MAX_CHARS;
       add(place, m.claim, isOv || isRule ? 'item' : 'current_body', !pending && m.known && covers);
     }
-    if (l.target_metadata_tier != null)
-      mapAdd('ledger_target_metadata_tier', l.target_metadata_tier, 'current_body', false);
-    if (l.target_content_tier != null)
-      mapAdd('ledger_target_content_tier', l.target_content_tier, 'current_body', false);
-    if (l.stored_trust_domain != null)
-      mapAdd('ledger_stored_domain', l.stored_trust_domain, 'current_body', false);
-    if (l.stored_trust_tier != null)
-      mapAdd('ledger_stored_trust_tier', l.stored_trust_tier, 'current_body', false);
+    const optFields: readonly [V1LevelPlaceId, string | null][] = [
+      ['ledger_target_metadata_tier', l.target_metadata_tier],
+      ['ledger_target_content_tier', l.target_content_tier],
+      ['ledger_stored_domain', l.stored_trust_domain],
+      ['ledger_stored_trust_tier', l.stored_trust_tier],
+    ];
+    for (const [place, raw] of optFields)
+      if (raw != null) mapAdd(place, raw, 'current_body', false);
     if (pending) add('ledger_pending', LEVEL_SECURE, 'current_body', false);
   }
   for (const ov of p.overrideEntries) {
     if (ov.unreadable) add('unreadable_record', LEVEL_SECURE, 'item', false);
     else mapAdd('tier_override', ov.tierRaw, 'item', true);
   }
-  for (let i = 0; i < p.intentFact.secretCount; i += 1)
-    add('tier_write_intent', LEVEL_SECRET, 'item', true);
+  if (p.intentFact.hasSecret) add('tier_write_intent', LEVEL_SECRET, 'item', true);
   for (let i = 0; i < p.secRows.length; i += 1) add('secret_location', LEVEL_SECRET, 'item', true);
-
-  const curHashes = new Set(p.chosenChunks.map((c) => c.content_hash));
-  if (p.primaryContentHash) curHashes.add(p.primaryContentHash);
-  for (const v of p.snifferVerdicts) {
-    const isCur =
-      p.primarySubj !== null &&
-      v.model_subject === p.primarySubj &&
-      (v.content_hash === null || curHashes.has(v.content_hash));
-    mapAdd('sniffer_verdict', v.tier, isCur ? 'current_body' : 'older_copy', false);
+  for (const f of p.snifferFacts) {
+    if (f.curMax !== null) add('sniffer_verdict', f.curMax, 'current_body', false);
+    if (f.oldMax !== null) add('sniffer_verdict', f.oldMax, 'older_copy', false);
   }
-
-  const winOk = areCurrentWindowsComplete(
-    p.rawBody,
-    p.chosenChunks,
-    p.primarySubj,
-    p.hasWindowVerdict,
-  );
-  for (const w of p.windowRows) {
-    const isCur =
-      p.primarySubj !== null && w.subject_key === p.primarySubj && curHashes.has(w.content_hash);
-    mapAdd('chunk_window_verdict', w.tier, isCur ? 'current_body' : 'older_copy', isCur && winOk);
+  const hasCurWin = p.windowFacts.some((f) => f.curMax !== null);
+  const winOk =
+    hasCurWin &&
+    areCurrentWindowsComplete(p.rawBody, p.chosenChunks, p.primarySubj, p.hasWindowVerdict);
+  for (const f of p.windowFacts) {
+    if (f.curMax !== null)
+      add('chunk_window_verdict', f.curMax, 'current_body', winOk && f.curKnown);
+    if (f.oldMax !== null) add('chunk_window_verdict', f.oldMax, 'older_copy', false);
   }
   for (const c of p.allCopies) {
     const about: V1RecordAbout = c.active ? 'current_body' : 'older_copy';
     for (const ch of c.chunks) {
       if (!ch.media_sha256) continue;
-      if (ch.media_verdicts.length === 0) {
+      if (!ch.media_verdicts.length) {
         add('media_judgment', LEVEL_SECURE, about, false);
         continue;
       }
@@ -345,8 +327,7 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
       }
     }
   }
-  for (const rule of p.matchedRules) {
+  for (const rule of p.matchedRules)
     add(rule.place, rule.ruleInput.tier ?? LEVEL_SECURE, 'item', true);
-  }
   return recs;
 }
