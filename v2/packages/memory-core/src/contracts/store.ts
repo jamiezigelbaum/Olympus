@@ -286,6 +286,7 @@ export interface Store {
   // Accounts, conversations, folders, people
   upsertAccount(input: UpsertAccountInput): Promise<Account>;
   getAccount(accountId: string): Promise<Account | null>;
+  /** His configuration, returned whole (L0 Amendment 31). */
   listAccounts(filter?: {
     readonly source?: string;
     readonly status?: AccountStatus;
@@ -339,6 +340,10 @@ export interface Store {
   upsertIdentity(input: UpsertIdentityInput): Promise<Identity>;
   findIdentity(key: IdentityKey): Promise<Identity | null>;
   joinPeople(fromPersonId: string, intoPersonId: string, reason: string): Promise<JoinPeopleResult>;
+  /**
+   * A person with more than `TOTAL_MATCHING_CAP` identities is refused with a `RangeError` naming
+   * the limit, never cut (L0 Amendment 31). The same holds for `listPeopleExclusions`.
+   */
   getPersonWithIdentities(
     personId: string,
   ): Promise<{ readonly person: Person; readonly identities: readonly Identity[] } | null>;
@@ -351,6 +356,7 @@ export interface Store {
   findPeopleByQuery(query: string, limit: number): Promise<readonly Person[]>;
   ensureOwnerPerson(): Promise<Person>;
   addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
+  /** Refused with a `RangeError` above `TOTAL_MATCHING_CAP` exclusions, never cut (L0 Amendment 31). */
   listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
   // Owner rules (raising rules update matching items in the same transaction, R40,
@@ -417,6 +423,7 @@ export interface Store {
     changeId: string,
     nowMs: number,
   ): Promise<{ readonly undone: boolean; readonly affected_item_count: number }>;
+  /** His configuration, returned whole (L0 Amendment 31). */
   listOwnerRules(filter?: {
     readonly target_kind?: OwnerRuleTargetKind;
     readonly target_id?: string;

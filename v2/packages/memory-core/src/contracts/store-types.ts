@@ -65,6 +65,8 @@ export type ChunkWriteRefusal =
  *   any check fails, nothing is written.
  * - A chunk's level is the highest level among its members and is never worked out from dates.
  * - `last_item_id` is for display only and decides nothing.
+ * - `members` holds at most `CHAT_STRETCH_MAX_MESSAGES` items; more is a `RangeError` before
+ *   anything is written (L0 Amendment 31).
  */
 export interface UpsertChunkInput {
   readonly id?: string;
