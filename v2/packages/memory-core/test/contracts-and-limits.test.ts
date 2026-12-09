@@ -36,6 +36,7 @@ import {
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
+  type AnswerCoverage,
   type AttachmentSummary,
   type ChunkMemberInput,
   type ChunkWriteRefusal,
@@ -65,6 +66,7 @@ import {
   type ReplaceChunksResult,
   type RescreenItemResult,
   type ResolvedSender,
+  type SearchFacets,
   type SearchHit,
   type SortStage,
   type SortStageDeps,
@@ -428,7 +430,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
     expect(STORE_CONTRACT_METHODS).toHaveLength(50);
-    expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer']);
+    expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
     // Clean plain object and clean class with JS #private state pass.
@@ -437,6 +439,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       read: async () => ({ status: 'done' }),
       search: async () => ({ status: 'done' }),
       answer: async () => ({ status: 'done' }),
+      resolveNames: async () => [],
     };
     expect(collectSideDoorIssues(cleanPlainVerbs, VERBS_CONTRACT_METHODS, 'Verbs')).toEqual([]);
 
@@ -790,6 +793,41 @@ describe('L0 memory-core contracts, types, and limits', () => {
       expect(() => assertStoreModuleExports(withDefault, 'DefaultStore')).toThrow();
     },
   );
+
+  test('Amendment 14: names_only_count on AnswerCoverage, by_folder on SearchFacets, and names_only omitted_reason', () => {
+    const coverage: AnswerCoverage = {
+      searched_sources: ['dropbox'],
+      items_considered: 2,
+      pending_extract_count: 0,
+      pending_judge_count: 0,
+      parked_failure_count: 0,
+      unreadable_count: 0,
+      partial_extract_count: 0,
+      names_only_count: 1,
+      stale_accounts: [],
+    };
+    const facets: SearchFacets = {
+      by_source: [],
+      by_year: [],
+      by_person: [],
+      by_folder: [{ key: 'fld-1', label: 'Cold Archive', count: 1 }],
+    };
+    const reason: ReadItemPayload['omitted_reason'] = 'names_only';
+
+    expect(coverage.names_only_count).toBe(1);
+    expect(facets.by_folder[0]?.label).toBe('Cold Archive');
+    expect(reason).toBe('names_only');
+  });
+
+  test('Amendment 15: Store.searchNames accepts kinds and Verbs exposes resolveNames', () => {
+    type SearchNamesParams = Parameters<Store['searchNames']>;
+    type KindsParam = SearchNamesParams[3];
+    const kinds: KindsParam = ['folder', 'person'];
+    const resolveNamesRef: Verbs['resolveNames'] | undefined = undefined;
+
+    expect(kinds).toEqual(['folder', 'person']);
+    expect(resolveNamesRef).toBeUndefined();
+  });
 });
 
 runConnectorConformance(() => {
