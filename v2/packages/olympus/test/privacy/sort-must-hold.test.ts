@@ -153,7 +153,7 @@ test('must-hold: an overlong item stays pending without sending an excerpt', asy
   expect(result.undecided[0]?.judged_hash).toBe(item.body_hash);
 });
 
-test('must-hold: sort sends the exact v1 judge prompt with translated levels', async () => {
+test('must-hold: the judge prompt maps v1 levels in one pass', async () => {
   // SNIFFER_SYSTEM_PROMPT from v1-archive:src/workers/classification/sniffer.ts.
   const original = await readFile(new URL('./v1-sort-prompt.txt', import.meta.url), 'utf8');
   const oldLowest = ['pers', 'onal'].join('');
@@ -168,5 +168,7 @@ test('must-hold: sort sends the exact v1 judge prompt with translated levels', a
   const { stage, calls } = sortFixture(decide, '');
   await stage.sort([item]);
   expect(calls).toHaveLength(1);
-  expect(calls[0]?.policy_prompt).toBe(expected);
+  const prompt = calls[0]?.policy_prompt;
+  expect(prompt?.toLowerCase()).not.toContain(oldLowest);
+  expect(prompt).toBe(expected);
 });

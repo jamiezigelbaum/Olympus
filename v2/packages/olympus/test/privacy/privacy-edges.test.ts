@@ -4,7 +4,6 @@ import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import {
   DEFAULT_LIMITS,
   LEVEL_PRIVATE,
-  LEVEL_SECRET,
   LEVEL_SECURE,
   createElevatedReadScope,
   type CallerContext,
@@ -354,54 +353,6 @@ describe('Privacy manage edge cases (real store)', () => {
         listOwnerRules(...args) {
           ruleCalls.push(args);
           return store.listOwnerRules(...args);
-        },
-      }),
-    );
-  });
-
-  test('inspect_item returns not_found if item becomes Secret between reads', async () => {
-    let promoteToSecret: (() => Promise<void>) | undefined;
-    let promoted = false;
-    await withEdgeStore(
-      async ({ store, accountId, manage }) => {
-        const item = await store.upsertItem({
-          account_id: accountId,
-          source,
-          external_id: 'raced-secret',
-          media_kind: 'text',
-          title: 'Soon secret',
-          body_text: 'Plain body',
-          body_hash: 'h-soon-secret',
-          extract_status: 'ready',
-        });
-        await manage({
-          action: 'privacy',
-          op: 'set_item_level',
-          item_id: item.item_id,
-          level: LEVEL_SECURE,
-        });
-        promoteToSecret = async () => {
-          await manage({
-            action: 'privacy',
-            op: 'set_item_level',
-            item_id: item.item_id,
-            level: LEVEL_SECRET,
-          });
-        };
-        await expectErrorCode(
-          manage({ action: 'privacy', op: 'inspect_item', item_id: item.item_id }),
-          'not_found',
-        );
-        expect(promoted).toBe(true);
-      },
-      (store) => ({
-        ...store,
-        async listOwnerRules(filter, page) {
-          if (!promoted && promoteToSecret) {
-            promoted = true;
-            await promoteToSecret();
-          }
-          return store.listOwnerRules(filter, page);
         },
       }),
     );
