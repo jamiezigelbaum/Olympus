@@ -46,7 +46,7 @@ async function drain(helper: string, oneFile = false) {
     localHandler: {
       ...local,
       async list(rel) {
-        const listing = await local.list(rel);
+        const listing = await local.list!(rel);
         if (!oneFile || rel !== 'spool' || listing.outcome !== 'ok') return listing;
         const first = listing.entries.find((entry) => entry.name.endsWith('.jsonl'));
         return { ...listing, entries: first ? [first] : [] };
