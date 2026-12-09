@@ -1,6 +1,6 @@
-// Connector contract: SourceDescriptor, normalized item batch, connector context,
-// typed HTTP errors, sign-in lifecycle, and spend reporting (Plan section 9, R23, R31, R34, R42).
-// Interfaces and constants only.
+// Connector contract: SourceDescriptor, SourceHttpSpec, checkConnectorUrl, normalized item batch,
+// connector context, typed HTTP errors, sign-in lifecycle, and spend reporting
+// (Plan section 9, R23, R31, R34, R42, L0 Amendments 17, 18, 21).
 
 import type { LimitName, Limits } from '../limits.ts';
 import type {
@@ -93,16 +93,43 @@ export interface SourceLocalSpec {
   readonly handover: string;
 }
 
-export interface SourceDescriptor {
+/**
+ * The hosts a source's requests may go to (L0 Amendment 21). Each entry is an origin:
+ * `https://api.example.com`, or `https://*.example.net` for every host under a name.
+ * `https` only. An address on this machine or on a private network matches no pattern
+ * and has to be written out whole, which only a built-in source may do.
+ */
+export interface SourceHttpSpec {
+  /** Requests to these are signed with the account's stored sign-in. */
+  readonly signed: readonly string[];
+  /** Requests to these are sent with no sign-in (media hosts, public pages). */
+  readonly open?: readonly string[];
+}
+
+interface SourceDescriptorBase {
   readonly sourceId: string;
   readonly displayName: string;
   readonly logoSvg: string;
-  readonly auth: SourceAuthSpec;
   readonly capabilities: SourceCapabilities;
   readonly ruleGroupings: readonly OwnerRuleTargetKind[];
   readonly parts: readonly SourcePartDescriptor[];
   readonly local?: SourceLocalSpec;
 }
+
+/**
+ * Declarative source descriptor (L0 Amendment 21).
+ * `http` is required for any source whose `auth.kind` is not `'none'`; a source that makes no
+ * requests declares `{ signed: [] }`.
+ */
+export type SourceDescriptor =
+  | (SourceDescriptorBase & {
+      readonly auth: Extract<SourceAuthSpec, { readonly kind: 'none' }>;
+      readonly http?: SourceHttpSpec;
+    })
+  | (SourceDescriptorBase & {
+      readonly auth: Exclude<SourceAuthSpec, { readonly kind: 'none' }>;
+      readonly http: SourceHttpSpec;
+    });
 
 // --- Normalized item batch (R31, R42, L0 Amendment 7) ---
 
@@ -350,9 +377,8 @@ export interface ConnectorLocal {
 }
 
 /**
- * Spine-supplied runtime context for connectors (freeze review B).
- * - `http` automatically signs requests from stored credentials per SourceAuthSpec and refreshes once before reporting `auth_expired`.
- * - `http` is for the network. A `file:` address is `item_bad`.
+ * Spine-supplied runtime context for connectors (freeze review B, L0 Amendment 21).
+ * - `http` enforces declared origins (`SourceHttpSpec`) and sign-in attachment rules; see `http`.
  * - No credential getters/setters exist; declarative connectors never see a credential.
  * - A cursor is written only by `emit`, after the last write of the batch it came with has
  *   committed; every write of a batch can be repeated, so a batch written twice leaves the store
@@ -372,6 +398,21 @@ export interface ConnectorContext {
    */
   readonly limits: Limits;
   nowMs(): number;
+  /**
+   * Network HTTP client for connectors (L0 Amendment 21):
+   * - A request goes only to a declared origin (`SourceDescriptor.http`). One to any other origin
+   *   is answered `item_bad` before anything is sent, and the message names the host and never
+   *   the path or the query.
+   * - The stored sign-in is attached only for an origin in `signed` (refreshing once before
+   *   reporting `auth_expired`). A header or query value the connector sets under the name the
+   *   sign-in uses is refused the same way.
+   * - No redirect is followed by itself. A redirect is returned to the connector as the response
+   *   it is; following it is a new request through the same check.
+   * - A `file:` address stays refused (Amendment 17).
+   * - The sign-in addresses in `SourceAuthSpec` (`authUrl`, `tokenUrl`, `revocationUrl`) are the
+   *   spine's own requests and are not in this list.
+   * - One pure function decides origin and signing eligibility: `checkConnectorUrl`.
+   */
   http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
   getCursor(): Promise<Readonly<Record<string, unknown>>>;
   isKnownExternalId(externalId: string): Promise<boolean>;
@@ -440,4 +481,271 @@ export interface Connector {
   identify?(ctx: ConnectorContext): Promise<ConnectorAccountIdentity>;
   /** Present ONLY when `descriptor.auth.kind === 'custom_session'`. Declarative sources omit it. */
   readonly session?: CustomSessionAuth;
+}
+
+// --- Connector URL host check (L0 Amendment 21) ---
+
+export type ConnectorUrlCheckResult =
+  | { readonly ok: true; readonly signed: boolean }
+  | { readonly ok: false; readonly reason: string };
+
+type Ipv4Octets = readonly [number, number, number, number];
+type Ipv6Groups = readonly [number, number, number, number, number, number, number, number];
+
+type ParsedDeclaredOrigin =
+  | { readonly kind: 'exact'; readonly hostname: string; readonly port: string }
+  | { readonly kind: 'wildcard'; readonly suffix: string; readonly port: string };
+
+const HTTPS_PREFIX = 'https://';
+
+function parseDottedIpv4(host: string): Ipv4Octets | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null; // number-ok: RFC 791 IPv4 octet count
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null; // number-ok: RFC 791 IPv4 octet max
+    octets.push(n);
+  }
+  const [a, b, c, d] = octets;
+  return [a!, b!, c!, d!];
+}
+
+function isLocalOrPrivateIpv4(octets: Ipv4Octets): boolean {
+  const [a, b, c] = octets;
+  if (a === 0 || a === 10 || a === 127) return true; // number-ok: RFC 1122/1918/6890 0/8, 10/8, 127/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // number-ok: RFC 6598 CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // number-ok: RFC 3927 link-local 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // number-ok: RFC 1918 private 172.16.0.0/12
+  if (a === 192 && ((b === 0 && c === 0) || b === 168)) return true; // number-ok: RFC 6890/1918 192.0.0.0/24, 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // number-ok: RFC 2544 benchmark 198.18.0.0/15
+  return a >= 224; // number-ok: RFC 5771 multicast/reserved 224.0.0.0/3
+}
+
+function parseIpv6(host: string): Ipv6Groups | null {
+  let body = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  const zoneIdx = body.indexOf('%');
+  if (zoneIdx !== -1) body = body.slice(0, zoneIdx);
+  if (!body.includes(':')) return null;
+
+  if (body.includes('.')) {
+    const lastColon = body.lastIndexOf(':');
+    const tail = parseDottedIpv4(body.slice(lastColon + 1));
+    if (!tail) return null;
+    const [a, b, c, d] = tail;
+    const hi = ((a << 8) | b).toString(16); // number-ok: RFC 4291 IPv6 embedded IPv4 shift/hex
+    const lo = ((c << 8) | d).toString(16); // number-ok: RFC 4291 IPv6 embedded IPv4 shift/hex
+    body = `${body.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = body.split('::');
+  if (halves.length > 2) return null;
+  const parseList = (seg: string): number[] | null => {
+    if (seg.length === 0) return [];
+    const out: number[] = [];
+    for (const part of seg.split(':')) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return null;
+      out.push(Number.parseInt(part, 16)); // number-ok: RFC 4291 IPv6 hex radix
+    }
+    return out;
+  };
+
+  let groups: number[];
+  if (halves.length === 2) {
+    const left = parseList(halves[0]!);
+    const right = parseList(halves[1]!);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length); // number-ok: RFC 4291 IPv6 group count
+    if (missing < 1) return null;
+    groups = [...left, ...Array<number>(missing).fill(0), ...right];
+  } else {
+    const parsed = parseList(halves[0]!);
+    if (!parsed || parsed.length !== 8) return null; // number-ok: RFC 4291 IPv6 group count
+    groups = parsed;
+  }
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  return [g0!, g1!, g2!, g3!, g4!, g5!, g6!, g7!];
+}
+
+function ipv4FromHextetPair(hi: number, lo: number): Ipv4Octets {
+  return [
+    (hi >> 8) & 0xff, // number-ok: RFC 4291 IPv6 octet extraction
+    hi & 0xff, // number-ok: RFC 4291 IPv6 octet extraction
+    (lo >> 8) & 0xff, // number-ok: RFC 4291 IPv6 octet extraction
+    lo & 0xff, // number-ok: RFC 4291 IPv6 octet extraction
+  ];
+}
+
+function isLocalOrPrivateIpv6(groups: Ipv6Groups): boolean {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  const zero0to4 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (zero0to4 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return true; // ::, ::1
+  const isMapped = zero0to4 && g5 === 0xffff; // number-ok: RFC 4291 IPv4-mapped ::ffff:0:0/96
+  const isTranslated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0; // number-ok: RFC 2765 ::ffff:0:0:0/96
+  if (isMapped || isTranslated || (zero0to4 && g5 === 0 && (g6 !== 0 || g7 > 1))) {
+    return isLocalOrPrivateIpv4(ipv4FromHextetPair(g6, g7));
+  }
+  const isNat64 = g0 === 0x0064 && g1 === 0xff9b; // number-ok: RFC 6052/8215 NAT64 64:ff9b::/96
+  if (isNat64) {
+    if (g2 === 1) return true;
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      return isLocalOrPrivateIpv4(ipv4FromHextetPair(g6, g7));
+    }
+  }
+  const is6to4 = g0 === 0x2002; // number-ok: RFC 3056 6to4 2002::/16
+  if (is6to4) return isLocalOrPrivateIpv4(ipv4FromHextetPair(g1, g2));
+  if ((g0 & 0xfe00) === 0xfc00) return true; // number-ok: RFC 4193 ULA fc00::/7
+  if ((g0 & 0xffc0) === 0xfe80) return true; // number-ok: RFC 4291 link-local fe80::/10
+  if ((g0 & 0xffc0) === 0xfec0) return true; // number-ok: RFC 3879 site-local fec0::/10
+  return (g0 & 0xff00) === 0xff00; // number-ok: RFC 4291 multicast ff00::/8
+}
+
+function classifyHost(hostname: string): {
+  readonly isIpLiteral: boolean;
+  readonly isLocalOrPrivate: boolean;
+} {
+  const bare = hostname.replace(/\.+$/, '');
+  const ipv4 = parseDottedIpv4(bare);
+  if (ipv4) return { isIpLiteral: true, isLocalOrPrivate: isLocalOrPrivateIpv4(ipv4) };
+  const ipv6 = parseIpv6(bare);
+  if (ipv6) return { isIpLiteral: true, isLocalOrPrivate: isLocalOrPrivateIpv6(ipv6) };
+  const isLocalName =
+    bare === 'localhost' ||
+    bare.endsWith('.localhost') ||
+    bare === 'local' ||
+    bare.endsWith('.local') ||
+    bare === 'internal' ||
+    bare.endsWith('.internal') ||
+    !bare.includes('.');
+  return { isIpLiteral: false, isLocalOrPrivate: isLocalName };
+}
+
+function parseDeclaredOrigin(entry: string): ParsedDeclaredOrigin | null {
+  if (typeof entry !== 'string' || entry.length === 0 || entry.trim() !== entry) return null;
+  if (entry.slice(0, HTTPS_PREFIX.length).toLowerCase() !== HTTPS_PREFIX) return null;
+  const authority = entry.slice(HTTPS_PREFIX.length);
+  if (authority.length === 0 || /[/?#@\\\s]/.test(authority)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(entry);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.pathname !== '/' ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0 ||
+    parsed.hostname.length === 0 ||
+    parsed.hostname.endsWith('.')
+  ) {
+    return null;
+  }
+  if (parsed.hostname.includes('*')) {
+    if (!parsed.hostname.startsWith('*.')) return null;
+    const suffix = parsed.hostname.slice(2);
+    if (
+      suffix.length === 0 ||
+      suffix.includes('*') ||
+      suffix.startsWith('.') ||
+      suffix.endsWith('.') ||
+      suffix.includes('..') ||
+      !suffix.includes('.')
+    ) {
+      return null;
+    }
+    const cls = classifyHost(suffix);
+    if (cls.isIpLiteral || cls.isLocalOrPrivate) return null;
+    return { kind: 'wildcard', suffix, port: parsed.port };
+  }
+  return { kind: 'exact', hostname: parsed.hostname, port: parsed.port };
+}
+
+function matchesDeclaredOrigins(
+  entries: readonly string[],
+  hostname: string,
+  port: string,
+  allowWildcard: boolean,
+): boolean {
+  for (const entry of entries) {
+    const declared = parseDeclaredOrigin(entry);
+    if (!declared || declared.port !== port) continue;
+    if (declared.kind === 'exact') {
+      if (declared.hostname === hostname) return true;
+    } else if (
+      allowWildcard &&
+      hostname.length > declared.suffix.length + 1 &&
+      hostname.endsWith(`.${declared.suffix}`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure decision function for connector HTTP requests (L0 Amendment 21).
+ * Parses `url` once, compares scheme, host, and port (never a text prefix), treats IP addresses
+ * (IPv4, IPv6, with or without brackets, decimal or not) by value, refuses `file:` and non-`https:`
+ * schemes, prevents local/private hosts from matching wildcard patterns, and returns refusal
+ * reasons that name the host and never the path or query.
+ */
+export function checkConnectorUrl(spec: SourceHttpSpec, url: string): ConnectorUrlCheckResult {
+  if (typeof url !== 'string') return { ok: false, reason: 'invalid connector request URL' };
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { ok: false, reason: 'invalid connector request URL' };
+  }
+  if (parsed.protocol === 'file:') {
+    return { ok: false, reason: 'file: addresses are not allowed on ctx.http' };
+  }
+  if (parsed.protocol !== 'https:') {
+    const hostSuffix = parsed.hostname ? ` for host "${parsed.hostname}"` : '';
+    return {
+      ok: false,
+      reason: `connector request scheme "${parsed.protocol}" is not allowed${hostSuffix}`,
+    };
+  }
+  if (parsed.hostname.length === 0) {
+    return { ok: false, reason: 'connector request URL has no host' };
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    return {
+      ok: false,
+      reason: `connector request to host "${parsed.hostname}" must not include credentials in URL`,
+    };
+  }
+  if (parsed.hostname.endsWith('.')) {
+    return {
+      ok: false,
+      reason: `connector request host "${parsed.hostname}" is not in declared origins`,
+    };
+  }
+
+  const hostClass = classifyHost(parsed.hostname);
+  const allowWildcard = !hostClass.isIpLiteral && !hostClass.isLocalOrPrivate;
+
+  if (matchesDeclaredOrigins(spec.signed, parsed.hostname, parsed.port, allowWildcard)) {
+    return { ok: true, signed: true };
+  }
+  if (spec.open && matchesDeclaredOrigins(spec.open, parsed.hostname, parsed.port, allowWildcard)) {
+    return { ok: true, signed: false };
+  }
+
+  const hostWithPort = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+  if (hostClass.isLocalOrPrivate) {
+    return {
+      ok: false,
+      reason: `connector request host "${hostWithPort}" is a local or private address and is not declared`,
+    };
+  }
+  return {
+    ok: false,
+    reason: `connector request host "${hostWithPort}" is not in declared origins`,
+  };
 }

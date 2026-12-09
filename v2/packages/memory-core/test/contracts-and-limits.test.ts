@@ -324,6 +324,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       displayName: 'Synthetic A',
       logoSvg: '<svg/>',
       auth: { kind: 'none' },
+      http: { signed: [] },
       capabilities: {
         folders: false,
         conversations: false,
@@ -575,6 +576,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
         displayName: 'Synthetic Paging',
         logoSvg: '<svg/>',
         auth: { kind: 'none' },
+        http: { signed: [], open: ['https://synthetic.test'] },
         capabilities: {
           folders: false,
           conversations: false,
@@ -1192,6 +1194,7 @@ runConnectorConformance(() => {
     displayName: 'Synthetic Conformance',
     logoSvg: '<svg/>',
     auth: { kind: 'none' },
+    http: { signed: [], open: ['https://synthetic.test'] },
     capabilities: {
       folders: false,
       conversations: false,
