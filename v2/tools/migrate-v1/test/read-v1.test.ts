@@ -1261,11 +1261,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect(people.identities).toHaveLength(21);
     expect(people.contactCards).toHaveLength(7);
     expect(people.corrections).toHaveLength(3);
-    expect(people.corrections.map((c) => c.kind).sort()).toEqual([
-      'merge',
-      'not_same',
-      'rename',
-    ]);
+    expect(people.corrections.map((c) => c.kind).sort()).toEqual(['merge', 'not_same', 'rename']);
 
     const all: CollectedItem[] = [];
     const bySourceAndId = new Map<string, CollectedItem>();
