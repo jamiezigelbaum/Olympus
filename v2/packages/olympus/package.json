@@ -7,7 +7,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./api-types": "./src/engine/api-types.ts",
-    "./contracts": "./src/contracts.ts"
+    "./contracts": "./src/contracts.ts",
+    "./conformance/gate-manage-names": "./conformance/gate-manage-names.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

@@ -74,6 +74,7 @@ const VERBS_METHOD_MAP: Record<keyof Verbs, true> = {
   read: true,
   search: true,
   answer: true,
+  resolveNames: true,
 };
 
 const QUEUE_METHOD_MAP: Record<keyof Queue, true> = {
