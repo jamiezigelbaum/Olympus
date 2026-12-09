@@ -1,17 +1,89 @@
-// Conformance and proof tests for AudioExtractor (L9, Plan 4.2, R23, P14).
-// Runs under both `bun test` and `node --test` via v2/testkit.ts.
+// Conformance and proof tests for audio extraction via createExtractRunner (L9, Plan 4.2, R23, P14).
 
 import { spawnSync } from 'node:child_process';
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { ModelJob, ModelJobInputMap, ModelRouter, ModelRunResult, TranscribeJobInput } from '@olympus/memory-core';
+import { createExtractRunner } from '@olympus/extract';
+import type { AudioProgress } from '@olympus/extract';
+import { DEFAULT_LIMITS } from '@olympus/memory-core';
+import type {
+  ModelJob,
+  ModelJobInputMap,
+  ModelRouter,
+  ModelRunResult,
+  TranscribeJobInput,
+} from '@olympus/memory-core';
 import { runExtractorConformance } from '@olympus/memory-core/conformance/extractor';
 import { writeConnectorFixtures } from '../../../proving-ground/archive/connector-fixtures.ts';
 import { makeWav } from '../../../proving-ground/archive/formats.ts';
 import { PLANTED_FACTS } from '../../../proving-ground/archive/world.ts';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import { buildWavBuffer, createAudioExtractor, parseWavHeader } from '../src/audio.ts';
-import type { AudioProgress, WavInfo } from '../src/audio.ts';
+
+interface TestWavInfo {
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly bitsPerSample: number;
+  readonly dataOffset: number;
+  readonly dataSize: number;
+  readonly durationSeconds: number;
+}
+
+/** Test-only check that an encoder-produced WAV is the exact 44-byte header + PCM samples. */
+function inspectCanonicalWav(bytes: Uint8Array): TestWavInfo | null {
+  if (bytes.byteLength <= 44) return null;
+  const tag = (off: number) =>
+    Buffer.from(bytes.buffer, bytes.byteOffset + off, 4).toString('ascii');
+  if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE' || tag(12) !== 'fmt ' || tag(36) !== 'data') {
+    return null;
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const channels = v.getUint16(22, true);
+  const sampleRate = v.getUint32(24, true);
+  const byteRate = v.getUint32(28, true);
+  const bitsPerSample = v.getUint16(34, true);
+  const dataSize = v.getUint32(40, true);
+  if (v.getUint32(4, true) !== 36 + dataSize || 44 + dataSize !== bytes.byteLength) return null;
+  return {
+    sampleRate,
+    channels,
+    bitsPerSample,
+    dataOffset: 44,
+    dataSize,
+    durationSeconds: dataSize / byteRate,
+  };
+}
+
+/** Test-only synthetic PCM WAV builder for alternating tone/silence fixtures. */
+function makeSegmentedWav(
+  segments: readonly { readonly sec: number; readonly hz: number }[],
+  sampleRate = 16000,
+): Uint8Array {
+  const totalSamples = segments.reduce((acc, s) => acc + Math.round(s.sec * sampleRate), 0);
+  const dataSize = totalSamples * 2;
+  const out = Buffer.alloc(44 + dataSize);
+  out.write('RIFF', 0, 'ascii');
+  out.writeUInt32LE(36 + dataSize, 4);
+  out.write('WAVEfmt ', 8, 'ascii');
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(1, 22);
+  out.writeUInt32LE(sampleRate, 24);
+  out.writeUInt32LE(sampleRate * 2, 28);
+  out.writeUInt16LE(2, 32);
+  out.writeUInt16LE(16, 34);
+  out.write('data', 36, 'ascii');
+  out.writeUInt32LE(dataSize, 40);
+  let sampleIdx = 0;
+  for (const seg of segments) {
+    const count = Math.round(seg.sec * sampleRate);
+    for (let i = 0; i < count; i += 1, sampleIdx += 1) {
+      const val =
+        seg.hz > 0 ? Math.round(16000 * Math.sin((2 * Math.PI * seg.hz * i) / sampleRate)) : 0;
+      out.writeInt16LE(val, 44 + sampleIdx * 2);
+    }
+  }
+  return out;
+}
 
 function makeStubRouter(
   handler: (input: TranscribeJobInput, callIndex: number) => Promise<string> | string,
@@ -35,28 +107,16 @@ function makeStubRouter(
   };
 }
 
-/** Synthesizes a 16-bit mono 16kHz PCM WAV from alternating tone/silence segments (hz=0 for silence). */
-function makeSegmentedWav(segments: readonly { readonly sec: number; readonly hz: number }[], sampleRate = 16000): Uint8Array {
-  const totalSamples = segments.reduce((acc, s) => acc + Math.round(s.sec * sampleRate), 0);
-  const pcm = Buffer.alloc(totalSamples * 2);
-  let sampleIdx = 0;
-  for (const seg of segments) {
-    const count = Math.round(seg.sec * sampleRate);
-    for (let i = 0; i < count; i += 1, sampleIdx += 1) {
-      const val = seg.hz > 0 ? Math.round(16000 * Math.sin((2 * Math.PI * seg.hz * i) / sampleRate)) : 0;
-      pcm.writeInt16LE(val, sampleIdx * 2);
-    }
-  }
-  const info: WavInfo = {
-    audioFormat: 1, channels: 1, sampleRate, bitsPerSample: 16, blockAlign: 2, byteRate: sampleRate * 2,
-    dataOffset: 44, dataSize: pcm.byteLength, declaredDataSize: pcm.byteLength, truncated: false, durationSeconds: totalSamples / sampleRate,
-  };
-  return buildWavBuffer(info, pcm);
-}
-
-/** Measures peak absolute 16-bit amplitude in the last/first windowMs of a 16kHz mono PCM WAV. */
-function boundaryPeakAmplitude(wavBytes: Uint8Array, info: WavInfo, edge: 'start' | 'end', windowMs = 40): number {
-  const samples = Math.min(Math.floor((windowMs / 1000) * info.sampleRate), Math.floor(info.dataSize / 2));
+function boundaryPeakAmplitude(
+  wavBytes: Uint8Array,
+  info: TestWavInfo,
+  edge: 'start' | 'end',
+  windowMs = 40,
+): number {
+  const samples = Math.min(
+    Math.floor((windowMs / 1000) * info.sampleRate),
+    Math.floor(info.dataSize / 2),
+  );
   const startSample = edge === 'start' ? 0 : Math.floor(info.dataSize / 2) - samples;
   const view = new DataView(wavBytes.buffer, wavBytes.byteOffset + info.dataOffset, info.dataSize);
   let peak = 0;
@@ -68,8 +128,11 @@ function boundaryPeakAmplitude(wavBytes: Uint8Array, info: WavInfo, edge: 'start
 }
 
 runExtractorConformance(
-  () => ({
-    extractor: createAudioExtractor({ models: makeStubRouter(() => 'Sample conformance transcript.') }),
+  ({ limits }) => ({
+    extractor: createExtractRunner({
+      limits,
+      models: makeStubRouter(() => 'Sample conformance transcript.'),
+    }),
     sampleFilename: 'sample.wav',
     sampleMimeType: 'audio/wav',
     sampleContent: makeWav(4000, 440),
@@ -85,16 +148,19 @@ describe('AudioExtractor proofs (L9)', () => {
       const files = await readdir(connectorsDir);
       const transcriptFile = files.find((f) => f.endsWith('-transcripts.json'));
       expect(transcriptFile).toBeDefined();
-      const map = JSON.parse(await readFile(join(connectorsDir, transcriptFile!), 'utf8')) as Record<string, string>;
+      const map = JSON.parse(
+        await readFile(join(connectorsDir, transcriptFile!), 'utf8'),
+      ) as Record<string, string>;
       const entries = Object.entries(map);
       expect(entries.length).toBeGreaterThan(0);
 
       const seenCalls: TranscribeJobInput[] = [];
       let currentExpected = '';
-      const extractor = createAudioExtractor({
+      const extractor = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         models: makeStubRouter(async (input) => {
           seenCalls.push(input);
-          const info = parseWavHeader(new Uint8Array(await readFile(input.audio_path)));
+          const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
           expect(info).not.toBeNull();
           expect(info?.sampleRate).toBe(16000);
           expect(info?.channels).toBe(1);
@@ -127,7 +193,7 @@ describe('AudioExtractor proofs (L9)', () => {
     });
   });
 
-  test('prepares compressed Opus/OGG audio into 16kHz mono PCM WAV inside no-network sandbox (requires ffmpeg)', async () => {
+  test('prepares compressed Opus/OGG audio into 16kHz mono PCM WAV inside sandbox', async () => {
     const ffCheck = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
     expect(ffCheck.status).toBe(0);
 
@@ -135,22 +201,35 @@ describe('AudioExtractor proofs (L9)', () => {
       const wavPath = join(dir, 'src.wav');
       const oggPath = join(dir, 'voice.ogg');
       await writeFile(wavPath, makeWav(8000, 440));
-      const enc = spawnSync('ffmpeg', ['-y', '-i', wavPath, '-c:a', 'libopus', oggPath], { stdio: 'pipe' });
+      const enc = spawnSync('ffmpeg', ['-y', '-i', wavPath, '-c:a', 'libopus', oggPath], {
+        stdio: 'pipe',
+      });
       expect(enc.status).toBe(0);
 
-      let inspectedRate = 0, inspectedChannels = 0, inspectedBits = 0;
-      const extractor = createAudioExtractor({
+      let inspectedRate = 0;
+      let inspectedChannels = 0;
+      let inspectedBits = 0;
+      const extractor = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         models: makeStubRouter(async (input) => {
-          const info = parseWavHeader(new Uint8Array(await readFile(input.audio_path)));
+          const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
           expect(info).not.toBeNull();
-          if (info) { inspectedRate = info.sampleRate; inspectedChannels = info.channels; inspectedBits = info.bitsPerSample; }
+          if (info) {
+            inspectedRate = info.sampleRate;
+            inspectedChannels = info.channels;
+            inspectedBits = info.bitsPerSample;
+          }
           return PLANTED_FACTS.voiceTranscript;
         }),
       });
 
       const st = await stat(oggPath);
       const res = await extractor.extract({
-        item_id: 'ogg-1', file_path: oggPath, mime_type: 'audio/ogg', filename: 'voice.ogg', size_bytes: st.size,
+        item_id: 'ogg-1',
+        file_path: oggPath,
+        mime_type: 'audio/ogg',
+        filename: 'voice.ogg',
+        size_bytes: st.size,
       });
       expect(res.status).toBe('ready');
       if (res.status === 'ready') {
@@ -166,26 +245,27 @@ describe('AudioExtractor proofs (L9)', () => {
   test('cuts long audio with silences at silences under AUDIO_CHUNK_MAX_SECONDS and reports progress per chunk', async () => {
     await withTempDir('olympus-l9-silence-cut-', async (dir) => {
       const wavPath = join(dir, 'long-with-silences.wav');
-      // 11.0s total: tone [0..3.0], silence [3.0..3.6], tone [3.6..7.0], silence [7.0..7.6], tone [7.6..11.0]
-      // With AUDIO_CHUNK_MAX_SECONDS = 5, cuts must land inside the two silences (~3.3s and ~7.3s), never at 5.0s / 10.0s.
-      const wav = makeSegmentedWav([
-        { sec: 3.0, hz: 440 },
-        { sec: 0.6, hz: 0 },
-        { sec: 3.4, hz: 520 },
-        { sec: 0.6, hz: 0 },
-        { sec: 3.4, hz: 660 },
-      ], 22050); // 22.05 kHz source proves re-encoding to 16 kHz mono too
+      const wav = makeSegmentedWav(
+        [
+          { sec: 3.0, hz: 440 },
+          { sec: 0.6, hz: 0 },
+          { sec: 3.4, hz: 520 },
+          { sec: 0.6, hz: 0 },
+          { sec: 3.4, hz: 660 },
+        ],
+        22050,
+      );
       await writeFile(wavPath, wav);
       const st = await stat(wavPath);
 
       const inspected: { duration: number; endPeak: number; startPeak: number }[] = [];
       const progressEvents: AudioProgress[] = [];
-      const extractor = createAudioExtractor({
-        limits: { AUDIO_CHUNK_MAX_SECONDS: 5 },
+      const extractor = createExtractRunner({
+        limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 5 },
         onProgress: (p) => progressEvents.push(p),
         models: makeStubRouter(async (input, idx) => {
           const bytes = new Uint8Array(await readFile(input.audio_path));
-          const info = parseWavHeader(bytes);
+          const info = inspectCanonicalWav(bytes);
           expect(info).not.toBeNull();
           expect(info?.sampleRate).toBe(16000);
           expect(info?.channels).toBe(1);
@@ -201,22 +281,24 @@ describe('AudioExtractor proofs (L9)', () => {
         }),
       });
 
-      const res = await extractor.extract({ item_id: 'sil-1', file_path: wavPath, mime_type: 'audio/wav', size_bytes: st.size });
+      const res = await extractor.extract({
+        item_id: 'sil-1',
+        file_path: wavPath,
+        mime_type: 'audio/wav',
+        size_bytes: st.size,
+      });
       expect(res.status).toBe('ready');
       expect(inspected.length).toBe(3);
       for (const c of inspected) expect(c.duration).toBeLessThanOrEqual(5.01);
-      // Cut 1 landed inside [3.0, 3.6] (~3.3s), Cut 2 landed inside [7.0, 7.6] (~4.0s chunk 2)
       expect(inspected[0]!.duration).toBeGreaterThan(3.0);
       expect(inspected[0]!.duration).toBeLessThan(3.6);
       expect(inspected[0]!.duration + inspected[1]!.duration).toBeGreaterThan(7.0);
       expect(inspected[0]!.duration + inspected[1]!.duration).toBeLessThan(7.6);
-      // Boundaries around the two internal cuts are silent (not mid-tone)
       expect(inspected[0]!.endPeak).toBeLessThan(500);
       expect(inspected[1]!.startPeak).toBeLessThan(500);
       expect(inspected[1]!.endPeak).toBeLessThan(500);
       expect(inspected[2]!.startPeak).toBeLessThan(500);
 
-      // Progress reported once after each chunk
       expect(progressEvents.length).toBe(3);
       expect(progressEvents.map((p) => p.completedChunks)).toEqual([1, 2, 3]);
       expect(progressEvents.every((p) => p.totalChunks === 3 && p.item_id === 'sil-1')).toBe(true);
@@ -235,17 +317,16 @@ describe('AudioExtractor proofs (L9)', () => {
   test('falls back to AUDIO_CHUNK_MAX_SECONDS hard cuts when audio has no silence and counts progress per chunk', async () => {
     await withTempDir('olympus-l9-nosilence-', async (dir) => {
       const wavPath = join(dir, 'continuous.wav');
-      // 7.0s continuous tone with zero silence; AUDIO_CHUNK_MAX_SECONDS = 3 -> 3s + 3s + 1s
       await writeFile(wavPath, makeSegmentedWav([{ sec: 7.0, hz: 440 }]));
       const st = await stat(wavPath);
 
       const durations: number[] = [];
       const progressEvents: AudioProgress[] = [];
-      const fullExtractor = createAudioExtractor({
-        limits: { AUDIO_CHUNK_MAX_SECONDS: 3 },
+      const fullExtractor = createExtractRunner({
+        limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 3 },
         onProgress: (p) => progressEvents.push(p),
         models: makeStubRouter(async (input, idx) => {
-          const info = parseWavHeader(new Uint8Array(await readFile(input.audio_path)));
+          const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
           expect(info).not.toBeNull();
           expect(info?.sampleRate).toBe(16000);
           expect(info?.channels).toBe(1);
@@ -254,7 +335,12 @@ describe('AudioExtractor proofs (L9)', () => {
         }),
       });
 
-      const fullRes = await fullExtractor.extract({ item_id: 'nosil-1', file_path: wavPath, mime_type: 'audio/wav', size_bytes: st.size });
+      const fullRes = await fullExtractor.extract({
+        item_id: 'nosil-1',
+        file_path: wavPath,
+        mime_type: 'audio/wav',
+        size_bytes: st.size,
+      });
       expect(fullRes.status).toBe('ready');
       expect(durations.length).toBe(3);
       expect(durations[0]!).toBeCloseTo(3, 1);
@@ -278,15 +364,20 @@ describe('AudioExtractor proofs (L9)', () => {
       const st = await stat(wavPath);
 
       const partialProgress: number[] = [];
-      const partialExtractor = createAudioExtractor({
-        limits: { AUDIO_CHUNK_MAX_SECONDS: 3 },
+      const partialExtractor = createExtractRunner({
+        limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 3 },
         onProgress: (p) => partialProgress.push(p.completedChunks),
         models: makeStubRouter((_input, idx) => {
           if (idx === 2) throw new Error('transcribe service interrupted');
           return `part-${idx + 1}`;
         }),
       });
-      const partialRes = await partialExtractor.extract({ item_id: 'nosil-partial', file_path: wavPath, mime_type: 'audio/wav', size_bytes: st.size });
+      const partialRes = await partialExtractor.extract({
+        item_id: 'nosil-partial',
+        file_path: wavPath,
+        mime_type: 'audio/wav',
+        size_bytes: st.size,
+      });
       expect(partialRes.status).toBe('ready');
       expect(partialProgress).toEqual([1, 2]);
       if (partialRes.status === 'ready') {
@@ -300,20 +391,26 @@ describe('AudioExtractor proofs (L9)', () => {
 
   test('reports a WAV whose data is shorter than declared as partial (and fails if zero data bytes survive)', async () => {
     await withTempDir('olympus-l9-trunc-wav-', async (dir) => {
-      const fullWav = makeWav(24000, 440); // declares 24,000 bytes of sample data
+      const fullWav = makeWav(24000, 440);
       const truncPath = join(dir, 'truncated-100.wav');
-      await writeFile(truncPath, fullWav.subarray(0, 100)); // only 56 data bytes present
+      await writeFile(truncPath, fullWav.subarray(0, 100));
 
-      const extractor = createAudioExtractor({
+      const extractor = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         models: makeStubRouter(async (input) => {
-          const info = parseWavHeader(new Uint8Array(await readFile(input.audio_path)));
+          const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
           expect(info?.sampleRate).toBe(16000);
           expect(info?.channels).toBe(1);
           return 'partial wav transcript';
         }),
       });
 
-      const res = await extractor.extract({ item_id: 'trunc-1', file_path: truncPath, mime_type: 'audio/wav', size_bytes: 100 });
+      const res = await extractor.extract({
+        item_id: 'trunc-1',
+        file_path: truncPath,
+        mime_type: 'audio/wav',
+        size_bytes: 100,
+      });
       expect(res.status).toBe('ready');
       if (res.status === 'ready') {
         expect(res.partial).toBe(true);
@@ -321,10 +418,14 @@ describe('AudioExtractor proofs (L9)', () => {
         expect(res.text).toBe('partial wav transcript');
       }
 
-      // Header-only truncated WAV (0 data bytes of 24,000 declared) fails cleanly
       const headerOnlyPath = join(dir, 'truncated-header.wav');
       await writeFile(headerOnlyPath, fullWav.subarray(0, 44));
-      const emptyTruncRes = await extractor.extract({ item_id: 'trunc-0', file_path: headerOnlyPath, mime_type: 'audio/wav', size_bytes: 44 });
+      const emptyTruncRes = await extractor.extract({
+        item_id: 'trunc-0',
+        file_path: headerOnlyPath,
+        mime_type: 'audio/wav',
+        size_bytes: 44,
+      });
       expect(emptyTruncRes.status).toBe('failed');
       if (emptyTruncRes.status === 'failed') expect(emptyTruncRes.error).toBe('audio_truncated');
     });
@@ -333,31 +434,52 @@ describe('AudioExtractor proofs (L9)', () => {
   test('refuses oversized, empty, and unsandboxed audio (including valid PCM WAV) without calling transcribe', async () => {
     await withTempDir('olympus-l9-audio-limits-', async (dir) => {
       let called = 0;
-      const extractor = createAudioExtractor({
-        limits: { EXTRACT_MAX_FILE_BYTES: 1024 },
-        models: makeStubRouter(() => { called += 1; return 'never'; }),
+      const extractor = createExtractRunner({
+        limits: { ...DEFAULT_LIMITS, EXTRACT_MAX_FILE_BYTES: 1024 },
+        models: makeStubRouter(() => {
+          called += 1;
+          return 'never';
+        }),
       });
 
       const bigPath = join(dir, 'big.wav');
       await writeFile(bigPath, makeWav(4000, 440));
-      const bigRes = await extractor.extract({ item_id: 'big', file_path: bigPath, mime_type: 'audio/wav', size_bytes: 4044 });
+      const bigRes = await extractor.extract({
+        item_id: 'big',
+        file_path: bigPath,
+        mime_type: 'audio/wav',
+        size_bytes: 4044,
+      });
       expect(bigRes.status).toBe('skipped');
       if (bigRes.status === 'skipped') expect(bigRes.reason).toBe('file_too_large');
 
       const emptyPath = join(dir, 'empty.wav');
       await writeFile(emptyPath, new Uint8Array());
-      const emptyRes = await extractor.extract({ item_id: 'empty', file_path: emptyPath, mime_type: 'audio/wav', size_bytes: 0 });
+      const emptyRes = await extractor.extract({
+        item_id: 'empty',
+        file_path: emptyPath,
+        mime_type: 'audio/wav',
+        size_bytes: 0,
+      });
       expect(emptyRes.status).toBe('skipped');
 
-      // Valid PCM WAV MUST be refused when no no-network sandbox is available (never parsed in caller)
       const validWavPath = join(dir, 'valid.wav');
       const validWav = makeWav(4000, 440);
       await writeFile(validWavPath, validWav);
-      const noSandboxAudio = createAudioExtractor({
+      const noSandboxAudio = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         sandbox: () => ({ ok: false, reason: 'sandbox unavailable for test' }),
-        models: makeStubRouter(() => { called += 1; return 'never'; }),
+        models: makeStubRouter(() => {
+          called += 1;
+          return 'never';
+        }),
       });
-      const nsWavRes = await noSandboxAudio.extract({ item_id: 'ns-wav', file_path: validWavPath, mime_type: 'audio/wav', size_bytes: validWav.byteLength });
+      const nsWavRes = await noSandboxAudio.extract({
+        item_id: 'ns-wav',
+        file_path: validWavPath,
+        mime_type: 'audio/wav',
+        size_bytes: validWav.byteLength,
+      });
       expect(nsWavRes.status).toBe('failed');
       if (nsWavRes.status === 'failed') {
         expect(nsWavRes.error).toBe('sandbox_unavailable');
@@ -366,7 +488,12 @@ describe('AudioExtractor proofs (L9)', () => {
 
       const fakeOgg = join(dir, 'clip.ogg');
       await writeFile(fakeOgg, Buffer.from('OggS-placeholder'));
-      const nsOggRes = await noSandboxAudio.extract({ item_id: 'ns-ogg', file_path: fakeOgg, mime_type: 'audio/ogg', size_bytes: 16 });
+      const nsOggRes = await noSandboxAudio.extract({
+        item_id: 'ns-ogg',
+        file_path: fakeOgg,
+        mime_type: 'audio/ogg',
+        size_bytes: 16,
+      });
       expect(nsOggRes.status).toBe('failed');
       if (nsOggRes.status === 'failed') expect(nsOggRes.error).toBe('sandbox_unavailable');
       expect(called).toBe(0);

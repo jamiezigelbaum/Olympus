@@ -25,9 +25,7 @@ export async function noisyReader(
   process.stdout.write('{"status":"ready","text":"unframed-fake-reply"}\n');
   process.stdout.write('\u001eOLYMPUS_EX\n');
   process.stdout.write('\u001eOLYMPUS_EXTRACT:{"type":"result"\n');
-  process.stdout.write(
-    '\u001eOLYMPUS_EXTRACT:{"type":"result","result":{"status":"bogus"}}\n',
-  );
+  process.stdout.write('\u001eOLYMPUS_EXTRACT:{"type":"result","result":{"status":"bogus"}}\n');
   process.stdout.write('[native-lib] partial line without newline');
   ctx.onProgress();
   await new Promise((r) => setTimeout(r, 80));

@@ -1,10 +1,11 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createExtractRunner } from '@olympus/extract';
+import type { AudioProgress } from '@olympus/extract';
+import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import type { ModelJob, ModelRunResult } from '@olympus/memory-core';
 import { makeWav } from '../../../proving-ground/archive/formats.ts';
 import { expect, test, withTempDir } from '../../../testkit.ts';
-import { createAudioExtractor } from '../src/audio.ts';
-import type { AudioProgress } from '../src/audio.ts';
 
 test('Audio cuts within silence that began before the current chunk', async () => {
   await withTempDir('l9-audio-overlap-', async (dir) => {
@@ -13,12 +14,15 @@ test('Audio cuts within silence that began before the current chunk', async () =
     const headerBytes = 44; // number-ok: made-up archive WAV header length
     const voice = makeWav(3 * sampleRate, 440); // number-ok: synthetic duration and tone
     const silence = { start: 0.8, end: 1.3 };
-    voice.fill(128, headerBytes + silence.start * sampleRate, // number-ok: 8-bit PCM silence
-      headerBytes + silence.end * sampleRate);
+    voice.fill(
+      128,
+      headerBytes + silence.start * sampleRate, // number-ok: 8-bit PCM silence
+      headerBytes + silence.end * sampleRate,
+    );
     await writeFile(path, voice);
     const progress: AudioProgress[] = [];
-    const extractor = createAudioExtractor({
-      limits: { AUDIO_CHUNK_MAX_SECONDS: 1 },
+    const extractor = createExtractRunner({
+      limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
       models: {
         async run<J extends ModelJob>(job: J): Promise<ModelRunResult<J>> {
           return {
@@ -34,7 +38,10 @@ test('Audio cuts within silence that began before the current chunk', async () =
       onProgress: (chunk) => progress.push(chunk),
     });
     const result = await extractor.extract({
-      item_id: 'l9-overlap', file_path: path, mime_type: 'audio/wav', size_bytes: voice.length,
+      item_id: 'l9-overlap',
+      file_path: path,
+      mime_type: 'audio/wav',
+      size_bytes: voice.length,
     });
     expect(result.status).toBe('ready');
     const secondChunk = progress[1];

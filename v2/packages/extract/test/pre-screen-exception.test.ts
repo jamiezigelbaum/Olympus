@@ -1,14 +1,16 @@
-// Must-hold tests for the P9 named exception (Plan P9, Fable 8 Dec 18:51Z & 20:09Z).
-// Proves all five bounds in v2/packages/extract/ with real media fixtures and closed error codes.
+// Must-hold tests for the P9 named exception (Plan P9, Walls 1-3).
+// Proves all five bounds through the unified createExtractRunner with real media fixtures.
 
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createExtractRunner } from '@olympus/extract';
+import type { AudioProgress } from '@olympus/extract';
+import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import type {
   ExtractRequest,
-  ExtractResult,
   ModelCallOptions,
   ModelJob,
   ModelJobAssignment,
@@ -21,45 +23,14 @@ import type {
   SeeJobInput,
   TranscribeJobInput,
 } from '@olympus/memory-core';
-import { makeWav } from '../../../proving-ground/archive/formats.ts';
+import { makeMultiPagePdf, makeWav } from '../../../proving-ground/archive/formats.ts';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import { buildWavBuffer, createAudioExtractor } from '../src/audio.ts';
-import type { AudioProgress, WavInfo } from '../src/audio.ts';
-import {
-  PRE_SCREEN_ALLOWED_JOBS,
-  PRE_SCREEN_SEE_INSTRUCTION,
-  createExtractRunner,
-  runPreScreenMediaModel,
-  toRecordExtractResultInput,
-} from '../src/runner.ts';
-import type { PreScreenMediaCall } from '../src/runner.ts';
+import { toRecordExtractResultInput } from '../src/boundary.ts';
 import { canary, taggedPng } from './fixtures/media-boundary.ts';
 
 const FIXTURES_MODULE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'readers.ts');
-
-function makePrepared16kWav(seconds = 0.25): Uint8Array {
-  const sampleRate = 16000;
-  const count = Math.round(seconds * sampleRate);
-  const pcm = Buffer.alloc(count * 2);
-  for (let i = 0; i < count; i += 1) {
-    const val = Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / sampleRate));
-    pcm.writeInt16LE(val, i * 2);
-  }
-  const info: WavInfo = {
-    audioFormat: 1,
-    channels: 1,
-    sampleRate,
-    bitsPerSample: 16,
-    blockAlign: 2,
-    byteRate: sampleRate * 2,
-    dataOffset: 44,
-    dataSize: pcm.byteLength,
-    declaredDataSize: pcm.byteLength,
-    truncated: false,
-    durationSeconds: seconds,
-  };
-  return buildWavBuffer(info, pcm);
-}
+const EXPECTED_SEE_INSTRUCTION =
+  'Transcribe all visible text verbatim and describe the image factually.';
 
 interface RecordedModelCall {
   readonly job: ModelJob;
@@ -67,19 +38,16 @@ interface RecordedModelCall {
   readonly options: ModelCallOptions | undefined;
 }
 
-function makeInspectingRouter(opts: {
-  readonly trustKind?: ModelTrustKind;
-  readonly onRun?: (
-    job: ModelJob,
-    input: unknown,
-    callOpts?: ModelCallOptions,
-  ) => Promise<ModelRunResult<ModelJob>['output']> | ModelRunResult<ModelJob>['output'];
-} = {}): {
-  readonly router: ModelRouter;
-  readonly calls: RecordedModelCall[];
-  getActiveModelCalls(): number;
-  listAssignmentsCalls(): number;
-} {
+function makeInspectingRouter(
+  opts: {
+    readonly trustKind?: ModelTrustKind;
+    readonly onRun?: (
+      job: ModelJob,
+      input: unknown,
+      callOpts?: ModelCallOptions,
+    ) => Promise<ModelRunResult<ModelJob>['output']> | ModelRunResult<ModelJob>['output'];
+  } = {},
+) {
   const trustKind = opts.trustKind ?? 'local';
   const calls: RecordedModelCall[] = [];
   let activeCalls = 0;
@@ -128,117 +96,26 @@ function makeInspectingRouter(opts: {
   };
 }
 
-async function expectRejectsCode(fn: () => Promise<unknown>, code: string): Promise<void> {
-  let caught: unknown = null;
-  try {
-    await fn();
-  } catch (err) {
-    caught = err;
-  }
-  expect(caught).not.toBeNull();
-  const msg = caught instanceof Error ? caught.message : String(caught);
-  expect(msg).toBe(code);
-}
-
 describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
-  test('Bound 1: only transcribe and see meet textless media; text layers refused', async () => {
-    expect([...PRE_SCREEN_ALLOWED_JOBS]).toEqual(['transcribe', 'see']);
+  test('Bound 1: only transcribe and see meet textless media; text and PDFs never reach a model', async () => {
     await withTempDir('olympus-p9-b1-', async (dir) => {
       const spy = makeInspectingRouter();
-      const wavPath = join(dir, 'prepared.wav');
-      const pngBytes = new Uint8Array(taggedPng());
+      const wavPath = join(dir, 'voice.wav');
+      const pngPath = join(dir, 'photo.png');
+      const pdfPath = join(dir, 'doc.pdf');
       const txtPath = join(dir, 'doc.txt');
       const fakeWavPath = join(dir, 'masquerade.wav');
-      await writeFile(wavPath, makePrepared16kWav());
+      const fakePngPath = join(dir, 'masquerade.png');
+      await writeFile(wavPath, makeWav(4000, 440));
+      await writeFile(pngPath, taggedPng());
+      await writeFile(pdfPath, makeMultiPagePdf([['Selectable PDF text']]));
       await writeFile(txtPath, 'Plain text document with a text layer.');
       await writeFile(fakeWavPath, 'This is plain text pretending to be a WAV file.');
-
-      for (const disallowedJob of ['sort', 'answer', 'embed', 'rerank'] as const) {
-        await expectRejectsCode(
-          () =>
-            runPreScreenMediaModel(spy.router, {
-              job: disallowedJob as unknown as 'see',
-              image_bytes: pngBytes,
-              mime_type: 'image/png',
-              hasTextLayer: false,
-            }),
-          'disallowed_job',
-        );
-      }
-
-      await expectRejectsCode(
-        () =>
-          runPreScreenMediaModel(spy.router, {
-            job: 'see',
-            image_bytes: pngBytes,
-            mime_type: 'application/pdf',
-            hasTextLayer: true as unknown as false,
-            scannedPage: true,
-          }),
-        'text_layer_present',
-      );
-      await expectRejectsCode(
-        () =>
-          runPreScreenMediaModel(spy.router, {
-            job: 'transcribe',
-            audio_path: wavPath,
-            mime_type: 'audio/wav',
-            hasTextLayer: true as unknown as false,
-          }),
-        'text_layer_present',
-      );
-
-      for (const badMime of [
-        'text/plain',
-        'text/html',
-        'text/markdown',
-        'application/json',
-        'application/pdf',
-      ]) {
-        await expectRejectsCode(
-          () =>
-            runPreScreenMediaModel(spy.router, {
-              job: 'see',
-              image_bytes: pngBytes,
-              mime_type: badMime,
-              hasTextLayer: false,
-            }),
-          'unsupported_mime',
-        );
-      }
-      await expectRejectsCode(
-        () =>
-          runPreScreenMediaModel(spy.router, {
-            job: 'transcribe',
-            audio_path: wavPath,
-            mime_type: 'image/png',
-            hasTextLayer: false,
-          }),
-        'unsupported_mime',
-      );
-
-      const audio = createAudioExtractor({ models: spy.router });
-      const txtStat = await stat(txtPath);
-      const skippedText = await audio.extract({
-        item_id: 'txt-1',
-        file_path: txtPath,
-        mime_type: 'text/plain',
-        filename: 'doc.txt',
-        size_bytes: txtStat.size,
-      });
-      expect(skippedText.status).toBe('skipped');
-      const fakeStat = await stat(fakeWavPath);
-      const fakeRes = await audio.extract({
-        item_id: 'fake-wav-1',
-        file_path: fakeWavPath,
-        mime_type: 'audio/wav',
-        filename: 'masquerade.wav',
-        size_bytes: fakeStat.size,
-      });
-      expect(fakeRes.status).toBe('failed');
-      expect(spy.calls.length).toBe(0);
+      await writeFile(fakePngPath, makeMultiPagePdf([['PDF masquerading as PNG']]));
 
       const runner = createExtractRunner({
+        limits: DEFAULT_LIMITS,
+        models: spy.router,
         readers: [
           {
             name: 'good-text',
@@ -248,6 +125,41 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
           },
         ],
       });
+
+      // PDF never reaches a model in L9 (Wall 2).
+      const pdfStat = await stat(pdfPath);
+      const pdfRes = await runner.extract({
+        item_id: 'pdf-1',
+        file_path: pdfPath,
+        mime_type: 'application/pdf',
+        filename: 'doc.pdf',
+        size_bytes: pdfStat.size,
+      });
+      expect(pdfRes.status).toBe('skipped');
+
+      // Masquerading text/PDF labelled as audio or image are refused before any model call.
+      const fakeWavStat = await stat(fakeWavPath);
+      const fakeWavRes = await runner.extract({
+        item_id: 'fake-wav-1',
+        file_path: fakeWavPath,
+        mime_type: 'audio/wav',
+        filename: 'masquerade.wav',
+        size_bytes: fakeWavStat.size,
+      });
+      expect(fakeWavRes.status).toBe('failed');
+
+      const fakePngStat = await stat(fakePngPath);
+      const fakePngRes = await runner.extract({
+        item_id: 'fake-png-1',
+        file_path: fakePngPath,
+        mime_type: 'image/png',
+        filename: 'masquerade.png',
+        size_bytes: fakePngStat.size,
+      });
+      expect(fakePngRes.status).toBe('failed');
+
+      // Text files route to the sandboxed text reader without calling any model.
+      const txtStat = await stat(txtPath);
       const textExtracted = await runner.extract({
         item_id: 'txt-runner-1',
         file_path: txtPath,
@@ -262,74 +174,77 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       }
       expect(spy.calls.length).toBe(0);
 
-      const audioOk = await runPreScreenMediaModel(spy.router, {
-        job: 'transcribe',
-        audio_path: wavPath,
+      // Valid audio and image files call transcribe and see after sandboxed decode+encode.
+      const wavStat = await stat(wavPath);
+      const audioOk = await runner.extract({
+        item_id: 'aud-1',
+        file_path: wavPath,
         mime_type: 'audio/wav',
-        hasTextLayer: false,
+        filename: 'voice.wav',
+        size_bytes: wavStat.size,
       });
-      expect(audioOk.text).toBe('ok-transcribe-local');
-      const imgOk = await runPreScreenMediaModel(spy.router, {
-        job: 'see',
-        image_bytes: pngBytes,
+      expect(audioOk.status).toBe('ready');
+      if (audioOk.status === 'ready') expect(audioOk.text).toBe('ok-transcribe-local');
+
+      const pngStat = await stat(pngPath);
+      const imgOk = await runner.extract({
+        item_id: 'img-1',
+        file_path: pngPath,
         mime_type: 'image/png',
-        hasTextLayer: false,
+        filename: 'photo.png',
+        size_bytes: pngStat.size,
       });
-      expect(imgOk.text).toBe('ok-see-local');
-      const scanOk = await runPreScreenMediaModel(spy.router, {
-        job: 'see',
-        image_bytes: pngBytes,
-        mime_type: 'application/pdf',
-        hasTextLayer: false,
-        scannedPage: true,
-      });
-      expect(scanOk.text).toBe('ok-see-local');
-      expect(spy.calls.map((c) => c.job)).toEqual(['transcribe', 'see', 'see']);
+      expect(imgOk.status).toBe('ready');
+      if (imgOk.status === 'ready') expect(imgOk.text).toBe('ok-see-local');
+      expect(spy.calls.map((c) => c.job)).toEqual(['transcribe', 'see']);
     });
   });
 
   test('Bound 2: runs on configured job model across all trust kinds', async () => {
     await withTempDir('olympus-p9-b2-', async (dir) => {
       const wavPath = join(dir, 'voice.wav');
+      const pngPath = join(dir, 'photo.png');
       await writeFile(wavPath, makeWav(4000, 440));
-      const st = await stat(wavPath);
-      const pngBytes = new Uint8Array(taggedPng());
+      await writeFile(pngPath, taggedPng());
+      const wavSt = await stat(wavPath);
+      const pngSt = await stat(pngPath);
 
       for (const trustKind of ['local', 'sealed_hardware', 'provider_promise'] as const) {
         const spy = makeInspectingRouter({ trustKind });
-        const audio = createAudioExtractor({ models: spy.router });
-        const audioRes = await audio.extract({
-          item_id: `tk-${trustKind}`,
+        const extractor = createExtractRunner({ limits: DEFAULT_LIMITS, models: spy.router });
+        const audioRes = await extractor.extract({
+          item_id: `tk-a-${trustKind}`,
           file_path: wavPath,
           mime_type: 'audio/wav',
           filename: 'voice.wav',
-          size_bytes: st.size,
+          size_bytes: wavSt.size,
         });
         expect(audioRes.status).toBe('ready');
-        if (audioRes.status === 'ready') {
-          expect(audioRes.model_used).toBe(`stub-${trustKind}`);
-        }
-        const seeRes = await runPreScreenMediaModel(spy.router, {
-          job: 'see',
-          image_bytes: pngBytes,
+        if (audioRes.status === 'ready') expect(audioRes.model_used).toBe(`stub-${trustKind}`);
+
+        const seeRes = await extractor.extract({
+          item_id: `tk-i-${trustKind}`,
+          file_path: pngPath,
           mime_type: 'image/png',
-          hasTextLayer: false,
+          filename: 'photo.png',
+          size_bytes: pngSt.size,
         });
-        expect(seeRes.model_used).toBe(`stub-${trustKind}`);
+        expect(seeRes.status).toBe('ready');
+        if (seeRes.status === 'ready') expect(seeRes.model_used).toBe(`stub-${trustKind}`);
+
         expect(spy.getActiveModelCalls()).toBe(0);
         expect(spy.listAssignmentsCalls()).toBe(0);
         expect(spy.calls.length).toBe(2);
         for (const call of spy.calls) {
           const inputKeys = Object.keys(call.input as Record<string, unknown>);
           const optKeys = Object.keys((call.options ?? {}) as Record<string, unknown>);
-          const forbidden = [
+          for (const bad of [
             'model',
             'model_short_name',
             'provider',
             'provider_model_id',
             'trust_kind',
-          ];
-          for (const bad of forbidden) {
+          ]) {
             expect(inputKeys).not.toContain(bad);
             expect(optKeys).not.toContain(bad);
           }
@@ -370,7 +285,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
           return { text: 'clean transcript' };
         },
       });
-      const audio = createAudioExtractor({ models: audioSpy.router });
+      const extractor = createExtractRunner({ limits: DEFAULT_LIMITS, models: audioSpy.router });
       const taggedStat = await stat(taggedWavPath);
       const richAudioReq = {
         item_id: 'msg-meta-rich-99',
@@ -382,7 +297,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
         sender: 'Alice Vance',
         chat_name: 'Executive Board Chat',
       } as ExtractRequest;
-      const audioOut = await audio.extract(richAudioReq);
+      const audioOut = await extractor.extract(richAudioReq);
       expect(audioOut.status).toBe('ready');
       expect(seenAudio.length).toBe(1);
       expect(Object.keys(seenAudio[0]!.input).sort()).toEqual(['audio_path', 'mime_type']);
@@ -393,21 +308,21 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
 
       const imgPath = join(metaDir, 'Q4_Tax_Scan_From_Alice_Vance.png');
       await writeFile(imgPath, taggedPng());
+      const imgStat = await stat(imgPath);
       const seeSpy = makeInspectingRouter();
-      const richSeeCall = {
-        job: 'see',
-        image_path: imgPath,
+      const seeExtractor = createExtractRunner({ limits: DEFAULT_LIMITS, models: seeSpy.router });
+      const seeOut = await seeExtractor.extract({
+        item_id: 'msg-meta-rich-100',
+        file_path: imgPath,
         mime_type: 'image/png',
-        hasTextLayer: false,
-        prompt: 'Override prompt naming Alice Vance',
-        sender: 'Alice Vance',
-        chat_name: 'Executive Board Chat',
-      } as PreScreenMediaCall;
-      const seeOut = await runPreScreenMediaModel(seeSpy.router, richSeeCall);
-      expect(seeOut.text).toBe('ok-see-local');
+        filename: 'Q4_Tax_Scan_From_Alice_Vance.png',
+        size_bytes: imgStat.size,
+      });
+      expect(seeOut.status).toBe('ready');
+      if (seeOut.status === 'ready') expect(seeOut.text).toBe('ok-see-local');
       const sentSee = seeSpy.calls[0]!.input as SeeJobInput;
       expect(Object.keys(sentSee).sort()).toEqual(['image_bytes', 'mime_type', 'prompt']);
-      expect(sentSee.prompt).toBe(PRE_SCREEN_SEE_INSTRUCTION);
+      expect(sentSee.prompt).toBe(EXPECTED_SEE_INSTRUCTION);
       expect(sentSee.image_path).toBeUndefined();
       const sentLatin1 = Buffer.from(sentSee.image_bytes!).toString('latin1');
       for (const marker of [canary.exif, canary.gps, canary.xmp, canary.comment, canary.author]) {
@@ -452,9 +367,9 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
             return { text: `${token}-chunk-${callCount}` };
           },
         });
-        const audio = createAudioExtractor({
+        const audio = createExtractRunner({
           models: audioSpy.router,
-          limits: { AUDIO_CHUNK_MAX_SECONDS: 1 },
+          limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
           onProgress: (p) => progressEvents.push(p),
         });
         const fullRes = await audio.extract({
@@ -481,14 +396,22 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
           expect(partialRes.partial_reason).not.toContain(token);
         }
 
+        const pngPath = join(dir, 'pic.png');
+        await writeFile(pngPath, taggedPng());
+        const pngSt = await stat(pngPath);
         const seeSpy = makeInspectingRouter({ onRun: async () => ({ text: `${token}-see` }) });
-        const seeOut = await runPreScreenMediaModel(seeSpy.router, {
-          job: 'see',
-          image_bytes: new Uint8Array(taggedPng()),
+        const seeOut = await createExtractRunner({
+          limits: DEFAULT_LIMITS,
+          models: seeSpy.router,
+        }).extract({
+          item_id: 'b4-see',
+          file_path: pngPath,
           mime_type: 'image/png',
-          hasTextLayer: false,
+          size_bytes: pngSt.size,
         });
-        expect(seeOut.text).toBe(`${token}-see`);
+        expect(seeOut.status).toBe('ready');
+        if (seeOut.status === 'ready') expect(seeOut.text).toBe(`${token}-see`);
+
         for (const td of seenTempDirs) {
           expect(existsSync(td)).toBe(false);
         }
@@ -519,36 +442,40 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
           segments: [{ start_sec: 0, end_sec: 1, text: `my token is ${secretCanary}` }],
         }),
       });
-      const audioRes = await createAudioExtractor({ models: audioSpy.router }).extract({
+      const audioRes = await createExtractRunner({
+        limits: DEFAULT_LIMITS,
+        models: audioSpy.router,
+      }).extract({
         item_id: 'b5-audio',
         file_path: wavPath,
         mime_type: 'audio/wav',
         size_bytes: wavSt.size,
       });
 
+      const pngPath = join(dir, 'secret-receipt.png');
+      await writeFile(pngPath, taggedPng());
+      const pngSt = await stat(pngPath);
       const seeSpy = makeInspectingRouter({
         onRun: async () => ({
           text: 'Ordinary receipt image.',
           extracted_text: secretCanary,
         }),
       });
-      const seeOut = await runPreScreenMediaModel(seeSpy.router, {
-        job: 'see',
-        image_bytes: new Uint8Array(taggedPng()),
+      const seeRes = await createExtractRunner({
+        limits: DEFAULT_LIMITS,
+        models: seeSpy.router,
+      }).extract({
+        item_id: 'b5-see',
+        file_path: pngPath,
         mime_type: 'image/png',
-        hasTextLayer: false,
+        size_bytes: pngSt.size,
       });
-      const seeRes: ExtractResult = {
-        status: 'ready',
-        text: seeOut.text,
-        partial: false,
-        model_used: seeOut.model_used,
-      };
 
       const txtPath = join(dir, 'secret-doc.txt');
       await writeFile(txtPath, `env=${secretCanary}`, 'utf8');
       const txtSt = await stat(txtPath);
       const runner = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         readers: [
           {
             name: 'good-text',
@@ -573,9 +500,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
         ['b5-runner', runnerRes],
       ] as const) {
         expect(res.status).toBe('ready');
-        if (res.status !== 'ready') {
-          continue;
-        }
+        if (res.status !== 'ready') continue;
         expect(res.text).toContain(secretCanary);
         expect(res.sections).toBeUndefined();
         const { text: _screened, ...otherExtract } = res;

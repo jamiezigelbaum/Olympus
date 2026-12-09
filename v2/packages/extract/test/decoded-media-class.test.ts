@@ -95,7 +95,7 @@ test('wall 2 delivers only the primary decoded samples from tagged audio with ex
       '-f',
       'lavfi',
       '-i',
-      'anullsrc=r=8000:cl=mono',
+      'anullsrc=r=8000:cl=mono:d=1',
       '-i',
       cover,
       '-map',
@@ -104,7 +104,6 @@ test('wall 2 delivers only the primary decoded samples from tagged audio with ex
       '1:a',
       '-map',
       '2:v',
-      '-shortest',
       '-c:a',
       'aac',
       '-c:v',
@@ -121,15 +120,27 @@ test('wall 2 delivers only the primary decoded samples from tagged audio with ex
     // Appended bytes belong to the source file and must not reach the model.
     await writeFile(source, Buffer.concat([sourceBytes, Buffer.from(trailing)]));
     const expected = ffmpeg('-i', source, ...sampleOutput);
+    expect(expected.length).toBeGreaterThan(0);
     const { models, calls } = recordingRouter();
     const result = await readMedia(mediaExtractor(dir, models), source, 'audio/mp4');
     if (result.status !== 'ready') fail(`Audio did not reach the model: ${JSON.stringify(result)}`);
     expect(calls.map(({ job }) => job)).toEqual(['transcribe']);
     const sent = calls[0]!;
     checkModelBytes(sent.bytes, [canary.audio, coverMarker, secondTrack, trailing]);
-    const sentPath = join(dir, 'received.wav');
-    await writeFile(sentPath, sent.bytes);
-    expect(ffmpeg('-i', sentPath, ...sampleOutput)).toEqual(expected);
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0, 'ascii');
+    header.writeUInt32LE(36 + expected.length, 4);
+    header.write('WAVEfmt ', 8, 'ascii');
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(Number(sampleRate), 24);
+    header.writeUInt32LE(Number(sampleRate) * 2, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
+    header.write('data', 36, 'ascii');
+    header.writeUInt32LE(expected.length, 40);
+    expect(sent.bytes).toEqual(Buffer.concat([header, expected]));
   });
 });
 

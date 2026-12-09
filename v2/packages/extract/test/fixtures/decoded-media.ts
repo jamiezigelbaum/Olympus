@@ -1,6 +1,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { deflateSync } from 'node:zlib';
+import * as extract from '@olympus/extract';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import type {
   Extractor,
@@ -12,15 +13,7 @@ import type {
   SeeJobInput,
   TranscribeJobInput,
 } from '@olympus/memory-core';
-import * as entrypoint from '@olympus/extract';
-import type * as legacyAudio from '../../src/audio.ts';
-import type * as legacyRunner from '../../src/runner.ts';
-
 import { pngChunk } from './media-boundary.ts';
-
-const extract = entrypoint as typeof entrypoint &
-  Partial<Pick<typeof legacyAudio, 'AUDIO_MIME_TYPES' | 'createAudioExtractor'>> &
-  Partial<Pick<typeof legacyRunner, 'runPreScreenMediaModel'>>;
 
 export function recordingRouter() {
   const calls: { job: 'transcribe' | 'see'; bytes: Buffer; mime: string }[] = [];
@@ -58,45 +51,17 @@ export function recordingRouter() {
   return { calls, models };
 }
 
-// The current checkout has separate audio and vision entry points. Prefer the
-// unified extractor when it supports the requested media.
 export function mediaExtractor(
   allowedRoot: string,
   models: Pick<ModelRouter, 'run'>,
   limits: Limits = DEFAULT_LIMITS,
 ): Extractor {
-  const options = { allowedRoot, limits, models };
-  const runner = extract.createExtractRunner(options);
-  return {
+  return extract.createExtractRunner({
     name: 'registered-media',
-    get supportedMimeTypes() {
-      if (runner.supportedMimeTypes.length) return runner.supportedMimeTypes;
-      return extract.AUDIO_MIME_TYPES ?? [];
-    },
-    supports(mime, filename) {
-      return runner.supports(mime, filename) || this.supportedMimeTypes.includes(mime);
-    },
-    async extract(req) {
-      if (runner.supports(req.mime_type, req.filename)) return runner.extract(req);
-      if (
-        req.mime_type.startsWith('audio/') &&
-        typeof extract.createAudioExtractor === 'function'
-      ) {
-        return extract.createAudioExtractor(options).extract(req);
-      }
-      if (req.mime_type === 'image/png' && typeof extract.runPreScreenMediaModel === 'function') {
-        const seen = await extract.runPreScreenMediaModel(models, {
-          job: 'see',
-          image_path: req.file_path,
-          mime_type: req.mime_type,
-          hasTextLayer: false,
-          allowedRoot,
-        });
-        return { status: 'ready', partial: false, text: seen.text };
-      }
-      return runner.extract(req);
-    },
-  };
+    allowedRoot,
+    limits,
+    models,
+  });
 }
 
 export async function readMedia(extractor: Extractor, path: string, mime: string) {

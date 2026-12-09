@@ -1,6 +1,8 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
+import { createExtractRunner } from '@olympus/extract';
+import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import type {
   ModelCallOptions,
   ModelJob,
@@ -11,8 +13,7 @@ import type {
   TranscribeJobInput,
 } from '@olympus/memory-core';
 import { makeMultiPagePdf, makeWav } from '../../../../proving-ground/archive/formats.ts';
-import { createAudioExtractor } from '../../src/audio.ts';
-import { runPreScreenMediaModel, toRecordExtractResultInput } from '../../src/runner.ts';
+import { toRecordExtractResultInput } from '../../src/boundary.ts';
 
 export const canary = {
   text: 'l9_selectable_text_canary',
@@ -177,15 +178,23 @@ async function observe(
   let result: unknown;
   try {
     if (scenario === 'missing-audio' || scenario === 'raw-audio') {
-      if (scenario === 'raw-audio') await writeFile(audioPath, taggedWav(1));
-      const call = {
-        job: 'transcribe',
-        audio_path: scenario === 'raw-audio' ? audioPath : join(allowedRoot, canary.file + '.txt'),
+      const targetPath =
+        scenario === 'raw-audio' ? audioPath : join(allowedRoot, canary.file + '.txt');
+      let size = 0;
+      if (scenario === 'raw-audio') {
+        const wav = taggedWav(1);
+        await writeFile(audioPath, wav);
+        size = wav.length;
+      }
+      const extractor = createExtractRunner({ models, allowedRoot, limits: DEFAULT_LIMITS });
+      const extraction = await extractor.extract({
+        item_id: itemId,
+        file_path: targetPath,
+        filename: basename(targetPath),
         mime_type: 'audio/wav',
-        hasTextLayer: false,
-        allowedRoot,
-      } as const;
-      result = await runPreScreenMediaModel(models, call);
+        size_bytes: size,
+      });
+      result = { extraction, receipt: toRecordExtractResultInput(itemId, extraction) };
     } else if (
       scenario === 'audio' ||
       scenario === 'first-audio-error' ||
@@ -194,9 +203,11 @@ async function observe(
     ) {
       const wav = taggedWav(scenario === 'later-audio-error' ? 2 : 1);
       if (scenario !== 'outside-audio-link') await writeFile(audioPath, wav);
-      // The class requirement needs an explicit root; the current options ignore it.
-      const options = { models, allowedRoot, limits: { AUDIO_CHUNK_MAX_SECONDS: 1 } };
-      const extractor = createAudioExtractor(options);
+      const extractor = createExtractRunner({
+        models,
+        allowedRoot,
+        limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
+      });
       const extraction = await extractor.extract({
         item_id: itemId,
         file_path: audioPath,
@@ -207,28 +218,25 @@ async function observe(
       result = { extraction, receipt: toRecordExtractResultInput(itemId, extraction) };
     } else {
       const isPdf = scenario === 'pdf';
-      if (isPdf) await writeFile(pdfPath, makeMultiPagePdf([[canary.text]]));
-      if (scenario !== 'bad-image' && scenario !== 'outside-link' && !isPdf) {
-        await writeFile(imagePath, taggedPng());
+      let size = 0;
+      if (isPdf) {
+        const pdf = makeMultiPagePdf([[canary.text]]);
+        await writeFile(pdfPath, pdf);
+        size = pdf.length;
+      } else if (scenario !== 'bad-image' && scenario !== 'outside-link') {
+        const png = taggedPng();
+        await writeFile(imagePath, png);
+        size = png.length;
       }
-      const call = {
-        job: 'see',
-        image_path: isPdf ? pdfPath : imagePath,
-        hasTextLayer: false,
-        scannedPage: isPdf,
+      const extractor = createExtractRunner({ models, allowedRoot, limits: DEFAULT_LIMITS });
+      const extraction = await extractor.extract({
+        item_id: itemId,
+        file_path: isPdf ? pdfPath : imagePath,
+        filename: basename(isPdf ? pdfPath : imagePath),
         mime_type: isPdf ? 'application/pdf' : 'image/png',
-        allowedRoot,
-      } as const;
-      const output = await runPreScreenMediaModel(models, call);
-      result = {
-        output,
-        receipt: toRecordExtractResultInput(itemId, {
-          status: 'ready',
-          partial: false,
-          text: output.text,
-          model_used: output.model_used,
-        }),
-      };
+        size_bytes: size,
+      });
+      result = { extraction, receipt: toRecordExtractResultInput(itemId, extraction) };
     }
   } catch (error) {
     result = {

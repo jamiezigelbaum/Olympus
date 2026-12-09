@@ -1,12 +1,8 @@
-// P9 pre-screen media exception (Plan P9): only transcribe and see may meet textless media.
-// One runner gate hands pixels or prepared audio with one fixed prompt to models.run.
-// Closed error codes leave the runner; unscreened text enters only ExtractResult.text.
+// Unified sandboxed extractor runner (Walls 1-3, Plan P9, 3.2, R37).
+// One unexported function in this module calls models.run, always from freshly sandbox-encoded media.
 
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import type {
   ExtractRequest,
   ExtractResult,
@@ -15,45 +11,41 @@ import type {
   ModelRouter,
 } from '@olympus/memory-core';
 import {
+  AUDIO_MIME_TYPES,
+  IMAGE_MIME_TYPES,
+  prepareAudioInSandbox,
+  prepareImageInSandbox,
+  supportsAudio,
+  supportsImage,
+} from './audio.ts';
+import type { AudioProgress } from './audio.ts';
+import {
   ExtractBoundaryError,
   mergeSeeOutputText,
   mimeMatches,
   normalizeExtractResult,
-  normalizeMime,
   parseFramedLine,
-  resolveAllowedFile,
   validateExtractInput,
 } from './boundary.ts';
 import type { ExtractErrorCode } from './boundary.ts';
-import { isCanonicalPreparedWav, sanitizeImageForSee } from './media.ts';
 import {
+  findReaderCodeRoot,
   readStdinJson,
-  resolveNoNetworkSandbox,
+  resolveFileSandbox,
   runSandboxedChild,
+  withScratchDir,
   writeStdoutLine,
 } from './sandbox.ts';
 import type { SandboxProbe, SandboxResolution } from './sandbox.ts';
 
-export { normalizeMime, toRecordExtractResultInput, validateExtractInput } from './boundary.ts';
-export {
-  buildSystemdRunCommand,
-  readStdinJson,
-  resolveNoNetworkSandbox,
-  runSandboxedChild,
-  writeStdoutLine,
-} from './sandbox.ts';
-export type {
-  SandboxBackend,
-  SandboxCommand,
-  SandboxProbe,
-  SandboxResolution,
-  SandboxedChildOptions,
-  SandboxedChildResult,
-  SystemdBinaries,
-} from './sandbox.ts';
+export type ExtractLimits = Pick<
+  Limits,
+  'EXTRACT_MAX_FILE_BYTES' | 'EXTRACT_CHILD_STALL_MS' | 'AUDIO_CHUNK_MAX_SECONDS'
+>;
 
 export interface ReaderContext {
   readonly onProgress: () => void;
+  readonly scratchDir: string;
 }
 
 export type ReaderFn = (
@@ -72,195 +64,188 @@ export interface RegisteredReader {
 }
 
 export interface ExtractRunnerOptions {
+  readonly limits: ExtractLimits;
   readonly name?: string;
   readonly readers?: readonly RegisteredReader[];
-  readonly limits?: Partial<Pick<Limits, 'EXTRACT_MAX_FILE_BYTES' | 'EXTRACT_CHILD_STALL_MS'>>;
-  readonly sandbox?: SandboxProbe;
+  readonly models?: Pick<ModelRouter, 'run'>;
   readonly allowedRoot?: string;
+  readonly sandbox?: SandboxProbe;
+  readonly ffmpegCommand?: string;
+  readonly priority?: 'interactive' | 'background';
+  readonly onProgress?: (progress: AudioProgress) => void;
 }
 
 export interface ExtractRunner extends Extractor {
   register(reader: RegisteredReader): void;
 }
 
-export const PRE_SCREEN_ALLOWED_JOBS = ['transcribe', 'see'] as const;
-export type PreScreenMediaJob = (typeof PRE_SCREEN_ALLOWED_JOBS)[number];
-export const PRE_SCREEN_SEE_INSTRUCTION =
+const PRE_SCREEN_SEE_INSTRUCTION =
   'Transcribe all visible text verbatim and describe the image factually.';
-
-export type PreScreenMediaCall =
-  | {
-      readonly job: 'transcribe';
-      readonly audio_path: string;
-      readonly mime_type: string;
-      readonly hasTextLayer: false;
-      readonly allowedRoot?: string;
-      readonly signal?: AbortSignal;
-      readonly priority?: 'interactive' | 'background';
-    }
-  | {
-      readonly job: 'see';
-      readonly image_path?: string;
-      readonly image_bytes?: Uint8Array;
-      readonly mime_type: string;
-      readonly hasTextLayer: false;
-      readonly scannedPage?: boolean;
-      readonly allowedRoot?: string;
-      readonly signal?: AbortSignal;
-      readonly priority?: 'interactive' | 'background';
-    };
-
-export interface PreScreenMediaOutput {
-  readonly text: string;
-  readonly model_used: string;
-}
-
 const CHILD_FLAG = '--olympus-extract-child';
 const IPC_PREFIX = '\u001eOLYMPUS_EXTRACT:';
 
-export function isTextlessMediaMime(
-  job: PreScreenMediaJob,
-  mimeType: string,
-  scannedPage = false,
-): boolean {
-  const norm = normalizeMime(mimeType);
-  if (job === 'transcribe') {
-    return norm.startsWith('audio/');
-  }
-  return norm.startsWith('image/') || (norm === 'application/pdf' && scannedPage);
-}
-
 function isRetryableModelError(err: unknown, aborted: boolean): boolean {
-  if (aborted) {
-    return true;
-  }
+  if (aborted) return true;
   if (err && typeof err === 'object' && 'retryable' in err) {
     return Boolean((err as { retryable?: unknown }).retryable);
   }
   return true;
 }
 
-async function readCheckedBytes(
-  filePath: string,
-  maxFileBytes: number,
-  allowedRoot?: string,
-): Promise<Uint8Array> {
-  const checked = await resolveAllowedFile(filePath, allowedRoot);
-  if (checked.sizeBytes === 0) {
-    throw new ExtractBoundaryError('file_empty');
-  }
-  if (checked.sizeBytes > maxFileBytes) {
-    throw new ExtractBoundaryError('file_too_large');
-  }
-  try {
-    return new Uint8Array(await readFile(checked.realPath));
-  } catch {
-    throw new ExtractBoundaryError('file_unreadable');
-  }
+interface MediaExtractDeps {
+  readonly models: Pick<ModelRouter, 'run'>;
+  readonly limits: ExtractLimits;
+  readonly allowedRoot?: string;
+  readonly ffmpegCmd: string;
+  readonly priority?: 'interactive' | 'background';
+  readonly onProgress?: (progress: AudioProgress) => void;
+  readonly getSandbox: () => SandboxResolution;
 }
 
 /**
- * Single P9 pre-screen gate and the ONLY caller of models.run in @olympus/extract.
- * Refuses text layers, strips image metadata, verifies canonical prepared audio,
- * hides source paths, and leaves only closed error codes.
+ * Single P9 pre-screen gate and the ONLY function in @olympus/extract that calls models.run.
+ * Takes a file path (never caller-supplied bytes), decodes and re-encodes inside the file+network
+ * sandbox into a disposable scratch directory, and leaves only closed error codes.
  */
-export async function runPreScreenMediaModel(
-  models: Pick<ModelRouter, 'run'>,
-  call: PreScreenMediaCall,
-  maxFileBytes: number = DEFAULT_LIMITS.EXTRACT_MAX_FILE_BYTES,
-): Promise<PreScreenMediaOutput> {
-  if (!PRE_SCREEN_ALLOWED_JOBS.includes(call.job)) {
-    throw new ExtractBoundaryError('disallowed_job');
+async function extractMediaWithModel(
+  deps: MediaExtractDeps,
+  req: ExtractRequest,
+  job: 'transcribe' | 'see',
+): Promise<ExtractResult> {
+  if (job === 'transcribe' && deps.limits.AUDIO_CHUNK_MAX_SECONDS <= 0) {
+    return { status: 'failed', error: 'invalid_limit', retryable: false };
   }
-  if (call.hasTextLayer !== false) {
-    throw new ExtractBoundaryError('text_layer_present');
-  }
-  const normMime = normalizeMime(call.mime_type);
-  const isScan = call.job === 'see' && Boolean(call.scannedPage);
-  if (!isTextlessMediaMime(call.job, normMime, isScan)) {
-    throw new ExtractBoundaryError('unsupported_mime');
-  }
-  const opts = {
-    ...(call.signal ? { signal: call.signal } : {}),
-    ...(call.priority ? { priority: call.priority } : {}),
+  const checked = await validateExtractInput(
+    req,
+    deps.limits.EXTRACT_MAX_FILE_BYTES,
+    deps.allowedRoot,
+  );
+  if (!checked.ok) return checked.result;
+  if (checked.sizeBytes === 0) return { status: 'skipped', reason: 'file_empty' };
+  const sandbox = deps.getSandbox();
+  if (!sandbox.ok) return { status: 'failed', error: 'sandbox_unavailable', retryable: false };
+  const modelOpts = {
+    ...(req.signal ? { signal: req.signal } : {}),
+    ...(deps.priority ? { priority: deps.priority } : {}),
   };
 
-  if (call.job === 'transcribe') {
-    const rawAudio = await readCheckedBytes(call.audio_path, maxFileBytes, call.allowedRoot);
-    if (!isCanonicalPreparedWav(rawAudio)) {
-      throw new ExtractBoundaryError('invalid_media');
-    }
-    let stageDir: string | null = null;
-    try {
-      stageDir = await mkdtemp(join(tmpdir(), 'olympus-media-'));
-      const stagedPath = join(stageDir, 'audio.wav');
-      await writeFile(stagedPath, rawAudio);
-      const res = await models.run(
-        'transcribe',
-        { audio_path: stagedPath, mime_type: 'audio/wav' },
-        opts,
-      );
-      return { text: res.output.text.trim(), model_used: res.model_short_name };
-    } catch (err) {
-      const aborted = Boolean(call.signal?.aborted);
-      const code: ExtractErrorCode = aborted ? 'aborted' : 'model_call_failed';
-      throw new ExtractBoundaryError(code, isRetryableModelError(err, aborted));
-    } finally {
-      if (stageDir) {
-        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+  return withScratchDir(async (scratchDir): Promise<ExtractResult> => {
+    if (job === 'see') {
+      const prepared = await prepareImageInSandbox({
+        sandbox,
+        inputPath: checked.realPath,
+        scratchDir,
+        stallMs: deps.limits.EXTRACT_CHILD_STALL_MS,
+        ffmpegCmd: deps.ffmpegCmd,
+        signal: req.signal,
+      });
+      if (!prepared.ok) {
+        return { status: 'failed', error: prepared.error, retryable: prepared.retryable };
+      }
+      try {
+        if (req.signal?.aborted) throw new ExtractBoundaryError('aborted', true);
+        const res = await deps.models.run(
+          'see',
+          {
+            image_bytes: prepared.bytes,
+            mime_type: prepared.mimeType,
+            prompt: PRE_SCREEN_SEE_INSTRUCTION,
+          },
+          modelOpts,
+        );
+        return {
+          status: 'ready',
+          text: mergeSeeOutputText(res.output),
+          partial: false,
+          model_used: res.model_short_name,
+        };
+      } catch (err) {
+        const aborted = Boolean(req.signal?.aborted);
+        return {
+          status: 'failed',
+          error: aborted ? 'aborted' : 'model_call_failed',
+          retryable: isRetryableModelError(err, aborted),
+        };
       }
     }
-  }
 
-  let rawImage: Uint8Array;
-  if (call.image_bytes) {
-    if (call.image_bytes.byteLength === 0) {
-      throw new ExtractBoundaryError('file_empty');
+    const prepared = await prepareAudioInSandbox({
+      sandbox,
+      inputPath: checked.realPath,
+      scratchDir,
+      maxChunkSeconds: deps.limits.AUDIO_CHUNK_MAX_SECONDS,
+      stallMs: deps.limits.EXTRACT_CHILD_STALL_MS,
+      ffmpegCmd: deps.ffmpegCmd,
+      signal: req.signal,
+    });
+    if (!prepared.ok) {
+      return { status: 'failed', error: prepared.error, retryable: prepared.retryable };
     }
-    if (call.image_bytes.byteLength > maxFileBytes) {
-      throw new ExtractBoundaryError('file_too_large');
+    const parts: string[] = [];
+    let modelUsed: string | null = null;
+    for (let i = 0; i < prepared.chunks.length; i += 1) {
+      const chunk = prepared.chunks[i]!;
+      try {
+        if (req.signal?.aborted) throw new ExtractBoundaryError('aborted', true);
+        const res = await deps.models.run(
+          'transcribe',
+          { audio_path: chunk.path, mime_type: 'audio/wav' },
+          modelOpts,
+        );
+        modelUsed = res.model_short_name;
+        const text = res.output.text.trim();
+        if (text.length > 0) parts.push(text);
+        deps.onProgress?.({
+          item_id: req.item_id,
+          completedChunks: i + 1,
+          totalChunks: prepared.chunks.length,
+          startSec: chunk.startSec,
+          endSec: chunk.endSec,
+          cutAtSilence: chunk.cutAtSilence,
+        });
+      } catch (err) {
+        const aborted = Boolean(req.signal?.aborted);
+        const code: ExtractErrorCode =
+          err instanceof ExtractBoundaryError
+            ? err.code
+            : aborted
+              ? 'aborted'
+              : 'model_call_failed';
+        const retryable =
+          err instanceof ExtractBoundaryError ? err.retryable : isRetryableModelError(err, aborted);
+        if (parts.length > 0) {
+          return {
+            status: 'ready',
+            text: parts.join('\n'),
+            partial: true,
+            partial_reason: 'audio_chunk_failed',
+            model_used: modelUsed,
+          };
+        }
+        return { status: 'failed', error: code, retryable };
+      }
     }
-    rawImage = call.image_bytes;
-  } else if (call.image_path) {
-    rawImage = await readCheckedBytes(call.image_path, maxFileBytes, call.allowedRoot);
-  } else {
-    throw new ExtractBoundaryError('invalid_media');
-  }
-
-  const clean = sanitizeImageForSee(rawImage, maxFileBytes);
-  try {
-    const res = await models.run(
-      'see',
-      {
-        image_bytes: clean.bytes,
-        mime_type: clean.mimeType,
-        prompt: PRE_SCREEN_SEE_INSTRUCTION,
-      },
-      opts,
-    );
-    return { text: mergeSeeOutputText(res.output), model_used: res.model_short_name };
-  } catch (err) {
-    const aborted = Boolean(call.signal?.aborted);
-    const code: ExtractErrorCode = aborted ? 'aborted' : 'model_call_failed';
-    throw new ExtractBoundaryError(code, isRetryableModelError(err, aborted));
-  }
+    return {
+      status: 'ready',
+      text: parts.join('\n'),
+      partial: prepared.partial,
+      ...(prepared.partialReason ? { partial_reason: prepared.partialReason } : {}),
+      model_used: modelUsed,
+    };
+  });
 }
 
-/** Parses one stdout line from a reader child; unframed or partial lines return null. */
-export function parseRunnerReplyLine(line: string): ExtractResult | null {
+function parseRunnerReplyLine(line: string): ExtractResult | null {
   const frame = parseFramedLine<{ type?: unknown; result?: unknown }>(line, IPC_PREFIX);
-  if (!frame || frame.type !== 'result') {
-    return null;
-  }
-  return normalizeExtractResult(frame.result);
+  return frame && frame.type === 'result' ? normalizeExtractResult(frame.result) : null;
 }
 
-export function createExtractRunner(options: ExtractRunnerOptions = {}): ExtractRunner {
+export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunner {
   const readers: RegisteredReader[] = [...(options.readers ?? [])];
-  const probe = options.sandbox ?? resolveNoNetworkSandbox;
-  const maxFileBytes =
-    options.limits?.EXTRACT_MAX_FILE_BYTES ?? DEFAULT_LIMITS.EXTRACT_MAX_FILE_BYTES;
-  const stallMs = options.limits?.EXTRACT_CHILD_STALL_MS ?? DEFAULT_LIMITS.EXTRACT_CHILD_STALL_MS;
+  const probe = options.sandbox ?? resolveFileSandbox;
+  const maxFileBytes = options.limits.EXTRACT_MAX_FILE_BYTES;
+  const stallMs = options.limits.EXTRACT_CHILD_STALL_MS;
+  const ffmpegCmd = options.ffmpegCommand ?? 'ffmpeg';
   let cachedSandbox: SandboxResolution | null = null;
   const getSandbox = (): SandboxResolution => (cachedSandbox ??= probe(process.platform));
   const findReader = (mimeType: string, filename?: string): RegisteredReader | undefined =>
@@ -269,71 +254,85 @@ export function createExtractRunner(options: ExtractRunnerOptions = {}): Extract
         ? r.supports(mimeType, filename)
         : r.supportedMimeTypes.some((p) => mimeMatches(p, mimeType)),
     );
+  const mediaDeps: MediaExtractDeps | null = options.models
+    ? {
+        models: options.models,
+        limits: options.limits,
+        allowedRoot: options.allowedRoot,
+        ffmpegCmd,
+        priority: options.priority,
+        onProgress: options.onProgress,
+        getSandbox,
+      }
+    : null;
 
   return {
     name: options.name ?? 'extract-runner',
     get supportedMimeTypes(): readonly string[] {
-      return [...new Set(readers.flatMap((r) => r.supportedMimeTypes))];
+      const mimes = readers.flatMap((r) => [...r.supportedMimeTypes]);
+      if (mediaDeps) mimes.push(...AUDIO_MIME_TYPES, ...IMAGE_MIME_TYPES);
+      return [...new Set(mimes)];
     },
     register(reader: RegisteredReader): void {
       readers.push(reader);
     },
     supports(mimeType: string, filename?: string): boolean {
-      return findReader(mimeType, filename) !== undefined;
+      if (findReader(mimeType, filename) !== undefined) return true;
+      return Boolean(
+        mediaDeps && (supportsAudio(mimeType, filename) || supportsImage(mimeType, filename)),
+      );
     },
     async extract(req: ExtractRequest): Promise<ExtractResult> {
-      if (req.signal?.aborted) {
-        return { status: 'failed', error: 'aborted', retryable: true };
-      }
+      if (req.signal?.aborted) return { status: 'failed', error: 'aborted', retryable: true };
       const reader = findReader(req.mime_type, req.filename);
       if (!reader) {
+        if (mediaDeps) {
+          if (supportsAudio(req.mime_type, req.filename)) {
+            return extractMediaWithModel(mediaDeps, req, 'transcribe');
+          }
+          if (supportsImage(req.mime_type, req.filename)) {
+            return extractMediaWithModel(mediaDeps, req, 'see');
+          }
+        }
         return { status: 'skipped', reason: 'unsupported_mime' };
       }
       const checked = await validateExtractInput(req, maxFileBytes, options.allowedRoot);
-      if (!checked.ok) {
-        return checked.result;
-      }
+      if (!checked.ok) return checked.result;
       const sandbox = getSandbox();
-      if (!sandbox.ok) {
-        return { status: 'failed', error: 'sandbox_unavailable', retryable: false };
-      }
-      const box: { result: ExtractResult | null } = { result: null };
-      const payload = JSON.stringify({
-        exportName: reader.exportName ?? 'default',
-        allowedRoot: options.allowedRoot,
-        req: {
-          item_id: req.item_id,
-          file_path: checked.realPath,
-          mime_type: req.mime_type,
-          filename: req.filename,
-          size_bytes: checked.sizeBytes,
-        },
+      if (!sandbox.ok) return { status: 'failed', error: 'sandbox_unavailable', retryable: false };
+      const codeRoot = findReaderCodeRoot(reader.modulePath);
+      return withScratchDir(async (scratchDir): Promise<ExtractResult> => {
+        const box: { result: ExtractResult | null } = { result: null };
+        const payload = JSON.stringify({
+          exportName: reader.exportName ?? 'default',
+          scratchDir,
+          req: {
+            item_id: req.item_id,
+            file_path: checked.realPath,
+            mime_type: req.mime_type,
+            filename: req.filename,
+            size_bytes: checked.sizeBytes,
+          },
+        });
+        const childRes = await runSandboxedChild({
+          sandbox,
+          scope: { inputPath: checked.realPath, scratchDir, extraReadPaths: [codeRoot] },
+          command: process.execPath,
+          args: [resolve(reader.modulePath), CHILD_FLAG],
+          stallMs,
+          label: reader.name,
+          stdinText: `${payload}\n`,
+          signal: req.signal,
+          onStdoutLine: (line) => {
+            const parsed = parseRunnerReplyLine(line);
+            if (parsed !== null) box.result = parsed;
+          },
+        });
+        if (childRes.aborted) return { status: 'failed', error: 'aborted', retryable: true };
+        if (childRes.stalled) return { status: 'failed', error: 'child_stalled', retryable: true };
+        if (childRes.ok && box.result !== null) return box.result;
+        return { status: 'failed', error: 'child_failed', retryable: childRes.signal !== null };
       });
-      const childRes = await runSandboxedChild({
-        sandbox,
-        command: process.execPath,
-        args: [resolve(reader.modulePath), CHILD_FLAG],
-        stallMs,
-        label: reader.name,
-        stdinText: `${payload}\n`,
-        signal: req.signal,
-        onStdoutLine: (line) => {
-          const parsed = parseRunnerReplyLine(line);
-          if (parsed !== null) {
-            box.result = parsed;
-          }
-        },
-      });
-      if (childRes.aborted) {
-        return { status: 'failed', error: 'aborted', retryable: true };
-      }
-      if (childRes.stalled) {
-        return { status: 'failed', error: 'child_stalled', retryable: true };
-      }
-      if (childRes.ok && box.result !== null) {
-        return box.result;
-      }
-      return { status: 'failed', error: 'child_failed', retryable: childRes.signal !== null };
     },
   };
 }
@@ -347,21 +346,13 @@ export function runReaderChildIfMain(
     Boolean(process.argv[1]) &&
     resolve(process.argv[1]!) === resolve(fileURLToPath(moduleUrl)) &&
     process.argv.includes(CHILD_FLAG);
-  if (!isChild) {
-    return;
-  }
+  if (!isChild) return;
   (async () => {
     const input = await readStdinJson<{
       exportName: string;
-      allowedRoot?: string;
+      scratchDir: string;
       req: Omit<ExtractRequest, 'signal'>;
     }>();
-    const checked = await resolveAllowedFile(input.req.file_path, input.allowedRoot);
-    const safeReq: Omit<ExtractRequest, 'signal'> = {
-      ...input.req,
-      file_path: checked.realPath,
-      size_bytes: checked.sizeBytes,
-    };
     const isSingle =
       typeof handlers === 'function' ||
       ('extract' in handlers && typeof handlers.extract === 'function');
@@ -369,6 +360,7 @@ export function runReaderChildIfMain(
       ? (handlers as ReaderHandler)
       : (handlers as Readonly<Record<string, ReaderHandler>>)[input.exportName];
     const ctx: ReaderContext = {
+      scratchDir: input.scratchDir,
       onProgress: () => {
         process.stdout.write(`\n${IPC_PREFIX}{"type":"progress"}\n`);
       },
@@ -376,9 +368,9 @@ export function runReaderChildIfMain(
     ctx.onProgress();
     let result: ExtractResult;
     if (typeof target === 'function') {
-      result = await target(safeReq, ctx);
+      result = await target(input.req, ctx);
     } else if (target && typeof target === 'object' && typeof target.extract === 'function') {
-      result = await (target as { extract: ReaderFn }).extract(safeReq, ctx);
+      result = await (target as { extract: ReaderFn }).extract(input.req, ctx);
     } else {
       throw new ExtractBoundaryError('child_failed');
     }

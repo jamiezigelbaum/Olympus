@@ -1,68 +1,24 @@
-// Public entry point for @olympus/extract (lane L9: runner and audio).
+// Public entry point for @olympus/extract (Wall 3: extractor factory and child entry only).
 
-export {
-  EXTRACT_ERROR_CODES,
-  ExtractBoundaryError,
-  isExtractErrorCode,
-  normalizeExtractErrorCode,
-  parseFramedLine,
-  resolveAllowedFile,
-} from './boundary.ts';
-export type { ExtractErrorCode, ResolvedAllowedFile } from './boundary.ts';
-export {
-  isCanonicalPreparedWav,
-  isPdfBytes,
-  pdfHasTextLayer,
-  sanitizeImageForSee,
-  stripJpegMetadata,
-  stripPngMetadata,
-} from './media.ts';
-export type { SanitizedImage } from './media.ts';
-export {
-  PRE_SCREEN_ALLOWED_JOBS,
-  PRE_SCREEN_SEE_INSTRUCTION,
-  buildSystemdRunCommand,
-  createExtractRunner,
-  isTextlessMediaMime,
-  normalizeMime,
-  parseRunnerReplyLine,
-  resolveNoNetworkSandbox,
-  runPreScreenMediaModel,
-  runReaderChildIfMain,
-  runSandboxedChild,
-  toRecordExtractResultInput,
-  validateExtractInput,
-} from './runner.ts';
+export { createExtractRunner, runReaderChildIfMain } from './runner.ts';
 export type {
+  ExtractLimits,
   ExtractRunner,
   ExtractRunnerOptions,
-  PreScreenMediaCall,
-  PreScreenMediaJob,
-  PreScreenMediaOutput,
   ReaderContext,
   ReaderFn,
   ReaderHandler,
   RegisteredReader,
+} from './runner.ts';
+export type { AudioProgress } from './audio.ts';
+export type { ExtractErrorCode } from './boundary.ts';
+export type {
   SandboxBackend,
   SandboxCommand,
+  SandboxFileScope,
   SandboxProbe,
   SandboxResolution,
   SandboxedChildOptions,
   SandboxedChildResult,
   SystemdBinaries,
-} from './runner.ts';
-export {
-  AUDIO_MIME_TYPES,
-  buildWavBuffer,
-  createAudioExtractor,
-  parseSilenceDetectOutput,
-  parseWavHeader,
-  planAudioChunks,
-} from './audio.ts';
-export type {
-  AudioChunkPlan,
-  AudioExtractorOptions,
-  AudioProgress,
-  SilenceInterval,
-  WavInfo,
-} from './audio.ts';
+} from './sandbox.ts';

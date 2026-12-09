@@ -41,7 +41,8 @@ function disclosures(observed: Awaited<ReturnType<typeof observe>>, tokens: read
     logs: observed.logs.join('\n'),
   };
   return Object.entries(surfaces).flatMap(([surface, contents]) =>
-    tokens.filter((token) => contents.includes(token)).map((token) => `${surface}: ${token}`));
+    tokens.filter((token) => contents.includes(token)).map((token) => `${surface}: ${token}`),
+  );
 }
 
 const pathTokens = [canary.file, canary.directory];
@@ -75,9 +76,16 @@ test('P9 sends pixels and the fixed instruction without embedded image metadata'
       'Transcribe all visible text verbatim and describe the image factually.',
     );
     expect(seen.calls[0]?.media).toBeTruthy();
-    expect(disclosures(seen, [
-      canary.exif, canary.gps, canary.xmp, canary.comment, canary.author, ...pathTokens,
-    ])).toEqual([]);
+    expect(
+      disclosures(seen, [
+        canary.exif,
+        canary.gps,
+        canary.xmp,
+        canary.comment,
+        canary.author,
+        ...pathTokens,
+      ]),
+    ).toEqual([]);
   });
 });
 
@@ -120,8 +128,10 @@ for (const [scenario, jobs] of [
         details?: string | { code?: string; message?: string };
         receipt?: { extract_error?: string; extract_partial?: boolean; body_text?: string };
       };
-      const details = typeof result.details === 'string'
-        ? result.details : result.details?.code ?? result.details?.message;
+      const details =
+        typeof result.details === 'string'
+          ? result.details
+          : (result.details?.code ?? result.details?.message);
       const code = result.receipt?.extract_error ?? result.code ?? result.error ?? details;
       expect(code).toMatch(/^[a-z][a-z0-9_-]*$/i);
       if (scenario === 'later-audio-error') {
@@ -195,11 +205,16 @@ test('P9 only one function in the extract runner calls models.run', async () => 
         const target = node.expression;
         const member = ts.isPropertyAccessExpression(target)
           ? target.name
-          : ts.isElementAccessExpression(target) ? target.argumentExpression : undefined;
-        if (member && (ts.isIdentifier(member) || ts.isStringLiteral(member)) &&
-            member.text === 'run' &&
-            (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
-            /(?:^|\.)models$/.test(target.expression.getText(source))) {
+          : ts.isElementAccessExpression(target)
+            ? target.argumentExpression
+            : undefined;
+        if (
+          member &&
+          (ts.isIdentifier(member) || ts.isStringLiteral(member)) &&
+          member.text === 'run' &&
+          (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
+          /(?:^|\.)models$/.test(target.expression.getText(source))
+        ) {
           const owners = callers.get(path) ?? new Set<ts.Node>();
           owners.add(owner);
           callers.set(path, owners);

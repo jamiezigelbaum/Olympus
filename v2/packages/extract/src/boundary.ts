@@ -11,42 +11,41 @@ import type {
   RecordExtractResultInput,
 } from '@olympus/memory-core';
 
-export const EXTRACT_ERROR_CODES = [
-  'aborted',
-  'child_stalled',
-  'child_failed',
-  'sandbox_unavailable',
-  'unsupported_mime',
-  'file_too_large',
-  'file_empty',
-  'file_not_found',
-  'file_unreadable',
-  'not_a_regular_file',
-  'path_outside_root',
-  'disallowed_job',
-  'text_layer_present',
-  'invalid_media',
-  'audio_prep_failed',
-  'audio_truncated',
-  'audio_chunk_failed',
-  'model_call_failed',
-  'invalid_limit',
-  'partial_read',
-] as const;
+export type ExtractErrorCode =
+  | 'aborted'
+  | 'child_stalled'
+  | 'child_failed'
+  | 'sandbox_unavailable'
+  | 'unsupported_mime'
+  | 'file_too_large'
+  | 'file_empty'
+  | 'file_not_found'
+  | 'file_unreadable'
+  | 'not_a_regular_file'
+  | 'path_outside_root'
+  | 'disallowed_job'
+  | 'text_layer_present'
+  | 'invalid_media'
+  | 'audio_prep_failed'
+  | 'audio_truncated'
+  | 'audio_chunk_failed'
+  | 'model_call_failed'
+  | 'invalid_limit'
+  | 'partial_read';
 
-export type ExtractErrorCode = (typeof EXTRACT_ERROR_CODES)[number];
-
-const ERROR_CODE_SET: ReadonlySet<string> = new Set(EXTRACT_ERROR_CODES);
-
-export function isExtractErrorCode(value: unknown): value is ExtractErrorCode {
-  return typeof value === 'string' && ERROR_CODE_SET.has(value);
-}
+const ERROR_CODE_SET: ReadonlySet<string> = new Set(
+  'aborted child_stalled child_failed sandbox_unavailable unsupported_mime file_too_large file_empty file_not_found file_unreadable not_a_regular_file path_outside_root disallowed_job text_layer_present invalid_media audio_prep_failed audio_truncated audio_chunk_failed model_call_failed invalid_limit partial_read'.split(
+    ' ',
+  ),
+);
 
 export function normalizeExtractErrorCode(
   value: unknown,
   fallback: ExtractErrorCode,
 ): ExtractErrorCode {
-  return isExtractErrorCode(value) ? value : fallback;
+  return typeof value === 'string' && ERROR_CODE_SET.has(value)
+    ? (value as ExtractErrorCode)
+    : fallback;
 }
 
 /** Closed-code error that never carries raw provider text, file text, file paths, or a cause. */
@@ -69,16 +68,10 @@ export interface ResolvedAllowedFile {
 
 function mapFsErrorCode(err: unknown): ExtractErrorCode {
   const code = (err as { code?: unknown } | null)?.code;
-  if (code === 'ENOENT' || code === 'ENOTDIR') {
-    return 'file_not_found';
-  }
-  return 'file_unreadable';
+  return code === 'ENOENT' || code === 'ENOTDIR' ? 'file_not_found' : 'file_unreadable';
 }
 
-/**
- * Single path containment helper used before every file open inside and outside the sandbox.
- * Resolves symlinks via realpath before any content read and checks containment under allowedRoot.
- */
+/** Parent-side realpath containment helper choosing which regular file is handed into the sandbox. */
 export async function resolveAllowedFile(
   filePath: string,
   allowedRoot?: string,
@@ -100,8 +93,7 @@ export async function resolveAllowedFile(
       throw new ExtractBoundaryError('path_outside_root');
     }
     const rel = relative(realRoot, realTarget);
-    const escapes = rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
-    if (escapes) {
+    if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
       throw new ExtractBoundaryError('path_outside_root');
     }
   }
@@ -117,7 +109,7 @@ export async function resolveAllowedFile(
   return { realPath: realTarget, sizeBytes: st.size };
 }
 
-/** Validates path containment, regular-file existence, and EXTRACT_MAX_FILE_BYTES. */
+/** Validates path containment, regular-file existence, and EXTRACT_MAX_FILE_BYTES once on source. */
 export async function validateExtractInput(
   req: ExtractRequest,
   maxFileBytes: number,
@@ -142,28 +134,18 @@ export async function validateExtractInput(
   }
 }
 
-/**
- * Parses a single framed child stdout line.
- * Unframed lines and malformed or partial frames return null so they are treated as log lines.
- */
+/** Parses one framed child stdout line; unframed, malformed, or partial lines return null. */
 export function parseFramedLine<T extends Record<string, unknown>>(
   line: string,
   prefix: string,
 ): T | null {
   const cleaned = line.endsWith('\r') ? line.slice(0, -1) : line;
-  if (!cleaned.startsWith(prefix)) {
-    return null;
-  }
+  if (!cleaned.startsWith(prefix)) return null;
   const body = cleaned.slice(prefix.length);
-  if (body.length === 0 || !body.startsWith('{') || !body.endsWith('}')) {
-    return null;
-  }
+  if (body.length === 0 || !body.startsWith('{') || !body.endsWith('}')) return null;
   try {
     const parsed: unknown = JSON.parse(body);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    return parsed as T;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as T) : null;
   } catch {
     return null;
   }
@@ -187,24 +169,16 @@ export function mergeSeeOutputText(output: {
   const parts: string[] = [];
   for (const raw of [output.text, output.extracted_text, output.description]) {
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
-    if (trimmed.length === 0) {
-      continue;
-    }
-    if (parts.some((existing) => existing.includes(trimmed))) {
-      continue;
-    }
+    if (trimmed.length === 0 || parts.some((existing) => existing.includes(trimmed))) continue;
     parts.push(trimmed);
   }
   return parts.join('\n');
 }
 
 export function normalizeExtractResult(raw: unknown): ExtractResult | null {
-  if (!raw || typeof raw !== 'object') {
-    return null;
-  }
+  if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
   if (r.status === 'ready' && typeof r.text === 'string') {
-    const partial = Boolean(r.partial);
     const partialReason =
       typeof r.partial_reason === 'string'
         ? normalizeExtractErrorCode(r.partial_reason, 'partial_read')
@@ -218,7 +192,7 @@ export function normalizeExtractResult(raw: unknown): ExtractResult | null {
     return {
       status: 'ready',
       text: r.text,
-      partial,
+      partial: Boolean(r.partial),
       ...(partialReason !== undefined ? { partial_reason: partialReason } : {}),
       ...(modelUsed !== undefined ? { model_used: modelUsed } : {}),
       ...(preparedMedia !== undefined ? { prepared_media: preparedMedia } : {}),

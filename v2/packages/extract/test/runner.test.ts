@@ -6,14 +6,16 @@ import { chmod, mkdir, readFile, stat, symlink, utimes, writeFile } from 'node:f
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { runExtractorConformance } from '@olympus/memory-core/conformance/extractor';
+import { createExtractRunner } from '@olympus/extract';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import {
+  buildBwrapCommand,
   buildSystemdRunCommand,
-  createExtractRunner,
-  resolveNoNetworkSandbox,
+  resolveFileSandbox,
   runSandboxedChild,
-} from '../src/runner.ts';
+} from '../src/sandbox.ts';
 
 const FIXTURES_MODULE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'readers.ts');
 const PROGRESS_MODULE = join(
@@ -23,8 +25,9 @@ const PROGRESS_MODULE = join(
 );
 
 runExtractorConformance(
-  () => ({
+  ({ limits }) => ({
     extractor: createExtractRunner({
+      limits,
       readers: [
         {
           name: 'good-text',
@@ -106,6 +109,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const content = 'Line one\nLine two from sandboxed child.';
       await writeFile(filePath, content, 'utf8');
       const runner = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         readers: [
           {
             name: 'good-text',
@@ -157,7 +161,7 @@ describe('ExtractRunner proofs (L9)', () => {
             exportName: 'noisyReader',
           },
         ],
-        limits: { EXTRACT_CHILD_STALL_MS: 200 },
+        limits: { ...DEFAULT_LIMITS, EXTRACT_CHILD_STALL_MS: 200 },
       });
 
       const res = await runner.extract({
@@ -179,6 +183,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const filePath = join(dir, 'doc.txt');
       await writeFile(filePath, 'first line\nsecond unreadable line', 'utf8');
       const runner = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         readers: [
           {
             name: 'partial-reader',
@@ -216,7 +221,7 @@ describe('ExtractRunner proofs (L9)', () => {
             exportName: 'hangingReader',
           },
         ],
-        limits: { EXTRACT_CHILD_STALL_MS: 200 },
+        limits: { ...DEFAULT_LIMITS, EXTRACT_CHILD_STALL_MS: 200 },
       });
       const res = await runner.extract({
         item_id: 'item-hang',
@@ -244,7 +249,7 @@ describe('ExtractRunner proofs (L9)', () => {
             modulePath: PROGRESS_MODULE,
           },
         ],
-        limits: { EXTRACT_CHILD_STALL_MS: 1500 },
+        limits: { ...DEFAULT_LIMITS, EXTRACT_CHILD_STALL_MS: 1500 },
       });
       const res = await runner.extract({
         item_id: 'item-prog',
@@ -265,6 +270,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const filePath = join(dir, 'bad.txt');
       await writeFile(filePath, 'payload', 'utf8');
       const runner = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         readers: [
           {
             name: 'thrower',
@@ -339,6 +345,7 @@ describe('ExtractRunner proofs (L9)', () => {
         const body = JSON.stringify({ url: `http://127.0.0.1:${port}/probe`, port });
         await writeFile(filePath, body, 'utf8');
         const runner = createExtractRunner({
+          limits: DEFAULT_LIMITS,
           readers: [
             {
               name: 'net-reader',
@@ -379,7 +386,7 @@ describe('ExtractRunner proofs (L9)', () => {
             exportName: 'goodReader',
           },
         ],
-        limits: { EXTRACT_MAX_FILE_BYTES: 128 },
+        limits: { ...DEFAULT_LIMITS, EXTRACT_MAX_FILE_BYTES: 128 },
       });
 
       const byDeclared = await runner.extract({
@@ -419,6 +426,7 @@ describe('ExtractRunner proofs (L9)', () => {
         const unread = (await stat(outside)).atimeMs;
 
         const runner = createExtractRunner({
+          limits: DEFAULT_LIMITS,
           allowedRoot: root,
           readers: [
             {
@@ -449,20 +457,31 @@ describe('ExtractRunner proofs (L9)', () => {
     await withTempDir('olympus-l9-nosandbox-', async (dir) => {
       const filePath = join(dir, 'ok.txt');
       await writeFile(filePath, 'hello', 'utf8');
-      const unsupported = resolveNoNetworkSandbox('win32');
+      const unsupported = resolveFileSandbox('win32');
       expect(unsupported.ok).toBe(false);
       if (!unsupported.ok) {
         expect(unsupported.reason).toContain('win32');
       }
 
-      const linuxProbe = resolveNoNetworkSandbox('linux');
+      const linuxProbe = resolveFileSandbox('linux');
       if (linuxProbe.ok) {
-        expect(['linux-unshare', 'linux-systemd-run']).toContain(linuxProbe.backend);
+        expect(['linux-bwrap', 'linux-systemd-run']).toContain(linuxProbe.backend);
       } else {
-        expect(linuxProbe.reason).toMatch(/unshare.*systemd-run/i);
+        expect(linuxProbe.reason).toMatch(/bwrap.*systemd-run/i);
       }
 
+      const bwrapCmd = buildBwrapCommand('/usr/bin/ffmpeg', ['-version'], {
+        inputPath: filePath,
+        scratchDir: dir,
+      });
+      expect(bwrapCmd.backend).toBe('linux-bwrap');
+      expect(bwrapCmd.args).toContain('--unshare-net');
+      expect(bwrapCmd.args).toContain('--tmpfs');
+      expect(bwrapCmd.args).toContain('--ro-bind');
+      expect(bwrapCmd.args).toContain('--bind');
+
       const runner = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         readers: [
           {
             name: 'good',
@@ -492,6 +511,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const filePath = join(dir, 'hang.txt');
       await writeFile(filePath, 'a', 'utf8');
       const runner = createExtractRunner({
+        limits: DEFAULT_LIMITS,
         readers: [
           {
             name: 'hang',
@@ -529,8 +549,10 @@ describe('ExtractRunner proofs (L9)', () => {
           sandbox: {
             ok: true,
             backend: 'linux-systemd-run',
-            wrap: (cmd, args) => buildSystemdRunCommand(cmd, args, userMode, binaries),
+            wrap: (cmd, args, scope) =>
+              buildSystemdRunCommand(cmd, args, userMode, scope, binaries),
           },
+          scope: { scratchDir: dir },
           command: process.execPath,
           args: ['-e', 'setInterval(() => {}, 60000)'],
           stallMs: 250,
@@ -575,8 +597,9 @@ describe('ExtractRunner proofs (L9)', () => {
             sandbox: {
               ok: true,
               backend: 'linux-systemd-run',
-              wrap: (cmd, args) => buildSystemdRunCommand(cmd, args, true),
+              wrap: (cmd, args, scope) => buildSystemdRunCommand(cmd, args, true, scope),
             },
+            scope: { scratchDir: dir },
             command: process.execPath,
             args: ['-e', script],
             stallMs: 400,
