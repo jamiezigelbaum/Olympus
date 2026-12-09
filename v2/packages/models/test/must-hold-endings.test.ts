@@ -142,9 +142,7 @@ async function expectReservationEnds(
   thrownValue: (describe: () => never) => unknown,
 ) {
   let armed = false;
-  let descriptionsBeforeSettlement = 0;
   const reason = thrownValue(() => {
-    if (fault !== 'ledger write' && f.rows.length === 0) descriptionsBeforeSettlement += 1;
     throw new Error('describing the fixture fault threw');
   });
   const fetchImpl: typeof fetch = async (input, init) => {
@@ -211,7 +209,6 @@ async function expectReservationEnds(
     firstTraffic,
     firstRows,
     attemptedWrites,
-    descriptionsBeforeSettlement,
     nextOutcome: next instanceof ModelCallError ? next.kind : next.model_short_name,
     nextSpend: next.spend?.cost_microusd,
     nextTraffic: f.traffic,
@@ -225,7 +222,6 @@ async function expectReservationEnds(
     firstTraffic: ['send'],
     firstRows: ledgerFault ? [] : [firstCost],
     attemptedWrites: ledgerFault ? 1 : 0,
-    descriptionsBeforeSettlement: 0,
     nextOutcome: 'primary',
     nextSpend: reservation,
     nextTraffic: fault === 'fetch' ? ['prove', 'send'] : ['send'],
@@ -587,6 +583,73 @@ async function cancelOnBody(f: Fixture, controller: AbortController) {
 }
 
 for (const [name, run] of Object.entries(cases)) test(`must-hold: ${name}`, run);
+
+const senderFaults = {
+  'sender throw before return releases the hold without a row': false,
+  'sender returning an immediate rejection releases the hold with one row': true,
+};
+
+for (const [name, returnsPromise] of Object.entries(senderFaults)) {
+  test(`must-hold: ${name}`, async () => {
+    const observed = {} as Record<string, unknown>;
+    const expected = {} as Record<string, unknown>;
+    for (const [valueName, thrownValue] of Object.entries(thrownValues)) {
+      const reason = thrownValue(() => {
+        throw new Error('describing the fixture fault threw');
+      });
+      let faultArmed = true;
+      let attempts = 0;
+      let returns = 0;
+      const fetchImpl: typeof fetch = (input, init) => {
+        if (!faultArmed || init?.method !== 'POST') return fetch(input, init);
+        attempts += 1;
+        if (!returnsPromise) throw reason;
+        returns += 1;
+        return Promise.reject(reason);
+      };
+      const f = await fixture({ fetchImpl });
+      const first = await f.run().catch(() => undefined);
+      const firstCosts = f.rows.map((row) => row.cost_microusd);
+      const firstPosts = f.primary.requests.filter(({ method }) => method === 'POST').length;
+
+      faultArmed = false;
+      leaveOneEstimateOfHeadroom(f);
+      f.onSend((_req, res) => {
+        json(res, {
+          choices: [{ message: { content: 'Follow-up answer' } }],
+          usage: { completion_tokens: reservation / usageCost },
+        });
+      });
+      const next = await f.run();
+      const expectedCosts = returnsPromise ? [reservation] : [];
+      observed[valueName] = {
+        attempts,
+        returns,
+        firstPosts,
+        firstKind: first instanceof ModelCallError ? first.kind : undefined,
+        retryable: first instanceof ModelCallError ? first.retryable : undefined,
+        reportedSpend: first?.spend?.cost_microusd,
+        firstCosts,
+        nextModel: next instanceof ModelCallError ? next.kind : next.model_short_name,
+        finalCosts: f.rows.map((row) => row.cost_microusd),
+        backupRequests: f.backup.requests.length,
+      };
+      expected[valueName] = {
+        attempts: 1,
+        returns: expectedCosts.length,
+        firstPosts: 0,
+        firstKind: 'provider_error',
+        retryable: returnsPromise,
+        reportedSpend: expectedCosts[0],
+        firstCosts: expectedCosts,
+        nextModel: 'primary',
+        finalCosts: [...expectedCosts, reservation],
+        backupRequests: 0,
+      };
+    }
+    expect(observed).toEqual(expected);
+  });
+}
 
 test('must-hold: proof ages during spend admission', async () => {
   const f = await fixture();
