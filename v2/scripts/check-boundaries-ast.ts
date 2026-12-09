@@ -5,10 +5,7 @@
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 
-export const BUILTIN_SQLITE_DRIVER_PACKAGES = new Set([
-  'bun:sqlite',
-  'node:sqlite',
-]);
+export const BUILTIN_SQLITE_DRIVER_PACKAGES = new Set(['bun:sqlite', 'node:sqlite']);
 
 export const SQL_DRIVER_PACKAGES = new Set([
   ...BUILTIN_SQLITE_DRIVER_PACKAGES,
@@ -17,6 +14,57 @@ export const SQL_DRIVER_PACKAGES = new Set([
   'pg',
   'postgres',
 ]);
+
+const STORE_INTERNAL_MODULES = new Set([
+  'packages/memory-core/src/store/driver.ts',
+  'packages/memory-core/src/store/migrate.ts',
+  'packages/memory-core/src/store/vectors.ts',
+]);
+const STORE_INTERNAL_SPEC_RE =
+  /(?:^|\/)store\/(driver|migrate|vectors)(?:\.(?:ts|tsx|mts|cts|js|mjs|cjs))?$/;
+
+export function matchedStoreInternalImport(
+  rootDir: string,
+  relFile: string,
+  spec: string,
+): string | null {
+  const resolved = resolveImportRelativeToV2(rootDir, relFile, spec);
+  if (resolved !== null) {
+    const normalized = resolved.replace(/\.(?:tsx|mts|cts|js|mjs|cjs)$/, '.ts');
+    const withExt = normalized.endsWith('.ts') ? normalized : `${normalized}.ts`;
+    if (STORE_INTERNAL_MODULES.has(withExt)) {
+      return withExt.slice('packages/memory-core/src/'.length);
+    }
+  }
+  const match = STORE_INTERNAL_SPEC_RE.exec(spec);
+  if (match) {
+    return `store/${match[1]!}.ts`;
+  }
+  return null;
+}
+
+const STORE_FACTORY_SPEC_RE =
+  /^@olympus\/memory-core\/(?:src\/)?store(?:\/index(?:\.(?:ts|tsx|mts|cts|js|mjs|cjs))?)?$/;
+
+export function matchedStoreFactoryImport(rootDir: string, relFile: string, spec: string): boolean {
+  if (STORE_FACTORY_SPEC_RE.test(spec)) return true;
+  const resolved = resolveImportRelativeToV2(rootDir, relFile, spec);
+  if (resolved !== null) {
+    const normalized = resolved.replace(/\/+$/, '').replace(/\.(?:tsx|mts|cts|js|mjs|cjs)$/, '.ts');
+    if (
+      normalized === 'packages/memory-core/src/store' ||
+      normalized === 'packages/memory-core/src/store/index' ||
+      normalized === 'packages/memory-core/src/store/index.ts'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isUnitTestFile(rel: string): boolean {
+  return /(^|\/)test\//.test(rel) || /\.test\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(rel);
+}
 
 const SQL_MUTATING_RE =
   /^(?:WITH\s+(?:RECURSIVE\s+)?[a-z_][a-z0-9_]*\s+AS\s*\([\s\S]*\)\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b|INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO\s+|REPLACE\s+INTO\s+|UPDATE\s+(?:OR\s+[A-Z]+\s+)?[a-z_"`\[][a-z0-9_."`\[\]]*\s+SET\s+|DELETE\s+FROM\s+|CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?(?:UNIQUE\s+|VIRTUAL\s+)?(?:TABLE|INDEX|VIEW|TRIGGER)\s+|ALTER\s+TABLE\s+|DROP\s+(?:TABLE|INDEX|VIEW|TRIGGER)\s+|ATTACH\s+(?:DATABASE\s+(?:'[^']*'|"[^"]*"|\S+)|(?:'[^']*'|"[^"]*"|\S+)\s+AS\s+[a-z_"`\[]))/i;
@@ -184,7 +232,14 @@ export function resolveExistingRelFile(
   }
   const base = resolveImportRelativeToV2(rootDir, relFile, spec);
   if (base === null || base.startsWith('..')) return null;
-  for (const c of [base, `${base}.ts`, `${base}.mts`, `${base}.js`, `${base}/index.ts`, `${base}/index.js`]) {
+  for (const c of [
+    base,
+    `${base}.ts`,
+    `${base}.mts`,
+    `${base}.js`,
+    `${base}/index.ts`,
+    `${base}/index.js`,
+  ]) {
     if (knownFiles.has(c)) return c;
   }
   return null;
@@ -270,7 +325,10 @@ export function isSafeNumericLiteral(node: ts.NumericLiteral, value: number, rel
     }
     if (ts.isPropertyAccessExpression(callee)) {
       const m = callee.name.text;
-      if ((m === 'toString' || m === 'padStart' || m === 'padEnd') && parent.arguments[0] === node) {
+      if (
+        (m === 'toString' || m === 'padStart' || m === 'padEnd') &&
+        parent.arguments[0] === node
+      ) {
         return true;
       }
     }
@@ -320,7 +378,11 @@ export function isSafeNumericLiteral(node: ts.NumericLiteral, value: number, rel
   if (rel === 'packages/memory-core/src/types.ts') {
     let cur: ts.Node | undefined = parent;
     while (cur) {
-      if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && cur.name.text.startsWith('LEVEL_')) {
+      if (
+        ts.isVariableDeclaration(cur) &&
+        ts.isIdentifier(cur.name) &&
+        cur.name.text.startsWith('LEVEL_')
+      ) {
         return true;
       }
       if (
@@ -462,11 +524,19 @@ export function findSqlViolation(text: string, allowReadOnly: boolean): string |
 
 export function matchedMethodReference(node: ts.Node, names: ReadonlySet<string>): string | null {
   if (ts.isPropertyAccessExpression(node) && names.has(node.name.text)) return node.name.text;
-  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && names.has(node.expression.text)) {
+  if (
+    ts.isCallExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    names.has(node.expression.text)
+  ) {
     return node.expression.text;
   }
   if (ts.isBindingElement(node)) {
-    if (node.propertyName && ts.isIdentifier(node.propertyName) && names.has(node.propertyName.text)) {
+    if (
+      node.propertyName &&
+      ts.isIdentifier(node.propertyName) &&
+      names.has(node.propertyName.text)
+    ) {
       return node.propertyName.text;
     }
     if (!node.propertyName && ts.isIdentifier(node.name) && names.has(node.name.text)) {
@@ -487,7 +557,10 @@ type SqlStringNode = ts.StringLiteral | ts.NoSubstitutionTemplateLiteral | ts.Te
 function isDirectSqlCallArg(node: SqlStringNode): boolean {
   const parent = node.parent;
   if (!parent || !ts.isCallExpression(parent) || parent.arguments[0] !== node) return false;
-  return ts.isPropertyAccessExpression(parent.expression) && SQL_CALL_METHODS.has(parent.expression.name.text);
+  return (
+    ts.isPropertyAccessExpression(parent.expression) &&
+    SQL_CALL_METHODS.has(parent.expression.name.text)
+  );
 }
 
 function looksLikeSqlText(text: string): boolean {
@@ -498,7 +571,11 @@ interface DecodedSegment {
   readonly chars: readonly { readonly ch: string; readonly pos: number }[];
 }
 
-function decodeJsLiteralSegment(raw: string, startPos: number, isTemplate: boolean): DecodedSegment {
+function decodeJsLiteralSegment(
+  raw: string,
+  startPos: number,
+  isTemplate: boolean,
+): DecodedSegment {
   const chars: { ch: string; pos: number }[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i]!;
@@ -536,10 +613,14 @@ function extractSqlSegments(sf: ts.SourceFile, node: SqlStringNode): readonly De
   }
   const out: DecodedSegment[] = [];
   const headStart = node.head.getStart(sf) + 1;
-  out.push(decodeJsLiteralSegment(sf.text.slice(headStart, node.head.getEnd() - 2), headStart, true));
+  out.push(
+    decodeJsLiteralSegment(sf.text.slice(headStart, node.head.getEnd() - 2), headStart, true),
+  );
   for (const span of node.templateSpans) {
     const litStart = span.literal.getStart(sf) + 1;
-    const litEnd = ts.isTemplateTail(span.literal) ? span.literal.getEnd() - 1 : span.literal.getEnd() - 2;
+    const litEnd = ts.isTemplateTail(span.literal)
+      ? span.literal.getEnd() - 1
+      : span.literal.getEnd() - 2;
     out.push(decodeJsLiteralSegment(sf.text.slice(litStart, litEnd), litStart, true));
   }
   return out;
@@ -550,8 +631,12 @@ const isSqlIdentOrDot = (ch: string | undefined): boolean =>
 const isSqlNumberPrefix = (ch: string | undefined): boolean =>
   ch !== undefined && /[a-zA-Z0-9_.$:?]/.test(ch);
 
-export function findSqlIntegerViolations(sf: ts.SourceFile, node: SqlStringNode): readonly SqlIntegerHit[] {
-  const combined = staticStringValue(node) ?? (ts.isTemplateExpression(node) ? templateSqlText(node) : '');
+export function findSqlIntegerViolations(
+  sf: ts.SourceFile,
+  node: SqlStringNode,
+): readonly SqlIntegerHit[] {
+  const combined =
+    staticStringValue(node) ?? (ts.isTemplateExpression(node) ? templateSqlText(node) : '');
   if (!isDirectSqlCallArg(node) && !looksLikeSqlText(combined)) return [];
 
   const hits: SqlIntegerHit[] = [];

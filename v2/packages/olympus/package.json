@@ -12,5 +12,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@olympus/memory-core": "workspace:*"
+  },
+  "devDependencies": {
+    "openclaw": "2026.12.5"
   }
 }

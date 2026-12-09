@@ -3,7 +3,9 @@
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import type { CredentialStore } from '../src/contracts/credential-store.ts';
 
-export type CredentialStoreFactory = (dataDir: string) => CredentialStore | Promise<CredentialStore>;
+export type CredentialStoreFactory = (
+  dataDir: string,
+) => CredentialStore | Promise<CredentialStore>;
 
 export function runCredentialStoreConformance(
   makeStore: CredentialStoreFactory,
