@@ -1068,21 +1068,6 @@ func countUnrecognizedHelperFiles(stateDir string) (int, error) {
 			if info.Mode().IsRegular() && isKnownRootFile(name) {
 				return nil
 			}
-			if info.IsDir() && name == "history-pending" {
-				// Legacy root directory from before Rule 3: never written or
-				// removed; if tagged, count its unrecognized contents read-only.
-				if legacy, oerr := openNoFollowDir(stateRoot, name); oerr == nil {
-					lstate, serr := dirOwnershipState(legacy)
-					if serr == nil && lstate == dirOwned {
-						n, cerr := countUnrecognizedInLeafParent(legacy)
-						closeReadOnly(legacy)
-						count += n
-						recordErr(cerr)
-						return nil
-					}
-					closeReadOnly(legacy)
-				}
-			}
 		}
 		count++
 		return nil

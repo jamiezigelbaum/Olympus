@@ -19,7 +19,7 @@ const bridge = await buildBridgeFixture(workspace.dir).catch(async (error: unkno
   throw error;
 });
 const archiveDir = join(workspace.dir, 'archive');
-generateArchive({ seed: 1, outDir: archiveDir, scale: 'small' });
+generateArchive({ seed: 1, outDir: archiveDir, scale: 'small', speechProgram: '/usr/bin/say' });
 afterAll(workspace.cleanup);
 
 test('Local handle reads the Go bridge spool under an explicit chat scope and empties the hand-over', async () => {

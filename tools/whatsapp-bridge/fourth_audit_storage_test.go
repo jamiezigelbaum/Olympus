@@ -42,8 +42,7 @@ func auditPlantDecoys(t *testing.T, helper string) (map[string]string, map[strin
 	t.Helper()
 	spool := filepath.Join(helper, "spool")
 	tmp := filepath.Join(spool, ".tmp")
-	history := filepath.Join(helper, "history-pending")
-	for _, parent := range []string{spool, tmp, history} {
+	for _, parent := range []string{spool, tmp} {
 		auditOwnedParent(t, parent)
 	}
 	names := []string{
@@ -63,7 +62,7 @@ func auditPlantDecoys(t *testing.T, helper string) (map[string]string, map[strin
 	}
 
 	files, links := map[string]string{}, map[string]string{}
-	for _, dir := range []string{helper, spool, tmp, history} {
+	for _, dir := range []string{helper, spool, tmp} {
 		for _, name := range names {
 			path := filepath.Join(dir, name)
 			rel, err := filepath.Rel(helper, path)

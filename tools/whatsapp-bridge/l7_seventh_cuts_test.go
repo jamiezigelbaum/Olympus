@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"go.mau.fi/whatsmeow/types"
 )
 
 type seventhCut struct {
@@ -186,30 +189,51 @@ func TestL7SeventhScopeOnlyConnectedDenialRetiresWaitingRow(t *testing.T) {
 	}
 }
 
-func seventhSeedOldLink(t *testing.T, state string) {
+func seventhSeedOldLink(t *testing.T, state string) types.JID {
 	t.Helper()
-	seedPairedSession(t, state)
+	jid := seedPairedSession(t, state)
 	seventhSeedHistory(t, state, false, 3)
 	seventhSeedWaiting(t, state, removalChat)
 	l7Write(t, filepath.Join(state, "group-names.json"),
 		fmt.Appendf(nil, `{"version":1,"groups":{"%s":"Old link title"}}`, sixthNameChat))
+	return jid
+}
+
+func seventhCutsBeforeUnlinkRetirement(trace string) []seventhCut {
+	offset := 0
+	for line := range strings.SplitAfterSeq(trace, "\n") {
+		point, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), seventhSuccessPrefix+"unlink/")
+		if ok && (strings.HasSuffix(point, "/Logout") || strings.HasSuffix(point, "/Delete")) {
+			// The trace logs each call before its success marker. A fault at
+			// Delete leaves the device in place, while a fault at Logout
+			// falls back to local Delete.
+			return seventhCuts(trace[:offset], func(point string) bool {
+				return strings.HasPrefix(point, "unlink/") && !strings.HasSuffix(point, "/Logout")
+			})
+		}
+		offset += len(line)
+	}
+	return nil
 }
 
 func TestL7SeventhUnlinkInterruptionCannotCrossIntoNextLink(t *testing.T) {
 	binary := l7BuildFaultBinary(t)
 	for _, scenario := range []string{"idle", "offline", "missing-session"} {
 		t.Run(scenario, func(t *testing.T) {
-			seed := func(state string) {
-				seventhSeedOldLink(t, state)
+			seed := func(t *testing.T, state string) types.JID {
+				t.Helper()
+				jid := seventhSeedOldLink(t, state)
 				if scenario == "missing-session" {
 					if err := os.Remove(filepath.Join(state, sessionDBName)); err != nil {
 						t.Fatal(err)
 					}
 				}
+				return jid
 			}
 			probe := filepath.Join(t.TempDir(), "helper")
-			seed(probe)
+			seed(t, probe)
 			trace, _ := seventhRun(t, binary, probe, "unlink", scenario, "trace-after", "")
+			beforeRetirement := seventhCutsBeforeUnlinkRetirement(trace)
 			cuts := seventhCuts(trace, func(point string) bool { return strings.HasPrefix(point, "unlink/") })
 			if len(cuts) == 0 {
 				t.Fatal("no unlink calls discovered")
@@ -218,10 +242,27 @@ func TestL7SeventhUnlinkInterruptionCannotCrossIntoNextLink(t *testing.T) {
 				t.Run(cut.Action+"/"+cut.Point, func(t *testing.T) {
 					t.Parallel()
 					state := filepath.Join(t.TempDir(), "helper")
-					seed(state)
+					jid := seed(t, state)
 					out, err := seventhCutRun(t, binary, state, "unlink", scenario, cut)
 					if seventhRequiresReport(cut) && (err == nil || strings.Contains(out, `{"unlinked":true}`)) {
 						t.Errorf("unlink reported success despite failed %s", cut.Point)
+					}
+					if slices.Contains(beforeRetirement, cut) {
+						if strings.Contains(out, `{"unlinked":true}`) {
+							t.Error("unlink reported success before device removal")
+						}
+						container, err := openSessionContainer(filepath.Join(state, sessionDBName))
+						if err != nil {
+							t.Fatal(err)
+						}
+						device, err := container.GetFirstDevice(context.Background())
+						if err := errors.Join(err, closeContainer(container)); err != nil {
+							t.Fatal(err)
+						}
+						if device == nil || device.ID == nil || *device.ID != jid {
+							t.Fatalf("unlink cut before device removal must leave %s linked", jid)
+						}
+						return
 					}
 					seventhClean(t, binary, state, "pair-only", "idle")
 					out = seventhClean(t, binary, state, "capture-approved", "next")

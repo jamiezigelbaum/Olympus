@@ -19,14 +19,15 @@ import { makeLocalHandler } from './bridge-transport-fixture.ts';
 const [owner, jose, zoe, lukasz, ana, , , unsaved] = PEOPLE;
 
 // Generate LH's actual proving-ground archive once and replay its real whatsapp-stream.jsonl off disk.
-const lhOutDir = mkdtempSync(join(tmpdir(), 'olympus-l7-lh-'));
-generateArchive({ seed: 1, outDir: lhOutDir, scale: 'small' });
+const lhTempDir = mkdtempSync(join(tmpdir(), 'olympus-l7-lh-'));
+const lhOutDir = join(lhTempDir, 'archive');
+generateArchive({ seed: 1, outDir: lhOutDir, scale: 'small', speechProgram: '/usr/bin/say' });
 const lhStreamPath = join(lhOutDir, 'connectors', 'whatsapp-stream.jsonl');
 const lhTranscripts = JSON.parse(
   readFileSync(join(lhOutDir, 'connectors', 'whatsapp-transcripts.json'), 'utf8'),
 ) as Record<string, { duration_seconds: number; lang: string; transcript: string }>;
 
-const tempDirs: string[] = [lhOutDir];
+const tempDirs: string[] = [lhTempDir];
 
 function makeSeededHelperDir(streamContent?: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'olympus-l7-helper-'));
