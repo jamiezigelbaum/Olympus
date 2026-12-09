@@ -18,6 +18,8 @@ import type { ChildConfig, ChildMessage } from './engine-settings-fault-child.ts
 import { extractSessionCookie } from './engine-test-helpers.ts';
 import { endpoint, json, turn } from './engine-wall-fixture.ts';
 
+// must-hold: recovery preserves the last acknowledged settings — POST /v1/manage and
+// GET /v1/status on a composed loopback daemon, with a real SIGKILL and restart.
 // HTTP via a composed daemon process: whole settings changes and failed-rename cleanup.
 // Public startEngineDaemon export and loopback health: the resolved install.
 const holders = ['policy.json', 'limits.yaml', 'unlock.json'] as const;
@@ -48,11 +50,18 @@ async function installFor(dataDir: string) {
   return resolveInstall({ dataDir, port }, { platform: 'darwin', home: dataDir, env: {} });
 }
 
+interface WriteTrace {
+  readonly replaced: string[];
+  interrupted?: string;
+  signal?: NodeJS.Signals | null;
+}
+
 async function withDaemon<T>(
   config: ChildConfig,
   run: (
     ready: Extract<ChildMessage, { event: 'ready' }>,
     failedReplacements: string[],
+    trace: WriteTrace,
   ) => Promise<T>,
 ): Promise<T> {
   const entry = fileURLToPath(new URL('./engine-settings-fault-child.ts', import.meta.url));
@@ -61,6 +70,7 @@ async function withDaemon<T>(
   });
   const ready = Promise.withResolvers<Extract<ChildMessage, { event: 'ready' }>>();
   const failedReplacements: string[] = [];
+  const trace: WriteTrace = { replaced: [] };
   let diagnostics = '';
   child.stderr?.setEncoding('utf8');
   child.stderr?.on('data', (text: string) => {
@@ -69,10 +79,18 @@ async function withDaemon<T>(
   child.on('message', (message: ChildMessage) => {
     if (message.event === 'ready') ready.resolve(message);
     if (message.event === 'replace-failed') failedReplacements.push(message.holder);
+    if (message.event === 'replaced') trace.replaced.push(message.holder);
+    if (message.event === 'interrupt') {
+      trace.interrupted = message.holder;
+      child.kill('SIGKILL');
+    }
   });
   const exit = new Promise<void>((resolve, reject) => {
     child.once('error', reject);
-    child.once('close', () => resolve());
+    child.once('close', (_code, signal) => {
+      trace.signal = signal;
+      resolve();
+    });
   });
   try {
     const listening = await Promise.race([
@@ -81,7 +99,7 @@ async function withDaemon<T>(
         throw new Error(`Fixture failed to start: ${diagnostics}`);
       }),
     ]);
-    return await run(listening, failedReplacements);
+    return await run(listening, failedReplacements, trace);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await exit;
@@ -98,10 +116,10 @@ async function statusBytes(url: string, cli: string) {
   return response.text();
 }
 
-function reportedLimit(bytes: string) {
+function reportedLimit(bytes: string, name: keyof typeof DEFAULT_LIMITS = limit) {
   const status = JSON.parse(bytes) as ManageResponse;
   if (status.status !== 'done' || status.action !== 'status') throw new Error('Expected status');
-  return status.data.limits.find(({ name }) => name === limit)?.value;
+  return status.data.limits.find((entry) => entry.name === name)?.value;
 }
 
 async function holderBytes(dir: string) {
@@ -113,39 +131,40 @@ async function expectFailedReplace(response: Response) {
   expect((await json<ApiErrorResponse>(response)).error.code).toBe('internal_error');
 }
 
-test('must-hold: a multi-holder change is saved whole or not at all', async () => {
-  const cases: readonly {
-    name: string;
-    operation: ManageOperation;
-    dashboard: boolean;
-    replaces: readonly Holder[];
-  }[] = [
-    {
-      name: 'CLI limit and approved cap',
-      operation: setLimit(limit, lowered),
-      dashboard: false,
-      replaces: ['policy.json', 'limits.yaml'],
-    },
-    {
-      name: 'dashboard limit, approved cap and session',
-      operation: setLimit(limit, lowered),
-      dashboard: true,
-      replaces: holders,
-    },
-    {
-      name: 'dashboard limit and session',
-      operation: setLimit('SURFACE_WAIT_BUDGET_MS', DEFAULT_LIMITS.SURFACE_WAIT_BUDGET_MS - 1),
-      dashboard: true,
-      replaces: ['limits.yaml', 'unlock.json'],
-    },
-    {
-      name: 'dashboard policy and session',
-      operation: { action: 'setup', op: 'set_policy', policy_prompt: 'Keep fixture notes Secure' },
-      dashboard: true,
-      replaces: ['policy.json', 'unlock.json'],
-    },
-  ];
-  const baseline = await withTempDir('engine-settings-baseline-', async (dir) => {
+const cases: readonly {
+  name: string;
+  operation: ManageOperation;
+  dashboard: boolean;
+  replaces: readonly Holder[];
+}[] = [
+  {
+    name: 'CLI limit and approved cap',
+    operation: setLimit(limit, lowered),
+    dashboard: false,
+    replaces: ['policy.json', 'limits.yaml'],
+  },
+  {
+    name: 'dashboard limit, approved cap and session',
+    operation: setLimit(limit, lowered),
+    dashboard: true,
+    replaces: holders,
+  },
+  {
+    name: 'dashboard limit and session',
+    operation: setLimit('SURFACE_WAIT_BUDGET_MS', DEFAULT_LIMITS.SURFACE_WAIT_BUDGET_MS - 1),
+    dashboard: true,
+    replaces: ['limits.yaml', 'unlock.json'],
+  },
+  {
+    name: 'dashboard policy and session',
+    operation: { action: 'setup', op: 'set_policy', policy_prompt: 'Keep fixture notes Secure' },
+    dashboard: true,
+    replaces: ['policy.json', 'unlock.json'],
+  },
+];
+
+async function acknowledgedBaseline() {
+  return withTempDir('engine-settings-baseline-', async (dir) => {
     const install = await installFor(dir);
     return withDaemon({ install, now: 1 }, async ({ url, cli, dashboard }) => {
       const setup = await endpoint(url, routes.unlockVerifyPhrase, dashboard, {
@@ -160,6 +179,10 @@ test('must-hold: a multi-holder change is saved whole or not at all', async () =
       return { cookie, holders: await holderBytes(dir) };
     });
   });
+}
+
+test('must-hold: a multi-holder change is saved whole or not at all', async () => {
+  const baseline = await acknowledgedBaseline();
   const differences: string[] = [];
   for (const scenario of cases) {
     for (const failReplace of scenario.replaces) {
@@ -259,4 +282,119 @@ test('must-hold: a failed replacement removes its temporary file', async () => {
     expect(result.faults).toEqual([holder]);
     expect(result.after).toEqual(result.before);
   });
+});
+
+async function withAcknowledgedHolders<T>(
+  baseline: Buffer[],
+  run: (install: ChildConfig['install']) => Promise<T>,
+): Promise<T> {
+  return withTempDir('engine-settings-recovery-', async (dir) => {
+    for (const [index, holder] of holders.entries()) {
+      await writeFile(join(dir, holder), baseline[index]!);
+    }
+    return run(await installFor(dir));
+  });
+}
+
+function readRestartedSettings(install: ChildConfig['install']) {
+  return withDaemon({ install, now: 2 }, async ({ url, cli }) => ({
+    status: await statusBytes(url, cli),
+    holders: await holderBytes(install.dataDir),
+  }));
+}
+
+test('must-hold: recovery preserves the last acknowledged settings', async () => {
+  const baseline = await acknowledgedBaseline();
+  const differences: string[] = [];
+  for (const scenario of cases) {
+    const request = ({ url, cli, dashboard }: Extract<ChildMessage, { event: 'ready' }>) =>
+      manage(
+        url,
+        scenario.dashboard ? dashboard : cli,
+        scenario.operation,
+        scenario.dashboard ? baseline.cookie : undefined,
+      );
+    const compareHolders = (label: string, expected: Buffer[], actual: Buffer[]) => {
+      for (const [index, holder] of holders.entries()) {
+        if (!actual[index]?.equals(expected[index]!)) {
+          differences.push(`${scenario.name}, ${label}: ${holder} changed`);
+        }
+      }
+    };
+    const { status, writeOrder } = await withAcknowledgedHolders(
+      baseline.holders,
+      async (install) => {
+        const saved = await withDaemon(
+          { install, now: 2, watchHolders: scenario.replaces },
+          async (ready, _faults, trace) => {
+            const status = await statusBytes(ready.url, ready.cli);
+            expect(reportedLimit(status)).toBe(raised);
+            const response = await request(ready);
+            expect(response.ok).toBe(true);
+            expect((await json<ManageResponse>(response)).status).toBe('done');
+            return { status, holders: await holderBytes(install.dataDir), trace };
+          },
+        );
+        expect(saved.trace.signal).toBe('SIGKILL');
+        expect([...new Set(saved.trace.replaced)].sort()).toEqual([...scenario.replaces].sort());
+        expect(saved.holders).not.toEqual(baseline.holders);
+        const afterSuccess = await readRestartedSettings(install);
+        compareHolders('after acknowledged success', saved.holders, afterSuccess.holders);
+        const op = scenario.operation;
+        if (op.action === 'setup' && op.op === 'set_limit') {
+          expect(
+            reportedLimit(afterSuccess.status, op.limit_name as keyof typeof DEFAULT_LIMITS),
+          ).toBe(op.limit_value);
+        }
+        return { status: saved.status, writeOrder: saved.trace.replaced };
+      },
+    );
+
+    const checkRecovery = async (label: string, install: ChildConfig['install']) => {
+      const recovered = await readRestartedSettings(install);
+      compareHolders(label, baseline.holders, recovered.holders);
+      if (recovered.status !== status) {
+        const value = reportedLimit(recovered.status);
+        const detail = value === raised ? '' : ` (raw Secure limit ${raised} -> ${value})`;
+        differences.push(`${scenario.name}, ${label}: status changed${detail}`);
+      }
+    };
+
+    for (const failReplace of scenario.replaces) {
+      for (const failRestore of scenario.replaces) {
+        await withAcknowledgedHolders(baseline.holders, async (install) => {
+          const faults = await withDaemon(
+            { install, now: 2, failReplace, failRestore },
+            async (ready, failed) => {
+              await expectFailedReplace(await request(ready));
+              return failed;
+            },
+          );
+          // Recovery may leave all restores to the next start. If attempted here,
+          // the selected restore remains unavailable for the life of this process.
+          expect(faults[0]).toBe(failReplace);
+          expect(faults.slice(1).every((holder) => holder === failRestore)).toBe(true);
+          await checkRecovery(`replace ${failReplace}, restore ${failRestore}`, install);
+        });
+      }
+    }
+
+    for (const [index, holder] of writeOrder.slice(1).entries()) {
+      const killAfterWrites = index + 1;
+      await withAcknowledgedHolders(baseline.holders, async (install) => {
+        const trace = await withDaemon(
+          { install, now: 2, watchHolders: scenario.replaces, killAfterWrites },
+          async (ready, _faults, writes) => {
+            await expect(request(ready)).rejects.toThrow();
+            return writes;
+          },
+        );
+        expect(trace.replaced).toEqual(writeOrder.slice(0, killAfterWrites));
+        expect(trace.interrupted).toBe(holder);
+        expect(trace.signal).toBe('SIGKILL');
+        await checkRecovery(`SIGKILL before ${holder}`, install);
+      });
+    }
+  }
+  expect(differences).toEqual([]);
 });
