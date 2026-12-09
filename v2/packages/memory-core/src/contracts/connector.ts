@@ -96,8 +96,10 @@ export interface SourceLocalSpec {
 /**
  * The hosts a source's requests may go to (L0 Amendment 21). Each entry is an origin:
  * `https://api.example.com`, or `https://*.example.net` for every host under a name.
- * `https` only. An address on this machine or on a private network matches no pattern
- * and has to be written out whole, which only a built-in source may do.
+ * `https` only, with one exception: an address on this machine written out whole with its port
+ * (`http://127.0.0.1:8123`, `http://[::1]:8123`) may be `http`. Numbers only, never the name
+ * `localhost`, never a pattern. An address on this machine or on a private network matches no
+ * pattern and has to be written out whole, which only a built-in source may do.
  */
 export interface SourceHttpSpec {
   /** Requests to these are signed with the account's stored sign-in. */
@@ -106,30 +108,22 @@ export interface SourceHttpSpec {
   readonly open?: readonly string[];
 }
 
-interface SourceDescriptorBase {
+/**
+ * Declarative source descriptor (L0 Amendment 21).
+ * `http` is optional for every source: a descriptor with no `http` has declared no origin, and
+ * every `ctx.http` call it makes is `item_bad`.
+ */
+export interface SourceDescriptor {
   readonly sourceId: string;
   readonly displayName: string;
   readonly logoSvg: string;
+  readonly auth: SourceAuthSpec;
+  readonly http?: SourceHttpSpec;
   readonly capabilities: SourceCapabilities;
   readonly ruleGroupings: readonly OwnerRuleTargetKind[];
   readonly parts: readonly SourcePartDescriptor[];
   readonly local?: SourceLocalSpec;
 }
-
-/**
- * Declarative source descriptor (L0 Amendment 21).
- * `http` is required for any source whose `auth.kind` is not `'none'`; a source that makes no
- * requests declares `{ signed: [] }`.
- */
-export type SourceDescriptor =
-  | (SourceDescriptorBase & {
-      readonly auth: Extract<SourceAuthSpec, { readonly kind: 'none' }>;
-      readonly http?: SourceHttpSpec;
-    })
-  | (SourceDescriptorBase & {
-      readonly auth: Exclude<SourceAuthSpec, { readonly kind: 'none' }>;
-      readonly http: SourceHttpSpec;
-    });
 
 // --- Normalized item batch (R31, R42, L0 Amendment 7) ---
 
@@ -408,7 +402,10 @@ export interface ConnectorContext {
    *   sign-in uses is refused the same way.
    * - No redirect is followed by itself. A redirect is returned to the connector as the response
    *   it is; following it is a new request through the same check.
-   * - A `file:` address stays refused (Amendment 17).
+   * - A `file:` address stays refused (Amendment 17), now because it is not `https`:
+   *   `checkConnectorUrl` is the only check of an address on `ctx.http`.
+   * - The request is sent to the address as parsed (the parsed address written out again), never
+   *   to the text the connector gave. What was checked is what is asked.
    * - The sign-in addresses in `SourceAuthSpec` (`authUrl`, `tokenUrl`, `revocationUrl`) are the
    *   spine's own requests and are not in this list.
    * - One pure function decides origin and signing eligibility: `checkConnectorUrl`.
@@ -493,10 +490,29 @@ type Ipv4Octets = readonly [number, number, number, number];
 type Ipv6Groups = readonly [number, number, number, number, number, number, number, number];
 
 type ParsedDeclaredOrigin =
-  | { readonly kind: 'exact'; readonly hostname: string; readonly port: string }
-  | { readonly kind: 'wildcard'; readonly suffix: string; readonly port: string };
+  | {
+      readonly kind: 'exact';
+      readonly protocol: 'https:' | 'http:';
+      readonly hostname: string;
+      readonly port: string;
+    }
+  | {
+      readonly kind: 'wildcard';
+      readonly protocol: 'https:';
+      readonly suffix: string;
+      readonly port: string;
+    };
 
 const HTTPS_PREFIX = 'https://';
+const HTTP_PREFIX = 'http://';
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true; // number-ok: RFC 3986 ASCII C0/DEL controls
+  }
+  return false;
+}
 
 function parseDottedIpv4(host: string): Ipv4Octets | null {
   const parts = host.split('.');
@@ -508,8 +524,7 @@ function parseDottedIpv4(host: string): Ipv4Octets | null {
     if (!Number.isInteger(n) || n < 0 || n > 255) return null; // number-ok: RFC 791 IPv4 octet max
     octets.push(n);
   }
-  const [a, b, c, d] = octets;
-  return [a!, b!, c!, d!];
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
 }
 
 function isLocalOrPrivateIpv4(octets: Ipv4Octets): boolean {
@@ -528,7 +543,6 @@ function parseIpv6(host: string): Ipv6Groups | null {
   const zoneIdx = body.indexOf('%');
   if (zoneIdx !== -1) body = body.slice(0, zoneIdx);
   if (!body.includes(':')) return null;
-
   if (body.includes('.')) {
     const lastColon = body.lastIndexOf(':');
     const tail = parseDottedIpv4(body.slice(lastColon + 1));
@@ -538,7 +552,6 @@ function parseIpv6(host: string): Ipv6Groups | null {
     const lo = ((c << 8) | d).toString(16); // number-ok: RFC 4291 IPv6 embedded IPv4 shift/hex
     body = `${body.slice(0, lastColon + 1)}${hi}:${lo}`;
   }
-
   const halves = body.split('::');
   if (halves.length > 2) return null;
   const parseList = (seg: string): number[] | null => {
@@ -550,7 +563,6 @@ function parseIpv6(host: string): Ipv6Groups | null {
     }
     return out;
   };
-
   let groups: number[];
   if (halves.length === 2) {
     const left = parseList(halves[0]!);
@@ -569,12 +581,7 @@ function parseIpv6(host: string): Ipv6Groups | null {
 }
 
 function ipv4FromHextetPair(hi: number, lo: number): Ipv4Octets {
-  return [
-    (hi >> 8) & 0xff, // number-ok: RFC 4291 IPv6 octet extraction
-    hi & 0xff, // number-ok: RFC 4291 IPv6 octet extraction
-    (lo >> 8) & 0xff, // number-ok: RFC 4291 IPv6 octet extraction
-    lo & 0xff, // number-ok: RFC 4291 IPv6 octet extraction
-  ];
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]; // number-ok: RFC 4291 IPv6 octet extraction
 }
 
 function isLocalOrPrivateIpv6(groups: Ipv6Groups): boolean {
@@ -589,12 +596,10 @@ function isLocalOrPrivateIpv6(groups: Ipv6Groups): boolean {
   const isNat64 = g0 === 0x0064 && g1 === 0xff9b; // number-ok: RFC 6052/8215 NAT64 64:ff9b::/96
   if (isNat64) {
     if (g2 === 1) return true;
-    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0)
       return isLocalOrPrivateIpv4(ipv4FromHextetPair(g6, g7));
-    }
   }
-  const is6to4 = g0 === 0x2002; // number-ok: RFC 3056 6to4 2002::/16
-  if (is6to4) return isLocalOrPrivateIpv4(ipv4FromHextetPair(g1, g2));
+  if (g0 === 0x2002) return isLocalOrPrivateIpv4(ipv4FromHextetPair(g1, g2)); // number-ok: RFC 3056 6to4 2002::/16
   if ((g0 & 0xfe00) === 0xfc00) return true; // number-ok: RFC 4193 ULA fc00::/7
   if ((g0 & 0xffc0) === 0xfe80) return true; // number-ok: RFC 4291 link-local fe80::/10
   if ((g0 & 0xffc0) === 0xfec0) return true; // number-ok: RFC 3879 site-local fec0::/10
@@ -604,12 +609,26 @@ function isLocalOrPrivateIpv6(groups: Ipv6Groups): boolean {
 function classifyHost(hostname: string): {
   readonly isIpLiteral: boolean;
   readonly isLocalOrPrivate: boolean;
+  readonly isNumericLoopback: boolean;
 } {
   const bare = hostname.replace(/\.+$/, '');
   const ipv4 = parseDottedIpv4(bare);
-  if (ipv4) return { isIpLiteral: true, isLocalOrPrivate: isLocalOrPrivateIpv4(ipv4) };
+  if (ipv4) {
+    return {
+      isIpLiteral: true,
+      isLocalOrPrivate: isLocalOrPrivateIpv4(ipv4),
+      isNumericLoopback: ipv4[0] === 127, // number-ok: RFC 1122 IPv4 loopback 127.0.0.0/8
+    };
+  }
   const ipv6 = parseIpv6(bare);
-  if (ipv6) return { isIpLiteral: true, isLocalOrPrivate: isLocalOrPrivateIpv6(ipv6) };
+  if (ipv6) {
+    const isLoopback = ipv6.slice(0, 7).every((g) => g === 0) && ipv6[7] === 1; // number-ok: RFC 4291 IPv6 ::1
+    return {
+      isIpLiteral: true,
+      isLocalOrPrivate: isLocalOrPrivateIpv6(ipv6),
+      isNumericLoopback: isLoopback,
+    };
+  }
   const isLocalName =
     bare === 'localhost' ||
     bare.endsWith('.localhost') ||
@@ -618,13 +637,26 @@ function classifyHost(hostname: string): {
     bare === 'internal' ||
     bare.endsWith('.internal') ||
     !bare.includes('.');
-  return { isIpLiteral: false, isLocalOrPrivate: isLocalName };
+  return { isIpLiteral: false, isLocalOrPrivate: isLocalName, isNumericLoopback: false };
 }
 
 function parseDeclaredOrigin(entry: string): ParsedDeclaredOrigin | null {
-  if (typeof entry !== 'string' || entry.length === 0 || entry.trim() !== entry) return null;
-  if (entry.slice(0, HTTPS_PREFIX.length).toLowerCase() !== HTTPS_PREFIX) return null;
-  const authority = entry.slice(HTTPS_PREFIX.length);
+  if (
+    typeof entry !== 'string' ||
+    entry.length === 0 ||
+    entry.trim() !== entry ||
+    hasAsciiControlChar(entry)
+  ) {
+    return null;
+  }
+  const lower = entry.toLowerCase();
+  const prefixLen = lower.startsWith(HTTPS_PREFIX)
+    ? HTTPS_PREFIX.length
+    : lower.startsWith(HTTP_PREFIX)
+      ? HTTP_PREFIX.length
+      : 0;
+  if (prefixLen === 0) return null;
+  const authority = entry.slice(prefixLen);
   if (authority.length === 0 || /[/?#@\\\s]/.test(authority)) return null;
   let parsed: URL;
   try {
@@ -633,7 +665,7 @@ function parseDeclaredOrigin(entry: string): ParsedDeclaredOrigin | null {
     return null;
   }
   if (
-    parsed.protocol !== 'https:' ||
+    (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
     parsed.username.length > 0 ||
     parsed.password.length > 0 ||
     parsed.pathname !== '/' ||
@@ -644,11 +676,16 @@ function parseDeclaredOrigin(entry: string): ParsedDeclaredOrigin | null {
   ) {
     return null;
   }
+  if (parsed.protocol === 'http:') {
+    if (parsed.hostname.includes('*') || !/:[0-9]+$/.test(authority)) return null;
+    if (!classifyHost(parsed.hostname).isNumericLoopback) return null;
+    return { kind: 'exact', protocol: 'http:', hostname: parsed.hostname, port: parsed.port };
+  }
   if (parsed.hostname.includes('*')) {
     if (!parsed.hostname.startsWith('*.')) return null;
     const suffix = parsed.hostname.slice(2);
     if (
-      suffix.length === 0 ||
+      !suffix ||
       suffix.includes('*') ||
       suffix.startsWith('.') ||
       suffix.endsWith('.') ||
@@ -659,20 +696,21 @@ function parseDeclaredOrigin(entry: string): ParsedDeclaredOrigin | null {
     }
     const cls = classifyHost(suffix);
     if (cls.isIpLiteral || cls.isLocalOrPrivate) return null;
-    return { kind: 'wildcard', suffix, port: parsed.port };
+    return { kind: 'wildcard', protocol: 'https:', suffix, port: parsed.port };
   }
-  return { kind: 'exact', hostname: parsed.hostname, port: parsed.port };
+  return { kind: 'exact', protocol: 'https:', hostname: parsed.hostname, port: parsed.port };
 }
 
 function matchesDeclaredOrigins(
   entries: readonly string[],
+  protocol: 'https:' | 'http:',
   hostname: string,
   port: string,
   allowWildcard: boolean,
 ): boolean {
   for (const entry of entries) {
     const declared = parseDeclaredOrigin(entry);
-    if (!declared || declared.port !== port) continue;
+    if (!declared || declared.protocol !== protocol || declared.port !== port) continue;
     if (declared.kind === 'exact') {
       if (declared.hostname === hostname) return true;
     } else if (
@@ -689,63 +727,65 @@ function matchesDeclaredOrigins(
 /**
  * Pure decision function for connector HTTP requests (L0 Amendment 21).
  * Parses `url` once, compares scheme, host, and port (never a text prefix), treats IP addresses
- * (IPv4, IPv6, with or without brackets, decimal or not) by value, refuses `file:` and non-`https:`
- * schemes, prevents local/private hosts from matching wildcard patterns, and returns refusal
- * reasons that name the host and never the path or query.
+ * (IPv4, IPv6, with or without brackets, decimal or not) by value, allows only `https:` except
+ * for numeric loopback addresses (`127.0.0.0/8`, `[::1]`) written out whole with an explicit port,
+ * refuses everything when `spec` is omitted or empty, prevents local/private hosts from matching
+ * wildcard patterns, and returns refusal reasons that name the host and never the path or query.
  */
-export function checkConnectorUrl(spec: SourceHttpSpec, url: string): ConnectorUrlCheckResult {
-  if (typeof url !== 'string') return { ok: false, reason: 'invalid connector request URL' };
+export function checkConnectorUrl(
+  spec: SourceHttpSpec | undefined,
+  url: string,
+): ConnectorUrlCheckResult {
+  const fail = (reason: string): ConnectorUrlCheckResult => ({ ok: false, reason });
+  if (typeof url !== 'string') return fail('invalid connector request URL');
   let parsed: URL;
   try {
     parsed = new URL(url);
   } catch {
-    return { ok: false, reason: 'invalid connector request URL' };
+    return fail('invalid connector request URL');
   }
-  if (parsed.protocol === 'file:') {
-    return { ok: false, reason: 'file: addresses are not allowed on ctx.http' };
-  }
-  if (parsed.protocol !== 'https:') {
+  const hostClass = classifyHost(parsed.hostname);
+  const isHttpLoopback = parsed.protocol === 'http:' && hostClass.isNumericLoopback;
+  if (parsed.protocol !== 'https:' && !isHttpLoopback) {
     const hostSuffix = parsed.hostname ? ` for host "${parsed.hostname}"` : '';
-    return {
-      ok: false,
-      reason: `connector request scheme "${parsed.protocol}" is not allowed${hostSuffix}`,
-    };
+    return fail(`connector request scheme "${parsed.protocol}" is not allowed${hostSuffix}`);
   }
-  if (parsed.hostname.length === 0) {
-    return { ok: false, reason: 'connector request URL has no host' };
+  if (hasAsciiControlChar(url)) {
+    const hostSuffix = parsed.hostname ? ` for host "${parsed.hostname}"` : '';
+    return fail(`connector request URL${hostSuffix} must not contain control characters`);
   }
+  if (parsed.hostname.length === 0) return fail('connector request URL has no host');
   if (parsed.username.length > 0 || parsed.password.length > 0) {
-    return {
-      ok: false,
-      reason: `connector request to host "${parsed.hostname}" must not include credentials in URL`,
-    };
+    return fail(
+      `connector request to host "${parsed.hostname}" must not include credentials in URL`,
+    );
   }
   if (parsed.hostname.endsWith('.')) {
-    return {
-      ok: false,
-      reason: `connector request host "${parsed.hostname}" is not in declared origins`,
-    };
+    return fail(`connector request host "${parsed.hostname}" is not in declared origins`);
   }
 
-  const hostClass = classifyHost(parsed.hostname);
-  const allowWildcard = !hostClass.isIpLiteral && !hostClass.isLocalOrPrivate;
+  const protocol = parsed.protocol as 'https:' | 'http:';
+  const allowWildcard =
+    protocol === 'https:' && !hostClass.isIpLiteral && !hostClass.isLocalOrPrivate;
 
-  if (matchesDeclaredOrigins(spec.signed, parsed.hostname, parsed.port, allowWildcard)) {
-    return { ok: true, signed: true };
-  }
-  if (spec.open && matchesDeclaredOrigins(spec.open, parsed.hostname, parsed.port, allowWildcard)) {
-    return { ok: true, signed: false };
+  if (spec) {
+    if (
+      matchesDeclaredOrigins(spec.signed, protocol, parsed.hostname, parsed.port, allowWildcard)
+    ) {
+      return { ok: true, signed: true };
+    }
+    if (
+      spec.open &&
+      matchesDeclaredOrigins(spec.open, protocol, parsed.hostname, parsed.port, allowWildcard)
+    ) {
+      return { ok: true, signed: false };
+    }
   }
 
   const hostWithPort = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
-  if (hostClass.isLocalOrPrivate) {
-    return {
-      ok: false,
-      reason: `connector request host "${hostWithPort}" is a local or private address and is not declared`,
-    };
-  }
-  return {
-    ok: false,
-    reason: `connector request host "${hostWithPort}" is not in declared origins`,
-  };
+  return fail(
+    hostClass.isLocalOrPrivate
+      ? `connector request host "${hostWithPort}" is a local or private address and is not declared`
+      : `connector request host "${hostWithPort}" is not in declared origins`,
+  );
 }

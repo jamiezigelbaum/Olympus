@@ -6,25 +6,26 @@ import { checkLocalRelPath, localRelInside } from '../src/connectors/local-path.
 import { DEFAULT_LIMITS, type LimitName, type Limits } from '../src/limits.ts';
 import { prepareScriptedHttpRequest, registerConnectorHttpConformance } from './connector-http.ts';
 import { registerConnectorLocalAndAliasConformance } from './connector-local.ts';
-import type {
-  AuthCompleteInput,
-  Connector,
-  ConnectorContext,
-  ConnectorHelperRunResult,
-  ConnectorHttpRequest,
-  ConnectorHttpResponse,
-  ConnectorLocal,
-  ConnectorLocalListResult,
-  ConnectorLocalReadResult,
-  ConnectorLocalRemoveResult,
-  ConnectorSpendInput,
-  ConnectorSyncResult,
-  CustomSessionContext,
-  CustomSessionStore,
-  NormalizedBatch,
-  SourceAuthSpec,
-  SourceHttpSpec,
-  SourceLocalSpec,
+import {
+  checkConnectorUrl,
+  type AuthCompleteInput,
+  type Connector,
+  type ConnectorContext,
+  type ConnectorHelperRunResult,
+  type ConnectorHttpRequest,
+  type ConnectorHttpResponse,
+  type ConnectorLocal,
+  type ConnectorLocalListResult,
+  type ConnectorLocalReadResult,
+  type ConnectorLocalRemoveResult,
+  type ConnectorSpendInput,
+  type ConnectorSyncResult,
+  type CustomSessionContext,
+  type CustomSessionStore,
+  type NormalizedBatch,
+  type SourceAuthSpec,
+  type SourceHttpSpec,
+  type SourceLocalSpec,
 } from '../src/contracts/connector.ts';
 
 export interface ScriptedConnectorLocalHandler {
@@ -43,10 +44,6 @@ export type ScriptedConnectorLocalCall =
   | { readonly kind: 'run'; readonly arg: string };
 
 const LOCAL_CALL_EMIT_COUNTS = new WeakMap<ScriptedConnectorContextHandle, number[]>();
-
-function isFileUrl(url: string): boolean {
-  return /^\s*file:/i.test(url);
-}
 
 /**
  * Validates a NormalizedBatch before acceptance (L0 Amendment 18).
@@ -93,7 +90,7 @@ export interface ScriptedConnectorOptions {
     req: ConnectorHttpRequest,
     callIndex: number,
   ) => ConnectorHttpResponse | Promise<ConnectorHttpResponse>;
-  /** Declared origins for `ctx.http` (L0 Amendment 21); defaults to `{ signed: [] }`. */
+  /** Declared origins for `ctx.http` (L0 Amendment 21); when omitted, every `ctx.http` call is `item_bad`. */
   readonly http?: SourceHttpSpec;
   /** Source auth spec used by `ctx.http` to attach sign-in on `signed` origins and refuse collisions. */
   readonly auth?: SourceAuthSpec;
@@ -213,7 +210,7 @@ export function createScriptedConnectorContext(
       : Object.freeze({ ...options.limits })
     : Object.freeze({ ...DEFAULT_LIMITS });
 
-  const httpSpec: SourceHttpSpec = options.http ?? { signed: [] };
+  const httpSpec: SourceHttpSpec | undefined = options.http;
 
   const ctxBase: ConnectorContext = {
     accountId: options.accountId ?? 'acct-scripted',
@@ -443,6 +440,47 @@ function assertHandoverReadsRemovedAfterEmit(
   }
 }
 
+export async function verifyConnectorSync(
+  harness: ConnectorTestHarness,
+  buildContext: ScriptedConnectorContextBuilder = createScriptedConnectorContext,
+): Promise<void> {
+  const { connector, script } = harness;
+  const isCustom = connector.descriptor.auth.kind === 'custom_session';
+  const partId = script?.partId ?? connector.descriptor.parts[0]?.partId ?? 'default';
+  const handle = buildContext(connector.descriptor.sourceId, {
+    ...script,
+    partId,
+    includeSessionStore: isCustom,
+    auth: connector.descriptor.auth,
+    ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
+    ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
+  });
+
+  const result = await connector.sync(handle.ctx);
+  expect(result.outcome).toBe('ok');
+  const totalEmitted = handle.emittedBatches.reduce((sum, b) => sum + b.items.length, 0);
+  expect(result.items_emitted).toBe(totalEmitted);
+  expect(totalEmitted).toBeGreaterThanOrEqual(script?.expectedMinItems ?? 1);
+  if (result.items_skipped !== undefined) {
+    expect(typeof result.items_skipped).toBe('number');
+    expect(Number.isInteger(result.items_skipped)).toBe(true);
+    expect(result.items_skipped).toBeGreaterThanOrEqual(0);
+  }
+  expect(
+    handle.httpCalls.every((c) => checkConnectorUrl(connector.descriptor.http, c.url).ok),
+  ).toBe(true);
+  if (connector.descriptor.local) {
+    expect(handle.localCalls.length).toBeGreaterThan(0);
+    assertHandoverReadsRemovedAfterEmit(handle, connector.descriptor.local.handover);
+  }
+
+  // If the connector emitted a cursor, verify getCursor() reflects the last emitted batch cursor.
+  if (handle.committedCursors.length > 0) {
+    const resumedCursor = await handle.ctx.getCursor();
+    expect(resumedCursor).toEqual(handle.committedCursors[handle.committedCursors.length - 1]);
+  }
+}
+
 export function runConnectorConformance(
   makeConnector: ConnectorFactory,
   label = 'Connector',
@@ -469,10 +507,6 @@ export function runConnectorConformance(
       if (d.auth.kind === 'api_key') {
         expect(['header', 'query']).toContain(d.auth.placement.in);
         expect(d.auth.placement.name.length).toBeGreaterThan(0);
-      }
-      if (d.auth.kind !== 'none') {
-        expect(d.http).toBeDefined();
-        expect(Array.isArray(d.http?.signed)).toBe(true);
       }
       if (d.http) {
         expect(Array.isArray(d.http.signed)).toBe(true);
@@ -537,39 +571,7 @@ export function runConnectorConformance(
     });
 
     test('sync emits fixture items, advances cursor only through emit(), and reports exact emitted count', async () => {
-      const { connector, script } = await makeConnector();
-      const isCustom = connector.descriptor.auth.kind === 'custom_session';
-      const partId = script?.partId ?? connector.descriptor.parts[0]?.partId ?? 'default';
-      const handle = createScriptedConnectorContext(connector.descriptor.sourceId, {
-        ...script,
-        partId,
-        includeSessionStore: isCustom,
-        auth: connector.descriptor.auth,
-        ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
-        ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
-      });
-
-      const result = await connector.sync(handle.ctx);
-      expect(result.outcome).toBe('ok');
-      const totalEmitted = handle.emittedBatches.reduce((sum, b) => sum + b.items.length, 0);
-      expect(result.items_emitted).toBe(totalEmitted);
-      expect(totalEmitted).toBeGreaterThanOrEqual(script?.expectedMinItems ?? 1);
-      if (result.items_skipped !== undefined) {
-        expect(typeof result.items_skipped).toBe('number');
-        expect(Number.isInteger(result.items_skipped)).toBe(true);
-        expect(result.items_skipped).toBeGreaterThanOrEqual(0);
-      }
-      expect(handle.httpCalls.some((c) => isFileUrl(c.url))).toBe(false);
-      if (connector.descriptor.local) {
-        expect(handle.localCalls.length).toBeGreaterThan(0);
-        assertHandoverReadsRemovedAfterEmit(handle, connector.descriptor.local.handover);
-      }
-
-      // If the connector emitted a cursor, verify getCursor() reflects the last emitted batch cursor.
-      if (handle.committedCursors.length > 0) {
-        const resumedCursor = await handle.ctx.getCursor();
-        expect(resumedCursor).toEqual(handle.committedCursors[handle.committedCursors.length - 1]);
-      }
+      await verifyConnectorSync(await makeConnector());
     });
 
     test('R42: emitted messaging/email items include sender identities and is_from_me', async () => {

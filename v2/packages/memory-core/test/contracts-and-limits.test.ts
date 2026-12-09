@@ -97,6 +97,7 @@ import {
   type SortStageUndecided,
   type SortStageUndecidedKind,
   type SortStageVerdict,
+  type SourceAuthSpec,
   type SourceDescriptor,
   type SourceFreshnessEntry,
   type SourceFreshnessErrorCode,
@@ -118,6 +119,7 @@ import {
   type Verbs,
   type VerbsDeps,
 } from '../src/index.ts';
+import { verifyConnectorSync } from '../conformance/connector.ts';
 import {
   assertStoreModuleExports,
   collectStoreModuleExportIssues,
@@ -1188,13 +1190,16 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 });
 
-runConnectorConformance(() => {
+function makeSyntheticConformanceHarness(opts?: {
+  readonly omitHttp?: boolean;
+  readonly auth?: SourceAuthSpec;
+}): ConnectorTestHarness {
   const descriptor: SourceDescriptor = {
     sourceId: 'synthetic-conformance',
     displayName: 'Synthetic Conformance',
     logoSvg: '<svg/>',
-    auth: { kind: 'none' },
-    http: { signed: [], open: ['https://synthetic.test'] },
+    auth: opts?.auth ?? { kind: 'none' },
+    ...(opts?.omitHttp ? {} : { http: { signed: [], open: ['https://synthetic.test'] } }),
     capabilities: {
       folders: false,
       conversations: false,
@@ -1297,7 +1302,47 @@ runConnectorConformance(() => {
       }),
     },
   };
-}, 'SyntheticConnector (L0 A8)');
+}
+
+runConnectorConformance(() => makeSyntheticConformanceHarness(), 'SyntheticConnector (L0 A8)');
+
+describe('Amendment 21: conformance sync catches connector whose http is omitted', () => {
+  test('suite synthetic connector with http taken away fails the sync conformance case', async () => {
+    await verifyConnectorSync(makeSyntheticConformanceHarness());
+    await expect(
+      verifyConnectorSync(makeSyntheticConformanceHarness({ omitHttp: true })),
+    ).rejects.toThrow();
+
+    // A signed source that forgets `http` also compiles cleanly and fails its conformance sync.
+    const signedNoHttp = makeSyntheticConformanceHarness({
+      omitHttp: true,
+      auth: {
+        kind: 'oauth2',
+        authUrl: 'https://auth.synthetic.test/authorize',
+        tokenUrl: 'https://auth.synthetic.test/token',
+        scopes: ['read'],
+        pkce: true,
+        clientAuth: 'none',
+      },
+    });
+    expect(signedNoHttp.connector.descriptor.http).toBeUndefined();
+    await expect(verifyConnectorSync(signedNoHttp)).rejects.toThrow();
+
+    let handlerCalls = 0;
+    const handle = createScriptedConnectorContext(signedNoHttp.connector.descriptor.sourceId, {
+      auth: signedNoHttp.connector.descriptor.auth,
+      httpHandler: () => {
+        handlerCalls += 1;
+        return { outcome: 'ok', status: 200, headers: {}, bodyText: '{}' };
+      },
+    });
+    const result = await signedNoHttp.connector.sync(handle.ctx);
+    expect(result.outcome).toBe('item_bad');
+    expect(result.items_emitted).toBe(0);
+    expect(handlerCalls).toBe(0);
+    expect(handle.httpCalls).toHaveLength(0);
+  });
+});
 
 runConnectorConformance(() => {
   const descriptor: SourceDescriptor = {

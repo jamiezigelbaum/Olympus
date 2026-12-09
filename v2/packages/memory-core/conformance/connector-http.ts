@@ -32,13 +32,14 @@ function hasHeaderCaseInsensitive(
 
 /**
  * Enforces Amendment 21 on the scripted `ctx.http`:
- * - Checks `req.url` through `checkConnectorUrl(httpSpec, req.url)`.
+ * - Checks `req.url` through `checkConnectorUrl(httpSpec, req.url)` (the sole address check).
  * - Refuses requests where the connector sets the sign-in header or query parameter itself.
  * - Attaches the scripted sign-in only for origins in `httpSpec.signed` (never `httpSpec.open`).
+ * - Sends the request to the address as parsed (`parsed.href`), never to the raw text given.
  */
 export function prepareScriptedHttpRequest(
   req: ConnectorHttpRequest,
-  httpSpec: SourceHttpSpec,
+  httpSpec: SourceHttpSpec | undefined,
   auth: SourceAuthSpec | undefined,
   scriptedCredential: string | undefined,
 ): ScriptedHttpPrepResult {
@@ -55,6 +56,8 @@ export function prepareScriptedHttpRequest(
   }
 
   const parsed = new URL(req.url);
+  const normalizedReq: ConnectorHttpRequest = { ...req, url: parsed.href };
+
   if (auth?.kind === 'oauth2') {
     if (hasHeaderCaseInsensitive(req.headers, 'authorization')) {
       return {
@@ -71,7 +74,7 @@ export function prepareScriptedHttpRequest(
       return {
         ok: true,
         request: {
-          ...req,
+          ...normalizedReq,
           headers: {
             ...(req.headers ?? {}),
             Authorization: `Bearer ${token}`,
@@ -79,7 +82,7 @@ export function prepareScriptedHttpRequest(
         },
       };
     }
-    return { ok: true, request: req };
+    return { ok: true, request: normalizedReq };
   }
 
   if (auth?.kind === 'api_key') {
@@ -100,7 +103,7 @@ export function prepareScriptedHttpRequest(
         return {
           ok: true,
           request: {
-            ...req,
+            ...normalizedReq,
             headers: {
               ...(req.headers ?? {}),
               [placement.name]: value,
@@ -108,7 +111,7 @@ export function prepareScriptedHttpRequest(
           },
         };
       }
-      return { ok: true, request: req };
+      return { ok: true, request: normalizedReq };
     }
 
     if (parsed.searchParams.has(placement.name)) {
@@ -126,15 +129,15 @@ export function prepareScriptedHttpRequest(
       return {
         ok: true,
         request: {
-          ...req,
-          url: parsed.toString(),
+          ...normalizedReq,
+          url: parsed.href,
         },
       };
     }
-    return { ok: true, request: req };
+    return { ok: true, request: normalizedReq };
   }
 
-  return { ok: true, request: req };
+  return { ok: true, request: normalizedReq };
 }
 
 export function registerConnectorHttpConformance(makeConnector: ConnectorFactory): void {
@@ -193,9 +196,10 @@ export function registerConnectorHttpConformance(makeConnector: ConnectorFactory
 
     const signedRes = await handle.ctx.http({
       method: 'GET',
-      url: 'https://api.example.com/v1/items',
+      url: 'HTTPS://API.Example.COM:443/v1/../v2/items',
     });
     expect(signedRes.outcome).toBe('ok');
+    expect(handle.httpCalls[0]?.url).toBe('https://api.example.com/v2/items');
     expect(handle.httpCalls[0]?.headers?.Authorization).toBe('Bearer tok-conformance');
 
     const openRes = await handle.ctx.http({
@@ -216,5 +220,23 @@ export function registerConnectorHttpConformance(makeConnector: ConnectorFactory
     }
     expect(handlerCalls).toBe(3);
     expect(handle.httpCalls).toHaveLength(3);
+
+    // Descriptor with no http: every call is item_bad and the handler is never called.
+    let noHttpHandlerCalls = 0;
+    const noHttpHandle = createScriptedConnectorContext(connector.descriptor.sourceId, {
+      httpHandler: (): ConnectorHttpResponse => {
+        noHttpHandlerCalls += 1;
+        return { outcome: 'ok', status: 200, headers: {}, bodyText: '{}' };
+      },
+    });
+    expect(
+      (await noHttpHandle.ctx.http({ method: 'GET', url: 'https://api.example.com/v1/items' }))
+        .outcome,
+    ).toBe('item_bad');
+    expect(
+      (await noHttpHandle.ctx.http({ method: 'GET', url: 'http://127.0.0.1:8123/ping' })).outcome,
+    ).toBe('item_bad');
+    expect(noHttpHandlerCalls).toBe(0);
+    expect(noHttpHandle.httpCalls).toHaveLength(0);
   });
 }

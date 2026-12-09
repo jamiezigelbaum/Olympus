@@ -1,5 +1,5 @@
 // L0 Amendment 21 unit tests: checkConnectorUrl, scripted ctx.http enforcement,
-// and type-level check that non-'none' SourceDescriptor requires `http`.
+// and optional SourceDescriptor.http fail-closed behaviour.
 // Runs green under both `bun test` and `node --test`.
 
 import { describe, expect, test } from '../../../testkit.ts';
@@ -19,7 +19,7 @@ describe('Amendment 21 (2/2): checkConnectorUrl table-driven checks', () => {
 
   interface UrlCase {
     readonly label: string;
-    readonly spec?: SourceHttpSpec;
+    readonly spec?: SourceHttpSpec | undefined;
     readonly url: string;
     readonly expected:
       | { readonly ok: true; readonly signed: boolean }
@@ -76,32 +76,162 @@ describe('Amendment 21 (2/2): checkConnectorUrl table-driven checks', () => {
       expected: { ok: false, hostInReason: 'cdn.example.net:9443' },
     },
 
-    // Another scheme
+    // Another scheme (file:, http:, data:, blob:, ftp:)
     {
-      label: 'http scheme for declared host',
+      label: 'http scheme for declared host name refused',
       url: 'http://api.example.com/v1/secret?token=1',
       expected: { ok: false, hostInReason: 'api.example.com' },
     },
     {
-      label: 'file scheme',
+      label: 'file scheme (lowercase) refused as non-https',
       url: 'file:///etc/passwd?foo=bar',
       expected: { ok: false },
     },
     {
-      label: 'ftp scheme',
+      label: 'file scheme (uppercase) refused as non-https',
+      url: 'FILE:///tmp/unlink',
+      expected: { ok: false },
+    },
+    {
+      label: 'file scheme with host refused as non-https',
+      url: 'file://localhost/etc/passwd',
+      expected: { ok: false },
+    },
+    {
+      label: 'ftp scheme refused',
       url: 'ftp://api.example.com/secret?token=1',
       expected: { ok: false, hostInReason: 'api.example.com' },
     },
     {
-      label: 'data scheme',
+      label: 'data scheme refused',
       url: 'data:text/plain;base64,SGVsbG8=',
       expected: { ok: false },
     },
     {
-      label: 'http scheme even if mistakenly written in spec',
+      label: 'blob scheme refused',
+      url: 'blob:https://api.example.com/550e8400-e29b-41d4-a716-446655440000',
+      expected: { ok: false },
+    },
+    {
+      label: 'http scheme for a name even if mistakenly written in spec',
       spec: { signed: ['http://api.example.com'] },
       url: 'http://api.example.com/v1/secret?token=1',
       expected: { ok: false, hostInReason: 'api.example.com' },
+    },
+    {
+      label: 'http scheme for a name with explicit port even if written in spec',
+      spec: { signed: ['http://api.example.com:8123'] },
+      url: 'http://api.example.com:8123/v1/secret?token=1',
+      expected: { ok: false, hostInReason: 'api.example.com' },
+    },
+
+    // Scheme with tab/newline inside it, control characters before it, and unparseable text
+    {
+      label: 'tab inside file: scheme refused (runtime parser drops tabs)',
+      url: 'fi\tle:///etc/passwd',
+      expected: { ok: false },
+    },
+    {
+      label: 'newline inside file: scheme refused (runtime parser drops newlines)',
+      url: 'fi\nle:///etc/passwd',
+      expected: { ok: false },
+    },
+    {
+      label: 'carriage return inside file: scheme refused',
+      url: 'fi\rle:///etc/passwd',
+      expected: { ok: false },
+    },
+    {
+      label: 'tab inside https: scheme refused',
+      url: 'ht\ttps://api.example.com/secret?token=1',
+      expected: { ok: false, hostInReason: 'api.example.com' },
+    },
+    {
+      label: 'newline inside https: scheme refused',
+      url: 'ht\ntps://api.example.com/secret?token=1',
+      expected: { ok: false, hostInReason: 'api.example.com' },
+    },
+    {
+      label: 'NUL control character before file: scheme refused',
+      url: '\x00file:///etc/passwd',
+      expected: { ok: false },
+    },
+    {
+      label: 'SOH control character before file: scheme refused',
+      url: '\x01file:///etc/passwd',
+      expected: { ok: false },
+    },
+    {
+      label: 'US control character before file: scheme refused',
+      url: '\x1ffile:///etc/passwd',
+      expected: { ok: false },
+    },
+    {
+      label: 'NUL control character before https: scheme refused',
+      url: '\x00https://api.example.com/secret?token=1',
+      expected: { ok: false, hostInReason: 'api.example.com' },
+    },
+    {
+      label: 'SOH control character before https: scheme refused',
+      url: '\x01https://api.example.com/secret?token=1',
+      expected: { ok: false, hostInReason: 'api.example.com' },
+    },
+    {
+      label: 'unparseable empty string refused',
+      url: '',
+      expected: { ok: false },
+    },
+    {
+      label: 'unparseable plain text refused',
+      url: 'not a url',
+      expected: { ok: false },
+    },
+    {
+      label: 'unparseable missing scheme refused',
+      url: '://missing-scheme',
+      expected: { ok: false },
+    },
+    {
+      label: 'unparseable broken IPv6 literal refused',
+      url: 'https://[invalid-ipv6/secret?token=1',
+      expected: { ok: false },
+    },
+    {
+      label: 'unparseable relative path refused',
+      url: '/relative/path/secret?token=1',
+      expected: { ok: false },
+    },
+
+    // Empty spec and no spec (everything refused)
+    {
+      label: 'empty spec ({ signed: [] }) refuses https origin',
+      spec: { signed: [] },
+      url: 'https://api.example.com/secret?token=1',
+      expected: { ok: false, hostInReason: 'api.example.com' },
+    },
+    {
+      label: 'empty spec ({ signed: [], open: [] }) refuses loopback http origin',
+      spec: { signed: [], open: [] },
+      url: 'http://127.0.0.1:8123/secret?token=1',
+      expected: { ok: false, hostInReason: '127.0.0.1:8123' },
+    },
+    {
+      label: 'no spec (undefined) refuses https origin',
+      spec: undefined,
+      url: 'https://api.example.com/secret?token=1',
+      expected: { ok: false, hostInReason: 'api.example.com' },
+    },
+    {
+      label: 'no spec (undefined) refuses loopback http origin',
+      spec: undefined,
+      url: 'http://127.0.0.1:8123/secret?token=1',
+      expected: { ok: false, hostInReason: '127.0.0.1:8123' },
+    },
+    {
+      label: 'no spec (undefined) refuses file: address',
+      spec: undefined,
+      url: 'file:///etc/passwd',
+      expected: { ok: false },
     },
 
     // Wildcard boundary / suffix attacks
@@ -390,11 +520,134 @@ describe('Amendment 21 (2/2): checkConnectorUrl table-driven checks', () => {
       url: 'https://nas.local/api/files',
       expected: { ok: true, signed: true },
     },
+
+    // Loopback http: exception — numeric loopback written out whole with explicit port only
+    {
+      label: 'http loopback IPv4 with port declared in open is allowed unsigned',
+      spec: { signed: [], open: ['http://127.0.0.1:8123'] },
+      url: 'http://127.0.0.1:8123/v1/items',
+      expected: { ok: true, signed: false },
+    },
+    {
+      label: 'http loopback IPv4 with port declared in signed is allowed signed',
+      spec: { signed: ['http://127.0.0.1:8123'] },
+      url: 'http://127.0.0.1:8123/v1/items',
+      expected: { ok: true, signed: true },
+    },
+    {
+      label: 'http loopback 127.0.0.0/8 (127.0.0.2) with port declared in open is allowed unsigned',
+      spec: { signed: [], open: ['http://127.0.0.2:8123'] },
+      url: 'http://127.0.0.2:8123/v1/items',
+      expected: { ok: true, signed: false },
+    },
+    {
+      label: 'http loopback IPv6 [::1] with port declared in open is allowed unsigned',
+      spec: { signed: [], open: ['http://[::1]:8123'] },
+      url: 'http://[::1]:8123/v1/items',
+      expected: { ok: true, signed: false },
+    },
+    {
+      label: 'http loopback IPv6 [::1] with port declared in signed is allowed signed',
+      spec: { signed: ['http://[::1]:8123'] },
+      url: 'http://[::1]:8123/v1/items',
+      expected: { ok: true, signed: true },
+    },
+    {
+      label: 'http loopback IPv6 expanded spelling matches declared http://[::1]:8123',
+      spec: { signed: [], open: ['http://[::1]:8123'] },
+      url: 'http://[0:0:0:0:0:0:0:1]:8123/v1/items',
+      expected: { ok: true, signed: false },
+    },
+    {
+      label: 'http loopback IPv4 on another port is refused',
+      spec: { signed: ['http://127.0.0.1:8123'] },
+      url: 'http://127.0.0.1:8124/secret?token=1',
+      expected: { ok: false, hostInReason: '127.0.0.1:8124' },
+    },
+    {
+      label: 'http loopback IPv4 with default port against :8123 is refused',
+      spec: { signed: ['http://127.0.0.1:8123'] },
+      url: 'http://127.0.0.1/secret?token=1',
+      expected: { ok: false, hostInReason: '127.0.0.1' },
+    },
+    {
+      label: 'http loopback IPv6 on another port is refused',
+      spec: { signed: ['http://[::1]:8123'] },
+      url: 'http://[::1]:9000/secret?token=1',
+      expected: { ok: false, hostInReason: '[::1]:9000' },
+    },
+    {
+      label: 'http loopback IPv6 with default port against :8123 is refused',
+      spec: { signed: ['http://[::1]:8123'] },
+      url: 'http://[::1]/secret?token=1',
+      expected: { ok: false, hostInReason: '[::1]' },
+    },
+    {
+      label: 'http loopback IPv4 declared without port is refused',
+      spec: { signed: ['http://127.0.0.1'] },
+      url: 'http://127.0.0.1/secret?token=1',
+      expected: { ok: false, hostInReason: '127.0.0.1' },
+    },
+    {
+      label: 'http loopback IPv6 declared without port is refused',
+      spec: { signed: ['http://[::1]'] },
+      url: 'http://[::1]/secret?token=1',
+      expected: { ok: false, hostInReason: '[::1]' },
+    },
+    {
+      label: 'http to name localhost with port is refused even when declared',
+      spec: { signed: ['http://localhost:8123'] },
+      url: 'http://localhost:8123/secret?token=1',
+      expected: { ok: false, hostInReason: 'localhost' },
+    },
+    {
+      label: 'http wildcard pattern on loopback is refused',
+      spec: { signed: ['http://*.127.0.0.1:8123'] },
+      url: 'http://127.0.0.1:8123/secret?token=1',
+      expected: { ok: false, hostInReason: '127.0.0.1:8123' },
+    },
+    {
+      label: 'http wildcard pattern on name is refused',
+      spec: { signed: ['http://*.example.net:8123'] },
+      url: 'http://cdn.example.net:8123/secret?token=1',
+      expected: { ok: false, hostInReason: 'cdn.example.net' },
+    },
+    {
+      label: 'http to private RFC1918 IP with port is refused even when declared',
+      spec: { signed: ['http://192.168.1.50:8123'] },
+      url: 'http://192.168.1.50:8123/secret?token=1',
+      expected: { ok: false, hostInReason: '192.168.1.50' },
+    },
+    {
+      label: 'http to unspecified 0.0.0.0 with port is refused even when declared',
+      spec: { signed: ['http://0.0.0.0:8123'] },
+      url: 'http://0.0.0.0:8123/secret?token=1',
+      expected: { ok: false, hostInReason: '0.0.0.0' },
+    },
+    {
+      label: 'http to IPv4-mapped IPv6 loopback with port is refused even when declared',
+      spec: { signed: ['http://[::ffff:127.0.0.1]:8123'] },
+      url: 'http://[::ffff:127.0.0.1]:8123/secret?token=1',
+      expected: { ok: false, hostInReason: '[::ffff:7f00:1]' },
+    },
+    {
+      label: 'https request does not match http loopback declaration',
+      spec: { signed: ['http://127.0.0.1:8123'] },
+      url: 'https://127.0.0.1:8123/secret?token=1',
+      expected: { ok: false, hostInReason: '127.0.0.1:8123' },
+    },
+    {
+      label: 'http request does not match https loopback declaration',
+      spec: { signed: ['https://127.0.0.1:8123'] },
+      url: 'http://127.0.0.1:8123/secret?token=1',
+      expected: { ok: false, hostInReason: '127.0.0.1:8123' },
+    },
   ];
 
   for (const c of cases) {
     test(c.label, () => {
-      const res = checkConnectorUrl(c.spec ?? defaultSpec, c.url);
+      const spec = 'spec' in c ? c.spec : defaultSpec;
+      const res = checkConnectorUrl(spec, c.url);
       if (c.expected.ok) {
         expect(res).toEqual({ ok: true, signed: c.expected.signed });
       } else {
@@ -579,13 +832,88 @@ describe('Amendment 21 (2/2): scripted ConnectorContext.http enforcement', () =>
     }
     expect(queryHandle.httpCalls).toHaveLength(2);
   });
-});
 
-describe('Amendment 21 (2/2): SourceDescriptor.http type-level requirement', () => {
-  test('requires http when auth.kind is not none, and allows omitting http when auth.kind is none', () => {
+  test('sends requests to the address as parsed (never the raw text given) and supports loopback http signing rules', async () => {
+    const receivedUrls: string[] = [];
+    const handle = createScriptedConnectorContext('synthetic-parsed-url', {
+      auth: {
+        kind: 'oauth2',
+        authUrl: 'https://auth.example.com/authorize',
+        tokenUrl: 'https://auth.example.com/token',
+        scopes: ['read'],
+        pkce: true,
+        clientAuth: 'none',
+      },
+      http: {
+        signed: ['https://api.example.com', 'http://127.0.0.1:8123'],
+        open: ['https://*.cdn.example.net', 'http://[::1]:8123'],
+      },
+      scriptedCredential: 'tok-loopback',
+      httpHandler: (req): ConnectorHttpResponse => {
+        receivedUrls.push(req.url);
+        return { outcome: 'ok', status: 200, headers: {}, bodyText: '{}' };
+      },
+    });
+
+    // Non-canonical case, default port, dot-segments, leading/trailing spaces, expanded IPv6.
+    expect(
+      (
+        await handle.ctx.http({
+          method: 'GET',
+          url: 'HTTPS://API.Example.COM:443/v1/../v2/items?a=1',
+        })
+      ).outcome,
+    ).toBe('ok');
+    expect(
+      (
+        await handle.ctx.http({
+          method: 'GET',
+          url: '  https://IMG.cdn.example.net/a/../photo.jpg  ',
+        })
+      ).outcome,
+    ).toBe('ok');
+    expect(
+      (
+        await handle.ctx.http({
+          method: 'GET',
+          url: 'http://127.1:8123/local/signed',
+        })
+      ).outcome,
+    ).toBe('ok');
+    expect(
+      (
+        await handle.ctx.http({
+          method: 'GET',
+          url: 'http://[0:0:0:0:0:0:0:1]:8123/local/open',
+        })
+      ).outcome,
+    ).toBe('ok');
+
+    expect(receivedUrls).toEqual([
+      'https://api.example.com/v2/items?a=1',
+      'https://img.cdn.example.net/photo.jpg',
+      'http://127.0.0.1:8123/local/signed',
+      'http://[::1]:8123/local/open',
+    ]);
+    expect(handle.httpCalls.map((c) => c.url)).toEqual(receivedUrls);
+    // Loopback http is signed ONLY when listed in `signed`.
+    expect(handle.httpCalls[2]?.headers?.Authorization).toBe('Bearer tok-loopback');
+    expect(handle.httpCalls[3]?.headers?.Authorization).toBeUndefined();
+
+    // Same loopback address on another port and localhost over http are refused without calling handler.
+    expect(
+      (await handle.ctx.http({ method: 'GET', url: 'http://127.0.0.1:8124/nope' })).outcome,
+    ).toBe('item_bad');
+    expect(
+      (await handle.ctx.http({ method: 'GET', url: 'http://localhost:8123/nope' })).outcome,
+    ).toBe('item_bad');
+    expect(receivedUrls).toHaveLength(4);
+  });
+
+  test('descriptor with no http compiles for every auth kind and refuses every ctx.http call as item_bad without calling handler', async () => {
     const base = {
-      sourceId: 'synthetic-typecheck',
-      displayName: 'Synthetic',
+      sourceId: 'synthetic-no-http',
+      displayName: 'Synthetic No HTTP',
       logoSvg: '<svg/>',
       capabilities: {
         folders: false,
@@ -610,67 +938,48 @@ describe('Amendment 21 (2/2): SourceDescriptor.http type-level requirement', () 
       ],
     };
 
-    // Valid: auth.kind === 'none' without http
-    const noneNoHttp: SourceDescriptor = {
-      ...base,
-      auth: { kind: 'none' },
-    };
-    // Valid: auth.kind !== 'none' with http (including `{ signed: [] }`)
-    const oauthWithHttp: SourceDescriptor = {
-      ...base,
-      auth: {
-        kind: 'oauth2',
-        authUrl: 'https://auth.example.com/a',
-        tokenUrl: 'https://auth.example.com/t',
-        scopes: [],
-        pkce: true,
-        clientAuth: 'none',
+    // SourceDescriptor.http is optional for every auth kind (no conditional type).
+    const descriptors: readonly SourceDescriptor[] = [
+      { ...base, auth: { kind: 'none' } },
+      {
+        ...base,
+        auth: {
+          kind: 'oauth2',
+          authUrl: 'https://auth.example.com/a',
+          tokenUrl: 'https://auth.example.com/t',
+          scopes: [],
+          pkce: true,
+          clientAuth: 'none',
+        },
       },
-      http: { signed: ['https://api.example.com'] },
-    };
-    const apiKeyEmptyHttp: SourceDescriptor = {
-      ...base,
-      auth: {
-        kind: 'api_key',
-        label: 'Key',
-        placement: { in: 'header', name: 'X-Key' },
+      {
+        ...base,
+        auth: { kind: 'api_key', label: 'Key', placement: { in: 'header', name: 'X-Key' } },
       },
-      http: { signed: [] },
-    };
+      { ...base, auth: { kind: 'custom_session', label: 'Session' } },
+    ];
 
-    // Type-level assertions: signed descriptors without `http` MUST NOT type-check.
-    // @ts-expect-error SourceDescriptor with oauth2 auth requires `http`
-    const badOauth: SourceDescriptor = {
-      ...base,
-      auth: {
-        kind: 'oauth2',
-        authUrl: 'https://auth.example.com/a',
-        tokenUrl: 'https://auth.example.com/t',
-        scopes: [],
-        pkce: true,
-        clientAuth: 'none',
-      },
-    };
-    // @ts-expect-error SourceDescriptor with api_key auth requires `http`
-    const badApiKey: SourceDescriptor = {
-      ...base,
-      auth: {
-        kind: 'api_key',
-        label: 'Key',
-        placement: { in: 'header', name: 'X-Key' },
-      },
-    };
-    // @ts-expect-error SourceDescriptor with custom_session auth requires `http`
-    const badCustomSession: SourceDescriptor = {
-      ...base,
-      auth: { kind: 'custom_session', label: 'Session' },
-    };
-
-    expect(noneNoHttp.auth.kind).toBe('none');
-    expect(oauthWithHttp.http.signed).toEqual(['https://api.example.com']);
-    expect(apiKeyEmptyHttp.http.signed).toEqual([]);
-    expect(badOauth.auth.kind).toBe('oauth2');
-    expect(badApiKey.auth.kind).toBe('api_key');
-    expect(badCustomSession.auth.kind).toBe('custom_session');
+    for (const descriptor of descriptors) {
+      expect(descriptor.http).toBeUndefined();
+      let handlerCalls = 0;
+      const handle = createScriptedConnectorContext(descriptor.sourceId, {
+        auth: descriptor.auth,
+        httpHandler: (): ConnectorHttpResponse => {
+          handlerCalls += 1;
+          return { outcome: 'ok', status: 200, headers: {}, bodyText: '{}' };
+        },
+      });
+      expect(
+        (await handle.ctx.http({ method: 'GET', url: 'https://api.example.com/v1/items' })).outcome,
+      ).toBe('item_bad');
+      expect(
+        (await handle.ctx.http({ method: 'GET', url: 'http://127.0.0.1:8123/v1/items' })).outcome,
+      ).toBe('item_bad');
+      expect((await handle.ctx.http({ method: 'GET', url: 'file:///etc/passwd' })).outcome).toBe(
+        'item_bad',
+      );
+      expect(handlerCalls).toBe(0);
+      expect(handle.httpCalls).toHaveLength(0);
+    }
   });
 });
