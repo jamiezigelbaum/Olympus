@@ -24,6 +24,7 @@ import {
   type DeliveryAckRequest,
   type EngineReadResult,
   type HealthResponse,
+  type LimitsResponse,
   type ManageRequest,
   type StatusResponse,
   type VerbAnswerRequest,
@@ -344,6 +345,15 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
         uptime_ms: 1000,
         pid: process.pid,
         started_at: Date.now(),
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'GET' && path === ENGINE_V1_ROUTES.limits) {
+      const payload: LimitsResponse = {
+        engine_version: '2.0.0-test',
+        limits: resolvedLimits.entries,
       };
       sendJson(res, 200, payload);
       return;

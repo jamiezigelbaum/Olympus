@@ -95,7 +95,12 @@ test('must-hold: the model learns the direct-send outcome only after acknowledge
           observedAck = request.body as DeliveryAckRequest;
           response.setHeader('content-type', 'application/json');
           try {
-            if (ending === 'acknowledgement unavailable') throw new Error('Offline engine');
+            if (
+              ending === 'acknowledgement unavailable' ||
+              ending === 'never acknowledged before expiry'
+            ) {
+              throw new Error('Offline engine');
+            }
             acknowledgement = await gate.acknowledgeDelivery(
               required(sentCaller),
               handoff.delivery_id,
@@ -139,7 +144,6 @@ test('must-hold: the model learns the direct-send outcome only after acknowledge
             wrongToken = await refusal(otherToken, id);
             unknownId = await refusal(caller, 'unknown fixture delivery');
             handoffStillPending = status().pending_deliveries === 1;
-            if (ending === 'never acknowledged before expiry') now += window + 1;
             if (ending === 'sender throws') throw new Error('Synthetic send failure');
             if (ending === 'refused') {
               return { status: 'failed', error: 'Host refused', stage: 'queue' };
@@ -190,16 +194,25 @@ test('must-hold: the model learns the direct-send outcome only after acknowledge
             ? 'failed'
             : 'sent';
         const pending = status().pending_deliveries;
-        const pendingUntilTimeout = ending === 'acknowledgement unavailable';
+        const pendingUntilTimeout =
+          ending === 'acknowledgement unavailable' || ending === 'never acknowledged before expiry';
         const followUp = owner({ session_id: sessionId, turn_id: 'follow-up' });
+        const otherFollowUp = owner({
+          session_id: 'second owner session',
+          turn_id: 'follow-up',
+        });
         unrelated.push(done(await gate.read(followUp, plainRead)));
         if (pendingUntilTimeout) {
           now += window - 1;
-          unrelated.push(done(await gate.read(followUp, plainRead)));
+          unrelated.push(done(await gate.read(otherFollowUp, plainRead)));
         }
         const pendingBeforeWindow = status().pending_deliveries;
         now += 2;
+        if (ending === 'never acknowledged before expiry') {
+          lateAck = await refusal(required(sentCaller), id);
+        }
         unrelated.push(done(await gate.read(followUp, plainRead)));
+        unrelated.push(done(await gate.read(otherFollowUp, plainRead)));
         const after = status();
         const repeatedAck = await refusal(required(sentCaller), id);
         const audit = (await readFile(join(fixture.dataDir, 'audit.jsonl'), 'utf8'))
@@ -225,7 +238,7 @@ test('must-hold: the model learns the direct-send outcome only after acknowledge
           readSaysPending,
           ackStatus: observedAck?.status,
           partsAcknowledged: observedAck?.parts_sent,
-          ackTook: acknowledgement !== undefined,
+          ackTook: acknowledgement?.acknowledged === true,
           ackReturnedKeptReply:
             (ackResult !== undefined) === (accepted || expectedAckStatus === 'failed'),
           replyUnchanged: isDeepStrictEqual(
