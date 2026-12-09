@@ -8,6 +8,7 @@ import {
   item,
   part,
   queueDeps,
+  queueRoots,
   signal,
   source,
   until,
@@ -15,7 +16,7 @@ import {
 } from './fixture.ts';
 
 test('a worker terminated during judge is replaced and the item is committed once', async () => {
-  await withStore(async (store) => {
+  await withStore(async (store, dir) => {
     const account = await addAccount(store);
     const seeded = await store.upsertItem({
       ...item('interrupted-judge'),
@@ -46,6 +47,7 @@ test('a worker terminated during judge is replaced and the item is committed onc
     try {
       queue = factory({
         ...deps,
+        ...queueRoots(dir),
         sortStage: {
           async sort(items) {
             if (items.some(({ item_id }) => item_id === seeded.item_id)) {

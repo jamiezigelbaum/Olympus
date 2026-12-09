@@ -6,6 +6,7 @@ import {
   descriptor,
   epoch,
   queueDeps,
+  queueRoots,
   scriptedConnector,
   signal,
   source,
@@ -14,7 +15,7 @@ import {
 } from '../queue/fixture.ts';
 
 test('two syncs for one expired OAuth account make one refresh request', async () => {
-  await withStore(async (store) => {
+  await withStore(async (store, dir) => {
     const account = await addAccount(store);
     const bothSyncing = signal();
     const releaseRefresh = signal();
@@ -48,7 +49,7 @@ test('two syncs for one expired OAuth account make one refresh request', async (
         },
       },
     );
-    const deps = { ...queueDeps(store, [connector]), nowMs: () => epoch };
+    const deps = { ...queueDeps(store, [connector]), ...queueRoots(dir), nowMs: () => epoch };
     const accessKey = `${account.id}.oauth.access_token`;
     const refreshKey = `${account.id}.oauth.refresh_token`;
     await deps.credentialStore.set(accessKey, 'expired-fixture-access', {

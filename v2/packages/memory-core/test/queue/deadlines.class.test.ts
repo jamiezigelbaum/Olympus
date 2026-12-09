@@ -11,6 +11,7 @@ import {
   openFixtureStore,
   part,
   queueDeps,
+  queueRoots,
   scriptedConnector,
   source,
   withStore,
@@ -62,7 +63,7 @@ function virtualTimers() {
 }
 
 test('(c) no retry or scheduled source is lost after the first timer fires', async () => {
-  await withStore(async (store) => {
+  await withStore(async (store, dir) => {
     const events: string[] = [];
     const settings = { ...limits, SYNC_INTERVAL_FREQUENT_MS: 100, SYNC_INTERVAL_DAILY_MS: 200 };
     const connectors = [
@@ -97,7 +98,7 @@ test('(c) no retry or scheduled source is lost after the first timer fires', asy
         const failure = await store.recordWorkFailure({
           item_id: saved.item_id,
           stage: 'extract',
-          error: 'synthetic failure',
+          error: 'extract_failed',
           now_ms: epoch,
         });
         if (attempt === retry) {
@@ -132,6 +133,7 @@ test('(c) no retry or scheduled source is lost after the first timer fires', asy
           ),
         ),
       ),
+      ...queueRoots(dir),
       limits: settings,
       nowMs: clock.now,
     });
@@ -178,7 +180,7 @@ test('restart arms one timer and services retry debt beyond LIST_MAX_LIMIT witho
           const failure = await before.recordWorkFailure({
             item_id: saved.item_id,
             stage: 'extract',
-            error: 'synthetic failure',
+            error: 'extract_failed',
             now_ms: epoch,
           });
           if (attempt === retry) expect(failure.next_attempt_at).toBe(epoch + offset);
@@ -199,7 +201,12 @@ test('restart arms one timer and services retry debt beyond LIST_MAX_LIMIT witho
       }
       return run();
     });
-    const queue = createQueue({ ...queueDeps(recorded), limits: settings, nowMs: clock.now });
+    const queue = createQueue({
+      ...queueDeps(recorded),
+      ...queueRoots(dir),
+      limits: settings,
+      nowMs: clock.now,
+    });
     try {
       await queue.start();
       await clock.advanceTo(epoch);

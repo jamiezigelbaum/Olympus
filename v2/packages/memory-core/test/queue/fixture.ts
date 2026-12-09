@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { withTempDir } from '../../../../testkit.ts';
 import { createConnectorRegistry } from '../../src/connectors/registry.ts';
@@ -141,7 +142,14 @@ const models: ModelRouter = {
   listJobAssignments: () => [],
 };
 
-export function queueDeps(store: Store, connectors: readonly Connector[] = []): QueueDeps {
+export function queueRoots(dataDir: string): Pick<QueueDeps, 'dataDir' | 'installBinDir'> {
+  return { dataDir, installBinDir: join(dataDir, 'bin') };
+}
+
+export function queueDeps(
+  store: Store,
+  connectors: readonly Connector[] = [],
+): Omit<QueueDeps, 'dataDir' | 'installBinDir'> {
   return {
     store,
     models,
