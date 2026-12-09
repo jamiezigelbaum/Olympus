@@ -548,6 +548,12 @@ export interface WorkFailure {
 
 export type ChangeActor = 'owner_agent' | 'owner_dashboard' | 'owner_cli';
 
+/**
+ * One owner change, kept for undo.
+ * For a change to a rule, `target_kind` is `owner_rule` and `target_id` is the rule's id
+ * (Amendment 46 part 6b).
+ * The rule's own target is in `after_json`, or in `before_json` for a removal.
+ */
 export interface Change {
   readonly id: string;
   readonly actor: ChangeActor;

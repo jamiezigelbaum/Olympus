@@ -235,6 +235,7 @@ export type SignInStep =
   | { readonly kind: 'show_code'; readonly form: 'qr' | 'code'; readonly code: string }
   | { readonly kind: 'owner_step'; readonly step: 'app_registration_at_terminal' }
   | { readonly kind: 'done' };
+
 export type ManageResult =
   | {
       readonly action: 'status';

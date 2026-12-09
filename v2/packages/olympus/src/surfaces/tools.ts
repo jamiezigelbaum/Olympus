@@ -320,6 +320,8 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     target: str('Target name.'),
     target_id: priorId('target', 'target'),
     rule_id: str(),
+    limit: int('Page size for list_rules.', 1),
+    cursor: str('Next page cursor for list_rules.'),
     change_id: str('For undo.'),
     call_id: CALL_ID,
   };
