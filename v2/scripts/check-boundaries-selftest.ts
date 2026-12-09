@@ -10,6 +10,8 @@ import { runPassSelfTests } from './boundaries/selftest-pass.ts';
 import { RULES_1_3_MUST_CATCH } from './boundaries/selftest-rules-1-3.ts';
 import { RULES_4_10_MUST_CATCH } from './boundaries/selftest-rules-4-10.ts';
 import { runAmendment9SelfTests } from './check-boundaries-selftest-a9.ts';
+import { runAmendment11SelfTests } from './check-boundaries-selftest-a11.ts';
+import { runAmendment16SelfTests } from './check-boundaries-selftest-a16.ts';
 import type { CheckOptions, CheckReport } from './check-boundaries.ts';
 
 export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckReport): boolean {
@@ -27,6 +29,14 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
     }
 
     if (!runAmendment9SelfTests({ tempRoot, makeCleanTree, writeFixture, runChecks })) {
+      ok = false;
+    }
+
+    if (!runAmendment11SelfTests({ tempRoot, makeCleanTree, writeFixture, runChecks })) {
+      ok = false;
+    }
+
+    if (!runAmendment16SelfTests({ tempRoot, makeCleanTree, writeFixture, runChecks })) {
       ok = false;
     }
   } finally {

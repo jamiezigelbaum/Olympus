@@ -43,6 +43,25 @@ export function matchedStoreInternalImport(
   return null;
 }
 
+const STORE_FACTORY_SPEC_RE =
+  /^@olympus\/memory-core\/(?:src\/)?store(?:\/index(?:\.(?:ts|tsx|mts|cts|js|mjs|cjs))?)?$/;
+
+export function matchedStoreFactoryImport(rootDir: string, relFile: string, spec: string): boolean {
+  if (STORE_FACTORY_SPEC_RE.test(spec)) return true;
+  const resolved = resolveImportRelativeToV2(rootDir, relFile, spec);
+  if (resolved !== null) {
+    const normalized = resolved.replace(/\/+$/, '').replace(/\.(?:tsx|mts|cts|js|mjs|cjs)$/, '.ts');
+    if (
+      normalized === 'packages/memory-core/src/store' ||
+      normalized === 'packages/memory-core/src/store/index' ||
+      normalized === 'packages/memory-core/src/store/index.ts'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isUnitTestFile(rel: string): boolean {
   return /(^|\/)test\//.test(rel) || /\.test\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(rel);
 }

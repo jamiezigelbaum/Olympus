@@ -39,17 +39,17 @@ export function runAmendment9SelfTests(helpers: SelfTestHelpers): boolean {
   );
   writeFixture(
     passDir,
-    'packages/memory-core/test/raw-bytes.test.ts',
+    'packages/memory-core/test/store/raw-bytes.test.ts',
     [
-      "import { openDatabase } from '../src/store/driver.ts';",
-      "import { runMigrations } from '../src/store/migrate.ts';",
-      "import { createVectors } from '../src/store/vectors.ts';",
+      "import { openDatabase } from '../../src/store/driver.ts';",
+      "import { runMigrations } from '../../src/store/migrate.ts';",
+      "import { createVectors } from '../../src/store/vectors.ts';",
       'export const refs = [openDatabase, runMigrations, createVectors];',
     ].join('\n') + '\n',
   );
   writeFixture(
     passDir,
-    'packages/olympus/src/engine/boot.ts',
+    'packages/olympus/src/engine/main.ts',
     [
       "import { openStore } from '@olympus/memory-core/store';",
       'export const boot = openStore;',
