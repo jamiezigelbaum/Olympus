@@ -1,6 +1,7 @@
 // models.yaml loader, owner override merger, adapter-delegated validator, and merged view.
 // Holds zero provider knowledge: every provider/job admission check is delegated to the adapter.
 
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,11 +48,30 @@ export function getTranscribeAudioLimits(
   limits: MC.Limits,
 ): { readonly maxSeconds: number; readonly maxBytes: number | null } {
   const qSec = readModelCapQuirk(spec, 'max_audio_seconds');
-  const maxSeconds =
-    qSec !== undefined
-      ? Math.min(limits.AUDIO_CHUNK_MAX_SECONDS, qSec)
-      : limits.AUDIO_CHUNK_MAX_SECONDS;
-  return { maxSeconds, maxBytes: readModelCapQuirk(spec, 'max_audio_bytes') ?? null };
+  return {
+    maxSeconds: Math.min(limits.AUDIO_CHUNK_MAX_SECONDS, qSec ?? limits.AUDIO_CHUNK_MAX_SECONDS),
+    maxBytes: readModelCapQuirk(spec, 'max_audio_bytes') ?? null,
+  };
+}
+
+/** Sole embed space identity: sha256 over weights/model identity and the five prompt/input settings. */
+export function embedSpaceId(entry: MC.ModelSpec): string {
+  const q = entry.quirks;
+  const dl = q?.download;
+  const sha = isObj(dl) && typeof dl.sha256 === 'string' ? dl.sha256.trim().toLowerCase() : null;
+  const identity =
+    entry.provider === 'local'
+      ? ['local', sha]
+      : ['remote', entry.provider, entry.provider_model_id];
+  const payload = JSON.stringify([
+    identity,
+    q?.query_prefix ?? null,
+    q?.document_prefix ?? null,
+    q?.max_input_length ?? null,
+    q?.overflow_strategy ?? null,
+    q?.vision_tokens_per_image ?? null,
+  ]);
+  return createHash('sha256').update(payload).digest('hex');
 }
 
 export interface JobCalibrationStatus {
@@ -84,10 +104,7 @@ export interface LoadModelsOptions extends RegistryBuildOptions {
 }
 
 export class ModelsConfigError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ModelsConfigError';
-  }
+  override name = 'ModelsConfigError';
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
@@ -158,14 +175,11 @@ function validateModelEntry(
   if (typeof providerModelId !== 'string' || !providerModelId.trim())
     bad('missing non-empty provider_model_id');
   const trustKind = raw.trust_kind;
-  if (
-    trustKind !== 'local' &&
-    trustKind !== 'sealed_hardware' &&
-    trustKind !== 'provider_promise'
-  ) {
+  if (typeof trustKind !== 'string' || !(trustKind in TRUST_LABELS)) {
     bad(`invalid trust_kind "${String(trustKind)}"`);
   }
-  const expectedLabel = TRUST_LABELS[trustKind];
+  const checkedTrustKind = trustKind as MC.ModelTrustKind;
+  const expectedLabel = TRUST_LABELS[checkedTrustKind];
   const trustLabel = raw.trust_label ?? expectedLabel;
   if (trustLabel !== expectedLabel)
     bad(`trust_label "${String(trustLabel)}" must be "${expectedLabel}"`);
@@ -214,7 +228,7 @@ function validateModelEntry(
     short_name: name,
     provider,
     provider_model_id: providerModelId,
-    trust_kind: trustKind,
+    trust_kind: checkedTrustKind,
     trust_label: trustLabel,
     capabilities: capOut,
     ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
@@ -299,30 +313,26 @@ export function buildModelsRegistry(
       fail('Job "embed": may list at most one model (embed never fails over at runtime)');
     }
     const specs: MC.ModelSpec[] = [];
-    const names: string[] = [];
     for (const item of listRaw) {
       if (typeof item !== 'string' || !item.trim())
         fail(`Job "${job}": entry must be a short name`);
       const spec = models[item];
       if (!spec) fail(`Job "${job}" entry "${item}": unknown model short name`);
-      const desc = getProviderDescriptor(spec.provider);
-      if (!desc)
-        fail(`Job "${job}" entry "${item}": provider "${spec.provider}" has no descriptor`);
-      const admitErr = desc.admit(spec, job, { photoSearchEnabled });
+      const admitErr = getProviderDescriptor(spec.provider)!.admit(spec, job, {
+        photoSearchEnabled,
+      });
       if (admitErr) fail(admitErr);
       if (job === 'embed' && !calibrationSets[item]) {
         fail(`Job "embed" entry "${item}": missing calibration_set for calibrated thresholds`);
       }
       specs.push(spec);
-      names.push(item);
     }
     jobs[job] = specs;
-    jobShortNames[job] = names;
+    jobShortNames[job] = specs.map((s) => s.short_name);
   }
 
-  const rawCal = isObj(overrides.job_calibration ?? defaultsRaw.job_calibration)
-    ? ((overrides.job_calibration ?? defaultsRaw.job_calibration) as Record<string, unknown>)
-    : {};
+  const rawCalVal = overrides.job_calibration ?? defaultsRaw.job_calibration;
+  const rawCal = isObj(rawCalVal) ? rawCalVal : {};
   const jobCalibration = {} as Record<MC.ModelJob, JobCalibrationStatus>;
   for (const job of MODEL_JOBS) {
     const e = rawCal[job];

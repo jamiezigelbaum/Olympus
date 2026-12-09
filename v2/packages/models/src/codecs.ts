@@ -307,16 +307,16 @@ export function buildEmbedBatches(
     spec,
   );
   for (const item of input.items) {
+    if (item.task !== 'query' && item.task !== 'document') {
+      refuse(`Embed item "${item.id}" is missing required task ("query" or "document")`);
+    }
     if (item.image_bytes) assertMaxImageBytes(item.image_bytes.byteLength, spec);
   }
   return sliceBatches(input.items, readPositiveIntQuirk(spec, 'max_batch_items'));
 }
 
 export function extractUsageFromPayload(data: unknown): TokenUsage | undefined {
-  const u =
-    data && typeof data === 'object'
-      ? (data as { usage?: Record<string, unknown> | null }).usage
-      : undefined;
+  const u = (data as { usage?: Record<string, unknown> | null } | null)?.usage;
   if (!u || typeof u !== 'object') return undefined;
   const rawIn = u.prompt_tokens ?? u.input_tokens;
   const rawOut = u.completion_tokens ?? u.output_tokens;
@@ -423,13 +423,12 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
       .join('\n---\n');
     const usr = `Question: ${req.question}\n\nEvidence:\n${ev}`;
     assertMaxInputChars([req.system_prompt, usr], spec);
-    const messages = [
-      { role: 'system', content: req.system_prompt },
-      { role: 'user', content: usr },
-    ];
     const body = {
       ...(req.max_output_tokens !== undefined ? { max_tokens: req.max_output_tokens } : {}),
-      messages,
+      messages: [
+        { role: 'system', content: req.system_prompt },
+        { role: 'user', content: usr },
+      ],
     };
     return single(
       chatStep(
@@ -476,10 +475,7 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
       spec,
     );
     const qBatch = readPositiveIntQuirk(spec, 'max_batch_items');
-    const cap =
-      qBatch !== undefined
-        ? Math.min(qBatch, limits.RERANK_MAX_CANDIDATES)
-        : limits.RERANK_MAX_CANDIDATES;
+    const cap = Math.min(qBatch ?? limits.RERANK_MAX_CANDIDATES, limits.RERANK_MAX_CANDIDATES);
     const batches = sliceBatches(req.documents, cap);
     const steps: HttpJobStep[] = batches.map((batch) => ({
       path: '/rerank',

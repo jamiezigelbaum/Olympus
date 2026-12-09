@@ -299,26 +299,36 @@ describe('Shipped embed helper and runtime wheel downloads', () => {
     expect(prepareEmbedItem({ text: 'garden wall', task: 'document' }, true, cfg).text).toBe(
       'title: none | text: garden wall',
     );
-    expect(prepareEmbedItem({ text: 'garden wall' }, true, cfg).text).toBe('garden wall');
+    expect(() =>
+      prepareEmbedItem({ id: 'missing-task-item', text: 'garden wall' }, true, cfg),
+    ).toThrow(/missing-task-item.*task/i);
     const b64 = Buffer.from([1, 2, 3]).toString('base64');
-    const imgOnly = prepareEmbedItem({ text: '', image_bytes: b64 }, true, cfg);
-    expect(imgOnly.text).toBe('');
+    const imgOnly = prepareEmbedItem({ text: '', image_bytes: b64, task: 'document' }, true, cfg);
+    expect(imgOnly.text).toBe('title: none | text: ');
     expect(imgOnly.imageBuf?.byteLength).toBe(3);
 
     expect(() => prepareEmbedItem({ text: 'hi', task: 'bogus' }, true, cfg)).toThrow(
       /Unsupported embed task/,
     );
     expect(() =>
-      prepareEmbedItem({ text: 'hi', image: '/tmp/a.jpg', image_bytes: b64 }, true, cfg),
+      prepareEmbedItem(
+        { text: 'hi', image: '/tmp/a.jpg', image_bytes: b64, task: 'document' },
+        true,
+        cfg,
+      ),
     ).toThrow(/both image_path and image_bytes/);
-    expect(() => prepareEmbedItem({ text: 'hi', image_bytes: '' }, true, cfg)).toThrow(/empty/);
-    expect(() => prepareEmbedItem({ text: 'hi', image: '' }, true, cfg)).toThrow(/non-empty/);
+    expect(() =>
+      prepareEmbedItem({ text: 'hi', image_bytes: '', task: 'document' }, true, cfg),
+    ).toThrow(/empty/);
+    expect(() => prepareEmbedItem({ text: 'hi', image: '', task: 'document' }, true, cfg)).toThrow(
+      /non-empty/,
+    );
     expect(() => prepareEmbedItem({ text: '', task: 'document' }, true, cfg)).toThrow(
       /non-empty text or an image/,
     );
-    expect(() => prepareEmbedItem({ text: 'hi', extra: true }, true, cfg)).toThrow(
-      /Unsupported embed item field/,
-    );
+    expect(() =>
+      prepareEmbedItem({ text: 'hi', extra: true, task: 'document' }, true, cfg),
+    ).toThrow(/Unsupported embed item field/);
   });
 
   test('refuses runtime archive missing extracted_sha256 and refuses tampered library before dlopen', async () => {

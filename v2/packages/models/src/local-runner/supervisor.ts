@@ -76,6 +76,11 @@ interface PendingStart {
   stopped: boolean;
 }
 
+export function runnerKindFor(spec: ModelSpec): string {
+  const raw = spec.quirks?.runner;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'llama-server';
+}
+
 export class LocalRunnerSupervisor {
   private readonly opts: LocalRunnerSupervisorOptions;
   private readonly limits: Limits;
@@ -129,10 +134,8 @@ export class LocalRunnerSupervisor {
       );
     });
 
-    if (options.runners) {
-      for (const [kind, factory] of Object.entries(options.runners)) {
-        this.factories.set(kind, factory);
-      }
+    for (const [kind, factory] of Object.entries(options.runners ?? {})) {
+      this.factories.set(kind, factory);
     }
   }
 
@@ -142,8 +145,7 @@ export class LocalRunnerSupervisor {
   }
 
   runnerKindFor(spec: ModelSpec): string {
-    const raw = spec.quirks?.runner;
-    return typeof raw === 'string' && raw.trim() ? raw.trim() : 'llama-server';
+    return runnerKindFor(spec);
   }
 
   isRunning(spec: ModelSpec): boolean {
@@ -157,30 +159,24 @@ export class LocalRunnerSupervisor {
       return { available: false, reason: `Local runner "${kind}" is not available yet` };
     }
     const minRamGb = spec.min_ram_gb ?? 0;
-    if (minRamGb > 0) {
-      const freeGb = bytesToGiB(this.getFreeRamBytes());
-      if (freeGb < minRamGb) {
-        const msg =
-          `Insufficient free RAM for ${spec.short_name}: need ${minRamGb} GB, ` +
-          `only ${freeGb.toFixed(1)} GB free`;
-        return { available: false, reason: msg };
-      }
+    const freeGb = minRamGb > 0 ? bytesToGiB(this.getFreeRamBytes()) : 0;
+    if (minRamGb > 0 && freeGb < minRamGb) {
+      return {
+        available: false,
+        reason: `Insufficient free RAM for ${spec.short_name}: need ${minRamGb} GB, only ${freeGb.toFixed(1)} GB free`,
+      };
     }
     return { available: true };
   }
 
   private trackChild(key: string, tracked: TrackedChild): void {
-    let set = this.trackedChildren.get(key);
-    if (!set) {
-      set = new Set<TrackedChild>();
-      this.trackedChildren.set(key, set);
-    }
+    const set = this.trackedChildren.get(key) ?? new Set<TrackedChild>();
+    this.trackedChildren.set(key, set);
     set.add(tracked);
     void tracked.exitPromise.finally(() => {
       const current = this.trackedChildren.get(key);
-      if (!current) return;
-      current.delete(tracked);
-      if (current.size === 0) this.trackedChildren.delete(key);
+      current?.delete(tracked);
+      if (current?.size === 0) this.trackedChildren.delete(key);
     });
   }
 
@@ -230,10 +226,7 @@ export class LocalRunnerSupervisor {
           handle = await factory(spec, {
             limits: this.limits,
             signal: controller.signal,
-            modelPath: assets.modelPath,
-            libraryPath: assets.libraryPath,
-            librarySha256: assets.librarySha256,
-            cacheDir: assets.cacheDir,
+            ...assets,
           });
         } catch (err) {
           if (controller.signal.aborted) throw runnerCancel(controller.signal.reason);

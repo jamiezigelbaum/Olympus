@@ -75,7 +75,7 @@ function openLiteRtLibrary(libraryPath: string) {
 
 type LiteRtSymbols = ReturnType<typeof openLiteRtLibrary>;
 
-const ALLOWED_ITEM_KEYS = new Set(['text', 'image', 'image_bytes', 'task']);
+const ALLOWED_ITEM_KEYS = new Set(['id', 'text', 'image', 'image_bytes', 'task']);
 
 function assertImageSize(size: number, maxBytes: number, label: string): void {
   if (size <= 0) throw new Error(`${label} is empty`);
@@ -162,21 +162,32 @@ export interface PreparedEmbedInput {
   readonly imageBuf: Buffer | null;
 }
 
+const prepareQueryText = (rawText: string, cfg: EmbedHelperConfig): string =>
+  `${cfg.query_prefix}${rawText}`;
+const prepareDocumentText = (rawText: string, cfg: EmbedHelperConfig): string =>
+  `${cfg.document_prefix}${rawText}`;
+
 export function prepareEmbedItem(
   item: Record<string, unknown>,
   activeVision: boolean,
   cfg: EmbedHelperConfig,
 ): PreparedEmbedInput {
   for (const key of Object.keys(item)) {
-    if (!ALLOWED_ITEM_KEYS.has(key)) {
-      throw new Error(`Unsupported embed item field: ${key}`);
-    }
+    if (!ALLOWED_ITEM_KEYS.has(key)) throw new Error(`Unsupported embed item field: ${key}`);
   }
+  if (item.id !== undefined && typeof item.id !== 'string') {
+    throw new Error('Embed item id must be a string');
+  }
+  const label = typeof item.id === 'string' && item.id.length > 0 ? item.id : 'unnamed';
   if (item.text !== undefined && typeof item.text !== 'string') {
-    throw new Error('Embed item text must be a string');
+    throw new Error(`Embed item "${label}" text must be a string`);
   }
-  if (item.task !== undefined && item.task !== 'query' && item.task !== 'document') {
-    throw new Error(`Unsupported embed task: ${String(item.task)}`);
+  if (item.task !== 'query' && item.task !== 'document') {
+    throw new Error(
+      item.task === undefined
+        ? `Embed item "${label}" is missing required task ("query" or "document")`
+        : `Unsupported embed task for "${label}": ${String(item.task)}`,
+    );
   }
   const rawText = item.text ?? '';
   const imageBuf = readImageBytes(item, cfg.max_image_bytes);
@@ -187,24 +198,17 @@ export function prepareEmbedItem(
     throw new Error('Embed item requires non-empty text or an image');
   }
   const text =
-    item.task === 'query'
-      ? `${cfg.query_prefix}${rawText}`
-      : item.task === 'document'
-        ? `${cfg.document_prefix}${rawText}`
-        : rawText;
+    item.task === 'query' ? prepareQueryText(rawText, cfg) : prepareDocumentText(rawText, cfg);
   return { text, imageBuf };
 }
 
-function embedOneItem(
+function embedPreparedItem(
   lib: LiteRtSymbols,
   engine: Pointer,
   options: Pointer,
-  item: Record<string, unknown>,
-  activeVision: boolean,
+  { text, imageBuf }: PreparedEmbedInput,
   cfg: EmbedHelperConfig,
 ): { dim: number; vector: Float32Array } {
-  const { text, imageBuf } = prepareEmbedItem(item, activeVision, cfg);
-
   const handles: Pointer[] = [];
   const pinned: Buffer[] = [];
   const pushInput = (kind: number, buf: Buffer, label: string): void => {
@@ -326,20 +330,22 @@ function main(): void {
         throw new Error('Embed request requires numeric id and non-empty items array');
       }
       reqId = req.id;
-      const vectors: Float32Array[] = [];
-      let outDim = 0;
-      for (const rawItem of req.items) {
+      const prepared = req.items.map((rawItem) => {
         if (typeof rawItem !== 'object' || rawItem === null || Array.isArray(rawItem)) {
           throw new Error('Embed item must be an object');
         }
-        const item = rawItem as Record<string, unknown>;
-        const one = embedOneItem(lib, engine, options, item, vision, cfg);
+        return prepareEmbedItem(rawItem as Record<string, unknown>, vision, cfg);
+      });
+      const vectors: Float32Array[] = [];
+      let outDim = 0;
+      for (const item of prepared) {
+        const one = embedPreparedItem(lib, engine, options, item, cfg);
         if (vectors.length === 0) outDim = one.dim;
         else if (one.dim !== outDim) {
           throw new Error(`Inconsistent embedding dimension: expected ${outDim}, got ${one.dim}`);
         }
         vectors.push(one.vector);
-        if (req.items.length > 1) emitFrame({ id: reqId, progress: true });
+        if (prepared.length > 1) emitFrame({ id: reqId, progress: true });
       }
       const flat = new Float32Array(vectors.length * outDim);
       for (let i = 0; i < vectors.length; i += 1) flat.set(vectors[i]!, i * outDim);
