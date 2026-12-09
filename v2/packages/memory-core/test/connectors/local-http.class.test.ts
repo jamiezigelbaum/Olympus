@@ -1,6 +1,5 @@
-import { createServer, type RequestListener } from 'node:http';
 import { expect, test } from '../../../../testkit.ts';
-import type { NormalizedBatch } from '../../src/contracts/connector.ts';
+import type { ConnectorHttpResponse, NormalizedBatch } from '../../src/contracts/connector.ts';
 import { createQueue } from '../../src/queue/index.ts';
 import {
   addAccount,
@@ -16,24 +15,7 @@ import {
   storedItems,
   withStore,
 } from '../queue/fixture.ts';
-
-async function withHttp(handler: RequestListener, run: (url: string) => Promise<void>) {
-  const server = createServer(handler);
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, '127.0.0.1', resolve);
-    });
-    const address = server.address();
-    if (!address || typeof address === 'string') {
-      throw new Error('Loopback listener did not get a port');
-    }
-    await run(`http://127.0.0.1:${address.port}`);
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-}
+import { withHttp } from './local-http-fixture.ts';
 
 test('(a) signed HTTP sync resumes its cursor and keeps a conversation across contexts', async () => {
   await withStore(async (store) => {
@@ -78,6 +60,7 @@ test('(a) signed HTTP sync resumes its cursor and keeps a conversation across co
           },
           {
             ...descriptor,
+            http: { signed: [url] },
             auth: {
               kind: 'api_key',
               label: 'Fixture sign-in',
@@ -151,6 +134,7 @@ test('(g) concurrent metered sends share one daily cap', async () => {
           },
           {
             ...descriptor,
+            http: { signed: [url] },
             parts: [
               {
                 ...descriptor.parts[0]!,
@@ -184,6 +168,111 @@ test('(g) concurrent metered sends share one daily cap', async () => {
           entrants.resolve();
           await queue.stop();
         }
+      },
+    );
+  });
+});
+
+test('(i) queue signs the declared origin and refuses other origins before sending', async () => {
+  await withStore(async (store) => {
+    const account = await addAccount(store);
+    const keyHeader = 'x-fixture-key';
+    const syntheticKey = 'synthetic-sign-in';
+    const sent: { path: string | undefined; signed: boolean }[] = [];
+    const diverted: (string | undefined)[] = [];
+    await withHttp(
+      (req, res) => {
+        diverted.push(req.url);
+        res.writeHead(200).end('wrong origin');
+      },
+      async (other) => {
+        await withHttp(
+          (req, res) => {
+            sent.push({ path: req.url, signed: req.headers[keyHeader] === syntheticKey });
+            if (req.url === '/redirect') {
+              res.writeHead(302, { location: `${other}/redirect-target` }).end();
+            } else {
+              res.writeHead(200).end('declared origin');
+            }
+          },
+          async (origin) => {
+            const replies: ConnectorHttpResponse[] = [];
+            const privateAddress = 'https://192.168.10.20/private-path?marker=private-query';
+            const attemptedPrivate: string[] = [];
+            const originalFetch = globalThis.fetch;
+            const connector = scriptedConnector(
+              async (ctx) => {
+                for (const url of [
+                  `${origin}/allowed`,
+                  `${other}/unlisted-path?marker=unlisted-query`,
+                  `${origin}/redirect`,
+                  origin.replace('127.0.0.1', 'localhost'),
+                  privateAddress,
+                ]) {
+                  replies.push(await ctx.http({ method: 'GET', url }));
+                }
+                return { outcome: 'ok', items_emitted: 0 };
+              },
+              {
+                ...descriptor,
+                http: { signed: [origin] },
+                auth: {
+                  kind: 'api_key',
+                  label: 'Fixture sign-in',
+                  placement: { in: 'header', name: keyHeader },
+                },
+              },
+            );
+            const deps = queueDeps(store, [connector]);
+            await deps.credentialStore.set(`${account.id}.api_key`, syntheticKey);
+            const queue = createQueue(deps);
+            // Record attempts at the private address without sending anything off this machine.
+            globalThis.fetch = Object.assign(
+              (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+                const url = new URL(input instanceof Request ? input.url : input);
+                if (url.hostname === '192.168.10.20') {
+                  attemptedPrivate.push(url.hostname);
+                  return Promise.resolve(new Response('private address'));
+                }
+                return originalFetch(input, init);
+              },
+              originalFetch,
+            );
+            try {
+              const report = await queue.requestFreshness({ source }, { force: true });
+              expect(report.sources.map(({ outcome }) => outcome)).toEqual(['synced']);
+            } finally {
+              globalThis.fetch = originalFetch;
+              await queue.stop();
+            }
+            expect({
+              outcomes: replies.map(({ outcome, status }) => (status === 302 ? status : outcome)),
+              sent,
+              diverted,
+              attemptedPrivate,
+            }).toEqual({
+              outcomes: ['ok', 'item_bad', 302, 'item_bad', 'item_bad'],
+              sent: [
+                { path: '/allowed', signed: true },
+                { path: '/redirect', signed: true },
+              ],
+              diverted: [],
+              attemptedPrivate: [],
+            });
+            for (const [index, host] of [
+              [1, '127.0.0.1'],
+              [3, 'localhost'],
+              [4, '192.168.10.20'],
+            ] as const) {
+              const reply = replies[index];
+              if (reply?.outcome !== 'item_bad') throw new Error(`Expected refusal for ${host}`);
+              expect(reply.message).toContain(host);
+              expect(reply.message).not.toMatch(
+                /unlisted-path|unlisted-query|private-path|private-query/,
+              );
+            }
+          },
+        );
       },
     );
   });

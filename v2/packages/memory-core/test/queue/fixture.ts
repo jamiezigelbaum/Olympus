@@ -169,14 +169,17 @@ export function queueDeps(store: Store, connectors: readonly Connector[] = []): 
   };
 }
 
-export function openFixtureStore(dir: string): Promise<Store> {
+export function openFixtureStore(
+  dir: string,
+  isSecret: (body: string | null) => boolean = () => false,
+): Promise<Store> {
   return openStore(dir, {
     limits,
     secretScreen: {
       rulesVersion: 'fixture-clean',
       screen(input) {
         return {
-          secret_detected: false,
+          secret_detected: isSecret(input.body_text),
           masked_title: input.title,
           masked_metadata: input.metadata,
           rules_version: 'fixture-clean',
@@ -186,9 +189,12 @@ export function openFixtureStore(dir: string): Promise<Store> {
   });
 }
 
-export async function withStore<T>(test: (store: Store, dir: string) => Promise<T>): Promise<T> {
+export async function withStore<T>(
+  test: (store: Store, dir: string) => Promise<T>,
+  isSecret?: (body: string | null) => boolean,
+): Promise<T> {
   return withTempDir('olympus-l11-', async (dir) => {
-    const store = await openFixtureStore(dir);
+    const store = await openFixtureStore(dir, isSecret);
     try {
       return await test(store, dir);
     } finally {
@@ -208,8 +214,9 @@ export function addAccount(store: Store, cursor = {}) {
 }
 
 export async function storedItems(store: Store) {
-  const ids = await store.listMatchingItemIds(elevatedScope, { source });
-  return store.getItems(elevatedScope, [...ids]);
+  return (
+    await store.listItems(elevatedScope, { filter: { source }, limit: limits.LIST_MAX_LIMIT })
+  ).items;
 }
 
 export async function until(predicate: () => boolean | Promise<boolean>, reason: string) {

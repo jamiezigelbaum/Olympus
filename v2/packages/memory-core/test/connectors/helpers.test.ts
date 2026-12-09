@@ -1,13 +1,21 @@
-import { mkdir, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, test } from '../../../../testkit.ts';
+import { accountHelperFolder, accountOriginalPath } from '../../src/account-files.ts';
 import { createConnectorContext } from '../../src/connectors/context.ts';
-import { createIngestHandler } from '../../src/connectors/ingest.ts';
-import { checkLocalRelPath, type ConnectorLocal, type SourceLocalSpec } from '../../src/index.ts';
+import { createIngestHandler, hashExternalItemId } from '../../src/connectors/ingest.ts';
+import { checkLocalRelPath, type ConnectorContext, type SourceLocalSpec } from '../../src/index.ts';
 import type { Store } from '../../src/contracts/store.ts';
+import type {
+  ItemOriginal,
+  UpsertItemInput,
+  UpsertItemResult,
+} from '../../src/contracts/store-types.ts';
+import { observeStore } from '../queue/class-store.ts';
 import {
   addAccount,
   descriptor,
+  epoch,
   item,
   part,
   queueDeps,
@@ -18,16 +26,20 @@ import {
 } from '../queue/fixture.ts';
 import { token } from './push-fixture.ts';
 
-const localSpec: SourceLocalSpec = { helper: 'fixture-helper' };
+const localSpec: SourceLocalSpec = { helper: 'fixture-helper', handover: 'handover' };
 const localDescriptor = { ...descriptor, local: localSpec };
 
-async function setup(store: Store, dir: string) {
+async function setup(store: Store, dir: string, contextStore = store) {
   const account = await addAccount(store);
-  const localRoot = join(dir, 'fixture-account');
+  const localRoot = accountHelperFolder(dir, account.id);
+  const handover = join(localRoot, localSpec.handover);
   const outside = join(dir, 'outside');
-  await mkdir(localRoot);
+  await mkdir(handover, { recursive: true });
   await mkdir(outside);
   await writeFile(join(localRoot, 'inside.txt'), 'made-up inside data');
+  await writeFile(join(handover, 'ready.txt'), 'made-up attachment');
+  await writeFile(join(handover, '.pending.txt'), 'unfinished attachment');
+  await symlink('ready.txt', join(handover, 'media-link.txt'));
   const outsideFile = join(outside, 'outside.txt');
   await writeFile(outsideFile, 'made-up outside data');
   await symlink(outside, join(localRoot, 'link'), 'dir');
@@ -44,13 +56,14 @@ async function setup(store: Store, dir: string) {
   ]);
 
   // The trusted engine supplies the account folder and helper table to the context factory.
-  const ctx = await createConnectorContext({
-    store,
+  const contextOptions = {
+    store: contextStore,
     account,
     descriptor: localDescriptor,
     credentialStore: deps.credentialStore,
     limits: deps.limits,
     signal: new AbortController().signal,
+    dataDir: dir,
     localRoot,
     helpers: {
       [localSpec.helper]: {
@@ -60,17 +73,32 @@ async function setup(store: Store, dir: string) {
         },
       },
     },
-  });
-  const local: ConnectorLocal | undefined = ctx.local;
-  if (!local) {
+  };
+  const ctx = await createConnectorContext(contextOptions);
+  return { ctx, localRoot, handover, outsideFile, account, deps };
+}
+
+function requireLocal(ctx: ConnectorContext) {
+  if (!ctx.local) {
     throw new Error('Configured helper did not get a local context');
   }
-  return { ctx, local, outsideFile, account, deps };
+  return ctx.local;
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
 }
 
 test('local read and list refuse traversal, absolute paths and symlink targets', async () => {
   await withStore(async (store, dir) => {
-    const { local, outsideFile } = await setup(store, dir);
+    const { ctx, outsideFile } = await setup(store, dir);
+    const local = requireLocal(ctx);
     expect(checkLocalRelPath('', true)).toBeNull();
     expect(checkLocalRelPath('inside.txt', false)).toBeNull();
     for (const bad of ['../outside/outside.txt', outsideFile]) {
@@ -88,6 +116,7 @@ test('local read and list refuse traversal, absolute paths and symlink targets',
       throw new Error('Expected to list the account folder');
     }
     expect(listing.entries.map(({ name, kind }) => [name, kind])).toEqual([
+      ['handover', 'dir'],
       ['inside.txt', 'file'],
       ['link', 'other'],
     ]);
@@ -101,7 +130,8 @@ test('local read and list refuse traversal, absolute paths and symlink targets',
 
 test('local run accepts a named table action using only its engine-supplied arguments', async () => {
   await withStore(async (store, dir) => {
-    const { local } = await setup(store, dir);
+    const { ctx } = await setup(store, dir);
+    const local = requireLocal(ctx);
     expect(await local.run('inspect')).toEqual({
       outcome: 'ok',
       exit_code: 0,
@@ -115,17 +145,18 @@ test('local run accepts a named table action using only its engine-supplied argu
 function attachment(externalId: string, localPath: string) {
   return {
     ...item(externalId),
+    body_text: null,
     media_kind: 'document' as const,
     attachment_ref: { local_path: localPath, mime_type: 'text/plain' },
   };
 }
 
-test('connector emit refuses the whole batch when an attachment resolves outside the account', async () => {
+test('connector emit refuses attachments outside the hand-over and non-regular files', async () => {
   await withStore(async (store, dir) => {
     const { ctx, outsideFile } = await setup(store, dir);
-    for (const path of [outsideFile, 'link/outside.txt']) {
+    for (const path of [outsideFile, 'link/outside.txt', 'inside.txt', 'handover/media-link.txt']) {
       const bad = attachment('outside-attachment', path);
-      const result = await ctx.emit({ items: [item('valid-first'), bad] }).then(
+      const result = await ctx.emit({ items: [bad] }).then(
         (receipt) => ({ kind: 'receipt' as const, receipt }),
         (error: unknown) => ({ kind: 'error' as const, error }),
       );
@@ -136,7 +167,9 @@ test('connector emit refuses the whole batch when an attachment resolves outside
       }
       expect(await storedItems(store)).toEqual([]);
     }
-    const accepted = await ctx.emit({ items: [attachment('inside-attachment', 'inside.txt')] });
+    const accepted = await ctx.emit({
+      items: [attachment('inside-attachment', 'handover/ready.txt')],
+    });
     expect(accepted.accepted).toBe(1);
   });
 });
@@ -145,7 +178,7 @@ test('the /v1/ingest handler refuses even an in-folder local attachment path', a
   await withStore(async (store, dir) => {
     const { account, deps } = await setup(store, dir);
     const handler = createIngestHandler(deps);
-    const bad = attachment('pushed-attachment', 'inside.txt');
+    const bad = attachment('pushed-attachment', 'handover/ready.txt');
     const reply = await handler.ingest(
       { account_id: account.id, source, part },
       {
@@ -159,4 +192,185 @@ test('the /v1/ingest handler refuses even an in-folder local attachment path', a
     );
     expect(await storedItems(store)).toEqual([]);
   });
+});
+
+test('10(a) lists finished hand-over files and removes only regular files in the hand-over', async () => {
+  await withStore(async (store, dir) => {
+    const { ctx, localRoot, handover } = await setup(store, dir);
+    const local = requireLocal(ctx);
+    const listing = await local.list(localSpec.handover);
+    expect(listing.outcome === 'ok' && listing.entries.map(({ name }) => name)).toEqual([
+      'media-link.txt',
+      'ready.txt',
+    ]);
+    await mkdir(join(handover, 'subdir'));
+    await writeFile(join(localRoot, 'handover-other.txt'), 'outside hand-over');
+    for (const rel of [
+      'inside.txt',
+      'handover-other.txt',
+      'handover',
+      'handover/subdir',
+      'handover/media-link.txt',
+      'handover/../inside.txt',
+    ]) {
+      expect((await local.remove(rel)).outcome).toBe('item_bad');
+      expect(await exists(join(localRoot, rel))).toBe(true);
+    }
+    expect(await local.remove('handover/ready.txt')).toEqual({ outcome: 'ok', removed: true });
+    expect(await exists(join(handover, 'ready.txt'))).toBe(false);
+    expect(await local.remove('handover/ready.txt')).toEqual({ outcome: 'ok', removed: false });
+  });
+});
+
+test('10(b) emit joins a stated alias and uses the returned conversation for its items', async () => {
+  await withStore(async (store, dir) => {
+    const { ctx } = await setup(store, dir);
+    await ctx.emit({
+      conversations: [{ external_id: 'old-chat', title: 'Old address', kind: 'group' }],
+      items: [{ ...item('before'), conversation_external_id: 'old-chat' }],
+    });
+    await ctx.emit({
+      conversations: [
+        {
+          external_id: 'current-chat',
+          alias_external_ids: ['old-chat'],
+          title: 'Current address',
+          kind: 'group',
+        },
+      ],
+      items: [{ ...item('current'), conversation_external_id: 'current-chat' }],
+    });
+    await ctx.emit({
+      conversations: [{ external_id: 'old-chat', title: 'Old address', kind: 'group' }],
+      items: [{ ...item('via-alias'), conversation_external_id: 'old-chat' }],
+    });
+    const byId = new Map((await storedItems(store)).map((row) => [row.external_id, row]));
+    const survivor = byId.get('current')?.conversation_id;
+    expect(survivor).toBeTruthy();
+    expect(byId.get('before')?.conversation_id).toBe(survivor);
+    expect(byId.get('via-alias')?.conversation_id).toBe(survivor);
+  });
+});
+
+test('10(c) emit sets remote original metadata and clears the original on deletion', async () => {
+  await withStore(async (store, dir) => {
+    const originals: (ItemOriginal | null | undefined)[] = [];
+    const recorded = observeStore(store, (method, args, run) => {
+      if (method === 'upsertItem') originals.push((args[0] as UpsertItemInput).original);
+      return run();
+    });
+    const { ctx } = await setup(store, dir, recorded);
+    const attachmentRef = {
+      url: 'https://media.example.test/fixture.txt',
+      mime_type: 'text/plain',
+      filename: 'fixture.txt',
+      size_bytes: 12,
+    };
+    const remote = { ...attachment('remote', ''), attachment_ref: attachmentRef };
+    await ctx.emit({ items: [remote] });
+    const pending = await store.nextPendingWork('extract', { limit: 10, now_ms: epoch });
+    const { attachment_ref: _old, ...deleted } = remote;
+    await ctx.emit({ items: [{ ...deleted, status: 'deleted' }] });
+    expect({
+      writes: originals,
+      stored: pending.map(({ original }) => original),
+      remaining: await store.nextPendingWork('extract', { limit: 10, now_ms: epoch }),
+    }).toEqual({
+      writes: [{ ...attachmentRef, kind: 'remote' }, null],
+      stored: [{ ...attachmentRef, kind: 'remote' }],
+      remaining: [],
+    });
+  });
+});
+
+test('10(c) emit moves a kept local original after its batch commits and before returning', async () => {
+  await withStore(async (store, dir) => {
+    let saved: UpsertItemResult | undefined;
+    let inputOriginal: ItemOriginal | null | undefined;
+    let stillHandedOverAtCursor: boolean | undefined;
+    let alreadyKeptAtCursor: boolean | undefined;
+    const recorded = observeStore(store, async (method, args, run) => {
+      if (method === 'upsertItem') {
+        inputOriginal = (args[0] as UpsertItemInput).original;
+        saved = await (run() as Promise<UpsertItemResult>);
+        return saved;
+      }
+      if (method === 'updateAccountHealth' && saved) {
+        const accountId = String(args[0]);
+        stillHandedOverAtCursor = await exists(
+          join(accountHelperFolder(dir, accountId), localSpec.handover, 'ready.txt'),
+        );
+        alreadyKeptAtCursor = await exists(accountOriginalPath(dir, accountId, saved.item_id));
+      }
+      return run();
+    });
+    const { ctx, account, handover } = await setup(store, dir, recorded);
+    expect(
+      (
+        await ctx.emit({
+          items: [attachment('kept', 'handover/ready.txt')],
+          cursor: { page: 'complete' },
+        })
+      ).accepted,
+    ).toBe(1);
+    expect(inputOriginal).toEqual({ kind: 'local', mime_type: 'text/plain' });
+    expect(saved?.original).toBe('local');
+    expect(stillHandedOverAtCursor).toBe(true);
+    expect(alreadyKeptAtCursor).toBe(false);
+    expect(await exists(join(handover, 'ready.txt'))).toBe(false);
+    expect(await readFile(accountOriginalPath(dir, account.id, saved!.item_id), 'utf8')).toBe(
+      'made-up attachment',
+    );
+    // The hand-over record can be replayed after its media has already moved.
+    await ctx.emit({ items: [attachment('kept', 'handover/ready.txt')] });
+    expect(await readFile(accountOriginalPath(dir, account.id, saved!.item_id), 'utf8')).toBe(
+      'made-up attachment',
+    );
+  });
+});
+
+test('10(c) emit leaves media for a refused item and a Secret item in the hand-over', async () => {
+  const marker = 'planted screen fixture';
+  await withStore(
+    async (store, dir) => {
+      const writes: UpsertItemInput[] = [];
+      const results: UpsertItemResult[] = [];
+      const recorded = observeStore(store, async (method, args, run) => {
+        if (method !== 'upsertItem') return run();
+        writes.push(args[0] as UpsertItemInput);
+        const result = await (run() as Promise<UpsertItemResult>);
+        results.push(result);
+        return result;
+      });
+      const { ctx, account, handover } = await setup(store, dir, recorded);
+      await writeFile(join(handover, 'refused.txt'), 'made-up refused media');
+      const refused = await ctx.emit({
+        items: [
+          {
+            ...attachment('refused', 'handover/refused.txt'),
+            parent_external_id: 'missing-parent',
+          },
+        ],
+      });
+      expect(refused.accepted).toBe(0);
+      await ctx.emit({
+        items: [{ ...attachment('screened', 'handover/ready.txt'), body_text: marker }],
+      });
+      expect(results.map(({ secret_detected, original }) => [secret_detected, original])).toEqual([
+        [true, null],
+      ]);
+      expect(await exists(accountOriginalPath(dir, account.id, results[0]!.item_id))).toBe(false);
+      expect(await readFile(join(handover, 'ready.txt'), 'utf8')).toBe('made-up attachment');
+      expect(await readFile(join(handover, 'refused.txt'), 'utf8')).toBe('made-up refused media');
+      expect(
+        await exists(
+          accountOriginalPath(dir, account.id, hashExternalItemId(account.id, 'refused')),
+        ),
+      ).toBe(false);
+      expect(writes.find(({ external_id }) => external_id === 'screened')?.original?.kind).toBe(
+        'local',
+      );
+    },
+    (body) => body === marker,
+  );
 });
