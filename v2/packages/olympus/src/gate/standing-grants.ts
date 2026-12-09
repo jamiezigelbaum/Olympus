@@ -16,49 +16,36 @@ export interface StandingJobGrantStore {
   list(): readonly ScheduledJobContext[];
 }
 
-interface PersistedGrantsFile {
-  readonly version: 1;
-  readonly grants: readonly {
-    readonly job_id: string;
-    readonly instructions_hash: string;
-    readonly granted_at?: number;
-  }[];
-}
-
 function loadGrantsFromDisk(filePath: string): Map<string, string> {
   const grants = new Map<string, string>();
   let raw: string;
   try {
     raw = readFileSync(filePath, 'utf8');
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
-      return grants;
-    }
+    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return grants;
     throw err;
   }
-  let parsed: unknown;
+  let entries: unknown;
   try {
-    parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw) as { readonly grants?: unknown } | null;
+    entries = parsed && typeof parsed === 'object' ? parsed.grants : null;
   } catch {
     return grants;
   }
-  if (parsed === null || typeof parsed !== 'object') {
-    return grants;
-  }
-  const entries = (parsed as { readonly grants?: unknown }).grants;
-  if (!Array.isArray(entries)) {
-    return grants;
-  }
+  if (!Array.isArray(entries)) return grants;
   for (const entry of entries) {
-    if (entry === null || typeof entry !== 'object') continue;
-    const item = entry as { readonly job_id?: unknown; readonly instructions_hash?: unknown };
+    if (!entry || typeof entry !== 'object') continue;
+    const { job_id, instructions_hash } = entry as {
+      readonly job_id?: unknown;
+      readonly instructions_hash?: unknown;
+    };
     if (
-      typeof item.job_id === 'string' &&
-      item.job_id.trim().length > 0 &&
-      typeof item.instructions_hash === 'string' &&
-      item.instructions_hash.trim().length > 0
+      typeof job_id === 'string' &&
+      job_id.trim().length > 0 &&
+      typeof instructions_hash === 'string' &&
+      instructions_hash.trim().length > 0
     ) {
-      grants.set(item.job_id, item.instructions_hash);
+      grants.set(job_id, instructions_hash);
     }
   }
   return grants;
@@ -70,7 +57,7 @@ function saveGrantsAtomically(
   nowMs: number,
 ): void {
   mkdirSync(dirname(filePath), { recursive: true });
-  const payload: PersistedGrantsFile = {
+  const payload = {
     version: 1,
     grants: Array.from(grants.entries()).map(([job_id, instructions_hash]) => ({
       job_id,
@@ -99,34 +86,27 @@ export function createStandingJobGrantStore(
   }
   const filePath = dataDir ? join(dataDir, STANDING_JOB_GRANTS_FILENAME) : null;
   const grants = filePath ? loadGrantsFromDisk(filePath) : new Map<string, string>();
+  const persist = () => {
+    if (filePath) saveGrantsAtomically(filePath, grants, nowMs());
+  };
 
   return {
     grant(jobId, instructionsHash) {
-      if (jobId.trim().length === 0 || instructionsHash.trim().length === 0) {
-        return;
-      }
+      if (jobId.trim().length === 0 || instructionsHash.trim().length === 0) return;
       grants.set(jobId, instructionsHash);
-      if (filePath) {
-        saveGrantsAtomically(filePath, grants, nowMs());
-      }
+      persist();
     },
     revoke(jobId) {
-      if (!grants.delete(jobId)) {
-        return;
-      }
-      if (filePath) {
-        saveGrantsAtomically(filePath, grants, nowMs());
-      }
+      if (grants.delete(jobId)) persist();
     },
     isGranted(jobId, instructionsHash) {
       const expected = grants.get(jobId);
       return expected !== undefined && expected === instructionsHash;
     },
-    list() {
-      return Array.from(grants.entries()).map(([job_id, instructions_hash]) => ({
+    list: () =>
+      Array.from(grants.entries()).map(([job_id, instructions_hash]) => ({
         job_id,
         instructions_hash,
-      }));
-    },
+      })),
   };
 }

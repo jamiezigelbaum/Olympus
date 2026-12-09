@@ -42,14 +42,12 @@ export interface AuditLogger {
   }): Promise<boolean>;
 }
 
-async function rotateIfNeeded(filePath: string, maxBytes: number, incoming: number): Promise<void> {
+async function fileSizeOrZero(filePath: string): Promise<number> {
   try {
-    const info = await stat(filePath);
-    if (info.size + incoming > maxBytes) {
-      await rename(filePath, `${filePath}.1`);
-    }
+    return (await stat(filePath)).size;
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return 0;
+    throw err;
   }
 }
 
@@ -59,6 +57,8 @@ export function createAuditLogger(params: {
 }): AuditLogger {
   const filePath = params.dataDir ? join(params.dataDir, 'audit.jsonl') : null;
   const pendingDeliveries = new Map<string, PendingDelivery>();
+  let dirReady = false;
+  let currentBytes: number | null = null;
   let writeChain: Promise<void> = Promise.resolve();
 
   const record = async (entry: SecureAuditEntry): Promise<void> => {
@@ -66,9 +66,19 @@ export function createAuditLogger(params: {
     const line = `${JSON.stringify(entry)}\n`;
     const incoming = Buffer.byteLength(line, 'utf8');
     const run = async (): Promise<void> => {
-      await mkdir(dirname(filePath), { recursive: true });
-      await rotateIfNeeded(filePath, params.limits.AUDIT_LOG_MAX_BYTES, incoming);
+      if (!dirReady) {
+        await mkdir(dirname(filePath), { recursive: true });
+        dirReady = true;
+      }
+      if (currentBytes === null) {
+        currentBytes = await fileSizeOrZero(filePath);
+      }
+      if (currentBytes > 0 && currentBytes + incoming > params.limits.AUDIT_LOG_MAX_BYTES) {
+        await rename(filePath, `${filePath}.1`);
+        currentBytes = 0;
+      }
       await appendFile(filePath, line, 'utf8');
+      currentBytes += incoming;
     };
     writeChain = writeChain.then(run, run);
     await writeChain;

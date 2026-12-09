@@ -1,245 +1,37 @@
-// Read-path helpers: Secure unit grouping, partial-cap reads, and delivery finalization.
+// Read-path helpers: single verbs.read door and delivery/answer finalization (Wall 2, A24).
 
-import {
-  LEVEL_PRIVATE,
-  LEVEL_SECURE,
-  type AnswerInput,
-  type AnswerResult,
-  type CallerContext,
-  type Limits,
-  type ReadInput,
-  type ReadItemPayload,
-  type ReadResult,
-  type ReadScope,
-  type Store,
-  type VerbOutcome,
-  type Verbs,
+import type {
+  AnswerInput,
+  AnswerResult,
+  CallerContext,
+  Limits,
+  ReadInput,
+  ReadResult,
+  ReadScope,
+  VerbCallOptions,
+  VerbOutcome,
+  Verbs,
 } from '@olympus/memory-core';
 import type { PolicyReader } from '../contracts.ts';
 import {
   ANSWER_TURN_CAP_HINT,
   applyReadDelivery,
-  FOURTH_ITEM_REFUSAL,
   SECURE_SENT_MARKER,
   type AuditLogger,
 } from '../delivery/index.ts';
 import type { EngineReadResult } from '../engine/api-types.ts';
 import { callerBindingKey, hashGateRequest, type ApprovalStore } from './approvals.ts';
 import type { TurnCapTracker } from './caps.ts';
-import { mintCallerScope } from './scope.ts';
 import type { Asker } from './turn.ts';
 
-export interface SecureUnitsResult {
-  readonly unitByItemId: ReadonlyMap<string, string>;
-  readonly units: readonly string[];
-  readonly titles: readonly string[];
-}
-
-/**
- * Inspects which Secure units a read request would touch using metadata only.
- * Never calls `verbs.read` and never retains or returns item text (Amendment 13 rule 2).
- */
-export async function inspectSecureReadMetadata(params: {
-  readonly input: ReadInput;
-  readonly callerId: string;
-  readonly limits: Limits;
-  readonly verbs: Verbs;
-  readonly store?: Store;
-}): Promise<SecureUnitsResult> {
-  const { input, callerId, limits, verbs, store } = params;
-  const unitByItemId = new Map<string, string>();
-  const unitSet = new Set<string>();
-  const titles: string[] = [];
-  const privateScope = mintCallerScope(callerId, LEVEL_PRIVATE);
-  const fallbackConv = input.conversation_id ?? input.filter?.conversation_id ?? null;
-
-  const recordUnit = (itemId: string, convId: string | null, title: string | null): void => {
-    const resolvedConv = convId ?? fallbackConv;
-    const unitKey = resolvedConv ? `conv:${resolvedConv}` : `item:${itemId}`;
-    unitByItemId.set(itemId, unitKey);
-    unitSet.add(unitKey);
-    if (title) titles.push(title);
-  };
-
-  if (store) {
-    let rows: readonly {
-      readonly id: string;
-      readonly tier: number;
-      readonly conversation_id: string | null;
-      readonly title: string | null;
-    }[] = [];
-    if (input.item_ids && input.item_ids.length > 0) {
-      rows = await store.getItems(privateScope, input.item_ids);
-    } else if (input.span) {
-      const single = await store.getItem(privateScope, input.span.item_id);
-      rows = single ? [single] : [];
-    } else if (input.conversation_id) {
-      rows = await store.getConversationWindow(
-        privateScope,
-        input.conversation_id,
-        input.last_n ?? limits.READ_DEFAULT_WINDOW_MESSAGES,
-      );
-    } else if (input.filter) {
-      const listed = await store.listItems(privateScope, {
-        filter: input.filter,
-        limit: input.last_n ?? limits.READ_DEFAULT_WINDOW_MESSAGES,
-      });
-      rows = listed.items;
-    }
-    for (const row of rows) {
-      if (row.tier >= LEVEL_SECURE) {
-        recordUnit(row.id, row.conversation_id, row.title);
-      }
-    }
-    return { unitByItemId, units: Array.from(unitSet), titles };
-  }
-
-  const listQuery = input.conversation_id
-    ? {
-        kind: 'items' as const,
-        conversation_id: input.conversation_id,
-        limit: input.last_n ?? limits.READ_DEFAULT_WINDOW_MESSAGES,
-      }
-    : input.filter
-      ? {
-          kind: 'items' as const,
-          ...input.filter,
-          limit: input.last_n ?? limits.READ_DEFAULT_WINDOW_MESSAGES,
-        }
-      : { kind: 'items' as const, limit: limits.LIST_MAX_LIMIT };
-  const listed = await verbs.list(privateScope, listQuery);
-  if (listed.status !== 'done' || !listed.items) {
-    return { unitByItemId, units: [], titles };
-  }
-  const wantedIds =
-    input.item_ids && input.item_ids.length > 0
-      ? new Set(input.item_ids)
-      : input.span
-        ? new Set([input.span.item_id])
-        : null;
-  for (const card of listed.items) {
-    if (wantedIds && !wantedIds.has(card.item_id)) continue;
-    if (card.secure) {
-      recordUnit(card.item_id, card.conversation_id, card.title);
-    }
-  }
-  return { unitByItemId, units: Array.from(unitSet), titles };
-}
-
-/**
- * Ensures a Secure read returns only items/messages whose units were reserved by the gate.
- */
-export function restrictReadToAllowedUnits(params: {
-  readonly result: ReadResult;
-  readonly unitByItemId: ReadonlyMap<string, string>;
-  readonly allowedUnits: ReadonlySet<string>;
-  readonly fallbackConv: string | null;
-}): ReadResult {
-  const { result, unitByItemId, allowedUnits, fallbackConv } = params;
-  let extraOmitted = 0;
-  const isAllowed = (itemId: string): boolean => {
-    const unitKey =
-      unitByItemId.get(itemId) ?? (fallbackConv ? `conv:${fallbackConv}` : `item:${itemId}`);
-    return allowedUnits.has(unitKey);
-  };
-  const items = result.items.map((item) => {
-    if (!item.secure || item.text === null || isAllowed(item.item_id)) return item;
-    extraOmitted += 1;
-    return {
-      ...item,
-      text: null,
-      end_char: item.start_char,
-      total_chars: 0,
-      omitted_reason: 'secure_withheld' as const,
-    };
-  });
-  const messages = result.messages?.map((msg) => {
-    if (!msg.secure || msg.text === null || isAllowed(msg.item_id)) return msg;
-    extraOmitted += 1;
-    return {
-      ...msg,
-      text: null,
-      formatted_line: null,
-      omitted_reason: 'secure_withheld' as const,
-    };
-  });
-  if (extraOmitted === 0) return result;
-  return {
-    ...result,
-    items,
-    messages,
-    omitted_secure_count: result.omitted_secure_count + extraOmitted,
-    denied_reason: result.denied_reason ?? FOURTH_ITEM_REFUSAL,
-  };
-}
-
-export async function executePartialRead(params: {
-  readonly verbs: Verbs;
-  readonly secureScope: ReadScope;
-  readonly input: ReadInput;
-  readonly probe: ReadResult;
-  readonly unitByItemId: ReadonlyMap<string, string>;
-  readonly allowedUnits: ReadonlySet<string>;
-}): Promise<VerbOutcome<ReadResult>> {
-  const { verbs, secureScope, input, probe, unitByItemId, allowedUnits } = params;
-  if (probe.items.length > 0) {
-    const allowedIds = probe.items
-      .filter((i) => !i.secure || allowedUnits.has(unitByItemId.get(i.item_id)!))
-      .map((i) => i.item_id);
-    const partial = await verbs.read(secureScope, {
-      item_ids: allowedIds,
-      send_to_owner: input.send_to_owner,
-      call_id: input.call_id,
-    });
-    if (partial.status !== 'done') return partial;
-    const byId = new Map<string, ReadItemPayload>(partial.items.map((i) => [i.item_id, i]));
-    let omitted = partial.omitted_secure_count;
-    const merged = probe.items.map((stub) => {
-      const hit = byId.get(stub.item_id);
-      if (hit) return hit;
-      if (stub.secure) omitted += 1;
-      return stub;
-    });
-    return {
-      ...partial,
-      status: 'done',
-      items: merged,
-      omitted_secure_count: omitted,
-      denied_reason: FOURTH_ITEM_REFUSAL,
-    };
-  }
-
-  const probeMessages = probe.messages ?? [];
-  const allowedMsgIds = probeMessages
-    .filter((m) => m.secure && allowedUnits.has(unitByItemId.get(m.item_id)!))
-    .map((m) => m.item_id);
-  const partial =
-    allowedMsgIds.length > 0
-      ? await verbs.read(secureScope, { item_ids: allowedMsgIds, call_id: input.call_id })
-      : { status: 'done' as const, items: [], omitted_secure_count: 0 };
-  if (partial.status !== 'done') return partial;
-  const byId = new Map<string, ReadItemPayload>(partial.items.map((i) => [i.item_id, i]));
-  let omitted = 0;
-  const messages = probeMessages.map((stub) => {
-    const hit = byId.get(stub.item_id);
-    if (hit && hit.text !== null) {
-      return {
-        ...stub,
-        text: hit.text,
-        formatted_line: stub.formatted_line ?? `${stub.sender.display_name}: ${hit.text}`,
-        omitted_reason: undefined,
-      };
-    }
-    if (stub.secure && stub.text === null) omitted += 1;
-    return stub;
-  });
-  return {
-    ...probe,
-    status: 'done',
-    messages,
-    omitted_secure_count: omitted,
-    denied_reason: FOURTH_ITEM_REFUSAL,
-  };
+/** Sole call site for `verbs.read` inside `gate/` (L12 step-back structural invariant). */
+export function invokeVerbsRead(
+  verbs: Verbs,
+  scope: ReadScope,
+  input: ReadInput,
+  options?: VerbCallOptions,
+): Promise<VerbOutcome<ReadResult>> {
+  return verbs.read(scope, input, options);
 }
 
 export async function finalizeReadDelivery(params: {

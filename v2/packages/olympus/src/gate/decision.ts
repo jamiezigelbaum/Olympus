@@ -1,4 +1,4 @@
-// Single gate decision function shared by read, answer, manage, and checkApproval (Amendment 13, Wall 1).
+// Single gate decision function shared by read, answer, manage, and checkApproval (A13, A24, Walls 1-2).
 
 import {
   LEVEL_PRIVATE,
@@ -7,7 +7,7 @@ import {
   type CallerContext,
   type Limits,
   type ReadInput,
-  type Store,
+  type SecureUnitRef,
   type VerbOutcome,
   type Verbs,
 } from '@olympus/memory-core';
@@ -19,11 +19,16 @@ import {
 } from '../contracts.ts';
 import { FOURTH_ITEM_REFUSAL } from '../delivery/index.ts';
 import type { ApprovalKind, ManageOperation, ManageResult } from '../engine/api-types.ts';
-import { callerBindingKey, hashGateRequest, type ApprovalStore } from './approvals.ts';
+import {
+  approvedUnitsOf,
+  callerBindingKey,
+  hashGateRequest,
+  type ApprovalStore,
+} from './approvals.ts';
 import type { TurnCapTracker } from './caps.ts';
 import { attachResolvedLabels, resolveManageTargets } from './manage-names.ts';
 import { resolveImportArchivePath, resolveRequiredTapFromTable } from './ops.ts';
-import { inspectSecureReadMetadata } from './read-helpers.ts';
+import { invokeVerbsRead } from './read-helpers.ts';
 import { mintCallerScope } from './scope.ts';
 import type { Asker } from './turn.ts';
 
@@ -56,9 +61,8 @@ export type GateDecision =
       readonly skipCaps: boolean;
       readonly skipMarker: boolean;
       readonly requiresApprovalMode: boolean;
-      readonly unitByItemId?: ReadonlyMap<string, string>;
-      readonly allowedUnits?: ReadonlySet<string>;
-      readonly blockedUnits?: ReadonlySet<string>;
+      readonly secureUnits?: ReadonlySet<string>;
+      readonly capBlocked?: boolean;
     }
   | { readonly kind: 'ambiguous'; readonly result: ManageResult }
   | { readonly kind: 'settled'; readonly outcome: VerbOutcome<ManageResult> };
@@ -72,7 +76,6 @@ export interface GateDecisionDeps {
   readonly policy: PolicyReader;
   readonly limits: Limits;
   readonly nowMs: () => number;
-  readonly store?: Store;
   readonly importRoot?: string;
   readonly approvals: ApprovalStore;
   readonly caps: TurnCapTracker;
@@ -84,8 +87,19 @@ export interface GateDecisionEngine {
   maybeCreateJobGrant(asker: Asker, omittedSecureCount: number): ApprovalPromptRef | undefined;
 }
 
+function summarizeUnits(
+  probeUnits: readonly SecureUnitRef[],
+  allowedUnits: ReadonlySet<string>,
+): string {
+  const titles = probeUnits
+    .filter((entry) => allowedUnits.has(entry.unit))
+    .map((entry) => entry.title)
+    .filter((title): title is string => title !== null && title.length > 0);
+  return titles.length > 0 ? titles.join(', ') : `${allowedUnits.size} Secure item(s)`;
+}
+
 export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEngine {
-  const { verbs, policy, nowMs, store, importRoot, approvals, caps, findExecutor } = deps;
+  const { verbs, policy, nowMs, importRoot, approvals, caps, findExecutor } = deps;
 
   const needsInteractiveApproval = (asker: Asker): boolean =>
     asker.permissions.readFollowsSetting &&
@@ -124,68 +138,90 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
 
     const requiresApprovalMode = needsInteractiveApproval(asker);
     const now = nowMs();
-    const callerKey = callerBindingKey(context);
-    const requestHash = hashGateRequest('read', input);
-    if (mode === 'check') {
-      if (!requiresApprovalMode) return { kind: 'no_tap_needed' };
-      if (approvals.findApprovedUnconsumed(callerKey, requestHash, now)) {
-        return { kind: 'no_tap_needed' };
-      }
-    }
 
-    const callerId = callerIdLabel(context);
-    const { unitByItemId, units, titles } = await inspectSecureReadMetadata({
-      input,
-      callerId,
-      limits: deps.limits,
+    // Step 1: metadata-only probe at Private scope (Amendment 24, Wall 2).
+    const probeOutcome = await invokeVerbsRead(
       verbs,
-      store,
-    });
-    if (units.length === 0) {
+      mintCallerScope(callerIdLabel(context), LEVEL_PRIVATE),
+      input,
+      { probe: true },
+    );
+    if (probeOutcome.status !== 'done') {
       return mode === 'check' ? { kind: 'no_tap_needed' } : { kind: 'flow_private', asker };
     }
+    const probeUnits = probeOutcome.secure_units ?? [];
+    if (probeUnits.length === 0) {
+      return mode === 'check' ? { kind: 'no_tap_needed' } : { kind: 'flow_private', asker };
+    }
+    const units = probeUnits.map((entry) => entry.unit);
 
-    const previewBudget = caps.inspectReadUnits(context, units, now);
-    if (previewBudget.allowedUnits.size === 0) {
-      return mode === 'check'
-        ? { kind: 'refused' }
-        : { kind: 'refuse_cap', asker, reason: FOURTH_ITEM_REFUSAL };
+    // Step 2: compute the grant from probe order, turn cap, and (in Ask-me / CLI) named approval card.
+    if (!requiresApprovalMode) {
+      if (mode === 'check') return { kind: 'no_tap_needed' };
+      const reserved = caps.reserveReadUnits(context, units, now);
+      if (reserved.allowedUnits.size === 0) {
+        return { kind: 'refuse_cap', asker, reason: FOURTH_ITEM_REFUSAL };
+      }
+      return {
+        kind: 'flow_secure',
+        asker,
+        skipCaps: false,
+        skipMarker: false,
+        requiresApprovalMode: false,
+        secureUnits: reserved.allowedUnits,
+        capBlocked: reserved.blockedUnits.size > 0,
+      };
     }
 
-    if (
-      requiresApprovalMode &&
-      (mode === 'check' || !approvals.claimApproved(callerKey, requestHash, now))
-    ) {
-      const label =
-        titles.length > 0 ? titles.join(', ') : `${previewBudget.allowedUnits.size} Secure item(s)`;
+    const callerKey = callerBindingKey(context);
+    const requestHash = hashGateRequest('read', input);
+    const preview = caps.inspectReadUnits(context, units, now);
+    const buildPending = (): GateDecision => {
+      const label = summarizeUnits(probeUnits, preview.allowedUnits);
       const pending = approvals.getOrCreatePending({
         callerKey,
         callerLabel: asker.callerLabel,
         requestHash,
         kind: 'send_secure',
         summary: `Send Secure content (${label}) to private model`,
-        metadata: { item_count: previewBudget.allowedUnits.size },
-        units: Array.from(previewBudget.allowedUnits),
+        metadata: { item_count: preview.allowedUnits.size },
+        units: Array.from(preview.allowedUnits),
         nowMs: now,
       });
       return { kind: 'needs_approval', asker, prompt: approvals.toPromptRef(pending) };
+    };
+
+    if (mode === 'check') {
+      if (approvals.findApprovedUnconsumed(callerKey, requestHash, now)) {
+        return { kind: 'no_tap_needed' };
+      }
+      return preview.allowedUnits.size === 0 ? { kind: 'refused' } : buildPending();
     }
 
-    // Reserve eligible raw Secure units atomically before any Secure text is fetched.
-    const reserved = caps.reserveReadUnits(context, units, now);
+    if (preview.allowedUnits.size === 0) {
+      return { kind: 'refuse_cap', asker, reason: FOURTH_ITEM_REFUSAL };
+    }
+    const claimed = approvals.claimApproved(callerKey, requestHash, now);
+    if (!claimed) return buildPending();
+
+    // Release only the Secure units named on the approved card that fit under the turn cap.
+    const namedSet = new Set(approvedUnitsOf(claimed) ?? []);
+    const candidateUnits = units.filter((unit) => namedSet.has(unit));
+    if (candidateUnits.length === 0) {
+      return { kind: 'flow_private', asker };
+    }
+    const reserved = caps.reserveReadUnits(context, candidateUnits, now);
     if (reserved.allowedUnits.size === 0) {
       return { kind: 'refuse_cap', asker, reason: FOURTH_ITEM_REFUSAL };
     }
-
     return {
       kind: 'flow_secure',
       asker,
       skipCaps: false,
       skipMarker: false,
-      requiresApprovalMode,
-      unitByItemId,
-      allowedUnits: reserved.allowedUnits,
-      blockedUnits: reserved.blockedUnits,
+      requiresApprovalMode: true,
+      secureUnits: reserved.allowedUnits,
+      capBlocked: reserved.blockedUnits.size > 0 || preview.blockedUnits.size > 0,
     };
   };
 
@@ -292,18 +328,14 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
   return {
     async decide(asker, request, mode) {
       if (asker.kind === 'nobody') return { kind: 'other_person' };
-      if (request.verb === 'read') {
-        return decideRead(asker, request.input, mode);
-      }
+      if (request.verb === 'read') return decideRead(asker, request.input, mode);
       if (request.verb === 'answer') {
         if (asker.permissions.read === 'none') return { kind: 'other_person' };
         if (asker.permissions.read === 'private') {
           return mode === 'check' ? { kind: 'no_tap_needed' } : { kind: 'flow_private', asker };
         }
         if (mode === 'check') {
-          if (!asker.permissions.readFollowsSetting) {
-            return { kind: 'no_tap_needed' };
-          }
+          if (!asker.permissions.readFollowsSetting) return { kind: 'no_tap_needed' };
           const existing = approvals.findExistingPending(
             callerBindingKey(asker.context),
             hashGateRequest('answer', request.input),

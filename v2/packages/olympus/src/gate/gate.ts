@@ -1,4 +1,4 @@
-// Core Gate implementation (Plan 6, P6, P8, P9, P10, R15, R18, R20, R21, R38, Amendments 11, 13, 15, 22, Wall 1).
+// Core Gate implementation (Plan 6, P6, P8, P9, P10, R15, R18, R20, R21, R38, A11, A13, A15, A22, A24).
 
 import { isAbsolute } from 'node:path';
 import {
@@ -19,6 +19,7 @@ import {
   applyReadDelivery,
   createAuditLogger,
   DEFAULT_DASHBOARD_BASE_URL,
+  FOURTH_ITEM_REFUSAL,
   normalizeSearchDelivery,
   type AuditLogger,
 } from '../delivery/index.ts';
@@ -44,12 +45,7 @@ import {
   emptyManageResult,
   emptySearchResult,
 } from './empty.ts';
-import {
-  executePartialRead,
-  finalizeReadDelivery,
-  finalizeSecureAnswer,
-  restrictReadToAllowedUnits,
-} from './read-helpers.ts';
+import { finalizeReadDelivery, finalizeSecureAnswer, invokeVerbsRead } from './read-helpers.ts';
 import { createOwnerRuleEngine } from './rules.ts';
 import { mintCallerScope } from './scope.ts';
 import {
@@ -62,6 +58,7 @@ import {
 } from './turn.ts';
 
 export interface GateExtraDeps {
+  /** Used solely by `OwnerRuleEngine` (manage/rules); the gate reads through `verbs` only. */
   readonly store?: Store;
   readonly dataDir?: string;
   readonly importRoot?: string;
@@ -110,7 +107,6 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
     policy,
     limits,
     nowMs,
-    store,
     importRoot,
     approvals,
     caps,
@@ -163,34 +159,39 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
           denied_reason: decision.reason,
         };
       }
-      if (decision.kind === 'flow_private') {
-        const res = await verbs.read(
-          mintCallerScope(callerIdLabel(decision.asker.context), LEVEL_PRIVATE),
-          input,
-        );
-        if (res.status !== 'done') return res;
-        const jobPrompt = decisions.maybeCreateJobGrant(decision.asker, res.omitted_secure_count);
-        return finalizeReadDelivery({
-          ...readDeps,
-          context: decision.asker.context,
-          input,
-          result: jobPrompt ? { ...res, approval_required: jobPrompt } : res,
-          isOwnerTurn: decision.asker.permissions.directSend,
-          secureIds: [],
-          skipMarker: true,
-        });
+      if (
+        decision.kind !== 'flow_private' &&
+        decision.kind !== 'flow_secure' &&
+        decision.kind !== 'refuse_cap' &&
+        decision.kind !== 'needs_approval'
+      ) {
+        return { status: 'done', items: [], omitted_secure_count: 0 };
       }
+
+      const { context } = decision.asker;
+      const callerId = callerIdLabel(context);
+      const scope =
+        decision.kind === 'flow_secure'
+          ? mintCallerScope(
+              callerId,
+              LEVEL_SECURE,
+              context.is_secure_model_agent
+                ? 'secure-model agent read'
+                : 'owner-authorized secure read',
+              decision.secureUnits,
+            )
+          : mintCallerScope(callerId, LEVEL_PRIVATE);
+
+      // Step 3: one read carrying the gate's decision (Wall 2, Amendment 24).
+      const readOutcome = await invokeVerbsRead(verbs, scope, input);
+      if (readOutcome.status !== 'done') return readOutcome;
+
       if (decision.kind === 'refuse_cap' || decision.kind === 'needs_approval') {
-        const probeOutcome = await verbs.read(
-          mintCallerScope(callerIdLabel(decision.asker.context), LEVEL_PRIVATE),
-          input,
-        );
-        if (probeOutcome.status !== 'done') return probeOutcome;
         const delivered = applyReadDelivery({
           result: {
-            items: input.send_to_owner ? [] : probeOutcome.items,
-            messages: input.send_to_owner ? undefined : probeOutcome.messages,
-            omitted_secure_count: probeOutcome.omitted_secure_count,
+            ...readOutcome,
+            items: input.send_to_owner ? [] : readOutcome.items,
+            messages: input.send_to_owner ? undefined : readOutcome.messages,
             denied_reason: decision.kind === 'refuse_cap' ? decision.reason : undefined,
             approval_required: decision.kind === 'needs_approval' ? decision.prompt : undefined,
           },
@@ -203,61 +204,35 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
         });
         return { status: 'done', ...delivered.result };
       }
-      if (decision.kind !== 'flow_secure') {
-        return { status: 'done', items: [], omitted_secure_count: 0 };
-      }
 
-      const { context } = decision.asker;
-      const callerId = callerIdLabel(context);
-      const secureScope = mintCallerScope(
-        callerId,
-        LEVEL_SECURE,
-        context.is_secure_model_agent ? 'secure-model agent read' : 'owner-authorized secure read',
-      );
-      let readOutcome: Awaited<ReturnType<typeof verbs.read>>;
-      if (
-        !decision.skipCaps &&
-        decision.blockedUnits &&
-        decision.blockedUnits.size > 0 &&
-        decision.unitByItemId &&
-        decision.allowedUnits
-      ) {
-        const privateProbe = await verbs.read(mintCallerScope(callerId, LEVEL_PRIVATE), input);
-        if (privateProbe.status !== 'done') return privateProbe;
-        readOutcome = await executePartialRead({
-          verbs,
-          secureScope,
+      if (decision.kind === 'flow_private') {
+        const jobPrompt = decisions.maybeCreateJobGrant(
+          decision.asker,
+          readOutcome.omitted_secure_count,
+        );
+        return finalizeReadDelivery({
+          ...readDeps,
+          context,
           input,
-          probe: privateProbe,
-          unitByItemId: decision.unitByItemId,
-          allowedUnits: decision.allowedUnits,
+          result: jobPrompt ? { ...readOutcome, approval_required: jobPrompt } : readOutcome,
+          isOwnerTurn: decision.asker.permissions.directSend,
+          secureIds: [],
+          skipMarker: true,
         });
-      } else {
-        readOutcome = await verbs.read(secureScope, input);
       }
-      if (readOutcome.status !== 'done') return readOutcome;
 
-      const boundedResult =
-        !decision.skipCaps && decision.unitByItemId && decision.allowedUnits
-          ? restrictReadToAllowedUnits({
-              result: readOutcome,
-              unitByItemId: decision.unitByItemId,
-              allowedUnits: decision.allowedUnits,
-              fallbackConv: input.conversation_id ?? input.filter?.conversation_id ?? null,
-            })
-          : readOutcome;
-
+      const result = decision.capBlocked
+        ? { ...readOutcome, denied_reason: readOutcome.denied_reason ?? FOURTH_ITEM_REFUSAL }
+        : readOutcome;
       const secureIds = [
-        ...boundedResult.items.filter((i) => i.secure && i.text !== null).map((i) => i.item_id),
-        ...(boundedResult.messages ?? [])
-          .filter((m) => m.secure && m.text !== null)
-          .map((m) => m.item_id),
+        ...result.items.filter((i) => i.secure && i.text !== null).map((i) => i.item_id),
+        ...(result.messages ?? []).filter((m) => m.secure && m.text !== null).map((m) => m.item_id),
       ];
       return finalizeReadDelivery({
         ...readDeps,
         context,
         input,
-        result: boundedResult,
+        result,
         isOwnerTurn: decision.asker.permissions.directSend,
         secureIds,
         skipMarker: decision.skipMarker,

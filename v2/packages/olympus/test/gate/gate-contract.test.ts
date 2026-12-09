@@ -1,8 +1,9 @@
 // Contract tests for Gate (Amendments 9, 11, 13, 15), OwnerRuleWriter, standing jobs, caps, CLI, and Argus.
 
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen } from '../../../memory-core/conformance/store.ts';
 import {
@@ -618,5 +619,44 @@ describe('Approval units, absolute path checks, and Wall 1 structural invariants
     expect(() => createGateBundle({ ...base, dataDir: 'relative/data' })).toThrow(
       /dataDir.*absolute/i,
     );
+  });
+
+  test('Walls 1-3 structural invariants hold across gate/ source files', async () => {
+    const gateDir = fileURLToPath(new URL('../../src/gate/', import.meta.url));
+    const files = (await readdir(gateDir)).filter((name) => name.endsWith('.ts'));
+    const rawCallerReaders: string[] = [];
+    let elevatedScopeCalls = 0;
+    let verbsReadCalls = 0;
+    const forbiddenMatches: string[] = [];
+    const forbiddenTokens = [
+      'inspectSecureReadMetadata',
+      'executePartialRead',
+      'restrictReadToAllowedUnits',
+      'willSetRuleLower',
+      'willUndoLower',
+      'withRuleLock',
+      'upsertOwnerRule',
+      'deleteOwnerRule',
+      'undoOwnerRuleChange',
+      'store.getItem',
+      'store.getItems',
+      'store.getConversationWindow',
+      'store.listItems',
+    ];
+
+    for (const file of files) {
+      const text = await readFile(join(gateDir, file), 'utf8');
+      if (/\bcaller\.(token|turn|unlock)\b/.test(text)) rawCallerReaders.push(file);
+      elevatedScopeCalls += (text.match(/\bcreateElevatedReadScope\(/g) ?? []).length;
+      verbsReadCalls += (text.match(/\bverbs\.read\(/g) ?? []).length;
+      for (const token of forbiddenTokens) {
+        if (text.includes(token)) forbiddenMatches.push(`${file}:${token}`);
+      }
+    }
+
+    expect(rawCallerReaders).toEqual(['turn.ts']);
+    expect(elevatedScopeCalls).toBe(1);
+    expect(verbsReadCalls).toBe(1);
+    expect(forbiddenMatches).toEqual([]);
   });
 });

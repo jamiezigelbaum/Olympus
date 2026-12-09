@@ -19,13 +19,13 @@ interface DeliverableUnit {
   readonly text: string;
 }
 
-function formatDateIso(ts: number | null): string {
-  return ts !== null && Number.isFinite(ts) ? new Date(ts).toISOString() : 'unknown date';
-}
+const ATTACHMENT_FILENAME_STEM_MAX = 80; // number-ok: safe cross-platform attachment filename stem length
 
-function formatPartHeader(unit: DeliverableUnit, index: number, total: number): string {
-  return `${unit.title} | ${unit.sender} | ${unit.dateIso} | part ${index} of ${total}`;
-}
+const formatDateIso = (ts: number | null): string =>
+  ts !== null && Number.isFinite(ts) ? new Date(ts).toISOString() : 'unknown date';
+
+const formatPartHeader = (unit: DeliverableUnit, index: number, total: number): string =>
+  `${unit.title} | ${unit.sender} | ${unit.dateIso} | part ${index} of ${total}`;
 
 function findParagraphOrMessageBoundary(text: string, maxChars: number): number | null {
   if (text.length <= maxChars) return text.length;
@@ -52,8 +52,6 @@ function splitExactText(unit: DeliverableUnit, maxPartChars: number): readonly s
   return slices;
 }
 
-const ATTACHMENT_FILENAME_STEM_MAX = 80; // number-ok: safe cross-platform attachment filename stem length
-
 /**
  * Produces a safe `.txt` attachment filename from an untrusted item title (Amendment 22).
  * Removes path separators, dots, control characters, and bounds length; never reaches a model.
@@ -69,28 +67,23 @@ export function sanitizeAttachmentFilename(title: string): string {
 
 /** Collects raw text units identically from either `items` or `messages` (never `formatted_line`). */
 function collectDeliverableUnits(result: ReadResult): readonly DeliverableUnit[] {
-  const units: DeliverableUnit[] = [];
-  for (const item of result.items) {
-    if (item.text === null) continue;
-    units.push({
+  const fromItems = result.items
+    .filter((item): item is ReadItemPayload & { readonly text: string } => item.text !== null)
+    .map((item) => ({
       title: item.title ?? item.item_id,
       sender: item.sender?.display_name ?? 'Unknown sender',
       dateIso: formatDateIso(item.authored_at ?? item.saved_at),
       text: item.text,
-    });
-  }
-  if (units.length === 0 && result.messages && result.messages.length > 0) {
-    for (const msg of result.messages) {
-      if (msg.text === null) continue;
-      units.push({
-        title: msg.item_id,
-        sender: msg.sender.display_name,
-        dateIso: formatDateIso(msg.timestamp_ms),
-        text: msg.text,
-      });
-    }
-  }
-  return units;
+    }));
+  if (fromItems.length > 0 || !result.messages) return fromItems;
+  return result.messages
+    .filter((msg): msg is FormattedMessage & { readonly text: string } => msg.text !== null)
+    .map((msg) => ({
+      title: msg.item_id,
+      sender: msg.sender.display_name,
+      dateIso: formatDateIso(msg.timestamp_ms),
+      text: msg.text,
+    }));
 }
 
 export function buildDirectSendHandoff(params: {
@@ -113,9 +106,7 @@ export function buildDirectSendHandoff(params: {
       mustAttach = true;
       continue;
     }
-    for (const slice of unitSlices) {
-      slices.push({ unit, slice });
-    }
+    for (const slice of unitSlices) slices.push({ unit, slice });
   }
 
   const deliveryId = params.deliveryId ?? `dlv_${randomUUID()}`;
@@ -185,14 +176,10 @@ function formatVerbatimRaw(
           start_char: entry.start_char,
           end_char: entry.end_char,
         }));
-  if (entry.text === null) {
-    return { text: null, totalChars: 0, truncated: false, exactUrl };
-  }
+  if (entry.text === null) return { text: null, totalChars: 0, truncated: false, exactUrl };
   const totalChars = entry.text.length;
-  if (totalChars > limits.TOOL_RESULT_VERBATIM_MAX_CHARS) {
-    return { text: null, totalChars, truncated: true, exactUrl };
-  }
-  return { text: entry.text, totalChars, truncated: false, exactUrl };
+  const truncated = totalChars > limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
+  return { text: truncated ? null : entry.text, totalChars, truncated, exactUrl };
 }
 
 function applyVerbatimItem(
@@ -200,23 +187,14 @@ function applyVerbatimItem(
   limits: Limits,
   baseUrl: string,
 ): ReadItemPayload {
-  const formatted = formatVerbatimRaw(item, limits, baseUrl);
-  if (formatted.truncated) {
-    return {
-      ...item,
-      verbatim: true,
-      text: null,
-      total_chars: formatted.totalChars,
-      omitted_reason: 'truncated_to_link',
-      exact_text_url: formatted.exactUrl,
-    };
-  }
+  const f = formatVerbatimRaw(item, limits, baseUrl);
   return {
     ...item,
     verbatim: true,
-    text: formatted.text,
-    total_chars: item.text === null ? item.total_chars : formatted.totalChars,
-    exact_text_url: formatted.exactUrl,
+    text: f.text,
+    total_chars: item.text === null ? item.total_chars : f.totalChars,
+    ...(f.truncated ? { omitted_reason: 'truncated_to_link' as const } : {}),
+    exact_text_url: f.exactUrl,
   };
 }
 
@@ -225,7 +203,7 @@ function applyVerbatimMessage(
   limits: Limits,
   baseUrl: string,
 ): DeliveredMessage {
-  const formatted = formatVerbatimRaw(
+  const f = formatVerbatimRaw(
     {
       item_id: msg.item_id,
       text: msg.text,
@@ -236,22 +214,13 @@ function applyVerbatimMessage(
     limits,
     baseUrl,
   );
-  if (formatted.truncated) {
-    return {
-      ...msg,
-      text: null,
-      formatted_line: null,
-      verbatim: true,
-      total_chars: formatted.totalChars,
-      exact_text_url: formatted.exactUrl,
-    };
-  }
   return {
     ...msg,
-    text: formatted.text,
+    text: f.text,
+    ...(f.truncated ? { formatted_line: null } : {}),
     verbatim: true,
-    total_chars: formatted.totalChars,
-    exact_text_url: formatted.exactUrl,
+    total_chars: f.totalChars,
+    exact_text_url: f.exactUrl,
   };
 }
 
@@ -274,51 +243,29 @@ export interface ReadDeliveryOutcome {
 export function applyReadDelivery(options: ReadDeliveryOptions): ReadDeliveryOutcome {
   const { result, sendToOwner, supportsDirectSend, ownerDirectSendTarget, limits } = options;
   if (sendToOwner && supportsDirectSend) {
-    if (!options.isOwnerTurn) {
-      return {
-        result: {
-          ...result,
-          items: [],
-          messages: undefined,
-          denied_reason: 'Direct send requires an owner turn.',
-        },
-        directSendChars: 0,
-      };
-    }
+    const deny = (reason: string): ReadDeliveryOutcome => ({
+      result: { ...result, items: [], messages: undefined, denied_reason: reason },
+      directSendChars: 0,
+    });
+    if (!options.isOwnerTurn) return deny('Direct send requires an owner turn.');
     const target = ownerDirectSendTarget?.trim() ?? '';
-    if (!target) {
-      return {
-        result: {
-          ...result,
-          items: [],
-          messages: undefined,
-          denied_reason: MISSING_OWNER_TARGET_REASON,
-        },
-        directSendChars: 0,
-      };
-    }
+    if (!target) return deny(MISSING_OWNER_TARGET_REASON);
+
     const handoff = buildDirectSendHandoff({ result, ownerTarget: target, limits });
+    const base = {
+      items: [] as readonly ReadItemPayload[],
+      omitted_secure_count: result.omitted_secure_count,
+      secure_marker: result.secure_marker,
+      denied_reason: result.denied_reason,
+    };
     if (!handoff) {
       return {
-        result: {
-          items: [],
-          omitted_secure_count: result.omitted_secure_count,
-          secure_marker: result.secure_marker,
-          approval_required: result.approval_required,
-          denied_reason: result.denied_reason,
-        },
+        result: { ...base, approval_required: result.approval_required },
         directSendChars: 0,
       };
     }
     return {
-      result: {
-        items: [],
-        direct_send: handoff.receipt,
-        direct_send_handoff: handoff,
-        omitted_secure_count: result.omitted_secure_count,
-        secure_marker: result.secure_marker,
-        denied_reason: result.denied_reason,
-      },
+      result: { ...base, direct_send: handoff.receipt, direct_send_handoff: handoff },
       directSendChars: handoff.receipt.chars,
     };
   }
@@ -336,9 +283,5 @@ export function applyReadDelivery(options: ReadDeliveryOptions): ReadDeliveryOut
     ...(messages !== undefined ? { messages } : {}),
     ...(verbatimInstruction !== undefined ? { verbatim_instruction: verbatimInstruction } : {}),
   };
-  return {
-    result: deliveredResult,
-    directSendChars: 0,
-    verbatimInstruction,
-  };
+  return { result: deliveredResult, directSendChars: 0, verbatimInstruction };
 }

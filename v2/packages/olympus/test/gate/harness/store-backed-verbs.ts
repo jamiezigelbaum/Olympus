@@ -4,8 +4,10 @@ import {
   assertMintedReadScope,
   LEVEL_PRIVATE,
   LEVEL_SECURE,
+  secureUnitKey,
   type ReadItemPayload,
   type ScopedItem,
+  type SecureUnitRef,
   type Verbs,
   type VerbsDeps,
 } from '../../../../memory-core/src/index.ts';
@@ -29,24 +31,30 @@ export function createLocalFallbackVerbs(deps: VerbsDeps): Verbs {
         };
       }
       if (kind === 'conversations') {
-        const conversations = await store.listConversations(scope, {
+        const res = await store.listConversations(scope, {
           filter: input,
           limit: input.limit ?? limits.LIST_DEFAULT_LIMIT,
         });
         return {
           status: 'done',
           kind,
-          conversations,
-          total_matching: conversations.length,
-          next_cursor: null,
+          conversations: res.conversations,
+          total_matching: res.total_matching,
+          next_cursor: res.next_cursor,
         };
       }
       if (kind === 'folders') {
-        const folders = await store.listFolders(scope, {
+        const res = await store.listFolders(scope, {
           filter: input,
           limit: input.limit ?? limits.LIST_DEFAULT_LIMIT,
         });
-        return { status: 'done', kind, folders, total_matching: folders.length, next_cursor: null };
+        return {
+          status: 'done',
+          kind,
+          folders: res.folders,
+          total_matching: res.total_matching,
+          next_cursor: res.next_cursor,
+        };
       }
       const listed = await store.listItems(scope, {
         filter: input,
@@ -87,7 +95,7 @@ export function createLocalFallbackVerbs(deps: VerbsDeps): Verbs {
       };
     },
 
-    async read(scope, input) {
+    async read(scope, input, options) {
       assertMintedReadScope(scope);
       let rows: readonly ScopedItem[] = [];
       if (input.item_ids && input.item_ids.length > 0) {
@@ -107,6 +115,27 @@ export function createLocalFallbackVerbs(deps: VerbsDeps): Verbs {
           limit: limits.READ_DEFAULT_WINDOW_MESSAGES,
         });
         rows = listed.items;
+      }
+
+      if (options?.probe) {
+        const seen = new Set<string>();
+        const secureUnits: SecureUnitRef[] = [];
+        let omittedSecure = 0;
+        for (const row of rows) {
+          if (!row.content_withheld && row.tier <= LEVEL_PRIVATE) continue;
+          omittedSecure += 1;
+          const unit = secureUnitKey({ id: row.id, conversation_id: row.conversation_id });
+          if (seen.has(unit)) continue;
+          seen.add(unit);
+          const isChat = row.conversation_id !== null && row.conversation_id.length > 0;
+          secureUnits.push({ unit, title: isChat ? row.conversation_title : row.title });
+        }
+        return {
+          status: 'done',
+          items: [],
+          omitted_secure_count: omittedSecure,
+          secure_units: secureUnits,
+        };
       }
 
       let omittedSecure = 0;

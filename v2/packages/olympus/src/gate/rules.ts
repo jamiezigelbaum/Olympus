@@ -1,7 +1,6 @@
-// OwnerRuleWriter and privacy/undo ManageExecutor with Wall 2 serialized check-and-write (A.5, A.7, A9).
+// OwnerRuleWriter and privacy/undo ManageExecutor backed by Store atomic rule methods (A.5, A.7, A9, A24, Wall 3).
 
 import {
-  isLevel,
   LEVEL_PRIVATE,
   LEVEL_SECRET,
   LEVEL_SECURE,
@@ -10,7 +9,6 @@ import {
   type Level,
   type OwnerRuleOrigin,
   type Store,
-  type UpsertOwnerRuleInput,
 } from '@olympus/memory-core';
 import {
   EngineApiError,
@@ -43,65 +41,45 @@ function isOwnerTurnCaller(caller: CallerContext): boolean {
   );
 }
 
-function extractRuleTier(json: string): { readonly known: boolean; readonly tier: Level | null } {
-  try {
-    const parsed = JSON.parse(json) as unknown;
-    if (parsed === null || parsed === undefined) return { known: true, tier: null };
-    if (typeof parsed !== 'object') return { known: false, tier: null };
-    const obj = parsed as Record<string, unknown>;
-    const ruleObj =
-      obj['rule'] && typeof obj['rule'] === 'object'
-        ? (obj['rule'] as Record<string, unknown>)
-        : obj;
-    if (ruleObj['rule_kind'] !== undefined && ruleObj['rule_kind'] !== 'tier') {
-      return { known: true, tier: null };
-    }
-    const tier = ruleObj['tier'];
-    if (tier === null || tier === undefined) return { known: true, tier: null };
-    return isLevel(tier) ? { known: true, tier } : { known: false, tier: null };
-  } catch {
-    return { known: false, tier: null };
-  }
-}
-
-function willUndoLower(beforeJson: string, afterJson: string): boolean {
-  const before = extractRuleTier(beforeJson);
-  const after = extractRuleTier(afterJson);
-  if (!before.known || !after.known) return true;
-  if (before.tier === LEVEL_PRIVATE && after.tier !== LEVEL_PRIVATE) return true;
-  return (
-    after.tier !== null &&
-    after.tier > LEVEL_PRIVATE &&
-    (before.tier === null || before.tier < after.tier)
-  );
-}
-
 function isOwnerSelectableLevel(level: unknown): level is Level {
   return level === LEVEL_PRIVATE || level === LEVEL_SECURE || level === LEVEL_SECRET;
 }
 
-async function willSetRuleLower(store: Store, rule: UpsertOwnerRuleInput): Promise<boolean> {
-  if (rule.rule_kind !== 'tier') return false;
-  if (rule.tier === undefined || rule.tier === null || !isOwnerSelectableLevel(rule.tier)) {
-    throw new EngineApiError(
-      'bad_request',
-      'Tier rule requires a valid privacy level (0, 10, 30).',
-    );
+function tapPromptForChange(change: OwnerRuleChange): {
+  readonly summary: string;
+  readonly metadata: Readonly<Record<string, unknown>>;
+} {
+  if (change.kind === 'set_rule') {
+    return {
+      summary:
+        change.summary ??
+        `Lower privacy level of ${change.rule.target_kind} ${change.rule.target_id}`,
+      metadata: {
+        target_kind: change.rule.target_kind,
+        target_id: change.rule.target_id,
+        level: change.rule.tier,
+      },
+    };
   }
-  if (rule.tier === LEVEL_PRIVATE) return true;
-  const existing = await store.listOwnerRules({
-    target_kind: rule.target_kind,
-    target_id: rule.target_id,
-    rule_kind: 'tier',
-  });
-  return existing.some((row) => row.tier !== null && row.tier > rule.tier!);
+  if (change.kind === 'delete_rule') {
+    return {
+      summary: change.summary ?? `Remove rule ${change.rule_id}`,
+      metadata: { rule_id: change.rule_id },
+    };
+  }
+  return {
+    summary:
+      change.summary ??
+      (change.change_id ? `Undo change ${change.change_id}` : 'Undo latest privacy rule change'),
+    metadata: change.change_id ? { change_id: change.change_id } : {},
+  };
 }
 
 type RuleStepOutcome =
   | {
       readonly status: 'applied';
       readonly affected: number;
-      readonly changeId?: string;
+      readonly changeId: string;
       readonly ruleId?: string;
       readonly summary: string;
     }
@@ -125,101 +103,62 @@ export function createOwnerRuleEngine(params: {
 }): OwnerRuleEngine {
   const { store, approvals, nowMs } = params;
 
-  // Wall 2: serialize every owner-rule check and write through one queue inside gate/.
-  let ruleLock: Promise<unknown> = Promise.resolve();
-  const withRuleLock = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = ruleLock.then(fn, fn);
-    ruleLock = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
-  };
-
-  const runRuleChange = (
+  const runRuleChange = async (
     change: OwnerRuleChange,
     actor: ChangeActor,
     tap: TapProof,
     opLabel: string,
-  ): Promise<RuleStepOutcome> =>
-    withRuleLock(async (): Promise<RuleStepOutcome> => {
-      if (change.kind === 'set_rule') {
-        const lowers = await willSetRuleLower(store, change.rule);
-        if (lowers && tap !== 'given') {
-          return {
-            status: 'needs_tap',
-            summary:
-              change.summary ??
-              `Lower privacy level of ${change.rule.target_kind} ${change.rule.target_id}`,
-            metadata: {
-              target_kind: change.rule.target_kind,
-              target_id: change.rule.target_id,
-              level: change.rule.tier,
-            },
-          };
-        }
-        if (tap === 'check') return { status: 'no_tap_needed' };
-        const saved = await store.upsertOwnerRule({
-          ...change.rule,
-          change: change.rule.change ?? { actor, op: opLabel },
-        });
-        return {
-          status: 'applied',
-          affected: saved.affected_item_count,
-          changeId: saved.change_id,
-          ruleId: saved.rule.id,
-          summary: `Updated privacy rule for ${change.rule.target_kind} ${change.rule.target_id}.`,
-        };
-      }
+  ): Promise<RuleStepOutcome> => {
+    if (
+      change.kind === 'set_rule' &&
+      change.rule.rule_kind === 'tier' &&
+      !isOwnerSelectableLevel(change.rule.tier)
+    ) {
+      throw new EngineApiError(
+        'bad_request',
+        'Tier rule requires a valid privacy level (0, 10, 30).',
+      );
+    }
 
-      if (change.kind === 'delete_rule') {
-        const existing = (await store.listOwnerRules()).find((row) => row.id === change.rule_id);
-        if (!existing) return { status: 'not_found', summary: `Rule ${change.rule_id} not found.` };
-        const lowers =
-          existing.rule_kind === 'tier' && existing.tier !== null && existing.tier > LEVEL_PRIVATE;
-        if (lowers && tap !== 'given') {
-          return {
-            status: 'needs_tap',
-            summary: change.summary ?? `Remove rule ${change.rule_id}`,
-            metadata: { rule_id: change.rule_id },
-          };
-        }
-        if (tap === 'check') return { status: 'no_tap_needed' };
-        const deleted = await store.deleteOwnerRule(change.rule_id, { actor, op: opLabel });
-        return {
-          status: 'applied',
-          affected: deleted.affected_item_count,
-          changeId: deleted.change_id,
-          summary: `Removed rule ${change.rule_id}.`,
-        };
-      }
+    if (tap === 'check') {
+      const check = await store.checkOwnerRuleChange(change);
+      return check.found && check.lowers
+        ? { status: 'needs_tap', ...tapPromptForChange(change) }
+        : { status: 'no_tap_needed' };
+    }
 
-      const target = change.change_id
-        ? await store.getChange(change.change_id)
-        : await store.getLatestUndoableChange();
-      if (!target || target.undone_at !== null) {
-        return tap === 'check'
-          ? { status: 'no_tap_needed' }
-          : { status: 'not_found', summary: 'No undoable change found.' };
-      }
-      if (willUndoLower(target.before_json, target.after_json) && tap !== 'given') {
-        return {
-          status: 'needs_tap',
-          summary: change.summary ?? `Undo change ${target.id} (${target.op})`,
-          metadata: { change_id: target.id, op: target.op },
-        };
-      }
-      if (tap === 'check') return { status: 'no_tap_needed' };
-      const undone = await store.undoOwnerRuleChange(target.id, nowMs());
-      return {
-        status: 'applied',
-        affected: undone.affected_item_count,
-        changeId: undone.undone ? target.id : undefined,
-        summary: undone.undone
-          ? `Undid change ${target.id}.`
-          : `Change ${target.id} could not be undone.`,
-      };
+    const res = await store.applyOwnerRuleChange(change, {
+      tap,
+      actor,
+      op: opLabel,
+      nowMs: nowMs(),
     });
+    if (res.status === 'needs_tap') {
+      return { status: 'needs_tap', ...tapPromptForChange(change) };
+    }
+    if (res.status === 'not_found') {
+      return {
+        status: 'not_found',
+        summary:
+          change.kind === 'delete_rule'
+            ? `Rule ${change.rule_id} not found.`
+            : 'No undoable change found.',
+      };
+    }
+    const summary =
+      change.kind === 'set_rule'
+        ? `Updated privacy rule for ${change.rule.target_kind} ${change.rule.target_id}.`
+        : change.kind === 'delete_rule'
+          ? `Removed rule ${change.rule_id}.`
+          : `Undid change ${res.change_id}.`;
+    return {
+      status: 'applied',
+      affected: res.affected_item_count,
+      changeId: res.change_id,
+      ruleId: res.rule?.id,
+      summary,
+    };
+  };
 
   const executor: ManageExecutor = {
     handles(operation: ManageOperation): boolean {
@@ -257,8 +196,9 @@ export function createOwnerRuleEngine(params: {
         change = { kind: 'undo', change_id: operation.change_id };
         opLabel = 'undo';
       } else if (operation.action === 'privacy' && operation.op === 'remove_rule') {
-        if (!operation.rule_id)
+        if (!operation.rule_id) {
           throw new EngineApiError('bad_request', 'remove_rule requires rule_id.');
+        }
         change = { kind: 'delete_rule', rule_id: operation.rule_id };
         opLabel = 'remove_rule';
       } else if (operation.action === 'privacy') {
@@ -363,7 +303,7 @@ export function createOwnerRuleEngine(params: {
         return {
           status: 'applied',
           affected_item_count: step.affected,
-          change_id: step.changeId ?? '',
+          change_id: step.changeId,
         };
       }
       return { status: 'refused', reason: 'No rule change applied.' };

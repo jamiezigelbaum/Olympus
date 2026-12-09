@@ -1,10 +1,13 @@
 # Privacy Gate and Delivery (`gate/`, `delivery/`)
 
 The privacy gate (`gate/`) is the sole minter of `ReadScope` values above level 0 and the single
-authority that resolves who is asking (`whoAsks` + `ASKER_PERMISSIONS` in `turn.ts`), holds
-approvals, enforces per-turn caps, checks owner-tap operations, and validates `import_archive`
-paths. Delivery (`delivery/`) handles byte-exact direct-send handoffs, verbatim fallbacks,
-withheld-search notices, and the content-free audit log.
+authority that resolves who is asking (`whoAsks` + `ASKER_PERMISSIONS` in `turn.ts`), decides
+Secure read units from a metadata-only verb probe and enforces them in one unit-scoped read
+(`ReadScope.secureUnits`), delegates owner-rule checks and writes atomically to
+`Store.checkOwnerRuleChange` / `Store.applyOwnerRuleChange`, holds approvals, enforces per-turn
+caps, checks owner-tap operations, and validates `import_archive` paths. Delivery (`delivery/`)
+handles byte-exact direct-send handoffs, verbatim fallbacks, withheld-search notices, and the
+content-free audit log.
 
 ## Defaults and entry-point boundaries (Amendment 22)
 

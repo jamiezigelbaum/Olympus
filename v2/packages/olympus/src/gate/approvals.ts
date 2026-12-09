@@ -20,21 +20,14 @@ import type {
 } from '../engine/api-types.ts';
 
 function canonicalizeValue(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeValue(item));
-  }
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => canonicalizeValue(item));
   const out: Record<string, unknown> = {};
   const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
     a.localeCompare(b),
   );
   for (const [key, val] of entries) {
-    if (val === undefined) {
-      continue;
-    }
-    out[key] = canonicalizeValue(val);
+    if (val !== undefined) out[key] = canonicalizeValue(val);
   }
   return out;
 }
@@ -98,7 +91,6 @@ interface StoredApproval {
   readonly caller_label: string;
   readonly summary: string;
   readonly metadata: Readonly<Record<string, unknown>>;
-  readonly units?: readonly string[];
   readonly created_at: number;
   readonly expires_at: number;
   decided_at: number | null;
@@ -108,14 +100,7 @@ interface StoredApproval {
 
 function normalizeUnits(units: readonly string[] | undefined): readonly string[] | undefined {
   if (!units || units.length === 0) return undefined;
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const unit of units) {
-    if (typeof unit === 'string' && unit.length > 0 && !seen.has(unit)) {
-      seen.add(unit);
-      out.push(unit);
-    }
-  }
+  const out = Array.from(new Set(units.filter((u) => typeof u === 'string' && u.length > 0)));
   return out.length > 0 ? Object.freeze(out) : undefined;
 }
 
@@ -179,6 +164,7 @@ export function createApprovalStore(params: {
 }): ApprovalStore {
   const { limits, dashboardBaseUrl } = params;
   const records = new Map<string, StoredApproval>();
+  const byCallerHash = new Map<string, StoredApproval[]>();
 
   const refreshExpiry = (rec: StoredApproval, nowMs: number): void => {
     if (
@@ -187,6 +173,21 @@ export function createApprovalStore(params: {
     ) {
       rec.status = 'expired';
     }
+  };
+
+  const findRecord = (
+    callerKey: string,
+    requestHash: string,
+    nowMs: number,
+    match: (rec: StoredApproval) => boolean,
+  ): StoredApproval | null => {
+    const bucket = byCallerHash.get(`${callerKey}\0${requestHash}`);
+    if (!bucket) return null;
+    for (const rec of bucket) {
+      refreshExpiry(rec, nowMs);
+      if (match(rec)) return rec;
+    }
+    return null;
   };
 
   return {
@@ -200,21 +201,11 @@ export function createApprovalStore(params: {
       units,
       nowMs,
     }) {
-      for (const rec of records.values()) {
-        refreshExpiry(rec, nowMs);
-        if (
-          rec.caller_key === callerKey &&
-          rec.request_hash === requestHash &&
-          rec.status === 'pending'
-        ) {
-          return toPublicRecord(rec);
-        }
-      }
+      const existing = findRecord(callerKey, requestHash, nowMs, (r) => r.status === 'pending');
+      if (existing) return toPublicRecord(existing);
       const normalizedUnits = normalizeUnits(units);
       const storedMetadata: Record<string, unknown> = metadata ? { ...metadata } : {};
-      if (normalizedUnits !== undefined) {
-        storedMetadata['units'] = normalizedUnits;
-      }
+      if (normalizedUnits !== undefined) storedMetadata['units'] = normalizedUnits;
       const created: StoredApproval = {
         approval_id: `apr_${randomUUID()}`,
         kind,
@@ -224,59 +215,44 @@ export function createApprovalStore(params: {
         caller_label: callerLabel,
         summary,
         metadata: Object.freeze(storedMetadata),
-        units: normalizedUnits,
         created_at: nowMs,
         expires_at: nowMs + limits.APPROVAL_EXPIRY_MS,
         decided_at: null,
         consumed: false,
       };
       records.set(created.approval_id, created);
+      const bucketKey = `${callerKey}\0${requestHash}`;
+      const bucket = byCallerHash.get(bucketKey);
+      if (bucket) bucket.push(created);
+      else byCallerHash.set(bucketKey, [created]);
       return toPublicRecord(created);
     },
 
     findExistingPending(callerKey, requestHash, nowMs) {
-      for (const rec of records.values()) {
-        refreshExpiry(rec, nowMs);
-        if (
-          rec.caller_key === callerKey &&
-          rec.request_hash === requestHash &&
-          rec.status === 'pending'
-        ) {
-          return toPublicRecord(rec);
-        }
-      }
-      return null;
+      const rec = findRecord(callerKey, requestHash, nowMs, (r) => r.status === 'pending');
+      return rec ? toPublicRecord(rec) : null;
     },
 
     findApprovedUnconsumed(callerKey, requestHash, nowMs) {
-      for (const rec of records.values()) {
-        refreshExpiry(rec, nowMs);
-        if (
-          rec.caller_key === callerKey &&
-          rec.request_hash === requestHash &&
-          rec.status === 'approved' &&
-          !rec.consumed
-        ) {
-          return toPublicRecord(rec);
-        }
-      }
-      return null;
+      const rec = findRecord(
+        callerKey,
+        requestHash,
+        nowMs,
+        (r) => r.status === 'approved' && !r.consumed,
+      );
+      return rec ? toPublicRecord(rec) : null;
     },
 
     claimApproved(callerKey, requestHash, nowMs) {
-      for (const rec of records.values()) {
-        refreshExpiry(rec, nowMs);
-        if (
-          rec.caller_key === callerKey &&
-          rec.request_hash === requestHash &&
-          rec.status === 'approved' &&
-          !rec.consumed
-        ) {
-          rec.consumed = true;
-          return toPublicRecord(rec);
-        }
-      }
-      return null;
+      const rec = findRecord(
+        callerKey,
+        requestHash,
+        nowMs,
+        (r) => r.status === 'approved' && !r.consumed,
+      );
+      if (!rec) return null;
+      rec.consumed = true;
+      return toPublicRecord(rec);
     },
 
     list(nowMs) {
@@ -290,18 +266,14 @@ export function createApprovalStore(params: {
 
     get(approvalId, nowMs) {
       const rec = records.get(approvalId);
-      if (!rec) {
-        return null;
-      }
+      if (!rec) return null;
       refreshExpiry(rec, nowMs);
       return toPublicRecord(rec);
     },
 
     decide(approvalId, decision, channel, nowMs) {
       const rec = records.get(approvalId);
-      if (!rec) {
-        throw new EngineApiError('not_found', 'Approval request not found.');
-      }
+      if (!rec) throw new EngineApiError('not_found', 'Approval request not found.');
       refreshExpiry(rec, nowMs);
       if (rec.status === 'expired') {
         throw new EngineApiError('bad_request', 'Approval request has expired.');
@@ -315,22 +287,18 @@ export function createApprovalStore(params: {
       return toPublicRecord(rec);
     },
 
-    toPromptRef(record) {
-      return {
-        approval_id: record.approval_id,
-        approval_url: buildApprovalUrl(dashboardBaseUrl, record.approval_id),
-        expires_at: record.expires_at,
-        summary: record.summary,
-      };
-    },
+    toPromptRef: (record) => ({
+      approval_id: record.approval_id,
+      approval_url: buildApprovalUrl(dashboardBaseUrl, record.approval_id),
+      expires_at: record.expires_at,
+      summary: record.summary,
+    }),
 
     listNeedsYou(nowMs) {
       const items: NeedsYouItem[] = [];
       for (const rec of records.values()) {
         refreshExpiry(rec, nowMs);
-        if (rec.status !== 'pending') {
-          continue;
-        }
+        if (rec.status !== 'pending') continue;
         items.push({
           id: `needs_${rec.approval_id}`,
           kind: 'pending_approval',

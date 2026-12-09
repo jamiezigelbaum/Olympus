@@ -22,7 +22,6 @@ const OWNER_INTERACTIVE_KINDS = new Set<string>(['owner_dm', 'local_mcp', 'cli']
 const OTHER_PERSON_KINDS = new Set<string>(['group', 'channel']);
 
 export type AskerKind = 'nobody' | 'background' | 'owner_job' | 'owner_turn' | 'owner_at_dashboard';
-
 export type AgentTrust = 'private' | 'secure';
 export type ScopeRight = 'none' | 'private' | 'secure';
 export type ApprovalDecisionRight = 'none' | 'held_channel' | 'fresh_touch';
@@ -46,71 +45,26 @@ export interface AskerPermissions {
   readonly directSend: boolean;
 }
 
+const perm = (
+  browse: ScopeRight,
+  read: ScopeRight,
+  readCapped: boolean,
+  readFollowsSetting: boolean,
+  manage: boolean,
+  decide: ApprovalDecisionRight,
+  directSend: boolean,
+): AskerPermissions =>
+  Object.freeze({ browse, read, readCapped, readFollowsSetting, manage, decide, directSend });
+
 /** Single authoritative permissions table for every asker column (L12 step-back, Wall 1). */
 export const ASKER_PERMISSIONS: Readonly<Record<AskerColumn, AskerPermissions>> = Object.freeze({
-  nobody: Object.freeze({
-    browse: 'none',
-    read: 'none',
-    readCapped: false,
-    readFollowsSetting: false,
-    manage: false,
-    decide: 'none',
-    directSend: false,
-  }),
-  background: Object.freeze({
-    browse: 'private',
-    read: 'private',
-    readCapped: false,
-    readFollowsSetting: false,
-    manage: false,
-    decide: 'none',
-    directSend: false,
-  }),
-  owner_job_private: Object.freeze({
-    browse: 'private',
-    read: 'secure',
-    readCapped: true,
-    readFollowsSetting: false,
-    manage: false,
-    decide: 'none',
-    directSend: false,
-  }),
-  owner_turn_private: Object.freeze({
-    browse: 'private',
-    read: 'secure',
-    readCapped: true,
-    readFollowsSetting: true,
-    manage: true,
-    decide: 'held_channel',
-    directSend: true,
-  }),
-  owner_job_secure: Object.freeze({
-    browse: 'secure',
-    read: 'secure',
-    readCapped: false,
-    readFollowsSetting: false,
-    manage: false,
-    decide: 'none',
-    directSend: false,
-  }),
-  owner_turn_secure: Object.freeze({
-    browse: 'secure',
-    read: 'secure',
-    readCapped: false,
-    readFollowsSetting: false,
-    manage: true,
-    decide: 'held_channel',
-    directSend: true,
-  }),
-  owner_at_dashboard: Object.freeze({
-    browse: 'private',
-    read: 'private',
-    readCapped: false,
-    readFollowsSetting: false,
-    manage: true,
-    decide: 'fresh_touch',
-    directSend: false,
-  }),
+  nobody: perm('none', 'none', false, false, false, 'none', false),
+  background: perm('private', 'private', false, false, false, 'none', false),
+  owner_job_private: perm('private', 'secure', true, false, false, 'none', false),
+  owner_turn_private: perm('private', 'secure', true, true, true, 'held_channel', true),
+  owner_job_secure: perm('secure', 'secure', false, false, false, 'none', false),
+  owner_turn_secure: perm('secure', 'secure', false, false, true, 'held_channel', true),
+  owner_at_dashboard: perm('private', 'private', false, false, true, 'fresh_touch', false),
 });
 
 export interface Asker {
@@ -128,28 +82,24 @@ export interface Asker {
 }
 
 function sanitizeScheduledJob(raw: unknown): ScheduledJobContext | null {
-  if (raw === null || typeof raw !== 'object') {
-    return null;
-  }
-  const candidate = raw as { readonly job_id?: unknown; readonly instructions_hash?: unknown };
+  if (raw === null || typeof raw !== 'object') return null;
+  const { job_id, instructions_hash } = raw as {
+    readonly job_id?: unknown;
+    readonly instructions_hash?: unknown;
+  };
   if (
-    typeof candidate.job_id !== 'string' ||
-    candidate.job_id.trim().length === 0 ||
-    typeof candidate.instructions_hash !== 'string' ||
-    candidate.instructions_hash.trim().length === 0
+    typeof job_id !== 'string' ||
+    job_id.trim().length === 0 ||
+    typeof instructions_hash !== 'string' ||
+    instructions_hash.trim().length === 0
   ) {
     return null;
   }
-  return Object.freeze({
-    job_id: candidate.job_id,
-    instructions_hash: candidate.instructions_hash,
-  });
+  return Object.freeze({ job_id, instructions_hash });
 }
 
 function sanitizeSessionKind(raw: unknown): SessionKind | null {
-  if (typeof raw !== 'string') {
-    return null;
-  }
+  if (typeof raw !== 'string') return null;
   if (
     OWNER_INTERACTIVE_KINDS.has(raw) ||
     JOB_SESSION_KINDS.has(raw) ||
@@ -177,7 +127,6 @@ export function whoAsks(
   const dashboardUnlocked = unlock.unlocked === true;
   const turn: TurnFacts | null =
     callerTurn !== null ? callerTurn : isDashboardSurface ? null : (turnFromRequest ?? null);
-
   const scheduledJob = turn ? sanitizeScheduledJob(turn.scheduled_job) : null;
 
   let kind: AskerKind = 'nobody';
@@ -227,7 +176,6 @@ export function whoAsks(
     }
   }
 
-  const permissions = ASKER_PERMISSIONS[column];
   const sessionKind: SessionKind =
     kind === 'owner_at_dashboard'
       ? 'dashboard'
@@ -265,7 +213,7 @@ export function whoAsks(
     kind,
     agent,
     freshTouch,
-    permissions,
+    permissions: ASKER_PERMISSIONS[column],
     context,
     callerLabel: token.label,
     tokenId: token.id,

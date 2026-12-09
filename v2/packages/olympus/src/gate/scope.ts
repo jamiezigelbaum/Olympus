@@ -1,21 +1,27 @@
-// Sole ReadScope minter above level 0 (CI rule 3, freeze review D, Amendment 11).
+// Sole ReadScope minter above level 0 (CI rule 3, freeze review D, Amendments 11 & 24).
 
 import {
   createElevatedReadScope,
   createPrivateReadScope,
   LEVEL_PRIVATE,
   LEVEL_SECURE,
+  type ReadonlySecureUnits,
   type ReadScope,
 } from '@olympus/memory-core';
 
 export type GateScopeLevel = typeof LEVEL_PRIVATE | typeof LEVEL_SECURE;
 
 /** Single call site for `createElevatedReadScope` across the entire codebase. */
-function mintElevatedScope(callerId: string, reason: string): ReadScope {
+function mintElevatedScope(
+  callerId: string,
+  reason: string,
+  secureUnits?: ReadonlySecureUnits,
+): ReadScope {
   return createElevatedReadScope({
     maxLevel: LEVEL_SECURE,
     callerId,
     reason,
+    ...(secureUnits !== undefined ? { secureUnits } : {}),
   });
 }
 
@@ -27,6 +33,7 @@ export function mintCallerScope(
   callerId: string,
   level: GateScopeLevel,
   reason?: string,
+  secureUnits?: ReadonlySecureUnits,
 ): ReadScope {
   if (level === LEVEL_PRIVATE) {
     return createPrivateReadScope(callerId);
@@ -35,6 +42,7 @@ export function mintCallerScope(
     return mintElevatedScope(
       callerId,
       reason && reason.trim().length > 0 ? reason : 'authorized secure read',
+      secureUnits,
     );
   }
   throw new Error(`Refused to mint ReadScope for unsupported level: ${String(level)}`);
