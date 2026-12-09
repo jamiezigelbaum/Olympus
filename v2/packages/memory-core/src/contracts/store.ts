@@ -396,6 +396,7 @@ export interface Store {
    *     and only when the name handed in is not blank and its source stands equal or higher in
    *     `IDENTITY_NAME_SOURCE_ORDER`. Otherwise both stay. An identity's name never drops in
    *     source or to blank.
+   *     An identity with no name is held with source raw, whatever source was handed in.
    *   - A person's name is worked out, never handed in. For a person who is not the owner, the
    *     same write that writes one of the person's identities, or joins two people, sets the
    *     person's `display_name` to the name of the person's named identity whose source stands
