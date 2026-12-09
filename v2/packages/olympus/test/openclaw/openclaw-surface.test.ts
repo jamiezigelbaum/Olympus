@@ -17,6 +17,7 @@ import {
 } from '@olympus/memory-core';
 import { runSurfaceClientConformance } from '@olympus/memory-core/conformance/surface-client';
 import { ENGINE_V1_ROUTES } from '../../src/engine/api-types.ts';
+import { ENGINE_DEFAULT_HOST, ENGINE_DEFAULT_PORT, ENV_PORT } from '../../src/install-defaults.ts';
 import { createToolTable } from '../../src/surfaces/tools.ts';
 import openClawPlugin, {
   ENGINE_UNAVAILABLE_MESSAGE,
@@ -563,14 +564,15 @@ describe('OpenClaw surface: call_id polling, Amendment 9 withheld search hits, e
   });
 
   test('engine down gives the exact same plain message across health and all five tools', async () => {
+    const defaultBaseUrl = `http://${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}`;
     const deadFetch: typeof fetch = async () => {
-      const err = new Error('connect ECONNREFUSED 127.0.0.1:28090');
+      const err = new Error(`connect ECONNREFUSED ${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}`);
       (err as { code?: string }).code = 'ECONNREFUSED';
       throw err;
     };
 
     const client = createOpenClawClient({
-      baseUrl: 'http://127.0.0.1:28090',
+      baseUrl: defaultBaseUrl,
       fetchImpl: deadFetch,
       limits: DEFAULT_LIMITS,
     });
@@ -581,7 +583,7 @@ describe('OpenClaw surface: call_id polling, Amendment 9 withheld search hits, e
 
     const host = createCodexRuntimeHost();
     createOpenClawPlugin({
-      baseUrl: 'http://127.0.0.1:28090',
+      baseUrl: defaultBaseUrl,
       fetchImpl: deadFetch,
     }).register(host.api);
     await host.startServices();
@@ -625,5 +627,57 @@ describe('OpenClaw surface: call_id polling, Amendment 9 withheld search hits, e
     expect(text).toContain('Secure, needs your approval');
     expect(text).toContain('three');
     expect(text).toContain('/approve');
+  });
+
+  test('Amendment 22: resolves default port 41900, honors OLYMPUS_PORT and explicit port, and rejects bad ports', async () => {
+    const seenUrls: string[] = [];
+    const probeFetch: typeof fetch = async (input) => {
+      seenUrls.push(String(input));
+      const err = new Error('connect ECONNREFUSED');
+      (err as { code?: string }).code = 'ECONNREFUSED';
+      throw err;
+    };
+    const baseFacts = { platform: 'darwin' as const, home: '/Users/fixture', env: {} };
+
+    const defaultHost = createCodexRuntimeHost();
+    createOpenClawPlugin({ fetchImpl: probeFetch, installFacts: baseFacts }).register(
+      defaultHost.api,
+    );
+    await defaultHost.startServices();
+    expect(seenUrls.at(-1)).toBe(
+      `http://${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}${ENGINE_V1_ROUTES.status}`,
+    );
+
+    const envHost = createCodexRuntimeHost();
+    createOpenClawPlugin({
+      fetchImpl: probeFetch,
+      installFacts: { ...baseFacts, env: { [ENV_PORT]: '42123' } },
+    }).register(envHost.api);
+    await envHost.startServices();
+    expect(seenUrls.at(-1)).toBe(`http://${ENGINE_DEFAULT_HOST}:42123${ENGINE_V1_ROUTES.status}`);
+
+    const explicitHost = createCodexRuntimeHost({ pluginConfig: { port: 42124 } });
+    createOpenClawPlugin({
+      fetchImpl: probeFetch,
+      installFacts: { ...baseFacts, env: { [ENV_PORT]: '42123' } },
+    }).register(explicitHost.api);
+    await explicitHost.startServices();
+    expect(seenUrls.at(-1)).toBe(`http://${ENGINE_DEFAULT_HOST}:42124${ENGINE_V1_ROUTES.status}`);
+
+    for (const badPort of [0, 65536, 'abc']) {
+      const badHost = createCodexRuntimeHost({ pluginConfig: { port: badPort } });
+      expect(() =>
+        createOpenClawPlugin({ fetchImpl: probeFetch, installFacts: baseFacts }).register(
+          badHost.api,
+        ),
+      ).toThrow();
+    }
+    const badEnvHost = createCodexRuntimeHost();
+    expect(() =>
+      createOpenClawPlugin({
+        fetchImpl: probeFetch,
+        installFacts: { ...baseFacts, env: { [ENV_PORT]: 'not-a-port' } },
+      }).register(badEnvHost.api),
+    ).toThrow();
   });
 });

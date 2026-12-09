@@ -6,9 +6,14 @@ import {
   type ApiErrorResponse,
   type StatusResponse,
 } from '../../engine/api-types.ts';
+import {
+  ENGINE_DEFAULT_HOST,
+  ENGINE_DEFAULT_PORT,
+  resolveInstall,
+  type InstallFacts,
+} from '../../install-defaults.ts';
 import type { OpenClawTransportOptions } from './types.ts';
 
-const DEFAULT_ENGINE_PORT = '28090';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const DIGITS_ONLY_RE = /^[0-9]+$/;
 
@@ -109,15 +114,7 @@ export function assertLoopbackBaseUrl(rawUrl: string): string {
 
 export function resolveLoopbackBaseUrl(explicit?: string): string {
   if (explicit !== undefined) return assertLoopbackBaseUrl(explicit.trim());
-  const port = process.env.OLYMPUS_PORT?.trim() || DEFAULT_ENGINE_PORT;
-  if (!DIGITS_ONLY_RE.test(port)) {
-    throw new EngineApiError({
-      code: 'forbidden',
-      status: 400,
-      message: 'OLYMPUS_PORT must be a numeric loopback port.',
-    });
-  }
-  return assertLoopbackBaseUrl(`http://127.0.0.1:${port}`);
+  return assertLoopbackBaseUrl(`http://${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}`);
 }
 
 /** Builds a frozen Limits object from StatusResponse.limits without touching DEFAULT_LIMITS. */
@@ -236,23 +233,37 @@ export async function transportJson<T>(
   return parsed as T;
 }
 
+function parseConfigPort(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'number') return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return DIGITS_ONLY_RE.test(trimmed) ? Number(trimmed) : Number.NaN;
+  }
+  return Number.NaN;
+}
+
 export function resolveTransportOptions(
   options: OpenClawTransportOptions,
   pluginConfig: unknown,
+  installFacts?: InstallFacts,
 ): OpenClawTransportOptions {
   const cfg =
     pluginConfig && typeof pluginConfig === 'object' && !Array.isArray(pluginConfig)
       ? (pluginConfig as Record<string, unknown>)
       : {};
   const cfgBase = typeof cfg.baseUrl === 'string' ? cfg.baseUrl.trim() || undefined : undefined;
-  const cfgPort =
-    typeof cfg.port === 'number' || typeof cfg.port === 'string' ? cfg.port : undefined;
+  const cfgPort = parseConfigPort(cfg.port);
   const cfgToken =
     typeof cfg.bearerToken === 'string' ? cfg.bearerToken.trim() || undefined : undefined;
-  const baseUrl =
-    options.baseUrl ??
-    cfgBase ??
-    (cfgPort !== undefined ? `http://127.0.0.1:${String(cfgPort)}` : undefined);
+  let baseUrl = options.baseUrl ?? cfgBase;
+  if (baseUrl === undefined && installFacts) {
+    const install = resolveInstall(cfgPort !== undefined ? { port: cfgPort } : {}, installFacts);
+    baseUrl = `http://${install.host}:${install.port}`;
+  } else if (baseUrl === undefined && cfgPort !== undefined) {
+    const install = resolveInstall({ port: cfgPort }, { platform: 'linux', home: '/', env: {} });
+    baseUrl = `http://${install.host}:${install.port}`;
+  }
   const bearerToken = options.bearerToken ?? cfgToken;
   return {
     ...(baseUrl !== undefined ? { baseUrl } : {}),

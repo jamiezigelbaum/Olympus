@@ -9,6 +9,7 @@ import { expect, makeTempDir, test } from '../../../../testkit.ts';
 import { ENGINE_V1_ROUTES } from '../../src/engine/api-types.ts';
 import openClawPlugin, {
   createOpenClawPlugin,
+  sanitizeAttachmentName,
   type OpenClawDurableSend,
 } from '../../src/surfaces/openclaw/index.ts';
 import { startFakeEngine } from './fake-engine.ts';
@@ -413,5 +414,77 @@ test('must-hold: send diagnostics never expose host text or targets', async () =
   expect(leaks).toEqual({});
   for (const code of failureCodes) {
     expect(code ?? '').toMatch(/^[a-z][a-z0-9_-]*$/i);
+  }
+});
+
+test('sanitizeAttachmentName handles path separators, dots, control chars, and 1000-char titles', () => {
+  const cases = [
+    ['../../etc/passwd', 'passwd.txt'],
+    ['a\\b\\..\\secret\\report.txt', 'report.txt'],
+    ['foo/bar/', 'bar.txt'],
+    ['///', 'olympus.txt'],
+    ['.', 'olympus.txt'],
+    ['..', 'olympus.txt'],
+    ['...', 'olympus.txt'],
+    ['....txt', 'olympus.txt'],
+    ['.hidden.txt', 'hidden.txt'],
+    ['a..b.txt', 'a_b.txt'],
+    ['bad\u0000name\nwith\r\t\u001b\u007fctrl.txt', 'badnamewithctrl.txt'],
+    ['\u0000\n\r\t\u001b', 'olympus.txt'],
+  ] as const;
+  for (const [raw, expected] of cases) {
+    const out = sanitizeAttachmentName(raw);
+    expect(out).toBe(expected);
+    expect(out).not.toMatch(/[/\\]|\.\.|[\u0000-\u001f\u007f-\u009f]/);
+  }
+  const longTitle = `${'TitleSegment'.repeat(90)}.txt`;
+  expect(longTitle.length).toBeGreaterThan(1000);
+  const capped = sanitizeAttachmentName(longTitle);
+  expect(capped.endsWith('.txt')).toBe(true);
+  expect(capped.length).toBeLessThanOrEqual(128);
+  expect(capped).toMatch(/^[A-Za-z0-9._-]+\.txt$/);
+});
+
+test('attachment filename and media-store throw diagnostics never reach the model or ack', async () => {
+  const canaryName = `../dir\\${'TITLE_CANARY_'.repeat(80)}\u0000\n..secret.txt`;
+  const hostileAttachment: DirectSendHandoff = {
+    ...attachment,
+    attachment: { filename: canaryName, mime_type: 'text/plain', content: fileText },
+  };
+  let receivedFilename: string | undefined;
+  const engine = await startFakeEngine({ directSendHandoff: hostileAttachment });
+  try {
+    const host = createCodexRuntimeHost({ pluginConfig: { baseUrl: engine.baseUrl } });
+    const api = {
+      ...host.api,
+      runtime: {
+        media: {
+          async saveMediaBuffer(
+            _buf: Buffer,
+            _ct?: string,
+            _sub?: string,
+            _max?: number,
+            originalFilename?: string,
+          ) {
+            receivedFilename = originalFilename;
+            throw new Error(`disk error for ${originalFilename} and ${canaryName}`);
+          },
+        },
+      },
+    };
+    openClawPlugin.register(api);
+    await host.startServices();
+    const result = await host.executeTool('olympus_read', input, OWNER_DM_CTX);
+    expect(receivedFilename).toBeDefined();
+    expect(receivedFilename!).toMatch(/^[A-Za-z0-9._-]+\.txt$/);
+    expect(receivedFilename!.length).toBeLessThanOrEqual(128);
+    expect(result.isError).toBe(true);
+    expect(engine.deliveryAcks[0]?.ack.status).toBe('failed');
+    expect(engine.deliveryAcks[0]?.ack.error).toBe('media_store_failed');
+    const serialized = JSON.stringify({ result, ack: engine.deliveryAcks[0]?.ack });
+    expect(serialized).not.toContain('TITLE_CANARY_');
+    expect(serialized).not.toContain(receivedFilename!);
+  } finally {
+    await engine.close();
   }
 });

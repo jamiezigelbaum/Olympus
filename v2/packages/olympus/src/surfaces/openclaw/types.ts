@@ -6,6 +6,7 @@ import type {
   OpenClawPluginToolContext,
 } from 'openclaw/plugin-sdk/core';
 import type { StatusResponse } from '../../engine/api-types.ts';
+import type { InstallFacts } from '../../install-defaults.ts';
 
 export type OpenClawDurableSend = typeof sendDurableMessageBatch;
 
@@ -141,4 +142,5 @@ export interface OpenClawPluginOptions extends OpenClawTransportOptions {
   readonly registry?: Pick<ConnectorRegistryView, 'listSourceIds'>;
   readonly initialStatus?: StatusResponse;
   readonly verifySecureModelSlots?: SecureModelSlotVerifier;
+  readonly installFacts?: InstallFacts;
 }

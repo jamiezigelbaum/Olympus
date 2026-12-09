@@ -3,6 +3,7 @@
 // the engine via checkApproval and carries only approval ids; execute awaits any in-flight
 // decision by host tool-call id and calls SurfaceClient directly.
 
+import { homedir } from 'node:os';
 import type {
   AnswerInput,
   ApprovalPromptRef,
@@ -16,6 +17,7 @@ import type {
   VerbOutcome,
 } from '@olympus/memory-core';
 import type { EngineReadResult, ManageOperation, StatusResponse } from '../../engine/api-types.ts';
+import type { InstallFacts } from '../../install-defaults.ts';
 import { createToolTable, type OlympusToolDefinition, type OlympusToolName } from '../tools.ts';
 import {
   ENGINE_UNAVAILABLE_MESSAGE,
@@ -162,6 +164,14 @@ function executeViaClient(
   );
 }
 
+function readAmbientInstallFacts(): InstallFacts {
+  return {
+    platform: process.platform === 'darwin' ? 'darwin' : 'linux',
+    home: homedir(),
+    env: process.env,
+  };
+}
+
 export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
   return {
     id: 'olympus',
@@ -170,7 +180,8 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
 
     register(hostApi: OpenClawPluginHostApi): void {
       const api = hostApi as OpenClawPluginApi;
-      const transportOpts = resolveTransportOptions(options, api.pluginConfig);
+      const installFacts = options.installFacts ?? readAmbientInstallFacts();
+      const transportOpts = resolveTransportOptions(options, api.pluginConfig, installFacts);
 
       const buildRuntime = (status: StatusResponse): SurfaceRuntime => {
         const limits = limitsFromStatusEntries(status.limits);
@@ -311,7 +322,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
               title: 'Olympus approval required',
               description:
                 `${approval.summary}\n\n${modelLine} Approve once to allow this call, ` +
-                'or deny to block it. If unanswered or denied, it stays under Needs you.',
+                'or deny to record a denial at once. If unanswered, it stays under Needs you.',
               severity: 'warning',
               timeoutMs: rt.limits.OPENCLAW_APPROVAL_CARD_WAIT_MS,
               allowedDecisions: ['allow-once', 'deny'],
