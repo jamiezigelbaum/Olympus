@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { CredentialStore, Store, SurfaceKind } from '@olympus/memory-core';
 import { EngineApiError, type Gate, type GateEngineDeps } from '../src/contracts.ts';
 import { type EngineDaemonConfig, startEngineDaemon } from '../src/engine/index.ts';
+import type { resolveInstall } from '../src/install-defaults.ts';
 import { createFakeEngineHarness, createTestWebAuthnVerifier } from './engine-test-helpers.ts';
 import { refusingGate, turn } from './engine-wall-fixture.ts';
 
@@ -92,6 +93,7 @@ export function startSecondStep(
     calls?: string[];
     observePush?: (source: string) => void;
     nowMs?: () => number;
+    install?: ReturnType<typeof resolveInstall>;
   } = {},
 ) {
   const { deps } = createFakeEngineHarness({ dataDir, credentials: options.credentials });
@@ -106,8 +108,7 @@ export function startSecondStep(
     recordMethods(ingest, 'ingest', options.calls);
   }
   return startEngineDaemon({
-    dataDir,
-    port: 0,
+    ...(options.install ?? { dataDir, port: 0 }),
     allowedOrigins: [origin],
     passkeyVerifier: createTestWebAuthnVerifier(),
     nowMs: options.nowMs,
