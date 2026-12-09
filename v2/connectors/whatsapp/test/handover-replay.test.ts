@@ -45,7 +45,7 @@ test('A failed remove replays identical batch bytes after the connector clock ad
       attempts += 1;
       if (attempts === 1) throw new Error('injected remove failure after emit');
     };
-    async function sync(nowMs: number) {
+    async function sync(nowMs: number, checkKnown = true) {
       const ctx = handoverContext(helper, beforeRemove).ctx;
       const batches: NormalizedBatch[] = [];
       const result = await createWhatsAppConnector()
@@ -53,7 +53,7 @@ test('A failed remove replays identical batch bytes after the connector clock ad
           ...ctx,
           nowMs: () => nowMs,
           getCursor: store.getCursor,
-          isKnownExternalId: store.isKnownExternalId,
+          isKnownExternalId: checkKnown ? store.isKnownExternalId : async () => false,
           async emit(batch) {
             const receipt = await store.emit(batch);
             batches.push(structuredClone(batch));
@@ -72,13 +72,18 @@ test('A failed remove replays identical batch bytes after the connector clock ad
     expect(await readdir(join(helper, handover))).not.toEqual([]);
     const before = await store.snapshot();
 
-    const replay = await sync(Date.parse('2026-12-09T12:00:00Z'));
+    // Uncommitted replay at a later clock emits identical batch bytes.
+    attempts = 0;
+    const uncommitted = await sync(Date.parse('2026-12-09T12:00:00Z'), false);
+    expect(uncommitted.batches.map((batch) => JSON.stringify(batch))).toEqual(
+      first.batches.map((batch) => JSON.stringify(batch)),
+    );
+
+    // Committed replay skips already-known plain messages, preserves the store, and drains the hand-over.
+    const replay = await sync(Date.parse('2026-12-09T12:00:00Z'), true);
 
     if ('error' in replay.result) throw replay.result.error;
     expect(replay.result.outcome).toBe('ok');
-    expect(replay.batches.map((batch) => JSON.stringify(batch))).toEqual(
-      first.batches.map((batch) => JSON.stringify(batch)),
-    );
     expect(await store.snapshot()).toEqual(before);
     expect((await readdir(join(helper, handover))).filter((n) => !n.startsWith('.'))).toEqual([]);
   });

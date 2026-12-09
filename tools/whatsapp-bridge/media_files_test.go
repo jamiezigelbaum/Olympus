@@ -249,10 +249,13 @@ func TestWaitingMediaDownloadsWhenRoomReturnsAndEmitsFollowUpWithoutKeys(t *test
 		t.Fatalf("initial waiting record = %#v, status = %#v", rec, status.receipt())
 	}
 
+	writer := newSpoolWriter(spool)
 	var emitted []spoolRecord
 	store.floor.onRoom = func() {
-		store.drainWaiting(context.Background(), func(r spoolRecord) {
+		store.drainWaiting(context.Background(), func(r spoolRecord) error {
+			writer.leaf = store.floor.leaf
 			emitted = append(emitted, r)
+			return writer.writeRecord(r)
 		})
 	}
 	free = testVolume
@@ -267,11 +270,6 @@ func TestWaitingMediaDownloadsWhenRoomReturnsAndEmitsFollowUpWithoutKeys(t *test
 	}
 	if !strings.HasPrefix(followUp.MediaPath, "spool/") {
 		t.Fatalf("follow-up media path %q is outside hand-over", followUp.MediaPath)
-	}
-	writer := newSpoolWriter(spool)
-	writer.leaf = store.floor.leaf
-	if err := writer.writeBatch([]spoolRecord{followUp}); err != nil {
-		t.Fatal(err)
 	}
 	gotBytes, err := os.ReadFile(filepath.Join(helper, followUp.MediaPath))
 	if err != nil || string(gotBytes) != "picture bytes" {
@@ -315,19 +313,21 @@ func TestWaitingMediaDrainsAtStartAcrossRestart(t *testing.T) {
 	restarted := newAudioMediaStore(helper, &streamingDownloader{chunk: []byte("audio bytes"), times: 1})
 	restarted.floor.space = spaceOf(&free, testVolume)
 	var emitted []spoolRecord
-	restarted.drainWaiting(context.Background(), func(r spoolRecord) { emitted = append(emitted, r) })
+	restarted.drainWaiting(context.Background(), func(r spoolRecord) error {
+		emitted = append(emitted, r)
+		return errors.New("publish refused before ready")
+	})
 	if len(emitted) != 1 || emitted[0].ID != "wait-restart-1" || emitted[0].DownloadStatus != "ok" {
 		t.Fatalf("restarted drain emitted = %#v", emitted)
 	}
 	if got := waitingRowCount(t, helper); got != 1 {
-		t.Fatalf("waiting row was retired before ready batch: %d rows", got)
+		t.Fatalf("waiting row was retired despite failed publish: %d rows", got)
 	}
 	writer := newSpoolWriter(filepath.Join(helper, spoolDirName))
-	writer.leaf = restarted.floor.leaf
-	writer.floor = restarted.floor
-	if err := writer.writeBatch(emitted); err != nil {
-		t.Fatal(err)
-	}
+	restarted.drainWaiting(context.Background(), func(r spoolRecord) error {
+		writer.leaf = restarted.floor.leaf
+		return writer.writeRecord(r)
+	})
 	if got := waitingRowCount(t, helper); got != 0 {
 		t.Fatalf("waiting list survived startup drain: %d rows", got)
 	}

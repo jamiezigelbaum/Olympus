@@ -165,6 +165,7 @@ export function normalizeRecordFile(bytes: Uint8Array, partId: string) {
   const items: M.NormalizedItem[] = [];
   const mediaPaths = new Set<string>();
   let skipped = 0;
+  let hasChatName = false;
 
   for (const evt of events) {
     const lp = nonEmpty(evt['media_path']);
@@ -194,6 +195,7 @@ export function normalizeRecordFile(bytes: Uint8Array, partId: string) {
     const kind: M.ConversationKind = isGrp(chat) ? 'group' : isChan(chat) ? 'channel' : 'dm';
     let entry = convMap.get(chat);
     if (evt['record_kind'] === 'chat_name') {
+      hasChatName = true;
       if (rawT !== undefined) {
         if (!entry) {
           const c0 = { external_id: chat, kind, title: rawT, last_item_at: at };
@@ -274,5 +276,5 @@ export function normalizeRecordFile(bytes: Uint8Array, partId: string) {
     participants: [...e.p.values()],
   });
   const conversations = [...convMap.values()].map(toConv);
-  return { conversations, items, mediaPaths: [...mediaPaths], skipped };
+  return { conversations, items, mediaPaths: [...mediaPaths], skipped, hasChatName };
 }

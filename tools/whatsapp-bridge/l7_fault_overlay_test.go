@@ -72,19 +72,28 @@ func l7BuildFaultBinary(t *testing.T) string {
 		var edits []edit
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Name.Name != "enqueueWait" || fn.Body == nil {
+			if !ok || fn.Name.Name != "writeBatch" || fn.Body == nil {
 				continue
 			}
 			for _, statement := range fn.Body.List {
-				send, ok := statement.(*ast.SendStmt)
+				expr, ok := statement.(*ast.ExprStmt)
 				if !ok {
 					continue
 				}
-				start, end := fset.Position(send.Pos()), fset.Position(send.End())
+				call, ok := expr.X.(*ast.CallExpr)
+				if !ok {
+					continue
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Lock" {
+					continue
+				}
+				start, end := fset.Position(statement.Pos()), fset.Position(statement.End())
 				site := fmt.Sprintf("%s:%d:%d/queue", name, start.Line, start.Column)
-				replacement := fmt.Sprintf("seventhQueueBoundary(%q, len(w.records), cap(w.records), false)\n%s\nseventhQueueBoundary(%q, len(w.records), cap(w.records), true)",
+				replacement := fmt.Sprintf("if seventhIsWorkerCaller() { seventhQueueBoundary(%q, 1, 1, false) }\n%s\nif seventhIsWorkerCaller() { seventhQueueBoundary(%q, 1, 1, true) }",
 					site, raw[start.Offset:end.Offset], site)
 				edits = append(edits, edit{start.Offset, end.Offset, replacement})
+				break
 			}
 		}
 		ast.Inspect(file, func(node ast.Node) bool {

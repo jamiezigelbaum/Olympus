@@ -13,11 +13,7 @@ import (
 )
 
 const (
-	// spoolRecordVersion distinguishes records emitted by this bridge (2) from
-	// older unversioned spools (absent / 1), so readers can tell "no quote /
-	// not forwarded / not an edit" from "not recorded".
 	spoolRecordVersion = 2
-
 	altSourceMessage   = "message"
 	altSourceBridgeMap = "bridge_map"
 )
@@ -26,9 +22,6 @@ type lidReverseLookup interface {
 	GetLIDForPN(ctx context.Context, pn types.JID) (types.JID, error)
 }
 
-// recordLookups holds the read-only local lookups used by buildSpoolRecord.
-// Live capture fills it from whatsmeow.Client; history sync chains an in-memory
-// overlay of the blob's PN<->LID mappings without touching the session store.
 type recordLookups struct {
 	contacts  contactLookup
 	lids      lidLookup
@@ -49,22 +42,14 @@ func lookupsFromClient(ctx context.Context, client providerClient, extraLIDs lid
 		}
 		return ""
 	}
-	l.contacts = client.Contacts()
-	l.lids = client.LIDs()
-	l.ownPN = client.OwnPN().ToNonAD()
-	l.ownLID = client.OwnLID().ToNonAD()
+	l.contacts, l.lids = client.Contacts(), client.LIDs()
+	l.ownPN, l.ownLID = client.OwnPN().ToNonAD(), client.OwnLID().ToNonAD()
 	return l
 }
 
 func (l recordLookups) isOwn(jid types.JID) bool {
 	j := jid.ToNonAD()
-	if j.User == "" {
-		return false
-	}
-	if l.ownLID.User != "" && j.User == l.ownLID.User && j.Server == l.ownLID.Server {
-		return true
-	}
-	return l.ownPN.User != "" && j.User == l.ownPN.User && j.Server == l.ownPN.Server
+	return j.User != "" && ((l.ownLID.User != "" && j == l.ownLID) || (l.ownPN.User != "" && j == l.ownPN))
 }
 
 func (l recordLookups) counterpart(ctx context.Context, jid types.JID) (types.JID, bool) {
@@ -85,15 +70,13 @@ func (l recordLookups) counterpart(ctx context.Context, jid types.JID) (types.JI
 			continue
 		}
 		if p.Server == types.HiddenUserServer {
-			pn, err := store.GetPNForLID(ctx, p)
-			if err != nil {
+			if pn, err := store.GetPNForLID(ctx, p); err != nil {
 				log.Printf("olympus-whatsapp-bridge: lookup PN for LID: %v", err)
 			} else if isCounterpartUserJID(p, pn) {
 				return pn.ToNonAD(), true
 			}
 		} else if rev, ok := store.(lidReverseLookup); ok {
-			lid, err := rev.GetLIDForPN(ctx, p)
-			if err != nil {
+			if lid, err := rev.GetLIDForPN(ctx, p); err != nil {
 				log.Printf("olympus-whatsapp-bridge: lookup LID for PN: %v", err)
 			} else if isCounterpartUserJID(p, lid) {
 				return lid.ToNonAD(), true
@@ -116,7 +99,6 @@ func (l recordLookups) chatName(ctx context.Context, chat types.JID) string {
 func (l recordLookups) savedName(ctx context.Context, sender types.JID) string {
 	return savedNameFromStores(ctx, l.contacts, l.combinedLIDs(), sender)
 }
-
 func (l recordLookups) mentionName(ctx context.Context, jid types.JID) string {
 	if l.isOwn(jid) {
 		return "you"
@@ -134,7 +116,6 @@ func (l recordLookups) mentionName(ctx context.Context, jid types.JID) string {
 	}
 	return ""
 }
-
 func (l recordLookups) combinedLIDs() lidLookup {
 	if l.lids != nil && l.extraLIDs != nil {
 		return chainedLIDLookup{primary: l.lids, fallback: l.extraLIDs}
@@ -145,10 +126,7 @@ func (l recordLookups) combinedLIDs() lidLookup {
 	return l.extraLIDs
 }
 
-type chainedLIDLookup struct {
-	primary  lidLookup
-	fallback lidLookup
-}
+type chainedLIDLookup struct{ primary, fallback lidLookup }
 
 func (c chainedLIDLookup) GetPNForLID(ctx context.Context, lid types.JID) (types.JID, error) {
 	if pn, err := c.primary.GetPNForLID(ctx, lid); err == nil && !pn.IsEmpty() {
@@ -157,10 +135,7 @@ func (c chainedLIDLookup) GetPNForLID(ctx context.Context, lid types.JID) (types
 	return c.fallback.GetPNForLID(ctx, lid)
 }
 
-type memoryLIDMap struct {
-	lidToPN map[types.JID]types.JID
-	pnToLID map[types.JID]types.JID
-}
+type memoryLIDMap struct{ lidToPN, pnToLID map[types.JID]types.JID }
 
 func (m *memoryLIDMap) add(a, b types.JID) {
 	na, nb := a.ToNonAD(), b.ToNonAD()
@@ -168,32 +143,23 @@ func (m *memoryLIDMap) add(a, b types.JID) {
 		return
 	}
 	if na.Server == types.HiddenUserServer {
-		m.lidToPN[na] = nb
-		m.pnToLID[nb] = na
+		m.lidToPN[na], m.pnToLID[nb] = nb, na
 	} else {
-		m.lidToPN[nb] = na
-		m.pnToLID[na] = nb
+		m.lidToPN[nb], m.pnToLID[na] = na, nb
 	}
 }
-
 func (m *memoryLIDMap) GetPNForLID(_ context.Context, lid types.JID) (types.JID, error) {
 	return m.lidToPN[lid.ToNonAD()], nil
 }
-
 func (m *memoryLIDMap) GetLIDForPN(_ context.Context, pn types.JID) (types.JID, error) {
 	return m.pnToLID[pn.ToNonAD()], nil
 }
 
-// historySyncLIDLookup builds a read-only in-memory LID<->PN index from one
-// HistorySync blob's PhoneNumberToLidMappings and 1:1 conversation headers.
 func historySyncLIDLookup(data *waHistorySync.HistorySync) lidLookup {
 	if data == nil {
 		return nil
 	}
-	m := &memoryLIDMap{
-		lidToPN: map[types.JID]types.JID{},
-		pnToLID: map[types.JID]types.JID{},
-	}
+	m := &memoryLIDMap{lidToPN: map[types.JID]types.JID{}, pnToLID: map[types.JID]types.JID{}}
 	for _, entry := range data.GetPhoneNumberToLidMappings() {
 		pn, err1 := types.ParseJID(entry.GetPnJID())
 		lid, err2 := types.ParseJID(entry.GetLidJID())
@@ -202,12 +168,10 @@ func historySyncLIDLookup(data *waHistorySync.HistorySync) lidLookup {
 		}
 	}
 	for _, conv := range data.GetConversations() {
-		chat, err := types.ParseJID(conv.GetID())
-		if err != nil || !isOneToOneUserJID(chat) {
-			continue
-		}
-		if alt := historyConversationAltJID(chat, conv); !alt.IsEmpty() {
-			m.add(chat, alt)
+		if chat, err := types.ParseJID(conv.GetID()); err == nil && isOneToOneUserJID(chat) {
+			if alt := historyConversationAltJID(chat, conv); !alt.IsEmpty() {
+				m.add(chat, alt)
+			}
 		}
 	}
 	if len(m.lidToPN) == 0 {
@@ -222,35 +186,30 @@ func historyConversationAltJID(chat types.JID, conv *waHistorySync.Conversation)
 	}
 	p := chat.ToNonAD()
 	for _, raw := range []string{conv.GetPnJID(), conv.GetLidJID()} {
-		if raw == "" {
-			continue
-		}
-		cand, err := types.ParseJID(raw)
-		if err == nil && isCounterpartUserJID(p, cand) {
-			return cand.ToNonAD()
+		if raw != "" {
+			if cand, err := types.ParseJID(raw); err == nil && isCounterpartUserJID(p, cand) {
+				return cand.ToNonAD()
+			}
 		}
 	}
 	return types.JID{}
 }
 
-// buildSpoolRecord is the ONE function that turns a whatsmeow *events.Message
-// into a spoolRecord, used by both live capture and history sync.
-func buildSpoolRecord(
-	ctx context.Context,
-	lookups recordLookups,
-	audioStore *audioMediaStore,
-	evt *events.Message,
-) (spoolRecord, bool) {
+func buildSpoolRecord(ctx context.Context, lookups recordLookups, audioStore *audioMediaStore, evt *events.Message) (spoolRecord, bool) {
+	if rec, ok, err := buildSpoolRecordStrict(ctx, lookups, audioStore, evt); err == nil {
+		return rec, ok
+	}
+	return spoolRecord{}, false
+}
+
+func buildSpoolRecordStrict(ctx context.Context, lookups recordLookups, audioStore *audioMediaStore, evt *events.Message) (spoolRecord, bool, error) {
 	if evt == nil {
-		return spoolRecord{}, false
+		return spoolRecord{}, false, nil
 	}
 	payloadMsg, editedTargetID, eventID, isEdit := unwrapEditPayload(evt)
-	if payloadMsg == nil {
-		return spoolRecord{}, false
-	}
 	text, mediaType, ok := classifyPayload(payloadMsg)
 	if !ok {
-		return spoolRecord{}, false
+		return spoolRecord{}, false, nil
 	}
 	if isEdit {
 		mediaType = ""
@@ -264,30 +223,28 @@ func buildSpoolRecord(
 			info.Sender = lookups.ownLID
 		}
 	}
+	savedName := ""
+	if !info.IsFromMe {
+		savedName = lookups.savedName(ctx, info.Sender)
+	}
 	rec := spoolRecord{
-		RecordVersion: spoolRecordVersion,
-		ID:            eventID,
-		ChatJID:       info.Chat.String(),
-		ChatName:      lookups.chatName(ctx, info.Chat),
-		SenderJID:     info.Sender.String(),
-		SenderName:    info.PushName,
-		FromMe:        info.IsFromMe,
-		SenderContactName: func() string {
-			if info.IsFromMe {
-				return ""
-			}
-			return lookups.savedName(ctx, info.Sender)
-		}(),
-		Timestamp: info.Timestamp.UTC().Format(time.RFC3339),
-		Text:      text,
-		Mentions:  mentions,
-		MediaType: mediaType,
+		RecordVersion:     spoolRecordVersion,
+		ID:                eventID,
+		ChatJID:           info.Chat.String(),
+		ChatName:          lookups.chatName(ctx, info.Chat),
+		SenderJID:         info.Sender.String(),
+		SenderName:        info.PushName,
+		FromMe:            info.IsFromMe,
+		SenderContactName: savedName,
+		Timestamp:         info.Timestamp.UTC().Format(time.RFC3339),
+		Text:              text,
+		Mentions:          mentions,
+		MediaType:         mediaType,
 	}
 	rec.SenderAltJID, rec.SenderAltSource = resolveSenderAlt(ctx, info, lookups)
 	rec.ChatAltJID, rec.ChatAltSource = resolveChatAlt(ctx, info, lookups)
 	if isEdit {
-		rec.MessageKind = "edit"
-		rec.EditedTargetID = editedTargetID
+		rec.MessageKind, rec.EditedTargetID = "edit", editedTargetID
 	}
 	ci := messageContextInfo(payloadMsg)
 	rec.applyQuote(ctx, info, ci, lookups)
@@ -295,98 +252,73 @@ func buildSpoolRecord(
 	rec.applyLinkPreview(payloadMsg.GetExtendedTextMessage())
 	if !isEdit {
 		rec.applyReaction(payloadMsg.GetReactionMessage())
-		var waitingMedia capturableMedia
-		var waitingSeconds uint32
+		var capStore *audioMediaStore
+		var media capturableMedia
+		var secs uint32
 		if audio := payloadMsg.GetAudioMessage(); audio != nil {
-			res := audioStore.capture(ctx, rec.ChatJID, rec.ID, audio)
+			capStore, media, secs = audioStore, audio, audio.GetSeconds()
+		} else if audioStore != nil {
+			switch {
+			case payloadMsg.GetImageMessage() != nil && audioStore.images != nil:
+				capStore, media = audioStore.images, payloadMsg.GetImageMessage()
+			case payloadMsg.GetVideoMessage() != nil && audioStore.video != nil:
+				v := payloadMsg.GetVideoMessage()
+				capStore, media, secs = audioStore.video, v, v.GetSeconds()
+			case payloadMsg.GetPtvMessage() != nil && audioStore.video != nil:
+				v := payloadMsg.GetPtvMessage()
+				capStore, media, secs = audioStore.video, v, v.GetSeconds()
+			}
+		}
+		if media != nil {
+			res := capStore.captureMedia(ctx, rec.ChatJID, rec.ID, media, secs)
 			rec.applyAudioCapture(res)
-			if res.DownloadStatus == mediaWaitingStatus {
-				waitingMedia, waitingSeconds = audio, audio.GetSeconds()
-			}
-		}
-		// Pictures and videos are saved too, whatever their size, so the
-		// extraction factory can read them as their message's media.
-		if audioStore != nil {
-			if image := payloadMsg.GetImageMessage(); image != nil && audioStore.images != nil {
-				res := audioStore.images.captureMedia(ctx, rec.ChatJID, rec.ID, image, 0)
-				rec.applyAudioCapture(res)
-				if res.DownloadStatus == mediaWaitingStatus {
-					waitingMedia, waitingSeconds = image, 0
-				}
-			} else if video := payloadMsg.GetVideoMessage(); video != nil && audioStore.video != nil {
-				res := audioStore.video.captureMedia(ctx, rec.ChatJID, rec.ID, video, video.GetSeconds())
-				rec.applyAudioCapture(res)
-				if res.DownloadStatus == mediaWaitingStatus {
-					waitingMedia, waitingSeconds = video, video.GetSeconds()
-				}
-			} else if note := payloadMsg.GetPtvMessage(); note != nil && audioStore.video != nil {
-				res := audioStore.video.captureMedia(ctx, rec.ChatJID, rec.ID, note, note.GetSeconds())
-				rec.applyAudioCapture(res)
-				if res.DownloadStatus == mediaWaitingStatus {
-					waitingMedia, waitingSeconds = note, note.GetSeconds()
-				}
-			}
-		}
-		if waitingMedia != nil && audioStore != nil && audioStore.floor != nil {
-			if err := audioStore.floor.addWaiting(waitingEntryFor(rec, waitingMedia, waitingSeconds)); err != nil {
-				log.Printf("olympus-whatsapp-bridge: persist waiting media entry: %v", err)
-				if audioStore.floor.status != nil {
+			if res.DownloadStatus == mediaWaitingStatus && audioStore != nil && audioStore.floor != nil {
+				if err := audioStore.floor.addWaiting(waitingEntryFor(rec, media, secs)); err != nil {
+					log.Print("olympus-whatsapp-bridge: waiting_media_insert_failed")
 					audioStore.floor.status.recordError()
+					return spoolRecord{}, false, err
 				}
-				return spoolRecord{}, false
 			}
 		}
 	}
-	return rec, true
+	return rec, true, nil
 }
 
-func resolveMessageMentionsWithLookups(
-	ctx context.Context,
-	lookups recordLookups,
-	msg *waE2E.Message,
-	text string,
-) (string, map[string]string) {
+func resolveMessageMentionsWithLookups(ctx context.Context, lookups recordLookups, msg *waE2E.Message, text string) (string, map[string]string) {
 	mentionedJIDs := mentionedJIDsFromMessage(msg)
 	if len(mentionedJIDs) == 0 || text == "" {
 		return text, nil
 	}
-	return resolveMentionsInText(text, mentionedJIDs, func(jid types.JID) string {
-		return lookups.mentionName(ctx, jid)
-	})
+	return resolveMentionsInText(text, mentionedJIDs, func(jid types.JID) string { return lookups.mentionName(ctx, jid) })
 }
 
-func unwrapEditPayload(evt *events.Message) (payload *waE2E.Message, targetID string, eventID string, isEdit bool) {
-	eventID = string(evt.Info.ID)
+func unwrapEditPayload(evt *events.Message) (*waE2E.Message, string, string, bool) {
+	eventID := string(evt.Info.ID)
 	if evt.SourceWebMsg != nil && evt.SourceWebMsg.GetKey().GetID() != "" {
 		eventID = evt.SourceWebMsg.GetKey().GetID()
 	}
-	if pm := editProtocolMessage(evt.Message); pm != nil {
-		target := sanitizePreviewField(pm.GetKey().GetID(), reactionTargetIDMaxBytes)
-		edited := pm.GetEditedMessage()
-		if target == "" || edited == nil {
-			return nil, "", eventID, true
-		}
-		return edited, target, eventID, true
-	}
-	if pm := editProtocolMessage(evt.RawMessage); pm != nil {
-		target := sanitizePreviewField(pm.GetKey().GetID(), reactionTargetIDMaxBytes)
-		edited := evt.Message
+	var rawTarget string
+	var edited *waE2E.Message
+	switch {
+	case editProtocolMessage(evt.Message) != nil:
+		pm := editProtocolMessage(evt.Message)
+		rawTarget, edited = pm.GetKey().GetID(), pm.GetEditedMessage()
+	case editProtocolMessage(evt.RawMessage) != nil:
+		pm := editProtocolMessage(evt.RawMessage)
+		rawTarget, edited = pm.GetKey().GetID(), evt.Message
 		if edited == nil {
 			edited = pm.GetEditedMessage()
 		}
-		if target == "" || edited == nil {
-			return nil, "", eventID, true
-		}
-		return edited, target, eventID, true
+	case evt.IsEdit:
+		rawTarget, edited = string(evt.Info.ID), evt.Message
+	default:
+		return evt.Message, "", string(evt.Info.ID), false
 	}
-	if evt.IsEdit {
-		target := sanitizePreviewField(string(evt.Info.ID), reactionTargetIDMaxBytes)
-		if target == "" || evt.Message == nil {
-			return nil, "", eventID, true
-		}
-		return evt.Message, target, eventID, true
+	target := sanitizePreviewField(rawTarget, reactionTargetIDMaxBytes)
+	if target == "" || edited == nil {
+		return nil, "", eventID, true
 	}
-	return evt.Message, "", string(evt.Info.ID), false
+	return edited, target, eventID, true
 }
 
 func editProtocolMessage(msg *waE2E.Message) *waE2E.ProtocolMessage {
@@ -402,8 +334,7 @@ func editProtocolMessage(msg *waE2E.Message) *waE2E.ProtocolMessage {
 	if inner := msg.GetEditedMessage().GetMessage(); inner != nil {
 		msg = inner
 	}
-	pm := msg.GetProtocolMessage()
-	if pm != nil && pm.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT {
+	if pm := msg.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT {
 		return pm
 	}
 	return nil
@@ -412,22 +343,13 @@ func editProtocolMessage(msg *waE2E.Message) *waE2E.ProtocolMessage {
 func isOneToOneUserJID(jid types.JID) bool {
 	return jid.User != "" && (jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer)
 }
-
 func isCounterpartUserJID(a, b types.JID) bool {
 	na, nb := a.ToNonAD(), b.ToNonAD()
-	if na.User == "" || nb.User == "" {
-		return false
-	}
-	return (na.Server == types.HiddenUserServer && nb.Server == types.DefaultUserServer) ||
-		(na.Server == types.DefaultUserServer && nb.Server == types.HiddenUserServer)
+	return na.User != "" && nb.User != "" &&
+		((na.Server == types.HiddenUserServer && nb.Server == types.DefaultUserServer) ||
+			(na.Server == types.DefaultUserServer && nb.Server == types.HiddenUserServer))
 }
-
-func resolveCounterpartJID(
-	ctx context.Context,
-	primary types.JID,
-	msgAlts []types.JID,
-	lookups recordLookups,
-) (string, string) {
+func resolveCounterpartJID(ctx context.Context, primary types.JID, msgAlts []types.JID, lookups recordLookups) (string, string) {
 	p := primary.ToNonAD()
 	if !isOneToOneUserJID(p) {
 		return "", ""
@@ -442,44 +364,43 @@ func resolveCounterpartJID(
 	}
 	return "", ""
 }
-
-func resolveSenderAlt(ctx context.Context, info types.MessageInfo, lookups recordLookups) (string, string) {
-	var msgAlts []types.JID
+func senderMsgAlts(info types.MessageInfo) []types.JID {
+	var alts []types.JID
 	if !info.SenderAlt.IsEmpty() {
-		msgAlts = append(msgAlts, info.SenderAlt)
+		alts = append(alts, info.SenderAlt)
 	}
 	if !info.IsFromMe && isOneToOneUserJID(info.Chat) {
-		msgAlts = append(msgAlts, info.Chat)
+		alts = append(alts, info.Chat)
 		if !info.RecipientAlt.IsEmpty() {
-			msgAlts = append(msgAlts, info.RecipientAlt)
+			alts = append(alts, info.RecipientAlt)
 		}
 	}
-	return resolveCounterpartJID(ctx, info.Sender, msgAlts, lookups)
+	return alts
 }
-
+func chatMsgAlts(info types.MessageInfo) []types.JID {
+	var alts []types.JID
+	if !info.RecipientAlt.IsEmpty() {
+		alts = append(alts, info.RecipientAlt)
+	}
+	if !info.IsFromMe {
+		alts = append(alts, info.Sender)
+		if !info.SenderAlt.IsEmpty() {
+			alts = append(alts, info.SenderAlt)
+		}
+	}
+	return alts
+}
+func resolveSenderAlt(ctx context.Context, info types.MessageInfo, lookups recordLookups) (string, string) {
+	return resolveCounterpartJID(ctx, info.Sender, senderMsgAlts(info), lookups)
+}
 func resolveChatAlt(ctx context.Context, info types.MessageInfo, lookups recordLookups) (string, string) {
 	if !isOneToOneUserJID(info.Chat) {
 		return "", ""
 	}
-	var msgAlts []types.JID
-	if !info.RecipientAlt.IsEmpty() {
-		msgAlts = append(msgAlts, info.RecipientAlt)
-	}
-	if !info.IsFromMe {
-		msgAlts = append(msgAlts, info.Sender)
-		if !info.SenderAlt.IsEmpty() {
-			msgAlts = append(msgAlts, info.SenderAlt)
-		}
-	}
-	return resolveCounterpartJID(ctx, info.Chat, msgAlts, lookups)
+	return resolveCounterpartJID(ctx, info.Chat, chatMsgAlts(info), lookups)
 }
 
-func (rec *spoolRecord) applyQuote(
-	ctx context.Context,
-	info types.MessageInfo,
-	ci *waE2E.ContextInfo,
-	lookups recordLookups,
-) {
+func (rec *spoolRecord) applyQuote(ctx context.Context, info types.MessageInfo, ci *waE2E.ContextInfo, lookups recordLookups) {
 	if ci == nil {
 		return
 	}
@@ -487,8 +408,6 @@ func (rec *spoolRecord) applyQuote(
 	if stanzaID == "" {
 		return
 	}
-	// Never read or emit ci.GetQuotedMessage(): a quoted Secure message must
-	// not ride inside a Private reply.
 	rec.QuotedMessageID = stanzaID
 	rawAuthor := strings.TrimSpace(ci.GetParticipant())
 	if rawAuthor == "" {
@@ -502,25 +421,9 @@ func (rec *spoolRecord) applyQuote(
 	rec.QuotedAuthorJID = author.String()
 	var msgAlts []types.JID
 	if author == info.Sender.ToNonAD() {
-		if !info.SenderAlt.IsEmpty() {
-			msgAlts = append(msgAlts, info.SenderAlt)
-		}
-		if !info.IsFromMe && isOneToOneUserJID(info.Chat) {
-			msgAlts = append(msgAlts, info.Chat)
-			if !info.RecipientAlt.IsEmpty() {
-				msgAlts = append(msgAlts, info.RecipientAlt)
-			}
-		}
+		msgAlts = senderMsgAlts(info)
 	} else if isOneToOneUserJID(info.Chat) && author == info.Chat.ToNonAD() {
-		if !info.RecipientAlt.IsEmpty() {
-			msgAlts = append(msgAlts, info.RecipientAlt)
-		}
-		if !info.IsFromMe {
-			msgAlts = append(msgAlts, info.Sender)
-			if !info.SenderAlt.IsEmpty() {
-				msgAlts = append(msgAlts, info.SenderAlt)
-			}
-		}
+		msgAlts = chatMsgAlts(info)
 	}
 	rec.QuotedAuthorAltJID, rec.QuotedAuthorAltSource = resolveCounterpartJID(ctx, author, msgAlts, lookups)
 }
@@ -534,55 +437,24 @@ func (rec *spoolRecord) applyForward(ci *waE2E.ContextInfo) {
 		return
 	}
 	rec.Forwarded = true
-	if nl == nil {
-		return
-	}
-	if jid := sanitizePreviewField(nl.GetNewsletterJID(), reactionTargetChatJIDMaxBytes); jid != "" {
-		rec.ForwardedChannelJID = jid
-	}
-	if name := sanitizePreviewField(nl.GetNewsletterName(), senderContactNameMaxBytes); name != "" {
-		rec.ForwardedChannelName = name
+	if nl != nil {
+		rec.ForwardedChannelJID = sanitizePreviewField(nl.GetNewsletterJID(), reactionTargetChatJIDMaxBytes)
+		rec.ForwardedChannelName = sanitizePreviewField(nl.GetNewsletterName(), senderContactNameMaxBytes)
 	}
 }
-
 func messageContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
 	if msg == nil {
 		return nil
 	}
-	switch {
-	case msg.GetExtendedTextMessage() != nil:
-		return msg.GetExtendedTextMessage().GetContextInfo()
-	case msg.GetImageMessage() != nil:
-		return msg.GetImageMessage().GetContextInfo()
-	case msg.GetVideoMessage() != nil:
-		return msg.GetVideoMessage().GetContextInfo()
-	case msg.GetPtvMessage() != nil:
-		return msg.GetPtvMessage().GetContextInfo()
-	case msg.GetAudioMessage() != nil:
-		return msg.GetAudioMessage().GetContextInfo()
-	case msg.GetDocumentMessage() != nil:
-		return msg.GetDocumentMessage().GetContextInfo()
-	case captionedDocument(msg) != nil:
-		return captionedDocument(msg).GetContextInfo()
-	case msg.GetStickerMessage() != nil:
-		return msg.GetStickerMessage().GetContextInfo()
-	case msg.GetContactMessage() != nil:
-		return msg.GetContactMessage().GetContextInfo()
-	case msg.GetContactsArrayMessage() != nil:
-		return msg.GetContactsArrayMessage().GetContextInfo()
-	case msg.GetLocationMessage() != nil:
-		return msg.GetLocationMessage().GetContextInfo()
-	case msg.GetLiveLocationMessage() != nil:
-		return msg.GetLiveLocationMessage().GetContextInfo()
-	case msg.GetPollCreationMessage() != nil:
-		return msg.GetPollCreationMessage().GetContextInfo()
-	case msg.GetPollCreationMessageV2() != nil:
-		return msg.GetPollCreationMessageV2().GetContextInfo()
-	case msg.GetPollCreationMessageV3() != nil:
-		return msg.GetPollCreationMessageV3().GetContextInfo()
-	case msg.GetEventMessage() != nil:
-		return msg.GetEventMessage().GetContextInfo()
-	default:
-		return nil
+	for _, h := range []interface{ GetContextInfo() *waE2E.ContextInfo }{
+		msg.GetExtendedTextMessage(), msg.GetImageMessage(), msg.GetVideoMessage(), msg.GetPtvMessage(),
+		msg.GetAudioMessage(), msg.GetDocumentMessage(), captionedDocument(msg), msg.GetStickerMessage(),
+		msg.GetContactMessage(), msg.GetContactsArrayMessage(), msg.GetLocationMessage(), msg.GetLiveLocationMessage(),
+		msg.GetPollCreationMessage(), msg.GetPollCreationMessageV2(), msg.GetPollCreationMessageV3(), msg.GetEventMessage(),
+	} {
+		if ci := h.GetContextInfo(); ci != nil {
+			return ci
+		}
 	}
+	return nil
 }

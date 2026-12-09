@@ -20,35 +20,26 @@ func keptHistoryNotificationsForTest(t *testing.T, stateDir string) []*waE2E.His
 	t.Helper()
 	var kept []*waE2E.HistorySyncNotification
 	histDir := filepath.Join(stateDir, historyPendingDir)
-	leaves, err := os.ReadDir(histDir)
+	files, err := os.ReadDir(histDir)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, entry := range leaves {
-		if !entry.IsDir() || !isHex32(entry.Name()) {
+	for _, f := range files {
+		if f.IsDir() || strings.HasPrefix(f.Name(), ".") {
 			continue
 		}
-		files, err := os.ReadDir(filepath.Join(histDir, entry.Name()))
+		raw, err := os.ReadFile(filepath.Join(histDir, f.Name()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, f := range files {
-			if f.IsDir() || f.Name() == bridgeDirTagName {
-				continue
-			}
-			raw, err := os.ReadFile(filepath.Join(histDir, entry.Name(), f.Name()))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var notif waE2E.HistorySyncNotification
-			if err := proto.Unmarshal(raw, &notif); err != nil {
-				t.Fatal(err)
-			}
-			kept = append(kept, &notif)
+		notif, err := decodeHistoryFrame(raw)
+		if err != nil {
+			t.Fatal(err)
 		}
+		kept = append(kept, notif)
 	}
 	return kept
 }
@@ -139,11 +130,20 @@ func TestHistorySyncNotificationIsKeptForCapture(t *testing.T) {
 	if err := keepHistorySyncNotification(stateDir, "3EB0/../x", got); err != nil {
 		t.Fatal(err)
 	}
-	histLeaves := auditLeaves(t, filepath.Join(stateDir, historyPendingDir))
-	if len(histLeaves) != 1 {
-		t.Fatalf("expected one history-pending leaf, got %v", histLeaves)
+	entries, err := os.ReadDir(filepath.Join(stateDir, historyPendingDir))
+	if err != nil {
+		t.Fatal(err)
 	}
-	info, err := os.Stat(filepath.Join(stateDir, historyPendingDir, histLeaves[0], "3EB0x.pb"))
+	var pbFiles []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), "3EB0x.pb") {
+			pbFiles = append(pbFiles, e.Name())
+		}
+	}
+	if len(pbFiles) != 1 {
+		t.Fatalf("expected one inbox file ending in 3EB0x.pb, got %v", entries)
+	}
+	info, err := os.Stat(filepath.Join(stateDir, historyPendingDir, pbFiles[0]))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("kept notification: %v %v", info, err)
 	}

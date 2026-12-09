@@ -168,11 +168,11 @@ export function createWhatsAppConnector(): M.Connector {
         if (!ctx.local) throw new Error('WhatsApp local helper is unavailable');
         const res = await ctx.local.run('unlink');
         if (res.outcome !== 'ok') throw new Error(`WhatsApp unlink failed: ${res.message}`);
-        if (res.exit_code !== 0) throw new Error(`WhatsApp unlink exited (${res.exit_code})`);
         const body = N.parseJsonObject(res.output);
-        if (body['unlinked'] !== true && N.nonEmpty(body['status']) !== 'unlinked') {
+        if (res.exit_code !== 0)
+          throw new Error(errMsg(body, `WhatsApp unlink exited (${res.exit_code})`));
+        if (body['unlinked'] !== true && N.nonEmpty(body['status']) !== 'unlinked')
           throw new Error(`WhatsApp unlink failed: ${errMsg(body, 'unrecognized response')}`);
-        }
         for (const key of await ctx.sessionStore.keys()) await ctx.sessionStore.delete(key);
       },
     },
@@ -211,40 +211,46 @@ export function createWhatsAppConnector(): M.Connector {
         const readRes = await local.read(rel);
         if (readRes.outcome !== 'ok') return syncErr(readRes, total, skipped);
         const norm = N.normalizeRecordFile(readRes.bytes, partId);
-        if (!norm) {
-          return {
-            outcome: 'item_bad',
-            items_emitted: total,
-            message: `Invalid WhatsApp record file: ${file}`,
-            ...(skipped > 0 ? { items_skipped: skipped } : {}),
-          };
-        }
+        if (!norm)
+          return syncErr(
+            { outcome: 'item_bad', message: `Invalid WhatsApp record file: ${file}` },
+            total,
+            skipped,
+          );
         skipped += norm.skipped;
-        const step = batchCap > 0 ? batchCap : Math.max(1, norm.items.length);
-        const limit = norm.items.length || 1;
-        for (let off = 0; off < limit && !ctx.signal.aborted; off += step) {
-          const slice = norm.items.slice(off, off + step);
-          const end = off + step >= norm.items.length;
-          const tail = end ? { cursor: {}, done: fi === files.length - 1 } : {};
-          const head =
-            off === 0 && norm.conversations.length ? { conversations: norm.conversations } : {};
-          await ctx.emit({ ...head, items: slice, ...tail });
-          total += slice.length;
+        const items: M.NormalizedItem[] = [];
+        for (const item of norm.items) {
+          const isLive = item.message_kind === 'message' && item.status === 'live';
+          if (isLive && (await ctx.isKnownExternalId(item.external_id))) {
+            const lp = item.attachment_ref?.local_path;
+            if (!lp) continue;
+            const probe = await local.read(lp);
+            if (probe.outcome === 'item_bad') continue;
+            if (probe.outcome !== 'ok') return syncErr(probe, total, skipped);
+          }
+          items.push(item);
+        }
+        if (items.length > 0 || norm.hasChatName || norm.items.length === 0) {
+          const step = batchCap > 0 ? batchCap : Math.max(1, items.length);
+          for (let off = 0; off < (items.length || 1) && !ctx.signal.aborted; off += step) {
+            const slice = items.slice(off, off + step);
+            const tail =
+              off + step >= items.length ? { cursor: {}, done: fi === files.length - 1 } : {};
+            const head =
+              off === 0 && norm.conversations.length ? { conversations: norm.conversations } : {};
+            await ctx.emit({ ...head, items: slice, ...tail });
+            total += slice.length;
+          }
         }
         if (ctx.signal.aborted) break;
-        for (const target of [
-          ...norm.mediaPaths.filter((p) => localRelInside(p, N.MEDIA_DIR)),
-          rel,
-        ]) {
+        const rmList = [...norm.mediaPaths.filter((p) => localRelInside(p, N.MEDIA_DIR)), rel];
+        for (const target of rmList) {
           const rm = await local.remove(target);
           if (rm.outcome !== 'ok') return syncErr(rm, total, skipped);
         }
       }
-      return {
-        outcome: 'ok',
-        items_emitted: total,
-        ...(skipped > 0 ? { items_skipped: skipped } : {}),
-      };
+      const sk = skipped > 0 ? { items_skipped: skipped } : {};
+      return { outcome: 'ok', items_emitted: total, ...sk };
     },
   };
 }

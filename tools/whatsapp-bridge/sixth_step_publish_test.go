@@ -16,8 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 const sixthVoice = "made-up sixth-step voice bytes"
@@ -76,20 +81,25 @@ func TestSixthPublishCrashFixture(t *testing.T) {
 		t.Skip("publish crash subprocess only")
 	}
 
-	// Hold a primer batch while both voice records enter the queue, so the
-	// target batch always has two hard links and the earlier batch is visible.
-	primerWriting, voicesQueued := make(chan struct{}), make(chan struct{})
+	// Write primer as batch 1, then a two-voice chunk as batch 2 so batch 2
+	// always has two hard links and batch 1 is already published.
 	deps := sixthBridge(func(c *scriptedProviderClient) {
 		c.emit(textEvent(removalChat, "primer", "made-up earlier batch"))
-		<-primerWriting
+		conv := &waHistorySync.Conversation{ID: proto.String(removalChat.String())}
 		for i := 1; i <= 2; i++ {
 			id := fmt.Sprintf("voice-%d", i)
 			direct := "/fixture/" + id
 			payload := sixthVoice + " " + id
 			c.mediaBytes[direct] = []byte(payload)
-			c.emit(doorAudioEvent(removalChat, id, direct, len(payload)))
+			conv.Messages = append(conv.Messages, &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
+				Key:     &waCommon.MessageKey{ID: proto.String(id)},
+				Message: doorAudioMessage(direct, len(payload)),
+			}})
 		}
-		close(voicesQueued)
+		c.emit(&events.HistorySync{Data: &waHistorySync.HistorySync{
+			SyncType:      waHistorySync.HistorySync_FULL.Enum(),
+			Conversations: []*waHistorySync.Conversation{conv},
+		}})
 	}, testVolume)
 
 	state := os.Getenv(stateDirEnv)
@@ -100,10 +110,7 @@ func TestSixthPublishCrashFixture(t *testing.T) {
 		switch point {
 		case "batch_temp_before_sync", "batch_before_ready":
 			batch++
-			if batch == 1 {
-				close(primerWriting)
-				<-voicesQueued
-			} else if cut == "before-ready" {
+			if batch == 2 && cut == "before-ready" {
 				sixthKill(t)
 			}
 		case "batch_temp_after_sync", "batch_after_ready":

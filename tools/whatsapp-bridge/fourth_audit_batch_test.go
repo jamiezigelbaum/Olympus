@@ -15,14 +15,14 @@ func TestFourthAuditRecordFilesStayWithinTheSpoolQueueSize(t *testing.T) {
 	}
 	writer := newSpoolWriter(spool)
 	const total = 3 * spoolQueueSize
-	// Supply a continuously ready input, independently of the live ingress
-	// channel capacity. The publisher must impose its own per-file bound.
-	writer.records = make(chan spoolRecord, total)
+	// Supply a large burst directly. The publisher must impose its own per-file bound.
+	burst := make([]spoolRecord, total)
 	for i := range total {
-		writer.records <- handoverTextRecord(fmt.Sprintf("burst-%d", i), "made-up burst message")
+		burst[i] = handoverTextRecord(fmt.Sprintf("burst-%d", i), "made-up burst message")
 	}
-	close(writer.records)
-	writer.run()
+	if err := writer.writeBatch(burst); err != nil {
+		t.Fatal(err)
+	}
 
 	count := 0
 	for _, name := range handoverRecordNames(t, spool) {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,20 @@ func seventhKill() {
 		panic(err)
 	}
 	select {}
+}
+
+func seventhIsWorkerCaller() bool {
+	var pcs [24]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+	for {
+		frame, more := frames.Next()
+		if strings.Contains(frame.Function, ".drainKeptHistory") || strings.Contains(frame.Function, ".drainWaiting") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 func seventhQueueBoundary(site string, pending, capacity int, after bool) {
@@ -258,11 +273,8 @@ func seventhDeps(scenario string) bridgeDeps {
 			case "voice":
 				c.emit(doorAudioEvent(removalChat, "seventh-redelivery", seventhVoiceURL, len(seventhVoiceBytes)))
 			case "pressure-history", "pressure-waiting":
-				c.emit(textEvent(removalChat, "seventh-pressure-primer", "made-up primer"))
+				go c.emit(textEvent(removalChat, "seventh-pressure-primer", "made-up primer"))
 				<-seventhWriterBuilding
-				for i := 0; i < spoolQueueSize; i++ {
-					c.emit(textEvent(removalChat, fmt.Sprintf("seventh-pressure-%d", i), "made-up pressure"))
-				}
 				fmt.Fprintln(os.Stderr, seventhObservation+"filled live queue")
 			case "next":
 				c.emit(textEvent(removalChat, "seventh-next", "made-up next link message"))

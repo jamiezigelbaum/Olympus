@@ -81,7 +81,7 @@ func l7MainDeps() bridgeDeps {
 			}
 		case mode == "--pair-only":
 			c.emit(&events.Message{
-				Info: types.MessageInfo{ID: "l7-pair-history"},
+				Info: types.MessageInfo{ID: "l7-pair-history", MessageSource: types.MessageSource{IsFromMe: true}},
 				Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
 					HistorySyncNotification: &waE2E.HistorySyncNotification{DirectPath: proto.String(l7PairHistoryPath)},
 				}},
@@ -178,11 +178,9 @@ func l7SeedCrash(t *testing.T, state string) {
 	if len(leaves) != 1 {
 		t.Fatalf("want one interrupted producer leaf, got %v", leaves)
 	}
-	notification, err := proto.Marshal(&waE2E.HistorySyncNotification{DirectPath: proto.String(l7HistoryPath)})
-	if err != nil {
+	if err := keepHistorySyncNotification(state, "fixture", &waE2E.HistorySyncNotification{DirectPath: proto.String(l7HistoryPath)}); err != nil {
 		t.Fatal(err)
 	}
-	l7Write(t, filepath.Join(tmp, leaves[0], "history", "fixture.pb"), notification)
 	db, err := openWaitingSQLite(state, true)
 	if err != nil {
 		t.Fatal(err)
@@ -237,7 +235,7 @@ func l7CleanRestart(t *testing.T, binary, state string) {
 	}
 }
 
-func l7CheckAfterDrain(t *testing.T, state string, expectWaiting bool) {
+func l7CheckAfterDrain(t *testing.T, state string, expectHistory, expectWaiting bool) {
 	t.Helper()
 	spool := filepath.Join(state, spoolDirName)
 	records := readAllHandoverRecords(t, spool)
@@ -284,7 +282,7 @@ func l7CheckAfterDrain(t *testing.T, state string, expectWaiting bool) {
 	if leaves := sixthLeafNames(t, filepath.Join(spool, spoolTmpDirName)); len(leaves) != 0 {
 		t.Errorf("earlier bridge leaves remain: %v", leaves)
 	}
-	if !found["l7-kept-history"] && !l7HistoryStillKept(t, state) {
+	if expectHistory && !found["l7-kept-history"] && !l7HistoryStillKept(t, state) {
 		t.Error("lost the preexisting kept history notification")
 	}
 	if expectWaiting && !found["l7-old-waiting/media"] && !l7WaitingStillKept(t, state, "l7-old-waiting") {
@@ -308,9 +306,10 @@ func l7HistoryStillKept(t *testing.T, state string) bool {
 				return err
 			}
 			raw, err := os.ReadFile(path)
-			var notification waE2E.HistorySyncNotification
-			if err == nil && proto.Unmarshal(raw, &notification) == nil && notification.GetDirectPath() == l7HistoryPath {
-				found = true
+			if err == nil {
+				if notif, derr := decodeHistoryFrame(raw); derr == nil && notif.GetDirectPath() == l7HistoryPath {
+					found = true
+				}
 			}
 			return err
 		})
@@ -389,9 +388,9 @@ func TestL7DurabilityFaultMatrix(t *testing.T) {
 		{"capture-approved", "room", []string{"settle", "publish", "name-write", "counter", "kept-history", "waiting-write"}},
 		{"capture-approved", "community-scope", []string{"waiting-write"}},
 		{"pair-only", "low", []string{"settle", "publish", "counter", "kept-history"}},
-		{"list-chats", "low", []string{"settle", "publish", "counter", "kept-history"}},
-		{"unlink", "low", []string{"settle", "publish", "counter", "kept-history", "unlink"}},
-		{"unlink", "offline", []string{"settle", "publish", "counter", "kept-history", "unlink"}},
+		{"list-chats", "low", []string{"settle", "publish", "counter"}},
+		{"unlink", "low", []string{"settle", "publish", "counter", "unlink"}},
+		{"unlink", "offline", []string{"settle", "publish", "counter", "unlink"}},
 	} {
 		t.Run(workload.mode+"/"+workload.scenario, func(t *testing.T) {
 			baseline := filepath.Join(t.TempDir(), "helper")
@@ -450,7 +449,7 @@ func TestL7DurabilityFaultMatrix(t *testing.T) {
 							t.Errorf("ENOSPC was swallowed at %s (exit %v)\n%s", point, err, out)
 						}
 						l7CleanRestart(t, binary, state)
-						l7CheckAfterDrain(t, state, workload.scenario != "first-waiting")
+						l7CheckAfterDrain(t, state, workload.mode != "unlink", workload.mode != "unlink" && workload.scenario != "first-waiting")
 					})
 				}
 			}

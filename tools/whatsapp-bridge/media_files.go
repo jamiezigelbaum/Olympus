@@ -1,8 +1,5 @@
 package main
 
-// Streaming media download and batch hard-linking without holding bytes in
-// memory or reusing paths across deliveries (Rule 4).
-
 import (
 	"context"
 	"errors"
@@ -17,14 +14,10 @@ import (
 	"go.mau.fi/whatsmeow"
 )
 
-// mediaDownloader streams one attachment into a file (whatsmeow's DownloadMediaWithPathToFile).
 type mediaDownloader interface {
 	DownloadMediaWithPathToFile(ctx context.Context, directPath string, encFileHash, fileHash, mediaKey []byte, mediaType whatsmeow.MediaType, mmsType string, allowNoHash bool, file whatsmeow.File) error
 }
 
-// floorFile stops taking bytes when the volume falls below the free-space
-// floor (checked every diskCheckEveryBytes). Does not embed *os.File so
-// io.Copy routes through Write via ReadFrom.
 type floorFile struct {
 	file      *os.File
 	floor     *mediaFloor
@@ -37,7 +30,6 @@ func (f *floorFile) ReadAt(p []byte, off int64) (int, error)      { return f.fil
 func (f *floorFile) Seek(offset int64, whence int) (int64, error) { return f.file.Seek(offset, whence) }
 func (f *floorFile) Stat() (os.FileInfo, error)                   { return f.file.Stat() }
 func (f *floorFile) Truncate(size int64) error                    { return f.file.Truncate(size) }
-
 func (f *floorFile) room(n int) error {
 	f.unchecked += int64(n)
 	if f.unchecked < diskCheckEveryBytes {
@@ -49,21 +41,18 @@ func (f *floorFile) room(n int) error {
 	}
 	return nil
 }
-
 func (f *floorFile) Write(p []byte) (int, error) {
 	if err := f.room(len(p)); err != nil {
 		return 0, err
 	}
 	return f.file.Write(p)
 }
-
 func (f *floorFile) WriteAt(p []byte, off int64) (int, error) {
 	if err := f.room(len(p)); err != nil {
 		return 0, err
 	}
 	return f.file.WriteAt(p, off)
 }
-
 func (f *floorFile) ReadFrom(r io.Reader) (int64, error) {
 	buf := make([]byte, 32*1024)
 	var total int64
@@ -84,7 +73,6 @@ func (f *floorFile) ReadFrom(r io.Reader) (int64, error) {
 		}
 	}
 }
-
 func (store *audioMediaStore) download(ctx context.Context, chatJID, messageID, mediaMime string, media whatsmeow.DownloadableMessage) (string, int64, error) {
 	return store.downloadPath(ctx, chatJID, messageID, mediaMime, requestOf(media))
 }
@@ -142,7 +130,6 @@ func (store *audioMediaStore) downloadPath(ctx context.Context, chatJID, message
 		return "", 0, err
 	}
 	defer closeReadOnly(kindRoot)
-
 	suffix, err := randomHex(8)
 	if err != nil {
 		return "", 0, err
@@ -193,17 +180,12 @@ func (store *audioMediaStore) downloadPath(ctx context.Context, chatJID, message
 	return filepath.ToSlash(filepath.Join(append(append([]string(nil), store.relDir...), chosen)...)), info.Size(), nil
 }
 
-// nextFreeMediaFileName picks the first unused name in the run leaf, any
-// in-flight batch of that leaf, and spool/media/<kind>/ without hashing or
-// reusing paths across deliveries (Rule 4).
 func nextFreeMediaFileName(helperDir string, relDir []string, leafRoot, kindRoot *os.Root, stem, ext string) (string, error) {
-	existingRoot, err := openTaggedParent(helperDir, relDir...)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	existingRoot, err := ensureTaggedParent(helperDir, relDir...)
+	if err != nil {
 		return "", err
 	}
-	if existingRoot != nil {
-		defer closeReadOnly(existingRoot)
-	}
+	defer closeReadOnly(existingRoot)
 	subRel := strings.Join(relDir[1:], "/")
 	for attempt := 0; attempt < audioMediaNameAttempts; attempt++ {
 		name := stem + ext
@@ -229,10 +211,66 @@ func lstatExists(r *os.Root, name string) (bool, error) {
 	}
 	if _, err := r.Lstat(name); err == nil {
 		return true, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, err
+	} else {
+		return false, ignoreNotExist(err)
 	}
-	return false, nil
+}
+func leafMediaRel(mediaPath string) ([]string, bool) {
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(mediaPath)), "/")
+	if mediaPath == "" || len(parts) < 3 || parts[0] != spoolDirName || parts[1] != "media" {
+		return nil, false
+	}
+	for _, p := range parts[1:] {
+		if checkHelperBaseName(p) != nil {
+			return nil, false
+		}
+	}
+	return parts[1:], true
+}
+func openBatchMediaRoot(stateDir, leaf, batchID string) (*os.Root, error) {
+	cur, err := openTaggedLeaf(stateDir, spoolTmpRel, leaf)
+	if err != nil {
+		return nil, err
+	}
+	return walkNoFollowDirs(cur, "ready", batchID, "media")
+}
+func listRegularKindMedia(mediaRoot *os.Root, kind string) ([]string, error) {
+	kindRoot, err := openNoFollowDir(mediaRoot, kind)
+	if err != nil {
+		return nil, ignoreNotExist(err)
+	}
+	defer closeReadOnly(kindRoot)
+	var names []string
+	err = forEachRootDirName(kindRoot, func(name string) error {
+		info, lerr := kindRoot.Lstat(name)
+		if lerr != nil {
+			return lerr
+		}
+		if !isRegular(info) {
+			return fmt.Errorf("non-regular batch media %q", name)
+		}
+		names = append(names, name)
+		return nil
+	})
+	sort.Strings(names)
+	return names, err
+}
+func linkOrSameInode(root *os.Root, srcRel, dstRel string) error {
+	if err := root.Link(srcRel, dstRel); err == nil || !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	left, err := root.Lstat(dstRel)
+	if err != nil {
+		return err
+	}
+	right, err := root.Lstat(srcRel)
+	if err != nil {
+		return err
+	}
+	if left.Mode()&os.ModeSymlink == 0 && right.Mode()&os.ModeSymlink == 0 && os.SameFile(left, right) {
+		return nil
+	}
+	return fmt.Errorf("media path %q already occupied by another file: %w", dstRel, os.ErrExist)
 }
 
 func mediaNameTaken(leafRoot, kindRoot, existingRoot *os.Root, subRel, name string) (bool, error) {
@@ -251,12 +289,12 @@ func mediaNameTaken(leafRoot, kindRoot, existingRoot *os.Root, subRel, name stri
 		}
 		found := false
 		err = forEachRootDirName(stageRoot, func(batchID string) error {
-			if !found {
-				ok, lerr := lstatExists(stageRoot, batchID+"/"+subRel+"/"+name)
-				found = ok
-				return lerr
+			if found {
+				return nil
 			}
-			return nil
+			ok, lerr := lstatExists(stageRoot, batchID+"/"+subRel+"/"+name)
+			found = ok
+			return lerr
 		})
 		closeReadOnly(stageRoot)
 		if err != nil || found {
@@ -266,26 +304,12 @@ func mediaNameTaken(leafRoot, kindRoot, existingRoot *os.Root, subRel, name stri
 	return false, nil
 }
 
-func leafMediaRel(mediaPath string) ([]string, bool) {
-	parts := strings.Split(filepath.ToSlash(filepath.Clean(mediaPath)), "/")
-	if mediaPath == "" || len(parts) < 3 || parts[0] != spoolDirName || parts[1] != "media" {
-		return nil, false
-	}
-	for _, p := range parts[1:] {
-		if checkHelperBaseName(p) != nil {
-			return nil, false
-		}
-	}
-	return parts[1:], true
-}
-
 func moveMediaIntoBatch(leafRoot *os.Root, batchID, mediaPath string, requireStaged bool) error {
 	relParts, ok := leafMediaRel(mediaPath)
 	if !ok {
 		return fmt.Errorf("invalid staged media path %q", mediaPath)
 	}
-	srcRel := strings.Join(relParts, "/")
-	dstRel := "building/" + batchID + "/" + srcRel
+	srcRel, dstRel := strings.Join(relParts, "/"), "building/"+batchID+"/"+strings.Join(relParts, "/")
 	if exists, err := lstatExists(leafRoot, dstRel); err != nil || exists {
 		return err
 	}
@@ -296,7 +320,7 @@ func moveMediaIntoBatch(leafRoot *os.Root, batchID, mediaPath string, requireSta
 		}
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if !isRegular(info) {
 		return fmt.Errorf("non-regular staged media %q", mediaPath)
 	}
 	dstParent, err := ensureSubdirInLeaf(leafRoot, append([]string{"building", batchID}, relParts[:len(relParts)-1]...)...)
@@ -307,29 +331,10 @@ func moveMediaIntoBatch(leafRoot *os.Root, batchID, mediaPath string, requireSta
 	return renameToNewInRoot(leafRoot, srcRel, dstRel)
 }
 
-func openBatchMediaRoot(stateDir, leaf, batchID string) (*os.Root, error) {
-	cur, err := openTaggedLeaf(stateDir, spoolTmpRel, leaf)
-	if err != nil {
-		return nil, err
-	}
-	for _, part := range []string{"ready", batchID, "media"} {
-		next, err := openNoFollowDir(cur, part)
-		closeReadOnly(cur)
-		if err != nil {
-			return nil, err
-		}
-		cur = next
-	}
-	return cur, nil
-}
-
 func linkBatchMediaToHandover(stateDir, leaf, batchID string, onWrite func(string)) (int, error) {
 	mediaRoot, err := openBatchMediaRoot(stateDir, leaf, batchID)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
-		}
-		return 0, err
+		return 0, ignoreNotExist(err)
 	}
 	defer closeReadOnly(mediaRoot)
 	spoolRoot, err := openTaggedParent(stateDir, spoolDirName)
@@ -341,10 +346,10 @@ func linkBatchMediaToHandover(stateDir, leaf, batchID string, onWrite func(strin
 	linked := 0
 	for _, kind := range []string{"audio", "images", "video"} {
 		names, err := listRegularKindMedia(mediaRoot, kind)
-		if err != nil {
-			return linked, err
-		}
-		if len(names) == 0 {
+		if err != nil || len(names) == 0 {
+			if err != nil {
+				return linked, err
+			}
 			continue
 		}
 		dstDir, err := ensureTaggedParent(stateDir, spoolDirName, "media", kind)
@@ -354,8 +359,7 @@ func linkBatchMediaToHandover(stateDir, leaf, batchID string, onWrite func(strin
 		closeReadOnly(dstDir)
 		for _, name := range names {
 			srcRel := spoolTmpDirName + "/" + leaf + "/ready/" + batchID + "/media/" + kind + "/" + name
-			dstRel := "media/" + kind + "/" + name
-			if err := linkOrSameInode(spoolRoot, srcRel, dstRel); err != nil {
+			if err := linkOrSameInode(spoolRoot, srcRel, "media/"+kind+"/"+name); err != nil {
 				return linked, err
 			}
 			linked++
@@ -371,48 +375,4 @@ func linkBatchMediaToHandover(stateDir, leaf, batchID string, onWrite func(strin
 		onWrite("media_after_link")
 	}
 	return linked, nil
-}
-
-func listRegularKindMedia(mediaRoot *os.Root, kind string) ([]string, error) {
-	kindRoot, err := openNoFollowDir(mediaRoot, kind)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer closeReadOnly(kindRoot)
-	var names []string
-	err = forEachRootDirName(kindRoot, func(name string) error {
-		info, lerr := kindRoot.Lstat(name)
-		if lerr != nil {
-			return lerr
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("non-regular batch media %q", name)
-		}
-		names = append(names, name)
-		return nil
-	})
-	sort.Strings(names)
-	return names, err
-}
-
-func linkOrSameInode(root *os.Root, srcRel, dstRel string) error {
-	err := root.Link(srcRel, dstRel)
-	if err == nil || !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	left, lerr := root.Lstat(dstRel)
-	if lerr != nil {
-		return lerr
-	}
-	right, rerr := root.Lstat(srcRel)
-	if rerr != nil {
-		return rerr
-	}
-	if left.Mode()&os.ModeSymlink == 0 && right.Mode()&os.ModeSymlink == 0 && os.SameFile(left, right) {
-		return nil
-	}
-	return fmt.Errorf("media path %q already occupied by another file: %w", dstRel, os.ErrExist)
 }

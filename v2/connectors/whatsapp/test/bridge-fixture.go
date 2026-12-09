@@ -31,7 +31,9 @@ func TestConnectorFixture(t *testing.T) {
 			writer := newSpoolWriter(spoolDir)
 			go writer.run()
 			if chatCaptureAllowed(record.ChatJID, allowed) {
-				writer.enqueue(record)
+				if err := writer.writeRecord(record); err != nil {
+					t.Fatal(err)
+				}
 			}
 			writer.close()
 			return
@@ -48,7 +50,9 @@ func TestConnectorFixture(t *testing.T) {
 		spoolDir := filepath.Join(stateDir, "spool")
 		writer := newSpoolWriter(spoolDir)
 		go writer.run()
-		writer.enqueue(record)
+		if err := writer.writeRecord(record); err != nil {
+			t.Fatal(err)
+		}
 		writer.close()
 	case "qr":
 		path, err := writeQRPNG("made-up WhatsApp pairing code", stateDir)

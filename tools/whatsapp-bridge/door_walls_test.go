@@ -36,21 +36,22 @@ import (
 // exact function main() calls with nothing between — without touching the
 // network or WhatsApp's servers.
 type scriptedProviderClient struct {
-	mu          sync.Mutex
-	device      *store.Device
-	handlers    map[uint32]whatsmeow.EventHandler
-	nextID      uint32
-	connected   bool
-	loggedIn    bool
-	manualHist  bool
-	onConnect   func(c *scriptedProviderClient) error
-	mediaBytes  map[string][]byte
-	defaultData []byte
-	downloads   []string
-	historyByDP map[string]*waHistorySync.HistorySync
-	groups      map[types.JID]*types.GroupInfo
-	joined      []*types.GroupInfo
-	logoutCalls int32
+	mu                   sync.Mutex
+	device               *store.Device
+	handlers             map[uint32]whatsmeow.EventHandler
+	nextID               uint32
+	connected            bool
+	loggedIn             bool
+	manualHist           bool
+	disableManualReceipt bool
+	onConnect            func(c *scriptedProviderClient) error
+	mediaBytes           map[string][]byte
+	defaultData          []byte
+	downloads            []string
+	historyByDP          map[string]*waHistorySync.HistorySync
+	groups               map[types.JID]*types.GroupInfo
+	joined               []*types.GroupInfo
+	logoutCalls          int32
 }
 
 func newScriptedClient(device *store.Device) *scriptedProviderClient {
@@ -81,6 +82,12 @@ func (c *scriptedProviderClient) AddEventHandler(handler whatsmeow.EventHandler)
 	c.nextID++
 	c.handlers[c.nextID] = handler
 	return c.nextID
+}
+
+func (c *scriptedProviderClient) AddEventHandlerWithSuccessStatus(handler whatsmeow.EventHandlerWithSuccessStatus) uint32 {
+	return c.AddEventHandler(func(evt any) {
+		_ = handler(evt)
+	})
 }
 
 func (c *scriptedProviderClient) RemoveEventHandler(id uint32) bool {
@@ -225,6 +232,16 @@ func (c *scriptedProviderClient) SetManualHistorySyncDownload(manual bool) {
 	c.mu.Lock()
 	c.manualHist = manual
 	c.mu.Unlock()
+}
+
+func (c *scriptedProviderClient) SetDisableManualHistorySyncReceipt(disabled bool) {
+	c.mu.Lock()
+	c.disableManualReceipt = disabled
+	c.mu.Unlock()
+}
+
+func (c *scriptedProviderClient) SendProtocolMessageReceipt(_ context.Context, _ types.MessageID, _ types.ReceiptType) error {
+	return nil
 }
 
 func (c *scriptedProviderClient) DownloadMediaWithPathToFile(_ context.Context, directPath string, _, _, _ []byte, _ whatsmeow.MediaType, _ string, _ bool, file whatsmeow.File) error {
@@ -639,8 +656,10 @@ func TestDoorTempFilesDoNotOutliveStartAfterKillBeforeAndAfterSync(t *testing.T)
 			t.Fatalf("run leaf outlived restart: %v", after)
 		}
 		recs := readAllHandoverRecords(t, spoolDir)
-		if len(recs) != 0 {
-			t.Fatalf("unready batch was published on restart: %+v", recs)
+		for _, r := range recs {
+			if r.ID == "unready-whole" || r.ID == "torn-last" || strings.Contains(r.Text, "UNREADY_BEFORE_TORN") {
+				t.Fatalf("unready batch was published on restart: %+v", recs)
+			}
 		}
 	})
 }

@@ -26,14 +26,9 @@ type availableChats struct {
 	Dialogs  []availableChat `json:"dialogs"`
 }
 
-// The caller must stop its capture client first: WhatsApp replaces concurrent
-// connections using the same linked-device session. No message handler is
-// registered, and no spool or message content is read or written here. A
-// history-sync notification that arrives is kept, undownloaded, for capture.
 func runListChatsMode(ctx context.Context, container *sqlstore.Container, stateDir string) error {
 	return runListChatsModeWith(ctx, container, stateDir, "", defaultBridgeDeps())
 }
-
 func runListChatsModeWith(ctx context.Context, container *sqlstore.Container, stateDir, runLeaf string, deps bridgeDeps) error {
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
@@ -43,7 +38,7 @@ func runListChatsModeWith(ctx context.Context, container *sqlstore.Container, st
 		return errors.New("session_not_paired")
 	}
 	client := deps.newClient(device, waLog.Noop)
-	keepHistoryForCapture(client, stateDir, runLeaf, deps.writeHook, nil, nil)
+	keepHistoryForCapture(ctx, client, stateDir, runLeaf, deps.writeHook, nil, nil)
 	defer client.Disconnect()
 	stopCancellation := context.AfterFunc(ctx, client.Disconnect)
 	defer stopCancellation()
@@ -73,46 +68,37 @@ func chatListReceipt(contacts map[types.JID]types.ContactInfo, groups []*types.G
 		if jid.User == "" {
 			return
 		}
-		// Provider JIDs use numeric users (legacy groups may contain a dash).
-		// Reject malformed identifiers instead of normalizing them into a scope.
-		for _, char := range jid.User {
-			if (char < '0' || char > '9') && !(jid.Server == types.GroupServer && char == '-') {
+		for _, c := range jid.User {
+			if (c < '0' || c > '9') && !(jid.Server == types.GroupServer && c == '-') {
 				return
 			}
 		}
 		scope := "whatsapp.personal:chat:" + normalizeChatJID(jid.String())
-		// Names are display-only metadata; strip control whitespace and bound output.
-		title = sanitizePreviewField(strings.Join(strings.Fields(title), " "), 256)
-		byScope[scope] = availableChat{ChatScope: scope, Kind: kind, Title: title}
+		byScope[scope] = availableChat{ChatScope: scope, Kind: kind, Title: sanitizePreviewField(strings.Join(strings.Fields(title), " "), 256)}
 	}
-	for jid, contact := range contacts {
-		if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
-			continue
+	for jid, c := range contacts {
+		if jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer {
+			title := c.FullName
+			for _, cand := range []string{c.FirstName, c.PushName, c.BusinessName} {
+				if title == "" {
+					title = cand
+				}
+			}
+			add(jid, "dm", title)
 		}
-		title := contact.FullName
-		if title == "" {
-			title = contact.FirstName
-		}
-		if title == "" {
-			title = contact.PushName
-		}
-		if title == "" {
-			title = contact.BusinessName
-		}
-		add(jid, "dm", title)
 	}
-	for _, group := range groups {
-		if group != nil && group.JID.Server == types.GroupServer {
+	for _, g := range groups {
+		if g != nil && g.JID.Server == types.GroupServer {
 			kind := chatKindGroup
-			if groupIsCommunity(group) {
+			if groupIsCommunity(g) {
 				kind = chatKindCommunity
 			}
-			add(group.JID, kind, group.Name)
+			add(g.JID, kind, g.Name)
 		}
 	}
 	dialogs := make([]availableChat, 0, len(byScope))
-	for _, dialog := range byScope {
-		dialogs = append(dialogs, dialog)
+	for _, d := range byScope {
+		dialogs = append(dialogs, d)
 	}
 	sort.Slice(dialogs, func(i, j int) bool { return dialogs[i].ChatScope < dialogs[j].ChatScope })
 	return availableChats{Event: "dialogs", Coverage: "contacts_and_joined_groups", Dialogs: dialogs}

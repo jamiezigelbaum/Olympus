@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 const (
@@ -47,25 +48,18 @@ const (
 	removeDirInLeaf
 	removeLeafTree
 	removeUnfinishedLeaf
+	removeInboxFile
 	removeRootStateFile
 )
 
 type replaceKind int
 
-const (
-	replaceRootStateFile replaceKind = iota
-	replaceFileInLeaf
-)
+const replaceRootStateFile replaceKind = iota
 
-type rootFilePolicy struct {
-	write  bool
-	remove bool
-}
+type rootFilePolicy struct{ write, remove bool }
 
-// bridgeRootFiles is the closed table of filenames the bridge may write,
-// replace, or remove directly in stateDir (Rule 7). The bridge never walks
-// stateDir to remove. spool-seq orders the hand-over across sessions and is
-// never removed or reset by unlink.
+// bridgeRootFiles is the closed table of root filenames the bridge may write,
+// replace, or remove directly in stateDir. spool-seq and bridge.lock are never removed.
 var bridgeRootFiles = map[string]rootFilePolicy{
 	lockFileName:               {write: true, remove: false},
 	sessionDBName:              {write: true, remove: true},
@@ -100,25 +94,36 @@ func (readOnlyCloser) release(c io.Closer) error {
 	return nil
 }
 
-// closeReadOnly closes a handle opened only for reading (or a directory
-// handle, read-only SQL rows handle, or advisory lock release). Every
-// read-only close routes here so errcheck excludes only
-// (olympus/whatsapp-bridge.readOnlyCloser).release and never Close as a whole.
-func closeReadOnly(c io.Closer) {
-	readOnly.release(c)
+// closeReadOnly closes a read-only handle. Only readOnlyCloser.release is
+// excluded in config/errcheck-exclude.txt.
+func closeReadOnly(c io.Closer) { readOnly.release(c) }
+
+func safeErrDetail(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return ": " + errno.Error()
+	}
+	return ""
 }
 
-func isKnownRootFile(name string) bool {
-	_, ok := bridgeRootFiles[name]
-	return ok
+func isRegular(info os.FileInfo) bool {
+	return info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
 }
-
-func canWriteRootFile(name string) bool {
-	return bridgeRootFiles[name].write
+func isRealDir(info os.FileInfo) bool { return info.Mode()&os.ModeSymlink == 0 && info.IsDir() }
+func ignoreNotExist(err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
-
-func canRemoveRootFile(name string) bool {
-	return bridgeRootFiles[name].remove
+func isKnownRootFile(name string) bool   { _, ok := bridgeRootFiles[name]; return ok }
+func canWriteRootFile(name string) bool  { return bridgeRootFiles[name].write }
+func canRemoveRootFile(name string) bool { return bridgeRootFiles[name].remove }
+func isAllowedLeafParent(rel []string) bool {
+	return len(rel) == 2 && rel[0] == spoolDirName && rel[1] == spoolTmpDirName
+}
+func isHistoryInboxParent(rel []string) bool {
+	return len(rel) == 2 && rel[0] == spoolDirName && rel[1] == historyPendingDirName
 }
 
 func checkHelperBaseName(name string) error {
@@ -127,7 +132,6 @@ func checkHelperBaseName(name string) error {
 	}
 	return nil
 }
-
 func isHex32(s string) bool {
 	if len(s) != 32 {
 		return false
@@ -139,7 +143,6 @@ func isHex32(s string) bool {
 	}
 	return true
 }
-
 func randomHex(nBytes int) (string, error) {
 	raw := make([]byte, nBytes)
 	if _, err := rand.Read(raw); err != nil {
@@ -147,36 +150,27 @@ func randomHex(nBytes int) (string, error) {
 	}
 	return hex.EncodeToString(raw), nil
 }
-
 func syncDir(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	serr := f.Sync()
-	cerr := f.Close()
-	if serr != nil {
+	if serr, cerr := f.Sync(), f.Close(); serr != nil {
 		return serr
+	} else {
+		return cerr
 	}
-	return cerr
 }
-
-func isAllowedLeafParent(rel []string) bool {
-	return len(rel) == 2 && rel[0] == spoolDirName &&
-		(rel[1] == spoolTmpDirName || rel[1] == historyPendingDirName)
-}
-
 func openHelperDirRoot(dir string) (*os.Root, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if !isRealDir(info) {
 		return nil, fmt.Errorf("helper dir %q is not a directory", dir)
 	}
 	return os.OpenRoot(dir)
 }
-
 func openNoFollowDir(parent *os.Root, name string) (*os.Root, error) {
 	if err := checkHelperBaseName(name); err != nil {
 		return nil, err
@@ -185,49 +179,38 @@ func openNoFollowDir(parent *os.Root, name string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if !isRealDir(info) {
 		return nil, fmt.Errorf("refusing non-directory %q", name)
 	}
 	return parent.OpenRoot(name)
 }
 
-// dirOwnershipState inspects dir without following symlinks and distinguishes
-// a fully tagged bridge directory, an unfinished bridge make (empty, or
-// containing only a prefix of the bridge tag), and anything else untagged. Any
-// real I/O error is returned rather than treated as untagged (Rule 5).
 func dirOwnershipState(dir *os.Root) (dirOwnership, error) {
 	info, err := dir.Lstat(bridgeDirTagName)
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return dirUntagged, nil
+	if errors.Is(err, os.ErrNotExist) {
+		empty, eerr := dirContainsOnlyOptionalName(dir, "")
+		if eerr == nil && empty {
+			return dirUnfinishedMake, nil
 		}
-		raw, rerr := dir.ReadFile(bridgeDirTagName)
-		if rerr != nil {
-			return dirUntagged, rerr
-		}
-		if string(raw) == bridgeDirTagContent {
-			return dirOwned, nil
-		}
-		if len(raw) < len(bridgeDirTagContent) && strings.HasPrefix(bridgeDirTagContent, string(raw)) {
-			onlyTag, oerr := dirContainsOnlyOptionalName(dir, bridgeDirTagName)
+		return dirUntagged, eerr
+	}
+	if err != nil || !isRegular(info) {
+		return dirUntagged, err
+	}
+	raw, err := dir.ReadFile(bridgeDirTagName)
+	if err != nil {
+		return dirUntagged, err
+	}
+	if string(raw) == bridgeDirTagContent {
+		return dirOwned, nil
+	}
+	if len(raw) < len(bridgeDirTagContent) && strings.HasPrefix(bridgeDirTagContent, string(raw)) {
+		if ok, oerr := dirContainsOnlyOptionalName(dir, bridgeDirTagName); oerr != nil || ok {
 			if oerr != nil {
 				return dirUntagged, oerr
 			}
-			if onlyTag {
-				return dirUnfinishedMake, nil
-			}
+			return dirUnfinishedMake, nil
 		}
-		return dirUntagged, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return dirUntagged, err
-	}
-	empty, eerr := dirContainsOnlyOptionalName(dir, "")
-	if eerr != nil {
-		return dirUntagged, eerr
-	}
-	if empty {
-		return dirUnfinishedMake, nil
 	}
 	return dirUntagged, nil
 }
@@ -242,54 +225,55 @@ func dirContainsOnlyOptionalName(dir *os.Root, allowed string) (bool, error) {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
 	}
-	if len(names) == 0 {
-		return true, nil
-	}
-	return allowed != "" && len(names) == 1 && names[0] == allowed, nil
+	return len(names) == 0 || (allowed != "" && len(names) == 1 && names[0] == allowed), nil
 }
-
 func writeTagFile(dir *os.Root, allowFinish bool) error {
-	flags := os.O_RDWR | os.O_CREATE | os.O_EXCL | noFollowFlag
-	truncate := false
+	flags, truncate := os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, false
 	if allowFinish {
-		info, err := dir.Lstat(bridgeDirTagName)
-		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if info, err := dir.Lstat(bridgeDirTagName); err == nil {
+			if !isRegular(info) {
 				return fmt.Errorf("refusing non-regular tag %q", bridgeDirTagName)
 			}
-			flags = os.O_RDWR | noFollowFlag
-			truncate = true
+			flags, truncate = os.O_RDWR|noFollowFlag, true
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
 	return writePrivateFileFlags(dir, bridgeDirTagName, flags, truncate, []byte(bridgeDirTagContent))
 }
-
 func writePrivateFile(dir *os.Root, name string, payload []byte) error {
 	return writePrivateFileFlags(dir, name, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, false, payload)
 }
-
 func writePrivateFileFlags(dir *os.Root, name string, flags int, truncate bool, payload []byte) error {
 	f, err := dir.OpenFile(name, flags, 0o600)
 	if err != nil {
 		return err
 	}
-	if err := f.Chmod(0o600); err != nil {
-		return errors.Join(err, f.Close())
+	if err = f.Chmod(0o600); err == nil && truncate {
+		err = f.Truncate(0)
 	}
-	if truncate {
-		if err := f.Truncate(0); err != nil {
-			return errors.Join(err, f.Close())
-		}
+	if err == nil {
+		_, err = f.Write(payload)
 	}
-	if _, err := f.Write(payload); err != nil {
-		return errors.Join(err, f.Close())
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
+	if err != nil {
 		return errors.Join(err, f.Close())
 	}
 	return f.Close()
+}
+func finishParentTag(next *os.Root, nextPath, curPath string, allowFinish bool) error {
+	if err := writeTagFile(next, allowFinish); err != nil {
+		return err
+	}
+	if err := syncDir(nextPath); err != nil {
+		return err
+	}
+	if curPath != "" {
+		return syncDir(curPath)
+	}
+	return nil
 }
 
 func ensureTaggedParent(stateDir string, relParts ...string) (*os.Root, error) {
@@ -297,15 +281,10 @@ func ensureTaggedParent(stateDir string, relParts ...string) (*os.Root, error) {
 	defer parentCreateMu.Unlock()
 	return walkTaggedParent(stateDir, true, relParts...)
 }
-
 func openTaggedParent(stateDir string, relParts ...string) (*os.Root, error) {
 	return walkTaggedParent(stateDir, false, relParts...)
 }
 
-// walkTaggedParent walks relParts inside stateDir without following symlinks.
-// Every existing directory must carry the bridge tag; when create is true,
-// missing segments are created and tagged on creation, and an unfinished make
-// (empty or containing only a prefix of the bridge tag) is finished (Rule 7).
 func walkTaggedParent(stateDir string, create bool, relParts ...string) (*os.Root, error) {
 	if len(relParts) == 0 {
 		return nil, errors.New("parent path cannot be empty")
@@ -320,8 +299,7 @@ func walkTaggedParent(stateDir string, create bool, relParts ...string) (*os.Roo
 			closeReadOnly(cur)
 			return nil, err
 		}
-		rel := strings.Join(relParts[:i+1], "/")
-		created := false
+		rel, created := strings.Join(relParts[:i+1], "/"), false
 		info, err := cur.Lstat(part)
 		if create && errors.Is(err, os.ErrNotExist) {
 			if mkErr := cur.Mkdir(part, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
@@ -332,12 +310,11 @@ func walkTaggedParent(stateDir string, create bool, relParts ...string) (*os.Roo
 			}
 			info, err = cur.Lstat(part)
 		}
-		if err != nil {
+		if err != nil || !isRealDir(info) {
 			closeReadOnly(cur)
-			return nil, err
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			closeReadOnly(cur)
+			if err != nil {
+				return nil, err
+			}
 			return nil, fmt.Errorf("required parent %q is not a directory", rel)
 		}
 		next, err := cur.OpenRoot(part)
@@ -347,46 +324,21 @@ func walkTaggedParent(stateDir string, create bool, relParts ...string) (*os.Roo
 		}
 		nextPath := filepath.Join(curPath, part)
 		if created {
-			if err := writeTagFile(next, false); err != nil {
-				closeReadOnly(next)
-				return nil, err
-			}
-			if err := syncDir(nextPath); err != nil {
-				closeReadOnly(next)
-				return nil, err
-			}
-			if err := syncDir(curPath); err != nil {
-				closeReadOnly(next)
-				return nil, err
-			}
+			err = finishParentTag(next, nextPath, curPath, false)
 		} else {
-			state, serr := dirOwnershipState(next)
-			if serr != nil {
-				closeReadOnly(next)
-				return nil, serr
-			}
-			switch state {
-			case dirOwned:
-			case dirUnfinishedMake:
-				if !create {
-					closeReadOnly(next)
-					return nil, fmt.Errorf("untagged parent directory %q: %w", rel, errDirNotBridgeOwned)
-				}
-				if err := writeTagFile(next, true); err != nil {
-					closeReadOnly(next)
-					return nil, err
-				}
-				if err := syncDir(nextPath); err != nil {
-					closeReadOnly(next)
-					return nil, err
-				}
-			default:
-				closeReadOnly(next)
-				return nil, fmt.Errorf("untagged parent directory %q: %w", rel, errDirNotBridgeOwned)
+			var state dirOwnership
+			state, err = dirOwnershipState(next)
+			if err == nil && state == dirUnfinishedMake && create {
+				err = finishParentTag(next, nextPath, "", true)
+			} else if err == nil && state != dirOwned {
+				err = fmt.Errorf("untagged parent directory %q: %w", rel, errDirNotBridgeOwned)
 			}
 		}
-		cur = next
-		curPath = nextPath
+		if err != nil {
+			closeReadOnly(next)
+			return nil, err
+		}
+		cur, curPath = next, nextPath
 	}
 	return cur, nil
 }
@@ -411,19 +363,10 @@ func createTaggedLeaf(stateDir string, parentRel []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	err = writeTagFile(leafRoot, false)
-	closeReadOnly(leafRoot)
-	if err != nil {
-		return "", err
-	}
 	parentPath := filepath.Join(append([]string{stateDir}, parentRel...)...)
-	if err := syncDir(filepath.Join(parentPath, leaf)); err != nil {
-		return "", err
-	}
-	if err := syncDir(parentPath); err != nil {
-		return "", err
-	}
-	return leaf, nil
+	err = finishParentTag(leafRoot, filepath.Join(parentPath, leaf), parentPath, false)
+	closeReadOnly(leafRoot)
+	return leaf, err
 }
 
 func openTaggedLeaf(stateDir string, parentRel []string, leaf string) (*os.Root, error) {
@@ -439,13 +382,11 @@ func openTaggedLeaf(stateDir string, parentRel []string, leaf string) (*os.Root,
 	if err != nil {
 		return nil, err
 	}
-	state, err := dirOwnershipState(leafRoot)
-	if err != nil {
+	if state, err := dirOwnershipState(leafRoot); err != nil || state != dirOwned {
 		closeReadOnly(leafRoot)
-		return nil, err
-	}
-	if state != dirOwned {
-		closeReadOnly(leafRoot)
+		if err != nil {
+			return nil, err
+		}
 		return nil, errDirNotBridgeOwned
 	}
 	return leafRoot, nil
@@ -453,30 +394,27 @@ func openTaggedLeaf(stateDir string, parentRel []string, leaf string) (*os.Root,
 
 func ensureSubdirInLeaf(leafRoot *os.Root, parts ...string) (*os.Root, error) {
 	cur, closeCur := leafRoot, false
+	cleanup := func() {
+		if closeCur {
+			closeReadOnly(cur)
+		}
+	}
 	for _, part := range parts {
 		if err := checkHelperBaseName(part); err != nil {
-			if closeCur {
-				closeReadOnly(cur)
-			}
+			cleanup()
 			return nil, err
 		}
 		if _, err := cur.Lstat(part); errors.Is(err, os.ErrNotExist) {
 			if mkErr := cur.Mkdir(part, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-				if closeCur {
-					closeReadOnly(cur)
-				}
+				cleanup()
 				return nil, mkErr
 			}
 		} else if err != nil {
-			if closeCur {
-				closeReadOnly(cur)
-			}
+			cleanup()
 			return nil, err
 		}
 		next, err := openNoFollowDir(cur, part)
-		if closeCur {
-			closeReadOnly(cur)
-		}
+		cleanup()
 		if err != nil {
 			return nil, err
 		}
@@ -485,8 +423,6 @@ func ensureSubdirInLeaf(leafRoot *os.Root, parts ...string) (*os.Root, error) {
 	return cur, nil
 }
 
-// forEachRootDirName scans a directory in bounded pages so no listing scales
-// with the number of pending files (Rule 8).
 func forEachRootDirName(root *os.Root, visit func(name string) error) error {
 	f, err := root.Open(".")
 	if err != nil {
@@ -509,80 +445,57 @@ func forEachRootDirName(root *os.Root, visit func(name string) error) error {
 	}
 }
 
+func forEachRootEntry(root *os.Root, visit func(name string, info os.FileInfo) error) error {
+	return forEachRootDirName(root, func(name string) error {
+		info, err := root.Lstat(name)
+		if err != nil {
+			return ignoreNotExist(err)
+		}
+		return visit(name, info)
+	})
+}
 func leafDirState(parent *os.Root, name string) (dirOwnership, error) {
 	if !isHex32(name) {
 		return dirUntagged, nil
 	}
 	info, err := parent.Lstat(name)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return dirUntagged, nil
-		}
-		return dirUntagged, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return dirUntagged, nil
+	if err != nil || !isRealDir(info) {
+		return dirUntagged, ignoreNotExist(err)
 	}
 	sub, err := parent.OpenRoot(name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return dirUntagged, nil
-		}
-		return dirUntagged, err
+		return dirUntagged, ignoreNotExist(err)
 	}
 	state, serr := dirOwnershipState(sub)
 	closeReadOnly(sub)
 	return state, serr
 }
 
-// forEachTaggedLeaf visits and settles every tagged 32-hex leaf under
-// parentRel in bounded pages without retaining a set of visited names
-// (Rule 8), and reaps any unfinished-make or stranded-after-tag-unlink empty
-// generated leaf via removeUnfinishedLeaf (Rule 7). Any I/O error stops the
-// scan immediately (Rule 5).
-func forEachTaggedLeaf(stateDir string, parentRel []string, visit func(leaf string) error) error {
-	return forEachTaggedLeafAt(stateDir, parentRel, nil, visit)
-}
-
 func forEachTaggedLeafAt(stateDir string, parentRel []string, onWrite func(string), visit func(leaf string) error) error {
 	for {
 		parent, err := openTaggedParent(stateDir, parentRel...)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
+			return ignoreNotExist(err)
 		}
 		var ownedPage, unfinishedPage []string
 		err = forEachRootDirName(parent, func(name string) error {
-			if name == bridgeDirTagName || !isHex32(name) {
-				return nil
-			}
-			if len(ownedPage) >= dirScanPageSize && len(unfinishedPage) >= dirScanPageSize {
+			if name == bridgeDirTagName || !isHex32(name) || (len(ownedPage) >= dirScanPageSize && len(unfinishedPage) >= dirScanPageSize) {
 				return nil
 			}
 			state, serr := leafDirState(parent, name)
 			if serr != nil {
 				return serr
 			}
-			switch state {
-			case dirOwned:
-				if len(ownedPage) < dirScanPageSize {
-					ownedPage = append(ownedPage, name)
-				}
-			case dirUnfinishedMake:
-				if len(unfinishedPage) < dirScanPageSize {
-					unfinishedPage = append(unfinishedPage, name)
-				}
+			if state == dirOwned && len(ownedPage) < dirScanPageSize {
+				ownedPage = append(ownedPage, name)
+			} else if state == dirUnfinishedMake && len(unfinishedPage) < dirScanPageSize {
+				unfinishedPage = append(unfinishedPage, name)
 			}
 			return nil
 		})
 		closeReadOnly(parent)
-		if err != nil {
+		if err != nil || (len(unfinishedPage) == 0 && len(ownedPage) == 0) {
 			return err
-		}
-		if len(unfinishedPage) == 0 && len(ownedPage) == 0 {
-			return nil
 		}
 		sort.Strings(unfinishedPage)
 		for _, leaf := range unfinishedPage {
@@ -597,10 +510,7 @@ func forEachTaggedLeafAt(stateDir string, parentRel []string, onWrite func(strin
 			}
 			checkParent, perr := openTaggedParent(stateDir, parentRel...)
 			if perr != nil {
-				if errors.Is(perr, os.ErrNotExist) {
-					return nil
-				}
-				return perr
+				return ignoreNotExist(perr)
 			}
 			state, serr := leafDirState(checkParent, leaf)
 			closeReadOnly(checkParent)
@@ -614,23 +524,17 @@ func forEachTaggedLeafAt(stateDir string, parentRel []string, onWrite func(strin
 	}
 }
 
-// removeBridgeOwned routes every unlink/rmdir through removeBridgeOwnedAt.
 func removeBridgeOwned(stateDir string, kind removeKind, parentRel []string, leaf string, fileRel []string) error {
 	return removeBridgeOwnedAt(stateDir, kind, parentRel, leaf, fileRel, nil)
 }
 
-// removeBridgeOwnedAt is the bridge's single caller of unlink and rmdir (Rule 7).
-// Ownership is a place, never the shape of a filename. Five closed cases only:
-//  1. removeFileInLeaf:     one regular file inside a verified tagged 32-hex leaf.
-//  2. removeDirInLeaf:      one subdirectory tree inside a verified tagged 32-hex leaf.
-//  3. removeLeafTree:       one verified tagged 32-hex leaf tree whole.
-//  4. removeUnfinishedLeaf: one empty or partial-tag-only 32-hex dir in a tagged parent.
-//  5. removeRootStateFile:  one exact removable filename in bridgeRootFiles.
-//
-// The bridge never removes anything published in spool/.
+// removeBridgeOwnedAt is the bridge's single caller of unlink and rmdir.
+// Ownership is a place, never the shape of a filename. Six closed cases only:
+// removeFileInLeaf, removeDirInLeaf, removeLeafTree, removeUnfinishedLeaf,
+// removeInboxFile, and removeRootStateFile.
 func removeBridgeOwnedAt(stateDir string, kind removeKind, parentRel []string, leaf string, fileRel []string, onWrite func(string)) error {
 	unlinkOrRmdir := func(r *os.Root, name string) error {
-		return r.Remove(name)
+		return ignoreNotExist(r.Remove(name))
 	}
 	removeRegular := func(r *os.Root, name string) error {
 		if err := checkHelperBaseName(name); err != nil {
@@ -638,36 +542,22 @@ func removeBridgeOwnedAt(stateDir string, kind removeKind, parentRel []string, l
 		}
 		info, err := r.Lstat(name)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
+			return ignoreNotExist(err)
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if !isRegular(info) {
 			return fmt.Errorf("refusing non-regular removal %q", name)
 		}
-		err = unlinkOrRmdir(r, name)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
+		return unlinkOrRmdir(r, name)
 	}
 	var removeTree func(dir *os.Root, deferTag bool) error
 	removeTree = func(dir *os.Root, deferTag bool) error {
 		for {
 			removedAny := false
-			err := forEachRootDirName(dir, func(name string) error {
+			err := forEachRootEntry(dir, func(name string, info os.FileInfo) error {
 				if deferTag && name == bridgeDirTagName {
 					return nil
 				}
-				info, err := dir.Lstat(name)
-				if err != nil {
-					if errors.Is(err, os.ErrNotExist) {
-						return nil
-					}
-					return err
-				}
-				if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+				if isRealDir(info) {
 					sub, err := dir.OpenRoot(name)
 					if err != nil {
 						return err
@@ -678,7 +568,7 @@ func removeBridgeOwnedAt(stateDir string, kind removeKind, parentRel []string, l
 						return serr
 					}
 				}
-				if err := unlinkOrRmdir(dir, name); err != nil && !errors.Is(err, os.ErrNotExist) {
+				if err := unlinkOrRmdir(dir, name); err != nil {
 					return err
 				}
 				removedAny = true
@@ -697,140 +587,85 @@ func removeBridgeOwnedAt(stateDir string, kind removeKind, parentRel []string, l
 		}
 		cur, err := openTaggedLeaf(stateDir, parentRel, leaf)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
+			return ignoreNotExist(err)
 		}
-		defer func() { closeReadOnly(cur) }()
-		for _, part := range fileRel[:len(fileRel)-1] {
-			next, err := openNoFollowDir(cur, part)
-			closeReadOnly(cur)
-			cur = next
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				return err
-			}
+		cur, err = walkNoFollowDirs(cur, fileRel[:len(fileRel)-1]...)
+		if err != nil {
+			return ignoreNotExist(err)
 		}
+		defer closeReadOnly(cur)
 		target := fileRel[len(fileRel)-1]
 		if kind == removeFileInLeaf {
 			return removeRegular(cur, target)
 		}
 		sub, err := openNoFollowDir(cur, target)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
+			return ignoreNotExist(err)
 		}
 		err = removeTree(sub, false)
 		closeReadOnly(sub)
 		if err != nil {
 			return err
 		}
-		err = unlinkOrRmdir(cur, target)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
+		return unlinkOrRmdir(cur, target)
 
-	case removeLeafTree:
+	case removeLeafTree, removeUnfinishedLeaf:
 		if !isAllowedLeafParent(parentRel) || !isHex32(leaf) {
 			return errDirNotBridgeOwned
 		}
 		parentRoot, err := openTaggedParent(stateDir, parentRel...)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
+			return ignoreNotExist(err)
 		}
 		defer closeReadOnly(parentRoot)
 		leafRoot, err := openNoFollowDir(parentRoot, leaf)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
+			return ignoreNotExist(err)
 		}
 		state, serr := dirOwnershipState(leafRoot)
-		if serr != nil {
+		want := dirOwned
+		if kind == removeUnfinishedLeaf {
+			want = dirUnfinishedMake
+		}
+		if serr != nil || state != want {
 			closeReadOnly(leafRoot)
-			return serr
-		}
-		if state != dirOwned {
-			closeReadOnly(leafRoot)
-			return errDirNotBridgeOwned
-		}
-		if err := removeTree(leafRoot, true); err != nil {
-			closeReadOnly(leafRoot)
-			return err
-		}
-		if onWrite != nil {
-			onWrite("leaf_during_removal")
-		}
-		err = unlinkOrRmdir(leafRoot, bridgeDirTagName)
-		closeReadOnly(leafRoot)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		err = unlinkOrRmdir(parentRoot, leaf)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-
-	case removeUnfinishedLeaf:
-		if !isAllowedLeafParent(parentRel) || !isHex32(leaf) {
-			return errDirNotBridgeOwned
-		}
-		parentRoot, err := openTaggedParent(stateDir, parentRel...)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
+			if serr != nil {
+				return serr
 			}
-			return err
-		}
-		defer closeReadOnly(parentRoot)
-		leafRoot, err := openNoFollowDir(parentRoot, leaf)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		state, serr := dirOwnershipState(leafRoot)
-		if serr != nil {
-			closeReadOnly(leafRoot)
-			return serr
-		}
-		if state != dirUnfinishedMake {
-			closeReadOnly(leafRoot)
 			return errDirNotBridgeOwned
 		}
-		err = removeRegular(leafRoot, bridgeDirTagName)
+		if kind == removeLeafTree {
+			if err = removeTree(leafRoot, true); err == nil {
+				if onWrite != nil {
+					onWrite("leaf_during_removal")
+				}
+				err = unlinkOrRmdir(leafRoot, bridgeDirTagName)
+			}
+		} else {
+			err = removeRegular(leafRoot, bridgeDirTagName)
+		}
 		closeReadOnly(leafRoot)
 		if err != nil {
 			return err
 		}
-		err = unlinkOrRmdir(parentRoot, leaf)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
+		return unlinkOrRmdir(parentRoot, leaf)
 
-	case removeRootStateFile:
-		if len(fileRel) != 1 || !canRemoveRootFile(fileRel[0]) {
-			return fmt.Errorf("refusing unrecognized helper root removal %v", fileRel)
-		}
-		root, err := openHelperDirRoot(stateDir)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
+	case removeInboxFile, removeRootStateFile:
+		var root *os.Root
+		var err error
+		if kind == removeInboxFile {
+			if !isHistoryInboxParent(parentRel) || len(fileRel) != 1 || strings.HasPrefix(fileRel[0], ".") {
+				return fmt.Errorf("refusing non-inbox removal %v", fileRel)
 			}
-			return err
+			root, err = openTaggedParent(stateDir, historyPendingRel...)
+		} else {
+			if len(fileRel) != 1 || !canRemoveRootFile(fileRel[0]) {
+				return fmt.Errorf("refusing unrecognized helper root removal %v", fileRel)
+			}
+			root, err = openHelperDirRoot(stateDir)
+		}
+		if err != nil {
+			return ignoreNotExist(err)
 		}
 		defer closeReadOnly(root)
 		return removeRegular(root, fileRel[0])
@@ -838,76 +673,58 @@ func removeBridgeOwnedAt(stateDir string, kind removeKind, parentRel []string, l
 	return errors.New("unknown removal kind")
 }
 
+func walkNoFollowDirs(cur *os.Root, parts ...string) (*os.Root, error) {
+	for _, part := range parts {
+		next, err := openNoFollowDir(cur, part)
+		closeReadOnly(cur)
+		if err != nil {
+			return nil, err
+		}
+		cur = next
+	}
+	return cur, nil
+}
 func checkRegularOrAbsent(root *os.Root, name string) error {
 	if info, err := root.Lstat(name); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if !isRegular(info) {
 			return fmt.Errorf("refusing non-regular target %q", name)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	} else {
+		return ignoreNotExist(err)
 	}
 	return nil
 }
+func openWritableRootTarget(stateDir, name string) (*os.Root, error) {
+	if err := checkHelperBaseName(name); err != nil {
+		return nil, err
+	}
+	if !canWriteRootFile(name) {
+		return nil, fmt.Errorf("refusing unrecognized helper root write %q", name)
+	}
+	stateRoot, err := openHelperDirRoot(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRegularOrAbsent(stateRoot, name); err != nil {
+		closeReadOnly(stateRoot)
+		return nil, err
+	}
+	return stateRoot, nil
+}
 
 // replaceBridgeOwned is the bridge's single caller of Rename onto a destination
-// that may already exist (Rule 7). Two closed cases only:
-//  1. replaceRootStateFile: dstRel is an exact writable root filename in bridgeRootFiles.
-//  2. replaceFileInLeaf:    dstRel is a regular file inside a verified tagged leaf.
+// that may already exist: dstRel must be a writable root filename in bridgeRootFiles.
 func replaceBridgeOwned(stateDir string, kind replaceKind, srcRel, dstRel string) error {
-	stateRoot, err := openHelperDirRoot(stateDir)
+	if kind != replaceRootStateFile {
+		return errors.New("unknown replace kind")
+	}
+	stateRoot, err := openWritableRootTarget(stateDir, dstRel)
 	if err != nil {
 		return err
 	}
 	defer closeReadOnly(stateRoot)
-	switch kind {
-	case replaceRootStateFile:
-		if err := checkHelperBaseName(dstRel); err != nil {
-			return err
-		}
-		if !canWriteRootFile(dstRel) {
-			return fmt.Errorf("refusing unrecognized helper root write %q", dstRel)
-		}
-		if err := checkRegularOrAbsent(stateRoot, dstRel); err != nil {
-			return err
-		}
-	case replaceFileInLeaf:
-		parts := strings.Split(dstRel, "/")
-		var parentRel []string
-		var leaf string
-		var rest []string
-		switch {
-		case len(parts) >= 4 && parts[0] == spoolDirName && parts[1] == historyPendingDirName:
-			parentRel, leaf, rest = historyPendingRel, parts[2], parts[3:]
-		case len(parts) >= 4 && parts[0] == spoolDirName && parts[1] == spoolTmpDirName:
-			parentRel, leaf, rest = spoolTmpRel, parts[2], parts[3:]
-		default:
-			return fmt.Errorf("refusing replace outside bridge leaf: %q", dstRel)
-		}
-		cur, err := openTaggedLeaf(stateDir, parentRel, leaf)
-		if err != nil {
-			return err
-		}
-		for _, part := range rest[:len(rest)-1] {
-			next, err := openNoFollowDir(cur, part)
-			closeReadOnly(cur)
-			if err != nil {
-				return err
-			}
-			cur = next
-		}
-		err = checkRegularOrAbsent(cur, rest[len(rest)-1])
-		closeReadOnly(cur)
-		if err != nil {
-			return err
-		}
-	default:
-		return errors.New("unknown replace kind")
-	}
 	return stateRoot.Rename(srcRel, dstRel)
 }
-
-// renameToNewInRoot moves src to dst inside root only when dst does not exist.
-// It never replaces an existing file or directory.
 func renameToNewInRoot(root *os.Root, src, dst string) error {
 	if _, err := root.Lstat(dst); err == nil {
 		return fmt.Errorf("refusing to overwrite existing %q: %w", dst, os.ErrExist)
@@ -917,41 +734,45 @@ func renameToNewInRoot(root *os.Root, src, dst string) error {
 	return root.Rename(src, dst)
 }
 
-// writeFileAtomicInDir writes payload to name inside stateDir without following
-// any symlink. name must be a writable entry in bridgeRootFiles. The temporary
-// file lives inside spool/.tmp/<leaf>/atomic/.
-func writeFileAtomicInDir(stateDir, leaf, name string, payload []byte, beforeRename func()) (retErr error) {
-	if err := checkHelperBaseName(name); err != nil {
-		return err
-	}
-	if !canWriteRootFile(name) {
-		return fmt.Errorf("refusing unrecognized helper root write %q", name)
-	}
-	stateRoot, err := openHelperDirRoot(stateDir)
-	if err != nil {
-		return err
-	}
-	defer closeReadOnly(stateRoot)
-	if err := checkRegularOrAbsent(stateRoot, name); err != nil {
-		return err
-	}
-	useLeaf := leaf
-	if useLeaf == "" {
-		useLeaf, err = createTaggedLeaf(stateDir, spoolTmpRel)
-		if err != nil {
-			return err
+func openOrCreateRunLeaf(stateDir, leaf string) (string, *os.Root, func() error, error) {
+	created := leaf == ""
+	if created {
+		var err error
+		if leaf, err = createTaggedLeaf(stateDir, spoolTmpRel); err != nil {
+			return "", nil, nil, err
 		}
-		defer func() {
-			if cerr := removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, useLeaf, nil); cerr != nil && retErr == nil {
-				retErr = cerr
-			}
-		}()
 	}
-	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, useLeaf)
+	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, leaf)
+	if err != nil {
+		if created {
+			return "", nil, nil, errors.Join(err, removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, leaf, nil))
+		}
+		return "", nil, nil, err
+	}
+	return leaf, leafRoot, func() error {
+		closeReadOnly(leafRoot)
+		if created {
+			return removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, leaf, nil)
+		}
+		return nil
+	}, nil
+}
+
+func writeFileAtomicInDir(stateDir, leaf, name string, payload []byte, beforeRename func()) (retErr error) {
+	stateRoot, err := openWritableRootTarget(stateDir, name)
 	if err != nil {
 		return err
 	}
-	defer closeReadOnly(leafRoot)
+	closeReadOnly(stateRoot)
+	useLeaf, leafRoot, releaseLeaf, err := openOrCreateRunLeaf(stateDir, leaf)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := releaseLeaf(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
 	atomicDir, err := ensureSubdirInLeaf(leafRoot, "atomic")
 	if err != nil {
 		return err
@@ -961,8 +782,7 @@ func writeFileAtomicInDir(stateDir, leaf, name string, payload []byte, beforeRen
 	if err != nil {
 		return err
 	}
-	tmpName := suffix + ".tmp"
-	renamed := false
+	tmpName, renamed := suffix+".tmp", false
 	defer func() {
 		if !renamed {
 			if cerr := removeBridgeOwned(stateDir, removeFileInLeaf, spoolTmpRel, useLeaf, []string{"atomic", tmpName}); cerr != nil {
@@ -988,8 +808,7 @@ func isIssuedBatchFile(root *os.Root, name string, maxSeq uint64) bool {
 	if maxSeq == 0 || len(name) != 26 || !strings.HasSuffix(name, ".jsonl") {
 		return false
 	}
-	n, err := strconv.ParseUint(name[:20], 10, 64)
-	if err != nil || n < 1 || n > maxSeq {
+	if n, err := strconv.ParseUint(name[:20], 10, 64); err != nil || n < 1 || n > maxSeq {
 		return false
 	}
 	f, err := root.Open(name)
@@ -1001,211 +820,141 @@ func isIssuedBatchFile(root *os.Root, name string, maxSeq uint64) bool {
 	closeReadOnly(f)
 	return (rerr == nil || errors.Is(rerr, io.EOF)) && nr == 1 && head[0] == '{'
 }
-
-func countUnrecognizedInLeafParent(parent *os.Root) (int, error) {
+func countUnrecognizedDir(parent *os.Root, okEntry func(owned bool, name string, info os.FileInfo) (bool, error)) (int, error) {
 	state, err := dirOwnershipState(parent)
 	if err != nil {
 		return 0, err
 	}
-	owned := state == dirOwned
-	count := 0
-	err = forEachRootDirName(parent, func(name string) error {
-		info, lerr := parent.Lstat(name)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil
-			}
-			return lerr
+	owned, count := state == dirOwned, 0
+	err = forEachRootEntry(parent, func(name string, info os.FileInfo) error {
+		ok, e := okEntry(owned, name, info)
+		if e != nil {
+			return e
 		}
-		if info.Mode()&os.ModeSymlink == 0 && owned {
-			if info.Mode().IsRegular() && name == bridgeDirTagName {
-				return nil
-			}
-			if info.IsDir() {
-				lstate, serr := leafDirState(parent, name)
-				if serr != nil {
-					return serr
-				}
-				if lstate == dirOwned {
-					return nil
-				}
-			}
+		if !ok {
+			count++
 		}
-		count++
 		return nil
 	})
 	return count, err
 }
+func countUnrecognizedSubdir(parent *os.Root, name string, okEntry func(sub *os.Root, owned bool, en string, ei os.FileInfo) (bool, error)) (int, error) {
+	sub, err := openNoFollowDir(parent, name)
+	if err != nil {
+		return 0, ignoreNotExist(err)
+	}
+	defer closeReadOnly(sub)
+	return countUnrecognizedDir(sub, func(own bool, en string, ei os.FileInfo) (bool, error) { return okEntry(sub, own, en, ei) })
+}
 
-// countUnrecognizedHelperFiles counts caller or unexpected entries in stateDir
-// and the bridge's parent directories in bounded pages without following any
-// symlink or modifying anything on disk.
 func countUnrecognizedHelperFiles(stateDir string) (int, error) {
 	stateRoot, err := openHelperDirRoot(stateDir)
 	if err != nil {
 		return 0, err
 	}
 	defer closeReadOnly(stateRoot)
-	count := 0
+	var count int
 	var firstErr error
-	recordErr := func(e error) {
+	rec := func(e error) {
 		if e != nil && firstErr == nil {
 			firstErr = e
 		}
 	}
-	err = forEachRootDirName(stateRoot, func(name string) error {
-		info, lerr := stateRoot.Lstat(name)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil
-			}
-			return lerr
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			if info.IsDir() && name == spoolDirName {
-				return nil
-			}
-			if info.Mode().IsRegular() && isKnownRootFile(name) {
-				return nil
-			}
-		}
-		count++
-		return nil
-	})
-	recordErr(err)
-
-	if spoolRoot, serr := openNoFollowDir(stateRoot, spoolDirName); serr == nil {
-		sstate, oerr := dirOwnershipState(spoolRoot)
-		recordErr(oerr)
-		owned := oerr == nil && sstate == dirOwned
-		var maxSeq uint64
-		if rawSeq, qerr := stateRoot.ReadFile(spoolSeqName); qerr == nil {
-			if n, perr := strconv.ParseUint(strings.TrimSpace(string(rawSeq)), 10, 64); perr == nil {
-				maxSeq = n
-			} else {
-				recordErr(perr)
-			}
-		} else if !errors.Is(qerr, os.ErrNotExist) {
-			recordErr(qerr)
-		}
-		serr = forEachRootDirName(spoolRoot, func(name string) error {
-			info, lerr := spoolRoot.Lstat(name)
-			if lerr != nil {
-				if errors.Is(lerr, os.ErrNotExist) {
-					return nil
-				}
-				return lerr
-			}
-			if info.Mode()&os.ModeSymlink != 0 {
-				count++
-				return nil
-			}
-			if info.IsDir() && (name == spoolTmpDirName || name == historyPendingDirName) {
-				if subRoot, oerr := openNoFollowDir(spoolRoot, name); oerr == nil {
-					n, cerr := countUnrecognizedInLeafParent(subRoot)
-					closeReadOnly(subRoot)
-					count += n
-					recordErr(cerr)
-				} else if !errors.Is(oerr, os.ErrNotExist) {
-					recordErr(oerr)
-				}
-				return nil
-			}
-			if info.IsDir() && name == "media" {
-				n, cerr := countUnrecognizedInMedia(spoolRoot)
-				count += n
-				recordErr(cerr)
-				return nil
-			}
-			if info.Mode().IsRegular() && ((owned && name == bridgeDirTagName) || isIssuedBatchFile(spoolRoot, name, maxSeq)) {
-				return nil
-			}
+	rec(forEachRootEntry(stateRoot, func(name string, info os.FileInfo) error {
+		if !((isRealDir(info) && name == spoolDirName) || (isRegular(info) && isKnownRootFile(name))) {
 			count++
+		}
+		return nil
+	}))
+	spoolRoot, serr := openNoFollowDir(stateRoot, spoolDirName)
+	if serr != nil {
+		rec(ignoreNotExist(serr))
+		return count, firstErr
+	}
+	defer closeReadOnly(spoolRoot)
+	sstate, oerr := dirOwnershipState(spoolRoot)
+	rec(oerr)
+	owned := oerr == nil && sstate == dirOwned
+	var maxSeq uint64
+	if rawSeq, qerr := stateRoot.ReadFile(spoolSeqName); qerr == nil {
+		if n, perr := strconv.ParseUint(strings.TrimSpace(string(rawSeq)), 10, 64); perr == nil {
+			maxSeq = n
+		} else {
+			rec(perr)
+		}
+	} else {
+		rec(ignoreNotExist(qerr))
+	}
+	rec(forEachRootEntry(spoolRoot, func(name string, info os.FileInfo) error {
+		if isRealDir(info) && (name == spoolTmpDirName || name == historyPendingDirName) {
+			n, ce := countUnrecognizedSubdir(spoolRoot, name, func(sub *os.Root, own bool, en string, ei os.FileInfo) (bool, error) {
+				if !own {
+					return false, nil
+				}
+				if isRegular(ei) && en == bridgeDirTagName {
+					return true, nil
+				}
+				if name == spoolTmpDirName && isRealDir(ei) {
+					st, se := leafDirState(sub, en)
+					return st == dirOwned, se
+				}
+				return name == historyPendingDirName && isRegular(ei) && !strings.HasPrefix(en, ".") && strings.HasSuffix(en, ".pb"), nil
+			})
+			count += n
+			rec(ce)
+			return nil
+		}
+		if isRealDir(info) && name == "media" {
+			n, ce := countUnrecognizedSubdir(spoolRoot, "media", func(mediaRoot *os.Root, mOwn bool, mn string, mi os.FileInfo) (bool, error) {
+				if isRealDir(mi) && (mn == "audio" || mn == "images" || mn == "video") {
+					kn, ke := countUnrecognizedSubdir(mediaRoot, mn, func(_ *os.Root, kOwn bool, en string, ei os.FileInfo) (bool, error) {
+						return kOwn && isRegular(ei) && (!strings.HasPrefix(en, ".") || en == bridgeDirTagName), nil
+					})
+					count += kn
+					rec(ke)
+					return true, nil
+				}
+				return mOwn && isRegular(mi) && mn == bridgeDirTagName, nil
+			})
+			count += n
+			rec(ce)
+			return nil
+		}
+		if !(isRegular(info) && ((owned && name == bridgeDirTagName) || isIssuedBatchFile(spoolRoot, name, maxSeq))) {
+			count++
+		}
+		return nil
+	}))
+	return count, firstErr
+}
+
+// clearKeptHistory empties every framed notification file from the tagged
+// history inbox spool/.history-pending/ in bounded pages while holding bridge.lock.
+func clearKeptHistory(stateDir string) error {
+	for {
+		inboxRoot, err := openTaggedParent(stateDir, historyPendingRel...)
+		if err != nil {
+			return ignoreNotExist(err)
+		}
+		var page []string
+		err = forEachRootEntry(inboxRoot, func(name string, info os.FileInfo) error {
+			if !strings.HasPrefix(name, ".") && len(page) < dirScanPageSize && isRegular(info) {
+				page = append(page, name)
+			}
 			return nil
 		})
-		recordErr(serr)
-		closeReadOnly(spoolRoot)
-	} else if !errors.Is(serr, os.ErrNotExist) {
-		recordErr(serr)
-	}
-	return count, firstErr
-}
-
-func countUnrecognizedInMedia(spoolRoot *os.Root) (int, error) {
-	mediaRoot, err := openNoFollowDir(spoolRoot, "media")
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+		closeReadOnly(inboxRoot)
+		if err != nil || len(page) == 0 {
+			return err
 		}
-		return 0, err
-	}
-	defer closeReadOnly(mediaRoot)
-	mstate, err := dirOwnershipState(mediaRoot)
-	if err != nil {
-		return 0, err
-	}
-	owned, count := mstate == dirOwned, 0
-	var firstErr error
-	recordErr := func(e error) {
-		if e != nil && firstErr == nil {
-			firstErr = e
-		}
-	}
-	err = forEachRootDirName(mediaRoot, func(name string) error {
-		info, lerr := mediaRoot.Lstat(name)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil
+		for _, name := range page {
+			if err := removeBridgeOwned(stateDir, removeInboxFile, historyPendingRel, "", []string{name}); err != nil {
+				return err
 			}
-			return lerr
 		}
-		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() && (name == "audio" || name == "images" || name == "video") {
-			if kindRoot, oerr := openNoFollowDir(mediaRoot, name); oerr == nil {
-				kstate, kerr := dirOwnershipState(kindRoot)
-				recordErr(kerr)
-				kindOwned := kerr == nil && kstate == dirOwned
-				kerr = forEachRootDirName(kindRoot, func(entry string) error {
-					einfo, elerr := kindRoot.Lstat(entry)
-					if elerr != nil {
-						if errors.Is(elerr, os.ErrNotExist) {
-							return nil
-						}
-						return elerr
-					}
-					if einfo.Mode()&os.ModeSymlink != 0 || !einfo.Mode().IsRegular() || !kindOwned ||
-						(strings.HasPrefix(entry, ".") && entry != bridgeDirTagName) {
-						count++
-					}
-					return nil
-				})
-				recordErr(kerr)
-				closeReadOnly(kindRoot)
-			} else if !errors.Is(oerr, os.ErrNotExist) {
-				recordErr(oerr)
-			}
-			return nil
-		}
-		if info.Mode()&os.ModeSymlink == 0 && owned && info.Mode().IsRegular() && name == bridgeDirTagName {
-			return nil
-		}
-		count++
-		return nil
-	})
-	recordErr(err)
-	return count, firstErr
+	}
 }
 
-// clearKeptHistory removes every kept-history leaf under spool/.history-pending/
-// while holding the session lock.
-func clearKeptHistory(stateDir string) error {
-	return forEachTaggedLeaf(stateDir, historyPendingRel, func(leaf string) error {
-		return removeBridgeOwned(stateDir, removeLeafTree, historyPendingRel, leaf, nil)
-	})
-}
-
-// clearLinkState clears state belonging to a link (waiting table, kept
-// history, and group-name snapshot) while leaving spool-seq and published
-// hand-over batches intact (Rule 6). Caller must hold bridge.lock.
 func clearLinkState(stateDir string, onRowsRead func(int)) error {
 	if err := emptyWaitingStore(stateDir, onRowsRead); err != nil {
 		return fmt.Errorf("empty_waiting_store: %w", err)
@@ -1218,16 +967,11 @@ func clearLinkState(stateDir string, onRowsRead func(int)) error {
 	}
 	return nil
 }
-
-// clearHelperState removes removable root state files from the closed table
-// (leaving bridge.lock and spool-seq intact) and, when includeLeaves is true
-// (caller holds the session lock), kept-history leaves. Returns the first
-// error instead of swallowing it (Rule 5 and Rule 6).
-func clearHelperState(stateDir string, includeLeaves bool) error {
+func clearHelperState(stateDir string, includeInbox bool) error {
 	if stateDir == "" {
 		return nil
 	}
-	names := make([]string, 0, len(bridgeRootFiles))
+	var names []string
 	for name, policy := range bridgeRootFiles {
 		if policy.remove {
 			names = append(names, name)
@@ -1239,11 +983,10 @@ func clearHelperState(stateDir string, includeLeaves bool) error {
 			return fmt.Errorf("remove_%s: %w", name, err)
 		}
 	}
-	if !includeLeaves {
-		return nil
-	}
-	if err := clearKeptHistory(stateDir); err != nil {
-		return fmt.Errorf("clear_kept_history: %w", err)
+	if includeInbox {
+		if err := clearKeptHistory(stateDir); err != nil {
+			return fmt.Errorf("clear_kept_history: %w", err)
+		}
 	}
 	return nil
 }

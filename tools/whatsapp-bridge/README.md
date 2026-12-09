@@ -71,26 +71,35 @@ are read:
 Exactly one mode flag is required:
 
 - `--capture-approved`: capture only chats matching the approved scope,
-  enforced where each record is made (before media fetch). Sets manual history
-  download so history follows the single kept-history road. Never captures
-  without a scope.
+  enforced where each record is made (before media fetch). Registers the live
+  event handler with `AddEventHandlerWithSuccessStatus` (answering yes only
+  once its batch is ready in the hand-over; no memory queue outlives the
+  handler) and sets both manual history switches (`ManualHistorySyncDownload`
+  and `DisableManualHistorySyncReceipt`). Never captures without a scope.
 - `--pair-only`: pair (or verify an existing link), emit JSON events on stdout
-  (`qr`, `linked`, `ready`), keep incoming history-sync notifications under
-  `spool/.history-pending/` for capture, and exit without capturing.
+  (`qr`, `linked`, `ready`), set both manual history switches and write
+  incoming history-sync notifications as framed files in the tagged inbox
+  `spool/.history-pending/` before sending the history receipt, and exit
+  without capturing.
 - `--list-chats`: list contact and joined-group metadata as JSON on stdout;
-  keeps any incoming history-sync notifications under `spool/.history-pending/`
-  and never captures messages.
+  sets both manual history switches and keeps any incoming history-sync
+  notifications in `spool/.history-pending/` before sending the history
+  receipt; never captures messages.
 - `--unlink`: always takes `bridge.lock` when the state folder exists, logs the
-  linked device out of WhatsApp (with manual history download enabled), removes
-  session files and receipts, empties `media-waiting.db`, clears kept history
-  and `group-names.json`, and prints `{"unlinked":true}` only when every step
-  succeeds. Leaves `spool-seq` and published hand-over files untouched.
+  linked device out of WhatsApp (with both manual history switches enabled),
+  removes session files and receipts, empties `media-waiting.db`, clears the
+  history inbox and `group-names.json`, and prints `{"unlinked":true}` only
+  when the provider confirmed sign-out and every local step succeeded. When
+  offline, removes local state and prints `{"status":"unlinked_locally",...}`
+  noting the phone may still list the device, then exits non-zero. Leaves
+  `spool-seq` and published hand-over files untouched.
 
 Every mode that takes `bridge.lock` goes through `acquireBridgeRun`: under the
 lock, it settles and removes every earlier tagged leaf (and reaps any
 unfinished-make or stranded empty generated leaf) under `spool/.tmp/`, checks
-whether `session.db` holds a linked device (clearing old link state if not),
-and creates this run's one tagged leaf.
+`spool-seq` strictly even on an idle start, checks whether `session.db` holds
+a linked device (clearing old link state if not), and creates this run's one
+tagged leaf.
 
 ## Error Disposition (Rule 5: an error is never an answer)
 
@@ -100,12 +109,12 @@ error (such as `ENOSPC`) is never interpreted as "absent", "empty", "no",
 
 | Call kind | Disposition | Behavior |
 |---|---|---|
-| File `stat`, `read`, and `decode` (`spool-seq`, `completion.json`, kept history `.pb`, directory tags, `session.db`) | **Stop** | Abort the step, leave the target file/directory in place, and report the error in stderr/status (exits non-zero on startup, publish, or unlink roads). |
+| File `stat`, `read`, and `decode` (`spool-seq`, framed history inbox `.pb`, directory tags, `session.db`) | **Stop** | Abort the step, leave the target file/directory in place, and report the error in stderr/status (exits non-zero on startup, publish, or unlink roads). |
 | Database SQL query, `Exec`, `Scan`, and row iteration (`media-waiting.db`, `session.db`) | **Stop** | Abort the step, preserve all rows in place, and report the error; never treat a failed query or row iteration as empty. |
-| Disk mutations and durability sync (`mkdir`, `write`, `sync`, `chmod`, `rename`, `link`, `unlink`, `rmdir`) | **Stop** | Abort the step, preserve the source (ready batch, waiting row, kept notification, or session state), and report the error. |
-| Community lookup and approval scope (`decideCaptureScope`) | **Not known (hold)** | Scope has three answers: `yes`, `no`, `not known`. Only a connected `no` removes a waiting row; `not known` fetches nothing, removes nothing, and asks again on the next pass. |
+| Disk mutations and durability sync (`mkdir`, `write`, `sync`, `chmod`, `rename`, `link`, `unlink`, `rmdir`) | **Stop** | Abort the step, preserve the source (ready batch, waiting row, inbox notification, or session state), and report the error. |
+| Community lookup and approval scope (`decideCaptureScope`) | **Not known (hold)** | Scope has three answers: `yes`, `no`, `not known`. Only a connected `no` removes a waiting row; `not known` refuses live ack, leaves the history inbox file in place, fetches nothing, removes nothing, and asks again on the next pass. |
 | Write-only receipts (`capture-status.json` heartbeat, `pairing-status.json`, `native-service-readiness.json`, `qr.png`) | **Report and continue** | Log the error, count it for the next receipt (`reported_errors`), and continue running (pairing QR write failure still stops pairing with `qr_artifact_failed`). |
-| Refetchable provider facts (`group names` snapshot/lookup, `community marks`, provider history `DeleteMedia`) | **Report and continue** | Log the error, count it in the next receipt, and continue; provider facts are asked again / refetched on the next pass and provider history blobs expire on WhatsApp's servers. |
+| Refetchable provider facts (`group names` snapshot/lookup, `community marks`, provider history `DeleteMedia`) | **Report and continue** | Log a fixed error reason (never provider URLs/media auth tokens), count it in the next receipt, and continue; provider facts are asked again / refetched on the next pass and provider history blobs expire on WhatsApp's servers. |
 
 ## Durable State, Path Inventory, and Retirement Owners
 
@@ -125,8 +134,8 @@ removals through `removeBridgeOwnedAt`):
 | `bridge.lock` | Advisory `flock` lock file; kept permanently (never unlinked/removed) so contenders always lock the same inode. |
 | `session.db` | whatsmeow linked-device session store (SQLite, secret material); retired on `--unlink` / logout when the session ends. |
 | `session.db-wal`, `session.db-shm`, `session.db-journal` | SQLite WAL/SHM/journal sidecars for `session.db`; retired on `--unlink` / logout when the session ends. |
-| `media-waiting.db`, `media-waiting.db-wal`, `media-waiting.db-shm`, `media-waiting.db-journal` | Bridge-owned SQLite backlog (`media_waiting` table, never holds message text, queried strictly in bounded pages); each waiting row is retired only by the ready batch's `completion.json` matching `(seq, chat_jid, msg_id)` so an older completion never removes a newer revision, or by a connected `scopeNo` / permanent download failure; emptied and sidecars removed on `--unlink` or start without a linked device. |
-| `capture-status.json` | Heartbeat receipt (`connected`, `connected_through`, `dropped_messages`, `media_waiting_for_disk`, `unrecognized_files`, `reported_errors`, `expired_history_notifications`; no identifiers or text); replaced atomically as a write-only receipt and removed on `--unlink`. |
+| `media-waiting.db`, `media-waiting.db-wal`, `media-waiting.db-shm`, `media-waiting.db-journal` | Bridge-owned SQLite backlog (`media_waiting` table, never holds message text or saved chat titles, queried strictly in bounded pages); a failed insert fails the handler; each waiting row is retired by the drain only after its follow-up batch is ready, matching `(seq, chat_jid, msg_id)` so an older revision never removes a newer row, or by a connected `scopeNo` / provider-answered permanent failure (a disconnect retires nothing); emptied and sidecars removed on `--unlink` or start without a linked device. |
+| `capture-status.json` | Heartbeat receipt (`connected`, `connected_through`, `media_waiting_for_disk`, `unrecognized_files`, `reported_errors`, `expired_history_notifications`; no identifiers or text); replaced atomically as a write-only receipt and removed on `--unlink`. |
 | `pairing-status.json` | Fixed, content-free pairing status receipt; replaced atomically and removed on `--unlink`. |
 | `native-service-readiness.json` | Authenticated startup readiness receipt (`pid`, `paired`, `connected`); replaced atomically and removed on `--unlink`. |
 | `qr.png` (and `qr.txt` cleanup-only) | Pairing QR picture; replaced atomically during pairing and removed when pairing ends or on `--unlink`. |
@@ -154,18 +163,17 @@ Every temporary file of a run lives inside that run's one tagged 32-hex leaf:
 | `spool/.tmp/<leaf>/atomic/<16-hex>.tmp` | Atomic staging file for root-file replacements (`writeFileAtomicInDir` -> `replaceBridgeOwned`); promoted by rename or discarded on settle. |
 | `spool/.tmp/<leaf>/media/{audio,images,video}/<16-hex>.tmp` | In-progress streaming media downloads; discarded on settle if interrupted. |
 | `spool/.tmp/<leaf>/media/{audio,images,video}/<stem>-<token><ext>` | Completed downloads awaiting inclusion in a batch directory; moved into `building/` or discarded on settle. |
-| `spool/.tmp/<leaf>/building/<20-digit-batch>/{records.jsonl,completion.json,media/...}` | Unready batch directory under construction; promoted by one atomic rename to `ready/` or discarded whole by settle. |
-| `spool/.tmp/<leaf>/ready/<20-digit-batch>/{records.jsonl,completion.json,media/...}` | Ready batch directory and completion file; published by `publishReadyBatch` (live or at settle), which links media, moves `records.jsonl`, applies `completion.json`, and retires/removes the ready directory last. |
-| `spool/.tmp/<leaf>/history/<safe-id>.pb.<16-hex>.tmp` | Staged history-sync notification moved into `spool/.history-pending/` (recovered on settle if whole; otherwise discarded with the run leaf). |
+| `spool/.tmp/<leaf>/building/<20-digit-batch>/{records.jsonl,media/...}` | Unready batch directory under construction; promoted by one atomic rename to `ready/` or discarded whole by settle. |
+| `spool/.tmp/<leaf>/ready/<20-digit-batch>/{records.jsonl,media/...}` | Ready batch directory; published by `publishReadyBatch` (live or at settle), which links media, moves `records.jsonl`, and retires/removes the ready directory last. |
+| `spool/.tmp/<leaf>/history/<16-hex>.tmp` | In-progress framed history-sync notification renamed atomically into `spool/.history-pending/`; discarded with the run leaf if interrupted before rename (no history receipt was sent). |
 
-### Kept history (`spool/.history-pending/`) and provider copies
+### History inbox (`spool/.history-pending/`) and provider copies
 
 | Path | Role & Retirement Owner |
 |---|---|
-| `spool/.history-pending/.olympus-bridge-owned` | Ownership tag on the kept-history parent inside the hand-over (dot-prefixed so `ctx.local.list('spool')` never shows it; `history-pending/` at the helper root is gone). |
-| `spool/.history-pending/<32-hex-leaf>/.olympus-bridge-owned` | Ownership tag on the kept-history leaf; removed whole once empty or on `--unlink` / unlinked start. |
-| `spool/.history-pending/<32-hex-leaf>/<safe-id>.pb` | Kept `HistorySyncNotification` protobuf (remote or inline); retired only by the ready batch's `completion.json` carrying its last record (or immediately if zero allowed messages), after 7-day provider expiry (counted), or on `--unlink` / start without a linked device. |
-| Provider's history blob/copy (on WhatsApp's servers) | Asked to be deleted (`DeleteMedia`) only after the kept file is gone while connected; if that fails or is killed, the provider's own expiry ends it and nothing is lost. |
+| `spool/.history-pending/.olympus-bridge-owned` | Ownership tag on the single tagged history inbox inside the hand-over (dot-prefixed so `ctx.local.list('spool')` never shows it). |
+| `spool/.history-pending/<ts>-<seq>-<safe-id>.pb` | Framed `HistorySyncNotification` file (magic + length + CRC32 + protobuf, remote or inline), written before sending the history receipt; retired only by the history drain after its batches are ready, on provider gone / 7-day expiry (counted), or on `--unlink` / start without a linked device. |
+| Provider's history blob/copy (on WhatsApp's servers) | Asked to be deleted (`DeleteMedia`, logging only a fixed error reason on failure) only after the inbox file is removed while connected; if that fails or is killed, the provider's own expiry ends it and nothing is lost. |
 
 ### Volume free-space ancestor lookup
 
@@ -193,17 +201,15 @@ only relative paths validated by `checkLocalRelPath` / `localRelInside`:
 
 The following boundaries are intentional and accepted by design:
 
-- **Live messages or records in memory at a kill:** a live message still in the
-  in-memory queue or in an unready `building/` directory when the process is
-  killed is not yet captured; ready is the only acceptance boundary.
+- **A kill between the library's own write of its session state and the bridge's write (or live messages in memory before ready):** a live message or notification killed between whatsmeow's session-state write and the bridge's ready batch / inbox write may be treated as delivered by the provider and ignored on resend; closing that window would require keeping message text outside the hand-over, which is forbidden.
 - **A kill between two media links of one publish:** startup settle finishes
   publishing the ready batch, accepting an already-present hard link only when
   it is the same inode (`os.SameFile`) and completing the remaining links and
   record move.
 - **A repeat / replay of a published record file after connector emit:** if the
   connector crashes after `emit` returns and before removing the record file,
-  the next `sync` reads and emits the same file again and the store absorbs the
-  duplicate by external ID.
+  the next `sync` skips already-known plain messages (preserving newer edits
+  and tolerating already-removed attachments) and removes the record file.
 - **The provider SDK / library's own writes during pairing:** whatsmeow manages
   its own SQLite transactions into `session.db` while negotiating and storing a
   new linked-device identity during pairing.

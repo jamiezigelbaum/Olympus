@@ -27,39 +27,25 @@ type groupNamesReceipt struct {
 	Groups    map[string]string `json:"groups"`
 }
 
-// groupNameCache holds the bridge's own memory of WhatsApp group subjects
-// (@g.us), persisted in group-names.json (0600). One writer (remember) changes
-// the table, and one publisher (publishChat) makes every standalone name
-// record by reading the table at the moment it writes — callers pass only the
-// chat JID, never a name (13:18Z correction).
 type groupNameCache struct {
-	mu         sync.Mutex
-	names      map[string]string
-	failed     map[string]time.Time
-	spoolDir   string
-	leaf       string
-	loaded     bool
-	lookup     func(chat types.JID) (*types.GroupInfo, error)
-	listJoined func() ([]*types.GroupInfo, error)
-	allow      scopeGate
-	publish    func(spoolRecord)
-	status     *captureStatus
-	now        func() time.Time
-	onWrite    func(string)
+	mu, persistMu, publishMu sync.Mutex
+	names                    map[string]string
+	failed                   map[string]time.Time
+	spoolDir, leaf           string
+	loaded                   bool
+	lookup                   func(chat types.JID) (*types.GroupInfo, error)
+	listJoined               func() ([]*types.GroupInfo, error)
+	allow                    scopeGate
+	publish                  func(spoolRecord)
+	status                   *captureStatus
+	now                      func() time.Time
+	onWrite                  func(string)
 }
 
-func newGroupNameCache(
-	spoolDir string,
-	lookup func(chat types.JID) (*types.GroupInfo, error),
-	listJoined func() ([]*types.GroupInfo, error),
-) *groupNameCache {
+func newGroupNameCache(spoolDir string, lookup func(types.JID) (*types.GroupInfo, error), listJoined func() ([]*types.GroupInfo, error)) *groupNameCache {
 	c := &groupNameCache{
-		names:      make(map[string]string),
-		failed:     make(map[string]time.Time),
-		spoolDir:   spoolDir,
-		lookup:     lookup,
-		listJoined: listJoined,
-		now:        time.Now,
+		names: map[string]string{}, failed: map[string]time.Time{},
+		spoolDir: spoolDir, lookup: lookup, listJoined: listJoined, now: time.Now,
 	}
 	c.loadFromDisk()
 	return c
@@ -68,7 +54,6 @@ func newGroupNameCache(
 func sanitizeGroupName(raw string) string {
 	return sanitizePreviewField(strings.Join(strings.Fields(raw), " "), groupNameMaxBytes)
 }
-
 func (c *groupNameCache) attachSpoolDir(spoolDir string) {
 	if spoolDir == "" {
 		return
@@ -86,8 +71,7 @@ func (c *groupNameCache) attachSpoolDir(spoolDir string) {
 
 func (c *groupNameCache) loadFromDisk() {
 	c.mu.Lock()
-	dir := c.spoolDir
-	status := c.status
+	dir, status := c.spoolDir, c.status
 	if dir == "" || c.loaded {
 		c.mu.Unlock()
 		return
@@ -99,99 +83,72 @@ func (c *groupNameCache) loadFromDisk() {
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Printf("olympus-whatsapp-bridge: read group names snapshot: %v", err)
-			if status != nil {
-				status.recordError()
-			}
+			status.recordError()
 		}
 		return
 	}
 	var receipt groupNamesReceipt
 	if err := json.Unmarshal(raw, &receipt); err != nil {
 		log.Printf("olympus-whatsapp-bridge: decode group names snapshot: %v", err)
-		if status != nil {
-			status.recordError()
-		}
+		status.recordError()
 		return
 	}
 	if len(receipt.Groups) == 0 {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for jid, name := range receipt.Groups {
-		key := normalizeChatJID(jid)
-		clean := sanitizeGroupName(name)
-		if key != "" && clean != "" && c.names[key] == "" {
+		if key, clean := normalizeChatJID(jid), sanitizeGroupName(name); key != "" && clean != "" && c.names[key] == "" {
 			c.names[key] = clean
 		}
 	}
+	c.mu.Unlock()
 }
-
-func (c *groupNameCache) persistSnapshot(snapshot map[string]string, dir, leaf string) {
-	if dir == "" || len(snapshot) == 0 {
+func (c *groupNameCache) persistSnapshot() {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	c.mu.Lock()
+	dir, leaf, onWrite, clock, status := c.spoolDir, c.leaf, c.onWrite, c.now, c.status
+	if dir == "" || len(c.names) == 0 {
+		c.mu.Unlock()
 		return
 	}
-	payload, err := json.Marshal(groupNamesReceipt{
-		Version:   1,
-		UpdatedAt: c.now().UTC().Format(time.RFC3339),
-		Groups:    snapshot,
-	})
+	snapshot := make(map[string]string, len(c.names))
+	for k, v := range c.names {
+		snapshot[k] = v
+	}
+	c.mu.Unlock()
+	payload, err := json.Marshal(groupNamesReceipt{Version: 1, UpdatedAt: clock().UTC().Format(time.RFC3339), Groups: snapshot})
 	if err != nil {
 		log.Printf("olympus-whatsapp-bridge: encode group names snapshot: %v", err)
-		if c.status != nil {
-			c.status.recordError()
-		}
+		status.recordError()
 		return
 	}
-	payload = append(payload, '\n')
-	var beforeRename func()
-	if c.onWrite != nil {
-		beforeRename = func() { c.onWrite("group_names") }
-	}
-	if err := writeFileAtomicInDir(dir, leaf, groupNamesFileName, payload, beforeRename); err != nil {
+	if err := writeFileAtomicInDir(dir, leaf, groupNamesFileName, append(payload, '\n'), hookFor(onWrite, "group_names")); err != nil {
 		log.Printf("olympus-whatsapp-bridge: save group names snapshot: %v", err)
-		if c.status != nil {
-			c.status.recordError()
-		}
+		status.recordError()
 	}
 }
-
-func (c *groupNameCache) cloneNamesLocked() map[string]string {
-	out := make(map[string]string, len(c.names))
-	for k, v := range c.names {
-		out[k] = v
-	}
-	return out
-}
-
-// publishChat is the single writer that makes and enqueues every standalone
-// chat_name record. Callers pass only the chat JID, never a name: it reads
-// the latest name from c.names and enqueues while holding c.mu so an older
-// name can never be enqueued after a newer one (13:18Z correction).
 func (c *groupNameCache) publishChat(chat types.JID) {
 	if c == nil || chat.Server != types.GroupServer || chat.User == "" {
 		return
 	}
 	c.mu.Lock()
-	allow := c.allow
-	publish := c.publish
+	allow, publish := c.allow, c.publish
 	c.mu.Unlock()
 	if publish == nil || (allow != nil && !allow(chat)) {
 		return
 	}
 	key := normalizeChatJID(chat.String())
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
 	c.mu.Lock()
-	name := c.names[key]
-	clock := c.now
-	if name != "" && c.publish != nil {
-		c.publish(newGroupNameRecord(chat, name, clock))
-	}
+	name, clock, pub := c.names[key], c.now, c.publish
 	c.mu.Unlock()
+	if name != "" && pub != nil {
+		pub(newGroupNameRecord(chat, name, clock))
+	}
 }
-
-// remember is the single writer of the group-name table. When the sanitized
-// name differs from the value currently held, it persists the snapshot and
-// asks publishChat to emit the current name for chat.
 func (c *groupNameCache) remember(chat types.JID, rawName string) {
 	if chat.Server != types.GroupServer || chat.User == "" {
 		return
@@ -208,20 +165,14 @@ func (c *groupNameCache) remember(chat types.JID, rawName string) {
 	}
 	c.names[key] = clean
 	delete(c.failed, key)
-	snapshot := c.cloneNamesLocked()
-	dir := c.spoolDir
-	leaf := c.leaf
 	onWrite := c.onWrite
 	c.mu.Unlock()
-	c.persistSnapshot(snapshot, dir, leaf)
+	c.persistSnapshot()
 	if onWrite != nil {
 		onWrite("group_names_after_write")
 	}
 	c.publishChat(chat)
 }
-
-// knownChats returns the sorted list of group JIDs currently in the table,
-// without copying their names (13:18Z correction).
 func (c *groupNameCache) knownChats() []types.JID {
 	if c == nil {
 		return nil
@@ -235,23 +186,18 @@ func (c *groupNameCache) knownChats() []types.JID {
 	sort.Strings(keys)
 	out := make([]types.JID, 0, len(keys))
 	for _, k := range keys {
-		chat, err := types.ParseJID(k)
-		if err == nil && chat.Server == types.GroupServer && chat.User != "" {
+		if chat, err := types.ParseJID(k); err == nil && chat.Server == types.GroupServer && chat.User != "" {
 			out = append(out, chat)
 		}
 	}
 	return out
 }
 
-// publishApprovedChats asks publishChat to emit the current name for each
-// chat in chats. Because publishChat reads c.names at emit time under c.mu, a
-// startup replay can never publish a stale title after a newer one.
 func (c *groupNameCache) publishApprovedChats(chats []types.JID) {
 	for _, chat := range chats {
 		c.publishChat(chat)
 	}
 }
-
 func (c *groupNameCache) seedFromJoined() {
 	if c.listJoined == nil {
 		return
@@ -259,9 +205,7 @@ func (c *groupNameCache) seedFromJoined() {
 	groups, err := c.listJoined()
 	if err != nil {
 		log.Printf("olympus-whatsapp-bridge: list joined groups: %v", err)
-		if c.status != nil {
-			c.status.recordError()
-		}
+		c.status.recordError()
 		return
 	}
 	for _, group := range groups {
@@ -287,7 +231,6 @@ func (c *groupNameCache) nameFor(chat types.JID) string {
 	}
 	lookup := c.lookup
 	c.mu.Unlock()
-
 	if lookup == nil {
 		return ""
 	}
@@ -295,9 +238,7 @@ func (c *groupNameCache) nameFor(chat types.JID) string {
 	if err != nil || info == nil {
 		if err != nil {
 			log.Printf("olympus-whatsapp-bridge: lookup group name: %v", err)
-			if c.status != nil {
-				c.status.recordError()
-			}
+			c.status.recordError()
 		}
 		c.mu.Lock()
 		c.failed[key] = c.now()
@@ -323,14 +264,9 @@ func groupNamesFor(ctx context.Context, client providerClient, spoolDir string) 
 	clientGroupNamesMu.Lock()
 	cache, ok := clientGroupNames[client]
 	if !ok {
-		cache = newGroupNameCache(
-			spoolDir,
-			func(chat types.JID) (*types.GroupInfo, error) {
-				return client.GetGroupInfo(ctx, chat)
-			},
-			func() ([]*types.GroupInfo, error) {
-				return client.GetJoinedGroups(ctx)
-			},
+		cache = newGroupNameCache(spoolDir,
+			func(chat types.JID) (*types.GroupInfo, error) { return client.GetGroupInfo(ctx, chat) },
+			func() ([]*types.GroupInfo, error) { return client.GetJoinedGroups(ctx) },
 		)
 		clientGroupNames[client] = cache
 	}
@@ -342,10 +278,9 @@ func groupNamesFor(ctx context.Context, client providerClient, spoolDir string) 
 }
 
 func forgetClientGroupNames(client providerClient) {
-	if client == nil {
-		return
+	if client != nil {
+		clientGroupNamesMu.Lock()
+		delete(clientGroupNames, client)
+		clientGroupNamesMu.Unlock()
 	}
-	clientGroupNamesMu.Lock()
-	delete(clientGroupNames, client)
-	clientGroupNamesMu.Unlock()
 }
