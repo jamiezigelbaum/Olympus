@@ -9,6 +9,7 @@ import { createStoreEntities } from './entities.ts';
 import { createJournalSettler } from './journal.ts';
 import { runMigrations } from './migrate.ts';
 import { createStoreReaders } from './reads.ts';
+import { applyOwnerRuleChangeTx, evaluateOwnerRuleChange } from './rule-changes.ts';
 import { applyDeleteOwnerRule, applyUndoOwnerRuleChange, applyUpsertOwnerRule } from './rules.ts';
 import { ExactFloat32VectorIndex, type VectorOps } from './vectors.ts';
 import { runItemWrite } from './write-path.ts';
@@ -56,6 +57,15 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
       runItemWrite(db, secretScreen, { kind: 'replace_chunks', input }, onVec, journal.afterWrite),
     rescreenItem: async (itemId) =>
       runItemWrite(db, secretScreen, { kind: 'rescreen', itemId }, onVec, journal.afterWrite),
+    applyOwnerRuleChange: async (change, opts) => {
+      const outcome = applyOwnerRuleChangeTx(db, change, opts);
+      if (outcome.result.status === 'applied') {
+        onVec(outcome.vectorOps);
+        journal.afterWrite();
+      }
+      return outcome.result;
+    },
+    checkOwnerRuleChange: async (change) => evaluateOwnerRuleChange(db, change),
     upsertOwnerRule: async (input) => {
       const outcome = applyUpsertOwnerRule(db, input);
       onVec(outcome.vectorOps);

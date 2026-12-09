@@ -44,6 +44,8 @@ const storeMethods = {
   findPeopleByQuery: true,
   addPeopleExclusion: true,
   listPeopleExclusions: true,
+  applyOwnerRuleChange: true,
+  checkOwnerRuleChange: true,
   upsertOwnerRule: true,
   deleteOwnerRule: true,
   undoOwnerRuleChange: true,
