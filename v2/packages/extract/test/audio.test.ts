@@ -138,6 +138,8 @@ function boundaryPeakAmplitude(
   return peak;
 }
 
+// The archive never searches PATH for its speech program (V1_FIXTURE.md).
+const SPEECH_PROGRAM = process.platform === 'darwin' ? '/usr/bin/say' : '/usr/bin/espeak-ng';
 const TEST_SEARCH_PATH = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
 
 function makeScratchRoot(parent: string): string {
@@ -168,21 +170,20 @@ runExtractorConformance(async ({ limits }) => {
 }, 'AudioExtractor');
 
 describe('AudioExtractor proofs (L9)', () => {
-  // Warm LH's in-memory speechCache in separate hooks so each macOS `say` call stays well under 5s.
-  beforeAll(() => {
-    makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en');
-  });
-  beforeAll(() => {
-    makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt');
-  });
-  beforeAll(() => {
-    makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en');
+  // Warm LH's in-memory speechCache once so each later speech call is a cache hit.
+  beforeAll(async () => {
+    await withTempDir('olympus-l9-speech-', async (dir) => {
+      makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en', SPEECH_PROGRAM, dir);
+      makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt', SPEECH_PROGRAM, dir);
+      makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en', SPEECH_PROGRAM, dir);
+    });
   });
 
   test('transcribes LH connector voice-note fixtures re-encoded to 16kHz mono inside sandbox', async () => {
     await withTempDir('olympus-l9-lh-voice-', async (dir) => {
-      generateArchive({ seed: 1, outDir: dir, scale: 'small' });
-      const connectorsDir = join(dir, 'connectors');
+      const outDir = join(dir, 'archive');
+      generateArchive({ seed: 1, outDir, scale: 'small', speechProgram: SPEECH_PROGRAM });
+      const connectorsDir = join(outDir, 'connectors');
       const files = await readdir(connectorsDir);
       const transcriptFile = files.find((f) => f.endsWith('-transcripts.json'));
       expect(transcriptFile).toBeDefined();

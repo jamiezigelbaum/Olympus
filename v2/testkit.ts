@@ -3,9 +3,11 @@
 // Milestone 0 tests 1a/1b decide Bun or Node; the lock deletes one branch here.
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 type HookFn = () => void | Promise<void>;
 type TestFn = () => void | Promise<void>;
@@ -23,6 +25,19 @@ interface RunnerAdapter {
 const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 
 export const runtime: 'bun' | 'node' = isBun ? 'bun' : 'node';
+
+// Milestone 0 locked Bun to v2/.bun-version (lead 9 Dec 13:13Z): the repository refuses any other
+// Bun itself, so no shell's search path decides which one runs the tests.
+if (isBun) {
+  const pinned = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '.bun-version'),
+    'utf8',
+  ).trim();
+  const running = (globalThis as unknown as { Bun: { version: string } }).Bun.version;
+  if (running !== pinned) {
+    throw new Error(`v2 tests need Bun ${pinned} (v2/.bun-version); this is Bun ${running}.`);
+  }
+}
 
 async function loadRunner(): Promise<RunnerAdapter> {
   if (isBun) {

@@ -109,7 +109,8 @@ export interface EmbedInputItem {
   readonly text?: string;
   readonly image_path?: string;
   readonly image_bytes?: Uint8Array;
-  readonly task?: 'query' | 'document';
+  /** Required (L0 Amendment 36): a question is embedded as 'query', a stored piece as 'document'. */
+  readonly task: 'query' | 'document';
 }
 
 export interface EmbedJobInput {

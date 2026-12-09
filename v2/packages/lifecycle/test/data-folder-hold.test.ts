@@ -2,7 +2,16 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mergeLimitsOverrides } from '@olympus/memory-core';
 import { expect, test, withTempDir } from '../../../testkit.ts';
-import { createCredentialStore } from '../src/credentials.ts';
+import { createCredentialStore, holdDataFolder } from '../src/index.ts';
+
+if (import.meta.main && process.argv[2] === 'engine-lifetime-fixture') {
+  // Compose across packages here. The engine's test helper takes the frozen hold dependency.
+  const { runEngineLifetimeFixture } = await import(
+    '../../olympus/test/engine-process-lifetime-child.ts'
+  );
+  await runEngineLifetimeFixture(holdDataFolder);
+  process.exit(0);
+}
 
 test('wall 3 refuses a second process while held and accepts its next write after SIGKILL', async () => {
   await withTempDir('l2-data-folder-hold-', async (dataDir) => {
