@@ -69,9 +69,11 @@ async function observeProbe(
   path: string,
   paths: Record<string, string>,
 ): Promise<ProbeReport> {
+  await mkdir(scratchRoot, { recursive: true });
   const runner = createExtractRunner({
     allowedRoot: root,
     scratchRoot,
+    searchPath: [],
     readers: [probeReader],
     limits: DEFAULT_LIMITS,
   });
@@ -155,9 +157,12 @@ test('wall 1 every registered reader refuses links to files outside the allowed 
       await mkdir(home);
       const { root, paths, markers } = await plantCanaries(work, home, systemTemp);
       const { models, calls } = recordingRouter();
+      const scratchRoot = join(work, 'extract-scratch');
+      await mkdir(scratchRoot, { recursive: true });
       const runner = createExtractRunner({
         allowedRoot: root,
-        scratchRoot: join(work, 'extract-scratch'),
+        scratchRoot,
+        searchPath: [],
         readers: [probeReader],
         limits: DEFAULT_LIMITS,
       });

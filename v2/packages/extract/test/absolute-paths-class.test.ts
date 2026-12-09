@@ -34,6 +34,7 @@ for (const field of ['input', 'allowedRoot', 'scratchRoot', 'modulePath'] as con
         const { input, ...options } = fixture;
         return createExtractRunner({
           ...options,
+          searchPath: [],
           limits: DEFAULT_LIMITS,
           readers: [
             {

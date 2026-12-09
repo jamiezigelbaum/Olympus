@@ -205,7 +205,10 @@ async function observe(
   };
 
   const allowedRoot = join(dir, canary.directory);
+  const scratchRoot = join(dir, 'extract-scratch');
+  const searchPath = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
   await mkdir(allowedRoot, { recursive: true });
+  await mkdir(scratchRoot, { recursive: true });
   const imagePath = join(allowedRoot, canary.file + '.png');
   const audioPath = join(allowedRoot, canary.file + '.wav');
   const pdfPath = join(allowedRoot, canary.file + '.pdf');
@@ -224,7 +227,8 @@ async function observe(
       const extractor = createExtractRunner({
         models,
         allowedRoot,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot,
+        searchPath,
         limits: DEFAULT_LIMITS,
       });
       const extraction = await extractor.extract({
@@ -246,7 +250,8 @@ async function observe(
       const extractor = createExtractRunner({
         models,
         allowedRoot,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot,
+        searchPath,
         limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
       });
       const extraction = await extractor.extract({
@@ -272,7 +277,8 @@ async function observe(
       const extractor = createExtractRunner({
         models,
         allowedRoot,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot,
+        searchPath,
         limits: DEFAULT_LIMITS,
       });
       const extraction = await extractor.extract({

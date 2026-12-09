@@ -4,6 +4,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { accessSync, constants, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
+import type { OwnedDir } from '@olympus/memory-core/owned-dir';
 import { assertAbsolutePath, withProbeScratchDir } from './scratch.ts';
 
 export type SandboxBackend = 'darwin-sandbox-exec' | 'linux-bwrap' | 'custom';
@@ -42,7 +43,7 @@ export interface SandboxCommand {
 }
 
 export interface SandboxProbeContext {
-  readonly taggedScratchDir: string;
+  readonly scratch: OwnedDir;
   readonly bwrapBin: string | null;
 }
 
@@ -113,15 +114,6 @@ export const LINUX_RUNTIME_READS: readonly SandboxReadEntry[] = [
   rt('/sys/devices/system/cpu', 'tree', 'read-only kernel CPU topology for runtime thread pool'),
 ];
 
-// Standard OS binary directories used only when a caller omits searchPath (never reads PATH env).
-const DARWIN_DEFAULT_SEARCH_PATH: readonly string[] = [
-  '/opt/homebrew/bin',
-  '/usr/local/bin',
-  '/usr/bin',
-  '/bin',
-];
-const LINUX_DEFAULT_SEARCH_PATH: readonly string[] = ['/usr/local/bin', '/usr/bin', '/bin'];
-
 const PROBE_DIR_MODE = 0o700; // number-ok: POSIX owner-only probe directory mode
 
 const BWRAP_BASE =
@@ -149,12 +141,6 @@ export function getBunRuntime(): BunRuntimeApi {
   const bun = (globalThis as { Bun?: BunRuntimeApi }).Bun;
   if (!bun) throw new Error('Bun runtime required');
   return bun;
-}
-
-export function defaultToolSearchPath(platform: NodeJS.Platform): readonly string[] {
-  if (platform === 'darwin') return DARWIN_DEFAULT_SEARCH_PATH;
-  if (platform === 'linux') return LINUX_DEFAULT_SEARCH_PATH;
-  return [];
 }
 
 export function safeRealpath(target: string): string {
@@ -309,11 +295,11 @@ function probeFail(res: ReturnType<typeof spawnSync>): { ok: false; reason: stri
 function probeFileConfinement(
   platform: NodeJS.Platform,
   wrap: SandboxWrapper,
-  taggedScratchDir: string,
+  scratch: OwnedDir,
 ): { ok: true } | { ok: false; reason: string } {
   const runtimeBin = resolveAbsoluteExecutable(process.execPath);
   if (!runtimeBin) return { ok: false, reason: 'runtime executable path could not be resolved' };
-  return withProbeScratchDir(taggedScratchDir, (leaf) => {
+  return withProbeScratchDir(scratch, (leaf) => {
     const inputDir = join(leaf, 'in');
     const awayDir = join(leaf, 'away');
     const scratchDir = join(leaf, 'run');
@@ -358,10 +344,10 @@ export function resolveFileSandbox(
 ): SandboxResolution {
   const effective = ctx ?? activeProbeContext;
   if (platform === 'darwin') {
-    if (!effective?.taggedScratchDir) {
+    if (!effective?.scratch) {
       return {
         ok: false,
-        reason: 'macOS file-and-network sandbox unavailable: tagged scratch directory required',
+        reason: 'macOS file-and-network sandbox unavailable: owned scratch directory required',
       };
     }
     const wrap: SandboxWrapper = (view, args) => ({
@@ -370,7 +356,7 @@ export function resolveFileSandbox(
       env: view.env,
       backend: 'darwin-sandbox-exec',
     });
-    const check = probeFileConfinement('darwin', wrap, effective.taggedScratchDir);
+    const check = probeFileConfinement('darwin', wrap, effective.scratch);
     return check.ok
       ? { ok: true, backend: 'darwin-sandbox-exec', platform: 'darwin', wrap }
       : { ok: false, reason: `macOS file-and-network sandbox unavailable: ${check.reason}` };
@@ -379,11 +365,11 @@ export function resolveFileSandbox(
     const failPrefix = 'Linux file-and-network sandbox unavailable (install bubblewrap)';
     const bwrapBin = effective?.bwrapBin ?? null;
     if (!bwrapBin) return { ok: false, reason: `${failPrefix}: bwrap not found` };
-    if (!effective?.taggedScratchDir) {
-      return { ok: false, reason: `${failPrefix}: tagged scratch directory required` };
+    if (!effective?.scratch) {
+      return { ok: false, reason: `${failPrefix}: owned scratch directory required` };
     }
     const wrap: SandboxWrapper = (view, args) => buildBwrapCommand(view, args, bwrapBin);
-    const check = probeFileConfinement('linux', wrap, effective.taggedScratchDir);
+    const check = probeFileConfinement('linux', wrap, effective.scratch);
     return check.ok
       ? { ok: true, backend: 'linux-bwrap', platform: 'linux', wrap }
       : { ok: false, reason: `${failPrefix}: ${check.reason}` };

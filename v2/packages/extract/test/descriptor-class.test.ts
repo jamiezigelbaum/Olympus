@@ -58,7 +58,7 @@ test('extract child cannot read a canary on a descriptor held open by its parent
       const { dev, ino } = await parentHandle.stat();
       const request = JSON.stringify({ fd: parentHandle.fd, dev, ino });
       await writeFile(input, request);
-      const paths = { scratchRoot, allowedRoot };
+      const paths = { scratchRoot, allowedRoot, searchPath: [] as readonly string[] };
       const runner = createExtractRunner({
         ...paths,
         limits: DEFAULT_LIMITS,

@@ -1,6 +1,7 @@
 // Conformance and proof tests for audio extraction via createExtractRunner (L9, Plan 4.2, R23, P14).
 
 import { spawnSync } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createExtractRunner } from '@olympus/extract';
@@ -137,6 +138,14 @@ function boundaryPeakAmplitude(
   return peak;
 }
 
+const TEST_SEARCH_PATH = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
+
+function makeScratchRoot(parent: string): string {
+  const root = join(parent, 'extract-scratch');
+  mkdirSync(root, { recursive: true });
+  return root;
+}
+
 const audioConfDirs: TempDirHandle[] = [];
 afterAll(async () => {
   await Promise.all(audioConfDirs.map((h) => h.cleanup()));
@@ -148,7 +157,8 @@ runExtractorConformance(async ({ limits }) => {
   return {
     extractor: createExtractRunner({
       limits,
-      scratchRoot: join(scratch.dir, 'extract-scratch'),
+      scratchRoot: makeScratchRoot(scratch.dir),
+      searchPath: TEST_SEARCH_PATH,
       models: makeStubRouter(() => 'Sample conformance transcript.'),
     }),
     sampleFilename: 'sample.wav',
@@ -188,7 +198,8 @@ describe('AudioExtractor proofs (L9)', () => {
       let currentExpected = '';
       const extractor = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         models: makeStubRouter(async (input) => {
           seenCalls.push(input);
           const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
@@ -244,7 +255,8 @@ describe('AudioExtractor proofs (L9)', () => {
       let inspectedBits = 0;
       const extractor = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         models: makeStubRouter(async (input) => {
           const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
           expect(info).not.toBeNull();
@@ -296,7 +308,8 @@ describe('AudioExtractor proofs (L9)', () => {
       const progressEvents: AudioProgress[] = [];
       const extractor = createExtractRunner({
         limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 5 },
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         onProgress: (p) => progressEvents.push(p),
         models: makeStubRouter(async (input, idx) => {
           const bytes = new Uint8Array(await readFile(input.audio_path));
@@ -359,7 +372,8 @@ describe('AudioExtractor proofs (L9)', () => {
       const progressEvents: AudioProgress[] = [];
       const fullExtractor = createExtractRunner({
         limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 3 },
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         onProgress: (p) => progressEvents.push(p),
         models: makeStubRouter(async (input, idx) => {
           const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
@@ -402,7 +416,8 @@ describe('AudioExtractor proofs (L9)', () => {
       const partialProgress: number[] = [];
       const partialExtractor = createExtractRunner({
         limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 3 },
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         onProgress: (p) => partialProgress.push(p.completedChunks),
         models: makeStubRouter((_input, idx) => {
           if (idx === 2) throw new Error('transcribe service interrupted');
@@ -434,7 +449,8 @@ describe('AudioExtractor proofs (L9)', () => {
 
       const extractor = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         models: makeStubRouter(async (input) => {
           const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
           expect(info?.sampleRate).toBe(16000);
@@ -474,7 +490,8 @@ describe('AudioExtractor proofs (L9)', () => {
       let called = 0;
       const extractor = createExtractRunner({
         limits: { ...DEFAULT_LIMITS, EXTRACT_MAX_FILE_BYTES: 1024 },
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         models: makeStubRouter(() => {
           called += 1;
           return 'never';
@@ -507,7 +524,8 @@ describe('AudioExtractor proofs (L9)', () => {
       await writeFile(validWavPath, validWav);
       const noSandboxAudio = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         sandbox: () => ({ ok: false, reason: 'sandbox unavailable for test' }),
         models: makeStubRouter(() => {
           called += 1;

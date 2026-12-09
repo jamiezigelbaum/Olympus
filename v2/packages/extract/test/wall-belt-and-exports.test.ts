@@ -216,9 +216,12 @@ test('wall 1 refuses a reader module whose Bun.build produces more than one outp
       ].join('\n'),
     );
     await writeFile(input, 'hello');
+    const scratchRoot = join(dir, 'extract-scratch');
+    await mkdir(scratchRoot);
     const runner = extract.createExtractRunner({
       limits: DEFAULT_LIMITS,
-      scratchRoot: join(dir, 'extract-scratch'),
+      scratchRoot,
+      searchPath: [],
       readers: [{ name: 'multi-out', supportedMimeTypes: ['text/plain'], modulePath: mod }],
     });
     const res = await runner.extract({
@@ -261,7 +264,10 @@ test('extract factory refuses to create a runner without searchPath', async () =
     const scratchRoot = join(work, 'scratch');
     await mkdir(scratchRoot);
     // Exercise runtime validation when a caller omits a required field.
-    const options = { limits: DEFAULT_LIMITS, scratchRoot } as extract.ExtractRunnerOptions;
+    const options = {
+      limits: DEFAULT_LIMITS,
+      scratchRoot,
+    } as unknown as extract.ExtractRunnerOptions;
     expect(() => extract.createExtractRunner(options)).toThrow(/searchPath/i);
   });
 });

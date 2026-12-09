@@ -21,7 +21,8 @@ export const crashReceipt = 'crash-receipt.json';
 export function crashRunner(spec: CrashCase, interrupt = false) {
   const { models } = recordingRouter();
   let step = 0;
-  const paths = { allowedRoot: spec.allowedRoot, scratchRoot: spec.scratchRoot };
+  const searchPath = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
+  const paths = { allowedRoot: spec.allowedRoot, scratchRoot: spec.scratchRoot, searchPath };
   return createExtractRunner({
     ...paths,
     limits: DEFAULT_LIMITS,

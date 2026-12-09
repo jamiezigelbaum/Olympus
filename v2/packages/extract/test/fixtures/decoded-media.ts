@@ -1,3 +1,4 @@
+import { mkdirSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { deflateSync } from 'node:zlib';
@@ -56,10 +57,14 @@ export function mediaExtractor(
   models: Pick<ModelRouter, 'run'>,
   limits: Limits = DEFAULT_LIMITS,
 ): Extractor {
+  const scratchRoot = join(allowedRoot, '.extract-scratch');
+  mkdirSync(scratchRoot, { recursive: true });
+  const searchPath = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
   return extract.createExtractRunner({
     name: 'registered-media',
     allowedRoot,
-    scratchRoot: join(allowedRoot, '.extract-scratch'),
+    scratchRoot,
+    searchPath,
     limits,
     models,
   });

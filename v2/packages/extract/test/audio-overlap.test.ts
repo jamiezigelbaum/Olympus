@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createExtractRunner } from '@olympus/extract';
 import type { AudioProgress } from '@olympus/extract';
@@ -21,8 +21,12 @@ test('Audio cuts within silence that began before the current chunk', async () =
     );
     await writeFile(path, voice);
     const progress: AudioProgress[] = [];
+    const scratchRoot = join(dir, 'extract-scratch');
+    await mkdir(scratchRoot, { recursive: true });
+    const searchPath = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
     const extractor = createExtractRunner({
-      scratchRoot: join(dir, 'extract-scratch'),
+      scratchRoot,
+      searchPath,
       limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
       models: {
         async run<J extends ModelJob>(job: J): Promise<ModelRunResult<J>> {

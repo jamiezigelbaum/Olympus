@@ -12,6 +12,7 @@ import type {
   Limits,
   ModelRouter,
 } from '@olympus/memory-core';
+import type { OwnedDir } from '@olympus/memory-core/owned-dir';
 import {
   AUDIO_MIME_TYPES,
   IMAGE_MIME_TYPES,
@@ -31,7 +32,6 @@ import {
 } from './boundary.ts';
 import type { ExtractErrorCode } from './boundary.ts';
 import {
-  defaultToolSearchPath,
   getBunRuntime,
   readStdinJson,
   resolveAbsoluteExecutable,
@@ -43,7 +43,7 @@ import {
   writeStdoutLine,
 } from './sandbox.ts';
 import type { SandboxBackend, SandboxProbe, SandboxResolution } from './sandbox.ts';
-import { assertAbsolutePath, prepareTaggedScratchDir, withScratchDir } from './scratch.ts';
+import { assertAbsolutePath, openScratchDir, withScratchDir } from './scratch.ts';
 
 export type ExtractLimits = Pick<
   Limits,
@@ -90,7 +90,7 @@ export interface ExtractDoctorReport {
 export interface ExtractRunnerOptions {
   readonly limits: ExtractLimits;
   readonly scratchRoot: string;
-  readonly searchPath?: readonly string[];
+  readonly searchPath: readonly string[];
   readonly name?: string;
   readonly readers?: readonly RegisteredReader[];
   readonly models?: Pick<ModelRouter, 'run'>;
@@ -146,7 +146,7 @@ function isRetryableModelError(err: unknown, aborted: boolean): boolean {
 interface MediaExtractDeps {
   readonly models: Pick<ModelRouter, 'run'>;
   readonly limits: ExtractLimits;
-  readonly taggedScratchDir: string;
+  readonly scratch: OwnedDir;
   readonly allowedRoot?: string;
   readonly ffmpegCmd: string | null;
   readonly priority?: 'interactive' | 'background';
@@ -189,7 +189,7 @@ async function extractMediaWithModel(
     ...(deps.priority ? { priority: deps.priority } : {}),
   };
 
-  return withScratchDir(deps.taggedScratchDir, async (scratchDir): Promise<ExtractResult> => {
+  return withScratchDir(deps.scratch, async (scratchDir): Promise<ExtractResult> => {
     if (job === 'see') {
       const prepared = await prepareImageInSandbox({
         sandbox,
@@ -334,22 +334,25 @@ function buildDoctorChecks(
 }
 
 export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunner {
-  const taggedScratchDir = prepareTaggedScratchDir(options.scratchRoot);
+  if (!Array.isArray(options.searchPath)) {
+    throw new Error('searchPath is required');
+  }
+  const searchPath = options.searchPath;
+  for (const dir of searchPath) assertAbsolutePath(dir, 'searchPath entry');
   if (options.allowedRoot !== undefined) assertAbsolutePath(options.allowedRoot, 'allowedRoot');
   const readers: RegisteredReader[] = [];
   for (const r of options.readers ?? []) {
     assertAbsolutePath(r.modulePath, 'reader modulePath');
     readers.push(r);
   }
-  const searchPath = options.searchPath ?? defaultToolSearchPath(process.platform);
-  for (const dir of searchPath) assertAbsolutePath(dir, 'searchPath entry');
+  const scratch = openScratchDir(options.scratchRoot);
   const probe = options.sandbox ?? resolveFileSandbox;
   const maxFileBytes = options.limits.EXTRACT_MAX_FILE_BYTES;
   const stallMs = options.limits.EXTRACT_CHILD_STALL_MS;
   const runtimeBin = resolveAbsoluteExecutable(process.execPath);
   const ffmpegCmd = resolveToolPath(options.ffmpegCommand ?? 'ffmpeg', searchPath);
   const bwrapCmd = resolveToolPath(options.bwrapCommand ?? 'bwrap', searchPath);
-  const probeCtx = { taggedScratchDir, bwrapBin: bwrapCmd };
+  const probeCtx = { scratch, bwrapBin: bwrapCmd };
   let cachedSandbox: SandboxResolution | null = null;
   const getSandbox = (): SandboxResolution =>
     (cachedSandbox ??= withActiveProbeContext(probeCtx, () => probe(process.platform, probeCtx)));
@@ -363,7 +366,7 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
     ? {
         models: options.models,
         limits: options.limits,
-        taggedScratchDir,
+        scratch,
         allowedRoot: options.allowedRoot,
         ffmpegCmd,
         priority: options.priority,
@@ -389,11 +392,11 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
         platform: process.platform,
         ffmpegPath: ffmpegCmd,
         bwrapPath: bwrapCmd,
-        scratchDir: taggedScratchDir,
+        scratchDir: scratch.path,
         sandbox: sandbox.ok
           ? { ok: true, backend: sandbox.backend }
           : { ok: false, reason: sandbox.reason },
-        checks: buildDoctorChecks(process.platform, ffmpegCmd, bwrapCmd, taggedScratchDir, sandbox),
+        checks: buildDoctorChecks(process.platform, ffmpegCmd, bwrapCmd, scratch.path, sandbox),
       };
     },
     supports(mimeType: string, filename?: string): boolean {
@@ -424,7 +427,7 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
       if (!bundleBytes || !runtimeBin) {
         return { status: 'failed', error: 'child_failed', retryable: false };
       }
-      return withScratchDir(taggedScratchDir, async (scratchDir): Promise<ExtractResult> => {
+      return withScratchDir(scratch, async (scratchDir): Promise<ExtractResult> => {
         const bundlePath = join(scratchDir, 'reader.js');
         await writeFile(bundlePath, bundleBytes, { flag: 'wx' });
         const box: { result: ExtractResult | null } = { result: null };

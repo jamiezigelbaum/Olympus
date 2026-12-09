@@ -1,6 +1,7 @@
 // Conformance and proof tests for ExtractRunner (L9, Plan 3.2, R37, P14, M0 test 1a).
 // Runs under `bun test` via v2/testkit.ts.
 
+import { mkdirSync } from 'node:fs';
 import { mkdir, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -19,6 +20,12 @@ const PROGRESS_MODULE = join(
   'progress-reader.mjs',
 );
 
+function makeScratchRoot(parent: string): string {
+  const root = join(parent, 'extract-scratch');
+  mkdirSync(root, { recursive: true });
+  return root;
+}
+
 const conformanceDirs: TempDirHandle[] = [];
 afterAll(async () => {
   await Promise.all(conformanceDirs.map((h) => h.cleanup()));
@@ -30,7 +37,8 @@ runExtractorConformance(async ({ limits }) => {
   return {
     extractor: createExtractRunner({
       limits,
-      scratchRoot: join(scratch.dir, 'extract-scratch'),
+      scratchRoot: makeScratchRoot(scratch.dir),
+      searchPath: [],
       readers: [
         {
           name: 'good-text',
@@ -54,7 +62,8 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, content, 'utf8');
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: [],
         readers: [
           {
             name: 'good-text',
@@ -98,7 +107,8 @@ describe('ExtractRunner proofs (L9)', () => {
       const expected = 'Real framed reply payload.';
       await writeFile(filePath, expected, 'utf8');
       const runner = createExtractRunner({
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: [],
         readers: [
           {
             name: 'noisy-text',
@@ -130,7 +140,8 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, 'first line\nsecond unreadable line', 'utf8');
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: [],
         readers: [
           {
             name: 'partial-reader',
@@ -160,7 +171,8 @@ describe('ExtractRunner proofs (L9)', () => {
       const filePath = join(dir, 'hang.txt');
       await writeFile(filePath, 'trigger hang', 'utf8');
       const runner = createExtractRunner({
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: [],
         readers: [
           {
             name: 'hang-reader',
@@ -190,7 +202,8 @@ describe('ExtractRunner proofs (L9)', () => {
       const filePath = join(dir, 'prog.txt');
       await writeFile(filePath, '10,300', 'utf8');
       const runner = createExtractRunner({
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: [],
         readers: [
           {
             name: 'prog-reader',
@@ -220,7 +233,8 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, 'payload', 'utf8');
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: [],
         readers: [
           {
             name: 'thrower',
@@ -296,7 +310,8 @@ describe('ExtractRunner proofs (L9)', () => {
         await writeFile(filePath, body, 'utf8');
         const runner = createExtractRunner({
           limits: DEFAULT_LIMITS,
-          scratchRoot: join(dir, 'extract-scratch'),
+          scratchRoot: makeScratchRoot(dir),
+          searchPath: [],
           readers: [
             {
               name: 'net-reader',
@@ -329,7 +344,8 @@ describe('ExtractRunner proofs (L9)', () => {
       const data = 'a'.repeat(256);
       await writeFile(filePath, data, 'utf8');
       const runner = createExtractRunner({
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: [],
         readers: [
           {
             name: 'good',
@@ -380,7 +396,8 @@ describe('ExtractRunner proofs (L9)', () => {
         const runner = createExtractRunner({
           limits: DEFAULT_LIMITS,
           allowedRoot: root,
-          scratchRoot: join(dir, 'extract-scratch'),
+          scratchRoot: makeScratchRoot(dir),
+          searchPath: [],
           readers: [
             {
               name: 'good',
@@ -437,7 +454,8 @@ describe('ExtractRunner proofs (L9)', () => {
 
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: [],
         readers: [
           {
             name: 'good',
@@ -468,7 +486,8 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, 'a', 'utf8');
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: [],
         readers: [
           {
             name: 'hang',

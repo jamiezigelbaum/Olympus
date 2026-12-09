@@ -2,7 +2,7 @@
 // Proves all five bounds through the unified createExtractRunner with real media fixtures.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +27,14 @@ import { makeMultiPagePdf } from '../../../proving-ground/archive/formats.ts';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { toRecordExtractResultInput } from '../src/boundary.ts';
 import { canary, makeWav, taggedPng } from './fixtures/media-boundary.ts';
+
+const TEST_SEARCH_PATH = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
+
+function makeScratchRoot(parent: string): string {
+  const root = join(parent, 'extract-scratch');
+  mkdirSync(root, { recursive: true });
+  return root;
+}
 
 const FIXTURES_MODULE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'readers.ts');
 const EXPECTED_SEE_INSTRUCTION =
@@ -115,7 +123,8 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
 
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         models: spy.router,
         readers: [
           {
@@ -214,7 +223,8 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
         const spy = makeInspectingRouter({ trustKind });
         const extractor = createExtractRunner({
           limits: DEFAULT_LIMITS,
-          scratchRoot: join(dir, 'extract-scratch'),
+          scratchRoot: makeScratchRoot(dir),
+          searchPath: TEST_SEARCH_PATH,
           models: spy.router,
         });
         const audioRes = await extractor.extract({
@@ -292,7 +302,8 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       });
       const extractor = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         models: audioSpy.router,
       });
       const taggedStat = await stat(taggedWavPath);
@@ -321,7 +332,8 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       const seeSpy = makeInspectingRouter();
       const seeExtractor = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         models: seeSpy.router,
       });
       const seeOut = await seeExtractor.extract({
@@ -382,7 +394,8 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
         });
         const audio = createExtractRunner({
           models: audioSpy.router,
-          scratchRoot: join(dir, 'extract-scratch'),
+          scratchRoot: makeScratchRoot(dir),
+          searchPath: TEST_SEARCH_PATH,
           limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
           onProgress: (p) => progressEvents.push(p),
         });
@@ -416,7 +429,8 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
         const seeSpy = makeInspectingRouter({ onRun: async () => ({ text: `${token}-see` }) });
         const seeOut = await createExtractRunner({
           limits: DEFAULT_LIMITS,
-          scratchRoot: join(dir, 'extract-scratch'),
+          scratchRoot: makeScratchRoot(dir),
+          searchPath: TEST_SEARCH_PATH,
           models: seeSpy.router,
         }).extract({
           item_id: 'b4-see',
@@ -459,7 +473,8 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       });
       const audioRes = await createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         models: audioSpy.router,
       }).extract({
         item_id: 'b5-audio',
@@ -479,7 +494,8 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       });
       const seeRes = await createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         models: seeSpy.router,
       }).extract({
         item_id: 'b5-see',
@@ -493,7 +509,8 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       const txtSt = await stat(txtPath);
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
-        scratchRoot: join(dir, 'extract-scratch'),
+        scratchRoot: makeScratchRoot(dir),
+        searchPath: TEST_SEARCH_PATH,
         readers: [
           {
             name: 'good-text',
