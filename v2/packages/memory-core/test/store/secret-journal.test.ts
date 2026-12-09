@@ -248,7 +248,7 @@ async function checkpointFixture(dir: string) {
 async function assertPurged(store: Store, id: string, dir: string) {
   const { fts, vectors } = canaryQueries();
   assert.equal(await store.getItem(high, id), null);
-  assert.deepEqual(await store.getChunksForItem(high, id), []);
+  assert.deepEqual(await store.getChunksForItem(high, id, { limit: 20 }), []);
   assert.deepEqual((await store.searchFts(high, fts)).hits, []);
   assert.deepEqual((await store.searchVectors(high, vectors)).hits, []);
   assert.deepEqual(await store.searchNames(high, canary), []);

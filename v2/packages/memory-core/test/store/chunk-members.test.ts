@@ -64,7 +64,7 @@ async function promoteToSecret(store: Store, middle: Message) {
 
 async function assertAbsent(store: Store, anchors: readonly Message[]) {
   for (const anchor of anchors) {
-    assert.deepEqual(await store.getChunksForItem(high, anchor.item_id), []);
+    assert.deepEqual(await store.getChunksForItem(high, anchor.item_id, { limit: 20 }), []);
   }
   assert.deepEqual((await store.searchFts(high, { query: canary, limit: 10 })).hits, []);
   const vectors = await store.searchVectors(high, { vector, limit: 10 });
@@ -131,7 +131,7 @@ storeTest('a member still governs its chunk after its date and chat move', async
     const saved = await store.getItem(high, middle.item_id);
     assert.equal(saved?.authored_at, input.authored_at);
     assert.equal(saved?.conversation_id, input.conversation_id);
-    assert.deepEqual(await store.getChunksForItem(low, first.item_id), []);
+    assert.deepEqual(await store.getChunksForItem(low, first.item_id, { limit: 20 }), []);
     const fts = await store.searchFts(low, { query: canary, limit: 10 });
     assertWithheld(fts, data.id, canary, data.heading);
     await assertVisible(store, high, first, data, canary);
@@ -201,6 +201,6 @@ for (const [kind, reason] of refusals) {
     assert.equal(result.reason, reason);
     assert.deepEqual(await bytesContain(dir, 'refusedchunkcanary'), []);
     assert.deepEqual(await bytesContain(dir, 'firstcanary'), []);
-    assert.deepEqual(await store.getChunksForItem(high, first.item_id), []);
+    assert.deepEqual(await store.getChunksForItem(high, first.item_id, { limit: 20 }), []);
   });
 }

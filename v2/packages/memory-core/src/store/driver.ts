@@ -13,7 +13,26 @@ export interface SqlRunResult {
 export interface SqliteStatement {
   run(...params: SqlParam[]): SqlRunResult;
   get<T = Record<string, unknown>>(...params: SqlParam[]): T | undefined;
-  all<T = Record<string, unknown>>(...params: SqlParam[]): T[];
+  all<T = Record<string, unknown>>(maxRows: number, ...params: SqlParam[]): T[];
+}
+
+export function walkKeysetPages<T, C = number>(
+  stmt: SqliteStatement,
+  pageSize: number,
+  initialCursor: C,
+  nextCursor: (last: T) => C,
+  buildParams: (cursor: C, limit: number) => readonly SqlParam[],
+  visit: (rows: readonly T[]) => boolean | void,
+): void {
+  const limit = Math.max(1, pageSize);
+  let cursor = initialCursor;
+  for (;;) {
+    const rows = stmt.all<T>(limit, ...buildParams(cursor, limit));
+    if (rows.length === 0) break;
+    if (visit(rows) === false) break;
+    if (rows.length < limit) break;
+    cursor = nextCursor(rows[rows.length - 1]!);
+  }
 }
 
 export interface SqliteDatabase {
@@ -34,7 +53,7 @@ export interface OpenDatabaseOptions {
 interface RawStmt {
   run(...p: SqlParam[]): { changes?: number | bigint; lastInsertRowid?: number | bigint };
   get(...p: SqlParam[]): unknown;
-  all(...p: SqlParam[]): unknown[];
+  iterate(...p: SqlParam[]): IterableIterator<unknown>;
   finalize?: () => void;
 }
 
@@ -48,6 +67,8 @@ interface RawDb {
 
 const foldSqlText = (val: unknown): string =>
   val == null ? '' : String(val).normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+
+const utf16LenSql = (val: unknown): number => (val == null ? 0 : String(val).length);
 
 const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 
@@ -73,15 +94,38 @@ function wrapDatabase(
     }
   };
 
+  const readBounded = <T>(
+    st: RawStmt,
+    maxRows: number,
+    stmtName: string | undefined,
+    norm: (r: unknown) => unknown,
+    params: readonly SqlParam[],
+  ): T[] => {
+    const label = stmtName ?? 'unnamed_sql';
+    if (typeof maxRows !== 'number' || !Number.isInteger(maxRows) || maxRows < 0) {
+      throw new RangeError(`SQL statement "${label}" requires a non-negative integer row bound`);
+    }
+    if (typeof st.iterate !== 'function') {
+      throw new Error(`SQL statement "${label}" requires a driver statement with iterate()`);
+    }
+    const out: T[] = [];
+    for (const row of st.iterate(...params)) {
+      if (out.length >= maxRows) {
+        throw new RangeError(`SQL statement "${label}" exceeded row bound ${maxRows}`);
+      }
+      out.push(norm(row) as T);
+    }
+    return out;
+  };
+
   const pragma = (s: string): unknown => {
-    if (raw.pragma) return raw.pragma(s);
     if (s.includes('=')) {
       raw.exec(`PRAGMA ${s.trim()}`);
       return undefined;
     }
     const st = raw.prepare(`PRAGMA ${s.trim()}`);
     try {
-      return st.all();
+      return readBounded(st, 1, `pragma:${s.trim()}`, (r) => r, []);
     } finally {
       st.finalize?.();
     }
@@ -108,8 +152,8 @@ function wrapDatabase(
         const r = timed(name, () => bound.get(...p));
         return r == null ? undefined : (norm(r) as T);
       },
-      all: <T = Record<string, unknown>>(...p: SqlParam[]): T[] =>
-        timed(name, () => bound.all(...p)).map(norm) as T[],
+      all: <T = Record<string, unknown>>(maxRows: number, ...p: SqlParam[]): T[] =>
+        timed(name, () => readBounded<T>(bound, maxRows, name, norm, p)),
     };
   };
 
@@ -184,6 +228,7 @@ export async function openDatabase(
     }
   }
   raw.function?.('fold_text', foldSqlText);
+  raw.function?.('utf16_len', utf16LenSql);
   const db = wrapDatabase(raw, driver, limits, opts.onSlowSql);
   db.pragma(`busy_timeout = ${limits.DB_BUSY_TIMEOUT_MS}`);
   db.pragma('foreign_keys = ON');

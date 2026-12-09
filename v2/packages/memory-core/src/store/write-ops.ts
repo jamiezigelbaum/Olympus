@@ -11,6 +11,7 @@ import type {
   UpsertItemInput,
   UpsertItemResult,
 } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
@@ -20,34 +21,33 @@ import {
   type TierSource,
 } from '../types.ts';
 import {
-  deleteChunksForMembers,
-  purgeDerivedForItems,
+  deleteChunksForItem,
+  makeItemSecret,
+  purgeDerivedForItem,
+  resolveChunkMediaPaths,
   writeChunksForItem,
   type ChunkAnchor,
 } from './chunks.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { hasOriginalsTable, originalKindFromRaw, parseJsonObject, sha256Text } from './helpers.ts';
+import { originalKindFromRaw, parseJsonObject, sha256Text } from './helpers.ts';
 import { resolveWriteTier, type DbItemRow } from './write-helpers.ts';
 
 const EDIT_ITEM_SQL = `UPDATE items SET
-  title = ?, body_text = ?, body_hash = ?, updated_at = ?,
-  tier = ?, tier_source = ?, tier_model = ?, judge_version = ?,
-  judged_hash = ?, judged_at = ?, screened_hash = ?, metadata_json = ?
-WHERE id = ?`;
-
-const EDIT_ITEM_ORIG_SQL = `UPDATE items SET
-  title = ?, body_text = ?, body_hash = ?, updated_at = ?,
+  title = ?, body_text = ?, body_chars = ?, body_hash = ?, updated_at = ?,
   tier = ?, tier_source = ?, tier_model = ?, judge_version = ?,
   judged_hash = ?, judged_at = ?, screened_hash = ?, metadata_json = ?, original = ?
 WHERE id = ?`;
 
 export function writeEditExisting(
   db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
   secretScreen: SecretScreen,
   ex: DbItemRow,
   input: UpsertItemInput,
   now: number,
 ): UpsertItemResult {
+  resolveChunkMediaPaths(dataDir, input.chunks);
   const candBody = input.body_text !== undefined ? input.body_text : ex.body_text;
   const bodyHash =
     input.body_hash !== undefined
@@ -59,14 +59,6 @@ export function writeEditExisting(
         : ex.body_hash;
   const bodyChanged = ex.body_hash !== bodyHash;
   const rawMeta = JSON.stringify({ ...parseJsonObject(ex.metadata_json), edited_at: now });
-  const folderIds = db
-    .prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'write_f')
-    .all<{ folder_id: string }>(ex.id)
-    .map((r) => r.folder_id);
-  const personIds = db
-    .prepare('SELECT person_id FROM item_people WHERE item_id = ?', 'write_p')
-    .all<{ person_id: string }>(ex.id)
-    .map((r) => r.person_id);
 
   const resolved = resolveWriteTier({
     db,
@@ -74,14 +66,15 @@ export function writeEditExisting(
     kind: 'upsert',
     input,
     ex,
+    status: ex.status,
     itemId: ex.id,
     accountId: ex.account_id,
     source: ex.source,
     parentItemId: ex.parent_item_id,
     convId: ex.conversation_id,
     senderId: ex.sender_identity_id,
-    folderIds,
-    personIds,
+    folders: { kind: 'table', itemId: ex.id },
+    people: { kind: 'table', itemId: ex.id },
     rawTitle: ex.title,
     rawMeta,
     candBody,
@@ -94,44 +87,26 @@ export function writeEditExisting(
       ? null
       : (ex.original ?? null);
 
-  if (hasOriginalsTable(db)) {
-    db.prepare(EDIT_ITEM_ORIG_SQL, 'write_edit_item_orig').run(
-      resolved.title,
-      resolved.body,
-      bodyHash,
-      now,
-      resolved.tier,
-      resolved.tierSource,
-      resolved.tierModel,
-      resolved.judgeVersion,
-      resolved.judgedHash,
-      resolved.judgedAt,
-      resolved.screenedHash,
-      resolved.metaJson,
-      nextOriginalJson,
-      ex.id,
-    );
-  } else {
-    db.prepare(EDIT_ITEM_SQL, 'write_edit_item').run(
-      resolved.title,
-      resolved.body,
-      bodyHash,
-      now,
-      resolved.tier,
-      resolved.tierSource,
-      resolved.tierModel,
-      resolved.judgeVersion,
-      resolved.judgedHash,
-      resolved.judgedAt,
-      resolved.screenedHash,
-      resolved.metaJson,
-      ex.id,
-    );
-  }
+  db.prepare(EDIT_ITEM_SQL, 'write_edit_item').run(
+    resolved.title,
+    resolved.body,
+    resolved.body === null ? 0 : resolved.body.length,
+    bodyHash,
+    now,
+    resolved.tier,
+    resolved.tierSource,
+    resolved.tierModel,
+    resolved.judgeVersion,
+    resolved.judgedHash,
+    resolved.judgedAt,
+    resolved.screenedHash,
+    resolved.metaJson,
+    nextOriginalJson,
+    ex.id,
+  );
 
   let chunksReplaced = false;
   let purgedDerived = false;
-  const releasedSet = new Set<string>();
   const anchor: ChunkAnchor = {
     id: ex.id,
     account_id: ex.account_id,
@@ -143,25 +118,17 @@ export function writeEditExisting(
   };
 
   if (ex.status !== 'live' || resolved.tier === LEVEL_SECRET) {
-    const purged = purgeDerivedForItems(db, [ex.id]);
-    purgedDerived =
-      purged.hadChunks || Boolean(input.chunks?.length) || resolved.tier === LEVEL_SECRET;
-    for (const sha of purged.released) releasedSet.add(sha);
+    const hadChunks = purgeDerivedForItem(db, ex.id);
+    purgedDerived = hadChunks || Boolean(input.chunks?.length) || resolved.tier === LEVEL_SECRET;
   } else if (input.chunks !== undefined) {
-    if (bodyChanged) {
-      const del = deleteChunksForMembers(db, [ex.id]);
-      for (const sha of del.released) releasedSet.add(sha);
-    }
-    const writeRes = writeChunksForItem(db, anchor, input.chunks, now);
+    if (bodyChanged) deleteChunksForItem(db, ex.id);
+    const writeRes = writeChunksForItem(db, dataDir, limits, anchor, input.chunks, now);
     if (!writeRes.applied) {
       throw new Error(`Chunk write refused: ${writeRes.reason ?? 'member_not_eligible'}`);
     }
-    for (const sha of writeRes.released) releasedSet.add(sha);
     chunksReplaced = true;
   } else {
-    const del = deleteChunksForMembers(db, [ex.id]);
-    purgedDerived = del.hadChunks;
-    for (const sha of del.released) releasedSet.add(sha);
+    purgedDerived = deleteChunksForItem(db, ex.id);
   }
 
   return {
@@ -176,7 +143,6 @@ export function writeEditExisting(
     body_changed: bodyChanged,
     chunks_replaced: chunksReplaced,
     purged_derived: purgedDerived,
-    released_media_sha256s: [...releasedSet],
     original: originalKindFromRaw(nextOriginalJson),
   };
 }
@@ -230,8 +196,11 @@ export function handleVerdict(
 
 export function handleReplaceChunks(
   db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
   input: ReplaceChunksInput,
 ): ReplaceChunksResult {
+  resolveChunkMediaPaths(dataDir, input.chunks);
   const ex = db
     .prepare(
       'SELECT id, account_id, conversation_id, status, tier, body_hash, body_text FROM items WHERE id = ?',
@@ -239,16 +208,16 @@ export function handleReplaceChunks(
     )
     .get<ChunkAnchor>(input.item_id);
   if (!ex || ex.status !== 'live' || Number(ex.tier) === LEVEL_SECRET) {
-    return { applied: false, reason: 'member_not_eligible', released_media_sha256s: [] };
+    return { applied: false, reason: 'member_not_eligible' };
   }
   if (ex.body_hash !== input.expected_body_hash) {
-    return { applied: false, reason: 'stale_body', released_media_sha256s: [] };
+    return { applied: false, reason: 'stale_body' };
   }
-  const written = writeChunksForItem(db, ex, input.chunks, Date.now());
+  const written = writeChunksForItem(db, dataDir, limits, ex, input.chunks, Date.now());
   if (!written.applied) {
-    return { applied: false, reason: written.reason, released_media_sha256s: [] };
+    return { applied: false, reason: written.reason };
   }
-  return { applied: true, released_media_sha256s: written.released };
+  return { applied: true };
 }
 
 export function handleRescreen(
@@ -266,7 +235,6 @@ export function handleRescreen(
       screened_hash: ex?.screened_hash ?? null,
       secret_detected: false,
       purged_derived: false,
-      released_media_sha256s: [],
     };
   }
   const now = Date.now();
@@ -277,21 +245,14 @@ export function handleRescreen(
     metadata: parseJsonObject(ex.metadata_json),
   });
   if (scr.secret_detected) {
-    const origSet = hasOriginalsTable(db) ? ', original = NULL' : '';
-    db.prepare(
-      `UPDATE items SET tier = ${LEVEL_SECRET}, tier_source = 'secret_screen', body_text = NULL,
-         title = ?, metadata_json = ?, screened_hash = ?, tier_model = NULL,
-         judge_version = NULL, judged_hash = NULL, judged_at = NULL, updated_at = ?${origSet}
-       WHERE id = ?`,
-      'rescreen_hit',
-    ).run(
-      scr.masked_title,
-      scr.masked_metadata ? JSON.stringify(scr.masked_metadata) : '{}',
-      nextScreened,
+    makeItemSecret(db, {
+      itemId: ex.id,
+      tierSource: 'secret_screen',
+      title: scr.masked_title,
+      metaJson: scr.masked_metadata ? JSON.stringify(scr.masked_metadata) : '{}',
+      screenedHash: nextScreened,
       now,
-      ex.id,
-    );
-    const purged = purgeDerivedForItems(db, [ex.id]);
+    });
     return {
       applied: true,
       item_id: ex.id,
@@ -300,7 +261,6 @@ export function handleRescreen(
       screened_hash: nextScreened,
       secret_detected: true,
       purged_derived: true,
-      released_media_sha256s: purged.released,
     };
   }
   db.prepare(
@@ -319,6 +279,5 @@ export function handleRescreen(
     screened_hash: nextScreened,
     secret_detected: false,
     purged_derived: false,
-    released_media_sha256s: [],
   };
 }

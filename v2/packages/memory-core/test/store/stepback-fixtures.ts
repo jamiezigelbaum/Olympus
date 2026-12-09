@@ -189,7 +189,7 @@ export async function assertVisible(
   );
   assert.equal(vectors.hits[0]?.content_withheld, false);
   // Confirm the underlying chunk is visible through the same scope.
-  const chunks = await store.getChunksForItem(scope, row.item_id);
+  const chunks = await store.getChunksForItem(scope, row.item_id, { limit: 20 });
   const hit = chunks.find((entry) => entry.id === vectors.hits[0]?.chunk_id);
   assert.equal(hit?.text, data.text);
   assert.equal(hit?.heading, data.heading);

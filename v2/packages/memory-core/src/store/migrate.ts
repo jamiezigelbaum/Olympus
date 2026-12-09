@@ -13,25 +13,30 @@ const MIGRATION_FILES = [
   '0004_active_index_and_people_keys.sql',
   '0005_mixed_unit_chunks.sql',
   '0006_vectors_rechunk_owner.sql',
+  '0007_body_chars.sql',
+  '0008_media_owed.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 
 const STRONG_KINDS_SQL = STRONG_IDENTITY_KINDS.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');
 
-export function runMigrations(db: SqliteDatabase, maxVersion?: number): number {
+export function readSchemaVersion(db: SqliteDatabase): number {
   const has = db
     .prepare(
       "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
       'check_sv',
     )
     .get();
-  let version = has
-    ? Number(
-        db
-          .prepare('SELECT COALESCE(MAX(version), 0) AS v FROM schema_version', 'read_sv')
-          .get<{ v: number }>()?.v ?? 0,
-      )
-    : 0;
+  if (!has) return 0;
+  return Number(
+    db
+      .prepare('SELECT COALESCE(MAX(version), 0) AS v FROM schema_version', 'read_sv')
+      .get<{ v: number }>()?.v ?? 0,
+  );
+}
+
+export function runMigrations(db: SqliteDatabase, maxVersion?: number): number {
+  let version = readSchemaVersion(db);
   for (let idx = 0; idx < MIGRATION_FILES.length; idx += 1) {
     const nextVersion = idx + 1;
     if (nextVersion <= version) continue;

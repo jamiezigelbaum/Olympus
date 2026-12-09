@@ -1,14 +1,18 @@
 import { strict as assert } from 'node:assert';
+import { join } from 'node:path';
 import { describe } from '../../../../testkit.ts';
 import type { Store, UpsertChunkInput } from '../../src/contracts/store.ts';
+import { openDatabase } from '../../src/store/driver.ts';
 import { LEVEL_PRIVATE, LEVEL_SECURE } from '../../src/types.ts';
 import {
   account,
   chat,
   chunk,
+  deps,
   high,
   type Message,
   message,
+  replace,
   storeTest,
 } from './stepback-fixtures.ts';
 
@@ -75,7 +79,7 @@ async function seed(store: Store) {
     owedAtV1,
     'move records debt despite complete v1 coverage',
   );
-  return { moved, neighbour, owedAtV1, owedAtV2 };
+  return { originalAnchor, moved, neighbour, owedAtV1, owedAtV2 };
 }
 
 type Fixture = Awaited<ReturnType<typeof seed>>;
@@ -166,11 +170,11 @@ const doors = {
 async function checkSequence(store: Store, sequence: readonly Door[]) {
   const fixture = await seed(store);
   const failures: string[] = [];
-  async function check(write: string, expected = 1) {
+  async function check(write: string) {
     const rows = await pending(store);
     const actual = rows.filter((id) => id === fixture.moved.item_id).length;
-    if (actual !== expected) {
-      failures.push(`${write}: expected ${expected} pending member row(s), got ${actual}`);
+    if (actual !== 1) {
+      failures.push(`${write}: expected 1 pending member row, got ${actual}`);
     }
   }
 
@@ -178,9 +182,6 @@ async function checkSequence(store: Store, sequence: readonly Door[]) {
     // Collect failures so a first write cannot hide what the second write does.
     await write(store, fixture, check);
   }
-  const { moved } = fixture;
-  await writeChunks(store, moved, vectorChunk('rewritten member', moved));
-  await check('replaceChunks(member, own rewritten chunks)', 0);
   assert.deepEqual(failures, [], failures.join('\n'));
 }
 
@@ -194,6 +195,77 @@ describe('recorded re-chunk debt', () => {
       );
     }
   }
+
+  for (const size of [0, 1, 3]) {
+    storeTest(
+      `the first applied replacement of ${size} chunks pays the moved item's debt`,
+      async (store) => {
+        const { moved, neighbour, originalAnchor } = await seed(store);
+        const shared = vectorChunk('new stretch', neighbour, moved);
+        await writeChunks(store, neighbour, shared);
+        assert.ok(
+          (await pending(store)).includes(moved.item_id),
+          'another anchor covered the moved item',
+        );
+
+        for (const [reason, data, hash] of [
+          ['stale_body', vectorChunk('stale body', moved), 'old-body-hash'],
+          [
+            'stale_member',
+            vectorChunk('stale member', moved, { ...neighbour, body_hash: 'old-member-hash' }),
+            moved.body_hash,
+          ],
+          [
+            'member_outside_conversation',
+            vectorChunk('cross room', moved, originalAnchor),
+            moved.body_hash,
+          ],
+        ] as const) {
+          const refused = await store.replaceChunks({
+            item_id: moved.item_id,
+            expected_body_hash: hash,
+            chunks: [data],
+          });
+          assert.equal(refused.applied, false, reason);
+          assert.equal(refused.reason, reason);
+          assert.ok((await pending(store)).includes(moved.item_id), reason);
+        }
+
+        const chunks = Array.from({ length: size }, (_, chunk_index) => ({
+          ...vectorChunk(`new own chunk ${chunk_index}`, moved),
+          chunk_index,
+        }));
+        assert.equal((await replace(store, moved, ...chunks)).applied, true);
+        const after = await pending(store);
+        assert.ok(!after.includes(moved.item_id), 'the applied replacement paid the moved item');
+        assert.ok(after.includes(originalAnchor.item_id), 'another anchor still owes its decision');
+      },
+    );
+  }
+
+  storeTest(
+    'paying the old anchor removes its cross-conversation membership',
+    async (store, dir) => {
+      const { originalAnchor, moved } = await seed(store);
+      const db = await openDatabase(join(dir, 'olympus.db'), { ...deps, readonly: true });
+      try {
+        const crossing = db.prepare(
+          `SELECT COUNT(*) AS count
+         FROM chunks c JOIN items a ON a.id = c.item_id
+         JOIN chunk_members cm ON cm.chunk_id = c.id
+         JOIN items m ON m.id = cm.item_id
+         WHERE a.id = ? AND m.conversation_id IS NOT a.conversation_id`,
+        );
+        await writeChunks(store, originalAnchor, vectorChunk('old anchor redone', originalAnchor));
+        assert.equal(crossing.get(originalAnchor.item_id)?.count, 0);
+        const after = await pending(store);
+        assert.ok(!after.includes(originalAnchor.item_id));
+        assert.ok(after.includes(moved.item_id), 'the moved item still owes its own decision');
+      } finally {
+        db.close();
+      }
+    },
+  );
 
   storeTest(
     'index version receipts count both kinds once and restore the exact v1 backlog',

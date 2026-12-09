@@ -1,8 +1,9 @@
 // Atomic owner-rule mutations, undo ledger writes, and bulk item recomputation
-// (Plan 3.2, R8, R40, M0-11, Amendments 5 & 9).
+// (Plan 3.2, R8, R40, M0-11, Amendments 5 & 9, rulings-1213 §5).
 
 import { randomUUID } from 'node:crypto';
 import type { UpsertOwnerRuleInput } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
 import {
   LEVEL_SECRET,
   type Change,
@@ -10,92 +11,31 @@ import {
   type Level,
   type OwnerRule,
   type OwnerRuleTargetKind,
-  type TierSource,
 } from '../types.ts';
-import { purgeDerivedForItems } from './chunks.ts';
+import { makeItemSecret } from './chunks.ts';
 import type { SqliteDatabase, SqlParam } from './driver.ts';
-import { placeholders } from './filters.ts';
-import { hasOriginalsTable } from './helpers.ts';
-import {
-  loadRuleLookup,
-  resolveEffectiveTierForItem,
-  resolveEffectiveTierWithLookup,
-  resolveOwnRuleTier,
-  resolveParentItemRuleTier,
-} from './rule-resolver.ts';
-
-export {
-  purgeDerivedForItems,
-  resolveEffectiveTierForItem,
-  resolveOwnRuleTier,
-  resolveParentItemRuleTier,
-};
+import { walkResolvedCandidates } from './rule-resolver.ts';
 
 export interface RuleChangeSpec {
   readonly actor: ChangeActor;
   readonly op: string;
 }
 
-export interface CandidateItemRow {
-  readonly id: string;
-  readonly account_id: string;
-  readonly source: string;
-  readonly parent_item_id: string | null;
-  readonly conversation_id: string | null;
-  readonly sender_identity_id: string | null;
-  readonly sender_person_id: string | null;
-  readonly body_hash: string | null;
-  readonly tier: number;
-  readonly tier_source: TierSource;
-}
-
 const FOLDER_KINDS = "('folder','label','tag','notebook')";
 
-/**
- * Single recursive subtree query answering "which items depend on this item"
- * (Fix 1: whole subtree in parent-before-child depth order, whatever each child follows).
- */
+/** Cycle-safe recursive subtree query answering "which items descend from this item". */
 export const ITEM_SUBTREE_CTE =
-  'WITH RECURSIVE item_sub(id, parent_item_id, depth) AS (' +
-  'SELECT id, parent_item_id, 0 FROM items WHERE id = ? ' +
-  'UNION ALL ' +
-  'SELECT i.id, i.parent_item_id, item_sub.depth + 1 ' +
-  'FROM items i JOIN item_sub ON i.parent_item_id = item_sub.id)';
-
-export interface SubtreeDescendantRow {
-  readonly id: string;
-  readonly parent_item_id: string;
-  readonly depth: number;
-  readonly conversation_id: string | null;
-  readonly status: string;
-  readonly follows_conv: number;
-  readonly follows_folders: number;
-}
-
-export function queryItemDescendants(db: SqliteDatabase, rootId: string): SubtreeDescendantRow[] {
-  return db
-    .prepare(
-      `${ITEM_SUBTREE_CTE}
-       SELECT s.id, s.parent_item_id, s.depth,
-              i.conversation_id, i.status,
-              COALESCE(ci.follows_conv, 0) AS follows_conv,
-              COALESCE(ci.follows_folders, 0) AS follows_folders
-       FROM item_sub s
-       JOIN items i ON i.id = s.id
-       LEFT JOIN child_inheritance ci ON ci.item_id = s.id
-       WHERE s.depth > 0
-       ORDER BY s.depth ASC`,
-      'rule_sub_desc',
-    )
-    .all<SubtreeDescendantRow>(rootId);
-}
+  'WITH RECURSIVE item_sub(id) AS (' +
+  'SELECT id FROM items WHERE id = ? ' +
+  'UNION ' +
+  'SELECT i.id FROM items i JOIN item_sub s ON i.parent_item_id = s.id)';
 
 function activeSubtreeSql(table: 'folders' | 'conversations'): string {
   const pCol = table === 'folders' ? 'parent_folder_id' : 'parent_conversation_id';
   const kPred =
     table === 'folders' ? `r.target_kind IN ${FOLDER_KINDS}` : "r.target_kind = 'conversation'";
   return (
-    `WITH RECURSIVE active_sub(id) AS (SELECT ? UNION ALL ` +
+    `WITH RECURSIVE active_sub(id) AS (SELECT ? UNION ` +
     `SELECT t.id FROM ${table} t JOIN active_sub s ON t.${pCol} = s.id ` +
     `WHERE NOT EXISTS (SELECT 1 FROM owner_rules r WHERE r.rule_kind = 'tier' ` +
     `AND r.tier IS NOT NULL AND ${kPred} AND r.target_id = t.id)) SELECT id FROM active_sub`
@@ -134,106 +74,47 @@ export function targetSelector(
   };
 }
 
-export function loadLinkMap(
-  db: SqliteDatabase,
-  table: 'item_folders' | 'item_people',
-  col: 'folder_id' | 'person_id',
-  baseWhere: string,
-  params: readonly SqlParam[],
-): Map<string, string[]> {
-  const out = new Map<string, string[]>();
-  const rows = db
-    .prepare(
-      `SELECT l.item_id, l.${col} AS target_id FROM ${table} l ` +
-        `JOIN items ON items.id = l.item_id WHERE ${baseWhere}`,
-      `rule_rec_${table}`,
-    )
-    .all<{ item_id: string; target_id: string }>(...params);
-  for (const r of rows) {
-    const list = out.get(r.item_id);
-    if (list) list.push(r.target_id);
-    else out.set(r.item_id, [r.target_id]);
-  }
-  return out;
-}
-
 export function recomputeByWhere(
   db: SqliteDatabase,
+  limits: Limits,
   whereSql: string,
   whereParams: readonly SqlParam[],
   now: number,
 ): number {
-  const lookup = loadRuleLookup(db);
-  const baseWhere = `items.status = 'live' AND items.tier != ${LEVEL_SECRET} AND items.tier_source != 'secret_screen' AND (${whereSql})`;
-  const rows = db
-    .prepare(
-      `SELECT items.id, items.account_id, items.source, items.parent_item_id,
-              items.conversation_id, items.sender_identity_id, idn.person_id AS sender_person_id,
-              items.body_hash, items.tier, items.tier_source
-       FROM items LEFT JOIN identities idn ON idn.id = items.sender_identity_id
-       WHERE ${baseWhere}`,
-      'rule_rec_rows',
-    )
-    .all<CandidateItemRow>(...whereParams);
-  if (rows.length === 0) return 0;
-
-  const foldersByItem =
-    lookup.rules.folder.size > 0
-      ? loadLinkMap(db, 'item_folders', 'folder_id', baseWhere, whereParams)
-      : null;
-  const peopleByItem =
-    lookup.rules.person.size > 0
-      ? loadLinkMap(db, 'item_people', 'person_id', baseWhere, whereParams)
-      : null;
-
-  const origCol = hasOriginalsTable(db)
-    ? `, original = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE original END`
-    : '';
   const upd = db.prepare(
     `UPDATE items SET tier = ?, tier_source = ?,
-       body_text = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE body_text END,
-       title = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE title END,
-       metadata_json = CASE WHEN ? = ${LEVEL_SECRET} THEN '{}' ELSE metadata_json END,
-       tier_model = ?, judge_version = ?, judged_hash = ?, judged_at = ?, updated_at = ?${origCol}
+       tier_model = ?, judge_version = ?, judged_hash = ?, judged_at = ?, updated_at = ?
      WHERE id = ?`,
     'rule_rec_upd',
   );
   let affected = 0;
-  const secretIds: string[] = [];
-  for (const r of rows) {
-    const next = resolveEffectiveTierWithLookup(db, lookup, {
-      itemId: r.id,
-      accountId: r.account_id,
-      source: r.source,
-      parentItemId: r.parent_item_id,
-      conversationId: r.conversation_id,
-      senderIdentityId: r.sender_identity_id,
-      senderPersonId: r.sender_person_id,
-      bodyHash: r.body_hash,
-      folderIds: foldersByItem?.get(r.id) ?? [],
-      personIds: peopleByItem?.get(r.id) ?? [],
-    });
-    if (r.tier !== next.tier || r.tier_source !== next.tierSource) {
-      const args: SqlParam[] = [
-        next.tier,
-        next.tierSource,
-        next.tier,
-        next.tier,
-        next.tier,
-        next.tierModel,
-        next.judgeVersion,
-        next.judgedHash,
-        next.judgedAt,
-        now,
-      ];
-      if (origCol) args.push(next.tier);
-      args.push(r.id);
-      upd.run(...args);
-      if (next.tier === LEVEL_SECRET) secretIds.push(r.id);
+  walkResolvedCandidates(db, limits, whereSql, whereParams, 'rule_rec_rows', (rows) => {
+    for (const r of rows) {
+      if (r.cur_tier === r.eff_tier && r.cur_tier_source === r.eff_source) continue;
+      if (r.eff_tier === LEVEL_SECRET) {
+        makeItemSecret(db, {
+          itemId: r.id,
+          tierSource: r.eff_source,
+          title: null,
+          metaJson: '{}',
+          screenedHash: null,
+          now,
+        });
+      } else {
+        upd.run(
+          r.eff_tier,
+          r.eff_source,
+          r.tier_model,
+          r.judge_version,
+          r.judged_hash,
+          r.judged_at,
+          now,
+          r.id,
+        );
+      }
       affected += 1;
     }
-  }
-  if (secretIds.length > 0) purgeDerivedForItems(db, secretIds);
+  });
   return affected;
 }
 
@@ -262,26 +143,77 @@ export function recordRuleChangeRow(
   return changeId;
 }
 
-export function recomputeItems(
-  db: SqliteDatabase,
-  itemIds: readonly string[],
-  now: number,
-): number {
-  if (!itemIds.length) return 0;
-  return recomputeByWhere(db, `items.id IN (${placeholders(itemIds.length)})`, [...itemIds], now);
-}
-
 export function recomputeConversationSubtree(
   db: SqliteDatabase,
+  limits: Limits,
   conversationId: string,
   now: number,
 ): number {
   const sel = targetSelector('conversation', conversationId);
-  return recomputeByWhere(db, sel.sql, sel.params, now);
+  return recomputeByWhere(db, limits, sel.sql, sel.params, now);
+}
+
+export function upsertRuleRow(
+  db: SqliteDatabase,
+  input: UpsertOwnerRuleInput,
+  now: number,
+  stmtName: string,
+): OwnerRule {
+  return db
+    .prepare(
+      `INSERT INTO owner_rules(id, target_kind, target_id, rule_kind, tier, value_json,
+         source_origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(target_kind, target_id, rule_kind) DO UPDATE SET
+         tier = excluded.tier, value_json = excluded.value_json,
+         source_origin = excluded.source_origin, updated_at = excluded.updated_at
+       RETURNING *`,
+      stmtName,
+    )
+    .get<OwnerRule>(
+      input.id ?? randomUUID(),
+      input.target_kind,
+      input.target_id,
+      input.rule_kind,
+      input.tier ?? null,
+      input.value_json ?? '{}',
+      input.source_origin,
+      now,
+      now,
+    )!;
+}
+
+export function restoreRuleRow(
+  db: SqliteDatabase,
+  rule: OwnerRule,
+  now: number,
+  stmtName: string,
+): OwnerRule {
+  return db
+    .prepare(
+      `INSERT INTO owner_rules(id, target_kind, target_id, rule_kind, tier, value_json,
+         source_origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(target_kind, target_id, rule_kind) DO UPDATE SET
+         id = excluded.id, tier = excluded.tier, value_json = excluded.value_json,
+         source_origin = excluded.source_origin, updated_at = excluded.updated_at
+       RETURNING *`,
+      stmtName,
+    )
+    .get<OwnerRule>(
+      rule.id,
+      rule.target_kind,
+      rule.target_id,
+      rule.rule_kind,
+      rule.tier,
+      rule.value_json,
+      rule.source_origin,
+      rule.created_at,
+      now,
+    )!;
 }
 
 export function applyUpsertOwnerRule(
   db: SqliteDatabase,
+  limits: Limits,
   input: UpsertOwnerRuleInput,
 ): {
   readonly rule: OwnerRule;
@@ -299,32 +231,12 @@ export function applyUpsertOwnerRule(
         .get<OwnerRule>(input.target_kind, input.target_id, input.rule_kind) ?? null;
 
     const nextTier: Level | null = input.tier ?? null;
-    const rule = db
-      .prepare(
-        `INSERT INTO owner_rules(id, target_kind, target_id, rule_kind, tier, value_json,
-           source_origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(target_kind, target_id, rule_kind) DO UPDATE SET
-           tier = excluded.tier, value_json = excluded.value_json,
-           source_origin = excluded.source_origin, updated_at = excluded.updated_at
-         RETURNING *`,
-        'rule_upsert',
-      )
-      .get<OwnerRule>(
-        input.id ?? randomUUID(),
-        input.target_kind,
-        input.target_id,
-        input.rule_kind,
-        nextTier,
-        input.value_json ?? '{}',
-        input.source_origin,
-        now,
-        now,
-      )!;
+    const rule = upsertRuleRow(db, input, now, 'rule_upsert');
 
     let affected = 0;
-    if (input.rule_kind === 'tier' && nextTier !== null) {
+    if (input.rule_kind === 'tier' && (nextTier !== null || prevRule?.tier != null)) {
       const sel = targetSelector(input.target_kind, input.target_id);
-      affected = recomputeByWhere(db, sel.sql, sel.params, now);
+      affected = recomputeByWhere(db, limits, sel.sql, sel.params, now);
     }
 
     const changeId = input.change
@@ -341,6 +253,7 @@ export function applyUpsertOwnerRule(
 
 export function applyDeleteOwnerRule(
   db: SqliteDatabase,
+  limits: Limits,
   ruleId: string,
   change?: RuleChangeSpec,
 ): {
@@ -361,7 +274,7 @@ export function applyDeleteOwnerRule(
     let affected = 0;
     if (rule.rule_kind === 'tier') {
       const sel = targetSelector(rule.target_kind, rule.target_id);
-      affected = recomputeByWhere(db, sel.sql, sel.params, now);
+      affected = recomputeByWhere(db, limits, sel.sql, sel.params, now);
     }
 
     const changeId = change ? recordRuleChangeRow(db, change, rule.id, rule, null, now) : undefined;
@@ -385,6 +298,7 @@ export function parseRuleSnapshot(raw: string): OwnerRule | null {
 
 export function applyUndoOwnerRuleChange(
   db: SqliteDatabase,
+  limits: Limits,
   changeId: string,
   nowMs: number,
 ): { readonly undone: boolean; readonly affected_item_count: number } {
@@ -402,31 +316,14 @@ export function applyUndoOwnerRuleChange(
       const removeId = afterRule?.id ?? row.target_id;
       db.prepare('DELETE FROM owner_rules WHERE id = ?', 'rule_undo_del').run(removeId);
     } else {
-      db.prepare(
-        `INSERT INTO owner_rules(id, target_kind, target_id, rule_kind, tier, value_json,
-           source_origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(target_kind, target_id, rule_kind) DO UPDATE SET
-           id = excluded.id, tier = excluded.tier, value_json = excluded.value_json,
-           source_origin = excluded.source_origin, updated_at = excluded.updated_at`,
-        'rule_undo_restore',
-      ).run(
-        beforeRule.id,
-        beforeRule.target_kind,
-        beforeRule.target_id,
-        beforeRule.rule_kind,
-        beforeRule.tier,
-        beforeRule.value_json,
-        beforeRule.source_origin,
-        beforeRule.created_at,
-        nowMs,
-      );
+      restoreRuleRow(db, beforeRule, nowMs, 'rule_undo_restore');
     }
 
     let affected = 0;
     const targetRule = beforeRule ?? afterRule;
     if (targetRule && targetRule.rule_kind === 'tier') {
       const sel = targetSelector(targetRule.target_kind, targetRule.target_id);
-      affected = recomputeByWhere(db, sel.sql, sel.params, nowMs);
+      affected = recomputeByWhere(db, limits, sel.sql, sel.params, nowMs);
     }
 
     db.prepare(

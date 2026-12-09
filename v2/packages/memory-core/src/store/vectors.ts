@@ -1,7 +1,8 @@
-// Paged exact float32 vector scan over SQLite `chunks` (M0 test 2a, Amendment 28).
-// No vectors are cached in memory or held outside SQLite. Every page statement enforces
-// active index version, live/non-Secret eligibility across all chunk members, and ItemFilter
-// in SQL, bounded by `VECTOR_SCAN_PAGE_ROWS`, and yields between pages.
+// Paged exact float32 vector scan over SQLite `chunks` (M0 test 2a, Amendments 28 & 31).
+// No vectors are cached in memory or held outside SQLite. Each page statement walks at most
+// one `STORE_PAGE_ROWS` slice of `idx_chunks_vec_ver`, applies live/non-Secret eligibility
+// across all chunk members and ItemFilter in SQL before projecting embeddings, and yields
+// between pages until the index ends.
 
 import type { Limits } from '../limits.ts';
 import { LEVEL_SECRET, type ItemFilter } from '../types.ts';
@@ -17,8 +18,10 @@ export interface RankedVectorHit {
 
 interface VectorPageRow {
   readonly _rowid: number | bigint;
-  readonly chunk_id: string;
-  readonly item_id: string;
+  readonly max_rowid: number | bigint;
+  readonly page_count: number;
+  readonly chunk_id: string | null;
+  readonly item_id: string | null;
   readonly embedding: unknown;
 }
 
@@ -112,29 +115,45 @@ export async function scanVectorsPaged(
   },
 ): Promise<readonly RankedVectorHit[]> {
   if (params.limit <= 0) return [];
-  const pageLimit = Math.max(1, limits.VECTOR_SCAN_PAGE_ROWS);
+  const pageLimit = Math.max(1, limits.STORE_PAGE_ROWS);
   const built = buildItemFilterSql(params.filter, 'i');
-  const clauses = [
-    'c.index_version = ?',
-    'c.embedding IS NOT NULL',
-    'c.rowid > ?',
+  const eligible = [
+    'i.id IS NOT NULL',
     "i.status = 'live'",
     'i.tier != ?',
     `NOT EXISTS (
        SELECT 1 FROM chunk_members cm
        JOIN items m ON m.id = cm.item_id
-       WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
+       WHERE cm.chunk_id = p.chunk_id AND cm.item_id != p.item_id
          AND (m.status != 'live' OR m.tier = ?)
      )`,
     ...built.clauses,
-  ];
+  ].join(' AND ');
   const stmt = db.prepare(
-    `SELECT c.rowid AS _rowid, c.id AS chunk_id, c.item_id, c.embedding
-     FROM chunks c INDEXED BY idx_chunks_vec_ver
-     CROSS JOIN items i ON i.id = c.item_id
-     WHERE ${clauses.join(' AND ')}
-     ORDER BY c.rowid ASC
-     LIMIT ?`,
+    `WITH page AS MATERIALIZED (
+       SELECT c.rowid AS _rowid, c.id AS chunk_id, c.item_id
+       FROM chunks c INDEXED BY idx_chunks_vec_ver
+       WHERE c.index_version = ? AND c.embedding IS NOT NULL AND c.rowid > ?
+       ORDER BY c.rowid ASC
+       LIMIT ?
+     ),
+     bounds AS (
+       SELECT MAX(_rowid) AS max_rowid, COUNT(*) AS page_count FROM page
+     ),
+     checked AS (
+       SELECT p._rowid, p.chunk_id, p.item_id, (${eligible}) AS ok
+       FROM page p
+       LEFT JOIN items i ON i.id = p.item_id
+     )
+     SELECT ch._rowid, b.max_rowid, b.page_count,
+       CASE WHEN ch.ok THEN ch.chunk_id ELSE NULL END AS chunk_id,
+       CASE WHEN ch.ok THEN ch.item_id ELSE NULL END AS item_id,
+       CASE WHEN ch.ok THEN c.embedding ELSE NULL END AS embedding
+     FROM checked ch
+     CROSS JOIN bounds b
+     JOIN chunks c ON c.rowid = ch._rowid
+     WHERE ch.ok OR ch._rowid = b.max_rowid
+     ORDER BY ch._rowid ASC`,
     'read_vec_page',
   );
 
@@ -144,14 +163,17 @@ export async function scanVectorsPaged(
 
   for (;;) {
     const rows = stmt.all<VectorPageRow>(
+      pageLimit,
       params.activeVersion,
       lastRowid,
+      pageLimit,
       LEVEL_SECRET,
       LEVEL_SECRET,
       ...built.params,
-      pageLimit,
     );
+    if (rows.length === 0) break;
     for (const row of rows) {
+      if (row.chunk_id === null || row.item_id === null) continue;
       const bytes = toUint8Array(row.embedding);
       if (!bytes || bytes.byteLength < Float32Array.BYTES_PER_ELEMENT) continue;
       const score = cosineScore(params.vector, qNorm, toFloat32View(bytes));
@@ -161,8 +183,9 @@ export async function scanVectorsPaged(
         score,
       });
     }
-    if (rows.length < pageLimit) break;
-    lastRowid = Number(rows[rows.length - 1]!._rowid);
+    const pageCount = Number(rows[0]!.page_count);
+    if (pageCount < pageLimit) break;
+    lastRowid = Number(rows[0]!.max_rowid);
     await yieldTurn();
   }
 

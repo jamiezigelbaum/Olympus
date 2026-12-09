@@ -32,7 +32,7 @@ import {
   type SearchFacetBucket,
   type StaleAccountRef,
 } from '../types.ts';
-import type { SqliteDatabase, SqlParam } from './driver.ts';
+import { walkKeysetPages, type SqliteDatabase, type SqlParam } from './driver.ts';
 import {
   buildItemFilterSql,
   buildSearchMatchParts,
@@ -43,6 +43,7 @@ import {
   pushInFilter,
 } from './filters.ts';
 import {
+  assertWithinLimit,
   decodeCursor,
   encodeCursor,
   formatTotalMatching,
@@ -72,11 +73,13 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
   return {
     async searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult> {
       assertMintedReadScope(scope);
+      assertWithinLimit(query.limit, 'SEARCH_FTS_CANDIDATES', limits, true);
       const parts = buildSearchMatchParts(query.query, query.filter, 'i');
-      if (!parts.ftsExpr) return { hits: [] };
+      if (!parts.ftsExpr || query.limit <= 0) return { hits: [] };
       const sort = query.sort ?? 'relevance';
-      const limit = Math.max(1, Math.min(query.limit, limits.SEARCH_FTS_CANDIDATES));
+      const limit = Math.max(1, query.limit);
       const b = parts.filterSql;
+      const meta = Boolean(scope.metadataOnly);
       const sqlMax = sqlMaxLevelForScope(scope);
       const inC = [
         'chunks_fts MATCH ?',
@@ -84,7 +87,14 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
         'cel.effective_tier != ?',
         ...b.clauses,
       ];
-      const inP: SqlParam[] = [sqlMax, sqlMax, parts.ftsExpr, LEVEL_SECRET, ...b.params];
+      const textCols = meta
+        ? 'NULL AS heading, cel.effective_tier AS tier, NULL AS snippet'
+        : 'CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading, ' +
+          'cel.effective_tier AS tier, ' +
+          'CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet';
+      const inP: SqlParam[] = meta
+        ? [parts.ftsExpr, LEVEL_SECRET, ...b.params]
+        : [sqlMax, sqlMax, parts.ftsExpr, LEVEL_SECRET, ...b.params];
       let outW = '';
       const outP: SqlParam[] = [];
       if (query.cursor) {
@@ -118,19 +128,16 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
           `WITH scored AS (
              SELECT c.item_id, c.id AS chunk_id, bm25(chunks_fts) AS bm25_score,
                COALESCE(i.authored_at, i.saved_at) AS sort_ts, c.start_char, c.end_char,
-               cel.protected_members_json,
-               CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading,
-               cel.effective_tier AS tier,
-               CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet
+               cel.protected_members_json, ${textCols}
              FROM chunks_fts
              JOIN chunks c ON c.rowid = chunks_fts.rowid
              JOIN chunk_effective_levels cel ON cel.chunk_id = c.id
              JOIN items i ON i.id = c.item_id
              WHERE ${inC.join(' AND ')}
            ) SELECT * FROM scored ${outW} ${ord} LIMIT ?`,
-          'read_fts',
+          meta ? 'read_fts_meta' : 'read_fts',
         )
-        .all<Record<string, unknown>>(...inP, ...outP, limit + 1);
+        .all<Record<string, unknown>>(limit + 1, ...inP, ...outP, limit + 1);
 
       const hasMore = rows.length > limit;
       const slice = hasMore ? rows.slice(0, limit) : rows;
@@ -164,33 +171,37 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
 
     async searchVectors(scope: ReadScope, query: StoreVectorQuery): Promise<StoreVectorResult> {
       assertMintedReadScope(scope);
+      assertWithinLimit(query.limit, 'SEARCH_VECTOR_CANDIDATES', limits, true);
       if (query.limit <= 0) return { hits: [] };
       const activeVersion =
         db
           .prepare('SELECT index_version FROM embed_active_version WHERE id = 1', 'embed_ver_get')
           .get<{ index_version: string | null }>()?.index_version ?? null;
       if (activeVersion === null) return { hits: [] };
-      const limit = Math.min(query.limit, limits.SEARCH_VECTOR_CANDIDATES);
       const ranked = await scanVectorsPaged(db, limits, {
         vector: query.vector,
-        limit,
+        limit: query.limit,
         activeVersion,
         filter: query.filter,
       });
       if (ranked.length === 0) return { hits: [] };
 
       const chunkIds = ranked.map((h) => h.chunk_id);
+      const meta = Boolean(scope.metadataOnly);
       const sqlMax = sqlMaxLevelForScope(scope);
+      const textCols = meta
+        ? 'NULL AS heading, NULL AS snippet'
+        : 'CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading, ' +
+          'CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet';
+      const levelParams: SqlParam[] = meta ? [...chunkIds] : [sqlMax, sqlMax, ...chunkIds];
       const levelRows = db
         .prepare(
           `SELECT cel.chunk_id, cel.is_live, cel.effective_tier, cel.protected_members_json,
-             c.start_char, c.end_char,
-             CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading,
-             CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet
+             c.start_char, c.end_char, ${textCols}
            FROM chunk_effective_levels cel
            JOIN chunks c ON c.id = cel.chunk_id
            WHERE cel.chunk_id IN (${placeholders(chunkIds.length)})`,
-          'read_vec_levels',
+          meta ? 'read_vec_levels_meta' : 'read_vec_levels',
         )
         .all<{
           chunk_id: string;
@@ -201,7 +212,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
           end_char: number;
           heading: string | null;
           snippet: string | null;
-        }>(sqlMax, sqlMax, ...chunkIds);
+        }>(chunkIds.length, ...levelParams);
       const levelByChunk = new Map(levelRows.map((r) => [r.chunk_id, r]));
 
       const hits: StoreVectorHit[] = [];
@@ -231,10 +242,11 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
 
     async searchTitles(scope: ReadScope, query: StoreTitleQuery): Promise<StoreTitleResult> {
       assertMintedReadScope(scope);
+      assertWithinLimit(query.limit, 'SEARCH_FTS_CANDIDATES', limits, true);
       if (query.limit <= 0) return { hits: [] };
       const parts = buildSearchMatchParts(query.query, query.filter, 'i');
       if (!parts.titleOrFolderSql || !parts.titleSql) return { hits: [] };
-      const bounded = Math.min(query.limit, limits.SEARCH_FTS_CANDIDATES);
+      const bounded = query.limit;
       const clauses = [
         "i.status = 'live'",
         'i.tier != ?',
@@ -252,6 +264,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
           'read_search_titles',
         )
         .all<{ item_id: string; rank: number }>(
+          bounded,
           ...parts.titleParams,
           LEVEL_SECRET,
           ...parts.titleOrFolderParams,
@@ -324,13 +337,14 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
           `${cte} SELECT source AS key, source AS label, COUNT(*) AS cnt FROM matched GROUP BY source ORDER BY cnt DESC, key ASC LIMIT ?`,
           'cnt_srch_src',
         )
-        .all<{ key: string; label: string; cnt: number }>(...cteParams, facetLimit);
+        .all<{ key: string; label: string; cnt: number }>(facetLimit, ...cteParams, facetLimit);
       const byYear = db
         .prepare(
           `${cte} SELECT strftime('%Y', ts / ?, 'unixepoch') AS key, strftime('%Y', ts / ?, 'unixepoch') AS label, COUNT(*) AS cnt FROM matched GROUP BY key ORDER BY cnt DESC, key DESC LIMIT ?`,
           'cnt_srch_yr',
         )
         .all<{ key: string; label: string; cnt: number }>(
+          facetLimit,
           ...cteParams,
           MS_PER_SECOND,
           MS_PER_SECOND,
@@ -348,7 +362,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
            GROUP BY p.id, p.display_name ORDER BY cnt DESC, key ASC LIMIT ?`,
           'cnt_srch_per',
         )
-        .all<{ key: string; label: string; cnt: number }>(...cteParams, facetLimit);
+        .all<{ key: string; label: string; cnt: number }>(facetLimit, ...cteParams, facetLimit);
       const byFolder = db
         .prepare(
           `${cte} SELECT f.id AS key, f.name AS label, COUNT(DISTINCT m.id) AS cnt
@@ -358,7 +372,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
            GROUP BY f.id, f.name ORDER BY cnt DESC, key ASC LIMIT ?`,
           'cnt_srch_fld',
         )
-        .all<{ key: string; label: string; cnt: number }>(...cteParams, facetLimit);
+        .all<{ key: string; label: string; cnt: number }>(facetLimit, ...cteParams, facetLimit);
 
       return {
         total_matching: formatTotalMatching(Number(totalRow?.cnt ?? 0), cap),
@@ -378,11 +392,13 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       kinds?: readonly DisambiguationCandidate['kind'][],
     ): Promise<readonly DisambiguationCandidate[]> {
       assertMintedReadScope(scope);
+      assertWithinLimit(limit, 'LIST_MAX_LIMIT', limits, true);
       const trimmed = query.trim();
       if (!trimmed) return [];
       const entityKinds = expandSearchNameKinds(kinds);
       if (entityKinds && entityKinds.length === 0) return [];
-      const bounded = Math.max(1, Math.min(limit, limits.LIST_MAX_LIMIT));
+      const bounded = Math.max(1, limit);
+      const fetchLimit = bounded * 2;
       const tri = buildTrigramQuery(trimmed);
       const kindSql = entityKinds
         ? `AND ne.entity_kind IN (${placeholders(entityKinds.length)})`
@@ -403,7 +419,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
               name: string;
               source: string;
               detail: string | null;
-            }>(tri, ...kindParams, bounded * 2)
+            }>(fetchLimit, tri, ...kindParams, fetchLimit)
         : db
             .prepare(
               `SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail
@@ -417,7 +433,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
               name: string;
               source: string;
               detail: string | null;
-            }>(`%${escapeLike(trimmed.toLowerCase())}%`, ...kindParams, bounded * 2);
+            }>(fetchLimit, `%${escapeLike(trimmed.toLowerCase())}%`, ...kindParams, fetchLimit);
 
       const seen = new Set<string>();
       const raw: {
@@ -455,23 +471,63 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
     async getReplyEdges(
       scope: ReadScope,
       itemIds: readonly string[],
+      perItem: number,
     ): Promise<readonly ScopedEdge[]> {
       assertMintedReadScope(scope);
-      if (!itemIds.length) return [];
-      const ph = placeholders(itemIds.length);
-      return db
+      assertWithinLimit(itemIds.length, 'TOTAL_MATCHING_CAP', limits);
+      assertWithinLimit(itemIds.length * Math.max(0, perItem) * 2, 'TOTAL_MATCHING_CAP', limits);
+      if (!itemIds.length || perItem <= 0) return [];
+      const uniq = [...new Set(itemIds)];
+      const ph = placeholders(uniq.length);
+      const maxRows = uniq.length * perItem * 2;
+      const rows = db
         .prepare(
-          `SELECT e.src_id, e.dst_id, e.kind,
-             src.tier AS src_tier, src.conversation_id AS src_conversation_id,
-             dst.tier AS dst_tier, dst.conversation_id AS dst_conversation_id,
-             MAX(src.tier, dst.tier) AS effective_tier
-           FROM edges e
-           JOIN items src ON src.id = e.src_id
-           JOIN items dst ON dst.id = e.dst_id
-           WHERE (e.src_id IN (${ph}) OR e.dst_id IN (${ph}))
-             AND e.dst_id IS NOT NULL
-             AND src.status = 'live' AND dst.status = 'live'
-             AND src.tier != ? AND dst.tier != ?`,
+          `WITH out_e AS (
+             SELECT e.src_id, e.dst_id, e.kind,
+               src.tier AS src_tier, src.conversation_id AS src_conversation_id,
+               dst.tier AS dst_tier, dst.conversation_id AS dst_conversation_id,
+               MAX(src.tier, dst.tier) AS effective_tier,
+               COALESCE(dst.authored_at, dst.saved_at) AS _ord_ts, dst.id AS _ord_id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY e.src_id
+                 ORDER BY COALESCE(dst.authored_at, dst.saved_at) ASC, dst.id ASC
+               ) AS rn
+             FROM edges e
+             JOIN items src ON src.id = e.src_id
+             JOIN items dst ON dst.id = e.dst_id
+             WHERE e.src_id IN (${ph}) AND e.dst_id IS NOT NULL
+               AND src.status = 'live' AND dst.status = 'live'
+               AND src.tier != ? AND dst.tier != ?
+           ),
+           in_e AS (
+             SELECT e.src_id, e.dst_id, e.kind,
+               src.tier AS src_tier, src.conversation_id AS src_conversation_id,
+               dst.tier AS dst_tier, dst.conversation_id AS dst_conversation_id,
+               MAX(src.tier, dst.tier) AS effective_tier,
+               COALESCE(src.authored_at, src.saved_at) AS _ord_ts, src.id AS _ord_id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY e.dst_id
+                 ORDER BY COALESCE(src.authored_at, src.saved_at) ASC, src.id ASC
+               ) AS rn
+             FROM edges e
+             JOIN items src ON src.id = e.src_id
+             JOIN items dst ON dst.id = e.dst_id
+             WHERE e.dst_id IN (${ph}) AND e.dst_id IS NOT NULL
+               AND src.status = 'live' AND dst.status = 'live'
+               AND src.tier != ? AND dst.tier != ?
+           )
+           SELECT src_id, dst_id, kind, src_tier, src_conversation_id,
+             dst_tier, dst_conversation_id, effective_tier
+           FROM (
+             SELECT src_id, dst_id, kind, src_tier, src_conversation_id,
+               dst_tier, dst_conversation_id, effective_tier, 0 AS _side, _ord_ts, _ord_id
+             FROM out_e WHERE rn <= ?
+             UNION ALL
+             SELECT src_id, dst_id, kind, src_tier, src_conversation_id,
+               dst_tier, dst_conversation_id, effective_tier, 1 AS _side, _ord_ts, _ord_id
+             FROM in_e WHERE rn <= ?
+           )
+           ORDER BY _side ASC, _ord_ts ASC, _ord_id ASC, src_id ASC, dst_id ASC`,
           'read_reply_edges',
         )
         .all<{
@@ -483,8 +539,24 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
           dst_tier: number;
           dst_conversation_id: string | null;
           effective_tier: number;
-        }>(...itemIds, ...itemIds, LEVEL_SECRET, LEVEL_SECRET)
-        .map((r) => ({
+        }>(
+          maxRows,
+          ...uniq,
+          LEVEL_SECRET,
+          LEVEL_SECRET,
+          ...uniq,
+          LEVEL_SECRET,
+          LEVEL_SECRET,
+          perItem,
+          perItem,
+        );
+      const seen = new Set<string>();
+      const out: ScopedEdge[] = [];
+      for (const r of rows) {
+        const key = `${r.src_id}\0${r.dst_id}\0${r.kind}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
           src_id: r.src_id,
           dst_id: r.dst_id,
           kind: r.kind,
@@ -498,7 +570,9 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
               id: r.dst_id,
               conversation_id: r.dst_conversation_id,
             }),
-        }));
+        });
+      }
+      return out;
     },
 
     async getItemAttachments(
@@ -506,6 +580,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       itemIds: readonly string[],
     ): Promise<ReadonlyMap<string, ItemAttachmentInfo>> {
       assertMintedReadScope(scope);
+      assertWithinLimit(itemIds.length, 'LIST_MAX_LIMIT', limits, true);
       const out = new Map<
         string,
         {
@@ -518,29 +593,45 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       >();
       if (!itemIds.length) return out;
       const uniq = [...new Set(itemIds)];
+      const perItemAtt = limits.LIST_DEFAULT_LIMIT;
+      const maxRows = uniq.length * Math.max(1, perItemAtt);
       const rows = db
         .prepare(
-          `SELECT i.id AS item_id, i.parent_item_id,
-             CASE WHEN p.id IS NOT NULL AND p.status = 'live' AND p.tier != ? THEN p.title ELSE NULL END AS parent_title,
-             c.id AS child_id, c.title AS child_title, c.media_kind AS child_media_kind,
-             c.extract_status AS child_extract_status, c.tier AS child_tier
-           FROM items i
-           LEFT JOIN items p ON p.id = i.parent_item_id
-           LEFT JOIN items c ON c.parent_item_id = i.id AND c.status = 'live' AND c.tier != ?
-           WHERE i.id IN (${placeholders(uniq.length)}) AND i.status = 'live' AND i.tier != ?
-           ORDER BY i.id ASC, COALESCE(c.authored_at, c.saved_at) ASC, c.id ASC`,
+          `WITH parents AS (
+             SELECT i.id AS item_id, i.parent_item_id,
+               CASE WHEN p.id IS NOT NULL AND p.status = 'live' AND p.tier != ? THEN p.title ELSE NULL END AS parent_title,
+               (SELECT COUNT(*) FROM items c WHERE c.parent_item_id = i.id AND c.status = 'live' AND c.tier != ?) AS attachment_count
+             FROM items i
+             LEFT JOIN items p ON p.id = i.parent_item_id
+             WHERE i.id IN (${placeholders(uniq.length)}) AND i.status = 'live' AND i.tier != ?
+           ),
+           ranked_children AS (
+             SELECT c.parent_item_id, c.id AS child_id, c.title AS child_title,
+               c.media_kind AS child_media_kind, c.extract_status AS child_extract_status,
+               c.tier AS child_tier,
+               ROW_NUMBER() OVER (PARTITION BY c.parent_item_id ORDER BY c.title ASC, c.id ASC) AS rn
+             FROM items c
+             WHERE c.parent_item_id IN (SELECT item_id FROM parents)
+               AND c.status = 'live' AND c.tier != ?
+           )
+           SELECT p.item_id, p.parent_item_id, p.parent_title, p.attachment_count,
+             rc.child_id, rc.child_title, rc.child_media_kind, rc.child_extract_status, rc.child_tier
+           FROM parents p
+           LEFT JOIN ranked_children rc ON rc.parent_item_id = p.item_id AND rc.rn <= ?
+           ORDER BY p.item_id ASC, rc.rn ASC`,
           'read_item_attachments',
         )
         .all<{
           item_id: string;
           parent_item_id: string | null;
           parent_title: string | null;
+          attachment_count: number;
           child_id: string | null;
           child_title: string | null;
           child_media_kind: MediaKind | null;
           child_extract_status: ExtractStatus | null;
           child_tier: number | null;
-        }>(LEVEL_SECRET, LEVEL_SECRET, ...uniq, LEVEL_SECRET);
+        }>(maxRows, LEVEL_SECRET, LEVEL_SECRET, ...uniq, LEVEL_SECRET, LEVEL_SECRET, perItemAtt);
       for (const r of rows) {
         let entry = out.get(r.item_id);
         if (!entry) {
@@ -548,7 +639,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
             item_id: r.item_id,
             parent_item_id: r.parent_item_id,
             parent_title: r.parent_title,
-            attachment_count: 0,
+            attachment_count: Number(r.attachment_count),
             attachments: [],
           };
           out.set(r.item_id, entry);
@@ -561,7 +652,6 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
             extract_status: r.child_extract_status!,
             secure: Number(r.child_tier) > LEVEL_PRIVATE,
           });
-          entry.attachment_count = entry.attachments.length;
         }
       }
       return out;
@@ -572,12 +662,23 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       const b = buildItemFilterSql(filter, 'i');
       const w = ["i.status = 'live'", 'i.tier != ?', ...b.clauses].join(' AND ');
       const p: SqlParam[] = [LEVEL_SECRET, ...b.params];
-      const srcs = db
-        .prepare(
-          `SELECT DISTINCT i.source FROM items i WHERE ${w} ORDER BY i.source ASC`,
-          'read_cov_src',
-        )
-        .all<{ source: string }>(...p);
+      const srcStmt = db.prepare(
+        `SELECT DISTINCT i.source FROM items i
+         WHERE ${w} AND (? = 1 OR i.source > ?)
+         ORDER BY i.source ASC LIMIT ?`,
+        'read_cov_src',
+      );
+      const searchedSources: string[] = [];
+      walkKeysetPages<{ source: string }, readonly [number, string]>(
+        srcStmt,
+        limits.STORE_PAGE_ROWS,
+        [1, ''],
+        (last) => [0, last.source],
+        ([first, src], lim) => [...p, first, src, lim],
+        (rows) => {
+          for (const r of rows) searchedSources.push(r.source);
+        },
+      );
       const cnt = db
         .prepare(
           `SELECT SUM(i.extract_status = 'pending') AS pe,
@@ -603,15 +704,28 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
         ac.push('id = ?');
         ap.push(filter.account_id);
       }
-      const stale = db
-        .prepare(
-          `SELECT id AS account_id, source, display_name, status, last_success_at
-           FROM accounts WHERE ${ac.join(' AND ')} ORDER BY source, display_name`,
-          'read_cov_stale',
-        )
-        .all<StaleAccountRef>(...ap);
+      const staleStmt = db.prepare(
+        `SELECT id AS account_id, source, display_name, status, last_success_at
+         FROM accounts
+         WHERE ${ac.join(' AND ')}
+           AND (? = 1 OR source > ? OR (source = ? AND display_name > ?)
+             OR (source = ? AND display_name = ? AND id > ?))
+         ORDER BY source ASC, display_name ASC, id ASC LIMIT ?`,
+        'read_cov_stale',
+      );
+      const stale: StaleAccountRef[] = [];
+      walkKeysetPages<StaleAccountRef, readonly [number, string, string, string]>(
+        staleStmt,
+        limits.STORE_PAGE_ROWS,
+        [1, '', '', ''],
+        (last) => [0, last.source, last.display_name, last.account_id],
+        ([first, src, name, id], lim) => [...ap, first, src, src, name, src, name, id, lim],
+        (rows) => {
+          stale.push(...rows);
+        },
+      );
       return {
-        searched_sources: srcs.map((r) => r.source),
+        searched_sources: searchedSources,
         pending_extract_count: Number(cnt?.pe ?? 0),
         pending_judge_count: Number(cnt?.pj ?? 0),
         parked_failure_count: Number(parked?.cnt ?? 0),

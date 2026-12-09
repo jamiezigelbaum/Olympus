@@ -1,5 +1,5 @@
 // Single write transaction entered by typed Store methods
-// (Plan 3.2, R8, P10, freeze review A.1-A.6, Amendments 2, 4, 5, 7, 9).
+// (Plan 3.2, R8, P10, freeze review A.1-A.6, Amendments 2, 4, 5, 7, 9 & 32, rulings-1213 §2-§5).
 
 import type { SecretScreen } from '../contracts/secret-screen.ts';
 import type {
@@ -13,23 +13,25 @@ import type {
   UpsertItemInput,
   UpsertItemResult,
 } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
   LEVEL_SECURE,
   type ExtractStatus,
-  type ItemPersonRole,
   type ItemStatus,
   type MessageKind,
 } from '../types.ts';
 import {
-  deleteChunksForMembers,
-  purgeDerivedForItems,
+  deleteChunksForItem,
+  purgeDerivedForItem,
+  resolveChunkMediaPaths,
   writeChunksForItem,
   type ChunkAnchor,
 } from './chunks.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { hasOriginalsTable, hashItemId, originalKindFromRaw, sha256Text } from './helpers.ts';
+import { hashItemId, originalKindFromRaw, sha256Text } from './helpers.ts';
+import type { SingleItemRuleInput } from './rule-resolver.ts';
 import {
   propagateParentChanges,
   resolveChildFields,
@@ -53,18 +55,17 @@ export type ItemWriteCommand =
   | { readonly kind: 'replace_chunks'; readonly input: ReplaceChunksInput }
   | { readonly kind: 'rescreen'; readonly itemId: string };
 
-const UPSERT_ITEM_BASE_COLS =
+const UPSERT_ITEM_SQL =
+  'INSERT INTO items(' +
   'id, account_id, source, part, external_id, parent_item_id, conversation_id, media_kind, ' +
   'message_kind, title, sender_identity_id, is_from_me, forwarded_from, quoted_author, ' +
   'canonical_url, body_text, body_hash, authored_at, saved_at, saved_at_estimated, updated_at, ' +
   'status, superseded_by, deleted_at, tier, tier_source, tier_model, judge_version, ' +
   'judged_hash, judged_at, screened_hash, extract_status, extract_partial, extract_model, ' +
-  'extract_error, metadata_json';
-
-const UPSERT_ITEM_BASE_VALS =
-  '?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?';
-
-const UPSERT_ITEM_BASE_SET =
+  'extract_error, metadata_json, body_chars, original' +
+  ') VALUES (' +
+  '?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?' +
+  ') ON CONFLICT(id) DO UPDATE SET ' +
   'part = excluded.part, parent_item_id = excluded.parent_item_id, ' +
   'conversation_id = excluded.conversation_id, media_kind = excluded.media_kind, ' +
   'message_kind = excluded.message_kind, title = excluded.title, ' +
@@ -80,16 +81,16 @@ const UPSERT_ITEM_BASE_SET =
   'judged_at = excluded.judged_at, screened_hash = excluded.screened_hash, ' +
   'extract_status = excluded.extract_status, extract_partial = excluded.extract_partial, ' +
   'extract_model = excluded.extract_model, extract_error = excluded.extract_error, ' +
-  'metadata_json = excluded.metadata_json';
-
-const UPSERT_ITEM_SQL = `INSERT INTO items(${UPSERT_ITEM_BASE_COLS}) VALUES (${UPSERT_ITEM_BASE_VALS}) ON CONFLICT(id) DO UPDATE SET ${UPSERT_ITEM_BASE_SET}`;
-const UPSERT_ITEM_ORIG_SQL = `INSERT INTO items(${UPSERT_ITEM_BASE_COLS}, original) VALUES (${UPSERT_ITEM_BASE_VALS}, ?) ON CONFLICT(id) DO UPDATE SET ${UPSERT_ITEM_BASE_SET}, original = excluded.original`;
+  'metadata_json = excluded.metadata_json, body_chars = excluded.body_chars, original = excluded.original';
 
 function writeItemContent(
   db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
   secretScreen: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'upsert' | 'extract' | 'import_settled' }>,
 ): UpsertItemResult {
+  resolveChunkMediaPaths(dataDir, cmd.input.chunks);
   const now = Date.now();
   const isExt = cmd.kind === 'extract';
   const isImp = cmd.kind === 'import_settled';
@@ -114,7 +115,6 @@ function writeItemContent(
       body_changed: false,
       chunks_replaced: false,
       purged_derived: false,
-      released_media_sha256s: [],
       original: null,
     };
   }
@@ -127,7 +127,7 @@ function writeItemContent(
     ex.source === u.source &&
     ex.part === (u.part ?? 'default')
   ) {
-    return writeEditExisting(db, secretScreen, ex, u, now);
+    return writeEditExisting(db, dataDir, limits, secretScreen, ex, u, now);
   }
 
   const pick = <T>(v: T | undefined, fb: T): T => (v !== undefined ? v : fb);
@@ -209,50 +209,31 @@ function writeItemContent(
         : (ex?.body_hash ?? null);
   const bodyChanged = ex ? ex.body_hash !== bodyHash : bodyHash !== null;
 
-  const folderIds =
+  const foldersSpec: SingleItemRuleInput['folders'] =
     inh.followsFolders && parent
-      ? db
-          .prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'write_pf')
-          .all<{ folder_id: string }>(parent.id)
-          .map((r) => r.folder_id)
+      ? { kind: 'table', itemId: parent.id }
       : u?.folder_ids !== undefined
-        ? [...u.folder_ids]
+        ? { kind: 'list', ids: u.folder_ids }
         : ex
-          ? db
-              .prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'write_f')
-              .all<{ folder_id: string }>(itemId)
-              .map((r) => r.folder_id)
-          : [];
+          ? { kind: 'table', itemId }
+          : { kind: 'none' };
 
-  let writePeople: { person_id: string; role: ItemPersonRole }[] | undefined;
-  if (!isExt && (!ex || u?.people !== undefined)) {
-    const base = u?.people ? [...u.people] : [];
-    if (!ex && parent) {
-      const hasS = base.some((p) => p.role === 'sender');
-      const hasR = base.some((p) => p.role === 'recipient');
-      if (!hasS || !hasR) {
-        const rows = db
-          .prepare(
-            "SELECT person_id, role FROM item_people WHERE item_id = ? AND role IN ('sender','recipient')",
-            'write_pp',
-          )
-          .all<{ person_id: string; role: ItemPersonRole }>(parent.id);
-        for (const p of rows) {
-          if ((p.role === 'sender' && !hasS) || (p.role === 'recipient' && !hasR)) base.push(p);
+  const callerPeople = !isExt && u?.people !== undefined ? u.people : undefined;
+  const inheritParentPeople = !isExt && !ex && parent !== undefined;
+  const inheritSender =
+    inheritParentPeople && !(callerPeople?.some((p) => p.role === 'sender') ?? false);
+  const inheritRecipient =
+    inheritParentPeople && !(callerPeople?.some((p) => p.role === 'recipient') ?? false);
+  const peopleSpec: SingleItemRuleInput['people'] =
+    !isExt && (!ex || callerPeople !== undefined)
+      ? {
+          kind: 'write',
+          ids: (callerPeople ?? []).map((p) => p.person_id),
+          inheritParentId: inheritParentPeople ? parent.id : null,
+          inheritSender,
+          inheritRecipient,
         }
-      }
-    }
-    if (u?.people !== undefined || base.length > 0) writePeople = base;
-  }
-  const personIds =
-    writePeople !== undefined
-      ? writePeople.map((p) => p.person_id)
-      : ex
-        ? db
-            .prepare('SELECT person_id FROM item_people WHERE item_id = ?', 'write_p')
-            .all<{ person_id: string }>(itemId)
-            .map((r) => r.person_id)
-        : [];
+      : { kind: 'table', itemId };
 
   const resolved = resolveWriteTier({
     db,
@@ -260,14 +241,15 @@ function writeItemContent(
     kind: cmd.kind,
     input: cmd.input,
     ex,
+    status,
     itemId,
     accountId,
     source,
     parentItemId,
     convId: inh.convId,
     senderId: inh.senderId,
-    folderIds,
-    personIds,
+    folders: foldersSpec,
+    people: peopleSpec,
     rawTitle,
     rawMeta,
     candBody,
@@ -283,7 +265,7 @@ function writeItemContent(
     existingOriginal: ex?.original,
   });
 
-  const baseParams = [
+  db.prepare(UPSERT_ITEM_SQL, 'write_upsert_item').run(
     itemId,
     accountId,
     source,
@@ -320,12 +302,9 @@ function writeItemContent(
     extractModel,
     extractError,
     resolved.metaJson,
-  ] as const;
-  if (hasOriginalsTable(db)) {
-    db.prepare(UPSERT_ITEM_ORIG_SQL, 'write_upsert_item_orig').run(...baseParams, nextOriginalJson);
-  } else {
-    db.prepare(UPSERT_ITEM_SQL, 'write_upsert_item').run(...baseParams);
-  }
+    resolved.body === null ? 0 : resolved.body.length,
+    nextOriginalJson,
+  );
 
   if (
     isImp &&
@@ -361,21 +340,38 @@ function writeItemContent(
       'write_conv_ts',
     ).run(inh.authoredAt ?? inh.savedAt, inh.convId);
   }
-  if (!isExt && (u?.folder_ids !== undefined || inh.followsFolders === 1)) {
+  if (!isExt && inh.followsFolders === 1 && parent) {
+    if (ex) db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
+    db.prepare(
+      `INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at)
+       SELECT ?, folder_id, ? FROM item_folders WHERE item_id = ?`,
+      'write_copy_pf',
+    ).run(itemId, now, parent.id);
+  } else if (!isExt && u?.folder_ids !== undefined) {
     if (ex) db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
     const ins = db.prepare(
       'INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at) VALUES (?, ?, ?)',
       'write_ins_f',
     );
-    for (const fid of folderIds) ins.run(itemId, fid, now);
+    for (const fid of u.folder_ids) ins.run(itemId, fid, now);
   }
-  if (writePeople !== undefined) {
+  if (!isExt && (callerPeople !== undefined || inheritSender || inheritRecipient)) {
     if (ex) db.prepare('DELETE FROM item_people WHERE item_id = ?', 'write_clr_p').run(itemId);
-    const ins = db.prepare(
-      'INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at) VALUES (?, ?, ?, ?)',
-      'write_ins_p',
-    );
-    for (const p of writePeople) ins.run(itemId, p.person_id, p.role, now);
+    if (callerPeople && callerPeople.length > 0) {
+      const ins = db.prepare(
+        'INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at) VALUES (?, ?, ?, ?)',
+        'write_ins_p',
+      );
+      for (const p of callerPeople) ins.run(itemId, p.person_id, p.role, now);
+    }
+    if (inheritParentPeople && (inheritSender || inheritRecipient)) {
+      db.prepare(
+        `INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at)
+         SELECT ?, person_id, role, ? FROM item_people
+         WHERE item_id = ? AND ((? = 1 AND role = 'sender') OR (? = 1 AND role = 'recipient'))`,
+        'write_copy_pp',
+      ).run(itemId, now, parent.id, inheritSender ? 1 : 0, inheritRecipient ? 1 : 0);
+    }
   }
   if (u?.reply_to_external_ids !== undefined) {
     const findDst = db.prepare(
@@ -412,7 +408,6 @@ function writeItemContent(
 
   let chunksReplaced = false;
   let purgedDerived = false;
-  const releasedSet = new Set<string>();
   const anchor: ChunkAnchor = {
     id: itemId,
     account_id: accountId,
@@ -424,25 +419,18 @@ function writeItemContent(
   };
 
   if (status !== 'live' || resolved.tier === LEVEL_SECRET) {
-    const purged = purgeDerivedForItems(db, [itemId]);
+    const hadChunks = purgeDerivedForItem(db, itemId);
     purgedDerived =
-      purged.hadChunks || Boolean(cmd.input.chunks?.length) || resolved.tier === LEVEL_SECRET;
-    for (const sha of purged.released) releasedSet.add(sha);
+      hadChunks || Boolean(cmd.input.chunks?.length) || resolved.tier === LEVEL_SECRET;
   } else if (cmd.input.chunks !== undefined) {
-    if (bodyChanged && ex) {
-      const del = deleteChunksForMembers(db, [itemId]);
-      for (const sha of del.released) releasedSet.add(sha);
-    }
-    const writeRes = writeChunksForItem(db, anchor, cmd.input.chunks, now);
+    if (bodyChanged && ex) deleteChunksForItem(db, itemId);
+    const writeRes = writeChunksForItem(db, dataDir, limits, anchor, cmd.input.chunks, now);
     if (!writeRes.applied) {
       throw new Error(`Chunk write refused: ${writeRes.reason ?? 'member_not_eligible'}`);
     }
-    for (const sha of writeRes.released) releasedSet.add(sha);
     chunksReplaced = true;
   } else if (bodyChanged && ex) {
-    const del = deleteChunksForMembers(db, [itemId]);
-    purgedDerived = del.hadChunks;
-    for (const sha of del.released) releasedSet.add(sha);
+    purgedDerived = deleteChunksForItem(db, itemId);
   }
 
   if (
@@ -453,7 +441,7 @@ function writeItemContent(
       u?.folder_ids !== undefined ||
       inh.followsFolders === 1)
   ) {
-    propagateParentChanges(db, itemId, inh.convId, folderIds, now);
+    propagateParentChanges(db, limits, itemId, inh.convId, now);
   }
 
   return {
@@ -468,7 +456,6 @@ function writeItemContent(
     body_changed: bodyChanged,
     chunks_replaced: chunksReplaced,
     purged_derived: purgedDerived,
-    released_media_sha256s: [...releasedSet],
     original: originalKindFromRaw(nextOriginalJson),
   };
 }
@@ -476,39 +463,49 @@ function writeItemContent(
 /** Single internal write transaction entry point (freeze review A.6). */
 export function runItemWrite(
   db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'upsert' | 'extract' | 'import_settled' }>,
   afterWrite?: () => void,
 ): UpsertItemResult;
 export function runItemWrite(
   db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'verdict' }>,
   afterWrite?: () => void,
 ): RecordJudgeVerdictResult;
 export function runItemWrite(
   db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'replace_chunks' }>,
   afterWrite?: () => void,
 ): ReplaceChunksResult;
 export function runItemWrite(
   db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'rescreen' }>,
   afterWrite?: () => void,
 ): RescreenItemResult;
 export function runItemWrite(
   db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
   secretScreen: SecretScreen,
   cmd: ItemWriteCommand,
   afterWrite?: () => void,
 ): UpsertItemResult | RecordJudgeVerdictResult | ReplaceChunksResult | RescreenItemResult {
   const result = db.transaction(() => {
     if (cmd.kind === 'verdict') return handleVerdict(db, cmd.input);
-    if (cmd.kind === 'replace_chunks') return handleReplaceChunks(db, cmd.input);
+    if (cmd.kind === 'replace_chunks') return handleReplaceChunks(db, dataDir, limits, cmd.input);
     if (cmd.kind === 'rescreen') return handleRescreen(db, secretScreen, cmd.itemId);
-    return writeItemContent(db, secretScreen, cmd);
+    return writeItemContent(db, dataDir, limits, secretScreen, cmd);
   })();
   afterWrite?.();
   return result;

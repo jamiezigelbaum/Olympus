@@ -35,11 +35,11 @@ import {
   type WorkFailure,
   type WorkStage,
 } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
-import { applyUpsertConversation } from './conversations.ts';
+import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
+import { applyUpsertConversation, resolveConversationByExternalId } from './conversations.ts';
 import { escapeLike, placeholders, whereEq } from './filters.ts';
 import {
-  hasOriginalsTable,
+  assertWithinLimit,
   mapIdentity,
   mapPerson,
   mapWorkFailure,
@@ -171,9 +171,24 @@ export function createStoreEntities(
         ['source', f?.source],
         ['status', f?.status],
       ]);
-      return db
-        .prepare(`SELECT * FROM accounts ${where} ORDER BY created_at ASC`, 'acct_list')
-        .all<Account>(...params);
+      const prefix = where ? `${where} AND` : 'WHERE';
+      const stmt = db.prepare(
+        `SELECT * FROM accounts ${prefix} (? = 1 OR created_at > ? OR (created_at = ? AND id > ?))
+         ORDER BY created_at ASC, id ASC LIMIT ?`,
+        'acct_list',
+      );
+      const out: Account[] = [];
+      walkKeysetPages<Account, readonly [number, number, string]>(
+        stmt,
+        limits.STORE_PAGE_ROWS,
+        [1, 0, ''],
+        (last) => [0, last.created_at, last.id],
+        ([first, ts, id], lim) => [...params, first, ts, ts, id, lim],
+        (rows) => {
+          out.push(...rows);
+        },
+      );
+      return out;
     },
 
     async updateAccountHealth(id: string, patch: AccountHealthPatch): Promise<Account> {
@@ -208,7 +223,11 @@ export function createStoreEntities(
     },
 
     async upsertConversation(i: UpsertConversationInput): Promise<Conversation> {
-      return written(applyUpsertConversation(db, i));
+      return written(applyUpsertConversation(db, limits, i));
+    },
+
+    async findConversation(accountId: string, externalId: string): Promise<Conversation | null> {
+      return resolveConversationByExternalId(db, accountId, externalId)?.conversation ?? null;
     },
 
     async upsertFolder(i: UpsertFolderInput): Promise<Folder> {
@@ -290,7 +309,7 @@ export function createStoreEntities(
       intoPersonId: string,
       reason: string,
     ): Promise<JoinPeopleResult> {
-      const result = applyJoinPeople(db, fromPersonId, intoPersonId, reason);
+      const result = applyJoinPeople(db, limits, fromPersonId, intoPersonId, reason);
       if (result.status === 'joined') {
         afterWrite?.();
       }
@@ -302,11 +321,15 @@ export function createStoreEntities(
         .prepare('SELECT * FROM people WHERE id = ?', 'person_get')
         .get<Record<string, unknown>>(personId);
       if (!row) return null;
-      const identities = db
-        .prepare('SELECT * FROM identities WHERE person_id = ? ORDER BY created_at ASC', 'id_by_p')
-        .all<Record<string, unknown>>(personId)
-        .map(mapIdentity);
-      return { person: mapPerson(row), identities };
+      const capPlusOne = limits.TOTAL_MATCHING_CAP + 1;
+      const rows = db
+        .prepare(
+          'SELECT * FROM identities WHERE person_id = ? ORDER BY created_at ASC LIMIT ?',
+          'id_by_p',
+        )
+        .all<Record<string, unknown>>(capPlusOne, personId, capPlusOne);
+      assertWithinLimit(rows.length, 'TOTAL_MATCHING_CAP', limits);
+      return { person: mapPerson(row), identities: rows.map(mapIdentity) };
     },
 
     async findPeopleByQuery(query: string, limit: number): Promise<readonly Person[]> {
@@ -329,7 +352,7 @@ export function createStoreEntities(
            LIMIT ?`,
           'people_query',
         )
-        .all<Record<string, unknown>>(like, like, like, bounded)
+        .all<Record<string, unknown>>(bounded, like, like, like, bounded)
         .map(mapPerson);
     },
 
@@ -376,12 +399,15 @@ export function createStoreEntities(
     },
 
     async listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]> {
-      return db
+      const capPlusOne = limits.TOTAL_MATCHING_CAP + 1;
+      const rows = db
         .prepare(
-          'SELECT * FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ? ORDER BY created_at ASC',
+          'SELECT * FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ? ORDER BY created_at ASC LIMIT ?',
           'excl_list',
         )
-        .all<PeopleExclusion>(personId, personId);
+        .all<PeopleExclusion>(capPlusOne, personId, personId, capPlusOne);
+      assertWithinLimit(rows.length, 'TOTAL_MATCHING_CAP', limits);
+      return rows;
     },
 
     async listOwnerRules(f?: {
@@ -394,9 +420,24 @@ export function createStoreEntities(
         ['target_id', f?.target_id],
         ['rule_kind', f?.rule_kind],
       ]);
-      return db
-        .prepare(`SELECT * FROM owner_rules ${where} ORDER BY created_at ASC`, 'rule_list')
-        .all<OwnerRule>(...params);
+      const prefix = where ? `${where} AND` : 'WHERE';
+      const stmt = db.prepare(
+        `SELECT * FROM owner_rules ${prefix} (? = 1 OR created_at > ? OR (created_at = ? AND id > ?))
+         ORDER BY created_at ASC, id ASC LIMIT ?`,
+        'rule_list',
+      );
+      const out: OwnerRule[] = [];
+      walkKeysetPages<OwnerRule, readonly [number, number, string]>(
+        stmt,
+        limits.STORE_PAGE_ROWS,
+        [1, 0, ''],
+        (last) => [0, last.created_at, last.id],
+        ([first, ts, id], lim) => [...params, first, ts, ts, id, lim],
+        (rows) => {
+          out.push(...rows);
+        },
+      );
+      return out;
     },
 
     async getActiveIndexVersion(): Promise<string | null> {
@@ -430,7 +471,7 @@ export function createStoreEntities(
           ...(original !== null ? { original } : {}),
         };
       };
-      const origCol = stage === 'extract' && hasOriginalsTable(db) ? ', i.original' : '';
+      const origCol = stage === 'extract' ? ', i.original' : '';
       const out: PendingWorkItem[] = [];
       const seen = new Set<string>();
       if (opts.priority_item_ids?.length) {
@@ -454,7 +495,14 @@ export function createStoreEntities(
                    ORDER BY owed.sort_ts DESC, owed.item_id DESC LIMIT ?`,
                   'queue_priority_embed',
                 )
-                .all<Record<string, unknown>>(...pids, opts.now_ms, ...pids, opts.now_ms, limit)
+                .all<Record<string, unknown>>(
+                  limit,
+                  ...pids,
+                  opts.now_ms,
+                  ...pids,
+                  opts.now_ms,
+                  limit,
+                )
             : db
                 .prepare(
                   `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
@@ -465,7 +513,7 @@ export function createStoreEntities(
                    ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
                   'queue_priority',
                 )
-                .all<Record<string, unknown>>(stage, ...pids, opts.now_ms, limit);
+                .all<Record<string, unknown>>(limit, stage, ...pids, opts.now_ms, limit);
         for (const r of pRows) {
           const item = mapRow(r, true);
           seen.add(item.item_id);
@@ -509,6 +557,7 @@ export function createStoreEntities(
               )
               .all<Record<string, unknown>>(
                 fetchLimit,
+                fetchLimit,
                 opts.now_ms,
                 fetchLimit,
                 opts.now_ms,
@@ -532,7 +581,14 @@ export function createStoreEntities(
                  ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
                 `queue_${stage}`,
               )
-              .all<Record<string, unknown>>(stage, fetchLimit, stage, opts.now_ms, fetchLimit);
+              .all<Record<string, unknown>>(
+                fetchLimit,
+                stage,
+                fetchLimit,
+                stage,
+                opts.now_ms,
+                fetchLimit,
+              );
       for (const r of rows) {
         const id = String(r.id);
         if (!seen.has(id)) {
@@ -587,16 +643,19 @@ export function createStoreEntities(
       readonly parked?: boolean;
       readonly limit?: number;
     }): Promise<readonly WorkFailure[]> {
+      const requested = f?.limit ?? limits.LIST_MAX_LIMIT;
+      assertWithinLimit(requested, 'LIST_MAX_LIMIT', limits);
+      const bounded = Math.max(1, requested);
       const { where, params } = whereEq([
         ['stage', f?.stage],
         ['parked', f?.parked !== undefined ? (f.parked ? 1 : 0) : undefined],
       ]);
       return db
         .prepare(
-          `SELECT * FROM work_failures ${where} ORDER BY next_attempt_at ASC LIMIT ?`,
+          `SELECT * FROM work_failures ${where} ORDER BY next_attempt_at ASC, item_id ASC, stage ASC LIMIT ?`,
           'wf_list',
         )
-        .all<Record<string, unknown>>(...params, Math.max(1, f?.limit ?? limits.LIST_MAX_LIMIT))
+        .all<Record<string, unknown>>(bounded, ...params, bounded)
         .map(mapWorkFailure);
     },
 
@@ -645,9 +704,10 @@ export function createStoreEntities(
     },
 
     async listChanges(limit = limits.LIST_DEFAULT_LIMIT): Promise<readonly Change[]> {
+      const bounded = Math.max(1, limit);
       return db
         .prepare('SELECT * FROM changes ORDER BY created_at DESC LIMIT ?', 'change_list')
-        .all<Change>(Math.max(1, limit));
+        .all<Change>(bounded, bounded);
     },
 
     async recordSpending(i: RecordSpendingInput): Promise<Spending> {
@@ -695,9 +755,10 @@ export function createStoreEntities(
         ['bucket', f?.bucket],
         ['day_utc', f?.day_utc],
       ]);
+      const bounded = Math.max(1, f?.limit ?? limits.LIST_MAX_LIMIT);
       return db
         .prepare(`SELECT * FROM spending ${where} ORDER BY created_at DESC LIMIT ?`, 'spend_list')
-        .all<Spending>(...params, Math.max(1, f?.limit ?? limits.LIST_MAX_LIMIT));
+        .all<Spending>(bounded, ...params, bounded);
     },
   };
 }

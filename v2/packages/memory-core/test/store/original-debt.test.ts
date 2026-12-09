@@ -15,7 +15,7 @@ import { account, chat, deps, high } from './stepback-fixtures.ts';
 
 const marker = 'synthetic-screen-marker';
 const original = { kind: 'local', mime_type: 'application/pdf' } as const;
-const paid = { clear_owed_since: null, originals_owed: 0 };
+const paid = { clear_owed_since: null, originals_owed: 0, media_owed: 0 };
 const fixtureBytes = 'synthetic original';
 const siblingBytes = 'unrelated sibling';
 const otherAccountBytes = 'unrelated account';
