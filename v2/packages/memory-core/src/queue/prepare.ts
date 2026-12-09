@@ -106,7 +106,7 @@ async function resolveExtractFile(
   const res = await http({ method: 'GET', url: original.url });
   if (ctx.signal.aborted) return { kind: 'retry', error: new Error('cancelled') };
   if (res.outcome !== 'ok') {
-    if (res.outcome === 'item_bad' && res.status === 413 && res.message === 'too_large') {
+    if (res.outcome === 'item_bad' && res.status === 413) {
       return { kind: 'skip', reason: 'too_large' };
     }
     if (res.outcome === 'item_bad' && res.status !== 404) {

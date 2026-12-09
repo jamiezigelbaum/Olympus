@@ -19,7 +19,7 @@ import { createConnectorHttp } from './http.ts';
 import { commitNormalizedBatch, hashExternalItemId } from './ingest.ts';
 import { createConnectorLocal } from './local-files.ts';
 import { createCustomSessionStore } from './oauth.ts';
-import { createSpendGuard, type SpendGuard, type SpendReservation, utcDayString } from './spend.ts';
+import { createSpendGuard, type SpendGuard, utcDayString } from './spend.ts';
 
 export { utcDayString };
 
@@ -33,8 +33,6 @@ export interface CreateConnectorContextOptions {
   readonly part?: SourcePartDescriptor;
   readonly nowMs?: () => number;
   readonly readScope?: ReadScope;
-  readonly convCache?: Map<string, string>;
-  readonly folderCache?: Map<string, string>;
   readonly spendGuard?: SpendGuard;
   readonly trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly onEmit?: () => void;
@@ -70,17 +68,11 @@ function unconfiguredLocal(): ConnectorLocal {
   return Object.freeze({ list: fail, read: fail, remove: fail, run: fail });
 }
 
-export function createManagedConnectorContext(opts: CreateConnectorContextOptions): {
-  readonly ctx: ConnectorContext;
-  readonly releasePendingSpend: () => void;
-} {
+export function createConnectorContext(opts: CreateConnectorContextOptions): ConnectorContext {
   const nowMs = opts.nowMs ?? Date.now;
   const limits = Object.isFrozen(opts.limits) ? opts.limits : Object.freeze({ ...opts.limits });
   const scope = opts.readScope ?? createPrivateReadScope('connector-known');
-  const convCache = opts.convCache ?? new Map<string, string>();
-  const folderCache = opts.folderCache ?? new Map<string, string>();
   const spendGuard = opts.spendGuard ?? createSpendGuard();
-  const pendingSpend: SpendReservation[] = [];
   const part =
     opts.part ??
     opts.descriptor.parts.find((p) => p.partId === opts.account.part) ??
@@ -99,6 +91,7 @@ export function createManagedConnectorContext(opts: CreateConnectorContextOption
     limits,
     signal: opts.signal,
     nowMs,
+    maxBytes: limits.EXTRACT_MAX_FILE_BYTES,
   });
 
   async function http(req: Parameters<typeof rawHttp>[0]): Promise<ConnectorHttpResponse> {
@@ -112,16 +105,9 @@ export function createManagedConnectorContext(opts: CreateConnectorContextOption
       };
     }
     try {
-      const res = await rawHttp(req);
-      if (res.outcome === 'ok' && slot.reservation) {
-        pendingSpend.push(slot.reservation);
-      } else {
-        slot.reservation?.release();
-      }
-      return res;
-    } catch (err) {
+      return await rawHttp(req);
+    } finally {
       slot.reservation?.release();
-      throw err;
     }
   }
 
@@ -171,8 +157,6 @@ export function createManagedConnectorContext(opts: CreateConnectorContextOption
         defaultPart: opts.account.part,
         mode: 'connector',
         readScope: scope,
-        convCache,
-        folderCache,
         trackedWrite: opts.trackedWrite,
         onEmit: opts.onEmit,
         dataDir: opts.dataDir,
@@ -188,13 +172,7 @@ export function createManagedConnectorContext(opts: CreateConnectorContextOption
       return { accepted: res.accepted };
     },
     recordSpend: async (entry) => {
-      await spendGuard.recordAndRelease(
-        opts.store,
-        entry,
-        utcDayString(nowMs()),
-        pendingSpend,
-        opts.trackedWrite,
-      );
+      await spendGuard.record(opts.store, entry, utcDayString(nowMs()), opts.trackedWrite);
     },
     ...(opts.descriptor.auth.kind === 'custom_session'
       ? { sessionStore: createCustomSessionStore(opts.credentialStore, opts.account.id) }
@@ -202,14 +180,5 @@ export function createManagedConnectorContext(opts: CreateConnectorContextOption
     ...(local ? { local } : {}),
   };
 
-  return {
-    ctx: Object.freeze(ctx),
-    releasePendingSpend() {
-      for (const r of pendingSpend.splice(0)) r.release();
-    },
-  };
-}
-
-export function createConnectorContext(opts: CreateConnectorContextOptions): ConnectorContext {
-  return createManagedConnectorContext(opts).ctx;
+  return Object.freeze(ctx);
 }

@@ -44,8 +44,6 @@ export interface BatchCommitOptions {
   readonly defaultPart: string;
   readonly mode: 'connector' | 'push';
   readonly readScope?: ReadScope;
-  readonly convCache?: Map<string, string>;
-  readonly folderCache?: Map<string, string>;
   readonly trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly onEmit?: () => void;
   readonly dataDir?: string;
@@ -202,20 +200,25 @@ export async function commitNormalizedBatch(
   };
 
   const scope = opts.readScope ?? createPrivateReadScope('connector-resolve');
-  const convMap = opts.convCache ?? new Map<string, string>();
-  const folderMap = opts.folderCache ?? new Map<string, string>();
+  const convMap = new Map<string, string>();
+  const folderMap = new Map<string, string>();
   const itemMap = new Map<string, string>();
 
-  const resolveConvId = async (externalId: string): Promise<string | null> => {
-    const cached = convMap.get(externalId);
-    if (cached !== undefined) return cached;
-    const candidate = hashExternalEntityId('conv', accountId, externalId);
+  const findConversationCard = async (externalId: string): Promise<ConversationCard | null> => {
+    const candidate =
+      convMap.get(externalId) ?? hashExternalEntityId('conv', accountId, externalId);
     const res = await store.listConversations(scope, {
       filter: { account_id: accountId, conversation_id: candidate },
       limit: 1,
     });
     const rows = Array.isArray(res) ? (res as readonly ConversationCard[]) : res.conversations;
-    const found = rows[0]?.conversation_id ?? null;
+    return rows[0] ?? null;
+  };
+
+  const resolveConvId = async (externalId: string): Promise<string | null> => {
+    const cached = convMap.get(externalId);
+    if (cached !== undefined) return cached;
+    const found = (await findConversationCard(externalId))?.conversation_id ?? null;
     if (found) convMap.set(externalId, found);
     return found;
   };
@@ -241,6 +244,21 @@ export async function commitNormalizedBatch(
     }
     for (const c of orderExternal(batch.conversations)) {
       const parentConvId = c.parent_external_id ? await resolveConvId(c.parent_external_id) : null;
+      let title = c.title;
+      if (title.trim().length === 0) {
+        const existing = await findConversationCard(c.external_id);
+        if (existing?.title) {
+          title = existing.title;
+        } else {
+          for (const alias of c.alias_external_ids ?? []) {
+            const aliasCard = await findConversationCard(alias);
+            if (aliasCard?.title) {
+              title = aliasCard.title;
+              break;
+            }
+          }
+        }
+      }
       const saved = await store.upsertConversation({
         id: hashExternalEntityId('conv', accountId, c.external_id),
         account_id: accountId,
@@ -248,7 +266,7 @@ export async function commitNormalizedBatch(
         ...(c.alias_external_ids ? { alias_external_ids: c.alias_external_ids } : {}),
         parent_conversation_id: parentConvId,
         kind: c.kind,
-        title: c.title,
+        title,
         last_item_at: c.last_item_at,
         metadata_json: c.metadata ? JSON.stringify(c.metadata) : undefined,
       });

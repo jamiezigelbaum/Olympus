@@ -20,7 +20,7 @@ export interface ConnectorHttpDeps {
   readonly limits: Limits;
   readonly signal: AbortSignal;
   readonly nowMs: () => number;
-  readonly maxBytes?: number;
+  readonly maxBytes: number;
 }
 
 export class ResponseTooLargeError extends Error {
@@ -66,11 +66,14 @@ async function readWithStall(
   res: Response,
   stallMs: number,
   outer: AbortSignal,
-  maxBytes?: number,
+  maxBytes: number,
+  reqAbort: AbortController,
 ): Promise<Uint8Array> {
-  if (maxBytes !== undefined) {
-    const contentLen = Number(res.headers.get('content-length'));
+  const rawLen = res.headers.get('content-length');
+  if (rawLen !== null) {
+    const contentLen = Number(rawLen);
     if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      reqAbort.abort();
       await res.body?.cancel('too_large').catch(() => undefined);
       throw new ResponseTooLargeError();
     }
@@ -85,10 +88,12 @@ async function readWithStall(
     if (timer !== undefined) clearTimeout(timer);
     timer = setTimeout(() => {
       stalled = true;
+      reqAbort.abort();
       void reader.cancel('stall timeout');
     }, stallMs);
   };
   const onAbort = (): void => {
+    reqAbort.abort();
     void reader.cancel('aborted');
   };
   outer.addEventListener('abort', onAbort, { once: true });
@@ -97,7 +102,8 @@ async function readWithStall(
     for (let step = await reader.read(); !step.done; step = await reader.read()) {
       reset();
       total += step.value.byteLength;
-      if (maxBytes !== undefined && total > maxBytes) {
+      if (total > maxBytes) {
+        reqAbort.abort();
         await reader.cancel('too_large').catch(() => undefined);
         throw new ResponseTooLargeError();
       }
@@ -203,6 +209,7 @@ export function createConnectorHttp(
         deps.limits.WORK_RETRY_MAX_MS,
         deps.limits.WORK_RETRY_BASE_MS * 2 ** attempt,
       );
+      const reqAbort = new AbortController();
       let res: Response;
       try {
         res = await fetch(signed.url, {
@@ -212,6 +219,7 @@ export function createConnectorHttp(
           redirect: 'manual',
           signal: AbortSignal.any([
             outer,
+            reqAbort.signal,
             AbortSignal.timeout(deps.limits.CONNECTOR_HTTP_STALL_MS),
           ]),
         });
@@ -260,6 +268,7 @@ export function createConnectorHttp(
           deps.limits.CONNECTOR_HTTP_STALL_MS,
           outer,
           deps.maxBytes,
+          reqAbort,
         );
         const headers: Record<string, string> = {};
         res.headers.forEach((v, k) => {
@@ -274,7 +283,11 @@ export function createConnectorHttp(
         };
       } catch (err) {
         if (err instanceof ResponseTooLargeError) {
-          return { outcome: 'item_bad', status: 413, message: 'too_large' };
+          return {
+            outcome: 'item_bad',
+            status: 413,
+            message: 'Response too large: exceeded maximum byte limit',
+          };
         }
         if (attempt < deps.limits.CONNECTOR_HTTP_MAX_RETRIES && !outer.aborted) continue;
         return transientErr(res.status, err instanceof Error ? err.message : 'Stream stalled');

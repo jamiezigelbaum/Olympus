@@ -4,7 +4,12 @@
 
 import type { NormalizedSenderFact, NormalizedSenderIdentity } from '../contracts/connector.ts';
 import type { Store } from '../contracts/store.ts';
-import type { Identity, IdentityNameSource, Person } from '../types.ts';
+import {
+  type Identity,
+  type IdentityNameSource,
+  isStrongIdentityKind,
+  type Person,
+} from '../types.ts';
 
 const SHARED_EMAIL_RE =
   /^(?:no-?reply|donotreply|info|support|notifications?|mailer-daemon|admin)@/i;
@@ -42,8 +47,7 @@ export const isSharedIdentity = (id: NormalizedSenderIdentity, norm: string): bo
   Boolean(id.is_shared) || (id.kind === 'email' && SHARED_EMAIL_RE.test(norm));
 
 const isStrongKey = (id: NormalizedSenderIdentity, norm: string): boolean =>
-  !isSharedIdentity(id, norm) &&
-  (id.kind === 'email' || id.kind === 'phone' || Boolean(id.link_reason?.trim()));
+  !isSharedIdentity(id, norm) && (isStrongIdentityKind(id.kind) || Boolean(id.link_reason?.trim()));
 
 async function findExisting(
   store: Store,
@@ -51,59 +55,19 @@ async function findExisting(
   source: string,
 ): Promise<ExistingHit | null> {
   if (!entry.norm) return null;
-  for (const candidate of await store.findPeopleByQuery(entry.norm)) {
-    const full = await store.getPersonWithIdentities(candidate.id);
-    const match = full?.identities.find(
-      (id) =>
-        id.kind === entry.raw.kind &&
-        id.value_norm === entry.norm &&
-        id.is_shared === entry.shared &&
-        (entry.strong || entry.shared || id.source === source),
-    );
-    if (full && match) {
-      let rank = -1;
-      for (const id of full.identities) {
-        if (id.display_name?.trim()) rank = Math.max(rank, NAME_RANK[id.name_source] ?? 0);
-      }
-      return { person: full.person, identity: match, rank };
-    }
+  const match = await store.findIdentity({
+    source,
+    kind: entry.raw.kind,
+    value_norm: entry.norm,
+  });
+  if (!match) return null;
+  const full = await store.getPersonWithIdentities(match.person_id);
+  if (!full) return null;
+  let rank = -1;
+  for (const id of full.identities) {
+    if (id.display_name?.trim()) rank = Math.max(rank, NAME_RANK[id.name_source] ?? 0);
   }
-  return null;
-}
-
-async function isExcluded(store: Store, a: string, b: string): Promise<boolean> {
-  if (a === b) return false;
-  const rows = await store.listPeopleExclusions(a);
-  return rows.some((r) => r.person_a_id === b || r.person_b_id === b);
-}
-
-async function getOwnerPerson(store: Store): Promise<Person> {
-  const existing = (await store.findPeopleByQuery('You')).find((p) => p.is_owner);
-  return (
-    existing ?? store.upsertPerson({ display_name: 'You', is_owner: true, is_exchanged: true })
-  );
-}
-
-async function mergePersonIdentities(
-  store: Store,
-  fromPersonId: string,
-  intoPersonId: string,
-  linkReason: string,
-): Promise<void> {
-  if (fromPersonId === intoPersonId) return;
-  const full = await store.getPersonWithIdentities(fromPersonId);
-  for (const ident of full?.identities ?? []) {
-    await store.upsertIdentity({
-      person_id: intoPersonId,
-      kind: ident.kind,
-      value_norm: ident.value_norm,
-      display_name: ident.display_name,
-      name_source: ident.name_source,
-      is_shared: ident.is_shared,
-      link_reason: ident.link_reason || linkReason,
-      source: ident.source,
-    });
-  }
+  return { person: full.person, identity: match, rank };
 }
 
 async function upsertEntry(
@@ -130,7 +94,7 @@ async function upsertEntry(
     value_norm: entry.norm,
     display_name: displayName,
     name_source: keepOld ? hit!.identity.name_source : entry.raw.name_source,
-    is_shared: entry.shared,
+    is_shared: entry.shared || Boolean(hit?.identity.is_shared),
     link_reason: linkReason,
     source,
   });
@@ -151,7 +115,7 @@ export async function resolveSenderPeople(
     .filter((e) => e.norm.length > 0);
   if (entries.length === 0) {
     return sender.is_from_me
-      ? { identityId: null, personId: (await getOwnerPerson(store)).id }
+      ? { identityId: null, personId: (await store.ensureOwnerPerson()).id }
       : { identityId: null, personId: null };
   }
 
@@ -164,7 +128,7 @@ export async function resolveSenderPeople(
   const linked = new Set<number>();
   for (let i = 0; i < entries.length; i += 1) {
     const e = entries[i]!;
-    if (e.shared) continue;
+    if (e.shared || hits[i]?.identity.is_shared) continue;
     if (sender.is_from_me || i === 0 || e.strong) linked.add(i);
   }
 
@@ -174,12 +138,15 @@ export async function resolveSenderPeople(
   const linkedEntries = [...linked].map((i) => ({ i, e: entries[i]!, hit: hits[i] ?? null }));
 
   if (sender.is_from_me && linkedEntries.length > 0) {
-    target = await getOwnerPerson(store);
+    target = await store.ensureOwnerPerson();
     strongReason = 'owner_self';
   } else if (linkedEntries.length > 0) {
+    const ownerHit = linkedEntries.find(({ hit }) => hit?.person.is_owner);
     const strongHit = linkedEntries.find(({ e, hit }) => e.strong && hit !== null);
-    const anyHit = strongHit ?? linkedEntries.find(({ hit }) => hit !== null);
-    const strongEntry = linkedEntries.find(({ e }) => e.strong)?.e;
+    const anyHit = ownerHit ?? strongHit ?? linkedEntries.find(({ hit }) => hit !== null);
+    const strongEntry =
+      linkedEntries.find(({ e }) => Boolean(e.raw.link_reason?.trim()))?.e ??
+      linkedEntries.find(({ e }) => e.strong)?.e;
     if (strongEntry) {
       strongReason = strongEntry.raw.link_reason?.trim() || `shared_${strongEntry.raw.kind}`;
     }
@@ -198,29 +165,40 @@ export async function resolveSenderPeople(
   }
 
   const mergedPeople = new Set<string>();
+  const refusedMerges = new Set<string>();
   let primaryId: string | null = null;
   let primaryPerson: string | null = target?.id ?? null;
 
   for (let i = 0; i < entries.length; i += 1) {
     const e = entries[i]!;
     const hit = hits[i] ?? null;
+    const isShared = e.shared || Boolean(hit?.identity.is_shared);
     const label = e.raw.display_name?.trim() || e.norm;
     let personId: string;
     let linkReason = e.raw.link_reason?.trim() || 'self';
 
-    if (e.shared) {
+    if (isShared) {
       personId = hit?.person.id ?? (await makePerson(label, false)).id;
       linkReason = 'shared_identity';
     } else if (!linked.has(i)) {
       personId = hit?.person.id ?? (await makePerson(label, isExchanged)).id;
     } else if (hit && target && hit.person.id !== target.id) {
-      if (strongReason !== null && !(await isExcluded(store, hit.person.id, target.id))) {
-        if (!mergedPeople.has(hit.person.id)) {
-          mergedPeople.add(hit.person.id);
-          await mergePersonIdentities(store, hit.person.id, target.id, strongReason);
+      if (strongReason !== null && !refusedMerges.has(hit.person.id)) {
+        if (mergedPeople.has(hit.person.id)) {
+          personId = target.id;
+          linkReason = strongReason;
+        } else {
+          const joinRes = await store.joinPeople(hit.person.id, target.id, strongReason);
+          if (joinRes.status === 'joined' || joinRes.status === 'same') {
+            mergedPeople.add(hit.person.id);
+            personId = target.id;
+            linkReason = strongReason;
+          } else {
+            refusedMerges.add(hit.person.id);
+            personId = hit.person.id;
+            linkReason = hit.identity.link_reason;
+          }
         }
-        personId = target.id;
-        linkReason = strongReason;
       } else {
         personId = hit.person.id;
         linkReason = hit.identity.link_reason;

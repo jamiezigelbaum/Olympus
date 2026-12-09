@@ -61,8 +61,6 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     limits: deps.limits,
   });
   const spendGuard = createSpendGuard();
-  const convCaches = new Map<string, Map<string, string>>();
-  const folderCaches = new Map<string, Map<string, string>>();
 
   let state: QueueState = 'idle';
   let bgAbort = new AbortController();
@@ -75,12 +73,12 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   let wakeResolve: (() => void) | null = null;
   let wakeupQueued = false;
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  let rearmSeq = 0;
   let extractWorkDir: OwnedDir | undefined;
   let loopPromise: Promise<void> | null = null;
   let stopPromise: Promise<void> | null = null;
   let writeWaiters: (() => void)[] = [];
   const knownAccounts = new Map<string, Account>();
-  const retryDeadlines = new Map<string, number>();
   const inFlightSyncAccounts = new Set<string>();
   const activeSyncTasks = new Set<Promise<unknown>>();
 
@@ -119,8 +117,6 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     ...deps,
     connectorsBySource,
     spendGuard,
-    convCaches,
-    folderCaches,
     trackedWrite,
     trackSync,
     isStopping: () => state === 'stopping' || state === 'stopped',
@@ -134,7 +130,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       activeSyncs = Math.max(0, activeSyncs - 1);
       inFlightSyncAccounts.delete(accountId);
       if (updated) knownAccounts.set(accountId, updated);
-      rearmWakeTimer();
+      void rearmWakeTimer(true).catch(() => undefined);
     },
     signal: bgAbort.signal,
     dataDir: deps.dataDir,
@@ -155,21 +151,24 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     }
   }
 
-  function rearmWakeTimer(): void {
+  async function rearmWakeTimer(wakeIfRetryDue: boolean): Promise<void> {
+    rearmSeq += 1;
+    const seq = rearmSeq;
     if (wakeTimer !== undefined) {
       clearTimeout(wakeTimer);
       wakeTimer = undefined;
     }
     if (state !== 'running') return;
+    const [nextRetry] = await deps.store.listWorkFailures({ parked: false, limit: 1 });
+    if (seq !== rearmSeq || state !== 'running') return;
     const now = nowMs();
     let shouldWake = false;
     let earliest: number | null = null;
-    for (const [key, at] of retryDeadlines) {
-      if (at <= now) {
-        retryDeadlines.delete(key);
-        shouldWake = true;
-      } else if (earliest === null || at < earliest) {
-        earliest = at;
+    if (nextRetry) {
+      if (nextRetry.next_attempt_at <= now) {
+        if (wakeIfRetryDue) shouldWake = true;
+      } else {
+        earliest = nextRetry.next_attempt_at;
       }
     }
     const dueAccounts: Account[] = [];
@@ -186,11 +185,11 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     }
     if (shouldWake) wake();
     if (dueAccounts.length > 0) startDueSyncs(dueAccounts);
-    if (earliest !== null) {
+    if (earliest !== null && seq === rearmSeq && state === 'running') {
       wakeTimer = setTimeout(
         () => {
           wakeTimer = undefined;
-          rearmWakeTimer();
+          void rearmWakeTimer(true).catch(() => undefined);
         },
         Math.max(0, earliest - now),
       );
@@ -198,7 +197,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   }
 
   async function recordFailure(itemId: string, stage: WorkStage, err: unknown): Promise<void> {
-    const wf = await trackedWrite(() =>
+    await trackedWrite(() =>
       deps.store.recordWorkFailure({
         item_id: itemId,
         stage,
@@ -206,10 +205,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         now_ms: nowMs(),
       }),
     );
-    const key = `${stage}\0${itemId}`;
-    if (wf.parked) retryDeadlines.delete(key);
-    else retryDeadlines.set(key, wf.next_attempt_at);
-    rearmWakeTimer();
+    await rearmWakeTimer(true);
   }
 
   const runStageList = [runScreenStage, runPrepareStage, runJudgeStage, runEmbedStage] as const;
@@ -247,8 +243,8 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
           .clear_owed_since;
       }
       if (state !== 'running' || wakeupQueued) continue;
-      rearmWakeTimer();
-      if (wakeupQueued) continue;
+      await rearmWakeTimer(false);
+      if (state !== 'running' || wakeupQueued) continue;
       await new Promise<void>((resolve) => {
         wakeResolve = resolve;
       });
@@ -262,7 +258,6 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       stopPromise = null;
       bgAbort = new AbortController();
       knownAccounts.clear();
-      retryDeadlines.clear();
       extractWorkDir = deps.dataDir ? sweepExtractWorkDir(deps.dataDir) : undefined;
       if (
         deps.activeIndexVersion !== undefined &&
@@ -278,14 +273,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       await helperSupervisor.reconcileAll([...knownAccounts.values()], (sourceId) =>
         deps.connectorRegistry.find(sourceId),
       );
-      const pendingFailures = await deps.store.listWorkFailures({
-        parked: false,
-        limit: deps.limits.LIST_MAX_LIMIT,
-      });
-      for (const f of pendingFailures) {
-        retryDeadlines.set(`${f.stage}\0${f.item_id}`, f.next_attempt_at);
-      }
-      rearmWakeTimer();
+      await rearmWakeTimer(true);
       loopPromise = runLoop();
     },
 
@@ -294,11 +282,11 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
         state = 'stopping';
+        rearmSeq += 1;
         if (wakeTimer !== undefined) {
           clearTimeout(wakeTimer);
           wakeTimer = undefined;
         }
-        retryDeadlines.clear();
         bgAbort.abort();
         wake();
         const activeLoop = loopPromise;

@@ -1,5 +1,5 @@
 // Shared per-bucket daily spend reservation guard for concurrent metered syncs (Plan 11.6, step-back g).
-// Sets aside one request's estimate before sending and reconciles once recordSpend commits.
+// Reserves one request's estimate while in flight; callers release when the request ends.
 
 import type { ConnectorSpendInput, SourceCostModel } from '../contracts/connector.ts';
 import type { Store } from '../contracts/store.ts';
@@ -30,11 +30,10 @@ export interface SpendGuard {
     | { readonly allowed: true; readonly reservation: SpendReservation | null }
     | { readonly allowed: false }
   >;
-  recordAndRelease(
+  record(
     store: Store,
     entry: ConnectorSpendInput,
     dayUtc: string,
-    pending: SpendReservation[],
     trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>,
   ): Promise<void>;
 }
@@ -106,7 +105,7 @@ export function createSpendGuard(): SpendGuard {
       });
     },
 
-    async recordAndRelease(store, entry, dayUtc, pending, trackedWrite) {
+    async record(store, entry, dayUtc, trackedWrite) {
       const key = `${entry.bucket}\0${dayUtc}`;
       await withLock(key, async () => {
         const write = () =>
@@ -116,11 +115,6 @@ export function createSpendGuard(): SpendGuard {
             day_utc: dayUtc,
           });
         await (trackedWrite ? trackedWrite(write) : write());
-        const idx = pending.findIndex((r) => r.bucket === entry.bucket && r.dayUtc === dayUtc);
-        if (idx >= 0) {
-          const [matched] = pending.splice(idx, 1);
-          matched?.release();
-        }
       });
     },
   };

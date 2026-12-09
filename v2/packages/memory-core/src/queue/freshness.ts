@@ -1,6 +1,6 @@
 // On-ask freshness checks and scheduled connector syncs (Plan 9, P14, R3, R34, Amendment 2).
 
-import { createManagedConnectorContext, isDailySpendCapReached } from '../connectors/context.ts';
+import { createConnectorContext, isDailySpendCapReached } from '../connectors/context.ts';
 import type { HelperSupervisor, HelperTable } from '../connectors/helpers.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
 import type { SpendGuard } from '../connectors/spend.ts';
@@ -30,8 +30,6 @@ export interface SyncRunnerDeps {
   readonly limits: Limits;
   readonly elevatedScope: ReadScope;
   readonly spendGuard: SpendGuard;
-  readonly convCaches: Map<string, Map<string, string>>;
-  readonly folderCaches: Map<string, Map<string, string>>;
   readonly trackedWrite: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly trackSync: <T>(promise: Promise<T>) => Promise<T>;
   readonly isStopping: () => boolean;
@@ -49,18 +47,6 @@ const findPart = (
   d: SourceDescriptor | undefined,
   partId: string,
 ): SourcePartDescriptor | undefined => d?.parts.find((p) => p.partId === partId) ?? d?.parts[0];
-
-const getCache = (
-  outer: Map<string, Map<string, string>>,
-  accountId: string,
-): Map<string, string> => {
-  let inner = outer.get(accountId);
-  if (!inner) {
-    inner = new Map<string, string>();
-    outer.set(accountId, inner);
-  }
-  return inner;
-};
 
 const makeEntry = (
   acct: Account,
@@ -158,7 +144,7 @@ export function runAccountSync(
     }
     deps.onSyncStart(account.id);
     let updated: Account | null = null;
-    const managed = createManagedConnectorContext({
+    const ctx = createConnectorContext({
       store: deps.store,
       account,
       descriptor,
@@ -168,8 +154,6 @@ export function runAccountSync(
       signal: deps.signal,
       nowMs: deps.nowMs,
       readScope: deps.elevatedScope,
-      convCache: getCache(deps.convCaches, account.id),
-      folderCache: getCache(deps.folderCaches, account.id),
       spendGuard: deps.spendGuard,
       trackedWrite: deps.trackedWrite,
       onEmit: deps.onEmit,
@@ -184,7 +168,7 @@ export function runAccountSync(
     });
     await deps.helperSupervisor?.reconcileAccount(account, descriptor);
     try {
-      const res = await connector.sync(managed.ctx);
+      const res = await connector.sync(ctx);
       const now = deps.nowMs();
       if (res.outcome === 'ok') {
         updated = await deps.trackedWrite(() =>
@@ -213,7 +197,6 @@ export function runAccountSync(
       updated = fail.updated;
       return fail.entry;
     } finally {
-      managed.releasePendingSpend();
       deps.onSyncEnd(account.id, updated);
     }
   })();
