@@ -154,6 +154,8 @@ export const DEFAULT_LIMITS = {
   KEYRING_COMMAND_STALL_MS: 15_000,
   // 72. A helper program that has neither ended nor written output for this long is stopped (L0 Amendment 17)
   HELPER_COMMAND_STALL_MS: 60_000,
+  // 73. The opening of the text on a list card, and the cut around a match on a search hit (L0 Amendment 26)
+  SNIPPET_MAX_CHARS: 200,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;

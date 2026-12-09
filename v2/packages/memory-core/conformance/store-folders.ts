@@ -59,14 +59,14 @@ export function registerStoreFoldersConformance(helpers: StoreCoreHelpers): void
             await settlePrivateViaJudge(store, res.item_id, hash);
           }
 
-          const folders = await store.listFolders(scope, {
+          const foldersRes = await store.listFolders(scope, {
             filter: { media_kind: 'video' },
             limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
           });
-          const childCard = folders.find((f) => f.folder_id === childFolder.id);
+          const childCard = foldersRes.folders.find((f) => f.folder_id === childFolder.id);
           expect(childCard).toBeDefined();
           expect(childCard?.item_count).toBe(2);
-          expect(folders.some((f) => f.folder_id === parentFolder.id)).toBe(false);
+          expect(foldersRes.folders.some((f) => f.folder_id === parentFolder.id)).toBe(false);
 
           const counted = await store.countItems(scope, { media_kind: 'video' }, 'folder');
           expect(counted.exact_count).toBe(2);
@@ -168,10 +168,10 @@ export function registerStoreFoldersConformance(helpers: StoreCoreHelpers): void
           });
           expect(pendingExtract.some((w) => w.item_id === file.item_id)).toBe(false);
 
+          await store.setActiveIndexVersion('v1');
           const pendingEmbed = await store.nextPendingWork('embed', {
             limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
             now_ms: nowMs,
-            active_index_version: 'v1',
           });
           expect(pendingEmbed.some((w) => w.item_id === file.item_id)).toBe(false);
         } finally {
