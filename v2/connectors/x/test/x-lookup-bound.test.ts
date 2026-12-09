@@ -42,7 +42,12 @@ async function syncLookup(count: number, interrupt = false) {
         if (pathname !== '/2/tweets') throw new Error(`Unexpected fixture request: ${pathname}`);
         // The audited replay lets the first lookup succeed and interrupts the second.
         if (interrupt && index > 0) {
-          return { outcome: 'rate_limited', status: 429, message: 'Fixture lookup interrupted' };
+          return {
+            outcome: 'rate_limited',
+            status: 429,
+            retryAfterMs: null,
+            message: 'Fixture lookup interrupted',
+          };
         }
         const ids = searchParams.get('ids')!.split(',');
         return ok(

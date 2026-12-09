@@ -1,42 +1,35 @@
 # olympus-whatsapp-bridge
 
-Read-only personal-WhatsApp capture daemon. Connects as a **linked device**
-via [whatsmeow](https://github.com/tulir/whatsmeow) and appends every incoming
-and outgoing text message to a local JSONL spool. The TypeScript connector
-(`src/workers/whatsapp/live-connector.ts`) reads the spool; the shared
-connector-store machinery does storage and search. Nothing else in Olympus
-talks to WhatsApp.
+Read-only personal-WhatsApp capture helper. Connects as a **linked device**
+via [whatsmeow](https://github.com/tulir/whatsmeow) and hands captured messages
+and media to the TypeScript connector (`v2/connectors/whatsapp/`) through a
+local hand-over directory. Nothing else in Olympus talks to WhatsApp.
 
 ## Risk note — read this once
 
 This uses an **unofficial client** (whatsmeow) paired as a linked device.
 WhatsApp's terms do not allow third-party clients, and accounts have been
 banned for using them. The owner reviewed and **explicitly accepted this risk**
-(2026-06). Mitigations baked into the daemon: it is strictly receive-only —
+(2026-06). Mitigations baked into the bridge: it is strictly receive-only —
 no message sends, no read receipts beyond protocol minimums, no presence
-broadcasting, and one local control only: an owner-only Unix socket that
-answers Olympus's media downloads (`media_serve.go`) and nothing else (no
-HTTP, no other IPC). If WhatsApp
-logs the device out, the daemon exits and waits to be re-paired; it never
-retries in a way that looks like automation.
+broadcasting, and no HTTP or IPC listener. If WhatsApp logs the device out,
+the bridge exits and waits to be re-paired; it never retries in a way that
+looks like automation.
 
 ## Licensing — build from source only
 
 whatsmeow is MPL-2.0 and pulls in `go.mau.fi/libsignal`, which is GPL-3.0.
-Olympus ships this bridge as source and builds it on the user's computer
-(`buildWhatsAppBridge` in `src/core/messaging-pairing.ts`), which keeps the
-rest of Olympus under MIT. Never publish or host a prebuilt bridge binary: a
-binary that links libsignal is a GPL-3.0 work that needs the GPL text and a
-source offer.
+Olympus ships this bridge as source and builds it on the user's computer,
+which keeps the rest of Olympus under MIT. Never publish or host a prebuilt
+bridge binary: a binary that links libsignal is a GPL-3.0 work that needs the
+GPL text and a source offer.
 
-## Build
+## Build and Checks
 
-Requires Go ≥ 1.26 and a C compiler (the session store uses
-`mattn/go-sqlite3`, which is CGO).
+Requires Go >= 1.26 and a C compiler (both `session.db` and `media-waiting.db`
+use `mattn/go-sqlite3`, which is CGO).
 
 ```sh
-# Debian/Ubuntu host
-sudo apt-get install -y golang gcc            # or install Go from go.dev
 cd tools/whatsapp-bridge
 CGO_ENABLED=1 go build -o olympus-whatsapp-bridge .
 ```
@@ -44,197 +37,196 @@ CGO_ENABLED=1 go build -o olympus-whatsapp-bridge .
 Dependencies resolve from the public module proxy (`go.mod`/`go.sum` are
 committed; nothing is vendored).
 
-## State directory
+### Static error checking (`errcheck`)
 
-`$OLYMPUS_WHATSAPP_STATE_DIR`, default `~/.local/share/olympus/whatsapp-live`:
-
-```
-whatsapp-live/
-  session.db          # whatsmeow device/session store (sqlite, secret material)
-  qr.txt              # pairing QR (ASCII), present only while pairing
-  spool/
-    2026-06-11.jsonl  # one JSON object per message, named by receive date (UTC)
-    capture-status.json  # connected or not, last connected time, dropped-message count
-```
-
-Spool line shape (field names are a contract with the TypeScript connector):
-
-```json
-{"id":"3EB0...","chat_jid":"123@s.whatsapp.net","chat_name":"Ada",
- "sender_jid":"123@s.whatsapp.net","sender_name":"Ada","from_me":false,
- "timestamp":"2026-06-11T15:04:05Z","text":"https://maps.example/place",
- "preview_title":"Barouk","preview_description":"Meet near lx factory",
- "preview_url":"https://maps.example/place"}
-```
-
-`preview_title`, `preview_description`, and `preview_url` are optional,
-control-character-free link-preview strings carried by WhatsApp itself. They
-are byte-bounded (256/1024/1024 respectively); `preview_url` is the protocol's
-matched text, not a network-resolved canonical URL. The bridge never fetches
-preview URLs or thumbnail/binary preview payloads.
-
-Non-text payloads add `"media_type":"image"` (or
-`video`, `audio`, `document`, `sticker`, `contact`, `location`, `poll`,
-`reaction`, `event`, `video_note`). A photo, video, video note or document
-carries its caption as `"text"` (empty when it has none, and on every other
-media type).
-
-Voice notes, pictures, videos and video notes are saved in the state dir's
-`media/audio`, `media/images` and `media/video`, whatever their size, with no
-quota: every piece of media is kept. Each download streams into a temp file,
-never into memory. The one safeguard is the computer's: below a free-space
-floor on the volume (the larger of 5 GB and 5% of it) no download starts and
-a running one stops; the message is still spooled with `"download_status":
-"waiting_for_disk"` and what a later download needs, and the bridge keeps
-nothing else. Olympus fetches the media itself once it has judged that
-message version not Secret. It calls the bridge's one local socket (named in
-`media-download.json` in the state dir), which answers the bytes, decrypted
-in an unnamed temp: the bridge writes no file and keeps no state for it.
-While a download runs, it sends a bare newline every 30 seconds. A download
-is never cut for its length, only after 5 minutes without writing.
-`capture-status.json` says `"media_waiting_for_disk": true` while media waits
-below the floor. A saved file's line carries `media_path`, `media_mime` and
-`download_status`. Olympus reads a saved picture or video as its message's
-child, and deletes it when the picture is judged Secrets.
-
-Only the newest spool file ever grows;
-the daemon fsyncs after every batch. `session.db` holds the device keys —
-treat the whole state dir as secret (`0700`).
-
-A `"media_type":"reaction"` line is a fact about ANOTHER message, and carries
-`reaction_target_id`, `reaction_target_chat_jid`, `reaction_key` (the emoji,
-control-character-free and bounded to 64 bytes so it fits the store's 64-char
-token cap), `reaction_removed` (true when the reactor took it back — an empty
-key is never used to mean removal), and `reaction_sender_timestamp_ms`. The
-daemon counts nothing and keeps no reaction state: the connector aggregates
-these lines over the whole spool and attaches the result to the message that
-was reacted to.
-
-## First run: pairing
-
-For a packaged Olympus install, use `olympus connect whatsapp --pair`. Its
-private terminal shows only the current QR and replaces it when WhatsApp
-refreshes the handshake. Expired codes are removed from view. Authentication
-and persisted-device proof must succeed before Olympus starts capture for the
-whole linked account.
-The bridge pins an upstream revision containing the September 2026 companion
-registration refresh support. Passkey-required linking is reported explicitly;
-this terminal flow does not implement browser passkey verification. Fixed,
-content-free results are saved in `pairing-status.json` for diagnosis, without
-account identifiers, keys, QR payloads, or provider response bodies.
-
-The older direct-daemon flow below is for advanced manual deployments:
-
-1. Start the daemon in a terminal: `./olympus-whatsapp-bridge`
-2. It prints a QR code to stdout and writes the same code to
-   `$STATE_DIR/qr.txt` (plain text — `cat` it over SSH if the terminal
-   mangled the blocks). Codes rotate roughly every 20 seconds; the file is
-   rewritten each time.
-3. On the phone: **WhatsApp > Settings > Linked Devices > Link a Device**,
-   scan the code.
-4. On success the daemon logs `paired successfully`, deletes `qr.txt`, and
-   starts spooling. Subsequent starts reuse `session.db` — no QR needed.
-
-If pairing times out before a scan, the daemon exits; just start it again.
-If the phone ever removes the linked device, the daemon exits with a
-"logged out" message — delete nothing, restart it, and pair again.
-
-## Command-line modes
-
-- No flags: the historic daemon. It pairs by QR when the session store is
-  empty, then captures every chat.
-- `--pair-only`: what `olympus connect whatsapp --pair` runs. It pairs (or
-  verifies the existing link), prints JSON events on stdout (`qr` with the
-  private PNG path, then `ready` with the authentication proof), records a
-  content-free result in `pairing-status.json`, and exits without capturing.
-  It ignores the native-capture switch and creates no spool. A failure exits
-  non-zero with `olympus-whatsapp-bridge: <code>` on stderr.
-  `OLYMPUS_WHATSAPP_PAIR_TTY_QR=false` keeps the QR out of the terminal.
-- `--capture-approved`: captures only the chats listed in
-  `OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS` (comma-separated chat JIDs, or `*` for
-  the whole linked account). A missing or malformed list exits before any state
-  is touched. Messages, reactions and voice notes from other chats are dropped
-  before any download or spool write. It combines with native capture.
-- `--pair-only --capture-approved` is refused (`incompatible_modes`).
-
-## Native capture mode (managed service)
-
-`OLYMPUS_WHATSAPP_NATIVE_CAPTURE=true` turns the same binary into a managed
-capture service whose startup is provable to its owner. It is off by default,
-and **a service instance nonce alone never enables it**:
-
-- `OLYMPUS_WHATSAPP_NATIVE_CAPTURE=true` — the explicit switch. Only `1`,
-  `true`, `yes`, or `on` (case-insensitive) enable native capture; anything
-  else, including a nonce left in the environment by a source worker, leaves
-  the daemon in the ordinary manual pairing path.
-- `OLYMPUS_NATIVE_SERVICE_INSTANCE_ID` — required **only** in native mode, and
-  it must be a canonical lower-case UUID (`8-4-4-4-12`, lower-case hex). An
-  unset, upper-case, braced, or otherwise non-canonical nonce is refused before
-  the state dir, session store, or provider is touched, and the refused value
-  is never echoed to logs. In ordinary mode the same variable is ignored.
-
-Native mode **never** starts QR pairing or a login flow. If `session.db` has no
-paired device, startup fails categorically with an actionable error telling the
-operator to pair manually first; run once without the switch, scan the QR, then
-start the service again. A paired store is reused exactly like an ordinary
-restart — same spool, cursors, media, reactions, sends/read-receipt policy, and
-auto-reconnect behaviour.
-
-After the provider has authenticated the reused session and reported
-`Connected`, the daemon publishes `${OLYMPUS_WHATSAPP_STATE_DIR}/native-service-readiness.json`
-atomically (temp file + rename) with mode `0600`:
-
-```json
-{"kind":"whatsapp_capture_service_readiness","instance_id":"019f6ff4-…","pid":12345,"paired":true,"connected":true}
-```
-
-The receipt is process identity only — no phone number, JID, device keys, or
-captured content. It is written strictly after authentication, so it can never
-outrun the provider handshake. If the receipt cannot be written, startup fails
-categorically rather than advertising a service that is not actually ready.
-
-## Run as a service (systemd)
-
-The private host uses the repo-owned user-systemd installer. It runs the Go tests,
-builds the checked-in source to a candidate binary, atomically installs it,
-preserves the existing linked-device state, tightens session-file modes, and
-enables the capture producer for login/reboot recovery:
+The bridge is checked with `errcheck -blank -ignoretests` at pinned version
+`v1.30.0` (run by `tools/whatsapp-bridge/scripts/check.sh`):
 
 ```sh
-bash scripts/ops/install-private-host-whatsapp-bridge-systemd.sh
-systemctl --user status olympus-whatsapp-bridge.service --no-pager
+go install github.com/kisielk/errcheck@v1.30.0
+cd tools/whatsapp-bridge
+errcheck -blank -ignoretests -exclude config/errcheck-exclude.txt ./...
 ```
 
-Do not hand-create a root unit under `/etc/systemd/system`; the Olympus runtime
-refresh owns this user service and its installed binary. On an unpaired first
-run, the service keeps the QR out of the journal and writes the rotating code
-to `$STATE_DIR/qr.txt`. Read that file locally and scan it with WhatsApp Linked
-Devices. `Restart=always` covers the fatal-exit paths (logged out, stream
-replaced, spool write failure) — the daemon is deliberately crash-only.
+The written allowance in `config/errcheck-exclude.txt` contains a single entry:
+`(olympus/whatsapp-bridge.readOnlyCloser).release` (called solely by
+`closeReadOnly` in `helper_fs.go:88`), the one helper used for closing a
+read-only handle (read descriptor, directory handle, read rows, or advisory
+lock release). There is no blanket `Close` allowance; every writable file and
+database `Close()` is checked.
 
-## Operational notes
+## Environment and Command-Line Modes
 
-- Reconnects: transient drops are retried by whatsmeow's built-in
-  auto-reconnect with backoff; initial connection failures retry with
-  exponential backoff (2s → 5m cap).
-- `spool/capture-status.json` is rewritten every minute and on each connect
-  or disconnect: `connected`, `connected_through` (the last time capture knew
-  it was connected) and `dropped_messages` (messages a full spool queue
-  dropped, carried across restarts) with `last_dropped_at`. It holds counts
-  and times only. Olympus reads it to tell a quiet account from a stopped
-  capture and to report drops.
-- Restarts may re-deliver recent offline messages, producing duplicate spool
-  lines. Downstream ingest upserts on the WhatsApp message id, so duplicates
-  collapse harmlessly.
-- Group chats resolve their subject once via `GetJoinedGroups` on connect (with
-  cached `GetGroupInfo` fallback, `GroupInfo` rename events, and `HistorySync`
-  conversation names) and persist the map to `spool/group-names.json` (`0600`).
-- Voice notes, pictures and videos are downloaded into the private local media
-  folders (above); no media or message content leaves the host through this
-  bridge.
+Only the two environment names in WhatsApp's row of the engine's helper table
+are read:
 
-New pairings advertise the linked-device name **Olympus Plugin** using the desktop device type.
+- `OLYMPUS_WHATSAPP_STATE_DIR` (required, **must be an absolute path**): the
+  account's helper folder (`0700`). A missing, relative, or symlinked folder is
+  refused before touching disk or any provider. There is no default or fallback
+  path and no implicit working-directory resolution.
+- `OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS` (required for `--capture-approved`):
+  comma-separated approved chat JIDs, chat kind tokens (`kind:dm`,
+  `kind:group`, `kind:community`), or `*`.
 
-If WhatsApp requests interactive passkey authentication, this headless bridge
-removes its stale QR and stops with an explicit unsupported-flow message.
-It does not synthesize authenticator responses or bypass phone consent.
+Exactly one mode flag is required:
+
+- `--capture-approved`: capture only chats matching the approved scope,
+  enforced where each record is made (before media fetch). Registers the live
+  event handler with `AddEventHandlerWithSuccessStatus` (answering yes only
+  once its batch is ready in the hand-over; no memory queue outlives the
+  handler) and sets both manual history switches (`ManualHistorySyncDownload`
+  and `DisableManualHistorySyncReceipt`). Never captures without a scope.
+- `--pair-only`: pair (or verify an existing link), emit JSON events on stdout
+  (`qr`, `linked`, `ready`), set both manual history switches and write
+  incoming history-sync notifications as framed files in the tagged inbox
+  `spool/.history-pending/` before sending the history receipt, and exit
+  without capturing.
+- `--list-chats`: list contact and joined-group metadata as JSON on stdout;
+  sets both manual history switches and keeps any incoming history-sync
+  notifications in `spool/.history-pending/` before sending the history
+  receipt; never captures messages.
+- `--unlink`: always takes `bridge.lock` when the state folder exists, logs the
+  linked device out of WhatsApp (with both manual history switches enabled),
+  removes session files and receipts, empties `media-waiting.db`, clears the
+  history inbox and `group-names.json`, and prints `{"unlinked":true}` (exit 0)
+  when the provider confirmed sign-out or `{"removed_here":true}` (exit 0) when
+  offline or no session was found. Leaves `spool-seq` and published hand-over
+  files untouched.
+
+Every mode that takes `bridge.lock` goes through `acquireBridgeRun`: under the
+lock, it settles and removes every earlier tagged leaf (and reaps any
+unfinished-make or stranded empty generated leaf) under `spool/.tmp/`, checks
+`spool-seq` strictly even on an idle start, checks whether `session.db` holds
+a linked device (clearing old link state if not), and creates this run's one
+tagged leaf.
+
+## Error Disposition (Rule 5: an error is never an answer)
+
+A failed `stat`, `read`, `decode`, SQL query, row iteration, `sync`, or lookup
+error (such as `ENOSPC`) is never interpreted as "absent", "empty", "no",
+"not ours", or "done". Only `os.ErrNotExist` from the call itself means absent.
+
+| Call kind | Disposition | Behavior |
+|---|---|---|
+| File `stat`, `read`, and `decode` (`spool-seq`, framed history inbox `.pb`, directory tags, `session.db`) | **Stop** | Abort the step, leave the target file/directory in place, and report the error in stderr/status (exits non-zero on startup, publish, or unlink roads). |
+| Database SQL query, `Exec`, `Scan`, and row iteration (`media-waiting.db`, `session.db`) | **Stop** | Abort the step, preserve all rows in place, and report the error; never treat a failed query or row iteration as empty. |
+| Disk mutations and durability sync (`mkdir`, `write`, `sync`, `chmod`, `rename`, `link`, `unlink`, `rmdir`) | **Stop** | Abort the step, preserve the source (ready batch, waiting row, inbox notification, or session state), and report the error. |
+| Community lookup and approval scope (`decideCaptureScope`) | **Not known (hold)** | Scope has three answers: `yes`, `no`, `not known`. Only a connected `no` removes a waiting row; `not known` refuses live ack, leaves the history inbox file in place, fetches nothing, removes nothing, and asks again on the next pass. |
+| Write-only receipts (`capture-status.json` heartbeat, `pairing-status.json`, `native-service-readiness.json`, `qr.png`) | **Report and continue** | Log the error, count it for the next receipt (`reported_errors`), and continue running (pairing QR write failure still stops pairing with `qr_artifact_failed`). |
+| Refetchable provider facts (`group names` snapshot/lookup, `community marks`, provider history `DeleteMedia`) | **Report and continue** | Log a fixed error reason (never provider URLs/media auth tokens), count it in the next receipt, and continue; provider facts are asked again / refetched on the next pass and provider history blobs expire on WhatsApp's servers. |
+
+## Durable State, Path Inventory, and Retirement Owners
+
+Every path the bridge derives or the connector accesses is rooted inside the
+required absolute `OLYMPUS_WHATSAPP_STATE_DIR` (or walked upward read-only from
+it for `statfs` volume free space):
+
+### State-folder root (closed table: `bridgeRootFiles` in `helper_fs.go`)
+
+Every file the bridge may write, replace, or remove directly in
+`OLYMPUS_WHATSAPP_STATE_DIR` is enumerated in one closed table (`0600`, no
+symlinks followed; all replacements go through `replaceBridgeOwned`, all
+removals through `removeBridgeOwnedAt`):
+
+| Path | Role & Retirement Owner |
+|---|---|
+| `bridge.lock` | Advisory `flock` lock file; kept permanently (never unlinked/removed) so contenders always lock the same inode. |
+| `session.db` | whatsmeow linked-device session store (SQLite, secret material); retired on `--unlink` / logout when the session ends. |
+| `session.db-wal`, `session.db-shm`, `session.db-journal` | SQLite WAL/SHM/journal sidecars for `session.db`; retired on `--unlink` / logout when the session ends. |
+| `media-waiting.db`, `media-waiting.db-wal`, `media-waiting.db-shm`, `media-waiting.db-journal` | Bridge-owned SQLite backlog (`media_waiting` table, never holds message text or saved chat titles, queried strictly in bounded pages); a failed insert fails the handler; each waiting row is retired by the drain only after its follow-up batch is ready, matching `(seq, chat_jid, msg_id)` so an older revision never removes a newer row, or by a connected `scopeNo` / provider-answered permanent failure (a disconnect retires nothing); emptied and sidecars removed on `--unlink` or start without a linked device. |
+| `capture-status.json` | Heartbeat receipt (`connected`, `connected_through`, `media_waiting_for_disk`, `unrecognized_files`, `reported_errors`, `expired_history_notifications`; no identifiers or text); replaced atomically as a write-only receipt and removed on `--unlink`. |
+| `pairing-status.json` | Fixed, content-free pairing status receipt; replaced atomically and removed on `--unlink`. |
+| `native-service-readiness.json` | Authenticated startup readiness receipt (`pid`, `paired`, `connected`); replaced atomically and removed on `--unlink`. |
+| `qr.png` (and `qr.txt` cleanup-only) | Pairing QR picture; replaced atomically during pairing and removed when pairing ends or on `--unlink`. |
+| `spool-seq` | Monotonic hand-over high-water counter (the single counter path); preserved across `--unlink` and re-pairing, never reset or removed, outlives any session. If absent, seeded from the highest issued batch number in `spool/`. |
+| `group-names.json` | Bridge's latest known group subjects (`@g.us`) name snapshot; one writer (`remember`) updates it and one publisher (`publishChat`) reads it at emit time; retired on `--unlink` or any start when no linked device exists. |
+
+### Hand-over directory (`spool/`)
+
+| Path | Role & Retirement Owner |
+|---|---|
+| `spool/.olympus-bridge-owned` | Directory ownership tag proving the bridge created `spool/` (unfinished empty/partial-tag makes are finished; other untagged dirs stop the bridge). |
+| `spool/<20-digit-seq>.jsonl` | Published hand-over record batches (`records.jsonl` moved in atomically after all batch media are hard-linked); retired/removed only by the connector's `sync` after whole-file emit. |
+| `spool/media/.olympus-bridge-owned` | Ownership tag on the hand-over media directory. |
+| `spool/media/{audio,images,video}/.olympus-bridge-owned` | Ownership tags on per-kind media directories. |
+| `spool/media/{audio,images,video}/<stem>-<token><ext>` | Unique per-batch attachment media file hard-linked into `spool/media/` (one unique path per delivery; never shared across batches); retired/removed only by the connector's `sync` after emitting the naming record file whole. |
+
+### Run temporary leaf (`spool/.tmp/<32-hex-leaf>/`)
+
+Every temporary file of a run lives inside that run's one tagged 32-hex leaf:
+
+| Path | Role & Retirement Owner |
+|---|---|
+| `spool/.tmp/.olympus-bridge-owned` | Ownership tag on the temporary parent (dot-prefixed so `ctx.local.list('spool')` hides it). |
+| `spool/.tmp/<leaf>/.olympus-bridge-owned` | Leaf ownership tag (removed last right before `rmdir`; an empty or partial-tag-only generated leaf is reaped by settle's `rmdir`). |
+| `spool/.tmp/<leaf>/atomic/<16-hex>.tmp` | Atomic staging file for root-file replacements (`writeFileAtomicInDir` -> `replaceBridgeOwned`); promoted by rename or discarded on settle. |
+| `spool/.tmp/<leaf>/media/{audio,images,video}/<16-hex>.tmp` | In-progress streaming media downloads; discarded on settle if interrupted. |
+| `spool/.tmp/<leaf>/media/{audio,images,video}/<stem>-<token><ext>` | Completed downloads awaiting inclusion in a batch directory; moved into `building/` or discarded on settle. |
+| `spool/.tmp/<leaf>/building/<20-digit-batch>/{records.jsonl,media/...}` | Unready batch directory under construction; promoted by one atomic rename to `ready/` or discarded whole by settle. |
+| `spool/.tmp/<leaf>/ready/<20-digit-batch>/{records.jsonl,media/...}` | Ready batch directory; published by `publishReadyBatch` (live or at settle), which links media, moves `records.jsonl`, and retires/removes the ready directory last. |
+| `spool/.tmp/<leaf>/history/<16-hex>.tmp` | In-progress framed history-sync notification renamed atomically into `spool/.history-pending/`; discarded with the run leaf if interrupted before rename (no history receipt was sent). |
+
+### History inbox (`spool/.history-pending/`) and provider copies
+
+| Path | Role & Retirement Owner |
+|---|---|
+| `spool/.history-pending/.olympus-bridge-owned` | Ownership tag on the single tagged history inbox inside the hand-over (dot-prefixed so `ctx.local.list('spool')` never shows it). |
+| `spool/.history-pending/<ts>-<seq>-<safe-id>.pb` | Framed `HistorySyncNotification` file (magic + length + CRC32 + protobuf, remote or inline), written before sending the history receipt; retired only by the history drain after its batches are ready, on provider gone / 7-day expiry (counted), or on `--unlink` / start without a linked device. |
+| Provider's history blob/copy (on WhatsApp's servers) | Asked to be deleted (`DeleteMedia`, logging only a fixed error reason on failure) only after the inbox file is removed while connected; if that fails or is killed, the provider's own expiry ends it and nothing is lost. |
+
+### Volume free-space ancestor lookup
+
+- `existingAncestor(filepath.Join(stateDir, "spool", "media"))` walks upward
+  via `filepath.Dir` strictly to find the nearest existing directory for
+  read-only `statfs` volume space checks (`diskFloor`: max of 5 GB and 5% of
+  the volume). It never creates, writes, or removes anything outside `stateDir`.
+
+### Connector-relative paths (`v2/connectors/whatsapp/`, via `ctx.local`)
+
+The TypeScript connector never sees `OLYMPUS_WHATSAPP_STATE_DIR` and accesses
+only relative paths validated by `checkLocalRelPath` / `localRelInside`:
+
+- Receipts and QR (read-only): `capture-status.json`,
+  `native-service-readiness.json`, `pairing-status.json`, `qr.png`
+- Hand-over listing and record files: `spool` (list) and `spool/<name>.jsonl`
+  (non-dot regular files directly under `spool/`; read and removed only after
+  whole-file validation and emission)
+- Hand-over media references: `spool/media/...` (validated via
+  `localRelInside(path, 'spool/media')`; any other path rejects the record file
+  whole with `item_bad` naming only the filename; removed only after emitting
+  the naming record file whole)
+
+## Left by Design (Intentional Recovery Boundaries)
+
+The following boundaries are intentional and accepted by design:
+
+- **A kill between the library's own write of its session state and the bridge's write (or live messages in memory before ready):** a live message or notification killed between whatsmeow's session-state write and the bridge's ready batch / inbox write may be treated as delivered by the provider and ignored on resend; closing that window would require keeping message text outside the hand-over, which is forbidden.
+- **A kill between two media links of one publish:** startup settle finishes
+  publishing the ready batch, accepting an already-present hard link only when
+  it is the same inode (`os.SameFile`) and completing the remaining links and
+  record move.
+- **A repeat / replay of a published record file after connector emit:** if the
+  connector crashes after `emit` returns and before removing the record file,
+  the next `sync` skips already-known plain messages (preserving newer edits
+  and tolerating already-removed attachments) and removes the record file.
+- **The provider SDK / library's own writes during pairing:** whatsmeow manages
+  its own SQLite transactions into `session.db` while negotiating and storing a
+  new linked-device identity during pairing.
+
+## Record Format and Media Handling
+
+Each line in `spool/<20-digit-seq>.jsonl` is a JSON object (`record_version: 2`,
+no media decryption keys, hashes, direct paths, or `secret_redacted` flags):
+
+- Message records carry `id`, `chat_jid`, optional `chat_alt_jid`/`chat_alt_source`,
+  `chat_name`, `sender_jid`, optional `sender_alt_jid`/`sender_alt_source`,
+  `sender_name`, `sender_contact_name`, `from_me`, `timestamp`, `saved_at`,
+  `text`, and optional quote/forward/edit/reaction/link-preview/media fields.
+- Standalone group-name records carry `record_kind: "chat_name"`, `chat_jid`,
+  `chat_name`, `timestamp`, `saved_at`, and `message_kind: "system"`.
+- Every piece of media (voice notes, images, videos, video notes) is streamed
+  into the run leaf under a unique per-delivery filename and kept without quota;
+  below the free-space floor, the message is handed over with
+  `download_status: "waiting_for_disk"` (only if persisting the waiting row
+  succeeded) and download credentials stay exclusively in `media-waiting.db`
+  until disk room returns.
