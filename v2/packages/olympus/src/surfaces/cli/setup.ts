@@ -2,15 +2,12 @@
 // issue CLI token, verify bearer auth, and print dashboard URL (Plan 11.8, 11.11, R17, R27).
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import type { Stats } from 'node:fs';
 import {
   access,
   constants as fsConstants,
-  lstat,
+  link,
   mkdir,
   open,
-  readFile,
-  rename,
   stat,
   unlink,
   type FileHandle,
@@ -21,7 +18,6 @@ import { type InstallFacts, surfaceTokenPath } from '../../install-defaults.ts';
 import {
   EngineUnavailableError,
   createEngineSurfaceClient,
-  readSurfaceToken,
   rejectLegacyOlympusDir,
   resolveSurfaceInstall,
 } from '../mcp/client.ts';
@@ -92,57 +88,52 @@ export interface CliSetupResult {
   readonly dashboard_url: string;
 }
 
-async function readFileIfPresent(path: string): Promise<string | null> {
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function targetExistsError(targetPath: string): Error {
+  return new Error(
+    `Refusing to replace existing entry at ${targetPath}; remove it and run \`olympus setup\` again.`,
+  );
+}
+
+async function readExistingTarget(targetPath: string): Promise<Buffer | null> {
+  let handle: FileHandle;
   try {
-    return await readFile(path, 'utf8');
+    handle = await open(
+      targetPath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    );
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
       return null;
     }
-    throw err;
+    throw targetExistsError(targetPath);
   }
-}
-
-async function unlinkOwnedFile(path: string): Promise<void> {
   try {
-    await unlink(path);
-  } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
-      throw err;
-    }
+    return await handle.readFile();
+  } catch {
+    throw targetExistsError(targetPath);
+  } finally {
+    await handle.close();
   }
 }
 
-async function inspectTargetFile(targetPath: string): Promise<'missing' | 'regular'> {
-  let info: Stats;
-  try {
-    info = await lstat(targetPath);
-  } catch (err) {
-    if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
-      return 'missing';
-    }
-    throw err;
-  }
-  if (info.isSymbolicLink()) {
-    throw new Error(`Refusing to write through symbolic link: ${targetPath}`);
-  }
-  if (!info.isFile()) {
-    throw new Error(`Refusing to write to non-regular file: ${targetPath}`);
-  }
-  return 'regular';
-}
-
-async function writeSetupFile(
+async function createSetupFile(
   targetPath: string,
   content: string,
+  createdFiles: string[],
   mode?: number,
-): Promise<{ readonly created: boolean }> {
-  const existing = await inspectTargetFile(targetPath);
+): Promise<void> {
   const dir = dirname(targetPath);
   await mkdir(dir, { recursive: true });
   const tempPath = join(dir, `.${basename(targetPath)}.tmp-${randomUUID()}`);
   let tempCreated = false;
   let handle: FileHandle | null = null;
+  let primaryErr: unknown;
+  let failed = false;
+
   try {
     handle = await open(tempPath, 'wx', mode);
     tempCreated = true;
@@ -152,22 +143,46 @@ async function writeSetupFile(
     }
     await handle.close();
     handle = null;
-    await inspectTargetFile(targetPath);
-    await rename(tempPath, targetPath);
-    tempCreated = false;
-    return { created: existing === 'missing' };
-  } catch (err) {
-    if (handle !== null) {
-      try {
-        await handle.close();
-      } catch {
-        // Best-effort close before unlinking the temp file created by this call.
+    try {
+      await link(tempPath, targetPath);
+    } catch (err) {
+      if ((err as { code?: unknown } | null)?.code === 'EEXIST') {
+        throw targetExistsError(targetPath);
       }
+      throw err;
     }
-    if (tempCreated) {
-      await unlinkOwnedFile(tempPath);
+    createdFiles.push(targetPath);
+  } catch (err) {
+    failed = true;
+    primaryErr = err;
+  }
+
+  const cleanupErrors: string[] = [];
+  if (handle !== null) {
+    try {
+      await handle.close();
+    } catch (closeErr) {
+      cleanupErrors.push(`close ${tempPath}: ${errorMessage(closeErr)}`);
     }
-    throw err;
+  }
+  if (tempCreated) {
+    try {
+      await unlink(tempPath);
+    } catch (unlinkErr) {
+      cleanupErrors.push(`unlink ${tempPath}: ${errorMessage(unlinkErr)}`);
+    }
+  }
+
+  if (failed) {
+    if (cleanupErrors.length > 0) {
+      throw new Error(`${errorMessage(primaryErr)} (cleanup failed: ${cleanupErrors.join('; ')})`, {
+        cause: primaryErr,
+      });
+    }
+    throw primaryErr;
+  }
+  if (cleanupErrors.length > 0) {
+    throw new Error(`Failed to remove temporary setup file: ${cleanupErrors.join('; ')}`);
   }
 }
 
@@ -230,17 +245,20 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
   const programPath = provisioner.startEngine ? null : await resolveProgramOnPath(program, pathEnv);
 
   const tokenPath = surfaceTokenPath(dataDir, 'cli');
-  const serviceState = await inspectTargetFile(spec.path);
-  const tokenState = await inspectTargetFile(tokenPath);
+  const existingService = await readExistingTarget(spec.path);
+  if (existingService !== null && !existingService.equals(Buffer.from(spec.content, 'utf8'))) {
+    throw targetExistsError(spec.path);
+  }
+  const existingTokenBuf = await readExistingTarget(tokenPath);
+  const existingToken = existingTokenBuf !== null ? existingTokenBuf.toString('utf8').trim() : null;
+  if (existingTokenBuf !== null && existingToken === '') {
+    throw targetExistsError(tokenPath);
+  }
 
   const createdFiles: string[] = [];
   try {
-    const existingService = serviceState === 'regular' ? await readFileIfPresent(spec.path) : null;
-    if (existingService !== spec.content) {
-      const { created } = await writeSetupFile(spec.path, spec.content);
-      if (created) {
-        createdFiles.push(spec.path);
-      }
+    if (existingService === null) {
+      await createSetupFile(spec.path, spec.content, createdFiles);
     }
 
     // 2. Start the engine service and verify it answers before issuing a token.
@@ -271,17 +289,13 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
 
     // 3. Issue and store the CLI bearer token if not already present, then verify auth.
     let tokenCreated = false;
-    const existingToken = tokenState === 'regular' ? await readSurfaceToken(tokenPath) : null;
-    if (!existingToken) {
+    if (existingToken === null) {
       const issued = await provisioner.issueCliToken({ dataDir, label: 'Local CLI' });
       const trimmed = issued.token.trim();
       if (!trimmed) {
         throw new Error('Engine token issuer returned an empty CLI bearer token');
       }
-      const { created } = await writeSetupFile(tokenPath, `${trimmed}\n`, TOKEN_FILE_MODE);
-      if (created) {
-        createdFiles.push(tokenPath);
-      }
+      await createSetupFile(tokenPath, `${trimmed}\n`, createdFiles, TOKEN_FILE_MODE);
       tokenCreated = true;
     }
 
@@ -303,8 +317,19 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
       dashboard_url: dashboardUrl,
     };
   } catch (err) {
+    const cleanupErrors: string[] = [];
     for (let i = createdFiles.length - 1; i >= 0; i -= 1) {
-      await unlinkOwnedFile(createdFiles[i]!);
+      const createdPath = createdFiles[i]!;
+      try {
+        await unlink(createdPath);
+      } catch (unlinkErr) {
+        cleanupErrors.push(`unlink ${createdPath}: ${errorMessage(unlinkErr)}`);
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      throw new Error(`${errorMessage(err)} (cleanup failed: ${cleanupErrors.join('; ')})`, {
+        cause: err,
+      });
     }
     throw err;
   }
