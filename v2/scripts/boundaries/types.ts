@@ -33,6 +33,11 @@ export interface ParsedCodeFile {
 }
 
 export const COMPOSITION_ROOT = 'packages/olympus/src/engine/main.ts';
+/**
+ * The migrator's entry (L0 Amendment 45). It takes the data folder's hold before it opens the store,
+ * and it is the only file under tools/migrate-v1 that value-imports the store.
+ */
+export const MIGRATOR_ENTRY = 'tools/migrate-v1/src/main.ts';
 
 export const isCodeFile = (rel: string): boolean => /\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(rel);
 export const isTextScannedFile = (rel: string): boolean =>
