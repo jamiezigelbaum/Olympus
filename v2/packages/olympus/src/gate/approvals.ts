@@ -132,6 +132,8 @@ export function createApprovalStore(params: {
   };
 
   const isClaimable = (r: StoredApproval) => r.status === 'approved' && !r.consumed;
+  const pub = (r: StoredApproval | null | undefined): ApprovalRecord | null =>
+    r ? toPublic(r) : null;
 
   return {
     getOrCreatePending(p: {
@@ -169,14 +171,10 @@ export function createApprovalStore(params: {
       if (created.expires_at < nextExpiryMs) nextExpiryMs = created.expires_at;
       return toPublic(created);
     },
-    findExistingPending(callerKey: string, requestHash: string, nowMs: number) {
-      const rec = find(callerKey, requestHash, nowMs, (r) => r.status === 'pending');
-      return rec ? toPublic(rec) : null;
-    },
-    findApprovedUnconsumed(callerKey: string, requestHash: string, nowMs: number) {
-      const rec = find(callerKey, requestHash, nowMs, isClaimable);
-      return rec ? toPublic(rec) : null;
-    },
+    findExistingPending: (callerKey: string, requestHash: string, nowMs: number) =>
+      pub(find(callerKey, requestHash, nowMs, (r) => r.status === 'pending')),
+    findApprovedUnconsumed: (callerKey: string, requestHash: string, nowMs: number) =>
+      pub(find(callerKey, requestHash, nowMs, isClaimable)),
     claimApproved(callerKey: string, requestHash: string, nowMs: number) {
       const rec = find(callerKey, requestHash, nowMs, isClaimable);
       if (!rec) return null;
@@ -189,8 +187,7 @@ export function createApprovalStore(params: {
     },
     get(approvalId: string, nowMs: number): ApprovalRecord | null {
       pruneExpired(nowMs);
-      const rec = records.get(approvalId);
-      return rec ? toPublic(rec) : null;
+      return pub(records.get(approvalId));
     },
     decide(
       approvalId: string,

@@ -10,13 +10,14 @@ import type {
   Limits,
   ListInput,
   ReadInput,
+  ReadResult,
   SearchInput,
   SearchResult,
   SurfaceApprovalCheck,
   TurnFacts,
   VerbOutcome,
 } from '@olympus/memory-core';
-import type { EngineReadResult, ManageOperation, StatusResponse } from '../../engine/api-types.ts';
+import type { EngineReadResult, LimitsResponse, ManageOperation } from '../../engine/api-types.ts';
 import { resolveInstall, type InstallFacts } from '../../install-defaults.ts';
 import { createToolTable, type OlympusToolDefinition, type OlympusToolName } from '../tools.ts';
 import {
@@ -26,7 +27,7 @@ import {
   REFUSAL_MESSAGES,
   classifyRefusalKind,
   createOpenClawClient,
-  fetchEngineStatus,
+  fetchEngineLimits,
   formatDecisionFailureNotice,
   limitsFromStatusEntries,
   parseConfigPort,
@@ -231,10 +232,10 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
           : undefined;
       const transportOpts = resolveTransportOptions(options, api.pluginConfig, install);
 
-      const buildRuntime = (status: StatusResponse): SurfaceRuntime => {
-        const limits = limitsFromStatusEntries(status.limits);
+      const buildRuntime = (limitsRes: Pick<LimitsResponse, 'limits'>): SurfaceRuntime => {
+        const limits = limitsFromStatusEntries(limitsRes.limits);
         const client = createOpenClawClient({ ...transportOpts, limits });
-        const table = createToolTable({ limits: status.limits, registry: options.registry });
+        const table = createToolTable({ limits: limitsRes.limits, registry: options.registry });
         const toolsByName: Partial<Record<OlympusToolName, OlympusToolDefinition>> = {};
         for (const entry of table) {
           toolsByName[entry.name] = entry;
@@ -250,9 +251,9 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
       const ensureRuntime = async (signal?: AbortSignal): Promise<SurfaceRuntime> => {
         if (runtime) return runtime;
         if (!bootstrapPromise) {
-          bootstrapPromise = fetchEngineStatus(transportOpts, signal)
-            .then((status) => {
-              runtime = buildRuntime(status);
+          bootstrapPromise = fetchEngineLimits(transportOpts, signal)
+            .then((limitsRes) => {
+              runtime = buildRuntime(limitsRes);
               return runtime;
             })
             .finally(() => {
@@ -333,8 +334,9 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
       ): Promise<OpenClawToolResult> {
         if (toolName === 'olympus_read') {
           const readResult = result as EngineReadResult;
+          let modelReply: ReadResult = stripDirectSendHandoff(readResult);
           if (readResult.direct_send_handoff) {
-            const delivered = await executeDirectSend(readResult.direct_send_handoff, {
+            const acked = await executeDirectSend(readResult.direct_send_handoff, {
               openClawConfig: api.config,
               sendDurableMessageBatch: options.sendDurableMessageBatch,
               saveMediaBuffer:
@@ -343,15 +345,14 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 api.runtime?.channel?.media?.saveMediaBuffer,
               acknowledgeDirectSend: (ack) => rt.client.acknowledgeDirectSend(ack),
             });
-            if (!delivered.ok) return textResult(delivered.error, undefined, true);
+            if (acked.acknowledged) modelReply = acked.result;
           }
-          const clean = stripDirectSendHandoff(readResult);
           const approvalOnly =
-            Boolean(extractApproval(clean)) &&
-            clean.items.length === 0 &&
-            (clean.messages?.length ?? 0) === 0 &&
+            Boolean(extractApproval(modelReply)) &&
+            modelReply.items.length === 0 &&
+            (modelReply.messages?.length ?? 0) === 0 &&
             !readResult.direct_send_handoff;
-          return textResult(JSON.stringify(clean), clean, approvalOnly);
+          return textResult(JSON.stringify(modelReply), modelReply, approvalOnly);
         }
         const approval = extractApproval(result);
         if (approval) {

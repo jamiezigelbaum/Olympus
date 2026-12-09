@@ -3,13 +3,11 @@
 import type { Limits } from '@olympus/memory-core';
 import type { Asker } from './turn.ts';
 
-export type TurnIdentity = Pick<Asker, 'sessionKey' | 'turnKey' | 'hasTurnId'>;
+export type TurnIdentity = Pick<Asker, 'turnKey'>;
 
 interface TurnBucket<T> {
-  readonly sessionKey: string;
-  readonly hasTurnId: boolean;
   inFlight: number;
-  lastTs: number;
+  lastEndedAt: number;
   entries: T[];
 }
 
@@ -20,41 +18,22 @@ export interface ReadBudgetInspection {
 
 export type TurnCapTracker = ReturnType<typeof createTurnCapTracker>;
 
-function createTurnStore<T extends { readonly ts: number }>(windowMs: number) {
+function createTurnStore<T>(windowMs: number) {
   const buckets = new Map<string, TurnBucket<T>>();
-  const latest = new Map<string, string>();
 
   const prune = (nowMs: number): void => {
     const cutoff = nowMs - windowMs;
     for (const [key, b] of buckets) {
       if (b.inFlight > 0) continue;
-      if (b.hasTurnId) {
-        if (b.entries.length === 0 || b.lastTs <= cutoff || latest.get(b.sessionKey) !== key) {
-          buckets.delete(key);
-        }
-        continue;
-      }
-      const kept = b.entries.filter((e) => e.ts > cutoff);
-      if (kept.length === 0) buckets.delete(key);
-      else b.entries = kept;
-    }
-    for (const [sess, key] of latest) {
-      if (!buckets.has(key)) latest.delete(sess);
+      if (b.entries.length === 0 || b.lastEndedAt <= cutoff) buckets.delete(key);
     }
   };
 
   const ensure = (turn: TurnIdentity, nowMs: number): TurnBucket<T> => {
     let b = buckets.get(turn.turnKey);
     if (!b) {
-      b = {
-        sessionKey: turn.sessionKey,
-        hasTurnId: turn.hasTurnId,
-        inFlight: 0,
-        lastTs: nowMs,
-        entries: [],
-      };
+      b = { inFlight: 0, lastEndedAt: nowMs, entries: [] };
       buckets.set(turn.turnKey, b);
-      latest.set(turn.sessionKey, turn.turnKey);
     }
     return b;
   };
@@ -62,9 +41,7 @@ function createTurnStore<T extends { readonly ts: number }>(windowMs: number) {
   const active = (turn: TurnIdentity, nowMs: number): T[] => {
     const b = buckets.get(turn.turnKey);
     if (!b) return [];
-    const cutoff = nowMs - windowMs;
-    if (b.hasTurnId) return b.inFlight > 0 || b.lastTs > cutoff ? b.entries : [];
-    return b.entries.filter((e) => e.ts > cutoff);
+    return b.inFlight > 0 || b.lastEndedAt > nowMs - windowMs ? b.entries : [];
   };
 
   const withLive = async <R>(
@@ -72,13 +49,17 @@ function createTurnStore<T extends { readonly ts: number }>(windowMs: number) {
     nowMs: () => number,
     fn: () => Promise<R>,
   ): Promise<R> => {
-    const b = ensure(turn, nowMs());
+    const start = nowMs();
+    prune(start);
+    const b = ensure(turn, start);
     b.inFlight += 1;
     try {
       return await fn();
     } finally {
+      const end = nowMs();
       b.inFlight = Math.max(0, b.inFlight - 1);
-      prune(nowMs());
+      b.lastEndedAt = end;
+      prune(end);
     }
   };
 
@@ -89,7 +70,7 @@ function createTurnStore<T extends { readonly ts: number }>(windowMs: number) {
       if (entries.length > 0) {
         const b = ensure(turn, nowMs);
         b.entries = entries;
-        b.lastTs = nowMs;
+        b.lastEndedAt = nowMs;
       }
       prune(nowMs);
     },
@@ -101,12 +82,8 @@ function createTurnStore<T extends { readonly ts: number }>(windowMs: number) {
 }
 
 export function createTurnCapTracker(limits: Limits) {
-  const raw = createTurnStore<{ readonly unitKey: string; readonly ts: number }>(
-    limits.TURN_FALLBACK_WINDOW_MS,
-  );
-  const answer = createTurnStore<{ readonly chars: number; readonly ts: number }>(
-    limits.TURN_FALLBACK_WINDOW_MS,
-  );
+  const raw = createTurnStore<string>(limits.TURN_FALLBACK_WINDOW_MS);
+  const answer = createTurnStore<number>(limits.TURN_FALLBACK_WINDOW_MS);
 
   const planRead = (
     turn: TurnIdentity,
@@ -115,16 +92,16 @@ export function createTurnCapTracker(limits: Limits) {
     commit: boolean,
   ): ReadBudgetInspection => {
     const active = raw.active(turn, nowMs);
-    const seen = new Set(active.map((e) => e.unitKey));
+    const seen = new Set(active);
     const allowedUnits = new Set<string>();
     const blockedUnits = new Set<string>();
-    const added: { readonly unitKey: string; readonly ts: number }[] = [];
+    const added: string[] = [];
     for (const unit of unitKeys) {
       if (seen.has(unit)) allowedUnits.add(unit);
       else if (seen.size < limits.PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN) {
         seen.add(unit);
         allowedUnits.add(unit);
-        added.push({ unitKey: unit, ts: nowMs });
+        added.push(unit);
       } else blockedUnits.add(unit);
     }
     if (commit) raw.write(turn, added.length > 0 ? [...active, ...added] : active, nowMs);
@@ -143,12 +120,11 @@ export function createTurnCapTracker(limits: Limits) {
     reserveReadUnits: (turn: TurnIdentity, units: readonly string[], nowMs: number) =>
       planRead(turn, units, nowMs, true),
     getRemainingAnswerChars(turn: TurnIdentity, nowMs: number): number {
-      const used = answer.active(turn, nowMs).reduce((s, e) => s + e.chars, 0);
+      const used = answer.active(turn, nowMs).reduce((s, n) => s + n, 0);
       return Math.max(0, limits.PRIVATE_MODEL_ANSWER_TURN_MAX_CHARS - used);
     },
     commitAnswerChars(turn: TurnIdentity, chars: number, nowMs: number): void {
-      if (chars > 0)
-        answer.write(turn, [...answer.active(turn, nowMs), { chars, ts: nowMs }], nowMs);
+      if (chars > 0) answer.write(turn, [...answer.active(turn, nowMs), chars], nowMs);
     },
     bucketCounts: (nowMs: number) => ({ raw: raw.size(nowMs), answer: answer.size(nowMs) }),
   };

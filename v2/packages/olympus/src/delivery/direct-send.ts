@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   DirectSendHandoff,
   DirectSendPart,
+  DirectSendReceipt,
   FormattedMessage,
   Limits,
   ReadItemPayload,
@@ -55,31 +56,27 @@ export function sanitizeAttachmentFilename(title: string): string {
 }
 
 function collectUnits(result: ReadResult): readonly DeliverableUnit[] {
-  const itemUnits = result.items.flatMap((i) =>
-    i.text === null
-      ? []
-      : [
-          {
-            title: i.title ?? i.item_id,
-            sender: i.sender?.display_name ?? 'Unknown sender',
-            dateIso: formatIso(i.authored_at ?? i.saved_at),
-            text: i.text,
-          },
-        ],
-  );
-  const msgUnits = (result.messages ?? []).flatMap((m) =>
-    m.text === null
-      ? []
-      : [
-          {
-            title: m.item_id,
-            sender: m.sender.display_name,
-            dateIso: formatIso(m.timestamp_ms),
-            text: m.text,
-          },
-        ],
-  );
-  return [...itemUnits, ...msgUnits];
+  const units: DeliverableUnit[] = [];
+  const push = (title: string, sender: string, ts: number | null, text: string | null) => {
+    if (text !== null) units.push({ title, sender, dateIso: formatIso(ts), text });
+  };
+  for (const i of result.items) {
+    push(
+      i.title ?? i.item_id,
+      i.sender?.display_name ?? 'Unknown sender',
+      i.authored_at ?? i.saved_at,
+      i.text,
+    );
+  }
+  for (const m of result.messages ?? []) {
+    push(m.item_id, m.sender.display_name, m.timestamp_ms, m.text);
+  }
+  return units;
+}
+
+export interface BuiltDirectSendHandoff {
+  readonly handoff: DirectSendHandoff;
+  readonly receipt: DirectSendReceipt;
 }
 
 export function buildDirectSendHandoff(params: {
@@ -87,7 +84,7 @@ export function buildDirectSendHandoff(params: {
   readonly ownerTarget: string;
   readonly limits: Limits;
   readonly deliveryId?: string;
-}): DirectSendHandoff | null {
+}): BuiltDirectSendHandoff | null {
   const units = collectUnits(params.result);
   if (units.length === 0) return null;
   const slices: { readonly unit: DeliverableUnit; readonly slice: string }[] = [];
@@ -100,17 +97,21 @@ export function buildDirectSendHandoff(params: {
     if (!unitSlices) mustAttach = true;
     else for (const slice of unitSlices) slices.push({ unit, slice });
   }
-  const deliveryId = params.deliveryId ?? `dlv_${randomUUID()}`;
+  const base = {
+    delivery_id: params.deliveryId ?? `dlv_${randomUUID()}`,
+    owner_target: params.ownerTarget,
+  };
   if (mustAttach || slices.length > params.limits.DIRECT_SEND_MAX_INLINE_PARTS) {
     return {
-      delivery_id: deliveryId,
-      owner_target: params.ownerTarget,
-      mode: 'text_attachment',
-      parts: [],
-      attachment: {
-        filename: sanitizeAttachmentFilename(units[0]?.title ?? 'olympus-text'),
-        mime_type: 'text/plain',
-        content: units.map((u) => u.text).join('\n\n'),
+      handoff: {
+        ...base,
+        mode: 'text_attachment',
+        parts: [],
+        attachment: {
+          filename: sanitizeAttachmentFilename(units[0]?.title ?? 'olympus-text'),
+          mime_type: 'text/plain',
+          content: units.map((u) => u.text).join('\n\n'),
+        },
       },
       receipt: { sent: true, chars: totalChars, parts: 1 },
     };
@@ -121,13 +122,25 @@ export function buildDirectSendHandoff(params: {
     text: `${partHeader(unit, idx + 1, slices.length)}\n\n${slice}`,
   }));
   return {
-    delivery_id: deliveryId,
-    owner_target: params.ownerTarget,
-    mode: 'inline_parts',
-    parts,
+    handoff: { ...base, mode: 'inline_parts', parts },
     receipt: { sent: true, chars: totalChars, parts: parts.length },
   };
 }
+
+const confirmEntry = <T extends { readonly omitted_reason?: string }>(entry: T): T =>
+  entry.omitted_reason === 'send_not_confirmed'
+    ? { ...entry, omitted_reason: 'sent_to_owner' }
+    : entry;
+
+export const confirmDirectSendResult = (
+  reply: ReadResult,
+  receipt: DirectSendReceipt,
+): ReadResult => ({
+  ...reply,
+  items: reply.items.map(confirmEntry),
+  ...(reply.messages !== undefined ? { messages: reply.messages.map(confirmEntry) } : {}),
+  direct_send: receipt,
+});
 
 export interface ReadDeliveryOptions {
   readonly result: ReadResult;
@@ -142,6 +155,7 @@ export interface ReadDeliveryOptions {
 export interface ReadDeliveryOutcome {
   readonly result: EngineReadResult;
   readonly directSendChars: number;
+  readonly directSendReceipt?: DirectSendReceipt;
   readonly verbatimInstruction?: string;
 }
 
@@ -159,50 +173,48 @@ export function applyReadDelivery(options: ReadDeliveryOptions): ReadDeliveryOut
     };
   }
 
-  const handoff = direct ? buildDirectSendHandoff({ result, ownerTarget: target, limits }) : null;
+  const built = direct ? buildDirectSendHandoff({ result, ownerTarget: target, limits }) : null;
   const maxVerbatim = limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
 
-  const deliverItem = (entry: ReadItemPayload): ReadItemPayload => {
+  const deliverItem = (e: ReadItemPayload): ReadItemPayload => {
     if (direct) {
-      return entry.text === null
-        ? entry
-        : { ...entry, text: null, heading: null, omitted_reason: 'sent_to_owner' };
+      return e.text === null
+        ? e
+        : { ...e, text: null, heading: null, omitted_reason: 'send_not_confirmed' };
     }
-    const truncated = entry.text !== null && entry.text.length > maxVerbatim;
-    const exactUrl =
-      entry.omitted_reason === 'names_only'
-        ? null
-        : (entry.exact_text_url ?? buildExactTextUrl(dashboardBaseUrl, entry));
+    const truncated = e.text !== null && e.text.length > maxVerbatim;
     return {
-      ...entry,
+      ...e,
       verbatim: true,
-      text: truncated ? null : entry.text,
-      total_chars: entry.text === null ? entry.total_chars : entry.text.length,
+      text: truncated ? null : e.text,
+      total_chars: e.text === null ? e.total_chars : e.text.length,
       ...(truncated ? { omitted_reason: 'truncated_to_link' as const } : {}),
-      exact_text_url: exactUrl,
+      exact_text_url:
+        e.omitted_reason === 'names_only'
+          ? null
+          : (e.exact_text_url ?? buildExactTextUrl(dashboardBaseUrl, e)),
     };
   };
 
-  const deliverMessage = (entry: FormattedMessage): FormattedMessage => {
+  const deliverMessage = (e: FormattedMessage): FormattedMessage => {
     if (direct) {
-      return entry.text === null
-        ? entry
-        : { ...entry, text: null, formatted_line: null, omitted_reason: 'sent_to_owner' };
+      return e.text === null
+        ? e
+        : { ...e, text: null, formatted_line: null, omitted_reason: 'send_not_confirmed' };
     }
-    const len = entry.text?.length ?? 0;
-    const truncated = entry.text !== null && len > maxVerbatim;
-    const exactUrl = buildExactTextUrl(dashboardBaseUrl, {
-      item_id: entry.item_id,
-      start_char: 0,
-      end_char: len,
-    });
+    const len = e.text?.length ?? 0;
+    const truncated = e.text !== null && len > maxVerbatim;
     return {
-      ...entry,
-      text: truncated ? null : entry.text,
+      ...e,
+      text: truncated ? null : e.text,
       ...(truncated ? { formatted_line: null } : {}),
       verbatim: true,
       total_chars: len,
-      exact_text_url: exactUrl,
+      exact_text_url: buildExactTextUrl(dashboardBaseUrl, {
+        item_id: e.item_id,
+        start_char: 0,
+        end_char: len,
+      }),
     } as FormattedMessage;
   };
 
@@ -212,10 +224,11 @@ export function applyReadDelivery(options: ReadDeliveryOptions): ReadDeliveryOut
       ...result,
       items: result.items.map(deliverItem),
       ...(result.messages !== undefined ? { messages: result.messages.map(deliverMessage) } : {}),
-      ...(handoff ? { direct_send: handoff.receipt, direct_send_handoff: handoff } : {}),
+      ...(built ? { direct_send_handoff: built.handoff } : {}),
       ...(verbatimInstruction ? { verbatim_instruction: verbatimInstruction } : {}),
     } as EngineReadResult,
-    directSendChars: handoff?.receipt.chars ?? 0,
+    directSendChars: built?.receipt.chars ?? 0,
+    directSendReceipt: built?.receipt,
     verbatimInstruction,
   };
 }

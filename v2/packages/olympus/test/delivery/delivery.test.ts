@@ -59,18 +59,19 @@ describe('delivery direct-send and verbatim formatting', () => {
     const paragraph = `${'Clause text with résumé 🍐. '.repeat(60)}\n\n`;
     const fullText = paragraph.repeat(4); // ~6,700 chars -> 2 inline parts
     const result: ReadResult = { items: [makeItem(fullText)], omitted_secure_count: 0 };
-    const handoff = buildDirectSendHandoff({
+    const built = buildDirectSendHandoff({
       result,
       ownerTarget: 'owner:direct',
       limits,
     });
-    expect(handoff).not.toBeNull();
-    expect(handoff!.mode).toBe('inline_parts');
-    expect(handoff!.parts.length).toBeGreaterThan(1);
-    expect(handoff!.parts.length).toBeLessThanOrEqual(limits.DIRECT_SEND_MAX_INLINE_PARTS);
+    expect(built).not.toBeNull();
+    const { handoff, receipt } = built!;
+    expect(handoff.mode).toBe('inline_parts');
+    expect(handoff.parts.length).toBeGreaterThan(1);
+    expect(handoff.parts.length).toBeLessThanOrEqual(limits.DIRECT_SEND_MAX_INLINE_PARTS);
 
     let reassembled = '';
-    for (const part of handoff!.parts) {
+    for (const part of handoff.parts) {
       expect(part.text.length).toBeLessThanOrEqual(limits.DIRECT_SEND_PART_MAX_CHARS);
       expect(part.text).toContain('Quarterly Contract');
       expect(part.text).toContain('Elena Vance');
@@ -79,28 +80,29 @@ describe('delivery direct-send and verbatim formatting', () => {
       reassembled += part.text.slice(sepIdx + 2);
     }
     expect(Buffer.from(reassembled)).toEqual(Buffer.from(fullText));
-    expect(handoff!.receipt).toEqual({
+    expect(receipt).toEqual({
       sent: true,
       chars: fullText.length,
-      parts: handoff!.parts.length,
+      parts: handoff.parts.length,
     });
   });
 
   test('switches to single .txt attachment when parts exceed DIRECT_SEND_MAX_INLINE_PARTS', () => {
     const longText = `${'Paragraph line for attachment test.\n\n'.repeat(400)}`;
     const result: ReadResult = { items: [makeItem(longText)], omitted_secure_count: 0 };
-    const handoff = buildDirectSendHandoff({
+    const built = buildDirectSendHandoff({
       result,
       ownerTarget: 'owner:direct',
       limits,
     });
-    expect(handoff).not.toBeNull();
-    expect(handoff!.mode).toBe('text_attachment');
-    expect(handoff!.parts).toHaveLength(0);
-    expect(handoff!.attachment?.mime_type).toBe('text/plain');
-    expect(handoff!.attachment?.filename).toMatch(/\.txt$/);
-    expect(Buffer.from(handoff!.attachment!.content)).toEqual(Buffer.from(longText));
-    expect(handoff!.receipt).toEqual({ sent: true, chars: longText.length, parts: 1 });
+    expect(built).not.toBeNull();
+    const { handoff, receipt } = built!;
+    expect(handoff.mode).toBe('text_attachment');
+    expect(handoff.parts).toHaveLength(0);
+    expect(handoff.attachment?.mime_type).toBe('text/plain');
+    expect(handoff.attachment?.filename).toMatch(/\.txt$/);
+    expect(Buffer.from(handoff.attachment!.content)).toEqual(Buffer.from(longText));
+    expect(receipt).toEqual({ sent: true, chars: longText.length, parts: 1 });
   });
 
   test('truncates verbatim fallback to exact-text link above TOOL_RESULT_VERBATIM_MAX_CHARS', () => {
@@ -184,14 +186,23 @@ describe('delivery audit log and withheld search notice', () => {
     await withTempDir('olympus-l12-audit-', async (dataDir) => {
       const smallLimits = Object.freeze({ ...DEFAULT_LIMITS, AUDIT_LOG_MAX_BYTES: 260 });
       const audit = createAuditLogger({ dataDir, limits: smallLimits });
+      const reply: ReadResult = {
+        items: [makeItem(null, { item_id: 'item_1', omitted_reason: 'send_not_confirmed' })],
+        omitted_secure_count: 0,
+      };
+      const receipt = { sent: true as const, chars: 120, parts: 1 };
       audit.registerDelivery('dlv_1', {
-        surfaceTokenId: 'tok_a',
-        surface: 'openclaw',
-        sessionId: 'sess_1',
-        turnId: 'turn_1',
+        caller: {
+          surface: 'openclaw',
+          surface_token_id: 'tok_a',
+          session_id: 'sess_1',
+          turn_id: 'turn_1',
+        },
         itemIds: ['item_1'],
-        chars: 120,
         mode: 'send_it',
+        createdAt: 1,
+        reply,
+        receipt,
       });
       await audit.record({
         ts: 1,
@@ -204,35 +215,37 @@ describe('delivery audit log and withheld search notice', () => {
         session_id: 'sess_1',
         turn_id: 'turn_1',
         delivery_id: 'dlv_1',
+        status: 'handed_off',
       });
 
       // Wrong token cannot ack.
-      expect(
-        await audit.acknowledgeDelivery({
+      await expect(
+        audit.acknowledgeDelivery({
           deliveryId: 'dlv_1',
           surfaceTokenId: 'tok_b',
           ack: { status: 'sent', parts_sent: 1 },
           nowMs: 2,
         }),
-      ).toBe(false);
+      ).rejects.toThrow(/another token/i);
 
-      // Right token acks once and rotates log.
-      expect(
-        await audit.acknowledgeDelivery({
-          deliveryId: 'dlv_1',
-          surfaceTokenId: 'tok_a',
-          ack: { status: 'sent', parts_sent: 1 },
-          nowMs: 2,
-        }),
-      ).toBe(true);
-      expect(
-        await audit.acknowledgeDelivery({
+      // Right token acks once, returns confirmed result, and rotates log.
+      const acked = await audit.acknowledgeDelivery({
+        deliveryId: 'dlv_1',
+        surfaceTokenId: 'tok_a',
+        ack: { status: 'sent', parts_sent: 1 },
+        nowMs: 2,
+      });
+      expect(acked.acknowledged).toBe(true);
+      expect(acked.result.direct_send).toEqual(receipt);
+      expect(acked.result.items[0]?.omitted_reason).toBe('sent_to_owner');
+      await expect(
+        audit.acknowledgeDelivery({
           deliveryId: 'dlv_1',
           surfaceTokenId: 'tok_a',
           ack: { status: 'sent', parts_sent: 1 },
           nowMs: 3,
         }),
-      ).toBe(false);
+      ).rejects.toThrow(/not found/i);
 
       const rotated = await readFile(join(dataDir, 'audit.jsonl.1'), 'utf8');
       const current = await readFile(join(dataDir, 'audit.jsonl'), 'utf8');

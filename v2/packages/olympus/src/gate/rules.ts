@@ -187,34 +187,29 @@ export function createOwnerRuleEngine(params: {
 
       const { change, opLabel } = toRuleChange(operation, caller);
       const step = await runChange(change, actorFor(caller), tap, opLabel);
-      if (step.status === 'needs_tap') {
-        return {
-          status: 'needs_tap',
-          kind: 'lower_level',
-          summary: step.summary,
-          metadata: step.metadata,
-        };
-      }
-      if (step.status === 'no_tap_needed') return { status: 'no_tap_needed' };
+      if (step.status === 'needs_tap') return { ...step, kind: 'lower_level' };
+      if (step.status === 'no_tap_needed') return step;
       const applied = step.status === 'applied';
-      const outcome =
-        operation.action === 'undo'
-          ? {
-              status: 'done' as const,
-              action: 'undo' as const,
-              summary: step.summary,
-              undone_change_id: applied ? step.changeId : undefined,
-            }
-          : {
-              status: 'done' as const,
-              action: 'privacy' as const,
-              summary: step.summary,
-              change_id: applied ? step.changeId : undefined,
-              detail: applied
-                ? { rule_id: step.ruleId, affected_item_count: step.affected }
-                : undefined,
-            };
-      return { status: 'settled', outcome };
+      return {
+        status: 'settled',
+        outcome:
+          operation.action === 'undo'
+            ? {
+                status: 'done',
+                action: 'undo',
+                summary: step.summary,
+                undone_change_id: applied ? step.changeId : undefined,
+              }
+            : {
+                status: 'done',
+                action: 'privacy',
+                summary: step.summary,
+                change_id: applied ? step.changeId : undefined,
+                detail: applied
+                  ? { rule_id: step.ruleId, affected_item_count: step.affected }
+                  : undefined,
+              },
+      };
     },
   };
 

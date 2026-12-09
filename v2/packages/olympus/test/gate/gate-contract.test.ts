@@ -13,6 +13,7 @@ import {
   LEVEL_SECRET,
   LEVEL_SECURE,
   type ModelRouter,
+  type Store,
 } from '../../../memory-core/src/index.ts';
 import {
   EngineApiError,
@@ -98,6 +99,10 @@ async function withBundle(
         listJobAssignments: () => [],
       };
       const verbs = createLocalFallbackVerbs({ store, models, limits });
+      const settings = opts.settings ?? {
+        handles: () => false,
+        execute: () => Promise.reject(new Error('Unexpected settings op')),
+      };
       const bundle = createGateBundle({
         verbs,
         policy: {
@@ -111,10 +116,8 @@ async function withBundle(
             updated_at: 0,
           }),
         },
-        settings: opts.settings ?? {
-          handles: () => false,
-          execute: () => Promise.reject(new Error('Unexpected settings op')),
-        },
+        dashboardBaseUrl: 'http://127.0.0.1:41900',
+        executors: [settings],
         limits,
         nowMs: opts.clock ?? Date.now,
         store,
@@ -609,7 +612,10 @@ describe('Approval units, absolute path checks, and Wall 1 structural invariants
           updated_at: 0,
         }),
       },
-      settings: { handles: () => false, execute: unused },
+      dashboardBaseUrl: 'http://127.0.0.1:41900',
+      executors: [{ handles: () => false, execute: unused }],
+      store: {} as Store,
+      dataDir: '/tmp/olympus-path-check',
       limits: DEFAULT_LIMITS,
       nowMs: Date.now,
     };
@@ -678,14 +684,7 @@ describe('Approval units, absolute path checks, and Wall 1 structural invariants
         ...store,
         async listOwnerRules(filter, page) {
           receivedPages.push(page);
-          const raw = await store.listOwnerRules(filter, page);
-          const all = (Array.isArray(raw) ? raw : raw.rules)
-            .slice()
-            .sort((a, b) => a.id.localeCompare(b.id));
-          const start = page.cursor ? Number(page.cursor) : 0;
-          const slice = all.slice(start, start + page.limit);
-          const next = start + page.limit < all.length ? String(start + page.limit) : null;
-          return { rules: slice, next_cursor: next };
+          return store.listOwnerRules(filter, page);
         },
       };
       const unused = () => Promise.reject(new Error('unexpected'));
@@ -708,7 +707,8 @@ describe('Approval units, absolute path checks, and Wall 1 structural invariants
             updated_at: 0,
           }),
         },
-        settings: { handles: () => false, execute: unused },
+        dashboardBaseUrl: 'http://127.0.0.1:41900',
+        executors: [{ handles: () => false, execute: unused }],
         limits: DEFAULT_LIMITS,
         nowMs: Date.now,
         store: pagedStore,

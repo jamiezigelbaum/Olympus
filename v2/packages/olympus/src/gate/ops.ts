@@ -20,58 +20,40 @@ export interface GateTapRequirement {
   readonly metadata: Readonly<Record<string, unknown>>;
 }
 
-type TapRow = readonly [ManageAction, string | undefined, ApprovalKind, boolean, string];
-
-const ROWS: readonly TapRow[] = [
-  [
-    'setup',
-    'set_policy',
-    'lower_level',
-    true,
-    'Update privacy sorting policy or switch Secure send mode to Send it',
-  ],
-  ['setup', 'set_limit', 'raise_privacy_limit', true, 'Raise a privacy limit above its default'],
-  [
-    'setup',
-    'register_secure_agent',
-    'register_secure_agent',
-    false,
-    'Register a secure-model agent connection',
-  ],
-  [
-    'setup',
-    'continue_spending_cap',
-    'continue_spending_cap',
-    false,
-    'Continue past a daily spending cap',
-  ],
-  ['setup', 'connect_source', 'connect_source', false, 'Connect a new data source'],
-  ['privacy', 'set_item_level', 'lower_level', true, 'Lower an item privacy level'],
-  ['privacy', 'set_rule', 'lower_level', true, 'Lower a privacy grouping rule'],
-  [
-    'privacy',
-    'remove_rule',
-    'lower_level',
-    true,
-    'Remove a rule holding items at Secure or Secret',
-  ],
-  ['people', 'merge', 'lower_level', true, 'Merge people when a rule would lower item levels'],
-  [
-    'models',
-    'set_job_models',
-    'move_model_to_provider',
-    false,
-    'Change model assignments for a job',
-  ],
-  ['undo', undefined, 'lower_level', true, 'Undo a change that raised privacy levels'],
-];
+const row = (
+  action: ManageAction,
+  op: string | undefined,
+  kind: ApprovalKind,
+  conditional: boolean,
+  summary: string,
+): OwnerTapOpSpec => Object.freeze({ action, ...(op ? { op } : {}), kind, conditional, summary });
 
 /** The ONE list of management operations that require the owner's tap. */
-export const OWNER_TAP_OPS: readonly OwnerTapOpSpec[] = Object.freeze(
-  ROWS.map(([action, op, kind, conditional, summary]) =>
-    Object.freeze({ action, ...(op ? { op } : {}), kind, conditional, summary }),
+export const OWNER_TAP_OPS: readonly OwnerTapOpSpec[] = Object.freeze([
+  row('setup', 'set_policy', 'lower_level', true, 'Update sorting policy or switch to Send it'),
+  row('setup', 'set_limit', 'raise_privacy_limit', true, 'Raise a privacy limit above default'),
+  row(
+    'setup',
+    'register_secure_agent',
+    'register_secure_agent' as ApprovalKind,
+    false,
+    'Register a secure-model agent connection',
   ),
-);
+  row('setup', 'continue_spending_cap', 'continue_spending_cap', false, 'Continue past spend cap'),
+  row('setup', 'connect_source', 'connect_source', true, 'Connect a new data source'),
+  row('privacy', 'set_item_level', 'lower_level', true, 'Lower an item privacy level'),
+  row('privacy', 'set_rule', 'lower_level', true, 'Lower a privacy grouping rule'),
+  row('privacy', 'remove_rule', 'lower_level', true, 'Remove a rule holding Secure/Secret items'),
+  row('people' as ManageAction, 'merge', 'lower_level', true, 'Merge people lowering item levels'),
+  row(
+    'models' as ManageAction,
+    'set_job_models',
+    'move_model_to_provider' as ApprovalKind,
+    false,
+    'Change model assignments for a job',
+  ),
+  row('undo', undefined, 'lower_level', true, 'Undo a change that raised privacy levels'),
+]);
 
 export function getOwnerTapSpec(operation: ManageOperation): OwnerTapOpSpec | null {
   const opName = 'op' in operation ? operation.op : undefined;
@@ -132,6 +114,9 @@ export function resolveRequiredTapFromTable(
   }
   const req = (summary: string): GateTapRequirement => ({ kind: hit.kind, summary, metadata });
   if (!hit.conditional) return req(hit.summary);
+  if (operation.action === 'setup' && operation.op === 'connect_source') {
+    return operation.account_id?.trim() ? null : req(hit.summary);
+  }
   if (operation.action === 'setup' && operation.op === 'set_policy') {
     if (operation.policy_prompt !== undefined) return req(hit.summary);
     if (operation.secure_send_mode === 'send_it') return req('Switch Secure send mode to Send it');
@@ -156,9 +141,7 @@ export async function resolveImportArchivePath(
     throw new EngineApiError('bad_request', 'import_archive requires a non-empty archive_path.');
   }
   if (archivePath.includes('\0')) throw new EngineApiError('bad_request', 'Invalid archive path.');
-  if (!importRoot?.trim())
-    throw new EngineApiError('bad_request', 'Import root is not configured.');
-  if (!isAbsolute(importRoot)) {
+  if (!importRoot?.trim() || !isAbsolute(importRoot)) {
     throw new EngineApiError('bad_request', 'Configured import_root must be an absolute path.');
   }
   const resolveReal = (target: string, message: string) =>
@@ -173,10 +156,7 @@ export async function resolveImportArchivePath(
   );
   const rel = relative(realRoot, realTarget);
   if (!rel || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
-    throw new EngineApiError(
-      'bad_request',
-      'Archive path resolves outside the configured import root.',
-    );
+    throw new EngineApiError('bad_request', 'Archive path resolves outside import root.');
   }
   return realTarget;
 }

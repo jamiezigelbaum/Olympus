@@ -1,23 +1,35 @@
 // Disk-backed standing grants for scheduled jobs (`job_id` + `instructions_hash`) (M0 test 3, Wall 1).
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { ScheduledJobContext } from '@olympus/memory-core';
+import { nonRegularGateFileError, openRegularFileSync } from '../delivery/index.ts';
 
 export const STANDING_JOB_GRANTS_FILENAME = 'standing-job-grants.json';
 const OWNER_ONLY_FILE_MODE = 0o600; // number-ok: POSIX owner-only file mode (rw-------)
 
 export type StandingJobGrantStore = ReturnType<typeof createStandingJobGrantStore>;
 
+const nonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
+
 function loadGrants(filePath: string): Map<string, string> {
   const grants = new Map<string, string>();
+  const opened = openRegularFileSync(filePath, constants.O_RDONLY, true);
+  if (!opened) return grants;
   let raw: string;
   try {
-    raw = readFileSync(filePath, 'utf8');
-  } catch (err) {
-    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return grants;
-    throw err;
+    raw = readFileSync(opened.fd, 'utf8');
+  } finally {
+    closeSync(opened.fd);
   }
   try {
     const entries = (JSON.parse(raw) as { readonly grants?: unknown } | null)?.grants;
@@ -25,12 +37,7 @@ function loadGrants(filePath: string): Map<string, string> {
     for (const entry of entries) {
       if (!entry || typeof entry !== 'object') continue;
       const { job_id, instructions_hash } = entry as Record<string, unknown>;
-      if (
-        typeof job_id === 'string' &&
-        job_id.trim() &&
-        typeof instructions_hash === 'string' &&
-        instructions_hash.trim()
-      ) {
+      if (nonEmptyStr(job_id) && nonEmptyStr(instructions_hash)) {
         grants.set(job_id, instructions_hash);
       }
     }
@@ -49,6 +56,11 @@ export function createStandingJobGrantStore(dataDir?: string, nowMs: () => numbe
   const persist = (): void => {
     if (!filePath) return;
     mkdirSync(dirname(filePath), { recursive: true });
+    try {
+      if (!lstatSync(filePath).isFile()) throw nonRegularGateFileError();
+    } catch (err) {
+      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    }
     const now = nowMs();
     const payload = {
       version: 1,
