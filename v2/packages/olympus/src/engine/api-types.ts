@@ -100,7 +100,11 @@ export interface VerbReadRequest {
   readonly input: ReadInput;
   readonly turn: TurnFacts;
 }
-/** Host-only wire result for /v1/verbs/read; surfaces execute direct_send_handoff and strip it before returning to the agent. */
+/**
+ * Host-only wire result for /v1/verbs/read. A surface sends `direct_send_handoff`, acknowledges it,
+ * removes this field and passes the rest of the engine's reply on unchanged; it composes nothing
+ * (L0 Amendment 40).
+ */
 export interface EngineReadResult extends ReadResult {
   readonly direct_send_handoff?: DirectSendHandoff;
 }
