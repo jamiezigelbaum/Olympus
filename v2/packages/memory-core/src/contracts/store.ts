@@ -83,9 +83,10 @@ export interface Store {
   close(): Promise<void>;
   /**
    * Journal clear (L0 Amendment 16):
-   * - A write that makes an item Secret removes its text from every table, index and database page
+   * - A write that makes an item Secret removes its text from every table and index
    *   inside the write transaction. From the commit no read returns it. This never waits.
-   * - The old pages may still be in the journal file. The store records that a clear is owed in
+   * - The old bytes may still be in the database file and in the journal file until one checkpoint
+   *   has run to its end. The store records that a clear is owed in
    *   the same transaction, truncates the journal in one function that reads the checkpoint's own
    *   answer, and counts the clear as done only when that answer says the checkpoint was not
    *   blocked and the journal is empty.
@@ -156,8 +157,9 @@ export interface Store {
   /**
    * Re-runs the Store's in-transaction secret screen on an existing item's stored title, body, and metadata.
    * On a hit, promotes the item to Secret (`tier_source: 'secret_screen'`), masks title/metadata, clears
-   * `body_text`, and purges chunks, FTS rows, and chunk embeddings from the tables, the indexes and the
-   * database pages (`purged_derived: true`); the journal file follows by the rules above.
+   * `body_text`, and purges chunks, FTS rows, and chunk embeddings from the tables and the indexes
+   * (`purged_derived: true`); the bytes in the database file and the journal file follow by the
+   * rules above.
    * On a clean result, preserves existing `tier`/`tier_source` and updates `screened_hash`.
    * Returns `applied: false` when the item does not exist, is deleted, or is already Secret.
    * Called by the queue for `nextPendingWork('screen')`; a rules update forces a rescreen by clearing

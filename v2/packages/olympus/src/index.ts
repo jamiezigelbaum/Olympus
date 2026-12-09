@@ -2,3 +2,12 @@
 export { ENGINE_V1_ROUTES } from './engine/api-types.ts';
 export type * from './engine/api-types.ts';
 export type * from './contracts.ts';
+export {
+  ENGINE_DEFAULT_HOST,
+  ENGINE_DEFAULT_PORT,
+  ENV_DATA_DIR,
+  ENV_PORT,
+  resolveInstall,
+  surfaceTokenPath,
+} from './install-defaults.ts';
+export type { InstallFacts } from './install-defaults.ts';

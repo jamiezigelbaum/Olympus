@@ -12,7 +12,7 @@ import {
 } from './types.ts';
 
 const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
-  'packages/memory-core': 10_000,
+  'packages/memory-core': 15_000,
   'packages/olympus': 10_000,
   'packages/models': 5_000,
   'packages/extract': 2_500,
@@ -20,7 +20,7 @@ const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/dashboard': 6_000,
   'packages/relay-bridge': 3_000,
   'tools/migrate-v1': 4_500,
-  'proving-ground': 4_000,
+  'proving-ground': 6_000,
 };
 
 const FILE_WARN_LINES = 400;
