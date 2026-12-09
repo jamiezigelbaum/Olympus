@@ -4,7 +4,6 @@
 import { dlopen, FFIType, ptr, toArrayBuffer, type Pointer } from 'bun:ffi';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { errMsg, isObj } from '../err-msg.ts';
@@ -352,5 +351,4 @@ function main(): void {
   rl.on('close', shutdown);
 }
 
-const entry = process.argv[1];
-if (entry && resolve(entry) === resolve(fileURLToPath(import.meta.url))) main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();

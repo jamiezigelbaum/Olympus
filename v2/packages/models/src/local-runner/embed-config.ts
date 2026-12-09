@@ -1,7 +1,6 @@
 // Shared embed-helper config and sole acceptance/hash authority (zero hardcoded model numbers).
 
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
 import type { ModelSpec } from '@olympus/memory-core';
 import { isObj } from '../err-msg.ts';
 
@@ -80,7 +79,11 @@ function readDeviceOrder(value: unknown): readonly DeviceAttempt[] | undefined {
   return out;
 }
 
-/** Sole settings parser used at load time, space hashing, and helper startup. */
+// One-to-one crossing to the native call (a new field kind states how it crosses or is not added):
+// - int32: signed 32-bit integer taken whole (`min..2147483647`).
+// - mode: own key of a table in which no two names share a number (passed as its i32 code).
+// - flag: boolean (`normalize`) passed directly as bool.
+// - string: well-formed Unicode (`isWellFormed()`), passed as UTF-8 bytes with byte length.
 export function parseEmbedHelperConfig(raw: unknown): EmbedHelperConfig | string {
   if (!isObj(raw)) return 'Embedding model configuration must be a JSON object';
   const out: Record<string, unknown> = {};
@@ -91,12 +94,19 @@ export function parseEmbedHelperConfig(raw: unknown): EmbedHelperConfig | string
   }
   for (const [key, table] of Object.entries(MODE_TABLES)) {
     const val = own(raw, key);
-    if (typeof val !== 'string' || !Object.hasOwn(table, val)) return `invalid mode "${key}"`;
+    const codes = Object.values(table);
+    if (
+      typeof val !== 'string' ||
+      !Object.hasOwn(table, val) ||
+      new Set(codes).size !== codes.length
+    ) {
+      return `invalid mode "${key}"`;
+    }
     out[key] = val;
   }
   for (const key of STR_FIELDS) {
     const val = own(raw, key);
-    if (typeof val !== 'string') return `invalid string setting "${key}"`;
+    if (typeof val !== 'string' || !val.isWellFormed()) return `invalid string setting "${key}"`;
     out[key] = val;
   }
   const normalize = own(raw, 'normalize');
@@ -160,8 +170,7 @@ export function buildEmbedCommand(
   if (base.length === 0) return base;
   const cmd = [...base];
   if (ctx.modelPath) cmd.push('--model', ctx.modelPath);
-  const isShipped = !cfg || (typeof base[1] === 'string' && resolve(base[1]) === shippedPath);
-  if (isShipped) {
+  if (!cfg || base[1] === shippedPath) {
     const resolved = resolveEmbedEntry(spec);
     if (typeof resolved === 'string') throw new Error(resolved);
     if (ctx.libraryPath) cmd.push('--library', ctx.libraryPath);

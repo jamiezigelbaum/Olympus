@@ -1,7 +1,6 @@
 // Local runner supervisor: single-flight start, child tracking, RAM check, idle shutdown.
 
 import { freemem } from 'node:os';
-import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
 import { errMsg, safeInstanceOf } from '../err-msg.ts';
@@ -28,9 +27,7 @@ export {
 } from './runners.ts';
 
 const bytesToGiB = (bytes: number): number => bytes / 1024 / 1024 / 1024;
-const SHIPPED_EMBED_HELPER_PATH = resolve(
-  fileURLToPath(new URL('./embed-helper.ts', import.meta.url)),
-);
+const SHIPPED_EMBED_HELPER_PATH = fileURLToPath(new URL('./embed-helper.ts', import.meta.url));
 
 export type RunnerFactory = (
   spec: ModelSpec,
@@ -101,21 +98,15 @@ export class LocalRunnerSupervisor {
     this.getFreeRamBytes = options.getFreeRamBytes ?? freemem;
     this.now = options.now ?? Date.now;
 
-    this.factories.set('embed-stdio', (spec, ctx) => {
-      const cmd = buildEmbedCommand(
-        options.embedHelperCommand,
-        SHIPPED_EMBED_HELPER_PATH,
-        spec,
-        ctx,
-      );
-      return spawnStdioEmbedRunner(
-        cmd,
+    this.factories.set('embed-stdio', (spec, ctx) =>
+      spawnStdioEmbedRunner(
+        buildEmbedCommand(options.embedHelperCommand, SHIPPED_EMBED_HELPER_PATH, spec, ctx),
         spec,
         ctx.limits.MODEL_CONNECT_TIMEOUT_MS,
         ctx.signal,
         (tracked) => this.trackChild(spec.short_name, tracked),
-      );
-    });
+      ),
+    );
 
     this.factories.set('llama-server', async (spec, ctx) => {
       if (!options.llamaServerBin || !ctx.modelPath) {
