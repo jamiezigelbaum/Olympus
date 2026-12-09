@@ -30,48 +30,47 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
   else readSchemaVersion(db);
   const journal = createJournalSettler(db, dataDir, limits, readonly);
   journal.onOpen();
+  const after = journal.afterWrite;
 
   const storeImpl: Store = {
     ...createStoreReaders(db, limits),
-    ...createStoreEntities(db, limits, journal.afterWrite, readonly),
+    ...createStoreEntities(db, limits, after, readonly),
     close: async () => {
       journal.onClose();
       db.close();
     },
     settleJournal: async () => journal.settle(),
     upsertItem: async (input) =>
-      runItemWrite(db, limits, secretScreen, { kind: 'upsert', input }, journal.afterWrite),
+      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'upsert', input }, after),
     recordJudgeVerdict: async (input) =>
-      runItemWrite(db, limits, secretScreen, { kind: 'verdict', input }, journal.afterWrite),
+      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'verdict', input }, after),
     recordExtractResult: async (input) =>
-      runItemWrite(db, limits, secretScreen, { kind: 'extract', input }, journal.afterWrite),
+      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'extract', input }, after),
     importSettledItem: async (input) =>
-      runItemWrite(db, limits, secretScreen, { kind: 'import_settled', input }, journal.afterWrite),
+      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'import_settled', input }, after),
     replaceChunks: async (input) =>
-      runItemWrite(db, limits, secretScreen, { kind: 'replace_chunks', input }, journal.afterWrite),
+      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'replace_chunks', input }, after),
     rescreenItem: async (itemId) =>
-      runItemWrite(db, limits, secretScreen, { kind: 'rescreen', itemId }, journal.afterWrite),
+      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'rescreen', itemId }, after),
     applyOwnerRuleChange: async (change, opts) => {
       const result = applyOwnerRuleChangeTx(db, limits, change, opts);
-      if (result.status === 'applied') {
-        journal.afterWrite();
-      }
+      if (result.status === 'applied') after();
       return result;
     },
     checkOwnerRuleChange: async (change) => evaluateOwnerRuleChange(db, limits, change),
     upsertOwnerRule: async (input) => {
       const result = applyUpsertOwnerRule(db, limits, input);
-      journal.afterWrite();
+      after();
       return result;
     },
     deleteOwnerRule: async (ruleId, change) => {
       const result = applyDeleteOwnerRule(db, limits, ruleId, change);
-      journal.afterWrite();
+      after();
       return result;
     },
     undoOwnerRuleChange: async (changeId, nowMs) => {
       const result = applyUndoOwnerRuleChange(db, limits, changeId, nowMs);
-      journal.afterWrite();
+      after();
       return result;
     },
   };

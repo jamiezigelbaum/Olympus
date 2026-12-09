@@ -11,10 +11,8 @@ import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openDatabase } from '../../src/store/driver.ts';
-import { createStoreEntities } from '../../src/store/entities.ts';
 import { openStore } from '../../src/store/index.ts';
 import { runMigrations } from '../../src/store/migrate.ts';
-import { runItemWrite } from '../../src/store/write-path.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
@@ -190,121 +188,84 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
     await withTempDir('l1-0002-backfill-', async (dir) => {
       const dbPath = join(dir, 'olympus.db');
       const rawDb = await openDatabase(dbPath, { limits: DEFAULT_LIMITS });
-      const screen = createScriptedSecretScreen();
-      let liveItemId = '';
-      let noChunkItemId = '';
-      let personId = '';
-      let convId = '';
-      let folderId = '';
+      const liveItemId = 'item-bf-live';
+      const noChunkItemId = 'item-bf-nochunks';
+      const personId = 'person-bf-1';
+      const convId = 'conv-bf-1';
+      const folderId = 'folder-bf-1';
       try {
         expect(runMigrations(rawDb, 1)).toBe(1);
-        const entities = createStoreEntities(rawDb, DEFAULT_LIMITS);
-        const acct = await entities.upsertAccount({
-          source: 'syn-backfill',
-          external_account_id: 'ext-acct-bf',
-          display_name: 'Backfill Account',
-        });
-        const person = await entities.upsertPerson({
-          display_name: 'Nadia Backfill',
-          is_exchanged: true,
-        });
-        personId = person.id;
-        const ident = await entities.upsertIdentity({
-          person_id: person.id,
-          kind: 'handle',
-          value_norm: '@nadiabf',
-          display_name: 'Nadia Alias',
-          name_source: 'contact',
-          link_reason: 'exact',
-          source: 'syn-backfill',
-        });
-        const conv = await entities.upsertConversation({
-          account_id: acct.id,
-          external_id: 'ext-conv-bf',
-          kind: 'group',
-          title: 'Migration Planning Room',
-        });
-        convId = conv.id;
-        const folder = await entities.upsertFolder({
-          account_id: acct.id,
-          external_id: 'ext-fld-bf',
-          name: 'Quarterly Ledger',
-        });
-        folderId = folder.id;
-
+        const acctId = 'acct-bf-1';
+        const identId = 'ident-bf-1';
         const liveBody = 'Pre-migration body containing ZIRCON_BACKFILL_TOKEN';
-        liveItemId = runItemWrite(rawDb, DEFAULT_LIMITS, screen, {
-          kind: 'import_settled',
-          input: {
-            account_id: acct.id,
-            source: 'syn-backfill',
-            external_id: 'ext-live',
-            conversation_id: conv.id,
-            sender_identity_id: ident.id,
-            media_kind: 'document',
-            title: 'Aurora Backfill Spec',
-            body_text: liveBody,
-            body_hash: 'hash-bf-live',
-            authored_at: 1700000001000,
-            saved_at: 1700000001000,
-            extract_status: 'ready',
-            folder_ids: [folder.id],
-            chunks: [
-              {
-                id: 'chunk-bf-live',
-                chunk_index: 0,
-                start_char: 0,
-                end_char: liveBody.length,
-                heading: 'Backfill Heading',
-                text: liveBody,
-                text_hash: 'ch-hash-bf-live',
-                index_version: 'v1',
-              },
-            ],
-            settled_tier: LEVEL_PRIVATE,
-            settled_tier_source: 'manual',
-            screened_hash: 'hash-bf-live',
-          },
-        }).item_id;
-
-        noChunkItemId = runItemWrite(rawDb, DEFAULT_LIMITS, screen, {
-          kind: 'import_settled',
-          input: {
-            account_id: acct.id,
-            source: 'syn-backfill',
-            external_id: 'ext-nochunks',
-            conversation_id: conv.id,
-            media_kind: 'text',
-            title: 'Unchunked Backfill Note',
-            body_text: 'Needs chunks after migration',
-            body_hash: 'hash-bf-nc',
-            authored_at: 1700000002000,
-            saved_at: 1700000002000,
-            extract_status: 'ready',
-            settled_tier: LEVEL_PRIVATE,
-            settled_tier_source: 'manual',
-            screened_hash: 'hash-bf-nc',
-          },
-        }).item_id;
-
-        runItemWrite(rawDb, DEFAULT_LIMITS, screen, {
-          kind: 'import_settled',
-          input: {
-            account_id: acct.id,
-            source: 'syn-backfill',
-            external_id: 'ext-secret',
-            media_kind: 'text',
-            title: 'FORBIDDEN_SECRET_TITLE_TOKEN',
-            body_text: null,
-            body_hash: 'hash-bf-sec',
-            authored_at: 1700000003000,
-            saved_at: 1700000003000,
-            extract_status: 'ready',
-            settled_tier: LEVEL_SECRET,
-            settled_tier_source: 'secret_screen',
-            screened_hash: 'hash-bf-sec',
-          },
-        });
+        rawDb
+          .prepare(
+            `INSERT INTO accounts(id, source, part, external_account_id, display_name, created_at, updated_at)
+             VALUES (?, 'syn-backfill', 'default', 'ext-acct-bf', 'Backfill Account', 1, 1)`,
+          )
+          .run(acctId);
+        rawDb
+          .prepare(
+            `INSERT INTO people(id, display_name, is_exchanged, created_at, updated_at)
+             VALUES (?, 'Nadia Backfill', 1, 1, 1)`,
+          )
+          .run(personId);
+        rawDb
+          .prepare(
+            `INSERT INTO identities(id, person_id, kind, value_norm, display_name, name_source, link_reason, source, created_at, updated_at)
+             VALUES (?, ?, 'handle', '@nadiabf', 'Nadia Alias', 'contact', 'exact', 'syn-backfill', 1, 1)`,
+          )
+          .run(identId, personId);
+        rawDb
+          .prepare(
+            `INSERT INTO conversations(id, account_id, external_id, kind, title)
+             VALUES (?, ?, 'ext-conv-bf', 'group', 'Migration Planning Room')`,
+          )
+          .run(convId, acctId);
+        rawDb
+          .prepare(
+            `INSERT INTO folders(id, account_id, external_id, grouping_kind, name)
+             VALUES (?, ?, 'ext-fld-bf', 'folder', 'Quarterly Ledger')`,
+          )
+          .run(folderId, acctId);
+        rawDb
+          .prepare(
+            `INSERT INTO items(id, account_id, source, external_id, conversation_id, sender_identity_id,
+               media_kind, title, body_text, body_hash, authored_at, saved_at, updated_at,
+               tier, tier_source, screened_hash, extract_status)
+             VALUES (?, ?, 'syn-backfill', 'ext-live', ?, ?, 'document', 'Aurora Backfill Spec',
+               ?, 'hash-bf-live', 1700000001000, 1700000001000, 1700000001000,
+               ?, 'manual', 'hash-bf-live', 'ready')`,
+          )
+          .run(liveItemId, acctId, convId, identId, liveBody, LEVEL_PRIVATE);
+        rawDb
+          .prepare('INSERT INTO item_folders(item_id, folder_id, added_at) VALUES (?, ?, 1)')
+          .run(liveItemId, folderId);
+        rawDb
+          .prepare(
+            `INSERT INTO chunks(id, item_id, chunk_index, start_char, end_char, heading, text, text_hash, index_version, created_at)
+             VALUES ('chunk-bf-live', ?, 0, 0, ?, 'Backfill Heading', ?, 'ch-hash-bf-live', 'v1', 1)`,
+          )
+          .run(liveItemId, liveBody.length, liveBody);
+        rawDb
+          .prepare(
+            `INSERT INTO items(id, account_id, source, external_id, conversation_id, media_kind,
+               title, body_text, body_hash, authored_at, saved_at, updated_at,
+               tier, tier_source, screened_hash, extract_status)
+             VALUES (?, ?, 'syn-backfill', 'ext-nochunks', ?, 'text', 'Unchunked Backfill Note',
+               'Needs chunks after migration', 'hash-bf-nc', 1700000002000, 1700000002000,
+               1700000002000, ?, 'manual', 'hash-bf-nc', 'ready')`,
+          )
+          .run(noChunkItemId, acctId, convId, LEVEL_PRIVATE);
+        rawDb
+          .prepare(
+            `INSERT INTO items(id, account_id, source, external_id, media_kind, title, body_text,
+               body_hash, authored_at, saved_at, updated_at, tier, tier_source, screened_hash, extract_status)
+             VALUES ('item-bf-secret', ?, 'syn-backfill', 'ext-secret', 'text',
+               'FORBIDDEN_SECRET_TITLE_TOKEN', NULL, 'hash-bf-sec', 1700000003000,
+               1700000003000, 1700000003000, ?, 'secret_screen', 'hash-bf-sec', 'ready')`,
+          )
+          .run(acctId, LEVEL_SECRET);
       } finally {
         rawDb.close();
       }

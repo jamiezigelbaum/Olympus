@@ -1,267 +1,333 @@
-// Single owner-rule precedence resolver (Plan 3.2, R8, R40, A5).
-// Called by both single-item writes and bulk rule mutations via RuleLookup.
+// Single SQL owner-rule precedence resolver (Plan 3.2, R8, R40, A5, rulings-1213 §5).
+// No rule-table copies, no parent maps, no folder/people lists in code.
+// Shared by single-item writes, bulk rule walks, and simulated lowering checks.
 
 import type { Limits } from '../limits.ts';
-import { LEVEL_SECURE, type Level, type OwnerRuleTargetKind, type TierSource } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
+import {
+  LEVEL_SECRET,
+  LEVEL_SECURE,
+  type Level,
+  type OwnerRuleTargetKind,
+  type TierSource,
+} from '../types.ts';
+import { walkKeysetPages, type SqliteDatabase, type SqlParam } from './driver.ts';
 
-export interface ItemRuleContext {
+export interface RuleOverride {
+  readonly targetKind: OwnerRuleTargetKind;
+  readonly targetId: string;
+  readonly tier: Level | null;
+}
+
+export interface ResolvedItemRow {
+  readonly _rowid: number | bigint;
+  readonly id: string;
+  readonly cur_tier: number;
+  readonly cur_tier_source: TierSource;
+  readonly own_tier: number | null;
+  readonly own_source: 'manual' | 'owner_rule' | null;
+  readonly anc_tier: number | null;
+  readonly eff_tier: number;
+  readonly eff_source: TierSource;
+  readonly tier_model: string | null;
+  readonly judge_version: string | null;
+  readonly judged_hash: string | null;
+  readonly judged_at: number | null;
+}
+
+export interface SingleItemRuleInput {
   readonly itemId: string;
   readonly accountId: string;
   readonly source: string;
   readonly parentItemId: string | null;
   readonly conversationId: string | null;
   readonly senderIdentityId: string | null;
-  readonly folderIds: readonly string[];
-  readonly personIds: readonly string[];
   readonly bodyHash: string | null;
-  readonly senderPersonId?: string | null;
+  readonly folders:
+    | { readonly kind: 'none' }
+    | { readonly kind: 'table'; readonly itemId: string }
+    | { readonly kind: 'list'; readonly ids: readonly string[] };
+  readonly people:
+    | { readonly kind: 'table'; readonly itemId: string }
+    | {
+        readonly kind: 'write';
+        readonly ids: readonly string[];
+        readonly inheritParentId: string | null;
+        readonly inheritSender: boolean;
+        readonly inheritRecipient: boolean;
+      };
 }
 
-export interface ResolvedRuleTier {
-  readonly tier: Level;
-  readonly tierSource: 'manual' | 'owner_rule';
-}
+const FOLDER_KINDS = "('folder','label','tag','notebook')";
 
-export interface ResolvedEffectiveTier {
-  readonly tier: Level;
-  readonly tierSource: TierSource;
-  readonly tierModel: string | null;
-  readonly judgeVersion: string | null;
-  readonly judgedHash: string | null;
-  readonly judgedAt: number | null;
-}
+const ruleLookupSql = (kindLiteral: string, idExpr: string): string =>
+  `CASE
+     WHEN (SELECT kind FROM sim) = '${kindLiteral}' AND ${idExpr} = (SELECT id FROM sim)
+       THEN (SELECT tier FROM sim)
+     ELSE (
+       SELECT r.tier FROM owner_rules r
+       WHERE r.target_kind = '${kindLiteral}' AND r.target_id = ${idExpr}
+         AND r.rule_kind = 'tier' AND r.tier IS NOT NULL
+     )
+   END`;
 
-type BucketKind = 'item' | 'folder' | 'conversation' | 'person' | 'account' | 'source';
+const folderLookupSql = (idExpr: string): string =>
+  `(SELECT MAX(t) FROM (
+     SELECT r.tier AS t FROM owner_rules r
+     WHERE r.target_kind IN ${FOLDER_KINDS} AND r.target_id = ${idExpr}
+       AND r.rule_kind = 'tier' AND r.tier IS NOT NULL
+       AND NOT (r.target_kind = (SELECT kind FROM sim) AND r.target_id = (SELECT id FROM sim))
+     UNION ALL
+     SELECT (SELECT tier FROM sim) AS t
+     WHERE (SELECT kind FROM sim) IN ${FOLDER_KINDS}
+       AND (SELECT id FROM sim) = ${idExpr} AND (SELECT tier FROM sim) IS NOT NULL
+   ))`;
 
-export interface RuleLookup {
-  readonly rules: Readonly<Record<BucketKind, Map<string, Level>>>;
-  readonly hasAny: boolean;
-  readonly folderCache: Map<string, Level | null>;
-  readonly convCache: Map<string, Level | null>;
-  readonly parentItemCache: Map<string, Level | null>;
-}
+function buildResolverSql(candSql: string, candFoldersSql: string, candPeopleSql: string): string {
+  const convUp = ruleLookupSql('conversation', 'u.id');
+  const convChild = ruleLookupSql('conversation', 'c.id');
+  const fldUp = folderLookupSql('u.id');
+  const fldChild = folderLookupSql('f.id');
+  const ancUp = ruleLookupSql('item', 'u.id');
+  const useAnc =
+    "b.anc_t IS NOT NULL AND (b.anc_t > b.base_tier OR (b.base_source = 'pending' AND b.anc_t = b.base_tier))";
+  const useJv = `b.own_tier IS NULL AND b.jv_level IS NOT NULL AND NOT (${useAnc})`;
 
-interface VerdictRow {
-  readonly level: Level;
-  readonly judge_version: string;
-  readonly tier_model: string;
-  readonly judged_hash: string;
-  readonly judged_at: number;
-}
-
-const NULL_VERDICT = { tierModel: null, judgeVersion: null, judgedHash: null, judgedAt: null };
-
-export interface TierRuleRow {
-  readonly id?: string;
-  readonly target_kind: OwnerRuleTargetKind;
-  readonly target_id: string;
-  readonly tier: number;
-}
-
-export function buildRuleLookup(rows: readonly TierRuleRow[]): RuleLookup {
-  const rules: Record<BucketKind, Map<string, Level>> = {
-    item: new Map(),
-    folder: new Map(),
-    conversation: new Map(),
-    person: new Map(),
-    account: new Map(),
-    source: new Map(),
-  };
-  for (const r of rows) {
-    const k = r.target_kind;
-    const bucket = rules[k === 'label' || k === 'tag' || k === 'notebook' ? 'folder' : k];
-    const tier = Number(r.tier) as Level;
-    const prev = bucket.get(r.target_id);
-    if (prev === undefined || tier > prev) bucket.set(r.target_id, tier);
-  }
-  return {
-    rules,
-    hasAny: rows.length > 0,
-    folderCache: new Map(),
-    convCache: new Map(),
-    parentItemCache: new Map(),
-  };
-}
-
-export function loadRuleLookup(db: SqliteDatabase, limits: Limits): RuleLookup {
-  const rows = db
-    .prepare(
-      'SELECT target_kind, target_id, tier FROM owner_rules ' +
-        "WHERE rule_kind = 'tier' AND tier IS NOT NULL",
-      'rule_load_all',
+  return `WITH RECURSIVE
+    sim(kind, id, tier) AS (SELECT ?, ?, ?),
+    cand AS MATERIALIZED (${candSql}),
+    cand_folders(item_id, folder_id) AS MATERIALIZED (${candFoldersSql}),
+    cand_people(item_id, person_id) AS MATERIALIZED (${candPeopleSql}),
+    conv_up(id) AS (
+      SELECT DISTINCT conversation_id FROM cand WHERE conversation_id IS NOT NULL
+      UNION
+      SELECT c.parent_conversation_id
+      FROM conversations c
+      JOIN conv_up u ON c.id = u.id
+      WHERE c.parent_conversation_id IS NOT NULL
+        AND (${convUp}) IS NULL
+    ),
+    conv_up_m(id) AS MATERIALIZED (SELECT id FROM conv_up),
+    conv_tier(id, tier) AS (
+      SELECT u.id, ${convUp} AS tier FROM conv_up_m u WHERE (${convUp}) IS NOT NULL
+      UNION
+      SELECT c.id, t.tier
+      FROM conversations c
+      JOIN conv_tier t ON c.parent_conversation_id = t.id
+      JOIN conv_up_m u ON u.id = c.id
+      WHERE (${convChild}) IS NULL
+    ),
+    conv_tier_m(id, tier) AS MATERIALIZED (SELECT id, tier FROM conv_tier),
+    fld_up(id) AS (
+      SELECT DISTINCT folder_id FROM cand_folders WHERE folder_id IS NOT NULL
+      UNION
+      SELECT f.parent_folder_id
+      FROM folders f
+      JOIN fld_up u ON f.id = u.id
+      WHERE f.parent_folder_id IS NOT NULL
+        AND (${fldUp}) IS NULL
+    ),
+    fld_up_m(id) AS MATERIALIZED (SELECT id FROM fld_up),
+    fld_tier(id, tier) AS (
+      SELECT u.id, ${fldUp} AS tier FROM fld_up_m u WHERE (${fldUp}) IS NOT NULL
+      UNION
+      SELECT f.id, t.tier
+      FROM folders f
+      JOIN fld_tier t ON f.parent_folder_id = t.id
+      JOIN fld_up_m u ON u.id = f.id
+      WHERE (${fldChild}) IS NULL
+    ),
+    fld_max(item_id, tier) AS MATERIALIZED (
+      SELECT cf.item_id, MAX(ft.tier) AS tier
+      FROM cand_folders cf
+      JOIN fld_tier ft ON ft.id = cf.folder_id
+      GROUP BY cf.item_id
+    ),
+    per_max(item_id, tier) AS MATERIALIZED (
+      SELECT item_id, MAX(${ruleLookupSql('person', 'person_id')}) AS tier
+      FROM (
+        SELECT item_id, person_id FROM cand_people
+        UNION
+        SELECT c.id AS item_id, idn.person_id
+        FROM cand c
+        JOIN identities idn ON idn.id = c.sender_identity_id
+      )
+      GROUP BY item_id
+    ),
+    anc_up(id) AS (
+      SELECT DISTINCT parent_item_id FROM cand WHERE parent_item_id IS NOT NULL
+      UNION
+      SELECT i.parent_item_id
+      FROM items i
+      JOIN anc_up u ON i.id = u.id
+      WHERE i.parent_item_id IS NOT NULL
+    ),
+    anc_up_m(id) AS MATERIALIZED (SELECT id FROM anc_up),
+    anc_prop(id, tier) AS (
+      SELECT u.id, ${ancUp} AS tier FROM anc_up_m u WHERE (${ancUp}) IS NOT NULL
+      UNION
+      SELECT i.id, p.tier
+      FROM items i
+      JOIN anc_prop p ON i.parent_item_id = p.id
+      JOIN anc_up_m u ON u.id = i.id
+    ),
+    anc_max(id, tier) AS MATERIALIZED (SELECT id, MAX(tier) AS tier FROM anc_prop GROUP BY id),
+    scored AS (
+      SELECT c._rowid, c.id, c.cur_tier, c.cur_tier_source,
+        ${ruleLookupSql('item', 'c.id')} AS direct_t,
+        ct.tier AS conv_t,
+        fm.tier AS fld_t,
+        pm.tier AS per_t,
+        ${ruleLookupSql('account', 'c.account_id')} AS acct_t,
+        ${ruleLookupSql('source', 'c.source')} AS src_t,
+        am.tier AS anc_t,
+        jv.level AS jv_level, jv.tier_model AS jv_model, jv.judge_version AS jv_version,
+        jv.judged_hash AS jv_hash, jv.judged_at AS jv_at
+      FROM cand c
+      LEFT JOIN conv_tier_m ct ON ct.id = c.conversation_id
+      LEFT JOIN fld_max fm ON fm.item_id = c.id
+      LEFT JOIN per_max pm ON pm.item_id = c.id
+      LEFT JOIN anc_max am ON am.id = c.parent_item_id
+      LEFT JOIN item_judge_verdicts jv
+        ON jv.item_id = c.id AND c.body_hash IS NOT NULL AND jv.judged_hash = c.body_hash
+    ),
+    own AS (
+      SELECT s.*,
+        CASE
+          WHEN s.conv_t IS NULL AND s.fld_t IS NULL AND s.per_t IS NULL THEN NULL
+          ELSE MAX(COALESCE(s.conv_t, -1), COALESCE(s.fld_t, -1), COALESCE(s.per_t, -1))
+        END AS grp_t
+      FROM scored s
+    ),
+    base AS (
+      SELECT o.*,
+        COALESCE(o.direct_t, o.grp_t, o.acct_t, o.src_t) AS own_tier,
+        CASE
+          WHEN o.direct_t IS NOT NULL THEN 'manual'
+          WHEN COALESCE(o.grp_t, o.acct_t, o.src_t) IS NOT NULL THEN 'owner_rule'
+          ELSE NULL
+        END AS own_source,
+        COALESCE(o.direct_t, o.grp_t, o.acct_t, o.src_t, o.jv_level, ${LEVEL_SECURE}) AS base_tier,
+        CASE
+          WHEN o.direct_t IS NOT NULL THEN 'manual'
+          WHEN COALESCE(o.grp_t, o.acct_t, o.src_t) IS NOT NULL THEN 'owner_rule'
+          WHEN o.jv_level IS NOT NULL THEN 'judge'
+          ELSE 'pending'
+        END AS base_source
+      FROM own o
     )
-    .all<TierRuleRow>(limits.TOTAL_MATCHING_CAP);
-  return buildRuleLookup(rows);
+    SELECT b._rowid, b.id, b.cur_tier, b.cur_tier_source,
+      b.own_tier, b.own_source, b.anc_t AS anc_tier,
+      CASE WHEN ${useAnc} THEN b.anc_t ELSE b.base_tier END AS eff_tier,
+      CASE WHEN ${useAnc} THEN 'owner_rule' ELSE b.base_source END AS eff_source,
+      CASE WHEN ${useJv} THEN b.jv_model ELSE NULL END AS tier_model,
+      CASE WHEN ${useJv} THEN b.jv_version ELSE NULL END AS judge_version,
+      CASE WHEN ${useJv} THEN b.jv_hash ELSE NULL END AS judged_hash,
+      CASE WHEN ${useJv} THEN b.jv_at ELSE NULL END AS judged_at
+    FROM base b
+    ORDER BY b._rowid ASC`;
 }
 
-function chainRuleCached(
-  db: SqliteDatabase,
-  table: 'conversations' | 'folders',
-  startId: string,
-  rules: ReadonlyMap<string, Level>,
-  cache: Map<string, Level | null>,
-): Level | null {
-  if (rules.size === 0) return null;
-  const hit = cache.get(startId);
-  if (hit !== undefined) return hit;
-  const pCol = table === 'conversations' ? 'parent_conversation_id' : 'parent_folder_id';
-  const parentSt = db.prepare(`SELECT ${pCol} AS pid FROM ${table} WHERE id = ?`, 'rule_parent');
-  const visited: string[] = [];
-  const seen = new Set<string>();
-  let cur: string | null = startId;
-  let found: Level | null = null;
-  while (cur !== null && !seen.has(cur)) {
-    seen.add(cur);
-    const cached = cache.get(cur);
-    if (cached !== undefined) {
-      found = cached;
-      break;
-    }
-    const direct = rules.get(cur);
-    visited.push(cur);
-    if (direct !== undefined) {
-      found = direct;
-      break;
-    }
-    cur = parentSt.get<{ pid: string | null }>(cur)?.pid ?? null;
-  }
-  for (const id of visited) cache.set(id, found);
-  return found;
+function overrideParams(override?: RuleOverride): readonly SqlParam[] {
+  return override ? [override.targetKind, override.targetId, override.tier] : ['', '', null];
 }
 
-function resolveParentItemRuleTierWithLookup(
+export function resolveItemTierSql(
   db: SqliteDatabase,
-  parentItemId: string | null,
-  lookup: RuleLookup,
-): Level | null {
-  if (!parentItemId || lookup.rules.item.size === 0) return null;
-  const hit = lookup.parentItemCache.get(parentItemId);
-  if (hit !== undefined) return hit;
-  const st = db.prepare('SELECT parent_item_id AS pid FROM items WHERE id = ?', 'rule_parent_item');
-  const seen = new Set<string>();
-  let cur: string | null = parentItemId;
-  let maxTier: Level | null = null;
-  while (cur !== null && !seen.has(cur)) {
-    seen.add(cur);
-    const direct = lookup.rules.item.get(cur);
-    if (direct !== undefined && (maxTier === null || direct > maxTier)) maxTier = direct;
-    cur = st.get<{ pid: string | null }>(cur)?.pid ?? null;
-  }
-  lookup.parentItemCache.set(parentItemId, maxTier);
-  return maxTier;
-}
+  input: SingleItemRuleInput,
+  override?: RuleOverride,
+): ResolvedItemRow {
+  const candSql =
+    "SELECT 0 AS _rowid, ? AS id, ? AS account_id, ? AS source, ? AS parent_item_id, ? AS conversation_id, ? AS sender_identity_id, ? AS body_hash, 0 AS cur_tier, 'pending' AS cur_tier_source";
+  const candParams: SqlParam[] = [
+    input.itemId,
+    input.accountId,
+    input.source,
+    input.parentItemId,
+    input.conversationId,
+    input.senderIdentityId,
+    input.bodyHash,
+  ];
 
-export function resolveParentItemRuleTier(
-  db: SqliteDatabase,
-  limits: Limits,
-  parentItemId: string | null,
-): Level | null {
-  if (!parentItemId) return null;
-  return resolveParentItemRuleTierWithLookup(db, parentItemId, loadRuleLookup(db, limits));
-}
-
-function resolveOwnRuleTierWithLookup(
-  db: SqliteDatabase,
-  lookup: RuleLookup,
-  ctx: Omit<ItemRuleContext, 'parentItemId' | 'bodyHash'>,
-): ResolvedRuleTier | null {
-  if (!lookup.hasAny) return null;
-  const itemTier = lookup.rules.item.get(ctx.itemId);
-  if (itemTier !== undefined) return { tier: itemTier, tierSource: 'manual' };
-  let maxGrp: Level | null = null;
-  const take = (t: Level | null): void => {
-    if (t !== null && (maxGrp === null || t > maxGrp)) maxGrp = t;
-  };
-  if (ctx.conversationId) {
-    take(
-      chainRuleCached(
-        db,
-        'conversations',
-        ctx.conversationId,
-        lookup.rules.conversation,
-        lookup.convCache,
-      ),
-    );
-  }
-  if (lookup.rules.folder.size > 0) {
-    for (const fid of ctx.folderIds) {
-      take(chainRuleCached(db, 'folders', fid, lookup.rules.folder, lookup.folderCache));
-    }
-  }
-  if (lookup.rules.person.size > 0) {
-    for (const pid of ctx.personIds) take(lookup.rules.person.get(pid) ?? null);
-    const senderPid =
-      ctx.senderPersonId !== undefined
-        ? ctx.senderPersonId
-        : ctx.senderIdentityId
-          ? (db
-              .prepare('SELECT person_id FROM identities WHERE id = ?', 'rule_sender')
-              .get<{ person_id: string }>(ctx.senderIdentityId)?.person_id ?? null)
-          : null;
-    if (senderPid) take(lookup.rules.person.get(senderPid) ?? null);
-  }
-  if (maxGrp !== null) return { tier: maxGrp, tierSource: 'owner_rule' };
-  const acct = lookup.rules.account.get(ctx.accountId);
-  if (acct !== undefined) return { tier: acct, tierSource: 'owner_rule' };
-  const src = lookup.rules.source.get(ctx.source);
-  return src !== undefined ? { tier: src, tierSource: 'owner_rule' } : null;
-}
-
-export function resolveOwnRuleTier(
-  db: SqliteDatabase,
-  limits: Limits,
-  ctx: Omit<ItemRuleContext, 'parentItemId' | 'bodyHash'>,
-): ResolvedRuleTier | null {
-  return resolveOwnRuleTierWithLookup(db, loadRuleLookup(db, limits), ctx);
-}
-
-export function resolveEffectiveTierWithLookup(
-  db: SqliteDatabase,
-  lookup: RuleLookup,
-  ctx: ItemRuleContext,
-): ResolvedEffectiveTier {
-  const own = resolveOwnRuleTierWithLookup(db, lookup, ctx);
-  let base: ResolvedEffectiveTier;
-  if (own) {
-    base = { tier: own.tier, tierSource: own.tierSource, ...NULL_VERDICT };
+  let foldersSql: string;
+  let folderParams: SqlParam[];
+  if (input.folders.kind === 'none') {
+    foldersSql = 'SELECT NULL AS item_id, NULL AS folder_id WHERE 0';
+    folderParams = [];
+  } else if (input.folders.kind === 'table') {
+    foldersSql = 'SELECT ? AS item_id, folder_id FROM item_folders WHERE item_id = ?';
+    folderParams = [input.itemId, input.folders.itemId];
   } else {
-    const v =
-      ctx.bodyHash !== null
-        ? db
-            .prepare(
-              'SELECT level, judge_version, tier_model, judged_hash, judged_at ' +
-                'FROM item_judge_verdicts WHERE item_id = ? AND judged_hash = ?',
-              'rule_verdict',
-            )
-            .get<VerdictRow>(ctx.itemId, ctx.bodyHash)
-        : undefined;
-    base = v
-      ? {
-          tier: Number(v.level) as Level,
-          tierSource: 'judge',
-          tierModel: v.tier_model,
-          judgeVersion: v.judge_version,
-          judgedHash: v.judged_hash,
-          judgedAt: v.judged_at,
-        }
-      : { tier: LEVEL_SECURE, tierSource: 'pending', ...NULL_VERDICT };
+    foldersSql = 'SELECT ? AS item_id, value AS folder_id FROM json_each(?)';
+    folderParams = [input.itemId, JSON.stringify(input.folders.ids)];
   }
-  if (!ctx.parentItemId) return base;
-  const pTier = resolveParentItemRuleTierWithLookup(db, ctx.parentItemId, lookup);
-  if (
-    pTier !== null &&
-    (pTier > base.tier || (base.tierSource === 'pending' && pTier >= base.tier))
-  ) {
-    return { tier: pTier, tierSource: 'owner_rule', ...NULL_VERDICT };
+
+  let peopleSql: string;
+  let peopleParams: SqlParam[];
+  if (input.people.kind === 'table') {
+    peopleSql = 'SELECT ? AS item_id, person_id FROM item_people WHERE item_id = ?';
+    peopleParams = [input.itemId, input.people.itemId];
+  } else {
+    const p = input.people;
+    const baseSql = 'SELECT ? AS item_id, value AS person_id FROM json_each(?)';
+    const baseParams: SqlParam[] = [input.itemId, JSON.stringify(p.ids)];
+    if (p.inheritParentId && (p.inheritSender || p.inheritRecipient)) {
+      peopleSql =
+        `${baseSql} UNION SELECT ? AS item_id, person_id FROM item_people ` +
+        "WHERE item_id = ? AND ((? = 1 AND role = 'sender') OR (? = 1 AND role = 'recipient'))";
+      peopleParams = [
+        ...baseParams,
+        input.itemId,
+        p.inheritParentId,
+        p.inheritSender ? 1 : 0,
+        p.inheritRecipient ? 1 : 0,
+      ];
+    } else {
+      peopleSql = baseSql;
+      peopleParams = baseParams;
+    }
   }
-  return base;
+
+  const sql = buildResolverSql(candSql, foldersSql, peopleSql);
+  return db
+    .prepare(sql, 'rule_resolve_one')
+    .get<ResolvedItemRow>(
+      ...overrideParams(override),
+      ...candParams,
+      ...folderParams,
+      ...peopleParams,
+    )!;
 }
 
-export function resolveEffectiveTierForItem(
+export function walkResolvedCandidates(
   db: SqliteDatabase,
   limits: Limits,
-  ctx: ItemRuleContext,
-): ResolvedEffectiveTier {
-  return resolveEffectiveTierWithLookup(db, loadRuleLookup(db, limits), ctx);
+  whereSql: string,
+  whereParams: readonly SqlParam[],
+  stmtName: string,
+  visit: (rows: readonly ResolvedItemRow[]) => boolean | void,
+  override?: RuleOverride,
+): void {
+  const candSql = `SELECT items.rowid AS _rowid, items.id, items.account_id, items.source,
+      items.parent_item_id, items.conversation_id, items.sender_identity_id, items.body_hash,
+      items.tier AS cur_tier, items.tier_source AS cur_tier_source
+    FROM items
+    WHERE items.status = 'live' AND items.tier != ${LEVEL_SECRET}
+      AND items.tier_source != 'secret_screen' AND (${whereSql}) AND items.rowid > ?
+    ORDER BY items.rowid ASC
+    LIMIT ?`;
+  const sql = buildResolverSql(
+    candSql,
+    'SELECT ifd.item_id, ifd.folder_id FROM item_folders ifd JOIN cand c ON c.id = ifd.item_id',
+    'SELECT ip.item_id, ip.person_id FROM item_people ip JOIN cand c ON c.id = ip.item_id',
+  );
+  const sim = overrideParams(override);
+  const stmt = db.prepare(sql, stmtName);
+  walkKeysetPages<ResolvedItemRow>(
+    stmt,
+    limits.STORE_PAGE_ROWS,
+    0,
+    (last) => Number(last._rowid),
+    (cursor, lim) => [...sim, ...whereParams, cursor, lim],
+    visit,
+  );
 }

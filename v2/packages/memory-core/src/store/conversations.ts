@@ -1,12 +1,11 @@
-// Single conversation external_id/alias resolver and atomic conversation join (L0 Amendment 18).
+// Single conversation external_id/alias resolver and atomic conversation join
+// (L0 Amendments 18, 32 & 33).
 
 import { randomUUID } from 'node:crypto';
 import type { UpsertConversationInput } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import type { Conversation } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { parseJsonObject } from './helpers.ts';
-import { hasTable } from './migrate.ts';
 import { recomputeConversationSubtree } from './rules.ts';
 
 export interface ResolvedConversation {
@@ -14,48 +13,35 @@ export interface ResolvedConversation {
   readonly viaAlias: boolean;
 }
 
-/** Sole resolver of `(account_id, external_id)` across canonical ids and recorded aliases. */
+/** Sole resolver of `(account_id, external_id)` across canonical ids and aliases; reads one row. */
 export function resolveConversationByExternalId(
   db: SqliteDatabase,
   accountId: string,
   externalId: string,
 ): ResolvedConversation | null {
-  const direct = db
+  const row = db
     .prepare(
-      'SELECT * FROM conversations WHERE account_id = ? AND external_id = ?',
-      'conv_res_direct',
-    )
-    .get<Conversation>(accountId, externalId);
-  if (direct) return { conversation: direct, viaAlias: false };
-  if (!hasTable(db, 'conversation_aliases')) return null;
-  const aliased = db
-    .prepare(
-      `SELECT c.*
+      `SELECT c.*, 0 AS _via_alias
+       FROM conversations c
+       WHERE c.account_id = ? AND c.external_id = ?
+       UNION ALL
+       SELECT c.*, 1 AS _via_alias
        FROM conversation_aliases ca
        JOIN conversations c ON c.id = ca.conversation_id
-       WHERE ca.account_id = ? AND ca.external_id = ?`,
-      'conv_res_alias',
+       WHERE ca.account_id = ? AND ca.external_id = ?
+       ORDER BY _via_alias DESC
+       LIMIT 1`,
+      'conv_res_one',
     )
-    .get<Conversation>(accountId, externalId);
-  return aliased ? { conversation: aliased, viaAlias: true } : null;
-}
-
-function mergeParticipantsJson(stayRaw: string, goRaw: string): string | null {
-  const goObj = parseJsonObject(goRaw);
-  const goParts = goObj.participants;
-  if (!Array.isArray(goParts) || goParts.length === 0) return null;
-  const stayObj = parseJsonObject(stayRaw);
-  const stayParts = Array.isArray(stayObj.participants) ? stayObj.participants : [];
-  const seen = new Set(stayParts.map((p) => JSON.stringify(p)));
-  const merged = [...stayParts];
-  for (const part of goParts) {
-    const key = JSON.stringify(part);
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(part);
-    }
-  }
-  return JSON.stringify({ ...stayObj, participants: merged });
+    .get<Conversation & { readonly _via_alias: number }>(
+      accountId,
+      externalId,
+      accountId,
+      externalId,
+    );
+  if (!row) return null;
+  const { _via_alias, ...conversation } = row;
+  return { conversation, viaAlias: Number(_via_alias) === 1 };
 }
 
 function mergeConversationRules(
@@ -163,15 +149,6 @@ function joinConversationInto(
       'conv_join_last_at',
     ).run(go.last_item_at, go.last_item_at, stay.id);
   }
-  let nextMetaJson = stay.metadata_json;
-  const mergedMeta = mergeParticipantsJson(stay.metadata_json, go.metadata_json);
-  if (mergedMeta !== null) {
-    nextMetaJson = mergedMeta;
-    db.prepare('UPDATE conversations SET metadata_json = ? WHERE id = ?', 'conv_join_meta').run(
-      mergedMeta,
-      stay.id,
-    );
-  }
 
   db.prepare(
     'UPDATE conversation_aliases SET conversation_id = ? WHERE conversation_id = ?',
@@ -186,7 +163,6 @@ function joinConversationInto(
     ...stay,
     parent_conversation_id: nextParent,
     last_item_at: nextLastItemAt,
-    metadata_json: nextMetaJson,
   };
 }
 
@@ -237,12 +213,13 @@ export function applyUpsertConversation(
         stay = primary.conversation;
       }
     } else if (primary) {
+      const hasTitle = input.title.trim().length > 0 ? 1 : 0;
       stay = db
         .prepare(
           `UPDATE conversations SET
              parent_conversation_id = CASE WHEN ? = 1 THEN ? ELSE parent_conversation_id END,
              kind = ?,
-             title = ?,
+             title = CASE WHEN ? = 1 THEN ? ELSE title END,
              last_item_at = CASE WHEN ? = 1 THEN ? ELSE last_item_at END,
              metadata_json = COALESCE(?, metadata_json)
            WHERE id = ? RETURNING *`,
@@ -252,6 +229,7 @@ export function applyUpsertConversation(
           input.parent_conversation_id !== undefined ? 1 : 0,
           input.parent_conversation_id ?? null,
           input.kind,
+          hasTitle,
           input.title,
           input.last_item_at !== undefined ? 1 : 0,
           input.last_item_at ?? null,
@@ -286,7 +264,7 @@ export function applyUpsertConversation(
       recomputeConversationSubtree(db, limits, stay.id, now);
     }
 
-    if (aliases.length > 0 && hasTable(db, 'conversation_aliases')) {
+    if (aliases.length > 0) {
       const insAlias = db.prepare(
         'INSERT OR REPLACE INTO conversation_aliases(account_id, external_id, conversation_id) VALUES (?, ?, ?)',
         'conv_alias_ins',

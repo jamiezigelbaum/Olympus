@@ -94,52 +94,32 @@ storeTest('joining a live alias preserves every item and every address', async (
   }
 });
 
-for (const aliasCount of [2, 3, 4, 5]) {
-  storeTest(
-    `joining ${aliasCount} aliases folds every participant into the surviving chat`,
-    async (store) => {
-      const owner = await account(store);
-      const externalId = 'survivor';
-      const shared = { id: 'shared', name: 'Shared participant' };
-      const staying = { id: 'staying', name: 'Staying participant' };
-      const input = {
-        account_id: owner.id,
-        external_id: externalId,
-        kind: 'group',
-        title: 'Survivor',
-      } as const;
-      const primary = await store.upsertConversation({
-        ...input,
-        metadata_json: JSON.stringify({ participants: [staying, shared] }),
-      });
-      const aliases = Array.from({ length: aliasCount }, (_, index) => ({
-        id: `alias-${index}`,
-        name: `Participant ${index}`,
-      }));
-      for (const participant of aliases) {
-        await store.upsertConversation({
-          ...input,
-          external_id: participant.id,
-          metadata_json: JSON.stringify({ participants: [participant, shared] }),
-        });
-      }
-      const joined = await store.upsertConversation({
-        ...input,
-        alias_external_ids: aliases.map(({ id }) => id).reverse(),
-      });
-      assert.equal(joined.id, primary.id);
-      // Readdress through an alias to check persisted metadata as well as the write receipt.
-      const reloaded = await address(store, owner.id, aliases[0]!.id);
-      assert.equal(reloaded.id, primary.id);
-      const sorted = (participants: typeof aliases) =>
-        [...participants].sort((a, b) => a.id.localeCompare(b.id));
-      const expected = sorted([staying, shared, ...aliases]);
-      assert.deepEqual(
-        [joined, reloaded].map(({ metadata_json }) =>
-          sorted(JSON.parse(metadata_json).participants),
-        ),
-        [expected, expected],
-      );
-    },
-  );
-}
+storeTest('joining a live alias leaves the surviving chat metadata unchanged', async (store) => {
+  const owner = await account(store);
+  const stayMeta = JSON.stringify({ topic: 'staying' });
+  const goMeta = JSON.stringify({ topic: 'going', extra: true });
+  const primary = await store.upsertConversation({
+    account_id: owner.id,
+    external_id: 'survivor',
+    kind: 'group',
+    title: 'Survivor',
+    metadata_json: stayMeta,
+  });
+  await store.upsertConversation({
+    account_id: owner.id,
+    external_id: 'absorbed',
+    kind: 'group',
+    title: 'Absorbed',
+    metadata_json: goMeta,
+  });
+  const joined = await store.upsertConversation({
+    account_id: owner.id,
+    external_id: 'survivor',
+    alias_external_ids: ['absorbed'],
+    kind: 'group',
+    title: 'Survivor',
+  });
+  assert.equal(joined.id, primary.id);
+  assert.equal(joined.metadata_json, stayMeta);
+  assert.equal((await store.findConversation(owner.id, 'absorbed'))?.metadata_json, stayMeta);
+});

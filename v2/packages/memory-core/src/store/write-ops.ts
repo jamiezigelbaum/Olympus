@@ -22,7 +22,9 @@ import {
 } from '../types.ts';
 import {
   deleteChunksForItem,
+  makeItemSecret,
   purgeDerivedForItem,
+  resolveChunkMediaPaths,
   writeChunksForItem,
   type ChunkAnchor,
 } from './chunks.ts';
@@ -38,12 +40,14 @@ WHERE id = ?`;
 
 export function writeEditExisting(
   db: SqliteDatabase,
+  dataDir: string,
   limits: Limits,
   secretScreen: SecretScreen,
   ex: DbItemRow,
   input: UpsertItemInput,
   now: number,
 ): UpsertItemResult {
+  resolveChunkMediaPaths(dataDir, input.chunks);
   const candBody = input.body_text !== undefined ? input.body_text : ex.body_text;
   const bodyHash =
     input.body_hash !== undefined
@@ -55,30 +59,22 @@ export function writeEditExisting(
         : ex.body_hash;
   const bodyChanged = ex.body_hash !== bodyHash;
   const rawMeta = JSON.stringify({ ...parseJsonObject(ex.metadata_json), edited_at: now });
-  const folderIds = db
-    .prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'write_f')
-    .all<{ folder_id: string }>(limits.TOTAL_MATCHING_CAP, ex.id)
-    .map((r) => r.folder_id);
-  const personIds = db
-    .prepare('SELECT person_id FROM item_people WHERE item_id = ?', 'write_p')
-    .all<{ person_id: string }>(limits.TOTAL_MATCHING_CAP, ex.id)
-    .map((r) => r.person_id);
 
   const resolved = resolveWriteTier({
     db,
-    limits,
     secretScreen,
     kind: 'upsert',
     input,
     ex,
+    status: ex.status,
     itemId: ex.id,
     accountId: ex.account_id,
     source: ex.source,
     parentItemId: ex.parent_item_id,
     convId: ex.conversation_id,
     senderId: ex.sender_identity_id,
-    folderIds,
-    personIds,
+    folders: { kind: 'table', itemId: ex.id },
+    people: { kind: 'table', itemId: ex.id },
     rawTitle: ex.title,
     rawMeta,
     candBody,
@@ -111,7 +107,6 @@ export function writeEditExisting(
 
   let chunksReplaced = false;
   let purgedDerived = false;
-  const releasedSet = new Set<string>();
   const anchor: ChunkAnchor = {
     id: ex.id,
     account_id: ex.account_id,
@@ -123,25 +118,17 @@ export function writeEditExisting(
   };
 
   if (ex.status !== 'live' || resolved.tier === LEVEL_SECRET) {
-    const purged = purgeDerivedForItem(db, limits, ex.id);
-    purgedDerived =
-      purged.hadChunks || Boolean(input.chunks?.length) || resolved.tier === LEVEL_SECRET;
-    for (const sha of purged.released) releasedSet.add(sha);
+    const hadChunks = purgeDerivedForItem(db, ex.id);
+    purgedDerived = hadChunks || Boolean(input.chunks?.length) || resolved.tier === LEVEL_SECRET;
   } else if (input.chunks !== undefined) {
-    if (bodyChanged) {
-      const del = deleteChunksForItem(db, limits, ex.id);
-      for (const sha of del.released) releasedSet.add(sha);
-    }
-    const writeRes = writeChunksForItem(db, limits, anchor, input.chunks, now);
+    if (bodyChanged) deleteChunksForItem(db, ex.id);
+    const writeRes = writeChunksForItem(db, dataDir, limits, anchor, input.chunks, now);
     if (!writeRes.applied) {
       throw new Error(`Chunk write refused: ${writeRes.reason ?? 'member_not_eligible'}`);
     }
-    for (const sha of writeRes.released) releasedSet.add(sha);
     chunksReplaced = true;
   } else {
-    const del = deleteChunksForItem(db, limits, ex.id);
-    purgedDerived = del.hadChunks;
-    for (const sha of del.released) releasedSet.add(sha);
+    purgedDerived = deleteChunksForItem(db, ex.id);
   }
 
   return {
@@ -156,7 +143,6 @@ export function writeEditExisting(
     body_changed: bodyChanged,
     chunks_replaced: chunksReplaced,
     purged_derived: purgedDerived,
-    released_media_sha256s: [...releasedSet],
     original: originalKindFromRaw(nextOriginalJson),
   };
 }
@@ -210,9 +196,11 @@ export function handleVerdict(
 
 export function handleReplaceChunks(
   db: SqliteDatabase,
+  dataDir: string,
   limits: Limits,
   input: ReplaceChunksInput,
 ): ReplaceChunksResult {
+  resolveChunkMediaPaths(dataDir, input.chunks);
   const ex = db
     .prepare(
       'SELECT id, account_id, conversation_id, status, tier, body_hash, body_text FROM items WHERE id = ?',
@@ -220,21 +208,20 @@ export function handleReplaceChunks(
     )
     .get<ChunkAnchor>(input.item_id);
   if (!ex || ex.status !== 'live' || Number(ex.tier) === LEVEL_SECRET) {
-    return { applied: false, reason: 'member_not_eligible', released_media_sha256s: [] };
+    return { applied: false, reason: 'member_not_eligible' };
   }
   if (ex.body_hash !== input.expected_body_hash) {
-    return { applied: false, reason: 'stale_body', released_media_sha256s: [] };
+    return { applied: false, reason: 'stale_body' };
   }
-  const written = writeChunksForItem(db, limits, ex, input.chunks, Date.now());
+  const written = writeChunksForItem(db, dataDir, limits, ex, input.chunks, Date.now());
   if (!written.applied) {
-    return { applied: false, reason: written.reason, released_media_sha256s: [] };
+    return { applied: false, reason: written.reason };
   }
-  return { applied: true, released_media_sha256s: written.released };
+  return { applied: true };
 }
 
 export function handleRescreen(
   db: SqliteDatabase,
-  limits: Limits,
   secretScreen: SecretScreen,
   itemId: string,
 ): RescreenItemResult {
@@ -248,7 +235,6 @@ export function handleRescreen(
       screened_hash: ex?.screened_hash ?? null,
       secret_detected: false,
       purged_derived: false,
-      released_media_sha256s: [],
     };
   }
   const now = Date.now();
@@ -259,21 +245,14 @@ export function handleRescreen(
     metadata: parseJsonObject(ex.metadata_json),
   });
   if (scr.secret_detected) {
-    db.prepare(
-      `UPDATE items SET tier = ${LEVEL_SECRET}, tier_source = 'secret_screen',
-         body_text = NULL, body_chars = 0, title = ?, metadata_json = ?, screened_hash = ?,
-         tier_model = NULL, judge_version = NULL, judged_hash = NULL, judged_at = NULL,
-         updated_at = ?, original = NULL
-       WHERE id = ?`,
-      'rescreen_hit',
-    ).run(
-      scr.masked_title,
-      scr.masked_metadata ? JSON.stringify(scr.masked_metadata) : '{}',
-      nextScreened,
+    makeItemSecret(db, {
+      itemId: ex.id,
+      tierSource: 'secret_screen',
+      title: scr.masked_title,
+      metaJson: scr.masked_metadata ? JSON.stringify(scr.masked_metadata) : '{}',
+      screenedHash: nextScreened,
       now,
-      ex.id,
-    );
-    const purged = purgeDerivedForItem(db, limits, ex.id);
+    });
     return {
       applied: true,
       item_id: ex.id,
@@ -282,7 +261,6 @@ export function handleRescreen(
       screened_hash: nextScreened,
       secret_detected: true,
       purged_derived: true,
-      released_media_sha256s: purged.released,
     };
   }
   db.prepare(
@@ -301,6 +279,5 @@ export function handleRescreen(
     screened_hash: nextScreened,
     secret_detected: false,
     purged_derived: false,
-    released_media_sha256s: [],
   };
 }

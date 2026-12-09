@@ -150,7 +150,11 @@ const seeds = {
     }
 
     return async () => {
-      assert.deepEqual(await store.settleJournal(), { clear_owed_since: null, originals_owed: 0 });
+      assert.deepEqual(await store.settleJournal(), {
+        clear_owed_since: null,
+        originals_owed: 0,
+        media_owed: 0,
+      });
       return async () => {
         assert.deepEqual(paths.filter(existsSync), [], 'all owed local files were removed');
       };

@@ -1,38 +1,12 @@
-// Strong/weak identity keys and atomic `joinPeople` (L0 Amendment 25, part B).
+// Strong/weak identity keys and atomic `joinPeople` (L0 Amendment 25, part B; rulings-1213 §2, §5).
 
 import { randomUUID } from 'node:crypto';
 import type { IdentityKey, JoinPeopleResult, UpsertIdentityInput } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
-import {
-  LEVEL_PRIVATE,
-  LEVEL_RESERVED_LOCAL,
-  LEVEL_SECRET,
-  LEVEL_SECURE,
-  isStrongIdentityKind,
-  type Identity,
-  type Level,
-  type OwnerRule,
-} from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
+import { LEVEL_PRIVATE, isStrongIdentityKind, type Identity } from '../types.ts';
+import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
 import { mapIdentity } from './helpers.ts';
 import { recomputeByWhere, targetSelector } from './rules.ts';
-
-const TIER_RANK_ORDER: readonly (Level | null)[] = [
-  LEVEL_PRIVATE,
-  null,
-  LEVEL_SECURE,
-  LEVEL_RESERVED_LOCAL,
-  LEVEL_SECRET,
-];
-
-function tierRuleRank(tier: Level | null): number {
-  return TIER_RANK_ORDER.indexOf(tier);
-}
-
-function tierOf(rule: OwnerRule | null): Level | null {
-  if (!rule || rule.tier === null) return null;
-  return Number(rule.tier) as Level;
-}
 
 export function findIdentityRowByKey(
   db: SqliteDatabase,
@@ -141,6 +115,9 @@ function replacePersonIdInJsonValue(
   return { next: value, changed: false };
 }
 
+const RANK_SQL = (col: string): string =>
+  `CASE WHEN ${col} IS NULL THEN 1 WHEN ${col} = ${LEVEL_PRIVATE} THEN 0 ELSE ${col} END`;
+
 function mergePersonRules(
   db: SqliteDatabase,
   limits: Limits,
@@ -148,88 +125,100 @@ function mergePersonRules(
   intoPersonId: string,
   now: number,
 ): void {
-  const fromRules = db
-    .prepare(
-      "SELECT * FROM owner_rules WHERE target_kind = 'person' AND target_id = ?",
-      'join_p_rules_from',
-    )
-    .all<OwnerRule>(limits.TOTAL_MATCHING_CAP, fromPersonId);
-  const intoTierRule =
-    db
-      .prepare(
-        "SELECT * FROM owner_rules WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'",
-        'join_p_tier_into',
-      )
-      .get<OwnerRule>(intoPersonId) ?? null;
-  const fromTierRule = fromRules.find((r) => r.rule_kind === 'tier') ?? null;
+  // 1. If `from` has no tier rule and `into` has a Private rule, no-rule (rank 1) wins over Private (0).
+  db.prepare(
+    `DELETE FROM owner_rules
+     WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'
+       AND tier = ${LEVEL_PRIVATE}
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules f
+         WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'
+       )`,
+    'join_p_tier_drop_priv',
+  ).run(intoPersonId, fromPersonId);
 
-  const delRule = db.prepare('DELETE FROM owner_rules WHERE id = ?', 'join_p_rule_del');
-  const moveRule = db.prepare(
-    'UPDATE owner_rules SET target_id = ?, updated_at = ? WHERE id = ?',
-    'join_p_rule_move',
+  // 2. If both have a tier rule and `from` outranks `into`, raise `into` from `from`.
+  db.prepare(
+    `UPDATE owner_rules
+     SET tier = (SELECT f.tier FROM owner_rules f
+                 WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'),
+         value_json = (SELECT f.value_json FROM owner_rules f
+                       WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'),
+         source_origin = (SELECT f.source_origin FROM owner_rules f
+                          WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'),
+         updated_at = ?
+     WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'
+       AND EXISTS (
+         SELECT 1 FROM owner_rules f
+         WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'
+           AND ${RANK_SQL('f.tier')} > ${RANK_SQL('owner_rules.tier')}
+       )`,
+    'join_p_tier_raise',
+  ).run(fromPersonId, fromPersonId, fromPersonId, now, intoPersonId, fromPersonId);
+
+  // 3. If only `from` has a tier rule and it outranks no-rule (> Private), move it to `into`.
+  db.prepare(
+    `UPDATE owner_rules SET target_id = ?, updated_at = ?
+     WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'
+       AND tier IS NOT NULL AND tier > ${LEVEL_PRIVATE}
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules s
+         WHERE s.target_kind = 'person' AND s.target_id = ? AND s.rule_kind = 'tier'
+       )`,
+    'join_p_tier_move',
+  ).run(intoPersonId, now, fromPersonId, intoPersonId);
+
+  // 4. Move non-tier person rules when `into` does not already hold that `rule_kind`.
+  db.prepare(
+    `UPDATE owner_rules SET target_id = ?, updated_at = ?
+     WHERE target_kind = 'person' AND target_id = ? AND rule_kind != 'tier'
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules s
+         WHERE s.target_kind = 'person' AND s.target_id = ? AND s.rule_kind = owner_rules.rule_kind
+       )`,
+    'join_p_other_move',
+  ).run(intoPersonId, now, fromPersonId, intoPersonId);
+
+  // 5. Remove any remaining rules targeting `fromPersonId`.
+  db.prepare(
+    "DELETE FROM owner_rules WHERE target_kind = 'person' AND target_id = ?",
+    'join_p_rule_del',
+  ).run(fromPersonId);
+
+  // 6. Rewrite references to `fromPersonId` inside `person_about` / `person_correction` in pages.
+  const pageStmt = db.prepare(
+    `SELECT rowid AS _rowid, id, value_json FROM owner_rules
+     WHERE rule_kind IN ('person_about','person_correction')
+       AND INSTR(value_json, ?) > 0
+       AND rowid > ?
+     ORDER BY rowid ASC
+     LIMIT ?`,
+    'join_p_rules_embedded_page',
   );
-  const raiseRule = db.prepare(
-    'UPDATE owner_rules SET tier = ?, value_json = ?, source_origin = ?, updated_at = ? WHERE id = ?',
-    'join_p_rule_raise',
-  );
-
-  // Merge tier rules monotonically: rank(Private)=0 < rank(null)=1 < rank(Secure)=2 < Reserved < Secret.
-  const fromRank = tierRuleRank(tierOf(fromTierRule));
-  const intoRank = tierRuleRank(tierOf(intoTierRule));
-  const nullRank = tierRuleRank(null);
-  if (fromTierRule && intoTierRule) {
-    if (fromRank > intoRank) {
-      raiseRule.run(
-        fromTierRule.tier,
-        fromTierRule.value_json,
-        fromTierRule.source_origin,
-        now,
-        intoTierRule.id,
-      );
-    }
-    delRule.run(fromTierRule.id);
-  } else if (fromTierRule) {
-    if (fromRank > nullRank) moveRule.run(intoPersonId, now, fromTierRule.id);
-    else delRule.run(fromTierRule.id);
-  } else if (intoTierRule && intoRank < nullRank) {
-    delRule.run(intoTierRule.id);
-  }
-
-  // Merge non-tier rules targeting `fromPersonId`.
-  const findIntoOther = db.prepare(
-    "SELECT id FROM owner_rules WHERE target_kind = 'person' AND target_id = ? AND rule_kind = ?",
-    'join_p_rule_into_kind',
-  );
-  for (const r of fromRules) {
-    if (r.rule_kind === 'tier') continue;
-    const existing = findIntoOther.get<{ id: string }>(intoPersonId, r.rule_kind);
-    if (existing) delRule.run(r.id);
-    else moveRule.run(intoPersonId, now, r.id);
-  }
-
-  // Rewrite references to `fromPersonId` inside `person_about` and `person_correction` value_json.
-  const embeddedRules = db
-    .prepare(
-      "SELECT id, value_json FROM owner_rules WHERE rule_kind IN ('person_about','person_correction')",
-      'join_p_rules_embedded',
-    )
-    .all<{ id: string; value_json: string }>(limits.TOTAL_MATCHING_CAP);
   const updVal = db.prepare(
     'UPDATE owner_rules SET value_json = ?, updated_at = ? WHERE id = ?',
     'join_p_rule_val',
   );
-  for (const r of embeddedRules) {
-    if (!r.value_json.includes(fromPersonId)) continue;
-    try {
-      const parsed = JSON.parse(r.value_json) as unknown;
-      const rewritten = replacePersonIdInJsonValue(parsed, fromPersonId, intoPersonId);
-      if (rewritten.changed) {
-        updVal.run(JSON.stringify(rewritten.next), now, r.id);
+  walkKeysetPages<{ _rowid: number | bigint; id: string; value_json: string }>(
+    pageStmt,
+    limits.STORE_PAGE_ROWS,
+    0,
+    (last) => Number(last._rowid),
+    (cursor, lim) => [fromPersonId, cursor, lim],
+    (rows) => {
+      for (const r of rows) {
+        try {
+          const parsed = JSON.parse(r.value_json) as unknown;
+          const rewritten = replacePersonIdInJsonValue(parsed, fromPersonId, intoPersonId);
+          if (rewritten.changed) {
+            updVal.run(JSON.stringify(rewritten.next), now, r.id);
+          }
+        } catch {
+          // Leave unparseable JSON untouched.
+        }
       }
-    } catch {
-      // Leave unparseable JSON untouched.
-    }
-  }
+    },
+  );
 }
 
 export function applyJoinPeople(

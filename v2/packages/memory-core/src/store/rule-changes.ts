@@ -1,9 +1,8 @@
-// Atomic owner-rule change evaluation and application (L0 Amendment 24, part C).
+// Atomic owner-rule change evaluation and application (L0 Amendment 24, part C; rulings-1213 §5).
 // `checkOwnerRuleChange` performs pure reads only; `applyOwnerRuleChangeTx` runs the exact
 // same check and (when permitted) the mutation + item recomputation + changes row in one
 // `BEGIN IMMEDIATE` transaction, writing zero bytes when returning `needs_tap` or `not_found`.
 
-import { randomUUID } from 'node:crypto';
 import type {
   ApplyOwnerRuleChangeResult,
   OwnerRuleChange,
@@ -25,18 +24,14 @@ import {
   type OwnerRuleTargetKind,
 } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { parseStringArrayJson } from './helpers.ts';
-import {
-  buildRuleLookup,
-  resolveEffectiveTierWithLookup,
-  type TierRuleRow,
-} from './rule-resolver.ts';
+import { walkResolvedCandidates, type RuleOverride } from './rule-resolver.ts';
 import {
   parseRuleSnapshot,
   recomputeByWhere,
   recordRuleChangeRow,
+  restoreRuleRow,
   targetSelector,
-  walkCandidateItems,
+  upsertRuleRow,
 } from './rules.ts';
 
 export interface ApplyOwnerRuleChangeOpts {
@@ -93,16 +88,6 @@ function validateUpsertRuleInput(input: UpsertOwnerRuleInput): void {
   }
 }
 
-type TierMutation =
-  | { readonly op: 'none' }
-  | { readonly op: 'delete'; readonly ruleId: string }
-  | {
-      readonly op: 'set';
-      readonly targetKind: OwnerRuleTargetKind;
-      readonly targetId: string;
-      readonly tier: Level | null;
-    };
-
 interface PlannedChangeBase {
   readonly found: true;
   readonly targetKind: OwnerRuleTargetKind;
@@ -110,7 +95,7 @@ interface PlannedChangeBase {
   readonly ruleKind: OwnerRuleKind;
   readonly beforeTier: Level | null;
   readonly afterTier: Level | null;
-  readonly mutation: TierMutation;
+  readonly override: RuleOverride | null;
 }
 
 type PlannedChange =
@@ -188,15 +173,14 @@ function planOwnerRuleChange(db: SqliteDatabase, change: OwnerRuleChange): Plann
       ruleKind: change.rule.rule_kind,
       beforeTier: tierOf(prevRule),
       afterTier,
-      mutation:
+      override:
         change.rule.rule_kind === 'tier'
           ? {
-              op: 'set',
               targetKind: change.rule.target_kind,
               targetId: change.rule.target_id,
               tier: afterTier,
             }
-          : { op: 'none' },
+          : null,
     };
   }
 
@@ -214,8 +198,10 @@ function planOwnerRuleChange(db: SqliteDatabase, change: OwnerRuleChange): Plann
       ruleKind: existing.rule_kind,
       beforeTier: tierOf(existing),
       afterTier: null,
-      mutation:
-        existing.rule_kind === 'tier' ? { op: 'delete', ruleId: existing.id } : { op: 'none' },
+      override:
+        existing.rule_kind === 'tier'
+          ? { targetKind: existing.target_kind, targetId: existing.target_id, tier: null }
+          : null,
     };
   }
 
@@ -238,17 +224,7 @@ function planOwnerRuleChange(db: SqliteDatabase, change: OwnerRuleChange): Plann
         ? null
         : currentRule
       : origBefore;
-  const mutation: TierMutation =
-    targetRule.rule_kind !== 'tier'
-      ? { op: 'none' }
-      : origBefore === null
-        ? { op: 'delete', ruleId: removeId }
-        : {
-            op: 'set',
-            targetKind: origBefore.target_kind,
-            targetId: origBefore.target_id,
-            tier: tierOf(origBefore),
-          };
+  const afterTier = tierOf(afterRule);
   return {
     found: true,
     kind: 'undo',
@@ -260,71 +236,40 @@ function planOwnerRuleChange(db: SqliteDatabase, change: OwnerRuleChange): Plann
     targetId: targetRule.target_id,
     ruleKind: targetRule.rule_kind,
     beforeTier: tierOf(currentRule),
-    afterTier: tierOf(afterRule),
-    mutation,
+    afterTier,
+    override:
+      targetRule.rule_kind === 'tier'
+        ? {
+            targetKind: targetRule.target_kind,
+            targetId: targetRule.target_id,
+            tier: afterTier,
+          }
+        : null,
   };
-}
-
-function wouldAnyItemLower(
-  db: SqliteDatabase,
-  limits: Limits,
-  targetKind: OwnerRuleTargetKind,
-  targetId: string,
-  mutation: TierMutation,
-): boolean {
-  if (mutation.op === 'none') return false;
-  const activeRows = db
-    .prepare(
-      'SELECT id, target_kind, target_id, tier FROM owner_rules ' +
-        "WHERE rule_kind = 'tier' AND tier IS NOT NULL",
-      'rc_sim_rules',
-    )
-    .all<TierRuleRow>(limits.TOTAL_MATCHING_CAP);
-  let simulated: TierRuleRow[];
-  if (mutation.op === 'delete') {
-    simulated = activeRows.filter((r) => r.id !== mutation.ruleId);
-  } else {
-    simulated = activeRows.filter(
-      (r) => !(r.target_kind === mutation.targetKind && r.target_id === mutation.targetId),
-    );
-    if (mutation.tier !== null) {
-      simulated.push({
-        target_kind: mutation.targetKind,
-        target_id: mutation.targetId,
-        tier: mutation.tier,
-      });
-    }
-  }
-  const afterLookup = buildRuleLookup(simulated);
-  const sel = targetSelector(targetKind, targetId);
-  let lowers = false;
-  walkCandidateItems(db, limits, afterLookup, sel.sql, sel.params, 'rc_sim_rows', (rows) => {
-    for (const r of rows) {
-      const next = resolveEffectiveTierWithLookup(db, afterLookup, {
-        itemId: r.id,
-        accountId: r.account_id,
-        source: r.source,
-        parentItemId: r.parent_item_id,
-        conversationId: r.conversation_id,
-        senderIdentityId: r.sender_identity_id,
-        senderPersonId: r.sender_person_id,
-        bodyHash: r.body_hash,
-        folderIds: parseStringArrayJson(r.folder_ids_json),
-        personIds: parseStringArrayJson(r.person_ids_json),
-      });
-      if (next.tier < r.tier) {
-        lowers = true;
-        return false;
-      }
-    }
-  });
-  return lowers;
 }
 
 function wouldPlanLower(db: SqliteDatabase, limits: Limits, plan: PlannedChangeBase): boolean {
   if (ruleRank(plan.afterTier) < ruleRank(plan.beforeTier)) return true;
-  if (plan.ruleKind !== 'tier') return false;
-  return wouldAnyItemLower(db, limits, plan.targetKind, plan.targetId, plan.mutation);
+  if (plan.ruleKind !== 'tier' || plan.override === null) return false;
+  const sel = targetSelector(plan.targetKind, plan.targetId);
+  let lowers = false;
+  walkResolvedCandidates(
+    db,
+    limits,
+    sel.sql,
+    sel.params,
+    'rc_sim_rows',
+    (rows) => {
+      for (const r of rows) {
+        if (r.eff_tier < r.cur_tier) {
+          lowers = true;
+          return false;
+        }
+      }
+    },
+    plan.override,
+  );
+  return lowers;
 }
 
 export function evaluateOwnerRuleChange(
@@ -354,27 +299,7 @@ export function applyOwnerRuleChangeTx(
     const changeSpec = { actor: opts.actor, op: opts.op };
     if (plan.kind === 'set_rule') {
       const nextTier: Level | null = plan.input.tier ?? null;
-      const rule = db
-        .prepare(
-          `INSERT INTO owner_rules(id, target_kind, target_id, rule_kind, tier, value_json,
-             source_origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(target_kind, target_id, rule_kind) DO UPDATE SET
-             tier = excluded.tier, value_json = excluded.value_json,
-             source_origin = excluded.source_origin, updated_at = excluded.updated_at
-           RETURNING *`,
-          'rc_upsert',
-        )
-        .get<OwnerRule>(
-          plan.input.id ?? randomUUID(),
-          plan.input.target_kind,
-          plan.input.target_id,
-          plan.input.rule_kind,
-          nextTier,
-          plan.input.value_json ?? '{}',
-          plan.input.source_origin,
-          opts.nowMs,
-          opts.nowMs,
-        )!;
+      const rule = upsertRuleRow(db, plan.input, opts.nowMs, 'rc_upsert');
       let affected = 0;
       if (plan.ruleKind === 'tier' && (nextTier !== null || plan.beforeTier !== null)) {
         const sel = targetSelector(plan.targetKind, plan.targetId);
@@ -424,27 +349,7 @@ export function applyOwnerRuleChangeTx(
       db.prepare('DELETE FROM owner_rules WHERE id = ?', 'rc_undo_del').run(plan.removeId);
       restoredRule = findRuleByTarget(db, plan.targetKind, plan.targetId, plan.ruleKind);
     } else {
-      restoredRule = db
-        .prepare(
-          `INSERT INTO owner_rules(id, target_kind, target_id, rule_kind, tier, value_json,
-             source_origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(target_kind, target_id, rule_kind) DO UPDATE SET
-             id = excluded.id, tier = excluded.tier, value_json = excluded.value_json,
-             source_origin = excluded.source_origin, updated_at = excluded.updated_at
-           RETURNING *`,
-          'rc_undo_restore',
-        )
-        .get<OwnerRule>(
-          plan.origBefore.id,
-          plan.origBefore.target_kind,
-          plan.origBefore.target_id,
-          plan.origBefore.rule_kind,
-          plan.origBefore.tier,
-          plan.origBefore.value_json,
-          plan.origBefore.source_origin,
-          plan.origBefore.created_at,
-          opts.nowMs,
-        )!;
+      restoredRule = restoreRuleRow(db, plan.origBefore, opts.nowMs, 'rc_undo_restore');
     }
 
     let affected = 0;

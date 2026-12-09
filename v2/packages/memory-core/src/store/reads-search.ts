@@ -32,7 +32,7 @@ import {
   type SearchFacetBucket,
   type StaleAccountRef,
 } from '../types.ts';
-import type { SqliteDatabase, SqlParam } from './driver.ts';
+import { walkKeysetPages, type SqliteDatabase, type SqlParam } from './driver.ts';
 import {
   buildItemFilterSql,
   buildSearchMatchParts,
@@ -662,12 +662,23 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       const b = buildItemFilterSql(filter, 'i');
       const w = ["i.status = 'live'", 'i.tier != ?', ...b.clauses].join(' AND ');
       const p: SqlParam[] = [LEVEL_SECRET, ...b.params];
-      const srcs = db
-        .prepare(
-          `SELECT DISTINCT i.source FROM items i WHERE ${w} ORDER BY i.source ASC`,
-          'read_cov_src',
-        )
-        .all<{ source: string }>(limits.TOTAL_MATCHING_CAP, ...p);
+      const srcStmt = db.prepare(
+        `SELECT DISTINCT i.source FROM items i
+         WHERE ${w} AND (? = 1 OR i.source > ?)
+         ORDER BY i.source ASC LIMIT ?`,
+        'read_cov_src',
+      );
+      const searchedSources: string[] = [];
+      walkKeysetPages<{ source: string }, readonly [number, string]>(
+        srcStmt,
+        limits.STORE_PAGE_ROWS,
+        [1, ''],
+        (last) => [0, last.source],
+        ([first, src], lim) => [...p, first, src, lim],
+        (rows) => {
+          for (const r of rows) searchedSources.push(r.source);
+        },
+      );
       const cnt = db
         .prepare(
           `SELECT SUM(i.extract_status = 'pending') AS pe,
@@ -693,15 +704,28 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
         ac.push('id = ?');
         ap.push(filter.account_id);
       }
-      const stale = db
-        .prepare(
-          `SELECT id AS account_id, source, display_name, status, last_success_at
-           FROM accounts WHERE ${ac.join(' AND ')} ORDER BY source, display_name`,
-          'read_cov_stale',
-        )
-        .all<StaleAccountRef>(limits.TOTAL_MATCHING_CAP, ...ap);
+      const staleStmt = db.prepare(
+        `SELECT id AS account_id, source, display_name, status, last_success_at
+         FROM accounts
+         WHERE ${ac.join(' AND ')}
+           AND (? = 1 OR source > ? OR (source = ? AND display_name > ?)
+             OR (source = ? AND display_name = ? AND id > ?))
+         ORDER BY source ASC, display_name ASC, id ASC LIMIT ?`,
+        'read_cov_stale',
+      );
+      const stale: StaleAccountRef[] = [];
+      walkKeysetPages<StaleAccountRef, readonly [number, string, string, string]>(
+        staleStmt,
+        limits.STORE_PAGE_ROWS,
+        [1, '', '', ''],
+        (last) => [0, last.source, last.display_name, last.account_id],
+        ([first, src, name, id], lim) => [...ap, first, src, src, name, src, name, id, lim],
+        (rows) => {
+          stale.push(...rows);
+        },
+      );
       return {
-        searched_sources: srcs.map((r) => r.source),
+        searched_sources: searchedSources,
         pending_extract_count: Number(cnt?.pe ?? 0),
         pending_judge_count: Number(cnt?.pj ?? 0),
         parked_failure_count: Number(parked?.cnt ?? 0),

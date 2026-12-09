@@ -35,8 +35,8 @@ import {
   type WorkFailure,
   type WorkStage,
 } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
-import { applyUpsertConversation } from './conversations.ts';
+import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
+import { applyUpsertConversation, resolveConversationByExternalId } from './conversations.ts';
 import { escapeLike, placeholders, whereEq } from './filters.ts';
 import {
   assertWithinLimit,
@@ -171,9 +171,24 @@ export function createStoreEntities(
         ['source', f?.source],
         ['status', f?.status],
       ]);
-      return db
-        .prepare(`SELECT * FROM accounts ${where} ORDER BY created_at ASC`, 'acct_list')
-        .all<Account>(limits.TOTAL_MATCHING_CAP, ...params);
+      const prefix = where ? `${where} AND` : 'WHERE';
+      const stmt = db.prepare(
+        `SELECT * FROM accounts ${prefix} (? = 1 OR created_at > ? OR (created_at = ? AND id > ?))
+         ORDER BY created_at ASC, id ASC LIMIT ?`,
+        'acct_list',
+      );
+      const out: Account[] = [];
+      walkKeysetPages<Account, readonly [number, number, string]>(
+        stmt,
+        limits.STORE_PAGE_ROWS,
+        [1, 0, ''],
+        (last) => [0, last.created_at, last.id],
+        ([first, ts, id], lim) => [...params, first, ts, ts, id, lim],
+        (rows) => {
+          out.push(...rows);
+        },
+      );
+      return out;
     },
 
     async updateAccountHealth(id: string, patch: AccountHealthPatch): Promise<Account> {
@@ -209,6 +224,10 @@ export function createStoreEntities(
 
     async upsertConversation(i: UpsertConversationInput): Promise<Conversation> {
       return written(applyUpsertConversation(db, limits, i));
+    },
+
+    async findConversation(accountId: string, externalId: string): Promise<Conversation | null> {
+      return resolveConversationByExternalId(db, accountId, externalId)?.conversation ?? null;
     },
 
     async upsertFolder(i: UpsertFolderInput): Promise<Folder> {
@@ -401,9 +420,24 @@ export function createStoreEntities(
         ['target_id', f?.target_id],
         ['rule_kind', f?.rule_kind],
       ]);
-      return db
-        .prepare(`SELECT * FROM owner_rules ${where} ORDER BY created_at ASC`, 'rule_list')
-        .all<OwnerRule>(limits.TOTAL_MATCHING_CAP, ...params);
+      const prefix = where ? `${where} AND` : 'WHERE';
+      const stmt = db.prepare(
+        `SELECT * FROM owner_rules ${prefix} (? = 1 OR created_at > ? OR (created_at = ? AND id > ?))
+         ORDER BY created_at ASC, id ASC LIMIT ?`,
+        'rule_list',
+      );
+      const out: OwnerRule[] = [];
+      walkKeysetPages<OwnerRule, readonly [number, number, string]>(
+        stmt,
+        limits.STORE_PAGE_ROWS,
+        [1, 0, ''],
+        (last) => [0, last.created_at, last.id],
+        ([first, ts, id], lim) => [...params, first, ts, ts, id, lim],
+        (rows) => {
+          out.push(...rows);
+        },
+      );
+      return out;
     },
 
     async getActiveIndexVersion(): Promise<string | null> {

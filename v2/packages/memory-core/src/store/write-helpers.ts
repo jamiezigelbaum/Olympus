@@ -1,5 +1,5 @@
 // Child-metadata inheritance, parent propagation, and tier-decision helpers for the write path
-// (Plan 3.2, R8, Amendments 4, 5 & 7, Fix 2).
+// (Plan 3.2, R8, Amendments 4, 5 & 7, Fix 2, rulings-1213 §5).
 
 import type { SecretScreen } from '../contracts/secret-screen.ts';
 import type {
@@ -19,13 +19,8 @@ import {
 } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { parseJsonObject, serializeItemOriginal } from './helpers.ts';
-import {
-  ITEM_SUBTREE_CTE,
-  recomputeByWhere,
-  resolveEffectiveTierForItem,
-  resolveOwnRuleTier,
-  resolveParentItemRuleTier,
-} from './rules.ts';
+import { resolveItemTierSql, type SingleItemRuleInput } from './rule-resolver.ts';
+import { recomputeByWhere } from './rules.ts';
 
 export type DbItemRow = Omit<Item, 'is_from_me' | 'saved_at_estimated' | 'extract_partial'> & {
   readonly is_from_me: number;
@@ -170,6 +165,12 @@ const FOLLOWING_FOLDERS_CTE =
   'JOIN fld_sub s ON i.parent_item_id = s.id ' +
   'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1)';
 
+const STRICT_DESCENDANTS_CTE =
+  'WITH RECURSIVE item_desc(id) AS (' +
+  'SELECT id FROM items WHERE parent_item_id = ? ' +
+  'UNION ' +
+  'SELECT i.id FROM items i JOIN item_desc s ON i.parent_item_id = s.id)';
+
 export function propagateParentChanges(
   db: SqliteDatabase,
   limits: Limits,
@@ -204,7 +205,7 @@ export function propagateParentChanges(
   recomputeByWhere(
     db,
     limits,
-    `items.id IN (${ITEM_SUBTREE_CTE} SELECT id FROM item_sub WHERE depth > 0)`,
+    `items.id IN (${STRICT_DESCENDANTS_CTE} SELECT id FROM item_desc)`,
     [rootId],
     now,
   );
@@ -226,19 +227,19 @@ export interface TierResolutionResult {
 
 export function resolveWriteTier(params: {
   readonly db: SqliteDatabase;
-  readonly limits: Limits;
   readonly secretScreen: SecretScreen;
   readonly kind: 'upsert' | 'extract' | 'import_settled';
   readonly input: UpsertItemInput | RecordExtractResultInput | ImportSettledItemInput;
   readonly ex: DbItemRow | undefined;
+  readonly status: ItemStatus;
   readonly itemId: string;
   readonly accountId: string;
   readonly source: string;
   readonly parentItemId: string | null;
   readonly convId: string | null;
   readonly senderId: string | null;
-  readonly folderIds: readonly string[];
-  readonly personIds: readonly string[];
+  readonly folders: SingleItemRuleInput['folders'];
+  readonly people: SingleItemRuleInput['people'];
   readonly rawTitle: string | null;
   readonly rawMeta: string;
   readonly candBody: string | null;
@@ -247,19 +248,19 @@ export function resolveWriteTier(params: {
 }): TierResolutionResult {
   const {
     db,
-    limits,
     secretScreen,
     kind,
     input,
     ex,
+    status,
     itemId,
     accountId,
     source,
     parentItemId,
     convId,
     senderId,
-    folderIds,
-    personIds,
+    folders,
+    people,
     rawTitle,
     rawMeta,
     candBody,
@@ -290,69 +291,72 @@ export function resolveWriteTier(params: {
   let judgedAt: number | null = null;
   let screenedHash: string | null = bodyHash ?? ex?.screened_hash ?? null;
 
-  if (secretDetected) {
+  if (secretDetected || status === 'deleted') {
     tier = LEVEL_SECRET;
     tierSource =
       scr.secret_detected || keepSecret
         ? 'secret_screen'
         : imp
           ? imp.settled_tier_source
-          : 'secret_screen';
+          : status === 'deleted'
+            ? (ex?.tier_source ?? 'manual')
+            : 'secret_screen';
     body = null;
     if (scr.secret_detected) {
       title = scr.masked_title;
       metaJson = scr.masked_metadata ? JSON.stringify(scr.masked_metadata) : '{}';
-    }
-  } else if (imp) {
-    const own = resolveOwnRuleTier(db, limits, {
-      itemId,
-      accountId,
-      source,
-      conversationId: convId,
-      senderIdentityId: senderId,
-      folderIds,
-      personIds,
-    });
-    const pTier = resolveParentItemRuleTier(db, limits, parentItemId);
-    const effRule =
-      own && pTier !== null && pTier > own.tier
-        ? { tier: pTier, tierSource: 'owner_rule' as const }
-        : (own ?? (pTier !== null ? { tier: pTier, tierSource: 'owner_rule' as const } : null));
-    if (effRule && effRule.tier > imp.settled_tier) {
-      tier = effRule.tier;
-      tierSource = effRule.tierSource;
     } else {
-      tier = imp.settled_tier;
-      tierSource = imp.settled_tier_source;
-      tierModel = imp.tier_model ?? null;
-      judgeVersion = imp.judge_version ?? null;
-      judgedHash = imp.judged_hash ?? null;
-      judgedAt = imp.judged_at ?? null;
-      screenedHash = imp.screened_hash ?? screenedHash;
+      title = null;
+      metaJson = '{}';
     }
   } else {
-    if (bodyChanged && ex) {
+    if (!imp && bodyChanged && ex) {
       db.prepare('DELETE FROM item_judge_verdicts WHERE item_id = ?', 'write_clr_jv').run(itemId);
     }
-    const own = resolveOwnRuleTier(db, limits, {
+    const row = resolveItemTierSql(db, {
       itemId,
       accountId,
       source,
+      parentItemId,
       conversationId: convId,
       senderIdentityId: senderId,
-      folderIds,
-      personIds,
+      bodyHash,
+      folders,
+      people,
     });
-    if (!own && ex && !bodyChanged && ex.tier_source !== 'owner_rule') {
+    const ownTier = row.own_tier === null ? null : (Number(row.own_tier) as Level);
+    const ancTier = row.anc_tier === null ? null : (Number(row.anc_tier) as Level);
+
+    if (imp) {
+      const effRule =
+        ownTier !== null && ancTier !== null && ancTier > ownTier
+          ? { tier: ancTier, tierSource: 'owner_rule' as const }
+          : ownTier !== null
+            ? { tier: ownTier, tierSource: row.own_source! }
+            : ancTier !== null
+              ? { tier: ancTier, tierSource: 'owner_rule' as const }
+              : null;
+      if (effRule && effRule.tier > imp.settled_tier) {
+        tier = effRule.tier;
+        tierSource = effRule.tierSource;
+      } else {
+        tier = imp.settled_tier;
+        tierSource = imp.settled_tier_source;
+        tierModel = imp.tier_model ?? null;
+        judgeVersion = imp.judge_version ?? null;
+        judgedHash = imp.judged_hash ?? null;
+        judgedAt = imp.judged_at ?? null;
+        screenedHash = imp.screened_hash ?? screenedHash;
+      }
+    } else if (ownTier === null && ex && !bodyChanged && ex.tier_source !== 'owner_rule') {
       tier = ex.tier;
       tierSource = ex.tier_source;
       tierModel = ex.tier_model;
       judgeVersion = ex.judge_version;
       judgedHash = ex.judged_hash;
       judgedAt = ex.judged_at;
-      const pTier = resolveParentItemRuleTier(db, limits, parentItemId);
-      if (pTier !== null && (pTier > tier || (tierSource === 'pending' && pTier >= tier))) {
-        tier = pTier;
+      if (ancTier !== null && (ancTier > tier || (tierSource === 'pending' && ancTier >= tier))) {
+        tier = ancTier;
         tierSource = 'owner_rule';
         tierModel = null;
         judgeVersion = null;
@@ -360,25 +364,15 @@ export function resolveWriteTier(params: {
         judgedAt = null;
       }
     } else {
-      const resolved = resolveEffectiveTierForItem(db, limits, {
-        itemId,
-        accountId,
-        source,
-        parentItemId,
-        conversationId: convId,
-        senderIdentityId: senderId,
-        folderIds,
-        personIds,
-        bodyHash,
-      });
-      tier = resolved.tier;
-      tierSource = resolved.tierSource;
-      tierModel = resolved.tierModel;
-      judgeVersion = resolved.judgeVersion;
-      judgedHash = resolved.judgedHash;
-      judgedAt = resolved.judgedAt;
+      tier = Number(row.eff_tier) as Level;
+      tierSource = row.eff_source;
+      tierModel = row.tier_model;
+      judgeVersion = row.judge_version;
+      judgedHash = row.judged_hash;
+      judgedAt = row.judged_at;
     }
   }
+
   if (tier === LEVEL_SECRET) {
     body = null;
     if (!scr.secret_detected) {

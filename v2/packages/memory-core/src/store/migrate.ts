@@ -14,6 +14,7 @@ const MIGRATION_FILES = [
   '0005_mixed_unit_chunks.sql',
   '0006_vectors_rechunk_owner.sql',
   '0007_body_chars.sql',
+  '0008_media_owed.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 
@@ -31,42 +32,6 @@ export function readSchemaVersion(db: SqliteDatabase): number {
     db
       .prepare('SELECT COALESCE(MAX(version), 0) AS v FROM schema_version', 'read_sv')
       .get<{ v: number }>()?.v ?? 0,
-  );
-}
-
-const SCHEMA_CACHE = new WeakMap<SqliteDatabase, Set<string>>();
-
-function cachedSchemaCheck(db: SqliteDatabase, key: string, check: () => boolean): boolean {
-  let seen = SCHEMA_CACHE.get(db);
-  if (seen?.has(key)) return true;
-  if (!check()) return false;
-  if (!seen) {
-    seen = new Set();
-    SCHEMA_CACHE.set(db, seen);
-  }
-  seen.add(key);
-  return true;
-}
-
-export function hasTable(db: SqliteDatabase, table: string): boolean {
-  return cachedSchemaCheck(
-    db,
-    `t:${table}`,
-    () =>
-      db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", 'check_tbl')
-        .get(table) !== undefined,
-  );
-}
-
-export function hasItemColumn(db: SqliteDatabase, column: string): boolean {
-  return cachedSchemaCheck(
-    db,
-    `c:${column}`,
-    () =>
-      db
-        .prepare("SELECT 1 FROM pragma_table_info('items') WHERE name = ?", 'check_item_col')
-        .get(column) !== undefined,
   );
 }
 

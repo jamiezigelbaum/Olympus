@@ -53,8 +53,7 @@ export interface OpenDatabaseOptions {
 interface RawStmt {
   run(...p: SqlParam[]): { changes?: number | bigint; lastInsertRowid?: number | bigint };
   get(...p: SqlParam[]): unknown;
-  all(...p: SqlParam[]): unknown[];
-  iterate?(...p: SqlParam[]): IterableIterator<unknown>;
+  iterate(...p: SqlParam[]): IterableIterator<unknown>;
   finalize?: () => void;
 }
 
@@ -106,21 +105,17 @@ function wrapDatabase(
     if (typeof maxRows !== 'number' || !Number.isInteger(maxRows) || maxRows < 0) {
       throw new RangeError(`SQL statement "${label}" requires a non-negative integer row bound`);
     }
-    if (st.iterate) {
-      const out: T[] = [];
-      for (const row of st.iterate(...params)) {
-        if (out.length >= maxRows) {
-          throw new RangeError(`SQL statement "${label}" exceeded row bound ${maxRows}`);
-        }
-        out.push(norm(row) as T);
+    if (typeof st.iterate !== 'function') {
+      throw new Error(`SQL statement "${label}" requires a driver statement with iterate()`);
+    }
+    const out: T[] = [];
+    for (const row of st.iterate(...params)) {
+      if (out.length >= maxRows) {
+        throw new RangeError(`SQL statement "${label}" exceeded row bound ${maxRows}`);
       }
-      return out;
+      out.push(norm(row) as T);
     }
-    const rows = st.all(...params);
-    if (rows.length > maxRows) {
-      throw new RangeError(`SQL statement "${label}" exceeded row bound ${maxRows}`);
-    }
-    return rows.map(norm) as T[];
+    return out;
   };
 
   const pragma = (s: string): unknown => {
