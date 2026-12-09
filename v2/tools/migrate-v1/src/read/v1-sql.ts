@@ -1,7 +1,3 @@
-// Strictly read-only plain SQLite and file opener for v1 roots (Plan 12, R24d, Walls 3-5).
-// Roots and the reader's owned staging directory are frozen into real-path values at construction;
-// one guard checks every open/create; staging and cleanup delegate to @olympus/memory-core/owned-dir.
-
 import {
   constants,
   copyFileSync,
@@ -465,11 +461,13 @@ const { Database: BunSqlite } = (await import('bun:sqlite')) as {
 function openRaw(target: string): V1ReadOnlyDb {
   const db = new BunSqlite(target, { readonly: true, create: false });
   db.exec('PRAGMA query_only = ON;');
-  return {
+  const handle: V1ReadOnlyDb = {
     all: <T>(s: string, ...p: unknown[]) => db.query(s).all(...p) as T[],
     get: <T>(s: string, ...p: unknown[]) => (db.query(s).get(...p) as T | null) ?? null,
     close: () => db.close(false),
   };
+  handle.get('SELECT 1 FROM sqlite_master LIMIT 1');
+  return handle;
 }
 
 export function openV1ReadOnly(dbPath: string, ctx: V1ReadContext): V1ReadOnlyDb {
@@ -497,7 +495,6 @@ export function openV1ReadOnly(dbPath: string, ctx: V1ReadContext): V1ReadOnlyDb
         ctx.stagedStores.push({ path: real, bytes: totalBytes });
       }
       const db = openRaw(staged);
-      db.get('SELECT 1 FROM sqlite_master LIMIT 1');
       return {
         all: db.all,
         get: db.get,
@@ -515,9 +512,7 @@ export function openV1ReadOnly(dbPath: string, ctx: V1ReadContext): V1ReadOnlyDb
       throw err;
     }
   }
-  const db = openRaw(`${pathToFileURL(real).href}?mode=ro&immutable=1`);
-  db.get('SELECT 1 FROM sqlite_master LIMIT 1');
-  return db;
+  return openRaw(`${pathToFileURL(real).href}?mode=ro&immutable=1`);
 }
 
 export function withV1Db<T>(dbPath: string, ctx: V1ReadContext, fn: (db: V1ReadOnlyDb) => T): T {
@@ -579,17 +574,11 @@ export function forEachInRow<T, K = string>(
   cols: string,
   keys: readonly K[],
   onRow: (row: T) => void,
-  extraWhere = '',
-  extraParams: readonly unknown[] = [],
 ): void {
   for (let off = 0; off < keys.length; off += V1_READ_PAGE_SIZE) {
     const slice = keys.slice(off, off + V1_READ_PAGE_SIZE);
-    const where = `${keyCol} IN (${slice.map(() => '?').join(',')})${extraWhere ? ` AND ${extraWhere}` : ''}`;
-    for (const page of streamRowidPages<T>(db, fromClause, cols, where, [
-      ...slice,
-      ...extraParams,
-    ])) {
+    const where = `${keyCol} IN (${slice.map(() => '?').join(',')})`;
+    for (const page of streamRowidPages<T>(db, fromClause, cols, where, slice))
       for (const row of page) onRow(row);
-    }
   }
 }

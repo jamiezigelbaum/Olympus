@@ -121,11 +121,11 @@ const SYNC_MODE_MAP: Readonly<Record<string, SyncMode>> = {
   ingest: 'full',
   exclude: 'skip',
 };
-const MODE_RANK: Readonly<Record<SyncMode, number>> = { full: 0, names_only: 1, skip: 2 };
+export const MODE_RANK: Readonly<Record<SyncMode, number>> = { full: 0, names_only: 1, skip: 2 };
 const fmtPair = (raw: string, real: string) => (raw === real ? real : `${raw} (${real})`);
 const lo = (s: string) => s.trim().toLowerCase();
 export const normalizeScopePath = (k: string) => lo(k).replace(/\/+$/, '');
-const under = (p: string, pfx: string) => p === pfx || p.startsWith(`${pfx}/`);
+export const under = (p: string, pfx: string) => p === pfx || p.startsWith(`${pfx}/`);
 const hasCI = (xs: readonly string[], v: string) => xs.some((x) => lo(x) === lo(v));
 const leafExt = (p: string | null) => {
   const leaf = p?.split(/[\\/]/).at(-1)?.trim() ?? '';
@@ -167,6 +167,8 @@ function matchSender(sender: string | null, ruleVal: string): boolean {
   return sDom === dom || sDom.endsWith(`.${dom}`);
 }
 
+const matchProvider = (v: unknown, t: V1PolicyTarget) => lo(t.provider) === lo(v as string);
+
 // Table 1: Selector table (one row per selector kind across all settings files)
 const SELECTOR_TABLE: Readonly<Record<string, (v: unknown, t: V1PolicyTarget) => boolean>> = {
   source_id: (v, t) => {
@@ -174,8 +176,8 @@ const SELECTOR_TABLE: Readonly<Record<string, (v: unknown, t: V1PolicyTarget) =>
     const prov = findV1SourceSpec(raw)?.v1Provider.toLowerCase();
     return lo(t.v1SourceId) === raw || (prov !== undefined && lo(t.provider) === prov);
   },
-  provider: (v, t) => lo(t.provider) === lo(v as string),
-  source: (v, t) => lo(t.provider) === lo(v as string),
+  provider: matchProvider,
+  source: matchProvider,
   pathPrefix: matchPathPfx,
   folderKey: (v, t) => hasCI(t.folders, v as string),
   privacy_folder: (v, t) =>
@@ -456,8 +458,9 @@ export function makeMigratedOwnerRule(s: {
 }
 
 type DiscoveredCopy = { rawPath: string; realPath: string; bytes: Buffer };
+type ValidatedCopy = DiscoveredCopy & { doc: unknown };
 
-function validateCopy(kind: V1SettingsFileKind, copy: DiscoveredCopy): unknown {
+function validateCopy(kind: V1SettingsFileKind, copy: DiscoveredCopy): ValidatedCopy {
   const stop = (place: string, code: StopCode): never => {
     const label = fmtPair(copy.rawPath, copy.realPath);
     throw new Error(`v1_settings_shape_invalid: ${label} (${kind}) at ${place}: ${code}`);
@@ -470,7 +473,7 @@ function validateCopy(kind: V1SettingsFileKind, copy: DiscoveredCopy): unknown {
   }
   const fail = checkShape(doc, SETTINGS_SHAPES[kind], '$');
   if (fail) stop(fail.place, fail.code);
-  return doc;
+  return { ...copy, doc };
 }
 
 function discoverCopies(
@@ -516,26 +519,21 @@ export function loadV1Settings(
 ) {
   const chosenDir = options.ownerConfigDir ?? null;
   if (chosenDir !== null) resolveV1PathInRoots(chosenDir, ctx.places.readRoots);
-  const discovered = V1_SETTINGS_PLACES.map(({ kind, relPath }) => {
-    const copies = discoverCopies(resolved, ctx, relPath, options);
-    const docs = new Map(copies.map((c) => [c.realPath, validateCopy(kind, c)]));
-    return { kind, relPath, copies, docs };
-  });
+  const discovered = V1_SETTINGS_PLACES.map(({ kind, relPath }) => ({
+    kind,
+    relPath,
+    copies: discoverCopies(resolved, ctx, relPath, options).map((c) => validateCopy(kind, c)),
+  }));
   const ownerRules: MigratedOwnerRule[] = [];
   const appliedEntries: V1AppliedSettingsEntry[] = [];
   const settingsEntryCounts: Record<string, V1SettingsEntryCount> = {};
   const ignoredSettingsCopies: V1IgnoredSettingsCopy[] = [];
 
-  const applyCopy = (
-    kind: V1SettingsFileKind,
-    copy: DiscoveredCopy,
-    doc: unknown,
-    chosen: boolean,
-  ) => {
+  const applyCopy = (kind: V1SettingsFileKind, copy: ValidatedCopy, chosen: boolean) => {
     const counts: V1SettingsEntryCount = { read: 0, yielded: 0, noLevel: 0 };
     let [levelRaises, protectiveEntriesApplied] = [0, 0];
     const entries: ExtractedEntry[] = [];
-    extractEntries(kind, SETTINGS_SHAPES[kind], doc, [], entries);
+    extractEntries(kind, SETTINGS_SHAPES[kind], copy.doc, [], entries);
     for (const entry of entries) {
       const res = resolveEffect(entry);
       const countIt = !entry.implicit;
@@ -564,10 +562,10 @@ export function loadV1Settings(
       });
   };
 
-  for (const { kind, relPath, copies, docs } of discovered) {
+  for (const { kind, relPath, copies } of discovered) {
     if (!copies.length) continue;
-    let active: DiscoveredCopy | null = null;
-    let ignored: DiscoveredCopy[] = [];
+    let active: ValidatedCopy | null = null;
+    let ignored: ValidatedCopy[] = [];
     if (chosenDir === null) {
       const [first, ...rest] = copies;
       const bad = rest.find((o) => !first!.bytes.equals(o.bytes));
@@ -591,8 +589,8 @@ export function loadV1Settings(
         (c) => c.realPath !== selReal && !(active && c.bytes.equals(active.bytes)),
       );
     }
-    if (active) applyCopy(kind, active, docs.get(active.realPath), true);
-    for (const copy of ignored) applyCopy(kind, copy, docs.get(copy.realPath), false);
+    if (active) applyCopy(kind, active, true);
+    for (const copy of ignored) applyCopy(kind, copy, false);
   }
   return { ownerRules, appliedEntries, settingsEntryCounts, ignoredSettingsCopies };
 }
