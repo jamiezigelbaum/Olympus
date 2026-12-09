@@ -23,7 +23,7 @@ import {
   type AddBreach,
 } from './types.ts';
 
-const IMPORT_SETTLED_METHODS = new Set(['importSettledItem']);
+const IMPORT_SETTLED_METHODS = new Set(['importSettledItem', 'inspectImportedItems']);
 const OWNER_RULE_WRITE_METHODS = new Set([
   'upsertOwnerRule',
   'deleteOwnerRule',
@@ -213,7 +213,7 @@ export function checkRule3AstNode(
     !ctx.isChecker &&
     matchedMethodReference(node, IMPORT_SETTLED_METHODS)
   ) {
-    add(3, rel, line, 'references importSettledItem outside tools/migrate-v1/**');
+    add(3, rel, line, 'references a mover-only store method outside tools/migrate-v1/**');
   }
 
   if (!ctx.allowOwnerRuleWrite && !ctx.isChecker) {

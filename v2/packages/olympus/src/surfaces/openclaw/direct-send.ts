@@ -3,11 +3,7 @@
 // OpenClaw's media store so the delivery queue owns file lifetime, and maps every outcome to a
 // closed list of surface-owned failure kinds so no host or SDK string ever reaches the model.
 
-import type {
-  DirectSendHandoff,
-  DirectSendReceipt,
-  SurfaceDeliveryAckInput,
-} from '@olympus/memory-core';
+import type { DirectSendHandoff, ReadResult, SurfaceDeliveryAckInput } from '@olympus/memory-core';
 import type { DurableMessageBatchSendResult } from 'openclaw/plugin-sdk/channel-outbound';
 import type { ReplyPayload } from 'openclaw/plugin-sdk/reply-payload';
 import type { OpenClawDurableSend, OpenClawSaveMediaBuffer } from './types.ts';
@@ -33,38 +29,6 @@ export type DirectSendFailureKind =
   | 'send_thrown'
   | 'send_unexpected_status';
 
-const FAILURE_MESSAGES: Readonly<Record<DirectSendFailureKind, string>> = {
-  invalid_owner_target:
-    'Direct send to the owner chat could not start because the owner target is invalid. ' +
-    'Do not retry or send this content another way.',
-  missing_attachment:
-    'Direct send to the owner chat could not start because the text attachment is missing. ' +
-    'Do not retry or send this content another way.',
-  media_without_path:
-    'Direct send to the owner chat could not store the attachment file. ' +
-    'Do not retry or send this content another way.',
-  media_store_failed:
-    'Direct send to the owner chat failed while storing the attachment file. ' +
-    'Do not retry or send this content another way.',
-  send_unconfirmed:
-    'Direct send to the owner chat was not confirmed for every part. ' +
-    'Do not retry or send this content another way.',
-  send_suppressed:
-    'Direct send to the owner chat was suppressed by the host. ' +
-    'Do not retry or send this content another way.',
-  send_partial_failed:
-    'Direct send to the owner chat only partially completed. ' +
-    'Do not retry or send this content another way.',
-  send_failed:
-    'Direct send to the owner chat failed. Do not retry or send this content another way.',
-  send_thrown:
-    'Direct send to the owner chat failed unexpectedly in the host. ' +
-    'Do not retry or send this content another way.',
-  send_unexpected_status:
-    'Direct send to the owner chat returned an unrecognized host status. ' +
-    'Do not retry or send this content another way.',
-};
-
 class DirectSendKindError extends Error {
   readonly kind: DirectSendFailureKind;
   constructor(kind: DirectSendFailureKind) {
@@ -83,8 +47,8 @@ export type MappedDeliveryOutcome =
   | { readonly status: 'failed'; readonly partsSent: number; readonly kind: DirectSendFailureKind };
 
 export type DirectSendExecutionResult =
-  | { readonly ok: true; readonly receipt: DirectSendReceipt }
-  | { readonly ok: false; readonly error: string };
+  | { readonly acknowledged: true; readonly result: ReadResult }
+  | { readonly acknowledged: false };
 
 export interface DirectSendDeps {
   readonly openClawConfig: unknown;
@@ -92,7 +56,7 @@ export interface DirectSendDeps {
   readonly saveMediaBuffer?: OpenClawSaveMediaBuffer;
   readonly acknowledgeDirectSend: (
     input: SurfaceDeliveryAckInput,
-  ) => Promise<{ readonly acknowledged: true }>;
+  ) => Promise<{ readonly acknowledged: true; readonly result: ReadResult }>;
 }
 
 export function parseOwnerTarget(ownerTarget: string): ParsedOwnerTarget {
@@ -205,11 +169,18 @@ async function buildPayloads(
   return [{ ...(header ? { text: header } : {}), mediaUrl: path }];
 }
 
-async function ackDelivery(deps: DirectSendDeps, input: SurfaceDeliveryAckInput): Promise<boolean> {
+async function ackDelivery(
+  deps: DirectSendDeps,
+  input: SurfaceDeliveryAckInput,
+): Promise<DirectSendExecutionResult> {
   try {
-    return (await deps.acknowledgeDirectSend(input))?.acknowledged === true;
+    const ack = await deps.acknowledgeDirectSend(input);
+    if (ack?.acknowledged === true && ack.result && typeof ack.result === 'object') {
+      return { acknowledged: true, result: ack.result };
+    }
+    return { acknowledged: false };
   } catch {
-    return false;
+    return { acknowledged: false };
   }
 }
 
@@ -241,34 +212,15 @@ export async function executeDirectSend(
     };
   }
 
-  if (mapped.status !== 'sent') {
-    const ackOk = await ackDelivery(deps, {
-      delivery_id: handoff.delivery_id,
-      status: 'failed',
-      error: mapped.kind,
-      parts_sent: mapped.partsSent,
-    });
-    const base = FAILURE_MESSAGES[mapped.kind];
-    return {
-      ok: false,
-      error: ackOk ? base : `${base} Engine delivery acknowledgement also failed.`,
-    };
-  }
-
-  const ackOk = await ackDelivery(deps, {
-    delivery_id: handoff.delivery_id,
-    status: 'sent',
-    parts_sent: mapped.partsSent,
-  });
-  if (!ackOk) {
-    return {
-      ok: false,
-      error: 'Direct send delivered to owner chat, but engine delivery acknowledgement failed.',
-    };
-  }
-
-  return {
-    ok: true,
-    receipt: { sent: true, chars: handoff.receipt.chars, parts: handoff.receipt.parts },
-  };
+  return ackDelivery(
+    deps,
+    mapped.status === 'sent'
+      ? { delivery_id: handoff.delivery_id, status: 'sent', parts_sent: mapped.partsSent }
+      : {
+          delivery_id: handoff.delivery_id,
+          status: 'failed',
+          error: mapped.kind,
+          parts_sent: mapped.partsSent,
+        },
+  );
 }

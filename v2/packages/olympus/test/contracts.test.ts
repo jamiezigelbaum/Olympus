@@ -47,6 +47,11 @@ import {
   type PolicyReader,
   type SecureSendMode,
   type SetOwnerRuleChange as ContractsSetOwnerRuleChange,
+  type SignInCallbackInput,
+  type SignInCallbackOutcome,
+  type SignInDoor,
+  type SignInOpenInput,
+  type SignInOpenOutcome,
   type StatusParts,
   type TapProof,
   type UndoOwnerRuleChange as ContractsUndoOwnerRuleChange,
@@ -67,6 +72,9 @@ import {
   type ManagePrivacyOp,
   type ManageResult,
   type SecureSendMode as WireSecureSendMode,
+  type SignInSecretRequest,
+  type SignInSecretResponse,
+  type SignInStep,
 } from '../src/engine/api-types.ts';
 
 describe('Amendment 11: olympus engine meeting places and api-types', () => {
@@ -314,6 +322,73 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
     }
     expect(declared).toEqual([]);
   });
+
+  test('Amendment 44: sign-in routes, secret request/reply, setup sign_in steps, and SignInDoor', async () => {
+    expect(ENGINE_V1_ROUTES.signInCallback).toBe('/v1/sign-in/callback');
+    expect(ENGINE_V1_ROUTES.signInSecret).toBe('/v1/sign-in/secret');
+
+    const withSecret: SignInSecretRequest = {
+      kind: 'oauth_app',
+      source: 'demo-source',
+      client_id: 'client-1',
+      client_secret: 'secret-1',
+    };
+    const withoutSecret: SignInSecretRequest = {
+      kind: 'oauth_app',
+      source: 'demo-source',
+      client_id: 'client-2',
+    };
+    const secretReply: SignInSecretResponse = { ok: true };
+
+    const steps: readonly SignInStep[] = [
+      { kind: 'open_address', address: 'https://auth.example.test/authorize' },
+      { kind: 'show_code', form: 'qr', code: 'QR-DATA' },
+      { kind: 'show_code', form: 'code', code: '1234-5678' },
+      { kind: 'owner_step', step: 'app_registration_at_terminal' },
+      { kind: 'done' },
+    ];
+    const setupResults: readonly ManageResult[] = steps.map((sign_in) => ({
+      action: 'setup',
+      summary: 'Next sign-in step',
+      sign_in,
+    }));
+
+    const stored: SignInSecretRequest[] = [];
+    const door: SignInDoor = {
+      async openSignIn(input: SignInOpenInput): Promise<SignInOpenOutcome> {
+        if (!input.token) {
+          return { kind: 'refused' };
+        }
+        return {
+          kind: 'redirect',
+          location: 'https://auth.example.test/authorize',
+          cookie_value: 'ck-1',
+          expires_at: 2_000_000,
+        };
+      },
+      async completeCallback(input: SignInCallbackInput): Promise<SignInCallbackOutcome> {
+        if (input.cookie !== 'ck-1' || input.error !== undefined || !input.code) {
+          return 'refused';
+        }
+        return 'done';
+      },
+      async storeSecret(request: SignInSecretRequest): Promise<void> {
+        stored.push(request);
+      },
+    };
+
+    expect(await door.completeCallback({ state: 'st-1', cookie: 'ck-1', code: 'cd-1' })).toBe(
+      'done',
+    );
+    expect(
+      await door.completeCallback({ state: 'st-1', cookie: 'ck-1', error: 'access_denied' }),
+    ).toBe('refused');
+    await door.storeSecret(withSecret);
+    await door.storeSecret(withoutSecret);
+    expect(stored).toHaveLength(2);
+    expect(secretReply.ok).toBe(true);
+    expect(setupResults).toHaveLength(5);
+  });
 });
 
 // Synthetic fake engine client exercising Amendment 13 SurfaceClient conformance
@@ -395,6 +470,9 @@ function createSyntheticApprovalSurfaceClient(): SurfaceClient<
     surfaceKind: 'openclaw',
     async health() {
       return { reachable: true, status: 'ok', engine_version: '2.0.0-alpha.0' };
+    },
+    async limits() {
+      return { engine_version: '2.0.0-alpha.0', limits: [] };
     },
     async list(input, turn) {
       return {
@@ -561,6 +639,7 @@ function createSyntheticManageNameCase(): ReturnType<GateManageNameFactory> {
     getApproval: notUsed,
     decideApproval: notUsed,
     acknowledgeDelivery: notUsed,
+    needsYou: notUsed,
     async manage(_caller, op) {
       const resolvedLabels: string[] = [];
       let nextOp: ManageOperation = op;

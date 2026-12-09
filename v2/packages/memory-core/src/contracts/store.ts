@@ -34,6 +34,9 @@ import type {
   ApplyOwnerRuleChangeResult,
   IdentityKey,
   ImportSettledItemInput,
+  ImportedItemInspection,
+  ImportedItemKey,
+  ItemLevelReason,
   ItemAttachmentInfo,
   JoinPeopleResult,
   NextPendingWorkOptions,
@@ -225,6 +228,17 @@ export interface Store {
   recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
   /** Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance). */
   importSettledItem(input: ImportSettledItemInput): Promise<UpsertItemResult>;
+  /**
+   * Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance), as `importSettledItem`
+   * (L0 Amendment 47 part 2). The mover checks what it wrote without reading it.
+   * One entry for each key, in the order given: `null` when the store holds no row for the key,
+   * otherwise what the row holds. It answers for every level and status, Secret and removed
+   * included, and returns no string except ids. More keys than `STORE_PAGE_ROWS` are refused
+   * (`RangeError`) before anything is read.
+   */
+  inspectImportedItems(
+    keys: readonly ImportedItemKey[],
+  ): Promise<readonly (ImportedItemInspection | null)[]>;
   replaceChunks(input: ReplaceChunksInput): Promise<ReplaceChunksResult>;
   /**
    * Re-runs the Store's in-transaction secret screen on an existing item's stored title, body, and metadata.
@@ -261,6 +275,27 @@ export interface Store {
   //   caller returns, counts or groups is selected by one read that takes the scope, the filter
   //   and the query together (L0 Amendments 26 & 30).
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
+  /**
+   * Which rule decided an item's level (L0 Amendment 48). It is the one resolver's own statement
+   * (`store/rule-resolver.ts`) with each step's rule carried beside its level: one statement, one
+   * state, no rule looked up in code and no second query that decides.
+   * `rule`, in the resolver's order:
+   * - the item's own rule (`tier_source` `manual`);
+   * - else, among its groupings, the rule with the most private level: its conversation's rule, or
+   *   the nearest ancestor conversation's when it has none; for each of its folders (every folder
+   *   kind), that folder's rule or its nearest ancestor folder's; the rules on its people (the people
+   *   it names and its sender's person); ties go to the conversation, then the folders, then the
+   *   person, then the smaller rule id;
+   * - else the account's rule; else the source's rule;
+   * - and above all of these, the item rule of an ancestor item when that rule's level is above the
+   *   level the steps before give (or equal to it when they give `pending`): the most private such
+   *   ancestor rule, the nearest on a tie.
+   * `rule` is null when no rule decided (`judge`, `pending`, `secret_screen`).
+   * It answers under the scope it is given exactly as `getItem` does (null for an item that scope
+   * does not show) and returns ids, levels, codes and the rule row, nothing else.
+   * Bounded like every single-item read.
+   */
+  explainItemLevel(scope: ReadScope, itemId: string): Promise<ItemLevelReason | null>;
   /** At most TOTAL_MATCHING_CAP ids. */
   getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]>;
   listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult>;

@@ -347,8 +347,24 @@ function refuses(promise: Promise<unknown>, limit: RegExp) {
 }
 
 const reads = {
+  inspectImportedItems: async (s, h) => {
+    const key = {
+      account_id: h.owner.id,
+      source: h.owner.source,
+      external_id: h.input.external_id,
+    };
+    const [row] = await s.inspectImportedItems([key]);
+    assert.equal(row?.item_id, h.item_id);
+    await refuses(
+      s.inspectImportedItems(Array.from({ length: limits.STORE_PAGE_ROWS + 1 }, () => key)),
+      /STORE_PAGE_ROWS/,
+    );
+  },
   getItem: async (s, h) => {
     assert.equal((await s.getItem(high, h.item_id))?.id, h.item_id);
+  },
+  explainItemLevel: async (s, h) => {
+    assert.equal((await s.explainItemLevel(high, h.item_id))?.item_id, h.item_id);
   },
   getItems: async (s, h) => {
     assert.equal((await s.getItems(high, [h.item_id])).length, 1);
