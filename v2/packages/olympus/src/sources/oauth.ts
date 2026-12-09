@@ -1,17 +1,17 @@
 // OAuth2 sign-in lifecycle, app registration storage, open/callback doors, and revocation
-// (Lane L16, Amendments 21, 44, 46). Delegates protocol exchange and revocation to memory-core's
+// (Lane L16, Amendments 21, 44, 46, 51). Delegates protocol exchange and revocation to memory-core's
 // shared oauth seam; credentials live only in CredentialStore.
 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   checkConnectorUrl,
   type Account,
   type CredentialMetadata,
+  type CredentialRecord,
   type CredentialStore,
-  type Limits,
   type SourceAuthSpec,
   type SourceDescriptor,
-  type Store,
 } from '@olympus/memory-core';
 import { beginOAuth2, completeOAuth2, revokeOAuth2 } from '@olympus/memory-core/connectors/oauth';
 import {
@@ -22,12 +22,14 @@ import {
   type SignInOpenOutcome,
 } from '../contracts.ts';
 import type { SignInSecretRequest, SignInStep } from '../engine/api-types.ts';
-import type { AccountLock } from './types.ts';
+import type { AccountLock, SourceOperationsDeps } from './types.ts';
 
 export type OAuth2Spec = Extract<SourceAuthSpec, { readonly kind: 'oauth2' }>;
 
 const appClientIdKey = (sourceId: string): string => `source.${sourceId}.oauth.client_id`;
 const appClientSecretKey = (sourceId: string): string => `source.${sourceId}.oauth.client_secret`;
+const targetKeyOf = (sourceId: string, accountId?: string): string =>
+  accountId ? `acct:${accountId}` : `src:${sourceId}`;
 
 const TOKEN_BYTES = 32; // number-ok: 256-bit random open-token and browser cookie entropy
 
@@ -53,21 +55,45 @@ interface StagedWrite {
   readonly metadata?: CredentialMetadata;
 }
 
-function buildEngineUrl(baseUrl: string, routePath: string, host?: string, port?: number): URL {
-  const base = new URL(baseUrl);
-  if (host && port !== undefined && base.port === String(port)) {
-    base.hostname = host;
-  }
-  base.pathname = routePath.startsWith('/') ? routePath : `/${routePath}`;
-  base.search = '';
-  base.hash = '';
-  return base;
-}
-
 function equalSecrets(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
   return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
+export async function snapshotCredentials(
+  store: CredentialStore,
+  keys: Iterable<string>,
+): Promise<Map<string, CredentialRecord | null>> {
+  const snap = new Map<string, CredentialRecord | null>();
+  for (const key of keys) {
+    if (!snap.has(key)) snap.set(key, await store.get(key));
+  }
+  return snap;
+}
+
+export async function restoreCredentials(
+  store: CredentialStore,
+  previous: ReadonlyMap<string, CredentialRecord | null>,
+  keys: Iterable<string>,
+): Promise<void> {
+  for (const key of new Set(keys)) {
+    const prev = previous.get(key) ?? null;
+    const curr = await store.get(key).catch(() => null);
+    const same =
+      prev === null
+        ? curr === null
+        : curr !== null &&
+          curr.secret === prev.secret &&
+          isDeepStrictEqual(curr.metadata, prev.metadata);
+    if (same) continue;
+    try {
+      if (prev) await store.set(key, prev.secret, prev.metadata);
+      else await store.delete(key);
+    } catch {
+      // Best-effort restore of remaining keys.
+    }
+  }
 }
 
 function createStagingCredentialStore(): {
@@ -76,55 +102,37 @@ function createStagingCredentialStore(): {
 } {
   const writes: StagedWrite[] = [];
   const store: CredentialStore = {
-    async get() {
-      return null;
-    },
-    async set(key, secret, metadata) {
+    get: async () => null,
+    set: async (key, secret, metadata) => {
       writes.push({ key, secret, metadata });
     },
-    async delete() {
-      return false;
-    },
-    async listKeys() {
-      return [];
-    },
-    withRefreshLock(_accountId, fn) {
-      return fn();
-    },
+    delete: async () => false,
+    listKeys: async () => [],
+    withRefreshLock: (_accountId, fn) => fn(),
   };
   return { store, writes };
 }
 
-export interface OAuthCoordinator {
-  begin(
-    descriptor: SourceDescriptor,
-    auth: OAuth2Spec,
-    existingAccount?: Account,
-    expiresAt?: number,
-  ): Promise<SignInStep>;
-  openSignIn(input: SignInOpenInput): Promise<SignInOpenOutcome>;
-  completeCallback(input: SignInCallbackInput): Promise<SignInCallbackOutcome>;
-  storeSecret(request: SignInSecretRequest): Promise<void>;
-  revoke(descriptor: SourceDescriptor, auth: OAuth2Spec, accountId: string): Promise<void>;
-  cancelForAccount(accountId: string): void;
-}
-
-export function createOAuthCoordinator(deps: {
-  readonly store: Store;
-  readonly credentialStore: CredentialStore;
-  readonly limits: Limits;
-  readonly getDescriptor: (sourceId: string) => SourceDescriptor | undefined;
-  readonly dashboardBaseUrl: string;
-  readonly host?: string;
-  readonly port?: number;
-  readonly signInCallbackPath: string;
-  readonly signInOpenPath: string;
-  readonly nowMs: () => number;
-  readonly withAccountLock: AccountLock;
-}): OAuthCoordinator {
+export function createOAuthCoordinator(
+  deps: SourceOperationsDeps & {
+    readonly getDescriptor: (sourceId: string) => SourceDescriptor | undefined;
+    readonly withAccountLock: AccountLock;
+  },
+) {
   const pendingByOpenToken = new Map<string, PendingOAuthSignIn>();
   const pendingByState = new Map<string, PendingOAuthSignIn>();
-  const inFlightByAccount = new Map<string, Set<PendingOAuthSignIn>>();
+  const inFlightByTarget = new Map<string, Set<PendingOAuthSignIn>>();
+
+  const engineUrl = (routePath: string): URL => {
+    const base = new URL(deps.dashboardBaseUrl);
+    if (deps.host && deps.port !== undefined && base.port === String(deps.port)) {
+      base.hostname = deps.host;
+    }
+    base.pathname = routePath.startsWith('/') ? routePath : `/${routePath}`;
+    base.search = '';
+    base.hash = '';
+    return base;
+  };
 
   const dropPending = (entry: PendingOAuthSignIn): void => {
     pendingByState.delete(entry.state);
@@ -137,22 +145,33 @@ export function createOAuthCoordinator(deps: {
     }
   };
 
-  const trackInFlight = (entry: PendingOAuthSignIn): (() => void) => {
-    if (!entry.accountId) return () => undefined;
-    let bucket = inFlightByAccount.get(entry.accountId);
-    if (!bucket) {
-      bucket = new Set();
-      inFlightByAccount.set(entry.accountId, bucket);
+  const cancelTarget = (targetKey: string): void => {
+    for (const entry of pendingByState.values()) {
+      if (targetKeyOf(entry.sourceId, entry.accountId) === targetKey) {
+        entry.cancelled = true;
+        dropPending(entry);
+      }
     }
+    for (const entry of inFlightByTarget.get(targetKey) ?? []) entry.cancelled = true;
+  };
+
+  const trackInFlight = (entry: PendingOAuthSignIn): (() => void) => {
+    const key = targetKeyOf(entry.sourceId, entry.accountId);
+    const bucket = inFlightByTarget.get(key) ?? new Set<PendingOAuthSignIn>();
+    inFlightByTarget.set(key, bucket);
     bucket.add(entry);
     return () => {
-      bucket?.delete(entry);
-      if (bucket?.size === 0) inFlightByAccount.delete(entry.accountId!);
+      bucket.delete(entry);
+      if (bucket.size === 0) inFlightByTarget.delete(key);
     };
   };
 
   return {
-    async begin(descriptor, auth, existingAccount, approvalExpiresAt): Promise<SignInStep> {
+    async begin(
+      descriptor: SourceDescriptor,
+      auth: OAuth2Spec,
+      existingAccount?: Account,
+    ): Promise<SignInStep> {
       const clientId =
         (await deps.credentialStore.get(appClientIdKey(descriptor.sourceId)))?.secret?.trim() ?? '';
       const clientSecret = (await deps.credentialStore.get(appClientSecretKey(descriptor.sourceId)))
@@ -166,15 +185,10 @@ export function createOAuthCoordinator(deps: {
 
       const now = deps.nowMs();
       prune(now);
-      const redirectUri = buildEngineUrl(
-        deps.dashboardBaseUrl,
-        deps.signInCallbackPath,
-        deps.host,
-        deps.port,
-      ).toString();
+      const redirectUri = engineUrl(deps.signInCallbackPath).toString();
       const begun = await beginOAuth2(auth, { redirectUri, clientId, limits: deps.limits });
       const openToken = randomBytes(TOKEN_BYTES).toString('base64url');
-      const expiresAt = approvalExpiresAt ?? now + deps.limits.APPROVAL_EXPIRY_MS;
+      cancelTarget(targetKeyOf(descriptor.sourceId, existingAccount?.id));
 
       const entry: PendingOAuthSignIn = {
         sourceId: descriptor.sourceId,
@@ -187,35 +201,23 @@ export function createOAuthCoordinator(deps: {
         codeVerifier: begun.codeVerifier,
         clientId: begun.clientId || clientId,
         clientSecret: begun.clientSecret ?? clientSecret,
-        expiresAt,
+        expiresAt: now + deps.limits.APPROVAL_EXPIRY_MS,
         cookieValue: null,
         cancelled: false,
       };
       pendingByOpenToken.set(openToken, entry);
       pendingByState.set(entry.state, entry);
 
-      const openUrl = buildEngineUrl(
-        deps.dashboardBaseUrl,
-        deps.signInOpenPath,
-        deps.host,
-        deps.port,
-      );
+      const openUrl = engineUrl(deps.signInOpenPath);
       openUrl.searchParams.set('token', openToken);
       return { kind: 'open_address', address: openUrl.toString() };
     },
 
-    async openSignIn(input): Promise<SignInOpenOutcome> {
-      const now = deps.nowMs();
-      prune(now);
-      if (typeof input.token !== 'string' || !input.token) return { kind: 'refused' };
-      const entry = pendingByOpenToken.get(input.token);
+    async openSignIn(input: SignInOpenInput): Promise<SignInOpenOutcome> {
+      prune(deps.nowMs());
+      const entry = typeof input.token === 'string' ? pendingByOpenToken.get(input.token) : null;
       if (!entry) return { kind: 'refused' };
       pendingByOpenToken.delete(input.token);
-
-      if (entry.cancelled || now >= entry.expiresAt) {
-        pendingByState.delete(entry.state);
-        return { kind: 'refused' };
-      }
       const cookieValue = randomBytes(TOKEN_BYTES).toString('base64url');
       entry.cookieValue = cookieValue;
       return {
@@ -226,16 +228,10 @@ export function createOAuthCoordinator(deps: {
       };
     },
 
-    async completeCallback(input): Promise<SignInCallbackOutcome> {
-      const now = deps.nowMs();
-      prune(now);
-      if (typeof input.state !== 'string' || !input.state) return 'refused';
-      const entry = pendingByState.get(input.state);
+    async completeCallback(input: SignInCallbackInput): Promise<SignInCallbackOutcome> {
+      prune(deps.nowMs());
+      const entry = typeof input.state === 'string' ? pendingByState.get(input.state) : null;
       if (!entry) return 'refused';
-      if (entry.cancelled || now >= entry.expiresAt) {
-        dropPending(entry);
-        return 'refused';
-      }
       if (
         typeof input.cookie !== 'string' ||
         !input.cookie ||
@@ -252,8 +248,12 @@ export function createOAuthCoordinator(deps: {
       if (!descriptor || descriptor.auth.kind !== 'oauth2') return 'refused';
       if (!checkConnectorUrl(descriptor.http, descriptor.auth.tokenUrl).ok) return 'refused';
 
-      const existing = entry.accountId ? await deps.store.getAccount(entry.accountId) : null;
-      if (entry.accountId && (!existing || existing.source !== entry.sourceId)) return 'refused';
+      const loadTarget = async (): Promise<Account | null | 'missing'> => {
+        if (!entry.accountId) return null;
+        const acct = await deps.store.getAccount(entry.accountId);
+        return acct && acct.source === entry.sourceId ? acct : 'missing';
+      };
+      if ((await loadTarget()) === 'missing') return 'refused';
 
       const accountId = entry.accountId ?? `acct_${randomUUID()}`;
       const staging = createStagingCredentialStore();
@@ -278,41 +278,44 @@ export function createOAuthCoordinator(deps: {
 
       return deps.withAccountLock(accountId, async () => {
         if (entry.cancelled || deps.nowMs() >= entry.expiresAt) return 'refused';
-        const current = entry.accountId ? await deps.store.getAccount(entry.accountId) : null;
-        if (entry.accountId && (!current || current.source !== entry.sourceId)) return 'refused';
+        const current = await loadTarget();
+        if (current === 'missing') return 'refused';
         if (entry.wasConnected && current?.status === 'paused') return 'refused';
 
-        await deps.credentialStore.withRefreshLock(accountId, async () => {
-          for (const write of staging.writes) {
-            await deps.credentialStore.set(write.key, write.secret, write.metadata);
+        return deps.credentialStore.withRefreshLock(accountId, async () => {
+          const keys = staging.writes.map((w) => w.key);
+          const previous = await snapshotCredentials(deps.credentialStore, keys);
+          try {
+            for (const write of staging.writes) {
+              await deps.credentialStore.set(write.key, write.secret, write.metadata);
+            }
+            if (current) {
+              await deps.store.updateAccountHealth(current.id, {
+                status: 'active',
+                consecutive_failures: 0,
+                last_error: null,
+                next_attempt_at: null,
+              });
+            } else {
+              await deps.store.upsertAccount({
+                id: accountId,
+                source: entry.sourceId,
+                part: descriptor.parts[0]?.partId ?? 'default',
+                external_account_id: accountId,
+                display_name: descriptor.displayName,
+                status: 'active',
+              });
+            }
+            return 'done';
+          } catch {
+            await restoreCredentials(deps.credentialStore, previous, keys);
+            return 'refused';
           }
         });
-        try {
-          if (current) {
-            await deps.store.updateAccountHealth(current.id, {
-              status: 'active',
-              consecutive_failures: 0,
-              last_error: null,
-            });
-          } else {
-            await deps.store.upsertAccount({
-              id: accountId,
-              source: entry.sourceId,
-              part: descriptor.parts[0]?.partId ?? 'default',
-              external_account_id: accountId,
-              display_name: descriptor.displayName,
-              status: 'active',
-            });
-          }
-        } catch {
-          await Promise.all(staging.writes.map((w) => deps.credentialStore.delete(w.key)));
-          return 'refused';
-        }
-        return 'done';
       });
     },
 
-    async storeSecret(request): Promise<void> {
+    async storeSecret(request: SignInSecretRequest): Promise<void> {
       if (request.kind !== 'oauth_app') {
         throw new EngineApiError('bad_request', 'Unsupported sign-in secret kind.');
       }
@@ -341,7 +344,7 @@ export function createOAuthCoordinator(deps: {
       }
     },
 
-    async revoke(descriptor, auth, accountId): Promise<void> {
+    async revoke(descriptor: SourceDescriptor, auth: OAuth2Spec, accountId: string): Promise<void> {
       const effectiveAuth: OAuth2Spec =
         auth.revocationUrl && !checkConnectorUrl(descriptor.http, auth.revocationUrl).ok
           ? { ...auth, revocationUrl: undefined }
@@ -351,17 +354,8 @@ export function createOAuthCoordinator(deps: {
       );
     },
 
-    cancelForAccount(accountId): void {
-      for (const entry of pendingByState.values()) {
-        if (entry.accountId === accountId) {
-          entry.cancelled = true;
-          dropPending(entry);
-        }
-      }
-      const active = inFlightByAccount.get(accountId);
-      if (active) {
-        for (const entry of active) entry.cancelled = true;
-      }
+    cancelForAccount(accountId: string): void {
+      cancelTarget(targetKeyOf('', accountId));
     },
   };
 }
