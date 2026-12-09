@@ -14,9 +14,7 @@ import { resolveInstall, surfaceTokenPath } from '../src/install-defaults.ts';
 import { ENGINE_DOWN_MESSAGE } from '../src/surfaces/mcp/client.ts';
 import {
   CLI_SECURE_NOTICE,
-  CliSetupError,
   createCliSurfaceClient,
-  formatSetupErrorPlain,
   runCli,
   runCliSetup,
   type CliSetupProvisioner,
@@ -452,7 +450,7 @@ describe('L5b command line (`olympus`)', () => {
     });
   });
 
-  test('setup failure reports closed created shape in --json and names incomplete files', async () => {
+  test('setup failure reports closed created shape in --json', async () => {
     await withTempDir('olympus-cli-setup-json-err-', async (dir) => {
       const dataDir = join(dir, 'data');
       const serviceDir = join(dir, 'service');
@@ -484,16 +482,24 @@ describe('L5b command line (`olympus`)', () => {
           { path: servicePath, kind: 'file', complete: true },
         ],
       });
+    });
+  });
 
-      const incompleteErr = new CliSetupError('disk full', [
-        { path: serviceDir, kind: 'directory', complete: true },
-        { path: servicePath, kind: 'file', complete: false },
-      ]);
-      const formatted = formatSetupErrorPlain(incompleteErr);
-      expect(formatted).toContain(`${servicePath} (incomplete)`);
-      expect(formatted).toMatch(/left in place/i);
-      expect(formatted).toMatch(/remove incomplete/i);
-      expect(formatted).toMatch(/second run/i);
+  test('setup reports an unfinished file without telling the user to remove it', async () => {
+    await withTempDir('olympus-cli-unfinished-', async (dir) => {
+      const path = join(dir, 'engine');
+      const { exitCode, stderr } = await runCli(['setup', '--data-dir', join(dir, 'data')], {
+        setupProvisioner: {
+          homeDir: dir,
+          renderServiceFile: () => ({ path, content: null as unknown as string }),
+          startEngine: async () => {},
+          issueCliToken: async () => ({ token: 'oly_unused' }),
+        },
+      });
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain(`${path} (unfinished)`);
+      expect(stderr).toMatch(/second run stops/i);
+      expect(stderr).not.toMatch(/\b(?:remove|delete|move)\b/i);
     });
   });
 

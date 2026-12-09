@@ -255,6 +255,15 @@ test('must-hold: setup removes and replaces nothing', async () => {
             let first: Awaited<ReturnType<typeof runCli>>;
             try {
               first = await setup(firstEngine.port);
+              if (swapped) {
+                const retry = await setup(firstEngine.port);
+                if (retry.exitCode !== 1 || !retry.stderr.includes(servicePath)) {
+                  report(`expected setup to stop at the swapped path: ${retry.stderr}`);
+                }
+                if (/\b(?:remove|delete|move)\b/i.test(first.stderr + retry.stderr)) {
+                  report('setup advised removing, deleting or moving the swapped path');
+                }
+              }
             } finally {
               if (swapped) {
                 // Undo the test's own fixture move before comparing the two trees.
@@ -276,8 +285,11 @@ test('must-hold: setup removes and replaces nothing', async () => {
               if (added.length || steps.length) {
                 report('wrote files or started the service before refusing an existing entry');
               }
-              if (!first.stderr.includes(targetPath) || !/\bremove\b/i.test(first.stderr)) {
-                report(`expected a diagnostic telling the user to remove ${targetPath}`);
+              if (
+                !first.stderr.includes(targetPath) ||
+                /\b(?:remove|delete|move)\b/i.test(first.stderr)
+              ) {
+                report(`expected a diagnostic identifying the existing entry at ${targetPath}`);
               }
               return;
             }

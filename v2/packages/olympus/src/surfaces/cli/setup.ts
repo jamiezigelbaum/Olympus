@@ -127,7 +127,7 @@ function freezeCreated(entries: readonly MutableCreatedEntry[]): readonly CliSet
 
 function targetExistsError(targetPath: string): Error {
   return new Error(
-    `Refusing to replace existing entry at ${targetPath}; remove it and run \`olympus setup\` again.`,
+    `Refusing to replace existing entry at ${targetPath}. It differs from what setup would write. Setup changed nothing there and can continue once the path is free.`,
   );
 }
 

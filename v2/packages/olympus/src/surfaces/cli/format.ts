@@ -133,17 +133,13 @@ export function formatSetupPlain(res: CliSetupResult): string {
 export function formatSetupErrorPlain(err: CliSetupError): string {
   const lines: string[] = [err.message];
   if (err.created.length > 0) {
-    lines.push('Created during this run:');
+    lines.push('Paths where this run created entries:');
     for (const entry of err.created) {
-      lines.push(`  ${entry.path}${entry.complete ? '' : ' (incomplete)'}`);
+      lines.push(`  ${entry.path}${entry.complete ? '' : ' (unfinished)'}`);
     }
-    lines.push('These were left in place, and a second run goes on from them.');
-    const incomplete = err.created.filter((entry) => !entry.complete);
-    if (incomplete.length > 0) {
-      lines.push(
-        `Remove incomplete file(s) before the second run: ${incomplete.map((entry) => entry.path).join(', ')}`,
-      );
-    }
+    lines.push(
+      'Entries created by setup were left in place. A second run stops at any unfinished file while it is there.',
+    );
   }
   return `${lines.join('\n')}\n`;
 }
