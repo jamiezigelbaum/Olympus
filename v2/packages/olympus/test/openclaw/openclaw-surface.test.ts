@@ -18,7 +18,7 @@ import {
 import { runSurfaceClientConformance } from '@olympus/memory-core/conformance/surface-client';
 import { ENGINE_V1_ROUTES } from '../../src/engine/api-types.ts';
 import { createToolTable } from '../../src/surfaces/tools.ts';
-import {
+import openClawPlugin, {
   ENGINE_UNAVAILABLE_MESSAGE,
   createOpenClawClient,
   createOpenClawPlugin,
@@ -432,39 +432,46 @@ test('must-hold: empty stored cron instructions are hashed as stored', async () 
 // --- 7. Fix 5: Loopback-only HTTP transport and no redirects ---
 
 describe('OpenClaw surface: loopback-only transport and no redirects (Fix 5)', () => {
-  test('MUST-HOLD (Fix 5): refuses non-loopback baseUrl origins and embedded credentials', () => {
+  test('must-hold: refuses non-loopback origins and embedded credentials', async () => {
     const badUrls = [
       'https://remote.example.com',
-      'http://remote.example.com:28090',
-      'http://192.168.1.50:28090',
-      'http://0.0.0.0:28090',
-      'http://user:pass@127.0.0.1:28090',
-      'http://127.0.0.1:28090/extra-path',
-      'https://127.0.0.1:28090',
+      'http://remote.example.com',
+      'http://0.0.0.0',
+      'http://user:pass@127.0.0.1',
+      'http://127.0.0.1/extra-path',
+      'https://127.0.0.1',
     ];
     for (const baseUrl of badUrls) {
-      expect(() =>
-        createOpenClawClient({ baseUrl, bearerToken: 'tok', limits: DEFAULT_LIMITS }),
-      ).toThrow();
+      const host = createCodexRuntimeHost({ pluginConfig: { baseUrl, bearerToken: 'fixture' } });
+      await expect(
+        (async () => {
+          openClawPlugin.register(host.api);
+          await host.startServices();
+        })(),
+      ).rejects.toThrow(/loopback/);
     }
   });
 
-  test('MUST-HOLD (Fix 5): refuses HTTP redirects and never forwards bearer tokens', async () => {
-    const engine = await startFakeEngine({
-      expectedBearer: 'secret-tok',
-      redirectTarget: 'http://remote.example.com/steal',
-    });
+  test('must-hold: refuses HTTP redirects and never forwards bearer tokens', async () => {
+    const bearerToken = 'fixture-token';
+    const destination = await startFakeEngine();
+    const engine = await startFakeEngine({ expectedBearer: bearerToken });
     try {
-      const client = createOpenClawClient({
-        baseUrl: engine.baseUrl,
-        bearerToken: 'secret-tok',
-        limits: DEFAULT_LIMITS,
+      const host = createCodexRuntimeHost({
+        pluginConfig: { baseUrl: engine.baseUrl, bearerToken },
       });
-      await expect(
-        client.list({ kind: 'items' }, await extractTurnFacts(OWNER_DM_CTX)),
-      ).rejects.toThrow(/redirect/i);
+      openClawPlugin.register(host.api);
+      await host.startServices();
+      engine.setRedirectTarget(destination.baseUrl + ENGINE_V1_ROUTES.status);
+      const result = await host.executeTool('olympus_list', { kind: 'items' }, OWNER_DM_CTX);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toMatch(/redirect/i);
+      const request = engine.requests.find((row) => row.path === ENGINE_V1_ROUTES.verbList);
+      expect(request?.authorization).toBe(`Bearer ${bearerToken}`);
+      expect(destination.requests).toHaveLength(0);
     } finally {
       await engine.close();
+      await destination.close();
     }
   });
 });

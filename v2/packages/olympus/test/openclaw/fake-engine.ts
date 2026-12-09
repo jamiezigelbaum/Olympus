@@ -62,6 +62,7 @@ export interface FakeEngineOptions {
   readonly runningPollsBeforeDone?: number;
   readonly limitOverrides?: Partial<Record<LimitName, number>>;
   readonly failDeliveryAck?: boolean;
+  readonly deliveryAckErrorMessage?: string;
   readonly standingJobGrants?: readonly {
     readonly job_id: string;
     readonly instructions_hash: string;
@@ -411,7 +412,10 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       if (failDeliveryAck) {
         sendJson(res, 500, {
           ok: false,
-          error: { code: 'internal_error', message: 'Delivery ack store unavailable.' },
+          error: {
+            code: 'internal_error',
+            message: options.deliveryAckErrorMessage ?? 'Delivery ack store unavailable.',
+          },
         });
         return;
       }

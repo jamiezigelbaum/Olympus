@@ -1,8 +1,7 @@
-import type { ApprovalPromptRef, ReadInput, TurnFacts } from '@olympus/memory-core';
-import { DEFAULT_LIMITS } from '@olympus/memory-core';
+import { DEFAULT_LIMITS, type ReadInput, type TurnFacts } from '@olympus/memory-core';
 import { afterEach, beforeEach, expect, test } from '../../../../testkit.ts';
 import { ENGINE_V1_ROUTES, type ApprovalCheckResponse } from '../../src/engine/api-types.ts';
-import { createOpenClawClient, createOpenClawPlugin } from '../../src/surfaces/openclaw/index.ts';
+import openClawPlugin from '../../src/surfaces/openclaw/index.ts';
 import {
   APPROVAL_CHECK_PATH,
   type FakeEngineHandle,
@@ -27,6 +26,7 @@ const turn: TurnFacts = {
   turn_id: OWNER_DM_CTX.turnId,
   session_kind: 'owner_dm',
   sender_is_owner: true,
+  scheduled_job: null,
   supports_direct_send: true,
   approval_channel: 'openclaw_card',
 };
@@ -35,8 +35,11 @@ let engine: FakeEngineHandle;
 let host: ReturnType<typeof createCodexRuntimeHost>;
 
 function registerHost(openClawConfig?: unknown) {
-  const runtime = createCodexRuntimeHost({ openClawConfig });
-  createOpenClawPlugin({ baseUrl: engine.baseUrl, bearerToken }).register(runtime.api);
+  const runtime = createCodexRuntimeHost({
+    openClawConfig,
+    pluginConfig: { baseUrl: engine.baseUrl, bearerToken },
+  });
+  openClawPlugin.register(runtime.api);
   runtime.prepareTurnTools(OWNER_DM_CTX);
   return runtime;
 }
@@ -80,7 +83,7 @@ async function checkRead(input: ReadInput, facts = turn): Promise<ApprovalCheckR
   return (await response.json()) as ApprovalCheckResponse;
 }
 
-test('must-hold: fake engine check returns only a pending approval for an owner read', async () => {
+test('fake engine check returns only a pending approval for an owner read', async () => {
   const body = await checkRead(first);
   expect(Object.keys(body)).toEqual(['approval_required']);
   expect(engine.approvals.get(body.approval_required?.approval_id ?? '')?.status).toBe('pending');
@@ -90,33 +93,18 @@ test('must-hold: fake engine check returns only a pending approval for an owner 
   expect(readRequests()).toHaveLength(0);
 });
 
-test('must-hold: SurfaceClient checks approval over HTTP before reading', async () => {
-  const client = createOpenClawClient({
-    baseUrl: engine.baseUrl,
-    bearerToken,
-    limits: DEFAULT_LIMITS,
-  });
-  // Amendment 13 adds this method to SurfaceClient.
-  const surface: typeof client & {
-    checkApproval?(
-      check: { verb: 'read'; input: ReadInput },
-      facts: TurnFacts,
-    ): Promise<ApprovalPromptRef | null>;
-  } = client;
-  if (!surface.checkApproval) throw new Error('SurfaceClient.checkApproval is missing');
-  const approval = await surface.checkApproval({ verb: 'read', input: first }, turn);
-  expect(approval?.summary).toContain(first.item_ids[0]);
+test('must-hold: approval is checked over HTTP before reading', async () => {
+  const card = await cardFor(first, 'approval-check');
+  expect(card.description).toContain(first.item_ids[0]);
   expect(engine.requests.at(-1)).toEqual({
     method: 'POST',
     path: APPROVAL_CHECK_PATH,
     authorization: `Bearer ${bearerToken}`,
     body: { verb: 'read', input: first, turn },
   });
-  const same = await surface.checkApproval(
-    { verb: 'read', input: { ...first, call_id: 'continuation' } },
-    turn,
-  );
-  expect(same?.approval_id).toBe(approval?.approval_id);
+  const continued = await cardFor({ ...first, call_id: 'continuation' }, 'continued-check');
+  expect(continued.description).toBe(card.description);
+  expect(engine.approvals.size).toBe(1);
   expect(readRequests()).toHaveLength(0);
   expect(decisions()).toHaveLength(0);
 });

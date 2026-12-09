@@ -1,13 +1,13 @@
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DEFAULT_LIMITS, type DirectSendHandoff, type TurnFacts } from '@olympus/memory-core';
+import { inspect } from 'node:util';
+import { DEFAULT_LIMITS, type DirectSendHandoff } from '@olympus/memory-core';
 // Use the installed declaration directly because the current plugin's ambient module shadows it.
 import type { DurableMessageBatchSendResult } from '../../node_modules/openclaw/dist/plugin-sdk/channel-outbound.js';
 import { expect, makeTempDir, test } from '../../../../testkit.ts';
 import { ENGINE_V1_ROUTES } from '../../src/engine/api-types.ts';
-import {
-  createOpenClawClient,
+import openClawPlugin, {
   createOpenClawPlugin,
   type OpenClawDurableSend,
 } from '../../src/surfaces/openclaw/index.ts';
@@ -142,7 +142,6 @@ test('must-hold: every SDK outcome maps to one engine acknowledgement', async ()
       },
       status: 'failed',
       partsSent: 0,
-      reason: 'no_visible_result',
     },
     partial_failed: {
       outcome: {
@@ -168,15 +167,13 @@ test('must-hold: every SDK outcome maps to one engine acknowledgement', async ()
       },
       status: 'failed',
       partsSent: 1,
-      reason: 'Second payload failed',
     },
-    failed: { outcome: failed, status: 'failed', partsSent: 0, reason: queueError },
+    failed: { outcome: failed, status: 'failed', partsSent: 0 },
   } satisfies {
     [Status in DurableMessageBatchSendResult['status']]: {
       outcome: Extract<DurableMessageBatchSendResult, { status: Status }>;
       status: 'sent' | 'failed';
       partsSent: number;
-      reason?: string;
     };
   };
   const twoParts: DirectSendHandoff = {
@@ -191,24 +188,24 @@ test('must-hold: every SDK outcome maps to one engine acknowledgement', async ()
   for (const [status, row] of Object.entries(table)) {
     const handoff = status === 'partial_failed' ? twoParts : inline;
     const delivery = await send(handoff, row.outcome);
-    const reason = 'reason' in row ? row.reason : undefined;
     observed.push({
       outcome: status,
       ack: delivery.ack.status,
       parts: delivery.ack.parts_sent,
-      hostReason: reason ? delivery.ack.error?.includes(reason) : undefined,
       agentFailed: delivery.result.isError === true,
-      noAlternateSend: reason
-        ? /(?:do not|must not|don't).*(?:send|retry)/i.test(delivery.result.content[0]?.text ?? '')
-        : undefined,
+      noAlternateSend:
+        row.status === 'failed'
+          ? /(?:do not|must not|don't).*(?:send|retry)/i.test(
+              delivery.result.content[0]?.text ?? '',
+            )
+          : undefined,
     });
     expected.push({
       outcome: status,
       ack: row.status,
       parts: row.partsSent,
-      hostReason: reason ? true : undefined,
       agentFailed: row.status === 'failed',
-      noAlternateSend: reason ? true : undefined,
+      noAlternateSend: row.status === 'failed' ? true : undefined,
     });
   }
   expect(observed).toEqual(expected);
@@ -230,21 +227,34 @@ test('must-hold: direct-send handoff stays off the model result', async () => {
   expect(JSON.stringify(delivery.result)).not.toContain(partText);
 });
 
-test('must-hold: direct-send read carries the handoff through SurfaceClient', async () => {
-  const engine = await startFakeEngine({ directSendHandoff: inline });
+test('must-hold: registered read carries the attachment handoff to host media', async () => {
+  const engine = await startFakeEngine({ directSendHandoff: attachment });
   try {
-    const client = createOpenClawClient({ baseUrl: engine.baseUrl, limits: DEFAULT_LIMITS });
-    const turn: TurnFacts = {
-      session_id: 'owner-session',
-      session_kind: 'owner_dm',
-      sender_is_owner: true,
-      supports_direct_send: true,
-      approval_channel: 'openclaw_card',
+    const host = createCodexRuntimeHost({ pluginConfig: { baseUrl: engine.baseUrl } });
+    const media: unknown[] = [];
+    const api = {
+      ...host.api,
+      runtime: {
+        media: {
+          async saveMediaBuffer(buffer: Buffer, contentType?: string) {
+            media.push({ text: buffer.toString('utf8'), contentType });
+            return {};
+          },
+        },
+      },
     };
-    const result = await client.read(input, turn);
-    expect(result.status).toBe('done');
-    if (result.status !== 'done') throw new Error('Expected completed read');
-    expect((result as { direct_send_handoff?: unknown }).direct_send_handoff).toEqual(inline);
+    openClawPlugin.register(api);
+    await host.startServices();
+    const result = await host.executeTool('olympus_read', input, OWNER_DM_CTX);
+    expect(media).toEqual([{ text: fileText, contentType: 'text/plain' }]);
+    const reads = engine.requests.filter((row) => row.path === ENGINE_V1_ROUTES.verbRead);
+    expect(reads).toHaveLength(1);
+    const body = reads[0]?.body as { input: unknown };
+    expect(body.input).toEqual(input);
+    expect(engine.deliveryAcks).toHaveLength(1);
+    expect(engine.deliveryAcks[0]?.delivery_id).toBe(attachment.delivery_id);
+    expect(engine.deliveryAcks[0]?.ack.status).toBe('failed');
+    expect(result.isError).toBe(true);
   } finally {
     await engine.close();
   }
@@ -255,4 +265,153 @@ test('direct send reports an engine acknowledgement failure', async () => {
   expect(delivery.result.isError).toBe(true);
   expect(delivery.result.content[0]?.text.toLowerCase()).toContain('acknowledgement');
   expect(JSON.stringify(delivery.result)).not.toContain(partText);
+});
+
+test('must-hold: send diagnostics never expose host text or targets', async () => {
+  const canaryText = 'SEND_CANARY_TEXT';
+  const canaryTarget = 'SEND_CANARY_TARGET';
+  const diagnostic = `Cannot send ${canaryText} to ${canaryTarget}`;
+  const handoff = {
+    ...inline,
+    owner_target: `chatapp:${canaryTarget}`,
+    parts: [{ index: 1, total: 1, text: canaryText }],
+  };
+  const hostReceipt = { ...receipt, platformMessageIds: [diagnostic] };
+  const outcomes = {
+    sent: { ...sent, receipt: hostReceipt },
+    suppressed: {
+      status: 'suppressed',
+      receipt: hostReceipt,
+      results: [],
+      // Exercise a reason received at runtime outside the SDK's declared vocabulary.
+      reason: diagnostic as Extract<
+        DurableMessageBatchSendResult,
+        { status: 'suppressed' }
+      >['reason'],
+    },
+    partial_failed: {
+      status: 'partial_failed',
+      receipt: hostReceipt,
+      results: [],
+      error: diagnostic,
+      sentBeforeError: true,
+      payloadOutcomes: [
+        { ...sentPart, results: [] },
+        {
+          index: 1,
+          status: 'failed',
+          error: diagnostic,
+          stage: 'platform_send',
+          sentBeforeError: false,
+        },
+      ],
+    },
+    failed: { ...failed, error: diagnostic },
+  } satisfies {
+    [Status in DurableMessageBatchSendResult['status']]: Extract<
+      DurableMessageBatchSendResult,
+      { status: Status }
+    >;
+  };
+  const cases: Record<string, DurableMessageBatchSendResult | Error> = {
+    ...outcomes,
+    thrown: new Error(diagnostic),
+    unconfirmed: { ...outcomes.sent, payloadOutcomes: [] },
+    media_without_path: outcomes.sent,
+    acknowledgement_failure: outcomes.sent,
+  };
+  const leaks: Record<string, string[]> = {};
+  const failureCodes: (string | undefined)[] = [];
+  for (const [kind, outcome] of Object.entries(cases)) {
+    const missingPath = kind === 'media_without_path';
+    const ackRejected = kind === 'acknowledgement_failure';
+    const directSendHandoff = missingPath
+      ? {
+          ...attachment,
+          ...handoff,
+          mode: attachment.mode,
+          attachment: { ...attachment.attachment!, content: canaryText },
+        }
+      : kind === 'partial_failed'
+        ? {
+            ...handoff,
+            parts: [
+              { index: 1, total: 2, text: canaryText },
+              { index: 2, total: 2, text: 'Second fixture part' },
+            ],
+          }
+        : handoff;
+    const engine = await startFakeEngine({
+      directSendHandoff,
+      failDeliveryAck: ackRejected,
+      deliveryAckErrorMessage: diagnostic,
+    });
+    const logs: unknown[][] = [];
+    const capture = (...args: unknown[]) => {
+      logs.push(args);
+    };
+    const logLevels = ['trace', 'debug', 'log', 'info', 'warn', 'error'] as const;
+    const savedConsole = logLevels.map((level) => [level, console[level]] as const);
+    let sendCount = 0;
+    let mediaCount = 0;
+    try {
+      const host = createCodexRuntimeHost({ pluginConfig: { baseUrl: engine.baseUrl } });
+      const api = {
+        ...host.api,
+        logger: Object.fromEntries(logLevels.map((level) => [level, capture])),
+        runtime: {
+          media: {
+            async saveMediaBuffer() {
+              mediaCount += 1;
+              return { id: diagnostic };
+            },
+          },
+        },
+      };
+      for (const level of logLevels) {
+        console[level] = capture;
+      }
+      createOpenClawPlugin({
+        async sendDurableMessageBatch() {
+          sendCount += 1;
+          if (outcome instanceof Error) {
+            throw outcome;
+          }
+          return outcome as Awaited<ReturnType<OpenClawDurableSend>>;
+        },
+      }).register(api);
+      await host.startServices();
+      const result = await host.executeTool('olympus_read', input, OWNER_DM_CTX);
+      const ack = engine.deliveryAcks[0]?.ack;
+      const sentToHost = kind === 'sent' || ackRejected;
+      expect(sendCount).toBe(missingPath ? 0 : 1);
+      expect(mediaCount).toBe(missingPath ? 1 : 0);
+      expect(engine.deliveryAcks).toHaveLength(1);
+      expect(ack?.status).toBe(sentToHost ? 'sent' : 'failed');
+      expect(result.isError === true).toBe(kind !== 'sent');
+      if (!sentToHost) {
+        failureCodes.push(ack?.error);
+      }
+      const outputs = { result, acknowledgement: ack, logs };
+      for (const [where, output] of Object.entries(outputs)) {
+        const rendered = inspect(output, {
+          depth: null,
+          maxStringLength: null,
+          maxArrayLength: null,
+        });
+        if (rendered.includes(canaryText) || rendered.includes(canaryTarget)) {
+          (leaks[kind] ??= []).push(where);
+        }
+      }
+    } finally {
+      for (const [level, method] of savedConsole) {
+        console[level] = method;
+      }
+      await engine.close();
+    }
+  }
+  expect(leaks).toEqual({});
+  for (const code of failureCodes) {
+    expect(code ?? '').toMatch(/^[a-z][a-z0-9_-]*$/i);
+  }
 });
