@@ -1,13 +1,15 @@
 // Child-metadata inheritance, parent propagation, and tier-decision helpers for the write path
-// (Plan 3.2, R8, Amendments 4, 5 & 7, Fix 2).
+// (Plan 3.2, R8, Amendments 4, 5, 7, 38 & 42).
 
 import type { SecretScreen } from '../contracts/secret-screen.ts';
 import type {
   ImportSettledItemInput,
   ItemOriginal,
   RecordExtractResultInput,
+  UpsertChunkInput,
   UpsertItemInput,
 } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
 import {
   LEVEL_SECRET,
   LEVEL_SECURE,
@@ -16,16 +18,67 @@ import {
   type Level,
   type TierSource,
 } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
-import { parseJsonObject, serializeItemOriginal } from './helpers.ts';
 import {
-  queryItemDescendants,
-  recomputeItems,
-  resolveEffectiveTierForItem,
-  resolveOwnRuleTier,
-  resolveParentItemRuleTier,
-} from './rules.ts';
-import type { VectorOps } from './vectors.ts';
+  deleteChunksForItem,
+  purgeDerivedForItem,
+  writeChunksForItem,
+  type ChunkAnchor,
+} from './chunks.ts';
+import type { SqliteDatabase } from './driver.ts';
+import { parseJsonObject, serializeItemOriginal, sha256Text } from './helpers.ts';
+import { resolveItemTierSql, type SingleItemRuleInput } from './rule-resolver.ts';
+import { recomputeByWhere } from './rules.ts';
+
+export function computeBodyHash(
+  inputHash: string | null | undefined,
+  inputText: string | null | undefined,
+  fallback: string | null,
+): string | null {
+  if (inputHash !== undefined) return inputHash;
+  if (inputText !== undefined) return inputText !== null ? sha256Text(inputText) : null;
+  return fallback;
+}
+
+export function applyItemChunks(params: {
+  readonly db: SqliteDatabase;
+  readonly dataDir: string;
+  readonly limits: Limits;
+  readonly anchor: ChunkAnchor;
+  readonly chunks: readonly UpsertChunkInput[] | undefined;
+  readonly deleteExistingOnOmit: boolean;
+  readonly bodyChanged: boolean;
+  readonly hadExisting: boolean;
+  readonly now: number;
+}): { readonly chunksReplaced: boolean; readonly purgedDerived: boolean } {
+  const {
+    db,
+    dataDir,
+    limits,
+    anchor,
+    chunks,
+    deleteExistingOnOmit,
+    bodyChanged,
+    hadExisting,
+    now,
+  } = params;
+  if (anchor.status !== 'live') {
+    return {
+      chunksReplaced: false,
+      purgedDerived: purgeDerivedForItem(db, anchor.id) || Boolean(chunks?.length),
+    };
+  }
+  if (chunks !== undefined) {
+    if (bodyChanged && hadExisting) deleteChunksForItem(db, anchor.id);
+    const res = writeChunksForItem(db, dataDir, limits, anchor, chunks, now);
+    if (!res.applied)
+      throw new Error(`Chunk write refused: ${res.reason ?? 'member_not_eligible'}`);
+    return { chunksReplaced: true, purgedDerived: false };
+  }
+  if (deleteExistingOnOmit || (bodyChanged && hadExisting)) {
+    return { chunksReplaced: false, purgedDerived: deleteChunksForItem(db, anchor.id) };
+  }
+  return { chunksReplaced: false, purgedDerived: false };
+}
 
 export type DbItemRow = Omit<Item, 'is_from_me' | 'saved_at_estimated' | 'extract_partial'> & {
   readonly is_from_me: number;
@@ -69,38 +122,37 @@ export interface InheritedFields {
   readonly savedAtEstimated: number;
 }
 
-/**
- * Single child-metadata inheritance helper (Amendments 4 & 5, Fix 2).
- * Explicit `null` on sender, date, or conversation inherits from the parent like omission.
- */
+/** Single child-metadata inheritance helper (Amendments 4, 5 & 38). */
 export function resolveChildFields(
   u: UpsertItemInput | undefined,
+  savedEx: DbItemRow | undefined,
   ex: DbItemRow | undefined,
   parent: ParentRow | undefined,
   exInh: { follows_conv: number; follows_folders: number } | undefined,
   now: number,
 ): InheritedFields {
-  let followsConv = 0;
-  let followsFolders = 0;
-  if (parent) {
-    if (!ex) {
-      followsConv = u?.conversation_id == null ? 1 : 0;
-      followsFolders = !u?.folder_ids?.length ? 1 : 0;
-    } else {
-      followsConv =
-        u?.conversation_id !== undefined
-          ? u.conversation_id === null
-            ? 1
-            : 0
-          : (exInh?.follows_conv ?? 0);
-      followsFolders =
-        u?.folder_ids !== undefined
-          ? u.folder_ids.length === 0
-            ? 1
-            : 0
-          : (exInh?.follows_folders ?? 0);
-    }
-  }
+  const followsConv = !parent
+    ? 0
+    : !ex
+      ? u?.conversation_id == null
+        ? 1
+        : 0
+      : u?.conversation_id !== undefined
+        ? u.conversation_id === null
+          ? 1
+          : 0
+        : (exInh?.follows_conv ?? 0);
+  const followsFolders = !parent
+    ? 0
+    : !ex
+      ? !u?.folder_ids?.length
+        ? 1
+        : 0
+      : u?.folder_ids !== undefined
+        ? u.folder_ids.length === 0
+          ? 1
+          : 0
+        : (exInh?.follows_folders ?? 0);
 
   const convId =
     followsConv && parent
@@ -108,10 +160,9 @@ export function resolveChildFields(
       : u?.conversation_id !== undefined
         ? u.conversation_id
         : (ex?.conversation_id ?? null);
-  const senderId = !ex
-    ? (u?.sender_identity_id ?? parent?.sender_identity_id ?? null)
-    : u?.sender_identity_id !== undefined
-      ? (u.sender_identity_id ?? parent?.sender_identity_id ?? null)
+  const senderId =
+    !ex || u?.sender_identity_id !== undefined
+      ? (u?.sender_identity_id ?? parent?.sender_identity_id ?? null)
       : ex.sender_identity_id;
   const isFromMe =
     u?.is_from_me !== undefined
@@ -123,20 +174,18 @@ export function resolveChildFields(
         : u?.sender_identity_id != null
           ? 0
           : (parent?.is_from_me ?? 0);
-  const authoredAt = !ex
-    ? (u?.authored_at ?? parent?.authored_at ?? null)
-    : u?.authored_at !== undefined
-      ? (u.authored_at ?? parent?.authored_at ?? null)
+  const authoredAt =
+    !ex || u?.authored_at !== undefined
+      ? (u?.authored_at ?? parent?.authored_at ?? null)
       : ex.authored_at;
-  const savedAt = ex ? ex.saved_at : (u?.saved_at ?? parent?.saved_at ?? now);
-  const savedAtEstimated =
-    u?.saved_at_estimated !== undefined
+  const savedAt = savedEx ? savedEx.saved_at : (u?.saved_at ?? parent?.saved_at ?? now);
+  const savedAtEstimated = savedEx
+    ? savedEx.saved_at_estimated
+    : u?.saved_at_estimated !== undefined
       ? u.saved_at_estimated
         ? 1
         : 0
-      : ex
-        ? ex.saved_at_estimated
-        : (parent?.saved_at_estimated ?? 0);
+      : (parent?.saved_at_estimated ?? 0);
 
   return {
     followsConv,
@@ -150,58 +199,73 @@ export function resolveChildFields(
   };
 }
 
+const FOLLOWING_CONV_CTE =
+  'WITH RECURSIVE conv_sub(id) AS (' +
+  'SELECT i.id FROM items i ' +
+  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_conv = 1 ' +
+  'WHERE i.parent_item_id = ? ' +
+  'UNION ' +
+  'SELECT i.id FROM items i ' +
+  'JOIN conv_sub s ON i.parent_item_id = s.id ' +
+  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_conv = 1)';
+
+const FOLLOWING_FOLDERS_CTE =
+  'WITH RECURSIVE fld_sub(id) AS (' +
+  'SELECT i.id FROM items i ' +
+  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1 ' +
+  'WHERE i.parent_item_id = ? ' +
+  'UNION ' +
+  'SELECT i.id FROM items i ' +
+  'JOIN fld_sub s ON i.parent_item_id = s.id ' +
+  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1)';
+
+const STRICT_DESCENDANTS_CTE =
+  'WITH RECURSIVE item_desc(id) AS (' +
+  'SELECT id FROM items WHERE parent_item_id = ? ' +
+  'UNION ' +
+  'SELECT i.id FROM items i JOIN item_desc s ON i.parent_item_id = s.id)';
+
 export function propagateParentChanges(
   db: SqliteDatabase,
+  limits: Limits,
   rootId: string,
   convId: string | null,
-  folderIds: readonly string[],
   now: number,
-  vectorOps: VectorOps,
 ): void {
-  const descendants = queryItemDescendants(db, rootId);
-  if (descendants.length === 0) return;
-  const updConv = db.prepare(
-    'UPDATE items SET conversation_id = ?, updated_at = ? WHERE id = ?',
-    'prop_conv',
-  );
-  const delF = db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'prop_del_f');
-  const insF = db.prepare(
-    'INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at) VALUES (?, ?, ?)',
-    'prop_ins_f',
-  );
-  const fGet = db.prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'prop_fget');
-  const convByItem = new Map<string, string | null>([[rootId, convId]]);
-  const foldersByItem = new Map<string, readonly string[]>([[rootId, folderIds]]);
-  const liveIds: string[] = [];
+  const hasChild = db
+    .prepare('SELECT 1 AS ok FROM items WHERE parent_item_id = ? LIMIT 1', 'prop_has_child')
+    .get<{ ok: number }>(rootId);
+  if (!hasChild) return;
 
-  for (const desc of descendants) {
-    const parentConv = convByItem.get(desc.parent_item_id) ?? null;
-    const parentFolders = foldersByItem.get(desc.parent_item_id) ?? [];
-    if (desc.follows_conv === 1) {
-      if (desc.conversation_id !== parentConv) updConv.run(parentConv, now, desc.id);
-      convByItem.set(desc.id, parentConv);
-    } else {
-      convByItem.set(desc.id, desc.conversation_id);
-    }
-    if (desc.follows_folders === 1) {
-      delF.run(desc.id);
-      for (const fid of parentFolders) insF.run(desc.id, fid, now);
-      foldersByItem.set(desc.id, parentFolders);
-    } else {
-      foldersByItem.set(
-        desc.id,
-        fGet.all<{ folder_id: string }>(desc.id).map((r) => r.folder_id),
-      );
-    }
-    if (desc.status === 'live') liveIds.push(desc.id);
-  }
-  if (liveIds.length > 0) recomputeItems(db, liveIds, now, vectorOps);
+  db.prepare(
+    `${FOLLOWING_CONV_CTE}
+     UPDATE items SET conversation_id = ?, updated_at = ?
+     WHERE id IN (SELECT id FROM conv_sub) AND conversation_id IS NOT ?`,
+    'prop_conv_set',
+  ).run(rootId, convId, now, convId);
+  db.prepare(
+    `${FOLLOWING_FOLDERS_CTE}
+     DELETE FROM item_folders WHERE item_id IN (SELECT id FROM fld_sub)`,
+    'prop_del_f_set',
+  ).run(rootId);
+  db.prepare(
+    `${FOLLOWING_FOLDERS_CTE}
+     INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at)
+     SELECT s.id, rf.folder_id, ?
+     FROM fld_sub s
+     JOIN item_folders rf ON rf.item_id = ?`,
+    'prop_ins_f_set',
+  ).run(rootId, now, rootId);
+  recomputeByWhere(
+    db,
+    limits,
+    `items.id IN (${STRICT_DESCENDANTS_CTE} SELECT id FROM item_desc)`,
+    [rootId],
+    now,
+  );
 }
 
 export interface TierResolutionResult {
-  readonly title: string | null;
-  readonly metaJson: string;
-  readonly body: string | null;
   readonly tier: Level;
   readonly tierSource: TierSource;
   readonly tierModel: string | null;
@@ -212,7 +276,18 @@ export interface TierResolutionResult {
   readonly secretDetected: boolean;
 }
 
-export function resolveWriteTier(params: {
+const SECRET_RESULT = (tierSource: TierSource, secretDetected: boolean): TierResolutionResult => ({
+  tier: LEVEL_SECRET,
+  tierSource,
+  tierModel: null,
+  judgeVersion: null,
+  judgedHash: null,
+  judgedAt: null,
+  screenedHash: null,
+  secretDetected,
+});
+
+export function resolveWriteTier(p: {
   readonly db: SqliteDatabase;
   readonly secretScreen: SecretScreen;
   readonly kind: 'upsert' | 'extract' | 'import_settled';
@@ -224,86 +299,60 @@ export function resolveWriteTier(params: {
   readonly parentItemId: string | null;
   readonly convId: string | null;
   readonly senderId: string | null;
-  readonly folderIds: readonly string[];
-  readonly personIds: readonly string[];
+  readonly folders: SingleItemRuleInput['folders'];
+  readonly people: SingleItemRuleInput['people'];
   readonly rawTitle: string | null;
   readonly rawMeta: string;
   readonly candBody: string | null;
   readonly bodyHash: string | null;
   readonly bodyChanged: boolean;
 }): TierResolutionResult {
-  const {
-    db,
-    secretScreen,
-    kind,
-    input,
-    ex,
-    itemId,
-    accountId,
-    source,
-    parentItemId,
-    convId,
-    senderId,
-    folderIds,
-    personIds,
-    rawTitle,
-    rawMeta,
-    candBody,
-    bodyHash,
-    bodyChanged,
-  } = params;
-  const isImp = kind === 'import_settled';
-  const imp = isImp ? (input as ImportSettledItemInput) : undefined;
-
-  const scr = secretScreen.screen({
-    title: rawTitle,
-    body_text: candBody,
-    metadata: parseJsonObject(rawMeta),
+  // A Secret item is final: asked first before screening or reading rules (L0 Amendment 42).
+  if (p.ex && Number(p.ex.tier) === LEVEL_SECRET) {
+    return SECRET_RESULT(p.ex.tier_source, false);
+  }
+  const imp = p.kind === 'import_settled' ? (p.input as ImportSettledItemInput) : undefined;
+  const scr = p.secretScreen.screen({
+    title: p.rawTitle,
+    body_text: p.candBody,
+    metadata: parseJsonObject(p.rawMeta),
   });
-  const keepSecret =
-    !bodyChanged && ex?.tier === LEVEL_SECRET && ex.tier_source === 'secret_screen';
-  const secretDetected =
-    scr.secret_detected || keepSecret || (imp !== undefined && imp.settled_tier === LEVEL_SECRET);
-
-  let title = rawTitle;
-  let metaJson = rawMeta;
-  let body = candBody;
+  if (scr.secret_detected || (imp !== undefined && imp.settled_tier === LEVEL_SECRET)) {
+    return SECRET_RESULT(scr.secret_detected ? 'secret_screen' : imp!.settled_tier_source, true);
+  }
+  if (!imp && p.bodyChanged && p.ex) {
+    p.db.prepare('DELETE FROM item_judge_verdicts WHERE item_id = ?', 'write_clr_jv').run(p.itemId);
+  }
+  const row = resolveItemTierSql(p.db, {
+    itemId: p.itemId,
+    accountId: p.accountId,
+    source: p.source,
+    parentItemId: p.parentItemId,
+    conversationId: p.convId,
+    senderIdentityId: p.senderId,
+    bodyHash: p.bodyHash,
+    folders: p.folders,
+    people: p.people,
+  });
+  const ownTier = row.own_tier === null ? null : (Number(row.own_tier) as Level);
+  const ancTier = row.anc_tier === null ? null : (Number(row.anc_tier) as Level);
   let tier: Level = LEVEL_SECURE;
   let tierSource: TierSource = 'pending';
   let tierModel: string | null = null;
   let judgeVersion: string | null = null;
   let judgedHash: string | null = null;
   let judgedAt: number | null = null;
-  let screenedHash: string | null = bodyHash ?? ex?.screened_hash ?? null;
+  let screenedHash: string | null = p.bodyHash ?? p.ex?.screened_hash ?? null;
 
-  if (secretDetected) {
-    tier = LEVEL_SECRET;
-    tierSource =
-      scr.secret_detected || keepSecret
-        ? 'secret_screen'
-        : imp
-          ? imp.settled_tier_source
-          : 'secret_screen';
-    body = null;
-    if (scr.secret_detected) {
-      title = scr.masked_title;
-      metaJson = scr.masked_metadata ? JSON.stringify(scr.masked_metadata) : '{}';
-    }
-  } else if (imp) {
-    const own = resolveOwnRuleTier(db, {
-      itemId,
-      accountId,
-      source,
-      conversationId: convId,
-      senderIdentityId: senderId,
-      folderIds,
-      personIds,
-    });
-    const pTier = resolveParentItemRuleTier(db, parentItemId);
+  if (imp) {
     const effRule =
-      own && pTier !== null && pTier > own.tier
-        ? { tier: pTier, tierSource: 'owner_rule' as const }
-        : (own ?? (pTier !== null ? { tier: pTier, tierSource: 'owner_rule' as const } : null));
+      ownTier !== null && ancTier !== null && ancTier > ownTier
+        ? { tier: ancTier, tierSource: 'owner_rule' as const }
+        : ownTier !== null
+          ? { tier: ownTier, tierSource: row.own_source! }
+          : ancTier !== null
+            ? { tier: ancTier, tierSource: 'owner_rule' as const }
+            : null;
     if (effRule && effRule.tier > imp.settled_tier) {
       tier = effRule.tier;
       tierSource = effRule.tierSource;
@@ -316,78 +365,37 @@ export function resolveWriteTier(params: {
       judgedAt = imp.judged_at ?? null;
       screenedHash = imp.screened_hash ?? screenedHash;
     }
+  } else if (ownTier === null && p.ex && !p.bodyChanged && p.ex.tier_source !== 'owner_rule') {
+    tier = p.ex.tier;
+    tierSource = p.ex.tier_source;
+    tierModel = p.ex.tier_model;
+    judgeVersion = p.ex.judge_version;
+    judgedHash = p.ex.judged_hash;
+    judgedAt = p.ex.judged_at;
+    if (ancTier !== null && (ancTier > tier || (tierSource === 'pending' && ancTier >= tier))) {
+      tier = ancTier;
+      tierSource = 'owner_rule';
+      tierModel = judgeVersion = judgedHash = judgedAt = null;
+    }
   } else {
-    if (bodyChanged && ex) {
-      db.prepare('DELETE FROM item_judge_verdicts WHERE item_id = ?', 'write_clr_jv').run(itemId);
-    }
-    const own = resolveOwnRuleTier(db, {
-      itemId,
-      accountId,
-      source,
-      conversationId: convId,
-      senderIdentityId: senderId,
-      folderIds,
-      personIds,
-    });
-    if (!own && ex && !bodyChanged && ex.tier_source !== 'owner_rule') {
-      tier = ex.tier;
-      tierSource = ex.tier_source;
-      tierModel = ex.tier_model;
-      judgeVersion = ex.judge_version;
-      judgedHash = ex.judged_hash;
-      judgedAt = ex.judged_at;
-      const pTier = resolveParentItemRuleTier(db, parentItemId);
-      if (pTier !== null && (pTier > tier || (tierSource === 'pending' && pTier >= tier))) {
-        tier = pTier;
-        tierSource = 'owner_rule';
-        tierModel = null;
-        judgeVersion = null;
-        judgedHash = null;
-        judgedAt = null;
-      }
-    } else {
-      const resolved = resolveEffectiveTierForItem(db, {
-        itemId,
-        accountId,
-        source,
-        parentItemId,
-        conversationId: convId,
-        senderIdentityId: senderId,
-        folderIds,
-        personIds,
-        bodyHash,
-      });
-      tier = resolved.tier;
-      tierSource = resolved.tierSource;
-      tierModel = resolved.tierModel;
-      judgeVersion = resolved.judgeVersion;
-      judgedHash = resolved.judgedHash;
-      judgedAt = resolved.judgedAt;
-    }
-  }
-  if (tier === LEVEL_SECRET) {
-    body = null;
-    if (!scr.secret_detected) {
-      title = null;
-      metaJson = '{}';
-    }
-    tierModel = null;
-    judgeVersion = null;
-    judgedHash = null;
-    judgedAt = null;
+    tier = Number(row.eff_tier) as Level;
+    tierSource = row.eff_source;
+    tierModel = row.tier_model;
+    judgeVersion = row.judge_version;
+    judgedHash = row.judged_hash;
+    judgedAt = row.judged_at;
   }
 
-  return {
-    title,
-    metaJson,
-    body,
-    tier,
-    tierSource,
-    tierModel,
-    judgeVersion,
-    judgedHash,
-    judgedAt,
-    screenedHash,
-    secretDetected,
-  };
+  return tier === LEVEL_SECRET
+    ? SECRET_RESULT(tierSource, false)
+    : {
+        tier,
+        tierSource,
+        tierModel,
+        judgeVersion,
+        judgedHash,
+        judgedAt,
+        screenedHash,
+        secretDetected: false,
+      };
 }

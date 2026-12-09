@@ -96,6 +96,12 @@ function chunkMembers(fid: string, ids: string[], listing: string, last: boolean
 }
 export function createXConnector(options: XConnectorOptions = {}): Core.Connector {
   const base = (options.apiBaseUrl ?? 'https://api.x.com/2').replace(/\/?$/, '/');
+  const origin = new URL(base).origin;
+  const http = Object.freeze({ signed: Object.freeze([origin]) });
+  const descriptor =
+    origin === X_SOURCE_DESCRIPTOR.http?.signed[0]
+      ? X_SOURCE_DESCRIPTOR
+      : Object.freeze({ ...X_SOURCE_DESCRIPTOR, http });
   const rawSz = Math.floor(options.pageSize ?? X_API_MAX_RESULTS);
   const pageSize = Math.max(1, Math.min(rawSz, X_API_MAX_RESULTS));
   const sz = String(pageSize);
@@ -268,6 +274,6 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
       return { outcome, items_emitted: total, message, ...retry };
     }
   }
-  return { descriptor: X_SOURCE_DESCRIPTOR, sync, identify };
+  return { descriptor, sync, identify };
 }
 export const xConnector: Core.Connector = createXConnector();

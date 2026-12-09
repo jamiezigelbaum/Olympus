@@ -2,7 +2,9 @@
 
 import { createHash } from 'node:crypto';
 import type { ItemOriginal, ScopedItem, UpsertChunkInput } from '../contracts/store.ts';
+import type { LimitName, Limits } from '../limits.ts';
 import {
+  IDENTITY_NAME_SOURCE_ORDER,
   LEVEL_PRIVATE,
   secureUnitKey,
   type Chunk,
@@ -15,7 +17,37 @@ import {
   type TotalMatching,
   type WorkFailure,
 } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
+
+const ONE_SECOND = 1;
+export const MS_PER_SECOND = ONE_SECOND * 1_000;
+
+/** Single SQL expression ranking `identities.name_source` from `IDENTITY_NAME_SOURCE_ORDER` (A39). */
+export const IDENTITY_NAME_SOURCE_RANK_SQL = `CASE name_source ${IDENTITY_NAME_SOURCE_ORDER.map((s, i) => `WHEN '${s}' THEN ${i}`).join(' ')} ELSE -1 END`;
+
+export function assertClosedCode(
+  value: unknown,
+  codes: Readonly<Record<string, string>>,
+  label: string,
+): void {
+  if (typeof value !== 'string' || !Object.hasOwn(codes, value)) {
+    throw new RangeError(`Invalid ${label}`);
+  }
+}
+
+export function assertWithinLimit(
+  value: number,
+  limitName: LimitName,
+  limits: Limits,
+  capGlobal = false,
+): void {
+  const max = limits[limitName];
+  if (value > max) throw new RangeError(`Requested ${value} exceeds ${limitName} (${max})`);
+  if (capGlobal && value > limits.TOTAL_MATCHING_CAP) {
+    throw new RangeError(
+      `Requested ${value} exceeds TOTAL_MATCHING_CAP (${limits.TOTAL_MATCHING_CAP})`,
+    );
+  }
+}
 
 export const hashItemId = (accountId: string, externalId: string): string =>
   createHash('sha256').update(accountId).update('\0').update(externalId).digest('hex');
@@ -82,21 +114,14 @@ export function validateChunkOffsets(
   }
 }
 
-const ORIGINALS_TABLE_DBS = new WeakSet<SqliteDatabase>();
-
-export function hasOriginalsTable(db: SqliteDatabase): boolean {
-  if (ORIGINALS_TABLE_DBS.has(db)) return true;
-  const row = db
-    .prepare(
-      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'originals_owed'",
-      'orig_has_tbl',
-    )
-    .get<{ ok: number }>();
-  if (row !== undefined) {
-    ORIGINALS_TABLE_DBS.add(db);
-    return true;
+export function parseStringArrayJson(raw: unknown): string[] {
+  if (typeof raw !== 'string' || raw.length === 0 || raw === '[]') return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
   }
-  return false;
 }
 
 export function serializeItemOriginal(original: ItemOriginal): string {
@@ -226,6 +251,7 @@ export function isContentWithheld(
   tier: Level,
   rows: ScopedUnitRow | readonly ScopedUnitRow[],
 ): boolean {
+  if (scope.metadataOnly) return true;
   if (tier <= LEVEL_PRIVATE) return false;
   if (tier > scope.maxLevel) return true;
   if (scope.secureUnits === undefined) return false;
@@ -270,7 +296,6 @@ export function sqlMaxLevelForScope(scope: ReadScope): Level {
 
 export function mapScopedItem(
   r: Record<string, unknown>,
-  folderNames: readonly string[],
   namesOnly: boolean,
   scope: ReadScope,
 ): ScopedItem {
@@ -280,7 +305,7 @@ export function mapScopedItem(
     sender_name_source: _3,
     sender_value_norm: _4,
     sender_person_name: _5,
-    _has_body_text: _6,
+    _folder_names_json: rawFolders,
     ...base
   } = r;
   const tier = Number(r.tier) as Level;
@@ -292,13 +317,14 @@ export function mapScopedItem(
   return {
     ...(base as unknown as ScopedItem),
     body_text: withheld || r.body_text == null ? null : String(r.body_text),
+    body_chars: Number(r.body_chars ?? 0),
     is_from_me: Number(r.is_from_me) === 1,
     saved_at_estimated: Number(r.saved_at_estimated) === 1,
     extract_partial: Number(r.extract_partial) === 1,
     content_withheld: withheld,
     resolved_sender: buildResolvedSender(r),
     conversation_title: r.conversation_title == null ? null : String(r.conversation_title),
-    folder_names: folderNames,
+    folder_names: parseStringArrayJson(rawFolders),
     names_only: namesOnly,
   };
 }

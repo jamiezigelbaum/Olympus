@@ -61,13 +61,13 @@ storeTest('a late embedding for a deleted chunk cannot resurrect its ID', async 
   const item = await message(store, owner.id, 'deletedvectorcanary');
   const data = chunk('deleted-vector', item.input.body_text!);
   assert.equal((await replace(store, item, data)).applied, true);
-  const chunks = await store.getChunksForItem(high, item.item_id);
+  const chunks = await store.getChunksForItem(high, item.item_id, { limit: 20 });
   assert.deepEqual(
     chunks.map(({ id }) => id),
     [data.id],
   );
   await store.upsertItem({ ...item.input, status: 'deleted', deleted_at: 2_000 });
-  assert.deepEqual(await store.getChunksForItem(high, item.item_id), []);
+  assert.deepEqual(await store.getChunksForItem(high, item.item_id, { limit: 20 }), []);
   assert.equal((await replace(store, item, data)).applied, false);
   assert.deepEqual((await store.searchVectors(high, { vector, limit: 10 })).hits, []);
 });

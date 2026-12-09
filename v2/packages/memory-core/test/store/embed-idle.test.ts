@@ -76,7 +76,7 @@ async function seed(store: Store, dir: string, accountId: string, from: number, 
       await store.recordWorkFailure({
         item_id: retiredOnly.item_id,
         stage: 'embed',
-        error: 'Synthetic retry with only a retired vector',
+        error: 'internal',
         now_ms: now,
       });
 
@@ -120,7 +120,7 @@ async function seed(store: Store, dir: string, accountId: string, from: number, 
             await store.recordWorkFailure({
               item_id,
               stage: blocked,
-              error: 'Synthetic failure',
+              error: 'internal',
               now_ms: now,
             });
           }

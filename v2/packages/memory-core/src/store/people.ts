@@ -1,38 +1,35 @@
-// Strong/weak identity keys and atomic `joinPeople` (L0 Amendment 25, part B).
+// Strong/weak identity keys and atomic `joinPeople` (L0 Amendment 25, part B; rulings-1213 §2, §5).
 
 import { randomUUID } from 'node:crypto';
 import type { IdentityKey, JoinPeopleResult, UpsertIdentityInput } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
 import {
+  IDENTITY_NAME_SOURCE_ORDER,
   LEVEL_PRIVATE,
-  LEVEL_RESERVED_LOCAL,
-  LEVEL_SECRET,
-  LEVEL_SECURE,
+  LINK_REASON_CODES,
   isStrongIdentityKind,
   type Identity,
-  type Level,
-  type OwnerRule,
-  type PeopleExclusion,
+  type IdentityNameSource,
+  type LinkReasonCode,
 } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
-import { mapIdentity } from './helpers.ts';
+import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
+import { assertClosedCode, IDENTITY_NAME_SOURCE_RANK_SQL, mapIdentity } from './helpers.ts';
 import { recomputeByWhere, targetSelector } from './rules.ts';
-import { createVectorOps, type VectorOps } from './vectors.ts';
 
-const TIER_RANK_ORDER: readonly (Level | null)[] = [
-  LEVEL_PRIVATE,
-  null,
-  LEVEL_SECURE,
-  LEVEL_RESERVED_LOCAL,
-  LEVEL_SECRET,
-];
+const REFRESH_PERSON_NAME_SQL = `UPDATE people
+  SET display_name = COALESCE(
+    (SELECT display_name FROM identities
+     WHERE person_id = people.id
+       AND display_name IS NOT NULL AND TRIM(display_name) != ''
+     ORDER BY (${IDENTITY_NAME_SOURCE_RANK_SQL}) DESC, created_at ASC, rowid ASC
+     LIMIT 1),
+    display_name
+  ),
+  updated_at = ?
+  WHERE id = ? AND is_owner = 0`;
 
-function tierRuleRank(tier: Level | null): number {
-  return TIER_RANK_ORDER.indexOf(tier);
-}
-
-function tierOf(rule: OwnerRule | null): Level | null {
-  if (!rule || rule.tier === null) return null;
-  return Number(rule.tier) as Level;
+function refreshPersonDisplayName(db: SqliteDatabase, personId: string, now: number): void {
+  db.prepare(REFRESH_PERSON_NAME_SQL, 'person_refresh_name').run(now, personId);
 }
 
 export function findIdentityRowByKey(
@@ -58,7 +55,13 @@ export function findIdentityByKey(db: SqliteDatabase, key: IdentityKey): Identit
 }
 
 export function applyUpsertIdentity(db: SqliteDatabase, i: UpsertIdentityInput): Identity {
+  assertClosedCode(i.link_reason, LINK_REASON_CODES, 'link_reason');
   const now = Date.now();
+  const hasName = i.display_name != null && i.display_name.trim().length > 0;
+  const nextName = hasName ? i.display_name! : null;
+  const nextSource: IdentityNameSource = hasName ? (i.name_source ?? 'raw') : 'raw';
+  const nextRank = hasName ? IDENTITY_NAME_SOURCE_ORDER.indexOf(nextSource) : -1;
+
   const row = db.transaction(() => {
     const existing = findIdentityRowByKey(db, {
       kind: i.kind,
@@ -66,11 +69,17 @@ export function applyUpsertIdentity(db: SqliteDatabase, i: UpsertIdentityInput):
       source: i.source,
     });
     if (existing) {
-      return db
+      const exHasName =
+        existing.display_name != null && String(existing.display_name).trim().length > 0;
+      const exRank = exHasName
+        ? IDENTITY_NAME_SOURCE_ORDER.indexOf(existing.name_source as IdentityNameSource)
+        : -1;
+      const replaceName = hasName && nextRank >= exRank;
+      const updated = db
         .prepare(
           `UPDATE identities SET
-             display_name = CASE WHEN ? = 1 THEN ? ELSE display_name END,
-             name_source = COALESCE(?, name_source),
+             display_name = ?,
+             name_source = ?,
              is_shared = CASE WHEN ? = 1 THEN ? ELSE is_shared END,
              link_reason = ?,
              updated_at = ?
@@ -78,17 +87,18 @@ export function applyUpsertIdentity(db: SqliteDatabase, i: UpsertIdentityInput):
           'identity_update_existing',
         )
         .get<Record<string, unknown>>(
-          i.display_name !== undefined ? 1 : 0,
-          i.display_name ?? null,
-          i.name_source ?? null,
+          replaceName ? nextName : exHasName ? String(existing.display_name) : null,
+          replaceName ? nextSource : exHasName ? String(existing.name_source) : 'raw',
           i.is_shared !== undefined ? 1 : 0,
           i.is_shared ? 1 : 0,
           i.link_reason,
           now,
           String(existing.id),
         )!;
+      refreshPersonDisplayName(db, String(existing.person_id), now);
+      return updated;
     }
-    return db
+    const inserted = db
       .prepare(
         `INSERT INTO identities(id, person_id, kind, value_norm, display_name, name_source,
            is_shared, link_reason, source, created_at, updated_at)
@@ -100,14 +110,16 @@ export function applyUpsertIdentity(db: SqliteDatabase, i: UpsertIdentityInput):
         i.person_id,
         i.kind,
         i.value_norm,
-        i.display_name ?? null,
-        i.name_source ?? 'raw',
+        nextName,
+        nextSource,
         i.is_shared ? 1 : 0,
         i.link_reason,
         i.source,
         now,
         now,
       )!;
+    refreshPersonDisplayName(db, i.person_id, now);
+    return inserted;
   })();
   return mapIdentity(row);
 }
@@ -142,113 +154,124 @@ function replacePersonIdInJsonValue(
   return { next: value, changed: false };
 }
 
+const RANK_SQL = (col: string): string =>
+  `CASE WHEN ${col} IS NULL THEN 1 WHEN ${col} = ${LEVEL_PRIVATE} THEN 0 ELSE ${col} END`;
+
 function mergePersonRules(
   db: SqliteDatabase,
+  limits: Limits,
   fromPersonId: string,
   intoPersonId: string,
   now: number,
 ): void {
-  const fromRules = db
-    .prepare(
-      "SELECT * FROM owner_rules WHERE target_kind = 'person' AND target_id = ?",
-      'join_p_rules_from',
-    )
-    .all<OwnerRule>(fromPersonId);
-  const intoTierRule =
-    db
-      .prepare(
-        "SELECT * FROM owner_rules WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'",
-        'join_p_tier_into',
-      )
-      .get<OwnerRule>(intoPersonId) ?? null;
-  const fromTierRule = fromRules.find((r) => r.rule_kind === 'tier') ?? null;
+  // 1. If `from` has no tier rule and `into` has a Private rule, no-rule (rank 1) wins over Private (0).
+  db.prepare(
+    `DELETE FROM owner_rules
+     WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'
+       AND tier = ${LEVEL_PRIVATE}
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules f
+         WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'
+       )`,
+    'join_p_tier_drop_priv',
+  ).run(intoPersonId, fromPersonId);
 
-  const delRule = db.prepare('DELETE FROM owner_rules WHERE id = ?', 'join_p_rule_del');
-  const moveRule = db.prepare(
-    'UPDATE owner_rules SET target_id = ?, updated_at = ? WHERE id = ?',
-    'join_p_rule_move',
+  // 2. If both have a tier rule and `from` outranks `into`, raise `into` from `from`.
+  db.prepare(
+    `UPDATE owner_rules
+     SET tier = (SELECT f.tier FROM owner_rules f
+                 WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'),
+         value_json = (SELECT f.value_json FROM owner_rules f
+                       WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'),
+         source_origin = (SELECT f.source_origin FROM owner_rules f
+                          WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'),
+         updated_at = ?
+     WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'
+       AND EXISTS (
+         SELECT 1 FROM owner_rules f
+         WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'
+           AND ${RANK_SQL('f.tier')} > ${RANK_SQL('owner_rules.tier')}
+       )`,
+    'join_p_tier_raise',
+  ).run(fromPersonId, fromPersonId, fromPersonId, now, intoPersonId, fromPersonId);
+
+  // 3. If only `from` has a tier rule and it outranks no-rule (> Private), move it to `into`.
+  db.prepare(
+    `UPDATE owner_rules SET target_id = ?, updated_at = ?
+     WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'
+       AND tier IS NOT NULL AND tier > ${LEVEL_PRIVATE}
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules s
+         WHERE s.target_kind = 'person' AND s.target_id = ? AND s.rule_kind = 'tier'
+       )`,
+    'join_p_tier_move',
+  ).run(intoPersonId, now, fromPersonId, intoPersonId);
+
+  // 4. Move non-tier person rules when `into` does not already hold that `rule_kind`.
+  db.prepare(
+    `UPDATE owner_rules SET target_id = ?, updated_at = ?
+     WHERE target_kind = 'person' AND target_id = ? AND rule_kind != 'tier'
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules s
+         WHERE s.target_kind = 'person' AND s.target_id = ? AND s.rule_kind = owner_rules.rule_kind
+       )`,
+    'join_p_other_move',
+  ).run(intoPersonId, now, fromPersonId, intoPersonId);
+
+  // 5. Remove any remaining rules targeting `fromPersonId`.
+  db.prepare(
+    "DELETE FROM owner_rules WHERE target_kind = 'person' AND target_id = ?",
+    'join_p_rule_del',
+  ).run(fromPersonId);
+
+  // 6. Rewrite references to `fromPersonId` inside `person_about` / `person_correction` in pages.
+  const pageStmt = db.prepare(
+    `SELECT rowid AS _rowid, id, value_json FROM owner_rules
+     WHERE rule_kind IN ('person_about','person_correction')
+       AND INSTR(value_json, ?) > 0
+       AND rowid > ?
+     ORDER BY rowid ASC
+     LIMIT ?`,
+    'join_p_rules_embedded_page',
   );
-  const raiseRule = db.prepare(
-    'UPDATE owner_rules SET tier = ?, value_json = ?, source_origin = ?, updated_at = ? WHERE id = ?',
-    'join_p_rule_raise',
-  );
-
-  // Merge tier rules monotonically: rank(Private)=0 < rank(null)=1 < rank(Secure)=2 < Reserved < Secret.
-  const fromRank = tierRuleRank(tierOf(fromTierRule));
-  const intoRank = tierRuleRank(tierOf(intoTierRule));
-  const nullRank = tierRuleRank(null);
-  if (fromTierRule && intoTierRule) {
-    if (fromRank > intoRank) {
-      raiseRule.run(
-        fromTierRule.tier,
-        fromTierRule.value_json,
-        fromTierRule.source_origin,
-        now,
-        intoTierRule.id,
-      );
-    }
-    delRule.run(fromTierRule.id);
-  } else if (fromTierRule) {
-    if (fromRank > nullRank) moveRule.run(intoPersonId, now, fromTierRule.id);
-    else delRule.run(fromTierRule.id);
-  } else if (intoTierRule && intoRank < nullRank) {
-    delRule.run(intoTierRule.id);
-  }
-
-  // Merge non-tier rules targeting `fromPersonId`.
-  const findIntoOther = db.prepare(
-    "SELECT id FROM owner_rules WHERE target_kind = 'person' AND target_id = ? AND rule_kind = ?",
-    'join_p_rule_into_kind',
-  );
-  for (const r of fromRules) {
-    if (r.rule_kind === 'tier') continue;
-    const existing = findIntoOther.get<{ id: string }>(intoPersonId, r.rule_kind);
-    if (existing) delRule.run(r.id);
-    else moveRule.run(intoPersonId, now, r.id);
-  }
-
-  // Rewrite references to `fromPersonId` inside `person_about` and `person_correction` value_json.
-  const embeddedRules = db
-    .prepare(
-      "SELECT id, value_json FROM owner_rules WHERE rule_kind IN ('person_about','person_correction')",
-      'join_p_rules_embedded',
-    )
-    .all<{ id: string; value_json: string }>();
   const updVal = db.prepare(
     'UPDATE owner_rules SET value_json = ?, updated_at = ? WHERE id = ?',
     'join_p_rule_val',
   );
-  for (const r of embeddedRules) {
-    if (!r.value_json.includes(fromPersonId)) continue;
-    try {
-      const parsed = JSON.parse(r.value_json) as unknown;
-      const rewritten = replacePersonIdInJsonValue(parsed, fromPersonId, intoPersonId);
-      if (rewritten.changed) {
-        updVal.run(JSON.stringify(rewritten.next), now, r.id);
+  walkKeysetPages<{ _rowid: number | bigint; id: string; value_json: string }>(
+    pageStmt,
+    limits.STORE_PAGE_ROWS,
+    0,
+    (last) => Number(last._rowid),
+    (cursor, lim) => [fromPersonId, cursor, lim],
+    (rows) => {
+      for (const r of rows) {
+        try {
+          const parsed = JSON.parse(r.value_json) as unknown;
+          const rewritten = replacePersonIdInJsonValue(parsed, fromPersonId, intoPersonId);
+          if (rewritten.changed) {
+            updVal.run(JSON.stringify(rewritten.next), now, r.id);
+          }
+        } catch {
+          // Leave unparseable JSON untouched.
+        }
       }
-    } catch {
-      // Leave unparseable JSON untouched.
-    }
-  }
-}
-
-export interface JoinPeopleOutcome {
-  readonly result: JoinPeopleResult;
-  readonly vectorOps: VectorOps;
+    },
+  );
 }
 
 export function applyJoinPeople(
   db: SqliteDatabase,
+  limits: Limits,
   fromPersonId: string,
   intoPersonId: string,
-  _reason: string,
-): JoinPeopleOutcome {
-  const vectorOps = createVectorOps();
+  _reason: LinkReasonCode,
+): JoinPeopleResult {
   if (fromPersonId === intoPersonId) {
-    return { result: { status: 'same' }, vectorOps };
+    return { status: 'same' };
   }
   const now = Date.now();
-  const result = db.transaction<JoinPeopleResult>(() => {
+  return db.transaction<JoinPeopleResult>(() => {
     const getPerson = db.prepare(
       'SELECT id, is_owner, is_exchanged FROM people WHERE id = ?',
       'join_p_get',
@@ -281,6 +304,7 @@ export function applyJoinPeople(
       'UPDATE identities SET person_id = ?, updated_at = ? WHERE person_id = ?',
       'join_p_move_ids',
     ).run(intoPersonId, now, fromPersonId);
+    refreshPersonDisplayName(db, intoPersonId, now);
 
     db.prepare(
       `INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at)
@@ -289,28 +313,35 @@ export function applyJoinPeople(
     ).run(intoPersonId, fromPersonId);
     db.prepare('DELETE FROM item_people WHERE person_id = ?', 'join_p_del_ip').run(fromPersonId);
 
-    const fromExcls = db
-      .prepare(
-        'SELECT person_a_id, person_b_id, created_at FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ?',
-        'join_p_excl_list',
-      )
-      .all<PeopleExclusion>(fromPersonId, fromPersonId);
-    const insExcl = db.prepare(
-      'INSERT OR IGNORE INTO people_exclusions(person_a_id, person_b_id, created_at) VALUES (?, ?, ?)',
-      'join_p_excl_ins',
+    db.prepare(
+      `INSERT OR IGNORE INTO people_exclusions(person_a_id, person_b_id, created_at)
+       SELECT CASE WHEN ? < other_id THEN ? ELSE other_id END,
+              CASE WHEN ? < other_id THEN other_id ELSE ? END,
+              created_at
+       FROM (
+         SELECT CASE WHEN person_a_id = ? THEN person_b_id ELSE person_a_id END AS other_id,
+                created_at
+         FROM people_exclusions
+         WHERE person_a_id = ? OR person_b_id = ?
+       )
+       WHERE other_id != ?`,
+      'join_p_excl_move',
+    ).run(
+      intoPersonId,
+      intoPersonId,
+      intoPersonId,
+      intoPersonId,
+      fromPersonId,
+      fromPersonId,
+      fromPersonId,
+      intoPersonId,
     );
-    for (const e of fromExcls) {
-      const other = e.person_a_id === fromPersonId ? e.person_b_id : e.person_a_id;
-      if (other === intoPersonId) continue;
-      const [a, b] = intoPersonId < other ? [intoPersonId, other] : [other, intoPersonId];
-      insExcl.run(a, b, e.created_at);
-    }
     db.prepare(
       'DELETE FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ?',
       'join_p_excl_del',
     ).run(fromPersonId, fromPersonId);
 
-    mergePersonRules(db, fromPersonId, intoPersonId, now);
+    mergePersonRules(db, limits, fromPersonId, intoPersonId, now);
 
     if (Number(fromRow.is_exchanged) === 1 && Number(intoRow.is_exchanged) === 0) {
       db.prepare(
@@ -322,8 +353,7 @@ export function applyJoinPeople(
     db.prepare('DELETE FROM people WHERE id = ?', 'join_p_del_from').run(fromPersonId);
 
     const sel = targetSelector('person', intoPersonId);
-    const affected = recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
+    const affected = recomputeByWhere(db, limits, sel.sql, sel.params, now);
     return { status: 'joined', affected_item_count: affected };
   })();
-  return { result, vectorOps };
 }

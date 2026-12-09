@@ -19,7 +19,7 @@ async function related(store: Store, accountId: string, label: string) {
     kind: 'handle',
     value_norm: label,
     source: 'synthetic',
-    link_reason: 'synthetic fixture',
+    link_reason: 'explicit_link',
   });
   return { parent, room, folder, person, sender };
 }
@@ -56,7 +56,7 @@ storeTest(
       extract_status: 'ready',
       extract_partial: true,
       extract_model: 'original-extractor',
-      extract_error: 'Original extract note',
+      extract_error: 'unsupported',
       metadata_json: '{"fixture":"original"}',
       folder_ids: [old.folder.id],
       people: [{ person_id: old.person.id, role: 'sender' }],
@@ -90,7 +90,7 @@ storeTest(
       extract_status: 'failed',
       extract_partial: false,
       extract_model: 'replacement-extractor',
-      extract_error: 'Replacement extract note',
+      extract_error: 'failed',
       metadata_json: '{"fixture":"replacement"}',
       folder_ids: [next.folder.id],
       people: [{ person_id: next.person.id, role: 'recipient' }],
@@ -134,21 +134,21 @@ storeTest(
       const relations = () => ({
         folders: db
           .prepare('SELECT * FROM item_folders WHERE item_id = ? ORDER BY folder_id')
-          .all(item.item_id),
+          .all(100, item.item_id),
         people: db
           .prepare('SELECT * FROM item_people WHERE item_id = ? ORDER BY person_id, role')
-          .all(item.item_id),
+          .all(100, item.item_id),
         replies: db
           .prepare('SELECT * FROM edges WHERE src_id = ? ORDER BY dst_external_id')
-          .all(item.item_id),
+          .all(100, item.item_id),
         children: db
           .prepare('SELECT * FROM items WHERE parent_item_id = ? ORDER BY id')
-          .all(item.item_id),
+          .all(100, item.item_id),
       });
       const before = row();
       const beforeRelations = relations();
       assert.deepEqual(
-        (await store.getChunksForItem(high, item.item_id)).map(({ id }) => id),
+        (await store.getChunksForItem(high, item.item_id, { limit: 20 })).map(({ id }) => id),
         ['original-chunk'],
       );
 
@@ -164,6 +164,7 @@ storeTest(
       assert.deepEqual(after, {
         ...before,
         body_text: edit.body_text,
+        body_chars: edit.body_text.length,
         body_hash: edit.body_hash,
         metadata_json: after.metadata_json,
         updated_at: edited_at,
@@ -177,7 +178,7 @@ storeTest(
       });
       assert.deepEqual(relations(), beforeRelations);
       assert.equal(receipt.chunks_replaced, true);
-      const stored = await store.getChunksForItem(high, item.item_id);
+      const stored = await store.getChunksForItem(high, item.item_id, { limit: 20 });
       assert.deepEqual(
         stored.map(({ created_at, ...data }) => data),
         edit.chunks.map((data) => ({
@@ -186,6 +187,7 @@ storeTest(
           last_item_id: null,
           media_path: null,
           media_sha256: null,
+          embedding: null,
           embedding_model: null,
         })),
       );

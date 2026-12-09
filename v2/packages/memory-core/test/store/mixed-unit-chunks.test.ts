@@ -145,7 +145,7 @@ function approving(stretch: Stretch, rooms: readonly Room[]) {
 
 const doors = {
   getChunksForItem: (store: Store, scope: ReadScope, stretch: Stretch) =>
-    store.getChunksForItem(scope, stretch.anchor.item_id),
+    store.getChunksForItem(scope, stretch.anchor.item_id, { limit: 20 }),
   searchFts: (store: Store, scope: ReadScope) => store.searchFts(scope, query),
   searchVectors: (store: Store, scope: ReadScope) => store.searchVectors(scope, vectorQuery),
 };
@@ -207,7 +207,7 @@ storeTest(
     await moveMembers(store, stretch, auditLayout);
 
     assert.equal(high.secureUnits, undefined);
-    const chunks = await store.getChunksForItem(high, stretch.anchor.item_id);
+    const chunks = await store.getChunksForItem(high, stretch.anchor.item_id, { limit: 20 });
     assert.deepEqual(
       chunks.map(({ id, text, heading }) => ({ id, text, heading })),
       [{ id: stretch.data.id, text: stretch.data.text, heading: stretch.data.heading }],
@@ -240,7 +240,10 @@ storeTest(
     assert.equal(result.tier, LEVEL_SECRET);
 
     for (const scope of [low, high, approving(stretch, ['A']), approving(stretch, ['A', 'B'])]) {
-      assert.deepEqual(await store.getChunksForItem(scope, stretch.anchor.item_id), []);
+      assert.deepEqual(
+        await store.getChunksForItem(scope, stretch.anchor.item_id, { limit: 20 }),
+        [],
+      );
       assert.deepEqual((await store.searchFts(scope, query)).hits, []);
       assert.deepEqual((await store.searchVectors(scope, vectorQuery)).hits, []);
     }

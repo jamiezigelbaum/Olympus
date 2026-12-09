@@ -18,13 +18,16 @@ import type {
 } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import {
+  ACCOUNT_ERROR_CODES,
   LEVEL_SECRET,
+  WORK_FAILURE_CODES,
   type Account,
   type AccountStatus,
   type Change,
   type Conversation,
   type Folder,
   type Identity,
+  type LinkReasonCode,
   type MediaKind,
   type OwnerRule,
   type OwnerRuleKind,
@@ -35,18 +38,20 @@ import {
   type WorkFailure,
   type WorkStage,
 } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
-import { applyUpsertConversation } from './conversations.ts';
+import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
+import { applyUpsertConversation, resolveConversationByExternalId } from './conversations.ts';
 import { escapeLike, placeholders, whereEq } from './filters.ts';
 import {
-  hasOriginalsTable,
+  assertClosedCode,
+  assertWithinLimit,
+  decodeCursor,
+  encodeCursor,
   mapIdentity,
   mapPerson,
   mapWorkFailure,
   parseItemOriginal,
 } from './helpers.ts';
 import { applyJoinPeople, applyUpsertIdentity, findIdentityByKey } from './people.ts';
-import type { VectorOps } from './vectors.ts';
 
 function readActiveIndexVersion(db: SqliteDatabase): string | null {
   const row = db
@@ -75,38 +80,42 @@ function setActiveEmbedVersion(
       'embed_ver_set',
     ).run(version);
     db.prepare("DELETE FROM work_owed WHERE stage = 'embed'", 'embed_owed_clear').run();
-    const inserted = db
+    db.prepare(
+      `INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+       SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
+              COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
+       FROM items i
+       LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'embed'
+       WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready'
+         AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash
+         AND (
+           NOT EXISTS (
+             SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+             WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
+               AND c.index_version = ?
+           )
+           OR EXISTS (
+             SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+             WHERE cm.item_id = i.id AND c.embedding IS NULL
+               AND c.index_version = ?
+           )
+         )`,
+      'embed_owed_rebuild',
+    ).run(version, version);
+    const totalRow = db
       .prepare(
-        `INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
-         SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
-                COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
-         FROM items i
-         LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'embed'
-         WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready'
-           AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash
-           AND (
-             NOT EXISTS (
-               SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
-               WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
-                 AND c.index_version = ?
-             )
-             OR EXISTS (
-               SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
-               WHERE cm.item_id = i.id AND c.embedding IS NULL
-                 AND c.index_version = ?
-             )
-             OR EXISTS (
-               SELECT 1 FROM chunks c
-               JOIN chunk_members cm ON cm.chunk_id = c.id
-               JOIN items m ON m.id = cm.item_id
-               WHERE c.item_id = i.id AND m.id != i.id
-                 AND (i.conversation_id IS NULL OR m.conversation_id IS NOT i.conversation_id)
-             )
-           )`,
-        'embed_owed_rebuild',
+        `SELECT (
+           (SELECT COUNT(*) FROM work_owed WHERE stage = 'embed')
+           + (SELECT COUNT(*) FROM embed_rechunk_owed r
+              WHERE NOT EXISTS (
+                SELECT 1 FROM work_owed w
+                WHERE w.stage = 'embed' AND w.item_id = r.item_id
+              ))
+         ) AS cnt`,
+        'embed_owed_count',
       )
-      .run(version, version);
-    return { changed: true, embed_owed: inserted.changes };
+      .get<{ cnt: number }>();
+    return { changed: true, embed_owed: Number(totalRow?.cnt ?? 0) };
   })();
 }
 
@@ -115,7 +124,6 @@ export function createStoreEntities(
   limits: Limits,
   afterWrite?: () => void,
   readonly = false,
-  onVec?: (ops: VectorOps) => void,
 ) {
   const written = <T>(res: T): T => {
     afterWrite?.();
@@ -169,12 +177,30 @@ export function createStoreEntities(
         ['source', f?.source],
         ['status', f?.status],
       ]);
-      return db
-        .prepare(`SELECT * FROM accounts ${where} ORDER BY created_at ASC`, 'acct_list')
-        .all<Account>(...params);
+      const prefix = where ? `${where} AND` : 'WHERE';
+      const stmt = db.prepare(
+        `SELECT * FROM accounts ${prefix} (? = 1 OR created_at > ? OR (created_at = ? AND id > ?))
+         ORDER BY created_at ASC, id ASC LIMIT ?`,
+        'acct_list',
+      );
+      const out: Account[] = [];
+      walkKeysetPages<Account, readonly [number, number, string]>(
+        stmt,
+        limits.STORE_PAGE_ROWS,
+        [1, 0, ''],
+        (last) => [0, last.created_at, last.id],
+        ([first, ts, id], lim) => [...params, first, ts, ts, id, lim],
+        (rows) => {
+          out.push(...rows);
+        },
+      );
+      return out;
     },
 
     async updateAccountHealth(id: string, patch: AccountHealthPatch): Promise<Account> {
+      if (patch.last_error !== undefined && patch.last_error !== null) {
+        assertClosedCode(patch.last_error, ACCOUNT_ERROR_CODES, 'account last_error');
+      }
       return written(
         db.transaction(() => {
           const cur = db
@@ -206,9 +232,11 @@ export function createStoreEntities(
     },
 
     async upsertConversation(i: UpsertConversationInput): Promise<Conversation> {
-      const outcome = applyUpsertConversation(db, i);
-      onVec?.(outcome.vectorOps);
-      return written(outcome.conversation);
+      return written(applyUpsertConversation(db, limits, i));
+    },
+
+    async findConversation(accountId: string, externalId: string): Promise<Conversation | null> {
+      return resolveConversationByExternalId(db, accountId, externalId)?.conversation ?? null;
     },
 
     async upsertFolder(i: UpsertFolderInput): Promise<Folder> {
@@ -255,7 +283,8 @@ export function createStoreEntities(
               `INSERT INTO people(id, display_name, is_owner, is_exchanged, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
-                 display_name = excluded.display_name,
+                 display_name = CASE WHEN people.is_owner = 1 OR (? = 1 AND excluded.is_owner = 1)
+                   THEN excluded.display_name ELSE people.display_name END,
                  is_owner = CASE WHEN ? = 1 THEN excluded.is_owner ELSE people.is_owner END,
                  is_exchanged = CASE WHEN ? = 1 THEN excluded.is_exchanged
                    ELSE people.is_exchanged END,
@@ -270,6 +299,7 @@ export function createStoreEntities(
               i.is_exchanged ? 1 : 0,
               now,
               now,
+              i.is_owner !== undefined ? 1 : 0,
               i.is_owner !== undefined ? 1 : 0,
               i.is_exchanged !== undefined ? 1 : 0,
             )!,
@@ -288,14 +318,13 @@ export function createStoreEntities(
     async joinPeople(
       fromPersonId: string,
       intoPersonId: string,
-      reason: string,
+      reason: LinkReasonCode,
     ): Promise<JoinPeopleResult> {
-      const outcome = applyJoinPeople(db, fromPersonId, intoPersonId, reason);
-      if (outcome.result.status === 'joined') {
-        onVec?.(outcome.vectorOps);
+      const result = applyJoinPeople(db, limits, fromPersonId, intoPersonId, reason);
+      if (result.status === 'joined') {
         afterWrite?.();
       }
-      return outcome.result;
+      return result;
     },
 
     async getPersonWithIdentities(personId: string) {
@@ -303,28 +332,64 @@ export function createStoreEntities(
         .prepare('SELECT * FROM people WHERE id = ?', 'person_get')
         .get<Record<string, unknown>>(personId);
       if (!row) return null;
-      const identities = db
-        .prepare('SELECT * FROM identities WHERE person_id = ? ORDER BY created_at ASC', 'id_by_p')
-        .all<Record<string, unknown>>(personId)
-        .map(mapIdentity);
-      return { person: mapPerson(row), identities };
+      const capPlusOne = limits.TOTAL_MATCHING_CAP + 1;
+      const rows = db
+        .prepare(
+          'SELECT * FROM identities WHERE person_id = ? ORDER BY created_at ASC LIMIT ?',
+          'id_by_p',
+        )
+        .all<Record<string, unknown>>(capPlusOne, personId, capPlusOne);
+      assertWithinLimit(rows.length, 'TOTAL_MATCHING_CAP', limits);
+      return { person: mapPerson(row), identities: rows.map(mapIdentity) };
     },
 
-    async findPeopleByQuery(query: string): Promise<readonly Person[]> {
+    async findPeopleByQuery(query: string, limit: number): Promise<readonly Person[]> {
       const trimmed = query.trim();
       if (!trimmed) return [];
+      const bounded = Math.max(0, Math.min(Math.floor(limit), limits.LIST_MAX_LIMIT));
+      if (bounded === 0) return [];
       const like = `%${escapeLike(trimmed.toLowerCase())}%`;
       return db
         .prepare(
-          `SELECT DISTINCT p.* FROM people p LEFT JOIN identities i ON i.person_id = p.id
+          `SELECT p.* FROM people p
            WHERE LOWER(p.display_name) LIKE ? ESCAPE '\\'
-              OR LOWER(COALESCE(i.display_name, '')) LIKE ? ESCAPE '\\'
-              OR LOWER(COALESCE(i.value_norm, '')) LIKE ? ESCAPE '\\'
-           ORDER BY p.display_name ASC`,
+              OR EXISTS (
+                SELECT 1 FROM identities i
+                WHERE i.person_id = p.id
+                  AND (LOWER(COALESCE(i.display_name, '')) LIKE ? ESCAPE '\\'
+                    OR LOWER(COALESCE(i.value_norm, '')) LIKE ? ESCAPE '\\')
+              )
+           ORDER BY p.display_name ASC, p.id ASC
+           LIMIT ?`,
           'people_query',
         )
-        .all<Record<string, unknown>>(like, like, like)
+        .all<Record<string, unknown>>(bounded, like, like, like, bounded)
         .map(mapPerson);
+    },
+
+    async ensureOwnerPerson(): Promise<Person> {
+      const existing = db
+        .prepare('SELECT * FROM people WHERE is_owner = 1 LIMIT 1', 'person_get_owner')
+        .get<Record<string, unknown>>();
+      if (existing) return mapPerson(existing);
+      if (readonly) {
+        throw new Error('Cannot create owner person on a read-only store');
+      }
+      const row = db.transaction(() => {
+        const inside = db
+          .prepare('SELECT * FROM people WHERE is_owner = 1 LIMIT 1', 'person_get_owner')
+          .get<Record<string, unknown>>();
+        if (inside) return inside;
+        const now = Date.now();
+        return db
+          .prepare(
+            `INSERT INTO people(id, display_name, is_owner, is_exchanged, created_at, updated_at)
+             VALUES (?, 'You', 1, 1, ?, ?) RETURNING *`,
+            'person_insert_owner',
+          )
+          .get<Record<string, unknown>>(randomUUID(), now, now)!;
+      })();
+      return written(mapPerson(row));
     },
 
     async addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion> {
@@ -345,27 +410,48 @@ export function createStoreEntities(
     },
 
     async listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]> {
-      return db
+      const capPlusOne = limits.TOTAL_MATCHING_CAP + 1;
+      const rows = db
         .prepare(
-          'SELECT * FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ? ORDER BY created_at ASC',
+          'SELECT * FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ? ORDER BY created_at ASC LIMIT ?',
           'excl_list',
         )
-        .all<PeopleExclusion>(personId, personId);
+        .all<PeopleExclusion>(capPlusOne, personId, personId, capPlusOne);
+      assertWithinLimit(rows.length, 'TOTAL_MATCHING_CAP', limits);
+      return rows;
     },
 
-    async listOwnerRules(f?: {
-      readonly target_kind?: OwnerRuleTargetKind;
-      readonly target_id?: string;
-      readonly rule_kind?: OwnerRuleKind;
-    }): Promise<readonly OwnerRule[]> {
+    async listOwnerRules(
+      f: {
+        readonly target_kind?: OwnerRuleTargetKind;
+        readonly target_id?: string;
+        readonly rule_kind?: OwnerRuleKind;
+      } | null,
+      page: { readonly limit: number; readonly cursor?: string },
+    ): Promise<{ readonly rules: readonly OwnerRule[]; readonly next_cursor: string | null }> {
+      assertWithinLimit(page.limit, 'STORE_PAGE_ROWS', limits);
+      const lim = Math.max(1, Math.floor(page.limit));
+      const afterId = page.cursor ? decodeCursor<{ i: string }>(page.cursor).i : null;
       const { where, params } = whereEq([
         ['target_kind', f?.target_kind],
         ['target_id', f?.target_id],
         ['rule_kind', f?.rule_kind],
       ]);
-      return db
-        .prepare(`SELECT * FROM owner_rules ${where} ORDER BY created_at ASC`, 'rule_list')
-        .all<OwnerRule>(...params);
+      const conds: string[] = [];
+      if (where) conds.push(where.slice('WHERE '.length));
+      if (afterId !== null) {
+        conds.push('id > ?');
+        params.push(afterId);
+      }
+      const clause = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+      const rows = db
+        .prepare(`SELECT * FROM owner_rules ${clause} ORDER BY id ASC LIMIT ?`, 'rule_list_page')
+        .all<OwnerRule>(lim + 1, ...params, lim + 1);
+      const hasMore = rows.length > lim;
+      const rules = hasMore ? rows.slice(0, lim) : rows;
+      const next_cursor =
+        hasMore && rules.length > 0 ? encodeCursor({ i: rules[rules.length - 1]!.id }) : null;
+      return { rules, next_cursor };
     },
 
     async getActiveIndexVersion(): Promise<string | null> {
@@ -384,6 +470,7 @@ export function createStoreEntities(
       stage: WorkStage,
       opts: NextPendingWorkOptions,
     ): Promise<readonly PendingWorkItem[]> {
+      if (stage === 'embed' && readActiveIndexVersion(db) === null) return [];
       const limit = Math.max(1, opts.limit);
       const mapRow = (r: Record<string, unknown>, priority: boolean): PendingWorkItem => {
         const original = stage === 'extract' ? parseItemOriginal(r.original) : null;
@@ -399,22 +486,43 @@ export function createStoreEntities(
           ...(original !== null ? { original } : {}),
         };
       };
-      const origCol = stage === 'extract' && hasOriginalsTable(db) ? ', i.original' : '';
+      const cols = `i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${stage === 'extract' ? ', i.original' : ''}`;
       const out: PendingWorkItem[] = [];
       const seen = new Set<string>();
       if (opts.priority_item_ids?.length) {
         const pids = opts.priority_item_ids;
-        const pRows = db
-          .prepare(
-            `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
-             FROM work_owed w
-             JOIN items i ON i.id = w.item_id
-             WHERE w.stage = ? AND w.item_id IN (${placeholders(pids.length)})
-               AND w.parked = 0 AND w.ready_at <= ?
-             ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
-            'queue_priority',
-          )
-          .all<Record<string, unknown>>(stage, ...pids, opts.now_ms, limit);
+        const ph = placeholders(pids.length);
+        const pRows =
+          stage === 'embed'
+            ? db
+                .prepare(
+                  `WITH owed(item_id, sort_ts) AS (
+                     SELECT item_id, sort_ts FROM work_owed
+                     WHERE stage = 'embed' AND item_id IN (${ph}) AND parked = 0 AND ready_at <= ?
+                     UNION
+                     SELECT item_id, sort_ts FROM embed_rechunk_owed
+                     WHERE item_id IN (${ph}) AND parked = 0 AND ready_at <= ?
+                   )
+                   SELECT ${cols} FROM owed JOIN items i ON i.id = owed.item_id
+                   ORDER BY owed.sort_ts DESC, owed.item_id DESC LIMIT ?`,
+                  'queue_priority_embed',
+                )
+                .all<Record<string, unknown>>(
+                  limit,
+                  ...pids,
+                  opts.now_ms,
+                  ...pids,
+                  opts.now_ms,
+                  limit,
+                )
+            : db
+                .prepare(
+                  `SELECT ${cols} FROM work_owed w JOIN items i ON i.id = w.item_id
+                   WHERE w.stage = ? AND w.item_id IN (${ph}) AND w.parked = 0 AND w.ready_at <= ?
+                   ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
+                  'queue_priority',
+                )
+                .all<Record<string, unknown>>(limit, stage, ...pids, opts.now_ms, limit);
         for (const r of pRows) {
           const item = mapRow(r, true);
           seen.add(item.item_id);
@@ -423,25 +531,65 @@ export function createStoreEntities(
         if (out.length >= limit) return out;
       }
       const fetchLimit = limit + seen.size;
-      const rows = db
-        .prepare(
-          `WITH cand(item_id, sort_ts) AS (
-             SELECT item_id, sort_ts FROM (
-               SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
-               WHERE stage = ? AND parked = 0 AND ready_at = 0
-               ORDER BY sort_ts DESC, item_id DESC LIMIT ?
-             )
-             UNION ALL
-             SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
-             WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
-           )
-           SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
-           FROM cand
-           JOIN items i ON i.id = cand.item_id
-           ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
-          `queue_${stage}`,
-        )
-        .all<Record<string, unknown>>(stage, fetchLimit, stage, opts.now_ms, fetchLimit);
+      const rows =
+        stage === 'embed'
+          ? db
+              .prepare(
+                `WITH cand(item_id, sort_ts) AS (
+                   SELECT item_id, sort_ts FROM (
+                     SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+                     WHERE stage = 'embed' AND parked = 0 AND ready_at = 0
+                     ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+                   )
+                   UNION
+                   SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+                   WHERE stage = 'embed' AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+                   UNION
+                   SELECT item_id, sort_ts FROM (
+                     SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_now
+                     WHERE parked = 0 AND ready_at = 0
+                     ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+                   )
+                   UNION
+                   SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_retry
+                   WHERE parked = 0 AND ready_at > 0 AND ready_at <= ?
+                 )
+                 SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
+                 ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+                'queue_embed',
+              )
+              .all<Record<string, unknown>>(
+                fetchLimit,
+                fetchLimit,
+                opts.now_ms,
+                fetchLimit,
+                opts.now_ms,
+                fetchLimit,
+              )
+          : db
+              .prepare(
+                `WITH cand(item_id, sort_ts) AS (
+                   SELECT item_id, sort_ts FROM (
+                     SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+                     WHERE stage = ? AND parked = 0 AND ready_at = 0
+                     ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+                   )
+                   UNION ALL
+                   SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+                   WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+                 )
+                 SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
+                 ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+                `queue_${stage}`,
+              )
+              .all<Record<string, unknown>>(
+                fetchLimit,
+                stage,
+                fetchLimit,
+                stage,
+                opts.now_ms,
+                fetchLimit,
+              );
       for (const r of rows) {
         const id = String(r.id);
         if (!seen.has(id)) {
@@ -454,6 +602,7 @@ export function createStoreEntities(
     },
 
     async recordWorkFailure(i: RecordWorkFailureInput): Promise<WorkFailure> {
+      assertClosedCode(i.error, WORK_FAILURE_CODES, 'work failure error');
       return written(
         db.transaction(() => {
           const prev = db
@@ -496,16 +645,19 @@ export function createStoreEntities(
       readonly parked?: boolean;
       readonly limit?: number;
     }): Promise<readonly WorkFailure[]> {
+      const requested = f?.limit ?? limits.LIST_MAX_LIMIT;
+      assertWithinLimit(requested, 'LIST_MAX_LIMIT', limits);
+      const bounded = Math.max(1, requested);
       const { where, params } = whereEq([
         ['stage', f?.stage],
         ['parked', f?.parked !== undefined ? (f.parked ? 1 : 0) : undefined],
       ]);
       return db
         .prepare(
-          `SELECT * FROM work_failures ${where} ORDER BY next_attempt_at ASC LIMIT ?`,
+          `SELECT * FROM work_failures ${where} ORDER BY next_attempt_at ASC, item_id ASC, stage ASC LIMIT ?`,
           'wf_list',
         )
-        .all<Record<string, unknown>>(...params, Math.max(1, f?.limit ?? limits.LIST_MAX_LIMIT))
+        .all<Record<string, unknown>>(bounded, ...params, bounded)
         .map(mapWorkFailure);
     },
 
@@ -554,9 +706,10 @@ export function createStoreEntities(
     },
 
     async listChanges(limit = limits.LIST_DEFAULT_LIMIT): Promise<readonly Change[]> {
+      const bounded = Math.max(1, limit);
       return db
         .prepare('SELECT * FROM changes ORDER BY created_at DESC LIMIT ?', 'change_list')
-        .all<Change>(Math.max(1, limit));
+        .all<Change>(bounded, bounded);
     },
 
     async recordSpending(i: RecordSpendingInput): Promise<Spending> {
@@ -604,9 +757,10 @@ export function createStoreEntities(
         ['bucket', f?.bucket],
         ['day_utc', f?.day_utc],
       ]);
+      const bounded = Math.max(1, f?.limit ?? limits.LIST_MAX_LIMIT);
       return db
         .prepare(`SELECT * FROM spending ${where} ORDER BY created_at DESC LIMIT ?`, 'spend_list')
-        .all<Spending>(...params, Math.max(1, f?.limit ?? limits.LIST_MAX_LIMIT));
+        .all<Spending>(bounded, ...params, bounded);
     },
   };
 }

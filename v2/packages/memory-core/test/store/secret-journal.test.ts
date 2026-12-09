@@ -63,7 +63,7 @@ async function setup(
     kind: 'handle',
     value_norm: 'synthetic-sender',
     source: 'synthetic',
-    link_reason: 'synthetic fixture',
+    link_reason: 'explicit_link',
   });
   const parentInput = {
     account_id: owner.id,
@@ -133,7 +133,7 @@ async function setup(
   await store.recordWorkFailure({
     item_id: item.item_id,
     stage: 'embed',
-    error: canary,
+    error: 'internal',
     now_ms: Date.now(),
   });
   assert.equal((await store.getItem(high, item.item_id))?.body_text, input.body_text);
@@ -248,7 +248,7 @@ async function checkpointFixture(dir: string) {
 async function assertPurged(store: Store, id: string, dir: string) {
   const { fts, vectors } = canaryQueries();
   assert.equal(await store.getItem(high, id), null);
-  assert.deepEqual(await store.getChunksForItem(high, id), []);
+  assert.deepEqual(await store.getChunksForItem(high, id, { limit: 20 }), []);
   assert.deepEqual((await store.searchFts(high, fts)).hits, []);
   assert.deepEqual((await store.searchVectors(high, vectors)).hits, []);
   assert.deepEqual(await store.searchNames(high, canary), []);

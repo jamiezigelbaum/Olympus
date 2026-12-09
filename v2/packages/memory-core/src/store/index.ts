@@ -4,15 +4,20 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Store, StoreDeps } from '../contracts/store.ts';
+import { assertItemSchemaPolicy } from './chunks.ts';
 import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
-import { createJournalSettler } from './journal.ts';
-import { runMigrations } from './migrate.ts';
+import { createJournalSettler, placeOriginalLocked } from './journal.ts';
+import { readSchemaVersion, runMigrations } from './migrate.ts';
 import { createStoreReaders } from './reads.ts';
 import { applyOwnerRuleChangeTx, evaluateOwnerRuleChange } from './rule-changes.ts';
-import { applyDeleteOwnerRule, applyUndoOwnerRuleChange, applyUpsertOwnerRule } from './rules.ts';
-import { ExactFloat32VectorIndex, type VectorOps } from './vectors.ts';
-import { runItemWrite } from './write-path.ts';
+import {
+  applyDeleteOwnerRule,
+  applyFolderMembersTx,
+  applyUndoOwnerRuleChange,
+  applyUpsertOwnerRule,
+} from './rules.ts';
+import { createItemWriters } from './write-path.ts';
 
 export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store> {
   if (!deps || !deps.limits || typeof deps.limits !== 'object') {
@@ -28,61 +33,47 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     onSlowSql: deps.onSlowSql,
   });
   if (!readonly) runMigrations(db);
+  else readSchemaVersion(db);
+  assertItemSchemaPolicy(db);
   const journal = createJournalSettler(db, dataDir, limits, readonly);
   journal.onOpen();
-
-  const vectors = new ExactFloat32VectorIndex();
-  vectors.loadFromDatabase(db);
-  const onVec = (ops: VectorOps): void => {
-    vectors.applyPostCommit(ops);
-  };
+  const after = journal.afterWrite;
 
   const storeImpl: Store = {
-    ...createStoreReaders(db, limits, vectors),
-    ...createStoreEntities(db, limits, journal.afterWrite, readonly, onVec),
+    ...createStoreReaders(db, limits),
+    ...createStoreEntities(db, limits, after, readonly),
+    ...createItemWriters(db, dataDir, limits, secretScreen, after),
     close: async () => {
       journal.onClose();
       db.close();
     },
     settleJournal: async () => journal.settle(),
-    upsertItem: async (input) =>
-      runItemWrite(db, secretScreen, { kind: 'upsert', input }, onVec, journal.afterWrite),
-    recordJudgeVerdict: async (input) =>
-      runItemWrite(db, secretScreen, { kind: 'verdict', input }, onVec, journal.afterWrite),
-    recordExtractResult: async (input) =>
-      runItemWrite(db, secretScreen, { kind: 'extract', input }, onVec, journal.afterWrite),
-    importSettledItem: async (input) =>
-      runItemWrite(db, secretScreen, { kind: 'import_settled', input }, onVec, journal.afterWrite),
-    replaceChunks: async (input) =>
-      runItemWrite(db, secretScreen, { kind: 'replace_chunks', input }, onVec, journal.afterWrite),
-    rescreenItem: async (itemId) =>
-      runItemWrite(db, secretScreen, { kind: 'rescreen', itemId }, onVec, journal.afterWrite),
-    applyOwnerRuleChange: async (change, opts) => {
-      const outcome = applyOwnerRuleChangeTx(db, change, opts);
-      if (outcome.result.status === 'applied') {
-        onVec(outcome.vectorOps);
-        journal.afterWrite();
-      }
-      return outcome.result;
+    placeOriginal: async (input) => placeOriginalLocked(db, dataDir, limits, readonly, input),
+    applyFolderMembers: async (input) => {
+      const result = applyFolderMembersTx(db, limits, input);
+      after();
+      return result;
     },
-    checkOwnerRuleChange: async (change) => evaluateOwnerRuleChange(db, change),
+    applyOwnerRuleChange: async (change, opts) => {
+      const result = applyOwnerRuleChangeTx(db, limits, change, opts);
+      if (result.status === 'applied') after();
+      return result;
+    },
+    checkOwnerRuleChange: async (change) => evaluateOwnerRuleChange(db, limits, change),
     upsertOwnerRule: async (input) => {
-      const outcome = applyUpsertOwnerRule(db, input);
-      onVec(outcome.vectorOps);
-      journal.afterWrite();
-      return outcome.result;
+      const result = applyUpsertOwnerRule(db, limits, input);
+      after();
+      return result;
     },
     deleteOwnerRule: async (ruleId, change) => {
-      const outcome = applyDeleteOwnerRule(db, ruleId, change);
-      onVec(outcome.vectorOps);
-      journal.afterWrite();
-      return outcome.result;
+      const result = applyDeleteOwnerRule(db, limits, ruleId, change);
+      after();
+      return result;
     },
     undoOwnerRuleChange: async (changeId, nowMs) => {
-      const outcome = applyUndoOwnerRuleChange(db, changeId, nowMs);
-      onVec(outcome.vectorOps);
-      journal.afterWrite();
-      return outcome.result;
+      const result = applyUndoOwnerRuleChange(db, limits, changeId, nowMs);
+      after();
+      return result;
     },
   };
   return Object.freeze(storeImpl);

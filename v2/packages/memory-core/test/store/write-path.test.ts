@@ -1,8 +1,12 @@
 // Unit tests for the Store single write path, owner rule precedence, character offsets,
 // photo ref release, out-of-order edges, and SQLite-backed vector persistence.
 
+import { strict as assert } from 'node:assert';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen, SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
+import { mediaCachePath } from '../../src/account-files.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openStore } from '../../src/store/index.ts';
 import {
@@ -193,7 +197,7 @@ describe('Store single write path and rule precedence', () => {
     });
   });
 
-  test('UTF-16 character offset validation and photo media_sha256 ref release', async () => {
+  test('UTF-16 character offset validation and deletion of unreferenced media files', async () => {
     await withTempDir('olympus-offsets-', async (dir) => {
       const store = await openStore(dir, opts());
       try {
@@ -275,7 +279,10 @@ describe('Store single write path and rule precedence', () => {
           }),
         ).rejects.toThrow();
 
-        // Both items share photo sha-shared; itemA also has sha-only-a
+        const sharedHash = 'a'.repeat(64);
+        const onlyAHash = 'b'.repeat(64);
+        const sharedPath = mediaCachePath(dir, sharedHash);
+        const onlyAPath = mediaCachePath(dir, onlyAHash);
         await store.replaceChunks({
           item_id: itemA.item_id,
           expected_body_hash: 'h-a',
@@ -286,7 +293,7 @@ describe('Store single write path and rule precedence', () => {
               end_char: 5,
               text: 'Hi 🚀',
               text_hash: 't1',
-              media_sha256: 'sha-shared',
+              media_sha256: sharedHash,
               index_version: 'v1',
             },
             {
@@ -295,7 +302,7 @@ describe('Store single write path and rule precedence', () => {
               end_char: 8,
               text: ' ok',
               text_hash: 't2',
-              media_sha256: 'sha-only-a',
+              media_sha256: onlyAHash,
               index_version: 'v1',
             },
           ],
@@ -310,13 +317,17 @@ describe('Store single write path and rule precedence', () => {
               end_char: 8,
               text: body,
               text_hash: 't3',
-              media_sha256: 'sha-shared',
+              media_sha256: sharedHash,
               index_version: 'v1',
             },
           ],
         });
 
-        // Deleting itemA releases sha-only-a, NOT sha-shared (still referenced by itemB)
+        await mkdir(dirname(sharedPath), { recursive: true });
+        await writeFile(sharedPath, 'shared photo fixture');
+        await writeFile(onlyAPath, 'item A photo fixture');
+
+        // The shared file survives as long as item B still uses it.
         const deletedA = await store.upsertItem({
           account_id: acct.id,
           source: 'syn-src',
@@ -326,9 +337,12 @@ describe('Store single write path and rule precedence', () => {
           deleted_at: Date.now(),
         });
         expect(deletedA.purged_derived).toBe(true);
-        expect(deletedA.released_media_sha256s).toEqual(['sha-only-a']);
+        const afterDeletingA = await store.settleJournal();
+        await assert.rejects(stat(onlyAPath), { code: 'ENOENT' });
+        expect(afterDeletingA.media_owed).toBe(0);
+        expect(await readFile(sharedPath, 'utf8')).toBe('shared photo fixture');
 
-        // Secret hit on itemB releases sha-shared
+        // A Secret hit on item B drops the last reference.
         const secretB = await store.upsertItem({
           account_id: acct.id,
           source: 'syn-src',
@@ -339,7 +353,9 @@ describe('Store single write path and rule precedence', () => {
           extract_status: 'ready',
         });
         expect(secretB.tier).toBe(LEVEL_SECRET);
-        expect(secretB.released_media_sha256s).toEqual(['sha-shared']);
+        const afterMakingBSecret = await store.settleJournal();
+        await assert.rejects(stat(sharedPath), { code: 'ENOENT' });
+        expect(afterMakingBSecret.media_owed).toBe(0);
       } finally {
         await store.close();
       }
@@ -406,7 +422,7 @@ describe('Store single write path and rule precedence', () => {
       });
 
       const scope = createPrivateReadScope('test-edge');
-      const edges = await store.getReplyEdges(scope, [parent.item_id]);
+      const edges = await store.getReplyEdges(scope, [parent.item_id], 10);
       expect(edges).toHaveLength(1);
       expect(edges[0]?.src_id).toBe(child.item_id);
       expect(edges[0]?.dst_id).toBe(parent.item_id);
@@ -445,7 +461,7 @@ describe('Store single write path and rule precedence', () => {
           callerId: 'test-sec',
           reason: 'verify secret edge hidden',
         });
-        expect(await reopened.getReplyEdges(secScope, [parent.item_id])).toHaveLength(0);
+        expect(await reopened.getReplyEdges(secScope, [parent.item_id], 10)).toHaveLength(0);
       } finally {
         await reopened.close();
       }
