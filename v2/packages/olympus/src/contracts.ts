@@ -10,6 +10,7 @@ import type {
   AnswerInput,
   AnswerResult,
   ApprovalDecisionChannel,
+  ApprovalPromptRef,
   ApprovedLimitRaises,
   CallerContext,
   Limits,
@@ -27,6 +28,7 @@ import type {
 } from '@olympus/memory-core';
 import type {
   ApiErrorCode,
+  ApprovalCheckRequest,
   ApprovalKind,
   ApprovalRecord,
   DeliveryAckRequest,
@@ -138,6 +140,30 @@ export interface Gate {
     operation: ManageOperation,
     callId?: string,
   ): Promise<VerbOutcome<ManageResult>>;
+  /**
+   * Ask whether a call would be held for the owner's tap now (Amendment 13).
+   *
+   * Rules:
+   * 1. One function in the gate decides, from the caller, the request and the state now, whether a
+   *    call flows, is held for his tap, or is refused. `read`, `answer`, `manage` and
+   *    `checkApproval` all call that one function.
+   * 2. The check reads no content and returns none, changes nothing but an approval's own record,
+   *    counts nothing toward any limit, and writes no line that says something was sent.
+   * 3. Held: it returns the pending approval for this request's hash and this caller, and creates
+   *    it when there is none. There is one pending approval for a hash and a caller.
+   * 4. Flows, refused, or not the owner: `null`.
+   * 5. The request's hash comes from one function over the verb and its input with `call_id` left
+   *    out. The check and the call use the same function. The caller is the token's id and the
+   *    turn's `session_id`.
+   * 6. An approved approval is used by one call: the first with its hash and caller.
+   * 7. The check grants nothing. The call decides again when it runs.
+   * 8. For `answer`, whose length is not known before it is written, the check returns only an
+   *    approval that a held answer already has.
+   */
+  checkApproval(
+    caller: GateCaller,
+    request: ApprovalCheckRequest,
+  ): Promise<ApprovalPromptRef | null>;
   listApprovals(caller: GateCaller): Promise<readonly ApprovalRecord[]>;
   getApproval(caller: GateCaller, approvalId: string): Promise<ApprovalRecord | null>;
   decideApproval(
@@ -170,15 +196,22 @@ export interface GateModule {
   createGate(engine: GateEngineDeps): Gate;
 }
 
-/** Whether the owner's tap has been proved for this management call (`'none'` before approval or fresh touch, `'given'` once approved or freshly touched). */
-export type TapProof = 'none' | 'given';
+/**
+ * Whether the owner's tap has been proved for this management call:
+ * - `'none'`: before approval or fresh touch;
+ * - `'given'`: once approved or freshly touched;
+ * - `'check'`: dry check only — writes nothing and reports `needs_tap` or `no_tap_needed` (Amendment 13).
+ */
+export type TapProof = 'none' | 'given' | 'check';
 
 /**
  * Outcome of attempting a management change inside a `ManageExecutor`.
  * With `tap: 'none'`, a change requiring the owner's tap writes nothing and returns `needs_tap`.
+ * With `tap: 'check'`, it writes nothing whatever the answer and returns `needs_tap` or `no_tap_needed` (Amendment 13).
  */
 export type ManageExecution =
   | { readonly status: 'settled'; readonly outcome: VerbOutcome<ManageResult> }
+  | { readonly status: 'no_tap_needed' }
   | {
       readonly status: 'needs_tap';
       readonly kind: ApprovalKind;
@@ -189,11 +222,13 @@ export type ManageExecution =
 /**
  * Seam for carrying out a management change (implemented by the engine for its own settings and by other lanes for their domains).
  *
- * Rules (Amendment 11):
+ * Rules (Amendments 11 & 13):
  * - The gate calls an executor only after it has decided who is asking.
  * - Whether a change, from the value held now, needs the owner's tap is decided by the executor
  *   inside the same serialized write as the change; with `tap: 'none'` it then writes nothing and
  *   returns `needs_tap`.
+ * - With `tap: 'check'`, `execute` writes nothing whatever the answer, and returns `needs_tap` or
+ *   `no_tap_needed` from the same function that decides inside its write.
  * - The gate turns `needs_tap` into an approval bound to the request and calls again with `'given'`
  *   when that request returns approved or with a fresh dashboard touch. One approval covers one call.
  * - An executor never looks at a surface, a cookie or a token.
@@ -201,6 +236,10 @@ export type ManageExecution =
 export interface ManageExecutor {
   /** Exactly one executor handles each action and op; the gate refuses an operation none handles. */
   handles(operation: ManageOperation): boolean;
+  /**
+   * With `tap: 'check'`, writes nothing whatever the answer and returns `needs_tap` or
+   * `no_tap_needed` from the same function that decides inside its write (Amendment 13).
+   */
   execute(
     operation: ManageOperation,
     caller: CallerContext,

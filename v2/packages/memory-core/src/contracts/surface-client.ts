@@ -117,14 +117,34 @@ export interface SurfaceDeliveryAckInput {
   readonly parts_sent?: number;
 }
 
-export interface SurfaceClient<TManageOp = SurfaceManageInput, TManageRes = SurfaceManageResult> {
+/** The call a surface is about to make, passed to `SurfaceClient.checkApproval` (Amendment 13). */
+export type SurfaceApprovalCheck<TManageOp = SurfaceManageInput> =
+  | { readonly verb: 'read'; readonly input: ReadInput }
+  | { readonly verb: 'answer'; readonly input: AnswerInput }
+  | { readonly verb: 'manage'; readonly operation: TManageOp };
+
+/**
+ * Surface adapter client interface (Amendment 13 adds `TReadRes` and optional `checkApproval`).
+ * A surface that shows approval cards implements `checkApproval`; one that only links to the
+ * approval page need not.
+ */
+export interface SurfaceClient<
+  TManageOp = SurfaceManageInput,
+  TManageRes = SurfaceManageResult,
+  TReadRes extends ReadResult = ReadResult,
+> {
   readonly surfaceKind: SurfaceKind;
   health(): Promise<SurfaceHealth>;
   list(input: ListInput, turn: TurnFacts): Promise<VerbOutcome<ListResult>>;
-  read(input: ReadInput, turn: TurnFacts): Promise<VerbOutcome<ReadResult>>;
+  /** Returns the client's own read result, so a host surface's client can carry the direct-send hand-off. */
+  read(input: ReadInput, turn: TurnFacts): Promise<VerbOutcome<TReadRes>>;
   search(input: SearchInput, turn: TurnFacts): Promise<VerbOutcome<SearchResult>>;
   answer(input: AnswerInput, turn: TurnFacts): Promise<VerbOutcome<AnswerResult>>;
   manage(operation: TManageOp, turn: TurnFacts, callId?: string): Promise<VerbOutcome<TManageRes>>;
+  checkApproval?(
+    check: SurfaceApprovalCheck<TManageOp>,
+    turn: TurnFacts,
+  ): Promise<ApprovalPromptRef | null>;
   decideApproval(input: SurfaceApprovalDecisionInput): Promise<SurfaceApprovalDecisionResult>;
   acknowledgeDirectSend?(input: SurfaceDeliveryAckInput): Promise<{ readonly acknowledged: true }>;
 }

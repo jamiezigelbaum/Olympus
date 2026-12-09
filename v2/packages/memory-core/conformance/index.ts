@@ -43,6 +43,8 @@ export { runCredentialStoreConformance } from './credential-store.ts';
 export type { CredentialStoreFactory } from './credential-store.ts';
 export { runSurfaceClientConformance } from './surface-client.ts';
 export type {
+  SurfaceApprovalCheckFixture,
+  SurfaceClientConformanceOptions,
   SurfaceClientFactory,
   SurfaceClientFactoryOptions,
 } from './surface-client.ts';

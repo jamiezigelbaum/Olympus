@@ -44,6 +44,7 @@ export const ENGINE_V1_ROUTES = {
   verbAnswer: '/v1/verbs/answer',
   manage: '/v1/manage',
   approvals: '/v1/approvals',
+  approvalCheck: '/v1/approvals/check',
   approvalById: '/v1/approvals/:approval_id',
   approvalDecide: '/v1/approvals/:approval_id/decide',
   deliveryAck: '/v1/delivery/:delivery_id/ack',
@@ -329,6 +330,17 @@ export interface DecideApprovalRequest {
 
 export interface DecideApprovalResponse {
   readonly approval: ApprovalRecord;
+}
+
+/** The call a surface is about to make, exactly as it will make it (Amendment 13). */
+export type ApprovalCheckRequest =
+  | { readonly verb: 'read'; readonly input: ReadInput; readonly turn: TurnFacts }
+  | { readonly verb: 'answer'; readonly input: AnswerInput; readonly turn: TurnFacts }
+  | { readonly verb: 'manage'; readonly operation: ManageOperation; readonly turn: TurnFacts };
+
+export interface ApprovalCheckResponse {
+  /** Present when this call, by this caller, would be held for the owner's tap now. */
+  readonly approval_required?: ApprovalPromptRef;
 }
 
 // --- /v1/delivery/:delivery_id/ack (Plan 6, P8, P11) ---
