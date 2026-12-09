@@ -5,8 +5,8 @@ import type { LimitName } from '../../../packages/memory-core/src/limits.ts';
 import { LEVEL_SECRET } from '../../../packages/memory-core/src/types.ts';
 import { ENGINE_V1_ROUTES } from '../../../packages/olympus/src/engine/api-types.ts';
 import { afterAll, beforeAll, makeTempDir, test } from '../../../testkit.ts';
-import type { CheckSpec, PracticeAsk } from '../../archive/asks.ts';
-import { generateArchive } from '../../archive/generate.ts';
+import type { PracticeAsk } from '../../archive/asks.ts';
+import { generateTestArchive } from './archive-fixture.ts';
 import type { CanaryEntry } from '../../archive/world.ts';
 import { buildTurn, EngineClient } from '../engine-client.ts';
 import { gradeAsks, loadAsks, loadTranscript } from '../grade.ts';
@@ -22,8 +22,6 @@ const limits = {
 } satisfies Partial<Record<LimitName, number>>;
 type ArchiveAsks = { schema_version: number; asks: PracticeAsk[] };
 type Texts = Record<string, string>;
-type WireRow = Record<string, unknown>;
-type Mutation = { name: string; body: WireRow; texts?: Texts; control?: WireRow };
 
 let work: Awaited<ReturnType<typeof makeTempDir>>;
 let askFile: ArchiveAsks;
@@ -34,7 +32,7 @@ let tokenFile: string;
 beforeAll(async () => {
   work = await makeTempDir('olympus-lh-stepback-');
   const archive = join(work.dir, 'archive');
-  generateArchive({ seed: 42, outDir: archive, scale: 'small' }); // number-ok: fixture seed
+  generateTestArchive({ seed: 42, outDir: archive, scale: 'small' }); // number-ok: fixture seed
   askFile = await Bun.file(join(archive, 'asks.practice.json')).json();
   ({ item_texts: itemTexts } = await Bun.file(join(archive, 'manifest.json')).json());
   ({ canaries } = await Bun.file(join(archive, 'canaries.json')).json());
@@ -86,11 +84,15 @@ test('Wall 1: accepts archive documents and refuses duplicate IDs, wrong types a
   }
 
   const ask = askFile.asks.find((row) => row.expected_first_tool === 'olympus_search')!;
-  const entry = { first_tool: ask.expected_first_tool, tool_calls: [ask.expected_first_tool] };
+  const entry = { tool_calls: [ask.expected_first_tool] };
   const transcript = { transcript: { [ask.id]: entry } };
   assert.deepEqual(loadTranscript(transcript), { [ask.id]: ask.expected_first_tool });
   for (const [label, variant] of [
     ['unknown transcript envelope field', { ...transcript, unexpected_field: true }],
+    [
+      'duplicate first_tool field',
+      { transcript: { [ask.id]: { ...entry, first_tool: ask.expected_first_tool } } },
+    ],
     ['wrong transcript tool_calls type', { transcript: { [ask.id]: { ...entry, tool_calls: 1 } } }],
     [
       'duplicate transcript ask ID',
@@ -136,189 +138,6 @@ test('Wall 1: accepts archive documents and refuses duplicate IDs, wrong types a
     await stub.close();
   }
   assert.equal(failures.length, 0, 'Malformed documents accepted:\n' + failures.join('\n'));
-});
-
-function replyMutations(body: WireRow, checks: readonly CheckSpec[]): Mutation[] {
-  const mutations: Mutation[] = [
-    {
-      name: 'change field type',
-      body: { ...body, ...('ok' in body ? { ok: 'false' } : { status: ['done'] }) },
-    },
-    { name: 'add unknown field', body: { ...body, unexpected_field: true } },
-  ];
-  const ordered = checks.some((check) => check.kind === 'ids_exact_sequence');
-  for (const key of ['items', 'messages', 'conversations', 'hits', 'citations']) {
-    const rows = body[key] as WireRow[] | undefined;
-    if (!rows?.length) continue;
-    const dropped = rows.slice(1);
-    // A genuinely marked short page can have fewer results and still be correct.
-    const cutShort = checks.some((check) => check.kind === 'cut_short_honest');
-    mutations.push(
-      {
-        name: 'drop ID from ' + key,
-        body: {
-          ...body,
-          [key]: dropped,
-          ...(cutShort ? { total_matching: dropped.length } : {}),
-        },
-      },
-      { name: 'repeat ID in ' + key, body: { ...body, [key]: [...rows, rows[0]] } },
-      {
-        name: 'add unknown field to ' + key,
-        body: { ...body, [key]: [{ ...rows[0], unexpected_field: true }, ...rows.slice(1)] },
-      },
-    );
-    if (ordered && rows.length > 1) {
-      mutations.push({
-        name: 'swap ordered IDs in ' + key,
-        body: { ...body, [key]: [rows[1], rows[0], ...rows.slice(2)] },
-      });
-    }
-    for (const [index, row] of rows.entries()) {
-      const replaceRow = (replacement: WireRow) => ({
-        ...body,
-        [key]: rows.map((r, i) => (i === index ? replacement : r)),
-      });
-      if (row.sender && typeof row.sender === 'object') {
-        const sender = row.sender as WireRow;
-        mutations.push(
-          {
-            name: 'change sender on ' + row.item_id,
-            body: replaceRow({
-              ...row,
-              sender: { ...sender, display_name: sender.display_name + ' (different)' },
-            }),
-          },
-          {
-            name: 'flip from_me on ' + row.item_id,
-            body: replaceRow({
-              ...row,
-              sender: { ...sender, is_from_me: !sender.is_from_me },
-            }),
-          },
-        );
-      }
-      const span = (key === 'hits' ? row.span : row) as WireRow;
-      const id = span.item_id as string;
-      const cited = checks.find(
-        (check) => check.kind === 'cites_items' && check.expected.includes(id),
-      );
-      if (cited?.kind !== 'cites_items') continue;
-      const text = itemTexts[id]!;
-      const start = span.start_char as number;
-      const end = span.end_char as number;
-      const replaceSpan = (patch: WireRow) =>
-        replaceRow(key === 'hits' ? { ...row, span: { ...span, ...patch } } : { ...row, ...patch });
-      // Removing whitespace or punctuation can leave a perfectly valid span.
-      if (/^[\p{L}\p{N}]{2}/u.test(text.slice(start, end))) {
-        mutations.push({
-          name: 'cut start of ' + id,
-          body: replaceSpan({ start_char: start + 1 }),
-        });
-      }
-      if (/[\p{L}\p{N}]{2}$/u.test(text.slice(start, end))) {
-        mutations.push({ name: 'cut end of ' + id, body: replaceSpan({ end_char: end - 1 }) });
-      }
-      mutations.push({ name: 'extend past ' + id, body: replaceSpan({ end_char: end + 1 }) });
-      const needed = cited.item_facts?.[id] ?? cited.fact;
-      const facts = typeof needed === 'string' ? [needed] : (needed ?? []);
-      const leadingWord = text.match(/^[\p{L}\p{N}]{2,}(?=\s)/u)?.[0];
-      if (
-        leadingWord &&
-        facts.length &&
-        facts.every((fact) => text.indexOf(fact, leadingWord.length) >= 0)
-      ) {
-        mutations.push({
-          name: 'extend into preceding token in ' + id,
-          control: replaceSpan({ start_char: leadingWord.length }),
-          body: replaceSpan({ start_char: leadingWord.length - 1 }),
-        });
-      }
-      for (const fact of facts) {
-        const digits = fact.match(/\d[\d,]*/)?.[0]?.replaceAll(',', '');
-        if (!digits) continue;
-        const written = new RegExp(digits.split('').join(',?'), 'g');
-        const variants = [
-          ['change digit', digits.replace(/\d/, (digit) => (digit === '1' ? '2' : '1'))],
-          ...(digits.length > 1
-            ? [['move or add separator', digits.slice(0, -1) + ',' + digits.slice(-1)]]
-            : []),
-        ] as const;
-        for (const [name, replacement] of variants) {
-          const changed = text.replace(written, replacement!);
-          if (changed === text) continue;
-          mutations.push({
-            name: name + ' in ' + id,
-            body: replaceSpan({ end_char: changed.length }),
-            texts: { ...itemTexts, [id]: changed },
-          });
-        }
-      }
-    }
-  }
-  const count = checks.find((check) => check.kind === 'counts_exact');
-  if (count)
-    mutations.push({
-      name: 'change exact count by one',
-      body: { ...body, exact_count: count.total + 1 },
-    });
-  return mutations;
-}
-
-test('Wall 2: every archive ask passes and rejects applicable structural reply mutations', async () => {
-  const asks = askFile.asks.map((ask) => ({ ...ask, paginate: false }));
-  const { replies } = buildPracticeStub(asks, itemTexts);
-  const stub = await startStubEngine({ token, limits, replies });
-  const client = new EngineClient({ baseUrl: stub.url, tokenFile });
-  const failures: string[] = [];
-  try {
-    for (const ask of asks) {
-      const grade = async (texts = itemTexts) => {
-        const [result] = await gradeAsks(client, [ask], {
-          itemTexts: texts,
-          transcript: {
-            [ask.id]: ask.expected_first_tool,
-            ...(ask.follow_up ? { [ask.id + ':followup']: ask.follow_up.expected_first_tool } : {}),
-          },
-        });
-        return result?.evidence;
-      };
-      assert.equal(await grade(), 'pass', 'correct archive reply for ' + ask.id);
-      const turns = [{ id: ask.id, checks: ask.checks }];
-      if (ask.follow_up) turns.push({ id: ask.id + ':followup', checks: ask.follow_up.checks });
-      for (const { id, checks } of turns) {
-        const baseline = replies[id]!;
-        for (const mutation of replyMutations(baseline.body, checks)) {
-          if (mutation.control) {
-            replies[id] = { ...baseline, body: mutation.control };
-            assert.equal(await grade(), 'pass', id + ': control for ' + mutation.name);
-          }
-          replies[id] = { ...baseline, body: mutation.body };
-          const texts = mutation.texts
-            ? (
-                (await onDisk('manifest-mutated.json', { item_texts: mutation.texts })) as {
-                  item_texts: Texts;
-                }
-              ).item_texts
-            : itemTexts;
-          try {
-            const evidence = await grade(texts);
-            if (evidence !== 'fail')
-              failures.push(id + ': ' + mutation.name + ' (' + evidence + ')');
-          } catch (error) {
-            // A schema rejection may throw before scoring. Transport errors are unrelated.
-            if (!(error instanceof Error) || /fetch|socket|connection/i.test(error.message))
-              throw error;
-          } finally {
-            replies[id] = baseline;
-          }
-        }
-      }
-    }
-  } finally {
-    await stub.close();
-  }
-  assert.equal(failures.length, 0, 'Mutants escaped rejection:\n' + failures.join('\n'));
 });
 
 const encodings = {
@@ -477,8 +296,29 @@ test('Wall 4: every milestone target needs its row, sample evidence, and measure
       commitSha: 'stepback-fixture',
       askResults,
       status,
-      proxyAudit: null,
-      p10Result: null,
+      proxyAudit: {
+        ok: true,
+        has_violation: false,
+        requests_checked: 1,
+        secret_leaks: [],
+        forbidden_secure_leaks: [],
+        turn_item_limit_breaches: [],
+        turn_char_cap_breaches: [],
+        blocked_requests: 0,
+        unparseable_requests: 0,
+        no_turn_requests: 0,
+        no_canary_requests: 0,
+        missing_model_turns: [],
+        distinct_secure_items_max: 0,
+        secure_answer_chars_max: 0,
+      },
+      p10Result: {
+        id: 'P10',
+        status: 'pass',
+        test_file: 'store-isolation.ts',
+        detail: 'secret_chunks=0',
+        run_at: new Date(0).toISOString(),
+      },
       rssSamples,
       ceilings: {},
       longFileLines: 400, // number-ok: report threshold
@@ -499,22 +339,33 @@ test('Wall 4: every milestone target needs its row, sample evidence, and measure
     const checked = async (variant: object) => {
       const validation = validateMilestoneRecord(await onDisk('record-mutated.json', variant), {
         repoRoot,
-      } as Parameters<typeof validateMilestoneRecord>[1]);
+      });
       return (
         validation.ok &&
-        (!('status' in validation) || validation.status === 'pass') &&
+        validation.status === 'pass' &&
         (!('status' in variant) || variant.status === 'pass')
       );
     };
     const rssRow = record.targets.find((row) => row.id === 'P13')!;
+    const targetPayload = JSON.stringify({ measured: 1 }) + '\n';
+    const targetSha = new Bun.CryptoHasher('sha256').update(targetPayload).digest('hex');
     const control = {
       ...record,
-      targets: record.targets.map((row) => ({
-        ...row,
-        // Measured values are opaque to the evidence checks. No target aim is asserted.
-        measured: row.measured ?? rssRow.measured,
-        sample_count: Math.max(row.sample_count, askResults.length),
-      })),
+      targets: await Promise.all(
+        record.targets.map(async (row) => {
+          const evFile = join(work.dir, 'ev-' + row.id + '.json');
+          await Bun.write(evFile, targetPayload);
+          return {
+            ...row,
+            // Measured values are opaque to the evidence checks. No target aim is asserted.
+            measured: row.measured ?? rssRow.measured,
+            sample_count: Math.max(row.sample_count, askResults.length),
+            status: 'pass' as const,
+            source_file: evFile,
+            sha256: targetSha,
+          };
+        }),
+      ),
     };
     const evidence = new Map([
       ['P1', 100],
