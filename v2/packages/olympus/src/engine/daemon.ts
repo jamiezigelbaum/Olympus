@@ -1,6 +1,7 @@
-// Single engine daemon lifecycle: loads limits once, opens store, composes Models/Verbs/Queue,
-// serves reads before background work, and stops cleanly on SIGTERM
-// (Plan 11.8, P16, P21, R27, freeze review D/F, Amendments 2 & 8).
+// Single engine daemon lifecycle (Plan 11.8, P16, P21, R27, freeze review D/F, Wall 3).
+// Loads limits once, composes Store -> Models -> Scope -> Queue -> Verbs -> Settings -> Gate,
+// serves reads before background work starts, and stops cleanly on SIGTERM.
+
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -17,9 +18,10 @@ import type {
   EngineConnectorContextInput,
   EngineDependencies,
 } from './deps.ts';
-import { startLoopbackHttpServer, type LoopbackHttpServer } from './http-server.ts';
+import { type LoopbackHttpServer, startLoopbackHttpServer } from './http-server.ts';
 import { createPolicyStore, type PolicyStore } from './policy.ts';
 import { createEngineRouter } from './routes.ts';
+import { createEngineSettingsExecutor } from './settings.ts';
 import { createTokenManager, type TokenManager } from './tokens.ts';
 import { createUnlockManager, type PasskeyVerifier, type UnlockManager } from './unlock.ts';
 
@@ -35,6 +37,7 @@ export interface EngineDaemonConfig {
   readonly deps: EngineDependencies;
   readonly installSignalHandlers?: boolean;
   readonly onSignalStop?: () => void;
+  readonly restart?: () => Promise<void> | void;
   readonly nowMs?: () => number;
 }
 
@@ -47,9 +50,8 @@ export interface EngineDaemon {
   readonly unlock: UnlockManager;
   readonly models: ModelRouter;
   readonly verbs: Verbs;
-  readonly queue: Queue | null;
+  readonly queue: Queue;
   getLimits(): ResolvedLimits;
-  reloadLimits(): Promise<ResolvedLimits>;
   createConnectorContext(input: EngineConnectorContextInput): EngineConnectorContext;
   getHealth(): HealthResponse;
   stop(): Promise<void>;
@@ -80,46 +82,36 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
   const policy = await createPolicyStore(dataDir, nowMs);
-  let resolvedLimits = await loadLimitsFromDataDir(dataDir, policy.get().approved_limit_raises);
-  const reloadLimits = async (): Promise<ResolvedLimits> => {
-    resolvedLimits = await loadLimitsFromDataDir(dataDir, policy.get().approved_limit_raises);
-    return resolvedLimits;
-  };
+  const resolvedLimits = await loadLimitsFromDataDir(dataDir, policy.get().approved_limit_raises);
 
   let store: Store | null = await config.deps.openStore(resolvedLimits.values);
   let readyForReads = false;
   let server: LoopbackHttpServer | null = null;
 
-  const models: ModelRouter = config.deps.createModels
-    ? await config.deps.createModels(resolvedLimits.values)
-    : config.deps.models;
+  const models: ModelRouter = await config.deps.createModels(resolvedLimits.values);
 
-  // Gate mints the single elevated read scope at start (freeze review D, Amendment 2).
+  // Wall 3 startup order: scope -> queue -> verbs -> settings -> gate.
   const elevatedScope = config.deps.gate.mintEngineBackgroundReadScope();
   config.deps.onBackgroundScope?.(elevatedScope);
 
-  const queue: Queue | null = config.deps.queue
-    ? config.deps.queue.createQueue({
-        ...config.deps.queue.deps,
-        store,
-        models,
-        vectorIndex: config.deps.vectorIndex,
-        connectorRegistry: config.deps.connectorRegistry,
-        credentialStore: config.deps.credentials,
-        limits: resolvedLimits.values,
-        elevatedScope,
-        nowMs,
-      })
-    : null;
+  const queue: Queue = config.deps.queue.createQueue({
+    ...config.deps.queue.deps,
+    store,
+    models,
+    connectorRegistry: config.deps.connectorRegistry,
+    credentialStore: config.deps.credentials,
+    limits: resolvedLimits.values,
+    elevatedScope,
+    nowMs,
+  });
 
   const verbs: Verbs = config.deps.createVerbs({
     ...config.deps.verbsOptions,
     store,
-    vectorIndex: config.deps.vectorIndex,
     models,
     limits: resolvedLimits.values,
     connectorRegistry: config.deps.connectorRegistry,
-    ...(queue ? { freshness: queue } : {}),
+    freshness: queue,
     nowMs,
   });
 
@@ -127,7 +119,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   const allowedOrigins = [...(config.allowedOrigins ?? [])];
   const unlock = await createUnlockManager({
     dataDir,
-    getLimits: () => resolvedLimits.values,
+    limits: resolvedLimits.values,
     allowedOrigins,
     verifier: config.passkeyVerifier,
     nowMs,
@@ -142,35 +134,57 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     started_at: startedAt,
   });
 
-  const router = createEngineRouter({
+  let stopFn: () => Promise<void> = async () => {};
+  const requestRestart = (): Promise<void> | void => {
+    if (config.restart) return config.restart();
+    setImmediate(() => {
+      void stopFn().finally(() => process.exit(0));
+    });
+  };
+
+  const settings = createEngineSettingsExecutor({
     dataDir,
     engineVersion,
-    deps: config.deps,
-    models,
-    verbs,
-    queue,
+    limits: resolvedLimits,
     policy,
     tokens,
     unlock,
-    getLimits: () => resolvedLimits,
-    reloadLimits,
+    queue,
+    models,
+    statusParts: config.deps.statusParts,
     getHealth,
     getPort: () => server?.port ?? requestedPort,
     isStoreOpen: () => store !== null,
+    inspectUnsandboxedShell: config.deps.inspectUnsandboxedShell,
+    requestRestart,
+  });
+
+  const gate = config.deps.gate.createGate({
+    verbs,
+    policy,
+    settings,
+    limits: resolvedLimits.values,
     nowMs,
+  });
+
+  const router = createEngineRouter({
+    gate,
+    ingest: config.deps.ingest,
+    tokens,
+    unlock,
+    limits: resolvedLimits.values,
+    getHealth,
   });
 
   server = await startLoopbackHttpServer(requestedPort, router);
   const localOrigin = `http://localhost:${server.port}`;
-  if (!allowedOrigins.includes(localOrigin)) {
-    allowedOrigins.push(localOrigin);
-  }
+  if (!allowedOrigins.includes(localOrigin)) allowedOrigins.push(localOrigin);
   readyForReads = true;
 
   // Background queue work starts ONLY after HTTP reads are live (P16).
   let stopped = false;
   const bgStarted = Promise.resolve().then(async () => {
-    if (stopped || !queue) return;
+    if (stopped) return;
     await queue.start();
   });
 
@@ -186,10 +200,8 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
         process.off('SIGINT', onSignal);
       }
       await bgStarted.catch(() => {});
-      await queue?.stop();
-      if (server) {
-        await server.close();
-      }
+      await queue.stop();
+      if (server) await server.close();
       if (store) {
         const s = store;
         store = null;
@@ -198,6 +210,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     })();
     return stopPromise;
   };
+  stopFn = stop;
 
   if (config.installSignalHandlers) {
     onSignal = () => {
@@ -208,11 +221,6 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     process.on('SIGTERM', onSignal);
     process.on('SIGINT', onSignal);
   }
-
-  const createConnectorContext = (input: EngineConnectorContextInput): EngineConnectorContext => ({
-    ...input,
-    limits: resolvedLimits.values,
-  });
 
   return {
     dataDir,
@@ -225,8 +233,10 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     verbs,
     queue,
     getLimits: () => resolvedLimits,
-    reloadLimits,
-    createConnectorContext,
+    createConnectorContext: (input: EngineConnectorContextInput): EngineConnectorContext => ({
+      ...input,
+      limits: resolvedLimits.values,
+    }),
     getHealth,
     stop,
   };

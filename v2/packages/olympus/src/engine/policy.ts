@@ -1,4 +1,5 @@
-// Owner policy.json read and crash-safe atomic write (Plan 3.3, 6, P17, P21, freeze review F).
+// Owner policy.json read and crash-safe serialized writes (Plan 3.3, 6, P17, P21, Wall 2).
+
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -7,20 +8,10 @@ import {
   type ApprovedLimitRaises,
   type LimitName,
 } from '@olympus/memory-core';
-import type { SecureSendMode } from './api-types.ts';
+import type { EnginePolicy, PolicyReader, SecureSendMode } from '../contracts.ts';
 
 const OWNER_FILE_MODE = 0o600; // number-ok: POSIX owner-only file mode
 const OWNER_DIR_MODE = 0o700; // number-ok: POSIX owner-only directory mode
-
-export interface EnginePolicy {
-  readonly version: 1;
-  readonly policy_prompt: string;
-  readonly secure_send_mode: SecureSendMode;
-  readonly owner_direct_send_target: string | null;
-  readonly spending_caps_microusd: Readonly<Record<string, number>>;
-  readonly approved_limit_raises: ApprovedLimitRaises;
-  readonly updated_at: number;
-}
 
 export interface PolicyPatch {
   readonly policy_prompt?: string;
@@ -30,18 +21,22 @@ export interface PolicyPatch {
   readonly approved_limit_raises?: ApprovedLimitRaises;
 }
 
-export interface PolicyReader {
-  get(): EnginePolicy;
-}
+export type PolicyStep<R> =
+  | { readonly write: false; readonly result: R }
+  | {
+      readonly write: true;
+      readonly patch: PolicyPatch;
+      readonly afterWrite?: (next: EnginePolicy) => Promise<void> | void;
+      readonly result: R;
+    };
 
 export interface PolicyStore extends PolicyReader {
   readonly filePath: string;
-  reload(): Promise<EnginePolicy>;
-  update(patch: PolicyPatch): Promise<EnginePolicy>;
-  recordApprovedLimitRaise(name: LimitName, value: number): Promise<EnginePolicy>;
+  /** Runs a decision and its guarded write as one serialized step (Wall 2). */
+  transact<R>(fn: (current: EnginePolicy) => Promise<PolicyStep<R>> | PolicyStep<R>): Promise<R>;
 }
 
-/** Crash-safe write: sibling temp file, fsync file, atomic rename, best-effort parent dir fsync. */
+/** Crash-safe write: sibling temp file, fsync file, atomic rename, best-effort dir fsync. */
 export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true, mode: OWNER_DIR_MODE });
@@ -87,11 +82,11 @@ function validateIntMap(raw: unknown, label: string): Record<string, number> {
     throw new Error(`Invalid policy.${label}`);
   }
   const out: Record<string, number> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
-      throw new Error(`Invalid policy.${label}["${k}"]`);
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+      throw new Error(`Invalid policy.${label}["${key}"]`);
     }
-    out[k] = v;
+    out[key] = val;
   }
   return out;
 }
@@ -112,12 +107,13 @@ function parsePolicy(raw: unknown, fallbackNow: number): EnginePolicy {
   }
   const caps = validateIntMap(obj.spending_caps_microusd, 'spending_caps_microusd');
   const raises: Partial<Record<LimitName, number>> = {};
-  const rawRaises = validateIntMap(obj.approved_limit_raises, 'approved_limit_raises');
-  for (const [k, v] of Object.entries(rawRaises)) {
-    if (!OWNER_TAP_TO_RAISE_LIMITS.has(k as LimitName)) {
-      throw new Error(`Invalid approved_limit_raises key: ${k}`);
+  for (const [key, val] of Object.entries(
+    validateIntMap(obj.approved_limit_raises, 'approved_limit_raises'),
+  )) {
+    if (!OWNER_TAP_TO_RAISE_LIMITS.has(key as LimitName)) {
+      throw new Error(`Invalid approved_limit_raises key: ${key}`);
     }
-    raises[k as LimitName] = v;
+    raises[key as LimitName] = val;
   }
   const updatedAt =
     typeof obj.updated_at === 'number' && Number.isFinite(obj.updated_at)
@@ -132,6 +128,28 @@ function parsePolicy(raw: unknown, fallbackNow: number): EnginePolicy {
     approved_limit_raises: Object.freeze(raises),
     updated_at: updatedAt,
   });
+}
+
+function applyPatch(current: EnginePolicy, patch: PolicyPatch, now: number): EnginePolicy {
+  return parsePolicy(
+    {
+      version: 1,
+      policy_prompt: patch.policy_prompt ?? current.policy_prompt,
+      secure_send_mode: patch.secure_send_mode ?? current.secure_send_mode,
+      owner_direct_send_target:
+        patch.owner_direct_send_target !== undefined
+          ? patch.owner_direct_send_target
+          : current.owner_direct_send_target,
+      spending_caps_microusd: patch.spending_caps_microusd
+        ? { ...current.spending_caps_microusd, ...patch.spending_caps_microusd }
+        : current.spending_caps_microusd,
+      approved_limit_raises: patch.approved_limit_raises
+        ? { ...current.approved_limit_raises, ...patch.approved_limit_raises }
+        : current.approved_limit_raises,
+      updated_at: now,
+    },
+    now,
+  );
 }
 
 export async function createPolicyStore(
@@ -151,58 +169,24 @@ export async function createPolicyStore(
     return next;
   };
 
-  const reload = (): Promise<EnginePolicy> =>
-    serialize(async () => {
-      try {
-        current = parsePolicy(JSON.parse(await readFile(filePath, 'utf8')), nowMs());
-      } catch (err) {
-        if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
-          current = defaultPolicy(nowMs());
-        } else {
-          throw err;
-        }
-      }
-      return current;
-    });
-
-  await reload();
-
-  const update = (patch: PolicyPatch): Promise<EnginePolicy> =>
-    serialize(async () => {
-      const merged = parsePolicy(
-        {
-          version: 1,
-          policy_prompt: patch.policy_prompt ?? current.policy_prompt,
-          secure_send_mode: patch.secure_send_mode ?? current.secure_send_mode,
-          owner_direct_send_target:
-            patch.owner_direct_send_target !== undefined
-              ? patch.owner_direct_send_target
-              : current.owner_direct_send_target,
-          spending_caps_microusd: patch.spending_caps_microusd
-            ? { ...current.spending_caps_microusd, ...patch.spending_caps_microusd }
-            : current.spending_caps_microusd,
-          approved_limit_raises: patch.approved_limit_raises
-            ? { ...current.approved_limit_raises, ...patch.approved_limit_raises }
-            : current.approved_limit_raises,
-          updated_at: nowMs(),
-        },
-        nowMs(),
-      );
-      await writeFileAtomic(filePath, `${JSON.stringify(merged, null, 2)}\n`);
-      current = merged;
-      return current;
-    });
+  try {
+    current = parsePolicy(JSON.parse(await readFile(filePath, 'utf8')), nowMs());
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+  }
 
   return {
     filePath,
     get: () => current,
-    reload,
-    update,
-    recordApprovedLimitRaise: (name, value) => {
-      if (!OWNER_TAP_TO_RAISE_LIMITS.has(name) || !Number.isInteger(value) || value < 0) {
-        throw new Error(`Invalid tap raise for "${name}"`);
-      }
-      return update({ approved_limit_raises: { [name]: value } });
-    },
+    transact: <R>(fn: (cur: EnginePolicy) => Promise<PolicyStep<R>> | PolicyStep<R>): Promise<R> =>
+      serialize(async () => {
+        const step = await fn(current);
+        if (!step.write) return step.result;
+        const next = applyPatch(current, step.patch, nowMs());
+        await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+        current = next;
+        if (step.afterWrite) await step.afterWrite(next);
+        return step.result;
+      }),
   };
 }

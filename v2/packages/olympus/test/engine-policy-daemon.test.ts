@@ -7,13 +7,16 @@ import { resolve } from 'node:path';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { isMintedReadScope, LEVEL_SECURE } from '@olympus/memory-core';
 import {
-  createPolicyStore,
   ENGINE_V1_ROUTES,
+  type HealthResponse,
+  type ManageResponse,
+} from '../src/engine/api-types.ts';
+import {
   renderLaunchdAgentPlist,
   renderSystemdUserUnit,
   startEngineDaemon,
-  type HealthResponse,
 } from '../src/engine/index.ts';
+import { createPolicyStore } from '../src/engine/policy.ts';
 import {
   createFakeEngineHarness,
   createSoftAuthenticator,
@@ -27,12 +30,16 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       const script = `
         import { createPolicyStore } from ${JSON.stringify(policyModule)};
         const store = await createPolicyStore(${JSON.stringify(dir)});
-        await store.update({
-          policy_prompt: 'Keep medical and legal files secure',
-          secure_send_mode: 'ask_me_first',
-          owner_direct_send_target: 'tg:owner-synthetic-42',
-          spending_caps_microusd: { synthetic_bucket: 750000 },
-        });
+        await store.transact(() => ({
+          write: true,
+          patch: {
+            policy_prompt: 'Keep medical and legal files secure',
+            secure_send_mode: 'ask_me_first',
+            owner_direct_send_target: 'tg:owner-synthetic-42',
+            spending_caps_microusd: { synthetic_bucket: 750000 },
+          },
+          result: undefined,
+        }));
         process.stdout.write('ACK\\n');
         setInterval(() => {}, 10000);
       `;
@@ -48,9 +55,12 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
           out += chunk.toString('utf8');
           if (out.includes('ACK')) resolveAck();
         });
-        child.stderr.on('data', (chunk: Buffer) => { err += chunk.toString('utf8'); });
+        child.stderr.on('data', (chunk: Buffer) => {
+          err += chunk.toString('utf8');
+        });
         child.once('exit', (code) => {
-          if (!out.includes('ACK')) rejectAck(new Error(`Child exited early (${String(code)}): ${err}`));
+          if (!out.includes('ACK'))
+            rejectAck(new Error(`Child exited early (${String(code)}): ${err}`));
         });
       });
 
@@ -87,13 +97,17 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       try {
         // Immediately ready for health + list BEFORE queue start finishes!
         expect(harness.queueEvents).not.toContain('start:end');
-        const hAnon = (await (await fetch(`${daemon.url}${ENGINE_V1_ROUTES.health}`)).json()) as { status: string };
+        const hAnon = (await (await fetch(`${daemon.url}${ENGINE_V1_ROUTES.health}`)).json()) as {
+          status: string;
+        };
         expect(hAnon).toEqual({ status: 'ok' });
 
         const tok = (await daemon.tokens.issue({ surface: 'openclaw', label: 'Plugin' })).token;
-        const h = (await (await fetch(`${daemon.url}${ENGINE_V1_ROUTES.health}`, {
-          headers: { Authorization: `Bearer ${tok}` },
-        })).json()) as HealthResponse;
+        const h = (await (
+          await fetch(`${daemon.url}${ENGINE_V1_ROUTES.health}`, {
+            headers: { Authorization: `Bearer ${tok}` },
+          })
+        ).json()) as HealthResponse;
         expect(h.status).toBe('ok');
         expect(h.ready_for_reads).toBe(true);
         const listRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.verbList}`, {
@@ -101,7 +115,13 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
           body: JSON.stringify({
             input: { kind: 'items' },
-            turn: { session_id: 's1', session_kind: 'owner_dm', sender_is_owner: true, supports_direct_send: true, approval_channel: 'openclaw_card' },
+            turn: {
+              session_id: 's1',
+              session_kind: 'owner_dm',
+              sender_is_owner: true,
+              supports_direct_send: true,
+              approval_channel: 'openclaw_card',
+            },
           }),
         });
         expect(listRes.status).toBe(200);
@@ -112,7 +132,6 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         expect(harness.capturedQueueDeps?.elevatedScope).toBe(harness.backgroundScopes[0]);
         expect(harness.capturedQueueDeps?.credentialStore).toBe(harness.deps.credentials);
         expect(harness.capturedQueueDeps?.models).toBe(harness.deps.models);
-        expect(harness.capturedQueueDeps?.vectorIndex).toBe(harness.deps.vectorIndex);
         expect(harness.capturedVerbsDeps).not.toBeNull();
         expect(harness.capturedVerbsDeps?.store).toBe(harness.capturedQueueDeps?.store);
         expect(daemon.queue).not.toBeNull();
@@ -126,10 +145,10 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
           headers: { Authorization: `Bearer ${tok}` },
         });
         expect(stRes.status).toBe(200);
-        const stJson = (await stRes.json()) as { in_progress: { extracting: number; judging: number; embedding: number } };
-        expect(stJson.in_progress.extracting).toBe(3);
-        expect(stJson.in_progress.judging).toBe(6);
-        expect(stJson.in_progress.embedding).toBe(3);
+        const stJson = (await stRes.json()) as Extract<ManageResponse, { action: 'status' }>;
+        expect(stJson.data.in_progress.extracting).toBe(3);
+        expect(stJson.data.in_progress.judging).toBe(6);
+        expect(stJson.data.in_progress.embedding).toBe(3);
 
         // Wait for background startup to complete and verify the ONE gate-minted scope was passed to queue & judge hook.
         await new Promise((r) => setTimeout(r, 160));
@@ -149,13 +168,21 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
   });
 
   test('service files (systemd & launchd) and doctor report tokens, passkeys with add day, and R17 warning', async () => {
-    const unit = renderSystemdUserUnit({ execPath: '/usr/local/bin/olympus-engine', dataDir: '/var/lib/olympus', port: 41_900 });
+    const unit = renderSystemdUserUnit({
+      execPath: '/usr/local/bin/olympus-engine',
+      dataDir: '/var/lib/olympus',
+      port: 41_900,
+    });
     expect(unit).toContain('ExecStart=/usr/local/bin/olympus-engine');
     expect(unit).toContain('OLYMPUS_DATA_DIR=/var/lib/olympus');
     expect(unit).toContain('OLYMPUS_PORT=41900');
     expect(unit).toContain('UMask=0077');
 
-    const plist = renderLaunchdAgentPlist({ execPath: '/usr/local/bin/olympus-engine', dataDir: '/Users/demo/.olympus', port: 41_900 });
+    const plist = renderLaunchdAgentPlist({
+      execPath: '/usr/local/bin/olympus-engine',
+      dataDir: '/Users/demo/.olympus',
+      port: 41_900,
+    });
     expect(plist).toContain('<string>ai.olympusplugin.engine</string>');
     expect(plist).toContain('<key>OLYMPUS_DATA_DIR</key>');
     expect(plist).toContain('<string>41900</string>');
@@ -174,15 +201,30 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         const dashTok = (await daemon.tokens.issue({ surface: 'dashboard', label: 'Dash' })).token;
         const origin = `http://localhost:${daemon.port}`;
         const auth = createSoftAuthenticator('localhost', origin);
-        const ch = await daemon.unlock.createChallenge({ purpose: 'register', origin, label: 'YubiKey', sessionCookie: null });
-        await daemon.unlock.verifyPasskey({ challenge_id: ch.challenge_id, response_json: auth.register(ch.challenge), sessionCookie: null });
+        const ch = await daemon.unlock.createChallenge({
+          purpose: 'register',
+          origin,
+          label: 'YubiKey',
+          sessionCookie: null,
+        });
+        await daemon.unlock.verifyPasskey({
+          challenge_id: ch.challenge_id,
+          response_json: auth.register(ch.challenge),
+          sessionCookie: null,
+        });
 
         const res = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.manage}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dashTok}` },
           body: JSON.stringify({
             operation: { action: 'doctor' },
-            turn: { session_id: 'd1', session_kind: 'dashboard', sender_is_owner: true, supports_direct_send: false, approval_channel: 'approval_page' },
+            turn: {
+              session_id: 'd1',
+              session_kind: 'dashboard',
+              sender_is_owner: true,
+              supports_direct_send: false,
+              approval_channel: 'approval_page',
+            },
           }),
         });
         expect(res.status).toBe(200);
@@ -195,9 +237,40 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         expect(doc.checks.find((c) => c.name === 'surface_tokens')?.status).toBe('ok');
         expect(doc.checks.find((c) => c.name === 'passkeys')?.message).toContain('2026-12-08');
         expect(doc.checks.find((c) => c.name === 'os_shell_isolation')?.status).toBe('warn');
-        expect(doc.checks.find((c) => c.name === 'os_shell_isolation')?.message).toContain('cannot inspect');
+        expect(doc.checks.find((c) => c.name === 'os_shell_isolation')?.message).toContain(
+          'cannot inspect',
+        );
+        expect(doc.checks.find((c) => c.name === 'journal_clear')).toBeUndefined();
         expect(doc.passkeys).toHaveLength(1);
         expect(doc.passkeys[0]?.label).toBe('YubiKey');
+
+        // Amendment 16: when Queue.status().journal_clear_owed_since is non-null, doctor warns in plain words.
+        const owedAt = Date.UTC(2026, 11, 8, 17, 30, 0);
+        harness.journalClearOwedSince = owedAt;
+        const docOwedRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.manage}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dashTok}` },
+          body: JSON.stringify({
+            operation: { action: 'doctor' },
+            turn: {
+              session_id: 'd1',
+              session_kind: 'dashboard',
+              sender_is_owner: true,
+              supports_direct_send: false,
+              approval_channel: 'approval_page',
+            },
+          }),
+        });
+        expect(docOwedRes.status).toBe(200);
+        const docOwed = (await docOwedRes.json()) as {
+          checks: Array<{ name: string; status: string; message: string }>;
+        };
+        const journalWarn = docOwed.checks.find((c) => c.name === 'journal_clear');
+        expect(journalWarn?.status).toBe('warn');
+        expect(journalWarn?.message).toContain('Secret');
+        expect(journalWarn?.message).toContain('journal');
+        expect(journalWarn?.message).toContain('another program');
+        expect(journalWarn?.message).toContain(new Date(owedAt).toISOString());
       } finally {
         await daemon.stop();
       }

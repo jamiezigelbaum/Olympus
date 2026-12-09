@@ -251,7 +251,11 @@ test('must-hold: ten overlapping management calls decide from the latest committ
           ...deps,
           gate: {
             ...deps.gate,
-            manage(_caller, operation, execute) {
+            manage(
+              _caller: unknown,
+              operation: ManageOperation,
+              execute: () => Promise<ManageResponse>,
+            ) {
               return waitForOverlap(operation, execute);
             },
           },

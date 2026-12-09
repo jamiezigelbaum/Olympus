@@ -1,69 +1,59 @@
-// Loopback /v1/* HTTP routes, boundary validation, token isolation, and single gate authorization
-// (Plan 11.8, 11.11, R18, R27, R36, freeze review C/F, Round 2 #1/#2/#5/#9, Amendment 8).
-import { join } from 'node:path';
-import type {
-  ModelRouter,
-  Queue,
-  QueueStageCounts,
-  ResolvedLimits,
-  VerbOutcome,
-  Verbs,
-} from '@olympus/memory-core';
+// Wall 1 (one door): single route table covering every ENGINE_V1_ROUTES entry and one
+// request function (find row -> auth -> token rule -> body -> GateCaller -> handler).
+// No owner data leaves the engine except through a single call to Gate.
+
+import type { Limits, TurnFacts } from '@olympus/memory-core';
 import {
-  ENGINE_V1_ROUTES,
+  EngineApiError,
+  type Gate,
+  type GateCaller,
+  type IngestHandler,
+  type UnlockFacts,
+} from '../contracts.ts';
+import {
   type ApiErrorCode,
   type ApiErrorResponse,
+  ENGINE_V1_ROUTES,
   type HealthResponse,
-  type ManageOperation,
-  type ManageResult,
-  type StatusResponse,
 } from './api-types.ts';
-import type { EngineDependencies, ManageGateContext } from './deps.ts';
 import {
+  BodyTooLargeError,
   formatSessionCookie,
-  SESSION_COOKIE_NAME,
   type HttpRequestContext,
   type HttpResponseSpec,
+  SESSION_COOKIE_NAME,
 } from './http-server.ts';
-import { writeFileAtomic, type PolicyStore } from './policy.ts';
-import { defaultInspectUnsandboxedShell, runEngineDoctor } from './service-files.ts';
 import type { AuthenticatedToken, TokenManager } from './tokens.ts';
-import { UnlockError, type UnlockManager, type UnlockSessionCheck } from './unlock.ts';
-import {
-  decodePathParam,
-  isRecord,
-  validateAnswerInput,
-  validateDecideApproval,
-  validateDeliveryAck,
-  validateIngestRequest,
-  validateListInput,
-  validateManageOperation,
-  validateReadInput,
-  validateRedeemOneTimeLink,
-  validateSearchInput,
-  validateTurn,
-  validateUnlockChallenge,
-  validateUnlockRevoke,
-  validateUnlockVerifyPasskey,
-  validateUnlockVerifyPhrase,
-} from './validate.ts';
+import type { UnlockManager } from './unlock.ts';
+import { createEngineValidators, decodePathParam, type EngineValidators } from './validate.ts';
+
+export type TokenRule = 'health' | 'ingest' | 'dashboard' | 'dashboard_or_cli' | 'surface';
 
 export interface RouteRuntime {
-  readonly dataDir: string;
-  readonly engineVersion: string;
-  readonly deps: EngineDependencies;
-  readonly models: ModelRouter;
-  readonly verbs: Verbs;
-  readonly queue: Queue | null;
-  readonly policy: PolicyStore;
+  readonly gate: Gate;
+  readonly ingest: IngestHandler;
   readonly tokens: TokenManager;
   readonly unlock: UnlockManager;
-  readonly getLimits: () => ResolvedLimits;
-  readonly reloadLimits: () => Promise<ResolvedLimits>;
+  readonly limits: Limits;
   readonly getHealth: () => HealthResponse;
-  readonly getPort: () => number;
-  readonly isStoreOpen: () => boolean;
-  readonly nowMs: () => number;
+}
+
+interface HandlerContext {
+  readonly rt: RouteRuntime;
+  readonly auth: AuthenticatedToken | null;
+  readonly params: Readonly<Record<string, string>>;
+  readonly body: unknown;
+  readonly caller: GateCaller | null;
+  readonly cookie: string | null;
+  readonly isHttps: boolean;
+}
+
+interface RouteRow {
+  readonly method: 'GET' | 'POST';
+  readonly pattern: string;
+  readonly rule: TokenRule;
+  readonly validateBody?: (raw: unknown) => unknown;
+  readonly handle: (ctx: HandlerContext) => Promise<HttpResponseSpec>;
 }
 
 const okJson = (
@@ -75,8 +65,15 @@ const okJson = (
   ...(headers ? { headers } : {}),
 });
 
-function errorResponse(code: ApiErrorCode, message: string): HttpResponseSpec {
-  const body: ApiErrorResponse = { ok: false, error: { code, message } };
+function errorResponse(
+  code: ApiErrorCode,
+  message: string,
+  detail?: Readonly<Record<string, unknown>>,
+): HttpResponseSpec {
+  const body: ApiErrorResponse = {
+    ok: false,
+    error: { code, message, ...(detail ? { detail } : {}) },
+  };
   if (code === 'bad_request') return { status: 400, body };
   if (code === 'unauthorized') return { status: 401, body };
   if (code === 'not_found') return { status: 404, body };
@@ -90,360 +87,331 @@ function bearerFrom(header: string | undefined): string {
   return header?.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
 }
 
+function sessionCookieHeader(rt: RouteRuntime, value: string, isHttps: boolean): string {
+  const maxAgeSec = rt.limits.DASHBOARD_SESSION_TTL_MS / 1000;
+  return formatSessionCookie(value, maxAgeSec, isHttps);
+}
+
+function checkTokenRule(rule: TokenRule, auth: AuthenticatedToken | null): HttpResponseSpec | null {
+  if (rule === 'health') return null;
+  if (!auth) return errorResponse('unauthorized', 'Unauthorized');
+  if (rule === 'ingest') {
+    return auth.scope === 'ingest' ? null : errorResponse('forbidden', 'Ingest token required');
+  }
+  if (auth.scope !== 'surface') {
+    return errorResponse('forbidden', 'Token scoped to /v1/ingest only');
+  }
+  if (rule === 'dashboard' && auth.record.surface !== 'dashboard') {
+    return errorResponse('forbidden', 'Dashboard token required');
+  }
+  if (
+    rule === 'dashboard_or_cli' &&
+    auth.record.surface !== 'dashboard' &&
+    auth.record.surface !== 'cli'
+  ) {
+    return errorResponse('forbidden', 'Dashboard or CLI token required');
+  }
+  return null;
+}
+
+function vouchTurn(auth: AuthenticatedToken, unlock: UnlockFacts): TurnFacts | null {
+  if (auth.record.surface === 'dashboard' && unlock.unlocked) {
+    return {
+      session_id: `dashboard:${auth.record.id}`,
+      session_kind: 'dashboard',
+      sender_is_owner: true,
+      supports_direct_send: false,
+      approval_channel: 'approval_page',
+    };
+  }
+  if (auth.record.surface === 'cli') {
+    return {
+      session_id: `cli:${auth.record.id}`,
+      session_kind: 'cli',
+      sender_is_owner: false,
+      supports_direct_send: false,
+      approval_channel: 'approval_page',
+    };
+  }
+  return null;
+}
+
+function matchPath(pattern: string, actual: string): Readonly<Record<string, string>> | null {
+  const patParts = pattern.split('/');
+  const actParts = actual.split('/');
+  if (patParts.length !== actParts.length) return null;
+  for (let i = 0; i < patParts.length; i += 1) {
+    if (!patParts[i]!.startsWith(':') && patParts[i] !== actParts[i]) return null;
+  }
+  const params: Record<string, string> = {};
+  for (let i = 0; i < patParts.length; i += 1) {
+    const p = patParts[i]!;
+    if (p.startsWith(':')) {
+      const name = p.slice(1);
+      params[name] = decodePathParam(actParts[i]!, name);
+    }
+  }
+  return params;
+}
+
+const get = (
+  pattern: string,
+  rule: TokenRule,
+  handle: (ctx: HandlerContext) => Promise<HttpResponseSpec>,
+): RouteRow => ({ method: 'GET', pattern, rule, handle });
+
+const post = <T>(
+  pattern: string,
+  rule: TokenRule,
+  validateBody: (raw: unknown) => T,
+  handle: (ctx: Omit<HandlerContext, 'body'> & { readonly body: T }) => Promise<HttpResponseSpec>,
+): RouteRow => ({
+  method: 'POST',
+  pattern,
+  rule,
+  validateBody,
+  handle: handle as (ctx: HandlerContext) => Promise<HttpResponseSpec>,
+});
+
+function buildRouteTable(
+  v: EngineValidators,
+): Readonly<Record<keyof typeof ENGINE_V1_ROUTES, RouteRow>> {
+  return {
+    verbList: post(ENGINE_V1_ROUTES.verbList, 'surface', v.verbList, async ({ rt, caller, body }) =>
+      okJson(await rt.gate.list(caller!, body.input)),
+    ),
+    verbRead: post(ENGINE_V1_ROUTES.verbRead, 'surface', v.verbRead, async ({ rt, caller, body }) =>
+      okJson(await rt.gate.read(caller!, body.input)),
+    ),
+    verbSearch: post(
+      ENGINE_V1_ROUTES.verbSearch,
+      'surface',
+      v.verbSearch,
+      async ({ rt, caller, body }) => okJson(await rt.gate.search(caller!, body.input)),
+    ),
+    verbAnswer: post(
+      ENGINE_V1_ROUTES.verbAnswer,
+      'surface',
+      v.verbAnswer,
+      async ({ rt, caller, body }) => okJson(await rt.gate.answer(caller!, body.input)),
+    ),
+    manage: post(ENGINE_V1_ROUTES.manage, 'surface', v.manage, async ({ rt, caller, body }) =>
+      okJson(await rt.gate.manage(caller!, body.operation, body.call_id)),
+    ),
+    status: get(ENGINE_V1_ROUTES.status, 'surface', async ({ rt, caller }) =>
+      okJson(await rt.gate.manage(caller!, { action: 'status' })),
+    ),
+    approvals: get(ENGINE_V1_ROUTES.approvals, 'surface', async ({ rt, caller }) =>
+      okJson({ approvals: await rt.gate.listApprovals(caller!) }),
+    ),
+    approvalCheck: post(
+      ENGINE_V1_ROUTES.approvalCheck,
+      'surface',
+      v.approvalCheck,
+      async ({ rt, caller, body }) => {
+        const approval = await rt.gate.checkApproval(caller!, body);
+        return okJson(approval ? { approval_required: approval } : {});
+      },
+    ),
+    approvalById: get(ENGINE_V1_ROUTES.approvalById, 'surface', async ({ rt, caller, params }) => {
+      const approval = await rt.gate.getApproval(caller!, params.approval_id!);
+      if (!approval) return errorResponse('not_found', 'Approval not found');
+      return okJson({ approval });
+    }),
+    approvalDecide: post(
+      ENGINE_V1_ROUTES.approvalDecide,
+      'surface',
+      v.decideApproval,
+      async ({ rt, caller, params, body }) => {
+        const approval = await rt.gate.decideApproval(
+          caller!,
+          params.approval_id!,
+          body.decision,
+          body.channel,
+        );
+        return okJson({ approval });
+      },
+    ),
+    deliveryAck: post(
+      ENGINE_V1_ROUTES.deliveryAck,
+      'surface',
+      v.deliveryAck,
+      async ({ rt, caller, params, body }) =>
+        okJson(await rt.gate.acknowledgeDelivery(caller!, params.delivery_id!, body)),
+    ),
+    ingest: post(
+      ENGINE_V1_ROUTES.ingest,
+      'ingest',
+      v.ingestEnvelope,
+      async ({ rt, auth, body }) => {
+        if (auth!.ingest_source && auth!.ingest_source !== body.source) {
+          return errorResponse('forbidden', 'Ingest token scoped to different source');
+        }
+        const envelope = { account_id: body.account_id, source: body.source, part: body.part };
+        return okJson(await rt.ingest.ingest(envelope, body.batch, auth!.record));
+      },
+    ),
+    health: get(ENGINE_V1_ROUTES.health, 'health', async ({ rt, auth }) => {
+      const health = rt.getHealth();
+      return okJson(auth ? health : { status: health.status });
+    }),
+    unlockStatus: get(
+      ENGINE_V1_ROUTES.unlockStatus,
+      'dashboard_or_cli',
+      async ({ rt, cookie, isHttps }) => {
+        const res = await rt.unlock.getStatus(cookie, true);
+        const headers =
+          res.renewed && cookie
+            ? { 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps) }
+            : undefined;
+        return okJson(res.status, headers);
+      },
+    ),
+    unlockChallenge: post(
+      ENGINE_V1_ROUTES.unlockChallenge,
+      'dashboard',
+      v.unlockChallenge,
+      async ({ rt, body, cookie }) =>
+        okJson(await rt.unlock.createChallenge({ ...body, sessionCookie: cookie })),
+    ),
+    unlockVerifyPasskey: post(
+      ENGINE_V1_ROUTES.unlockVerifyPasskey,
+      'dashboard',
+      v.unlockVerifyPasskey,
+      async ({ rt, body, cookie, isHttps }) => {
+        const res = await rt.unlock.verifyPasskey({ ...body, sessionCookie: cookie });
+        return okJson(res.session, {
+          'Set-Cookie': sessionCookieHeader(rt, res.sessionCookie, isHttps),
+        });
+      },
+    ),
+    unlockVerifyPhrase: post(
+      ENGINE_V1_ROUTES.unlockVerifyPhrase,
+      'dashboard',
+      v.unlockVerifyPhrase,
+      async ({ rt, body, cookie, isHttps }) => {
+        const res = await rt.unlock.verifyPhrase({ ...body, sessionCookie: cookie });
+        return okJson(res.session, {
+          'Set-Cookie': sessionCookieHeader(rt, res.sessionCookie, isHttps),
+        });
+      },
+    ),
+    unlockRedeemLink: post(
+      ENGINE_V1_ROUTES.unlockRedeemLink,
+      'dashboard',
+      v.redeemOneTimeLink,
+      async ({ rt, body, cookie, isHttps }) => {
+        const res = await rt.unlock.redeemOneTimeLink(body.token, cookie);
+        const headers =
+          res.renewed && cookie
+            ? { 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps) }
+            : undefined;
+        return okJson(res.response, headers);
+      },
+    ),
+    unlockRevoke: post(
+      ENGINE_V1_ROUTES.unlockRevoke,
+      'dashboard',
+      v.unlockRevoke,
+      async ({ rt, body, cookie }) => {
+        const revoked = await rt.unlock.revokeSession(cookie, body.all === true);
+        return okJson({ revoked }, { 'Set-Cookie': formatSessionCookie('', 0) });
+      },
+    ),
+  };
+}
+
 export function createEngineRouter(
   rt: RouteRuntime,
 ): (req: HttpRequestContext) => Promise<HttpResponseSpec> {
-  const stageActive = (s?: QueueStageCounts): number =>
-    s ? s.pending + s.in_flight + s.retrying : 0;
-
-  const cookieRefreshHeaders = (
-    cookie: string | null,
-    renewed: boolean,
-    isHttps: boolean,
-  ): Readonly<Record<string, string>> | undefined => {
-    if (!renewed || !cookie) return undefined;
-    const maxAgeSec = rt.getLimits().values.DASHBOARD_SESSION_TTL_MS / 1000;
-    return { 'Set-Cookie': formatSessionCookie(cookie, maxAgeSec, isHttps) };
-  };
-
-  const assertFreshDashboard = (chk: UnlockSessionCheck): void => {
-    if (!chk.unlocked) throw new UnlockError('unlock_required', 'Dashboard unlock required');
-    if (!chk.fresh_touch) throw new UnlockError('fresh_touch_required', 'Fresh touch required');
-  };
-
-  const buildStatus = async (): Promise<StatusResponse> => {
-    const limits = rt.getLimits();
-    const health = rt.getHealth();
-    const sources = (await rt.deps.statusCollector?.getSources?.()) ?? [];
-    const needs_you = (await rt.deps.statusCollector?.getNeedsYou?.()) ?? [];
-    const spending = (await rt.deps.statusCollector?.getSpending?.()) ?? [];
-    const qs = rt.queue ? await rt.queue.status() : null;
-    const in_progress = {
-      extracting: stageActive(qs?.stages.extract),
-      judging: stageActive(qs?.stages.judge),
-      embedding: stageActive(qs?.stages.embed),
-      downloading_models: (await rt.deps.statusCollector?.getDownloadingModels?.()) ?? 0,
-      estimated_remaining_ms: (await rt.deps.statusCollector?.getEstimatedRemainingMs?.()) ?? null,
-    };
-    return {
-      engine_version: rt.engineVersion,
-      uptime_ms: health.uptime_ms,
-      summary_line: needs_you.length > 0 ? `${needs_you.length} item(s) need you` : 'All sources healthy',
-      sources,
-      needs_you,
-      in_progress,
-      spending,
-      models: rt.models.listJobAssignments(),
-      limits: limits.entries,
-      ...(limits.unapprovedRaises.length > 0
-        ? { unapproved_limit_raises: limits.unapprovedRaises }
-        : {}),
-    };
-  };
-
-  const executeManage = async (
-    op: ManageOperation,
-    auth: AuthenticatedToken,
-    dashCheck: UnlockSessionCheck,
-    caller: ReturnType<EngineDependencies['gate']['buildCallerContext']>,
-    callId?: string,
-  ): Promise<VerbOutcome<ManageResult>> => {
-    if (op.action === 'status') {
-      const data = await buildStatus();
-      return { status: 'done', action: 'status', summary: data.summary_line, data };
-    }
-    if (op.action === 'doctor') {
-      const doc = await runEngineDoctor({
-        readyForReads: rt.getHealth().ready_for_reads,
-        port: rt.getPort(),
-        storeOpen: rt.isStoreOpen(),
-        tokens: await rt.tokens.list(),
-        passkeys: rt.unlock.listPasskeys(),
-        limits: rt.getLimits(),
-        inspectUnsandboxedShell: rt.deps.inspectUnsandboxedShell ?? defaultInspectUnsandboxedShell,
-      });
-      return { status: 'done', action: 'doctor', ...doc };
-    }
-    if (op.action === 'setup' && op.op === 'open_dashboard_link') {
-      const link = rt.unlock.createOneTimeLink('/', false);
-      const dashboard_url = `http://localhost:${rt.getPort()}/?link=${encodeURIComponent(link.token)}`;
-      return {
-        status: 'done',
-        action: 'setup',
-        summary: 'One-time dashboard link created',
-        dashboard_url,
-        detail: { expires_at: link.expires_at },
-      };
-    }
-    if (op.action === 'setup' && op.op === 'set_policy') {
-      if (
-        op.secure_send_mode === 'send_it' &&
-        rt.policy.get().secure_send_mode === 'ask_me_first' &&
-        auth.record.surface === 'dashboard'
-      ) {
-        assertFreshDashboard(dashCheck);
-      }
-      const updated = await rt.policy.update({
-        ...(op.policy_prompt !== undefined ? { policy_prompt: op.policy_prompt } : {}),
-        ...(op.secure_send_mode !== undefined ? { secure_send_mode: op.secure_send_mode } : {}),
-      });
-      return {
-        status: 'done',
-        action: 'setup',
-        summary: 'Policy updated',
-        detail: { secure_send_mode: updated.secure_send_mode },
-      };
-    }
-    if (op.action === 'setup' && op.op === 'set_limit') {
-      const entry = op.limit_name
-        ? rt.getLimits().entries.find((e) => e.name === op.limit_name)
-        : undefined;
-      if (
-        !entry ||
-        typeof op.limit_value !== 'number' ||
-        !Number.isInteger(op.limit_value) ||
-        op.limit_value < 0
-      ) {
-        throw new UnlockError('bad_request', 'Invalid limit_name or limit_value');
-      }
-      if (entry.requiresOwnerTapToRaise && op.limit_value > entry.defaultValue) {
-        if (auth.record.surface !== 'dashboard') {
-          throw new UnlockError('approval_required', 'Raising this privacy limit requires an owner tap');
-        }
-        assertFreshDashboard(dashCheck);
-        await rt.policy.recordApprovedLimitRaise(entry.name, op.limit_value);
-      }
-      const next = { ...rt.getLimits().overrides, [entry.name]: op.limit_value };
-      const yamlBody = `${Object.entries(next).map(([k, v]) => `${k}: ${v}`).join('\n')}\n`;
-      await writeFileAtomic(join(rt.dataDir, 'limits.yaml'), yamlBody);
-      await rt.reloadLimits();
-      return {
-        status: 'done',
-        action: 'setup',
-        summary: `Limit ${entry.name} set to ${op.limit_value}`,
-      };
-    }
-    if (op.action === 'setup' && op.op === 'register_secure_agent') {
-      if (auth.record.surface !== 'dashboard') {
-        throw new UnlockError('approval_required', 'Registering a secure-model agent requires a dashboard tap');
-      }
-      assertFreshDashboard(dashCheck);
-      const name = op.agent_name?.trim();
-      if (!name) throw new UnlockError('bad_request', 'agent_name is required');
-      const issued = await rt.tokens.issue({
-        surface: 'openclaw',
-        label: name,
-        is_secure_model_agent: true,
-        may_vouch_owner_turn: true,
-        approval_channels: [],
-      });
-      return {
-        status: 'done',
-        action: 'setup',
-        summary: `Registered secure-model agent ${issued.record.label}`,
-        detail: { token_id: issued.record.id, token: issued.token, record: issued.record },
-      };
-    }
-    if (op.action === 'setup' && op.op === 'revoke_secure_agent') {
-      const targetId = op.account_id ?? op.agent_name;
-      if (!targetId) throw new UnlockError('bad_request', 'Token id is required');
-      const revoked = await rt.tokens.revoke(targetId);
-      if (!revoked) throw new UnlockError('not_found', 'Token not found');
-      return { status: 'done', action: 'setup', summary: `Revoked token ${targetId}` };
-    }
-    if (!rt.deps.manage) {
-      throw new UnlockError('not_found', `Manage action "${op.action}" not wired`);
-    }
-    return rt.deps.manage.manage(op, caller, callId);
-  };
-
+  const routes: readonly RouteRow[] = Object.values(
+    buildRouteTable(createEngineValidators(rt.limits)),
+  );
   return async (req: HttpRequestContext): Promise<HttpResponseSpec> => {
-    const bearer = bearerFrom(req.headers.authorization);
-    if (req.method === 'GET' && req.path === ENGINE_V1_ROUTES.health) {
-      const healthAuth = bearer ? await rt.tokens.authenticate(bearer) : null;
-      const health = rt.getHealth();
-      return healthAuth ? okJson(health) : okJson({ status: health.status });
-    }
-    const auth = bearer ? await rt.tokens.authenticate(bearer) : null;
-    if (!auth) return errorResponse('unauthorized', 'Unauthorized');
-    if (auth.scope === 'ingest' && req.path !== ENGINE_V1_ROUTES.ingest) {
-      return errorResponse('forbidden', 'Token scoped to /v1/ingest only');
-    }
-
-    const cookie = req.cookies[SESSION_COOKIE_NAME] ?? null;
-    const isHttps = req.headers['x-forwarded-proto'] === 'https';
-    const maxAgeSec = rt.getLimits().values.DASHBOARD_SESSION_TTL_MS / 1000;
-
-    const readJson = async (): Promise<Record<string, unknown>> => {
-      let body: unknown;
-      try {
-        body = await req.readJsonBody(rt.getLimits().values.EXTRACT_MAX_FILE_BYTES);
-      } catch {
-        throw new UnlockError('bad_request', 'Invalid or oversized JSON body');
-      }
-      if (!isRecord(body)) throw new UnlockError('bad_request', 'JSON body must be an object');
-      return body;
-    };
-
     try {
-      if (req.method === 'GET' && req.path === ENGINE_V1_ROUTES.status) {
-        return okJson(await buildStatus());
+      // 1. Match route row in the single table.
+      let matched: RouteRow | null = null;
+      let params: Readonly<Record<string, string>> = {};
+      for (const row of routes) {
+        if (row.method !== req.method) continue;
+        const hit = matchPath(row.pattern, req.path);
+        if (hit) {
+          matched = row;
+          params = hit;
+          break;
+        }
       }
-      if (req.method === 'POST' && req.path.startsWith('/v1/verbs/')) {
-        const body = await readJson();
-        if ('unlock_session_id' in body) {
-          return errorResponse('bad_request', 'Unlock session must travel via cookie only');
+      if (!matched) return errorResponse('not_found', 'Not found');
+
+      // 2. Authenticate bearer token.
+      const bearer = bearerFrom(req.headers.authorization);
+      const auth = bearer ? await rt.tokens.authenticate(bearer) : null;
+
+      // 3. Apply the row's token rule.
+      const ruleRejection = checkTokenRule(matched.rule, auth);
+      if (ruleRejection) return ruleRejection;
+
+      // 4. Read and validate body (if any) under the route's byte cap.
+      let body: unknown = undefined;
+      if (matched.validateBody) {
+        const maxBytes =
+          matched.rule === 'ingest'
+            ? rt.limits.EXTRACT_MAX_FILE_BYTES
+            : rt.limits.API_REQUEST_MAX_BYTES;
+        let parsed: unknown;
+        try {
+          parsed = await req.readJsonBody(maxBytes);
+        } catch (err) {
+          if (err instanceof BodyTooLargeError) throw err;
+          throw new EngineApiError('bad_request', 'Invalid JSON body');
         }
-        const turn = validateTurn(body.turn, auth);
-        if (req.path === ENGINE_V1_ROUTES.verbList) {
-          const input = validateListInput(body.input);
-          const caller = rt.deps.gate.buildCallerContext(auth.record, turn);
-          return okJson(await rt.deps.gate.list(rt.verbs, caller, input));
-        }
-        if (req.path === ENGINE_V1_ROUTES.verbRead) {
-          const input = validateReadInput(body.input);
-          const caller = rt.deps.gate.buildCallerContext(auth.record, turn);
-          return okJson(await rt.deps.gate.read(rt.verbs, caller, input));
-        }
-        if (req.path === ENGINE_V1_ROUTES.verbSearch) {
-          const input = validateSearchInput(body.input);
-          const caller = rt.deps.gate.buildCallerContext(auth.record, turn);
-          return okJson(await rt.deps.gate.search(rt.verbs, caller, input));
-        }
-        if (req.path === ENGINE_V1_ROUTES.verbAnswer) {
-          const input = validateAnswerInput(body.input);
-          const caller = rt.deps.gate.buildCallerContext(auth.record, turn);
-          return okJson(await rt.deps.gate.answer(rt.verbs, caller, input));
-        }
-        return errorResponse('not_found', 'Unknown verb route');
+        body = matched.validateBody(parsed);
       }
-      if (req.method === 'POST' && req.path === ENGINE_V1_ROUTES.manage) {
-        const body = await readJson();
-        if ('unlock_session_id' in body) {
-          return errorResponse('bad_request', 'Unlock session must travel via cookie only');
-        }
-        if (body.call_id !== undefined && typeof body.call_id !== 'string') {
-          return errorResponse('bad_request', 'Invalid call_id');
-        }
-        const op = validateManageOperation(body.operation);
-        const turn = validateTurn(body.turn, auth);
-        const caller = rt.deps.gate.buildCallerContext(auth.record, turn);
-        const dashCheck: UnlockSessionCheck =
-          auth.record.surface === 'dashboard'
-            ? await rt.unlock.checkSession(cookie, true)
-            : { unlocked: false, fresh_touch: false, session: null, renewed: false };
-        const gateContext: ManageGateContext = {
-          currentSecureSendMode: rt.policy.get().secure_send_mode,
-          dashboardUnlocked: dashCheck.unlocked,
-          dashboardFreshTouch: dashCheck.fresh_touch,
-        };
-        const outcome = await rt.deps.gate.manage(
-          caller,
-          op,
-          () => executeManage(op, auth, dashCheck, caller, body.call_id as string | undefined),
-          gateContext,
-        );
-        return okJson(outcome, cookieRefreshHeaders(cookie, dashCheck.renewed, isHttps));
-      }
-      if (req.method === 'GET' && req.path === ENGINE_V1_ROUTES.approvals) {
-        return okJson({ approvals: await rt.deps.gate.listApprovals() });
-      }
-      const decideM = /^\/v1\/approvals\/([^/]+)\/decide$/.exec(req.path);
-      if (req.method === 'POST' && decideM) {
-        const approvalId = decodePathParam(decideM[1]!, 'approval_id');
-        const reqBody = validateDecideApproval(await readJson());
-        if (!auth.record.approval_channels.includes(reqBody.channel)) {
-          return errorResponse('forbidden', `Token does not hold approval channel "${reqBody.channel}"`);
-        }
-        let renewed = false;
-        if (reqBody.channel === 'dashboard_touch') {
+
+      // 5. Build GateCaller on surface routes without altering turn facts.
+      const cookie = req.cookies[SESSION_COOKIE_NAME] ?? null;
+      const isHttps = req.headers['x-forwarded-proto'] === 'https';
+      let caller: GateCaller | null = null;
+      let renewed = false;
+      if (matched.rule === 'surface' && auth) {
+        let unlock: UnlockFacts = { unlocked: false, fresh_touch: false };
+        if (auth.record.surface === 'dashboard' && cookie) {
           const chk = await rt.unlock.checkSession(cookie, true);
+          unlock = { unlocked: chk.unlocked, fresh_touch: chk.fresh_touch };
           renewed = chk.renewed;
-          if (!chk.unlocked) return errorResponse('unlock_required', 'Dashboard unlock required');
-          if (reqBody.decision === 'approve' && !chk.fresh_touch) {
-            return errorResponse('fresh_touch_required', 'Fresh touch required to approve');
-          }
         }
-        const approval = await rt.deps.gate.decideApproval(
-          approvalId,
-          reqBody.decision,
-          reqBody.channel,
-          auth.record,
-        );
-        return okJson({ approval }, cookieRefreshHeaders(cookie, renewed, isHttps));
+        const rawTurn =
+          body && typeof body === 'object' && 'turn' in body
+            ? (body as { readonly turn: TurnFacts }).turn
+            : vouchTurn(auth, unlock);
+        caller = { token: auth.record, turn: rawTurn, unlock };
       }
-      const approvalM = /^\/v1\/approvals\/([^/]+)$/.exec(req.path);
-      if (req.method === 'GET' && approvalM) {
-        const approvalId = decodePathParam(approvalM[1]!, 'approval_id');
-        const approval = await rt.deps.gate.getApproval(approvalId);
-        return approval ? okJson({ approval }) : errorResponse('not_found', 'Approval not found');
+
+      // 6. Call the row's handler.
+      const spec = await matched.handle({ rt, auth, params, body, caller, cookie, isHttps });
+      if (renewed && cookie && !spec.headers?.['Set-Cookie']) {
+        return {
+          ...spec,
+          headers: { ...spec.headers, 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps) },
+        };
       }
-      const deliveryM = /^\/v1\/delivery\/([^/]+)\/ack$/.exec(req.path);
-      if (req.method === 'POST' && deliveryM) {
-        const deliveryId = decodePathParam(deliveryM[1]!, 'delivery_id');
-        const ack = validateDeliveryAck(await readJson());
-        return okJson(await rt.deps.gate.acknowledgeDelivery(deliveryId, ack, auth.record));
-      }
-      if (req.method === 'POST' && req.path === ENGINE_V1_ROUTES.ingest) {
-        if (!rt.deps.ingest) return errorResponse('not_found', 'Ingest handler not wired');
-        const ingestReq = validateIngestRequest(
-          await readJson(),
-          rt.getLimits().values.PUSH_BATCH_MAX_ITEMS,
-        );
-        if (auth.ingest_source && auth.ingest_source !== ingestReq.source) {
-          return errorResponse('forbidden', 'Ingest token scoped to different source');
-        }
-        return okJson(await rt.deps.ingest.ingest(ingestReq, auth.record));
-      }
-      if (req.path.startsWith('/v1/unlock/')) {
-        if (req.method === 'GET' && req.path === ENGINE_V1_ROUTES.unlockStatus) {
-          if (auth.record.surface !== 'dashboard' && auth.record.surface !== 'cli') {
-            return errorResponse('forbidden', 'Unlock status is dashboard/CLI only');
-          }
-          const res = await rt.unlock.getStatus(cookie);
-          return okJson(res.status, cookieRefreshHeaders(cookie, res.renewed, isHttps));
-        }
-        if (auth.record.surface !== 'dashboard') {
-          return errorResponse('forbidden', 'Unlock mutations are dashboard-token only');
-        }
-        if (req.method === 'POST' && req.path === ENGINE_V1_ROUTES.unlockChallenge) {
-          const reqBody = validateUnlockChallenge(await readJson());
-          const challenge = await rt.unlock.createChallenge({
-            ...reqBody,
-            sessionCookie: cookie,
-          });
-          return okJson(challenge);
-        }
-        if (req.method === 'POST' && req.path === ENGINE_V1_ROUTES.unlockVerifyPasskey) {
-          const reqBody = validateUnlockVerifyPasskey(await readJson());
-          const res = await rt.unlock.verifyPasskey({ ...reqBody, sessionCookie: cookie });
-          return okJson(res.session, {
-            'Set-Cookie': formatSessionCookie(res.sessionCookie, maxAgeSec, isHttps),
-          });
-        }
-        if (req.method === 'POST' && req.path === ENGINE_V1_ROUTES.unlockVerifyPhrase) {
-          const reqBody = validateUnlockVerifyPhrase(await readJson());
-          const res = await rt.unlock.verifyPhrase({ ...reqBody, sessionCookie: cookie });
-          return okJson(res.session, {
-            'Set-Cookie': formatSessionCookie(res.sessionCookie, maxAgeSec, isHttps),
-          });
-        }
-        if (req.method === 'POST' && req.path === ENGINE_V1_ROUTES.unlockRedeemLink) {
-          const reqBody = validateRedeemOneTimeLink(await readJson());
-          const res = await rt.unlock.redeemOneTimeLink(reqBody.token, cookie);
-          return okJson(res.response, cookieRefreshHeaders(cookie, res.renewed, isHttps));
-        }
-        if (req.method === 'POST' && req.path === ENGINE_V1_ROUTES.unlockRevoke) {
-          const reqBody = validateUnlockRevoke(await readJson());
-          const revoked = await rt.unlock.revokeSession(cookie, reqBody.all === true);
-          return okJson({ revoked }, { 'Set-Cookie': formatSessionCookie('', 0) });
-        }
-        return errorResponse('not_found', 'Unknown unlock route');
-      }
-      return errorResponse('not_found', 'Not found');
+      return spec;
     } catch (err) {
-      if (err instanceof UnlockError) return errorResponse(err.code, err.message);
-      return errorResponse('internal_error', err instanceof Error ? err.message : 'Internal error');
+      if (err instanceof BodyTooLargeError) {
+        return {
+          status: 400,
+          closeConnection: true,
+          body: {
+            ok: false,
+            error: { code: 'bad_request', message: 'Request body exceeds maximum allowed size' },
+          },
+        };
+      }
+      if (err instanceof EngineApiError) {
+        return errorResponse(err.code, err.message, err.detail);
+      }
+      console.error('[olympus-engine] unexpected request error:', err);
+      return errorResponse('internal_error', 'Internal server error');
     }
   };
 }

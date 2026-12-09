@@ -87,7 +87,8 @@ test('must-hold: production passkey registration and assertion', async () => {
     const origin = `http://localhost:${engine.port}`;
     const challenge = async (purpose: UnlockChallengeRequest['purpose']) => {
       const response = await request(engine.url, routes.unlockChallenge, token, {
-        purpose, origin,
+        purpose,
+        origin,
       } satisfies UnlockChallengeRequest);
       expect(response.ok).toBe(true);
       const body = await responseJson<UnlockChallengeResponse>(response);
@@ -95,9 +96,11 @@ test('must-hold: production passkey registration and assertion', async () => {
     };
     const register = await challenge('register');
     const options = JSON.parse(register.options_json);
-    expect(options.pubKeyCredParams?.some(
-      (entry: { type: string; alg: number }) => entry.type === 'public-key' && entry.alg === -7,
-    )).toBe(true);
+    expect(
+      options.pubKeyCredParams?.some(
+        (entry: { type: string; alg: number }) => entry.type === 'public-key' && entry.alg === -7,
+      ),
+    ).toBe(true);
     expect(options.authenticatorSelection?.userVerification).toBe('required');
     const authenticator = softwarePasskey(register.rp_id, origin);
     const registered = await request(engine.url, routes.unlockVerifyPasskey, token, {
@@ -130,21 +133,24 @@ test('must-hold: two concurrent setup requests can claim only once', async () =>
       const token = (await engine.tokens.issue(dashboard)).token;
       const setupPhrase = (phrase: string) =>
         request(engine.url, routes.unlockVerifyPhrase, token, {
-          purpose: 'setup', phrase,
+          purpose: 'setup',
+          phrase,
         } satisfies UnlockVerifyPhraseRequest);
       const competingSetup = async () => {
         if (competingMethod === 'phrase') return () => setupPhrase('synthetic phrase B');
         const origin = `http://localhost:${engine.port}`;
         const challenge = await request(engine.url, routes.unlockChallenge, token, {
-          purpose: 'register', origin,
+          purpose: 'register',
+          origin,
         } satisfies UnlockChallengeRequest);
         expect(challenge.ok).toBe(true);
         const registration = await responseJson<UnlockChallengeResponse>(challenge);
         const authenticator = softwarePasskey(registration.rp_id, origin);
-        return () => request(engine.url, routes.unlockVerifyPasskey, token, {
-          challenge_id: registration.challenge_id,
-          response_json: authenticator.registration(registration.challenge),
-        } satisfies UnlockVerifyPasskeyRequest);
+        return () =>
+          request(engine.url, routes.unlockVerifyPasskey, token, {
+            challenge_id: registration.challenge_id,
+            response_json: authenticator.registration(registration.challenge),
+          } satisfies UnlockVerifyPasskeyRequest);
       };
       const compete = await competingSetup();
       const responses = await Promise.all([setupPhrase('synthetic phrase A'), compete()]);
@@ -160,21 +166,25 @@ test('must-hold: two concurrent setup requests can claim only once', async () =>
 
 test('must-hold: renewing a session refreshes its cookie', async () => {
   let now = Date.now();
-  await withEngine(async (engine) => {
-    const token = (await engine.tokens.issue(dashboard)).token;
-    const setup = await request(engine.url, routes.unlockVerifyPhrase, token, {
-      purpose: 'setup', phrase: 'synthetic fixture phrase',
-    } satisfies UnlockVerifyPhraseRequest);
-    const cookie = extractSessionCookie(setup.headers.get('set-cookie'));
-    now += DEFAULT_LIMITS.UNLOCK_FRESH_TOUCH_MS;
-    const response = await request(engine.url, routes.unlockStatus, token, undefined, cookie);
-    expect(response.ok).toBe(true);
-    const status = await responseJson<UnlockStatusResponse>(response);
-    expect(status.unlocked).toBe(true);
-    expect(status.session_expires_at).toBe(now + DEFAULT_LIMITS.DASHBOARD_SESSION_TTL_MS);
-    expect(response.headers.has('set-cookie')).toBe(true);
-    expect(response.headers.get('set-cookie')).toContain(
-      `Max-Age=${DEFAULT_LIMITS.DASHBOARD_SESSION_TTL_MS / 1000}`,
-    );
-  }, { nowMs: () => now });
+  await withEngine(
+    async (engine) => {
+      const token = (await engine.tokens.issue(dashboard)).token;
+      const setup = await request(engine.url, routes.unlockVerifyPhrase, token, {
+        purpose: 'setup',
+        phrase: 'synthetic fixture phrase',
+      } satisfies UnlockVerifyPhraseRequest);
+      const cookie = extractSessionCookie(setup.headers.get('set-cookie'));
+      now += DEFAULT_LIMITS.UNLOCK_FRESH_TOUCH_MS;
+      const response = await request(engine.url, routes.unlockStatus, token, undefined, cookie);
+      expect(response.ok).toBe(true);
+      const status = await responseJson<UnlockStatusResponse>(response);
+      expect(status.unlocked).toBe(true);
+      expect(status.session_expires_at).toBe(now + DEFAULT_LIMITS.DASHBOARD_SESSION_TTL_MS);
+      expect(response.headers.has('set-cookie')).toBe(true);
+      expect(response.headers.get('set-cookie')).toContain(
+        `Max-Age=${DEFAULT_LIMITS.DASHBOARD_SESSION_TTL_MS / 1000}`,
+      );
+    },
+    { nowMs: () => now },
+  );
 });

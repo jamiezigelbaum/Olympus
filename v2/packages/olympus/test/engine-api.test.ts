@@ -3,21 +3,28 @@
 
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, makeTempDir, test, withTempDir } from '../../../testkit.ts';
 import {
-  DEFAULT_LIMITS,
-  type SurfaceClient,
-  type TurnFacts,
-} from '@olympus/memory-core';
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  makeTempDir,
+  test,
+  withTempDir,
+} from '../../../testkit.ts';
+import { DEFAULT_LIMITS, type SurfaceClient, type TurnFacts } from '@olympus/memory-core';
 import { runSurfaceClientConformance } from '@olympus/memory-core/conformance/surface-client';
 import {
-  createInitialCliToken,
   ENGINE_V1_ROUTES,
-  startEngineDaemon,
   type ApiErrorResponse,
-  type EngineDaemon,
   type HealthResponse,
+  type ManageResponse,
   type StatusResponse,
+} from '../src/engine/api-types.ts';
+import {
+  createInitialCliToken,
+  startEngineDaemon,
+  type EngineDaemon,
 } from '../src/engine/index.ts';
 import {
   createFakeEngineHarness,
@@ -37,14 +44,25 @@ function ownerTurn(): TurnFacts {
   };
 }
 
-async function postJson(url: string, path: string, body: unknown, token?: string, cookie?: string): Promise<Response> {
+async function postJson(
+  url: string,
+  path: string,
+  body: unknown,
+  token?: string,
+  cookie?: string,
+): Promise<Response> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (cookie) headers.Cookie = cookie;
   return fetch(`${url}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
 }
 
-async function getJson(url: string, path: string, token?: string, cookie?: string): Promise<Response> {
+async function getJson(
+  url: string,
+  path: string,
+  token?: string,
+  cookie?: string,
+): Promise<Response> {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (cookie) headers.Cookie = cookie;
@@ -61,7 +79,9 @@ describe('Engine /v1 HTTP API conforms to SurfaceClient', () => {
     tmp = await makeTempDir('olympus-l4-conf-');
     const harness = createFakeEngineHarness({ dataDir: tmp.dir });
     daemon = await startEngineDaemon({ dataDir: tmp.dir, port: 0, deps: harness.deps });
-    openclawToken = (await daemon.tokens.issue({ surface: 'openclaw', label: 'OpenClaw Conformance' })).token;
+    openclawToken = (
+      await daemon.tokens.issue({ surface: 'openclaw', label: 'OpenClaw Conformance' })
+    ).token;
   });
 
   afterAll(async () => {
@@ -69,34 +89,59 @@ describe('Engine /v1 HTTP API conforms to SurfaceClient', () => {
     await tmp.cleanup();
   });
 
-  runSurfaceClientConformance((): SurfaceClient => ({
-    surfaceKind: 'openclaw',
-    async health() {
-      const res = await getJson(daemon.url, ENGINE_V1_ROUTES.health);
-      const data = (await res.json()) as HealthResponse;
-      return { reachable: res.ok, engine_version: data.engine_version, status: data.status };
-    },
-    async list(input, turn) {
-      return (await (await postJson(daemon.url, ENGINE_V1_ROUTES.verbList, { input, turn }, openclawToken)).json()) as never;
-    },
-    async read(input, turn) {
-      return (await (await postJson(daemon.url, ENGINE_V1_ROUTES.verbRead, { input, turn }, openclawToken)).json()) as never;
-    },
-    async search(input, turn) {
-      return (await (await postJson(daemon.url, ENGINE_V1_ROUTES.verbSearch, { input, turn }, openclawToken)).json()) as never;
-    },
-    async answer(input, turn) {
-      return (await (await postJson(daemon.url, ENGINE_V1_ROUTES.verbAnswer, { input, turn }, openclawToken)).json()) as never;
-    },
-    async manage(operation, turn, call_id) {
-      return (await (await postJson(daemon.url, ENGINE_V1_ROUTES.manage, { operation, turn, call_id }, openclawToken)).json()) as never;
-    },
-    async decideApproval(input) {
-      const res = await postJson(daemon.url, `/v1/approvals/${input.approval_id}/decide`, { decision: input.decision, channel: input.channel }, openclawToken);
-      const data = (await res.json()) as { approval: { approval_id: string; status: 'pending' | 'approved' | 'denied' | 'expired' } };
-      return { approval_id: data.approval.approval_id, status: data.approval.status };
-    },
-  }), 'Engine HTTP /v1');
+  runSurfaceClientConformance(
+    (): SurfaceClient => ({
+      surfaceKind: 'openclaw',
+      async health() {
+        const res = await getJson(daemon.url, ENGINE_V1_ROUTES.health);
+        const data = (await res.json()) as HealthResponse;
+        return { reachable: res.ok, engine_version: data.engine_version, status: data.status };
+      },
+      async list(input, turn) {
+        return (await (
+          await postJson(daemon.url, ENGINE_V1_ROUTES.verbList, { input, turn }, openclawToken)
+        ).json()) as never;
+      },
+      async read(input, turn) {
+        return (await (
+          await postJson(daemon.url, ENGINE_V1_ROUTES.verbRead, { input, turn }, openclawToken)
+        ).json()) as never;
+      },
+      async search(input, turn) {
+        return (await (
+          await postJson(daemon.url, ENGINE_V1_ROUTES.verbSearch, { input, turn }, openclawToken)
+        ).json()) as never;
+      },
+      async answer(input, turn) {
+        return (await (
+          await postJson(daemon.url, ENGINE_V1_ROUTES.verbAnswer, { input, turn }, openclawToken)
+        ).json()) as never;
+      },
+      async manage(operation, turn, call_id) {
+        return (await (
+          await postJson(
+            daemon.url,
+            ENGINE_V1_ROUTES.manage,
+            { operation, turn, call_id },
+            openclawToken,
+          )
+        ).json()) as never;
+      },
+      async decideApproval(input) {
+        const res = await postJson(
+          daemon.url,
+          `/v1/approvals/${input.approval_id}/decide`,
+          { decision: input.decision, channel: input.channel },
+          openclawToken,
+        );
+        const data = (await res.json()) as {
+          approval: { approval_id: string; status: 'pending' | 'approved' | 'denied' | 'expired' };
+        };
+        return { approval_id: data.approval.approval_id, status: data.approval.status };
+      },
+    }),
+    'Engine HTTP /v1',
+  );
 });
 
 describe('Engine routes, token isolation, call_id wait, and limits (Freeze Review C & F)', () => {
@@ -153,7 +198,10 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
 
       const daemon = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness.deps });
       try {
-        const pluginTok = await daemon.tokens.issue({ surface: 'openclaw', label: 'OpenClaw Plugin' });
+        const pluginTok = await daemon.tokens.issue({
+          surface: 'openclaw',
+          label: 'OpenClaw Plugin',
+        });
         const argusTok = await daemon.tokens.issue({
           surface: 'openclaw',
           label: 'Argus Secure Agent',
@@ -169,7 +217,12 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         });
 
         // 1. Plugin token gets is_secure_model_agent: false, its own surface_token_id, and level-0 ReadScope into Verbs.
-        const pRes = await postJson(daemon.url, ENGINE_V1_ROUTES.verbList, { input: { kind: 'items' }, turn: ownerTurn() }, pluginTok.token);
+        const pRes = await postJson(
+          daemon.url,
+          ENGINE_V1_ROUTES.verbList,
+          { input: { kind: 'items' }, turn: ownerTurn() },
+          pluginTok.token,
+        );
         expect(pRes.status).toBe(200);
         expect(harness.observedCallers.at(-1)?.surface_token_id).toBe(pluginTok.record.id);
         expect(harness.observedCallers.at(-1)?.is_secure_model_agent).toBe(false);
@@ -177,7 +230,12 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         expect(harness.observedVerbScopes.at(-1)?.maxLevel).toBe(0);
 
         // 2. Argus token is distinct from plugin token, gets is_secure_model_agent: true, and level-10 ReadScope into Verbs.
-        const aRes = await postJson(daemon.url, ENGINE_V1_ROUTES.verbList, { input: { kind: 'items' }, turn: ownerTurn() }, argusTok.token);
+        const aRes = await postJson(
+          daemon.url,
+          ENGINE_V1_ROUTES.verbList,
+          { input: { kind: 'items' }, turn: ownerTurn() },
+          argusTok.token,
+        );
         expect(aRes.status).toBe(200);
         expect(harness.observedCallers.at(-1)?.surface_token_id).toBe(argusTok.record.id);
         expect(harness.observedCallers.at(-1)?.is_secure_model_agent).toBe(true);
@@ -194,7 +252,12 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         expect(smuggle.status).toBe(400);
 
         // 4. CLI token cannot vouch owner turn: sender_is_owner: true is stripped to false!
-        const cRes = await postJson(daemon.url, ENGINE_V1_ROUTES.verbList, { input: { kind: 'items' }, turn: ownerTurn() }, cliTok.token);
+        const cRes = await postJson(
+          daemon.url,
+          ENGINE_V1_ROUTES.verbList,
+          { input: { kind: 'items' }, turn: ownerTurn() },
+          cliTok.token,
+        );
         expect(cRes.status).toBe(200);
         expect(harness.observedCallers.at(-1)?.surface).toBe('cli');
         expect(harness.observedCallers.at(-1)?.sender_is_owner).toBe(false);
@@ -238,12 +301,22 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         expect(harness.observedApprovals[0]?.tokenId).toBe(pluginTok.record.id);
 
         // 6. Delivery ack records token attribution.
-        const ack = await postJson(daemon.url, '/v1/delivery/del-1/ack', { status: 'sent', parts_sent: 1 }, pluginTok.token);
+        const ack = await postJson(
+          daemon.url,
+          '/v1/delivery/del-1/ack',
+          { status: 'sent', parts_sent: 1 },
+          pluginTok.token,
+        );
         expect(ack.status).toBe(200);
         expect(harness.observedAcks[0]?.tokenId).toBe(pluginTok.record.id);
 
         // 7. Push token can only hit /v1/ingest for its own source, never verbs/status.
-        const pushVerb = await postJson(daemon.url, ENGINE_V1_ROUTES.verbList, { input: { kind: 'items' }, turn: ownerTurn() }, pushTok.token);
+        const pushVerb = await postJson(
+          daemon.url,
+          ENGINE_V1_ROUTES.verbList,
+          { input: { kind: 'items' }, turn: ownerTurn() },
+          pushTok.token,
+        );
         expect(pushVerb.status).toBe(403);
         const pushWrongSource = await postJson(
           daemon.url,
@@ -259,12 +332,14 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
             account_id: 'acc-1',
             source: 'synthetic-push',
             part: 'default',
-            batch: { items: [{ part: 'default', external_id: 'e1', media_kind: 'text', saved_at: 1000 }] },
+            batch: {
+              items: [{ part: 'default', external_id: 'e1', media_kind: 'text', saved_at: 1000 }],
+            },
           },
           pushTok.token,
         );
         expect(pushOk.status).toBe(200);
-        expect((await pushOk.json() as { accepted: number }).accepted).toBe(1);
+        expect(((await pushOk.json()) as { accepted: number }).accepted).toBe(1);
       } finally {
         await daemon.stop();
       }
@@ -284,12 +359,18 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
           ...harness.deps,
           gate: {
             ...harness.deps.gate,
-            async answer(verbs, caller, input) {
-              seenCallIds.push(input.call_id);
-              if (input.call_id === 'call-running-1' && seenCallIds.length === 1) {
-                return { status: 'running', call_id: 'call-running-1' };
-              }
-              return harness.deps.gate.answer(verbs, caller, input);
+            createGate(engine) {
+              const inner = harness.deps.gate.createGate(engine);
+              return {
+                ...inner,
+                async answer(caller, input) {
+                  seenCallIds.push(input.call_id);
+                  if (input.call_id === 'call-running-1' && seenCallIds.length === 1) {
+                    return { status: 'running', call_id: 'call-running-1' };
+                  }
+                  return inner.answer(caller, input);
+                },
+              };
             },
           },
         },
@@ -346,29 +427,46 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
 
   test('Freeze review F: file edit cannot raise privacy limits; status and doctor report unapprovedRaises until dashboard tap approves', async () => {
     await withTempDir('olympus-l4-limits-', async (dir) => {
-      await writeFile(join(dir, 'limits.yaml'), 'PRIVATE_MODEL_ANSWER_FLOW_CHARS: 3000\nLIST_DEFAULT_LIMIT: 25\n', 'utf8');
+      await writeFile(
+        join(dir, 'limits.yaml'),
+        'PRIVATE_MODEL_ANSWER_FLOW_CHARS: 3000\nLIST_DEFAULT_LIMIT: 25\n',
+        'utf8',
+      );
+      let restarts = 0;
       const harness = createFakeEngineHarness({ dataDir: dir });
       const daemon = await startEngineDaemon({
         dataDir: dir,
         port: 0,
         deps: harness.deps,
         passkeyVerifier: createTestWebAuthnVerifier(),
+        restart: () => {
+          restarts += 1;
+        },
       });
       try {
         const dashTok = await daemon.tokens.issue({ surface: 'dashboard', label: 'Dashboard' });
         const pluginTok = await daemon.tokens.issue({ surface: 'openclaw', label: 'Plugin' });
 
         // File edit alone does NOT raise PRIVATE_MODEL_ANSWER_FLOW_CHARS.
-        expect(daemon.getLimits().values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(DEFAULT_LIMITS.PRIVATE_MODEL_ANSWER_FLOW_CHARS);
+        expect(daemon.getLimits().values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(
+          DEFAULT_LIMITS.PRIVATE_MODEL_ANSWER_FLOW_CHARS,
+        );
         expect(daemon.getLimits().values.LIST_DEFAULT_LIMIT).toBe(25);
         expect(daemon.getLimits().unapprovedRaises).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
 
-        // /v1/status shows unapproved_limit_raises.
-        const st = (await (await getJson(daemon.url, ENGINE_V1_ROUTES.status, dashTok.token)).json()) as StatusResponse;
-        expect(st.unapproved_limit_raises).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
+        // /v1/status shows unapproved_limit_raises (Wall 1: returned through Gate.manage).
+        const st = (await (
+          await getJson(daemon.url, ENGINE_V1_ROUTES.status, dashTok.token)
+        ).json()) as Extract<ManageResponse, { action: 'status' }>;
+        expect(st.data.unapproved_limit_raises).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
 
         // doctor warns about unapproved raises.
-        const docRes = await postJson(daemon.url, ENGINE_V1_ROUTES.manage, { operation: { action: 'doctor' }, turn: ownerTurn() }, dashTok.token);
+        const docRes = await postJson(
+          daemon.url,
+          ENGINE_V1_ROUTES.manage,
+          { operation: { action: 'doctor' }, turn: ownerTurn() },
+          dashTok.token,
+        );
         const doc = (await docRes.json()) as { checks: Array<{ name: string; status: string }> };
         expect(doc.checks.find((c) => c.name === 'limits')?.status).toBe('warn');
 
@@ -376,30 +474,81 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         const agentRaise = await postJson(
           daemon.url,
           ENGINE_V1_ROUTES.manage,
-          { operation: { action: 'setup', op: 'set_limit', limit_name: 'PRIVATE_MODEL_ANSWER_FLOW_CHARS', limit_value: 3000 }, turn: ownerTurn() },
+          {
+            operation: {
+              action: 'setup',
+              op: 'set_limit',
+              limit_name: 'PRIVATE_MODEL_ANSWER_FLOW_CHARS',
+              limit_value: 3000,
+            },
+            turn: ownerTurn(),
+          },
           pluginTok.token,
         );
         expect(agentRaise.status).toBe(403);
 
-        // Claim dashboard via passkey (fresh touch) -> approve raise -> applies cleanly and clears unapprovedRaises.
+        // Claim dashboard via passkey (fresh touch) -> approve raise -> saves and requests restart (Wall 3).
         const origin = `http://localhost:${daemon.port}`;
         const auth = createSoftAuthenticator('localhost', origin);
-        const ch = (await (await postJson(daemon.url, ENGINE_V1_ROUTES.unlockChallenge, { purpose: 'register', origin }, dashTok.token)).json()) as { challenge_id: string; challenge: string };
-        const reg = await postJson(daemon.url, ENGINE_V1_ROUTES.unlockVerifyPasskey, { challenge_id: ch.challenge_id, response_json: auth.register(ch.challenge) }, dashTok.token);
+        const ch = (await (
+          await postJson(
+            daemon.url,
+            ENGINE_V1_ROUTES.unlockChallenge,
+            { purpose: 'register', origin },
+            dashTok.token,
+          )
+        ).json()) as { challenge_id: string; challenge: string };
+        const reg = await postJson(
+          daemon.url,
+          ENGINE_V1_ROUTES.unlockVerifyPasskey,
+          { challenge_id: ch.challenge_id, response_json: auth.register(ch.challenge) },
+          dashTok.token,
+        );
         const cookie = extractSessionCookie(reg.headers.get('set-cookie'));
 
         const approved = await postJson(
           daemon.url,
           ENGINE_V1_ROUTES.manage,
-          { operation: { action: 'setup', op: 'set_limit', limit_name: 'PRIVATE_MODEL_ANSWER_FLOW_CHARS', limit_value: 3000 }, turn: ownerTurn() },
+          {
+            operation: {
+              action: 'setup',
+              op: 'set_limit',
+              limit_name: 'PRIVATE_MODEL_ANSWER_FLOW_CHARS',
+              limit_value: 3000,
+            },
+            turn: ownerTurn(),
+          },
           dashTok.token,
           cookie,
         );
         expect(approved.status).toBe(200);
-        expect(daemon.getLimits().values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(3000);
-        expect(daemon.getLimits().unapprovedRaises).toHaveLength(0);
+        expect(restarts).toBe(1);
+        expect(daemon.getLimits().values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(
+          DEFAULT_LIMITS.PRIVATE_MODEL_ANSWER_FLOW_CHARS,
+        );
       } finally {
         await daemon.stop();
+      }
+      // Fresh daemon started after restart applies the approved raise cleanly.
+      const harness2 = createFakeEngineHarness({ dataDir: dir });
+      const daemon2 = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness2.deps });
+      try {
+        expect(daemon2.getLimits().values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(3000);
+        expect(daemon2.getLimits().unapprovedRaises).toHaveLength(0);
+        const statusData: StatusResponse = (
+          (await (
+            await getJson(
+              daemon2.url,
+              ENGINE_V1_ROUTES.status,
+              (
+                await daemon2.tokens.issue({ surface: 'cli', label: 'CLI' })
+              ).token,
+            )
+          ).json()) as Extract<ManageResponse, { action: 'status' }>
+        ).data;
+        expect(statusData.unapproved_limit_raises).toBeUndefined();
+      } finally {
+        await daemon2.stop();
       }
     });
   });

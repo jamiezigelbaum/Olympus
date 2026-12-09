@@ -1,18 +1,20 @@
 // Engine-side passkey (@simplewebauthn/server) + phrase unlock, cookie sessions,
-// fresh-touch, one-time links, and terminal reset (Plan 11.11, freeze review C.4).
+// fresh-touch, single-use links, and terminal reset (Plan 11.11, freeze review C.4, Wall 2).
+
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
+import type { Limits } from '@olympus/memory-core';
 import {
+  type AuthenticationResponseJSON,
   generateAuthenticationOptions,
   generateRegistrationOptions,
+  type RegistrationResponseJSON,
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
-  type AuthenticationResponseJSON,
-  type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
-import type { Limits } from '@olympus/memory-core';
+import { EngineApiError } from '../contracts.ts';
 import type {
   PasskeySummary,
   RedeemOneTimeLinkResponse,
@@ -59,12 +61,7 @@ export interface PasskeyVerifier {
 /** Production WebAuthn verifier backed by @simplewebauthn/server (MIT). */
 export function createSimpleWebAuthnVerifier(): PasskeyVerifier {
   return {
-    async verifyRegistration({
-      responseJson,
-      expectedChallenge,
-      expectedOrigin,
-      expectedRpId,
-    }) {
+    async verifyRegistration({ responseJson, expectedChallenge, expectedOrigin, expectedRpId }) {
       const response = JSON.parse(responseJson) as RegistrationResponseJSON;
       const res = await verifyRegistrationResponse({
         response,
@@ -146,23 +143,6 @@ interface LinkRecord {
   consumed: boolean;
 }
 
-export type UnlockErrorCode =
-  | 'bad_request'
-  | 'unauthorized'
-  | 'unlock_required'
-  | 'fresh_touch_required'
-  | 'approval_required'
-  | 'forbidden'
-  | 'not_found';
-
-export class UnlockError extends Error {
-  readonly code: UnlockErrorCode;
-  constructor(code: UnlockErrorCode, message: string) {
-    super(message);
-    this.code = code;
-  }
-}
-
 export interface UnlockSessionCheck {
   readonly unlocked: boolean;
   readonly fresh_touch: boolean;
@@ -205,11 +185,9 @@ export interface UnlockManager {
   revokeSession(sessionCookie: string | null, all?: boolean): Promise<boolean>;
 }
 
-const sha256Hex = (s: string): string =>
-  createHash('sha256').update(s, 'utf8').digest('hex');
+const sha256Hex = (s: string): string => createHash('sha256').update(s, 'utf8').digest('hex');
 
-const safeEq = (a: Buffer, b: Buffer): boolean =>
-  a.length === b.length && timingSafeEqual(a, b);
+const safeEq = (a: Buffer, b: Buffer): boolean => a.length === b.length && timingSafeEqual(a, b);
 
 const derivePhrase = (phrase: string, salt: Buffer): Promise<Buffer> =>
   new Promise((res, rej) => {
@@ -218,7 +196,7 @@ const derivePhrase = (phrase: string, salt: Buffer): Promise<Buffer> =>
       salt,
       SCRYPT_CFG.keyBytes,
       { N: SCRYPT_CFG.N, r: SCRYPT_CFG.r, p: SCRYPT_CFG.p },
-      (e, k) => (e ? rej(e) : res(k)),
+      (err, key) => (err ? rej(err) : res(key)),
     );
   });
 
@@ -228,24 +206,24 @@ export function resolveAllowedRpId(origin: string, allowedOrigins: readonly stri
   try {
     parsed = new URL(origin);
   } catch {
-    throw new UnlockError('bad_request', 'Invalid origin URL');
+    throw new EngineApiError('bad_request', 'Invalid origin URL');
   }
   if (!allowedOrigins.includes(parsed.origin)) {
-    throw new UnlockError('forbidden', 'Origin not allowed');
+    throw new EngineApiError('forbidden', 'Origin not allowed');
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
   if (!host || isIP(host) !== 0) {
-    throw new UnlockError('bad_request', 'IP address cannot be an RP ID');
+    throw new EngineApiError('bad_request', 'IP address cannot be an RP ID');
   }
   if (host !== 'localhost' && parsed.protocol !== 'https:') {
-    throw new UnlockError('bad_request', 'Non-localhost origin must use HTTPS');
+    throw new EngineApiError('bad_request', 'Non-localhost origin must use HTTPS');
   }
   return host;
 }
 
 export async function createUnlockManager(opts: {
   readonly dataDir: string;
-  readonly getLimits: () => Limits;
+  readonly limits: Limits;
   readonly allowedOrigins: readonly string[];
   readonly verifier?: PasskeyVerifier;
   readonly nowMs?: () => number;
@@ -301,7 +279,7 @@ export async function createUnlockManager(opts: {
     return state.sessions.findIndex((s) => safeEq(Buffer.from(s.id_hash, 'hex'), target));
   };
 
-  const checkSessionUnlocked = async (
+  const checkSessionInLane = async (
     cookie: string | null,
     renew = true,
   ): Promise<UnlockSessionCheck> => {
@@ -311,7 +289,7 @@ export async function createUnlockManager(opts: {
     }
     const now = nowMs();
     const cur = state.sessions[idx]!;
-    const nextExpires = now + opts.getLimits().DASHBOARD_SESSION_TTL_MS;
+    const nextExpires = now + opts.limits.DASHBOARD_SESSION_TTL_MS;
     const updated = renew ? { ...cur, expires_at: nextExpires } : cur;
     const renewed = renew && updated.expires_at !== cur.expires_at;
     if (renewed) {
@@ -328,17 +306,14 @@ export async function createUnlockManager(opts: {
     };
   };
 
-  const checkSession = (cookie: string | null, renew = true): Promise<UnlockSessionCheck> =>
-    renew ? serialize(() => checkSessionUnlocked(cookie, true)) : checkSessionUnlocked(cookie, false);
-
   const requireFreshIfClaimed = async (cookie: string | null): Promise<void> => {
     if (!claimed()) return;
-    const chk = await checkSessionUnlocked(cookie, false);
+    const chk = await checkSessionInLane(cookie, false);
     if (!chk.unlocked) {
-      throw new UnlockError('unlock_required', 'Engine already claimed; unlock first');
+      throw new EngineApiError('unlock_required', 'Engine already claimed; unlock first');
     }
     if (!chk.fresh_touch) {
-      throw new UnlockError('fresh_touch_required', 'Fresh touch required');
+      throw new EngineApiError('fresh_touch_required', 'Fresh touch required');
     }
   };
 
@@ -347,15 +322,14 @@ export async function createUnlockManager(opts: {
     existing: string | null,
   ): Promise<{ sessionCookie: string; session: UnlockSessionResponse }> => {
     const now = nowMs();
-    const lim = opts.getLimits();
     const idx = findSessionIdx(existing);
     if (idx >= 0 && existing) {
       const upd: StoredSession = {
         ...state.sessions[idx]!,
         method,
-        expires_at: now + lim.DASHBOARD_SESSION_TTL_MS,
+        expires_at: now + opts.limits.DASHBOARD_SESSION_TTL_MS,
         last_touch_at: now,
-        fresh_touch_expires_at: now + lim.UNLOCK_FRESH_TOUCH_MS,
+        fresh_touch_expires_at: now + opts.limits.UNLOCK_FRESH_TOUCH_MS,
       };
       const next = [...state.sessions];
       next[idx] = upd;
@@ -368,9 +342,9 @@ export async function createUnlockManager(opts: {
       id_hash: sha256Hex(rawCookie),
       method,
       created_at: now,
-      expires_at: now + lim.DASHBOARD_SESSION_TTL_MS,
+      expires_at: now + opts.limits.DASHBOARD_SESSION_TTL_MS,
       last_touch_at: now,
-      fresh_touch_expires_at: now + lim.UNLOCK_FRESH_TOUCH_MS,
+      fresh_touch_expires_at: now + opts.limits.UNLOCK_FRESH_TOUCH_MS,
     };
     state = { ...state, sessions: [...state.sessions, created] };
     await persist();
@@ -379,107 +353,109 @@ export async function createUnlockManager(opts: {
 
   return {
     listPasskeys: () => state.passkeys.map(toSummary),
-    checkSession,
-    async getStatus(cookie, renew = true) {
-      const chk = await checkSession(cookie, renew);
-      const methods: UnlockMethod[] = [
-        ...(state.passkeys.length > 0 ? ['passkey' as const] : []),
-        ...(state.phrase ? ['phrase' as const] : []),
-      ];
-      return {
-        status: {
-          claimed: claimed(),
-          unlocked: chk.unlocked,
-          fresh_touch: chk.fresh_touch,
-          session_expires_at: chk.session?.expires_at ?? null,
-          fresh_touch_expires_at: chk.session?.fresh_touch_expires_at ?? null,
-          methods,
-          passkeys: state.passkeys.map(toSummary),
-        },
-        renewed: chk.renewed,
-      };
-    },
-    async createChallenge({ purpose, origin, label, sessionCookie }) {
-      const rpId = resolveAllowedRpId(origin, opts.allowedOrigins);
-      if (purpose === 'register') {
-        await requireFreshIfClaimed(sessionCookie);
-      } else if (!state.passkeys.some((p) => p.rp_id === rpId)) {
-        throw new UnlockError('bad_request', `No passkey for RP ID "${rpId}"`);
-      }
-      const challenge_id = `ch_${randomUUID()}`;
-      const challengeBytes = randomBytes(ENTROPY_BYTES);
-      const expires_at = nowMs() + opts.getLimits().ONE_TIME_DASHBOARD_LINK_TTL_MS;
-      const matching = state.passkeys
-        .filter((p) => p.rp_id === rpId)
-        .map((p) => ({ id: p.credential_id }));
-      const options =
-        purpose === 'register'
-          ? await generateRegistrationOptions({
-              rpName: 'Olympus',
-              rpID: rpId,
-              userName: 'owner',
-              userDisplayName: 'Owner',
-              challenge: challengeBytes,
-              attestationType: 'none',
-              authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },
-              excludeCredentials: matching,
-            })
-          : await generateAuthenticationOptions({
-              rpID: rpId,
-              challenge: challengeBytes,
-              userVerification: 'required',
-              allowCredentials: matching,
-            });
-      challenges.set(challenge_id, {
-        challenge_id,
-        challenge: options.challenge,
-        purpose,
-        origin: new URL(origin).origin,
-        rp_id: rpId,
-        label,
-        expires_at,
-      });
-      return {
-        challenge_id,
-        challenge: options.challenge,
-        rp_id: rpId,
-        options_json: JSON.stringify(options),
-        expires_at,
-      };
-    },
+    checkSession: (cookie, renew = true) => serialize(() => checkSessionInLane(cookie, renew)),
+    getStatus: (cookie, renew = true) =>
+      serialize(async () => {
+        const chk = await checkSessionInLane(cookie, renew);
+        const methods: UnlockMethod[] = [
+          ...(state.passkeys.length > 0 ? ['passkey' as const] : []),
+          ...(state.phrase ? ['phrase' as const] : []),
+        ];
+        return {
+          status: {
+            claimed: claimed(),
+            unlocked: chk.unlocked,
+            fresh_touch: chk.fresh_touch,
+            session_expires_at: chk.session?.expires_at ?? null,
+            fresh_touch_expires_at: chk.session?.fresh_touch_expires_at ?? null,
+            methods,
+            passkeys: state.passkeys.map(toSummary),
+          },
+          renewed: chk.renewed,
+        };
+      }),
+    createChallenge: ({ purpose, origin, label, sessionCookie }) =>
+      serialize(async () => {
+        const rpId = resolveAllowedRpId(origin, opts.allowedOrigins);
+        if (purpose === 'register') {
+          await requireFreshIfClaimed(sessionCookie);
+        } else if (!state.passkeys.some((p) => p.rp_id === rpId)) {
+          throw new EngineApiError('bad_request', `No passkey for RP ID "${rpId}"`);
+        }
+        const challenge_id = `ch_${randomUUID()}`;
+        const challengeBytes = randomBytes(ENTROPY_BYTES);
+        const expires_at = nowMs() + opts.limits.ONE_TIME_DASHBOARD_LINK_TTL_MS;
+        const matching = state.passkeys
+          .filter((p) => p.rp_id === rpId)
+          .map((p) => ({ id: p.credential_id }));
+        const options =
+          purpose === 'register'
+            ? await generateRegistrationOptions({
+                rpName: 'Olympus',
+                rpID: rpId,
+                userName: 'owner',
+                userDisplayName: 'Owner',
+                challenge: challengeBytes,
+                attestationType: 'none',
+                authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },
+                excludeCredentials: matching,
+              })
+            : await generateAuthenticationOptions({
+                rpID: rpId,
+                challenge: challengeBytes,
+                userVerification: 'required',
+                allowCredentials: matching,
+              });
+        challenges.set(challenge_id, {
+          challenge_id,
+          challenge: options.challenge,
+          purpose,
+          origin: new URL(origin).origin,
+          rp_id: rpId,
+          label,
+          expires_at,
+        });
+        return {
+          challenge_id,
+          challenge: options.challenge,
+          rp_id: rpId,
+          options_json: JSON.stringify(options),
+          expires_at,
+        };
+      }),
     verifyPasskey: ({ challenge_id, response_json, label, sessionCookie }) =>
       serialize(async () => {
         const ch = challenges.get(challenge_id);
         challenges.delete(challenge_id);
         if (!ch || ch.expires_at < nowMs()) {
-          throw new UnlockError('unauthorized', 'Challenge missing or expired');
+          throw new EngineApiError('unauthorized', 'Challenge missing or expired');
         }
         if (ch.purpose === 'register') {
           await requireFreshIfClaimed(sessionCookie);
-          let v: Awaited<ReturnType<PasskeyVerifier['verifyRegistration']>>;
+          let verified: Awaited<ReturnType<PasskeyVerifier['verifyRegistration']>>;
           try {
-            v = await verifier.verifyRegistration({
+            verified = await verifier.verifyRegistration({
               responseJson: response_json,
               expectedChallenge: ch.challenge,
               expectedOrigin: ch.origin,
               expectedRpId: ch.rp_id,
             });
-          } catch (e) {
-            throw new UnlockError(
+          } catch (err) {
+            throw new EngineApiError(
               'unauthorized',
-              e instanceof Error ? e.message : 'Registration verification failed',
+              err instanceof Error ? err.message : 'Registration verification failed',
             );
           }
-          if (state.passkeys.some((p) => p.credential_id === v.credential_id)) {
-            throw new UnlockError('bad_request', 'Passkey already registered');
+          if (state.passkeys.some((p) => p.credential_id === verified.credential_id)) {
+            throw new EngineApiError('bad_request', 'Passkey already registered');
           }
           const now = nowMs();
           const keyLabel = (label ?? ch.label ?? ch.rp_id).trim() || ch.rp_id;
           const entry: StoredPasskey = {
-            credential_id: v.credential_id,
+            credential_id: verified.credential_id,
             rp_id: ch.rp_id,
-            public_key: v.public_key,
-            counter: v.counter,
+            public_key: verified.public_key,
+            counter: verified.counter,
             label: keyLabel,
             created_at: now,
             last_used_at: now,
@@ -491,36 +467,36 @@ export async function createUnlockManager(opts: {
         try {
           credId = (JSON.parse(response_json) as { id?: string }).id;
         } catch {
-          throw new UnlockError('bad_request', 'Invalid passkey JSON');
+          throw new EngineApiError('bad_request', 'Invalid passkey JSON');
         }
         const idx = state.passkeys.findIndex(
           (p) => p.credential_id === credId && p.rp_id === ch.rp_id,
         );
-        if (idx < 0) throw new UnlockError('unauthorized', 'Unknown passkey for this RP ID');
+        if (idx < 0) throw new EngineApiError('unauthorized', 'Unknown passkey for this RP ID');
         const cred = state.passkeys[idx]!;
-        let v: Awaited<ReturnType<PasskeyVerifier['verifyAuthentication']>>;
+        let verified: Awaited<ReturnType<PasskeyVerifier['verifyAuthentication']>>;
         try {
-          v = await verifier.verifyAuthentication({
+          verified = await verifier.verifyAuthentication({
             responseJson: response_json,
             credential: cred,
             expectedChallenge: ch.challenge,
             expectedOrigin: ch.origin,
             expectedRpId: ch.rp_id,
           });
-        } catch (e) {
-          throw new UnlockError(
+        } catch (err) {
+          throw new EngineApiError(
             'unauthorized',
-            e instanceof Error ? e.message : 'Authentication verification failed',
+            err instanceof Error ? err.message : 'Authentication verification failed',
           );
         }
         const next = [...state.passkeys];
-        next[idx] = { ...cred, counter: v.new_counter, last_used_at: nowMs() };
+        next[idx] = { ...cred, counter: verified.new_counter, last_used_at: nowMs() };
         state = { ...state, passkeys: next };
         return issueSession('passkey', sessionCookie);
       }),
     verifyPhrase: ({ purpose, phrase, sessionCookie }) =>
       serialize(async () => {
-        if (!phrase.trim()) throw new UnlockError('bad_request', 'Phrase must be non-empty');
+        if (!phrase.trim()) throw new EngineApiError('bad_request', 'Phrase must be non-empty');
         if (purpose === 'setup') {
           await requireFreshIfClaimed(sessionCookie);
           const salt = randomBytes(SCRYPT_CFG.saltBytes);
@@ -531,17 +507,20 @@ export async function createUnlockManager(opts: {
           };
           return issueSession('phrase', sessionCookie);
         }
-        if (!state.phrase) throw new UnlockError('unauthorized', 'No unlock phrase configured');
-        const derived = await derivePhrase(phrase, Buffer.from(state.phrase.salt_b64u, 'base64url'));
+        if (!state.phrase) throw new EngineApiError('unauthorized', 'No unlock phrase configured');
+        const derived = await derivePhrase(
+          phrase,
+          Buffer.from(state.phrase.salt_b64u, 'base64url'),
+        );
         const expected = Buffer.from(state.phrase.hash_b64u, 'base64url');
         if (!safeEq(derived, expected)) {
-          throw new UnlockError('unauthorized', 'Invalid unlock phrase');
+          throw new EngineApiError('unauthorized', 'Invalid unlock phrase');
         }
         return issueSession('phrase', sessionCookie);
       }),
     createOneTimeLink(targetPath, requiresFreshTouch = false) {
       const token = randomBytes(ENTROPY_BYTES).toString('base64url');
-      const expires_at = nowMs() + opts.getLimits().ONE_TIME_DASHBOARD_LINK_TTL_MS;
+      const expires_at = nowMs() + opts.limits.ONE_TIME_DASHBOARD_LINK_TTL_MS;
       links.set(sha256Hex(token), {
         target_path: targetPath,
         requires_fresh_touch: requiresFreshTouch,
@@ -550,39 +529,40 @@ export async function createUnlockManager(opts: {
       });
       return { token, expires_at };
     },
-    async redeemOneTimeLink(token, sessionCookie) {
-      const rec = links.get(sha256Hex(token));
-      if (!rec || rec.consumed || rec.expires_at < nowMs()) {
-        return {
-          response: { valid: false, unlocked: false, fresh_touch_required: false },
-          renewed: false,
-        };
-      }
-      const chk = await checkSession(sessionCookie, true);
-      if (!chk.unlocked) {
+    redeemOneTimeLink: (token, sessionCookie) =>
+      serialize(async () => {
+        const rec = links.get(sha256Hex(token));
+        if (!rec || rec.consumed || rec.expires_at < nowMs()) {
+          return {
+            response: { valid: false, unlocked: false, fresh_touch_required: false },
+            renewed: false,
+          };
+        }
+        const chk = await checkSessionInLane(sessionCookie, true);
+        if (!chk.unlocked) {
+          return {
+            response: {
+              valid: true,
+              target_path: rec.target_path,
+              unlocked: false,
+              fresh_touch_required: true,
+              expires_at: rec.expires_at,
+            },
+            renewed: false,
+          };
+        }
+        rec.consumed = true;
         return {
           response: {
             valid: true,
             target_path: rec.target_path,
-            unlocked: false,
-            fresh_touch_required: true,
+            unlocked: true,
+            fresh_touch_required: rec.requires_fresh_touch && !chk.fresh_touch,
             expires_at: rec.expires_at,
           },
-          renewed: false,
+          renewed: chk.renewed,
         };
-      }
-      rec.consumed = true;
-      return {
-        response: {
-          valid: true,
-          target_path: rec.target_path,
-          unlocked: true,
-          fresh_touch_required: rec.requires_fresh_touch && !chk.fresh_touch,
-          expires_at: rec.expires_at,
-        },
-        renewed: chk.renewed,
-      };
-    },
+      }),
     revokeSession: (cookie, all = false) =>
       serialize(async () => {
         if (all) {
@@ -601,9 +581,7 @@ export async function createUnlockManager(opts: {
 }
 
 /** Terminal-only reset run under the engine's OS account; reachable from no HTTP API route. */
-export async function resetEngineUnlock(
-  dataDir: string,
-): Promise<{
+export async function resetEngineUnlock(dataDir: string): Promise<{
   readonly cleared_passkeys: number;
   readonly cleared_phrase: boolean;
   readonly cleared_sessions: number;

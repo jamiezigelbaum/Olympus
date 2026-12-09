@@ -1,12 +1,33 @@
-// Public barrel for @olympus/olympus engine implementation (Lane L4).
-export * from './api-types.ts';
-export * from './deps.ts';
-export * from './policy.ts';
-export * from './tokens.ts';
-export * from './unlock.ts';
-export * from './http-server.ts';
-export * from './service-files.ts';
-export * from './validate.ts';
-export * from './routes.ts';
-export * from './daemon.ts';
-export * from './main.ts';
+// Public barrel for @olympus/olympus engine lifecycle and installer functions (Wall 3).
+
+export { type EngineDaemon, type EngineDaemonConfig, startEngineDaemon } from './daemon.ts';
+export type {
+  EngineConnectorContext,
+  EngineConnectorContextInput,
+  EngineDependencies,
+  EngineQueueConfig,
+  EngineQueueExtraDeps,
+  EngineVerbsOptions,
+  UnsandboxedShellObservation,
+} from './deps.ts';
+export type { PolicyPatch, PolicyStep, PolicyStore } from './policy.ts';
+export {
+  renderLaunchdAgentPlist,
+  renderSystemdUserUnit,
+  type ServiceFileOptions,
+} from './service-files.ts';
+export {
+  type AuthenticatedToken,
+  createInitialCliToken,
+  type IssuedSurfaceToken,
+  type IssueTokenInput,
+  type TokenManager,
+  type TokenScope,
+} from './tokens.ts';
+export {
+  type PasskeyVerifier,
+  resetEngineUnlock,
+  type StoredPasskey,
+  type UnlockManager,
+  type UnlockSessionCheck,
+} from './unlock.ts';

@@ -6,6 +6,7 @@ import { expect, test, withTempDir } from '../../../testkit.ts';
 import { EngineApiError, type GateCaller, type TapProof } from '../src/contracts.ts';
 import {
   ENGINE_V1_ROUTES as routes,
+  type ApprovalCheckRequest,
   type ManageRequest,
   type VerbListResponse,
 } from '../src/engine/api-types.ts';
@@ -124,9 +125,9 @@ test('must-hold: a settings tap check decides without writing', async () => {
               if (result.status === 'settled') return result.outcome;
               throw new EngineApiError('approval_required', 'Fixture settings require a tap');
             },
-            async checkApproval(caller: GateCaller, request: ManageRequest) {
-              // Amendment 13 has yet to add this variant to the checked-out TapProof contract.
-              const result = await execute(caller, request.operation, 'check' as TapProof);
+            async checkApproval(caller: GateCaller, request: ApprovalCheckRequest) {
+              if (request.verb !== 'manage') return null;
+              const result = await execute(caller, request.operation, 'check');
               outcomes.push({
                 status: result.status,
                 kind: 'kind' in result ? result.kind : undefined,

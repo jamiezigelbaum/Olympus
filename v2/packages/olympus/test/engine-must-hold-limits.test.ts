@@ -18,7 +18,11 @@ test('must-hold: limits.yaml change reaches store, queue, model router, and conn
     );
 
     const harness = createFakeEngineHarness({ dataDir: dir });
-    const captured: { storeLimits: Limits | null; modelLimits: Limits | null; store: Store | null } = {
+    const captured: {
+      storeLimits: Limits | null;
+      modelLimits: Limits | null;
+      store: Store | null;
+    } = {
       storeLimits: null,
       modelLimits: null,
       store: null,

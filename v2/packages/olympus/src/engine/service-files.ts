@@ -1,5 +1,6 @@
 // OS service files (systemd user unit, launchd agent) and Milestone 1 engine doctor
-// (Plan 11.8, 11.11, R17, R27, freeze review F).
+// (Plan 11.8, 11.11, R17, R27, freeze review F, Wall 3, Amendment 16).
+
 import { access } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -30,7 +31,7 @@ export function renderSystemdUserUnit(opts: ServiceFileOptions): string {
     `ExecStart=${cmd}`,
     `Environment="OLYMPUS_DATA_DIR=${opts.dataDir}"`,
     `Environment="OLYMPUS_PORT=${opts.port}"`,
-    'Restart=on-failure',
+    'Restart=always',
     'UMask=0077',
     'NoNewPrivileges=yes',
     '',
@@ -102,12 +103,11 @@ export interface DoctorContext {
   readonly tokens: readonly SurfaceTokenRecord[];
   readonly passkeys: readonly PasskeySummary[];
   readonly limits: ResolvedLimits;
+  readonly journalClearOwedSince?: number | null;
   readonly inspectUnsandboxedShell: () => Promise<UnsandboxedShellObservation>;
 }
 
-export async function runEngineDoctor(
-  ctx: DoctorContext,
-): Promise<{
+export async function runEngineDoctor(ctx: DoctorContext): Promise<{
   readonly checks: readonly DoctorCheck[];
   readonly passkeys: readonly PasskeySummary[];
   readonly summary: string;
@@ -164,6 +164,16 @@ export async function runEngineDoctor(
       message: shellObs.detail,
     },
   ];
+
+  if (ctx.journalClearOwedSince !== undefined && ctx.journalClearOwedSince !== null) {
+    checks.push({
+      name: 'journal_clear',
+      status: 'warn',
+      message:
+        'Removing Secret text from the database journal file is waiting because another program ' +
+        `has the database open (since ${new Date(ctx.journalClearOwedSince).toISOString()}).`,
+    });
+  }
 
   const fails = checks.filter((c) => c.status === 'fail').length;
   const warns = checks.filter((c) => c.status === 'warn').length;

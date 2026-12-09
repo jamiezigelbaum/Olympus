@@ -1,19 +1,21 @@
-// In-lane fakes (wired to L0's frozen CreateVerbs / CreateQueue) and P-256 software authenticator for Lane L4 engine tests.
+// In-lane fakes wired to L0's frozen contracts (GateModule, IngestHandler, StatusParts,
+// CreateVerbs, CreateQueue) and P-256 software authenticator for Lane L4 engine tests.
+
 import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import {
   assertMintedReadScope,
-  createConnectorRegistry,
-  createElevatedReadScope,
-  createPrivateReadScope,
-  LEVEL_SECURE,
-  ModelCallError,
   type CallerContext,
   type CreateQueue,
   type CreateVerbs,
   type CredentialMetadata,
   type CredentialRecord,
   type CredentialStore,
+  createConnectorRegistry,
+  createElevatedReadScope,
+  createPrivateReadScope,
+  LEVEL_SECURE,
   type Limits,
+  ModelCallError,
   type ModelJob,
   type ModelJobInputMap,
   type ModelRouter,
@@ -25,78 +27,146 @@ import {
   type ReadScope,
   type SortStage,
   type Store,
-  type SurfaceTokenRecord,
   type TurnFacts,
-  type VectorIndex,
   type VerbsDeps,
 } from '@olympus/memory-core';
 import {
   createScriptedSecretScreen,
   type StoreFactory,
 } from '@olympus/memory-core/conformance/store';
+import {
+  EngineApiError,
+  type Gate,
+  type GateCaller,
+  type GateModule,
+  type IngestHandler,
+  type StatusParts,
+} from '../src/contracts.ts';
+import type { ApprovalRecord, ManageOperation, ManageResponse } from '../src/engine/api-types.ts';
 import type {
-  ApprovalRecord,
   EngineDependencies,
-  EngineGate,
   EngineQueueExtraDeps,
-  ManageOperation,
-  ManageResponse,
   PasskeyVerifier,
 } from '../src/engine/index.ts';
 
 export function createMemoryCredentialStore(): CredentialStore {
   const map = new Map<string, CredentialRecord>();
   return {
-    async get(key) { return map.get(key) ?? null; },
+    async get(key) {
+      return map.get(key) ?? null;
+    },
     async set(key, secret, metadata?: CredentialMetadata) {
       map.set(key, { key, secret, updated_at: Date.now(), ...(metadata ? { metadata } : {}) });
     },
-    async delete(key) { return map.delete(key); },
+    async delete(key) {
+      return map.delete(key);
+    },
     async listKeys(prefix?: string) {
       return [...map.keys()].filter((k) => (!prefix ? true : k.startsWith(prefix)));
     },
-    async withRefreshLock(_accountId, fn) { return fn(); },
+    async withRefreshLock(_accountId, fn) {
+      return fn();
+    },
   };
+}
+
+function createInMemoryFixtureStore(limits: Limits): Store {
+  const accounts = new Map<string, { id: string }>();
+  const items: Array<{ id: string; title: string | null }> = [];
+  return {
+    async upsertAccount(input: Parameters<Store['upsertAccount']>[0]) {
+      const id = `acct_${accounts.size + 1}`;
+      accounts.set(id, { id });
+      return {
+        id,
+        source: input.source,
+        part: input.part,
+        external_account_id: input.external_account_id,
+        display_name: input.display_name,
+        status: 'active',
+        cursor_json: '{}',
+        config_json: '{}',
+        last_success_at: null,
+        last_attempt_at: null,
+        next_attempt_at: null,
+        consecutive_failures: 0,
+        last_error: null,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      };
+    },
+    async upsertItem(input: Parameters<Store['upsertItem']>[0]) {
+      const id = `item_${items.length + 1}`;
+      items.push({ id, title: input.title ?? null });
+      return { id, created: true, secret_detected: false };
+    },
+    async listItems(scope: ReadScope, opts?: Parameters<Store['listItems']>[1]) {
+      assertMintedReadScope(scope);
+      const count = items.length;
+      const limit = opts?.limit ?? limits.LIST_DEFAULT_LIMIT;
+      return {
+        items: items.slice(0, limit).map((it) => ({
+          id: it.id,
+          title: it.title,
+        })) as never,
+        total_matching: count > limits.TOTAL_MATCHING_CAP ? `${limits.TOTAL_MATCHING_CAP}+` : count,
+        next_cursor: null,
+      };
+    },
+    async countItems(scope: ReadScope) {
+      assertMintedReadScope(scope);
+      const count = items.length;
+      return {
+        total_matching: count > limits.TOTAL_MATCHING_CAP ? `${limits.TOTAL_MATCHING_CAP}+` : count,
+        exact_count: count,
+      };
+    },
+    async close() {},
+  } as unknown as Store;
 }
 
 async function openFixtureStore(dir: string, limits: Limits): Promise<Store> {
-  // Stage L1's store beside the same core contracts when testing before the lanes merge.
-  const { openStore }: { openStore: StoreFactory } = await import('@olympus/memory-core/store');
-  const options = { secretScreen: createScriptedSecretScreen(), limits };
-  return openStore(dir, options);
-}
-
-function createFakeVectorIndex(): VectorIndex {
-  return {
-    name: 'fake-exact',
-    async upsert() {},
-    async deleteByItemIds() { return 0; },
-    async deleteByChunkIds() { return 0; },
-    async search() { return []; },
-    async stats() { return { count: 0, dim: null, index_version: null, estimated_bytes: 0 }; },
-    async clear() {},
-  };
+  try {
+    const { openStore }: { openStore: StoreFactory } = await import('@olympus/memory-core/store');
+    return openStore(dir, { secretScreen: createScriptedSecretScreen(), limits });
+  } catch {
+    return createInMemoryFixtureStore(limits);
+  }
 }
 
 function createFakeModelRouter(): ModelRouter {
   return {
     async run<J extends ModelJob>(job: J, _input: ModelJobInputMap[J]): Promise<ModelRunResult<J>> {
       throw new ModelCallError(`No model configured for ${job}`, {
-        kind: 'unavailable', provider: 'synthetic', model_short_name: 'synthetic', retryable: true,
+        kind: 'unavailable',
+        provider: 'synthetic',
+        model_short_name: 'synthetic',
+        retryable: true,
       });
     },
-    getActiveModel() { return null; },
-    listJobAssignments() { return []; },
+    getActiveModel() {
+      return null;
+    },
+    listJobAssignments() {
+      return [];
+    },
   };
 }
 
 const emptyStage = (): QueueStageCounts => ({ pending: 0, in_flight: 0, retrying: 0, parked: 0 });
 
+export type HarnessDependencies = EngineDependencies & { readonly models: ModelRouter };
+
 export interface FakeEngineHarness {
-  readonly deps: EngineDependencies;
+  readonly deps: HarnessDependencies;
   readonly observedCallers: CallerContext[];
   readonly observedVerbScopes: ReadScope[];
-  readonly observedApprovals: Array<{ id: string; decision: string; channel: string; tokenId: string }>;
+  readonly observedApprovals: Array<{
+    id: string;
+    decision: string;
+    channel: string;
+    tokenId: string;
+  }>;
   readonly observedAcks: Array<{ deliveryId: string; status: string; tokenId: string }>;
   readonly approvals: Map<string, ApprovalRecord>;
   readonly backgroundScopes: ReadScope[];
@@ -105,9 +175,18 @@ export interface FakeEngineHarness {
   capturedVerbsDeps: VerbsDeps | null;
   capturedQueueDeps: QueueDeps | null;
   queueStages: Record<'extract' | 'screen' | 'judge' | 'embed', QueueStageCounts>;
+  journalClearOwedSince: number | null;
   slowAnswerDelayMs: number;
   answerCompletedCount: number;
 }
+
+const FALLBACK_TURN: TurnFacts = {
+  session_id: 'no-turn',
+  session_kind: 'cli',
+  sender_is_owner: false,
+  supports_direct_send: false,
+  approval_channel: 'approval_page',
+};
 
 export function createFakeEngineHarness(opts: {
   readonly dataDir: string;
@@ -115,15 +194,21 @@ export function createFakeEngineHarness(opts: {
   readonly queueStartDelayMs?: number;
   readonly unsandboxedDetected?: boolean;
 }): FakeEngineHarness {
-  const credentials = opts?.credentials ?? createMemoryCredentialStore();
+  const credentials = opts.credentials ?? createMemoryCredentialStore();
   const observedCallers: CallerContext[] = [];
   const observedVerbScopes: ReadScope[] = [];
-  const observedApprovals: Array<{ id: string; decision: string; channel: string; tokenId: string }> = [];
+  const observedApprovals: Array<{
+    id: string;
+    decision: string;
+    channel: string;
+    tokenId: string;
+  }> = [];
   const observedAcks: Array<{ deliveryId: string; status: string; tokenId: string }> = [];
   const approvals = new Map<string, ApprovalRecord>();
   const backgroundScopes: ReadScope[] = [];
   const queueEvents: string[] = [];
   const lifecycleEvents: string[] = [];
+  const models = createFakeModelRouter();
 
   const harness: FakeEngineHarness = {
     observedCallers,
@@ -136,37 +221,51 @@ export function createFakeEngineHarness(opts: {
     lifecycleEvents,
     capturedVerbsDeps: null,
     capturedQueueDeps: null,
-    queueStages: { extract: emptyStage(), screen: emptyStage(), judge: emptyStage(), embed: emptyStage() },
+    queueStages: {
+      extract: emptyStage(),
+      screen: emptyStage(),
+      judge: emptyStage(),
+      embed: emptyStage(),
+    },
+    journalClearOwedSince: null,
     slowAnswerDelayMs: 0,
     answerCompletedCount: 0,
-    deps: null as unknown as EngineDependencies,
+    deps: null as unknown as HarnessDependencies,
+  };
+
+  const toCallerContext = (caller: GateCaller): CallerContext => {
+    const turn = caller.turn ?? FALLBACK_TURN;
+    const isOwner =
+      caller.token.surface === 'dashboard'
+        ? caller.unlock.unlocked
+        : caller.token.may_vouch_owner_turn
+          ? turn.sender_is_owner
+          : false;
+    const ctx: CallerContext = {
+      ...turn,
+      sender_is_owner: isOwner,
+      surface: caller.token.surface,
+      surface_token_id: caller.token.id,
+      is_secure_model_agent: caller.token.is_secure_model_agent,
+    };
+    observedCallers.push(ctx);
+    return ctx;
   };
 
   const mintScopeForCaller = (caller: CallerContext): ReadScope =>
     caller.is_secure_model_agent
-      ? createElevatedReadScope({ maxLevel: LEVEL_SECURE, callerId: caller.surface_token_id, reason: 'secure-model agent' })
+      ? createElevatedReadScope({
+          maxLevel: LEVEL_SECURE,
+          callerId: caller.surface_token_id,
+          reason: 'secure-model agent',
+        })
       : createPrivateReadScope(caller.surface_token_id);
 
   const isDeniedCaller = (caller: CallerContext): boolean =>
-    !caller.sender_is_owner && (caller.session_kind === 'group' || caller.session_kind === 'channel');
+    !caller.sender_is_owner &&
+    (caller.session_kind === 'group' || caller.session_kind === 'channel');
 
-  const manage = async (
-    _caller: CallerContext,
-    _operation: ManageOperation,
-    execute: () => Promise<ManageResponse>,
-  ): Promise<ManageResponse> => execute();
-  const gate: EngineGate = {
-    ...{ manage },
-    buildCallerContext(token: SurfaceTokenRecord, turn: TurnFacts): CallerContext {
-      const ctx: CallerContext = {
-        ...turn,
-        surface: token.surface,
-        surface_token_id: token.id,
-        is_secure_model_agent: token.is_secure_model_agent,
-      };
-      observedCallers.push(ctx);
-      return ctx;
-    },
+  const gateModule: GateModule = {
     mintEngineBackgroundReadScope(): ReadScope {
       const scope = createElevatedReadScope({
         maxLevel: LEVEL_SECURE,
@@ -176,51 +275,137 @@ export function createFakeEngineHarness(opts: {
       backgroundScopes.push(scope);
       return scope;
     },
-    async list(verbs, caller, input) {
-      if (isDeniedCaller(caller)) {
-        return { status: 'done', kind: input.kind ?? 'items', items: [], total_matching: 0, next_cursor: null };
-      }
-      return verbs.list(mintScopeForCaller(caller), input);
-    },
-    async read(verbs, caller, input) {
-      if (isDeniedCaller(caller)) {
-        return { status: 'done', items: [], omitted_secure_count: 0 };
-      }
-      return verbs.read(mintScopeForCaller(caller), input);
-    },
-    async search(verbs, caller, input) {
-      if (isDeniedCaller(caller)) {
-        return { status: 'done', hits: [], total_matching: 0, facets: { by_source: [], by_year: [], by_person: [] }, pool_capped: false };
-      }
-      return verbs.search(mintScopeForCaller(caller), input);
-    },
-    async answer(verbs, caller, input) {
-      if (isDeniedCaller(caller)) {
-        return {
-          status: 'done', answer: '', citations: [], model_used: 'synthetic-model', secure: false,
-          coverage: { searched_sources: [], items_considered: 0, pending_extract_count: 0, pending_judge_count: 0, parked_failure_count: 0, unreadable_count: 0, partial_extract_count: 0, stale_accounts: [] },
-        };
-      }
-      return verbs.answer(mintScopeForCaller(caller), input);
-    },
-    async listApprovals() { return [...approvals.values()]; },
-    async getApproval(id) { return approvals.get(id) ?? null; },
-    async decideApproval(id, decision, channel, callerToken) {
-      const rec = approvals.get(id);
-      if (!rec) throw new Error(`Missing approval ${id}`);
-      const updated: ApprovalRecord = {
-        ...rec,
-        status: decision === 'approve' ? 'approved' : 'denied',
-        decided_at: Date.now(),
-        decided_by: channel,
+    createGate(engine): Gate {
+      return {
+        async list(caller, input) {
+          const ctx = toCallerContext(caller);
+          if (isDeniedCaller(ctx)) {
+            return {
+              status: 'done',
+              kind: input.kind ?? 'items',
+              items: [],
+              total_matching: 0,
+              next_cursor: null,
+            };
+          }
+          return engine.verbs.list(mintScopeForCaller(ctx), input);
+        },
+        async read(caller, input) {
+          const ctx = toCallerContext(caller);
+          if (isDeniedCaller(ctx)) {
+            return { status: 'done', items: [], omitted_secure_count: 0 };
+          }
+          return engine.verbs.read(mintScopeForCaller(ctx), input);
+        },
+        async search(caller, input) {
+          const ctx = toCallerContext(caller);
+          if (isDeniedCaller(ctx)) {
+            return {
+              status: 'done',
+              hits: [],
+              total_matching: 0,
+              facets: { by_source: [], by_year: [], by_person: [], by_folder: [] },
+              pool_capped: false,
+            };
+          }
+          return engine.verbs.search(mintScopeForCaller(ctx), input);
+        },
+        async answer(caller, input) {
+          const ctx = toCallerContext(caller);
+          if (isDeniedCaller(ctx)) {
+            return {
+              status: 'done',
+              answer: '',
+              citations: [],
+              model_used: 'synthetic-model',
+              secure: false,
+              coverage: {
+                searched_sources: [],
+                items_considered: 0,
+                pending_extract_count: 0,
+                pending_judge_count: 0,
+                parked_failure_count: 0,
+                unreadable_count: 0,
+                partial_extract_count: 0,
+                names_only_count: 0,
+                stale_accounts: [],
+              },
+            };
+          }
+          return engine.verbs.answer(mintScopeForCaller(ctx), input);
+        },
+        async manage(caller, operation: ManageOperation, callId?: string): Promise<ManageResponse> {
+          const ctx = toCallerContext(caller);
+          if (engine.settings.handles(operation)) {
+            const tap = caller.unlock.fresh_touch ? 'given' : 'none';
+            const res = await engine.settings.execute(operation, ctx, tap, callId);
+            if (res.status === 'settled') return res.outcome;
+            if (res.status === 'needs_tap') {
+              if (caller.token.surface === 'dashboard') {
+                throw new EngineApiError(
+                  caller.unlock.unlocked ? 'fresh_touch_required' : 'unlock_required',
+                  res.summary,
+                );
+              }
+              throw new EngineApiError('approval_required', res.summary);
+            }
+          }
+          return {
+            status: 'done',
+            action: operation.action as 'undo',
+            summary: `handled ${operation.action}`,
+          };
+        },
+        async checkApproval(caller, request) {
+          const ctx = toCallerContext(caller);
+          if (request.verb === 'manage' && engine.settings.handles(request.operation)) {
+            const res = await engine.settings.execute(request.operation, ctx, 'check');
+            if (res.status === 'needs_tap') {
+              return {
+                approval_id: 'fake-check',
+                approval_url: '/approvals/fake-check',
+                expires_at: engine.nowMs() + engine.limits.APPROVAL_EXPIRY_MS,
+                summary: res.summary,
+              };
+            }
+          }
+          return null;
+        },
+        async listApprovals() {
+          return [...approvals.values()];
+        },
+        async getApproval(_caller, id) {
+          return approvals.get(id) ?? null;
+        },
+        async decideApproval(caller, id, decision, channel) {
+          if (!caller.token.approval_channels.includes(channel)) {
+            throw new EngineApiError('forbidden', `Token does not hold channel "${channel}"`);
+          }
+          if (channel === 'dashboard_touch') {
+            if (!caller.unlock.unlocked) {
+              throw new EngineApiError('unlock_required', 'Dashboard unlock required');
+            }
+            if (decision === 'approve' && !caller.unlock.fresh_touch) {
+              throw new EngineApiError('fresh_touch_required', 'Fresh touch required');
+            }
+          }
+          const rec = approvals.get(id);
+          if (!rec) throw new EngineApiError('not_found', `Missing approval ${id}`);
+          const updated: ApprovalRecord = {
+            ...rec,
+            status: decision === 'approve' ? 'approved' : 'denied',
+            decided_at: engine.nowMs(),
+            decided_by: channel,
+          };
+          approvals.set(id, updated);
+          observedApprovals.push({ id, decision, channel, tokenId: caller.token.id });
+          return updated;
+        },
+        async acknowledgeDelivery(caller, deliveryId, ack) {
+          observedAcks.push({ deliveryId, status: ack.status, tokenId: caller.token.id });
+          return { acknowledged: true };
+        },
       };
-      approvals.set(id, updated);
-      observedApprovals.push({ id, decision, channel, tokenId: callerToken.id });
-      return updated;
-    },
-    async acknowledgeDelivery(deliveryId, ack, callerToken) {
-      observedAcks.push({ deliveryId, status: ack.status, tokenId: callerToken.id });
-      return { acknowledged: true };
     },
   };
 
@@ -230,7 +415,13 @@ export function createFakeEngineHarness(opts: {
       async list(scope, input) {
         assertMintedReadScope(scope);
         observedVerbScopes.push(scope);
-        return { status: 'done', kind: input.kind ?? 'items', items: [], total_matching: 0, next_cursor: null };
+        return {
+          status: 'done',
+          kind: input.kind ?? 'items',
+          items: [],
+          total_matching: 0,
+          next_cursor: null,
+        };
       },
       async read(scope) {
         assertMintedReadScope(scope);
@@ -240,7 +431,13 @@ export function createFakeEngineHarness(opts: {
       async search(scope) {
         assertMintedReadScope(scope);
         observedVerbScopes.push(scope);
-        return { status: 'done', hits: [], total_matching: 0, facets: { by_source: [], by_year: [], by_person: [] }, pool_capped: false };
+        return {
+          status: 'done',
+          hits: [],
+          total_matching: 0,
+          facets: { by_source: [], by_year: [], by_person: [], by_folder: [] },
+          pool_capped: false,
+        };
       },
       async answer(scope) {
         assertMintedReadScope(scope);
@@ -261,11 +458,16 @@ export function createFakeEngineHarness(opts: {
             parked_failure_count: 0,
             unreadable_count: 0,
             partial_extract_count: 0,
+            names_only_count: 0,
             stale_accounts: [],
           },
           model_used: 'synthetic-model',
           secure: scope.maxLevel >= LEVEL_SECURE,
         };
+      },
+      async resolveNames(scope) {
+        assertMintedReadScope(scope);
+        return [];
       },
     };
   };
@@ -278,7 +480,9 @@ export function createFakeEngineHarness(opts: {
       async start() {
         state = 'running';
         queueEvents.push(`start:begin:${queueDeps.elevatedScope.maxLevel}`);
-        if (opts?.queueStartDelayMs) await new Promise((r) => setTimeout(r, opts.queueStartDelayMs));
+        if (opts.queueStartDelayMs) {
+          await new Promise((r) => setTimeout(r, opts.queueStartDelayMs));
+        }
         queueEvents.push('start:end');
       },
       async stop() {
@@ -291,9 +495,23 @@ export function createFakeEngineHarness(opts: {
       },
       async status() {
         const stages = harness.queueStages;
-        const totalPending = stages.extract.pending + stages.screen.pending + stages.judge.pending + stages.embed.pending;
-        const totalParked = stages.extract.parked + stages.screen.parked + stages.judge.parked + stages.embed.parked;
-        return { state, stages, in_flight_writes: 0, active_syncs: 0, total_pending: totalPending, total_parked: totalParked, preempted_count: 0 };
+        const totalPending =
+          stages.extract.pending +
+          stages.screen.pending +
+          stages.judge.pending +
+          stages.embed.pending;
+        const totalParked =
+          stages.extract.parked + stages.screen.parked + stages.judge.parked + stages.embed.parked;
+        return {
+          state,
+          stages,
+          in_flight_writes: 0,
+          active_syncs: 0,
+          total_pending: totalPending,
+          total_parked: totalParked,
+          preempted_count: 0,
+          journal_clear_owed_since: harness.journalClearOwedSince,
+        };
       },
     };
   };
@@ -303,19 +521,37 @@ export function createFakeEngineHarness(opts: {
       return { verdicts: [], undecided: [] };
     },
   };
-  // Typed via EngineQueueExtraDeps so removing secretScreen from QueueDeps on v2-m1 costs zero edits.
-  const queueExtra = {
-    extractors: [],
-    sortStage,
-    secretScreen: {
-      rulesVersion: 'noop-1',
-      screen: (input: { title: string | null; metadata: Readonly<Record<string, unknown>> | null }) => ({
-        secret_detected: false, masked_title: input.title, masked_metadata: input.metadata, rules_version: 'noop-1',
-      }),
-    },
-  } as EngineQueueExtraDeps;
+  const queueExtra: EngineQueueExtraDeps = { extractors: [], sortStage };
 
-  (harness as { deps: EngineDependencies }).deps = {
+  const ingest: IngestHandler = {
+    async ingest(_envelope, batch) {
+      const items =
+        batch && typeof batch === 'object' && Array.isArray((batch as { items?: unknown }).items)
+          ? (batch as { items: unknown[] }).items
+          : [];
+      return { accepted: items.length, created: items.length, updated: 0, rejected: 0 };
+    },
+  };
+
+  const statusParts: StatusParts = {
+    async sources() {
+      return [];
+    },
+    async needsYou() {
+      return [];
+    },
+    async spending() {
+      return [];
+    },
+    async downloadingModels() {
+      return 0;
+    },
+    async estimatedRemainingMs() {
+      return null;
+    },
+  };
+
+  (harness as { deps: HarnessDependencies }).deps = {
     async openStore(limits) {
       const store = await openFixtureStore(opts.dataDir, limits);
       return {
@@ -326,26 +562,18 @@ export function createFakeEngineHarness(opts: {
         },
       };
     },
-    vectorIndex: createFakeVectorIndex(),
-    models: createFakeModelRouter(),
+    models,
+    createModels: () => models,
     credentials,
     connectorRegistry: createConnectorRegistry([]),
-    gate,
+    gate: gateModule,
     createVerbs,
     queue: { createQueue, deps: queueExtra },
-    manage: {
-      async manage(op) {
-        return { status: 'done', action: op.action as 'undo', summary: `handled ${op.action}` };
-      },
-    },
-    ingest: {
-      async ingest(req) {
-        return { accepted: req.batch.items.length, created: req.batch.items.length, updated: 0, rejected: 0 };
-      },
-    },
+    ingest,
+    statusParts,
     inspectUnsandboxedShell: async () => ({
-      detected: opts?.unsandboxedDetected ?? false,
-      detail: opts?.unsandboxedDetected
+      detected: opts.unsandboxedDetected ?? false,
+      detail: opts.unsandboxedDetected
         ? 'Agent harness shares OS account with engine (cannot inspect external sandbox flags).'
         : 'No agent harness seen on OS account (cannot inspect external processes).',
     }),
@@ -360,11 +588,25 @@ const b64u = (buf: Buffer): string => buf.toString('base64url');
 
 export interface SoftAuthenticator {
   readonly credentialId: string;
-  register(challenge: string, opts?: { readonly uv?: boolean; readonly origin?: string; readonly rpId?: string }): string;
-  authenticate(challenge: string, opts?: { readonly uv?: boolean; readonly origin?: string; readonly rpId?: string; readonly counterOverride?: number }): string;
+  register(
+    challenge: string,
+    opts?: { readonly uv?: boolean; readonly origin?: string; readonly rpId?: string },
+  ): string;
+  authenticate(
+    challenge: string,
+    opts?: {
+      readonly uv?: boolean;
+      readonly origin?: string;
+      readonly rpId?: string;
+      readonly counterOverride?: number;
+    },
+  ): string;
 }
 
-export function createSoftAuthenticator(defaultRpId: string, defaultOrigin: string): SoftAuthenticator {
+export function createSoftAuthenticator(
+  defaultRpId: string,
+  defaultOrigin: string,
+): SoftAuthenticator {
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const spki = publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
   const credId = Buffer.from(createHash('sha256').update(spki).digest().subarray(0, 16));
@@ -381,7 +623,9 @@ export function createSoftAuthenticator(defaultRpId: string, defaultOrigin: stri
       const counterBuf = Buffer.alloc(4);
       counterBuf.writeUInt32BE(counter, 0);
       const authData = Buffer.concat([rpHash, Buffer.from([flags]), counterBuf]);
-      const clientDataJSON = Buffer.from(JSON.stringify({ type: 'webauthn.create', challenge, origin, crossOrigin: false }));
+      const clientDataJSON = Buffer.from(
+        JSON.stringify({ type: 'webauthn.create', challenge, origin, crossOrigin: false }),
+      );
       return JSON.stringify({
         id: b64u(credId),
         rawId: b64u(credId),
@@ -404,7 +648,9 @@ export function createSoftAuthenticator(defaultRpId: string, defaultOrigin: stri
       const counterBuf = Buffer.alloc(4);
       counterBuf.writeUInt32BE(counter, 0);
       const authData = Buffer.concat([rpHash, Buffer.from([flags]), counterBuf]);
-      const clientDataJSON = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge, origin, crossOrigin: false }));
+      const clientDataJSON = Buffer.from(
+        JSON.stringify({ type: 'webauthn.get', challenge, origin, crossOrigin: false }),
+      );
       const clientHash = createHash('sha256').update(clientDataJSON).digest();
       const signature = sign('sha256', Buffer.concat([authData, clientHash]), privateKey);
       return JSON.stringify({
@@ -421,7 +667,7 @@ export function createSoftAuthenticator(defaultRpId: string, defaultOrigin: stri
   };
 }
 
-/** Real cryptographic ES256 verifier for tests (mirrors @passwordless-id/webauthn checks). */
+/** Real cryptographic ES256 verifier for tests. */
 export function createTestWebAuthnVerifier(): PasskeyVerifier {
   const checkCommon = (
     clientDataB64u: string,
@@ -432,7 +678,11 @@ export function createTestWebAuthnVerifier(): PasskeyVerifier {
     expectedRpId: string,
   ): { authData: Buffer; clientData: Buffer; counter: number } => {
     const clientData = Buffer.from(clientDataB64u, 'base64url');
-    const client = JSON.parse(clientData.toString('utf8')) as { type: string; challenge: string; origin: string };
+    const client = JSON.parse(clientData.toString('utf8')) as {
+      type: string;
+      challenge: string;
+      origin: string;
+    };
     if (client.type !== expectedType) throw new Error('Unexpected clientData.type');
     if (client.challenge !== expectedChallenge) throw new Error('Challenge mismatch');
     if (client.origin !== expectedOrigin) throw new Error('Origin mismatch');
@@ -448,17 +698,57 @@ export function createTestWebAuthnVerifier(): PasskeyVerifier {
 
   return {
     async verifyRegistration({ responseJson, expectedChallenge, expectedOrigin, expectedRpId }) {
-      const payload = JSON.parse(responseJson) as { id: string; response: { clientDataJSON: string; authenticatorData: string; publicKey: string } };
-      const { counter } = checkCommon(payload.response.clientDataJSON, payload.response.authenticatorData, 'webauthn.create', expectedChallenge, expectedOrigin, expectedRpId);
-      return { credential_id: payload.id, public_key: payload.response.publicKey, algorithm: 'ES256', counter };
+      const payload = JSON.parse(responseJson) as {
+        id: string;
+        response: { clientDataJSON: string; authenticatorData: string; publicKey: string };
+      };
+      const { counter } = checkCommon(
+        payload.response.clientDataJSON,
+        payload.response.authenticatorData,
+        'webauthn.create',
+        expectedChallenge,
+        expectedOrigin,
+        expectedRpId,
+      );
+      return { credential_id: payload.id, public_key: payload.response.publicKey, counter };
     },
-    async verifyAuthentication({ responseJson, credential, expectedChallenge, expectedOrigin, expectedRpId }) {
-      const payload = JSON.parse(responseJson) as { id: string; response: { clientDataJSON: string; authenticatorData: string; signature: string } };
-      const { authData, clientData, counter } = checkCommon(payload.response.clientDataJSON, payload.response.authenticatorData, 'webauthn.get', expectedChallenge, expectedOrigin, expectedRpId);
-      if (credential.counter > 0 && counter <= credential.counter) throw new Error('Stale sign counter');
-      const key = createPublicKey({ key: Buffer.from(credential.public_key, 'base64url'), format: 'der', type: 'spki' });
-      const signedData = Buffer.concat([authData, createHash('sha256').update(clientData).digest()]);
-      const ok = verify('sha256', signedData, key, Buffer.from(payload.response.signature, 'base64url'));
+    async verifyAuthentication({
+      responseJson,
+      credential,
+      expectedChallenge,
+      expectedOrigin,
+      expectedRpId,
+    }) {
+      const payload = JSON.parse(responseJson) as {
+        id: string;
+        response: { clientDataJSON: string; authenticatorData: string; signature: string };
+      };
+      const { authData, clientData, counter } = checkCommon(
+        payload.response.clientDataJSON,
+        payload.response.authenticatorData,
+        'webauthn.get',
+        expectedChallenge,
+        expectedOrigin,
+        expectedRpId,
+      );
+      if (credential.counter > 0 && counter <= credential.counter) {
+        throw new Error('Stale sign counter');
+      }
+      const key = createPublicKey({
+        key: Buffer.from(credential.public_key, 'base64url'),
+        format: 'der',
+        type: 'spki',
+      });
+      const signedData = Buffer.concat([
+        authData,
+        createHash('sha256').update(clientData).digest(),
+      ]);
+      const ok = verify(
+        'sha256',
+        signedData,
+        key,
+        Buffer.from(payload.response.signature, 'base64url'),
+      );
       if (!ok) throw new Error('Invalid WebAuthn signature');
       return { new_counter: counter };
     },
