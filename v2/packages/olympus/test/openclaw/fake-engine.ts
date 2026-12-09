@@ -1,9 +1,9 @@
 // Local loopback HTTP fake engine speaking v2/packages/olympus/src/engine/api-types.ts.
 // Used by L5a SurfaceClient conformance and OpenClaw plugin tests (zero real data).
 
+import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
-  DEFAULT_LIMITS,
   mergeLimitsOverrides,
   type ApprovalPromptRef,
   type DirectSendHandoff,
@@ -28,6 +28,30 @@ import {
   type VerbSearchRequest,
 } from '../../src/engine/api-types.ts';
 
+// Amendment 13 wire shape, pending in api-types.ts when these tests were written.
+export const APPROVAL_CHECK_PATH = '/v1/approvals/check';
+export type ApprovalCheckRequest =
+  | ({ readonly verb: 'read' } & VerbReadRequest)
+  | ({ readonly verb: 'answer' } & VerbAnswerRequest)
+  | ({ readonly verb: 'manage' } & ManageRequest);
+
+export interface ApprovalCheckResponse {
+  readonly approval_required?: ApprovalPromptRef;
+}
+
+function sortObjectKeys(_key: string, value: unknown): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function requestHash(request: ApprovalCheckRequest): string {
+  const shape = request.verb === 'manage' ? request.operation : request.input;
+  const { call_id: _continuation, ...input } = shape as typeof shape & { call_id?: string };
+  return createHash('sha256')
+    .update(JSON.stringify([request.verb, input], sortObjectKeys))
+    .digest('hex');
+}
+
 export interface RecordedEngineRequest {
   readonly method: string;
   readonly path: string;
@@ -42,9 +66,19 @@ export interface FakeEngineOptions {
   readonly runningPollsBeforeDone?: number;
   readonly limitOverrides?: Partial<Record<LimitName, number>>;
   readonly failDeliveryAck?: boolean;
-  readonly standingJobGrants?: readonly { readonly job_id: string; readonly instructions_hash: string }[];
-  readonly searchHits?: readonly (SearchHit & { readonly content_withheld?: boolean; readonly tier?: number })[];
-  readonly searchCandidates?: readonly { readonly kind: string; readonly id: string; readonly title: string }[];
+  readonly standingJobGrants?: readonly {
+    readonly job_id: string;
+    readonly instructions_hash: string;
+  }[];
+  readonly searchHits?: readonly (SearchHit & {
+    readonly content_withheld?: boolean;
+    readonly tier?: number;
+  })[];
+  readonly searchCandidates?: readonly {
+    readonly kind: string;
+    readonly id: string;
+    readonly title: string;
+  }[];
   readonly redirectTarget?: string;
 }
 
@@ -58,7 +92,9 @@ export interface FakeEngineHandle {
   setDirectSendHandoff(handoff: DirectSendHandoff | undefined): void;
   setRunningPollsBeforeDone(polls: number): void;
   setFailDeliveryAck(fail: boolean): void;
-  setStandingJobGrants(grants: readonly { readonly job_id: string; readonly instructions_hash: string }[]): void;
+  setStandingJobGrants(
+    grants: readonly { readonly job_id: string; readonly instructions_hash: string }[],
+  ): void;
   setRedirectTarget(target: string | undefined): void;
   seedApproval(record: ApprovalRecord): void;
   close(): Promise<void>;
@@ -150,6 +186,8 @@ function isNonOwnerCaller(turn: TurnFacts | undefined): boolean {
 export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<FakeEngineHandle> {
   const requests: RecordedEngineRequest[] = [];
   const approvals = new Map<string, ApprovalRecord>();
+  const approvalCallers = new Map<string, string>();
+  const consumed = new Set<string>();
   const deliveryAcks: { readonly delivery_id: string; readonly ack: DeliveryAckRequest }[] = [];
   const appliedMutations: ManageRequest[] = [];
   const pollCounts = new Map<string, number>();
@@ -184,9 +222,15 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     requestHash: string,
     summary: string,
     metadata: Readonly<Record<string, unknown>>,
+    caller?: string,
   ): ApprovalPromptRef => {
     for (const rec of approvals.values()) {
-      if (rec.request_hash === requestHash && rec.status === 'pending') {
+      if (
+        rec.request_hash === requestHash &&
+        rec.status === 'pending' &&
+        rec.expires_at > Date.now() &&
+        approvalCallers.get(rec.approval_id) === caller
+      ) {
         return {
           approval_id: rec.approval_id,
           approval_url: `http://127.0.0.1/approve/${rec.approval_id}`,
@@ -207,10 +251,11 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       summary,
       metadata,
       created_at: now,
-      expires_at: now + DEFAULT_LIMITS.APPROVAL_EXPIRY_MS,
+      expires_at: now + resolvedLimits.values.APPROVAL_EXPIRY_MS,
       decided_at: null,
     };
     approvals.set(approval_id, record);
+    if (caller !== undefined) approvalCallers.set(approval_id, caller);
     return {
       approval_id,
       approval_url: `http://127.0.0.1/approve/${approval_id}`,
@@ -219,10 +264,52 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     };
   };
 
+  function approvalForCall(
+    request: ApprovalCheckRequest,
+    authorization: string | undefined,
+    consume: boolean,
+  ): ApprovalPromptRef | undefined {
+    if (!request.turn.sender_is_owner || request.turn.session_kind !== 'owner_dm') return;
+    if (request.verb === 'answer') return;
+    const lowering =
+      request.verb === 'manage' &&
+      request.operation.action === 'privacy' &&
+      request.operation.op === 'set_item_level' &&
+      request.operation.level === 0;
+    if (!lowering && (request.verb !== 'read' || !askMeFirst)) return;
+
+    const hash = requestHash(request);
+    const caller = JSON.stringify([authorization, request.turn.session_id]);
+    const approved = [...approvals.values()].find(
+      (record) =>
+        record.request_hash === hash &&
+        record.status === 'approved' &&
+        record.expires_at > Date.now() &&
+        approvalCallers.get(record.approval_id) === caller &&
+        !consumed.has(record.approval_id),
+    );
+    if (approved) {
+      if (consume) consumed.add(approved.approval_id);
+      return;
+    }
+    const subject =
+      request.verb === 'read'
+        ? (request.input.item_ids?.join(', ') ?? 'filtered items')
+        : 'item level';
+    return makePendingApproval(
+      lowering ? 'lower_level' : 'send_secure',
+      hash,
+      `Owner approval for ${subject}`,
+      {},
+      caller,
+    );
+  }
+
   const server: Server = createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const path = (req.url ?? '/').split('?')[0]!;
-    const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    const auth =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
     const rawBody = method === 'POST' ? await readBody(req) : '';
     const body = rawBody.length > 0 ? (JSON.parse(rawBody) as unknown) : undefined;
     requests.push({ method, path, authorization: auth, body });
@@ -235,7 +322,10 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     }
 
     if (options.expectedBearer && auth !== `Bearer ${options.expectedBearer}`) {
-      sendJson(res, 401, { ok: false, error: { code: 'unauthorized', message: 'Invalid bearer token.' } });
+      sendJson(res, 401, {
+        ok: false,
+        error: { code: 'unauthorized', message: 'Invalid bearer token.' },
+      });
       return;
     }
 
@@ -274,6 +364,13 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       return;
     }
 
+    if (method === 'POST' && path === APPROVAL_CHECK_PATH) {
+      const approval = approvalForCall(body as ApprovalCheckRequest, auth, false);
+      const response: ApprovalCheckResponse = approval ? { approval_required: approval } : {};
+      sendJson(res, 200, response);
+      return;
+    }
+
     if (method === 'GET' && path === ENGINE_V1_ROUTES.approvals) {
       sendJson(res, 200, { approvals: [...approvals.values()] });
       return;
@@ -283,7 +380,10 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       const id = decodeURIComponent(path.slice('/v1/approvals/'.length, -'/decide'.length));
       const existing = approvals.get(id);
       if (!existing) {
-        sendJson(res, 404, { ok: false, error: { code: 'not_found', message: 'Approval not found.' } });
+        sendJson(res, 404, {
+          ok: false,
+          error: { code: 'not_found', message: 'Approval not found.' },
+        });
         return;
       }
       const reqBody = body as DecideApprovalRequest;
@@ -302,7 +402,10 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       const delivery_id = decodeURIComponent(path.slice('/v1/delivery/'.length, -'/ack'.length));
       deliveryAcks.push({ delivery_id, ack: body as DeliveryAckRequest });
       if (failDeliveryAck) {
-        sendJson(res, 500, { ok: false, error: { code: 'internal_error', message: 'Delivery ack store unavailable.' } });
+        sendJson(res, 500, {
+          ok: false,
+          error: { code: 'internal_error', message: 'Delivery ack store unavailable.' },
+        });
         return;
       }
       sendJson(res, 200, { acknowledged: true });
@@ -326,7 +429,13 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     if (method === 'POST' && path === ENGINE_V1_ROUTES.verbList) {
       const reqBody = body as VerbListRequest;
       if (isNonOwnerCaller(reqBody.turn)) {
-        sendJson(res, 200, { status: 'done', kind: reqBody.input.kind ?? 'items', items: [], total_matching: 0, next_cursor: null });
+        sendJson(res, 200, {
+          status: 'done',
+          kind: reqBody.input.kind ?? 'items',
+          items: [],
+          total_matching: 0,
+          next_cursor: null,
+        });
         return;
       }
       sendJson(res, 200, {
@@ -345,7 +454,8 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
         sendJson(res, 200, { status: 'done', items: [], omitted_secure_count: 0 });
         return;
       }
-      const isJobTurn = reqBody.turn.session_kind === 'cron' || reqBody.turn.session_kind === 'heartbeat';
+      const isJobTurn =
+        reqBody.turn.session_kind === 'cron' || reqBody.turn.session_kind === 'heartbeat';
       if (isJobTurn && !hasStandingJobGrant(reqBody.turn)) {
         const jobHash = `job:${reqBody.turn.scheduled_job?.job_id ?? 'none'}:${reqBody.turn.scheduled_job?.instructions_hash ?? 'none'}`;
         if (!hasApproved(jobHash)) {
@@ -364,14 +474,8 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
           return;
         }
       }
-      const reqHash = `read:${JSON.stringify(reqBody.input.item_ids ?? reqBody.input.filter ?? [])}`;
-      if (askMeFirst && !hasApproved(reqHash)) {
-        const approval_required = makePendingApproval(
-          'send_secure',
-          reqHash,
-          'Read Secure document "Lease Clause Draft" (demo-docs)',
-          { tool_name: 'olympus_read', item_ids: reqBody.input.item_ids ?? [] },
-        );
+      const approval_required = approvalForCall({ verb: 'read', ...reqBody }, auth, true);
+      if (approval_required) {
         sendJson(res, 200, {
           status: 'done',
           items: [],
@@ -382,17 +486,20 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       }
       const result: { status: 'done' } & EngineReadResult = {
         status: 'done',
-        items: reqBody.input.send_to_owner && directSendHandoff
-          ? []
-          : [
-              {
-                ...SAMPLE_READ_ITEM,
-                item_id: reqBody.input.item_ids?.[0] ?? SAMPLE_READ_ITEM.item_id,
-                text: `Synthetic verbatim text for ${reqBody.input.item_ids?.[0] ?? SAMPLE_READ_ITEM.item_id}.`,
-              },
-            ],
+        items:
+          reqBody.input.send_to_owner && directSendHandoff
+            ? []
+            : [
+                {
+                  ...SAMPLE_READ_ITEM,
+                  item_id: reqBody.input.item_ids?.[0] ?? SAMPLE_READ_ITEM.item_id,
+                  text: `Synthetic verbatim text for ${reqBody.input.item_ids?.[0] ?? SAMPLE_READ_ITEM.item_id}.`,
+                },
+              ],
         ...(reqBody.input.filter ? { messages: [], next_cursor: 'cursor-page-2' } : {}),
-        ...(reqBody.input.send_to_owner && directSendHandoff ? { direct_send_handoff: directSendHandoff } : {}),
+        ...(reqBody.input.send_to_owner && directSendHandoff
+          ? { direct_send_handoff: directSendHandoff }
+          : {}),
         secure_marker: 'Secure, sent at your request',
         omitted_secure_count: 0,
       };
@@ -448,32 +555,15 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
 
     if (method === 'POST' && path === ENGINE_V1_ROUTES.manage) {
       const reqBody = body as ManageRequest;
-      if (
-        reqBody.operation.action === 'privacy' &&
-        reqBody.operation.op === 'set_item_level' &&
-        reqBody.operation.level === 0
-      ) {
-        const reqHash = `lower:${reqBody.operation.item_id ?? 'unknown'}`;
-        if (!hasApproved(reqHash)) {
-          const approval_required = makePendingApproval(
-            'lower_level',
-            reqHash,
-            `Lower "Lease Clause Draft" (${reqBody.operation.item_id ?? 'item'}) to Private`,
-            {
-              tool_name: 'olympus_manage',
-              action: 'privacy',
-              op: 'set_item_level',
-              item_id: reqBody.operation.item_id,
-            },
-          );
-          sendJson(res, 200, {
-            status: 'done',
-            action: 'privacy',
-            summary: 'Approval required to lower item level.',
-            approval_required,
-          });
-          return;
-        }
+      const approval_required = approvalForCall({ verb: 'manage', ...reqBody }, auth, true);
+      if (approval_required) {
+        sendJson(res, 200, {
+          status: 'done',
+          action: reqBody.operation.action,
+          summary: 'Approval required to lower item level.',
+          approval_required,
+        });
+        return;
       }
       appliedMutations.push(reqBody);
       sendJson(res, 200, {
@@ -484,7 +574,10 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       return;
     }
 
-    sendJson(res, 404, { ok: false, error: { code: 'not_found', message: `Unknown route ${path}` } });
+    sendJson(res, 404, {
+      ok: false,
+      error: { code: 'not_found', message: `Unknown route ${path}` },
+    });
   });
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -498,13 +591,30 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     approvals,
     deliveryAcks,
     appliedMutations,
-    setAskMeFirst(enabled) { askMeFirst = enabled; },
-    setDirectSendHandoff(handoff) { directSendHandoff = handoff; },
-    setRunningPollsBeforeDone(polls) { runningPollsBeforeDone = polls; },
-    setFailDeliveryAck(fail) { failDeliveryAck = fail; },
-    setStandingJobGrants(grants) { standingJobGrants = [...grants]; },
-    setRedirectTarget(target) { redirectTarget = target; },
-    seedApproval(record) { approvals.set(record.approval_id, record); },
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    setAskMeFirst(enabled) {
+      askMeFirst = enabled;
+    },
+    setDirectSendHandoff(handoff) {
+      directSendHandoff = handoff;
+    },
+    setRunningPollsBeforeDone(polls) {
+      runningPollsBeforeDone = polls;
+    },
+    setFailDeliveryAck(fail) {
+      failDeliveryAck = fail;
+    },
+    setStandingJobGrants(grants) {
+      standingJobGrants = [...grants];
+    },
+    setRedirectTarget(target) {
+      redirectTarget = target;
+    },
+    seedApproval(record) {
+      approvals.set(record.approval_id, record);
+    },
+    close: () =>
+      new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      ),
   };
 }
