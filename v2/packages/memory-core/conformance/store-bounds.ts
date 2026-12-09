@@ -661,4 +661,126 @@ export function registerStoreBoundsConformance(helpers: StoreCoreHelpers): void 
       }
     });
   });
+
+  test('A30/F: listWorkFailures orders earliest next_attempt_at first, ties by item_id then stage, and refuses limit above LIST_MAX_LIMIT', async () => {
+    await withTempDir('olympus-store-a30-failures-', async (dir) => {
+      const sqlLog: string[] = [];
+      const baseOpts = makeOptions();
+      const smallMax = 4;
+      const limits = Object.freeze({
+        ...baseOpts.limits,
+        LIST_MAX_LIMIT: smallMax,
+        SLOW_SQL_LOG_MS: 0,
+      });
+      const store = await makeStore(dir, {
+        ...baseOpts,
+        limits,
+        onSlowSql: (name) => {
+          sqlLog.push(name);
+        },
+      });
+      try {
+        const accountId = await seedAccount(store);
+        const baseTs = Date.UTC(2026, 11, 9, 9, 45);
+        const itemIds: string[] = [];
+        for (let i = 0; i < 3; i += 1) {
+          const item = await store.upsertItem({
+            account_id: accountId,
+            source: 'synthetic-source',
+            external_id: `a30-wf-item-${i}`,
+            media_kind: 'document',
+            title: `Work Failure Item ${i}`,
+            body_text: `Body ${i}`,
+            body_hash: `h-wf-${i}`,
+            saved_at: baseTs + i * 1000,
+            extract_status: 'ready',
+          });
+          itemIds.push(item.item_id);
+        }
+        const sortedIds = [...itemIds].sort();
+        const [idA, idB, idC] = sortedIds as [string, string, string];
+
+        // Record 6 failures across different next_attempt_at times and deliberate ties on
+        // next_attempt_at (different items) and on (next_attempt_at, item_id) (different stages).
+        const recorded = [
+          await store.recordWorkFailure({
+            item_id: idB,
+            stage: 'judge',
+            error: 'later',
+            now_ms: baseTs + 5_000,
+          }),
+          await store.recordWorkFailure({
+            item_id: idB,
+            stage: 'extract',
+            error: 'tied-time-b',
+            now_ms: baseTs + 2_000,
+          }),
+          await store.recordWorkFailure({
+            item_id: idA,
+            stage: 'screen',
+            error: 'tied-time-a-screen',
+            now_ms: baseTs + 2_000,
+          }),
+          await store.recordWorkFailure({
+            item_id: idA,
+            stage: 'extract',
+            error: 'tied-time-a-extract',
+            now_ms: baseTs + 2_000,
+          }),
+          await store.recordWorkFailure({
+            item_id: idC,
+            stage: 'embed',
+            error: 'earliest',
+            now_ms: baseTs + 1_000,
+          }),
+          await store.recordWorkFailure({
+            item_id: idC,
+            stage: 'screen',
+            error: 'latest',
+            now_ms: baseTs + 9_000,
+          }),
+        ];
+
+        const expectedOrder = [...recorded].sort((a, b) => {
+          if (a.next_attempt_at !== b.next_attempt_at) {
+            return a.next_attempt_at - b.next_attempt_at;
+          }
+          if (a.item_id !== b.item_id) {
+            return a.item_id < b.item_id ? -1 : 1;
+          }
+          return a.stage < b.stage ? -1 : a.stage > b.stage ? 1 : 0;
+        });
+
+        // Default limit when absent is LIST_MAX_LIMIT (smallMax = 4).
+        const defaultListed = await store.listWorkFailures();
+        expect(defaultListed).toHaveLength(smallMax);
+        expect(defaultListed.map((f) => `${f.next_attempt_at}:${f.item_id}:${f.stage}`)).toEqual(
+          expectedOrder
+            .slice(0, smallMax)
+            .map((f) => `${f.next_attempt_at}:${f.item_id}:${f.stage}`),
+        );
+
+        // Explicit limits up to LIST_MAX_LIMIT return the earliest entries in exact order.
+        const firstOne = await store.listWorkFailures({ limit: 1 });
+        expect(firstOne).toHaveLength(1);
+        expect(firstOne[0]?.item_id).toBe(idC);
+        expect(firstOne[0]?.stage).toBe('embed');
+
+        const atMax = await store.listWorkFailures({ limit: smallMax });
+        expect(atMax.map((f) => `${f.item_id}:${f.stage}`)).toEqual(
+          expectedOrder.slice(0, smallMax).map((f) => `${f.item_id}:${f.stage}`),
+        );
+
+        // Refused above LIST_MAX_LIMIT with RangeError naming LIST_MAX_LIMIT and nothing read.
+        await expectLimitRefusal(
+          () => store.listWorkFailures({ limit: smallMax + 1 }),
+          ['LIST_MAX_LIMIT'],
+          sqlLog,
+          'listWorkFailures(LIST_MAX_LIMIT + 1)',
+        );
+      } finally {
+        await store.close();
+      }
+    });
+  });
 }

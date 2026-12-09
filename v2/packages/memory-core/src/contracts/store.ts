@@ -445,6 +445,10 @@ export interface Store {
   ): Promise<readonly PendingWorkItem[]>;
   recordWorkFailure(input: RecordWorkFailureInput): Promise<WorkFailure>;
   clearWorkFailure(itemId: string, stage: WorkStage): Promise<void>;
+  /**
+   * Earliest `next_attempt_at` first, then item id, then stage. `limit` is LIST_MAX_LIMIT when
+   * absent and refused above it.
+   */
   listWorkFailures(filter?: {
     readonly stage?: WorkStage;
     readonly parked?: boolean;

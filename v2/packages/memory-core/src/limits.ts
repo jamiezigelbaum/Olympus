@@ -16,7 +16,7 @@ export const DEFAULT_LIMITS = {
   LIST_MAX_LIMIT: 100,
   // 3. Cap before "1000+" on `list`/`search` (R19)
   TOTAL_MATCHING_CAP: 1_000,
-  // 4. Max item IDs per `read` call
+  // 4. Max item IDs per `read` or `answer` call, and the replies listed on one search hit
   READ_MAX_ITEMS: 10,
   // 5. Default chat-window size in `read` (R19)
   READ_DEFAULT_WINDOW_MESSAGES: 50,
@@ -118,7 +118,7 @@ export const DEFAULT_LIMITS = {
   DB_READER_POOL_MAX: 4,
   // 54. SQLite busy wait on write lock
   DB_BUSY_TIMEOUT_MS: 5_000,
-  // 55. Max file/photo size (64 MB) passed to extract/prepare (R50)
+  // 55. Max file/photo size (64 MB) passed to extract/prepare (R50), and the largest response body one connector request may return
   EXTRACT_MAX_FILE_BYTES: 67_108_864,
   // 56. Stall timer: silence from no-network extractor child process (R37)
   EXTRACT_CHILD_STALL_MS: 60_000,

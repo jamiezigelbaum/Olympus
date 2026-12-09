@@ -1,20 +1,27 @@
 // L0 unit tests for Amendment 30 contracts, ReadScope metadata-only minting, and types.
 // Runs green under both `bun test` and `node --test`.
 
+import { readFileSync } from 'node:fs';
 import { describe, expect, test } from '../../../testkit.ts';
 import {
+  DEFAULT_LIMITS,
   LEVEL_PRIVATE,
   LEVEL_RESERVED_LOCAL,
   LEVEL_SECRET,
   LEVEL_SECURE,
+  assertLimitsCountWithinCap,
   assertMintedReadScope,
   createElevatedReadScope,
   createMetadataReadScope,
   createPrivateReadScope,
   isMintedReadScope,
   type Item,
+  type ItemCard,
+  type OmittedReason,
+  type ReadItemPayload,
   type ReadScope,
   type ScopedItem,
+  type SearchHit,
   type Store,
   type StoreChunkWindow,
 } from '../src/index.ts';
@@ -119,5 +126,45 @@ describe('L0 Amendment 30 contracts', () => {
     type EdgesPerItemOk = EdgesParams extends [ReadScope, readonly string[], number] ? true : never;
     const checks: readonly [ChunksWindowOk, EdgesPerItemOk] = [true, true];
     expect(checks.every(Boolean)).toBe(true);
+  });
+
+  test('Commit 3 (parts D, E, F): OmittedReason includes unreadable, limits count stays 74, and comments widen', () => {
+    const reasons: readonly OmittedReason[] = [
+      'secure_withheld',
+      'pending_extract',
+      'truncated_to_link',
+      'names_only',
+      'unreadable',
+    ];
+    expect(reasons).toHaveLength(5);
+
+    type CardOmitted = NonNullable<ItemCard['omitted_reason']> extends OmittedReason ? true : never;
+    type HitOmitted = NonNullable<SearchHit['omitted_reason']> extends OmittedReason ? true : never;
+    type ReadOmitted =
+      NonNullable<ReadItemPayload['omitted_reason']> extends OmittedReason ? true : never;
+    type NoBodyCharsOnCard = 'body_chars' extends keyof ItemCard ? never : true;
+    type NoBodyCharsOnHit = 'body_chars' extends keyof SearchHit ? never : true;
+    type NoBodyCharsOnRead = 'body_chars' extends keyof ReadItemPayload ? never : true;
+    const checks: readonly [
+      CardOmitted,
+      HitOmitted,
+      ReadOmitted,
+      NoBodyCharsOnCard,
+      NoBodyCharsOnHit,
+      NoBodyCharsOnRead,
+    ] = [true, true, true, true, true, true];
+    expect(checks.every(Boolean)).toBe(true);
+
+    expect(assertLimitsCountWithinCap(DEFAULT_LIMITS)).toBe(74);
+    expect(DEFAULT_LIMITS.READ_MAX_ITEMS).toBe(10);
+    expect(DEFAULT_LIMITS.EXTRACT_MAX_FILE_BYTES).toBe(67_108_864);
+
+    const limitsSource = readFileSync(new URL('../src/limits.ts', import.meta.url), 'utf8');
+    expect(limitsSource).toContain(
+      'Max item IDs per `read` or `answer` call, and the replies listed on one search hit',
+    );
+    expect(limitsSource).toContain(
+      'and the largest response body one connector request may return',
+    );
   });
 });
