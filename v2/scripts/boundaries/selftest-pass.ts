@@ -116,6 +116,47 @@ export function runPassSelfTests(
     );
   }
 
+  // 1d. Amendment 50: generate.test.ts reads the made-up archive (built-in driver + SELECT); the
+  // proving ground (no src/) is counted by non-test .ts lines, so tests and m0/ over the ceiling pass
+  const a50Dir = makeCleanTree(tempRoot, 'a50-pass');
+  writeFixture(
+    a50Dir,
+    'proving-ground/archive/generate.test.ts',
+    [
+      "import { Database } from 'bun:sqlite';",
+      'export function readBack(path: string) {',
+      '  using db = new Database(path, { readonly: true });',
+      "  return db.query('SELECT id FROM items WHERE id = ?').all('item-1');",
+      '}',
+    ].join('\n') + '\n',
+  );
+  writeFixture(
+    a50Dir,
+    'proving-ground/grader/part.ts',
+    Array.from({ length: 700 }, (_, i) => `export const p${i} = true;`).join('\n') + '\n',
+  );
+  for (let f = 0; f < 9; f++) {
+    writeFixture(
+      a50Dir,
+      `proving-ground/grader/test/part-${f}.test.ts`,
+      Array.from({ length: 720 }, (_, i) => `export const t${i} = true;`).join('\n') + '\n',
+    );
+    writeFixture(
+      a50Dir,
+      `proving-ground/m0/lib/part-${f}.ts`,
+      Array.from({ length: 720 }, (_, i) => `export const m${i} = true;`).join('\n') + '\n',
+    );
+  }
+  const a50Report = runChecks({ rootDir: a50Dir });
+  if (a50Report.breaches.length === 0) {
+    console.log(
+      'SELF-TEST PASS [A50 — generate.test.ts reads the archive; proving ground counted without tests or m0/]: 0 breaches',
+    );
+  } else {
+    ok = false;
+    console.error('SELF-TEST FAIL [A50 pass case]: unexpected breaches:', a50Report.breaches);
+  }
+
   // 1c. Rule 3 proving-ground exemptions: SELECT/PRAGMA query_only in grader/test/ & m0/, and built-in driver + writes in archive/v1-writer.ts pass
   const pgPassDir = makeCleanTree(tempRoot, 'proving-ground-rule3-pass');
   writeFixture(
