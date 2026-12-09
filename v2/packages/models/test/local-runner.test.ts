@@ -220,7 +220,9 @@ for await (const line of requests) {
       });
       const provider = createLocalProvider({ supervisor, limits: DEFAULT_LIMITS });
       const spec = makeLocalSpec({ min_ram_gb: 0 });
-      const items = [{ id: 'lantern', text: 'A lantern hangs over the gate.' }];
+      const items = [
+        { id: 'lantern', task: 'document' as const, text: 'A lantern hangs over the gate.' },
+      ];
 
       try {
         const error: unknown = await provider.run('embed', spec, { items }).then(
@@ -277,7 +279,7 @@ for await (const line of requests) {
             if (handle.kind !== 'embed-stdio' || !('embed' in handle)) {
               throw new Error('expected embed-stdio');
             }
-            return handle.embed({ items: [{ id: 'e1', text: 'hello' }] });
+            return handle.embed({ items: [{ id: 'e1', task: 'document', text: 'hello' }] });
           });
           expect(out.vectors).toHaveLength(1);
           expect(downloadEvents[downloadEvents.length - 1]?.status).toBe('verified');
@@ -317,7 +319,9 @@ for await (const line of requests) {
           if (handle.kind !== 'embed-stdio' || !('embed' in handle)) {
             throw new Error('expected embed-stdio');
           }
-          await handle.embed({ items: [{ id: 'p1', text: 'sunset', image_bytes: imgBytes }] });
+          await handle.embed({
+            items: [{ id: 'p1', task: 'document', text: 'sunset', image_bytes: imgBytes }],
+          });
         });
         const lines = (await readFile(recordFile, 'utf8'))
           .trim()
@@ -360,7 +364,10 @@ for await (const line of requests) {
               throw new Error('expected embed-stdio');
             }
             setTimeout(() => ac.abort(new Error('preempt')), 50);
-            return handle.embed({ items: [{ id: 'slow', text: 'work' }] }, ac.signal);
+            return handle.embed(
+              { items: [{ id: 'slow', task: 'document', text: 'work' }] },
+              ac.signal,
+            );
           });
         } catch (err) {
           caught = err;
@@ -409,7 +416,10 @@ for await (const line of requests) {
               throw new Error('expected embed-stdio');
             }
             setTimeout(() => ac.abort(new Error('preempt')), 50);
-            return handle.embed({ items: [{ id: 'slow', text: 'work' }] }, ac.signal);
+            return handle.embed(
+              { items: [{ id: 'slow', task: 'document', text: 'work' }] },
+              ac.signal,
+            );
           });
         } catch (err) {
           caught = err;
@@ -424,7 +434,7 @@ for await (const line of requests) {
           if (handle.kind !== 'embed-stdio' || !('embed' in handle)) {
             throw new Error('expected embed-stdio');
           }
-          return handle.embed({ items: [{ id: 'after', text: 'fresh' }] });
+          return handle.embed({ items: [{ id: 'after', task: 'document', text: 'fresh' }] });
         });
         expect(out.vectors).toHaveLength(1);
         expect(pidsMatchingArg(noCancelHelper).length).toBe(1);
@@ -505,9 +515,13 @@ for await (const line of requests) {
         if (handle.kind !== 'embed-stdio' || !('embed' in handle)) {
           throw new Error('expected embed-stdio');
         }
-        await handle.embed({ items: [{ id: 'p1', text: 'hello' }] }, undefined, () => {
-          progressEvents += 1;
-        });
+        await handle.embed(
+          { items: [{ id: 'p1', task: 'document', text: 'hello' }] },
+          undefined,
+          () => {
+            progressEvents += 1;
+          },
+        );
       });
       expect(progressEvents).toBeGreaterThanOrEqual(2);
       await liveSup.stopAll();
@@ -532,7 +546,7 @@ for await (const line of requests) {
           if (handle.kind !== 'embed-stdio' || !('embed' in handle)) {
             throw new Error('expected embed-stdio');
           }
-          return handle.embed({ items: [{ id: 'n1', text: 'clean' }] });
+          return handle.embed({ items: [{ id: 'n1', task: 'document', text: 'clean' }] });
         });
         expect(res.vectors).toHaveLength(1);
         expect(res.vectors[0]?.dim).toBe(4);
@@ -567,7 +581,7 @@ for await (const line of requests) {
           if (handle.kind !== 'embed-stdio' || !('embed' in handle)) {
             throw new Error('expected embed-stdio');
           }
-          return handle.embed({ items: [{ id: 'ok', text: 'hi' }] });
+          return handle.embed({ items: [{ id: 'ok', task: 'document', text: 'hi' }] });
         });
         let err1: unknown;
         try {
@@ -695,7 +709,7 @@ for await (const line of requests) {
       const spec = makeLocalSpec({ min_ram_gb: 0 });
       try {
         const error: unknown = await provider
-          .run('embed', spec, { items: [{ id: 'e1', text: 'hello' }] })
+          .run('embed', spec, { items: [{ id: 'e1', task: 'document', text: 'hello' }] })
           .then(
             () => fail('Expected early exit to reject'),
             (rejection: unknown) => rejection,
