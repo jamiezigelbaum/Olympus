@@ -1,13 +1,14 @@
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { LEVEL_SECRET } from '@olympus/memory-core';
+import { LEVEL_PRIVATE, LEVEL_SECRET } from '@olympus/memory-core';
 import { sha256Hex } from '../../../proving-ground/archive/formats.ts';
-import { V1_DOMAINS, V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
+import { V1_DOMAINS, V1_TIERS, V1_WA_SOURCE } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Extraction,
   writeV1Ledger,
   writeV1NamedFile,
   writeV1OwnerConfig,
+  writeV1SecretLocations,
   writeV1Store,
 } from '../../../proving-ground/archive/v1-writer.ts';
 import { expect, fail, test, withTempDir } from '../../../testkit.ts';
@@ -20,6 +21,7 @@ import {
   doorDeps,
   keyed,
   ledgerRow,
+  locationRow,
   makePaths,
   readFixture,
   storeRows,
@@ -412,3 +414,194 @@ for (const [label, { account, version }] of Object.entries(irrelevantExtractionR
       expect(JSON.stringify([...readFixture(paths).batches()])).toBe(base);
     }));
 }
+
+const fileYieldRows = [
+  'names_only_with_failure',
+  'names_only_no_text',
+  'names_only_with_text',
+  'names_only_with_text_and_failure',
+  'failed_extract_no_text',
+  'unread_no_text',
+  'empty_no_text',
+  'text_and_failed_extract',
+  'ready_with_text',
+] as const satisfies readonly import('../src/read/index.ts').V1FileStateId[];
+
+// v1 source, provider and family -> v2 source and part. Include each archive family.
+const sourceYieldRows = [
+  ['x.bookmarks', 'x', 'x', 'x', 'bookmarks'],
+  [V1_WA_SOURCE, 'whatsapp', 'chat', 'whatsapp', 'messages'],
+  ['telegram.messages', 'telegram', 'chat', 'telegram', 'messages'],
+  ['readwise.library', 'readwise', 'readwise', 'readwise', 'library'],
+  ['gmail.email', 'gmail', 'email', 'gmail', 'email'],
+  ['google_drive.docs', 'google_drive', 'file', 'gdrive', 'docs'],
+  ['dropbox.files', 'dropbox', 'file', 'dropbox', 'files'],
+  ['evernote.notes', 'evernote', 'note', 'evernote', 'notes'],
+  ['local.files', 'local_files', 'file', 'local-files', 'files'],
+  ['archive.imports', 'archive', 'email', 'archive-imports', 'email'],
+  ['archive.imports', 'archive', 'chat', 'archive-imports', 'chat'],
+  ['archive.imports', 'archive', 'note', 'archive-imports', 'note'],
+] as const;
+
+test('Yield table: every file-state row retains its id, including Secret files and a location-only tombstone', () =>
+  withTempDir('l8-yield-file-ids-', (dir) => {
+    const paths = makePaths(dir);
+    setFolderMode(paths);
+    const files = cases.flatMap((plant, index) =>
+      [false, true].map((secret) => ({
+        ...plant,
+        id: `${secret ? 'secret' : 'ordinary'}-${plant.id}`,
+        row: fileYieldRows[index]!,
+        secret,
+      })),
+    );
+    writeFiles(paths, files);
+    const dropbox = storeStem(paths.root, V1_DOMAINS.internal, source);
+    writeV1SecretLocations(`${dropbox}.secret-locations.sqlite`, {
+      secret_locations: files
+        .filter(({ secret }) => secret)
+        .map(({ id }) => locationRow({ id, provider: 'dropbox' }, 1)),
+    });
+
+    // Discovery has a store for the source, but this file has no item, ledger or extraction row.
+    const orphan = { id: 'secret-local-location-only' };
+    const local = storeStem(paths.root);
+    writeV1Store(`${local}.sqlite`, {});
+    writeV1SecretLocations(`${local}.secret-locations.sqlite`, {
+      secret_locations: [locationRow(orphan, 0)],
+    });
+
+    const sourcePlants = sourceYieldRows.flatMap(([v1, provider, family, source, part], i) => {
+      const stem = storeStem(paths.root, V1_DOMAINS.internal, v1);
+      const dst = v1 === 'archive.imports' ? stem.replace(/internal$/, `${family}.internal`) : stem;
+      return (['live', 'deleted', 'secret'] as const).map((state, index) => {
+        const subject = {
+          id: `source-row-${i}-${state}`,
+          provider,
+          conversation: `source-thread-${i}`,
+        };
+        const pk = (i + 1) * 10 + index;
+        const rows = storeRows(subject, BODY, pk);
+        writeV1Store(`${dst}.sqlite`, {
+          ...rows,
+          items: rows.items.map((row) => ({
+            ...row,
+            family,
+            locator_uri: `/Export/${subject.id}.txt`,
+            tombstoned: Number(state === 'deleted'),
+          })),
+        });
+        writeV1Ledger(`${dst}.tier-ledger.sqlite`, {
+          tier_items: [
+            {
+              ...ledgerRow(subject),
+              family,
+              content_tier: state === 'secret' ? V1_TIERS.secret : V1_TIERS.low,
+            },
+          ],
+        });
+        return { ...subject, v1, source, part, state, file: family === 'file' };
+      });
+    });
+
+    const snapshot = readFixture(paths);
+    const yielded = [...snapshot.batches()].flatMap(
+      ({ v1_source_id, source, part, slot, account_external_id, batch, settlements }) =>
+        batch.items.map((item, index) => {
+          const settlement = settlements[index]!;
+          return {
+            account: account_external_id,
+            v1: v1_source_id,
+            source,
+            slot,
+            part,
+            id: item.external_id,
+            itemPart: item.part,
+            settlementId: settlement.external_id,
+            tier: settlement.tier,
+            tombstone: settlement.secret_tombstone,
+            body: item.body_text,
+            status: item.status,
+            conversation: item.conversation_external_id,
+            folders: item.folder_external_ids,
+          };
+        }),
+    );
+    const byId = new Map(yielded.map((item) => [item.id, item]));
+    expect(yielded.map(({ id }) => id).sort()).toEqual(
+      [...files, ...sourcePlants, orphan].map(({ id }) => id).sort(),
+    );
+    for (const { id, secret, expected } of files) {
+      expect(byId.get(id)).toEqual({
+        account: ACCOUNT,
+        v1: source,
+        source: 'dropbox',
+        slot: '1',
+        part: 'files',
+        itemPart: 'files',
+        id,
+        settlementId: id,
+        tier: secret ? LEVEL_SECRET : LEVEL_PRIVATE,
+        tombstone: secret,
+        body: secret ? undefined : expected[1],
+        status: secret ? undefined : 'live',
+        conversation: secret ? undefined : 'archive-conversation',
+        folders: secret
+          ? undefined
+          : [id.includes('named-') ? scopeFolder : '/Working', 'archive-label'],
+      });
+    }
+    expect(byId.get(orphan.id)).toEqual({
+      account: ACCOUNT,
+      v1: 'local.files',
+      source: 'local-files',
+      slot: '1',
+      part: 'files',
+      itemPart: 'files',
+      id: orphan.id,
+      settlementId: orphan.id,
+      tier: LEVEL_SECRET,
+      tombstone: true,
+      body: undefined,
+      status: undefined,
+      conversation: undefined,
+      folders: undefined,
+    });
+
+    for (const { id, v1, source, part, state, conversation } of sourcePlants) {
+      const secret = state === 'secret';
+      expect(byId.get(id)).toEqual({
+        account: ACCOUNT,
+        v1,
+        source,
+        slot: '1',
+        part,
+        itemPart: part,
+        id,
+        settlementId: id,
+        tier: secret ? LEVEL_SECRET : LEVEL_PRIVATE,
+        tombstone: secret,
+        body: secret ? undefined : state === 'live' ? BODY : null,
+        status: secret ? undefined : state,
+        conversation: secret ? undefined : conversation,
+        folders: secret ? undefined : ['archive-folder', 'archive-label'],
+      });
+    }
+    const sourceFileIds = sourcePlants
+      .filter(({ file, state }) => file && state !== 'deleted')
+      .map(({ id }) => id);
+    const accountedIds: string[] = [];
+    for (const [row, { ids, count }] of Object.entries(snapshot.report.fileStateCounts)) {
+      expect(count).toBe(ids.length);
+      expect(ids.filter((id) => id !== orphan.id).sort()).toEqual(
+        [
+          ...files.filter((file) => file.row === row).map(({ id }) => id),
+          ...(row === 'ready_with_text' ? sourceFileIds : []),
+        ].sort(),
+      );
+      accountedIds.push(...ids);
+    }
+    expect(accountedIds.sort()).toEqual(
+      [...files.map(({ id }) => id), ...sourceFileIds, orphan.id].sort(),
+    );
+  }));
