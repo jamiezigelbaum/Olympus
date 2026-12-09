@@ -322,16 +322,11 @@ test('must-hold: a rule raise commits the rule items and receipt together', asyn
       expect(f.submitted).toHaveLength(2);
       expect(f.submitted[0]?.kind).toBe('set_rule');
       expect(f.appliedChangeIds).toEqual([id]);
-      const items = outcome.detail?.affected_items as
-        | readonly { item_id: string; level: number; tier_source: string }[]
-        | undefined;
-      expect(items).toHaveLength(2);
-      expect(new Map(items?.map((row) => [row.item_id, [row.level, row.tier_source]]))).toEqual(
-        new Map([
-          [first.item_id, [LEVEL_SECURE, 'owner_rule']],
-          [second.item_id, [LEVEL_SECURE, 'owner_rule']],
-        ]),
-      );
+      for (const item of [first, second]) {
+        const row = await itemRow(f, item.item_id);
+        expect(row?.tier).toBe(LEVEL_SECURE);
+        expect(row?.tier_source).toBe('owner_rule');
+      }
     },
     {
       limits: { ...DEFAULT_LIMITS, SLOW_SQL_LOG_MS: 0 },
@@ -341,6 +336,25 @@ test('must-hold: a rule raise commits the rule items and receipt together', asyn
       },
     },
   );
+});
+
+test('must-hold: a folder raise returns the committed count and receipt without an item list', async () => {
+  await withPrivacy(async (f) => {
+    const folderId = await folder(f, 'Garden plans');
+    const membership = { folder_ids: [folderId] };
+    const excluded = await seedItem(f, 'Public schedule', membership, LEVEL_PRIVATE);
+    const raised = await seedItem(f, 'Committee minutes', membership, LEVEL_PRIVATE);
+    completed(await f.manage(setItem(excluded.item_id, LEVEL_PRIVATE), 'given'));
+
+    const reply = await f.manage(setRule('folder', folderId, LEVEL_SECURE));
+    const outcome = privacyOutcome(reply);
+    expect(outcome.detail?.affected_item_count).toBe(1);
+    expect(outcome.change_id).toBeTruthy();
+    expect(outcome.change_id).toBe(f.appliedChangeIds.at(-1));
+    expect((await itemRow(f, excluded.item_id))?.tier).toBe(LEVEL_PRIVATE);
+    expect((await itemRow(f, raised.item_id))?.tier).toBe(LEVEL_SECURE);
+    expect(outcome.detail?.affected_items).toBeUndefined();
+  });
 });
 
 test('must-hold: removing a rule returns its items to pending judgment', async () => {

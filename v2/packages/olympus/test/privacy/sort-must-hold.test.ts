@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises';
 import { expect, test } from '../../../../testkit.ts';
 import {
   DEFAULT_LIMITS,
+  JUDGE_REPLY_FORMAT,
+  JUDGE_TIER_WORDS,
   LEVEL_PRIVATE,
   LEVEL_SECRET,
   ModelCallError,
@@ -170,5 +172,47 @@ test('must-hold: the judge prompt maps v1 levels in one pass', async () => {
   expect(calls).toHaveLength(1);
   const prompt = calls[0]?.policy_prompt;
   expect(prompt?.toLowerCase()).not.toContain(oldLowest);
-  expect(prompt).toBe(expected);
+  // The format and the amended wording have their own must-holds below.
+  const carriedProse = prompt
+    ?.trimEnd()
+    .replaceAll('secureKind', 'privateKind')
+    .replace('Substantive secure disclosures', 'Substantive private disclosures')
+    .split('\n')
+    .slice(0, -1);
+  expect(carriedProse).toEqual(expected.trimEnd().split('\n').slice(0, -1));
+});
+
+test('must-hold: the sent sort prompt ends with the sole contract reply format', async () => {
+  const words = Object.keys(JUDGE_TIER_WORDS).join('|');
+  const tierList = new RegExp(
+    '\\b(' + words + ')\\b["\`\\x27]?\\s*(?:[|/,]|\\bor\\b)\\s*["\`\\x27]?\\b(' + words + ')\\b',
+    'i',
+  );
+  for (const ownerPolicy of ['', policy]) {
+    const { stage, calls } = sortFixture(decide, ownerPolicy);
+    await stage.sort([item]);
+    expect(calls).toHaveLength(1);
+    const lines = calls[0]!.policy_prompt.trimEnd().split('\n');
+    expect(lines.pop()).toBe(JUDGE_REPLY_FORMAT);
+    const prose = lines.join('\n');
+    expect(prose).toContain(ownerPolicy);
+    expect(prose).not.toMatch(/"tier"\s*:/);
+    expect(prose).not.toMatch(tierList);
+  }
+});
+
+test('must-hold: the sent sort prompt uses Private only as the lowest level', async () => {
+  const { stage, calls } = sortFixture(decide, '');
+  await stage.sort([item]);
+  expect(calls).toHaveLength(1);
+  const prompt = calls[0]!.policy_prompt;
+  const outsideLevelNames = prompt
+    .replace(/^PRIVATE means /m, 'means ')
+    .replace(/\bdefault to Private\b/g, 'default to the lowest level')
+    .replace(/\bcan be Private\b/g, 'can be at the lowest level')
+    .replace(/("tier"\s*:\s*")private(")/, '$1$2');
+  expect(outsideLevelNames.match(/[\w-]*private[\w-]*/gi) ?? []).toEqual([]);
+  const prose = prompt.trimEnd().split('\n').slice(0, -1).join('\n');
+  expect(prose).toMatch(/\bsecureKind\b/);
+  expect(prose).toMatch(/substantive secure disclosures/i);
 });
