@@ -1,7 +1,21 @@
 /**
- * Seeded Mulberry32 PRNG and float32 vector helpers for the proving-ground archive.
+ * Seeded Mulberry32 PRNG, float32 vector helpers, and fresh output directory helper
+ * for the proving ground.
  * Standalone replacement so archive/ never imports from v2/proving-ground/m0/.
  */
+import { mkdirSync } from 'node:fs';
+
+export function createFreshOutputDir(dirPath: string, errorPrefix = 'output_dir'): string {
+  try {
+    mkdirSync(dirPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') throw new Error(`${errorPrefix}_exists:${dirPath}`);
+    if (code === 'ENOENT') throw new Error(`${errorPrefix}_parent_missing:${dirPath}`);
+    throw err;
+  }
+  return dirPath;
+}
 
 export class SeededRng {
   private state: number;
