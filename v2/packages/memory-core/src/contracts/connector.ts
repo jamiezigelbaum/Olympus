@@ -316,7 +316,11 @@ export interface ConnectorLocalEntry {
 }
 
 export type ConnectorLocalFailure =
-  /** Not there, not that kind, a path the folder does not hold, or an action the helper does not have. */
+  /**
+   * Not there, not that kind, a path the folder does not hold, an action the helper does not
+   * have, a `list` of anything but the hand-over, or a `read` of a file above
+   * `EXTRACT_MAX_FILE_BYTES` (L0 Amendment 35).
+   */
   | { readonly outcome: 'item_bad'; readonly message: string }
   /** Could not be read or run now. */
   | { readonly outcome: 'transient'; readonly message: string };
@@ -354,15 +358,18 @@ export type ConnectorHelperRunResult =
  *   after that `emit` returns removes each media file those records named and then the record
  *   file. It keeps no position inside a file, and nothing may depend on reading a file again
  *   after its removal.
- * - `rel` is a relative path with `/` between segments. The empty string is the folder itself and
- *   is valid for `list` only. A leading `/`, a `..` or `.` segment, an empty segment, a backslash
+ * - `rel` is a relative path with `/` between segments. A leading `/`, a `..` or `.` segment, an empty segment, a backslash
  *   or a NUL makes the call `item_bad` before the disk is touched. One function decides this,
  *   `checkLocalRelPath`, and every implementation calls it.
  * - A target is used only when its real path lies inside the folder's real path, which is worked
  *   out once when the context is made. A link is listed as `other` and is never followed, by
  *   `list` or by `read`.
- * - `list` returns one directory's entries, sorted by name in byte order. It does not descend.
- * - `read` returns a whole regular file.
+ * - `list` answers for the descriptor's `handover` directory only: `rel` must equal `handover`.
+ *   Any other `rel`, the empty string included, is `item_bad` before the disk is touched
+ *   (L0 Amendment 35). It returns that directory's entries, sorted by name in byte order, and
+ *   does not descend.
+ * - `read` returns a whole regular file of at most `EXTRACT_MAX_FILE_BYTES`. A larger one is
+ *   `item_bad`, decided from its size before a byte is read, never cut (L0 Amendment 35).
  * - `remove` unlinks one regular file inside the hand-over: `rel` must lie under the descriptor's
  *   `handover`, at least one segment deeper, decided by one function, `localRelInside`. Anywhere
  *   else in the helper's folder is `item_bad` and nothing is removed. A directory, a link or

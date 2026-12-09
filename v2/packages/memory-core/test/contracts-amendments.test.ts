@@ -392,7 +392,7 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
         run: () => ({ outcome: 'ok', exit_code: 0, output: 'ok' }),
       },
     });
-    expect((await handle.ctx.local!.list('')).outcome).toBe('ok');
+    expect((await handle.ctx.local!.list('')).outcome).toBe('item_bad');
     expect((await handle.ctx.local!.list('spool')).outcome).toBe('ok');
     expect((await handle.ctx.local!.read('spool/0001.jsonl')).outcome).toBe('ok');
     expect((await handle.ctx.local!.remove('spool/0001.jsonl')).outcome).toBe('ok');
@@ -815,7 +815,8 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
     };
     const req: ConnectorHttpRequest = { method: 'GET', url: 'https://api.example.test/x', spend };
     expect(req.spend?.max_cost_microusd).toBe(500);
-    const ctxKeys: readonly (keyof ConnectorContext)[] = ['http', 'emit', 'getCursor'];
-    expect(ctxKeys).not.toContain('recordSpend' as keyof ConnectorContext);
+    // Compile-time: ConnectorContext has no recordSpend (this line fails typecheck if it returns).
+    const noRecordSpend: 'recordSpend' extends keyof ConnectorContext ? never : true = true;
+    expect(noRecordSpend).toBe(true);
   });
 });
