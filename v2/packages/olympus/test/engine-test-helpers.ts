@@ -2,6 +2,7 @@
 // CreateVerbs, CreateQueue) and P-256 software authenticator for Lane L4 engine tests.
 
 import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
+import { createServer } from 'node:net';
 import {
   assertMintedReadScope,
   type CallerContext,
@@ -30,10 +31,7 @@ import {
   type TurnFacts,
   type VerbsDeps,
 } from '@olympus/memory-core';
-import {
-  createScriptedSecretScreen,
-  type StoreFactory,
-} from '@olympus/memory-core/conformance/store';
+import type { StoreFactory } from '@olympus/memory-core/conformance/store';
 import {
   EngineApiError,
   type Gate,
@@ -48,6 +46,27 @@ import type {
   EngineQueueExtraDeps,
   PasskeyVerifier,
 } from '../src/engine/index.ts';
+import { ENGINE_DEFAULT_HOST, resolveInstall } from '../src/install-defaults.ts';
+
+export async function allocateTestInstall(
+  dataDir: string,
+): Promise<ReturnType<typeof resolveInstall>> {
+  const port = await new Promise<number>((resolve, reject) => {
+    const probe = createServer();
+    probe.once('error', reject);
+    probe.listen(0, ENGINE_DEFAULT_HOST, () => {
+      const address = probe.address();
+      probe.close((error) => {
+        if (error || !address || typeof address === 'string') {
+          reject(error ?? new Error('Expected a TCP port'));
+          return;
+        }
+        resolve(address.port);
+      });
+    });
+  });
+  return resolveInstall({ dataDir, port }, { platform: 'darwin', home: dataDir, env: {} });
+}
 
 export function createMemoryCredentialStore(): CredentialStore {
   const map = new Map<string, CredentialRecord>();
@@ -128,6 +147,7 @@ function createInMemoryFixtureStore(limits: Limits): Store {
 async function openFixtureStore(dir: string, limits: Limits): Promise<Store> {
   try {
     const { openStore }: { openStore: StoreFactory } = await import('@olympus/memory-core/store');
+    const { createScriptedSecretScreen } = await import('@olympus/memory-core/conformance/store');
     return openStore(dir, { secretScreen: createScriptedSecretScreen(), limits });
   } catch {
     return createInMemoryFixtureStore(limits);

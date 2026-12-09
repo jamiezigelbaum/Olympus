@@ -14,6 +14,7 @@ import {
 } from '../src/engine/api-types.ts';
 import { resetEngineUnlock, startEngineDaemon } from '../src/engine/index.ts';
 import {
+  allocateTestInstall,
   createFakeEngineHarness,
   createSoftAuthenticator,
   createTestWebAuthnVerifier,
@@ -81,8 +82,7 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
 
       const remoteOrigin = 'https://sparta.tailnet.ts.net';
       const daemon = await startEngineDaemon({
-        dataDir: dir,
-        port: 0,
+        ...(await allocateTestInstall(dir)),
         allowedOrigins: [remoteOrigin, 'http://127.0.0.1:9999', 'http://sparta.tailnet.ts.net'],
         passkeyVerifier: createTestWebAuthnVerifier(),
         deps: harness.deps,
@@ -433,8 +433,7 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
       expect(cleared.cleared_sessions).toBeGreaterThan(0);
 
       const daemon2 = await startEngineDaemon({
-        dataDir: dir,
-        port: 0,
+        ...(await allocateTestInstall(dir)),
         passkeyVerifier: createTestWebAuthnVerifier(),
         deps: harness.deps,
         nowMs: () => now,
@@ -456,7 +455,10 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
   test('phrase fallback stores salted slow hash only (never plaintext) and supports unlock + revoke', async () => {
     await withTempDir('olympus-l4-phrase-', async (dir) => {
       const harness = createFakeEngineHarness({ dataDir: dir });
-      const daemon = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness.deps });
+      const daemon = await startEngineDaemon({
+        ...(await allocateTestInstall(dir)),
+        deps: harness.deps,
+      });
       try {
         const dashTok = (await daemon.tokens.issue({ surface: 'dashboard', label: 'Dash' })).token;
         const secretPhrase = 'correct-horse-battery-staple-synthetic';

@@ -1,7 +1,7 @@
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { withTempDir } from '../../../testkit.ts';
 import { startEngineDaemon, type EngineDaemonConfig } from '../src/engine/index.ts';
-import { createFakeEngineHarness } from './engine-test-helpers.ts';
+import { allocateTestInstall, createFakeEngineHarness } from './engine-test-helpers.ts';
 
 type FixtureOptions = Partial<Pick<EngineDaemonConfig, 'nowMs'>> & {
   readonly dependencies?: (deps: EngineDaemonConfig['deps']) => EngineDaemonConfig['deps'];
@@ -14,10 +14,10 @@ export async function withEngine<T>(
   return withTempDir('olympus-l4-http-', async (dir) => {
     const { dependencies, ...config } = options;
     const { deps } = createFakeEngineHarness({ dataDir: dir });
+    const install = await allocateTestInstall(dir);
     const engine = await startEngineDaemon({
       ...config,
-      dataDir: dir,
-      port: 0,
+      ...install,
       deps: dependencies?.(deps) ?? deps,
     });
     try {

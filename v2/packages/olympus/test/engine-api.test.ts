@@ -27,6 +27,7 @@ import {
   type EngineDaemon,
 } from '../src/engine/index.ts';
 import {
+  allocateTestInstall,
   createFakeEngineHarness,
   createSoftAuthenticator,
   createTestWebAuthnVerifier,
@@ -78,7 +79,10 @@ describe('Engine /v1 HTTP API conforms to SurfaceClient', () => {
   beforeAll(async () => {
     tmp = await makeTempDir('olympus-l4-conf-');
     const harness = createFakeEngineHarness({ dataDir: tmp.dir });
-    daemon = await startEngineDaemon({ dataDir: tmp.dir, port: 0, deps: harness.deps });
+    daemon = await startEngineDaemon({
+      ...(await allocateTestInstall(tmp.dir)),
+      deps: harness.deps,
+    });
     openclawToken = (
       await daemon.tokens.issue({ surface: 'openclaw', label: 'OpenClaw Conformance' })
     ).token;
@@ -148,7 +152,10 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
   test('401 with no extra details on missing, wrong, or revoked bearer token', async () => {
     await withTempDir('olympus-l4-auth-', async (dir) => {
       const harness = createFakeEngineHarness({ dataDir: dir });
-      const daemon = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness.deps });
+      const daemon = await startEngineDaemon({
+        ...(await allocateTestInstall(dir)),
+        deps: harness.deps,
+      });
       try {
         const issued = await daemon.tokens.issue({ surface: 'openclaw', label: 'Plugin' });
 
@@ -196,7 +203,10 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         decided_at: null,
       });
 
-      const daemon = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness.deps });
+      const daemon = await startEngineDaemon({
+        ...(await allocateTestInstall(dir)),
+        deps: harness.deps,
+      });
       try {
         const pluginTok = await daemon.tokens.issue({
           surface: 'openclaw',
@@ -352,8 +362,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
       const seenCallIds: Array<string | undefined> = [];
 
       const daemon = await startEngineDaemon({
-        dataDir: dir,
-        port: 0,
+        ...(await allocateTestInstall(dir)),
         deps: {
           ...harness.deps,
           gate: {
@@ -434,8 +443,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
       let restarts = 0;
       const harness = createFakeEngineHarness({ dataDir: dir });
       const daemon = await startEngineDaemon({
-        dataDir: dir,
-        port: 0,
+        ...(await allocateTestInstall(dir)),
         deps: harness.deps,
         passkeyVerifier: createTestWebAuthnVerifier(),
         restart: () => {
@@ -530,7 +538,10 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
       }
       // Fresh daemon started after restart applies the approved raise cleanly.
       const harness2 = createFakeEngineHarness({ dataDir: dir });
-      const daemon2 = await startEngineDaemon({ dataDir: dir, port: 0, deps: harness2.deps });
+      const daemon2 = await startEngineDaemon({
+        ...(await allocateTestInstall(dir)),
+        deps: harness2.deps,
+      });
       try {
         expect(daemon2.getLimits().values.PRIVATE_MODEL_ANSWER_FLOW_CHARS).toBe(3000);
         expect(daemon2.getLimits().unapprovedRaises).toHaveLength(0);

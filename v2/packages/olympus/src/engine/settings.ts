@@ -1,6 +1,7 @@
 // Engine settings ManageExecutor (Walls 2 & 3, Amendments 11, 13, 16).
 // Every check and the write it guards happen in one serialized step; tap: 'check' writes nothing.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import {
   loadLimitsFromDataDir,
@@ -23,10 +24,26 @@ import type {
   StatusResponse,
 } from './api-types.ts';
 import type { UnsandboxedShellObservation } from './deps.ts';
-import { type PolicyStore, writeFileAtomic } from './policy.ts';
+import { commitHolderWrites, type PolicyStore } from './policy.ts';
 import { defaultInspectUnsandboxedShell, runEngineDoctor } from './service-files.ts';
 import type { TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
+
+export interface RequestSessionRenewal {
+  readonly cookie: string;
+  done: boolean;
+  renewed: boolean;
+}
+
+const sessionRenewalStore = new AsyncLocalStorage<RequestSessionRenewal>();
+
+/** Runs a route handler with an active dashboard session renewal scope so multi-holder writes include unlock.json. */
+export function runWithSessionRenewal<T>(
+  renewal: RequestSessionRenewal,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return sessionRenewalStore.run(renewal, fn);
+}
 
 const ENGINE_SETUP_OPS = new Set<ManageSetupOp['op']>([
   'open_dashboard_link',
@@ -100,10 +117,23 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
     };
   };
 
+  const renewDashboardSession = async (): Promise<void> => {
+    const renewal = sessionRenewalStore.getStore();
+    if (!renewal || renewal.done) return;
+    const chk = await deps.unlock.checkSession(renewal.cookie, true);
+    renewal.done = true;
+    renewal.renewed = chk.renewed;
+  };
+
   const executeSetup = async (op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> => {
     if (op.op === 'open_dashboard_link') {
       if (tap === 'check') return { status: 'no_tap_needed' };
-      const link = await deps.unlock.createOneTimeLink('/', false);
+      const renewal = sessionRenewalStore.getStore();
+      const link = await deps.unlock.createOneTimeLink('/', false, renewal?.cookie ?? null);
+      if (renewal && !renewal.done) {
+        renewal.done = true;
+        renewal.renewed = link.renewed;
+      }
       const dashboard_url = `http://localhost:${deps.getPort()}/?link=${encodeURIComponent(link.token)}`;
       return {
         status: 'settled',
@@ -134,6 +164,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
             ...(op.policy_prompt !== undefined ? { policy_prompt: op.policy_prompt } : {}),
             ...(op.secure_send_mode !== undefined ? { secure_send_mode: op.secure_send_mode } : {}),
           },
+          afterWrite: renewDashboardSession,
           result: {
             status: 'settled',
             outcome: {
@@ -162,6 +193,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       if (!known) {
         throw new EngineApiError('not_found', `Unknown limit "${op.limit_name}"`);
       }
+      const limitsPath = join(deps.dataDir, 'limits.yaml');
       const outcome = await deps.policy.transact<ManageExecution>(async (currentPolicy) => {
         const persisted = await loadLimitsFromDataDir(
           deps.dataDir,
@@ -197,11 +229,15 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           return {
             write: true,
             patch: { approved_limit_raises: { [entry.name]: value } },
-            afterWrite: () => writeFileAtomic(join(deps.dataDir, 'limits.yaml'), yamlBody),
+            companionWrites: [{ filePath: limitsPath, content: yamlBody }],
+            afterWrite: renewDashboardSession,
             result: settled,
           };
         }
-        await writeFileAtomic(join(deps.dataDir, 'limits.yaml'), yamlBody);
+        await commitHolderWrites(
+          [{ filePath: limitsPath, content: yamlBody }],
+          renewDashboardSession,
+        );
         return { write: false, result: settled };
       });
       if (outcome.status === 'settled') {

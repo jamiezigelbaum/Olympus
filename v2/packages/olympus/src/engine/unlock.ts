@@ -7,14 +7,7 @@ import { isIP } from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { type Schema, Validator } from '@cfworker/json-schema';
 import type { Limits } from '@olympus/memory-core';
-import {
-  type AuthenticationResponseJSON,
-  generateAuthenticationOptions,
-  generateRegistrationOptions,
-  type RegistrationResponseJSON,
-  verifyAuthenticationResponse,
-  verifyRegistrationResponse,
-} from '@simplewebauthn/server';
+import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { EngineApiError } from '../contracts.ts';
 import type {
   PasskeySummary,
@@ -59,10 +52,15 @@ export interface PasskeyVerifier {
   }): Promise<{ readonly new_counter: number }>;
 }
 
+let webAuthnModule: Promise<typeof import('@simplewebauthn/server')> | null = null;
+const loadWebAuthn = (): Promise<typeof import('@simplewebauthn/server')> =>
+  (webAuthnModule ??= import('@simplewebauthn/server'));
+
 /** Production WebAuthn verifier backed by @simplewebauthn/server (MIT). */
 export function createSimpleWebAuthnVerifier(): PasskeyVerifier {
   return {
     async verifyRegistration({ responseJson, expectedChallenge, expectedOrigin, expectedRpId }) {
+      const { verifyRegistrationResponse } = await loadWebAuthn();
       const response = JSON.parse(responseJson) as RegistrationResponseJSON;
       const res = await verifyRegistrationResponse({
         response,
@@ -88,6 +86,7 @@ export function createSimpleWebAuthnVerifier(): PasskeyVerifier {
       expectedOrigin,
       expectedRpId,
     }) {
+      const { verifyAuthenticationResponse } = await loadWebAuthn();
       const response = JSON.parse(responseJson) as AuthenticationResponseJSON;
       const res = await verifyAuthenticationResponse({
         response,
@@ -179,7 +178,8 @@ export interface UnlockManager {
   createOneTimeLink(
     targetPath: string,
     requiresFreshTouch?: boolean,
-  ): Promise<{ readonly token: string; readonly expires_at: number }>;
+    sessionCookie?: string | null,
+  ): Promise<{ readonly token: string; readonly expires_at: number; readonly renewed: boolean }>;
   redeemOneTimeLink(
     token: string,
     sessionCookie: string | null,
@@ -529,6 +529,7 @@ export async function createUnlockManager(opts: {
         const matching = state.passkeys
           .filter((p) => p.rp_id === rpId)
           .map((p) => ({ id: p.credential_id }));
+        const { generateAuthenticationOptions, generateRegistrationOptions } = await loadWebAuthn();
         const options =
           purpose === 'register'
             ? await generateRegistrationOptions({
@@ -667,7 +668,7 @@ export async function createUnlockManager(opts: {
         }
         return issueSessionWithState(state, 'phrase', sessionCookie);
       }),
-    createOneTimeLink: (targetPath, requiresFreshTouch = false) =>
+    createOneTimeLink: (targetPath, requiresFreshTouch = false, sessionCookie = null) =>
       serialize(async () => {
         const now = nowMs();
         const token = randomBytes(ENTROPY_BYTES).toString('base64url');
@@ -679,8 +680,10 @@ export async function createUnlockManager(opts: {
           expires_at,
         };
         const liveLinks = state.links.filter((l) => l.expires_at >= now);
-        await persistState({ ...state, links: [...liveLinks, entry] });
-        return { token, expires_at };
+        const chk = sessionCookie ? evaluateSession(sessionCookie, true) : null;
+        const nextSessions = chk?.renewed ? chk.nextSessions : state.sessions;
+        await persistState({ ...state, sessions: nextSessions, links: [...liveLinks, entry] });
+        return { token, expires_at, renewed: chk?.renewed ?? false };
       }),
     redeemOneTimeLink: (token, sessionCookie) =>
       serialize(async () => {

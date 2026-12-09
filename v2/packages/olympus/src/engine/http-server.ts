@@ -3,7 +3,6 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { ENGINE_DEFAULT_HOST } from '../install-defaults.ts';
 
 export const SESSION_COOKIE_NAME = 'olympus_session';
 
@@ -118,6 +117,7 @@ function readRawBody(req: IncomingMessage, maxBytes: number): Promise<string> {
 }
 
 export async function startLoopbackHttpServer(
+  host: string,
   port: number,
   handler: HttpRequestHandler,
 ): Promise<LoopbackHttpServer> {
@@ -143,7 +143,7 @@ export async function startLoopbackHttpServer(
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let url: URL;
     try {
-      url = new URL(req.url ?? '/', `http://${ENGINE_DEFAULT_HOST}`);
+      url = new URL(req.url ?? '/', `http://${host}`);
     } catch {
       sendJson(req, res, {
         status: 400,
@@ -192,7 +192,7 @@ export async function startLoopbackHttpServer(
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, ENGINE_DEFAULT_HOST, () => {
+    server.listen(port, host, () => {
       server.removeListener('error', reject);
       resolve();
     });
@@ -200,9 +200,9 @@ export async function startLoopbackHttpServer(
 
   const addr = server.address() as AddressInfo;
   return {
-    host: ENGINE_DEFAULT_HOST,
+    host,
     port: addr.port,
-    url: `http://${ENGINE_DEFAULT_HOST}:${addr.port}`,
+    url: `http://${host}:${addr.port}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));

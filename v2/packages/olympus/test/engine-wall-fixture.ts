@@ -7,7 +7,7 @@ import {
   type StatusParts,
 } from '../src/contracts.ts';
 import { startEngineDaemon, type EngineDaemonConfig } from '../src/engine/index.ts';
-import { createFakeEngineHarness } from './engine-test-helpers.ts';
+import { allocateTestInstall, createFakeEngineHarness } from './engine-test-helpers.ts';
 
 export const turn: TurnFacts = {
   session_id: 'fixture-session',
@@ -65,7 +65,7 @@ type WallOptions = {
   onQueueStart?: () => Promise<void>;
 };
 
-export function startFixture(dataDir: string, options: WallOptions = {}) {
+export async function startFixture(dataDir: string, options: WallOptions = {}) {
   const { deps } = createFakeEngineHarness({ dataDir });
   // These HTTP tests exercise no store operations. Unexpected calls to the fake fail.
   const store = {
@@ -125,9 +125,9 @@ export function startFixture(dataDir: string, options: WallOptions = {}) {
     },
   };
   const configured = options.dependencies?.(shared) ?? shared;
+  const install = await allocateTestInstall(dataDir);
   const config = {
-    dataDir,
-    port: 0,
+    ...install,
     installSignalHandlers: options.onClose !== undefined,
     restart: options.restart,
     deps: {

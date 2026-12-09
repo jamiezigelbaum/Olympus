@@ -11,7 +11,6 @@ import {
   type Store,
   type Verbs,
 } from '@olympus/memory-core';
-import { ENGINE_DEFAULT_PORT } from '../install-defaults.ts';
 import type { HealthResponse } from './api-types.ts';
 import type {
   EngineConnectorContext,
@@ -29,7 +28,8 @@ const MAX_TCP_PORT = 65_535; // number-ok: TCP port ceiling
 
 export interface EngineDaemonConfig {
   readonly dataDir: string;
-  readonly port?: number;
+  readonly host: string;
+  readonly port: number;
   readonly homeDir?: string;
   readonly engineVersion?: string;
   readonly allowedOrigins?: readonly string[];
@@ -61,14 +61,23 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   const nowMs = config.nowMs ?? Date.now;
   const startedAt = nowMs();
   const dataDir = config.dataDir;
-  if (!isAbsolute(dataDir)) {
-    throw new Error(`data folder must be an absolute path: ${dataDir}`);
+  if (typeof dataDir !== 'string' || !isAbsolute(dataDir)) {
+    throw new Error(`data folder must be an absolute path: ${String(dataDir)}`);
+  }
+  const host = config.host;
+  if (typeof host !== 'string' || !host.trim()) {
+    throw new Error(`Invalid host: ${String(host)}`);
   }
   if (config.homeDir !== undefined && !isAbsolute(config.homeDir)) {
     throw new Error(`home folder must be an absolute path: ${config.homeDir}`);
   }
-  const requestedPort = config.port ?? ENGINE_DEFAULT_PORT;
-  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > MAX_TCP_PORT) {
+  const requestedPort = config.port;
+  if (
+    typeof requestedPort !== 'number' ||
+    !Number.isInteger(requestedPort) ||
+    requestedPort < 1 ||
+    requestedPort > MAX_TCP_PORT
+  ) {
     throw new Error(`Invalid port: ${String(requestedPort)}`);
   }
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
@@ -179,7 +188,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     getHealth,
   });
 
-  server = await startLoopbackHttpServer(requestedPort, router);
+  server = await startLoopbackHttpServer(host, requestedPort, router);
   const localOrigin = `http://localhost:${server.port}`;
   if (!allowedOrigins.includes(localOrigin)) allowedOrigins.push(localOrigin);
   readyForReads = true;

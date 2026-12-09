@@ -19,6 +19,7 @@ import {
 } from '../src/engine/index.ts';
 import { createPolicyStore } from '../src/engine/policy.ts';
 import {
+  allocateTestInstall,
   createFakeEngineHarness,
   createSoftAuthenticator,
   createTestWebAuthnVerifier,
@@ -88,8 +89,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       const receivedJudgeScopes: unknown[] = [];
 
       const daemon = await startEngineDaemon({
-        dataDir: dir,
-        port: 0,
+        ...(await allocateTestInstall(dir)),
         deps: {
           ...harness.deps,
           onBackgroundScope: (scope) => receivedJudgeScopes.push(scope),
@@ -192,8 +192,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       const fixedNow = Date.UTC(2026, 11, 8, 18, 0, 0);
       const harness = createFakeEngineHarness({ dataDir: dir, unsandboxedDetected: true });
       const daemon = await startEngineDaemon({
-        dataDir: dir,
-        port: 0,
+        ...(await allocateTestInstall(dir)),
         deps: harness.deps,
         passkeyVerifier: createTestWebAuthnVerifier(),
         nowMs: () => fixedNow,
@@ -289,23 +288,26 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       // Remove test override so doctor uses defaultInspectUnsandboxedShell(homeDir).
       const { inspectUnsandboxedShell: _unused, ...depsWithoutShellOverride } = harness.deps;
 
+      const install = await allocateTestInstall(dataDir);
       await expect(
-        startEngineDaemon({ dataDir: 'relative/data', port: 0, deps: depsWithoutShellOverride }),
+        startEngineDaemon({
+          ...install,
+          dataDir: 'relative/data',
+          deps: depsWithoutShellOverride,
+        }),
       ).rejects.toThrow(/absolute/i);
       await expect(
         startEngineDaemon({
-          dataDir,
+          ...install,
           homeDir: 'relative/home',
-          port: 0,
           deps: depsWithoutShellOverride,
         }),
       ).rejects.toThrow(/absolute/i);
       await expect(resetEngineUnlock('relative/data')).rejects.toThrow(/absolute/i);
 
       const daemon = await startEngineDaemon({
-        dataDir,
+        ...install,
         homeDir: fakeHome,
-        port: 0,
         deps: depsWithoutShellOverride,
       });
       try {

@@ -3,7 +3,11 @@ import type { CredentialStore, Store, SurfaceKind } from '@olympus/memory-core';
 import { EngineApiError, type Gate, type GateEngineDeps } from '../src/contracts.ts';
 import { type EngineDaemonConfig, startEngineDaemon } from '../src/engine/index.ts';
 import type { resolveInstall } from '../src/install-defaults.ts';
-import { createFakeEngineHarness, createTestWebAuthnVerifier } from './engine-test-helpers.ts';
+import {
+  allocateTestInstall,
+  createFakeEngineHarness,
+  createTestWebAuthnVerifier,
+} from './engine-test-helpers.ts';
 import { refusingGate, turn } from './engine-wall-fixture.ts';
 
 export const origin = 'http://localhost';
@@ -85,7 +89,7 @@ export function recordMethods(target: object, part: string, calls: string[]) {
   }
 }
 
-export function startSecondStep(
+export async function startSecondStep(
   dataDir: string,
   options: {
     credentials?: CredentialStore;
@@ -107,8 +111,9 @@ export function startSecondStep(
     recordMethods(deps.statusParts, 'status', options.calls);
     recordMethods(ingest, 'ingest', options.calls);
   }
+  const install = options.install ?? (await allocateTestInstall(dataDir));
   return startEngineDaemon({
-    ...(options.install ?? { dataDir, port: 0 }),
+    ...install,
     allowedOrigins: [origin],
     passkeyVerifier: createTestWebAuthnVerifier(),
     nowMs: options.nowMs,

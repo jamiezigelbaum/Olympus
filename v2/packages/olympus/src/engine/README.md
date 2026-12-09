@@ -16,6 +16,10 @@ The benchmark launched 30 fresh Bun processes per variant after one warm-up. It 
 
 Keep the pinned `@cfworker/json-schema`. It matched Ajv on this corpus, added fewer bytes, and had lower start-up time. Ajv was used only for the comparison.
 
+## Multi-holder writes
+
+Every management operation that updates more than one holder (`limits.yaml`, `policy.json`, `unlock.json`) writes `limits.yaml` before `policy.json` and dashboard session renewal last inside one serialized step, restoring every earlier holder from its kept raw bytes (or unlinking it if it did not exist) if any later replacement fails.
+
 ## Files this lane makes
 
 All paths are resolved inside the absolute `dataDir` (or `logDir`) handed in by the entry point (`v2/packages/olympus/src/engine/main.ts` via `resolveInstall` in `v2/packages/olympus/src/install-defaults.ts`). No engine module below the entry point reads `process.env`, `homedir()`, `tmpdir()`, or `process.cwd()`.

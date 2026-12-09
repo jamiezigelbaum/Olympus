@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createPrivateReadScope, type Limits, type Store } from '@olympus/memory-core';
 import { expect, test, withTempDir } from '../../../testkit.ts';
 import { startEngineDaemon } from '../src/engine/index.ts';
-import { createFakeEngineHarness } from './engine-test-helpers.ts';
+import { allocateTestInstall, createFakeEngineHarness } from './engine-test-helpers.ts';
 
 test('must-hold: limits.yaml change reaches store, queue, model router, and connector context', async () => {
   await withTempDir('olympus-l4-limits-a8-', async (dir) => {
@@ -28,9 +28,9 @@ test('must-hold: limits.yaml change reaches store, queue, model router, and conn
       store: null,
     };
 
+    const install = await allocateTestInstall(dir);
     const daemon = await startEngineDaemon({
-      dataDir: dir,
-      port: 0,
+      ...install,
       deps: {
         ...harness.deps,
         async openStore(limits) {

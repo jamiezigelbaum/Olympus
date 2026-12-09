@@ -23,6 +23,7 @@ import {
   type HttpResponseSpec,
   SESSION_COOKIE_NAME,
 } from './http-server.ts';
+import { type RequestSessionRenewal, runWithSessionRenewal } from './settings.ts';
 import type { AuthenticatedToken, TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
 import {
@@ -438,22 +439,31 @@ export function createEngineRouter(
       }
 
       // 6. Call the row's handler with only what the rule proved.
-      const spec = await (matched.handle as (ctx: HandlerContext) => Promise<HttpResponseSpec>)({
-        rt,
-        proof,
-        params,
-        body,
-        cookie,
-        isHttps,
-      });
+      const renewal: RequestSessionRenewal | null =
+        dashboardUnlocked && cookie ? { cookie, done: false, renewed: false } : null;
+      const runHandler = () =>
+        (matched.handle as (ctx: HandlerContext) => Promise<HttpResponseSpec>)({
+          rt,
+          proof,
+          params,
+          body,
+          cookie,
+          isHttps,
+        });
+      const spec = renewal ? await runWithSessionRenewal(renewal, runHandler) : await runHandler();
 
       // 7. Renew an active dashboard session only after the request succeeded.
-      if (dashboardUnlocked && cookie && spec.status === 200 && !spec.headers?.['Set-Cookie']) {
-        const renewed = await rt.unlock.checkSession(cookie, true);
-        if (renewed.renewed) {
+      if (renewal && spec.status === 200 && !spec.headers?.['Set-Cookie']) {
+        const renewed = renewal.done
+          ? renewal.renewed
+          : (await rt.unlock.checkSession(renewal.cookie, true)).renewed;
+        if (renewed) {
           return {
             ...spec,
-            headers: { ...spec.headers, 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps) },
+            headers: {
+              ...spec.headers,
+              'Set-Cookie': sessionCookieHeader(rt, renewal.cookie, isHttps),
+            },
           };
         }
       }

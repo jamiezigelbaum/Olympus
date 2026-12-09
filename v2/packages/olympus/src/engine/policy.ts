@@ -21,11 +21,17 @@ export interface PolicyPatch {
   readonly approved_limit_raises?: ApprovedLimitRaises;
 }
 
+export interface HolderWrite {
+  readonly filePath: string;
+  readonly content: string | Uint8Array;
+}
+
 export type PolicyStep<R> =
   | { readonly write: false; readonly result: R }
   | {
       readonly write: true;
       readonly patch: PolicyPatch;
+      readonly companionWrites?: readonly HolderWrite[];
       readonly afterWrite?: (next: EnginePolicy) => Promise<void> | void;
       readonly result: R;
     };
@@ -37,21 +43,26 @@ export interface PolicyStore extends PolicyReader {
 }
 
 /** Crash-safe write: sibling temp file, fsync file, atomic rename, best-effort dir fsync. */
-export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+export async function writeFileAtomic(
+  filePath: string,
+  content: string | Uint8Array,
+): Promise<void> {
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true, mode: OWNER_DIR_MODE });
   const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   const handle = await open(tmpPath, 'wx', OWNER_FILE_MODE);
+  let opened = true;
   try {
-    await handle.writeFile(content, 'utf8');
+    await handle.writeFile(content);
     await handle.sync();
+    opened = false;
+    await handle.close();
+    await rename(tmpPath, filePath);
   } catch (err) {
-    await handle.close().catch(() => {});
+    if (opened) await handle.close().catch(() => {});
     await unlink(tmpPath).catch(() => {});
     throw err;
   }
-  await handle.close();
-  await rename(tmpPath, filePath);
   try {
     const dirHandle = await open(dir, 'r');
     try {
@@ -61,6 +72,51 @@ export async function writeFileAtomic(filePath: string, content: string): Promis
     }
   } catch {
     // Platforms disallowing directory fsync still guarantee file data + atomic rename.
+  }
+}
+
+async function readFileOrNull(filePath: string): Promise<Buffer | null> {
+  try {
+    return await readFile(filePath);
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+async function restoreFile(filePath: string, previous: Buffer | null): Promise<void> {
+  if (previous === null) {
+    await unlink(filePath).catch((err) => {
+      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    });
+    return;
+  }
+  await writeFileAtomic(filePath, previous);
+}
+
+/** Replaces multiple holder files all-or-nothing, restoring earlier holders from kept bytes on failure. */
+export async function commitHolderWrites(
+  writes: readonly HolderWrite[],
+  finalize?: () => Promise<void>,
+): Promise<void> {
+  const snapshots: Array<{ readonly filePath: string; readonly previous: Buffer | null }> = [];
+  for (const w of writes) {
+    snapshots.push({ filePath: w.filePath, previous: await readFileOrNull(w.filePath) });
+  }
+  const written: Array<{ readonly filePath: string; readonly previous: Buffer | null }> = [];
+  try {
+    for (let i = 0; i < writes.length; i += 1) {
+      const w = writes[i]!;
+      await writeFileAtomic(w.filePath, w.content);
+      written.push(snapshots[i]!);
+    }
+    if (finalize) await finalize();
+  } catch (err) {
+    for (let i = written.length - 1; i >= 0; i -= 1) {
+      const s = written[i]!;
+      await restoreFile(s.filePath, s.previous).catch(() => {});
+    }
+    throw err;
   }
 }
 
@@ -211,9 +267,19 @@ export async function createPolicyStore(
         const step = await fn(current);
         if (!step.write) return step.result;
         const next = applyPatch(current, step.patch, nowMs(), filePath);
-        await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+        const writes: HolderWrite[] = [
+          ...(step.companionWrites ?? []),
+          { filePath, content: `${JSON.stringify(next, null, 2)}\n` },
+        ];
+        await commitHolderWrites(
+          writes,
+          step.afterWrite
+            ? async () => {
+                await step.afterWrite!(next);
+              }
+            : undefined,
+        );
         current = next;
-        if (step.afterWrite) await step.afterWrite(next);
         return step.result;
       }),
   };
