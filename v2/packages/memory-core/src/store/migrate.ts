@@ -12,6 +12,7 @@ const MIGRATION_FILES = [
   '0003_aliases_and_originals.sql',
   '0004_active_index_and_people_keys.sql',
   '0005_mixed_unit_chunks.sql',
+  '0006_vectors_rechunk_owner.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 

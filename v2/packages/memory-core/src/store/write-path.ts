@@ -30,7 +30,6 @@ import {
 } from './chunks.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { hasOriginalsTable, hashItemId, originalKindFromRaw, sha256Text } from './helpers.ts';
-import { createVectorOps, type VectorOps } from './vectors.ts';
 import {
   propagateParentChanges,
   resolveChildFields,
@@ -90,7 +89,6 @@ function writeItemContent(
   db: SqliteDatabase,
   secretScreen: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'upsert' | 'extract' | 'import_settled' }>,
-  vectorOps: VectorOps,
 ): UpsertItemResult {
   const now = Date.now();
   const isExt = cmd.kind === 'extract';
@@ -129,7 +127,7 @@ function writeItemContent(
     ex.source === u.source &&
     ex.part === (u.part ?? 'default')
   ) {
-    return writeEditExisting(db, secretScreen, ex, u, now, vectorOps);
+    return writeEditExisting(db, secretScreen, ex, u, now);
   }
 
   const pick = <T>(v: T | undefined, fb: T): T => (v !== undefined ? v : fb);
@@ -426,23 +424,23 @@ function writeItemContent(
   };
 
   if (status !== 'live' || resolved.tier === LEVEL_SECRET) {
-    const purged = purgeDerivedForItems(db, [itemId], vectorOps);
+    const purged = purgeDerivedForItems(db, [itemId]);
     purgedDerived =
       purged.hadChunks || Boolean(cmd.input.chunks?.length) || resolved.tier === LEVEL_SECRET;
     for (const sha of purged.released) releasedSet.add(sha);
   } else if (cmd.input.chunks !== undefined) {
     if (bodyChanged && ex) {
-      const del = deleteChunksForMembers(db, [itemId], vectorOps);
+      const del = deleteChunksForMembers(db, [itemId]);
       for (const sha of del.released) releasedSet.add(sha);
     }
-    const writeRes = writeChunksForItem(db, anchor, cmd.input.chunks, now, vectorOps);
+    const writeRes = writeChunksForItem(db, anchor, cmd.input.chunks, now);
     if (!writeRes.applied) {
       throw new Error(`Chunk write refused: ${writeRes.reason ?? 'member_not_eligible'}`);
     }
     for (const sha of writeRes.released) releasedSet.add(sha);
     chunksReplaced = true;
   } else if (bodyChanged && ex) {
-    const del = deleteChunksForMembers(db, [itemId], vectorOps);
+    const del = deleteChunksForMembers(db, [itemId]);
     purgedDerived = del.hadChunks;
     for (const sha of del.released) releasedSet.add(sha);
   }
@@ -455,7 +453,7 @@ function writeItemContent(
       u?.folder_ids !== undefined ||
       inh.followsFolders === 1)
   ) {
-    propagateParentChanges(db, itemId, inh.convId, folderIds, now, vectorOps);
+    propagateParentChanges(db, itemId, inh.convId, folderIds, now);
   }
 
   return {
@@ -475,50 +473,43 @@ function writeItemContent(
   };
 }
 
-/** Single internal write transaction entry point (freeze review A.6). Updates vector engine only after commit. */
+/** Single internal write transaction entry point (freeze review A.6). */
 export function runItemWrite(
   db: SqliteDatabase,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'upsert' | 'extract' | 'import_settled' }>,
-  onVec?: (ops: VectorOps) => void,
   afterWrite?: () => void,
 ): UpsertItemResult;
 export function runItemWrite(
   db: SqliteDatabase,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'verdict' }>,
-  onVec?: (ops: VectorOps) => void,
   afterWrite?: () => void,
 ): RecordJudgeVerdictResult;
 export function runItemWrite(
   db: SqliteDatabase,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'replace_chunks' }>,
-  onVec?: (ops: VectorOps) => void,
   afterWrite?: () => void,
 ): ReplaceChunksResult;
 export function runItemWrite(
   db: SqliteDatabase,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'rescreen' }>,
-  onVec?: (ops: VectorOps) => void,
   afterWrite?: () => void,
 ): RescreenItemResult;
 export function runItemWrite(
   db: SqliteDatabase,
   secretScreen: SecretScreen,
   cmd: ItemWriteCommand,
-  onVec?: (ops: VectorOps) => void,
   afterWrite?: () => void,
 ): UpsertItemResult | RecordJudgeVerdictResult | ReplaceChunksResult | RescreenItemResult {
-  const vectorOps = createVectorOps();
   const result = db.transaction(() => {
     if (cmd.kind === 'verdict') return handleVerdict(db, cmd.input);
-    if (cmd.kind === 'replace_chunks') return handleReplaceChunks(db, cmd.input, vectorOps);
-    if (cmd.kind === 'rescreen') return handleRescreen(db, secretScreen, cmd.itemId, vectorOps);
-    return writeItemContent(db, secretScreen, cmd, vectorOps);
+    if (cmd.kind === 'replace_chunks') return handleReplaceChunks(db, cmd.input);
+    if (cmd.kind === 'rescreen') return handleRescreen(db, secretScreen, cmd.itemId);
+    return writeItemContent(db, secretScreen, cmd);
   })();
-  onVec?.(vectorOps);
   afterWrite?.();
   return result;
 }

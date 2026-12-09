@@ -16,7 +16,6 @@ import {
 import type { SqliteDatabase } from './driver.ts';
 import { mapIdentity } from './helpers.ts';
 import { recomputeByWhere, targetSelector } from './rules.ts';
-import { createVectorOps, type VectorOps } from './vectors.ts';
 
 const TIER_RANK_ORDER: readonly (Level | null)[] = [
   LEVEL_PRIVATE,
@@ -232,23 +231,17 @@ function mergePersonRules(
   }
 }
 
-export interface JoinPeopleOutcome {
-  readonly result: JoinPeopleResult;
-  readonly vectorOps: VectorOps;
-}
-
 export function applyJoinPeople(
   db: SqliteDatabase,
   fromPersonId: string,
   intoPersonId: string,
   _reason: string,
-): JoinPeopleOutcome {
-  const vectorOps = createVectorOps();
+): JoinPeopleResult {
   if (fromPersonId === intoPersonId) {
-    return { result: { status: 'same' }, vectorOps };
+    return { status: 'same' };
   }
   const now = Date.now();
-  const result = db.transaction<JoinPeopleResult>(() => {
+  return db.transaction<JoinPeopleResult>(() => {
     const getPerson = db.prepare(
       'SELECT id, is_owner, is_exchanged FROM people WHERE id = ?',
       'join_p_get',
@@ -322,8 +315,7 @@ export function applyJoinPeople(
     db.prepare('DELETE FROM people WHERE id = ?', 'join_p_del_from').run(fromPersonId);
 
     const sel = targetSelector('person', intoPersonId);
-    const affected = recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
+    const affected = recomputeByWhere(db, sel.sql, sel.params, now);
     return { status: 'joined', affected_item_count: affected };
   })();
-  return { result, vectorOps };
 }

@@ -44,7 +44,6 @@ import {
   sqlMaxLevelForScope,
 } from './helpers.ts';
 import { createStoreSearchReaders } from './reads-search.ts';
-import type { ExactFloat32VectorIndex } from './vectors.ts';
 
 const SCOPED_ITEM_SELECT =
   'SELECT i.id, i.account_id, i.source, i.part, i.external_id, i.parent_item_id, ' +
@@ -117,13 +116,9 @@ function hydrate(
   });
 }
 
-export function createStoreReaders(
-  db: SqliteDatabase,
-  limits: Limits,
-  vectors: ExactFloat32VectorIndex,
-) {
+export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
   return {
-    ...createStoreSearchReaders(db, limits, vectors),
+    ...createStoreSearchReaders(db, limits),
 
     async getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null> {
       assertMintedReadScope(scope);

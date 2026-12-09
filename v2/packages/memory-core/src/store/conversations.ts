@@ -7,16 +7,10 @@ import { deleteChunksForMembers } from './chunks.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { parseJsonObject } from './helpers.ts';
 import { queryItemDescendants, recomputeConversationSubtree } from './rules.ts';
-import { createVectorOps, type VectorOps } from './vectors.ts';
 
 export interface ResolvedConversation {
   readonly conversation: Conversation;
   readonly viaAlias: boolean;
-}
-
-export interface UpsertConversationOutcome {
-  readonly conversation: Conversation;
-  readonly vectorOps: VectorOps;
 }
 
 const ALIAS_TABLE_DBS = new WeakSet<SqliteDatabase>();
@@ -134,7 +128,6 @@ function moveItemsToConversation(
   stayId: string,
   goId: string,
   now: number,
-  vectorOps: VectorOps,
 ): void {
   const direct = db
     .prepare('SELECT id FROM items WHERE conversation_id = ?', 'conv_join_items')
@@ -153,7 +146,7 @@ function moveItemsToConversation(
     }
   }
 
-  deleteChunksForMembers(db, [...movedIds], vectorOps);
+  deleteChunksForMembers(db, [...movedIds]);
   const updItem = db.prepare(
     'UPDATE items SET conversation_id = ?, updated_at = ? WHERE id = ?',
     'conv_join_move_item',
@@ -168,7 +161,6 @@ function joinConversationInto(
   stay: Conversation,
   go: Conversation,
   now: number,
-  vectorOps: VectorOps,
 ): Conversation {
   let nextParent = stay.parent_conversation_id;
   if (stay.parent_conversation_id === go.id) {
@@ -184,7 +176,7 @@ function joinConversationInto(
   ).run(stay.id, go.id, stay.id);
 
   mergeConversationRules(db, stay.id, go.id, now);
-  moveItemsToConversation(db, stay.id, go.id, now, vectorOps);
+  moveItemsToConversation(db, stay.id, go.id, now);
 
   let nextLastItemAt = stay.last_item_at;
   if (go.last_item_at !== null) {
@@ -228,10 +220,9 @@ function joinConversationInto(
 export function applyUpsertConversation(
   db: SqliteDatabase,
   input: UpsertConversationInput,
-): UpsertConversationOutcome {
+): Conversation {
   const now = Date.now();
-  const vectorOps = createVectorOps();
-  const conversation = db.transaction(() => {
+  return db.transaction(() => {
     const aliases = [...new Set(input.alias_external_ids ?? [])];
     if (aliases.includes(input.external_id)) {
       throw new Error(`Conversation alias cannot equal external_id: ${input.external_id}`);
@@ -315,10 +306,10 @@ export function applyUpsertConversation(
 
     const joined = [...toJoinById.values()];
     for (const go of joined) {
-      stay = joinConversationInto(db, stay, go, now, vectorOps);
+      stay = joinConversationInto(db, stay, go, now);
     }
     if (joined.length > 0) {
-      recomputeConversationSubtree(db, stay.id, now, vectorOps);
+      recomputeConversationSubtree(db, stay.id, now);
     }
 
     if (aliases.length > 0 && hasAliasTable(db)) {
@@ -337,6 +328,4 @@ export function applyUpsertConversation(
       .prepare('SELECT * FROM conversations WHERE id = ?', 'conv_get_final')
       .get<Conversation>(stay.id)!;
   })();
-
-  return { conversation, vectorOps };
 }
