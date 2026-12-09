@@ -2,19 +2,47 @@
 // Drives a connector exclusively through a scripted context (zero network calls).
 
 import { describe, expect, test } from '../../../testkit.ts';
+import { checkLocalRelPath, localRelInside } from '../src/connectors/local-path.ts';
 import { DEFAULT_LIMITS, type LimitName, type Limits } from '../src/limits.ts';
 import type {
   AuthCompleteInput,
   Connector,
   ConnectorContext,
+  ConnectorHelperRunResult,
   ConnectorHttpRequest,
   ConnectorHttpResponse,
+  ConnectorLocal,
+  ConnectorLocalListResult,
+  ConnectorLocalReadResult,
+  ConnectorLocalRemoveResult,
   ConnectorSpendInput,
   ConnectorSyncResult,
   CustomSessionContext,
   CustomSessionStore,
   NormalizedBatch,
+  SourceLocalSpec,
 } from '../src/contracts/connector.ts';
+
+export interface ScriptedConnectorLocalHandler {
+  readonly list?: (rel: string) => ConnectorLocalListResult | Promise<ConnectorLocalListResult>;
+  readonly read?: (rel: string) => ConnectorLocalReadResult | Promise<ConnectorLocalReadResult>;
+  readonly remove?: (
+    rel: string,
+  ) => ConnectorLocalRemoveResult | Promise<ConnectorLocalRemoveResult>;
+  readonly run?: (action: string) => ConnectorHelperRunResult | Promise<ConnectorHelperRunResult>;
+}
+
+export type ScriptedConnectorLocalCall =
+  | { readonly kind: 'list'; readonly arg: string }
+  | { readonly kind: 'read'; readonly arg: string }
+  | { readonly kind: 'remove'; readonly arg: string }
+  | { readonly kind: 'run'; readonly arg: string };
+
+const LOCAL_CALL_EMIT_COUNTS = new WeakMap<ScriptedConnectorContextHandle, number[]>();
+
+function isFileUrl(url: string): boolean {
+  return /^\s*file:/i.test(url);
+}
 
 export interface ScriptedConnectorOptions {
   readonly accountId?: string;
@@ -32,6 +60,9 @@ export interface ScriptedConnectorOptions {
     req: ConnectorHttpRequest,
     callIndex: number,
   ) => ConnectorHttpResponse | Promise<ConnectorHttpResponse>;
+  /** When set (descriptor declares `local`), `ctx.local` is provided; otherwise undefined. */
+  readonly local?: SourceLocalSpec;
+  readonly localHandler?: ScriptedConnectorLocalHandler;
 }
 
 export interface ScriptedConnectorContextHandle {
@@ -40,6 +71,7 @@ export interface ScriptedConnectorContextHandle {
   readonly committedCursors: Readonly<Record<string, unknown>>[];
   readonly spendRecords: ConnectorSpendInput[];
   readonly httpCalls: ConnectorHttpRequest[];
+  readonly localCalls: ScriptedConnectorLocalCall[];
   readonly sessionData?: Map<string, string>;
 }
 
@@ -51,6 +83,8 @@ export function createScriptedConnectorContext(
   const committedCursors: Readonly<Record<string, unknown>>[] = [];
   const spendRecords: ConnectorSpendInput[] = [];
   const httpCalls: ConnectorHttpRequest[] = [];
+  const localCalls: ScriptedConnectorLocalCall[] = [];
+  const localCallEmitCounts: number[] = [];
   let currentCursor: Readonly<Record<string, unknown>> = options.initialCursor ?? {};
   const knownIds = options.knownExternalIds ?? new Set<string>();
   const ac = new AbortController();
@@ -76,6 +110,64 @@ export function createScriptedConnectorContext(
     };
   }
 
+  let local: ConnectorLocal | undefined;
+  if (options.local) {
+    const handover = options.local.handover;
+    const handler = options.localHandler;
+    const recordLocal = (call: ScriptedConnectorLocalCall): void => {
+      localCalls.push(call);
+      localCallEmitCounts.push(emittedBatches.length);
+    };
+    local = {
+      async list(rel: string): Promise<ConnectorLocalListResult> {
+        recordLocal({ kind: 'list', arg: rel });
+        const reason = checkLocalRelPath(rel, true);
+        if (reason !== null) {
+          return { outcome: 'item_bad', message: reason };
+        }
+        if (!handler?.list) {
+          return { outcome: 'item_bad', message: 'no local list handler configured' };
+        }
+        return await handler.list(rel);
+      },
+      async read(rel: string): Promise<ConnectorLocalReadResult> {
+        recordLocal({ kind: 'read', arg: rel });
+        const reason = checkLocalRelPath(rel, false);
+        if (reason !== null) {
+          return { outcome: 'item_bad', message: reason };
+        }
+        if (!handler?.read) {
+          return { outcome: 'item_bad', message: 'no local read handler configured' };
+        }
+        return await handler.read(rel);
+      },
+      async remove(rel: string): Promise<ConnectorLocalRemoveResult> {
+        recordLocal({ kind: 'remove', arg: rel });
+        const reason = checkLocalRelPath(rel, false);
+        if (reason !== null) {
+          return { outcome: 'item_bad', message: reason };
+        }
+        if (!localRelInside(rel, handover)) {
+          return {
+            outcome: 'item_bad',
+            message: `local path "${rel}" is outside handover "${handover}"`,
+          };
+        }
+        if (!handler?.remove) {
+          return { outcome: 'item_bad', message: 'no local remove handler configured' };
+        }
+        return await handler.remove(rel);
+      },
+      async run(action: string): Promise<ConnectorHelperRunResult> {
+        recordLocal({ kind: 'run', arg: action });
+        if (!handler?.run) {
+          return { outcome: 'item_bad', message: 'no local run handler configured' };
+        }
+        return await handler.run(action);
+      },
+    };
+  }
+
   const limits: Limits = options.limits
     ? Object.isFrozen(options.limits)
       ? options.limits
@@ -92,6 +184,13 @@ export function createScriptedConnectorContext(
     async http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse> {
       const index = httpCalls.length;
       httpCalls.push(req);
+      if (isFileUrl(req.url)) {
+        return {
+          outcome: 'item_bad',
+          status: 0,
+          message: 'file: addresses are not allowed on ctx.http',
+        };
+      }
       if (options.httpHandler) {
         return await options.httpHandler(req, index);
       }
@@ -120,16 +219,20 @@ export function createScriptedConnectorContext(
       spendRecords.push(entry);
     },
     ...(sessionStore ? { sessionStore } : {}),
+    ...(local ? { local } : {}),
   };
 
-  return {
+  const handle: ScriptedConnectorContextHandle = {
     ctx: ctxBase,
     emittedBatches,
     committedCursors,
     spendRecords,
     httpCalls,
+    localCalls,
     ...(sessionData ? { sessionData } : {}),
   };
+  LOCAL_CALL_EMIT_COUNTS.set(handle, localCallEmitCounts);
+  return handle;
 }
 
 export type ScriptedConnectorContextBuilder = (
@@ -191,6 +294,7 @@ export async function verifyConnectorFollowsChangedLimit(
     ...baseChangedOpts,
     partId: baseChangedOpts.partId ?? partId,
     includeSessionStore: isCustom,
+    ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
     limits: changedLimits,
   });
 
@@ -231,6 +335,7 @@ export async function verifyConnectorFollowsChangedLimit(
     ...baseDefaultOpts,
     partId: baseDefaultOpts.partId ?? partId,
     includeSessionStore: isCustom,
+    ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
     limits: Object.freeze({ ...DEFAULT_LIMITS }),
   });
   expect(defaultHandle.ctx.limits[limitName]).toBe(defaultValue);
@@ -247,11 +352,43 @@ export async function verifyConnectorFollowsChangedLimit(
       changedRes.items_emitted !== defaultRes.items_emitted ||
       changedRes.outcome !== defaultRes.outcome ||
       changedHandle.httpCalls.length !== defaultHandle.httpCalls.length ||
+      changedHandle.localCalls.length !== defaultHandle.localCalls.length ||
       changedHandle.emittedBatches.length !== defaultHandle.emittedBatches.length ||
       changedHandle.spendRecords.length !== defaultHandle.spendRecords.length ||
       JSON.stringify(changedHandle.committedCursors) !==
         JSON.stringify(defaultHandle.committedCursors);
     expect(behaviourChanged).toBe(true);
+  }
+}
+
+function assertHandoverReadsRemovedAfterEmit(
+  handle: ScriptedConnectorContextHandle,
+  handover: string,
+): void {
+  const emitCounts = LOCAL_CALL_EMIT_COUNTS.get(handle) ?? [];
+  const handoverReads: {
+    readonly arg: string;
+    readonly idx: number;
+    readonly emitCount: number;
+  }[] = [];
+  for (let i = 0; i < handle.localCalls.length; i += 1) {
+    const call = handle.localCalls[i]!;
+    if (call.kind === 'read' && localRelInside(call.arg, handover)) {
+      handoverReads.push({ arg: call.arg, idx: i, emitCount: emitCounts[i] ?? 0 });
+    }
+  }
+  if (handoverReads.length === 0 || handle.emittedBatches.length === 0) {
+    return;
+  }
+  for (const read of handoverReads) {
+    const removedAfterEmit = handle.localCalls.some((call, idx) => {
+      if (call.kind !== 'remove' || call.arg !== read.arg || idx <= read.idx) {
+        return false;
+      }
+      const removeEmitCount = emitCounts[idx] ?? 0;
+      return removeEmitCount > read.emitCount;
+    });
+    expect(removedAfterEmit).toBe(true);
   }
 }
 
@@ -267,6 +404,11 @@ export function runConnectorConformance(
       expect(d.displayName.length).toBeGreaterThan(0);
       expect(d.logoSvg.length).toBeGreaterThan(0);
       expect(d.parts.length).toBeGreaterThan(0);
+
+      if (d.local) {
+        expect(d.local.helper.trim().length).toBeGreaterThan(0);
+        expect(checkLocalRelPath(d.local.handover, false)).toBeNull();
+      }
 
       if (d.auth.kind === 'custom_session') {
         expect(connector.session).toBeDefined();
@@ -295,6 +437,7 @@ export function runConnectorConformance(
       const handle = createScriptedConnectorContext(connector.descriptor.sourceId, {
         ...script,
         includeSessionStore: isCustom,
+        ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
       });
 
       expect('getCredential' in handle.ctx).toBe(false);
@@ -302,6 +445,12 @@ export function runConnectorConformance(
       expect('saveCursor' in handle.ctx).toBe(false);
       if (!isCustom) {
         expect('sessionStore' in handle.ctx).toBe(false);
+      }
+      if (connector.descriptor.local) {
+        expect(handle.ctx.local).toBeDefined();
+      } else {
+        expect('local' in handle.ctx).toBe(false);
+        expect(handle.ctx.local).toBeUndefined();
       }
 
       if (isCustom) {
@@ -332,6 +481,7 @@ export function runConnectorConformance(
         ...script,
         partId,
         includeSessionStore: isCustom,
+        ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
       });
 
       const result = await connector.sync(handle.ctx);
@@ -339,6 +489,16 @@ export function runConnectorConformance(
       const totalEmitted = handle.emittedBatches.reduce((sum, b) => sum + b.items.length, 0);
       expect(result.items_emitted).toBe(totalEmitted);
       expect(totalEmitted).toBeGreaterThanOrEqual(script?.expectedMinItems ?? 1);
+      if (result.items_skipped !== undefined) {
+        expect(typeof result.items_skipped).toBe('number');
+        expect(Number.isInteger(result.items_skipped)).toBe(true);
+        expect(result.items_skipped).toBeGreaterThanOrEqual(0);
+      }
+      expect(handle.httpCalls.some((c) => isFileUrl(c.url))).toBe(false);
+      if (connector.descriptor.local) {
+        expect(handle.localCalls.length).toBeGreaterThan(0);
+        assertHandoverReadsRemovedAfterEmit(handle, connector.descriptor.local.handover);
+      }
 
       // If the connector emitted a cursor, verify getCursor() reflects the last emitted batch cursor.
       if (handle.committedCursors.length > 0) {
@@ -355,6 +515,7 @@ export function runConnectorConformance(
         ...script,
         partId,
         includeSessionStore: isCustom,
+        ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
       });
 
       await connector.sync(handle.ctx);
@@ -380,6 +541,7 @@ export function runConnectorConformance(
         ...script,
         partId,
         includeSessionStore: isCustom,
+        ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
         httpHandler: () => ({ outcome: 'auth_expired', status: 401, message: 'token expired' }),
       });
       const expiredRes = await connector.sync(expiredHandle.ctx);
@@ -395,6 +557,7 @@ export function runConnectorConformance(
         ...script,
         partId,
         includeSessionStore: isCustom,
+        ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
         httpHandler: () => ({
           outcome: 'rate_limited',
           status: 429,
@@ -416,6 +579,7 @@ export function runConnectorConformance(
           ...tombstoneScript,
           partId: tombstoneScript.partId ?? partId,
           includeSessionStore: isCustom,
+          ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
         });
         const tombRes = await connector.sync(tombHandle.ctx);
         expect(tombRes.outcome).toBe('ok');
@@ -429,6 +593,100 @@ export function runConnectorConformance(
     test('A8: context built with a changed limit row shows it to the connector and behaviour follows it', async () => {
       const harness = await makeConnector();
       await verifyConnectorFollowsChangedLimit(harness);
+    });
+
+    test('A17: scripted local guards paths and hand-over removes; scripted http refuses file: addresses', async () => {
+      const { connector } = await makeConnector();
+      const handover = connector.descriptor.local?.handover ?? 'spool';
+      const spec: SourceLocalSpec = connector.descriptor.local ?? {
+        helper: 'synthetic-helper',
+        handover,
+      };
+
+      // 1. No handler on a local descriptor -> every call returns item_bad.
+      const bareHandle = createScriptedConnectorContext(connector.descriptor.sourceId, {
+        local: spec,
+      });
+      expect((await bareHandle.ctx.local!.list('')).outcome).toBe('item_bad');
+      expect((await bareHandle.ctx.local!.read(`${handover}/a.jsonl`)).outcome).toBe('item_bad');
+      expect((await bareHandle.ctx.local!.remove(`${handover}/a.jsonl`)).outcome).toBe('item_bad');
+      expect((await bareHandle.ctx.local!.run('pair')).outcome).toBe('item_bad');
+
+      // 2. Bad paths refused before the handler is called; empty string valid for list only.
+      let handlerCalls = 0;
+      const guardedHandle = createScriptedConnectorContext(connector.descriptor.sourceId, {
+        local: spec,
+        localHandler: {
+          list: () => {
+            handlerCalls += 1;
+            return { outcome: 'ok', entries: [] };
+          },
+          read: () => {
+            handlerCalls += 1;
+            return { outcome: 'ok', bytes: new Uint8Array(), modified_ms: 0 };
+          },
+          remove: () => {
+            handlerCalls += 1;
+            return { outcome: 'ok', removed: true };
+          },
+          run: () => {
+            handlerCalls += 1;
+            return { outcome: 'ok', exit_code: 0, output: '' };
+          },
+        },
+        httpHandler: () => {
+          handlerCalls += 1;
+          return { outcome: 'ok', status: 200, headers: {}, bodyText: '{}' };
+        },
+      });
+
+      const badPaths = [
+        '/abs',
+        '/',
+        'a/',
+        'a//b',
+        '.',
+        './a',
+        'a/.',
+        'a/./b',
+        '..',
+        '../a',
+        'a/..',
+        'a/../b',
+        'a\\b',
+        '\\a',
+        'a\0b',
+        '\0',
+      ];
+      for (const bad of badPaths) {
+        expect((await guardedHandle.ctx.local!.list(bad)).outcome).toBe('item_bad');
+        expect((await guardedHandle.ctx.local!.read(bad)).outcome).toBe('item_bad');
+        expect((await guardedHandle.ctx.local!.remove(bad)).outcome).toBe('item_bad');
+      }
+      expect((await guardedHandle.ctx.local!.read('')).outcome).toBe('item_bad');
+      expect((await guardedHandle.ctx.local!.remove('')).outcome).toBe('item_bad');
+
+      // 3. remove refuses handover itself, a file beside it, and <handover>x/a without calling handler.
+      expect((await guardedHandle.ctx.local!.remove(handover)).outcome).toBe('item_bad');
+      expect((await guardedHandle.ctx.local!.remove('beside.txt')).outcome).toBe('item_bad');
+      expect((await guardedHandle.ctx.local!.remove(`${handover}x/a`)).outcome).toBe('item_bad');
+
+      // 4. http refuses file: addresses without calling handler.
+      expect(
+        (await guardedHandle.ctx.http({ method: 'GET', url: 'file:///tmp/secret' })).outcome,
+      ).toBe('item_bad');
+      expect(
+        (await guardedHandle.ctx.http({ method: 'POST', url: 'FILE:///tmp/unlink' })).outcome,
+      ).toBe('item_bad');
+
+      expect(handlerCalls).toBe(0);
+
+      // 5. Valid empty string for list and valid file inside handover for remove invoke handler.
+      expect((await guardedHandle.ctx.local!.list('')).outcome).toBe('ok');
+      expect((await guardedHandle.ctx.local!.remove(`${handover}/batch-001.jsonl`)).outcome).toBe(
+        'ok',
+      );
+      expect(handlerCalls).toBe(2);
     });
   });
 }

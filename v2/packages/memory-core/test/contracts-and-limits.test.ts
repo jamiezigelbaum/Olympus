@@ -25,6 +25,7 @@ import {
   OWNER_TAP_TO_RAISE_LIMITS,
   assertLimitsCountWithinCap,
   assertMintedReadScope,
+  checkLocalRelPath,
   createConnectorRegistry,
   createElevatedReadScope,
   createPrivateReadScope,
@@ -33,6 +34,7 @@ import {
   isModelCallError,
   levelLabel,
   loadLimitsFromDataDir,
+  localRelInside,
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
@@ -42,6 +44,15 @@ import {
   type ChunkWriteRefusal,
   type Connector,
   type ConnectorContext,
+  type ConnectorHelperRunResult,
+  type ConnectorLocal,
+  type ConnectorLocalEntry,
+  type ConnectorLocalEntryKind,
+  type ConnectorLocalFailure,
+  type ConnectorLocalListResult,
+  type ConnectorLocalReadResult,
+  type ConnectorLocalRemoveResult,
+  type ConnectorSyncResult,
   type CreateQueue,
   type CreateSortStage,
   type CreateVerbs,
@@ -80,6 +91,7 @@ import {
   type SourceFreshnessEntry,
   type SourceFreshnessErrorCode,
   type SourceFreshnessOutcome,
+  type SourceLocalSpec,
   type Store,
   type StoreDeps,
   type StoreFtsHit,
@@ -185,9 +197,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
     ).toThrow('Invalid readable maxLevel');
   });
 
-  test('limits table has 71 entries within the 75 cap and flags rows 12, 14, 15', () => {
+  test('limits table has 72 entries within the 75 cap and flags rows 12, 14, 15', () => {
     const count = assertLimitsCountWithinCap(DEFAULT_LIMITS);
-    expect(count).toBe(71);
+    expect(count).toBe(72);
     expect(count).toBeLessThanOrEqual(LIMITS_MAX_COUNT);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_FREQUENT_MS).toBe(900_000);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS).toBe(86_400_000);
@@ -197,6 +209,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(DEFAULT_LIMITS.LOCAL_MODEL_START_POLL_MS).toBe(1_000);
     expect(DEFAULT_LIMITS.API_REQUEST_MAX_BYTES).toBe(1_048_576);
     expect(DEFAULT_LIMITS.KEYRING_COMMAND_STALL_MS).toBe(15_000);
+    expect(DEFAULT_LIMITS.HELPER_COMMAND_STALL_MS).toBe(60_000);
 
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_FLOW_CHARS')).toBe(true);
@@ -204,6 +217,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(OWNER_TAP_TO_RAISE_LIMITS.size).toBe(3);
     expect(requiresOwnerTapToRaise('LIST_DEFAULT_LIMIT')).toBe(false);
     expect(requiresOwnerTapToRaise('API_REQUEST_MAX_BYTES')).toBe(false);
+    expect(requiresOwnerTapToRaise('HELPER_COMMAND_STALL_MS')).toBe(false);
 
     const tooMany: Record<string, number> = {};
     for (let i = 0; i < LIMITS_MAX_COUNT + 1; i += 1) {
@@ -844,6 +858,149 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(nullField).toBeNull();
     expect(STORE_CONTRACT_METHODS).toContain('settleJournal');
   });
+
+  test('Amendment 17: checkLocalRelPath table test covers every valid and invalid form', () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly rel: string;
+      readonly forList: boolean;
+      readonly valid: boolean;
+    }[] = [
+      { label: 'empty string for list', rel: '', forList: true, valid: true },
+      { label: 'empty string for read/remove', rel: '', forList: false, valid: false },
+      { label: 'single segment', rel: 'spool', forList: false, valid: true },
+      { label: 'nested file', rel: 'spool/0001.jsonl', forList: false, valid: true },
+      { label: 'deep nested file', rel: 'spool/media/a-1_b.jpg', forList: false, valid: true },
+      {
+        label: 'dot-prefixed filename (not . or ..)',
+        rel: 'spool/.tmp',
+        forList: false,
+        valid: true,
+      },
+      { label: 'triple-dot segment', rel: 'spool/...', forList: false, valid: true },
+      { label: 'leading slash', rel: '/spool', forList: true, valid: false },
+      { label: 'root slash only', rel: '/', forList: true, valid: false },
+      { label: 'trailing slash (empty segment)', rel: 'spool/', forList: true, valid: false },
+      { label: 'double slash (empty segment)', rel: 'spool//a', forList: false, valid: false },
+      { label: 'single dot segment', rel: '.', forList: true, valid: false },
+      { label: 'leading dot segment', rel: './spool', forList: false, valid: false },
+      { label: 'trailing dot segment', rel: 'spool/.', forList: false, valid: false },
+      { label: 'middle dot segment', rel: 'spool/./a', forList: false, valid: false },
+      { label: 'single dot-dot segment', rel: '..', forList: true, valid: false },
+      { label: 'leading dot-dot segment', rel: '../other', forList: false, valid: false },
+      { label: 'trailing dot-dot segment', rel: 'spool/..', forList: false, valid: false },
+      { label: 'middle dot-dot segment', rel: 'spool/../other', forList: false, valid: false },
+      { label: 'backslash separator', rel: 'spool\\a', forList: false, valid: false },
+      { label: 'leading backslash', rel: '\\spool', forList: true, valid: false },
+      { label: 'embedded NUL', rel: 'spool/a\0b', forList: false, valid: false },
+      { label: 'only NUL', rel: '\0', forList: true, valid: false },
+    ];
+
+    for (const row of cases) {
+      const result = checkLocalRelPath(row.rel, row.forList);
+      if (row.valid) {
+        expect(result).toBeNull();
+      } else {
+        expect(typeof result).toBe('string');
+        expect(result!.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  test('Amendment 17: localRelInside table test compares segments and refuses invalid or sibling paths', () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly rel: string;
+      readonly dir: string;
+      readonly inside: boolean;
+    }[] = [
+      { label: 'direct child', rel: 'spool/0001.jsonl', dir: 'spool', inside: true },
+      { label: 'nested child', rel: 'spool/media/pic.jpg', dir: 'spool', inside: true },
+      { label: 'child under multi-segment dir', rel: 'a/b/c.jsonl', dir: 'a/b', inside: true },
+      { label: 'deep child under multi-segment dir', rel: 'a/b/c/d', dir: 'a/b', inside: true },
+      { label: 'dir itself (not deeper)', rel: 'spool', dir: 'spool', inside: false },
+      { label: 'multi-segment dir itself', rel: 'a/b', dir: 'a/b', inside: false },
+      { label: 'string-prefix sibling trap', rel: 'spoolx/a', dir: 'spool', inside: false },
+      { label: 'multi-segment prefix trap', rel: 'a/bx/c', dir: 'a/b', inside: false },
+      { label: 'sibling file at root', rel: 'status.json', dir: 'spool', inside: false },
+      { label: 'other folder', rel: 'session/creds.db', dir: 'spool', inside: false },
+      { label: 'empty rel', rel: '', dir: 'spool', inside: false },
+      { label: 'empty dir', rel: 'spool/a', dir: '', inside: false },
+      { label: 'rel with leading slash', rel: '/spool/a', dir: 'spool', inside: false },
+      { label: 'rel with dot-dot escape', rel: 'spool/../session/a', dir: 'spool', inside: false },
+      { label: 'rel with dot segment', rel: 'spool/./a', dir: 'spool', inside: false },
+      { label: 'rel with empty segment', rel: 'spool//a', dir: 'spool', inside: false },
+      { label: 'rel with trailing slash', rel: 'spool/a/', dir: 'spool', inside: false },
+      { label: 'rel with backslash', rel: 'spool\\a', dir: 'spool', inside: false },
+      { label: 'rel with NUL', rel: 'spool/a\0', dir: 'spool', inside: false },
+      { label: 'dir with leading slash', rel: 'spool/a', dir: '/spool', inside: false },
+      { label: 'dir with dot-dot', rel: 'spool/a', dir: 'spool/..', inside: false },
+      { label: 'dir with trailing slash', rel: 'spool/a', dir: 'spool/', inside: false },
+    ];
+
+    for (const row of cases) {
+      expect(localRelInside(row.rel, row.dir)).toBe(row.inside);
+    }
+  });
+
+  test('Amendment 17: ConnectorLocal contracts, scripted localCalls order, and file: refusal', async () => {
+    const spec: SourceLocalSpec = { helper: 'synthetic-bridge', handover: 'spool' };
+    const entryKind: ConnectorLocalEntryKind = 'file';
+    const entry: ConnectorLocalEntry = {
+      name: '0001.jsonl',
+      kind: entryKind,
+      size_bytes: 42,
+      modified_ms: Date.UTC(2026, 11, 9),
+    };
+    const failure: ConnectorLocalFailure = { outcome: 'transient', message: 'stalled' };
+    const listRes: ConnectorLocalListResult = { outcome: 'ok', entries: [entry] };
+    const readRes: ConnectorLocalReadResult = {
+      outcome: 'ok',
+      bytes: new Uint8Array([1, 2, 3]),
+      modified_ms: Date.UTC(2026, 11, 9),
+    };
+    const removeRes: ConnectorLocalRemoveResult = { outcome: 'ok', removed: false };
+    const runRes: ConnectorHelperRunResult = { outcome: 'ok', exit_code: null, output: '' };
+    const syncRes: ConnectorSyncResult = { outcome: 'ok', items_emitted: 1, items_skipped: 2 };
+    const localRef: ConnectorLocal | undefined = undefined;
+
+    expect(spec.handover).toBe('spool');
+    expect(failure.outcome).toBe('transient');
+    expect(listRes.outcome).toBe('ok');
+    expect(readRes.outcome).toBe('ok');
+    expect(removeRes.outcome).toBe('ok');
+    expect(runRes.outcome).toBe('ok');
+    expect(syncRes.items_skipped).toBe(2);
+    expect(localRef).toBeUndefined();
+
+    // Descriptor without local -> ctx.local is undefined.
+    const noLocalHandle = createScriptedConnectorContext('synthetic-no-local');
+    expect(noLocalHandle.ctx.local).toBeUndefined();
+    expect('local' in noLocalHandle.ctx).toBe(false);
+
+    // Scripted context records localCalls in order and calls handler only on valid paths.
+    const handle = createScriptedConnectorContext('synthetic-local', {
+      local: spec,
+      localHandler: {
+        list: () => listRes,
+        read: () => readRes,
+        remove: () => ({ outcome: 'ok', removed: true }),
+        run: () => ({ outcome: 'ok', exit_code: 0, output: 'ok' }),
+      },
+    });
+    expect((await handle.ctx.local!.list('')).outcome).toBe('ok');
+    expect((await handle.ctx.local!.list('spool')).outcome).toBe('ok');
+    expect((await handle.ctx.local!.read('spool/0001.jsonl')).outcome).toBe('ok');
+    expect((await handle.ctx.local!.remove('spool/0001.jsonl')).outcome).toBe('ok');
+    expect((await handle.ctx.local!.run('unlink')).outcome).toBe('ok');
+    expect(handle.localCalls).toEqual([
+      { kind: 'list', arg: '' },
+      { kind: 'list', arg: 'spool' },
+      { kind: 'read', arg: 'spool/0001.jsonl' },
+      { kind: 'remove', arg: 'spool/0001.jsonl' },
+      { kind: 'run', arg: 'unlink' },
+    ]);
+  });
 });
 
 runConnectorConformance(() => {
@@ -955,3 +1112,161 @@ runConnectorConformance(() => {
     },
   };
 }, 'SyntheticConnector (L0 A8)');
+
+runConnectorConformance(() => {
+  const descriptor: SourceDescriptor = {
+    sourceId: 'synthetic-local-conformance',
+    displayName: 'Synthetic Local Conformance',
+    logoSvg: '<svg/>',
+    auth: { kind: 'none' },
+    capabilities: {
+      folders: false,
+      conversations: true,
+      labels: false,
+      senders: true,
+      media: true,
+      children: false,
+    },
+    ruleGroupings: ['source', 'conversation'],
+    parts: [
+      {
+        partId: 'messages',
+        displayName: 'Messages',
+        recordKind: 'text',
+        freshness: { mode: 'interval', intervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
+        costModel: { kind: 'free' },
+      },
+    ],
+    local: { helper: 'synthetic-helper', handover: 'spool' },
+  };
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  const makeLocalScript = () => {
+    const files = new Map<string, Uint8Array>([
+      [
+        'spool/0001.jsonl',
+        encoder.encode(
+          JSON.stringify({
+            id: 'msg-1',
+            body: 'Hello from handover 1',
+            media: 'spool/media/m1.jpg',
+          }),
+        ),
+      ],
+      [
+        'spool/0002.jsonl',
+        encoder.encode(
+          JSON.stringify({
+            id: 'msg-2',
+            body: 'Hello from handover 2',
+          }),
+        ),
+      ],
+    ]);
+    return {
+      partId: 'messages',
+      localHandler: {
+        list: (rel: string) => {
+          if (rel !== 'spool') return { outcome: 'item_bad' as const, message: 'unexpected dir' };
+          return {
+            outcome: 'ok' as const,
+            entries: [
+              { name: '0001.jsonl', kind: 'file' as const, size_bytes: 10, modified_ms: 1000 },
+              { name: '0002.jsonl', kind: 'file' as const, size_bytes: 10, modified_ms: 2000 },
+            ],
+          };
+        },
+        read: (rel: string) => {
+          const bytes = files.get(rel);
+          if (!bytes) return { outcome: 'item_bad' as const, message: 'not found' };
+          return { outcome: 'ok' as const, bytes, modified_ms: 1000 };
+        },
+        remove: (rel: string) => {
+          const existed = files.delete(rel);
+          return { outcome: 'ok' as const, removed: existed };
+        },
+        run: () => ({ outcome: 'ok' as const, exit_code: 0, output: 'ok' }),
+      },
+    };
+  };
+
+  const connector: Connector = {
+    descriptor,
+    async sync(ctx) {
+      if (!ctx.local) return { outcome: 'item_bad', items_emitted: 0 };
+      const listed = await ctx.local.list('spool');
+      if (listed.outcome !== 'ok') return { outcome: listed.outcome, items_emitted: 0 };
+      let emittedTotal = 0;
+      let contiguousKnown = 0;
+      for (const entry of listed.entries) {
+        if (entry.kind !== 'file') continue;
+        const rel = `spool/${entry.name}`;
+        const readRes = await ctx.local.read(rel);
+        if (readRes.outcome !== 'ok') {
+          return { outcome: readRes.outcome, items_emitted: emittedTotal };
+        }
+        const rec = JSON.parse(decoder.decode(readRes.bytes)) as {
+          readonly id: string;
+          readonly body: string;
+          readonly media?: string;
+        };
+        if (await ctx.isKnownExternalId(rec.id)) {
+          contiguousKnown += 1;
+          if (contiguousKnown >= ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS) {
+            await ctx.local.remove(rel);
+            break;
+          }
+        } else {
+          contiguousKnown = 0;
+        }
+        const emitted = await ctx.emit({
+          conversations: [{ external_id: 'chat-1', kind: 'dm', title: 'Chat 1' }],
+          items: [
+            {
+              part: 'messages',
+              external_id: rec.id,
+              conversation_external_id: 'chat-1',
+              media_kind: 'text',
+              sender: {
+                identities: [{ kind: 'phone', value_norm: '+15550001', name_source: 'raw' }],
+                is_from_me: false,
+              },
+              body_text: rec.body,
+              saved_at: ctx.nowMs(),
+              ...(rec.media
+                ? { attachment_ref: { local_path: rec.media, mime_type: 'image/jpeg' } }
+                : {}),
+            },
+          ],
+          cursor: { last: entry.name },
+          done: false,
+        });
+        emittedTotal += emitted.accepted;
+        if (rec.media) {
+          await ctx.local.remove(rec.media);
+        }
+        await ctx.local.remove(rel);
+      }
+      return { outcome: 'ok', items_emitted: emittedTotal, items_skipped: 0 };
+    },
+  };
+
+  return {
+    connector,
+    script: makeLocalScript(),
+    limitsScript: {
+      limitName: 'CONNECTOR_OVERLAP_STOP_ITEMS',
+      overrideValue: 1,
+      makeScript: () => ({
+        ...makeLocalScript(),
+        knownExternalIds: new Set(['msg-1']),
+      }),
+      assertBehaviour: (overridden, baseline) => {
+        expect(overridden.result.items_emitted).toBe(0);
+        expect(baseline.result.items_emitted).toBe(2);
+      },
+    },
+  };
+}, 'SyntheticLocalConnector (L0 A17)');

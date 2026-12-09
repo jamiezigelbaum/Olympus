@@ -3,3 +3,4 @@ export type * from './verb-types.ts';
 export * from './limits.ts';
 export * from './contracts/index.ts';
 export * from './connectors/registry.ts';
+export * from './connectors/local-path.ts';

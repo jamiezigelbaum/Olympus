@@ -31,6 +31,8 @@ export type {
   ConnectorTestHarness,
   ScriptedConnectorContextBuilder,
   ScriptedConnectorContextHandle,
+  ScriptedConnectorLocalCall,
+  ScriptedConnectorLocalHandler,
   ScriptedConnectorOptions,
 } from './connector.ts';
 export { runExtractorConformance } from './extractor.ts';
