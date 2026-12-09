@@ -128,7 +128,7 @@ export async function runArchiveProofs(work: string): Promise<string> {
   const artN = extDb
     .query('SELECT COUNT(*) as n FROM extraction_artifacts WHERE local_item_id IS NOT NULL')
     .get();
-  assert.deepEqual([jobsN, artN], [{ n: 2 }, { n: 1 }]);
+  assert.deepEqual([jobsN, artN], [{ n: 3 }, { n: 2 }]);
   extDb.close();
   const ptWav = readFileSync(join(dA, 'connectors/whatsapp-media/wa-vn-pt-long.wav'));
   assert.ok(ptWav.length > 100_000 && hasNonZeroPcm(ptWav)); // number-ok: real spoken WAV

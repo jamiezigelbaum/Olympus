@@ -30,25 +30,67 @@ async function runCandidate(mutation?: RecordMutation) {
     );
     await handInExternalReceipts(fixture);
     const runFile = fixture.path('run.json');
-    await writeJson(runFile, fixture.config);
     const appliedFile = fixture.path('mutation-applied');
     const planFile = fixture.path('mutation.json');
-    if (
-      mutation &&
-      'target' in mutation &&
-      (mutation.kind === 'missing file' || mutation.kind === 'changed byte')
+    async function run(
+      outputDir: string,
+      plan?: { mutation: RecordMutation } | { savedFile: string },
     ) {
+      await writeJson(runFile, { ...fixture.config, output_dir: outputDir });
+      const marker = outputDir === fixture.outputDir ? appliedFile : fixture.path('replay-applied');
+      if (plan) await writeJson(planFile, { ...plan, appliedFile: marker });
+      const child = Bun.spawn(
+        [process.execPath, ...(plan ? ['--preload', preload] : []), runProgram, runFile],
+        { env: { ...process.env, LH_RECORD_PLAN: planFile }, stdout: 'pipe', stderr: 'pipe' },
+      );
+      const [exit, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stderr).text(),
+        new Response(child.stdout).text(),
+      ]);
+      assert.equal(child.signalCode, null, stderr);
+      if (plan) assert.equal(await Bun.file(marker).exists(), true, stderr);
+      const output = Bun.file(join(outputDir, 'record.json'));
+      const record = (await output.exists())
+        ? ((await output.json()) as MilestoneRecord | null)
+        : null;
+      return { exit, record, stderr };
+    }
+
+    if (mutation?.kind === 'changed byte') {
+      // The CLI seals its ceilings file on both runs. Whitespace lets us change
+      // its bytes while preserving the run configuration it parses.
+      const file = fixture.ceilingsFile;
+      const original = '{}\n';
+      await Bun.write(file, original);
+      const source = {
+        source_file: file,
+        sha256: new Bun.CryptoHasher('sha256').update(original).digest('hex'),
+      };
+      const saved = await run(fixture.outputDir, { mutation: { ...mutation, source } });
+      assert.equal(saved.exit, 0, saved.stderr);
+      assert.equal(saved.record?.verdict, 'pass');
+      const handle = await open(file, 'r+');
+      try {
+        assert.equal((await handle.write(' ', original.indexOf('\n'), 'utf8')).bytesWritten, 1);
+      } finally {
+        await handle.close();
+      }
+      const checked = await run(fixture.path('replay-output'), { savedFile: fixture.outFile });
+      assert.equal(
+        checked.exit,
+        2,
+        `the CLI accepted the changed bytes of ${file}\n${checked.stderr}`,
+      );
+      const row = checked.record?.targets.find(({ id }) => id === mutation.target);
+      assert.equal(row?.source_file, file);
+      assert.equal(row?.sha256, source.sha256);
+      return checked;
+    }
+
+    if (mutation?.kind === 'missing file') {
       const file = fixture.path('made-up-evidence.json');
       const original = '{"sample":1}\n';
-      if (mutation.kind === 'changed byte') {
-        await Bun.write(file, original);
-        const handle = await open(file, 'r+');
-        try {
-          await handle.write('2', original.indexOf('1'), 'utf8');
-        } finally {
-          await handle.close();
-        }
-      }
       mutation = {
         ...mutation,
         source: {
@@ -57,22 +99,7 @@ async function runCandidate(mutation?: RecordMutation) {
         },
       };
     }
-    await writeJson(planFile, { mutation, appliedFile });
-    const child = Bun.spawn(
-      [process.execPath, ...(mutation ? ['--preload', preload] : []), runProgram, runFile],
-      { env: { ...process.env, LH_RECORD_PLAN: planFile }, stdout: 'pipe', stderr: 'pipe' },
-    );
-    const [exit, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stderr).text(),
-      new Response(child.stdout).text(),
-    ]);
-    assert.equal(child.signalCode, null, stderr);
-    if (mutation) assert.equal(await Bun.file(appliedFile).exists(), true, stderr);
-    const output = Bun.file(fixture.outFile);
-    const saved = (await output.exists()) ? await output.text() : '';
-    const record = saved ? (JSON.parse(saved) as MilestoneRecord) : null;
-    return { exit, record, stderr };
+    return await run(fixture.outputDir, mutation ? { mutation } : undefined);
   } finally {
     await fixture.close();
   }
