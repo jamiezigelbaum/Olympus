@@ -17,6 +17,7 @@ import {
   createPrivateReadScope,
   isMintedReadScope,
   localRelInside,
+  mediaCachePath,
   secureUnitKey,
   type AnswerCoverage,
   type ApplyOwnerRuleChangeResult,
@@ -53,6 +54,9 @@ import {
   type SecureUnitRef,
   type SetOwnerRuleChange,
   type SourceLocalSpec,
+  type ConnectorContext,
+  type ConnectorHttpRequest,
+  type ConnectorRequestSpend,
   type Store,
   type StoreDeps,
   type StoreFtsHit,
@@ -127,7 +131,6 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
       const replaceRes: ReplaceChunksResult = {
         applied: false,
         reason: refusals[1],
-        released_media_sha256s: [],
       };
       const ftsHit: StoreFtsHit = {
         item_id: 'i1',
@@ -242,10 +245,11 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
   });
 
   test('Amendment 16: StoreJournalState, Store.settleJournal, and QueueStatus.journal_clear_owed_since', () => {
-    const clean: StoreJournalState = { clear_owed_since: null, originals_owed: 0 };
+    const clean: StoreJournalState = { clear_owed_since: null, originals_owed: 0, media_owed: 0 };
     const owed: StoreJournalState = {
       clear_owed_since: Date.UTC(2026, 11, 9, 0, 21),
       originals_owed: 0,
+      media_owed: 0,
     };
     type SettleReturn =
       ReturnType<Store['settleJournal']> extends Promise<StoreJournalState> ? true : never;
@@ -388,7 +392,7 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
         run: () => ({ outcome: 'ok', exit_code: 0, output: 'ok' }),
       },
     });
-    expect((await handle.ctx.local!.list('')).outcome).toBe('ok');
+    expect((await handle.ctx.local!.list('')).outcome).toBe('item_bad');
     expect((await handle.ctx.local!.list('spool')).outcome).toBe('ok');
     expect((await handle.ctx.local!.read('spool/0001.jsonl')).outcome).toBe('ok');
     expect((await handle.ctx.local!.remove('spool/0001.jsonl')).outcome).toBe('ok');
@@ -519,7 +523,11 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
     };
     const resShape: UpsertItemResult['original'] = 'local';
     const pendingShape: PendingWorkItem['original'] = remoteOrig;
-    const journalState: StoreJournalState = { clear_owed_since: null, originals_owed: 0 };
+    const journalState: StoreJournalState = {
+      clear_owed_since: null,
+      originals_owed: 0,
+      media_owed: 0,
+    };
 
     expect(upsertLocal.original?.kind).toBe('local');
     expect(upsertClear.original).toBeNull();
@@ -775,5 +783,40 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
     expect(checkRef).toBeUndefined();
     expect(STORE_CONTRACT_METHODS).toContain('applyOwnerRuleChange');
     expect(STORE_CONTRACT_METHODS).toContain('checkOwnerRuleChange');
+  });
+
+  test('Amendment 32: mediaCachePath and the media debt count', () => {
+    const dataDir = join('/', 'tmp', 'olympus-a32');
+    const sha = 'ab'.repeat(32);
+    expect(mediaCachePath(dataDir, sha)).toBe(join(dataDir, 'media-cache', `${sha}.jpg`));
+    for (const bad of ['', 'AB'.repeat(32), 'ab'.repeat(31), `${'ab'.repeat(32)}0`, '../x']) {
+      let caught: unknown;
+      try {
+        mediaCachePath(dataDir, bad);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught instanceof RangeError).toBe(true);
+    }
+    const owed: StoreJournalState = { clear_owed_since: 1, originals_owed: 0, media_owed: 2 };
+    expect(owed.media_owed).toBe(2);
+  });
+
+  test('Amendment 33: Store.findConversation is a contract method', () => {
+    const findRef: Store['findConversation'] | undefined = undefined;
+    expect(findRef).toBeUndefined();
+    expect(STORE_CONTRACT_METHODS).toContain('findConversation');
+  });
+
+  test('Amendment 34: a metered request carries its price; the connector books nothing itself', () => {
+    const spend: ConnectorRequestSpend = {
+      max_cost_microusd: 500,
+      billed: (res) => ({ units: res.bodyText.length, cost_microusd: 5 }),
+    };
+    const req: ConnectorHttpRequest = { method: 'GET', url: 'https://api.example.test/x', spend };
+    expect(req.spend?.max_cost_microusd).toBe(500);
+    // Compile-time: ConnectorContext has no recordSpend (this line fails typecheck if it returns).
+    const noRecordSpend: 'recordSpend' extends keyof ConnectorContext ? never : true = true;
+    expect(noRecordSpend).toBe(true);
   });
 });
