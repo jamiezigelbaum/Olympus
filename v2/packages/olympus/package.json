@@ -15,6 +15,14 @@
     "@olympus/memory-core": "workspace:*",
     "@simplewebauthn/server": "^14.1.0"
   },
+  "peerDependencies": {
+    "openclaw": ">=2026.12.5"
+  },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "openclaw": "2026.12.5"
   }

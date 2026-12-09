@@ -79,6 +79,12 @@
       "devDependencies": {
         "openclaw": "2026.12.5",
       },
+      "peerDependencies": {
+        "openclaw": ">=2026.12.5",
+      },
+      "optionalPeers": [
+        "openclaw",
+      ],
     },
     "packages/relay-bridge": {
       "name": "@olympus/relay-bridge",
