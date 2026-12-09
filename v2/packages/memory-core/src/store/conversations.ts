@@ -169,13 +169,14 @@ function joinConversationInto(
   go: Conversation,
   now: number,
   vectorOps: VectorOps,
-): void {
+): Conversation {
+  let nextParent = stay.parent_conversation_id;
   if (stay.parent_conversation_id === go.id) {
-    const liftedParent = go.parent_conversation_id === stay.id ? null : go.parent_conversation_id;
+    nextParent = go.parent_conversation_id === stay.id ? null : go.parent_conversation_id;
     db.prepare(
       'UPDATE conversations SET parent_conversation_id = ? WHERE id = ?',
       'conv_join_lift_parent',
-    ).run(liftedParent, stay.id);
+    ).run(nextParent, stay.id);
   }
   db.prepare(
     'UPDATE conversations SET parent_conversation_id = ? WHERE parent_conversation_id = ? AND id != ?',
@@ -185,7 +186,11 @@ function joinConversationInto(
   mergeConversationRules(db, stay.id, go.id, now);
   moveItemsToConversation(db, stay.id, go.id, now, vectorOps);
 
+  let nextLastItemAt = stay.last_item_at;
   if (go.last_item_at !== null) {
+    if (nextLastItemAt === null || go.last_item_at > nextLastItemAt) {
+      nextLastItemAt = go.last_item_at;
+    }
     db.prepare(
       `UPDATE conversations
        SET last_item_at = CASE WHEN last_item_at IS NULL OR ? > last_item_at THEN ? ELSE last_item_at END
@@ -193,8 +198,10 @@ function joinConversationInto(
       'conv_join_last_at',
     ).run(go.last_item_at, go.last_item_at, stay.id);
   }
+  let nextMetaJson = stay.metadata_json;
   const mergedMeta = mergeParticipantsJson(stay.metadata_json, go.metadata_json);
   if (mergedMeta !== null) {
+    nextMetaJson = mergedMeta;
     db.prepare('UPDATE conversations SET metadata_json = ? WHERE id = ?', 'conv_join_meta').run(
       mergedMeta,
       stay.id,
@@ -210,6 +217,12 @@ function joinConversationInto(
     'conv_join_rec_go_ext',
   ).run(stay.account_id, go.external_id, stay.id);
   db.prepare('DELETE FROM conversations WHERE id = ?', 'conv_join_del_go').run(go.id);
+  return {
+    ...stay,
+    parent_conversation_id: nextParent,
+    last_item_at: nextLastItemAt,
+    metadata_json: nextMetaJson,
+  };
 }
 
 export function applyUpsertConversation(
@@ -302,7 +315,7 @@ export function applyUpsertConversation(
 
     const joined = [...toJoinById.values()];
     for (const go of joined) {
-      joinConversationInto(db, stay, go, now, vectorOps);
+      stay = joinConversationInto(db, stay, go, now, vectorOps);
     }
     if (joined.length > 0) {
       recomputeConversationSubtree(db, stay.id, now, vectorOps);

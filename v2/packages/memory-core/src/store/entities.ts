@@ -3,6 +3,8 @@
 import { randomUUID } from 'node:crypto';
 import type {
   AccountHealthPatch,
+  IdentityKey,
+  JoinPeopleResult,
   NextPendingWorkOptions,
   PendingWorkItem,
   RecordChangeInput,
@@ -33,7 +35,7 @@ import {
   type WorkFailure,
   type WorkStage,
 } from '../types.ts';
-import type { SqliteDatabase, SqlParam } from './driver.ts';
+import type { SqliteDatabase } from './driver.ts';
 import { applyUpsertConversation } from './conversations.ts';
 import { escapeLike, placeholders, whereEq } from './filters.ts';
 import {
@@ -43,84 +45,69 @@ import {
   mapWorkFailure,
   parseItemOriginal,
 } from './helpers.ts';
+import { applyJoinPeople, applyUpsertIdentity, findIdentityByKey } from './people.ts';
 import type { VectorOps } from './vectors.ts';
 
-function syncActiveEmbedVersion(
-  db: SqliteDatabase,
-  target: string | null,
-  readonly: boolean,
-): boolean {
+function readActiveIndexVersion(db: SqliteDatabase): string | null {
   const row = db
     .prepare('SELECT index_version FROM embed_active_version WHERE id = 1', 'embed_ver_get')
     .get<{ index_version: string | null }>();
-  const current = row?.index_version ?? null;
-  if (current === target) return true;
-  if (readonly) return false;
-  db.transaction(() => {
+  return row?.index_version ?? null;
+}
+
+function setActiveEmbedVersion(
+  db: SqliteDatabase,
+  version: string,
+  readonly: boolean,
+): { readonly changed: boolean; readonly embed_owed: number } {
+  if (readonly) {
+    throw new Error('Cannot set active index version on a read-only store');
+  }
+  if (readActiveIndexVersion(db) === version) {
+    return { changed: false, embed_owed: 0 };
+  }
+  return db.transaction(() => {
+    if (readActiveIndexVersion(db) === version) {
+      return { changed: false, embed_owed: 0 };
+    }
     db.prepare(
       'UPDATE embed_active_version SET index_version = ? WHERE id = 1',
       'embed_ver_set',
-    ).run(target);
+    ).run(version);
     db.prepare("DELETE FROM work_owed WHERE stage = 'embed'", 'embed_owed_clear').run();
-    db.prepare(
-      `INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
-       SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
-              COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
-       FROM items i
-       LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'embed'
-       WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready'
-         AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash
-         AND (
-           NOT EXISTS (
-             SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
-             WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
-               AND (? IS NULL OR c.index_version = ?)
-           )
-           OR EXISTS (
-             SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
-             WHERE cm.item_id = i.id AND c.embedding IS NULL
-               AND (? IS NULL OR c.index_version = ?)
-           )
-         )`,
-      'embed_owed_rebuild',
-    ).run(target, target, target, target);
+    const inserted = db
+      .prepare(
+        `INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+         SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
+                COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
+         FROM items i
+         LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'embed'
+         WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready'
+           AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash
+           AND (
+             NOT EXISTS (
+               SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+               WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
+                 AND c.index_version = ?
+             )
+             OR EXISTS (
+               SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+               WHERE cm.item_id = i.id AND c.embedding IS NULL
+                 AND c.index_version = ?
+             )
+             OR EXISTS (
+               SELECT 1 FROM chunks c
+               JOIN chunk_members cm ON cm.chunk_id = c.id
+               JOIN items m ON m.id = cm.item_id
+               WHERE c.item_id = i.id AND m.id != i.id
+                 AND (i.conversation_id IS NULL OR m.conversation_id IS NOT i.conversation_id)
+             )
+           )`,
+        'embed_owed_rebuild',
+      )
+      .run(version, version);
+    return { changed: true, embed_owed: inserted.changes };
   })();
-  return true;
-}
-
-function queryReadonlyEmbedFallback(
-  db: SqliteDatabase,
-  opts: NextPendingWorkOptions,
-  limit: number,
-  priorityIds?: readonly string[],
-): Record<string, unknown>[] {
-  const ver = opts.active_index_version ?? null;
-  const idFilter = priorityIds ? `AND i.id IN (${placeholders(priorityIds.length)})` : '';
-  const idParams: SqlParam[] = priorityIds ? [...priorityIds] : [];
-  return db
-    .prepare(
-      `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at
-       FROM items i
-       LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'embed'
-       WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready'
-         AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash ${idFilter}
-         AND (
-           NOT EXISTS (
-             SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
-             WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
-               AND (? IS NULL OR c.index_version = ?)
-           )
-           OR EXISTS (
-             SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
-             WHERE cm.item_id = i.id AND c.embedding IS NULL
-               AND (? IS NULL OR c.index_version = ?)
-           )
-         )
-         AND (wf.item_id IS NULL OR (wf.parked = 0 AND wf.next_attempt_at <= ?))
-       ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC LIMIT ?`,
-      priorityIds ? 'queue_embed_ro_prio' : 'queue_embed_ro',
-    )
-    .all<Record<string, unknown>>(...idParams, ver, ver, ver, ver, opts.now_ms, limit);
 }
 
 export function createStoreEntities(
@@ -291,44 +278,24 @@ export function createStoreEntities(
     },
 
     async upsertIdentity(i: UpsertIdentityInput): Promise<Identity> {
-      const now = Date.now();
-      return written(
-        mapIdentity(
-          db
-            .prepare(
-              `INSERT INTO identities(id, person_id, kind, value_norm, display_name, name_source,
-                 is_shared, link_reason, source, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(kind, value_norm) DO UPDATE SET
-                 person_id = excluded.person_id,
-                 display_name = CASE WHEN ? = 1 THEN excluded.display_name
-                   ELSE identities.display_name END,
-                 name_source = COALESCE(?, identities.name_source),
-                 is_shared = CASE WHEN ? = 1 THEN excluded.is_shared ELSE identities.is_shared END,
-                 link_reason = excluded.link_reason,
-                 source = excluded.source,
-                 updated_at = excluded.updated_at
-               RETURNING *`,
-              'identity_upsert',
-            )
-            .get<Record<string, unknown>>(
-              i.id ?? randomUUID(),
-              i.person_id,
-              i.kind,
-              i.value_norm,
-              i.display_name ?? null,
-              i.name_source ?? 'raw',
-              i.is_shared ? 1 : 0,
-              i.link_reason,
-              i.source,
-              now,
-              now,
-              i.display_name !== undefined ? 1 : 0,
-              i.name_source ?? null,
-              i.is_shared !== undefined ? 1 : 0,
-            )!,
-        ),
-      );
+      return written(applyUpsertIdentity(db, i));
+    },
+
+    async findIdentity(key: IdentityKey): Promise<Identity | null> {
+      return findIdentityByKey(db, key);
+    },
+
+    async joinPeople(
+      fromPersonId: string,
+      intoPersonId: string,
+      reason: string,
+    ): Promise<JoinPeopleResult> {
+      const outcome = applyJoinPeople(db, fromPersonId, intoPersonId, reason);
+      if (outcome.result.status === 'joined') {
+        onVec?.(outcome.vectorOps);
+        afterWrite?.();
+      }
+      return outcome.result;
     },
 
     async getPersonWithIdentities(personId: string) {
@@ -401,15 +368,23 @@ export function createStoreEntities(
         .all<OwnerRule>(...params);
     },
 
+    async getActiveIndexVersion(): Promise<string | null> {
+      return readActiveIndexVersion(db);
+    },
+
+    async setActiveIndexVersion(
+      version: string,
+    ): Promise<{ readonly changed: boolean; readonly embed_owed: number }> {
+      const res = setActiveEmbedVersion(db, version, readonly);
+      if (res.changed) afterWrite?.();
+      return res;
+    },
+
     async nextPendingWork(
       stage: WorkStage,
       opts: NextPendingWorkOptions,
     ): Promise<readonly PendingWorkItem[]> {
       const limit = Math.max(1, opts.limit);
-      const embedSynced =
-        stage === 'embed'
-          ? syncActiveEmbedVersion(db, opts.active_index_version ?? null, readonly)
-          : true;
       const mapRow = (r: Record<string, unknown>, priority: boolean): PendingWorkItem => {
         const original = stage === 'extract' ? parseItemOriginal(r.original) : null;
         return {
@@ -429,19 +404,17 @@ export function createStoreEntities(
       const seen = new Set<string>();
       if (opts.priority_item_ids?.length) {
         const pids = opts.priority_item_ids;
-        const pRows = embedSynced
-          ? db
-              .prepare(
-                `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
-                 FROM work_owed w
-                 JOIN items i ON i.id = w.item_id
-                 WHERE w.stage = ? AND w.item_id IN (${placeholders(pids.length)})
-                   AND w.parked = 0 AND w.ready_at <= ?
-                 ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
-                'queue_priority',
-              )
-              .all<Record<string, unknown>>(stage, ...pids, opts.now_ms, limit)
-          : queryReadonlyEmbedFallback(db, opts, limit, pids);
+        const pRows = db
+          .prepare(
+            `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
+             FROM work_owed w
+             JOIN items i ON i.id = w.item_id
+             WHERE w.stage = ? AND w.item_id IN (${placeholders(pids.length)})
+               AND w.parked = 0 AND w.ready_at <= ?
+             ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
+            'queue_priority',
+          )
+          .all<Record<string, unknown>>(stage, ...pids, opts.now_ms, limit);
         for (const r of pRows) {
           const item = mapRow(r, true);
           seen.add(item.item_id);
@@ -450,27 +423,25 @@ export function createStoreEntities(
         if (out.length >= limit) return out;
       }
       const fetchLimit = limit + seen.size;
-      const rows = embedSynced
-        ? db
-            .prepare(
-              `WITH cand(item_id, sort_ts) AS (
-                 SELECT item_id, sort_ts FROM (
-                   SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
-                   WHERE stage = ? AND parked = 0 AND ready_at = 0
-                   ORDER BY sort_ts DESC, item_id DESC LIMIT ?
-                 )
-                 UNION ALL
-                 SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
-                 WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
-               )
-               SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
-               FROM cand
-               JOIN items i ON i.id = cand.item_id
-               ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
-              `queue_${stage}`,
-            )
-            .all<Record<string, unknown>>(stage, fetchLimit, stage, opts.now_ms, fetchLimit)
-        : queryReadonlyEmbedFallback(db, opts, fetchLimit);
+      const rows = db
+        .prepare(
+          `WITH cand(item_id, sort_ts) AS (
+             SELECT item_id, sort_ts FROM (
+               SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+               WHERE stage = ? AND parked = 0 AND ready_at = 0
+               ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+             )
+             UNION ALL
+             SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+             WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+           )
+           SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
+           FROM cand
+           JOIN items i ON i.id = cand.item_id
+           ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+          `queue_${stage}`,
+        )
+        .all<Record<string, unknown>>(stage, fetchLimit, stage, opts.now_ms, fetchLimit);
       for (const r of rows) {
         const id = String(r.id);
         if (!seen.has(id)) {

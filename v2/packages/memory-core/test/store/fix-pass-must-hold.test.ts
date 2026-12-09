@@ -74,7 +74,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
           ],
         });
 
-        // 3. Stale version embedded chunk -> pending embed for active_index_version 'v2'
+        // 3. Stale version embedded chunk -> pending embed for active version 'v2'
         const staleVer = await store.upsertItem({
           account_id: acct.id,
           source: 'syn-embed',
@@ -157,10 +157,10 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
           ],
         });
 
+        await store.setActiveIndexVersion('v2');
         const regular = await store.nextPendingWork('embed', {
           limit: 20,
           now_ms: now + 100,
-          active_index_version: 'v2',
         });
         expect(regular.map((w) => w.item_id)).toEqual([
           hasCurrentPlusNull.item_id,
@@ -173,7 +173,6 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
         const priority = await store.nextPendingWork('embed', {
           limit: 20,
           now_ms: now + 100,
-          active_index_version: 'v2',
           priority_item_ids: [fullyEmbedded.item_id, hasCurrentPlusNull.item_id, noChunks.item_id],
         });
         expect(priority.filter((w) => w.priority).map((w) => w.item_id)).toEqual([
@@ -344,10 +343,10 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
         expect(secretHit).toHaveLength(0);
 
         // Pre-existing chunkless item is backfilled into items_without_chunks.
+        await store.setActiveIndexVersion('v1');
         const pendingEmbed = await store.nextPendingWork('embed', {
           limit: 10,
           now_ms: Date.now(),
-          active_index_version: 'v1',
         });
         expect(pendingEmbed.some((p) => p.item_id === noChunkItemId)).toBe(true);
       } finally {
@@ -531,6 +530,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
         expect(await store.getChunksForItem(secScope, target.item_id)).toHaveLength(0);
         expect(await store.getChunksForItem(secScope, anchor.item_id)).toHaveLength(0);
         expect((await store.searchFts(secScope, { query: token, limit: 10 })).hits).toHaveLength(0);
+        await store.setActiveIndexVersion('v1');
         expect((await store.searchVectors(secScope, { vector: vec, limit: 10 })).hits).toHaveLength(
           0,
         );

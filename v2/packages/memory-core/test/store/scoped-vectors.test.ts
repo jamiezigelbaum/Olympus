@@ -9,6 +9,7 @@ import {
   chat,
   chunk,
   high,
+  indexVersion,
   low,
   message,
   replace,
@@ -18,6 +19,7 @@ import {
 } from './stepback-fixtures.ts';
 
 storeTest('both searches withhold mixed hits and release pure Private content', async (store) => {
+  await store.setActiveIndexVersion(indexVersion);
   const { owner, first, members } = await stretch(store);
   const mixed = chunk('mixed-vector', 'mixedvectorcanary', members);
   assert.equal((await replace(store, first, mixed)).applied, true);
@@ -35,6 +37,7 @@ storeTest('both searches withhold mixed hits and release pure Private content', 
 });
 
 storeTest('Secret promotion makes the item disappear from both searches', async (store) => {
+  await store.setActiveIndexVersion(indexVersion);
   const owner = await account(store);
   const item = await message(store, owner.id, 'secretvectorcanary');
   const data = chunk('secret-vector', item.input.body_text!);
@@ -53,6 +56,7 @@ storeTest('Secret promotion makes the item disappear from both searches', async 
 });
 
 storeTest('a late embedding for a deleted chunk cannot resurrect its ID', async (store) => {
+  await store.setActiveIndexVersion(indexVersion);
   const owner = await account(store);
   const item = await message(store, owner.id, 'deletedvectorcanary');
   const data = chunk('deleted-vector', item.input.body_text!);
@@ -69,6 +73,7 @@ storeTest('a late embedding for a deleted chunk cannot resurrect its ID', async 
 });
 
 storeTest('both searches filter before applying the same limit', async (store) => {
+  await store.setActiveIndexVersion(indexVersion);
   const owner = await account(store);
   const room = await chat(store, owner.id, 'included');
   const outside = await chat(store, owner.id, 'excluded');

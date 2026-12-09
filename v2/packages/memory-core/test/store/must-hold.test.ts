@@ -171,14 +171,12 @@ describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
           expect(ftsIds).toHaveLength(c.expectedCount);
           expect(new Set(ftsIds)).toEqual(expectedIdSet);
 
-          const allowedIds = await store.listMatchingItemIds(scope, filter);
-          expect(allowedIds).toEqual(expectedIdSet);
+          await store.setActiveIndexVersion('v1');
           const topK = Math.min(20, c.expectedCount);
           const vecRes = await store.searchVectors(scope, {
             vector: queryVec,
             limit: topK,
             filter,
-            index_version: 'v1',
           });
           const expectedTopK = [...expectedRows]
             .map((r) => ({ id: r.id, chunkId: r.chunkId, score: cosine(queryVec, r.vec) }))
@@ -237,7 +235,8 @@ describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
           });
         }
 
-        const qOpts = { limit: 20, now_ms: Date.now(), active_index_version: 'v1' };
+        await store.setActiveIndexVersion('v1');
+        const qOpts = { limit: 20, now_ms: Date.now() };
         const roDb = await openDatabase(join(dir, 'olympus.db'), {
           limits: DEFAULT_LIMITS,
           readonly: true,

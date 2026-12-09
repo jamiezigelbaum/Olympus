@@ -51,7 +51,14 @@ interface VerdictRow {
 
 const NULL_VERDICT = { tierModel: null, judgeVersion: null, judgedHash: null, judgedAt: null };
 
-export function loadRuleLookup(db: SqliteDatabase): RuleLookup {
+export interface TierRuleRow {
+  readonly id?: string;
+  readonly target_kind: OwnerRuleTargetKind;
+  readonly target_id: string;
+  readonly tier: number;
+}
+
+export function buildRuleLookup(rows: readonly TierRuleRow[]): RuleLookup {
   const rules: Record<BucketKind, Map<string, Level>> = {
     item: new Map(),
     folder: new Map(),
@@ -60,13 +67,6 @@ export function loadRuleLookup(db: SqliteDatabase): RuleLookup {
     account: new Map(),
     source: new Map(),
   };
-  const rows = db
-    .prepare(
-      'SELECT target_kind, target_id, tier FROM owner_rules ' +
-        "WHERE rule_kind = 'tier' AND tier IS NOT NULL",
-      'rule_load_all',
-    )
-    .all<{ target_kind: OwnerRuleTargetKind; target_id: string; tier: number }>();
   for (const r of rows) {
     const k = r.target_kind;
     const bucket = rules[k === 'label' || k === 'tag' || k === 'notebook' ? 'folder' : k];
@@ -81,6 +81,17 @@ export function loadRuleLookup(db: SqliteDatabase): RuleLookup {
     convCache: new Map(),
     parentItemCache: new Map(),
   };
+}
+
+export function loadRuleLookup(db: SqliteDatabase): RuleLookup {
+  const rows = db
+    .prepare(
+      'SELECT target_kind, target_id, tier FROM owner_rules ' +
+        "WHERE rule_kind = 'tier' AND tier IS NOT NULL",
+      'rule_load_all',
+    )
+    .all<TierRuleRow>();
+  return buildRuleLookup(rows);
 }
 
 function chainRuleCached(

@@ -145,7 +145,7 @@ if (process.argv[2] === '--crash-writer') {
             limit: 5,
           });
           assert.ok(
-            folders.some(
+            folders.folders.some(
               (folder) => folder.folder_id === folderId && folder.name === 'Ruled folder',
             ),
           );

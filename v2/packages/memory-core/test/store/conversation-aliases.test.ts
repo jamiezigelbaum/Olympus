@@ -30,7 +30,7 @@ storeTest('every provider id addresses the same conversation', async (store) => 
   }
   const cards = await store.listConversations(high, { limit: 10 });
   assert.deepEqual(
-    cards.map((card) => card.conversation_id),
+    cards.conversations.map((card) => card.conversation_id),
     [primary.id],
   );
   const window = await store.getConversationWindow(high, primary.id, 10);
@@ -55,7 +55,7 @@ storeTest('joining a live alias preserves every item and every address', async (
   }
   const before = await store.listConversations(high, { limit: 10 });
   assert.deepEqual(
-    new Set(before.map((card) => card.conversation_id)),
+    new Set(before.conversations.map((card) => card.conversation_id)),
     new Set([first.id, second.id]),
   );
 
@@ -65,7 +65,7 @@ storeTest('joining a live alias preserves every item and every address', async (
     assert.equal(joined.id, first.id);
     const cards = await store.listConversations(high, { limit: 10 });
     assert.deepEqual(
-      cards.map((card) => card.conversation_id),
+      cards.conversations.map((card) => card.conversation_id),
       [joined.id],
     );
 
@@ -83,9 +83,63 @@ storeTest('joining a live alias preserves every item and every address', async (
         id,
       );
       const filter = { account_id: owner.id, conversation_id: resolved.id };
-      const matching = await store.listMatchingItemIds(high, filter);
-      assert.deepEqual(matching, new Set(history.map((row) => row.item_id)), id);
+      const matching = await store.listItems(high, { filter, limit: 10 });
+      assert.deepEqual(
+        new Set(matching.items.map((row) => row.id)),
+        new Set(history.map((row) => row.item_id)),
+        id,
+      );
       assert.equal((await store.countItems(high, filter)).exact_count, history.length, id);
     }
   }
 });
+
+for (const aliasCount of [2, 3, 4, 5]) {
+  storeTest(
+    `joining ${aliasCount} aliases folds every participant into the surviving chat`,
+    async (store) => {
+      const owner = await account(store);
+      const externalId = 'survivor';
+      const shared = { id: 'shared', name: 'Shared participant' };
+      const staying = { id: 'staying', name: 'Staying participant' };
+      const input = {
+        account_id: owner.id,
+        external_id: externalId,
+        kind: 'group',
+        title: 'Survivor',
+      } as const;
+      const primary = await store.upsertConversation({
+        ...input,
+        metadata_json: JSON.stringify({ participants: [staying, shared] }),
+      });
+      const aliases = Array.from({ length: aliasCount }, (_, index) => ({
+        id: `alias-${index}`,
+        name: `Participant ${index}`,
+      }));
+      for (const participant of aliases) {
+        await store.upsertConversation({
+          ...input,
+          external_id: participant.id,
+          metadata_json: JSON.stringify({ participants: [participant, shared] }),
+        });
+      }
+      const joined = await store.upsertConversation({
+        ...input,
+        alias_external_ids: aliases.map(({ id }) => id).reverse(),
+      });
+      assert.equal(joined.id, primary.id);
+      // Readdress through an alias to check persisted metadata as well as the write receipt.
+      const reloaded = await address(store, owner.id, aliases[0]!.id);
+      assert.equal(reloaded.id, primary.id);
+      const sorted = (participants: typeof aliases) =>
+        [...participants].sort((a, b) => a.id.localeCompare(b.id));
+      const expected = sorted([staying, shared, ...aliases]);
+      assert.deepEqual(
+        [joined, reloaded].map(({ metadata_json }) =>
+          sorted(JSON.parse(metadata_json).participants),
+        ),
+        [expected, expected],
+      );
+    },
+  );
+}

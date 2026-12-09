@@ -26,10 +26,10 @@ storeTest('a mixed chunk is withheld at Private and visible at Secure', async (s
     const fts = await store.searchFts(low, { query, limit: 10 });
     assertWithheld(fts, data.id, ...canaries);
   }
+  await store.setActiveIndexVersion(indexVersion);
   const vectors = await store.searchVectors(low, {
     vector,
     limit: 10,
-    index_version: indexVersion,
   });
   assertWithheld(vectors, data.id, ...canaries);
   await assertVisible(store, high, first, data, 'midstretchcanary');

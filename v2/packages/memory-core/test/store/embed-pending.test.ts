@@ -1,7 +1,10 @@
 import { strict as assert } from 'node:assert';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { Store, UpsertChunkInput } from '../../src/contracts/store.ts';
+import { openStore } from '../../src/store/index.ts';
 import { LEVEL_SECRET } from '../../src/types.ts';
-import { account, chunk, storeTest } from './stepback-fixtures.ts';
+import { account, chunk, deps, message, replace, storeTest } from './stepback-fixtures.ts';
 
 const versions = ['fixture-a', 'fixture-b', 'fixture-c'] as const;
 type Version = (typeof versions)[number];
@@ -31,18 +34,12 @@ function expectedPending(items: ReadonlyMap<string, ItemState>, active: Version)
     .sort();
 }
 
-async function pending(
-  store: Store,
-  active: Version,
-  fixtureCount: number,
-  priority?: readonly string[],
-) {
+async function pending(store: Store, fixtureCount: number, priority?: readonly string[]) {
   // The door has a limit but no cursor. Widen it until the complete result fits.
   for (let limit = 1; limit <= 2 * (fixtureCount + 1); limit *= 2) {
     const rows = await store.nextPendingWork('embed', {
       limit,
       now_ms: 10_000,
-      active_index_version: active,
       priority_item_ids: priority,
     });
     if (rows.length < limit) return rows.map(({ item_id }) => item_id).sort();
@@ -57,11 +54,16 @@ storeTest(
     const items = new Map<string, ItemState>();
     const mismatches: object[] = [];
     let active: Version = 'fixture-b';
+    const unconfigured = await message(store, owner.id, 'index version not configured');
+    assert.deepEqual(await pending(store, 1, [unconfigured.item_id]), []);
+    await store.setActiveIndexVersion(active);
+    // Keep this item in the resolver after activating the first version.
+    items.set(unconfigured.item_id, { live: true, secret: false, chunks: [] });
 
     const check = async (step: string, priorityId: string) => {
       const expected = expectedPending(items, active);
       for (const priority of [undefined, [priorityId]]) {
-        const actual = await pending(store, active, items.size, priority);
+        const actual = await pending(store, items.size, priority);
         if (JSON.stringify(actual) !== JSON.stringify(expected)) {
           mismatches.push({ step, active, priority, expected, actual });
         }
@@ -123,8 +125,10 @@ storeTest(
           await step(`write ${version} vector for chunk ${slot}`);
         }
         active = version;
+        await store.setActiveIndexVersion(active);
         await step('switch active version');
         active = 'fixture-b';
+        await store.setActiveIndexVersion(active);
         await step('switch back');
       }
 
@@ -160,5 +164,81 @@ storeTest(
     }
 
     assert.equal(mismatches.length, 0, JSON.stringify(mismatches.slice(0, 8), null, 2));
+  },
+);
+
+async function pendingSnapshot(store: Store, priorityItemId: string) {
+  const options = { limit: 10, now_ms: 10_000 };
+  const rows = [];
+  for (const stage of ['extract', 'screen', 'judge', 'embed'] as const) {
+    for (const priority_item_ids of [undefined, [priorityItemId]]) {
+      const pending = await store.nextPendingWork(stage, { ...options, priority_item_ids });
+      rows.push(pending.map(({ item_id }) => item_id).sort());
+    }
+  }
+  return rows;
+}
+
+async function databaseBytes(dir: string) {
+  const database = join(dir, 'olympus.db');
+  const wal = await readFile(`${database}-wal`).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  return { database: await readFile(database), wal };
+}
+
+storeTest(
+  'nextPendingWork observes each writer version change and never writes',
+  async (writer, dir) => {
+    const owner = await account(writer);
+    const fixture = await message(writer, owner.id, 'version visibility');
+    const data = chunk('first-version-only', fixture.input.body_text!);
+    assert.equal(
+      (await replace(writer, fixture, { ...data, index_version: versions[0] })).applied,
+      true,
+    );
+
+    const reader = await openStore(dir, { ...deps, readonly: true });
+    try {
+      const secondWriter = await openStore(dir, deps);
+      try {
+        const handles = [reader, secondWriter, writer];
+        for (const handle of handles) {
+          assert.deepEqual(
+            await pendingSnapshot(handle, fixture.item_id),
+            Array.from({ length: 8 }, () => []),
+          );
+        }
+        for (const [version, expected] of [
+          [versions[0], []],
+          [versions[1], [fixture.item_id]],
+          [versions[0], []],
+        ] as const) {
+          await writer.setActiveIndexVersion(version);
+          const before = await databaseBytes(dir);
+          for (const handle of handles) {
+            const snapshots = await pendingSnapshot(handle, fixture.item_id);
+            assert.deepEqual(snapshots, [[], [], [], [], [], [], expected, expected], version);
+          }
+          for (let iteration = 0; iteration < 1_000 / 8; iteration++) {
+            for (const handle of handles) await pendingSnapshot(handle, fixture.item_id);
+          }
+          const after = await databaseBytes(dir);
+          assert.ok(
+            after.database.equals(before.database),
+            'nextPendingWork changed database bytes',
+          );
+          assert.ok(
+            before.wal === null ? after.wal === null : after.wal?.equals(before.wal),
+            'nextPendingWork changed WAL bytes',
+          );
+        }
+      } finally {
+        await secondWriter.close();
+      }
+    } finally {
+      await reader.close();
+    }
   },
 );

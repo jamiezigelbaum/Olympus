@@ -3,14 +3,19 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { STRONG_IDENTITY_KINDS } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 
 const MIGRATION_FILES = [
   '0001_initial.sql',
   '0002_fts_and_indexes.sql',
   '0003_aliases_and_originals.sql',
+  '0004_active_index_and_people_keys.sql',
+  '0005_mixed_unit_chunks.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
+
+const STRONG_KINDS_SQL = STRONG_IDENTITY_KINDS.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');
 
 export function runMigrations(db: SqliteDatabase, maxVersion?: number): number {
   const has = db
@@ -30,14 +35,23 @@ export function runMigrations(db: SqliteDatabase, maxVersion?: number): number {
     const nextVersion = idx + 1;
     if (nextVersion <= version) continue;
     if (maxVersion !== undefined && nextVersion > maxVersion) break;
-    const sql = readFileSync(join(MIGRATIONS_DIR, MIGRATION_FILES[idx]!), 'utf8');
-    db.transaction(() => {
-      db.exec(sql);
-      db.prepare('INSERT INTO schema_version(version, applied_at) VALUES (?, ?)', 'record_sv').run(
-        nextVersion,
-        Date.now(),
-      );
-    })();
+    const rawSql = readFileSync(join(MIGRATIONS_DIR, MIGRATION_FILES[idx]!), 'utf8');
+    const needsFkOff = rawSql.includes('__STRONG_IDENTITY_KINDS__');
+    const sql = needsFkOff
+      ? rawSql.replaceAll('__STRONG_IDENTITY_KINDS__', STRONG_KINDS_SQL)
+      : rawSql;
+    if (needsFkOff) db.pragma('foreign_keys = OFF');
+    try {
+      db.transaction(() => {
+        db.exec(sql);
+        db.prepare(
+          'INSERT INTO schema_version(version, applied_at) VALUES (?, ?)',
+          'record_sv',
+        ).run(nextVersion, Date.now());
+      })();
+    } finally {
+      if (needsFkOff) db.pragma('foreign_keys = ON');
+    }
     version = nextVersion;
   }
   return version;

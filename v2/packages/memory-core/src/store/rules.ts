@@ -42,7 +42,7 @@ export interface RuleChangeSpec {
   readonly op: string;
 }
 
-interface CandidateItemRow {
+export interface CandidateItemRow {
   readonly id: string;
   readonly account_id: string;
   readonly source: string;
@@ -108,7 +108,7 @@ function activeSubtreeSql(table: 'folders' | 'conversations'): string {
   );
 }
 
-function targetSelector(
+export function targetSelector(
   kind: OwnerRuleTargetKind,
   id: string,
 ): { readonly sql: string; readonly params: SqlParam[] } {
@@ -140,7 +140,7 @@ function targetSelector(
   };
 }
 
-function loadLinkMap(
+export function loadLinkMap(
   db: SqliteDatabase,
   table: 'item_folders' | 'item_people',
   col: 'folder_id' | 'person_id',
@@ -163,7 +163,7 @@ function loadLinkMap(
   return out;
 }
 
-function recomputeByWhere(
+export function recomputeByWhere(
   db: SqliteDatabase,
   whereSql: string,
   whereParams: readonly SqlParam[],
@@ -171,7 +171,7 @@ function recomputeByWhere(
   vectorOps: VectorOps,
 ): number {
   const lookup = loadRuleLookup(db);
-  const baseWhere = `items.status = 'live' AND items.tier_source != 'secret_screen' AND (${whereSql})`;
+  const baseWhere = `items.status = 'live' AND items.tier != ${LEVEL_SECRET} AND items.tier_source != 'secret_screen' AND (${whereSql})`;
   const rows = db
     .prepare(
       `SELECT items.id, items.account_id, items.source, items.parent_item_id,
@@ -244,7 +244,7 @@ function recomputeByWhere(
   return affected;
 }
 
-function recordRuleChangeRow(
+export function recordRuleChangeRow(
   db: SqliteDatabase,
   change: RuleChangeSpec,
   targetId: string,
@@ -400,7 +400,7 @@ export function applyDeleteOwnerRule(
   })();
 }
 
-function parseRuleSnapshot(raw: string): OwnerRule | null {
+export function parseRuleSnapshot(raw: string): OwnerRule | null {
   const parsed = JSON.parse(raw) as unknown;
   if (parsed === null) return null;
   if (typeof parsed !== 'object' || Array.isArray(parsed)) {

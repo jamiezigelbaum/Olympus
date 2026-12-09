@@ -43,7 +43,11 @@ interface RawDb {
   exec(sql: string): void;
   close(): void;
   pragma?: (statement: string) => unknown;
+  function?: (name: string, fn: (...args: unknown[]) => unknown) => unknown;
 }
+
+const foldSqlText = (val: unknown): string =>
+  val == null ? '' : String(val).normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
 
 const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 
@@ -179,6 +183,7 @@ export async function openDatabase(
       driver = 'node:sqlite';
     }
   }
+  raw.function?.('fold_text', foldSqlText);
   const db = wrapDatabase(raw, driver, limits, opts.onSlowSql);
   db.pragma(`busy_timeout = ${limits.DB_BUSY_TIMEOUT_MS}`);
   db.pragma('foreign_keys = ON');

@@ -3,7 +3,8 @@
 // Database triggers record debt atomically in `journal_state` and `originals_owed`.
 // `clearJournal` holds the sole checkpoint call site and the sole original unlink call site.
 
-import { lstatSync, unlinkSync } from 'node:fs';
+import { lstatSync, realpathSync, unlinkSync } from 'node:fs';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { accountOriginalPath } from '../account-files.ts';
 import type { StoreJournalState } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
@@ -81,11 +82,57 @@ function isBusyError(err: unknown): boolean {
   );
 }
 
+function resolveSafeOriginalLeaf(
+  dataDir: string,
+  accountId: string,
+  itemId: string,
+):
+  | { readonly status: 'regular'; readonly path: string }
+  | { readonly status: 'missing' | 'blocked' } {
+  const expectedPath = accountOriginalPath(dataDir, accountId, itemId);
+  const rel = relative(dataDir, expectedPath);
+  if (isAbsolute(rel) || rel.length === 0 || rel === '..' || rel.startsWith(`..${sep}`)) {
+    return { status: 'blocked' };
+  }
+  let dataDirReal: string;
+  try {
+    dataDirReal = realpathSync(dataDir);
+  } catch (err) {
+    return isEnoent(err) ? { status: 'missing' } : { status: 'blocked' };
+  }
+  const segments = rel.split(sep).filter((s) => s.length > 0);
+  if (segments.length === 0) return { status: 'blocked' };
+  const prefix = dataDirReal.endsWith(sep) ? dataDirReal : `${dataDirReal}${sep}`;
+  let cur = dataDirReal;
+  for (let i = 0; i < segments.length; i += 1) {
+    cur = join(cur, segments[i]!);
+    const isLeaf = i === segments.length - 1;
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      return isEnoent(err) ? { status: 'missing' } : { status: 'blocked' };
+    }
+    if (st.isSymbolicLink()) return { status: 'blocked' };
+    if (isLeaf ? !st.isFile() : !st.isDirectory()) return { status: 'blocked' };
+    let realCur: string;
+    try {
+      realCur = realpathSync(cur);
+    } catch (err) {
+      return isEnoent(err) ? { status: 'missing' } : { status: 'blocked' };
+    }
+    if (realCur !== cur || !realCur.startsWith(prefix)) {
+      return { status: 'blocked' };
+    }
+  }
+  return { status: 'regular', path: cur };
+}
+
 /**
  * Pays owed local-original removals under the store's write lock (`BEGIN IMMEDIATE`).
- * Sole unlink call site in `src/store`. Unlinks only regular files at
- * `accountOriginalPath(dataDir, account, item)`; missing files count as paid; symlinks,
- * directories, or unremovable paths stay owed without throwing.
+ * Sole unlink call site in `src/store`. Checks every component under `dataDir` with `lstatSync`
+ * and `realpathSync` before unlinking only regular files at `accountOriginalPath`; missing files
+ * count as paid; any symlink, directory, or unremovable path stays owed without throwing.
  */
 function payOwedOriginals(
   db: SqliteDatabase,
@@ -106,18 +153,14 @@ function payOwedOriginals(
         'orig_owed_paid',
       );
       for (const row of rows) {
-        const filePath = accountOriginalPath(dataDir, row.account_id, row.item_id);
-        let isRegularFile = false;
-        try {
-          const st = lstatSync(filePath);
-          isRegularFile = st.isFile();
-        } catch (err) {
-          if (isEnoent(err)) del.run(row.account_id, row.item_id);
+        const check = resolveSafeOriginalLeaf(dataDir, row.account_id, row.item_id);
+        if (check.status === 'missing') {
+          del.run(row.account_id, row.item_id);
           continue;
         }
-        if (!isRegularFile) continue;
+        if (check.status !== 'regular') continue;
         try {
-          unlinkSync(filePath);
+          unlinkSync(check.path);
           del.run(row.account_id, row.item_id);
         } catch (err) {
           if (isEnoent(err)) del.run(row.account_id, row.item_id);

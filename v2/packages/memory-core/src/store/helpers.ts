@@ -2,14 +2,18 @@
 
 import { createHash } from 'node:crypto';
 import type { ItemOriginal, ScopedItem, UpsertChunkInput } from '../contracts/store.ts';
-import type {
-  Chunk,
-  Identity,
-  IdentityNameSource,
-  Person,
-  ResolvedSender,
-  TotalMatching,
-  WorkFailure,
+import {
+  LEVEL_PRIVATE,
+  secureUnitKey,
+  type Chunk,
+  type Identity,
+  type IdentityNameSource,
+  type Level,
+  type Person,
+  type ReadScope,
+  type ResolvedSender,
+  type TotalMatching,
+  type WorkFailure,
 } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 
@@ -206,9 +210,69 @@ export function buildResolvedSender(r: Record<string, unknown>): ResolvedSender 
   };
 }
 
+export interface ScopedUnitRow {
+  readonly id: string;
+  readonly conversation_id: string | null;
+}
+
+/**
+ * Single withholding predicate for every scoped read (L0 Amendment 24, part A; Job C).
+ * A row or chunk above Private is returned with its content only if `scope.maxLevel >= tier`
+ * and, when `scope.secureUnits` is present, every protected member passes
+ * `scope.secureUnits.has(secureUnitKey(row))`.
+ */
+export function isContentWithheld(
+  scope: ReadScope,
+  tier: Level,
+  rows: ScopedUnitRow | readonly ScopedUnitRow[],
+): boolean {
+  if (tier <= LEVEL_PRIVATE) return false;
+  if (tier > scope.maxLevel) return true;
+  if (scope.secureUnits === undefined) return false;
+  const list = Array.isArray(rows) ? rows : [rows];
+  if (list.length === 0) return true;
+  for (const row of list) {
+    if (!scope.secureUnits.has(secureUnitKey(row))) return true;
+  }
+  return false;
+}
+
+export function parseProtectedMembers(raw: unknown): readonly ScopedUnitRow[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: ScopedUnitRow[] = [];
+    for (const entry of parsed) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        typeof (entry as { id?: unknown }).id === 'string'
+      ) {
+        const rec = entry as { id: string; conversation_id?: unknown };
+        out.push({
+          id: rec.id,
+          conversation_id: rec.conversation_id == null ? null : String(rec.conversation_id),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function sqlMaxLevelForScope(scope: ReadScope): Level {
+  return scope.secureUnits !== undefined && scope.secureUnits.size === 0
+    ? LEVEL_PRIVATE
+    : scope.maxLevel;
+}
+
 export function mapScopedItem(
   r: Record<string, unknown>,
   folderNames: readonly string[],
+  namesOnly: boolean,
+  scope: ReadScope,
 ): ScopedItem {
   const {
     sender_person_id: _1,
@@ -216,16 +280,25 @@ export function mapScopedItem(
     sender_name_source: _3,
     sender_value_norm: _4,
     sender_person_name: _5,
+    _has_body_text: _6,
     ...base
   } = r;
+  const tier = Number(r.tier) as Level;
+  const conversationId = r.conversation_id == null ? null : String(r.conversation_id);
+  const withheld = isContentWithheld(scope, tier, {
+    id: String(r.id),
+    conversation_id: conversationId,
+  });
   return {
     ...(base as unknown as ScopedItem),
+    body_text: withheld || r.body_text == null ? null : String(r.body_text),
     is_from_me: Number(r.is_from_me) === 1,
     saved_at_estimated: Number(r.saved_at_estimated) === 1,
     extract_partial: Number(r.extract_partial) === 1,
-    content_withheld: Number(r.content_withheld) === 1,
+    content_withheld: withheld,
     resolved_sender: buildResolvedSender(r),
     conversation_title: r.conversation_title == null ? null : String(r.conversation_title),
     folder_names: folderNames,
+    names_only: namesOnly,
   };
 }
