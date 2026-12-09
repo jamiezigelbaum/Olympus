@@ -1,17 +1,42 @@
-// SurfaceClient contract conformance suite (Plan 4.2, 6, 11.8, R18, R27, R37, freeze review C).
+// SurfaceClient contract conformance suite (Plan 4.2, 6, 11.8, R18, R27, R37, freeze review C, A13).
 
 import { describe, expect, test } from '../../../testkit.ts';
-import type { SurfaceClient, TurnFacts } from '../src/contracts/surface-client.ts';
+import type {
+  ApprovalDecisionChannel,
+  SurfaceClient,
+  SurfaceManageInput,
+  SurfaceManageResult,
+  TurnFacts,
+} from '../src/contracts/surface-client.ts';
 import { DEFAULT_LIMITS, type Limits } from '../src/limits.ts';
-import type { VerbOutcome } from '../src/types.ts';
+import type { ReadInput, ReadResult, VerbOutcome } from '../src/types.ts';
 
 export interface SurfaceClientFactoryOptions {
   readonly limits: Limits;
 }
 
-export type SurfaceClientFactory = (
+export type SurfaceClientFactory<
+  TManageOp = SurfaceManageInput,
+  TManageRes = SurfaceManageResult,
+  TReadRes extends ReadResult = ReadResult,
+> = (
   options: SurfaceClientFactoryOptions,
-) => SurfaceClient | Promise<SurfaceClient>;
+) =>
+  | SurfaceClient<TManageOp, TManageRes, TReadRes>
+  | Promise<SurfaceClient<TManageOp, TManageRes, TReadRes>>;
+
+export interface SurfaceApprovalCheckFixture {
+  /** Read input that the engine or fake holds for the owner's tap until approved. */
+  readonly heldRead: ReadInput;
+  /** A second held read with changed input (different request hash, therefore its own approval). */
+  readonly otherHeldRead: ReadInput;
+  /** Decision channel accepted by the client's token for `decideApproval`. */
+  readonly decisionChannel?: ApprovalDecisionChannel;
+}
+
+export interface SurfaceClientConformanceOptions {
+  readonly approvalCheck?: SurfaceApprovalCheckFixture;
+}
 
 function ownerTurn(surface: SurfaceClient['surfaceKind']): TurnFacts {
   return {
@@ -35,6 +60,12 @@ function nonOwnerGroupTurn(): TurnFacts {
   };
 }
 
+function defaultDecisionChannel(surface: SurfaceClient['surfaceKind']): ApprovalDecisionChannel {
+  if (surface === 'openclaw') return 'openclaw';
+  if (surface === 'mcp') return 'mcp_elicitation';
+  return 'dashboard_touch';
+}
+
 const MAX_POLL_STEPS = 5;
 
 async function awaitDone<T>(
@@ -54,9 +85,10 @@ async function awaitDone<T>(
   throw new Error(`Verb did not reach status: 'done' within ${MAX_POLL_STEPS} polls`);
 }
 
-export function runSurfaceClientConformance(
-  makeClient: SurfaceClientFactory,
+export function runSurfaceClientConformance<TReadRes extends ReadResult = ReadResult>(
+  makeClient: SurfaceClientFactory<SurfaceManageInput, SurfaceManageResult, TReadRes>,
   label = 'SurfaceClient',
+  options?: SurfaceClientConformanceOptions,
 ): void {
   const makeOptions = (): SurfaceClientFactoryOptions => ({
     limits: Object.freeze({ ...DEFAULT_LIMITS }),
@@ -110,6 +142,105 @@ export function runSurfaceClientConformance(
         client.search({ query: 'anything', call_id }, other),
       );
       expect(searchRes.hits).toHaveLength(0);
+
+      if (typeof client.checkApproval === 'function') {
+        const prompt = await client.checkApproval({ verb: 'read', input: { item_ids: [] } }, other);
+        expect(prompt).toBeNull();
+      }
     });
+
+    if (options?.approvalCheck) {
+      const fixture = options.approvalCheck;
+      test(
+        'A13: checkApproval reports held reads before any call, consumes each approval once,' +
+          ' and separates approvals by session and request hash',
+        async () => {
+          const client = await makeClient(makeOptions());
+          expect(typeof client.checkApproval).toBe('function');
+          const checkApproval = client.checkApproval!;
+          const turnA = ownerTurn(client.surfaceKind);
+          const turnB: TurnFacts = {
+            ...turnA,
+            session_id: 'sess-owner-other',
+            turn_id: 'turn-other-1',
+          };
+          const other = nonOwnerGroupTurn();
+          const channel = fixture.decisionChannel ?? defaultDecisionChannel(client.surfaceKind);
+
+          // Non-owner never receives an approval prompt from checkApproval.
+          expect(await checkApproval({ verb: 'read', input: fixture.heldRead }, other)).toBeNull();
+
+          // A held read is reported by checkApproval before any read call.
+          const promptA1 = await checkApproval({ verb: 'read', input: fixture.heldRead }, turnA);
+          expect(promptA1).not.toBeNull();
+          expect(typeof promptA1?.approval_id).toBe('string');
+          expect((promptA1?.approval_id ?? '').length).toBeGreaterThan(0);
+          expect(typeof promptA1?.approval_url).toBe('string');
+          expect(typeof promptA1?.summary).toBe('string');
+          expect(typeof promptA1?.expires_at).toBe('number');
+
+          // Same hash (ignoring call_id) and same caller returns the same pending approval.
+          const promptA1Same = await checkApproval(
+            { verb: 'read', input: { ...fixture.heldRead, call_id: 'call-ignored-for-hash' } },
+            turnA,
+          );
+          expect(promptA1Same?.approval_id).toBe(promptA1?.approval_id);
+
+          // Identical call from another session is held on its own distinct approval.
+          const promptB = await checkApproval({ verb: 'read', input: fixture.heldRead }, turnB);
+          expect(promptB).not.toBeNull();
+          expect(promptB?.approval_id).not.toBe(promptA1?.approval_id);
+
+          // Changed input hashes differently and gets its own distinct approval.
+          const promptOther = await checkApproval(
+            { verb: 'read', input: fixture.otherHeldRead },
+            turnA,
+          );
+          expect(promptOther).not.toBeNull();
+          expect(promptOther?.approval_id).not.toBe(promptA1?.approval_id);
+          expect(promptOther?.approval_id).not.toBe(promptB?.approval_id);
+
+          // Approve session A's held read by id.
+          const decided = await client.decideApproval({
+            approval_id: promptA1!.approval_id,
+            decision: 'approve',
+            channel,
+          });
+          expect(decided.approval_id).toBe(promptA1!.approval_id);
+          expect(decided.status).toBe('approved');
+
+          // Session B and changed input remain held on their own approvals.
+          const stillHeldB = await checkApproval({ verb: 'read', input: fixture.heldRead }, turnB);
+          expect(stillHeldB?.approval_id).toBe(promptB?.approval_id);
+          const stillHeldOther = await checkApproval(
+            { verb: 'read', input: fixture.otherHeldRead },
+            turnA,
+          );
+          expect(stillHeldOther?.approval_id).toBe(promptOther?.approval_id);
+
+          // After approval, session A's read flows once.
+          const firstRead = await awaitDone((call_id) =>
+            client.read({ ...fixture.heldRead, call_id }, turnA),
+          );
+          expect(firstRead.approval_required).toBeUndefined();
+
+          // An identical second call from session A is held again on a fresh approval.
+          const secondRead = await awaitDone((call_id) =>
+            client.read({ ...fixture.heldRead, call_id }, turnA),
+          );
+          expect(secondRead.approval_required).toBeDefined();
+          expect(secondRead.approval_required?.approval_id).not.toBe(promptA1?.approval_id);
+
+          const promptA2 = await checkApproval({ verb: 'read', input: fixture.heldRead }, turnA);
+          expect(promptA2?.approval_id).toBe(secondRead.approval_required?.approval_id);
+
+          // Session B's read is still held on its own approval.
+          const readB = await awaitDone((call_id) =>
+            client.read({ ...fixture.heldRead, call_id }, turnB),
+          );
+          expect(readB.approval_required?.approval_id).toBe(promptB?.approval_id);
+        },
+      );
+    }
   });
 }
