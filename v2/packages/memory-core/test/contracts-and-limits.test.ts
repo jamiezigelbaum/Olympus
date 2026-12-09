@@ -1230,11 +1230,61 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(Object.isFrozen(unitScoped)).toBe(true);
     expect(isMintedReadScope(unitScoped)).toBe(true);
     expect(() => assertMintedReadScope(unitScoped)).not.toThrow();
-    expect(unitScoped.secureUnits?.has('conv:chat-1')).toBe(true);
-    expect(unitScoped.secureUnits?.has('item:item-2')).toBe(true);
+    const units = unitScoped.secureUnits;
+    expect(units).toBeDefined();
+    expect(units instanceof Set).toBe(false);
+    expect(Object.isFrozen(units)).toBe(true);
+    expect(units?.has('conv:chat-1')).toBe(true);
+    expect(units?.has('item:item-2')).toBe(true);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+    // Repeated iteration works cleanly.
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    // Type-level check: secureUnits is a read-only interface, not a ReadonlySet backed by a Set.
+    type ScopeUnits = NonNullable<ReadScope['secureUnits']>;
+    type AssertFalse<T extends false> = T;
+    const _notReadonlySet: AssertFalse<ScopeUnits extends ReadonlySet<string> ? true : false> =
+      false;
+    const _noAddMethod: AssertFalse<'add' extends keyof ScopeUnits ? true : false> = false;
+    expect(_notReadonlySet).toBe(false);
+    expect(_noAddMethod).toBe(false);
+
     // Copying: mutating the caller's set after minting must not affect the minted scope.
     inputSet.add('item:sneaky');
-    expect(unitScoped.secureUnits?.has('item:sneaky')).toBe(false);
+    expect(units?.has('item:sneaky')).toBe(false);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    // Tamper resistance: Set.prototype.add.call and cast-and-add cannot widen the minted scope.
+    expect(() => Set.prototype.add.call(units, 'item:tampered-proto')).toThrow();
+    expect(units?.has('item:tampered-proto')).toBe(false);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    expect(() => (units as unknown as Set<string>).add('item:tampered-cast')).toThrow();
+    expect(units?.has('item:tampered-cast')).toBe(false);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    expect(() => Set.prototype.delete.call(units, 'conv:chat-1')).toThrow();
+    expect(() => Set.prototype.clear.call(units)).toThrow();
+    expect(units?.has('conv:chat-1')).toBe(true);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    // A minted scope's secureUnits view can itself be passed to createElevatedReadScope.
+    const copiedFromView = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-units-copy',
+      reason: 'copy from ReadonlySecureUnits view',
+      secureUnits: units,
+    });
+    expect(copiedFromView.secureUnits?.size).toBe(2);
+    expect(copiedFromView.secureUnits ? [...copiedFromView.secureUnits] : []).toEqual([
+      'conv:chat-1',
+      'item:item-2',
+    ]);
 
     // Empty set is allowed.
     const emptyScoped = createElevatedReadScope({
@@ -1244,6 +1294,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       secureUnits: new Set<string>(),
     });
     expect(emptyScoped.secureUnits?.size).toBe(0);
+    expect(emptyScoped.secureUnits ? [...emptyScoped.secureUnits] : null).toEqual([]);
     expect(isMintedReadScope(emptyScoped)).toBe(true);
 
     // Non-Secure maxLevel with secureUnits throws.

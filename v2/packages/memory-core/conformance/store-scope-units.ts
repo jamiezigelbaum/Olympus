@@ -542,9 +542,52 @@ export function registerStoreScopeUnitsConformance(helpers: StoreCoreHelpers): v
       secureUnits: mutableInput,
     });
     mutableInput.add('item:mutated-after');
-    expect(mintedWithUnits.secureUnits?.has('item:one')).toBe(true);
-    expect(mintedWithUnits.secureUnits?.has('item:mutated-after')).toBe(false);
+    const units = mintedWithUnits.secureUnits;
+    expect(units).toBeDefined();
+    expect(units instanceof Set).toBe(false);
+    expect(Object.isFrozen(units)).toBe(true);
+    expect(units?.has('item:one')).toBe(true);
+    expect(units?.has('item:mutated-after')).toBe(false);
     expect(Object.isFrozen(mintedWithUnits)).toBe(true);
+
+    // Immutability after minting: neither Set.prototype.add.call nor a cast-and-add may widen
+    // membership, and size and iteration must remain unchanged.
+    const beforeSize = units?.size ?? -1;
+    const beforeIter = units ? [...units] : [];
+    expect(beforeSize).toBe(1);
+    expect(beforeIter).toEqual(['item:one']);
+
+    try {
+      Set.prototype.add.call(units, 'item:tampered-proto');
+    } catch {
+      // Expected: secureUnits is a read-only view, not a Set instance.
+    }
+    expect(units?.has('item:tampered-proto')).toBe(false);
+    expect(units?.size).toBe(beforeSize);
+    expect(units ? [...units] : []).toEqual(beforeIter);
+
+    try {
+      (units as unknown as Set<string>).add('item:tampered-cast');
+    } catch {
+      // Expected: no add method on the read-only view.
+    }
+    expect(units?.has('item:tampered-cast')).toBe(false);
+    expect(units?.size).toBe(beforeSize);
+    expect(units ? [...units] : []).toEqual(beforeIter);
+
+    try {
+      Set.prototype.delete.call(units, 'item:one');
+    } catch {
+      // Expected: not a Set instance.
+    }
+    try {
+      Set.prototype.clear.call(units);
+    } catch {
+      // Expected: not a Set instance.
+    }
+    expect(units?.has('item:one')).toBe(true);
+    expect(units?.size).toBe(beforeSize);
+    expect(units ? [...units] : []).toEqual(beforeIter);
 
     const emptyUnitsScope = createElevatedReadScope({
       maxLevel: LEVEL_SECURE,
@@ -553,6 +596,7 @@ export function registerStoreScopeUnitsConformance(helpers: StoreCoreHelpers): v
       secureUnits: new Set<string>(),
     });
     expect(emptyUnitsScope.secureUnits?.size).toBe(0);
+    expect(emptyUnitsScope.secureUnits ? [...emptyUnitsScope.secureUnits] : null).toEqual([]);
 
     await withTempDir('olympus-store-a24-forged-', async (dir) => {
       const store = await makeStore(dir, makeOptions());
@@ -563,6 +607,36 @@ export function registerStoreScopeUnitsConformance(helpers: StoreCoreHelpers): v
           callerId: 'a24-legit',
           reason: 'baseline for spread forgery test',
         });
+
+        // Tampering with a minted unit-scoped ReadScope must not widen what the Store releases.
+        const tamperScope = createElevatedReadScope({
+          maxLevel: LEVEL_SECURE,
+          callerId: 'a24-tamper-store',
+          reason: 'verify tamper resistance against store reads',
+          secureUnits: fx.allowedSetS,
+        });
+        const forbiddenUnit = fx.unitByItemId.get(fx.standaloneSecOutSId);
+        expect(forbiddenUnit).toBeDefined();
+        const tamperBeforeSize = tamperScope.secureUnits?.size ?? -1;
+        const tamperBeforeIter = tamperScope.secureUnits ? [...tamperScope.secureUnits] : [];
+        try {
+          Set.prototype.add.call(tamperScope.secureUnits, forbiddenUnit);
+        } catch {
+          // Expected.
+        }
+        try {
+          (tamperScope.secureUnits as unknown as Set<string>).add(forbiddenUnit!);
+        } catch {
+          // Expected.
+        }
+        expect(tamperScope.secureUnits?.has(forbiddenUnit!)).toBe(false);
+        expect(tamperScope.secureUnits?.size).toBe(tamperBeforeSize);
+        expect(tamperScope.secureUnits ? [...tamperScope.secureUnits] : []).toEqual(
+          tamperBeforeIter,
+        );
+        const withheldAfterTamper = await store.getItem(tamperScope, fx.standaloneSecOutSId);
+        expect(withheldAfterTamper?.content_withheld).toBe(true);
+        expect(withheldAfterTamper?.body_text).toBeNull();
         const forgedScopes: readonly ReadScope[] = [
           {
             maxLevel: LEVEL_SECURE,
