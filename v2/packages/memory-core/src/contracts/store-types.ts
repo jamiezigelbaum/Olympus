@@ -291,6 +291,21 @@ export interface ImportSettledItemInput extends UpsertItemInput {
   readonly screened_hash?: string | null;
 }
 
+/**
+ * Why an item has its level (L0 Amendment 48), read in one statement from the store's one resolver.
+ * `rule` is the owner rule the resolver's order picked, or null when no rule decided (`judge`,
+ * `pending`, `secret_screen`). When it is not null, `rule.tier === tier`.
+ */
+export interface ItemLevelReason {
+  readonly item_id: string;
+  readonly status: ItemStatus;
+  readonly tier: Level;
+  readonly tier_source: TierSource;
+  readonly rule: OwnerRule | null;
+  readonly tier_model: string | null;
+  readonly judge_version: string | null;
+}
+
 /** The fields a write names an item by (L0 Amendment 47 part 2). */
 export interface ImportedItemKey {
   readonly account_id: string;

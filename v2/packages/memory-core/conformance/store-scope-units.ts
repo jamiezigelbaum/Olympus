@@ -111,6 +111,22 @@ const SCOPED_METHOD_SPECS: Record<ScopedStoreMethodName, ScopedMethodSpec> = {
     callWithForged: (store, forged, fx) => store.getItem(forged, fx.standaloneSecInSId),
   },
 
+  explainItemLevel: {
+    async verify({ store, fx, priv, sec, scopeS, scopeEmpty }) {
+      for (const id of fx.allItemIds) {
+        for (const scope of [priv, sec, scopeS, scopeEmpty]) {
+          const [reason, item] = await Promise.all([
+            store.explainItemLevel(scope, id),
+            store.getItem(scope, id),
+          ]);
+          expect(reason === null).toBe(item === null);
+          if (reason !== null && item !== null) expect(reason.tier).toBe(item.tier);
+        }
+      }
+    },
+    callWithForged: (store, forged, fx) => store.explainItemLevel(forged, fx.standaloneSecInSId),
+  },
+
   getItems: {
     async verify({ store, fx, priv, sec, scopeS, scopeEmpty, scopeFull, raised }) {
       const [rPriv, rSec, rS, rEmpty] = await Promise.all([
