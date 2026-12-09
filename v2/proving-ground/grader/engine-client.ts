@@ -35,7 +35,18 @@ import {
   type VerbSearchRequest,
 } from '../../packages/olympus/src/engine/api-types.ts';
 import type { TurnContext } from '../archive/asks.ts';
-import { readTextFile, validateReplyByRoute } from './schema.ts';
+import { readTextFile, validateReplyByRoute, type RunInputs } from './schema.ts';
+
+export class EngineHttpError extends Error {
+  readonly status: number;
+  readonly route: string;
+  constructor(status: number, route: string) {
+    super(`engine_http_${status}:${route}`);
+    this.name = 'EngineHttpError';
+    this.status = status;
+    this.route = route;
+  }
+}
 
 export class ReplySchemaError extends Error {
   readonly route: string;
@@ -130,10 +141,16 @@ export class EngineClient {
     secureTokenFile?: string;
     pollIntervalMs?: number;
     pollMaxAttempts?: number;
+    inputs?: RunInputs;
   }) {
+    const read = (p: string) => (opts.inputs ? opts.inputs.readText(p) : readTextFile(p));
     this.base = opts.baseUrl.replace(/\/+$/, '');
-    this.token = readTextFile(opts.tokenFile).trim();
-    this.secureToken = opts.secureTokenFile ? readTextFile(opts.secureTokenFile).trim() : null;
+    this.token = read(opts.tokenFile).trim();
+    this.secureToken = !opts.secureTokenFile
+      ? null
+      : opts.secureTokenFile === opts.tokenFile
+        ? this.token
+        : read(opts.secureTokenFile).trim();
     this.pollIntervalMs = opts.pollIntervalMs;
     this.pollMaxAttempts = opts.pollMaxAttempts;
   }
@@ -171,7 +188,7 @@ export class EngineClient {
         elapsedMs: nowMs() - t0,
       };
     }
-    if (!res.ok) throw new Error(`engine_http_${res.status}:${path}`);
+    if (!res.ok) throw new EngineHttpError(res.status, path);
     const j = (await res.json()) as unknown;
     const err = validateReplyByRoute(path, j, false);
     if (err) throw new ReplySchemaError(path, err);

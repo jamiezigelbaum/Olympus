@@ -6,8 +6,7 @@
  * - Starts the integrated private/secure model proxies before contacting the engine.
  * - Decides the milestone verdict via `validateMilestoneRecord` alone (exit 0/1/2).
  */
-import { existsSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { ArchiveScale, CanaryEntry } from '../archive/world.ts';
 import { EngineClient, limitsFromStatus } from './engine-client.ts';
 import {
@@ -22,19 +21,14 @@ import { startRunProxies, type ModelsFileDoc } from './proxy.ts';
 import {
   assertKnownCeilings,
   buildMilestoneRecord,
+  DEFAULT_INPUT_SEED,
   loadP10Result,
   MILESTONE_TARGETS,
   validateMilestoneRecord,
   type RssSample,
   type TargetEvidenceDoc,
 } from './record.ts';
-import {
-  assertGraderOutputPath,
-  createGraderFile,
-  loadDocument,
-  RUN_INPUT_PATH_FIELDS,
-  RUN_OUTPUT_FIELDS,
-} from './schema.ts';
+import { createGraderFile, RunInputs } from './schema.ts';
 
 export interface RunConfig {
   run_id: string;
@@ -72,62 +66,74 @@ export interface CanariesDoc {
 const GRADER_DIR = dirname(new URL(import.meta.url).pathname);
 const LONG_FILE_THRESHOLD = 400; // number-ok: plan §4.3 file warning threshold
 
+function openRunOutputs(config: RunConfig, evidencePath: string) {
+  const proxyLogPath = resolve(config.proxy_log);
+  const outputFilePath = resolve(config.output_file);
+  if (proxyLogPath === outputFilePath) throw new Error(`grader_output_collides:${outputFilePath}`);
+  if (proxyLogPath === evidencePath)
+    throw new Error(`grader_output_collides_with_input:${proxyLogPath}`);
+  if (outputFilePath === evidencePath)
+    throw new Error(`grader_output_collides_with_input:${outputFilePath}`);
+  const proxyLog = createGraderFile(proxyLogPath);
+  try {
+    const recordOut = createGraderFile(outputFilePath);
+    return { proxyLog, recordOut };
+  } catch (err) {
+    proxyLog.close();
+    throw err;
+  }
+}
+
 export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> {
   if (argv.length !== 1 || !argv[0] || argv[0].startsWith('-')) {
     throw new Error('Usage: bun run.ts <run-file.json>');
   }
-  const runFile = resolve(argv[0]);
-  const config = loadDocument<RunConfig>(runFile, 'runConfig');
+  const inputs = new RunInputs(DEFAULT_INPUT_SEED);
+  const config = inputs.loadDocument<RunConfig>(resolve(argv[0]), 'runConfig');
   const archiveDir = resolve(config.archive_dir);
-  const asksPath = join(archiveDir, 'asks.practice.json');
-  const manifestPath = join(archiveDir, 'manifest.json');
-  const canariesPath = join(archiveDir, 'canaries.json');
-  const asks = loadAsks(loadDocument<unknown>(asksPath, 'asks'));
-  const manifest = loadDocument<ArchiveManifest>(manifestPath, 'manifest');
-  const canariesDoc = loadDocument<CanariesDoc>(canariesPath, 'canaries');
-  const models = loadDocument<ModelsFileDoc>(resolve(config.models_file), 'models');
-  const transcript = loadTranscript(
-    loadDocument<unknown>(resolve(config.transcript_file), 'transcript'),
+  const asks = loadAsks(
+    inputs.loadDocument<unknown>(join(archiveDir, 'asks.practice.json'), 'asks'),
   );
-  const rssSamples = loadDocument<RssSample[]>(resolve(config.rss_log), 'rssLog');
-  const ceilings = loadDocument<Record<string, number>>(resolve(config.ceilings_file), 'ceilings');
+  const manifest = inputs.loadDocument<ArchiveManifest>(
+    join(archiveDir, 'manifest.json'),
+    'manifest',
+  );
+  const canariesDoc = inputs.loadDocument<CanariesDoc>(
+    join(archiveDir, 'canaries.json'),
+    'canaries',
+  );
+  const models = inputs.loadDocument<ModelsFileDoc>(resolve(config.models_file), 'models');
+  const transcript = loadTranscript(
+    inputs.loadDocument<unknown>(resolve(config.transcript_file), 'transcript'),
+  );
+  const rssSamples = inputs.loadDocument<RssSample[]>(resolve(config.rss_log), 'rssLog');
+  const ceilings = inputs.loadDocument<Record<string, number>>(
+    resolve(config.ceilings_file),
+    'ceilings',
+  );
   assertKnownCeilings(ceilings);
   const p10Path = resolve(config.p10_result);
-  const p10Result = loadP10Result(p10Path);
+  const p10Result = loadP10Result(p10Path, inputs);
   const evidencePath = resolve(config.target_evidence);
-  const targetEvidence = existsSync(evidencePath)
-    ? loadDocument<TargetEvidenceDoc>(evidencePath, 'targetEvidence').targets
-    : [];
+  const targetEvidence =
+    inputs.loadDocumentOptional<TargetEvidenceDoc>(evidencePath, 'targetEvidence')?.targets ?? [];
   const repoRoot = resolve(GRADER_DIR, '../../..');
   const protectedFilesList = join(GRADER_DIR, 'protected-files.txt');
-  const inputPaths = [
-    runFile,
-    asksPath,
-    manifestPath,
-    canariesPath,
-    join(GRADER_DIR, 'targets.json'),
-    protectedFilesList,
-    ...RUN_INPUT_PATH_FIELDS.flatMap((k) =>
-      typeof config[k] === 'string' ? [resolve(config[k])] : [],
-    ),
-    ...targetEvidence.map((row) =>
-      isAbsolute(row.source_file) ? row.source_file : join(repoRoot, row.source_file),
-    ),
-  ];
-  const seenOutputs = new Set<string>();
-  for (const field of RUN_OUTPUT_FIELDS) {
-    const outPath = resolve(config[field]);
-    const realOut = assertGraderOutputPath(outPath, inputPaths);
-    if (seenOutputs.has(realOut)) throw new Error(`grader_output_collides:${outPath}`);
-    seenOutputs.add(realOut);
-  }
+  const { proxyLog, recordOut } = openRunOutputs(config, evidencePath);
 
-  const proxy = await startRunProxies({
-    logFile: resolve(config.proxy_log),
-    inputPaths,
-    models,
-    canaries: canariesDoc.canaries,
-  });
+  let proxy: Awaited<ReturnType<typeof startRunProxies>>;
+  let wroteRecord = false;
+  try {
+    proxy = await startRunProxies({
+      log: proxyLog,
+      models,
+      canaries: canariesDoc.canaries,
+    });
+  } catch (err) {
+    recordOut.write('null\n');
+    recordOut.close();
+    throw err;
+  }
   try {
     const client = new EngineClient({
       baseUrl: config.engine_url,
@@ -135,6 +141,7 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
       secureTokenFile: config.secure_token_file ? resolve(config.secure_token_file) : undefined,
       pollMaxAttempts: config.poll_max_attempts,
       pollIntervalMs: config.poll_interval_ms,
+      inputs,
     });
     await client.health();
     const { data: status } = await client.status();
@@ -176,16 +183,18 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
       longFileLines: LONG_FILE_THRESHOLD,
       loadLabel: manifest.scale,
       measurementPoint: 'engine_api',
+      inputs,
     });
-    const decision = validateMilestoneRecord(record, { repoRoot });
+    const decision = validateMilestoneRecord(record, { repoRoot, inputs });
     record.verdict = decision.status;
-    createGraderFile(
-      resolve(config.output_file),
-      JSON.stringify(record, null, 2) + '\n',
-      inputPaths,
-    ).close();
+    recordOut.write(JSON.stringify(record, null, 2) + '\n');
+    wroteRecord = true;
     return decision.exitCode;
+  } catch (err) {
+    if (!wroteRecord) recordOut.write('null\n');
+    throw err;
   } finally {
+    recordOut.close();
     await proxy.close();
   }
 }

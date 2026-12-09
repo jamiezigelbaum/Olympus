@@ -1,11 +1,12 @@
 /**
- * Wall 1 & Wall 5.2 (One decode, one loader, one writer): single Ajv JSON Schema
- * validator and the SOLE file in the grader that calls `readFileSync`, `JSON.parse`,
- * `writeFileSync`, or `appendFileSync`. Every frozen `/v1` and grader document
- * schema is derived from its TypeScript type tables in the repo.
+ * Wall 1, Wall 5.2 & Step 6 (One decode, one loader, one handle writer): single
+ * Ajv JSON Schema validator and the SOLE file in the grader that opens/reads/writes
+ * files or calls `JSON.parse`. Every grader output is created with exclusive create
+ * (`wx`) and written solely through its open handle; run inputs are opened once and
+ * read through one handle.
  */
-import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { closeSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { Ajv, type SchemaObject, type ValidateFunction } from 'ajv';
 import ts from 'typescript';
 import type { ItemFilter, MediaKind } from '../../packages/memory-core/src/types.ts';
@@ -32,8 +33,18 @@ const TYPE_FILES = [
 const decls = new Map<string, ts.InterfaceDeclaration | ts.TypeAliasDeclaration>();
 const consts = new Map<string, ts.Expression>();
 
-export const readTextFile = (filePath: string): string => readFileSync(filePath, 'utf8');
-export const readBytesFile = (filePath: string): Buffer => readFileSync(filePath);
+function readBytesViaHandle(filePath: string): Buffer {
+  const fd = openSync(filePath, 'r');
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export const readBytesFile = (filePath: string): Buffer => readBytesViaHandle(filePath);
+export const readTextFile = (filePath: string): string =>
+  readBytesViaHandle(filePath).toString('utf8');
 export const parseJson = (raw: string): unknown => JSON.parse(raw);
 
 for (const rel of TYPE_FILES) {
@@ -410,58 +421,99 @@ const runNonPath = wSet('run_id engine_url poll_max_attempts poll_interval_ms');
 export const RUN_OUTPUT_FIELDS = runKeys.filter((k) => runOutSet.has(k)) as readonly RunOutKey[];
 export const RUN_INPUT_PATH_FIELDS = runKeys.filter((k) => !runOutSet.has(k) && !runNonPath.has(k));
 
-const createdGraderFiles = new Set<string>();
-
-export function canonicalPath(filePath: string): string {
-  let cur = resolve(filePath);
-  const tail: string[] = [];
-  for (;;) {
-    try {
-      return join(realpathSync(cur), ...tail.reverse());
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      const parent = dirname(cur);
-      if ((code !== 'ENOENT' && code !== 'ENOTDIR') || parent === cur) return resolve(filePath);
-      tail.push(basename(cur));
-      cur = parent;
-    }
-  }
+export interface GraderOutputHandle {
+  write(chunk: string): void;
+  append(chunk: string): void;
+  close(): void;
 }
 
-export function assertGraderOutputPath(filePath: string, inputPaths: readonly string[] = []) {
-  const target = canonicalPath(filePath);
-  if (inputPaths.some((p) => canonicalPath(p) === target)) {
-    throw new Error(`grader_output_collides_with_input:${filePath}`);
-  }
-  return target;
-}
-
-export function createGraderFile(
-  filePath: string,
-  content: string,
-  inputPaths: readonly string[] = [],
-) {
-  assertGraderOutputPath(filePath, inputPaths);
+export function createGraderFile(filePath: string, content = ''): GraderOutputHandle {
+  let fd: number | null;
   try {
-    writeFileSync(filePath, content, { encoding: 'utf8', flag: 'wx' });
+    // Exclusive create with O_APPEND ('ax' = O_WRONLY | O_CREAT | O_EXCL | O_APPEND).
+    fd = openSync(filePath, 'ax');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
       throw new Error(`grader_output_exists:${filePath}`);
     }
     throw err;
   }
-  const owned = canonicalPath(filePath);
-  createdGraderFiles.add(owned);
-  return {
-    path: owned,
-    append(chunk: string) {
-      const ok =
-        createdGraderFiles.has(owned) && existsSync(owned) && canonicalPath(filePath) === owned;
-      if (!ok) throw new Error(`grader_append_unowned:${filePath}`);
-      appendFileSync(owned, chunk, 'utf8');
-    },
-    close: () => void createdGraderFiles.delete(owned),
+  const write = (chunk: string) => {
+    if (fd === null) throw new Error('grader_output_closed');
+    if (!chunk.length) return;
+    const buf = Buffer.from(chunk, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      const slice = offset === 0 ? buf : buf.subarray(offset);
+      const written = writeSync(fd, slice);
+      if (written <= 0) throw new Error('grader_output_short_write');
+      offset += written;
+    }
   };
+  try {
+    if (content) write(content);
+  } catch (err) {
+    closeSync(fd);
+    fd = null;
+    throw err;
+  }
+  return {
+    write,
+    append: write,
+    close() {
+      if (fd === null) return;
+      const toClose = fd;
+      fd = null;
+      closeSync(toClose);
+    },
+  };
+}
+
+export class RunInputs {
+  private readonly cache = new Map<string, Buffer | null>();
+
+  constructor(seed: ReadonlyArray<readonly [string, Buffer]> = []) {
+    for (const [filePath, bytes] of seed) this.cache.set(resolve(filePath), bytes);
+  }
+
+  readBytesOptional(filePath: string): Buffer | null {
+    const key = resolve(filePath);
+    if (this.cache.has(key)) return this.cache.get(key)!;
+    try {
+      const bytes = readBytesViaHandle(key);
+      this.cache.set(key, bytes);
+      return bytes;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.cache.set(key, null);
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  readBytes(filePath: string): Buffer {
+    const bytes = this.readBytesOptional(filePath);
+    if (bytes === null) {
+      throw Object.assign(new Error(`ENOENT:${filePath}`), { code: 'ENOENT' });
+    }
+    return bytes;
+  }
+
+  readText(filePath: string): string {
+    return this.readBytes(filePath).toString('utf8');
+  }
+
+  loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
+    const bytes = this.readBytesOptional(filePath);
+    if (bytes === null) throw new Error(`document_missing:${name}:${filePath}`);
+    return parseDocumentBytes<T>(bytes, name);
+  }
+
+  loadDocumentOptional<T>(filePath: string, name: DocumentSchemaName): T | null {
+    const bytes = this.readBytesOptional(filePath);
+    return bytes === null ? null : parseDocumentBytes<T>(bytes, name);
+  }
 }
 
 const asksListSchema = () => arr(schemaFromType('AskSpec'), { minItems: 1, uniqueBy: 'id' });
@@ -582,9 +634,8 @@ const DOCUMENT_VALIDATORS = {
 
 export type DocumentSchemaName = keyof typeof DOCUMENT_VALIDATORS;
 
-export function loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
-  if (!existsSync(filePath)) throw new Error(`document_missing:${name}:${filePath}`);
-  const raw = readTextFile(filePath).trim();
+export function parseDocumentBytes<T>(bytes: Buffer, name: DocumentSchemaName): T {
+  const raw = bytes.toString('utf8').trim();
   const isJsonl = name === 'transcript' && !raw.startsWith('{') && !raw.startsWith('[');
   const parsed: unknown = isJsonl
     ? raw
@@ -607,12 +658,33 @@ export function loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
   return parsed as T;
 }
 
+export function loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
+  let bytes: Buffer;
+  try {
+    bytes = readBytesViaHandle(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`document_missing:${name}:${filePath}`);
+    }
+    throw err;
+  }
+  return parseDocumentBytes<T>(bytes, name);
+}
+
 export function loadJsonLines<T>(filePath: string, name: DocumentSchemaName) {
-  if (!existsSync(filePath)) throw new Error(`document_missing:${name}:${filePath}`);
+  let text: string;
+  try {
+    text = readTextFile(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`document_missing:${name}:${filePath}`);
+    }
+    throw err;
+  }
   const fn = DOCUMENT_VALIDATORS[name];
   const records: T[] = [];
   let unparseable = 0;
-  for (const line of readTextFile(filePath).split('\n')) {
+  for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     try {
       const parsed = parseJson(line);

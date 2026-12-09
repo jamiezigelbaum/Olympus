@@ -27,6 +27,7 @@ import {
 } from './compare.ts';
 import {
   buildTurn,
+  EngineHttpError,
   ReplySchemaError,
   TURN_CONTEXT_TABLE,
   type EngineClient,
@@ -578,7 +579,10 @@ async function execTool(
       r.elapsedMs,
     );
   } catch (err) {
-    if (err instanceof ReplySchemaError) {
+    if (
+      err instanceof ReplySchemaError ||
+      (err instanceof EngineHttpError && err.status === 400) // number-ok: HTTP 400
+    ) {
       return mkExec(
         { first_tool: firstTool, ids: [], senders: [], citations: [] },
         null,

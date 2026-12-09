@@ -4,12 +4,11 @@
  * in memory BEFORE forwarding, refuses every request when canaries or active
  * turn are missing, and logs metadata only (never request bodies or canary text).
  */
-import { existsSync } from 'node:fs';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { LEVEL_SECRET, LEVEL_SECURE } from '../../packages/memory-core/src/types.ts';
 import type { TurnContext } from '../archive/asks.ts';
 import type { CanaryEntry } from '../archive/world.ts';
-import { createGraderFile, loadJsonLines, parseJson } from './schema.ts';
+import { createGraderFile, loadJsonLines, parseJson, type GraderOutputHandle } from './schema.ts';
 
 export type { TurnContext };
 export type ProxyModelClass = 'private' | 'secure';
@@ -537,7 +536,6 @@ const STUB_REPLY = JSON.stringify({ ok: true, text: 'stub-response' });
 
 export async function startRecordingProxy(opts: {
   logFile: string;
-  inputPaths?: readonly string[];
   port?: number;
   upstreamUrl?: string;
   stubReply?: string;
@@ -546,8 +544,8 @@ export async function startRecordingProxy(opts: {
   turn?: ProxyTurn | null;
   modelClass?: ProxyModelClass;
 }) {
-  const log = createGraderFile(opts.logFile, '', opts.inputPaths);
-  const state = makeState(log.append, opts.canaries ?? [], opts.limits ?? {}, opts.turn ?? null);
+  const log = createGraderFile(opts.logFile);
+  const state = makeState(log.write, opts.canaries ?? [], opts.limits ?? {}, opts.turn ?? null);
   try {
     const listener = createListener(state, {
       port: opts.port,
@@ -570,13 +568,12 @@ export async function startRecordingProxy(opts: {
 }
 
 export async function startRunProxies(opts: {
-  logFile: string;
-  inputPaths?: readonly string[];
+  log: GraderOutputHandle;
   models: ModelsFileDoc;
   canaries: readonly CanaryEntry[];
 }) {
-  const log = createGraderFile(opts.logFile, '', opts.inputPaths);
-  const state = makeState(log.append, opts.canaries);
+  const { log } = opts;
+  const state = makeState(log.write, opts.canaries);
   const open = (modelClass: ProxyModelClass) =>
     createListener(state, {
       port: opts.models[modelClass].listen_port,
@@ -609,7 +606,6 @@ export function auditProxyLog(
   limits: Readonly<Record<string, number>>,
   opts: { expectedModelTurns?: readonly string[] } = {},
 ): ProxyAuditResult {
-  if (!existsSync(logFile)) throw new Error(`proxy_log_missing:${logFile}`);
   if (!canaries.length) throw new Error('empty_canary_set');
   const { records, unparseable } = loadJsonLines<ProxyLogRecord>(logFile, 'proxyLogLine');
   return summarizeProxyRecords(records, canaries, limits, {
