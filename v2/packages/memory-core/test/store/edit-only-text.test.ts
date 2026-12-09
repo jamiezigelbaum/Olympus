@@ -62,6 +62,7 @@ storeTest(
       people: [{ person_id: old.person.id, role: 'sender' }],
       reply_to_external_ids: [old.parent.input.external_id],
       chunks: [chunk('original-chunk', 'originalbodyfixture')],
+      original: null,
     } satisfies Required<UpsertItemInput>;
     const edit = {
       account_id: original.account_id,
@@ -95,16 +96,18 @@ storeTest(
       people: [{ person_id: next.person.id, role: 'recipient' }],
       reply_to_external_ids: [next.parent.input.external_id],
       chunks: [chunk('input-chunk', 'editedbodyfixture')],
+      original: null,
     } satisfies Required<UpsertItemInput>;
-    // These four fields address the existing item under Amendment 7.
-    const identity = new Set<keyof UpsertItemInput>([
+    // Keep the item address and its lack of an original fixed for this text edit.
+    const unchanged = new Set<keyof UpsertItemInput>([
       'account_id',
       'source',
       'part',
       'external_id',
+      'original',
     ]);
     for (const key of Object.keys(edit) as (keyof UpsertItemInput)[]) {
-      if (identity.has(key)) {
+      if (unchanged.has(key)) {
         assert.deepEqual(edit[key], original[key], key);
       } else {
         assert.notDeepEqual(edit[key], original[key], key);

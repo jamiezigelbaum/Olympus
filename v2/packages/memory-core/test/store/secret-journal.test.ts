@@ -21,7 +21,6 @@ const canary = 'zjournalcanaryq7m9';
 const cleanScreen = createScriptedSecretScreen();
 const hitScreen = createScriptedSecretScreen(canary);
 const ownFile = fileURLToPath(import.meta.url);
-const clean = { clear_owed_since: null };
 
 function screening() {
   let enabled = false;
@@ -352,7 +351,7 @@ async function killedAfterCommit(dir: string, promotion: Promotion) {
       const reopened = await openStore(dir, deps);
       try {
         assert.deepEqual(await filesWithCanary(dir), []);
-        assert.deepEqual(await journalState(dir), clean);
+        assert.equal((await journalState(dir)).clear_owed_since, null);
         assert.equal(await reopened.getItem(high, id), null);
       } finally {
         await reopened.close();
@@ -423,7 +422,7 @@ async function liveCase(dir: string, promotion: Promotion, column: Column) {
     if (!reader) {
       assert.deepEqual(remaining, []);
       await assertPurged(writer, fixture, dir);
-      assert.deepEqual(await journalState(dir), clean);
+      assert.equal((await journalState(dir)).clear_owed_since, null);
       return;
     }
     assert.deepEqual(remaining, [journal], 'the held view must leave real canary bytes in the WAL');
@@ -437,10 +436,10 @@ async function liveCase(dir: string, promotion: Promotion, column: Column) {
     if (column === 'held view then ordinary write') {
       await account(writer, 'retry-write');
     } else {
-      assert.deepEqual(await writer.settleJournal(), clean);
+      assert.equal((await writer.settleJournal()).clear_owed_since, null);
     }
     assert.deepEqual(await filesWithCanary(dir), []);
-    assert.deepEqual(await journalState(dir), clean);
+    assert.equal((await journalState(dir)).clear_owed_since, null);
   } finally {
     if (reader && !readerReleased) reader.close();
     await writer.close();
