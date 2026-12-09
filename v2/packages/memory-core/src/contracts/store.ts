@@ -27,6 +27,8 @@ import type {
 } from '../types.ts';
 import type { SecretScreen } from './secret-screen.ts';
 import type {
+  ApplyFolderMembersInput,
+  ApplyFolderMembersResult,
   AccountHealthPatch,
   ApplyOwnerRuleChangeResult,
   IdentityKey,
@@ -365,6 +367,16 @@ export interface Store {
    */
   findConversation(accountId: string, externalId: string): Promise<Conversation | null>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
+  /**
+   * Folder membership has its own door (L0 Amendment 38). In one write: every named item of that
+   * account and part that the store holds gains the folder, and the pair is stamped with
+   * `listing`; a named item the store does not hold is skipped. When `last` is true, the folder
+   * is taken from every item of the account whose stamp for it is not `listing`, by one set
+   * statement that reads no list; a write with `last` false removes nothing. Levels are worked
+   * out again as for any change of an item's folders. A folder the store does not hold, or more
+   * than `PUSH_BATCH_MAX_ITEMS` ids, is refused with a `RangeError` and nothing is written.
+   */
+  applyFolderMembers(input: ApplyFolderMembersInput): Promise<ApplyFolderMembersResult>;
   upsertPerson(input: UpsertPersonInput): Promise<Person>;
   /**
    * Identities and people (L0 Amendment 25):

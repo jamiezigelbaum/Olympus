@@ -45,6 +45,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   upsertConversation: true,
   findConversation: true,
   upsertFolder: true,
+  applyFolderMembers: true,
   upsertPerson: true,
   upsertIdentity: true,
   findIdentity: true,
