@@ -36,6 +36,7 @@ const (
 
 var (
 	errDirNotBridgeOwned = errors.New("directory is not tagged as bridge-owned")
+	errLeafHasReadyBatch = errors.New("leaf holds a ready batch")
 	spoolTmpRel          = []string{spoolDirName, spoolTmpDirName}
 	historyPendingRel    = []string{spoolDirName, historyPendingDirName}
 	parentCreateMu       sync.Mutex
@@ -622,27 +623,34 @@ func removeBridgeOwnedAt(stateDir string, kind removeKind, parentRel []string, l
 		if err != nil {
 			return ignoreNotExist(err)
 		}
-		state, serr := dirOwnershipState(leafRoot)
 		want := dirOwned
 		if kind == removeUnfinishedLeaf {
 			want = dirUnfinishedMake
 		}
-		if serr != nil || state != want {
-			closeReadOnly(leafRoot)
-			if serr != nil {
-				return serr
-			}
-			return errDirNotBridgeOwned
-		}
-		if kind == removeLeafTree {
-			if err = removeTree(leafRoot, true); err == nil {
-				if onWrite != nil {
-					onWrite("leaf_during_removal")
-				}
-				err = unlinkOrRmdir(leafRoot, bridgeDirTagName)
-			}
-		} else {
+		if state, serr := dirOwnershipState(leafRoot); serr != nil {
+			err = serr
+		} else if state != want {
+			err = errDirNotBridgeOwned
+		} else if kind == removeUnfinishedLeaf {
 			err = removeRegular(leafRoot, bridgeDirTagName)
+		} else {
+			if r, rerr := openNoFollowDir(leafRoot, "ready"); rerr == nil {
+				empty, eerr := dirContainsOnlyOptionalName(r, "")
+				closeReadOnly(r)
+				if err = eerr; err == nil && !empty {
+					err = errLeafHasReadyBatch
+				}
+			} else {
+				err = ignoreNotExist(rerr)
+			}
+			if err == nil {
+				if err = removeTree(leafRoot, true); err == nil {
+					if onWrite != nil {
+						onWrite("leaf_during_removal")
+					}
+					err = unlinkOrRmdir(leafRoot, bridgeDirTagName)
+				}
+			}
 		}
 		closeReadOnly(leafRoot)
 		if err != nil {
@@ -733,7 +741,12 @@ func renameToNewInRoot(root *os.Root, src, dst string) error {
 	}
 	return root.Rename(src, dst)
 }
-
+func removeEmptyLeaf(stateDir, leaf string, onWrite func(string)) error {
+	if err := removeBridgeOwnedAt(stateDir, removeLeafTree, spoolTmpRel, leaf, nil, onWrite); !errors.Is(err, errLeafHasReadyBatch) {
+		return err
+	}
+	return nil
+}
 func openOrCreateRunLeaf(stateDir, leaf string) (string, *os.Root, func() error, error) {
 	created := leaf == ""
 	if created {
@@ -752,7 +765,7 @@ func openOrCreateRunLeaf(stateDir, leaf string) (string, *os.Root, func() error,
 	return leaf, leafRoot, func() error {
 		closeReadOnly(leafRoot)
 		if created {
-			return removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, leaf, nil)
+			return removeEmptyLeaf(stateDir, leaf, nil)
 		}
 		return nil
 	}, nil
@@ -967,10 +980,7 @@ func clearLinkState(stateDir string, onRowsRead func(int)) error {
 	}
 	return nil
 }
-func clearHelperState(stateDir string, includeInbox bool) error {
-	if stateDir == "" {
-		return nil
-	}
+func clearHelperState(stateDir string) error {
 	var names []string
 	for name, policy := range bridgeRootFiles {
 		if policy.remove {
@@ -983,10 +993,8 @@ func clearHelperState(stateDir string, includeInbox bool) error {
 			return fmt.Errorf("remove_%s: %w", name, err)
 		}
 	}
-	if includeInbox {
-		if err := clearKeptHistory(stateDir); err != nil {
-			return fmt.Errorf("clear_kept_history: %w", err)
-		}
+	if err := clearKeptHistory(stateDir); err != nil {
+		return fmt.Errorf("clear_kept_history: %w", err)
 	}
 	return nil
 }

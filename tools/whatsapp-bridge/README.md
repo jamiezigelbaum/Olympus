@@ -88,11 +88,10 @@ Exactly one mode flag is required:
 - `--unlink`: always takes `bridge.lock` when the state folder exists, logs the
   linked device out of WhatsApp (with both manual history switches enabled),
   removes session files and receipts, empties `media-waiting.db`, clears the
-  history inbox and `group-names.json`, and prints `{"unlinked":true}` only
-  when the provider confirmed sign-out and every local step succeeded. When
-  offline, removes local state and prints `{"status":"unlinked_locally",...}`
-  noting the phone may still list the device, then exits non-zero. Leaves
-  `spool-seq` and published hand-over files untouched.
+  history inbox and `group-names.json`, and prints `{"unlinked":true}` (exit 0)
+  when the provider confirmed sign-out or `{"removed_here":true}` (exit 0) when
+  offline or no session was found. Leaves `spool-seq` and published hand-over
+  files untouched.
 
 Every mode that takes `bridge.lock` goes through `acquireBridgeRun`: under the
 lock, it settles and removes every earlier tagged leaf (and reaps any

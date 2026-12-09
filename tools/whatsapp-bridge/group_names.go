@@ -149,7 +149,9 @@ func (c *groupNameCache) publishChat(chat types.JID) {
 		pub(newGroupNameRecord(chat, name, clock))
 	}
 }
-func (c *groupNameCache) remember(chat types.JID, rawName string) {
+func (c *groupNameCache) remember(chat types.JID, rawName string) { c.save(chat, rawName, true) }
+func (c *groupNameCache) fill(chat types.JID, rawName string)     { c.save(chat, rawName, false) }
+func (c *groupNameCache) save(chat types.JID, rawName string, replace bool) {
 	if chat.Server != types.GroupServer || chat.User == "" {
 		return
 	}
@@ -159,7 +161,7 @@ func (c *groupNameCache) remember(chat types.JID, rawName string) {
 	}
 	key := normalizeChatJID(chat.String())
 	c.mu.Lock()
-	if c.names[key] == clean {
+	if cur := c.names[key]; cur == clean || (!replace && cur != "") {
 		c.mu.Unlock()
 		return
 	}

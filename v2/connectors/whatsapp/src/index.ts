@@ -167,12 +167,10 @@ export function createWhatsAppConnector(): M.Connector {
       async revoke(ctx) {
         if (!ctx.local) throw new Error('WhatsApp local helper is unavailable');
         const res = await ctx.local.run('unlink');
-        if (res.outcome !== 'ok') throw new Error(`WhatsApp unlink failed: ${res.message}`);
-        const body = N.parseJsonObject(res.output);
-        if (res.exit_code !== 0)
-          throw new Error(errMsg(body, `WhatsApp unlink exited (${res.exit_code})`));
-        if (body['unlinked'] !== true && N.nonEmpty(body['status']) !== 'unlinked')
-          throw new Error(`WhatsApp unlink failed: ${errMsg(body, 'unrecognized response')}`);
+        const body = res.outcome === 'ok' ? N.parseJsonObject(res.output) : null;
+        const ok = body?.['unlinked'] === true || body?.['removed_here'] === true;
+        if (res.outcome !== 'ok' || res.exit_code !== 0 || !ok)
+          throw new Error('WhatsApp unlink failed: session is still here');
         for (const key of await ctx.sessionStore.keys()) await ctx.sessionStore.delete(key);
       },
     },

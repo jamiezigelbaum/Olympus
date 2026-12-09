@@ -183,7 +183,7 @@ func acquireBridgeRun(stateDir string, onWrite func(string)) (string, func() err
 		return fail(err)
 	}
 	return runLeaf, func() error {
-		rmErr := removeBridgeOwnedAt(stateDir, removeLeafTree, spoolTmpRel, runLeaf, nil, onWrite)
+		rmErr := removeEmptyLeaf(stateDir, runLeaf, onWrite)
 		unlock()
 		return rmErr
 	}, nil
@@ -344,7 +344,7 @@ func run(args []string, deps bridgeDeps) (retErr error) {
 
 func runUnlinkCLI(stateDir string, deps bridgeDeps) (retErr error) {
 	if _, err := os.Lstat(stateDir); errors.Is(err, os.ErrNotExist) {
-		fmt.Println(`{"unlinked":true}`)
+		fmt.Println(`{"removed_here":true}`)
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("state_dir_unavailable: %w", err)
@@ -359,12 +359,8 @@ func runUnlinkCLI(stateDir string, deps bridgeDeps) (retErr error) {
 			deferRelease(release, &retErr)
 		}
 	}()
-	info, lerr := lstatSessionDB(stateDir)
-	if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
-		return fmt.Errorf("session_store_failed: %w", lerr)
-	}
-	var unlinkErr error
-	if lerr == nil {
+	confirmed := false
+	if info, lerr := lstatSessionDB(stateDir); lerr == nil {
 		if !isRegular(info) {
 			return errors.New("session_store_failed")
 		}
@@ -373,40 +369,33 @@ func runUnlinkCLI(stateDir string, deps bridgeDeps) (retErr error) {
 			return fmt.Errorf("session_store_failed: %w", err)
 		}
 		if deps.unlink != nil {
-			if uerr, cerr := deps.unlink(stateDir, container), closeContainer(container); uerr != nil {
-				return uerr
-			} else {
-				return cerr
-			}
+			return errors.Join(deps.unlink(stateDir, container), closeContainer(container))
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		unlinkErr = runUnlinkModeWith(ctx, container, deps)
+		var uerr error
+		confirmed, uerr = runUnlinkModeWith(ctx, container, deps)
 		cancel()
-		if cerr := closeContainer(container); cerr != nil {
-			if unlinkErr == nil {
-				return cerr
-			}
-			return fmt.Errorf("%w: close session store: %v", unlinkErr, cerr)
+		if err := errors.Join(uerr, closeContainer(container)); err != nil {
+			return err
 		}
-		if unlinkErr != nil && unlinkErr.Error() != "unlink_offline" {
-			return unlinkErr
-		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return fmt.Errorf("session_store_failed: %w", lerr)
 	}
 	if err := emptyWaitingStore(stateDir, deps.WaitingRowsRead); err != nil {
 		return fmt.Errorf("empty_waiting_store: %w", err)
 	}
-	if err := clearHelperState(stateDir, true); err != nil {
+	if err := clearHelperState(stateDir); err != nil {
 		return err
 	}
 	released = true
 	if err := release(); err != nil {
 		return err
 	}
-	if unlinkErr != nil {
-		fmt.Println(`{"status":"unlinked_locally","phone_may_still_list_device":true,"message":"Local session removed while offline; the phone may still list this device."}`)
-		return unlinkErr
+	reply := `{"removed_here":true}`
+	if confirmed {
+		reply = `{"unlinked":true}`
 	}
-	fmt.Println(`{"unlinked":true}`)
+	fmt.Println(reply)
 	return nil
 }
 
@@ -1485,11 +1474,12 @@ type spoolWriter struct {
 	now              func() time.Time
 	onWrite, onFatal func(string)
 
-	mu                      sync.Mutex
-	closed, failed, running bool
-	failErr                 error
-	stopCh, doneCh          chan struct{}
-	closeOnce               sync.Once
+	mu             sync.Mutex
+	closed, failed bool
+	running        atomic.Bool
+	failErr        error
+	stopCh, doneCh chan struct{}
+	closeOnce      sync.Once
 }
 
 func newSpoolWriter(spoolDir string) *spoolWriter {
@@ -1497,15 +1487,11 @@ func newSpoolWriter(spoolDir string) *spoolWriter {
 }
 func (w *spoolWriter) writeRecord(rec spoolRecord) error { return w.writeBatch([]spoolRecord{rec}) }
 func (w *spoolWriter) start() {
-	w.mu.Lock()
-	w.running = true
-	w.mu.Unlock()
+	w.running.Store(true)
 	go w.run()
 }
 func (w *spoolWriter) run() {
-	w.mu.Lock()
-	w.running = true
-	w.mu.Unlock()
+	w.running.Store(true)
 	defer close(w.doneCh)
 	w.status.run(w.stopCh)
 }
@@ -1518,10 +1504,9 @@ func (w *spoolWriter) close() {
 	w.closeOnce.Do(func() {
 		w.mu.Lock()
 		w.closed = true
-		running := w.running
 		w.mu.Unlock()
 		close(w.stopCh)
-		if running {
+		if w.running.Load() {
 			<-w.doneCh
 		}
 	})
@@ -1768,31 +1753,30 @@ func removePairOnlyQR(stateDir string) {
 	}
 }
 func runUnlinkMode(ctx context.Context, container *sqlstore.Container) error {
-	return runUnlinkModeWith(ctx, container, defaultBridgeDeps())
+	_, err := runUnlinkModeWith(ctx, container, defaultBridgeDeps())
+	return err
 }
-
-func runUnlinkModeWith(ctx context.Context, container *sqlstore.Container, deps bridgeDeps) error {
+func runUnlinkModeWith(ctx context.Context, container *sqlstore.Container, deps bridgeDeps) (bool, error) {
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
-		return errors.New("session_store_failed")
+		return false, errors.New("session_store_failed")
 	}
 	if device == nil || device.ID == nil {
-		return nil
+		return false, nil
 	}
 	client := deps.newClient(device, waLog.Noop)
 	client.SetManualHistorySyncDownload(true)
 	client.SetDisableManualHistorySyncReceipt(true)
 	defer client.Disconnect()
-	if err := client.ConnectContext(ctx); err == nil &&
-		waitForPairingAuthentication(ctx, func() bool { return client.IsConnected() && client.IsLoggedIn() }, 20*time.Second) {
-		if err := client.Logout(ctx); err == nil {
-			return nil
-		}
+	if client.ConnectContext(ctx) == nil &&
+		waitForPairingAuthentication(ctx, func() bool { return client.IsConnected() && client.IsLoggedIn() }, 20*time.Second) &&
+		client.Logout(ctx) == nil {
+		return true, nil
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if err := device.Delete(cleanup); err != nil {
-		return errors.New("session_store_failed")
+		return false, errors.New("session_store_failed")
 	}
-	return errors.New("unlink_offline")
+	return false, nil
 }

@@ -117,7 +117,7 @@ func spoolHistorySync(ctx context.Context, client providerClient, audioStore *au
 	var onGroupName func(types.JID, string)
 	if writer != nil {
 		if cache := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)); cache != nil {
-			onGroupName = cache.remember
+			onGroupName = cache.fill
 		}
 	}
 	lookups, parse := lookupsFromClient(ctx, client, historySyncLIDLookup(data)), clientHistoryParser(client)
