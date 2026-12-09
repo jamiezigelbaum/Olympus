@@ -12,9 +12,11 @@ import {
 import {
   createCodexRuntimeHost,
   GROUP_CTX,
-  HOOK_CTX_WITHOUT_PROVENANCE,
+  GROUP_HOOK,
   OTHER_SENDER_DM_CTX,
+  OTHER_SENDER_DM_HOOK,
   OWNER_DM_CTX,
+  OWNER_DM_HOOK,
 } from './openclaw-test-host.ts';
 
 const tool = 'olympus_read';
@@ -23,7 +25,7 @@ const first = { item_ids: ['first-item'] };
 const second = { item_ids: ['second-item'] };
 const turn: TurnFacts = {
   session_id: OWNER_DM_CTX.sessionId!,
-  turn_id: OWNER_DM_CTX.turnId,
+  turn_id: OWNER_DM_CTX.runId,
   session_kind: 'owner_dm',
   sender_is_owner: true,
   scheduled_job: null,
@@ -40,7 +42,6 @@ function registerHost(openClawConfig?: unknown) {
     pluginConfig: { baseUrl: engine.baseUrl, bearerToken },
   });
   openClawPlugin.register(runtime.api);
-  runtime.prepareTurnTools(OWNER_DM_CTX);
   return runtime;
 }
 
@@ -67,7 +68,7 @@ function decisions() {
 }
 
 async function cardFor(input: ReadInput, toolCallId: string) {
-  const result = await host.runBeforeToolCall(tool, input, HOOK_CTX_WITHOUT_PROVENANCE, toolCallId);
+  const result = await host.runBeforeToolCall(tool, input, OWNER_DM_HOOK, toolCallId);
   const card = result?.requireApproval;
   if (!card?.onResolution) throw new Error('Expected an engine-backed approval card before read');
   return { ...card, onResolution: card.onResolution };
@@ -166,8 +167,12 @@ test('must-hold: a second session cannot spend the first session approval', asyn
   expect(otherRead.isError).toBe(true);
   expect(otherRead.content[0]?.text).not.toContain('Synthetic verbatim text');
 
-  host.prepareTurnTools(otherSession);
-  const otherCard = await host.runBeforeToolCall(tool, first, otherSession, 'other-session-retry');
+  const otherHook = {
+    ...OWNER_DM_HOOK,
+    sessionId: otherSession.sessionId,
+    sessionKey: otherSession.sessionKey,
+  };
+  const otherCard = await host.runBeforeToolCall(tool, first, otherHook, 'other-session-retry');
   expect(otherCard?.requireApproval).toBeDefined();
   const originalRead = await host.executeTool(tool, first, OWNER_DM_CTX, 'first-session-call');
   expect(originalRead.content[0]?.text).toContain('Synthetic verbatim text for first-item');
@@ -206,13 +211,12 @@ test('must-hold: identical reads can spend an approval only once', async () => {
 
 test('must-hold: other sender and group get only the engine refusal', async () => {
   const turns = [
-    { ctx: OTHER_SENDER_DM_CTX, kind: 'owner_dm' },
-    { ctx: GROUP_CTX, kind: 'group' },
+    { ctx: OTHER_SENDER_DM_CTX, hookCtx: OTHER_SENDER_DM_HOOK, kind: 'owner_dm' },
+    { ctx: GROUP_CTX, hookCtx: GROUP_HOOK, kind: 'group' },
   ] as const;
-  for (const { ctx, kind } of turns) {
+  for (const { ctx, hookCtx, kind } of turns) {
     const toolCallId = ctx.sessionId + '-read';
-    host.prepareTurnTools(ctx);
-    const hook = await host.runBeforeToolCall(tool, first, ctx, toolCallId);
+    const hook = await host.runBeforeToolCall(tool, first, hookCtx, toolCallId);
     expect(hook?.requireApproval).toBeUndefined();
     const check = engine.requests.at(-1);
     expect(check?.path).toBe(APPROVAL_CHECK_PATH);
@@ -233,7 +237,7 @@ test('must-hold: resolution for a call without a card sends no decision', async 
   await checkRead(first);
   engine.setAskMeFirst(false);
   const toolCallId = 'no-card-call';
-  const hook = await host.runBeforeToolCall(tool, first, OWNER_DM_CTX, toolCallId);
+  const hook = await host.runBeforeToolCall(tool, first, OWNER_DM_HOOK, toolCallId);
   await hook?.requireApproval?.onResolution?.('allow-once');
   expect(hook?.requireApproval).toBeUndefined();
   expect(engine.requests.at(-1)?.path).toBe(APPROVAL_CHECK_PATH);
@@ -339,7 +343,7 @@ test('must-hold: timeout, cancellation and unsupported decisions keep approval p
 test('must-hold: no host tool-call id means no approval card', async () => {
   // The pending record exists even though this hook invocation has no id.
   await checkRead(first);
-  const result = await host.runBeforeToolCall(tool, first, OWNER_DM_CTX);
+  const result = await host.runBeforeToolCall(tool, first, OWNER_DM_HOOK);
   expect(result?.requireApproval).toBeUndefined();
   expect(decisions()).toHaveLength(0);
 });

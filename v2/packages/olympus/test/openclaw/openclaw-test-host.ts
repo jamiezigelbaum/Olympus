@@ -1,4 +1,8 @@
 import type {
+  OpenClawPluginApi as SdkApi,
+  OpenClawPluginToolContext,
+} from 'openclaw/plugin-sdk/core';
+import type {
   OpenClawBeforeToolCallResult,
   OpenClawGatewayServiceContext,
   OpenClawPluginApi,
@@ -6,6 +10,11 @@ import type {
   OpenClawToolContext,
   OpenClawToolFactory,
 } from '../../src/surfaces/openclaw/index.ts';
+
+declare const sdkOn: SdkApi['on'];
+type BeforeToolCall = Parameters<typeof sdkOn<'before_tool_call'>>[1];
+export type PluginHookToolContext = Parameters<BeforeToolCall>[1];
+export type { OpenClawPluginToolContext };
 
 export const CODEX_BUILTIN_TOOLS = new Set([
   'read',
@@ -45,7 +54,7 @@ interface MockHost {
   runBeforeToolCall(
     toolName: string,
     params: unknown,
-    ctx?: OpenClawToolContext,
+    ctx?: PluginHookToolContext,
     toolCallId?: string,
   ): Promise<OpenClawBeforeToolCallResult | undefined>;
   executeTool(
@@ -107,9 +116,10 @@ export function createCodexRuntimeHost(
     async runBeforeToolCall(toolName, params, ctx, toolCallId) {
       const handlers = hooks.get('before_tool_call') ?? [];
       for (const fn of handlers) {
-        const res = (await fn({ toolName, params, toolCallId }, ctx)) as
-          | OpenClawBeforeToolCallResult
-          | undefined;
+        const res = (await fn(
+          { toolName, params, toolCallId },
+          ctx && { ...ctx, toolName, toolCallId },
+        )) as OpenClawBeforeToolCallResult | undefined;
         if (res) return res;
       }
       return undefined;
@@ -122,71 +132,95 @@ export function createCodexRuntimeHost(
   };
 }
 
-// --- Recorded OpenClaw tool-context fixtures (OpenClaw docs + M0 test 3) ---
-
-export const OWNER_DM_CTX: OpenClawToolContext = {
+// Owner/requester, trigger and provenance follow the Codex M0 test 3 record,
+// docs/v2/m0-results/test-3-codex-runtime.json, lines 40–157. IDs are synthetic.
+export const OWNER_DM_CTX = {
   sessionId: 'sess-owner-dm',
   sessionKey: 'agent:main:main',
-  turnId: 'turn-owner-1',
-  trigger: 'user',
+  runId: 'turn-owner-1',
   senderIsOwner: true,
-  requester: { senderIsOwner: true, senderId: 'owner-tg-1' },
-  inputProvenance: { kind: 'external_user' },
-  deliveryContext: { channel: 'chatapp', to: 'other-chat-999' },
-};
+  deliveryContext: { channel: 'telegram', to: 'other-chat' },
+} satisfies OpenClawPluginToolContext;
 
-export const HOOK_CTX_WITHOUT_PROVENANCE: OpenClawToolContext = {
-  sessionId: 'sess-owner-dm',
-  sessionKey: 'agent:main:main',
-  turnId: 'turn-owner-1',
-};
+export const OWNER_DM_HOOK = {
+  sessionId: OWNER_DM_CTX.sessionId,
+  sessionKey: OWNER_DM_CTX.sessionKey,
+  runId: OWNER_DM_CTX.runId,
+  toolName: 'olympus_read',
+  trigger: 'user',
+  requester: { senderIsOwner: true, senderId: 'fixture-owner' },
+} satisfies PluginHookToolContext;
 
-export const OTHER_SENDER_DM_CTX: OpenClawToolContext = {
+export const OTHER_SENDER_DM_CTX = {
+  ...OWNER_DM_CTX,
   sessionId: 'sess-other-dm',
-  sessionKey: 'agent:main:main',
-  turnId: 'turn-other-1',
-  trigger: 'user',
+  runId: 'turn-other',
   senderIsOwner: false,
-  requester: { senderIsOwner: false, senderId: 'stranger-2' },
-  inputProvenance: { kind: 'external_user' },
-};
+} satisfies OpenClawPluginToolContext;
 
-export const GROUP_CTX: OpenClawToolContext = {
-  sessionId: 'sess-group-1',
-  sessionKey: 'agent:main:group:grp-42',
-  turnId: 'turn-grp-1',
-  trigger: 'user',
-  isGroup: true,
+export const OTHER_SENDER_DM_HOOK = {
+  ...OWNER_DM_HOOK,
+  sessionId: OTHER_SENDER_DM_CTX.sessionId,
+  runId: OTHER_SENDER_DM_CTX.runId,
+  requester: { senderIsOwner: false, senderId: 'fixture-other-sender' },
+} satisfies PluginHookToolContext;
+
+export const GROUP_CTX = {
+  sessionId: 'sess-group',
+  sessionKey: 'agent:main:telegram:group:fixture-group',
+  runId: 'turn-group',
   senderIsOwner: true,
-  requester: { senderIsOwner: true, senderId: 'owner-tg-1' },
-  inputProvenance: { kind: 'external_user' },
-};
+} satisfies OpenClawPluginToolContext;
 
-export const CRON_CTX: OpenClawToolContext = {
-  sessionId: 'sess-cron-run-77',
-  sessionKey: 'agent:main:cron:run-77',
-  trigger: 'cron',
-  senderIsOwner: false,
+export const GROUP_HOOK = {
+  ...OWNER_DM_HOOK,
+  sessionId: GROUP_CTX.sessionId,
+  sessionKey: GROUP_CTX.sessionKey,
+  runId: GROUP_CTX.runId,
+} satisfies PluginHookToolContext;
+
+export const CRON_CTX = {
+  sessionId: 'sess-cron-run',
+  sessionKey: 'agent:main:cron:fixture-job',
+  runId: 'turn-cron',
   inputProvenance: { kind: 'internal_system', sourceTool: 'cron', jobId: 'job-daily-digest' },
-};
+} satisfies OpenClawPluginToolContext;
 
-export const SUBAGENT_CTX: OpenClawToolContext = {
-  sessionId: 'sess-sub-1',
-  sessionKey: 'agent:main:subagent:child-3',
-  senderIsOwner: true,
-  inputProvenance: { kind: 'inter_session' },
-};
+export const CRON_HOOK = {
+  sessionId: CRON_CTX.sessionId,
+  sessionKey: CRON_CTX.sessionKey,
+  runId: CRON_CTX.runId,
+  toolName: 'olympus_read',
+  trigger: 'cron',
+} satisfies PluginHookToolContext;
 
-export const HEARTBEAT_IN_MAIN_CTX: OpenClawToolContext = {
-  sessionId: 'sess-owner-dm',
-  sessionKey: 'agent:main:main',
-  trigger: 'heartbeat',
+export const SUBAGENT_CTX = {
+  sessionId: 'sess-subagent',
+  sessionKey: 'agent:main:subagent:fixture-child',
+  runId: 'turn-subagent',
   senderIsOwner: true,
+} satisfies OpenClawPluginToolContext;
+
+export const SUBAGENT_HOOK = {
+  ...OWNER_DM_HOOK,
+  sessionId: SUBAGENT_CTX.sessionId,
+  sessionKey: SUBAGENT_CTX.sessionKey,
+  runId: SUBAGENT_CTX.runId,
+  requester: { senderIsOwner: true },
+} satisfies PluginHookToolContext;
+
+export const HEARTBEAT_IN_MAIN_CTX = {
+  sessionId: OWNER_DM_CTX.sessionId,
+  sessionKey: OWNER_DM_CTX.sessionKey,
+  runId: 'turn-heartbeat',
+  senderIsOwner: false,
   inputProvenance: { kind: 'internal_system', sourceTool: 'cron', jobId: 'job-heartbeat-1' },
-};
+} satisfies OpenClawPluginToolContext;
 
-export const MISSING_PROVENANCE_CTX: OpenClawToolContext = {
-  sessionId: 'sess-no-prov',
-  sessionKey: 'agent:main:main',
-  senderIsOwner: true,
-};
+export const HEARTBEAT_IN_MAIN_HOOK = {
+  ...CRON_HOOK,
+  sessionId: HEARTBEAT_IN_MAIN_CTX.sessionId,
+  sessionKey: HEARTBEAT_IN_MAIN_CTX.sessionKey,
+  runId: HEARTBEAT_IN_MAIN_CTX.runId,
+  requester: { senderIsOwner: false },
+} satisfies PluginHookToolContext;

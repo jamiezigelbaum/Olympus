@@ -23,7 +23,6 @@ import openClawPlugin, {
   ENGINE_UNAVAILABLE_MESSAGE,
   createOpenClawClient,
   createOpenClawPlugin,
-  extractTurnFacts,
   resolveScheduledJob,
   type OpenClawCronService,
   type OpenClawPluginApi,
@@ -36,10 +35,8 @@ import {
   CODEX_BUILTIN_TOOLS,
   createCodexRuntimeHost,
   CRON_CTX,
-  GROUP_CTX,
-  HOOK_CTX_WITHOUT_PROVENANCE,
-  OTHER_SENDER_DM_CTX,
   OWNER_DM_CTX,
+  OWNER_DM_HOOK,
 } from './openclaw-test-host.ts';
 
 // --- 1. L0 SurfaceClient conformance suite ---
@@ -176,7 +173,7 @@ describe('OpenClaw surface: hook-to-execute boundary (Fix 1)', () => {
       const hookRes = await host.runBeforeToolCall(
         'olympus_manage',
         { action: 'setup', op: 'sync_now' },
-        HOOK_CTX_WITHOUT_PROVENANCE,
+        OWNER_DM_HOOK,
         'tc-veto-1',
       );
       expect(hookRes).toBeUndefined();
@@ -206,7 +203,7 @@ describe('OpenClaw surface: hook-to-execute boundary (Fix 1)', () => {
       await host.runBeforeToolCall(
         'olympus_read',
         { item_ids: ['item-original'] },
-        HOOK_CTX_WITHOUT_PROVENANCE,
+        OWNER_DM_HOOK,
         'tc-rewrite-1',
       );
       expect(engine.requests.filter((r) => r.path === ENGINE_V1_ROUTES.verbRead)).toHaveLength(0);
@@ -242,32 +239,6 @@ describe('OpenClaw surface: host facts and edited scheduled job (Fixes 3 & 8)', 
       ];
     },
   };
-
-  test('maps every session kind accurately and never guesses missing fields', async () => {
-    const owner = await extractTurnFacts(OWNER_DM_CTX, cronService);
-    expect(owner).toEqual({
-      session_id: 'sess-owner-dm',
-      turn_id: 'turn-owner-1',
-      session_kind: 'owner_dm',
-      sender_is_owner: true,
-      scheduled_job: null,
-      supports_direct_send: true,
-      approval_channel: 'openclaw_card',
-    });
-
-    expect((await extractTurnFacts(OTHER_SENDER_DM_CTX, cronService)).sender_is_owner).toBe(false);
-    expect((await extractTurnFacts(GROUP_CTX, cronService)).session_kind).toBe('group');
-    expect((await extractTurnFacts(GROUP_CTX, cronService)).sender_is_owner).toBe(false);
-    expect((await extractTurnFacts(undefined, cronService)).sender_is_owner).toBe(false);
-
-    const cron = await extractTurnFacts(CRON_CTX, cronService);
-    expect(cron.session_kind).toBe('cron');
-    expect(cron.sender_is_owner).toBe(false);
-    expect(cron.scheduled_job).toEqual({
-      job_id: 'job-daily-digest',
-      instructions_hash: createHash('sha256').update('Summarize today notes', 'utf8').digest('hex'),
-    });
-  });
 
   test('returns no scheduled job when its stored message cannot be read', async () => {
     expect(await resolveScheduledJob('unknown-job', cronService)).toBeNull();
@@ -571,7 +542,12 @@ describe('OpenClaw surface: call_id polling, Amendment 9 withheld search hits, e
             : name === 'olympus_manage'
               ? { action: 'status' }
               : {};
-      await host.runBeforeToolCall(name, params, OWNER_DM_CTX, `tc-down-${name}`);
+      await host.runBeforeToolCall(
+        name,
+        params,
+        { ...OWNER_DM_HOOK, toolName: name },
+        `tc-down-${name}`,
+      );
       const res = await host.executeTool(name, params, OWNER_DM_CTX, `tc-down-${name}`);
       expect(res.isError).toBe(true);
       expect(res.content[0]!.text).toBe(ENGINE_UNAVAILABLE_MESSAGE);

@@ -1,16 +1,18 @@
 import { readFile } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import { inspect } from 'node:util';
-import type { DirectSendHandoff } from '@olympus/memory-core';
+import { DEFAULT_LIMITS, type DirectSendHandoff } from '@olympus/memory-core';
 import { expect, test } from '../../../../testkit.ts';
 import {
   type ApiErrorCode,
+  type ApprovalCheckResponse,
   type ApprovalRecord,
+  type DecideApprovalResponse,
   ENGINE_V1_ROUTES,
 } from '../../src/engine/api-types.ts';
 import openClawPlugin, { createOpenClawPlugin } from '../../src/surfaces/openclaw/index.ts';
 import { startFakeEngine } from './fake-engine.ts';
-import { createCodexRuntimeHost, OWNER_DM_CTX } from './openclaw-test-host.ts';
+import { createCodexRuntimeHost, OWNER_DM_CTX, OWNER_DM_HOOK } from './openclaw-test-host.ts';
 
 const canary = 'FROZEN_REFUSAL_CANARY';
 // The engine wire contract names the codes; these are their HTTP status mappings.
@@ -117,7 +119,7 @@ test('must-hold: engine refusals map to a closed list of kinds', async () => {
       }).register(api);
       await host.startServices();
       const [hook, read, delivery] = await Promise.allSettled([
-        host.runBeforeToolCall('olympus_read', input, OWNER_DM_CTX, 'refusal-hook'),
+        host.runBeforeToolCall('olympus_read', input, OWNER_DM_HOOK, 'refusal-hook'),
         host.executeTool('olympus_read', input, OWNER_DM_CTX, 'refusal-read'),
         host.executeTool(
           'olympus_read',
@@ -220,7 +222,7 @@ test('must-hold: silent only when the engine confirms the approval decision', as
         const host = createCodexRuntimeHost({ pluginConfig: { baseUrl: engine.baseUrl } });
         openClawPlugin.register(host.api);
         await host.startServices();
-        const hook = await host.runBeforeToolCall(tool, input, OWNER_DM_CTX, 'card-call');
+        const hook = await host.runBeforeToolCall(tool, input, OWNER_DM_HOOK, 'card-call');
         const card = hook?.requireApproval;
         if (!card?.onResolution) {
           throw new Error('Expected an engine-backed approval card');
@@ -269,6 +271,135 @@ test('must-hold: silent only when the engine confirms the approval decision', as
     expect(description).not.toMatch(/deny to record a denial at once/i);
   }
   expect(noticeMismatches).toEqual([]);
+});
+
+test('must-hold: only a complete approval decision record confirms the decision', async () => {
+  const tool = 'olympus_read';
+  const input = { item_ids: ['fixture-item'] };
+  const time = Date.now();
+  const approvalId = 'fixture-approval';
+  const decidePath = ENGINE_V1_ROUTES.approvalDecide.replace(':approval_id', approvalId);
+  const approvalCheck = {
+    approval_required: {
+      approval_id: approvalId,
+      approval_url: 'http://127.0.0.1/approve/fixture-approval',
+      expires_at: time + DEFAULT_LIMITS.APPROVAL_EXPIRY_MS,
+      summary: 'Synthetic approval requested',
+    },
+  } satisfies ApprovalCheckResponse;
+
+  let decisionReply: unknown;
+  const engine = await startFakeEngine({
+    reply({ path }, response) {
+      // Supply the card at the wire so this check does not depend on host-fact mapping.
+      if (path !== ENGINE_V1_ROUTES.approvalCheck && path !== decidePath) {
+        return false;
+      }
+      response.setHeader('content-type', 'application/json');
+      const body = path === decidePath ? decisionReply : approvalCheck;
+      response.end(JSON.stringify(body));
+      return true;
+    },
+  });
+  const mismatches: string[] = [];
+  try {
+    const host = createCodexRuntimeHost({ pluginConfig: { baseUrl: engine.baseUrl } });
+    openClawPlugin.register(host.api);
+    await host.startServices();
+    for (const decision of ['allow-once', 'deny'] as const) {
+      const confirmed = {
+        approval: {
+          approval_id: approvalId,
+          kind: 'send_secure',
+          status: decision === 'allow-once' ? 'approved' : 'denied',
+          request_hash: 'fixture-request-hash',
+          caller_label: 'fixture-caller',
+          summary: canary,
+          metadata: { arbitrary: canary },
+          created_at: time,
+          expires_at: time + DEFAULT_LIMITS.APPROVAL_EXPIRY_MS,
+          decided_at: time,
+          decided_by: 'openclaw',
+        },
+      } satisfies DecideApprovalResponse;
+      const wrongTypes = {
+        approval_id: 1,
+        kind: 1,
+        status: 1,
+        request_hash: 1,
+        caller_label: 1,
+        summary: 1,
+        metadata: [],
+        created_at: canary,
+        expires_at: canary,
+        decided_at: canary,
+      } satisfies Record<keyof Required<Omit<ApprovalRecord, 'decided_by'>>, unknown>;
+      const { decided_by: _optional, ...withoutChannel } = confirmed.approval;
+      const cases = [
+        { name: 'full record', body: confirmed, notice: false },
+        { name: 'optional channel omitted', body: { approval: withoutChannel }, notice: false },
+        ...Object.entries(wrongTypes).flatMap(([field, wrong]) => [
+          {
+            name: `missing ${field}`,
+            body: { approval: { ...confirmed.approval, [field]: undefined } },
+            notice: true,
+          },
+          {
+            name: `wrong type for ${field}`,
+            body: { approval: { ...confirmed.approval, [field]: wrong } },
+            notice: true,
+          },
+        ]),
+        ...(['kind', 'status', 'decided_by'] as const).map((field) => ({
+          name: `unknown ${field}`,
+          body: { approval: { ...confirmed.approval, [field]: canary } },
+          notice: true,
+        })),
+        {
+          name: 'wrong type for decided_by',
+          body: { approval: { ...confirmed.approval, decided_by: 1 } },
+          notice: true,
+        },
+        {
+          name: 'null metadata',
+          body: { approval: { ...confirmed.approval, metadata: null } },
+          notice: true,
+        },
+        {
+          name: 'null decision time',
+          body: { approval: { ...confirmed.approval, decided_at: null } },
+          notice: true,
+        },
+      ];
+      for (const { name, body, notice } of cases) {
+        decisionReply = body;
+        const id = `${decision}: ${name}`;
+        const hook = await host.runBeforeToolCall(tool, input, OWNER_DM_HOOK, id);
+        const resolve = hook?.requireApproval?.onResolution;
+        if (!resolve) {
+          throw new Error('Expected the card returned by the fake engine');
+        }
+        await resolve(decision);
+        expect(engine.requests.at(-1)?.path).toBe(decidePath);
+        const read = await host.executeTool(tool, input, OWNER_DM_CTX, 'next-read');
+        expect(engine.requests.at(-1)?.path).toBe(ENGINE_V1_ROUTES.verbRead);
+        expect(JSON.stringify(read)).not.toContain(canary);
+        const message = read.content.map(({ text }) => text).join(' ');
+        const failed = /(?:could not|couldn't|unable to) record|not (?:been )?recorded/i.test(
+          message,
+        );
+        const waiting = /still (?:waiting|pending)|remains pending|still under Needs you/i.test(
+          message,
+        );
+        if (failed !== notice || waiting !== notice) {
+          mismatches.push(id);
+        }
+      }
+    }
+  } finally {
+    await engine.close();
+  }
+  expect(mismatches).toEqual([]);
 });
 
 test('must-hold: register refuses port 28090', async () => {
