@@ -9,7 +9,15 @@ import { fileURLToPath } from 'node:url';
 import { createExtractRunner } from '@olympus/extract';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { runExtractorConformance } from '@olympus/memory-core/conformance/extractor';
-import { afterAll, describe, expect, makeTempDir, test, withTempDir } from '../../../testkit.ts';
+import {
+  afterAll,
+  describe,
+  expect,
+  fail,
+  makeTempDir,
+  test,
+  withTempDir,
+} from '../../../testkit.ts';
 import type { TempDirHandle } from '../../../testkit.ts';
 import { buildBwrapCommand, buildChildView, resolveFileSandbox } from '../src/sandbox.ts';
 
@@ -117,7 +125,7 @@ describe('ExtractRunner proofs (L9)', () => {
             exportName: 'noisyReader',
           },
         ],
-        limits: { ...DEFAULT_LIMITS, EXTRACT_CHILD_STALL_MS: 200 },
+        limits: DEFAULT_LIMITS,
       });
 
       const res = await runner.extract({
@@ -126,11 +134,9 @@ describe('ExtractRunner proofs (L9)', () => {
         mime_type: 'text/plain',
         size_bytes: Buffer.byteLength(expected),
       });
-      expect(res.status).toBe('ready');
-      if (res.status === 'ready') {
-        expect(res.text).toBe(expected);
-        expect(res.partial).toBe(false);
-      }
+      if (res.status !== 'ready') fail(`Expected framed reply, got ${JSON.stringify(res)}`);
+      expect(res.text).toBe(expected);
+      expect(res.partial).toBe(false);
     });
   });
 

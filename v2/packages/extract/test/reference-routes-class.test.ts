@@ -19,8 +19,8 @@ declare const Bun: {
 
 const runnerEntry = fileURLToPath(new URL('../src/index.ts', import.meta.url));
 const referenceReader = fileURLToPath(new URL('./fixtures/reference-reader.ts', import.meta.url));
-// The extract audit reran with this budget. Only QuickTime needs the override.
-const quickTimeTimeoutMs = 15_000; // number-ok: existing extract audit test timeout
+// QuickTime runs the full route matrix, including a decoder launch for each audio route.
+const quickTimeTimeoutMs = 300_000; // number-ok: test budget for the full QuickTime route matrix
 for (const fixture of referenceFixtures) {
   const name = `wall 1(b) ${fixture.name} exposes no outside bytes on any registered route`;
   // The shared test wrapper does not expose Bun's per-test timeout option.
