@@ -11,6 +11,7 @@ import type { Verbs } from '../src/contracts/verbs.ts';
 const STORE_METHOD_MAP: Record<keyof Store, true> = {
   // Lifecycle
   close: true,
+  settleJournal: true,
   // Single write path
   upsertItem: true,
   recordJudgeVerdict: true,
@@ -22,7 +23,6 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   getItem: true,
   getItems: true,
   listItems: true,
-  listMatchingItemIds: true,
   listConversations: true,
   listFolders: true,
   countItems: true,
@@ -30,6 +30,8 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   getChunksForItem: true,
   searchFts: true,
   searchVectors: true,
+  searchTitles: true,
+  countSearchMatches: true,
   searchNames: true,
   getReplyEdges: true,
   getItemAttachments: true,
@@ -40,19 +42,27 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   listAccounts: true,
   updateAccountHealth: true,
   upsertConversation: true,
+  findConversation: true,
   upsertFolder: true,
   upsertPerson: true,
   upsertIdentity: true,
+  findIdentity: true,
+  joinPeople: true,
   getPersonWithIdentities: true,
   findPeopleByQuery: true,
+  ensureOwnerPerson: true,
   addPeopleExclusion: true,
   listPeopleExclusions: true,
   // Owner rules
+  applyOwnerRuleChange: true,
+  checkOwnerRuleChange: true,
   upsertOwnerRule: true,
   deleteOwnerRule: true,
   undoOwnerRuleChange: true,
   listOwnerRules: true,
   // Derived queue
+  getActiveIndexVersion: true,
+  setActiveIndexVersion: true,
   nextPendingWork: true,
   recordWorkFailure: true,
   clearWorkFailure: true,
@@ -74,6 +84,7 @@ const VERBS_METHOD_MAP: Record<keyof Verbs, true> = {
   read: true,
   search: true,
   answer: true,
+  resolveNames: true,
 };
 
 const QUEUE_METHOD_MAP: Record<keyof Queue, true> = {

@@ -45,7 +45,13 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
           chunks: [makeChunk(cleanBody, 'ch-clean')],
         });
         await settlePrivateViaJudge(store, initial.item_id, 'hash-clean');
-        expect((await store.getChunksForItem(privateScope, initial.item_id)).length).toBe(1);
+        expect(
+          (
+            await store.getChunksForItem(privateScope, initial.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            })
+          ).length,
+        ).toBe(1);
         const preFts = await store.searchFts(privateScope, {
           query: 'CLEAN_PRE_SECRET_MARKER',
           limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -72,7 +78,11 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
 
         for (const scope of [privateScope, elevatedScope]) {
           expect(await store.getItem(scope, secretRes.item_id)).toBeNull();
-          expect(await store.getChunksForItem(scope, secretRes.item_id)).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(scope, secretRes.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const ftsNew = await store.searchFts(scope, {
             query: SCRIPTED_SECRET_CANARY,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -172,9 +182,12 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         await settlePrivateViaJudge(storeV1, hitItemId, 'hash-rescreen-hit');
         await settlePrivateViaJudge(storeV1, cleanItemId, 'hash-rescreen-clean');
 
-        const preChunks = await storeV1.getChunksForItem(privateScope, hitItemId);
+        const preChunks = await storeV1.getChunksForItem(privateScope, hitItemId, {
+          limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+        });
         expect(preChunks).toHaveLength(1);
-        expect(preChunks[0]?.embedding).not.toBeNull();
+        expect(preChunks[0]?.embedding).toBeNull();
+        expect(preChunks[0]?.embedding_model).toBe('synthetic-embed');
         const preFts = await storeV1.searchFts(privateScope, {
           query: v2Canary,
           limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -200,7 +213,11 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
 
         for (const scope of [privateScope, elevatedScope]) {
           expect(await storeV2.getItem(scope, hitItemId)).toBeNull();
-          expect(await storeV2.getChunksForItem(scope, hitItemId)).toHaveLength(0);
+          expect(
+            await storeV2.getChunksForItem(scope, hitItemId, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const ftsAfter = await storeV2.searchFts(scope, {
             query: v2Canary,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -233,14 +250,162 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         expect(resClean.purged_derived).toBe(false);
         const cleanItemAfter = await storeV2.getItem(privateScope, cleanItemId);
         expect(cleanItemAfter?.body_text).toBe(cleanBody);
-        const cleanChunksAfter = await storeV2.getChunksForItem(privateScope, cleanItemId);
+        const cleanChunksAfter = await storeV2.getChunksForItem(privateScope, cleanItemId, {
+          limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+        });
         expect(cleanChunksAfter).toHaveLength(1);
-        expect(cleanChunksAfter[0]?.embedding).not.toBeNull();
+        expect(cleanChunksAfter[0]?.embedding).toBeNull();
+        expect(cleanChunksAfter[0]?.embedding_model).toBe('synthetic-embed');
 
         const resMissing = await storeV2.rescreenItem('non-existent-item-id');
         expect(resMissing.applied).toBe(false);
         expect(resMissing.secret_detected).toBe(false);
         expect(resMissing.purged_derived).toBe(false);
+      } finally {
+        await storeV2.close();
+      }
+    });
+  });
+
+  test('A16: settleJournal returns null on a new store, clears after rescreenItem to Secret, and read-only reports without mutating', async () => {
+    await withTempDir('olympus-store-journal-', async (dir) => {
+      const canary = 'A16_JOURNAL_SECRET_CANARY_TOKEN';
+      const secretBody = `credential ${canary} to be purged on rescreen`;
+      const cleanBody = 'A16_JOURNAL_CLEAN_SIBLING_BODY';
+      const secretEmbedding = new Uint8Array(new Float32Array([1, 0, 0, 0]).buffer);
+      const cleanEmbedding = new Uint8Array(new Float32Array([0, 1, 0, 0]).buffer);
+      const privateScope = createPrivateReadScope('conformance-a16-priv');
+      const elevatedScope = createElevatedReadScope({
+        maxLevel: LEVEL_SECURE,
+        callerId: 'conformance-a16-sec',
+        reason: 'verify rescreened Secret item text is absent from all scoped reads',
+      });
+
+      let secretItemId = '';
+      let cleanItemId = '';
+      const storeV1 = await makeStore(dir, {
+        secretScreen: createScriptedSecretScreen('A16_UNMATCHED_V1_CANARY', 'scripted-v1'),
+        limits: Object.freeze({ ...DEFAULT_LIMITS }),
+      });
+      try {
+        expect(await storeV1.settleJournal()).toEqual({
+          clear_owed_since: null,
+          originals_owed: 0,
+          media_owed: 0,
+        });
+
+        const accountId = await seedAccount(storeV1);
+        await storeV1.setActiveIndexVersion('v1');
+        const secretWrite = await storeV1.upsertItem({
+          account_id: accountId,
+          source: 'synthetic-source',
+          external_id: 'ext-a16-secret',
+          media_kind: 'text',
+          title: `Note ${canary}`,
+          body_text: secretBody,
+          body_hash: 'hash-a16-secret',
+          saved_at: Date.UTC(2026, 11, 9, 0, 10),
+          extract_status: 'ready',
+          chunks: [
+            {
+              ...makeChunk(secretBody, 'ch-a16-secret'),
+              embedding: secretEmbedding,
+              embedding_model: 'synthetic-embed',
+              embedding_dim: 4,
+            },
+          ],
+        });
+        const cleanWrite = await storeV1.upsertItem({
+          account_id: accountId,
+          source: 'synthetic-source',
+          external_id: 'ext-a16-clean',
+          media_kind: 'text',
+          title: 'Clean sibling note',
+          body_text: cleanBody,
+          body_hash: 'hash-a16-clean',
+          saved_at: Date.UTC(2026, 11, 9, 0, 11),
+          extract_status: 'ready',
+          chunks: [
+            {
+              ...makeChunk(cleanBody, 'ch-a16-clean'),
+              embedding: cleanEmbedding,
+              embedding_model: 'synthetic-embed',
+              embedding_dim: 4,
+            },
+          ],
+        });
+        secretItemId = secretWrite.item_id;
+        cleanItemId = cleanWrite.item_id;
+        await settlePrivateViaJudge(storeV1, secretItemId, 'hash-a16-secret');
+        await settlePrivateViaJudge(storeV1, cleanItemId, 'hash-a16-clean');
+
+        expect((await storeV1.getItem(privateScope, secretItemId))?.body_text).toBe(secretBody);
+      } finally {
+        await storeV1.close();
+      }
+
+      // Reopen with rules that now match `canary`, with no other reader open.
+      const storeV2 = await makeStore(dir, {
+        secretScreen: createScriptedSecretScreen(canary, 'scripted-v2'),
+        limits: Object.freeze({ ...DEFAULT_LIMITS }),
+      });
+      try {
+        const res = await storeV2.rescreenItem(secretItemId);
+        expect(res.applied).toBe(true);
+        expect(res.tier).toBe(LEVEL_SECRET);
+        expect(res.secret_detected).toBe(true);
+        expect(res.purged_derived).toBe(true);
+
+        const rwState = await storeV2.settleJournal();
+        expect(rwState).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
+
+        for (const scope of [privateScope, elevatedScope]) {
+          expect(await storeV2.getItem(scope, secretItemId)).toBeNull();
+          expect(await storeV2.getItems(scope, [secretItemId])).toHaveLength(0);
+          expect(
+            await storeV2.getChunksForItem(scope, secretItemId, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
+          const fts = await storeV2.searchFts(scope, {
+            query: canary,
+            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
+          });
+          expect(fts.hits.some((h) => h.item_id === secretItemId)).toBe(false);
+          const vec = await storeV2.searchVectors(scope, {
+            vector: new Float32Array([1, 0, 0, 0]),
+            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
+          });
+          expect(vec.hits.some((h) => h.item_id === secretItemId)).toBe(false);
+          const listed = await storeV2.listItems(scope, {
+            limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+          });
+          expect(listed.items.some((i) => i.id === secretItemId)).toBe(false);
+          expect(JSON.stringify(listed)).not.toContain(canary);
+        }
+
+        const countBefore = await storeV2.countItems(privateScope, {});
+        const changesBefore = await storeV2.listChanges();
+
+        // A store opened read-only reports the same value as the writing store and changes nothing.
+        const roStore = await makeStore(dir, {
+          secretScreen: createScriptedSecretScreen(canary, 'scripted-v2'),
+          limits: Object.freeze({ ...DEFAULT_LIMITS }),
+          readonly: true,
+        });
+        try {
+          const roState = await roStore.settleJournal();
+          expect(roState).toEqual(rwState);
+          expect(roState).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
+          expect((await roStore.getItem(privateScope, cleanItemId))?.body_text).toBe(cleanBody);
+        } finally {
+          await roStore.close();
+        }
+
+        expect(await storeV2.settleJournal()).toEqual(rwState);
+        expect(await storeV2.countItems(privateScope, {})).toEqual(countBefore);
+        expect(await storeV2.listChanges()).toEqual(changesBefore);
+        expect((await storeV2.getItem(privateScope, cleanItemId))?.body_text).toBe(cleanBody);
       } finally {
         await storeV2.close();
       }

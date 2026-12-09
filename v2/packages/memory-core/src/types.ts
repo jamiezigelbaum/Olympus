@@ -50,15 +50,66 @@ export function levelLabel(level: Level): LevelName | 'Reserved' {
   }
 }
 
-// --- Runtime-minted ReadScope (R15, freeze review D, check-boundaries rule 3) ---
+// --- Runtime-minted ReadScope (R15, freeze review D, check-boundaries rule 3, L0 Amendment 24) ---
+
+/**
+ * The one definition of a unit for the raw Secure limit (Plan 6, rule 5): a chat or thread,
+ * else the item itself. Pure.
+ */
+export function secureUnitKey(row: {
+  readonly id: string;
+  readonly conversation_id: string | null;
+}): string {
+  return row.conversation_id !== null && row.conversation_id.length > 0
+    ? `conv:${row.conversation_id}`
+    : `item:${row.id}`;
+}
 
 declare const READ_SCOPE_BRAND: unique symbol;
+
+/**
+ * Immutable read-only view over a private copy of allowed Secure unit keys on a minted
+ * `ReadScope` (L0 Amendment 24). Intentionally a small frozen object (`has`, `size`, iteration)
+ * rather than a `Set` instance so callers holding a scope cannot widen membership via
+ * `Set.prototype.add.call(...)` or type casts.
+ */
+export interface ReadonlySecureUnits extends Iterable<string> {
+  readonly size: number;
+  has(unit: string): boolean;
+  [Symbol.iterator](): IterableIterator<string>;
+}
+
+function createReadonlySecureUnits(units: ReadonlySecureUnits): ReadonlySecureUnits {
+  const copy = new Set<string>(units);
+  const snapshot = Object.freeze([...copy]);
+  return Object.freeze<ReadonlySecureUnits>({
+    size: copy.size,
+    has(unit: string): boolean {
+      return copy.has(unit);
+    },
+    [Symbol.iterator](): IterableIterator<string> {
+      return snapshot[Symbol.iterator]();
+    },
+  });
+}
 
 export interface ReadScope {
   readonly [READ_SCOPE_BRAND]: true;
   readonly maxLevel: ReadableLevel;
   readonly callerId: string;
   readonly reason?: string;
+  /**
+   * Present only on a scope minted for a caller under the raw Secure limit (L0 Amendment 24).
+   * A row above Private is returned with its content only if `secureUnitKey(row)` is in the view.
+   * Every other row above Private is returned exactly as a Private scope returns it.
+   * Absent: the scope's `maxLevel` alone decides, as before.
+   */
+  readonly secureUnits?: ReadonlySecureUnits;
+  /**
+   * Present only on a scope minted by `createMetadataReadScope` (L0 Amendment 30). Under it the
+   * store returns no content for any row. `maxLevel` is Private and `secureUnits` is absent.
+   */
+  readonly metadataOnly?: true;
 }
 
 /** Module-private registry of minted ReadScopes so plain/spread objects are rejected at runtime. */
@@ -83,15 +134,33 @@ export function createPrivateReadScope(callerId: string): ReadScope {
   return scope;
 }
 
+/** A scope that reads no content. Any caller may make one: it reads less than a Private scope. */
+export function createMetadataReadScope(callerId: string): ReadScope {
+  if (!callerId.trim()) {
+    throw new Error('ReadScope requires a non-empty callerId');
+  }
+  const scope = Object.freeze({
+    maxLevel: LEVEL_PRIVATE,
+    callerId,
+    metadataOnly: true,
+  }) as ReadScope;
+  MINTED_READ_SCOPES.add(scope);
+  return scope;
+}
+
 /**
  * Sole constructor for a ReadScope with maxLevel > 0.
  * Enforced by check-boundaries rule 3: only `olympus/src/gate/**` (plus tests/conformance) may call this.
  * Secret (30) is never readable and is rejected at runtime.
+ * With `secureUnits` present (L0 Amendment 24), `maxLevel` must be `LEVEL_SECURE`; the units are
+ * copied into a private set exposed only through a frozen `ReadonlySecureUnits` view, and the
+ * scope is frozen. An empty set is allowed.
  */
 export function createElevatedReadScope(params: {
   readonly maxLevel: ReadableLevel;
   readonly callerId: string;
   readonly reason: string;
+  readonly secureUnits?: ReadonlySecureUnits;
 }): ReadScope {
   if (!params.callerId.trim()) {
     throw new Error('ReadScope requires a non-empty callerId');
@@ -102,16 +171,33 @@ export function createElevatedReadScope(params: {
   if (!isReadableLevel(params.maxLevel)) {
     throw new Error(`Invalid readable maxLevel for ReadScope: ${String(params.maxLevel)}`);
   }
+  if (
+    'metadataOnly' in params &&
+    (params as { readonly metadataOnly?: unknown }).metadataOnly !== undefined
+  ) {
+    throw new Error('createElevatedReadScope cannot mint a metadataOnly ReadScope');
+  }
+  if (params.secureUnits !== undefined && params.maxLevel !== LEVEL_SECURE) {
+    throw new Error(
+      `ReadScope with secureUnits requires maxLevel LEVEL_SECURE (${LEVEL_SECURE}), got ${String(params.maxLevel)}`,
+    );
+  }
+  const copiedUnits =
+    params.secureUnits !== undefined ? createReadonlySecureUnits(params.secureUnits) : undefined;
   const scope = Object.freeze({
     maxLevel: params.maxLevel,
     callerId: params.callerId,
     reason: params.reason,
+    ...(copiedUnits !== undefined ? { secureUnits: copiedUnits } : {}),
   }) as ReadScope;
   MINTED_READ_SCOPES.add(scope);
   return scope;
 }
 
-/** Returns true iff `value` was minted by createPrivateReadScope or createElevatedReadScope and is < Secret. */
+/**
+ * Returns true iff `value` was minted by `createPrivateReadScope`, `createMetadataReadScope`,
+ * or `createElevatedReadScope` and is < Secret with valid `secureUnits` / `metadataOnly` fields.
+ */
 export function isMintedReadScope(value: unknown): value is ReadScope {
   if (typeof value !== 'object' || value === null) {
     return false;
@@ -119,8 +205,27 @@ export function isMintedReadScope(value: unknown): value is ReadScope {
   if (!MINTED_READ_SCOPES.has(value)) {
     return false;
   }
-  const candidate = value as { readonly maxLevel?: unknown };
-  return isReadableLevel(candidate.maxLevel);
+  const candidate = value as {
+    readonly maxLevel?: unknown;
+    readonly secureUnits?: unknown;
+    readonly metadataOnly?: unknown;
+  };
+  if (!isReadableLevel(candidate.maxLevel)) {
+    return false;
+  }
+  if (candidate.secureUnits !== undefined && candidate.maxLevel !== LEVEL_SECURE) {
+    return false;
+  }
+  if (candidate.metadataOnly !== undefined) {
+    if (
+      candidate.metadataOnly !== true ||
+      candidate.maxLevel !== LEVEL_PRIVATE ||
+      candidate.secureUnits !== undefined
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -200,6 +305,12 @@ export interface Person {
 }
 
 export type IdentityKind = 'phone' | 'email' | 'handle' | 'provider_id' | (string & {});
+/** The identity kinds that are the same wherever they are seen (L0 Amendment 25). Closed. */
+export const STRONG_IDENTITY_KINDS = ['email', 'phone'] as const;
+export type StrongIdentityKind = (typeof STRONG_IDENTITY_KINDS)[number];
+export function isStrongIdentityKind(kind: string): kind is StrongIdentityKind {
+  return (STRONG_IDENTITY_KINDS as readonly string[]).includes(kind);
+}
 export type IdentityNameSource = 'contact' | 'profile' | 'raw';
 
 export interface Identity {

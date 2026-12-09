@@ -2,7 +2,7 @@
 // Runs through v2/testkit.ts on both Bun and Node.
 
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import type { Verbs } from '../src/contracts/verbs.ts';
+import type { CreateVerbs, Verbs } from '../src/contracts/verbs.ts';
 import {
   LEVEL_SECURE,
   createElevatedReadScope,
@@ -11,6 +11,29 @@ import {
   type VerbOutcome,
 } from '../src/types.ts';
 import { VERBS_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
+import type { StoreFactory } from './store.ts';
+import { registerVerbsAmendment30Conformance } from './verbs-amendment30.ts';
+import { registerVerbsProbeConformance } from './verbs-probe.ts';
+import { registerVerbsSearchDoorConformance } from './verbs-search-door.ts';
+
+export interface VerbsFoldersAndNamesOnlyFixture {
+  /** Parent folder containing `videoChildFolderId` (and no matching video items directly). */
+  readonly videoParentFolderId: string;
+  /** Child folder of 5 items, 2 of them `media_kind: 'video'`. */
+  readonly videoChildFolderId: string;
+  readonly videoChildFolderName: string;
+  /** Folder whose `sync_mode` is `'names_only'`. */
+  readonly namesOnlyFolderId: string;
+  readonly namesOnlyFolderName: string;
+  /** File item inside `namesOnlyFolderId` (no body text). */
+  readonly namesOnlyItemId: string;
+  /** Distinctive word from the names-only item's title used in `search` and `answer`. */
+  readonly namesOnlyTitleWord: string;
+  /** Optional query matching an item in a folder to verify `facets.by_folder`. */
+  readonly folderFacetQuery?: string;
+  /** Folder name expected in `facets.by_folder` for `folderFacetQuery`. */
+  readonly expectedFacetFolderName?: string;
+}
 
 export interface VerbsSeededFixture {
   readonly privateItemId: string;
@@ -23,11 +46,17 @@ export interface VerbsSeededFixture {
   readonly secureQuery?: string;
   /** Optional question for `answer` checks (defaults to a generic prompt referencing both items). */
   readonly sampleQuestion?: string;
+  /** Seeded folders and names_only item for Amendment 14 conformance cases. */
+  readonly foldersAndNamesOnly: VerbsFoldersAndNamesOnlyFixture;
 }
 
 export interface VerbsTestHarness {
   readonly verbs: Verbs;
   readonly fixture: VerbsSeededFixture;
+  /** Factory for constructing `Verbs` over conformance-generated archives and recording stand-ins (L0 Amendment 24). */
+  readonly createVerbs: CreateVerbs;
+  /** Store factory for conformance-generated archives (L0 Amendment 24). */
+  readonly makeStore: StoreFactory;
   /**
    * Optional hook returning the raw evidence strings handed to the `answer` model on the last call,
    * allowing conformance to prove `answer` never feeds Secure text under a level-0 scope.
@@ -88,6 +117,9 @@ export function runVerbsConformance(makeVerbs: VerbsFactory, label = 'Verbs'): v
                 question: harness.fixture.sampleQuestion ?? 'Summarize the available items.',
                 item_ids: [harness.fixture.privateItemId],
               }),
+            ).rejects.toThrow(/ReadScope|unminted/i);
+            await expect(
+              harness.verbs.resolveNames(forged, 'synthetic', ['folder']),
             ).rejects.toThrow(/ReadScope|unminted/i);
           }
 
@@ -312,5 +344,136 @@ export function runVerbsConformance(makeVerbs: VerbsFactory, label = 'Verbs'): v
         }
       });
     });
+
+    test(
+      'A14: filtered folder list returns only matching folders with exact matching count,' +
+        ' names_only files are searchable/counted/omitted cleanly, and search populates by_folder',
+      async () => {
+        await withTempDir('olympus-verbs-a14-', async (dir) => {
+          const harness = await makeVerbs(dir);
+          try {
+            const { verbs, fixture } = harness;
+            const f = fixture.foldersAndNamesOnly;
+            const privateScope = createPrivateReadScope('conformance-verbs-a14');
+
+            // 1. Folder of 5 items (2 videos) listed with kind:'folders' & media_kind:'video'
+            //    returns that folder with item_count 2 and NOT its parent.
+            const folderList = await awaitVerbDone((call_id) =>
+              verbs.list(privateScope, {
+                kind: 'folders',
+                media_kind: 'video',
+                call_id,
+              }),
+            );
+            expect(folderList.kind).toBe('folders');
+            const childFolder = (folderList.folders ?? []).find(
+              (card) => card.folder_id === f.videoChildFolderId,
+            );
+            expect(childFolder).toBeDefined();
+            expect(childFolder?.item_count).toBe(2);
+            expect(
+              (folderList.folders ?? []).some((card) => card.folder_id === f.videoParentFolderId),
+            ).toBe(false);
+
+            // 2. Names-only file is returned by list and read with text: null, omitted_reason: 'names_only'.
+            const listedNamesOnly = await awaitVerbDone((call_id) =>
+              verbs.list(privateScope, {
+                kind: 'items',
+                folder: f.namesOnlyFolderName,
+                call_id,
+              }),
+            );
+            expect(
+              (listedNamesOnly.items ?? []).some((item) => item.item_id === f.namesOnlyItemId),
+            ).toBe(true);
+
+            const readNamesOnly = await awaitVerbDone((call_id) =>
+              verbs.read(privateScope, { item_ids: [f.namesOnlyItemId], call_id }),
+            );
+            const payload = readNamesOnly.items.find((i) => i.item_id === f.namesOnlyItemId);
+            expect(payload).toBeDefined();
+            expect(payload?.text).toBeNull();
+            expect(payload?.omitted_reason).toBe('names_only');
+
+            // 3. Names-only file is found by a word of its title and by its folder's name,
+            //    and search facets.by_folder names the folders of the search's matches.
+            const searchByTitle = await awaitVerbDone((call_id) =>
+              verbs.search(privateScope, { query: f.namesOnlyTitleWord, call_id }),
+            );
+            expect(searchByTitle.hits.some((h) => h.item_id === f.namesOnlyItemId)).toBe(true);
+            expect(
+              searchByTitle.facets.by_folder.some(
+                (bucket) =>
+                  bucket.key === f.namesOnlyFolderId || bucket.label === f.namesOnlyFolderName,
+              ),
+            ).toBe(true);
+
+            const searchByFolder = await awaitVerbDone((call_id) =>
+              verbs.search(privateScope, { query: f.namesOnlyFolderName, call_id }),
+            );
+            expect(searchByFolder.hits.some((h) => h.item_id === f.namesOnlyItemId)).toBe(true);
+            expect(
+              searchByFolder.facets.by_folder.some(
+                (bucket) =>
+                  bucket.key === f.namesOnlyFolderId || bucket.label === f.namesOnlyFolderName,
+              ),
+            ).toBe(true);
+
+            if (f.folderFacetQuery && f.expectedFacetFolderName) {
+              const facetSearch = await awaitVerbDone((call_id) =>
+                verbs.search(privateScope, { query: f.folderFacetQuery!, call_id }),
+              );
+              expect(
+                facetSearch.facets.by_folder.some(
+                  (bucket) => bucket.label === f.expectedFacetFolderName,
+                ),
+              ).toBe(true);
+            }
+
+            // 4. An answer whose question matches the names-only item's title counts it in names_only_count.
+            const answerRes = await awaitVerbDone((call_id) =>
+              verbs.answer(privateScope, {
+                question: `What do my files say about ${f.namesOnlyTitleWord}?`,
+                call_id,
+              }),
+            );
+            expect(answerRes.coverage.names_only_count).toBeGreaterThanOrEqual(1);
+          } finally {
+            await harness.cleanup?.();
+          }
+        });
+      },
+    );
+
+    test('A15: resolveNames resolves folder and item names strictly within the requested kinds', async () => {
+      await withTempDir('olympus-verbs-a15-resolve-', async (dir) => {
+        const harness = await makeVerbs(dir);
+        try {
+          const { verbs, fixture } = harness;
+          const f = fixture.foldersAndNamesOnly;
+          const privateScope = createPrivateReadScope('conformance-verbs-a15');
+
+          const folderMatches = await verbs.resolveNames(privateScope, f.videoChildFolderName, [
+            'folder',
+          ]);
+          expect(folderMatches.length).toBeGreaterThanOrEqual(1);
+          expect(folderMatches.every((c) => c.kind === 'folder')).toBe(true);
+          expect(folderMatches.some((c) => c.id === f.videoChildFolderId)).toBe(true);
+
+          const itemMatches = await verbs.resolveNames(privateScope, f.namesOnlyTitleWord, [
+            'item',
+          ]);
+          expect(itemMatches.length).toBeGreaterThanOrEqual(1);
+          expect(itemMatches.every((c) => c.kind === 'item')).toBe(true);
+          expect(itemMatches.some((c) => c.id === f.namesOnlyItemId)).toBe(true);
+        } finally {
+          await harness.cleanup?.();
+        }
+      });
+    });
+
+    registerVerbsProbeConformance(makeVerbs);
+    registerVerbsSearchDoorConformance(makeVerbs);
+    registerVerbsAmendment30Conformance(makeVerbs);
   });
 }

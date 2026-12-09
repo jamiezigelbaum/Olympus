@@ -15,12 +15,26 @@ import type {
 } from '../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../src/limits.ts';
 import { LEVEL_PRIVATE, LEVEL_SECURE } from '../src/types.ts';
+import { registerStoreA31Conformance } from './store-a31.ts';
+import { registerStoreA32Conformance } from './store-a32.ts';
+import { registerStoreA33Conformance } from './store-a33.ts';
+import { registerStoreActiveIndexConformance } from './store-active-index.ts';
+import { registerStoreAliasesConformance } from './store-aliases.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
+import { registerStoreBoundsConformance } from './store-bounds.ts';
 import { registerStoreEditsConformance } from './store-edits-reactions.ts';
+import { registerStoreFoldersConformance } from './store-folders.ts';
+import { registerStoreIdentitiesConformance } from './store-identities.ts';
 import { registerStoreIsolationConformance } from './store-isolation.ts';
+import { registerStorePeopleBoundsConformance } from './store-people-bounds.ts';
 import { registerStoreMembersConformance } from './store-members.ts';
+import { registerStoreMetadataScopeConformance } from './store-metadata-scope.ts';
+import { registerStoreOriginalsConformance } from './store-originals.ts';
 import { registerStorePagingConformance } from './store-paging.ts';
+import { registerStoreRuleChangesConformance } from './store-rule-changes.ts';
 import { registerStoreScopeDurabilityConformance } from './store-scope-durability.ts';
+import { registerStoreScopeUnitsConformance } from './store-scope-units.ts';
+import { registerStoreSearchDoorConformance } from './store-search-door.ts';
 import { registerStoreSecretScreenConformance } from './store-secret-screen.ts';
 import {
   assertStoreModuleExports,
@@ -298,5 +312,19 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     registerStoreIsolationConformance({ ...shared, label });
     registerStoreMembersConformance(shared);
     registerStoreWallsConformance(shared);
+    registerStoreFoldersConformance(shared);
+    registerStoreAliasesConformance(shared);
+    registerStoreOriginalsConformance(shared);
+    registerStoreA32Conformance(shared);
+    registerStoreA33Conformance(shared);
+    registerStoreScopeUnitsConformance(shared);
+    registerStoreRuleChangesConformance(shared);
+    registerStoreActiveIndexConformance(shared);
+    registerStoreIdentitiesConformance(shared);
+    registerStorePeopleBoundsConformance(shared);
+    registerStoreSearchDoorConformance(shared);
+    registerStoreMetadataScopeConformance(shared);
+    registerStoreBoundsConformance(shared);
+    registerStoreA31Conformance(shared);
   });
 }

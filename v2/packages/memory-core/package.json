@@ -6,7 +6,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./owned-dir": "./src/owned-dir.ts",
     "./store": "./src/store/index.ts",
+    "./verbs": "./src/verbs/index.ts",
     "./conformance": "./conformance/index.ts",
     "./conformance/store": "./conformance/store.ts",
     "./conformance/secret-screen": "./conformance/secret-screen.ts",
@@ -21,6 +23,7 @@
     "./conformance/sort-stage": "./conformance/sort-stage.ts"
   },
   "dependencies": {
+    "entities": "7.0.1",
     "js-yaml": "^4.1.0",
     "better-sqlite3": "^12.4.1"
   },

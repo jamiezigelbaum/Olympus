@@ -14,9 +14,9 @@ export const DEFAULT_LIMITS = {
   LIST_DEFAULT_LIMIT: 20,
   // 2. Max `list` page size
   LIST_MAX_LIMIT: 100,
-  // 3. Cap before "1000+" on `list`/`search` (R19)
+  // 3. Cap before "1000+" on `list`/`search` (R19), and the most rows one read of the store returns outside a page (L0 Amendment 31)
   TOTAL_MATCHING_CAP: 1_000,
-  // 4. Max item IDs per `read` call
+  // 4. Max item IDs per `read` or `answer` call, and the replies listed on one search hit
   READ_MAX_ITEMS: 10,
   // 5. Default chat-window size in `read` (R19)
   READ_DEFAULT_WINDOW_MESSAGES: 50,
@@ -58,7 +58,7 @@ export const DEFAULT_LIMITS = {
   CHUNK_TARGET_CHARS: 1_600,
   // 24. Overlap between adjacent document chunks
   CHUNK_OVERLAP_CHARS: 200,
-  // 25. Max messages per chat stretch chunk (tuned in M2, R35)
+  // 25. Max messages per chat stretch chunk (tuned in M2, R35), and the members one chunk may hold (L0 Amendment 31)
   CHAT_STRETCH_MAX_MESSAGES: 8,
   // 26. Gap splitting a chat stretch (30 min, R35)
   CHAT_STRETCH_MAX_GAP_MS: 1_800_000,
@@ -118,7 +118,7 @@ export const DEFAULT_LIMITS = {
   DB_READER_POOL_MAX: 4,
   // 54. SQLite busy wait on write lock
   DB_BUSY_TIMEOUT_MS: 5_000,
-  // 55. Max file/photo size (64 MB) passed to extract/prepare (R50)
+  // 55. Max file/photo size (64 MB) passed to extract/prepare (R50), and the largest response body one connector request may return
   EXTRACT_MAX_FILE_BYTES: 67_108_864,
   // 56. Stall timer: silence from no-network extractor child process (R37)
   EXTRACT_CHILD_STALL_MS: 60_000,
@@ -148,8 +148,16 @@ export const DEFAULT_LIMITS = {
   MODEL_TRUST_RECHECK_MS: 600_000,
   // 69. Interval between health checks while a local model server starts
   LOCAL_MODEL_START_POLL_MS: 1_000,
+  // 70. Largest JSON body the engine API reads on any route except `/v1/ingest` (1 MiB)
+  API_REQUEST_MAX_BYTES: 1_048_576,
   // 71. How long the credential store waits on the operating system's keyring command before it reports the keyring as not answering (Amendment 12)
   KEYRING_COMMAND_STALL_MS: 15_000,
+  // 72. A helper program that has neither ended nor written output for this long is stopped (L0 Amendment 17)
+  HELPER_COMMAND_STALL_MS: 60_000,
+  // 73. The opening of the text on a list card, and the cut around a match on a search hit (L0 Amendment 26)
+  SNIPPET_MAX_CHARS: 200,
+  // 74. Rows one statement of a walk inside the store reads at a time: a search by meaning and every other paged walk (L0 Amendments 28, 31)
+  STORE_PAGE_ROWS: 2_048,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;

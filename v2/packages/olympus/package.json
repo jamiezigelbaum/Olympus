@@ -7,9 +7,22 @@
   "exports": {
     ".": "./src/index.ts",
     "./api-types": "./src/engine/api-types.ts",
-    "./contracts": "./src/contracts.ts"
+    "./contracts": "./src/contracts.ts",
+    "./conformance/gate-manage-names": "./conformance/gate-manage-names.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@olympus/memory-core": "workspace:*"
+  },
+  "peerDependencies": {
+    "openclaw": ">=2026.12.5"
+  },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "openclaw": "2026.12.5"
   }
 }

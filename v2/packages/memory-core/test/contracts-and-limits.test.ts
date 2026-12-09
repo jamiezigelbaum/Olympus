@@ -37,15 +37,12 @@ import {
   parseLimitsYaml,
   requiresOwnerTapToRaise,
   type AttachmentSummary,
-  type ChunkMemberInput,
-  type ChunkWriteRefusal,
   type Connector,
   type ConnectorContext,
   type CreateQueue,
   type CreateSortStage,
   type CreateVerbs,
   type CustomSessionContext,
-  type DisambiguationCandidate,
   type FreshnessReport,
   type FreshnessRequestOptions,
   type Item,
@@ -54,7 +51,6 @@ import {
   type ItemFilter,
   type Limits,
   type NormalizedSenderFact,
-  type OpenStore,
   type Queue,
   type QueueDeps,
   type QueueStageCounts,
@@ -62,7 +58,6 @@ import {
   type QueueStatus,
   type ReadItemPayload,
   type ReadScope,
-  type ReplaceChunksResult,
   type RescreenItemResult,
   type ResolvedSender,
   type SearchHit,
@@ -79,32 +74,20 @@ import {
   type SourceFreshnessErrorCode,
   type SourceFreshnessOutcome,
   type Store,
-  type StoreDeps,
-  type StoreFtsHit,
-  type StoreVectorHit,
-  type StoreVectorQuery,
-  type StoreVectorResult,
-  type UpsertChunkInput,
   type UpsertItemInput,
-  type UpsertOwnerRuleInput,
   type VerbCallOptions,
   type Verbs,
   type VerbsDeps,
 } from '../src/index.ts';
 import {
-  assertStoreModuleExports,
-  collectStoreModuleExportIssues,
   createScriptedConnectorContext,
-  runConnectorConformance,
   runQueueConformance,
   runSortStageConformance,
-  runStoreExportsConformance,
   runVerbsConformance,
   verifyConnectorFollowsChangedLimit,
   type ConnectorTestHarness,
   type ExtractorFactoryOptions,
   type ModelProviderFactoryOptions,
-  type StoreFactory,
   type StoreFactoryOptions,
   type SurfaceClientFactoryOptions,
 } from '../conformance/index.ts';
@@ -182,9 +165,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
     ).toThrow('Invalid readable maxLevel');
   });
 
-  test('limits table has 70 entries within the 75 cap and flags rows 12, 14, 15', () => {
+  test('limits table has 74 entries within the 75 cap and flags rows 12, 14, 15', () => {
     const count = assertLimitsCountWithinCap(DEFAULT_LIMITS);
-    expect(count).toBe(70);
+    expect(count).toBe(74);
     expect(count).toBeLessThanOrEqual(LIMITS_MAX_COUNT);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_FREQUENT_MS).toBe(900_000);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS).toBe(86_400_000);
@@ -192,13 +175,20 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(DEFAULT_LIMITS.MODEL_FIRST_BYTE_STALL_MS).toBe(600_000);
     expect(DEFAULT_LIMITS.MODEL_TRUST_RECHECK_MS).toBe(600_000);
     expect(DEFAULT_LIMITS.LOCAL_MODEL_START_POLL_MS).toBe(1_000);
+    expect(DEFAULT_LIMITS.API_REQUEST_MAX_BYTES).toBe(1_048_576);
     expect(DEFAULT_LIMITS.KEYRING_COMMAND_STALL_MS).toBe(15_000);
+    expect(DEFAULT_LIMITS.HELPER_COMMAND_STALL_MS).toBe(60_000);
+    expect(DEFAULT_LIMITS.SNIPPET_MAX_CHARS).toBe(200);
+    expect(DEFAULT_LIMITS.STORE_PAGE_ROWS).toBe(2048);
 
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_FLOW_CHARS')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_TURN_MAX_CHARS')).toBe(true);
     expect(OWNER_TAP_TO_RAISE_LIMITS.size).toBe(3);
     expect(requiresOwnerTapToRaise('LIST_DEFAULT_LIMIT')).toBe(false);
+    expect(requiresOwnerTapToRaise('API_REQUEST_MAX_BYTES')).toBe(false);
+    expect(requiresOwnerTapToRaise('HELPER_COMMAND_STALL_MS')).toBe(false);
+    expect(requiresOwnerTapToRaise('SNIPPET_MAX_CHARS')).toBe(false);
 
     const tooMany: Record<string, number> = {};
     for (let i = 0; i < LIMITS_MAX_COUNT + 1; i += 1) {
@@ -292,6 +282,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       displayName: 'Synthetic A',
       logoSvg: '<svg/>',
       auth: { kind: 'none' },
+      http: { signed: [] },
       capabilities: {
         folders: false,
         conversations: false,
@@ -425,8 +416,8 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
-    expect(STORE_CONTRACT_METHODS).toHaveLength(50);
-    expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer']);
+    expect(STORE_CONTRACT_METHODS).toHaveLength(60);
+    expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
     // Clean plain object and clean class with JS #private state pass.
@@ -435,6 +426,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       read: async () => ({ status: 'done' }),
       search: async () => ({ status: 'done' }),
       answer: async () => ({ status: 'done' }),
+      resolveNames: async () => [],
     };
     expect(collectSideDoorIssues(cleanPlainVerbs, VERBS_CONTRACT_METHODS, 'Verbs')).toEqual([]);
 
@@ -542,6 +534,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
         displayName: 'Synthetic Paging',
         logoSvg: '<svg/>',
         auth: { kind: 'none' },
+        http: { signed: [], open: ['https://synthetic.test'] },
         capabilities: {
           folders: false,
           conversations: false,
@@ -677,225 +670,4 @@ describe('L0 memory-core contracts, types, and limits', () => {
     // 3. Fails against a connector that ignores ctx.limits and reads DEFAULT_LIMITS instead.
     await expect(verifyConnectorFollowsChangedLimit(makeSyntheticHarness(true))).rejects.toThrow();
   });
-
-  test(
-    'Amendment 9: three walls types, no vectorIndex in deps, item disambiguation,' +
-      ' and store export guard',
-    () => {
-      type NoVerbsVectorIndex = 'vectorIndex' extends keyof VerbsDeps ? never : true;
-      type NoQueueVectorIndex = 'vectorIndex' extends keyof QueueDeps ? never : true;
-      type OpenStoreAssignable = OpenStore extends StoreFactory ? true : never;
-      type RequiredStoreDepsLimits = undefined extends StoreDeps['limits'] ? never : true;
-      const typeChecks: readonly [
-        NoVerbsVectorIndex,
-        NoQueueVectorIndex,
-        OpenStoreAssignable,
-        RequiredStoreDepsLimits,
-      ] = [true, true, true, true];
-      expect(typeChecks.every(Boolean)).toBe(true);
-
-      const member: ChunkMemberInput = { item_id: 'i1', body_hash: 'h1' };
-      const chunk: UpsertChunkInput = {
-        chunk_index: 0,
-        start_char: 0,
-        end_char: 5,
-        text: 'hello',
-        text_hash: 'th1',
-        index_version: 'v1',
-        members: [member],
-      };
-      const refusals: readonly ChunkWriteRefusal[] = [
-        'stale_body',
-        'stale_member',
-        'member_not_eligible',
-        'member_outside_conversation',
-      ];
-      const replaceRes: ReplaceChunksResult = {
-        applied: false,
-        reason: refusals[1],
-        released_media_sha256s: [],
-      };
-      const ftsHit: StoreFtsHit = {
-        item_id: 'i1',
-        chunk_id: 'c1',
-        rank: -1,
-        start_char: 0,
-        end_char: 5,
-        heading: null,
-        tier: LEVEL_SECURE,
-        content_withheld: true,
-        snippet: null,
-      };
-      const vecQuery: StoreVectorQuery = {
-        vector: new Float32Array([1, 0, 0, 0]),
-        limit: 5,
-        index_version: 'v1',
-      };
-      const vecHit: StoreVectorHit = {
-        item_id: 'i1',
-        chunk_id: 'c1',
-        score: 0.99,
-        tier: LEVEL_SECURE,
-        content_withheld: true,
-      };
-      const vecRes: StoreVectorResult = { hits: [vecHit] };
-      const ruleInput: UpsertOwnerRuleInput = {
-        target_kind: 'folder',
-        target_id: 'f1',
-        rule_kind: 'tier',
-        tier: LEVEL_SECURE,
-        source_origin: 'dashboard',
-        change: { actor: 'owner_dashboard', op: 'set_folder_tier' },
-      };
-      const itemCandidate: DisambiguationCandidate = {
-        kind: 'item',
-        id: 'i1',
-        title: 'Passport Scan',
-      };
-      const searchVectorsRef: Store['searchVectors'] | undefined = undefined;
-      const undoRuleRef: Store['undoOwnerRuleChange'] | undefined = undefined;
-
-      expect(chunk.members).toHaveLength(1);
-      expect(replaceRes.reason).toBe('stale_member');
-      expect(ftsHit.content_withheld).toBe(true);
-      expect(vecQuery.limit).toBe(5);
-      expect(vecRes.hits[0]?.content_withheld).toBe(true);
-      expect(ruleInput.change?.actor).toBe('owner_dashboard');
-      expect(itemCandidate.kind).toBe('item');
-      expect(searchVectorsRef).toBeUndefined();
-      expect(undoRuleRef).toBeUndefined();
-      expect(typeof runStoreExportsConformance).toBe('function');
-
-      // Store module namespace export guard (item 12)
-      const validModule = { openStore: async () => ({}) };
-      expect(() => assertStoreModuleExports(validModule, 'ValidStore')).not.toThrow();
-
-      expect(collectStoreModuleExportIssues({}, 'EmptyStore')).toHaveLength(1);
-      expect(() => assertStoreModuleExports({}, 'EmptyStore')).toThrow();
-
-      const leakyModule = {
-        openStore: async () => ({}),
-        openDatabase: () => null,
-        ExactVectorIndex: class {},
-      };
-      expect(collectStoreModuleExportIssues(leakyModule, 'LeakyStore')).toHaveLength(2);
-      expect(() => assertStoreModuleExports(leakyModule, 'LeakyStore')).toThrow();
-
-      const nonFnModule = { openStore: 'not-a-function' };
-      expect(() => assertStoreModuleExports(nonFnModule, 'NonFnStore')).toThrow();
-
-      const withDefault = { openStore: async () => ({}), default: () => null };
-      expect(() => assertStoreModuleExports(withDefault, 'DefaultStore')).toThrow();
-    },
-  );
 });
-
-runConnectorConformance(() => {
-  const descriptor: SourceDescriptor = {
-    sourceId: 'synthetic-conformance',
-    displayName: 'Synthetic Conformance',
-    logoSvg: '<svg/>',
-    auth: { kind: 'none' },
-    capabilities: {
-      folders: false,
-      conversations: false,
-      labels: false,
-      senders: false,
-      media: false,
-      children: false,
-    },
-    ruleGroupings: ['source'],
-    parts: [
-      {
-        partId: 'default',
-        displayName: 'Default',
-        recordKind: 'bookmark',
-        freshness: { mode: 'interval', intervalLimit: 'SYNC_INTERVAL_DAILY_MS' },
-        costModel: { kind: 'free' },
-      },
-    ],
-  };
-
-  const twoPageHttp = (_req: unknown, callIndex: number) => ({
-    outcome: 'ok' as const,
-    status: 200,
-    headers: {},
-    bodyText: JSON.stringify(
-      callIndex === 0
-        ? {
-            items: [
-              { id: 'c-new-1', title: 'First' },
-              { id: 'c-known-1', title: 'Already Known' },
-            ],
-            next: 'https://synthetic.test/p2',
-          }
-        : {
-            items: [{ id: 'c-older-2', title: 'Second' }],
-            next: null,
-          },
-    ),
-  });
-
-  const connector: Connector = {
-    descriptor,
-    async sync(ctx) {
-      let contiguousKnown = 0;
-      let totalEmitted = 0;
-      let nextUrl: string | null = 'https://synthetic.test/p1';
-      while (nextUrl) {
-        const res = await ctx.http({ method: 'GET', url: nextUrl });
-        if (res.outcome !== 'ok') {
-          return { outcome: res.outcome, items_emitted: totalEmitted };
-        }
-        const page = JSON.parse(res.bodyText) as {
-          readonly items: readonly { readonly id: string; readonly title: string }[];
-          readonly next?: string | null;
-        };
-        const batchItems = [];
-        let stopped = false;
-        for (const row of page.items) {
-          if (await ctx.isKnownExternalId(row.id)) {
-            contiguousKnown += 1;
-            if (contiguousKnown >= ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS) {
-              stopped = true;
-              break;
-            }
-          } else {
-            contiguousKnown = 0;
-          }
-          batchItems.push({
-            part: 'default',
-            external_id: row.id,
-            media_kind: 'bookmark' as const,
-            title: row.title,
-            body_text: row.title,
-            saved_at: ctx.nowMs(),
-          });
-        }
-        if (batchItems.length > 0) {
-          const emitted = await ctx.emit({
-            items: batchItems,
-            cursor: { page: nextUrl },
-            done: stopped || !page.next,
-          });
-          totalEmitted += emitted.accepted;
-        }
-        nextUrl = stopped ? null : (page.next ?? null);
-      }
-      return { outcome: 'ok', items_emitted: totalEmitted };
-    },
-  };
-
-  return {
-    connector,
-    script: { httpHandler: twoPageHttp },
-    limitsScript: {
-      limitName: 'CONNECTOR_OVERLAP_STOP_ITEMS',
-      overrideValue: 1,
-      makeScript: () => ({
-        knownExternalIds: new Set(['c-known-1']),
-        httpHandler: twoPageHttp,
-      }),
-    },
-  };
-}, 'SyntheticConnector (L0 A8)');

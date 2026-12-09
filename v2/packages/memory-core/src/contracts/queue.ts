@@ -16,6 +16,8 @@
 //   source using closed error codes (never raw provider text), and never throws for one source's failure.
 // - ModelCallError(kind: 'cancelled') re-queues work without recording a failure.
 // - Repeatedly failing items park in work_failures at WORK_MAX_ATTEMPTS.
+// - In every cycle that finds no work the queue calls `Store.settleJournal()`, and `status()`
+//   carries its last answer.
 
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
 import type { Limits } from '../limits.ts';
@@ -91,6 +93,7 @@ export interface QueueStatus {
   readonly total_pending: number;
   readonly total_parked: number;
   readonly preempted_count: number;
+  readonly journal_clear_owed_since: number | null;
 }
 
 export interface Queue {
@@ -122,7 +125,10 @@ export interface QueueDeps {
   readonly elevatedScope: ReadScope;
   /** Optional in-process Connector instances matched by `descriptor.sourceId` for scheduled and on_ask syncs. */
   readonly connectors?: readonly Connector[];
-  /** Active chunker + embedding index version for pending embed selection. */
+  /**
+   * The version the models file names. At `start()` the queue calls `store.setActiveIndexVersion`
+   * when it differs from the store's. The queue passes it nowhere else.
+   */
   readonly activeIndexVersion?: string;
   /** Optional injectable clock (epoch ms); defaults to Date.now. */
   readonly nowMs?: () => number;

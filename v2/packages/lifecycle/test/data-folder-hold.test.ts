@@ -1,0 +1,62 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mergeLimitsOverrides } from '@olympus/memory-core';
+import { expect, test, withTempDir } from '../../../testkit.ts';
+import { createCredentialStore } from '../src/credentials.ts';
+
+test('wall 3 refuses a second process while held and accepts its next write after SIGKILL', async () => {
+  await withTempDir('l2-data-folder-hold-', async (dataDir) => {
+    const credentialsUrl = new URL('../src/credentials.ts', import.meta.url).href;
+    const limitsUrl = new URL('../../memory-core/src/limits.ts', import.meta.url).href;
+    const holderScript = [
+      'import { createCredentialStore } from ' + JSON.stringify(credentialsUrl) + ';',
+      'import { mergeLimitsOverrides } from ' + JSON.stringify(limitsUrl) + ';',
+      'const store = createCredentialStore({',
+      '  dataDir: ' + JSON.stringify(dataDir) + ',',
+      "  keyBackend: 'key-file', limits: mergeLimitsOverrides(undefined).values,",
+      '});',
+      "await store.withRefreshLock('fixture-account-a', async () => {",
+      '  process.stdin.resume();',
+      "  process.send('held');",
+      '  await new Promise(() => {});',
+      '});',
+    ].join('\n');
+
+    const holder = spawn(process.execPath, ['-e', holderScript], {
+      stdio: ['pipe', 'ignore', 'inherit', 'ipc'],
+    });
+    const holderExit = once(holder, 'exit');
+
+    try {
+      const [ready] = await Promise.race([once(holder, 'message'), holderExit]);
+      expect(ready).toBe('held');
+      const contender = createCredentialStore({
+        dataDir,
+        keyBackend: 'key-file',
+        limits: mergeLimitsOverrides(undefined).values,
+      });
+      const key = 'fixture-account-b.refresh';
+      const refused = await contender.set(key, 'synthetic-first-attempt').then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+      holder.kill('SIGKILL');
+      const [, signal] = await holderExit;
+      expect(signal).toBe('SIGKILL');
+
+      await contender.set(key, 'synthetic-retry');
+      expect((await contender.get(key))?.secret).toBe('synthetic-retry');
+      expect(refused instanceof Error).toBe(true);
+      if (refused instanceof Error) {
+        expect(refused.message).toContain(dataDir);
+        expect(
+          refused.constructor !== Error || typeof Reflect.get(refused, 'code') === 'string',
+        ).toBe(true);
+      }
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+      await holderExit;
+    }
+  });
+});

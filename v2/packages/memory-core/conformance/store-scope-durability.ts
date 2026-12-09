@@ -55,12 +55,15 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
           await expect(store.getItem(forged, secureWrite.item_id)).rejects.toThrow();
           await expect(store.getItems(forged, [secureWrite.item_id])).rejects.toThrow();
           await expect(store.listItems(forged, { limit: 10 })).rejects.toThrow();
-          await expect(store.listMatchingItemIds(forged)).rejects.toThrow();
           await expect(store.listConversations(forged, { limit: 10 })).rejects.toThrow();
           await expect(store.listFolders(forged, { limit: 10 })).rejects.toThrow();
           await expect(store.countItems(forged, {})).rejects.toThrow();
           await expect(store.getConversationWindow(forged, 'c1', 10)).rejects.toThrow();
-          await expect(store.getChunksForItem(forged, secureWrite.item_id)).rejects.toThrow();
+          await expect(
+            store.getChunksForItem(forged, secureWrite.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).rejects.toThrow();
           await expect(
             store.searchFts(forged, { query: 'CONFIDENTIAL_CLAUSE_ALPHA', limit: 10 }),
           ).rejects.toThrow();
@@ -70,8 +73,14 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
               limit: 10,
             }),
           ).rejects.toThrow();
+          await expect(
+            store.searchTitles(forged, { query: 'Secure', limit: 10 }),
+          ).rejects.toThrow();
+          await expect(store.countSearchMatches(forged, { query: 'Secure' })).rejects.toThrow();
           await expect(store.searchNames(forged, 'Secure')).rejects.toThrow();
-          await expect(store.getReplyEdges(forged, [secureWrite.item_id])).rejects.toThrow();
+          await expect(
+            store.getReplyEdges(forged, [secureWrite.item_id], DEFAULT_LIMITS.READ_MAX_ITEMS),
+          ).rejects.toThrow();
           await expect(store.getItemAttachments(forged, [secureWrite.item_id])).rejects.toThrow();
           await expect(store.getCoverageStats(forged)).rejects.toThrow();
         }
@@ -80,7 +89,11 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
         expect(readPriv?.title).toBe('Secure Contract');
         expect(readPriv?.body_text).toBeNull();
         expect(readPriv?.content_withheld).toBe(true);
-        expect(await store.getChunksForItem(privateScope, secureWrite.item_id)).toHaveLength(0);
+        expect(
+          await store.getChunksForItem(privateScope, secureWrite.item_id, {
+            limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+          }),
+        ).toHaveLength(0);
 
         const ftsPriv = await store.searchFts(privateScope, {
           query: 'CONFIDENTIAL_CLAUSE_ALPHA',
@@ -95,7 +108,11 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
         const readSec = await store.getItem(elevatedScope, secureWrite.item_id);
         expect(readSec?.body_text).toBe('CONFIDENTIAL_CLAUSE_ALPHA');
         expect(readSec?.content_withheld).toBe(false);
-        expect(await store.getChunksForItem(elevatedScope, secureWrite.item_id)).toHaveLength(1);
+        expect(
+          await store.getChunksForItem(elevatedScope, secureWrite.item_id, {
+            limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+          }),
+        ).toHaveLength(1);
         const ftsSec = await store.searchFts(elevatedScope, {
           query: 'CONFIDENTIAL_CLAUSE_ALPHA',
           limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,

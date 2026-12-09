@@ -1,6 +1,7 @@
 // Four core verbs' inputs and results, async wait shape (R36), and direct-send shapes (Plan 5.1, 6, 11.9).
 // Split from types.ts per freeze review section J to keep each file concise.
 
+import type { FreshnessReport } from './contracts/queue.ts';
 import type {
   AccountStatus,
   ConversationKind,
@@ -29,6 +30,17 @@ export type VerbOutcome<T> = ({ readonly status: 'done' } & T) | RunningResult;
 
 /** Exact count or capped sentinel derived from TOTAL_MATCHING_CAP (e.g. "1000+"). */
 export type TotalMatching = number | `${number}+`;
+
+/** Why a card, a hit or a read payload carries no text (L0 Amendments 26 & 30). One type, three places. */
+export type OmittedReason =
+  | 'secure_withheld'
+  | 'pending_extract'
+  | 'truncated_to_link'
+  | 'names_only'
+  /** No text because its extract failed or was skipped, and the item is not names-only. */
+  | 'unreadable';
+
+export type SearchDegradation = 'meaning_unavailable' | 'rerank_unavailable';
 
 export interface DisambiguationCandidate {
   readonly kind: 'conversation' | 'folder' | 'person' | 'item';
@@ -97,6 +109,11 @@ export interface ItemCard {
   readonly tier_source: TierSource;
   readonly extract_status: ExtractStatus;
   readonly preview: string | null;
+  /**
+   * Present whenever `preview` is null and the reason is one of `OmittedReason`.
+   * A Secure item's card never has a preview, at any scope, and says `secure_withheld`.
+   */
+  readonly omitted_reason?: OmittedReason;
 }
 
 export interface ConversationCard {
@@ -139,6 +156,7 @@ export interface ListResult {
   readonly next_cursor: string | null;
   readonly candidates?: readonly DisambiguationCandidate[];
   readonly omitted_secure_count?: number;
+  readonly freshness?: FreshnessReport;
 }
 
 // --- Verb 2: read ---
@@ -152,6 +170,12 @@ export interface ReadSpan {
 
 export type ReadOrder = 'newest_first' | 'oldest_first';
 
+/**
+ * A read names its items one way (L0 Amendment 30): exactly one of `span`, `item_ids`,
+ * `conversation_id`, `filter`. None, or more than one, is refused as invalid input, and the
+ * refusal names the fields given. No form outranks another. `item_ids` holds at most
+ * READ_MAX_ITEMS; an empty one names nothing and returns nothing.
+ */
 export interface ReadInput {
   item_ids?: readonly string[];
   conversation_id?: string;
@@ -187,7 +211,7 @@ export interface ReadItemPayload {
   readonly end_char: number;
   readonly total_chars: number;
   readonly heading: string | null;
-  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'truncated_to_link';
+  readonly omitted_reason?: OmittedReason;
   readonly exact_text_url?: string | null;
 }
 
@@ -226,6 +250,13 @@ export interface DirectSendHandoff {
   readonly receipt: DirectSendReceipt;
 }
 
+export interface SecureUnitRef {
+  /** `secureUnitKey` of the rows it stands for. */
+  readonly unit: string;
+  /** The chat's title for a chat, else the item's title. Metadata. */
+  readonly title: string | null;
+}
+
 export interface ReadResult {
   readonly items: readonly ReadItemPayload[];
   readonly messages?: readonly import('./types.ts').FormattedMessage[];
@@ -236,6 +267,9 @@ export interface ReadResult {
   readonly omitted_secure_count: number;
   readonly approval_required?: ApprovalPromptRef;
   readonly denied_reason?: string;
+  /** Present only on a probe: the distinct units of the rows above Private that the input resolves to, in the result's order of first appearance. */
+  readonly secure_units?: readonly SecureUnitRef[];
+  readonly freshness?: FreshnessReport;
 }
 
 // --- Verb 3: search ---
@@ -269,6 +303,7 @@ export interface SearchFacets {
   readonly by_source: readonly SearchFacetBucket[];
   readonly by_year: readonly SearchFacetBucket[];
   readonly by_person: readonly SearchFacetBucket[];
+  readonly by_folder: readonly SearchFacetBucket[];
 }
 
 export interface ReplyContext {
@@ -302,6 +337,8 @@ export interface SearchHit {
   readonly canonical_url: string | null;
   readonly secure: boolean;
   readonly snippet: string | null;
+  /** Present whenever `snippet` is null and the reason is one of `OmittedReason`. */
+  readonly omitted_reason?: OmittedReason;
   readonly span: CitationSpan;
   readonly heading: string | null;
   readonly replies_to: readonly ReplyContext[];
@@ -310,17 +347,35 @@ export interface SearchHit {
 
 export interface SearchResult {
   readonly hits: readonly SearchHit[];
+  /** The items whose text or name holds the query's words under the filter, from `Store.countSearchMatches`. */
   readonly total_matching: TotalMatching;
   readonly facets: SearchFacets;
   /** Absent when no further hits remain. */
   readonly next_cursor?: string;
-  /** True when a candidate pool was full, so "everything" cannot be promised. */
+  /**
+   * True when the text pool or the name pool was full. The meaning pool is always full on a real
+   * archive and is never the reason. False means every item whose text or name holds the words is
+   * in the result, over its pages.
+   */
   readonly pool_capped: boolean;
+  /**
+   * A configured `embed` or `rerank` job answered `unavailable`. The words search still answered.
+   * Absent when nothing was degraded. An unconfigured job is not a degradation; any other failure
+   * throws.
+   */
+  readonly degraded?: readonly SearchDegradation[];
   readonly candidates?: readonly DisambiguationCandidate[];
+  readonly freshness?: FreshnessReport;
 }
 
 // --- Verb 4: answer ---
 
+/**
+ * An answer names its items one way (L0 Amendment 30): at most one of `item_ids`,
+ * `conversation_id`, `filter`; none means everything. More than one is refused as invalid
+ * input, and the refusal names the fields given. A chat with other conditions is written
+ * inside `filter`. `item_ids` holds at most READ_MAX_ITEMS.
+ */
 export interface AnswerInput {
   question: string;
   item_ids?: readonly string[];
@@ -355,10 +410,18 @@ export interface AnswerCoverage {
   readonly parked_failure_count: number;
   readonly unreadable_count: number;
   readonly partial_extract_count: number;
+  /** Items that matched by name and have no text because their folder is stored by name only. */
+  readonly names_only_count: number;
   readonly stale_accounts: readonly StaleAccountRef[];
   readonly deep_read_sections_read?: number;
   readonly deep_read_truncated?: boolean;
   readonly omitted_secure_count?: number;
+  /**
+   * A configured `embed` or `rerank` job answered `unavailable`. The words search still answered.
+   * Absent when nothing was degraded. An unconfigured job is not a degradation; any other failure
+   * throws.
+   */
+  readonly degraded?: readonly SearchDegradation[];
 }
 
 export interface AnswerResult {
@@ -371,4 +434,5 @@ export interface AnswerResult {
   readonly truncated_at_turn_cap?: boolean;
   readonly continuation_hint?: string;
   readonly approval_required?: ApprovalPromptRef;
+  readonly freshness?: FreshnessReport;
 }
