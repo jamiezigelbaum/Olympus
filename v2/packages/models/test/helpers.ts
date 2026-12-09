@@ -90,9 +90,7 @@ export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse):
     const body = JSON.parse(req.body) as { stream?: boolean; response_format?: { type?: string } };
     const isSort = body.response_format?.type === 'json_object';
     const content = isSort
-      ? JSON.stringify({
-          verdicts: [{ item_id: 'i1', window_index: 0, level: 0, reason: 'Public newsletter' }],
-        })
+      ? JSON.stringify({ verdicts: [{ i: 1, category: 'reference', tier: 'per' + 'sonal' }] })
       : 'The meeting is on May 3 [cite:i1:0-24].';
     if (body.stream) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });

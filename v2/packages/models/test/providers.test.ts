@@ -412,39 +412,34 @@ describe('Provider-specific guarantees', () => {
     if (isModelCallError(caught)) expect(caught.kind).toBe('bad_output');
   });
 
-  test('strict sort output: rejects missing id, unknown item/window, duplicates, count mismatch, and invalid level', async () => {
+  test('strict sort output: rejects missing i, out-of-range i, duplicates, count mismatch, invalid tier, and non-v1 shape', async () => {
     const badPayloads = [
+      JSON.stringify({ verdicts: [{ tier: 'private' }, { i: 2, tier: 'private' }] }),
       JSON.stringify({
         verdicts: [
-          { window_index: 0, level: 0, reason: 'ok' },
-          { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' },
+          { i: 0, tier: 'private' },
+          { i: 2, tier: 'private' },
         ],
       }),
       JSON.stringify({
         verdicts: [
-          { item_id: 'i1', window_index: 9, level: 0, reason: 'ok' },
-          { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' },
+          { i: 1, tier: 'private' },
+          { i: 1, tier: 'private' },
         ],
       }),
+      JSON.stringify({
+        verdicts: [
+          { i: 1, tier: 'maybe' },
+          { i: 2, tier: 'private' },
+        ],
+      }),
+      JSON.stringify({ verdicts: [{ i: 1, tier: 'private' }] }),
       JSON.stringify({
         verdicts: [
           { item_id: 'i1', window_index: 0, level: 0, reason: 'ok' },
-          { item_id: 'i1', window_index: 0, level: 10, reason: 'ok' },
-        ],
-      }),
-      JSON.stringify({
-        verdicts: [
-          { item_id: 'i1', window_index: 0, level: 99, reason: 'ok' },
           { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' },
         ],
       }),
-      JSON.stringify({
-        verdicts: [
-          { item_id: 'i1', window_index: 0, level: 'maybe', reason: 'ok' },
-          { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' },
-        ],
-      }),
-      JSON.stringify({ verdicts: [{ item_id: 'i1', window_index: 0, level: 0, reason: 'ok' }] }),
     ];
 
     for (const badContent of badPayloads) {

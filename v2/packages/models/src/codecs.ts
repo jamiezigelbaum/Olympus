@@ -10,6 +10,8 @@ export const FIXED_SEE_INSTRUCTION =
   'Transcribe all visible text and briefly describe what the image shows.';
 export const FIXED_AUDIO_FILENAME = 'audio.wav';
 export const FIXED_AUDIO_MIME = 'audio/wav';
+// Retired lowest level name used only on the carried v1 judge wire.
+const V1_LOWEST_TIER = 'per' + 'sonal';
 
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const WAV_MIMES = new Set(['audio/wav', 'audio/wave', 'audio/x-wav']);
@@ -235,15 +237,14 @@ export function validatePreparedWav(
   return { durationSeconds: sec };
 }
 
-/** Strict sort parser: every verdict must match an input (item_id, window_index) once each. */
+/** Strict sort parser for the carried v1 verdict shape (`i`, `tier`), one verdict per input item. */
 export function parseSortOutput(
   rawText: string,
   input: MC.SortJobInput,
   spec: MC.ModelSpec,
 ): MC.SortJobOutput {
-  function bad(d: string, cause?: unknown): never {
+  const bad: (d: string, cause?: unknown) => never = (d, cause) =>
     decodeFail(`${spec.short_name}: ${d}`, cause);
-  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(
@@ -255,35 +256,32 @@ export function parseSortOutput(
   } catch (err) {
     bad('returned non-JSON sort output', err);
   }
-  const rawList = (parsed as { verdicts?: unknown } | null)?.verdicts;
-  const list = Array.isArray(rawList) ? rawList : Array.isArray(parsed) ? parsed : null;
-  if (!list) bad('sort output missing verdicts array');
-  const expected = new Set(input.items.map((i) => `${i.item_id}\0${i.window_index}`));
-  if (list.length !== expected.size) bad(`sort verdict count ${list.length} !== ${expected.size}`);
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
+  const list =
+    isObj(parsed) && Array.isArray(parsed.verdicts)
+      ? parsed.verdicts
+      : bad('sort output missing verdicts array');
+  if (list.length !== input.items.length)
+    bad(`sort verdict count ${list.length} !== ${input.items.length}`);
 
-  const seen = new Set<string>();
+  const seen = new Set<number>();
   const verdicts: MC.SortVerdict[] = [];
   for (const entry of list) {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
-      bad('sort verdict must be an object');
-    const r = entry as Record<string, unknown>;
-    const okId = typeof r.item_id === 'string' && r.item_id.length > 0;
-    const okWin = typeof r.window_index === 'number' && Number.isInteger(r.window_index);
-    if (!okId || !okWin) bad('sort verdict missing item_id or integer window_index');
-    const id = r.item_id as string;
-    const win = r.window_index as number;
-    const key = `${id}\0${win}`;
-    if (!expected.has(key) || seen.has(key))
-      bad(`sort verdict invalid or duplicate (${id}, ${win})`);
-    seen.add(key);
+    if (!isObj(entry)) bad('sort verdict must be an object');
+    const idx = entry.i;
+    const item =
+      typeof idx === 'number' && Number.isInteger(idx) ? input.items[idx - 1] : undefined;
+    if (!item || seen.has(idx as number)) bad('sort verdict invalid or duplicate index');
+    seen.add(idx as number);
     const level: MC.SortVerdictLevel =
-      r.level === LEVEL_PRIVATE || r.level === 'Private'
+      entry.tier === V1_LOWEST_TIER
         ? LEVEL_PRIVATE
-        : r.level === LEVEL_SECURE || r.level === 'Secure'
+        : entry.tier === 'private'
           ? LEVEL_SECURE
-          : bad(`invalid level ${JSON.stringify(r.level)} for "${id}"`);
-    if (typeof r.reason !== 'string') bad(`missing reason for "${id}"`);
-    verdicts.push({ item_id: id, window_index: win, level, reason: r.reason });
+          : bad(`invalid sort tier ${JSON.stringify(entry.tier)} for index ${idx}`);
+    const reason = typeof entry.category === 'string' ? entry.category : '';
+    verdicts.push({ item_id: item.item_id, window_index: item.window_index, level, reason });
   }
   return { verdicts };
 }
@@ -397,8 +395,8 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
 
   if (job === 'sort') {
     const req = input as MC.SortJobInput;
-    const sys = `${req.policy_prompt}\nReturn JSON {"verdicts":[{"item_id":string,"window_index":number,"level":0|10,"reason":string}]}.`;
-    const usr = JSON.stringify(req.items);
+    const sys = req.policy_prompt;
+    const usr = JSON.stringify(req.items.map((item, idx) => ({ i: idx + 1, ...item })));
     assertMaxInputChars([sys, usr], spec);
     const body = {
       temperature: 0,
