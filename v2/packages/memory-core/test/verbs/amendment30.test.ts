@@ -77,20 +77,18 @@ test('registering a fresh call forgets expired ids but retains a live call', asy
       done(await verbs.answer(scope, { ...liveInput, call_id: live.call_id }));
       now = limits.ASYNC_CALL_TTL_MS + 1;
       done(await verbs.list(scope, { kind: 'items' }));
+
+      // Rewind inside the old call's TTL so the continuation itself cannot expire it.
+      now = limits.ASYNC_CALL_TTL_MS - 1;
+      observed.calls.length = 0;
+      done(await verbs.answer(scope, { ...input, call_id: expired.call_id }));
+      expect(
+        observed.calls.filter(({ method }) => method === 'getItems').map(({ args }) => args[1]),
+      ).toEqual([[row.id]]);
+
       observed.calls.length = 0;
       done(await verbs.answer(scope, { ...liveInput, call_id: live.call_id }));
       expect(observed.calls).toHaveLength(0);
-
-      // Compare to an empty registry with the same clock, caller, input and id. An expired
-      // tombstone is observable if the two registries handle that id differently.
-      const continuation = { ...input, call_id: expired.call_id };
-      const outcome = (api: typeof verbs) =>
-        api.answer(scope, continuation).then(
-          (result) => ({ status: result.status }),
-          (error: unknown) => ({ error: String(error) }),
-        );
-      const fresh = createVerbs(deps);
-      expect(await outcome(verbs)).toEqual(await outcome(fresh));
     } finally {
       release?.();
       await store.close();

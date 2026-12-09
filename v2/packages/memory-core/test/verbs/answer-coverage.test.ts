@@ -127,12 +127,12 @@ function withAnswerFixture(
   run: (fixture: {
     store: Store;
     answer: (input: Omit<AnswerInput, 'question'>) => Promise<AnswerResult>;
-    coverageFilters: () => readonly unknown[];
+    callsFor: (method: string) => readonly (readonly unknown[])[];
     evidenceIds: () => readonly string[];
   }) => Promise<void>,
 ) {
   return withTempDir('olympus-answer-coverage-', async (dir) => {
-    const { store, limits } = await openTestStore(dir);
+    const { store, limits } = await openTestStore(dir, { WORK_MAX_ATTEMPTS: 1 });
     try {
       const observed = observeStore(store);
       const models = createFakeModelRouter({ enableEmbed: false });
@@ -140,10 +140,8 @@ function withAnswerFixture(
       await run({
         store,
         answer: async (input) => done(await verbs.answer(scope, { question, ...input })),
-        coverageFilters: () =>
-          observed.calls
-            .filter(({ method }) => method === 'getCoverageStats')
-            .map(({ args }) => args[1]),
+        callsFor: (name) =>
+          observed.calls.filter(({ method }) => method === name).map(({ args }) => args),
         evidenceIds: () => [...new Set(models.getLastAnswerChunks().map(({ item_id }) => item_id))],
       });
     } finally {
@@ -194,9 +192,24 @@ function staleAccount(branch: Branch) {
   };
 }
 
+const itemDescribingFilters: ReadonlySet<string> = new Set([
+  'person',
+  'author',
+  'from_me',
+  'has_attachment',
+  'media_kind',
+  'date_field',
+  'after',
+  'before',
+] satisfies (keyof ItemFilter)[]);
+
 for (const field of answerFilterFields()) {
-  test(`answer filter.${field} scopes evidence and coverage to the same selection`, () =>
-    withAnswerFixture(async ({ store, answer, coverageFilters, evidenceIds }) => {
+  const describesItems = itemDescribingFilters.has(field);
+  const expectation = describesItems
+    ? 'selects evidence and names both stale accounts'
+    : 'scopes evidence and coverage to the same selection';
+  test(`answer filter.${field} ${expectation}`, () =>
+    withAnswerFixture(async ({ store, answer, callsFor, evidenceIds }) => {
       const ridge = await seedBranch(store, true, field);
       const valley = await seedBranch(store, false, field);
       const fixtures: Readonly<Partial<Record<string, ItemFilter>>> = filterFixtures(ridge);
@@ -211,7 +224,7 @@ for (const field of answerFilterFields()) {
             ? { folder: selected.folder.id }
             : filter;
       const result = await answer({ filter });
-      const filters = coverageFilters();
+      const filters = callsFor('getCoverageStats').map(([, filter]) => filter);
       expect({
         coverage: coverageSelection(result.coverage),
         evidence: evidenceIds(),
@@ -219,7 +232,7 @@ for (const field of answerFilterFields()) {
       }).toEqual({
         coverage: {
           searched_sources: [selected.source],
-          stale_accounts: [staleAccount(selected)],
+          stale_accounts: (describesItems ? [ridge, valley] : [selected]).map(staleAccount),
           unreadable_count: 1,
         },
         evidence: [selected.readableId],
@@ -277,21 +290,42 @@ test('answer({ item_ids: [A] }) excludes an unrelated stale account and its fail
     });
   }));
 
-test('answer item_ids never calls the getCoverageStats door', () =>
-  withAnswerFixture(async ({ store, answer, coverageFilters }) => {
+test('answer item_ids uses item-scoped coverage and counts a parked failure', () =>
+  withAnswerFixture(async ({ store, answer, callsFor }) => {
     const inside = await seedBranch(store, true, 'item_ids');
-    await answer({ item_ids: [inside.readableId, inside.failedId] });
-    expect(coverageFilters()).toEqual([]);
+    const failure = await store.recordWorkFailure({
+      item_id: inside.failedId,
+      stage: 'extract',
+      error: 'extract_failed',
+      now_ms: cutoff,
+    });
+    expect(failure.parked).toBe(true);
+
+    const itemIds = [inside.readableId, inside.failedId];
+    const result = await answer({ item_ids: itemIds });
+    const readIds = callsFor('getItems').map(([, ids]) => ids);
+    expect(readIds).toEqual([itemIds]);
+    expect({
+      itemCoverageIds: callsFor('getCoverageStatsForItems').map(([, ids]) => ids),
+      filterCoverageCalls: callsFor('getCoverageStats'),
+      accountListCalls: callsFor('listAccounts'),
+      parkedFailures: result.coverage.parked_failure_count,
+    }).toEqual({
+      itemCoverageIds: readIds,
+      filterCoverageCalls: [],
+      accountListCalls: [],
+      parkedFailures: 1,
+    });
   }));
 
 test('answer conversation_id carries the conversation to the getCoverageStats door', () =>
-  withAnswerFixture(async ({ store, answer, coverageFilters }) => {
+  withAnswerFixture(async ({ store, answer, callsFor }) => {
     const inside = await seedBranch(store, true, 'conversation_id');
     await seedBranch(store, false, 'conversation_id');
 
     const selection = { conversation_id: inside.conversation.id };
     await answer(selection);
-    const filters = coverageFilters();
+    const filters = callsFor('getCoverageStats').map(([, filter]) => filter);
     expect(filters.length).toBeGreaterThan(0);
     expect(filters).toEqual(filters.map(() => selection));
   }));
