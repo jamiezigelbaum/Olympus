@@ -1,15 +1,9 @@
 // Security boundary primitives for @olympus/extract (Plan P9, 3.2, R37):
 // closed error codes, single realpath containment helper, result normalization, and IPC framing.
 
-import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
-import type {
-  ExtractRequest,
-  ExtractResult,
-  PreparedMediaInfo,
-  RecordExtractResultInput,
-} from '@olympus/memory-core';
+import type { ExtractRequest, ExtractResult, PreparedMediaInfo } from '@olympus/memory-core';
 
 export type ExtractErrorCode =
   | 'aborted'
@@ -218,39 +212,4 @@ export function normalizeExtractResult(raw: unknown): ExtractResult | null {
     };
   }
   return null;
-}
-
-/** Maps ExtractResult into Store.recordExtractResult input: text enters body_text only. */
-export function toRecordExtractResultInput(
-  itemId: string,
-  result: ExtractResult,
-): RecordExtractResultInput {
-  if (result.status === 'ready') {
-    const hash = createHash('sha256').update(result.text, 'utf8').digest('hex');
-    const partialCode = result.partial_reason
-      ? normalizeExtractErrorCode(result.partial_reason, 'partial_read')
-      : null;
-    return {
-      item_id: itemId,
-      extract_status: 'ready',
-      body_text: result.text,
-      body_hash: hash,
-      extract_partial: result.partial,
-      extract_model: result.model_used ?? null,
-      extract_error: partialCode,
-    };
-  }
-  const errCode =
-    result.status === 'skipped'
-      ? normalizeExtractErrorCode(result.reason, 'unsupported_mime')
-      : normalizeExtractErrorCode(result.error, 'child_failed');
-  return {
-    item_id: itemId,
-    extract_status: result.status,
-    body_text: null,
-    body_hash: null,
-    extract_partial: false,
-    extract_model: null,
-    extract_error: errCode,
-  };
 }
