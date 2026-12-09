@@ -53,7 +53,7 @@ function referenceMetadata(metadata: Metadata) {
           const outputKey = hit ? nextMask(occupied) : name;
           if (hit) replaced = true;
           occupied.add(outputKey);
-          return [outputKey, walk(child, name)];
+          return [outputKey, walk(child, hit ? undefined : name)];
         }),
       );
     }
