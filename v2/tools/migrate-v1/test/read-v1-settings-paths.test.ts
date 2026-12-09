@@ -4,7 +4,6 @@ import { LEVEL_PRIVATE, LEVEL_SECRET } from '@olympus/memory-core';
 import { V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
-  writeV1OwnerConfig,
   writeV1Root,
   writeV1Store,
 } from '../../../proving-ground/archive/v1-writer.ts';
@@ -21,10 +20,12 @@ import {
   storeStem,
   yieldedItem,
 } from './reader-door-fixtures.ts';
+import { plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 const subject = { id: 'legacy-file' };
 const secretRule = {
   id: 'fixture-secret',
+  strength: 'prior',
   tier: V1_TIERS.secret,
   match: { pathPrefix: locator(subject.id) },
 };
@@ -52,8 +53,8 @@ test('Wall 5 audit: a per-call empty owner config cannot override the folder nam
   withTempDir('l8-config-override-', (dir) => {
     const paths = fixture(dir);
     const empty = join(paths.root, 'olympus-config');
-    writeV1OwnerConfig(paths.root, 'tier-rules.json', { rules: [secretRule] });
-    writeV1OwnerConfig(empty, 'tier-rules.json', { rules: [] });
+    plantSettingsCopy(paths.root, 'tier-rules.json', { rules: [secretRule] });
+    plantSettingsCopy(empty, 'tier-rules.json', { rules: [] });
     const reader = createV1Reader({ ...doorDeps(paths), ownerConfigDir: paths.root });
 
     let snapshot: ReturnType<typeof reader.readDataRoot> | undefined;
@@ -74,8 +75,8 @@ test('Wall 5: an untyped per-call settings path cannot supply a lowering rule', 
     const held = { id: 'held-note' };
     writeV1Store(`${storeStem(paths.root)}.sqlite`, storeRows(held, BODY, 2));
     const alternative = join(paths.root, 'olympus-config');
-    writeV1OwnerConfig(paths.root, 'tier-rules.json', { rules: [] });
-    writeV1OwnerConfig(alternative, 'tier-rules.json', {
+    plantSettingsCopy(paths.root, 'tier-rules.json', { rules: [] });
+    plantSettingsCopy(alternative, 'tier-rules.json', {
       rules: [{ ...secretRule, tier: V1_TIERS.low, match: { pathPrefix: locator(held.id) } }],
     });
     const reader = createV1Reader({ ...doorDeps(paths), ownerConfigDir: paths.root });
@@ -96,7 +97,7 @@ test('Wall 5: deps freezes the named settings folder outside the primary root', 
   withTempDir('l8-explicit-settings-folder-', (dir) => {
     const paths = fixture(dir);
     const ownerConfigDir = join(dir, 'archive-settings');
-    writeV1OwnerConfig(ownerConfigDir, 'tier-rules.json', { rules: [secretRule] });
+    plantSettingsCopy(ownerConfigDir, 'tier-rules.json', { rules: [secretRule] });
     const reader = createV1Reader({ ...doorDeps(paths), ownerConfigDir });
     const snapshot = reader.readDataRoot(paths.root);
     expect(snapshot.report.roots).toContain(realpathSync(ownerConfigDir));
@@ -108,7 +109,7 @@ test('Wall 5: the home named in deps supplies settings from its frozen config lo
     const paths = fixture(dir);
     const homeDir = writeV1Root(join(dir, 'archive-home'));
     const config = join(homeDir, '.olympus');
-    writeV1OwnerConfig(config, 'tier-rules.json', { rules: [secretRule] });
+    plantSettingsCopy(config, 'tier-rules.json', { rules: [secretRule] });
     const deps = { ...doorDeps(paths), homeDir };
     const reader = createV1Reader(deps);
     const snapshot = reader.readDataRoot(paths.root);
@@ -154,7 +155,7 @@ for (const option of ['homeDir', 'whatsappStateDir'] as const) {
     withTempDir('l8-per-call-path-', (dir) => {
       const paths = fixture(dir);
       const alternate = writeV1Root(join(paths.root, 'call-only-path'));
-      writeV1OwnerConfig(join(alternate, '.olympus'), 'tier-rules.json', { rules: [secretRule] });
+      plantSettingsCopy(join(alternate, '.olympus'), 'tier-rules.json', { rules: [secretRule] });
       const message = { id: 'call-only-message', provider: 'whatsapp' };
       writeV1Store(join(alternate, 'connector-store-internal.db'), storeRows(message, BODY));
       const deps = { ...doorDeps(paths), homeDir: null, whatsappStateDir: null };

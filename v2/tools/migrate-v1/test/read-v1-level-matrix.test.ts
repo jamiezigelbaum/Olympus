@@ -8,7 +8,6 @@ import {
 } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
-  writeV1OwnerConfig,
   writeV1SecretLocations,
   writeV1Sniffer,
   writeV1Store,
@@ -32,6 +31,7 @@ import {
   subjectHash,
   windowRow,
 } from './reader-door-fixtures.ts';
+import { plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 type Values = Readonly<Partial<Record<Level, string>>>;
 type Place = Exclude<V1LevelPlaceId, 'display_level'>;
@@ -107,7 +107,11 @@ type Cell = {
 
 function plantCell(root: string, cell: Cell, pk: number, anchor: 'none' | 'low' | 'secure') {
   const { place, about, claim, raw, complete } = cell;
-  const subject = { id: `cell-${pk}-${place}`, conversation: `thread-${pk}` };
+  const subject = {
+    id: `cell-${pk}-${place}`,
+    conversation: `thread-${pk}`,
+    ...(place === 'privacy_profile_rule' ? { provider: 'telegram' } : {}),
+  };
   const expected: V1LevelRecord[] = [];
   const add = (place: V1LevelPlaceId, claim: Level, about: V1RecordAbout, complete = false) =>
     expected.push({ place, claim, about, complete });
@@ -292,6 +296,7 @@ function plantCell(root: string, cell: Cell, pk: number, anchor: 'none' | 'low' 
   }
   const rule = (tier: string) => ({
     id: `rule-${pk}-${tier}`,
+    strength: 'prior',
     tier,
     match: { pathPrefix: locator(subject.id) },
   });
@@ -308,7 +313,10 @@ function plantCell(root: string, cell: Cell, pk: number, anchor: 'none' | 'low' 
     subject,
     expected,
     rules,
-    privacy: place === 'privacy_profile_rule' ? [{ kind: 'chat', key: subject.conversation }] : [],
+    privacy:
+      place === 'privacy_profile_rule'
+        ? [{ kind: 'chat', source_id: 'telegram.messages', key: subject.conversation }]
+        : [],
     floors: place === 'source_scope_rule' ? [{ chat: subject.conversation, tier: raw }] : [],
   };
 }
@@ -347,13 +355,13 @@ test('Wall 1 matrix: every v1 place hands off each representable level and subje
         }),
       ),
     );
-    writeV1OwnerConfig(paths.root, 'tier-rules.json', {
+    plantSettingsCopy(paths.root, 'tier-rules.json', {
       rules: plants.flatMap(({ rules }) => rules),
     });
-    writeV1OwnerConfig(paths.root, 'privacy.json', {
+    plantSettingsCopy(paths.root, 'privacy.json', {
       rules: plants.flatMap(({ privacy }) => privacy),
     });
-    writeV1OwnerConfig(paths.root, 'chat-floors.json', {
+    plantSettingsCopy(paths.root, 'chat-floors.json', {
       floors: plants.flatMap(({ floors }) => floors),
     });
     const snapshot = readFixture(paths);

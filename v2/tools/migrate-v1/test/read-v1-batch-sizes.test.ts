@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { V1_DOMAINS, V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
-  writeV1OwnerConfig,
   writeV1Sniffer,
   writeV1Store,
 } from '../../../proving-ground/archive/v1-writer.ts';
@@ -23,6 +22,7 @@ import {
   windowRow,
 } from './reader-door-fixtures.ts';
 import type { PageCounterResult } from './reader-page-counter.ts';
+import { plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 const PAGE_SIZE = 2;
 const BATCH_BYTES = 16_384; // number-ok: deliberately small byte budget in the isolated reader probe
@@ -121,8 +121,7 @@ test('Rule 8: the migration report contains counts and no planted item or rule I
       chunk_window_verdicts: [windowRow(subject, previousBody, V1_TIERS.secret, 'first')],
     });
     const ruleId = 'batch-test-owner-rule';
-    writeV1OwnerConfig(paths.root, 'tier-rules.json', {
-      schemaVersion: 1,
+    plantSettingsCopy(paths.root, 'tier-rules.json', {
       rules: [
         {
           id: ruleId,

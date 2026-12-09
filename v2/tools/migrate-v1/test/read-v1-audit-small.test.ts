@@ -12,7 +12,6 @@ import {
 } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
-  writeV1OwnerConfig,
   writeV1Root,
   writeV1SecretLocations,
   writeV1Sniffer,
@@ -40,6 +39,7 @@ import {
   windowRow,
   yieldedItem,
 } from './reader-door-fixtures.ts';
+import { plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 const TIER_BY_LEVEL: Readonly<Record<Level, string>> = {
   [LEVEL_PRIVATE]: V1_TIERS.low,
@@ -259,10 +259,11 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
           const stem = storeStem(root);
           writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
           writeV1Ledger(`${stem}.tier-ledger.sqlite`, { tier_items: [ledgerRow(subject)] });
-          writeV1OwnerConfig(root, 'tier-rules.json', {
+          plantSettingsCopy(root, 'tier-rules.json', {
             rules: [
               {
                 id: `rule-${lvl}`,
+                strength: 'prior',
                 tier: TIER_BY_LEVEL[lvl],
                 match: { pathPrefix: locator(subject.id) },
               },
@@ -280,7 +281,7 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
           const stem = storeStem(root);
           writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
           writeV1Ledger(`${stem}.tier-ledger.sqlite`, { tier_items: [ledgerRow(subject)] });
-          writeV1OwnerConfig(root, 'chat-floors.json', {
+          plantSettingsCopy(root, 'chat-floors.json', {
             floors: [{ chat: CONVERSATION, tier: TIER_BY_LEVEL[lvl] }],
           });
         },
@@ -430,10 +431,13 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
       'privacy-profile',
       (root, subject) => {
         const stem = storeStem(root);
-        writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
-        writeV1Ledger(`${stem}.tier-ledger.sqlite`, { tier_items: [ledgerRow(subject)] });
-        writeV1OwnerConfig(root, 'privacy.json', {
-          rules: [{ kind: 'label', key: 'archive-label' }],
+        const mail = { ...subject, provider: 'gmail' };
+        writeV1Store(`${stem}.sqlite`, storeRows(mail, BODY));
+        writeV1Ledger(`${stem}.tier-ledger.sqlite`, { tier_items: [ledgerRow(mail)] });
+        plantSettingsCopy(root, 'privacy.json', {
+          rules: [
+            { kind: 'label', source_id: 'gmail.email', key: 'archive-label', value: 'Archive' },
+          ],
         });
       },
       LEVEL_SECURE,

@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeV1Ledger, writeV1Store } from '../../../proving-ground/archive/v1-writer.ts';
 import { expect, test, withTempDir } from '../../../testkit.ts';
@@ -21,7 +21,8 @@ type StopCode =
   | 'wrong type'
   | 'unknown field'
   | 'unknown value'
-  | 'missing field';
+  | 'missing field'
+  | 'no_member';
 type Mutation = {
   place: Place;
   code: StopCode;
@@ -65,15 +66,24 @@ function* mutations(value: unknown, fixture: Fixture, place: Place = []): Genera
     yield { place, code, value: [] };
     // Report the container for an unknown key, since printing the key would leak it.
     yield { place, code: 'unknown field', value: { ...value, [unknownKey]: unknownValue } };
-    for (const [key, child] of Object.entries(value)) {
+    const fields = Object.entries(value);
+    const match = fields.length === 1 && place.at(-1) === 'match';
+    const media = fixture.kind === 'ingestion_exclusions' && place.at(-1) === 'media';
+    if (match || media) yield { place, code: 'no_member', value: {} };
+    for (const [key, child] of fields) {
       const field = [...place, key];
-      yield {
-        place: field,
-        code: 'missing field',
-        value: undefined,
-        remove: true,
-        optional: fixture.optional?.includes(formatPlace(field, true)),
-      };
+      if (!match) {
+        yield {
+          place: field,
+          code:
+            fixture.kind === 'ingestion_exclusions' && key === 'media'
+              ? 'no_member'
+              : 'missing field',
+          value: undefined,
+          remove: true,
+          optional: fixture.optional?.includes(formatPlace(field, true)),
+        };
+      }
       yield* mutations(child, fixture, field);
     }
   }
@@ -138,13 +148,20 @@ function stopViolations(
   const diagnostic = message.replaceAll(real, '').replaceAll(path, '');
   const words = diagnostic.replace(/[_-]/g, ' ').toLowerCase();
   if (!words.includes(fixture.kind.replaceAll('_', ' '))) violations.push('missing kind');
-  if (!new RegExp(`\\b${mutation.code}\\b`).test(words)) violations.push('missing closed code');
+  const codeText = mutation.code === 'no_member' ? diagnostic : words;
+  if (!new RegExp(`\\b${mutation.code}\\b`).test(codeText)) violations.push('missing closed code');
   const place = formatPlace(mutation.place);
   // Accept JSONPath and JSON Pointer spelling, with a root marker for document-level failures.
   const pointer = '/' + mutation.place.join('/');
+  const mentionsPlace = (spelling: string) =>
+    mutation.code === 'no_member'
+      ? new RegExp(
+          `(?:^|[^\\w./]|\\$\\.)${spelling.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w/\\[]|\\.\\w)`,
+        ).test(diagnostic)
+      : diagnostic.includes(spelling);
   if (
     place
-      ? !diagnostic.includes(place) && !diagnostic.includes(pointer)
+      ? !mentionsPlace(place) && !mentionsPlace(pointer)
       : !/\$|\broot\b|(?:^|\s)\/(?:\s|$)/i.test(diagnostic)
   ) {
     violations.push('missing place');
@@ -171,7 +188,7 @@ test('Wall 6: every writer document is accepted whole, including optional and le
       ]);
       for (const [index, document] of variants.entries()) {
         const paths = setup(join(dir, fixture.kind, String(index)));
-        plantSettingsCopy(paths.root, fixture.file, document);
+        plantSettingsCopy(paths.root, fixture.file, { exact: document });
         const yielded: string[] = [];
         try {
           readAll(paths, paths.root, yielded);
@@ -193,9 +210,10 @@ for (const position of ['chosen', 'unchosen'] as const) {
         const paths = setup(join(dir, fixture.kind));
         const other = join(paths.root, 'olympus-config');
         const damaged = position === 'chosen' ? paths.root : other;
-        const path = plantSettingsCopy(damaged, fixture.file, fixture.populated);
+        const path = plantSettingsCopy(damaged, fixture.file, { exact: fixture.populated });
         const document = JSON.parse(readFileSync(path, 'utf8')) as unknown;
-        if (position === 'unchosen') plantSettingsCopy(paths.root, fixture.file, fixture.populated);
+        if (position === 'unchosen')
+          plantSettingsCopy(paths.root, fixture.file, { exact: fixture.populated });
         const full = [
           document,
           ...fixture.other.filter((variant) => 'carried_owner_rules' in variant),
@@ -204,7 +222,8 @@ for (const position of ['chosen', 'unchosen'] as const) {
           for (const mutation of mutations(original, fixture)) {
             if (mutation.optional) continue;
             const corrupted = change(original, mutation);
-            writeFileSync(path, JSON.stringify(corrupted));
+            unlinkSync(path);
+            plantSettingsCopy(damaged, fixture.file, { exact: corrupted });
             const problems = stopViolations(paths, fixture, path, paths.root, mutation, [
               unknownKey,
               ...plantedStrings(original),
@@ -219,7 +238,10 @@ for (const position of ['chosen', 'unchosen'] as const) {
           }
         }
         // A syntax error is different from syntactically valid JSON with the wrong root.
-        writeFileSync(path, '{"planted-unknown-property": "planted-unknown-value"');
+        unlinkSync(path);
+        plantSettingsCopy(damaged, fixture.file, {
+          exact: Buffer.from('{"planted-unknown-property": "planted-unknown-value"'),
+        });
         const invalidJson = stopViolations(
           paths,
           fixture,
@@ -258,11 +280,10 @@ for (const example of [
         protective!.source_id = 'local.files';
         protective!.selections = [{ key: locator(item.id), state: 'metadata_only' }];
       }
-      plantSettingsCopy(chosen, fixture.file, valid);
-      const path = plantSettingsCopy(paths.root, fixture.file, valid);
+      plantSettingsCopy(chosen, fixture.file, { exact: valid });
       const mutation = { place: example.place, code: 'wrong type', value: 42 } as const;
-      const corrupted = change(JSON.parse(readFileSync(path, 'utf8')), mutation);
-      writeFileSync(path, JSON.stringify(corrupted));
+      const corrupted = change(valid, mutation);
+      const path = plantSettingsCopy(paths.root, fixture.file, { exact: corrupted });
       expect(
         stopViolations(paths, fixture, path, chosen, mutation, plantedStrings(corrupted)),
       ).toEqual([]);

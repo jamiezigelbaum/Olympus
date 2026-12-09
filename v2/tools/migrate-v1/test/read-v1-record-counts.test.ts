@@ -6,7 +6,6 @@ import {
 } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
-  writeV1OwnerConfig,
   writeV1SecretLocations,
   writeV1Sniffer,
   writeV1Store,
@@ -29,6 +28,7 @@ import {
   windowRow,
   yieldedItem,
 } from './reader-door-fixtures.ts';
+import { plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 test('Wall 1: the report counts each planted record before and after the level handoff', () =>
   withTempDir('l8-record-counts-', (dir) => {
@@ -37,7 +37,7 @@ test('Wall 1: the report counts each planted record before and after the level h
     const otherStem = storeStem(paths.root, V1_DOMAINS.publicSafe);
     writeV1Store(`${otherStem}.sqlite`, {});
 
-    const main = { id: 'all-places' };
+    const main = { id: 'all-places', provider: 'gmail' };
     const manual = { conversation: 'conversation-manual-ledger', id: 'manual-ledger' };
     const rule = { conversation: 'conversation-rule-ledger', id: 'rule-ledger' };
     const malformed = { conversation: 'conversation-malformed-override', id: 'malformed-override' };
@@ -119,13 +119,20 @@ test('Wall 1: the report counts each planted record before and after the level h
     writeV1SecretLocations(`${stem}.secret-locations.sqlite`, {
       secret_locations: [locationRow(main, 0)],
     });
-    writeV1OwnerConfig(paths.root, 'tier-rules.json', {
-      rules: [{ id: 'owner-level', tier: V1_TIERS.low, match: { pathPrefix: locator(main.id) } }],
+    plantSettingsCopy(paths.root, 'tier-rules.json', {
+      rules: [
+        {
+          id: 'owner-level',
+          strength: 'prior',
+          tier: V1_TIERS.low,
+          match: { pathPrefix: locator(main.id) },
+        },
+      ],
     });
-    writeV1OwnerConfig(paths.root, 'privacy.json', {
-      rules: [{ kind: 'label', key: 'archive-label' }],
+    plantSettingsCopy(paths.root, 'privacy.json', {
+      rules: [{ kind: 'label', source_id: 'gmail.email', key: 'archive-label', value: 'Archive' }],
     });
-    writeV1OwnerConfig(paths.root, 'chat-floors.json', {
+    plantSettingsCopy(paths.root, 'chat-floors.json', {
       floors: [{ chat: CONVERSATION, tier: V1_TIERS.mid }],
     });
 
@@ -185,7 +192,7 @@ for (const order of ['prior first', 'force first'] as const) {
         match: { pathPrefix: locator(subject.id) },
       }));
       if (order === 'force first') rules.reverse();
-      writeV1OwnerConfig(paths.root, 'tier-rules.json', { rules });
+      plantSettingsCopy(paths.root, 'tier-rules.json', { rules });
       const snapshot = readFixture(paths);
       yieldedItem(snapshot, subject.id);
       const ids = rules.map(({ id }) => id).sort();

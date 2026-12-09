@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { V1_DOMAINS, V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
-  writeV1OwnerConfig,
   writeV1Root,
   writeV1SecretLocations,
   writeV1Sniffer,
@@ -28,6 +27,7 @@ import {
   yieldedItem,
 } from './reader-door-fixtures.ts';
 import { LEVEL_SECRET } from '@olympus/memory-core';
+import { plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 test('Wall 4: the reader module exposes exactly the factory', async () => {
   expect(Object.keys(await import('../src/read/index.ts')).sort()).toEqual(['createV1Reader']);
@@ -164,10 +164,11 @@ for (const reason of ['current', 'older', 'rule', 'location', 'sec-releasable'] 
           tier_items: [{ ...ledgerRow(subject), content_tier: V1_TIERS.secret }],
         });
       } else if (reason === 'rule') {
-        writeV1OwnerConfig(paths.root, 'tier-rules.json', {
+        plantSettingsCopy(paths.root, 'tier-rules.json', {
           rules: [
             {
               id: 'secret-rule',
+              strength: 'prior',
               tier: V1_TIERS.secret,
               match: { pathPrefix: locator(subject.id) },
             },

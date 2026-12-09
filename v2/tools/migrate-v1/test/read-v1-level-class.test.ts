@@ -3,7 +3,6 @@ import { SeededRng } from '../../../proving-ground/archive/util.ts';
 import { V1_DOMAINS, V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
-  writeV1OwnerConfig,
   writeV1Sniffer,
   writeV1Store,
 } from '../../../proving-ground/archive/v1-writer.ts';
@@ -22,6 +21,7 @@ import {
   windowRow,
   yieldedItem,
 } from './reader-door-fixtures.ts';
+import { plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 const LONG = `${BODY}${' '.repeat(EXCERPT_CHARS)}End of note.`;
 const ranks = [LEVEL_PRIVATE, LEVEL_SECURE, LEVEL_SECRET] as const;
@@ -159,8 +159,15 @@ for (const tier of ranks) {
       const stem = storeStem(paths.root);
       writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
       writeV1Ledger(`${stem}.tier-ledger.sqlite`, { tier_items: [ledgerRow(subject)] });
-      writeV1OwnerConfig(paths.root, 'tier-rules.json', {
-        rules: [{ id: 'decision', tier: legacy[tier], match: { pathPrefix: locator(subject.id) } }],
+      plantSettingsCopy(paths.root, 'tier-rules.json', {
+        rules: [
+          {
+            id: 'decision',
+            strength: 'prior',
+            tier: legacy[tier],
+            match: { pathPrefix: locator(subject.id) },
+          },
+        ],
       });
       const snapshot = readFixture(paths);
       expect(snapshot.ownerRules.map(({ ruleInput }) => [ruleInput.id, ruleInput.tier])).toEqual([

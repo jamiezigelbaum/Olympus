@@ -33,6 +33,13 @@ function approval(source_id: string, index: number) {
   };
 }
 
+export function fileScopeApproval(
+  source: string,
+  selections: readonly { key: string; state: string }[],
+) {
+  return { ...approval(source, 1), whole_account: false, selections };
+}
+
 const selections = fileStates.map((state, index) => ({
   key: `/archive/planted-folder-${index}`,
   state,
@@ -172,7 +179,10 @@ export const settingsFixtures: readonly SettingsFixture[] = [
     },
     other: [
       { schemaVersion: 1, description: '', updatedAt: TIMESTAMP, rules: [] },
-      { schemaVersion: 1, rules: [{ kind: 'chat', key: 'studio' }] }, // LH fixture writer test
+      {
+        schemaVersion: 1,
+        rules: [{ kind: 'chat', source_id: 'telegram.messages', key: 'studio' }],
+      },
     ],
     optional: ['description', 'updatedAt', 'rules[].display'],
     finite: {
@@ -294,12 +304,35 @@ export const settingsFixtures: readonly SettingsFixture[] = [
   },
 ];
 
+const writerEnvelopes = {
+  'tier-rules.json': { schemaVersion: 1 },
+  'privacy.json': { schemaVersion: 1, description: '', updatedAt: TIMESTAMP },
+  'chat-floors.json': {},
+  'mail-source-scopes.json': { version: 1 },
+  'file-source-scopes.json': { version: 1 },
+  'sources/ingestion-exclusions.json': { schemaVersion: 1 },
+} satisfies Record<SettingsFixture['file'], Document>;
+
 export function plantSettingsCopy(
   directory: string,
   file: SettingsFixture['file'],
-  document: Document,
+  input: Document,
 ) {
-  return file === 'file-source-scopes.json' || file === 'sources/ingestion-exclusions.json'
-    ? writeV1NamedFile(join(directory, file), JSON.stringify(document))
-    : writeV1OwnerConfig(directory, file, document);
+  // Exact specimens preserve compatibility forms and deliberate corruption.
+  // Raw bytes let the same writer plant invalid JSON.
+  const document = 'exact' in input ? input.exact : { ...writerEnvelopes[file], ...input };
+  if (
+    file === 'file-source-scopes.json' ||
+    file === 'sources/ingestion-exclusions.json' ||
+    document instanceof Uint8Array ||
+    document === null ||
+    typeof document !== 'object' ||
+    Array.isArray(document)
+  ) {
+    return writeV1NamedFile(
+      join(directory, file),
+      document instanceof Uint8Array ? document : JSON.stringify(document, null, 2) + '\n',
+    );
+  }
+  return writeV1OwnerConfig(directory, file, document as Document);
 }

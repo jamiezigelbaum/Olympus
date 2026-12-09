@@ -5,8 +5,6 @@ import { V1_DOMAINS, V1_TIERS, V1_WA_SOURCE } from '../../../proving-ground/arch
 import {
   writeV1Extraction,
   writeV1Ledger,
-  writeV1NamedFile,
-  writeV1OwnerConfig,
   writeV1SecretLocations,
   writeV1Store,
 } from '../../../proving-ground/archive/v1-writer.ts';
@@ -26,19 +24,18 @@ import {
   storeStem,
   yieldedItem,
 } from './reader-door-fixtures.ts';
-
 import {
   cases,
   currentVersion,
   extractionFile,
   failedJob,
-  fileApprovalDocument,
   scopeFolder,
   setFolderMode,
   source,
   writeFile,
   writeFiles,
 } from './file-state-fixtures.ts';
+import { fileScopeApproval, plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 const olderVersion = 'old-file-version';
 
@@ -77,10 +74,11 @@ test('Wall 7: a Secret file with text is counted once in the same row as its ord
     const ordinary = { id: 'ordinary-file', body: BODY };
     const secret = { id: 'secret-file', body: BODY };
     writeFiles(paths, [ordinary, secret]);
-    writeV1OwnerConfig(paths.root, 'tier-rules.json', {
+    plantSettingsCopy(paths.root, 'tier-rules.json', {
       rules: [
         {
           id: 'fixture-secret-file',
+          strength: 'prior',
           tier: V1_TIERS.secret,
           match: { pathPrefix: `/Working/${secret.id}` },
         },
@@ -118,17 +116,13 @@ for (const chosen of [0, 1]) {
       }));
       writeFiles(paths, scenarios);
       for (const [index, folder] of folders.entries()) {
-        writeV1NamedFile(
-          join(folder, 'file-source-scopes.json'),
-          JSON.stringify(
-            fileApprovalDocument(
-              scenarios.flatMap((row) => {
-                const state = row.states[index];
-                return state ? [{ key: row.folder, state }] : [];
-              }),
-            ),
-          ),
-        );
+        const selections = scenarios.flatMap((row) => {
+          const state = row.states[index];
+          return state ? [{ key: row.folder, state }] : [];
+        });
+        plantSettingsCopy(folder, 'file-source-scopes.json', {
+          approvals: [fileScopeApproval(source, selections)],
+        });
       }
       const reader = createV1Reader({ ...doorDeps(paths), ownerConfigDir: folders[chosen]! });
       const snapshot = reader.readDataRoot(paths.root);
@@ -156,16 +150,18 @@ test('Wall 6: the unchosen ingestion exclusion keeps its file out and counts as 
     const item = writeFile(paths, { id: 'excluded-file', folder: scopeFolder, body: BODY });
     const chosen = join(paths.root, 'olympus-config');
     const filename = 'sources/ingestion-exclusions.json';
-    writeV1NamedFile(join(chosen, filename), JSON.stringify({ schemaVersion: 1, rules: [] }));
-    const excluded = writeV1NamedFile(
-      join(paths.root, filename),
-      JSON.stringify({
-        schemaVersion: 1,
-        rules: [
-          { id: 'keeps-out', mode: 'exclude', sources: [source], path_prefixes: [scopeFolder] },
-        ],
-      }),
-    );
+    plantSettingsCopy(chosen, filename, { rules: [] });
+    const excluded = plantSettingsCopy(paths.root, filename, {
+      rules: [
+        {
+          id: 'keeps-out',
+          mode: 'exclude',
+          sources: [source],
+          path_prefixes: [scopeFolder],
+          reason: 'Fixture owner policy',
+        },
+      ],
+    });
 
     const reader = createV1Reader({ ...doorDeps(paths), ownerConfigDir: chosen });
     const snapshot = reader.readDataRoot(paths.root);
@@ -210,22 +206,17 @@ test('Wall 7: a persisted ingestion path rule determines folder mode and suppres
   withTempDir('l8-ingestion-path-rule-', (dir) => {
     const paths = makePaths(dir);
     // v1 source-ingestion-exclusions.ts reads this document from the owner config.
-    writeV1NamedFile(
-      join(paths.root, 'olympus-config', 'sources', 'ingestion-exclusions.json'),
-      JSON.stringify({
-        schemaVersion: 1,
-        rules: [
-          {
-            id: 'fixture-owner-rule',
-            mode: 'metadata_only',
-            sources: [source],
-            path_prefixes: [scopeFolder],
-            folder_ids: [],
-            reason: 'fixture owner policy',
-          },
-        ],
-      }),
-    );
+    plantSettingsCopy(join(paths.root, 'olympus-config'), 'sources/ingestion-exclusions.json', {
+      rules: [
+        {
+          id: 'fixture-owner-rule',
+          mode: 'metadata_only',
+          sources: [source],
+          path_prefixes: [scopeFolder],
+          reason: 'fixture owner policy',
+        },
+      ],
+    });
     const item = writeFile(paths, { id: 'under-path-rule', folder: scopeFolder, body: BODY });
     expect(state(readFixture(paths), item.id, scopeFolder)).toEqual({
       mode: 'names_only',

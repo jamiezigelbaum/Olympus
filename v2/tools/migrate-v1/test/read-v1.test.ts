@@ -15,7 +15,7 @@ import {
   truncateSync,
   writeFileSync,
 } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import {
   DEFAULT_LIMITS,
   LEVEL_PRIVATE,
@@ -39,14 +39,13 @@ import {
   writeV1Extraction,
   writeV1Ledger,
   writeV1NamedFile,
-  writeV1OwnerConfig,
   writeV1SecretLocations,
   writeV1Sniffer,
   writeV1Store,
   writeV1WalSnapshot,
 } from '../../../proving-ground/archive/v1-writer.ts';
 import { buildCanaries } from '../../../proving-ground/archive/world.ts';
-import { afterAll, describe, expect, makeTempDir, test } from '../../../testkit.ts';
+import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import {
   createV1Reader,
   type MigratedFolder,
@@ -64,6 +63,7 @@ import {
   type V1ReadContext,
 } from '../src/read/v1-sql.ts';
 import { collectPeople } from './reader-page-counter.ts';
+import { fileScopeApproval, plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 const FIXTURE_EMBED_MODEL = V1_FORMAT.defaultEmbedModel;
 const TS = '2026-12-08T12:00:00Z';
@@ -124,7 +124,7 @@ function readViaDoor(
     limits,
     v1Roots: [root],
     workDir,
-    v2DataDir: v2DataDir ?? defaultV2Dir,
+    v2DataDir: v2DataDir ?? join(dirname(workDir), 'default-v2-data'),
     ownerConfigDir: null,
   });
   return reader.readDataRoot(root, readOpts);
@@ -132,7 +132,7 @@ function readViaDoor(
 
 function makeRawCtx(root: string, workDir: string): V1ReadContext {
   const roots = Object.freeze([realpathSync(root)]);
-  const { places } = prepareV1WorkDir(workDir, roots, defaultV2Dir);
+  const { places } = prepareV1WorkDir(workDir, roots, join(dirname(workDir), 'default-v2-data'));
   return {
     places,
     stagedStores: [],
@@ -897,8 +897,7 @@ function plantMacLayoutWithSecretTraps(fakeHome: string): {
   const xdgCfg = join(fakeHome, '.config', 'olympus');
   const legacyWaDir = join(fakeHome, '.local', 'share', 'olympus', 'whatsapp-live');
   mkdirSync(v1DataDir, { recursive: true });
-  writeV1OwnerConfig(olympusCfg, 'tier-rules.json', {
-    schemaVersion: 1,
+  plantSettingsCopy(olympusCfg, 'tier-rules.json', {
     rules: [
       {
         id: 'mac-home-rule',
@@ -977,22 +976,25 @@ interface CollectedItem {
   settlement: MigratedItemSettlement;
 }
 
-const tmp = await makeTempDir('olympus-l8-fixture-');
-const initRng = new SeededRng(42);
-const canaries = buildCanaries(initRng);
-const v1Root = join(tmp.dir, 'v1-data');
-writeV1DataRoot({ v1Root, rng: initRng, scale: 'small', canaries });
-const sharedWorkDir = makeWorkDir(tmp.dir, 'shared-work');
-const defaultV2Dir = join(tmp.dir, 'default-v2-data');
-mkdirSync(defaultV2Dir, { recursive: true });
+function makeArchive(dir: string) {
+  const rng = new SeededRng(42);
+  const canaries = buildCanaries(rng);
+  const v1Root = join(dir, 'v1-data');
+  writeV1DataRoot({ v1Root, rng, scale: 'small', canaries });
+  const sharedWorkDir = makeWorkDir(dir, 'shared-work');
+  const defaultV2Dir = join(dir, 'default-v2-data');
+  mkdirSync(defaultV2Dir, { recursive: true });
+  return { dir, v1Root, sharedWorkDir, defaultV2Dir, canaries };
+}
+
+function archiveTest(name: string, run: (archive: ReturnType<typeof makeArchive>) => void) {
+  test(name, () => withTempDir('olympus-l8-fixture-', (dir) => run(makeArchive(dir))));
+}
 
 describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and lead must-holds', () => {
-  afterAll(async () => {
-    await tmp.cleanup();
-  });
-
-  test('MUST-HOLD 1: every v1 file is opened read-only (chmod 0555/0444 full tree + WAL snapshot + PRAGMA query_only)', () => {
-    const roRoot = join(tmp.dir, 'mh1-ro-full');
+  archiveTest('MUST-HOLD 1: every v1 file is opened read-only (chmod 0555/0444 full tree + WAL snapshot + PRAGMA query_only)', (fixture) => {
+    const { dir, v1Root, sharedWorkDir } = fixture;
+    const roRoot = join(dir, 'mh1-ro-full');
     cpSync(v1Root, roRoot, { recursive: true });
     chmodTree(roRoot, 0o555, 0o444);
     try {
@@ -1017,7 +1019,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
       roDb.close();
     }
 
-    const walRoot = join(tmp.dir, 'mh1-wal-root');
+    const walRoot = join(dir, 'mh1-wal-root');
     const walDbPath = join(walRoot, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite');
     const r1 = storeItemAndChunk({
       pk: 1,
@@ -1074,8 +1076,9 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     }
   });
 
-  test('MUST-HOLD 2: a write through the reader fails (non-WAL and WAL handles)', () => {
-    const testDir = join(tmp.dir, 'mh2-write-refusal');
+  archiveTest('MUST-HOLD 2: a write through the reader fails (non-WAL and WAL handles)', (fixture) => {
+    const { dir, v1Root, sharedWorkDir } = fixture;
+    const testDir = join(dir, 'mh2-write-refusal');
     mkdirSync(testDir, { recursive: true });
     const regularCopy = join(testDir, 'internal.sqlite');
     cpSync(join(v1Root, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite'), regularCopy);
@@ -1133,7 +1136,8 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect([...hashTree(walDir).entries()]).toEqual([...beforeWal.entries()]);
   });
 
-  test('MUST-HOLD 3: every v1 file SHA-256 is unchanged after a full read of the made-up root (and WAL root)', () => {
+  archiveTest('MUST-HOLD 3: every v1 file SHA-256 is unchanged after a full read of the made-up root (and WAL root)', (fixture) => {
+    const { dir, v1Root, sharedWorkDir } = fixture;
     const before = hashTree(v1Root);
     const snap = readViaDoor(v1Root, sharedWorkDir, {
       carryVectors: true,
@@ -1144,7 +1148,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     const after = hashTree(v1Root);
     expect([...after.entries()]).toEqual([...before.entries()]);
 
-    const walDir = join(tmp.dir, 'mh3-wal-sha');
+    const walDir = join(dir, 'mh3-wal-sha');
     const r1 = storeItemAndChunk({
       pk: 1,
       provider: 'x',
@@ -1180,18 +1184,18 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect([...hashTree(walDir).entries()]).toEqual([...walBefore.entries()]);
   });
 
-  test('MUST-HOLD 4: reader never opens or touches any path under a sibling 2.0 data root', () => {
-    const sandbox = join(tmp.dir, 'mh4-sibling');
+  archiveTest('MUST-HOLD 4: reader never opens or touches any path under a sibling 2.0 data root', (fixture) => {
+    const { dir, v1Root, sharedWorkDir } = fixture;
+    const sandbox = join(dir, 'mh4-sibling');
     const v1Copy = join(sandbox, 'v1-data');
     const v2Sibling = join(sandbox, 'v2-data');
     cpSync(v1Root, v1Copy, { recursive: true });
     mkdirSync(join(v2Sibling, 'olympus-config'), { recursive: true });
     writeFileSync(join(v2Sibling, 'olympus.sqlite'), 'v2-store-bytes');
-    writeFileSync(
-      join(v2Sibling, 'tier-rules.json'),
-      '{"rules":[{"id":"v2-trap","tier":"secure","match":{"source":"gmail"}}]}',
-    );
-    writeFileSync(join(v2Sibling, 'olympus-config', 'tier-rules.json'), '{"rules":[]}');
+    plantSettingsCopy(v2Sibling, 'tier-rules.json', {
+      rules: [{ id: 'v2-trap', tier: V1_TIERS.mid, strength: 'prior', match: { source: 'gmail' } }],
+    });
+    plantSettingsCopy(join(v2Sibling, 'olympus-config'), 'tier-rules.json', { rules: [] });
     const v2Before = hashTree(v2Sibling);
 
     chmodTree(v2Sibling, 0o000, 0o000);
@@ -1214,8 +1218,9 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect([...hashTree(v2Sibling).entries()]).toEqual([...v2Before.entries()]);
   });
 
-  test('MUST-HOLD 5: reader never opens secrets.enc or any sign-in/session file listed in V1_DATA_LAYOUT.md', () => {
-    const fakeHome = join(tmp.dir, 'mh5-fake-home');
+  archiveTest('MUST-HOLD 5: reader never opens secrets.enc or any sign-in/session file listed in V1_DATA_LAYOUT.md', (fixture) => {
+    const { dir, v1Root, sharedWorkDir } = fixture;
+    const fakeHome = join(dir, 'mh5-fake-home');
     const { v1DataDir, forbiddenFiles } = plantMacLayoutWithSecretTraps(fakeHome);
     cpSync(join(v1Root, 'sources', 'gmail.email'), join(v1DataDir, 'sources', 'gmail.email'), {
       recursive: true,
@@ -1246,7 +1251,8 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     }
   });
 
-  test('matches exact V1_FIXTURE.md per-source-by-level counts, independent raw parity, planted cases, and vector rules', () => {
+  archiveTest('matches exact V1_FIXTURE.md per-source-by-level counts, independent raw parity, planted cases, and vector rules', (fixture) => {
+    const { v1Root, sharedWorkDir, canaries } = fixture;
     const snap = readViaDoor(v1Root, sharedWorkDir, { carryVectors: false });
     expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item')).toHaveLength(4);
     expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind === 'item')).toHaveLength(10);
@@ -1417,8 +1423,9 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     ).toBe(1859);
   });
 
-  test('archived failed_terminal extraction settles as failed and preserves corrupt_pdf', () => {
-    const root = join(tmp.dir, 'archived-terminal-extraction');
+  archiveTest('archived failed_terminal extraction settles as failed and preserves corrupt_pdf', (fixture) => {
+    const { dir, sharedWorkDir } = fixture;
+    const root = join(dir, 'archived-terminal-extraction');
     mkdirSync(root);
     createAuditEdgeCaseRoot(root);
     const settlement = [...readViaDoor(root, sharedWorkDir).batches()]
@@ -1430,8 +1437,9 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     ]);
   });
 
-  test('first-audit regressions on synthetic v1 schemas and edge cases', () => {
-    const edgeRoot = join(tmp.dir, 'audit-edge-root');
+  archiveTest('first-audit regressions on synthetic v1 schemas and edge cases', (fixture) => {
+    const { dir, sharedWorkDir } = fixture;
+    const edgeRoot = join(dir, 'audit-edge-root');
     mkdirSync(edgeRoot, { recursive: true });
     createAuditEdgeCaseRoot(edgeRoot);
 
@@ -1511,19 +1519,20 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect(itemsById.get('leg-wa-1')!.settle.tier).toBe(LEVEL_SECURE);
 
     // 11. Standalone Linux `~/.config/olympus/tier-rules.json` discovery
-    const linuxHome = join(tmp.dir, 'linux-home');
+    const linuxHome = join(dir, 'linux-home');
     const linuxData = join(linuxHome, '.local', 'share', 'olympus');
     const linuxCfg = join(linuxHome, '.config', 'olympus');
     mkdirSync(linuxData, { recursive: true });
-    writeV1OwnerConfig(linuxCfg, 'tier-rules.json', {
-      rules: [{ id: 'linux-rule', tier: V1_TIERS.mid, match: { source: 'gmail' } }],
+    plantSettingsCopy(linuxCfg, 'tier-rules.json', {
+      rules: [{ id: 'linux-rule', strength: 'prior', tier: V1_TIERS.mid, match: { source: 'gmail' } }],
     });
     expect(readViaDoor(linuxData, sharedWorkDir).ownerRules.map((r) => r.id)).toEqual([
       'linux-rule',
     ]);
   });
 
-  test('Named Fix 2: createV1Reader honors merged Limits.PUSH_BATCH_MAX_ITEMS with zero fallback to defaults', () => {
+  archiveTest('Named Fix 2: createV1Reader honors merged Limits.PUSH_BATCH_MAX_ITEMS with zero fallback to defaults', (fixture) => {
+    const { v1Root, sharedWorkDir, defaultV2Dir } = fixture;
     const customLimits = { ...DEFAULT_LIMITS, PUSH_BATCH_MAX_ITEMS: 7 };
     const reader = createV1Reader({
       limits: customLimits,
@@ -1542,10 +1551,11 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect(batches.reduce((n, b) => n + b.batch.items.length, 0)).toBe(78);
   });
 
-  test('Wall 1: source-settings chat-floors.json and privacy.json are yielded as rules and enforce floors', () => {
-    const copyRoot = join(tmp.dir, 'wall1-chat-floors');
+  archiveTest('Wall 1: source-settings chat-floors.json and privacy.json are yielded as rules and enforce floors', (fixture) => {
+    const { dir, v1Root, sharedWorkDir } = fixture;
+    const copyRoot = join(dir, 'wall1-chat-floors');
     cpSync(v1Root, copyRoot, { recursive: true });
-    writeV1OwnerConfig(join(copyRoot, 'olympus-config'), 'chat-floors.json', {
+    plantSettingsCopy(join(copyRoot, 'olympus-config'), 'chat-floors.json', {
       floors: [{ source: 'telegram', chat: 'tg-chat-zoe', tier: V1_TIERS.mid }],
     });
     const snap = readViaDoor(copyRoot, sharedWorkDir, { v1Sources: ['telegram.messages'] });
@@ -1565,8 +1575,9 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect(zoe?.tier_source).toBe('owner_rule');
   });
 
-  test('names-only: files known by name only cross with no body, folder sync_mode=names_only, and zero extract work', () => {
-    const root = join(tmp.dir, 'names-only-root');
+  archiveTest('names-only: files known by name only cross with no body, folder sync_mode=names_only, and zero extract work', (fixture) => {
+    const { dir, sharedWorkDir } = fixture;
+    const root = join(dir, 'names-only-root');
     const dbStores = join(root, 'sources', 'dropbox.files', '1', 'stores');
     const intDb = join(dbStores, `${V1_DOMAINS.internal}.sqlite`);
     const ldgDb = join(dbStores, `${V1_DOMAINS.internal}.tier-ledger.sqlite`);
@@ -1671,23 +1682,14 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
         },
       ],
     });
-    writeV1NamedFile(
-      join(root, 'olympus-config', 'file-source-scopes.json'),
-      JSON.stringify({
-        version: 1,
-        approvals: [
-          {
-            source_id: 'dropbox.files',
-            status: 'approved',
-            selections: [
-              { key: '/Archive', state: 'metadata_only' },
-              { key: '/Docs', state: 'ingest' },
-            ],
-            whole_account: false,
-          },
-        ],
-      }),
-    );
+    plantSettingsCopy(join(root, 'olympus-config'), 'file-source-scopes.json', {
+      approvals: [
+        fileScopeApproval('dropbox.files', [
+          { key: '/Archive', state: 'metadata_only' },
+          { key: '/Docs', state: 'ingest' },
+        ]),
+      ],
+    });
 
     const batches = [...readViaDoor(root, sharedWorkDir).batches()];
     const foldersById = new Map(
@@ -1720,8 +1722,9 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect(full.settle.chunks).toHaveLength(1);
   });
 
-  test('work-folder safety: refuses non-owner-only permissions, root overlap, and insufficient free space', () => {
-    const looseWork = join(tmp.dir, 'loose-work');
+  archiveTest('work-folder safety: refuses non-owner-only permissions, root overlap, and insufficient free space', (fixture) => {
+    const { dir, v1Root, sharedWorkDir, defaultV2Dir } = fixture;
+    const looseWork = join(dir, 'loose-work');
     mkdirSync(looseWork, { mode: 0o755 });
     chmodSync(looseWork, 0o755);
     expect(() =>
@@ -1734,7 +1737,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
       }),
     ).toThrow(/owner_only/);
 
-    const subRoot = join(tmp.dir, 'work-overlap-v1');
+    const subRoot = join(dir, 'work-overlap-v1');
     const insideV1 = join(subRoot, 'nested-work');
     mkdirSync(insideV1, { recursive: true, mode: 0o700 });
     chmodSync(insideV1, 0o700);
@@ -1748,7 +1751,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
       }),
     ).toThrow(/overlaps_v1_root/);
 
-    const sparseRoot = join(tmp.dir, 'sparse-wal-root');
+    const sparseRoot = join(dir, 'sparse-wal-root');
     const sparseDb = join(sparseRoot, 'sources', 'local.files', '1', 'stores', 'internal.sqlite');
     const s1 = storeItemAndChunk({
       pk: 1,
@@ -1785,8 +1788,9 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     );
   });
 
-  test('Amendment 27 by-names cleanup: refuses and preserves a planted note inside a staged leaf', () => {
-    const noteWork = makeWorkDir(tmp.dir, 'owned-dir-leaf-stranger');
+  archiveTest('Amendment 27 by-names cleanup: refuses and preserves a planted note inside a staged leaf', (fixture) => {
+    const { dir, v1Root, defaultV2Dir } = fixture;
+    const noteWork = makeWorkDir(dir, 'owned-dir-leaf-stranger');
     const firstReader = createV1Reader({
       limits: DEFAULT_LIMITS,
       v1Roots: [v1Root],

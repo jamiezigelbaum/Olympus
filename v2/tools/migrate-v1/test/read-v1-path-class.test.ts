@@ -1,11 +1,22 @@
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { expect, test, withTempDir } from '../../../testkit.ts';
 import { createV1Reader, type ReadV1Options } from '../src/read/index.ts';
+import { plantSettingsCopy } from './settings-writer-fixtures.ts';
 
-const LOCAL_RULE = { id: 'v1-rule', tier: 'secure', match: { pathPrefix: '/synthetic/v1' } };
-const SIBLING_RULE = { id: 'sibling-rule', tier: 'secure', match: { pathPrefix: '/synthetic/v2' } };
+const LOCAL_RULE = {
+  id: 'v1-rule',
+  tier: 'secure',
+  strength: 'prior',
+  match: { pathPrefix: '/synthetic/v1' },
+};
+const SIBLING_RULE = {
+  id: 'sibling-rule',
+  tier: 'secure',
+  strength: 'prior',
+  match: { pathPrefix: '/synthetic/v2' },
+};
 
 for (const escape of ['symlink', '..'] as const) {
   test(`the reader never opens a sibling-root file reached through ${escape}`, () =>
@@ -26,10 +37,8 @@ for (const escape of ['symlink', '..'] as const) {
           ownerConfigDir,
         }).readDataRoot(root, options);
 
-      const normalPath = join(root, 'tier-rules.json');
-      writeFileSync(normalPath, JSON.stringify({ rules: [LOCAL_RULE] }));
-      const plantedPath = join(sibling, 'tier-rules.json');
-      writeFileSync(plantedPath, JSON.stringify({ rules: [SIBLING_RULE] }));
+      plantSettingsCopy(root, 'tier-rules.json', { rules: [LOCAL_RULE] });
+      const plantedPath = plantSettingsCopy(sibling, 'tier-rules.json', { rules: [SIBLING_RULE] });
       expect(readRoot().ownerRules.map(({ id }) => id)).toEqual([LOCAL_RULE.id]);
 
       const opened: string[] = [];

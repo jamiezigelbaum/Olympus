@@ -4,7 +4,6 @@ import { V1_DOMAINS, V1_TIERS } from '../../../proving-ground/archive/v1-names.t
 import {
   writeV1Extraction,
   writeV1Ledger,
-  writeV1NamedFile,
   writeV1Store,
 } from '../../../proving-ground/archive/v1-writer.ts';
 import {
@@ -17,6 +16,7 @@ import {
   storeRows,
   storeStem,
 } from './reader-door-fixtures.ts';
+import { fileScopeApproval, plantSettingsCopy } from './settings-writer-fixtures.ts';
 
 export const source = 'dropbox.files';
 export const scopeFolder = '/Workshop';
@@ -101,29 +101,11 @@ export function failedJob(subject: FileSubject, account = ACCOUNT, version = cur
   };
 }
 
-export function fileApprovalDocument(selections: readonly { key: string; state: string }[]) {
-  return {
-    version: 1,
-    approvals: [
-      {
-        source_id: source,
-        account_generation: 'a'.repeat(64),
-        revision: 'deadbeef-0000-4000-8000-000000000001',
-        status: 'approved',
-        selections,
-        whole_account: false,
-        approved_at: TIMESTAMP,
-      },
-    ],
-  };
-}
-
 export function setFolderMode(paths: Paths) {
   // v1 source-scope-approval.ts stores the owner's folder dispositions here.
-  writeV1NamedFile(
-    join(paths.root, 'file-source-scopes.json'),
-    JSON.stringify(fileApprovalDocument([{ key: scopeFolder, state: 'metadata_only' }])),
-  );
+  plantSettingsCopy(paths.root, 'file-source-scopes.json', {
+    approvals: [fileScopeApproval(source, [{ key: scopeFolder, state: 'metadata_only' }])],
+  });
 }
 
 export const cases = [
