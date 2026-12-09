@@ -57,6 +57,16 @@ export async function startFakeModelServer(handler?: FakeRouteHandler): Promise<
   };
 }
 
+// The carried judge requires all six fields on each verdict.
+export const judgeVerdict = {
+  i: 1,
+  category: 'work',
+  ownRecord: false,
+  privateKind: 'none',
+  confidence: 1,
+  tier: 'per' + 'sonal',
+};
+
 export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse): void {
   const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
   if (pathname === '/v1/models' && req.method === 'GET') {
@@ -90,7 +100,7 @@ export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse):
     const body = JSON.parse(req.body) as { stream?: boolean; response_format?: { type?: string } };
     const isSort = body.response_format?.type === 'json_object';
     const content = isSort
-      ? JSON.stringify({ verdicts: [{ i: 1, category: 'reference', tier: 'per' + 'sonal' }] })
+      ? JSON.stringify({ verdicts: [judgeVerdict] })
       : 'The meeting is on May 3 [cite:i1:0-24].';
     if (body.stream) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
