@@ -4,24 +4,28 @@
 import { describe, expect, test } from '../../../testkit.ts';
 import { checkLocalRelPath, localRelInside } from '../src/connectors/local-path.ts';
 import { DEFAULT_LIMITS, type LimitName, type Limits } from '../src/limits.ts';
+import { prepareScriptedHttpRequest, registerConnectorHttpConformance } from './connector-http.ts';
 import { registerConnectorLocalAndAliasConformance } from './connector-local.ts';
-import type {
-  AuthCompleteInput,
-  Connector,
-  ConnectorContext,
-  ConnectorHelperRunResult,
-  ConnectorHttpRequest,
-  ConnectorHttpResponse,
-  ConnectorLocal,
-  ConnectorLocalListResult,
-  ConnectorLocalReadResult,
-  ConnectorLocalRemoveResult,
-  ConnectorSpendInput,
-  ConnectorSyncResult,
-  CustomSessionContext,
-  CustomSessionStore,
-  NormalizedBatch,
-  SourceLocalSpec,
+import {
+  checkConnectorUrl,
+  type AuthCompleteInput,
+  type Connector,
+  type ConnectorContext,
+  type ConnectorHelperRunResult,
+  type ConnectorHttpRequest,
+  type ConnectorHttpResponse,
+  type ConnectorLocal,
+  type ConnectorLocalListResult,
+  type ConnectorLocalReadResult,
+  type ConnectorLocalRemoveResult,
+  type ConnectorSpendInput,
+  type ConnectorSyncResult,
+  type CustomSessionContext,
+  type CustomSessionStore,
+  type NormalizedBatch,
+  type SourceAuthSpec,
+  type SourceHttpSpec,
+  type SourceLocalSpec,
 } from '../src/contracts/connector.ts';
 
 export interface ScriptedConnectorLocalHandler {
@@ -40,10 +44,6 @@ export type ScriptedConnectorLocalCall =
   | { readonly kind: 'run'; readonly arg: string };
 
 const LOCAL_CALL_EMIT_COUNTS = new WeakMap<ScriptedConnectorContextHandle, number[]>();
-
-function isFileUrl(url: string): boolean {
-  return /^\s*file:/i.test(url);
-}
 
 /**
  * Validates a NormalizedBatch before acceptance (L0 Amendment 18).
@@ -90,6 +90,12 @@ export interface ScriptedConnectorOptions {
     req: ConnectorHttpRequest,
     callIndex: number,
   ) => ConnectorHttpResponse | Promise<ConnectorHttpResponse>;
+  /** Declared origins for `ctx.http` (L0 Amendment 21); when omitted, every `ctx.http` call is `item_bad`. */
+  readonly http?: SourceHttpSpec;
+  /** Source auth spec used by `ctx.http` to attach sign-in on `signed` origins and refuse collisions. */
+  readonly auth?: SourceAuthSpec;
+  /** Optional synthetic credential value attached on `signed` origins when `auth` is `oauth2` or `api_key`. */
+  readonly scriptedCredential?: string;
   /** When set (descriptor declares `local`), `ctx.local` is provided; otherwise undefined. */
   readonly local?: SourceLocalSpec;
   readonly localHandler?: ScriptedConnectorLocalHandler;
@@ -204,6 +210,8 @@ export function createScriptedConnectorContext(
       : Object.freeze({ ...options.limits })
     : Object.freeze({ ...DEFAULT_LIMITS });
 
+  const httpSpec: SourceHttpSpec | undefined = options.http;
+
   const ctxBase: ConnectorContext = {
     accountId: options.accountId ?? 'acct-scripted',
     sourceId,
@@ -212,17 +220,19 @@ export function createScriptedConnectorContext(
     limits,
     nowMs: () => Date.UTC(2026, 0, 10),
     async http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse> {
-      const index = httpCalls.length;
-      httpCalls.push(req);
-      if (isFileUrl(req.url)) {
-        return {
-          outcome: 'item_bad',
-          status: 0,
-          message: 'file: addresses are not allowed on ctx.http',
-        };
+      const prepared = prepareScriptedHttpRequest(
+        req,
+        httpSpec,
+        options.auth,
+        options.scriptedCredential,
+      );
+      if (!prepared.ok) {
+        return prepared.response;
       }
+      const index = httpCalls.length;
+      httpCalls.push(prepared.request);
       if (options.httpHandler) {
-        return await options.httpHandler(req, index);
+        return await options.httpHandler(prepared.request, index);
       }
       return {
         outcome: 'ok',
@@ -328,6 +338,8 @@ export async function verifyConnectorFollowsChangedLimit(
     ...baseChangedOpts,
     partId: baseChangedOpts.partId ?? partId,
     includeSessionStore: isCustom,
+    auth: connector.descriptor.auth,
+    ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
     ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
     limits: changedLimits,
   });
@@ -369,6 +381,8 @@ export async function verifyConnectorFollowsChangedLimit(
     ...baseDefaultOpts,
     partId: baseDefaultOpts.partId ?? partId,
     includeSessionStore: isCustom,
+    auth: connector.descriptor.auth,
+    ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
     ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
     limits: Object.freeze({ ...DEFAULT_LIMITS }),
   });
@@ -426,6 +440,47 @@ function assertHandoverReadsRemovedAfterEmit(
   }
 }
 
+export async function verifyConnectorSync(
+  harness: ConnectorTestHarness,
+  buildContext: ScriptedConnectorContextBuilder = createScriptedConnectorContext,
+): Promise<void> {
+  const { connector, script } = harness;
+  const isCustom = connector.descriptor.auth.kind === 'custom_session';
+  const partId = script?.partId ?? connector.descriptor.parts[0]?.partId ?? 'default';
+  const handle = buildContext(connector.descriptor.sourceId, {
+    ...script,
+    partId,
+    includeSessionStore: isCustom,
+    auth: connector.descriptor.auth,
+    ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
+    ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
+  });
+
+  const result = await connector.sync(handle.ctx);
+  expect(result.outcome).toBe('ok');
+  const totalEmitted = handle.emittedBatches.reduce((sum, b) => sum + b.items.length, 0);
+  expect(result.items_emitted).toBe(totalEmitted);
+  expect(totalEmitted).toBeGreaterThanOrEqual(script?.expectedMinItems ?? 1);
+  if (result.items_skipped !== undefined) {
+    expect(typeof result.items_skipped).toBe('number');
+    expect(Number.isInteger(result.items_skipped)).toBe(true);
+    expect(result.items_skipped).toBeGreaterThanOrEqual(0);
+  }
+  expect(
+    handle.httpCalls.every((c) => checkConnectorUrl(connector.descriptor.http, c.url).ok),
+  ).toBe(true);
+  if (connector.descriptor.local) {
+    expect(handle.localCalls.length).toBeGreaterThan(0);
+    assertHandoverReadsRemovedAfterEmit(handle, connector.descriptor.local.handover);
+  }
+
+  // If the connector emitted a cursor, verify getCursor() reflects the last emitted batch cursor.
+  if (handle.committedCursors.length > 0) {
+    const resumedCursor = await handle.ctx.getCursor();
+    expect(resumedCursor).toEqual(handle.committedCursors[handle.committedCursors.length - 1]);
+  }
+}
+
 export function runConnectorConformance(
   makeConnector: ConnectorFactory,
   label = 'Connector',
@@ -453,6 +508,12 @@ export function runConnectorConformance(
         expect(['header', 'query']).toContain(d.auth.placement.in);
         expect(d.auth.placement.name.length).toBeGreaterThan(0);
       }
+      if (d.http) {
+        expect(Array.isArray(d.http.signed)).toBe(true);
+        if (d.http.open !== undefined) {
+          expect(Array.isArray(d.http.open)).toBe(true);
+        }
+      }
 
       const knownLimits = new Set<string>(Object.keys(DEFAULT_LIMITS));
       for (const part of d.parts) {
@@ -471,6 +532,8 @@ export function runConnectorConformance(
       const handle = createScriptedConnectorContext(connector.descriptor.sourceId, {
         ...script,
         includeSessionStore: isCustom,
+        auth: connector.descriptor.auth,
+        ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
         ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
       });
 
@@ -508,37 +571,7 @@ export function runConnectorConformance(
     });
 
     test('sync emits fixture items, advances cursor only through emit(), and reports exact emitted count', async () => {
-      const { connector, script } = await makeConnector();
-      const isCustom = connector.descriptor.auth.kind === 'custom_session';
-      const partId = script?.partId ?? connector.descriptor.parts[0]?.partId ?? 'default';
-      const handle = createScriptedConnectorContext(connector.descriptor.sourceId, {
-        ...script,
-        partId,
-        includeSessionStore: isCustom,
-        ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
-      });
-
-      const result = await connector.sync(handle.ctx);
-      expect(result.outcome).toBe('ok');
-      const totalEmitted = handle.emittedBatches.reduce((sum, b) => sum + b.items.length, 0);
-      expect(result.items_emitted).toBe(totalEmitted);
-      expect(totalEmitted).toBeGreaterThanOrEqual(script?.expectedMinItems ?? 1);
-      if (result.items_skipped !== undefined) {
-        expect(typeof result.items_skipped).toBe('number');
-        expect(Number.isInteger(result.items_skipped)).toBe(true);
-        expect(result.items_skipped).toBeGreaterThanOrEqual(0);
-      }
-      expect(handle.httpCalls.some((c) => isFileUrl(c.url))).toBe(false);
-      if (connector.descriptor.local) {
-        expect(handle.localCalls.length).toBeGreaterThan(0);
-        assertHandoverReadsRemovedAfterEmit(handle, connector.descriptor.local.handover);
-      }
-
-      // If the connector emitted a cursor, verify getCursor() reflects the last emitted batch cursor.
-      if (handle.committedCursors.length > 0) {
-        const resumedCursor = await handle.ctx.getCursor();
-        expect(resumedCursor).toEqual(handle.committedCursors[handle.committedCursors.length - 1]);
-      }
+      await verifyConnectorSync(await makeConnector());
     });
 
     test('R42: emitted messaging/email items include sender identities and is_from_me', async () => {
@@ -549,6 +582,8 @@ export function runConnectorConformance(
         ...script,
         partId,
         includeSessionStore: isCustom,
+        auth: connector.descriptor.auth,
+        ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
         ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
       });
 
@@ -575,6 +610,8 @@ export function runConnectorConformance(
         ...script,
         partId,
         includeSessionStore: isCustom,
+        auth: connector.descriptor.auth,
+        ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
         ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
         httpHandler: () => ({ outcome: 'auth_expired', status: 401, message: 'token expired' }),
       });
@@ -591,6 +628,8 @@ export function runConnectorConformance(
         ...script,
         partId,
         includeSessionStore: isCustom,
+        auth: connector.descriptor.auth,
+        ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
         ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
         httpHandler: () => ({
           outcome: 'rate_limited',
@@ -613,6 +652,8 @@ export function runConnectorConformance(
           ...tombstoneScript,
           partId: tombstoneScript.partId ?? partId,
           includeSessionStore: isCustom,
+          auth: connector.descriptor.auth,
+          ...(connector.descriptor.http ? { http: connector.descriptor.http } : {}),
           ...(connector.descriptor.local ? { local: connector.descriptor.local } : {}),
         });
         const tombRes = await connector.sync(tombHandle.ctx);
@@ -630,5 +671,6 @@ export function runConnectorConformance(
     });
 
     registerConnectorLocalAndAliasConformance(makeConnector);
+    registerConnectorHttpConformance(makeConnector);
   });
 }
