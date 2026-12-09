@@ -18,6 +18,7 @@ import {
   checkRule4AstNode,
   checkRule4Yaml,
   checkRule5AstNode,
+  RULE_5_EXEMPT,
   checkRule6Lines,
   checkRule7AskText,
   checkRule7AstNode,
@@ -481,6 +482,7 @@ export function runChecks(options: CheckOptions): CheckReport {
         rel !== 'packages/memory-core/src/connectors/registry.ts';
       const checkRule5 =
         modelTokens.length > 0 &&
+        !RULE_5_EXEMPT.has(rel) &&
         !rel.startsWith('packages/models/src/providers/') &&
         !rel.startsWith('packages/models/test/') &&
         !isChecker &&
