@@ -1,10 +1,8 @@
-// Read-only keyset-paged readers for v1 auxiliary SQLite data: manual choice rules,
-// rule matching, keyset-streamed people pages, and SQL-fact extraction / X folder lookups.
-
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { UpsertOwnerRuleInput } from '@olympus/memory-core';
 import { V1_LEVEL_PLACE_BY_ID } from './v1-levels.ts';
+import { parseJsonStrings } from './v1-records.ts';
 import {
   makeMigratedOwnerRule,
   type MigratedOwnerRule,
@@ -19,6 +17,7 @@ import {
   tableExists,
   withV1Db,
   type V1ReadContext,
+  type V1ReadOnlyDb,
   type V1ResolvedRoots,
 } from './v1-sql.ts';
 
@@ -50,11 +49,9 @@ export interface MigratedPeopleData {
     ruleInput: UpsertOwnerRuleInput;
   }[];
 }
-export type MigratedPeoplePage =
-  | { readonly kind: 'persons'; readonly rows: MigratedPeopleData['persons'] }
-  | { readonly kind: 'identities'; readonly rows: MigratedPeopleData['identities'] }
-  | { readonly kind: 'contactCards'; readonly rows: MigratedPeopleData['contactCards'] }
-  | { readonly kind: 'corrections'; readonly rows: MigratedPeopleData['corrections'] };
+export type MigratedPeoplePage = {
+  [K in keyof MigratedPeopleData]: { readonly kind: K; readonly rows: MigratedPeopleData[K] };
+}[keyof MigratedPeopleData];
 
 export interface V1ExtractionInfo {
   readonly status: string;
@@ -75,16 +72,6 @@ export interface V1ExtractionReader {
 export interface V1XFolderReader {
   lookupFolder(account: string, folderId: string): string | null;
   close(): void;
-}
-
-function parseJsonStrings(raw: string | null): string[] {
-  if (!raw) return [];
-  try {
-    const p = JSON.parse(raw);
-    return Array.isArray(p) ? p.filter((x): x is string => typeof x === 'string') : [];
-  } catch {
-    return [];
-  }
 }
 
 /** Collects every manual item choice (`tier_overrides`) in keyset pages with Wall 6 counts. */
@@ -154,7 +141,7 @@ export function readV1ManualChoiceRules(
 }
 
 function* streamPeopleKind<K extends keyof MigratedPeopleData, Key = string>(
-  db: ReturnType<typeof openV1ReadOnly>,
+  db: V1ReadOnlyDb,
   kind: K,
   from: string,
   keyCol: string,
@@ -163,9 +150,8 @@ function* streamPeopleKind<K extends keyof MigratedPeopleData, Key = string>(
   map: (r: any) => MigratedPeopleData[K][number],
 ): Generator<MigratedPeoplePage, void, void> {
   if (!tableExists(db, from.slice('FROM '.length))) return;
-  for (const page of streamRowidPages<unknown, Key>(db, from, cols, '', [], undefined, keyCol)) {
+  for (const page of streamRowidPages<unknown, Key>(db, from, cols, '', [], undefined, keyCol))
     yield { kind, rows: page.map(map) } as MigratedPeoplePage;
-  }
 }
 
 /** Streams people tables as bounded keyset pages in fixed kind order (no gather-and-sort). */

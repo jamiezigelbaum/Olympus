@@ -1,7 +1,3 @@
-// v1 -> v2 numeric privacy level mapping and places table (Plan 12 steps 2-3, R24a/b/e, R45).
-// ONLY file under v2/tools/migrate-v1/ where legacy v1 level names and S-codes appear.
-// Exports one level-derivation function: `resolveV1ItemLevel(records: readonly V1LevelRecord[])`.
-
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
@@ -192,24 +188,21 @@ export const V1_LEVEL_PLACE_BY_ID: Readonly<Record<V1LevelPlaceId, V1LevelPlaceS
 export function resolveV1ItemLevel(records: readonly V1LevelRecord[]): V1ResolvedLevel {
   let floor: Level = LEVEL_PRIVATE;
   let anyCurrentOrItemSecret = false;
-  let hasOwnerDecision = false;
-  let maxOwnerDecision: Level = LEVEL_PRIVATE;
+  let maxOwner: Level | null = null;
 
   for (const rec of records) {
     if (rec.claim > floor) floor = rec.claim;
     if (rec.claim === LEVEL_SECRET && rec.about !== 'older_copy') anyCurrentOrItemSecret = true;
     const kind = V1_LEVEL_PLACE_BY_ID[rec.place]?.decisionKind ?? 'automatic';
-    if (kind === 'manual' || kind === 'owner_rule') {
-      if (!hasOwnerDecision || rec.claim > maxOwnerDecision) maxOwnerDecision = rec.claim;
-      hasOwnerDecision = true;
-    }
+    if ((kind === 'manual' || kind === 'owner_rule') && (maxOwner === null || rec.claim > maxOwner))
+      maxOwner = rec.claim;
   }
 
   const mk = (
     tier: Level,
     tierSource: TierSource,
-    minExpectedLevel: Level,
     rejudgePending: boolean,
+    minExpectedLevel: Level = tier,
     secretTombstone = false,
     secretFromOlderCopyOnly = false,
   ): V1ResolvedLevel => ({
@@ -219,11 +212,11 @@ export function resolveV1ItemLevel(records: readonly V1LevelRecord[]): V1Resolve
     secretTombstone,
     rejudgePending,
     secretFromOlderCopyOnly,
-    floorAboveOwnerChoice: hasOwnerDecision && tier > maxOwnerDecision,
+    floorAboveOwnerChoice: maxOwner !== null && tier > maxOwner,
   });
 
   if (floor === LEVEL_SECRET)
-    return mk(LEVEL_SECRET, 'secret_screen', LEVEL_SECRET, false, true, !anyCurrentOrItemSecret);
+    return mk(LEVEL_SECRET, 'secret_screen', false, LEVEL_SECRET, true, !anyCurrentOrItemSecret);
 
   let [hasAnyComplete, settledAtFloor, settledManual, settledOwnerRule] = [
     false,
@@ -242,11 +235,13 @@ export function resolveV1ItemLevel(records: readonly V1LevelRecord[]): V1Resolve
     }
   }
 
-  if (!hasAnyComplete) {
-    const held: Level = floor > LEVEL_SECURE ? floor : LEVEL_SECURE;
-    return mk(held, 'pending', records.length === 0 ? LEVEL_SECURE : floor, true);
-  }
-  if (!settledAtFloor) return mk(floor, 'pending', floor, true);
-  const src: TierSource = settledManual ? 'manual' : settledOwnerRule ? 'owner_rule' : 'judge';
-  return mk(floor, src, floor, false);
+  if (!hasAnyComplete)
+    return mk(
+      floor > LEVEL_SECURE ? floor : LEVEL_SECURE,
+      'pending',
+      true,
+      records.length === 0 ? LEVEL_SECURE : floor,
+    );
+  if (!settledAtFloor) return mk(floor, 'pending', true);
+  return mk(floor, settledManual ? 'manual' : settledOwnerRule ? 'owner_rule' : 'judge', false);
 }

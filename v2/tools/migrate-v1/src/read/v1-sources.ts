@@ -95,20 +95,11 @@ const LEGACY_WA: readonly [string, V1TrustDomainName][] = [
 ];
 
 function parseStoreFile(file: string): { family: string | null; domain: V1TrustDomainName } | null {
-  if (
-    !file.endsWith('.sqlite') ||
-    /\.(?:tier-ledger|tier-sniffer|secret-locations)\.sqlite$/.test(file)
-  ) {
-    return null;
-  }
+  if (!file.endsWith('.sqlite')) return null;
   const parts = file.slice(0, -'.sqlite'.length).split('.');
-  const tail = parts[parts.length - 1];
+  const tail = parts.at(-1);
   if (tail !== 'public_safe' && tail !== 'internal' && tail !== 'secure_local') return null;
-  return parts.length === 1
-    ? { family: null, domain: tail }
-    : parts.length === 2
-      ? { family: parts[0]!, domain: tail }
-      : null;
+  return parts.length <= 2 ? { family: parts.length === 2 ? parts[0]! : null, domain: tail } : null;
 }
 
 /** Streams directory entry names one at a time without materializing an unbounded listing. */
@@ -142,13 +133,8 @@ export function discoverV1TierSets(
 
   const byKey = new Map<
     string,
-    {
-      spec: V1SourceSpec;
-      slot: string;
-      family: string | null;
+    Pick<V1TierSet, 'spec' | 'slot' | 'family' | 'stores' | 'reconcileDbPath'> & {
       storesDir: string | null;
-      stores: Partial<Record<V1TrustDomainName, string>>;
-      reconcileDbPath: string | null;
     }
   >();
   const add = (
@@ -196,18 +182,17 @@ export function discoverV1TierSets(
   const archiveSpec = findV1SourceSpec('archive.imports');
   const realDataDir = safeDir(dataDir);
   if (archiveSpec && realDataDir) {
-    const matched: string[] = [];
+    const matched: RegExpExecArray[] = [];
     forEachDirName(realDataDir, (file) => {
-      if (LEGACY_ARCHIVE_RE.test(file)) matched.push(file);
-    });
-    for (const file of matched.sort()) {
       const m = LEGACY_ARCHIVE_RE.exec(file);
-      const full = m ? safeFile(join(realDataDir, file)) : null;
-      if (m && full) {
-        const dom: V1TrustDomainName =
-          m[2] === 'internal' ? 'internal' : m[2] === 'public' ? 'public_safe' : 'secure_local';
-        add(archiveSpec, 'legacy', m[1]!, dom, full);
-      }
+      if (m) matched.push(m);
+    });
+    for (const m of matched.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+      const full = safeFile(join(realDataDir, m[0]));
+      if (!full) continue;
+      const dom: V1TrustDomainName =
+        m[2] === 'internal' ? 'internal' : m[2] === 'public' ? 'public_safe' : 'secure_local';
+      add(archiveSpec, 'legacy', m[1]!, dom, full);
     }
   }
 
