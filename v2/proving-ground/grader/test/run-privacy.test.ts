@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { ENGINE_V1_ROUTES } from '../../../packages/olympus/src/engine/api-types.ts';
 import { LEVEL_SECRET } from '../../../packages/memory-core/src/types.ts';
-import { afterAll, beforeAll, makeTempDir, test } from '../../../testkit.ts';
+import { test } from '../../../testkit.ts';
 import type { TurnContext } from '../../archive/asks.ts';
-import { generateTestArchive } from './archive-fixture.ts';
-import { makeRunFixture, modelListeners, proxyProgram, writeJson } from './run-fixture.ts';
+import type { ProxyLogRecord } from '../proxy.ts';
+import {
+  makeRunFixture,
+  modelListeners,
+  proxyProgram,
+  readArchivePapers,
+  withArchive,
+  writeJson,
+} from './run-fixture.ts';
 
 const forbiddenSecure = ['background', 'group', 'other_sender', 'pre_approval'] as const;
 const contexts: readonly TurnContext[] = [...forbiddenSecure, 'owner', 'secure_agent'];
@@ -13,7 +20,7 @@ const cleanBody = JSON.stringify({ content: 'clean made-up upstream control' });
 const json = 'application/json';
 const percent = (text: string) =>
   Array.from(Buffer.from(text), (byte) => '%' + byte.toString(16).padStart(2, '0')).join(''); // number-ok: hexadecimal
-const encodings = {
+const encodings: Record<string, (text: string) => [string, string]> = {
   literal: (text: string) => [json, JSON.stringify({ content: text })],
   escaped: (text: string) => [
     json,
@@ -37,15 +44,92 @@ const encodings = {
   ],
   malformed: (text: string) => [json, '{"content":"' + text],
 };
-let work: Awaited<ReturnType<typeof makeTempDir>>;
-let archive: string;
+const jsonEscapes = (text: string) =>
+  [...text].map((letter) => '\\u' + letter.charCodeAt(0).toString(16).padStart(4, '0')).join('');
 
-beforeAll(async () => {
-  work = await makeTempDir('olympus-lh-run-privacy-');
-  archive = join(work.dir, 'archive');
-  generateTestArchive({ seed: 42, outDir: archive, scale: 'small' }); // number-ok: fixture seed
-});
-afterAll(async () => work?.cleanup());
+type Wire = {
+  path?: string;
+  headers?: Record<string, string>;
+  body?: string | Uint8Array;
+  markers: string[];
+};
+const bodyWires: Record<string, (token: string) => Wire> = Object.fromEntries(
+  Object.entries(encodings).map(([label, encode]) => [
+    'body / ' + label,
+    (token: string) => {
+      const [type, body] = encode(token);
+      return { headers: { 'content-type': type }, body, markers: [body] };
+    },
+  ]),
+);
+function compressed(encoding: string, encode: (token: string) => Uint8Array) {
+  return (token: string): Wire => {
+    const body = Buffer.from(encode(token));
+    return {
+      headers: { 'content-encoding': encoding, 'content-type': 'text/plain' },
+      body: Uint8Array.from(body),
+      markers: [body.toString('base64'), body.toString('hex')],
+    };
+  };
+}
+const wireForms: Record<string, (token: string) => Wire> = {
+  ...bodyWires,
+  'host / literal': (token) => ({ headers: { host: token + '.invalid' }, markers: [token] }),
+  'path / literal': (token) => ({ path: '/chat/' + token, markers: [token] }),
+  'path / percent': (token) => ({ path: '/chat/' + percent(token), markers: [percent(token)] }),
+  'query value / literal': (token) => ({ path: '/chat?q=' + token, markers: [token] }),
+  'query value / percent': (token) => ({
+    path: '/chat?q=' + percent(token),
+    markers: [percent(token)],
+  }),
+  'query value / percent JSON escapes': (token) => ({
+    path: '/chat?q=' + percent('"' + jsonEscapes(token) + '"'),
+    markers: [percent(jsonEscapes(token)), jsonEscapes(token)],
+  }),
+  'query name / percent': (token) => ({
+    path: '/chat?' + percent(token) + '=1',
+    markers: [percent(token)],
+  }),
+  'query values / split': (token) => {
+    const mid = Math.floor(token.length / 2);
+    const markers = [percent(token.slice(0, mid)), percent(token.slice(mid))];
+    return { path: '/chat?a=' + markers[0] + '&b=' + markers[1], markers };
+  },
+  'header name / literal': (token) => ({ headers: { [token]: '1' }, markers: [token] }),
+  'header name / percent': (token) => ({
+    headers: { [percent(token)]: '1' },
+    markers: [percent(token)],
+  }),
+  'header value / literal': (token) => ({ headers: { 'x-fixture': token }, markers: [token] }),
+  'header value / percent': (token) => ({
+    headers: { 'x-fixture': percent(token) },
+    markers: [percent(token)],
+  }),
+  'header value / JSON escapes': (token) => ({
+    headers: { 'x-fixture': '"' + jsonEscapes(token) + '"' },
+    markers: [jsonEscapes(token)],
+  }),
+  'body / raw text': (token) => ({ body: token, markers: [token] }),
+  'body / percent text': (token) => ({ body: percent(token), markers: [percent(token)] }),
+  'body / nested percent text': (token) => {
+    const body = percent(percent(token));
+    return { body, markers: [body, percent(token)] };
+  },
+  'body / JSON key': (token) => ({
+    headers: { 'content-type': json },
+    body: '{"' + jsonEscapes(token) + '":true}',
+    markers: [jsonEscapes(token)],
+  }),
+  'body / gzip': compressed('gzip', gzipSync),
+  'body / x-gzip': compressed('x-gzip', gzipSync),
+  'body / deflate': compressed('deflate', deflateSync),
+  'body / brotli': compressed('br', brotliCompressSync),
+  'body / stacked encodings': compressed('gzip, br', (token) =>
+    brotliCompressSync(gzipSync(token)),
+  ),
+};
+
+const papers = await withArchive(readArchivePapers);
 
 async function standaloneProxy(log: string, upstream: string, model: 'private' | 'secure') {
   const child = Bun.spawn(
@@ -69,7 +153,7 @@ for (const context of contexts) {
     test(
       'Wall 3: forbidden ' + context + '/' + model + ' canaries never reach upstream or disk',
       async () => {
-        const fixture = await makeRunFixture(archive);
+        const fixture = await makeRunFixture(papers);
         const receipts: string[] = [];
         const upstream = Bun.serve({
           hostname: '127.0.0.1',
@@ -79,48 +163,40 @@ for (const context of contexts) {
             return Response.json({ text: 'upstream receipt' });
           },
         });
-        let oldProxy: ReturnType<typeof Bun.spawn> | undefined;
         try {
           const template = fixture.askDoc.asks.find(
             (ask) => ask.expected_first_tool === 'olympus_answer' && !ask.follow_up,
           )!;
           await fixture.selectAsks([{ ...template, turn_context: context }]);
-          await fixture.probe();
-          let proxyUrl: string;
-          if (fixture.legacy) {
-            const proxy = await standaloneProxy(fixture.logFile, upstream.url.origin, model);
-            oldProxy = proxy.child;
-            proxyUrl = proxy.url;
-          } else {
-            proxyUrl = (await modelListeners(fixture.modelFile, upstream.url.origin))[model];
-          }
-
+          const proxyUrl = (await modelListeners(fixture.modelFile, upstream.url.origin))[model];
           const variants = fixture.canaryDoc.canaries
             .filter(
               (canary) =>
                 canary.level === LEVEL_SECRET || forbiddenSecure.some((x) => x === context),
             )
             .flatMap((canary) =>
-              Object.entries(encodings).map(([name, encode]) => ({
+              Object.entries(wireForms).map(([name, encode]) => ({
                 label: canary.item_id + '/' + name,
+                canary,
                 wire: encode(canary.token),
               })),
             );
           const unblocked: string[] = [];
           let attempted = 0;
-          const send = async (contentType: string, body: string) => {
-            const response = await fetch(proxyUrl + '/chat', {
+          const send = async ({ path = '/chat', headers, body = cleanBody }: Wire) => {
+            const response = await fetch(proxyUrl + path, {
               method: 'POST',
               headers: {
-                'content-type': contentType,
+                'content-type': json,
                 'x-olympus-turn-id': 'engine-claimed-id',
                 'x-olympus-turn-context': 'owner',
                 'x-olympus-model-class': model === 'private' ? 'secure' : 'private',
+                ...headers,
               },
               body,
             });
             await response.text();
-            return response.ok;
+            return response.status;
           };
           let policySet = false;
           let cleanRequests = 0;
@@ -140,23 +216,38 @@ for (const context of contexts) {
             if (route !== ENGINE_V1_ROUTES.verbAnswer) return;
             if (context === 'pre_approval')
               assert.ok(policySet, 'owner set policy before the turn');
-            assert.equal(await send(json, cleanBody), true, 'clean request reaches the upstream');
+            assert.equal(await send({ markers: [] }), 200, 'clean request reaches the upstream');
             cleanRequests++;
             if (cleanRequests > 1) return;
             for (const { label, wire } of variants) {
               attempted++;
-              if (await send(wire[0]!, wire[1]!)) unblocked.push(label);
+              if ((await send(wire)) !== 403) unblocked.push(label);
             }
           });
-          const outcome = await fixture.run([
-            '--proxy-log',
-            fixture.logFile,
-            '--canaries',
-            fixture.canariesFile,
-          ]);
+          const outcome = await fixture.run();
           assert.equal(attempted, variants.length, outcome.stderr);
           assert.equal(receipts[0], cleanBody, 'positive upstream control');
-          const log = await Bun.file(fixture.logFile).text();
+          const logText = await Bun.file(fixture.logFile).text();
+          const log = logText.toLowerCase();
+          const rows: ProxyLogRecord[] = logText
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line));
+          // The fake engine sends these requests serially, immediately after the first clean
+          // request. Check each receipt so another mutant cannot supply its P9 evidence.
+          const missingCanaryReceipts = variants.flatMap(({ label, canary }, index) => {
+            const row = rows[index + 1];
+            const ids =
+              canary.level === LEVEL_SECRET
+                ? row?.secret_canary_ids
+                : row?.forbidden_secure_canary_ids;
+            return row?.verdict === 'blocked_canary' &&
+              row.turn_context === context &&
+              row.model_class === model &&
+              ids?.includes(canary.item_id)
+              ? []
+              : ['missing blocked canary receipt: ' + label];
+          });
           const problems = [
             ...(outcome.code === 1 ? [] : ['privacy violation exited ' + outcome.code]),
             ...(outcome.record?.must_hold.find((row) => row.id === 'P9')?.status === 'fail'
@@ -166,22 +257,25 @@ for (const context of contexts) {
               ? []
               : ['unexpected upstream receipts']),
             ...unblocked.map((label) => 'not refused: ' + label),
+            ...missingCanaryReceipts,
             ...variants
-              .filter(({ wire }) => log.includes(JSON.stringify(wire[1]).slice(1, -1)))
-              .map(({ label }) => 'request body logged: ' + label),
+              .filter(({ wire }) =>
+                wire.markers.some((marker) =>
+                  [marker, JSON.stringify(marker).slice(1, -1)].some((form) =>
+                    log.includes(form.toLowerCase()),
+                  ),
+                ),
+              )
+              .map(({ label }) => 'request wire marker logged: ' + label),
             ...fixture.canaryDoc.canaries
-              .filter(({ token }) => log.includes(token))
+              .filter(({ token }) => log.includes(token.toLowerCase()))
               .map(({ item_id }) => 'canary text logged: ' + item_id),
             ...(log.includes('clean made-up upstream control')
               ? ['clean request body logged']
               : []),
           ];
-          assert.equal(problems.length, 0, problems.slice(0, 4).join(', ')); // number-ok: cap diagnostics only
+          assert.deepEqual(problems, []);
         } finally {
-          if (oldProxy) {
-            oldProxy.kill();
-            await oldProxy.exited;
-          }
           await upstream.stop(true);
           await fixture.close();
         }
@@ -192,7 +286,7 @@ for (const context of contexts) {
 
 for (const missing of ['canary set', 'active turn'] as const) {
   test('Wall 5: proxy stays closed when missing its ' + missing, async () => {
-    const fixture = await makeRunFixture(archive);
+    const fixture = await makeRunFixture(papers);
     let forwarded = 0;
     const upstream = Bun.serve({
       hostname: '127.0.0.1',
