@@ -1,0 +1,5 @@
+# Written allowance for errcheck -blank -ignoretests.
+# Closing a read-only handle (read descriptor, directory handle, read rows, or
+# advisory lock release) routes through this single helper; no general Close
+# allowance exists.
+(olympus/whatsapp-bridge.readOnlyCloser).release
