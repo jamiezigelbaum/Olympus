@@ -23,6 +23,7 @@ for (const escape of ['symlink', '..'] as const) {
           v1Roots: [root],
           workDir,
           v2DataDir: sibling,
+          ownerConfigDir: null,
         }).readDataRoot(root, options);
 
       const normalPath = join(root, 'tier-rules.json');

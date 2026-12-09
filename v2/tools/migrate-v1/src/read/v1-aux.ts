@@ -1,22 +1,20 @@
-// Read-only readers for v1 auxiliary data: owner rules (all directions, zero de-duplication),
-// file-source scopes (names_only folders), people, streaming extraction lookup, and X folders.
+// Read-only readers for v1 auxiliary SQLite data: manual choice rules (with outcome counting),
+// rule matching, people, copy-keyed streaming extraction lookup, and X reconcile folders.
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import type { UpsertOwnerRuleInput } from '@olympus/memory-core';
+import { V1_LEVEL_PLACE_BY_ID } from './v1-levels.ts';
 import {
-  LEVEL_SECURE,
-  type Level,
-  type OwnerRuleTargetKind,
-  type SyncMode,
-  type UpsertOwnerRuleInput,
-} from '@olympus/memory-core';
-import { V1_LEVEL_PLACE_BY_ID, type V1LevelPlaceId } from './v1-levels.ts';
+  makeMigratedOwnerRule,
+  type MigratedOwnerRule,
+  type V1EntryOutcomeCount,
+} from './v1-settings.ts';
 import { joinKey, queryInChunks } from './v1-sidecars.ts';
-import { findV1SourceSpec, type V1TierSet } from './v1-sources.ts';
+import type { V1TierSet } from './v1-sources.ts';
 import {
   columnExists,
   openV1ReadOnly,
-  readV1TextFile,
   resolveV1PathInRoots,
   tableExists,
   withV1Db,
@@ -25,30 +23,6 @@ import {
   type V1ResolvedRoots,
 } from './v1-sql.ts';
 
-export type V1RuleMatchKind =
-  | 'pathPrefix'
-  | 'folderKey'
-  | 'chat'
-  | 'label'
-  | 'sender'
-  | 'source'
-  | 'item';
-export type V1RulePlace = Extract<
-  V1LevelPlaceId,
-  'owner_tier_rule' | 'privacy_profile_rule' | 'source_scope_rule' | 'tier_override'
->;
-export interface MigratedOwnerRule {
-  readonly id: string;
-  readonly source: string | null;
-  readonly strength: 'prior' | 'force';
-  readonly place: V1RulePlace;
-  readonly match: { readonly kind: V1RuleMatchKind; readonly value: string };
-  readonly ruleInput: UpsertOwnerRuleInput;
-}
-export interface V1OwnerRulesOptions {
-  readonly ownerConfigDir?: string;
-  readonly homeDir?: string;
-}
 export interface MigratedPeopleData {
   readonly persons: readonly { personId: string; displayName: string; isOwner: boolean }[];
   readonly identities: readonly {
@@ -86,6 +60,7 @@ export interface V1ExtractionInfo {
 export interface V1ExtractionIndex {
   readonly byKey: ReadonlyMap<string, V1ExtractionInfo>;
   readonly hasAccountScope: boolean;
+  readonly hasSourceVersion: boolean;
 }
 export interface V1ExtractionReader {
   lookupForItems(providerItemIds: readonly string[]): V1ExtractionIndex;
@@ -95,24 +70,6 @@ export interface V1XFolderIndex {
   readonly byKey: ReadonlyMap<string, string>;
   readonly hasAccountId: boolean;
 }
-export interface V1FileSourceScopes {
-  folderSyncMode(v1SourceId: string, v1Provider: string, folderKey: string): SyncMode | null;
-  matchPathScope(
-    v1SourceId: string,
-    v1Provider: string,
-    locatorUri: string | null,
-  ): { readonly key: string; readonly syncMode: SyncMode } | null;
-}
-
-const MATCH_TO_TARGET: Readonly<Record<V1RuleMatchKind, OwnerRuleTargetKind>> = {
-  pathPrefix: 'folder',
-  folderKey: 'folder',
-  chat: 'conversation',
-  label: 'label',
-  sender: 'person',
-  source: 'source',
-  item: 'item',
-};
 
 function parseJsonStrings(raw: string | null): string[] {
   if (!raw) return [];
@@ -124,192 +81,13 @@ function parseJsonStrings(raw: string | null): string[] {
   }
 }
 
-function parseRuleMatch(raw: unknown): MigratedOwnerRule['match'] | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const r = raw as Record<string, unknown>;
-  if (
-    typeof r.kind === 'string' &&
-    typeof r.value === 'string' &&
-    Object.hasOwn(MATCH_TO_TARGET, r.kind)
-  ) {
-    return { kind: r.kind as V1RuleMatchKind, value: r.value };
-  }
-  for (const kind of Object.keys(MATCH_TO_TARGET) as V1RuleMatchKind[]) {
-    if (typeof r[kind] === 'string' && r[kind].trim()) return { kind, value: r[kind] };
-  }
-  return null;
-}
-
-interface RuleSpec {
-  id: string;
-  src: string | null;
-  str?: 'prior' | 'force';
-  place: V1RulePlace;
-  kind: V1RuleMatchKind;
-  val: string;
-  tier: Level;
-  extra?: Record<string, unknown>;
-}
-
-function mkRule(s: RuleSpec): MigratedOwnerRule {
-  const strength = s.str ?? 'force';
-  const match = { kind: s.kind, value: s.val };
-  const meta = {
-    strength,
-    v1_match_kind: s.kind,
-    ...(s.src ? { v1_source: s.src } : {}),
-    ...(s.place === 'owner_tier_rule' ? {} : { place: s.place }),
-    ...s.extra,
-  };
-  return {
-    id: s.id,
-    source: s.src,
-    strength,
-    place: s.place,
-    match,
-    ruleInput: {
-      id: s.id,
-      target_kind: MATCH_TO_TARGET[s.kind],
-      target_id: s.val,
-      rule_kind: 'tier',
-      tier: s.tier,
-      source_origin: 'migrator',
-      value_json: JSON.stringify(meta),
-    },
-  };
-}
-
-function readCfg(
-  resolved: V1ResolvedRoots,
-  ctx: V1ReadContext,
-  file: string,
-  opts: V1OwnerRulesOptions,
-): Record<string, unknown> | null {
-  const cands = [
-    ...(opts.ownerConfigDir ? [join(opts.ownerConfigDir, file)] : []),
-    join(resolved.primaryRoot, 'olympus-config', file),
-    join(resolved.primaryRoot, file),
-    ...resolved.configRoots.map((d) => join(d, file)),
-    ...(opts.homeDir
-      ? [join(opts.homeDir, '.olympus', file), join(opts.homeDir, '.config', 'olympus', file)]
-      : []),
-  ];
-  for (const c of cands) {
-    resolveV1PathInRoots(c, ctx.roots);
-    if (existsSync(c)) return JSON.parse(readV1TextFile(c, ctx)) as Record<string, unknown>;
-  }
-  return null;
-}
-
-const asList = (v: unknown): Record<string, unknown>[] =>
-  Array.isArray(v)
-    ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
-    : [];
-
-/** Reads every owner rule without dropping, merging, or de-duplicating equivalent rules. */
-export function readV1OwnerRules(
-  resolved: V1ResolvedRoots,
-  ctx: V1ReadContext,
-  options: V1OwnerRulesOptions = {},
-): MigratedOwnerRule[] {
-  const out: MigratedOwnerRule[] = [];
-  const add = (s: RuleSpec) => {
-    out.push(mkRule(s));
-  };
-
-  for (const r of asList(readCfg(resolved, ctx, 'tier-rules.json', options)?.rules)) {
-    const m = parseRuleMatch(r.match);
-    if (typeof r.id !== 'string' || typeof r.tier !== 'string' || !m) continue;
-    const tier = V1_LEVEL_PLACE_BY_ID.owner_tier_rule.mapRaw(r.tier).claim;
-    add({
-      id: r.id,
-      src: typeof r.source === 'string' ? r.source : null,
-      str: r.strength === 'force' ? 'force' : 'prior',
-      place: 'owner_tier_rule',
-      kind: m.kind,
-      val: m.value,
-      tier,
-    });
-  }
-
-  asList(readCfg(resolved, ctx, 'privacy.json', options)?.rules).forEach((r, i) => {
-    if (typeof r.kind !== 'string') return;
-    const val =
-      (typeof r.key === 'string' && r.key.trim()) ||
-      (typeof r.value === 'string' && r.value.trim()) ||
-      '';
-    if (!val) return;
-    const src =
-      typeof r.source_id === 'string'
-        ? (findV1SourceSpec(r.source_id)?.v1Provider ?? r.source_id)
-        : null;
-    const kind: V1RuleMatchKind | null =
-      r.kind === 'folder'
-        ? src === 'dropbox'
-          ? 'pathPrefix'
-          : 'folderKey'
-        : r.kind === 'chat' || r.kind === 'label' || r.kind === 'sender'
-          ? r.kind
-          : null;
-    if (kind)
-      add({
-        id: `privacy-${src ?? 'any'}-${kind}-${i}`,
-        src,
-        place: 'privacy_profile_rule',
-        kind,
-        val,
-        tier: LEVEL_SECURE,
-      });
-  });
-
-  const mailDoc = readCfg(resolved, ctx, 'mail-source-scopes.json', options) as {
-    approvals?: Record<string, { mail_scope?: { always_private_senders?: unknown[] } }>;
-    mail_scope?: { always_private_senders?: unknown[] };
-  } | null;
-  let mailIdx = 0;
-  const scopes = [
-    ...(mailDoc?.mail_scope ? [mailDoc.mail_scope] : []),
-    ...Object.values(mailDoc?.approvals ?? {}).flatMap((a) =>
-      a?.mail_scope ? [a.mail_scope] : [],
-    ),
-  ];
-  for (const s of scopes) {
-    for (const sender of s.always_private_senders ?? []) {
-      if (typeof sender === 'string' && sender.trim()) {
-        add({
-          id: `v1-mail-scope-sender-${mailIdx++}`,
-          src: 'gmail',
-          place: 'source_scope_rule',
-          kind: 'sender',
-          val: sender.trim(),
-          tier: LEVEL_SECURE,
-        });
-      }
-    }
-  }
-
-  asList(readCfg(resolved, ctx, 'chat-floors.json', options)?.floors).forEach((f, i) => {
-    if (typeof f.chat !== 'string' || !f.chat.trim() || typeof f.tier !== 'string') return;
-    const src = typeof f.source === 'string' ? f.source : null;
-    const tier = V1_LEVEL_PLACE_BY_ID.source_scope_rule.mapRaw(f.tier).claim;
-    add({
-      id: `v1-chat-floor-${src ?? 'any'}-${i}`,
-      src,
-      place: 'source_scope_rule',
-      kind: 'chat',
-      val: f.chat.trim(),
-      tier,
-    });
-  });
-  return out;
-}
-
-/** Collects every manual item choice (`tier_overrides`) as frozen 2.0 owner-rule inputs without de-duplication. */
+/** Collects every manual item choice (`tier_overrides`) with Wall 6 outcome counts. */
 export function readV1ManualChoiceRules(
   tierSets: readonly V1TierSet[],
   ctx: V1ReadContext,
-): MigratedOwnerRule[] {
-  const out: MigratedOwnerRule[] = [];
+): { readonly rules: MigratedOwnerRule[]; readonly counts: V1EntryOutcomeCount } {
+  const rules: MigratedOwnerRule[] = [];
+  const counts: V1EntryOutcomeCount = { read: 0, yielded: 0, noLevel: 0, notUnderstood: 0 };
   const sql =
     'SELECT provider, account_scope, conversation_key, provider_item_id, override_json FROM tier_overrides';
   for (const set of tierSets) {
@@ -317,116 +95,55 @@ export function readV1ManualChoiceRules(
       withV1Db(ledgerPath, ctx, (db) => {
         if (!tableExists(db, 'tier_overrides')) return;
         for (const o of db.all<Record<string, string>>(sql)) {
-          let parsed: { kind?: string; tier?: string };
+          counts.read += 1;
+          let parsed: unknown;
           try {
-            parsed = JSON.parse(o.override_json!) as { kind?: string; tier?: string };
+            parsed = JSON.parse(o.override_json!);
           } catch {
+            counts.notUnderstood += 1;
             continue;
           }
-          if (parsed.kind !== 'tier' || typeof parsed.tier !== 'string') continue;
-          const tier = V1_LEVEL_PLACE_BY_ID.tier_override.mapRaw(parsed.tier).claim;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            counts.notUnderstood += 1;
+            continue;
+          }
+          const rec = parsed as { kind?: unknown; tier?: unknown };
+          if (rec.kind === 'not_secret') {
+            counts.noLevel += 1;
+            continue;
+          }
+          if (rec.kind !== 'tier' || typeof rec.tier !== 'string') {
+            counts.notUnderstood += 1;
+            continue;
+          }
+          const mapped = V1_LEVEL_PLACE_BY_ID.tier_override.mapRaw(rec.tier);
+          if (!mapped.known) {
+            counts.notUnderstood += 1;
+            continue;
+          }
           const id = `v1-override:${set.spec.v2Source}:${o.account_scope}:${o.provider_item_id}`;
           const extra = {
             v1_source: set.spec.v1SourceId,
             account_scope: o.account_scope,
             conversation_key: o.conversation_key,
           };
-          out.push(
-            mkRule({
+          rules.push(
+            makeMigratedOwnerRule({
               id,
               src: o.provider!,
               place: 'tier_override',
               kind: 'item',
               val: o.provider_item_id!,
-              tier,
+              tier: mapped.claim,
               extra,
             }),
           );
+          counts.yielded += 1;
         }
       });
     }
   }
-  return out;
-}
-
-function mapV1DispositionToSyncMode(state: unknown): SyncMode | null {
-  if (state === 'metadata_only' || state === 'on_demand' || state === 'names_only')
-    return 'names_only';
-  if (state === 'ingest' || state === 'full') return 'full';
-  if (state === 'exclude' || state === 'skip') return 'skip';
-  return null;
-}
-
-const normalizeScopeKey = (k: string): string => k.trim().replace(/\/+$/, '').toLowerCase();
-
-/** Reads v1 `file-source-scopes.json` folder dispositions (metadata_only / on_demand -> names_only). */
-export function readV1FileSourceScopes(
-  resolved: V1ResolvedRoots,
-  ctx: V1ReadContext,
-  options: V1OwnerRulesOptions = {},
-): V1FileSourceScopes {
-  const doc = readCfg(resolved, ctx, 'file-source-scopes.json', options);
-  const entries: Array<{
-    readonly sourceId: string | null;
-    readonly provider: string | null;
-    readonly rawKey: string;
-    readonly normKey: string;
-    readonly syncMode: SyncMode;
-  }> = [];
-
-  const pushSelection = (sourceId: string | null, sel: Record<string, unknown>) => {
-    if (typeof sel.key !== 'string' || !sel.key.trim()) return;
-    const syncMode = mapV1DispositionToSyncMode(sel.state);
-    if (!syncMode) return;
-    const spec = sourceId ? findV1SourceSpec(sourceId) : undefined;
-    entries.push({
-      sourceId: sourceId?.toLowerCase() ?? null,
-      provider: spec?.v1Provider.toLowerCase() ?? sourceId?.toLowerCase() ?? null,
-      rawKey: sel.key.trim(),
-      normKey: normalizeScopeKey(sel.key),
-      syncMode,
-    });
-  };
-
-  for (const app of asList(doc?.approvals)) {
-    if (app.status !== undefined && app.status !== 'approved') continue;
-    const sid = typeof app.source_id === 'string' ? app.source_id : null;
-    for (const sel of asList(app.selections)) pushSelection(sid, sel);
-  }
-  for (const sel of asList(doc?.selections)) {
-    const sid = typeof sel.source_id === 'string' ? sel.source_id : null;
-    pushSelection(sid, sel);
-  }
-
-  const findBest = (
-    v1SourceId: string,
-    v1Provider: string,
-    target: string,
-  ): { readonly key: string; readonly syncMode: SyncMode } | null => {
-    const norm = normalizeScopeKey(target);
-    let best: { len: number; key: string; syncMode: SyncMode } | null = null;
-    for (const e of entries) {
-      if (
-        e.sourceId !== null &&
-        e.sourceId !== v1SourceId.toLowerCase() &&
-        e.provider !== v1Provider.toLowerCase()
-      ) {
-        continue;
-      }
-      if (norm === e.normKey || norm.startsWith(`${e.normKey}/`)) {
-        if (!best || e.normKey.length > best.len)
-          best = { len: e.normKey.length, key: e.rawKey, syncMode: e.syncMode };
-      }
-    }
-    return best ? { key: best.key, syncMode: best.syncMode } : null;
-  };
-
-  return {
-    folderSyncMode: (v1SourceId, v1Provider, folderKey) =>
-      findBest(v1SourceId, v1Provider, folderKey)?.syncMode ?? null,
-    matchPathScope: (v1SourceId, v1Provider, locatorUri) =>
-      locatorUri ? findBest(v1SourceId, v1Provider, locatorUri) : null,
-  };
+  return { rules, counts };
 }
 
 /** Returns EVERY owner rule matching this item, with zero filtering on tier direction or strength. */
@@ -477,7 +194,7 @@ export function matchingOwnerRules(
 
 export function readV1People(resolved: V1ResolvedRoots, ctx: V1ReadContext): MigratedPeopleData {
   const dbPath = join(resolved.primaryRoot, 'people-index.sqlite');
-  resolveV1PathInRoots(dbPath, ctx.roots);
+  resolveV1PathInRoots(dbPath, ctx.places.readRoots);
   if (!existsSync(dbPath))
     return { persons: [], identities: [], contactCards: [], corrections: [] };
   return withV1Db(dbPath, ctx, (db) => ({
@@ -570,16 +287,16 @@ export function readV1People(resolved: V1ResolvedRoots, ctx: V1ReadContext): Mig
   }));
 }
 
-/** Opens a streaming per-batch reader for `file-extraction-jobs.sqlite` (never holds all rows in memory). */
+/** Opens a streaming per-batch reader for `file-extraction-jobs.sqlite` keyed by account+copy. */
 export function openV1ExtractionReader(
   resolved: V1ResolvedRoots,
   ctx: V1ReadContext,
 ): V1ExtractionReader {
   const dbPath = join(resolved.primaryRoot, 'file-extraction-jobs.sqlite');
-  resolveV1PathInRoots(dbPath, ctx.roots);
+  resolveV1PathInRoots(dbPath, ctx.places.readRoots);
   if (!existsSync(dbPath)) {
     return {
-      lookupForItems: () => ({ byKey: new Map(), hasAccountScope: true }),
+      lookupForItems: () => ({ byKey: new Map(), hasAccountScope: true, hasSourceVersion: true }),
       close: () => {},
     };
   }
@@ -597,6 +314,7 @@ export function openV1ExtractionReader(
         ? 'error'
         : 'NULL';
   const hasAccountScope = !hasJobs || columnExists(db, 'extraction_jobs', 'account_scope');
+  const hasSourceVersion = hasJobs && columnExists(db, 'extraction_jobs', 'source_version');
   const hasPolicyDecision = hasJobs && columnExists(db, 'extraction_jobs', 'policy_decision');
   const orderBy =
     hasJobs && columnExists(db, 'extraction_jobs', 'updated_at') ? ' ORDER BY updated_at ASC' : '';
@@ -605,12 +323,14 @@ export function openV1ExtractionReader(
   return {
     lookupForItems(providerItemIds) {
       const byKey = new Map<string, V1ExtractionInfo>();
-      if (!hasAnyJob || providerItemIds.length === 0) return { byKey, hasAccountScope };
+      if (!hasAnyJob || providerItemIds.length === 0)
+        return { byKey, hasAccountScope, hasSourceVersion };
       const uniqueIds = [...new Set(providerItemIds)];
       const jobs = queryInChunks(uniqueIds, (ph, slice) =>
         db.all<Record<string, string | null>>(
           `SELECT job_id, provider, ${hasAccountScope ? 'account_scope' : 'NULL'} AS account_scope, ` +
-            `provider_item_id, status, ${hasPolicyDecision ? 'policy_decision' : 'NULL'} AS policy_decision, ` +
+            `provider_item_id, ${hasSourceVersion ? 'source_version' : 'NULL'} AS source_version, ` +
+            `status, ${hasPolicyDecision ? 'policy_decision' : 'NULL'} AS policy_decision, ` +
             `${errCol} AS err FROM extraction_jobs WHERE provider_item_id IN (${ph})${orderBy}`,
           ...slice,
         ),
@@ -632,6 +352,7 @@ export function openV1ExtractionReader(
           hasAccountScope ? (j.account_scope ?? '') : '',
           j.provider!,
           j.provider_item_id!,
+          hasSourceVersion ? (j.source_version ?? '') : '',
         );
         byKey.set(key, {
           status: j.status!,
@@ -640,7 +361,7 @@ export function openV1ExtractionReader(
           ocrText: art.get(j.job_id!) ?? null,
         });
       }
-      return { byKey, hasAccountScope };
+      return { byKey, hasAccountScope, hasSourceVersion };
     },
     close() {
       db.close();
@@ -654,7 +375,7 @@ export function readV1XReconcileFolders(
 ): V1XFolderIndex {
   const byKey = new Map<string, string>();
   if (!reconcileDbPath) return { byKey, hasAccountId: true };
-  resolveV1PathInRoots(reconcileDbPath, ctx.roots);
+  resolveV1PathInRoots(reconcileDbPath, ctx.places.readRoots);
   if (!existsSync(reconcileDbPath)) return { byKey, hasAccountId: true };
   return withV1Db(reconcileDbPath, ctx, (db) => {
     if (!tableExists(db, 'x_reconcile_completed_folders')) return { byKey, hasAccountId: true };

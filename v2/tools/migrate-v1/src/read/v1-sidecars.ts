@@ -59,6 +59,7 @@ export interface RawRow extends Keyed {
   folder_keys_json: string | null;
   labels_json: string | null;
   bytes_available: number | null;
+  source_version: string | null;
 }
 export interface RawChunk {
   chunk_index: number;
@@ -247,7 +248,7 @@ function openStoreHandle(
       `mime_type, authored_at, fetched_at, indexed_at, trust_tier, tombstoned, ${opt('sync_run_id')}, ` +
       `${opt('sender_id')}, ${opt('sender_label')}, ${opt('sender_is_owner')}, ` +
       `${opt('source_scope_folder_keys_json', 'folder_keys_json')}, ` +
-      `${opt('classification_labels_json', 'labels_json')}, ${opt('bytes_available')}`;
+      `${opt('classification_labels_json', 'labels_json')}, ${opt('bytes_available')}, ${opt('source_version')}`;
   }
 
   const hasChunks = hasItems && tableExists(db, 'chunks');

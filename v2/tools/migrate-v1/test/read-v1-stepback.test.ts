@@ -39,6 +39,8 @@ const archive = join(temp.dir, 'v1-data');
 writeV1DataRoot({ v1Root: archive, rng: initRng, scale: 'small', canaries: initCanaries });
 const workDir = join(temp.dir, 'reader-work');
 mkdirSync(workDir, { mode: 0o700 });
+const defaultV2Dir = join(temp.dir, 'v2-data');
+mkdirSync(defaultV2Dir);
 
 afterAll(async () => {
   await temp.cleanup();
@@ -49,7 +51,8 @@ function readRoot(root: string, options: ReadV1Options = {}): V1DataRootSnapshot
     limits: DEFAULT_LIMITS,
     v1Roots: [root],
     workDir,
-    ...(options.v2DataDir ? { v2DataDir: options.v2DataDir } : {}),
+    v2DataDir: options.v2DataDir ?? defaultV2Dir,
+    ownerConfigDir: null,
   });
   return reader.readDataRoot(root, options);
 }
@@ -250,21 +253,17 @@ for (const relation of [
     const discoversRoots = relation === 'has a discovered root inside';
     const overlappingRoot = discoversRoots ? join(v2, 'olympus') : v1;
 
-    const priorDataDir = process.env.OLYMPUS_DATA_DIR;
-    process.env.OLYMPUS_DATA_DIR = v2;
     const opened: string[] = [];
     let message: string | undefined;
     try {
       const snapshot = readRoot(discoversRoots ? v1 : alias, {
+        v2DataDir: v2,
         onReadPath: (path) => opened.push(path),
       });
       [...snapshot.batches()];
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       message = error.message;
-    } finally {
-      if (priorDataDir === undefined) delete process.env.OLYMPUS_DATA_DIR;
-      else process.env.OLYMPUS_DATA_DIR = priorDataDir;
     }
     expect(message).toBeDefined();
     expect(message).toContain(realpathSync(overlappingRoot));

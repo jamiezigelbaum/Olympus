@@ -1,8 +1,16 @@
 // Wall 1 record collector: turns every v1 row, sidecar entry, and matching rule for an item
 // into flat V1LevelRecord entries with zero filtering on level, copy state, or rule direction.
 
-import { LEVEL_SECRET, LEVEL_SECURE, type Level } from '@olympus/memory-core';
-import type { MigratedOwnerRule } from './v1-aux.ts';
+import { basename } from 'node:path';
+import {
+  LEVEL_SECRET,
+  LEVEL_SECURE,
+  type ConversationKind,
+  type IdentityKind,
+  type Level,
+  type NormalizedSenderFact,
+} from '@olympus/memory-core';
+import type { MigratedOwnerRule } from './v1-settings.ts';
 import {
   V1_EXCERPT_MAX_CHARS,
   V1_LEVEL_PLACE_BY_ID,
@@ -12,6 +20,7 @@ import {
 } from './v1-levels.ts';
 import {
   buildV1JoinKey,
+  v1SubjectKey,
   type LedgerRow,
   type OverrideEntry,
   type RawChunk,
@@ -20,6 +29,147 @@ import {
   type TierCopyRow,
   type WindowVerdictRow,
 } from './v1-sidecars.ts';
+import type { V1TrustDomainName } from './v1-sources.ts';
+
+export interface MigratedChunk {
+  readonly chunk_index: number;
+  readonly start_char: number;
+  readonly end_char: number;
+  readonly text: string;
+  readonly text_hash: string;
+  readonly media_path: string | null;
+  readonly media_sha256: string | null;
+  readonly embedding: Uint8Array | null;
+  readonly embedding_model: string | null;
+  readonly embedding_dim: number | null;
+}
+
+export interface MigratedSecretItem {
+  readonly external_id: string;
+  readonly part: string;
+  readonly authored_at: number | null;
+  readonly saved_at: number;
+}
+
+const DOMAIN_RANK: Readonly<Record<V1TrustDomainName, number>> = {
+  public_safe: 0,
+  internal: 1,
+  secure_local: 2,
+};
+
+export const parseMs = (iso: string | null): number | null => {
+  if (!iso) return null;
+  const n = Date.parse(iso);
+  return Number.isFinite(n) ? n : null;
+};
+
+/** Sole constructor for a Secret item: names only the four fields allowed to cross (Wall 1). */
+export function buildSecretItem(params: {
+  readonly externalId: string;
+  readonly part: string;
+  readonly authoredAt: number | null;
+  readonly savedAt: number;
+}): MigratedSecretItem {
+  return {
+    external_id: params.externalId,
+    part: params.part,
+    authored_at: params.authoredAt,
+    saved_at: params.savedAt,
+  };
+}
+
+export function buildSenderFact(
+  senderId: string | null,
+  senderLabel: string | null,
+  isOwner: number | null,
+): NormalizedSenderFact | null {
+  if (!senderId && !senderLabel && isOwner === null) return null;
+  const raw = senderId?.trim() || senderLabel?.trim() || '';
+  if (!raw) return { identities: [], is_from_me: isOwner === 1 };
+  let kind: IdentityKind = 'provider_id';
+  let value = raw;
+  if (raw.endsWith('@lid')) kind = 'whatsapp_lid';
+  else if (raw.endsWith('@s.whatsapp.net')) {
+    kind = 'phone';
+    value = `+${raw.slice(0, -'@s.whatsapp.net'.length)}`;
+  } else if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
+    kind = 'email';
+    value = raw.toLowerCase();
+  } else if (raw.startsWith('@')) {
+    kind = 'handle';
+    value = raw.slice(1).toLowerCase();
+  }
+  const identity = {
+    kind,
+    value_norm: value,
+    display_name: senderLabel ?? null,
+    name_source: senderLabel ? ('profile' as const) : ('raw' as const),
+  };
+  return { identities: [identity], is_from_me: isOwner === 1 };
+}
+
+export function buildMigratedChunks(chunks: readonly RawChunk[]): MigratedChunk[] {
+  const out: MigratedChunk[] = [];
+  let off = 0;
+  for (const c of chunks) {
+    const mediaPath = c.media_sha256
+      ? `${c.media_sha256.toLowerCase()}.jpg`
+      : c.media_path
+        ? basename(c.media_path)
+        : null;
+    out.push({
+      chunk_index: c.chunk_index,
+      start_char: off,
+      end_char: off + c.bounded_text.length,
+      text: c.bounded_text,
+      text_hash: c.content_hash,
+      media_path: mediaPath,
+      media_sha256: c.media_sha256,
+      embedding: c.embedding,
+      embedding_model: c.embedding_model,
+      embedding_dim: c.embedding_dim,
+    });
+    off += c.bounded_text.length;
+  }
+  return out;
+}
+
+export const inferConvKind = (id: string, fallback: ConversationKind): ConversationKind =>
+  id.endsWith('@g.us') ? 'group' : id.includes('topic') ? 'topic' : fallback;
+
+export function collectSubjectKeys(
+  copies: readonly StoreCopy[],
+  ledgerRows: readonly LedgerRow[],
+  tierCopyRows: readonly TierCopyRow[],
+  secRows: readonly SecretLocRow[],
+): string[] {
+  const seen = new Set<string>();
+  for (const c of copies)
+    seen.add(v1SubjectKey(c.row.provider, c.row.account_scope, c.row.conv, c.row.provider_item_id));
+  for (const l of ledgerRows)
+    seen.add(
+      v1SubjectKey(l.provider, l.account_scope, l.conversation_key ?? '', l.provider_item_id),
+    );
+  for (const tc of tierCopyRows)
+    seen.add(
+      v1SubjectKey(tc.provider, tc.account_scope, tc.conversation_key ?? '', tc.provider_item_id),
+    );
+  for (const s of secRows)
+    seen.add(
+      v1SubjectKey(s.provider, s.account_scope, s.conversation_key ?? '', s.provider_item_id),
+    );
+  return [...seen];
+}
+
+export function choosePrimaryCopy(copies: readonly StoreCopy[]): StoreCopy {
+  let best = copies[0]!;
+  for (let i = 1; i < copies.length; i += 1) {
+    const cand = copies[i]!;
+    const diff = DOMAIN_RANK[cand.domain] - DOMAIN_RANK[best.domain];
+    if (diff > 0 || (diff === 0 && best.chunks.length === 0 && cand.chunks.length > 0)) best = cand;
+  }
+  return best;
+}
 
 const isHighSurrogate = (c: number): boolean => c >= 0xd800 && c <= 0xdbff; // number-ok: UTF-16
 const isLowSurrogate = (c: number): boolean => c >= 0xdc00 && c <= 0xdfff; // number-ok: UTF-16

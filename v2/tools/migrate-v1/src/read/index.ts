@@ -2,13 +2,15 @@
 
 export { createV1Reader } from './v1-reader.ts';
 
+export type { MigratedPeopleData } from './v1-aux.ts';
 export type {
-  MigratedOwnerRule,
-  MigratedPeopleData,
-  V1OwnerRulesOptions,
-  V1RuleMatchKind,
-  V1RulePlace,
-} from './v1-aux.ts';
+  V1FileStateCount,
+  V1FileStateId,
+  V1FileStateInput,
+  V1FileStateRow,
+  V1FolderModePlaceId,
+  V1FolderModePlaceSpec,
+} from './v1-file-state.ts';
 export type {
   V1LevelPlaceId,
   V1LevelPlaceSpec,
@@ -35,5 +37,14 @@ export type {
   V1ReaderDeps,
   V1ReadReport,
 } from './v1-reader.ts';
+export type {
+  MigratedOwnerRule,
+  V1EntryOutcomeCount,
+  V1IgnoredSettingsCopy,
+  V1OwnerRulesOptions,
+  V1RuleMatchKind,
+  V1RulePlace,
+  V1SettingsFileKind,
+} from './v1-settings.ts';
 export type { V1SourceSpec, V1TierSet, V1TrustDomainName } from './v1-sources.ts';
-export type { V1StagedStoreReport } from './v1-sql.ts';
+export type { V1FrozenPlaces, V1StagedStoreReport } from './v1-sql.ts';

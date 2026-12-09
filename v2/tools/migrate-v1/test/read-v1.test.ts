@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   statSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
@@ -56,8 +57,8 @@ import {
 import { V1_EXCERPT_MAX_CHARS } from '../src/read/v1-levels.ts';
 import { V1_SOURCE_TABLE } from '../src/read/v1-sources.ts';
 import {
-  assertStageSpace,
   openV1ReadOnly,
+  prepareV1WorkDir,
   readV1QueryOnlyFlag,
   readV1TextFile,
   type V1ReadContext,
@@ -121,15 +122,17 @@ function readViaDoor(
     limits,
     v1Roots: [root],
     workDir,
-    ...(options.v2DataDir ? { v2DataDir: options.v2DataDir } : {}),
+    v2DataDir: options.v2DataDir ?? defaultV2Dir,
+    ownerConfigDir: null,
   });
   return reader.readDataRoot(root, options);
 }
 
 function makeRawCtx(root: string, workDir: string): V1ReadContext {
+  const roots = Object.freeze([realpathSync(root)]);
+  const { places } = prepareV1WorkDir(workDir, roots, defaultV2Dir);
   return {
-    roots: Object.freeze([realpathSync(root)]),
-    workDir: realpathSync(workDir),
+    places,
     stagedStores: [],
     stagedSeen: new Set(),
   };
@@ -978,6 +981,8 @@ const canaries = buildCanaries(initRng);
 const v1Root = join(tmp.dir, 'v1-data');
 writeV1DataRoot({ v1Root, rng: initRng, scale: 'small', canaries });
 const sharedWorkDir = makeWorkDir(tmp.dir, 'shared-work');
+const defaultV2Dir = join(tmp.dir, 'default-v2-data');
+mkdirSync(defaultV2Dir, { recursive: true });
 
 describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and lead must-holds', () => {
   afterAll(async () => {
@@ -1187,12 +1192,11 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     writeFileSync(join(v2Sibling, 'olympus-config', 'tier-rules.json'), '{"rules":[]}');
     const v2Before = hashTree(v2Sibling);
 
-    const prevEnv = process.env.OLYMPUS_DATA_DIR;
-    process.env.OLYMPUS_DATA_DIR = v2Sibling;
     chmodTree(v2Sibling, 0o000, 0o000);
     const openedPaths: string[] = [];
     try {
       const snap = readViaDoor(v1Copy, sharedWorkDir, {
+        v2DataDir: v2Sibling,
         carryVectors: true,
         compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
         onReadPath: (p) => openedPaths.push(p),
@@ -1204,8 +1208,6 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
       expect(snap.ownerRules.some((r) => r.id === 'v2-trap')).toBe(false);
     } finally {
       chmodTree(v2Sibling, 0o755, 0o644);
-      if (prevEnv === undefined) delete process.env.OLYMPUS_DATA_DIR;
-      else process.env.OLYMPUS_DATA_DIR = prevEnv;
     }
     expect([...hashTree(v2Sibling).entries()]).toEqual([...v2Before.entries()]);
   });
@@ -1528,6 +1530,8 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
       limits: customLimits,
       v1Roots: [v1Root],
       workDir: sharedWorkDir,
+      v2DataDir: defaultV2Dir,
+      ownerConfigDir: null,
     });
     const batches = [...reader.readSourceBatches(v1Root, { v1Sources: ['local.files'] })];
     expect(batches.length).toBeGreaterThan(1);
@@ -1697,7 +1701,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     );
 
     expect(foldersById.get('/Archive')?.sync_mode).toBe('names_only');
-    expect(foldersById.get('/Media')?.sync_mode).toBe('names_only');
+    expect(foldersById.get('/Media')?.sync_mode).toBeUndefined();
     expect(foldersById.get('/Docs')?.sync_mode).toBe('full');
 
     for (const id of ['db-names-scoped', 'db-names-implicit'] as const) {
@@ -1722,7 +1726,13 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     mkdirSync(looseWork, { mode: 0o755 });
     chmodSync(looseWork, 0o755);
     expect(() =>
-      createV1Reader({ limits: DEFAULT_LIMITS, v1Roots: [v1Root], workDir: looseWork }),
+      createV1Reader({
+        limits: DEFAULT_LIMITS,
+        v1Roots: [v1Root],
+        workDir: looseWork,
+        v2DataDir: defaultV2Dir,
+        ownerConfigDir: null,
+      }),
     ).toThrow(/owner_only/);
 
     const subRoot = join(tmp.dir, 'work-overlap-v1');
@@ -1730,12 +1740,49 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     mkdirSync(insideV1, { recursive: true, mode: 0o700 });
     chmodSync(insideV1, 0o700);
     expect(() =>
-      createV1Reader({ limits: DEFAULT_LIMITS, v1Roots: [subRoot], workDir: insideV1 }),
+      createV1Reader({
+        limits: DEFAULT_LIMITS,
+        v1Roots: [subRoot],
+        workDir: insideV1,
+        v2DataDir: defaultV2Dir,
+        ownerConfigDir: null,
+      }),
     ).toThrow(/overlaps_v1_root/);
 
-    const impossibleBytes = Number.MAX_SAFE_INTEGER;
-    expect(() => assertStageSpace(sharedWorkDir, impossibleBytes)).toThrow(
-      new RegExp(`${impossibleBytes}`),
+    const sparseRoot = join(tmp.dir, 'sparse-wal-root');
+    const sparseDb = join(sparseRoot, 'sources', 'local.files', '1', 'stores', 'internal.sqlite');
+    const s1 = storeItemAndChunk({
+      pk: 1,
+      provider: 'local_files',
+      account: 'acct-1',
+      conv: 'c-sparse',
+      id: 'sparse-1',
+      title: 'sparse.txt',
+      locator: '/sparse.txt',
+      body: 'initial',
+      trust: V1_TRUST[V1_DOMAINS.internal],
+    });
+    const s2 = storeItemAndChunk({
+      pk: 2,
+      provider: 'local_files',
+      account: 'acct-1',
+      conv: 'c-sparse',
+      id: 'sparse-2',
+      title: 'sparse2.txt',
+      locator: '/sparse2.txt',
+      body: 'pending',
+      trust: V1_TRUST[V1_DOMAINS.internal],
+    });
+    const walFiles = writeV1WalSnapshot(
+      sparseDb,
+      { sync_runs: s1.sync_runs, items: s1.items, chunks: s1.chunks },
+      { sync_runs: s2.sync_runs, items: s2.items, chunks: s2.chunks },
+    );
+    const impossibleBytes = 1_000_000_000_000_000; // number-ok: 1 PB sparse WAL size
+    truncateSync(walFiles.walPath, impossibleBytes);
+    const expectedNeeded = statSync(walFiles.dbPath).size + statSync(walFiles.walPath).size;
+    expect(() => [...readViaDoor(sparseRoot, sharedWorkDir).batches()]).toThrow(
+      new RegExp(`v1_stage_insufficient_space.*${expectedNeeded}`),
     );
   });
 });

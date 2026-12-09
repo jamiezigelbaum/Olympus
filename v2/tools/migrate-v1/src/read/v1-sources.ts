@@ -121,11 +121,11 @@ export function discoverV1TierSets(
   const dataDir = resolved.primaryRoot;
   const safeDir = (p: string): string | null => {
     if (!existsSync(p)) return null;
-    const r = resolveV1PathInRoots(p, ctx.roots);
+    const r = resolveV1PathInRoots(p, ctx.places.readRoots);
     return statSync(r).isDirectory() ? r : null;
   };
   const safeFile = (p: string): string | null =>
-    existsSync(p) ? resolveV1PathInRoots(p, ctx.roots) : null;
+    existsSync(p) ? resolveV1PathInRoots(p, ctx.places.readRoots) : null;
 
   const byKey = new Map<
     string,

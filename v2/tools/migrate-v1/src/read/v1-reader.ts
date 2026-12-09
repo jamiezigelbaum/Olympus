@@ -1,40 +1,43 @@
 // One shared strictly read-only streaming reader for all ten v1 sources (Plan 12, R24a-e, P15).
 // Wall 1: hands every record for an item (unfiltered) to resolveV1ItemLevel; Secret items cross as
 //         one minimal 4-key shape built directly (names_releasable is never read).
-// Wall 2: every side table joins through buildV1JoinKey / joinKey.
-// Wall 3: roots are resolved once at createV1Reader into frozen real-path strings.
-// Wall 4: createV1Reader(deps) is the single door with required limits, v1Roots, and workDir.
+// Wall 2: every side table joins through buildV1JoinKey / joinKey (including copy version).
+// Wall 3 & 5: roots and the reader's tagged stage dir are frozen values; v2DataDir is required.
+// Wall 4: createV1Reader(deps) is the single door with zero defaults.
+// Wall 6: settings files are read across all locations with conflict stop and entry counting.
+// Wall 7: folder sync mode comes from settings alone; file state comes from one pure table.
 
-import { basename, dirname } from 'node:path';
+import { dirname } from 'node:path';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
-  type ConversationKind,
   type ExtractStatus,
-  type IdentityKind,
   type Level,
   type Limits,
   type MediaKind,
   type NormalizedConversation,
   type NormalizedFolder,
   type NormalizedItem,
-  type NormalizedSenderFact,
   type SyncMode,
   type TierSource,
 } from '@olympus/memory-core';
 import {
   matchingOwnerRules,
   openV1ExtractionReader,
-  readV1FileSourceScopes,
   readV1ManualChoiceRules,
-  readV1OwnerRules,
   readV1People,
   readV1XReconcileFolders,
-  type MigratedOwnerRule,
   type MigratedPeopleData,
   type V1ExtractionReader,
-  type V1FileSourceScopes,
 } from './v1-aux.ts';
+import {
+  makeEmptyFileStateCounts,
+  resolveV1FileState,
+  resolveV1FolderMode,
+  resolveV1FolderModeMatch,
+  type V1FileStateCount,
+  type V1FileStateId,
+} from './v1-file-state.ts';
 import {
   V1_LEVEL_PLACES,
   resolveV1ItemLevel,
@@ -42,16 +45,30 @@ import {
   type V1LevelRecord,
   type V1ResolvedLevel,
 } from './v1-levels.ts';
-import { collectItemLevelRecords, parseJsonArr } from './v1-records.ts';
+import {
+  buildMigratedChunks,
+  buildSecretItem,
+  buildSenderFact,
+  choosePrimaryCopy,
+  collectItemLevelRecords,
+  collectSubjectKeys,
+  inferConvKind,
+  parseJsonArr,
+  parseMs,
+  type MigratedChunk,
+  type MigratedSecretItem,
+} from './v1-records.ts';
+import {
+  loadV1Settings,
+  type MigratedOwnerRule,
+  type V1EntryOutcomeCount,
+  type V1FolderModeSettings,
+  type V1IgnoredSettingsCopy,
+} from './v1-settings.ts';
 import {
   joinKey,
   openV1TierSetSession,
   v1SubjectKey,
-  type LedgerRow,
-  type RawChunk,
-  type SecretLocRow,
-  type StoreCopy,
-  type TierCopyRow,
   type WindowVerdictRow,
 } from './v1-sidecars.ts';
 import {
@@ -71,18 +88,7 @@ import {
   type V1StagedStoreReport,
 } from './v1-sql.ts';
 
-export interface MigratedChunk {
-  readonly chunk_index: number;
-  readonly start_char: number;
-  readonly end_char: number;
-  readonly text: string;
-  readonly text_hash: string;
-  readonly media_path: string | null;
-  readonly media_sha256: string | null;
-  readonly embedding: Uint8Array | null;
-  readonly embedding_model: string | null;
-  readonly embedding_dim: number | null;
-}
+export type { MigratedChunk, MigratedSecretItem } from './v1-records.ts';
 export interface V1ItemParityFact {
   readonly v1_source_id: string;
   readonly v1_provider: string;
@@ -100,12 +106,6 @@ export interface MigratedItemSettlement {
   readonly chunks: readonly MigratedChunk[];
   readonly level_records: readonly V1LevelRecord[];
   readonly v1_parity: V1ItemParityFact;
-}
-export interface MigratedSecretItem {
-  readonly external_id: string;
-  readonly part: string;
-  readonly authored_at: number | null;
-  readonly saved_at: number;
 }
 export type MigratedItem = Omit<NormalizedItem, 'media_kind'> & {
   readonly media_kind?: MediaKind;
@@ -139,6 +139,10 @@ export interface V1ReadReport {
   readonly levelRecordCounts: Record<V1LevelPlaceId, V1LevelPlaceCount>;
   readonly ownerRuleIdsRead: readonly string[];
   readonly ownerRuleIdsYielded: readonly string[];
+  readonly settingsEntryCounts: Readonly<Record<string, V1EntryOutcomeCount>>;
+  readonly ignoredSettingsCopies: readonly V1IgnoredSettingsCopy[];
+  readonly manualChoiceCounts: V1EntryOutcomeCount;
+  readonly fileStateCounts: Record<V1FileStateId, V1FileStateCount>;
   readonly stagedStores: readonly V1StagedStoreReport[];
   readonly removedStagedCopies: readonly string[];
   secretFromOlderCopyCount: number;
@@ -151,7 +155,7 @@ export interface ReadV1Options {
   readonly compatibleEmbeddingModels?: ReadonlySet<string>;
   readonly batchSize?: number;
   readonly v1Sources?: readonly string[];
-  readonly ownerConfigDir?: string;
+  readonly ownerConfigDir?: string | null;
   readonly homeDir?: string;
   readonly whatsappStateDir?: string;
   readonly v2DataDir?: string;
@@ -161,7 +165,8 @@ export interface V1ReaderDeps {
   readonly limits: Limits;
   readonly v1Roots: readonly string[];
   readonly workDir: string;
-  readonly v2DataDir?: string;
+  readonly v2DataDir: string;
+  readonly ownerConfigDir: string | null;
 }
 export interface V1DataRootSnapshot {
   readonly roots: readonly string[];
@@ -180,131 +185,12 @@ export interface V1Reader {
   ): Generator<MigratedSourceBatch, void, void>;
 }
 
-const DOMAIN_RANK: Readonly<Record<V1TrustDomainName, number>> = {
-  public_safe: 0,
-  internal: 1,
-  secure_local: 2,
-};
 const FAILED_EXTRACT_STATUSES = new Set(['failed', 'failed_terminal', 'failed_retryable']);
-
-const parseMs = (iso: string | null): number | null => {
-  if (!iso) return null;
-  const n = Date.parse(iso);
-  return Number.isFinite(n) ? n : null;
-};
-
-/** Sole constructor for a Secret item: names only the four fields allowed to cross (Wall 1). */
-function buildSecretItem(params: {
-  readonly externalId: string;
-  readonly part: string;
-  readonly authoredAt: number | null;
-  readonly savedAt: number;
-}): MigratedSecretItem {
-  return {
-    external_id: params.externalId,
-    part: params.part,
-    authored_at: params.authoredAt,
-    saved_at: params.savedAt,
-  };
-}
 
 function makeEmptyLevelRecordCounts(): Record<V1LevelPlaceId, V1LevelPlaceCount> {
   const out = {} as Record<V1LevelPlaceId, V1LevelPlaceCount>;
   for (const spec of V1_LEVEL_PLACES) out[spec.id] = { recordsRead: 0, recordsHandedOff: 0 };
   return out;
-}
-
-function buildSenderFact(
-  senderId: string | null,
-  senderLabel: string | null,
-  isOwner: number | null,
-): NormalizedSenderFact | null {
-  if (!senderId && !senderLabel && isOwner === null) return null;
-  const raw = senderId?.trim() || senderLabel?.trim() || '';
-  if (!raw) return { identities: [], is_from_me: isOwner === 1 };
-  let kind: IdentityKind = 'provider_id';
-  let value = raw;
-  if (raw.endsWith('@lid')) kind = 'whatsapp_lid';
-  else if (raw.endsWith('@s.whatsapp.net')) {
-    kind = 'phone';
-    value = `+${raw.slice(0, -'@s.whatsapp.net'.length)}`;
-  } else if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
-    kind = 'email';
-    value = raw.toLowerCase();
-  } else if (raw.startsWith('@')) {
-    kind = 'handle';
-    value = raw.slice(1).toLowerCase();
-  }
-  const identity = {
-    kind,
-    value_norm: value,
-    display_name: senderLabel ?? null,
-    name_source: senderLabel ? ('profile' as const) : ('raw' as const),
-  };
-  return { identities: [identity], is_from_me: isOwner === 1 };
-}
-
-function buildMigratedChunks(chunks: readonly RawChunk[]): MigratedChunk[] {
-  const out: MigratedChunk[] = [];
-  let off = 0;
-  for (const c of chunks) {
-    const mediaPath = c.media_sha256
-      ? `${c.media_sha256.toLowerCase()}.jpg`
-      : c.media_path
-        ? basename(c.media_path)
-        : null;
-    out.push({
-      chunk_index: c.chunk_index,
-      start_char: off,
-      end_char: off + c.bounded_text.length,
-      text: c.bounded_text,
-      text_hash: c.content_hash,
-      media_path: mediaPath,
-      media_sha256: c.media_sha256,
-      embedding: c.embedding,
-      embedding_model: c.embedding_model,
-      embedding_dim: c.embedding_dim,
-    });
-    off += c.bounded_text.length;
-  }
-  return out;
-}
-
-const inferConvKind = (id: string, fallback: ConversationKind): ConversationKind =>
-  id.endsWith('@g.us') ? 'group' : id.includes('topic') ? 'topic' : fallback;
-
-function collectSubjectKeys(
-  copies: readonly StoreCopy[],
-  ledgerRows: readonly LedgerRow[],
-  tierCopyRows: readonly TierCopyRow[],
-  secRows: readonly SecretLocRow[],
-): string[] {
-  const seen = new Set<string>();
-  for (const c of copies)
-    seen.add(v1SubjectKey(c.row.provider, c.row.account_scope, c.row.conv, c.row.provider_item_id));
-  for (const l of ledgerRows)
-    seen.add(
-      v1SubjectKey(l.provider, l.account_scope, l.conversation_key ?? '', l.provider_item_id),
-    );
-  for (const tc of tierCopyRows)
-    seen.add(
-      v1SubjectKey(tc.provider, tc.account_scope, tc.conversation_key ?? '', tc.provider_item_id),
-    );
-  for (const s of secRows)
-    seen.add(
-      v1SubjectKey(s.provider, s.account_scope, s.conversation_key ?? '', s.provider_item_id),
-    );
-  return [...seen];
-}
-
-function choosePrimaryCopy(copies: readonly StoreCopy[]): StoreCopy {
-  let best = copies[0]!;
-  for (let i = 1; i < copies.length; i += 1) {
-    const cand = copies[i]!;
-    const diff = DOMAIN_RANK[cand.domain] - DOMAIN_RANK[best.domain];
-    if (diff > 0 || (diff === 0 && best.chunks.length === 0 && cand.chunks.length > 0)) best = cand;
-  }
-  return best;
 }
 
 function noteReport(
@@ -369,7 +255,7 @@ interface BatchRunOpts {
 function* readTierSetBatches(
   set: V1TierSet,
   ownerRules: readonly MigratedOwnerRule[],
-  fileScopes: V1FileSourceScopes,
+  folderModeSettings: V1FolderModeSettings,
   extractionReader: V1ExtractionReader,
   report: V1ReadReport,
   opts: BatchRunOpts,
@@ -436,6 +322,7 @@ function* readTierSetBatches(
               extractions.hasAccountScope ? row.account_scope : '',
               row.provider,
               row.provider_item_id,
+              extractions.hasSourceVersion ? (row.source_version ?? '') : '',
             )
           : '';
         const ext = row ? (extractions.byKey.get(extKey) ?? null) : null;
@@ -517,45 +404,41 @@ function* readTierSetBatches(
           continue;
         }
 
-        const pathScope = fileScopes.matchPathScope(set.spec.v1SourceId, provider, locator);
-        const extFail = !isDel && ext !== null && FAILED_EXTRACT_STATUSES.has(ext.status);
-        const explicitNamesOnly =
+        const pathScope = resolveV1FolderModeMatch(
+          folderModeSettings,
+          set.spec.v1SourceId,
+          provider,
+          locator,
+        );
+        const underNamesOnly =
           pathScope?.syncMode === 'names_only' ||
           fKeys.some(
-            (fk) => fileScopes.folderSyncMode(set.spec.v1SourceId, provider, fk) === 'names_only',
+            (fk) =>
+              resolveV1FolderMode(folderModeSettings, set.spec.v1SourceId, provider, fk) ===
+              'names_only',
           );
-        const implicitNamesOnly =
-          !isDel &&
-          !extFail &&
-          rawBody.length === 0 &&
-          (isV1FileSource(set.spec.v1SourceId) || row?.family === 'file') &&
-          (ledgerRows.some((l) => l.content_read === 0) ||
-            row?.bytes_available === 0 ||
-            ext?.status === 'metadata_only' ||
-            ext?.policyDecision === 'metadata_only');
-        const isNamesOnly = !isDel && !extFail && (explicitNamesOnly || implicitNamesOnly);
+        const extFail = !isDel && ext !== null && FAILED_EXTRACT_STATUSES.has(ext.status);
+        const neverRead =
+          ledgerRows.some((l) => l.content_read === 0) ||
+          row?.bytes_available === 0 ||
+          ext?.status === 'metadata_only' ||
+          ext?.policyDecision === 'metadata_only';
 
         const outFolders = [...new Set([...fKeys, ...labels])];
-        if (isNamesOnly && fKeys.length === 0) {
+        if (!isDel && underNamesOnly && fKeys.length === 0) {
           const fallbackFolder =
             pathScope?.key ??
             (locator && dirname(locator) !== '.' ? dirname(locator) : 'names-only');
           if (!outFolders.includes(fallbackFolder)) outFolders.unshift(fallbackFolder);
         }
-        const namesOnlyFolderSet = new Set<string>(
-          isNamesOnly ? (fKeys.length > 0 ? fKeys : outFolders.slice(0, 1)) : [],
-        );
         for (const fid of outFolders) {
-          const explicitMode = fileScopes.folderSyncMode(set.spec.v1SourceId, provider, fid);
-          const syncMode: SyncMode | null =
-            explicitMode ?? (namesOnlyFolderSet.has(fid) ? 'names_only' : null);
-          const existing = buf.folders.get(fid);
-          if (existing) {
-            if (syncMode === 'names_only' && existing.sync_mode !== 'names_only') {
-              buf.folders.set(fid, { ...existing, sync_mode: 'names_only' });
-            }
-            continue;
-          }
+          if (buf.folders.has(fid)) continue;
+          const syncMode = resolveV1FolderMode(
+            folderModeSettings,
+            set.spec.v1SourceId,
+            provider,
+            fid,
+          );
           const fk = joinKey(xFolderNames.hasAccountId ? accountExternalId : '', 'x', fid);
           buf.folders.set(fid, {
             external_id: fid,
@@ -572,15 +455,27 @@ function* readTierSetBatches(
           });
         }
 
-        const dropBody = !row || isDel || isNamesOnly;
-        const bodyText = dropBody || extFail ? null : rawBody.length > 0 ? rawBody : null;
-        const extractStatus: ExtractStatus = dropBody
-          ? 'skipped'
-          : extFail
-            ? 'failed'
-            : bodyText !== null
-              ? 'ready'
-              : 'skipped';
+        let bodyText: string | null = null;
+        let extractStatus: ExtractStatus = 'skipped';
+        let extractError: string | null = null;
+        let outChunks: MigratedChunk[] = [];
+        if (row && !isDel) {
+          const fileState = resolveV1FileState({
+            underNamesOnly,
+            hasText: rawBody.length > 0,
+            hasFailedExtract: extFail,
+            neverRead,
+          });
+          if (isV1FileSource(set.spec.v1SourceId) || row.family === 'file') {
+            report.fileStateCounts[fileState.id].count += 1;
+            report.fileStateCounts[fileState.id].ids.push(itemId);
+          }
+          bodyText = fileState.keepText ? rawBody : null;
+          extractStatus = fileState.extractStatus;
+          extractError = fileState.keepError ? (ext?.error ?? 'extract_failed') : null;
+          outChunks = fileState.keepText ? buildMigratedChunks(chosenChunks) : [];
+        }
+
         buf.items.push({
           part,
           external_id: itemId,
@@ -607,8 +502,8 @@ function* readTierSetBatches(
           rejudge_pending: !isDel && resolved.rejudgePending,
           secret_tombstone: false,
           extract_status: extractStatus,
-          extract_error: extFail ? (ext?.error ?? 'extract_failed') : null,
-          chunks: !dropBody && !extFail ? buildMigratedChunks(chosenChunks) : [],
+          extract_error: extractError,
+          chunks: outChunks,
           level_records: levelRecords,
           v1_parity: {
             v1_source_id: set.spec.v1SourceId,
@@ -644,14 +539,31 @@ function validateLimits(limits: unknown): Limits {
 /** Sole factory for the v1 read-only migrator reader (Wall 4: one door, zero defaults). */
 export function createV1Reader(deps: V1ReaderDeps): V1Reader {
   if (!deps || typeof deps !== 'object') {
-    throw new Error('v1_deps_required: createV1Reader requires { limits, v1Roots, workDir }');
+    throw new Error(
+      'v1_deps_required: createV1Reader requires { limits, v1Roots, workDir, v2DataDir, ownerConfigDir }',
+    );
   }
   const limits = validateLimits(deps.limits);
   if (!Array.isArray(deps.v1Roots)) {
     throw new Error('v1_roots_required: createV1Reader requires v1Roots: readonly string[]');
   }
-  const frozenRootSet = resolveV1RootSet(deps.v1Roots, { v2DataDir: deps.v2DataDir });
-  const { workDir, removedStagedCopies } = prepareV1WorkDir(
+  if (typeof deps.v2DataDir !== 'string' || !deps.v2DataDir.trim()) {
+    throw new Error('v1_v2_data_dir_required: createV1Reader requires a non-empty v2DataDir path');
+  }
+  if (
+    deps.ownerConfigDir !== null &&
+    (typeof deps.ownerConfigDir !== 'string' || !deps.ownerConfigDir.trim())
+  ) {
+    throw new Error(
+      'v1_owner_config_dir_required: createV1Reader requires ownerConfigDir (a non-empty path or null)',
+    );
+  }
+
+  const frozenRootSet = resolveV1RootSet(deps.v1Roots, deps.v2DataDir);
+  if (deps.ownerConfigDir !== null && frozenRootSet.roots.length > 0) {
+    resolveV1PathInRoots(deps.ownerConfigDir, frozenRootSet.roots);
+  }
+  const { places, removedStagedCopies } = prepareV1WorkDir(
     deps.workDir,
     frozenRootSet.roots,
     deps.v2DataDir,
@@ -673,7 +585,9 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
       }
     }
     const batchSize = options.batchSize ?? maxBatch;
-    assertNoV2Overlap(frozenRootSet.roots, workDir, options.v2DataDir ?? deps.v2DataDir);
+    if (options.v2DataDir !== undefined) {
+      assertNoV2Overlap(frozenRootSet.roots, [places.writeStageDir], options.v2DataDir);
+    }
 
     const primaryRoot = resolveV1PathInRoots(dataDir, frozenRootSet.roots);
     const resolvedRoots: V1ResolvedRoots =
@@ -689,36 +603,40 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
 
     const stagedStores: V1StagedStoreReport[] = [];
     const ctx: V1ReadContext = {
-      roots: frozenRootSet.roots,
-      workDir,
+      places,
       onReadPath: options.onReadPath,
       stagedStores,
       stagedSeen: new Set(),
     };
 
     const filter = options.v1Sources ? new Set(options.v1Sources) : null;
-    const fileRules = readV1OwnerRules(resolvedRoots, ctx, {
-      ownerConfigDir: options.ownerConfigDir,
-      homeDir: options.homeDir,
-    });
-    const fileScopes = readV1FileSourceScopes(resolvedRoots, ctx, {
-      ownerConfigDir: options.ownerConfigDir,
+    const effectiveOwnerConfigDir =
+      options.ownerConfigDir !== undefined ? options.ownerConfigDir : deps.ownerConfigDir;
+    const settings = loadV1Settings(resolvedRoots, ctx, {
+      ownerConfigDir: effectiveOwnerConfigDir,
       homeDir: options.homeDir,
     });
     const people = readV1People(resolvedRoots, ctx);
     const tierSets = discoverV1TierSets(resolvedRoots, ctx, {
       whatsappStateDir: options.whatsappStateDir,
     }).filter((s) => !filter || filter.has(s.spec.v1SourceId));
-    const manualRules = readV1ManualChoiceRules(tierSets, ctx);
-    const ownerRules = [...fileRules, ...manualRules];
+    const { rules: manualRules, counts: manualChoiceCounts } = readV1ManualChoiceRules(
+      tierSets,
+      ctx,
+    );
+    const ownerRules = [...settings.ownerRules, ...manualRules];
     const ownerRuleIds = ownerRules.map((r) => r.ruleInput.id ?? r.id);
 
     const report: V1ReadReport = {
-      roots: resolvedRoots.roots,
-      skippedRoots: resolvedRoots.skippedRoots,
+      roots: frozenRootSet.roots,
+      skippedRoots: frozenRootSet.skippedRoots,
       levelRecordCounts: makeEmptyLevelRecordCounts(),
       ownerRuleIdsRead: ownerRuleIds,
       ownerRuleIdsYielded: [...ownerRuleIds],
+      settingsEntryCounts: settings.settingsEntryCounts,
+      ignoredSettingsCopies: settings.ignoredSettingsCopies,
+      manualChoiceCounts,
+      fileStateCounts: makeEmptyFileStateCounts(),
       stagedStores,
       removedStagedCopies: [...removedStagedCopies],
       secretFromOlderCopyCount: 0,
@@ -734,8 +652,8 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
     };
 
     return {
-      roots: resolvedRoots.roots,
-      skippedRoots: resolvedRoots.skippedRoots,
+      roots: frozenRootSet.roots,
+      skippedRoots: frozenRootSet.skippedRoots,
       report,
       ownerRules,
       people,
@@ -744,7 +662,14 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
         const extractionReader = openV1ExtractionReader(resolvedRoots, ctx);
         try {
           for (const set of tierSets) {
-            yield* readTierSetBatches(set, ownerRules, fileScopes, extractionReader, report, opts);
+            yield* readTierSetBatches(
+              set,
+              ownerRules,
+              settings.folderModeSettings,
+              extractionReader,
+              report,
+              opts,
+            );
           }
         } finally {
           extractionReader.close();
