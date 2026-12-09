@@ -1,16 +1,18 @@
-// Verb 2: `read` — item_ids, exact character-offset spans, conversation windows, and filtered reads
-// (Plan 5.1, 11.9, R2, R18, R19, R42, freeze review L, Amendments 4 & 14).
+// Verb 2: `read` — item_ids, exact character-offset spans, conversation windows, filtered reads,
+// and Amendment 24 B probe resolution (Plan 5.1, 11.9, R2, R18, R19, R42, freeze review L, A4, A14, A24).
 
 import type { ItemAttachmentInfo, ScopedItem } from '../contracts/store.ts';
 import type { VerbsDeps } from '../contracts/verbs.ts';
 import {
   LEVEL_PRIVATE,
+  secureUnitKey,
   type FormattedMessage,
   type ListSort,
   type ReadInput,
   type ReadItemPayload,
   type ReadResult,
   type ReadScope,
+  type SecureUnitRef,
 } from '../types.ts';
 import { toFormattedMessage } from './format.ts';
 import {
@@ -18,7 +20,6 @@ import {
   baseItemMeta,
   clampLimit,
   isNamesOnlyItem,
-  loadNamesOnlyFolders,
   prepareFilter,
 } from './shared.ts';
 
@@ -32,18 +33,43 @@ interface MsgState {
 const exactUrl = (id: string, s?: number, e?: number): string =>
   `/items/${encodeURIComponent(id)}${s !== undefined && e !== undefined ? `?start=${s}&end=${e}` : ''}`;
 
+function buildProbeResult(rows: readonly ScopedItem[]): ReadResult {
+  const seen = new Set<string>();
+  const secureUnits: SecureUnitRef[] = [];
+  let omittedSecure = 0;
+  for (const row of rows) {
+    if (!row.content_withheld && row.tier <= LEVEL_PRIVATE) continue;
+    omittedSecure += 1;
+    const unit = secureUnitKey({ id: row.id, conversation_id: row.conversation_id });
+    if (seen.has(unit)) continue;
+    seen.add(unit);
+    const isChat = row.conversation_id !== null && row.conversation_id.length > 0;
+    secureUnits.push({ unit, title: isChat ? row.conversation_title : row.title });
+  }
+  return { items: [], omitted_secure_count: omittedSecure, secure_units: secureUnits };
+}
+
+interface PayloadSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly total: number;
+  readonly heading: string | null;
+  readonly spanUrl?: boolean;
+}
+
 function buildPayload(
   item: ScopedItem,
   att: ItemAttachmentInfo | undefined,
   text: string | null,
-  start: number,
-  end: number,
-  total: number,
-  heading: string | null,
   maxChars: number,
+  span?: PayloadSpan,
   isNamesOnly = false,
-  spanUrl = false,
 ): ReadItemPayload {
+  const len = text?.length ?? 0;
+  const start = span?.start ?? 0;
+  const end = span?.end ?? len;
+  const total = span?.total ?? len;
+  const heading = span?.heading ?? null;
   const trunc = !item.content_withheld && !isNamesOnly && text !== null && text.length > maxChars;
   const omitted: ReadItemPayload['omitted_reason'] = item.content_withheld
     ? 'secure_withheld'
@@ -68,7 +94,7 @@ function buildPayload(
     heading: blank ? null : heading,
     ...(omitted ? { omitted_reason: omitted } : {}),
     ...(trunc
-      ? { exact_text_url: spanUrl ? exactUrl(item.id, start, end) : exactUrl(item.id) }
+      ? { exact_text_url: span?.spanUrl ? exactUrl(item.id, start, end) : exactUrl(item.id) }
       : {}),
   };
 }
@@ -85,7 +111,7 @@ async function appendMessages(
     const len = !item.content_withheld && item.body_text ? item.body_text.length : 0;
     if (len > maxChars && state.messages.length + state.truncated.length === 0) {
       const att = (await deps.store.getItemAttachments(scope, [item.id])).get(item.id);
-      state.truncated.push(buildPayload(item, att, item.body_text, 0, len, len, null, maxChars));
+      state.truncated.push(buildPayload(item, att, item.body_text, maxChars));
       return { kept: kept + 1, stopped: true };
     }
     if (len > 0 && state.usedChars + len > maxChars) return { kept, stopped: true };
@@ -102,18 +128,17 @@ async function executeSpanRead(
   scope: ReadScope,
   span: NonNullable<ReadInput['span']>,
   deps: VerbsDeps,
+  probe: boolean,
 ): Promise<ReadResult> {
-  const [item, attMap, namesOnly] = await Promise.all([
-    deps.store.getItem(scope, span.item_id),
-    deps.store.getItemAttachments(scope, [span.item_id]),
-    loadNamesOnlyFolders(scope, deps),
-  ]);
+  const item = await deps.store.getItem(scope, span.item_id);
+  if (probe) return buildProbeResult(item ? [item] : []);
   if (!item) return { items: [], omitted_secure_count: 0 };
-  const isNames = isNamesOnlyItem(item, namesOnly);
+  const att = (await deps.store.getItemAttachments(scope, [span.item_id])).get(item.id);
+  const isNames = isNamesOnlyItem(item);
   const maxChars = deps.limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
   if (item.content_withheld || isNames || item.body_text === null) {
     return {
-      items: [buildPayload(item, attMap.get(item.id), null, 0, 0, 0, null, maxChars, isNames)],
+      items: [buildPayload(item, att, null, maxChars, undefined, isNames)],
       omitted_secure_count: item.content_withheld ? 1 : 0,
     };
   }
@@ -145,134 +170,114 @@ async function executeSpanRead(
       end = next >= 0 ? next : body.length;
     }
   }
-  const p = buildPayload(
-    item,
-    attMap.get(item.id),
-    body.slice(start, end),
+  const payload = buildPayload(item, att, body.slice(start, end), maxChars, {
     start,
     end,
-    body.length,
+    total: body.length,
     heading,
-    maxChars,
-    false,
-    true,
-  );
-  return { items: [p], omitted_secure_count: 0 };
+    spanUrl: true,
+  });
+  return { items: [payload], omitted_secure_count: 0 };
 }
+
+const msgResult = (state: MsgState, nextCursor?: string | null): ReadResult => ({
+  items: state.truncated,
+  messages: state.messages,
+  ...(nextCursor ? { next_cursor: nextCursor } : {}),
+  omitted_secure_count: state.omittedSecure,
+});
 
 export async function executeRead(
   scope: ReadScope,
   input: ReadInput,
   deps: VerbsDeps,
   signal?: AbortSignal,
+  probe = false,
 ): Promise<ReadResult> {
-  if (input.span) return executeSpanRead(scope, input.span, deps);
-
-  if (input.filter) {
-    const prep = await prepareFilter(scope, input.filter, deps, {
-      resolveConversation: true,
-      signal,
-    });
-    if (prep.unresolved) {
-      if (prep.unresolved.length > 1) throw new Error('Ambiguous conversation_query in read');
-      return attachFreshness({ items: [], messages: [], omitted_secure_count: 0 }, prep.freshness);
-    }
-    const target = clampLimit(
+  if (input.span) return executeSpanRead(scope, input.span, deps, probe);
+  const windowLimit = () =>
+    clampLimit(
       input.last_n,
       deps.limits.READ_DEFAULT_WINDOW_MESSAGES,
       deps.limits.READ_MAX_WINDOW_MESSAGES,
     );
+
+  if (input.filter) {
+    const prep = await prepareFilter(scope, input.filter, deps, { skipFreshness: probe, signal });
+    if (prep.unresolved) {
+      if (prep.unresolved.length > 1) throw new Error('Ambiguous name filter in read');
+      return probe
+        ? buildProbeResult([])
+        : attachFreshness({ items: [], messages: [], omitted_secure_count: 0 }, prep.freshness);
+    }
+    const target = windowLimit();
     const sort: ListSort = input.order === 'oldest_first' ? 'oldest_authored' : 'newest_authored';
+    const probeRows: ScopedItem[] = [];
     const state: MsgState = { messages: [], truncated: [], usedChars: 0, omittedSecure: 0 };
     let cursor = input.cursor;
     let nextCursor: string | null = null;
-    while (state.messages.length + state.truncated.length < target) {
-      const lim = Math.min(
-        target - state.messages.length - state.truncated.length,
-        deps.limits.LIST_MAX_LIMIT,
-      );
-      const page = await deps.store.listItems(scope, {
-        filter: prep.filter,
-        sort,
-        limit: lim,
-        cursor,
-      });
+    while ((probe ? probeRows.length : state.messages.length + state.truncated.length) < target) {
+      const count = probe ? probeRows.length : state.messages.length + state.truncated.length;
+      const fetchPage = (limit: number) =>
+        deps.store.listItems(scope, { filter: prep.filter, sort, limit, cursor });
+      const page = await fetchPage(Math.min(target - count, deps.limits.LIST_MAX_LIMIT));
       if (page.items.length === 0) {
         nextCursor = null;
         break;
       }
-      const { kept, stopped } = await appendMessages(scope, page.items, state, deps);
-      if (stopped) {
-        nextCursor =
-          kept > 0 && kept < page.items.length
-            ? (
-                await deps.store.listItems(scope, {
-                  filter: prep.filter,
-                  sort,
-                  limit: kept,
-                  cursor,
-                })
-              ).next_cursor
-            : page.next_cursor;
-        break;
+      if (probe) {
+        probeRows.push(...page.items);
+      } else {
+        const { kept, stopped } = await appendMessages(scope, page.items, state, deps);
+        if (stopped) {
+          nextCursor =
+            kept > 0 && kept < page.items.length
+              ? (await fetchPage(kept)).next_cursor
+              : page.next_cursor;
+          break;
+        }
       }
       nextCursor = page.next_cursor;
       cursor = page.next_cursor ?? undefined;
       if (!page.next_cursor) break;
     }
-    return attachFreshness(
-      {
-        items: state.truncated,
-        messages: state.messages,
-        ...(nextCursor ? { next_cursor: nextCursor } : {}),
-        omitted_secure_count: state.omittedSecure,
-      },
-      prep.freshness,
-    );
+    if (probe) return buildProbeResult(probeRows);
+    return attachFreshness(msgResult(state, nextCursor), prep.freshness);
   }
 
   if (input.conversation_id) {
-    const prep = await prepareFilter(scope, { conversation_id: input.conversation_id }, deps, {
-      resolveConversation: false,
-      signal,
-    });
-    const lim = clampLimit(
-      input.last_n,
-      deps.limits.READ_DEFAULT_WINDOW_MESSAGES,
-      deps.limits.READ_MAX_WINDOW_MESSAGES,
+    const prep = probe
+      ? undefined
+      : await prepareFilter(scope, { conversation_id: input.conversation_id }, deps, { signal });
+    const rows = await deps.store.getConversationWindow(
+      scope,
+      input.conversation_id,
+      windowLimit(),
     );
-    const rows = await deps.store.getConversationWindow(scope, input.conversation_id, lim);
+    if (probe) return buildProbeResult(rows);
     const state: MsgState = { messages: [], truncated: [], usedChars: 0, omittedSecure: 0 };
     await appendMessages(scope, rows, state, deps);
-    return attachFreshness(
-      {
-        items: state.truncated,
-        messages: state.messages,
-        omitted_secure_count: state.omittedSecure,
-      },
-      prep.freshness,
-    );
+    return attachFreshness(msgResult(state), prep?.freshness);
   }
 
   const ids = input.item_ids ?? [];
-  if (ids.length === 0) return { items: [], omitted_secure_count: 0 };
+  if (ids.length === 0) {
+    return probe ? buildProbeResult([]) : { items: [], omitted_secure_count: 0 };
+  }
   if (ids.length > deps.limits.READ_MAX_ITEMS) {
     throw new RangeError(`Too many item_ids (${ids.length}); max is ${deps.limits.READ_MAX_ITEMS}`);
   }
-  const [items, attMap, namesOnly] = await Promise.all([
-    deps.store.getItems(scope, ids),
-    deps.store.getItemAttachments(scope, ids),
-    loadNamesOnlyFolders(scope, deps),
-  ]);
+  const items = await deps.store.getItems(scope, ids);
+  if (probe) return buildProbeResult(items);
+  const attMap = await deps.store.getItemAttachments(scope, ids);
   let remaining = deps.limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
   let omittedSecure = 0;
   const payloads: ReadItemPayload[] = [];
   for (const item of items) {
     if (item.content_withheld) omittedSecure += 1;
-    const isNames = isNamesOnlyItem(item, namesOnly);
+    const isNames = isNamesOnlyItem(item);
     const body = item.content_withheld || isNames ? null : item.body_text;
-    const len = body?.length ?? 0;
-    const p = buildPayload(item, attMap.get(item.id), body, 0, len, len, null, remaining, isNames);
+    const p = buildPayload(item, attMap.get(item.id), body, remaining, undefined, isNames);
     if (p.verbatim && p.text) remaining -= p.text.length;
     payloads.push(p);
   }

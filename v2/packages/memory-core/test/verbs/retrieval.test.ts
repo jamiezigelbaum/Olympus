@@ -195,6 +195,31 @@ describe('Retrieval, resolution, and freshness (real Store)', () => {
         });
         await settlePrivate(store, i3.item_id, 'hi3');
 
+        const body4 = 'Trip itinerary forwarded to Clara as recipient.';
+        const i4 = await store.upsertItem({
+          account_id: acct.id,
+          source: 'syn-on-ask',
+          external_id: 'it-4',
+          media_kind: 'email',
+          title: 'Shared Plan',
+          people: [{ person_id: clara.id, role: 'recipient' }],
+          body_text: body4,
+          body_hash: 'hi4',
+          saved_at: Date.UTC(2026, 6, 10),
+          extract_status: 'ready',
+          chunks: [
+            {
+              chunk_index: 0,
+              start_char: 0,
+              end_char: body4.length,
+              text: body4,
+              text_hash: 'hi4',
+              index_version: 'v1',
+            },
+          ],
+        });
+        await settlePrivate(store, i4.item_id, 'hi4');
+
         const scope = createPrivateReadScope('test-feat');
 
         // Interval-only source should NOT call requestFreshness.
@@ -220,19 +245,22 @@ describe('Retrieval, resolution, and freshness (real Store)', () => {
         expect(amb.items).toHaveLength(0);
         expect(amb.candidates?.map((c) => c.id).sort()).toEqual([dup1.id, dup2.id].sort());
 
-        // Rerank boosts BOOST_ME to rank 0; person filter tags sent_by, mentions, and possibly_about.
+        // Rerank boosts BOOST_ME to rank 0 across all matching items.
+        const reranked = await verbs.search(scope, { query: 'Trip itinerary' });
+        expect(reranked.status).toBe('done');
+        if (reranked.status !== 'done') return;
+        expect(reranked.hits[0]?.item_id).toBe(i2.item_id);
+
+        // Person filter is never dropped/widened; M1 tags are 'sent_by' or absent.
         const searched = await verbs.search(scope, {
           query: 'Trip itinerary',
           filter: { person: 'Clara Novak' },
         });
         expect(searched.status).toBe('done');
         if (searched.status !== 'done') return;
-        expect(searched.hits[0]?.item_id).toBe(i2.item_id);
+        expect(searched.hits.map((h) => h.item_id).sort()).toEqual([i1.item_id, i4.item_id].sort());
         expect(searched.hits.find((h) => h.item_id === i1.item_id)?.person_tag).toBe('sent_by');
-        expect(searched.hits.find((h) => h.item_id === i2.item_id)?.person_tag).toBe('mentions');
-        expect(searched.hits.find((h) => h.item_id === i3.item_id)?.person_tag).toBe(
-          'possibly_about',
-        );
+        expect(searched.hits.find((h) => h.item_id === i4.item_id)?.person_tag).toBeUndefined();
 
         // Unknown source rejected when connectorRegistry is provided.
         await expect(

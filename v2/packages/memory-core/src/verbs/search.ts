@@ -41,11 +41,10 @@ function buildFacets(
   folderIds: ReadonlyMap<string, string>,
   cap: number,
 ): SearchFacets {
-  const bySource = new Map<string, { label: string; count: number }>();
-  const byYear = new Map<string, { label: string; count: number }>();
-  const byPerson = new Map<string, { label: string; count: number }>();
-  const byFolder = new Map<string, { label: string; count: number }>();
-  const inc = (m: Map<string, { label: string; count: number }>, k: string, label: string) => {
+  type BucketMap = Map<string, { label: string; count: number }>;
+  const make = (): BucketMap => new Map();
+  const [bySource, byYear, byPerson, byFolder] = [make(), make(), make(), make()];
+  const inc = (m: BucketMap, k: string, label: string) => {
     const prev = m.get(k);
     if (prev) prev.count += 1;
     else m.set(k, { label, count: 1 });
@@ -61,9 +60,7 @@ function buildFacets(
       inc(byFolder, folderIds.get(`${it.account_id}:${fn}`) ?? fn, fn);
     }
   }
-  const toBuckets = (
-    m: Map<string, { label: string; count: number }>,
-  ): readonly SearchFacetBucket[] =>
+  const toBuckets = (m: BucketMap): readonly SearchFacetBucket[] =>
     [...m.entries()]
       .sort(([, a], [, b]) => b.count - a.count || a.label.localeCompare(b.label))
       .map(([key, v]) => ({ key, label: v.label, count: formatTotalMatching(v.count, cap) }));
@@ -108,10 +105,7 @@ export async function executeSearch(
   deps: VerbsDeps,
   signal?: AbortSignal,
 ): Promise<SearchResult> {
-  const prep = await prepareFilter(scope, input.filter, deps, {
-    resolveConversation: true,
-    signal,
-  });
+  const prep = await prepareFilter(scope, input.filter, deps, { signal });
   if (prep.unresolved) {
     return attachFreshness(
       {

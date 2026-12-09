@@ -2,6 +2,7 @@
 // opened via `openStore` with a fixed-answer fake `ModelRouter` (no live models).
 
 import { runVerbsConformance } from '../../conformance/verbs.ts';
+import { openStore } from '../../src/store/index.ts';
 import { LEVEL_PRIVATE } from '../../src/types.ts';
 import { createVerbs } from '../../src/verbs/index.ts';
 import {
@@ -188,6 +189,8 @@ runVerbsConformance(async (dir) => {
 
   return {
     verbs,
+    createVerbs,
+    makeStore: openStore,
     fixture: {
       privateItemId: privUp.item_id,
       privateCanary,

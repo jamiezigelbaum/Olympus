@@ -91,21 +91,8 @@ export function extractQueryTerms(query: string, maxTerms: number): string[] {
 export const attachFreshness = <T extends object>(res: T, freshness?: FreshnessReport): T =>
   freshness ? Object.assign({}, res, { freshness }) : res;
 
-export async function loadNamesOnlyFolders(
-  scope: ReadScope,
-  deps: VerbsDeps,
-): Promise<ReadonlySet<string>> {
-  const folders = await deps.store.listFolders(scope, { limit: deps.limits.LIST_MAX_LIMIT });
-  return new Set(
-    folders.filter((f) => f.sync_mode === 'names_only').map((f) => `${f.account_id}:${f.name}`),
-  );
-}
-
-export const isNamesOnlyItem = (item: ScopedItem, namesOnly: ReadonlySet<string>): boolean =>
-  !item.content_withheld &&
-  item.body_text === null &&
-  (item.extract_status === 'skipped' ||
-    item.folder_names.some((name) => namesOnly.has(`${item.account_id}:${name}`)));
+export const isNamesOnlyItem = (item: ScopedItem): boolean =>
+  !item.content_withheld && item.body_text === null && item.extract_status === 'skipped';
 
 export async function resolveNameCandidates(
   scope: ReadScope,
@@ -125,31 +112,31 @@ export async function resolveNameCandidates(
 
   if (kinds.includes('conversation') && !has('conversation')) {
     for (const c of await deps.store.listConversations(scope, { limit })) {
-      if (normalizeName(c.title).includes(qNorm)) {
-        byKey.set(`conversation:${c.conversation_id}`, {
-          kind: 'conversation',
-          id: c.conversation_id,
-          title: c.title,
-          source: c.source,
-          detail: c.kind,
-        });
-      }
+      if (!normalizeName(c.title).includes(qNorm)) continue;
+      byKey.set(`conversation:${c.conversation_id}`, {
+        kind: 'conversation',
+        id: c.conversation_id,
+        title: c.title,
+        source: c.source,
+        detail: c.kind,
+      });
     }
   }
   if (kinds.includes('folder') && !has('folder')) {
     for (const f of await deps.store.listFolders(scope, { limit })) {
       if (
-        normalizeName(f.name).includes(qNorm) ||
-        (f.path && normalizeName(f.path).includes(qNorm))
+        !normalizeName(f.name).includes(qNorm) &&
+        !(f.path && normalizeName(f.path).includes(qNorm))
       ) {
-        byKey.set(`folder:${f.folder_id}`, {
-          kind: 'folder',
-          id: f.folder_id,
-          title: f.name,
-          source: f.source,
-          detail: f.path ?? f.grouping_kind,
-        });
+        continue;
       }
+      byKey.set(`folder:${f.folder_id}`, {
+        kind: 'folder',
+        id: f.folder_id,
+        title: f.name,
+        source: f.source,
+        detail: f.path ?? f.grouping_kind,
+      });
     }
   }
   const rank = (title: string): number => {
@@ -161,11 +148,47 @@ export async function resolveNameCandidates(
     .slice(0, limit);
 }
 
+const toList = (v: string | readonly string[]): readonly string[] =>
+  typeof v === 'string' ? [v] : v;
+
+async function resolveSingleName(
+  scope: ReadScope,
+  query: string,
+  kind: 'conversation' | 'folder',
+  sourceFilter: ItemFilter['source'],
+  deps: VerbsDeps,
+): Promise<{ readonly id: string } | { readonly unresolved: readonly DisambiguationCandidate[] }> {
+  const trimmed = query.trim();
+  const candidates = await resolveNameCandidates(scope, trimmed, [kind], deps);
+  const sources = sourceFilter !== undefined ? new Set(toList(sourceFilter)) : null;
+  const scoped = sources
+    ? candidates.filter((c) => c.source === undefined || sources.has(c.source))
+    : candidates;
+  const qNorm = normalizeName(trimmed);
+  const exact = scoped.filter(
+    (c) =>
+      normalizeName(c.title) === qNorm ||
+      (kind === 'folder' && c.detail !== undefined && normalizeName(c.detail) === qNorm),
+  );
+  const winner =
+    exact.length === 1 && !exact[0]!.possibly_same
+      ? exact[0]!
+      : exact.length === 0 && scoped.length === 1 && !scoped[0]!.possibly_same
+        ? scoped[0]!
+        : null;
+  if (winner) return { id: winner.id };
+  if (kind === 'folder' && scoped.length === 0) {
+    const byId = await deps.store.listFolders(scope, { filter: { folder: trimmed }, limit: 1 });
+    if (byId[0]?.folder_id === trimmed) return { id: trimmed };
+  }
+  return { unresolved: exact.length > 1 ? exact : scoped };
+}
+
 export async function prepareFilter(
   scope: ReadScope,
   rawFilter: ItemFilter | undefined,
   deps: VerbsDeps,
-  opts: { readonly resolveConversation: boolean; readonly signal?: AbortSignal },
+  opts: { readonly skipFreshness?: boolean; readonly signal?: AbortSignal } = {},
 ): Promise<{
   readonly filter: ItemFilter | undefined;
   readonly freshness: FreshnessReport | undefined;
@@ -174,8 +197,7 @@ export async function prepareFilter(
   let filter: ItemFilter | undefined;
   if (rawFilter) {
     if (rawFilter.source !== undefined && deps.connectorRegistry) {
-      const list = Array.isArray(rawFilter.source) ? rawFilter.source : [rawFilter.source];
-      for (const src of list) {
+      for (const src of toList(rawFilter.source)) {
         if (!deps.connectorRegistry.find(src)) throw new Error(`Unknown source "${src}"`);
       }
     }
@@ -189,11 +211,11 @@ export async function prepareFilter(
   }
 
   let freshness: FreshnessReport | undefined;
-  if (deps.freshness) {
+  if (deps.freshness && !opts.skipFreshness) {
     const reg = deps.connectorRegistry;
     const descs = reg
       ? filter?.source !== undefined
-        ? (Array.isArray(filter.source) ? filter.source : [filter.source])
+        ? toList(filter.source)
             .map((id) => reg.find(id))
             .filter((d) => d !== undefined)
         : reg.descriptors
@@ -203,40 +225,33 @@ export async function prepareFilter(
       if (rep.sources.length > 0) {
         freshness = {
           all_fresh: Boolean(rep.all_fresh),
-          sources: rep.sources.map((s) => ({
-            source: s.source,
-            part: s.part,
-            account_id: s.account_id,
-            outcome: s.outcome,
-            items_emitted: s.items_emitted,
-            checked_at: s.checked_at,
-            ...(s.error !== undefined ? { error: s.error } : {}),
-          })),
+          sources: rep.sources.map((s) => ({ ...s })),
         };
       }
     }
   }
 
-  if (
-    opts.resolveConversation &&
-    filter?.conversation_query?.trim() &&
-    filter.conversation_id === undefined
-  ) {
-    const query = filter.conversation_query.trim();
-    const candidates = await resolveNameCandidates(scope, query, ['conversation'], deps);
-    const qNorm = normalizeName(query);
-    const exact = candidates.filter((c) => normalizeName(c.title) === qNorm);
-    const winner =
-      exact.length === 1 && !exact[0]!.possibly_same
-        ? exact[0]!
-        : exact.length === 0 && candidates.length === 1 && !candidates[0]!.possibly_same
-          ? candidates[0]!
-          : null;
-    if (!winner) {
-      return { filter, freshness, unresolved: exact.length > 1 ? exact : candidates };
+  if (filter?.conversation_query?.trim() && filter.conversation_id === undefined) {
+    const resolved = await resolveSingleName(
+      scope,
+      filter.conversation_query,
+      'conversation',
+      filter.source,
+      deps,
+    );
+    if ('unresolved' in resolved) {
+      return { filter, freshness, unresolved: resolved.unresolved };
     }
     const { conversation_query: _drop, ...rest } = filter;
-    filter = { ...rest, conversation_id: winner.id };
+    filter = { ...rest, conversation_id: resolved.id };
+  }
+
+  if (filter?.folder?.trim()) {
+    const resolved = await resolveSingleName(scope, filter.folder, 'folder', filter.source, deps);
+    if ('unresolved' in resolved) {
+      return { filter, freshness, unresolved: resolved.unresolved };
+    }
+    filter = { ...filter, folder: resolved.id };
   }
 
   return { filter, freshness };

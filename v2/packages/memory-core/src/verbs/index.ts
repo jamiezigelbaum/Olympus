@@ -10,6 +10,7 @@ import {
   type ItemCard,
   type ListInput,
   type ListResult,
+  type ReadInput,
   type ReadScope,
 } from '../types.ts';
 import { executeAnswer } from './answer.ts';
@@ -34,10 +35,7 @@ async function executeList(
   signal?: AbortSignal,
 ): Promise<ListResult> {
   const kind = input.kind ?? 'items';
-  const prep = await prepareFilter(scope, extractFilterFromListInput(input), deps, {
-    resolveConversation: kind !== 'conversations',
-    signal,
-  });
+  const prep = await prepareFilter(scope, extractFilterFromListInput(input), deps, { signal });
   const limit = clampLimit(input.limit, deps.limits.LIST_DEFAULT_LIMIT, deps.limits.LIST_MAX_LIMIT);
   const cap = deps.limits.TOTAL_MATCHING_CAP;
 
@@ -45,9 +43,11 @@ async function executeList(
     const empty =
       kind === 'items'
         ? { items: [] }
-        : kind === 'folders'
-          ? { folders: [] }
-          : { counts: [], exact_count: 0 };
+        : kind === 'conversations'
+          ? { conversations: [] }
+          : kind === 'folders'
+            ? { folders: [] }
+            : { counts: [], exact_count: 0 };
     return attachFreshness(
       { kind, ...empty, total_matching: 0, next_cursor: null, candidates: prep.unresolved },
       prep.freshness,
@@ -70,31 +70,11 @@ async function executeList(
   }
 
   if (kind === 'conversations') {
-    let convs = await deps.store.listConversations(scope, {
+    const convs = await deps.store.listConversations(scope, {
       filter: effective,
       limit,
       cursor: input.cursor,
     });
-    if (convs.length === 0 && effective.conversation_query?.trim()) {
-      const matched = await resolveNameCandidates(
-        scope,
-        effective.conversation_query,
-        ['conversation'],
-        deps,
-      );
-      if (matched.length > 0) {
-        convs = (
-          await Promise.all(
-            matched.slice(0, limit).map((m) =>
-              deps.store.listConversations(scope, {
-                filter: { ...effective, conversation_query: undefined, conversation_id: m.id },
-                limit: 1,
-              }),
-            ),
-          )
-        ).flat();
-      }
-    }
     return attachFreshness(
       {
         kind,
@@ -175,6 +155,9 @@ export const createVerbs: CreateVerbs = (deps: VerbsDeps): Verbs => {
     throw new Error('createVerbs requires deps.store, deps.models, and deps.limits');
   }
   const calls = createAsyncCallRegistry(deps.limits, deps.nowMs ?? (() => Date.now()));
+  const rejectProbe = (verb: string, options?: VerbCallOptions): void => {
+    if (options?.probe) throw new Error(`probe option is supported only on read, not ${verb}`);
+  };
   const wrap =
     <I extends { readonly call_id?: string }, R extends object>(
       verb: VerbName,
@@ -182,6 +165,7 @@ export const createVerbs: CreateVerbs = (deps: VerbsDeps): Verbs => {
     ) =>
     async (scope: ReadScope, input: I, options?: VerbCallOptions) => {
       assertMintedReadScope(scope);
+      rejectProbe(verb, options);
       return calls.run(verb, scope, input, options?.signal, () =>
         fn(scope, input, deps, options?.signal),
       );
@@ -189,15 +173,25 @@ export const createVerbs: CreateVerbs = (deps: VerbsDeps): Verbs => {
 
   const verbs: Verbs = {
     list: wrap('list', executeList),
-    read: wrap('read', executeRead),
+    async read(scope: ReadScope, input: ReadInput, options?: VerbCallOptions) {
+      assertMintedReadScope(scope);
+      if (options?.probe) {
+        return { status: 'done', ...(await executeRead(scope, input, deps, options.signal, true)) };
+      }
+      return calls.run('read', scope, input, options?.signal, () =>
+        executeRead(scope, input, deps, options?.signal, false),
+      );
+    },
     search: wrap('search', executeSearch),
     answer: wrap('answer', executeAnswer),
     async resolveNames(
       scope: ReadScope,
       query: string,
       kinds: readonly DisambiguationCandidate['kind'][],
+      options?: VerbCallOptions,
     ) {
       assertMintedReadScope(scope);
+      rejectProbe('resolveNames', options);
       return resolveNameCandidates(scope, query, kinds, deps);
     },
   };

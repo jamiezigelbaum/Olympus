@@ -14,7 +14,7 @@ import {
 } from '../types.ts';
 import { formatSenderLine, itemTimestampMs } from './format.ts';
 import { retrieveCandidates, type RetrievedCandidate } from './retrieve.ts';
-import { attachFreshness, isNamesOnlyItem, loadNamesOnlyFolders, prepareFilter } from './shared.ts';
+import { attachFreshness, isNamesOnlyItem, prepareFilter } from './shared.ts';
 
 export const DEFAULT_ANSWER_SYSTEM_PROMPT = [
   'Answer the question using ONLY the provided evidence.',
@@ -47,11 +47,8 @@ export async function executeAnswer(
     input.conversation_id !== undefined
       ? { ...input.filter, conversation_id: input.conversation_id }
       : input.filter;
-  const prep = await prepareFilter(scope, merged, deps, { resolveConversation: true, signal });
-  const [covStats, namesOnlyFolders] = await Promise.all([
-    deps.store.getCoverageStats(scope, prep.filter),
-    loadNamesOnlyFolders(scope, deps),
-  ]);
+  const prep = await prepareFilter(scope, merged, deps, { signal });
+  const covStats = await deps.store.getCoverageStats(scope, prep.filter);
 
   let itemsById = new Map<string, ScopedItem>();
   let ordered: RetrievedCandidate[] = [];
@@ -81,7 +78,7 @@ export async function executeAnswer(
     : deps.limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
 
   const evidence: AnswerEvidenceChunk[] = [];
-  const spanByItem = new Map<string, { start: number; end: number }>();
+  const sentSpansByItem = new Map<string, { readonly start: number; readonly end: number }[]>();
   let omittedSecure = 0;
   let namesOnlyCount = 0;
   let usedSecure = false;
@@ -103,7 +100,9 @@ export async function executeAnswer(
       text,
       canonical_url: item.canonical_url,
     });
-    if (!spanByItem.has(item.id)) spanByItem.set(item.id, { start, end });
+    const spans = sentSpansByItem.get(item.id);
+    if (spans) spans.push({ start, end });
+    else sentSpansByItem.set(item.id, [{ start, end }]);
     remaining -= text.length;
     if (item.tier > LEVEL_PRIVATE) usedSecure = true;
     return true;
@@ -116,7 +115,7 @@ export async function executeAnswer(
       omittedSecure += 1;
       continue;
     }
-    if (isNamesOnlyItem(item, namesOnlyFolders)) {
+    if (isNamesOnlyItem(item)) {
       namesOnlyCount += 1;
       continue;
     }
@@ -159,19 +158,23 @@ export async function executeAnswer(
   const citations: AnswerCitation[] = [];
   for (const rc of res.output.citations) {
     const item = itemsById.get(rc.item_id);
-    if (!item || item.content_withheld) continue;
+    const sentSpans = item && !item.content_withheld ? sentSpansByItem.get(item.id) : undefined;
+    if (!item || !sentSpans) continue;
     const len = item.body_text?.length ?? 0;
-    const ok =
-      Number.isInteger(rc.start_char) &&
-      Number.isInteger(rc.end_char) &&
-      rc.start_char >= 0 &&
-      rc.end_char >= rc.start_char &&
-      rc.end_char <= len;
-    const fb = spanByItem.get(item.id);
+    if (
+      !Number.isInteger(rc.start_char) ||
+      !Number.isInteger(rc.end_char) ||
+      rc.start_char < 0 ||
+      rc.end_char < rc.start_char ||
+      rc.end_char > len ||
+      !sentSpans.some((s) => rc.start_char >= s.start && rc.end_char <= s.end)
+    ) {
+      continue;
+    }
     citations.push({
       item_id: item.id,
-      start_char: ok ? rc.start_char : (fb?.start ?? 0),
-      end_char: ok ? rc.end_char : Math.min(len, fb?.end ?? len),
+      start_char: rc.start_char,
+      end_char: rc.end_char,
       canonical_url: item.canonical_url,
       title: item.title,
       secure: item.tier > LEVEL_PRIVATE,

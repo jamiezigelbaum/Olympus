@@ -1,10 +1,10 @@
-// Shared hybrid retrieval for `search` and `answer`: FTS + vectors + name/folder lookup,
-// RRF fusion, optional rerank, and person match tagging (Plan 3.4, 5.1, 8, R35, R41, A9 & A14).
+// Shared hybrid retrieval for `search` and `answer`: FTS + vectors + name lookup,
+// RRF fusion, optional rerank, and M1 `sent_by` tagging (Plan 3.4, 5.1, 8, R35, R41, A9 & A14).
 
 import { isModelCallError } from '../contracts/model-provider.ts';
 import type { ScopedItem } from '../contracts/store.ts';
 import type { VerbsDeps } from '../contracts/verbs.ts';
-import type { Identity, ItemFilter, Person, PersonMatchTag, ReadScope } from '../types.ts';
+import type { ItemFilter, PersonMatchTag, ReadScope } from '../types.ts';
 import { normalizeName } from './format.ts';
 import { extractQueryTerms, hasFilterCriteria } from './shared.ts';
 
@@ -22,16 +22,10 @@ export interface RetrievedCandidate {
   person_tag?: PersonMatchTag;
 }
 
-interface PersonCtx {
-  readonly people: readonly { readonly person: Person; readonly identities: readonly Identity[] }[];
-  readonly aboutItems: ReadonlySet<string>;
-  readonly aboutFolders: ReadonlySet<string>;
-}
-
 const makeCand = (
   item_id: string,
   score: number,
-  over?: Partial<RetrievedCandidate>,
+  over?: Partial<RetrievedCandidate & { loadChunk: boolean }>,
 ): RetrievedCandidate & { loadChunk: boolean } => ({
   item_id,
   chunk_id: null,
@@ -44,74 +38,6 @@ const makeCand = (
   loadChunk: false,
   ...over,
 });
-
-async function loadPersonCtx(query: string, deps: VerbsDeps): Promise<PersonCtx> {
-  const exact = await deps.store.getPersonWithIdentities(query);
-  const people = exact
-    ? [exact]
-    : (
-        await Promise.all(
-          (
-            await deps.store.findPeopleByQuery(query)
-          ).map((p) => deps.store.getPersonWithIdentities(p.id)),
-        )
-      ).filter((x): x is NonNullable<typeof x> => x !== null);
-  const ids = new Set(people.map((p) => p.person.id));
-  const aboutItems = new Set<string>();
-  const aboutFolders = new Set<string>();
-  for (const r of await deps.store.listOwnerRules({ rule_kind: 'person_about' })) {
-    try {
-      const pid = (JSON.parse(r.value_json) as { person_id?: string }).person_id;
-      if (typeof pid !== 'string' || !ids.has(pid)) continue;
-      if (r.target_kind === 'item') aboutItems.add(r.target_id);
-      if (r.target_kind === 'folder') aboutFolders.add(r.target_id);
-    } catch {
-      // ignore malformed rule payload
-    }
-  }
-  return { people, aboutItems, aboutFolders };
-}
-
-function tagPerson(
-  item: ScopedItem,
-  text: string | null,
-  ctx: PersonCtx,
-  folderIds: ReadonlyMap<string, string>,
-): PersonMatchTag | undefined {
-  if (ctx.people.length === 0) return undefined;
-  const pids = new Set(ctx.people.map((p) => p.person.id));
-  if (item.resolved_sender?.person_id && pids.has(item.resolved_sender.person_id)) return 'sent_by';
-  if (ctx.aboutItems.has(item.id)) return 'mentions';
-  if (
-    item.folder_names.some((fn) =>
-      ctx.aboutFolders.has(folderIds.get(`${item.account_id}:${fn}`) ?? ''),
-    )
-  ) {
-    return 'mentions';
-  }
-  const titleN = normalizeName(item.title ?? '');
-  const foldersN = item.folder_names.map(normalizeName);
-  const bodyN = !item.content_withheld && text ? normalizeName(text) : '';
-  for (const { person, identities } of ctx.people) {
-    const full = normalizeName(person.display_name);
-    const parts = full.split(/\s+/).filter(Boolean);
-    const first = parts[0] ?? '';
-    const inMeta = (s: string) =>
-      Boolean(s) && (titleN.includes(s) || foldersN.some((f) => f.includes(s)));
-    if (inMeta(full) || inMeta(first) || (parts.length > 1 && bodyN.includes(full))) {
-      return 'mentions';
-    }
-    if (
-      identities.some((id) => {
-        const v = normalizeName(id.value_norm);
-        return Boolean(v) && (titleN.includes(v) || bodyN.includes(v));
-      })
-    ) {
-      return 'mentions';
-    }
-  }
-  return 'possibly_about';
-}
 
 async function runVectorSearch(
   scope: ReadScope,
@@ -216,11 +142,12 @@ export async function retrieveCandidates(
     ftsRes.next_cursor !== undefined ||
     vecRes.hits.length >= vecLim;
 
+  const rrf = (rank: number) => 1 / (RRF_K + rank + 1);
   const byChunk = new Map<string, RetrievedCandidate & { loadChunk: boolean }>();
   ftsRes.hits.forEach((h, r) => {
     byChunk.set(
       h.chunk_id,
-      makeCand(h.item_id, 1 / (RRF_K + r + 1), {
+      makeCand(h.item_id, rrf(r), {
         chunk_id: h.chunk_id,
         start_char: h.start_char,
         end_char: h.end_char,
@@ -231,7 +158,7 @@ export async function retrieveCandidates(
     );
   });
   vecRes.hits.forEach((h, r) => {
-    const add = 1 / (RRF_K + r + 1);
+    const add = rrf(r);
     const cur = byChunk.get(h.chunk_id);
     if (cur) {
       cur.score += add;
@@ -242,12 +169,14 @@ export async function retrieveCandidates(
         cur.loadChunk = false;
       }
     } else {
-      const c = makeCand(h.item_id, add, {
-        chunk_id: h.chunk_id,
-        content_withheld: h.content_withheld,
-      });
-      c.loadChunk = !h.content_withheld;
-      byChunk.set(h.chunk_id, c);
+      byChunk.set(
+        h.chunk_id,
+        makeCand(h.item_id, add, {
+          chunk_id: h.chunk_id,
+          content_withheld: h.content_withheld,
+          loadChunk: !h.content_withheld,
+        }),
+      );
     }
   });
 
@@ -257,52 +186,11 @@ export async function retrieveCandidates(
     if (!prev || a.score > prev.score) byItem.set(a.item_id, a);
   }
   nameIds.forEach((id, r) => {
-    const add = 1 / (RRF_K + r + 1);
+    const add = rrf(r);
     const cur = byItem.get(id);
     if (cur) cur.score += add;
     else byItem.set(id, makeCand(id, add));
   });
-
-  let personCtx: PersonCtx | null = null;
-  if (filter?.person) {
-    personCtx = await loadPersonCtx(filter.person, deps);
-    const { person: _p, ...rest } = filter;
-    const baseFilter = hasFilterCriteria(rest) ? rest : undefined;
-    const mqSet = new Set(
-      personCtx.people.flatMap(({ person, identities }) => {
-        const name = person.display_name.trim();
-        const first = name.split(/\s+/)[0] ?? '';
-        return [
-          name,
-          ...(first.length > 2 ? [first] : []),
-          ...identities.map((id) => id.value_norm.trim()),
-        ];
-      }),
-    );
-    for (const mq of mqSet) {
-      if (!mq) continue;
-      const mRes = await deps.store.searchFts(scope, {
-        query: `${trimmed} ${mq}`,
-        filter: baseFilter,
-        limit: deps.limits.SEARCH_MAX_LIMIT,
-      });
-      mRes.hits.forEach((h, r) => {
-        if (!byItem.has(h.item_id)) {
-          byItem.set(
-            h.item_id,
-            makeCand(h.item_id, 1 / (RRF_K + r + 1), {
-              chunk_id: h.chunk_id,
-              start_char: h.start_char,
-              end_char: h.end_char,
-              heading: h.content_withheld ? null : h.heading,
-              chunk_text: h.content_withheld ? null : h.snippet,
-              content_withheld: h.content_withheld,
-            }),
-          );
-        }
-      });
-    }
-  }
 
   let ranked = [...byItem.values()].sort(
     (a, b) => b.score - a.score || a.item_id.localeCompare(b.item_id),
@@ -369,11 +257,19 @@ export async function retrieveCandidates(
     }
   }
 
-  if (personCtx) {
-    const folders = await deps.store.listFolders(scope, { limit: deps.limits.LIST_MAX_LIMIT });
-    const folderIds = new Map(folders.map((f) => [`${f.account_id}:${f.name}`, f.folder_id]));
+  if (filter?.person) {
+    const personFilter = filter.person;
+    const personNorm = normalizeName(personFilter);
     for (const c of ranked) {
-      c.person_tag = tagPerson(itemsById.get(c.item_id)!, c.chunk_text, personCtx, folderIds);
+      const sender = itemsById.get(c.item_id)?.resolved_sender;
+      if (
+        sender &&
+        (sender.person_id === personFilter ||
+          sender.identity_id === personFilter ||
+          normalizeName(sender.display_name) === personNorm)
+      ) {
+        c.person_tag = 'sent_by';
+      }
     }
   }
   return { candidates: ranked, itemsById, pool_capped: poolCapped };
