@@ -43,6 +43,29 @@ function buildChunksInput(
   });
 }
 
+export function orderBatchItems(
+  items: readonly MigratedItem[],
+  settlements: readonly MigratedItemSettlement[],
+) {
+  const indexByExt = new Map<string, number>();
+  for (let i = 0; i < items.length; i += 1) indexByExt.set(items[i]!.external_id, i);
+  const visited = new Set<number>();
+  const visiting = new Set<number>();
+  const ordered: { idx: number; item: MigratedItem; settlement: MigratedItemSettlement }[] = [];
+  const visit = (i: number): void => {
+    if (visited.has(i) || visiting.has(i)) return;
+    visiting.add(i);
+    const parentExt = items[i]!.parent_external_id;
+    const parentIdx = parentExt ? indexByExt.get(parentExt) : undefined;
+    if (parentIdx !== undefined) visit(parentIdx);
+    visiting.delete(i);
+    visited.add(i);
+    ordered.push({ idx: i, item: items[i]!, settlement: settlements[i]! });
+  };
+  for (let i = 0; i < items.length; i += 1) visit(i);
+  return ordered;
+}
+
 export function buildSettledItemInput(params: {
   readonly accountId: string;
   readonly batch: MigratedSourceBatch;

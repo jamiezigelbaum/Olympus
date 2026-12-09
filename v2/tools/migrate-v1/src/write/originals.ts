@@ -1,8 +1,8 @@
 // Extract-error code mapping (Amendment 42 & 47 part 3) and kept-original staging via
 // Store.placeOriginal under an owned directory in accountHelperFolder (Amendments 27 & 37).
 
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { constants, copyFileSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import {
   accountHelperFolder,
   accountOriginalPath,
@@ -52,7 +52,31 @@ export function statRegularFile(filePath: string): number | null {
 }
 
 export function hasPlacedOriginal(dataDir: string, accountId: string, itemId: string): boolean {
-  return existsSync(accountOriginalPath(dataDir, accountId, itemId));
+  const st = lstatSync(accountOriginalPath(dataDir, accountId, itemId), { throwIfNoEntry: false });
+  return Boolean(st && st.isFile());
+}
+
+function ensureSafeHelperDir(dataDir: string, accountId: string): string {
+  const realDataDir = realpathSync(dataDir);
+  const helperDir = accountHelperFolder(realDataDir, accountId);
+  const rel = relative(realDataDir, helperDir);
+  if (!rel || rel === '.' || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) {
+    throw new Error(`unsafe_account_helper_path: ${helperDir}`);
+  }
+  let cur = realDataDir;
+  for (const seg of rel.split(sep)) {
+    cur = join(cur, seg);
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (st === undefined) {
+      mkdirSync(cur, { mode: DIR_MODE });
+    } else if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`unsafe_account_helper_path: ${cur}`);
+    }
+    if (realpathSync(cur) !== cur) {
+      throw new Error(`unsafe_account_helper_path: ${cur}`);
+    }
+  }
+  return cur;
 }
 
 export async function placeKeptOriginal(
@@ -64,8 +88,7 @@ export async function placeKeptOriginal(
   sizeBytes: number,
   onV1Open?: (path: string) => void,
 ): Promise<'placed' | 'not_wanted' | 'failed'> {
-  const helperDir = accountHelperFolder(dataDir, accountId);
-  mkdirSync(helperDir, { recursive: true, mode: DIR_MODE });
+  const helperDir = ensureSafeHelperDir(dataDir, accountId);
   const owned = openOwnedDir({
     parent: helperDir,
     name: ORIGINALS_STAGE_DIR,

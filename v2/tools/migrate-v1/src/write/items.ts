@@ -9,10 +9,21 @@ import {
   type Limits,
   type Store,
 } from '@olympus/memory-core';
-import type { MigratedItem, MigratedItemSettlement, MigratedSourceBatch } from '../read/index.ts';
-import { buildSettledItemInput } from './item-input.ts';
+import type {
+  MigratedItem,
+  MigratedItemSettlement,
+  MigratedOwnerRule,
+  MigratedSourceBatch,
+} from '../read/index.ts';
+import { buildSettledItemInput, orderBatchItems } from './item-input.ts';
 import { hasPlacedOriginal, placeKeptOriginal, statRegularFile } from './originals.ts';
 import { deterministicId, resolveItemSender, type ResolvedItemSender } from './people.ts';
+import {
+  orderBatchFolders,
+  upsertFolderWithAncestry,
+  writeConversationOwnerRules,
+  writeItemOwnerRules,
+} from './rules.ts';
 import type { MigrationCounts } from './types.ts';
 import { decideChunkVector, type VectorCarryPolicy } from './vectors.ts';
 
@@ -21,8 +32,10 @@ export interface BatchWriteContext {
   readonly dataDir: string;
   readonly limits: Limits;
   readonly accounts: Map<string, Account>;
+  readonly ownerRules: readonly MigratedOwnerRule[];
   readonly vectorPolicy: VectorCarryPolicy;
   readonly counts: MigrationCounts;
+  readonly failureCodes: Set<string>;
   readonly onV1Open?: (path: string) => void;
 }
 
@@ -50,29 +63,6 @@ export async function inspectKeysPaged(
     );
   }
   return out;
-}
-
-function orderBatchItems(
-  items: readonly MigratedItem[],
-  settlements: readonly MigratedItemSettlement[],
-) {
-  const indexByExt = new Map<string, number>();
-  for (let i = 0; i < items.length; i += 1) indexByExt.set(items[i]!.external_id, i);
-  const visited = new Set<number>();
-  const visiting = new Set<number>();
-  const ordered: { idx: number; item: MigratedItem; settlement: MigratedItemSettlement }[] = [];
-  const visit = (i: number): void => {
-    if (visited.has(i) || visiting.has(i)) return;
-    visiting.add(i);
-    const parentExt = items[i]!.parent_external_id;
-    const parentIdx = parentExt ? indexByExt.get(parentExt) : undefined;
-    if (parentIdx !== undefined) visit(parentIdx);
-    visiting.delete(i);
-    visited.add(i);
-    ordered.push({ idx: i, item: items[i]!, settlement: settlements[i]! });
-  };
-  for (let i = 0; i < items.length; i += 1) visit(i);
-  return ordered;
 }
 
 function isItemAlreadySettled(
@@ -134,43 +124,87 @@ async function placeOriginalIfPresent(
     ctx.counts.originalsCopied += 1;
     return true;
   }
+  if (outcome === 'failed') {
+    ctx.counts.originalsFailed += 1;
+    ctx.failureCodes.add('original_place_failed');
+  }
   return false;
+}
+
+async function ensureOriginalForSettledItem(
+  ctx: BatchWriteContext,
+  accountId: string,
+  settlement: MigratedItemSettlement,
+  existing: ImportedItemInspection | null,
+): Promise<number> {
+  if (!settlement.original_path || !existing) return 0;
+  if (
+    settlement.secret_tombstone ||
+    settlement.tier === LEVEL_SECRET ||
+    existing.tier === LEVEL_SECRET
+  ) {
+    ctx.counts.originalsSkippedSecret += 1;
+    return 0;
+  }
+  if (existing.status !== 'live' || hasPlacedOriginal(ctx.dataDir, accountId, existing.item_id)) {
+    return 0;
+  }
+  const sizeBytes = statRegularFile(settlement.original_path);
+  if (sizeBytes === null) {
+    ctx.counts.originalsMissing += 1;
+    return 0;
+  }
+  const placed = await placeOriginalIfPresent(
+    ctx,
+    accountId,
+    existing.item_id,
+    settlement.original_path,
+    sizeBytes,
+  );
+  return placed ? 1 : 0;
+}
+
+async function ensureSettledPostWrites(
+  ctx: BatchWriteContext,
+  accountId: string,
+  batch: MigratedSourceBatch,
+  settlement: MigratedItemSettlement,
+  existing: ImportedItemInspection | null,
+): Promise<number> {
+  let writes = await ensureOriginalForSettledItem(ctx, accountId, settlement, existing);
+  if (existing) {
+    const isSecret =
+      settlement.secret_tombstone ||
+      settlement.tier === LEVEL_SECRET ||
+      existing.tier === LEVEL_SECRET;
+    writes += await writeItemOwnerRules(
+      ctx.store,
+      ctx.ownerRules,
+      batch,
+      settlement.external_id,
+      existing.item_id,
+      settlement.v1_parity.min_expected_level,
+      isSecret,
+    );
+  }
+  return writes;
 }
 
 async function ensureMissingOriginals(
   ctx: BatchWriteContext,
   accountId: string,
-  settlements: readonly MigratedItemSettlement[],
+  batch: MigratedSourceBatch,
   existingRows: readonly (ImportedItemInspection | null)[],
 ): Promise<number> {
   let writes = 0;
-  for (let i = 0; i < settlements.length; i += 1) {
-    const settlement = settlements[i]!;
-    const existing = existingRows[i];
-    if (!settlement.original_path || !existing) continue;
-    if (settlement.secret_tombstone || settlement.tier === LEVEL_SECRET) {
-      ctx.counts.originalsSkippedSecret += 1;
-      continue;
-    }
-    if (existing.status !== 'live' || hasPlacedOriginal(ctx.dataDir, accountId, existing.item_id)) {
-      continue;
-    }
-    const sizeBytes = statRegularFile(settlement.original_path);
-    if (sizeBytes === null) {
-      ctx.counts.originalsMissing += 1;
-      continue;
-    }
-    if (
-      await placeOriginalIfPresent(
-        ctx,
-        accountId,
-        existing.item_id,
-        settlement.original_path,
-        sizeBytes,
-      )
-    ) {
-      writes += 1;
-    }
+  for (let i = 0; i < batch.settlements.length; i += 1) {
+    writes += await ensureSettledPostWrites(
+      ctx,
+      accountId,
+      batch,
+      batch.settlements[i]!,
+      existingRows[i] ?? null,
+    );
   }
   return writes;
 }
@@ -199,15 +233,16 @@ export async function writeSourceBatch(
       isItemAlreadySettled(existingRows[i] ?? null, item, batch.settlements[i]!, ctx.vectorPolicy),
     )
   ) {
-    writes += await ensureMissingOriginals(ctx, account.id, batch.settlements, existingRows);
+    writes += await ensureMissingOriginals(ctx, account.id, batch, existingRows);
     return { accountId: account.id, writes, preInspected: writes === 0 ? existingRows : null };
   }
 
   const convIds = new Map<string, string>();
   for (const conv of batch.batch.conversations ?? []) {
     const existing = await ctx.store.findConversation(account.id, conv.external_id);
+    let convId: string;
     if (existing && (!conv.title || existing.title === conv.title)) {
-      convIds.set(conv.external_id, existing.id);
+      convId = existing.id;
     } else {
       const row = await ctx.store.upsertConversation({
         id: existing?.id ?? deterministicId('conv', account.id, conv.external_id),
@@ -218,26 +253,23 @@ export async function writeSourceBatch(
         ...(conv.alias_external_ids ? { alias_external_ids: conv.alias_external_ids } : {}),
         ...(conv.metadata ? { metadata_json: JSON.stringify(conv.metadata) } : {}),
       });
-      convIds.set(conv.external_id, row.id);
+      convId = row.id;
       writes += 1;
     }
+    convIds.set(conv.external_id, convId);
+    writes += await writeConversationOwnerRules(ctx.store, ctx.ownerRules, batch, conv, convId);
   }
 
   const folderIds = new Map<string, string>();
-  for (const folder of batch.batch.folders ?? []) {
-    const grouping = folder.grouping_kind ?? 'folder';
-    const row = await ctx.store.upsertFolder({
-      id: deterministicId('fld', account.id, grouping, folder.external_id),
-      account_id: account.id,
-      external_id: folder.external_id,
-      grouping_kind: grouping,
-      name: folder.name,
-      ...(folder.path !== undefined ? { path: folder.path } : {}),
-      ...(folder.sync_mode !== undefined ? { sync_mode: folder.sync_mode } : {}),
-      ...(folder.metadata ? { metadata_json: JSON.stringify(folder.metadata) } : {}),
-    });
-    folderIds.set(folder.external_id, row.id);
-    writes += 1;
+  for (const folder of orderBatchFolders(batch.batch.folders ?? [])) {
+    writes += await upsertFolderWithAncestry(
+      ctx.store,
+      ctx.ownerRules,
+      account.id,
+      batch,
+      folder,
+      folderIds,
+    );
   }
 
   const batchItemIds = new Map<string, string>();
@@ -247,7 +279,9 @@ export async function writeSourceBatch(
   }
 
   for (const { idx, item, settlement } of orderBatchItems(items, batch.settlements)) {
-    if (isItemAlreadySettled(existingRows[idx] ?? null, item, settlement, ctx.vectorPolicy)) {
+    const existing = existingRows[idx] ?? null;
+    if (isItemAlreadySettled(existing, item, settlement, ctx.vectorPolicy)) {
+      writes += await ensureSettledPostWrites(ctx, account.id, batch, settlement, existing);
       continue;
     }
     const isSecret = settlement.secret_tombstone || settlement.tier === LEVEL_SECRET;
@@ -265,7 +299,9 @@ export async function writeSourceBatch(
             external_id: item.parent_external_id,
           },
         ]);
-        parentItemId = parentRow?.item_id ?? null;
+        parentItemId =
+          parentRow?.item_id ??
+          deterministicId('missing_parent', account.id, item.parent_external_id);
       }
     }
 
@@ -302,7 +338,7 @@ export async function writeSourceBatch(
       itemFolderIds = (item.folder_external_ids ?? [])
         .map((fid) => folderIds.get(fid))
         .filter((id): id is string => id !== undefined);
-      sender = await resolveItemSender(ctx.store, batch.source, item.sender);
+      sender = await resolveItemSender(ctx.store, batch.source, item.sender, ctx.ownerRules);
       writes += sender.writes;
     }
 
@@ -321,6 +357,15 @@ export async function writeSourceBatch(
     const receipt = await ctx.store.importSettledItem(input);
     batchItemIds.set(item.external_id, receipt.item_id);
     writes += 1;
+    writes += await writeItemOwnerRules(
+      ctx.store,
+      ctx.ownerRules,
+      batch,
+      item.external_id,
+      receipt.item_id,
+      settlement.v1_parity.min_expected_level,
+      isSecret || receipt.tier === LEVEL_SECRET,
+    );
 
     if (pendingOriginal) {
       if (receipt.tier === LEVEL_SECRET) ctx.counts.originalsSkippedSecret += 1;

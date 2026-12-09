@@ -12,9 +12,10 @@ import { openStore as defaultOpenStore } from '@olympus/memory-core/store';
 import { resolveInstall } from '@olympus/olympus';
 import { verifySourceBatch } from './parity/parity.ts';
 import { createV1Reader } from './read/index.ts';
-import { backupV1Root } from './write/backup.ts';
+import { backupV1Root, validateMigrationFolders } from './write/backup.ts';
 import { accountKey, writeSourceBatch } from './write/items.ts';
-import { writeOwnerRules, writePeoplePage } from './write/people.ts';
+import { writePeoplePage } from './write/people.ts';
+import { writeStaticOwnerRules } from './write/rules.ts';
 import {
   emptyMigrationCounts,
   type MigrationOptions,
@@ -28,6 +29,14 @@ function failureResult(code: string): MigrationResult {
 
 export async function migrateV1(options: MigrationOptions): Promise<MigrationResult> {
   const verifyOnly = Boolean(options.verifyOnly);
+  const overlapCode = validateMigrationFolders({
+    root: options.root,
+    dataDir: options.dataDir,
+    workDir: options.workDir,
+    backupDir: options.backupDir,
+    verifyOnly,
+  });
+  if (overlapCode !== null) return failureResult(overlapCode);
 
   if (!verifyOnly) {
     try {
@@ -83,13 +92,14 @@ export async function migrateV1(options: MigrationOptions): Promise<MigrationRes
       onReadPath: options.onV1Open,
     });
 
-    if (!verifyOnly) writes += await writeOwnerRules(store, snapshot.ownerRules);
+    if (!verifyOnly) writes += await writeStaticOwnerRules(store, snapshot.ownerRules);
 
     const ctx = {
       store,
       dataDir: options.dataDir,
       limits: options.limits,
       accounts,
+      ownerRules: snapshot.ownerRules,
       vectorPolicy,
       counts,
       failureCodes,
@@ -110,16 +120,17 @@ export async function migrateV1(options: MigrationOptions): Promise<MigrationRes
           }
         }
       } else if (!verifyOnly) {
-        writes += await writePeoplePage(store, page);
+        writes += await writePeoplePage(store, page, snapshot.ownerRules);
       }
     }
   } finally {
     await store.close();
   }
 
+  const ok = parityOk && failureCodes.size === 0;
   const codes = [...failureCodes];
-  if (!verifyOnly && parityOk && writes === 0) codes.push('no_changes');
-  return { exitCode: parityOk ? 0 : 1, writes, codes, counts };
+  if (!verifyOnly && ok && writes === 0) codes.push('no_changes');
+  return { exitCode: ok ? 0 : 1, writes, codes, counts };
 }
 
 async function runCli(): Promise<void> {
@@ -157,6 +168,7 @@ async function runCli(): Promise<void> {
     ownerConfigDir: flags.get('--owner-config-dir') ?? null,
     homeDir: home,
     whatsappStateDir: flags.get('--whatsapp-state-dir') ?? null,
+    onParityRow: (row) => console.log(JSON.stringify(row)),
   });
   console.log(JSON.stringify(result));
   process.exitCode = result.exitCode;

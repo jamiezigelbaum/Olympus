@@ -10,11 +10,18 @@ import {
   opendirSync,
   openSync,
   readSync,
+  realpathSync,
   renameSync,
   writeSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { assertStageSpace } from '../read/v1-sql.ts';
+import {
+  assertAbsolutePath,
+  assertStageSpace,
+  isInsideRealDir,
+  resolveRealTarget,
+} from '../read/v1-sql.ts';
+import { deterministicId } from './people.ts';
 
 const DIR_MODE = 0o700; // number-ok: POSIX owner-only directory mode
 const FILE_MODE = 0o600; // number-ok: POSIX owner-only file mode
@@ -43,22 +50,61 @@ const FORBIDDEN_BASENAMES = new Set([
 
 const FORBIDDEN_PATTERNS: readonly RegExp[] = [
   /(?:^|\/)(?:session|connect-relay|pending-oauth)(?:\/|$)/i,
+  /(?:^|\/)(?:session\.db|remote-connections\.sqlite)(?:-journal|-wal|-shm)?$/i,
   /(?:^|\/)telegram[^/]*\.session(?:-journal|-wal|-shm)?$/i,
   /(?:^|\/)messaging-capture\.(?!whatsapp\.json$)[^/]+\.json$/i,
   /(?:^|\/)(?:secrets\.enc|handles\.json)\.lock\.db/i,
   /(?:^|\/)(?:credential-broker-state\.json|zkapi-consult-state\.json)\.lock\.db/i,
 ];
 
+function pathsOverlap(a: string, b: string): boolean {
+  return isInsideRealDir(a, b) || isInsideRealDir(b, a);
+}
+
+export function validateMigrationFolders(params: {
+  readonly root: string;
+  readonly dataDir: string;
+  readonly workDir: string;
+  readonly backupDir: string;
+  readonly verifyOnly: boolean;
+}): 'overlapping_data_dir' | 'overlapping_work_dir' | 'overlapping_backup_dir' | null {
+  const realRoot = resolveRealTarget(assertAbsolutePath(params.root, 'root'));
+  const realData = resolveRealTarget(assertAbsolutePath(params.dataDir, 'dataDir'));
+  const realWork = resolveRealTarget(assertAbsolutePath(params.workDir, 'workDir'));
+  if (pathsOverlap(realData, realRoot)) return 'overlapping_data_dir';
+  if (pathsOverlap(realWork, realRoot) || pathsOverlap(realWork, realData)) {
+    return 'overlapping_work_dir';
+  }
+  if (!params.verifyOnly) {
+    const realBackup = resolveRealTarget(assertAbsolutePath(params.backupDir, 'backupDir'));
+    if (
+      pathsOverlap(realBackup, realRoot) ||
+      pathsOverlap(realBackup, realData) ||
+      pathsOverlap(realBackup, realWork)
+    ) {
+      return 'overlapping_backup_dir';
+    }
+  }
+  return null;
+}
+
+function rootBackupTag(root: string): string {
+  const realRoot = realpathSync(root);
+  const st = lstatSync(realRoot);
+  return deterministicId('root', realRoot, String(st.dev), String(st.ino));
+}
+
 function isExcludedPath(relPosix: string): boolean {
   const base = basename(relPosix).toLowerCase();
   return FORBIDDEN_BASENAMES.has(base) || FORBIDDEN_PATTERNS.some((re) => re.test(relPosix));
 }
 
-function hasCompletedBackup(backupDir: string): boolean {
+function hasCompletedBackup(backupDir: string, rootTag: string): boolean {
+  const suffix = `-${rootTag}`;
   const dir = opendirSync(backupDir);
   try {
     for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
-      if (!entry.name.startsWith(BACKUP_PREFIX)) continue;
+      if (!entry.name.startsWith(BACKUP_PREFIX) || !entry.name.endsWith(suffix)) continue;
       const candidate = join(backupDir, entry.name);
       const st = lstatSync(candidate, { throwIfNoEntry: false });
       if (
@@ -121,7 +167,7 @@ function copyAndHashFile(srcPath: string, dstPath: string, buf: Buffer): string 
 
 export type BackupOutcome =
   | { readonly ok: true; readonly skipped: boolean; readonly backupPath: string | null }
-  | { readonly ok: false; readonly code: 'insufficient_space' };
+  | { readonly ok: false; readonly code: 'insufficient_space' | 'overlapping_backup_dir' };
 
 export function backupV1Root(params: {
   readonly root: string;
@@ -129,7 +175,13 @@ export function backupV1Root(params: {
   readonly freeBytes?: (path: string) => number;
   readonly onV1Open?: (path: string) => void;
 }): BackupOutcome {
-  if (hasCompletedBackup(params.backupDir)) return { ok: true, skipped: true, backupPath: null };
+  if (pathsOverlap(resolveRealTarget(params.backupDir), resolveRealTarget(params.root))) {
+    return { ok: false, code: 'overlapping_backup_dir' };
+  }
+  const rootTag = rootBackupTag(params.root);
+  if (hasCompletedBackup(params.backupDir, rootTag)) {
+    return { ok: true, skipped: true, backupPath: null };
+  }
 
   let bytesNeeded = 0;
   walkV1Files(params.root, '', (_abs, _rel, size) => {
@@ -152,7 +204,7 @@ export function backupV1Root(params: {
   }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const targetDir = join(params.backupDir, `${BACKUP_PREFIX}${stamp}`);
+  const targetDir = join(params.backupDir, `${BACKUP_PREFIX}${stamp}-${rootTag}`);
   mkdirSync(targetDir, { mode: DIR_MODE });
   const tmpManifest = join(targetDir, `${MANIFEST_NAME}.tmp`);
   const copyBuf = Buffer.allocUnsafe(COPY_BUF_BYTES);

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import {
   IDENTITY_NAME_SOURCE_ORDER,
   isStrongIdentityKind,
+  LEVEL_SECURE,
   type Identity,
   type IdentityKey,
   type IdentityKind,
@@ -12,10 +13,10 @@ import {
   type LinkReasonCode,
   type NormalizedSenderFact,
   type Store,
-  type UpsertOwnerRuleInput,
 } from '@olympus/memory-core';
 import type { MigratedOwnerRule, MigratedPeoplePage } from '../read/index.ts';
 import { V1_SOURCE_TABLE } from '../read/v1-sources.ts';
+import { writeOwnerRuleIfNeeded, writePersonOwnerRulesForIdentity } from './rules.ts';
 
 const ID_HEX_LEN = 32; // number-ok: 128-bit SHA-256 prefix for deterministic safe IDs
 const WA_JID_SUFFIX = '@s.whatsapp.net';
@@ -35,11 +36,15 @@ export function deterministicId(prefix: string, ...parts: readonly string[]): st
   return `${prefix}_${hash.digest('hex').slice(0, ID_HEX_LEN)}`;
 }
 
-function normalizeV1Identity(raw: string, provider: string): IdentityKey | null {
+export function mapV1SourceName(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  return PROVIDER_TO_V2_SOURCE.get(key) ?? key;
+}
+
+export function normalizeV1Identity(raw: string, provider: string): IdentityKey | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const key = provider.trim().toLowerCase();
-  const source = PROVIDER_TO_V2_SOURCE.get(key) ?? key;
+  const source = mapV1SourceName(provider);
   if (trimmed.endsWith('@lid')) return { kind: 'whatsapp_lid', value_norm: trimmed, source };
   if (trimmed.endsWith(WA_JID_SUFFIX)) {
     const digits = trimmed.slice(0, -WA_JID_SUFFIX.length).replace(/\D/g, '');
@@ -109,37 +114,11 @@ async function updateExistingIdentity(
   return 1;
 }
 
-export async function writeOwnerRuleIfNeeded(store: Store, inp: UpsertOwnerRuleInput) {
-  const { rules } = await store.listOwnerRules(
-    { target_kind: inp.target_kind, target_id: inp.target_id, rule_kind: inp.rule_kind },
-    { limit: 1 },
-  );
-  const cur = rules[0];
-  if (
-    cur &&
-    cur.tier === (inp.tier ?? null) &&
-    cur.value_json === (inp.value_json ?? '{}') &&
-    cur.source_origin === inp.source_origin
-  ) {
-    return 0;
-  }
-  await store.upsertOwnerRule(inp);
-  return 1;
-}
-
-export async function writeOwnerRules(store: Store, ownerRules: readonly MigratedOwnerRule[]) {
-  const byTarget = new Map<string, UpsertOwnerRuleInput>();
-  for (const { ruleInput: inp } of ownerRules) {
-    const key = `${inp.target_kind}\0${inp.target_id}\0${inp.rule_kind}`;
-    const prev = byTarget.get(key);
-    if (!prev || (inp.tier ?? -1) >= (prev.tier ?? -1)) byTarget.set(key, inp);
-  }
-  let writes = 0;
-  for (const inp of byTarget.values()) writes += await writeOwnerRuleIfNeeded(store, inp);
-  return writes;
-}
-
-export async function writePeoplePage(store: Store, page: MigratedPeoplePage): Promise<number> {
+export async function writePeoplePage(
+  store: Store,
+  page: MigratedPeoplePage,
+  ownerRules: readonly MigratedOwnerRule[] = [],
+): Promise<number> {
   let writes = 0;
   if (page.kind === 'persons') {
     for (const row of page.rows) {
@@ -189,7 +168,7 @@ export async function writePeoplePage(store: Store, page: MigratedPeoplePage): P
             });
             writes += 1;
           }
-          await store.upsertIdentity({
+          const created = await store.upsertIdentity({
             id: deterministicId('id', scopeSrc, key.kind, key.value_norm),
             person_id: row.personId,
             kind: key.kind,
@@ -200,6 +179,7 @@ export async function writePeoplePage(store: Store, page: MigratedPeoplePage): P
             source: key.source,
           });
           writes += 1;
+          writes += await writePersonOwnerRulesForIdentity(store, ownerRules, created);
         } else {
           writes += await updateExistingIdentity(
             store,
@@ -208,6 +188,12 @@ export async function writePeoplePage(store: Store, page: MigratedPeoplePage): P
             name,
             nameSource,
             linkReason,
+          );
+          writes += await writePersonOwnerRulesForIdentity(
+            store,
+            ownerRules,
+            existing,
+            LEVEL_SECURE,
           );
         }
       }
@@ -287,6 +273,7 @@ export async function resolveItemSender(
   store: Store,
   source: string,
   sender: NormalizedSenderFact | null | undefined,
+  ownerRules: readonly MigratedOwnerRule[] = [],
 ): Promise<ResolvedItemSender> {
   if (!sender) return { senderIdentityId: null, isFromMe: false, people: [], writes: 0 };
   let writes = 0;
@@ -295,6 +282,7 @@ export async function resolveItemSender(
   for (const idFact of sender.identities) {
     const key: IdentityKey = { kind: idFact.kind, value_norm: idFact.value_norm, source };
     let identity = await store.findIdentity(key);
+    let created = false;
     if (!identity) {
       const scopeSrc = isStrongIdentityKind(idFact.kind) ? '' : source;
       let personId: string;
@@ -323,7 +311,14 @@ export async function resolveItemSender(
         source,
       });
       writes += 1;
+      created = true;
     }
+    writes += await writePersonOwnerRulesForIdentity(
+      store,
+      ownerRules,
+      identity,
+      created ? undefined : LEVEL_SECURE,
+    );
     if (senderIdentityId === null) senderIdentityId = identity.id;
     personIds.add(identity.person_id);
   }

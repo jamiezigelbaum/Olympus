@@ -20,6 +20,7 @@ export type MigrationCounts = {
   originalsCopied: number;
   originalsMissing: number;
   originalsSkippedSecret: number;
+  originalsFailed: number;
 };
 
 export type MigrationResult = {
@@ -77,5 +78,6 @@ export function emptyMigrationCounts(): MigrationCounts {
     originalsCopied: 0,
     originalsMissing: 0,
     originalsSkippedSecret: 0,
+    originalsFailed: 0,
   };
 }

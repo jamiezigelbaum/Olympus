@@ -69,11 +69,12 @@ export async function verifySourceBatch(
       ctx.counts.transcripts += 1;
     }
 
+    const destHasVectors = Boolean(row && row.holds.vectors);
     if (!isSecret && !isDeleted && settlement.chunks.length > 0) {
       const owedReasons = new Set<string>();
       for (const chunk of settlement.chunks) {
         const decision = decideChunkVector(chunk, ctx.vectorPolicy);
-        if (decision.carry) {
+        if (decision.carry && destHasVectors) {
           ctx.counts.carriedVectors += 1;
           if (decision.epoch) {
             ctx.counts.vectorEpochs[decision.epoch] =
@@ -81,7 +82,7 @@ export async function verifySourceBatch(
           }
         } else {
           ctx.counts.owedVectors += 1;
-          owedReasons.add(decision.reason);
+          owedReasons.add(decision.carry ? 'vector_owed' : decision.reason);
         }
       }
       codes.push(...owedReasons);
