@@ -11,7 +11,7 @@
     "proving-ground"
   ],
   "scripts": {
-    "typecheck": "rc=0; for p in tsconfig.json packages/memory-core/tsconfig.json packages/olympus/tsconfig.json packages/models/tsconfig.json packages/extract/tsconfig.json packages/lifecycle/tsconfig.json packages/dashboard/tsconfig.json packages/relay-bridge/tsconfig.json tools/migrate-v1/tsconfig.json; do bunx tsc --noEmit -p $p || rc=1; done; exit $rc",
+    "typecheck": "rc=0; for p in $(find . -name tsconfig.json -not -path '*/node_modules/*' | sort); do echo \"typecheck $p\"; bunx tsc --noEmit -p $p || rc=1; done; exit $rc",
     "check:boundaries": "bun scripts/check-boundaries.ts",
     "check:boundaries:self-test": "bun scripts/check-boundaries.ts --self-test",
     "test:bun": "bun test",

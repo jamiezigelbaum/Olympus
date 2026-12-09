@@ -1,12 +1,3 @@
-/**
- * Wall 1, Wall 4 & Wall 5 (Milestone record):
- * - Target minimums loaded from protected `targets.json` via the single loader.
- * - SHA-256 checksums computed and verified on disk for both protected files
- *   and every target evidence file.
- * - One verdict function (`validateMilestoneRecord`) decides fail (1) /
- *   incomplete (2) / pass (0); nothing else writes the word pass.
- * - Duplicate RSS `samples` field removed from `RssSlopeReport` (stored once on P13).
- */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
@@ -23,7 +14,6 @@ import type {
 import type { ProxyAuditResult } from './proxy.ts';
 import {
   checkSchema,
-  loadDocument,
   parseDocumentBytes,
   readBytesFile,
   readTextFile,
@@ -169,13 +159,8 @@ export function countStatuses(list: readonly CheckStatus[]): StatusCounts {
   return c;
 }
 
-export function loadP10Result(
-  filePath: string,
-  inputs?: RunInputs | SealedRunInputs,
-): P10TestResult {
-  const doc = inputs
-    ? inputs.loadDocument<P10TestResult>(filePath, 'p10')
-    : loadDocument<P10TestResult>(filePath, 'p10');
+export function loadP10Result(filePath: string, inputs: RunInputs): P10TestResult {
+  const doc = inputs.loadDocument<P10TestResult>(filePath, 'p10');
   if (!Number.isFinite(Date.parse(doc.run_at))) throw new Error('p10_result_invalid_run_at');
   return doc;
 }
@@ -275,29 +260,24 @@ export function computeRssSlope(samples: readonly RssSample[]): RssSlopeReport {
   }
   const first = samples[0]!;
   const last = samples[samples.length - 1]!;
-  const durSec = round((last.ts_ms - first.ts_ms) / 1000, 3); // number-ok: ms->sec
-  if (samples.length < 2 || last.ts_ms <= first.ts_ms) {
-    return {
-      duration_sec: durSec,
-      slope_mb_per_hour: null,
-      start_rss_mb: first.rss_mb,
-      end_rss_mb: last.rss_mb,
-    };
-  }
-  const xs = samples.map((s) => (s.ts_ms - first.ts_ms) / 3_600_000); // number-ok: ms/hr
-  const ys = samples.map((s) => s.rss_mb);
-  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
-  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
-  let num = 0;
-  let den = 0;
-  for (let i = 0; i < xs.length; i++) {
-    const dx = xs[i]! - mx;
-    num += dx * (ys[i]! - my);
-    den += dx * dx;
+  let slope: number | null = null;
+  if (samples.length >= 2 && last.ts_ms > first.ts_ms) {
+    const xs = samples.map((s) => (s.ts_ms - first.ts_ms) / 3_600_000); // number-ok: ms/hr
+    const ys = samples.map((s) => s.rss_mb);
+    const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+    const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < xs.length; i++) {
+      const dx = xs[i]! - mx;
+      num += dx * (ys[i]! - my);
+      den += dx * dx;
+    }
+    if (den > 0) slope = round(num / den, 4); // number-ok: precision
   }
   return {
-    duration_sec: durSec,
-    slope_mb_per_hour: den > 0 ? round(num / den, 4) : null, // number-ok: precision
+    duration_sec: round((last.ts_ms - first.ts_ms) / 1000, 3), // number-ok: ms->sec
+    slope_mb_per_hour: slope,
     start_rss_mb: first.rss_mb,
     end_rss_mb: last.rss_mb,
   };
@@ -322,23 +302,11 @@ export function hashProtectedFiles(
   return out;
 }
 
-type VerifiedExternalReceipt =
-  | {
-      kind: 'rss';
-      samples: RssSample[];
-      status: 'pass' | 'fail';
-      source_file: string;
-      sha256: string;
-      duration_sec?: number;
-    }
-  | {
-      kind: 'numeric';
-      samples: number[];
-      status: 'pass' | 'fail';
-      source_file: string;
-      sha256: string;
-      duration_sec?: number;
-    };
+type VerifiedExternalReceipt = Pick<
+  TargetEvidenceRow,
+  'status' | 'source_file' | 'sha256' | 'duration_sec'
+> &
+  ({ kind: 'rss'; samples: RssSample[] } | { kind: 'numeric'; samples: number[] });
 
 function loadVerifiedExternalReceipt(
   spec: TargetSpec,
@@ -355,55 +323,41 @@ function loadVerifiedExternalReceipt(
   const bytes = opts.inputs ? opts.inputs.readBytes(full) : readBytesOpt(full);
   if (!bytes || sha256Bytes(bytes) !== ev.sha256.toLowerCase()) return null;
   try {
-    if (spec.id === 'P13') {
-      const doc = parseDocumentBytes<{
-        target_id: string;
-        run_id: string;
-        commit_sha: string;
-        producer: string;
-        samples: RssSample[];
-      }>(bytes, 'externalRssReceipt');
-      if (
-        doc.target_id !== spec.id ||
-        doc.run_id !== opts.runId ||
-        doc.commit_sha !== opts.commitSha ||
-        doc.producer !== spec.producer
-      ) {
-        return null;
-      }
-      return {
-        kind: 'rss',
-        samples: doc.samples,
-        status: ev.status,
-        source_file: ev.source_file,
-        sha256: ev.sha256,
-        duration_sec: ev.duration_sec,
-      };
-    }
+    const isRss = spec.id === 'P13';
     const doc = parseDocumentBytes<{
       target_id: string;
       run_id: string;
       commit_sha: string;
       producer: string;
-      samples: number[];
-    }>(bytes, 'externalNumericReceipt');
+      samples: unknown[];
+    }>(bytes, isRss ? 'externalRssReceipt' : 'externalNumericReceipt');
     if (
       doc.target_id !== spec.id ||
       doc.run_id !== opts.runId ||
       doc.commit_sha !== opts.commitSha ||
       doc.producer !== spec.producer ||
-      !doc.samples.every((n) => Number.isFinite(n))
+      (!isRss && !(doc.samples as number[]).every((n) => Number.isFinite(n)))
     ) {
       return null;
     }
-    return {
-      kind: 'numeric',
-      samples: doc.samples,
-      status: ev.status,
-      source_file: ev.source_file,
-      sha256: ev.sha256,
-      duration_sec: ev.duration_sec,
-    };
+    const { status, source_file, sha256, duration_sec } = ev;
+    return isRss
+      ? {
+          kind: 'rss',
+          samples: doc.samples as RssSample[],
+          status,
+          source_file,
+          sha256,
+          duration_sec,
+        }
+      : {
+          kind: 'numeric',
+          samples: doc.samples as number[],
+          status,
+          source_file,
+          sha256,
+          duration_sec,
+        };
   } catch {
     return null;
   }
