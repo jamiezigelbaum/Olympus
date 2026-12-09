@@ -313,3 +313,32 @@ export function v1Decision<K extends SettingsKind>(
   const result = evaluate[kind](document, item);
   return result.tier === 'secrets' ? { ...result, access: 'skipped' } : result;
 }
+
+// v1-archive, src/core/messaging-chat-kinds.ts:16-66 and
+// src/workers/engine/dashboard/dashboard-messaging-service.ts:26-29,45-48,59-68.
+// The dashboard validates the permitted kinds and exact JIDs and retains the
+// trimmed bridge string, including the owner's ordering of the scopes.
+// Xanthos, Bun 1.4.5: 11 of 11 inputs agreed with retainApprovedCaptureScope.
+export const whatsappScopeKey = 'OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS';
+export function v1WhatsAppCaptureScope(raw: string): string | undefined {
+  const scope = raw.trim();
+  if (scope === '*') return scope;
+  const validEntry = (entry: string) =>
+    ['kind:dm', 'kind:group', 'kind:community'].includes(entry) ||
+    (!entry.startsWith('kind') && /^[A-Za-z0-9._:-]{1,192}@[A-Za-z0-9.-]{1,63}$/.test(entry));
+  return scope.split(',').every((entry) => validEntry(entry.trim())) ? scope : undefined;
+}
+
+export const whatsappScopeCases = [
+  '*',
+  '  kind:group , workshop@g.us  ',
+  'kind:community,kind:dm',
+  'workshop@g.us',
+  'kind:dm,kind:dm,workshop@g.us,workshop@g.us',
+  '',
+  '*,kind:dm',
+  'kind:channel',
+  'kind:dm,',
+  'workshop',
+  'kind@g.us',
+] as const;

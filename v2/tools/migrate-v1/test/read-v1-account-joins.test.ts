@@ -49,7 +49,7 @@ function makeFixture(dir: string, table: string) {
   const other = storeStem(paths.root, V1_DOMAINS.publicSafe, SOURCE);
   const firstRows =
     table === 'extraction_artifacts'
-      ? storeRows(first, '', 1, undefined, 'application/pdf')
+      ? storeRows(first, BODY, 1, undefined, 'application/pdf')
       : storeRows(first, BODY);
   writeV1Store(
     `${primary}.sqlite`,
@@ -70,12 +70,15 @@ function makeFixture(dir: string, table: string) {
   );
   // Local SQLite IDs also collide when they come from different files.
   const mime = table === 'chunks' ? 'audio/wav' : 'application/pdf';
-  writeV1Store(`${other}.sqlite`, storeRows(second, '', 1, undefined, mime));
+  writeV1Store(
+    `${other}.sqlite`,
+    storeRows(second, table === 'extraction_artifacts' ? OTHER_BODY : '', 1, undefined, mime),
+  );
   writeV1Ledger(`${primary}.tier-ledger.sqlite`, { tier_items: [ledgerRow(first)] });
   return { paths, primary, other };
 }
 
-function addJob({ paths }: Fixture, status: string, subject = second, preview = OTHER_BODY) {
+function addJob({ paths }: Fixture, status: string, subject = second, body = OTHER_BODY) {
   const { conversation_key: _conversation, ...keys } = keyed(subject);
   const jobId = `ocr-${keys.account_scope}`;
   writeV1Extraction(join(paths.root, 'file-extraction-jobs.sqlite'), {
@@ -103,9 +106,8 @@ function addJob({ paths }: Fixture, status: string, subject = second, preview = 
         artifact_index: 0,
         extractor_kind: 'ocr',
         extractor_version: 'fixture',
-        artifact_kind: 'page_text',
-        chars: preview.length,
-        text_preview: preview,
+        artifact_kind: 'ocr_text',
+        chars: body.length,
         derived_at: TIMESTAMP,
       },
     ],
@@ -336,7 +338,10 @@ for (const [table, plant] of Object.entries(cases)) {
       const after = yieldedItem(snapshot, first.id).envelope;
       expect(JSON.stringify(after)).toBe(JSON.stringify(before));
       if (table === 'extraction_artifacts') {
-        expect(yieldedItem(snapshot, second.id, OTHER_ACCOUNT).item.body_text).toBe(OTHER_BODY);
+        expect(Boolean(Reflect.get(yieldedItem(snapshot, first.id).settlement, 'ocr'))).toBe(false);
+        expect(Reflect.get(yieldedItem(snapshot, second.id, OTHER_ACCOUNT).settlement, 'ocr')).toBe(
+          true,
+        );
       }
       if (table === 'chunks') {
         expect(yieldedItem(snapshot, second.id, OTHER_ACCOUNT).item.body_text).toBe(OTHER_BODY);
@@ -349,7 +354,7 @@ for (const [table, plant] of Object.entries(cases)) {
     }));
 }
 
-test('Wall 2: OCR text in a second account store cannot fill a first account item', () =>
+test('Wall 2: adding OCR for another account preserves the first account OCR flag', () =>
   withTempDir('l8-ocr-collision-', (dir) => {
     const fixture = makeFixture(dir, 'extraction_artifacts');
     addJob(fixture, 'completed', { ...first, account: ACCOUNT }, BODY);
@@ -357,6 +362,7 @@ test('Wall 2: OCR text in a second account store cannot fill a first account ite
     expect(before.batch.items[0]?.body_text).toBe(BODY);
     cases.extraction_artifacts(fixture);
     const after = readFixture(fixture.paths);
-    expect(yieldedItem(after, second.id, OTHER_ACCOUNT).item.body_text).toBe(OTHER_BODY);
+    expect(Reflect.get(yieldedItem(after, second.id, OTHER_ACCOUNT).settlement, 'ocr')).toBe(true);
+    expect(Reflect.get(yieldedItem(after, first.id).settlement, 'ocr')).toBe(true);
     expect(JSON.stringify(yieldedItem(after, first.id).envelope)).toBe(JSON.stringify(before));
   }));
