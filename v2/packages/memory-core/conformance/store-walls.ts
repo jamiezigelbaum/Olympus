@@ -90,6 +90,7 @@ export function registerStoreWallsConformance(helpers: StoreWallsHelpers): void 
       await withTempDir('olympus-store-a9-ghost-vec-', async (dir) => {
         const store = await makeStore(dir, makeOptions());
         try {
+          await store.setActiveIndexVersion('v1');
           const accountId = await seedAccount(store);
           const privateScope = createPrivateReadScope('conformance-10-priv');
           const elevatedScope = createElevatedReadScope({

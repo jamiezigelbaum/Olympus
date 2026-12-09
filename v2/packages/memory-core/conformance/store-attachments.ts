@@ -36,14 +36,6 @@ export function registerStoreAttachmentsConformance(helpers: StoreAttachmentsHel
         });
         expect(withAtt.items.map((i) => i.id)).toEqual([seeded.emailWithAttId]);
 
-        const matchingWithAtt = await store.listMatchingItemIds(privateScope, {
-          has_attachment: true,
-        });
-        expect(matchingWithAtt.has(seeded.emailWithAttId)).toBe(true);
-        expect(matchingWithAtt.has(seeded.emailPlainId)).toBe(false);
-        expect(matchingWithAtt.has(seeded.attInvoiceId)).toBe(false);
-        expect(matchingWithAtt.has(seeded.attProposalId)).toBe(false);
-
         const withoutAtt = await store.listItems(privateScope, {
           filter: { has_attachment: false },
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
@@ -106,17 +98,36 @@ export function registerStoreAttachmentsConformance(helpers: StoreAttachmentsHel
           [seeded.attInvoiceId, seeded.attProposalId].sort(),
         );
 
-        const byRecipient = await store.listMatchingItemIds(privateScope, { person: 'Bob Chen' });
+        const byRecipient = new Set(
+          (
+            await store.listItems(privateScope, {
+              filter: { person: 'Bob Chen' },
+              limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+            })
+          ).items.map((i) => i.id),
+        );
         expect(byRecipient.has(seeded.attInvoiceId)).toBe(true);
         expect(byRecipient.has(seeded.attProposalId)).toBe(true);
 
-        const byFolder = await store.listMatchingItemIds(privateScope, { folder: 'Finance' });
+        const byFolder = new Set(
+          (
+            await store.listItems(privateScope, {
+              filter: { folder: 'Finance' },
+              limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+            })
+          ).items.map((i) => i.id),
+        );
         expect(byFolder.has(seeded.attInvoiceId)).toBe(true);
         expect(byFolder.has(seeded.attProposalId)).toBe(true);
 
-        const byConversation = await store.listMatchingItemIds(privateScope, {
-          conversation_id: seeded.convId,
-        });
+        const byConversation = new Set(
+          (
+            await store.listItems(privateScope, {
+              filter: { conversation_id: seeded.convId },
+              limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+            })
+          ).items.map((i) => i.id),
+        );
         expect(byConversation.has(seeded.attInvoiceId)).toBe(true);
         expect(byConversation.has(seeded.attProposalId)).toBe(true);
       } finally {
