@@ -31,24 +31,18 @@ export interface CreateConnectorLocalOptions {
   readonly store: Store;
   readonly limits: Limits;
   readonly signal: AbortSignal;
-  readonly getSignal?: () => AbortSignal;
   readonly helpers?: HelperTable;
   readonly beforeAction?: (accountId: string, helper: string, action: string) => Promise<void>;
   readonly onDetachedStart?: (child: ChildProcess) => void;
-  readonly isOpen?: () => boolean;
 }
 
 export function createConnectorLocal(opts: CreateConnectorLocalOptions): ConnectorLocal {
   const { handover, helper } = opts.localSpec;
   const helperTarget = (): string => accountHelperFolder(opts.dataDir, opts.accountId);
   const relTarget = (rel: string): string => join(helperTarget(), ...rel.split('/'));
-  const assertOpen = (): void => {
-    if (opts.isOpen && !opts.isOpen()) throw new Error('Connector context is closed');
-  };
 
   return Object.freeze({
     async list(rel: string): Promise<ConnectorLocalListResult> {
-      assertOpen();
       const err = checkLocalRelPath(rel, false);
       if (err !== null || rel !== handover) {
         return { outcome: 'item_bad', message: 'list is allowed only for handover' };
@@ -96,7 +90,6 @@ export function createConnectorLocal(opts: CreateConnectorLocalOptions): Connect
     },
 
     async read(rel: string): Promise<ConnectorLocalReadResult> {
-      assertOpen();
       const err = checkLocalRelPath(rel, false);
       if (err !== null) return { outcome: 'item_bad', message: err };
       const maxBytes = opts.limits.EXTRACT_MAX_FILE_BYTES;
@@ -150,7 +143,6 @@ export function createConnectorLocal(opts: CreateConnectorLocalOptions): Connect
     },
 
     async remove(rel: string): Promise<ConnectorLocalRemoveResult> {
-      assertOpen();
       const err = checkLocalRelPath(rel, false);
       if (err !== null) return { outcome: 'item_bad', message: err };
       if (!localRelInside(rel, handover)) {
@@ -173,7 +165,6 @@ export function createConnectorLocal(opts: CreateConnectorLocalOptions): Connect
     },
 
     async run(action: string): Promise<ConnectorHelperRunResult> {
-      assertOpen();
       const spec =
         opts.helpers && Object.hasOwn(opts.helpers, helper) ? opts.helpers[helper] : undefined;
       if (!spec || !Object.hasOwn(spec.actions, action)) {
@@ -191,14 +182,13 @@ export function createConnectorLocal(opts: CreateConnectorLocalOptions): Connect
       if (!handoverCheck.ok) return handoverCheck.failure;
       await opts.beforeAction?.(opts.accountId, helper, action);
       const acct = await opts.store.getAccount(opts.accountId);
-      assertOpen();
       return runHelperAction({
         spec,
         actionName: action,
         rootReal: helperCheck.fullPath,
         configJson: acct?.config_json ?? '{}',
         limits: opts.limits,
-        signal: opts.getSignal ? opts.getSignal() : opts.signal,
+        signal: opts.signal,
         onDetachedStart: opts.onDetachedStart,
       });
     },

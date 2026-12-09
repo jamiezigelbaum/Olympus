@@ -8,7 +8,7 @@ import {
 } from '../connectors/helpers.ts';
 import { createSpendGuard } from '../connectors/spend.ts';
 import { validateSourceLocalDescriptors } from '../connectors/validate.ts';
-import type { Connector, ConnectorLocal, CustomSessionStore } from '../contracts/connector.ts';
+import type { Connector } from '../contracts/connector.ts';
 import { isModelCallError } from '../contracts/model-provider.ts';
 import type {
   CreateQueue,
@@ -115,9 +115,6 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   const deferredWakeMs = new Map<string, number>();
   const inFlightSyncAccounts = new Set<string>();
   const accountHolds = new Map<string, Promise<void>>();
-  const activeAccountSignals = new Map<string, AbortSignal>();
-  const localHandles = new Map<string, ConnectorLocal>();
-  const sessionStores = new Map<string, CustomSessionStore>();
 
   async function withAccountHold<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
     const previous = accountHolds.get(accountId);
@@ -171,7 +168,6 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     spendGuard,
     admit,
     withAccountHold,
-    activeAccountSignals,
     nowMs,
     onEmit: wake,
     onSyncStart: (accountId) => {
@@ -186,9 +182,6 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       else deferredWakeMs.delete(accountId);
       if (state === 'running') void rearmWakeTimer(true).catch(() => undefined);
     },
-    getSignal: () => stopAbort.signal,
-    localHandles,
-    sessionStores,
     dataDir: deps.dataDir,
     helpers,
     helperSupervisor,
