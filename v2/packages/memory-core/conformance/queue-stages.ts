@@ -485,4 +485,92 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
       }
     });
   });
+
+  test('A25/A: start() sets the store active index version when it differs and leaves it when equal', async () => {
+    await withTempDir('olympus-queue-a25-index-ver-', async (dir) => {
+      const harness = await makeQueue(dir);
+      try {
+        const elevatedScope = makeElevatedScope('conformance-queue-a25-index-ver');
+        const noopSort: SortStage = {
+          async sort() {
+            return { verdicts: [], undecided: [] };
+          },
+        };
+
+        const setCalls: string[] = [];
+        let passedVersionToNextPending = false;
+        const observedStore: Store = new Proxy(
+          { ...harness.store },
+          {
+            get(target, prop, receiver) {
+              if (prop === 'setActiveIndexVersion') {
+                return async (version: string) => {
+                  setCalls.push(version);
+                  return target.setActiveIndexVersion(version);
+                };
+              }
+              if (prop === 'nextPendingWork') {
+                return async (stage: WorkStage, options: NextPendingWorkOptions) => {
+                  if ('active_index_version' in options) {
+                    passedVersionToNextPending = true;
+                  }
+                  return target.nextPendingWork(stage, options);
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
+          },
+        );
+
+        // 1. Store starts with null: start() with 'v1' sets it to 'v1'.
+        expect(await harness.store.getActiveIndexVersion()).toBeNull();
+        const q1 = harness.createQueue(
+          buildDeps(harness, {
+            store: observedStore,
+            sortStage: noopSort,
+            elevatedScope,
+            activeIndexVersion: 'v1',
+          }),
+        );
+        await q1.start();
+        await q1.stop();
+        expect(setCalls).toEqual(['v1']);
+        expect(await harness.store.getActiveIndexVersion()).toBe('v1');
+
+        // 2. Store already holds 'v1': start() with 'v1' leaves it untouched (no setActiveIndexVersion call).
+        setCalls.length = 0;
+        const q2 = harness.createQueue(
+          buildDeps(harness, {
+            store: observedStore,
+            sortStage: noopSort,
+            elevatedScope,
+            activeIndexVersion: 'v1',
+          }),
+        );
+        await q2.start();
+        await q2.stop();
+        expect(setCalls).toEqual([]);
+        expect(await harness.store.getActiveIndexVersion()).toBe('v1');
+
+        // 3. Store holds 'v1', queue is given 'v2': start() updates it to 'v2'.
+        setCalls.length = 0;
+        const q3 = harness.createQueue(
+          buildDeps(harness, {
+            store: observedStore,
+            sortStage: noopSort,
+            elevatedScope,
+            activeIndexVersion: 'v2',
+          }),
+        );
+        await q3.start();
+        await q3.stop();
+        expect(setCalls).toEqual(['v2']);
+        expect(await harness.store.getActiveIndexVersion()).toBe('v2');
+        expect(passedVersionToNextPending).toBe(false);
+      } finally {
+        await harness.cleanup?.();
+      }
+    });
+  });
 }

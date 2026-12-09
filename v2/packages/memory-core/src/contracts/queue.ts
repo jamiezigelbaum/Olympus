@@ -125,7 +125,10 @@ export interface QueueDeps {
   readonly elevatedScope: ReadScope;
   /** Optional in-process Connector instances matched by `descriptor.sourceId` for scheduled and on_ask syncs. */
   readonly connectors?: readonly Connector[];
-  /** Active chunker + embedding index version for pending embed selection. */
+  /**
+   * The version the models file names. At `start()` the queue calls `store.setActiveIndexVersion`
+   * when it differs from the store's. The queue passes it nowhere else.
+   */
   readonly activeIndexVersion?: string;
   /** Optional injectable clock (epoch ms); defaults to Date.now. */
   readonly nowMs?: () => number;
