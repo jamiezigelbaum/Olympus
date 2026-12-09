@@ -31,12 +31,14 @@ export type VerbOutcome<T> = ({ readonly status: 'done' } & T) | RunningResult;
 /** Exact count or capped sentinel derived from TOTAL_MATCHING_CAP (e.g. "1000+"). */
 export type TotalMatching = number | `${number}+`;
 
-/** Why a card, a hit or a read payload carries no text (L0 Amendment 26). One type, three places. */
+/** Why a card, a hit or a read payload carries no text (L0 Amendments 26 & 30). One type, three places. */
 export type OmittedReason =
   | 'secure_withheld'
   | 'pending_extract'
   | 'truncated_to_link'
-  | 'names_only';
+  | 'names_only'
+  /** No text because its extract failed or was skipped, and the item is not names-only. */
+  | 'unreadable';
 
 export type SearchDegradation = 'meaning_unavailable' | 'rerank_unavailable';
 
@@ -168,6 +170,12 @@ export interface ReadSpan {
 
 export type ReadOrder = 'newest_first' | 'oldest_first';
 
+/**
+ * A read names its items one way (L0 Amendment 30): exactly one of `span`, `item_ids`,
+ * `conversation_id`, `filter`. None, or more than one, is refused as invalid input, and the
+ * refusal names the fields given. No form outranks another. `item_ids` holds at most
+ * READ_MAX_ITEMS; an empty one names nothing and returns nothing.
+ */
 export interface ReadInput {
   item_ids?: readonly string[];
   conversation_id?: string;
@@ -362,6 +370,12 @@ export interface SearchResult {
 
 // --- Verb 4: answer ---
 
+/**
+ * An answer names its items one way (L0 Amendment 30): at most one of `item_ids`,
+ * `conversation_id`, `filter`; none means everything. More than one is refused as invalid
+ * input, and the refusal names the fields given. A chat with other conditions is written
+ * inside `filter`. `item_ids` holds at most READ_MAX_ITEMS.
+ */
 export interface AnswerInput {
   question: string;
   item_ids?: readonly string[];

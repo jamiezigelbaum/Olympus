@@ -116,7 +116,11 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
           }),
         ];
         for (const scope of scopes) {
-          expect(await store.getChunksForItem(scope, m1.item_id)).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(scope, m1.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const fts = await store.searchFts(scope, {
             query: staleToken,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -247,9 +251,21 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
             }),
           ];
           for (const scope of scopes) {
-            expect(await store.getChunksForItem(scope, m1.item_id)).toHaveLength(0);
-            expect(await store.getChunksForItem(scope, m2.item_id)).toHaveLength(0);
-            expect(await store.getChunksForItem(scope, m3.item_id)).toHaveLength(0);
+            expect(
+              await store.getChunksForItem(scope, m1.item_id, {
+                limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+              }),
+            ).toHaveLength(0);
+            expect(
+              await store.getChunksForItem(scope, m2.item_id, {
+                limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+              }),
+            ).toHaveLength(0);
+            expect(
+              await store.getChunksForItem(scope, m3.item_id, {
+                limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+              }),
+            ).toHaveLength(0);
             const fts = await store.searchFts(scope, {
               query: stretchToken,
               limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -362,7 +378,11 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
         });
 
         const assertStillSecureForPrivate = async (): Promise<void> => {
-          expect(await store.getChunksForItem(privateScope, m1.item_id)).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(privateScope, m1.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const fts = await store.searchFts(privateScope, {
             query: moveToken,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -430,7 +450,11 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
         expect(secWrite.purged_derived).toBe(true);
 
         for (const scope of [privateScope, elevatedScope]) {
-          expect(await store.getChunksForItem(scope, m1.item_id)).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(scope, m1.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const ftsAfter = await store.searchFts(scope, {
             query: moveToken,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -527,7 +551,9 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
         expect(intruder.tier).toBe(LEVEL_SECURE);
 
         const privateScope = createPrivateReadScope('conformance-9d-priv');
-        const chunks = await store.getChunksForItem(privateScope, m1.item_id);
+        const chunks = await store.getChunksForItem(privateScope, m1.item_id, {
+          limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+        });
         expect(chunks).toHaveLength(1);
         expect(chunks[0]?.id).toBe('ch-9d-stretch');
         expect(chunks[0]?.text).toContain(rangeToken);
@@ -691,7 +717,11 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
             callerId: 'conformance-9e-sec',
             reason: 'verify none of the refused chunks were written',
           });
-          expect(await store.getChunksForItem(elevatedScope, anchor.item_id)).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(elevatedScope, anchor.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           for (const tok of [
             'A9_REFUSED_SECRET_MEMBER_TOKEN',
             'A9_REFUSED_OTHER_CONV_TOKEN',

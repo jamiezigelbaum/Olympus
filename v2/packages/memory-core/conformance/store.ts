@@ -15,15 +15,18 @@ import type {
 } from '../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../src/limits.ts';
 import { LEVEL_PRIVATE, LEVEL_SECURE } from '../src/types.ts';
+import { registerStoreA31Conformance } from './store-a31.ts';
 import { registerStoreActiveIndexConformance } from './store-active-index.ts';
 import { registerStoreAliasesConformance } from './store-aliases.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
+import { registerStoreBoundsConformance } from './store-bounds.ts';
 import { registerStoreEditsConformance } from './store-edits-reactions.ts';
 import { registerStoreFoldersConformance } from './store-folders.ts';
 import { registerStoreIdentitiesConformance } from './store-identities.ts';
 import { registerStoreIsolationConformance } from './store-isolation.ts';
 import { registerStorePeopleBoundsConformance } from './store-people-bounds.ts';
 import { registerStoreMembersConformance } from './store-members.ts';
+import { registerStoreMetadataScopeConformance } from './store-metadata-scope.ts';
 import { registerStoreOriginalsConformance } from './store-originals.ts';
 import { registerStorePagingConformance } from './store-paging.ts';
 import { registerStoreRuleChangesConformance } from './store-rule-changes.ts';
@@ -316,5 +319,8 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     registerStoreIdentitiesConformance(shared);
     registerStorePeopleBoundsConformance(shared);
     registerStoreSearchDoorConformance(shared);
+    registerStoreMetadataScopeConformance(shared);
+    registerStoreBoundsConformance(shared);
+    registerStoreA31Conformance(shared);
   });
 }
