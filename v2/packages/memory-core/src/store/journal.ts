@@ -8,8 +8,7 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { accountOriginalPath } from '../account-files.ts';
 import type { StoreJournalState } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
-import type { SqliteDatabase } from './driver.ts';
-import { hasOriginalsTable } from './helpers.ts';
+import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
 
 interface CheckpointRow {
   readonly busy: number;
@@ -22,26 +21,14 @@ interface OriginalsSummary {
   readonly minSince: number | null;
 }
 
-export function hasJournalStateTable(db: SqliteDatabase): boolean {
-  const has = db
-    .prepare(
-      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'journal_state'",
-      'journal_has_tbl',
-    )
-    .get<{ ok: number }>();
-  return has !== undefined;
-}
-
-export function readJournalOwedSince(db: SqliteDatabase, checkedTable = false): number | null {
-  if (!checkedTable && !hasJournalStateTable(db)) return null;
+export function readJournalOwedSince(db: SqliteDatabase): number | null {
   const row = db
     .prepare('SELECT clear_owed_since FROM journal_state WHERE id = 1', 'journal_read')
     .get<{ clear_owed_since: number | null }>();
   return row?.clear_owed_since ?? null;
 }
 
-function readOriginalsSummary(db: SqliteDatabase, hasOriginals: boolean): OriginalsSummary {
-  if (!hasOriginals) return { count: 0, minSince: null };
+function readOriginalsSummary(db: SqliteDatabase): OriginalsSummary {
   const row = db
     .prepare(
       'SELECT COUNT(*) AS cnt, MIN(owed_since) AS min_since FROM originals_owed',
@@ -53,13 +40,9 @@ function readOriginalsSummary(db: SqliteDatabase, hasOriginals: boolean): Origin
   return { count, minSince };
 }
 
-function readCombinedState(
-  db: SqliteDatabase,
-  hasJournal: boolean,
-  hasOriginals: boolean,
-): StoreJournalState {
-  const journalOwed = hasJournal ? readJournalOwedSince(db, true) : null;
-  const orig = readOriginalsSummary(db, hasOriginals);
+function readCombinedState(db: SqliteDatabase): StoreJournalState {
+  const journalOwed = readJournalOwedSince(db);
+  const orig = readOriginalsSummary(db);
   const clearOwedSince =
     journalOwed !== null && orig.minSince !== null
       ? Math.min(journalOwed, orig.minSince)
@@ -140,32 +123,45 @@ function payOwedOriginals(
   limits: Limits,
   wait: boolean,
 ): void {
-  const summary = readOriginalsSummary(db, true);
+  const summary = readOriginalsSummary(db);
   if (summary.count === 0) return;
   if (!wait) db.pragma('busy_timeout = 0');
   try {
     db.transaction(() => {
-      const rows = db
-        .prepare('SELECT account_id, item_id FROM originals_owed', 'orig_owed_rows')
-        .all<{ account_id: string; item_id: string }>();
+      const pageStmt = db.prepare(
+        `SELECT account_id, item_id FROM originals_owed
+         WHERE (? = 1 OR account_id > ? OR (account_id = ? AND item_id > ?))
+         ORDER BY account_id ASC, item_id ASC
+         LIMIT ?`,
+        'orig_owed_rows',
+      );
       const del = db.prepare(
         'DELETE FROM originals_owed WHERE account_id = ? AND item_id = ?',
         'orig_owed_paid',
       );
-      for (const row of rows) {
-        const check = resolveSafeOriginalLeaf(dataDir, row.account_id, row.item_id);
-        if (check.status === 'missing') {
-          del.run(row.account_id, row.item_id);
-          continue;
-        }
-        if (check.status !== 'regular') continue;
-        try {
-          unlinkSync(check.path);
-          del.run(row.account_id, row.item_id);
-        } catch (err) {
-          if (isEnoent(err)) del.run(row.account_id, row.item_id);
-        }
-      }
+      walkKeysetPages<{ account_id: string; item_id: string }, readonly [number, string, string]>(
+        pageStmt,
+        limits.STORE_PAGE_ROWS,
+        [1, '', ''],
+        (last) => [0, last.account_id, last.item_id],
+        ([first, acct, item], lim) => [first, acct, acct, item, lim],
+        (rows) => {
+          for (const row of rows) {
+            const check = resolveSafeOriginalLeaf(dataDir, row.account_id, row.item_id);
+            if (check.status === 'missing') {
+              del.run(row.account_id, row.item_id);
+              continue;
+            }
+            if (check.status !== 'regular') continue;
+            try {
+              unlinkSync(check.path);
+              del.run(row.account_id, row.item_id);
+            } catch (err) {
+              if (isEnoent(err)) del.run(row.account_id, row.item_id);
+            }
+          }
+        },
+      );
     })();
   } catch (err) {
     if (!isBusyError(err)) throw err;
@@ -185,11 +181,9 @@ export function clearJournal(
   dataDir: string,
   limits: Limits,
   wait: boolean,
-  hasJournal = hasJournalStateTable(db),
-  hasOriginals = hasOriginalsTable(db),
 ): StoreJournalState {
-  if (hasOriginals) payOwedOriginals(db, dataDir, limits, wait);
-  const owed = hasJournal ? readJournalOwedSince(db, true) : null;
+  payOwedOriginals(db, dataDir, limits, wait);
+  const owed = readJournalOwedSince(db);
   if (owed !== null) {
     let row: CheckpointRow | undefined;
     if (!wait) db.pragma('busy_timeout = 0');
@@ -206,7 +200,7 @@ export function clearJournal(
       ).run(owed);
     }
   }
-  return readCombinedState(db, hasJournal, hasOriginals);
+  return readCombinedState(db);
 }
 
 export interface JournalSettler {
@@ -222,23 +216,20 @@ export function createJournalSettler(
   limits: Limits,
   readonly: boolean,
 ): JournalSettler {
-  const hasJournal = hasJournalStateTable(db);
-  const hasOriginals = hasOriginalsTable(db);
   let journalBlocked = false;
   let origBlocked = false;
   const run = (wait: boolean): StoreJournalState => {
-    if (!hasJournal && !hasOriginals) return { clear_owed_since: null, originals_owed: 0 };
-    if (readonly) return readCombinedState(db, hasJournal, hasOriginals);
-    const state = clearJournal(db, dataDir, limits, wait, hasJournal, hasOriginals);
-    journalBlocked = hasJournal && readJournalOwedSince(db, true) !== null;
+    if (readonly) return readCombinedState(db);
+    const state = clearJournal(db, dataDir, limits, wait);
+    journalBlocked = readJournalOwedSince(db) !== null;
     origBlocked = state.originals_owed > 0;
     return state;
   };
   return {
     afterWrite: () => {
-      if (readonly || (!hasJournal && !hasOriginals)) return;
-      const journalOwed = hasJournal ? readJournalOwedSince(db, true) : null;
-      const origCount = hasOriginals ? readOriginalsSummary(db, true).count : 0;
+      if (readonly) return;
+      const journalOwed = readJournalOwedSince(db);
+      const origCount = readOriginalsSummary(db).count;
       if (journalOwed === null && origCount === 0) {
         journalBlocked = false;
         origBlocked = false;

@@ -3,9 +3,11 @@
 
 import { randomUUID } from 'node:crypto';
 import type { ChunkMemberInput, ChunkWriteRefusal, UpsertChunkInput } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
 import { LEVEL_SECRET, type ItemStatus, type Level } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { hasOriginalsTable, validateChunkOffsets } from './helpers.ts';
+import { assertWithinLimit, validateChunkOffsets } from './helpers.ts';
+import { hasTable } from './migrate.ts';
 
 export interface ChunkAnchor {
   readonly id: string;
@@ -36,26 +38,6 @@ interface MemberRow {
   readonly status: ItemStatus;
   readonly tier: Level;
   readonly body_hash: string | null;
-}
-
-function hasChunkMembersTable(db: SqliteDatabase): boolean {
-  const row = db
-    .prepare(
-      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'chunk_members'",
-      'ch_has_members',
-    )
-    .get<{ ok: number }>();
-  return row !== undefined;
-}
-
-function hasRechunkOwedTable(db: SqliteDatabase): boolean {
-  const row = db
-    .prepare(
-      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'embed_rechunk_owed'",
-      'ch_has_rechunk',
-    )
-    .get<{ ok: number }>();
-  return row !== undefined;
 }
 
 function releaseUnreferencedMedia(db: SqliteDatabase, shas: ReadonlySet<string>): string[] {
@@ -157,23 +139,29 @@ function validateAllChunkMembers(
  */
 export function writeChunksForItem(
   db: SqliteDatabase,
+  limits: Limits,
   anchor: ChunkAnchor,
   chunks: readonly UpsertChunkInput[],
   now: number,
 ): ChunkWriteOutcome {
+  for (const chunk of chunks) {
+    if (chunk.members !== undefined) {
+      assertWithinLimit(chunk.members.length, 'CHAT_STRETCH_MAX_MESSAGES', limits);
+    }
+  }
   validateChunkOffsets(chunks, anchor.body_text);
   const validation = validateAllChunkMembers(db, anchor, chunks);
   if (!validation.ok) {
     return { applied: false, reason: validation.reason, hadChunks: false, released: [] };
   }
 
-  const prev = db
-    .prepare('SELECT id, media_sha256 FROM chunks WHERE item_id = ?', 'ch_prev')
-    .all<{ id: string; media_sha256: string | null }>(anchor.id);
-  const shas = new Set<string>();
-  for (const row of prev) {
-    if (row.media_sha256) shas.add(row.media_sha256);
-  }
+  const prevShas = db
+    .prepare(
+      'SELECT DISTINCT media_sha256 FROM chunks WHERE item_id = ? AND media_sha256 IS NOT NULL',
+      'ch_prev_sha',
+    )
+    .all<{ media_sha256: string }>(limits.TOTAL_MATCHING_CAP, anchor.id);
+  const shas = new Set(prevShas.map((r) => r.media_sha256));
   const del = db.prepare('DELETE FROM chunks WHERE item_id = ?', 'ch_del_anchor').run(anchor.id);
 
   if (chunks.length > 0) {
@@ -185,14 +173,13 @@ export function writeChunksForItem(
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       'ch_insert',
     );
-    const insMember = hasChunkMembersTable(db)
+    const insMember = hasTable(db, 'chunk_members')
       ? db.prepare('INSERT INTO chunk_members(chunk_id, item_id) VALUES (?, ?)', 'ch_ins_member')
       : null;
 
     for (let idx = 0; idx < chunks.length; idx += 1) {
       const chunk = chunks[idx]!;
       const cid = chunk.id ?? randomUUID();
-      const emb = chunk.embedding ?? null;
       insChunk.run(
         cid,
         anchor.id,
@@ -205,7 +192,7 @@ export function writeChunksForItem(
         chunk.text_hash,
         chunk.media_path ?? null,
         chunk.media_sha256 ?? null,
-        emb,
+        chunk.embedding ?? null,
         chunk.embedding_model ?? null,
         chunk.embedding_dim ?? null,
         chunk.index_version,
@@ -219,7 +206,7 @@ export function writeChunksForItem(
     }
   }
 
-  if (hasRechunkOwedTable(db)) {
+  if (hasTable(db, 'embed_rechunk_owed')) {
     db.prepare('DELETE FROM embed_rechunk_owed WHERE item_id = ?', 'ch_clr_rechunk').run(anchor.id);
   }
 
@@ -230,75 +217,56 @@ export function writeChunksForItem(
   };
 }
 
-/** Deletes every chunk anchored at or naming any item in `itemIds` (via `chunk_members`). */
-export function deleteChunksForMembers(
+/** Deletes every chunk anchored at or naming `itemId` (via `chunk_members`) in one set statement. */
+export function deleteChunksForItem(
   db: SqliteDatabase,
-  itemIds: readonly string[],
+  limits: Limits,
+  itemId: string,
+  collectReleased = true,
 ): PurgeResult {
-  if (itemIds.length === 0) return { hadChunks: false, released: [] };
-  const byAnchor = db.prepare('SELECT id, media_sha256 FROM chunks WHERE item_id = ?', 'ch_by_anc');
-  const byMember = hasChunkMembersTable(db)
-    ? db.prepare(
-        `SELECT c.id, c.media_sha256
-         FROM chunk_members cm
-         JOIN chunks c ON c.id = cm.chunk_id
-         WHERE cm.item_id = ?`,
-        'ch_by_mem',
+  const withMembers = hasTable(db, 'chunk_members');
+  const where = withMembers
+    ? 'item_id = ? OR id IN (SELECT chunk_id FROM chunk_members WHERE item_id = ?)'
+    : 'item_id = ?';
+  const params = withMembers ? [itemId, itemId] : [itemId];
+  const shas = collectReleased
+    ? new Set(
+        db
+          .prepare(
+            `SELECT DISTINCT media_sha256 FROM chunks WHERE media_sha256 IS NOT NULL AND (${where})`,
+            'ch_del_shas',
+          )
+          .all<{ media_sha256: string }>(limits.TOTAL_MATCHING_CAP, ...params)
+          .map((r) => r.media_sha256),
       )
     : null;
-
-  const chunkIds = new Set<string>();
-  const shas = new Set<string>();
-  for (const id of itemIds) {
-    for (const row of byAnchor.all<{ id: string; media_sha256: string | null }>(id)) {
-      chunkIds.add(row.id);
-      if (row.media_sha256) shas.add(row.media_sha256);
-    }
-    if (byMember) {
-      for (const row of byMember.all<{ id: string; media_sha256: string | null }>(id)) {
-        chunkIds.add(row.id);
-        if (row.media_sha256) shas.add(row.media_sha256);
-      }
-    }
-  }
-
-  const delChunk = db.prepare('DELETE FROM chunks WHERE id = ?', 'ch_del_one');
-  for (const cid of chunkIds) {
-    delChunk.run(cid);
-  }
+  const del = db.prepare(`DELETE FROM chunks WHERE ${where}`, 'ch_del_for_item').run(...params);
   return {
-    hadChunks: chunkIds.size > 0,
-    released: releaseUnreferencedMedia(db, shas),
+    hadChunks: del.changes > 0,
+    released: shas ? releaseUnreferencedMedia(db, shas) : [],
   };
 }
 
 /**
- * Purges every chunk (anchored or stretch member) and work_failures row for Secret/non-live items.
+ * Purges every chunk (anchored or stretch member), work_failures, judge verdicts, and original
+ * for a Secret or non-live item.
  */
-export function purgeDerivedForItems(db: SqliteDatabase, itemIds: readonly string[]): PurgeResult {
-  if (itemIds.length === 0) return { hadChunks: false, released: [] };
-  const purged = deleteChunksForMembers(db, itemIds);
-  const delWf = db.prepare('DELETE FROM work_failures WHERE item_id = ?', 'purge_del_wf');
-  const hasJv =
-    db
-      .prepare(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'item_judge_verdicts'",
-        'purge_has_jv',
-      )
-      .get<{ ok: number }>() !== undefined;
-  const delJv = hasJv
-    ? db.prepare('DELETE FROM item_judge_verdicts WHERE item_id = ?', 'purge_del_jv')
-    : null;
-  const clrOrig = hasOriginalsTable(db)
-    ? db.prepare(
-        'UPDATE items SET original = NULL WHERE id = ? AND original IS NOT NULL',
-        'purge_clr_orig',
-      )
-    : null;
-  for (const id of itemIds) {
-    delWf.run(id);
-    delJv?.run(id);
-    clrOrig?.run(id);
+export function purgeDerivedForItem(
+  db: SqliteDatabase,
+  limits: Limits,
+  itemId: string,
+  collectReleased = true,
+): PurgeResult {
+  const purged = deleteChunksForItem(db, limits, itemId, collectReleased);
+  db.prepare('DELETE FROM work_failures WHERE item_id = ?', 'purge_del_wf').run(itemId);
+  if (hasTable(db, 'item_judge_verdicts')) {
+    db.prepare('DELETE FROM item_judge_verdicts WHERE item_id = ?', 'purge_del_jv').run(itemId);
+  }
+  if (hasTable(db, 'originals_owed')) {
+    db.prepare(
+      'UPDATE items SET original = NULL WHERE id = ? AND original IS NOT NULL',
+      'purge_clr_orig',
+    ).run(itemId);
   }
   return purged;
 }

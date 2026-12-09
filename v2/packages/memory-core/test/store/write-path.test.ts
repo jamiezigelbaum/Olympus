@@ -406,7 +406,7 @@ describe('Store single write path and rule precedence', () => {
       });
 
       const scope = createPrivateReadScope('test-edge');
-      const edges = await store.getReplyEdges(scope, [parent.item_id]);
+      const edges = await store.getReplyEdges(scope, [parent.item_id], 10);
       expect(edges).toHaveLength(1);
       expect(edges[0]?.src_id).toBe(child.item_id);
       expect(edges[0]?.dst_id).toBe(parent.item_id);
@@ -445,7 +445,7 @@ describe('Store single write path and rule precedence', () => {
           callerId: 'test-sec',
           reason: 'verify secret edge hidden',
         });
-        expect(await reopened.getReplyEdges(secScope, [parent.item_id])).toHaveLength(0);
+        expect(await reopened.getReplyEdges(secScope, [parent.item_id], 10)).toHaveLength(0);
       } finally {
         await reopened.close();
       }

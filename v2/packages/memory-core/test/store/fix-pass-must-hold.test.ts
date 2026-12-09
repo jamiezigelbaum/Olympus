@@ -233,7 +233,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
         folderId = folder.id;
 
         const liveBody = 'Pre-migration body containing ZIRCON_BACKFILL_TOKEN';
-        liveItemId = runItemWrite(rawDb, screen, {
+        liveItemId = runItemWrite(rawDb, DEFAULT_LIMITS, screen, {
           kind: 'import_settled',
           input: {
             account_id: acct.id,
@@ -267,7 +267,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
           },
         }).item_id;
 
-        noChunkItemId = runItemWrite(rawDb, screen, {
+        noChunkItemId = runItemWrite(rawDb, DEFAULT_LIMITS, screen, {
           kind: 'import_settled',
           input: {
             account_id: acct.id,
@@ -287,7 +287,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
           },
         }).item_id;
 
-        runItemWrite(rawDb, screen, {
+        runItemWrite(rawDb, DEFAULT_LIMITS, screen, {
           kind: 'import_settled',
           input: {
             account_id: acct.id,
@@ -527,8 +527,12 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
           reason: 'verify Secret rule purge',
         });
         expect(await store.getItem(secScope, target.item_id)).toBeNull();
-        expect(await store.getChunksForItem(secScope, target.item_id)).toHaveLength(0);
-        expect(await store.getChunksForItem(secScope, anchor.item_id)).toHaveLength(0);
+        expect(await store.getChunksForItem(secScope, target.item_id, { limit: 20 })).toHaveLength(
+          0,
+        );
+        expect(await store.getChunksForItem(secScope, anchor.item_id, { limit: 20 })).toHaveLength(
+          0,
+        );
         expect((await store.searchFts(secScope, { query: token, limit: 10 })).hits).toHaveLength(0);
         await store.setActiveIndexVersion('v1');
         expect((await store.searchVectors(secScope, { vector: vec, limit: 10 })).hits).toHaveLength(

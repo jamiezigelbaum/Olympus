@@ -1,6 +1,7 @@
 // Single owner-rule precedence resolver (Plan 3.2, R8, R40, A5).
 // Called by both single-item writes and bulk rule mutations via RuleLookup.
 
+import type { Limits } from '../limits.ts';
 import { LEVEL_SECURE, type Level, type OwnerRuleTargetKind, type TierSource } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 
@@ -83,14 +84,14 @@ export function buildRuleLookup(rows: readonly TierRuleRow[]): RuleLookup {
   };
 }
 
-export function loadRuleLookup(db: SqliteDatabase): RuleLookup {
+export function loadRuleLookup(db: SqliteDatabase, limits: Limits): RuleLookup {
   const rows = db
     .prepare(
       'SELECT target_kind, target_id, tier FROM owner_rules ' +
         "WHERE rule_kind = 'tier' AND tier IS NOT NULL",
       'rule_load_all',
     )
-    .all<TierRuleRow>();
+    .all<TierRuleRow>(limits.TOTAL_MATCHING_CAP);
   return buildRuleLookup(rows);
 }
 
@@ -153,10 +154,11 @@ function resolveParentItemRuleTierWithLookup(
 
 export function resolveParentItemRuleTier(
   db: SqliteDatabase,
+  limits: Limits,
   parentItemId: string | null,
 ): Level | null {
   if (!parentItemId) return null;
-  return resolveParentItemRuleTierWithLookup(db, parentItemId, loadRuleLookup(db));
+  return resolveParentItemRuleTierWithLookup(db, parentItemId, loadRuleLookup(db, limits));
 }
 
 function resolveOwnRuleTierWithLookup(
@@ -208,9 +210,10 @@ function resolveOwnRuleTierWithLookup(
 
 export function resolveOwnRuleTier(
   db: SqliteDatabase,
+  limits: Limits,
   ctx: Omit<ItemRuleContext, 'parentItemId' | 'bodyHash'>,
 ): ResolvedRuleTier | null {
-  return resolveOwnRuleTierWithLookup(db, loadRuleLookup(db), ctx);
+  return resolveOwnRuleTierWithLookup(db, loadRuleLookup(db, limits), ctx);
 }
 
 export function resolveEffectiveTierWithLookup(
@@ -257,7 +260,8 @@ export function resolveEffectiveTierWithLookup(
 
 export function resolveEffectiveTierForItem(
   db: SqliteDatabase,
+  limits: Limits,
   ctx: ItemRuleContext,
 ): ResolvedEffectiveTier {
-  return resolveEffectiveTierWithLookup(db, loadRuleLookup(db), ctx);
+  return resolveEffectiveTierWithLookup(db, loadRuleLookup(db, limits), ctx);
 }

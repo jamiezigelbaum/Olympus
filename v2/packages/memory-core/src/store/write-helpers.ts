@@ -8,6 +8,7 @@ import type {
   RecordExtractResultInput,
   UpsertItemInput,
 } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
 import {
   LEVEL_SECRET,
   LEVEL_SECURE,
@@ -19,8 +20,8 @@ import {
 import type { SqliteDatabase } from './driver.ts';
 import { parseJsonObject, serializeItemOriginal } from './helpers.ts';
 import {
-  queryItemDescendants,
-  recomputeItems,
+  ITEM_SUBTREE_CTE,
+  recomputeByWhere,
   resolveEffectiveTierForItem,
   resolveOwnRuleTier,
   resolveParentItemRuleTier,
@@ -149,51 +150,64 @@ export function resolveChildFields(
   };
 }
 
+const FOLLOWING_CONV_CTE =
+  'WITH RECURSIVE conv_sub(id) AS (' +
+  'SELECT i.id FROM items i ' +
+  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_conv = 1 ' +
+  'WHERE i.parent_item_id = ? ' +
+  'UNION ' +
+  'SELECT i.id FROM items i ' +
+  'JOIN conv_sub s ON i.parent_item_id = s.id ' +
+  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_conv = 1)';
+
+const FOLLOWING_FOLDERS_CTE =
+  'WITH RECURSIVE fld_sub(id) AS (' +
+  'SELECT i.id FROM items i ' +
+  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1 ' +
+  'WHERE i.parent_item_id = ? ' +
+  'UNION ' +
+  'SELECT i.id FROM items i ' +
+  'JOIN fld_sub s ON i.parent_item_id = s.id ' +
+  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1)';
+
 export function propagateParentChanges(
   db: SqliteDatabase,
+  limits: Limits,
   rootId: string,
   convId: string | null,
-  folderIds: readonly string[],
   now: number,
 ): void {
-  const descendants = queryItemDescendants(db, rootId);
-  if (descendants.length === 0) return;
-  const updConv = db.prepare(
-    'UPDATE items SET conversation_id = ?, updated_at = ? WHERE id = ?',
-    'prop_conv',
-  );
-  const delF = db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'prop_del_f');
-  const insF = db.prepare(
-    'INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at) VALUES (?, ?, ?)',
-    'prop_ins_f',
-  );
-  const fGet = db.prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'prop_fget');
-  const convByItem = new Map<string, string | null>([[rootId, convId]]);
-  const foldersByItem = new Map<string, readonly string[]>([[rootId, folderIds]]);
-  const liveIds: string[] = [];
+  const hasChild = db
+    .prepare('SELECT 1 AS ok FROM items WHERE parent_item_id = ? LIMIT 1', 'prop_has_child')
+    .get<{ ok: number }>(rootId);
+  if (!hasChild) return;
 
-  for (const desc of descendants) {
-    const parentConv = convByItem.get(desc.parent_item_id) ?? null;
-    const parentFolders = foldersByItem.get(desc.parent_item_id) ?? [];
-    if (desc.follows_conv === 1) {
-      if (desc.conversation_id !== parentConv) updConv.run(parentConv, now, desc.id);
-      convByItem.set(desc.id, parentConv);
-    } else {
-      convByItem.set(desc.id, desc.conversation_id);
-    }
-    if (desc.follows_folders === 1) {
-      delF.run(desc.id);
-      for (const fid of parentFolders) insF.run(desc.id, fid, now);
-      foldersByItem.set(desc.id, parentFolders);
-    } else {
-      foldersByItem.set(
-        desc.id,
-        fGet.all<{ folder_id: string }>(desc.id).map((r) => r.folder_id),
-      );
-    }
-    if (desc.status === 'live') liveIds.push(desc.id);
-  }
-  if (liveIds.length > 0) recomputeItems(db, liveIds, now);
+  db.prepare(
+    `${FOLLOWING_CONV_CTE}
+     UPDATE items SET conversation_id = ?, updated_at = ?
+     WHERE id IN (SELECT id FROM conv_sub) AND conversation_id IS NOT ?`,
+    'prop_conv_set',
+  ).run(rootId, convId, now, convId);
+  db.prepare(
+    `${FOLLOWING_FOLDERS_CTE}
+     DELETE FROM item_folders WHERE item_id IN (SELECT id FROM fld_sub)`,
+    'prop_del_f_set',
+  ).run(rootId);
+  db.prepare(
+    `${FOLLOWING_FOLDERS_CTE}
+     INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at)
+     SELECT s.id, rf.folder_id, ?
+     FROM fld_sub s
+     JOIN item_folders rf ON rf.item_id = ?`,
+    'prop_ins_f_set',
+  ).run(rootId, now, rootId);
+  recomputeByWhere(
+    db,
+    limits,
+    `items.id IN (${ITEM_SUBTREE_CTE} SELECT id FROM item_sub WHERE depth > 0)`,
+    [rootId],
+    now,
+  );
 }
 
 export interface TierResolutionResult {
@@ -212,6 +226,7 @@ export interface TierResolutionResult {
 
 export function resolveWriteTier(params: {
   readonly db: SqliteDatabase;
+  readonly limits: Limits;
   readonly secretScreen: SecretScreen;
   readonly kind: 'upsert' | 'extract' | 'import_settled';
   readonly input: UpsertItemInput | RecordExtractResultInput | ImportSettledItemInput;
@@ -232,6 +247,7 @@ export function resolveWriteTier(params: {
 }): TierResolutionResult {
   const {
     db,
+    limits,
     secretScreen,
     kind,
     input,
@@ -288,7 +304,7 @@ export function resolveWriteTier(params: {
       metaJson = scr.masked_metadata ? JSON.stringify(scr.masked_metadata) : '{}';
     }
   } else if (imp) {
-    const own = resolveOwnRuleTier(db, {
+    const own = resolveOwnRuleTier(db, limits, {
       itemId,
       accountId,
       source,
@@ -297,7 +313,7 @@ export function resolveWriteTier(params: {
       folderIds,
       personIds,
     });
-    const pTier = resolveParentItemRuleTier(db, parentItemId);
+    const pTier = resolveParentItemRuleTier(db, limits, parentItemId);
     const effRule =
       own && pTier !== null && pTier > own.tier
         ? { tier: pTier, tierSource: 'owner_rule' as const }
@@ -318,7 +334,7 @@ export function resolveWriteTier(params: {
     if (bodyChanged && ex) {
       db.prepare('DELETE FROM item_judge_verdicts WHERE item_id = ?', 'write_clr_jv').run(itemId);
     }
-    const own = resolveOwnRuleTier(db, {
+    const own = resolveOwnRuleTier(db, limits, {
       itemId,
       accountId,
       source,
@@ -334,7 +350,7 @@ export function resolveWriteTier(params: {
       judgeVersion = ex.judge_version;
       judgedHash = ex.judged_hash;
       judgedAt = ex.judged_at;
-      const pTier = resolveParentItemRuleTier(db, parentItemId);
+      const pTier = resolveParentItemRuleTier(db, limits, parentItemId);
       if (pTier !== null && (pTier > tier || (tierSource === 'pending' && pTier >= tier))) {
         tier = pTier;
         tierSource = 'owner_rule';
@@ -344,7 +360,7 @@ export function resolveWriteTier(params: {
         judgedAt = null;
       }
     } else {
-      const resolved = resolveEffectiveTierForItem(db, {
+      const resolved = resolveEffectiveTierForItem(db, limits, {
         itemId,
         accountId,
         source,

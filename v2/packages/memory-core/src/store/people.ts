@@ -2,6 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { IdentityKey, JoinPeopleResult, UpsertIdentityInput } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_RESERVED_LOCAL,
@@ -11,7 +12,6 @@ import {
   type Identity,
   type Level,
   type OwnerRule,
-  type PeopleExclusion,
 } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { mapIdentity } from './helpers.ts';
@@ -143,6 +143,7 @@ function replacePersonIdInJsonValue(
 
 function mergePersonRules(
   db: SqliteDatabase,
+  limits: Limits,
   fromPersonId: string,
   intoPersonId: string,
   now: number,
@@ -152,7 +153,7 @@ function mergePersonRules(
       "SELECT * FROM owner_rules WHERE target_kind = 'person' AND target_id = ?",
       'join_p_rules_from',
     )
-    .all<OwnerRule>(fromPersonId);
+    .all<OwnerRule>(limits.TOTAL_MATCHING_CAP, fromPersonId);
   const intoTierRule =
     db
       .prepare(
@@ -212,7 +213,7 @@ function mergePersonRules(
       "SELECT id, value_json FROM owner_rules WHERE rule_kind IN ('person_about','person_correction')",
       'join_p_rules_embedded',
     )
-    .all<{ id: string; value_json: string }>();
+    .all<{ id: string; value_json: string }>(limits.TOTAL_MATCHING_CAP);
   const updVal = db.prepare(
     'UPDATE owner_rules SET value_json = ?, updated_at = ? WHERE id = ?',
     'join_p_rule_val',
@@ -233,6 +234,7 @@ function mergePersonRules(
 
 export function applyJoinPeople(
   db: SqliteDatabase,
+  limits: Limits,
   fromPersonId: string,
   intoPersonId: string,
   _reason: string,
@@ -282,28 +284,35 @@ export function applyJoinPeople(
     ).run(intoPersonId, fromPersonId);
     db.prepare('DELETE FROM item_people WHERE person_id = ?', 'join_p_del_ip').run(fromPersonId);
 
-    const fromExcls = db
-      .prepare(
-        'SELECT person_a_id, person_b_id, created_at FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ?',
-        'join_p_excl_list',
-      )
-      .all<PeopleExclusion>(fromPersonId, fromPersonId);
-    const insExcl = db.prepare(
-      'INSERT OR IGNORE INTO people_exclusions(person_a_id, person_b_id, created_at) VALUES (?, ?, ?)',
-      'join_p_excl_ins',
+    db.prepare(
+      `INSERT OR IGNORE INTO people_exclusions(person_a_id, person_b_id, created_at)
+       SELECT CASE WHEN ? < other_id THEN ? ELSE other_id END,
+              CASE WHEN ? < other_id THEN other_id ELSE ? END,
+              created_at
+       FROM (
+         SELECT CASE WHEN person_a_id = ? THEN person_b_id ELSE person_a_id END AS other_id,
+                created_at
+         FROM people_exclusions
+         WHERE person_a_id = ? OR person_b_id = ?
+       )
+       WHERE other_id != ?`,
+      'join_p_excl_move',
+    ).run(
+      intoPersonId,
+      intoPersonId,
+      intoPersonId,
+      intoPersonId,
+      fromPersonId,
+      fromPersonId,
+      fromPersonId,
+      intoPersonId,
     );
-    for (const e of fromExcls) {
-      const other = e.person_a_id === fromPersonId ? e.person_b_id : e.person_a_id;
-      if (other === intoPersonId) continue;
-      const [a, b] = intoPersonId < other ? [intoPersonId, other] : [other, intoPersonId];
-      insExcl.run(a, b, e.created_at);
-    }
     db.prepare(
       'DELETE FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ?',
       'join_p_excl_del',
     ).run(fromPersonId, fromPersonId);
 
-    mergePersonRules(db, fromPersonId, intoPersonId, now);
+    mergePersonRules(db, limits, fromPersonId, intoPersonId, now);
 
     if (Number(fromRow.is_exchanged) === 1 && Number(intoRow.is_exchanged) === 0) {
       db.prepare(
@@ -315,7 +324,7 @@ export function applyJoinPeople(
     db.prepare('DELETE FROM people WHERE id = ?', 'join_p_del_from').run(fromPersonId);
 
     const sel = targetSelector('person', intoPersonId);
-    const affected = recomputeByWhere(db, sel.sql, sel.params, now);
+    const affected = recomputeByWhere(db, limits, sel.sql, sel.params, now);
     return { status: 'joined', affected_item_count: affected };
   })();
 }

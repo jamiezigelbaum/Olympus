@@ -10,6 +10,7 @@ import type {
   OwnerRuleChangeCheck,
   UpsertOwnerRuleInput,
 } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
 import {
   LEVEL_PRIVATE,
   LEVEL_RESERVED_LOCAL,
@@ -24,18 +25,18 @@ import {
   type OwnerRuleTargetKind,
 } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
+import { parseStringArrayJson } from './helpers.ts';
 import {
   buildRuleLookup,
   resolveEffectiveTierWithLookup,
   type TierRuleRow,
 } from './rule-resolver.ts';
 import {
-  loadLinkMap,
   parseRuleSnapshot,
   recomputeByWhere,
   recordRuleChangeRow,
   targetSelector,
-  type CandidateItemRow,
+  walkCandidateItems,
 } from './rules.ts';
 
 export interface ApplyOwnerRuleChangeOpts {
@@ -266,34 +267,19 @@ function planOwnerRuleChange(db: SqliteDatabase, change: OwnerRuleChange): Plann
 
 function wouldAnyItemLower(
   db: SqliteDatabase,
+  limits: Limits,
   targetKind: OwnerRuleTargetKind,
   targetId: string,
   mutation: TierMutation,
 ): boolean {
   if (mutation.op === 'none') return false;
-  const sel = targetSelector(targetKind, targetId);
-  const baseWhere =
-    `items.status = 'live' AND items.tier != ${LEVEL_SECRET} ` +
-    `AND items.tier_source != 'secret_screen' AND (${sel.sql})`;
-  const rows = db
-    .prepare(
-      `SELECT items.id, items.account_id, items.source, items.parent_item_id,
-              items.conversation_id, items.sender_identity_id, idn.person_id AS sender_person_id,
-              items.body_hash, items.tier, items.tier_source
-       FROM items LEFT JOIN identities idn ON idn.id = items.sender_identity_id
-       WHERE ${baseWhere}`,
-      'rc_sim_rows',
-    )
-    .all<CandidateItemRow>(...sel.params);
-  if (rows.length === 0) return false;
-
   const activeRows = db
     .prepare(
       'SELECT id, target_kind, target_id, tier FROM owner_rules ' +
         "WHERE rule_kind = 'tier' AND tier IS NOT NULL",
       'rc_sim_rules',
     )
-    .all<TierRuleRow>();
+    .all<TierRuleRow>(limits.TOTAL_MATCHING_CAP);
   let simulated: TierRuleRow[];
   if (mutation.op === 'delete') {
     simulated = activeRows.filter((r) => r.id !== mutation.ruleId);
@@ -310,50 +296,50 @@ function wouldAnyItemLower(
     }
   }
   const afterLookup = buildRuleLookup(simulated);
-  const foldersByItem =
-    afterLookup.rules.folder.size > 0
-      ? loadLinkMap(db, 'item_folders', 'folder_id', baseWhere, sel.params)
-      : null;
-  const peopleByItem =
-    afterLookup.rules.person.size > 0
-      ? loadLinkMap(db, 'item_people', 'person_id', baseWhere, sel.params)
-      : null;
-
-  for (const r of rows) {
-    const next = resolveEffectiveTierWithLookup(db, afterLookup, {
-      itemId: r.id,
-      accountId: r.account_id,
-      source: r.source,
-      parentItemId: r.parent_item_id,
-      conversationId: r.conversation_id,
-      senderIdentityId: r.sender_identity_id,
-      senderPersonId: r.sender_person_id,
-      bodyHash: r.body_hash,
-      folderIds: foldersByItem?.get(r.id) ?? [],
-      personIds: peopleByItem?.get(r.id) ?? [],
-    });
-    if (next.tier < r.tier) return true;
-  }
-  return false;
+  const sel = targetSelector(targetKind, targetId);
+  let lowers = false;
+  walkCandidateItems(db, limits, afterLookup, sel.sql, sel.params, 'rc_sim_rows', (rows) => {
+    for (const r of rows) {
+      const next = resolveEffectiveTierWithLookup(db, afterLookup, {
+        itemId: r.id,
+        accountId: r.account_id,
+        source: r.source,
+        parentItemId: r.parent_item_id,
+        conversationId: r.conversation_id,
+        senderIdentityId: r.sender_identity_id,
+        senderPersonId: r.sender_person_id,
+        bodyHash: r.body_hash,
+        folderIds: parseStringArrayJson(r.folder_ids_json),
+        personIds: parseStringArrayJson(r.person_ids_json),
+      });
+      if (next.tier < r.tier) {
+        lowers = true;
+        return false;
+      }
+    }
+  });
+  return lowers;
 }
 
-function wouldPlanLower(db: SqliteDatabase, plan: PlannedChangeBase): boolean {
+function wouldPlanLower(db: SqliteDatabase, limits: Limits, plan: PlannedChangeBase): boolean {
   if (ruleRank(plan.afterTier) < ruleRank(plan.beforeTier)) return true;
   if (plan.ruleKind !== 'tier') return false;
-  return wouldAnyItemLower(db, plan.targetKind, plan.targetId, plan.mutation);
+  return wouldAnyItemLower(db, limits, plan.targetKind, plan.targetId, plan.mutation);
 }
 
 export function evaluateOwnerRuleChange(
   db: SqliteDatabase,
+  limits: Limits,
   change: OwnerRuleChange,
 ): OwnerRuleChangeCheck {
   const plan = planOwnerRuleChange(db, change);
   if (!plan.found) return { found: false, lowers: false };
-  return { found: true, lowers: wouldPlanLower(db, plan) };
+  return { found: true, lowers: wouldPlanLower(db, limits, plan) };
 }
 
 export function applyOwnerRuleChangeTx(
   db: SqliteDatabase,
+  limits: Limits,
   change: OwnerRuleChange,
   opts: ApplyOwnerRuleChangeOpts,
 ): ApplyOwnerRuleChangeResult {
@@ -361,7 +347,7 @@ export function applyOwnerRuleChangeTx(
   return db.transaction<ApplyOwnerRuleChangeResult>(() => {
     const plan = planOwnerRuleChange(db, change);
     if (!plan.found) return { status: 'not_found' };
-    if (wouldPlanLower(db, plan) && opts.tap !== 'given') {
+    if (wouldPlanLower(db, limits, plan) && opts.tap !== 'given') {
       return { status: 'needs_tap' };
     }
 
@@ -392,7 +378,7 @@ export function applyOwnerRuleChangeTx(
       let affected = 0;
       if (plan.ruleKind === 'tier' && (nextTier !== null || plan.beforeTier !== null)) {
         const sel = targetSelector(plan.targetKind, plan.targetId);
-        affected = recomputeByWhere(db, sel.sql, sel.params, opts.nowMs);
+        affected = recomputeByWhere(db, limits, sel.sql, sel.params, opts.nowMs);
       }
       const changeId = recordRuleChangeRow(
         db,
@@ -415,7 +401,7 @@ export function applyOwnerRuleChangeTx(
       let affected = 0;
       if (plan.ruleKind === 'tier') {
         const sel = targetSelector(plan.targetKind, plan.targetId);
-        affected = recomputeByWhere(db, sel.sql, sel.params, opts.nowMs);
+        affected = recomputeByWhere(db, limits, sel.sql, sel.params, opts.nowMs);
       }
       const changeId = recordRuleChangeRow(
         db,
@@ -464,7 +450,7 @@ export function applyOwnerRuleChangeTx(
     let affected = 0;
     if (plan.ruleKind === 'tier') {
       const sel = targetSelector(plan.targetKind, plan.targetId);
-      affected = recomputeByWhere(db, sel.sql, sel.params, opts.nowMs);
+      affected = recomputeByWhere(db, limits, sel.sql, sel.params, opts.nowMs);
     }
     db.prepare(
       'UPDATE changes SET undone_at = ? WHERE id = ? AND undone_at IS NULL',

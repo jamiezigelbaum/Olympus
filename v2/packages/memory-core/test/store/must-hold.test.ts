@@ -262,7 +262,7 @@ describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
                SELECT i.id FROM cand JOIN items i ON i.id = cand.item_id
                ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
             )
-            .all<{ detail: string }>('embed', qOpts.limit, 'embed', qOpts.now_ms, qOpts.limit)
+            .all<{ detail: string }>(100, 'embed', qOpts.limit, 'embed', qOpts.now_ms, qOpts.limit)
             .map((r) => String(r.detail));
           const joined = plan.join('\n');
           expect(joined).not.toMatch(/\bSCAN (?:items|work_owed|chunks)\b/i);

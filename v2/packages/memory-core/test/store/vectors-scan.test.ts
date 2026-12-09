@@ -330,6 +330,7 @@ async function openRecordedStore(dir: string, readonly = true) {
       };
       const all = stmt.all.bind(stmt);
       const get = stmt.get.bind(stmt);
+      const iterate = stmt.iterate?.bind(stmt);
       stmt.all = (...params: unknown[]) => {
         const rows = all(...params) as SqlRow[];
         record(rows);
@@ -340,6 +341,19 @@ async function openRecordedStore(dir: string, readonly = true) {
         record(row ? [row] : []);
         return row;
       };
+      if (iterate) {
+        stmt.iterate = function* (...params: unknown[]) {
+          const seen: SqlRow[] = [];
+          try {
+            for (const row of iterate(...params) as IterableIterator<SqlRow>) {
+              seen.push(row);
+              yield row;
+            }
+          } finally {
+            record(seen);
+          }
+        };
+      }
       return stmt;
     };
     return this.prepare(sql);
@@ -397,7 +411,7 @@ describe('50,000-vector Store', () => {
       reads.length = 0;
       const result = await store.searchVectors(low, { vector, filter: fixture.filter, limit: 3 });
       const pages = reads.filter((read) => read.vectorProjection);
-      const pageLimit = deps.limits.VECTOR_SCAN_PAGE_ROWS;
+      const pageLimit = deps.limits.STORE_PAGE_ROWS;
       const tags = pages.flatMap((page) => page.vectorTags);
       const violations: string[] = [];
       const wholeItemReads = reads.filter(
