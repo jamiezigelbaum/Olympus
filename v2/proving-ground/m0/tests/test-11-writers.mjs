@@ -1,7 +1,12 @@
 /**
  * Driver for Test 11-writers (runs under Bun with bun:sqlite and under Node with better-sqlite3).
  *
- *   <runtime> test-11-writers.mjs <bun|node> <db-path> <busy-timeout-ms> <ordinary-writers> <stagger-ms>
+ *   <runtime> test-11-writers.mjs <bun|node> <db-path> <busy-timeout-ms> <ordinary-writers> <stagger-ms> [conn|queue]
+ *
+ * Write path `conn` (default): each write runs on its own connection with the busy_timeout.
+ * Write path `queue`: no second connection. Each thread only sends its write to the engine
+ * thread, which queues it behind the raise and runs it on the same connection that ran the
+ * raise, once the raise has committed; its wait runs from the send to its own commit.
  *
  * Main thread: one transaction (BEGIN IMMEDIATE) that inserts an owner rule and raises the
  * folder's items, as Test 11 does. Other threads: <ordinary-writers> ordinary writes and one
@@ -39,7 +44,16 @@ function percentile(values, p) {
 }
 
 // Shared state: [0] phase (0 = waiting, 1 = raise holds the lock, 2 = raise committed), [1] ready count.
-if (!isMainThread && parentPort) {
+if (!isMainThread && parentPort && workerData.writePath === 'queue') {
+  const { index, kind, staggerMs, state } = workerData;
+  const shared = new Int32Array(state);
+  Atomics.add(shared, 1, 1);
+  while (Atomics.load(shared, 0) === 0) Atomics.wait(shared, 0, 0, 50);
+  sleepSync(index * staggerMs);
+  const duringTx = Atomics.load(shared, 0) === 1;
+  // hrtime is one monotonic clock for every thread of the process.
+  parentPort.postMessage({ kind, index, duringTx, sentAt: nowMs(), otherItem: workerData.otherItem });
+} else if (!isMainThread && parentPort) {
   const { driver, dbPath, busyMs, index, kind, staggerMs, state } = workerData;
   const shared = new Int32Array(state);
   const db = await openDb(driver, dbPath);
@@ -84,7 +98,8 @@ if (!isMainThread && parentPort) {
   db.close();
   parentPort.postMessage({ kind, ok, busy, duringTx, waitMs });
 } else {
-  const [driver, dbPath, busyArg, writersArg, staggerArg] = process.argv.slice(2);
+  const [driver, dbPath, busyArg, writersArg, staggerArg, pathArg] = process.argv.slice(2);
+  const writePath = pathArg === 'queue' ? 'queue' : 'conn';
   const busyMs = Number(busyArg);
   const writers = Number(writersArg);
   const staggerMs = Number(staggerArg);
@@ -95,21 +110,52 @@ if (!isMainThread && parentPort) {
   db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyMs};`);
   const totalItems = db.prepare('SELECT COUNT(*) AS c FROM items').get().c;
 
+  // Queue path: the engine thread runs each queued write on its own connection, in arrival order,
+  // once the raise has committed (messages are only handled after the raise returns).
+  const now0 = Date.now();
+  const qRule = db.prepare(
+    `INSERT INTO owner_rules (id, target_kind, target_id, rule_kind, tier, source_origin, created_at, updated_at)
+     VALUES ('rule-approval-1', 'item', ?, 'tier', 20, 'dashboard', ?, ?)`,
+  );
+  const qChange = db.prepare(
+    `INSERT INTO changes (id, actor, op, target_kind, target_id, before_json, after_json, created_at)
+     VALUES ('chg-approval-1', 'owner', 'approve', 'item', ?, '{}', '{}', ?)`,
+  );
+  const qUpdate = db.prepare(`UPDATE items SET updated_at = ? WHERE id = ?`);
+  const runQueued = (m) => {
+    let ok = false;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      if (m.kind === 'approval') {
+        qRule.run(`item-${m.index}`, now0, now0);
+        qChange.run(`item-${m.index}`, now0);
+      } else {
+        qUpdate.run(now0, `item-${m.otherItem}`);
+      }
+      db.exec('COMMIT');
+      ok = true;
+    } catch {
+      try { db.exec('ROLLBACK'); } catch {}
+    }
+    return { kind: m.kind, ok, busy: false, duringTx: m.duringTx, waitMs: nowMs() - m.sentAt };
+  };
+
   const self = fileURLToPath(import.meta.url);
   const results = [];
   const workers = [];
   for (let i = 0; i <= writers; i++) {
     const kind = i === writers ? 'approval' : 'ordinary';
     const w = new Worker(self, {
-      workerData: { driver, dbPath, busyMs, index: i, kind, staggerMs, state, otherItem: totalItems - 1 - i },
+      workerData: { driver, dbPath, busyMs, index: i, kind, staggerMs, state, otherItem: totalItems - 1 - i, writePath },
     });
     workers.push(w);
     results.push(new Promise((resolve) => {
-      w.on('message', resolve);
+      w.on('message', (m) => resolve(writePath === 'queue' ? runQueued(m) : m));
       w.on('error', () => resolve({ kind, ok: false, busy: false, duringTx: false, waitMs: null, crashed: true }));
     }));
   }
-  while (Atomics.load(shared, 1) < writers + 1) sleepSync(10);
+  // Yield while the threads start: a blocked main thread can hold back worker start-up (Bun 1.3 on Linux hung here).
+  while (Atomics.load(shared, 1) < writers + 1) await new Promise((r) => setTimeout(r, 10));
 
   const txStart = nowMs();
   db.exec('BEGIN IMMEDIATE');

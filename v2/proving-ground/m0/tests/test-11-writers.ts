@@ -4,7 +4,10 @@
  * Same made-up store and raise as Test 11 (defaults 1.53M items, raise 500,000). While the raise
  * transaction holds the write lock, 20 ordinary writes and one approval-decision write arrive
  * from other threads, each on its own connection with the same busy_timeout. Records how long
- * each waited and whether any failed (a busy_timeout that expires is a failure). Both drivers:
+ * each waited and whether any failed (a busy_timeout that expires is a failure). A second arm
+ * per driver sends the same writes through one writer inside the engine process instead: a
+ * queue served by the connection that runs the raise, queued behind it, no second connection
+ * (`*_engine_queue`). Both drivers:
  *   - bun_sqlite          (Bun + bun:sqlite + worker threads)
  *   - node_better_sqlite3 (Node + better-sqlite3 + worker_threads)
  */
@@ -21,15 +24,17 @@ import {
   type ErrorCode,
   type SafeError,
 } from '../lib/result-writer.ts';
+import type { ARM_11W } from '../lib/schemas.ts';
 import { nowMs, round } from '../lib/stats.ts';
 import { seedRuleRaiseDb } from './test-11.ts';
 
-type Arm = 'bun_sqlite' | 'node_better_sqlite3';
+type Arm = (typeof ARM_11W)[number];
 
 function runArm(arm: Arm, dbPath: string, busyMs: number, writers: number, staggerMs: number, outDir: string) {
   const driver = join(import.meta.dir, 'test-11-writers.mjs');
-  const [cmd, mode] = arm === 'bun_sqlite' ? [process.execPath, 'bun'] : ['node', 'node'];
-  const proc = spawnSync(cmd, [driver, mode, dbPath, String(busyMs), String(writers), String(staggerMs)], {
+  const [cmd, mode] = arm.startsWith('bun_sqlite') ? [process.execPath, 'bun'] : ['node', 'node'];
+  const writePath = arm.endsWith('_engine_queue') ? 'queue' : 'conn';
+  const proc = spawnSync(cmd, [driver, mode, dbPath, String(busyMs), String(writers), String(staggerMs), writePath], {
     encoding: 'utf8',
     maxBuffer: 4 * 1024 * 1024,
   });
@@ -83,11 +88,11 @@ async function main(): Promise<void> {
     const baseDb = join(workDir, 'base.sqlite');
     seedRuleRaiseDb(baseDb, totalItems, raiseCount);
     const arms = [];
-    for (const arm of ['bun_sqlite', 'node_better_sqlite3'] as const) {
+    for (const arm of ['bun_sqlite', 'node_better_sqlite3', 'bun_sqlite_engine_queue', 'node_better_sqlite3_engine_queue'] as const) {
       const db = join(workDir, `${arm}.sqlite`);
       copyFileSync(baseDb, db);
       const r = runArm(arm, db, busyMs, writers, staggerMs, outDir);
-      if (r.status !== 'ok') errors.push(makeError(r.reason_code, 'tests/test-11-writers.ts', 90));
+      if (r.status !== 'ok') errors.push(makeError(r.reason_code, 'tests/test-11-writers.ts', 95));
       arms.push(r);
       rmSync(db, { force: true });
       rmSync(`${db}-wal`, { force: true });

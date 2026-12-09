@@ -213,6 +213,10 @@ export const VARIANTS_1AP = [
 ] as const;
 
 export const ARM_11 = ['bun_sqlite', 'node_better_sqlite3'] as const;
+// 11-writers: the busy_timeout arms (other connections) and the engine-queue arms (one writer).
+export const ARM_11W = [...ARM_11, 'bun_sqlite_engine_queue', 'node_better_sqlite3_engine_queue'] as const;
+export const MERGE_MODES_7 = ['rrf', 'lexical_only'] as const;
+export const LEXICAL_INDEX_7 = ['store_fts', 'temp_fts', 'none'] as const;
 
 const num: SchemaNode = { kind: 'number' };
 const numOrNull: SchemaNode = { kind: 'number', nullable: true };
@@ -611,6 +615,25 @@ export const TEST_SCHEMAS: Record<TestId, SchemaNode> = {
       n100_p50_ms: numOrNull,
       n100_p95_ms: numOrNull,
       n100_ms_per_doc: numOrNull,
+      n20_p50_ms: numOrNull,
+      n20_p95_ms: numOrNull,
+      n20_ms_per_doc: numOrNull,
+      n50_cut_p50_ms: numOrNull,
+      n50_cut_p95_ms: numOrNull,
+      n50_cut_ms_per_doc: numOrNull,
+      cut_chars: int,
+      n50_cut_total_chars: int,
+      top10_merge_mode: { kind: 'enum', values: MERGE_MODES_7 },
+      top10_lexical_index: { kind: 'enum', values: LEXICAL_INDEX_7 },
+      top10_candidates: int,
+      top10_queries_planned: int,
+      top10_queries_run: int,
+      top10_queries_skipped: int,
+      top10_queries_changed: int,
+      top10_items_swapped_mean: numOrNull,
+      top10_items_swapped_max: intOrNull,
+      top10_first_changed: int,
+      top10_rerank_p50_ms: numOrNull,
       peak_rss_mb: numOrNull,
       reason_code: { kind: 'enum', values: ERROR_CODES },
       server_ctx_size: numOrNull,
@@ -726,6 +749,11 @@ export const TEST_SCHEMAS: Record<TestId, SchemaNode> = {
       sampled_photos: int,
       planted_variant: { kind: 'enum', values: VARIANTS_1AP, nullable: true },
       planted_found: { kind: 'boolean', nullable: true },
+      explained_cos_threshold: num,
+      photos_explained_by_device: { kind: 'boolean', nullable: true },
+      texts_explained_by_device_or_8192: { kind: 'boolean', nullable: true },
+      stopped_early: bool,
+      variants_not_run: int,
       items: {
         kind: 'array',
         maxItems: 64,
@@ -790,7 +818,7 @@ export const TEST_SCHEMAS: Record<TestId, SchemaNode> = {
         item: {
           kind: 'object',
           properties: {
-            arm: { kind: 'enum', values: ARM_11 },
+            arm: { kind: 'enum', values: ARM_11W },
             status: { kind: 'enum', values: STATUS_CODES },
             reason_code: { kind: 'enum', values: ERROR_CODES },
             tx_ms: numOrNull,

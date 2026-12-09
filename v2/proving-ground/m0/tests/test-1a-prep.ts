@@ -20,6 +20,12 @@
  * Also per item: whether v1's input hash (sha256 of the embedding text, and of the picture's
  * digest for a photo) matches the text this test builds (input_hash_match).
  *
+ * Order and early stop: device_cpu runs first, then max_tokens_8192. If the device alone brings
+ * every photo to the stored vector (cosine >= M0_1AP_EXPLAINED_COS, default 0.999) and every
+ * text item reaches it under device_cpu or the 8,192 cut, the remaining variants are not run
+ * (stopped_early). M0_1AP_ALL=1 runs every variant regardless. The threshold only decides
+ * whether to keep measuring; it is recorded, and it is not a pass mark.
+ *
  * Made-up proof: on synthetic data with M0_1AP_PLANT=<variant>, the stored vectors are replaced
  * by the stub embedding of that variant's input, and the result says whether the best variant
  * for every item is the planted one.
@@ -215,6 +221,12 @@ async function main(): Promise<void> {
       : null;
 
   const defs = variantDefs();
+  const explainedCos = Number(process.env.M0_1AP_EXPLAINED_COS ?? '0.999');
+  const runAll = process.env.M0_1AP_ALL === '1';
+  let photosExplained: boolean | null = null;
+  let textsExplained: boolean | null = null;
+  let stoppedEarly = false;
+  let variantsNotRun = 0;
   const plantName = process.env.M0_1AP_PLANT as Variant | undefined;
   const plant = dataMode === 'synthetic' && plantName ? defs.find((d) => d.variant === plantName) : undefined;
   if (plant && baseSettings) {
@@ -251,6 +263,11 @@ async function main(): Promise<void> {
         plant && final
           ? itemsSummary().every((it, i) => !applies(plant, samples[i]!) || !plant.input(samples[i]!) || it.best_variant === plant.variant)
           : null,
+      explained_cos_threshold: explainedCos,
+      photos_explained_by_device: photosExplained,
+      texts_explained_by_device_or_8192: textsExplained,
+      stopped_early: stoppedEarly,
+      variants_not_run: variantsNotRun,
       items: final ? itemsSummary() : [],
       variants: variantsOut,
       cells,
@@ -288,18 +305,41 @@ async function main(): Promise<void> {
     });
 
   if (!baseSettings) {
-    errors.push(makeError('model_missing', 'tests/test-1a-prep.ts', 291));
+    errors.push(makeError('model_missing', 'tests/test-1a-prep.ts', 308));
     write(true);
     return;
   }
 
-  // Group variants by engine settings: one helper process per group.
+  // Group variants by engine settings: one helper process per group. The device group runs
+  // first and the 8,192 cut second; if they explain every item, the rest is not run.
   const groups = new Map<string, VariantDef[]>();
+  const firstKeys = ['device_cpu', 'max_tokens_8192'].map((v) => JSON.stringify(defs.find((d) => d.variant === v)!.engine));
+  for (const k of firstKeys) groups.set(k, []);
   for (const d of defs) {
     const key = JSON.stringify(d.engine);
     groups.set(key, [...(groups.get(key) ?? []), d]);
   }
+  const explained = (variants: Variant[], pick: (s: SampledChunk) => boolean): boolean | null => {
+    const idx = samples.map((s, i) => (pick(s) ? i : -1)).filter((i) => i >= 0);
+    if (idx.length === 0) return null;
+    return idx.every((i) => variants.some((v) => {
+      const c = cos.get(v)?.[i];
+      return typeof c === 'number' && c >= explainedCos;
+    }));
+  };
+  let groupsDone = 0;
   for (const [key, groupDefs] of groups) {
+    if (groupsDone === firstKeys.length) {
+      photosExplained = explained(['device_cpu'], (s) => s.itemKind === 'photo');
+      textsExplained = explained(['device_cpu', 'max_tokens_8192'], (s) => s.itemKind !== 'photo');
+      if (!runAll && photosExplained !== false && textsExplained !== false && (photosExplained || textsExplained)) {
+        stoppedEarly = true;
+        variantsNotRun = defs.length - cos.size;
+        localLog(outDir, '1a-prep', `stopped after device_cpu and max_tokens_8192: ${variantsNotRun} variants not run`);
+        break;
+      }
+    }
+    groupsDone++;
     const settings = { ...baseSettings, ...JSON.parse(key) };
     const reqs: Array<{ variant: Variant; index: number; input: { text: string; image?: string } }> = [];
     for (const d of groupDefs) {
@@ -331,7 +371,7 @@ async function main(): Promise<void> {
         cosine_p50: percentile(vals, 50),
         cosine_max: maxVal(vals),
       });
-      if (vals.length < wanted) errors.push(makeError('helper_protocol_error', 'tests/test-1a-prep.ts', 334));
+      if (vals.length < wanted) errors.push(makeError('helper_protocol_error', 'tests/test-1a-prep.ts', 374));
       samples.forEach((s, i) => {
         if (!applies(d, s) || !d.input(s)) return;
         cells.push({
