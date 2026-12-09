@@ -26,6 +26,7 @@ const OWNER_RULE_WRITE_METHODS = new Set([
 
 export interface Rule3FileContext {
   readonly inStore: boolean;
+  readonly inStoreTest: boolean;
   readonly isV1ArchiveWriter: boolean;
   readonly inReadOnlySqlExemption: boolean;
   readonly inCoreIndex: boolean;
@@ -50,6 +51,7 @@ export function prepareRule3File(params: {
 }): Rule3FileContext {
   const { rootDir, rel, edges, add } = params;
   const inStore = rel.startsWith('packages/memory-core/src/store/');
+  const inStoreTest = rel.startsWith('packages/memory-core/test/store/');
   const inGate = rel.startsWith('packages/olympus/src/gate/');
   const inMigrator = rel.startsWith('tools/migrate-v1/');
   const inMigratorRead = rel.startsWith('tools/migrate-v1/src/read/');
@@ -73,7 +75,7 @@ export function prepareRule3File(params: {
   const elevatedAliases = new Set<string>(['createElevatedReadScope']);
   for (const edge of edges) {
     const allowedBuiltinSqliteDriver =
-      (inReadOnlySqlExemption || isV1ArchiveWriter) &&
+      (inReadOnlySqlExemption || isV1ArchiveWriter || inStoreTest) &&
       edge.kind !== 'export' &&
       edge.specifier !== null &&
       BUILTIN_SQLITE_DRIVER_PACKAGES.has(edge.specifier);
@@ -90,9 +92,14 @@ export function prepareRule3File(params: {
         `imports SQL driver "${edge.specifier}" outside memory-core/src/store/**`,
       );
     }
-    if (!inStore && !isUnitTestFile(rel) && !isChecker && edge.specifier) {
+    if (!inStore && !isChecker && edge.specifier) {
       const internalMod = matchedStoreInternalImport(rootDir, rel, edge.specifier);
-      if (internalMod !== null) {
+      const allowedInternal =
+        internalMod !== null &&
+        (internalMod === 'store/driver.ts'
+          ? inStoreTest && edge.kind !== 'export'
+          : isUnitTestFile(rel));
+      if (internalMod !== null && !allowedInternal) {
         add(
           3,
           rel,
@@ -131,6 +138,7 @@ export function prepareRule3File(params: {
 
   return {
     inStore,
+    inStoreTest,
     isV1ArchiveWriter,
     inReadOnlySqlExemption,
     inCoreIndex,
@@ -149,7 +157,13 @@ export function checkRule3AstNode(
   ctx: Rule3FileContext,
   add: AddBreach,
 ): void {
-  if (!ctx.inStore && !ctx.isV1ArchiveWriter && !ctx.isChecker && !isModuleSpecifierNode(node)) {
+  if (
+    !ctx.inStore &&
+    !ctx.inStoreTest &&
+    !ctx.isV1ArchiveWriter &&
+    !ctx.isChecker &&
+    !isModuleSpecifierNode(node)
+  ) {
     const sqlText =
       staticStringValue(node) ?? (ts.isTemplateExpression(node) ? templateSqlText(node) : null);
     if (sqlText !== null) {
