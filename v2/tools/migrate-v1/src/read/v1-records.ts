@@ -1,6 +1,7 @@
 // Wall 1 record collector: turns every v1 row, sidecar entry, and matching rule for an item
 // into flat V1LevelRecord entries with zero filtering on level, copy state, or rule direction.
 
+import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
 import {
   LEVEL_SECRET,
@@ -18,19 +19,111 @@ import {
   type V1RecordAbout,
 } from './v1-levels.ts';
 import type { MigratedOwnerRule } from './v1-settings.ts';
-import {
-  v1SubjectKey,
-  type IntentFact,
-  type LedgerFact,
-  type OverrideFact,
-  type RawChunk,
-  type SecretLocRow,
-  type SnifferFact,
-  type StoreCopy,
-  type TierCopyFact,
-  type WindowFact,
-} from './v1-sidecars.ts';
 import type { V1TrustDomainName } from './v1-sources.ts';
+
+export interface Keyed {
+  provider: string;
+  account_scope: string;
+  conversation_key?: string;
+  conv?: string;
+  provider_item_id: string;
+}
+export interface RawRow extends Keyed {
+  item_pk: number;
+  family: string | null;
+  conv: string;
+  title: string | null;
+  locator_uri: string | null;
+  mime_type: string | null;
+  authored_at: string | null;
+  fetched_at: string | null;
+  indexed_at: string | null;
+  content_hash: string | null;
+  trust_tier: string | null;
+  tombstoned: number;
+  sync_run_id: string | null;
+  sender_id: string | null;
+  sender_label: string | null;
+  sender_is_owner: number | null;
+  folder_keys_json: string | null;
+  labels_json: string | null;
+  bytes_available: number | null;
+  size_bytes: number | null;
+  source_version: string | null;
+  parent_local_item_id: string | null;
+  deferred_locator: string | null;
+}
+export interface RawChunk {
+  chunk_index: number;
+  bounded_text: string;
+  content_hash: string;
+  media_path: string | null;
+  media_sha256: string | null;
+  media_verdicts: readonly string[];
+  embedding: Uint8Array | null;
+  embedding_model: string | null;
+  embedding_provider: string | null;
+  embedding_backend: string | null;
+  embedding_dim: number | null;
+  embedding_epoch: string | null;
+  embedding_current: boolean;
+  embedding_stored_numbers: number;
+}
+export interface LedgerFact {
+  readonly autoMetaClaim: Level | null;
+  readonly autoMetaOkClaim: Level | null;
+  readonly autoContClaim: Level | null;
+  readonly autoContOkClaim: Level | null;
+  readonly ovMetaClaim: Level | null;
+  readonly ovMetaOkClaim: Level | null;
+  readonly ovContClaim: Level | null;
+  readonly ovContOkClaim: Level | null;
+  readonly ruleMetaClaim: Level | null;
+  readonly ruleMetaOkClaim: Level | null;
+  readonly ruleContClaim: Level | null;
+  readonly ruleContOkClaim: Level | null;
+  readonly targetMetaClaim: Level | null;
+  readonly targetContClaim: Level | null;
+  readonly storedDomainClaim: Level | null;
+  readonly storedTrustClaim: Level | null;
+  readonly anyPending: boolean;
+  readonly anyRouted: boolean;
+  readonly anyUnread: boolean;
+  readonly convKeys: readonly string[];
+}
+export interface TierCopyFact {
+  readonly curBodyClaim: Level | null;
+  readonly oldBodyClaim: Level | null;
+  readonly curMetaClaim: Level | null;
+  readonly oldMetaClaim: Level | null;
+  readonly convKeys: readonly string[];
+}
+export interface OverrideFact {
+  readonly maxClaim: Level | null;
+  readonly maxKnownClaim: Level | null;
+  readonly hasUnreadable: boolean;
+}
+export type IntentFact = { readonly hasSecret: boolean; readonly hasDeletion: boolean };
+export type SnifferFact = { readonly curMax: Level | null; readonly oldMax: Level | null };
+export type WindowFact = SnifferFact & { readonly curKnown: boolean };
+export interface SecretLocRow extends Keyed {
+  locator: string | null;
+  detected_at: string;
+}
+export interface StoreCopy {
+  readonly domain: V1TrustDomainName;
+  readonly row: RawRow;
+  readonly maxTrustClaim: Level;
+  readonly anyTombstoned: boolean;
+  readonly chunks: readonly RawChunk[];
+  readonly connectorId: string | null;
+  readonly active: boolean;
+}
+
+export const v1SubjectKey = (p: string, a: string, c: string, id: string): string =>
+  createHash('sha256')
+    .update(JSON.stringify([p, a, c, id]))
+    .digest('hex');
 
 export interface MigratedChunk {
   readonly chunk_index: number;

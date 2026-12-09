@@ -915,7 +915,6 @@ function plantMacLayoutWithSecretTraps(fakeHome: string): {
     join(xdgCfg, 'dashboard-session.secret'),
     join(xdgCfg, 'handles.json'),
     join(xdgCfg, 'messaging-capture.telegram.json'),
-    join(xdgCfg, 'messaging-capture.whatsapp.json'),
     join(olympusCfg, 'backup-key.json'),
     join(olympusCfg, 'zkapi-consult-state.json'),
     join(olympusCfg, 'pending-oauth', 'req-1.json'),

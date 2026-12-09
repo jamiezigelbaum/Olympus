@@ -7,7 +7,8 @@
 // Wall 6: every settings copy is checked whole against its closed shape before reading entries.
 // Wall 7 & 8: 5-row yield table decides every yielded field; five bounded sizes; counts-only report.
 
-import { dirname } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { dirname, isAbsolute } from 'node:path';
 import {
   LEVEL_SECRET,
   type ExtractStatus,
@@ -57,17 +58,19 @@ import {
   inferConvKind,
   parseJsonArr,
   parseMs,
+  v1SubjectKey,
   type MigratedChunk,
 } from './v1-records.ts';
 import {
   loadV1Settings,
+  resolveV1AccountConfig,
   type MigratedOwnerRule,
   type V1AppliedSettingsEntry,
   type V1EntryOutcomeCount,
   type V1IgnoredSettingsCopy,
   type V1SettingsEntryCount,
 } from './v1-settings.ts';
-import { openV1TierSetSession, v1SubjectKey } from './v1-sidecars.ts';
+import { openV1TierSetSession } from './v1-sidecars.ts';
 import {
   discoverV1TierSets,
   inferV2MediaKind,
@@ -100,7 +103,12 @@ export interface MigratedItemSettlement {
   readonly secret_tombstone: boolean;
   readonly file_state_id?: V1FileStateId | null;
   readonly extract_status: ExtractStatus;
+  readonly extract_partial?: boolean;
   readonly extract_error: string | null;
+  readonly ocr?: boolean;
+  readonly original_path?: string | null;
+  readonly mime_type?: string | null;
+  readonly size_bytes?: number | null;
   readonly chunks: readonly MigratedChunk[];
   readonly level_records: readonly V1LevelRecord[];
   readonly v1_parity: V1ItemParityFact;
@@ -122,6 +130,7 @@ export interface MigratedSourceBatch {
   readonly part: string;
   readonly slot: string;
   readonly account_external_id: string;
+  readonly config_json?: string;
   readonly batch: MigratedBatch;
   readonly settlements: readonly MigratedItemSettlement[];
 }
@@ -179,6 +188,40 @@ export interface V1Reader {
 }
 
 const FAILED_EXTRACT = new Set(['failed', 'failed_terminal', 'failed_retryable']);
+const WA_MEDIA_LOCATOR_PFX = 'whatsapp-media-file:v1:';
+
+function resolveKeptOriginal(
+  row: {
+    readonly deferred_locator: string | null;
+    readonly bytes_available: number | null;
+    readonly mime_type: string | null;
+    readonly size_bytes: number | null;
+  } | null,
+  readRoots: readonly string[],
+): {
+  readonly original_path: string;
+  readonly mime_type: string | null;
+  readonly size_bytes: number | null;
+} | null {
+  if (!row?.deferred_locator || row.bytes_available === 0) return null;
+  if (!row.deferred_locator.startsWith(WA_MEDIA_LOCATOR_PFX)) return null;
+  const rawPath = row.deferred_locator.slice(WA_MEDIA_LOCATOR_PFX.length);
+  if (!isAbsolute(rawPath)) return null;
+  let realPath: string;
+  try {
+    realPath = resolveV1PathInRoots(rawPath, readRoots);
+  } catch {
+    return null;
+  }
+  if (!existsSync(realPath)) return null;
+  const st = statSync(realPath);
+  if (!st.isFile()) return null;
+  return {
+    original_path: rawPath,
+    mime_type: row.mime_type ?? null,
+    size_bytes: typeof row.size_bytes === 'number' ? row.size_bytes : st.size,
+  };
+}
 
 interface BatchBuf {
   items: MigratedItem[];
@@ -211,6 +254,7 @@ function flushBuf(
   set: V1TierSet,
   part: string,
   account: string,
+  configJson: string | null,
   buf: BatchBuf,
   done: boolean,
 ): MigratedSourceBatch {
@@ -220,6 +264,7 @@ function flushBuf(
     part,
     slot: set.slot,
     account_external_id: account,
+    ...(configJson ? { config_json: configJson } : {}),
     batch: {
       conversations: [...buf.convs.values()],
       folders: [...buf.folders.values()],
@@ -252,6 +297,12 @@ function* readTierSetBatches(
   const xFolderReader = openV1XFolderReader(set.reconcileDbPath, opts.ctx);
   const session = openV1TierSetSession(set, opts.ctx, opts.carryVectors);
   const part = set.family ?? set.spec.defaultPart;
+  const accountConfig = resolveV1AccountConfig(
+    appliedSettings,
+    set.spec.v1SourceId,
+    set.spec.v1Provider,
+  );
+  const configJson = Object.keys(accountConfig).length > 0 ? JSON.stringify(accountConfig) : null;
   let activeAccount: string | null = null;
   const buf: BatchBuf = {
     items: [],
@@ -308,7 +359,7 @@ function* readTierSetBatches(
           ? ''
           : chosenChunks.length
             ? chosenChunks.map((c) => c.bounded_text).join('')
-            : (ext?.ocrText ?? '');
+            : '';
       const primarySubj = row
         ? v1SubjectKey(row.provider, row.account_scope, row.conv, row.provider_item_id)
         : null;
@@ -403,10 +454,14 @@ function* readTierSetBatches(
         const sender = row
           ? buildSenderFact(row.sender_id, row.sender_label, row.sender_is_owner)
           : null;
+        const parentExternalId = row?.parent_local_item_id
+          ? loaded.lookupParentExternalId(row.provider, row.account_scope, row.parent_local_item_id)
+          : null;
         return {
           item: {
             part,
             external_id: itemId,
+            ...(parentExternalId ? { parent_external_id: parentExternalId } : {}),
             conversation_external_id: conv || null,
             ...(outIds.length ? { folder_external_ids: outIds } : {}),
             media_kind: mediaKind,
@@ -450,6 +505,11 @@ function* readTierSetBatches(
         } satisfies Record<V1YieldRow['yields'], () => unknown>
       )[yieldRow.yields]();
       const keepText = Boolean(fileState?.keepText);
+      const isPartial = yieldRow.carryText && keepText && Boolean(ext?.partial);
+      const isOcr = yieldRow.carryText && keepText && Boolean(ext?.ocr);
+      const keptOriginal = yieldRow.carryText
+        ? resolveKeptOriginal(row, opts.ctx.places.readRoots)
+        : null;
       const trustDomains = allCopies.length
         ? [...new Set(allCopies.map((c) => c.domain))]
         : (['secure_local'] as const);
@@ -461,10 +521,15 @@ function* readTierSetBatches(
         secret_tombstone: yieldRow.secretTombstone,
         file_state_id: fileStateId,
         extract_status: yieldRow.carryText ? (fileState?.extractStatus ?? 'skipped') : 'skipped',
+        ...(isPartial ? { extract_partial: true } : {}),
         extract_error:
           yieldRow.carryExtractError && fileState?.keepError
             ? (ext?.error ?? 'extract_failed')
-            : null,
+            : isPartial
+              ? 'partial_read'
+              : null,
+        ...(isOcr ? { ocr: true } : {}),
+        ...(keptOriginal ?? {}),
         chunks: yieldRow.carryChunks && keepText ? buildMigratedChunks(chosenChunks) : [],
         level_records: levelRecords,
         v1_parity: {
@@ -489,7 +554,7 @@ function* readTierSetBatches(
         buf.items.length >= opts.batchSize ||
         buf.bytes + itemBytes + metaBytes() > V1_BATCH_MAX_BYTES;
       if (activeAccount !== null && buf.items.length > 0 && overCap)
-        yield flushBuf(set, part, activeAccount, buf, false);
+        yield flushBuf(set, part, activeAccount, configJson, buf, false);
       activeAccount = account;
       buf.bytes += itemBytes + metaBytes();
       for (const f of emitted.folders)
@@ -500,7 +565,7 @@ function* readTierSetBatches(
       buf.settlements.push(settlement);
     }
     if (activeAccount !== null && buf.items.length > 0)
-      yield flushBuf(set, part, activeAccount, buf, true);
+      yield flushBuf(set, part, activeAccount, configJson, buf, true);
   } finally {
     session.close();
     xFolderReader.close();

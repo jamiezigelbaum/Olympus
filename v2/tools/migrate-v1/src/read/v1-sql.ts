@@ -68,7 +68,7 @@ export interface V1FrozenRootSet {
 
 const OWNER_ONLY_MASK = 0o077; // number-ok: POSIX group/other permission bits
 export const V1_READ_PAGE_SIZE = 500; // number-ok: SQLite keyset page size
-export const V1_BATCH_MAX_BYTES = 4_194_304; // number-ok: max UTF-8 payload bytes per yielded batch (4 MiB)
+export const V1_BATCH_MAX_BYTES = 4_718_592; // number-ok: max UTF-8 payload bytes per yielded batch (4.5 MiB; holds one 2.2 MB item body + chunks)
 const STAGE_DIR_NAME = 'olympus-v1-stage';
 const STAGE_OWNER = '@olympus/migrate-v1';
 const STAGE_LEAF_PREFIX = 'v1stage';
@@ -100,7 +100,7 @@ const FORBIDDEN_BASENAMES = new Set([
 const FORBIDDEN_PATTERNS: readonly RegExp[] = [
   /(?:^|\/)(?:session|connect-relay|pending-oauth)(?:\/|$)/i,
   /(?:^|\/)telegram[^/]*\.session(?:-journal|-wal|-shm)?$/i,
-  /(?:^|\/)messaging-capture\.[^/]+\.json$/i,
+  /(?:^|\/)messaging-capture\.(?!whatsapp\.json$)[^/]+\.json$/i,
   /(?:^|\/)(?:secrets\.enc|handles\.json)\.lock\.db/i,
   /(?:^|\/)(?:credential-broker-state\.json|zkapi-consult-state\.json)\.lock\.db/i,
 ];

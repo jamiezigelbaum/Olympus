@@ -11,7 +11,8 @@ export type V1SettingsFileKind =
   | 'mail_source_scopes'
   | 'chat_floors'
   | 'file_source_scopes'
-  | 'ingestion_exclusions';
+  | 'ingestion_exclusions'
+  | 'whatsapp_capture_grant';
 export type StopCode =
   | 'not a document'
   | 'wrong type'
@@ -65,7 +66,7 @@ export type Shape =
   | { t: 'str'; empty?: true; re?: RegExp }
   | { t: 'bool' }
   | { t: 'int' }
-  | { t: 'enum'; vals: readonly (string | number)[] }
+  | { t: 'enum'; vals: readonly (string | number | boolean)[] }
   | { t: 'arr'; item: Shape }
   | ObjShape
   | { t: 'oneOf'; keys: readonly string[]; val: Shape; kv?: readonly [string, string] }
@@ -74,7 +75,7 @@ export type Shape =
 
 const [S, B, I]: [Shape, Shape, Shape] = [{ t: 'str' }, { t: 'bool' }, { t: 'int' }];
 const SND: Shape = { t: 'str', re: /^(?:[^\s@"()]+)?@[a-z0-9.-]+\.[a-z]{2,}$/i };
-const en = (...vals: (string | number)[]): Shape => ({ t: 'enum', vals });
+const en = (...vals: (string | number | boolean)[]): Shape => ({ t: 'enum', vals });
 const arr = (item: Shape): Shape => ({ t: 'arr', item });
 const obj = (f: Readonly<Record<string, FieldSpec>>, x?: Omit<ObjShape, 't' | 'f'>): ObjShape => ({
   t: 'obj',
@@ -271,6 +272,31 @@ const fileAppr = obj({
   'previous_permissions?': nt(prevPerms, 'Historical snapshot of prior file scope permissions.'),
 });
 
+const WA_SCOPE_ENTRY =
+  '(?:kind:(?:dm|group|community)|(?!kind)[A-Za-z0-9._:-]{1,192}@[A-Za-z0-9.-]{1,63})';
+const WA_SCOPE: Shape = {
+  t: 'str',
+  re: new RegExp(`^(?:\\*|${WA_SCOPE_ENTRY}(?:\\s*,\\s*${WA_SCOPE_ENTRY})*)$`),
+};
+const waSecretEnvItem = obj({
+  env: nt(S, 'Secret environment variable name; never resolved.'),
+  secretKey: nt(S, 'Secret key name; never resolved.'),
+});
+const waEnv = obj(
+  {
+    OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS: effF('whatsapp_capture_scope', WA_SCOPE),
+    'OLYMPUS_WHATSAPP_STATE_DIR?': nt(S, 'Legacy WhatsApp bridge state directory env var.'),
+    'OLYMPUS_WHATSAPP_QR_STDOUT?': nt(S, 'WhatsApp pairing QR stdout flag.'),
+    'OLYMPUS_WHATSAPP_PAIR_TTY_QR?': nt(S, 'WhatsApp pairing TTY QR flag.'),
+  },
+  { entry: true },
+);
+const waProducer = obj({
+  source: nt(en('whatsapp'), 'Producer source; matches top-level grant source.'),
+  env: boxF(waEnv),
+  secretEnvironment: nt(arr(waSecretEnvItem), 'Secret env key names only; never read or resolved.'),
+});
+
 export const SETTINGS_SHAPES: Readonly<Record<V1SettingsFileKind, Shape>> = {
   tier_rules: obj({
     schemaVersion: nt(V1, 'Format version of tier-rules.json.'),
@@ -305,6 +331,16 @@ export const SETTINGS_SHAPES: Readonly<Record<V1SettingsFileKind, Shape>> = {
     schemaVersion: nt(V1, 'Format version of sources/ingestion-exclusions.json.'),
     rules: boxF(arr(exclRule)),
     'previous_read_rules?': nt(prevExcl, 'Historical snapshot of prior exclusion rules.'),
+  }),
+  whatsapp_capture_grant: obj({
+    version: nt(V1, 'Format version of messaging-capture.whatsapp.json.'),
+    source: selF('provider', en('whatsapp'), 'all', true),
+    handle: idF(S),
+    'sessionPath?': nt(S, 'Legacy WhatsApp session path.'),
+    'accountProof?': nt(S, 'Verified messaging account reference.'),
+    'pairingPending?': nt(en(true), 'Pending re-pairing flag.'),
+    producer: boxF(waProducer),
+    grantedAt: nt(S, 'ISO timestamp when capture grant was written.'),
   }),
 };
 
@@ -374,7 +410,7 @@ export function checkShape(
     return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? null : err('wrong type');
   if (sh.t === 'enum') {
     if (typeof val !== typeof sh.vals[0]) return err('wrong type');
-    return sh.vals.includes(val as string | number) ? null : err('unknown value');
+    return sh.vals.includes(val as string | number | boolean) ? null : err('unknown value');
   }
   if (sh.t === 'arr') {
     if (!Array.isArray(val)) return err('wrong type');

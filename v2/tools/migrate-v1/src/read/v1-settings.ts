@@ -89,6 +89,7 @@ export type V1AppliedAccess = {
 export type V1AppliedPolicy = {
   readonly rules: readonly MigratedOwnerRule[];
   readonly access: V1AppliedAccess | null;
+  readonly accountConfig: Readonly<Record<string, string>>;
 };
 
 export const V1_SETTINGS_PLACES = Object.freeze(
@@ -100,6 +101,7 @@ export const V1_SETTINGS_PLACES = Object.freeze(
       ['chat_floors', 'chat-floors.json'],
       ['file_source_scopes', 'file-source-scopes.json'],
       ['ingestion_exclusions', 'sources/ingestion-exclusions.json'],
+      ['whatsapp_capture_grant', 'messaging-capture.whatsapp.json'],
     ] as const
   ).map(([kind, relPath]) => Object.freeze({ kind, relPath })),
 );
@@ -248,6 +250,12 @@ const SELECTOR_TABLE: Readonly<Record<string, (v: unknown, t: V1PolicyTarget) =>
 type ResolvedEffect =
   | { readonly kind: 'rule'; readonly rule: MigratedOwnerRule; readonly protective: boolean }
   | { readonly kind: 'access'; readonly access: V1AppliedAccess; readonly protective: boolean }
+  | {
+      readonly kind: 'account_config';
+      readonly key: string;
+      readonly value: string;
+      readonly protective: boolean;
+    }
   | { readonly kind: 'modifier' };
 const findSel = (e: ExtractedEntry, ...ks: readonly string[]) =>
   e.selectors.find((s) => ks.includes(s.kind)) ?? null;
@@ -335,6 +343,15 @@ const EFFECT_TABLE: Readonly<Record<string, (v: unknown, e: ExtractedEntry) => R
     const key = pfxs?.[0] ?? fids?.[0] ?? null;
     return accEff(SYNC_MODE_MAP[v as string]!, 'ingestion_exclusions', key, true);
   },
+  whatsapp_capture_scope: (v) => {
+    const scope = (v as string).trim();
+    return {
+      kind: 'account_config',
+      key: 'capture_scope',
+      value: scope,
+      protective: scope !== '*',
+    };
+  },
 };
 
 export const V1_SETTINGS_NOTE_FIELDS: readonly V1SettingsNoteField[] = verifySettingsShapes(
@@ -367,13 +384,39 @@ export function applyV1SettingsToTarget(
 ): V1AppliedPolicy {
   const rules: MigratedOwnerRule[] = [];
   let access: V1AppliedAccess | null = null;
+  const accountConfig: Record<string, string> = {};
   for (const applied of entries) {
     const res = applyV1SettingsEntry(applied, target);
     if (!res) continue;
     if (res.kind === 'rule') rules.push(res.rule);
-    else if (!access || MODE_RANK[res.access.mode] > MODE_RANK[access.mode]) access = res.access;
+    else if (res.kind === 'account_config') {
+      if (
+        !Object.hasOwn(accountConfig, res.key) ||
+        (accountConfig[res.key] === '*' && res.protective)
+      )
+        accountConfig[res.key] = res.value;
+    } else if (!access || MODE_RANK[res.access.mode] > MODE_RANK[access.mode]) access = res.access;
   }
-  return { rules, access };
+  return { rules, access, accountConfig };
+}
+
+export function resolveV1AccountConfig(
+  entries: readonly V1AppliedSettingsEntry[],
+  v1SourceId: string,
+  provider: string,
+): Readonly<Record<string, string>> {
+  return applyV1SettingsToTarget(entries, {
+    v1SourceId,
+    provider,
+    conv: '',
+    path: null,
+    folders: [],
+    labels: [],
+    sender: null,
+    receivedMs: null,
+    mimeType: null,
+    sizeBytes: null,
+  }).accountConfig;
 }
 
 export function makeMigratedOwnerRule(s: {
