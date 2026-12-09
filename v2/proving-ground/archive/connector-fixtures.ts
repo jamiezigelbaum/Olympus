@@ -7,8 +7,12 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { FIXTURE_CFG, isoOffset, makeSpeechWav } from './formats.ts';
 import {
-  GROUPS, PEOPLE, PLANTED_FACTS, X_FOLDERS,
-  type XBookmarkSummary, type XLongPostFixture,
+  GROUPS,
+  PEOPLE,
+  PLANTED_FACTS,
+  X_FOLDERS,
+  type XBookmarkSummary,
+  type XLongPostFixture,
 } from './world.ts';
 
 const expandFacts = (s: string): string =>
@@ -20,20 +24,33 @@ function xTweetObj(p: XLongPostFixture, shortUrl: string, mediaKeys?: string[]) 
   const au = PEOPLE[p.authorIdx]!;
   const uStart = Math.max(0, p.fullText.indexOf(p.url));
   const urlEnt = {
-    start: uStart, end: uStart + p.url.length, url: shortUrl,
-    expanded_url: p.url, unwound_url: p.url,
-    display_url: p.url.replace(/^https?:\/\//, ''), title: p.urlTitle,
+    start: uStart,
+    end: uStart + p.url.length,
+    url: shortUrl,
+    expanded_url: p.url,
+    unwound_url: p.url,
+    display_url: p.url.replace(/^https?:\/\//, ''),
+    title: p.urlTitle,
   };
   return {
-    id: p.id, text: p.shortText, author_id: `xu-${au.id}`, created_at: isoOffset(p.createdMin),
-    lang: 'en', note_tweet: { text: p.fullText, entities: { urls: [urlEnt] } },
+    id: p.id,
+    text: p.shortText,
+    author_id: `xu-${au.id}`,
+    created_at: isoOffset(p.createdMin),
+    lang: 'en',
+    note_tweet: { text: p.fullText, entities: { urls: [urlEnt] } },
     entities: { urls: [urlEnt] },
     ...(p.quotedId ? { referenced_tweets: [{ type: 'quoted', id: p.quotedId }] } : {}),
     ...(mediaKeys ? { attachments: { media_keys: mediaKeys } } : {}),
   };
 }
 
-export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummary): void {
+export function writeConnectorFixtures(
+  outDir: string,
+  xSummary: XBookmarkSummary,
+  speechProgram: string,
+  workDir: string,
+): void {
   const dir = join(outDir, 'connectors');
   const waMedia = join(dir, 'whatsapp-media');
   mkdirSync(waMedia, { recursive: true });
@@ -45,18 +62,26 @@ export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummar
       'referenced_tweets,conversation_id',
     expansions:
       'author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id',
-    'user.fields': 'id,name,username', 'media.fields': 'media_key,type,url,alt_text',
+    'user.fields': 'id,name,username',
+    'media.fields': 'media_key,type,url,alt_text',
   };
   const xUser = (p: (typeof PEOPLE)[number]) => ({
-    id: `xu-${p.id}`, name: p.name, username: p.xHandle,
+    id: `xu-${p.id}`,
+    name: p.name,
+    username: p.xHandle,
   });
   const sh = FIXTURE_CFG.shortUrlBase;
   const okH = (rem: number) => ({
-    'x-rate-limit-limit': '180', 'x-rate-limit-remaining': String(rem),
+    'x-rate-limit-limit': '180',
+    'x-rate-limit-remaining': String(rem),
   });
   const ex = (
-    path: string, query: Record<string, string> | undefined, status: number,
-    headers: Record<string, string>, body: unknown, attempt?: number,
+    path: string,
+    query: Record<string, string> | undefined,
+    status: number,
+    headers: Record<string, string>,
+    body: unknown,
+    attempt?: number,
   ) => ({
     request: { method: 'GET', path, ...(query ? { query } : {}), ...(attempt ? { attempt } : {}) },
     response: { status, headers, body },
@@ -69,38 +94,47 @@ export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummar
     source_shape_ref: 'olympus-v1/src/workers/x-bookmarks/api.ts:118-328',
     user_id: 'u-owner-1',
     exchanges: [
-      ex(fd, { max_results: '2' }, 200, okH(179), { // number-ok: HTTP/RL
+      ex(fd, { max_results: '2' }, 200, okH(179), {
+        // number-ok: HTTP/RL
         data: X_FOLDERS.slice(0, 2),
         meta: { result_count: 2, next_token: 'fold-p2' },
       }),
-      ex(fd, { max_results: '2', pagination_token: 'fold-p2' }, 200, okH(178), { // number-ok: HTTP
+      ex(fd, { max_results: '2', pagination_token: 'fold-p2' }, 200, okH(178), {
+        // number-ok: HTTP
         data: X_FOLDERS.slice(2),
         meta: { result_count: 1 },
       }),
-      ex(bm, { max_results: '2', ...richQuery }, 200, okH(177), { // number-ok: HTTP/RL
+      ex(bm, { max_results: '2', ...richQuery }, 200, okH(177), {
+        // number-ok: HTTP/RL
         data: [xTweetObj(fresh, `${sh}/synth01`, ['3_910001']), xTweetObj(recent, `${sh}/synth02`)],
         includes: {
           users: [xUser(jose!), xUser(zoe!), xUser(lukasz!)],
-          tweets: [{
-            id: recent.quotedId,
-            text: recent.quotedText,
-            author_id: `xu-${lukasz!.id}`,
-            created_at: isoOffset(-90), // number-ok: offset
-            entities: {
-              urls: [{
-                url: `${sh}/synth02q`,
-                expanded_url: quoteUrl,
-                unwound_url: quoteUrl,
-                display_url: quoteUrl.replace(/^https?:\/\//, ''),
-              }],
+          tweets: [
+            {
+              id: recent.quotedId,
+              text: recent.quotedText,
+              author_id: `xu-${lukasz!.id}`,
+              created_at: isoOffset(-90), // number-ok: offset
+              entities: {
+                urls: [
+                  {
+                    url: `${sh}/synth02q`,
+                    expanded_url: quoteUrl,
+                    unwound_url: quoteUrl,
+                    display_url: quoteUrl.replace(/^https?:\/\//, ''),
+                  },
+                ],
+              },
             },
-          }],
-          media: [{
-            media_key: '3_910001',
-            type: 'photo',
-            url: `${FIXTURE_CFG.mediaBaseUrl}/spruce.jpg`,
-            alt_text: 'Spruce soundboard resonance plot',
-          }],
+          ],
+          media: [
+            {
+              media_key: '3_910001',
+              type: 'photo',
+              url: `${FIXTURE_CFG.mediaBaseUrl}/spruce.jpg`,
+              alt_text: 'Spruce soundboard resonance plot',
+            },
+          ],
         },
         meta: { result_count: 2, next_token: 'bm-p2' },
       }),
@@ -121,21 +155,30 @@ export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummar
           data: [xTweetObj(mayaChen, `${sh}/synth03`), xTweetObj(mayaPatel, `${sh}/synth04`)],
           includes: {
             users: [xUser(mayaC!), xUser(mayaP!), xUser(jose!)],
-            tweets: [{
-              id: mayaChen.quotedId,
-              text: mayaChen.quotedText,
-              author_id: `xu-${jose!.id}`,
-              created_at: isoOffset(-110), // number-ok: offset
-            }],
+            tweets: [
+              {
+                id: mayaChen.quotedId,
+                text: mayaChen.quotedText,
+                author_id: `xu-${jose!.id}`,
+                created_at: isoOffset(-110), // number-ok: offset
+              },
+            ],
           },
           meta: { result_count: 2 },
         },
         2,
       ),
-      ex(`${fd}/${X_FOLDERS[0]!.id}`, undefined, 200, {}, { // number-ok: HTTP 200
-        data: [{ id: recent.id }, { id: mayaChen.id }],
-        meta: { result_count: 2 },
-      }),
+      ex(
+        `${fd}/${X_FOLDERS[0]!.id}`,
+        undefined,
+        200,
+        {},
+        {
+          // number-ok: HTTP 200
+          data: [{ id: recent.id }, { id: mayaChen.id }],
+          meta: { result_count: 2 },
+        },
+      ),
       ex(
         '/2/tweets',
         { ids: `${fresh.id},700000000000000000`, ...richQuery },
@@ -144,12 +187,14 @@ export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummar
         {
           data: [xTweetObj(fresh, `${sh}/synth01`)],
           includes: { users: [xUser(jose!)] },
-          errors: [{
-            resource_id: '700000000000000000',
-            parameter: 'ids',
-            title: 'Not Found Error',
-            type: `${FIXTURE_CFG.problemBaseUrl}/resource-not-found`,
-          }],
+          errors: [
+            {
+              resource_id: '700000000000000000',
+              parameter: 'ids',
+              title: 'Not Found Error',
+              type: `${FIXTURE_CFG.problemBaseUrl}/resource-not-found`,
+            },
+          ],
         },
       ),
     ],
@@ -161,19 +206,19 @@ export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummar
       file: 'wa-vn-en-01.wav',
       lang: 'en' as const,
       t: PLANTED_FACTS.voiceTranscript,
-      wav: makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en'),
+      wav: makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en', speechProgram, workDir),
     },
     pt: {
       file: 'wa-vn-pt-long.wav',
       lang: 'pt' as const,
       t: PLANTED_FACTS.ptVoiceTranscript,
-      wav: makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt'),
+      wav: makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt', speechProgram, workDir),
     },
     self: {
       file: 'wa-vn-self-01.wav',
       lang: 'en' as const,
       t: PLANTED_FACTS.selfVoiceTranscript,
-      wav: makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en'),
+      wav: makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en', speechProgram, workDir),
     },
   };
   const transcripts: Record<string, unknown> = {};
@@ -192,32 +237,46 @@ export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummar
   );
 
   const chatMap: Record<string, [string, string]> = {
-    zoe: [zoe!.waJid!, zoe!.name], ana: [ana!.waJid!, ana!.name],
-    lukasz: [lukasz!.waJid!, lukasz!.name], studio: [GROUPS.studioJid, GROUPS.studioName],
-    pt: [GROUPS.ptJid, GROUPS.ptName], guild: [GROUPS.guildJid, GROUPS.guildName],
+    zoe: [zoe!.waJid!, zoe!.name],
+    ana: [ana!.waJid!, ana!.name],
+    lukasz: [lukasz!.waJid!, lukasz!.name],
+    studio: [GROUPS.studioJid, GROUPS.studioName],
+    pt: [GROUPS.ptJid, GROUPS.ptName],
+    guild: [GROUPS.guildJid, GROUPS.guildName],
   };
   const events = FIXTURE_CFG.waEvents.map((ev) => {
     const [chat_jid, chat_name] = chatMap[ev.chat]!;
     const s = PEOPLE[ev.sender]!;
     const ts = isoOffset(ev.min);
     const base: Record<string, unknown> = {
-      id: ev.id, chat_jid, chat_name, sender_jid: ev.useLid ? s.waLid : s.waJid,
+      id: ev.id,
+      chat_jid,
+      chat_name,
+      sender_jid: ev.useLid ? s.waLid : s.waJid,
       sender_name: 'sname' in ev && ev.sname !== undefined ? ev.sname : s.name,
       ...(ev.fromMe || ev.sname === '' ? {} : { sender_contact_name: s.name }),
-      from_me: ev.fromMe, timestamp: ts, text: expandFacts(ev.text),
+      from_me: ev.fromMe,
+      timestamp: ts,
+      text: expandFacts(ev.text),
     };
     if ('audio' in ev && ev.audio) {
       const a = audioMap[ev.audio as keyof typeof audioMap];
       Object.assign(base, {
-        media_type: 'audio', media_path: `whatsapp-media/${a.file}`, media_mime: 'audio/wav',
-        media_duration_seconds: a.wav.durationSec, download_status: 'downloaded',
+        media_type: 'audio',
+        media_path: `whatsapp-media/${a.file}`,
+        media_mime: 'audio/wav',
+        media_duration_seconds: a.wav.durationSec,
+        download_status: 'downloaded',
       });
     }
     if ('reaction' in ev && ev.reaction) {
       Object.assign(base, {
-        media_type: 'reaction', reaction_target_id: ev.reaction,
-        reaction_target_chat_jid: chat_jid, reaction_key: '👍',
-        reaction_removed: false, reaction_sender_timestamp_ms: Date.parse(ts),
+        media_type: 'reaction',
+        reaction_target_id: ev.reaction,
+        reaction_target_chat_jid: chat_jid,
+        reaction_key: '👍',
+        reaction_removed: false,
+        reaction_sender_timestamp_ms: Date.parse(ts),
       });
     }
     if ('extra' in ev && ev.extra) {

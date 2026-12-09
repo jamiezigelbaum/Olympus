@@ -197,7 +197,10 @@ test('P9 passes clean requests in every supported wire form', () =>
     });
     const outcome = await fixture.run();
     assert.ok(statuses.length >= cases.length, outcome.stderr);
-    assert.ok(statuses.every((status) => status === 200), 'every clean request was allowed');
+    assert.ok(
+      statuses.every((status) => status === 200),
+      'every clean request was allowed',
+    );
     assert.equal(received(), statuses.length);
     assert.ok((await Bun.file(fixture.logFile).text()).trim(), 'proxy recorded the requests');
     assert.equal(privacy(outcome)?.status, 'pass', privacy(outcome)?.detail ?? outcome.stderr);

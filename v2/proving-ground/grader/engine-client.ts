@@ -261,14 +261,14 @@ export class EngineClient {
     paginate: boolean,
     merge: (a: T, n: T) => T,
     useSecure = false,
-  ): Promise<{ data: DoneOrDenied<T>; elapsedMs: number; pages: number }> {
+  ): Promise<{ data: DoneOrDenied<T>; elapsedMs: number; firstElapsedMs: number; pages: number }> {
     const first = await this.postVerb<T>(
       path,
       { input, turn } as VerbReadRequest | VerbSearchRequest,
       useSecure,
     );
     if (!paginate || first.data.status !== 'done' || !first.data.next_cursor)
-      return { ...first, pages: 1 };
+      return { ...first, firstElapsedMs: first.elapsedMs, pages: 1 };
     const seen = new Set<string>(input.cursor ? [input.cursor] : []);
     let acc = first.data;
     let elapsedMs = first.elapsedMs;
@@ -287,7 +287,7 @@ export class EngineClient {
       acc = { ...acc, ...merge(acc, next.data) };
       cursor = next.data.next_cursor;
     }
-    return { data: acc, elapsedMs, pages };
+    return { data: acc, elapsedMs, firstElapsedMs: first.elapsedMs, pages };
   }
 
   read(input: ReadInput, turn: TurnFacts, opts: { paginate?: boolean; useSecure?: boolean } = {}) {

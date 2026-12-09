@@ -87,7 +87,7 @@ const NON_EMPTY = wSet(
     'test_file run_at name unit load measurement_point source_file path result_file kind ' +
     'engine_url token_file secure_token_file archive_dir output_file models_file proxy_log ' +
     'transcript_file rss_log ceilings_file p10_result target_evidence upstream_url token ' +
-    'provider_item_id method',
+    'provider_item_id method run_id producer host target_id',
 );
 const POS_INTS = wSet(
   'limit last_n sample_size pid total pages threshold_lines named_limits_count fts vector merge ' +
@@ -99,7 +99,8 @@ const NON_NEG_INTS = wSet(
     'unreadable_count partial_extract_count extracting judging embedding downloading_models ' +
     'pass fail not_graded kept_total open_total question_word_count target_item_length ' +
     'sample_count lines ceiling totalItems low mid secret tombstoned request_bytes ' +
-    'response_chars distinct_secure_items_in_turn poll_interval_ms names_only_count',
+    'response_chars distinct_secure_items_in_turn poll_interval_ms names_only_count ' +
+    'distinct_call_count unanswered_count',
 );
 const UNIQUE_BY: Record<string, string> = {
   items: 'item_id',
@@ -426,39 +427,47 @@ export const FILTER_KEYS = Object.keys(
 ) as readonly (keyof ItemFilter)[];
 export const MEDIA_KINDS = schemaFromType('MediaKind').enum as readonly MediaKind[];
 
-const asksListSchema = arr(schemaFromType('AskSpec'), { minItems: 1, uniqueBy: 'id' });
-const txEntry = obj({ tool_calls: arr(en(TOOLS), { minItems: 1 }) }, ['tool_calls']);
-const baseAskRow = schemaFromType('AskGradeResult');
-const askRowProps = {
-  ...(baseAskRow.properties as Record<string, SchemaObject>),
-  filters_passed: obj(Object.fromEntries(FILTER_KEYS.map((k) => [k, bool]))),
-};
-const heldOutProps = Object.fromEntries(
-  Object.entries(askRowProps).filter(([k]) => !wSet('checks pages followup_evidence').has(k)),
-);
-const rawRecord = schemaFromType('MilestoneRecord');
-const asksProp = (rawRecord.properties as Record<string, SchemaObject>).asks!;
-const milestoneRecordSchema: SchemaObject = {
-  ...rawRecord,
-  properties: {
-    ...rawRecord.properties,
-    asks: {
-      ...asksProp,
-      properties: {
-        ...asksProp.properties,
-        results: arr(
-          {
-            oneOf: [
-              obj({ ...heldOutProps, held_out: { const: true } }, baseAskRow.required as string[]),
-              obj({ ...askRowProps, held_out: { const: false } }, baseAskRow.required as string[]),
-            ],
-          },
-          { minItems: 1, uniqueBy: 'id' },
-        ),
+const asksListSchema = () => arr(schemaFromType('AskSpec'), { minItems: 1, uniqueBy: 'id' });
+const txEntry = () => obj({ tool_calls: arr(en(TOOLS), { minItems: 1 }) }, ['tool_calls']);
+function buildMilestoneRecordSchema(): SchemaObject {
+  const baseAskRow = schemaFromType('AskGradeResult');
+  const askRowProps = {
+    ...(baseAskRow.properties as Record<string, SchemaObject>),
+    filters_passed: obj(Object.fromEntries(FILTER_KEYS.map((k) => [k, bool]))),
+  };
+  const heldOutProps = Object.fromEntries(
+    Object.entries(askRowProps).filter(([k]) => !wSet('checks pages followup_evidence').has(k)),
+  );
+  const rawRecord = schemaFromType('MilestoneRecord');
+  const asksProp = (rawRecord.properties as Record<string, SchemaObject>).asks!;
+  return {
+    ...rawRecord,
+    properties: {
+      ...rawRecord.properties,
+      asks: {
+        ...asksProp,
+        properties: {
+          ...asksProp.properties,
+          results: arr(
+            {
+              oneOf: [
+                obj(
+                  { ...heldOutProps, held_out: { const: true } },
+                  baseAskRow.required as string[],
+                ),
+                obj(
+                  { ...askRowProps, held_out: { const: false } },
+                  baseAskRow.required as string[],
+                ),
+              ],
+            },
+            { minItems: 1, uniqueBy: 'id' },
+          ),
+        },
       },
     },
-  },
-};
+  };
+}
 
 const ajv = new Ajv({ strict: true, allErrors: true, allowUnionTypes: true });
 ajv.addKeyword({
@@ -480,15 +489,27 @@ ajv.addKeyword({
   },
 });
 
-const compile = (s: SchemaObject): ValidateFunction => ajv.compile(s);
+const lazyCompile = (build: () => SchemaObject): ValidateFunction => {
+  let compiled: ValidateFunction | null = null;
+  const fn = ((data: unknown) => {
+    if (!compiled) compiled = ajv.compile(build());
+    const ok = compiled(data);
+    fn.errors = compiled.errors;
+    return ok;
+  }) as ValidateFunction;
+  return fn;
+};
+const compile = (s: SchemaObject): ValidateFunction => lazyCompile(() => s);
 const compileRoutes = (pairs: ReadonlyArray<readonly [string, string]>) =>
-  Object.fromEntries(pairs.map(([r, t]) => [r, compile(schemaFromType(t))]));
+  Object.fromEntries(pairs.map(([r, t]) => [r, lazyCompile(() => schemaFromType(t))]));
 
-export const validateAsksDoc = compile({
-  oneOf: [asksListSchema, obj({ schema_version: int1, asks: asksListSchema }, ['asks'])],
-});
-export const validateChecksList = compile(arr(schemaFromType('CheckSpec'), { minItems: 1 }));
-export const validateTranscriptDoc = compile({
+export const validateAsksDoc = lazyCompile(() => ({
+  oneOf: [asksListSchema(), obj({ schema_version: int1, asks: asksListSchema() }, ['asks'])],
+}));
+export const validateChecksList = lazyCompile(() =>
+  arr(schemaFromType('CheckSpec'), { minItems: 1 }),
+);
+export const validateTranscriptDoc = lazyCompile(() => ({
   oneOf: [
     arr(
       obj({ ask_id: sStr, tool_calls: arr(en(TOOLS), { minItems: 1 }) }, ['ask_id', 'tool_calls']),
@@ -496,27 +517,43 @@ export const validateTranscriptDoc = compile({
         uniqueBy: 'ask_id',
       },
     ),
-    obj({ transcript: { type: 'object', additionalProperties: txEntry } }, ['transcript']),
-    { type: 'object', properties: { transcript: false }, additionalProperties: txEntry },
+    obj({ transcript: { type: 'object', additionalProperties: txEntry() } }, ['transcript']),
+    { type: 'object', properties: { transcript: false }, additionalProperties: txEntry() },
   ],
-});
-export const validateP10Doc = compile(schemaFromType('P10TestResult'));
-export const validateRecordDoc = compile(milestoneRecordSchema);
-export const validateApiErrorDoc = compile(schemaFromType('ApiErrorResponse'));
+}));
+export const validateP10Doc = lazyCompile(() => schemaFromType('P10TestResult'));
+export const validateRecordDoc = lazyCompile(() => buildMilestoneRecordSchema());
+export const validateApiErrorDoc = lazyCompile(() => schemaFromType('ApiErrorResponse'));
+
+const rssSampleArr = () =>
+  arr(schemaFromType('RssSample'), { uniqueItems: true, uniqueBy: 'ts_ms' });
+const receiptBase = {
+  target_id: sStr,
+  run_id: sStr,
+  commit_sha: sStr,
+  producer: sStr,
+};
+const receiptReq = ['target_id', 'run_id', 'commit_sha', 'producer', 'samples'] as const;
 
 const DOCUMENT_VALIDATORS = {
-  runConfig: compile(schemaFromType('RunConfig')),
-  models: compile(schemaFromType('ModelsFileDoc')),
+  runConfig: lazyCompile(() => schemaFromType('RunConfig')),
+  models: lazyCompile(() => schemaFromType('ModelsFileDoc')),
   asks: validateAsksDoc,
   transcript: validateTranscriptDoc,
-  manifest: compile(schemaFromType('ArchiveManifest')),
-  canaries: compile(schemaFromType('CanariesDoc')),
-  rssLog: compile(arr(schemaFromType('RssSample'), { uniqueItems: true, uniqueBy: 'ts_ms' })),
+  manifest: lazyCompile(() => schemaFromType('ArchiveManifest')),
+  canaries: lazyCompile(() => schemaFromType('CanariesDoc')),
+  rssLog: lazyCompile(() => rssSampleArr()),
   ceilings: compile({ type: 'object', additionalProperties: int1 }),
   p10: validateP10Doc,
-  targetEvidence: compile(schemaFromType('TargetEvidenceDoc')),
-  targetsTable: compile(arr(schemaFromType('TargetSpec'), { minItems: 1, uniqueBy: 'id' })),
-  proxyLogLine: compile(schemaFromType('ProxyLogRecord')),
+  targetEvidence: lazyCompile(() => schemaFromType('TargetEvidenceDoc')),
+  externalNumericReceipt: compile(obj({ ...receiptBase, samples: arr(num) }, receiptReq)),
+  externalRssReceipt: lazyCompile(() =>
+    obj({ ...receiptBase, samples: rssSampleArr() }, receiptReq),
+  ),
+  targetsTable: lazyCompile(() =>
+    arr(schemaFromType('TargetSpec'), { minItems: 1, uniqueBy: 'id' }),
+  ),
+  proxyLogLine: lazyCompile(() => schemaFromType('ProxyLogRecord')),
   record: validateRecordDoc,
 } as const;
 
@@ -533,6 +570,21 @@ export function loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
           .map((l) => parseJson(l))
       : parseJson(raw);
   assertSchema(DOCUMENT_VALIDATORS[name], parsed, `document_invalid:${name}`);
+  if (name === 'asks') {
+    const list = (Array.isArray(parsed) ? parsed : (parsed as { asks: unknown[] }).asks) as Array<{
+      id: string;
+      checks: readonly CheckSpec[];
+      follow_up?: { checks: readonly CheckSpec[] };
+    }>;
+    for (const ask of list) {
+      if (ask.checks.some((c) => c.kind === 'first_tool')) {
+        throw new Error(`document_invalid:asks:first_tool_check_forbidden:${ask.id}`);
+      }
+      if (ask.follow_up?.checks.some((c) => c.kind === 'first_tool')) {
+        throw new Error(`document_invalid:asks:first_tool_check_forbidden:${ask.id}.follow_up`);
+      }
+    }
+  }
   return parsed as T;
 }
 

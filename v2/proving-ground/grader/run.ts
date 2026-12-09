@@ -10,11 +10,19 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { ArchiveScale, CanaryEntry } from '../archive/world.ts';
 import { EngineClient, limitsFromStatus } from './engine-client.ts';
-import { gradeAsks, loadAsks, loadTranscript } from './grade.ts';
+import {
+  gradeAsks,
+  loadAsks,
+  loadTranscript,
+  runTimingPass,
+  type TimingSeed,
+  type TimingTargetId,
+} from './grade.ts';
 import { startRunProxies, type ModelsFileDoc } from './proxy.ts';
 import {
   buildMilestoneRecord,
   loadP10Result,
+  MILESTONE_TARGETS,
   validateMilestoneRecord,
   type RssSample,
   type TargetEvidenceDoc,
@@ -22,6 +30,7 @@ import {
 import { loadDocument } from './schema.ts';
 
 export interface RunConfig {
+  run_id: string;
   engine_url: string;
   token_file: string;
   secure_token_file?: string;
@@ -94,20 +103,33 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
     await client.health();
     const { data: status } = await client.status();
     proxy.setLimits(limitsFromStatus(status));
+    const timingSeeds: TimingSeed[] = [];
+    const initialSamples: Partial<Record<TimingTargetId, number[]>> = {};
     const askResults = await gradeAsks(client, asks, {
       itemTexts: manifest.item_texts,
       transcript,
       onTurn: (turn) => proxy.setTurn(turn),
+      onTimingSeed: (seed, elapsedMs) => {
+        timingSeeds.push(seed);
+        (initialSamples[seed.targetId] ??= []).push(elapsedMs);
+      },
     });
     const expectedModelTurns = asks.flatMap((a) => [
       ...(a.expected_first_tool === 'olympus_answer' ? [a.id] : []),
       ...(a.follow_up?.expected_first_tool === 'olympus_answer' ? [`${a.id}:followup`] : []),
     ]);
+    const minByTarget = Object.fromEntries(MILESTONE_TARGETS.map((s) => [s.id, s.min_samples]));
+    const timingByTarget = await runTimingPass(client, timingSeeds, initialSamples, minByTarget, {
+      onTurn: (turn) => proxy.setTurn(turn),
+      onModelTurn: (turnId) => expectedModelTurns.push(turnId),
+    });
     const proxyAudit = proxy.audit(expectedModelTurns);
     const repoRoot = resolve(GRADER_DIR, '../../..');
     const record = buildMilestoneRecord({
       repoRoot,
+      runId: config.run_id,
       askResults,
+      timingByTarget,
       status,
       proxyAudit,
       p10Result,

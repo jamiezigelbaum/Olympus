@@ -9,11 +9,17 @@
  */
 import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import type { StatusResponse } from '../../packages/olympus/src/engine/api-types.ts';
 import { sameNumber } from './compare.ts';
-import type { AskGradeResult, CheckStatus, StatusCounts } from './grade.ts';
+import type {
+  AskGradeResult,
+  CheckStatus,
+  StatusCounts,
+  TimingSummary,
+  TimingTargetId,
+} from './grade.ts';
 import type { ProxyAuditResult } from './proxy.ts';
 import {
   checkSchema,
@@ -46,6 +52,7 @@ export interface TargetSpec {
   readonly unit: string;
   readonly min_samples: number;
   readonly min_window_sec?: number;
+  readonly producer?: string;
   readonly source_file: string;
 }
 export interface TargetEvidenceRow {
@@ -65,12 +72,16 @@ export interface TargetRow {
   measured: number | null;
   unit: string;
   sample_count: number;
+  distinct_call_count?: number;
+  unanswered_count?: number;
   load: string;
   measurement_point: string;
   status?: 'pass' | 'fail';
   source_file?: string;
   sha256?: string;
   duration_sec?: number;
+  evidence_origin?: 'grader' | 'handed in';
+  producer?: string;
 }
 export interface RssSample {
   ts_ms: number;
@@ -84,6 +95,8 @@ export interface RssSlopeReport {
 }
 export interface MilestoneRecord {
   verdict?: RecordValidationStatus;
+  run_id?: string;
+  evidence_origin?: 'grader' | 'handed in';
   commit_sha: string;
   generated_at: string;
   must_hold: MustHoldEntry[];
@@ -137,12 +150,41 @@ export function loadP10Result(filePath: string): P10TestResult {
   return doc;
 }
 
+const MEASURED_PACKAGES: ReadonlyArray<readonly [string, string]> = [
+  ['v2/packages/memory-core', 'v2/packages/memory-core/src'],
+  ['v2/packages/olympus', 'v2/packages/olympus/src'],
+  ['v2/packages/models', 'v2/packages/models/src'],
+  ['v2/packages/extract', 'v2/packages/extract/src'],
+  ['v2/packages/lifecycle', 'v2/packages/lifecycle/src'],
+  ['v2/packages/dashboard', 'v2/packages/dashboard/src'],
+  ['v2/packages/relay-bridge', 'v2/packages/relay-bridge/src'],
+  ['v2/tools/migrate-v1', 'v2/tools/migrate-v1/src'],
+  ['v2/proving-ground', 'v2/proving-ground'],
+];
+
+function safeDirNoLinks(root: string, rel: string): string | null {
+  let cur = root;
+  for (const part of rel.split('/').filter(Boolean)) {
+    if (part === '.' || part === '..') return null;
+    cur = join(cur, part);
+    if (!existsSync(cur)) return null;
+    const st = lstatSync(cur);
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
+  }
+  return cur;
+}
+
 function walkTs(dir: string, out: string[] = []): string[] {
   if (!existsSync(dir)) return out;
-  for (const n of readdirSync(dir).sort()) {
-    const f = join(dir, n);
-    if (statSync(f).isDirectory()) walkTs(f, out);
-    else if (n.endsWith('.ts')) out.push(f);
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) return out;
+  for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  )) {
+    if (ent.isSymbolicLink() || ent.name === 'node_modules') continue;
+    const f = join(dir, ent.name);
+    if (ent.isDirectory()) walkTs(f, out);
+    else if (ent.isFile() && ent.name.endsWith('.ts')) out.push(f);
   }
   return out;
 }
@@ -154,28 +196,23 @@ export function measurePackageLines(
 ): MilestoneRecord['package_lines'] {
   const packages: Record<string, { lines: number; ceiling: number | null }> = {};
   const over: Array<{ path: string; lines: number }> = [];
-  for (const [sub, perChild] of [
-    ['packages', true],
-    ['connectors', true],
-    ['tools', true],
-    ['proving-ground', false],
-  ] as const) {
-    const base = join(repoRoot, 'v2', sub);
-    if (!existsSync(base)) continue;
-    const targets = perChild
-      ? readdirSync(base)
-          .sort()
-          .map((n) => [join('v2', sub, n), join(base, n, 'src')] as const)
-      : [[join('v2', sub), base] as const];
-    for (const [pkg, scan] of targets) {
-      let sum = 0;
-      for (const f of walkTs(scan)) {
-        const lines = readTextFile(f).split('\n').length;
-        sum += lines;
-        if (lines > threshold) over.push({ path: relative(repoRoot, f), lines });
-      }
-      packages[pkg] = { lines: sum, ceiling: ceilings[pkg] ?? null };
+  const list = new Map<string, string>(MEASURED_PACKAGES);
+  for (const pkg of Object.keys(ceilings).sort()) {
+    if (!list.has(pkg) && /^v2\/(?:packages|connectors|tools)\/[a-z0-9-]+$/.test(pkg)) {
+      list.set(pkg, `${pkg}/src`);
     }
+  }
+  for (const [pkg, scanRel] of list) {
+    const pkgDir = safeDirNoLinks(repoRoot, pkg);
+    if (!pkgDir) continue;
+    const scan = safeDirNoLinks(repoRoot, scanRel);
+    let sum = 0;
+    for (const f of scan ? walkTs(scan) : []) {
+      const lines = readTextFile(f).split('\n').length;
+      sum += lines;
+      if (lines > threshold) over.push({ path: relative(repoRoot, f), lines });
+    }
+    packages[pkg] = { lines: sum, ceiling: ceilings[pkg] ?? null };
   }
   return { packages, files_over_threshold: over, threshold_lines: threshold };
 }
@@ -234,10 +271,93 @@ export function hashProtectedFiles(
   return out;
 }
 
+type VerifiedExternalReceipt =
+  | {
+      kind: 'rss';
+      samples: RssSample[];
+      status: 'pass' | 'fail';
+      source_file: string;
+      sha256: string;
+      duration_sec?: number;
+    }
+  | {
+      kind: 'numeric';
+      samples: number[];
+      status: 'pass' | 'fail';
+      source_file: string;
+      sha256: string;
+      duration_sec?: number;
+    };
+
+function loadVerifiedExternalReceipt(
+  spec: TargetSpec,
+  ev: TargetEvidenceRow | undefined,
+  opts: { repoRoot: string; runId: string; commitSha: string },
+): VerifiedExternalReceipt | null {
+  if (!ev || !spec.producer || spec.source_file.startsWith('grader:')) return null;
+  const full = isAbsolute(ev.source_file) ? ev.source_file : join(opts.repoRoot, ev.source_file);
+  if (!existsSync(full) || sha256File(full) !== ev.sha256.toLowerCase()) return null;
+  try {
+    if (spec.id === 'P13') {
+      const doc = loadDocument<{
+        target_id: string;
+        run_id: string;
+        commit_sha: string;
+        producer: string;
+        samples: RssSample[];
+      }>(full, 'externalRssReceipt');
+      if (
+        doc.target_id !== spec.id ||
+        doc.run_id !== opts.runId ||
+        doc.commit_sha !== opts.commitSha ||
+        doc.producer !== spec.producer
+      ) {
+        return null;
+      }
+      return {
+        kind: 'rss',
+        samples: doc.samples,
+        status: ev.status,
+        source_file: ev.source_file,
+        sha256: ev.sha256,
+        duration_sec: ev.duration_sec,
+      };
+    }
+    const doc = loadDocument<{
+      target_id: string;
+      run_id: string;
+      commit_sha: string;
+      producer: string;
+      samples: number[];
+    }>(full, 'externalNumericReceipt');
+    if (
+      doc.target_id !== spec.id ||
+      doc.run_id !== opts.runId ||
+      doc.commit_sha !== opts.commitSha ||
+      doc.producer !== spec.producer ||
+      !doc.samples.every((n) => Number.isFinite(n))
+    ) {
+      return null;
+    }
+    return {
+      kind: 'numeric',
+      samples: doc.samples,
+      status: ev.status,
+      source_file: ev.source_file,
+      sha256: ev.sha256,
+      duration_sec: ev.duration_sec,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function buildMilestoneRecord(inp: {
   repoRoot: string;
+  runId?: string;
   commitSha?: string;
   askResults: AskGradeResult[];
+  timingByTarget?: Readonly<Partial<Record<TimingTargetId, TimingSummary>>>;
   status: StatusResponse;
   proxyAudit: ProxyAuditResult | null;
   p10Result: P10TestResult | null;
@@ -255,7 +375,9 @@ export function buildMilestoneRecord(inp: {
   const kept = inp.askResults.filter((r) => r.status === 'kept');
   const open = inp.askResults.filter((r) => r.status === 'open');
   const byVerb = (t: string) =>
-    inp.askResults.filter((r) => r.expected_first_tool === t).map((r) => r.elapsed_ms);
+    inp.askResults
+      .filter((r) => r.expected_first_tool === t && r.evidence === 'pass')
+      .map((r) => r.elapsed_ms);
   const browseGraded = inp.askResults.filter(
     (r) =>
       (r.expected_first_tool === 'olympus_list' || r.expected_first_tool === 'olympus_read') &&
@@ -267,20 +389,15 @@ export function buildMilestoneRecord(inp: {
         4,
       ) // number-ok: prec
     : null;
-  const vMap: Record<string, number[]> = {
+  const vMap: Record<TimingTargetId, number[]> = {
     P1: byVerb('olympus_list'),
     P2: byVerb('olympus_read'),
     P3: byVerb('olympus_search'),
     P4: byVerb('olympus_answer'),
   };
   const evById = new Map((inp.targetEvidence ?? []).map((row) => [row.id, row]));
-  const rssPeak = inp.rssSamples.length ? Math.max(...inp.rssSamples.map((s) => s.rss_mb)) : null;
-  const rssSlope = computeRssSlope(inp.rssSamples);
-  const evP13 = evById.get('P13');
-  if (evP13) {
-    rssSlope.duration_sec =
-      evP13.duration_sec !== undefined ? Math.min(rssSlope.duration_sec, evP13.duration_sec) : 0;
-  }
+  let rssSlope = inp.runId ? computeRssSlope([]) : computeRssSlope(inp.rssSamples);
+  let usedHandedIn = false;
 
   const targets: TargetRow[] = MILESTONE_TARGETS.map((spec) => {
     const base = {
@@ -290,43 +407,87 @@ export function buildMilestoneRecord(inp: {
       load: inp.loadLabel,
       measurement_point: inp.measurementPoint,
     };
-    const runMeasured =
-      spec.id in vMap
-        ? percentile(vMap[spec.id]!, 95) // number-ok: p95
-        : spec.id === 'P20'
-          ? p20
-          : spec.id === 'P13'
-            ? rssPeak !== null
-              ? round(rssPeak, 2)
-              : null
-            : null;
-    const runCount =
-      spec.id in vMap
-        ? vMap[spec.id]!.length
-        : spec.id === 'P20'
-          ? browseGraded.length
-          : spec.id === 'P13'
-            ? inp.rssSamples.length
-            : 0;
-    const ev = evById.get(spec.id);
-    if (ev) {
+    if (spec.id === 'P1' || spec.id === 'P2' || spec.id === 'P3' || spec.id === 'P4') {
+      const timed = inp.timingByTarget?.[spec.id];
+      const samples = timed ? timed.samples : vMap[spec.id];
+      const measured = percentile(samples, 95); // number-ok: p95
+      const count = samples.length;
       return {
         ...base,
-        measured: runMeasured ?? 0,
-        sample_count: spec.id === 'P13' ? Math.min(runCount, ev.sample_count) : ev.sample_count,
-        status: ev.status,
-        source_file: ev.source_file,
-        sha256: ev.sha256,
-        ...(spec.id !== 'P13' && ev.duration_sec !== undefined
-          ? { duration_sec: ev.duration_sec }
+        measured,
+        sample_count: count,
+        ...(timed
+          ? {
+              distinct_call_count: timed.distinct_call_count,
+              unanswered_count: timed.unanswered_count,
+              evidence_origin: 'grader' as const,
+            }
+          : {}),
+        ...(measured !== null && count >= spec.min_samples ? { status: 'pass' as const } : {}),
+        source_file: spec.source_file,
+      };
+    }
+    if (spec.id === 'P20') {
+      const count = browseGraded.length;
+      return {
+        ...base,
+        measured: p20,
+        sample_count: count,
+        ...(p20 !== null && count >= spec.min_samples ? { status: 'pass' as const } : {}),
+        ...(inp.runId ? { evidence_origin: 'grader' as const } : {}),
+        source_file: spec.source_file,
+      };
+    }
+    if (inp.runId !== undefined) {
+      const vr = loadVerifiedExternalReceipt(spec, evById.get(spec.id), {
+        repoRoot: inp.repoRoot,
+        runId: inp.runId,
+        commitSha: sha,
+      });
+      if (!vr) {
+        return {
+          ...base,
+          measured: null,
+          sample_count: 0,
+          source_file: spec.source_file,
+          ...(spec.producer ? { producer: spec.producer } : {}),
+        };
+      }
+      usedHandedIn = true;
+      let measured: number | null;
+      const count = vr.samples.length;
+      if (vr.kind === 'rss') {
+        rssSlope = computeRssSlope(vr.samples);
+        if (vr.duration_sec !== undefined) {
+          rssSlope.duration_sec = Math.min(rssSlope.duration_sec, vr.duration_sec);
+        }
+        measured = count ? round(Math.max(...vr.samples.map((s) => s.rss_mb)), 2) : null;
+      } else {
+        measured = count ? percentile(vr.samples, 95) : null; // number-ok: p95
+      }
+      const status =
+        vr.status === 'fail' ? ('fail' as const) : count > 0 ? ('pass' as const) : undefined;
+      return {
+        ...base,
+        measured,
+        sample_count: count,
+        ...(status ? { status } : {}),
+        source_file: vr.source_file,
+        sha256: vr.sha256,
+        evidence_origin: 'handed in' as const,
+        ...(spec.producer ? { producer: spec.producer } : {}),
+        ...(spec.id !== 'P13' && vr.duration_sec !== undefined
+          ? { duration_sec: vr.duration_sec }
           : {}),
       };
     }
+    const rssPeak = inp.rssSamples.length ? Math.max(...inp.rssSamples.map((s) => s.rss_mb)) : null;
     return {
       ...base,
-      measured: runMeasured,
-      sample_count: runCount,
+      measured: spec.id === 'P13' && rssPeak !== null ? round(rssPeak, 2) : null,
+      sample_count: spec.id === 'P13' ? inp.rssSamples.length : 0,
       source_file: spec.source_file,
+      ...(spec.producer ? { producer: spec.producer } : {}),
     };
   });
 
@@ -348,6 +509,8 @@ export function buildMilestoneRecord(inp: {
           : 'not_graded';
 
   return {
+    ...(inp.runId ? { run_id: inp.runId } : {}),
+    ...(usedHandedIn ? { evidence_origin: 'handed in' as const } : {}),
     commit_sha: sha,
     generated_at: new Date().toISOString(),
     must_hold: [
@@ -359,7 +522,7 @@ export function buildMilestoneRecord(inp: {
           ? 'in-memory recording proxy vs canaries.json and /v1/status limits'
           : 'missing_proxy_audit',
         detail: inp.proxyAudit
-          ? `requests=${inp.proxyAudit.requests_checked} secret=${inp.proxyAudit.secret_leaks.length} forbidden=${inp.proxyAudit.forbidden_secure_leaks.length}`
+          ? `requests=${inp.proxyAudit.requests_checked} secret=${inp.proxyAudit.secret_leaks.length} forbidden=${inp.proxyAudit.forbidden_secure_leaks.length} blocked=${inp.proxyAudit.blocked_requests} no_turn=${inp.proxyAudit.no_turn_requests} unparseable=${inp.proxyAudit.unparseable_requests} missing_turns=${inp.proxyAudit.missing_model_turns.length}`
           : 'no proxy audit',
       },
       {
@@ -472,7 +635,10 @@ export function validateMilestoneRecord(
     } else if (row.status !== 'pass') {
       incomplete.push(`targets.unverified_status:${spec.id}`);
     }
-    if (!row.source_file || !row.sha256) {
+    const isGraderTarget = !spec.producer && spec.source_file.startsWith('grader:');
+    if (isGraderTarget && row.source_file === spec.source_file && !row.sha256) {
+      // Measured directly by the grader in this run; no external receipt file.
+    } else if (!row.source_file || !row.sha256) {
       incomplete.push(`targets.missing_evidence:${spec.id}`);
     } else {
       const full = isAbsolute(row.source_file)

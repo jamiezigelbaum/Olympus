@@ -3,17 +3,10 @@
  * in v1's exact layout and SQLite schemas (V1_DATA_LAYOUT.md & v1-archive).
  */
 import { Database } from 'bun:sqlite';
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { openOwnedDir } from '../../packages/memory-core/src/owned-dir.ts';
 import {
   FIXTURE_CFG,
   V1_FORMAT,
@@ -122,6 +115,8 @@ export function writeV1DataRoot(opts: {
   rng: SeededRng;
   scale: ArchiveScale;
   canaries: readonly CanaryEntry[];
+  speechProgram: string;
+  workDir: string;
   embedModelId?: string;
 }) {
   const { v1Root, rng, scale, canaries } = opts;
@@ -527,7 +522,7 @@ export function writeV1DataRoot(opts: {
     join(v1Root, 'registry.json'),
     JSON.stringify({ schema: 2, accounts: registryAccounts }, null, 2) + '\n',
   );
-  writeAuxDbsAndSpools(v1Root, ts, xSummary);
+  writeAuxDbsAndSpools(v1Root, ts, xSummary, opts.speechProgram, opts.workDir);
   const itemTexts = Object.fromEntries(
     Object.keys(itemTextsRaw)
       .sort()
@@ -536,7 +531,13 @@ export function writeV1DataRoot(opts: {
   return { totalItems, perSource, perSourceLevels, itemTexts, xSummary, chatSummary, emailSummary };
 }
 
-function writeAuxDbsAndSpools(v1Root: string, ts: string, xSummary: XBookmarkSummary): void {
+function writeAuxDbsAndSpools(
+  v1Root: string,
+  ts: string,
+  xSummary: XBookmarkSummary,
+  speechProgram: string,
+  workDir: string,
+): void {
   const waCorpus = `["${V1_WA_SOURCE}:${D_INT}"]`;
   withDb(join(v1Root, 'people-index.sqlite'), ddl('people'), (db) => {
     db.query("INSERT INTO people_meta VALUES ('schema_version','2')").run();
@@ -658,7 +659,7 @@ function writeAuxDbsAndSpools(v1Root: string, ts: string, xSummary: XBookmarkSum
       );
     });
   });
-  writeArchiveSpools(v1Root, ts);
+  writeArchiveSpools(v1Root, ts, speechProgram, workDir);
 }
 
 const identifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -712,9 +713,15 @@ export function writeV1WalSnapshot(
     throw new Error(`Fixture WAL destination already exists: ${path}`);
   }
   mkdirSync(dirname(path), { recursive: true });
-  const staging = mkdtempSync(join(dirname(path), '.fixture-wal-'));
+  const stage = openOwnedDir({
+    parent: dirname(path),
+    name: '.olympus-wal-stage',
+    owner: '@olympus/proving-ground',
+  });
+  const staging = stage.makeLeaf('wal');
+  const source = join(staging, 'store.sqlite');
   try {
-    const source = writeV1Store(join(staging, 'store.sqlite'), checkpointed);
+    writeV1Store(source, checkpointed);
     const db = new Database(source);
     try {
       db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
@@ -725,7 +732,7 @@ export function writeV1WalSnapshot(
       db.close(false);
     }
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    stage.removeLeafFiles(staging, ['store.sqlite', 'store.sqlite-wal', 'store.sqlite-shm']);
   }
   return { dbPath: path, walPath };
 }

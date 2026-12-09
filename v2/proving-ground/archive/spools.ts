@@ -4,7 +4,12 @@ import { isoOffset, makeSpeechWav } from './formats.ts';
 import { V1_WA_SOURCE } from './v1-names.ts';
 import { PEOPLE, PLANTED_FACTS } from './world.ts';
 
-export function writeArchiveSpools(v1Root: string, ts: string): void {
+export function writeArchiveSpools(
+  v1Root: string,
+  ts: string,
+  speechProgram: string,
+  workDir: string,
+): void {
   const waSpool = join(v1Root, 'sources', `${V1_WA_SOURCE}/1/raw/whatsapp/spool`);
   const waAudio = join(v1Root, 'sources', `${V1_WA_SOURCE}/1/raw/whatsapp/media/audio`);
   const tgSpool = join(v1Root, 'sources', 'telegram.messages/1/raw/telegram-spool');
@@ -12,9 +17,9 @@ export function writeArchiveSpools(v1Root: string, ts: string): void {
   for (const d of [waSpool, waAudio, tgSpool, arcRaw]) {
     mkdirSync(d, { recursive: true });
   }
-  const vnEn = makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en');
-  const vnPt = makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt');
-  const vnSelf = makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en');
+  const vnEn = makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en', speechProgram, workDir);
+  const vnPt = makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt', speechProgram, workDir);
+  const vnSelf = makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en', speechProgram, workDir);
   writeFileSync(join(waAudio, 'vn-en-01.wav'), vnEn.bytes);
   writeFileSync(join(waAudio, 'vn-pt-long.wav'), vnPt.bytes);
   writeFileSync(join(waAudio, 'vn-self-01.wav'), vnSelf.bytes);

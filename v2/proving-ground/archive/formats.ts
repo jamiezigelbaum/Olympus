@@ -4,17 +4,20 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, isAbsolute, join } from 'node:path';
+import { openOwnedDir } from '../../packages/memory-core/src/owned-dir.ts';
 import fixtureConfig from './fixture-config.json' with { type: 'json' };
 import { encodeFloat32Vector, l2Normalize } from './util.ts';
 
 export const FIXTURE_CFG = fixtureConfig;
 export const V1_FORMAT = {
-  vectorDim: FIXTURE_CFG.vectorDim, digestDim: FIXTURE_CFG.digestDim,
-  chunkChars: FIXTURE_CFG.chunkChars, windowChars: FIXTURE_CFG.windowChars,
-  defaultEmbedModel: FIXTURE_CFG.embedModelId, anchorEpochMs: Date.parse(FIXTURE_CFG.anchorIso),
+  vectorDim: FIXTURE_CFG.vectorDim,
+  digestDim: FIXTURE_CFG.digestDim,
+  chunkChars: FIXTURE_CFG.chunkChars,
+  windowChars: FIXTURE_CFG.windowChars,
+  defaultEmbedModel: FIXTURE_CFG.embedModelId,
+  anchorEpochMs: Date.parse(FIXTURE_CFG.anchorIso),
 } as const;
 export const sha256Hex = (input: string | Uint8Array): string =>
   createHash('sha256').update(input).digest('hex');
@@ -68,15 +71,15 @@ function finalizePdf(objs: string[], enc: BufferEncoding = 'utf8'): Uint8Array {
     .join('');
   const xref = `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${rows}`;
   const tail =
-    `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\n` +
-    `startxref\n${xrefOff}\n%%EOF\n`;
+    `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\n` + `startxref\n${xrefOff}\n%%EOF\n`;
   return Buffer.from(`${body}${xref}${tail}`, enc);
 }
 
 export function makeMultiPagePdf(pages: readonly (readonly string[])[]): Uint8Array {
   const esc = (s: string) => s.replace(/[^\x20-\x7e]/g, '?').replace(/[\\()]/g, '\\$&');
   const objs = [
-    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n', '',
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '',
     '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
   ];
   const pids: number[] = [];
@@ -101,20 +104,25 @@ export function makeMultiPagePdf(pages: readonly (readonly string[])[]): Uint8Ar
 
 export function makeScanPdf(): Uint8Array {
   const bmp = Buffer.alloc(64, 0xd0).toString('latin1'); // number-ok: 8x8 bitmap
-  return finalizePdf([
-    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
-    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R ' +
-      '/Resources << /XObject << /Im0 5 0 R >> >> >>\nendobj\n',
-    '4 0 obj\n<< /Length 26 >>\nstream\nq 200 0 0 200 100 500 cm /Im0 Do Q\nendstream\nendobj\n',
-    '5 0 obj\n<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray ' +
-      `/BitsPerComponent 8 /Length 64 >>\nstream\n${bmp}\nendstream\nendobj\n`,
-  ], 'latin1');
+  return finalizePdf(
+    [
+      '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+      '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+      '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R ' +
+        '/Resources << /XObject << /Im0 5 0 R >> >> >>\nendobj\n',
+      '4 0 obj\n<< /Length 26 >>\nstream\nq 200 0 0 200 100 500 cm /Im0 Do Q\nendstream\nendobj\n',
+      '5 0 obj\n<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray ' +
+        `/BitsPerComponent 8 /Length 64 >>\nstream\n${bmp}\nendstream\nendobj\n`,
+    ],
+    'latin1',
+  );
 }
 
-const CRC = Uint32Array.from({ length: 256 }, (_, i) => { // number-ok: CRC32
+const CRC = Uint32Array.from({ length: 256 }, (_, i) => {
+  // number-ok: CRC32
   let c = i;
-  for (let k = 0; k < 8; k++) { // number-ok: CRC32 bits
+  for (let k = 0; k < 8; k++) {
+    // number-ok: CRC32 bits
     c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; // number-ok: CRC32 poly
   }
   return c >>> 0;
@@ -176,16 +184,24 @@ export function makeJpeg(tag: string): Uint8Array {
   const base = Buffer.from(MIN_JPEG, 'hex');
   const com = Buffer.from(tag, 'utf8');
   const hdr = Buffer.from([
-    0xff, 0xfe, (com.length + 2) >> 8, (com.length + 2) & 0xff, // number-ok: JPEG COM
+    0xff,
+    0xfe,
+    (com.length + 2) >> 8,
+    (com.length + 2) & 0xff, // number-ok: JPEG COM
   ]);
   return Buffer.concat([base.subarray(0, 2), hdr, com, base.subarray(2)]);
 }
 
-export interface SpeechAudio { bytes: Uint8Array; durationSec: number; engine: string; }
+export interface SpeechAudio {
+  bytes: Uint8Array;
+  durationSec: number;
+  engine: string;
+}
 const speechCache = new Map<string, SpeechAudio>();
 
 export function hasNonZeroPcm(wav: Uint8Array): boolean {
-  for (let i = 44; i + 1 < wav.length; i += 2) { // number-ok: WAV hdr
+  for (let i = 44; i + 1 < wav.length; i += 2) {
+    // number-ok: WAV hdr
     if (wav[i] !== 0 || wav[i + 1] !== 0) {
       return true;
     }
@@ -194,50 +210,45 @@ export function hasNonZeroPcm(wav: Uint8Array): boolean {
 }
 
 export function makeSpeechWav(
-  text: string, lang: 'en' | 'pt' | 'es',
-  cmdsOverride?: ReadonlyArray<readonly [string, readonly string[], string]>,
+  text: string,
+  lang: 'en' | 'pt' | 'es',
+  speechProgram: string,
+  workDir: string,
 ): SpeechAudio {
-  const key = `${lang}:${text}`;
-  if (!cmdsOverride && speechCache.has(key)) {
+  if (!speechProgram || !isAbsolute(speechProgram)) {
+    throw new Error(`speech_program_not_absolute:${speechProgram}`);
+  }
+  const key = `${speechProgram}:${lang}:${text}`;
+  if (speechCache.has(key)) {
     return speechCache.get(key)!;
   }
-  const dir = mkdtempSync(join(tmpdir(), 'olympus-tts-'));
+  const stage = openOwnedDir({
+    parent: workDir,
+    name: '.olympus-archive-work',
+    owner: '@olympus/proving-ground',
+  });
+  const dir = stage.makeLeaf('tts');
   const out = join(dir, 'clip.wav');
   try {
-    const sayArgs = [
-      '-v', FIXTURE_CFG.voices[lang], '-o', out, '--data-format=LEI16@16000', '--', text,
-    ];
-    const cmds =
-      cmdsOverride ??
-      (process.platform === 'darwin'
-        ? [['/usr/bin/say', sayArgs, 'say']]
-        : [
-            ['espeak-ng', ['-v', lang, '-w', out, '--', text], 'espeak-ng'],
-            ['espeak', ['-v', lang, '-w', out, '--', text], 'espeak'],
-          ]);
-    for (const [bin, args, engine] of cmds) {
-      if (spawnSync(bin, [...args], { stdio: 'ignore' }).status !== 0 || !existsSync(out)) {
-        continue;
-      }
+    const engine = basename(speechProgram);
+    const args =
+      engine === 'say'
+        ? ['-v', FIXTURE_CFG.voices[lang], '-o', out, '--data-format=LEI16@16000', '--', text]
+        : ['-v', lang, '-w', out, '--', text];
+    if (spawnSync(speechProgram, args, { stdio: 'ignore' }).status === 0 && existsSync(out)) {
       const bytes = new Uint8Array(readFileSync(out));
-      if (!hasNonZeroPcm(bytes)) {
-        continue;
-      }
-      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const br = bytes.length >= 44 ? dv.getUint32(28, true) || 32000 : 32000; // number-ok: WAV
-      const durationSec = Math.max(1, Math.round((bytes.length - 44) / br)); // number-ok: WAV
-      const res = { bytes, durationSec, engine };
-      if (!cmdsOverride) {
+      if (hasNonZeroPcm(bytes)) {
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const br = bytes.length >= 44 ? dv.getUint32(28, true) || 32000 : 32000; // number-ok: WAV
+        const durationSec = Math.max(1, Math.round((bytes.length - 44) / br)); // number-ok: WAV
+        const res = { bytes, durationSec, engine };
         speechCache.set(key, res);
+        return res;
       }
-      return res;
     }
-    throw new Error(
-      `no_tts_binary_for_speech_wav:platform=${process.platform}` +
-        `:lang=${lang}:install_espeak_ng_or_espeak`,
-    );
+    throw new Error(`no_tts_binary_for_speech_wav:program=${speechProgram}:lang=${lang}`);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    stage.removeLeafFiles(dir, ['clip.wav']);
   }
 }
 
@@ -259,15 +270,19 @@ export function makeDocx(paras: readonly string[]): Uint8Array {
 }
 
 export function makeXlsx(rows: readonly (readonly (string | number)[])[]): Uint8Array {
-  const sheetRows = rows.map((r, ri) => {
-    const cells = r.map((v, ci) => {
-      const ref = `${String.fromCharCode(65 + ci)}${ri + 1}`; // number-ok: ASCII A col
-      return typeof v === 'number'
-        ? `<c r="${ref}"><v>${v}</v></c>`
-        : `<c r="${ref}" t="inlineStr"><is><t>${xmlEsc(v)}</t></is></c>`;
-    }).join('');
-    return `<row r="${ri + 1}">${cells}</row>`;
-  }).join('');
+  const sheetRows = rows
+    .map((r, ri) => {
+      const cells = r
+        .map((v, ci) => {
+          const ref = `${String.fromCharCode(65 + ci)}${ri + 1}`; // number-ok: ASCII A col
+          return typeof v === 'number'
+            ? `<c r="${ref}"><v>${v}</v></c>`
+            : `<c r="${ref}" t="inlineStr"><is><t>${xmlEsc(v)}</t></is></c>`;
+        })
+        .join('');
+      return `<row r="${ri + 1}">${cells}</row>`;
+    })
+    .join('');
   return makeZip({
     '[Content_Types].xml': ctXml(FIXTURE_CFG.ooxml.xlsxOverride),
     '_rels/.rels': relXml('officeDocument', 'xl/workbook.xml'),

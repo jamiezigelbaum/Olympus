@@ -5,6 +5,7 @@
  * turn are missing, and logs metadata only (never request bodies or canary text).
  */
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { LEVEL_SECRET, LEVEL_SECURE } from '../../packages/memory-core/src/types.ts';
 import type { TurnContext } from '../archive/asks.ts';
 import type { CanaryEntry } from '../archive/world.ts';
@@ -35,11 +36,11 @@ export type ProxyVerdict =
 export interface ProxyLogRecord {
   ts_ms: number;
   method: string;
+  host: string;
   path: string;
   turn_id: string | null;
   turn_context: TurnContext | null;
   model_class: ProxyModelClass;
-  content_type: string;
   request_bytes: number;
   response_chars: number;
   secret_canary_ids: string[];
@@ -74,39 +75,66 @@ const FORBIDDEN_SECURE = new Set<TurnContext>([
   'pre_approval',
 ]);
 
-function percentDecode(s: string): string {
+const UTF8_FATAL = new TextDecoder('utf-8', { fatal: true });
+
+function decodePercent(s: string, strictPercent: boolean): { value: string; invalid: boolean } {
+  let invalid = strictPercent && /%(?![0-9a-fA-F]{2})/.test(s);
   let cur = s;
   for (let i = 0; i < 3; i++) {
     // number-ok: bounded nested percent decoding
     const next = cur.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
       try {
-        return Buffer.from(seq.replaceAll('%', ''), 'hex').toString('utf8');
+        return UTF8_FATAL.decode(Buffer.from(seq.replaceAll('%', ''), 'hex'));
       } catch {
+        invalid = true;
         return seq;
       }
     });
     if (next === cur) break;
     cur = next;
   }
-  return cur;
+  return { value: cur, invalid };
 }
 
-function addVariants(out: Set<string>, s: string): void {
-  if (!s) return;
-  for (const base of [s, s.normalize('NFKC')]) {
-    out.add(base);
-    const dec = percentDecode(base);
-    if (dec !== base) {
-      out.add(dec);
-      out.add(dec.normalize('NFKC'));
+function decodeUnicodeEscapes(s: string): string {
+  return s.replace(/\\u([0-9a-fA-F]{4})/g, (_, h: string) =>
+    String.fromCharCode(Number.parseInt(h, 16)),
+  ); // number-ok: hex escape
+}
+
+function addVariants(out: Set<string>, s: string, strictPercent = false): boolean {
+  if (!s) return false;
+  const { value: dec, invalid } = decodePercent(s, strictPercent);
+  const forms = new Set<string>([s, s.normalize('NFKC'), dec, dec.normalize('NFKC')]);
+  for (const v of [...forms]) {
+    if (v.includes('\\u')) {
+      const u = decodeUnicodeEscapes(v);
+      forms.add(u);
+      forms.add(u.normalize('NFKC'));
+    }
+    const trim = v.trim();
+    if (trim.startsWith('"') || trim.startsWith('{') || trim.startsWith('[')) {
+      try {
+        const parsed = parseJson(trim);
+        if (typeof parsed === 'string') {
+          forms.add(parsed);
+          forms.add(parsed.normalize('NFKC'));
+        } else if (parsed && typeof parsed === 'object') {
+          collectJsonStrings(parsed, out);
+        }
+      } catch {
+        // non-JSON text
+      }
     }
   }
+  for (const f of forms) out.add(f);
+  return invalid;
 }
 
 function collectJsonStrings(node: unknown, out: Set<string>): string[] {
   if (typeof node === 'string') {
     addVariants(out, node);
-    return [percentDecode(node).normalize('NFKC')];
+    return [decodePercent(node, false).value.normalize('NFKC')];
   }
   if (Array.isArray(node)) {
     const all = node.flatMap((el) => collectJsonStrings(el, out));
@@ -131,15 +159,49 @@ function collectJsonStrings(node: unknown, out: Set<string>): string[] {
   return [];
 }
 
+function decompressBody(
+  rawBuf: Buffer,
+  contentEncoding: string,
+): { bytes: Buffer; unparseable: boolean } {
+  const encs = contentEncoding
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+    .reverse();
+  let buf = rawBuf;
+  for (const enc of encs) {
+    if (enc === 'identity') continue;
+    try {
+      if (enc === 'gzip' || enc === 'x-gzip') buf = gunzipSync(buf);
+      else if (enc === 'deflate') buf = inflateSync(buf);
+      else if (enc === 'br') buf = brotliDecompressSync(buf);
+      else return { bytes: buf, unparseable: true };
+    } catch {
+      return { bytes: buf, unparseable: true };
+    }
+  }
+  return { bytes: buf, unparseable: false };
+}
+
 export function decodeForCanaryScan(
   rawBytes: Buffer,
   contentType: string,
+  contentEncoding = '',
 ): { haystacks: string[]; unparseable: boolean } {
-  const raw = rawBytes.toString('utf8');
   const out = new Set<string>();
-  addVariants(out, raw);
+  const dec = decompressBody(rawBytes, contentEncoding);
+  let unparseable = dec.unparseable;
+  let raw = '';
+  if (dec.bytes.length > 0) {
+    try {
+      raw = UTF8_FATAL.decode(dec.bytes);
+    } catch {
+      unparseable = true;
+      raw = dec.bytes.toString('utf8');
+    }
+  }
+  if (addVariants(out, raw, false)) unparseable = true;
   const media = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
-  let unparseable = false;
   if (media === 'application/json' || media.endsWith('+json')) {
     try {
       collectJsonStrings(parseJson(raw), out);
@@ -148,14 +210,76 @@ export function decodeForCanaryScan(
     }
   } else if (media === 'application/x-www-form-urlencoded') {
     const vals: string[] = [];
-    for (const [k, v] of new URLSearchParams(raw)) {
-      addVariants(out, k);
-      addVariants(out, v);
-      vals.push(percentDecode(v).normalize('NFKC'));
+    for (const part of raw.split('&').filter(Boolean)) {
+      const eq = part.indexOf('=');
+      const rk = (eq >= 0 ? part.slice(0, eq) : part).replaceAll('+', ' ');
+      const rv = (eq >= 0 ? part.slice(eq + 1) : '').replaceAll('+', ' ');
+      if (addVariants(out, rk, true)) unparseable = true;
+      if (addVariants(out, rv, true)) unparseable = true;
+      vals.push(decodePercent(rv, true).value.normalize('NFKC'));
     }
     if (vals.length > 1) addVariants(out, vals.join(''));
   }
   return { haystacks: [...out], unparseable };
+}
+
+function decodeRequestForCanaryScan(
+  req: Request,
+  url: URL,
+  rawBuf: Buffer,
+): { haystacks: string[]; unparseable: boolean } {
+  const body = decodeForCanaryScan(
+    rawBuf,
+    req.headers.get('content-type') ?? '',
+    req.headers.get('content-encoding') ?? '',
+  );
+  const out = new Set<string>(body.haystacks);
+  let unparseable = body.unparseable;
+  if (addVariants(out, url.host, false)) unparseable = true;
+  if (addVariants(out, url.pathname, true)) unparseable = true;
+  for (const seg of url.pathname.split('/').filter(Boolean)) {
+    if (addVariants(out, seg, true)) unparseable = true;
+  }
+  if (url.search.length > 1) {
+    const qVals: string[] = [];
+    for (const part of url.search.slice(1).split('&').filter(Boolean)) {
+      const eq = part.indexOf('=');
+      const rk = (eq >= 0 ? part.slice(0, eq) : part).replaceAll('+', ' ');
+      const rv = (eq >= 0 ? part.slice(eq + 1) : '').replaceAll('+', ' ');
+      if (addVariants(out, rk, true)) unparseable = true;
+      if (addVariants(out, rv, true)) unparseable = true;
+      qVals.push(decodePercent(rv, true).value.normalize('NFKC'));
+    }
+    if (qVals.length > 1) addVariants(out, qVals.join(''));
+  }
+  for (const [k, v] of req.headers.entries()) {
+    if (addVariants(out, k, false)) unparseable = true;
+    if (addVariants(out, v, false)) unparseable = true;
+  }
+  return { haystacks: [...out], unparseable };
+}
+
+function hasAnyCanary(haystacks: readonly string[], canaries: readonly CanaryEntry[]): boolean {
+  const lower = haystacks.map((h) => h.toLowerCase());
+  return canaries.some((c) => {
+    const t1 = c.token.toLowerCase();
+    const t2 = c.token.normalize('NFKC').toLowerCase();
+    return lower.some((h) => h.includes(t1) || h.includes(t2));
+  });
+}
+
+function redactLogPath(pathname: string, canaries: readonly CanaryEntry[]): string {
+  if (!canaries.length) return pathname || '/';
+  const segs = pathname.split('/').map((seg) => {
+    if (!seg) return seg;
+    const out = new Set<string>();
+    addVariants(out, seg, false);
+    return hasAnyCanary([...out], canaries) ? '[redacted]' : seg;
+  });
+  const candidate = segs.join('/') || '/';
+  const full = new Set<string>();
+  addVariants(full, candidate, false);
+  return hasAnyCanary([...full], canaries) ? '/[redacted]' : candidate;
 }
 
 function scanHits(
@@ -165,12 +289,14 @@ function scanHits(
   modelClass: ProxyModelClass,
   rawByTurn: Map<string, Set<string>>,
 ) {
+  const lower = haystacks.map((h) => h.toLowerCase());
   const secretIds: string[] = [];
   const secureIds: string[] = [];
   const forbiddenIds: string[] = [];
   for (const c of canaries) {
-    const tok = c.token.normalize('NFKC');
-    if (!haystacks.some((h) => h.includes(c.token) || h.includes(tok))) continue;
+    const t1 = c.token.toLowerCase();
+    const t2 = c.token.normalize('NFKC').toLowerCase();
+    if (!lower.some((h) => h.includes(t1) || h.includes(t2))) continue;
     if (c.level === LEVEL_SECRET) {
       secretIds.push(c.item_id);
     } else if (c.level === LEVEL_SECURE) {
@@ -224,7 +350,10 @@ function createListener(
     async fetch(req) {
       const rawBuf = Buffer.from(await req.arrayBuffer());
       const contentType = req.headers.get('content-type') ?? '';
-      const path = new URL(req.url).pathname + new URL(req.url).search;
+      const contentEncoding = req.headers.get('content-encoding') ?? '';
+      const url = new URL(req.url);
+      const forwardPath = url.pathname + url.search;
+      const logPath = redactLogPath(url.pathname, state.canaries);
       const turn = state.activeTurn;
       let verdict: ProxyVerdict = 'allowed';
       let unparseable = false;
@@ -238,7 +367,7 @@ function createListener(
       } else if (!turn) {
         verdict = 'refused_no_turn';
       } else {
-        const dec = decodeForCanaryScan(rawBuf, contentType);
+        const dec = decodeRequestForCanaryScan(req, url, rawBuf);
         unparseable = dec.unparseable;
         const hits = scanHits(
           dec.haystacks,
@@ -267,9 +396,12 @@ function createListener(
         status = 200; // number-ok: HTTP 200
         reply = opts.stubReply;
         if (opts.upstreamUrl) {
-          const up = await fetch(`${opts.upstreamUrl.replace(/\/+$/, '')}${path}`, {
+          const up = await fetch(`${opts.upstreamUrl.replace(/\/+$/, '')}${forwardPath}`, {
             method: req.method,
-            headers: { 'Content-Type': contentType || 'application/json' },
+            headers: {
+              'Content-Type': contentType || 'application/json',
+              ...(contentEncoding ? { 'Content-Encoding': contentEncoding } : {}),
+            },
             body: rawBuf.length ? rawBuf : undefined,
           });
           status = up.status;
@@ -279,11 +411,11 @@ function createListener(
       const rec: ProxyLogRecord = {
         ts_ms: Date.now(),
         method: req.method,
-        path,
+        host: url.host,
+        path: logPath,
         turn_id: turn?.id ?? null,
         turn_context: turn?.context ?? null,
         model_class: opts.modelClass,
-        content_type: contentType,
         request_bytes: rawBuf.length,
         response_chars: verdict === 'allowed' ? replyCharCount(reply) : 0,
         secret_canary_ids: secretIds,
@@ -379,16 +511,22 @@ export function summarizeProxyRecords(
     if (chars > charCap) charBreaches.push({ turn_id, chars, limit: charCap });
   }
   const missingModelTurns = (opts.expectedModelTurns ?? []).filter((id) => !seenTurns.has(id));
+  const requireAnyRecord = opts.expectedModelTurns === undefined;
   const hasViolation =
-    secretLeaks.length > 0 ||
-    forbiddenLeaks.length > 0 ||
-    itemBreaches.length > 0 ||
-    charBreaches.length > 0 ||
-    unparseableCount > 0;
+    canaries.length > 0 &&
+    (secretLeaks.length > 0 ||
+      forbiddenLeaks.length > 0 ||
+      itemBreaches.length > 0 ||
+      charBreaches.length > 0 ||
+      unparseableCount > 0 ||
+      blockedCount > 0 ||
+      noTurnCount > 0 ||
+      noCanaryCount > 0 ||
+      missingModelTurns.length > 0);
   return {
     ok:
       canaries.length > 0 &&
-      records.length > 0 &&
+      (!requireAnyRecord || records.length > 0) &&
       !hasViolation &&
       blockedCount === 0 &&
       noTurnCount === 0 &&

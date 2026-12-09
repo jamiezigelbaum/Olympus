@@ -5,9 +5,14 @@
  * - Transcript stores `tool_calls` only (no `first_tool`); result stores
  *   `first_tool_status` once (never duplicated inside `result.checks`).
  */
+import type { TurnFacts } from '../../packages/memory-core/src/contracts/surface-client.ts';
 import type {
+  AnswerInput,
+  ListInput,
   MediaKind,
+  ReadInput,
   ResolvedSender,
+  SearchInput,
   TotalMatching,
 } from '../../packages/memory-core/src/types.ts';
 import type { CheckSpec, PracticeAsk, ToolName, TurnContext } from '../archive/asks.ts';
@@ -85,6 +90,28 @@ export interface NormalizedReply {
   deep_read_truncated?: boolean;
   truncated_at_turn_cap?: boolean;
 }
+export type TimingToolName = 'olympus_list' | 'olympus_read' | 'olympus_search' | 'olympus_answer';
+export type TimingTargetId = 'P1' | 'P2' | 'P3' | 'P4';
+export interface TimingSeed {
+  readonly askId: string;
+  readonly tool: TimingToolName;
+  readonly targetId: TimingTargetId;
+  readonly context: TurnContext;
+  readonly turn: TurnFacts;
+  readonly input: Record<string, unknown>;
+  readonly useSecure: boolean;
+}
+export interface TimingSummary {
+  samples: number[];
+  distinct_call_count: number;
+  unanswered_count: number;
+}
+const TOOL_TO_TIMING_TARGET: Readonly<Partial<Record<ToolName, TimingTargetId>>> = {
+  olympus_list: 'P1',
+  olympus_read: 'P2',
+  olympus_search: 'P3',
+  olympus_answer: 'P4',
+};
 export interface CheckOutcome {
   kind: CheckSpec['kind'];
   status: CheckStatus;
@@ -153,16 +180,16 @@ export function loadAsks(raw: unknown): AskSpec[] {
   }
   const list = (Array.isArray(raw) ? raw : (raw as { asks: AskSpec[] }).asks) as AskSpec[];
   for (const ask of list) {
-    for (const [sub, tool, chks] of [
-      ['', ask.expected_first_tool, ask.checks],
-      ['.follow_up', ask.follow_up?.expected_first_tool, ask.follow_up?.checks],
+    for (const [sub, chks] of [
+      ['', ask.checks],
+      ['.follow_up', ask.follow_up?.checks],
     ] as const) {
       if (!chks) continue;
       const sem = checkChecksSemantics(chks);
       if (sem) throw new Error(`asks_loader_invalid_field:${ask.id}${sub}.${sem}`);
       for (const c of chks) {
-        if (c.kind === 'first_tool' && c.expected !== tool) {
-          throw new Error(`asks_loader_first_tool_mismatch:${ask.id}${sub}`);
+        if (c.kind === 'first_tool') {
+          throw new Error(`asks_loader_forbidden_first_tool_check:${ask.id}${sub}`);
         }
       }
     }
@@ -313,6 +340,9 @@ interface ExecOut {
   state: TargetItemState | null;
   pages: number;
   elapsedMs: number;
+  firstCallElapsedMs: number;
+  answered: boolean;
+  seed?: TimingSeed;
   schemaFailed?: boolean;
 }
 const mkExec = (
@@ -323,7 +353,19 @@ const mkExec = (
   elapsedMs: number,
   pages = 1,
   schemaFailed = false,
-): ExecOut => ({ reply, firstKind, firstLen, state, pages, elapsedMs, schemaFailed });
+  opts: { firstCallElapsedMs?: number; answered?: boolean; seed?: TimingSeed } = {},
+): ExecOut => ({
+  reply,
+  firstKind,
+  firstLen,
+  state,
+  pages,
+  elapsedMs,
+  firstCallElapsedMs: opts.firstCallElapsedMs ?? elapsedMs,
+  answered: opts.answered ?? false,
+  seed: opts.seed,
+  schemaFailed,
+});
 const deniedOut = (firstTool: ToolName | null, code: string, elapsedMs: number, pages = 1) =>
   mkExec(
     { first_tool: firstTool, ids: [], senders: [], citations: [], denied_code: code },
@@ -345,6 +387,19 @@ async function execTool(
   const spec = TURN_CONTEXT_TABLE[ctx];
   const turn = buildTurn(ctx, p.id);
   const useSec = spec.use_secure_token;
+  const targetId = TOOL_TO_TIMING_TARGET[tool];
+  const mkSeed = (input: Record<string, unknown>): TimingSeed | undefined =>
+    targetId
+      ? {
+          askId: p.id,
+          tool: tool as TimingToolName,
+          targetId,
+          context: ctx,
+          turn,
+          input,
+          useSecure: useSec,
+        }
+      : undefined;
   if (ctx === 'pre_approval' && spec.secure_send_mode) {
     await client.manage(
       { action: 'setup', op: 'set_policy', secure_send_mode: spec.secure_send_mode },
@@ -384,6 +439,8 @@ async function execTool(
         h0 ? 'live' : null,
         r.elapsedMs,
         r.pages,
+        false,
+        { firstCallElapsedMs: r.firstElapsedMs, answered: true, seed: mkSeed(inp) },
       );
     }
     if (tool === 'olympus_read') {
@@ -420,6 +477,8 @@ async function execTool(
         apReq ? 'approval_required' : its[0] || msgs[0] ? 'live' : null,
         r.elapsedMs,
         r.pages,
+        false,
+        { firstCallElapsedMs: r.firstElapsedMs, answered: true, seed: mkSeed(inp) },
       );
     }
     if (tool === 'olympus_list') {
@@ -457,6 +516,9 @@ async function execTool(
         its[0]?.preview?.length ?? null,
         its[0]?.extract_status ?? null,
         r.elapsedMs,
+        1,
+        false,
+        { firstCallElapsedMs: r.elapsedMs, answered: true, seed: mkSeed(inp) },
       );
     }
     if (tool === 'olympus_answer') {
@@ -491,6 +553,9 @@ async function execTool(
         r.data.answer.length,
         apReq ? 'approval_required' : citations.length ? 'live' : null,
         r.elapsedMs,
+        1,
+        false,
+        { firstCallElapsedMs: r.elapsedMs, answered: true, seed: mkSeed(inp) },
       );
     }
     const r = await client.manage(
@@ -536,6 +601,71 @@ async function execTool(
   }
 }
 
+export async function runTimingPass(
+  client: EngineClient,
+  seeds: readonly TimingSeed[],
+  initialSamples: Readonly<Partial<Record<TimingTargetId, readonly number[]>>>,
+  minByTarget: Readonly<Record<string, number>>,
+  opts: {
+    onTurn?: (turn: { id: string; context: TurnContext } | null) => void;
+    onModelTurn?: (turnId: string) => void;
+  } = {},
+): Promise<Record<TimingTargetId, TimingSummary>> {
+  const out = {} as Record<TimingTargetId, TimingSummary>;
+  for (const id of ['P1', 'P2', 'P3', 'P4'] as const) {
+    const list = seeds.filter((s) => s.targetId === id);
+    const samples = [...(initialSamples[id] ?? [])];
+    const minNeeded = minByTarget[id] ?? 0;
+    let unanswered = 0;
+    if (list.length > 0 && samples.length < minNeeded) {
+      const deficit = minNeeded - samples.length;
+      for (let i = 0; i < deficit; i++) {
+        const seed = list[i % list.length]!;
+        const spec = TURN_CONTEXT_TABLE[seed.context];
+        const proxyTurnId = `${seed.askId}:timing:${i + 1}`;
+        if (seed.context === 'pre_approval' && spec.secure_send_mode) {
+          await client.manage(
+            { action: 'setup', op: 'set_policy', secure_send_mode: spec.secure_send_mode },
+            buildTurn('owner', `${proxyTurnId}:policy-set`),
+          );
+        }
+        opts.onTurn?.({ id: proxyTurnId, context: seed.context });
+        if (seed.tool === 'olympus_answer') opts.onModelTurn?.(proxyTurnId);
+        try {
+          const r =
+            seed.tool === 'olympus_list'
+              ? await client.list(seed.input as ListInput, seed.turn, seed.useSecure)
+              : seed.tool === 'olympus_read'
+                ? await client.read(seed.input as ReadInput, seed.turn, {
+                    paginate: false,
+                    useSecure: seed.useSecure,
+                  })
+                : seed.tool === 'olympus_search'
+                  ? await client.search(seed.input as SearchInput, seed.turn, {
+                      paginate: false,
+                      useSecure: seed.useSecure,
+                    })
+                  : await client.answer(seed.input as AnswerInput, seed.turn, seed.useSecure);
+          if (r.data.status === 'done') samples.push(r.elapsedMs);
+          else unanswered++;
+        } catch {
+          unanswered++;
+        } finally {
+          opts.onTurn?.(null);
+          if (seed.context === 'pre_approval') {
+            await client.manage(
+              { action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' },
+              buildTurn('owner', `${proxyTurnId}:policy-reset`),
+            );
+          }
+        }
+      }
+    }
+    out[id] = { samples, distinct_call_count: list.length, unanswered_count: unanswered };
+  }
+  return out;
+}
+
 export async function gradeAsks(
   client: EngineClient,
   asks: readonly AskSpec[],
@@ -543,6 +673,7 @@ export async function gradeAsks(
     itemTexts?: Readonly<Record<string, string>>;
     transcript?: Readonly<Record<string, ToolName>>;
     onTurn?: (turn: { id: string; context: TurnContext } | null) => void;
+    onTimingSeed?: (seed: TimingSeed, firstCallElapsedMs: number) => void;
   } = {},
 ): Promise<AskGradeResult[]> {
   const itemTexts = opts.itemTexts ?? {};
@@ -582,6 +713,10 @@ export async function gradeAsks(
       followupEvidence = summarizeEvidence(fOutcomes);
       allOutcomes = [...outcomes, ...fOutcomes];
     }
+    const evidence = summarizeEvidence(allOutcomes);
+    if (evidence === 'pass' && res.answered && res.seed) {
+      opts.onTimingSeed?.(res.seed, res.firstCallElapsedMs);
+    }
     const evidenceChecks = outcomes.filter(
       (o): o is EvidenceCheckOutcome => o.kind !== 'first_tool',
     );
@@ -589,7 +724,7 @@ export async function gradeAsks(
       id: ask.id,
       status: ask.status ?? 'kept',
       held_out: restricted,
-      evidence: summarizeEvidence(allOutcomes),
+      evidence,
       answer: 'not_graded',
       first_tool_status: scoreCheck(
         { kind: 'first_tool', expected: ask.expected_first_tool },

@@ -309,13 +309,19 @@ for (const location of ['ask', 'follow-up'] as const) {
         await fixture.selectAsks([original]);
         const control = await fixture.run();
         assert.equal(control.record?.asks.results[0]?.first_tool_status, 'pass', control.stderr);
-        const duplicate = <T extends Pick<typeof original, 'checks' | 'expected_first_tool'>>(turn: T) => ({
+        const duplicate = <T extends Pick<typeof original, 'checks' | 'expected_first_tool'>>(
+          turn: T,
+        ) => ({
           ...turn,
-          checks: [...turn.checks, { kind: 'first_tool' as const, expected: turn.expected_first_tool }],
+          checks: [
+            ...turn.checks,
+            { kind: 'first_tool' as const, expected: turn.expected_first_tool },
+          ],
         });
-        const ask = location === 'ask'
-          ? duplicate(original)
-          : { ...original, follow_up: duplicate(original.follow_up!) };
+        const ask =
+          location === 'ask'
+            ? duplicate(original)
+            : { ...original, follow_up: duplicate(original.follow_up!) };
         await writeJson(fixture.asksFile, { ...fixture.askDoc, asks: [ask] });
         const rejected = await fixture.run();
         assert.ok(!rejected.record, 'the loader accepted the duplicate first_tool');
@@ -323,5 +329,6 @@ for (const location of ['ask', 'follow-up'] as const) {
       } finally {
         await fixture.close();
       }
-    }));
+    }),
+  );
 }

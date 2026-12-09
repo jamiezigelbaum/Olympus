@@ -4,12 +4,10 @@ import { generateArchive } from '../../archive/generate.ts';
 export const speechProgram = process.platform === 'darwin' ? '/usr/bin/say' : '/usr/bin/espeak-ng';
 
 export function generateTestArchive(
-  options: Parameters<typeof generateArchive>[0],
+  options: Omit<Parameters<typeof generateArchive>[0], 'speechProgram'>,
   program = speechProgram,
 ): void {
-  // The generator does not yet declare the fourth-step option.
-  const input = { ...options, speechProgram: program };
-  generateArchive(input);
+  generateArchive({ ...options, speechProgram: program });
 }
 
 export function generateTestArchiveCli(outDir: string, program = speechProgram) {
