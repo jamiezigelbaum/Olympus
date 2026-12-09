@@ -5,6 +5,7 @@ import type {
   AnswerInput,
   AnswerResult,
   LimitName,
+  LimitsResponse,
   ListInput,
   ListResult,
   ReadInput,
@@ -32,7 +33,6 @@ import {
   type ManageOperation,
   type ManageRequest,
   type ManageResult,
-  type StatusResponse,
   type VerbReadResponse,
 } from '../../engine/api-types.ts';
 import {
@@ -86,7 +86,6 @@ export interface EngineSurfaceClientOptions {
 export interface EngineSurfaceClient
   extends SurfaceClient<SurfaceManageInput | ManageOperation, SurfaceManageResult> {
   readonly baseUrl: string;
-  status(): Promise<StatusResponse>;
   manageTyped(
     operation: ManageOperation,
     turn: TurnFacts,
@@ -160,7 +159,7 @@ export async function readSurfaceToken(tokenPath: string): Promise<string | null
 export function findLimitValue(entries: readonly ResolvedLimitEntry[], name: LimitName): number {
   const entry = entries.find((item) => item.name === name);
   if (!entry || !Number.isFinite(entry.value) || entry.value < 0) {
-    throw new Error(`Engine status did not report limit "${name}"`);
+    throw new Error(`Engine limits did not report limit "${name}"`);
   }
   return entry.value;
 }
@@ -334,7 +333,7 @@ export function createEngineSurfaceClient(
         throw err;
       }
     },
-    status: () => requestJson<StatusResponse>('GET', ENGINE_V1_ROUTES.status),
+    limits: () => requestJson<LimitsResponse>('GET', ENGINE_V1_ROUTES.limits),
     list: (input: ListInput, turn: TurnFacts) =>
       postVerb<ListInput, ListResult>(ENGINE_V1_ROUTES.verbList, input, turn),
     async read(input: ReadInput, turn: TurnFacts): Promise<VerbOutcome<ReadResult>> {

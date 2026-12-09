@@ -355,7 +355,7 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
       tokenCreated = true;
     }
 
-    await verifyClient.status();
+    await verifyClient.limits();
 
     // 4. Report dashboard address.
     const dashboardUrl = provisioner.dashboardUrl

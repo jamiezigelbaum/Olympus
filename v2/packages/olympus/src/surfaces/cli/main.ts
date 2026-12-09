@@ -133,23 +133,26 @@ export async function runCli(
     };
     const callId = flagStr(p, 'call-id');
 
-    const runVerb = async <T>(
+    const runVerb = async <T, U = T>(
       invoke: (cid?: string) => Promise<VerbOutcome<T>>,
-      format: (r: T) => string,
+      format: (r: U) => string,
+      select: (r: T) => U = (r) => r as unknown as U,
     ): Promise<RunCliResult> => {
       // Single wait budget (R36): return running result and call_id immediately on first timeout.
       const out = await invoke(callId);
       if (out.status === 'running') {
         return emit(out, (r) => `Still running (call_id: ${r.call_id})\n`);
       }
-      return emit(out, format);
+      return emit(select(out), format);
     };
 
     switch (p.command) {
-      case 'status': {
-        const res = await client.status();
-        return emit(res, formatStatusPlain);
-      }
+      case 'status':
+        return await runVerb(
+          (cid) => client.manageTyped({ action: 'status' }, turn, cid),
+          formatStatusPlain,
+          (r) => (r as Extract<ManageResult, { readonly action: 'status' }>).data,
+        );
       case 'doctor':
         return await runVerb(
           (cid) =>

@@ -157,7 +157,7 @@ function formatOutcome(
   outcome: VerbOutcome<unknown>,
   verbatimMaxChars: number | null,
 ): McpToolCallResult {
-  if (outcome.status === 'running') {
+  if (route === ENGINE_V1_ROUTES.manage || outcome.status === 'running') {
     return textResult(JSON.stringify(outcome));
   }
   const ref = (outcome as { readonly approval_required?: unknown }).approval_required;
@@ -208,27 +208,17 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
   let cachedTools: readonly OlympusToolDefinition[] | null = config.tools ?? null;
   let cachedVerbatimMaxChars: number | null = null;
 
-  async function ensureEngineState(): Promise<{
-    readonly tools: readonly OlympusToolDefinition[];
-    readonly verbatimMaxChars: number | null;
-  }> {
-    if (cachedTools !== null && cachedVerbatimMaxChars !== null) {
-      return { tools: cachedTools, verbatimMaxChars: cachedVerbatimMaxChars };
-    }
-    const status = await config.client.status();
-    cachedVerbatimMaxChars = findLimitValue(status.limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
-    if (cachedTools === null) {
-      cachedTools = createToolTable({ limits: status.limits, registry: config.registry });
-    }
-    return { tools: cachedTools, verbatimMaxChars: cachedVerbatimMaxChars };
+  async function loadLimits() {
+    const { limits } = await config.client.limits();
+    cachedVerbatimMaxChars = findLimitValue(limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
+    return limits;
   }
 
   async function listTools(): Promise<readonly OlympusToolDefinition[]> {
-    if (config.tools) {
-      return config.tools;
+    if (cachedTools === null) {
+      cachedTools = createToolTable({ limits: await loadLimits(), registry: config.registry });
     }
-    const state = await ensureEngineState();
-    return state.tools;
+    return cachedTools;
   }
 
   const makeTurn = (): TurnFacts => ({
@@ -283,16 +273,7 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
     const args = isRecord(request.params.arguments) ? request.params.arguments : {};
 
     try {
-      let tools: readonly OlympusToolDefinition[];
-      let verbatimMaxChars = cachedVerbatimMaxChars;
-      if (cachedTools !== null) {
-        tools = cachedTools;
-      } else {
-        const state = await ensureEngineState();
-        tools = state.tools;
-        verbatimMaxChars = state.verbatimMaxChars;
-      }
-
+      const tools = await listTools();
       const route = getToolDefinition(name, tools)?.route;
       if (!route) {
         throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
@@ -302,16 +283,14 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
       if (
         route === ENGINE_V1_ROUTES.verbRead &&
         outcome.status === 'done' &&
-        verbatimMaxChars === null &&
+        cachedVerbatimMaxChars === null &&
         (outcome as unknown as ReadResult).items.some(
           (i) => i.omitted_reason === 'truncated_to_link' || (i.verbatim && i.text === null),
         )
       ) {
-        const status = await config.client.status();
-        verbatimMaxChars = findLimitValue(status.limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
-        cachedVerbatimMaxChars = verbatimMaxChars;
+        await loadLimits();
       }
-      return formatOutcome(route, outcome, verbatimMaxChars);
+      return formatOutcome(route, outcome, cachedVerbatimMaxChars);
     } catch (err) {
       if (err instanceof McpError) {
         throw err;
