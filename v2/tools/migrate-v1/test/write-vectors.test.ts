@@ -43,7 +43,7 @@ function vectorArchive(root: string) {
     { id: 'model', modelId: 'made-up-other-vector' },
     { id: 'provider', provider: 'made-up-provider' },
     // v1-archive:src/workers/connector-store/local-index.ts:23952 allows local or cloud.
-    { id: 'backend', backend: 'local' },
+    { id: 'backend', backend: 'cloud' },
     { id: 'dimension', dim: dimension - 1 },
     { id: 'stale-hash', stale: true },
     { id: 'missing-input-hash', missingHash: true },
