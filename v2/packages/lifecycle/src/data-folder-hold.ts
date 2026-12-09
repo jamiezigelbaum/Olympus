@@ -14,7 +14,7 @@ import {
   openSync,
   realpathSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 
 const LOCK_FILENAME = '.olympus.lock';
 const MODE_DIR_PRIVATE = 0o700; // number-ok: POSIX owner-only directory mode
@@ -91,6 +91,9 @@ function isSameInode(entry: ActiveHoldEntry): boolean {
 }
 
 export function holdDataFolder(dataDir: string): DataFolderHold {
+  if (typeof dataDir !== 'string' || !isAbsolute(dataDir)) {
+    throw new Error(`data folder must be an absolute path: ${String(dataDir)}`);
+  }
   const absDir = resolve(dataDir);
   mkdirSync(absDir, { recursive: true, mode: MODE_DIR_PRIVATE });
   const canonicalDir = realpathSync(absDir);

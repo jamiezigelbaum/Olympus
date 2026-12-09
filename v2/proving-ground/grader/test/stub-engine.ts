@@ -36,6 +36,7 @@ export async function startStubEngine(opts: {
   replies: Record<string, StubReply>;
   pagedReplies?: Record<string, StubReply>;
   asyncIds?: ReadonlySet<string>;
+  requestAnswerModel?: () => Promise<void>;
 }): Promise<{
   server: Server;
   url: string;
@@ -131,6 +132,9 @@ export async function startStubEngine(opts: {
     requests.push({ path: url, body });
     const turn = body.turn as unknown as TurnFacts;
     const inp = (body.input ?? body.operation ?? {}) as Record<string, unknown>;
+    if (url === ENGINE_V1_ROUTES.verbAnswer && !inp.call_id && !body.call_id) {
+      await opts.requestAnswerModel?.();
+    }
     if (url === ENGINE_V1_ROUTES.manage && inp.action === 'setup' && inp.op === 'set_policy') {
       if (inp.secure_send_mode === 'ask_me_first' || inp.secure_send_mode === 'send_it') {
         secureSendMode = inp.secure_send_mode;

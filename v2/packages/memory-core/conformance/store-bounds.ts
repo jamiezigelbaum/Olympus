@@ -80,6 +80,10 @@ const SCOPED_BOUND_SPECS: Record<ScopedStoreMethodName, ScopedBoundSpec> = {
     // Single-id read; no id list or limit parameter.
   },
 
+  explainItemLevel: async () => {
+    // Single-id read; no id list or limit parameter (Amendment 48).
+  },
+
   getItems: async ({ store, scope, limits, sqlLog }) => {
     const atCap = await store.getItems(scope, makeSyntheticIds(limits.TOTAL_MATCHING_CAP, 'gi'));
     expect(Array.isArray(atCap)).toBe(true);
@@ -706,37 +710,37 @@ export function registerStoreBoundsConformance(helpers: StoreCoreHelpers): void 
           await store.recordWorkFailure({
             item_id: idB,
             stage: 'judge',
-            error: 'later',
+            error: 'internal',
             now_ms: baseTs + 5_000,
           }),
           await store.recordWorkFailure({
             item_id: idB,
             stage: 'extract',
-            error: 'tied-time-b',
+            error: 'internal',
             now_ms: baseTs + 2_000,
           }),
           await store.recordWorkFailure({
             item_id: idA,
             stage: 'screen',
-            error: 'tied-time-a-screen',
+            error: 'internal',
             now_ms: baseTs + 2_000,
           }),
           await store.recordWorkFailure({
             item_id: idA,
             stage: 'extract',
-            error: 'tied-time-a-extract',
+            error: 'internal',
             now_ms: baseTs + 2_000,
           }),
           await store.recordWorkFailure({
             item_id: idC,
             stage: 'embed',
-            error: 'earliest',
+            error: 'internal',
             now_ms: baseTs + 1_000,
           }),
           await store.recordWorkFailure({
             item_id: idC,
             stage: 'screen',
-            error: 'latest',
+            error: 'internal',
             now_ms: baseTs + 9_000,
           }),
         ];

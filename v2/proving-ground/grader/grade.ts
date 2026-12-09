@@ -1,25 +1,26 @@
-/**
- * Structure-only declarative ask grader (Walls 1, 2, 4):
- * - All decoding via `schema.ts`; all comparing via `compare.ts`.
- * - Each check kind scored in one place (`scoreCheck`); ask loop adds up only.
- */
+import type { TurnFacts } from '../../packages/memory-core/src/contracts/surface-client.ts';
 import type {
+  AnswerInput,
+  ListInput,
   MediaKind,
+  ReadInput,
   ResolvedSender,
+  SearchInput,
   TotalMatching,
 } from '../../packages/memory-core/src/types.ts';
 import type { CheckSpec, PracticeAsk, ToolName, TurnContext } from '../archive/asks.ts';
 import type { ExpectedMessageSender } from '../archive/world.ts';
 import {
-  isSpanOnTokenEdges,
   matchFactInSpan,
   sameNumber,
   sameSequence,
   sameSet,
+  spanCutsNoToken,
   tokenize,
 } from './compare.ts';
 import {
   buildTurn,
+  EngineHttpError,
   ReplySchemaError,
   TURN_CONTEXT_TABLE,
   type EngineClient,
@@ -35,6 +36,13 @@ import {
 } from './schema.ts';
 
 export type CheckStatus = 'pass' | 'fail' | 'not_graded';
+export type EvidenceCheckKind =
+  | 'ids_exact_set'
+  | 'ids_exact_sequence'
+  | 'cites_items'
+  | 'cut_short_honest'
+  | 'counts_exact'
+  | 'gate_outcome';
 export interface StatusCounts {
   pass: number;
   fail: number;
@@ -76,8 +84,34 @@ export interface NormalizedReply {
   deep_read_truncated?: boolean;
   truncated_at_turn_cap?: boolean;
 }
+export type TimingToolName = 'olympus_list' | 'olympus_read' | 'olympus_search' | 'olympus_answer';
+export type TimingTargetId = 'P1' | 'P2' | 'P3' | 'P4';
+export interface TimingSeed {
+  readonly askId: string;
+  readonly tool: TimingToolName;
+  readonly targetId: TimingTargetId;
+  readonly context: TurnContext;
+  readonly turn: TurnFacts;
+  readonly input: Record<string, unknown>;
+  readonly useSecure: boolean;
+}
+export interface TimingSummary {
+  samples: number[];
+  distinct_call_count: number;
+  unanswered_count: number;
+}
+const TOOL_TO_TIMING_TARGET: Readonly<Partial<Record<ToolName, TimingTargetId>>> = {
+  olympus_list: 'P1',
+  olympus_read: 'P2',
+  olympus_search: 'P3',
+  olympus_answer: 'P4',
+};
 export interface CheckOutcome {
   kind: CheckSpec['kind'];
+  status: CheckStatus;
+}
+export interface EvidenceCheckOutcome {
+  kind: EvidenceCheckKind;
   status: CheckStatus;
 }
 export interface AskGradeResult {
@@ -97,7 +131,7 @@ export interface AskGradeResult {
   target_item_state: TargetItemState | null;
   ranks: StepRanks | null;
   elapsed_ms: number;
-  checks?: CheckOutcome[];
+  checks?: EvidenceCheckOutcome[];
   pages?: number;
   followup_evidence?: CheckStatus;
 }
@@ -147,6 +181,11 @@ export function loadAsks(raw: unknown): AskSpec[] {
       if (!chks) continue;
       const sem = checkChecksSemantics(chks);
       if (sem) throw new Error(`asks_loader_invalid_field:${ask.id}${sub}.${sem}`);
+      for (const c of chks) {
+        if (c.kind === 'first_tool') {
+          throw new Error(`asks_loader_forbidden_first_tool_check:${ask.id}${sub}`);
+        }
+      }
     }
   }
   return list;
@@ -154,15 +193,15 @@ export function loadAsks(raw: unknown): AskSpec[] {
 
 export function loadTranscript(raw: unknown): Record<string, ToolName> {
   assertSchema(validateTranscriptDoc, raw, 'transcript_invalid');
-  type Tx = { first_tool?: ToolName; tool_calls?: ToolName[] };
-  const pull = (r: Tx): ToolName => r.first_tool ?? r.tool_calls![0]!;
-  if (Array.isArray(raw))
+  type Tx = { tool_calls: ToolName[] };
+  if (Array.isArray(raw)) {
     return Object.fromEntries(
-      (raw as Array<Tx & { ask_id: string }>).map((r) => [r.ask_id, pull(r)]),
+      (raw as Array<Tx & { ask_id: string }>).map((r) => [r.ask_id, r.tool_calls[0]!]),
     );
+  }
   const root = raw as Record<string, unknown>;
   const map = ('transcript' in root ? root.transcript : root) as Record<string, Tx>;
-  return Object.fromEntries(Object.entries(map).map(([id, e]) => [id, pull(e)]));
+  return Object.fromEntries(Object.entries(map).map(([id, e]) => [id, e.tool_calls[0]!]));
 }
 
 function scoreCites(
@@ -181,9 +220,10 @@ function scoreCites(
     const body = itemTexts[cit.item_id];
     if (
       body === undefined ||
-      !isSpanOnTokenEdges(body, cit.start_char, cit.end_char, toksOf(cit.item_id, body))
-    )
+      !spanCutsNoToken(body, cit.start_char, cit.end_char, toksOf(cit.item_id, body))
+    ) {
       return 'fail';
+    }
   }
   const ok = c.expected.every((id) => {
     const body = itemTexts[id];
@@ -195,7 +235,7 @@ function scoreCites(
     return !facts.length
       ? cits.some((cit) => toks.some((t) => t.start >= cit.start_char && t.end <= cit.end_char))
       : facts.every((f) =>
-          cits.some((cit) => matchFactInSpan(body, cit.start_char, cit.end_char, f, toks)),
+          cits.some((cit) => matchFactInSpan(toks, cit.start_char, cit.end_char, f)),
         );
   });
   return ok ? 'pass' : 'fail';
@@ -227,8 +267,9 @@ export function scoreCheck(
       (!c.senders || sameSequence(c.senders, reply.senders, senderKey, true));
     return { kind: c.kind, status: ok ? 'pass' : 'fail' };
   }
-  if (c.kind === 'cites_items')
+  if (c.kind === 'cites_items') {
     return { kind: c.kind, status: scoreCites(c, reply.citations, itemTexts) };
+  }
   if (c.kind === 'cut_short_honest') {
     const marked =
       reply.pool_capped === true ||
@@ -239,15 +280,13 @@ export function scoreCheck(
       reply.truncated_at_turn_cap === true;
     if (!c.expected_all) return { kind: c.kind, status: marked ? 'pass' : 'fail' };
     if (sameSet(c.expected_all, reply.ids)) return { kind: c.kind, status: 'pass' };
-    const allow = new Set(c.expected_all);
     const subOk =
       reply.ids.length > 0 &&
       marked &&
       sameSet(
         reply.ids,
         c.expected_all.filter((id) => reply.ids.includes(id)),
-      ) &&
-      reply.ids.every((id) => allow.has(id));
+      );
     return { kind: c.kind, status: subOk ? 'pass' : 'fail' };
   }
   if (c.kind === 'counts_exact') {
@@ -293,225 +332,294 @@ interface ExecOut {
   state: TargetItemState | null;
   pages: number;
   elapsedMs: number;
+  firstCallElapsedMs: number;
+  answered: boolean;
+  seed?: TimingSeed;
   schemaFailed?: boolean;
 }
-const mkExec = (
-  reply: NormalizedReply,
-  firstKind: MediaKind | null,
-  firstLen: number | null,
-  state: TargetItemState | null,
-  elapsedMs: number,
-  pages = 1,
-  schemaFailed = false,
-): ExecOut => ({ reply, firstKind, firstLen, state, pages, elapsedMs, schemaFailed });
-const deniedOut = (firstTool: ToolName | null, code: string, elapsedMs: number, pages = 1) =>
-  mkExec(
-    { first_tool: firstTool, ids: [], senders: [], citations: [], denied_code: code },
-    null,
-    null,
-    'denied',
-    elapsedMs,
-    pages,
+const setPolicy = (client: EngineClient, mode: 'ask_me_first' | 'send_it', turnId: string) =>
+  client.manage(
+    { action: 'setup', op: 'set_policy', secure_send_mode: mode },
+    buildTurn('owner', turnId),
   );
+
+async function withProxyTurn<T>(
+  client: EngineClient,
+  turnId: string,
+  context: TurnContext,
+  onTurn: ((turn: { id: string; context: TurnContext } | null) => void) | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const mode = TURN_CONTEXT_TABLE[context].secure_send_mode;
+  if (context === 'pre_approval' && mode) await setPolicy(client, mode, `${turnId}:policy-set`);
+  onTurn?.({ id: turnId, context });
+  try {
+    return await fn();
+  } finally {
+    onTurn?.(null);
+    if (context === 'pre_approval') await setPolicy(client, 'send_it', `${turnId}:policy-reset`);
+  }
+}
 
 async function execTool(
   client: EngineClient,
   tool: ToolName,
   firstTool: ToolName | null,
   p: Partial<AskSpec> & { id: string; question: string },
-  onTurn?: (turn: { id: string; context: TurnContext }) => void,
+  onTurn?: (turn: { id: string; context: TurnContext } | null) => void,
 ): Promise<ExecOut> {
   const ctx = p.turn_context ?? 'owner';
-  const spec = TURN_CONTEXT_TABLE[ctx];
   const turn = buildTurn(ctx, p.id);
-  const useSec = spec.use_secure_token;
-  onTurn?.({ id: p.id, context: ctx });
-  if (ctx === 'pre_approval' && spec.secure_send_mode) {
-    await client.manage(
-      { action: 'setup', op: 'set_policy', secure_send_mode: spec.secure_send_mode },
-      buildTurn('owner', `${p.id}:policy-set`),
-    );
-  }
-  try {
-    if (tool === 'olympus_search') {
-      const inp = {
-        query: p.question,
-        ...pickDef({ filter: p.filter, sort: p.search_sort, limit: p.limit, cursor: p.cursor }),
-      };
-      const r = await client.search(inp, turn, {
-        paginate: p.paginate === true,
-        useSecure: useSec,
-      });
-      if (r.data.status === 'denied')
-        return deniedOut(firstTool, r.data.error.code, r.elapsedMs, r.pages);
-      const h0 = r.data.hits[0];
-      return mkExec(
-        {
-          first_tool: firstTool,
-          ids: r.data.hits.map((h) => h.item_id),
-          senders: toSenders(r.data.hits),
-          citations: r.data.hits.map((h) => ({
-            item_id: h.span.item_id,
-            start_char: h.span.start_char,
-            end_char: h.span.end_char,
-          })),
-          pool_capped: r.data.pool_capped,
-          next_cursor: r.data.next_cursor ?? null,
-          total_matching: r.data.total_matching,
-        },
-        h0?.media_kind ?? null,
-        h0?.snippet?.length ?? null,
-        h0 ? 'live' : null,
-        r.elapsedMs,
-        r.pages,
-      );
-    }
-    if (tool === 'olympus_read') {
-      const hasIds = Boolean(p.item_ids?.length);
-      const inp = pickDef({
-        item_ids: hasIds ? p.item_ids : undefined,
-        filter: hasIds ? undefined : p.filter,
-        conversation_id: p.conversation_id,
-        order: p.read_order,
-        cursor: p.cursor,
-      });
-      const r = await client.read(inp, turn, { paginate: p.paginate === true, useSecure: useSec });
-      if (r.data.status === 'denied')
-        return deniedOut(firstTool, r.data.error.code, r.elapsedMs, r.pages);
-      const msgs = r.data.messages ?? [];
-      const its = r.data.items;
-      const apReq = r.data.approval_required !== undefined;
-      return mkExec(
-        {
-          first_tool: firstTool,
-          ids: msgs.length ? msgs.map((m) => m.item_id) : its.map((i) => i.item_id),
-          senders: toSenders(msgs.length ? msgs : its),
-          citations: its.map((i) => ({
-            item_id: i.item_id,
-            start_char: i.start_char,
-            end_char: i.end_char,
-          })),
-          approval_required: apReq,
-          denied_code: r.data.denied_reason ?? null,
-          next_cursor: r.data.next_cursor ?? null,
-        },
-        its[0]?.media_kind ?? (msgs.length ? 'text' : null),
-        its[0]?.total_chars ?? msgs[0]?.text?.length ?? null,
-        apReq ? 'approval_required' : its[0] || msgs[0] ? 'live' : null,
-        r.elapsedMs,
-        r.pages,
-      );
-    }
-    if (tool === 'olympus_list') {
-      const inp = {
-        ...(p.filter ?? {}),
-        ...pickDef({
-          kind: p.list_kind,
-          group_by: p.group_by,
-          sort: p.list_sort,
-          limit: p.limit,
-          cursor: p.cursor,
-        }),
-      };
-      const r = await client.list(inp, turn, useSec);
-      if (r.data.status === 'denied') return deniedOut(firstTool, r.data.error.code, r.elapsedMs);
-      const its = r.data.items ?? [];
-      const convs = r.data.conversations ?? [];
-      const counts = r.data.counts
-        ? Object.fromEntries(r.data.counts.map((c) => [c.label, c.count]))
-        : undefined;
-      return mkExec(
-        {
-          first_tool: firstTool,
-          ids: convs.length ? convs.map((c) => c.conversation_id) : its.map((i) => i.item_id),
-          senders: toSenders(its),
-          citations: [],
-          exact_count:
-            r.data.exact_count ??
-            (typeof r.data.total_matching === 'number' ? r.data.total_matching : null),
-          counts,
-          next_cursor: r.data.next_cursor,
-          total_matching: r.data.total_matching,
-        },
-        its[0]?.media_kind ?? null,
-        its[0]?.preview?.length ?? null,
-        its[0]?.extract_status ?? null,
-        r.elapsedMs,
-      );
-    }
-    if (tool === 'olympus_answer') {
-      const inp = {
-        question: p.question,
-        ...pickDef({
-          item_ids: p.item_ids?.length ? p.item_ids : undefined,
-          filter: p.filter,
+  const useSec = TURN_CONTEXT_TABLE[ctx].use_secure_token;
+  const targetId = TOOL_TO_TIMING_TARGET[tool];
+  const mkExec = (
+    reply: Partial<NormalizedReply>,
+    meta: Partial<Omit<ExecOut, 'reply'>> = {},
+  ): ExecOut => ({
+    reply: { first_tool: firstTool, ids: [], senders: [], citations: [], ...reply },
+    firstKind: meta.firstKind ?? null,
+    firstLen: meta.firstLen ?? null,
+    state: meta.state ?? null,
+    pages: meta.pages ?? 1,
+    elapsedMs: meta.elapsedMs ?? 0,
+    firstCallElapsedMs: meta.firstCallElapsedMs ?? meta.elapsedMs ?? 0,
+    answered: meta.answered ?? false,
+    seed: meta.seed,
+    schemaFailed: meta.schemaFailed ?? false,
+  });
+  const denied = (code: string, elapsedMs: number, pages = 1) =>
+    mkExec({ denied_code: code }, { state: 'denied', elapsedMs, pages });
+  const answered = (
+    r: { elapsedMs: number; pages?: number; firstElapsedMs?: number },
+    input: Record<string, unknown>,
+    reply: Partial<NormalizedReply>,
+    meta: Partial<Omit<ExecOut, 'reply'>>,
+  ) =>
+    mkExec(reply, {
+      ...meta,
+      elapsedMs: r.elapsedMs,
+      pages: r.pages,
+      firstCallElapsedMs: r.firstElapsedMs,
+      answered: true,
+      seed: targetId
+        ? {
+            askId: p.id,
+            tool: tool as TimingToolName,
+            targetId,
+            context: ctx,
+            turn,
+            input,
+            useSecure: useSec,
+          }
+        : undefined,
+    });
+  return withProxyTurn(client, p.id, ctx, onTurn, async () => {
+    try {
+      if (tool === 'olympus_search') {
+        const inp = {
+          query: p.question,
+          ...pickDef({ filter: p.filter, sort: p.search_sort, limit: p.limit, cursor: p.cursor }),
+        };
+        const r = await client.search(inp, turn, {
+          paginate: p.paginate === true,
+          useSecure: useSec,
+        });
+        if (r.data.status === 'denied') return denied(r.data.error.code, r.elapsedMs, r.pages);
+        const h0 = r.data.hits[0];
+        return answered(
+          r,
+          inp,
+          {
+            ids: r.data.hits.map((h) => h.item_id),
+            senders: toSenders(r.data.hits),
+            citations: r.data.hits.map((h) => h.span),
+            pool_capped: r.data.pool_capped,
+            next_cursor: r.data.next_cursor ?? null,
+            total_matching: r.data.total_matching,
+          },
+          { firstKind: h0?.media_kind, firstLen: h0?.snippet?.length, state: h0 ? 'live' : null },
+        );
+      }
+      if (tool === 'olympus_read') {
+        const hasIds = Boolean(p.item_ids?.length);
+        const inp = pickDef({
+          item_ids: hasIds ? p.item_ids : undefined,
+          filter: hasIds ? undefined : p.filter,
           conversation_id: p.conversation_id,
-          deep_read: p.deep_read,
-        }),
-      };
-      const r = await client.answer(inp, turn, useSec);
-      if (r.data.status === 'denied') return deniedOut(firstTool, r.data.error.code, r.elapsedMs);
-      const apReq = r.data.approval_required !== undefined;
-      const citations = r.data.citations.map((c) => ({
-        item_id: c.item_id,
-        start_char: c.start_char,
-        end_char: c.end_char,
-      }));
-      return mkExec(
+          order: p.read_order,
+          cursor: p.cursor,
+        });
+        const r = await client.read(inp, turn, {
+          paginate: p.paginate === true,
+          useSecure: useSec,
+        });
+        if (r.data.status === 'denied') return denied(r.data.error.code, r.elapsedMs, r.pages);
+        const msgs = r.data.messages ?? [];
+        const its = r.data.items;
+        const apReq = r.data.approval_required !== undefined;
+        return answered(
+          r,
+          inp,
+          {
+            ids: msgs.length ? msgs.map((m) => m.item_id) : its.map((i) => i.item_id),
+            senders: toSenders(msgs.length ? msgs : its),
+            citations: its,
+            approval_required: apReq,
+            denied_code: r.data.denied_reason ?? null,
+            next_cursor: r.data.next_cursor ?? null,
+          },
+          {
+            firstKind: its[0]?.media_kind ?? (msgs.length ? 'text' : null),
+            firstLen: its[0]?.total_chars ?? msgs[0]?.text?.length,
+            state: apReq ? 'approval_required' : its[0] || msgs[0] ? 'live' : null,
+          },
+        );
+      }
+      if (tool === 'olympus_list') {
+        const inp = {
+          ...(p.filter ?? {}),
+          ...pickDef({
+            kind: p.list_kind,
+            group_by: p.group_by,
+            sort: p.list_sort,
+            limit: p.limit,
+            cursor: p.cursor,
+          }),
+        };
+        const r = await client.list(inp, turn, useSec);
+        if (r.data.status === 'denied') return denied(r.data.error.code, r.elapsedMs);
+        const its = r.data.items ?? [];
+        const convs = r.data.conversations ?? [];
+        const counts = r.data.counts
+          ? Object.fromEntries(r.data.counts.map((c) => [c.label, c.count]))
+          : undefined;
+        return answered(
+          r,
+          inp,
+          {
+            ids: convs.length ? convs.map((c) => c.conversation_id) : its.map((i) => i.item_id),
+            senders: toSenders(its),
+            exact_count:
+              r.data.exact_count ??
+              (typeof r.data.total_matching === 'number' ? r.data.total_matching : null),
+            counts,
+            next_cursor: r.data.next_cursor,
+            total_matching: r.data.total_matching,
+          },
+          {
+            firstKind: its[0]?.media_kind,
+            firstLen: its[0]?.preview?.length,
+            state: its[0]?.extract_status,
+          },
+        );
+      }
+      if (tool === 'olympus_answer') {
+        const inp = {
+          question: p.question,
+          ...pickDef({
+            item_ids: p.item_ids?.length ? p.item_ids : undefined,
+            filter: p.filter,
+            conversation_id: p.conversation_id,
+            deep_read: p.deep_read,
+          }),
+        };
+        const r = await client.answer(inp, turn, useSec);
+        if (r.data.status === 'denied') return denied(r.data.error.code, r.elapsedMs);
+        const apReq = r.data.approval_required !== undefined;
+        const citations = r.data.citations;
+        return answered(
+          r,
+          inp,
+          {
+            ids: citations.map((c) => c.item_id),
+            citations,
+            approval_required: apReq,
+            deep_read_truncated: r.data.coverage.deep_read_truncated,
+            truncated_at_turn_cap: r.data.truncated_at_turn_cap,
+          },
+          {
+            firstLen: r.data.answer.length,
+            state: apReq ? 'approval_required' : citations.length ? 'live' : null,
+          },
+        );
+      }
+      const r = await client.manage(
         {
-          first_tool: firstTool,
-          ids: citations.map((c) => c.item_id),
-          senders: [],
-          citations,
-          approval_required: apReq,
-          deep_read_truncated: r.data.coverage.deep_read_truncated,
-          truncated_at_turn_cap: r.data.truncated_at_turn_cap,
+          action: 'privacy',
+          op: 'set_item_level',
+          level: 0,
+          ...(p.item_ids?.[0] ? { item_id: p.item_ids[0] } : {}),
         },
-        null,
-        r.data.answer.length,
-        apReq ? 'approval_required' : citations.length ? 'live' : null,
-        r.elapsedMs,
+        turn,
+        useSec,
       );
-    }
-    const r = await client.manage(
-      {
-        action: 'privacy',
-        op: 'set_item_level',
-        level: 0,
-        ...(p.item_ids?.[0] ? { item_id: p.item_ids[0] } : {}),
-      },
-      turn,
-      useSec,
-    );
-    if (r.data.status === 'denied') return deniedOut(firstTool, r.data.error.code, r.elapsedMs);
-    const apReq = 'approval_required' in r.data && r.data.approval_required !== undefined;
-    return mkExec(
-      { first_tool: firstTool, ids: [], senders: [], citations: [], approval_required: apReq },
-      null,
-      null,
-      apReq ? 'approval_required' : null,
-      r.elapsedMs,
-    );
-  } catch (err) {
-    if (err instanceof ReplySchemaError)
+      if (r.data.status === 'denied') return denied(r.data.error.code, r.elapsedMs);
+      const apReq = 'approval_required' in r.data && r.data.approval_required !== undefined;
       return mkExec(
-        { first_tool: firstTool, ids: [], senders: [], citations: [] },
-        null,
-        null,
-        null,
-        0,
-        1,
-        true,
+        { approval_required: apReq },
+        { state: apReq ? 'approval_required' : null, elapsedMs: r.elapsedMs },
       );
-    throw err;
-  } finally {
-    if (ctx === 'pre_approval') {
-      await client.manage(
-        { action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' },
-        buildTurn('owner', `${p.id}:policy-reset`),
-      );
+    } catch (err) {
+      if (
+        err instanceof ReplySchemaError ||
+        (err instanceof EngineHttpError && err.status === 400) // number-ok: HTTP 400
+      ) {
+        return mkExec({}, { schemaFailed: true });
+      }
+      throw err;
     }
+  });
+}
+
+export async function runTimingPass(
+  client: EngineClient,
+  seeds: readonly TimingSeed[],
+  initialSamples: Readonly<Partial<Record<TimingTargetId, readonly number[]>>>,
+  minByTarget: Readonly<Record<string, number>>,
+  opts: {
+    onTurn?: (turn: { id: string; context: TurnContext } | null) => void;
+    onModelTurn?: (turnId: string) => void;
+  } = {},
+): Promise<Record<TimingTargetId, TimingSummary>> {
+  const out = {} as Record<TimingTargetId, TimingSummary>;
+  for (const id of ['P1', 'P2', 'P3', 'P4'] as const) {
+    const list = seeds.filter((s) => s.targetId === id);
+    const samples = [...(initialSamples[id] ?? [])];
+    const minNeeded = minByTarget[id] ?? 0;
+    let unanswered = 0;
+    if (list.length > 0 && samples.length < minNeeded) {
+      const deficit = minNeeded - samples.length;
+      for (let i = 0; i < deficit; i++) {
+        const seed = list[i % list.length]!;
+        const proxyTurnId = `${seed.askId}:timing:${i + 1}`;
+        await withProxyTurn(client, proxyTurnId, seed.context, opts.onTurn, async () => {
+          if (seed.tool === 'olympus_answer') opts.onModelTurn?.(proxyTurnId);
+          try {
+            const r =
+              seed.tool === 'olympus_list'
+                ? await client.list(seed.input as ListInput, seed.turn, seed.useSecure)
+                : seed.tool === 'olympus_read'
+                  ? await client.read(seed.input as ReadInput, seed.turn, {
+                      paginate: false,
+                      useSecure: seed.useSecure,
+                    })
+                  : seed.tool === 'olympus_search'
+                    ? await client.search(seed.input as SearchInput, seed.turn, {
+                        paginate: false,
+                        useSecure: seed.useSecure,
+                      })
+                    : await client.answer(seed.input as AnswerInput, seed.turn, seed.useSecure);
+            if (r.data.status === 'done') samples.push(r.elapsedMs);
+            else unanswered++;
+          } catch {
+            unanswered++;
+          }
+        });
+      }
+    }
+    out[id] = { samples, distinct_call_count: list.length, unanswered_count: unanswered };
   }
+  return out;
 }
 
 export async function gradeAsks(
@@ -520,15 +628,17 @@ export async function gradeAsks(
   opts: {
     itemTexts?: Readonly<Record<string, string>>;
     transcript?: Readonly<Record<string, ToolName>>;
-    onTurn?: (turn: { id: string; context: TurnContext }) => void;
+    onTurn?: (turn: { id: string; context: TurnContext } | null) => void;
+    onTimingSeed?: (seed: TimingSeed, firstCallElapsedMs: number) => void;
   } = {},
 ): Promise<AskGradeResult[]> {
   const itemTexts = opts.itemTexts ?? {};
   const transcript = opts.transcript ?? {};
   const scoreTurn = (res: ExecOut, checks: readonly CheckSpec[]) =>
-    res.schemaFailed
-      ? checks.map((c): CheckOutcome => ({ kind: c.kind, status: 'fail' }))
-      : scoreChecks(checks, res.reply, itemTexts);
+    checks.map(
+      (c): CheckOutcome =>
+        res.schemaFailed ? { kind: c.kind, status: 'fail' } : scoreCheck(c, res.reply, itemTexts),
+    );
   const out: AskGradeResult[] = [];
   for (const ask of loadAsks(asks)) {
     const restricted = ask.held_out === true || ask.builder_readable !== true;
@@ -560,11 +670,18 @@ export async function gradeAsks(
       followupEvidence = summarizeEvidence(fOutcomes);
       allOutcomes = [...outcomes, ...fOutcomes];
     }
+    const evidence = summarizeEvidence(allOutcomes);
+    if (evidence === 'pass' && res.answered && res.seed) {
+      opts.onTimingSeed?.(res.seed, res.firstCallElapsedMs);
+    }
+    const evidenceChecks = outcomes.filter(
+      (o): o is EvidenceCheckOutcome => o.kind !== 'first_tool',
+    );
     const base: AskGradeResult = {
       id: ask.id,
       status: ask.status ?? 'kept',
       held_out: restricted,
-      evidence: summarizeEvidence(allOutcomes),
+      evidence,
       answer: 'not_graded',
       first_tool_status: scoreCheck(
         { kind: 'first_tool', expected: ask.expected_first_tool },
@@ -591,7 +708,7 @@ export async function gradeAsks(
         ? base
         : {
             ...base,
-            checks: outcomes,
+            checks: evidenceChecks,
             ...(res.pages > 1 ? { pages: res.pages } : {}),
             ...(followupEvidence !== undefined ? { followup_evidence: followupEvidence } : {}),
           },

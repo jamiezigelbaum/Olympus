@@ -1,15 +1,13 @@
-/**
- * Wall 1 (One decode): single Ajv JSON Schema validator for every document the
- * grader reads. Every frozen `/v1` and grader document schema is derived from
- * its TypeScript type tables in the repo; uniqueness is part of the schema.
- */
-import { readFileSync } from 'node:fs';
+// Sole file-I/O and JSON.parse boundary: outputs use exclusive handle creation,
+// and run inputs are read once through a single handle before sealing.
+import { closeSync, openSync, readSync, writeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { Ajv, type SchemaObject, type ValidateFunction } from 'ajv';
 import ts from 'typescript';
-import type { ItemFilter, MediaKind } from '../../packages/memory-core/src/types.ts';
+import type { ItemFilter } from '../../packages/memory-core/src/types.ts';
 import { ENGINE_V1_ROUTES } from '../../packages/olympus/src/engine/api-types.ts';
-import type { CheckSpec, ToolName, TurnContext } from '../archive/asks.ts';
+import type { AskSpec, CheckSpec, ToolName } from '../archive/asks.ts';
+import type { RunConfig } from './run.ts';
 
 const V2_DIR = resolve(dirname(new URL(import.meta.url).pathname), '../..');
 const TYPE_FILES = [
@@ -18,22 +16,47 @@ const TYPE_FILES = [
   'packages/memory-core/src/contracts/surface-client.ts',
   'packages/memory-core/src/contracts/model-provider.ts',
   'packages/memory-core/src/limits.ts',
+  'packages/olympus/src/contracts.ts',
   'packages/olympus/src/engine/api-types.ts',
   'proving-ground/archive/asks.ts',
   'proving-ground/archive/world.ts',
   'proving-ground/grader/grade.ts',
+  'proving-ground/grader/proxy.ts',
   'proving-ground/grader/record.ts',
+  'proving-ground/grader/run.ts',
 ];
 const decls = new Map<string, ts.InterfaceDeclaration | ts.TypeAliasDeclaration>();
 const consts = new Map<string, ts.Expression>();
 
+const READ_CHUNK_BYTES = 65536; // number-ok: handle read buffer size
+
+function readBytesViaHandle(filePath: string): Buffer {
+  const fd = openSync(filePath, 'r');
+  try {
+    const chunks: Buffer[] = [];
+    const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export const readBytesFile = (filePath: string): Buffer => readBytesViaHandle(filePath);
+export const readTextFile = (filePath: string): string =>
+  readBytesViaHandle(filePath).toString('utf8');
+export const parseJson = (raw: string): unknown => JSON.parse(raw);
+
+const TYPE_FILE_SEED: Array<readonly [string, Buffer]> = [];
 for (const rel of TYPE_FILES) {
-  const sf = ts.createSourceFile(
-    rel,
-    readFileSync(resolve(V2_DIR, rel), 'utf8'),
-    ts.ScriptTarget.Latest,
-    true,
-  );
+  const full = resolve(V2_DIR, rel);
+  const bytes = readBytesViaHandle(full);
+  TYPE_FILE_SEED.push([full, bytes]);
+  const sf = ts.createSourceFile(rel, bytes.toString('utf8'), ts.ScriptTarget.Latest, true);
   for (const st of sf.statements) {
     if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) decls.set(st.name.text, st);
     else if (ts.isVariableStatement(st)) {
@@ -48,9 +71,11 @@ const sStr: SchemaObject = { type: 'string', minLength: 1, pattern: '\\S' };
 const anyStr: SchemaObject = { type: 'string' };
 const bool: SchemaObject = { type: 'boolean' };
 const num: SchemaObject = { type: 'number' };
+const nonNegNum: SchemaObject = { type: 'number', minimum: 0 };
 const posNum: SchemaObject = { type: 'number', exclusiveMinimum: 0 };
 const int0: SchemaObject = { type: 'integer', minimum: 0 };
 const int1: SchemaObject = { type: 'integer', minimum: 1 };
+const sha256Str: SchemaObject = { type: 'string', pattern: '^[a-fA-F0-9]{64}$' };
 const en = (values: readonly unknown[]): SchemaObject => ({ enum: values });
 const arr = (items: SchemaObject, extra: SchemaObject = {}): SchemaObject => ({
   type: 'array',
@@ -74,17 +99,23 @@ const NON_EMPTY = wSet(
   'id query question language cursor call_id session_id turn_id item_id job_id instructions_hash ' +
     'approval_id approval_url source account_id conversation_id conversation_query folder person ' +
     'author parent_item_id display_name fact commit_sha generated_at promise how_checked detail ' +
-    'test_file run_at name unit load measurement_point source_file path result_file kind',
+    'test_file run_at name unit load measurement_point source_file path result_file kind ' +
+    'engine_url token_file secure_token_file archive_dir output_dir models_file ' +
+    'transcript_file rss_log ceilings_file p10_result target_evidence upstream_url token ' +
+    'provider_item_id method run_id producer host target_id',
 );
 const POS_INTS = wSet(
-  'limit last_n sample_size pid total pages threshold_lines named_limits_count fts vector merge rerank',
+  'limit last_n sample_size pid total pages threshold_lines named_limits_count fts vector merge ' +
+    'rerank min_samples min_window_sec poll_max_attempts',
 );
 const NON_NEG_INTS = wSet(
   'start_char end_char total_chars count item_count attachment_count omitted_secure_count ' +
     'items_considered pending_extract_count pending_judge_count parked_failure_count batch ' +
     'unreadable_count partial_extract_count extracting judging embedding downloading_models ' +
     'pass fail not_graded kept_total open_total question_word_count target_item_length ' +
-    'sample_count lines ceiling samples',
+    'sample_count lines ceiling totalItems low mid secret tombstoned request_bytes ' +
+    'response_chars distinct_secure_items_in_turn poll_interval_ms names_only_count ' +
+    'distinct_call_count unanswered_count',
 );
 const UNIQUE_BY: Record<string, string> = {
   items: 'item_id',
@@ -107,14 +138,12 @@ function evalConst(expr: ts.Expression): unknown {
   if (expr.kind === ts.SyntaxKind.TrueKeyword) return true;
   if (expr.kind === ts.SyntaxKind.FalseKeyword) return false;
   if (ts.isArrayLiteralExpression(expr)) return expr.elements.map(evalConst);
-  if (ts.isObjectLiteralExpression(expr)) {
-    return Object.fromEntries(
-      expr.properties
-        .filter(ts.isPropertyAssignment)
-        .map((p) => [p.name.getText().replaceAll("'", ''), evalConst(p.initializer)]),
-    );
-  }
-  return undefined;
+  if (!ts.isObjectLiteralExpression(expr)) return undefined;
+  return Object.fromEntries(
+    expr.properties
+      .filter(ts.isPropertyAssignment)
+      .map((p) => [p.name.getText().replaceAll("'", ''), evalConst(p.initializer)]),
+  );
 }
 
 function mergeObjs(list: readonly SchemaObject[]): SchemaObject {
@@ -128,19 +157,22 @@ function mergeObjs(list: readonly SchemaObject[]): SchemaObject {
 }
 
 function refine(name: string, parent: string, s: SchemaObject): SchemaObject {
-  if (parent === 'AskGradeResult' && name === 'language') {
+  if (name === 'sha256') return sha256Str;
+  if (name === 'listen_port') return { type: 'integer', minimum: 1, maximum: 65535 }; // number-ok: TCP port range
+  if (name === 'seed') return { type: 'integer' };
+  if (name === 'ts_ms') return nonNegNum;
+  if (name === 'rss_mb') return posNum;
+  if (name === 'duration_sec') return nonNegNum;
+  if (parent === 'ArchiveManifest' && name === 'perSource')
+    return { type: 'object', additionalProperties: int0 };
+  if (parent === 'AskGradeResult' && name === 'language')
     return { type: 'string', pattern: '^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$' };
-  }
-  if (parent === 'MilestoneRecord' && name === 'protected_file_checksums') {
-    return {
-      type: 'object',
-      minProperties: 1,
-      additionalProperties: { type: 'string', pattern: '^[a-fA-F0-9]{64}$' },
-    };
-  }
+  if (parent === 'MilestoneRecord' && name === 'protected_file_checksums')
+    return { type: 'object', minProperties: 1, additionalProperties: sha256Str };
   if (parent === 'RssSlopeReport') {
-    if (name === 'duration_sec' || name === 'start_rss_mb' || name === 'end_rss_mb') return posNum;
-    if (name === 'slope_mb_per_hour') return num;
+    if (name === 'start_rss_mb' || name === 'end_rss_mb')
+      return { anyOf: [posNum, { type: 'null' }] };
+    if (name === 'slope_mb_per_hour') return { type: ['number', 'null'] };
   }
   if (parent === 'CheckSpec') {
     if (name === 'expected' && s.type === 'array') return uniqStr(0);
@@ -169,10 +201,19 @@ function refine(name: string, parent: string, s: SchemaObject): SchemaObject {
   if (s.type === 'array') {
     if (name === 'checks' && ASK_PARENTS.has(parent)) return { ...s, minItems: 1 };
     if (name === 'results' && parent === 'MilestoneRecord') return { ...s, minItems: 1 };
+    if (name === 'canaries' && parent === 'CanariesDoc')
+      return { ...s, uniqueItems: true, uniqueBy: 'item_id,token' };
     if (UNIQUE_BY[name]) {
-      const min =
-        name === 'must_hold' || name === 'targets' || name === 'senders' ? { minItems: 1 } : {};
-      return { ...s, ...min, uniqueItems: true, uniqueBy: UNIQUE_BY[name] };
+      const reqMin =
+        name === 'must_hold' ||
+        name === 'senders' ||
+        (name === 'targets' && parent === 'MilestoneRecord');
+      return {
+        ...s,
+        ...(reqMin ? { minItems: 1 } : {}),
+        uniqueItems: true,
+        uniqueBy: UNIQUE_BY[name],
+      };
     }
     if (name === 'citations') return { ...s, uniqueItems: true };
     if (name === 'item_ids') return uniqStr(ASK_PARENTS.has(parent) ? 1 : 0);
@@ -228,25 +269,23 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
   if (ts.isTemplateLiteralTypeNode(node)) {
     const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     let pat = '^' + esc(node.head.text);
-    for (const sp of node.templateSpans) {
+    for (const sp of node.templateSpans)
       pat +=
         (sp.type.kind === ts.SyntaxKind.NumberKeyword ? '[0-9]+' : '.*') + esc(sp.literal.text);
-    }
     return { type: 'string', pattern: pat + '$' };
   }
+  const constVal = (name: string) => (consts.has(name) ? evalConst(consts.get(name)!) : undefined);
   if (ts.isArrayTypeNode(node)) return arr(nodeToSchema(node.elementType, parent, env));
   if (ts.isTypeOperatorNode(node)) {
     if (node.operator === ts.SyntaxKind.ReadonlyKeyword)
       return nodeToSchema(node.type, parent, env);
     if (node.operator === ts.SyntaxKind.KeyOfKeyword && ts.isTypeQueryNode(node.type)) {
-      const v = consts.get(node.type.exprName.getText());
-      const o = v ? evalConst(v) : undefined;
+      const o = constVal(node.type.exprName.getText());
       return o && typeof o === 'object' && !Array.isArray(o) ? en(Object.keys(o)) : sStr;
     }
   }
   if (ts.isTypeQueryNode(node)) {
-    const v = consts.get(node.exprName.getText());
-    const ev = v ? evalConst(v) : undefined;
+    const ev = constVal(node.exprName.getText());
     return ev !== undefined ? { const: ev } : {};
   }
   if (ts.isIndexedAccessTypeNode(node)) {
@@ -254,8 +293,7 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
       const t = ts.isParenthesizedTypeNode(node.objectType)
         ? node.objectType.type
         : node.objectType;
-      const v = ts.isTypeQueryNode(t) ? consts.get(t.exprName.getText()) : undefined;
-      const ev = v ? evalConst(v) : undefined;
+      const ev = ts.isTypeQueryNode(t) ? constVal(t.exprName.getText()) : undefined;
       if (Array.isArray(ev)) return en(ev);
     }
     if (ts.isLiteralTypeNode(node.indexType) && ts.isStringLiteral(node.indexType.literal)) {
@@ -276,13 +314,8 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
     const subs = node.types.map((t) => nodeToSchema(t, parent, env));
     if (subs.every((s) => 'const' in s)) return en(subs.map((s) => s.const));
     const rest = subs.filter((s) => s.type !== 'null');
-    if (
-      rest.length === 1 &&
-      subs.length === 2 &&
-      typeof rest[0]!.type === 'string' &&
-      Object.keys(rest[0]!).length === 1
-    ) {
-      return { type: [rest[0]!.type, 'null'] };
+    if (rest.length === 1 && subs.length === 2 && typeof rest[0]!.type === 'string') {
+      if (Object.keys(rest[0]!).length === 1) return { type: [rest[0]!.type, 'null'] };
     }
     return { anyOf: subs };
   }
@@ -306,19 +339,16 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
       const base = nodeToSchema(rawArgs[0]!, parent, env);
       const keys = new Set(keyList(rawArgs[1]!));
       const keep = (k: string) => (name === 'Pick' ? keys.has(k) : !keys.has(k));
-      const props = Object.fromEntries(
-        Object.entries((base.properties ?? {}) as Record<string, SchemaObject>).filter(([k]) =>
-          keep(k),
-        ),
+      const ents = Object.entries((base.properties ?? {}) as Record<string, SchemaObject>);
+      return obj(
+        Object.fromEntries(ents.filter(([k]) => keep(k))),
+        ((base.required ?? []) as string[]).filter(keep),
       );
-      return obj(props, ((base.required ?? []) as string[]).filter(keep));
     }
-    if (name === 'Partial' && rawArgs[0]) {
+    if (name === 'Partial' && rawArgs[0])
       return obj(
         (nodeToSchema(rawArgs[0], parent, env).properties ?? {}) as Record<string, SchemaObject>,
-        [],
       );
-    }
     const args = rawArgs.map((a) => nodeToSchema(a, parent, env));
     if (name === 'Array' || name === 'ReadonlyArray') return arr(args[0] ?? {});
     if (name === 'Readonly' && args[0]) return args[0];
@@ -360,11 +390,21 @@ export function schemaFromType(
   const bases = (decl.heritageClauses ?? []).flatMap((h) =>
     h.types.map((t) => schemaFromType(t.expression.getText(), [], env)),
   );
-  return mergeObjs([...bases, membersToObj(decl.members, name, env)]);
+  const built = mergeObjs([...bases, membersToObj(decl.members, name, env)]);
+  if (name === 'CanaryEntry') {
+    const props = built.properties as Record<string, SchemaObject>;
+    const req = built.required as string[];
+    return {
+      oneOf: [
+        obj({ ...props, level: { const: 10 }, level_name: { const: 'Secure' } }, req), // number-ok: Secure level 10
+        obj({ ...props, level: { const: 30 }, level_name: { const: 'Secret' } }, req), // number-ok: Secret level 30
+      ],
+    };
+  }
+  return built;
 }
 
 export const TOOLS = schemaFromType('ToolName').enum as readonly ToolName[];
-export const TURN_CONTEXTS = schemaFromType('TurnContext').enum as readonly TurnContext[];
 export const TARGET_STATES = [
   'live',
   'superseded',
@@ -377,84 +417,301 @@ export const TARGET_STATES = [
   'approval_required',
 ] as const;
 export const FILTER_KEYS = Object.keys(
-  schemaFromType('ItemFilter').properties as Record<string, unknown>,
+  schemaFromType('ItemFilter').properties ?? {},
 ) as readonly (keyof ItemFilter)[];
-export const MEDIA_KINDS = schemaFromType('MediaKind').enum as readonly MediaKind[];
+const runKeys = Object.keys(schemaFromType('RunConfig').properties ?? {}) as (keyof RunConfig)[];
+const runNonInputPath = wSet('run_id engine_url output_dir poll_max_attempts poll_interval_ms');
+export const RUN_INPUT_PATH_FIELDS = runKeys.filter((k) => !runNonInputPath.has(k));
 
-const asksListSchema = arr(schemaFromType('AskSpec'), { minItems: 1, uniqueBy: 'id' });
-const txEntry = obj({ first_tool: en(TOOLS), tool_calls: arr(en(TOOLS), { minItems: 1 }) }, [], {
-  minProperties: 1,
-});
-const baseAskRow = schemaFromType('AskGradeResult');
-const askRowProps = {
-  ...(baseAskRow.properties as Record<string, SchemaObject>),
-  filters_passed: obj(Object.fromEntries(FILTER_KEYS.map((k) => [k, bool]))),
-};
-const heldOutProps = Object.fromEntries(
-  Object.entries(askRowProps).filter(([k]) => !wSet('checks pages followup_evidence').has(k)),
-);
-const rawRecord = schemaFromType('MilestoneRecord');
-const asksProp = (rawRecord.properties as Record<string, SchemaObject>).asks!;
-const milestoneRecordSchema: SchemaObject = {
-  ...rawRecord,
-  properties: {
-    ...rawRecord.properties,
-    asks: {
-      ...asksProp,
-      properties: {
-        ...asksProp.properties,
-        results: arr(
-          {
-            oneOf: [
-              obj({ ...heldOutProps, held_out: { const: true } }, baseAskRow.required as string[]),
-              obj({ ...askRowProps, held_out: { const: false } }, baseAskRow.required as string[]),
-            ],
-          },
-          { minItems: 1 },
-        ),
+export interface GraderOutputHandle {
+  write(chunk: string): void;
+  append(chunk: string): void;
+  close(): void;
+}
+
+export function createGraderFile(filePath: string, content = ''): GraderOutputHandle {
+  let fd: number | null;
+  try {
+    // Exclusive create with O_APPEND ('ax' = O_WRONLY | O_CREAT | O_EXCL | O_APPEND).
+    fd = openSync(filePath, 'ax');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(`grader_output_exists:${filePath}`);
+    }
+    throw err;
+  }
+  const write = (chunk: string) => {
+    if (fd === null) throw new Error('grader_output_closed');
+    if (!chunk.length) return;
+    const buf = Buffer.from(chunk, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      const slice = offset === 0 ? buf : buf.subarray(offset);
+      const written = writeSync(fd, slice);
+      if (written <= 0) throw new Error('grader_output_short_write');
+      offset += written;
+    }
+  };
+  try {
+    if (content) write(content);
+  } catch (err) {
+    closeSync(fd);
+    fd = null;
+    throw err;
+  }
+  return {
+    write,
+    append: write,
+    close() {
+      if (fd === null) return;
+      const toClose = fd;
+      fd = null;
+      closeSync(toClose);
+    },
+  };
+}
+
+const SEAL_TOKEN: unique symbol = Symbol('SealedRunInputs');
+
+export class SealedRunInputs {
+  readonly [SEAL_TOKEN] = true;
+  private readonly cache: ReadonlyMap<string, Buffer>;
+
+  constructor(cache: ReadonlyMap<string, Buffer>, token: typeof SEAL_TOKEN) {
+    if (token !== SEAL_TOKEN) throw new Error('sealed_run_inputs_requires_seal');
+    this.cache = new Map(cache);
+  }
+
+  has(filePath: string): boolean {
+    return this.cache.has(resolve(filePath));
+  }
+
+  readBytes(filePath: string): Buffer {
+    const key = resolve(filePath);
+    const bytes = this.cache.get(key);
+    if (bytes === undefined) throw new Error(`run_inputs_sealed:${key}`);
+    return bytes;
+  }
+
+  readText(filePath: string): string {
+    return this.readBytes(filePath).toString('utf8');
+  }
+}
+
+function readDocumentBytes(
+  filePath: string,
+  name: DocumentSchemaName,
+  read: (p: string) => Buffer = readBytesViaHandle,
+): Buffer {
+  try {
+    return read(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`document_missing:${name}:${filePath}`);
+    }
+    throw err;
+  }
+}
+
+export class RunInputs {
+  private readonly cache = new Map<string, Buffer>();
+  private sealed = false;
+
+  constructor(seed: ReadonlyArray<readonly [string, Buffer]> = []) {
+    for (const [filePath, bytes] of TYPE_FILE_SEED) this.cache.set(resolve(filePath), bytes);
+    for (const [filePath, bytes] of seed) this.cache.set(resolve(filePath), bytes);
+  }
+
+  readBytes(filePath: string): Buffer {
+    const key = resolve(filePath);
+    const cached = this.cache.get(key);
+    if (cached !== undefined) return cached;
+    if (this.sealed) throw new Error(`run_inputs_sealed:${key}`);
+    const bytes = readBytesViaHandle(key);
+    this.cache.set(key, bytes);
+    return bytes;
+  }
+
+  readText(filePath: string): string {
+    return this.readBytes(filePath).toString('utf8');
+  }
+
+  loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
+    return parseDocumentBytes<T>(
+      readDocumentBytes(filePath, name, (p) => this.readBytes(p)),
+      name,
+    );
+  }
+
+  seal(): SealedRunInputs {
+    this.sealed = true;
+    return new SealedRunInputs(this.cache, SEAL_TOKEN);
+  }
+}
+
+const asksListSchema = () => arr(schemaFromType('AskSpec'), { minItems: 1, uniqueBy: 'id' });
+const txEntry = () => obj({ tool_calls: arr(en(TOOLS), { minItems: 1 }) }, ['tool_calls']);
+function buildMilestoneRecordSchema(): SchemaObject {
+  const baseAskRow = schemaFromType('AskGradeResult');
+  const req = baseAskRow.required as string[];
+  const askRowProps = {
+    ...(baseAskRow.properties as Record<string, SchemaObject>),
+    filters_passed: obj(Object.fromEntries(FILTER_KEYS.map((k) => [k, bool]))),
+  };
+  const heldOutProps = Object.fromEntries(
+    Object.entries(askRowProps).filter(([k]) => !wSet('checks pages followup_evidence').has(k)),
+  );
+  const rawRecord = schemaFromType('MilestoneRecord');
+  const asksProp = (rawRecord.properties as Record<string, SchemaObject>).asks!;
+  const rowSchema = {
+    oneOf: [
+      obj({ ...heldOutProps, held_out: { const: true } }, req),
+      obj({ ...askRowProps, held_out: { const: false } }, req),
+    ],
+  };
+  return {
+    ...rawRecord,
+    properties: {
+      ...rawRecord.properties,
+      asks: {
+        ...asksProp,
+        properties: {
+          ...asksProp.properties,
+          results: arr(rowSchema, { minItems: 1, uniqueBy: 'id' }),
+        },
       },
     },
-  },
-};
+  };
+}
 
 const ajv = new Ajv({ strict: true, allErrors: true, allowUnionTypes: true });
 ajv.addKeyword({
   keyword: 'uniqueBy',
   type: 'array',
   schemaType: 'string',
-  validate(key: string, data: unknown[]) {
-    const seen = new Set<unknown>();
-    for (const item of data) {
-      const val = (item as Record<string, unknown> | null)?.[key];
-      if (val !== undefined) {
-        if (seen.has(val)) return false;
-        seen.add(val);
+  validate(keys: string, data: unknown[]) {
+    for (const key of keys.split(',')) {
+      const seen = new Set<unknown>();
+      for (const item of data) {
+        const val = (item as Record<string, unknown> | null)?.[key];
+        if (val !== undefined) {
+          if (seen.has(val)) return false;
+          seen.add(val);
+        }
       }
     }
     return true;
   },
 });
 
-const compile = (s: SchemaObject): ValidateFunction => ajv.compile(s);
+const lazyCompile = (build: () => SchemaObject): ValidateFunction => {
+  let compiled: ValidateFunction | null = null;
+  const fn = ((data: unknown) => {
+    if (!compiled) compiled = ajv.compile(build());
+    const ok = compiled(data);
+    fn.errors = compiled.errors;
+    return ok;
+  }) as ValidateFunction;
+  return fn;
+};
+const compile = (s: SchemaObject): ValidateFunction => lazyCompile(() => s);
+const typeValidator = (t: string): ValidateFunction => lazyCompile(() => schemaFromType(t));
 const compileRoutes = (pairs: ReadonlyArray<readonly [string, string]>) =>
-  Object.fromEntries(pairs.map(([r, t]) => [r, compile(schemaFromType(t))]));
+  Object.fromEntries(pairs.map(([r, t]) => [r, typeValidator(t)]));
 
-export const validateAsksDoc = compile({
-  oneOf: [asksListSchema, obj({ schema_version: int1, asks: asksListSchema }, ['asks'])],
-});
-export const validateChecksList = compile(arr(schemaFromType('CheckSpec'), { minItems: 1 }));
-export const validateTranscriptDoc = compile({
+export const validateAsksDoc = lazyCompile(() => ({
+  oneOf: [asksListSchema(), obj({ schema_version: int1, asks: asksListSchema() }, ['asks'])],
+}));
+export const validateChecksList = lazyCompile(() =>
+  arr(schemaFromType('CheckSpec'), { minItems: 1 }),
+);
+const txRow = () =>
+  obj({ ask_id: sStr, tool_calls: arr(en(TOOLS), { minItems: 1 }) }, ['ask_id', 'tool_calls']);
+export const validateTranscriptDoc = lazyCompile(() => ({
   oneOf: [
-    arr(obj({ ask_id: sStr, ...txEntry.properties }, ['ask_id'], { minProperties: 2 }), {
-      uniqueBy: 'ask_id',
-    }),
-    obj({ transcript: { type: 'object', additionalProperties: txEntry } }, ['transcript']),
-    { type: 'object', properties: { transcript: false }, additionalProperties: txEntry },
+    arr(txRow(), { uniqueBy: 'ask_id' }),
+    obj({ transcript: { type: 'object', additionalProperties: txEntry() } }, ['transcript']),
+    { type: 'object', properties: { transcript: false }, additionalProperties: txEntry() },
   ],
-});
-export const validateP10Doc = compile(schemaFromType('P10TestResult'));
-export const validateRecordDoc = compile(milestoneRecordSchema);
-export const validateApiErrorDoc = compile(schemaFromType('ApiErrorResponse'));
+}));
+export const validateP10Doc = typeValidator('P10TestResult');
+export const validateRecordDoc = lazyCompile(() => buildMilestoneRecordSchema());
+export const validateApiErrorDoc = typeValidator('ApiErrorResponse');
+
+const rssSampleArr = () =>
+  arr(schemaFromType('RssSample'), { uniqueItems: true, uniqueBy: 'ts_ms' });
+const receiptBase = { target_id: sStr, run_id: sStr, commit_sha: sStr, producer: sStr };
+const receiptReq = ['target_id', 'run_id', 'commit_sha', 'producer', 'samples'] as const;
+
+const DOCUMENT_VALIDATORS = {
+  runConfig: typeValidator('RunConfig'),
+  models: typeValidator('ModelsFileDoc'),
+  asks: validateAsksDoc,
+  transcript: validateTranscriptDoc,
+  manifest: typeValidator('ArchiveManifest'),
+  canaries: typeValidator('CanariesDoc'),
+  rssLog: lazyCompile(rssSampleArr),
+  ceilings: compile({ type: 'object', additionalProperties: int1 }),
+  p10: validateP10Doc,
+  targetEvidence: typeValidator('TargetEvidenceDoc'),
+  externalNumericReceipt: compile(obj({ ...receiptBase, samples: arr(num) }, receiptReq)),
+  externalRssReceipt: lazyCompile(() =>
+    obj({ ...receiptBase, samples: rssSampleArr() }, receiptReq),
+  ),
+  targetsTable: lazyCompile(() =>
+    arr(schemaFromType('TargetSpec'), { minItems: 1, uniqueBy: 'id' }),
+  ),
+  proxyLogLine: typeValidator('ProxyLogRecord'),
+  record: validateRecordDoc,
+} as const;
+
+export type DocumentSchemaName = keyof typeof DOCUMENT_VALIDATORS;
+
+export function parseDocumentBytes<T>(bytes: Buffer, name: DocumentSchemaName): T {
+  const raw = bytes.toString('utf8').trim();
+  const isJsonl = name === 'transcript' && !raw.startsWith('{') && !raw.startsWith('[');
+  const parsed: unknown = isJsonl
+    ? raw
+        .split('\n')
+        .filter((l) => l.trim())
+        .map(parseJson)
+    : parseJson(raw);
+  assertSchema(DOCUMENT_VALIDATORS[name], parsed, `document_invalid:${name}`);
+  if (name === 'asks') {
+    const list = (
+      Array.isArray(parsed) ? parsed : (parsed as { asks: AskSpec[] }).asks
+    ) as AskSpec[];
+    for (const ask of list) {
+      if (ask.checks.some((c) => c.kind === 'first_tool'))
+        throw new Error(`document_invalid:asks:first_tool_check_forbidden:${ask.id}`);
+      if (ask.follow_up?.checks.some((c) => c.kind === 'first_tool'))
+        throw new Error(`document_invalid:asks:first_tool_check_forbidden:${ask.id}.follow_up`);
+    }
+  }
+  return parsed as T;
+}
+
+export function loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
+  return parseDocumentBytes<T>(readDocumentBytes(filePath, name), name);
+}
+
+export function loadJsonLines<T>(filePath: string, name: DocumentSchemaName) {
+  const text = readDocumentBytes(filePath, name).toString('utf8');
+  const fn = DOCUMENT_VALIDATORS[name];
+  const records: T[] = [];
+  let unparseable = 0;
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = parseJson(line);
+      if (fn(parsed)) records.push(parsed as T);
+      else unparseable++;
+    } catch {
+      unparseable++;
+    }
+  }
+  return { records, unparseable };
+}
 
 export const REQUEST_VALIDATORS: Readonly<Record<string, ValidateFunction>> = compileRoutes([
   [ENGINE_V1_ROUTES.verbList, 'VerbListRequest'],
@@ -476,7 +733,15 @@ export const REPLY_VALIDATORS: Readonly<Record<string, ValidateFunction>> = comp
 export const checkSchema = (fn: ValidateFunction, data: unknown): string[] =>
   fn(data)
     ? []
-    : (fn.errors ?? []).map((e) => `${e.instancePath || '/'}:${e.keyword}:${e.message ?? ''}`);
+    : (fn.errors ?? []).map((e) => {
+        const extra =
+          e.keyword === 'additionalProperties' &&
+          typeof (e.params as { additionalProperty?: unknown } | undefined)?.additionalProperty ===
+            'string'
+            ? `:${(e.params as { additionalProperty: string }).additionalProperty}`
+            : '';
+        return `${e.instancePath || '/'}:${e.keyword}:${e.message ?? ''}${extra}`;
+      });
 export function assertSchema(fn: ValidateFunction, data: unknown, tag: string): void {
   const errs = checkSchema(fn, data);
   if (errs.length) throw new Error(`${tag}:${errs.join(';')}`);
@@ -485,8 +750,9 @@ export function checkChecksSemantics(checks: readonly CheckSpec[]): string | nul
   for (const c of checks) {
     if (c.kind === 'cites_items' && c.item_facts) {
       const exp = new Set(c.expected);
-      for (const k of Object.keys(c.item_facts))
+      for (const k of Object.keys(c.item_facts)) {
         if (!exp.has(k)) return `cites_items.item_facts.${k}`;
+      }
     }
   }
   return null;

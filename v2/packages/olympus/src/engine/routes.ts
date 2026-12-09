@@ -1,5 +1,5 @@
 // Wall 1 (one door): single route table covering every ENGINE_V1_ROUTES entry and one
-// request function (find row -> auth -> token rule -> body -> proof -> handler).
+// request function (find row -> host -> auth -> token rule -> body -> proof -> handler).
 // No handler sees the token; no owner data leaves the engine except through a single call to Gate.
 
 import type { Limits, SurfaceTokenRecord, TurnFacts } from '@olympus/memory-core';
@@ -8,6 +8,8 @@ import {
   type Gate,
   type GateCaller,
   type IngestHandler,
+  type SignInCallbackInput,
+  type SignInDoor,
   type UnlockFacts,
 } from '../contracts.ts';
 import {
@@ -15,14 +17,19 @@ import {
   type ApiErrorResponse,
   ENGINE_V1_ROUTES,
   type HealthResponse,
+  type LimitsResponse,
+  type SignInSecretResponse,
 } from './api-types.ts';
 import {
   BodyTooLargeError,
   formatSessionCookie,
+  formatSignInCookie,
   type HttpRequestContext,
   type HttpResponseSpec,
   SESSION_COOKIE_NAME,
+  SIGN_IN_COOKIE_NAME,
 } from './http-server.ts';
+import { runWithActiveGateCaller } from './settings.ts';
 import type { AuthenticatedToken, TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
 import {
@@ -32,15 +39,26 @@ import {
   type IngestEnvelopeBody,
 } from './validate.ts';
 
-export type TokenRule = 'health' | 'ingest' | 'dashboard' | 'dashboard_or_cli' | 'surface';
+export type TokenRule =
+  | 'health'
+  | 'ingest'
+  | 'dashboard'
+  | 'dashboard_or_cli'
+  | 'surface'
+  | 'sign_in';
+
+export type ErrorPolicy = 'code_only' | 'sign_in_page';
 
 export interface RouteRuntime {
   readonly gate: Gate;
   readonly ingest: IngestHandler;
+  readonly signInDoor: SignInDoor;
   readonly tokens: TokenManager;
   readonly unlock: UnlockManager;
   readonly limits: Limits;
+  readonly limitsResponse: LimitsResponse;
   readonly getHealth: () => HealthResponse;
+  readonly isAllowedHost: (hostHeader: string | undefined) => boolean;
 }
 
 interface TokenRuleProof {
@@ -49,31 +67,49 @@ interface TokenRuleProof {
   readonly surface: { readonly caller: GateCaller };
   readonly dashboard: Readonly<Record<string, never>>;
   readonly dashboard_or_cli: Readonly<Record<string, never>>;
+  readonly sign_in: Readonly<Record<string, never>>;
 }
 
-interface HandlerContext<R extends TokenRule = TokenRule, B = unknown> {
+type ProofFor<R extends TokenRule, Unlocked extends boolean = false> = R extends 'dashboard'
+  ? Unlocked extends true
+    ? { readonly caller: GateCaller }
+    : Readonly<Record<string, never>>
+  : TokenRuleProof[R];
+
+interface HandlerContext<P = unknown, B = unknown> {
   readonly rt: RouteRuntime;
-  readonly proof: TokenRuleProof[R];
+  readonly proof: P;
   readonly params: Readonly<Record<string, string>>;
+  readonly query: URLSearchParams;
   readonly body: B;
   readonly cookie: string | null;
+  readonly signInCookie: string | null;
   readonly isHttps: boolean;
 }
 
-interface RouteRow<R extends TokenRule = TokenRule> {
+interface RouteOptions<Unlocked extends boolean = false> {
+  readonly requireUnlockedDashboard?: Unlocked;
+  readonly errorPolicy?: ErrorPolicy;
+}
+
+interface RouteRow<R extends TokenRule = TokenRule, Unlocked extends boolean = boolean> {
   readonly method: 'GET' | 'POST';
   readonly pattern: string;
   readonly rule: R;
+  readonly requireUnlockedDashboard?: Unlocked;
+  readonly errorPolicy?: ErrorPolicy;
   readonly validateBody?: (raw: unknown) => unknown;
-  readonly handle: (ctx: HandlerContext<R>) => Promise<HttpResponseSpec>;
+  readonly handle: (ctx: HandlerContext<ProofFor<R, Unlocked>>) => Promise<HttpResponseSpec>;
 }
 
 type AnyRouteRow =
   | RouteRow<'health'>
   | RouteRow<'ingest'>
   | RouteRow<'surface'>
-  | RouteRow<'dashboard'>
-  | RouteRow<'dashboard_or_cli'>;
+  | RouteRow<'dashboard', false>
+  | RouteRow<'dashboard', true>
+  | RouteRow<'dashboard_or_cli'>
+  | RouteRow<'sign_in'>;
 
 type AuthGateResult =
   | { readonly ok: false; readonly response: HttpResponseSpec }
@@ -85,7 +121,54 @@ type AuthGateResult =
       readonly record: SurfaceTokenRecord;
     }
   | { readonly ok: true; readonly kind: 'surface'; readonly record: SurfaceTokenRecord }
+  | { readonly ok: true; readonly kind: 'dashboard'; readonly record: SurfaceTokenRecord }
+  | { readonly ok: true; readonly kind: 'dashboard_or_cli'; readonly record: SurfaceTokenRecord }
   | { readonly ok: true; readonly kind: 'empty' };
+
+const SIGN_IN_OPEN_KEYS = new Set(['token']);
+const SIGN_IN_CALLBACK_KEYS = new Set(['state', 'code', 'error']);
+const SIGN_IN_PAGE_HEADERS: Readonly<Record<string, string>> = {
+  'Cache-Control': 'no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'",
+};
+const SIGN_IN_DONE_RESPONSE: HttpResponseSpec = {
+  status: 200,
+  html: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign-in complete</title></head><body><h1>Sign-in complete</h1><p>You can close this tab and return to Olympus.</p></body></html>',
+  headers: SIGN_IN_PAGE_HEADERS,
+};
+const SIGN_IN_REFUSED_RESPONSE: HttpResponseSpec = {
+  status: 400,
+  html: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign-in not completed</title></head><body><h1>Sign-in not completed</h1><p>This sign-in link is no longer valid. Start again from Olympus.</p></body></html>',
+  headers: SIGN_IN_PAGE_HEADERS,
+};
+
+const FIXED_ERROR_MESSAGES: Readonly<Record<ApiErrorCode, string>> = {
+  unauthorized: 'Unauthorized',
+  forbidden: 'Forbidden',
+  not_found: 'Not found',
+  bad_request: 'Invalid request',
+  unlock_required: 'Dashboard unlock required',
+  fresh_touch_required: 'Fresh touch required',
+  approval_required: 'Approval required',
+  spending_cap_reached: 'Spending cap reached',
+  rate_limited: 'Rate limited',
+  engine_unavailable: 'Engine unavailable',
+  internal_error: 'Internal server error',
+};
+
+function parseStrictQuery(
+  query: URLSearchParams,
+  allowed: ReadonlySet<string>,
+): Record<string, string> | null {
+  const out: Record<string, string> = {};
+  for (const [key, value] of query.entries()) {
+    if (!allowed.has(key) || key in out) return null;
+    out[key] = value;
+  }
+  return out;
+}
 
 const okJson = (
   body: unknown,
@@ -119,11 +202,11 @@ function bearerFrom(header: string | undefined): string {
 }
 
 function sessionCookieHeader(rt: RouteRuntime, value: string, isHttps: boolean): string {
-  const maxAgeSec = rt.limits.DASHBOARD_SESSION_TTL_MS / 1000;
-  return formatSessionCookie(value, maxAgeSec, isHttps);
+  return formatSessionCookie(value, rt.limits.DASHBOARD_SESSION_TTL_MS / 1000, isHttps);
 }
 
 function applyTokenRule(rule: TokenRule, auth: AuthenticatedToken | null): AuthGateResult {
+  if (rule === 'sign_in') return { ok: true, kind: 'empty' };
   if (rule === 'health') {
     return { ok: true, kind: 'health', full: auth !== null && auth.grant.kind === 'surface' };
   }
@@ -137,20 +220,19 @@ function applyTokenRule(rule: TokenRule, auth: AuthenticatedToken | null): AuthG
   if (auth.grant.kind !== 'surface') {
     return { ok: false, response: errorResponse('forbidden', 'Token scoped to /v1/ingest only') };
   }
-  if (rule === 'dashboard' && auth.record.surface !== 'dashboard') {
-    return { ok: false, response: errorResponse('forbidden', 'Dashboard token required') };
+  if (rule === 'dashboard') {
+    if (auth.record.surface !== 'dashboard') {
+      return { ok: false, response: errorResponse('forbidden', 'Dashboard token required') };
+    }
+    return { ok: true, kind: 'dashboard', record: auth.record };
   }
-  if (
-    rule === 'dashboard_or_cli' &&
-    auth.record.surface !== 'dashboard' &&
-    auth.record.surface !== 'cli'
-  ) {
-    return { ok: false, response: errorResponse('forbidden', 'Dashboard or CLI token required') };
+  if (rule === 'dashboard_or_cli') {
+    if (auth.record.surface !== 'dashboard' && auth.record.surface !== 'cli') {
+      return { ok: false, response: errorResponse('forbidden', 'Dashboard or CLI token required') };
+    }
+    return { ok: true, kind: 'dashboard_or_cli', record: auth.record };
   }
-  if (rule === 'surface') {
-    return { ok: true, kind: 'surface', record: auth.record };
-  }
-  return { ok: true, kind: 'empty' };
+  return { ok: true, kind: 'surface', record: auth.record };
 }
 
 function vouchTurn(record: SurfaceTokenRecord, unlock: UnlockFacts): TurnFacts | null {
@@ -193,28 +275,32 @@ function matchPath(pattern: string, actual: string): Readonly<Record<string, str
   return params;
 }
 
-const get = <R extends TokenRule>(
+const get = <R extends TokenRule, Unlocked extends boolean = false>(
   pattern: string,
   rule: R,
-  handle: (ctx: HandlerContext<R, undefined>) => Promise<HttpResponseSpec>,
-): RouteRow<R> => ({
+  handle: (ctx: HandlerContext<ProofFor<R, Unlocked>, undefined>) => Promise<HttpResponseSpec>,
+  options?: RouteOptions<Unlocked>,
+): RouteRow<R, Unlocked> => ({
   method: 'GET',
   pattern,
   rule,
-  handle: handle as (ctx: HandlerContext<R>) => Promise<HttpResponseSpec>,
+  ...options,
+  handle: handle as (ctx: HandlerContext<ProofFor<R, Unlocked>>) => Promise<HttpResponseSpec>,
 });
 
-const post = <R extends TokenRule, T>(
+const post = <R extends TokenRule, T, Unlocked extends boolean = false>(
   pattern: string,
   rule: R,
   validateBody: (raw: unknown) => T,
-  handle: (ctx: HandlerContext<R, T>) => Promise<HttpResponseSpec>,
-): RouteRow<R> => ({
+  handle: (ctx: HandlerContext<ProofFor<R, Unlocked>, T>) => Promise<HttpResponseSpec>,
+  options?: RouteOptions<Unlocked>,
+): RouteRow<R, Unlocked> => ({
   method: 'POST',
   pattern,
   rule,
+  ...options,
   validateBody,
-  handle: handle as (ctx: HandlerContext<R>) => Promise<HttpResponseSpec>,
+  handle: handle as (ctx: HandlerContext<ProofFor<R, Unlocked>>) => Promise<HttpResponseSpec>,
 });
 
 function buildRouteTable(
@@ -240,10 +326,26 @@ function buildRouteTable(
       async ({ rt, proof, body }) => okJson(await rt.gate.answer(proof.caller, body.input)),
     ),
     manage: post(ENGINE_V1_ROUTES.manage, 'surface', v.manage, async ({ rt, proof, body }) =>
-      okJson(await rt.gate.manage(proof.caller, body.operation, body.call_id)),
+      okJson(
+        await runWithActiveGateCaller(proof.caller, () =>
+          rt.gate.manage(proof.caller, body.operation, body.call_id),
+        ),
+      ),
     ),
-    status: get(ENGINE_V1_ROUTES.status, 'surface', async ({ rt, proof }) =>
-      okJson(await rt.gate.manage(proof.caller, { action: 'status' })),
+    limits: get(ENGINE_V1_ROUTES.limits, 'surface', async ({ rt }) => okJson(rt.limitsResponse)),
+    status: get(
+      ENGINE_V1_ROUTES.status,
+      'dashboard',
+      async ({ rt, proof }) => {
+        const outcome = await runWithActiveGateCaller(proof.caller, () =>
+          rt.gate.manage(proof.caller, { action: 'status' }),
+        );
+        if (outcome.status === 'done' && outcome.action === 'status') {
+          return okJson(outcome.data);
+        }
+        throw new EngineApiError('internal_error', 'Unexpected status outcome');
+      },
+      { requireUnlockedDashboard: true },
     ),
     approvals: get(ENGINE_V1_ROUTES.approvals, 'surface', async ({ rt, proof }) =>
       okJson({ approvals: await rt.gate.listApprovals(proof.caller) }),
@@ -359,6 +461,60 @@ function buildRouteTable(
         return okJson({ revoked }, { 'Set-Cookie': formatSessionCookie('', 0) });
       },
     ),
+    signInOpen: get(
+      ENGINE_V1_ROUTES.signInOpen,
+      'sign_in',
+      async ({ rt, query, isHttps }) => {
+        const parsed = parseStrictQuery(query, SIGN_IN_OPEN_KEYS);
+        if (!parsed?.token?.trim()) return SIGN_IN_REFUSED_RESPONSE;
+        const outcome = await rt.signInDoor.openSignIn({ token: parsed.token });
+        if (
+          outcome.kind !== 'redirect' ||
+          !outcome.location ||
+          !outcome.cookie_value ||
+          !Number.isFinite(outcome.expires_at)
+        ) {
+          return SIGN_IN_REFUSED_RESPONSE;
+        }
+        return {
+          status: 302,
+          headers: {
+            ...SIGN_IN_PAGE_HEADERS,
+            Location: outcome.location,
+            'Set-Cookie': formatSignInCookie(outcome.cookie_value, outcome.expires_at, isHttps),
+          },
+        };
+      },
+      { errorPolicy: 'sign_in_page' },
+    ),
+    signInCallback: get(
+      ENGINE_V1_ROUTES.signInCallback,
+      'sign_in',
+      async ({ rt, query, signInCookie }) => {
+        const parsed = parseStrictQuery(query, SIGN_IN_CALLBACK_KEYS);
+        if (!parsed?.state?.trim() || !signInCookie) return SIGN_IN_REFUSED_RESPONSE;
+        const input: SignInCallbackInput = {
+          state: parsed.state,
+          cookie: signInCookie,
+          ...(parsed.code !== undefined ? { code: parsed.code } : {}),
+          ...(parsed.error !== undefined ? { error: parsed.error } : {}),
+        };
+        const outcome = await rt.signInDoor.completeCallback(input);
+        return outcome === 'done' ? SIGN_IN_DONE_RESPONSE : SIGN_IN_REFUSED_RESPONSE;
+      },
+      { errorPolicy: 'sign_in_page' },
+    ),
+    signInSecret: post(
+      ENGINE_V1_ROUTES.signInSecret,
+      'dashboard_or_cli',
+      v.signInSecret,
+      async ({ rt, body }) => {
+        await rt.signInDoor.storeSecret(body);
+        const reply: SignInSecretResponse = { ok: true };
+        return okJson(reply);
+      },
+      { requireUnlockedDashboard: true, errorPolicy: 'code_only' },
+    ),
   };
 }
 
@@ -369,9 +525,9 @@ export function createEngineRouter(
     buildRouteTable(createEngineValidators(rt.limits)),
   );
   return async (req: HttpRequestContext): Promise<HttpResponseSpec> => {
+    let matched: AnyRouteRow | null = null;
     try {
       // 1. Match route row in the single table.
-      let matched: AnyRouteRow | null = null;
       let params: Readonly<Record<string, string>> = {};
       for (const row of routes) {
         if (row.method !== req.method) continue;
@@ -382,15 +538,36 @@ export function createEngineRouter(
           break;
         }
       }
+
+      // 2. Enforce the allowed Host header on every route.
+      if (!rt.isAllowedHost(req.headers.host)) {
+        if (matched?.errorPolicy === 'sign_in_page') return SIGN_IN_REFUSED_RESPONSE;
+        return errorResponse('forbidden', 'Invalid Host header');
+      }
       if (!matched) return errorResponse('not_found', 'Not found');
 
-      // 2. Authenticate bearer token.
-      const bearer = bearerFrom(req.headers.authorization);
+      // 3. Authenticate bearer token (skipped for bearerless sign-in routes) and apply rule.
+      const bearer = matched.rule === 'sign_in' ? '' : bearerFrom(req.headers.authorization);
       const auth = bearer ? await rt.tokens.authenticate(bearer) : null;
-
-      // 3. Apply the row's token rule.
       const ruleResult = applyTokenRule(matched.rule, auth);
       if (!ruleResult.ok) return ruleResult.response;
+
+      const cookie = req.cookies[SESSION_COOKIE_NAME] ?? null;
+      const signInCookie = req.cookies[SIGN_IN_COOKIE_NAME] ?? null;
+      const isHttps = req.headers['x-forwarded-proto'] === 'https';
+      let dashboardUnlocked = false;
+      let unlockedFacts: UnlockFacts | null = null;
+      if (
+        matched.requireUnlockedDashboard &&
+        (ruleResult.kind === 'dashboard' ||
+          (ruleResult.kind === 'dashboard_or_cli' && ruleResult.record.surface === 'dashboard'))
+      ) {
+        if (!cookie) return errorResponse('unlock_required', 'Dashboard unlock required');
+        const chk = await rt.unlock.checkSession(cookie, false);
+        if (!chk.unlocked) return errorResponse('unlock_required', 'Dashboard unlock required');
+        dashboardUnlocked = true;
+        unlockedFacts = { unlocked: chk.unlocked, fresh_touch: chk.fresh_touch };
+      }
 
       // 4. Read and validate body (if any) under the route's byte cap.
       let body: unknown = undefined;
@@ -409,11 +586,8 @@ export function createEngineRouter(
         body = matched.validateBody(parsed);
       }
 
-      // 5. Finalize the rule's proof (source check for ingest; GateCaller for surface without saving renewal).
-      const cookie = req.cookies[SESSION_COOKIE_NAME] ?? null;
-      const isHttps = req.headers['x-forwarded-proto'] === 'https';
-      let proof: TokenRuleProof[TokenRule];
-      let dashboardUnlocked = false;
+      // 5. Finalize the rule's proof without saving a session renewal.
+      let proof: unknown = {};
       if (ruleResult.kind === 'health') {
         proof = { full: ruleResult.full };
       } else if (ruleResult.kind === 'ingest') {
@@ -421,6 +595,14 @@ export function createEngineRouter(
           return errorResponse('forbidden', 'Ingest token scoped to different source');
         }
         proof = { source: ruleResult.source, record: ruleResult.record };
+      } else if (ruleResult.kind === 'dashboard' && unlockedFacts) {
+        proof = {
+          caller: {
+            token: ruleResult.record,
+            turn: vouchTurn(ruleResult.record, unlockedFacts),
+            unlock: unlockedFacts,
+          },
+        };
       } else if (ruleResult.kind === 'surface') {
         let unlock: UnlockFacts = { unlocked: false, fresh_touch: false };
         if (ruleResult.record.surface === 'dashboard' && cookie) {
@@ -433,8 +615,6 @@ export function createEngineRouter(
             ? (body as { readonly turn: TurnFacts }).turn
             : vouchTurn(ruleResult.record, unlock);
         proof = { caller: { token: ruleResult.record, turn: rawTurn, unlock } };
-      } else {
-        proof = {};
       }
 
       // 6. Call the row's handler with only what the rule proved.
@@ -442,8 +622,10 @@ export function createEngineRouter(
         rt,
         proof,
         params,
+        query: req.query,
         body,
         cookie,
+        signInCookie,
         isHttps,
       });
 
@@ -460,12 +642,15 @@ export function createEngineRouter(
               },
             };
           }
-        } catch (err) {
-          console.error('[olympus-engine] session renewal failed:', err);
+        } catch {
+          console.error('[olympus-engine] session renewal failed');
         }
       }
       return spec;
     } catch (err) {
+      if (matched?.errorPolicy === 'sign_in_page') {
+        return SIGN_IN_REFUSED_RESPONSE;
+      }
       if (err instanceof BodyTooLargeError) {
         return {
           status: 400,
@@ -477,13 +662,13 @@ export function createEngineRouter(
         };
       }
       if (err instanceof EngineApiError) {
-        if (err.code === 'internal_error') {
-          console.error('[olympus-engine] internal error:', err);
+        if (matched?.errorPolicy === 'code_only') {
+          return errorResponse(err.code, FIXED_ERROR_MESSAGES[err.code]);
         }
         return errorResponse(err.code, err.message, err.detail);
       }
-      console.error('[olympus-engine] unexpected request error:', err);
-      return errorResponse('internal_error', 'Internal server error');
+      console.error('[olympus-engine] unexpected error on', matched?.pattern ?? 'request');
+      return errorResponse('internal_error', FIXED_ERROR_MESSAGES.internal_error);
     }
   };
 }

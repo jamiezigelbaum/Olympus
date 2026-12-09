@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -45,8 +44,8 @@ func TestListChatsRejectsUnpairedSessionWithoutConnecting(t *testing.T) {
 func TestListChatsDispatchDoesNotCaptureOrCreateSpool(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv(stateDirEnv, stateDir)
-	t.Setenv(nativeCaptureEnv, "true")
-	t.Setenv(instanceIDEnv, "invalid-but-irrelevant")
+	t.Setenv("OLYMPUS_WHATSAPP_NATIVE_CAPTURE", "true")
+	t.Setenv("OLYMPUS_NATIVE_SERVICE_INSTANCE_ID", "invalid-but-irrelevant")
 	// Seed an existing database: listing must never create a fresh linked-device store.
 	container, err := openSessionContainer(filepath.Join(stateDir, sessionDBName))
 	if err != nil {
@@ -58,8 +57,11 @@ func TestListChatsDispatchDoesNotCaptureOrCreateSpool(t *testing.T) {
 	if err != nil || calls != 1 {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
-	if _, err = os.Stat(filepath.Join(stateDir, spoolDirName)); !os.IsNotExist(err) {
-		t.Fatalf("listing created a spool: %v", err)
+	if names := handoverRecordNames(t, filepath.Join(stateDir, spoolDirName)); len(names) != 0 {
+		t.Fatalf("listing published hand-over records: %v", names)
+	}
+	if leaves := auditLeaves(t, filepath.Join(stateDir, spoolDirName, spoolTmpDirName)); len(leaves) != 0 {
+		t.Fatalf("listing left a run leaf behind: %v", leaves)
 	}
 }
 

@@ -3,11 +3,15 @@
 
 import type { SortVerdictLevel } from './model-provider.ts';
 import type {
+  AccountErrorCode,
+  LinkReasonCode,
   AccountStatus,
+  WorkFailureCode,
   AttachmentSummary,
   ChangeActor,
   ConversationCard,
   ConversationKind,
+  ExtractErrorCode,
   ExtractStatus,
   FolderCard,
   GroupingKind,
@@ -207,7 +211,7 @@ export interface UpsertItemInput {
   readonly extract_status?: ExtractStatus;
   readonly extract_partial?: boolean;
   readonly extract_model?: string | null;
-  readonly extract_error?: string | null;
+  readonly extract_error?: ExtractErrorCode | null;
   readonly metadata_json?: string;
   /**
    * Absent: the item's folders stay as they are (L0 Amendment 38). A list replaces them; an empty
@@ -268,7 +272,7 @@ export interface RecordExtractResultInput {
   readonly body_hash?: string | null;
   readonly extract_partial?: boolean;
   readonly extract_model?: string | null;
-  readonly extract_error?: string | null;
+  readonly extract_error?: ExtractErrorCode | null;
   /** Same member checks as `replaceChunks` hold when chunks ride on this write (Amendment 9). */
   readonly chunks?: readonly UpsertChunkInput[];
 }
@@ -285,6 +289,49 @@ export interface ImportSettledItemInput extends UpsertItemInput {
   readonly judged_hash?: string | null;
   readonly judged_at?: number | null;
   readonly screened_hash?: string | null;
+}
+
+/**
+ * Why an item has its level (L0 Amendment 48), read in one statement from the store's one resolver.
+ * `rule` is the owner rule the resolver's order picked, or null when no rule decided (`judge`,
+ * `pending`, `secret_screen`). When it is not null, `rule.tier === tier`.
+ */
+export interface ItemLevelReason {
+  readonly item_id: string;
+  readonly status: ItemStatus;
+  readonly tier: Level;
+  readonly tier_source: TierSource;
+  readonly rule: OwnerRule | null;
+  readonly tier_model: string | null;
+  readonly judge_version: string | null;
+}
+
+/** The fields a write names an item by (L0 Amendment 47 part 2). */
+export interface ImportedItemKey {
+  readonly account_id: string;
+  readonly source: string;
+  readonly part?: string;
+  readonly external_id: string;
+}
+
+/**
+ * What the store holds for one imported item, as four booleans and no string but ids
+ * (L0 Amendment 47 part 2).
+ * `text`: the row holds a column an ended row may not hold.
+ * `pieces`: the item has a piece.
+ * `vectors`: a piece of it has a vector, in the table or in the index.
+ * `search_rows`: it has a full-text row or a name row.
+ */
+export interface ImportedItemInspection {
+  readonly item_id: string;
+  readonly tier: Level;
+  readonly status: ItemStatus;
+  readonly holds: {
+    readonly text: boolean;
+    readonly pieces: boolean;
+    readonly vectors: boolean;
+    readonly search_rows: boolean;
+  };
 }
 
 /** Hash-checked chunk replacement so stale queue workers cannot overwrite newer text. */
@@ -529,7 +576,7 @@ export interface AccountHealthPatch {
   readonly last_attempt_at?: number | null;
   readonly next_attempt_at?: number | null;
   readonly consecutive_failures?: number;
-  readonly last_error?: string | null;
+  readonly last_error?: AccountErrorCode | null;
 }
 
 export interface UpsertConversationInput {
@@ -573,7 +620,7 @@ export interface UpsertIdentityInput {
   readonly display_name?: string | null;
   readonly name_source?: IdentityNameSource;
   readonly is_shared?: boolean;
-  readonly link_reason: string;
+  readonly link_reason: LinkReasonCode;
   readonly source: string;
 }
 
@@ -673,7 +720,8 @@ export interface PendingWorkItem {
 export interface RecordWorkFailureInput {
   readonly item_id: string;
   readonly stage: WorkStage;
-  readonly error: string;
+  /** A code, never the words of whoever failed (L0 Amendment 42). */
+  readonly error: WorkFailureCode;
   readonly now_ms: number;
 }
 

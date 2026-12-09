@@ -11,7 +11,7 @@ import {
   stat,
   type FileHandle,
 } from 'node:fs/promises';
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { type InstallFacts, surfaceTokenPath } from '../../install-defaults.ts';
 import {
@@ -107,29 +107,14 @@ export interface CliSetupResult {
   readonly dashboard_url: string;
 }
 
-interface MutableCreatedEntry {
-  readonly path: string;
-  readonly kind: 'file' | 'directory';
-  complete: boolean;
-}
+type MutableCreatedEntry = Omit<CliSetupCreatedEntry, 'complete'> & { complete: boolean };
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-function freezeCreated(entries: readonly MutableCreatedEntry[]): readonly CliSetupCreatedEntry[] {
-  return Object.freeze(
-    entries.map((entry) =>
-      Object.freeze({ path: entry.path, kind: entry.kind, complete: entry.complete }),
-    ),
-  );
-}
-
-function targetExistsError(targetPath: string): Error {
-  return new Error(
+const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const errCode = (err: unknown): unknown => (err as { code?: unknown } | null)?.code;
+const targetExistsError = (targetPath: string): Error =>
+  new Error(
     `Refusing to replace existing entry at ${targetPath}. It differs from what setup would write. Setup changed nothing there and can continue once the path is free.`,
   );
-}
 
 async function readExistingTarget(targetPath: string): Promise<Buffer | null> {
   let handle: FileHandle;
@@ -139,7 +124,7 @@ async function readExistingTarget(targetPath: string): Promise<Buffer | null> {
       fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
     );
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
+    if (errCode(err) === 'ENOENT') {
       return null;
     }
     throw targetExistsError(targetPath);
@@ -150,17 +135,18 @@ async function readExistingTarget(targetPath: string): Promise<Buffer | null> {
       throw targetExistsError(targetPath);
     }
     return await handle.readFile();
-  } catch (err) {
-    if (err instanceof Error && err.message.startsWith('Refusing to replace existing entry at ')) {
-      throw err;
-    }
+  } catch {
     throw targetExistsError(targetPath);
   } finally {
     await handle.close();
   }
 }
 
-async function ensureDir(dir: string, created: MutableCreatedEntry[]): Promise<void> {
+async function ensureDir(
+  dir: string,
+  created: MutableCreatedEntry[],
+  retried = false,
+): Promise<void> {
   const parent = dirname(dir);
   if (parent === dir) {
     return;
@@ -169,21 +155,13 @@ async function ensureDir(dir: string, created: MutableCreatedEntry[]): Promise<v
     await mkdir(dir);
     created.push({ path: dir, kind: 'directory', complete: true });
   } catch (err) {
-    const code = (err as { code?: unknown } | null)?.code;
+    const code = errCode(err);
     if (code === 'EEXIST') {
       return;
     }
-    if (code === 'ENOENT') {
+    if (code === 'ENOENT' && !retried) {
       await ensureDir(parent, created);
-      try {
-        await mkdir(dir);
-        created.push({ path: dir, kind: 'directory', complete: true });
-      } catch (retryErr) {
-        if ((retryErr as { code?: unknown } | null)?.code === 'EEXIST') {
-          return;
-        }
-        throw retryErr;
-      }
+      await ensureDir(dir, created, true);
       return;
     }
     throw err;
@@ -201,7 +179,7 @@ async function createSetupFile(
   try {
     handle = await open(targetPath, 'wx', mode);
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code === 'EEXIST') {
+    if (errCode(err) === 'EEXIST') {
       throw targetExistsError(targetPath);
     }
     throw err;
@@ -209,8 +187,7 @@ async function createSetupFile(
 
   const entry: MutableCreatedEntry = { path: targetPath, kind: 'file', complete: false };
   created.push(entry);
-  let writeErr: unknown;
-  let writeFailed = false;
+  let writeErr: { readonly value: unknown } | null = null;
   try {
     await handle.writeFile(content, 'utf8');
     if (mode !== undefined) {
@@ -219,46 +196,59 @@ async function createSetupFile(
     await handle.sync();
     entry.complete = true;
   } catch (err) {
-    writeFailed = true;
-    writeErr = err;
+    writeErr = { value: err };
   }
 
   try {
     await handle.close();
   } catch (closeErr) {
     entry.complete = false;
-    if (!writeFailed) {
+    if (!writeErr) {
       throw closeErr;
     }
-    throw new Error(`${errorMessage(writeErr)} (close failed: ${errorMessage(closeErr)})`, {
-      cause: writeErr,
+    throw new Error(`${errorMessage(writeErr.value)} (close failed: ${errorMessage(closeErr)})`, {
+      cause: writeErr.value,
     });
   }
-  if (writeFailed) {
-    throw writeErr;
+  if (writeErr) {
+    throw writeErr.value;
   }
+}
+
+function absolutePathEntries(pathEnv: string | undefined): string[] {
+  return (pathEnv ?? '').split(delimiter).filter((dir) => dir.length > 0 && isAbsolute(dir));
 }
 
 export async function resolveProgramOnPath(
   program: string,
   pathEnv: string | undefined,
 ): Promise<string> {
-  const dirs = (pathEnv ?? '').split(delimiter).filter((dir) => dir.length > 0);
+  if (
+    program.length === 0 ||
+    program === '.' ||
+    program === '..' ||
+    basename(program) !== program
+  ) {
+    throw new Error(`Program "${program}" must be a bare executable name`);
+  }
+  const dirs = absolutePathEntries(pathEnv);
   for (const dir of dirs) {
     const candidate = join(dir, program);
+    if (!isAbsolute(candidate)) {
+      continue;
+    }
     try {
-      const info = await stat(candidate);
-      if (!info.isFile()) {
-        continue;
+      if ((await stat(candidate)).isFile()) {
+        await access(candidate, fsConstants.X_OK);
+        return candidate;
       }
-      await access(candidate, fsConstants.X_OK);
-      return candidate;
     } catch {
       // Keep checking the remaining directories in PATH.
     }
   }
-  const searched = dirs.length > 0 ? dirs.join(delimiter) : '(empty PATH)';
-  throw new Error(`Program "${program}" not found in PATH: ${searched}`);
+  throw new Error(
+    `Program "${program}" not found in PATH: ${dirs.join(delimiter) || '(no absolute PATH entries)'}`,
+  );
 }
 
 export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetupResult> {
@@ -273,9 +263,8 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
       { dataDir: options.dataDir, port: options.port },
       options.installFacts,
     );
-    const dataDir = install.dataDir;
+    const { dataDir, port } = install;
     const host = options.host ?? install.host;
-    const port = install.port;
     const homeDir = options.homeDir ?? options.installFacts?.home ?? provisioner.homeDir;
     if (!homeDir) {
       throw new Error('setup requires homeDir to be provided');
@@ -306,10 +295,8 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
     if (existingService !== null && !existingService.equals(Buffer.from(spec.content, 'utf8'))) {
       throw targetExistsError(spec.path);
     }
-    const existingTokenBuf = await readExistingTarget(tokenPath);
-    const existingToken =
-      existingTokenBuf !== null ? existingTokenBuf.toString('utf8').trim() : null;
-    if (existingTokenBuf !== null && existingToken === '') {
+    const existingToken = (await readExistingTarget(tokenPath))?.toString('utf8').trim() ?? null;
+    if (existingToken === '') {
       throw targetExistsError(tokenPath);
     }
 
@@ -327,10 +314,10 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
           : ['--user', 'enable', '--now', basename(spec.path)];
       try {
         await execFileAsync(programPath!, args, {
-          env: { HOME: homeDir, PATH: pathEnv ?? '' },
+          env: { HOME: homeDir, PATH: absolutePathEntries(pathEnv).join(delimiter) },
         });
       } catch (err) {
-        if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
+        if (errCode(err) === 'ENOENT') {
           throw new Error(`Program "${program}" could not be executed at ${programPath}`);
         }
         throw err;
@@ -338,24 +325,22 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
     }
 
     const verifyClient = createEngineSurfaceClient({ surfaceKind: 'cli', dataDir, host, port });
-    const health = await verifyClient.health();
-    if (!health.reachable) {
+    if (!(await verifyClient.health()).reachable) {
       throw new EngineUnavailableError();
     }
 
     // 3. Issue and store the CLI bearer token if not already present, then verify auth.
     let tokenCreated = false;
     if (existingToken === null) {
-      const issued = await provisioner.issueCliToken({ dataDir, label: 'Local CLI' });
-      const trimmed = issued.token.trim();
-      if (!trimmed) {
+      const token = (await provisioner.issueCliToken({ dataDir, label: 'Local CLI' })).token.trim();
+      if (!token) {
         throw new Error('Engine token issuer returned an empty CLI bearer token');
       }
-      await createSetupFile(tokenPath, `${trimmed}\n`, created, TOKEN_FILE_MODE);
+      await createSetupFile(tokenPath, `${token}\n`, created, TOKEN_FILE_MODE);
       tokenCreated = true;
     }
 
-    await verifyClient.status();
+    await verifyClient.limits();
 
     // 4. Report dashboard address.
     const dashboardUrl = provisioner.dashboardUrl
@@ -373,6 +358,7 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
       dashboard_url: dashboardUrl,
     };
   } catch (err) {
-    throw new CliSetupError(errorMessage(err), freezeCreated(created), { cause: err });
+    const frozen = Object.freeze(created.map((entry) => Object.freeze({ ...entry })));
+    throw new CliSetupError(errorMessage(err), frozen, { cause: err });
   }
 }

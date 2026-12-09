@@ -1,9 +1,4 @@
-/**
- * Sole HTTP client for the Olympus 2.0 engine `/v1` API. Uses frozen types,
- * one TurnContext table (no session-name prefixes), and Wall 1 reply decoding.
- */
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import type {
   ApprovalChannel,
   SessionKind,
@@ -36,7 +31,23 @@ import {
   type VerbSearchRequest,
 } from '../../packages/olympus/src/engine/api-types.ts';
 import type { TurnContext } from '../archive/asks.ts';
-import { validateReplyByRoute } from './schema.ts';
+import {
+  readTextFile,
+  validateReplyByRoute,
+  type RunInputs,
+  type SealedRunInputs,
+} from './schema.ts';
+
+export class EngineHttpError extends Error {
+  readonly status: number;
+  readonly route: string;
+  constructor(status: number, route: string) {
+    super(`engine_http_${status}:${route}`);
+    this.name = 'EngineHttpError';
+    this.status = status;
+    this.route = route;
+  }
+}
 
 export class ReplySchemaError extends Error {
   readonly route: string;
@@ -122,8 +133,8 @@ export class EngineClient {
   private readonly base: string;
   private readonly token: string;
   private readonly secureToken: string | null;
-  private pollIntervalMs: number | undefined;
-  private pollMaxAttempts: number | undefined;
+  private readonly pollIntervalMs: number | undefined;
+  private readonly pollMaxAttempts: number | undefined;
 
   constructor(opts: {
     baseUrl: string;
@@ -131,19 +142,18 @@ export class EngineClient {
     secureTokenFile?: string;
     pollIntervalMs?: number;
     pollMaxAttempts?: number;
+    inputs?: RunInputs | SealedRunInputs;
   }) {
+    const read = (p: string) => (opts.inputs ? opts.inputs.readText(p) : readTextFile(p));
     this.base = opts.baseUrl.replace(/\/+$/, '');
-    this.token = readFileSync(opts.tokenFile, 'utf8').trim();
-    this.secureToken = opts.secureTokenFile
-      ? readFileSync(opts.secureTokenFile, 'utf8').trim()
-      : null;
+    this.token = read(opts.tokenFile).trim();
+    this.secureToken = !opts.secureTokenFile
+      ? null
+      : opts.secureTokenFile === opts.tokenFile
+        ? this.token
+        : read(opts.secureTokenFile).trim();
     this.pollIntervalMs = opts.pollIntervalMs;
     this.pollMaxAttempts = opts.pollMaxAttempts;
-  }
-
-  configurePolling(pollMaxAttempts: number, pollIntervalMs: number): void {
-    this.pollMaxAttempts = pollMaxAttempts;
-    this.pollIntervalMs = pollIntervalMs;
   }
 
   private async req<T>(
@@ -164,21 +174,15 @@ export class EngineClient {
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
-    if (allow403 && res.status === 403) {
-      // number-ok: HTTP 403
-      const j = (await res.json()) as unknown;
-      const err = validateReplyByRoute(path, j, true);
-      if (err) throw new ReplySchemaError(path, err);
-      return {
-        data: { status: 'denied', error: (j as ApiErrorResponse).error },
-        elapsedMs: nowMs() - t0,
-      };
-    }
-    if (!res.ok) throw new Error(`engine_http_${res.status}:${path}`);
+    const is403 = allow403 && res.status === 403; // number-ok: HTTP 403
+    if (!is403 && !res.ok) throw new EngineHttpError(res.status, path);
     const j = (await res.json()) as unknown;
-    const err = validateReplyByRoute(path, j, false);
+    const err = validateReplyByRoute(path, j, is403);
     if (err) throw new ReplySchemaError(path, err);
-    return { data: j as T, elapsedMs: nowMs() - t0 };
+    return {
+      data: is403 ? { status: 'denied', error: (j as ApiErrorResponse).error } : (j as T),
+      elapsedMs: nowMs() - t0,
+    };
   }
 
   health() {
@@ -264,14 +268,14 @@ export class EngineClient {
     paginate: boolean,
     merge: (a: T, n: T) => T,
     useSecure = false,
-  ): Promise<{ data: DoneOrDenied<T>; elapsedMs: number; pages: number }> {
+  ): Promise<{ data: DoneOrDenied<T>; elapsedMs: number; firstElapsedMs: number; pages: number }> {
     const first = await this.postVerb<T>(
       path,
       { input, turn } as VerbReadRequest | VerbSearchRequest,
       useSecure,
     );
     if (!paginate || first.data.status !== 'done' || !first.data.next_cursor)
-      return { ...first, pages: 1 };
+      return { ...first, firstElapsedMs: first.elapsedMs, pages: 1 };
     const seen = new Set<string>(input.cursor ? [input.cursor] : []);
     let acc = first.data;
     let elapsedMs = first.elapsedMs;
@@ -290,7 +294,7 @@ export class EngineClient {
       acc = { ...acc, ...merge(acc, next.data) };
       cursor = next.data.next_cursor;
     }
-    return { data: acc, elapsedMs, pages };
+    return { data: acc, elapsedMs, firstElapsedMs: first.elapsedMs, pages };
   }
 
   read(input: ReadInput, turn: TurnFacts, opts: { paginate?: boolean; useSecure?: boolean } = {}) {

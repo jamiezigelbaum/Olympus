@@ -76,6 +76,18 @@ export const RULES_1_3_MUST_CATCH: readonly MustCatchCase[] = [
   },
   {
     rule: 3,
+    label: 'inspectImportedItems outside tools/migrate-v1/ (Amendment 47)',
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'packages/olympus/src/engine/bad-inspect.ts',
+        'export async function f(store: { inspectImportedItems: () => void }) { store.inspectImportedItems(); }\n',
+      );
+      return { rootDir: dir };
+    },
+  },
+  {
+    rule: 3,
     label: 'upsertOwnerRule & deleteOwnerRule outside gate/migrator (I / A.5)',
     minCount: 2,
     setup: (dir) => {
@@ -223,6 +235,31 @@ export const RULES_1_3_MUST_CATCH: readonly MustCatchCase[] = [
         dir,
         'proving-ground/archive/v1-writer.ts',
         "import Database from 'better-sqlite3';\nexport { Database };\n",
+      );
+      return { rootDir: dir };
+    },
+  },
+  {
+    rule: 3,
+    label: 'SQLite read in a proving-ground/archive/ test other than generate.test.ts caught (A50)',
+    minCount: 2,
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'proving-ground/archive/other.test.ts',
+        "import { Database } from 'bun:sqlite';\nexport const db = Database;\nexport const q = 'SELECT id FROM items';\n",
+      );
+      return { rootDir: dir };
+    },
+  },
+  {
+    rule: 3,
+    label: 'write in proving-ground/archive/generate.test.ts still caught (A50)',
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'proving-ground/archive/generate.test.ts',
+        "export const q = 'INSERT INTO items (id) VALUES (1)';\n",
       );
       return { rootDir: dir };
     },

@@ -1,6 +1,6 @@
 // Connector contract: SourceDescriptor, SourceHttpSpec, checkConnectorUrl, normalized item batch,
 // connector context, typed HTTP errors, sign-in lifecycle, and spend reporting
-// (Plan section 9, R23, R31, R34, R42, L0 Amendments 17, 18, 21).
+// (Plan section 9, R23, R31, R34, R42, L0 Amendments 17, 18, 21, 43).
 
 import type { LimitName, Limits } from '../limits.ts';
 import type {
@@ -52,7 +52,14 @@ export interface SourceCapabilities {
 
 /** Freshness schedule referencing named limits from limits.ts (never raw numbers, freeze review B.6). */
 export type SourceFreshnessSpec =
-  | { readonly mode: 'interval'; readonly intervalLimit: LimitName }
+  | {
+      /**
+       * The cadence counts from the end of a sync; an account that has never synced is due when
+       * it is made (L0 Amendment 43).
+       */
+      readonly mode: 'interval';
+      readonly intervalLimit: LimitName;
+    }
   | {
       readonly mode: 'on_ask';
       readonly scheduledIntervalLimit?: LimitName;
@@ -140,6 +147,11 @@ export interface NormalizedSenderIdentity {
   readonly display_name?: string | null;
   readonly name_source: IdentityNameSource;
   readonly is_shared?: boolean;
+  /**
+   * Present and not blank: the source says this identity is a stable id of the sender. The spine's
+   * validation replaces a present reason with `explicit_link`, so the connector's or a client's words
+   * stop there: not stored, not logged, not returned (L0 Amendment 42).
+   */
   readonly link_reason?: string;
 }
 
@@ -535,3 +547,4 @@ export interface Connector {
 // --- Connector URL host check (L0 Amendment 21): code in ../connectors/connector-url.ts ---
 
 export { checkConnectorUrl, type ConnectorUrlCheckResult } from '../connectors/connector-url.ts';
+export { isCustomSessionContext } from '../connectors/session-context.ts';

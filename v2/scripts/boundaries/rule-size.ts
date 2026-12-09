@@ -8,20 +8,33 @@ import {
   countPhysicalLines,
   isAuthoredCode,
   isSrcFile,
+  isTestOrConformance,
   type AddBreach,
 } from './types.ts';
 
 const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
-  'packages/memory-core': 15_000,
-  'packages/olympus': 10_000,
+  // Working ceiling: measured 18,848 at lane L11's merge (9 Dec), rounded up to the next 500 as ruled
+  // (rulings-1227); final ceilings are Gate 1's, with Jamie.
+  'packages/memory-core': 19_000,
+  // Working ceiling for Milestone 1, as for the core (Amendment 46 part 6c); final ceilings are
+  // Gate 1's, with Jamie.
+  'packages/olympus': 15_000,
   'packages/models': 5_000,
   'packages/extract': 2_500,
   'packages/lifecycle': 1_500,
   'packages/dashboard': 6_000,
   'packages/relay-bridge': 3_000,
-  'tools/migrate-v1': 4_500,
-  'proving-ground': 6_000,
+  // Working ceiling: the measured size at L8's merge (lead 18:08Z); the final one comes from its
+  // size review.
+  'tools/migrate-v1': 4_965,
+  // Working ceiling: the measured size of the grader and the made-up archive after the grader's
+  // slimming round (Amendment 55; 6,359 at Amendment 50); final at Gate 1. A package with no src/
+  // folder is counted by its non-test .ts files.
+  'proving-ground': 6_200,
 };
+
+// Milestone 0's code is left out of the proving ground's count until it is removed.
+const NO_SRC_COUNT_SKIP = ['proving-ground/m0/'];
 
 const FILE_WARN_LINES = 400;
 const FILE_FAIL_LINES = 800;
@@ -42,9 +55,23 @@ export interface Rule8Tracker {
 export function createRule8Tracker(): Rule8Tracker {
   const packageSrcLineCounts = new Map<string, number>();
   const connectorSrcLineCounts = new Map<string, number>();
+  // Non-test .ts lines per package, used for a package that has no src/ folder (Amendment 50).
+  const packageNoSrcLineCounts = new Map<string, number>();
 
   return {
     checkFile(rel, raw, owner, warnings, add) {
+      if (
+        owner &&
+        !owner.startsWith('connectors/') &&
+        /\.(ts|tsx|mts|cts)$/.test(rel) &&
+        !isTestOrConformance(rel) &&
+        !NO_SRC_COUNT_SKIP.some((prefix) => rel.startsWith(prefix))
+      ) {
+        packageNoSrcLineCounts.set(
+          owner,
+          (packageNoSrcLineCounts.get(owner) ?? 0) + countPhysicalLines(raw),
+        );
+      }
       if (isAuthoredCode(rel)) {
         const lineCount = countPhysicalLines(raw);
         if (CARRIED_RULE_DATA.has(rel)) {
@@ -72,9 +99,20 @@ export function createRule8Tracker(): Rule8Tracker {
 
     finalize(rootDir, add) {
       for (const [pkg, ceiling] of Object.entries(PACKAGE_CEILINGS)) {
-        const total = packageSrcLineCounts.get(pkg) ?? 0;
-        if (total > ceiling)
-          add(8, pkg, total, `package src/ has ${total} lines (exceeds ceiling ${ceiling})`);
+        if (existsSync(join(rootDir, pkg, 'src'))) {
+          const total = packageSrcLineCounts.get(pkg) ?? 0;
+          if (total > ceiling)
+            add(8, pkg, total, `package src/ has ${total} lines (exceeds ceiling ${ceiling})`);
+        } else {
+          const total = packageNoSrcLineCounts.get(pkg) ?? 0;
+          if (total > ceiling)
+            add(
+              8,
+              pkg,
+              total,
+              `package (no src/) has ${total} non-test .ts lines (exceeds ceiling ${ceiling})`,
+            );
+        }
       }
       for (const [conn, total] of connectorSrcLineCounts.entries()) {
         if (total > CONNECTOR_FAIL_LINES) {

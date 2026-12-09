@@ -18,9 +18,9 @@ import {
   type DecideApprovalResponse,
   type EngineReadResult,
   type HealthResponse,
+  type LimitsResponse,
   type ManageOperation,
   type ManageResult,
-  type StatusResponse,
 } from '../src/engine/api-types.ts';
 
 export const SECURE_CANARY = 'TOP_SECRET_CANARY_98765_DO_NOT_PRINT_IN_CLI';
@@ -173,38 +173,19 @@ export async function startFakeEngine(
         });
       }
 
-      if (method === 'GET' && path === ENGINE_V1_ROUTES.status) {
-        const status: StatusResponse = {
+      if (method === 'GET' && path === ENGINE_V1_ROUTES.limits) {
+        const reply: LimitsResponse = {
           engine_version: '2.0.0-test',
-          uptime_ms: 100,
-          summary_line: 'All sources healthy',
-          sources: [
-            {
-              account_id: 'acc-1',
-              source: 'synth_mail',
-              part: 'inbox',
-              display_name: 'Synthetic Mail',
-              status: 'active',
-              last_success_at: 1_700_000_000_000,
-              item_count: 12,
-              pending_extract: 0,
-              pending_judge: 0,
-              parked_failures: 0,
-            },
-          ],
-          needs_you: [],
-          in_progress: {
-            extracting: 0,
-            judging: 0,
-            embedding: 0,
-            downloading_models: 0,
-            estimated_remaining_ms: null,
-          },
-          spending: [],
-          models: [],
           limits: resolvedLimits.entries,
         };
-        return json(res, 200, status);
+        return json(res, 200, reply);
+      }
+
+      if (method === 'GET' && path === ENGINE_V1_ROUTES.status) {
+        return json(res, 403, {
+          ok: false,
+          error: { code: 'forbidden', message: 'Dashboard only' },
+        });
       }
 
       if (method === 'POST' && /^\/v1\/approvals\/[^/]+\/decide$/.test(path)) {
@@ -529,7 +510,6 @@ export async function startFakeEngine(
                   owner_target: 'secret-owner-chat-id',
                   mode: 'inline_parts',
                   parts: [{ index: 1, total: 1, text: 'INTERNAL_HANDOFF_TEXT' }],
-                  receipt: { sent: true, chars: 21, parts: 1 },
                 },
               }
             : {}),
@@ -668,7 +648,20 @@ export async function startFakeEngine(
             engine_version: '2.0.0-test',
             uptime_ms: 100,
             summary_line: 'All sources healthy',
-            sources: [],
+            sources: [
+              {
+                account_id: 'acc-1',
+                source: 'synth_mail',
+                part: 'inbox',
+                display_name: 'Synthetic Mail',
+                status: 'active',
+                last_success_at: 1_700_000_000_000,
+                item_count: 12,
+                pending_extract: 0,
+                pending_judge: 0,
+                parked_failures: 0,
+              },
+            ],
             needs_you: [],
             in_progress: {
               extracting: 0,

@@ -1,7 +1,4 @@
-/**
- * Wall 2 (One compare): three comparison primitives (sameSet, sameSequence,
- * sameNumber) and one tokenizer used identically on item text and facts.
- */
+// Spans may start/end on whitespace or token boundaries, never strictly inside a token.
 export type TokenKind = 'link' | 'number' | 'invalid_number' | 'word' | 'punct';
 export interface Token {
   readonly kind: TokenKind;
@@ -86,7 +83,7 @@ export function tokenize(text: string): Token[] {
   return tokens;
 }
 
-export function isSpanOnTokenEdges(
+export function spanCutsNoToken(
   body: string,
   start: number,
   end: number,
@@ -102,15 +99,12 @@ export function isSpanOnTokenEdges(
 }
 
 export function matchFactInSpan(
-  body: string,
+  tokens: readonly Token[],
   start: number,
   end: number,
   fact: string,
-  bodyTokens?: readonly Token[],
 ): boolean {
-  const all = bodyTokens ?? tokenize(body);
-  if (!isSpanOnTokenEdges(body, start, end, all)) return false;
-  const span = all.filter((t) => t.start >= start && t.end <= end);
+  const span = tokens.filter((t) => t.start >= start && t.end <= end);
   const want = tokenize(fact);
   if (!want.length || want.length > span.length) return false;
   for (let i = 0; i <= span.length - want.length; i++) {

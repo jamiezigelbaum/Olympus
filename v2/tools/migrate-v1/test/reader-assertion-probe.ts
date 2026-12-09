@@ -62,7 +62,7 @@ export function checkChunkOrder(factory: Factory, deps: Deps, count: number) {
   const chunkReadAfter = new Map<number, number>();
   let itemPageRows = 0;
   resetBuffered();
-  deps.limits.PUSH_BATCH_MAX_ITEMS = 2;
+  (deps.limits as { PUSH_BATCH_MAX_ITEMS: number }).PUSH_BATCH_MAX_ITEMS = 2;
   const output = observeReads(
     (_db, sql, rows) => {
       if (/\bFROM\s+items\b/i.test(sql)) itemPageRows = Math.max(itemPageRows, rows.length);

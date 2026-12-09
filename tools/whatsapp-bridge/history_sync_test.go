@@ -1,11 +1,11 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -15,6 +15,34 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
+
+func keptHistoryNotificationsForTest(t *testing.T, stateDir string) []*waE2E.HistorySyncNotification {
+	t.Helper()
+	var kept []*waE2E.HistorySyncNotification
+	histDir := filepath.Join(stateDir, historyPendingDir)
+	files, err := os.ReadDir(histDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if f.IsDir() || strings.HasPrefix(f.Name(), ".") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(histDir, f.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		notif, err := decodeHistoryFrame(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept = append(kept, notif)
+	}
+	return kept
+}
 
 func historyConversation(chat string, ids ...string) *waHistorySync.Conversation {
 	conv := &waHistorySync.Conversation{ID: proto.String(chat)}
@@ -102,13 +130,57 @@ func TestHistorySyncNotificationIsKeptForCapture(t *testing.T) {
 	if err := keepHistorySyncNotification(stateDir, "3EB0/../x", got); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(filepath.Join(stateDir, historyPendingDir, "3EB0x.pb"))
+	entries, err := os.ReadDir(filepath.Join(stateDir, historyPendingDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pbFiles []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), "3EB0x.pb") {
+			pbFiles = append(pbFiles, e.Name())
+		}
+	}
+	if len(pbFiles) != 1 {
+		t.Fatalf("expected one inbox file ending in 3EB0x.pb, got %v", entries)
+	}
+	info, err := os.Stat(filepath.Join(stateDir, historyPendingDir, pbFiles[0]))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("kept notification: %v %v", info, err)
 	}
-	kept := readKeptHistoryNotifications(stateDir, time.Now())
-	if len(kept) != 1 || kept[0].notif.GetDirectPath() != "/v/t62/history" {
+	kept := keptHistoryNotificationsForTest(t, stateDir)
+	if len(kept) != 1 || kept[0].GetDirectPath() != "/v/t62/history" {
 		t.Fatalf("read back %+v", kept)
+	}
+}
+
+func TestDrainKeptHistoryLeavesNothingBehind(t *testing.T) {
+	stateDir := t.TempDir()
+	notif := &waE2E.HistorySyncNotification{DirectPath: proto.String("/v/t62/history-drain"), FileEncSHA256: []byte{1, 2, 3}}
+	if err := keepHistorySyncNotification(stateDir, "hist-1", notif); err != nil {
+		t.Fatal(err)
+	}
+	var drained int
+	drainKeptHistoryWith(
+		context.Background(),
+		stateDir,
+		func(_ context.Context, _ *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error) {
+			return &waHistorySync.HistorySync{Conversations: []*waHistorySync.Conversation{
+				historyConversation("351910000001@s.whatsapp.net", "h1"),
+			}}, nil
+		},
+		nil,
+		func(data *waHistorySync.HistorySync) {
+			drained += len(data.GetConversations())
+		},
+	)
+	if drained != 1 {
+		t.Fatalf("drained = %d, want 1", drained)
+	}
+	if kept := keptHistoryNotificationsForTest(t, stateDir); len(kept) != 0 {
+		t.Fatalf("kept history notifications left after drain: %+v", kept)
+	}
+	if leaves := auditLeaves(t, filepath.Join(stateDir, historyPendingDir)); len(leaves) != 0 {
+		t.Fatalf("history-pending leaves still exist after drain: %v", leaves)
 	}
 }
 
@@ -119,7 +191,7 @@ func TestEveryCapturePathDrainsKeptHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, starter := range []string{"func startManualPairing(", "func startNativeCapture("} {
+	for _, starter := range []string{"func startCapture("} {
 		body := string(src)
 		start := strings.Index(body, starter)
 		if start < 0 {

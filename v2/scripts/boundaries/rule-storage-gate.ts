@@ -23,7 +23,7 @@ import {
   type AddBreach,
 } from './types.ts';
 
-const IMPORT_SETTLED_METHODS = new Set(['importSettledItem']);
+const IMPORT_SETTLED_METHODS = new Set(['importSettledItem', 'inspectImportedItems']);
 const OWNER_RULE_WRITE_METHODS = new Set([
   'upsertOwnerRule',
   'deleteOwnerRule',
@@ -62,8 +62,12 @@ export function prepareRule3File(params: {
   const inMigrator = rel.startsWith('tools/migrate-v1/');
   const inMigratorRead = rel.startsWith('tools/migrate-v1/src/read/');
   const isV1ArchiveWriter = rel === 'proving-ground/archive/v1-writer.ts';
+  // The archive generator's own test opens the made-up v1 archive it wrote, read only, and never a
+  // store database (Amendment 50). One file by its path; no directory is exempted.
+  const isArchiveGeneratorTest = rel === 'proving-ground/archive/generate.test.ts';
   const inReadOnlySqlExemption =
     inMigratorRead ||
+    isArchiveGeneratorTest ||
     rel.startsWith('proving-ground/grader/test/') ||
     rel.startsWith('proving-ground/m0/'); // remove when Milestone 0's code is removed
   const inContracts = rel.startsWith('packages/memory-core/src/contracts/');
@@ -209,7 +213,7 @@ export function checkRule3AstNode(
     !ctx.isChecker &&
     matchedMethodReference(node, IMPORT_SETTLED_METHODS)
   ) {
-    add(3, rel, line, 'references importSettledItem outside tools/migrate-v1/**');
+    add(3, rel, line, 'references a mover-only store method outside tools/migrate-v1/**');
   }
 
   if (!ctx.allowOwnerRuleWrite && !ctx.isChecker) {

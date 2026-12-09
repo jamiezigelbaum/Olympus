@@ -1,4 +1,4 @@
-// Queue contract (Plan 3.2, 9, R9, P12, P14, L0 Amendment 2).
+// Queue contract (Plan 3.2, 9, R9, P12, P14, L0 Amendments 2, 43, 46).
 // Interfaces only. Implemented by lane L11 (`memory-core/src/queue/`).
 //
 // Invariants:
@@ -21,8 +21,8 @@
 
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
 import type { Limits } from '../limits.ts';
-import type { ItemFilter, ReadScope, WorkStage } from '../types.ts';
-import type { Connector } from './connector.ts';
+import type { AccountErrorCode, ItemFilter, ReadScope, WorkStage } from '../types.ts';
+import type { Connector, ConnectorContext } from './connector.ts';
 import type { CredentialStore } from './credential-store.ts';
 import type { Extractor } from './extractor.ts';
 import type { ModelRouter } from './model-provider.ts';
@@ -52,12 +52,7 @@ export type SourceFreshnessOutcome =
  * Closed reason code for a failed freshness check (never raw provider text,
  * because freshness reports can reach tool results read by a private model).
  */
-export type SourceFreshnessErrorCode =
-  | 'auth_expired'
-  | 'rate_limited'
-  | 'transient'
-  | 'item_bad'
-  | 'no_connector';
+export type SourceFreshnessErrorCode = AccountErrorCode;
 
 export interface SourceFreshnessEntry {
   readonly source: string;
@@ -107,12 +102,30 @@ export interface Queue {
   ): Promise<FreshnessReport>;
   /** Returns content-free counts across all derived queue stages and active syncs. */
   status(): Promise<QueueStatus>;
+  /**
+   * Runs `fn` with the `Connector` of the account's source and a `ConnectorContext` made by the same
+   * code as a sync's, over the same account state: the same sign-in on `http`, the same session
+   * keys through `sessionStore`, the same helper folder through `local` (L0 Amendments 46 part 5
+   * and 53).
+   * A context belongs to one unit, one sync or one call. Every door on it works only until its unit
+   * has settled and refuses after that. A unit has settled only when every door call it began has.
+   * No handle is shared between two units.
+   * A call is serialised with that account's syncs and never overlaps one.
+   * `fn` narrows the context with `isCustomSessionContext` before it calls `CustomSessionAuth`;
+   * no lane casts a context.
+   */
+  withConnector<T>(
+    account_id: string,
+    fn: (connector: Connector, ctx: ConnectorContext) => Promise<T>,
+  ): Promise<T>;
 }
 
 /**
  * Dependency injection shape for composing Queue at engine startup (no singletons).
  * `elevatedScope` must be a gate-minted ReadScope (verified via `assertMintedReadScope`).
  * Deliberately carries no `SecretScreen`: screening runs exclusively inside `Store`.
+ * The queue works out no path of its own (L0 Amendment 43, L15 must-hold 13): every path under
+ * the data folder starts from `dataDir`, and every shipped helper from `installBinDir`.
  */
 export interface QueueDeps {
   readonly store: Store;
@@ -123,6 +136,10 @@ export interface QueueDeps {
   readonly credentialStore: CredentialStore;
   readonly limits: Limits;
   readonly elevatedScope: ReadScope;
+  /** Data folder root; every path under the data folder starts from `dataDir`. */
+  readonly dataDir: string;
+  /** Directory of shipped helpers; every shipped helper starts from `installBinDir`. */
+  readonly installBinDir: string;
   /** Optional in-process Connector instances matched by `descriptor.sourceId` for scheduled and on_ask syncs. */
   readonly connectors?: readonly Connector[];
   /**

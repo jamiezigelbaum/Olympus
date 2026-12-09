@@ -1,10 +1,10 @@
-// must-hold: the reply and the restart agree — POST /v1/manage, GET /v1/status,
+// must-hold: the reply and the restart agree — POST /v1/manage, POST /v1/manage (status),
 // and POST /v1/unlock/redeem-link on a composed loopback process.
-// must-hold: no approval above the value in force — GET /v1/status and POST /v1/manage.
+// must-hold: no approval above the value in force — POST /v1/manage (status) and POST /v1/manage.
 // must-hold: a terminal reset stays done — terminal reset in a second Bun process,
 // plus the daemon's HTTP unlock routes and a restart.
-// must-hold: nothing is left — POST /v1/manage and GET /v1/status, with a data folder inventory.
-// must-hold: set_limit changes one row — POST /v1/manage and GET /v1/status after restart.
+// must-hold: nothing is left — POST /v1/manage and POST /v1/manage (status), with a data folder inventory.
+// must-hold: set_limit changes one row — POST /v1/manage and POST /v1/manage (status) after restart.
 import { spawn } from 'node:child_process';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -102,7 +102,7 @@ async function done(response: Response) {
 }
 
 async function readStatus(daemon: DaemonAddress) {
-  const result = await done(await endpoint(daemon.url, routes.status, daemon.cli));
+  const result = await done(await manage(daemon, { action: 'status' }));
   if (result.action !== 'status') throw new Error('Expected status data');
   return result.data;
 }
