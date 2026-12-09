@@ -37,7 +37,7 @@ export function fileScopeApproval(
   source: string,
   selections: readonly { key: string; state: string }[],
 ) {
-  return { ...approval(source, 1), whole_account: false, selections };
+  return { ...approval(source, 1), whole_account: true, selections };
 }
 
 const selections = fileStates.map((state, index) => ({
