@@ -19,7 +19,7 @@ async function related(store: Store, accountId: string, label: string) {
     kind: 'handle',
     value_norm: label,
     source: 'synthetic',
-    link_reason: 'synthetic fixture',
+    link_reason: 'explicit_link',
   });
   return { parent, room, folder, person, sender };
 }
@@ -56,7 +56,7 @@ storeTest(
       extract_status: 'ready',
       extract_partial: true,
       extract_model: 'original-extractor',
-      extract_error: 'Original extract note',
+      extract_error: 'unsupported',
       metadata_json: '{"fixture":"original"}',
       folder_ids: [old.folder.id],
       people: [{ person_id: old.person.id, role: 'sender' }],
@@ -90,7 +90,7 @@ storeTest(
       extract_status: 'failed',
       extract_partial: false,
       extract_model: 'replacement-extractor',
-      extract_error: 'Replacement extract note',
+      extract_error: 'failed',
       metadata_json: '{"fixture":"replacement"}',
       folder_ids: [next.folder.id],
       people: [{ person_id: next.person.id, role: 'recipient' }],

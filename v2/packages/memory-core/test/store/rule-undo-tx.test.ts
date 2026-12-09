@@ -3,6 +3,7 @@ import { strict as assert } from 'node:assert';
 import { join } from 'node:path';
 // @ts-ignore Bun built-in, with no @types/bun in this package.
 import { Database } from 'bun:sqlite';
+import { allOwnerRules } from '../../conformance/owner-rules-pages.ts';
 import { LEVEL_PRIVATE, LEVEL_SECURE } from '../../src/types.ts';
 import { account, high, message, storeTest } from './stepback-fixtures.ts';
 
@@ -26,7 +27,7 @@ storeTest('a rule and one change row are committed, restored and marked', async 
   const after = await store.upsertOwnerRule({ ...input, tier: LEVEL_SECURE, change });
   assert.equal(after.rule.id, before.rule.id);
   assert.equal((await store.getItem(high, item.item_id))?.tier, LEVEL_SECURE);
-  assert.equal((await store.listOwnerRules())[0]?.tier, LEVEL_SECURE);
+  assert.equal((await allOwnerRules(store))[0]?.tier, LEVEL_SECURE);
 
   const changes = await store.listChanges();
   assert.equal(changes.length, 1);
@@ -38,7 +39,7 @@ storeTest('a rule and one change row are committed, restored and marked', async 
 
   const now = saved.created_at + 1;
   assert.equal((await store.undoOwnerRuleChange(saved.id, now)).undone, true);
-  const restored = await store.listOwnerRules();
+  const restored = await allOwnerRules(store);
   assert.deepEqual(
     restored.map(({ id, tier }) => ({ id, tier })),
     [{ id: before.rule.id, tier: LEVEL_PRIVATE }],
@@ -73,7 +74,7 @@ storeTest('a failed change insert rolls back the rule and its effect', async (st
       }),
     /fixture change insert failed/,
   );
-  assert.deepEqual(await store.listOwnerRules(), []);
+  assert.deepEqual(await allOwnerRules(store), []);
   assert.deepEqual(await store.listChanges(), []);
   assert.equal((await store.getItem(high, item.item_id))?.tier, LEVEL_PRIVATE);
 });

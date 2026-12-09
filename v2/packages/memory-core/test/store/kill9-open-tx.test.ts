@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { allOwnerRules } from '../../conformance/owner-rules-pages.ts';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openStore } from '../../src/store/index.ts';
@@ -149,7 +150,7 @@ if (process.argv[2] === '--crash-writer') {
               (folder) => folder.folder_id === folderId && folder.name === 'Ruled folder',
             ),
           );
-          const rules = await recovered.listOwnerRules({
+          const rules = await allOwnerRules(recovered, {
             target_kind: 'folder',
             target_id: folderId,
           });

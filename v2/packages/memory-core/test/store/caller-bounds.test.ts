@@ -3,6 +3,7 @@ import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { test, withTempDir } from '../../../../testkit.ts';
 import { STORE_CONTRACT_METHODS } from '../../conformance/no-side-doors.ts';
+import { allOwnerRules } from '../../conformance/owner-rules-pages.ts';
 import { accountOriginalPath } from '../../src/account-files.ts';
 import type { Store, UpsertOwnerRuleInput } from '../../src/contracts/store.ts';
 import { openStore } from '../../src/store/index.ts';
@@ -185,13 +186,16 @@ const writes = {
     const row = await store.upsertIdentity({
       ...key,
       person_id: hub.person.id,
-      link_reason: 'fixture',
+      link_reason: 'explicit_link',
     });
     assert.equal((await store.findIdentity(key))?.id, row.id);
   },
   joinPeople: async (store, hub) => {
     const into = await store.upsertPerson({ display_name: 'Join into' });
-    assert.equal((await store.joinPeople(hub.person.id, into.id, 'fixture')).status, 'joined');
+    assert.equal(
+      (await store.joinPeople(hub.person.id, into.id, 'explicit_link')).status,
+      'joined',
+    );
     assert.equal(await store.getPersonWithIdentities(hub.person.id), null);
     assert.equal(
       (
@@ -207,7 +211,7 @@ const writes = {
       name: 'RangeError',
       message: /TOTAL_MATCHING_CAP/,
     });
-    const references = await store.listOwnerRules({ rule_kind: 'person_about' });
+    const references = await allOwnerRules(store, { rule_kind: 'person_about' });
     assert.equal(references.length, size);
     for (const reference of references)
       assert.deepEqual(JSON.parse(reference.value_json), { person_id: into.id });
@@ -220,7 +224,10 @@ const writes = {
   addPeopleExclusion: async (store, hub) => {
     const other = await store.upsertPerson({ display_name: 'Another distinct person' });
     await store.addPeopleExclusion(hub.person.id, other.id);
-    assert.equal((await store.joinPeople(hub.person.id, other.id, 'fixture')).status, 'refused');
+    assert.equal(
+      (await store.joinPeople(hub.person.id, other.id, 'explicit_link')).status,
+      'refused',
+    );
   },
   applyOwnerRuleChange: async (store, hub) => {
     const result = await store.applyOwnerRuleChange(
@@ -237,7 +244,7 @@ const writes = {
   deleteOwnerRule: async (store, hub) => {
     const ruleId = 'fanout-0';
     assert.equal((await store.deleteOwnerRule(ruleId)).deleted, true);
-    assert.deepEqual(await store.listOwnerRules({ target_id: 'old-fanout-0' }), []);
+    assert.deepEqual(await allOwnerRules(store, { target_id: 'old-fanout-0' }), []);
     assert.equal((await store.getItem(high, hub.item_id))?.tier, 0);
   },
   undoOwnerRuleChange: async (store, hub) => {
@@ -258,12 +265,12 @@ const writes = {
     await store.recordWorkFailure({
       item_id: hub.item_id,
       stage: 'embed',
-      error: 'new error',
+      error: 'internal',
       now_ms: now,
     });
     const [failure] = await store.listWorkFailures({ stage: 'embed', limit: 1 });
     assert.equal(failure?.item_id, hub.item_id);
-    assert.equal(failure?.last_error, 'new error');
+    assert.equal(failure?.last_error, 'internal');
     assert.equal(failure?.attempts, 1);
   },
   clearWorkFailure: async (store, hub) => {
@@ -431,7 +438,7 @@ const reads = {
       `fanout-${i}`,
       `about-fanout-${i}`,
     ]).flat();
-    assert.deepEqual(new Set((await s.listOwnerRules()).map(({ id }) => id)), new Set(expected));
+    assert.deepEqual(new Set((await allOwnerRules(s)).map(({ id }) => id)), new Set(expected));
   },
   getActiveIndexVersion: async (s) => {
     assert.equal(await s.getActiveIndexVersion(), indexVersion);
