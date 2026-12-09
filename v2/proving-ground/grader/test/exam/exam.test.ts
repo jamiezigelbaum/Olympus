@@ -375,27 +375,36 @@ test('wrong-proxy-missing-limits', async () => {
 });
 
 for (const populated of [false, true]) {
-  test('generator refuses an existing ' + (populated ? 'populated' : 'empty') + ' output directory', () =>
-    withTempDir('olympus-exam-gen-', async (dir) => {
-      const outDir = join(dir, 'archive');
-      mkdirSync(outDir);
-      const keepFile = join(outDir, 'keep.txt');
-      if (populated) writeFileSync(keepFile, 'do not delete\n', 'utf8');
-      assert.throws(() => generateTestArchive({ seed: 1, outDir, scale: 'small' }), /archive_out_/);
-      assert.equal(existsSync(keepFile), populated);
-    }));
+  test(
+    'generator refuses an existing ' + (populated ? 'populated' : 'empty') + ' output directory',
+    () =>
+      withTempDir('olympus-exam-gen-', async (dir) => {
+        const outDir = join(dir, 'archive');
+        mkdirSync(outDir);
+        const keepFile = join(outDir, 'keep.txt');
+        if (populated) writeFileSync(keepFile, 'do not delete\n', 'utf8');
+        assert.throws(
+          () => generateTestArchive({ seed: 1, outDir, scale: 'small' }),
+          /archive_out_/,
+        );
+        assert.equal(existsSync(keepFile), populated);
+      }),
+  );
 }
 
 for (const absolute of [false, true]) {
-  test('generator refuses a ' + (absolute ? 'missing absolute' : 'relative') + ' speech program', () =>
-    withTempDir('olympus-exam-speech-', async (dir) => {
-      const outDir = join(dir, 'archive');
-      const program = absolute ? join(dir, 'missing-speech-program') : 'say';
-      assert.throws(
-        () => generateTestArchive({ seed: 1, outDir, scale: 'small' }, program),
-        /speech|tts/i,
-      );
-    }));
+  test(
+    'generator refuses a ' + (absolute ? 'missing absolute' : 'relative') + ' speech program',
+    () =>
+      withTempDir('olympus-exam-speech-', async (dir) => {
+        const outDir = join(dir, 'archive');
+        const program = absolute ? join(dir, 'missing-speech-program') : 'say';
+        assert.throws(
+          () => generateTestArchive({ seed: 1, outDir, scale: 'small' }, program),
+          /speech|tts/i,
+        );
+      }),
+  );
 }
 
 test('generator CLI uses the supplied absolute speech program path', () =>
