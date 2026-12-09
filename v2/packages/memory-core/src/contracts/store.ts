@@ -329,10 +329,19 @@ export interface Store {
    *   returns the conversation that stays and changes only `last_item_at`, and only forward.
    *   Title, kind, parent and metadata are written only by a write that names the conversation's
    *   own id.
+   * - An empty or blank `title` never replaces a title the store holds: it means the name is not
+   *   known yet, never that it was cleared (L0 Amendment 33).
    * - Refused, nothing written: an alias equal to `external_id`; a join of two conversations of
    *   different `kind`.
    */
   upsertConversation(input: UpsertConversationInput): Promise<Conversation>;
+  /**
+   * The conversation the one resolver gives for `(accountId, externalId)` (L0 Amendment 33): an id
+   * that was ever an alias resolves to the conversation it was joined to. Reads one row, creates
+   * nothing; null when the id resolves to none. A caller finds every conversation it names but
+   * does not describe through this, never by hashing an id into a row's key.
+   */
+  findConversation(accountId: string, externalId: string): Promise<Conversation | null>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
   upsertPerson(input: UpsertPersonInput): Promise<Person>;
   /**

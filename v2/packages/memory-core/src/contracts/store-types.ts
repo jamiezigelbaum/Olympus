@@ -532,6 +532,7 @@ export interface UpsertConversationInput {
   readonly alias_external_ids?: readonly string[];
   readonly parent_conversation_id?: string | null;
   readonly kind: ConversationKind;
+  /** Empty or blank: not known yet; never replaces a stored title (L0 Amendment 33). */
   readonly title: string;
   readonly last_item_at?: number | null;
   readonly metadata_json?: string;
