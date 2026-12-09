@@ -1,15 +1,16 @@
 // Doors: approval expiry and disconnect race — Gate.manage and engine sign-in HTTP routes.
-// Doors: per-account sync, failed unlink and fresh pairing — Gate.manage.
+// Doors: per-account sync, failed unlink, successful unlink and fresh pairing — Gate.manage.
 import assert from 'node:assert/strict';
 import { expect, test } from '../../../../testkit.ts';
 import {
   callbackCode,
   connect,
-  type Fixture,
   oauthSource,
+  openSignIn,
   owner,
   pairing,
   part,
+  sessionDisplayName,
   sessionSource,
   settled,
   setupAddress,
@@ -17,30 +18,11 @@ import {
   withSources,
 } from './fixture.ts';
 
-async function registerApp(fixture: Fixture) {
-  const response = await fixture.register();
-  assert.ok(response.ok, `Engine sign-in secret route returned HTTP ${response.status}`);
-}
-
-async function openSignIn(fixture: Fixture, reply: Awaited<ReturnType<Fixture['gate']['manage']>>) {
-  const address = setupAddress(reply);
-  assert.equal(address.origin, new URL(fixture.base).origin);
-  const response = await fetch(address, { redirect: 'manual' });
-  const location = response.headers.get('location');
-  assert.ok(location, 'Engine sign-in open route did not redirect');
-  const provider = new URL(location);
-  const state = provider.searchParams.get('state');
-  assert.ok(state, 'Provider redirect is missing the callback state');
-  const cookie = response.headers.get('set-cookie')?.split(';')[0];
-  assert.ok(cookie, 'Engine sign-in open route did not set a browser cookie');
-  return { state, cookie };
-}
-
 test('must-hold: callback expires with the approval that began it', async () => {
   await withSources(async (fixture) => {
-    await registerApp(fixture);
+    expect((await fixture.register()).ok).toBe(true);
     const approved = await fixture.tap(connect(), (expiry) => fixture.setNow(expiry - 1));
-    const { state, cookie } = await openSignIn(fixture, approved.reply);
+    const { state, cookie } = await openSignIn(fixture.base, setupAddress(approved.reply));
     const params = { code: callbackCode };
     const refusal = await fixture.callback('unissued-state', params, cookie);
     fixture.credentials.writes.length = 0;
@@ -60,10 +42,10 @@ test('must-hold: callback expires with the approval that began it', async () => 
 test('must-hold: disconnect wins over a pending reconnect callback', async () => {
   await withSources(
     async (fixture) => {
-      await registerApp(fixture);
+      expect((await fixture.register()).ok).toBe(true);
       const account = await fixture.seed();
       const approved = await fixture.tap(connect(oauthSource, account.id));
-      const { state, cookie } = await openSignIn(fixture, approved.reply);
+      const { state, cookie } = await openSignIn(fixture.base, setupAddress(approved.reply));
       const params = { code: callbackCode };
       const refusal = await fixture.callback('unissued-state', params, cookie);
       const callback = fixture.callback(state, params, cookie);
@@ -150,14 +132,7 @@ test('must-hold: sync now reports the queue outcome for each account', async () 
 test('must-hold: unlink failure leaves the account connected', async () => {
   await withSources(
     async (fixture) => {
-      const account = await fixture.store.upsertAccount({
-        id: 'paired-account',
-        source: sessionSource,
-        part,
-        external_account_id: 'external-pairing',
-        display_name: 'Paired account',
-        status: 'active',
-      });
+      const account = await fixture.seedSession('active');
       const key = `${account.id}.session.session`;
       await fixture.credentials.store.set(key, fixture.session);
       const result = settled(
@@ -169,9 +144,10 @@ test('must-hold: unlink failure leaves the account connected', async () => {
       );
 
       expect(fixture.sessionCalls).toEqual(['unlink']);
+      expect(result.summary).toMatch(/not unlinked/i);
       expect(await fixture.store.getAccount(account.id)).toEqual(account);
       expect((await fixture.credentials.store.get(key))?.secret).toBe(fixture.session);
-      expect(result.summary).toMatch(/not unlinked/i);
+      expect(fixture.helperOutput).toEqual(['unlink']);
       await fixture.assertNoLeak([fixture.unlinkFailure], result);
     },
     { failUnlink: true },
@@ -181,12 +157,35 @@ test('must-hold: unlink failure leaves the account connected', async () => {
 test('must-hold: fresh pairing reaches the connector helper without a passkey', async () => {
   await withSources(
     async (fixture) => {
-      const { reply } = await fixture.tap(connect(sessionSource));
+      const unpaired = await fixture.seedSession('auth_error');
+      const { reply } = await fixture.tap(connect(sessionSource, unpaired.id));
       expect(fixture.helperOutput).toEqual(['pair']);
       expect(step(reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
-      expect(await fixture.store.listAccounts()).toEqual([]);
+      expect(await fixture.store.listAccounts()).toEqual([unpaired]);
       expect(fixture.credentials.writes).toEqual([]);
     },
     { runPair: true },
   );
+});
+
+test('must-hold: session disconnect gives the fixed remove-device instruction', async () => {
+  await withSources(async (fixture) => {
+    const account = await fixture.seedSession('active');
+    await fixture.credentials.store.set(`${account.id}.session.session`, fixture.session);
+    const result = settled(
+      await fixture.gate.manage(owner, {
+        action: 'setup',
+        op: 'disconnect_source',
+        account_id: account.id,
+      }),
+    );
+
+    expect(result.summary).toBe(
+      `Disconnected ${sessionDisplayName} here, held items stay searchable, and if the app still ` +
+        'lists this device, remove it there.',
+    );
+    expect(fixture.helperOutput).toEqual(['unlink']);
+    expect(await fixture.credentials.store.listKeys(account.id)).toEqual([]);
+    expect((await fixture.store.getAccount(account.id))?.status).toBe('paused');
+  });
 });

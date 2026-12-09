@@ -1,11 +1,12 @@
-// Doors: (a), (c), (d), (e), (g) Gate.manage; (b) Gate.manage and callback HTTP;
-// (h) CLI process and secret HTTP; (i), (j) callback HTTP after Gate.manage.
+// Doors: (a), (c), (d), (e), (g) Gate.manage; (b) Gate.manage and sign-in open/callback HTTP;
+// (h) CLI process and secret HTTP; (i), (j) sign-in open/callback HTTP after Gate.manage.
 // (f), (k) inspect the owned source tree. Round two CLI error case: CLI process and secret HTTP.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test, withTempDir } from '../../../../testkit.ts';
+import { ENGINE_V1_ROUTES } from '../../src/engine/api-types.ts';
 import { surfaceTokenPath } from '../../src/install-defaults.ts';
 import { createPrivateReadScope } from '../../../memory-core/src/index.ts';
 import {
@@ -16,9 +17,9 @@ import {
   connect,
   limits,
   oauthSource,
+  openSignIn,
   owner,
   pairing,
-  part,
   refresh,
   sessionSource,
   settled,
@@ -26,12 +27,6 @@ import {
   step,
   withSources,
 } from './fixture.ts';
-
-function state(address: URL): string {
-  const value = address.searchParams.get('state');
-  if (!value) throw new Error('Sign-in address did not carry a state');
-  return value;
-}
 
 function credentialsFor(id: string) {
   return {
@@ -47,7 +42,12 @@ test('must-hold: connect without owner approval writes nothing', async () => {
     f.credentials.writes.length = 0;
     const operation = connect();
     const guest = { ...owner, turn: { ...owner.turn!, sender_is_owner: false } };
-    await assert.rejects(f.gate.manage(guest, operation), { code: 'forbidden' });
+    const denied = settled(await f.gate.manage(guest, operation));
+    expect(denied.approval_required).toBeUndefined();
+    expect(step(denied)).toBeUndefined();
+    expect(await f.store.listAccounts()).toEqual([]);
+    expect(f.credentials.writes).toEqual([]);
+    expect(f.requests).toEqual([]);
     const waiting = settled(await f.gate.manage(owner, operation));
     const approvalId = waiting.approval_required?.approval_id;
     assert.ok(approvalId, 'Expected an approval prompt');
@@ -67,17 +67,30 @@ test('must-hold: OAuth connect confines sign-in to declared hosts and credential
     const address = setupAddress(reply);
     const auth = f.oauth.descriptor.auth;
     if (auth.kind !== 'oauth2') throw new Error('Expected the OAuth fixture');
-    expect(address.origin + address.pathname).toBe(auth.authUrl);
-    expect(address.searchParams.get('scope')).toBe(auth.scopes.join(' '));
-    expect(address.searchParams.get('code_challenge')).toBeTruthy();
-    expect(address.searchParams.get('code_challenge_method')).toBe('S256');
-    expect(address.searchParams.get('redirect_uri')).toBe(f.base + '/v1/sign-in/callback');
+    const opened = await openSignIn(f.base, address);
+    expect([...address.searchParams.keys()]).toEqual(['token']);
+    expect(address.searchParams.get('token')).toBeTruthy();
+    expect(opened.provider.origin + opened.provider.pathname).toBe(auth.authUrl);
+    expect(opened.provider.searchParams.get('scope')).toBe(auth.scopes.join(' '));
+    const challenge = opened.provider.searchParams.get('code_challenge');
+    assert.ok(challenge, 'Provider redirect is missing the PKCE challenge');
+    expect(opened.provider.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(opened.provider.searchParams.get('redirect_uri')).toBe(
+      f.base + ENGINE_V1_ROUTES.signInCallback,
+    );
+    const refusal = await f.callback('unissued-state', { code: callbackCode }, opened.cookie);
+    const replay = await fetch(address, { redirect: 'manual' });
+    expect(replay.status).toBe(refusal.status);
+    expect(replay.headers.get('location')).toBeNull();
+    expect(replay.headers.get('set-cookie')).toBeNull();
+    expect(await replay.text()).toBe(refusal.text);
+    expect(await f.callback(opened.state)).toEqual(refusal);
     expect(await f.store.listAccounts()).toEqual([]);
     expect(f.credentials.writes).toEqual([]);
     expect(f.requests).toEqual([]);
-    await fetch(address);
-    const callback = await f.callback(state(address));
-    expect(callback.status).toBe(200);
+    await fetch(opened.provider);
+    const callback = await f.callback(opened.state, { code: callbackCode }, opened.cookie);
+    expect(callback.text).not.toBe(refusal.text);
     const accounts = await f.store.listAccounts();
     expect(accounts).toHaveLength(1);
     const account = accounts[0]!;
@@ -85,49 +98,62 @@ test('must-hold: OAuth connect confines sign-in to declared hosts and credential
     const keys = credentialsFor(account.id);
     expect((await f.credentials.store.get(keys.access))?.secret).toBe(access);
     expect((await f.credentials.store.get(keys.refresh))?.secret).toBe(refresh);
+    expect((await f.credentials.store.get(keys.app))?.secret).toBe(clientSecret);
     expect(new Set(f.credentials.writes)).toEqual(new Set(Object.values(keys)));
     expect(f.requests.map(({ path }) => path)).toEqual(['/authorize', '/token']);
     expect(new URLSearchParams(f.requests[1]!.body).get('code')).toBe(callbackCode);
+    const encodedApp = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+    expect(f.requests[1]?.authorization).toBe(`Basic ${encodedApp}`);
     const writes = [...f.credentials.writes];
     const redirect = await f.tap(connect());
-    const redirectState = state(setupAddress(redirect.reply));
-    const stopped = await f.callback(redirectState, { code: 'redirect-me' });
+    const redirectOpen = await openSignIn(f.base, setupAddress(redirect.reply));
+    const stopped = await f.callback(
+      redirectOpen.state,
+      { code: 'redirect-me' },
+      redirectOpen.cookie,
+    );
+    expect(stopped).toEqual(refusal);
     expect(f.undeclaredRequests).toEqual([]);
     expect(f.credentials.writes).toEqual(writes);
     expect(await f.store.listAccounts()).toHaveLength(1);
-    await f.assertNoLeak([access, refresh, clientSecret], reply, callback, stopped, accounts);
+    const cookieValue = opened.cookie.slice(opened.cookie.indexOf('=') + 1);
+    await f.assertNoLeak(
+      [access, refresh, clientId, clientSecret, opened.state, challenge, cookieValue],
+      reply,
+      redirect.reply,
+      callback,
+      refusal,
+      stopped,
+      accounts,
+    );
   });
 });
 
 test('must-hold: custom pairing stores the session through the connector session store', async () => {
   await withSources(async (f) => {
-    const reply = await f.tap(connect(sessionSource));
-    expect(step(reply.reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
-    expect(JSON.stringify(settled(reply.reply).detail ?? {})).not.toContain(pairing);
-    expect(f.sessionCalls[0]).toBe('begin');
+    const initial = await f.tap(connect(sessionSource));
+    expect(step(initial.reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
     expect(await f.store.listAccounts()).toEqual([]);
     expect(f.credentials.writes).toEqual([]);
 
-    // A reconnect has a known account folder in which the stand-in bridge can hand over status.
-    const known = await f.store.upsertAccount({
-      id: 'fixture-chat-account',
-      source: sessionSource,
-      part,
-      external_account_id: 'paired-account',
-      display_name: 'Fixture chat',
-      status: 'auth_error',
-    });
-    const reconnect = await f.tap(connect(sessionSource, known.id));
-    expect(step(reconnect.reply)?.kind).toBe('show_code');
+    const known = await f.seedSession('auth_error');
+    const operation = connect(sessionSource, known.id);
+    const reply = await f.tap(operation);
+    expect(step(reply.reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
+    expect(JSON.stringify(settled(reply.reply).detail ?? {})).not.toContain(pairing);
+    expect(f.sessionCalls).toEqual(['begin', 'begin']);
+    expect(await f.store.listAccounts()).toEqual([known]);
+    expect(f.credentials.writes).toEqual([]);
+
     await f.plantHandover(known.id);
-    const finished = await f.gate.manage(owner, connect(sessionSource, known.id));
+    const finished = await f.gate.manage(owner, operation);
     expect(step(finished)).toEqual({ kind: 'done' });
     expect(f.sessionCalls).toContain('complete');
     expect(f.sessionCalls).toContain('validate');
     const key = `${known.id}.session.session`;
     expect(f.credentials.writes).toEqual([key]);
     expect((await f.credentials.store.get(key))?.secret).toBe(f.session);
-    await f.assertNoLeak([f.session], reply.reply, reconnect.reply, finished);
+    await f.assertNoLeak([f.session], initial.reply, reply.reply, finished);
   });
 });
 
@@ -338,21 +364,25 @@ test('must-hold: callback state is approved, single-use and expires with the app
     f.credentials.writes.length = 0;
     const unknown = await f.callback('unissued-state');
     const old = await f.tap(connect());
+    const inactive = await openSignIn(f.base, setupAddress(old.reply));
     f.expire(old.expires);
-    expect(await f.callback(state(setupAddress(old.reply)))).toEqual(unknown);
+    expect(await f.callback(inactive.state, { code: callbackCode }, inactive.cookie)).toEqual(
+      unknown,
+    );
     expect(f.requests).toEqual([]);
     expect(f.credentials.writes).toEqual([]);
     expect(await f.store.listAccounts()).toEqual([]);
 
     const good = await f.tap(connect());
-    const chosen = state(setupAddress(good.reply));
-    const arrivals = await Promise.all([f.callback(chosen), f.callback(chosen)]);
+    const chosen = await openSignIn(f.base, setupAddress(good.reply));
+    const arrive = () => f.callback(chosen.state, { code: callbackCode }, chosen.cookie);
+    const arrivals = await Promise.all([arrive(), arrive()]);
     expect(arrivals.filter((page) => page.text === unknown.text)).toEqual([unknown]);
     expect(arrivals.filter((page) => page.text !== unknown.text)).toHaveLength(1);
     expect(f.requests.map(({ path }) => path)).toEqual(['/token']);
     expect(await f.store.listAccounts()).toHaveLength(1);
     const writes = [...f.credentials.writes];
-    expect(await f.callback(chosen)).toEqual(unknown);
+    expect(await arrive()).toEqual(unknown);
     expect(f.requests).toHaveLength(1);
     expect(f.credentials.writes).toEqual(writes);
   });
@@ -362,17 +392,21 @@ test('must-hold: callback replies and logs contain no query values', async () =>
   await withSources(async (f) => {
     expect((await f.register()).ok).toBe(true);
     const success = await f.tap(connect());
-    const approvedState = state(setupAddress(success.reply));
-    const ok = await f.callback(approvedState);
+    const opened = await openSignIn(f.base, setupAddress(success.reply));
+    const ok = await f.callback(opened.state, { code: callbackCode }, opened.cookie);
     const rejected = await f.tap(connect());
-    const rejectedState = state(setupAddress(rejected.reply));
+    const deniedOpen = await openSignIn(f.base, setupAddress(rejected.reply));
     const error = 'synthetic-provider-error-query';
     const errorDescription = 'synthetic-provider-error-description-query';
-    const bad = await f.callback(rejectedState, { error, error_description: errorDescription });
+    const bad = await f.callback(deniedOpen.state, { error }, deniedOpen.cookie);
     const unknown = 'synthetic-unissued-query-state';
-    const denied = await f.callback(unknown);
+    const denied = await f.callback(
+      unknown,
+      { error, error_description: errorDescription },
+      deniedOpen.cookie,
+    );
     await f.assertNoLeak(
-      [approvedState, rejectedState, callbackCode, error, errorDescription, unknown],
+      [opened.state, deniedOpen.state, callbackCode, error, errorDescription, unknown],
       ok,
       bad,
       denied,
@@ -384,7 +418,11 @@ test('must-hold: callback replies and logs contain no query values', async () =>
 test('must-hold: source operations take callback addresses and paths from composition', async () => {
   const violations = [];
   for (const { file, text } of await sourceFiles()) {
-    if (/https?:\/\/|\/v1\/sign-in\/callback|\blocalhost\b|\b127\.0\.0\.1\b|\[::1\]/i.test(text)) {
+    if (
+      /https?:\/\/|\/v1\/sign-in\/(?:callback|open)|\blocalhost\b|\b127\.0\.0\.1\b|\[::1\]/i.test(
+        text,
+      )
+    ) {
       violations.push(file);
     }
   }
