@@ -1,18 +1,34 @@
 import { strict as assert } from 'node:assert';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { test, withTempDir } from '../../../../testkit.ts';
-import type { Store, UpsertItemInput, UpsertOwnerRuleInput } from '../../src/contracts/store.ts';
+import { SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
+import type {
+  ImportKeptByRule,
+  Store,
+  UpsertItemInput,
+  UpsertOwnerRuleInput,
+} from '../../src/contracts/store.ts';
 import { openDatabase, type SqliteDatabase } from '../../src/store/driver.ts';
 import { openStore } from '../../src/store/index.ts';
 import { walkResolvedCandidates, type ResolvedItemRow } from '../../src/store/rule-resolver.ts';
-import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE, type Level } from '../../src/types.ts';
+import {
+  LEVEL_PRIVATE,
+  LEVEL_SECRET,
+  LEVEL_SECURE,
+  type Level,
+  type OwnerRule,
+} from '../../src/types.ts';
 import { resolverInputWrites } from './resolver-input-writes.ts';
 import {
   drawSequence,
   folderFixture,
   generatedWrites,
   generatorNames,
+  type ImportDraw,
+  importDrawBatches,
   type Operation,
+  prepareImportDraw,
   propertyFixture,
 } from './resolver-property-draws.ts';
 import { account, chat, deps, high, low, message, storeTest } from './stepback-fixtures.ts';
@@ -379,3 +395,267 @@ test('every generated resolver-input write leaves levels, explanations and scope
     );
   }
 });
+
+function ownerRules(db: SqliteDatabase) {
+  return db
+    .prepare('SELECT * FROM owner_rules ORDER BY id')
+    .all<OwnerRule>(deps.limits.STORE_PAGE_ROWS);
+}
+
+function storedClassification(db: SqliteDatabase, itemId: string) {
+  return db
+    .prepare('SELECT tier, tier_source FROM items WHERE id = ?')
+    .get<Pick<StoredRow, 'tier' | 'tier_source'>>(itemId);
+}
+
+function resolveFresh(db: SqliteDatabase, itemId: string) {
+  let answer: ResolvedItemRow | undefined;
+  walkResolvedCandidates(
+    db,
+    deps.limits,
+    'items.id = ?',
+    [itemId],
+    'property_resolve_one',
+    (rows) => {
+      [answer] = rows;
+    },
+  );
+  return answer;
+}
+
+function counterfactual(draw: ImportDraw, rule: OwnerRule | null) {
+  const hasVerdict = draw.settled_tier_source === 'judge';
+  const base = hasVerdict ? draw.settled_tier : LEVEL_SECURE;
+  // Each draw has at most one owner rule. Only a parent's rule is upward-only.
+  const deciding =
+    draw.rule?.placement === 'parent-item' &&
+    (draw.rule.tier < base || (draw.rule.tier === base && hasVerdict))
+      ? null
+      : rule;
+  return { deciding, tier: deciding?.tier ?? base };
+}
+
+for (const { settled_tier, settled_tier_source, draws } of importDrawBatches) {
+  storeTest(
+    `A58: settled ${settled_tier}/${settled_tier_source} imports agree with the resolver and write exactly the needed rule`,
+    async (store, dir) => {
+      const db = await openDatabase(join(dir, 'olympus.db'), { ...deps, readonly: true });
+      const failures = new Map<string, object>();
+      let neededCount = 0;
+      let writtenCount = 0;
+      try {
+        const { input: sentinel } = await prepareImportDraw(
+          store,
+          { settled_tier, settled_tier_source, rule: null },
+          'existing-secret',
+        );
+        const secret = await store.upsertItem({ ...sentinel, body_text: SCRIPTED_SECRET_CANARY });
+        const secretBefore = storedClassification(db, secret.item_id);
+        assert.equal(secretBefore?.tier, LEVEL_SECRET);
+        for (const [index, draw] of draws.entries()) {
+          const { input, existingRule } = await prepareImportDraw(store, draw, `matrix-${index}`);
+          const before = ownerRules(db);
+          const receipt = await store.importSettledItem(input);
+          const after = ownerRules(db);
+          const previous = new Map(before.map((rule) => [rule.id, rule]));
+          const changed = after.filter((rule) => !isDeepStrictEqual(rule, previous.get(rule.id)));
+          const currentIds = new Set(after.map((rule) => rule.id));
+          const removed = before.filter((old) => !currentIds.has(old.id));
+          const row = storedClassification(db, receipt.item_id);
+          const fresh = resolveFresh(db, receipt.item_id);
+          const explanation = await store.explainItemLevel(high, receipt.item_id);
+          const check = (property: string, actual: unknown, expected: unknown) => {
+            if (!isDeepStrictEqual(actual, expected) && !failures.has(property)) {
+              failures.set(property, { draw, actual, expected });
+            }
+          };
+          check(
+            'existing Secret remains unchanged',
+            storedClassification(db, secret.item_id),
+            secretBefore,
+          );
+          const { deciding, tier } = counterfactual(draw, existingRule);
+          const ownerDecision = ['manual', 'owner_rule'].includes(input.settled_tier_source);
+          const terminal = input.settled_tier === LEVEL_SECRET || tier === LEVEL_SECRET;
+          let expectedReceipt: ImportKeptByRule | null = null;
+          if (!terminal) {
+            if (tier < input.settled_tier && deciding) {
+              expectedReceipt = { reason: 'would_lower', rule_id: deciding.id };
+            } else if (ownerDecision && !deciding) {
+              expectedReceipt = { reason: 'no_deciding_rule' };
+            }
+          }
+
+          check(
+            'P2 stored level is at least the settled level',
+            (row?.tier ?? -1) >= input.settled_tier,
+            true,
+          );
+          if (terminal) {
+            // The resolver and the explanation both omit ended Secret rows.
+            check('Secret level', row?.tier, LEVEL_SECRET);
+            check('Secret omitted by resolver', fresh, undefined);
+            check('Secret explanation', explanation, null);
+            check('Secret scoped read', await store.getItem(high, receipt.item_id), null);
+          } else {
+            check('P1 fresh resolver found the live item', Boolean(fresh), true);
+            const expectedSource =
+              expectedReceipt || (deciding && draw.rule?.placement === 'item')
+                ? 'manual'
+                : deciding
+                  ? 'owner_rule'
+                  : input.settled_tier_source === 'judge'
+                    ? 'judge'
+                    : 'pending';
+            check('classification with the expected rule', row, {
+              tier: expectedReceipt ? input.settled_tier : tier,
+              tier_source: expectedSource,
+            });
+            check('P1 stored classification', row, {
+              tier: fresh?.eff_tier,
+              tier_source: fresh?.eff_source,
+            });
+            check(
+              'P1 explanation',
+              {
+                tier: explanation?.tier,
+                tier_source: explanation?.tier_source,
+                rule_id: explanation ? (explanation.rule?.id ?? null) : undefined,
+              },
+              {
+                tier: fresh?.eff_tier,
+                tier_source: fresh?.eff_source,
+                rule_id: fresh?.eff_rule_id,
+              },
+            );
+            if (ownerDecision) {
+              check(
+                'P3 a rule decides the owner settlement',
+                (explanation?.rule?.tier ?? -1) >= input.settled_tier,
+                true,
+              );
+            }
+            check(
+              'deciding rule after import',
+              explanation?.rule?.id ?? null,
+              expectedReceipt ? (changed[0]?.id ?? null) : (deciding?.id ?? null),
+            );
+          }
+
+          neededCount += Number(expectedReceipt !== null);
+          writtenCount += changed.length;
+          check(
+            'owner rule rows removed',
+            removed.map(({ id }) => id),
+            [],
+          );
+          check(
+            'written rules',
+            changed.map(({ target_kind, target_id, rule_kind, tier, source_origin }) => ({
+              target_kind,
+              target_id,
+              rule_kind,
+              tier,
+              source_origin,
+            })),
+            expectedReceipt
+              ? [
+                  {
+                    target_kind: 'item',
+                    target_id: receipt.item_id,
+                    rule_kind: 'tier',
+                    tier: input.settled_tier,
+                    source_origin: 'migrator',
+                  },
+                ]
+              : [],
+          );
+          check('kept_by_rule matches the counterfactual', receipt.kept_by_rule, expectedReceipt);
+          check(
+            'kept_by_rule is present exactly for a rule write',
+            receipt.kept_by_rule != null,
+            changed.length > 0,
+          );
+        }
+        const details = [...failures].map(([property, failure]) => {
+          const draw = JSON.stringify(failure, (_key, value) =>
+            value === undefined ? '<undefined>' : value,
+          );
+          return `${property}: ${draw}`;
+        });
+        assert.equal(
+          failures.size,
+          0,
+          [
+            `rules needed ${neededCount}, written ${writtenCount}; shrunk draws (one import each)`,
+            ...details,
+          ].join('\n'),
+        );
+        assert.equal(writtenCount, neededCount);
+      } finally {
+        db.close();
+      }
+    },
+  );
+}
+
+for (const order of ['rule first', 'import first']) {
+  for (const tier of [LEVEL_PRIVATE, LEVEL_SECURE]) {
+    storeTest(
+      `A58: carried item rule at ${tier}, ${order}, leaves one deciding row`,
+      async (store, dir) => {
+        const draw = {
+          settled_tier: LEVEL_PRIVATE,
+          settled_tier_source: 'manual',
+          rule: null,
+        } as const;
+        const { input } = await prepareImportDraw(store, draw, 'carried');
+        const setCarriedRule = (target_id: string) =>
+          store.upsertOwnerRule({
+            target_kind: 'item',
+            target_id,
+            rule_kind: 'tier',
+            tier,
+            source_origin: 'migrator',
+            value_json: JSON.stringify({ fixture: 'carried' }),
+          });
+        const db = await openDatabase(join(dir, 'olympus.db'), { ...deps, readonly: true });
+        try {
+          const { item_id } = await store.upsertItem(input);
+          const firstRule = order === 'rule first' ? (await setCarriedRule(item_id)).rule : null;
+          const receipt = await store.importSettledItem(input);
+          const afterImport = ownerRules(db);
+          const earlier = firstRule ?? afterImport[0];
+          const carried = firstRule ?? (await setCarriedRule(item_id)).rule;
+          const fresh = resolveFresh(db, item_id);
+          assert.deepEqual(
+            {
+              receipt: receipt.kept_by_rule,
+              afterImport: afterImport.length,
+              rows: ownerRules(db),
+              sameRow: earlier?.id === carried.id,
+              stored: storedClassification(db, item_id),
+              fresh: fresh && {
+                tier: fresh.eff_tier,
+                tier_source: fresh.eff_source,
+                rule: fresh.eff_rule_id,
+              },
+              explanation: (await store.explainItemLevel(high, item_id))?.rule,
+            },
+            {
+              receipt: firstRule ? null : { reason: 'no_deciding_rule' },
+              afterImport: 1,
+              rows: [carried],
+              sameRow: true,
+              stored: { tier, tier_source: 'manual' },
+              fresh: { tier, tier_source: 'manual', rule: carried.id },
+              explanation: carried,
+            },
+          );
+        } finally {
+          db.close();
+        }
+      },
+    );
+  }
+}

@@ -1,8 +1,19 @@
 // A real store fixture and one generator for each write that changes a resolver input.
 import { strict as assert } from 'node:assert';
 import { SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
-import type { Store, UpsertOwnerRuleInput } from '../../src/contracts/store.ts';
-import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE, type Level } from '../../src/types.ts';
+import type {
+  ImportSettledItemInput,
+  Store,
+  UpsertItemInput,
+  UpsertOwnerRuleInput,
+} from '../../src/contracts/store.ts';
+import {
+  LEVEL_PRIVATE,
+  LEVEL_SECRET,
+  LEVEL_SECURE,
+  type Level,
+  type OwnerRule,
+} from '../../src/types.ts';
 import type { ResolverInputWrite } from './resolver-input-writes.ts';
 import { account, chat, message } from './stepback-fixtures.ts';
 
@@ -150,21 +161,10 @@ export const generatedWrites = {
       body_text: `Synthetic extraction ${draw}`,
       body_hash: `extract-${draw}`,
     }),
-  importSettledItem: async (store, f, draw) => {
-    const owner = (await store.getAccount(secondAccount.id)) ?? f.owner;
-    const hash = `import-hash-${draw}`;
-    return store.importSettledItem({
-      account_id: owner.id,
-      source: owner.source,
-      external_id: `import-${draw}`,
-      media_kind: 'text',
-      extract_status: 'ready',
-      body_text: `Synthetic import ${draw}`,
-      body_hash: hash,
-      settled_tier: LEVEL_PRIVATE,
-      settled_tier_source: 'judge',
-      judged_hash: hash,
-    });
+  importSettledItem: async (store, _f, draw) => {
+    const picked = importDraws[draw % importDraws.length]!;
+    const { input } = await prepareImportDraw(store, picked, `sequence-${draw}`);
+    return store.importSettledItem(input);
   },
   upsertAccount: (store) => store.upsertAccount(secondAccount),
   upsertConversation: (store, f, draw) =>
@@ -223,4 +223,146 @@ export function drawSequence(seed: number): Operation[] {
     sequence.push({ write: generatorNames[draw() % generatorNames.length]!, draw: draw() });
   }
   return sequence;
+}
+
+const levels = [LEVEL_PRIVATE, LEVEL_SECURE, LEVEL_SECRET] as const;
+const placements = [
+  'source',
+  'account',
+  'conversation',
+  'conversation-ancestor',
+  'folder',
+  'folder-parent',
+  'folder-grandparent',
+  'label',
+  'tag',
+  'notebook',
+  'person',
+  'item',
+  'parent-item',
+] as const;
+type Placement = (typeof placements)[number];
+
+export type ImportDraw = Pick<ImportSettledItemInput, 'settled_tier' | 'settled_tier_source'> & {
+  rule: { placement: Placement; tier: Level } | null;
+};
+
+const rules: ImportDraw['rule'][] = [
+  null,
+  ...placements.flatMap((placement) => levels.map((tier) => ({ placement, tier }))),
+];
+export const importDrawBatches = levels.flatMap((settled_tier) =>
+  (['judge', 'manual', 'owner_rule', 'pending', 'secret_screen'] as const)
+    .filter((source) => source !== 'secret_screen' || settled_tier === LEVEL_SECRET)
+    .map((settled_tier_source) => ({
+      settled_tier,
+      settled_tier_source,
+      draws: rules.map((rule) => ({ settled_tier, settled_tier_source, rule })),
+    })),
+);
+const importDraws = importDrawBatches.flatMap(({ draws }) => draws);
+
+async function prepareRuleTarget(
+  store: Store,
+  placement: Placement,
+  input: UpsertItemInput,
+): Promise<{
+  target: [UpsertOwnerRuleInput['target_kind'], string];
+  fields?: Partial<UpsertItemInput>;
+}> {
+  const accountId = input.account_id;
+  switch (placement) {
+    case 'source':
+      return { target: ['source', input.source] };
+    case 'account':
+      return { target: ['account', accountId] };
+    case 'conversation':
+    case 'conversation-ancestor': {
+      const room = await chat(store, accountId, 'room');
+      const leaf =
+        placement === 'conversation'
+          ? room
+          : await store.upsertConversation({
+              account_id: accountId,
+              external_id: 'thread',
+              kind: 'thread',
+              title: 'Synthetic thread',
+              parent_conversation_id: room.id,
+            });
+      return { target: ['conversation', room.id], fields: { conversation_id: leaf.id } };
+    }
+    case 'folder':
+    case 'folder-parent':
+    case 'folder-grandparent':
+    case 'tag':
+    case 'label':
+    case 'notebook': {
+      const kind =
+        placement === 'folder-parent' || placement === 'folder-grandparent' ? 'folder' : placement;
+      const folder = (key: string, parent?: string) =>
+        store.upsertFolder({
+          account_id: accountId,
+          external_id: key,
+          grouping_kind: kind,
+          name: key,
+          parent_folder_id: parent,
+        });
+      const root = await folder('root');
+      let leaf = root;
+      if (placement === 'folder-parent' || placement === 'folder-grandparent') {
+        leaf = await folder('branch', root.id);
+      }
+      if (placement === 'folder-grandparent') leaf = await folder('leaf', leaf.id);
+      return { target: [kind, root.id], fields: { folder_ids: [leaf.id] } };
+    }
+    case 'person': {
+      const person = await store.upsertPerson({ display_name: 'Synthetic sender' });
+      const sender = await store.upsertIdentity({
+        kind: 'handle',
+        value_norm: `sender-${accountId}`,
+        source: input.source,
+        person_id: person.id,
+        link_reason: 'explicit_link',
+      });
+      return { target: ['person', person.id], fields: { sender_identity_id: sender.id } };
+    }
+    case 'item': {
+      const item = await store.upsertItem(input);
+      return { target: ['item', item.item_id] };
+    }
+    case 'parent-item': {
+      const parent = await store.upsertItem({ ...input, external_id: 'attachment-parent' });
+      return { target: ['item', parent.item_id], fields: { parent_item_id: parent.item_id } };
+    }
+  }
+}
+
+export async function prepareImportDraw(store: Store, draw: ImportDraw, key: string) {
+  // A separate account and source keep one draw's rules from affecting any other draw.
+  const source = `synthetic-import-${key}`;
+  const owner = await store.upsertAccount({
+    source,
+    external_account_id: key,
+    display_name: 'Synthetic import account',
+  });
+  const hash = `import-hash-${key}`;
+  let input: ImportSettledItemInput = {
+    account_id: owner.id,
+    source,
+    external_id: 'import-item',
+    media_kind: 'text',
+    extract_status: 'ready',
+    body_text: 'Synthetic imported text',
+    body_hash: hash,
+    settled_tier: draw.settled_tier,
+    settled_tier_source: draw.settled_tier_source,
+    ...(draw.settled_tier_source === 'judge' && { judged_hash: hash }),
+  };
+  let existingRule: OwnerRule | null = null;
+  if (draw.rule) {
+    const { target, fields } = await prepareRuleTarget(store, draw.rule.placement, input);
+    input = { ...input, ...fields };
+    ({ rule: existingRule } = await store.upsertOwnerRule(tierRule(...target, draw.rule.tier)));
+  }
+  return { input, existingRule };
 }
