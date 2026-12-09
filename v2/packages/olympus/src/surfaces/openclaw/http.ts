@@ -46,10 +46,16 @@ export const REFUSAL_MESSAGES: Readonly<Record<ApiErrorCode, string>> = {
 };
 
 export type ApprovalDecisionAction = 'approve' | 'deny';
+export type ApprovalDecisionFailureKind = ApiErrorCode | 'unconfirmed_decision';
+
+const DECISION_FAILURE_MESSAGES: Readonly<Record<ApprovalDecisionFailureKind, string>> = {
+  ...REFUSAL_MESSAGES,
+  unconfirmed_decision: 'The Olympus engine did not confirm the requested approval state.',
+};
 
 export interface FailedApprovalDecision {
   readonly decision: ApprovalDecisionAction;
-  readonly kind: ApiErrorCode;
+  readonly kind: ApprovalDecisionFailureKind;
 }
 
 const DECISION_NOUN: Readonly<Record<ApprovalDecisionAction, string>> = {
@@ -66,7 +72,7 @@ export function classifyRefusalKind(err: unknown): ApiErrorCode {
 export function formatDecisionFailureNotice(failure: FailedApprovalDecision): string {
   return (
     `The owner's ${DECISION_NOUN[failure.decision]} decision was not recorded by Olympus; ` +
-    `the item is still waiting under Needs you. ${REFUSAL_MESSAGES[failure.kind]}`
+    `the item is still waiting under Needs you. ${DECISION_FAILURE_MESSAGES[failure.kind]}`
   );
 }
 

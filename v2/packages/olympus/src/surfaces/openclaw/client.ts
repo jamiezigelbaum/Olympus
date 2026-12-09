@@ -10,6 +10,7 @@ import type {
   SearchInput,
   SearchResult,
   SurfaceApprovalCheck,
+  SurfaceApprovalDecisionResult,
   SurfaceClient,
   SurfaceDeliveryAckInput,
   SurfaceHealth,
@@ -21,7 +22,6 @@ import {
   type ApprovalCheckRequest,
   type ApprovalCheckResponse,
   type DecideApprovalRequest,
-  type DecideApprovalResponse,
   type DeliveryAckRequest,
   type DeliveryAckResponse,
   type EngineReadResult,
@@ -36,6 +36,7 @@ import {
   ENGINE_UNAVAILABLE_MESSAGE,
   EngineApiError,
   EngineUnavailableError,
+  REFUSAL_MESSAGES,
   resolveLoopbackBaseUrl,
   transportJson,
   type TransportCallOptions,
@@ -56,9 +57,50 @@ export {
   resolveLoopbackBaseUrl,
   resolveTransportOptions,
   type ApprovalDecisionAction,
+  type ApprovalDecisionFailureKind,
   type FailedApprovalDecision,
   type ResolvedInstallEndpoint,
 } from './http.ts';
+
+const APPROVAL_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'approved',
+  'denied',
+  'expired',
+]);
+
+function parseApprovalDecision(res: unknown): SurfaceApprovalDecisionResult {
+  const approval =
+    res && typeof res === 'object' && !Array.isArray(res)
+      ? (res as Record<string, unknown>).approval
+      : undefined;
+  if (!approval || typeof approval !== 'object' || Array.isArray(approval)) {
+    throw new EngineApiError({
+      code: 'internal_error',
+      status: 200,
+      message: REFUSAL_MESSAGES.internal_error,
+    });
+  }
+  const record = approval as Record<string, unknown>;
+  const approvalId = record.approval_id;
+  const status = record.status;
+  if (
+    typeof approvalId !== 'string' ||
+    approvalId.length === 0 ||
+    typeof status !== 'string' ||
+    !APPROVAL_STATUSES.has(status)
+  ) {
+    throw new EngineApiError({
+      code: 'internal_error',
+      status: 200,
+      message: REFUSAL_MESSAGES.internal_error,
+    });
+  }
+  return {
+    approval_id: approvalId,
+    status: status as SurfaceApprovalDecisionResult['status'],
+  };
+}
 
 export function stripDirectSendHandoff(result: EngineReadResult): ReadResult {
   if (!('direct_send_handoff' in result)) return result;
@@ -167,8 +209,8 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
         encodeURIComponent(input.approval_id),
       );
       const body: DecideApprovalRequest = { decision: input.decision, channel: input.channel };
-      const res = await transportJson<DecideApprovalResponse>(wire, 'POST', path, body);
-      return { approval_id: res.approval.approval_id, status: res.approval.status };
+      const res = await transportJson<unknown>(wire, 'POST', path, body);
+      return parseApprovalDecision(res);
     },
     async acknowledgeDirectSend(input) {
       const path = ENGINE_V1_ROUTES.deliveryAck.replace(

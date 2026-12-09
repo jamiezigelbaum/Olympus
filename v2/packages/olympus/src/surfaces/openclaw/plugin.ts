@@ -79,6 +79,16 @@ const asRecord = (value: unknown): Record<string, unknown> =>
     ? (value as Record<string, unknown>)
     : {};
 
+function isConfirmedApprovalDecision(
+  decided: unknown,
+  expectedApprovalId: string,
+  expectedStatus: 'approved' | 'denied',
+): boolean {
+  if (!decided || typeof decided !== 'object' || Array.isArray(decided)) return false;
+  const record = decided as Record<string, unknown>;
+  return record.approval_id === expectedApprovalId && record.status === expectedStatus;
+}
+
 const textResult = (text: string, details?: unknown, isError?: boolean): OpenClawToolResult => ({
   content: [{ type: 'text', text }],
   ...(details !== undefined ? { details } : {}),
@@ -401,6 +411,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
               onResolution: (resolution) => {
                 if (resolution !== 'allow-once' && resolution !== 'deny') return;
                 const decision = resolution === 'allow-once' ? 'approve' : 'deny';
+                const expectedStatus = decision === 'approve' ? 'approved' : 'denied';
                 const promise = rt.client
                   .decideApproval({
                     approval_id: approval.approval_id,
@@ -408,7 +419,16 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                     channel: 'openclaw',
                   })
                   .then(
-                    () => undefined,
+                    (decided) => {
+                      if (
+                        !isConfirmedApprovalDecision(decided, approval.approval_id, expectedStatus)
+                      ) {
+                        recordFailedDecision(sessionId, {
+                          decision,
+                          kind: 'unconfirmed_decision',
+                        });
+                      }
+                    },
                     (err) => {
                       recordFailedDecision(sessionId, {
                         decision,
