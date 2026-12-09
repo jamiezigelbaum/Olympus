@@ -3,7 +3,9 @@
 
 import type { SecretScreen } from '../contracts/secret-screen.ts';
 import type {
+  ImportKeptByRule,
   ImportSettledItemInput,
+  ImportSettledItemResult,
   ImportedItemInspection,
   ImportedItemKey,
   RecordExtractResultInput,
@@ -18,7 +20,6 @@ import type {
 import type { Limits } from '../limits.ts';
 import {
   EXTRACT_ERROR_CODES,
-  LEVEL_PRIVATE,
   LEVEL_SECRET,
   LEVEL_SECURE,
   type ExtractStatus,
@@ -38,6 +39,7 @@ import {
   resolveChildFields,
   resolveNextOriginalJson,
   resolveWriteTier,
+  settleImportedItemLevel,
   type DbItemRow,
   type ParentRow,
 } from './write-helpers.ts';
@@ -120,10 +122,15 @@ function writeItemContent(
   limits: Limits,
   secretScreen: SecretScreen,
   cmd: ContentWriteCmd,
-): UpsertItemResult {
+): UpsertItemResult | ImportSettledItemResult {
   const now = Date.now();
   const isExt = cmd.kind === 'extract';
   const isImp = cmd.kind === 'import_settled';
+  const finish = (
+    receipt: UpsertItemResult,
+    keptByRule: ImportKeptByRule | null = null,
+  ): UpsertItemResult | ImportSettledItemResult =>
+    isImp ? { ...receipt, kept_by_rule: keptByRule } : receipt;
   const itemId = isExt
     ? cmd.input.item_id
     : hashItemId(cmd.input.account_id, cmd.input.external_id);
@@ -132,7 +139,7 @@ function writeItemContent(
     .get<DbItemRow>(itemId);
   if (isExt && !ex) throw new Error(`Item not found: ${itemId}`);
   if (ex && Number(ex.tier) === LEVEL_SECRET) {
-    return endedReceipt(ex.id, LEVEL_SECRET, ex.tier_source, ex.saved_at);
+    return finish(endedReceipt(ex.id, LEVEL_SECRET, ex.tier_source, ex.saved_at));
   }
   if (cmd.input.extract_error !== undefined && cmd.input.extract_error !== null) {
     assertClosedCode(cmd.input.extract_error, EXTRACT_ERROR_CODES, 'extract_error');
@@ -225,10 +232,12 @@ function writeItemContent(
       deletedAt: u?.deleted_at ?? now,
       now,
     });
-    return endedReceipt(itemId, LEVEL_SECURE, 'pending', inh.savedAt, {
-      created: !ex,
-      purgedDerived: hadChunks || Boolean(cmd.input.chunks?.length),
-    });
+    return finish(
+      endedReceipt(itemId, LEVEL_SECURE, 'pending', inh.savedAt, {
+        created: !ex,
+        purgedDerived: hadChunks || Boolean(cmd.input.chunks?.length),
+      }),
+    );
   }
 
   const rawTitle = pick(u?.title, effectiveEx?.title ?? null);
@@ -427,11 +436,13 @@ function writeItemContent(
       now,
     });
     maybePropagate();
-    return endedReceipt(itemId, LEVEL_SECRET, resolved.tierSource, inh.savedAt, {
-      secretDetected: resolved.secretDetected,
-      created: !effectiveEx,
-      purgedDerived: true,
-    });
+    return finish(
+      endedReceipt(itemId, LEVEL_SECRET, resolved.tierSource, inh.savedAt, {
+        secretDetected: resolved.secretDetected,
+        created: !effectiveEx,
+        purgedDerived: true,
+      }),
+    );
   }
 
   const nextOriginalJson = resolveNextOriginalJson({
@@ -487,26 +498,6 @@ function writeItemContent(
       ),
   );
 
-  if (
-    isImp &&
-    cmd.input.settled_tier_source === 'judge' &&
-    (cmd.input.settled_tier === LEVEL_PRIVATE || cmd.input.settled_tier === LEVEL_SECURE) &&
-    (cmd.input.judged_hash ?? bodyHash)
-  ) {
-    db.prepare(
-      `INSERT OR REPLACE INTO item_judge_verdicts(
-         item_id, judged_hash, level, judge_version, tier_model, judged_at
-       ) VALUES (?, ?, ?, ?, ?, ?)`,
-      'write_imp_jv',
-    ).run(
-      itemId,
-      cmd.input.judged_hash ?? bodyHash!,
-      cmd.input.settled_tier,
-      cmd.input.judge_version ?? '',
-      cmd.input.tier_model ?? '',
-      cmd.input.judged_at ?? now,
-    );
-  }
   if (inh.convId && status === 'live') {
     db.prepare(
       'UPDATE conversations SET last_item_at = MAX(COALESCE(last_item_at, 0), ?) WHERE id = ?',
@@ -521,6 +512,11 @@ function writeItemContent(
     ).run(itemId);
   }
 
+  const settled =
+    isImp && status === 'live'
+      ? settleImportedItemLevel(db, limits, cmd.input, itemId, bodyHash, now)
+      : { tier: resolved.tier, tierSource: resolved.tierSource, keptByRule: null };
+
   const { chunksReplaced, purgedDerived } = applyItemChunks({
     db,
     dataDir,
@@ -530,7 +526,7 @@ function writeItemContent(
       account_id: accountId,
       conversation_id: inh.convId,
       status,
-      tier: resolved.tier,
+      tier: settled.tier,
       body_hash: bodyHash,
       body_text: candBody,
     },
@@ -543,20 +539,23 @@ function writeItemContent(
 
   maybePropagate();
 
-  return {
-    item_id: itemId,
-    tier: resolved.tier,
-    tier_source: resolved.tierSource,
-    saved_at: inh.savedAt,
-    body_hash: bodyHash,
-    screened_hash: resolved.screenedHash,
-    secret_detected: resolved.secretDetected,
-    created: !effectiveEx,
-    body_changed: bodyChanged,
-    chunks_replaced: chunksReplaced,
-    purged_derived: purgedDerived,
-    original: originalKindFromRaw(nextOriginalJson),
-  };
+  return finish(
+    {
+      item_id: itemId,
+      tier: settled.tier,
+      tier_source: settled.tierSource,
+      saved_at: inh.savedAt,
+      body_hash: bodyHash,
+      screened_hash: resolved.screenedHash,
+      secret_detected: resolved.secretDetected,
+      created: !effectiveEx,
+      body_changed: bodyChanged,
+      chunks_replaced: chunksReplaced,
+      purged_derived: purgedDerived,
+      original: originalKindFromRaw(nextOriginalJson),
+    },
+    settled.keptByRule,
+  );
 }
 
 /** Single internal write transaction entry point (freeze review A.6, Amendment 42). */
@@ -585,9 +584,13 @@ export function createItemWriters(
       run(() => handleVerdict(db, input)),
     recordExtractResult: (input: RecordExtractResultInput): Promise<UpsertItemResult> =>
       run(() => writeItemContent(db, dataDir, limits, secretScreen, { kind: 'extract', input })),
-    importSettledItem: (input: ImportSettledItemInput): Promise<UpsertItemResult> =>
-      run(() =>
-        writeItemContent(db, dataDir, limits, secretScreen, { kind: 'import_settled', input }),
+    importSettledItem: (input: ImportSettledItemInput): Promise<ImportSettledItemResult> =>
+      run(
+        () =>
+          writeItemContent(db, dataDir, limits, secretScreen, {
+            kind: 'import_settled',
+            input,
+          }) as ImportSettledItemResult,
       ),
     inspectImportedItems: async (
       keys: readonly ImportedItemKey[],

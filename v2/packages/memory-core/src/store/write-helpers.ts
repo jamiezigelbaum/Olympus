@@ -3,6 +3,7 @@
 
 import type { SecretScreen } from '../contracts/secret-screen.ts';
 import type {
+  ImportKeptByRule,
   ImportSettledItemInput,
   ItemOriginal,
   RecordExtractResultInput,
@@ -11,6 +12,7 @@ import type {
 } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import {
+  LEVEL_PRIVATE,
   LEVEL_SECRET,
   LEVEL_SECURE,
   type Item,
@@ -26,8 +28,13 @@ import {
 } from './chunks.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { parseJsonObject, serializeItemOriginal, sha256Text } from './helpers.ts';
-import { resolveItemTierSql, type SingleItemRuleInput } from './rule-resolver.ts';
-import { recomputeByWhere } from './rules.ts';
+import {
+  resolveItemTierSql,
+  walkResolvedCandidates,
+  type ResolvedItemRow,
+  type SingleItemRuleInput,
+} from './rule-resolver.ts';
+import { execUpsertRule, recomputeByWhere } from './rules.ts';
 
 export function computeBodyHash(
   inputHash: string | null | undefined,
@@ -336,58 +343,41 @@ export function resolveWriteTier(p: {
   });
   const ownTier = row.own_tier === null ? null : (Number(row.own_tier) as Level);
   const ancTier = row.anc_tier === null ? null : (Number(row.anc_tier) as Level);
+  const screenedHash: string | null =
+    imp?.screened_hash ?? p.bodyHash ?? p.ex?.screened_hash ?? null;
+
+  if (imp && Number(row.eff_tier) === LEVEL_SECRET) {
+    return SECRET_RESULT(row.eff_source, false);
+  }
+
   let tier: Level = LEVEL_SECURE;
   let tierSource: TierSource = 'pending';
   let tierModel: string | null = null;
   let judgeVersion: string | null = null;
   let judgedHash: string | null = null;
   let judgedAt: number | null = null;
-  let screenedHash: string | null = p.bodyHash ?? p.ex?.screened_hash ?? null;
 
-  if (imp) {
-    screenedHash = imp.screened_hash ?? screenedHash;
-    if (ownTier !== null) {
-      if (ancTier !== null && ancTier > ownTier) {
+  if (!imp) {
+    if (ownTier === null && p.ex && !p.bodyChanged && p.ex.tier_source !== 'owner_rule') {
+      tier = p.ex.tier;
+      tierSource = p.ex.tier_source;
+      tierModel = p.ex.tier_model;
+      judgeVersion = p.ex.judge_version;
+      judgedHash = p.ex.judged_hash;
+      judgedAt = p.ex.judged_at;
+      if (ancTier !== null && (ancTier > tier || (tierSource === 'pending' && ancTier >= tier))) {
         tier = ancTier;
         tierSource = 'owner_rule';
-      } else {
-        tier = ownTier;
-        tierSource = row.own_source!;
+        tierModel = judgeVersion = judgedHash = judgedAt = null;
       }
-    } else if (
-      ancTier !== null &&
-      (ancTier > imp.settled_tier ||
-        (imp.settled_tier_source === 'pending' && ancTier === imp.settled_tier))
-    ) {
-      tier = ancTier;
-      tierSource = 'owner_rule';
     } else {
-      tier = imp.settled_tier;
-      tierSource = imp.settled_tier_source;
-      tierModel = imp.tier_model ?? null;
-      judgeVersion = imp.judge_version ?? null;
-      judgedHash = imp.judged_hash ?? null;
-      judgedAt = imp.judged_at ?? null;
+      tier = Number(row.eff_tier) as Level;
+      tierSource = row.eff_source;
+      tierModel = row.tier_model;
+      judgeVersion = row.judge_version;
+      judgedHash = row.judged_hash;
+      judgedAt = row.judged_at;
     }
-  } else if (ownTier === null && p.ex && !p.bodyChanged && p.ex.tier_source !== 'owner_rule') {
-    tier = p.ex.tier;
-    tierSource = p.ex.tier_source;
-    tierModel = p.ex.tier_model;
-    judgeVersion = p.ex.judge_version;
-    judgedHash = p.ex.judged_hash;
-    judgedAt = p.ex.judged_at;
-    if (ancTier !== null && (ancTier > tier || (tierSource === 'pending' && ancTier >= tier))) {
-      tier = ancTier;
-      tierSource = 'owner_rule';
-      tierModel = judgeVersion = judgedHash = judgedAt = null;
-    }
-  } else {
-    tier = Number(row.eff_tier) as Level;
-    tierSource = row.eff_source;
-    tierModel = row.tier_model;
-    judgeVersion = row.judge_version;
-    judgedHash = row.judged_hash;
-    judgedAt = row.judged_at;
   }
 
   return tier === LEVEL_SECRET
@@ -402,4 +392,79 @@ export function resolveWriteTier(p: {
         screenedHash,
         secretDetected: false,
       };
+}
+
+/** Amendment 58 fix point: settle imported level through the one resolver and optional item rule. */
+export function settleImportedItemLevel(
+  db: SqliteDatabase,
+  limits: Limits,
+  input: ImportSettledItemInput,
+  itemId: string,
+  bodyHash: string | null,
+  now: number,
+): {
+  readonly tier: Level;
+  readonly tierSource: TierSource;
+  readonly keptByRule: ImportKeptByRule | null;
+} {
+  const judgedHash = input.judged_hash ?? bodyHash;
+  if (
+    input.settled_tier_source === 'judge' &&
+    (input.settled_tier === LEVEL_PRIVATE || input.settled_tier === LEVEL_SECURE) &&
+    judgedHash
+  ) {
+    db.prepare(
+      `INSERT OR REPLACE INTO item_judge_verdicts(
+         item_id, judged_hash, level, judge_version, tier_model, judged_at
+       ) VALUES (?, ?, ?, ?, ?, ?)`,
+      'write_imp_jv',
+    ).run(
+      itemId,
+      judgedHash,
+      input.settled_tier,
+      input.judge_version ?? '',
+      input.tier_model ?? '',
+      input.judged_at ?? now,
+    );
+  } else {
+    db.prepare('DELETE FROM item_judge_verdicts WHERE item_id = ?', 'write_imp_clr_jv').run(itemId);
+  }
+
+  let ans: ResolvedItemRow | undefined;
+  walkResolvedCandidates(db, limits, 'items.id = ?', [itemId], 'imp_resolve', (rows) => {
+    [ans] = rows;
+  });
+  const ownerSet =
+    input.settled_tier_source === 'manual' || input.settled_tier_source === 'owner_rule';
+  const keptByRule: ImportKeptByRule | null =
+    ans && Number(ans.eff_tier) < input.settled_tier && ans.eff_rule_id !== null
+      ? { reason: 'would_lower', rule_id: ans.eff_rule_id }
+      : ans && ownerSet && ans.eff_rule_id === null
+        ? { reason: 'no_deciding_rule' }
+        : null;
+
+  if (keptByRule !== null) {
+    execUpsertRule(
+      db,
+      limits,
+      {
+        target_kind: 'item',
+        target_id: itemId,
+        rule_kind: 'tier',
+        tier: input.settled_tier,
+        source_origin: 'migrator',
+      },
+      null,
+      undefined,
+      now,
+      'imp_upsert_rule',
+    );
+  } else {
+    recomputeByWhere(db, limits, 'items.id = ?', [itemId], now);
+  }
+
+  const row = db
+    .prepare('SELECT tier, tier_source FROM items WHERE id = ?', 'imp_get_settled')
+    .get<{ tier: number; tier_source: TierSource }>(itemId)!;
+  return { tier: Number(row.tier) as Level, tierSource: row.tier_source, keptByRule };
 }
