@@ -120,7 +120,7 @@ const appTurns = {
   TurnFacts['session_kind']
 >;
 
-test('must-hold: read replies conserve resolved entries and exact delivered text', async () => {
+async function checkReadConservation() {
   const failures: Record<string, string[]> = {};
   const reasons = new Set<string>();
   for (const mode of ['send_it', 'ask_me_first'] as const) {
@@ -357,4 +357,11 @@ test('must-hold: read replies conserve resolved entries and exact delivered text
     'unreadable',
   ]);
   expect(failures).toEqual({});
-});
+}
+
+// The generated grid crosses apps, send settings, send flags and resolved item mixes.
+test(
+  'must-hold: read replies conserve resolved entries and exact delivered text',
+  checkReadConservation,
+  15_000,
+);

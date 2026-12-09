@@ -6,7 +6,7 @@ import { createScriptedSecretScreen } from '../../../memory-core/conformance/sto
 import { runGateManageNameConformance } from '../../conformance/gate-manage-names.ts';
 import type { EnginePolicy, ManageExecutor } from '../../src/contracts.ts';
 import type { ManageOperation } from '../../src/engine/api-types.ts';
-import { createGate } from '../../src/gate/index.ts';
+import { createGateModule } from '../../src/gate/index.ts';
 import { openLaneStore } from './harness/open-store.ts';
 import { owner, secretText } from './must-hold/fixture.ts';
 
@@ -71,7 +71,7 @@ runGateManageNameConformance(async () => {
     await cleanup();
     throw error;
   });
-  const gate = createGate({
+  const gate = createGateModule().createGate({
     store,
     dataDir,
     dashboardBaseUrl: 'http://localhost',
