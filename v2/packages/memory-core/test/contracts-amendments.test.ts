@@ -711,9 +711,9 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
       expect(() => assertMintedReadScope(forged)).toThrow('Unminted');
     }
 
-    // Scoped method extraction from contracts/store.ts finds all 16 ReadScope methods.
+    // Scoped method extraction from contracts/store.ts finds all 17 ReadScope methods (Amendment 48 adds explainItemLevel).
     const scopedMethods = extractScopedStoreMethods();
-    expect(scopedMethods).toHaveLength(16);
+    expect(scopedMethods).toHaveLength(17);
     expect(scopedMethods).toContain('getItem');
     expect(scopedMethods).toContain('listItems');
     expect(scopedMethods).toContain('searchFts');

@@ -18,7 +18,7 @@ import type {
   UnlockStatusResponse,
 } from './api-types.ts';
 import type { HoldDataFolder } from './deps.ts';
-import { writeFileAtomic } from './policy.ts';
+import { createSerialQueue, readJsonFileOrNull, writeFileAtomic } from './policy.ts';
 
 const ENTROPY_BYTES = 32; // number-ok: 256-bit challenge/session/link entropy
 const SCRYPT_CFG = { saltBytes: 16, keyBytes: 64, N: 16_384, r: 8, p: 1 } as const; // number-ok: RFC 7914 scrypt parameters
@@ -189,92 +189,55 @@ export interface UnlockManager {
 
 const NON_EMPTY_STR: Schema = { type: 'string', minLength: 1, pattern: '\\S' };
 const HEX_STR: Schema = { type: 'string', pattern: '^([0-9a-fA-F]{2})+$' };
+const NUM: Schema = { type: 'number' };
+const strictObj = (properties: Readonly<Record<string, Schema>>): Schema => ({
+  type: 'object',
+  additionalProperties: false,
+  required: Object.keys(properties),
+  properties: { ...properties },
+});
 const UNLOCK_STATE_VALIDATOR = new Validator(
-  {
-    type: 'object',
-    additionalProperties: false,
-    required: ['version', 'passkeys', 'phrase', 'sessions', 'links'],
-    properties: {
-      version: { const: 1 },
-      passkeys: {
-        type: 'array',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          required: [
-            'credential_id',
-            'rp_id',
-            'public_key',
-            'counter',
-            'label',
-            'created_at',
-            'last_used_at',
-          ],
-          properties: {
-            credential_id: NON_EMPTY_STR,
-            rp_id: NON_EMPTY_STR,
-            public_key: NON_EMPTY_STR,
-            counter: { type: 'integer', minimum: 0 },
-            label: NON_EMPTY_STR,
-            created_at: { type: 'number' },
-            last_used_at: { type: ['number', 'null'] },
-          },
-        },
-      },
-      phrase: {
-        oneOf: [
-          { type: 'null' },
-          {
-            type: 'object',
-            additionalProperties: false,
-            required: ['salt_b64u', 'hash_b64u', 'created_at'],
-            properties: {
-              salt_b64u: NON_EMPTY_STR,
-              hash_b64u: NON_EMPTY_STR,
-              created_at: { type: 'number' },
-            },
-          },
-        ],
-      },
-      sessions: {
-        type: 'array',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          required: [
-            'id_hash',
-            'method',
-            'created_at',
-            'expires_at',
-            'last_touch_at',
-            'fresh_touch_expires_at',
-          ],
-          properties: {
-            id_hash: HEX_STR,
-            method: { type: 'string', enum: ['passkey', 'phrase'] },
-            created_at: { type: 'number' },
-            expires_at: { type: 'number' },
-            last_touch_at: { type: 'number' },
-            fresh_touch_expires_at: { type: 'number' },
-          },
-        },
-      },
-      links: {
-        type: 'array',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['token_hash', 'target_path', 'requires_fresh_touch', 'expires_at'],
-          properties: {
-            token_hash: HEX_STR,
-            target_path: { type: 'string' },
-            requires_fresh_touch: { type: 'boolean' },
-            expires_at: { type: 'number' },
-          },
-        },
-      },
+  strictObj({
+    version: { const: 1 },
+    passkeys: {
+      type: 'array',
+      items: strictObj({
+        credential_id: NON_EMPTY_STR,
+        rp_id: NON_EMPTY_STR,
+        public_key: NON_EMPTY_STR,
+        counter: { type: 'integer', minimum: 0 },
+        label: NON_EMPTY_STR,
+        created_at: NUM,
+        last_used_at: { type: ['number', 'null'] },
+      }),
     },
-  },
+    phrase: {
+      oneOf: [
+        { type: 'null' },
+        strictObj({ salt_b64u: NON_EMPTY_STR, hash_b64u: NON_EMPTY_STR, created_at: NUM }),
+      ],
+    },
+    sessions: {
+      type: 'array',
+      items: strictObj({
+        id_hash: HEX_STR,
+        method: { type: 'string', enum: ['passkey', 'phrase'] },
+        created_at: NUM,
+        expires_at: NUM,
+        last_touch_at: NUM,
+        fresh_touch_expires_at: NUM,
+      }),
+    },
+    links: {
+      type: 'array',
+      items: strictObj({
+        token_hash: HEX_STR,
+        target_path: { type: 'string' },
+        requires_fresh_touch: { type: 'boolean' },
+        expires_at: NUM,
+      }),
+    },
+  }),
   '7',
   true,
 );
@@ -343,33 +306,12 @@ export async function createUnlockManager(opts: {
   const challenges = new Map<string, PendingChallenge>();
   let state: DiskState = { version: 1, passkeys: [], phrase: null, sessions: [], links: [] };
 
-  let rawText: string | null = null;
-  try {
-    rawText = await readFile(filePath, 'utf8');
-  } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
-      throw damagedUnlock(filePath, err instanceof Error ? err.message : String(err), err);
-    }
-  }
-  if (rawText !== null) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch (err) {
-      throw damagedUnlock(filePath, 'invalid JSON', err);
-    }
-    state = parseUnlockState(parsed, filePath);
-  }
+  const parsed = await readJsonFileOrNull(filePath, (reason, cause) =>
+    damagedUnlock(filePath, reason, cause),
+  );
+  if (parsed !== null) state = parseUnlockState(parsed, filePath);
 
-  let lock: Promise<void> = Promise.resolve();
-  const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = lock.then(fn, fn);
-    lock = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
-  };
+  const serialize = createSerialQueue();
   const persistState = async (next: DiskState): Promise<void> => {
     await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
     state = next;
@@ -467,29 +409,20 @@ export async function createUnlockManager(opts: {
     const now = nowMs();
     const live = base.sessions.filter((s) => s.expires_at > now);
     const idx = findLiveSessionIdx(live, existing);
-    if (idx >= 0 && existing) {
-      const upd: StoredSession = {
-        ...live[idx]!,
-        method,
-        expires_at: now + opts.limits.DASHBOARD_SESSION_TTL_MS,
-        last_touch_at: now,
-        fresh_touch_expires_at: now + opts.limits.UNLOCK_FRESH_TOUCH_MS,
-      };
-      const nextSessions = live.map((s, i) => (i === idx ? upd : s));
-      await persistState({ ...base, sessions: nextSessions });
-      return { sessionCookie: existing, session: toResp(upd) };
-    }
-    const rawCookie = randomBytes(ENTROPY_BYTES).toString('base64url');
-    const created: StoredSession = {
-      id_hash: sha256Hex(rawCookie),
+    const timing = {
       method,
-      created_at: now,
       expires_at: now + opts.limits.DASHBOARD_SESSION_TTL_MS,
       last_touch_at: now,
       fresh_touch_expires_at: now + opts.limits.UNLOCK_FRESH_TOUCH_MS,
     };
-    await persistState({ ...base, sessions: [...live, created] });
-    return { sessionCookie: rawCookie, session: toResp(created) };
+    const isRenewal = idx >= 0 && existing !== null;
+    const sessionCookie = isRenewal ? existing : randomBytes(ENTROPY_BYTES).toString('base64url');
+    const saved: StoredSession = isRenewal
+      ? { ...live[idx]!, ...timing }
+      : { id_hash: sha256Hex(sessionCookie), created_at: now, ...timing };
+    const nextSessions = isRenewal ? live.map((s, i) => (i === idx ? saved : s)) : [...live, saved];
+    await persistState({ ...base, sessions: nextSessions });
+    return { sessionCookie, session: toResp(saved) };
   };
 
   return {

@@ -227,7 +227,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
           is_secure_model_agent: true,
           approval_channels: [],
         });
-        const cliTok = await createInitialCliToken(harness.deps.credentials);
+        const cliTok = await createInitialCliToken(harness.credentials);
         const pushTok = await daemon.tokens.issue({
           surface: 'cli',
           label: 'Synthetic Push',
@@ -472,9 +472,14 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         expect(daemon.getLimits().values.LIST_DEFAULT_LIMIT).toBe(25);
         expect(daemon.getLimits().unapprovedRaises).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
 
-        // /v1/status shows unapproved_limit_raises (Wall 1: returned through Gate.manage).
+        // Management status shows unapproved_limit_raises through Gate.manage.
         const st = (await (
-          await getJson(daemon.url, ENGINE_V1_ROUTES.status, dashTok.token)
+          await postJson(
+            daemon.url,
+            ENGINE_V1_ROUTES.manage,
+            { operation: { action: 'status' }, turn: ownerTurn() },
+            dashTok.token,
+          )
         ).json()) as Extract<ManageResponse, { action: 'status' }>;
         expect(st.data.unapproved_limit_raises).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
 
@@ -559,9 +564,10 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         expect(daemon2.getLimits().unapprovedRaises).toHaveLength(0);
         const statusData: StatusResponse = (
           (await (
-            await getJson(
+            await postJson(
               daemon2.url,
-              ENGINE_V1_ROUTES.status,
+              ENGINE_V1_ROUTES.manage,
+              { operation: { action: 'status' }, turn: ownerTurn() },
               (
                 await daemon2.tokens.issue({ surface: 'cli', label: 'CLI' })
               ).token,
@@ -571,6 +577,110 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         expect(statusData.unapproved_limit_raises).toBeUndefined();
       } finally {
         await daemon2.stop();
+      }
+    });
+  });
+
+  test('plain thrown errors and sign-in failures never leak canary text to replies or logs', async () => {
+    await withTempDir('olympus-l4-canary-', async (dir) => {
+      const canary = 'canary-secret-never-echo-999';
+      const customBaseUrl = 'https://dashboard.example.test';
+      const harness = createFakeEngineHarness({
+        dataDir: dir,
+        signInDoor: {
+          async openSignIn() {
+            throw new Error(`open failed: ${canary}`);
+          },
+          async completeCallback() {
+            throw new Error(`callback failed: ${canary}`);
+          },
+          async storeSecret() {},
+        },
+      });
+      const baseGate = harness.deps.gate;
+      const install = await allocateTestInstall(dir);
+      const daemon = await startEngineDaemon({
+        ...install,
+        dashboardBaseUrl: customBaseUrl,
+        holdDataFolder: createMemoryFolderHolder(),
+        deps: {
+          ...harness.deps,
+          gate: {
+            ...baseGate,
+            createGate(engineDeps) {
+              const inner = baseGate.createGate(engineDeps);
+              return {
+                ...inner,
+                async list() {
+                  throw new Error(`unexpected gate boom: ${canary}`);
+                },
+              };
+            },
+          },
+        },
+      });
+      try {
+        const cli = (await daemon.tokens.issue({ surface: 'cli', label: 'CLI' })).token;
+        const logs: string[] = [];
+        const record = (...args: unknown[]) => logs.push(args.map(String).join(' '));
+        const { error, warn, info, log, debug } = console;
+        try {
+          Object.assign(console, {
+            error: record,
+            warn: record,
+            info: record,
+            log: record,
+            debug: record,
+          });
+
+          const verbRes = await postJson(
+            daemon.url,
+            ENGINE_V1_ROUTES.verbList,
+            { input: { kind: 'count' }, turn: ownerTurn() },
+            cli,
+          );
+          expect(verbRes.status).toBe(500);
+          const verbBody = await verbRes.text();
+          expect(verbBody).not.toContain(canary);
+
+          const openRes = await fetch(
+            `${daemon.url}${ENGINE_V1_ROUTES.signInOpen}?token=${canary}`,
+            {
+              redirect: 'manual',
+            },
+          );
+          expect(openRes.status).toBe(400);
+          const openBody = await openRes.text();
+          expect(openBody).toContain('Sign-in not completed');
+          expect(openBody).not.toContain(canary);
+
+          const badSecret = await postJson(
+            daemon.url,
+            ENGINE_V1_ROUTES.signInSecret,
+            { kind: 'oauth_app', source: canary, client_id: '', extra: canary },
+            cli,
+          );
+          expect(badSecret.status).toBe(400);
+          const badSecretBody = (await badSecret.json()) as ApiErrorResponse;
+          expect(badSecretBody.error).toEqual({ code: 'bad_request', message: 'Invalid request' });
+          expect(JSON.stringify(badSecretBody)).not.toContain(canary);
+        } finally {
+          Object.assign(console, { error, warn, info, log, debug });
+        }
+        expect(logs.join('\n')).not.toContain(canary);
+
+        // open_dashboard_link uses configured dashboardBaseUrl rather than inventing localhost.
+        const linkRes = await postJson(
+          daemon.url,
+          ENGINE_V1_ROUTES.manage,
+          { operation: { action: 'setup', op: 'open_dashboard_link' }, turn: ownerTurn() },
+          cli,
+        );
+        expect(linkRes.status).toBe(200);
+        const linkBody = (await linkRes.json()) as Extract<ManageResponse, { action: 'setup' }>;
+        expect(linkBody.dashboard_url?.startsWith(`${customBaseUrl}/?link=`)).toBe(true);
+      } finally {
+        await daemon.stop();
       }
     });
   });

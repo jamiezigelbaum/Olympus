@@ -7,7 +7,7 @@ import { isAbsolute, join } from 'node:path';
 import type { LimitName, ResolvedLimits, SurfaceTokenRecord } from '@olympus/memory-core';
 import { ENGINE_DEFAULT_HOST, ENV_DATA_DIR, ENV_PORT } from '../install-defaults.ts';
 import type { DoctorCheck, PasskeySummary } from './api-types.ts';
-import type { UnsandboxedShellObservation } from './deps.ts';
+import type { BackgroundStartPart } from './deps.ts';
 
 export interface ServiceFileOptions {
   readonly execPath: string;
@@ -68,9 +68,9 @@ export function renderLaunchdAgentPlist(opts: ServiceFileOptions): string {
   ].join('\n');
 }
 
-export async function defaultInspectUnsandboxedShell(
+async function inspectUnsandboxedShell(
   homeDir?: string,
-): Promise<UnsandboxedShellObservation> {
+): Promise<{ readonly detected: boolean; readonly detail: string }> {
   if (!homeDir || !isAbsolute(homeDir)) {
     return {
       detected: false,
@@ -125,7 +125,8 @@ export interface DoctorContext {
   readonly pendingRestartLimits?: readonly LimitName[];
   readonly savedLimitsError?: string;
   readonly journalClearOwedSince?: number | null;
-  readonly inspectUnsandboxedShell: () => Promise<UnsandboxedShellObservation>;
+  readonly failedBackgroundParts?: readonly BackgroundStartPart[];
+  readonly homeDir?: string;
 }
 
 export async function runEngineDoctor(ctx: DoctorContext): Promise<{
@@ -136,7 +137,7 @@ export async function runEngineDoctor(ctx: DoctorContext): Promise<{
   const active = ctx.tokens.filter((t) => t.revoked_at === null);
   const surfaces = [...new Set(active.map((t) => t.surface))].sort();
   const day = (ms: number): string => new Date(ms).toISOString().split('T')[0] ?? 'unknown';
-  const shellObs = await ctx.inspectUnsandboxedShell();
+  const shellObs = await inspectUnsandboxedShell(ctx.homeDir);
 
   const passkeyMsg =
     ctx.passkeys.length > 0
@@ -203,6 +204,14 @@ export async function runEngineDoctor(ctx: DoctorContext): Promise<{
       message:
         'Removing Secret text from the database journal file is waiting because another program ' +
         `has the database open (since ${new Date(ctx.journalClearOwedSince).toISOString()}).`,
+    });
+  }
+
+  for (const part of ctx.failedBackgroundParts ?? []) {
+    checks.push({
+      name: `background_${part}`,
+      status: 'fail',
+      message: `Background ${part} failed to start`,
     });
   }
 

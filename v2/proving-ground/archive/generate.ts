@@ -3,26 +3,14 @@
  * Usage: bun v2/proving-ground/archive/generate.ts --seed <n> --out <dir> --speech-program <abs-path> [--scale small|full]
  * Creates --out atomically and fails if it already exists; never deletes caller files.
  */
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { existsSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 import { openOwnedDir } from '../../packages/memory-core/src/owned-dir.ts';
 import { writePracticeAsks } from './asks.ts';
 import { writeConnectorFixtures } from './connector-fixtures.ts';
-import { SeededRng } from './util.ts';
+import { createFreshOutputDir, SeededRng } from './util.ts';
 import { writeV1DataRoot } from './v1-writer.ts';
 import { buildCanaries, type ArchiveScale } from './world.ts';
-
-function prepareNewOutDir(outDir: string): void {
-  mkdirSync(dirname(outDir), { recursive: true });
-  try {
-    mkdirSync(outDir);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`archive_out_exists:${outDir}`);
-    }
-    throw err;
-  }
-}
 
 export function generateArchive(opts: {
   seed: number;
@@ -37,7 +25,7 @@ export function generateArchive(opts: {
   if (!existsSync(opts.speechProgram)) {
     throw new Error(`no_tts_binary_for_speech_wav:program=${opts.speechProgram}`);
   }
-  prepareNewOutDir(opts.outDir);
+  createFreshOutputDir(opts.outDir, 'archive_out');
   openOwnedDir({
     parent: opts.outDir,
     name: '.olympus-archive-work',

@@ -1,0 +1,5 @@
+{
+  "createTable": "CREATE TABLE $table ($columns)",
+  "tables": "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+  "columns": "SELECT name FROM pragma_table_xinfo(?)"
+}

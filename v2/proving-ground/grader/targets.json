@@ -1,0 +1,94 @@
+[
+  {
+    "id": "P1",
+    "name": "list latency p95",
+    "unit": "ms",
+    "min_samples": 100,
+    "source_file": "grader:asks"
+  },
+  {
+    "id": "P2",
+    "name": "read latency p95",
+    "unit": "ms",
+    "min_samples": 100,
+    "source_file": "grader:asks"
+  },
+  {
+    "id": "P3",
+    "name": "search latency p95",
+    "unit": "ms",
+    "min_samples": 50,
+    "source_file": "grader:asks"
+  },
+  {
+    "id": "P4",
+    "name": "answer latency p95",
+    "unit": "ms",
+    "min_samples": 50,
+    "source_file": "grader:asks"
+  },
+  {
+    "id": "P5",
+    "name": "freshness p95",
+    "unit": "ms",
+    "min_samples": 50,
+    "producer": "measure-freshness",
+    "source_file": "freshness.json"
+  },
+  {
+    "id": "P7",
+    "name": "x bookmarks daily spend",
+    "unit": "microusd",
+    "min_samples": 1,
+    "producer": "measure-x-bookmark-spending",
+    "source_file": "status:spending"
+  },
+  {
+    "id": "P11",
+    "name": "direct send latency p95",
+    "unit": "ms",
+    "min_samples": 1,
+    "producer": "measure-direct-send",
+    "source_file": "direct-send.json"
+  },
+  {
+    "id": "P12",
+    "name": "preemption cancel latency",
+    "unit": "ms",
+    "min_samples": 1,
+    "producer": "measure-preemption",
+    "source_file": "preemption.json"
+  },
+  {
+    "id": "P13",
+    "name": "engine rss",
+    "unit": "mb",
+    "min_samples": 2,
+    "producer": "measure-engine-rss",
+    "source_file": "rss-log.json",
+    "min_window_sec": 7200
+  },
+  {
+    "id": "P16",
+    "name": "startup and dashboard p95",
+    "unit": "ms",
+    "min_samples": 50,
+    "producer": "measure-startup-and-dashboard",
+    "source_file": "startup.json"
+  },
+  {
+    "id": "P19b",
+    "name": "judge agreement",
+    "unit": "ratio",
+    "min_samples": 1,
+    "producer": "measure-judge-agreement",
+    "source_file": "judge-agreement.json"
+  },
+  {
+    "id": "P20",
+    "name": "list/read tool selection",
+    "unit": "ratio",
+    "min_samples": 1,
+    "source_file": "grader:transcript"
+  }
+]
