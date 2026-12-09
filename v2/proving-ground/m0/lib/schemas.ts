@@ -25,6 +25,7 @@ export const TEST_IDS = [
   '1b',
   '2a',
   '2a-readers',
+  '2a-layout',
   '2b',
   '4',
   '7',
@@ -112,6 +113,7 @@ export const SCRIPT_FILE_IDS = [
   'tests/test-2a-sqlitevec-node.mjs',
   'tests/test-2a-readers.ts',
   'tests/test-2a-readers-worker.ts',
+  'tests/test-2a-layout.ts',
   'tests/test-2b.ts',
   'tests/test-2b-driver-bun.ts',
   'tests/test-2b-driver-node.mjs',
@@ -156,6 +158,7 @@ export const ARM_2AR = [
   'pgvector_exact',
   'pgvector_hnsw',
 ] as const;
+export const ARM_2AL = ['flat_file', 'rows_4k', 'rows_16k', 'two_pass_4k', 'two_pass_16k'] as const;
 export const MODE_2AR = ['one_reader', 'four_shared', 'four_private'] as const;
 export const MECHANISM_2AR = ['shared_buffer_atomics', 'file_mmap_atomics', 'sqlite_wal_next_read', 'postgres_commit'] as const;
 
@@ -377,6 +380,50 @@ export const TEST_SCHEMAS: Record<TestId, SchemaNode> = {
             needed_gb: numOrNull,
           },
           optional: ['needed_gb'],
+        },
+      },
+    },
+  },
+
+  '2a-layout': {
+    kind: 'object',
+    properties: {
+      ...baseHeaderProps,
+      vector_count: int,
+      vector_dim: int,
+      query_count: int,
+      page_rows: int,
+      shortlist: int,
+      mem_cap_mb: intOrNull,
+      build_1x_ms: num,
+      build_3x_ms: numOrNull,
+      max_chunks_per_item: intOrNull,
+      max_item_text_bytes: intOrNull,
+      results: {
+        kind: 'array',
+        maxItems: 64,
+        item: {
+          kind: 'object',
+          properties: {
+            scale: { kind: 'enum', values: SCALE_2A },
+            arm: { kind: 'enum', values: ARM_2AL },
+            filter: { kind: 'enum', values: FILTER_2A },
+            status: { kind: 'enum', values: STATUS_CODES },
+            reason_code: { kind: 'enum', values: ERROR_CODES },
+            candidate_count: int,
+            query_count: int,
+            capped: bool,
+            cold_trials: int,
+            cold_p50_ms: numOrNull,
+            cold_max_ms: numOrNull,
+            warm_p50_ms: numOrNull,
+            warm_p95_ms: numOrNull,
+            warm_max_ms: numOrNull,
+            recall_at_20_mean: numOrNull,
+            recall_at_20_min: numOrNull,
+            rss_mb: numOrNull,
+            store_bytes: int,
+          },
         },
       },
     },
