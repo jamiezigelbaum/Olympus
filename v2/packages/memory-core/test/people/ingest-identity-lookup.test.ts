@@ -57,7 +57,8 @@ test('sender ingest finds an existing identity by key without searching people b
       display_name: 'Avery Brooks',
       name_source: 'contact',
       is_shared: false,
-      link_reason: 'fixture handle',
+      // Amendment 42: direct Store fixtures use a closed reason code.
+      link_reason: 'explicit_link',
     });
     const { ingest, reads, writes } = recordPeopleAccess(store);
     const reply = await ingest(
