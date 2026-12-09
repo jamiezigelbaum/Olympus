@@ -79,14 +79,18 @@ describe('L11 queue embed stretches and freshness', () => {
       await queue.start();
       try {
         await until(async () => {
-          const chunks = await store.getChunksForItem(elevatedScope, first.item_id);
-          return chunks.length === 1 && chunks[0]?.embedding !== null;
+          const chunks = await store.getChunksForItem(elevatedScope, first.item_id, {
+            limit: limits.LIST_MAX_LIMIT,
+          });
+          return chunks.length === 1 && chunks[0]?.index_version === 'idx-v1';
         }, 'chat stretch chunk to be embedded');
       } finally {
         await queue.stop();
       }
 
-      const chunks = await store.getChunksForItem(elevatedScope, first.item_id);
+      const chunks = await store.getChunksForItem(elevatedScope, first.item_id, {
+        limit: limits.LIST_MAX_LIMIT,
+      });
       expect(chunks).toHaveLength(1);
       expect(chunks[0]?.last_item_id).toBe(second.item_id);
       expect(chunks[0]?.text).toContain('Morning check-in');

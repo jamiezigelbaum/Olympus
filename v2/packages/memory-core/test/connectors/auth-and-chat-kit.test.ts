@@ -234,7 +234,7 @@ describe('L11 connector auth and chat kit', () => {
       expect(edited?.body_text).toBe('Edited text');
       expect(edited?.message_kind).toBe('message');
       expect(reaction?.parent_item_id).toBeNull();
-      const edges = await store.getReplyEdges(elevatedScope, [reaction!.id]);
+      const edges = await store.getReplyEdges(elevatedScope, [reaction!.id], limits.READ_MAX_ITEMS);
       expect(edges.some((e) => e.dst_id === edited!.id)).toBe(true);
     });
   });

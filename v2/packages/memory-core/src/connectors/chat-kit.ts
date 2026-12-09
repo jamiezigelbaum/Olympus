@@ -3,6 +3,7 @@
 import {
   FORWARDED_ORIGIN_UNKNOWN,
   type NormalizedAttachmentRef,
+  type NormalizedBatch,
   type NormalizedConversation,
   type NormalizedItem,
   type NormalizedSenderFact,
@@ -15,6 +16,7 @@ export const mapChatConversation = (
   kind: ConversationKind,
   title: string,
   extra: {
+    readonly aliasExternalIds?: readonly string[];
     readonly parentExternalId?: string | null;
     readonly lastItemAt?: number | null;
     readonly participants?: readonly NormalizedSenderIdentity[];
@@ -22,6 +24,7 @@ export const mapChatConversation = (
   } = {},
 ): NormalizedConversation => ({
   external_id: externalId,
+  ...(extra.aliasExternalIds ? { alias_external_ids: extra.aliasExternalIds } : {}),
   parent_external_id: extra.parentExternalId ?? null,
   kind,
   title,
@@ -29,6 +32,37 @@ export const mapChatConversation = (
   ...(extra.participants ? { participants: extra.participants } : {}),
   ...(extra.metadata ? { metadata: extra.metadata } : {}),
 });
+
+/** Splits a conversation's roster (and aliases) across batches bounded by `maxPerBatch`. */
+export function mapChatRosterBatches(
+  conversation: NormalizedConversation,
+  maxPerBatch: number,
+): readonly NormalizedBatch[] {
+  const step = Math.max(1, Math.floor(maxPerBatch));
+  const { participants = [], alias_external_ids: aliases = [], ...base } = conversation;
+  const pages = Math.max(
+    1,
+    Math.ceil(participants.length / step),
+    Math.ceil(aliases.length / step),
+  );
+  const out: NormalizedBatch[] = [];
+  for (let i = 0; i < pages; i += 1) {
+    const start = i * step;
+    const pSlice = participants.slice(start, start + step);
+    const aSlice = aliases.slice(start, start + step);
+    out.push({
+      conversations: [
+        {
+          ...base,
+          ...(aSlice.length > 0 ? { alias_external_ids: aSlice } : {}),
+          ...(pSlice.length > 0 ? { participants: pSlice } : {}),
+        },
+      ],
+      items: [],
+    });
+  }
+  return out;
+}
 
 export const mapChatSender = (
   identities: readonly NormalizedSenderIdentity[],

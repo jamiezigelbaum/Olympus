@@ -81,10 +81,10 @@ async function replay(batch: NormalizedBatch, failure?: { at: number; afterCommi
         filter: { account_id: account.id },
         limit: 10,
       })
-    )[0];
+    ).conversations[0];
     const folder = (
       await store.listFolders(elevatedScope, { filter: { account_id: account.id }, limit: 10 })
-    )[0];
+    ).folders[0];
     const rows = [];
     const labelsById = new Map<string, string>();
     for (const external_id of new Set(batch.items.map((row) => row.external_id))) {
@@ -110,7 +110,11 @@ async function replay(batch: NormalizedBatch, failure?: { at: number; afterCommi
         },
       });
     }
-    const edges = await store.getReplyEdges(elevatedScope, [...labelsById.keys()]);
+    const edges = await store.getReplyEdges(
+      elevatedScope,
+      [...labelsById.keys()],
+      limits.READ_MAX_ITEMS,
+    );
     return {
       committed,
       snapshot: {

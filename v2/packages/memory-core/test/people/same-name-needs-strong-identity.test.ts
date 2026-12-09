@@ -4,6 +4,7 @@ import { createQueue } from '../../src/queue/index.ts';
 import {
   addAccount,
   item,
+  limits,
   queueDeps,
   scriptedConnector,
   source,
@@ -56,7 +57,7 @@ for (const sharedEmail of [false, true]) {
         const report = await queue.requestFreshness({ source }, { force: true });
         expect(report.sources[0]?.items_emitted).toBe(2);
 
-        const people = await store.findPeopleByQuery(displayName);
+        const people = await store.findPeopleByQuery(displayName, limits.LIST_MAX_LIMIT);
         expect(people).toHaveLength(sharedEmail ? 1 : 2);
         const members = await Promise.all(
           people.map(({ id }) => store.getPersonWithIdentities(id)),

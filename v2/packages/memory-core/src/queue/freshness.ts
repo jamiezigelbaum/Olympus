@@ -2,6 +2,7 @@
 
 import { createConnectorContext, isDailySpendCapReached } from '../connectors/context.ts';
 import type { HelperSupervisor, HelperTable } from '../connectors/helpers.ts';
+import { InvalidBatchError } from '../connectors/ingest.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
 import type { SpendGuard } from '../connectors/spend.ts';
 import type {
@@ -131,43 +132,48 @@ export function runAccountSync(
     return Promise.resolve(makeEntry(account, 'skipped', deps.nowMs()));
   }
   const task = (async (): Promise<SourceFreshnessEntry> => {
-    if (
-      await isDailySpendCapReached(
-        deps.store,
-        part.costModel,
-        deps.limits,
-        deps.nowMs(),
-        deps.spendGuard,
-      )
-    ) {
-      return makeEntry(account, 'cap_reached', deps.nowMs());
+    try {
+      if (
+        await isDailySpendCapReached(
+          deps.store,
+          part.costModel,
+          deps.limits,
+          deps.nowMs(),
+          deps.spendGuard,
+        )
+      ) {
+        return makeEntry(account, 'cap_reached', deps.nowMs());
+      }
+    } catch {
+      const fail = await recordSyncFailure(deps, account, 'transient', 0);
+      return fail.entry;
     }
     deps.onSyncStart(account.id);
     let updated: Account | null = null;
-    const ctx = createConnectorContext({
-      store: deps.store,
-      account,
-      descriptor,
-      part,
-      credentialStore: deps.credentialStore,
-      limits: deps.limits,
-      signal: deps.signal,
-      nowMs: deps.nowMs,
-      readScope: deps.elevatedScope,
-      spendGuard: deps.spendGuard,
-      trackedWrite: deps.trackedWrite,
-      onEmit: deps.onEmit,
-      dataDir: deps.dataDir,
-      helpers: deps.helpers,
-      beforeHelperAction: async (accountId, _helper, action) => {
-        if (action === 'unlink') await deps.helperSupervisor?.stopAccount(accountId);
-      },
-      onDetachedHelper: (child) => {
-        deps.helperSupervisor?.trackDetached(child);
-      },
-    });
-    await deps.helperSupervisor?.reconcileAccount(account, descriptor);
     try {
+      const ctx = createConnectorContext({
+        store: deps.store,
+        account,
+        descriptor,
+        part,
+        credentialStore: deps.credentialStore,
+        limits: deps.limits,
+        signal: deps.signal,
+        nowMs: deps.nowMs,
+        readScope: deps.elevatedScope,
+        spendGuard: deps.spendGuard,
+        trackedWrite: deps.trackedWrite,
+        onEmit: deps.onEmit,
+        dataDir: deps.dataDir,
+        helpers: deps.helpers,
+        beforeHelperAction: async (accountId, _helper, action) => {
+          if (action === 'unlink') await deps.helperSupervisor?.stopAccount(accountId);
+        },
+        onDetachedHelper: (child) => {
+          deps.helperSupervisor?.trackDetached(child);
+        },
+      });
+      await deps.helperSupervisor?.reconcileAccount(account, descriptor);
       const res = await connector.sync(ctx);
       const now = deps.nowMs();
       if (res.outcome === 'ok') {
@@ -192,8 +198,10 @@ export function runAccountSync(
       );
       updated = fail.updated;
       return fail.entry;
-    } catch {
-      const fail = await recordSyncFailure(deps, account, 'transient', 0);
+    } catch (err) {
+      const code: SourceFreshnessErrorCode =
+        err instanceof InvalidBatchError ? 'item_bad' : 'transient';
+      const fail = await recordSyncFailure(deps, account, code, 0);
       updated = fail.updated;
       return fail.entry;
     } finally {
@@ -228,39 +236,44 @@ export async function runFreshnessRequest(
 
   const sources = await Promise.all(
     targets.map(async ({ account, descriptor, part }): Promise<SourceFreshnessEntry> => {
-      const now = deps.nowMs();
-      if (deps.isStopping()) {
-        return makeEntry(account, 'skipped', now);
+      try {
+        const now = deps.nowMs();
+        if (deps.isStopping()) {
+          return makeEntry(account, 'skipped', now);
+        }
+        await deps.helperSupervisor?.reconcileAccount(account, descriptor);
+        if (
+          !options?.force &&
+          account.last_success_at !== null &&
+          now - account.last_success_at < deps.limits.ON_ASK_FRESHNESS_MIN_AGE_MS
+        ) {
+          return makeEntry(account, 'fresh', now);
+        }
+        const connector = deps.connectorsBySource.get(account.source);
+        if (!connector || !descriptor || !part) {
+          return makeEntry(account, 'failed', now, 0, 'no_connector');
+        }
+        const syncPromise = runAccountSync(deps, account, descriptor, part, connector);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const wait = new Promise<'timed_out'>((resolve) => {
+          const done = (): void => resolve('timed_out');
+          options?.signal?.addEventListener('abort', done, { once: true });
+          timer = setTimeout(() => {
+            options?.signal?.removeEventListener('abort', done);
+            done();
+          }, deps.limits.ON_ASK_FRESHNESS_WAIT_MS);
+        });
+        const winner = await Promise.race([syncPromise, wait]);
+        if (timer !== undefined) clearTimeout(timer);
+        if (winner === 'timed_out') {
+          void syncPromise.catch(() => undefined);
+          return makeEntry(account, 'timed_out', deps.nowMs());
+        }
+        return winner;
+      } catch {
+        const fail = await recordSyncFailure(deps, account, 'transient', 0);
+        return fail.entry;
       }
-      await deps.helperSupervisor?.reconcileAccount(account, descriptor);
-      if (
-        !options?.force &&
-        account.last_success_at !== null &&
-        now - account.last_success_at < deps.limits.ON_ASK_FRESHNESS_MIN_AGE_MS
-      ) {
-        return makeEntry(account, 'fresh', now);
-      }
-      const connector = deps.connectorsBySource.get(account.source);
-      if (!connector || !descriptor || !part) {
-        return makeEntry(account, 'failed', now, 0, 'no_connector');
-      }
-      const syncPromise = runAccountSync(deps, account, descriptor, part, connector);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const wait = new Promise<'timed_out'>((resolve) => {
-        const done = (): void => resolve('timed_out');
-        options?.signal?.addEventListener('abort', done, { once: true });
-        timer = setTimeout(() => {
-          options?.signal?.removeEventListener('abort', done);
-          done();
-        }, deps.limits.ON_ASK_FRESHNESS_WAIT_MS);
-      });
-      const winner = await Promise.race([syncPromise, wait]);
-      if (timer !== undefined) clearTimeout(timer);
-      if (winner === 'timed_out') {
-        void syncPromise.catch(() => undefined);
-        return makeEntry(account, 'timed_out', deps.nowMs());
-      }
-      return winner;
     }),
   );
 

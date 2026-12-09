@@ -1,17 +1,19 @@
-// Shared per-bucket daily spend reservation guard for concurrent metered syncs (Plan 11.6, step-back g).
-// Reserves one request's estimate while in flight; callers release when the request ends.
+// Shared per-bucket daily spend hold and atomic settlement for concurrent metered requests
+// (Plan 11.6, L0 Amendment 34). Holds a request's maximum before sending and settles once at end.
 
-import type { ConnectorSpendInput, SourceCostModel } from '../contracts/connector.ts';
+import type {
+  ConnectorBilled,
+  ConnectorHttpResponse,
+  ConnectorRequestSpend,
+  SourceCostModel,
+} from '../contracts/connector.ts';
 import type { Store } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 
 export const utcDayString = (ms: number): string => new Date(ms).toISOString().slice(0, 10); // number-ok: ISO-8601 YYYY-MM-DD length
 
-export interface SpendReservation {
-  readonly bucket: string;
-  readonly dayUtc: string;
-  readonly microusd: number;
-  release(): void;
+export interface SpendHold {
+  settle(booking: ConnectorBilled | null): Promise<void>;
 }
 
 export interface SpendGuard {
@@ -21,25 +23,56 @@ export interface SpendGuard {
     limits: Limits,
     nowMs: number,
   ): Promise<boolean>;
-  tryReserve(
+  tryHold(
     store: Store,
-    costModel: SourceCostModel,
+    costModel: Extract<SourceCostModel, { readonly kind: 'metered' }>,
     limits: Limits,
     nowMs: number,
-  ): Promise<
-    | { readonly allowed: true; readonly reservation: SpendReservation | null }
-    | { readonly allowed: false }
-  >;
-  record(
-    store: Store,
-    entry: ConnectorSpendInput,
-    dayUtc: string,
+    maxCostMicrousd: number,
     trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>,
-  ): Promise<void>;
+  ): Promise<{ readonly allowed: true; readonly hold: SpendHold } | { readonly allowed: false }>;
+}
+
+const isNonNegInt = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+export function validateRequestSpend(spend: ConnectorRequestSpend | undefined): string | null {
+  if (!spend || typeof spend !== 'object') return 'metered request requires spend';
+  if (!isNonNegInt(spend.max_cost_microusd)) {
+    return 'spend.max_cost_microusd must be a non-negative integer';
+  }
+  if (spend.max_cost_microusd > 0 && typeof spend.billed !== 'function') {
+    return 'spend.billed is required when max_cost_microusd > 0';
+  }
+  if (spend.billed !== undefined && typeof spend.billed !== 'function') {
+    return 'spend.billed must be a function';
+  }
+  return null;
+}
+
+export function resolveBilledSpend(
+  spend: ConnectorRequestSpend,
+  res: Extract<ConnectorHttpResponse, { readonly outcome: 'ok' }>,
+): ConnectorBilled {
+  if (!spend.billed) return { units: 0, cost_microusd: 0 };
+  try {
+    const billed = spend.billed(res);
+    if (
+      billed &&
+      typeof billed === 'object' &&
+      isNonNegInt(billed.units) &&
+      isNonNegInt(billed.cost_microusd)
+    ) {
+      return { units: billed.units, cost_microusd: billed.cost_microusd };
+    }
+  } catch {
+    // Fall through to booking the stated maximum.
+  }
+  return { units: 0, cost_microusd: spend.max_cost_microusd };
 }
 
 export function createSpendGuard(): SpendGuard {
-  const reserved = new Map<string, number>();
+  const heldByKey = new Map<string, number>();
   const chains = new Map<string, Promise<void>>();
 
   async function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -59,10 +92,10 @@ export function createSpendGuard(): SpendGuard {
     }
   }
 
-  function addReserved(key: string, delta: number): void {
-    const next = Math.max(0, (reserved.get(key) ?? 0) + delta);
-    if (next === 0) reserved.delete(key);
-    else reserved.set(key, next);
+  function addHeld(key: string, delta: number): void {
+    const next = Math.max(0, (heldByKey.get(key) ?? 0) + delta);
+    if (next === 0) heldByKey.delete(key);
+    else heldByKey.set(key, next);
   }
 
   return {
@@ -72,49 +105,47 @@ export function createSpendGuard(): SpendGuard {
       const key = `${costModel.bucket}\0${dayUtc}`;
       return withLock(key, async () => {
         const spent = await store.getDailySpending(costModel.bucket, dayUtc);
-        const total = spent.total_microusd + (reserved.get(key) ?? 0);
+        const total = spent.total_microusd + (heldByKey.get(key) ?? 0);
         return total >= limits[costModel.daily_cap_limit_name!];
       });
     },
 
-    async tryReserve(store, costModel, limits, nowMs) {
-      if (costModel.kind !== 'metered' || !costModel.daily_cap_limit_name) {
-        return { allowed: true, reservation: null };
-      }
+    async tryHold(store, costModel, limits, nowMs, maxCostMicrousd, trackedWrite) {
       const dayUtc = utcDayString(nowMs);
       const key = `${costModel.bucket}\0${dayUtc}`;
-      const estimate = Math.max(0, costModel.estimated_microusd_per_item);
-      const cap = limits[costModel.daily_cap_limit_name];
+      const cap = costModel.daily_cap_limit_name ? limits[costModel.daily_cap_limit_name] : null;
       return withLock(key, async () => {
-        const spent = await store.getDailySpending(costModel.bucket, dayUtc);
-        const effective = spent.total_microusd + (reserved.get(key) ?? 0);
-        if (effective >= cap) return { allowed: false };
-        addReserved(key, estimate);
-        let released = false;
-        const reservation: SpendReservation = {
-          bucket: costModel.bucket,
-          dayUtc,
-          microusd: estimate,
-          release() {
-            if (released) return;
-            released = true;
-            addReserved(key, -estimate);
+        if (cap !== null) {
+          const spent = await store.getDailySpending(costModel.bucket, dayUtc);
+          const effective = spent.total_microusd + (heldByKey.get(key) ?? 0) + maxCostMicrousd;
+          if (effective > cap) return { allowed: false };
+        }
+        if (maxCostMicrousd > 0) addHeld(key, maxCostMicrousd);
+        let settled = false;
+        const hold: SpendHold = {
+          async settle(booking) {
+            await withLock(key, async () => {
+              if (settled) return;
+              settled = true;
+              try {
+                if (booking && (booking.cost_microusd > 0 || booking.units > 0)) {
+                  const write = () =>
+                    store.recordSpending({
+                      bucket: costModel.bucket,
+                      job: 'sync',
+                      day_utc: dayUtc,
+                      cost_microusd: booking.cost_microusd,
+                      units: booking.units,
+                    });
+                  await (trackedWrite ? trackedWrite(write) : write());
+                }
+              } finally {
+                if (maxCostMicrousd > 0) addHeld(key, -maxCostMicrousd);
+              }
+            });
           },
         };
-        return { allowed: true, reservation };
-      });
-    },
-
-    async record(store, entry, dayUtc, trackedWrite) {
-      const key = `${entry.bucket}\0${dayUtc}`;
-      await withLock(key, async () => {
-        const write = () =>
-          store.recordSpending({
-            ...entry,
-            job: 'sync',
-            day_utc: dayUtc,
-          });
-        await (trackedWrite ? trackedWrite(write) : write());
+        return { allowed: true, hold };
       });
     },
   };

@@ -141,9 +141,19 @@ const transientErr = (status: number | null, message: string): ConnectorHttpResp
   message,
 });
 
-export function createConnectorHttp(
+export interface ConnectorHttpExecution {
+  readonly response: ConnectorHttpResponse;
+  readonly oversizedSuccess: boolean;
+}
+
+const plainExec = (response: ConnectorHttpResponse): ConnectorHttpExecution => ({
+  response,
+  oversizedSuccess: false,
+});
+
+export function createConnectorHttpDetailed(
   deps: ConnectorHttpDeps,
-): (req: ConnectorHttpRequest) => Promise<ConnectorHttpResponse> {
+): (req: ConnectorHttpRequest) => Promise<ConnectorHttpExecution> {
   async function sign(req: ConnectorHttpRequest, failedToken?: string): Promise<SignResult> {
     const checked = checkConnectorUrl(deps.httpSpec, req.url);
     if (!checked.ok) return badReq(checked.reason, 0);
@@ -203,7 +213,7 @@ export function createConnectorHttp(
 
     for (let attempt = 0; attempt <= deps.limits.CONNECTOR_HTTP_MAX_RETRIES; attempt += 1) {
       const signed = await sign(req, failedToken);
-      if (!signed.ok) return signed.response;
+      if (!signed.ok) return plainExec(signed.response);
       const body = req.body instanceof Uint8Array ? Buffer.from(req.body) : req.body;
       const backoff = Math.min(
         deps.limits.WORK_RETRY_MAX_MS,
@@ -225,7 +235,9 @@ export function createConnectorHttp(
         });
       } catch (err) {
         if (outer.aborted || attempt >= deps.limits.CONNECTOR_HTTP_MAX_RETRIES) {
-          return transientErr(null, err instanceof Error ? err.message : 'Network error');
+          return plainExec(
+            transientErr(null, err instanceof Error ? err.message : 'Network error'),
+          );
         }
         await sleepAbortable(backoff, outer);
         continue;
@@ -238,29 +250,33 @@ export function createConnectorHttp(
         continue;
       }
       if (res.status === 401 || res.status === 403) {
-        return { outcome: 'auth_expired', status: res.status, message: 'Authentication expired' };
+        return plainExec({
+          outcome: 'auth_expired',
+          status: res.status,
+          message: 'Authentication expired',
+        });
       }
       if (res.status === 429) {
-        return {
+        return plainExec({
           outcome: 'rate_limited',
           status: res.status,
           retryAfterMs: parseRetryAfterMs(res.headers.get('retry-after'), deps.nowMs()),
           message: 'Rate limited',
-        };
+        });
       }
       if (res.status >= 500) {
         if (attempt < deps.limits.CONNECTOR_HTTP_MAX_RETRIES && !outer.aborted) {
           await sleepAbortable(backoff, outer);
           continue;
         }
-        return transientErr(res.status, `Upstream error (${res.status})`);
+        return plainExec(transientErr(res.status, `Upstream error (${res.status})`));
       }
       if (res.status >= 400) {
-        return {
+        return plainExec({
           outcome: 'item_bad',
           status: res.status,
           message: `Request rejected (${res.status})`,
-        };
+        });
       }
       try {
         const bytes = await readWithStall(
@@ -274,25 +290,37 @@ export function createConnectorHttp(
         res.headers.forEach((v, k) => {
           headers[k.toLowerCase()] = v;
         });
-        return {
+        return plainExec({
           outcome: 'ok',
           status: res.status,
           headers,
           bodyText: new TextDecoder().decode(bytes),
           bodyBytes: bytes,
-        };
+        });
       } catch (err) {
         if (err instanceof ResponseTooLargeError) {
           return {
-            outcome: 'item_bad',
-            status: 413,
-            message: 'Response too large: exceeded maximum byte limit',
+            response: {
+              outcome: 'item_bad',
+              status: 413,
+              message: 'Response too large: exceeded maximum byte limit',
+            },
+            oversizedSuccess: res.status >= 200 && res.status < 300,
           };
         }
         if (attempt < deps.limits.CONNECTOR_HTTP_MAX_RETRIES && !outer.aborted) continue;
-        return transientErr(res.status, err instanceof Error ? err.message : 'Stream stalled');
+        return plainExec(
+          transientErr(res.status, err instanceof Error ? err.message : 'Stream stalled'),
+        );
       }
     }
-    return transientErr(null, 'Retries exhausted');
+    return plainExec(transientErr(null, 'Retries exhausted'));
   };
+}
+
+export function createConnectorHttp(
+  deps: ConnectorHttpDeps,
+): (req: ConnectorHttpRequest) => Promise<ConnectorHttpResponse> {
+  const run = createConnectorHttpDetailed(deps);
+  return async (req) => (await run(req)).response;
 }

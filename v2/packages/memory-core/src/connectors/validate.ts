@@ -56,6 +56,7 @@ function checkItem(
   idx: number,
   mode: 'connector' | 'push',
   localSpec: SourceLocalSpec | undefined,
+  maxItems: number,
   err: BatchValidationError[],
 ): void {
   const fb = `items[${idx}]`;
@@ -89,11 +90,14 @@ function checkItem(
     add('saved_at_estimated must be a boolean');
   }
   for (const f of ['folder_external_ids', 'reply_to_external_ids'] as const) {
-    if (
-      raw[f] !== undefined &&
-      (!Array.isArray(raw[f]) || raw[f].some((v: unknown) => !isStr(v)))
-    ) {
-      add(`${f} must be an array of non-empty strings`);
+    if (raw[f] !== undefined) {
+      if (!Array.isArray(raw[f])) {
+        add(`${f} must be an array of non-empty strings`);
+      } else if (raw[f].length > maxItems) {
+        add(`${f} exceeds PUSH_BATCH_MAX_ITEMS`);
+      } else if (raw[f].some((v: unknown) => !isStr(v))) {
+        add(`${f} must be an array of non-empty strings`);
+      }
     }
   }
   if (raw.sender != null) {
@@ -107,14 +111,18 @@ function checkItem(
         add('sender.quoted_author must be a string or null');
       }
       if (!Array.isArray(raw.sender.identities)) add('sender.identities must be an array');
-      else
+      else if (raw.sender.identities.length > maxItems) {
+        add('sender.identities exceeds PUSH_BATCH_MAX_ITEMS');
+      } else {
         raw.sender.identities.forEach((x, i) =>
           checkIdentity(x, id, `sender.identities[${i}]`, err),
         );
+      }
     }
   }
   if (raw.recipients !== undefined) {
     if (!Array.isArray(raw.recipients)) add('recipients must be an array');
+    else if (raw.recipients.length > maxItems) add('recipients exceeds PUSH_BATCH_MAX_ITEMS');
     else raw.recipients.forEach((x, i) => checkIdentity(x, id, `recipients[${i}]`, err));
   }
   if (raw.attachment_ref !== undefined) {
@@ -192,7 +200,9 @@ export function validateNormalizedBatch(
   if (!Array.isArray(raw.items)) {
     return { ok: false, errors: [{ external_id: 'batch', message: 'items must be an array' }] };
   }
-  if (options.mode === 'push' && raw.items.length > options.limits.PUSH_BATCH_MAX_ITEMS) {
+  const maxItems = options.limits.PUSH_BATCH_MAX_ITEMS;
+  const itemsOversized = raw.items.length > maxItems;
+  if (itemsOversized) {
     err.push({ external_id: 'batch', message: 'items exceeds PUSH_BATCH_MAX_ITEMS' });
   }
   const checkList = (
@@ -203,6 +213,10 @@ export function validateNormalizedBatch(
     if (val === undefined) return;
     if (!Array.isArray(val)) {
       err.push({ external_id: 'batch', message: `${name} must be an array` });
+      return;
+    }
+    if (val.length > maxItems) {
+      err.push({ external_id: 'batch', message: `${name} exceeds PUSH_BATCH_MAX_ITEMS` });
       return;
     }
     val.forEach((row, i) => {
@@ -219,6 +233,11 @@ export function validateNormalizedBatch(
         err.push({
           external_id: cid,
           message: 'conversations.alias_external_ids must be an array of non-empty strings',
+        });
+      } else if (c.alias_external_ids.length > maxItems) {
+        err.push({
+          external_id: cid,
+          message: 'conversations.alias_external_ids exceeds PUSH_BATCH_MAX_ITEMS',
         });
       } else {
         const seen = new Set<string>();
@@ -267,7 +286,9 @@ export function validateNormalizedBatch(
     if (c.participants !== undefined) {
       if (!Array.isArray(c.participants))
         err.push({ external_id: cid, message: 'participants must be an array' });
-      else c.participants.forEach((p, j) => checkIdentity(p, cid, `participants[${j}]`, err));
+      else if (c.participants.length > maxItems) {
+        err.push({ external_id: cid, message: 'participants exceeds PUSH_BATCH_MAX_ITEMS' });
+      } else c.participants.forEach((p, j) => checkIdentity(p, cid, `participants[${j}]`, err));
     }
     if (c.metadata !== undefined && !isObj(c.metadata)) {
       err.push({ external_id: cid, message: 'conversations.metadata must be an object' });
@@ -292,7 +313,11 @@ export function validateNormalizedBatch(
       err.push({ external_id: fid, message: 'folders.metadata must be an object' });
     }
   });
-  raw.items.forEach((item, idx) => checkItem(item, idx, options.mode, options.localSpec, err));
+  if (!itemsOversized) {
+    raw.items.forEach((item, idx) =>
+      checkItem(item, idx, options.mode, options.localSpec, maxItems, err),
+    );
+  }
   if (raw.cursor !== undefined && !isObj(raw.cursor))
     err.push({ external_id: 'batch', message: 'cursor must be an object' });
   if (raw.done !== undefined && typeof raw.done !== 'boolean')

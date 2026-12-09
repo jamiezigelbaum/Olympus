@@ -1,15 +1,15 @@
 // Extract/prepare stage runner, original file resolution, work-folder lifecycle,
 // and extract-before-screen media exception (Plan 3.2, 7, P9, L0 Amendments 17 & 18).
 
-import { lstat, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { accountOriginalPath } from '../account-files.ts';
 import { createConnectorHttp } from '../connectors/http.ts';
 import { orderByParent } from '../connectors/ingest.ts';
-import { errnoCode } from '../connectors/local-files.ts';
+import { walkPathUnderDataDir } from '../connectors/local-files.ts';
 import type { ModelRunResult } from '../contracts/model-provider.ts';
 import type { ItemOriginal, RecordExtractResultInput, ScopedItem } from '../contracts/store.ts';
-import { type OwnedDir, openOwnedDir } from '../owned-dir.ts';
+import { type OwnedDir, OwnedDirError, openOwnedDir } from '../owned-dir.ts';
 import { handleStageErr, type StageContext, withStageFlight } from './stages.ts';
 
 const OWNER_FILE_MODE = 0o600; // number-ok: POSIX owner-only file permissions
@@ -36,7 +36,7 @@ type ResolveExtractOutcome =
 
 export function openExtractWorkDir(dataDir: string): OwnedDir {
   return openOwnedDir({
-    parent: resolve(dataDir),
+    parent: dataDir,
     name: EXTRACT_WORK_DIR,
     owner: EXTRACT_WORK_OWNER,
   });
@@ -59,19 +59,19 @@ async function resolveExtractFile(
 
   if (original.kind === 'local') {
     const filePath = accountOriginalPath(ctx.dataDir, item.account_id, item.id);
-    let st;
-    try {
-      st = await lstat(filePath);
-    } catch (e) {
-      if (errnoCode(e) === 'ENOENT') {
-        return { kind: 'retry', error: new Error('original_missing') };
+    const check = await walkPathUnderDataDir(ctx.dataDir, filePath, {
+      createDirs: false,
+      leaf: 'file',
+    });
+    if (!check.ok) {
+      if (check.notFound) return { kind: 'retry', error: new Error('original_missing') };
+      if (check.failure.outcome === 'transient') {
+        return { kind: 'retry', error: new Error('original_stat_failed') };
       }
-      return { kind: 'retry', error: new Error('original_stat_failed') };
-    }
-    if (st.isSymbolicLink() || !st.isFile()) {
       return { kind: 'failed', error: 'original_not_regular_file' };
     }
-    if (st.size > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
+    const size = check.stat!.size;
+    if (size > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
       return { kind: 'skip', reason: 'too_large' };
     }
     return {
@@ -80,7 +80,7 @@ async function resolveExtractFile(
         file_path: filePath,
         mime_type: original.mime_type,
         filename: original.filename,
-        size_bytes: st.size,
+        size_bytes: size,
       },
     };
   }
@@ -118,13 +118,21 @@ async function resolveExtractFile(
   if (bytes.byteLength > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
     return { kind: 'skip', reason: 'too_large' };
   }
-  const workDir = ctx.extractWorkDir ?? openExtractWorkDir(ctx.dataDir);
-  const leaf = workDir.makeLeaf(EXTRACT_WORK_LEAF_PREFIX);
+  let workDir: OwnedDir;
+  let leaf: string;
+  try {
+    workDir = ctx.extractWorkDir ?? openExtractWorkDir(ctx.dataDir);
+    leaf = workDir.makeLeaf(EXTRACT_WORK_LEAF_PREFIX);
+  } catch (err) {
+    if (err instanceof OwnedDirError) return { kind: 'failed', error: err.code };
+    throw err;
+  }
   const tempPath = join(leaf, EXTRACT_WORK_FILENAME);
   try {
     await writeFile(tempPath, bytes, { mode: OWNER_FILE_MODE });
   } catch (err) {
     workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
+    if (err instanceof OwnedDirError) return { kind: 'failed', error: err.code };
     throw err;
   }
   return {

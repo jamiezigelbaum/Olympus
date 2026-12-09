@@ -140,14 +140,13 @@ test('(h) ingest people match the generated graph of strong links and source-loc
       expect(result.accepted).toBe(1);
     }
     const ownerByIdentity = new Map<string, string>();
-    for (const person of await store.findPeopleByQuery(commonName)) {
+    for (const person of await store.findPeopleByQuery(commonName, limits.LIST_MAX_LIMIT)) {
       const details = await store.getPersonWithIdentities(person.id);
       for (const identity of details?.identities ?? []) {
         ownerByIdentity.set(identity.id, person.id);
       }
     }
-    const ids = await store.listMatchingItemIds(elevatedScope);
-    const stored = await store.getItems(elevatedScope, [...ids]);
+    const stored = (await store.listItems(elevatedScope, { limit: limits.LIST_MAX_LIMIT })).items;
     const personByLabel = new Map(
       stored.map((row) => [row.external_id, ownerByIdentity.get(row.sender_identity_id ?? '')]),
     );

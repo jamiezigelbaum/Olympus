@@ -1,9 +1,9 @@
-// Spine-supplied ConnectorContext factory (Plan 9, freeze review B, Amendments 8, 17, 18, 21).
+// Spine-supplied ConnectorContext factory (Plan 9, freeze review B, Amendments 8, 17, 18, 21, 34).
 
 import type { ChildProcess } from 'node:child_process';
-import { accountHelperFolder } from '../account-files.ts';
 import type {
   ConnectorContext,
+  ConnectorHttpRequest,
   ConnectorHttpResponse,
   ConnectorLocal,
   SourceCostModel,
@@ -15,11 +15,17 @@ import type { Store } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import { type Account, createPrivateReadScope, type ReadScope } from '../types.ts';
 import type { HelperTable } from './helpers.ts';
-import { createConnectorHttp } from './http.ts';
-import { commitNormalizedBatch, hashExternalItemId } from './ingest.ts';
+import { createConnectorHttpDetailed } from './http.ts';
+import { commitNormalizedBatch, hashExternalItemId, InvalidBatchError } from './ingest.ts';
 import { createConnectorLocal } from './local-files.ts';
 import { createCustomSessionStore } from './oauth.ts';
-import { createSpendGuard, type SpendGuard, utcDayString } from './spend.ts';
+import {
+  createSpendGuard,
+  resolveBilledSpend,
+  type SpendGuard,
+  utcDayString,
+  validateRequestSpend,
+} from './spend.ts';
 
 export { utcDayString };
 
@@ -37,7 +43,6 @@ export interface CreateConnectorContextOptions {
   readonly trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly onEmit?: () => void;
   readonly dataDir?: string;
-  readonly localRoot?: string;
   readonly helpers?: HelperTable;
   readonly beforeHelperAction?: (
     accountId: string,
@@ -79,11 +84,7 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
     opts.descriptor.parts[0];
   const costModel: SourceCostModel = part?.costModel ?? { kind: 'free' };
 
-  const localRoot =
-    opts.localRoot ??
-    (opts.dataDir ? accountHelperFolder(opts.dataDir, opts.account.id) : undefined);
-
-  const rawHttp = createConnectorHttp({
+  const rawHttp = createConnectorHttpDetailed({
     accountId: opts.account.id,
     auth: opts.descriptor.auth,
     httpSpec: opts.descriptor.http,
@@ -94,8 +95,19 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
     maxBytes: limits.EXTRACT_MAX_FILE_BYTES,
   });
 
-  async function http(req: Parameters<typeof rawHttp>[0]): Promise<ConnectorHttpResponse> {
-    const slot = await spendGuard.tryReserve(opts.store, costModel, limits, nowMs());
+  async function http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse> {
+    if (costModel.kind !== 'metered') return (await rawHttp(req)).response;
+    const spendErr = validateRequestSpend(req.spend);
+    if (spendErr !== null) return { outcome: 'item_bad', status: 0, message: spendErr };
+    const spend = req.spend!;
+    const slot = await spendGuard.tryHold(
+      opts.store,
+      costModel,
+      limits,
+      nowMs(),
+      spend.max_cost_microusd,
+      opts.trackedWrite,
+    );
     if (!slot.allowed) {
       return {
         outcome: 'rate_limited',
@@ -104,19 +116,29 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
         message: 'Daily spend cap reached',
       };
     }
+    let settled = false;
     try {
-      return await rawHttp(req);
+      const { response, oversizedSuccess } = await rawHttp(req);
+      const booking =
+        response.outcome === 'ok'
+          ? resolveBilledSpend(spend, response)
+          : oversizedSuccess
+            ? { units: 0, cost_microusd: spend.max_cost_microusd }
+            : null;
+      settled = true;
+      await slot.hold.settle(booking);
+      return response;
     } finally {
-      slot.reservation?.release();
+      if (!settled) await slot.hold.settle(null);
     }
   }
 
   const local: ConnectorLocal | undefined = opts.descriptor.local
-    ? localRoot
+    ? opts.dataDir
       ? createConnectorLocal({
           accountId: opts.account.id,
           localSpec: opts.descriptor.local,
-          rootDir: localRoot,
+          dataDir: opts.dataDir,
           store: opts.store,
           limits,
           signal: opts.signal,
@@ -160,19 +182,15 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
         trackedWrite: opts.trackedWrite,
         onEmit: opts.onEmit,
         dataDir: opts.dataDir,
-        localRoot,
         localSpec: opts.descriptor.local,
       });
       if (res.validationFailed) {
         const first = res.errors?.[0];
-        throw new Error(
+        throw new InvalidBatchError(
           first ? `Invalid batch (${first.external_id}): ${first.message}` : 'Invalid batch',
         );
       }
       return { accepted: res.accepted };
-    },
-    recordSpend: async (entry) => {
-      await spendGuard.record(opts.store, entry, utcDayString(nowMs()), opts.trackedWrite);
     },
     ...(opts.descriptor.auth.kind === 'custom_session'
       ? { sessionStore: createCustomSessionStore(opts.credentialStore, opts.account.id) }

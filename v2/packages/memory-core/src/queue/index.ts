@@ -146,7 +146,6 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       const part = d?.parts.find((p) => p.partId === acct.part) ?? d?.parts[0];
       const conn = connectorsBySource.get(acct.source);
       if (!d || !part || !conn) continue;
-      inFlightSyncAccounts.add(acct.id);
       void runAccountSync(sDeps, acct, d, part, conn).catch(() => undefined);
     }
   }

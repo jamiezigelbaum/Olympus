@@ -8,7 +8,7 @@ import { accountHelperFolder } from '../account-files.ts';
 import type { ConnectorHelperRunResult, SourceDescriptor } from '../contracts/connector.ts';
 import type { Limits } from '../limits.ts';
 import type { Account } from '../types.ts';
-import { ensureOwnerDirReal } from './local-files.ts';
+import { walkPathUnderDataDir } from './local-files.ts';
 
 export interface HelperActionSpec {
   readonly args: readonly string[];
@@ -157,7 +157,9 @@ export async function runHelperAction(opts: {
 
   return new Promise<ConnectorHelperRunResult>((resolve) => {
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
     let settled = false;
+    let stopping = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (res: ConnectorHelperRunResult): void => {
       if (settled) return;
@@ -166,31 +168,47 @@ export async function runHelperAction(opts: {
       signal.removeEventListener('abort', onAbort);
       resolve(res);
     };
-    const killAndFinish = (message: string): void => {
+    const killAndFinish = (outcome: 'transient' | 'item_bad', message: string): void => {
+      if (stopping || settled) return;
+      stopping = true;
+      if (timer !== undefined) clearTimeout(timer);
       void stopChildProcess(child, limits.WORK_RETRY_BASE_MS).finally(() =>
-        finish({ outcome: 'transient', message }),
+        finish({ outcome, message }),
       );
     };
     const resetStall = (): void => {
       if (timer !== undefined) clearTimeout(timer);
-      timer = setTimeout(() => killAndFinish('helper stalled'), limits.HELPER_COMMAND_STALL_MS);
+      timer = setTimeout(
+        () => killAndFinish('transient', 'helper stalled'),
+        limits.HELPER_COMMAND_STALL_MS,
+      );
     };
-    const onAbort = (): void => killAndFinish('helper cancelled');
+    const onAbort = (): void => killAndFinish('transient', 'helper cancelled');
     signal.addEventListener('abort', onAbort, { once: true });
     resetStall();
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (stopping || settled) return;
       resetStall();
+      totalBytes += chunk.byteLength;
+      if (totalBytes > limits.EXTRACT_MAX_FILE_BYTES) {
+        killAndFinish('item_bad', 'helper output exceeded EXTRACT_MAX_FILE_BYTES');
+        return;
+      }
       chunks.push(chunk);
     });
     child.stderr?.on('data', () => {
+      if (stopping || settled) return;
       resetStall();
     });
-    child.once('error', () => finish({ outcome: 'transient', message: 'helper process error' }));
+    child.once('error', () => {
+      if (!stopping) finish({ outcome: 'transient', message: 'helper process error' });
+    });
     child.once('close', (code) => {
+      if (stopping) return;
       finish({
         outcome: 'ok',
         exit_code: code ?? 1,
-        output: Buffer.concat(chunks).toString('utf8'),
+        output: Buffer.concat(chunks, totalBytes).toString('utf8'),
       });
     });
   });
@@ -297,7 +315,25 @@ export function createHelperSupervisor(opts: {
         await stopSlot(account.id, 'stopped');
         return;
       }
-      const rootReal = ensureOwnerDirReal(accountHelperFolder(opts.dataDir, account.id));
+      const helperDir = accountHelperFolder(opts.dataDir, account.id);
+      const rootCheck = await walkPathUnderDataDir(opts.dataDir, helperDir, {
+        createDirs: true,
+        leaf: 'dir',
+      });
+      if (!rootCheck.ok) {
+        await stopSlot(account.id, 'stopped');
+        throw new Error(rootCheck.failure.message);
+      }
+      const handoverCheck = await walkPathUnderDataDir(
+        opts.dataDir,
+        join(helperDir, ...descriptor.local.handover.split('/')),
+        { createDirs: false, leaf: 'dir-or-missing' },
+      );
+      if (!handoverCheck.ok) {
+        await stopSlot(account.id, 'stopped');
+        throw new Error(handoverCheck.failure.message);
+      }
+      const rootReal = rootCheck.fullPath;
       const { env, missingRequired } = buildActionEnv(spec, capture, rootReal, account.config_json);
       const hasConfigKeys =
         capture.envFromConfig !== undefined && Object.keys(capture.envFromConfig).length > 0;

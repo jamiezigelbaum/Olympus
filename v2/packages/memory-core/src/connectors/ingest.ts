@@ -1,14 +1,19 @@
 // Shared batch commit (parents before children, people resolution, local original moves, cursor)
-// and /v1/ingest handler (Plan 9, R31, Amendments 5, 7, 11, 17, 18, 26).
+// and /v1/ingest handler (Plan 9, R31, Amendments 5, 7, 11, 17, 18, 26, 33).
 
 import { createHash } from 'node:crypto';
 import type { NormalizedBatch, NormalizedItem, SourceLocalSpec } from '../contracts/connector.ts';
+import type {
+  IngestEnvelope,
+  IngestHandler,
+  IngestItemError,
+  IngestResponse,
+} from '../contracts/ingest.ts';
 import type { Store } from '../contracts/store.ts';
 import type { SurfaceTokenRecord } from '../contracts/surface-client.ts';
 import type { Limits } from '../limits.ts';
 import { resolveIdentityPerson, resolveSenderPeople } from '../people/index.ts';
 import {
-  type ConversationCard,
   createPrivateReadScope,
   type ExtractStatus,
   type FolderCard,
@@ -20,20 +25,15 @@ import {
   moveKeptLocalOriginals,
   validateBatchLocalAttachments,
 } from './local-files.ts';
-import { type BatchValidationError, validateNormalizedBatch } from './validate.ts';
+import { validateNormalizedBatch } from './validate.ts';
 
-export interface IngestEnvelope {
-  readonly account_id: string;
-  readonly source: string;
-  readonly part: string;
-}
+export type { IngestEnvelope, IngestHandler, IngestItemError, IngestResponse };
 
-export interface IngestResponse {
-  readonly accepted: number;
-  readonly created: number;
-  readonly updated: number;
-  readonly rejected: number;
-  readonly errors?: readonly BatchValidationError[];
+export class InvalidBatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidBatchError';
+  }
 }
 
 export interface BatchCommitOptions {
@@ -47,7 +47,6 @@ export interface BatchCommitOptions {
   readonly trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly onEmit?: () => void;
   readonly dataDir?: string;
-  readonly localRoot?: string;
   readonly localSpec?: SourceLocalSpec;
 }
 
@@ -156,7 +155,7 @@ function recordCommittedPayload(store: Store, accountId: string, payloadHash: st
   byAccount.set(accountId, payloadHash);
 }
 
-const failBatch = (errors: readonly BatchValidationError[]) => ({
+const failBatch = (errors: readonly IngestItemError[]) => ({
   accepted: 0,
   created: 0,
   updated: 0,
@@ -181,7 +180,6 @@ export async function commitNormalizedBatch(
     accountId: opts.accountId,
     hashItemId: hashExternalItemId,
     dataDir: opts.dataDir,
-    localRoot: opts.localRoot,
     localSpec: opts.localSpec,
   });
   if (!localCheck.ok) return failBatch(localCheck.errors);
@@ -204,21 +202,10 @@ export async function commitNormalizedBatch(
   const folderMap = new Map<string, string>();
   const itemMap = new Map<string, string>();
 
-  const findConversationCard = async (externalId: string): Promise<ConversationCard | null> => {
-    const candidate =
-      convMap.get(externalId) ?? hashExternalEntityId('conv', accountId, externalId);
-    const res = await store.listConversations(scope, {
-      filter: { account_id: accountId, conversation_id: candidate },
-      limit: 1,
-    });
-    const rows = Array.isArray(res) ? (res as readonly ConversationCard[]) : res.conversations;
-    return rows[0] ?? null;
-  };
-
   const resolveConvId = async (externalId: string): Promise<string | null> => {
     const cached = convMap.get(externalId);
     if (cached !== undefined) return cached;
-    const found = (await findConversationCard(externalId))?.conversation_id ?? null;
+    const found = (await store.findConversation(accountId, externalId))?.id ?? null;
     if (found) convMap.set(externalId, found);
     return found;
   };
@@ -244,21 +231,6 @@ export async function commitNormalizedBatch(
     }
     for (const c of orderExternal(batch.conversations)) {
       const parentConvId = c.parent_external_id ? await resolveConvId(c.parent_external_id) : null;
-      let title = c.title;
-      if (title.trim().length === 0) {
-        const existing = await findConversationCard(c.external_id);
-        if (existing?.title) {
-          title = existing.title;
-        } else {
-          for (const alias of c.alias_external_ids ?? []) {
-            const aliasCard = await findConversationCard(alias);
-            if (aliasCard?.title) {
-              title = aliasCard.title;
-              break;
-            }
-          }
-        }
-      }
       const saved = await store.upsertConversation({
         id: hashExternalEntityId('conv', accountId, c.external_id),
         account_id: accountId,
@@ -266,7 +238,7 @@ export async function commitNormalizedBatch(
         ...(c.alias_external_ids ? { alias_external_ids: c.alias_external_ids } : {}),
         parent_conversation_id: parentConvId,
         kind: c.kind,
-        title,
+        title: c.title,
         last_item_at: c.last_item_at,
         metadata_json: c.metadata ? JSON.stringify(c.metadata) : undefined,
       });
@@ -296,7 +268,7 @@ export async function commitNormalizedBatch(
     let created = 0;
     let updated = 0;
     let rejected = 0;
-    const errors: BatchValidationError[] = [];
+    const errors: IngestItemError[] = [];
     const keptLocalMoves: { readonly itemId: string; readonly srcPath: string }[] = [];
 
     for (const item of orderExternal(batch.items)) {
@@ -412,7 +384,7 @@ export function createIngestHandler(deps: {
   readonly store: Store;
   readonly limits: Limits;
   readonly onEmit?: () => void;
-}) {
+}): IngestHandler {
   return Object.freeze({
     async ingest(
       envelope: IngestEnvelope,

@@ -1,10 +1,11 @@
-// Safe local-folder ConnectorLocal handle, path containment, and hand-over original moves
-// (L0 Amendments 17 & 18). Never follows symlinks; delegates process launch to helpers.ts.
+// Safe local-folder ConnectorLocal handle, data-dir path walk, and hand-over original moves
+// (L0 Amendments 17, 18, 35). Walks every path a component at a time from dataDir down;
+// never follows symlinks and never creates directories recursively.
 
 import type { ChildProcess } from 'node:child_process';
-import { constants, mkdirSync, realpathSync, type Stats } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
-import { dirname, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { accountHelperFolder, accountOriginalPath } from '../account-files.ts';
 import type {
   ConnectorHelperRunResult,
@@ -29,14 +30,14 @@ export function errnoCode(err: unknown): string | undefined {
   return (err as NodeJS.ErrnoException | null)?.code;
 }
 
-export function ensureOwnerDirReal(dir: string): string {
-  mkdirSync(dir, { recursive: true, mode: OWNER_DIR_MODE });
-  return realpathSync(dir);
-}
-
 export type SafePathResult =
-  | { readonly ok: true; readonly fullPath: string; readonly stat: Stats }
+  | { readonly ok: true; readonly fullPath: string; readonly stat: Stats | null }
   | { readonly ok: false; readonly notFound: boolean; readonly failure: ConnectorLocalFailure };
+
+export interface WalkPathOptions {
+  readonly createDirs: boolean;
+  readonly leaf: 'dir' | 'file' | 'dir-or-missing';
+}
 
 const badPath = (message: string): SafePathResult => ({
   ok: false,
@@ -56,43 +57,94 @@ function fsFail(err: unknown, missingMsg: string, otherMsg: string): SafePathRes
   };
 }
 
-export async function resolveSafeLocalPath(
-  rootReal: string,
-  rel: string,
-  forList: boolean,
+/**
+ * The ONE function that walks any path under `dataDir`, one component at a time from `dataDir`
+ * down: `lstat` every component (directory, never a link), create missing directories singly with
+ * owner-only mode when `createDirs` is true, and compare `realpath` without ever adopting it.
+ */
+export async function walkPathUnderDataDir(
+  dataDir: string,
+  targetPath: string,
+  opts: WalkPathOptions,
 ): Promise<SafePathResult> {
-  const err = checkLocalRelPath(rel, forList);
-  if (err !== null) return badPath(err);
-  if (rel.length === 0) {
-    try {
-      const st = await lstat(rootReal);
-      if (st.isSymbolicLink() || !st.isDirectory()) return badPath('local root is not a directory');
-      return { ok: true, fullPath: rootReal, stat: st };
-    } catch (e) {
-      return fsFail(e, 'cannot access local root', 'cannot access local root');
-    }
-  }
-  const segments = rel.split('/');
-  let current = rootReal;
-  let lastStat!: Stats;
-  for (let i = 0; i < segments.length; i += 1) {
-    current = join(current, segments[i]!);
-    try {
-      lastStat = await lstat(current);
-    } catch (e) {
-      return fsFail(e, 'local path not found', 'cannot stat local path');
-    }
-    if (lastStat.isSymbolicLink()) return badPath('symbolic links are not allowed');
-    if (i < segments.length - 1 && !lastStat.isDirectory()) {
-      return badPath('local path parent is not a directory');
-    }
-  }
+  if (!isAbsolute(dataDir)) return badPath('data directory must be absolute');
+  if (!isAbsolute(targetPath)) return badPath('target path must be absolute');
+
+  let baseStat: Stats;
   try {
-    const resolved = await realpath(current);
-    const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
-    if (!resolved.startsWith(prefix)) return badPath('local path escapes folder');
+    baseStat = await lstat(dataDir);
   } catch (e) {
-    return fsFail(e, 'cannot resolve local path', 'cannot resolve local path');
+    return fsFail(e, 'data directory not found', 'cannot stat data directory');
+  }
+  if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+    return badPath('data directory is not a real directory');
+  }
+  let baseReal: string;
+  try {
+    baseReal = await realpath(dataDir);
+  } catch (e) {
+    return fsFail(e, 'cannot resolve data directory', 'cannot resolve data directory');
+  }
+
+  const rel = relative(dataDir, targetPath);
+  if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) {
+    return badPath('path escapes data directory');
+  }
+  const segments = rel === '' ? [] : rel.split(sep);
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === '.' || seg === '..' || seg.includes('\0')) {
+      return badPath('invalid path component under data directory');
+    }
+  }
+  if (segments.length === 0) {
+    if (opts.leaf === 'file') return badPath('not a regular file');
+    return { ok: true, fullPath: baseReal, stat: baseStat };
+  }
+
+  let current = baseReal;
+  let lastStat: Stats | null = null;
+  for (let i = 0; i < segments.length; i += 1) {
+    const isLast = i === segments.length - 1;
+    const mustBeDir = !isLast || opts.leaf === 'dir' || opts.leaf === 'dir-or-missing';
+    current = join(current, segments[i]!);
+    let st: Stats;
+    try {
+      st = await lstat(current);
+    } catch (e) {
+      if (errnoCode(e) !== 'ENOENT') return fsFail(e, 'local path not found', 'cannot stat path');
+      if (opts.leaf === 'dir-or-missing') {
+        return { ok: true, fullPath: current, stat: null };
+      }
+      if (!opts.createDirs || !mustBeDir) {
+        return fsFail(e, 'local path not found', 'cannot stat path');
+      }
+      try {
+        await mkdir(current, { mode: OWNER_DIR_MODE });
+      } catch (mkdirErr) {
+        if (errnoCode(mkdirErr) !== 'EEXIST') {
+          return fsFail(mkdirErr, 'cannot create directory', 'cannot create directory');
+        }
+      }
+      try {
+        st = await lstat(current);
+      } catch (statErr) {
+        return fsFail(statErr, 'local path not found', 'cannot stat created directory');
+      }
+    }
+    if (st.isSymbolicLink()) return badPath('symbolic links are not allowed');
+    if (mustBeDir) {
+      if (!st.isDirectory()) return badPath('local path component is not a directory');
+    } else if (!st.isFile()) {
+      return badPath('not a regular file');
+    }
+    let actualReal: string;
+    try {
+      actualReal = await realpath(current);
+    } catch (e) {
+      return fsFail(e, 'cannot resolve local path', 'cannot resolve local path');
+    }
+    if (actualReal !== current) return badPath('local path realpath mismatch');
+    lastStat = st;
   }
   return { ok: true, fullPath: current, stat: lastStat };
 }
@@ -100,7 +152,7 @@ export async function resolveSafeLocalPath(
 export interface CreateConnectorLocalOptions {
   readonly accountId: string;
   readonly localSpec: SourceLocalSpec;
-  readonly rootDir: string;
+  readonly dataDir: string;
   readonly store: Store;
   readonly limits: Limits;
   readonly signal: AbortSignal;
@@ -110,25 +162,30 @@ export interface CreateConnectorLocalOptions {
 }
 
 export function createConnectorLocal(opts: CreateConnectorLocalOptions): ConnectorLocal {
-  const rootReal = ensureOwnerDirReal(opts.rootDir);
   const { handover, helper } = opts.localSpec;
-  const isInHandover = (rel: string): boolean => rel === handover || localRelInside(rel, handover);
+  const helperTarget = (): string => accountHelperFolder(opts.dataDir, opts.accountId);
+  const relTarget = (rel: string): string => join(helperTarget(), ...rel.split('/'));
 
   return Object.freeze({
     async list(rel: string): Promise<ConnectorLocalListResult> {
-      const target = await resolveSafeLocalPath(rootReal, rel, true);
+      const err = checkLocalRelPath(rel, false);
+      if (err !== null || rel !== handover) {
+        return { outcome: 'item_bad', message: 'list is allowed only for handover' };
+      }
+      const target = await walkPathUnderDataDir(opts.dataDir, relTarget(handover), {
+        createDirs: false,
+        leaf: 'dir',
+      });
       if (!target.ok) return target.failure;
-      if (!target.stat.isDirectory()) return { outcome: 'item_bad', message: 'not a directory' };
       let names: string[];
       try {
         names = await readdir(target.fullPath);
       } catch {
         return { outcome: 'transient', message: 'cannot list local directory' };
       }
-      const skipDots = isInHandover(rel);
       const entries: ConnectorLocalEntry[] = [];
       for (const name of names) {
-        if (skipDots && name.startsWith('.')) continue;
+        if (name.startsWith('.')) continue;
         let st: Stats;
         try {
           st = await lstat(join(target.fullPath, name));
@@ -158,16 +215,29 @@ export function createConnectorLocal(opts: CreateConnectorLocalOptions): Connect
     },
 
     async read(rel: string): Promise<ConnectorLocalReadResult> {
-      const target = await resolveSafeLocalPath(rootReal, rel, false);
+      const err = checkLocalRelPath(rel, false);
+      if (err !== null) return { outcome: 'item_bad', message: err };
+      const target = await walkPathUnderDataDir(opts.dataDir, relTarget(rel), {
+        createDirs: false,
+        leaf: 'file',
+      });
       if (!target.ok) return target.failure;
-      if (!target.stat.isFile()) return { outcome: 'item_bad', message: 'not a regular file' };
+      if (!target.stat || target.stat.size > opts.limits.EXTRACT_MAX_FILE_BYTES) {
+        return { outcome: 'item_bad', message: 'file exceeds EXTRACT_MAX_FILE_BYTES' };
+      }
       const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
       let fh: Awaited<ReturnType<typeof open>> | undefined;
       try {
         fh = await open(target.fullPath, flags);
         const st = await fh.stat();
         if (!st.isFile()) return { outcome: 'item_bad', message: 'not a regular file' };
+        if (st.size > opts.limits.EXTRACT_MAX_FILE_BYTES) {
+          return { outcome: 'item_bad', message: 'file exceeds EXTRACT_MAX_FILE_BYTES' };
+        }
         const buf = await fh.readFile();
+        if (buf.byteLength > opts.limits.EXTRACT_MAX_FILE_BYTES) {
+          return { outcome: 'item_bad', message: 'file exceeds EXTRACT_MAX_FILE_BYTES' };
+        }
         return {
           outcome: 'ok',
           bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
@@ -190,11 +260,13 @@ export function createConnectorLocal(opts: CreateConnectorLocalOptions): Connect
       if (!localRelInside(rel, handover)) {
         return { outcome: 'item_bad', message: 'path is outside handover' };
       }
-      const target = await resolveSafeLocalPath(rootReal, rel, false);
+      const target = await walkPathUnderDataDir(opts.dataDir, relTarget(rel), {
+        createDirs: false,
+        leaf: 'file',
+      });
       if (!target.ok) {
         return target.notFound ? { outcome: 'ok', removed: false } : target.failure;
       }
-      if (!target.stat.isFile()) return { outcome: 'item_bad', message: 'not a regular file' };
       try {
         await unlink(target.fullPath);
         return { outcome: 'ok', removed: true };
@@ -210,12 +282,22 @@ export function createConnectorLocal(opts: CreateConnectorLocalOptions): Connect
       if (!spec || !Object.hasOwn(spec.actions, action)) {
         return { outcome: 'item_bad', message: 'unknown helper action' };
       }
+      const helperCheck = await walkPathUnderDataDir(opts.dataDir, helperTarget(), {
+        createDirs: true,
+        leaf: 'dir',
+      });
+      if (!helperCheck.ok) return helperCheck.failure;
+      const handoverCheck = await walkPathUnderDataDir(opts.dataDir, relTarget(handover), {
+        createDirs: false,
+        leaf: 'dir-or-missing',
+      });
+      if (!handoverCheck.ok) return handoverCheck.failure;
       await opts.beforeAction?.(opts.accountId, helper, action);
       const acct = await opts.store.getAccount(opts.accountId);
       return runHelperAction({
         spec,
         actionName: action,
-        rootReal,
+        rootReal: helperCheck.fullPath,
         configJson: acct?.config_json ?? '{}',
         limits: opts.limits,
         signal: opts.signal,
@@ -244,7 +326,6 @@ export async function validateBatchLocalAttachments(opts: {
   readonly accountId: string;
   readonly hashItemId: (accountId: string, externalId: string) => string;
   readonly dataDir?: string;
-  readonly localRoot?: string;
   readonly localSpec?: SourceLocalSpec;
 }): Promise<
   | { readonly ok: true; readonly sources: ReadonlyMap<NormalizedItem, string> }
@@ -258,28 +339,40 @@ export async function validateBatchLocalAttachments(opts: {
   for (const item of opts.items) {
     if (item.status === 'deleted' || item.attachment_ref?.local_path === undefined) continue;
     const localPath = item.attachment_ref.local_path;
-    const localRoot =
-      opts.localRoot ?? (opts.dataDir ? accountHelperFolder(opts.dataDir, opts.accountId) : null);
-    if (!opts.dataDir || !localRoot || !opts.localSpec) {
+    if (!opts.dataDir || !opts.localSpec) {
       pushErr(item.external_id, 'requires configured local helper folder');
       continue;
     }
-    const rootReal = ensureOwnerDirReal(localRoot);
-    const target = await resolveSafeLocalPath(rootReal, localPath, false);
+    const helperDir = accountHelperFolder(opts.dataDir, opts.accountId);
+    const srcCandidate = join(helperDir, ...localPath.split('/'));
+    const destPath = accountOriginalPath(
+      opts.dataDir,
+      opts.accountId,
+      opts.hashItemId(opts.accountId, item.external_id),
+    );
+    const destDirCheck = await walkPathUnderDataDir(opts.dataDir, dirname(destPath), {
+      createDirs: false,
+      leaf: 'dir-or-missing',
+    });
+    if (!destDirCheck.ok) {
+      pushErr(item.external_id, destDirCheck.failure.message);
+      continue;
+    }
+    const target = await walkPathUnderDataDir(opts.dataDir, srcCandidate, {
+      createDirs: false,
+      leaf: 'file',
+    });
     if (target.ok) {
-      if (!target.stat.isFile()) pushErr(item.external_id, 'must be a regular file');
-      else sources.set(item, target.fullPath);
+      sources.set(item, srcCandidate);
       continue;
     }
     if (target.notFound) {
-      const dest = accountOriginalPath(
-        opts.dataDir,
-        opts.accountId,
-        opts.hashItemId(opts.accountId, item.external_id),
-      );
-      const destStat = await lstat(dest).catch(() => null);
-      if (destStat && !destStat.isSymbolicLink() && destStat.isFile()) {
-        sources.set(item, join(rootReal, ...localPath.split('/')));
+      const destCheck = await walkPathUnderDataDir(opts.dataDir, destPath, {
+        createDirs: false,
+        leaf: 'file',
+      });
+      if (destCheck.ok) {
+        sources.set(item, srcCandidate);
         continue;
       }
     }
@@ -295,15 +388,27 @@ export async function moveKeptLocalOriginals(
 ): Promise<void> {
   for (const { itemId, srcPath } of moves) {
     const dst = accountOriginalPath(dataDir, accountId, itemId);
-    await mkdir(dirname(dst), { recursive: true, mode: OWNER_DIR_MODE });
-    try {
-      await rename(srcPath, dst);
-    } catch (e) {
-      if (errnoCode(e) === 'ENOENT') {
-        const dstStat = await lstat(dst).catch(() => null);
-        if (dstStat && !dstStat.isSymbolicLink() && dstStat.isFile()) continue;
-      }
-      throw e;
+    const dirCheck = await walkPathUnderDataDir(dataDir, dirname(dst), {
+      createDirs: true,
+      leaf: 'dir',
+    });
+    if (!dirCheck.ok) throw new Error(dirCheck.failure.message);
+    const dstReal = join(dirCheck.fullPath, basename(dst));
+    const existingDst = await lstat(dstReal).catch((e) =>
+      errnoCode(e) === 'ENOENT' ? null : Promise.reject(e),
+    );
+    if (existingDst && (existingDst.isSymbolicLink() || !existingDst.isFile())) {
+      throw new Error('original destination is not a regular file');
     }
+    const srcCheck = await walkPathUnderDataDir(dataDir, srcPath, {
+      createDirs: false,
+      leaf: 'file',
+    });
+    if (srcCheck.ok) {
+      await rename(srcCheck.fullPath, dstReal);
+      continue;
+    }
+    if (srcCheck.notFound && existingDst && existingDst.isFile()) continue;
+    throw new Error(srcCheck.failure.message);
   }
 }
