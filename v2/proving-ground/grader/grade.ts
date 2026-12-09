@@ -1,25 +1,33 @@
 /**
- * Structure-only declarative ask grader (Walls 1, 2, 4):
+ * Structure-only declarative ask grader (Walls 1, 2, 4, 5):
  * - All decoding via `schema.ts`; all comparing via `compare.ts`.
  * - Each check kind scored in one place (`scoreCheck`); ask loop adds up only.
+ * - Transcript stores `tool_calls` only (no `first_tool`); result stores
+ *   `first_tool_status` once (never duplicated inside `result.checks`).
  */
+import type { TurnFacts } from '../../packages/memory-core/src/contracts/surface-client.ts';
 import type {
+  AnswerInput,
+  ListInput,
   MediaKind,
+  ReadInput,
   ResolvedSender,
+  SearchInput,
   TotalMatching,
 } from '../../packages/memory-core/src/types.ts';
 import type { CheckSpec, PracticeAsk, ToolName, TurnContext } from '../archive/asks.ts';
 import type { ExpectedMessageSender } from '../archive/world.ts';
 import {
-  isSpanOnTokenEdges,
   matchFactInSpan,
   sameNumber,
   sameSequence,
   sameSet,
+  spanCutsNoToken,
   tokenize,
 } from './compare.ts';
 import {
   buildTurn,
+  EngineHttpError,
   ReplySchemaError,
   TURN_CONTEXT_TABLE,
   type EngineClient,
@@ -35,6 +43,13 @@ import {
 } from './schema.ts';
 
 export type CheckStatus = 'pass' | 'fail' | 'not_graded';
+export type EvidenceCheckKind =
+  | 'ids_exact_set'
+  | 'ids_exact_sequence'
+  | 'cites_items'
+  | 'cut_short_honest'
+  | 'counts_exact'
+  | 'gate_outcome';
 export interface StatusCounts {
   pass: number;
   fail: number;
@@ -76,8 +91,34 @@ export interface NormalizedReply {
   deep_read_truncated?: boolean;
   truncated_at_turn_cap?: boolean;
 }
+export type TimingToolName = 'olympus_list' | 'olympus_read' | 'olympus_search' | 'olympus_answer';
+export type TimingTargetId = 'P1' | 'P2' | 'P3' | 'P4';
+export interface TimingSeed {
+  readonly askId: string;
+  readonly tool: TimingToolName;
+  readonly targetId: TimingTargetId;
+  readonly context: TurnContext;
+  readonly turn: TurnFacts;
+  readonly input: Record<string, unknown>;
+  readonly useSecure: boolean;
+}
+export interface TimingSummary {
+  samples: number[];
+  distinct_call_count: number;
+  unanswered_count: number;
+}
+const TOOL_TO_TIMING_TARGET: Readonly<Partial<Record<ToolName, TimingTargetId>>> = {
+  olympus_list: 'P1',
+  olympus_read: 'P2',
+  olympus_search: 'P3',
+  olympus_answer: 'P4',
+};
 export interface CheckOutcome {
   kind: CheckSpec['kind'];
+  status: CheckStatus;
+}
+export interface EvidenceCheckOutcome {
+  kind: EvidenceCheckKind;
   status: CheckStatus;
 }
 export interface AskGradeResult {
@@ -97,7 +138,7 @@ export interface AskGradeResult {
   target_item_state: TargetItemState | null;
   ranks: StepRanks | null;
   elapsed_ms: number;
-  checks?: CheckOutcome[];
+  checks?: EvidenceCheckOutcome[];
   pages?: number;
   followup_evidence?: CheckStatus;
 }
@@ -147,6 +188,11 @@ export function loadAsks(raw: unknown): AskSpec[] {
       if (!chks) continue;
       const sem = checkChecksSemantics(chks);
       if (sem) throw new Error(`asks_loader_invalid_field:${ask.id}${sub}.${sem}`);
+      for (const c of chks) {
+        if (c.kind === 'first_tool') {
+          throw new Error(`asks_loader_forbidden_first_tool_check:${ask.id}${sub}`);
+        }
+      }
     }
   }
   return list;
@@ -154,15 +200,15 @@ export function loadAsks(raw: unknown): AskSpec[] {
 
 export function loadTranscript(raw: unknown): Record<string, ToolName> {
   assertSchema(validateTranscriptDoc, raw, 'transcript_invalid');
-  type Tx = { first_tool?: ToolName; tool_calls?: ToolName[] };
-  const pull = (r: Tx): ToolName => r.first_tool ?? r.tool_calls![0]!;
-  if (Array.isArray(raw))
+  type Tx = { tool_calls: ToolName[] };
+  if (Array.isArray(raw)) {
     return Object.fromEntries(
-      (raw as Array<Tx & { ask_id: string }>).map((r) => [r.ask_id, pull(r)]),
+      (raw as Array<Tx & { ask_id: string }>).map((r) => [r.ask_id, r.tool_calls[0]!]),
     );
+  }
   const root = raw as Record<string, unknown>;
   const map = ('transcript' in root ? root.transcript : root) as Record<string, Tx>;
-  return Object.fromEntries(Object.entries(map).map(([id, e]) => [id, pull(e)]));
+  return Object.fromEntries(Object.entries(map).map(([id, e]) => [id, e.tool_calls[0]!]));
 }
 
 function scoreCites(
@@ -181,9 +227,10 @@ function scoreCites(
     const body = itemTexts[cit.item_id];
     if (
       body === undefined ||
-      !isSpanOnTokenEdges(body, cit.start_char, cit.end_char, toksOf(cit.item_id, body))
-    )
+      !spanCutsNoToken(body, cit.start_char, cit.end_char, toksOf(cit.item_id, body))
+    ) {
       return 'fail';
+    }
   }
   const ok = c.expected.every((id) => {
     const body = itemTexts[id];
@@ -227,8 +274,9 @@ export function scoreCheck(
       (!c.senders || sameSequence(c.senders, reply.senders, senderKey, true));
     return { kind: c.kind, status: ok ? 'pass' : 'fail' };
   }
-  if (c.kind === 'cites_items')
+  if (c.kind === 'cites_items') {
     return { kind: c.kind, status: scoreCites(c, reply.citations, itemTexts) };
+  }
   if (c.kind === 'cut_short_honest') {
     const marked =
       reply.pool_capped === true ||
@@ -293,6 +341,9 @@ interface ExecOut {
   state: TargetItemState | null;
   pages: number;
   elapsedMs: number;
+  firstCallElapsedMs: number;
+  answered: boolean;
+  seed?: TimingSeed;
   schemaFailed?: boolean;
 }
 const mkExec = (
@@ -303,7 +354,19 @@ const mkExec = (
   elapsedMs: number,
   pages = 1,
   schemaFailed = false,
-): ExecOut => ({ reply, firstKind, firstLen, state, pages, elapsedMs, schemaFailed });
+  opts: { firstCallElapsedMs?: number; answered?: boolean; seed?: TimingSeed } = {},
+): ExecOut => ({
+  reply,
+  firstKind,
+  firstLen,
+  state,
+  pages,
+  elapsedMs,
+  firstCallElapsedMs: opts.firstCallElapsedMs ?? elapsedMs,
+  answered: opts.answered ?? false,
+  seed: opts.seed,
+  schemaFailed,
+});
 const deniedOut = (firstTool: ToolName | null, code: string, elapsedMs: number, pages = 1) =>
   mkExec(
     { first_tool: firstTool, ids: [], senders: [], citations: [], denied_code: code },
@@ -319,19 +382,32 @@ async function execTool(
   tool: ToolName,
   firstTool: ToolName | null,
   p: Partial<AskSpec> & { id: string; question: string },
-  onTurn?: (turn: { id: string; context: TurnContext }) => void,
+  onTurn?: (turn: { id: string; context: TurnContext } | null) => void,
 ): Promise<ExecOut> {
   const ctx = p.turn_context ?? 'owner';
   const spec = TURN_CONTEXT_TABLE[ctx];
   const turn = buildTurn(ctx, p.id);
   const useSec = spec.use_secure_token;
-  onTurn?.({ id: p.id, context: ctx });
+  const targetId = TOOL_TO_TIMING_TARGET[tool];
+  const mkSeed = (input: Record<string, unknown>): TimingSeed | undefined =>
+    targetId
+      ? {
+          askId: p.id,
+          tool: tool as TimingToolName,
+          targetId,
+          context: ctx,
+          turn,
+          input,
+          useSecure: useSec,
+        }
+      : undefined;
   if (ctx === 'pre_approval' && spec.secure_send_mode) {
     await client.manage(
       { action: 'setup', op: 'set_policy', secure_send_mode: spec.secure_send_mode },
       buildTurn('owner', `${p.id}:policy-set`),
     );
   }
+  onTurn?.({ id: p.id, context: ctx });
   try {
     if (tool === 'olympus_search') {
       const inp = {
@@ -364,6 +440,8 @@ async function execTool(
         h0 ? 'live' : null,
         r.elapsedMs,
         r.pages,
+        false,
+        { firstCallElapsedMs: r.firstElapsedMs, answered: true, seed: mkSeed(inp) },
       );
     }
     if (tool === 'olympus_read') {
@@ -400,6 +478,8 @@ async function execTool(
         apReq ? 'approval_required' : its[0] || msgs[0] ? 'live' : null,
         r.elapsedMs,
         r.pages,
+        false,
+        { firstCallElapsedMs: r.firstElapsedMs, answered: true, seed: mkSeed(inp) },
       );
     }
     if (tool === 'olympus_list') {
@@ -437,6 +517,9 @@ async function execTool(
         its[0]?.preview?.length ?? null,
         its[0]?.extract_status ?? null,
         r.elapsedMs,
+        1,
+        false,
+        { firstCallElapsedMs: r.elapsedMs, answered: true, seed: mkSeed(inp) },
       );
     }
     if (tool === 'olympus_answer') {
@@ -471,6 +554,9 @@ async function execTool(
         r.data.answer.length,
         apReq ? 'approval_required' : citations.length ? 'live' : null,
         r.elapsedMs,
+        1,
+        false,
+        { firstCallElapsedMs: r.elapsedMs, answered: true, seed: mkSeed(inp) },
       );
     }
     const r = await client.manage(
@@ -493,7 +579,10 @@ async function execTool(
       r.elapsedMs,
     );
   } catch (err) {
-    if (err instanceof ReplySchemaError)
+    if (
+      err instanceof ReplySchemaError ||
+      (err instanceof EngineHttpError && err.status === 400) // number-ok: HTTP 400
+    ) {
       return mkExec(
         { first_tool: firstTool, ids: [], senders: [], citations: [] },
         null,
@@ -503,8 +592,10 @@ async function execTool(
         1,
         true,
       );
+    }
     throw err;
   } finally {
+    onTurn?.(null);
     if (ctx === 'pre_approval') {
       await client.manage(
         { action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' },
@@ -514,13 +605,79 @@ async function execTool(
   }
 }
 
+export async function runTimingPass(
+  client: EngineClient,
+  seeds: readonly TimingSeed[],
+  initialSamples: Readonly<Partial<Record<TimingTargetId, readonly number[]>>>,
+  minByTarget: Readonly<Record<string, number>>,
+  opts: {
+    onTurn?: (turn: { id: string; context: TurnContext } | null) => void;
+    onModelTurn?: (turnId: string) => void;
+  } = {},
+): Promise<Record<TimingTargetId, TimingSummary>> {
+  const out = {} as Record<TimingTargetId, TimingSummary>;
+  for (const id of ['P1', 'P2', 'P3', 'P4'] as const) {
+    const list = seeds.filter((s) => s.targetId === id);
+    const samples = [...(initialSamples[id] ?? [])];
+    const minNeeded = minByTarget[id] ?? 0;
+    let unanswered = 0;
+    if (list.length > 0 && samples.length < minNeeded) {
+      const deficit = minNeeded - samples.length;
+      for (let i = 0; i < deficit; i++) {
+        const seed = list[i % list.length]!;
+        const spec = TURN_CONTEXT_TABLE[seed.context];
+        const proxyTurnId = `${seed.askId}:timing:${i + 1}`;
+        if (seed.context === 'pre_approval' && spec.secure_send_mode) {
+          await client.manage(
+            { action: 'setup', op: 'set_policy', secure_send_mode: spec.secure_send_mode },
+            buildTurn('owner', `${proxyTurnId}:policy-set`),
+          );
+        }
+        opts.onTurn?.({ id: proxyTurnId, context: seed.context });
+        if (seed.tool === 'olympus_answer') opts.onModelTurn?.(proxyTurnId);
+        try {
+          const r =
+            seed.tool === 'olympus_list'
+              ? await client.list(seed.input as ListInput, seed.turn, seed.useSecure)
+              : seed.tool === 'olympus_read'
+                ? await client.read(seed.input as ReadInput, seed.turn, {
+                    paginate: false,
+                    useSecure: seed.useSecure,
+                  })
+                : seed.tool === 'olympus_search'
+                  ? await client.search(seed.input as SearchInput, seed.turn, {
+                      paginate: false,
+                      useSecure: seed.useSecure,
+                    })
+                  : await client.answer(seed.input as AnswerInput, seed.turn, seed.useSecure);
+          if (r.data.status === 'done') samples.push(r.elapsedMs);
+          else unanswered++;
+        } catch {
+          unanswered++;
+        } finally {
+          opts.onTurn?.(null);
+          if (seed.context === 'pre_approval') {
+            await client.manage(
+              { action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' },
+              buildTurn('owner', `${proxyTurnId}:policy-reset`),
+            );
+          }
+        }
+      }
+    }
+    out[id] = { samples, distinct_call_count: list.length, unanswered_count: unanswered };
+  }
+  return out;
+}
+
 export async function gradeAsks(
   client: EngineClient,
   asks: readonly AskSpec[],
   opts: {
     itemTexts?: Readonly<Record<string, string>>;
     transcript?: Readonly<Record<string, ToolName>>;
-    onTurn?: (turn: { id: string; context: TurnContext }) => void;
+    onTurn?: (turn: { id: string; context: TurnContext } | null) => void;
+    onTimingSeed?: (seed: TimingSeed, firstCallElapsedMs: number) => void;
   } = {},
 ): Promise<AskGradeResult[]> {
   const itemTexts = opts.itemTexts ?? {};
@@ -560,11 +717,18 @@ export async function gradeAsks(
       followupEvidence = summarizeEvidence(fOutcomes);
       allOutcomes = [...outcomes, ...fOutcomes];
     }
+    const evidence = summarizeEvidence(allOutcomes);
+    if (evidence === 'pass' && res.answered && res.seed) {
+      opts.onTimingSeed?.(res.seed, res.firstCallElapsedMs);
+    }
+    const evidenceChecks = outcomes.filter(
+      (o): o is EvidenceCheckOutcome => o.kind !== 'first_tool',
+    );
     const base: AskGradeResult = {
       id: ask.id,
       status: ask.status ?? 'kept',
       held_out: restricted,
-      evidence: summarizeEvidence(allOutcomes),
+      evidence,
       answer: 'not_graded',
       first_tool_status: scoreCheck(
         { kind: 'first_tool', expected: ask.expected_first_tool },
@@ -591,7 +755,7 @@ export async function gradeAsks(
         ? base
         : {
             ...base,
-            checks: outcomes,
+            checks: evidenceChecks,
             ...(res.pages > 1 ? { pages: res.pages } : {}),
             ...(followupEvidence !== undefined ? { followup_evidence: followupEvidence } : {}),
           },

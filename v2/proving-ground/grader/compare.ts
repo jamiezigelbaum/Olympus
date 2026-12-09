@@ -1,6 +1,8 @@
 /**
  * Wall 2 (One compare): three comparison primitives (sameSet, sameSequence,
  * sameNumber) and one tokenizer used identically on item text and facts.
+ * Corrected Wall 2 rule: a span never cuts a token (start and end may fall on
+ * whitespace or token boundaries, never strictly inside a token).
  */
 export type TokenKind = 'link' | 'number' | 'invalid_number' | 'word' | 'punct';
 export interface Token {
@@ -86,7 +88,8 @@ export function tokenize(text: string): Token[] {
   return tokens;
 }
 
-export function isSpanOnTokenEdges(
+/** True iff [start, end) is within body and neither endpoint falls strictly inside a token. */
+export function spanCutsNoToken(
   body: string,
   start: number,
   end: number,
@@ -101,6 +104,8 @@ export function isSpanOnTokenEdges(
   );
 }
 
+export const isSpanOnTokenEdges = spanCutsNoToken;
+
 export function matchFactInSpan(
   body: string,
   start: number,
@@ -109,7 +114,7 @@ export function matchFactInSpan(
   bodyTokens?: readonly Token[],
 ): boolean {
   const all = bodyTokens ?? tokenize(body);
-  if (!isSpanOnTokenEdges(body, start, end, all)) return false;
+  if (!spanCutsNoToken(body, start, end, all)) return false;
   const span = all.filter((t) => t.start >= start && t.end <= end);
   const want = tokenize(fact);
   if (!want.length || want.length > span.length) return false;
