@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   createElevatedReadScope,
@@ -12,6 +13,7 @@ import {
   type Store,
 } from '@olympus/memory-core';
 import { createScriptedSecretScreen } from '@olympus/memory-core/conformance/store';
+import { V1_READ_PAGE_SIZE } from '../src/read/v1-sql.ts';
 import { realStore } from './write-door-fixtures.ts';
 
 export const evidenceScope = createElevatedReadScope({
@@ -48,6 +50,7 @@ function itemFields(item: Item) {
     body_hash,
     metadata_json,
     extract_status,
+    extract_partial,
     extract_error,
     parent_item_id,
   } = item;
@@ -65,6 +68,7 @@ function itemFields(item: Item) {
     body_hash,
     metadata_json,
     extract_status,
+    extract_partial,
     extract_error,
     parent_item_id,
   };
@@ -86,14 +90,20 @@ async function readItems(store: Store, db: Database) {
 
   // The scoped door omits tombstones. Read their stored fields to detect retained
   // content even if the scope would mask it, and to include deleted items in replay.
-  const hidden = db
-    .query<ReturnType<typeof itemFields>, [number]>(
+  type HiddenItem = Omit<ReturnType<typeof itemFields>, 'extract_partial'> & {
+    extract_partial: 0 | 1;
+  };
+  const hidden: HiddenItem[] = db
+    .query<HiddenItem, [number]>(
       `SELECT id, account_id, source, part, external_id, tier, tier_source, status, title,
-            body_text, body_hash, metadata_json, extract_status, extract_error, parent_item_id
+            body_text, body_hash, metadata_json, extract_status, extract_partial, extract_error,
+            parent_item_id
      FROM items WHERE tier = ? OR status <> 'live'`,
     )
     .all(LEVEL_SECRET);
-  items.push(...hidden.map(itemFields));
+  for (const item of hidden) {
+    items.push({ ...item, extract_partial: item.extract_partial === 1 });
+  }
   const physicalCount = db.query<{ n: number }, []>('SELECT count(*) AS n FROM items').get()!.n;
   assert.equal(items.length, physicalCount, 'item evidence covers every row');
   assert.equal(
@@ -160,19 +170,10 @@ async function inspect<T>(dataDir: string, read: (store: Store, db: Database) =>
   });
 }
 
-function readMembership(db: Database) {
-  return db
-    .query<{ item_id: string; chunk_id: string }, []>(
-      'SELECT item_id, chunk_id FROM chunk_members ORDER BY item_id, chunk_id',
-    )
-    .all();
-}
-
 export function inspectDb(dataDir: string) {
   return inspect<{
     items: Awaited<ReturnType<typeof readItems>>;
     chunks: Awaited<ReturnType<typeof readChunks>>;
-    members: { item_id: string }[];
     fts: number;
     itemNames: { entity_id: string }[];
   }>(dataDir, async (store, db) => ({
@@ -180,7 +181,6 @@ export function inspectDb(dataDir: string) {
     chunks: await readChunks(store, db),
     // Searches suppress Secret and orphan entries. These queries check physical
     // absence, including rows that can never be returned by an FTS or name query.
-    members: readMembership(db),
     fts: db.query<{ n: number }, []>('SELECT count(*) AS n FROM chunks_fts_docsize').get()!.n,
     itemNames: db
       .query<{ entity_id: string }, []>(
@@ -244,14 +244,16 @@ export function snapshotDigest(dataDir: string) {
       'items',
       items.map(({ account_id: _accountId, ...fields }) => fields),
     );
+    const chunks = await readChunks(store, db);
+    // v1-archive src/workers/connector-store/local-index.ts:14293 stores one item_pk.
+    assert.ok(chunks.every((chunk) => chunk.last_item_id === null));
     hashRows(
       'chunks',
-      (await readChunks(store, db)).map(({ embedding, ...fields }) => ({
+      chunks.map(({ embedding, ...fields }) => ({
         ...fields,
         embedding: embedding === null ? '' : Buffer.from(embedding).toString('hex'),
       })),
     );
-    hashRows('chunk members', readMembership(db));
     hashRows(
       'owner rules',
       (await store.listOwnerRules())
@@ -283,4 +285,103 @@ export function snapshotDigest(dataDir: string) {
     hashRows('identities', identities.sort());
     return { items: items.length, digest: sha.digest('hex') };
   });
+}
+
+type Changes = { changes: number };
+type SqlStatement = {
+  all(...args: unknown[]): unknown[];
+  values(...args: unknown[]): unknown[];
+  raw(...args: unknown[]): unknown[];
+  iterate(...args: unknown[]): Iterable<unknown>;
+  run(...args: unknown[]): Changes;
+};
+type SqlDatabase = {
+  filename: string;
+  query(sql: string): SqlStatement;
+  prepare(sql: string, ...args: unknown[]): SqlStatement;
+  run(sql: string, ...args: unknown[]): Changes;
+  exec(sql: string, ...args: unknown[]): Changes;
+};
+
+export async function withMigrationSqlBounds(
+  paths: { root: string; workDir: string; backupDir: string; dataDir: string },
+  migrate: () => Promise<unknown>,
+) {
+  const sourceDirs = [paths.root, paths.workDir, paths.backupDir].flatMap((dir) => [
+    dir,
+    realpathSync(dir),
+  ]);
+  const storeFiles = [paths.dataDir, realpathSync(paths.dataDir)].map((dir) =>
+    join(dir, 'olympus.db'),
+  );
+  const prototype = Database.prototype as SqlDatabase;
+  const { query, prepare, run, exec } = prototype;
+  const watched = new WeakSet<object>();
+  const violations: string[] = [];
+  let sawV1Chunks = false;
+  let sawStoreWrites = false;
+
+  function record(db: SqlDatabase, sql: string, rows: number, writing = false) {
+    const store = storeFiles.includes(db.filename);
+    const v1 = sourceDirs.some((dir) => db.filename.includes(dir + '/'));
+    if (!store && !v1) return;
+    if (v1 && !writing && rows > 0 && /\bFROM\s+chunks\b/i.test(sql)) sawV1Chunks = true;
+    if (store && writing && rows > 0) sawStoreWrites = true;
+    const bound = store ? DEFAULT_LIMITS.STORE_PAGE_ROWS : V1_READ_PAGE_SIZE;
+    if (rows > bound) violations.push(`${rows} rows exceeds ${bound}: ${sql}`);
+  }
+
+  // Observe SQLite operations while the real migration runs. The evidence reads
+  // afterward use their own pagination and do not enter these measurements.
+  function watch(db: SqlDatabase, sql: string, stmt: SqlStatement): SqlStatement {
+    if (watched.has(stmt)) return stmt;
+    watched.add(stmt);
+    for (const key of ['all', 'values', 'raw'] as const) {
+      const method = stmt[key];
+      stmt[key] = (...args) => {
+        const rows = method.apply(stmt, args);
+        record(db, sql, rows.length);
+        return rows;
+      };
+    }
+    const iterate = stmt.iterate;
+    stmt.iterate = function* (...args) {
+      let count = 0;
+      try {
+        for (const row of iterate.apply(stmt, args)) {
+          count++;
+          yield row;
+        }
+      } finally {
+        record(db, sql, count);
+      }
+    };
+    const write = stmt.run;
+    stmt.run = (...args) => {
+      const result = write.apply(stmt, args);
+      record(db, sql, result.changes, true);
+      return result;
+    };
+    return stmt;
+  }
+
+  prototype.query = function (sql) {
+    return watch(this, sql, query.call(this, sql));
+  };
+  prototype.prepare = function (sql, ...args) {
+    return watch(this, sql, prepare.call(this, sql, ...args));
+  };
+  prototype.run = prototype.exec = function (sql, ...args) {
+    const result = run.call(this, sql, ...args);
+    record(this, sql, result.changes, true);
+    return result;
+  };
+  try {
+    await migrate();
+  } finally {
+    Object.assign(prototype, { query, prepare, run, exec });
+  }
+  assert.ok(sawV1Chunks, 'observed the writer reading planted v1 chunks');
+  assert.ok(sawStoreWrites, 'observed the writer committing to the real Store');
+  assert.deepEqual(violations, []);
 }

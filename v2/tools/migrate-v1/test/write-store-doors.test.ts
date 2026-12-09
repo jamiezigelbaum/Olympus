@@ -10,7 +10,7 @@ import {
 import { accountOriginalPath } from '../../../packages/memory-core/src/account-files.ts';
 import { test, withTempDir } from '../../../testkit.ts';
 import { writeFiles, setFolderMode } from './file-state-fixtures.ts';
-import { createV1Reader } from '../src/read/index.ts';
+import { writeV1Root } from '../../../proving-ground/archive/v1-writer.ts';
 import {
   archive,
   digest,
@@ -79,116 +79,36 @@ test('Store doors: settled import, owner rules and explicit people corrections, 
     assert.equal(child.parent_item_id, parent.id);
   }));
 
-test('Chunk membership names the exact item ids and body hashes, even for an unrelated date neighbor', () =>
-  withTempDir('l14-members-', async (dir) => {
+test('Each v1 chunk keeps its one item even when another item shares its conversation and date', () =>
+  withTempDir('l14-chunk-owner-', async (dir) => {
     migrationDoor();
     const p = paths(dir);
-    await archive(p.root);
-    const committed = new Map<string, UpsertItemResult>();
-    let mixedText: string | undefined;
-    let observed: readonly { item_id: string; body_hash: string }[] | undefined;
-    let target: { anchor: string; member: string } | undefined;
+    writeV1Root(p.root);
+    const files = [
+      { id: 'one.txt', body: 'The orchard has ripe pears.' },
+      { id: 'two.txt', body: 'The workshop has spare hinges.' },
+    ];
+    // v1-archive src/workers/connector-store/local-index.ts:14293 writes one item_pk.
+    writeFiles({ ...p, v2DataDir: p.dataDir }, files);
     await successful(p, {
-      createReader(deps) {
-        const reader = createV1Reader(deps);
-        return {
-          ...reader,
-          readDataRoot(root, options) {
-            const snapshot = reader.readDataRoot(root, options);
-            function* pages() {
-              for (const page of snapshot.pages()) {
-                if (!('batch' in page) || target) {
-                  yield page;
-                  continue;
-                }
-                const ready = page.batch.items.filter(
-                  (item) =>
-                    item.body_text &&
-                    item.conversation_external_id &&
-                    page.settlements.some(
-                      (s) => s.external_id === item.external_id && s.chunks.length,
-                    ),
-                );
-                const anchor = ready.at(-1);
-                const member = ready.find(
-                  (item) =>
-                    item !== anchor &&
-                    item.conversation_external_id === anchor?.conversation_external_id,
-                );
-                if (!anchor || !member) {
-                  yield page;
-                  continue;
-                }
-                target = { anchor: anchor.external_id, member: member.external_id };
-                const settlements = page.settlements.map((settlement) =>
-                  settlement.external_id === anchor.external_id
-                    ? {
-                        ...settlement,
-                        chunks: settlement.chunks.map((chunk, index) => {
-                          if (index !== 0) return chunk;
-                          const text = chunk.text + '\n' + member.body_text;
-                          mixedText = text;
-                          return {
-                            ...chunk,
-                            text,
-                            text_hash: digest(Buffer.from(text)),
-                            embedding: null,
-                            members: [
-                              {
-                                external_id: anchor.external_id,
-                                body_hash: digest(Buffer.from(anchor.body_text!)),
-                              },
-                              {
-                                external_id: member.external_id,
-                                body_hash: digest(Buffer.from(member.body_text!)),
-                              },
-                            ],
-                          };
-                        }),
-                      }
-                    : settlement,
-                );
-                yield { ...page, settlements };
-              }
-            }
-            return {
-              ...snapshot,
-              pages,
-              *batches() {
-                for (const page of pages()) if ('batch' in page) yield page;
-              },
-            };
-          },
-        };
-      },
-      openStore: watchStore(
-        (method, [input]) => {
-          if (method !== 'replaceChunks' && method !== 'importSettledItem') return;
-          const piece = (input as ImportSettledItemInput).chunks?.find(
-            ({ text }) => text === mixedText,
-          );
-          if (piece) observed = piece.members;
-        },
-        (method, [input], outcome) => {
-          if (method === 'importSettledItem') {
-            committed.set(
-              (input as ImportSettledItemInput).external_id,
-              outcome as UpsertItemResult,
-            );
-          }
-        },
-      ),
+      openStore: watchStore((method, [input]) => {
+        if (method !== 'importSettledItem') return;
+        for (const chunk of (input as ImportSettledItemInput).chunks ?? []) {
+          assert.equal(chunk.members, undefined);
+          assert.equal(chunk.last_item_id ?? null, null);
+        }
+      }),
     });
-    assert.ok(target && observed);
-    const expected = [target.anchor, target.member].map((id) => {
-      const row = committed.get(id);
-      assert.ok(row, id);
-      return { item_id: row.item_id, body_hash: row.body_hash };
+    const { items, chunks } = await inspectDb(p.dataDir);
+    const expected = files.map(({ id, body }) => {
+      const item = items.find(({ external_id }) => external_id === id);
+      assert.ok(item, id);
+      return [item.id, null, body];
     });
-    const byId = (a: { item_id: string }, b: { item_id: string }) =>
-      a.item_id.localeCompare(b.item_id);
-    assert.deepEqual([...observed].sort(byId), expected.sort(byId));
-    // A real reader has no membership field on this head. Only this hand-over is supplied here.
+    assert.deepEqual(
+      chunks.map(({ item_id, last_item_id, text }) => [item_id, last_item_id, text]).sort(),
+      expected.sort(),
+    );
   }));
 
 test('Originals use placeOriginal after commit, preserve v1 bytes and count missing and Secret files', () =>

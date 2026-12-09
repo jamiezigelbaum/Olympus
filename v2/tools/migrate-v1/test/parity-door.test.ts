@@ -69,7 +69,8 @@ for (const scale of ['small', 'full'] as const) {
         assert.deepEqual(JSON.parse(item.metadata_json), {});
       }
       assert.ok(stored.chunks.every((chunk) => !secretIds.has(chunk.item_id)));
-      assert.ok(stored.members.every((member) => !secretIds.has(member.item_id)));
+      // v1-archive src/workers/connector-store/local-index.ts:14293 gives each chunk one item_pk.
+      assert.ok(stored.chunks.every((chunk) => chunk.last_item_id === null));
       assert.ok(stored.itemNames.every((name) => !secretIds.has(name.entity_id)));
       assert.equal(stored.fts, stored.chunks.length, 'FTS has no orphan document rows');
       assert.equal(result.counts.rejudge, old.filter((item) => item.rejudge).length);
