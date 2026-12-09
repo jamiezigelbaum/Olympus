@@ -274,15 +274,18 @@ const SCOPED_METHOD_SPECS: Record<ScopedStoreMethodName, ScopedMethodSpec> = {
         fx.convOutSPrivId,
         fx.raisedChatItemId,
       ];
+      const chunkWindow = { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT };
       for (const itemId of chunkOwners) {
         const [rPriv, rSec, rS, rEmpty] = await Promise.all([
-          store.getChunksForItem(priv, itemId),
-          store.getChunksForItem(sec, itemId),
-          store.getChunksForItem(scopeS, itemId),
-          store.getChunksForItem(scopeEmpty, itemId),
+          store.getChunksForItem(priv, itemId, chunkWindow),
+          store.getChunksForItem(sec, itemId, chunkWindow),
+          store.getChunksForItem(scopeS, itemId, chunkWindow),
+          store.getChunksForItem(scopeEmpty, itemId, chunkWindow),
         ]);
         expectByteIdentical(rEmpty, rPriv);
-        if (!raised) expectByteIdentical(await store.getChunksForItem(scopeFull, itemId), rSec);
+        if (!raised) {
+          expectByteIdentical(await store.getChunksForItem(scopeFull, itemId, chunkWindow), rSec);
+        }
         const unit = fx.unitByItemId.get(itemId)!;
         if (fx.allowedSetS.has(unit)) {
           expectByteIdentical(rS, rSec);
@@ -292,11 +295,18 @@ const SCOPED_METHOD_SPECS: Record<ScopedStoreMethodName, ScopedMethodSpec> = {
         }
       }
       if (raised) {
-        expect(await store.getChunksForItem(scopeS, fx.standaloneRaisedId)).toHaveLength(0);
-        expect(await store.getChunksForItem(scopeS, fx.raisedChatItemId)).toHaveLength(0);
+        expect(
+          await store.getChunksForItem(scopeS, fx.standaloneRaisedId, chunkWindow),
+        ).toHaveLength(0);
+        expect(await store.getChunksForItem(scopeS, fx.raisedChatItemId, chunkWindow)).toHaveLength(
+          0,
+        );
       }
     },
-    callWithForged: (store, forged, fx) => store.getChunksForItem(forged, fx.standaloneSecInSId),
+    callWithForged: (store, forged, fx) =>
+      store.getChunksForItem(forged, fx.standaloneSecInSId, {
+        limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+      }),
   },
 
   searchFts: {
@@ -431,14 +441,17 @@ const SCOPED_METHOD_SPECS: Record<ScopedStoreMethodName, ScopedMethodSpec> = {
   getReplyEdges: {
     async verify({ store, fx, priv, sec, scopeS, scopeEmpty, scopeFull, raised }) {
       const edgeSrcIds = [fx.convInSPrivId, fx.convOutSPrivId, fx.raisedChatReplyId];
+      const perItem = DEFAULT_LIMITS.READ_MAX_ITEMS;
       const [rPriv, rSec, rS, rEmpty] = await Promise.all([
-        store.getReplyEdges(priv, edgeSrcIds),
-        store.getReplyEdges(sec, edgeSrcIds),
-        store.getReplyEdges(scopeS, edgeSrcIds),
-        store.getReplyEdges(scopeEmpty, edgeSrcIds),
+        store.getReplyEdges(priv, edgeSrcIds, perItem),
+        store.getReplyEdges(sec, edgeSrcIds, perItem),
+        store.getReplyEdges(scopeS, edgeSrcIds, perItem),
+        store.getReplyEdges(scopeEmpty, edgeSrcIds, perItem),
       ]);
       expectByteIdentical(rEmpty, rPriv);
-      if (!raised) expectByteIdentical(await store.getReplyEdges(scopeFull, edgeSrcIds), rSec);
+      if (!raised) {
+        expectByteIdentical(await store.getReplyEdges(scopeFull, edgeSrcIds, perItem), rSec);
+      }
       expect(rS).toHaveLength(3);
       const keyOf = (e: { readonly src_id: string; readonly dst_id: string }): string =>
         `${e.src_id}->${e.dst_id}`;
@@ -460,7 +473,8 @@ const SCOPED_METHOD_SPECS: Record<ScopedStoreMethodName, ScopedMethodSpec> = {
         expect(raisedEdge?.content_withheld).toBe(true);
       }
     },
-    callWithForged: (store, forged, fx) => store.getReplyEdges(forged, [fx.convInSPrivId]),
+    callWithForged: (store, forged, fx) =>
+      store.getReplyEdges(forged, [fx.convInSPrivId], DEFAULT_LIMITS.READ_MAX_ITEMS),
   },
 
   getItemAttachments: {

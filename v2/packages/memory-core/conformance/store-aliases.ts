@@ -523,8 +523,16 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         });
 
         for (const scope of [privateScope, elevatedScope]) {
-          expect(await store.getChunksForItem(scope, b1.item_id)).toHaveLength(0);
-          expect(await store.getChunksForItem(scope, b2.item_id)).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(scope, b1.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(scope, b2.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const fts = await store.searchFts(scope, {
             query: stretchToken,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
