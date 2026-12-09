@@ -377,6 +377,10 @@ export interface Store {
    * than `PUSH_BATCH_MAX_ITEMS` ids, is refused with a `RangeError` and nothing is written.
    */
   applyFolderMembers(input: ApplyFolderMembersInput): Promise<ApplyFolderMembersResult>;
+  /**
+   * On an existing person who is not the owner, `display_name` is not changed: a person's name is
+   * worked out from the person's identities (L0 Amendment 39, below).
+   */
   upsertPerson(input: UpsertPersonInput): Promise<Person>;
   /**
    * Identities and people (L0 Amendment 25):
@@ -385,8 +389,22 @@ export interface Store {
    *   holds this.
    * - `findIdentity` finds a row by its key and nothing else.
    * - `upsertIdentity` never moves a row to another person and never changes its `source`. On an
-   *   existing key it updates `display_name`, `name_source`, `is_shared` and `link_reason` as
-   *   before and returns the row as it stands; the caller reads `person_id` from the result.
+   *   existing key it updates `is_shared` and `link_reason` as before and returns the row as it
+   *   stands; the caller reads `person_id` from the result.
+   * - Names have one rule and the store holds it (L0 Amendment 39):
+   *   - On an existing key `upsertIdentity` replaces `display_name` and `name_source` together,
+   *     and only when the name handed in is not blank and its source stands equal or higher in
+   *     `IDENTITY_NAME_SOURCE_ORDER`. Otherwise both stay. An identity's name never drops in
+   *     source or to blank.
+   *     An identity with no name is held with source raw, whatever source was handed in.
+   *   - A person's name is worked out, never handed in. For a person who is not the owner, the
+   *     same write that writes one of the person's identities, or joins two people, sets the
+   *     person's `display_name` to the name of the person's named identity whose source stands
+   *     highest; among equals, the identity made first. With no named identity the name the person
+   *     was made with stands. It is one statement over one row, found by the index on the person;
+   *     the person's identities are never read into code.
+   *   - So the stored name always equals the name worked out from nothing, whatever the order of
+   *     identity writes and joins.
    * - `joinPeople` is the one function that makes two people one, in one transaction: every
    *   identity, every `item_people` row and every owner rule that named `from` (as its target,
    *   or inside a `person_about` or `person_correction` value) names `into`; a duplicate row is
