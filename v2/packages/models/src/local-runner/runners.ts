@@ -54,10 +54,11 @@ function encodeEmbedItem(item: EmbedJobInput['items'][number]): Record<string, u
         )
       : null;
   return {
+    id: item.id,
     text: item.text ?? '',
+    task: item.task,
     ...(item.image_path !== undefined ? { image: item.image_path } : {}),
     ...(bytes !== null ? { image_bytes: bytes.toString('base64') } : {}),
-    ...(item.task !== undefined ? { task: item.task } : {}),
   };
 }
 
@@ -98,10 +99,6 @@ export function spawnStdioEmbedRunner(
     const pending = new Map<number, PendingEmbedRequest>();
 
     const isAlive = (): boolean => !closing && !tracked.isExited();
-    const failAll = (err: Error): void => {
-      for (const req of pending.values()) req.reject(err);
-      pending.clear();
-    };
     const failStartup = (err: Error): void => {
       if (settled) return;
       settled = true;
@@ -124,7 +121,9 @@ export function spawnStdioEmbedRunner(
       }
       closing = true;
       rl.close();
-      failAll(runnerFail('exited_after_request', message, cause));
+      const err = runnerFail('exited_after_request', message, cause);
+      for (const req of pending.values()) req.reject(err);
+      pending.clear();
     };
     const abortStart = (err: Error): void => {
       if (ready) return;
@@ -140,19 +139,16 @@ export function spawnStdioEmbedRunner(
     }, connectMs);
     unrefTimer(startupTimer);
 
-    child.stdin?.on('error', (err) => {
-      if (startupFatal !== null) return;
-      failProcess(`Embed helper stdin failed: ${errMsg(err)}`, err);
-    });
-    child.on('error', (err) => {
-      if (startupFatal !== null) return;
-      failProcess(`Embed helper failed: ${errMsg(err)}`, err);
-    });
-    child.on('close', (code, sig) => {
-      if (startupFatal !== null) return;
-      const detail = code !== null ? `code ${String(code)}` : `signal ${String(sig)}`;
-      failProcess(`Embed helper exited (${detail})`);
-    });
+    const onChildFail = (message: string, err?: unknown): void => {
+      if (startupFatal === null) failProcess(message, err);
+    };
+    child.stdin?.on('error', (err) =>
+      onChildFail(`Embed helper stdin failed: ${errMsg(err)}`, err),
+    );
+    child.on('error', (err) => onChildFail(`Embed helper failed: ${errMsg(err)}`, err));
+    child.on('close', (code, sig) =>
+      onChildFail(`Embed helper exited (${code !== null ? `code ${code}` : `signal ${sig}`})`),
+    );
 
     const handle: EmbedRunnerHandle = {
       kind: 'embed-stdio',
@@ -172,13 +168,13 @@ export function spawnStdioEmbedRunner(
         return new Promise<EmbedJobOutput>((res, rej) => {
           const onAbort = (): void => {
             pending.delete(id);
-            if (supportsCancel && isAlive()) {
-              try {
+            try {
+              if (supportsCancel && isAlive()) {
                 child.stdin!.write(`${JSON.stringify({ cancel: id })}\n`);
-              } catch {
+              } else {
                 killHelper();
               }
-            } else {
+            } catch {
               killHelper();
             }
             rej(runnerCancel(callSig?.reason));

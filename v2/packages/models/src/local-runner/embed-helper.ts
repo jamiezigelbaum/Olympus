@@ -4,11 +4,12 @@
 import { dlopen, FFIType, ptr, toArrayBuffer, type Pointer } from 'bun:ffi';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { errMsg } from '../err-msg.ts';
+import { errMsg, isObj } from '../err-msg.ts';
 import {
+  ACTIVATION_MODES,
+  OVERFLOW_MODES,
   parseEmbedHelperArgs,
   parseEmbedHelperConfig,
   type EmbedHelperConfig,
@@ -75,7 +76,7 @@ function openLiteRtLibrary(libraryPath: string) {
 
 type LiteRtSymbols = ReturnType<typeof openLiteRtLibrary>;
 
-const ALLOWED_ITEM_KEYS = new Set(['text', 'image', 'image_bytes', 'task']);
+const ALLOWED_ITEM_KEYS = new Set(['id', 'text', 'image', 'image_bytes', 'task']);
 
 function assertImageSize(size: number, maxBytes: number, label: string): void {
   if (size <= 0) throw new Error(`${label} is empty`);
@@ -142,7 +143,7 @@ function createEngine(
       lib.litert_lm_embedding_engine_settings_set_max_input_length(es, cfg.max_input_length);
       lib.litert_lm_embedding_engine_settings_set_min_input_length(es, cfg.min_input_length);
       const setAct = lib.litert_lm_embedding_engine_settings_set_activation_data_type;
-      setAct(es, cfg.activation_data_type);
+      setAct(es, ACTIVATION_MODES[cfg.activation_data_type]);
       if (vision) {
         const setVis = lib.litert_lm_embedding_engine_settings_set_vision_tokens_per_image;
         setVis(es, cfg.vision_tokens_per_image);
@@ -162,49 +163,49 @@ export interface PreparedEmbedInput {
   readonly imageBuf: Buffer | null;
 }
 
+const prepareQueryText = (rawText: string, cfg: EmbedHelperConfig): string =>
+  `${cfg.query_prefix}${rawText}`;
+const prepareDocumentText = (rawText: string, cfg: EmbedHelperConfig): string =>
+  `${cfg.document_prefix}${rawText}`;
+
 export function prepareEmbedItem(
   item: Record<string, unknown>,
   activeVision: boolean,
   cfg: EmbedHelperConfig,
 ): PreparedEmbedInput {
   for (const key of Object.keys(item)) {
-    if (!ALLOWED_ITEM_KEYS.has(key)) {
-      throw new Error(`Unsupported embed item field: ${key}`);
-    }
+    if (!ALLOWED_ITEM_KEYS.has(key)) throw new Error(`Unsupported embed item field: ${key}`);
   }
-  if (item.text !== undefined && typeof item.text !== 'string') {
-    throw new Error('Embed item text must be a string');
-  }
-  if (item.task !== undefined && item.task !== 'query' && item.task !== 'document') {
-    throw new Error(`Unsupported embed task: ${String(item.task)}`);
+  if (item.id !== undefined && typeof item.id !== 'string')
+    throw new Error('Embed item id must be a string');
+  const label = typeof item.id === 'string' && item.id.length > 0 ? item.id : 'unnamed';
+  if (item.text !== undefined && typeof item.text !== 'string')
+    throw new Error(`Embed item "${label}" text must be a string`);
+  if (item.task !== 'query' && item.task !== 'document') {
+    throw new Error(
+      item.task === undefined
+        ? `Embed item "${label}" is missing required task ("query" or "document")`
+        : `Unsupported embed task for "${label}": ${String(item.task)}`,
+    );
   }
   const rawText = item.text ?? '';
   const imageBuf = readImageBytes(item, cfg.max_image_bytes);
-  if (imageBuf && !activeVision) {
+  if (imageBuf && !activeVision)
     throw new Error('Image embedding requested while vision encoder is unavailable');
-  }
-  if (rawText.length === 0 && !imageBuf) {
+  if (rawText.length === 0 && !imageBuf)
     throw new Error('Embed item requires non-empty text or an image');
-  }
   const text =
-    item.task === 'query'
-      ? `${cfg.query_prefix}${rawText}`
-      : item.task === 'document'
-        ? `${cfg.document_prefix}${rawText}`
-        : rawText;
+    item.task === 'query' ? prepareQueryText(rawText, cfg) : prepareDocumentText(rawText, cfg);
   return { text, imageBuf };
 }
 
-function embedOneItem(
+function embedPreparedItem(
   lib: LiteRtSymbols,
   engine: Pointer,
   options: Pointer,
-  item: Record<string, unknown>,
-  activeVision: boolean,
+  { text, imageBuf }: PreparedEmbedInput,
   cfg: EmbedHelperConfig,
-): { dim: number; vector: Float32Array } {
-  const { text, imageBuf } = prepareEmbedItem(item, activeVision, cfg);
-
+): Float32Array {
   const handles: Pointer[] = [];
   const pinned: Buffer[] = [];
   const pushInput = (kind: number, buf: Buffer, label: string): void => {
@@ -240,12 +241,15 @@ function embedOneItem(
       const response = lib.litert_lm_embedding_responses_get_at(responses, 0n) as Pointer | null;
       if (!response) throw new Error('LiteRT-LM returned null embedding response');
       const dim = Number(lib.litert_lm_embedding_response_get_size(response));
+      if (dim !== cfg.dimension) {
+        throw new Error(`LiteRT-LM returned embedding dimension ${dim}, expected ${cfg.dimension}`);
+      }
       const valPtr = lib.litert_lm_embedding_response_get_values(response) as Pointer | null;
-      if (!valPtr || dim <= 0) throw new Error('LiteRT-LM returned empty embedding vector');
+      if (!valPtr) throw new Error('LiteRT-LM returned empty embedding vector');
       const rawBuf = toArrayBuffer(valPtr, 0, dim * Float32Array.BYTES_PER_ELEMENT);
       const copy = new Float32Array(new Float32Array(rawBuf));
       if (cfg.normalize) l2NormalizeInPlace(copy);
-      return { dim, vector: copy };
+      return copy;
     } finally {
       lib.litert_lm_embedding_responses_delete(responses);
     }
@@ -302,7 +306,8 @@ function main(): void {
     emitFatal('LiteRT-LM failed to create embedding options');
   }
   lib.litert_lm_embedding_options_set_normalize(options, cfg.normalize);
-  lib.litert_lm_embedding_options_set_input_overflow_strategy(options, cfg.overflow_strategy);
+  const setOverflow = lib.litert_lm_embedding_options_set_input_overflow_strategy;
+  setOverflow(options, OVERFLOW_MODES[cfg.overflow_strategy]);
 
   let cleaned = false;
   const shutdown = (): void => {
@@ -326,25 +331,19 @@ function main(): void {
         throw new Error('Embed request requires numeric id and non-empty items array');
       }
       reqId = req.id;
+      const prepared = req.items.map((rawItem) => {
+        if (!isObj(rawItem)) throw new Error('Embed item must be an object');
+        return prepareEmbedItem(rawItem, vision, cfg);
+      });
       const vectors: Float32Array[] = [];
-      let outDim = 0;
-      for (const rawItem of req.items) {
-        if (typeof rawItem !== 'object' || rawItem === null || Array.isArray(rawItem)) {
-          throw new Error('Embed item must be an object');
-        }
-        const item = rawItem as Record<string, unknown>;
-        const one = embedOneItem(lib, engine, options, item, vision, cfg);
-        if (vectors.length === 0) outDim = one.dim;
-        else if (one.dim !== outDim) {
-          throw new Error(`Inconsistent embedding dimension: expected ${outDim}, got ${one.dim}`);
-        }
-        vectors.push(one.vector);
-        if (req.items.length > 1) emitFrame({ id: reqId, progress: true });
+      for (const item of prepared) {
+        vectors.push(embedPreparedItem(lib, engine, options, item, cfg));
+        if (prepared.length > 1) emitFrame({ id: reqId, progress: true });
       }
-      const flat = new Float32Array(vectors.length * outDim);
-      for (let i = 0; i < vectors.length; i += 1) flat.set(vectors[i]!, i * outDim);
+      const flat = new Float32Array(vectors.length * cfg.dimension);
+      for (let i = 0; i < vectors.length; i += 1) flat.set(vectors[i]!, i * cfg.dimension);
       const b64 = Buffer.from(flat.buffer, flat.byteOffset, flat.byteLength).toString('base64');
-      emitFrame({ id: reqId, dimension: outDim, vectors: b64 });
+      emitFrame({ id: reqId, dimension: cfg.dimension, vectors: b64 });
     } catch (err) {
       emitFrame({ id: reqId, error: errMsg(err) });
     }
@@ -352,5 +351,4 @@ function main(): void {
   rl.on('close', shutdown);
 }
 
-const entry = process.argv[1];
-if (entry && resolve(entry) === resolve(fileURLToPath(import.meta.url))) main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();
