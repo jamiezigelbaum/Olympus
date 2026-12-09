@@ -1,11 +1,12 @@
 // Internal contracts between modules inside `@olympus/olympus`
-// (freeze review A.7, Amendments 11, 43).
+// (freeze review A.7, Amendments 11, 43, 44).
 // Holds types and the one `EngineApiError` class — no other implementation.
 //
 // `olympus/src/privacy/` (lane L13) resolves what an owner rule means and calls
 // `OwnerRuleWriter.apply(change, caller)`.
 // `olympus/src/gate/` (lane L12) implements `OwnerRuleWriter`, `Gate`, and `GateModule`, and is
 // the sole runtime caller of the Store's owner-rule write methods (enforced by check-boundaries rule 3).
+// `olympus/src/sources/` (lane L16) implements `SignInDoor`.
 
 import type {
   AnswerInput,
@@ -39,6 +40,7 @@ import type {
   ManageOperation,
   ManageResult,
   NeedsYouItem,
+  SignInSecretRequest,
   StatusSourceEntry,
   StatusSpendingEntry,
 } from './engine/api-types.ts';
@@ -223,7 +225,7 @@ export interface GateEngineDeps {
  *   7. queue
  *   8. verbs
  *   9. settings
- *   10. executors
+ *   10. executors and sign-in door (`SignInDoor`, Amendment 44)
  *   11. gate (`createGate`)
  *   12. ingest handler
  *   13. status parts
@@ -325,6 +327,42 @@ export interface StatusParts {
   spending(): Promise<readonly StatusSpendingEntry[]>;
   downloadingModels(): Promise<number>;
   estimatedRemainingMs(): Promise<number | null>;
+}
+
+/**
+ * Query values forwarded from `GET /v1/sign-in/callback` to `SignInDoor.completeCallback`
+ * (L0 Amendment 44). Never logged or echoed; a provider's `error` is mapped to a closed code
+ * where it arrives and never returned in any reply.
+ */
+export interface SignInCallbackInput {
+  readonly state: string;
+  readonly code?: string;
+  readonly error?: string;
+}
+
+/**
+ * Closed result of `SignInDoor.completeCallback` (L0 Amendment 44).
+ * Selects one of two fixed pages and carries no value from the request, the provider or an error.
+ */
+export type SignInCallbackOutcome = 'done' | 'refused';
+
+/**
+ * Seam between the engine's `/v1/sign-in/*` routes (caller, lane L4) and `olympus/src/sources/`
+ * (implementer, lane L16; L0 Amendment 44).
+ * Made once in the engine's startup order with the executors (Amendment 43).
+ *
+ * Rules:
+ * - `completeCallback`: `state` is the callback's only authority — one sign-in begun by an
+ *   approved `connect_source`, used once (consumed before any token exchange), ended with that
+ *   approval and with the process. An unknown, used or expired `state` returns `'refused'` with
+ *   no outbound request and no write. The query is never logged or echoed; the outcome carries
+ *   no value from the request, the provider or an error.
+ * - `storeSecret`: stores the submitted values only through the credential store; they appear
+ *   in no reply and no log line.
+ */
+export interface SignInDoor {
+  completeCallback(input: SignInCallbackInput): Promise<SignInCallbackOutcome>;
+  storeSecret(request: SignInSecretRequest): Promise<void>;
 }
 
 /**

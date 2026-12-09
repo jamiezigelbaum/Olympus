@@ -1,4 +1,4 @@
-// Engine local loopback HTTP API types (`/v1/*`, Plan 5.2, 6, 11.8, 11.10, 11.11).
+// Engine local loopback HTTP API types (`/v1/*`, Plan 5.2, 6, 11.8, 11.10, 11.11, Amendment 44).
 // Reuses all verb and domain types from `@olympus/memory-core`; never restates them.
 
 import type {
@@ -59,6 +59,20 @@ export const ENGINE_V1_ROUTES = {
   unlockVerifyPhrase: '/v1/unlock/verify-phrase',
   unlockRedeemLink: '/v1/unlock/redeem-link',
   unlockRevoke: '/v1/unlock/revoke',
+  /**
+   * `GET /v1/sign-in/callback`, no bearer (L0 Amendment 44).
+   * Its only authority is the `state` of one sign-in that an approved `connect_source` began,
+   * used once, ended with that approval and with the process; anything else gets one fixed page,
+   * no outbound request and no write. The query is never logged or echoed; the reply carries no
+   * value from the request, the provider or an error.
+   */
+  signInCallback: '/v1/sign-in/callback',
+  /**
+   * `POST /v1/sign-in/secret`, rule `dashboard_or_cli`, never a surface token (L0 Amendment 44).
+   * Body is `SignInSecretRequest`; reply is `SignInSecretResponse` (`{ ok: true }`). Values are
+   * stored only through the credential store and appear in no reply and no log line.
+   */
+  signInSecret: '/v1/sign-in/secret',
 } as const;
 
 // --- Shared error envelope ---
@@ -275,6 +289,15 @@ export interface LabelSampleEntry {
   readonly reason?: string;
 }
 
+/**
+ * Closed next-step union for a source sign-in on a `setup` management result (L0 Amendment 44).
+ */
+export type SignInStep =
+  | { readonly kind: 'open_address'; readonly address: string }
+  | { readonly kind: 'show_code'; readonly form: 'qr' | 'code'; readonly code: string }
+  | { readonly kind: 'owner_step'; readonly step: 'app_registration_at_terminal' }
+  | { readonly kind: 'done' };
+
 export type ManageResult =
   | {
       readonly action: 'status';
@@ -294,6 +317,9 @@ export type ManageResult =
       readonly dashboard_url?: string;
       readonly approval_required?: ApprovalPromptRef;
       readonly candidates?: readonly DisambiguationCandidate[];
+      /** Typed next step for a source sign-in (L0 Amendment 44). */
+      readonly sign_in?: SignInStep;
+      /** Open detail bag; never carries an address, a code or a secret (L0 Amendment 44). */
       readonly detail?: Readonly<Record<string, unknown>>;
     }
   | {
@@ -579,4 +605,33 @@ export interface UnlockRevokeRequest {
 
 export interface UnlockRevokeResponse {
   readonly revoked: boolean;
+}
+
+// --- /v1/sign-in/* (L0 Amendment 44) ---
+// `GET /v1/sign-in/callback` (no bearer): its only authority is the `state` of one sign-in that
+// an approved `connect_source` began, used once (consumed before any code exchange), ended with
+// that approval and with the process. Anything else gets one fixed page, no outbound request and
+// no write. The query is never logged or echoed; the reply is one of two fixed pages and carries
+// no value from the request, the provider or an error.
+
+/**
+ * Request body for `POST /v1/sign-in/secret` (rule `dashboard_or_cli`, never a surface token;
+ * L0 Amendment 44).
+ * One member now (`oauth_app`); a pasted key joins this union with the first source that needs
+ * one. The values are stored only through the credential store and appear in no reply and no
+ * log line.
+ */
+export type SignInSecretRequest = {
+  readonly kind: 'oauth_app';
+  readonly source: string;
+  readonly client_id: string;
+  readonly client_secret?: string;
+};
+
+/**
+ * Fixed reply for `POST /v1/sign-in/secret` (L0 Amendment 44).
+ * Carries no value from the request or the credential store.
+ */
+export interface SignInSecretResponse {
+  readonly ok: true;
 }
