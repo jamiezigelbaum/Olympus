@@ -136,10 +136,11 @@ export async function deliverRead(
 ): Promise<VerbOutcome<EngineReadResult>> {
   const { context } = asker;
   const currentPolicy = deps.policy.get();
-  const marked =
-    secureIds.length > 0 && !skipMarker ? { ...result, secure_marker: SECURE_SENT_MARKER } : result;
+  const direct = input.send_to_owner === true && context.supports_direct_send;
+  const includeSecureMarker = secureIds.length > 0 && !skipMarker;
   const delivered = applyReadDelivery({
-    result: marked,
+    result:
+      !direct && includeSecureMarker ? { ...result, secure_marker: SECURE_SENT_MARKER } : result,
     sendToOwner: input.send_to_owner === true,
     supportsDirectSend: context.supports_direct_send,
     ownerDirectSendTarget: currentPolicy.owner_direct_send_target,
@@ -162,6 +163,7 @@ export async function deliverRead(
       createdAt: now,
       reply,
       receipt: delivered.directSendReceipt,
+      includeSecureMarker,
     });
   }
   if (secureIds.length > 0) {

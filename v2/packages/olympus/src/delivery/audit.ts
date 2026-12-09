@@ -52,6 +52,7 @@ export interface PendingDelivery {
   readonly createdAt: number;
   readonly reply: ReadResult;
   readonly receipt: DirectSendReceipt;
+  readonly includeSecureMarker?: boolean;
 }
 
 export type AuditLogger = ReturnType<typeof createAuditLogger>;
@@ -188,7 +189,9 @@ export function createAuditLogger(params: { readonly dataDir?: string; readonly 
       return {
         acknowledged: true,
         result:
-          p.ack.status === 'sent' ? confirmDirectSendResult(info.reply, info.receipt) : info.reply,
+          p.ack.status === 'sent'
+            ? confirmDirectSendResult(info.reply, info.receipt, info.includeSecureMarker)
+            : info.reply,
       };
     },
     counts(nowMs?: number) {

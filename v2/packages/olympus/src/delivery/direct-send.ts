@@ -11,7 +11,12 @@ import type {
   ReadResult,
 } from '@olympus/memory-core';
 import type { EngineReadResult } from '../engine/api-types.ts';
-import { buildExactTextUrl, MISSING_OWNER_TARGET_REASON, VERBATIM_INSTRUCTION } from './index.ts';
+import {
+  buildExactTextUrl,
+  MISSING_OWNER_TARGET_REASON,
+  SECURE_SENT_MARKER,
+  VERBATIM_INSTRUCTION,
+} from './index.ts';
 
 interface DeliverableUnit {
   readonly title: string;
@@ -135,11 +140,13 @@ const confirmEntry = <T extends { readonly omitted_reason?: string }>(entry: T):
 export const confirmDirectSendResult = (
   reply: ReadResult,
   receipt: DirectSendReceipt,
+  includeSecureMarker = false,
 ): ReadResult => ({
   ...reply,
   items: reply.items.map(confirmEntry),
   ...(reply.messages !== undefined ? { messages: reply.messages.map(confirmEntry) } : {}),
   direct_send: receipt,
+  ...(includeSecureMarker ? { secure_marker: SECURE_SENT_MARKER } : {}),
 });
 
 export interface ReadDeliveryOptions {
