@@ -470,7 +470,7 @@ describe('Test 6: Tool choice stub, asks, rubric, runner, and scorer', () => {
     expect(rubricC.locked_before_run).toBe(true);
     expect(rubricC.expectations.map((e) => e.ask_id)).toEqual(rubric.expectations.map((e) => e.ask_id));
 
-    expect(ARM_C_TOOL_TABLE.source_commit).toBe('73c09c23642365c8178224a05d3f849e8cd1b763');
+    expect(ARM_C_TOOL_TABLE.source_commit).toBe('cf5f11e97e003b083de122111163f3523ac8451b');
     expect(toolsForArm('C').map((t) => t.name)).toEqual([
       'olympus_list', 'olympus_read', 'olympus_search', 'olympus_answer', 'olympus_manage',
     ]);
@@ -490,8 +490,8 @@ describe('Test 6: Tool choice stub, asks, rubric, runner, and scorer', () => {
       { ask_id: 'A01', arm: 'C', model: 'm', round: 1, calls: [{ tool: 'olympus_list', arguments: { source: 'x', limit: 20 } }] },
       // Right tool and filters, but `after` as a string fails the schema (epoch ms number).
       { ask_id: 'A28', arm: 'C', model: 'm', round: 1, calls: [{ tool: 'olympus_answer', arguments: { question: 'skylight?', filter: { after: '2026-01-01' } } }] },
-      // Integer level: right.
-      { ask_id: 'M05', arm: 'C', model: 'm', round: 1, calls: [{ tool: 'olympus_manage', arguments: { action: 'privacy', op: 'set_rule', level: 10, target_kind: 'person', target_id: 'Nadia Okafor' } }] },
+      // Integer level, target by name: right.
+      { ask_id: 'M05', arm: 'C', model: 'm', round: 1, calls: [{ tool: 'olympus_manage', arguments: { action: 'privacy', op: 'set_rule', level: 10, target_kind: 'person', target: 'Nadia Okafor' } }] },
       // Arm B words on Arm C: missing filters and schema-invalid.
       { ask_id: 'A35', arm: 'C', model: 'm', round: 1, calls: [{ tool: 'olympus_manage', arguments: { action: 'privacy', operation: 'set_item_level', level: 'Private', item_id: 'item_doc_301' } }] },
     ];

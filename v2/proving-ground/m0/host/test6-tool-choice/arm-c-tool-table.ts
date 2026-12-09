@@ -1,7 +1,7 @@
 /**
- * Arm C for M0 test 6: the real Olympus 2.0 tool table, generated (not hand-copied) from
- * lane L5t round 3, commit 73c09c23642365c8178224a05d3f849e8cd1b763,
- * v2/packages/olympus/src/surfaces/tools.ts, built with createToolTable({ limits: DEFAULT_LIMITS }) from @olympus/memory-core, no registry.
+ * Arm C for M0 test 6: the real Olympus 2.0 tool table, generated (not hand-copied) by
+ * gen-arm-c-tool-table.ts from commit cf5f11e97e003b083de122111163f3523ac8451b,
+ * v2/packages/olympus/src/surfaces/tools.ts, built with createToolTable({ limits: DEFAULT_LIMITS, registry }) from @olympus/memory-core, registry x, whatsapp, gmail, dropbox.
  * `serialized_chars` is JSON.stringify of [{name, description, inputSchema}] for the five tools.
  * Regenerate only from a pinned commit; this file is plain data so the OpenClaw plugin loader
  * (no import.meta, no JSON imports) can load it.
@@ -16,14 +16,14 @@ export interface ArmCToolTable {
 }
 
 export const ARM_C_TOOL_TABLE: ArmCToolTable = {
-  "source_commit": "73c09c23642365c8178224a05d3f849e8cd1b763",
+  "source_commit": "cf5f11e97e003b083de122111163f3523ac8451b",
   "source_path": "v2/packages/olympus/src/surfaces/tools.ts",
-  "built_with": "createToolTable({ limits: DEFAULT_LIMITS }) from @olympus/memory-core, no registry",
-  "serialized_chars": 10590,
+  "built_with": "createToolTable({ limits: DEFAULT_LIMITS, registry }) from @olympus/memory-core, registry x, whatsapp, gmail, dropbox",
+  "serialized_chars": 12154,
   "tools": [
     {
       "name": "olympus_list",
-      "description": "Browse metadata, chats, folders, or exact counts without a model. Use for recent items, counts, or any ask naming a chat, folder, sender, person, source, media kind, attachments, or date range without a topic query \u2014 never olympus_search. Not for full text (olympus_read) or synthesis (olympus_answer).",
+      "description": "Browse metadata, chats, folders, or exact counts without a model. Use for recent items, counts, or any ask naming a chat, folder, sender, person, source, media kind, attachments, or date range without a topic query — never olympus_search. Not for full text (olympus_read) or synthesis (olympus_answer).",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -40,7 +40,7 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
                 }
               }
             ],
-            "description": "Source ID(s) from connected sources."
+            "description": "Source ID(s): \"x\", \"whatsapp\", \"gmail\", \"dropbox\"."
           },
           "account_id": {
             "type": "string"
@@ -165,7 +165,7 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
     },
     {
       "name": "olympus_read",
-      "description": "Read exact verbatim text of items, a span, a chat, or filtered messages without a model, or send exact text to the owner. Use for exact quotes, transcripts, or a named chat, folder, sender, person, or date range without a topic query \u2014 never olympus_search. Not for browsing/counts (olympus_list) or synthesis (olympus_answer).",
+      "description": "Read exact verbatim text of items, a span, a chat, or filtered messages without a model, or send exact text to the owner. Use for exact quotes, transcripts, or a named chat, folder, sender, person, or date range without a topic query — never olympus_search. Not for browsing/counts (olympus_list) or synthesis (olympus_answer).",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -202,7 +202,7 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
                     }
                   }
                 ],
-                "description": "Source ID(s) from connected sources."
+                "description": "Source ID(s): \"x\", \"whatsapp\", \"gmail\", \"dropbox\"."
               },
               "account_id": {
                 "type": "string"
@@ -337,7 +337,7 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
     },
     {
       "name": "olympus_search",
-      "description": "Find items by words, phrases, filenames, description, or meaning without synthesis; combine with filters when named. Never use olympus_search for a named chat, folder, sender, person, or date range without a topic query \u2014 use olympus_list or olympus_read instead. Not for full text (olympus_read) or synthesis (olympus_answer).",
+      "description": "Find items by words, phrases, filenames, description, or meaning without synthesis; combine with filters when named. Never use olympus_search for a named chat, folder, sender, person, or date range without a topic query — use olympus_list or olympus_read instead. Not for full text (olympus_read) or synthesis (olympus_answer).",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -365,7 +365,7 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
                     }
                   }
                 ],
-                "description": "Source ID(s) from connected sources."
+                "description": "Source ID(s): \"x\", \"whatsapp\", \"gmail\", \"dropbox\"."
               },
               "account_id": {
                 "type": "string"
@@ -506,7 +506,7 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
                     }
                   }
                 ],
-                "description": "Source ID(s) from connected sources."
+                "description": "Source ID(s): \"x\", \"whatsapp\", \"gmail\", \"dropbox\"."
               },
               "account_id": {
                 "type": "string"
@@ -605,7 +605,7 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
     },
     {
       "name": "olympus_manage",
-      "description": "Manage Olympus on owner turns: status, doctor, setup, privacy, people, models, or undo. Pass op and matching fields for setup, privacy, people, and models. Some changes take effect only after the owner's tap, and the result says when approval is needed.",
+      "description": "Manage Olympus on owner turns: status, doctor, setup, privacy, people, models, or undo. Pass op and fields for setup, privacy, people, and models. Give targets by name directly (no lookup first); an ID from an earlier result is accepted instead (never both), and several matches return candidates with nothing changed. Some changes need the owner's tap; the result says when.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -627,27 +627,34 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
           },
           "op": {
             "type": "string",
-            "description": "setup: connect_source, disconnect_source, sync_now, set_folder_sync_mode, import_archive, open_dashboard_link, set_limit, set_policy, continue_spending_cap, register_secure_agent, revoke_secure_agent; privacy: set_item_level, set_rule, remove_rule, inspect_item, sample_labelled, list_rules; people: list, merge, split, rename, not_the_same, tag_about; models: show, set_job_models."
+            "description": "setup: connect_source(source, account_id?), disconnect_source(source?, account_id?), sync_now(source?, account_id?), set_folder_sync_mode(folder, sync_mode), import_archive(archive_path, source?), open_dashboard_link, set_limit(limit_name, limit_value), set_policy(policy_prompt?, secure_send_mode?), continue_spending_cap(bucket, new_daily_cap_microusd?), register_secure_agent(agent_name), revoke_secure_agent(agent_name); privacy: set_item_level(item, level), set_rule(target_kind, target, level), remove_rule(rule_id), inspect_item(item), sample_labelled(sample_size?), list_rules(target_kind?, target?); people: list, merge(person, other_person), split(person, identity_id, display_name?), rename(person, display_name), not_the_same(person, other_person), tag_about(person, target_kind, target); models: show, set_job_models(job, model_short_names). Targets (person, other_person, folder, target, item) take a name; an earlier *_id works instead (never both); multiple matches return candidates unchanged."
           },
           "detail": {
             "type": "string",
             "enum": [
               "summary",
               "full"
-            ]
+            ],
+            "description": "For status."
           },
           "fix": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "For doctor."
           },
           "source": {
             "type": "string",
-            "description": "Source ID from connected sources."
+            "description": "Source ID: \"x\", \"whatsapp\", \"gmail\", \"dropbox\"."
           },
           "account_id": {
             "type": "string"
           },
+          "folder": {
+            "type": "string",
+            "description": "Folder name or path."
+          },
           "folder_id": {
-            "type": "string"
+            "type": "string",
+            "description": "Prior folder ID (not with folder)."
           },
           "sync_mode": {
             "oneOf": [
@@ -694,8 +701,13 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
           "agent_name": {
             "type": "string"
           },
+          "item": {
+            "type": "string",
+            "description": "Item title."
+          },
           "item_id": {
-            "type": "string"
+            "type": "string",
+            "description": "Prior item ID (not with item)."
           },
           "level": {
             "type": "integer",
@@ -718,10 +730,16 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
               "notebook",
               "person",
               "item"
-            ]
+            ],
+            "description": "Rule target kind (tag_about: folder or item)."
+          },
+          "target": {
+            "type": "string",
+            "description": "Target name."
           },
           "target_id": {
-            "type": "string"
+            "type": "string",
+            "description": "Prior target ID (not with target)."
           },
           "rule_id": {
             "type": "string"
@@ -730,11 +748,21 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
             "type": "integer",
             "minimum": 1
           },
+          "person": {
+            "type": "string",
+            "description": "Person name."
+          },
           "person_id": {
-            "type": "string"
+            "type": "string",
+            "description": "Prior person ID (not with person)."
+          },
+          "other_person": {
+            "type": "string",
+            "description": "Other person name."
           },
           "other_person_id": {
-            "type": "string"
+            "type": "string",
+            "description": "Prior other person ID (not with other_person)."
           },
           "identity_id": {
             "type": "string"
@@ -762,7 +790,8 @@ export const ARM_C_TOOL_TABLE: ArmCToolTable = {
             "description": "Ordered names for set_job_models."
           },
           "change_id": {
-            "type": "string"
+            "type": "string",
+            "description": "For undo."
           },
           "call_id": {
             "type": "string",

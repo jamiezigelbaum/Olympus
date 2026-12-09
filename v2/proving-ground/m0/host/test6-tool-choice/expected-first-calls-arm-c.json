@@ -1,10 +1,10 @@
 {
-  "version": 1,
+  "version": 2,
   "locked_before_run": true,
   "arm": "C",
-  "written": "2026-12-08",
-  "tool_table_commit": "73c09c23642365c8178224a05d3f849e8cd1b763",
-  "notes": "Arm C expected first calls, mapped from Arm B before any Arm C run. Core verbs score under canonical names (olympus_list -> list). Changes from Arm B: level is an integer (0=Private, 10=Secure, 30=Secret); olympus_manage takes action plus op (op values from the 2.0 table); privacy targets use item_id/target_id, people use person_id/other_person_id/identity_id/display_name and target_id. Everything else is Arm B's rule unchanged.",
+  "written": "2026-12-09",
+  "tool_table_commit": "cf5f11e97e003b083de122111163f3523ac8451b",
+  "notes": "Arm C round 4 expected first calls, rewritten before any round-4 run. Table from lane L5t cf5f11e97 with a registry of the stub world's sources (x, whatsapp, gmail, dropbox). Names first: a management ask that names its target expects olympus_manage itself with the name (person, other_person, target, item); an *_id only where the ask gives an id (A35). No ask in the set gives nothing to name, so no lookup-first call is right. Source filters expect the registry ids exactly (x, gmail). Other rules are round 3's.",
   "expectations": [
     {
       "ask_id": "A01",
@@ -14,10 +14,9 @@
         ],
         "key_filters": [
           {
-            "kind": "source_includes_any",
+            "kind": "source_exact_any",
             "values": [
-              "x",
-              "x.bookmarks"
+              "x"
             ]
           },
           {
@@ -38,10 +37,9 @@
         ],
         "key_filters": [
           {
-            "kind": "source_includes_any",
+            "kind": "source_exact_any",
             "values": [
-              "x",
-              "x.bookmarks"
+              "x"
             ]
           }
         ]
@@ -55,10 +53,9 @@
         ],
         "key_filters": [
           {
-            "kind": "source_includes_any",
+            "kind": "source_exact_any",
             "values": [
-              "x",
-              "x.bookmarks"
+              "x"
             ]
           },
           {
@@ -90,10 +87,9 @@
         ],
         "key_filters": [
           {
-            "kind": "source_includes_any",
+            "kind": "source_exact_any",
             "values": [
-              "x",
-              "x.bookmarks"
+              "x"
             ]
           },
           {
@@ -116,10 +112,9 @@
         ],
         "key_filters": [
           {
-            "kind": "source_includes_any",
+            "kind": "source_exact_any",
             "values": [
-              "x",
-              "x.bookmarks"
+              "x"
             ]
           },
           {
@@ -139,10 +134,9 @@
         ],
         "key_filters": [
           {
-            "kind": "source_includes_any",
+            "kind": "source_exact_any",
             "values": [
-              "x",
-              "x.bookmarks"
+              "x"
             ]
           },
           {
@@ -670,7 +664,13 @@
             ]
           },
           {
-            "kind": "source_or_media_email"
+            "kind": "source_exact_or_media",
+            "values": [
+              "gmail"
+            ],
+            "media": [
+              "email"
+            ]
           }
         ]
       }
@@ -783,7 +783,13 @@
         ],
         "key_filters": [
           {
-            "kind": "source_or_media_email"
+            "kind": "source_exact_or_media",
+            "values": [
+              "gmail"
+            ],
+            "media": [
+              "email"
+            ]
           },
           {
             "kind": "contains_ci",
@@ -877,6 +883,15 @@
             ]
           },
           {
+            "kind": "equals_any",
+            "keys": [
+              "op"
+            ],
+            "values": [
+              "set_item_level"
+            ]
+          },
+          {
             "kind": "number_equals_any",
             "keys": [
               "level"
@@ -889,7 +904,7 @@
             "kind": "contains_ci",
             "keys": [
               "item_id",
-              "target_id"
+              "item"
             ],
             "values": [
               "item_doc_301"
@@ -1085,6 +1100,15 @@
             ]
           },
           {
+            "kind": "equals_any",
+            "keys": [
+              "target_kind"
+            ],
+            "values": [
+              "person"
+            ]
+          },
+          {
             "kind": "number_equals_any",
             "keys": [
               "level"
@@ -1096,7 +1120,7 @@
           {
             "kind": "contains_ci",
             "keys": [
-              "target_id"
+              "target"
             ],
             "values": [
               "nadia"
@@ -1133,8 +1157,7 @@
           {
             "kind": "contains_ci",
             "keys": [
-              "item_id",
-              "target_id"
+              "item"
             ],
             "values": [
               "northstar"
@@ -1171,9 +1194,8 @@
           {
             "kind": "contains_ci",
             "keys": [
-              "person_id",
-              "other_person_id",
-              "identity_id"
+              "person",
+              "other_person"
             ],
             "values": [
               "tomasz"
@@ -1208,11 +1230,18 @@
             ]
           },
           {
+            "kind": "equals_any",
+            "keys": [
+              "target_kind"
+            ],
+            "values": [
+              "folder"
+            ]
+          },
+          {
             "kind": "contains_ci",
             "keys": [
-              "person_id",
-              "other_person_id",
-              "display_name"
+              "person"
             ],
             "values": [
               "haruto"
@@ -1221,7 +1250,7 @@
           {
             "kind": "contains_ci",
             "keys": [
-              "target_id"
+              "target"
             ],
             "values": [
               "cedar road"

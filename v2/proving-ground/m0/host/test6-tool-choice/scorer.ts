@@ -20,6 +20,9 @@ export type FilterRule =
   | { kind: 'source_includes_any'; values: string[] }
   | { kind: 'media_kind_includes_any'; values: string[] }
   | { kind: 'source_or_media_email' }
+  // Arm C round 4: source ids must be the registry's own ids, exactly.
+  | { kind: 'source_exact_any'; values: string[] }
+  | { kind: 'source_exact_or_media'; values: string[]; media: string[] }
   | { kind: 'equals_any'; keys: string[]; values: string[] }
   | { kind: 'contains_ci'; keys: string[]; values: string[] }
   | { kind: 'non_empty'; keys: string[] }
@@ -162,6 +165,16 @@ export function evaluateFilterRule(args: Record<string, unknown>, rule: FilterRu
       const kinds = getFieldCandidates(args, 'media_kind').flatMap(asLowerStringList);
       return sources.some((s) => s === 'gmail' || s.startsWith('gmail.') || s === 'email')
         || kinds.includes('email');
+    }
+    case 'source_exact_any': {
+      const vals = getFieldCandidates(args, 'source').flatMap(asLowerStringList);
+      return vals.some((v) => rule.values.some((t) => v === t.toLowerCase()));
+    }
+    case 'source_exact_or_media': {
+      const vals = getFieldCandidates(args, 'source').flatMap(asLowerStringList);
+      const kinds = getFieldCandidates(args, 'media_kind').flatMap(asLowerStringList);
+      return vals.some((v) => rule.values.some((t) => v === t.toLowerCase()))
+        || kinds.some((k) => rule.media.some((m) => k === m.toLowerCase()));
     }
     case 'equals_any': {
       const targets = rule.values.map((v) => v.toLowerCase());
