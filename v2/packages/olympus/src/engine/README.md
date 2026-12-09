@@ -1,0 +1,17 @@
+# Engine
+
+Class test door for this round. `must-hold: management rejects IDs of other kinds without changing any holder` sends requests to `POST /v1/manage` on a real loopback daemon. It seeds synthetic credentials through the credential store and compares all files in the test data directory byte for byte after each request.
+
+## JSON Schema validator comparison
+
+On Xanthos with Bun 1.4.5, `@cfworker/json-schema` 4.1.8 and Ajv 8.20.0 agreed on all 117 Draft-07 verdicts across the five tool schemas and the cases in `test/tools.test.ts`. Both accepted 104 and rejected 13. The existing per-operation field rules also ran in that suite. Those rules apply after schema validation.
+
+| Validator | Bytes added to minified Bun bundle | Median fresh-process start-up |
+| --- | ---: | ---: |
+| Baseline without a validator | 0 | 24.45 ms |
+| `@cfworker/json-schema` | 23,117 | 28.39 ms |
+| Ajv | 124,435 | 96.48 ms |
+
+The benchmark launched 30 fresh Bun processes per variant after one warm-up. It timed process launch through exit after loading the tool table. The validator variants also prepared and validated one payload against each schema. Bundle size is relative to the same entry point loading the table alone.
+
+Keep the pinned `@cfworker/json-schema`. It matched Ajv on this corpus, added fewer bytes, and had lower start-up time. Ajv was used only for the comparison.
