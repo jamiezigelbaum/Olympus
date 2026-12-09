@@ -1,4 +1,4 @@
-// Single table of call endings and sole ending function for @olympus/models (Fifth step).
+// Single table of call endings and sole ending function for @olympus/models (Sixth step).
 // Owns the only src/ call sites for modelError, cancelledError, clearProof, settle, releaseReservation.
 
 import type * as MC from '@olympus/memory-core';
@@ -64,6 +64,7 @@ export const CALL_ENDINGS = Object.freeze({
   'prove: error status or redirect': r('prove', PE, true, false, 'clear', 'release'),
   'prove: trust mismatch': r('prove', PE, false, false, 'clear', 'release'),
   'leave: aged proof is refreshed': r('leave', 'retry_prove', false, false, 'keep', 'none'),
+  // Includes an immediate rejected promise from the sender (counted as left for cap honesty).
   'headers: connection reset': r('headers', PE, true, false, 'clear', 'reservation'),
   'headers: first byte stalls': r('headers', 'stalled', true, false, 'clear', 'reservation'),
   'headers: redirect': r('headers', PE, false, false, 'keep', 'zero'),
@@ -114,6 +115,7 @@ export interface FinishCallCommon {
   readonly proofKey?: string;
   readonly spendGate?: SpendGate;
   readonly reservation?: SpendReservation | null;
+  readonly requestLeft?: boolean;
   readonly estimate?: MC.ModelSpendReport;
   readonly usage?: TokenUsage;
   readonly billed?: boolean;
@@ -153,15 +155,17 @@ export async function finishCall(i: FinishCallInput): Promise<MC.ModelSpendRepor
 
   let total = i.priorSpend;
   const action: SpendAction =
-    row.spend !== 'by_phase'
-      ? row.spend
-      : phase === 'check' || phase === 'route' || phase === 'admit' || phase === 'settle'
-        ? 'none'
-        : phase === 'prove' || phase === 'leave'
-          ? 'release'
-          : phase === 'headers'
-            ? 'reservation'
-            : UOR;
+    row.result !== 'result' && !i.requestLeft
+      ? i.reservation
+        ? 'release'
+        : 'none'
+      : row.spend !== 'by_phase'
+        ? row.spend
+        : phase === 'body'
+          ? UOR
+          : phase === 'settle'
+            ? 'none'
+            : 'reservation';
 
   if (action === 'release') {
     if (i.reservation && i.spendGate) await i.spendGate.releaseReservation(i.reservation);

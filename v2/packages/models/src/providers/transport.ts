@@ -1,4 +1,4 @@
-// Single request sender for @olympus/models (L3 Fifth step: ending before describing).
+// Single request sender for @olympus/models (L3 Sixth step: single writer for requestLeft).
 // Sole file in src/ that sends network requests, runs preflight/trust checks,
 // arms stall timers, or builds media bodies. All call endings go through endings.ts.
 
@@ -33,7 +33,6 @@ const META_SYM = Symbol('olympus.models.providerMeta');
 
 interface TransportProvider extends MC.ModelProvider {
   readonly [META_SYM]: {
-    billed: boolean;
     configured: boolean;
     unconfiguredReason?: string;
     hasLedger: boolean;
@@ -373,6 +372,7 @@ export function createTransportProvider(
       const estimate = estimateStepSpend(spec, billed, spendBucket, step);
       let reservation: SpendReservation | null = null;
       let stepEnded = false;
+      let requestLeft = false;
       const base = {
         job,
         spec,
@@ -385,12 +385,13 @@ export function createTransportProvider(
         spendBucket,
         audioSeconds: step.audioSeconds,
         imageCount: step.imageCount,
+        redactKey: ep.apiKey,
       };
       const consume = () => {
         stepEnded = true;
         const current = reservation;
         reservation = null;
-        return { ...base, reservation: current, priorSpend: totalSpend, redactKey: ep.apiKey };
+        return { ...base, reservation: current, requestLeft, priorSpend: totalSpend };
       };
       const end = (
         ending: FixedEndingKey,
@@ -453,15 +454,9 @@ export function createTransportProvider(
           estimateMicrousd: estimate.cost_microusd,
           signal,
         });
-        if (!adm.ok) {
-          if (adm.ending === 'any: caller cancels') {
-            await cancel('admit', adm.cause);
-          } else {
-            await end(adm.ending, adm.message, { cause: adm.cause });
-          }
-        } else {
-          reservation = adm.reservation;
-        }
+        if (adm.ok) reservation = adm.reservation;
+        else if (adm.ending === 'any: caller cancels') await cancel('admit', adm.cause);
+        else await end(adm.ending, adm.message, { cause: adm.cause });
       }
 
       try {
@@ -497,7 +492,6 @@ export function createTransportProvider(
             reqAc.abort(new Error(`First-byte stall after ${firstMs}ms`));
           }, firstMs);
           unrefTimer(firstTimer);
-          phase = 'headers';
           fetchP = ep.fetchFn(url, {
             method: 'POST',
             headers,
@@ -505,6 +499,8 @@ export function createTransportProvider(
             signal: reqAc.signal,
             redirect: 'manual',
           });
+          requestLeft = true;
+          phase = 'headers';
           break;
         }
 
@@ -713,7 +709,6 @@ export function createTransportProvider(
     trustLabel: adapter.descriptor.trustLabel,
     supportedJobs: adapter.descriptor.supportedJobs,
     [META_SYM]: {
-      billed,
       configured: adapter.configured,
       unconfiguredReason: adapter.unconfiguredReason,
       hasLedger: spending !== undefined,
