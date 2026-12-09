@@ -15,6 +15,7 @@ import type { ReadScope } from '../types.ts';
 import type {
   AnswerInput,
   AnswerResult,
+  DisambiguationCandidate,
   ListInput,
   ListResult,
   ReadInput,
@@ -26,13 +27,21 @@ import type {
 import type { ModelRouter } from './model-provider.ts';
 import type { Queue } from './queue.ts';
 import type { Store } from './store.ts';
-import type { VectorIndex } from './vector-index.ts';
 
 export interface VerbCallOptions {
   readonly signal?: AbortSignal;
 }
 
 export interface Verbs {
+  /**
+   * List items, conversations, folders, or counts under `scope` (Amendment 14):
+   * - With `kind: 'folders'` and a filter, the result holds the folders that themselves contain
+   *   at least one matching item, and each card's `item_count` is the number of matching items in
+   *   that folder.
+   * - An item in a folder whose `sync_mode` is `names_only` has no text; `list` returns it,
+   *   `search` finds it by its name, kind, date and place, and `read` returns it with `text: null`
+   *   and `omitted_reason: 'names_only'`.
+   */
   list(
     scope: ReadScope,
     input: ListInput,
@@ -53,6 +62,16 @@ export interface Verbs {
     input: AnswerInput,
     options?: VerbCallOptions,
   ): Promise<VerbOutcome<AnswerResult>>;
+  /**
+   * Resolve a name query to disambiguation candidates restricted to `kinds` under `scope`
+   * (Amendment 15). Shared by `conversation_query` and `Gate.manage` (one resolver).
+   */
+  resolveNames(
+    scope: ReadScope,
+    query: string,
+    kinds: readonly DisambiguationCandidate['kind'][],
+    options?: VerbCallOptions,
+  ): Promise<readonly DisambiguationCandidate[]>;
 }
 
 /**
@@ -61,7 +80,6 @@ export interface Verbs {
  */
 export interface VerbsDeps {
   readonly store: Store;
-  readonly vectorIndex: VectorIndex;
   readonly models: ModelRouter;
   readonly limits: Limits;
   /** Optional connector registry for validating `ItemFilter.source` (R34). */

@@ -29,6 +29,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   getConversationWindow: true,
   getChunksForItem: true,
   searchFts: true,
+  searchVectors: true,
   searchNames: true,
   getReplyEdges: true,
   getItemAttachments: true,
@@ -49,6 +50,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   // Owner rules
   upsertOwnerRule: true,
   deleteOwnerRule: true,
+  undoOwnerRuleChange: true,
   listOwnerRules: true,
   // Derived queue
   nextPendingWork: true,
@@ -72,6 +74,7 @@ const VERBS_METHOD_MAP: Record<keyof Verbs, true> = {
   read: true,
   search: true,
   answer: true,
+  resolveNames: true,
 };
 
 const QUEUE_METHOD_MAP: Record<keyof Queue, true> = {
@@ -81,9 +84,15 @@ const QUEUE_METHOD_MAP: Record<keyof Queue, true> = {
   status: true,
 };
 
-export const STORE_CONTRACT_METHODS: readonly string[] = Object.freeze(Object.keys(STORE_METHOD_MAP));
-export const VERBS_CONTRACT_METHODS: readonly string[] = Object.freeze(Object.keys(VERBS_METHOD_MAP));
-export const QUEUE_CONTRACT_METHODS: readonly string[] = Object.freeze(Object.keys(QUEUE_METHOD_MAP));
+export const STORE_CONTRACT_METHODS: readonly string[] = Object.freeze(
+  Object.keys(STORE_METHOD_MAP),
+);
+export const VERBS_CONTRACT_METHODS: readonly string[] = Object.freeze(
+  Object.keys(VERBS_METHOD_MAP),
+);
+export const QUEUE_CONTRACT_METHODS: readonly string[] = Object.freeze(
+  Object.keys(QUEUE_METHOD_MAP),
+);
 
 const DB_CTOR_RE = /(?:^|[^a-z])(database|sqlite|statement)/i;
 const VECTOR_CTOR_RE = /vector.*index/i;
@@ -171,7 +180,9 @@ export function collectSideDoorIssues(
   label: string,
 ): readonly string[] {
   if (target === null || typeof target !== 'object') {
-    return [`${label}: expected object under test, got ${target === null ? 'null' : typeof target}`];
+    return [
+      `${label}: expected object under test, got ${target === null ? 'null' : typeof target}`,
+    ];
   }
 
   const expectedSet = new Set(expectedMethods);
