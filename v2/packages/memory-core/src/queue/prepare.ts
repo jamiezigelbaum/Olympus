@@ -1,0 +1,286 @@
+// Extract/prepare stage runner, original file resolution, work-folder lifecycle,
+// and extract-before-screen media exception (Plan 3.2, 7, P9, L0 Amendments 17 & 18).
+
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { accountOriginalPath } from '../account-files.ts';
+import { createConnectorHttp } from '../connectors/http.ts';
+import { orderByParent } from '../connectors/ingest.ts';
+import { walkPathUnderDataDir } from '../layout-walk.ts';
+import type { ModelRunResult } from '../contracts/model-provider.ts';
+import type { ItemOriginal, RecordExtractResultInput, ScopedItem } from '../contracts/store.ts';
+import { type OwnedDir, OwnedDirError, openOwnedDir } from '../owned-dir.ts';
+import { handleStageErr, type StageContext, withStageFlight } from './stages.ts';
+
+const OWNER_FILE_MODE = 0o600; // number-ok: POSIX owner-only file permissions
+const EXTRACT_WORK_DIR = 'extract-work';
+const EXTRACT_WORK_OWNER = '@olympus/memory-core/queue';
+const EXTRACT_WORK_LEAF_PREFIX = 'item';
+const EXTRACT_WORK_FILENAME = 'original.bin';
+const FIXED_SEE_PROMPT =
+  'Transcribe any visible text verbatim and briefly describe what the image shows.';
+
+export interface ExtractFileHandle {
+  readonly file_path: string;
+  readonly mime_type: string;
+  readonly filename?: string;
+  readonly size_bytes: number;
+  readonly release?: () => Promise<void>;
+}
+
+type ResolveExtractOutcome =
+  | { readonly kind: 'file'; readonly file: ExtractFileHandle }
+  | { readonly kind: 'skip'; readonly reason: string }
+  | { readonly kind: 'retry'; readonly error: Error }
+  | { readonly kind: 'failed'; readonly error: string };
+
+export function openExtractWorkDir(dataDir: string): OwnedDir {
+  return openOwnedDir({
+    parent: dataDir,
+    name: EXTRACT_WORK_DIR,
+    owner: EXTRACT_WORK_OWNER,
+  });
+}
+
+export function sweepExtractWorkDir(dataDir: string): OwnedDir {
+  const workDir = openExtractWorkDir(dataDir);
+  for (const leaf of workDir.leaves()) {
+    workDir.removeLeafTree(leaf);
+  }
+  return workDir;
+}
+
+async function resolveExtractFile(
+  ctx: StageContext,
+  item: ScopedItem,
+  original: ItemOriginal | undefined,
+): Promise<ResolveExtractOutcome> {
+  if (!original || !ctx.dataDir) return { kind: 'skip', reason: 'no_file' };
+
+  if (original.kind === 'local') {
+    const filePath = accountOriginalPath(ctx.dataDir, item.account_id, item.id);
+    const check = walkPathUnderDataDir(ctx.dataDir, filePath, {
+      createDirs: false,
+      leaf: 'file',
+    });
+    if (!check.ok) {
+      if (check.notFound) return { kind: 'retry', error: new Error('original_missing') };
+      if (check.failure.outcome === 'transient') {
+        return { kind: 'retry', error: new Error('original_stat_failed') };
+      }
+      return { kind: 'failed', error: 'original_not_regular_file' };
+    }
+    const size = check.stat!.size;
+    if (size > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
+      return { kind: 'skip', reason: 'too_large' };
+    }
+    return {
+      kind: 'file',
+      file: {
+        file_path: filePath,
+        mime_type: original.mime_type,
+        filename: original.filename,
+        size_bytes: size,
+      },
+    };
+  }
+
+  if (
+    original.size_bytes !== undefined &&
+    original.size_bytes > ctx.limits.EXTRACT_MAX_FILE_BYTES
+  ) {
+    return { kind: 'skip', reason: 'too_large' };
+  }
+  const descriptor = ctx.connectorRegistry.find(item.source);
+  if (!descriptor) return { kind: 'retry', error: new Error('missing_connector_descriptor') };
+  const http = createConnectorHttp({
+    accountId: item.account_id,
+    auth: descriptor.auth,
+    httpSpec: descriptor.http,
+    credentialStore: ctx.credentialStore,
+    limits: ctx.limits,
+    signal: ctx.signal,
+    nowMs: ctx.nowMs,
+    maxBytes: ctx.limits.EXTRACT_MAX_FILE_BYTES,
+  });
+  const res = await http({ method: 'GET', url: original.url });
+  if (ctx.signal.aborted) return { kind: 'retry', error: new Error('cancelled') };
+  if (res.outcome !== 'ok') {
+    if (res.outcome === 'item_bad' && res.status === 413) {
+      return { kind: 'skip', reason: 'too_large' };
+    }
+    if (res.outcome === 'item_bad' && res.status !== 404) {
+      return { kind: 'failed', error: res.message };
+    }
+    return { kind: 'retry', error: new Error(res.message) };
+  }
+  const bytes = res.bodyBytes ?? new TextEncoder().encode(res.bodyText);
+  if (bytes.byteLength > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
+    return { kind: 'skip', reason: 'too_large' };
+  }
+  let workDir: OwnedDir;
+  let leaf: string;
+  try {
+    workDir = ctx.extractWorkDir ?? openExtractWorkDir(ctx.dataDir);
+    leaf = workDir.makeLeaf(EXTRACT_WORK_LEAF_PREFIX);
+  } catch (err) {
+    if (err instanceof OwnedDirError) return { kind: 'failed', error: err.code };
+    throw err;
+  }
+  const tempPath = join(leaf, EXTRACT_WORK_FILENAME);
+  try {
+    await writeFile(tempPath, bytes, { mode: OWNER_FILE_MODE });
+  } catch (err) {
+    workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
+    if (err instanceof OwnedDirError) return { kind: 'failed', error: err.code };
+    throw err;
+  }
+  return {
+    kind: 'file',
+    file: {
+      file_path: tempPath,
+      mime_type: original.mime_type,
+      filename: original.filename,
+      size_bytes: bytes.byteLength,
+      release: async () => {
+        workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
+      },
+    },
+  };
+}
+
+const writeExtract = (ctx: StageContext, input: RecordExtractResultInput) =>
+  ctx.trackedWrite(() => ctx.store.recordExtractResult(input));
+
+const skipExtract = (ctx: StageContext, itemId: string, reason: string) =>
+  writeExtract(ctx, { item_id: itemId, extract_status: 'skipped', extract_error: reason });
+
+async function processExtractFile(
+  ctx: StageContext,
+  item: ScopedItem,
+  file: ExtractFileHandle,
+): Promise<void> {
+  if (file.size_bytes > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
+    await skipExtract(ctx, item.id, 'too_large');
+    return;
+  }
+  const ext = ctx.extractors.find((e) => e.supports(file.mime_type, file.filename));
+  if (ext) {
+    const res = await ctx.supervisor.run(
+      'extract',
+      { item_id: item.id },
+      () => ext.extract({ ...file, item_id: item.id, signal: ctx.signal }),
+      ctx.signal,
+    );
+    if (ctx.signal.aborted) return;
+    if (res.status === 'ready') {
+      await writeExtract(ctx, {
+        item_id: item.id,
+        extract_status: 'ready',
+        body_text: res.text,
+        extract_partial: res.partial,
+        extract_model: res.model_used ?? null,
+      });
+    } else if (res.status === 'skipped') {
+      await skipExtract(ctx, item.id, res.reason);
+    } else if (res.retryable) {
+      await ctx.recordFailure(item.id, 'extract', new Error(res.error));
+    } else {
+      await writeExtract(ctx, {
+        item_id: item.id,
+        extract_status: 'failed',
+        extract_error: res.error,
+      });
+    }
+    return;
+  }
+  if (item.media_kind === 'audio' || item.media_kind === 'image') {
+    // Extract-before-screen exception (P9): media + fixed prompt only; output enters store write only.
+    const opts = { signal: ctx.signal, priority: 'background' as const };
+    const res = await ctx.supervisor.run<
+      { readonly item_id: string },
+      ModelRunResult<'transcribe'> | ModelRunResult<'see'>
+    >(
+      'extract',
+      { item_id: item.id },
+      () =>
+        item.media_kind === 'audio'
+          ? ctx.models.run(
+              'transcribe',
+              { audio_path: file.file_path, mime_type: file.mime_type },
+              opts,
+            )
+          : ctx.models.run(
+              'see',
+              { image_path: file.file_path, mime_type: file.mime_type, prompt: FIXED_SEE_PROMPT },
+              opts,
+            ),
+      ctx.signal,
+    );
+    if (ctx.signal.aborted) return;
+    await writeExtract(ctx, {
+      item_id: item.id,
+      extract_status: 'ready',
+      body_text: res.output.text,
+      extract_model: res.model_short_name,
+    });
+    return;
+  }
+  await skipExtract(ctx, item.id, 'unsupported');
+}
+
+export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
+  const pending = await ctx.store.nextPendingWork('extract', {
+    limit: ctx.limits.JUDGE_BATCH_SIZE,
+    now_ms: ctx.nowMs(),
+  });
+  if (pending.length === 0) return false;
+  const originalsById = new Map<string, ItemOriginal | undefined>(
+    pending.map((p) => [p.item_id, p.original]),
+  );
+  const items = orderByParent(
+    await ctx.store.getItems(
+      ctx.elevatedScope,
+      pending.map((p) => p.item_id),
+    ),
+    (i) => i.id,
+    (i) => i.parent_item_id,
+  );
+  if (items.length === 0) return false;
+  return withStageFlight(ctx, 'extract', items.length, async () => {
+    for (const item of items) {
+      if (ctx.signal.aborted || item.status !== 'live' || item.extract_status !== 'pending') {
+        continue;
+      }
+      if (item.body_text !== null) {
+        await writeExtract(ctx, { item_id: item.id, extract_status: 'ready' });
+        continue;
+      }
+      const resolved = await resolveExtractFile(ctx, item, originalsById.get(item.id));
+      if (ctx.signal.aborted) break;
+      if (resolved.kind === 'skip') {
+        await skipExtract(ctx, item.id, resolved.reason);
+        continue;
+      }
+      if (resolved.kind === 'retry') {
+        await ctx.recordFailure(item.id, 'extract', resolved.error);
+        continue;
+      }
+      if (resolved.kind === 'failed') {
+        await writeExtract(ctx, {
+          item_id: item.id,
+          extract_status: 'failed',
+          extract_error: resolved.error,
+        });
+        continue;
+      }
+      try {
+        await processExtractFile(ctx, item, resolved.file);
+      } catch (err) {
+        await handleStageErr(ctx, 'extract', [item.id], err);
+      } finally {
+        await resolved.file.release?.();
+      }
+    }
+  });
+}
