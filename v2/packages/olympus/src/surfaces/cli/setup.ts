@@ -11,7 +11,7 @@ import {
   stat,
   type FileHandle,
 } from 'node:fs/promises';
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { type InstallFacts, surfaceTokenPath } from '../../install-defaults.ts';
 import {
@@ -215,13 +215,28 @@ async function createSetupFile(
   }
 }
 
+function absolutePathEntries(pathEnv: string | undefined): string[] {
+  return (pathEnv ?? '').split(delimiter).filter((dir) => dir.length > 0 && isAbsolute(dir));
+}
+
 export async function resolveProgramOnPath(
   program: string,
   pathEnv: string | undefined,
 ): Promise<string> {
-  const dirs = (pathEnv ?? '').split(delimiter).filter(Boolean);
+  if (
+    program.length === 0 ||
+    program === '.' ||
+    program === '..' ||
+    basename(program) !== program
+  ) {
+    throw new Error(`Program "${program}" must be a bare executable name`);
+  }
+  const dirs = absolutePathEntries(pathEnv);
   for (const dir of dirs) {
     const candidate = join(dir, program);
+    if (!isAbsolute(candidate)) {
+      continue;
+    }
     try {
       if ((await stat(candidate)).isFile()) {
         await access(candidate, fsConstants.X_OK);
@@ -232,7 +247,7 @@ export async function resolveProgramOnPath(
     }
   }
   throw new Error(
-    `Program "${program}" not found in PATH: ${dirs.join(delimiter) || '(empty PATH)'}`,
+    `Program "${program}" not found in PATH: ${dirs.join(delimiter) || '(no absolute PATH entries)'}`,
   );
 }
 
@@ -299,7 +314,7 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
           : ['--user', 'enable', '--now', basename(spec.path)];
       try {
         await execFileAsync(programPath!, args, {
-          env: { HOME: homeDir, PATH: pathEnv ?? '' },
+          env: { HOME: homeDir, PATH: absolutePathEntries(pathEnv).join(delimiter) },
         });
       } catch (err) {
         if (errCode(err) === 'ENOENT') {

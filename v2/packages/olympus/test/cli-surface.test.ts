@@ -3,7 +3,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -669,6 +669,52 @@ describe('L5b command line (`olympus`)', () => {
         expect(res.authenticated).toBe(true);
         const logged = (await readFile(callLog, 'utf8')).trim();
         expect(logged).toBe(`${dir}|${fakeBin}|load -w ${servicePath}`);
+      } finally {
+        await engine.close();
+      }
+    });
+  });
+
+  test('setup skips relative and empty PATH entries and passes only absolute PATH entries', async () => {
+    await withTempDir('olympus-setup-mixed-path-', async (dir) => {
+      const tokens: Record<string, FakeTokenInfo> = {};
+      const engine = await startFakeEngine({ tokens });
+      try {
+        const dataDir = join(dir, 'data');
+        const absBin = join(dir, 'abs-bin');
+        const servicePath = join(dir, 'service', 'olympus.service');
+        const callLog = join(dir, 'systemctl.log');
+        await mkdir(absBin, { recursive: true });
+
+        const fakeSystemctl = join(absBin, 'systemctl');
+        await writeFile(
+          fakeSystemctl,
+          `#!/bin/sh\nprintf '%s|%s|%s\n' "$0" "$PATH" "$*" > "${callLog}"\n`,
+          'utf8',
+        );
+        await chmod(fakeSystemctl, 0o755);
+
+        const provisioner: CliSetupProvisioner = {
+          renderServiceFile: () => ({ path: servicePath, content: 'unit-content\n' }),
+          issueCliToken: async () => {
+            const tok = 'oly_setup_mixed_path_token';
+            tokens[tok] = { surface: 'cli' };
+            return { token: tok };
+          },
+        };
+
+        const mixedPath = ['./bin', 'bin', '', '.', absBin].join(delimiter);
+        const res = await runCliSetup({
+          dataDir,
+          port: engine.port,
+          platform: 'linux',
+          homeDir: dir,
+          pathEnv: mixedPath,
+          provisioner,
+        });
+        expect(res.authenticated).toBe(true);
+        const logged = (await readFile(callLog, 'utf8')).trim();
+        expect(logged).toBe(`${fakeSystemctl}|${absBin}|--user enable --now olympus.service`);
       } finally {
         await engine.close();
       }
