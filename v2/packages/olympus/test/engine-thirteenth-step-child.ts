@@ -73,15 +73,19 @@ if (mode === 'approval reconcile') {
   await writeFile(join(dataDir, 'limits.yaml'), `${marked}: ${limitValue + 1}\n`);
   await writeFile(
     join(dataDir, 'policy.json'),
-    JSON.stringify({
-      version: 1,
-      policy_prompt: '',
-      secure_send_mode: 'ask_me_first',
-      owner_direct_send_target: null,
-      spending_caps_microusd: {},
-      approved_limit_raises: { [marked]: limitValue + 1 },
-      updated_at: 1,
-    }),
+    `${JSON.stringify(
+      {
+        version: 1,
+        policy_prompt: '',
+        secure_send_mode: 'ask_me_first',
+        owner_direct_send_target: null,
+        spending_caps_microusd: {},
+        approved_limit_raises: { [marked]: limitValue + 1 },
+        updated_at: 1,
+      },
+      null,
+      2,
+    )}\n`,
   );
 }
 

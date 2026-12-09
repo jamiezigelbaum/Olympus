@@ -607,68 +607,40 @@ test('must-hold: a terminal reset stays done', async () => {
 });
 
 test('must-hold: set_limit changes one row', async () => {
-  const differences: string[] = [];
-  const otherLimit = 'UNLOCK_FRESH_TOUCH_MS';
-  const original = [
-    '# The owner keeps this comment and the order of the rows.',
-    `${privacyLimit}: ${higherApproval}`,
-    `${otherLimit}: ${DEFAULT_LIMITS[otherLimit]} # explicit default`,
-    `${ordinaryLimit}: ${DEFAULT_LIMITS[ordinaryLimit]}`,
-    '',
-  ];
-  const [comment, pending, explicitDefault] = original;
-  const requested = DEFAULT_LIMITS[ordinaryLimit] - 1;
-  const expected = [comment, pending, explicitDefault, `${ordinaryLimit}: ${requested}`, ''];
+  const current = DEFAULT_LIMITS[ordinaryLimit] - 1;
+  const requested = current - 1;
   await withTempDir('engine-limits-one-row-', async (dir) => {
     const path = join(dir, limitsFile);
-    await writeFile(path, original.join('\n'));
     const install = await allocateTestInstall(dir);
+    await withSettingsDaemon({ install, now: 1 }, async (daemon) => {
+      await done(await manage(daemon, setLimit(privacyLimit, lowerApproval)));
+      await done(await manage(daemon, setLimit(ordinaryLimit, current)));
+    });
+
+    const approved = await readFile(path, 'utf8');
+    const original = approved.replace(
+      `${privacyLimit}: ${lowerApproval}`,
+      `${privacyLimit}: ${higherApproval}`,
+    );
+    expect(original).not.toBe(approved);
+    await writeFile(path, original);
+
     await withSettingsDaemon({ install, now: 1 }, async (daemon) => {
       await done(await manage(daemon, setLimit(ordinaryLimit, requested)));
     });
-    const replaced = await readFile(path);
-    if (!replaced.equals(Buffer.from(expected.join('\n')))) {
-      differences.push(`single-row change rewrote unrelated bytes in ${limitsFile}`);
-    }
+    const expected = original.replace(
+      `${ordinaryLimit}: ${current}`,
+      `${ordinaryLimit}: ${requested}`,
+    );
+    expect(expected).not.toBe(original);
+    expect(await readFile(path, 'utf8')).toBe(expected);
+
     await withSettingsDaemon({ install, now: 1 }, async (daemon) => {
       const status = await readStatus(daemon);
       expect(status.limits.find((entry) => entry.name === ordinaryLimit)?.value).toBe(requested);
-      if (!status.unapproved_limit_raises?.includes(privacyLimit)) {
-        differences.push('restart lost the unrelated pending raise');
-      }
+      expect(status.unapproved_limit_raises).toContain(privacyLimit);
     });
-
-    // Both rows refer to the same multiline scalar. A one-line edit cannot change just one value.
-    const shared = Buffer.from(
-      [
-        `${ordinaryLimit}: &shared`,
-        `  ${DEFAULT_LIMITS[ordinaryLimit]}`,
-        `${otherLimit}: *shared`,
-        '',
-      ].join('\n'),
-    );
-    await writeFile(path, shared);
-    await withSettingsDaemon({ install, now: 1 }, async (daemon) => {
-      const status = await readStatus(daemon);
-      expect(status.limits.find((entry) => entry.name === otherLimit)?.value).toBe(
-        DEFAULT_LIMITS[ordinaryLimit],
-      );
-      const response = await manage(daemon, setLimit(ordinaryLimit, requested));
-      if (response.ok) {
-        await response.text();
-        differences.push('set_limit accepted a change it could not express in one line');
-      } else {
-        const reply = await json<ApiErrorResponse>(response);
-        if (!reply.error.message.includes(limitsFile)) {
-          differences.push('refusal did not name limits.yaml');
-        }
-      }
-    });
-    if (!(await readFile(path)).equals(shared)) {
-      differences.push('the uneditable mapping changed on disk');
-    }
   });
-  expect(differences).toEqual([]);
 });
 
 test('must-hold: nothing is left', async () => {

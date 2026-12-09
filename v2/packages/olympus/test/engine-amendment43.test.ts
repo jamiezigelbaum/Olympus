@@ -148,6 +148,7 @@ async function startupFixture(dataDir: string, fault?: Stage) {
           requestFreshness: unexpectedUse,
           status: unexpectedUse,
           withConnector: unexpectedUse,
+          withPendingConnector: unexpectedUse,
         };
       },
     },

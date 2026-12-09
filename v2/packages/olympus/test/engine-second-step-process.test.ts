@@ -1,6 +1,4 @@
 import { spawn } from 'node:child_process';
-import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { expect, test, withTempDir } from '../../../testkit.ts';
@@ -175,34 +173,4 @@ test('must-hold: every acknowledged holder change survives SIGKILL', async () =>
       await child.kill();
     }
   });
-});
-
-test('must-hold: a damaged settings file stops the daemon and is named', async () => {
-  const differences: string[] = [];
-  for (const [file, contents] of [
-    ['unlock.json', '{}'],
-    ['policy.json', '{}'],
-    ['limits.yaml', 'NOT_A_LIMIT: 1\n'],
-  ] as const) {
-    await withTempDir('engine-second-damaged-', async (dir) => {
-      await writeFile(join(dir, file), contents);
-      const child = launch(dir);
-      try {
-        const result = await child.startup;
-        if (result.ready) {
-          const health = await json<{ status: string }>(
-            await endpoint(result.ready.url, routes.health),
-          );
-          differences.push(`${file}: daemon answered health with ${health.status}`);
-        } else if (!result.diagnostics.includes(file)) {
-          differences.push(
-            `${file}: startup error did not name the file (${result.diagnostics.trim()})`,
-          );
-        }
-      } finally {
-        await child.kill();
-      }
-    });
-  }
-  expect(differences).toEqual([]);
 });

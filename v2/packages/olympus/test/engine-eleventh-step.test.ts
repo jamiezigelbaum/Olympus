@@ -137,7 +137,10 @@ test('must-hold: the engine makes the sort stage', async () => {
     const queueDeps = { ...config.deps.queue.deps };
     Reflect.deleteProperty(queueDeps, 'sortStage');
     const overrides = { SURFACE_WAIT_BUDGET_MS: DEFAULT_LIMITS.SURFACE_WAIT_BUDGET_MS - 1 };
-    await writeFile(join(dir, 'limits.yaml'), JSON.stringify(overrides));
+    await writeFile(
+      join(dir, 'limits.yaml'),
+      `SURFACE_WAIT_BUDGET_MS: ${overrides.SURFACE_WAIT_BUDGET_MS}\n`,
+    );
     const expected = mergeLimitsOverrides(overrides).values;
     let madeWith: unknown;
     let queuedWith: QueueDeps | undefined;
