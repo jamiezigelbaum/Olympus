@@ -118,6 +118,28 @@ export interface Queue {
     account_id: string,
     fn: (connector: Connector, ctx: ConnectorContext) => Promise<T>,
   ): Promise<T>;
+  /**
+   * A context for an account that has no row yet, for a first sign-in of a session source (L0
+   * Amendment 57). Runs `fn` with the source's `Connector` and a context made by the same code as
+   * `withConnector`'s, over an account value the queue builds itself from `source`, `part` and
+   * `pending_account_id` (paused, empty cursor and configuration), never read from the store.
+   * Its `sessionStore` and `local` are the ones `withConnector(pending_account_id)` gives once a row
+   * with that id exists: the same session keys, the same helper folder. Its `http` carries no
+   * sign-in. `emit`, `getCursor` and `isKnownExternalId` refuse, because a pending account has no
+   * items; they are made refusing, not checked inside each call.
+   * Refused before `fn` runs, with nothing done: an id that has an account row, and a source whose
+   * sign-in is not `custom_session`.
+   * A pending context belongs to one unit, as `withConnector`'s does (Amendment 53), and a call is
+   * serialised with any other call for the same id.
+   * Callable only under `packages/olympus/src/sources/`, in tests and in conformance (boundary
+   * rule 3).
+   */
+  withPendingConnector<T>(
+    source: string,
+    part: string,
+    pending_account_id: string,
+    fn: (connector: Connector, ctx: ConnectorContext) => Promise<T>,
+  ): Promise<T>;
 }
 
 /**
