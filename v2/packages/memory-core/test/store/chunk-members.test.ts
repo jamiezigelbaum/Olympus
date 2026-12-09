@@ -91,12 +91,13 @@ storeTest('a stretch read before a middle member turned Secret is stale', async 
 });
 
 storeTest('Secret purge removes every naming chunk and requeues peers', async (store, dir) => {
+  await store.setActiveIndexVersion(indexVersion);
   const { first, middle, last, members } = await stretch(store, LEVEL_PRIVATE);
   const one = chunk('wide-stretch', canary, members);
   const two = chunk('short-stretch', canary, [middle, last]);
   assert.equal((await replace(store, first, one)).applied, true);
   assert.equal((await replace(store, middle, two)).applied, true);
-  const opts = { active_index_version: indexVersion, limit: 10, now_ms: 10_000 };
+  const opts = { limit: 10, now_ms: 10_000 };
   const before = await store.nextPendingWork('embed', opts);
   assert.ok((await bytesContain(dir, canary)).includes('olympus.db'));
 

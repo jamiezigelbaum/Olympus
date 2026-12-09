@@ -61,8 +61,9 @@ for (const promotion of ['content write', 'rescreenItem'] as const) {
       });
       const vector = new Float32Array([1, 0]);
       const query = { query: token, limit: 5 };
-      const vectorFilter = { index_version: 'secret-fixture' };
+      const indexVersion = 'secret-fixture';
       let store = await openStore(dir, { secretScreen: screenV1, limits: DEFAULT_LIMITS });
+      await store.setActiveIndexVersion(indexVersion);
       try {
         const account = await store.upsertAccount({
           source: 'synthetic',
@@ -90,7 +91,7 @@ for (const promotion of ['content write', 'rescreenItem'] as const) {
               end_char: body.length,
               text: body,
               text_hash: 'fixture-chunk',
-              index_version: vectorFilter.index_version,
+              index_version: indexVersion,
               embedding: new Uint8Array(vector.buffer),
               embedding_dim: vector.length,
             },
@@ -108,7 +109,6 @@ for (const promotion of ['content write', 'rescreenItem'] as const) {
             await store.searchVectors(scope, {
               vector,
               limit: 5,
-              index_version: vectorFilter.index_version,
             })
           ).hits[0]?.chunk_id,
           chunkId,
@@ -122,7 +122,6 @@ for (const promotion of ['content write', 'rescreenItem'] as const) {
               await store.searchVectors(scope, {
                 vector,
                 limit: 5,
-                index_version: vectorFilter.index_version,
               })
             ).hits[0]?.chunk_id,
             chunkId,
@@ -157,7 +156,6 @@ for (const promotion of ['content write', 'rescreenItem'] as const) {
             await store.searchVectors(scope, {
               vector,
               limit: 5,
-              index_version: vectorFilter.index_version,
             })
           ).hits,
           [],

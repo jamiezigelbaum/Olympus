@@ -154,25 +154,39 @@ describe('Store single write path and rule precedence', () => {
         expect(i5.tier).toBe(LEVEL_SECRET);
         expect(i5.purged_derived).toBe(true);
 
-        // 6. Manual per-item choice beats grouping rule
+        // 6. Manual per-item choice beats Secure grouping rule (while Secret i4 stays Secret, P10)
+        const privScope = createPrivateReadScope('test-prec');
+        expect(await store.getItem(privScope, i4.item_id)).toBeNull();
+        const i6 = await store.upsertItem({
+          account_id: acct.id,
+          source: 'syn-src',
+          external_id: 'm6',
+          conversation_id: conv.id,
+          media_kind: 'text',
+          body_text: 'Conversation secure item',
+          extract_status: 'ready',
+          folder_ids: [childFolder.id, otherFolder.id],
+        });
+        expect(i6.tier).toBe(LEVEL_SECURE);
         const manualRule = await store.upsertOwnerRule({
           target_kind: 'item',
-          target_id: i4.item_id,
+          target_id: i6.item_id,
           rule_kind: 'tier',
           tier: LEVEL_PRIVATE,
           source_origin: 'dashboard',
         });
         expect(manualRule.affected_item_count).toBe(1);
-        const privScope = createPrivateReadScope('test-prec');
-        const readI4 = await store.getItem(privScope, i4.item_id);
-        expect(readI4?.tier).toBe(LEVEL_PRIVATE);
-        expect(readI4?.tier_source).toBe('manual');
+        const readI6 = await store.getItem(privScope, i6.item_id);
+        expect(readI6?.tier).toBe(LEVEL_PRIVATE);
+        expect(readI6?.tier_source).toBe('manual');
 
-        // 7. Deleting manual rule falls back to grouping max (person rule = Secret on i4!)
+        // 7. Deleting manual rule falls back to grouping max (conv = Secure on i6)
         const del = await store.deleteOwnerRule(manualRule.rule.id);
         expect(del.deleted).toBe(true);
         expect(del.affected_item_count).toBe(1);
-        expect(await store.getItem(privScope, i4.item_id)).toBeNull();
+        const revertedI6 = await store.getItem(privScope, i6.item_id);
+        expect(revertedI6?.tier).toBe(LEVEL_SECURE);
+        expect(revertedI6?.content_withheld).toBe(true);
       } finally {
         await store.close();
       }
@@ -335,6 +349,7 @@ describe('Store single write path and rule precedence', () => {
   test('out-of-order reply edges resolve when target arrives, and SQLite vectors persist and purge', async () => {
     await withTempDir('olympus-edges-vec-', async (dir) => {
       const store = await openStore(dir, opts());
+      await store.setActiveIndexVersion('v1');
       const acct = await store.upsertAccount({
         source: 'syn-src',
         external_account_id: 'a1',

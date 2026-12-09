@@ -157,6 +157,69 @@ export function hasItemLevelFilter(f?: ItemFilter): boolean {
   );
 }
 
+export function foldSearchText(raw: string): string {
+  return raw.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+}
+
+export function extractSearchWords(raw: string): string[] {
+  const matches = foldSearchText(raw).match(/[\p{L}\p{N}_]+/gu);
+  return matches ? [...new Set(matches)] : [];
+}
+
+export interface SearchMatchParts {
+  readonly filterSql: BuiltFilter;
+  readonly ftsExpr: string | null;
+  readonly titleSql: string | null;
+  readonly titleParams: readonly SqlParam[];
+  readonly folderSql: string | null;
+  readonly folderParams: readonly SqlParam[];
+  readonly titleOrFolderSql: string | null;
+  readonly titleOrFolderParams: readonly SqlParam[];
+}
+
+/** Single match builder shared by `searchFts`, `searchTitles`, and `countSearchMatches` (A26). */
+export function buildSearchMatchParts(
+  query: string,
+  filter?: ItemFilter,
+  alias = 'i',
+): SearchMatchParts {
+  const filterSql = buildItemFilterSql(filter, alias);
+  const ftsExpr = buildFtsQuery(query);
+  const words = extractSearchWords(query);
+  if (words.length === 0) {
+    return {
+      filterSql,
+      ftsExpr,
+      titleSql: null,
+      titleParams: [],
+      folderSql: null,
+      folderParams: [],
+      titleOrFolderSql: null,
+      titleOrFolderParams: [],
+    };
+  }
+  const titleSql = `(${alias}.title IS NOT NULL AND ${words.map(() => `INSTR(fold_text(${alias}.title), ?) > 0`).join(' AND ')})`;
+  const titleParams: SqlParam[] = [...words];
+  const folderWordSql = words
+    .map(
+      () =>
+        "(INSTR(fold_text(fld.name), ?) > 0 OR INSTR(fold_text(COALESCE(fld.path, '')), ?) > 0)",
+    )
+    .join(' AND ');
+  const folderSql = `EXISTS (SELECT 1 FROM item_folders ifd JOIN folders fld ON fld.id = ifd.folder_id WHERE ifd.item_id = ${alias}.id AND ${folderWordSql})`;
+  const folderParams: SqlParam[] = words.flatMap((w) => [w, w]);
+  return {
+    filterSql,
+    ftsExpr,
+    titleSql,
+    titleParams,
+    folderSql,
+    folderParams,
+    titleOrFolderSql: `(${titleSql} OR ${folderSql})`,
+    titleOrFolderParams: [...titleParams, ...folderParams],
+  };
+}
+
 export function expandSearchNameKinds(
   kinds?: readonly DisambiguationCandidate['kind'][],
 ): string[] | undefined {

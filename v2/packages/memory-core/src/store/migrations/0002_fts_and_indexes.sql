@@ -215,91 +215,279 @@ CREATE TABLE item_judge_verdicts (
   judged_at     INTEGER NOT NULL
 ) WITHOUT ROWID;
 
--- 5. Derived queue partial indexes and O(1) idle embed-state index (Plan 3.2, Fix 3)
-CREATE INDEX idx_q_extract
-  ON items(COALESCE(authored_at, saved_at) DESC, id DESC)
-  WHERE status = 'live' AND extract_status = 'pending';
+-- 5. Stored work-owed queue and active embed version (Plan 3.2, Fix 3 restated)
+-- Every stage's owed work is written atomically by the event that creates or pays it.
+-- nextPendingWork reads work_owed through its two partial indexes and nothing else.
+CREATE TABLE embed_active_version (
+  id            INTEGER PRIMARY KEY CHECK (id = 1),
+  index_version TEXT
+);
 
-CREATE INDEX idx_q_screen
-  ON items(COALESCE(authored_at, saved_at) DESC, id DESC)
-  WHERE status = 'live' AND extract_status = 'ready' AND body_hash IS NOT NULL
-    AND (screened_hash IS NULL OR screened_hash != body_hash);
+INSERT OR IGNORE INTO embed_active_version(id, index_version) VALUES (1, NULL);
 
-CREATE INDEX idx_q_judge
-  ON items(COALESCE(authored_at, saved_at) DESC, id DESC)
-  WHERE status = 'live' AND extract_status = 'ready' AND screened_hash = body_hash
-    AND tier != 30 AND tier_source = 'pending';
+CREATE TABLE work_owed (
+  stage    TEXT NOT NULL CHECK (stage IN ('extract','screen','judge','embed')),
+  item_id  TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  sort_ts  INTEGER NOT NULL,
+  ready_at INTEGER NOT NULL DEFAULT 0,
+  parked   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (stage, item_id)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_work_owed_now
+  ON work_owed(stage, sort_ts DESC, item_id DESC)
+  WHERE parked = 0 AND ready_at = 0;
+
+CREATE INDEX idx_work_owed_retry
+  ON work_owed(stage, ready_at ASC, sort_ts DESC, item_id DESC)
+  WHERE parked = 0 AND ready_at > 0;
 
 CREATE INDEX idx_chunks_media_sha256 ON chunks(media_sha256) WHERE media_sha256 IS NOT NULL;
 
--- Tracks each eligible item's single covered index_version, or '' when it has no embedded chunk.
--- One row per eligible item so querying index_version < active OR index_version > active is O(1)
--- with zero SCAN and flat VM steps when idle, even when old and active embeddings coexist.
-CREATE TABLE item_embed_state (
-  item_id       TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
-  index_version TEXT NOT NULL
-) WITHOUT ROWID;
-
-CREATE INDEX idx_item_embed_state_ver ON item_embed_state(index_version, item_id);
-
-CREATE TRIGGER trg_items_embed_ai AFTER INSERT ON items
-WHEN new.status = 'live' AND new.extract_status = 'ready' AND new.body_hash IS NOT NULL
-  AND new.screened_hash = new.body_hash AND new.tier != 30 BEGIN
-  INSERT OR REPLACE INTO item_embed_state(item_id, index_version) VALUES (new.id, '');
+CREATE TRIGGER trg_wf_owed_ai AFTER INSERT ON work_failures BEGIN
+  UPDATE work_owed
+  SET ready_at = new.next_attempt_at, parked = new.parked
+  WHERE stage = new.stage AND item_id = new.item_id;
 END;
 
-CREATE TRIGGER trg_items_embed_au AFTER UPDATE OF status, extract_status, body_hash, screened_hash, tier ON items
-WHEN old.status != new.status OR old.extract_status != new.extract_status
-  OR old.body_hash IS NOT new.body_hash OR old.screened_hash IS NOT new.screened_hash
-  OR (old.tier = 30) != (new.tier = 30) BEGIN
-  DELETE FROM item_embed_state WHERE item_id = new.id;
-  INSERT INTO item_embed_state(item_id, index_version)
-  SELECT new.id, COALESCE((
-    SELECT c.index_version
-    FROM chunk_members cm
-    JOIN chunks c ON c.id = cm.chunk_id
-    WHERE cm.item_id = new.id AND c.embedding IS NOT NULL
-    ORDER BY c.created_at DESC, c.index_version DESC
-    LIMIT 1
-  ), '')
-  WHERE new.status = 'live' AND new.extract_status = 'ready'
-    AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash AND new.tier != 30;
+CREATE TRIGGER trg_wf_owed_au AFTER UPDATE OF next_attempt_at, parked ON work_failures BEGIN
+  UPDATE work_owed
+  SET ready_at = new.next_attempt_at, parked = new.parked
+  WHERE stage = new.stage AND item_id = new.item_id;
 END;
 
-CREATE TRIGGER trg_cm_embed_ai AFTER INSERT ON chunk_members BEGIN
-  INSERT OR REPLACE INTO item_embed_state(item_id, index_version)
-  SELECT i.id, (
-    SELECT c2.index_version
-    FROM chunk_members cm2
-    JOIN chunks c2 ON c2.id = cm2.chunk_id
-    WHERE cm2.item_id = i.id AND c2.embedding IS NOT NULL
-    ORDER BY c2.created_at DESC, c2.index_version DESC
-    LIMIT 1
-  )
+CREATE TRIGGER trg_wf_owed_ad AFTER DELETE ON work_failures BEGIN
+  UPDATE work_owed
+  SET ready_at = 0, parked = 0
+  WHERE stage = old.stage AND item_id = old.item_id;
+END;
+
+CREATE TRIGGER trg_items_owed_ai AFTER INSERT ON items
+WHEN new.status = 'live' AND new.tier != 30 BEGIN
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'extract', new.id, COALESCE(new.authored_at, new.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'extract'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'extract'), 0)
+  WHERE new.extract_status = 'pending'
+  ON CONFLICT(stage, item_id) DO NOTHING;
+
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'screen', new.id, COALESCE(new.authored_at, new.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'screen'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'screen'), 0)
+  WHERE new.extract_status = 'ready' AND new.body_hash IS NOT NULL
+    AND (new.screened_hash IS NULL OR new.screened_hash != new.body_hash)
+  ON CONFLICT(stage, item_id) DO NOTHING;
+
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'judge', new.id, COALESCE(new.authored_at, new.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'judge'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'judge'), 0)
+  WHERE new.extract_status = 'ready' AND new.body_hash IS NOT NULL
+    AND new.screened_hash = new.body_hash AND new.tier_source = 'pending'
+  ON CONFLICT(stage, item_id) DO NOTHING;
+
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'embed', new.id, COALESCE(new.authored_at, new.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'embed'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'embed'), 0)
+  WHERE new.extract_status = 'ready' AND new.body_hash IS NOT NULL
+    AND new.screened_hash = new.body_hash
+  ON CONFLICT(stage, item_id) DO NOTHING;
+END;
+
+CREATE TRIGGER trg_items_owed_clear_au AFTER UPDATE OF status, tier ON items
+WHEN (old.status = 'live' AND old.tier != 30) AND (new.status != 'live' OR new.tier = 30) BEGIN
+  DELETE FROM work_owed WHERE item_id = new.id;
+END;
+
+CREATE TRIGGER trg_items_owed_sort_au AFTER UPDATE OF authored_at, saved_at ON items
+WHEN new.status = 'live' AND new.tier != 30
+  AND COALESCE(old.authored_at, old.saved_at) != COALESCE(new.authored_at, new.saved_at) BEGIN
+  UPDATE work_owed
+  SET sort_ts = COALESCE(new.authored_at, new.saved_at)
+  WHERE item_id = new.id;
+END;
+
+CREATE TRIGGER trg_items_owed_extract_au AFTER UPDATE OF status, tier, extract_status ON items
+WHEN old.status != new.status OR (old.tier = 30) != (new.tier = 30)
+  OR old.extract_status != new.extract_status BEGIN
+  DELETE FROM work_owed
+  WHERE stage = 'extract' AND item_id = new.id
+    AND NOT (new.status = 'live' AND new.tier != 30 AND new.extract_status = 'pending');
+
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'extract', new.id, COALESCE(new.authored_at, new.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'extract'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'extract'), 0)
+  WHERE new.status = 'live' AND new.tier != 30 AND new.extract_status = 'pending'
+  ON CONFLICT(stage, item_id) DO NOTHING;
+END;
+
+CREATE TRIGGER trg_items_owed_screen_au AFTER UPDATE OF status, tier, extract_status, body_hash, screened_hash ON items
+WHEN old.status != new.status OR (old.tier = 30) != (new.tier = 30)
+  OR old.extract_status != new.extract_status
+  OR old.body_hash IS NOT new.body_hash OR old.screened_hash IS NOT new.screened_hash BEGIN
+  DELETE FROM work_owed
+  WHERE stage = 'screen' AND item_id = new.id
+    AND NOT (
+      new.status = 'live' AND new.tier != 30 AND new.extract_status = 'ready'
+      AND new.body_hash IS NOT NULL
+      AND (new.screened_hash IS NULL OR new.screened_hash != new.body_hash)
+    );
+
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'screen', new.id, COALESCE(new.authored_at, new.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'screen'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'screen'), 0)
+  WHERE new.status = 'live' AND new.tier != 30 AND new.extract_status = 'ready'
+    AND new.body_hash IS NOT NULL
+    AND (new.screened_hash IS NULL OR new.screened_hash != new.body_hash)
+  ON CONFLICT(stage, item_id) DO NOTHING;
+END;
+
+CREATE TRIGGER trg_items_owed_judge_au AFTER UPDATE OF status, tier, tier_source, extract_status, body_hash, screened_hash ON items
+WHEN old.status != new.status OR (old.tier = 30) != (new.tier = 30)
+  OR old.tier_source != new.tier_source OR old.extract_status != new.extract_status
+  OR old.body_hash IS NOT new.body_hash OR old.screened_hash IS NOT new.screened_hash BEGIN
+  DELETE FROM work_owed
+  WHERE stage = 'judge' AND item_id = new.id
+    AND NOT (
+      new.status = 'live' AND new.tier != 30 AND new.extract_status = 'ready'
+      AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash
+      AND new.tier_source = 'pending'
+    );
+
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'judge', new.id, COALESCE(new.authored_at, new.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'judge'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'judge'), 0)
+  WHERE new.status = 'live' AND new.tier != 30 AND new.extract_status = 'ready'
+    AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash
+    AND new.tier_source = 'pending'
+  ON CONFLICT(stage, item_id) DO NOTHING;
+END;
+
+CREATE TRIGGER trg_items_owed_embed_au AFTER UPDATE OF status, tier, extract_status, body_hash, screened_hash ON items
+WHEN old.status != new.status OR (old.tier = 30) != (new.tier = 30)
+  OR old.extract_status != new.extract_status
+  OR old.body_hash IS NOT new.body_hash OR old.screened_hash IS NOT new.screened_hash BEGIN
+  DELETE FROM work_owed
+  WHERE stage = 'embed' AND item_id = new.id
+    AND NOT (
+      new.status = 'live' AND new.tier != 30 AND new.extract_status = 'ready'
+      AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash
+    );
+
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'embed', new.id, COALESCE(new.authored_at, new.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'embed'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = new.id AND wf.stage = 'embed'), 0)
+  FROM embed_active_version v
+  WHERE v.id = 1
+    AND new.status = 'live' AND new.tier != 30 AND new.extract_status = 'ready'
+    AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash
+    AND (
+      old.body_hash IS NOT new.body_hash
+      OR NOT EXISTS (
+        SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+        WHERE cm.item_id = new.id AND c.embedding IS NOT NULL
+          AND (v.index_version IS NULL OR c.index_version = v.index_version)
+      )
+      OR EXISTS (
+        SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+        WHERE cm.item_id = new.id AND c.embedding IS NULL
+          AND (v.index_version IS NULL OR c.index_version = v.index_version)
+      )
+    )
+  ON CONFLICT(stage, item_id) DO NOTHING;
+END;
+
+CREATE TRIGGER trg_cm_owed_embed_ai AFTER INSERT ON chunk_members BEGIN
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = i.id AND wf.stage = 'embed'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = i.id AND wf.stage = 'embed'), 0)
   FROM chunks c
   JOIN items i ON i.id = new.item_id
+  JOIN embed_active_version v ON v.id = 1
   WHERE c.id = new.chunk_id
-    AND c.embedding IS NOT NULL
+    AND c.embedding IS NULL
+    AND (v.index_version IS NULL OR c.index_version = v.index_version)
     AND i.status = 'live' AND i.extract_status = 'ready'
-    AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30;
+    AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30
+  ON CONFLICT(stage, item_id) DO NOTHING;
+
+  DELETE FROM work_owed
+  WHERE stage = 'embed'
+    AND item_id = new.item_id
+    AND EXISTS (
+      SELECT 1
+      FROM chunks c
+      JOIN embed_active_version v ON v.id = 1
+      WHERE c.id = new.chunk_id
+        AND c.embedding IS NOT NULL
+        AND (v.index_version IS NULL OR c.index_version = v.index_version)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM chunk_members cm2
+          JOIN chunks c2 ON c2.id = cm2.chunk_id
+          WHERE cm2.item_id = new.item_id
+            AND c2.embedding IS NULL
+            AND (v.index_version IS NULL OR c2.index_version = v.index_version)
+        )
+    );
 END;
 
-CREATE TRIGGER trg_chunks_embed_bd BEFORE DELETE ON chunks
-WHEN old.embedding IS NOT NULL BEGIN
-  INSERT OR REPLACE INTO item_embed_state(item_id, index_version)
-  SELECT i.id, COALESCE((
-    SELECT c2.index_version
-    FROM chunk_members cm2
-    JOIN chunks c2 ON c2.id = cm2.chunk_id
-    WHERE cm2.item_id = i.id AND c2.id != old.id AND c2.embedding IS NOT NULL
-    ORDER BY c2.created_at DESC, c2.index_version DESC
-    LIMIT 1
-  ), '')
+CREATE TRIGGER trg_chunks_owed_embed_bd BEFORE DELETE ON chunks BEGIN
+  INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+  SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
+         COALESCE((SELECT wf.next_attempt_at FROM work_failures wf WHERE wf.item_id = i.id AND wf.stage = 'embed'), 0),
+         COALESCE((SELECT wf.parked FROM work_failures wf WHERE wf.item_id = i.id AND wf.stage = 'embed'), 0)
   FROM chunk_members cm
   JOIN items i ON i.id = cm.item_id
+  JOIN embed_active_version v ON v.id = 1
   WHERE cm.chunk_id = old.id
+    AND (v.index_version IS NULL OR old.index_version = v.index_version)
     AND i.status = 'live' AND i.extract_status = 'ready'
-    AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30;
+    AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30
+    AND (
+      NOT EXISTS (
+        SELECT 1 FROM chunk_members cm2 JOIN chunks c2 ON c2.id = cm2.chunk_id
+        WHERE cm2.item_id = i.id AND c2.id != old.id AND c2.embedding IS NOT NULL
+          AND (v.index_version IS NULL OR c2.index_version = v.index_version)
+      )
+      OR EXISTS (
+        SELECT 1 FROM chunk_members cm2 JOIN chunks c2 ON c2.id = cm2.chunk_id
+        WHERE cm2.item_id = i.id AND c2.id != old.id AND c2.embedding IS NULL
+          AND (v.index_version IS NULL OR c2.index_version = v.index_version)
+      )
+    )
+  ON CONFLICT(stage, item_id) DO NOTHING;
+
+  DELETE FROM work_owed
+  WHERE stage = 'embed'
+    AND old.embedding IS NULL
+    AND EXISTS (
+      SELECT 1 FROM embed_active_version v
+      WHERE v.id = 1 AND (v.index_version IS NULL OR old.index_version = v.index_version)
+    )
+    AND item_id IN (
+      SELECT cm.item_id
+      FROM chunk_members cm
+      JOIN embed_active_version v ON v.id = 1
+      WHERE cm.chunk_id = old.id
+        AND EXISTS (
+          SELECT 1 FROM chunk_members cm2 JOIN chunks c2 ON c2.id = cm2.chunk_id
+          WHERE cm2.item_id = cm.item_id AND c2.id != old.id AND c2.embedding IS NOT NULL
+            AND (v.index_version IS NULL OR c2.index_version = v.index_version)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM chunk_members cm2 JOIN chunks c2 ON c2.id = cm2.chunk_id
+          WHERE cm2.item_id = cm.item_id AND c2.id != old.id AND c2.embedding IS NULL
+            AND (v.index_version IS NULL OR c2.index_version = v.index_version)
+        )
+    );
 END;
 
 -- 5b. Journal clear debt table and trigger (Wall 4, Amendment 16)
@@ -371,18 +559,48 @@ INSERT OR IGNORE INTO names_fts_entries(entity_kind, entity_id, target_id, name,
 SELECT 'item', id, id, title, source, media_kind FROM items
 WHERE status = 'live' AND tier != 30 AND title IS NOT NULL AND title != '';
 
-INSERT OR REPLACE INTO item_embed_state(item_id, index_version)
-SELECT i.id, COALESCE((
-  SELECT c.index_version
-  FROM chunk_members cm
-  JOIN chunks c ON c.id = cm.chunk_id
-  WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
-  ORDER BY c.created_at DESC, c.index_version DESC
-  LIMIT 1
-), '')
+INSERT OR IGNORE INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+SELECT 'extract', i.id, COALESCE(i.authored_at, i.saved_at),
+       COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
 FROM items i
-WHERE i.status = 'live' AND i.extract_status = 'ready'
-  AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30;
+LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'extract'
+WHERE i.status = 'live' AND i.tier != 30 AND i.extract_status = 'pending';
+
+INSERT OR IGNORE INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+SELECT 'screen', i.id, COALESCE(i.authored_at, i.saved_at),
+       COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
+FROM items i
+LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'screen'
+WHERE i.status = 'live' AND i.tier != 30 AND i.extract_status = 'ready'
+  AND i.body_hash IS NOT NULL
+  AND (i.screened_hash IS NULL OR i.screened_hash != i.body_hash);
+
+INSERT OR IGNORE INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+SELECT 'judge', i.id, COALESCE(i.authored_at, i.saved_at),
+       COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
+FROM items i
+LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'judge'
+WHERE i.status = 'live' AND i.tier != 30 AND i.extract_status = 'ready'
+  AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash
+  AND i.tier_source = 'pending';
+
+INSERT OR IGNORE INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
+       COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
+FROM items i
+LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'embed'
+WHERE i.status = 'live' AND i.tier != 30 AND i.extract_status = 'ready'
+  AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash
+  AND (
+    NOT EXISTS (
+      SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+      WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
+    )
+    OR EXISTS (
+      SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+      WHERE cm.item_id = i.id AND c.embedding IS NULL
+    )
+  );
 
 INSERT OR IGNORE INTO item_judge_verdicts(item_id, judged_hash, level, judge_version, tier_model, judged_at)
 SELECT id, judged_hash, tier, COALESCE(judge_version, ''), COALESCE(tier_model, ''), COALESCE(judged_at, updated_at)

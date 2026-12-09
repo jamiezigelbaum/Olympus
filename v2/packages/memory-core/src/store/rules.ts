@@ -15,6 +15,7 @@ import {
 import { purgeDerivedForItems } from './chunks.ts';
 import type { SqliteDatabase, SqlParam } from './driver.ts';
 import { placeholders } from './filters.ts';
+import { hasOriginalsTable } from './helpers.ts';
 import {
   loadRuleLookup,
   resolveEffectiveTierForItem,
@@ -41,7 +42,7 @@ export interface RuleChangeSpec {
   readonly op: string;
 }
 
-interface CandidateItemRow {
+export interface CandidateItemRow {
   readonly id: string;
   readonly account_id: string;
   readonly source: string;
@@ -107,7 +108,7 @@ function activeSubtreeSql(table: 'folders' | 'conversations'): string {
   );
 }
 
-function targetSelector(
+export function targetSelector(
   kind: OwnerRuleTargetKind,
   id: string,
 ): { readonly sql: string; readonly params: SqlParam[] } {
@@ -139,7 +140,7 @@ function targetSelector(
   };
 }
 
-function loadLinkMap(
+export function loadLinkMap(
   db: SqliteDatabase,
   table: 'item_folders' | 'item_people',
   col: 'folder_id' | 'person_id',
@@ -162,7 +163,7 @@ function loadLinkMap(
   return out;
 }
 
-function recomputeByWhere(
+export function recomputeByWhere(
   db: SqliteDatabase,
   whereSql: string,
   whereParams: readonly SqlParam[],
@@ -170,7 +171,7 @@ function recomputeByWhere(
   vectorOps: VectorOps,
 ): number {
   const lookup = loadRuleLookup(db);
-  const baseWhere = `items.status = 'live' AND items.tier_source != 'secret_screen' AND (${whereSql})`;
+  const baseWhere = `items.status = 'live' AND items.tier != ${LEVEL_SECRET} AND items.tier_source != 'secret_screen' AND (${whereSql})`;
   const rows = db
     .prepare(
       `SELECT items.id, items.account_id, items.source, items.parent_item_id,
@@ -192,12 +193,15 @@ function recomputeByWhere(
       ? loadLinkMap(db, 'item_people', 'person_id', baseWhere, whereParams)
       : null;
 
+  const origCol = hasOriginalsTable(db)
+    ? `, original = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE original END`
+    : '';
   const upd = db.prepare(
     `UPDATE items SET tier = ?, tier_source = ?,
        body_text = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE body_text END,
        title = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE title END,
        metadata_json = CASE WHEN ? = ${LEVEL_SECRET} THEN '{}' ELSE metadata_json END,
-       tier_model = ?, judge_version = ?, judged_hash = ?, judged_at = ?, updated_at = ?
+       tier_model = ?, judge_version = ?, judged_hash = ?, judged_at = ?, updated_at = ?${origCol}
      WHERE id = ?`,
     'rule_rec_upd',
   );
@@ -217,7 +221,7 @@ function recomputeByWhere(
       personIds: peopleByItem?.get(r.id) ?? [],
     });
     if (r.tier !== next.tier || r.tier_source !== next.tierSource) {
-      upd.run(
+      const args: SqlParam[] = [
         next.tier,
         next.tierSource,
         next.tier,
@@ -228,8 +232,10 @@ function recomputeByWhere(
         next.judgedHash,
         next.judgedAt,
         now,
-        r.id,
-      );
+      ];
+      if (origCol) args.push(next.tier);
+      args.push(r.id);
+      upd.run(...args);
       if (next.tier === LEVEL_SECRET) secretIds.push(r.id);
       affected += 1;
     }
@@ -238,7 +244,7 @@ function recomputeByWhere(
   return affected;
 }
 
-function recordRuleChangeRow(
+export function recordRuleChangeRow(
   db: SqliteDatabase,
   change: RuleChangeSpec,
   targetId: string,
@@ -277,6 +283,16 @@ export function recomputeItems(
     now,
     vectorOps,
   );
+}
+
+export function recomputeConversationSubtree(
+  db: SqliteDatabase,
+  conversationId: string,
+  now: number,
+  vectorOps: VectorOps,
+): number {
+  const sel = targetSelector('conversation', conversationId);
+  return recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
 }
 
 export function applyUpsertOwnerRule(
@@ -384,7 +400,7 @@ export function applyDeleteOwnerRule(
   })();
 }
 
-function parseRuleSnapshot(raw: string): OwnerRule | null {
+export function parseRuleSnapshot(raw: string): OwnerRule | null {
   const parsed = JSON.parse(raw) as unknown;
   if (parsed === null) return null;
   if (typeof parsed !== 'object' || Array.isArray(parsed)) {

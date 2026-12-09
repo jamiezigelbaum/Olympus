@@ -3,6 +3,8 @@
 import { randomUUID } from 'node:crypto';
 import type {
   AccountHealthPatch,
+  IdentityKey,
+  JoinPeopleResult,
   NextPendingWorkOptions,
   PendingWorkItem,
   RecordChangeInput,
@@ -33,99 +35,88 @@ import {
   type WorkFailure,
   type WorkStage,
 } from '../types.ts';
-import type { SqliteDatabase, SqlParam } from './driver.ts';
+import type { SqliteDatabase } from './driver.ts';
+import { applyUpsertConversation } from './conversations.ts';
 import { escapeLike, placeholders, whereEq } from './filters.ts';
-import { mapIdentity, mapPerson, mapWorkFailure } from './helpers.ts';
+import {
+  hasOriginalsTable,
+  mapIdentity,
+  mapPerson,
+  mapWorkFailure,
+  parseItemOriginal,
+} from './helpers.ts';
+import { applyJoinPeople, applyUpsertIdentity, findIdentityByKey } from './people.ts';
+import type { VectorOps } from './vectors.ts';
 
-const STAGE_COND: Record<WorkStage, string> = {
-  extract: "i.extract_status = 'pending'",
-  screen:
-    "i.extract_status = 'ready' AND i.body_hash IS NOT NULL " +
-    'AND (i.screened_hash IS NULL OR i.screened_hash != i.body_hash)',
-  judge:
-    `i.extract_status = 'ready' AND i.screened_hash = i.body_hash ` +
-    `AND i.tier != ${LEVEL_SECRET} AND i.tier_source = 'pending'`,
-  embed:
-    `i.extract_status = 'ready' AND i.body_hash IS NOT NULL ` +
-    `AND i.screened_hash = i.body_hash AND i.tier != ${LEVEL_SECRET}`,
-};
-
-const STAGE_IDX: Record<Exclude<WorkStage, 'embed'>, string> = {
-  extract: 'idx_q_extract',
-  screen: 'idx_q_screen',
-  judge: 'idx_q_judge',
-};
-
-function embedNeedsWork(activeVer: string | undefined): {
-  readonly sql: string;
-  readonly params: SqlParam[];
-} {
-  if (activeVer !== undefined) {
-    return {
-      sql:
-        'AND NOT EXISTS (SELECT 1 FROM chunk_members cm ' +
-        'JOIN chunks c ON c.id = cm.chunk_id ' +
-        'WHERE cm.item_id = i.id AND c.embedding IS NOT NULL AND c.index_version = ?)',
-      params: [activeVer],
-    };
-  }
-  return {
-    sql:
-      'AND NOT EXISTS (SELECT 1 FROM chunk_members cm ' +
-      'JOIN chunks c ON c.id = cm.chunk_id ' +
-      'WHERE cm.item_id = i.id AND c.embedding IS NOT NULL)',
-    params: [],
-  };
+function readActiveIndexVersion(db: SqliteDatabase): string | null {
+  const row = db
+    .prepare('SELECT index_version FROM embed_active_version WHERE id = 1', 'embed_ver_get')
+    .get<{ index_version: string | null }>();
+  return row?.index_version ?? null;
 }
 
-export function buildPendingWorkQuery(
-  stage: WorkStage,
-  options: NextPendingWorkOptions,
-): { readonly sql: string; readonly params: SqlParam[] } {
-  const limit = Math.max(1, options.limit);
-  const wfJoin = 'LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = ?';
-  const wfOk = '(wf.item_id IS NULL OR (wf.parked = 0 AND wf.next_attempt_at <= ?))';
-  const cols = 'i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at';
-  if (stage !== 'embed') {
-    return {
-      sql:
-        `SELECT ${cols} FROM items i INDEXED BY ${STAGE_IDX[stage]} ${wfJoin} ` +
-        `WHERE i.status = 'live' AND ${STAGE_COND[stage]} AND ${wfOk} ` +
-        'ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC LIMIT ?',
-      params: [stage, options.now_ms, limit],
-    };
-  }
-  const ver = options.active_index_version;
-  const need = embedNeedsWork(ver);
-  const candSql =
-    ver !== undefined
-      ? 'SELECT item_id FROM item_embed_state WHERE index_version < ? ' +
-        'UNION ALL SELECT item_id FROM item_embed_state WHERE index_version > ?'
-      : "SELECT item_id FROM item_embed_state WHERE index_version = ''";
-  const candParams: SqlParam[] = ver !== undefined ? [ver, ver] : [];
-  return {
-    sql:
-      `SELECT ${cols} FROM items i ${wfJoin} ` +
-      `WHERE i.id IN (${candSql}) ` +
-      `AND i.status = 'live' AND ${STAGE_COND.embed} ${need.sql} AND ${wfOk} ` +
-      'ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC LIMIT ?',
-    params: [stage, ...candParams, ...need.params, options.now_ms, limit],
-  };
-}
-
-export function explainPendingWork(
+function setActiveEmbedVersion(
   db: SqliteDatabase,
-  stage: WorkStage,
-  options: NextPendingWorkOptions,
-): readonly string[] {
-  const q = buildPendingWorkQuery(stage, options);
-  return db
-    .prepare(`EXPLAIN QUERY PLAN ${q.sql}`, `explain_${stage}`)
-    .all<{ detail: string }>(...q.params)
-    .map((r) => String(r.detail));
+  version: string,
+  readonly: boolean,
+): { readonly changed: boolean; readonly embed_owed: number } {
+  if (readonly) {
+    throw new Error('Cannot set active index version on a read-only store');
+  }
+  if (readActiveIndexVersion(db) === version) {
+    return { changed: false, embed_owed: 0 };
+  }
+  return db.transaction(() => {
+    if (readActiveIndexVersion(db) === version) {
+      return { changed: false, embed_owed: 0 };
+    }
+    db.prepare(
+      'UPDATE embed_active_version SET index_version = ? WHERE id = 1',
+      'embed_ver_set',
+    ).run(version);
+    db.prepare("DELETE FROM work_owed WHERE stage = 'embed'", 'embed_owed_clear').run();
+    const inserted = db
+      .prepare(
+        `INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
+         SELECT 'embed', i.id, COALESCE(i.authored_at, i.saved_at),
+                COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
+         FROM items i
+         LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'embed'
+         WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready'
+           AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash
+           AND (
+             NOT EXISTS (
+               SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+               WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
+                 AND c.index_version = ?
+             )
+             OR EXISTS (
+               SELECT 1 FROM chunk_members cm JOIN chunks c ON c.id = cm.chunk_id
+               WHERE cm.item_id = i.id AND c.embedding IS NULL
+                 AND c.index_version = ?
+             )
+             OR EXISTS (
+               SELECT 1 FROM chunks c
+               JOIN chunk_members cm ON cm.chunk_id = c.id
+               JOIN items m ON m.id = cm.item_id
+               WHERE c.item_id = i.id AND m.id != i.id
+                 AND (i.conversation_id IS NULL OR m.conversation_id IS NOT i.conversation_id)
+             )
+           )`,
+        'embed_owed_rebuild',
+      )
+      .run(version, version);
+    return { changed: true, embed_owed: inserted.changes };
+  })();
 }
 
-export function createStoreEntities(db: SqliteDatabase, limits: Limits, afterWrite?: () => void) {
+export function createStoreEntities(
+  db: SqliteDatabase,
+  limits: Limits,
+  afterWrite?: () => void,
+  readonly = false,
+  onVec?: (ops: VectorOps) => void,
+) {
   const written = <T>(res: T): T => {
     afterWrite?.();
     return res;
@@ -215,37 +206,9 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits, afterWri
     },
 
     async upsertConversation(i: UpsertConversationInput): Promise<Conversation> {
-      return written(
-        db
-          .prepare(
-            `INSERT INTO conversations(id, account_id, external_id, parent_conversation_id,
-               kind, title, last_item_at, metadata_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(account_id, external_id) DO UPDATE SET
-               parent_conversation_id = CASE WHEN ? = 1 THEN excluded.parent_conversation_id
-                 ELSE conversations.parent_conversation_id END,
-               kind = excluded.kind,
-               title = excluded.title,
-               last_item_at = CASE WHEN ? = 1 THEN excluded.last_item_at
-                 ELSE conversations.last_item_at END,
-               metadata_json = COALESCE(?, conversations.metadata_json)
-             RETURNING *`,
-            'conv_upsert',
-          )
-          .get<Conversation>(
-            i.id ?? randomUUID(),
-            i.account_id,
-            i.external_id,
-            i.parent_conversation_id ?? null,
-            i.kind,
-            i.title,
-            i.last_item_at ?? null,
-            i.metadata_json ?? '{}',
-            i.parent_conversation_id !== undefined ? 1 : 0,
-            i.last_item_at !== undefined ? 1 : 0,
-            i.metadata_json ?? null,
-          )!,
-      );
+      const outcome = applyUpsertConversation(db, i);
+      onVec?.(outcome.vectorOps);
+      return written(outcome.conversation);
     },
 
     async upsertFolder(i: UpsertFolderInput): Promise<Folder> {
@@ -315,44 +278,24 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits, afterWri
     },
 
     async upsertIdentity(i: UpsertIdentityInput): Promise<Identity> {
-      const now = Date.now();
-      return written(
-        mapIdentity(
-          db
-            .prepare(
-              `INSERT INTO identities(id, person_id, kind, value_norm, display_name, name_source,
-                 is_shared, link_reason, source, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(kind, value_norm) DO UPDATE SET
-                 person_id = excluded.person_id,
-                 display_name = CASE WHEN ? = 1 THEN excluded.display_name
-                   ELSE identities.display_name END,
-                 name_source = COALESCE(?, identities.name_source),
-                 is_shared = CASE WHEN ? = 1 THEN excluded.is_shared ELSE identities.is_shared END,
-                 link_reason = excluded.link_reason,
-                 source = excluded.source,
-                 updated_at = excluded.updated_at
-               RETURNING *`,
-              'identity_upsert',
-            )
-            .get<Record<string, unknown>>(
-              i.id ?? randomUUID(),
-              i.person_id,
-              i.kind,
-              i.value_norm,
-              i.display_name ?? null,
-              i.name_source ?? 'raw',
-              i.is_shared ? 1 : 0,
-              i.link_reason,
-              i.source,
-              now,
-              now,
-              i.display_name !== undefined ? 1 : 0,
-              i.name_source ?? null,
-              i.is_shared !== undefined ? 1 : 0,
-            )!,
-        ),
-      );
+      return written(applyUpsertIdentity(db, i));
+    },
+
+    async findIdentity(key: IdentityKey): Promise<Identity | null> {
+      return findIdentityByKey(db, key);
+    },
+
+    async joinPeople(
+      fromPersonId: string,
+      intoPersonId: string,
+      reason: string,
+    ): Promise<JoinPeopleResult> {
+      const outcome = applyJoinPeople(db, fromPersonId, intoPersonId, reason);
+      if (outcome.result.status === 'joined') {
+        onVec?.(outcome.vectorOps);
+        afterWrite?.();
+      }
+      return outcome.result;
     },
 
     async getPersonWithIdentities(personId: string) {
@@ -425,41 +368,53 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits, afterWri
         .all<OwnerRule>(...params);
     },
 
+    async getActiveIndexVersion(): Promise<string | null> {
+      return readActiveIndexVersion(db);
+    },
+
+    async setActiveIndexVersion(
+      version: string,
+    ): Promise<{ readonly changed: boolean; readonly embed_owed: number }> {
+      const res = setActiveEmbedVersion(db, version, readonly);
+      if (res.changed) afterWrite?.();
+      return res;
+    },
+
     async nextPendingWork(
       stage: WorkStage,
       opts: NextPendingWorkOptions,
     ): Promise<readonly PendingWorkItem[]> {
       const limit = Math.max(1, opts.limit);
-      const mapRow = (r: Record<string, unknown>, priority: boolean): PendingWorkItem => ({
-        item_id: String(r.id),
-        account_id: String(r.account_id),
-        source: String(r.source),
-        media_kind: r.media_kind as MediaKind,
-        body_hash: r.body_hash === null ? null : String(r.body_hash),
-        authored_at: r.authored_at === null ? null : Number(r.authored_at),
-        saved_at: Number(r.saved_at),
-        priority,
-      });
+      const mapRow = (r: Record<string, unknown>, priority: boolean): PendingWorkItem => {
+        const original = stage === 'extract' ? parseItemOriginal(r.original) : null;
+        return {
+          item_id: String(r.id),
+          account_id: String(r.account_id),
+          source: String(r.source),
+          media_kind: r.media_kind as MediaKind,
+          body_hash: r.body_hash === null ? null : String(r.body_hash),
+          authored_at: r.authored_at === null ? null : Number(r.authored_at),
+          saved_at: Number(r.saved_at),
+          priority,
+          ...(original !== null ? { original } : {}),
+        };
+      };
+      const origCol = stage === 'extract' && hasOriginalsTable(db) ? ', i.original' : '';
       const out: PendingWorkItem[] = [];
       const seen = new Set<string>();
       if (opts.priority_item_ids?.length) {
         const pids = opts.priority_item_ids;
-        const need =
-          stage === 'embed'
-            ? embedNeedsWork(opts.active_index_version)
-            : { sql: '', params: [] as SqlParam[] };
         const pRows = db
           .prepare(
-            `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at
-             FROM items i
-             LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = ?
-             WHERE i.id IN (${placeholders(pids.length)})
-               AND i.status = 'live' AND ${STAGE_COND[stage]} ${need.sql}
-               AND (wf.item_id IS NULL OR (wf.parked = 0 AND wf.next_attempt_at <= ?))
-             ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC LIMIT ?`,
+            `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
+             FROM work_owed w
+             JOIN items i ON i.id = w.item_id
+             WHERE w.stage = ? AND w.item_id IN (${placeholders(pids.length)})
+               AND w.parked = 0 AND w.ready_at <= ?
+             ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
             'queue_priority',
           )
-          .all<Record<string, unknown>>(stage, ...pids, ...need.params, opts.now_ms, limit);
+          .all<Record<string, unknown>>(stage, ...pids, opts.now_ms, limit);
         for (const r of pRows) {
           const item = mapRow(r, true);
           seen.add(item.item_id);
@@ -467,10 +422,27 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits, afterWri
         }
         if (out.length >= limit) return out;
       }
-      const q = buildPendingWorkQuery(stage, { ...opts, limit: limit + seen.size });
-      for (const r of db
-        .prepare(q.sql, `queue_${stage}`)
-        .all<Record<string, unknown>>(...q.params)) {
+      const fetchLimit = limit + seen.size;
+      const rows = db
+        .prepare(
+          `WITH cand(item_id, sort_ts) AS (
+             SELECT item_id, sort_ts FROM (
+               SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+               WHERE stage = ? AND parked = 0 AND ready_at = 0
+               ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+             )
+             UNION ALL
+             SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+             WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+           )
+           SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
+           FROM cand
+           JOIN items i ON i.id = cand.item_id
+           ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+          `queue_${stage}`,
+        )
+        .all<Record<string, unknown>>(stage, fetchLimit, stage, opts.now_ms, fetchLimit);
+      for (const r of rows) {
         const id = String(r.id);
         if (!seen.has(id)) {
           seen.add(id);

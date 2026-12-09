@@ -1,16 +1,21 @@
 // Deterministic hashing, cursor encoding, row projection helpers, sender resolution, and offset validation.
 
 import { createHash } from 'node:crypto';
-import type { ScopedItem, UpsertChunkInput } from '../contracts/store.ts';
-import type {
-  Chunk,
-  Identity,
-  IdentityNameSource,
-  Person,
-  ResolvedSender,
-  TotalMatching,
-  WorkFailure,
+import type { ItemOriginal, ScopedItem, UpsertChunkInput } from '../contracts/store.ts';
+import {
+  LEVEL_PRIVATE,
+  secureUnitKey,
+  type Chunk,
+  type Identity,
+  type IdentityNameSource,
+  type Level,
+  type Person,
+  type ReadScope,
+  type ResolvedSender,
+  type TotalMatching,
+  type WorkFailure,
 } from '../types.ts';
+import type { SqliteDatabase } from './driver.ts';
 
 export const hashItemId = (accountId: string, externalId: string): string =>
   createHash('sha256').update(accountId).update('\0').update(externalId).digest('hex');
@@ -75,6 +80,63 @@ export function validateChunkOffsets(
       );
     }
   }
+}
+
+const ORIGINALS_TABLE_DBS = new WeakSet<SqliteDatabase>();
+
+export function hasOriginalsTable(db: SqliteDatabase): boolean {
+  if (ORIGINALS_TABLE_DBS.has(db)) return true;
+  const row = db
+    .prepare(
+      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'originals_owed'",
+      'orig_has_tbl',
+    )
+    .get<{ ok: number }>();
+  if (row !== undefined) {
+    ORIGINALS_TABLE_DBS.add(db);
+    return true;
+  }
+  return false;
+}
+
+export function serializeItemOriginal(original: ItemOriginal): string {
+  return JSON.stringify(original);
+}
+
+export function parseItemOriginal(raw: unknown): ItemOriginal | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (parsed.kind === 'local' && typeof parsed.mime_type === 'string') {
+      return {
+        kind: 'local',
+        mime_type: parsed.mime_type,
+        ...(typeof parsed.filename === 'string' ? { filename: parsed.filename } : {}),
+        ...(typeof parsed.size_bytes === 'number' ? { size_bytes: parsed.size_bytes } : {}),
+      };
+    }
+    if (
+      parsed.kind === 'remote' &&
+      typeof parsed.url === 'string' &&
+      typeof parsed.mime_type === 'string'
+    ) {
+      return {
+        kind: 'remote',
+        url: parsed.url,
+        mime_type: parsed.mime_type,
+        ...(typeof parsed.filename === 'string' ? { filename: parsed.filename } : {}),
+        ...(typeof parsed.size_bytes === 'number' ? { size_bytes: parsed.size_bytes } : {}),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function originalKindFromRaw(raw: unknown): 'local' | 'remote' | null {
+  return parseItemOriginal(raw)?.kind ?? null;
 }
 
 export const mapPerson = (r: Record<string, unknown>): Person => ({
@@ -148,9 +210,69 @@ export function buildResolvedSender(r: Record<string, unknown>): ResolvedSender 
   };
 }
 
+export interface ScopedUnitRow {
+  readonly id: string;
+  readonly conversation_id: string | null;
+}
+
+/**
+ * Single withholding predicate for every scoped read (L0 Amendment 24, part A; Job C).
+ * A row or chunk above Private is returned with its content only if `scope.maxLevel >= tier`
+ * and, when `scope.secureUnits` is present, every protected member passes
+ * `scope.secureUnits.has(secureUnitKey(row))`.
+ */
+export function isContentWithheld(
+  scope: ReadScope,
+  tier: Level,
+  rows: ScopedUnitRow | readonly ScopedUnitRow[],
+): boolean {
+  if (tier <= LEVEL_PRIVATE) return false;
+  if (tier > scope.maxLevel) return true;
+  if (scope.secureUnits === undefined) return false;
+  const list = Array.isArray(rows) ? rows : [rows];
+  if (list.length === 0) return true;
+  for (const row of list) {
+    if (!scope.secureUnits.has(secureUnitKey(row))) return true;
+  }
+  return false;
+}
+
+export function parseProtectedMembers(raw: unknown): readonly ScopedUnitRow[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: ScopedUnitRow[] = [];
+    for (const entry of parsed) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        typeof (entry as { id?: unknown }).id === 'string'
+      ) {
+        const rec = entry as { id: string; conversation_id?: unknown };
+        out.push({
+          id: rec.id,
+          conversation_id: rec.conversation_id == null ? null : String(rec.conversation_id),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function sqlMaxLevelForScope(scope: ReadScope): Level {
+  return scope.secureUnits !== undefined && scope.secureUnits.size === 0
+    ? LEVEL_PRIVATE
+    : scope.maxLevel;
+}
+
 export function mapScopedItem(
   r: Record<string, unknown>,
   folderNames: readonly string[],
+  namesOnly: boolean,
+  scope: ReadScope,
 ): ScopedItem {
   const {
     sender_person_id: _1,
@@ -158,16 +280,25 @@ export function mapScopedItem(
     sender_name_source: _3,
     sender_value_norm: _4,
     sender_person_name: _5,
+    _has_body_text: _6,
     ...base
   } = r;
+  const tier = Number(r.tier) as Level;
+  const conversationId = r.conversation_id == null ? null : String(r.conversation_id);
+  const withheld = isContentWithheld(scope, tier, {
+    id: String(r.id),
+    conversation_id: conversationId,
+  });
   return {
     ...(base as unknown as ScopedItem),
+    body_text: withheld || r.body_text == null ? null : String(r.body_text),
     is_from_me: Number(r.is_from_me) === 1,
     saved_at_estimated: Number(r.saved_at_estimated) === 1,
     extract_partial: Number(r.extract_partial) === 1,
-    content_withheld: Number(r.content_withheld) === 1,
+    content_withheld: withheld,
     resolved_sender: buildResolvedSender(r),
     conversation_title: r.conversation_title == null ? null : String(r.conversation_title),
     folder_names: folderNames,
+    names_only: namesOnly,
   };
 }

@@ -178,17 +178,17 @@ export async function assertVisible(
   assert.ok(fts.hits[0]?.snippet?.includes(query));
   assert.equal(fts.hits[0]?.heading, data.heading);
 
+  await store.setActiveIndexVersion(indexVersion);
   const vectors = await store.searchVectors(scope, {
     vector,
     limit: 10,
-    index_version: indexVersion,
   });
   assert.deepEqual(
     vectors.hits.map((hit) => hit.chunk_id),
     [data.id],
   );
   assert.equal(vectors.hits[0]?.content_withheld, false);
-  // A9 vector hits carry IDs. Read the corresponding content through the same scope.
+  // Confirm the underlying chunk is visible through the same scope.
   const chunks = await store.getChunksForItem(scope, row.item_id);
   const hit = chunks.find((entry) => entry.id === vectors.hits[0]?.chunk_id);
   assert.equal(hit?.text, data.text);
