@@ -3,7 +3,11 @@ import type { ServerResponse } from 'node:http';
 import { inspect } from 'node:util';
 import type { DirectSendHandoff } from '@olympus/memory-core';
 import { expect, test } from '../../../../testkit.ts';
-import { type ApiErrorCode, ENGINE_V1_ROUTES } from '../../src/engine/api-types.ts';
+import {
+  type ApiErrorCode,
+  type ApprovalRecord,
+  ENGINE_V1_ROUTES,
+} from '../../src/engine/api-types.ts';
 import openClawPlugin, { createOpenClawPlugin } from '../../src/surfaces/openclaw/index.ts';
 import { startFakeEngine } from './fake-engine.ts';
 import { createCodexRuntimeHost, OWNER_DM_CTX } from './openclaw-test-host.ts';
@@ -167,20 +171,48 @@ test('must-hold: engine refusals map to a closed list of kinds', async () => {
   expect({ leaks, rejected }).toEqual({ leaks: {}, rejected: [] });
 });
 
-test('must-hold: a failed approval decision is never silent', async () => {
+test('must-hold: silent only when the engine confirms the approval decision', async () => {
   const tool = 'olympus_read';
   const input = { item_ids: ['fixture-item'] };
-  const missingNotice: string[] = [];
+  const noticeMismatches: string[] = [];
   const cardDescriptions = new Set<string>();
 
   for (const decision of ['deny', 'allow-once'] as const) {
-    for (const refusal of refusals) {
+    const confirmedStatus = decision === 'deny' ? 'denied' : 'approved';
+    const oppositeStatus = decision === 'deny' ? 'approved' : 'denied';
+    const outcomes = [
+      { name: 'confirmed', confirmed: true },
+      { name: 'pending', fields: { status: 'pending' } },
+      { name: 'expired', fields: { status: 'expired' } },
+      { name: 'opposite state', fields: { status: oppositeStatus } },
+      { name: 'unknown status', fields: { status: canary } },
+      { name: 'no status', fields: { status: undefined } },
+      { name: 'another approval', fields: { approval_id: canary, status: confirmedStatus } },
+      { name: 'body is not a record', body: canary },
+      { name: 'approval is not a record', body: { approval: canary } },
+      ...refusals.map((refusal) => ({ name: refusal.name, refusal })),
+    ];
+
+    for (const outcome of outcomes) {
+      const confirmed = 'confirmed' in outcome && outcome.confirmed === true;
+      let pending: ApprovalRecord;
       let decidePath: string | undefined;
       const engine = await startFakeEngine({
         askMeFirst: true,
         reply({ path }, response) {
-          if (path !== decidePath) return false;
-          sendRefusal(response, refusal);
+          if (path !== decidePath || confirmed) {
+            return false;
+          }
+          if ('refusal' in outcome) {
+            sendRefusal(response, outcome.refusal);
+            return true;
+          }
+          const body =
+            'body' in outcome
+              ? outcome.body
+              : { approval: { ...pending, summary: canary, ...outcome.fields } };
+          response.setHeader('content-type', 'application/json');
+          response.end(JSON.stringify(body));
           return true;
         },
       });
@@ -190,12 +222,17 @@ test('must-hold: a failed approval decision is never silent', async () => {
         await host.startServices();
         const hook = await host.runBeforeToolCall(tool, input, OWNER_DM_CTX, 'card-call');
         const card = hook?.requireApproval;
-        if (!card?.onResolution) throw new Error('Expected an engine-backed approval card');
+        if (!card?.onResolution) {
+          throw new Error('Expected an engine-backed approval card');
+        }
         cardDescriptions.add(card.description);
         expect(engine.approvals.size).toBe(1);
-        const pending = [...engine.approvals.values()][0]!;
+        pending = [...engine.approvals.values()][0]!;
         expect(pending.status).toBe('pending');
         decidePath = ENGINE_V1_ROUTES.approvalDecide.replace(':approval_id', pending.approval_id);
+        if (confirmed) {
+          engine.seedApproval({ ...pending, summary: canary });
+        }
 
         await card.onResolution(decision);
         const nextRead = await host.executeTool(tool, input, OWNER_DM_CTX, 'next-call');
@@ -203,14 +240,24 @@ test('must-hold: a failed approval decision is never silent', async () => {
         expect(
           engine.requests.filter(({ path }) => path === decidePath).map(({ body }) => body),
         ).toEqual([{ decision: decision === 'deny' ? 'deny' : 'approve', channel: 'openclaw' }]);
-        expect([...engine.approvals.values()]).toEqual([pending]);
+        expect(
+          engine.requests.filter(({ path }) => path === ENGINE_V1_ROUTES.verbRead),
+        ).toHaveLength(1);
+        if (confirmed) {
+          expect(engine.approvals.get(pending.approval_id)?.status).toBe(confirmedStatus);
+        } else {
+          expect(engine.approvals.get(pending.approval_id)).toEqual(pending);
+        }
         expect(JSON.stringify(nextRead)).not.toContain(canary);
         const message = nextRead.content.map(({ text }) => text).join(' ');
         const decisionFailed =
           /(?:could not|couldn't|unable to) record|(?:was|has) not been recorded|was not recorded/i;
         const stillWaiting = /still (?:waiting|pending)|remains pending|still under Needs you/i;
-        if (!decisionFailed.test(message) || !stillWaiting.test(message)) {
-          missingNotice.push(`${decision}: ${refusal.name}`);
+        if (confirmed && decisionFailed.test(message)) {
+          noticeMismatches.push(`${decision}: unexpected notice for ${outcome.name}`);
+        }
+        if (!confirmed && (!decisionFailed.test(message) || !stillWaiting.test(message))) {
+          noticeMismatches.push(`${decision}: missing notice for ${outcome.name}`);
         }
       } finally {
         await engine.close();
@@ -218,10 +265,10 @@ test('must-hold: a failed approval decision is never silent', async () => {
     }
   }
 
-  expect(missingNotice).toEqual([]);
   for (const description of cardDescriptions) {
     expect(description).not.toMatch(/deny to record a denial at once/i);
   }
+  expect(noticeMismatches).toEqual([]);
 });
 
 test('must-hold: register refuses port 28090', async () => {

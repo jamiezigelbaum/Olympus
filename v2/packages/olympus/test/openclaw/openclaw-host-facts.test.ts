@@ -15,7 +15,7 @@ import {
 } from './openclaw-test-host.ts';
 
 async function readTurn(
-  context: OpenClawToolContext,
+  context?: OpenClawToolContext,
   list: OpenClawCronService['list'] = () => [],
 ) {
   const engine = await startFakeEngine();
@@ -63,6 +63,12 @@ test('must-hold: missing provenance cannot vouch for the owner', async () => {
   expect(turn.supports_direct_send).toBe(false);
   expect(turn.turn_id).toBeUndefined();
   expect(turn.scheduled_job ?? null).toBeNull();
+});
+
+test('must-hold: read without host context sends no owner or direct-send authority', async () => {
+  const turn = await readTurn();
+  expect(turn.sender_is_owner).toBe(false);
+  expect(turn.supports_direct_send).toBe(false);
 });
 
 test('must-hold: cron instructions hash preserves stored whitespace', async () => {
