@@ -57,23 +57,24 @@ export function runGateManageNameConformance(
       const { harness, fixture } = await makeCase();
       try {
         const res = await harness.gate.manage(harness.ownerCaller, {
-          action: 'setup',
-          op: 'set_folder_sync_mode',
-          folder: fixture.uniqueFolder.name,
-          sync_mode: 'names_only',
+          action: 'privacy',
+          op: 'set_rule',
+          target_kind: 'folder',
+          target: fixture.uniqueFolder.name,
+          level: LEVEL_SECURE,
         });
         expect(res.status).toBe('done');
-        if (res.status === 'done' && res.action === 'setup') {
+        if (res.status === 'done' && res.action === 'privacy') {
           expect(res.candidates).toBeUndefined();
           expect(res.summary).toContain(fixture.uniqueFolder.name);
         }
         const calls = harness.getExecutorCalls();
         expect(calls).toHaveLength(1);
         const call = calls[0]!;
-        expect(call.action).toBe('setup');
-        if (call.action === 'setup') {
-          expect(call.folder_id).toBe(fixture.uniqueFolder.id);
-          expect(call.folder).toBeUndefined();
+        expect(call.action).toBe('privacy');
+        if (call.action === 'privacy') {
+          expect(call.target_id).toBe(fixture.uniqueFolder.id);
+          expect(call.target).toBeUndefined();
         }
       } finally {
         await harness.cleanup?.();
@@ -102,14 +103,15 @@ export function runGateManageNameConformance(
 
         if (fixture.possiblySamePerson) {
           const maybe = await harness.gate.manage(harness.ownerCaller, {
-            action: 'people',
-            op: 'rename',
-            person: fixture.possiblySamePerson.query,
-            display_name: 'Renamed',
+            action: 'privacy',
+            op: 'set_rule',
+            target_kind: 'person',
+            target: fixture.possiblySamePerson.query,
+            level: LEVEL_SECURE,
           });
           expect(maybe.status).toBe('done');
           expect(harness.getExecutorCalls()).toHaveLength(0);
-          if (maybe.status === 'done' && maybe.action === 'people') {
+          if (maybe.status === 'done' && maybe.action === 'privacy') {
             expect(
               (maybe.candidates ?? []).some((c) => c.id === fixture.possiblySamePerson!.id),
             ).toBe(true);
@@ -124,23 +126,24 @@ export function runGateManageNameConformance(
       const { harness, fixture } = await makeCase();
       try {
         const res = await harness.gate.manage(harness.ownerCaller, {
-          action: 'people',
-          op: 'rename',
-          person: fixture.exactVsPartialPerson.query,
-          display_name: 'Updated Name',
+          action: 'privacy',
+          op: 'set_rule',
+          target_kind: 'person',
+          target: fixture.exactVsPartialPerson.query,
+          level: LEVEL_SECURE,
         });
         expect(res.status).toBe('done');
-        if (res.status === 'done' && res.action === 'people') {
+        if (res.status === 'done' && res.action === 'privacy') {
           expect(res.candidates).toBeUndefined();
           expect(res.summary).toContain(fixture.exactVsPartialPerson.exactTitle);
         }
         const calls = harness.getExecutorCalls();
         expect(calls).toHaveLength(1);
         const call = calls[0]!;
-        expect(call.action).toBe('people');
-        if (call.action === 'people') {
-          expect(call.person_id).toBe(fixture.exactVsPartialPerson.exactId);
-          expect(call.person).toBeUndefined();
+        expect(call.action).toBe('privacy');
+        if (call.action === 'privacy') {
+          expect(call.target_id).toBe(fixture.exactVsPartialPerson.exactId);
+          expect(call.target).toBeUndefined();
         }
       } finally {
         await harness.cleanup?.();
@@ -150,15 +153,6 @@ export function runGateManageNameConformance(
     test('A15: providing both an id and a name for any target is refused with bad_request and calls no executor', async () => {
       const { harness, fixture } = await makeCase();
       try {
-        await expectBadRequest(
-          harness.gate.manage(harness.ownerCaller, {
-            action: 'setup',
-            op: 'set_folder_sync_mode',
-            folder_id: fixture.uniqueFolder.id,
-            folder: fixture.uniqueFolder.name,
-            sync_mode: 'names_only',
-          }),
-        );
         await expectBadRequest(
           harness.gate.manage(harness.ownerCaller, {
             action: 'privacy',
@@ -176,34 +170,6 @@ export function runGateManageNameConformance(
             target_id: fixture.uniqueFolder.id,
             target: fixture.uniqueFolder.name,
             level: LEVEL_SECURE,
-          }),
-        );
-        await expectBadRequest(
-          harness.gate.manage(harness.ownerCaller, {
-            action: 'people',
-            op: 'merge',
-            person_id: fixture.exactVsPartialPerson.exactId,
-            person: fixture.exactVsPartialPerson.exactTitle,
-            other_person_id: fixture.exactVsPartialPerson.partialId,
-          }),
-        );
-        await expectBadRequest(
-          harness.gate.manage(harness.ownerCaller, {
-            action: 'people',
-            op: 'merge',
-            person_id: fixture.exactVsPartialPerson.exactId,
-            other_person_id: fixture.exactVsPartialPerson.partialId,
-            other_person: 'Other',
-          }),
-        );
-        await expectBadRequest(
-          harness.gate.manage(harness.ownerCaller, {
-            action: 'people',
-            op: 'tag_about',
-            person_id: fixture.exactVsPartialPerson.exactId,
-            target_kind: 'folder',
-            target_id: fixture.uniqueFolder.id,
-            target: fixture.uniqueFolder.name,
           }),
         );
         expect(harness.getExecutorCalls()).toHaveLength(0);

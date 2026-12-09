@@ -67,10 +67,8 @@ import {
   type IngestRequest,
   type IngestResponse as WireIngestResponse,
   type ManageOperation,
-  type ManagePeopleOp,
   type ManagePrivacyOp,
   type ManageResult,
-  type ManageSetupOp,
   type SecureSendMode as WireSecureSendMode,
   type SignInSecretRequest,
   type SignInSecretResponse,
@@ -215,13 +213,7 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
     expect(hostClientRef).toBeUndefined();
   });
 
-  test('Amendment 15: management target name fields and candidates on setup, privacy, and people results', () => {
-    const setupOp: ManageSetupOp = {
-      action: 'setup',
-      op: 'set_folder_sync_mode',
-      folder: 'Cold Archive',
-      sync_mode: 'names_only',
-    };
+  test('Amendment 15: management target name fields and candidates on privacy results', () => {
     const privacyOp: ManagePrivacyOp = {
       action: 'privacy',
       op: 'set_rule',
@@ -229,32 +221,16 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
       target_kind: 'folder',
       target: 'Taxes',
     };
-    const peopleOp: ManagePeopleOp = {
-      action: 'people',
-      op: 'tag_about',
-      person: 'José',
-      other_person: 'Maya',
-      target_kind: 'folder',
-      target: 'Family',
-    };
     const cand: DisambiguationCandidate = { kind: 'folder', id: 'fld-1', title: 'Cold Archive' };
-    const setupRes: ManageResult = { action: 'setup', summary: 'Choose one', candidates: [cand] };
     const privacyRes: ManageResult = {
       action: 'privacy',
       summary: 'Choose one',
       candidates: [cand],
     };
-    const peopleRes: ManageResult = { action: 'people', summary: 'Choose one', candidates: [cand] };
 
-    expect(setupOp.folder).toBe('Cold Archive');
     expect(privacyOp.item).toBe('Passport Scan');
     expect(privacyOp.target).toBe('Taxes');
-    expect(peopleOp.person).toBe('José');
-    expect(peopleOp.other_person).toBe('Maya');
-    expect(peopleOp.target).toBe('Family');
-    expect(setupRes.candidates).toHaveLength(1);
     expect(privacyRes.candidates).toHaveLength(1);
-    expect(peopleRes.candidates).toHaveLength(1);
   });
 
   test('Amendment 21 (1/2): ingest shapes live in memory-core, re-exported identically, and api-types declares only IngestRequest', () => {
@@ -648,26 +624,7 @@ function createSyntheticManageNameCase(): ReturnType<GateManageNameFactory> {
       const resolvedLabels: string[] = [];
       let nextOp: ManageOperation = op;
 
-      if (op.action === 'setup') {
-        if (op.folder_id !== undefined && op.folder !== undefined) {
-          throw new EngineApiError('bad_request', 'Give folder_id or folder, never both');
-        }
-        if (op.folder !== undefined) {
-          const matches = resolveNames(op.folder, ['folder']);
-          const winner = pickUniqueCandidate(op.folder, matches);
-          if (!winner) {
-            return {
-              status: 'done',
-              action: 'setup',
-              summary: `Could not uniquely resolve folder "${op.folder}"`,
-              candidates: matches,
-            };
-          }
-          resolvedLabels.push(winner.title);
-          const { folder: _dropped, ...rest } = op;
-          nextOp = { ...rest, folder_id: winner.id };
-        }
-      } else if (op.action === 'privacy') {
+      if (op.action === 'privacy') {
         if (op.item_id !== undefined && op.item !== undefined) {
           throw new EngineApiError('bad_request', 'Give item_id or item, never both');
         }
@@ -697,46 +654,12 @@ function createSyntheticManageNameCase(): ReturnType<GateManageNameFactory> {
           const { target: _dropped, ...rest } = op;
           nextOp = { ...rest, target_id: winner.id };
         }
-      } else if (op.action === 'people') {
-        if (op.person_id !== undefined && op.person !== undefined) {
-          throw new EngineApiError('bad_request', 'Give person_id or person, never both');
-        }
-        if (op.other_person_id !== undefined && op.other_person !== undefined) {
-          throw new EngineApiError(
-            'bad_request',
-            'Give other_person_id or other_person, never both',
-          );
-        }
-        if (op.target_id !== undefined && op.target !== undefined) {
-          throw new EngineApiError('bad_request', 'Give target_id or target, never both');
-        }
-        if (op.person !== undefined) {
-          const matches = resolveNames(op.person, ['person']);
-          const winner = pickUniqueCandidate(op.person, matches);
-          if (!winner) {
-            return {
-              status: 'done',
-              action: 'people',
-              summary: `Multiple or no matches for "${op.person}"`,
-              candidates: matches,
-            };
-          }
-          resolvedLabels.push(winner.title);
-          const { person: _dropped, ...rest } = op;
-          nextOp = { ...rest, person_id: winner.id };
-        }
       }
 
       executorCalls.push(nextOp);
       const suffix = resolvedLabels.length > 0 ? ` (${resolvedLabels.join(', ')})` : '';
-      if (nextOp.action === 'setup') {
-        return { status: 'done', action: 'setup', summary: `Applied${suffix}` };
-      }
       if (nextOp.action === 'privacy') {
         return { status: 'done', action: 'privacy', summary: `Applied${suffix}` };
-      }
-      if (nextOp.action === 'people') {
-        return { status: 'done', action: 'people', summary: `Applied${suffix}` };
       }
       throw new EngineApiError('bad_request', 'Unsupported action');
     },

@@ -49,31 +49,6 @@ export function isLoopback(rawUrl: string): boolean {
   }
 }
 
-export async function raceAbort<T>(
-  p: Promise<T>,
-  sig: AbortSignal,
-  onAbort?: () => void,
-): Promise<T> {
-  p.catch(() => undefined);
-  if (sig.aborted) {
-    onAbort?.();
-    throw sig.reason;
-  }
-  let fn: (() => void) | undefined;
-  const aborted = new Promise<never>((_, rej) => {
-    fn = () => {
-      onAbort?.();
-      rej(sig.reason);
-    };
-    sig.addEventListener('abort', fn, { once: true });
-  });
-  try {
-    return await Promise.race([p, aborted]);
-  } finally {
-    if (fn) sig.removeEventListener('abort', fn);
-  }
-}
-
 export function classifyBodyErr(err: unknown, signal?: AbortSignal): ClassifiedBodyErr {
   if (signal?.aborted) return { kind: 'cancelled', cause: signal.reason };
   if (safeInstanceOf(err, BodyErr)) {
