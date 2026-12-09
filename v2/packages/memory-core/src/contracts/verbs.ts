@@ -31,10 +31,14 @@ import type { Store } from './store.ts';
 export interface VerbCallOptions {
   readonly signal?: AbortSignal;
   /**
-   * `read` only (L0 Amendment 24). The input is resolved exactly as a read resolves it, and the
+   * `read` only (L0 Amendments 24 & 30). The input is resolved exactly as a read resolves it, and the
    * result holds no item and no message: only `secure_units` and `omitted_secure_count`.
    * A probe starts no work: no freshness request, no model call, nothing in the call registry,
    * `call_id` ignored, and it never answers `pending`. On another verb, `probe` throws.
+   * A probe is made under a metadata scope (`createMetadataReadScope`); under any other scope it
+   * throws before any store call. The page it resolves is the page a read of the same input
+   * returns at every scope: a page is cut from `body_chars` and the input, never from the text a
+   * scope returned (L0 Amendment 30).
    */
   readonly probe?: boolean;
 }
