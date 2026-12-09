@@ -301,8 +301,15 @@ export interface RescreenItemResult {
 }
 
 export interface ScopedItem extends Item {
-  /** True when the item's tier exceeds the caller's ReadScope and content fields were withheld. */
+  /** True when the scope withholds this row's content. */
   readonly content_withheld: boolean;
+  /**
+   * The length of `body_text` as `start_char` and `end_char` count it (a JavaScript string's
+   * `length`); 0 when the store holds no text for the item. Metadata, like a file's size: the
+   * same at every scope, also on a row whose content the scope withholds. Written by the one
+   * statement that writes `body_text`, never worked out at read time (L0 Amendment 30).
+   */
+  readonly body_chars: number;
   /** Resolved sender projection from identities/people (Plan 8, R42). */
   readonly resolved_sender: ResolvedSender | null;
   /** Resolved conversation title when conversation_id is set. */
@@ -355,6 +362,15 @@ export interface StoreListFoldersResult {
   readonly next_cursor: string | null;
 }
 
+/** Window and bound for `Store.getChunksForItem` (L0 Amendment 30). */
+export interface StoreChunkWindow {
+  /** Only chunks that end after this position. Default 0. */
+  readonly from_char?: number;
+  /** Only chunks that start before this position. Default: no upper end. */
+  readonly to_char?: number;
+  readonly limit: number;
+}
+
 export interface StoreTitleQuery {
   readonly query: string;
   readonly filter?: ItemFilter;
@@ -401,13 +417,13 @@ export interface StoreFtsHit {
   readonly rank: number;
   readonly start_char: number;
   readonly end_char: number;
-  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  /** Null whenever the scope withholds this chunk's content. */
   readonly heading: string | null;
   /** The chunk's level (the highest among its members), not the item's. */
   readonly tier: Level;
-  /** True whenever the chunk's level exceeds the caller's ReadScope. */
+  /** True when the scope withholds this chunk's content. */
   readonly content_withheld: boolean;
-  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  /** Null whenever the scope withholds this chunk's content. */
   readonly snippet: string | null;
 }
 
@@ -436,13 +452,13 @@ export interface StoreVectorHit {
   readonly score: number;
   readonly start_char: number;
   readonly end_char: number;
-  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  /** Null whenever the scope withholds this chunk's content. */
   readonly heading: string | null;
   /** The chunk's level (the highest among its members). */
   readonly tier: Level;
-  /** True whenever the chunk's level exceeds the caller's ReadScope. */
+  /** True when the scope withholds this chunk's content. */
   readonly content_withheld: boolean;
-  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  /** Null whenever the scope withholds this chunk's content. */
   readonly snippet: string | null;
 }
 

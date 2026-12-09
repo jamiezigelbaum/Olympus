@@ -105,6 +105,11 @@ export interface ReadScope {
    * Absent: the scope's `maxLevel` alone decides, as before.
    */
   readonly secureUnits?: ReadonlySecureUnits;
+  /**
+   * Present only on a scope minted by `createMetadataReadScope` (L0 Amendment 30). Under it the
+   * store returns no content for any row. `maxLevel` is Private and `secureUnits` is absent.
+   */
+  readonly metadataOnly?: true;
 }
 
 /** Module-private registry of minted ReadScopes so plain/spread objects are rejected at runtime. */
@@ -124,6 +129,20 @@ export function createPrivateReadScope(callerId: string): ReadScope {
   const scope = Object.freeze({
     maxLevel: LEVEL_PRIVATE,
     callerId,
+  }) as ReadScope;
+  MINTED_READ_SCOPES.add(scope);
+  return scope;
+}
+
+/** A scope that reads no content. Any caller may make one: it reads less than a Private scope. */
+export function createMetadataReadScope(callerId: string): ReadScope {
+  if (!callerId.trim()) {
+    throw new Error('ReadScope requires a non-empty callerId');
+  }
+  const scope = Object.freeze({
+    maxLevel: LEVEL_PRIVATE,
+    callerId,
+    metadataOnly: true,
   }) as ReadScope;
   MINTED_READ_SCOPES.add(scope);
   return scope;
@@ -152,6 +171,12 @@ export function createElevatedReadScope(params: {
   if (!isReadableLevel(params.maxLevel)) {
     throw new Error(`Invalid readable maxLevel for ReadScope: ${String(params.maxLevel)}`);
   }
+  if (
+    'metadataOnly' in params &&
+    (params as { readonly metadataOnly?: unknown }).metadataOnly !== undefined
+  ) {
+    throw new Error('createElevatedReadScope cannot mint a metadataOnly ReadScope');
+  }
   if (params.secureUnits !== undefined && params.maxLevel !== LEVEL_SECURE) {
     throw new Error(
       `ReadScope with secureUnits requires maxLevel LEVEL_SECURE (${LEVEL_SECURE}), got ${String(params.maxLevel)}`,
@@ -169,7 +194,10 @@ export function createElevatedReadScope(params: {
   return scope;
 }
 
-/** Returns true iff `value` was minted by createPrivateReadScope or createElevatedReadScope and is < Secret. */
+/**
+ * Returns true iff `value` was minted by `createPrivateReadScope`, `createMetadataReadScope`,
+ * or `createElevatedReadScope` and is < Secret with valid `secureUnits` / `metadataOnly` fields.
+ */
 export function isMintedReadScope(value: unknown): value is ReadScope {
   if (typeof value !== 'object' || value === null) {
     return false;
@@ -177,12 +205,25 @@ export function isMintedReadScope(value: unknown): value is ReadScope {
   if (!MINTED_READ_SCOPES.has(value)) {
     return false;
   }
-  const candidate = value as { readonly maxLevel?: unknown; readonly secureUnits?: unknown };
+  const candidate = value as {
+    readonly maxLevel?: unknown;
+    readonly secureUnits?: unknown;
+    readonly metadataOnly?: unknown;
+  };
   if (!isReadableLevel(candidate.maxLevel)) {
     return false;
   }
   if (candidate.secureUnits !== undefined && candidate.maxLevel !== LEVEL_SECURE) {
     return false;
+  }
+  if (candidate.metadataOnly !== undefined) {
+    if (
+      candidate.metadataOnly !== true ||
+      candidate.maxLevel !== LEVEL_PRIVATE ||
+      candidate.secureUnits !== undefined
+    ) {
+      return false;
+    }
   }
   return true;
 }
