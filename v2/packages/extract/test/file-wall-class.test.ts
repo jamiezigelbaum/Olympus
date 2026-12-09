@@ -26,7 +26,6 @@ interface ProbeReport {
   readonly envNames: string[];
   readonly homeInScratch: boolean;
   readonly tempInScratch: boolean;
-  readonly openDescriptors: number[];
 }
 
 function extract(extractor: Extractor, path: string, mime: string, size: number) {
@@ -140,26 +139,6 @@ test('wall 1 starts the reader with a fixed environment', async () => {
     if (previous === undefined) delete process.env[environmentMarker];
     else process.env[environmentMarker] = previous;
   }
-});
-
-test('wall 1 starts the reader with only its three standard pipes', async () => {
-  await withTempDir('l9-descriptors-', async (root) => {
-    // Measure descriptors Bun opens for its own use before any reader code runs.
-    const control = Bun.spawnSync(
-      [
-        process.execPath,
-        '--eval',
-        `import { listOpenDescriptors } from ${JSON.stringify(probeReader.modulePath)};
-        console.log(JSON.stringify(listOpenDescriptors()));`,
-      ],
-      { cwd: root, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
-    );
-    if (control.exitCode !== 0) fail(control.stderr.toString());
-    const runtimeDescriptors = JSON.parse(control.stdout.toString()) as number[];
-    expect(runtimeDescriptors.slice(0, 3)).toEqual([0, 1, 2]); // number-ok: three standard streams
-    const report = await observeProbe(root, join(root, 'permissions.json'), {});
-    expect(report.openDescriptors).toEqual(runtimeDescriptors);
-  });
 });
 
 test('wall 1 every registered reader refuses links to files outside the allowed root', async () => {

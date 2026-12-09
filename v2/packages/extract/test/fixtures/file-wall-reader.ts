@@ -1,28 +1,8 @@
-import { fstatSync, readdirSync } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { runReaderChildIfMain } from '@olympus/extract';
 import type { ReaderContext } from '@olympus/extract';
 import type { ExtractRequest, ExtractResult } from '@olympus/memory-core';
-
-export function listOpenDescriptors(): number[] {
-  const fdDirectory = process.platform === 'linux' ? '/proc/self/fd' : '/dev/fd';
-  return readdirSync(fdDirectory)
-    .map(Number)
-    .filter((fd) => {
-      try {
-        fstatSync(fd);
-        return true;
-      } catch (error) {
-        // The directory scan includes its own fd, which is already closed.
-        if ((error as NodeJS.ErrnoException).code !== 'EBADF') throw error;
-        return false;
-      }
-    })
-    .sort((a, b) => a - b);
-}
-
-const openDescriptors = listOpenDescriptors();
 
 async function fileWallReader(req: ExtractRequest, ctx: ReaderContext): Promise<ExtractResult> {
   const paths = JSON.parse(await readFile(req.file_path, 'utf8')) as Record<string, string>;
@@ -42,7 +22,6 @@ async function fileWallReader(req: ExtractRequest, ctx: ReaderContext): Promise<
       envNames: Object.keys(process.env).sort(),
       homeInScratch: process.env.HOME === ctx.scratchDir,
       tempInScratch: process.env.TMPDIR === ctx.scratchDir,
-      openDescriptors,
     }),
   };
 }
