@@ -23,6 +23,7 @@ export type {
 export {
   createScriptedConnectorContext,
   runConnectorConformance,
+  validateNormalizedBatch,
   verifyConnectorFollowsChangedLimit,
 } from './connector.ts';
 export type {
@@ -31,6 +32,8 @@ export type {
   ConnectorTestHarness,
   ScriptedConnectorContextBuilder,
   ScriptedConnectorContextHandle,
+  ScriptedConnectorLocalCall,
+  ScriptedConnectorLocalHandler,
   ScriptedConnectorOptions,
 } from './connector.ts';
 export { runExtractorConformance } from './extractor.ts';
