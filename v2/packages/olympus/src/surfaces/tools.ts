@@ -305,3 +305,93 @@ export function getToolDefinition(
 ): OlympusToolDefinition | undefined {
   return tools.find((entry) => entry.name === name);
 }
+
+// Per-action and per-op field table for olympus_manage (engine L4 validation; not schema-enforced).
+
+type OpOf<A extends ManageAction> = Extract<ManageOperation, { action: A }>;
+type OpFields<A extends ManageAction> = Exclude<keyof OpOf<A> & string, 'action' | 'op'>;
+
+export interface ManageFieldSpec<F extends string = string> {
+  readonly required: readonly F[];
+  readonly allowed: readonly F[];
+}
+
+export type ManageActionSpec<A extends ManageAction = ManageAction> = A extends ManageAction
+  ? OpOf<A> extends { readonly op: infer Op extends string }
+    ? {
+        readonly requiresOp: true;
+        readonly ops: Readonly<Record<Op, ManageFieldSpec<OpFields<A>>>>;
+      }
+    : {
+        readonly requiresOp: false;
+        readonly fields: ManageFieldSpec<OpFields<A>>;
+      }
+  : never;
+
+export type ManageOpFieldTable = {
+  readonly [A in ManageAction]: ManageActionSpec<A>;
+};
+
+function fieldSpec<F extends string>(
+  required: readonly F[],
+  allowed: readonly F[] = required,
+): ManageFieldSpec<F> {
+  return Object.freeze({
+    required: Object.freeze([...required]),
+    allowed: Object.freeze([...allowed]),
+  });
+}
+
+export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
+  status: Object.freeze({ requiresOp: false, fields: fieldSpec([], ['detail']) }),
+  doctor: Object.freeze({ requiresOp: false, fields: fieldSpec([], ['fix']) }),
+  setup: Object.freeze({
+    requiresOp: true,
+    ops: Object.freeze({
+      connect_source: fieldSpec(['source'], ['source', 'account_id']),
+      disconnect_source: fieldSpec([], ['source', 'account_id']),
+      sync_now: fieldSpec([], ['source', 'account_id']),
+      set_folder_sync_mode: fieldSpec(['folder_id', 'sync_mode']),
+      import_archive: fieldSpec(['archive_path'], ['archive_path', 'source']),
+      open_dashboard_link: fieldSpec([]),
+      set_limit: fieldSpec(['limit_name', 'limit_value']),
+      set_policy: fieldSpec([], ['policy_prompt', 'secure_send_mode']),
+      continue_spending_cap: fieldSpec(['bucket'], ['bucket', 'new_daily_cap_microusd']),
+      register_secure_agent: fieldSpec(['agent_name']),
+      revoke_secure_agent: fieldSpec(['agent_name']),
+    }),
+  }),
+  privacy: Object.freeze({
+    requiresOp: true,
+    ops: Object.freeze({
+      set_item_level: fieldSpec(['item_id', 'level']),
+      set_rule: fieldSpec(['target_kind', 'target_id', 'level']),
+      remove_rule: fieldSpec(['rule_id']),
+      inspect_item: fieldSpec(['item_id']),
+      sample_labelled: fieldSpec([], ['sample_size']),
+      list_rules: fieldSpec([], ['target_kind', 'target_id']),
+    }),
+  }),
+  people: Object.freeze({
+    requiresOp: true,
+    ops: Object.freeze({
+      list: fieldSpec([]),
+      merge: fieldSpec(['person_id', 'other_person_id']),
+      split: fieldSpec(
+        ['person_id', 'identity_id'],
+        ['person_id', 'identity_id', 'display_name'],
+      ),
+      rename: fieldSpec(['person_id', 'display_name']),
+      not_the_same: fieldSpec(['person_id', 'other_person_id']),
+      tag_about: fieldSpec(['person_id', 'target_kind', 'target_id']),
+    }),
+  }),
+  models: Object.freeze({
+    requiresOp: true,
+    ops: Object.freeze({
+      show: fieldSpec([]),
+      set_job_models: fieldSpec(['job', 'model_short_names']),
+    }),
+  }),
+  undo: Object.freeze({ requiresOp: false, fields: fieldSpec([], ['change_id']) }),
+});
