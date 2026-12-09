@@ -13,8 +13,8 @@ test('must-hold: raw Secure units are reserved before fetching text', async () =
     {
       wrapVerbs: (verbs) => ({
         ...verbs,
-        async read(scope, input) {
-          const result = await verbs.read(scope, input);
+        async read(scope, input, options) {
+          const result = await verbs.read(scope, input, options);
           if (result.status === 'done') {
             for (const item of result.items) {
               if (item.secure && item.text !== null) fetched.add(item.item_id);
@@ -52,14 +52,16 @@ test('must-hold: raw text delivery preserves sentences and the conversation link
     {
       wrapVerbs: (verbs) => ({
         ...verbs,
-        async read(scope, input) {
-          if (!input.conversation_id) return verbs.read(scope, input);
-          const result = done(await verbs.read(scope, { item_ids: [messageId] }));
-          const item = required(result.items[0]);
+        async read(scope, input, options) {
+          if (!input.conversation_id) return verbs.read(scope, input, options);
+          const result = await verbs.read(scope, { item_ids: [messageId] }, options);
+          if (options?.probe) return result;
+          const read = done(result);
+          const item = required(read.items[0]);
           return {
             status: 'done',
             items: [],
-            omitted_secure_count: result.omitted_secure_count,
+            omitted_secure_count: read.omitted_secure_count,
             messages: [
               {
                 item_id: item.item_id,

@@ -189,19 +189,22 @@ export async function withGate(options: Options, run: (fixture: Fixture) => Prom
     });
     const importRoot = `${dataDir}/imports`;
     const modelInputs: unknown[] = [];
-    const verbs = createVerbs({
-      store,
-      models: recordingRouter(modelInputs, options.answerText),
-      freshness: options.freshness,
-      limits,
-    });
+    function verbsFor(verbStore: Store): Verbs {
+      const verbs = createVerbs({
+        store: verbStore,
+        models: recordingRouter(modelInputs, options.answerText),
+        freshness: options.freshness,
+        limits,
+      });
+      return options.wrapVerbs?.(verbs) ?? verbs;
+    }
     const engine = {
       store,
       dataDir,
       importRoot,
       limits,
       nowMs: Date.now,
-      verbs: options.wrapVerbs?.(verbs) ?? verbs,
+      verbs: verbsFor(store),
       policy: {
         get: (): EnginePolicy => ({
           version: 1,
@@ -222,7 +225,11 @@ export async function withGate(options: Options, run: (fixture: Fixture) => Prom
     await run({
       gate,
       makeGate(storeOverride = store) {
-        const deps = { ...engine, store: storeOverride };
+        const deps = {
+          ...engine,
+          store: storeOverride,
+          verbs: storeOverride === store ? engine.verbs : verbsFor(storeOverride),
+        };
         return gateModule.createGate(deps);
       },
       store,

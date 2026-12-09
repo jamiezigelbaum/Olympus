@@ -55,9 +55,9 @@ test('must-hold: checkApproval reads no content', async () => {
       mode: 'ask_me_first',
       wrapVerbs: (verbs) => ({
         ...verbs,
-        async read(scope, input) {
-          ordinaryReads.push(input);
-          return verbs.read(scope, input);
+        async read(scope, input, options) {
+          if (!options?.probe) ordinaryReads.push(input);
+          return verbs.read(scope, input, options);
         },
       }),
     },
