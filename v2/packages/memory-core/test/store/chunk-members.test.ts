@@ -85,7 +85,7 @@ storeTest('a stretch read before a middle member turned Secret is stale', async 
       bytesAfterPurge,
       bytesAfterReplay: await bytesContain(dir, canary),
     },
-    { applied: false, reason: 'stale_member', bytesAfterPurge: [], bytesAfterReplay: [] },
+    { applied: false, reason: 'member_not_eligible', bytesAfterPurge: [], bytesAfterReplay: [] },
   );
   await assertAbsent(store, [first, middle]);
 });

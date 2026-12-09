@@ -9,7 +9,7 @@ storeTest('a child inherits sender and authored date for explicit nulls', async 
     person_id: person.id,
     kind: 'email',
     value_norm: 'sender@example.test',
-    link_reason: 'fixture',
+    link_reason: 'shared_email',
     source: 'synthetic',
   });
   const parent = await message(store, owner.id, 'parent', {

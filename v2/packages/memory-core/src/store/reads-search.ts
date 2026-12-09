@@ -43,6 +43,7 @@ import {
   pushInFilter,
 } from './filters.ts';
 import {
+  MS_PER_SECOND,
   assertWithinLimit,
   decodeCursor,
   encodeCursor,
@@ -53,20 +54,52 @@ import {
 } from './helpers.ts';
 import { scanVectorsPaged } from './vectors.ts';
 
-const ONE_SECOND = 1;
-const MS_PER_SECOND = ONE_SECOND * 1_000;
+interface FacetRow {
+  readonly key: string;
+  readonly label: string;
+  readonly cnt: number;
+}
+
+interface NameRow {
+  readonly entity_kind: string;
+  readonly target_id: string;
+  readonly name: string;
+  readonly source: string;
+  readonly detail: string | null;
+}
+
+function scopedChunkTextCols(meta: boolean): string {
+  return meta
+    ? 'NULL AS heading, NULL AS snippet'
+    : 'CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading, ' +
+        'CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet';
+}
+
+function edgeSideCte(side: 'src' | 'dst', ph: string): string {
+  const key = side === 'src' ? 'src_id' : 'dst_id';
+  const other = side === 'src' ? 'dst' : 'src';
+  return `SELECT e.src_id, e.dst_id, e.kind,
+    src.tier AS src_tier, src.conversation_id AS src_conversation_id,
+    dst.tier AS dst_tier, dst.conversation_id AS dst_conversation_id,
+    MAX(src.tier, dst.tier) AS effective_tier,
+    COALESCE(${other}.authored_at, ${other}.saved_at) AS _ord_ts, ${other}.id AS _ord_id,
+    ROW_NUMBER() OVER (
+      PARTITION BY e.${key}
+      ORDER BY COALESCE(${other}.authored_at, ${other}.saved_at) ASC, ${other}.id ASC
+    ) AS rn
+  FROM edges e
+  JOIN items src ON src.id = e.src_id
+  JOIN items dst ON dst.id = e.dst_id
+  WHERE e.${key} IN (${ph}) AND e.dst_id IS NOT NULL
+    AND src.status = 'live' AND dst.status = 'live'
+    AND src.tier != ? AND dst.tier != ?`;
+}
 
 function toCandidateKind(entityKind: string): DisambiguationCandidate['kind'] {
-  switch (entityKind) {
-    case 'conversation':
-      return 'conversation';
-    case 'folder':
-      return 'folder';
-    case 'item':
-      return 'item';
-    default:
-      return 'person';
+  if (entityKind === 'conversation' || entityKind === 'folder' || entityKind === 'item') {
+    return entityKind;
   }
+  return 'person';
 }
 
 export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
@@ -87,11 +120,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
         'cel.effective_tier != ?',
         ...b.clauses,
       ];
-      const textCols = meta
-        ? 'NULL AS heading, cel.effective_tier AS tier, NULL AS snippet'
-        : 'CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading, ' +
-          'cel.effective_tier AS tier, ' +
-          'CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet';
+      const textCols = `cel.effective_tier AS tier, ${scopedChunkTextCols(meta)}`;
       const inP: SqlParam[] = meta
         ? [parts.ftsExpr, LEVEL_SECRET, ...b.params]
         : [sqlMax, sqlMax, parts.ftsExpr, LEVEL_SECRET, ...b.params];
@@ -189,10 +218,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       const chunkIds = ranked.map((h) => h.chunk_id);
       const meta = Boolean(scope.metadataOnly);
       const sqlMax = sqlMaxLevelForScope(scope);
-      const textCols = meta
-        ? 'NULL AS heading, NULL AS snippet'
-        : 'CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading, ' +
-          'CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet';
+      const textCols = scopedChunkTextCols(meta);
       const levelParams: SqlParam[] = meta ? [...chunkIds] : [sqlMax, sqlMax, ...chunkIds];
       const levelRows = db
         .prepare(
@@ -320,67 +346,53 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       const cteParams: SqlParam[] = [LEVEL_SECRET, ...matchParams, ...parts.filterSql.params];
       const cap = limits.TOTAL_MATCHING_CAP;
       const facetLimit = limits.LIST_MAX_LIMIT;
-      const fmtBuckets = (
-        rows: readonly { key: string; label: string; cnt: number }[],
-      ): SearchFacetBucket[] =>
+      const fmtBuckets = (rows: readonly FacetRow[]): SearchFacetBucket[] =>
         rows.map((r) => ({
           key: r.key,
           label: r.label,
           count: formatTotalMatching(Number(r.cnt), cap),
         }));
+      const runFacet = (sql: string, name: string, extra: readonly SqlParam[] = []) =>
+        fmtBuckets(
+          db
+            .prepare(`${cte} ${sql}`, name)
+            .all<FacetRow>(facetLimit, ...cteParams, ...extra, facetLimit),
+        );
 
       const totalRow = db
         .prepare(`${cte} SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM matched LIMIT ?)`, 'cnt_srch_t')
         .get<{ cnt: number }>(...cteParams, cap + 1);
-      const bySource = db
-        .prepare(
-          `${cte} SELECT source AS key, source AS label, COUNT(*) AS cnt FROM matched GROUP BY source ORDER BY cnt DESC, key ASC LIMIT ?`,
-          'cnt_srch_src',
-        )
-        .all<{ key: string; label: string; cnt: number }>(facetLimit, ...cteParams, facetLimit);
-      const byYear = db
-        .prepare(
-          `${cte} SELECT strftime('%Y', ts / ?, 'unixepoch') AS key, strftime('%Y', ts / ?, 'unixepoch') AS label, COUNT(*) AS cnt FROM matched GROUP BY key ORDER BY cnt DESC, key DESC LIMIT ?`,
-          'cnt_srch_yr',
-        )
-        .all<{ key: string; label: string; cnt: number }>(
-          facetLimit,
-          ...cteParams,
-          MS_PER_SECOND,
-          MS_PER_SECOND,
-          facetLimit,
-        );
-      const byPerson = db
-        .prepare(
-          `${cte}, mp AS (
-             SELECT m.id AS item_id, ip.person_id FROM matched m JOIN item_people ip ON ip.item_id = m.id
-             UNION
-             SELECT m.id AS item_id, idn.person_id FROM matched m JOIN identities idn ON idn.id = m.sender_identity_id
-           )
-           SELECT p.id AS key, p.display_name AS label, COUNT(*) AS cnt
-           FROM mp JOIN people p ON p.id = mp.person_id
-           GROUP BY p.id, p.display_name ORDER BY cnt DESC, key ASC LIMIT ?`,
-          'cnt_srch_per',
-        )
-        .all<{ key: string; label: string; cnt: number }>(facetLimit, ...cteParams, facetLimit);
-      const byFolder = db
-        .prepare(
-          `${cte} SELECT f.id AS key, f.name AS label, COUNT(DISTINCT m.id) AS cnt
-           FROM matched m
-           JOIN item_folders ifd ON ifd.item_id = m.id
-           JOIN folders f ON f.id = ifd.folder_id
-           GROUP BY f.id, f.name ORDER BY cnt DESC, key ASC LIMIT ?`,
-          'cnt_srch_fld',
-        )
-        .all<{ key: string; label: string; cnt: number }>(facetLimit, ...cteParams, facetLimit);
-
       return {
         total_matching: formatTotalMatching(Number(totalRow?.cnt ?? 0), cap),
         facets: {
-          by_source: fmtBuckets(bySource),
-          by_year: fmtBuckets(byYear),
-          by_person: fmtBuckets(byPerson),
-          by_folder: fmtBuckets(byFolder),
+          by_source: runFacet(
+            'SELECT source AS key, source AS label, COUNT(*) AS cnt FROM matched GROUP BY source ORDER BY cnt DESC, key ASC LIMIT ?',
+            'cnt_srch_src',
+          ),
+          by_year: runFacet(
+            "SELECT strftime('%Y', ts / ?, 'unixepoch') AS key, strftime('%Y', ts / ?, 'unixepoch') AS label, COUNT(*) AS cnt FROM matched GROUP BY key ORDER BY cnt DESC, key DESC LIMIT ?",
+            'cnt_srch_yr',
+            [MS_PER_SECOND, MS_PER_SECOND],
+          ),
+          by_person: runFacet(
+            `, mp AS (
+               SELECT m.id AS item_id, ip.person_id FROM matched m JOIN item_people ip ON ip.item_id = m.id
+               UNION
+               SELECT m.id AS item_id, idn.person_id FROM matched m JOIN identities idn ON idn.id = m.sender_identity_id
+             )
+             SELECT p.id AS key, p.display_name AS label, COUNT(*) AS cnt
+             FROM mp JOIN people p ON p.id = mp.person_id
+             GROUP BY p.id, p.display_name ORDER BY cnt DESC, key ASC LIMIT ?`,
+            'cnt_srch_per',
+          ),
+          by_folder: runFacet(
+            `SELECT f.id AS key, f.name AS label, COUNT(DISTINCT m.id) AS cnt
+             FROM matched m
+             JOIN item_folders ifd ON ifd.item_id = m.id
+             JOIN folders f ON f.id = ifd.folder_id
+             GROUP BY f.id, f.name ORDER BY cnt DESC, key ASC LIMIT ?`,
+            'cnt_srch_fld',
+          ),
         },
       };
     },
@@ -413,13 +425,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
                WHERE names_trigram_fts MATCH ? ${kindSql} LIMIT ?`,
               'read_names_tri',
             )
-            .all<{
-              entity_kind: string;
-              target_id: string;
-              name: string;
-              source: string;
-              detail: string | null;
-            }>(fetchLimit, tri, ...kindParams, fetchLimit)
+            .all<NameRow>(fetchLimit, tri, ...kindParams, fetchLimit)
         : db
             .prepare(
               `SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail
@@ -427,13 +433,12 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
                WHERE LOWER(ne.name) LIKE ? ESCAPE '\\' ${kindSql} LIMIT ?`,
               'read_names_like',
             )
-            .all<{
-              entity_kind: string;
-              target_id: string;
-              name: string;
-              source: string;
-              detail: string | null;
-            }>(fetchLimit, `%${escapeLike(trimmed.toLowerCase())}%`, ...kindParams, fetchLimit);
+            .all<NameRow>(
+              fetchLimit,
+              `%${escapeLike(trimmed.toLowerCase())}%`,
+              ...kindParams,
+              fetchLimit,
+            );
 
       const seen = new Set<string>();
       const raw: {
@@ -482,40 +487,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       const maxRows = uniq.length * perItem * 2;
       const rows = db
         .prepare(
-          `WITH out_e AS (
-             SELECT e.src_id, e.dst_id, e.kind,
-               src.tier AS src_tier, src.conversation_id AS src_conversation_id,
-               dst.tier AS dst_tier, dst.conversation_id AS dst_conversation_id,
-               MAX(src.tier, dst.tier) AS effective_tier,
-               COALESCE(dst.authored_at, dst.saved_at) AS _ord_ts, dst.id AS _ord_id,
-               ROW_NUMBER() OVER (
-                 PARTITION BY e.src_id
-                 ORDER BY COALESCE(dst.authored_at, dst.saved_at) ASC, dst.id ASC
-               ) AS rn
-             FROM edges e
-             JOIN items src ON src.id = e.src_id
-             JOIN items dst ON dst.id = e.dst_id
-             WHERE e.src_id IN (${ph}) AND e.dst_id IS NOT NULL
-               AND src.status = 'live' AND dst.status = 'live'
-               AND src.tier != ? AND dst.tier != ?
-           ),
-           in_e AS (
-             SELECT e.src_id, e.dst_id, e.kind,
-               src.tier AS src_tier, src.conversation_id AS src_conversation_id,
-               dst.tier AS dst_tier, dst.conversation_id AS dst_conversation_id,
-               MAX(src.tier, dst.tier) AS effective_tier,
-               COALESCE(src.authored_at, src.saved_at) AS _ord_ts, src.id AS _ord_id,
-               ROW_NUMBER() OVER (
-                 PARTITION BY e.dst_id
-                 ORDER BY COALESCE(src.authored_at, src.saved_at) ASC, src.id ASC
-               ) AS rn
-             FROM edges e
-             JOIN items src ON src.id = e.src_id
-             JOIN items dst ON dst.id = e.dst_id
-             WHERE e.dst_id IN (${ph}) AND e.dst_id IS NOT NULL
-               AND src.status = 'live' AND dst.status = 'live'
-               AND src.tier != ? AND dst.tier != ?
-           )
+          `WITH out_e AS (${edgeSideCte('src', ph)}), in_e AS (${edgeSideCte('dst', ph)})
            SELECT src_id, dst_id, kind, src_tier, src_conversation_id,
              dst_tier, dst_conversation_id, effective_tier
            FROM (

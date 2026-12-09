@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { STRONG_IDENTITY_KINDS } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
+import { IDENTITY_NAME_SOURCE_RANK_SQL } from './helpers.ts';
 
 const MIGRATION_FILES = [
   '0001_initial.sql',
@@ -15,6 +16,7 @@ const MIGRATION_FILES = [
   '0006_vectors_rechunk_owner.sql',
   '0007_body_chars.sql',
   '0008_media_owed.sql',
+  '0009_a38_a39_a42.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 
@@ -43,9 +45,9 @@ export function runMigrations(db: SqliteDatabase, maxVersion?: number): number {
     if (maxVersion !== undefined && nextVersion > maxVersion) break;
     const rawSql = readFileSync(join(MIGRATIONS_DIR, MIGRATION_FILES[idx]!), 'utf8');
     const needsFkOff = rawSql.includes('__STRONG_IDENTITY_KINDS__');
-    const sql = needsFkOff
-      ? rawSql.replaceAll('__STRONG_IDENTITY_KINDS__', STRONG_KINDS_SQL)
-      : rawSql;
+    const sql = rawSql
+      .replaceAll('__STRONG_IDENTITY_KINDS__', STRONG_KINDS_SQL)
+      .replaceAll('__NAME_SOURCE_RANK_SQL__', IDENTITY_NAME_SOURCE_RANK_SQL);
     if (needsFkOff) db.pragma('foreign_keys = OFF');
     try {
       db.transaction(() => {

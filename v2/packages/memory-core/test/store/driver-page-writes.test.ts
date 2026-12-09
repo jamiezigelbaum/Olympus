@@ -175,7 +175,7 @@ const seeds = {
         kind: 'handle',
         value_norm: `merged-identity-${i}`,
         source: 'synthetic',
-        link_reason: 'synthetic fixture',
+        link_reason: 'explicit_link',
       });
       linkedItems.push(
         await message(store, account.id, `person-link-${i}`, {
@@ -189,7 +189,7 @@ const seeds = {
     }
 
     return async () => {
-      assert.equal((await store.joinPeople(from.id, into.id, 'synthetic join')).status, 'joined');
+      assert.equal((await store.joinPeople(from.id, into.id, 'explicit_link')).status, 'joined');
       return async () => {
         assert.equal(await store.getPersonWithIdentities(from.id), null);
         const person = await store.getPersonWithIdentities(into.id);

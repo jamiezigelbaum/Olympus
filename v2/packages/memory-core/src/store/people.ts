@@ -3,10 +3,34 @@
 import { randomUUID } from 'node:crypto';
 import type { IdentityKey, JoinPeopleResult, UpsertIdentityInput } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
-import { LEVEL_PRIVATE, isStrongIdentityKind, type Identity } from '../types.ts';
+import {
+  IDENTITY_NAME_SOURCE_ORDER,
+  LEVEL_PRIVATE,
+  LINK_REASON_CODES,
+  isStrongIdentityKind,
+  type Identity,
+  type IdentityNameSource,
+  type LinkReasonCode,
+} from '../types.ts';
 import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
-import { mapIdentity } from './helpers.ts';
+import { assertClosedCode, IDENTITY_NAME_SOURCE_RANK_SQL, mapIdentity } from './helpers.ts';
 import { recomputeByWhere, targetSelector } from './rules.ts';
+
+const REFRESH_PERSON_NAME_SQL = `UPDATE people
+  SET display_name = COALESCE(
+    (SELECT display_name FROM identities
+     WHERE person_id = people.id
+       AND display_name IS NOT NULL AND TRIM(display_name) != ''
+     ORDER BY (${IDENTITY_NAME_SOURCE_RANK_SQL}) DESC, created_at ASC, rowid ASC
+     LIMIT 1),
+    display_name
+  ),
+  updated_at = ?
+  WHERE id = ? AND is_owner = 0`;
+
+function refreshPersonDisplayName(db: SqliteDatabase, personId: string, now: number): void {
+  db.prepare(REFRESH_PERSON_NAME_SQL, 'person_refresh_name').run(now, personId);
+}
 
 export function findIdentityRowByKey(
   db: SqliteDatabase,
@@ -31,7 +55,13 @@ export function findIdentityByKey(db: SqliteDatabase, key: IdentityKey): Identit
 }
 
 export function applyUpsertIdentity(db: SqliteDatabase, i: UpsertIdentityInput): Identity {
+  assertClosedCode(i.link_reason, LINK_REASON_CODES, 'link_reason');
   const now = Date.now();
+  const hasName = i.display_name != null && i.display_name.trim().length > 0;
+  const nextName = hasName ? i.display_name! : null;
+  const nextSource: IdentityNameSource = hasName ? (i.name_source ?? 'raw') : 'raw';
+  const nextRank = hasName ? IDENTITY_NAME_SOURCE_ORDER.indexOf(nextSource) : -1;
+
   const row = db.transaction(() => {
     const existing = findIdentityRowByKey(db, {
       kind: i.kind,
@@ -39,11 +69,17 @@ export function applyUpsertIdentity(db: SqliteDatabase, i: UpsertIdentityInput):
       source: i.source,
     });
     if (existing) {
-      return db
+      const exHasName =
+        existing.display_name != null && String(existing.display_name).trim().length > 0;
+      const exRank = exHasName
+        ? IDENTITY_NAME_SOURCE_ORDER.indexOf(existing.name_source as IdentityNameSource)
+        : -1;
+      const replaceName = hasName && nextRank >= exRank;
+      const updated = db
         .prepare(
           `UPDATE identities SET
-             display_name = CASE WHEN ? = 1 THEN ? ELSE display_name END,
-             name_source = COALESCE(?, name_source),
+             display_name = ?,
+             name_source = ?,
              is_shared = CASE WHEN ? = 1 THEN ? ELSE is_shared END,
              link_reason = ?,
              updated_at = ?
@@ -51,17 +87,18 @@ export function applyUpsertIdentity(db: SqliteDatabase, i: UpsertIdentityInput):
           'identity_update_existing',
         )
         .get<Record<string, unknown>>(
-          i.display_name !== undefined ? 1 : 0,
-          i.display_name ?? null,
-          i.name_source ?? null,
+          replaceName ? nextName : exHasName ? String(existing.display_name) : null,
+          replaceName ? nextSource : exHasName ? String(existing.name_source) : 'raw',
           i.is_shared !== undefined ? 1 : 0,
           i.is_shared ? 1 : 0,
           i.link_reason,
           now,
           String(existing.id),
         )!;
+      refreshPersonDisplayName(db, String(existing.person_id), now);
+      return updated;
     }
-    return db
+    const inserted = db
       .prepare(
         `INSERT INTO identities(id, person_id, kind, value_norm, display_name, name_source,
            is_shared, link_reason, source, created_at, updated_at)
@@ -73,14 +110,16 @@ export function applyUpsertIdentity(db: SqliteDatabase, i: UpsertIdentityInput):
         i.person_id,
         i.kind,
         i.value_norm,
-        i.display_name ?? null,
-        i.name_source ?? 'raw',
+        nextName,
+        nextSource,
         i.is_shared ? 1 : 0,
         i.link_reason,
         i.source,
         now,
         now,
       )!;
+    refreshPersonDisplayName(db, i.person_id, now);
+    return inserted;
   })();
   return mapIdentity(row);
 }
@@ -226,7 +265,7 @@ export function applyJoinPeople(
   limits: Limits,
   fromPersonId: string,
   intoPersonId: string,
-  _reason: string,
+  _reason: LinkReasonCode,
 ): JoinPeopleResult {
   if (fromPersonId === intoPersonId) {
     return { status: 'same' };
@@ -265,6 +304,7 @@ export function applyJoinPeople(
       'UPDATE identities SET person_id = ?, updated_at = ? WHERE person_id = ?',
       'join_p_move_ids',
     ).run(intoPersonId, now, fromPersonId);
+    refreshPersonDisplayName(db, intoPersonId, now);
 
     db.prepare(
       `INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at)
