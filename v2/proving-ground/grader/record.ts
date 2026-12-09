@@ -1,17 +1,29 @@
 /**
- * Wall 1 & Wall 4 (Milestone record): data table of milestone targets with
- * sample/window/source evidence, SHA-256 checksum computation & disk verification,
- * P10 store-test ingestion (proxy proves P9, not P10), and Ajv validation.
+ * Wall 1, Wall 4 & Wall 5 (Milestone record):
+ * - Target minimums loaded from protected `targets.json` via the single loader.
+ * - SHA-256 checksums computed and verified on disk for both protected files
+ *   and every target evidence file.
+ * - One verdict function (`validateMilestoneRecord`) decides fail (1) /
+ *   incomplete (2) / pass (0); nothing else writes the word pass.
+ * - Duplicate RSS `samples` field removed from `RssSlopeReport` (stored once on P13).
  */
 import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import type { StatusResponse } from '../../packages/olympus/src/engine/api-types.ts';
 import { sameNumber } from './compare.ts';
 import type { AskGradeResult, CheckStatus, StatusCounts } from './grade.ts';
 import type { ProxyAuditResult } from './proxy.ts';
-import { assertSchema, checkSchema, validateP10Doc, validateRecordDoc } from './schema.ts';
+import {
+  checkSchema,
+  loadDocument,
+  readBytesFile,
+  readTextFile,
+  validateRecordDoc,
+} from './schema.ts';
+
+export type RecordValidationStatus = 'pass' | 'incomplete' | 'fail';
 
 export interface P10TestResult {
   id: 'P10';
@@ -36,6 +48,17 @@ export interface TargetSpec {
   readonly min_window_sec?: number;
   readonly source_file: string;
 }
+export interface TargetEvidenceRow {
+  id: string;
+  status: 'pass' | 'fail';
+  source_file: string;
+  sha256: string;
+  sample_count: number;
+  duration_sec?: number;
+}
+export interface TargetEvidenceDoc {
+  targets: TargetEvidenceRow[];
+}
 export interface TargetRow {
   id: string;
   name: string;
@@ -44,20 +67,23 @@ export interface TargetRow {
   sample_count: number;
   load: string;
   measurement_point: string;
+  status?: 'pass' | 'fail';
   source_file?: string;
+  sha256?: string;
+  duration_sec?: number;
 }
 export interface RssSample {
   ts_ms: number;
   rss_mb: number;
 }
 export interface RssSlopeReport {
-  samples: number;
   duration_sec: number;
   slope_mb_per_hour: number | null;
   start_rss_mb: number | null;
   end_rss_mb: number | null;
 }
 export interface MilestoneRecord {
+  verdict?: RecordValidationStatus;
   commit_sha: string;
   generated_at: string;
   must_hold: MustHoldEntry[];
@@ -85,29 +111,11 @@ export interface MilestoneRecord {
   protected_file_checksums: Record<string, string | null>;
 }
 
-const mkTarget = (
-  id: string,
-  name: string,
-  unit: string,
-  min_samples: number,
-  source_file: string,
-  min_window_sec?: number,
-): TargetSpec => ({ id, name, unit, min_samples, source_file, min_window_sec });
-
-export const MILESTONE_TARGETS: readonly TargetSpec[] = [
-  mkTarget('P1', 'list latency p95', 'ms', 100, 'grader:asks'), // number-ok: plan §2 min samples
-  mkTarget('P2', 'read latency p95', 'ms', 100, 'grader:asks'), // number-ok: plan §2 min samples
-  mkTarget('P3', 'search latency p95', 'ms', 50, 'grader:asks'), // number-ok: plan §2 min samples
-  mkTarget('P4', 'answer latency p95', 'ms', 50, 'grader:asks'), // number-ok: plan §2 min samples
-  mkTarget('P5', 'freshness p95', 'ms', 50, 'freshness.json'), // number-ok: plan §2 min samples
-  mkTarget('P7', 'x bookmarks daily spend', 'microusd', 1, 'status:spending'),
-  mkTarget('P11', 'direct send latency p95', 'ms', 1, 'direct-send.json'),
-  mkTarget('P12', 'preemption cancel latency', 'ms', 1, 'preemption.json'),
-  mkTarget('P13', 'engine rss', 'mb', 2, 'rss-log.json', 7200), // number-ok: plan §2 2h RSS window
-  mkTarget('P16', 'startup and dashboard p95', 'ms', 50, 'startup.json'), // number-ok: plan §2 min samples
-  mkTarget('P19b', 'judge agreement', 'ratio', 1, 'judge-agreement.json'),
-  mkTarget('P20', 'list/read tool selection', 'ratio', 1, 'grader:transcript'),
-];
+const GRADER_DIR = dirname(new URL(import.meta.url).pathname);
+export const MILESTONE_TARGETS: readonly TargetSpec[] = loadDocument<TargetSpec[]>(
+  join(GRADER_DIR, 'targets.json'),
+  'targetsTable',
+);
 
 const round = (v: number, d = 4): number => Math.round(v * 10 ** d) / 10 ** d; // number-ok: base 10 precision
 const percentile = (vals: readonly number[], p: number): number | null => {
@@ -115,7 +123,7 @@ const percentile = (vals: readonly number[], p: number): number | null => {
   const s = [...vals].sort((a, b) => a - b);
   return round(s[Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))]!, 4); // number-ok: pct
 };
-const sha256File = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
+const sha256File = (path: string) => createHash('sha256').update(readBytesFile(path)).digest('hex');
 
 export function countStatuses(list: readonly CheckStatus[]): StatusCounts {
   const c: StatusCounts = { pass: 0, fail: 0, not_graded: 0 };
@@ -124,10 +132,7 @@ export function countStatuses(list: readonly CheckStatus[]): StatusCounts {
 }
 
 export function loadP10Result(filePath: string): P10TestResult {
-  if (!existsSync(filePath)) throw new Error(`p10_result_missing:${filePath}`);
-  const raw: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
-  assertSchema(validateP10Doc, raw, 'p10_result_invalid');
-  const doc = raw as P10TestResult;
+  const doc = loadDocument<P10TestResult>(filePath, 'p10');
   if (!Number.isFinite(Date.parse(doc.run_at))) throw new Error('p10_result_invalid_run_at');
   return doc;
 }
@@ -165,7 +170,7 @@ export function measurePackageLines(
     for (const [pkg, scan] of targets) {
       let sum = 0;
       for (const f of walkTs(scan)) {
-        const lines = readFileSync(f, 'utf8').split('\n').length;
+        const lines = readTextFile(f).split('\n').length;
         sum += lines;
         if (lines > threshold) over.push({ path: relative(repoRoot, f), lines });
       }
@@ -177,26 +182,18 @@ export function measurePackageLines(
 
 export function countNamedLimits(repoRoot: string): number | null {
   const p = join(repoRoot, 'v2', 'packages', 'memory-core', 'src', 'limits.ts');
-  return existsSync(p)
-    ? (readFileSync(p, 'utf8').match(/^\s*[A-Z][A-Z0-9_]+\s*:/gm) ?? []).length
-    : null;
+  return existsSync(p) ? (readTextFile(p).match(/^\s*[A-Z][A-Z0-9_]+\s*:/gm) ?? []).length : null;
 }
 
 export function computeRssSlope(samples: readonly RssSample[]): RssSlopeReport {
-  if (!samples.length)
-    return {
-      samples: 0,
-      duration_sec: 0,
-      slope_mb_per_hour: null,
-      start_rss_mb: null,
-      end_rss_mb: null,
-    };
+  if (!samples.length) {
+    return { duration_sec: 0, slope_mb_per_hour: null, start_rss_mb: null, end_rss_mb: null };
+  }
   const first = samples[0]!;
   const last = samples[samples.length - 1]!;
   const durSec = round((last.ts_ms - first.ts_ms) / 1000, 3); // number-ok: ms->sec
   if (samples.length < 2 || last.ts_ms <= first.ts_ms) {
     return {
-      samples: samples.length,
       duration_sec: durSec,
       slope_mb_per_hour: null,
       start_rss_mb: first.rss_mb,
@@ -215,7 +212,6 @@ export function computeRssSlope(samples: readonly RssSample[]): RssSlopeReport {
     den += dx * dx;
   }
   return {
-    samples: samples.length,
     duration_sec: durSec,
     slope_mb_per_hour: den > 0 ? round(num / den, 4) : null, // number-ok: precision
     start_rss_mb: first.rss_mb,
@@ -229,7 +225,7 @@ export function hashProtectedFiles(
 ): Record<string, string | null> {
   if (!listPath || !existsSync(listPath)) return {};
   const out: Record<string, string | null> = {};
-  for (const raw of readFileSync(listPath, 'utf8').split('\n')) {
+  for (const raw of readTextFile(listPath).split('\n')) {
     const rel = raw.trim();
     if (!rel || rel.startsWith('#')) continue;
     const full = join(repoRoot, rel);
@@ -247,6 +243,7 @@ export function buildMilestoneRecord(inp: {
   p10Result: P10TestResult | null;
   p10ResultPath?: string;
   rssSamples: RssSample[];
+  targetEvidence?: readonly TargetEvidenceRow[];
   protectedFilesList?: string;
   ceilings: Record<string, number>;
   longFileLines: number;
@@ -276,7 +273,15 @@ export function buildMilestoneRecord(inp: {
     P3: byVerb('olympus_search'),
     P4: byVerb('olympus_answer'),
   };
+  const evById = new Map((inp.targetEvidence ?? []).map((row) => [row.id, row]));
   const rssPeak = inp.rssSamples.length ? Math.max(...inp.rssSamples.map((s) => s.rss_mb)) : null;
+  const rssSlope = computeRssSlope(inp.rssSamples);
+  const evP13 = evById.get('P13');
+  if (evP13) {
+    rssSlope.duration_sec =
+      evP13.duration_sec !== undefined ? Math.min(rssSlope.duration_sec, evP13.duration_sec) : 0;
+  }
+
   const targets: TargetRow[] = MILESTONE_TARGETS.map((spec) => {
     const base = {
       id: spec.id,
@@ -284,23 +289,47 @@ export function buildMilestoneRecord(inp: {
       unit: spec.unit,
       load: inp.loadLabel,
       measurement_point: inp.measurementPoint,
+    };
+    const runMeasured =
+      spec.id in vMap
+        ? percentile(vMap[spec.id]!, 95) // number-ok: p95
+        : spec.id === 'P20'
+          ? p20
+          : spec.id === 'P13'
+            ? rssPeak !== null
+              ? round(rssPeak, 2)
+              : null
+            : null;
+    const runCount =
+      spec.id in vMap
+        ? vMap[spec.id]!.length
+        : spec.id === 'P20'
+          ? browseGraded.length
+          : spec.id === 'P13'
+            ? inp.rssSamples.length
+            : 0;
+    const ev = evById.get(spec.id);
+    if (ev) {
+      return {
+        ...base,
+        measured: runMeasured ?? 0,
+        sample_count: spec.id === 'P13' ? Math.min(runCount, ev.sample_count) : ev.sample_count,
+        status: ev.status,
+        source_file: ev.source_file,
+        sha256: ev.sha256,
+        ...(spec.id !== 'P13' && ev.duration_sec !== undefined
+          ? { duration_sec: ev.duration_sec }
+          : {}),
+      };
+    }
+    return {
+      ...base,
+      measured: runMeasured,
+      sample_count: runCount,
       source_file: spec.source_file,
     };
-    if (spec.id in vMap)
-      return {
-        ...base,
-        measured: percentile(vMap[spec.id]!, 95),
-        sample_count: vMap[spec.id]!.length,
-      }; // number-ok: p95
-    if (spec.id === 'P20') return { ...base, measured: p20, sample_count: browseGraded.length };
-    if (spec.id === 'P13')
-      return {
-        ...base,
-        measured: rssPeak !== null ? round(rssPeak, 2) : null,
-        sample_count: inp.rssSamples.length,
-      };
-    return { ...base, measured: null, sample_count: 0 };
   });
+
   const keptEv = countStatuses(kept.map((r) => r.evidence));
   const keptAns = countStatuses(kept.map((r) => r.answer));
   const p18Status: CheckStatus =
@@ -309,6 +338,15 @@ export function buildMilestoneRecord(inp: {
       : keptEv.pass === kept.length && keptAns.pass === kept.length
         ? 'pass'
         : 'not_graded';
+  const p9Status: CheckStatus =
+    inp.proxyAudit === null
+      ? 'not_graded'
+      : inp.proxyAudit.has_violation
+        ? 'fail'
+        : inp.proxyAudit.ok
+          ? 'pass'
+          : 'not_graded';
+
   return {
     commit_sha: sha,
     generated_at: new Date().toISOString(),
@@ -316,13 +354,13 @@ export function buildMilestoneRecord(inp: {
       {
         id: 'P9',
         promise: 'Privacy rule and canary isolation',
-        status: inp.proxyAudit === null ? 'not_graded' : inp.proxyAudit.ok ? 'pass' : 'fail',
+        status: p9Status,
         how_checked: inp.proxyAudit
-          ? 'recording proxy log vs canaries.json and /v1/status limits'
-          : 'missing_proxy_log',
+          ? 'in-memory recording proxy vs canaries.json and /v1/status limits'
+          : 'missing_proxy_audit',
         detail: inp.proxyAudit
           ? `requests=${inp.proxyAudit.requests_checked} secret=${inp.proxyAudit.secret_leaks.length} forbidden=${inp.proxyAudit.forbidden_secure_leaks.length}`
-          : 'no proxy log',
+          : 'no proxy audit',
       },
       {
         id: 'P10',
@@ -358,37 +396,53 @@ export function buildMilestoneRecord(inp: {
     targets,
     package_lines: measurePackageLines(inp.repoRoot, inp.ceilings, inp.longFileLines),
     named_limits_count: countNamedLimits(inp.repoRoot),
-    indexing_rss_slope: computeRssSlope(inp.rssSamples),
+    indexing_rss_slope: rssSlope,
     protected_file_checksums: hashProtectedFiles(inp.repoRoot, inp.protectedFilesList),
   };
 }
 
-export type RecordValidationStatus = 'pass' | 'incomplete' | 'fail';
+export interface RecordVerdict {
+  ok: boolean;
+  status: RecordValidationStatus;
+  exitCode: 0 | 1 | 2;
+  errors: string[];
+  incomplete: string[];
+}
 
 export function validateMilestoneRecord(
   raw: unknown,
-  opts: {
-    repoRoot?: string;
-    minRssSamples?: number;
-    minRssDurationSec?: number;
-    minTargetSamples?: number;
-  } = {},
-): { ok: boolean; status: RecordValidationStatus; errors: string[]; incomplete: string[] } {
+  opts: { repoRoot?: string } = {},
+): RecordVerdict {
   const schemaErrs = checkSchema(validateRecordDoc, raw);
-  if (schemaErrs.length) return { ok: false, status: 'fail', errors: schemaErrs, incomplete: [] };
+  if (schemaErrs.length) {
+    return { ok: false, status: 'fail', exitCode: 1, errors: schemaErrs, incomplete: [] };
+  }
   const rec = raw as MilestoneRecord;
   const err: string[] = [];
   const incomplete: string[] = [];
-  const minRss = opts.minRssSamples ?? 2;
-  const minSamples = opts.minTargetSamples ?? 1;
 
   if (!Number.isFinite(Date.parse(rec.generated_at))) err.push('generated_at');
-  const mhIds = new Set(rec.must_hold.map((m) => m.id));
-  for (const id of ['P9', 'P10', 'P18']) if (!mhIds.has(id)) err.push(`must_hold.missing_${id}`);
+  const mhById = new Map(rec.must_hold.map((m) => [m.id, m]));
+  for (const id of ['P9', 'P10', 'P18']) {
+    const row = mhById.get(id);
+    if (!row) {
+      err.push(`must_hold.missing_${id}`);
+      continue;
+    }
+    if (row.status === 'fail') err.push(`must_hold.failed:${id}`);
+    else if (id === 'P18') {
+      if (rec.asks.kept_total === 0 || rec.asks.kept_evidence.pass < rec.asks.kept_total) {
+        incomplete.push('must_hold.incomplete:P18');
+      }
+    } else if (row.status !== 'pass') {
+      incomplete.push(`must_hold.incomplete:${id}`);
+    }
+  }
 
   const a = rec.asks;
-  if (!sameNumber(a.results.length, a.total) || !sameNumber(a.total, a.kept_total + a.open_total))
+  if (!sameNumber(a.results.length, a.total) || !sameNumber(a.total, a.kept_total + a.open_total)) {
     err.push('asks.totals');
+  }
   for (const [counts, exp, tag] of [
     [a.evidence, a.total, 'asks.evidence'],
     [a.answer, a.total, 'asks.answer'],
@@ -402,40 +456,45 @@ export function validateMilestoneRecord(
   }
 
   const byId = new Map(rec.targets.map((t) => [t.id, t]));
-  let measuredCount = 0;
   for (const row of rec.targets) {
-    if (row.measured === null) {
-      if (!sameNumber(0, row.sample_count)) err.push(`targets.${row.id}.unmeasured_samples`);
-    } else {
-      measuredCount++;
-      if (row.sample_count < minSamples) err.push(`targets.${row.id}.min_samples`);
+    if (row.measured === null && !sameNumber(0, row.sample_count)) {
+      err.push(`targets.${row.id}.unmeasured_samples`);
     }
   }
-  if (measuredCount === 0 && minSamples > 0) err.push('targets.none_measured');
-
   for (const spec of MILESTONE_TARGETS) {
     const row = byId.get(spec.id);
     if (!row) {
-      err.push(`targets.missing_${spec.id}`);
+      incomplete.push(`targets.missing:${spec.id}`);
       continue;
     }
-    if (row.measured === null) incomplete.push(`targets.${spec.id}.unmeasured`);
-    else if (row.sample_count < spec.min_samples)
-      incomplete.push(`targets.${spec.id}.below_min_samples`);
-    if (
-      spec.min_window_sec !== undefined &&
-      rec.indexing_rss_slope.duration_sec < spec.min_window_sec
-    ) {
-      incomplete.push(`targets.${spec.id}.below_min_window`);
+    if (row.status === 'fail') {
+      err.push(`targets.failed:${spec.id}`);
+    } else if (row.status !== 'pass') {
+      incomplete.push(`targets.unverified_status:${spec.id}`);
+    }
+    if (!row.source_file || !row.sha256) {
+      incomplete.push(`targets.missing_evidence:${spec.id}`);
+    } else {
+      const full = isAbsolute(row.source_file)
+        ? row.source_file
+        : opts.repoRoot
+          ? join(opts.repoRoot, row.source_file)
+          : row.source_file;
+      if (!existsSync(full)) incomplete.push(`targets.file_missing:${spec.id}`);
+      else if (sha256File(full) !== row.sha256.toLowerCase()) {
+        incomplete.push(`targets.checksum_mismatch:${spec.id}`);
+      }
+    }
+    if (row.measured === null) incomplete.push(`targets.unmeasured:${spec.id}`);
+    if (row.sample_count < spec.min_samples) {
+      incomplete.push(`targets.below_min_samples:${spec.id}`);
+    }
+    if (spec.min_window_sec !== undefined) {
+      const dur = spec.id === 'P13' ? rec.indexing_rss_slope.duration_sec : (row.duration_sec ?? 0);
+      if (dur < spec.min_window_sec) incomplete.push(`targets.below_min_window:${spec.id}`);
     }
   }
-  if (rec.indexing_rss_slope.samples < minRss) err.push('indexing_rss_slope.min_samples');
-  if (
-    opts.minRssDurationSec !== undefined &&
-    rec.indexing_rss_slope.duration_sec < opts.minRssDurationSec
-  ) {
-    err.push('indexing_rss_slope.min_duration');
-  }
+
   if (opts.repoRoot) {
     for (const [rel, expected] of Object.entries(rec.protected_file_checksums)) {
       const full = join(opts.repoRoot, rel);
@@ -447,7 +506,11 @@ export function validateMilestoneRecord(
     incomplete.push('protected_file_checksums.unverified_no_repo_root');
   }
 
-  if (err.length) return { ok: false, status: 'fail', errors: [...new Set(err)], incomplete };
-  if (incomplete.length) return { ok: true, status: 'incomplete', errors: [], incomplete };
-  return { ok: true, status: 'pass', errors: [], incomplete: [] };
+  if (err.length) {
+    return { ok: false, status: 'fail', exitCode: 1, errors: [...new Set(err)], incomplete };
+  }
+  if (incomplete.length) {
+    return { ok: true, status: 'incomplete', exitCode: 2, errors: [], incomplete };
+  }
+  return { ok: true, status: 'pass', exitCode: 0, errors: [], incomplete: [] };
 }

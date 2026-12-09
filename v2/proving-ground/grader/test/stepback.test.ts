@@ -86,11 +86,15 @@ test('Wall 1: accepts archive documents and refuses duplicate IDs, wrong types a
   }
 
   const ask = askFile.asks.find((row) => row.expected_first_tool === 'olympus_search')!;
-  const entry = { first_tool: ask.expected_first_tool, tool_calls: [ask.expected_first_tool] };
+  const entry = { tool_calls: [ask.expected_first_tool] };
   const transcript = { transcript: { [ask.id]: entry } };
   assert.deepEqual(loadTranscript(transcript), { [ask.id]: ask.expected_first_tool });
   for (const [label, variant] of [
     ['unknown transcript envelope field', { ...transcript, unexpected_field: true }],
+    [
+      'duplicate first_tool field',
+      { transcript: { [ask.id]: { ...entry, first_tool: ask.expected_first_tool } } },
+    ],
     ['wrong transcript tool_calls type', { transcript: { [ask.id]: { ...entry, tool_calls: 1 } } }],
     [
       'duplicate transcript ask ID',
@@ -477,8 +481,29 @@ test('Wall 4: every milestone target needs its row, sample evidence, and measure
       commitSha: 'stepback-fixture',
       askResults,
       status,
-      proxyAudit: null,
-      p10Result: null,
+      proxyAudit: {
+        ok: true,
+        has_violation: false,
+        requests_checked: 1,
+        secret_leaks: [],
+        forbidden_secure_leaks: [],
+        turn_item_limit_breaches: [],
+        turn_char_cap_breaches: [],
+        blocked_requests: 0,
+        unparseable_requests: 0,
+        no_turn_requests: 0,
+        no_canary_requests: 0,
+        missing_model_turns: [],
+        distinct_secure_items_max: 0,
+        secure_answer_chars_max: 0,
+      },
+      p10Result: {
+        id: 'P10',
+        status: 'pass',
+        test_file: 'store-isolation.ts',
+        detail: 'secret_chunks=0',
+        run_at: new Date(0).toISOString(),
+      },
       rssSamples,
       ceilings: {},
       longFileLines: 400, // number-ok: report threshold
@@ -499,22 +524,33 @@ test('Wall 4: every milestone target needs its row, sample evidence, and measure
     const checked = async (variant: object) => {
       const validation = validateMilestoneRecord(await onDisk('record-mutated.json', variant), {
         repoRoot,
-      } as Parameters<typeof validateMilestoneRecord>[1]);
+      });
       return (
         validation.ok &&
-        (!('status' in validation) || validation.status === 'pass') &&
+        validation.status === 'pass' &&
         (!('status' in variant) || variant.status === 'pass')
       );
     };
     const rssRow = record.targets.find((row) => row.id === 'P13')!;
+    const targetPayload = JSON.stringify({ measured: 1 }) + '\n';
+    const targetSha = new Bun.CryptoHasher('sha256').update(targetPayload).digest('hex');
     const control = {
       ...record,
-      targets: record.targets.map((row) => ({
-        ...row,
-        // Measured values are opaque to the evidence checks. No target aim is asserted.
-        measured: row.measured ?? rssRow.measured,
-        sample_count: Math.max(row.sample_count, askResults.length),
-      })),
+      targets: await Promise.all(
+        record.targets.map(async (row) => {
+          const evFile = join(work.dir, 'ev-' + row.id + '.json');
+          await Bun.write(evFile, targetPayload);
+          return {
+            ...row,
+            // Measured values are opaque to the evidence checks. No target aim is asserted.
+            measured: row.measured ?? rssRow.measured,
+            sample_count: Math.max(row.sample_count, askResults.length),
+            status: 'pass' as const,
+            source_file: evFile,
+            sha256: targetSha,
+          };
+        }),
+      ),
     };
     const evidence = new Map([
       ['P1', 100],

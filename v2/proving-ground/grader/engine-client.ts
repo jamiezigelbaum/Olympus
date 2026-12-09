@@ -3,7 +3,6 @@
  * one TurnContext table (no session-name prefixes), and Wall 1 reply decoding.
  */
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import type {
   ApprovalChannel,
   SessionKind,
@@ -36,7 +35,7 @@ import {
   type VerbSearchRequest,
 } from '../../packages/olympus/src/engine/api-types.ts';
 import type { TurnContext } from '../archive/asks.ts';
-import { validateReplyByRoute } from './schema.ts';
+import { readTextFile, validateReplyByRoute } from './schema.ts';
 
 export class ReplySchemaError extends Error {
   readonly route: string;
@@ -133,10 +132,8 @@ export class EngineClient {
     pollMaxAttempts?: number;
   }) {
     this.base = opts.baseUrl.replace(/\/+$/, '');
-    this.token = readFileSync(opts.tokenFile, 'utf8').trim();
-    this.secureToken = opts.secureTokenFile
-      ? readFileSync(opts.secureTokenFile, 'utf8').trim()
-      : null;
+    this.token = readTextFile(opts.tokenFile).trim();
+    this.secureToken = opts.secureTokenFile ? readTextFile(opts.secureTokenFile).trim() : null;
     this.pollIntervalMs = opts.pollIntervalMs;
     this.pollMaxAttempts = opts.pollMaxAttempts;
   }

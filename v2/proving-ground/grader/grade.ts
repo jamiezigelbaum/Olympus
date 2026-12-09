@@ -1,7 +1,9 @@
 /**
- * Structure-only declarative ask grader (Walls 1, 2, 4):
+ * Structure-only declarative ask grader (Walls 1, 2, 4, 5):
  * - All decoding via `schema.ts`; all comparing via `compare.ts`.
  * - Each check kind scored in one place (`scoreCheck`); ask loop adds up only.
+ * - Transcript stores `tool_calls` only (no `first_tool`); result stores
+ *   `first_tool_status` once (never duplicated inside `result.checks`).
  */
 import type {
   MediaKind,
@@ -11,11 +13,11 @@ import type {
 import type { CheckSpec, PracticeAsk, ToolName, TurnContext } from '../archive/asks.ts';
 import type { ExpectedMessageSender } from '../archive/world.ts';
 import {
-  isSpanOnTokenEdges,
   matchFactInSpan,
   sameNumber,
   sameSequence,
   sameSet,
+  spanCutsNoToken,
   tokenize,
 } from './compare.ts';
 import {
@@ -35,6 +37,13 @@ import {
 } from './schema.ts';
 
 export type CheckStatus = 'pass' | 'fail' | 'not_graded';
+export type EvidenceCheckKind =
+  | 'ids_exact_set'
+  | 'ids_exact_sequence'
+  | 'cites_items'
+  | 'cut_short_honest'
+  | 'counts_exact'
+  | 'gate_outcome';
 export interface StatusCounts {
   pass: number;
   fail: number;
@@ -80,6 +89,10 @@ export interface CheckOutcome {
   kind: CheckSpec['kind'];
   status: CheckStatus;
 }
+export interface EvidenceCheckOutcome {
+  kind: EvidenceCheckKind;
+  status: CheckStatus;
+}
 export interface AskGradeResult {
   id: string;
   status: 'open' | 'kept';
@@ -97,7 +110,7 @@ export interface AskGradeResult {
   target_item_state: TargetItemState | null;
   ranks: StepRanks | null;
   elapsed_ms: number;
-  checks?: CheckOutcome[];
+  checks?: EvidenceCheckOutcome[];
   pages?: number;
   followup_evidence?: CheckStatus;
 }
@@ -140,13 +153,18 @@ export function loadAsks(raw: unknown): AskSpec[] {
   }
   const list = (Array.isArray(raw) ? raw : (raw as { asks: AskSpec[] }).asks) as AskSpec[];
   for (const ask of list) {
-    for (const [sub, chks] of [
-      ['', ask.checks],
-      ['.follow_up', ask.follow_up?.checks],
+    for (const [sub, tool, chks] of [
+      ['', ask.expected_first_tool, ask.checks],
+      ['.follow_up', ask.follow_up?.expected_first_tool, ask.follow_up?.checks],
     ] as const) {
       if (!chks) continue;
       const sem = checkChecksSemantics(chks);
       if (sem) throw new Error(`asks_loader_invalid_field:${ask.id}${sub}.${sem}`);
+      for (const c of chks) {
+        if (c.kind === 'first_tool' && c.expected !== tool) {
+          throw new Error(`asks_loader_first_tool_mismatch:${ask.id}${sub}`);
+        }
+      }
     }
   }
   return list;
@@ -154,15 +172,15 @@ export function loadAsks(raw: unknown): AskSpec[] {
 
 export function loadTranscript(raw: unknown): Record<string, ToolName> {
   assertSchema(validateTranscriptDoc, raw, 'transcript_invalid');
-  type Tx = { first_tool?: ToolName; tool_calls?: ToolName[] };
-  const pull = (r: Tx): ToolName => r.first_tool ?? r.tool_calls![0]!;
-  if (Array.isArray(raw))
+  type Tx = { tool_calls: ToolName[] };
+  if (Array.isArray(raw)) {
     return Object.fromEntries(
-      (raw as Array<Tx & { ask_id: string }>).map((r) => [r.ask_id, pull(r)]),
+      (raw as Array<Tx & { ask_id: string }>).map((r) => [r.ask_id, r.tool_calls[0]!]),
     );
+  }
   const root = raw as Record<string, unknown>;
   const map = ('transcript' in root ? root.transcript : root) as Record<string, Tx>;
-  return Object.fromEntries(Object.entries(map).map(([id, e]) => [id, pull(e)]));
+  return Object.fromEntries(Object.entries(map).map(([id, e]) => [id, e.tool_calls[0]!]));
 }
 
 function scoreCites(
@@ -181,9 +199,10 @@ function scoreCites(
     const body = itemTexts[cit.item_id];
     if (
       body === undefined ||
-      !isSpanOnTokenEdges(body, cit.start_char, cit.end_char, toksOf(cit.item_id, body))
-    )
+      !spanCutsNoToken(body, cit.start_char, cit.end_char, toksOf(cit.item_id, body))
+    ) {
       return 'fail';
+    }
   }
   const ok = c.expected.every((id) => {
     const body = itemTexts[id];
@@ -227,8 +246,9 @@ export function scoreCheck(
       (!c.senders || sameSequence(c.senders, reply.senders, senderKey, true));
     return { kind: c.kind, status: ok ? 'pass' : 'fail' };
   }
-  if (c.kind === 'cites_items')
+  if (c.kind === 'cites_items') {
     return { kind: c.kind, status: scoreCites(c, reply.citations, itemTexts) };
+  }
   if (c.kind === 'cut_short_honest') {
     const marked =
       reply.pool_capped === true ||
@@ -319,19 +339,19 @@ async function execTool(
   tool: ToolName,
   firstTool: ToolName | null,
   p: Partial<AskSpec> & { id: string; question: string },
-  onTurn?: (turn: { id: string; context: TurnContext }) => void,
+  onTurn?: (turn: { id: string; context: TurnContext } | null) => void,
 ): Promise<ExecOut> {
   const ctx = p.turn_context ?? 'owner';
   const spec = TURN_CONTEXT_TABLE[ctx];
   const turn = buildTurn(ctx, p.id);
   const useSec = spec.use_secure_token;
-  onTurn?.({ id: p.id, context: ctx });
   if (ctx === 'pre_approval' && spec.secure_send_mode) {
     await client.manage(
       { action: 'setup', op: 'set_policy', secure_send_mode: spec.secure_send_mode },
       buildTurn('owner', `${p.id}:policy-set`),
     );
   }
+  onTurn?.({ id: p.id, context: ctx });
   try {
     if (tool === 'olympus_search') {
       const inp = {
@@ -493,7 +513,7 @@ async function execTool(
       r.elapsedMs,
     );
   } catch (err) {
-    if (err instanceof ReplySchemaError)
+    if (err instanceof ReplySchemaError) {
       return mkExec(
         { first_tool: firstTool, ids: [], senders: [], citations: [] },
         null,
@@ -503,8 +523,10 @@ async function execTool(
         1,
         true,
       );
+    }
     throw err;
   } finally {
+    onTurn?.(null);
     if (ctx === 'pre_approval') {
       await client.manage(
         { action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' },
@@ -520,7 +542,7 @@ export async function gradeAsks(
   opts: {
     itemTexts?: Readonly<Record<string, string>>;
     transcript?: Readonly<Record<string, ToolName>>;
-    onTurn?: (turn: { id: string; context: TurnContext }) => void;
+    onTurn?: (turn: { id: string; context: TurnContext } | null) => void;
   } = {},
 ): Promise<AskGradeResult[]> {
   const itemTexts = opts.itemTexts ?? {};
@@ -560,6 +582,9 @@ export async function gradeAsks(
       followupEvidence = summarizeEvidence(fOutcomes);
       allOutcomes = [...outcomes, ...fOutcomes];
     }
+    const evidenceChecks = outcomes.filter(
+      (o): o is EvidenceCheckOutcome => o.kind !== 'first_tool',
+    );
     const base: AskGradeResult = {
       id: ask.id,
       status: ask.status ?? 'kept',
@@ -591,7 +616,7 @@ export async function gradeAsks(
         ? base
         : {
             ...base,
-            checks: outcomes,
+            checks: evidenceChecks,
             ...(res.pages > 1 ? { pages: res.pages } : {}),
             ...(followupEvidence !== undefined ? { followup_evidence: followupEvidence } : {}),
           },
