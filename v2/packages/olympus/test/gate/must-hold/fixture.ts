@@ -128,6 +128,7 @@ export interface Fixture {
 }
 
 interface Options {
+  readonly dataDir?: string;
   readonly mode?: EnginePolicy['secure_send_mode'];
   readonly settings?: ManageExecutor;
   readonly answerText?: string;
@@ -152,24 +153,31 @@ async function loadCreateVerbs(): Promise<CreateVerbs> {
 export async function withStore(
   run: (store: Store, dataDir: string) => Promise<void>,
 ): Promise<void> {
-  await withTempDir('olympus-l12-', async (dataDir) => {
-    const store = await openLaneStore(dataDir, {
-      limits,
-      secretScreen: createScriptedSecretScreen(secretText),
-    });
-    try {
-      await run(store, dataDir);
-    } finally {
-      await store.close();
-    }
+  await withTempDir('olympus-l12-', (dataDir) => withStoreAt(dataDir, run));
+}
+
+async function withStoreAt(
+  dataDir: string,
+  run: (store: Store, dataDir: string) => Promise<void>,
+): Promise<void> {
+  const store = await openLaneStore(dataDir, {
+    limits,
+    secretScreen: createScriptedSecretScreen(secretText),
   });
+  try {
+    await run(store, dataDir);
+  } finally {
+    await store.close();
+  }
 }
 
 export async function withGate(options: Options, run: (fixture: Fixture) => Promise<void>) {
   // The composition entry may be adapted here when L12 wires up the frozen GateModule.
   const gateModule: GateModule = await import('../../../src/gate/index.ts');
   const createVerbs = await loadCreateVerbs();
-  await withStore(async (store, dataDir) => {
+  const runWithStore =
+    options.dataDir === undefined ? withStore : withStoreAt.bind(null, options.dataDir);
+  await runWithStore(async (store, dataDir) => {
     const account = await store.upsertAccount({
       source,
       external_account_id: 'fixture-account',
