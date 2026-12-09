@@ -18,7 +18,7 @@ import type {
   EngineDependencies,
 } from './deps.ts';
 import { type LoopbackHttpServer, startLoopbackHttpServer } from './http-server.ts';
-import { createPolicyStore, type PolicyStore } from './policy.ts';
+import { createPolicyStore, type PolicyStore, recoverPendingSettingsWrites } from './policy.ts';
 import { createEngineRouter } from './routes.ts';
 import { createEngineSettingsExecutor } from './settings.ts';
 import { createTokenManager, type TokenManager } from './tokens.ts';
@@ -81,6 +81,8 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     throw new Error(`Invalid port: ${String(requestedPort)}`);
   }
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
+
+  await recoverPendingSettingsWrites(dataDir);
 
   const policy = await createPolicyStore(dataDir, nowMs);
   let resolvedLimits: ResolvedLimits;

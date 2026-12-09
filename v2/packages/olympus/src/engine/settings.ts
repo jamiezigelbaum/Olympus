@@ -24,7 +24,7 @@ import type {
   StatusResponse,
 } from './api-types.ts';
 import type { UnsandboxedShellObservation } from './deps.ts';
-import { commitHolderWrites, type PolicyStore } from './policy.ts';
+import { commitHolderWrites, type HolderWrite, type PolicyStore } from './policy.ts';
 import { defaultInspectUnsandboxedShell, runEngineDoctor } from './service-files.ts';
 import type { TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
@@ -117,12 +117,20 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
     };
   };
 
-  const renewDashboardSession = async (): Promise<void> => {
+  const commitWithSessionRenewal = async (writes: readonly HolderWrite[]): Promise<void> => {
     const renewal = sessionRenewalStore.getStore();
-    if (!renewal || renewal.done) return;
-    const chk = await deps.unlock.checkSession(renewal.cookie, true);
+    if (!renewal || renewal.done) {
+      await commitHolderWrites(deps.dataDir, writes);
+      return;
+    }
+    const { renewed } = await deps.unlock.withSessionRenewalWrite(
+      renewal.cookie,
+      async (unlockWrite) => {
+        await commitHolderWrites(deps.dataDir, unlockWrite ? [...writes, unlockWrite] : writes);
+      },
+    );
     renewal.done = true;
-    renewal.renewed = chk.renewed;
+    renewal.renewed = renewed;
   };
 
   const executeSetup = async (op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> => {
@@ -164,7 +172,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
             ...(op.policy_prompt !== undefined ? { policy_prompt: op.policy_prompt } : {}),
             ...(op.secure_send_mode !== undefined ? { secure_send_mode: op.secure_send_mode } : {}),
           },
-          afterWrite: renewDashboardSession,
+          commit: commitWithSessionRenewal,
           result: {
             status: 'settled',
             outcome: {
@@ -230,14 +238,11 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
             write: true,
             patch: { approved_limit_raises: { [entry.name]: value } },
             companionWrites: [{ filePath: limitsPath, content: yamlBody }],
-            afterWrite: renewDashboardSession,
+            commit: commitWithSessionRenewal,
             result: settled,
           };
         }
-        await commitHolderWrites(
-          [{ filePath: limitsPath, content: yamlBody }],
-          renewDashboardSession,
-        );
+        await commitWithSessionRenewal([{ filePath: limitsPath, content: yamlBody }]);
         return { write: false, result: settled };
       });
       if (outcome.status === 'settled') {

@@ -18,7 +18,7 @@ Keep the pinned `@cfworker/json-schema`. It matched Ajv on this corpus, added fe
 
 ## Multi-holder writes
 
-Every management operation that updates more than one holder (`limits.yaml`, `policy.json`, `unlock.json`) writes `limits.yaml` before `policy.json` and dashboard session renewal last inside one serialized step, restoring every earlier holder from its kept raw bytes (or unlinking it if it did not exist) if any later replacement fails.
+Every management operation that updates more than one holder (`limits.yaml`, `policy.json`, `unlock.json`) durably writes `<dataDir>/settings-intent.json` holding the before-bytes of every holder it will change before touching any holder, removes that record only after every holder is replaced, and leaves any interrupted write or failed in-call rollback (reported as an `internal_error`) for startup recovery to restore before serving requests.
 
 ## Files this lane makes
 
@@ -27,7 +27,8 @@ All paths are resolved inside the absolute `dataDir` (or `logDir`) handed in by 
 - `<dataDir>/policy.json`: owner policy settings (`version`, `policy_prompt`, `secure_send_mode`, `owner_direct_send_target`, `spending_caps_microusd`, `approved_limit_raises`, `updated_at`), written atomically with mode `0600` in a `0700` directory.
 - `<dataDir>/limits.yaml`: persisted limit overrides written atomically by `set_limit` and loaded once at startup via `loadLimitsFromDataDir`.
 - `<dataDir>/unlock.json`: passkey public keys, salted scrypt phrase hash, active dashboard sessions, and durable single-use dashboard links, written atomically with mode `0600` and removed by terminal `resetEngineUnlock`.
-- `<target>.<pid>.<uuid>.tmp`: sibling temporary file beside any atomic write target (`policy.json`, `limits.yaml`, `unlock.json`), created with `wx` (`0600`), fsynced, and renamed onto `<target>` (unlinked on error).
+- `<dataDir>/settings-intent.json`: durable multi-holder intent record holding the before-bytes (base64, or `null` when previously absent) of each settings holder during a multi-holder write, unlinked only after every holder is replaced or restored on startup recovery.
+- `<target>.<pid>.<uuid>.tmp`: sibling temporary file beside any atomic write target (`policy.json`, `limits.yaml`, `unlock.json`, `settings-intent.json`), created with `wx` (`0600`), fsynced, and renamed onto `<target>` (unlinked on error).
 - `<logDir>/engine.stdout.log` and `<logDir>/engine.stderr.log`: service stdout/stderr log paths configured by `renderLaunchdAgentPlist` (`logDir` defaults to `dataDir`).
 
 Read-only / external storage notes:

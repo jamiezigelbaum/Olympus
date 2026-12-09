@@ -2,7 +2,7 @@
 // gate-minted background ReadScope (Freeze Review D), service files, and doctor (R17).
 
 import { spawn } from 'node:child_process';
-import { mkdir, readdir } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isMintedReadScope, LEVEL_SECURE } from '@olympus/memory-core';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
@@ -17,7 +17,7 @@ import {
   resetEngineUnlock,
   startEngineDaemon,
 } from '../src/engine/index.ts';
-import { createPolicyStore } from '../src/engine/policy.ts';
+import { createPolicyStore, SETTINGS_INTENT_FILE } from '../src/engine/policy.ts';
 import {
   allocateTestInstall,
   createFakeEngineHarness,
@@ -345,6 +345,58 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         const shell = doc.checks.find((c) => c.name === 'os_shell_isolation');
         expect(shell?.status).toBe('warn');
         expect(shell?.message).toContain(join(fakeHome, '.codex'));
+      } finally {
+        await daemon.stop();
+      }
+    });
+  });
+
+  test('startup recovery rejects damaged settings-intent.json, unlinks previously absent holders, and blocks writes while pending', async () => {
+    await withTempDir('olympus-l4-intent-edge-', async (dir) => {
+      const install = await allocateTestInstall(dir);
+      const intentPath = join(dir, SETTINGS_INTENT_FILE);
+
+      // 1. Damaged intent file stops daemon startup and names settings-intent.json.
+      await writeFile(intentPath, '{}\n', 'utf8');
+      await expect(
+        startEngineDaemon({
+          ...install,
+          deps: createFakeEngineHarness({ dataDir: dir }).deps,
+        }),
+      ).rejects.toThrow(/settings-intent\.json/);
+
+      // 2. Leftover intent record with a previously-absent holder unlinks that holder on start.
+      await writeFile(join(dir, 'limits.yaml'), 'SURFACE_WAIT_BUDGET_MS: 123\n', 'utf8');
+      await writeFile(
+        intentPath,
+        `${JSON.stringify({ version: 1, holders: [{ file: 'limits.yaml', previous_b64: null }] })}\n`,
+        'utf8',
+      );
+      const daemon = await startEngineDaemon({
+        ...install,
+        deps: createFakeEngineHarness({ dataDir: dir }).deps,
+      });
+      try {
+        const files = (await readdir(dir)).sort();
+        expect(files).not.toContain('limits.yaml');
+        expect(files).not.toContain(SETTINGS_INTENT_FILE);
+
+        // 3. While an intent file sits pending recovery on disk, unlock writes also refuse with internal_error.
+        const dashTok = (await daemon.tokens.issue({ surface: 'dashboard', label: 'Dash' })).token;
+        await writeFile(
+          intentPath,
+          `${JSON.stringify({ version: 1, holders: [{ file: 'unlock.json', previous_b64: null }] })}\n`,
+          'utf8',
+        );
+        const res = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.unlockVerifyPhrase}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dashTok}` },
+          body: JSON.stringify({ purpose: 'setup', phrase: 'synthetic-phrase-42' }),
+        });
+        expect(res.status).toBe(500);
+        const body = (await res.json()) as { error: { code: string } };
+        expect(body.error.code).toBe('internal_error');
+        expect(await readFile(intentPath, 'utf8')).toContain('unlock.json');
       } finally {
         await daemon.stop();
       }

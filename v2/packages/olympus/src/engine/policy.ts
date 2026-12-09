@@ -2,16 +2,36 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   type ApprovedLimitRaises,
   type LimitName,
   OWNER_TAP_TO_RAISE_LIMITS,
 } from '@olympus/memory-core';
-import type { EnginePolicy, PolicyReader, SecureSendMode } from '../contracts.ts';
+import {
+  EngineApiError,
+  type EnginePolicy,
+  type PolicyReader,
+  type SecureSendMode,
+} from '../contracts.ts';
 
 const OWNER_FILE_MODE = 0o600; // number-ok: POSIX owner-only file mode
 const OWNER_DIR_MODE = 0o700; // number-ok: POSIX owner-only directory mode
+
+export const SETTINGS_INTENT_FILE = 'settings-intent.json';
+
+const KNOWN_SETTING_HOLDERS = new Set<string>(['policy.json', 'limits.yaml', 'unlock.json']);
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+interface IntentHolderEntry {
+  readonly file: string;
+  readonly previous_b64: string | null;
+}
+
+interface SettingsIntentRecord {
+  readonly version: 1;
+  readonly holders: readonly IntentHolderEntry[];
+}
 
 export interface PolicyPatch {
   readonly policy_prompt?: string;
@@ -32,7 +52,7 @@ export type PolicyStep<R> =
       readonly write: true;
       readonly patch: PolicyPatch;
       readonly companionWrites?: readonly HolderWrite[];
-      readonly afterWrite?: (next: EnginePolicy) => Promise<void> | void;
+      readonly commit?: (writes: readonly HolderWrite[]) => Promise<void>;
       readonly result: R;
     };
 
@@ -40,6 +60,19 @@ export interface PolicyStore extends PolicyReader {
   readonly filePath: string;
   /** Runs a decision and its guarded write as one serialized step (Wall 2). */
   transact<R>(fn: (current: EnginePolicy) => Promise<PolicyStep<R>> | PolicyStep<R>): Promise<R>;
+}
+
+async function syncDir(dir: string): Promise<void> {
+  try {
+    const dirHandle = await open(dir, 'r');
+    try {
+      await dirHandle.sync();
+    } finally {
+      await dirHandle.close();
+    }
+  } catch {
+    // Platforms disallowing directory fsync still guarantee file data + atomic rename.
+  }
 }
 
 /** Crash-safe write: sibling temp file, fsync file, atomic rename, best-effort dir fsync. */
@@ -63,16 +96,7 @@ export async function writeFileAtomic(
     await unlink(tmpPath).catch(() => {});
     throw err;
   }
-  try {
-    const dirHandle = await open(dir, 'r');
-    try {
-      await dirHandle.sync();
-    } finally {
-      await dirHandle.close();
-    }
-  } catch {
-    // Platforms disallowing directory fsync still guarantee file data + atomic rename.
-  }
+  await syncDir(dir);
 }
 
 async function readFileOrNull(filePath: string): Promise<Buffer | null> {
@@ -84,39 +108,223 @@ async function readFileOrNull(filePath: string): Promise<Buffer | null> {
   }
 }
 
+async function unlinkIfExists(filePath: string): Promise<void> {
+  try {
+    await unlink(filePath);
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+  }
+}
+
 async function restoreFile(filePath: string, previous: Buffer | null): Promise<void> {
   if (previous === null) {
-    await unlink(filePath).catch((err) => {
-      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
-    });
+    await unlinkIfExists(filePath);
     return;
   }
   await writeFileAtomic(filePath, previous);
 }
 
-/** Replaces multiple holder files all-or-nothing, restoring earlier holders from kept bytes on failure. */
-export async function commitHolderWrites(
-  writes: readonly HolderWrite[],
-  finalize?: () => Promise<void>,
-): Promise<void> {
-  const snapshots: Array<{ readonly filePath: string; readonly previous: Buffer | null }> = [];
-  for (const w of writes) {
-    snapshots.push({ filePath: w.filePath, previous: await readFileOrNull(w.filePath) });
+function holderFileName(dataDir: string, filePath: string): string {
+  const name = basename(filePath);
+  if (!KNOWN_SETTING_HOLDERS.has(name) || join(dataDir, name) !== filePath) {
+    throw new EngineApiError('internal_error', `Unexpected settings holder path: ${name}`);
   }
-  const written: Array<{ readonly filePath: string; readonly previous: Buffer | null }> = [];
+  return name;
+}
+
+function damagedIntent(filePath: string, reason: string, cause?: unknown): Error {
+  return new Error(
+    `Damaged settings intent file ${filePath}: ${reason}. Repair or restore the settings files before starting the engine.`,
+    cause !== undefined ? { cause } : undefined,
+  );
+}
+
+function parseIntentRecord(raw: unknown, filePath: string): SettingsIntentRecord {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw damagedIntent(filePath, 'expected a JSON object');
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (key !== 'version' && key !== 'holders') {
+      throw damagedIntent(filePath, `unexpected field "${key}"`);
+    }
+  }
+  if (obj.version !== 1) {
+    throw damagedIntent(filePath, `unsupported or missing version (${String(obj.version)})`);
+  }
+  if (!Array.isArray(obj.holders) || obj.holders.length === 0) {
+    throw damagedIntent(filePath, 'missing or empty "holders"');
+  }
+  const seen = new Set<string>();
+  const holders: IntentHolderEntry[] = [];
+  for (const entry of obj.holders) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw damagedIntent(filePath, 'invalid holder entry');
+    }
+    const item = entry as Record<string, unknown>;
+    for (const key of Object.keys(item)) {
+      if (key !== 'file' && key !== 'previous_b64') {
+        throw damagedIntent(filePath, `unexpected holder field "${key}"`);
+      }
+    }
+    if (typeof item.file !== 'string' || !KNOWN_SETTING_HOLDERS.has(item.file)) {
+      throw damagedIntent(filePath, `unknown holder "${String(item.file)}"`);
+    }
+    if (seen.has(item.file)) {
+      throw damagedIntent(filePath, `duplicate holder "${item.file}"`);
+    }
+    if (
+      item.previous_b64 !== null &&
+      (typeof item.previous_b64 !== 'string' || !BASE64_RE.test(item.previous_b64))
+    ) {
+      throw damagedIntent(filePath, `invalid previous_b64 for "${item.file}"`);
+    }
+    seen.add(item.file);
+    holders.push({ file: item.file, previous_b64: item.previous_b64 });
+  }
+  return { version: 1, holders };
+}
+
+/** Restores any interrupted or unrecovered multi-holder settings write before daemon start loads holders. */
+export async function recoverPendingSettingsWrites(dataDir: string): Promise<boolean> {
+  const intentPath = join(dataDir, SETTINGS_INTENT_FILE);
+  let rawText: string | null = null;
+  try {
+    rawText = await readFile(intentPath, 'utf8');
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
+      throw damagedIntent(intentPath, err instanceof Error ? err.message : String(err), err);
+    }
+  }
+  if (rawText === null) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw damagedIntent(intentPath, 'invalid JSON', err);
+  }
+  const record = parseIntentRecord(parsed, intentPath);
+  for (const entry of record.holders) {
+    const targetPath = join(dataDir, entry.file);
+    const previous = entry.previous_b64 === null ? null : Buffer.from(entry.previous_b64, 'base64');
+    await restoreFile(targetPath, previous);
+  }
+  await syncDir(dataDir);
+  await unlinkIfExists(intentPath);
+  await syncDir(dataDir);
+  return true;
+}
+
+/**
+ * Replaces one or more settings holder files atomically with crash recovery.
+ * For multiple holders, durably saves the before-bytes in `settings-intent.json` before touching
+ * any holder and unlinks it only after every holder is replaced (or cleanly rolled back).
+ */
+export async function commitHolderWrites(
+  dataDir: string,
+  writes: readonly HolderWrite[],
+): Promise<void> {
+  if (writes.length === 0) return;
+  const intentPath = join(dataDir, SETTINGS_INTENT_FILE);
+  if ((await readFileOrNull(intentPath)) !== null) {
+    throw new EngineApiError(
+      'internal_error',
+      'Previous settings change is pending recovery on restart',
+      { recovery_pending: true },
+    );
+  }
+  if (writes.length === 1) {
+    await writeFileAtomic(writes[0]!.filePath, writes[0]!.content);
+    return;
+  }
+  const seen = new Set<string>();
+  const snapshots: Array<{
+    readonly file: string;
+    readonly filePath: string;
+    readonly previous: Buffer | null;
+  }> = [];
+  for (const w of writes) {
+    const file = holderFileName(dataDir, w.filePath);
+    if (seen.has(file)) {
+      throw new EngineApiError('internal_error', `Duplicate settings holder: ${file}`);
+    }
+    seen.add(file);
+    snapshots.push({ file, filePath: w.filePath, previous: await readFileOrNull(w.filePath) });
+  }
+  const intent: SettingsIntentRecord = {
+    version: 1,
+    holders: snapshots.map((s) => ({
+      file: s.file,
+      previous_b64: s.previous === null ? null : s.previous.toString('base64'),
+    })),
+  };
+  await writeFileAtomic(intentPath, `${JSON.stringify(intent, null, 2)}\n`);
+
+  const written: Array<{
+    readonly file: string;
+    readonly filePath: string;
+    readonly previous: Buffer | null;
+  }> = [];
   try {
     for (let i = 0; i < writes.length; i += 1) {
       const w = writes[i]!;
       await writeFileAtomic(w.filePath, w.content);
       written.push(snapshots[i]!);
     }
-    if (finalize) await finalize();
-  } catch (err) {
+  } catch (writeErr) {
+    const restoreErrors: unknown[] = [];
     for (let i = written.length - 1; i >= 0; i -= 1) {
       const s = written[i]!;
-      await restoreFile(s.filePath, s.previous).catch(() => {});
+      try {
+        await restoreFile(s.filePath, s.previous);
+      } catch (restoreErr) {
+        restoreErrors.push(restoreErr);
+      }
     }
-    throw err;
+    if (restoreErrors.length > 0) {
+      throw new EngineApiError(
+        'internal_error',
+        'Failed to save settings; recovery will complete on restart',
+        { recovery_pending: true },
+        {
+          cause: new AggregateError(
+            [writeErr, ...restoreErrors],
+            'Multi-holder write and rollback failed',
+          ),
+        },
+      );
+    }
+    try {
+      await unlinkIfExists(intentPath);
+      await syncDir(dataDir);
+    } catch (cleanupErr) {
+      throw new EngineApiError(
+        'internal_error',
+        'Failed to save settings; recovery will complete on restart',
+        { recovery_pending: true },
+        {
+          cause: new AggregateError(
+            [writeErr, cleanupErr],
+            'Multi-holder write failed and intent cleanup failed',
+          ),
+        },
+      );
+    }
+    throw new EngineApiError('internal_error', 'Failed to save settings', undefined, {
+      cause: writeErr,
+    });
+  }
+
+  try {
+    await unlinkIfExists(intentPath);
+    await syncDir(dataDir);
+  } catch (cleanupErr) {
+    throw new EngineApiError(
+      'internal_error',
+      'Failed to finalize settings; recovery will complete on restart',
+      { recovery_pending: true },
+      { cause: cleanupErr },
+    );
   }
 }
 
@@ -271,14 +479,11 @@ export async function createPolicyStore(
           ...(step.companionWrites ?? []),
           { filePath, content: `${JSON.stringify(next, null, 2)}\n` },
         ];
-        await commitHolderWrites(
-          writes,
-          step.afterWrite
-            ? async () => {
-                await step.afterWrite!(next);
-              }
-            : undefined,
-        );
+        if (step.commit) {
+          await step.commit(writes);
+        } else {
+          await commitHolderWrites(dataDir, writes);
+        }
         current = next;
         return step.result;
       }),

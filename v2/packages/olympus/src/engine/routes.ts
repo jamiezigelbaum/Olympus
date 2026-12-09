@@ -480,6 +480,9 @@ export function createEngineRouter(
         };
       }
       if (err instanceof EngineApiError) {
+        if (err.code === 'internal_error') {
+          console.error('[olympus-engine] internal error:', err);
+        }
         return errorResponse(err.code, err.message, err.detail);
       }
       console.error('[olympus-engine] unexpected request error:', err);

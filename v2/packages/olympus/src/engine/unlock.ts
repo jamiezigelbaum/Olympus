@@ -2,7 +2,7 @@
 // fresh-touch, durable single-use links, and terminal reset (Plan 11.11, freeze review C.4, Wall 2).
 
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
-import { readFile, rm } from 'node:fs/promises';
+import { readFile, unlink } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { type Schema, Validator } from '@cfworker/json-schema';
@@ -17,7 +17,7 @@ import type {
   UnlockSessionResponse,
   UnlockStatusResponse,
 } from './api-types.ts';
-import { writeFileAtomic } from './policy.ts';
+import { commitHolderWrites, type HolderWrite } from './policy.ts';
 
 const ENTROPY_BYTES = 32; // number-ok: 256-bit challenge/session/link entropy
 const SCRYPT_CFG = { saltBytes: 16, keyBytes: 64, N: 16_384, r: 8, p: 1 } as const; // number-ok: RFC 7914 scrypt parameters
@@ -185,6 +185,10 @@ export interface UnlockManager {
     sessionCookie: string | null,
   ): Promise<{ readonly response: RedeemOneTimeLinkResponse; readonly renewed: boolean }>;
   revokeSession(sessionCookie: string | null, all?: boolean): Promise<boolean>;
+  withSessionRenewalWrite<T>(
+    sessionCookie: string | null,
+    fn: (renewalWrite: HolderWrite | null) => Promise<T>,
+  ): Promise<{ readonly value: T; readonly renewed: boolean }>;
 }
 
 const NON_EMPTY_STR: Schema = { type: 'string', minLength: 1, pattern: '\\S' };
@@ -371,7 +375,9 @@ export async function createUnlockManager(opts: {
     return next;
   };
   const persistState = async (next: DiskState): Promise<void> => {
-    await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+    await commitHolderWrites(opts.dataDir, [
+      { filePath, content: `${JSON.stringify(next, null, 2)}\n` },
+    ]);
     state = next;
   };
   const claimed = (): boolean => state.passkeys.length > 0 || state.phrase !== null;
@@ -737,6 +743,20 @@ export async function createUnlockManager(opts: {
         await persistState({ ...state, sessions: live.filter((_, i) => i !== idx) });
         return true;
       }),
+    withSessionRenewalWrite: <T>(
+      cookie: string | null,
+      fn: (renewalWrite: HolderWrite | null) => Promise<T>,
+    ): Promise<{ readonly value: T; readonly renewed: boolean }> =>
+      serialize(async () => {
+        const chk = evaluateSession(cookie, true);
+        if (!chk.renewed) {
+          return { value: await fn(null), renewed: false };
+        }
+        const nextState: DiskState = { ...state, sessions: chk.nextSessions };
+        const value = await fn({ filePath, content: `${JSON.stringify(nextState, null, 2)}\n` });
+        state = nextState;
+        return { value, renewed: true };
+      }),
   };
 }
 
@@ -759,7 +779,11 @@ export async function resetEngineUnlock(dataDir: string): Promise<{
       prev = null;
     }
   }
-  await rm(filePath, { force: true });
+  try {
+    await unlink(filePath);
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+  }
   return {
     cleared_passkeys: Array.isArray(prev?.passkeys) ? prev.passkeys.length : 0,
     cleared_phrase: Boolean(prev?.phrase),
