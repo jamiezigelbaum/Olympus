@@ -375,6 +375,18 @@ const METADATA_METHOD_SPECS: Record<ScopedStoreMethodName, MetadataMethodSpec> =
     },
     callWithForged: (store, forged) => store.getCoverageStats(forged),
   },
+
+  getCoverageStatsForItems: {
+    async verify({ store, fx, meta, priv }) {
+      const [rMeta, rPriv] = await Promise.all([
+        store.getCoverageStatsForItems(meta, fx.allItemIds),
+        store.getCoverageStatsForItems(priv, fx.allItemIds),
+      ]);
+      assertNoContentMarkers(rMeta, fx.allContentMarkers, 'getCoverageStatsForItems');
+      expectByteIdentical(rMeta, rPriv);
+    },
+    callWithForged: (store, forged, fx) => store.getCoverageStatsForItems(forged, [fx.privDocId]),
+  },
 };
 
 export function registerStoreMetadataScopeConformance(helpers: StoreCoreHelpers): void {
