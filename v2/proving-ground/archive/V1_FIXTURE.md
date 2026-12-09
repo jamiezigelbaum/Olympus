@@ -87,3 +87,35 @@ Every source (and `archive.imports`'s `email` family) contains these exact `prov
 | Archive-migrated X bookmarks | `800000000000000000`–`800000000000000002` (`x.bookmarks`) | Low-domain store, `sync_run_id = 'run-x-archive'` (`x_bookmarks_archive`) | `saved_at_estimated = 1` |
 | Voice transcripts | `wa-dm-voice`, `wa-dm-voice-pt-long`, `wa-dm-voice-self` (`V1_WA_SOURCE`), `tg-voice-1` (`telegram`) | Low-domain store, audio MIME + transcript text chunk + spoken WAVs | Transcript preserved without re-transcription |
 | Photo & scan OCR text | `photo-kayak`, `photo-receipt`, `photo-lab` (`dropbox`), `lf-scan-pdf` (`local.files`) | `chunks.media_path`, `media_sha256`, `media_judgments`, `file-extraction-jobs.sqlite` | OCR text, `media-cache` refs, and vectors preserved |
+
+## Composing L8 class fixtures
+
+Import the following functions from `v1-writer.ts`. SQLite writers take a file
+path and an object keyed by table name, with arrays of rows keyed by v1 column
+name. They create parent directories, use the same schemas as the full archive
+generator, and append the supplied rows in a transaction. Omitted columns use
+the schema defaults. A new store needs a `sync_runs` row before the items
+that reference it. Use `V1_DOMAINS`, `V1_TRUST`, `V1_TIERS`, and
+`V1_SNIFFER_TIERS` from `v1-names.ts` for the different on-disk vocabularies.
+
+| Function | L8 shape |
+|---|---|
+| `writeV1Store` | `sources/<id>/<slot>/stores/[<family>.]<domain>.sqlite` and legacy files such as `archive-chat-connector-store.sqlite` and `whatsapp-live/connector-store.db`. Set account, item, trust, and copy text independently. Supply transcript/OCR chunks, sync runs, embedding models, vectors, digests, and media judgments. |
+| `writeV1Ledger` | `<store-stem>.tier-ledger.sqlite` with classification, target and stored tiers, pending flags, current and superseded copies, overrides, and write intents. Pass malformed JSON as a string to exercise unreadable records. |
+| `writeV1Sniffer` | `<store-stem>.tier-sniffer.sqlite` with excerpt verdicts and versioned windows. Compute subject keys and content hashes with `subjectKey` and `sha256Hex` from `formats.ts`. |
+| `writeV1SecretLocations` | `<store-stem>.secret-locations.sqlite` with independent Secret location marks, including both values of `names_releasable`. |
+| `writeV1Extraction` | `file-extraction-jobs.sqlite` with per-account jobs, failure reasons, and artifacts linked by corpus and local item ID. |
+| `writeV1People` | `people-index.sqlite` with people, identities, contact cards, and corpus-scoped corrections. |
+| `writeV1XReconcile` | `sources/x.bookmarks/<slot>/raw/x-reconcile.sqlite` with per-account folder names and snapshots. |
+| `writeV1WalSnapshot` | A store with checkpointed rows plus a separate uncheckpointed `-wal` and no `-shm`, for testing the reader's staging folder. |
+| `writeV1OwnerConfig` | `tier-rules.json`, `privacy.json`, `mail-source-scopes.json`, or L8's `chat-floors.json` compatibility input. It writes the document as supplied, including duplicate matches with different rule IDs. |
+| `writeV1Root` | Real directories and directory symlinks. Use a made-up home with `.local/share/openclaw/olympus`, sibling `.olympus` and `.config/olympus`, or `.local/share/olympus/whatsapp-live` to exercise discovery. |
+| `writeV1NamedFile` | A named sentinel, or supplied synthetic bytes, for excluded sign-in/session filenames and name-only path probes. |
+| `readV1FixtureRows` | Read-only table inspection for fixture tests. For WAL readback, open a disposable copy of the database and WAL together so SQLite can create its shared-memory file there. |
+
+Use the same account, provider, conversation, and item ID on related rows. For
+a collision test, change the account and keep the provider item ID. Derive a
+fresh subject key for the colliding account. To make L8 discover a sidecar under
+a different domain, write that domain's store too. For a legacy `.db` store,
+append the sidecar suffix to the whole filename, as in
+`connector-store.db.tier-ledger.sqlite`.

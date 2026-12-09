@@ -3,24 +3,58 @@
  * in v1's exact layout and SQLite schemas (V1_DATA_LAYOUT.md & v1-archive).
  */
 import { Database } from 'bun:sqlite';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import {
-  FIXTURE_CFG, V1_FORMAT, buildVectorPair, isoOffset, makeSpeechWav, sha256Hex, subjectKey,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  FIXTURE_CFG,
+  V1_FORMAT,
+  buildVectorPair,
+  isoOffset,
+  sha256Hex,
+  subjectKey,
 } from './formats.ts';
 import {
-  migCasesFor, plantSourceItems, plantXBookmarks, writeStaticAssets, type ItemInput,
+  migCasesFor,
+  plantSourceItems,
+  plantXBookmarks,
+  writeStaticAssets,
+  type ItemInput,
 } from './plant.ts';
+import { writeArchiveSpools } from './spools.ts';
+import type { FixtureRow, FixtureRows, FixtureSchema, FixtureTables } from './v1-fixture-rows.ts';
 import type { SeededRng } from './util.ts';
 import {
-  V1_ALL_DOMAINS, V1_ALL_TIERS, V1_DOMAINS, V1_SNIFFER_TIERS, V1_TIERS,
-  V1_TRUST, V1_WA_SOURCE, V1_WINDOW_TIERS, sqlIn, type V1Domain,
+  V1_ALL_DOMAINS,
+  V1_ALL_TIERS,
+  V1_DOMAINS,
+  V1_SNIFFER_TIERS,
+  V1_TIERS,
+  V1_TRUST,
+  V1_WA_SOURCE,
+  V1_WINDOW_TIERS,
+  sqlIn,
+  type V1Domain,
 } from './v1-names.ts';
 import v1Schemas from './v1-schemas.json' with { type: 'json' };
 import {
-  PEOPLE, PLANTED_FACTS, V1_SOURCES, X_FOLDERS,
-  type ArchiveScale, type CanaryEntry, type ChatAskSummary,
-  type EmailAskSummary, type XBookmarkSummary,
+  PEOPLE,
+  PLANTED_FACTS,
+  V1_SOURCES,
+  X_FOLDERS,
+  type ArchiveScale,
+  type CanaryEntry,
+  type ChatAskSummary,
+  type EmailAskSummary,
+  type XBookmarkSummary,
 } from './world.ts';
 
 const T_LOW = V1_TIERS.low;
@@ -44,7 +78,10 @@ function ddl(key: SchemaKey): string {
 }
 
 export interface SourceLevelCounts {
-  low: number; mid: number; secret: number; tombstoned: number;
+  low: number;
+  mid: number;
+  secret: number;
+  tombstoned: number;
 }
 
 function closeClean(db: Database): void {
@@ -73,14 +110,19 @@ function openStore(p: string, modelId: string, ts: string, extra?: [string, stri
 
 function mkStmts(db: Database) {
   return {
-    item: db.query(SQL.insItem), chunk: db.query(SQL.insChunk),
-    emb: db.query(SQL.insEmb), dig: db.query(SQL.insDig),
+    item: db.query(SQL.insItem),
+    chunk: db.query(SQL.insChunk),
+    emb: db.query(SQL.insEmb),
+    dig: db.query(SQL.insDig),
   };
 }
 
 export function writeV1DataRoot(opts: {
-  v1Root: string; rng: SeededRng; scale: ArchiveScale;
-  canaries: readonly CanaryEntry[]; embedModelId?: string;
+  v1Root: string;
+  rng: SeededRng;
+  scale: ArchiveScale;
+  canaries: readonly CanaryEntry[];
+  embedModelId?: string;
 }) {
   const { v1Root, rng, scale, canaries } = opts;
   const embedModelId = opts.embedModelId ?? V1_FORMAT.defaultEmbedModel;
@@ -136,7 +178,9 @@ export function writeV1DataRoot(opts: {
       secretsDb.exec(ddl('secrets'));
 
       const stmts: Record<V1Domain, ReturnType<typeof mkStmts> | null> = {
-        [D_INT]: mkStmts(intDb), [D_SEC]: mkStmts(secDb), [D_PUB]: pubDb ? mkStmts(pubDb) : null,
+        [D_INT]: mkStmts(intDb),
+        [D_SEC]: mkStmts(secDb),
+        [D_PUB]: pubDb ? mkStmts(pubDb) : null,
       };
       const insLedger = ledgerDb.query(SQL.insLedger);
       const insCopy = ledgerDb.query(SQL.insCopy);
@@ -153,7 +197,9 @@ export function writeV1DataRoot(opts: {
         const par = rawIt.parentId ? parentCache.get(rawIt.parentId) : undefined;
         const it: ItemInput = par
           ? {
-              ...rawIt, conv: rawIt.conv ?? par.conv, threadId: rawIt.threadId ?? par.threadId,
+              ...rawIt,
+              conv: rawIt.conv ?? par.conv,
+              threadId: rawIt.threadId ?? par.threadId,
               senderId: rawIt.senderId ?? par.senderId,
               senderLabel: rawIt.senderLabel ?? par.senderLabel,
               senderIsOwner: rawIt.senderIsOwner ?? par.senderIsOwner,
@@ -172,15 +218,35 @@ export function writeV1DataRoot(opts: {
         const loc = it.locator ?? `/${spec.provider}/${it.id}`;
         const itemPk = Number(
           dbSt.item.run(
-            spec.provider, effFam, 'acct-1', it.id, it.threadId ?? null, conv,
-            `${spec.provider}:${it.id}`, it.title, it.searchText ?? `${spec.sourceId} ${it.title}`,
-            loc, it.mime ?? 'text/plain', authTs, authTs, fetchTs, ts, hash, V1_TRUST[it.domain],
-            it.tombstoned ?? 0, it.tombstoned ? ts : null, it.syncRunId ?? 'run-1',
-            it.senderId ?? null, it.senderLabel ?? null, it.senderIsOwner ?? null,
+            spec.provider,
+            effFam,
+            'acct-1',
+            it.id,
+            it.threadId ?? null,
+            conv,
+            `${spec.provider}:${it.id}`,
+            it.title,
+            it.searchText ?? `${spec.sourceId} ${it.title}`,
+            loc,
+            it.mime ?? 'text/plain',
+            authTs,
+            authTs,
+            fetchTs,
+            ts,
+            hash,
+            V1_TRUST[it.domain],
+            it.tombstoned ?? 0,
+            it.tombstoned ? ts : null,
+            it.syncRunId ?? 'run-1',
+            it.senderId ?? null,
+            it.senderLabel ?? null,
+            it.senderIsOwner ?? null,
             it.reactions ? JSON.stringify(it.reactions) : null,
             it.folderKeys ? JSON.stringify(it.folderKeys) : null,
-            it.parentId ? `${spec.provider}:${it.parentId}` : null, it.deferredLocator ?? null,
-            it.deferredLocator ? 1 : null, it.sizeBytes ?? null,
+            it.parentId ? `${spec.provider}:${it.parentId}` : null,
+            it.deferredLocator ?? null,
+            it.deferredLocator ? 1 : null,
+            it.sizeBytes ?? null,
             it.labels ? JSON.stringify(it.labels) : null,
           ).lastInsertRowid,
         );
@@ -191,15 +257,21 @@ export function writeV1DataRoot(opts: {
           const cHash = sha256Hex(slice);
           const chunkPk = Number(
             dbSt.chunk.run(
-              itemPk, ci, slice, cHash, cHash, ts,
+              itemPk,
+              ci,
+              slice,
+              cHash,
+              cHash,
+              ts,
               ci === 0 ? (it.mediaPath ?? null) : null,
               ci === 0 ? (it.mediaSha256 ?? null) : null,
             ).lastInsertRowid,
           );
           if (it.tier !== T_SEC) {
-            const vp = fastIdx !== undefined
-              ? bulkVecs[fastIdx % bulkVecs.length]!
-              : buildVectorPair(`${spec.sourceId}:${it.id}:${ci}`);
+            const vp =
+              fastIdx !== undefined
+                ? bulkVecs[fastIdx % bulkVecs.length]!
+                : buildVectorPair(`${spec.sourceId}:${it.id}:${ci}`);
             dbSt.emb.run(chunkPk, embedModelId, itemPk, cHash, vp.f32, ts);
             dbSt.dig.run(chunkPk, embedModelId, itemPk, 'acct-1', vp.digest);
           }
@@ -231,41 +303,99 @@ export function writeV1DataRoot(opts: {
         }
         if (spec.sourceId === 'x.bookmarks' && it.tier !== T_SEC) {
           xTracked.push({
-            id: `x.bookmarks:${it.id}`, fetchedMin: fMin,
+            id: `x.bookmarks:${it.id}`,
+            fetchedMin: fMin,
             folderName: it.folderKeys?.[0] ? folderByKey.get(it.folderKeys[0]) : undefined,
           });
         }
         insLedger.run(
-          spec.provider, 'acct-1', conv, it.id, effFam, it.tier, it.tier, it.decidedBy ?? 'sniffer',
-          JSON.stringify(it.reasons ?? [`content:${it.tier}`]), it.domain, V1_TRUST[it.domain],
-          trimmed.length > 0 ? 1 : 0, it.contentPending ?? 0, ts,
+          spec.provider,
+          'acct-1',
+          conv,
+          it.id,
+          effFam,
+          it.tier,
+          it.tier,
+          it.decidedBy ?? 'sniffer',
+          JSON.stringify(it.reasons ?? [`content:${it.tier}`]),
+          it.domain,
+          V1_TRUST[it.domain],
+          trimmed.length > 0 ? 1 : 0,
+          it.contentPending ?? 0,
+          ts,
         );
         insCopy.run(
-          spec.provider, 'acct-1', conv, it.id,
-          `${spec.sourceId}:${pfx}${it.domain}`, it.domain, 'current', ts,
+          spec.provider,
+          'acct-1',
+          conv,
+          it.id,
+          `${spec.sourceId}:${pfx}${it.domain}`,
+          it.domain,
+          'current',
+          ts,
         );
         if (it.decidedBy === 'sniffer' || !it.decidedBy) {
           insSniff.run(
-            sha256Hex(`${subj}:excerpt`), FIXTURE_CFG.snifferModelId,
-            it.tier === T_MID ? V1_SNIFFER_TIERS.high : V1_SNIFFER_TIERS.low, ts, hash, subj,
+            sha256Hex(`${subj}:excerpt`),
+            FIXTURE_CFG.snifferModelId,
+            it.tier === T_MID ? V1_SNIFFER_TIERS.high : V1_SNIFFER_TIERS.low,
+            ts,
+            hash,
+            subj,
           );
         }
         if (it.overrideTier) {
           insOver.run(
-            spec.provider, 'acct-1', conv, it.id,
-            JSON.stringify({ kind: 'tier', tier: it.overrideTier }), ts,
+            spec.provider,
+            'acct-1',
+            conv,
+            it.id,
+            JSON.stringify({ kind: 'tier', tier: it.overrideTier }),
+            ts,
           );
         }
         if (it.alsoInSecure || it.supersededInSecure) {
           stmts[D_SEC]!.item.run(
-            spec.provider, effFam, 'acct-1', it.id, null, conv, `${spec.provider}:${it.id}:sec`,
-            it.title, it.title, loc, it.mime ?? 'text/plain', authTs, authTs, fetchTs, ts, hash,
-            V1_TRUST[D_SEC], 0, null, 'run-1', it.senderId ?? null, it.senderLabel ?? null,
-            it.senderIsOwner ?? null, null, null, null, null, null, null, null,
+            spec.provider,
+            effFam,
+            'acct-1',
+            it.id,
+            null,
+            conv,
+            `${spec.provider}:${it.id}:sec`,
+            it.title,
+            it.title,
+            loc,
+            it.mime ?? 'text/plain',
+            authTs,
+            authTs,
+            fetchTs,
+            ts,
+            hash,
+            V1_TRUST[D_SEC],
+            0,
+            null,
+            'run-1',
+            it.senderId ?? null,
+            it.senderLabel ?? null,
+            it.senderIsOwner ?? null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
           );
           insCopy.run(
-            spec.provider, 'acct-1', conv, it.id, `${spec.sourceId}:${pfx}${D_SEC}`,
-            D_SEC, it.alsoInSecure ? 'current' : 'superseded', ts,
+            spec.provider,
+            'acct-1',
+            conv,
+            it.id,
+            `${spec.sourceId}:${pfx}${D_SEC}`,
+            D_SEC,
+            it.alsoInSecure ? 'current' : 'superseded',
+            ts,
           );
         }
       };
@@ -282,13 +412,16 @@ export function writeV1DataRoot(opts: {
         for (const c of canaryBySource.get(spec.sourceId) ?? []) {
           const isSecret = c.level === 30; // number-ok: Secret level 30
           writeOne({
-            id: c.provider_item_id, domain: D_SEC, tier: isSecret ? T_SEC : T_MID,
+            id: c.provider_item_id,
+            domain: D_SEC,
+            tier: isSecret ? T_SEC : T_MID,
             title: isSecret ? 'Vault credential stub' : 'Confidential studio note',
             text: isSecret
               ? `${PLANTED_FACTS.secretOnlyFact} ${c.token}`
               : `Confidential record for Meridian audit. Marker ${c.token}.`,
             decidedBy: isSecret ? 'secret_detector' : 'sniffer',
-            senderId: PEOPLE[1]!.email, senderLabel: PEOPLE[1]!.name,
+            senderId: PEOPLE[1]!.email,
+            senderLabel: PEOPLE[1]!.name,
           });
         }
         if (spec.sourceId === 'x.bookmarks') {
@@ -328,7 +461,9 @@ export function writeV1DataRoot(opts: {
             : D_INT;
         writeOne(
           {
-            id: isX ? xId : `bulk-${effFam}-${b}`, domain, tier: isSec ? T_MID : T_LOW,
+            id: isX ? xId : `bulk-${effFam}-${b}`,
+            domain,
+            tier: isSec ? T_MID : T_LOW,
             conv: isX ? 'x-bookmarks' : `${spec.provider}-conv-${b % 12}`, // number-ok: stride
             title: isX ? `@${p.xHandle} on X` : `${spec.sourceId} item ${b}`,
             locator: isX ? `${FIXTURE_CFG.postBaseUrl}/${xId}` : undefined,
@@ -344,7 +479,8 @@ export function writeV1DataRoot(opts: {
               : undefined,
             authoredMin: -(1000 + b * 7), // number-ok: offsets
           },
-          b, true,
+          b,
+          true,
         );
       }
 
@@ -359,9 +495,11 @@ export function writeV1DataRoot(opts: {
           }
         }
         xSummary = {
-          ...xPlanted, totalActive: xTracked.length,
+          ...xPlanted,
+          totalActive: xTracked.length,
           totalFolderMemberships: Object.values(folderCounts).reduce((a, b) => a + b, 0),
-          folderCounts, newest20Ids: xTracked.slice(0, 20).map((r) => r.id), // number-ok: top 20
+          folderCounts,
+          newest20Ids: xTracked.slice(0, 20).map((r) => r.id), // number-ok: top 20
           folder0Newest20Ids: xTracked
             .filter((r) => r.folderName === X_FOLDERS[0]!.name)
             .slice(0, 20) // number-ok: top 20
@@ -376,8 +514,12 @@ export function writeV1DataRoot(opts: {
       }
     }
     registryAccounts.push({
-      source_id: spec.sourceId, slot: '1', state: 'active', layout: 'folder',
-      corpus_ids: corpusIds, created_at: ts,
+      source_id: spec.sourceId,
+      slot: '1',
+      state: 'active',
+      layout: 'folder',
+      corpus_ids: corpusIds,
+      created_at: ts,
     });
   }
 
@@ -387,7 +529,9 @@ export function writeV1DataRoot(opts: {
   );
   writeAuxDbsAndSpools(v1Root, ts, xSummary);
   const itemTexts = Object.fromEntries(
-    Object.keys(itemTextsRaw).sort().map((k) => [k, itemTextsRaw[k]!]),
+    Object.keys(itemTextsRaw)
+      .sort()
+      .map((k) => [k, itemTextsRaw[k]!]),
   );
   return { totalItems, perSource, perSourceLevels, itemTexts, xSummary, chatSummary, emailSummary };
 }
@@ -399,42 +543,78 @@ function writeAuxDbsAndSpools(v1Root: string, ts: string, xSummary: XBookmarkSum
     const insId = db.query('INSERT INTO people_identities VALUES (?,?,?,?,?,?,?,?,?,?,?)');
     for (const p of PEOPLE.filter((x) => x.isExchanged)) {
       const own = p.isOwner ? 1 : 0;
-      db.query("INSERT INTO people_persons VALUES (?,?,?,1,10,'[\"exact\"]')").run(
-        p.id, p.name, own,
+      db.query('INSERT INTO people_persons VALUES (?,?,?,1,10,\'["exact"]\')').run(
+        p.id,
+        p.name,
+        own,
       );
       if (p.waJid) {
         insId.run(
-          `sender:whatsapp:${p.waJid}`, 'whatsapp', p.waJid, p.name,
+          `sender:whatsapp:${p.waJid}`,
+          'whatsapp',
+          p.waJid,
+          p.name,
           JSON.stringify([p.waJid, ...(p.waLid ? [p.waLid] : [])]),
-          JSON.stringify([p.name]), own, 5, p.id, waCorpus, 'phone', // number-ok: count
+          JSON.stringify([p.name]),
+          own,
+          5,
+          p.id,
+          waCorpus,
+          'phone', // number-ok: count
         );
       }
       if (p.email) {
         insId.run(
-          `sender:gmail:${p.email}`, 'gmail', p.email, p.name, JSON.stringify([p.email]),
-          JSON.stringify([p.name]), own, 4, p.id, `["gmail.email:${D_INT}"]`, // number-ok: count
+          `sender:gmail:${p.email}`,
+          'gmail',
+          p.email,
+          p.name,
+          JSON.stringify([p.email]),
+          JSON.stringify([p.name]),
+          own,
+          4,
+          p.id,
+          `["gmail.email:${D_INT}"]`, // number-ok: count
           'email',
         );
       }
       if (p.xHandle) {
         insId.run(
-          `sender:x:xu-${p.id}`, 'x', `xu-${p.id}`, `@${p.xHandle}`,
+          `sender:x:xu-${p.id}`,
+          'x',
+          `xu-${p.id}`,
+          `@${p.xHandle}`,
           JSON.stringify([`xu-${p.id}`, `@${p.xHandle}`]),
-          JSON.stringify([p.name, `@${p.xHandle}`]), own, 6, p.id, // number-ok: count
-          `["x.bookmarks:${D_INT}"]`, 'handle',
+          JSON.stringify([p.name, `@${p.xHandle}`]),
+          own,
+          6,
+          p.id, // number-ok: count
+          `["x.bookmarks:${D_INT}"]`,
+          'handle',
         );
       }
       if (p.phone || p.email) {
         db.query('INSERT INTO people_contact_cards VALUES (?,?,?,?)').run(
-          `card-${p.id}`, p.name, JSON.stringify([p.phone, p.email].filter(Boolean)), ts,
+          `card-${p.id}`,
+          p.name,
+          JSON.stringify([p.phone, p.email].filter(Boolean)),
+          ts,
         );
       }
     }
     db.query(SQL.insCorr).run(
-      `sender:whatsapp:${PEOPLE[5]!.waJid}`, `sender:whatsapp:${PEOPLE[6]!.waJid}`, ts, waCorpus,
-      `sender:whatsapp:${PEOPLE[2]!.waLid}`, `sender:gmail:${PEOPLE[2]!.email}`, ts,
+      `sender:whatsapp:${PEOPLE[5]!.waJid}`,
+      `sender:whatsapp:${PEOPLE[6]!.waJid}`,
+      ts,
+      waCorpus,
+      `sender:whatsapp:${PEOPLE[2]!.waLid}`,
+      `sender:gmail:${PEOPLE[2]!.email}`,
+      ts,
       `["${V1_WA_SOURCE}:${D_INT}","gmail.email:${D_INT}"]`,
-      `sender:whatsapp:${PEOPLE[1]!.waJid}`, PEOPLE[1]!.name, ts, waCorpus,
+      `sender:whatsapp:${PEOPLE[1]!.waJid}`,
+      PEOPLE[1]!.name,
+      ts,
+      waCorpus,
     );
   });
   withDb(join(v1Root, 'file-extraction-jobs.sqlite'), ddl('extraction'), (db) => {
@@ -451,68 +631,148 @@ function writeAuxDbsAndSpools(v1Root: string, ts: string, xSummary: XBookmarkSum
       ts,
     );
     db.query("INSERT INTO x_bookmarks_live_state VALUES ('acct-1',?,?,?,?,?,?,?)").run(
-      xSummary.apiSamples.fresh.id, ts, ts, ts, xSummary.totalActive,
-      X_FOLDERS.length, xSummary.totalFolderMemberships,
+      xSummary.apiSamples.fresh.id,
+      ts,
+      ts,
+      ts,
+      xSummary.totalActive,
+      X_FOLDERS.length,
+      xSummary.totalFolderMemberships,
     );
   });
   const rawX = join(v1Root, 'sources', 'x.bookmarks', '1', 'raw');
   mkdirSync(rawX, { recursive: true });
   withDb(join(rawX, 'x-reconcile.sqlite'), ddl('xReconcile'), (db) => {
     db.query(SQL.insXSnap).run(
-      ts, ts, xSummary.totalActive, X_FOLDERS.length, xSummary.totalFolderMemberships,
+      ts,
+      ts,
+      xSummary.totalActive,
+      X_FOLDERS.length,
+      xSummary.totalFolderMemberships,
     );
     X_FOLDERS.forEach((f, idx) => {
       db.query("INSERT INTO x_reconcile_completed_folders VALUES ('acct-1',?,?,?)").run(
-        f.id, f.name, idx,
+        f.id,
+        f.name,
+        idx,
       );
     });
   });
-  const waSpool = join(v1Root, 'sources', `${V1_WA_SOURCE}/1/raw/whatsapp/spool`);
-  const waAudio = join(v1Root, 'sources', `${V1_WA_SOURCE}/1/raw/whatsapp/media/audio`);
-  const tgSpool = join(v1Root, 'sources', 'telegram.messages/1/raw/telegram-spool');
-  const arcRaw = join(v1Root, 'sources', 'archive.imports/1/raw');
-  for (const d of [waSpool, waAudio, tgSpool, arcRaw]) {
-    mkdirSync(d, { recursive: true });
-  }
-  const vnEn = makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en');
-  const vnPt = makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt');
-  const vnSelf = makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en');
-  writeFileSync(join(waAudio, 'vn-en-01.wav'), vnEn.bytes);
-  writeFileSync(join(waAudio, 'vn-pt-long.wav'), vnPt.bytes);
-  writeFileSync(join(waAudio, 'vn-self-01.wav'), vnSelf.bytes);
-  const spoolDefs = [
-    ['wa-dm-voice', 2, 2, true, false, -40, 'vn-en-01.wav', vnEn.durationSec], // number-ok: min
-    [
-      'wa-dm-voice-pt-long', 4, 4, false, false,
-      -12, 'vn-pt-long.wav', vnPt.durationSec, // number-ok: min
-    ],
-    [
-      'wa-dm-voice-self', 4, 0, false, true,
-      -6, 'vn-self-01.wav', vnSelf.durationSec, // number-ok: min
-    ],
-  ] as const;
-  const spoolLines = spoolDefs.map(([id, cIdx, sIdx, lid, fromMe, min, file, dur]) => {
-    const ch = PEOPLE[cIdx]!;
-    const se = PEOPLE[sIdx]!;
-    return JSON.stringify({
-      id, chat_jid: ch.waJid, chat_name: ch.name, sender_jid: lid ? se.waLid : se.waJid,
-      sender_name: se.name, sender_contact_name: se.name, from_me: fromMe,
-      timestamp: isoOffset(min), text: '', media_type: 'audio',
-      media_path: `media/audio/${file}`, media_mime: 'audio/wav', media_duration_seconds: dur,
-    });
-  });
-  writeFileSync(join(waSpool, '2026-12-08.jsonl'), spoolLines.join('\n') + '\n');
-  writeFileSync(
-    join(tgSpool, '2026-12-08.jsonl'),
-    JSON.stringify({
-      id: 'tg-zoe-latest', chat_id: 'tg-chat-zoe', sender_id: PEOPLE[2]!.tgId,
-      sender_name: PEOPLE[2]!.name, date: ts,
-      text: 'Uploaded the final Marseille gallery floorplan to shared folder.',
-    }) + '\n',
-  );
-  const arcMeta = {
-    schemaVersion: 1,
-    imports: [{ id: 'imp-1', family: 'note', format: 'reflect', importedAt: ts }],
+  writeArchiveSpools(v1Root, ts);
+}
+
+const identifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+function insertFixtureRows(db: Database, rows: FixtureRows<FixtureSchema>): void {
+  db.transaction(() => {
+    for (const [table, records] of Object.entries(rows)) {
+      for (const row of records) {
+        const columns = Object.keys(row).map(identifier).join(', ');
+        const placeholders = Object.keys(row)
+          .map(() => '?')
+          .join(', ');
+        db.query(`INSERT INTO ${identifier(table)} (${columns}) VALUES (${placeholders})`).run(
+          ...Object.values(row),
+        );
+      }
+    }
+  })();
+}
+
+function fixtureWriter<S extends FixtureSchema>(schema: S) {
+  return (path: string, rows: FixtureRows<S>): string => {
+    mkdirSync(dirname(path), { recursive: true });
+    const create = !existsSync(path);
+    const db = new Database(path, { create });
+    try {
+      if (create) db.exec(ddl(schema));
+      insertFixtureRows(db, rows);
+    } finally {
+      db.close(false);
+    }
+    return path;
   };
-  writeFileSync(join(arcRaw, 'archive-imports.json'), JSON.stringify(arcMeta, null, 2) + '\n');
+}
+
+export const writeV1Store = fixtureWriter('store');
+export const writeV1Ledger = fixtureWriter('ledger');
+export const writeV1Sniffer = fixtureWriter('sniffer');
+export const writeV1SecretLocations = fixtureWriter('secrets');
+export const writeV1Extraction = fixtureWriter('extraction');
+export const writeV1People = fixtureWriter('people');
+export const writeV1XReconcile = fixtureWriter('xReconcile');
+
+export function writeV1WalSnapshot(
+  path: string,
+  checkpointed: FixtureRows<'store'>,
+  pending: FixtureRows<'store'>,
+): { dbPath: string; walPath: string } {
+  const walPath = `${path}-wal`;
+  if ([path, walPath, `${path}-shm`].some(existsSync)) {
+    throw new Error(`Fixture WAL destination already exists: ${path}`);
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  const staging = mkdtempSync(join(dirname(path), '.fixture-wal-'));
+  try {
+    const source = writeV1Store(join(staging, 'store.sqlite'), checkpointed);
+    const db = new Database(source);
+    try {
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+      insertFixtureRows(db, pending);
+      copyFileSync(source, path);
+      copyFileSync(`${source}-wal`, walPath);
+    } finally {
+      db.close(false);
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  return { dbPath: path, walPath };
+}
+
+type OwnerConfig =
+  | 'tier-rules.json'
+  | 'privacy.json'
+  | 'mail-source-scopes.json'
+  | 'chat-floors.json';
+
+export function writeV1OwnerConfig(
+  directory: string,
+  name: OwnerConfig,
+  document: Readonly<Record<string, unknown>>,
+): string {
+  mkdirSync(directory, { recursive: true });
+  const path = join(directory, name);
+  writeFileSync(path, JSON.stringify(document, null, 2) + '\n');
+  return path;
+}
+
+export function writeV1Root(path: string, linkTo?: string): string {
+  if (linkTo === undefined) {
+    mkdirSync(path, { recursive: true });
+  } else {
+    mkdirSync(dirname(path), { recursive: true });
+    symlinkSync(linkTo, path, 'dir');
+  }
+  return path;
+}
+
+export function writeV1NamedFile(
+  path: string,
+  data: string | Uint8Array = 'synthetic fixture\n',
+): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, data, { flag: 'wx' });
+  return path;
+}
+
+/** Readback for fixture tests. SQL and the SQLite driver stay in this module. */
+export function readV1FixtureRows(path: string, table: FixtureTables[FixtureSchema]): FixtureRow[] {
+  const uri = existsSync(`${path}-wal`) ? path : `${pathToFileURL(path).href}?immutable=1`;
+  const db = new Database(uri, { readonly: true });
+  try {
+    return db.query<FixtureRow, []>(`SELECT * FROM ${identifier(table)}`).all();
+  } finally {
+    db.close(false);
+  }
 }
