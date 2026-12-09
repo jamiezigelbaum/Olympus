@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { makeTempDir } from '../../../testkit.ts';
 import { ENGINE_V1_ROUTES } from '../../../packages/olympus/src/engine/api-types.ts';
 import type { PracticeAsk, ToolName } from '../../archive/asks.ts';
-import { generateArchive } from '../../archive/generate.ts';
+import { generateTestArchive } from './archive-fixture.ts';
 import type { CanaryEntry } from '../../archive/world.ts';
-import { MILESTONE_TARGETS, type MilestoneRecord } from '../record.ts';
+import { MILESTONE_TARGETS, type MilestoneRecord, type TargetSpec } from '../record.ts';
 import { buildPracticeStub } from './practice-replies.ts';
 import { startStubEngine } from './stub-engine.ts';
 
 export const grader = join(import.meta.dir, '..');
+export const checkoutCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+  cwd: grader,
+  encoding: 'utf8',
+}).trim();
 export const runProgram = join(grader, 'run.ts');
 export const proxyProgram = join(grader, 'proxy.ts');
 export const millisecondsPerSecond = 1000; // number-ok: unit conversion
@@ -86,7 +91,10 @@ export async function readArchivePapers(archive: string): Promise<ArchivePapers>
 
 export async function makeRunFixture(archive: string | ArchivePapers) {
   const work = await makeTempDir('olympus-lh-run-');
-  const path = (name: string) => join(work.dir, name);
+  const runDir = join(work.dir, 'run');
+  await mkdir(runDir);
+  const path = (name: string) => join(runDir, name);
+  const runId = crypto.randomUUID();
   const papers = path('archive');
   await mkdir(papers);
   const documents = typeof archive === 'string' ? await readArchivePapers(archive) : archive;
@@ -159,6 +167,7 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
   // Keep the new door's wire names here. The brief specifies the contents,
   // but leaves the JSON field names and fixture evidence handoff to the lane.
   const config = {
+    run_id: runId,
     engine_url: engine.url.origin,
     token_file: tokenFile,
     secure_token_file: tokenFile,
@@ -207,6 +216,7 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
   };
   return {
     path,
+    runId,
     askDoc,
     manifest,
     canaryDoc,
@@ -283,9 +293,65 @@ export async function withArchive<T>(fn: (dir: string) => Promise<T>): Promise<T
   const work = await makeTempDir('olympus-lh-archive-');
   try {
     const dir = join(work.dir, 'archive');
-    generateArchive({ seed: 42, outDir: dir, scale: 'small' }); // number-ok: archive fixture seed
+    generateTestArchive({ seed: 42, outDir: dir, scale: 'small' }); // number-ok: archive fixture seed
     return await fn(dir);
   } finally {
     await work.cleanup();
   }
+}
+
+type Receipt = {
+  target_id: string;
+  run_id: string;
+  commit_sha: string;
+  producer: string;
+  samples: readonly unknown[];
+};
+type Fixture = Awaited<ReturnType<typeof makeRunFixture>>;
+type ProducedTarget = TargetSpec & { producer: string };
+
+export const externalTargets: readonly ProducedTarget[] = MILESTONE_TARGETS.filter(
+  (spec) => !spec.source_file.startsWith('grader:'),
+).map((spec) => {
+  const { producer } = spec as TargetSpec & { producer?: string };
+  assert.ok(producer?.trim(), spec.id + ' requires a named producer');
+  return { ...spec, producer: producer! };
+});
+
+export function evidenceReceipt(fixture: Fixture, spec: ProducedTarget): Receipt {
+  return {
+    target_id: spec.id,
+    run_id: fixture.runId,
+    commit_sha: checkoutCommit,
+    producer: spec.producer,
+    samples: spec.id === 'P13' ? rssSamples() : Array.from({ length: spec.min_samples }, () => 1),
+  };
+}
+
+export async function writeReceipt(
+  fixture: Fixture,
+  spec: TargetSpec,
+  receipt: Partial<Receipt>,
+  status: 'pass' | 'fail' = 'pass',
+) {
+  const source_file = fixture.path(spec.id + '.receipt.json');
+  const payload = JSON.stringify(receipt) + '\n';
+  await Bun.write(source_file, payload);
+  return {
+    id: spec.id,
+    source_file,
+    status,
+    sha256: new Bun.CryptoHasher('sha256').update(payload).digest('hex'),
+    sample_count: Array.isArray(receipt.samples) ? receipt.samples.length : spec.min_samples,
+    ...(spec.min_window_sec === undefined ? {} : { duration_sec: spec.min_window_sec }),
+  };
+}
+
+export async function handInExternalReceipts(fixture: Fixture) {
+  const targets = await Promise.all(
+    externalTargets.map((spec) => writeReceipt(fixture, spec, evidenceReceipt(fixture, spec))),
+  );
+  const evidence = { targets };
+  await writeJson(fixture.evidenceFile, evidence);
+  return evidence;
 }

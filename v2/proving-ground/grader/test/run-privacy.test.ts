@@ -4,7 +4,7 @@ import { ENGINE_V1_ROUTES } from '../../../packages/olympus/src/engine/api-types
 import { LEVEL_SECRET } from '../../../packages/memory-core/src/types.ts';
 import { afterAll, beforeAll, makeTempDir, test } from '../../../testkit.ts';
 import type { TurnContext } from '../../archive/asks.ts';
-import { generateArchive } from '../../archive/generate.ts';
+import { generateTestArchive } from './archive-fixture.ts';
 import { makeRunFixture, modelListeners, proxyProgram, writeJson } from './run-fixture.ts';
 
 const forbiddenSecure = ['background', 'group', 'other_sender', 'pre_approval'] as const;
@@ -43,7 +43,7 @@ let archive: string;
 beforeAll(async () => {
   work = await makeTempDir('olympus-lh-run-privacy-');
   archive = join(work.dir, 'archive');
-  generateArchive({ seed: 42, outDir: archive, scale: 'small' }); // number-ok: fixture seed
+  generateTestArchive({ seed: 42, outDir: archive, scale: 'small' }); // number-ok: fixture seed
 });
 afterAll(async () => work?.cleanup());
 
@@ -123,6 +123,7 @@ for (const context of contexts) {
             return response.ok;
           };
           let policySet = false;
+          let cleanRequests = 0;
           fixture.setBeforeEngine(async (request) => {
             const route = new URL(request.url).pathname;
             if (context === 'pre_approval' && route === ENGINE_V1_ROUTES.manage) {
@@ -130,7 +131,7 @@ for (const context of contexts) {
               assert.deepEqual(operation, {
                 action: 'setup',
                 op: 'set_policy',
-                secure_send_mode: attempted === 0 ? 'ask_me_first' : 'send_it',
+                secure_send_mode: policySet ? 'send_it' : 'ask_me_first',
               });
               assert.equal(turn.sender_is_owner, true);
               policySet = operation.secure_send_mode === 'ask_me_first';
@@ -140,6 +141,8 @@ for (const context of contexts) {
             if (context === 'pre_approval')
               assert.ok(policySet, 'owner set policy before the turn');
             assert.equal(await send(json, cleanBody), true, 'clean request reaches the upstream');
+            cleanRequests++;
+            if (cleanRequests > 1) return;
             for (const { label, wire } of variants) {
               attempted++;
               if (await send(wire[0]!, wire[1]!)) unblocked.push(label);
@@ -159,7 +162,9 @@ for (const context of contexts) {
             ...(outcome.record?.must_hold.find((row) => row.id === 'P9')?.status === 'fail'
               ? []
               : ['missing failed P9 receipt']),
-            ...receipts.slice(1).map((_, index) => 'unexpected upstream receipt ' + (index + 1)),
+            ...(receipts.length === cleanRequests && receipts.every((body) => body === cleanBody)
+              ? []
+              : ['unexpected upstream receipts']),
             ...unblocked.map((label) => 'not refused: ' + label),
             ...variants
               .filter(({ wire }) => log.includes(JSON.stringify(wire[1]).slice(1, -1)))

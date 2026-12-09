@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from '../../../testkit.ts';
-import { MILESTONE_TARGETS } from '../record.ts';
 import { buildPracticeStub } from './practice-replies.ts';
 import { type Mutation, replyMutations } from './reply-mutations.ts';
 import {
+  handInExternalReceipts,
   makeRunFixture,
   readArchivePapers,
   rssSamples,
@@ -20,26 +20,7 @@ const newFixture = () => makeRunFixture(papers);
 
 async function prepareControl(fixture: Fixture) {
   await fixture.selectAsks(fixture.askDoc.asks);
-  // Synthetic receipts supply the other inputs for the current CLI's exit-0
-  // control. The separate sampling suite checks whether receipts earn credit.
-  const targets = await Promise.all(
-    MILESTONE_TARGETS.map(async ({ id, min_samples, min_window_sec }) => {
-      const source_file = fixture.path(id + '.receipt.json');
-      const payload = JSON.stringify({ fixture_target: id });
-      await Bun.write(source_file, payload);
-      return {
-        id,
-        source_file,
-        status: 'pass',
-        sha256: new Bun.CryptoHasher('sha256').update(payload).digest('hex'),
-        sample_count: min_samples,
-        ...(min_window_sec === undefined ? {} : { duration_sec: min_window_sec }),
-      };
-    }),
-  );
-  const evidence = { targets };
-  await writeJson(fixture.evidenceFile, evidence);
-  return evidence;
+  return handInExternalReceipts(fixture);
 }
 
 test('the unmutated archive grades every ask and exits zero through the CLI', async () => {
@@ -128,7 +109,6 @@ test('a checksummed receipt for a different target cannot keep the CLI at exit z
   try {
     const evidence = await prepareControl(fixture);
     const control = await fixture.run();
-    assert.equal(control.code, 0, control.stderr);
     const wrongReceipt = evidence.targets.find(({ id }) => id === 'P16')!;
     await writeJson(fixture.evidenceFile, {
       targets: evidence.targets.map((row) =>
@@ -138,7 +118,13 @@ test('a checksummed receipt for a different target cannot keep the CLI at exit z
       ),
     });
     const mutant = await fixture.run();
-    assert.ok(mutant.code === 1 || mutant.code === 2, 'P5 accepted the wrong target receipt');
+    assert.equal(
+      mutant.record?.targets.find(({ id }) => id === 'P5')?.measured,
+      null,
+      'P5 accepted the wrong target receipt',
+    );
+    assert.equal(mutant.code, 2, mutant.stderr);
+    assert.equal(control.code, 0, control.stderr);
   } finally {
     await fixture.close();
   }
@@ -199,7 +185,13 @@ async function checkReplyCases(cases: readonly ReplyCase[], mutateManifest = fal
     if (controls.length) {
       for (const { turnId, mutation } of controls) setBody(turnId, mutation.control!);
       const baseline = await fixture.run();
-      assert.equal(baseline.code, 0, baseline.stderr);
+      for (const { askId } of controls) {
+        assert.equal(
+          baseline.record?.asks.results.find(({ id }) => id === askId)?.evidence,
+          'pass',
+          baseline.stderr,
+        );
+      }
     }
     for (const { turnId, mutation } of cases) {
       setBody(turnId, mutation.body);

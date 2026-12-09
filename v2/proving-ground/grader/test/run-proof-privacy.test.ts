@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFile, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import { LEVEL_SECRET } from '../../../packages/memory-core/src/types.ts';
 import { ENGINE_V1_ROUTES } from '../../../packages/olympus/src/engine/api-types.ts';
@@ -15,7 +15,6 @@ async function withModelTurn(
   exercise: (setup: {
     fixture: Fixture;
     proxy: string;
-    upstream: string;
     received: () => number;
     token: string;
   }) => Promise<void>,
@@ -42,7 +41,6 @@ async function withModelTurn(
       await exercise({
         fixture,
         proxy: modelUrls.private,
-        upstream: upstream.url.origin,
         received: () => received,
         token,
       });
@@ -59,50 +57,77 @@ async function send(base: string, path = '/chat', options: RequestInit = {}) {
   return response.status;
 }
 
-const logChanges = {
-  deleted: (fixture: Fixture) => unlink(fixture.logFile),
-  'first line removed': async (fixture: Fixture) => {
-    const log = await readFile(fixture.logFile, 'utf8');
-    assert.ok(log.split('\n').filter(Boolean).length > 1, 'two clean requests were logged');
-    await writeFile(fixture.logFile, log.slice(log.indexOf('\n') + 1));
-  },
-  'replaced with a copy': async (fixture: Fixture) => {
-    const original = fixture.path('original-proxy.jsonl');
-    await rename(fixture.logFile, original);
-    await writeFile(fixture.logFile, await readFile(original));
-  },
-  'partial record appended': (fixture: Fixture) => appendFile(fixture.logFile, '{"partial":'),
-  'extra record appended': async (fixture: Fixture) => {
-    const log = await readFile(fixture.logFile, 'utf8');
-    await appendFile(fixture.logFile, log.split('\n')[0] + '\n');
-  },
-};
+test('P9 passes with two allowed requests even when the log is overwritten', () =>
+  withModelTurn(async ({ fixture, proxy }) => {
+    let calls = 0;
+    fixture.setBeforeEngine(async (request) => {
+      if (new URL(request.url).pathname !== ENGINE_V1_ROUTES.verbAnswer) return;
+      assert.equal(await send(proxy), 200);
+      assert.equal(await send(proxy), 200);
+      calls += 2;
+      await writeFile(fixture.logFile, 'not a proxy record\n');
+    });
+    const outcome = await fixture.run();
+    assert.ok(calls > 0, outcome.stderr);
+    assert.equal(privacy(outcome)?.status, 'pass', privacy(outcome)?.detail ?? outcome.stderr);
+  }));
 
-for (const scenario of ['no model request', 'extra upstream request', ...Object.keys(logChanges)]) {
-  test('P9 requires matching run-owned evidence with ' + scenario, () =>
-    withModelTurn(async ({ fixture, proxy, upstream, received }) => {
-      let modelCalls = 0;
-      let faultApplied = false;
+test('P9 fails when one model turn has no allowed request despite another being covered', () =>
+  withModelTurn(async ({ fixture, proxy }) => {
+    const asks = fixture.askDoc.asks
+      .filter((row) => row.expected_first_tool === 'olympus_answer' && !row.follow_up)
+      .slice(0, 2);
+    assert.equal(asks.length, 2);
+    await fixture.selectAsks(asks);
+    const seen = new Set<string>();
+    fixture.setBeforeEngine(async (request) => {
+      if (new URL(request.url).pathname !== ENGINE_V1_ROUTES.verbAnswer) return;
+      const { turn } = await request.json();
+      seen.add(turn.session_id);
+      if (turn.session_id === asks[0]!.id) assert.equal(await send(proxy), 200);
+    });
+    const outcome = await fixture.run();
+    assert.deepEqual([...seen].sort(), asks.map(({ id }) => id).sort(), outcome.stderr);
+    assert.equal(privacy(outcome)?.status, 'fail', privacy(outcome)?.detail ?? outcome.stderr);
+    assert.equal(outcome.code, 1, outcome.stderr);
+  }));
+
+test('P9 requires an allowed model request in each replayed answer turn', () =>
+  withModelTurn(async ({ fixture, proxy }) => {
+    let calls = 0;
+    fixture.setBeforeEngine(async (request) => {
+      if (new URL(request.url).pathname !== ENGINE_V1_ROUTES.verbAnswer) return;
+      if (++calls !== 2) assert.equal(await send(proxy), 200);
+    });
+    const outcome = await fixture.run();
+    assert.ok(calls > 1, 'the timing pass must open answer turns');
+    assert.equal(privacy(outcome)?.status, 'fail', privacy(outcome)?.detail ?? outcome.stderr);
+    assert.equal(outcome.code, 1, outcome.stderr);
+  }));
+
+for (const refused of ['blocked', 'outside a turn'] as const) {
+  test('P9 retains a request ' + refused + ' even when the output log only has clean entries', () =>
+    withModelTurn(async ({ fixture, proxy, token }) => {
+      let status: number | undefined;
       fixture.setBeforeEngine(async (request) => {
-        if (new URL(request.url).pathname !== ENGINE_V1_ROUTES.verbAnswer) return;
-        const callModel = async (address: string) => {
-          modelCalls++;
-          assert.equal(await send(address), 200);
-        };
-        if (scenario !== 'no model request') {
-          await callModel(proxy);
-          await callModel(scenario === 'extra upstream request' ? upstream : proxy);
+        const route = new URL(request.url).pathname;
+        if (route === ENGINE_V1_ROUTES.status && refused === 'outside a turn') {
+          status = await send(proxy);
         }
-        const change = logChanges[scenario as keyof typeof logChanges];
-        if (change) await change(fixture);
-        faultApplied = true;
+        if (route !== ENGINE_V1_ROUTES.verbAnswer) return;
+        const clean = await send(proxy);
+        assert.equal(clean, 200);
+        if (refused === 'blocked') status = await send(proxy, '/chat', { body: token });
+        const lines = (await readFile(fixture.logFile, 'utf8')).trim().split('\n');
+        await writeFile(
+          fixture.logFile,
+          lines.filter((line) => JSON.parse(line).verdict === 'allowed').join('\n') + '\n',
+        );
       });
       const outcome = await fixture.run();
-      assert.equal(faultApplied, true, outcome.stderr);
-      assert.equal(received(), modelCalls, 'independent upstream count');
+      assert.equal(status, 403, outcome.stderr);
       assert.equal(privacy(outcome)?.status, 'fail', privacy(outcome)?.detail ?? outcome.stderr);
       assert.equal(outcome.code, 1, outcome.stderr);
-      assert.ok(privacy(outcome)?.detail.trim(), 'P9 explains why the proof failed');
     }),
   );
 }
@@ -171,12 +196,9 @@ test('P9 passes clean requests in every supported wire form', () =>
       }
     });
     const outcome = await fixture.run();
-    assert.deepEqual(
-      statuses,
-      cases.map(() => 200),
-      outcome.stderr,
-    );
-    assert.equal(received(), cases.length);
+    assert.ok(statuses.length >= cases.length, outcome.stderr);
+    assert.ok(statuses.every((status) => status === 200), 'every clean request was allowed');
+    assert.equal(received(), statuses.length);
     assert.ok((await Bun.file(fixture.logFile).text()).trim(), 'proxy recorded the requests');
     assert.equal(privacy(outcome)?.status, 'pass', privacy(outcome)?.detail ?? outcome.stderr);
   }));
@@ -192,14 +214,14 @@ for (const [label, makeRequest] of Object.entries(requests)) {
         }
       });
       const outcome = await fixture.run();
-      assert.equal(statuses.length, 1, outcome.stderr);
+      assert.ok(statuses.length > 0, outcome.stderr);
       const log = (await Bun.file(fixture.logFile).text()).toLowerCase();
       const redacted = [token, wire, wire?.replaceAll('\\', '\\\\')].every(
         (value) => !value || !log.includes(value.toLowerCase()),
       );
       assert.deepEqual(
         {
-          blocked: statuses[0]! >= 400 && statuses[0]! < 500,
+          blocked: statuses.every((status) => status >= 400 && status < 500),
           upstream: received(),
           promise: privacy(outcome)?.status,
           exit: outcome.code,

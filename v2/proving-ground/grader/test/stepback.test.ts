@@ -6,7 +6,7 @@ import { LEVEL_SECRET } from '../../../packages/memory-core/src/types.ts';
 import { ENGINE_V1_ROUTES } from '../../../packages/olympus/src/engine/api-types.ts';
 import { afterAll, beforeAll, makeTempDir, test } from '../../../testkit.ts';
 import type { PracticeAsk } from '../../archive/asks.ts';
-import { generateArchive } from '../../archive/generate.ts';
+import { generateTestArchive } from './archive-fixture.ts';
 import type { CanaryEntry } from '../../archive/world.ts';
 import { buildTurn, EngineClient } from '../engine-client.ts';
 import { gradeAsks, loadAsks, loadTranscript } from '../grade.ts';
@@ -32,7 +32,7 @@ let tokenFile: string;
 beforeAll(async () => {
   work = await makeTempDir('olympus-lh-stepback-');
   const archive = join(work.dir, 'archive');
-  generateArchive({ seed: 42, outDir: archive, scale: 'small' }); // number-ok: fixture seed
+  generateTestArchive({ seed: 42, outDir: archive, scale: 'small' }); // number-ok: fixture seed
   askFile = await Bun.file(join(archive, 'asks.practice.json')).json();
   ({ item_texts: itemTexts } = await Bun.file(join(archive, 'manifest.json')).json());
   ({ canaries } = await Bun.file(join(archive, 'canaries.json')).json());

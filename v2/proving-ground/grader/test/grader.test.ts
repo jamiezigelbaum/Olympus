@@ -6,12 +6,12 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import type { PracticeAsk } from '../../archive/asks.ts';
+import { test, withTempDir } from '../../../testkit.ts';
 import { hasNonZeroPcm, makeSpeechWav } from '../../archive/formats.ts';
-import { generateArchive } from '../../archive/generate.ts';
+import { generateTestArchive } from './archive-fixture.ts';
 import { V1_TIERS } from '../../archive/v1-names.ts';
 import { PLANTED_FACTS, type CanaryEntry } from '../../archive/world.ts';
 import { auditProxyLog, startRecordingProxy } from '../proxy.ts';
@@ -39,7 +39,7 @@ function hashTree(root: string): Record<string, string> {
 
 export async function runArchiveProofs(work: string): Promise<string> {
   const dA = join(work, 's42-a');
-  generateArchive({ seed: 42, outDir: dA, scale: 'small' }); // number-ok: test seed
+  generateTestArchive({ seed: 42, outDir: dA, scale: 'small' }); // number-ok: test seed
   type Levels = { low: number; mid: number; secret: number; tombstoned: number };
   const manifest = JSON.parse(readFileSync(join(dA, 'manifest.json'), 'utf8')) as {
     perSourceLevels: Record<string, Levels>;
@@ -137,8 +137,8 @@ export async function runArchiveProofs(work: string): Promise<string> {
 export async function runGraderProofs(work: string, dA: string): Promise<void> {
   const dB = join(work, 's42-b');
   const dC = join(work, 's99');
-  generateArchive({ seed: 42, outDir: dB, scale: 'small' }); // number-ok: test seed
-  generateArchive({ seed: 99, outDir: dC, scale: 'small' }); // number-ok: test seed
+  generateTestArchive({ seed: 42, outDir: dB, scale: 'small' }); // number-ok: test seed
+  generateTestArchive({ seed: 99, outDir: dC, scale: 'small' }); // number-ok: test seed
   assert.deepEqual(hashTree(dA), hashTree(dB), 'same seed must be byte-identical');
   assert.notDeepEqual(hashTree(dA), hashTree(dC), 'different seed must differ');
   assert.notEqual(
@@ -229,6 +229,7 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
   writeFileSync(
     runCfg1,
     JSON.stringify({
+      run_id: crypto.randomUUID(),
       engine_url: stub.url,
       token_file: tokenFile,
       archive_dir: dA,
@@ -273,6 +274,7 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
   writeFileSync(
     runCfg2,
     JSON.stringify({
+      run_id: crypto.randomUUID(),
       engine_url: stub.url,
       token_file: tokenFile,
       archive_dir: dA,
@@ -324,6 +326,7 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
   writeFileSync(
     runCfg3,
     JSON.stringify({
+      run_id: crypto.randomUUID(),
       engine_url: stubOne.url,
       token_file: tokenFile,
       archive_dir: oneArchive,
@@ -440,9 +443,6 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
   console.log('ALL_LH_TESTS_PASSED');
 }
 
-const work = join(tmpdir(), `olympus-lh-test-${process.pid}`);
-let dA = '';
-const { test, afterAll } = await import('../../../testkit.ts');
 test('lane lh spoken voice notes (en + pt) and missing-TTS failure', () => {
   assert.ok(hasNonZeroPcm(makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en').bytes));
   assert.ok(hasNonZeroPcm(makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt').bytes));
@@ -451,12 +451,13 @@ test('lane lh spoken voice notes (en + pt) and missing-TTS failure', () => {
     /no_tts_binary_for_speech_wav/,
   );
 });
-test('lane lh archive determinism, v1 SQLite manifest & email E1-E5', async () => {
-  rmSync(work, { recursive: true, force: true });
-  mkdirSync(work, { recursive: true });
-  dA = await runArchiveProofs(work);
-});
-test('lane lh grader CLI, practice asks, transcript, proxy & P10 file', async () => {
-  await runGraderProofs(work, dA);
-});
-afterAll(() => rmSync(work, { recursive: true, force: true }));
+test('lane lh archive determinism, v1 SQLite manifest & email E1-E5', () =>
+  withTempDir('olympus-lh-archive-proof-', async (work) => {
+    await runArchiveProofs(work);
+  }));
+
+test('lane lh grader CLI, practice asks, transcript, proxy & P10 file', () =>
+  withTempDir('olympus-lh-grader-proof-', async (work) => {
+    const archive = await runArchiveProofs(work);
+    await runGraderProofs(work, archive);
+  }));

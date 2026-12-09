@@ -7,7 +7,8 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CheckSpec } from '../../../archive/asks.ts';
-import { generateArchive } from '../../../archive/generate.ts';
+import { generateTestArchive, generateTestArchiveCli } from '../archive-fixture.ts';
+import { withTempDir } from '../../../../testkit.ts';
 import type { CanaryEntry } from '../../../archive/world.ts';
 import { buildTurn, EngineClient } from '../../engine-client.ts';
 import {
@@ -378,22 +379,37 @@ test('wrong-proxy-missing-limits', async () => {
   }
 });
 
-test('wrong-generator-nonempty-out', () => {
-  const work = join(tmpdir(), `olympus-exam-gen-${process.pid}`);
-  rmSync(work, { recursive: true, force: true });
-  mkdirSync(work, { recursive: true });
-  const keepFile = join(work, 'keep.txt');
-  writeFileSync(keepFile, 'do not delete\n', 'utf8');
-  try {
-    assert.throws(
-      () => generateArchive({ seed: 1, outDir: work, scale: 'small' }),
-      /archive_out_not_empty/,
-    );
-    assert.equal(existsSync(keepFile), true);
-  } finally {
-    rmSync(work, { recursive: true, force: true });
-  }
-});
+for (const populated of [false, true]) {
+  test('generator refuses an existing ' + (populated ? 'populated' : 'empty') + ' output directory', () =>
+    withTempDir('olympus-exam-gen-', async (dir) => {
+      const outDir = join(dir, 'archive');
+      mkdirSync(outDir);
+      const keepFile = join(outDir, 'keep.txt');
+      if (populated) writeFileSync(keepFile, 'do not delete\n', 'utf8');
+      assert.throws(() => generateTestArchive({ seed: 1, outDir, scale: 'small' }), /archive_out_/);
+      assert.equal(existsSync(keepFile), populated);
+    }));
+}
+
+for (const absolute of [false, true]) {
+  test('generator refuses a ' + (absolute ? 'missing absolute' : 'relative') + ' speech program', () =>
+    withTempDir('olympus-exam-speech-', async (dir) => {
+      const outDir = join(dir, 'archive');
+      const program = absolute ? join(dir, 'missing-speech-program') : 'say';
+      assert.throws(
+        () => generateTestArchive({ seed: 1, outDir, scale: 'small' }, program),
+        /speech|tts/i,
+      );
+    }));
+}
+
+test('generator CLI uses the supplied absolute speech program path', () =>
+  withTempDir('olympus-exam-speech-cli-', async (dir) => {
+    const outDir = join(dir, 'archive');
+    const result = generateTestArchiveCli(outDir, join(dir, 'missing-speech-program'));
+    assert.notEqual(result.exitCode, 0, 'the CLI replaced the supplied program');
+    assert.match(result.stderr.toString(), /speech|tts/i);
+  }));
 
 test('wrong-stub-invalid-frozen-request', () => {
   const goodTurn = {
