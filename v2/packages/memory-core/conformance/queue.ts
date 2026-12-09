@@ -30,11 +30,14 @@ import {
 import { QUEUE_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
 import { registerQueueSpendConformance } from './queue-spend.ts';
 import { registerQueueStageConformance } from './queue-stages.ts';
+import { registerQueueWithConnectorConformance } from './queue-with-connector.ts';
 
 export interface QueueConformanceHarness {
   readonly store: Store;
   readonly createQueue: CreateQueue;
   readonly credentialStore: CredentialStore;
+  /** Built-in helper name registered in the queue's helper table (defaults to `'whatsapp-bridge'`). */
+  readonly localHelper?: string;
   readonly cleanup?: () => void | Promise<void>;
 }
 
@@ -768,5 +771,6 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
       sleepMs,
     });
     registerQueueSpendConformance({ makeQueue, buildDeps, makeElevatedScope, makeOnAskDescriptor });
+    registerQueueWithConnectorConformance({ makeQueue, buildDeps, makeElevatedScope, sleepMs });
   });
 }

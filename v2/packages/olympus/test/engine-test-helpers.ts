@@ -467,7 +467,7 @@ export function createFakeEngineHarness(opts: {
         },
         async acknowledgeDelivery(caller, deliveryId, ack) {
           observedAcks.push({ deliveryId, status: ack.status, tokenId: caller.token.id });
-          return { acknowledged: true };
+          return { acknowledged: true, result: { items: [], omitted_secure_count: 0 } };
         },
       };
     },
@@ -576,6 +576,9 @@ export function createFakeEngineHarness(opts: {
           preempted_count: 0,
           journal_clear_owed_since: harness.journalClearOwedSince,
         };
+      },
+      async withConnector() {
+        throw new Error('withConnector not wired in fake engine queue');
       },
     };
   };
