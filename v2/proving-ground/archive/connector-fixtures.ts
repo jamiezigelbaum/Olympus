@@ -1,51 +1,240 @@
 /**
- * Writes replayable connector fixtures for X bookmarks and WhatsApp:
- * - X API v2 pages, folders, paging, deleted post, and 429 shape from
- *   olympus-v1/src/workers/x-bookmarks/api.ts (lines 118-328).
- * - WhatsApp bridge JSONL stream matching spoolRecord from
- *   olympus-v1/tools/whatsapp-bridge/main.go (lines 178-218) + R42 fields.
+ * Replayable connector fixtures for X bookmarks (olympus-v1/src/workers/x-bookmarks/api.ts:118-328
+ * + X API v2 note_tweet/referenced_tweets/includes/entities.urls), WhatsApp (tagged
+ * olympus-v1/tools/whatsapp-bridge/main.go:178-218 + v2 R42 + spoken voice notes), and email.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { isoOffset, makeWav } from './formats.ts';
-import { PEOPLE, PLANTED_FACTS, STUDIO_GROUP_JID, STUDIO_GROUP_NAME, X_FOLDERS } from './world.ts';
+import { FIXTURE_CFG, isoOffset, makeSpeechWav } from './formats.ts';
+import {
+  GROUPS, PEOPLE, PLANTED_FACTS, X_FOLDERS,
+  type XBookmarkSummary, type XLongPostFixture,
+} from './world.ts';
 
-export function writeConnectorFixtures(outDir: string): void {
+const expandFacts = (s: string): string =>
+  s.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_, k: string) =>
+    String((PLANTED_FACTS as Record<string, string>)[k] ?? ''),
+  );
+
+function xTweetObj(p: XLongPostFixture, shortUrl: string, mediaKeys?: string[]) {
+  const au = PEOPLE[p.authorIdx]!;
+  const uStart = Math.max(0, p.fullText.indexOf(p.url));
+  const urlEnt = {
+    start: uStart, end: uStart + p.url.length, url: shortUrl,
+    expanded_url: p.url, unwound_url: p.url,
+    display_url: p.url.replace(/^https?:\/\//, ''), title: p.urlTitle,
+  };
+  return {
+    id: p.id, text: p.shortText, author_id: `xu-${au.id}`, created_at: isoOffset(p.createdMin),
+    lang: 'en', note_tweet: { text: p.fullText, entities: { urls: [urlEnt] } },
+    entities: { urls: [urlEnt] },
+    ...(p.quotedId ? { referenced_tweets: [{ type: 'quoted', id: p.quotedId }] } : {}),
+    ...(mediaKeys ? { attachments: { media_keys: mediaKeys } } : {}),
+  };
+}
+
+export function writeConnectorFixtures(outDir: string, xSummary: XBookmarkSummary): void {
   const dir = join(outDir, 'connectors');
   const waMedia = join(dir, 'whatsapp-media');
   mkdirSync(waMedia, { recursive: true });
-  const [owner, jose, zoe, lukasz, , , , unsaved] = PEOPLE;
-
-  // Source: olympus-v1/src/workers/x-bookmarks/api.ts:118-328
+  const [, jose, zoe, lukasz, ana, mayaC, mayaP] = PEOPLE;
+  const { fresh, recent, mayaChen, mayaPatel } = xSummary.apiSamples;
+  const richQuery = {
+    'tweet.fields':
+      'id,text,author_id,created_at,lang,attachments,entities,note_tweet,' +
+      'referenced_tweets,conversation_id',
+    expansions:
+      'author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id',
+    'user.fields': 'id,name,username', 'media.fields': 'media_key,type,url,alt_text',
+  };
+  const xUser = (p: (typeof PEOPLE)[number]) => ({
+    id: `xu-${p.id}`, name: p.name, username: p.xHandle,
+  });
+  const sh = FIXTURE_CFG.shortUrlBase;
+  const okH = (rem: number) => ({
+    'x-rate-limit-limit': '180', 'x-rate-limit-remaining': String(rem),
+  });
+  const ex = (
+    path: string, query: Record<string, string> | undefined, status: number,
+    headers: Record<string, string>, body: unknown, attempt?: number,
+  ) => ({
+    request: { method: 'GET', path, ...(query ? { query } : {}), ...(attempt ? { attempt } : {}) },
+    response: { status, headers, body },
+  });
+  const resetTs = String(Math.floor(Date.parse(isoOffset(15)) / 1000)); // number-ok: sec epoch
+  const bm = '/2/users/u-owner-1/bookmarks';
+  const fd = `${bm}/folders`;
+  const quoteUrl = PLANTED_FACTS.xRecentQuoteUrl;
   const xFixture = {
     source_shape_ref: 'olympus-v1/src/workers/x-bookmarks/api.ts:118-328',
     user_id: 'u-owner-1',
     exchanges: [
-      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks/folders', query: { max_results: '2' } }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '179' }, body: { data: X_FOLDERS.slice(0, 2), meta: { result_count: 2, next_token: 'fold-p2' } } } },
-      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks/folders', query: { max_results: '2', pagination_token: 'fold-p2' } }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '178' }, body: { data: X_FOLDERS.slice(2), meta: { result_count: 1 } } } },
-      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks', query: { max_results: '2' } }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '177' }, body: { data: [{ id: '900000000000000100', text: 'Freshly saved post on kiln insulation ceramics.', author_id: 'xu-zoe', created_at: isoOffset(-30), lang: 'en', attachments: { media_keys: ['3_900100'] } }, { id: '900000000000000104', text: 'Deep dive on timber joinery without metal fasteners using mortise wedges and oak dowels.', author_id: 'xu-lukasz', created_at: isoOffset(-520), lang: 'en' }], includes: { users: [{ id: 'xu-zoe', name: zoe!.name, username: zoe!.xHandle }, { id: 'xu-lukasz', name: lukasz!.name, username: lukasz!.xHandle }], media: [{ media_key: '3_900100', type: 'photo', url: 'https://pbs.example/media/kiln.jpg', alt_text: 'Kiln brick layout' }] }, meta: { result_count: 2, next_token: 'bm-p2' } } } },
-      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks', query: { max_results: '2', pagination_token: 'bm-p2' }, attempt: 1 }, response: { status: 429, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '0', 'x-rate-limit-reset': String(Math.floor(Date.parse(isoOffset(15)) / 1000)) }, body: { title: 'Too Many Requests', type: 'about:blank', status: 429 } } },
-      { request: { method: 'GET', path: '/2/users/u-owner-1/bookmarks', query: { max_results: '2', pagination_token: 'bm-p2' }, attempt: 2 }, response: { status: 200, headers: { 'x-rate-limit-limit': '180', 'x-rate-limit-remaining': '179' }, body: { data: [{ id: '900000000000000102', text: 'Woodworking hand plane sharpening jig dimensions.', author_id: 'xu-jose', created_at: isoOffset(-600), lang: 'en' }], includes: { users: [{ id: 'xu-jose', name: jose!.name, username: jose!.xHandle }] }, meta: { result_count: 1 } } } },
-      { request: { method: 'GET', path: `/2/users/u-owner-1/bookmarks/folders/${X_FOLDERS[0].id}` }, response: { status: 200, headers: {}, body: { data: [{ id: '900000000000000100' }, { id: '900000000000000104' }], meta: { result_count: 2 } } } },
-      { request: { method: 'GET', path: '/2/tweets', query: { ids: '900000000000000100,700000000000000000' } }, response: { status: 200, headers: {}, body: { data: [{ id: '900000000000000100', text: 'Freshly saved post on kiln insulation ceramics.', author_id: 'xu-zoe', created_at: isoOffset(-30) }], includes: { users: [{ id: 'xu-zoe', name: zoe!.name, username: zoe!.xHandle }] }, errors: [{ resource_id: '700000000000000000', parameter: 'ids', title: 'Not Found Error', type: 'https://api.x.com/2/problems/resource-not-found' }] } } },
+      ex(fd, { max_results: '2' }, 200, okH(179), { // number-ok: HTTP/RL
+        data: X_FOLDERS.slice(0, 2),
+        meta: { result_count: 2, next_token: 'fold-p2' },
+      }),
+      ex(fd, { max_results: '2', pagination_token: 'fold-p2' }, 200, okH(178), { // number-ok: HTTP
+        data: X_FOLDERS.slice(2),
+        meta: { result_count: 1 },
+      }),
+      ex(bm, { max_results: '2', ...richQuery }, 200, okH(177), { // number-ok: HTTP/RL
+        data: [xTweetObj(fresh, `${sh}/synth01`, ['3_910001']), xTweetObj(recent, `${sh}/synth02`)],
+        includes: {
+          users: [xUser(jose!), xUser(zoe!), xUser(lukasz!)],
+          tweets: [{
+            id: recent.quotedId,
+            text: recent.quotedText,
+            author_id: `xu-${lukasz!.id}`,
+            created_at: isoOffset(-90), // number-ok: offset
+            entities: {
+              urls: [{
+                url: `${sh}/synth02q`,
+                expanded_url: quoteUrl,
+                unwound_url: quoteUrl,
+                display_url: quoteUrl.replace(/^https?:\/\//, ''),
+              }],
+            },
+          }],
+          media: [{
+            media_key: '3_910001',
+            type: 'photo',
+            url: `${FIXTURE_CFG.mediaBaseUrl}/spruce.jpg`,
+            alt_text: 'Spruce soundboard resonance plot',
+          }],
+        },
+        meta: { result_count: 2, next_token: 'bm-p2' },
+      }),
+      ex(
+        bm,
+        { max_results: '2', pagination_token: 'bm-p2', ...richQuery },
+        429, // number-ok: HTTP 429
+        { ...okH(0), 'x-rate-limit-reset': resetTs },
+        { title: 'Too Many Requests', type: 'about:blank', status: 429 }, // number-ok: HTTP 429
+        1,
+      ),
+      ex(
+        bm,
+        { max_results: '2', pagination_token: 'bm-p2', ...richQuery },
+        200, // number-ok: HTTP 200
+        okH(179), // number-ok: rate limit
+        {
+          data: [xTweetObj(mayaChen, `${sh}/synth03`), xTweetObj(mayaPatel, `${sh}/synth04`)],
+          includes: {
+            users: [xUser(mayaC!), xUser(mayaP!), xUser(jose!)],
+            tweets: [{
+              id: mayaChen.quotedId,
+              text: mayaChen.quotedText,
+              author_id: `xu-${jose!.id}`,
+              created_at: isoOffset(-110), // number-ok: offset
+            }],
+          },
+          meta: { result_count: 2 },
+        },
+        2,
+      ),
+      ex(`${fd}/${X_FOLDERS[0]!.id}`, undefined, 200, {}, { // number-ok: HTTP 200
+        data: [{ id: recent.id }, { id: mayaChen.id }],
+        meta: { result_count: 2 },
+      }),
+      ex(
+        '/2/tweets',
+        { ids: `${fresh.id},700000000000000000`, ...richQuery },
+        200, // number-ok: HTTP 200
+        {},
+        {
+          data: [xTweetObj(fresh, `${sh}/synth01`)],
+          includes: { users: [xUser(jose!)] },
+          errors: [{
+            resource_id: '700000000000000000',
+            parameter: 'ids',
+            title: 'Not Found Error',
+            type: `${FIXTURE_CFG.problemBaseUrl}/resource-not-found`,
+          }],
+        },
+      ),
     ],
   };
   writeFileSync(join(dir, 'x-bookmarks.json'), JSON.stringify(xFixture, null, 2) + '\n');
 
-  writeFileSync(join(waMedia, 'wa-vn-01.wav'), makeWav(8000, 440));
-  writeFileSync(join(dir, 'whatsapp-transcripts.json'), JSON.stringify({ 'whatsapp-media/wa-vn-01.wav': PLANTED_FACTS.voiceTranscript }, null, 2) + '\n');
+  const audioMap = {
+    en: {
+      file: 'wa-vn-en-01.wav',
+      lang: 'en' as const,
+      t: PLANTED_FACTS.voiceTranscript,
+      wav: makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en'),
+    },
+    pt: {
+      file: 'wa-vn-pt-long.wav',
+      lang: 'pt' as const,
+      t: PLANTED_FACTS.ptVoiceTranscript,
+      wav: makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt'),
+    },
+    self: {
+      file: 'wa-vn-self-01.wav',
+      lang: 'en' as const,
+      t: PLANTED_FACTS.selfVoiceTranscript,
+      wav: makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en'),
+    },
+  };
+  const transcripts: Record<string, unknown> = {};
+  for (const v of Object.values(audioMap)) {
+    writeFileSync(join(waMedia, v.file), v.wav.bytes);
+    transcripts[`whatsapp-media/${v.file}`] = {
+      lang: v.lang,
+      duration_seconds: v.wav.durationSec,
+      speech_engine: v.wav.engine,
+      transcript: v.t,
+    };
+  }
+  writeFileSync(
+    join(dir, 'whatsapp-transcripts.json'),
+    JSON.stringify(transcripts, null, 2) + '\n',
+  );
 
-  // Source: olympus-v1/tools/whatsapp-bridge/main.go:178-218 (spoolRecord) + R42 reply/edit/forward/quote
-  const dm = zoe!.waJid!;
-  const events = [
-    { id: 'wa-ev-1', chat_jid: dm, chat_name: zoe!.name, sender_jid: zoe!.waJid, sender_name: 'Zoe L.', sender_contact_name: zoe!.name, from_me: false, timestamp: isoOffset(-96), text: 'Checking in on the Lisbon shipment date.' },
-    { id: 'wa-ev-2', chat_jid: dm, chat_name: zoe!.name, sender_jid: owner!.waJid, sender_name: owner!.name, from_me: true, timestamp: isoOffset(-95), text: `Let us ${PLANTED_FACTS.dmQuotePhrase} so the glaze cures properly.`, reply_to_id: 'wa-ev-1', quoted_author: zoe!.name, quoted_text: 'Checking in on the Lisbon shipment date.' },
-    { id: 'wa-ev-3', chat_jid: dm, chat_name: zoe!.name, sender_jid: zoe!.waLid, sender_name: 'Zoe L.', sender_contact_name: zoe!.name, from_me: false, timestamp: isoOffset(-92), text: 'Updated: Thursday at 14:30 works best.', message_kind: 'edit', edited_target_id: 'wa-ev-1' },
-    { id: 'wa-ev-4', chat_jid: dm, chat_name: zoe!.name, sender_jid: zoe!.waLid, sender_name: 'Zoe L.', sender_contact_name: zoe!.name, from_me: false, timestamp: isoOffset(-40), text: '', media_type: 'audio', media_path: 'whatsapp-media/wa-vn-01.wav', media_mime: 'audio/wav', media_duration_seconds: 1, download_status: 'downloaded' },
-    { id: 'wa-ev-5', chat_jid: STUDIO_GROUP_JID, chat_name: STUDIO_GROUP_NAME, sender_jid: lukasz!.waJid, sender_name: lukasz!.name, sender_contact_name: lukasz!.name, from_me: false, timestamp: isoOffset(-70), text: `We should ${PLANTED_FACTS.groupQuotePhrase} for durability.` },
-    { id: 'wa-ev-6', chat_jid: STUDIO_GROUP_JID, chat_name: STUDIO_GROUP_NAME, sender_jid: zoe!.waLid, sender_name: 'Zoe L.', sender_contact_name: zoe!.name, from_me: false, timestamp: isoOffset(-69), text: '', media_type: 'reaction', reaction_target_id: 'wa-ev-5', reaction_target_chat_jid: STUDIO_GROUP_JID, reaction_key: '👍', reaction_removed: false, reaction_sender_timestamp_ms: Date.parse(isoOffset(-69)) },
-    { id: 'wa-ev-7', chat_jid: STUDIO_GROUP_JID, chat_name: STUDIO_GROUP_NAME, sender_jid: jose!.waJid, sender_name: jose!.name, sender_contact_name: jose!.name, from_me: false, timestamp: isoOffset(-60), text: 'Courier confirmed pallet delivery before noon.', forwarded_from: 'NorthSea Logistics Dispatch' },
-    { id: 'wa-ev-8', chat_jid: STUDIO_GROUP_JID, chat_name: STUDIO_GROUP_NAME, sender_jid: unsaved!.waLid, sender_name: '', from_me: false, timestamp: isoOffset(-50), text: 'Dropped the courier parcel at the side entrance gate.' },
-  ];
-  writeFileSync(join(dir, 'whatsapp-stream.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+  const chatMap: Record<string, [string, string]> = {
+    zoe: [zoe!.waJid!, zoe!.name], ana: [ana!.waJid!, ana!.name],
+    lukasz: [lukasz!.waJid!, lukasz!.name], studio: [GROUPS.studioJid, GROUPS.studioName],
+    pt: [GROUPS.ptJid, GROUPS.ptName], guild: [GROUPS.guildJid, GROUPS.guildName],
+  };
+  const events = FIXTURE_CFG.waEvents.map((ev) => {
+    const [chat_jid, chat_name] = chatMap[ev.chat]!;
+    const s = PEOPLE[ev.sender]!;
+    const ts = isoOffset(ev.min);
+    const base: Record<string, unknown> = {
+      id: ev.id, chat_jid, chat_name, sender_jid: ev.useLid ? s.waLid : s.waJid,
+      sender_name: 'sname' in ev && ev.sname !== undefined ? ev.sname : s.name,
+      ...(ev.fromMe || ev.sname === '' ? {} : { sender_contact_name: s.name }),
+      from_me: ev.fromMe, timestamp: ts, text: expandFacts(ev.text),
+    };
+    if ('audio' in ev && ev.audio) {
+      const a = audioMap[ev.audio as keyof typeof audioMap];
+      Object.assign(base, {
+        media_type: 'audio', media_path: `whatsapp-media/${a.file}`, media_mime: 'audio/wav',
+        media_duration_seconds: a.wav.durationSec, download_status: 'downloaded',
+      });
+    }
+    if ('reaction' in ev && ev.reaction) {
+      Object.assign(base, {
+        media_type: 'reaction', reaction_target_id: ev.reaction,
+        reaction_target_chat_jid: chat_jid, reaction_key: '👍',
+        reaction_removed: false, reaction_sender_timestamp_ms: Date.parse(ts),
+      });
+    }
+    if ('extra' in ev && ev.extra) {
+      for (const [k, val] of Object.entries(ev.extra)) {
+        base[k] = typeof val === 'string' ? expandFacts(val) : val;
+      }
+    }
+    return base;
+  });
+  writeFileSync(
+    join(dir, 'whatsapp-stream.jsonl'),
+    events.map((e) => JSON.stringify(e)).join('\n') + '\n',
+  );
+  const emailAttach = {
+    source_shape_ref:
+      'olympus-v1/src/workers/google-connectors/gmail-mail-record.ts + v2 Amendment 4',
+    items: FIXTURE_CFG.emailAttachments,
+  };
+  writeFileSync(join(dir, 'email-attachments.json'), JSON.stringify(emailAttach, null, 2) + '\n');
 }
