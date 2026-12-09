@@ -121,6 +121,36 @@ function runAmendment27SelfTests(
     );
   }
 
+  // 2b. Must-catch: Bun's own file removal, direct and through a name, in a product file; the
+  // same calls in a test file pass (lead, 9 Dec 08:29Z).
+  const bunDelDir = makeCleanTree(tempRoot, 'a27-rule11-bun-file-delete');
+  const bunDelSource =
+    [
+      'export async function bad(p: string) {',
+      '  await Bun.file(p).delete();',
+      '  const f = Bun.file(p);',
+      '  await f.delete();',
+      '}',
+    ].join('\n') + '\n';
+  writeFixture(bunDelDir, 'packages/olympus/src/engine/bad-bun-delete.ts', bunDelSource);
+  writeFixture(bunDelDir, 'packages/olympus/test/bun-delete.test.ts', bunDelSource);
+  const bunDelReport = runChecks({ rootDir: bunDelDir });
+  const bunDelRule11 = bunDelReport.breaches.filter((b) => b.rule === 11);
+  if (
+    bunDelRule11.length === 2 &&
+    bunDelRule11.every((b) => b.path === 'packages/olympus/src/engine/bad-bun-delete.ts')
+  ) {
+    console.log(
+      `SELF-TEST PASS [rule 11 — Bun.file().delete() caught in product, passes in tests]: caught 2 breach(es), e.g. ${bunDelRule11[0]!.path}:${bunDelRule11[0]!.line}: ${bunDelRule11[0]!.reason}`,
+    );
+  } else {
+    ok = false;
+    console.error(
+      `SELF-TEST FAIL [rule 11 — Bun.file().delete()]: expected 2 product breaches, got ${bunDelRule11.length}:`,
+      bunDelReport.breaches,
+    );
+  }
+
   // 3. Must-catch: recursive planted in a listed file still fails (cannot be listed).
   const recFailDir = makeCleanTree(tempRoot, 'a27-rule11-recursive-listed-catch');
   writeFixture(
