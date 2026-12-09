@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { fstatSync, statSync } from 'node:fs';
+import { fstatSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
@@ -43,15 +43,21 @@ const runner = createExtractRunner({
   limits: DEFAULT_LIMITS,
   readers: [{ name: 'descriptor-table', modulePath, supportedMimeTypes: ['text/plain'] }],
 });
+const sizeBytes = statSync(filePath).size;
+const descriptorDirectory = process.platform === 'linux' ? '/proc/self/fd' : '/dev/fd';
+const highestFd = readdirSync(descriptorDirectory).reduce(
+  (highest, entry) => Math.max(highest, Number(entry)),
+  0,
+);
 const result = await runner.extract({
-  item_id: 'descriptor-table',
+  item_id: String(highestFd),
   file_path: filePath,
   mime_type: 'text/plain',
-  size_bytes: statSync(filePath).size,
+  size_bytes: sizeBytes,
 });
 if (result.status !== 'ready') {
   throw new Error(
     `Descriptor inventory did not run: ${JSON.stringify(result)}; ${JSON.stringify(runner.doctor().sandbox)}`,
   );
 }
-console.log(JSON.stringify({ planted, child: JSON.parse(result.text) }));
+console.log(JSON.stringify({ highestFd, planted, child: JSON.parse(result.text) }));

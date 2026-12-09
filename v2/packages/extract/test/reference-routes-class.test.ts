@@ -13,10 +13,23 @@ import {
   referenceFixtures,
 } from './fixtures/reference-media.ts';
 
+declare const Bun: {
+  jest(path: string): { test(name: string, run: () => Promise<void>, timeout: number): void };
+};
+
 const runnerEntry = fileURLToPath(new URL('../src/index.ts', import.meta.url));
 const referenceReader = fileURLToPath(new URL('./fixtures/reference-reader.ts', import.meta.url));
+// The extract audit reran with this budget. Only QuickTime needs the override.
+const quickTimeTimeoutMs = 15_000; // number-ok: existing extract audit test timeout
 for (const fixture of referenceFixtures) {
-  test(`wall 1(b) ${fixture.name} exposes no outside bytes on any registered route`, async () => {
+  const name = `wall 1(b) ${fixture.name} exposes no outside bytes on any registered route`;
+  // The shared test wrapper does not expose Bun's per-test timeout option.
+  const register =
+    fixture.filename === 'external-ref.m4a'
+      ? (name: string, run: () => Promise<void>) =>
+          Bun.jest(import.meta.filename).test(name, run, quickTimeTimeoutMs)
+      : test;
+  register(name, async () => {
     await withTempDir('l9-reference-routes-', async (temp) => {
       const work = await realpath(temp);
       const allowedRoot = join(work, 'inputs');

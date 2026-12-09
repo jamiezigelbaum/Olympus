@@ -8,6 +8,7 @@ import type { Descriptor } from './fixtures/descriptor-reader.ts';
 const driver = fileURLToPath(new URL('./fixtures/descriptor-driver.ts', import.meta.url));
 
 interface DescriptorReport {
+  highestFd: number;
   planted: Descriptor[];
   child: Descriptor[];
 }
@@ -42,16 +43,15 @@ function runDriver(work: string, plantDescriptors: boolean): DescriptorReport {
 
 test('wall 1(a) extract child drops planted descriptors and keeps the same descriptor table', async () => {
   await withTempDir('l9-descriptor-', async (work) => {
-    await Promise.all([
-      mkdir(join(work, 'inputs')),
-      mkdir(join(work, 'scratch')),
-      mkdir(join(work, 'directory')),
-      writeFile(join(work, 'canary.bin'), 'Synthetic descriptor canary.'),
-      writeFile(join(work, 'inputs', 'probe.txt'), 'Synthetic descriptor probe.'),
-    ]);
+    await mkdir(join(work, 'inputs'));
+    await mkdir(join(work, 'scratch'));
+    await mkdir(join(work, 'directory'));
+    await writeFile(join(work, 'canary.bin'), 'Synthetic descriptor canary.');
+    await writeFile(join(work, 'inputs', 'probe.txt'), 'Synthetic descriptor probe.');
 
     const baseline = runDriver(work, false);
-    const { planted, child } = runDriver(work, true);
+    const { highestFd, planted, child } = runDriver(work, true);
+    expect(highestFd).toBeGreaterThanOrEqual(9); // number-ok: highest planted fd
     const inherited = planted.filter((parent) =>
       child.some(
         ({ fd, dev, ino }) => fd === parent.fd && dev === parent.dev && ino === parent.ino,

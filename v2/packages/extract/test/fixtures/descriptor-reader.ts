@@ -1,4 +1,4 @@
-import { type BigIntStats, constants, fstatSync, readdirSync } from 'node:fs';
+import { type BigIntStats, constants, fstatSync } from 'node:fs';
 import { runReaderChildIfMain } from '../../src/index.ts';
 
 export interface Descriptor {
@@ -17,21 +17,14 @@ export function describeDescriptor(fd: number, info: BigIntStats): Descriptor {
   };
 }
 
-runReaderChildIfMain(import.meta.url, async () => {
-  // macOS denies /dev/fd access inside the sandbox, so probe the low descriptor range directly.
-  const descriptorCeiling = 1024; // number-ok: probe every descriptor from 0 through 1023
-  const candidates =
-    process.platform === 'linux'
-      ? readdirSync('/proc/self/fd')
-          .map(Number)
-          .sort((a, b) => a - b)
-      : Array.from({ length: descriptorCeiling }, (_, fd) => fd);
+runReaderChildIfMain(import.meta.url, async ({ item_id }) => {
+  // The driver sends its highest open fd as the item ID. Include one slot above it.
+  const lastFd = Number(item_id) + 1;
   const descriptors: Descriptor[] = [];
-  for (const fd of candidates) {
+  for (let fd = 0; fd <= lastFd; fd++) {
     try {
       descriptors.push(describeDescriptor(fd, fstatSync(fd, { bigint: true })));
     } catch (error) {
-      // On Linux the directory listing can include the descriptor readdirSync just closed.
       if ((error as NodeJS.ErrnoException).code !== 'EBADF') throw error;
     }
   }
