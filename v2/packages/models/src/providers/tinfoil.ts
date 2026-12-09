@@ -53,7 +53,9 @@ export const tinfoilDescriptor: ProviderDescriptor = {
 function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): HttpJobPlan<'sort'> {
   const seen = new Set<string>();
   const steps: HttpJobStep[] = [];
-  for (const item of input.items) {
+  for (let i = 0; i < input.items.length; i++) {
+    const item = input.items[i]!;
+    const itemIndex = i + 1;
     const key = `${item.item_id}\0${item.window_index}`;
     if (seen.has(key))
       throw new CodecFailure(
@@ -82,7 +84,10 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
         } | null;
         const probs = r?.answers?.[0]?.probabilities;
         const prob = (value: string) =>
-          Array.isArray(probs) ? probs.find((p) => p.value === value)?.probability : undefined;
+          Array.isArray(probs)
+            ? probs.find((p) => typeof p === 'object' && p !== null && p.value === value)
+                ?.probability
+            : undefined;
         const pPriv = prob('Private');
         const pSec = prob('Secure');
         if (
@@ -93,7 +98,7 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
         ) {
           throw new CodecFailure(
             'decode_failed',
-            `tinfoil (${spec.short_name}) decision missing Private/Secure probabilities`,
+            `tinfoil (${spec.short_name}) decision missing Private/Secure probabilities for index ${itemIndex}`,
           );
         }
         const isPriv = pPriv > pSec;

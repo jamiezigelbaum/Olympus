@@ -2,7 +2,7 @@
 // Zero network calls, zero timers, zero provider names.
 
 import { readFile } from 'node:fs/promises';
-import { LEVEL_PRIVATE, LEVEL_SECURE, ModelCallError } from '@olympus/memory-core';
+import { ModelCallError, readJudgeReply } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
 import { errMsg, safeInstanceOf } from './err-msg.ts';
 
@@ -10,8 +10,6 @@ export const FIXED_SEE_INSTRUCTION =
   'Transcribe all visible text and briefly describe what the image shows.';
 export const FIXED_AUDIO_FILENAME = 'audio.wav';
 export const FIXED_AUDIO_MIME = 'audio/wav';
-// Retired lowest level name used only on the carried v1 judge wire.
-const V1_LOWEST_TIER = 'per' + 'sonal';
 
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const WAV_MIMES = new Set(['audio/wav', 'audio/wave', 'audio/x-wav']);
@@ -237,51 +235,20 @@ export function validatePreparedWav(
   return { durationSeconds: sec };
 }
 
-/** Strict sort parser for the carried v1 verdict shape (`i`, `tier`), one verdict per input item. */
-export function parseSortOutput(
-  rawText: string,
-  input: MC.SortJobInput,
-  spec: MC.ModelSpec,
-): MC.SortJobOutput {
-  const bad: (d: string, cause?: unknown) => never = (d, cause) =>
-    decodeFail(`${spec.short_name}: ${d}`, cause);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(
-      rawText
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/, '')
-        .trim(),
-    );
-  } catch (err) {
-    bad('returned non-JSON sort output', err);
-  }
-  const isObj = (v: unknown): v is Record<string, unknown> =>
-    typeof v === 'object' && v !== null && !Array.isArray(v);
-  const list =
-    isObj(parsed) && Array.isArray(parsed.verdicts)
-      ? parsed.verdicts
-      : bad('sort output missing verdicts array');
-  if (list.length !== input.items.length)
-    bad(`sort verdict count ${list.length} !== ${input.items.length}`);
-
-  const seen = new Set<number>();
+/** Reads a text sort reply strictly through L0's `readJudgeReply` contract. */
+export function parseSortOutput(rawText: string, input: MC.SortJobInput): MC.SortJobOutput {
+  const expected = new Set<number>();
+  for (let i = 1; i <= input.items.length; i++) expected.add(i);
   const verdicts: MC.SortVerdict[] = [];
-  for (const entry of list) {
-    if (!isObj(entry)) bad('sort verdict must be an object');
-    const idx = entry.i;
-    const item =
-      typeof idx === 'number' && Number.isInteger(idx) ? input.items[idx - 1] : undefined;
-    if (!item || seen.has(idx as number)) bad('sort verdict invalid or duplicate index');
-    seen.add(idx as number);
-    const level: MC.SortVerdictLevel =
-      entry.tier === V1_LOWEST_TIER
-        ? LEVEL_PRIVATE
-        : entry.tier === 'private'
-          ? LEVEL_SECURE
-          : bad(`invalid sort tier ${JSON.stringify(entry.tier)} for index ${idx}`);
-    const reason = typeof entry.category === 'string' ? entry.category : '';
-    verdicts.push({ item_id: item.item_id, window_index: item.window_index, level, reason });
+  for (const [index, v] of readJudgeReply(rawText, expected)) {
+    const item = input.items[index - 1];
+    if (!item) continue;
+    verdicts.push({
+      item_id: item.item_id,
+      window_index: item.window_index,
+      level: v.level,
+      reason: v.category,
+    });
   }
   return { verdicts };
 }
@@ -362,6 +329,14 @@ function chatStep(
   };
 }
 
+export function decodeJsonBody(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    decodeFail('Malformed JSON response');
+  }
+}
+
 export function decodeSseLine(raw: string): unknown | undefined {
   const line = raw.trim();
   if (!line.startsWith('data:')) return undefined;
@@ -369,8 +344,8 @@ export function decodeSseLine(raw: string): unknown | undefined {
   if (!payload || payload === '[DONE]') return undefined;
   try {
     return JSON.parse(payload);
-  } catch (err) {
-    decodeFail('Malformed SSE JSON', err);
+  } catch {
+    decodeFail('Malformed SSE JSON');
   }
 }
 
@@ -407,7 +382,7 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
       ],
     };
     return single(
-      chatStep(spec, body, extras, sys.length + usr.length, (t) => parseSortOutput(t, req, spec)),
+      chatStep(spec, body, extras, sys.length + usr.length, (t) => parseSortOutput(t, req)),
     );
   }
 

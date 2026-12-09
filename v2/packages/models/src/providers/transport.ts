@@ -579,7 +579,7 @@ export function createTransportProvider(
             if (buf.trim().length > 0) handleSseLine(buf);
             stepVal = step.finalizeSse(acc);
           } else {
-            const data: unknown = JSON.parse(await readText(res, readBase));
+            const data: unknown = codecs.decodeJsonBody(await readText(res, readBase));
             stepUsage = codecs.extractUsageFromPayload(data) ?? stepUsage;
             stepVal = step.parseJson(data);
             callOptions?.onProgress?.();
