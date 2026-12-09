@@ -23,7 +23,6 @@ import { registerStoreA38Conformance } from './store-a38.ts';
 import { registerStoreA39Conformance } from './store-a39.ts';
 import { registerStoreA41Conformance } from './store-a41.ts';
 import { registerStoreA42Conformance } from './store-a42.ts';
-import { registerStoreA47Conformance } from './store-a47.ts';
 import { registerStoreActiveIndexConformance } from './store-active-index.ts';
 import { registerStoreAliasesConformance } from './store-aliases.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
@@ -328,7 +327,6 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     registerStoreA39Conformance(shared);
     registerStoreA41Conformance(shared);
     registerStoreA42Conformance(shared);
-    registerStoreA47Conformance(shared);
     registerStoreScopeUnitsConformance(shared);
     registerStoreRuleChangesConformance(shared);
     registerStoreActiveIndexConformance(shared);

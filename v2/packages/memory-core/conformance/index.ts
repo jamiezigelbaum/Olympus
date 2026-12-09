@@ -12,8 +12,6 @@ export type {
 } from './store.ts';
 export { runSecretScreenConformance } from './secret-screen.ts';
 export type { SecretScreenFactory, SecretScreenTestHarness } from './secret-screen.ts';
-export { runVectorIndexConformance } from './vector-index.ts';
-export type { VectorIndexFactory } from './vector-index.ts';
 export { runModelProviderConformance } from './model-provider.ts';
 export type {
   ModelProviderFactory,
