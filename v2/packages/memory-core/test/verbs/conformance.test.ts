@@ -190,7 +190,9 @@ runVerbsConformance(async (dir) => {
   return {
     verbs,
     createVerbs,
-    makeStore: openStore,
+    // The conformance recorders wrap methods in a proxy. Give them a mutable facade
+    // over the real store because openStore freezes its own method properties.
+    makeStore: async (root, options) => ({ ...(await openStore(root, options)) }),
     fixture: {
       privateItemId: privUp.item_id,
       privateCanary,

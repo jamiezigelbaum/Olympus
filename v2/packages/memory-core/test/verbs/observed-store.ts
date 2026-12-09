@@ -9,6 +9,11 @@ export interface StoreRead {
   rows: number;
 }
 
+interface StoreCall {
+  readonly method: keyof Store;
+  readonly args: readonly unknown[];
+}
+
 export function collections(result: unknown): readonly [string, number][] {
   if (Array.isArray(result)) return [['rows', result.length]];
   if (result instanceof Map || result instanceof Set) return [['rows', result.size]];
@@ -23,6 +28,7 @@ export function collections(result: unknown): readonly [string, number][] {
 
 export function observeStore(store: Store) {
   const reads: StoreRead[] = [];
+  const calls: StoreCall[] = [];
   const observed = new Proxy(
     { ...store },
     {
@@ -30,6 +36,7 @@ export function observeStore(store: Store) {
         const method = target[key];
         if (typeof method !== 'function') return method;
         return async (...args: unknown[]) => {
+          calls.push({ method: key, args });
           const result: unknown = await Reflect.apply(method, store, args);
           const rows = collections(result).reduce((sum, [, count]) => sum + count, 0);
           reads.push({ method: key, query: args[1], result, rows });
@@ -38,7 +45,7 @@ export function observeStore(store: Store) {
       },
     },
   );
-  return { store: observed, reads };
+  return { store: observed, reads, calls };
 }
 
 export function done<T>(
