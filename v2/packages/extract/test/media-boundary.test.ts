@@ -122,21 +122,16 @@ for (const [scenario, jobs] of [
         ...disclosures(second, [alternate, ...pathTokens]),
       ]).toEqual([]);
       expect(first.result).toEqual(second.result);
-      const result = first.result as {
-        code?: string;
-        error?: string;
-        details?: string | { code?: string; message?: string };
-        receipt?: { extract_error?: string; extract_partial?: boolean; body_text?: string };
-      };
-      const details =
-        typeof result.details === 'string'
-          ? result.details
-          : (result.details?.code ?? result.details?.message);
-      const code = result.receipt?.extract_error ?? result.code ?? result.error ?? details;
-      expect(code).toMatch(/^[a-z][a-z0-9_-]*$/i);
+      const result = first.result;
+      if (!('status' in result)) fail('Expected extraction to return a result');
       if (scenario === 'later-audio-error') {
-        expect(result.receipt?.extract_partial).toBe(true);
-        expect(result.receipt?.body_text).toBe('Synthetic media read.');
+        if (result.status !== 'ready') fail('Expected a partial transcript');
+        expect(result.partial).toBe(true);
+        expect(result.partial_reason).toBe('audio_chunk_failed');
+        expect(result.text).toBe('Synthetic media read.');
+      } else {
+        if (result.status !== 'failed') fail('Expected a failed extraction');
+        expect(result.error).toBe('model_call_failed');
       }
     });
   });
@@ -150,15 +145,14 @@ test('P9 file errors omit the source filename and directory from results and log
   });
 });
 
-test('P9 keeps OCR-only output in body_text alongside a description', async () => {
+test('P9 keeps OCR-only output in ExtractResult.text alongside a description', async () => {
   await withTempDir('l9-ocr-', async (dir) => {
     const seen = await observe('ocr', dir);
-    const { receipt } = seen.result as { receipt: { body_text: string; extract_error: unknown } };
-    if (!receipt) fail('Expected a store-bound extraction result for the image');
-    expect(receipt.body_text).toContain(canary.ocr);
-    expect(receipt.body_text).toContain('An ordinary photograph.');
-    expect(JSON.stringify({ ...receipt, body_text: undefined })).not.toContain(canary.ocr);
-    expect(disclosures({ ...seen, result: null }, [canary.ocr])).toEqual([]);
+    const result = seen.result;
+    if (!('status' in result) || result.status !== 'ready') fail('Expected an image extraction');
+    expect(result.text).toContain(canary.ocr);
+    expect(result.text).toContain('An ordinary photograph.');
+    expect(disclosures({ ...seen, result: { ...result, text: '' } }, [canary.ocr])).toEqual([]);
   });
 });
 
