@@ -2,8 +2,10 @@
 
 import type {
   ConnectorContext,
+  ConnectorHttpResponse,
   SourceCostModel,
   SourceDescriptor,
+  SourcePartDescriptor,
 } from '../contracts/connector.ts';
 import type { CredentialStore } from '../contracts/credential-store.ts';
 import type { Store } from '../contracts/store.ts';
@@ -12,6 +14,9 @@ import { type Account, createPrivateReadScope, type ReadScope } from '../types.t
 import { createConnectorHttp } from './http.ts';
 import { commitNormalizedBatch, hashExternalItemId } from './ingest.ts';
 import { createCustomSessionStore } from './oauth.ts';
+import { createSpendGuard, type SpendGuard, type SpendReservation, utcDayString } from './spend.ts';
+
+export { utcDayString };
 
 export interface CreateConnectorContextOptions {
   readonly store: Store;
@@ -20,31 +25,47 @@ export interface CreateConnectorContextOptions {
   readonly credentialStore: CredentialStore;
   readonly limits: Limits;
   readonly signal: AbortSignal;
+  readonly part?: SourcePartDescriptor;
   readonly nowMs?: () => number;
   readonly readScope?: ReadScope;
+  readonly convCache?: Map<string, string>;
+  readonly folderCache?: Map<string, string>;
+  readonly spendGuard?: SpendGuard;
+  readonly trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly onEmit?: () => void;
 }
-
-export const utcDayString = (ms: number): string => new Date(ms).toISOString().slice(0, 10); // number-ok: ISO-8601 YYYY-MM-DD length
 
 export async function isDailySpendCapReached(
   store: Store,
   costModel: SourceCostModel,
   limits: Limits,
   nowMs: number,
+  spendGuard?: SpendGuard,
 ): Promise<boolean> {
+  if (spendGuard) return spendGuard.isCapReached(store, costModel, limits, nowMs);
   if (costModel.kind !== 'metered' || !costModel.daily_cap_limit_name) return false;
   const spent = await store.getDailySpending(costModel.bucket, utcDayString(nowMs));
   return spent.total_microusd >= limits[costModel.daily_cap_limit_name];
 }
 
-export function createConnectorContext(opts: CreateConnectorContextOptions): ConnectorContext {
+export function createManagedConnectorContext(opts: CreateConnectorContextOptions): {
+  readonly ctx: ConnectorContext;
+  readonly releasePendingSpend: () => void;
+} {
   const nowMs = opts.nowMs ?? Date.now;
   const limits = Object.isFrozen(opts.limits) ? opts.limits : Object.freeze({ ...opts.limits });
   const scope = opts.readScope ?? createPrivateReadScope('connector-known');
-  const convCache = new Map<string, string>();
-  const folderCache = new Map<string, string>();
-  const http = createConnectorHttp({
+  const convCache = opts.convCache ?? new Map<string, string>();
+  const folderCache = opts.folderCache ?? new Map<string, string>();
+  const spendGuard = opts.spendGuard ?? createSpendGuard();
+  const pendingSpend: SpendReservation[] = [];
+  const part =
+    opts.part ??
+    opts.descriptor.parts.find((p) => p.partId === opts.account.part) ??
+    opts.descriptor.parts[0];
+  const costModel: SourceCostModel = part?.costModel ?? { kind: 'free' };
+
+  const rawHttp = createConnectorHttp({
     accountId: opts.account.id,
     auth: opts.descriptor.auth,
     credentialStore: opts.credentialStore,
@@ -52,6 +73,30 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
     signal: opts.signal,
     nowMs,
   });
+
+  async function http(req: Parameters<typeof rawHttp>[0]): Promise<ConnectorHttpResponse> {
+    const slot = await spendGuard.tryReserve(opts.store, costModel, limits, nowMs());
+    if (!slot.allowed) {
+      return {
+        outcome: 'rate_limited',
+        status: 429,
+        retryAfterMs: null,
+        message: 'Daily spend cap reached',
+      };
+    }
+    try {
+      const res = await rawHttp(req);
+      if (res.outcome === 'ok' && slot.reservation) {
+        pendingSpend.push(slot.reservation);
+      } else {
+        slot.reservation?.release();
+      }
+      return res;
+    } catch (err) {
+      slot.reservation?.release();
+      throw err;
+    }
+  }
 
   const ctx: ConnectorContext = {
     accountId: opts.account.id,
@@ -82,8 +127,10 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
         source: opts.descriptor.sourceId,
         defaultPart: opts.account.part,
         mode: 'connector',
+        readScope: scope,
         convCache,
         folderCache,
+        trackedWrite: opts.trackedWrite,
         onEmit: opts.onEmit,
       });
       if (res.validationFailed) {
@@ -95,15 +142,27 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
       return { accepted: res.accepted };
     },
     recordSpend: async (entry) => {
-      await opts.store.recordSpending({
-        ...entry,
-        job: 'sync',
-        day_utc: utcDayString(nowMs()),
-      });
+      await spendGuard.recordAndRelease(
+        opts.store,
+        entry,
+        utcDayString(nowMs()),
+        pendingSpend,
+        opts.trackedWrite,
+      );
     },
     ...(opts.descriptor.auth.kind === 'custom_session'
       ? { sessionStore: createCustomSessionStore(opts.credentialStore, opts.account.id) }
       : {}),
   };
-  return Object.freeze(ctx);
+
+  return {
+    ctx: Object.freeze(ctx),
+    releasePendingSpend() {
+      for (const r of pendingSpend.splice(0)) r.release();
+    },
+  };
+}
+
+export function createConnectorContext(opts: CreateConnectorContextOptions): ConnectorContext {
+  return createManagedConnectorContext(opts).ctx;
 }

@@ -1,7 +1,8 @@
 // On-ask freshness checks and scheduled connector syncs (Plan 9, P14, R3, R34, Amendment 2).
 
-import { createConnectorContext, isDailySpendCapReached } from '../connectors/context.ts';
+import { createManagedConnectorContext, isDailySpendCapReached } from '../connectors/context.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
+import type { SpendGuard } from '../connectors/spend.ts';
 import type {
   Connector,
   ConnectorHttpOutcome,
@@ -27,9 +28,15 @@ export interface SyncRunnerDeps {
   readonly credentialStore: CredentialStore;
   readonly limits: Limits;
   readonly elevatedScope: ReadScope;
+  readonly spendGuard: SpendGuard;
+  readonly convCaches: Map<string, Map<string, string>>;
+  readonly folderCaches: Map<string, Map<string, string>>;
+  readonly trackedWrite: <T>(fn: () => Promise<T>) => Promise<T>;
+  readonly trackSync: <T>(promise: Promise<T>) => Promise<T>;
+  readonly isStopping: () => boolean;
   readonly nowMs: () => number;
   readonly onEmit: () => void;
-  readonly onSyncStart: () => void;
+  readonly onSyncStart: (accountId: string) => void;
   readonly onSyncEnd: (accountId: string, updated: Account | null) => void;
   readonly signal: AbortSignal;
 }
@@ -38,6 +45,18 @@ const findPart = (
   d: SourceDescriptor | undefined,
   partId: string,
 ): SourcePartDescriptor | undefined => d?.parts.find((p) => p.partId === partId) ?? d?.parts[0];
+
+const getCache = (
+  outer: Map<string, Map<string, string>>,
+  accountId: string,
+): Map<string, string> => {
+  let inner = outer.get(accountId);
+  if (!inner) {
+    inner = new Map<string, string>();
+    outer.set(accountId, inner);
+  }
+  return inner;
+};
 
 const makeEntry = (
   acct: Account,
@@ -96,67 +115,96 @@ async function recordSyncFailure(
         : failures >= deps.limits.ACCOUNT_STALE_MISSED_INTERVALS
           ? 'stale'
           : 'error';
-  const updated = await deps.store
-    .updateAccountHealth(account.id, {
-      status,
-      last_attempt_at: now,
-      next_attempt_at:
-        code === 'auth_expired' ? null : now + (retryAfterMs ?? deps.limits.WORK_RETRY_BASE_MS),
-      consecutive_failures: failures,
-      last_error: code,
-    })
+  const updated = await deps
+    .trackedWrite(() =>
+      deps.store.updateAccountHealth(account.id, {
+        status,
+        last_attempt_at: now,
+        next_attempt_at:
+          code === 'auth_expired' ? null : now + (retryAfterMs ?? deps.limits.WORK_RETRY_BASE_MS),
+        consecutive_failures: failures,
+        last_error: code,
+      }),
+    )
     .catch(() => null);
   return { entry: makeEntry(account, 'failed', now, itemsEmitted, code), updated };
 }
 
-export async function runAccountSync(
+export function runAccountSync(
   deps: SyncRunnerDeps,
   account: Account,
   descriptor: SourceDescriptor,
   part: SourcePartDescriptor,
   connector: Connector,
 ): Promise<SourceFreshnessEntry> {
-  if (await isDailySpendCapReached(deps.store, part.costModel, deps.limits, deps.nowMs())) {
-    return makeEntry(account, 'cap_reached', deps.nowMs());
+  if (deps.isStopping()) {
+    return Promise.resolve(makeEntry(account, 'skipped', deps.nowMs()));
   }
-  deps.onSyncStart();
-  let updated: Account | null = null;
-  try {
-    const ctx = createConnectorContext({
-      ...deps,
+  const task = (async (): Promise<SourceFreshnessEntry> => {
+    if (
+      await isDailySpendCapReached(
+        deps.store,
+        part.costModel,
+        deps.limits,
+        deps.nowMs(),
+        deps.spendGuard,
+      )
+    ) {
+      return makeEntry(account, 'cap_reached', deps.nowMs());
+    }
+    deps.onSyncStart(account.id);
+    let updated: Account | null = null;
+    const managed = createManagedConnectorContext({
+      store: deps.store,
       account,
       descriptor,
+      part,
+      credentialStore: deps.credentialStore,
+      limits: deps.limits,
+      signal: deps.signal,
+      nowMs: deps.nowMs,
       readScope: deps.elevatedScope,
+      convCache: getCache(deps.convCaches, account.id),
+      folderCache: getCache(deps.folderCaches, account.id),
+      spendGuard: deps.spendGuard,
+      trackedWrite: deps.trackedWrite,
+      onEmit: deps.onEmit,
     });
-    const res = await connector.sync(ctx);
-    const now = deps.nowMs();
-    if (res.outcome === 'ok') {
-      updated = await deps.store.updateAccountHealth(account.id, {
-        status: 'active',
-        last_success_at: now,
-        last_attempt_at: now,
-        next_attempt_at: null,
-        consecutive_failures: 0,
-        last_error: null,
-      });
-      return makeEntry(account, 'synced', now, res.items_emitted);
+    try {
+      const res = await connector.sync(managed.ctx);
+      const now = deps.nowMs();
+      if (res.outcome === 'ok') {
+        updated = await deps.trackedWrite(() =>
+          deps.store.updateAccountHealth(account.id, {
+            status: 'active',
+            last_success_at: now,
+            last_attempt_at: now,
+            next_attempt_at: null,
+            consecutive_failures: 0,
+            last_error: null,
+          }),
+        );
+        return makeEntry(account, 'synced', now, res.items_emitted);
+      }
+      const fail = await recordSyncFailure(
+        deps,
+        account,
+        mapErrorCode(res.outcome),
+        res.items_emitted,
+        res.retry_after_ms,
+      );
+      updated = fail.updated;
+      return fail.entry;
+    } catch {
+      const fail = await recordSyncFailure(deps, account, 'transient', 0);
+      updated = fail.updated;
+      return fail.entry;
+    } finally {
+      managed.releasePendingSpend();
+      deps.onSyncEnd(account.id, updated);
     }
-    const fail = await recordSyncFailure(
-      deps,
-      account,
-      mapErrorCode(res.outcome),
-      res.items_emitted,
-      res.retry_after_ms,
-    );
-    updated = fail.updated;
-    return fail.entry;
-  } catch {
-    const fail = await recordSyncFailure(deps, account, 'transient', 0);
-    updated = fail.updated;
-    return fail.entry;
-  } finally {
-    deps.onSyncEnd(account.id, updated);
-  }
+  })();
+  return deps.trackSync(task);
 }
 
 export async function runFreshnessRequest(
@@ -185,6 +233,9 @@ export async function runFreshnessRequest(
   const sources = await Promise.all(
     targets.map(async ({ account, descriptor, part }): Promise<SourceFreshnessEntry> => {
       const now = deps.nowMs();
+      if (deps.isStopping()) {
+        return makeEntry(account, 'skipped', now);
+      }
       if (
         !options?.force &&
         account.last_success_at !== null &&

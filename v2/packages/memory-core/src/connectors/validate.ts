@@ -97,6 +97,12 @@ function checkItem(
     if (!isObj(raw.sender)) add('sender must be an object or null');
     else {
       if (typeof raw.sender.is_from_me !== 'boolean') add('sender.is_from_me must be a boolean');
+      if (raw.sender.forwarded_from != null && typeof raw.sender.forwarded_from !== 'string') {
+        add('sender.forwarded_from must be a string or null');
+      }
+      if (raw.sender.quoted_author != null && typeof raw.sender.quoted_author !== 'string') {
+        add('sender.quoted_author must be a string or null');
+      }
       if (!Array.isArray(raw.sender.identities)) add('sender.identities must be an array');
       else
         raw.sender.identities.forEach((x, i) =>
@@ -119,6 +125,9 @@ function checkItem(
       if (a.local_path !== undefined) {
         if (mode === 'push') add('attachment_ref.local_path is not allowed on pushed batches');
         else if (!isStr(a.local_path)) add('attachment_ref.local_path invalid');
+      }
+      if (a.filename !== undefined && typeof a.filename !== 'string') {
+        add('attachment_ref.filename invalid');
       }
       if (a.size_bytes !== undefined && (!isInt(a.size_bytes) || a.size_bytes < 0)) {
         add('attachment_ref.size_bytes invalid');
@@ -161,14 +170,38 @@ export function validateNormalizedBatch(
   checkList(raw.conversations, 'conversations', (c, cid) => {
     if (!isStr(c.external_id))
       err.push({ external_id: cid, message: 'conversations.external_id invalid' });
+    if (
+      c.alias_external_ids !== undefined &&
+      (!Array.isArray(c.alias_external_ids) || c.alias_external_ids.some((v: unknown) => !isStr(v)))
+    ) {
+      err.push({
+        external_id: cid,
+        message: 'conversations.alias_external_ids must be an array of non-empty strings',
+      });
+    }
+    if (c.parent_external_id != null && typeof c.parent_external_id !== 'string') {
+      err.push({
+        external_id: cid,
+        message: 'conversations.parent_external_id must be a string or null',
+      });
+    }
     if (!inSet(c.kind, CONV_KIND))
       err.push({ external_id: cid, message: 'conversations.kind invalid' });
     if (typeof c.title !== 'string')
       err.push({ external_id: cid, message: 'conversations.title invalid' });
+    if (c.last_item_at != null && !isInt(c.last_item_at)) {
+      err.push({
+        external_id: cid,
+        message: 'conversations.last_item_at must be an integer or null',
+      });
+    }
     if (c.participants !== undefined) {
       if (!Array.isArray(c.participants))
         err.push({ external_id: cid, message: 'participants must be an array' });
       else c.participants.forEach((p, j) => checkIdentity(p, cid, `participants[${j}]`, err));
+    }
+    if (c.metadata !== undefined && !isObj(c.metadata)) {
+      err.push({ external_id: cid, message: 'conversations.metadata must be an object' });
     }
   });
   checkList(raw.folders, 'folders', (f, fid) => {
@@ -177,6 +210,18 @@ export function validateNormalizedBatch(
     if (!inSet(f.grouping_kind, GROUP_KIND))
       err.push({ external_id: fid, message: 'folders.grouping_kind invalid' });
     if (!isStr(f.name)) err.push({ external_id: fid, message: 'folders.name invalid' });
+    if (f.parent_external_id != null && typeof f.parent_external_id !== 'string') {
+      err.push({
+        external_id: fid,
+        message: 'folders.parent_external_id must be a string or null',
+      });
+    }
+    if (f.path != null && typeof f.path !== 'string') {
+      err.push({ external_id: fid, message: 'folders.path must be a string or null' });
+    }
+    if (f.metadata !== undefined && !isObj(f.metadata)) {
+      err.push({ external_id: fid, message: 'folders.metadata must be an object' });
+    }
   });
   raw.items.forEach((item, idx) => checkItem(item, idx, options.mode, err));
   if (raw.cursor !== undefined && !isObj(raw.cursor))
