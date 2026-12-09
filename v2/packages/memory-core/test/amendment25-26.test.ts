@@ -2,12 +2,16 @@
 // Runs green under both `bun test` and `node --test`.
 
 import { describe, expect, test } from '../../../testkit.ts';
-import type {
-  NextPendingWorkOptions,
-  QueueDeps,
-  Store,
-  StoreVectorQuery,
-  VerbsDeps,
+import {
+  STRONG_IDENTITY_KINDS,
+  isStrongIdentityKind,
+  type IdentityKey,
+  type JoinPeopleResult,
+  type NextPendingWorkOptions,
+  type QueueDeps,
+  type Store,
+  type StoreVectorQuery,
+  type VerbsDeps,
 } from '../src/index.ts';
 import { STORE_CONTRACT_METHODS } from '../conformance/no-side-doors.ts';
 
@@ -40,5 +44,35 @@ describe('L0 Amendments 25 & 26 contracts', () => {
     expect(checks.every(Boolean)).toBe(true);
     expect(STORE_CONTRACT_METHODS).toContain('getActiveIndexVersion');
     expect(STORE_CONTRACT_METHODS).toContain('setActiveIndexVersion');
+  });
+
+  test('Amendment 25 (part B): STRONG_IDENTITY_KINDS, isStrongIdentityKind, IdentityKey, JoinPeopleResult, findIdentity, joinPeople', () => {
+    expect(STRONG_IDENTITY_KINDS).toEqual(['email', 'phone']);
+    expect(isStrongIdentityKind('email')).toBe(true);
+    expect(isStrongIdentityKind('phone')).toBe(true);
+    expect(isStrongIdentityKind('handle')).toBe(false);
+    expect(isStrongIdentityKind('provider_id')).toBe(false);
+    expect(isStrongIdentityKind('custom_lid')).toBe(false);
+    expect(isStrongIdentityKind('')).toBe(false);
+
+    const key: IdentityKey = { kind: 'handle', value_norm: 'walker-1', source: 'synthetic-alpha' };
+    const joined: JoinPeopleResult = { status: 'joined', affected_item_count: 2 };
+    const same: JoinPeopleResult = { status: 'same' };
+    const refused: readonly JoinPeopleResult[] = [
+      { status: 'refused', reason: 'excluded' },
+      { status: 'refused', reason: 'not_found' },
+      { status: 'refused', reason: 'from_is_owner' },
+    ];
+    const findRef: Store['findIdentity'] | undefined = undefined;
+    const joinRef: Store['joinPeople'] | undefined = undefined;
+
+    expect(key.source).toBe('synthetic-alpha');
+    expect(joined.status).toBe('joined');
+    expect(same.status).toBe('same');
+    expect(refused).toHaveLength(3);
+    expect(findRef).toBeUndefined();
+    expect(joinRef).toBeUndefined();
+    expect(STORE_CONTRACT_METHODS).toContain('findIdentity');
+    expect(STORE_CONTRACT_METHODS).toContain('joinPeople');
   });
 });

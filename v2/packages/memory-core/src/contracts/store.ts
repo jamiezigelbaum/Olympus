@@ -31,8 +31,10 @@ import type { SecretScreen } from './secret-screen.ts';
 import type {
   AccountHealthPatch,
   ApplyOwnerRuleChangeResult,
+  IdentityKey,
   ImportSettledItemInput,
   ItemAttachmentInfo,
+  JoinPeopleResult,
   NextPendingWorkOptions,
   OwnerRuleChange,
   OwnerRuleChangeCheck,
@@ -257,7 +259,28 @@ export interface Store {
   upsertConversation(input: UpsertConversationInput): Promise<Conversation>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
   upsertPerson(input: UpsertPersonInput): Promise<Person>;
+  /**
+   * Identities and people (L0 Amendment 25):
+   * - Key. A strong identity (`STRONG_IDENTITY_KINDS`) is one row per (kind, value_norm) across
+   *   every source. Any other identity is one row per (source, kind, value_norm). The table
+   *   holds this.
+   * - `findIdentity` finds a row by its key and nothing else.
+   * - `upsertIdentity` never moves a row to another person and never changes its `source`. On an
+   *   existing key it updates `display_name`, `name_source`, `is_shared` and `link_reason` as
+   *   before and returns the row as it stands; the caller reads `person_id` from the result.
+   * - `joinPeople` is the one function that makes two people one, in one transaction: every
+   *   identity, every `item_people` row and every owner rule that named `from` (as its target,
+   *   or inside a `person_about` or `person_correction` value) names `into`; a duplicate row is
+   *   dropped; the exclusions of both stand for `into`; `into.is_exchanged` is true if either
+   *   was; `from`'s row is removed. Refused, nothing written: the pair is excluded, either is
+   *   missing, or `from` is the owner. `from === into` returns `same`.
+   * - Rules never get weaker by a join: after it every item's stored level equals the level
+   *   worked out from nothing for the people it now names. Where both people had a rule of the
+   *   same kind, the more private one stands.
+   */
   upsertIdentity(input: UpsertIdentityInput): Promise<Identity>;
+  findIdentity(key: IdentityKey): Promise<Identity | null>;
+  joinPeople(fromPersonId: string, intoPersonId: string, reason: string): Promise<JoinPeopleResult>;
   getPersonWithIdentities(
     personId: string,
   ): Promise<{ readonly person: Person; readonly identities: readonly Identity[] } | null>;

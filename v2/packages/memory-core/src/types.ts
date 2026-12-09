@@ -239,6 +239,12 @@ export interface Person {
 }
 
 export type IdentityKind = 'phone' | 'email' | 'handle' | 'provider_id' | (string & {});
+/** The identity kinds that are the same wherever they are seen (L0 Amendment 25). Closed. */
+export const STRONG_IDENTITY_KINDS = ['email', 'phone'] as const;
+export type StrongIdentityKind = (typeof STRONG_IDENTITY_KINDS)[number];
+export function isStrongIdentityKind(kind: string): kind is StrongIdentityKind {
+  return (STRONG_IDENTITY_KINDS as readonly string[]).includes(kind);
+}
 export type IdentityNameSource = 'contact' | 'profile' | 'raw';
 
 export interface Identity {

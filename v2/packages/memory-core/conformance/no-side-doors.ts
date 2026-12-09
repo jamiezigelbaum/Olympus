@@ -44,6 +44,8 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   upsertFolder: true,
   upsertPerson: true,
   upsertIdentity: true,
+  findIdentity: true,
+  joinPeople: true,
   getPersonWithIdentities: true,
   findPeopleByQuery: true,
   addPeopleExclusion: true,

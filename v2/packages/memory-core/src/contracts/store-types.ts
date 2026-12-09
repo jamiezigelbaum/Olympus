@@ -495,6 +495,18 @@ export interface UpsertIdentityInput {
   readonly source: string;
 }
 
+export interface IdentityKey {
+  readonly kind: IdentityKind;
+  readonly value_norm: string;
+  /** Ignored for a strong kind. */
+  readonly source: string;
+}
+
+export type JoinPeopleResult =
+  | { readonly status: 'joined'; readonly affected_item_count: number }
+  | { readonly status: 'same' }
+  | { readonly status: 'refused'; readonly reason: 'excluded' | 'not_found' | 'from_is_owner' };
+
 /**
  * Owner rule write input (R40, L0 Amendment 5).
  * When `target_kind` is `'item'` and `rule_kind` is `'tier'`, the rule also covers the target
