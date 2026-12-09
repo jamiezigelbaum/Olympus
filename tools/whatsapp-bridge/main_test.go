@@ -482,22 +482,25 @@ func TestAudioMediaStoreKeepsSameMessageIDInTwoChatsApart(t *testing.T) {
 	}
 }
 
-// The chat part of the name is normalized like the TypeScript identity, so a
-// re-delivered message (device suffix, case) reuses its file instead of
-// writing a second copy.
-func TestAudioMediaStoreReusesFileForRedeliveredMessage(t *testing.T) {
+// Each delivery owns its media through its own record file’s emit.
+func TestAudioMediaStoreKeepsTwoFilesForRedeliveredMessage(t *testing.T) {
 	helperDir := t.TempDir()
 	store := newTestAudioStore(helperDir, &fakeDownloader{bytes: []byte("voice")})
 
 	first := store.capture(context.Background(), "15551230001@s.whatsapp.net", "3EB0REDELIVER", audioMessage(5))
-	publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "r1", ChatJID: "15551230001@s.whatsapp.net", MediaPath: first.MediaPath})
+	firstPath := publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "3EB0REDELIVER", ChatJID: "15551230001@s.whatsapp.net", MediaPath: first.MediaPath})
 	again := store.capture(context.Background(), "15551230001:7@S.WhatsApp.net", "3EB0REDELIVER", audioMessage(5))
-	publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "r2", ChatJID: "15551230001@s.whatsapp.net", MediaPath: again.MediaPath})
+	secondPath := publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "3EB0REDELIVER", ChatJID: "15551230001@s.whatsapp.net", MediaPath: again.MediaPath})
 	if first.DownloadStatus != "ok" || again.DownloadStatus != "ok" {
 		t.Fatalf("statuses = %q, %q", first.DownloadStatus, again.DownloadStatus)
 	}
-	if first.MediaPath != again.MediaPath {
-		t.Fatalf("redelivery wrote %q, want reuse of %q", again.MediaPath, first.MediaPath)
+	if firstPath == secondPath {
+		t.Errorf("two record files share their published media at %q", firstPath)
+	}
+	for _, path := range []string{firstPath, secondPath} {
+		if got := readFileOrFail(t, path); got != "voice" {
+			t.Errorf("delivery media = %q, want voice", got)
+		}
 	}
 	entries, err := os.ReadDir(filepath.Join(helperDir, spoolDirName, "media", "audio"))
 	if err != nil {
@@ -509,8 +512,8 @@ func TestAudioMediaStoreReusesFileForRedeliveredMessage(t *testing.T) {
 			nonTag = append(nonTag, e.Name())
 		}
 	}
-	if len(nonTag) != 1 {
-		t.Fatalf("media dir holds %d files (%v), want 1", len(nonTag), nonTag)
+	if len(nonTag) != 2 {
+		t.Fatalf("media dir holds %d files (%v), want 2", len(nonTag), nonTag)
 	}
 }
 

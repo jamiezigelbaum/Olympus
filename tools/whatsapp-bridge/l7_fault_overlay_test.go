@@ -33,6 +33,7 @@ var l7BoundaryMethods = strings.Fields(`
 	Chmod Link Rename Remove Sync Close Copy DownloadMediaWithPathToFile
 	Exec ExecContext Query QueryContext QueryRow QueryRowContext Scan Next Err
 	GetFirstDevice GetDevice GetAllDevices GetAllContacts GetContact GetPNForLID GetLIDForPN Save Delete
+	DeleteMedia DownloadHistorySync Logout GetGroupInfo
 `)
 var l7BoundaryPackages = strings.Fields("os syscall io sql sqlstore")
 
@@ -69,6 +70,23 @@ func l7BuildFaultBinary(t *testing.T) string {
 			replacement string
 		}
 		var edits []edit
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != "enqueueWait" || fn.Body == nil {
+				continue
+			}
+			for _, statement := range fn.Body.List {
+				send, ok := statement.(*ast.SendStmt)
+				if !ok {
+					continue
+				}
+				start, end := fset.Position(send.Pos()), fset.Position(send.End())
+				site := fmt.Sprintf("%s:%d:%d/queue", name, start.Line, start.Column)
+				replacement := fmt.Sprintf("seventhQueueBoundary(%q, len(w.records), cap(w.records), false)\n%s\nseventhQueueBoundary(%q, len(w.records), cap(w.records), true)",
+					site, raw[start.Offset:end.Offset], site)
+				edits = append(edits, edit{start.Offset, end.Offset, replacement})
+			}
+		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
@@ -193,6 +211,10 @@ func l7Road(site string) string {
 			return "publish"
 		case strings.Contains(name, ".writeBatch"), strings.Contains(name, ".downloadPath"):
 			return "publish"
+		case seventhObserveCalls && strings.Contains(name, ".startCapture"):
+			return "capture"
+		case seventhObserveCalls && strings.Contains(name, ".resolveStateDir"):
+			return "settle"
 		case strings.Contains(name, ".settleEarlierLeaves"), strings.Contains(name, ".acquireBridgeRun"):
 			return "settle"
 		case strings.HasSuffix(name, ".run"):
@@ -210,13 +232,21 @@ func l7Road(site string) string {
 }
 
 func l7Intercept[F any](site string, fn F, rows ...*sql.Rows) F {
-	if l7Action == "" {
+	if l7Action == "" || !seventhObserveCalls && slices.Contains(
+		[]string{"DeleteMedia", "DownloadHistorySync", "Logout", "GetGroupInfo"},
+		site[strings.LastIndexByte(site, '/')+1:]) {
 		return fn
 	}
 	original := reflect.ValueOf(fn)
 	kind := original.Type()
 	iteration := len(rows) == 1 && strings.HasSuffix(site, "/Next")
 	canFail := iteration || kind.NumOut() != 0 && kind.Out(kind.NumOut()-1) == l7ErrorType
+	invoke := func(args []reflect.Value) []reflect.Value {
+		if kind.IsVariadic() {
+			return original.CallSlice(args)
+		}
+		return original.Call(args)
+	}
 	wrapped := reflect.MakeFunc(kind, func(args []reflect.Value) []reflect.Value {
 		if road := l7Road(site); road != "" {
 			point := road + "/" + site
@@ -245,7 +275,26 @@ func l7Intercept[F any](site string, fn F, rows ...*sql.Rows) F {
 					point += "/" + dst
 				}
 			}
+			point = seventhNameBoundary(point, args)
 			switch {
+			case l7Action == "trace-after" || l7Action == "kill-after":
+				result := invoke(args)
+				success := kind.NumOut() == 0 || kind.Out(kind.NumOut()-1) != l7ErrorType ||
+					result[len(result)-1].IsNil()
+				if iteration {
+					success = result[0].Bool() || rows[0].Err() == nil
+				}
+				if l7Action == "trace-after" {
+					fmt.Fprintf(os.Stderr, "%s%t %s\n", l7TracePrefix, canFail, point)
+					if success {
+						fmt.Fprintln(os.Stderr, seventhSuccessPrefix+point)
+					}
+				}
+				if l7Action == "kill-after" && success && point == l7Target && l7Injected.CompareAndSwap(false, true) {
+					fmt.Fprintln(os.Stderr, l7FaultPrefix+point)
+					seventhKill()
+				}
+				return result
 			case l7Action == "trace":
 				fmt.Fprintf(os.Stderr, "%s%t %s\n", l7TracePrefix, canFail, point)
 			case point == l7Target && l7Injected.CompareAndSwap(false, true):
@@ -284,10 +333,7 @@ func l7Intercept[F any](site string, fn F, rows ...*sql.Rows) F {
 				return []reflect.Value{reflect.ValueOf(failure)}
 			}
 		}
-		if kind.IsVariadic() {
-			return original.CallSlice(args)
-		}
-		return original.Call(args)
+		return invoke(args)
 	})
 	return wrapped.Interface().(F)
 }

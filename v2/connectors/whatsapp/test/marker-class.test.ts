@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+import { inflateSync } from 'node:zlib';
 import type { NormalizedBatch } from '@olympus/memory-core';
 import { describe, expect, makeTempDir, test, withTempDir } from '../../../testkit.ts';
 import { createWhatsAppConnector } from '../src/index.ts';
@@ -288,5 +289,45 @@ describe('L7 marker class test through the program across every disk write kill 
       ).toBe(true);
       await assertNoMarkersOrTempsUnderAccount(accountDir, [textMarker, mediaMarker]);
     });
+  });
+});
+
+test('an inline history notification keeps its compressed message marker inside the hand-over', async () => {
+  await withTempDir('l7-marker-inline-', async (accountDir) => {
+    const helperDir = join(accountDir, 'helper');
+    const marker = 'MKR_TXT_INLINE_NOTIFICATION_d1e7';
+    await mkdir(helperDir);
+    expect(runBridgeDoor(helperDir, 'seed', 'none').status).toBe(0);
+    const kept = spawnSync(bridgeBin, ['-test.run=^TestL7SeventhInlineMarkerFixture$'], {
+      env: {
+        ...process.env,
+        OLYMPUS_WHATSAPP_STATE_DIR: helperDir,
+        OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS: SCOPE,
+        L7_NOTIFICATION_MARKER: marker,
+      },
+    });
+    expect(kept.status).toBe(0);
+
+    const copies: string[] = [];
+    for (const path of await listFilesRecursive(helperDir)) {
+      const raw = await readFile(path);
+      let found = raw.includes(Buffer.from(marker));
+      // The provider wraps the HistorySync message in a zlib stream within
+      // the notification protobuf. Also check plain files and future storage.
+      for (
+        let offset = raw.indexOf(0x78);
+        !found && offset >= 0;
+        offset = raw.indexOf(0x78, offset + 1)
+      ) {
+        try {
+          found = inflateSync(raw.subarray(offset)).includes(Buffer.from(marker));
+        } catch {
+          // A byte with value 0x78 need not start a compressed stream.
+        }
+      }
+      if (found) copies.push(relative(helperDir, path));
+    }
+    expect(copies.length).toBeGreaterThan(0);
+    expect(copies.filter((path) => !path.startsWith('spool/'))).toEqual([]);
   });
 });
