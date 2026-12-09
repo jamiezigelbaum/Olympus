@@ -180,11 +180,11 @@ runVerbsConformance(async (dir) => {
     folder_ids: [namesOnlyFolder.id],
   });
 
+  await store.setActiveIndexVersion('v1');
   const verbs = createVerbs({
     store,
     models: fakeModels.router,
     limits,
-    activeIndexVersion: 'v1',
   });
 
   return {

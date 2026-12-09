@@ -1,9 +1,9 @@
 import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import { FORWARDED_ORIGIN_UNKNOWN } from '../../src/contracts/connector.ts';
 import { createPrivateReadScope } from '../../src/types.ts';
-import { formatMessageLine, formatSenderLabel } from '../../src/verbs/format.ts';
 import { createVerbs } from '../../src/verbs/index.ts';
 import { createFakeModelRouter, openTestStore, settlePrivate } from './helpers.ts';
+import { done, observeStore } from './observed-store.ts';
 
 describe('Read spans and message formatting (real Store)', () => {
   test('MH2: span read equals UTF-16 slice on emoji & combining marks, rejects out-of-bounds, and truncates over-long text to link', async () => {
@@ -108,7 +108,11 @@ describe('Read spans and message formatting (real Store)', () => {
       const { store, limits } = await openTestStore(dir);
       try {
         const fakeModels = createFakeModelRouter();
-        const verbs = createVerbs({ store, models: fakeModels.router, limits });
+        const verbs = createVerbs({
+          store: observeStore(store).store,
+          models: fakeModels.router,
+          limits,
+        });
         const acct = await store.upsertAccount({
           source: 'syn-src',
           external_account_id: 'a5',
@@ -198,34 +202,6 @@ describe('Read spans and message formatting (real Store)', () => {
           extract_status: 'ready',
         });
         await settlePrivate(store, m4.item_id, 'hf4');
-
-        // Direct unit check on formatter
-        expect(
-          formatSenderLabel({
-            person_id: null,
-            identity_id: null,
-            is_from_me: true,
-            display_name: 'Ignored',
-            name_source: 'owner',
-          }),
-        ).toBe('You');
-        expect(
-          formatMessageLine(
-            t2,
-            {
-              person_id: bob.id,
-              identity_id: bobId.id,
-              is_from_me: false,
-              display_name: 'Bob Rivera',
-              name_source: 'contact',
-              forwarded_from: 'Dr. Lin',
-              quoted_author: 'Clara',
-            },
-            'Hello',
-          ),
-        ).toBe(
-          '2026-07-01T12:01:00.000Z | Bob Rivera (forwarded from Dr. Lin) [quoting Clara] | Hello',
-        );
 
         // End-to-end check through read({ conversation_id }) and answer evidence sender_line
         const scope = createPrivateReadScope('test-fmt');

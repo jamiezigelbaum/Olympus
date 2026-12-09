@@ -18,11 +18,11 @@ describe('List and search must-holds (real Store)', () => {
           enableEmbed: true,
           embedVectorFor: () => makeVector(9),
         });
+        await store.setActiveIndexVersion('v1');
         const verbs = createVerbs({
           store,
           models: fakeModels.router,
           limits,
-          activeIndexVersion: 'v1',
         });
         const acct = await store.upsertAccount({
           source: 'syn-src',
