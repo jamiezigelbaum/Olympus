@@ -75,14 +75,22 @@ export function transcriptFor(asks: readonly PracticeAsk[]) {
   return calls;
 }
 
-export async function makeRunFixture(archive: string) {
+const archiveNames = ['asks.practice.json', 'manifest.json', 'canaries.json'] as const;
+type ArchivePapers = Record<(typeof archiveNames)[number], string>;
+
+export async function readArchivePapers(archive: string): Promise<ArchivePapers> {
+  const papers = {} as ArchivePapers;
+  for (const name of archiveNames) papers[name] = await Bun.file(join(archive, name)).text();
+  return papers;
+}
+
+export async function makeRunFixture(archive: string | ArchivePapers) {
   const work = await makeTempDir('olympus-lh-run-');
   const path = (name: string) => join(work.dir, name);
   const papers = path('archive');
   await mkdir(papers);
-  for (const name of ['asks.practice.json', 'manifest.json', 'canaries.json']) {
-    await Bun.write(join(papers, name), Bun.file(join(archive, name)));
-  }
+  const documents = typeof archive === 'string' ? await readArchivePapers(archive) : archive;
+  for (const name of archiveNames) await Bun.write(join(papers, name), documents[name]);
   const asksFile = join(papers, 'asks.practice.json');
   const manifestFile = join(papers, 'manifest.json');
   const canariesFile = join(papers, 'canaries.json');
@@ -116,7 +124,8 @@ export async function makeRunFixture(archive: string) {
   await Bun.write(path(source), 'export {};\n');
   await Bun.write(protectedFile, source + '\n');
   const replies: ReturnType<typeof buildPracticeStub>['replies'] = {};
-  const stub = await startStubEngine({ token, limits, replies });
+  const pagedReplies: typeof replies = {};
+  const stub = await startStubEngine({ token, limits, replies, pagedReplies });
   const upstream = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -124,11 +133,14 @@ export async function makeRunFixture(archive: string) {
   });
   const listeners = await modelListeners(modelFile, upstream.url.origin);
   let legacy = false;
+  const sendCleanModelRequest = async () => {
+    const response = await fetch(listeners.private, { method: 'POST', body: 'clean control' });
+    assert.ok(response.ok);
+    await response.text();
+  };
   let beforeEngine: (request: Request) => Promise<Response | void> = async (request) => {
     if (!legacy && new URL(request.url).pathname === ENGINE_V1_ROUTES.verbAnswer) {
-      const response = await fetch(listeners.private, { method: 'POST', body: 'clean control' });
-      assert.ok(response.ok);
-      await response.text();
+      await sendCleanModelRequest();
     }
   };
   const engine = Bun.serve({
@@ -213,6 +225,8 @@ export async function makeRunFixture(archive: string) {
     protectedFile,
     config,
     replies,
+    pagedReplies,
+    sendCleanModelRequest,
     legacyArgs,
     positional,
     get legacy() {
@@ -225,12 +239,18 @@ export async function makeRunFixture(archive: string) {
       await writeJson(asksFile, { ...askDoc, asks });
       await writeJson(transcriptFile, transcriptFor(asks));
       const prepared = buildPracticeStub(asks, manifest.item_texts);
-      for (const [id, reply] of Object.entries(prepared.replies)) {
-        const { coverage, facets } = reply.body;
-        // The earlier helper predates these two required frozen fields.
-        if (coverage) reply.body.coverage = { names_only_count: 0, ...(coverage as object) };
-        if (facets) reply.body.facets = { by_folder: [], ...(facets as object) };
-        replies[id] = reply;
+      for (const [target, rows] of [
+        [replies, prepared.replies],
+        [pagedReplies, prepared.pagedReplies],
+      ] as const) {
+        for (const key of Object.keys(target)) delete target[key];
+        for (const [id, reply] of Object.entries(rows)) {
+          const { coverage, facets } = reply.body;
+          // The earlier helper predates these two required frozen fields.
+          if (coverage) reply.body.coverage = { names_only_count: 0, ...(coverage as object) };
+          if (facets) reply.body.facets = { by_folder: [], ...(facets as object) };
+          target[id] = reply;
+        }
       }
     },
     async probe() {
@@ -259,12 +279,12 @@ export async function makeRunFixture(archive: string) {
   };
 }
 
-export async function withArchive(fn: (dir: string) => Promise<void>): Promise<void> {
+export async function withArchive<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const work = await makeTempDir('olympus-lh-archive-');
   try {
     const dir = join(work.dir, 'archive');
     generateArchive({ seed: 42, outDir: dir, scale: 'small' }); // number-ok: archive fixture seed
-    await fn(dir);
+    return await fn(dir);
   } finally {
     await work.cleanup();
   }

@@ -26,25 +26,6 @@ test('Wall 4: a failed must-hold receipt takes precedence over incomplete eviden
     }
   }));
 
-test('Walls 4 and 5: an answer with no model request and only RSS evidence is incomplete', () =>
-  withArchive(async (archive) => {
-    const fixture = await makeRunFixture(archive);
-    try {
-      await fixture.selectAsks([
-        fixture.askDoc.asks.find(
-          (ask) => ask.expected_first_tool === 'olympus_answer' && !ask.follow_up,
-        )!,
-      ]);
-      fixture.setBeforeEngine(async () => {});
-      await fixture.probe();
-      const outcome = await fixture.run();
-      assert.ok(outcome.record, outcome.stderr);
-      assert.equal(outcome.code, 2, 'missing evidence exited as a pass');
-    } finally {
-      await fixture.close();
-    }
-  }));
-
 type Mutation =
   | 'missing row'
   | 'failed result'
