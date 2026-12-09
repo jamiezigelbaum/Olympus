@@ -20,7 +20,6 @@ const MODE_DIR_PRIVATE = 0o700; // number-ok: POSIX owner-only directory mode
 const MODE_FILE_PRIVATE = 0o600; // number-ok: POSIX owner-only file mode
 const LOCK_EX = 2; // number-ok: POSIX/BSD/Linux flock(2) exclusive lock
 const LOCK_NB = 4; // number-ok: POSIX/BSD/Linux flock(2) non-blocking flag
-const LOCK_UN = 8; // number-ok: POSIX/BSD/Linux flock(2) unlock flag
 
 type FlockFn = (fd: number, operation: number) => number;
 
@@ -62,8 +61,6 @@ export interface DataFolderHold {
   readonly dataDir: string;
   readonly canonicalDir: string;
   readonly lockPath: string;
-  readonly released: boolean;
-  release(): void;
 }
 
 interface ActiveHoldEntry {
@@ -98,9 +95,11 @@ export function holdDataFolder(dataDir: string): DataFolderHold {
   const canonicalDir = realpathSync(absDir);
 
   const existing = activeHolds.get(canonicalDir);
-  if (existing && !existing.hold.released) {
+  if (existing) {
     if (isSameInode(existing)) return existing.hold;
-    existing.hold.release();
+    throw new Error(
+      `data_folder_lock_replaced: lock file for data folder "${dataDir}" was replaced while held`,
+    );
   }
 
   const lockPath = join(canonicalDir, LOCK_FILENAME);
@@ -114,25 +113,10 @@ export function holdDataFolder(dataDir: string): DataFolderHold {
   }
 
   const st = fstatSync(fd);
-  let released = false;
   const hold: DataFolderHold = {
     dataDir,
     canonicalDir,
     lockPath,
-    get released() {
-      return released;
-    },
-    release() {
-      if (released) return;
-      released = true;
-      const current = activeHolds.get(canonicalDir);
-      if (current?.hold === hold) activeHolds.delete(canonicalDir);
-      try {
-        flock(fd, LOCK_UN);
-      } finally {
-        closeSync(fd);
-      }
-    },
   };
 
   activeHolds.set(canonicalDir, { hold, fd, dev: st.dev, ino: st.ino });

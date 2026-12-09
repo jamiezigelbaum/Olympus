@@ -12,15 +12,16 @@ import {
   type Connector,
   type ConnectorContext,
   type ConnectorHelperRunResult,
+  type ConnectorBilled,
   type ConnectorHttpRequest,
+  type ConnectorRequestSpend,
   type ConnectorHttpResponse,
   type ConnectorLocal,
   type ConnectorLocalListResult,
   type ConnectorLocalReadResult,
   type ConnectorLocalRemoveResult,
-  type ConnectorSpendInput,
   type ConnectorSyncResult,
-  type CustomSessionContext,
+  isCustomSessionContext,
   type CustomSessionStore,
   type NormalizedBatch,
   type SourceAuthSpec,
@@ -49,7 +50,12 @@ const LOCAL_CALL_EMIT_COUNTS = new WeakMap<ScriptedConnectorContextHandle, numbe
  * Validates a NormalizedBatch before acceptance (L0 Amendment 18).
  * Returns `null` when valid, or the refusal reason when invalid.
  */
-export function validateNormalizedBatch(batch: NormalizedBatch): string | null {
+export function validateNormalizedBatch(
+  batch: NormalizedBatch,
+  limits: Limits = DEFAULT_LIMITS,
+): string | null {
+  const membersError = validateFolderMembers(batch, limits);
+  if (membersError !== null) return membersError;
   if (batch.conversations !== undefined) {
     for (const conv of batch.conversations) {
       if (conv.alias_external_ids === undefined) continue;
@@ -69,6 +75,29 @@ export function validateNormalizedBatch(batch: NormalizedBatch): string | null {
         }
         seen.add(alias);
       }
+    }
+  }
+  return null;
+}
+
+/** Amendment 38: each membership page names its folder, part and listing, within the batch bound. */
+function validateFolderMembers(batch: NormalizedBatch, limits: Limits): string | null {
+  if (batch.folder_members === undefined) return null;
+  if (!Array.isArray(batch.folder_members)) return 'folder_members must be a list';
+  for (const m of batch.folder_members) {
+    const label = `folder_members for "${String(m?.folder_external_id)}"`;
+    if (typeof m?.folder_external_id !== 'string' || m.folder_external_id.length === 0) {
+      return 'folder_members entry needs a folder_external_id';
+    }
+    if (typeof m.part !== 'string' || m.part.length === 0) return `${label} needs a part`;
+    if (typeof m.listing !== 'string' || m.listing.length === 0) return `${label} needs a listing`;
+    if (typeof m.last !== 'boolean') return `${label} needs last as true or false`;
+    if (!Array.isArray(m.item_external_ids)) return `${label} item_external_ids must be a list`;
+    if (m.item_external_ids.length > limits.PUSH_BATCH_MAX_ITEMS) {
+      return `${label} names more than PUSH_BATCH_MAX_ITEMS items`;
+    }
+    for (const id of m.item_external_ids) {
+      if (typeof id !== 'string' || id.length === 0) return `${label} has an empty item id`;
     }
   }
   return null;
@@ -105,10 +134,27 @@ export interface ScriptedConnectorContextHandle {
   readonly ctx: ConnectorContext;
   readonly emittedBatches: NormalizedBatch[];
   readonly committedCursors: Readonly<Record<string, unknown>>[];
-  readonly spendRecords: ConnectorSpendInput[];
+  /** What the scripted `http` booked by Amendment 34's rule (ok answers with `spend`). */
+  readonly spendRecords: ConnectorBilled[];
   readonly httpCalls: ConnectorHttpRequest[];
   readonly localCalls: ScriptedConnectorLocalCall[];
   readonly sessionData?: Map<string, string>;
+}
+
+/** Amendment 34's booking for an `ok` answer: what `billed` says, or the maximum when it fails. */
+function scriptedBilled(
+  spend: ConnectorRequestSpend,
+  res: Extract<ConnectorHttpResponse, { readonly outcome: 'ok' }>,
+): ConnectorBilled {
+  const max: ConnectorBilled = { units: 0, cost_microusd: spend.max_cost_microusd };
+  if (!spend.billed) return max;
+  try {
+    const b = spend.billed(res);
+    const whole = (n: unknown): boolean => Number.isInteger(n) && (n as number) >= 0;
+    return whole(b.units) && whole(b.cost_microusd) ? b : max;
+  } catch {
+    return max;
+  }
 }
 
 export function createScriptedConnectorContext(
@@ -117,7 +163,7 @@ export function createScriptedConnectorContext(
 ): ScriptedConnectorContextHandle {
   const emittedBatches: NormalizedBatch[] = [];
   const committedCursors: Readonly<Record<string, unknown>>[] = [];
-  const spendRecords: ConnectorSpendInput[] = [];
+  const spendRecords: ConnectorBilled[] = [];
   const httpCalls: ConnectorHttpRequest[] = [];
   const localCalls: ScriptedConnectorLocalCall[] = [];
   const localCallEmitCounts: number[] = [];
@@ -157,9 +203,15 @@ export function createScriptedConnectorContext(
     local = {
       async list(rel: string): Promise<ConnectorLocalListResult> {
         recordLocal({ kind: 'list', arg: rel });
-        const reason = checkLocalRelPath(rel, true);
+        const reason = checkLocalRelPath(rel, false);
         if (reason !== null) {
           return { outcome: 'item_bad', message: reason };
+        }
+        if (rel !== handover) {
+          return {
+            outcome: 'item_bad',
+            message: `local list answers for handover "${handover}" only (Amendment 35)`,
+          };
         }
         if (!handler?.list) {
           return { outcome: 'item_bad', message: 'no local list handler configured' };
@@ -231,15 +283,14 @@ export function createScriptedConnectorContext(
       }
       const index = httpCalls.length;
       httpCalls.push(prepared.request);
-      if (options.httpHandler) {
-        return await options.httpHandler(prepared.request, index);
+      const res: ConnectorHttpResponse = options.httpHandler
+        ? await options.httpHandler(prepared.request, index)
+        : { outcome: 'ok', status: 200, headers: {}, bodyText: '{}' };
+      const spend = prepared.request.spend;
+      if (spend && res.outcome === 'ok') {
+        spendRecords.push(scriptedBilled(spend, res));
       }
-      return {
-        outcome: 'ok',
-        status: 200,
-        headers: {},
-        bodyText: '{}',
-      };
+      return res;
     },
     async getCursor(): Promise<Readonly<Record<string, unknown>>> {
       return currentCursor;
@@ -248,7 +299,7 @@ export function createScriptedConnectorContext(
       return knownIds.has(externalId);
     },
     async emit(batch: NormalizedBatch): Promise<{ readonly accepted: number }> {
-      const validationError = validateNormalizedBatch(batch);
+      const validationError = validateNormalizedBatch(batch, limits);
       if (validationError !== null) {
         throw new Error(validationError);
       }
@@ -258,9 +309,6 @@ export function createScriptedConnectorContext(
         committedCursors.push(batch.cursor);
       }
       return { accepted: batch.items.length };
-    },
-    async recordSpend(entry: ConnectorSpendInput): Promise<void> {
-      spendRecords.push(entry);
     },
     ...(sessionStore ? { sessionStore } : {}),
     ...(local ? { local } : {}),
@@ -552,7 +600,10 @@ export function runConnectorConformance(
 
       if (isCustom) {
         expect(connector.session).toBeDefined();
-        const sessionCtx = handle.ctx as CustomSessionContext;
+        if (!isCustomSessionContext(handle.ctx)) {
+          throw new Error('a custom-session connector was handed a context with no session store');
+        }
+        const sessionCtx = handle.ctx;
         const begin = await connector.session!.begin(sessionCtx);
         expect(['qr', 'code', 'instructions']).toContain(begin.kind);
         const completed = await connector.session!.complete(

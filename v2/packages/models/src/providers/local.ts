@@ -2,7 +2,7 @@
 // Zero network calls, zero timers, zero try/catch.
 
 import type * as MC from '@olympus/memory-core';
-import type { LocalRunnerSupervisor } from '../local-runner/supervisor.ts';
+import { runnerKindFor, type LocalRunnerSupervisor } from '../local-runner/supervisor.ts';
 import { createTransportProvider } from './transport.ts';
 import { admitBaseJob, admitBaseModel, type ProviderDescriptor } from './types.ts';
 
@@ -16,11 +16,6 @@ export interface LocalProviderOptions {
 const DEFAULT_LOCAL_JOBS: readonly MC.ModelJob[] = ['embed', 'sort', 'answer'];
 const LLAMA_SERVER_JOBS: ReadonlySet<MC.ModelJob> = new Set(['answer', 'sort']);
 
-function runnerKindOf(spec: MC.ModelSpec): string {
-  const r = spec.quirks?.runner;
-  return typeof r === 'string' && r.trim() ? r.trim() : 'llama-server';
-}
-
 export const localDescriptor: ProviderDescriptor = {
   providerId: 'local',
   trustKind: 'local',
@@ -30,7 +25,7 @@ export const localDescriptor: ProviderDescriptor = {
   admitModel(spec) {
     const baseErr = admitBaseModel(localDescriptor, spec);
     if (baseErr) return baseErr;
-    const runner = runnerKindOf(spec);
+    const runner = runnerKindFor(spec);
     return runner !== 'embed-stdio' && runner !== 'llama-server'
       ? `Model "${spec.short_name}": local runner "${runner}" is not implemented`
       : null;
@@ -38,7 +33,7 @@ export const localDescriptor: ProviderDescriptor = {
   admit(spec, job, context) {
     const err = localDescriptor.admitModel(spec);
     if (err) return err;
-    const runner = runnerKindOf(spec);
+    const runner = runnerKindFor(spec);
     if (runner === 'embed-stdio' && job !== 'embed') {
       return `Job "${job}" entry "${spec.short_name}": runner "embed-stdio" only supports "embed"`;
     }

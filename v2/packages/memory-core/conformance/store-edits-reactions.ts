@@ -96,7 +96,7 @@ export function registerStoreEditsConformance(helpers: StoreEditsHelpers): void 
             value_norm: '+15550101234',
             display_name: 'Maya Lin',
             name_source: 'contact',
-            link_reason: 'exact_phone',
+            link_reason: 'shared_phone',
             source: 'synthetic-source',
           });
 

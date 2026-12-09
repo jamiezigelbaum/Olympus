@@ -3,6 +3,7 @@
 
 import type { Limits } from '../limits.ts';
 import type {
+  LinkReasonCode,
   Account,
   AccountStatus,
   Change,
@@ -27,10 +28,14 @@ import type {
 } from '../types.ts';
 import type { SecretScreen } from './secret-screen.ts';
 import type {
+  ApplyFolderMembersInput,
+  ApplyFolderMembersResult,
   AccountHealthPatch,
   ApplyOwnerRuleChangeResult,
   IdentityKey,
   ImportSettledItemInput,
+  ImportedItemInspection,
+  ImportedItemKey,
   ItemAttachmentInfo,
   JoinPeopleResult,
   NextPendingWorkOptions,
@@ -106,6 +111,8 @@ export interface Store {
    *   every later write while it is owed (without waiting), when a store is opened for writing, at
    *   `close()`, and in this method (waiting). A read-only store never tries; this method then
    *   only reports.
+   * - The database writes the journal's debt at every end of an item's text (L0 Amendment 42): the
+   *   row becomes Secret, the row becomes removed, and a row is deleted.
    * - This method returns what is still owed. It never throws for a blocked clear.
    * - The store's own reads are single statements run to their end, so inside one engine a clear
    *   follows its write within the longest single read. Only a program outside the engine can keep
@@ -129,11 +136,13 @@ export interface Store {
    *   throws and never blocks a write.
    * - Removal and a new original cannot cross. The removal happens while the store holds its
    *   write lock. A write that gives an item a `local` original cancels what was owed for that
-   *   item in the same transaction. The caller puts the new file in place only after that write
-   *   commits.
+   *   item in the same transaction. A new file is put in place only by `placeOriginal`, under
+   *   that same lock, after the write that names it has committed; no lane writes, renames or
+   *   creates anything under an account's originals folder (L0 Amendment 37).
    * - No scoped read returns `original`. `nextPendingWork('extract')` is the one place it comes
    *   out.
-   * - A late extract result for an item that is Secret stores no text.
+   * - A late extract result for an item that is Secret stores no text: a case of the rule below,
+   *   "A Secret item is final" (L0 Amendment 42).
    *
    * Media files and disk debt (L0 Amendment 32, Amendment 18's twin):
    * - The database writes the debt. When a chunk that names a `media_sha256` is deleted or stops
@@ -147,10 +156,31 @@ export interface Store {
    *   owed, with the same check of every path component as for originals. It never throws for a
    *   file it cannot remove and never blocks a write. A read-only store reports and removes
    *   nothing. `settleJournal()` reports what is left in `media_owed`.
-   * - No result returns media hashes, and no lane deletes a media file. Whoever puts a media file
-   *   in place does so only after the chunk write that names its hash commits.
+   * - No result returns media hashes, and no lane deletes a media file. A media file is put in
+   *   place only by the store, under its write lock, after reading that a committed chunk names
+   *   its hash. The method arrives with Milestone 2's photo work; until then nothing puts a file
+   *   in the media cache (L0 Amendment 37).
    */
   settleJournal(): Promise<StoreJournalState>;
+  /**
+   * Puts an item's kept original in place (L0 Amendment 37). In one step under the store's write
+   * lock, with no wait inside (the settle function's lock), it reads the item's committed row:
+   * - If the row holds a `local` original, the regular file at `helper_rel` under that item's
+   *   account's helper folder is moved to `accountOriginalPath(dataDir, account, item)` by one
+   *   rename: `placed`.
+   * - If the row holds no `local` original (Secret, removed, or its original cleared since),
+   *   nothing moves: `not_wanted`. The file stays in the hand-over, the connector's to take away.
+   * - The source missing and a regular file already at the destination is `placed` (a replay).
+   * - Anything else is `failed` and changes nothing: a missing source with no destination, a
+   *   link or a directory at either end, a path that fails the layout walk
+   *   (`memory-core/src/layout-walk.ts`, the one walk), a rename the system refuses, an absolute
+   *   `helper_rel` or one with an empty, `.` or `..` part. Never throws for a file, never blocks a
+   *   write, never copies: one rename or nothing.
+   */
+  placeOriginal(input: {
+    readonly item_id: string;
+    readonly helper_rel: string;
+  }): Promise<'placed' | 'not_wanted' | 'failed'>;
 
   // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A,
   // L0 Amendments 4, 5 & 7). See `UpsertItemInput` for the edit-write, parts-only, and
@@ -175,11 +205,39 @@ export interface Store {
   //    its parent — while owner rules matching its inherited folders/conversation and any item rule
   //    naming its parent (upward only; see `upsertOwnerRule` / `deleteOwnerRule`) apply in the same
   //    transaction.
+  //
+  // A Secret item is final (L0 Amendment 42, ruling A):
+  // - An item that is Secret stays Secret. Nothing in Milestone 1 takes an item out of Secret: no
+  //   write, no rule change, no lifted or undone rule, no join, no change of folder, no import.
+  // - An item write to a Secret item writes nothing. `upsertItem` (an edit included),
+  //   `recordExtractResult` and `importSettledItem` on an item that is Secret return at once with
+  //   the row's receipt as stored: level Secret, the stored source of the level, every other field
+  //   false or null. `replaceChunks`, `recordJudgeVerdict` and `rescreenItem` answer
+  //   `applied: false`. The screen is not run and no rule is read. Nothing the write carries
+  //   reaches a statement, so nothing of it reaches the database file or the journal.
+  // - What an ended row keeps (Secret or removed) is one list: what recognises the item and where it
+  //   sits (its id and keys, its references to other rows, its dates, its kinds, its status, its
+  //   level and where the level came from). Nothing anyone outside wrote: no title, no metadata
+  //   value, no text, no error, no model name, no hash of its text, no original. Every table with a
+  //   column that references an item is on one of two lists: rows that go when the item ends, and
+  //   rows that stay because they hold only ids. A set statement over many items may move the ids
+  //   of an ended row; it never gives it anything from the first list.
   upsertItem(input: UpsertItemInput): Promise<UpsertItemResult>;
   recordJudgeVerdict(input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult>;
   recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
   /** Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance). */
   importSettledItem(input: ImportSettledItemInput): Promise<UpsertItemResult>;
+  /**
+   * Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance), as `importSettledItem`
+   * (L0 Amendment 47 part 2). The mover checks what it wrote without reading it.
+   * One entry for each key, in the order given: `null` when the store holds no row for the key,
+   * otherwise what the row holds. It answers for every level and status, Secret and removed
+   * included, and returns no string except ids. More keys than `STORE_PAGE_ROWS` are refused
+   * (`RangeError`) before anything is read.
+   */
+  inspectImportedItems(
+    keys: readonly ImportedItemKey[],
+  ): Promise<readonly (ImportedItemInspection | null)[]>;
   replaceChunks(input: ReplaceChunksInput): Promise<ReplaceChunksResult>;
   /**
    * Re-runs the Store's in-transaction secret screen on an existing item's stored title, body, and metadata.
@@ -343,6 +401,20 @@ export interface Store {
    */
   findConversation(accountId: string, externalId: string): Promise<Conversation | null>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
+  /**
+   * Folder membership has its own door (L0 Amendment 38). In one write: every named item of that
+   * account and part that the store holds gains the folder, and the pair is stamped with
+   * `listing`; a named item the store does not hold is skipped. When `last` is true, the folder
+   * is taken from every item of the account whose stamp for it is not `listing`, by one set
+   * statement that reads no list; a write with `last` false removes nothing. Levels are worked
+   * out again as for any change of an item's folders. A folder the store does not hold, or more
+   * than `PUSH_BATCH_MAX_ITEMS` ids, is refused with a `RangeError` and nothing is written.
+   */
+  applyFolderMembers(input: ApplyFolderMembersInput): Promise<ApplyFolderMembersResult>;
+  /**
+   * On an existing person who is not the owner, `display_name` is not changed: a person's name is
+   * worked out from the person's identities (L0 Amendment 39, below).
+   */
   upsertPerson(input: UpsertPersonInput): Promise<Person>;
   /**
    * Identities and people (L0 Amendment 25):
@@ -351,8 +423,22 @@ export interface Store {
    *   holds this.
    * - `findIdentity` finds a row by its key and nothing else.
    * - `upsertIdentity` never moves a row to another person and never changes its `source`. On an
-   *   existing key it updates `display_name`, `name_source`, `is_shared` and `link_reason` as
-   *   before and returns the row as it stands; the caller reads `person_id` from the result.
+   *   existing key it updates `is_shared` and `link_reason` as before and returns the row as it
+   *   stands; the caller reads `person_id` from the result.
+   * - Names have one rule and the store holds it (L0 Amendment 39):
+   *   - On an existing key `upsertIdentity` replaces `display_name` and `name_source` together,
+   *     and only when the name handed in is not blank and its source stands equal or higher in
+   *     `IDENTITY_NAME_SOURCE_ORDER`. Otherwise both stay. An identity's name never drops in
+   *     source or to blank.
+   *     An identity with no name is held with source raw, whatever source was handed in.
+   *   - A person's name is worked out, never handed in. For a person who is not the owner, the
+   *     same write that writes one of the person's identities, or joins two people, sets the
+   *     person's `display_name` to the name of the person's named identity whose source stands
+   *     highest; among equals, the identity made first. With no named identity the name the person
+   *     was made with stands. It is one statement over one row, found by the index on the person;
+   *     the person's identities are never read into code.
+   *   - So the stored name always equals the name worked out from nothing, whatever the order of
+   *     identity writes and joins.
    * - `joinPeople` is the one function that makes two people one, in one transaction: every
    *   identity, every `item_people` row and every owner rule that named `from` (as its target,
    *   or inside a `person_about` or `person_correction` value) names `into`; a duplicate row is
@@ -365,7 +451,11 @@ export interface Store {
    */
   upsertIdentity(input: UpsertIdentityInput): Promise<Identity>;
   findIdentity(key: IdentityKey): Promise<Identity | null>;
-  joinPeople(fromPersonId: string, intoPersonId: string, reason: string): Promise<JoinPeopleResult>;
+  joinPeople(
+    fromPersonId: string,
+    intoPersonId: string,
+    reason: LinkReasonCode,
+  ): Promise<JoinPeopleResult>;
   /**
    * A person with more than `TOTAL_MATCHING_CAP` identities is refused with a `RangeError` naming
    * the limit, never cut (L0 Amendment 31). The same holds for `listPeopleExclusions`.
@@ -397,7 +487,7 @@ export interface Store {
   //   transaction.
   // - Removing that rule re-evaluates the parent and its children in the same transaction, letting
   //   each child fall back to its own judged level (subject to any other still-active rules and
-  //   P10 Secret immutability).
+  //   P10 Secret immutability: "A Secret item is final", beside `upsertItem`, L0 Amendment 42).
   // - Lowering a parent item via an owner click (`target_kind: 'item'`, e.g. to Private) lowers
   //   only that parent item and leaves any Secure (or Secret) child at its own level.
   // Atomic undo ledger (Amendment 9):
@@ -449,12 +539,21 @@ export interface Store {
     changeId: string,
     nowMs: number,
   ): Promise<{ readonly undone: boolean; readonly affected_item_count: number }>;
-  /** His configuration, returned whole (L0 Amendment 31). */
-  listOwnerRules(filter?: {
-    readonly target_kind?: OwnerRuleTargetKind;
-    readonly target_id?: string;
-    readonly rule_kind?: OwnerRuleKind;
-  }): Promise<readonly OwnerRule[]>;
+  /**
+   * His rules are listed by page (L0 Amendment 41; it corrects Amendment 31 point 4 for this
+   * method only). The answer is in a fixed order; `next_cursor` is null on the last page. One
+   * statement reads at most `limit` plus one rows. A `limit` above `STORE_PAGE_ROWS` is refused with
+   * a `RangeError`. Following the cursor returns every rule once; a rule written between two pages
+   * is returned at most once.
+   */
+  listOwnerRules(
+    filter: {
+      readonly target_kind?: OwnerRuleTargetKind;
+      readonly target_id?: string;
+      readonly rule_kind?: OwnerRuleKind;
+    } | null,
+    page: { readonly limit: number; readonly cursor?: string },
+  ): Promise<{ readonly rules: readonly OwnerRule[]; readonly next_cursor: string | null }>;
 
   // Derived queue "next work" reads and failure tracking (Plan 3.2, R9)
   /**

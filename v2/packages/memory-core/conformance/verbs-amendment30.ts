@@ -16,6 +16,7 @@ import {
 import type { CreateVerbs } from '../src/contracts/verbs.ts';
 import { DEFAULT_LIMITS } from '../src/limits.ts';
 import {
+  type ExtractErrorCode,
   LEVEL_PRIVATE,
   createPrivateReadScope,
   type AnswerInput,
@@ -461,7 +462,7 @@ export function registerVerbsAmendment30Conformance(makeVerbs: VerbsFactory): vo
             readonly title: string;
             readonly extractStatus: 'failed' | 'skipped' | 'pending' | 'ready';
             readonly folderId: string;
-            readonly extractError?: string;
+            readonly extractError?: ExtractErrorCode;
             readonly offset: number;
           }): Promise<string> => {
             const written = await store.upsertItem({
@@ -496,7 +497,7 @@ export function registerVerbsAmendment30Conformance(makeVerbs: VerbsFactory): vo
                 extId: 'a30-omit-failed',
                 title: 'A30_OMIT_FAILED_ALPHA.pdf',
                 extractStatus: 'failed',
-                extractError: 'corrupt pdf stream',
+                extractError: 'failed',
                 folderId: fullFolder.id,
                 offset: 1,
               }),

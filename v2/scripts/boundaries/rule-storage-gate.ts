@@ -15,9 +15,15 @@ import {
   templateSqlText,
   type ModuleEdge,
 } from '../check-boundaries-ast.ts';
-import { COMPOSITION_ROOT, isCheckerFile, isTestOrConformance, type AddBreach } from './types.ts';
+import {
+  COMPOSITION_ROOT,
+  MIGRATOR_ENTRY,
+  isCheckerFile,
+  isTestOrConformance,
+  type AddBreach,
+} from './types.ts';
 
-const IMPORT_SETTLED_METHODS = new Set(['importSettledItem']);
+const IMPORT_SETTLED_METHODS = new Set(['importSettledItem', 'inspectImportedItems']);
 const OWNER_RULE_WRITE_METHODS = new Set([
   'upsertOwnerRule',
   'deleteOwnerRule',
@@ -70,7 +76,11 @@ export function prepareRule3File(params: {
   const allowImportSettled = inMigrator || inStore || inContracts || isTestFile;
   const allowOwnerRuleWrite = inGate || inMigrator || inStore || inContracts || isTestFile;
   const allowStoreFactoryImport =
-    rel === COMPOSITION_ROOT || inStore || isUnitTestFile(rel) || isChecker;
+    rel === COMPOSITION_ROOT ||
+    rel === MIGRATOR_ENTRY ||
+    inStore ||
+    isUnitTestFile(rel) ||
+    isChecker;
 
   const elevatedAliases = new Set<string>(['createElevatedReadScope']);
   for (const edge of edges) {
@@ -199,7 +209,7 @@ export function checkRule3AstNode(
     !ctx.isChecker &&
     matchedMethodReference(node, IMPORT_SETTLED_METHODS)
   ) {
-    add(3, rel, line, 'references importSettledItem outside tools/migrate-v1/**');
+    add(3, rel, line, 'references a mover-only store method outside tools/migrate-v1/**');
   }
 
   if (!ctx.allowOwnerRuleWrite && !ctx.isChecker) {

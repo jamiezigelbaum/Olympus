@@ -24,18 +24,12 @@ const inline: DirectSendHandoff = {
   owner_target: `chatapp:${target}`,
   mode: 'inline_parts',
   parts: [{ index: 1, total: 1, text: partText }],
-  receipt: { sent: true, chars: partText.length, parts: 1 },
 };
 const attachment: DirectSendHandoff = {
   ...inline,
   delivery_id: 'delivery-attachment',
   mode: 'text_attachment',
   attachment: { filename: 'transcript.txt', mime_type: 'text/plain', content: fileText },
-  receipt: {
-    sent: true,
-    chars: fileText.length,
-    parts: DEFAULT_LIMITS.DIRECT_SEND_MAX_INLINE_PARTS + 1,
-  },
 };
 const receipt = { platformMessageIds: [], parts: [], sentAt: Date.now() };
 const sentPart = { index: 0, status: 'sent', results: [] } as const;
@@ -223,7 +217,11 @@ test('must-hold: direct-send handoff stays off the model result', async () => {
   const delivery = await send(inline, sent);
   expect(delivery.payloads).toEqual([{ text: partText }]);
   expect(delivery.result.isError).toBeUndefined();
-  expect(JSON.parse(delivery.result.content[0]!.text)).toEqual(inline.receipt);
+  expect(JSON.parse(delivery.result.content[0]!.text)).toEqual({
+    sent: true,
+    chars: partText.length,
+    parts: 1,
+  });
   expect(JSON.stringify(delivery.result)).not.toContain(target);
   expect(JSON.stringify(delivery.result)).not.toContain(partText);
 });

@@ -1,6 +1,7 @@
 // Queue contract conformance suite (Plan 3.2, 9, R9, P12, P14, L0 Amendment 2).
 // Runs through v2/testkit.ts on both Bun and Node against a real Store in a temp directory.
 
+import { join } from 'node:path';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { createConnectorRegistry } from '../src/connectors/registry.ts';
 import type { Connector, ConnectorContext, SourceDescriptor } from '../src/contracts/connector.ts';
@@ -27,12 +28,16 @@ import {
   type ReadScope,
 } from '../src/types.ts';
 import { QUEUE_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
+import { registerQueueSpendConformance } from './queue-spend.ts';
 import { registerQueueStageConformance } from './queue-stages.ts';
+import { registerQueueWithConnectorConformance } from './queue-with-connector.ts';
 
 export interface QueueConformanceHarness {
   readonly store: Store;
   readonly createQueue: CreateQueue;
   readonly credentialStore: CredentialStore;
+  /** Built-in helper name registered in the queue's helper table (defaults to `'whatsapp-bridge'`). */
+  readonly localHelper?: string;
   readonly cleanup?: () => void | Promise<void>;
 }
 
@@ -125,6 +130,7 @@ function makeOnAskDescriptor(sourceId: string): SourceDescriptor {
 
 function buildDeps(
   harness: QueueConformanceHarness,
+  dataDir: string,
   overrides: Partial<QueueDeps> & {
     readonly sortStage: SortStage;
     readonly elevatedScope: ReadScope;
@@ -141,6 +147,8 @@ function buildDeps(
     credentialStore: overrides.credentialStore ?? harness.credentialStore,
     limits: overrides.limits ?? makeFastLimits(),
     elevatedScope: overrides.elevatedScope,
+    dataDir: overrides.dataDir ?? dataDir,
+    installBinDir: overrides.installBinDir ?? join(dataDir, 'bin'),
     connectors,
     ...(overrides.activeIndexVersion !== undefined
       ? { activeIndexVersion: overrides.activeIndexVersion }
@@ -197,7 +205,7 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           await expect(
             (async () => {
               const badQueue = harness.createQueue(
-                buildDeps(harness, { sortStage: noopSort, elevatedScope: forged }),
+                buildDeps(harness, dir, { sortStage: noopSort, elevatedScope: forged }),
               );
               await badQueue.start();
               await badQueue.stop();
@@ -205,7 +213,7 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           ).rejects.toThrow(/ReadScope|unminted/i);
 
           const queue = harness.createQueue(
-            buildDeps(harness, {
+            buildDeps(harness, dir, {
               sortStage: noopSort,
               elevatedScope: makeElevatedScope('conformance-queue-status'),
             }),
@@ -276,7 +284,7 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
             },
           };
 
-          const queue = harness.createQueue(buildDeps(harness, { sortStage, elevatedScope }));
+          const queue = harness.createQueue(buildDeps(harness, dir, { sortStage, elevatedScope }));
           await queue.start();
           try {
             await waitUntil(async () => {
@@ -379,7 +387,7 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           };
 
           const queue = harness.createQueue(
-            buildDeps(harness, {
+            buildDeps(harness, dir, {
               store: observedStore,
               sortStage,
               elevatedScope,
@@ -455,7 +463,7 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           };
 
           const queue = harness.createQueue(
-            buildDeps(harness, {
+            buildDeps(harness, dir, {
               store: clockedStore,
               sortStage,
               elevatedScope,
@@ -554,7 +562,7 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           };
 
           const queue = harness.createQueue(
-            buildDeps(harness, {
+            buildDeps(harness, dir, {
               store: gatedStore,
               sortStage,
               elevatedScope,
@@ -685,7 +693,7 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
           };
 
           const queue = harness.createQueue(
-            buildDeps(harness, {
+            buildDeps(harness, dir, {
               sortStage: noopSort,
               elevatedScope: makeElevatedScope('conformance-queue-fresh'),
               connectors: [okConnector, failConnector, authConnector],
@@ -740,7 +748,7 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
             },
           };
           const queue = harness.createQueue(
-            buildDeps(harness, {
+            buildDeps(harness, dir, {
               sortStage: noopSort,
               elevatedScope: makeElevatedScope('conformance-queue-no-side-doors'),
             }),
@@ -762,5 +770,7 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
       waitUntil,
       sleepMs,
     });
+    registerQueueSpendConformance({ makeQueue, buildDeps, makeElevatedScope, makeOnAskDescriptor });
+    registerQueueWithConnectorConformance({ makeQueue, buildDeps, makeElevatedScope, sleepMs });
   });
 }

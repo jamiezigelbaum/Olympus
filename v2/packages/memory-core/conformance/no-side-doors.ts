@@ -12,11 +12,13 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   // Lifecycle
   close: true,
   settleJournal: true,
+  placeOriginal: true,
   // Single write path
   upsertItem: true,
   recordJudgeVerdict: true,
   recordExtractResult: true,
   importSettledItem: true,
+  inspectImportedItems: true,
   replaceChunks: true,
   rescreenItem: true,
   // Scoped reads
@@ -44,6 +46,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   upsertConversation: true,
   findConversation: true,
   upsertFolder: true,
+  applyFolderMembers: true,
   upsertPerson: true,
   upsertIdentity: true,
   findIdentity: true,
@@ -92,6 +95,7 @@ const QUEUE_METHOD_MAP: Record<keyof Queue, true> = {
   stop: true,
   requestFreshness: true,
   status: true,
+  withConnector: true,
 };
 
 export const STORE_CONTRACT_METHODS: readonly string[] = Object.freeze(
