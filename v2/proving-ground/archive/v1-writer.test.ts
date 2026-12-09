@@ -161,7 +161,7 @@ test('writes ledger claims, both copy states, manual choices and write intents i
     override_json: JSON.stringify({ kind: 'tier', tier: V1_TIERS.low }),
     set_at: ts,
   };
-  const intent = { ...key, kind: 'secret', created_at: ts };
+  const intent = { ...key, kind: 'secret', written_at: ts };
   const path = writeV1Ledger(storePath(root, '.tier-ledger'), {
     tier_items: [row],
     tier_copies: [

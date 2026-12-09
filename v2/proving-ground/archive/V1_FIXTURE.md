@@ -18,10 +18,10 @@ All v1 legacy level names and the legacy WhatsApp source identifier string live 
 | `olympus-config/tier-rules.json` | 3 owner rules (`rule-published-folder` Dropbox `/published` force v1's lowest level, `rule-newsletter-domain` Gmail `@newsletter.synthetic.example` force v1's lowest level, `rule-health-chat` Telegram `tg-health` prior v1's middle level) |
 | `olympus-config/privacy.json` | Owner privacy profile matching v1 shape |
 | `people-index.sqlite` | `people_meta`, `people_persons` (8 exchanged people), `people_identities` (21: 7 WhatsApp, 7 Gmail, 7 X handle+display-name identities including Maya Chen `@mayachen_dev` and Maya Patel `@mayapatel_ops`), `people_contact_cards` (7), `people_corrections` (3: `not_same` Maya Chen vs Maya Patel, `merge` Zoë Laurent `@lid` + email, `rename` José Álvarez) |
-| `file-extraction-jobs.sqlite` | Exact tagged v1 `job-store.ts` schema (`extraction_jobs` with `corpus_id` and `local_item_id`: 2 rows — failed `lf-unreadable-bin`, completed `lf-scan-pdf`; `extraction_artifacts` keyed by `(corpus_id, local_item_id, artifact_index)`: 1 OCR artifact) |
+| `file-extraction-jobs.sqlite` | Exact tagged v1 `job-store.ts` schema (`extraction_jobs` with `corpus_id` and `local_item_id`: 3 rows — failed `lf-unreadable-bin`, completed `lf-scan-pdf`, indexed `lf-bounded-text`; `extraction_artifacts` keyed by `(corpus_id, local_item_id, artifact_index)`: 1 OCR artifact and 1 bounded text artifact) |
 | `x-bookmarks-api-usage.sqlite` | `x_api_usage_days` (1 row), `x_bookmarks_live_state` (1 row matching live active X count and folder memberships) |
 | `media-cache/<sha256>.jpg` | 3 valid baseline JPEGs referenced by `dropbox.files` photo chunks (`media_path`, `media_sha256`) and `media_judgments` |
-| `files/*` | Real multi-page PDF (`meridian-charter-2026.pdf`, 12 pages), scan PDF (`scanned-receipt-2026.pdf`), XLSX (`q4-studio-budget.xlsx`), DOCX (`ana-sofia-notes.docx`), Pages (`atelier-roadmap.pages`), Keynote (`launch-deck.key`), unreadable binary (`corrupted-ledger-99.bin`), plus generated email HTML/PDF fixtures (`order-nordic-2024.html`, `invoice-rv220-2025.pdf`, `proposal-studio-b-electrical.pdf`) |
+| `files/*` | Real multi-page PDF (`meridian-charter-2026.pdf`, 12 pages), scan PDF (`scanned-receipt-2026.pdf`), XLSX (`q4-studio-budget.xlsx`), DOCX (`ana-sofia-notes.docx`), Pages (`atelier-roadmap.pages`), Keynote (`launch-deck.key`), unreadable binary (`corrupted-ledger-99.bin`), UTF-8 sample log (`fictional-sample-log.txt`), plus generated email HTML/PDF fixtures (`order-nordic-2024.html`, `invoice-rv220-2025.pdf`, `proposal-studio-b-electrical.pdf`) |
 
 ## Per-Source Files and Verified Read-Only SQL Counts (`--scale small`, `--seed 42`)
 
@@ -37,9 +37,9 @@ Verified by opening every generated `.sqlite` database strictly read-only with `
 | `google_drive.docs` | public + low + mid stores + sidecars | 4 | 68 | 14 | 71 | 12 | 1 | 0 | 83 | 83 | — |
 | `dropbox.files` | public + low + mid stores + sidecars | 4 | 77 | 16 | 80 | 13 | 2 | 0 | 94 | 93 | `media-cache/*.jpg` (`media_judgments` rows) |
 | `evernote.notes` | low + mid stores + sidecars | — | 52 | 11 | 51 | 9 | 1 | 0 | 60 | 60 | — |
-| `local.files` | public + low + mid stores + sidecars | 3 | 63 | 14 | 65 | 11 | 2 | 0 | 77 | 76 | `files/*` |
+| `local.files` | public + low + mid stores + sidecars | 3 | 64 | 14 | 66 | 11 | 2 | 0 | 577 | 576 | `files/*` |
 | `archive.imports` (`email.*`, `chat.*`, `note.*`) | `<family>` low + mid stores + sidecars per family | — | 61 | 11 | 60 | 9 | 1 | 0 | 69 | 69 | `raw/archive-imports.json` |
-| **Total (`small`)** | 12 tier sets across 10 sources | **19** | **1,722** | **154** | **1,729** | **130** | **14** | **2** | **1,863** | **1,859** | — |
+| **Total (`small`)** | 12 tier sets across 10 sources | **19** | **1,723** | **154** | **1,730** | **130** | **14** | **2** | **2,363** | **2,359** | — |
 
 Note: store row sums exceed unique active items by 20 because every source plants 2 dual-store items (`case-dual-store` current in both low-domain and mid-domain stores, plus `case-long-excerpt-zero` with a superseded copy in the mid-domain store). At `--scale full`, bulk counts scale to ~230,000 items.
 
@@ -87,6 +87,28 @@ Every source (and `archive.imports`'s `email` family) contains these exact `prov
 | Archive-migrated X bookmarks | `800000000000000000`–`800000000000000002` (`x.bookmarks`) | Low-domain store, `sync_run_id = 'run-x-archive'` (`x_bookmarks_archive`) | `saved_at_estimated = 1` |
 | Voice transcripts | `wa-dm-voice`, `wa-dm-voice-pt-long`, `wa-dm-voice-self` (`V1_WA_SOURCE`), `tg-voice-1` (`telegram`) | Low-domain store, audio MIME + transcript text chunk + spoken WAVs | Transcript preserved without re-transcription |
 | Photo & scan OCR text | `photo-kayak`, `photo-receipt`, `photo-lab` (`dropbox`), `lf-scan-pdf` (`local.files`) | `chunks.media_path`, `media_sha256`, `media_judgments`, `file-extraction-jobs.sqlite` | OCR text, `media-cache` refs, and vectors preserved |
+
+## Bounded local file and ledger schema
+
+`local.files:lf-bounded-text` (`local_files:lf-bounded-text` on disk) is the indexed
+prefix of a generated 2,020,000-character UTF-8 file. Its 2,000,000 characters
+occupy 2,200,000 bytes across 500 chunks of 4,000 characters. The source file
+occupies 2,222,000 bytes.
+
+- `v1-archive:src/workers/file-extraction/extractors/bounded-text.ts:27` sets
+  the character ceiling. `v1-archive:src/workers/file-extraction/extractors/bounded-text.ts:150`
+  caps the text and emits
+  `bounded_text_truncated`. Lines 209–229 carry `sourceChars` and
+  `truncationReason` in the structural reference.
+- `v1-archive:src/workers/file-extraction/extractors/text.ts:387` records plain
+  text as an indexed, whole-file text derivation.
+- `v1-archive:src/workers/file-extraction/job-store.ts:2568` declares
+  `extraction_artifacts` with `structural_ref_json`, `warnings_json`, and
+  `chars`. Lines 2468–2471 serialize the derivation into those columns.
+- `v1-archive:src/workers/connector-store/local-index.ts:273` sets the chunk
+  size. Lines 21808–21815 trim the bounded text and slice it into chunks.
+- `v1-archive:src/workers/classification/tier-ledger.ts:6828` declares
+  `tier_write_intents.written_at`.
 
 ## Composing L8 class fixtures
 
