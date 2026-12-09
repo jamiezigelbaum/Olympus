@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import type { ChunkMemberInput, ChunkWriteRefusal, UpsertChunkInput } from '../contracts/store.ts';
 import { LEVEL_SECRET, type ItemStatus, type Level } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { validateChunkOffsets } from './helpers.ts';
+import { hasOriginalsTable, validateChunkOffsets } from './helpers.ts';
 import type { VectorOps } from './vectors.ts';
 
 export interface ChunkAnchor {
@@ -297,18 +297,17 @@ export function purgeDerivedForItems(
   const delJv = hasJv
     ? db.prepare('DELETE FROM item_judge_verdicts WHERE item_id = ?', 'purge_del_jv')
     : null;
+  const clrOrig = hasOriginalsTable(db)
+    ? db.prepare(
+        'UPDATE items SET original = NULL WHERE id = ? AND original IS NOT NULL',
+        'purge_clr_orig',
+      )
+    : null;
   for (const id of itemIds) {
     delWf.run(id);
     delJv?.run(id);
+    clrOrig?.run(id);
     vectorOps.deletedItemIds.push(id);
   }
   return purged;
-}
-
-export function checkpointAfterSecretPurge(db: SqliteDatabase): void {
-  try {
-    db.pragma('wal_checkpoint(TRUNCATE)');
-  } catch {
-    // Another reader holds a snapshot; the next checkpoint scrubs the WAL.
-  }
 }

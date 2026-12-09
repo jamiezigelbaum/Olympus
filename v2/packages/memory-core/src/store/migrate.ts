@@ -5,9 +5,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SqliteDatabase } from './driver.ts';
 
-const MIGRATIONS = [
-  { version: 1, filename: '0001_initial.sql' },
-  { version: 2, filename: '0002_fts_and_indexes.sql' },
+const MIGRATION_FILES = [
+  '0001_initial.sql',
+  '0002_fts_and_indexes.sql',
+  '0003_aliases_and_originals.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 
@@ -25,18 +26,19 @@ export function runMigrations(db: SqliteDatabase, maxVersion?: number): number {
           .get<{ v: number }>()?.v ?? 0,
       )
     : 0;
-  for (const m of MIGRATIONS) {
-    if (m.version <= version) continue;
-    if (maxVersion !== undefined && m.version > maxVersion) break;
-    const sql = readFileSync(join(MIGRATIONS_DIR, m.filename), 'utf8');
+  for (let idx = 0; idx < MIGRATION_FILES.length; idx += 1) {
+    const nextVersion = idx + 1;
+    if (nextVersion <= version) continue;
+    if (maxVersion !== undefined && nextVersion > maxVersion) break;
+    const sql = readFileSync(join(MIGRATIONS_DIR, MIGRATION_FILES[idx]!), 'utf8');
     db.transaction(() => {
       db.exec(sql);
       db.prepare('INSERT INTO schema_version(version, applied_at) VALUES (?, ?)', 'record_sv').run(
-        m.version,
+        nextVersion,
         Date.now(),
       );
     })();
-    version = m.version;
+    version = nextVersion;
   }
   return version;
 }

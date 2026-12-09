@@ -1,7 +1,7 @@
 // Deterministic hashing, cursor encoding, row projection helpers, sender resolution, and offset validation.
 
 import { createHash } from 'node:crypto';
-import type { ScopedItem, UpsertChunkInput } from '../contracts/store.ts';
+import type { ItemOriginal, ScopedItem, UpsertChunkInput } from '../contracts/store.ts';
 import type {
   Chunk,
   Identity,
@@ -11,6 +11,7 @@ import type {
   TotalMatching,
   WorkFailure,
 } from '../types.ts';
+import type { SqliteDatabase } from './driver.ts';
 
 export const hashItemId = (accountId: string, externalId: string): string =>
   createHash('sha256').update(accountId).update('\0').update(externalId).digest('hex');
@@ -75,6 +76,63 @@ export function validateChunkOffsets(
       );
     }
   }
+}
+
+const ORIGINALS_TABLE_DBS = new WeakSet<SqliteDatabase>();
+
+export function hasOriginalsTable(db: SqliteDatabase): boolean {
+  if (ORIGINALS_TABLE_DBS.has(db)) return true;
+  const row = db
+    .prepare(
+      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'originals_owed'",
+      'orig_has_tbl',
+    )
+    .get<{ ok: number }>();
+  if (row !== undefined) {
+    ORIGINALS_TABLE_DBS.add(db);
+    return true;
+  }
+  return false;
+}
+
+export function serializeItemOriginal(original: ItemOriginal): string {
+  return JSON.stringify(original);
+}
+
+export function parseItemOriginal(raw: unknown): ItemOriginal | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (parsed.kind === 'local' && typeof parsed.mime_type === 'string') {
+      return {
+        kind: 'local',
+        mime_type: parsed.mime_type,
+        ...(typeof parsed.filename === 'string' ? { filename: parsed.filename } : {}),
+        ...(typeof parsed.size_bytes === 'number' ? { size_bytes: parsed.size_bytes } : {}),
+      };
+    }
+    if (
+      parsed.kind === 'remote' &&
+      typeof parsed.url === 'string' &&
+      typeof parsed.mime_type === 'string'
+    ) {
+      return {
+        kind: 'remote',
+        url: parsed.url,
+        mime_type: parsed.mime_type,
+        ...(typeof parsed.filename === 'string' ? { filename: parsed.filename } : {}),
+        ...(typeof parsed.size_bytes === 'number' ? { size_bytes: parsed.size_bytes } : {}),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function originalKindFromRaw(raw: unknown): 'local' | 'remote' | null {
+  return parseItemOriginal(raw)?.kind ?? null;
 }
 
 export const mapPerson = (r: Record<string, unknown>): Person => ({

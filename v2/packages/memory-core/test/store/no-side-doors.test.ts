@@ -10,6 +10,7 @@ import { LEVEL_SECURE, createElevatedReadScope } from '../../src/types.ts';
 // Frozen Store surface. The conformance helper is not present at this revision.
 const storeMethods = {
   close: true,
+  settleJournal: true,
   upsertItem: true,
   recordJudgeVerdict: true,
   recordExtractResult: true,

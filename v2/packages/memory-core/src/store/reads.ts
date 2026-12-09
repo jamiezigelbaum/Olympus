@@ -44,6 +44,8 @@ import {
   buildItemFilterSql,
   buildTrigramQuery,
   escapeLike,
+  expandSearchNameKinds,
+  hasItemLevelFilter,
   placeholders,
   pushInFilter,
 } from './filters.ts';
@@ -255,18 +257,19 @@ export function createStoreReaders(
       query: StoreListFoldersQuery,
     ): Promise<readonly FolderCard[]> {
       assertMintedReadScope(scope);
+      const f = query.filter;
       const c: string[] = [];
       const p: SqlParam[] = [];
-      pushInFilter(c, p, 'a.source', query.filter?.source);
-      if (query.filter?.account_id !== undefined) {
+      pushInFilter(c, p, 'a.source', f?.source);
+      if (f?.account_id !== undefined) {
         c.push('fld.account_id = ?');
-        p.push(query.filter.account_id);
+        p.push(f.account_id);
       }
-      if (query.filter?.folder !== undefined) {
+      if (f?.folder !== undefined) {
         c.push(
           "(fld.id = ? OR LOWER(fld.name) = LOWER(?) OR LOWER(COALESCE(fld.path, '')) = LOWER(?))",
         );
-        p.push(query.filter.folder, query.filter.folder, query.filter.folder);
+        p.push(f.folder, f.folder, f.folder);
       }
       if (query.cursor) {
         const cur = decodeCursor<{ n?: string; id?: string }>(query.cursor);
@@ -275,6 +278,26 @@ export function createStoreReaders(
         }
         c.push('(LOWER(fld.name) > ? OR (LOWER(fld.name) = ? AND fld.id > ?))');
         p.push(cur.n, cur.n, cur.id);
+      }
+      const bounded = Math.max(1, Math.min(query.limit, limits.LIST_MAX_LIMIT));
+      if (hasItemLevelFilter(f)) {
+        const ib = buildItemFilterSql(f, 'i');
+        const allC = ["i.status = 'live'", 'i.tier != ?', ...ib.clauses, ...c];
+        return db
+          .prepare(
+            `SELECT fld.id AS folder_id, fld.account_id, a.source, fld.grouping_kind, fld.name,
+               fld.path, fld.parent_folder_id, fld.sync_mode,
+               COUNT(DISTINCT i.id) AS item_count
+             FROM folders fld
+             JOIN accounts a ON a.id = fld.account_id
+             JOIN item_folders ifd ON ifd.folder_id = fld.id
+             JOIN items i ON i.id = ifd.item_id
+             WHERE ${allC.join(' AND ')}
+             GROUP BY fld.id
+             ORDER BY LOWER(fld.name) ASC, fld.id ASC LIMIT ?`,
+            'read_list_folders_filtered',
+          )
+          .all<FolderCard>(LEVEL_SECRET, ...ib.params, ...p, bounded);
       }
       const whereSql = c.length > 0 ? `WHERE ${c.join(' AND ')}` : '';
       return db
@@ -288,11 +311,7 @@ export function createStoreReaders(
            ORDER BY LOWER(fld.name) ASC, fld.id ASC LIMIT ?`,
           'read_list_folders',
         )
-        .all<FolderCard>(
-          LEVEL_SECRET,
-          ...p,
-          Math.max(1, Math.min(query.limit, limits.LIST_MAX_LIMIT)),
-        );
+        .all<FolderCard>(LEVEL_SECRET, ...p, bounded);
     },
 
     async countItems(
@@ -516,19 +535,26 @@ export function createStoreReaders(
       scope: ReadScope,
       query: string,
       limit = limits.LIST_DEFAULT_LIMIT,
+      kinds?: readonly DisambiguationCandidate['kind'][],
     ): Promise<readonly DisambiguationCandidate[]> {
       assertMintedReadScope(scope);
       const trimmed = query.trim();
       if (!trimmed) return [];
+      const entityKinds = expandSearchNameKinds(kinds);
+      if (entityKinds && entityKinds.length === 0) return [];
       const bounded = Math.max(1, Math.min(limit, limits.LIST_MAX_LIMIT));
       const tri = buildTrigramQuery(trimmed);
+      const kindSql = entityKinds
+        ? `AND ne.entity_kind IN (${placeholders(entityKinds.length)})`
+        : '';
+      const kindParams: SqlParam[] = entityKinds ?? [];
       const rows = tri
         ? db
             .prepare(
               `SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail
                FROM names_trigram_fts nf
                JOIN names_fts_entries ne ON ne.rowid = nf.rowid
-               WHERE names_trigram_fts MATCH ? LIMIT ?`,
+               WHERE names_trigram_fts MATCH ? ${kindSql} LIMIT ?`,
               'read_names_tri',
             )
             .all<{
@@ -537,11 +563,12 @@ export function createStoreReaders(
               name: string;
               source: string;
               detail: string | null;
-            }>(tri, bounded * 2)
+            }>(tri, ...kindParams, bounded * 2)
         : db
             .prepare(
-              `SELECT entity_kind, target_id, name, source, detail
-               FROM names_fts_entries WHERE LOWER(name) LIKE ? ESCAPE '\\' LIMIT ?`,
+              `SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail
+               FROM names_fts_entries ne
+               WHERE LOWER(ne.name) LIKE ? ESCAPE '\\' ${kindSql} LIMIT ?`,
               'read_names_like',
             )
             .all<{
@@ -550,7 +577,7 @@ export function createStoreReaders(
               name: string;
               source: string;
               detail: string | null;
-            }>(`%${escapeLike(trimmed.toLowerCase())}%`, bounded * 2);
+            }>(`%${escapeLike(trimmed.toLowerCase())}%`, ...kindParams, bounded * 2);
 
       const seen = new Set<string>();
       const raw: {

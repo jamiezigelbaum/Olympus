@@ -21,7 +21,6 @@ const canary = 'zjournalcanaryq7m9';
 const cleanScreen = createScriptedSecretScreen();
 const hitScreen = createScriptedSecretScreen(canary);
 const ownFile = fileURLToPath(import.meta.url);
-const clean = { clear_owed_since: null };
 
 function screening() {
   let enabled = false;
@@ -104,9 +103,9 @@ async function setup(
     conversation_id: room.id,
     ...(inheritFolder ? { parent_item_id: parent.item_id } : { folder_ids: [folder.id] }),
   } as const;
-  const embedding = new Float32Array(Math.ceil(canary.length / Float32Array.BYTES_PER_ELEMENT));
+  const { fts, vectors } = canaryQueries();
+  const embedding = vectors.vector;
   const embeddingBytes = new Uint8Array(embedding.buffer);
-  embeddingBytes.set(Buffer.from(canary));
   const item = await store.upsertItem({
     ...input,
     chunks: [
@@ -136,13 +135,11 @@ async function setup(
     error: canary,
     now_ms: Date.now(),
   });
-  const fts = { query: canary, limit: 10 };
-  const vectors = { vector: embedding, limit: 10, index_version: indexVersion };
   assert.equal((await store.getItem(high, item.item_id))?.body_text, input.body_text);
   assert.equal((await store.searchNames(high, canary))[0]?.id, item.item_id);
   assert.equal((await store.searchFts(high, fts)).hits[0]?.chunk_id, 'journal-chunk');
   assert.equal((await store.searchVectors(high, vectors)).hits[0]?.chunk_id, 'journal-chunk');
-  return { item, input, parentInput, room, folder, person, undoId, fts, vectors };
+  return { item, input, parentInput, room, folder, person, undoId };
 }
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
@@ -226,12 +223,33 @@ async function holdView(dir: string) {
   return db;
 }
 
-async function assertPurged(store: Store, fixture: Fixture, dir: string) {
-  const id = fixture.item.item_id;
+function canaryQueries() {
+  const vector = new Float32Array(Math.ceil(canary.length / Float32Array.BYTES_PER_ELEMENT));
+  new Uint8Array(vector.buffer).set(Buffer.from(canary));
+  return {
+    fts: { query: canary, limit: 10 },
+    vectors: { vector, limit: 10, index_version: indexVersion },
+  };
+}
+
+const startingFiles = [journal, database] as const;
+type StartingFile = (typeof startingFiles)[number];
+
+async function checkpointFixture(dir: string) {
+  const db = await openDatabase(join(dir, database), deps);
+  try {
+    assert.deepEqual(db.pragma('wal_checkpoint(TRUNCATE)'), [{ busy: 0, log: 0, checkpointed: 0 }]);
+  } finally {
+    db.close();
+  }
+}
+
+async function assertPurged(store: Store, id: string, dir: string) {
+  const { fts, vectors } = canaryQueries();
   assert.equal(await store.getItem(high, id), null);
   assert.deepEqual(await store.getChunksForItem(high, id), []);
-  assert.deepEqual((await store.searchFts(high, fixture.fts)).hits, []);
-  assert.deepEqual((await store.searchVectors(high, fixture.vectors)).hits, []);
+  assert.deepEqual((await store.searchFts(high, fts)).hits, []);
+  assert.deepEqual((await store.searchVectors(high, vectors)).hits, []);
   assert.deepEqual(await store.searchNames(high, canary), []);
   assert.ok(!(await store.listWorkFailures()).some(({ item_id }) => item_id === id));
   const db = await openDatabase(join(dir, database), { ...deps, readonly: true });
@@ -254,10 +272,28 @@ async function assertPurged(store: Store, fixture: Fixture, dir: string) {
   }
 }
 
-async function journalState(dir: string) {
+async function assertPurgeState(
+  dir: string,
+  id: string,
+  owed: boolean,
+  step: string,
+  writer?: Store,
+) {
+  // Read-only settlement reports the debt without clearing it.
   const reader = await openStore(dir, { ...deps, readonly: true });
   try {
-    return await reader.settleJournal();
+    const files = await filesWithCanary(dir);
+    const { clear_owed_since } = await reader.settleJournal();
+    await assertPurged(writer ?? reader, id, dir);
+    if (files.length > 0) {
+      assert.equal(typeof clear_owed_since, 'number', `${step}: canary in ${files.join(', ')}`);
+    }
+    if (owed) {
+      assert.equal(typeof clear_owed_since, 'number', step);
+    } else {
+      assert.equal(clear_owed_since, null, step);
+    }
+    return files;
   } finally {
     await reader.close();
   }
@@ -307,58 +343,66 @@ async function runChild(mode: string, dir: string, promotion: Promotion) {
   const writer = await openStore(dir, { ...deps, secretScreen: screen.secretScreen });
   // Leave the connection open after the promotion so only SIGKILL can end this writer.
   console.log('writer ready');
-  assert.equal((await lines.next()).value, 'seed');
+  const { value: start } = await lines.next();
+  assert.ok(start === database || start === journal);
   const fixture = await preparePromotion(writer, promotion);
+  if (start === database) await checkpointFixture(dir);
   console.log(fixture.item.item_id);
   assert.equal((await lines.next()).value, 'purge');
   await promotions[promotion](writer, fixture, screen);
   await lines.next();
 }
 
-async function killedAfterCommit(dir: string, promotion: Promotion) {
+async function killedAfterCommit(dir: string, promotion: Promotion, start: StartingFile) {
   const writer = startChild('writer', dir, promotion);
   try {
     assert.equal(await writer.receive(), 'writer ready');
+    const seed = async () => {
+      writer.child.stdin.write(`${start}\n`);
+      const id = await writer.receive();
+      assert.ok(id);
+      assert.deepEqual(await filesWithCanary(dir), [start]);
+      return id;
+    };
+    let id = start === database ? await seed() : undefined;
     const reader = startChild('reader', dir, promotion);
-    const probe = await openDatabase(join(dir, database), { ...deps, readonly: true });
     try {
       assert.equal(await reader.receive(), 'view held');
-      writer.child.stdin.write('seed\n');
-      const id = await writer.receive();
-      const get = () =>
-        probe
-          .prepare('SELECT tier, body_text FROM items WHERE id = ?')
-          .get<{ tier: number; body_text: string | null }>(id);
-      assert.equal(get()?.tier, LEVEL_PRIVATE);
-      assert.deepEqual(await filesWithCanary(dir), [journal]);
-      writer.child.stdin.write('purge\n');
-      // Observe the commit from a different connection, even if the writer is inside
-      // its first checkpoint. Keep the other process's old view pinned until SIGKILL.
-      const deadline = Date.now() + 5_000;
-      while (get()?.tier !== LEVEL_SECRET && Date.now() < deadline) {
-        await setImmediate();
-      }
-      assert.deepEqual(get(), { tier: LEVEL_SECRET, body_text: null });
-      assert.equal(writer.child.kill('SIGKILL'), true);
-      assert.deepEqual(await writer.exit, [null, 'SIGKILL']);
-      assert.deepEqual(await filesWithCanary(dir), [journal]);
-
-      reader.child.stdin.end('release\n');
-      assert.deepEqual(await reader.exit, [0, null]);
-      assert.deepEqual(await filesWithCanary(dir), [journal]);
-      const { clear_owed_since } = await journalState(dir);
-      assert.equal(typeof clear_owed_since, 'number', 'the clear was owed in the committed write');
-
-      const reopened = await openStore(dir, deps);
+      id ??= await seed();
+      const probe = await openDatabase(join(dir, database), { ...deps, readonly: true });
       try {
-        assert.deepEqual(await filesWithCanary(dir), []);
-        assert.deepEqual(await journalState(dir), clean);
-        assert.equal(await reopened.getItem(high, id), null);
+        const get = () =>
+          probe
+            .prepare('SELECT tier, body_text FROM items WHERE id = ?')
+            .get<{ tier: number; body_text: string | null }>(id!);
+        assert.equal(get()?.tier, LEVEL_PRIVATE);
+        writer.child.stdin.write('purge\n');
+        // Observe the commit from a fresh statement, even inside the first checkpoint.
+        const deadline = Date.now() + 5_000;
+        while (get()?.tier !== LEVEL_SECRET && Date.now() < deadline) {
+          await setImmediate();
+        }
+        assert.deepEqual(get(), { tier: LEVEL_SECRET, body_text: null });
+        await assertPurgeState(dir, id, true, 'committed with external reader');
+
+        assert.equal(writer.child.kill('SIGKILL'), true);
+        assert.deepEqual(await writer.exit, [null, 'SIGKILL']);
+        await assertPurgeState(dir, id, true, 'writer killed');
+
+        reader.child.stdin.end('release\n');
+        assert.deepEqual(await reader.exit, [0, null]);
+        await assertPurgeState(dir, id, true, 'external reader released');
+
+        const reopened = await openStore(dir, deps);
+        try {
+          await assertPurgeState(dir, id, false, 'writer reopened', reopened);
+        } finally {
+          await reopened.close();
+        }
       } finally {
-        await reopened.close();
+        probe.close();
       }
     } finally {
-      probe.close();
       await reader.stop();
     }
   } finally {
@@ -375,7 +419,7 @@ const columns = [
 ] as const;
 type Column = (typeof columns)[number];
 
-async function liveCase(dir: string, promotion: Promotion, column: Column) {
+async function liveCase(dir: string, promotion: Promotion, column: Column, start: StartingFile) {
   const screen = screening();
   const options = {
     ...deps,
@@ -383,8 +427,8 @@ async function liveCase(dir: string, promotion: Promotion, column: Column) {
     limits: { ...deps.limits, DB_BUSY_TIMEOUT_MS: 25 },
   };
   const writer = await openStore(dir, options);
-  const reader = column.startsWith('held view') ? await holdView(dir) : undefined;
-  let readerReleased = false;
+  const held = column.startsWith('held view');
+  let reader: Awaited<ReturnType<typeof holdView>> | undefined;
   try {
     if (column === 'large untruncated journal') {
       const initialSize = (await stat(join(dir, journal))).size;
@@ -400,49 +444,34 @@ async function liveCase(dir: string, promotion: Promotion, column: Column) {
       }
       assert.ok((await stat(join(dir, journal))).size > initialSize * 2, 'WAL did not grow');
     }
+    if (held && start === journal) reader = await holdView(dir);
     const fixture = await preparePromotion(writer, promotion);
-    assert.ok((await filesWithCanary(dir)).includes(journal), 'fixture never reached the WAL');
-    if (column === 'no reader') {
-      // Seed the main file as well. This checkpoint is strictly before promotion.
-      const fixtureDb = await openDatabase(join(dir, database), options);
-      try {
-        assert.deepEqual(fixtureDb.pragma('wal_checkpoint(TRUNCATE)'), [
-          { busy: 0, log: 0, checkpointed: 0 },
-        ]);
-      } finally {
-        fixtureDb.close();
-      }
-      assert.ok(
-        (await filesWithCanary(dir)).includes(database),
-        'fixture never reached the main file',
-      );
-    }
+    const id = fixture.item.item_id;
+    if (start === database) await checkpointFixture(dir);
+    assert.deepEqual(await filesWithCanary(dir), [start]);
+    if (held && start === database) reader = await holdView(dir);
+
     await promotions[promotion](writer, fixture, screen);
-    const remaining = await filesWithCanary(dir);
-    // Inspect the journal before any explicit settlement can fix the writer's work.
-    if (!reader) {
-      assert.deepEqual(remaining, []);
-      await assertPurged(writer, fixture, dir);
-      assert.deepEqual(await journalState(dir), clean);
-      return;
-    }
-    assert.deepEqual(remaining, [journal], 'the held view must leave real canary bytes in the WAL');
-    await assertPurged(writer, fixture, dir);
+    const remaining = await assertPurgeState(dir, id, held, 'promotion returned', writer);
+    if (!reader) return;
+    assert.ok(remaining.includes(start), `the old view must pin the canary in ${start}`);
+
     const owed = await writer.settleJournal();
     assert.equal(typeof owed.clear_owed_since, 'number', 'blocked checkpoint must report debt');
-    assert.deepEqual(await journalState(dir), owed);
-    assert.deepEqual(await filesWithCanary(dir), [journal]);
+    await assertPurgeState(dir, id, true, 'settlement attempted with held reader', writer);
+
     reader.close();
-    readerReleased = true;
+    reader = undefined;
+    await assertPurgeState(dir, id, true, 'held reader released', writer);
+
     if (column === 'held view then ordinary write') {
       await account(writer, 'retry-write');
     } else {
-      assert.deepEqual(await writer.settleJournal(), clean);
+      assert.equal((await writer.settleJournal()).clear_owed_since, null);
     }
-    assert.deepEqual(await filesWithCanary(dir), []);
-    assert.deepEqual(await journalState(dir), clean);
+    await assertPurgeState(dir, id, false, 'debt paid', writer);
   } finally {
-    if (reader && !readerReleased) reader.close();
+    reader?.close();
     await writer.close();
   }
 }
@@ -471,13 +500,15 @@ async function runReadingThread({
 function registerTests() {
   for (const promotion of Object.keys(promotions) as Promotion[]) {
     for (const column of columns) {
-      test(`Secret journal: ${promotion} / ${column}`, async () => {
-        await withTempDir('l1-secret-journal-', (dir) =>
-          column === 'SIGKILL with external reader'
-            ? killedAfterCommit(dir, promotion)
-            : liveCase(dir, promotion, column),
-        );
-      });
+      for (const start of startingFiles) {
+        test(`Secret journal: ${promotion} / ${column} / seeded in ${start}`, async () => {
+          await withTempDir('l1-secret-journal-', (dir) =>
+            column === 'SIGKILL with external reader'
+              ? killedAfterCommit(dir, promotion, start)
+              : liveCase(dir, promotion, column, start),
+          );
+        });
+      }
     }
   }
 

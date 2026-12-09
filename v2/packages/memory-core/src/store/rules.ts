@@ -12,9 +12,10 @@ import {
   type OwnerRuleTargetKind,
   type TierSource,
 } from '../types.ts';
-import { checkpointAfterSecretPurge, purgeDerivedForItems } from './chunks.ts';
+import { purgeDerivedForItems } from './chunks.ts';
 import type { SqliteDatabase, SqlParam } from './driver.ts';
 import { placeholders } from './filters.ts';
+import { hasOriginalsTable } from './helpers.ts';
 import {
   loadRuleLookup,
   resolveEffectiveTierForItem,
@@ -25,7 +26,6 @@ import {
 import { createVectorOps, type VectorOps } from './vectors.ts';
 
 export {
-  checkpointAfterSecretPurge,
   purgeDerivedForItems,
   resolveEffectiveTierForItem,
   resolveOwnRuleTier,
@@ -35,7 +35,6 @@ export {
 export interface RuleMutationOutcome<T> {
   readonly result: T;
   readonly vectorOps: VectorOps;
-  readonly purgedSecret: boolean;
 }
 
 export interface RuleChangeSpec {
@@ -58,6 +57,45 @@ interface CandidateItemRow {
 
 const FOLDER_KINDS = "('folder','label','tag','notebook')";
 
+/**
+ * Single recursive subtree query answering "which items depend on this item"
+ * (Fix 1: whole subtree in parent-before-child depth order, whatever each child follows).
+ */
+export const ITEM_SUBTREE_CTE =
+  'WITH RECURSIVE item_sub(id, parent_item_id, depth) AS (' +
+  'SELECT id, parent_item_id, 0 FROM items WHERE id = ? ' +
+  'UNION ALL ' +
+  'SELECT i.id, i.parent_item_id, item_sub.depth + 1 ' +
+  'FROM items i JOIN item_sub ON i.parent_item_id = item_sub.id)';
+
+export interface SubtreeDescendantRow {
+  readonly id: string;
+  readonly parent_item_id: string;
+  readonly depth: number;
+  readonly conversation_id: string | null;
+  readonly status: string;
+  readonly follows_conv: number;
+  readonly follows_folders: number;
+}
+
+export function queryItemDescendants(db: SqliteDatabase, rootId: string): SubtreeDescendantRow[] {
+  return db
+    .prepare(
+      `${ITEM_SUBTREE_CTE}
+       SELECT s.id, s.parent_item_id, s.depth,
+              i.conversation_id, i.status,
+              COALESCE(ci.follows_conv, 0) AS follows_conv,
+              COALESCE(ci.follows_folders, 0) AS follows_folders
+       FROM item_sub s
+       JOIN items i ON i.id = s.id
+       LEFT JOIN child_inheritance ci ON ci.item_id = s.id
+       WHERE s.depth > 0
+       ORDER BY s.depth ASC`,
+      'rule_sub_desc',
+    )
+    .all<SubtreeDescendantRow>(rootId);
+}
+
 function activeSubtreeSql(table: 'folders' | 'conversations'): string {
   const pCol = table === 'folders' ? 'parent_folder_id' : 'parent_conversation_id';
   const kPred =
@@ -76,9 +114,7 @@ function targetSelector(
 ): { readonly sql: string; readonly params: SqlParam[] } {
   if (kind === 'item') {
     return {
-      sql:
-        'items.id IN (WITH RECURSIVE ch(id) AS (SELECT ? UNION ALL ' +
-        'SELECT i.id FROM items i JOIN ch ON i.parent_item_id = ch.id) SELECT id FROM ch)',
+      sql: `items.id IN (${ITEM_SUBTREE_CTE} SELECT id FROM item_sub)`,
       params: [id],
     };
   }
@@ -133,7 +169,7 @@ function recomputeByWhere(
   whereParams: readonly SqlParam[],
   now: number,
   vectorOps: VectorOps,
-): { readonly affected: number; readonly purgedSecret: boolean } {
+): number {
   const lookup = loadRuleLookup(db);
   const baseWhere = `items.status = 'live' AND items.tier_source != 'secret_screen' AND (${whereSql})`;
   const rows = db
@@ -146,7 +182,7 @@ function recomputeByWhere(
       'rule_rec_rows',
     )
     .all<CandidateItemRow>(...whereParams);
-  if (rows.length === 0) return { affected: 0, purgedSecret: false };
+  if (rows.length === 0) return 0;
 
   const foldersByItem =
     lookup.rules.folder.size > 0
@@ -157,10 +193,15 @@ function recomputeByWhere(
       ? loadLinkMap(db, 'item_people', 'person_id', baseWhere, whereParams)
       : null;
 
+  const origCol = hasOriginalsTable(db)
+    ? `, original = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE original END`
+    : '';
   const upd = db.prepare(
     `UPDATE items SET tier = ?, tier_source = ?,
        body_text = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE body_text END,
-       tier_model = ?, judge_version = ?, judged_hash = ?, judged_at = ?, updated_at = ?
+       title = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE title END,
+       metadata_json = CASE WHEN ? = ${LEVEL_SECRET} THEN '{}' ELSE metadata_json END,
+       tier_model = ?, judge_version = ?, judged_hash = ?, judged_at = ?, updated_at = ?${origCol}
      WHERE id = ?`,
     'rule_rec_upd',
   );
@@ -180,23 +221,27 @@ function recomputeByWhere(
       personIds: peopleByItem?.get(r.id) ?? [],
     });
     if (r.tier !== next.tier || r.tier_source !== next.tierSource) {
-      upd.run(
+      const args: SqlParam[] = [
         next.tier,
         next.tierSource,
+        next.tier,
+        next.tier,
         next.tier,
         next.tierModel,
         next.judgeVersion,
         next.judgedHash,
         next.judgedAt,
         now,
-        r.id,
-      );
+      ];
+      if (origCol) args.push(next.tier);
+      args.push(r.id);
+      upd.run(...args);
       if (next.tier === LEVEL_SECRET) secretIds.push(r.id);
       affected += 1;
     }
   }
   if (secretIds.length > 0) purgeDerivedForItems(db, secretIds, vectorOps);
-  return { affected, purgedSecret: secretIds.length > 0 };
+  return affected;
 }
 
 function recordRuleChangeRow(
@@ -229,8 +274,8 @@ export function recomputeItems(
   itemIds: readonly string[],
   now: number,
   vectorOps: VectorOps,
-): { readonly affected: number; readonly purgedSecret: boolean } {
-  if (!itemIds.length) return { affected: 0, purgedSecret: false };
+): number {
+  if (!itemIds.length) return 0;
   return recomputeByWhere(
     db,
     `items.id IN (${placeholders(itemIds.length)})`,
@@ -238,6 +283,16 @@ export function recomputeItems(
     now,
     vectorOps,
   );
+}
+
+export function recomputeConversationSubtree(
+  db: SqliteDatabase,
+  conversationId: string,
+  now: number,
+  vectorOps: VectorOps,
+): number {
+  const sel = targetSelector('conversation', conversationId);
+  return recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
 }
 
 export function applyUpsertOwnerRule(
@@ -283,12 +338,9 @@ export function applyUpsertOwnerRule(
       )!;
 
     let affected = 0;
-    let purgedSecret = false;
     if (input.rule_kind === 'tier' && nextTier !== null) {
       const sel = targetSelector(input.target_kind, input.target_id);
-      const rec = recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
-      affected = rec.affected;
-      purgedSecret = rec.purgedSecret;
+      affected = recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
     }
 
     const changeId = input.change
@@ -302,7 +354,6 @@ export function applyUpsertOwnerRule(
         ...(changeId !== undefined ? { change_id: changeId } : {}),
       },
       vectorOps,
-      purgedSecret,
     };
   })();
 }
@@ -326,18 +377,14 @@ export function applyDeleteOwnerRule(
       return {
         result: { deleted: false, affected_item_count: 0 },
         vectorOps,
-        purgedSecret: false,
       };
     }
 
     db.prepare('DELETE FROM owner_rules WHERE id = ?', 'rule_del').run(ruleId);
     let affected = 0;
-    let purgedSecret = false;
     if (rule.rule_kind === 'tier') {
       const sel = targetSelector(rule.target_kind, rule.target_id);
-      const rec = recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
-      affected = rec.affected;
-      purgedSecret = rec.purgedSecret;
+      affected = recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
     }
 
     const changeId = change ? recordRuleChangeRow(db, change, rule.id, rule, null, now) : undefined;
@@ -349,7 +396,6 @@ export function applyDeleteOwnerRule(
         ...(changeId !== undefined ? { change_id: changeId } : {}),
       },
       vectorOps,
-      purgedSecret,
     };
   })();
 }
@@ -374,7 +420,7 @@ export function applyUndoOwnerRuleChange(
       .prepare('SELECT * FROM changes WHERE id = ?', 'rule_undo_get')
       .get<Change>(changeId);
     if (!row || row.undone_at !== null || row.target_kind !== 'owner_rule') {
-      return { result: { undone: false, affected_item_count: 0 }, vectorOps, purgedSecret: false };
+      return { result: { undone: false, affected_item_count: 0 }, vectorOps };
     }
 
     const beforeRule = parseRuleSnapshot(row.before_json);
@@ -404,13 +450,10 @@ export function applyUndoOwnerRuleChange(
     }
 
     let affected = 0;
-    let purgedSecret = false;
     const targetRule = beforeRule ?? afterRule;
     if (targetRule && targetRule.rule_kind === 'tier') {
       const sel = targetSelector(targetRule.target_kind, targetRule.target_id);
-      const rec = recomputeByWhere(db, sel.sql, sel.params, nowMs, vectorOps);
-      affected = rec.affected;
-      purgedSecret = rec.purgedSecret;
+      affected = recomputeByWhere(db, sel.sql, sel.params, nowMs, vectorOps);
     }
 
     db.prepare(
@@ -421,7 +464,6 @@ export function applyUndoOwnerRuleChange(
     return {
       result: { undone: true, affected_item_count: affected },
       vectorOps,
-      purgedSecret,
     };
   })();
 }

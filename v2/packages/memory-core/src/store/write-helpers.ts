@@ -4,13 +4,22 @@
 import type { SecretScreen } from '../contracts/secret-screen.ts';
 import type {
   ImportSettledItemInput,
+  ItemOriginal,
   RecordExtractResultInput,
   UpsertItemInput,
 } from '../contracts/store.ts';
-import { LEVEL_SECRET, LEVEL_SECURE, type Item, type Level, type TierSource } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
-import { parseJsonObject } from './helpers.ts';
 import {
+  LEVEL_SECRET,
+  LEVEL_SECURE,
+  type Item,
+  type ItemStatus,
+  type Level,
+  type TierSource,
+} from '../types.ts';
+import type { SqliteDatabase } from './driver.ts';
+import { parseJsonObject, serializeItemOriginal } from './helpers.ts';
+import {
+  queryItemDescendants,
   recomputeItems,
   resolveEffectiveTierForItem,
   resolveOwnRuleTier,
@@ -22,7 +31,22 @@ export type DbItemRow = Omit<Item, 'is_from_me' | 'saved_at_estimated' | 'extrac
   readonly is_from_me: number;
   readonly saved_at_estimated: number;
   readonly extract_partial: number;
+  readonly original?: string | null;
 };
+
+export function resolveNextOriginalJson(params: {
+  readonly kind: 'upsert' | 'extract' | 'import_settled';
+  readonly status: ItemStatus;
+  readonly tier: Level;
+  readonly inputOriginal: ItemOriginal | null | undefined;
+  readonly existingOriginal: string | null | undefined;
+}): string | null {
+  if (params.status !== 'live' || params.tier === LEVEL_SECRET) return null;
+  if (params.kind === 'extract') return params.existingOriginal ?? null;
+  if (params.inputOriginal === null) return null;
+  if (params.inputOriginal !== undefined) return serializeItemOriginal(params.inputOriginal);
+  return params.existingOriginal ?? null;
+}
 
 export interface ParentRow {
   readonly id: string;
@@ -133,13 +157,9 @@ export function propagateParentChanges(
   folderIds: readonly string[],
   now: number,
   vectorOps: VectorOps,
-): boolean {
-  const chSt = db.prepare(
-    `SELECT c.id, c.conversation_id, ci.follows_conv, ci.follows_folders
-     FROM items c JOIN child_inheritance ci ON ci.item_id = c.id
-     WHERE c.parent_item_id = ? AND c.status = 'live'`,
-    'prop_children',
-  );
+): void {
+  const descendants = queryItemDescendants(db, rootId);
+  if (descendants.length === 0) return;
   const updConv = db.prepare(
     'UPDATE items SET conversation_id = ?, updated_at = ? WHERE id = ?',
     'prop_conv',
@@ -150,39 +170,32 @@ export function propagateParentChanges(
     'prop_ins_f',
   );
   const fGet = db.prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'prop_fget');
-  const queue: { id: string; conv: string | null; folders: readonly string[] }[] = [
-    { id: rootId, conv: convId, folders: folderIds },
-  ];
-  const recomputeIds: string[] = [];
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    const children = chSt.all<{
-      id: string;
-      conversation_id: string | null;
-      follows_conv: number;
-      follows_folders: number;
-    }>(cur.id);
-    for (const ch of children) {
-      if (!ch.follows_conv && !ch.follows_folders) continue;
-      if (ch.follows_conv) updConv.run(cur.conv, now, ch.id);
-      if (ch.follows_folders) {
-        delF.run(ch.id);
-        for (const fid of cur.folders) insF.run(ch.id, fid, now);
-      }
-      recomputeIds.push(ch.id);
-      const nextFolders = ch.follows_folders
-        ? cur.folders
-        : fGet.all<{ folder_id: string }>(ch.id).map((r) => r.folder_id);
-      queue.push({
-        id: ch.id,
-        conv: ch.follows_conv ? cur.conv : ch.conversation_id,
-        folders: nextFolders,
-      });
+  const convByItem = new Map<string, string | null>([[rootId, convId]]);
+  const foldersByItem = new Map<string, readonly string[]>([[rootId, folderIds]]);
+  const liveIds: string[] = [];
+
+  for (const desc of descendants) {
+    const parentConv = convByItem.get(desc.parent_item_id) ?? null;
+    const parentFolders = foldersByItem.get(desc.parent_item_id) ?? [];
+    if (desc.follows_conv === 1) {
+      if (desc.conversation_id !== parentConv) updConv.run(parentConv, now, desc.id);
+      convByItem.set(desc.id, parentConv);
+    } else {
+      convByItem.set(desc.id, desc.conversation_id);
     }
+    if (desc.follows_folders === 1) {
+      delF.run(desc.id);
+      for (const fid of parentFolders) insF.run(desc.id, fid, now);
+      foldersByItem.set(desc.id, parentFolders);
+    } else {
+      foldersByItem.set(
+        desc.id,
+        fGet.all<{ folder_id: string }>(desc.id).map((r) => r.folder_id),
+      );
+    }
+    if (desc.status === 'live') liveIds.push(desc.id);
   }
-  return recomputeIds.length > 0
-    ? recomputeItems(db, recomputeIds, now, vectorOps).purgedSecret
-    : false;
+  if (liveIds.length > 0) recomputeItems(db, liveIds, now, vectorOps);
 }
 
 export interface TierResolutionResult {
@@ -352,7 +365,17 @@ export function resolveWriteTier(params: {
       judgedAt = resolved.judgedAt;
     }
   }
-  if (tier === LEVEL_SECRET) body = null;
+  if (tier === LEVEL_SECRET) {
+    body = null;
+    if (!scr.secret_detected) {
+      title = null;
+      metaJson = '{}';
+    }
+    tierModel = null;
+    judgeVersion = null;
+    judgedHash = null;
+    judgedAt = null;
+  }
 
   return {
     title,
