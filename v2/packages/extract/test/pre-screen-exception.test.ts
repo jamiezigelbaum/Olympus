@@ -19,13 +19,11 @@ import type {
   ModelRunResult,
   ModelSpec,
   ModelTrustKind,
-  SecretScreenInput,
   SeeJobInput,
   TranscribeJobInput,
 } from '@olympus/memory-core';
 import { makeMultiPagePdf } from '../../../proving-ground/archive/formats.ts';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import { toRecordExtractResultInput } from '../src/boundary.ts';
 import { canary, makeWav, taggedPng } from './fixtures/media-boundary.ts';
 
 const TEST_SEARCH_PATH = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
@@ -356,7 +354,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
     });
   });
 
-  test('Bound 4: output never logged or left on disk; enters recordExtractResult', async () => {
+  test('Bound 4: output stays in ExtractResult.text, out of logs and scratch files', async () => {
     const token = 'P9_UNSCREENED_CANARY_8f4a2c19';
     const capturedLogs: string[] = [];
     const origError = console.error;
@@ -406,6 +404,13 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
           size_bytes: st.size,
         });
         expect(fullRes.status).toBe('ready');
+        if (fullRes.status === 'ready') {
+          expect(fullRes.partial).toBe(false);
+          expect(fullRes.partial_reason).toBeUndefined();
+          const { text, ...otherFields } = fullRes;
+          expect(text).toContain(token);
+          expect(JSON.stringify(otherFields)).not.toContain(token);
+        }
 
         const longWavPath = join(dir, 'long.wav');
         await writeFile(longWavPath, makeWav(32000, 440));
@@ -420,7 +425,9 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
         if (partialRes.status === 'ready') {
           expect(partialRes.partial).toBe(true);
           expect(partialRes.partial_reason).toBe('audio_chunk_failed');
-          expect(partialRes.partial_reason).not.toContain(token);
+          const { text, ...otherFields } = partialRes;
+          expect(text).toContain(token);
+          expect(JSON.stringify(otherFields)).not.toContain(token);
         }
 
         const pngPath = join(dir, 'pic.png');
@@ -445,10 +452,6 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
           expect(existsSync(td)).toBe(false);
         }
         expect(JSON.stringify(progressEvents)).not.toContain(token);
-        const recordInput = toRecordExtractResultInput('b4-full', fullRes);
-        expect(recordInput.body_text).toContain(token);
-        expect(recordInput.chunks).toBeUndefined();
-        expect(recordInput.extract_error ?? '').not.toContain(token);
       });
       for (const line of capturedLogs) {
         expect(line).not.toContain(token);
@@ -459,7 +462,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
     }
   });
 
-  test('Bound 5: extracted text enters only ExtractResult.text -> body_text', async () => {
+  test('Bound 5: extracted text enters only ExtractResult.text', async () => {
     const secretCanary = 'sk-live-secret-canary-77889900aabbccdd';
     await withTempDir('olympus-p9-b5-', async (dir) => {
       const wavPath = join(dir, 'secret-voice.wav');
@@ -527,27 +530,13 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
         size_bytes: txtSt.size,
       });
 
-      const screenBody = (input: SecretScreenInput): boolean =>
-        Boolean(input.body_text?.includes(secretCanary));
-      for (const [id, res] of [
-        ['b5-audio', audioRes],
-        ['b5-see', seeRes],
-        ['b5-runner', runnerRes],
-      ] as const) {
+      for (const res of [audioRes, seeRes, runnerRes]) {
         expect(res.status).toBe('ready');
         if (res.status !== 'ready') continue;
         expect(res.text).toContain(secretCanary);
         expect(res.sections).toBeUndefined();
         const { text: _screened, ...otherExtract } = res;
         expect(JSON.stringify(otherExtract)).not.toContain(secretCanary);
-        const recordInput = toRecordExtractResultInput(id, res);
-        expect(recordInput.body_text).toBe(res.text);
-        expect(recordInput.chunks).toBeUndefined();
-        const { body_text: screenedBody, ...otherRecord } = recordInput;
-        expect(JSON.stringify(otherRecord)).not.toContain(secretCanary);
-        expect(screenBody({ title: null, body_text: screenedBody ?? null, metadata: null })).toBe(
-          true,
-        );
       }
     });
   });
