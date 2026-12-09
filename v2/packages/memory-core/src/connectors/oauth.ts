@@ -1,0 +1,247 @@
+// Declarative OAuth2 (PKCE, DCR, single-flight refresh) and custom session store
+// (Plan 9, R12, freeze review B). Credentials never leave CredentialStore to connectors.
+
+import { createHash, randomBytes } from 'node:crypto';
+import type { CustomSessionStore, SourceAuthSpec } from '../contracts/connector.ts';
+import type { CredentialMetadata, CredentialStore } from '../contracts/credential-store.ts';
+import type { Limits } from '../limits.ts';
+
+export type OAuth2Spec = Extract<SourceAuthSpec, { readonly kind: 'oauth2' }>;
+
+export const oauthAccessKey = (id: string): string => `${id}.oauth.access_token`;
+export const oauthRefreshKey = (id: string): string => `${id}.oauth.refresh_token`;
+export const oauthClientSecretKey = (id: string): string => `${id}.oauth.client_secret`;
+export const apiKeyCredentialKey = (id: string): string => `${id}.api_key`;
+
+const PKCE_BYTES = 32; // number-ok: RFC 7636 PKCE verifier entropy (32 octets)
+const STATE_BYTES = 16; // number-ok: RFC 6749 OAuth2 CSRF state nonce (16 octets)
+
+interface TokenPayload {
+  readonly access_token?: string;
+  readonly refresh_token?: string;
+  readonly expires_in?: number;
+}
+
+export function createCustomSessionStore(
+  store: CredentialStore,
+  accountId: string,
+): CustomSessionStore {
+  const prefix = `${accountId}.session.`;
+  return {
+    get: async (key) => (await store.get(`${prefix}${key}`))?.secret ?? null,
+    set: (key, val) => store.set(`${prefix}${key}`, val, { account_id: accountId }),
+    delete: (key) => store.delete(`${prefix}${key}`),
+    keys: async () => (await store.listKeys(prefix)).map((k) => k.slice(prefix.length)),
+  };
+}
+
+export interface BeginOAuth2Options {
+  readonly redirectUri: string;
+  readonly clientId?: string;
+  readonly registrationUrl?: string;
+  readonly limits: Limits;
+}
+
+export async function beginOAuth2(auth: OAuth2Spec, opts: BeginOAuth2Options) {
+  let clientId = opts.clientId ?? '';
+  let clientSecret: string | undefined;
+  if (auth.dcr && !clientId && opts.registrationUrl) {
+    const res = await fetch(opts.registrationUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Olympus',
+        redirect_uris: [opts.redirectUri],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: auth.clientAuth === 'none' ? 'none' : 'client_secret_post',
+      }),
+      signal: AbortSignal.timeout(opts.limits.CONNECTOR_HTTP_STALL_MS),
+    });
+    if (!res.ok) throw new Error(`OAuth DCR failed (${res.status})`);
+    const data = (await res.json()) as { client_id?: string; client_secret?: string };
+    if (!data.client_id) throw new Error('OAuth DCR returned no client_id');
+    clientId = data.client_id;
+    clientSecret = data.client_secret;
+  }
+
+  const state = randomBytes(STATE_BYTES).toString('base64url');
+  const url = new URL(auth.authUrl);
+  const qp = url.searchParams;
+  qp.set('response_type', 'code');
+  if (clientId) qp.set('client_id', clientId);
+  qp.set('redirect_uri', opts.redirectUri);
+  if (auth.scopes.length > 0) qp.set('scope', auth.scopes.join(' '));
+  qp.set('state', state);
+  let codeVerifier: string | undefined;
+  if (auth.pkce) {
+    codeVerifier = randomBytes(PKCE_BYTES).toString('base64url');
+    qp.set('code_challenge', createHash('sha256').update(codeVerifier).digest('base64url'));
+    qp.set('code_challenge_method', 'S256');
+  }
+  for (const [k, v] of Object.entries(auth.extraAuthParams ?? {})) qp.set(k, v);
+  return { authorizeUrl: url.toString(), state, codeVerifier, clientId, clientSecret };
+}
+
+async function exchangeToken(
+  auth: OAuth2Spec,
+  params: URLSearchParams,
+  opts: {
+    readonly clientId?: string;
+    readonly clientSecret?: string;
+    readonly stallMs: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<TokenPayload | null> {
+  const headers: Record<string, string> = {
+    'content-type': 'application/x-www-form-urlencoded',
+    accept: 'application/json',
+  };
+  if (opts.clientId && auth.clientAuth !== 'header') params.set('client_id', opts.clientId);
+  if (auth.clientAuth === 'header' && opts.clientId) {
+    headers.authorization = `Basic ${Buffer.from(`${opts.clientId}:${opts.clientSecret ?? ''}`).toString('base64')}`;
+  } else if (auth.clientAuth === 'body' && opts.clientSecret) {
+    params.set('client_secret', opts.clientSecret);
+  }
+  const timeout = AbortSignal.timeout(opts.stallMs);
+  const res = await fetch(auth.tokenUrl, {
+    method: 'POST',
+    headers,
+    body: params.toString(),
+    signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+  });
+  return res.ok ? ((await res.json()) as TokenPayload) : null;
+}
+
+async function persistTokens(
+  store: CredentialStore,
+  accountId: string,
+  payload: TokenPayload,
+  nowMs: number,
+  meta: CredentialMetadata,
+): Promise<string> {
+  if (!payload.access_token) throw new Error('OAuth response missing access_token');
+  const fullMeta: CredentialMetadata = { ...meta, account_id: accountId };
+  // Persist rotated refresh token before the new access token is exposed (R12).
+  if (payload.refresh_token) {
+    await store.set(oauthRefreshKey(accountId), payload.refresh_token, fullMeta);
+  }
+  const expiresAt =
+    typeof payload.expires_in === 'number' && Number.isFinite(payload.expires_in)
+      ? nowMs + payload.expires_in * 1_000
+      : undefined;
+  await store.set(oauthAccessKey(accountId), payload.access_token, {
+    ...fullMeta,
+    ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+  });
+  return payload.access_token;
+}
+
+export interface CompleteOAuth2Input {
+  readonly code: string;
+  readonly redirectUri: string;
+  readonly codeVerifier?: string;
+  readonly clientId?: string;
+  readonly clientSecret?: string;
+  readonly provenance?: 'publisher' | 'byo';
+  readonly limits: Limits;
+  readonly nowMs?: () => number;
+}
+
+export async function completeOAuth2(
+  auth: OAuth2Spec,
+  store: CredentialStore,
+  accountId: string,
+  input: CompleteOAuth2Input,
+): Promise<void> {
+  await store.withRefreshLock(accountId, async () => {
+    const params = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: input.code,
+      redirect_uri: input.redirectUri,
+      ...(input.codeVerifier ? { code_verifier: input.codeVerifier } : {}),
+    });
+    const payload = await exchangeToken(auth, params, {
+      clientId: input.clientId,
+      clientSecret: input.clientSecret,
+      stallMs: input.limits.CONNECTOR_HTTP_STALL_MS,
+    });
+    if (!payload) throw new Error('OAuth code exchange failed');
+    const meta: CredentialMetadata = {
+      account_id: accountId,
+      client_id: input.clientId,
+      provenance: input.provenance,
+    };
+    if (input.clientSecret)
+      await store.set(oauthClientSecretKey(accountId), input.clientSecret, meta);
+    await persistTokens(store, accountId, payload, (input.nowMs ?? Date.now)(), meta);
+  });
+}
+
+export async function refreshOAuth2Token(
+  auth: OAuth2Spec,
+  store: CredentialStore,
+  accountId: string,
+  opts: {
+    readonly limits: Limits;
+    readonly nowMs: () => number;
+    readonly failedToken?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<string | null> {
+  return store.withRefreshLock(accountId, async () => {
+    const cur = await store.get(oauthAccessKey(accountId));
+    if (
+      cur &&
+      cur.secret !== opts.failedToken &&
+      (cur.metadata?.expires_at === undefined || cur.metadata.expires_at > opts.nowMs())
+    ) {
+      return cur.secret;
+    }
+    const refresh = await store.get(oauthRefreshKey(accountId));
+    if (!refresh) return null;
+    const secretRec =
+      auth.clientAuth === 'none' ? null : await store.get(oauthClientSecretKey(accountId));
+    const clientId = refresh.metadata?.client_id ?? cur?.metadata?.client_id;
+    const payload = await exchangeToken(
+      auth,
+      new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refresh.secret }),
+      {
+        clientId,
+        clientSecret: secretRec?.secret,
+        stallMs: opts.limits.CONNECTOR_HTTP_STALL_MS,
+        signal: opts.signal,
+      },
+    );
+    if (!payload?.access_token) return null;
+    return persistTokens(store, accountId, payload, opts.nowMs(), {
+      client_id: clientId,
+      provenance: refresh.metadata?.provenance ?? cur?.metadata?.provenance,
+    });
+  });
+}
+
+export async function revokeOAuth2(
+  auth: OAuth2Spec,
+  store: CredentialStore,
+  accountId: string,
+  limits: Limits,
+): Promise<void> {
+  await store.withRefreshLock(accountId, async () => {
+    const token =
+      (await store.get(oauthRefreshKey(accountId))) ?? (await store.get(oauthAccessKey(accountId)));
+    if (auth.revocationUrl && token) {
+      await fetch(auth.revocationUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: token.secret }).toString(),
+        signal: AbortSignal.timeout(limits.CONNECTOR_HTTP_STALL_MS),
+      }).catch(() => undefined);
+    }
+    await Promise.all([
+      store.delete(oauthAccessKey(accountId)),
+      store.delete(oauthRefreshKey(accountId)),
+      store.delete(oauthClientSecretKey(accountId)),
+    ]);
+  });
+}
