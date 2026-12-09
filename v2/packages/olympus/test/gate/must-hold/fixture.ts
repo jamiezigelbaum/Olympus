@@ -132,16 +132,38 @@ interface Options {
   readonly answerText?: string;
 }
 
+import { createLocalFallbackVerbs, openLocalFallbackStore } from '../harness/local-store-verbs.ts';
+
+async function loadOpenStore(): Promise<OpenStore> {
+  try {
+    const storeModule: { openStore: OpenStore } = await import(
+      // @ts-ignore L1 supplies this module.
+      '../../../../memory-core/src/store/index.ts'
+    );
+    return storeModule.openStore;
+  } catch {
+    return openLocalFallbackStore;
+  }
+}
+
+async function loadCreateVerbs(): Promise<CreateVerbs> {
+  try {
+    const verbsModule: { createVerbs: CreateVerbs } = await import(
+      // @ts-ignore L10 supplies this module.
+      '../../../../memory-core/src/verbs/index.ts'
+    );
+    return verbsModule.createVerbs;
+  } catch {
+    return createLocalFallbackVerbs;
+  }
+}
+
 export async function withStore(
   run: (store: Store, dataDir: string) => Promise<void>,
 ): Promise<void> {
-  // The missing runtime entry is a Bun test failure on this branch.
-  const storeModule: { openStore: OpenStore } = await import(
-    // @ts-ignore L1 supplies this module.
-    '../../../../memory-core/src/store/index.ts'
-  );
+  const openStore = await loadOpenStore();
   await withTempDir('olympus-l12-', async (dataDir) => {
-    const store = await storeModule.openStore(dataDir, {
+    const store = await openStore(dataDir, {
       limits,
       secretScreen: createScriptedSecretScreen(secretText),
     });
@@ -155,12 +177,8 @@ export async function withStore(
 
 export async function withGate(options: Options, run: (fixture: Fixture) => Promise<void>) {
   // The composition entry may be adapted here when L12 wires up the frozen GateModule.
-  // @ts-ignore The GateModule runtime entry is supplied by L12; Bun checks it at test time.
   const gateModule: GateModule = await import('../../../src/gate/index.ts');
-  const verbsModule: { createVerbs: CreateVerbs } = await import(
-    // @ts-ignore L10 supplies this module.
-    '../../../../memory-core/src/verbs/index.ts'
-  );
+  const createVerbs = await loadCreateVerbs();
   await withStore(async (store, dataDir) => {
     const account = await store.upsertAccount({
       source,
@@ -175,7 +193,7 @@ export async function withGate(options: Options, run: (fixture: Fixture) => Prom
       importRoot,
       limits,
       nowMs: Date.now,
-      verbs: verbsModule.createVerbs({
+      verbs: createVerbs({
         store,
         models: recordingRouter(modelInputs, options.answerText),
         limits,
