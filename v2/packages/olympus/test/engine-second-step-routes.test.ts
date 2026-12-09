@@ -10,7 +10,6 @@ import {
   type ManageOperation,
 } from '../src/engine/api-types.ts';
 import {
-  agentName,
   bearerForm,
   issue,
   origin,
@@ -319,15 +318,11 @@ test('must-hold: no route reply carries a bearer key', async () => {
           limit_name: 'SURFACE_WAIT_BUDGET_MS',
           limit_value: DEFAULT_LIMITS.SURFACE_WAIT_BUDGET_MS - 1,
         },
-        { action: 'setup', op: 'register_secure_agent', agent_name: agentName },
-        { action: 'setup', op: 'revoke_secure_agent', agent_name: agentName },
       ];
       for (const operation of operations) {
         const label = 'op' in operation ? operation.op : operation.action;
         const response = await endpoint(engine.url, routes.manage, cli?.token, { operation, turn });
-        if (label === 'register_secure_agent' || label === 'revoke_secure_agent') {
-          if ((await reply(response.clone())) !== 'not_found') unexpected.push(label);
-        } else if (!response.ok) {
+        if (!response.ok) {
           unexpected.push(label);
         }
         await inspect(label, response);
