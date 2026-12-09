@@ -529,7 +529,6 @@ export async function startFakeEngine(
                   owner_target: 'secret-owner-chat-id',
                   mode: 'inline_parts',
                   parts: [{ index: 1, total: 1, text: 'INTERNAL_HANDOFF_TEXT' }],
-                  receipt: { sent: true, chars: 21, parts: 1 },
                 },
               }
             : {}),

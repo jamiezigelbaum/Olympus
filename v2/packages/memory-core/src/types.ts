@@ -548,6 +548,12 @@ export interface WorkFailure {
 
 export type ChangeActor = 'owner_agent' | 'owner_dashboard' | 'owner_cli';
 
+/**
+ * One owner change, kept for undo.
+ * For a change to a rule, `target_kind` is `owner_rule` and `target_id` is the rule's id
+ * (Amendment 46 part 6b).
+ * The rule's own target is in `after_json`, or in `before_json` for a removal.
+ */
 export interface Change {
   readonly id: string;
   readonly actor: ChangeActor;
@@ -620,7 +626,12 @@ export interface FormattedMessage {
   readonly formatted_line: string | null;
   readonly text: string | null;
   readonly secure: boolean;
-  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'deleted' | 'sent_to_owner';
+  readonly omitted_reason?:
+    | 'secure_withheld'
+    | 'pending_extract'
+    | 'deleted'
+    | 'sent_to_owner'
+    | 'send_not_confirmed';
 }
 
 // Re-export the four verbs' inputs and results from verb-types.ts (freeze review section J).

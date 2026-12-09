@@ -67,7 +67,6 @@ test('must-hold: engine refusals map to a closed list of kinds', async () => {
     owner_target: 'chatapp:fixture-owner',
     mode: 'inline_parts',
     parts: [{ index: 1, total: 1, text: part }],
-    receipt: { sent: true, chars: part.length, parts: 1 },
   };
   const ackPath = ENGINE_V1_ROUTES.deliveryAck.replace(':delivery_id', handoff.delivery_id);
   const input = { item_ids: ['fixture-item'] };

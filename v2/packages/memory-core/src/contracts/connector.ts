@@ -547,3 +547,4 @@ export interface Connector {
 // --- Connector URL host check (L0 Amendment 21): code in ../connectors/connector-url.ts ---
 
 export { checkConnectorUrl, type ConnectorUrlCheckResult } from '../connectors/connector-url.ts';
+export { isCustomSessionContext } from '../connectors/session-context.ts';
