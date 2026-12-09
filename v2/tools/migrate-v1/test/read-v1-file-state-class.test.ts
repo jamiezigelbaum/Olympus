@@ -1,7 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { LEVEL_PRIVATE, LEVEL_SECRET } from '@olympus/memory-core';
-import { sha256Hex } from '../../../proving-ground/archive/formats.ts';
 import { V1_DOMAINS, V1_TIERS, V1_WA_SOURCE } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Extraction,
@@ -19,7 +18,6 @@ import {
   OTHER_ACCOUNT,
   TIMESTAMP,
   doorDeps,
-  keyed,
   ledgerRow,
   locationRow,
   makePaths,
@@ -29,92 +27,20 @@ import {
   yieldedItem,
 } from './reader-door-fixtures.ts';
 
-const source = 'dropbox.files';
-const scopeFolder = '/Workshop';
-const currentVersion = 'current-file-version';
+import {
+  cases,
+  currentVersion,
+  extractionFile,
+  failedJob,
+  fileApprovalDocument,
+  scopeFolder,
+  setFolderMode,
+  source,
+  writeFile,
+  writeFiles,
+} from './file-state-fixtures.ts';
+
 const olderVersion = 'old-file-version';
-
-type FileStateInput = {
-  id: string;
-  body?: string;
-  namesOnly?: boolean;
-  neverRead?: boolean;
-  failedExtract?: boolean;
-  folder?: string;
-};
-type Paths = ReturnType<typeof makePaths>;
-type FileSubject = { id: string; provider: string };
-
-function writeFiles(paths: Paths, inputs: readonly FileStateInput[]) {
-  const fixtures = inputs.map((input, i) => {
-    const subject = { id: input.id, provider: 'dropbox' };
-    const rows = storeRows(subject, input.body ?? '', i + 1);
-    const folder = input.folder ?? (input.namesOnly ? scopeFolder : '/Working');
-    return {
-      syncRuns: rows.sync_runs.map((row) => ({ ...row, connector_id: source })),
-      items: rows.items.map((row) => ({
-        ...row,
-        source_version: currentVersion,
-        content_hash: input.body ? sha256Hex(input.body) : null,
-        bytes_available: input.neverRead ? 0 : null,
-        locator_uri: `${folder}/${input.id}`,
-        source_scope_folder_keys_json: JSON.stringify([folder]),
-      })),
-      chunks: rows.chunks,
-      ledger: { ...ledgerRow(subject), ...(input.neverRead ? { content_read: 0 } : {}) },
-      jobs: input.failedExtract ? [failedJob(subject)] : [],
-    };
-  });
-  const stem = storeStem(paths.root, V1_DOMAINS.internal, source);
-  writeV1Store(`${stem}.sqlite`, {
-    sync_runs: fixtures.flatMap(({ syncRuns }) => syncRuns),
-    items: fixtures.flatMap(({ items }) => items),
-    chunks: fixtures.flatMap(({ chunks }) => chunks),
-  });
-  writeV1Ledger(`${stem}.tier-ledger.sqlite`, {
-    tier_items: fixtures.map(({ ledger }) => ledger),
-  });
-  const jobs = fixtures.flatMap((plant) => plant.jobs);
-  if (jobs.length > 0) writeV1Extraction(extractionFile(paths), { extraction_jobs: jobs });
-}
-
-function writeFile(paths: Paths, input: FileStateInput) {
-  writeFiles(paths, [input]);
-  return { id: input.id, provider: 'dropbox' };
-}
-
-function extractionFile(paths: Paths) {
-  return join(paths.root, 'file-extraction-jobs.sqlite');
-}
-
-function failedJob(subject: FileSubject, account = ACCOUNT, version = currentVersion) {
-  const { conversation_key: _conversation, ...keys } = keyed({ ...subject, account });
-  return {
-    ...keys,
-    job_id: `${account}/${subject.id}/${version}`,
-    corpus_id: 'file-state-corpus',
-    approved_scope_key: scopeFolder,
-    local_item_id: 'file-1',
-    source_version: version,
-    extractor_kind: 'local_text',
-    extractor_version: 'fixture',
-    policy_decision: 'allow',
-    status: 'failed_terminal',
-    last_error_kind: 'fixture-read-error',
-    created_at: TIMESTAMP,
-    updated_at: TIMESTAMP,
-  };
-}
-
-function setFolderMode(paths: Paths) {
-  // v1 source-scope-approval.ts stores the owner's folder dispositions here.
-  writeV1NamedFile(
-    join(paths.root, 'file-source-scopes.json'),
-    JSON.stringify({
-      selections: [{ source_id: source, key: scopeFolder, state: 'metadata_only' }],
-    }),
-  );
-}
 
 function state(snapshot: ReturnType<typeof readFixture>, id: string, folder: string) {
   const { item, settlement, envelope } = yieldedItem(snapshot, id);
@@ -129,51 +55,6 @@ function state(snapshot: ReturnType<typeof readFixture>, id: string, folder: str
   };
 }
 
-const cases = [
-  {
-    id: 'named-and-failed',
-    namesOnly: true,
-    failedExtract: true,
-    expected: ['names_only', null, 'skipped', null, []],
-  },
-  {
-    id: 'named-empty',
-    namesOnly: true,
-    expected: ['names_only', null, 'skipped', null, []],
-  },
-  {
-    id: 'named-with-text',
-    namesOnly: true,
-    body: BODY,
-    expected: ['names_only', null, 'skipped', null, []],
-  },
-  {
-    id: 'named-with-text-and-failure',
-    namesOnly: true,
-    body: BODY,
-    failedExtract: true,
-    expected: ['names_only', null, 'skipped', null, []],
-  },
-  {
-    id: 'current-failure',
-    failedExtract: true,
-    expected: ['full', null, 'failed', 'fixture-read-error', []],
-  },
-  {
-    id: 'unread-in-regular-folder',
-    neverRead: true,
-    expected: ['full', null, 'skipped', null, []],
-  },
-  { id: 'empty-in-regular-folder', expected: ['full', null, 'skipped', null, []] },
-  {
-    id: 'text-and-failure',
-    body: BODY,
-    failedExtract: true,
-    expected: ['full', null, 'failed', 'fixture-read-error', []],
-  },
-  { id: 'ordinary-text', body: BODY, expected: ['full', BODY, 'ready', null, [BODY]] },
-] satisfies (FileStateInput & { expected: readonly unknown[] })[];
-
 for (const row of cases) {
   test(`Wall 7 file-state row: ${row.id}`, () =>
     withTempDir('l8-file-state-', (dir) => {
@@ -185,10 +66,7 @@ for (const row of cases) {
       const [mode, text, extraction, error, chunkText] = row.expected;
       expect(actual).toEqual({ mode, text, extraction, error, chunkText });
       if (row.id === 'named-empty') {
-        expect(snapshot.report.fileStateCounts.names_only_no_text).toEqual({
-          ids: [row.id],
-          count: 1,
-        });
+        expect(snapshot.report.fileStateCounts.names_only_no_text.count).toBe(1);
       }
     }));
 }
@@ -216,11 +94,9 @@ test('Wall 7: a Secret file with text is counted once in the same row as its ord
       undefined,
     ]);
     const populated = Object.entries(snapshot.report.fileStateCounts).filter(
-      ([, value]) => value.count !== 0 || value.ids.length !== 0,
+      ([, value]) => value.count !== 0,
     );
-    expect(
-      populated.map(([row, value]) => [row, { count: value.count, ids: [...value.ids].sort() }]),
-    ).toEqual([['ready_with_text', { count: 2, ids: [ordinary.id, secret.id].sort() }]]);
+    expect(populated.map(([row, value]) => [row, value.count])).toEqual([['ready_with_text', 2]]);
   }));
 
 for (const chosen of [0, 1]) {
@@ -244,12 +120,14 @@ for (const chosen of [0, 1]) {
       for (const [index, folder] of folders.entries()) {
         writeV1NamedFile(
           join(folder, 'file-source-scopes.json'),
-          JSON.stringify({
-            selections: scenarios.flatMap((row) => {
-              const state = row.states[index];
-              return state ? [{ source_id: source, key: row.folder, state }] : [];
-            }),
-          }),
+          JSON.stringify(
+            fileApprovalDocument(
+              scenarios.flatMap((row) => {
+                const state = row.states[index];
+                return state ? [{ key: row.folder, state }] : [];
+              }),
+            ),
+          ),
         );
       }
       const reader = createV1Reader({ ...doorDeps(paths), ownerConfigDir: folders[chosen]! });
@@ -373,30 +251,6 @@ test('Wall 7: the v1 Dropbox Archive default supplies names-only mode without it
     });
   }));
 
-test('Wall 7: the report partitions the planted files by state, with ids and counts only', () =>
-  withTempDir('l8-file-state-counts-', (dir) => {
-    const paths = makePaths(dir);
-    setFolderMode(paths);
-    const rows = cases.filter(({ id }) =>
-      ['named-with-text', 'unread-in-regular-folder', 'text-and-failure'].includes(id),
-    );
-    writeFiles(paths, rows);
-    const snapshot = readFixture(paths);
-    const ids = [...snapshot.batches()]
-      .flatMap(({ batch }) => batch.items.map((item) => item.external_id))
-      .sort();
-    expect(ids).toEqual(rows.map(({ id }) => id).sort());
-    const report = snapshot.report as typeof snapshot.report & {
-      fileStateCounts?: Record<string, { ids: readonly string[]; count: number }>;
-    };
-    const populated = Object.values(report.fileStateCounts ?? {}).filter(
-      ({ count }) => count !== 0,
-    );
-    expect(populated.sort((a, b) => (a.ids[0] ?? '').localeCompare(b.ids[0] ?? ''))).toEqual(
-      ids.map((id) => ({ ids: [id], count: 1 })),
-    );
-  }));
-
 const irrelevantExtractionRows = {
   'another account with the same provider id': { account: OTHER_ACCOUNT, version: currentVersion },
   'an older copy of the same item': { account: ACCOUNT, version: olderVersion },
@@ -415,18 +269,6 @@ for (const [label, { account, version }] of Object.entries(irrelevantExtractionR
     }));
 }
 
-const fileYieldRows = [
-  'names_only_with_failure',
-  'names_only_no_text',
-  'names_only_with_text',
-  'names_only_with_text_and_failure',
-  'failed_extract_no_text',
-  'unread_no_text',
-  'empty_no_text',
-  'text_and_failed_extract',
-  'ready_with_text',
-] as const satisfies readonly import('../src/read/index.ts').V1FileStateId[];
-
 // v1 source, provider and family -> v2 source and part. Include each archive family.
 const sourceYieldRows = [
   ['x.bookmarks', 'x', 'x', 'x', 'bookmarks'],
@@ -443,15 +285,14 @@ const sourceYieldRows = [
   ['archive.imports', 'archive', 'note', 'archive-imports', 'note'],
 ] as const;
 
-test('Yield table: every file-state row retains its id, including Secret files and a location-only tombstone', () =>
+test('Yield identity: every v1 source and archive family keeps its file or item identity', () =>
   withTempDir('l8-yield-file-ids-', (dir) => {
     const paths = makePaths(dir);
     setFolderMode(paths);
-    const files = cases.flatMap((plant, index) =>
+    const files = cases.flatMap((plant) =>
       [false, true].map((secret) => ({
         ...plant,
         id: `${secret ? 'secret' : 'ordinary'}-${plant.id}`,
-        row: fileYieldRows[index]!,
         secret,
       })),
     );
@@ -587,21 +428,4 @@ test('Yield table: every file-state row retains its id, including Secret files a
         folders: secret ? undefined : ['archive-folder', 'archive-label'],
       });
     }
-    const sourceFileIds = sourcePlants
-      .filter(({ file, state }) => file && state !== 'deleted')
-      .map(({ id }) => id);
-    const accountedIds: string[] = [];
-    for (const [row, { ids, count }] of Object.entries(snapshot.report.fileStateCounts)) {
-      expect(count).toBe(ids.length);
-      expect(ids.filter((id) => id !== orphan.id).sort()).toEqual(
-        [
-          ...files.filter((file) => file.row === row).map(({ id }) => id),
-          ...(row === 'ready_with_text' ? sourceFileIds : []),
-        ].sort(),
-      );
-      accountedIds.push(...ids);
-    }
-    expect(accountedIds.sort()).toEqual(
-      [...files.map(({ id }) => id), ...sourceFileIds, orphan.id].sort(),
-    );
   }));

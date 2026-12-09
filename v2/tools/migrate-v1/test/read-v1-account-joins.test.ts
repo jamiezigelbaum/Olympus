@@ -34,6 +34,7 @@ import {
   windowRow,
   yieldedItem,
 } from './reader-door-fixtures.ts';
+import { collectPeople } from './reader-page-counter.ts';
 
 const first = { id: 'same-provider-id', provider: 'x' };
 const second = { ...first, account: OTHER_ACCOUNT };
@@ -341,7 +342,7 @@ for (const [table, plant] of Object.entries(cases)) {
         expect(yieldedItem(snapshot, second.id, OTHER_ACCOUNT).item.body_text).toBe(OTHER_BODY);
       }
       if (table === 'people_corrections') {
-        expect(snapshot.people.corrections.map(({ identityA }) => identityA)).toEqual([
+        expect(collectPeople(snapshot).corrections.map(({ identityA }) => identityA)).toEqual([
           `${OTHER_ACCOUNT}:archive-sender`,
         ]);
       }

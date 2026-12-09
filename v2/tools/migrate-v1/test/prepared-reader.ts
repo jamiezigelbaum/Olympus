@@ -1,0 +1,64 @@
+import {
+  cpSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { expect } from '../../../testkit.ts';
+
+export function prepareReader(dir: string, pageSize?: number, batchBytes?: number) {
+  const from = fileURLToPath(new URL('../src/read/', import.meta.url));
+  cpSync(from, dir, { recursive: true });
+  mkdirSync(join(dir, 'node_modules'));
+  symlinkSync(
+    realpathSync(fileURLToPath(new URL('../../../packages/', import.meta.url))),
+    join(dir, 'node_modules', '@olympus'),
+  );
+  const sqlFile = join(dir, 'v1-sql.ts');
+  const before = readFileSync(sqlFile, 'utf8');
+  const open = /const db = (new BunSqlite\(target, \{ readonly: true, create: false \}\));/;
+  expect(before).toMatch(open);
+  const counter = JSON.stringify(new URL('./reader-page-counter.ts', import.meta.url).href);
+  writeFileSync(
+    sqlFile,
+    `import { countV1Reads } from ${counter};\n${before.replace(open, 'const db = countV1Reads($1);')}`,
+  );
+  const files = readdirSync(dir).filter((file) => file.endsWith('.ts'));
+  const declarations = files.map((name) => {
+    const file = join(dir, name);
+    return { file, text: readFileSync(file, 'utf8') };
+  });
+
+  function changeLimit(declaration: RegExp, value: number | undefined) {
+    if (value === undefined) return false;
+    const owner = declarations.find(({ text }) => declaration.test(text));
+    if (!owner) return false;
+    const text = readFileSync(owner.file, 'utf8');
+    writeFileSync(
+      owner.file,
+      text.replace(declaration, (match) => match.replace(/[\d_]+$/, String(value))),
+    );
+    return true;
+  }
+
+  const changedCommonPageSize = changeLimit(/\bconst V1_READ_PAGE_SIZE = [\d_]+\b/, pageSize);
+  const changedBatchBytes = changeLimit(
+    /\bconst V1_[A-Z_]*BATCH[A-Z_]*BYTES[A-Z_]* = [\d_]+\b/,
+    batchBytes,
+  );
+  const entry = join(dir, 'read.ts');
+  writeFileSync(
+    entry,
+    `
+    import { createV1Reader } from './index.ts';
+    import { runPageProbe } from ${counter};
+    runPageProbe(createV1Reader);
+  `,
+  );
+  return { entry, changedCommonPageSize, changedBatchBytes };
+}

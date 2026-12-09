@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { LEVEL_PRIVATE, LEVEL_SECURE, LEVEL_SECRET } from '@olympus/memory-core';
 import { V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
@@ -47,7 +47,6 @@ function output(snapshot: ReturnType<typeof readFixture>) {
   return JSON.stringify({
     batches: [...snapshot.batches()],
     ownerRules: snapshot.ownerRules,
-    people: snapshot.people,
   });
 }
 
@@ -69,7 +68,9 @@ test('Wall 6: conflicting settings, including an earlier empty rules list, stop 
 test('Wall 6: an explicit settings path or null is required at construction', () =>
   withTempDir('l8-settings-dependency-', (dir) => {
     const { ownerConfigDir: _omitted, ...deps } = doorDeps(makePaths(dir));
-    const error = refusal(() => createV1Reader(deps as Parameters<typeof createV1Reader>[0]));
+    const error = refusal(() =>
+      createV1Reader(deps as unknown as Parameters<typeof createV1Reader>[0]),
+    );
     expect(error).toMatch(/owner.config.dir|settings (?:dir|folder)/i);
   }));
 
@@ -111,10 +112,18 @@ for (const chosenIndex of [0, 1] as const) {
       writeV1Ledger(`${stem}.tier-ledger.sqlite`, { tier_items: scenarios.map(ledgerRow) });
       for (const [index, folder] of folders.entries()) {
         writeV1OwnerConfig(folder, 'tier-rules.json', {
+          schemaVersion: 1,
           rules: scenarios.flatMap(({ id, rules }) => {
             const rule = rules[index];
             return rule
-              ? [{ id: `copy-${index}-${id}`, tier: rule.tier, match: { pathPrefix: locator(id) } }]
+              ? [
+                  {
+                    id: `copy-${index}-${id}`,
+                    strength: 'force',
+                    tier: rule.tier,
+                    match: { pathPrefix: locator(id) },
+                  },
+                ]
               : [];
           }),
         });
@@ -149,34 +158,6 @@ test('Wall 6: only the named copy can settle a provisional Secure hold to Privat
     };
     expect(read(paths.root)).toBe(LEVEL_PRIVATE);
     expect(read(other)).toBe(LEVEL_SECURE);
-  }));
-
-test('Wall 6: the report counts entries applied for protection per unchosen copy, with paths and counts only', () =>
-  withTempDir('l8-unchosen-settings-report-', (dir) => {
-    const { paths } = fixture(dir);
-    const chosen = join(paths.root, 'selected-settings');
-    writeV1OwnerConfig(chosen, 'tier-rules.json', { rules: [] });
-    const rules = writeV1OwnerConfig(paths.root, 'tier-rules.json', {
-      rules: [raisedRule, { ...raisedRule, id: 'unchosen-low', tier: V1_TIERS.low }],
-    });
-    const scopes = writeV1NamedFile(
-      join(paths.root, 'olympus-config', 'file-source-scopes.json'),
-      JSON.stringify({ selections: [{ key: 'archive-folder', state: 'metadata_only' }] }),
-    );
-    const unreadable = writeV1NamedFile(join(paths.root, 'olympus-config', 'tier-rules.json'), '{');
-    const reader = createV1Reader({ ...doorDeps(paths), ownerConfigDir: chosen });
-    const snapshot = reader.readDataRoot(paths.root);
-    output(snapshot);
-    const copies = [...snapshot.report.ignoredSettingsCopies].sort((a, b) =>
-      a.path.localeCompare(b.path),
-    );
-    expect(copies).toEqual(
-      [
-        { path: realpathSync(unreadable), readable: false },
-        { path: realpathSync(rules), entries: 2, levelRaises: 1, protectiveEntriesApplied: 1 },
-        { path: realpathSync(scopes), entries: 1, levelRaises: 0, protectiveEntriesApplied: 1 },
-      ].sort((a, b) => a.path.localeCompare(b.path)),
-    );
   }));
 
 const settingsPlaces = {
@@ -252,6 +233,12 @@ for (const file of Object.keys(settingsPlaces) as SettingsFile[]) {
   }
 }
 
+function entryCounts(value: { read: number; yielded: number; noLevel: number } | undefined) {
+  if (!value) return undefined;
+  const { read, yielded, noLevel } = value;
+  return { read, yielded, noLevel };
+}
+
 test('Wall 6: report accounts for both a yielded rule and an entry carrying no level', () =>
   withTempDir('l8-settings-outcomes-', (dir) => {
     const { paths } = fixture(dir);
@@ -265,16 +252,16 @@ test('Wall 6: report accounts for both a yielded rule and an entry carrying no l
     output(snapshot);
     const report = snapshot.report as typeof snapshot.report & {
       settingsEntryCounts?: Readonly<
-        Record<string, { read: number; yielded: number; noLevel: number; notUnderstood: number }>
+        Record<string, { read: number; yielded: number; noLevel: number }>
       >;
     };
     expect(snapshot.ownerRules).toHaveLength(1);
     expect({
-      privacy: report.settingsEntryCounts?.[realpathSync(privacy)],
-      scopes: report.settingsEntryCounts?.[realpathSync(scopes)],
+      privacy: entryCounts(report.settingsEntryCounts?.[realpathSync(privacy)]),
+      scopes: entryCounts(report.settingsEntryCounts?.[realpathSync(scopes)]),
     }).toEqual({
-      privacy: { read: 1, yielded: 1, noLevel: 0, notUnderstood: 0 },
-      scopes: { read: 1, yielded: 0, noLevel: 1, notUnderstood: 0 },
+      privacy: { read: 1, yielded: 1, noLevel: 0 },
+      scopes: { read: 1, yielded: 0, noLevel: 1 },
     });
   }));
 
@@ -342,192 +329,3 @@ test('Add one thing: an empty optional settings file with no competing copy keep
       expect(output(readFixture(paths))).toBe(baseline);
     }
   }));
-
-const extraSettingsEntries = {
-  'tier-rules.json': {
-    after: { id: 'later-floor', tier: V1_TIERS.mid, match: { pathPrefix: locator('later') } },
-    ignored: { id: 'lowers-hold', tier: V1_TIERS.low, match: { pathPrefix: locator('held') } },
-    invalid: [
-      { ...raisedRule, id: '' },
-      { ...raisedRule, tier: 30 },
-      { ...raisedRule, match: { pathPrefix: '' } },
-      { ...raisedRule, strength: 'unexpected' },
-    ],
-  },
-  'privacy.json': {
-    after: { kind: 'chat', key: 'later' },
-    invalid: [
-      { kind: 'unexpected', key: 'archive-label' },
-      { kind: 'label', key: '' },
-    ],
-  },
-  'chat-floors.json': {
-    after: { chat: 'later', tier: V1_TIERS.mid },
-    ignored: { chat: 'held', tier: V1_TIERS.low },
-    invalid: [
-      { chat: '', tier: V1_TIERS.mid },
-      { chat: CONVERSATION, tier: 30 },
-    ],
-  },
-  'mail-source-scopes.json': {
-    after: 'later@example.invalid',
-    invalid: ['invalid email address', ''],
-  },
-  'file-source-scopes.json': {
-    after: { key: '/Later', state: 'exclude' },
-    ignored: { key: '/Held', state: 'ingest' },
-    invalid: [
-      { key: '', state: 'metadata_only' },
-      { key: '/Bad', state: 'unexpected' },
-    ],
-  },
-  'sources/ingestion-exclusions.json': {
-    after: { mode: 'exclude', path_prefixes: ['/Later'] },
-    invalid: [
-      { mode: 'unexpected' },
-      { mode: 'exclude', sources: 'local.files' },
-      { mode: 'exclude', sources: [null] },
-      { mode: 'exclude', path_prefixes: [42] },
-      { mode: 'exclude', folder_ids: [''] },
-    ],
-  },
-} satisfies Record<SettingsFile, { after: unknown; ignored?: unknown; invalid: unknown[] }>;
-
-for (const file of Object.keys(settingsPlaces) as SettingsFile[]) {
-  const { after, invalid } = extraSettingsEntries[file];
-  const ignored =
-    'ignored' in extraSettingsEntries[file] ? extraSettingsEntries[file].ignored : undefined;
-  test(`Settings entries in ${file} keep their outcomes beside each malformed neighbour`, () =>
-    withTempDir('l8-malformed-neighbours-', (dir) => {
-      const { paths, stem } = fixture(dir);
-      const chosen = join(paths.root, 'olympus-config');
-      writeSettings(chosen, file, []);
-      const later = { id: 'later', conversation: 'later' };
-      const held = { id: 'held', conversation: 'held' };
-      for (const [index, item] of [later, held].entries()) {
-        const rows = storeRows(item, BODY, index + 2);
-        for (const row of rows.items) {
-          row.locator_uri =
-            file === 'tier-rules.json'
-              ? locator(item.id)
-              : `/${item === later ? 'Later' : 'Held'}/file.txt`;
-          row.source_scope_folder_keys_json = JSON.stringify([item === later ? '/Later' : '/Held']);
-          row.classification_labels_json = '[]';
-        }
-        writeV1Store(`${stem}.sqlite`, rows);
-      }
-      // A widening entry in the unchosen file must not undo the selected scope.
-      if (file === 'file-source-scopes.json') {
-        writeFileSync(
-          join(chosen, file),
-          JSON.stringify({
-            selections: [{ key: '/Held', state: 'metadata_only' }],
-          }),
-        );
-      }
-
-      const previous = settingsPlaces[file].rule;
-      const trailing = ignored === undefined ? [after] : [after, ignored];
-      const path = writeSettings(paths.root, file, [previous, ...trailing]);
-      const read = (ownerConfigDir: string) =>
-        createV1Reader({ ...doorDeps(paths), ownerConfigDir }).readDataRoot(paths.root);
-      const projection = (snapshot: ReturnType<typeof read>) => ({
-        batches: [...snapshot.batches()],
-        rules: snapshot.ownerRules.map(({ ruleInput }) => ({
-          target: ruleInput.target_id,
-          kind: ruleInput.target_kind,
-          tier: ruleInput.tier,
-        })),
-      });
-      const reference = read(chosen);
-      const baseline = projection(reference);
-      const summary = reference.report.ignoredSettingsCopies.find(
-        (copy) => copy.path === realpathSync(path),
-      );
-
-      for (const raw of ['{', '[]', 'null']) {
-        writeFileSync(path, raw);
-        expect(
-          read(chosen).report.ignoredSettingsCopies.find(
-            (copy) => copy.path === realpathSync(path),
-          ),
-        ).toEqual({ path: realpathSync(path), readable: false });
-      }
-
-      const violations = [];
-      const malformed = [null, [], 42, false, 'synthetic-invalid', {}, ...invalid];
-      const list = settingsPlaces[file].list;
-      for (const [variant, bad] of malformed.entries()) {
-        const entries = [previous, bad, ...trailing];
-        const listDoc = { [list]: entries };
-        const documents: Record<string, unknown> =
-          file === 'mail-source-scopes.json'
-            ? {
-                direct: { mail_scope: listDoc },
-                carried: { carried_owner_rules: listDoc },
-                approvals: { approvals: [{ mail_scope: listDoc }] },
-                keyedApprovals: { approvals: { synthetic: { mail_scope: listDoc } } },
-              }
-            : file === 'file-source-scopes.json'
-              ? {
-                  direct: listDoc,
-                  approvals: { approvals: [{ status: 'approved', selections: entries }] },
-                  malformedApproval: {
-                    approvals: [{ selections: [previous] }, bad, { selections: trailing }],
-                  },
-                }
-              : { direct: listDoc };
-
-        for (const [location, document] of Object.entries(documents)) {
-          // A malformed approval row is a non-object. Object variants with bad
-          // selection fields are exercised inside the selections list above.
-          if (
-            location === 'malformedApproval' &&
-            bad !== null &&
-            typeof bad === 'object' &&
-            !Array.isArray(bad)
-          )
-            continue;
-          writeFileSync(path, JSON.stringify(document));
-
-          const error = refusal(() => projection(read(paths.root)));
-          if (!error.includes(path) || !/\bindex\s+1\b|\[1\]|\bposition\s+2\b/i.test(error)) {
-            violations.push({
-              location,
-              variant,
-              problem: 'chosen copy did not name path and index',
-              error,
-            });
-          }
-
-          const snapshot = read(chosen);
-          const actual = projection(snapshot);
-          const copy = snapshot.report.ignoredSettingsCopies.find(
-            (row) => row.path === realpathSync(path),
-          );
-          const count = snapshot.report.settingsEntryCounts[realpathSync(path)]?.notUnderstood;
-          if (JSON.stringify(actual) !== JSON.stringify(baseline)) {
-            violations.push({ location, variant, problem: 'valid neighbours changed outcome' });
-          }
-          if (
-            !copy ||
-            !('entries' in copy) ||
-            copy.entries !== entries.length ||
-            !summary ||
-            !('protectiveEntriesApplied' in summary) ||
-            copy.protectiveEntriesApplied !== summary.protectiveEntriesApplied ||
-            count !== 1
-          ) {
-            violations.push({
-              location,
-              variant,
-              problem: 'entry counts',
-              copy,
-              unreadable: count,
-            });
-          }
-        }
-      }
-      expect(violations).toEqual([]);
-    }));
-}

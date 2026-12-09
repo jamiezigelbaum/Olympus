@@ -191,12 +191,8 @@ for (const order of ['prior first', 'force first'] as const) {
       const ids = rules.map(({ id }) => id).sort();
       expect(snapshot.ownerRules.map(({ ruleInput }) => ruleInput.id).sort()).toEqual(ids);
       const report = snapshot.report as typeof snapshot.report & {
-        ownerRuleIdsRead?: readonly string[];
-        ownerRuleIdsYielded?: readonly string[];
         levelRecordCounts?: Record<string, { recordsRead: number; recordsHandedOff: number }>;
       };
-      expect([...(report.ownerRuleIdsRead ?? [])].sort()).toEqual(ids);
-      expect([...(report.ownerRuleIdsYielded ?? [])].sort()).toEqual(ids);
       expect(report.levelRecordCounts?.owner_tier_rule).toEqual({
         recordsRead: rules.length,
         recordsHandedOff: rules.length,

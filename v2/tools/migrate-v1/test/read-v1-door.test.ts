@@ -184,7 +184,7 @@ for (const reason of ['current', 'older', 'rule', 'location', 'sec-releasable'] 
       expect(settlement.tier).toBe(LEVEL_SECRET);
       expect(settlement.chunks).toEqual([]);
       expect(settlement.secret_tombstone).toBe(true);
-      if (reason === 'older') expect(snapshot.report.secretFromOlderCopyIds).toEqual([subject.id]);
+      if (reason === 'older') expect(snapshot.report.secretFromOlderCopyCount).toBe(1);
       expect(item).toEqual({
         external_id: subject.id,
         part: 'files',

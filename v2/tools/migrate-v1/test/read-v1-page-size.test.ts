@@ -1,15 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import {
-  cpSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+
 import { sha256Hex } from '../../../proving-ground/archive/formats.ts';
 import { encodeFloat32Vector } from '../../../proving-ground/archive/util.ts';
 import {
@@ -27,6 +18,7 @@ import {
   writeV1XReconcile,
 } from '../../../proving-ground/archive/v1-writer.ts';
 import { expect, fail, test, withTempDir } from '../../../testkit.ts';
+import { prepareReader } from './prepared-reader.ts';
 import type { PageCounterResult } from './reader-page-counter.ts';
 import {
   ACCOUNT,
@@ -252,56 +244,6 @@ function plantPages(root: string) {
   return { models: models.slice(0, 1), yieldedItemCount: items.length + secrets.length };
 }
 
-function prepareReader(dir: string, pageSize?: number) {
-  const from = fileURLToPath(new URL('../src/read/', import.meta.url));
-  cpSync(from, dir, { recursive: true });
-  mkdirSync(join(dir, 'node_modules'));
-  symlinkSync(
-    realpathSync(fileURLToPath(new URL('../../../packages/', import.meta.url))),
-    join(dir, 'node_modules', '@olympus'),
-  );
-  const sqlFile = join(dir, 'v1-sql.ts');
-  const before = readFileSync(sqlFile, 'utf8');
-  const open = /const db = (new BunSqlite\(target, \{ readonly: true, create: false \}\));/;
-  expect(before).toMatch(open);
-  const counter = JSON.stringify(new URL('./reader-page-counter.ts', import.meta.url).href);
-  writeFileSync(
-    sqlFile,
-    `import { countV1Reads } from ${counter};\n${before.replace(open, 'const db = countV1Reads($1);')}`,
-  );
-  let changedCommonPageSize = false;
-  if (pageSize !== undefined) {
-    // At the red head only the IN-input slice is named. Once the reader owns a
-    // common page size, change that constant instead, without changing output batching.
-    const files = readdirSync(dir).filter((file) => file.endsWith('.ts'));
-    const declarations = files.map((file) => ({
-      file: join(dir, file),
-      text: readFileSync(join(dir, file), 'utf8'),
-    }));
-    const constant = /\bconst V1_READ_PAGE_SIZE = [\d_]+\b/;
-    const owner = declarations.find(({ text }) => constant.test(text));
-    changedCommonPageSize = owner !== undefined;
-    const file = owner?.file ?? join(dir, 'v1-sidecars.ts');
-    const declaration = owner ? constant : /\bconst SQL_IN_SLICE = [\d_]+\b/;
-    const text = readFileSync(file, 'utf8');
-    expect(text).toMatch(declaration);
-    writeFileSync(
-      file,
-      text.replace(declaration, (match) => match.replace(/[\d_]+$/, String(pageSize))),
-    );
-  }
-  const entry = join(dir, 'read.ts');
-  writeFileSync(
-    entry,
-    `
-    import { createV1Reader } from './index.ts';
-    import { runPageProbe } from ${counter};
-    runPageProbe(createV1Reader);
-  `,
-  );
-  return { entry, changedCommonPageSize };
-}
-
 test('SQL page size: all planted tables preserve the yield, and no SQLite read returns more than one page', () =>
   withTempDir('l8-sql-pages-', (dir) => {
     const paths = makePaths(dir);
@@ -320,8 +262,18 @@ test('SQL page size: all planted tables preserve the yield, and no SQLite read r
       return result;
     };
 
-    const { reads: _defaultReads, ...baseline } = read(defaultReader);
-    const { reads: measured, ...small } = read(smallReader);
+    const {
+      reads: _defaultReads,
+      peoplePageSizes: _defaultPages,
+      batchIds: _defaultBatches,
+      ...baseline
+    } = read(defaultReader);
+    const {
+      reads: measured,
+      peoplePageSizes: _smallPages,
+      batchIds: _smallBatches,
+      ...small
+    } = read(smallReader);
     expect(small).toEqual(baseline);
     const reads = measured.flatMap(([sql, rows]) => {
       const table = /\bFROM\s+["`\[]?(\w+)/i.exec(sql)?.[1];
@@ -339,4 +291,45 @@ test('SQL page size: all planted tables preserve the yield, and no SQLite read r
     });
     expect(oversized).toEqual([]);
     expect(smallReader.changedCommonPageSize).toBe(true);
+  }));
+
+test('Rule 8: every people table streams bounded keyset pages before the first item batch', () =>
+  withTempDir('l8-people-pages-', (dir) => {
+    const paths = makePaths(dir);
+    const { models } = plantPages(paths.root);
+    const { entry, changedCommonPageSize } = prepareReader(join(dir, 'reader'), PAGE_SIZE);
+    expect(changedCommonPageSize).toBe(true);
+    const probe = spawnSync(
+      process.execPath,
+      [entry, JSON.stringify({ deps: doorDeps(paths), models })],
+      {
+        encoding: 'utf8',
+      },
+    );
+    if (probe.error || probe.status !== 0) fail(probe.error?.message ?? probe.stderr);
+    const result = JSON.parse(probe.stdout) as PageCounterResult;
+    const sizes = IDS.flatMap((_, index) =>
+      index % PAGE_SIZE === 0 ? [Math.min(PAGE_SIZE, IDS.length - index)] : [],
+    );
+    const keys = {
+      persons: IDS.map((n) => `person-${n}`),
+      identities: IDS.map((n) => `identity-${n}`),
+      contactCards: IDS.map((n) => `card-${n}`),
+      corrections: IDS,
+    };
+    expect(result.peoplePageSizes).toEqual(
+      Object.keys(keys).flatMap((kind) => sizes.map((rows) => ({ kind, rows }))),
+    );
+    expect(result.people).toEqual(keys);
+    expect(result.snapshotPeople).toBeUndefined();
+    expect(result.retainedPeople).toEqual([]);
+    expect(result.peopleAfterItemBatch).toBe(false);
+    expect(result.items.length).toBeGreaterThan(0);
+    for (const table of TABLES.filter((name) => name.startsWith('people_'))) {
+      const reads = result.reads.filter(([sql]) =>
+        new RegExp(`\\bFROM ${table}\\b`, 'i').test(sql),
+      );
+      expect(Math.max(...reads.map(([, rows]) => rows))).toBeLessThanOrEqual(PAGE_SIZE);
+      expect(reads.some(([, rows]) => rows > 0)).toBe(true);
+    }
   }));

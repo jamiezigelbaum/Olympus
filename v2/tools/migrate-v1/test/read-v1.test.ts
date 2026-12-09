@@ -63,6 +63,7 @@ import {
   readV1TextFile,
   type V1ReadContext,
 } from '../src/read/v1-sql.ts';
+import { collectPeople } from './reader-page-counter.ts';
 
 const FIXTURE_EMBED_MODEL = V1_FORMAT.defaultEmbedModel;
 const TS = '2026-12-08T12:00:00Z';
@@ -1001,7 +1002,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
       });
       expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item')).toHaveLength(4);
       expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind === 'item')).toHaveLength(10);
-      expect(snap.people.persons).toHaveLength(8);
+      expect(collectPeople(snap).persons).toHaveLength(8);
       const count = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
       expect(count).toBe(1875);
     } finally {
@@ -1255,11 +1256,12 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect(ruleById.get('rule-health-chat')?.ruleInput.tier).toBe(LEVEL_SECURE);
     expect(ruleById.get('privacy-telegram-chat-0')?.ruleInput.tier).toBe(LEVEL_SECURE);
 
-    expect(snap.people.persons).toHaveLength(8);
-    expect(snap.people.identities).toHaveLength(21);
-    expect(snap.people.contactCards).toHaveLength(7);
-    expect(snap.people.corrections).toHaveLength(3);
-    expect(snap.people.corrections.map((c) => c.kind).sort()).toEqual([
+    const people = collectPeople(snap);
+    expect(people.persons).toHaveLength(8);
+    expect(people.identities).toHaveLength(21);
+    expect(people.contactCards).toHaveLength(7);
+    expect(people.corrections).toHaveLength(3);
+    expect(people.corrections.map((c) => c.kind).sort()).toEqual([
       'merge',
       'not_same',
       'rename',
