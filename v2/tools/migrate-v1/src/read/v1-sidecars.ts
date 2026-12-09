@@ -1,7 +1,8 @@
 // Streaming per-page keyset SQLite loaders for a v1 tier set (strictly read-only, bounded memory).
 // Wall 1: collects every row across every store and sidecar with zero filtering on level or state.
 // Wall 2: every side table joins through buildV1JoinKey(account, source, providerItemId, copy?).
-// Rule 8: every SQLite read and lookup is keyset-paged under V1_READ_PAGE_SIZE; nothing kept across pages.
+// Rule 8: every SQLite read and lookup is keyset-paged under V1_READ_PAGE_SIZE and scoped to the
+// current page's keys and account; decision lookups ask SQL for the fact.
 
 import { createHash } from 'node:crypto';
 import type { V1TierSet, V1TrustDomainName } from './v1-sources.ts';
@@ -96,9 +97,12 @@ export interface TierCopyRow extends Keyed {
   copy_state: string;
 }
 export interface OverrideEntry {
-  readonly row: Keyed;
   readonly tierRaw: string | null;
   readonly unreadable: boolean;
+}
+export interface IntentFact {
+  readonly secretCount: number;
+  readonly hasDeletion: boolean;
 }
 export interface SnifferVerdictRow {
   readonly model_subject: string;
@@ -113,7 +117,6 @@ export interface WindowVerdictRow {
 }
 export interface SecretLocRow extends Keyed {
   locator: string | null;
-  title: string | null;
   detected_at: string;
 }
 export interface StoreCopy {
@@ -125,15 +128,14 @@ export interface StoreCopy {
 }
 export interface V1ItemPage {
   readonly keys: readonly string[];
-  readonly providerItemIds: readonly string[];
   readonly groups: ReadonlyMap<string, StoreCopy[]>;
   readonly ledger: ReadonlyMap<string, LedgerRow[]>;
   readonly tierCopies: ReadonlyMap<string, TierCopyRow[]>;
   readonly overrides: ReadonlyMap<string, OverrideEntry[]>;
-  readonly intents: ReadonlyMap<string, string[]>;
+  readonly intentFacts: ReadonlyMap<string, IntentFact>;
   readonly snifferBySubj: ReadonlyMap<string, SnifferVerdictRow[]>;
-  readonly windowsByCopy: ReadonlyMap<string, Map<number, string[]>>;
   readonly windowsBySubj: ReadonlyMap<string, WindowVerdictRow[]>;
+  readonly hasWindowVerdict: (subj: string, contentHash: string, windowIndex: number) => boolean;
   readonly secrets: ReadonlyMap<string, SecretLocRow[]>;
 }
 export interface V1TierSetSession {
@@ -159,43 +161,16 @@ type ChunkRow = {
   media_path: string | null;
   media_sha256: string | null;
 };
-
-interface OpenStoreHandle {
-  readonly domain: V1TrustDomainName;
-  readonly db: V1ReadOnlyDb;
-  readonly hasItems: boolean;
-  readonly hasSyncRuns: boolean;
-  readonly hasChunks: boolean;
-  readonly hasMedia: boolean;
-  readonly hasEmb: boolean;
-  readonly itemCols: string;
-  readonly chunkCols: string;
-  readonly embedMeta: ReadonlyMap<string, number>;
-}
-interface OpenLedgerHandle {
-  readonly db: V1ReadOnlyDb;
-  readonly tierItemCols: string | null;
-  readonly hasCopies: boolean;
-  readonly hasOverrides: boolean;
-  readonly hasIntents: boolean;
-}
-interface OpenSnifferHandle {
-  readonly db: V1ReadOnlyDb;
-  readonly snifferCols: string | null;
-  readonly hasWindows: boolean;
-}
-interface OpenSecretHandle {
-  readonly db: V1ReadOnlyDb;
-  readonly hasSecrets: boolean;
-}
+type OpenStoreHandle = ReturnType<typeof openStoreHandle>;
 
 const DOMAIN_ORDER: readonly V1TrustDomainName[] = ['public_safe', 'internal', 'secure_local'];
 const KEY_COLS = 'provider, account_scope, provider_item_id';
 const FULL_KEY_COLS = 'provider, account_scope, conversation_key, provider_item_id';
 
 const itemKey = (r: KeyRow): string => joinKey(r.account_scope, r.provider, r.provider_item_id);
-const hasRows = (db: V1ReadOnlyDb, table: string, sql: string): boolean =>
-  tableExists(db, table) && Boolean(db.get(sql));
+const hasRows = (db: V1ReadOnlyDb, table: string, where = ''): boolean =>
+  tableExists(db, table) &&
+  Boolean(db.get(`SELECT 1 FROM ${table}${where ? ` WHERE ${where}` : ''} LIMIT 1`));
 
 export const v1SubjectKey = (p: string, a: string, c: string, id: string): string =>
   createHash('sha256')
@@ -214,9 +189,9 @@ function openStoreHandle(
   ctx: V1ReadContext,
   canCarry: boolean,
   compatibleModels: ReadonlySet<string> | undefined,
-): OpenStoreHandle {
+) {
   const db = openV1ReadOnly(dbPath, ctx);
-  const hasItems = hasRows(db, 'items', 'SELECT 1 FROM items LIMIT 1');
+  const hasItems = hasRows(db, 'items');
   const hasSyncRuns = hasItems && tableExists(db, 'sync_runs');
   const embedMeta = new Map<string, number>();
 
@@ -254,13 +229,8 @@ function openStoreHandle(
       `${columnExists(db, 'chunks', 'embedding_input_hash') ? 'embedding_input_hash' : 'NULL AS embedding_input_hash'}, ` +
       `${columnExists(db, 'chunks', 'media_path') && columnExists(db, 'chunks', 'media_sha256') ? 'media_path, media_sha256' : 'NULL AS media_path, NULL AS media_sha256'}`
     : '';
-  const hasMedia =
-    hasChunks && hasRows(db, 'media_judgments', 'SELECT 1 FROM media_judgments LIMIT 1');
-  const hasEmb =
-    hasChunks &&
-    canCarry &&
-    embedMeta.size > 0 &&
-    hasRows(db, 'chunk_embeddings', 'SELECT 1 FROM chunk_embeddings LIMIT 1');
+  const hasMedia = hasChunks && hasRows(db, 'media_judgments');
+  const hasEmb = hasChunks && canCarry && embedMeta.size > 0 && hasRows(db, 'chunk_embeddings');
 
   return {
     domain,
@@ -292,7 +262,6 @@ function loadChunksForItemPks(
     (c) => rawChunks.push(c),
   );
   if (rawChunks.length === 0) return chunksByItem;
-
   const embByChunk = new Map<
     number,
     { vec: Uint8Array; model: string; dim: number; hash: string; itemPk: number }
@@ -306,10 +275,7 @@ function loadChunksForItemPks(
       rawChunks.map((c) => c.chunk_pk),
       (ce) => {
         const dim = store.embedMeta.get(ce.model_id);
-        if (
-          dim !== undefined &&
-          ce.embedding?.byteLength === dim * Float32Array.BYTES_PER_ELEMENT
-        ) {
+        if (dim !== undefined && ce.embedding?.byteLength === dim * Float32Array.BYTES_PER_ELEMENT)
           embByChunk.set(ce.chunk_pk, {
             vec: new Uint8Array(
               ce.embedding.buffer,
@@ -321,11 +287,9 @@ function loadChunksForItemPks(
             hash: ce.content_hash,
             itemPk: ce.item_pk,
           });
-        }
       },
     );
   }
-
   const mediaBySha = new Map<string, string[]>();
   if (store.hasMedia) {
     const shas = [
@@ -340,7 +304,6 @@ function loadChunksForItemPks(
       (m) => pushMapArr(mediaBySha, m.media_sha256, m.verdict),
     );
   }
-
   for (const c of rawChunks) {
     const emb = embByChunk.get(c.chunk_pk);
     const ok =
@@ -363,47 +326,21 @@ function loadChunksForItemPks(
   return chunksByItem;
 }
 
-function addKeyMatches(
+/** Asks SQL whether a `(provider, account_scope, provider_item_id)` row already appeared. */
+function existsKeyRow(
   db: V1ReadOnlyDb,
   fromClause: string,
-  ids: readonly string[],
-  out: Set<string>,
+  row: KeyRow,
   beforeRowId?: number,
-): void {
-  if (ids.length === 0) return;
-  forEachInRow<KeyRow>(
-    db,
-    fromClause,
-    'provider_item_id',
-    KEY_COLS,
-    ids,
-    (r) => out.add(itemKey(r)),
-    beforeRowId !== undefined ? 'rowid <= ?' : '',
-    beforeRowId !== undefined ? [beforeRowId] : [],
+): boolean {
+  const sql =
+    `SELECT 1 ${fromClause} WHERE provider = ? AND account_scope = ? AND provider_item_id = ?` +
+    `${beforeRowId !== undefined ? ' AND rowid <= ?' : ''} LIMIT 1`;
+  return Boolean(
+    beforeRowId !== undefined
+      ? db.get(sql, row.provider, row.account_scope, row.provider_item_id, beforeRowId)
+      : db.get(sql, row.provider, row.account_scope, row.provider_item_id),
   );
-}
-
-function filterPageFresh(
-  rows: readonly KeyRow[],
-  addSkips: (rawIds: readonly string[], skip: Set<string>) => void,
-): { readonly keys: string[]; readonly ids: string[] } {
-  const pageOrder: string[] = [];
-  const seen = new Set<string>();
-  const rawIds = new Set<string>();
-  for (const r of rows) {
-    const k = itemKey(r);
-    if (!seen.has(k)) {
-      seen.add(k);
-      pageOrder.push(k);
-      rawIds.add(r.provider_item_id);
-    }
-  }
-  const skip = new Set<string>();
-  addSkips([...rawIds], skip);
-  const keys = pageOrder.filter((k) => !skip.has(k));
-  const ids = new Set<string>();
-  for (const r of rows) if (!skip.has(itemKey(r))) ids.add(r.provider_item_id);
-  return { keys, ids: [...ids] };
 }
 
 export function openV1TierSetSession(
@@ -413,96 +350,134 @@ export function openV1TierSetSession(
   compatibleModels: ReadonlySet<string> | undefined,
 ): V1TierSetSession {
   const allDbs: V1ReadOnlyDb[] = [];
-  const openStores: OpenStoreHandle[] = [];
-  const openLedgers: OpenLedgerHandle[] = [];
-  const openSniffers: OpenSnifferHandle[] = [];
-  const openSecrets: OpenSecretHandle[] = [];
+  const openDb = (p: string) => {
+    const db = openV1ReadOnly(p, ctx);
+    allDbs.push(db);
+    return db;
+  };
+  let openStores: OpenStoreHandle[] = [];
+  let openLedgers: {
+    db: V1ReadOnlyDb;
+    tierItemCols: string | null;
+    hasCopies: boolean;
+    hasOverrides: boolean;
+    hasIntents: boolean;
+  }[] = [];
+  let openSniffers: { db: V1ReadOnlyDb; snifferCols: string | null; hasWindows: boolean }[] = [];
+  let openSecrets: { db: V1ReadOnlyDb; hasSecrets: boolean }[] = [];
 
   try {
-    for (const domain of DOMAIN_ORDER) {
+    openStores = DOMAIN_ORDER.flatMap((domain) => {
       const dbPath = set.stores[domain];
-      if (!dbPath) continue;
+      if (!dbPath) return [];
       const h = openStoreHandle(domain, dbPath, ctx, canCarry, compatibleModels);
       allDbs.push(h.db);
-      openStores.push(h);
-    }
-    for (const p of set.ledgerPaths) {
-      const db = openV1ReadOnly(p, ctx);
-      allDbs.push(db);
-      const hasTi = hasRows(db, 'tier_items', 'SELECT 1 FROM tier_items LIMIT 1');
+      return [h];
+    });
+    openLedgers = set.ledgerPaths.map((p) => {
+      const db = openDb(p);
       const opt = (c: string) => (columnExists(db, 'tier_items', c) ? c : `NULL AS ${c}`);
-      const tierItemCols = hasTi
+      const tierItemCols = hasRows(db, 'tier_items')
         ? `${FULL_KEY_COLS}, metadata_tier, content_tier, ${opt('target_metadata_tier')}, ${opt('target_content_tier')}, ` +
           `${opt('stored_trust_domain')}, ${opt('stored_trust_tier')}, decided_by, reasons_json, ${opt('content_read')}, metadata_pending, content_pending, routed`
         : null;
-      openLedgers.push({
+      return {
         db,
         tierItemCols,
-        hasCopies: hasRows(db, 'tier_copies', 'SELECT 1 FROM tier_copies LIMIT 1'),
-        hasOverrides: hasRows(db, 'tier_overrides', 'SELECT 1 FROM tier_overrides LIMIT 1'),
-        hasIntents: hasRows(db, 'tier_write_intents', 'SELECT 1 FROM tier_write_intents LIMIT 1'),
-      });
-    }
-    for (const p of set.snifferPaths) {
-      const db = openV1ReadOnly(p, ctx);
-      allDbs.push(db);
+        hasCopies: hasRows(db, 'tier_copies'),
+        hasOverrides: hasRows(db, 'tier_overrides'),
+        hasIntents: hasRows(db, 'tier_write_intents'),
+      };
+    });
+    openSniffers = set.snifferPaths.map((p) => {
+      const db = openDb(p);
       const hasSniffer =
         tableExists(db, 'sniffer_verdicts') &&
         columnExists(db, 'sniffer_verdicts', 'model_subject') &&
-        Boolean(db.get('SELECT 1 FROM sniffer_verdicts WHERE model_subject IS NOT NULL LIMIT 1'));
+        hasRows(db, 'sniffer_verdicts', 'model_subject IS NOT NULL');
       const snifferCols = hasSniffer
         ? `model_subject, tier, ${columnExists(db, 'sniffer_verdicts', 'content_hash') ? 'content_hash' : 'NULL AS content_hash'}`
         : null;
-      openSniffers.push({
-        db,
-        snifferCols,
-        hasWindows: hasRows(
-          db,
-          'chunk_window_verdicts',
-          'SELECT 1 FROM chunk_window_verdicts LIMIT 1',
-        ),
-      });
-    }
-    for (const p of set.secretLocationsPaths) {
-      const db = openV1ReadOnly(p, ctx);
-      allDbs.push(db);
-      openSecrets.push({
-        db,
-        hasSecrets: hasRows(db, 'secret_locations', 'SELECT 1 FROM secret_locations LIMIT 1'),
-      });
-    }
+      return { db, snifferCols, hasWindows: hasRows(db, 'chunk_window_verdicts') };
+    });
+    openSecrets = set.secretLocationsPaths.map((p) => {
+      const db = openDb(p);
+      return { db, hasSecrets: hasRows(db, 'secret_locations') };
+    });
   } catch (err) {
     for (const db of allDbs) db.close();
     throw err;
   }
 
-  const buildPage = (pageKeys: readonly string[], uniqueIds: readonly string[]): V1ItemPage => {
-    const keySet = new Set(pageKeys);
+  const hasWindowVerdict = (subj: string, contentHash: string, windowIndex: number): boolean =>
+    openSniffers.some(
+      (h) =>
+        h.hasWindows &&
+        Boolean(
+          h.db.get(
+            'SELECT 1 FROM chunk_window_verdicts WHERE subject_key = ? AND content_hash = ? AND window_index = ? LIMIT 1',
+            subj,
+            contentHash,
+            windowIndex,
+          ),
+        ),
+    );
+
+  const buildPage = (freshRows: readonly KeyRow[]): V1ItemPage => {
+    const pageKeys = freshRows.map(itemKey);
+    const byAcct = new Map<string, { provider: string; account: string; ids: string[] }>();
+    for (const r of freshRows) {
+      const ak = `${r.provider}\0${r.account_scope}`;
+      const bucket = byAcct.get(ak) ?? {
+        provider: r.provider,
+        account: r.account_scope,
+        ids: [],
+      };
+      bucket.ids.push(r.provider_item_id);
+      byAcct.set(ak, bucket);
+    }
+
     const ledger = new Map<string, LedgerRow[]>();
     const tierCopies = new Map<string, TierCopyRow[]>();
     const currentContentCopies = new Map<string, Set<V1TrustDomainName>>();
     const overrides = new Map<string, OverrideEntry[]>();
-    const intents = new Map<string, string[]>();
+    const intentFacts = new Map<string, IntentFact>();
     const secrets = new Map<string, SecretLocRow[]>();
     const groups = new Map<string, StoreCopy[]>();
-    const byItem = <T extends KeyRow>(
+
+    // Every sidecar lookup is scoped in SQL to the current page's keys AND account.
+    const byAcctItems = <T extends KeyRow>(
       db: V1ReadOnlyDb,
       from: string,
       cols: string,
       fn: (r: T, k: string) => void,
-    ) =>
-      forEachInRow<T>(db, from, 'provider_item_id', cols, uniqueIds, (r) => {
-        const k = itemKey(r);
-        if (keySet.has(k)) fn(r, k);
-      });
+    ) => {
+      for (const { provider, account, ids } of byAcct.values()) {
+        forEachInRow<T>(
+          db,
+          from,
+          'provider_item_id',
+          cols,
+          ids,
+          (r) => fn(r, itemKey(r)),
+          'provider = ? AND account_scope = ?',
+          [provider, account],
+        );
+      }
+    };
+
+    const intentSql =
+      "SELECT COALESCE(SUM(CASE WHEN kind = 'secret' THEN 1 ELSE 0 END), 0) AS secretCount, " +
+      "COALESCE(MAX(CASE WHEN kind = 'deletion' THEN 1 ELSE 0 END), 0) AS hasDeletion " +
+      'FROM tier_write_intents WHERE provider = ? AND account_scope = ? AND provider_item_id = ?';
 
     for (const h of openLedgers) {
       if (h.tierItemCols)
-        byItem<LedgerRow>(h.db, 'FROM tier_items', h.tierItemCols, (r, k) =>
+        byAcctItems<LedgerRow>(h.db, 'FROM tier_items', h.tierItemCols, (r, k) =>
           pushMapArr(ledger, k, r),
         );
       if (h.hasCopies) {
-        byItem<TierCopyRow>(
+        byAcctItems<TierCopyRow>(
           h.db,
           'FROM tier_copies',
           `${FULL_KEY_COLS}, trust_domain, layers, copy_state`,
@@ -517,49 +492,56 @@ export function openV1TierSetSession(
         );
       }
       if (h.hasOverrides) {
-        byItem<Keyed & { override_json: string }>(
+        byAcctItems<Keyed & { override_json: string }>(
           h.db,
           'FROM tier_overrides',
           `${FULL_KEY_COLS}, override_json`,
           (o, k) => {
             try {
               const p = JSON.parse(o.override_json) as { kind?: string; tier?: string };
-              if (p.kind === 'tier' && typeof p.tier === 'string') {
-                pushMapArr(overrides, k, { row: o, tierRaw: p.tier, unreadable: false });
-              } else if (p.kind !== 'not_secret') {
-                pushMapArr(overrides, k, { row: o, tierRaw: null, unreadable: true });
-              }
+              if (p.kind === 'tier' && typeof p.tier === 'string')
+                pushMapArr(overrides, k, { tierRaw: p.tier, unreadable: false });
+              else if (p.kind !== 'not_secret')
+                pushMapArr(overrides, k, { tierRaw: null, unreadable: true });
             } catch {
-              pushMapArr(overrides, k, { row: o, tierRaw: null, unreadable: true });
+              pushMapArr(overrides, k, { tierRaw: null, unreadable: true });
             }
           },
         );
       }
       if (h.hasIntents) {
-        byItem<Keyed & { kind: string }>(
-          h.db,
-          'FROM tier_write_intents',
-          `${FULL_KEY_COLS}, kind`,
-          (w, k) => pushMapArr(intents, k, w.kind),
-        );
+        for (const r of freshRows) {
+          const fact = h.db.get<{ secretCount: number; hasDeletion: number }>(
+            intentSql,
+            r.provider,
+            r.account_scope,
+            r.provider_item_id,
+          );
+          if (!fact) continue;
+          const k = itemKey(r);
+          const prev = intentFacts.get(k);
+          intentFacts.set(k, {
+            secretCount: (prev?.secretCount ?? 0) + Number(fact.secretCount),
+            hasDeletion: (prev?.hasDeletion ?? false) || Number(fact.hasDeletion) === 1,
+          });
+        }
       }
     }
 
     for (const h of openSecrets) {
-      if (h.hasSecrets) {
-        byItem<SecretLocRow>(
+      if (h.hasSecrets)
+        byAcctItems<SecretLocRow>(
           h.db,
           'FROM secret_locations',
-          `${FULL_KEY_COLS}, locator, title, detected_at`,
+          `${FULL_KEY_COLS}, locator, detected_at`,
           (s, k) => pushMapArr(secrets, k, s),
         );
-      }
     }
 
     for (const store of openStores) {
       if (!store.hasItems) continue;
       const rows: RawRow[] = [];
-      byItem<RawRow>(store.db, 'FROM items', store.itemCols, (r) => rows.push(r));
+      byAcctItems<RawRow>(store.db, 'FROM items', store.itemCols, (r) => rows.push(r));
       if (rows.length === 0) continue;
       const runConn = new Map<string, string>();
       if (store.hasSyncRuns) {
@@ -599,28 +581,24 @@ export function openV1TierSetSession(
     }
 
     const subjSet = new Set<string>();
+    const addSubj = (p: string, a: string, c: string, id: string) =>
+      subjSet.add(v1SubjectKey(p, a, c, id));
     for (const k of pageKeys) {
       for (const c of groups.get(k) ?? [])
-        subjSet.add(
-          v1SubjectKey(c.row.provider, c.row.account_scope, c.row.conv, c.row.provider_item_id),
-        );
+        addSubj(c.row.provider, c.row.account_scope, c.row.conv, c.row.provider_item_id);
       for (const r of [
         ...(ledger.get(k) ?? []),
         ...(tierCopies.get(k) ?? []),
         ...(secrets.get(k) ?? []),
       ])
-        subjSet.add(
-          v1SubjectKey(r.provider, r.account_scope, r.conversation_key ?? '', r.provider_item_id),
-        );
+        addSubj(r.provider, r.account_scope, r.conversation_key ?? '', r.provider_item_id);
     }
     const subjList = [...subjSet];
     const snifferBySubj = new Map<string, SnifferVerdictRow[]>();
-    const windowsByCopy = new Map<string, Map<number, string[]>>();
     const windowsBySubj = new Map<string, WindowVerdictRow[]>();
-
     if (subjList.length > 0) {
       for (const h of openSniffers) {
-        if (h.snifferCols) {
+        if (h.snifferCols)
           forEachInRow<SnifferVerdictRow>(
             h.db,
             'FROM sniffer_verdicts',
@@ -629,37 +607,27 @@ export function openV1TierSetSession(
             subjList,
             (v) => pushMapArr(snifferBySubj, v.model_subject, v),
           );
-        }
-        if (h.hasWindows) {
+        if (h.hasWindows)
           forEachInRow<WindowVerdictRow>(
             h.db,
             'FROM chunk_window_verdicts',
             'subject_key',
             'subject_key, content_hash, window_index, tier',
             subjList,
-            (w) => {
-              const wk = joinKey('', 'window', w.subject_key, w.content_hash);
-              const byWin = windowsByCopy.get(wk) ?? new Map<number, string[]>();
-              pushMapArr(byWin, w.window_index, w.tier);
-              windowsByCopy.set(wk, byWin);
-              pushMapArr(windowsBySubj, w.subject_key, w);
-            },
+            (w) => pushMapArr(windowsBySubj, w.subject_key, w),
           );
-        }
       }
     }
-
     return {
       keys: pageKeys,
-      providerItemIds: uniqueIds,
       groups,
       ledger,
       tierCopies,
       overrides,
-      intents,
+      intentFacts,
       snifferBySubj,
-      windowsByCopy,
       windowsBySubj,
+      hasWindowVerdict,
       secrets,
     };
   };
@@ -678,14 +646,19 @@ export function openV1TierSetSession(
         const src = scanSources[i]!;
         let prevRowId: number | undefined;
         for (const rows of streamRowidPages<KeyRow>(src.db, src.from, KEY_COLS, '', [], limit)) {
-          const fresh = filterPageFresh(rows, (rawIds, skip) => {
-            if (prevRowId !== undefined) addKeyMatches(src.db, src.from, rawIds, skip, prevRowId);
-            for (let j = 0; j < i; j += 1) {
-              addKeyMatches(scanSources[j]!.db, scanSources[j]!.from, rawIds, skip);
-            }
-          });
+          const seenInPage = new Set<string>();
+          const freshRows: KeyRow[] = [];
+          for (const r of rows) {
+            const k = itemKey(r);
+            if (seenInPage.has(k)) continue;
+            seenInPage.add(k);
+            if (prevRowId !== undefined && existsKeyRow(src.db, src.from, r, prevRowId)) continue;
+            if (scanSources.slice(0, i).some((prev) => existsKeyRow(prev.db, prev.from, r)))
+              continue;
+            freshRows.push(r);
+          }
           prevRowId = rows[rows.length - 1]!._rowid;
-          if (fresh.keys.length > 0) yield buildPage(fresh.keys, fresh.ids);
+          if (freshRows.length > 0) yield buildPage(freshRows);
         }
       }
     },

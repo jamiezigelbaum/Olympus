@@ -23,9 +23,6 @@ export interface V1TierSet {
   readonly slot: string;
   readonly family: string | null;
   readonly stores: Partial<Record<V1TrustDomainName, string>>;
-  readonly ledgerPath: string | null;
-  readonly snifferPath: string | null;
-  readonly secretLocationsPath: string | null;
   readonly ledgerPaths: readonly string[];
   readonly snifferPaths: readonly string[];
   readonly secretLocationsPaths: readonly string[];
@@ -245,22 +242,14 @@ export function discoverV1TierSets(
       }
       return [...seen];
     };
-    const [ledgerPaths, snifferPaths, secretLocationsPaths] = [
-      sidecars('.tier-ledger.sqlite'),
-      sidecars('.tier-sniffer.sqlite'),
-      sidecars('.secret-locations.sqlite'),
-    ];
     return {
       spec: e.spec,
       slot: e.slot,
       family: e.family,
       stores: e.stores,
-      ledgerPath: ledgerPaths[0] ?? null,
-      snifferPath: snifferPaths[0] ?? null,
-      secretLocationsPath: secretLocationsPaths[0] ?? null,
-      ledgerPaths,
-      snifferPaths,
-      secretLocationsPaths,
+      ledgerPaths: sidecars('.tier-ledger.sqlite'),
+      snifferPaths: sidecars('.tier-sniffer.sqlite'),
+      secretLocationsPaths: sidecars('.secret-locations.sqlite'),
       reconcileDbPath: e.reconcileDbPath,
     };
   });

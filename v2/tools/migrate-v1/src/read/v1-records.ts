@@ -19,8 +19,8 @@ import {
   type V1RecordAbout,
 } from './v1-levels.ts';
 import {
-  buildV1JoinKey,
   v1SubjectKey,
+  type IntentFact,
   type LedgerRow,
   type OverrideEntry,
   type RawChunk,
@@ -65,19 +65,17 @@ export const parseMs = (iso: string | null): number | null => {
 };
 
 /** Sole constructor for a Secret item: names only the four fields allowed to cross (Wall 1). */
-export function buildSecretItem(params: {
-  readonly externalId: string;
-  readonly part: string;
-  readonly authoredAt: number | null;
-  readonly savedAt: number;
-}): MigratedSecretItem {
-  return {
-    external_id: params.externalId,
-    part: params.part,
-    authored_at: params.authoredAt,
-    saved_at: params.savedAt,
-  };
-}
+export const buildSecretItem = (p: {
+  externalId: string;
+  part: string;
+  authoredAt: number | null;
+  savedAt: number;
+}): MigratedSecretItem => ({
+  external_id: p.externalId,
+  part: p.part,
+  authored_at: p.authoredAt,
+  saved_at: p.savedAt,
+});
 
 export function buildSenderFact(
   senderId: string | null,
@@ -100,39 +98,41 @@ export function buildSenderFact(
     kind = 'handle';
     value = raw.slice(1).toLowerCase();
   }
-  const identity = {
-    kind,
-    value_norm: value,
-    display_name: senderLabel ?? null,
-    name_source: senderLabel ? ('profile' as const) : ('raw' as const),
+  return {
+    identities: [
+      {
+        kind,
+        value_norm: value,
+        display_name: senderLabel ?? null,
+        name_source: senderLabel ? 'profile' : 'raw',
+      },
+    ],
+    is_from_me: isOwner === 1,
   };
-  return { identities: [identity], is_from_me: isOwner === 1 };
 }
 
 export function buildMigratedChunks(chunks: readonly RawChunk[]): MigratedChunk[] {
-  const out: MigratedChunk[] = [];
   let off = 0;
-  for (const c of chunks) {
-    const mediaPath = c.media_sha256
-      ? `${c.media_sha256.toLowerCase()}.jpg`
-      : c.media_path
-        ? basename(c.media_path)
-        : null;
-    out.push({
+  return chunks.map((c) => {
+    const start = off;
+    off += c.bounded_text.length;
+    return {
       chunk_index: c.chunk_index,
-      start_char: off,
-      end_char: off + c.bounded_text.length,
+      start_char: start,
+      end_char: off,
       text: c.bounded_text,
       text_hash: c.content_hash,
-      media_path: mediaPath,
+      media_path: c.media_sha256
+        ? `${c.media_sha256.toLowerCase()}.jpg`
+        : c.media_path
+          ? basename(c.media_path)
+          : null,
       media_sha256: c.media_sha256,
       embedding: c.embedding,
       embedding_model: c.embedding_model,
       embedding_dim: c.embedding_dim,
-    });
-    off += c.bounded_text.length;
-  }
-  return out;
+    };
+  });
 }
 
 export const inferConvKind = (id: string, fallback: ConversationKind): ConversationKind =>
@@ -208,7 +208,7 @@ function areCurrentWindowsComplete(
   rawBody: string,
   chunks: readonly RawChunk[],
   subj: string | null,
-  windowsByCopy: ReadonlyMap<string, Map<number, string[]>>,
+  hasWindowVerdict: (subj: string, contentHash: string, windowIndex: number) => boolean,
 ): boolean {
   if (!subj || chunks.length === 0) return false;
   let covered = 0;
@@ -217,16 +217,8 @@ function areCurrentWindowsComplete(
     covered += ch.bounded_text.length;
     const n = countV1ExcerptWindows(ch.bounded_text);
     total += n;
-    const key = buildV1JoinKey({
-      account: '',
-      source: 'window',
-      providerItemId: subj,
-      copy: ch.content_hash,
-    });
-    const byWin = windowsByCopy.get(key);
-    if (!byWin) return false;
     for (let w = 0; w < n; w += 1) {
-      if (!byWin.get(w)?.length) return false;
+      if (!hasWindowVerdict(subj, ch.content_hash, w)) return false;
     }
   }
   return total > 0 && covered >= rawBody.length;
@@ -237,7 +229,7 @@ export interface CollectLevelInput {
   readonly tierCopyRows: readonly TierCopyRow[];
   readonly ledgerRows: readonly LedgerRow[];
   readonly overrideEntries: readonly OverrideEntry[];
-  readonly intentKinds: readonly string[];
+  readonly intentFact: IntentFact;
   readonly secRows: readonly SecretLocRow[];
   readonly snifferVerdicts: readonly SnifferVerdictRow[];
   readonly windowRows: readonly WindowVerdictRow[];
@@ -245,7 +237,7 @@ export interface CollectLevelInput {
   readonly primarySubj: string | null;
   readonly primaryContentHash: string | null;
   readonly rawBody: string;
-  readonly windowsByCopy: ReadonlyMap<string, Map<number, string[]>>;
+  readonly hasWindowVerdict: (subj: string, contentHash: string, windowIndex: number) => boolean;
   readonly matchedRules: readonly MigratedOwnerRule[];
   readonly onRecordRead?: (place: V1LevelPlaceId) => void;
 }
@@ -314,8 +306,8 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
     if (ov.unreadable) add('unreadable_record', LEVEL_SECURE, 'item', false);
     else mapAdd('tier_override', ov.tierRaw, 'item', true);
   }
-  for (const k of p.intentKinds)
-    if (k === 'secret') add('tier_write_intent', LEVEL_SECRET, 'item', true);
+  for (let i = 0; i < p.intentFact.secretCount; i += 1)
+    add('tier_write_intent', LEVEL_SECRET, 'item', true);
   for (let i = 0; i < p.secRows.length; i += 1) add('secret_location', LEVEL_SECRET, 'item', true);
 
   const curHashes = new Set(p.chosenChunks.map((c) => c.content_hash));
@@ -332,7 +324,7 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
     p.rawBody,
     p.chosenChunks,
     p.primarySubj,
-    p.windowsByCopy,
+    p.hasWindowVerdict,
   );
   for (const w of p.windowRows) {
     const isCur =

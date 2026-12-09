@@ -1,5 +1,5 @@
-// Wall 6: multi-location v1 settings discovery, byte-equality conflict detection,
-// per-entry outcome classification (no strict flag), and ignored-copy reporting.
+// Wall 6: closed v1 settings shapes (from v1-archive writers), single whole-copy validator,
+// byte-equality conflict detection, and 3-outcome entry reader (no type tests outside checker).
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,7 +11,12 @@ import {
   type SyncMode,
   type UpsertOwnerRuleInput,
 } from '@olympus/memory-core';
-import { V1_LEVEL_PLACE_BY_ID, type V1LevelPlaceId } from './v1-levels.ts';
+import {
+  V1_LEDGER_TIER_MAP,
+  V1_LEGACY_WHATSAPP_SOURCE_ID,
+  V1_LEVEL_PLACE_BY_ID,
+  type V1LevelPlaceId,
+} from './v1-levels.ts';
 import { findV1SourceSpec } from './v1-sources.ts';
 import {
   readV1FileBytes,
@@ -44,21 +49,20 @@ export interface V1OwnerRulesOptions {
   readonly ownerConfigDir: string | null;
   readonly homeConfigRoots: readonly string[];
 }
-export interface V1EntryOutcomeCount {
+export interface V1SettingsEntryCount {
   read: number;
   yielded: number;
   noLevel: number;
+}
+export interface V1EntryOutcomeCount extends V1SettingsEntryCount {
   notUnderstood: number;
 }
-export type V1IgnoredSettingsCopy =
-  | {
-      readonly path: string;
-      readonly entries: number;
-      readonly levelRaises: number;
-      readonly protectiveEntriesApplied: number;
-    }
-  | { readonly path: string; readonly readable: false };
-
+export interface V1IgnoredSettingsCopy {
+  readonly path: string;
+  readonly entries: number;
+  readonly levelRaises: number;
+  readonly protectiveEntriesApplied: number;
+}
 export interface V1FolderScopeSelection {
   readonly sourceId: string | null;
   readonly provider: string | null;
@@ -78,12 +82,6 @@ export interface V1FolderModeSettings {
   readonly fileSourceScopes: readonly V1FolderScopeSelection[];
   readonly ingestionExclusions: readonly V1IngestionExclusionRule[];
 }
-export interface V1LoadedSettings {
-  readonly ownerRules: readonly MigratedOwnerRule[];
-  readonly folderModeSettings: V1FolderModeSettings;
-  readonly settingsEntryCounts: Record<string, V1EntryOutcomeCount>;
-  readonly ignoredSettingsCopies: readonly V1IgnoredSettingsCopy[];
-}
 export type V1SettingsFileKind =
   | 'tier_rules'
   | 'privacy_profile'
@@ -91,31 +89,26 @@ export type V1SettingsFileKind =
   | 'chat_floors'
   | 'file_source_scopes'
   | 'ingestion_exclusions';
-
 type SettingsPayload =
-  | { readonly kind: 'rule'; readonly rule: MigratedOwnerRule; readonly raisesLevel: boolean }
-  | { readonly kind: 'scope'; readonly scope: V1FolderScopeSelection }
-  | { readonly kind: 'exclusion'; readonly exclusion: V1IngestionExclusionRule };
-
-/** Closed outcome list for reading one v1 settings entry (chosen or unchosen copy alike). */
+  | { kind: 'rule'; rule: MigratedOwnerRule; raisesLevel: boolean }
+  | { kind: 'scope'; scope: V1FolderScopeSelection }
+  | { kind: 'exclusion'; exclusion: V1IngestionExclusionRule };
 export type V1SettingsEntryOutcome =
-  | { readonly outcome: 'applied'; readonly payload: SettingsPayload }
-  | { readonly outcome: 'applied_protective'; readonly payload: SettingsPayload }
-  | { readonly outcome: 'not_applied'; readonly carriesLevel: boolean }
-  | { readonly outcome: 'unreadable' };
+  | { outcome: 'applied' | 'applied_protective'; payload: SettingsPayload }
+  | { outcome: 'not_applied'; carriesLevel: boolean };
 
-const SETTINGS_ROWS: readonly [V1SettingsFileKind, string][] = [
-  ['tier_rules', 'tier-rules.json'],
-  ['privacy_profile', 'privacy.json'],
-  ['mail_source_scopes', 'mail-source-scopes.json'],
-  ['chat_floors', 'chat-floors.json'],
-  ['file_source_scopes', 'file-source-scopes.json'],
-  ['ingestion_exclusions', 'sources/ingestion-exclusions.json'],
-];
 export const V1_SETTINGS_PLACES = Object.freeze(
-  SETTINGS_ROWS.map(([kind, relPath]) => Object.freeze({ kind, relPath })),
+  (
+    [
+      ['tier_rules', 'tier-rules.json'],
+      ['privacy_profile', 'privacy.json'],
+      ['mail_source_scopes', 'mail-source-scopes.json'],
+      ['chat_floors', 'chat-floors.json'],
+      ['file_source_scopes', 'file-source-scopes.json'],
+      ['ingestion_exclusions', 'sources/ingestion-exclusions.json'],
+    ] as const
+  ).map(([kind, relPath]) => Object.freeze({ kind, relPath })),
 );
-
 const MATCH_TO_TARGET: Readonly<Record<V1RuleMatchKind, OwnerRuleTargetKind>> = {
   pathPrefix: 'folder',
   folderKey: 'folder',
@@ -125,50 +118,313 @@ const MATCH_TO_TARGET: Readonly<Record<V1RuleMatchKind, OwnerRuleTargetKind>> = 
   source: 'source',
   item: 'item',
 };
-const MAIL_SENDER_RE = /^(?:[^\s@"()]+)?@[a-z0-9.-]+\.[a-z]{2,}$/;
-const DISPOSITION_MODE: Readonly<Record<string, SyncMode>> = {
+const SYNC_MODE_MAP: Readonly<Record<string, SyncMode>> = {
   metadata_only: 'names_only',
   on_demand: 'names_only',
-  names_only: 'names_only',
   ingest: 'full',
-  full: 'full',
-  exclude: 'skip',
-  skip: 'skip',
-};
-const EXCLUSION_MODE: Readonly<Record<string, SyncMode>> = {
-  metadata_only: 'names_only',
-  on_demand: 'names_only',
   exclude: 'skip',
 };
-const UNREADABLE: V1SettingsEntryOutcome = Object.freeze({ outcome: 'unreadable' });
-
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  Boolean(v && typeof v === 'object' && !Array.isArray(v));
-const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const formatPair = (raw: string, real: string): string =>
   raw === real ? real : `${raw} (${real})`;
 export const normalizeScopePath = (k: string): string => k.trim().replace(/\/+$/, '').toLowerCase();
 
-export interface RuleSpec {
-  readonly id: string;
-  readonly src: string | null;
-  readonly str?: 'prior' | 'force';
-  readonly place: V1RulePlace;
-  readonly kind: V1RuleMatchKind;
-  readonly val: string;
-  readonly tier: Level;
-  readonly extra?: Record<string, unknown>;
+// Declarative closed shapes (from v1-archive writers) and sole shape checker.
+// Optional fields in `obj({...})` end with `?` (e.g. `'source?': S`).
+type StopCode =
+  | 'not a document'
+  | 'wrong type'
+  | 'unknown field'
+  | 'unknown value'
+  | 'missing field'
+  | 'no_member';
+type Shape =
+  | { readonly t: 'str'; readonly empty?: true; readonly re?: RegExp }
+  | { readonly t: 'bool' }
+  | { readonly t: 'int' }
+  | { readonly t: 'enum'; readonly vals: readonly (string | number)[] }
+  | { readonly t: 'arr'; readonly item: Shape }
+  | {
+      readonly t: 'obj';
+      readonly f: Readonly<Record<string, Shape>>;
+      readonly nonEmpty?: true;
+      readonly needCrit?: true;
+    }
+  | {
+      readonly t: 'oneOf';
+      readonly keys: readonly string[];
+      readonly val: Shape;
+      readonly kv?: true;
+    }
+  | { readonly t: 'tagged'; readonly tag: string; readonly v: Readonly<Record<string, Shape>> }
+  | { readonly t: 'branch'; readonly key: string; readonly then: Shape; readonly other: Shape };
+
+const S: Shape = { t: 'str' };
+const B: Shape = { t: 'bool' };
+const I: Shape = { t: 'int' };
+const SND: Shape = { t: 'str', re: /^(?:[^\s@"()]+)?@[a-z0-9.-]+\.[a-z]{2,}$/i };
+const en = (...vals: (string | number)[]): Shape => ({ t: 'enum', vals });
+const arr = (item: Shape): Shape => ({ t: 'arr', item });
+const obj = (
+  f: Readonly<Record<string, Shape>>,
+  x?: { readonly nonEmpty?: true; readonly needCrit?: true },
+): Shape => ({ t: 'obj', f, ...x });
+
+const V1 = en(1);
+const TIER = en(...Object.keys(V1_LEDGER_TIER_MAP));
+const MATCH_KEYS = ['pathPrefix', 'folderKey', 'label', 'sender', 'chat', 'source'] as const;
+const ID_NAME = obj({ id: S, name: S });
+const APPR = {
+  account_generation: S,
+  'grant_generation?': S,
+  revision: S,
+  status: en('approved'),
+  approved_at: S,
+};
+const tierRule = (kv?: true): Shape =>
+  obj({
+    id: S,
+    'source?': S,
+    match: { t: 'oneOf', keys: MATCH_KEYS, val: S, kv },
+    tier: TIER,
+    strength: en('prior', 'force'),
+  });
+const fileSel = obj({
+  key: S,
+  state: en('ingest', 'metadata_only', 'on_demand', 'exclude'),
+  'ancestorKeys?': arr(S),
+});
+const exclMedia = obj(
+  { extensions: arr(S), mime_prefixes: arr(S), 'min_bytes?': I, 'max_bytes?': I },
+  { nonEmpty: true },
+);
+const exclRule = (optLists: boolean): Shape =>
+  obj(
+    {
+      id: S,
+      mode: en('exclude', 'metadata_only', 'on_demand'),
+      [optLists ? 'sources?' : 'sources']: arr(S),
+      [optLists ? 'path_prefixes?' : 'path_prefixes']: arr(S),
+      [optLists ? 'folder_ids?' : 'folder_ids']: arr(ID_NAME),
+      'media?': exclMedia,
+      reason: S,
+    },
+    { needCrit: true },
+  );
+const privRule = (kind: string, srcs: readonly string[], req: Record<string, Shape>): Shape =>
+  obj({ kind: en(kind), source_id: en(...srcs), ...req, 'display?': S });
+
+const SETTINGS_SHAPES: Readonly<Record<V1SettingsFileKind, Shape>> = {
+  // v1-archive: src/workers/classification/tier-rules.ts
+  tier_rules: obj({ schemaVersion: V1, rules: arr(tierRule()) }),
+  // v1-archive: src/workers/classification/privacy-profile.ts
+  privacy_profile: obj({
+    schemaVersion: V1,
+    'description?': { t: 'str', empty: true },
+    'updatedAt?': S,
+    rules: arr({
+      t: 'tagged',
+      tag: 'kind',
+      v: {
+        folder: privRule('folder', ['dropbox.files', 'google_drive.docs', 'evernote.notes'], {
+          key: S,
+        }),
+        label: privRule('label', ['gmail.email'], { key: S, value: S }),
+        sender: privRule('sender', ['gmail.email'], { value: SND }),
+        chat: privRule('chat', ['telegram.messages', V1_LEGACY_WHATSAPP_SOURCE_ID], { key: S }),
+      },
+    }),
+  }),
+  // LH fixture writer shape for chat-floors.json
+  chat_floors: obj({ floors: arr(obj({ chat: S, tier: TIER, 'source?': S })) }),
+  // v1-archive: src/core/mail-source-scope.ts
+  mail_source_scopes: {
+    t: 'branch',
+    key: 'mail_scope',
+    then: obj({ mail_scope: obj({ always_private_senders: arr(SND) }) }),
+    other: obj({
+      version: V1,
+      approvals: arr(
+        obj({
+          source_id: en('gmail.email'),
+          ...APPR,
+          mail_scope: obj({
+            window: en('6m', '1y', '2y', '5y', 'all'),
+            'content_after?': S,
+            skipped_categories: arr(en('primary', 'social', 'promotions', 'updates', 'forums')),
+            skipped_labels: arr(ID_NAME),
+            always_private_senders: arr(SND),
+            skip_senders: arr(SND),
+          }),
+          owner_tier_rules: arr(tierRule(true)),
+        }),
+      ),
+      'carried_owner_rules?': obj({
+        source_id: en('gmail.email'),
+        always_private_senders: arr(SND),
+      }),
+    }),
+  },
+  // v1-archive: src/core/source-scope-approval.ts
+  file_source_scopes: obj({
+    version: V1,
+    approvals: arr(
+      obj({
+        source_id: S,
+        ...APPR,
+        whole_account: B,
+        selections: arr(fileSel),
+        'replaced_revision?': S,
+        'previous_permissions?': obj({ wholeAccount: B, selections: arr(fileSel) }),
+      }),
+    ),
+  }),
+  // v1-archive: src/workers/source-dispositions.ts
+  ingestion_exclusions: obj({
+    schemaVersion: V1,
+    rules: arr(exclRule(true)),
+    'previous_read_rules?': obj({ schemaVersion: V1, rules: arr(exclRule(false)) }),
+  }),
+};
+
+const joinPlace = (base: string, seg: string | number): string =>
+  typeof seg === 'number'
+    ? `${base === '$' ? '' : base}[${seg}]`
+    : base === '$'
+      ? seg
+      : `${base}.${seg}`;
+
+/** Sole code that tests the types and structure of any settings document. */
+function checkShape(
+  val: unknown,
+  shape: Shape,
+  place: string,
+): { place: string; code: StopCode } | null {
+  const err = (code: StopCode, p = place) => ({ place: p, code });
+  const isPlain = (v: unknown): v is Record<string, unknown> =>
+    v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (shape.t === 'str') {
+    if (typeof val !== 'string' || (!shape.empty && !val.trim())) return err('wrong type');
+    return shape.re && !shape.re.test(val.trim()) ? err('unknown value') : null;
+  }
+  if (shape.t === 'bool') return typeof val === 'boolean' ? null : err('wrong type');
+  if (shape.t === 'int')
+    return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? null : err('wrong type');
+  if (shape.t === 'enum') {
+    if (typeof val !== typeof shape.vals[0]) return err('wrong type');
+    return shape.vals.includes(val as string | number) ? null : err('unknown value');
+  }
+  if (shape.t === 'arr') {
+    if (!Array.isArray(val)) return err('wrong type');
+    for (let i = 0; i < val.length; i += 1) {
+      const e = checkShape(val[i], shape.item, joinPlace(place, i));
+      if (e) return e;
+    }
+    return null;
+  }
+  if (!isPlain(val)) return err(place === '$' ? 'not a document' : 'wrong type');
+  if (shape.t === 'branch')
+    return checkShape(val, Object.hasOwn(val, shape.key) ? shape.then : shape.other, place);
+  if (shape.t === 'tagged') {
+    const tp = joinPlace(place, shape.tag);
+    if (!Object.hasOwn(val, shape.tag)) return err('missing field', tp);
+    const tv = val[shape.tag];
+    if (typeof tv !== 'string') return err('wrong type', tp);
+    return Object.hasOwn(shape.v, tv)
+      ? checkShape(val, shape.v[tv]!, place)
+      : err('unknown value', tp);
+  }
+  const keys = Object.keys(val);
+  if (shape.t === 'oneOf') {
+    if (shape.kv && (Object.hasOwn(val, 'kind') || Object.hasOwn(val, 'value')))
+      return checkShape(val, obj({ kind: en(...shape.keys), value: shape.val }), place);
+    if (keys.length === 0) return err('no_member');
+    if (keys.some((k) => !shape.keys.includes(k))) return err('unknown field');
+    if (keys.length !== 1) return err('wrong type');
+    return checkShape(val[keys[0]!], shape.val, joinPlace(place, keys[0]!));
+  }
+  if (shape.nonEmpty && keys.length === 0) return err('no_member');
+  const allowed = new Set(Object.keys(shape.f).map((k) => (k.endsWith('?') ? k.slice(0, -1) : k)));
+  if (keys.some((k) => !allowed.has(k))) return err('unknown field');
+  for (const [rawK, sub] of Object.entries(shape.f)) {
+    const opt = rawK.endsWith('?');
+    const k = opt ? rawK.slice(0, -1) : rawK;
+    if (val[k] === undefined) {
+      if (!opt) return err('missing field', joinPlace(place, k));
+      continue;
+    }
+    const e = checkShape(val[k], sub, joinPlace(place, k));
+    if (e) return e;
+  }
+  if (
+    shape.needCrit &&
+    !(Array.isArray(val.path_prefixes) && val.path_prefixes.length > 0) &&
+    !(Array.isArray(val.folder_ids) && val.folder_ids.length > 0) &&
+    val.media === undefined
+  ) {
+    return err('no_member', joinPlace(place, 'media'));
+  }
+  return null;
 }
 
-export function makeMigratedOwnerRule(s: RuleSpec): MigratedOwnerRule {
-  const strength = s.str ?? 'force';
-  const meta = {
-    strength,
-    v1_match_kind: s.kind,
-    ...(s.src ? { v1_source: s.src } : {}),
-    ...(s.place === 'owner_tier_rule' ? {} : { place: s.place }),
-    ...s.extra,
+type DiscoveredCopy = { rawPath: string; realPath: string; bytes: Buffer };
+type ValidatedEntry = {
+  kind: V1SettingsFileKind;
+  raw: Record<string, unknown>;
+  index: number;
+  sourceId?: string;
+};
+
+function validateCopy(kind: V1SettingsFileKind, copy: DiscoveredCopy): unknown {
+  const stop = (place: string, code: StopCode): never => {
+    throw new Error(
+      `v1_settings_shape_invalid: ${formatPair(copy.rawPath, copy.realPath)} (${kind}) at ${place}: ${code}`,
+    );
   };
+  let doc: unknown;
+  try {
+    doc = JSON.parse(copy.bytes.toString('utf8'));
+  } catch {
+    stop('$', 'not a document');
+  }
+  const fail = checkShape(doc, SETTINGS_SHAPES[kind], '$');
+  if (fail) stop(fail.place, fail.code);
+  return doc;
+}
+
+function extractValidatedEntries(kind: V1SettingsFileKind, doc: unknown): ValidatedEntry[] {
+  const d = doc as Record<string, unknown>;
+  if (kind === 'chat_floors')
+    return (d.floors as Record<string, unknown>[]).map((raw, index) => ({ kind, raw, index }));
+  if (kind === 'file_source_scopes')
+    return (d.approvals as { source_id: string; selections: Record<string, unknown>[] }[]).flatMap(
+      (a) => a.selections.map((raw, index) => ({ kind, raw, index, sourceId: a.source_id })),
+    );
+  if (kind === 'mail_source_scopes') {
+    const m = d as {
+      mail_scope?: { always_private_senders: string[] };
+      carried_owner_rules?: { always_private_senders: string[] };
+      approvals?: { mail_scope: { always_private_senders: string[] } }[];
+    };
+    return [
+      ...(m.mail_scope?.always_private_senders ?? []),
+      ...(m.carried_owner_rules?.always_private_senders ?? []),
+      ...(m.approvals ?? []).flatMap((a) => a.mail_scope.always_private_senders),
+    ].map((sender, index) => ({ kind, raw: { sender }, index }));
+  }
+  return (d.rules as Record<string, unknown>[]).map((raw, index) => ({ kind, raw, index }));
+}
+
+export function makeMigratedOwnerRule(s: {
+  id: string;
+  src: string | null;
+  str?: 'prior' | 'force';
+  place: V1RulePlace;
+  kind: V1RuleMatchKind;
+  val: string;
+  tier: Level;
+  extra?: Record<string, unknown>;
+}): MigratedOwnerRule {
+  const strength = s.str ?? 'force';
   return {
     id: s.id,
     source: s.src,
@@ -182,48 +438,116 @@ export function makeMigratedOwnerRule(s: RuleSpec): MigratedOwnerRule {
       rule_kind: 'tier',
       tier: s.tier,
       source_origin: 'migrator',
-      value_json: JSON.stringify(meta),
+      value_json: JSON.stringify({
+        strength,
+        v1_match_kind: s.kind,
+        ...(s.src ? { v1_source: s.src } : {}),
+        ...(s.place === 'owner_tier_rule' ? {} : { place: s.place }),
+        ...s.extra,
+      }),
     },
   };
 }
 
-function parseRuleMatch(raw: unknown): MigratedOwnerRule['match'] | null {
-  if (!isObj(raw)) return null;
-  const val = str(raw.value);
-  if (typeof raw.kind === 'string' && val && Object.hasOwn(MATCH_TO_TARGET, raw.kind)) {
-    return { kind: raw.kind as V1RuleMatchKind, value: val };
-  }
-  for (const kind of Object.keys(MATCH_TO_TARGET) as V1RuleMatchKind[]) {
-    const v = str(raw[kind]);
-    if (v) return { kind, value: v };
-  }
-  return null;
+function applyPayload(
+  chosen: boolean,
+  protective: boolean,
+  payload: SettingsPayload,
+  carriesLevel = false,
+): V1SettingsEntryOutcome {
+  if (chosen) return { outcome: 'applied', payload };
+  return protective
+    ? { outcome: 'applied_protective', payload }
+    : { outcome: 'not_applied', carriesLevel };
 }
 
-function parseStringList(raw: unknown): string[] | null {
-  if (raw === undefined) return [];
-  if (!Array.isArray(raw)) return null;
-  const out: string[] = [];
-  for (const item of raw) {
-    const v = str(item);
-    if (!v) return null;
-    out.push(v);
+/** Sole entry reader for validated settings entries (closed 3-outcome union, zero type checks). */
+export function readV1SettingsEntry(
+  entry: ValidatedEntry,
+  chosen: boolean,
+): V1SettingsEntryOutcome {
+  const r = entry.raw;
+  if (entry.kind === 'file_source_scopes') {
+    const key = (r.key as string).trim();
+    const syncMode = SYNC_MODE_MAP[r.state as string]!;
+    const sid = entry.sourceId!.toLowerCase();
+    const scope: V1FolderScopeSelection = {
+      sourceId: sid,
+      provider: findV1SourceSpec(entry.sourceId!)?.v1Provider.toLowerCase() ?? sid,
+      rawKey: key,
+      normKey: normalizeScopePath(key),
+      syncMode,
+      ...(chosen ? {} : { fromUnchosenCopy: true }),
+    };
+    return applyPayload(chosen, syncMode === 'names_only' || syncMode === 'skip', {
+      kind: 'scope',
+      scope,
+    });
   }
-  return out;
-}
-
-interface DiscoveredCopy {
-  readonly rawPath: string;
-  readonly realPath: string;
-  readonly bytes: Buffer;
-}
-interface RawEntry {
-  readonly raw: unknown;
-  readonly index: number;
-  readonly seq: number;
-  readonly sourceId?: string | null;
-  readonly approved?: boolean;
-  readonly badContainer?: boolean;
+  if (entry.kind === 'ingestion_exclusions') {
+    const srcs = (r.sources as string[] | undefined) ?? [];
+    return applyPayload(chosen, true, {
+      kind: 'exclusion',
+      exclusion: {
+        sources: srcs.map((s) => s.toLowerCase()),
+        providers: srcs.map(
+          (s) => findV1SourceSpec(s)?.v1Provider.toLowerCase() ?? s.toLowerCase(),
+        ),
+        pathPrefixes: ((r.path_prefixes as string[] | undefined) ?? []).map((p) => ({
+          raw: p,
+          norm: normalizeScopePath(p),
+        })),
+        folderIds: ((r.folder_ids as { id: string }[] | undefined) ?? []).map((f) =>
+          f.id.toLowerCase(),
+        ),
+        syncMode: SYNC_MODE_MAP[r.mode as string]!,
+      },
+    });
+  }
+  let spec: Parameters<typeof makeMigratedOwnerRule>[0];
+  if (entry.kind === 'tier_rules') {
+    const [mk, mv] = Object.entries(r.match as Record<string, string>)[0]!;
+    spec = {
+      id: r.id as string,
+      src: (r.source as string | undefined) ?? null,
+      str: r.strength as 'prior' | 'force',
+      place: 'owner_tier_rule',
+      kind: mk as V1RuleMatchKind,
+      val: mv.trim(),
+      tier: V1_LEVEL_PLACE_BY_ID.owner_tier_rule.mapRaw(r.tier as string).claim,
+    };
+  } else if (entry.kind === 'privacy_profile') {
+    const src = findV1SourceSpec(r.source_id as string)?.v1Provider ?? (r.source_id as string);
+    const k = r.kind as 'folder' | 'label' | 'sender' | 'chat';
+    const mk: V1RuleMatchKind =
+      k === 'folder' ? (src === 'dropbox' ? 'pathPrefix' : 'folderKey') : k;
+    spec = {
+      id: `privacy-${src}-${mk}-${entry.index}`,
+      src,
+      place: 'privacy_profile_rule',
+      kind: mk,
+      val: ((r.key as string | undefined) ?? (r.value as string)).trim(),
+      tier: LEVEL_SECURE,
+    };
+  } else {
+    const isMail = entry.kind === 'mail_source_scopes';
+    const src = isMail ? 'gmail' : ((r.source as string | undefined) ?? null);
+    spec = {
+      id: isMail
+        ? `v1-mail-scope-sender-${entry.index}`
+        : `v1-chat-floor-${src ?? 'any'}-${entry.index}`,
+      src,
+      place: 'source_scope_rule',
+      kind: isMail ? 'sender' : 'chat',
+      val: isMail ? (r.sender as string).trim().toLowerCase() : (r.chat as string).trim(),
+      tier: isMail
+        ? LEVEL_SECURE
+        : V1_LEVEL_PLACE_BY_ID.source_scope_rule.mapRaw(r.tier as string).claim,
+    };
+  }
+  const rule = makeMigratedOwnerRule(spec);
+  const raisesLevel = (rule.ruleInput.tier ?? LEVEL_PRIVATE) > LEVEL_PRIVATE;
+  return applyPayload(chosen, raisesLevel, { kind: 'rule', rule, raisesLevel }, true);
 }
 
 function discoverSettingsCopies(
@@ -245,255 +569,44 @@ function discoverSettingsCopies(
     resolveV1PathInRoots(rawPath, ctx.places.readRoots);
     if (!existsSync(rawPath)) continue;
     const realPath = resolveV1PathInRoots(rawPath, ctx.places.readRoots);
-    if (!byReal.has(realPath)) {
+    if (!byReal.has(realPath))
       byReal.set(realPath, { rawPath, realPath, bytes: readV1FileBytes(rawPath, ctx) });
-    }
   }
   return [...byReal.values()];
 }
 
-/** Parses JSON and extracts raw entry envelopes; returns null when the file is not a document. */
-function extractSettingsEntries(
-  kind: V1SettingsFileKind,
-  bytes: Buffer,
-): readonly RawEntry[] | null {
-  let doc: unknown;
-  try {
-    doc = JSON.parse(bytes.toString('utf8'));
-  } catch {
-    return null;
-  }
-  if (!isObj(doc)) return null;
-  const entries: RawEntry[] = [];
-  let seq = 0;
-  const pushList = (list: unknown, extra?: Partial<RawEntry>): boolean => {
-    if (list === undefined) return true;
-    if (!Array.isArray(list)) return false;
-    for (let i = 0; i < list.length; i += 1) {
-      entries.push({ raw: list[i], index: i, seq: seq++, ...extra });
-    }
-    return true;
-  };
-
-  if (kind === 'tier_rules' || kind === 'privacy_profile' || kind === 'ingestion_exclusions') {
-    return pushList(doc.rules) ? entries : null;
-  }
-  if (kind === 'chat_floors') return pushList(doc.floors) ? entries : null;
-  if (kind === 'mail_source_scopes') {
-    const readScope = (o: unknown) => isObj(o) && pushList(o.always_private_senders);
-    if (doc.mail_scope !== undefined && !readScope(doc.mail_scope)) return null;
-    if (doc.carried_owner_rules !== undefined && !readScope(doc.carried_owner_rules)) return null;
-    if (doc.approvals !== undefined) {
-      const vals = Array.isArray(doc.approvals)
-        ? doc.approvals
-        : isObj(doc.approvals)
-          ? Object.values(doc.approvals)
-          : null;
-      if (
-        !vals ||
-        vals.some((a) => !isObj(a) || (a.mail_scope !== undefined && !readScope(a.mail_scope)))
-      ) {
-        return null;
-      }
-    }
-    return entries;
-  }
-  if (doc.approvals !== undefined) {
-    if (!Array.isArray(doc.approvals)) return null;
-    for (let a = 0; a < doc.approvals.length; a += 1) {
-      const app = doc.approvals[a];
-      if (!isObj(app)) {
-        entries.push({ raw: app, index: a, seq: seq++, badContainer: true });
-        continue;
-      }
-      const approved = app.status === undefined || app.status === 'approved';
-      const sourceId = typeof app.source_id === 'string' ? app.source_id : null;
-      if (!pushList(app.selections, { sourceId, approved })) return null;
-    }
-  }
-  return pushList(doc.selections, { sourceId: null, approved: true }) ? entries : null;
-}
-
-function ruleOutcome(rule: MigratedOwnerRule, chosen: boolean): V1SettingsEntryOutcome {
-  const raisesLevel = (rule.ruleInput.tier ?? LEVEL_PRIVATE) > LEVEL_PRIVATE;
-  if (chosen) return { outcome: 'applied', payload: { kind: 'rule', rule, raisesLevel } };
-  return raisesLevel
-    ? { outcome: 'applied_protective', payload: { kind: 'rule', rule, raisesLevel: true } }
-    : { outcome: 'not_applied', carriesLevel: true };
-}
-
-function parseRuleEntry(kind: V1SettingsFileKind, entry: RawEntry): RuleSpec | null {
-  const r = entry.raw;
-  if (kind === 'tier_rules') {
-    if (!isObj(r)) return null;
-    const id = str(r.id);
-    const tierRaw = str(r.tier);
-    const m = parseRuleMatch(r.match);
-    const badStr = r.strength !== undefined && r.strength !== 'prior' && r.strength !== 'force';
-    if (!id || !tierRaw || !m || badStr) return null;
-    return {
-      id: r.id as string,
-      src: typeof r.source === 'string' ? r.source : null,
-      str: r.strength === 'force' ? 'force' : 'prior',
-      place: 'owner_tier_rule',
-      kind: m.kind,
-      val: m.value,
-      tier: V1_LEVEL_PLACE_BY_ID.owner_tier_rule.mapRaw(tierRaw).claim,
-    };
-  }
-  if (kind === 'privacy_profile') {
-    if (!isObj(r) || typeof r.kind !== 'string') return null;
-    const val = str(r.key) ?? str(r.value);
-    const src =
-      typeof r.source_id === 'string'
-        ? (findV1SourceSpec(r.source_id)?.v1Provider ?? r.source_id)
-        : null;
-    const mk: V1RuleMatchKind | null =
-      r.kind === 'folder'
-        ? src === 'dropbox'
-          ? 'pathPrefix'
-          : 'folderKey'
-        : r.kind === 'chat' || r.kind === 'label' || r.kind === 'sender'
-          ? r.kind
-          : null;
-    return val && mk
-      ? {
-          id: `privacy-${src ?? 'any'}-${mk}-${entry.index}`,
-          src,
-          place: 'privacy_profile_rule',
-          kind: mk,
-          val,
-          tier: LEVEL_SECURE,
-        }
-      : null;
-  }
-  if (kind === 'chat_floors') {
-    if (!isObj(r)) return null;
-    const chat = str(r.chat);
-    const tierRaw = str(r.tier);
-    if (!chat || !tierRaw) return null;
-    const src = typeof r.source === 'string' ? r.source : null;
-    return {
-      id: `v1-chat-floor-${src ?? 'any'}-${entry.index}`,
-      src,
-      place: 'source_scope_rule',
-      kind: 'chat',
-      val: chat,
-      tier: V1_LEVEL_PLACE_BY_ID.source_scope_rule.mapRaw(tierRaw).claim,
-    };
-  }
-  const sender = str(r)?.toLowerCase() ?? '';
-  return sender && MAIL_SENDER_RE.test(sender)
-    ? {
-        id: `v1-mail-scope-sender-${entry.seq}`,
-        src: 'gmail',
-        place: 'source_scope_rule',
-        kind: 'sender',
-        val: sender,
-        tier: LEVEL_SECURE,
-      }
-    : null;
-}
-
-/** Sole entry reader for both chosen and unchosen settings copies (closed 4-outcome union). */
-export function readV1SettingsEntry(
-  kind: V1SettingsFileKind,
-  entry: RawEntry,
-  chosen: boolean,
-): V1SettingsEntryOutcome {
-  if (entry.badContainer) return UNREADABLE;
-  if (kind !== 'file_source_scopes' && kind !== 'ingestion_exclusions') {
-    const spec = parseRuleEntry(kind, entry);
-    return spec ? ruleOutcome(makeMigratedOwnerRule(spec), chosen) : UNREADABLE;
-  }
-  const r = entry.raw;
-  if (!isObj(r)) return UNREADABLE;
-
-  if (kind === 'file_source_scopes') {
-    const key = str(r.key);
-    const syncMode = typeof r.state === 'string' ? (DISPOSITION_MODE[r.state] ?? null) : null;
-    if (!key || !syncMode) return UNREADABLE;
-    if (entry.approved === false) return { outcome: 'not_applied', carriesLevel: false };
-    const sid = entry.sourceId ?? (typeof r.source_id === 'string' ? r.source_id : null);
-    const scope: V1FolderScopeSelection = {
-      sourceId: sid?.toLowerCase() ?? null,
-      provider:
-        (sid ? findV1SourceSpec(sid)?.v1Provider : null)?.toLowerCase() ??
-        sid?.toLowerCase() ??
-        null,
-      rawKey: key,
-      normKey: normalizeScopePath(key),
-      syncMode,
-      ...(chosen ? {} : { fromUnchosenCopy: true }),
-    };
-    if (chosen) return { outcome: 'applied', payload: { kind: 'scope', scope } };
-    return syncMode === 'names_only' || syncMode === 'skip'
-      ? { outcome: 'applied_protective', payload: { kind: 'scope', scope } }
-      : { outcome: 'not_applied', carriesLevel: false };
-  }
-
-  const syncMode = typeof r.mode === 'string' ? (EXCLUSION_MODE[r.mode] ?? null) : null;
-  const rawSources = parseStringList(r.sources);
-  const rawPrefixes = parseStringList(r.path_prefixes);
-  const rawFolders = parseStringList(r.folder_ids);
-  if (!syncMode || !rawSources || !rawPrefixes || !rawFolders) return UNREADABLE;
-  return {
-    outcome: chosen ? 'applied' : 'applied_protective',
-    payload: {
-      kind: 'exclusion',
-      exclusion: {
-        sources: rawSources.map((s) => s.toLowerCase()),
-        providers: rawSources.map(
-          (s) => findV1SourceSpec(s)?.v1Provider.toLowerCase() ?? s.toLowerCase(),
-        ),
-        pathPrefixes: rawPrefixes.map((p) => ({ raw: p, norm: normalizeScopePath(p) })),
-        folderIds: rawFolders.map((f) => f.toLowerCase()),
-        syncMode,
-      },
-    },
-  };
-}
-
-/** Loads every v1 settings file across all candidate locations with Wall 6 guarantees. */
+/** Validates every copy whole across all settings files before reading any entry (Wall 6). */
 export function loadV1Settings(
   resolved: V1ResolvedRoots,
   ctx: V1ReadContext,
   options: V1OwnerRulesOptions,
-): V1LoadedSettings {
+) {
+  const chosenDir = options.ownerConfigDir ?? null;
+  if (chosenDir !== null) resolveV1PathInRoots(chosenDir, ctx.places.readRoots);
+  const discovered = V1_SETTINGS_PLACES.map(({ kind, relPath }) => {
+    const copies = discoverSettingsCopies(resolved, ctx, relPath, options);
+    const docs = new Map(copies.map((c) => [c.realPath, validateCopy(kind, c)]));
+    return { kind, relPath, copies, docs };
+  });
+
   const ownerRules: MigratedOwnerRule[] = [];
   const fileSourceScopes: V1FolderScopeSelection[] = [];
   const ingestionExclusions: V1IngestionExclusionRule[] = [];
-  const settingsEntryCounts: Record<string, V1EntryOutcomeCount> = {};
+  const settingsEntryCounts: Record<string, V1SettingsEntryCount> = {};
   const ignoredSettingsCopies: V1IgnoredSettingsCopy[] = [];
 
-  const chosenDir = options.ownerConfigDir ?? null;
-  if (chosenDir !== null) resolveV1PathInRoots(chosenDir, ctx.places.readRoots);
-
-  const applyCopy = (kind: V1SettingsFileKind, copy: DiscoveredCopy, chosen: boolean): void => {
-    const entries = extractSettingsEntries(kind, copy.bytes);
-    if (entries === null) {
-      if (chosen)
-        throw new Error(
-          `v1_settings_invalid: cannot read ${formatPair(copy.rawPath, copy.realPath)}`,
-        );
-      ignoredSettingsCopies.push({ path: copy.realPath, readable: false });
-      return;
-    }
-    const counts: V1EntryOutcomeCount = { read: 0, yielded: 0, noLevel: 0, notUnderstood: 0 };
+  const applyCopy = (
+    kind: V1SettingsFileKind,
+    copy: DiscoveredCopy,
+    doc: unknown,
+    chosen: boolean,
+  ) => {
+    const counts: V1SettingsEntryCount = { read: 0, yielded: 0, noLevel: 0 };
     let levelRaises = 0;
     let protectiveEntriesApplied = 0;
-    for (const entry of entries) {
+    for (const entry of extractValidatedEntries(kind, doc)) {
       counts.read += 1;
-      const res = readV1SettingsEntry(kind, entry, chosen);
-      if (res.outcome === 'unreadable') {
-        counts.notUnderstood += 1;
-        if (chosen) {
-          throw new Error(
-            `v1_settings_entry_invalid: ${formatPair(copy.rawPath, copy.realPath)} entry at index ${entry.index} is not understood`,
-          );
-        }
-        continue;
-      }
+      const res = readV1SettingsEntry(entry, chosen);
       if (res.outcome === 'not_applied') {
         if (!res.carriesLevel) counts.noLevel += 1;
         continue;
@@ -503,52 +616,46 @@ export function loadV1Settings(
         counts.yielded += 1;
         if (res.payload.raisesLevel) levelRaises += 1;
         ownerRules.push(res.payload.rule);
-      } else if (res.payload.kind === 'scope') {
-        counts.noLevel += 1;
-        fileSourceScopes.push(res.payload.scope);
       } else {
         counts.noLevel += 1;
-        ingestionExclusions.push(res.payload.exclusion);
+        if (res.payload.kind === 'scope') fileSourceScopes.push(res.payload.scope);
+        else ingestionExclusions.push(res.payload.exclusion);
       }
     }
     settingsEntryCounts[copy.realPath] = counts;
-    if (!chosen) {
+    if (!chosen)
       ignoredSettingsCopies.push({
         path: copy.realPath,
         entries: counts.read,
         levelRaises,
         protectiveEntriesApplied,
       });
-    }
   };
 
-  for (const { kind, relPath } of V1_SETTINGS_PLACES) {
-    const copies = discoverSettingsCopies(resolved, ctx, relPath, options);
+  for (const { kind, relPath, copies, docs } of discovered) {
     if (copies.length === 0) continue;
     let active: DiscoveredCopy | null = null;
     let ignored: DiscoveredCopy[] = [];
     if (chosenDir === null) {
-      const first = copies[0]!;
-      for (const other of copies.slice(1)) {
-        if (!first.bytes.equals(other.bytes)) {
-          throw new Error(
-            `v1_settings_conflict: conflicting copies of ${relPath} at ${formatPair(first.rawPath, first.realPath)} and ${formatPair(other.rawPath, other.realPath)}; select one via ownerConfigDir`,
-          );
-        }
-      }
-      active = first;
+      const [first, ...rest] = copies;
+      const conflict = rest.find((other) => !first!.bytes.equals(other.bytes));
+      if (conflict)
+        throw new Error(
+          `v1_settings_conflict: conflicting copies of ${relPath} at ${formatPair(first!.rawPath, first!.realPath)} and ${formatPair(conflict.rawPath, conflict.realPath)}; select one via ownerConfigDir`,
+        );
+      active = first!;
     } else {
-      const selectedRaw = join(chosenDir, relPath);
-      const selectedReal = existsSync(selectedRaw)
-        ? resolveV1PathInRoots(selectedRaw, ctx.places.readRoots)
+      const selRaw = join(chosenDir, relPath);
+      const selReal = existsSync(selRaw)
+        ? resolveV1PathInRoots(selRaw, ctx.places.readRoots)
         : null;
-      active = selectedReal ? (copies.find((c) => c.realPath === selectedReal) ?? null) : null;
+      active = selReal ? (copies.find((c) => c.realPath === selReal) ?? null) : null;
       ignored = copies.filter(
-        (c) => c.realPath !== selectedReal && !(active && c.bytes.equals(active.bytes)),
+        (c) => c.realPath !== selReal && !(active && c.bytes.equals(active.bytes)),
       );
     }
-    if (active) applyCopy(kind, active, true);
-    for (const copy of ignored) applyCopy(kind, copy, false);
+    if (active) applyCopy(kind, active, docs.get(active.realPath), true);
+    for (const copy of ignored) applyCopy(kind, copy, docs.get(copy.realPath), false);
   }
 
   return {

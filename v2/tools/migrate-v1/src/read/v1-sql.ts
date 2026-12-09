@@ -68,6 +68,7 @@ export interface V1FrozenRootSet {
 
 const OWNER_ONLY_MASK = 0o077; // number-ok: POSIX group/other permission bits
 export const V1_READ_PAGE_SIZE = 500; // number-ok: SQLite keyset page size
+export const V1_BATCH_MAX_BYTES = 4_194_304; // number-ok: max UTF-8 payload bytes per yielded batch (4 MiB)
 const STAGE_DIR_NAME = 'olympus-v1-stage';
 const STAGE_OWNER = '@olympus/migrate-v1';
 const STAGE_LEAF_PREFIX = 'v1stage';
@@ -220,11 +221,9 @@ export function assertNoV2Overlap(
 ): string {
   const realV2 = resolveRealTarget(resolve(assertAbsolutePath(rawV2Dir, 'v2DataDir')));
   const check = (dirs: readonly string[], code: string, label: string) => {
-    for (const dir of dirs) {
-      if (pathsOverlap(dir, realV2)) {
+    for (const dir of dirs)
+      if (pathsOverlap(dir, realV2))
         throw new Error(`${code}: ${label} ${dir} overlaps v2 data dir ${realV2}`);
-      }
-    }
   };
   check(roots, 'v1_root_overlaps_v2_data_dir', 'v1 root');
   check(workOrStageDirs, 'v1_work_dir_overlaps_v2_data_dir', 'work dir');
@@ -236,7 +235,7 @@ function resolveOptionalRoot(
   label: string,
   allRoots: string[],
 ): string | null {
-  if (raw === undefined || raw === null) return null;
+  if (raw == null) return null;
   const real = resolveRealTarget(resolve(assertAbsolutePath(raw, label)));
   if (!allRoots.includes(real)) allRoots.push(real);
   return real;
@@ -259,7 +258,7 @@ export function resolveV1RootSet(
     const configRoots: string[] = [];
     const whatsappLegacyDirs: string[] = [];
     const inf = inferHomeFromV1DataDir(primaryRoot);
-    if (inf) {
+    if (inf)
       collectHomeSubdirs(
         resolveRealTarget(inf.home),
         inf.standaloneLinux,
@@ -268,8 +267,7 @@ export function resolveV1RootSet(
         allRoots,
         allSkipped,
       );
-    }
-    if (!byPrimary.has(primaryRoot)) {
+    if (!byPrimary.has(primaryRoot))
       byPrimary.set(
         primaryRoot,
         Object.freeze({
@@ -278,13 +276,12 @@ export function resolveV1RootSet(
           whatsappLegacyDirs: Object.freeze(whatsappLegacyDirs),
         }),
       );
-    }
   }
 
   const ownerConfigDir = resolveOptionalRoot(extra.ownerConfigDir, 'ownerConfigDir', allRoots);
   const homeConfigRoots: string[] = [];
   const extraWhatsappDirs: string[] = [];
-  if (extra.homeDir !== undefined && extra.homeDir !== null) {
+  if (extra.homeDir != null)
     collectHomeSubdirs(
       resolveRealTarget(resolve(assertAbsolutePath(extra.homeDir, 'homeDir'))),
       false,
@@ -293,19 +290,16 @@ export function resolveV1RootSet(
       allRoots,
       allSkipped,
     );
-  }
   const whatsappStateDir = resolveOptionalRoot(
     extra.whatsappStateDir,
     'whatsappStateDir',
     allRoots,
   );
-
   const frozenRoots = Object.freeze(allRoots);
-  const v2DataDir = assertNoV2Overlap(frozenRoots, [], rawV2Dir);
   return Object.freeze({
     roots: frozenRoots,
     skippedRoots: Object.freeze(allSkipped),
-    v2DataDir,
+    v2DataDir: assertNoV2Overlap(frozenRoots, [], rawV2Dir),
     ownerConfigDir,
     homeConfigRoots: Object.freeze(homeConfigRoots),
     whatsappStateDir,
@@ -316,18 +310,16 @@ export function resolveV1RootSet(
 
 /** Compares a target's real path directly against frozen read roots without re-resolving roots. */
 export function resolveV1PathInRoots(targetPath: string, allowedRoots: readonly string[]): string {
-  if (!Array.isArray(allowedRoots) || allowedRoots.length === 0) {
+  if (!Array.isArray(allowedRoots) || allowedRoots.length === 0)
     throw new Error('v1_roots_required: allowed roots allowlist is empty');
-  }
   const abs = resolve(targetPath);
   if (isForbiddenV1Path(abs)) throw new Error(`v1_forbidden_secret_path:${abs}`);
   const real = resolveRealTarget(abs);
   if (isForbiddenV1Path(real)) throw new Error(`v1_forbidden_secret_path:${real}`);
-  if (!allowedRoots.some((r) => isInsideRealDir(real, r))) {
+  if (!allowedRoots.some((r) => isInsideRealDir(real, r)))
     throw new Error(
       `v1_path_outside_root: target ${real} is outside allowed roots [${allowedRoots.join(', ')}]`,
     );
-  }
   return real;
 }
 
@@ -336,16 +328,13 @@ function assertDirUnmoved(rawPath: string, expectedReal: string, label: string):
   try {
     st = lstatSync(rawPath);
   } catch {
-    throw new Error(
-      `v1_stage_path_changed: ${label} ${expectedReal} is no longer present at ${rawPath}`,
-    );
+    throw new Error(`v1_stage_path_changed: ${label} ${expectedReal} missing at ${rawPath}`);
   }
   const currentReal = resolveRealTarget(rawPath);
-  if (st.isSymbolicLink() || !st.isDirectory() || currentReal !== expectedReal) {
+  if (st.isSymbolicLink() || !st.isDirectory() || currentReal !== expectedReal)
     throw new Error(
       `v1_stage_path_changed: ${label} changed from ${expectedReal} to ${currentReal}`,
     );
-  }
 }
 
 function verifyWriteStage(places: V1FrozenPlaces): void {
@@ -365,25 +354,22 @@ export function assertV1PlaceAllowed(
   places: V1FrozenPlaces,
 ): string {
   if (mode === 'read') return resolveV1PathInRoots(targetPath, places.readRoots);
-
   verifyWriteStage(places);
   const abs = resolve(targetPath);
   const parentReal = resolveRealTarget(dirname(abs));
   if (
     !isInsideRealDir(parentReal, places.writeStageDir) ||
     pathsOverlap(parentReal, places.v2DataDir)
-  ) {
+  )
     throw new Error(
       `v1_stage_path_outside: write target parent ${parentReal} is outside stage dir ${places.writeStageDir}`,
     );
-  }
   const safeTarget = join(parentReal, basename(abs));
   const realTarget = resolveRealTarget(safeTarget);
-  if (!isInsideRealDir(realTarget, places.writeStageDir)) {
+  if (!isInsideRealDir(realTarget, places.writeStageDir))
     throw new Error(
       `v1_stage_path_outside: write target ${realTarget} escapes stage dir ${places.writeStageDir}`,
     );
-  }
   return safeTarget;
 }
 
@@ -401,34 +387,26 @@ export function prepareV1WorkDir(
   } catch {
     throw new Error(`v1_work_dir_missing: workDir does not exist: ${absWork}`);
   }
-  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+  if (lst.isSymbolicLink() || !lst.isDirectory())
     throw new Error(`v1_work_dir_invalid: workDir must be a real directory: ${absWork}`);
-  }
-  if ((lst.mode & OWNER_ONLY_MASK) !== 0) {
-    throw new Error(
-      `v1_work_dir_not_owner_only: workDir must have owner-only permissions (0700): ${absWork}`,
-    );
-  }
+  if ((lst.mode & OWNER_ONLY_MASK) !== 0)
+    throw new Error(`v1_work_dir_not_owner_only: workDir must be owner-only (0700): ${absWork}`);
   const realWorkDir = realpathSync(absWork);
   for (const root of frozenRoots) {
-    if (pathsOverlap(realWorkDir, root)) {
+    if (pathsOverlap(realWorkDir, root))
       throw new Error(
         `v1_work_dir_overlaps_v1_root: work dir ${realWorkDir} overlaps v1 root ${root}`,
       );
-    }
   }
   const realV2 = assertNoV2Overlap(frozenRoots, [realWorkDir], rawV2Dir);
-
   const rawStageDir = join(absWork, STAGE_DIR_NAME);
-  const expectedStageDir = join(realWorkDir, STAGE_DIR_NAME);
   let ownedDir: OwnedDir;
   try {
     ownedDir = openOwnedDir({ parent: absWork, name: STAGE_DIR_NAME, owner: STAGE_OWNER });
   } catch (err) {
-    rethrowOwnedDirError(err, rawStageDir, expectedStageDir);
+    rethrowOwnedDirError(err, rawStageDir, join(realWorkDir, STAGE_DIR_NAME));
   }
   assertNoV2Overlap(frozenRoots, [realWorkDir, ownedDir.path], rawV2Dir);
-
   const places: V1FrozenPlaces = Object.freeze({
     readRoots: frozenRoots,
     ownedDir,
@@ -437,7 +415,6 @@ export function prepareV1WorkDir(
     rawStageDir,
     v2DataDir: realV2,
   });
-
   const removedStagedCopies: string[] = [];
   for (const leaf of ownedDir.leaves()) {
     try {
@@ -569,23 +546,24 @@ export const columnExists = (db: V1ReadOnlyDb, table: string, col: string): bool
     .some((r) => r.name === col);
 
 /** Streams any v1 SQLite table or filtered slice in keyset pages bounded by V1_READ_PAGE_SIZE. */
-export function* streamRowidPages<T>(
+export function* streamRowidPages<T, K = number>(
   db: V1ReadOnlyDb,
   fromClause: string,
   cols: string,
   whereSql = '',
   params: readonly unknown[] = [],
   pageSize = V1_READ_PAGE_SIZE,
-): Generator<(T & { _rowid: number })[], void, void> {
+  keyCol = 'rowid',
+): Generator<(T & { _rowid: K })[], void, void> {
   const limit = Math.max(1, Math.min(pageSize, V1_READ_PAGE_SIZE));
-  const firstSql = `SELECT rowid AS _rowid, ${cols} ${fromClause}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY rowid ASC LIMIT ?`;
-  const nextSql = `SELECT rowid AS _rowid, ${cols} ${fromClause} WHERE ${whereSql ? `${whereSql} AND ` : ''}rowid > ? ORDER BY rowid ASC LIMIT ?`;
-  let last: number | null = null;
+  const firstSql = `SELECT ${keyCol} AS _rowid, ${cols} ${fromClause}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY ${keyCol} ASC LIMIT ?`;
+  const nextSql = `SELECT ${keyCol} AS _rowid, ${cols} ${fromClause} WHERE ${whereSql ? `${whereSql} AND ` : ''}${keyCol} > ? ORDER BY ${keyCol} ASC LIMIT ?`;
+  let last: K | null = null;
   for (;;) {
-    const rows =
+    const rows: (T & { _rowid: K })[] =
       last === null
-        ? db.all<T & { _rowid: number }>(firstSql, ...params, limit)
-        : db.all<T & { _rowid: number }>(nextSql, ...params, last, limit);
+        ? db.all<T & { _rowid: K }>(firstSql, ...params, limit)
+        : db.all<T & { _rowid: K }>(nextSql, ...params, last, limit);
     if (rows.length === 0) break;
     last = rows[rows.length - 1]!._rowid;
     yield rows;
