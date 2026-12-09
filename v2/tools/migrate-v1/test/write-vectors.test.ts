@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_LIMITS, type ImportSettledItemInput } from '@olympus/memory-core';
+import {
+  DEFAULT_LIMITS,
+  type ImportSettledItemInput,
+  makeIndexVersion,
+} from '@olympus/memory-core';
+import { createScriptedSecretScreen } from '@olympus/memory-core/conformance/store';
 import { openStore } from '@olympus/memory-core/store';
 import { embedSpaceId, parseModelsYaml } from '../../../packages/models/src/registry.ts';
 import { encodeFloat32Vector } from '../../../proving-ground/archive/util.ts';
@@ -20,6 +25,7 @@ import {
   evidenceScope,
   inspectDb,
   inspectImportedItems,
+  readItems,
   withEvidenceStore,
 } from './write-store-evidence.ts';
 
@@ -36,7 +42,8 @@ function vectorArchive(root: string) {
     { id: 'other-epoch', epoch: 'other-fixture-epoch' },
     { id: 'model', modelId: 'made-up-other-vector' },
     { id: 'provider', provider: 'made-up-provider' },
-    { id: 'backend', backend: 'made-up-backend' },
+    // v1-archive:src/workers/connector-store/local-index.ts:23952 allows local or cloud.
+    { id: 'backend', backend: 'local' },
     { id: 'dimension', dim: dimension - 1 },
     { id: 'stale-hash', stale: true },
     { id: 'missing-input-hash', missingHash: true },
@@ -86,6 +93,77 @@ function vectorArchive(root: string) {
   }
   return fixtures;
 }
+
+test('Vector search ranks each migrated item first for its own carried vector', () =>
+  withTempDir('l14-vector-search-', async (dir) => {
+    const p = paths(dir);
+    const subjects = [
+      { id: 'first-vector.txt', account: 'vector-search' },
+      { id: 'second-vector.txt', account: 'vector-search' },
+    ];
+    const vectors = subjects.map((_, index) => {
+      const values = new Float32Array(dimension);
+      values[index] = 1;
+      return values;
+    });
+    const rows = subjects.map((subject, index) => storeRows(subject, BODY + subject.id, index + 1));
+    const chunks = rows.flatMap((row) => row.chunks);
+    const stem = storeStem(p.root);
+    writeV1Store(stem + '.sqlite', {
+      sync_runs: rows.flatMap((row) => row.sync_runs),
+      items: rows.flatMap((row) => row.items),
+      chunks,
+      embedding_models: [
+        {
+          model_id: v1VectorModel,
+          provider: 'built-in',
+          embedding_backend: 'local',
+          dimension,
+          embedding_epoch: epoch,
+          cloud_embedding_eligible: 0,
+          created_at: TIMESTAMP,
+        },
+      ],
+      chunk_embeddings: chunks.map((chunk, index) => ({
+        chunk_pk: chunk.chunk_pk,
+        item_pk: chunk.item_pk,
+        content_hash: chunk.embedding_input_hash,
+        model_id: v1VectorModel,
+        embedding: encodeFloat32Vector(vectors[index]!),
+        embedded_at: TIMESTAMP,
+      })),
+    });
+    writeV1Ledger(stem + '.tier-ledger.sqlite', {
+      tier_items: subjects.map((row) => ledgerRow(row)),
+    });
+
+    await successful(p);
+    const shippedModels = readFileSync(
+      new URL('../../../packages/models/models.yaml', import.meta.url),
+      'utf8',
+    );
+    const version = makeIndexVersion(embedSpaceId(parseModelsYaml(shippedModels).jobs.embed[0]!));
+    const store = await openStore(p.dataDir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createScriptedSecretScreen(),
+    });
+    try {
+      // The engine activates the index after migration.
+      await store.setActiveIndexVersion(version);
+      const items = await readItems(store);
+      for (const [index, { id }] of subjects.entries()) {
+        const item = items.find(({ external_id }) => external_id === id);
+        assert.ok(item, id);
+        const { hits } = await store.searchVectors(evidenceScope, {
+          vector: vectors[index]!,
+          limit: 1,
+        });
+        assert.equal(hits[0]?.item_id, item.id, id);
+      }
+    } finally {
+      await store.close();
+    }
+  }));
 
 for (const policy of ['shipped', 'checksum', 'space'] as const) {
   test(`Vectors (${policy}): carry unchanged bytes only on four stored facts, pinned weights and matching space`, () =>
