@@ -1,7 +1,13 @@
 import type { ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { DEFAULT_LIMITS, ModelCallError, type ModelSpendLedger } from '@olympus/memory-core';
+import {
+  DEFAULT_LIMITS,
+  ModelCallError,
+  type ModelJob,
+  type ModelJobInputMap,
+  type ModelSpendLedger,
+} from '@olympus/memory-core';
 import { afterEach } from '../../../testkit.ts';
 import {
   createModelRouter,
@@ -115,11 +121,20 @@ export function typedError(error: unknown): ModelCallError {
   throw error;
 }
 
-export async function fixture() {
+export async function fixture(
+  options: {
+    fetchImpl?: typeof fetch;
+    inputTokenPrice?: number;
+    audioPrice?: number;
+    imagePrice?: number;
+  } = {},
+) {
   const rows: SpendRow[] = [];
   const traffic: string[] = [];
   let prove: FakeRouteHandler = (_req, res) => list(res);
   let send: FakeRouteHandler = (_req, res) => answerWithUsage(res);
+  let sendBackup: FakeRouteHandler = (_req, res) => answerWithUsage(res);
+  let proveBackup: FakeRouteHandler = (_req, res) => list(res);
   let readSpend = async () => 0;
   let writeSpend = async (_row: SpendRow) => {};
   let now = Date.parse(`${accountingDay}T00:00:00Z`);
@@ -129,10 +144,9 @@ export async function fixture() {
     traffic.push(isProof ? 'prove' : 'send');
     return (isProof ? prove : send)(req, res, raw);
   });
-  const backup = await listen((req, res) => {
-    if (req.method === 'POST') answerWithUsage(res);
-    else list(res);
-  });
+  const backup = await listen((req, res, raw) =>
+    (req.method === 'POST' ? sendBackup : proveBackup)(req, res, raw),
+  );
 
   const spending: ModelSpendLedger = {
     async checkDailyCap(bucket, dayUtc) {
@@ -156,23 +170,39 @@ models:
     provider_model_id: ${model}
     trust_kind: provider_promise
     context_window: ${context}
+    capabilities:
+      structured_output: true
+      vision: true
     quirks:
-      pricing_microusd_per_1m_in: 0
+      pricing_microusd_per_1m_in: ${tokensPerMillion * (options.inputTokenPrice ?? 0)}
       pricing_microusd_per_1m_out: ${tokensPerMillion * outputTokenPrice}
+      pricing_microusd_per_audio_second: ${options.audioPrice ?? 0}
+      pricing_microusd_per_image: ${options.imagePrice ?? 0}
   backup:
     provider: server
     provider_model_id: ${model}
     trust_kind: provider_promise
     context_window: ${context}
 jobs:
+  sort: [primary]
   answer: [primary, backup]
+  rerank: [backup]
   transcribe: [primary]
+  see: [primary]
 `);
-  function router(withBackup: boolean) {
+  function router(withBackup: boolean, probeUnsupportedHttpJob = false) {
     return createModelRouter({
-      registry,
+      // Exercise run's refusal directly using an externally assembled registry.
+      registry: probeUnsupportedHttpJob
+        ? { ...registry, jobs: { ...registry.jobs, embed: registry.jobs.answer } }
+        : registry,
       providers: [
-        createVeniceProvider({ baseUrl: primary.baseUrl, apiKey: 'fixture-key', limits }),
+        createVeniceProvider({
+          baseUrl: primary.baseUrl,
+          apiKey: 'fixture-key',
+          limits,
+          fetchImpl: options.fetchImpl,
+        }),
         ...(withBackup ? [createServerProvider({ baseUrl: backup.baseUrl, limits })] : []),
       ],
       spending,
@@ -182,6 +212,7 @@ jobs:
     });
   }
   const routed = router(true);
+  const unsupported = router(true, true);
   function run(signal?: AbortSignal, target = routed, onProgress?: () => void) {
     return target.run('answer', answer, { signal, onProgress }).catch(typedError);
   }
@@ -191,17 +222,32 @@ jobs:
     rows,
     traffic,
     run,
+    runJob<J extends ModelJob>(job: J, input: ModelJobInputMap[J]) {
+      const target = job === 'embed' ? unsupported : routed;
+      return target.run(job, input).catch(typedError);
+    },
+    runWithoutEntry() {
+      return routed.run('embed', { items: [] }).catch(typedError);
+    },
     runOnlyPrimary() {
       return run(undefined, router(false));
     },
-    transcribe(audio_path: string) {
-      return routed.run('transcribe', { audio_path, mime_type: 'audio/wav' }).catch(typedError);
+    transcribe(audio_path: string, onProgress?: () => void) {
+      return routed
+        .run('transcribe', { audio_path, mime_type: 'audio/wav' }, { onProgress })
+        .catch(typedError);
     },
     onProof(handler: FakeRouteHandler) {
       prove = handler;
     },
     onSend(handler: FakeRouteHandler) {
       send = handler;
+    },
+    onBackupProof(handler: FakeRouteHandler) {
+      proveBackup = handler;
+    },
+    onBackupSend(handler: FakeRouteHandler) {
+      sendBackup = handler;
     },
     onRead(hook: typeof readSpend) {
       readSpend = hook;
@@ -218,6 +264,8 @@ jobs:
     restore() {
       prove = (_req, res) => list(res);
       send = (_req, res) => answerWithUsage(res);
+      proveBackup = (_req, res) => list(res);
+      sendBackup = (_req, res) => answerWithUsage(res);
       readSpend = async () => 0;
       writeSpend = async () => {};
     },

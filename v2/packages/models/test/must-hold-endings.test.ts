@@ -1,3 +1,4 @@
+// Class test door: ModelRouter.run, with loopback HTTP, an injected ledger and a fake clock.
 import { stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -46,16 +47,19 @@ async function warm(f: Fixture) {
   f.rows.length = 0;
 }
 
-async function expectNext(f: Fixture, rechecks: boolean, afterFailedProof = false) {
+async function expectNext(f: Fixture, rechecks: boolean) {
   expect(f.backup.requests).toHaveLength(0);
   f.restore();
   f.traffic.length = 0;
-  if (afterFailedProof) {
-    // A leaked reservation would refuse this admission, which fits with no room to spare.
-    f.onRead(async () => DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD - reservation);
-  }
+  // Leave precisely one estimate of headroom after the first call's settled cost.
+  f.onRead(async () => {
+    const settled = f.rows.reduce((total, row) => total + row.cost_microusd, 0);
+    return DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD - settled - reservation;
+  });
   const next = await f.run();
-  if (next instanceof ModelCallError) throw next;
+  if (next instanceof ModelCallError) {
+    fail(`The next request fits exactly under the cap, but got ${next.kind}: ${next.message}`);
+  }
   expect(next.model_short_name).toBe('primary');
   expect(f.traffic).toEqual(rechecks ? ['prove', 'send'] : ['send']);
   expect(f.backup.requests).toHaveLength(0);
@@ -68,7 +72,7 @@ async function proveFailure(handler: Parameters<Fixture['onProof']>[0], retryabl
   expectFailure(outcome, 'provider_error', retryable);
   expect(f.traffic).toEqual(['prove']);
   expectSpend(f, []);
-  await expectNext(f, true, true);
+  await expectNext(f, true);
 }
 
 async function sentFailure(
@@ -115,6 +119,109 @@ async function runWhileAdmissionWaits(f: Fixture, changeProof: () => void) {
 // Row identifiers come from the Third step ruling. Expected outcomes stay independent
 // of the product table, so editing the table cannot silently change the oracle.
 const cases = {
+  'check: request refused': async () => {
+    const f = await fixture();
+    await warm(f);
+    let reads = 0;
+    f.onRead(async () => {
+      reads += 1;
+      return 0;
+    });
+    const outcome = await f.transcribe('');
+    expectFailure(outcome, 'provider_error', false);
+    expect(outcome.spend).toBeUndefined();
+    expect(reads).toBe(0);
+    expect(f.traffic).toEqual([]);
+    expectSpend(f, []);
+    await expectNext(f, false);
+  },
+
+  'route: no reachable entry': async () => {
+    const f = await fixture();
+    const empty = await f.runWithoutEntry();
+    if (!(empty instanceof ModelCallError)) fail('An empty route returned a result');
+    expect(empty.kind).toBe('unavailable');
+    expect(empty.retryable).toBe(true);
+    expect(empty.spend).toBeUndefined();
+    expect(f.traffic).toEqual([]);
+    expect(f.backup.requests).toEqual([]);
+    expectSpend(f, []);
+    await expectNext(f, true);
+
+    f.rows.length = 0;
+    f.traffic.length = 0;
+    f.advance(proofLifetime + 1);
+    f.onProof(() => {});
+    f.onBackupProof(() => {});
+    const exhausted = await f.run();
+    expectFailure(exhausted, 'unavailable', true);
+    expect(exhausted.spend).toBeUndefined();
+    expect(f.traffic).toEqual(['prove']);
+    expect(f.backup.requests.map(({ method }) => method)).toEqual(['GET']);
+    expectSpend(f, []);
+    f.backup.requests.length = 0;
+    await expectNext(f, true);
+  },
+
+  'any: unexpected fault and reservation settlement': async () => {
+    const reason = new Error('injected fixture fault');
+    const faults = ['progress callback', 'response hook', 'ledger write'] as const;
+    const failures: string[] = [];
+    for (const fault of faults) {
+      try {
+        let armed = false;
+        const fetchImpl: typeof fetch = async (input, init) => {
+          const response = await fetch(input, init);
+          if (armed && fault === 'response hook' && init?.method === 'POST') {
+            Object.defineProperty(response, 'ok', {
+              get() {
+                throw reason;
+              },
+            });
+          }
+          return response;
+        };
+        const f = await fixture({ fetchImpl });
+        await warm(f);
+        armed = true;
+        if (fault === 'progress callback') {
+          f.onSend((_req, res) => {
+            streamUsage(res);
+            finishStream(res);
+          });
+        }
+        let attempted = 0;
+        if (fault === 'ledger write') {
+          f.onWrite(async () => {
+            attempted += 1;
+            throw reason;
+          });
+        }
+        const outcome = await f.run(undefined, undefined, () => {
+          if (fault === 'progress callback') throw reason;
+        });
+        armed = false;
+        const retryable = outcome instanceof ModelCallError ? outcome.retryable : undefined;
+        const kind = outcome instanceof ModelCallError ? outcome.kind : 'result';
+        const firstRows = f.rows.map((row) => row.cost_microusd);
+        const firstTraffic = [...f.traffic];
+        const firstCost = fault === 'response hook' ? reservation : usageCost;
+        const ledgerFault = fault === 'ledger write';
+        await expectNext(f, false);
+        expectSpend(f, [firstCost, usageCost]);
+        expect(firstTraffic).toEqual(['send']);
+        expect(firstRows).toEqual(ledgerFault ? [] : [firstCost]);
+        expect(attempted).toBe(ledgerFault ? 1 : 0);
+        expect(kind).toBe(ledgerFault ? 'result' : 'provider_error');
+        expect(retryable).toBe(ledgerFault ? undefined : false);
+        expect(outcome.spend?.cost_microusd).toBe(firstCost);
+      } catch (error) {
+        failures.push(`${fault}: ${error instanceof Error ? error.stack : String(error)}`);
+      }
+    }
+    if (failures.length > 0) fail(failures.join('\n'));
+  },
+
   'admit: cap reached': async () => {
     const f = await fixture();
     f.refuseAtCap();
@@ -176,7 +283,7 @@ const cases = {
     expect(f.traffic).toEqual(['prove', 'prove']);
     expectSpend(f, []);
     f.backup.requests.length = 0;
-    await expectNext(f, true, true);
+    await expectNext(f, true);
   },
 
   'prove: body cut, silent or unreadable': async () => {
@@ -392,7 +499,7 @@ const cases = {
       expect(f.traffic).toEqual(left ? ['send'] : mode === 'prove' ? ['prove'] : []);
       expectSpend(f, left ? [cost] : []);
       expect(result.spend?.cost_microusd).toBe(left ? cost : undefined);
-      await expectNext(f, mode === 'prove' || mode === 'headers', mode === 'prove');
+      await expectNext(f, mode === 'prove' || mode === 'headers');
     }
   },
 } satisfies Record<string, () => Promise<void>>;
@@ -419,7 +526,7 @@ test('must-hold: proof ages during spend admission', async () => {
   expect(outcome.message).toMatch(/anonymized/i);
   expect(f.traffic).toEqual(['prove']);
   expectSpend(f, []);
-  await expectNext(f, true, true);
+  await expectNext(f, true);
 });
 
 test('must-hold: content redirect never reaches a second origin', async () => {
@@ -477,8 +584,7 @@ test('must-hold: abort during settlement preserves the spend row', async () => {
   await expectNext(f, false);
 });
 
-test('must-hold: every transport ending row has a case', async () => {
-  // Public test seam for coverage of the ruling's data only. Call behavior is tested via run().
+test('must-hold: structural coverage of every transport ending row', async () => {
   const path = '../src/providers/endings.ts';
   const table = await stat(new URL(path, import.meta.url)).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') fail(`Missing transport endings table at ${path}`);
@@ -487,9 +593,16 @@ test('must-hold: every transport ending row has a case', async () => {
   expect(table.isFile()).toBe(true);
   const require = createRequire(import.meta.url);
   const { CALL_ENDINGS } = require('../src/providers/endings.ts') as {
-    CALL_ENDINGS?: Readonly<Record<string, unknown>>;
+    CALL_ENDINGS?: Readonly<Record<string, { phase: string; result: string }>>;
   };
   if (!CALL_ENDINGS)
     fail(`${path} must export CALL_ENDINGS keyed by the ruling's phase and ending`);
-  expect(Object.keys(CALL_ENDINGS).sort()).toEqual(Object.keys(cases).sort());
+  const caseNames = Object.entries(CALL_ENDINGS).map(([name, row]) => {
+    if (row.phase === 'check') return 'check: request refused';
+    if (row.phase === 'route') return 'route: no reachable entry';
+    if (row.phase === 'any' && row.result === 'provider_error')
+      return 'any: unexpected fault and reservation settlement';
+    return name;
+  });
+  expect(caseNames.sort()).toEqual(Object.keys(cases).sort());
 });

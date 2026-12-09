@@ -53,7 +53,7 @@ function findSites(path: string, text: string): Site[] {
   return sites;
 }
 
-test('must-hold: one call site owns the transport endings', async () => {
+test('must-hold: structural ownership of transport ending call sites', async () => {
   const files = await readdir(src, { recursive: true, withFileTypes: true });
   const scans = files.filter((entry) => entry.isFile() && entry.name.endsWith('.ts'));
   const all = await Promise.all(
@@ -80,4 +80,52 @@ test('must-hold: one call site owns the transport endings', async () => {
   if (releases.length > 0) expect(one('release reservation').owner).toBe(ending);
   expect(one('set proof').owner).not.toBe(ending);
   expect(ending).toMatch(/^providers\//);
+});
+
+test('must-hold: structural phase ownership belongs to the ending row', async () => {
+  const phases = new Set([
+    'check',
+    'admit',
+    'prove',
+    'leave',
+    'headers',
+    'body',
+    'settle',
+    'route',
+  ]);
+  const files = await readdir(src, { recursive: true, withFileTypes: true });
+  const violations: string[] = [];
+  for (const entry of files) {
+    if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
+    const path = join(entry.parentPath, entry.name);
+    const file = ts.createSourceFile(path, await readFile(path, 'utf8'), ts.ScriptTarget.Latest);
+    function inspect(node: ts.Node) {
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(file);
+        const [first, second] = node.arguments;
+        const namedEnding = first && ts.isStringLiteral(first) && first.text.includes(': ');
+        const positionalPhase = second && ts.isStringLiteral(second) && phases.has(second.text);
+        if ((namedEnding || callee === 'end' || callee === 'finishCall') && positionalPhase) {
+          if (!namedEnding || !first.text.startsWith('any: ')) report(node);
+        }
+        if (callee === 'finishCall') {
+          for (const arg of node.arguments) {
+            if (!ts.isObjectLiteralExpression(arg)) continue;
+            const phase = arg.properties.find((prop) => prop.name?.getText(file) === 'phase');
+            const ending = arg.properties.find((prop) => prop.name?.getText(file) === 'ending');
+            if (!phase) continue;
+            const key = ending && ts.isPropertyAssignment(ending) ? ending.initializer : first;
+            if (!key || !ts.isStringLiteral(key) || !key.text.startsWith('any: ')) report(phase);
+          }
+        }
+      }
+      ts.forEachChild(node, inspect);
+    }
+    function report(node: ts.Node) {
+      const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
+      violations.push(`${relative(src, path)}:${line + 1} ${node.getText(file).split('\n')[0]}`);
+    }
+    inspect(file);
+  }
+  if (violations.length > 0) fail(violations.join('\n'));
 });
