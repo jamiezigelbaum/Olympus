@@ -70,10 +70,8 @@ const APPROVAL_KINDS: Readonly<Record<ApprovalKind, true>> = {
   send_secure: true,
   lower_level: true,
   connect_source: true,
-  move_model_to_provider: true,
   continue_spending_cap: true,
   raise_privacy_limit: true,
-  register_secure_agent: true,
   scheduled_job_grant: true,
   switch_to_send_it: true,
 };

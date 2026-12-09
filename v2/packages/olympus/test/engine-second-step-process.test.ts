@@ -13,7 +13,7 @@ import {
   type UnlockChallengeResponse,
   type UnlockStatusResponse,
 } from '../src/engine/api-types.ts';
-import { agentName, origin } from './engine-second-step-fixture.ts';
+import { origin } from './engine-second-step-fixture.ts';
 import { createSoftAuthenticator, extractSessionCookie } from './engine-test-helpers.ts';
 import { endpoint, json, turn } from './engine-wall-fixture.ts';
 
@@ -102,9 +102,16 @@ test('must-hold: every acknowledged holder change survives SIGKILL', async () =>
       expect(beforeRevoke.ok).toBe(true);
       await beforeRevoke.text();
       const revokeReply = await json<ApiErrorResponse>(
-        await manage({ action: 'setup', op: 'revoke_secure_agent', agent_name: agentName }),
+        await endpoint(url, routes.manage, cli, {
+          operation: { action: 'setup', op: 'revoke_secure_agent' },
+          turn,
+        }),
       );
-      expect(revokeReply.error.code).toBe('not_found');
+      expect(revokeReply.error.code).toBe('bad_request');
+      expect(revokeReply.error.message).toBe(
+        'Action "setup" requires a valid op (connect_source, disconnect_source, sync_now, ' +
+          'open_dashboard_link, set_limit, set_policy, continue_spending_cap)',
+      );
       const stillActive = await endpoint(url, routes.status, agent);
       expect(stillActive.ok).toBe(true);
       await stillActive.text();

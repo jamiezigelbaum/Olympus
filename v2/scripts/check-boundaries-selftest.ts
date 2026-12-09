@@ -11,6 +11,7 @@ import { RULES_4_10_MUST_CATCH } from './boundaries/selftest-rules-4-10.ts';
 import { runAmendment9SelfTests } from './check-boundaries-selftest-a9.ts';
 import { runAmendment11SelfTests } from './check-boundaries-selftest-a11.ts';
 import { runAmendment16SelfTests } from './check-boundaries-selftest-a16.ts';
+import { runAmendment45SelfTests } from './check-boundaries-selftest-a45.ts';
 import type { CheckOptions, CheckReport } from './check-boundaries.ts';
 
 function runAmendment27SelfTests(
@@ -232,6 +233,10 @@ export function runBoundarySelfTest(runChecks: (options: CheckOptions) => CheckR
     }
 
     if (!runAmendment27SelfTests(tempRoot, runChecks)) {
+      ok = false;
+    }
+
+    if (!runAmendment45SelfTests({ tempRoot, makeCleanTree, writeFixture, runChecks })) {
       ok = false;
     }
   } finally {

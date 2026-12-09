@@ -15,6 +15,11 @@ import {
 } from '../check-boundaries-ast.ts';
 import { walkFiles, type AddBreach } from './types.ts';
 
+/** Rule 5's one exempt file: v1's vector facts, constants only (L0 Amendment 45). */
+export const RULE_5_EXEMPT: ReadonlySet<string> = new Set([
+  'tools/migrate-v1/src/write/v1-vector-facts.ts',
+]);
+
 const RULE_6_EXEMPT = new Set([
   'tools/migrate-v1/src/read/v1-levels.ts',
   'proving-ground/archive/v1-names.ts',
