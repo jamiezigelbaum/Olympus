@@ -38,9 +38,9 @@ import {
 } from './client.ts';
 import { executeDirectSend } from './direct-send.ts';
 import {
-  extractTurnFacts,
+  extractHookTurnFacts,
+  extractToolTurnFacts,
   isPrivateModelAgent,
-  mergeFactoryContext,
   sanitizeTurnFacts,
 } from './host-facts.ts';
 import type {
@@ -51,8 +51,9 @@ import type {
   OpenClawPluginApi,
   OpenClawPluginHostApi,
   OpenClawPluginOptions,
-  OpenClawToolContext,
+  OpenClawPluginToolContext,
   OpenClawToolResult,
+  PluginHookToolContext,
 } from './types.ts';
 
 const OLYMPUS_TOOL_NAMES: readonly OlympusToolName[] = [
@@ -66,7 +67,7 @@ const OLYMPUS_TOOL_NAMES: readonly OlympusToolName[] = [
 interface SurfaceRuntime {
   readonly limits: Limits;
   readonly client: OpenClawSurfaceClient;
-  readonly toolsByName: ReadonlyMap<OlympusToolName, OlympusToolDefinition>;
+  readonly toolsByName: Readonly<Partial<Record<OlympusToolName, OlympusToolDefinition>>>;
 }
 
 interface PendingDecisionEntry {
@@ -234,7 +235,11 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
         const limits = limitsFromStatusEntries(status.limits);
         const client = createOpenClawClient({ ...transportOpts, limits });
         const table = createToolTable({ limits: status.limits, registry: options.registry });
-        return { limits, client, toolsByName: new Map(table.map((entry) => [entry.name, entry])) };
+        const toolsByName: Partial<Record<OlympusToolName, OlympusToolDefinition>> = {};
+        for (const entry of table) {
+          toolsByName[entry.name] = entry;
+        }
+        return { limits, client, toolsByName };
       };
 
       let runtime: SurfaceRuntime | undefined = options.initialStatus
@@ -265,7 +270,6 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
           return undefined;
         }
       };
-      const factoryContexts = new Map<string, OpenClawToolContext>();
       const pendingDecisions = new Map<string, PendingDecisionEntry>();
       const failedDecisions = new Map<string, FailedApprovalDecision[]>();
 
@@ -378,11 +382,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
             typeof ev.toolCallId === 'string' ? ev.toolCallId.trim() || undefined : undefined;
           if (!check || !toolCallId) return undefined;
 
-          const effectiveCtx = mergeFactoryContext(
-            rawCtx as OpenClawToolContext | undefined,
-            factoryContexts,
-          );
-          const turn = await extractTurnFacts(effectiveCtx, getCron());
+          const turn = extractHookTurnFacts(rawCtx as PluginHookToolContext | undefined);
 
           let rt: SurfaceRuntime;
           let approval: ApprovalPromptRef | null;
@@ -451,14 +451,8 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
 
       for (const toolName of OLYMPUS_TOOL_NAMES) {
         api.registerTool(
-          (toolContext?: OpenClawToolContext) => {
-            if (toolContext?.sessionKey) {
-              factoryContexts.set(`key:${toolContext.sessionKey}`, toolContext);
-            }
-            if (toolContext?.sessionId) {
-              factoryContexts.set(`id:${toolContext.sessionId}`, toolContext);
-            }
-            const def = runtime?.toolsByName.get(toolName);
+          (toolContext?: OpenClawPluginToolContext) => {
+            const def = runtime?.toolsByName[toolName];
             return {
               name: toolName,
               label: toolName,
@@ -478,7 +472,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 let result: OpenClawToolResult;
                 try {
                   const rt = await ensureRuntime(signal);
-                  const turn = await extractTurnFacts(toolContext, getCron());
+                  const turn = await extractToolTurnFacts(toolContext, getCron());
                   sessionId = turn.session_id;
                   const outcome = await executeViaClient(rt, toolName, params, turn, signal);
                   result = await formatDoneResult(rt, toolName, outcome);

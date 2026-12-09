@@ -21,6 +21,9 @@ import {
   ENGINE_V1_ROUTES,
   type ApprovalCheckRequest,
   type ApprovalCheckResponse,
+  type ApprovalDecisionChannel,
+  type ApprovalKind,
+  type ApprovalStatus,
   type DecideApprovalRequest,
   type DeliveryAckRequest,
   type DeliveryAckResponse,
@@ -36,7 +39,7 @@ import {
   ENGINE_UNAVAILABLE_MESSAGE,
   EngineApiError,
   EngineUnavailableError,
-  REFUSAL_MESSAGES,
+  UnconfirmedDecisionError,
   resolveLoopbackBaseUrl,
   transportJson,
   type TransportCallOptions,
@@ -48,6 +51,7 @@ export {
   EngineApiError,
   EngineUnavailableError,
   REFUSAL_MESSAGES,
+  UnconfirmedDecisionError,
   assertLoopbackBaseUrl,
   classifyRefusalKind,
   fetchEngineStatus,
@@ -62,43 +66,77 @@ export {
   type ResolvedInstallEndpoint,
 } from './http.ts';
 
-const APPROVAL_STATUSES: ReadonlySet<string> = new Set([
-  'pending',
-  'approved',
-  'denied',
-  'expired',
-]);
+const APPROVAL_KINDS: Readonly<Record<ApprovalKind, true>> = {
+  send_secure: true,
+  lower_level: true,
+  connect_source: true,
+  move_model_to_provider: true,
+  continue_spending_cap: true,
+  raise_privacy_limit: true,
+  register_secure_agent: true,
+  scheduled_job_grant: true,
+  switch_to_send_it: true,
+};
+
+const APPROVAL_STATUSES: Readonly<Record<ApprovalStatus, true>> = {
+  pending: true,
+  approved: true,
+  denied: true,
+  expired: true,
+};
+
+const APPROVAL_DECISION_CHANNELS: Readonly<Record<ApprovalDecisionChannel, true>> = {
+  openclaw: true,
+  mcp_elicitation: true,
+  dashboard_touch: true,
+};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
 
 function parseApprovalDecision(res: unknown): SurfaceApprovalDecisionResult {
-  const approval =
-    res && typeof res === 'object' && !Array.isArray(res)
-      ? (res as Record<string, unknown>).approval
-      : undefined;
-  if (!approval || typeof approval !== 'object' || Array.isArray(approval)) {
-    throw new EngineApiError({
-      code: 'internal_error',
-      status: 200,
-      message: REFUSAL_MESSAGES.internal_error,
-    });
+  if (!isPlainRecord(res) || !isPlainRecord(res.approval)) {
+    throw new UnconfirmedDecisionError();
   }
-  const record = approval as Record<string, unknown>;
+  const record = res.approval;
   const approvalId = record.approval_id;
+  const kind = record.kind;
   const status = record.status;
+  const decidedAt = record.decided_at;
+  const decidedBy = record.decided_by;
+
+  const isDecidedState = status === 'approved' || status === 'denied';
+  const validDecidedAt = isDecidedState
+    ? isFiniteNumber(decidedAt)
+    : decidedAt === null || isFiniteNumber(decidedAt);
+
   if (
     typeof approvalId !== 'string' ||
     approvalId.length === 0 ||
+    typeof kind !== 'string' ||
+    !Object.hasOwn(APPROVAL_KINDS, kind) ||
     typeof status !== 'string' ||
-    !APPROVAL_STATUSES.has(status)
+    !Object.hasOwn(APPROVAL_STATUSES, status) ||
+    typeof record.request_hash !== 'string' ||
+    typeof record.caller_label !== 'string' ||
+    typeof record.summary !== 'string' ||
+    !isPlainRecord(record.metadata) ||
+    !isFiniteNumber(record.created_at) ||
+    !isFiniteNumber(record.expires_at) ||
+    !validDecidedAt ||
+    (decidedBy !== undefined &&
+      (typeof decidedBy !== 'string' || !Object.hasOwn(APPROVAL_DECISION_CHANNELS, decidedBy)))
   ) {
-    throw new EngineApiError({
-      code: 'internal_error',
-      status: 200,
-      message: REFUSAL_MESSAGES.internal_error,
-    });
+    throw new UnconfirmedDecisionError();
   }
   return {
     approval_id: approvalId,
-    status: status as SurfaceApprovalDecisionResult['status'],
+    status: status as ApprovalStatus,
   };
 }
 

@@ -63,7 +63,16 @@ const DECISION_NOUN: Readonly<Record<ApprovalDecisionAction, string>> = {
   deny: 'denial',
 };
 
-export function classifyRefusalKind(err: unknown): ApiErrorCode {
+export class UnconfirmedDecisionError extends Error {
+  readonly code = 'unconfirmed_decision' as const;
+  constructor(message = DECISION_FAILURE_MESSAGES.unconfirmed_decision) {
+    super(message);
+    this.name = 'UnconfirmedDecisionError';
+  }
+}
+
+export function classifyRefusalKind(err: unknown): ApprovalDecisionFailureKind {
+  if (err instanceof UnconfirmedDecisionError) return 'unconfirmed_decision';
   if (err instanceof EngineUnavailableError) return 'engine_unavailable';
   if (err instanceof EngineApiError) return err.code;
   return 'internal_error';

@@ -18,25 +18,12 @@ export type OpenClawSaveMediaBuffer = (
   originalFilename?: string,
 ) => Promise<unknown>;
 
-export interface OpenClawToolContext
-  extends Omit<OpenClawPluginToolContext, 'inputProvenance' | 'deliveryContext'> {
-  readonly turnId?: string;
-  readonly chatType?: string;
-  readonly conversationType?: string;
-  readonly isGroup?: boolean;
-  readonly requester?: { readonly senderIsOwner?: boolean; readonly senderId?: string };
-  readonly trigger?: string;
-  readonly inputProvenance?: {
-    readonly kind?: string;
-    readonly jobId?: string;
-    readonly sourceTool?: string;
-  };
-  readonly deliveryContext?: {
-    readonly channel?: string;
-    readonly to?: string;
-    readonly accountId?: string;
-  };
-}
+declare const sdkOn: SdkOpenClawPluginApi['on'];
+type SdkBeforeToolCallHandler = Parameters<typeof sdkOn<'before_tool_call'>>[1];
+
+export type PluginHookToolContext = Parameters<SdkBeforeToolCallHandler>[1];
+export type { OpenClawPluginToolContext };
+export type OpenClawToolContext = OpenClawPluginToolContext;
 
 export interface OpenClawCronJob {
   readonly id?: string;
