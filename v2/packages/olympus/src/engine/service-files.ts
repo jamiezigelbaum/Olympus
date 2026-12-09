@@ -6,8 +6,7 @@ import { userInfo } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import type { LimitName, ResolvedLimits, SurfaceTokenRecord } from '@olympus/memory-core';
 import { ENGINE_DEFAULT_HOST, ENV_DATA_DIR, ENV_PORT } from '../install-defaults.ts';
-import type { DoctorCheck, PasskeySummary } from './api-types.ts';
-import type { BackgroundStartPart } from './deps.ts';
+import type { DoctorCheck, EnginePart, PasskeySummary } from './api-types.ts';
 
 export interface ServiceFileOptions {
   readonly execPath: string;
@@ -125,7 +124,7 @@ export interface DoctorContext {
   readonly pendingRestartLimits?: readonly LimitName[];
   readonly savedLimitsError?: string;
   readonly journalClearOwedSince?: number | null;
-  readonly failedBackgroundParts?: readonly BackgroundStartPart[];
+  readonly failedBackgroundParts?: readonly EnginePart[];
   readonly homeDir?: string;
 }
 

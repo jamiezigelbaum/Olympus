@@ -3,6 +3,7 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { logEngineEvent, summarizeUnexpectedError } from './log.ts';
 
 export const SESSION_COOKIE_NAME = 'olympus_session';
 export const SIGN_IN_COOKIE_NAME = 'olympus_sign_in';
@@ -37,7 +38,9 @@ export interface LoopbackHttpServer {
   readonly host: string;
   readonly port: number;
   readonly url: string;
-  close(): Promise<void>;
+  beginServerClose(): void;
+  closeIdleConnections(): void;
+  closeAllConnections(): Promise<void>;
 }
 
 export function parseCookieHeader(header: string | undefined): {
@@ -98,30 +101,26 @@ function readRawBody(req: IncomingMessage, maxBytes: number): Promise<string> {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
-    const onData = (chunk: Buffer): void => {
+    const finish = (err?: Error): void => {
       if (settled) return;
+      settled = true;
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      if (err) reject(err);
+      else resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    const onData = (chunk: Buffer): void => {
       total += chunk.length;
       if (total > maxBytes) {
-        settled = true;
-        req.off('data', onData);
-        req.off('end', onEnd);
-        req.off('error', onError);
         req.pause();
-        reject(new BodyTooLargeError());
+        finish(new BodyTooLargeError());
         return;
       }
       chunks.push(chunk);
     };
-    const onEnd = (): void => {
-      if (settled) return;
-      settled = true;
-      resolve(Buffer.concat(chunks).toString('utf8'));
-    };
-    const onError = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    };
+    const onEnd = (): void => finish();
+    const onError = (err: Error): void => finish(err);
     req.on('data', onData);
     req.on('end', onEnd);
     req.on('error', onError);
@@ -135,7 +134,9 @@ export async function startLoopbackHttpServer(
 ): Promise<LoopbackHttpServer> {
   let closing = false;
   const inFlight = new Set<Promise<void>>();
-  let closePromise: Promise<void> | null = null;
+  let closed: Promise<void> = Promise.resolve();
+  let closeCallbackErr: unknown = null;
+  let hasCloseCallbackErr = false;
 
   const sendResponse = (
     req: IncomingMessage,
@@ -177,11 +178,13 @@ export async function startLoopbackHttpServer(
     });
   };
 
+  const errBody = (code: string, message: string) => ({ ok: false, error: { code, message } });
+
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     if (closing) {
       void sendResponse(req, res, {
         status: 503,
-        body: { ok: false, error: { code: 'unavailable', message: 'Engine is shutting down' } },
+        body: errBody('unavailable', 'Engine is shutting down'),
         closeConnection: true,
       });
       return;
@@ -190,10 +193,7 @@ export async function startLoopbackHttpServer(
     try {
       url = new URL(req.url ?? '/', `http://${host}`);
     } catch {
-      void sendResponse(req, res, {
-        status: 400,
-        body: { ok: false, error: { code: 'bad_request', message: 'Malformed request URL' } },
-      });
+      void sendResponse(req, res, { status: 400, body: errBody('bad_request', 'Malformed URL') });
       return;
     }
     const headers: Record<string, string | undefined> = {};
@@ -204,7 +204,7 @@ export async function startLoopbackHttpServer(
     if (parsedCookies.invalid) {
       void sendResponse(req, res, {
         status: 400,
-        body: { ok: false, error: { code: 'bad_request', message: 'Malformed Cookie header' } },
+        body: errBody('bad_request', 'Malformed Cookie header'),
       });
       return;
     }
@@ -221,19 +221,19 @@ export async function startLoopbackHttpServer(
     };
     const task = handler(ctx)
       .then((spec) => sendResponse(req, res, spec))
-      .catch(async () => {
-        console.error('[olympus-engine] unhandled HTTP error');
+      .catch(async (err) => {
+        logEngineEvent({ code: 'http_send_failed', fault: summarizeUnexpectedError(err) });
         if (!res.headersSent) {
           try {
             await sendResponse(req, res, {
               status: 500,
-              body: {
-                ok: false,
-                error: { code: 'internal_error', message: 'Internal server error' },
-              },
+              body: errBody('internal_error', 'Internal server error'),
             });
-          } catch {
-            console.error('[olympus-engine] failed to send error response');
+          } catch (fallbackErr) {
+            logEngineEvent({
+              code: 'http_fallback_send_failed',
+              fault: summarizeUnexpectedError(fallbackErr),
+            });
           }
         }
       });
@@ -251,47 +251,53 @@ export async function startLoopbackHttpServer(
     });
   });
 
+  const finishClose = async (errs: unknown[]): Promise<void> => {
+    await closed;
+    if (hasCloseCallbackErr) errs.push(closeCallbackErr);
+    if (errs.length === 1) throw errs[0];
+    if (errs.length > 1) {
+      throw new AggregateError(errs, `HTTP server close failed with ${errs.length} errors`);
+    }
+  };
+  const runCloseAll = (): Promise<void> => {
+    const errs: unknown[] = [];
+    try {
+      server.closeAllConnections?.();
+    } catch (err) {
+      errs.push(err);
+    }
+    return finishClose(errs);
+  };
+  const drainInFlight = async (): Promise<void> => {
+    while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
+  };
+
   const addr = server.address() as AddressInfo;
   return {
     host,
     port: addr.port,
     url: `http://${host}:${addr.port}`,
-    close: () => {
-      if (closePromise) return closePromise;
+    beginServerClose: () => {
       closing = true;
-      closePromise = (async () => {
-        const errors: unknown[] = [];
-        const closed = new Promise<void>((resolve) => {
-          try {
-            server.close((err) => {
-              if (err) errors.push(err);
-              resolve();
-            });
-          } catch (err) {
-            errors.push(err);
-            resolve();
+      const done = Promise.withResolvers<void>();
+      closed = done.promise;
+      try {
+        server.close((err) => {
+          if (err) {
+            closeCallbackErr = err;
+            hasCloseCallbackErr = true;
           }
+          done.resolve();
         });
-        try {
-          server.closeIdleConnections?.();
-        } catch (err) {
-          errors.push(err);
-        }
-        while (inFlight.size > 0) {
-          await Promise.allSettled([...inFlight]);
-        }
-        try {
-          server.closeAllConnections?.();
-        } catch (err) {
-          errors.push(err);
-        }
-        await closed;
-        if (errors.length === 1) throw errors[0];
-        if (errors.length > 1) {
-          throw new AggregateError(errors, `HTTP server close failed with ${errors.length} errors`);
-        }
-      })();
-      return closePromise;
+      } catch (err) {
+        done.resolve();
+        throw err;
+      }
     },
+    closeIdleConnections: () => {
+      server.closeIdleConnections?.();
+    },
+    closeAllConnections: () =>
+      inFlight.size === 0 ? runCloseAll() : drainInFlight().then(runCloseAll),
   };
 }

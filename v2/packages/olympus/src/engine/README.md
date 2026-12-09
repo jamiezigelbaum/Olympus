@@ -25,7 +25,7 @@ Every management call commits with one atomic replace of one file (`policy.json`
 All paths are resolved inside the absolute `dataDir` (or `logDir`) handed in by the entry point (`v2/packages/olympus/src/engine/main.ts` via `resolveInstall` in `v2/packages/olympus/src/install-defaults.ts`). No engine module below the entry point reads `process.env`, `homedir()`, `tmpdir()`, or `process.cwd()`.
 
 - `<dataDir>/policy.json`: owner policy settings (`version`, `policy_prompt`, `secure_send_mode`, `owner_direct_send_target`, `spending_caps_microusd`, `approved_limit_raises`, `updated_at`), written atomically with mode `0600` in a `0700` directory.
-- `<dataDir>/limits.yaml`: persisted limit overrides written atomically by `set_limit` and loaded once at startup via `loadLimitsFromDataDir`.
+- `<dataDir>/limits.yaml`: persisted limit overrides written atomically by `set_limit` and loaded once at startup via `readLimitsHolder` (`readHolderFile` + `parseLimitsYaml`).
 - `<dataDir>/unlock.json`: passkey public keys, salted scrypt phrase hash, active dashboard sessions, and durable single-use dashboard links, written atomically with mode `0600` and removed by terminal `resetEngineUnlock`.
 - `<target>.<pid>.<uuid>.tmp`: sibling temporary file beside any atomic write target (`policy.json`, `limits.yaml`, `unlock.json`), created with `wx` (`0600`), fsynced, and renamed onto `<target>` (unlinked on error).
 - `<logDir>/engine.stdout.log` and `<logDir>/engine.stderr.log`: service stdout/stderr log paths configured by `renderLaunchdAgentPlist` (`logDir` defaults to `dataDir`).

@@ -8,7 +8,6 @@ import {
   type ApprovedLimitRaises,
   type CallerContext,
   type LimitName,
-  loadLimitsFromDataDir,
   mergeLimitsOverrides,
   type ModelRouter,
   parseLimitsYaml,
@@ -26,13 +25,19 @@ import {
   type TapProof,
 } from '../contracts.ts';
 import type {
+  EnginePart,
   HealthResponse,
   ManageOperation,
   ManageSetupOp,
   StatusResponse,
 } from './api-types.ts';
-import type { BackgroundStartPart } from './deps.ts';
-import { type PolicyStore, reconcileApprovedLimitRaises, writeFileAtomic } from './policy.ts';
+import { logEngineEvent, summarizeUnexpectedError } from './log.ts';
+import {
+  type PolicyStore,
+  readLimitsHolder,
+  reconcileApprovedLimitRaises,
+  writeFileAtomic,
+} from './policy.ts';
 import { runEngineDoctor } from './service-files.ts';
 import type { TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
@@ -59,7 +64,7 @@ export interface SettingsExecutorDeps {
   readonly getHealth: () => HealthResponse;
   readonly getPort: () => number;
   readonly isStoreOpen: () => boolean;
-  readonly getFailedBackgroundParts: () => readonly BackgroundStartPart[];
+  readonly getFailedBackgroundParts: () => readonly EnginePart[];
   readonly requestRestart: () => Promise<void> | void;
 }
 
@@ -207,6 +212,17 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
     };
   };
 
+  const settledSetup = (
+    summary: string,
+    extra?: {
+      readonly dashboard_url?: string;
+      readonly detail?: Readonly<Record<string, unknown>>;
+    },
+  ): ManageExecution => ({
+    status: 'settled',
+    outcome: { status: 'done', action: 'setup', summary, ...extra },
+  });
+
   const executeSetup = async (op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> => {
     if (op.op === 'open_dashboard_link') {
       if (tap === 'check') return { status: 'no_tap_needed' };
@@ -215,16 +231,10 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
         `/?link=${encodeURIComponent(link.token)}`,
         deps.dashboardBaseUrl,
       ).toString();
-      return {
-        status: 'settled',
-        outcome: {
-          status: 'done',
-          action: 'setup',
-          summary: 'One-time dashboard link created',
-          dashboard_url,
-          detail: { expires_at: link.expires_at },
-        },
-      };
+      return settledSetup('One-time dashboard link created', {
+        dashboard_url,
+        detail: { expires_at: link.expires_at },
+      });
     }
 
     if (op.op === 'set_policy') {
@@ -244,15 +254,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
             ...(op.policy_prompt !== undefined ? { policy_prompt: op.policy_prompt } : {}),
             ...(op.secure_send_mode !== undefined ? { secure_send_mode: op.secure_send_mode } : {}),
           },
-          result: {
-            status: 'settled',
-            outcome: {
-              status: 'done',
-              action: 'setup',
-              summary: 'Policy updated',
-              detail: { secure_send_mode: nextMode },
-            },
-          },
+          result: settledSetup('Policy updated', { detail: { secure_send_mode: nextMode } }),
         };
       });
     }
@@ -273,6 +275,8 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
         throw new EngineApiError('not_found', `Unknown limit "${op.limit_name}"`);
       }
       const limitsPath = join(deps.dataDir, 'limits.yaml');
+      const saveErr = (cause: unknown): EngineApiError =>
+        new EngineApiError('internal_error', 'Failed to save limits', undefined, { cause });
       const outcome = await deps.policy.transact<ManageExecution>(
         async (currentPolicy, writePolicy) => {
           let latestPolicy = currentPolicy;
@@ -280,11 +284,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           try {
             existingText = await readFile(limitsPath, 'utf8');
           } catch (err) {
-            if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
-              throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
-                cause: err,
-              });
-            }
+            if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw saveErr(err);
           }
           let persisted: ResolvedLimits;
           try {
@@ -351,9 +351,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
             try {
               await firstWrite();
             } catch (err) {
-              throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
-                cause: err,
-              });
+              throw saveErr(err);
             }
           }
           let commitErr: unknown = null;
@@ -368,25 +366,19 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           try {
             await reconcileApprovedLimitRaises(deps.dataDir, latestPolicy, writePolicy);
           } catch (reconcileErr) {
-            console.error('[olympus-engine] policy approval reconcile failed:', reconcileErr);
-          }
-
-          if (commitErr !== null) {
-            throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
-              cause: commitErr,
+            logEngineEvent({
+              code: 'policy_approval_reconcile_failed',
+              fault: summarizeUnexpectedError(reconcileErr),
             });
           }
 
+          if (commitErr !== null) throw saveErr(commitErr);
+
           return {
             write: false,
-            result: {
-              status: 'settled',
-              outcome: {
-                status: 'done',
-                action: 'setup',
-                summary: `Limit ${entry.name} saved as ${value}; engine restarting to apply it.`,
-              },
-            },
+            result: settledSetup(
+              `Limit ${entry.name} saved as ${value}; engine restarting to apply it.`,
+            ),
           };
         },
       );
@@ -394,15 +386,13 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
         try {
           await deps.requestRestart();
         } catch (err) {
-          console.error('[olympus-engine] restart request failed after limit commit:', err);
-          return {
-            status: 'settled',
-            outcome: {
-              status: 'done',
-              action: 'setup',
-              summary: `Limit ${known.name} saved as ${value}; restart the engine to apply it.`,
-            },
-          };
+          logEngineEvent({
+            code: 'restart_request_failed',
+            fault: summarizeUnexpectedError(err),
+          });
+          return settledSetup(
+            `Limit ${known.name} saved as ${value}; restart the engine to apply it.`,
+          );
         }
       }
       return outcome;
@@ -431,7 +421,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
         let pendingRestartLimits: LimitName[] = [];
         let savedLimitsError: string | undefined;
         try {
-          const saved = await loadLimitsFromDataDir(
+          const saved = await readLimitsHolder(
             deps.dataDir,
             deps.policy.get().approved_limit_raises,
           );

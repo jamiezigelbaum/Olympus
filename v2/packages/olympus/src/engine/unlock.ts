@@ -1,7 +1,7 @@
 // Engine-side passkey (@simplewebauthn/server) + phrase unlock, cookie sessions,
 // fresh-touch, durable single-use links, and terminal reset (Plan 11.11, freeze review C.4, Wall 2).
 
-import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, scrypt } from 'node:crypto';
 import { readFile, unlink } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { isAbsolute, join } from 'node:path';
@@ -18,7 +18,17 @@ import type {
   UnlockStatusResponse,
 } from './api-types.ts';
 import type { HoldDataFolder } from './deps.ts';
-import { createSerialQueue, readJsonFileOrNull, writeFileAtomic } from './policy.ts';
+import {
+  createSerialQueue,
+  HEX_STR,
+  NON_EMPTY_STR,
+  readHolderFile,
+  safeEq,
+  safeHexEq,
+  sha256Hex,
+  strictObj,
+  writeFileAtomic,
+} from './policy.ts';
 
 const ENTROPY_BYTES = 32; // number-ok: 256-bit challenge/session/link entropy
 const SCRYPT_CFG = { saltBytes: 16, keyBytes: 64, N: 16_384, r: 8, p: 1 } as const; // number-ok: RFC 7914 scrypt parameters
@@ -187,15 +197,7 @@ export interface UnlockManager {
   revokeSession(sessionCookie: string | null, all?: boolean): Promise<boolean>;
 }
 
-const NON_EMPTY_STR: Schema = { type: 'string', minLength: 1, pattern: '\\S' };
-const HEX_STR: Schema = { type: 'string', pattern: '^([0-9a-fA-F]{2})+$' };
 const NUM: Schema = { type: 'number' };
-const strictObj = (properties: Readonly<Record<string, Schema>>): Schema => ({
-  type: 'object',
-  additionalProperties: false,
-  required: Object.keys(properties),
-  properties: { ...properties },
-});
 const UNLOCK_STATE_VALIDATOR = new Validator(
   strictObj({
     version: { const: 1 },
@@ -242,10 +244,6 @@ const UNLOCK_STATE_VALIDATOR = new Validator(
   true,
 );
 
-const sha256Hex = (s: string): string => createHash('sha256').update(s, 'utf8').digest('hex');
-
-const safeEq = (a: Buffer, b: Buffer): boolean => a.length === b.length && timingSafeEqual(a, b);
-
 const derivePhrase = (phrase: string, salt: Buffer): Promise<Buffer> =>
   new Promise((res, rej) => {
     scrypt(
@@ -257,18 +255,10 @@ const derivePhrase = (phrase: string, salt: Buffer): Promise<Buffer> =>
     );
   });
 
-function damagedUnlock(filePath: string, reason: string, cause?: unknown): Error {
-  return new Error(
-    `Damaged unlock file ${filePath}: ${reason}. Repair it or run the terminal unlock reset before starting the engine.`,
-    cause !== undefined ? { cause } : undefined,
-  );
-}
-
-function parseUnlockState(raw: unknown, filePath: string): DiskState {
+function parseUnlockState(rawText: string): DiskState {
+  const raw: unknown = JSON.parse(rawText);
   const res = UNLOCK_STATE_VALIDATOR.validate(raw);
-  if (!res.valid) {
-    throw damagedUnlock(filePath, res.errors[0]?.error ?? 'invalid unlock state');
-  }
+  if (!res.valid) throw new Error(res.errors[0]?.error ?? 'invalid unlock state');
   return raw as DiskState;
 }
 
@@ -293,6 +283,14 @@ export function resolveAllowedRpId(origin: string, allowedOrigins: readonly stri
   return host;
 }
 
+async function verifyOrUnauthorized<T>(run: () => Promise<T>, fallback: string): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    throw new EngineApiError('unauthorized', err instanceof Error ? err.message : fallback);
+  }
+}
+
 export async function createUnlockManager(opts: {
   readonly dataDir: string;
   readonly limits: Limits;
@@ -306,10 +304,9 @@ export async function createUnlockManager(opts: {
   const challenges = new Map<string, PendingChallenge>();
   let state: DiskState = { version: 1, passkeys: [], phrase: null, sessions: [], links: [] };
 
-  const parsed = await readJsonFileOrNull(filePath, (reason, cause) =>
-    damagedUnlock(filePath, reason, cause),
-  );
-  if (parsed !== null) state = parseUnlockState(parsed, filePath);
+  const loaded = await readHolderFile('unlock', filePath, parseUnlockState);
+  if (loaded.kind === 'damaged') throw loaded.error;
+  if (loaded.kind === 'ok') state = loaded.value;
 
   const serialize = createSerialQueue();
   const persistState = async (next: DiskState): Promise<void> => {
@@ -317,20 +314,9 @@ export async function createUnlockManager(opts: {
     state = next;
   };
   const claimed = (): boolean => state.passkeys.length > 0 || state.phrase !== null;
-  const toSummary = (p: StoredPasskey): PasskeySummary => ({
-    credential_id: p.credential_id,
-    rp_id: p.rp_id,
-    label: p.label,
-    created_at: p.created_at,
-    last_used_at: p.last_used_at,
-  });
-  const toResp = (s: StoredSession): UnlockSessionResponse => ({
-    method: s.method,
-    created_at: s.created_at,
-    expires_at: s.expires_at,
-    last_touch_at: s.last_touch_at,
-    fresh_touch_expires_at: s.fresh_touch_expires_at,
-  });
+  const toSummary = ({ public_key: _k, counter: _c, ...summary }: StoredPasskey): PasskeySummary =>
+    summary;
+  const toResp = ({ id_hash: _h, ...resp }: StoredSession): UnlockSessionResponse => resp;
 
   const liveSessions = (now: number): StoredSession[] =>
     state.sessions.filter((s) => s.expires_at > now);
@@ -340,8 +326,8 @@ export async function createUnlockManager(opts: {
     cookie: string | null,
   ): number => {
     if (!cookie) return -1;
-    const target = Buffer.from(sha256Hex(cookie), 'hex');
-    return sessions.findIndex((s) => safeEq(Buffer.from(s.id_hash, 'hex'), target));
+    const target = sha256Hex(cookie);
+    return sessions.findIndex((s) => safeHexEq(s.id_hash, target));
   };
 
   const evaluateSession = (
@@ -361,16 +347,16 @@ export async function createUnlockManager(opts: {
       };
     }
     const cur = live[idx]!;
-    const nextExpires = now + opts.limits.DASHBOARD_SESSION_TTL_MS;
-    const updated = renew ? { ...cur, expires_at: nextExpires } : cur;
+    const updated = renew
+      ? { ...cur, expires_at: now + opts.limits.DASHBOARD_SESSION_TTL_MS }
+      : cur;
     const renewed = renew && updated.expires_at !== cur.expires_at;
-    const nextSessions = renewed ? live.map((s, i) => (i === idx ? updated : s)) : live;
     return {
       unlocked: true,
       fresh_touch: now <= updated.fresh_touch_expires_at,
       session: toResp(updated),
       renewed,
-      nextSessions,
+      nextSessions: renewed ? live.map((s, i) => (i === idx ? updated : s)) : live,
     };
   };
 
@@ -378,16 +364,9 @@ export async function createUnlockManager(opts: {
     cookie: string | null,
     renew = true,
   ): Promise<UnlockSessionCheck> => {
-    const res = evaluateSession(cookie, renew);
-    if (res.renewed) {
-      await persistState({ ...state, sessions: res.nextSessions });
-    }
-    return {
-      unlocked: res.unlocked,
-      fresh_touch: res.fresh_touch,
-      session: res.session,
-      renewed: res.renewed,
-    };
+    const { nextSessions, ...check } = evaluateSession(cookie, renew);
+    if (check.renewed) await persistState({ ...state, sessions: nextSessions });
+    return check;
   };
 
   const requireFreshIfClaimed = (cookie: string | null): void => {
@@ -511,31 +490,24 @@ export async function createUnlockManager(opts: {
         }
         if (ch.purpose === 'register') {
           requireFreshIfClaimed(sessionCookie);
-          let verified: Awaited<ReturnType<PasskeyVerifier['verifyRegistration']>>;
-          try {
-            verified = await verifier.verifyRegistration({
-              responseJson: response_json,
-              expectedChallenge: ch.challenge,
-              expectedOrigin: ch.origin,
-              expectedRpId: ch.rp_id,
-            });
-          } catch (err) {
-            throw new EngineApiError(
-              'unauthorized',
-              err instanceof Error ? err.message : 'Registration verification failed',
-            );
-          }
+          const verified = await verifyOrUnauthorized(
+            () =>
+              verifier.verifyRegistration({
+                responseJson: response_json,
+                expectedChallenge: ch.challenge,
+                expectedOrigin: ch.origin,
+                expectedRpId: ch.rp_id,
+              }),
+            'Registration verification failed',
+          );
           if (state.passkeys.some((p) => p.credential_id === verified.credential_id)) {
             throw new EngineApiError('bad_request', 'Passkey already registered');
           }
           const now = nowMs();
-          const keyLabel = (label ?? ch.label ?? ch.rp_id).trim() || ch.rp_id;
           const entry: StoredPasskey = {
-            credential_id: verified.credential_id,
+            ...verified,
             rp_id: ch.rp_id,
-            public_key: verified.public_key,
-            counter: verified.counter,
-            label: keyLabel,
+            label: (label ?? ch.label ?? ch.rp_id).trim() || ch.rp_id,
             created_at: now,
             last_used_at: now,
           };
@@ -556,21 +528,17 @@ export async function createUnlockManager(opts: {
         );
         if (idx < 0) throw new EngineApiError('unauthorized', 'Unknown passkey for this RP ID');
         const cred = state.passkeys[idx]!;
-        let verified: Awaited<ReturnType<PasskeyVerifier['verifyAuthentication']>>;
-        try {
-          verified = await verifier.verifyAuthentication({
-            responseJson: response_json,
-            credential: cred,
-            expectedChallenge: ch.challenge,
-            expectedOrigin: ch.origin,
-            expectedRpId: ch.rp_id,
-          });
-        } catch (err) {
-          throw new EngineApiError(
-            'unauthorized',
-            err instanceof Error ? err.message : 'Authentication verification failed',
-          );
-        }
+        const verified = await verifyOrUnauthorized(
+          () =>
+            verifier.verifyAuthentication({
+              responseJson: response_json,
+              credential: cred,
+              expectedChallenge: ch.challenge,
+              expectedOrigin: ch.origin,
+              expectedRpId: ch.rp_id,
+            }),
+          'Authentication verification failed',
+        );
         const nextPasskeys = state.passkeys.map((p, i) =>
           i === idx ? { ...cred, counter: verified.new_counter, last_used_at: nowMs() } : p,
         );
@@ -623,8 +591,8 @@ export async function createUnlockManager(opts: {
     redeemOneTimeLink: (token, sessionCookie) =>
       serialize(async () => {
         const now = nowMs();
-        const target = Buffer.from(sha256Hex(token), 'hex');
-        const idx = state.links.findIndex((l) => safeEq(Buffer.from(l.token_hash, 'hex'), target));
+        const target = sha256Hex(token);
+        const idx = state.links.findIndex((l) => safeHexEq(l.token_hash, target));
         const rec = idx >= 0 ? state.links[idx] : undefined;
         if (!rec || rec.expires_at < now) {
           return {

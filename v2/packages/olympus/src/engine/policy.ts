@@ -1,14 +1,16 @@
 // Owner policy.json read, crash-safe serialized writes, and limit approval reconciliation
 // (Plan 3.3, 6, P17, P21, Wall 2).
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { type Schema, Validator } from '@cfworker/json-schema';
 import {
   type ApprovedLimitRaises,
   type LimitName,
-  loadLimitsFromDataDir,
+  mergeLimitsOverrides,
   OWNER_TAP_TO_RAISE_LIMITS,
+  parseLimitsYaml,
   type ResolvedLimits,
 } from '@olympus/memory-core';
 import type { EnginePolicy, PolicyReader, SecureSendMode } from '../contracts.ts';
@@ -58,22 +60,81 @@ export function createSerialQueue(): <T>(fn: () => Promise<T>) => Promise<T> {
   };
 }
 
-export async function readJsonFileOrNull(
+export type HolderName = 'policy' | 'unlock' | 'limits';
+
+export class DamagedHolderError extends Error {
+  readonly code: `damaged_${HolderName}_holder`;
+
+  constructor(holder: HolderName, filePath: string, reason: string, cause?: unknown) {
+    super(
+      `Damaged ${holder} file ${filePath}: ${reason}. Repair or remove it before starting the engine.`,
+      cause !== undefined ? { cause } : undefined,
+    );
+    this.name = 'DamagedHolderError';
+    this.code = `damaged_${holder}_holder`;
+  }
+}
+
+export type HolderReadResult<T> =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'ok'; readonly value: T }
+  | { readonly kind: 'damaged'; readonly error: DamagedHolderError };
+
+export const NON_EMPTY_STR: Schema = { type: 'string', minLength: 1, pattern: '\\S' };
+export const HEX_STR: Schema = { type: 'string', pattern: '^([0-9a-fA-F]{2})+$' };
+export const sha256Hex = (raw: string): string =>
+  createHash('sha256').update(raw, 'utf8').digest('hex');
+export const safeEq = (a: Buffer, b: Buffer): boolean =>
+  a.length === b.length && timingSafeEqual(a, b);
+export const safeHexEq = (aHex: string, bHex: string): boolean =>
+  safeEq(Buffer.from(aHex, 'hex'), Buffer.from(bHex, 'hex'));
+
+export const strictObj = (properties: Readonly<Record<string, Schema>>): Schema => ({
+  type: 'object',
+  additionalProperties: false,
+  required: Object.keys(properties),
+  properties: { ...properties },
+});
+
+/** Single holder parser for policy.json, unlock.json, and limits.yaml (Thirteenth step). */
+export async function readHolderFile<T>(
+  holder: HolderName,
   filePath: string,
-  makeError: (reason: string, cause?: unknown) => Error,
-): Promise<unknown | null> {
+  parse: (rawText: string) => T,
+): Promise<HolderReadResult<T>> {
+  const damaged = (err: unknown): HolderReadResult<T> => ({
+    kind: 'damaged',
+    error: new DamagedHolderError(
+      holder,
+      filePath,
+      err instanceof Error ? err.message : String(err),
+      err instanceof Error ? err : undefined,
+    ),
+  });
   let rawText: string;
   try {
     rawText = await readFile(filePath, 'utf8');
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return null;
-    throw makeError(err instanceof Error ? err.message : String(err), err);
+    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return { kind: 'absent' };
+    return damaged(err);
   }
+  if (rawText.trim().length === 0) return damaged('empty file');
   try {
-    return JSON.parse(rawText);
+    return { kind: 'ok', value: parse(rawText) };
   } catch (err) {
-    throw makeError('invalid JSON', err);
+    return damaged(err);
   }
+}
+
+export async function readLimitsHolder(
+  dataDir: string,
+  approvedRaises: ApprovedLimitRaises,
+): Promise<ResolvedLimits> {
+  const res = await readHolderFile('limits', join(dataDir, 'limits.yaml'), (raw) =>
+    parseLimitsYaml(raw, approvedRaises),
+  );
+  if (res.kind === 'damaged') throw res.error;
+  return res.kind === 'ok' ? res.value : mergeLimitsOverrides(undefined, approvedRaises);
 }
 
 async function syncDir(dir: string): Promise<void> {
@@ -106,33 +167,27 @@ export async function writeFileAtomic(
     await handle.close();
     await rename(tmpPath, filePath);
   } catch (err) {
-    const cleanupErrors: Array<{ readonly label: string; readonly error: unknown }> = [];
+    const cleanupErrs: unknown[] = [];
+    const parts: string[] = [];
+    const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
     if (opened) {
-      try {
-        await handle.close();
-      } catch (e) {
-        cleanupErrors.push({ label: `close temp ${tmpPath}`, error: e });
-      }
+      await handle.close().catch((e: unknown) => {
+        cleanupErrs.push(e);
+        parts.push(`close temp ${tmpPath}: ${msg(e)}`);
+      });
     }
-    try {
-      await unlink(tmpPath);
-    } catch (e) {
+    await unlink(tmpPath).catch((e: unknown) => {
       if ((e as { code?: unknown } | null)?.code !== 'ENOENT') {
-        cleanupErrors.push({ label: `unlink temp ${tmpPath}`, error: e });
+        cleanupErrs.push(e);
+        parts.push(`unlink temp ${tmpPath}: ${msg(e)}`);
       }
-    }
-    if (cleanupErrors.length > 0) {
-      const primaryMsg = err instanceof Error ? err.message : String(err);
-      const parts = cleanupErrors.map(
-        ({ label, error }) => `${label}: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      throw new AggregateError(
-        [err, ...cleanupErrors.map((item) => item.error)],
-        `${primaryMsg} (cleanup failed: ${parts.join('; ')})`,
-        { cause: err },
-      );
-    }
-    throw err;
+    });
+    if (cleanupErrs.length === 0) throw err;
+    throw new AggregateError(
+      [err, ...cleanupErrs],
+      `${msg(err)} (cleanup failed: ${parts.join('; ')})`,
+      { cause: err },
+    );
   }
   await syncDir(dir);
 }
@@ -173,8 +228,7 @@ export async function reconcileApprovedLimitRaises(
   writePolicy: PolicyWriter,
   loadedLimits?: ResolvedLimits,
 ): Promise<ResolvedLimits> {
-  const limits =
-    loadedLimits ?? (await loadLimitsFromDataDir(dataDir, current.approved_limit_raises));
+  const limits = loadedLimits ?? (await readLimitsHolder(dataDir, current.approved_limit_raises));
   const clamped = clampApprovedLimitRaises(current.approved_limit_raises, limits);
   if (clamped !== null) {
     await writePolicy({ approved_limit_raises: clamped, replace_approved_limit_raises: true });
@@ -194,68 +248,40 @@ export function defaultPolicy(nowMs: number): EnginePolicy {
   });
 }
 
-function damagedPolicy(filePath: string, reason: string, cause?: unknown): Error {
-  return new Error(
-    `Damaged policy file ${filePath}: ${reason}. Repair or restore it before starting the engine.`,
-    cause !== undefined ? { cause } : undefined,
-  );
-}
-
-function validateIntMap(raw: unknown, label: string, filePath: string): Record<string, number> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw damagedPolicy(filePath, `missing or invalid "${label}"`);
-  }
-  const out: Record<string, number> = {};
-  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
-      throw damagedPolicy(filePath, `invalid "${label}[${key}]"`);
-    }
-    out[key] = val;
-  }
-  return out;
-}
+const NON_NEG_INT: Schema = { type: 'integer', minimum: 0 };
+const POLICY_VALIDATOR = new Validator(
+  strictObj({
+    version: { const: 1 },
+    policy_prompt: { type: 'string' },
+    secure_send_mode: { type: 'string', enum: ['send_it', 'ask_me_first'] },
+    owner_direct_send_target: { type: ['string', 'null'] },
+    spending_caps_microusd: { type: 'object', additionalProperties: NON_NEG_INT },
+    approved_limit_raises: {
+      type: 'object',
+      additionalProperties: false,
+      properties: Object.fromEntries(
+        [...OWNER_TAP_TO_RAISE_LIMITS].map((name) => [name, NON_NEG_INT]),
+      ),
+    },
+    updated_at: { type: 'number' },
+  }),
+  '7',
+  true,
+);
 
 function parsePolicy(raw: unknown, filePath: string): EnginePolicy {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw damagedPolicy(filePath, 'expected a JSON object');
+  const res = POLICY_VALIDATOR.validate(raw);
+  if (!res.valid) {
+    throw new DamagedHolderError('policy', filePath, res.errors[0]?.error ?? 'invalid policy');
   }
-  const obj = raw as Record<string, unknown>;
-  if (obj.version !== 1) {
-    throw damagedPolicy(filePath, `unsupported or missing version (${String(obj.version)})`);
-  }
-  if (typeof obj.policy_prompt !== 'string') {
-    throw damagedPolicy(filePath, 'missing or invalid "policy_prompt"');
-  }
-  if (obj.secure_send_mode !== 'send_it' && obj.secure_send_mode !== 'ask_me_first') {
-    throw damagedPolicy(filePath, `missing or invalid "secure_send_mode"`);
-  }
-  if (
-    !('owner_direct_send_target' in obj) ||
-    (obj.owner_direct_send_target !== null && typeof obj.owner_direct_send_target !== 'string')
-  ) {
-    throw damagedPolicy(filePath, 'missing or invalid "owner_direct_send_target"');
-  }
-  const caps = validateIntMap(obj.spending_caps_microusd, 'spending_caps_microusd', filePath);
-  const raises: Partial<Record<LimitName, number>> = {};
-  for (const [key, val] of Object.entries(
-    validateIntMap(obj.approved_limit_raises, 'approved_limit_raises', filePath),
-  )) {
-    if (!OWNER_TAP_TO_RAISE_LIMITS.has(key as LimitName)) {
-      throw damagedPolicy(filePath, `unknown approved_limit_raises key "${key}"`);
-    }
-    raises[key as LimitName] = val;
-  }
-  if (typeof obj.updated_at !== 'number' || !Number.isFinite(obj.updated_at)) {
-    throw damagedPolicy(filePath, 'missing or invalid "updated_at"');
+  const obj = raw as EnginePolicy;
+  if (!Number.isFinite(obj.updated_at)) {
+    throw new DamagedHolderError('policy', filePath, 'missing or invalid "updated_at"');
   }
   return Object.freeze({
-    version: 1,
-    policy_prompt: obj.policy_prompt,
-    secure_send_mode: obj.secure_send_mode,
-    owner_direct_send_target: obj.owner_direct_send_target,
-    spending_caps_microusd: Object.freeze(caps),
-    approved_limit_raises: Object.freeze(raises),
-    updated_at: obj.updated_at,
+    ...obj,
+    spending_caps_microusd: Object.freeze({ ...obj.spending_caps_microusd }),
+    approved_limit_raises: Object.freeze({ ...obj.approved_limit_raises }),
   });
 }
 
@@ -295,10 +321,11 @@ export async function createPolicyStore(
 ): Promise<PolicyStore> {
   const filePath = join(dataDir, 'policy.json');
   const serialize = createSerialQueue();
-  const parsed = await readJsonFileOrNull(filePath, (reason, cause) =>
-    damagedPolicy(filePath, reason, cause),
+  const loaded = await readHolderFile('policy', filePath, (raw) =>
+    parsePolicy(JSON.parse(raw), filePath),
   );
-  let current = parsed !== null ? parsePolicy(parsed, filePath) : defaultPolicy(nowMs());
+  if (loaded.kind === 'damaged') throw loaded.error;
+  let current = loaded.kind === 'ok' ? loaded.value : defaultPolicy(nowMs());
 
   const writePolicy: PolicyWriter = async (patch) => {
     const next = applyPatch(current, patch, nowMs(), filePath);

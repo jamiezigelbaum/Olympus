@@ -29,6 +29,7 @@ import {
   SESSION_COOKIE_NAME,
   SIGN_IN_COOKIE_NAME,
 } from './http-server.ts';
+import { logEngineEvent, type RoutePattern, summarizeUnexpectedError } from './log.ts';
 import { runWithActiveGateCaller } from './settings.ts';
 import type { AuthenticatedToken, TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
@@ -94,7 +95,7 @@ interface RouteOptions<Unlocked extends boolean = false> {
 
 interface RouteRow<R extends TokenRule = TokenRule, Unlocked extends boolean = boolean> {
   readonly method: 'GET' | 'POST';
-  readonly pattern: string;
+  readonly pattern: RoutePattern;
   readonly rule: R;
   readonly requireUnlockedDashboard?: Unlocked;
   readonly errorPolicy?: ErrorPolicy;
@@ -120,9 +121,11 @@ type AuthGateResult =
       readonly source: string;
       readonly record: SurfaceTokenRecord;
     }
-  | { readonly ok: true; readonly kind: 'surface'; readonly record: SurfaceTokenRecord }
-  | { readonly ok: true; readonly kind: 'dashboard'; readonly record: SurfaceTokenRecord }
-  | { readonly ok: true; readonly kind: 'dashboard_or_cli'; readonly record: SurfaceTokenRecord }
+  | {
+      readonly ok: true;
+      readonly kind: 'surface' | 'dashboard' | 'dashboard_or_cli';
+      readonly record: SurfaceTokenRecord;
+    }
   | { readonly ok: true; readonly kind: 'empty' };
 
 const SIGN_IN_OPEN_KEYS = new Set(['token']);
@@ -133,14 +136,19 @@ const SIGN_IN_PAGE_HEADERS: Readonly<Record<string, string>> = {
   'X-Content-Type-Options': 'nosniff',
   'Content-Security-Policy': "default-src 'none'",
 };
+const signInHtml = (title: string, text: string): string =>
+  `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head><body><h1>${title}</h1><p>${text}</p></body></html>`;
 const SIGN_IN_DONE_RESPONSE: HttpResponseSpec = {
   status: 200,
-  html: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign-in complete</title></head><body><h1>Sign-in complete</h1><p>You can close this tab and return to Olympus.</p></body></html>',
+  html: signInHtml('Sign-in complete', 'You can close this tab and return to Olympus.'),
   headers: SIGN_IN_PAGE_HEADERS,
 };
 const SIGN_IN_REFUSED_RESPONSE: HttpResponseSpec = {
   status: 400,
-  html: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign-in not completed</title></head><body><h1>Sign-in not completed</h1><p>This sign-in link is no longer valid. Start again from Olympus.</p></body></html>',
+  html: signInHtml(
+    'Sign-in not completed',
+    'This sign-in link is no longer valid. Start again from Olympus.',
+  ),
   headers: SIGN_IN_PAGE_HEADERS,
 };
 
@@ -205,6 +213,15 @@ function sessionCookieHeader(rt: RouteRuntime, value: string, isHttps: boolean):
   return formatSessionCookie(value, rt.limits.DASHBOARD_SESSION_TTL_MS / 1000, isHttps);
 }
 
+function cookieHeaders(
+  rt: RouteRuntime,
+  cookie: string | null,
+  include: boolean,
+  isHttps: boolean,
+): Readonly<Record<string, string>> | undefined {
+  return include && cookie ? { 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps) } : undefined;
+}
+
 function applyTokenRule(rule: TokenRule, auth: AuthenticatedToken | null): AuthGateResult {
   if (rule === 'sign_in') return { ok: true, kind: 'empty' };
   if (rule === 'health') {
@@ -236,25 +253,20 @@ function applyTokenRule(rule: TokenRule, auth: AuthenticatedToken | null): AuthG
 }
 
 function vouchTurn(record: SurfaceTokenRecord, unlock: UnlockFacts): TurnFacts | null {
-  if (record.surface === 'dashboard' && unlock.unlocked) {
-    return {
-      session_id: `dashboard:${record.id}`,
-      session_kind: 'dashboard',
-      sender_is_owner: true,
-      supports_direct_send: false,
-      approval_channel: 'approval_page',
-    };
-  }
-  if (record.surface === 'cli') {
-    return {
-      session_id: `cli:${record.id}`,
-      session_kind: 'cli',
-      sender_is_owner: false,
-      supports_direct_send: false,
-      approval_channel: 'approval_page',
-    };
-  }
-  return null;
+  const kind =
+    record.surface === 'dashboard' && unlock.unlocked
+      ? 'dashboard'
+      : record.surface === 'cli'
+        ? 'cli'
+        : null;
+  if (!kind) return null;
+  return {
+    session_id: `${kind}:${record.id}`,
+    session_kind: kind,
+    sender_is_owner: kind === 'dashboard',
+    supports_direct_send: false,
+    approval_channel: 'approval_page',
+  };
 }
 
 function matchPath(pattern: string, actual: string): Readonly<Record<string, string>> | null {
@@ -276,20 +288,14 @@ function matchPath(pattern: string, actual: string): Readonly<Record<string, str
 }
 
 const get = <R extends TokenRule, Unlocked extends boolean = false>(
-  pattern: string,
+  pattern: RoutePattern,
   rule: R,
-  handle: (ctx: HandlerContext<ProofFor<R, Unlocked>, undefined>) => Promise<HttpResponseSpec>,
+  handle: RouteRow<R, Unlocked>['handle'],
   options?: RouteOptions<Unlocked>,
-): RouteRow<R, Unlocked> => ({
-  method: 'GET',
-  pattern,
-  rule,
-  ...options,
-  handle: handle as (ctx: HandlerContext<ProofFor<R, Unlocked>>) => Promise<HttpResponseSpec>,
-});
+): RouteRow<R, Unlocked> => ({ method: 'GET', pattern, rule, ...options, handle });
 
 const post = <R extends TokenRule, T, Unlocked extends boolean = false>(
-  pattern: string,
+  pattern: RoutePattern,
   rule: R,
   validateBody: (raw: unknown) => T,
   handle: (ctx: HandlerContext<ProofFor<R, Unlocked>, T>) => Promise<HttpResponseSpec>,
@@ -300,31 +306,26 @@ const post = <R extends TokenRule, T, Unlocked extends boolean = false>(
   rule,
   ...options,
   validateBody,
-  handle: handle as (ctx: HandlerContext<ProofFor<R, Unlocked>>) => Promise<HttpResponseSpec>,
+  handle: handle as RouteRow<R, Unlocked>['handle'],
 });
 
 function buildRouteTable(
   v: EngineValidators,
 ): Readonly<Record<keyof typeof ENGINE_V1_ROUTES, AnyRouteRow>> {
+  const verbRoute = <T extends { readonly input: unknown }>(
+    pattern: RoutePattern,
+    validate: (raw: unknown) => T,
+    run: (gate: Gate, caller: GateCaller, input: T['input']) => Promise<unknown>,
+  ) =>
+    post(pattern, 'surface', validate, async ({ rt, proof, body }) =>
+      okJson(await run(rt.gate, proof.caller, body.input)),
+    );
+
   return {
-    verbList: post(ENGINE_V1_ROUTES.verbList, 'surface', v.verbList, async ({ rt, proof, body }) =>
-      okJson(await rt.gate.list(proof.caller, body.input)),
-    ),
-    verbRead: post(ENGINE_V1_ROUTES.verbRead, 'surface', v.verbRead, async ({ rt, proof, body }) =>
-      okJson(await rt.gate.read(proof.caller, body.input)),
-    ),
-    verbSearch: post(
-      ENGINE_V1_ROUTES.verbSearch,
-      'surface',
-      v.verbSearch,
-      async ({ rt, proof, body }) => okJson(await rt.gate.search(proof.caller, body.input)),
-    ),
-    verbAnswer: post(
-      ENGINE_V1_ROUTES.verbAnswer,
-      'surface',
-      v.verbAnswer,
-      async ({ rt, proof, body }) => okJson(await rt.gate.answer(proof.caller, body.input)),
-    ),
+    verbList: verbRoute(ENGINE_V1_ROUTES.verbList, v.verbList, (g, c, i) => g.list(c, i)),
+    verbRead: verbRoute(ENGINE_V1_ROUTES.verbRead, v.verbRead, (g, c, i) => g.read(c, i)),
+    verbSearch: verbRoute(ENGINE_V1_ROUTES.verbSearch, v.verbSearch, (g, c, i) => g.search(c, i)),
+    verbAnswer: verbRoute(ENGINE_V1_ROUTES.verbAnswer, v.verbAnswer, (g, c, i) => g.answer(c, i)),
     manage: post(ENGINE_V1_ROUTES.manage, 'surface', v.manage, async ({ rt, proof, body }) =>
       okJson(
         await runWithActiveGateCaller(proof.caller, () =>
@@ -403,11 +404,7 @@ function buildRouteTable(
       'dashboard_or_cli',
       async ({ rt, cookie, isHttps }) => {
         const res = await rt.unlock.getStatus(cookie, true);
-        const headers =
-          res.renewed && cookie
-            ? { 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps) }
-            : undefined;
-        return okJson(res.status, headers);
+        return okJson(res.status, cookieHeaders(rt, cookie, res.renewed, isHttps));
       },
     ),
     unlockChallenge: post(
@@ -423,9 +420,7 @@ function buildRouteTable(
       v.unlockVerifyPasskey,
       async ({ rt, body, cookie, isHttps }) => {
         const res = await rt.unlock.verifyPasskey({ ...body, sessionCookie: cookie });
-        return okJson(res.session, {
-          'Set-Cookie': sessionCookieHeader(rt, res.sessionCookie, isHttps),
-        });
+        return okJson(res.session, cookieHeaders(rt, res.sessionCookie, true, isHttps));
       },
     ),
     unlockVerifyPhrase: post(
@@ -434,9 +429,7 @@ function buildRouteTable(
       v.unlockVerifyPhrase,
       async ({ rt, body, cookie, isHttps }) => {
         const res = await rt.unlock.verifyPhrase({ ...body, sessionCookie: cookie });
-        return okJson(res.session, {
-          'Set-Cookie': sessionCookieHeader(rt, res.sessionCookie, isHttps),
-        });
+        return okJson(res.session, cookieHeaders(rt, res.sessionCookie, true, isHttps));
       },
     ),
     unlockRedeemLink: post(
@@ -445,11 +438,7 @@ function buildRouteTable(
       v.redeemOneTimeLink,
       async ({ rt, body, cookie, isHttps }) => {
         const res = await rt.unlock.redeemOneTimeLink(body.token, cookie);
-        const headers =
-          res.renewed && cookie
-            ? { 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps) }
-            : undefined;
-        return okJson(res.response, headers);
+        return okJson(res.response, cookieHeaders(rt, cookie, res.renewed, isHttps));
       },
     ),
     unlockRevoke: post(
@@ -562,9 +551,8 @@ export function createEngineRouter(
         (ruleResult.kind === 'dashboard' ||
           (ruleResult.kind === 'dashboard_or_cli' && ruleResult.record.surface === 'dashboard'))
       ) {
-        if (!cookie) return errorResponse('unlock_required', 'Dashboard unlock required');
-        const chk = await rt.unlock.checkSession(cookie, false);
-        if (!chk.unlocked) return errorResponse('unlock_required', 'Dashboard unlock required');
+        const chk = cookie ? await rt.unlock.checkSession(cookie, false) : null;
+        if (!chk?.unlocked) return errorResponse('unlock_required', 'Dashboard unlock required');
         dashboardUnlocked = true;
         unlockedFacts = { unlocked: chk.unlocked, fresh_touch: chk.fresh_touch };
       }
@@ -633,17 +621,14 @@ export function createEngineRouter(
       if (dashboardUnlocked && cookie && spec.status === 200 && !spec.headers?.['Set-Cookie']) {
         try {
           const { renewed } = await rt.unlock.checkSession(cookie, true);
-          if (renewed) {
-            return {
-              ...spec,
-              headers: {
-                ...spec.headers,
-                'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps),
-              },
-            };
-          }
-        } catch {
-          console.error('[olympus-engine] session renewal failed');
+          const headers = cookieHeaders(rt, cookie, renewed, isHttps);
+          if (headers) return { ...spec, headers: { ...spec.headers, ...headers } };
+        } catch (err) {
+          logEngineEvent({
+            code: 'session_renewal_failed',
+            place: matched.pattern,
+            fault: summarizeUnexpectedError(err),
+          });
         }
       }
       return spec;
@@ -667,7 +652,11 @@ export function createEngineRouter(
         }
         return errorResponse(err.code, err.message, err.detail);
       }
-      console.error('[olympus-engine] unexpected error on', matched?.pattern ?? 'request');
+      logEngineEvent({
+        code: 'route_unexpected_error',
+        place: matched?.pattern ?? 'request',
+        fault: summarizeUnexpectedError(err),
+      });
       return errorResponse('internal_error', FIXED_ERROR_MESSAGES.internal_error);
     }
   };

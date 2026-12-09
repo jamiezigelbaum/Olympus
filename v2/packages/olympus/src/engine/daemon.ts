@@ -5,19 +5,11 @@
 //   11. gate -> 12. ingest -> 13. status parts.
 // Serves reads before background work starts and stops cleanly on SIGTERM.
 
-import { isAbsolute, join } from 'node:path';
-import {
-  loadLimitsFromDataDir,
-  type ModelRouter,
-  type Queue,
-  type ResolvedLimits,
-  type Store,
-  type Verbs,
-} from '@olympus/memory-core';
+import { isAbsolute } from 'node:path';
+import type { ModelRouter, Queue, ResolvedLimits, Store, Verbs } from '@olympus/memory-core';
 import { EngineApiError, type Gate, type StatusParts } from '../contracts.ts';
-import type { HealthResponse } from './api-types.ts';
+import type { EnginePart, HealthResponse } from './api-types.ts';
 import type {
-  BackgroundStartPart,
   EngineConnectorContext,
   EngineConnectorContextInput,
   EngineDependencies,
@@ -26,13 +18,36 @@ import type {
   HoldDataFolder,
 } from './deps.ts';
 import { type LoopbackHttpServer, startLoopbackHttpServer } from './http-server.ts';
-import { createPolicyStore, type PolicyStore, reconcileApprovedLimitRaises } from './policy.ts';
+import { logEngineEvent, summarizeUnexpectedError } from './log.ts';
+import {
+  createPolicyStore,
+  type PolicyStore,
+  readLimitsHolder,
+  reconcileApprovedLimitRaises,
+} from './policy.ts';
 import { createEngineRouter } from './routes.ts';
 import { createEngineSettingsExecutor } from './settings.ts';
 import { createTokenManager, type TokenManager } from './tokens.ts';
 import { createUnlockManager, type PasskeyVerifier, type UnlockManager } from './unlock.ts';
 
 const MAX_TCP_PORT = 65_535; // number-ok: TCP port ceiling
+
+interface EngineStopState {
+  readonly server: LoopbackHttpServer | null;
+  readonly bgStarted: Promise<void>;
+  readonly queue: Queue;
+  readonly store: Store | null;
+}
+
+/** Ordered shutdown sequence; every step runs and all failures are reported together. */
+export const ENGINE_STOP_STEPS = [
+  { id: 'server.close', run: (s: EngineStopState) => s.server?.beginServerClose() },
+  { id: 'closeIdleConnections', run: (s: EngineStopState) => s.server?.closeIdleConnections() },
+  { id: 'closeAllConnections', run: (s: EngineStopState) => s.server?.closeAllConnections() },
+  { id: 'queue.start', run: (s: EngineStopState) => s.bgStarted },
+  { id: 'queue.stop', run: (s: EngineStopState) => s.queue.stop() },
+  { id: 'store.close', run: (s: EngineStopState) => s.store?.close() },
+] as const;
 
 const activeDaemonFolders = new Set<string>();
 
@@ -89,45 +104,46 @@ export interface EngineDaemon {
   stop(): Promise<void>;
 }
 
-export async function startEngineDaemon(config: EngineDaemonConfig): Promise<EngineDaemon> {
-  const nowMs = config.nowMs ?? Date.now;
-  const startedAt = nowMs();
-  const dataDir = config.dataDir;
-  if (typeof dataDir !== 'string' || !isAbsolute(dataDir)) {
-    throw new Error(`data folder must be an absolute path: ${String(dataDir)}`);
+function assertDaemonConfig(config: EngineDaemonConfig): void {
+  if (typeof config.dataDir !== 'string' || !isAbsolute(config.dataDir)) {
+    throw new Error(`data folder must be an absolute path: ${String(config.dataDir)}`);
   }
-  const host = config.host;
-  if (typeof host !== 'string' || !host.trim()) {
-    throw new Error(`Invalid host: ${String(host)}`);
+  if (typeof config.host !== 'string' || !config.host.trim()) {
+    throw new Error(`Invalid host: ${String(config.host)}`);
   }
   if (config.homeDir !== undefined && !isAbsolute(config.homeDir)) {
     throw new Error(`home folder must be an absolute path: ${config.homeDir}`);
   }
-  const requestedPort = config.port;
   if (
-    typeof requestedPort !== 'number' ||
-    !Number.isInteger(requestedPort) ||
-    requestedPort < 1 ||
-    requestedPort > MAX_TCP_PORT
+    typeof config.port !== 'number' ||
+    !Number.isInteger(config.port) ||
+    config.port < 1 ||
+    config.port > MAX_TCP_PORT
   ) {
-    throw new Error(`Invalid port: ${String(requestedPort)}`);
+    throw new Error(`Invalid port: ${String(config.port)}`);
   }
   if (typeof config.holdDataFolder !== 'function') {
     throw new Error('holdDataFolder is required to start the engine');
   }
-  const dashboardBaseUrl = config.dashboardBaseUrl;
-  if (typeof dashboardBaseUrl !== 'string' || !dashboardBaseUrl.trim()) {
+  if (typeof config.dashboardBaseUrl !== 'string' || !config.dashboardBaseUrl.trim()) {
     throw new Error('dashboardBaseUrl is required to start the engine');
   }
-  let parsedDashboardUrl: URL;
+  let parsed: URL;
   try {
-    parsedDashboardUrl = new URL(dashboardBaseUrl);
+    parsed = new URL(config.dashboardBaseUrl);
   } catch (err) {
-    throw new Error(`Invalid dashboardBaseUrl: ${dashboardBaseUrl}`, { cause: err });
+    throw new Error(`Invalid dashboardBaseUrl: ${config.dashboardBaseUrl}`, { cause: err });
   }
-  if (parsedDashboardUrl.protocol !== 'http:' && parsedDashboardUrl.protocol !== 'https:') {
-    throw new Error(`dashboardBaseUrl must use http or https: ${dashboardBaseUrl}`);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`dashboardBaseUrl must use http or https: ${config.dashboardBaseUrl}`);
   }
+}
+
+export async function startEngineDaemon(config: EngineDaemonConfig): Promise<EngineDaemon> {
+  assertDaemonConfig(config);
+  const nowMs = config.nowMs ?? Date.now;
+  const startedAt = nowMs();
+  const { dataDir, host, port: requestedPort, dashboardBaseUrl } = config;
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
   const hold = config.holdDataFolder(dataDir);
@@ -136,38 +152,22 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   }
   activeDaemonFolders.add(hold.canonicalDir);
 
-  const unwind: Array<() => Promise<void> | void> = [];
   let store: Store | null = null;
+  let queue: Queue | null = null;
   let server: LoopbackHttpServer | null = null;
   try {
     // 1. limits (plus policy and unlock holders)
     const policy = await createPolicyStore(dataDir, nowMs);
     const resolvedLimits = await policy.transact(async (current, writePolicy) => {
-      let loaded: ResolvedLimits;
+      const loaded = await readLimitsHolder(dataDir, current.approved_limit_raises);
       try {
-        loaded = await loadLimitsFromDataDir(dataDir, current.approved_limit_raises);
-      } catch (err) {
-        const filePath = join(dataDir, 'limits.yaml');
-        const detail = err instanceof Error ? err.message : String(err);
-        throw new Error(
-          `Damaged limits file ${filePath}: ${detail}. Repair or remove the invalid entry before starting the engine.`,
-          { cause: err },
-        );
-      }
-      try {
-        const reconciled = await reconcileApprovedLimitRaises(
-          dataDir,
-          current,
-          writePolicy,
-          loaded,
-        );
-        return { write: false, result: reconciled };
+        return {
+          write: false,
+          result: await reconcileApprovedLimitRaises(dataDir, current, writePolicy, loaded),
+        };
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
-        throw new Error(
-          `Cannot write policy file ${policy.filePath}: ${detail}. Repair permissions before starting the engine.`,
-          { cause: err },
-        );
+        throw new Error(`Cannot write policy file ${policy.filePath}: ${detail}`, { cause: err });
       }
     });
     const allowedOrigins = [...(config.allowedOrigins ?? [])];
@@ -189,12 +189,6 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       config.deps.openStore(resolvedLimits.values),
     );
     store = openedStore;
-    unwind.push(async () => {
-      if (!store) return;
-      const s = store;
-      store = null;
-      await s.close();
-    });
     let readyForReads = false;
 
     // 4. models (with the spend ledger over the store)
@@ -234,7 +228,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     });
 
     // 7. queue
-    const queue: Queue = await runStartupStage('queue', () =>
+    const openedQueue: Queue = await runStartupStage('queue', () =>
       config.deps.queue.createQueue({
         ...config.deps.queue.deps,
         extractors,
@@ -248,7 +242,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
         nowMs,
       }),
     );
-    unwind.push(() => queue.stop());
+    queue = openedQueue;
 
     // 8. verbs
     const verbs: Verbs = await runStartupStage('verbs', () =>
@@ -257,17 +251,17 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
         models,
         limits: resolvedLimits.values,
         connectorRegistry: config.deps.connectorRegistry,
-        freshness: queue,
+        freshness: openedQueue,
         nowMs,
       }),
     );
 
     // 9. settings
     const tokens = createTokenManager(credentials, nowMs);
-    const failedBackgroundParts = new Set<BackgroundStartPart>();
+    const failedBackgroundParts = new Set<EnginePart>();
     const getHealth = (): HealthResponse => {
       const failed = [...failedBackgroundParts];
-      const health: HealthResponse & { readonly failed_parts?: readonly BackgroundStartPart[] } = {
+      return {
         status:
           store === null || failed.length > 0 ? 'degraded' : readyForReads ? 'ok' : 'starting',
         ready_for_reads: readyForReads && store !== null,
@@ -277,7 +271,6 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
         started_at: startedAt,
         ...(failed.length > 0 ? { failed_parts: failed } : {}),
       };
-      return health;
     };
 
     let stopFn: () => Promise<void> = async () => {};
@@ -286,7 +279,10 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       setImmediate(() => {
         void stopFn()
           .catch((err) => {
-            console.error('[olympus-engine] shutdown error during restart:', err);
+            logEngineEvent({
+              code: 'restart_shutdown_failed',
+              fault: summarizeUnexpectedError(err),
+            });
           })
           .finally(() => process.exit(0));
       });
@@ -294,6 +290,10 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
 
     let builtGate: Gate | null = null;
     let builtStatusParts: StatusParts | null = null;
+    const mustInit = <T>(val: T | null, label: string): T => {
+      if (!val) throw new EngineApiError('engine_unavailable', `${label} not initialized`);
+      return val;
+    };
     const settings = createEngineSettingsExecutor({
       dataDir,
       dashboardBaseUrl,
@@ -303,18 +303,10 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       policy,
       tokens,
       unlock,
-      queue,
+      queue: openedQueue,
       models,
-      getGate: () => {
-        if (!builtGate) throw new EngineApiError('engine_unavailable', 'Gate not initialized');
-        return builtGate;
-      },
-      getStatusParts: () => {
-        if (!builtStatusParts) {
-          throw new EngineApiError('engine_unavailable', 'Status parts not initialized');
-        }
-        return builtStatusParts;
-      },
+      getGate: () => mustInit(builtGate, 'Gate'),
+      getStatusParts: () => mustInit(builtStatusParts, 'Status parts'),
       getHealth,
       getPort: () => server?.port ?? requestedPort,
       isStoreOpen: () => store !== null,
@@ -324,32 +316,25 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
 
     // 10. executors and sign-in door
     const executorDeps: EngineExecutorsDeps = {
-      dataDir,
+      ...extractorsDeps,
       host,
       port: requestedPort,
       dashboardBaseUrl,
-      limits: resolvedLimits.values,
-      credentials,
-      store: openedStore,
-      models,
-      elevatedScope,
       connectorRegistry: config.deps.connectorRegistry,
-      queue,
+      queue: openedQueue,
       verbs,
       policy,
-      nowMs,
     };
     const { executors: extraExecutors, signInDoor } = await runStartupStage(
       'executors',
       async () => {
         const bundle = await config.deps.createExecutors(executorDeps);
+        const door = bundle?.signInDoor;
         if (
-          !bundle ||
-          !Array.isArray(bundle.executors) ||
-          !bundle.signInDoor ||
-          typeof bundle.signInDoor.openSignIn !== 'function' ||
-          typeof bundle.signInDoor.completeCallback !== 'function' ||
-          typeof bundle.signInDoor.storeSecret !== 'function'
+          !Array.isArray(bundle?.executors) ||
+          typeof door?.openSignIn !== 'function' ||
+          typeof door?.completeCallback !== 'function' ||
+          typeof door?.storeSecret !== 'function'
         ) {
           throw new Error('createExecutors must return executors and SignInDoor');
         }
@@ -416,34 +401,29 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     });
 
     server = await startLoopbackHttpServer(host, requestedPort, router);
-    unwind.push(async () => {
-      if (!server) return;
-      const srv = server;
-      server = null;
-      await srv.close();
-    });
     const localOrigin = `http://localhost:${server.port}`;
     if (!allowedOrigins.includes(localOrigin)) allowedOrigins.push(localOrigin);
     readyForReads = true;
 
     // Background work starts ONLY after HTTP reads are live (P16).
     let stopped = false;
-    const startBackground = (
-      part: BackgroundStartPart,
-      start: () => Promise<void>,
-    ): Promise<void> => {
+    const startBackground = (part: EnginePart, start: () => Promise<void>): Promise<void> => {
       const task = Promise.resolve().then(async () => {
         if (stopped) return;
         await start();
       });
-      // Report failure immediately via closed code only (never error text); stop() still awaits task.
-      task.catch(() => {
+      // Report failure immediately via closed code and stack frames only; stop() still awaits task.
+      task.catch((err) => {
         failedBackgroundParts.add(part);
-        console.error(`[olympus-engine] background start failed: ${part}`);
+        logEngineEvent({
+          code: 'background_start_failed',
+          place: part,
+          fault: summarizeUnexpectedError(err),
+        });
       });
       return task;
     };
-    const bgStarted = startBackground('queue', () => queue.start());
+    const bgStarted = startBackground('queue', () => openedQueue.start());
 
     let stopPromise: Promise<void> | null = null;
     let onSignal: (() => void) | null = null;
@@ -453,30 +433,27 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       readyForReads = false;
       stopPromise = (async () => {
         const errors: unknown[] = [];
-        const runStep = async (fn: () => Promise<void> | void): Promise<void> => {
-          try {
-            await fn();
-          } catch (err) {
-            errors.push(err);
-          }
-        };
         try {
           if (onSignal) {
             process.off('SIGTERM', onSignal);
             process.off('SIGINT', onSignal);
             onSignal = null;
           }
-          if (server) {
-            const srv = server;
-            server = null;
-            await runStep(() => srv.close());
-          }
-          await runStep(() => bgStarted);
-          await runStep(() => queue.stop());
-          if (store) {
-            const s = store;
-            store = null;
-            await runStep(() => s.close());
+          const stopState: EngineStopState = {
+            server,
+            bgStarted,
+            queue: openedQueue,
+            store,
+          };
+          server = null;
+          store = null;
+          for (const step of ENGINE_STOP_STEPS) {
+            try {
+              const pending = step.run(stopState);
+              if (pending instanceof Promise) await pending;
+            } catch (err) {
+              errors.push(err);
+            }
           }
         } finally {
           activeDaemonFolders.delete(hold.canonicalDir);
@@ -494,7 +471,10 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       onSignal = () => {
         void stop()
           .catch((err) => {
-            console.error('[olympus-engine] shutdown error on signal:', err);
+            logEngineEvent({
+              code: 'signal_shutdown_failed',
+              fault: summarizeUnexpectedError(err),
+            });
           })
           .finally(() => {
             config.onSignalStop?.();
@@ -513,7 +493,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       unlock,
       models,
       verbs,
-      queue,
+      queue: openedQueue,
       getLimits: () => resolvedLimits,
       createConnectorContext: (input: EngineConnectorContextInput): EngineConnectorContext => ({
         ...input,
@@ -523,14 +503,17 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       stop,
     };
   } catch (err) {
+    logEngineEvent({ code: 'engine_startup_failed', fault: summarizeUnexpectedError(err) });
     const errors: unknown[] = [err];
-    for (let i = unwind.length - 1; i >= 0; i -= 1) {
+    for (const cleanup of [() => queue?.stop(), () => store?.close()]) {
       try {
-        await unwind[i]!();
+        await cleanup();
       } catch (cleanupErr) {
         errors.push(cleanupErr);
       }
     }
+    store = null;
+    queue = null;
     activeDaemonFolders.delete(hold.canonicalDir);
     if (errors.length === 1) throw errors[0];
     throw new AggregateError(errors, `Engine startup failed with ${errors.length} errors`);

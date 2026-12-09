@@ -27,10 +27,6 @@ import type {
   StatusParts,
 } from '../contracts.ts';
 
-/** Closed list of background parts the daemon starts after HTTP reads are live. */
-export const BACKGROUND_START_PARTS = ['queue'] as const;
-export type BackgroundStartPart = (typeof BACKGROUND_START_PARTS)[number];
-
 /** Structural contract for the single-writer OS folder hold (`@olympus/lifecycle` `holdDataFolder`). */
 export interface EngineDataFolderHold {
   readonly dataDir: string;

@@ -1,23 +1,51 @@
 // Per-surface, per-push-source, and per-secure-agent bearer tokens via CredentialStore
 // (Plan 11.8, freeze review C.3, Wall 1, Wall 2).
 
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Validator } from '@cfworker/json-schema';
 import type {
   ApprovalDecisionChannel,
   CredentialStore,
   SurfaceKind,
   SurfaceTokenRecord,
 } from '@olympus/memory-core';
-import { createSerialQueue } from './policy.ts';
+import {
+  createSerialQueue,
+  HEX_STR,
+  NON_EMPTY_STR,
+  safeHexEq,
+  sha256Hex,
+  strictObj,
+} from './policy.ts';
 
 const TOKEN_KEY_PREFIX = 'surface_token:';
 const TOKEN_ENTROPY_BYTES = 32; // number-ok: 256-bit bearer token entropy
-const VALID_SURFACES = new Set<SurfaceKind>(['openclaw', 'mcp', 'relay', 'dashboard', 'cli']);
-const VALID_CHANNELS = new Set<ApprovalDecisionChannel>([
-  'openclaw',
-  'dashboard_touch',
-  'mcp_elicitation',
-]);
+const TOKEN_ENTRY_VALIDATOR = new Validator(
+  strictObj({
+    token_hash: HEX_STR,
+    record: strictObj({
+      id: NON_EMPTY_STR,
+      surface: { type: 'string', enum: ['openclaw', 'mcp', 'relay', 'dashboard', 'cli'] },
+      label: NON_EMPTY_STR,
+      is_secure_model_agent: { type: 'boolean' },
+      may_vouch_owner_turn: { type: 'boolean' },
+      approval_channels: {
+        type: 'array',
+        items: { type: 'string', enum: ['openclaw', 'dashboard_touch', 'mcp_elicitation'] },
+      },
+      created_at: { type: 'number' },
+      revoked_at: { type: ['number', 'null'] },
+    }),
+    grant: {
+      oneOf: [
+        strictObj({ kind: { const: 'surface' } }),
+        strictObj({ kind: { const: 'ingest' }, source: NON_EMPTY_STR }),
+      ],
+    },
+  }),
+  '7',
+  true,
+);
 
 export type TokenGrant =
   | { readonly kind: 'surface' }
@@ -56,17 +84,6 @@ export interface TokenManager {
   list(): Promise<readonly SurfaceTokenRecord[]>;
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
-
-const sha256Hex = (raw: string): string => createHash('sha256').update(raw, 'utf8').digest('hex');
-
-const safeHexEq = (aHex: string, bHex: string): boolean => {
-  const a = Buffer.from(aHex, 'hex');
-  const b = Buffer.from(bHex, 'hex');
-  return a.length === b.length && timingSafeEqual(a, b);
-};
-
 const defaultChannels = (surface: SurfaceKind): readonly ApprovalDecisionChannel[] => {
   if (surface === 'openclaw') return ['openclaw'];
   if (surface === 'dashboard') return ['dashboard_touch'];
@@ -74,64 +91,14 @@ const defaultChannels = (surface: SurfaceKind): readonly ApprovalDecisionChannel
   return [];
 };
 
-function parseGrant(raw: unknown): TokenGrant | null {
-  if (!isRecord(raw)) return null;
-  if (raw.kind === 'surface') return Object.freeze({ kind: 'surface' });
-  if (raw.kind === 'ingest') {
-    if (typeof raw.source !== 'string' || !raw.source.trim()) return null;
-    return Object.freeze({ kind: 'ingest', source: raw.source });
-  }
-  return null;
-}
-
-function parseTokenRecord(raw: unknown): SurfaceTokenRecord | null {
-  if (!isRecord(raw)) return null;
-  if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
-  if (typeof raw.surface !== 'string' || !VALID_SURFACES.has(raw.surface as SurfaceKind)) {
-    return null;
-  }
-  if (typeof raw.label !== 'string' || !raw.label.trim()) return null;
-  if (typeof raw.is_secure_model_agent !== 'boolean') return null;
-  if (typeof raw.may_vouch_owner_turn !== 'boolean') return null;
-  if (!Array.isArray(raw.approval_channels)) return null;
-  const channels: ApprovalDecisionChannel[] = [];
-  for (const ch of raw.approval_channels) {
-    if (typeof ch !== 'string' || !VALID_CHANNELS.has(ch as ApprovalDecisionChannel)) return null;
-    channels.push(ch as ApprovalDecisionChannel);
-  }
-  if (typeof raw.created_at !== 'number' || !Number.isFinite(raw.created_at)) return null;
-  if (
-    raw.revoked_at !== null &&
-    (typeof raw.revoked_at !== 'number' || !Number.isFinite(raw.revoked_at))
-  ) {
-    return null;
-  }
-  return Object.freeze({
-    id: raw.id,
-    surface: raw.surface as SurfaceKind,
-    label: raw.label,
-    is_secure_model_agent: raw.is_secure_model_agent,
-    may_vouch_owner_turn: raw.may_vouch_owner_turn,
-    approval_channels: Object.freeze(channels),
-    created_at: raw.created_at,
-    revoked_at: raw.revoked_at,
-  });
-}
-
 function parseStoredEntry(raw: unknown): StoredTokenEntry | null {
-  if (!isRecord(raw)) return null;
-  if (
-    typeof raw.token_hash !== 'string' ||
-    !raw.token_hash ||
-    raw.token_hash.length % 2 !== 0 ||
-    !/^[0-9a-f]+$/i.test(raw.token_hash)
-  ) {
-    return null;
-  }
-  const record = parseTokenRecord(raw.record);
-  const grant = parseGrant(raw.grant);
-  if (!record || !grant) return null;
-  return { token_hash: raw.token_hash, record, grant };
+  if (!TOKEN_ENTRY_VALIDATOR.validate(raw).valid) return null;
+  const entry = raw as StoredTokenEntry;
+  const record: SurfaceTokenRecord = Object.freeze({
+    ...entry.record,
+    approval_channels: Object.freeze([...entry.record.approval_channels]),
+  });
+  return { token_hash: entry.token_hash, record, grant: Object.freeze({ ...entry.grant }) };
 }
 
 export function createTokenManager(
@@ -163,9 +130,7 @@ export function createTokenManager(
         if (rawGrant.kind === 'ingest') {
           const source = rawGrant.source.trim();
           if (!source) throw new Error('Ingest token requires a non-empty source');
-          if (input.is_secure_model_agent) {
-            throw new Error('Ingest tokens cannot be secure agents');
-          }
+          if (input.is_secure_model_agent) throw new Error('Ingest tokens cannot be secure agents');
           grant = Object.freeze({ kind: 'ingest', source });
         } else if (rawGrant.kind === 'surface') {
           grant = Object.freeze({ kind: 'surface' });
@@ -176,24 +141,18 @@ export function createTokenManager(
         if (!label) throw new Error('Token label must be non-empty');
         const id = `tok_${randomUUID()}`;
         const rawToken = `oly_${randomBytes(TOKEN_ENTROPY_BYTES).toString('base64url')}`;
-        const mayVouch =
-          grant.kind === 'ingest'
-            ? false
-            : (input.may_vouch_owner_turn ??
-              (input.surface === 'openclaw' ||
-                input.surface === 'dashboard' ||
-                input.surface === 'mcp'));
-        const channels =
-          grant.kind === 'ingest'
-            ? []
-            : [...(input.approval_channels ?? defaultChannels(input.surface))];
+        const isIngest = grant.kind === 'ingest';
+        const defaultVouch =
+          input.surface === 'openclaw' || input.surface === 'dashboard' || input.surface === 'mcp';
         const record: SurfaceTokenRecord = Object.freeze({
           id,
           surface: input.surface,
           label,
           is_secure_model_agent: Boolean(input.is_secure_model_agent),
-          may_vouch_owner_turn: mayVouch,
-          approval_channels: Object.freeze(channels),
+          may_vouch_owner_turn: isIngest ? false : (input.may_vouch_owner_turn ?? defaultVouch),
+          approval_channels: Object.freeze(
+            isIngest ? [] : [...(input.approval_channels ?? defaultChannels(input.surface))],
+          ),
           created_at: nowMs(),
           revoked_at: null,
         });
@@ -247,9 +206,5 @@ export function createInitialCliToken(
   return createTokenManager(credentials, options?.nowMs).issue({
     surface: 'cli',
     label: options?.label ?? 'Local CLI',
-    grant: { kind: 'surface' },
-    is_secure_model_agent: false,
-    may_vouch_owner_turn: false,
-    approval_channels: [],
   });
 }
