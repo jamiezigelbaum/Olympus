@@ -241,7 +241,11 @@ export function registerStoreEditsConformance(helpers: StoreEditsHelpers): void 
           expect(meta.keep_meta).toBe('preserved');
 
           // Reply edges and children stayed intact.
-          const edges = await store.getReplyEdges(elevatedScope, [original.item_id]);
+          const edges = await store.getReplyEdges(
+            elevatedScope,
+            [original.item_id],
+            DEFAULT_LIMITS.READ_MAX_ITEMS,
+          );
           expect(
             edges.some(
               (e) =>
@@ -404,9 +408,17 @@ export function registerStoreEditsConformance(helpers: StoreEditsHelpers): void 
           expect(storedKnown?.parent_item_id).toBeNull();
 
           // Unresolved reply edge does not throw; resolved reply edge links to knownMsg.
-          const unknownEdges = await store.getReplyEdges(elevatedScope, [reactUnknown.item_id]);
+          const unknownEdges = await store.getReplyEdges(
+            elevatedScope,
+            [reactUnknown.item_id],
+            DEFAULT_LIMITS.READ_MAX_ITEMS,
+          );
           expect(Array.isArray(unknownEdges)).toBe(true);
-          const knownEdges = await store.getReplyEdges(elevatedScope, [reactKnown.item_id]);
+          const knownEdges = await store.getReplyEdges(
+            elevatedScope,
+            [reactKnown.item_id],
+            DEFAULT_LIMITS.READ_MAX_ITEMS,
+          );
           expect(
             knownEdges.some(
               (e) =>
@@ -601,7 +613,11 @@ export function registerStoreEditsConformance(helpers: StoreEditsHelpers): void 
 
             for (const scope of [privateScope, elevatedScope]) {
               expect(await store.getItem(scope, created.item_id)).toBeNull();
-              expect(await store.getChunksForItem(scope, created.item_id)).toHaveLength(0);
+              expect(
+                await store.getChunksForItem(scope, created.item_id, {
+                  limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+                }),
+              ).toHaveLength(0);
               const oldHits = await store.searchFts(scope, {
                 query: oldToken,
                 limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,

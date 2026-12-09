@@ -45,7 +45,13 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
           chunks: [makeChunk(cleanBody, 'ch-clean')],
         });
         await settlePrivateViaJudge(store, initial.item_id, 'hash-clean');
-        expect((await store.getChunksForItem(privateScope, initial.item_id)).length).toBe(1);
+        expect(
+          (
+            await store.getChunksForItem(privateScope, initial.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            })
+          ).length,
+        ).toBe(1);
         const preFts = await store.searchFts(privateScope, {
           query: 'CLEAN_PRE_SECRET_MARKER',
           limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -72,7 +78,11 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
 
         for (const scope of [privateScope, elevatedScope]) {
           expect(await store.getItem(scope, secretRes.item_id)).toBeNull();
-          expect(await store.getChunksForItem(scope, secretRes.item_id)).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(scope, secretRes.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const ftsNew = await store.searchFts(scope, {
             query: SCRIPTED_SECRET_CANARY,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -172,9 +182,12 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         await settlePrivateViaJudge(storeV1, hitItemId, 'hash-rescreen-hit');
         await settlePrivateViaJudge(storeV1, cleanItemId, 'hash-rescreen-clean');
 
-        const preChunks = await storeV1.getChunksForItem(privateScope, hitItemId);
+        const preChunks = await storeV1.getChunksForItem(privateScope, hitItemId, {
+          limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+        });
         expect(preChunks).toHaveLength(1);
-        expect(preChunks[0]?.embedding).not.toBeNull();
+        expect(preChunks[0]?.embedding).toBeNull();
+        expect(preChunks[0]?.embedding_model).toBe('synthetic-embed');
         const preFts = await storeV1.searchFts(privateScope, {
           query: v2Canary,
           limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -200,7 +213,11 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
 
         for (const scope of [privateScope, elevatedScope]) {
           expect(await storeV2.getItem(scope, hitItemId)).toBeNull();
-          expect(await storeV2.getChunksForItem(scope, hitItemId)).toHaveLength(0);
+          expect(
+            await storeV2.getChunksForItem(scope, hitItemId, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const ftsAfter = await storeV2.searchFts(scope, {
             query: v2Canary,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -233,9 +250,12 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         expect(resClean.purged_derived).toBe(false);
         const cleanItemAfter = await storeV2.getItem(privateScope, cleanItemId);
         expect(cleanItemAfter?.body_text).toBe(cleanBody);
-        const cleanChunksAfter = await storeV2.getChunksForItem(privateScope, cleanItemId);
+        const cleanChunksAfter = await storeV2.getChunksForItem(privateScope, cleanItemId, {
+          limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+        });
         expect(cleanChunksAfter).toHaveLength(1);
-        expect(cleanChunksAfter[0]?.embedding).not.toBeNull();
+        expect(cleanChunksAfter[0]?.embedding).toBeNull();
+        expect(cleanChunksAfter[0]?.embedding_model).toBe('synthetic-embed');
 
         const resMissing = await storeV2.rescreenItem('non-existent-item-id');
         expect(resMissing.applied).toBe(false);
@@ -341,7 +361,11 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         for (const scope of [privateScope, elevatedScope]) {
           expect(await storeV2.getItem(scope, secretItemId)).toBeNull();
           expect(await storeV2.getItems(scope, [secretItemId])).toHaveLength(0);
-          expect(await storeV2.getChunksForItem(scope, secretItemId)).toHaveLength(0);
+          expect(
+            await storeV2.getChunksForItem(scope, secretItemId, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const fts = await storeV2.searchFts(scope, {
             query: canary,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,

@@ -1,0 +1,38 @@
+{
+  "id": "olympus",
+  "name": "Olympus",
+  "version": "2.0.0-alpha.0",
+  "description": "Thin OpenClaw surface client for the local Olympus 2.0 engine.",
+  "contracts": {
+    "tools": [
+      "olympus_list",
+      "olympus_read",
+      "olympus_search",
+      "olympus_answer",
+      "olympus_manage"
+    ]
+  },
+  "skills": [
+    "."
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "baseUrl": {
+        "type": "string",
+        "description": "Loopback HTTP URL of the local Olympus engine."
+      },
+      "port": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535,
+        "description": "Loopback port of the local Olympus engine."
+      },
+      "bearerToken": {
+        "type": "string",
+        "description": "Registered bearer token for this OpenClaw surface."
+      }
+    }
+  }
+}
