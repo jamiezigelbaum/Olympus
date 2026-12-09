@@ -192,6 +192,8 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
       timestamp_ms: i.authored_at ?? i.saved_at,
     }));
   if (items.length === 0) return false;
+  const version = ctx.activeIndexVersion ?? (await ctx.store.getActiveIndexVersion());
+  if (!version) return false;
   return withStageFlight(ctx, 'embed', items.length, async () => {
     try {
       const out = await ctx.supervisor.run<
@@ -226,7 +228,6 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
         ctx.signal,
       );
       const vecs = new Map(out.modelRes.output.vectors.map((v) => [v.id, v]));
-      const version = ctx.activeIndexVersion ?? out.modelRes.model_short_name;
       const groups = new Map<
         string,
         {

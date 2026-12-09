@@ -1,20 +1,15 @@
 // People and identity resolution from sender facts and rosters (Plan 8, R41, R42).
 // Links only on strong keys (normalized email/phone or explicit link_reason); name or
 // co-occurrence alone never links. Weak identities are scoped to their source.
-// Decides names and links from the person row and identity in hand, never listing a person's identities.
+// Decides links from the person row and identity in hand, never listing a person's identities;
+// name precedence is owned by the store (L0 Amendment 39).
 
 import type { NormalizedSenderFact, NormalizedSenderIdentity } from '../contracts/connector.ts';
 import type { Store } from '../contracts/store.ts';
-import {
-  type Identity,
-  type IdentityNameSource,
-  isStrongIdentityKind,
-  type Person,
-} from '../types.ts';
+import { type Identity, isStrongIdentityKind, type Person } from '../types.ts';
 
 const SHARED_EMAIL_RE =
   /^(?:no-?reply|donotreply|info|support|notifications?|mailer-daemon|admin)@/i;
-const NAME_RANK: Readonly<Record<IdentityNameSource, number>> = { raw: 0, profile: 1, contact: 2 };
 
 export interface ResolvedIdentityResult {
   readonly identityId: string | null;
@@ -44,9 +39,6 @@ export const isSharedIdentity = (id: NormalizedSenderIdentity, norm: string): bo
 const isStrongKey = (id: NormalizedSenderIdentity, norm: string): boolean =>
   !isSharedIdentity(id, norm) && (isStrongIdentityKind(id.kind) || Boolean(id.link_reason?.trim()));
 
-const identityRank = (id: Identity | null): number =>
-  id?.display_name?.trim() ? (NAME_RANK[id.name_source] ?? 0) : -1;
-
 async function upsertEntry(
   store: Store,
   entry: PreparedEntry,
@@ -54,28 +46,17 @@ async function upsertEntry(
   personId: string,
   linkReason: string,
   source: string,
-): Promise<{
-  readonly identity: Identity;
-  readonly displayName: string | null;
-  readonly inRank: number;
-}> {
-  const inRank = NAME_RANK[entry.raw.name_source] ?? 0;
-  const oldRank = identityRank(hit);
-  const keepOld = Boolean(hit?.display_name) && oldRank > inRank;
-  const displayName = keepOld
-    ? hit!.display_name
-    : entry.raw.display_name?.trim() || hit?.display_name || null;
-  const identity = await store.upsertIdentity({
+): Promise<Identity> {
+  return store.upsertIdentity({
     person_id: personId,
     kind: entry.raw.kind,
     value_norm: entry.norm,
-    display_name: displayName,
-    name_source: keepOld ? hit!.name_source : entry.raw.name_source,
+    display_name: entry.raw.display_name?.trim() || null,
+    name_source: entry.raw.name_source,
     is_shared: entry.shared || Boolean(hit?.is_shared),
     link_reason: linkReason,
     source,
   });
-  return { identity, displayName, inRank };
 }
 
 export async function resolveSenderPeople(
@@ -112,15 +93,12 @@ export async function resolveSenderPeople(
   }
 
   let targetId: string | null = null;
-  let targetIsOwner = false;
-  let targetRank = -1;
   let strongReason: string | null = null;
   const linkedEntries = [...linked].map((i) => ({ i, e: entries[i]!, hit: hits[i] ?? null }));
 
   if (sender.is_from_me && linkedEntries.length > 0) {
     const owner = await store.ensureOwnerPerson();
     targetId = owner.id;
-    targetIsOwner = true;
     strongReason = 'owner_self';
   } else if (linkedEntries.length > 0) {
     const strongHit = linkedEntries.find(({ e, hit }) => e.strong && hit !== null);
@@ -133,16 +111,9 @@ export async function resolveSenderPeople(
     }
     if (anyHit?.hit) {
       targetId = anyHit.hit.person_id;
-      targetRank = identityRank(anyHit.hit);
     } else {
-      const best = [...linkedEntries].sort(
-        (a, b) => (NAME_RANK[b.e.raw.name_source] ?? 0) - (NAME_RANK[a.e.raw.name_source] ?? 0),
-      );
-      const bestNamed = best.find(({ e }) => e.raw.display_name?.trim());
-      const name = bestNamed?.e.raw.display_name?.trim() ?? linkedEntries[0]!.e.norm;
-      const created = await makePerson(name, isExchanged);
-      targetId = created.id;
-      if (bestNamed) targetRank = NAME_RANK[bestNamed.e.raw.name_source] ?? 0;
+      const name = linkedEntries[0]!.e.raw.display_name?.trim() || linkedEntries[0]!.e.norm;
+      targetId = (await makePerson(name, isExchanged)).id;
     }
   }
 
@@ -180,7 +151,6 @@ export async function resolveSenderPeople(
             if (flipped.status === 'joined' || flipped.status === 'same') {
               mergedPeople.add(targetId);
               targetId = hit.person_id;
-              targetIsOwner = true;
               personId = targetId;
               linkReason = strongReason;
             } else {
@@ -203,22 +173,7 @@ export async function resolveSenderPeople(
       if (strongReason && !hit) linkReason = strongReason;
     }
 
-    const { identity, displayName, inRank } = await upsertEntry(
-      store,
-      e,
-      hit,
-      personId,
-      linkReason,
-      source,
-    );
-    if (targetId && personId === targetId && !targetIsOwner && displayName && inRank > targetRank) {
-      targetRank = inRank;
-      await store.upsertPerson({
-        id: targetId,
-        display_name: displayName,
-        ...(isExchanged ? { is_exchanged: true } : {}),
-      });
-    }
+    const identity = await upsertEntry(store, e, hit, personId, linkReason, source);
     if (i === 0) {
       primaryId = identity.id;
       primaryPerson = identity.person_id;

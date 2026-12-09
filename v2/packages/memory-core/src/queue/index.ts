@@ -68,6 +68,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   let activeSyncs = 0;
   let preemptedCount = 0;
   let journalClearOwedSince: number | null = null;
+  let settlePending = false;
   const stageInFlight: Record<WorkStage, number> = { extract: 0, screen: 0, judge: 0, embed: 0 };
 
   let wakeResolve: (() => void) | null = null;
@@ -79,6 +80,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   let stopPromise: Promise<void> | null = null;
   let writeWaiters: (() => void)[] = [];
   const knownAccounts = new Map<string, Account>();
+  const deferredWakeMs = new Map<string, number>();
   const inFlightSyncAccounts = new Set<string>();
   const activeSyncTasks = new Set<Promise<unknown>>();
 
@@ -126,10 +128,13 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       activeSyncs += 1;
       inFlightSyncAccounts.add(accountId);
     },
-    onSyncEnd: (accountId, updated) => {
+    onSyncEnd: (accountId, updated, deferUntilMs) => {
       activeSyncs = Math.max(0, activeSyncs - 1);
       inFlightSyncAccounts.delete(accountId);
       if (updated) knownAccounts.set(accountId, updated);
+      if (deferUntilMs !== undefined) deferredWakeMs.set(accountId, deferUntilMs);
+      else deferredWakeMs.delete(accountId);
+      if (activeSyncs === 0 && settlePending) wake();
       void rearmWakeTimer(true).catch(() => undefined);
     },
     signal: bgAbort.signal,
@@ -173,14 +178,25 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     const dueAccounts: Account[] = [];
     for (const acct of knownAccounts.values()) {
       if (inFlightSyncAccounts.has(acct.id)) continue;
-      const due = accountNextScheduledMs(
+      const scheduled = accountNextScheduledMs(
         acct,
         deps.connectorRegistry.find(acct.source),
         deps.limits,
       );
-      if (due === null) continue;
-      if (due <= now) dueAccounts.push(acct);
-      else if (earliest === null || due < earliest) earliest = due;
+      if (scheduled === null) continue;
+      const deferred = deferredWakeMs.get(acct.id);
+      const due =
+        deferred !== undefined
+          ? scheduled > now
+            ? Math.min(scheduled, deferred)
+            : deferred
+          : scheduled;
+      if (due <= now) {
+        deferredWakeMs.delete(acct.id);
+        dueAccounts.push(acct);
+      } else if (earliest === null || due < earliest) {
+        earliest = due;
+      }
     }
     if (shouldWake) wake();
     if (dueAccounts.length > 0) startDueSyncs(dueAccounts);
@@ -238,8 +254,11 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       const busy =
         inFlightWrites + activeSyncs + STAGES.reduce((sum, s) => sum + stageInFlight[s], 0);
       if (busy === 0) {
+        settlePending = false;
         journalClearOwedSince = (await trackedWrite(() => deps.store.settleJournal()))
           .clear_owed_since;
+      } else {
+        settlePending = true;
       }
       if (state !== 'running' || wakeupQueued) continue;
       await rearmWakeTimer(false);
@@ -257,6 +276,8 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       stopPromise = null;
       bgAbort = new AbortController();
       knownAccounts.clear();
+      deferredWakeMs.clear();
+      settlePending = false;
       extractWorkDir = deps.dataDir ? sweepExtractWorkDir(deps.dataDir) : undefined;
       if (
         deps.activeIndexVersion !== undefined &&

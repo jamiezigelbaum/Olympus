@@ -313,6 +313,52 @@ export function validateNormalizedBatch(
       err.push({ external_id: fid, message: 'folders.metadata must be an object' });
     }
   });
+  if (raw.folder_members !== undefined) {
+    if (!Array.isArray(raw.folder_members)) {
+      err.push({ external_id: 'batch', message: 'folder_members must be an array' });
+    } else if (raw.folder_members.length > maxItems) {
+      err.push({ external_id: 'batch', message: 'folder_members exceeds PUSH_BATCH_MAX_ITEMS' });
+    } else {
+      raw.folder_members.forEach((entry, i) => {
+        const fid =
+          isObj(entry) && isStr(entry.folder_external_id)
+            ? entry.folder_external_id
+            : `folder_members[${i}]`;
+        if (!isObj(entry)) {
+          err.push({ external_id: fid, message: 'folder_members entry must be an object' });
+          return;
+        }
+        if (!isStr(entry.folder_external_id)) {
+          err.push({ external_id: fid, message: 'folder_members.folder_external_id invalid' });
+        }
+        if (!isStr(entry.part)) {
+          err.push({ external_id: fid, message: 'folder_members.part invalid' });
+        }
+        if (!isStr(entry.listing)) {
+          err.push({ external_id: fid, message: 'folder_members.listing invalid' });
+        }
+        if (typeof entry.last !== 'boolean') {
+          err.push({ external_id: fid, message: 'folder_members.last must be a boolean' });
+        }
+        if (!Array.isArray(entry.item_external_ids)) {
+          err.push({
+            external_id: fid,
+            message: 'folder_members.item_external_ids must be an array of non-empty strings',
+          });
+        } else if (entry.item_external_ids.length > maxItems) {
+          err.push({
+            external_id: fid,
+            message: 'folder_members.item_external_ids exceeds PUSH_BATCH_MAX_ITEMS',
+          });
+        } else if (entry.item_external_ids.some((v: unknown) => !isStr(v))) {
+          err.push({
+            external_id: fid,
+            message: 'folder_members.item_external_ids must be an array of non-empty strings',
+          });
+        }
+      });
+    }
+  }
   if (!itemsOversized) {
     raw.items.forEach((item, idx) =>
       checkItem(item, idx, options.mode, options.localSpec, maxItems, err),

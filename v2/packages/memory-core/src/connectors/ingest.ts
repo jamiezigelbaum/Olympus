@@ -20,11 +20,7 @@ import {
   type ItemPersonRole,
   type ReadScope,
 } from '../types.ts';
-import {
-  buildItemOriginal,
-  moveKeptLocalOriginals,
-  validateBatchLocalAttachments,
-} from './local-files.ts';
+import { buildItemOriginal, validateBatchLocalAttachments } from './local-files.ts';
 import { validateNormalizedBatch } from './validate.ts';
 
 export type { IngestEnvelope, IngestHandler, IngestItemError, IngestResponse };
@@ -80,6 +76,7 @@ function hashBatchPayload(
     defaultPart,
     conversations: batch.conversations ?? null,
     folders: batch.folders ?? null,
+    folder_members: batch.folder_members ?? null,
     items: batch.items,
   };
   return createHash('sha256').update(canonicalJson(payload)).digest('hex');
@@ -175,10 +172,9 @@ export async function commitNormalizedBatch(
   });
   if (!check.ok) return failBatch(check.errors);
   const { batch } = check;
-  const localCheck = await validateBatchLocalAttachments({
+  const localCheck = validateBatchLocalAttachments({
     items: batch.items,
     accountId: opts.accountId,
-    hashItemId: hashExternalItemId,
     dataDir: opts.dataDir,
     localSpec: opts.localSpec,
   });
@@ -269,7 +265,7 @@ export async function commitNormalizedBatch(
     let updated = 0;
     let rejected = 0;
     const errors: IngestItemError[] = [];
-    const keptLocalMoves: { readonly itemId: string; readonly srcPath: string }[] = [];
+    const keptLocalPlacements: { readonly itemId: string; readonly helperRel: string }[] = [];
 
     for (const item of orderExternal(batch.items)) {
       const parentItemId = item.parent_external_id
@@ -280,7 +276,7 @@ export async function commitNormalizedBatch(
         ? await resolveConvId(item.conversation_external_id)
         : null;
       let folderIds: string[] | undefined;
-      if (item.folder_external_ids) {
+      if (item.folder_external_ids && item.folder_external_ids.length > 0) {
         folderIds = [];
         for (const ext of item.folder_external_ids) {
           const fid = await resolveFolderId(ext);
@@ -331,15 +327,15 @@ export async function commitNormalizedBatch(
             : null,
           extract_status: inferExtractStatus(item),
           metadata_json: item.metadata ? JSON.stringify(item.metadata) : undefined,
-          folder_ids: folderIds,
+          ...(folderIds && folderIds.length > 0 ? { folder_ids: folderIds } : {}),
           people: people.length > 0 ? people : undefined,
           reply_to_external_ids: item.reply_to_external_ids,
           ...(original !== undefined ? { original } : {}),
         });
         itemMap.set(item.external_id, res.item_id);
-        const srcPath = localCheck.sources.get(item);
-        if (res.original === 'local' && srcPath !== undefined) {
-          keptLocalMoves.push({ itemId: res.item_id, srcPath });
+        const helperRel = localCheck.helperRels.get(item);
+        if (res.original === 'local' && helperRel !== undefined) {
+          keptLocalPlacements.push({ itemId: res.item_id, helperRel });
         }
         if (res.created) {
           accepted += 1;
@@ -358,13 +354,27 @@ export async function commitNormalizedBatch(
       }
     }
 
-    if (rejected === 0) {
-      if (keptLocalMoves.length === 0) recordCommittedPayload(store, accountId, payloadHash);
-      await advanceCursorIfNeeded();
+    for (const page of batch.folder_members ?? []) {
+      await store.applyFolderMembers({
+        account_id: accountId,
+        folder_external_id: page.folder_external_id,
+        part: page.part,
+        item_external_ids: page.item_external_ids,
+        listing: page.listing,
+        last: page.last,
+      });
     }
-    if (keptLocalMoves.length > 0 && opts.dataDir) {
-      await moveKeptLocalOriginals(opts.dataDir, accountId, keptLocalMoves);
-      if (rejected === 0) recordCommittedPayload(store, accountId, payloadHash);
+
+    for (const { itemId, helperRel } of keptLocalPlacements) {
+      const outcome = await store.placeOriginal({ item_id: itemId, helper_rel: helperRel });
+      if (outcome !== 'placed' && outcome !== 'not_wanted') {
+        throw new Error(`Failed to place local original for item ${itemId}`);
+      }
+    }
+
+    if (rejected === 0) {
+      recordCommittedPayload(store, accountId, payloadHash);
+      await advanceCursorIfNeeded();
     }
     if (accepted > 0) opts.onEmit?.();
     return {

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { accountOriginalPath } from '../account-files.ts';
 import { createConnectorHttp } from '../connectors/http.ts';
 import { orderByParent } from '../connectors/ingest.ts';
-import { walkPathUnderDataDir } from '../connectors/local-files.ts';
+import { walkPathUnderDataDir } from '../layout-walk.ts';
 import type { ModelRunResult } from '../contracts/model-provider.ts';
 import type { ItemOriginal, RecordExtractResultInput, ScopedItem } from '../contracts/store.ts';
 import { type OwnedDir, OwnedDirError, openOwnedDir } from '../owned-dir.ts';
@@ -59,7 +59,7 @@ async function resolveExtractFile(
 
   if (original.kind === 'local') {
     const filePath = accountOriginalPath(ctx.dataDir, item.account_id, item.id);
-    const check = await walkPathUnderDataDir(ctx.dataDir, filePath, {
+    const check = walkPathUnderDataDir(ctx.dataDir, filePath, {
       createDirs: false,
       leaf: 'file',
     });

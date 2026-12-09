@@ -8,7 +8,7 @@ import { accountHelperFolder } from '../account-files.ts';
 import type { ConnectorHelperRunResult, SourceDescriptor } from '../contracts/connector.ts';
 import type { Limits } from '../limits.ts';
 import type { Account } from '../types.ts';
-import { walkPathUnderDataDir } from './local-files.ts';
+import { walkPathUnderDataDir } from '../layout-walk.ts';
 
 export interface HelperActionSpec {
   readonly args: readonly string[];
@@ -316,7 +316,7 @@ export function createHelperSupervisor(opts: {
         return;
       }
       const helperDir = accountHelperFolder(opts.dataDir, account.id);
-      const rootCheck = await walkPathUnderDataDir(opts.dataDir, helperDir, {
+      const rootCheck = walkPathUnderDataDir(opts.dataDir, helperDir, {
         createDirs: true,
         leaf: 'dir',
       });
@@ -324,7 +324,7 @@ export function createHelperSupervisor(opts: {
         await stopSlot(account.id, 'stopped');
         throw new Error(rootCheck.failure.message);
       }
-      const handoverCheck = await walkPathUnderDataDir(
+      const handoverCheck = walkPathUnderDataDir(
         opts.dataDir,
         join(helperDir, ...descriptor.local.handover.split('/')),
         { createDirs: false, leaf: 'dir-or-missing' },

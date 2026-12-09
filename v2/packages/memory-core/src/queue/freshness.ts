@@ -37,7 +37,7 @@ export interface SyncRunnerDeps {
   readonly nowMs: () => number;
   readonly onEmit: () => void;
   readonly onSyncStart: (accountId: string) => void;
-  readonly onSyncEnd: (accountId: string, updated: Account | null) => void;
+  readonly onSyncEnd: (accountId: string, updated: Account | null, deferUntilMs?: number) => void;
   readonly signal: AbortSignal;
   readonly dataDir?: string;
   readonly helpers?: HelperTable;
@@ -65,20 +65,33 @@ const makeEntry = (
   ...(error ? { error } : {}),
 });
 
-export function accountNextScheduledMs(
-  account: Account,
+export function nextUtcDayStartMs(nowMs: number): number {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+
+function accountScheduledIntervalMs(
   descriptor: SourceDescriptor | undefined,
+  partId: string,
   limits: Limits,
-): number | null {
-  if (account.status === 'paused' || account.status === 'auth_error') return null;
-  const part = findPart(descriptor, account.part);
+): number {
+  const part = findPart(descriptor, partId);
   const limitName =
     part?.freshness.mode === 'interval'
       ? part.freshness.intervalLimit
       : part?.freshness.mode === 'on_ask'
         ? part.freshness.scheduledIntervalLimit
         : undefined;
-  const interval = limitName ? limits[limitName] : 0;
+  return limitName ? limits[limitName] : 0;
+}
+
+export function accountNextScheduledMs(
+  account: Account,
+  descriptor: SourceDescriptor | undefined,
+  limits: Limits,
+): number | null {
+  if (account.status === 'paused' || account.status === 'auth_error') return null;
+  const interval = accountScheduledIntervalMs(descriptor, account.part, limits);
   if (interval <= 0) return null;
   const due = (account.last_success_at ?? account.last_attempt_at ?? account.created_at) + interval;
   return account.next_attempt_at !== null && account.next_attempt_at > due
@@ -132,6 +145,9 @@ export function runAccountSync(
     return Promise.resolve(makeEntry(account, 'skipped', deps.nowMs()));
   }
   const task = (async (): Promise<SourceFreshnessEntry> => {
+    deps.onSyncStart(account.id);
+    let updated: Account | null = null;
+    let deferUntilMs: number | undefined;
     try {
       if (
         await isDailySpendCapReached(
@@ -142,15 +158,12 @@ export function runAccountSync(
           deps.spendGuard,
         )
       ) {
-        return makeEntry(account, 'cap_reached', deps.nowMs());
+        const now = deps.nowMs();
+        const nextDay = nextUtcDayStartMs(now);
+        const interval = accountScheduledIntervalMs(descriptor, account.part, deps.limits);
+        deferUntilMs = interval > 0 ? Math.min(nextDay, now + interval) : nextDay;
+        return makeEntry(account, 'cap_reached', now);
       }
-    } catch {
-      const fail = await recordSyncFailure(deps, account, 'transient', 0);
-      return fail.entry;
-    }
-    deps.onSyncStart(account.id);
-    let updated: Account | null = null;
-    try {
       const ctx = createConnectorContext({
         store: deps.store,
         account,
@@ -205,7 +218,7 @@ export function runAccountSync(
       updated = fail.updated;
       return fail.entry;
     } finally {
-      deps.onSyncEnd(account.id, updated);
+      deps.onSyncEnd(account.id, updated, deferUntilMs);
     }
   })();
   return deps.trackSync(task);
