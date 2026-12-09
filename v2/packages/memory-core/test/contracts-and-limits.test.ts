@@ -83,6 +83,7 @@ import {
   type Store,
   type StoreDeps,
   type StoreFtsHit,
+  type StoreJournalState,
   type StoreVectorHit,
   type StoreVectorQuery,
   type StoreVectorResult,
@@ -429,7 +430,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
-    expect(STORE_CONTRACT_METHODS).toHaveLength(50);
+    expect(STORE_CONTRACT_METHODS).toHaveLength(51);
     expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
@@ -827,6 +828,21 @@ describe('L0 memory-core contracts, types, and limits', () => {
 
     expect(kinds).toEqual(['folder', 'person']);
     expect(resolveNamesRef).toBeUndefined();
+  });
+
+  test('Amendment 16: StoreJournalState, Store.settleJournal, and QueueStatus.journal_clear_owed_since', () => {
+    const clean: StoreJournalState = { clear_owed_since: null };
+    const owed: StoreJournalState = { clear_owed_since: Date.UTC(2026, 11, 9, 0, 21) };
+    type SettleReturn =
+      ReturnType<Store['settleJournal']> extends Promise<StoreJournalState> ? true : never;
+    const settleReturnOk: SettleReturn = true;
+    const owedField: QueueStatus['journal_clear_owed_since'] = owed.clear_owed_since;
+    const nullField: QueueStatus['journal_clear_owed_since'] = clean.clear_owed_since;
+
+    expect(settleReturnOk).toBe(true);
+    expect(owedField).toBe(Date.UTC(2026, 11, 9, 0, 21));
+    expect(nullField).toBeNull();
+    expect(STORE_CONTRACT_METHODS).toContain('settleJournal');
   });
 });
 
