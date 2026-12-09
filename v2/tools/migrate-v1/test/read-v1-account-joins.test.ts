@@ -161,9 +161,11 @@ const cases = {
       ],
     });
   },
+  // v1-archive: src/workers/classification/tier-ledger.ts:6828.
   tier_write_intents: ({ primary }: Fixture) => {
     writeV1Ledger(`${primary}.tier-ledger.sqlite`, {
-      tier_write_intents: [{ ...keyed(second), kind: 'secret', created_at: TIMESTAMP }],
+      // v1-archive: src/workers/classification/tier-ledger.ts:6828.
+      tier_write_intents: [{ ...keyed(second), kind: 'secret', written_at: TIMESTAMP }],
     });
   },
   sniffer_verdicts: ({ primary }: Fixture) => {

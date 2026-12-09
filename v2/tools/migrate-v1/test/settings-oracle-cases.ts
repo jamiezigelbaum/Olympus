@@ -1,3 +1,4 @@
+import { V1_WA_SOURCE } from '../../../proving-ground/archive/v1-names.ts';
 import { TIMESTAMP } from './reader-door-fixtures.ts';
 import { fileScopeApproval, settingsFixtures } from './settings-writer-fixtures.ts';
 import {
@@ -31,7 +32,7 @@ const providers = {
   [TELEGRAM]: 'telegram',
   'google_drive.docs': 'google_drive',
   'evernote.notes': 'evernote',
-  'whatsapp.personal.messages': 'whatsapp',
+  [V1_WA_SOURCE]: 'whatsapp',
 };
 type Source = keyof typeof providers;
 
@@ -123,7 +124,7 @@ for (const [kind, source_id, selector] of [
   ['label', GMAIL, { key: LABEL, value: 'Demo label' }],
   ['sender', GMAIL, { value: '@synthetic.example' }],
   ['chat', TELEGRAM, { key: CHAT }],
-  ['chat', 'whatsapp.personal.messages', { key: CHAT }],
+  ['chat', V1_WA_SOURCE, { key: CHAT }],
 ] as const) {
   add(
     'privacy_profile',

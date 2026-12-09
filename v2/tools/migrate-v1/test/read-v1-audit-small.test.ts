@@ -368,7 +368,8 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
         writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
         writeV1Ledger(`${stem}.tier-ledger.sqlite`, {
           tier_items: [ledgerRow(subject)],
-          tier_write_intents: [{ ...keyed(subject), kind: 'secret', created_at: TIMESTAMP }],
+          // v1-archive: src/workers/classification/tier-ledger.ts:6828.
+          tier_write_intents: [{ ...keyed(subject), kind: 'secret', written_at: TIMESTAMP }],
         });
       },
       LEVEL_SECRET,

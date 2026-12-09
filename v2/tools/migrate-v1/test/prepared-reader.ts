@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   cpSync,
   mkdirSync,
@@ -77,4 +79,28 @@ export function prepareReader(
   `,
   );
   return { entry, changedCommonPageSize, changedBatchBytes };
+}
+
+// Use the same static entrypoint pattern as the page and schema probes.
+export function runReaderProbe<Name extends keyof typeof import('./reader-assertion-probe.ts')>(
+  dir: string,
+  assertion: Name,
+  ...args: Parameters<typeof import('./reader-assertion-probe.ts')[Name]> extends [
+    unknown,
+    ...infer Args,
+  ]
+    ? Args
+    : never
+) {
+  const script = join(dir, 'assert.ts');
+  const helper = JSON.stringify(new URL('./reader-assertion-probe.ts', import.meta.url).href);
+  writeFileSync(
+    script,
+    `import { createV1Reader } from './index.ts';
+    import { ${assertion} } from ${helper};
+    ${assertion}(createV1Reader, ...JSON.parse(process.argv[2]));`,
+  );
+  const probe = spawnSync(process.execPath, [script, JSON.stringify(args)], { encoding: 'utf8' });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
 }
