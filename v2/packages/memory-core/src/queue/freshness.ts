@@ -209,18 +209,22 @@ function bindDoors<T extends object>(handle: T, scope: UnitScope): T {
   return Object.freeze(bound) as T;
 }
 
-function makeAccountConnectorContext(
+async function withAccountContext<T>(
   deps: SyncRunnerDeps,
   account: Account,
   descriptor: SourceDescriptor,
   part: SourcePartDescriptor,
-  scope: UnitScope,
-): ConnectorContext {
+  parentSignal: AbortSignal,
+  fn: (ctx: ConnectorContext) => Promise<T>,
+  pending = false,
+): Promise<T> {
+  const scope = createUnitScope(parentSignal);
   const raw = createConnectorContext({
     store: deps.store,
     account,
     descriptor,
     part,
+    pending,
     credentialStore: deps.credentialStore,
     limits: deps.limits,
     signal: scope.signal,
@@ -237,19 +241,7 @@ function makeAccountConnectorContext(
       deps.helperSupervisor?.trackDetached(child);
     },
   });
-  return bindDoors(raw, scope);
-}
-
-async function withAccountContext<T>(
-  deps: SyncRunnerDeps,
-  account: Account,
-  descriptor: SourceDescriptor,
-  part: SourcePartDescriptor,
-  parentSignal: AbortSignal,
-  fn: (ctx: ConnectorContext) => Promise<T>,
-): Promise<T> {
-  const scope = createUnitScope(parentSignal);
-  const ctx = makeAccountConnectorContext(deps, account, descriptor, part, scope);
+  const ctx = bindDoors(raw, scope);
   try {
     return await fn(ctx);
   } finally {
@@ -277,6 +269,68 @@ export async function runWithConnector<T>(
       if (signal.aborted) throw new Error('Queue is stopping or stopped');
       return withAccountContext(deps, latest, descriptor, part, signal, (ctx) =>
         fn(connector, ctx),
+      );
+    });
+  });
+  if (!admitted) throw new Error('Queue is stopping or stopped');
+  return admitted;
+}
+
+export async function runWithPendingConnector<T>(
+  deps: SyncRunnerDeps,
+  source: string,
+  partId: string,
+  pendingAccountId: string,
+  fn: (connector: Connector, ctx: ConnectorContext) => Promise<T>,
+): Promise<T> {
+  const admitted = deps.admit(async (signal) => {
+    if (await deps.store.getAccount(pendingAccountId)) {
+      throw new Error(`Account already exists: ${pendingAccountId}`);
+    }
+    if (!pendingAccountId || pendingAccountId.trim() === '') {
+      throw new Error('Pending account id is required');
+    }
+    const descriptor = deps.connectorRegistry.find(source);
+    const part = descriptor?.parts.find((p) => p.partId === partId);
+    const connector = deps.connectorsBySource.get(source);
+    if (!connector || !descriptor || !part) {
+      throw new Error(`No connector registered for source: ${source}`);
+    }
+    if (descriptor.auth.kind !== 'custom_session') {
+      throw new Error(`Pending connector requires custom_session auth: ${source}`);
+    }
+    return deps.withAccountHold(pendingAccountId, async () => {
+      if (signal.aborted) throw new Error('Queue is stopping or stopped');
+      if (await deps.store.getAccount(pendingAccountId)) {
+        throw new Error(`Account already exists: ${pendingAccountId}`);
+      }
+      if (signal.aborted) throw new Error('Queue is stopping or stopped');
+      const now = deps.nowMs();
+      const account: Account = {
+        id: pendingAccountId,
+        source,
+        part: part.partId,
+        external_account_id: '',
+        display_name: '',
+        status: 'paused',
+        cursor_json: '{}',
+        config_json: '{}',
+        last_success_at: null,
+        last_attempt_at: null,
+        next_attempt_at: null,
+        consecutive_failures: 0,
+        last_error: null,
+        created_at: now,
+        updated_at: now,
+      };
+      return withAccountContext(
+        deps,
+        account,
+        descriptor,
+        part,
+        signal,
+        (ctx) => fn(connector, ctx),
+        true,
       );
     });
   });

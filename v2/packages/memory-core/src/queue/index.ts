@@ -30,6 +30,7 @@ import {
   runAccountSync,
   runFreshnessRequest,
   runWithConnector,
+  runWithPendingConnector,
   type SyncRunnerDeps,
 } from './freshness.ts';
 import { runPrepareStage, sweepExtractWorkDir } from './prepare.ts';
@@ -392,6 +393,9 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     requestFreshness: (filter, options) => runFreshnessRequest(syncDeps(), filter, options),
 
     withConnector: (accountId, fn) => runWithConnector(syncDeps(), accountId, fn),
+
+    withPendingConnector: (source, part, pendingAccountId, fn) =>
+      runWithPendingConnector(syncDeps(), source, part, pendingAccountId, fn),
 
     async status() {
       const now = nowMs();
