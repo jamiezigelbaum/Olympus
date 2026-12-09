@@ -65,11 +65,7 @@ export interface ReadScope {
 const MINTED_READ_SCOPES = new WeakSet<object>();
 
 function isReadableLevel(level: unknown): level is ReadableLevel {
-  return (
-    level === LEVEL_PRIVATE ||
-    level === LEVEL_SECURE ||
-    level === LEVEL_RESERVED_LOCAL
-  );
+  return level === LEVEL_PRIVATE || level === LEVEL_SECURE || level === LEVEL_RESERVED_LOCAL;
 }
 
 /**
@@ -226,14 +222,7 @@ export interface PeopleExclusion {
   readonly created_at: number;
 }
 
-export type MediaKind =
-  | 'text'
-  | 'audio'
-  | 'image'
-  | 'document'
-  | 'bookmark'
-  | 'email'
-  | 'video';
+export type MediaKind = 'text' | 'audio' | 'image' | 'document' | 'bookmark' | 'email' | 'video';
 
 export type MessageKind = 'message' | 'reaction' | 'edit' | 'system';
 export type ItemStatus = 'live' | 'superseded' | 'deleted';
@@ -386,14 +375,7 @@ export interface Change {
   readonly created_at: number;
 }
 
-export type SpendingJob =
-  | 'sync'
-  | 'sort'
-  | 'answer'
-  | 'embed'
-  | 'rerank'
-  | 'transcribe'
-  | 'see';
+export type SpendingJob = 'sync' | 'sort' | 'answer' | 'embed' | 'rerank' | 'transcribe' | 'see';
 
 export interface Spending {
   readonly id: string;

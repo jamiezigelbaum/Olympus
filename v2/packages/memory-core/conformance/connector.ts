@@ -178,8 +178,7 @@ export async function verifyConnectorFollowsChangedLimit(
 
   const limitName: LimitName = limitsScript?.limitName ?? 'CONNECTOR_OVERLAP_STOP_ITEMS';
   const defaultValue = DEFAULT_LIMITS[limitName];
-  const overrideValue =
-    limitsScript?.overrideValue ?? (defaultValue > 1 ? 1 : defaultValue + 1);
+  const overrideValue = limitsScript?.overrideValue ?? (defaultValue > 1 ? 1 : defaultValue + 1);
   expect(overrideValue).not.toBe(defaultValue);
 
   const changedLimits: Limits = Object.freeze({

@@ -26,7 +26,6 @@ import type {
 import type { ModelRouter } from './model-provider.ts';
 import type { Queue } from './queue.ts';
 import type { Store } from './store.ts';
-import type { VectorIndex } from './vector-index.ts';
 
 export interface VerbCallOptions {
   readonly signal?: AbortSignal;
@@ -61,7 +60,6 @@ export interface Verbs {
  */
 export interface VerbsDeps {
   readonly store: Store;
-  readonly vectorIndex: VectorIndex;
   readonly models: ModelRouter;
   readonly limits: Limits;
   /** Optional connector registry for validating `ItemFilter.source` (R34). */

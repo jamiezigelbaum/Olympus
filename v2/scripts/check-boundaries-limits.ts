@@ -7,11 +7,7 @@
 //   deps/options/parameter type with `limits?:` (or `limits: Limits | undefined`), fails.
 
 import ts from 'typescript';
-import {
-  lineOf,
-  resolveImportRelativeToV2,
-  staticStringValue,
-} from './check-boundaries-ast.ts';
+import { lineOf, resolveImportRelativeToV2, staticStringValue } from './check-boundaries-ast.ts';
 
 export interface DefaultLimitsHit {
   readonly line: number;
@@ -101,7 +97,11 @@ function isOptionalLimitsUnion(typeNode: ts.TypeNode | undefined): boolean {
     while (ts.isParenthesizedTypeNode(p)) p = p.type;
     if (p.kind === ts.SyntaxKind.UndefinedKeyword || p.kind === ts.SyntaxKind.NullKeyword) {
       hasUndefined = true;
-    } else if (ts.isTypeReferenceNode(p) && ts.isIdentifier(p.typeName) && p.typeName.text === 'Limits') {
+    } else if (
+      ts.isTypeReferenceNode(p) &&
+      ts.isIdentifier(p.typeName) &&
+      p.typeName.text === 'Limits'
+    ) {
       hasLimitsRef = true;
     }
   }
