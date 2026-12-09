@@ -156,6 +156,8 @@ export const DEFAULT_LIMITS = {
   HELPER_COMMAND_STALL_MS: 60_000,
   // 73. The opening of the text on a list card, and the cut around a match on a search hit (L0 Amendment 26)
   SNIPPET_MAX_CHARS: 200,
+  // 74. Rows of vectors read by one statement of a search by meaning (L0 Amendment 28)
+  VECTOR_SCAN_PAGE_ROWS: 2_048,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;
