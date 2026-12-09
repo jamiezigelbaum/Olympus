@@ -44,6 +44,10 @@ func l7Write(t *testing.T, path string, body []byte) {
 
 func l7MainDeps() bridgeDeps {
 	scenario := os.Getenv(l7FixtureEnv)
+	if name, ok := strings.CutPrefix(scenario, "eighth-"); ok {
+		seventhObserveCalls = true
+		return eighthDeps(name)
+	}
 	if strings.HasPrefix(scenario, "seventh-") {
 		seventhObserveCalls = true
 		return seventhDeps(strings.TrimPrefix(scenario, "seventh-"))
@@ -140,6 +144,9 @@ func l7BridgeChild(t *testing.T, binary, state, mode, scenario, action, point st
 	}
 	if strings.HasPrefix(scenario, "seventh-scope-") {
 		scope = "kind:community"
+	}
+	if scenario == "eighth-scope-error" {
+		scope = removalChat.String() + ",kind:community"
 	}
 	cmd.Env = append(os.Environ(),
 		stateDirEnv+"="+state, allowedChatsEnv+"="+scope,

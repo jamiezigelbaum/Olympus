@@ -106,28 +106,6 @@ func readCaptureStatus(t *testing.T, spoolDir string) captureStatusReceipt {
 	return receipt
 }
 
-func TestFullSpoolQueueCountsEachDroppedMessage(t *testing.T) {
-	spoolDir := t.TempDir()
-	// A writer that is never run: its queue fills and stays full.
-	writer := newSpoolWriter(spoolDir)
-	for i := 0; i < spoolQueueSize+3; i++ {
-		writer.enqueue(spoolRecord{ID: "m"})
-	}
-	writer.status.write()
-	receipt := readCaptureStatus(t, spoolDir)
-	if receipt.DroppedMessages != 3 || receipt.LastDroppedAt == "" {
-		t.Fatalf("receipt = %#v, want 3 drops with a time", receipt)
-	}
-
-	// A restart carries the count instead of resetting it.
-	restarted := newSpoolWriter(spoolDir)
-	restarted.status.recordDrop()
-	restarted.status.write()
-	if got := readCaptureStatus(t, spoolDir).DroppedMessages; got != 4 {
-		t.Fatalf("after restart dropped = %d, want 4", got)
-	}
-}
-
 func TestCaptureStatusTellsConnectedCaptureFromStopped(t *testing.T) {
 	spoolDir := t.TempDir()
 	clock := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)

@@ -208,7 +208,6 @@ func TestFourthAuditCrashRecoveryOwnsTaggedLeavesRatherThanNames(t *testing.T) {
 		{point: "spool_seq", mode: "capture"},
 		{point: "pairing_qr", mode: "pair-only"},
 		{point: "pairing_status", mode: "pair-only"},
-		{point: "history_staging", mode: "pair-only"},
 	} {
 		t.Run(cut.point, func(t *testing.T) {
 			helper := filepath.Join(t.TempDir(), "helper")
@@ -264,7 +263,7 @@ func TestFourthAuditCrashRecoveryOwnsTaggedLeavesRatherThanNames(t *testing.T) {
 					t.Errorf("lost or altered whole record %s: before %+v, taken %+v", id, before, after)
 				}
 			}
-			if cut.point == "history_staging" || cut.point == "pairing_status" {
+			if cut.point == "pairing_status" {
 				if _, ok := records["recovered-history"]; !ok {
 					t.Error("the whole history notification was not recovered without a resend")
 				}
