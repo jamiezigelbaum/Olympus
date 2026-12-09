@@ -49,6 +49,8 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   addPeopleExclusion: true,
   listPeopleExclusions: true,
   // Owner rules
+  applyOwnerRuleChange: true,
+  checkOwnerRuleChange: true,
   upsertOwnerRule: true,
   deleteOwnerRule: true,
   undoOwnerRuleChange: true,
