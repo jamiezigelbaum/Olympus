@@ -13,13 +13,16 @@ type HookFn = () => void | Promise<void>;
 type TestFn = () => void | Promise<void>;
 type SuiteFn = () => void;
 
+// `timeoutMs` (Amendment 56): a test's or hook's own limit in milliseconds, handed to the runner;
+// absent, the runner's default stands. Audit rule 14: above the default only where the time is the
+// work itself (a compile, a child process, a generated matrix), with a comment naming it.
 interface RunnerAdapter {
   describe: (name: string, fn: SuiteFn) => void;
-  test: (name: string, fn: TestFn) => void;
-  beforeAll: (fn: HookFn) => void;
-  afterAll: (fn: HookFn) => void;
-  beforeEach: (fn: HookFn) => void;
-  afterEach: (fn: HookFn) => void;
+  test: (name: string, fn: TestFn, timeoutMs?: number) => void;
+  beforeAll: (fn: HookFn, timeoutMs?: number) => void;
+  afterAll: (fn: HookFn, timeoutMs?: number) => void;
+  beforeEach: (fn: HookFn, timeoutMs?: number) => void;
+  afterEach: (fn: HookFn, timeoutMs?: number) => void;
 }
 
 const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
@@ -45,19 +48,19 @@ async function loadRunner(): Promise<RunnerAdapter> {
     const specifier = 'bun:test';
     const bunTest = (await import(specifier)) as {
       describe: (name: string, fn: SuiteFn) => void;
-      test: (name: string, fn: TestFn) => void;
-      beforeAll: (fn: HookFn) => void;
-      afterAll: (fn: HookFn) => void;
-      beforeEach: (fn: HookFn) => void;
-      afterEach: (fn: HookFn) => void;
+      test: (name: string, fn: TestFn, timeoutMs?: number) => void;
+      beforeAll: (fn: HookFn, timeoutMs?: number) => void;
+      afterAll: (fn: HookFn, timeoutMs?: number) => void;
+      beforeEach: (fn: HookFn, timeoutMs?: number) => void;
+      afterEach: (fn: HookFn, timeoutMs?: number) => void;
     };
     return {
       describe: (name, fn) => bunTest.describe(name, fn),
-      test: (name, fn) => bunTest.test(name, () => fn()),
-      beforeAll: (fn) => bunTest.beforeAll(() => fn()),
-      afterAll: (fn) => bunTest.afterAll(() => fn()),
-      beforeEach: (fn) => bunTest.beforeEach(() => fn()),
-      afterEach: (fn) => bunTest.afterEach(() => fn()),
+      test: (name, fn, timeoutMs) => bunTest.test(name, () => fn(), timeoutMs),
+      beforeAll: (fn, timeoutMs) => bunTest.beforeAll(() => fn(), timeoutMs),
+      afterAll: (fn, timeoutMs) => bunTest.afterAll(() => fn(), timeoutMs),
+      beforeEach: (fn, timeoutMs) => bunTest.beforeEach(() => fn(), timeoutMs),
+      afterEach: (fn, timeoutMs) => bunTest.afterEach(() => fn(), timeoutMs),
     };
   }
 

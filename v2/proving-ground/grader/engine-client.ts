@@ -1,7 +1,3 @@
-/**
- * Sole HTTP client for the Olympus 2.0 engine `/v1` API. Uses frozen types,
- * one TurnContext table (no session-name prefixes), and Wall 1 reply decoding.
- */
 import { createHash } from 'node:crypto';
 import type {
   ApprovalChannel,
@@ -137,8 +133,8 @@ export class EngineClient {
   private readonly base: string;
   private readonly token: string;
   private readonly secureToken: string | null;
-  private pollIntervalMs: number | undefined;
-  private pollMaxAttempts: number | undefined;
+  private readonly pollIntervalMs: number | undefined;
+  private readonly pollMaxAttempts: number | undefined;
 
   constructor(opts: {
     baseUrl: string;
@@ -160,11 +156,6 @@ export class EngineClient {
     this.pollMaxAttempts = opts.pollMaxAttempts;
   }
 
-  configurePolling(pollMaxAttempts: number, pollIntervalMs: number): void {
-    this.pollMaxAttempts = pollMaxAttempts;
-    this.pollIntervalMs = pollIntervalMs;
-  }
-
   private async req<T>(
     method: 'GET' | 'POST',
     path: string,
@@ -183,21 +174,15 @@ export class EngineClient {
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
-    if (allow403 && res.status === 403) {
-      // number-ok: HTTP 403
-      const j = (await res.json()) as unknown;
-      const err = validateReplyByRoute(path, j, true);
-      if (err) throw new ReplySchemaError(path, err);
-      return {
-        data: { status: 'denied', error: (j as ApiErrorResponse).error },
-        elapsedMs: nowMs() - t0,
-      };
-    }
-    if (!res.ok) throw new EngineHttpError(res.status, path);
+    const is403 = allow403 && res.status === 403; // number-ok: HTTP 403
+    if (!is403 && !res.ok) throw new EngineHttpError(res.status, path);
     const j = (await res.json()) as unknown;
-    const err = validateReplyByRoute(path, j, false);
+    const err = validateReplyByRoute(path, j, is403);
     if (err) throw new ReplySchemaError(path, err);
-    return { data: j as T, elapsedMs: nowMs() - t0 };
+    return {
+      data: is403 ? { status: 'denied', error: (j as ApiErrorResponse).error } : (j as T),
+      elapsedMs: nowMs() - t0,
+    };
   }
 
   health() {
