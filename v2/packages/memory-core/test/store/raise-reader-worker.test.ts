@@ -1,10 +1,13 @@
 // Holds L1 fix 1 §1.7 / M0-11 / R40: a 50,000-of-230,000 raise overlaps real reads in another Bun thread.
-// Run with bun test --timeout 180000 for seeding through the single-item Store write path.
+// Run with bun test --timeout 180000 to allow for the full-size fixture.
 import { strict as assert } from 'node:assert';
 import { once } from 'node:events';
+import { join } from 'node:path';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
+import type { Store } from '../../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
+import { openDatabase } from '../../src/store/driver.ts';
 import { openStore } from '../../src/store/index.ts';
 import { LEVEL_PRIVATE, LEVEL_SECURE, createPrivateReadScope } from '../../src/types.ts';
 
@@ -12,6 +15,66 @@ const total = 230_000;
 const targets = 50_000;
 const RAISING = 1;
 const DONE = 2;
+
+async function seed(store: Store, dir: string, accountId: string, folderId: string) {
+  const source = 'synthetic-scale';
+  async function sample(index: number, body: string | null, folderIds: string[]) {
+    const key = `scale-${index}`;
+    return store.importSettledItem({
+      account_id: accountId,
+      source,
+      external_id: key,
+      media_kind: 'text',
+      body_text: body,
+      body_hash: key,
+      saved_at: 1_000 + index,
+      extract_status: body === null ? 'skipped' : 'ready',
+      folder_ids: folderIds,
+      settled_tier: LEVEL_PRIVATE,
+      settled_tier_source: 'judge',
+      screened_hash: key,
+    });
+  }
+  const target = await sample(0, 'Target sample', [folderId]);
+  const untouched = await sample(targets, null, []);
+
+  // The Store API imports one item per commit. Use its SQLite driver to batch
+  // only the scale fixture, with the schema and triggers installed by openStore.
+  const db = await openDatabase(join(dir, 'olympus.db'), { limits: DEFAULT_LIMITS });
+  try {
+    const item = db.prepare(
+      `INSERT INTO items
+         (id, account_id, source, external_id, media_kind, body_hash, saved_at, updated_at,
+          tier, tier_source, screened_hash, extract_status)
+       VALUES (?, ?, ?, ?, 'text', ?, ?, ?, ?, 'judge', ?, 'skipped')`,
+    );
+    const verdict = db.prepare(
+      `INSERT INTO item_judge_verdicts
+         (item_id, judged_hash, level, judge_version, tier_model, judged_at)
+       VALUES (?, ?, ?, '', '', ?)`,
+    );
+    const membership = db.prepare(
+      'INSERT INTO item_folders (item_id, folder_id, added_at) VALUES (?, ?, ?)',
+    );
+    const batchSize = 1_000;
+    const now = Date.now();
+    for (let start = 1; start < total; start += batchSize) {
+      const end = Math.min(start + batchSize, total);
+      db.transaction(() => {
+        for (let index = start; index < end; index++) {
+          if (index === targets) continue;
+          const key = `scale-${index}`;
+          item.run(key, accountId, source, key, key, 1_000 + index, now, LEVEL_PRIVATE, key);
+          verdict.run(key, key, LEVEL_PRIVATE, now);
+          if (index < targets) membership.run(key, folderId, now);
+        }
+      })();
+    }
+  } finally {
+    db.close();
+  }
+  return { targetId: target.item_id, untouchedId: untouched.item_id };
+}
 
 interface ReaderInput {
   dir: string;
@@ -90,27 +153,7 @@ if (!isMainThread) {
           name: 'Target folder',
         });
         const seedStart = performance.now();
-        let targetId = '';
-        let untouchedId = '';
-        for (let index = 0; index < total; index++) {
-          const key = `scale-${index}`;
-          const item = await store.importSettledItem({
-            account_id: account.id,
-            source: 'synthetic-scale',
-            external_id: key,
-            media_kind: 'text',
-            body_text: index === 0 ? 'Target sample' : null,
-            body_hash: key,
-            saved_at: 1_000 + index,
-            extract_status: index === 0 ? 'ready' : 'skipped',
-            folder_ids: index < targets ? [folder.id] : [],
-            settled_tier: LEVEL_PRIVATE,
-            settled_tier_source: 'judge',
-            screened_hash: key,
-          });
-          if (index === 0) targetId = item.item_id;
-          if (index === targets) untouchedId = item.item_id;
-        }
+        const { targetId, untouchedId } = await seed(store, dir, account.id, folder.id);
         const seedMs = performance.now() - seedStart;
         const scope = createPrivateReadScope('raise-main');
         assert.equal((await store.countItems(scope, {})).exact_count, total);
