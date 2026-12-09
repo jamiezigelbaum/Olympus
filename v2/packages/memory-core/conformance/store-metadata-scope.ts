@@ -177,11 +177,12 @@ const METADATA_METHOD_SPECS: Record<ScopedStoreMethodName, MetadataMethodSpec> =
 
   getChunksForItem: {
     async verify({ store, fx, meta, priv }) {
+      const chunkWindow = { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT };
       let sawPrivateChunks = false;
       for (const itemId of fx.chunkedItemIds) {
         const [rMeta, rPriv] = await Promise.all([
-          store.getChunksForItem(meta, itemId),
-          store.getChunksForItem(priv, itemId),
+          store.getChunksForItem(meta, itemId, chunkWindow),
+          store.getChunksForItem(priv, itemId, chunkWindow),
         ]);
         assertNoContentMarkers(rMeta, fx.allContentMarkers, `getChunksForItem(${itemId})`);
         expect(rMeta).toEqual([]);
@@ -189,7 +190,8 @@ const METADATA_METHOD_SPECS: Record<ScopedStoreMethodName, MetadataMethodSpec> =
       }
       expect(sawPrivateChunks).toBe(true);
     },
-    callWithForged: (store, forged, fx) => store.getChunksForItem(forged, fx.privDocId),
+    callWithForged: (store, forged, fx) =>
+      store.getChunksForItem(forged, fx.privDocId, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT }),
   },
 
   searchFts: {
@@ -317,9 +319,10 @@ const METADATA_METHOD_SPECS: Record<ScopedStoreMethodName, MetadataMethodSpec> =
   getReplyEdges: {
     async verify({ store, fx, meta, priv }) {
       const edgeIds = [fx.convMixedPrivId, fx.convPrivReplyId];
+      const perItem = DEFAULT_LIMITS.READ_MAX_ITEMS;
       const [rMeta, rPriv] = await Promise.all([
-        store.getReplyEdges(meta, edgeIds),
-        store.getReplyEdges(priv, edgeIds),
+        store.getReplyEdges(meta, edgeIds, perItem),
+        store.getReplyEdges(priv, edgeIds, perItem),
       ]);
       assertNoContentMarkers(rMeta, fx.allContentMarkers, 'getReplyEdges');
       expect(rPriv.some((e) => !e.content_withheld)).toBe(true);
@@ -329,7 +332,8 @@ const METADATA_METHOD_SPECS: Record<ScopedStoreMethodName, MetadataMethodSpec> =
         rPriv.map((e) => ({ ...e, content_withheld: true })),
       );
     },
-    callWithForged: (store, forged, fx) => store.getReplyEdges(forged, [fx.convPrivReplyId]),
+    callWithForged: (store, forged, fx) =>
+      store.getReplyEdges(forged, [fx.convPrivReplyId], DEFAULT_LIMITS.READ_MAX_ITEMS),
   },
 
   getItemAttachments: {

@@ -362,6 +362,15 @@ export interface StoreListFoldersResult {
   readonly next_cursor: string | null;
 }
 
+/** Window and bound for `Store.getChunksForItem` (L0 Amendment 30). */
+export interface StoreChunkWindow {
+  /** Only chunks that end after this position. Default 0. */
+  readonly from_char?: number;
+  /** Only chunks that start before this position. Default: no upper end. */
+  readonly to_char?: number;
+  readonly limit: number;
+}
+
 export interface StoreTitleQuery {
   readonly query: string;
   readonly filter?: ItemFilter;

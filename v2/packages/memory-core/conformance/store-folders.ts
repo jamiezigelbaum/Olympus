@@ -158,7 +158,9 @@ export function registerStoreFoldersConformance(helpers: StoreCoreHelpers): void
           );
 
           // Never chunked and never queued for extract or embed.
-          const chunks = await store.getChunksForItem(elevatedScope, file.item_id);
+          const chunks = await store.getChunksForItem(elevatedScope, file.item_id, {
+            limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+          });
           expect(chunks).toHaveLength(0);
 
           const nowMs = Date.UTC(2026, 6, 11);

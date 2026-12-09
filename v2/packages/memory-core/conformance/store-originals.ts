@@ -163,7 +163,9 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
             origPath,
           );
           assertNoOriginalKeyOrPath(
-            await store.getChunksForItem(scope, writeRes.item_id),
+            await store.getChunksForItem(scope, writeRes.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
             origPath,
           );
           assertNoOriginalKeyOrPath(
@@ -704,7 +706,11 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
 
         for (const scope of [privateScope, elevatedScope]) {
           expect(await store.getItem(scope, item.item_id)).toBeNull();
-          expect(await store.getChunksForItem(scope, item.item_id)).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(scope, item.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const fts = await store.searchFts(scope, {
             query: lateToken,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,

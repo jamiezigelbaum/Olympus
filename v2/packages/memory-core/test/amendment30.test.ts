@@ -15,6 +15,8 @@ import {
   type Item,
   type ReadScope,
   type ScopedItem,
+  type Store,
+  type StoreChunkWindow,
 } from '../src/index.ts';
 
 describe('L0 Amendment 30 contracts', () => {
@@ -102,5 +104,20 @@ describe('L0 Amendment 30 contracts', () => {
       expect(isMintedReadScope(forged)).toBe(false);
       expect(() => assertMintedReadScope(forged)).toThrow('Unminted');
     }
+  });
+
+  test('Commit 2 (part C): StoreChunkWindow, bounded getChunksForItem, and perItem on getReplyEdges', () => {
+    const winFull: StoreChunkWindow = { from_char: 100, to_char: 300, limit: 20 };
+    const winMin: StoreChunkWindow = { limit: 10 };
+    expect(winFull.limit).toBe(20);
+    expect(winMin.from_char).toBeUndefined();
+    expect(winMin.to_char).toBeUndefined();
+
+    type ChunksParams = Parameters<Store['getChunksForItem']>;
+    type ChunksWindowOk = ChunksParams extends [ReadScope, string, StoreChunkWindow] ? true : never;
+    type EdgesParams = Parameters<Store['getReplyEdges']>;
+    type EdgesPerItemOk = EdgesParams extends [ReadScope, readonly string[], number] ? true : never;
+    const checks: readonly [ChunksWindowOk, EdgesPerItemOk] = [true, true];
+    expect(checks.every(Boolean)).toBe(true);
   });
 });

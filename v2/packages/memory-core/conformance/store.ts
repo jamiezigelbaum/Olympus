@@ -18,6 +18,7 @@ import { LEVEL_PRIVATE, LEVEL_SECURE } from '../src/types.ts';
 import { registerStoreActiveIndexConformance } from './store-active-index.ts';
 import { registerStoreAliasesConformance } from './store-aliases.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
+import { registerStoreBoundsConformance } from './store-bounds.ts';
 import { registerStoreEditsConformance } from './store-edits-reactions.ts';
 import { registerStoreFoldersConformance } from './store-folders.ts';
 import { registerStoreIdentitiesConformance } from './store-identities.ts';
@@ -318,5 +319,6 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     registerStorePeopleBoundsConformance(shared);
     registerStoreSearchDoorConformance(shared);
     registerStoreMetadataScopeConformance(shared);
+    registerStoreBoundsConformance(shared);
   });
 }
