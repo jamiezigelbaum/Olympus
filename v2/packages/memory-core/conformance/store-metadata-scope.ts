@@ -67,6 +67,22 @@ const METADATA_METHOD_SPECS: Record<ScopedStoreMethodName, MetadataMethodSpec> =
     callWithForged: (store, forged, fx) => store.getItem(forged, fx.privDocId),
   },
 
+  explainItemLevel: {
+    async verify({ store, fx, meta, priv }) {
+      for (const id of fx.allItemIds) {
+        const [rMeta, rPriv, gMeta] = await Promise.all([
+          store.explainItemLevel(meta, id),
+          store.explainItemLevel(priv, id),
+          store.getItem(meta, id),
+        ]);
+        assertNoContentMarkers(rMeta, fx.allContentMarkers, `explainItemLevel(${id})`);
+        expect(rMeta === null).toBe(gMeta === null);
+        expectByteIdentical(rMeta, rPriv);
+      }
+    },
+    callWithForged: (store, forged, fx) => store.explainItemLevel(forged, fx.privDocId),
+  },
+
   getItems: {
     async verify({ store, fx, meta, priv }) {
       const [rMeta, rPriv] = await Promise.all([

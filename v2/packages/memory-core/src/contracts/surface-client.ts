@@ -1,6 +1,7 @@
-// SurfaceClient contract (Plan 4.2, 6, 11.8, R18, R27, R37, freeze review section C).
+// SurfaceClient contract (Plan 4.2, 6, 11.8, R18, R27, R37, freeze review C, Amendments 13, 46).
 // Interfaces only. Implemented by surface adapters (L5a OpenClaw, L5b MCP/CLI, M4 dashboard, M5 relay).
 
+import type { ResolvedLimitEntry } from '../limits.ts';
 import type {
   AnswerInput,
   AnswerResult,
@@ -85,6 +86,16 @@ export interface SurfaceHealth {
   readonly message?: string;
 }
 
+/**
+ * Reply for `GET /v1/limits` (L0 Amendment 46, part 1).
+ * The engine answers from the limits it loaded at step 1 of its startup order; the gate is not
+ * asked; the reply holds limit names and numbers and nothing of the owner's.
+ */
+export interface LimitsResponse {
+  readonly engine_version: string;
+  readonly limits: readonly ResolvedLimitEntry[];
+}
+
 export interface SurfaceManageInput {
   readonly action: string;
   readonly op?: string;
@@ -124,9 +135,12 @@ export type SurfaceApprovalCheck<TManageOp = SurfaceManageInput> =
   | { readonly verb: 'manage'; readonly operation: TManageOp };
 
 /**
- * Surface adapter client interface (Amendment 13 adds `TReadRes` and optional `checkApproval`).
- * A surface that shows approval cards implements `checkApproval`; one that only links to the
- * approval page need not.
+ * Surface adapter client interface (Amendment 13 adds `TReadRes` and optional `checkApproval`;
+ * Amendment 46 adds `limits()` and updates `acknowledgeDirectSend`).
+ * - A surface that shows approval cards implements `checkApproval`; one that only links to the
+ *   approval page need not.
+ * - Status has one door: a surface and the CLI ask `manage` with `{ action: 'status' }` and their
+ *   turn; no surface client calls `GET /v1/status` (L0 Amendment 46, part 2).
  */
 export interface SurfaceClient<
   TManageOp = SurfaceManageInput,
@@ -135,6 +149,12 @@ export interface SurfaceClient<
 > {
   readonly surfaceKind: SurfaceKind;
   health(): Promise<SurfaceHealth>;
+  /**
+   * Reads the install's resolved limits from `GET /v1/limits` (L0 Amendment 46, part 1).
+   * Surfaces build their tool table and read every limit they need from it; setup's check that the
+   * engine answers uses it.
+   */
+  limits(): Promise<LimitsResponse>;
   list(input: ListInput, turn: TurnFacts): Promise<VerbOutcome<ListResult>>;
   /** Returns the client's own read result, so a host surface's client can carry the direct-send hand-off. */
   read(input: ReadInput, turn: TurnFacts): Promise<VerbOutcome<TReadRes>>;
@@ -146,5 +166,13 @@ export interface SurfaceClient<
     turn: TurnFacts,
   ): Promise<ApprovalPromptRef | null>;
   decideApproval(input: SurfaceApprovalDecisionInput): Promise<SurfaceApprovalDecisionResult>;
-  acknowledgeDirectSend?(input: SurfaceDeliveryAckInput): Promise<{ readonly acknowledged: true }>;
+  /**
+   * Acknowledges a direct-send handoff with `POST /v1/delivery/:delivery_id/ack`
+   * (L0 Amendment 46, part 3). The surface sends, acknowledges and gives the model the
+   * acknowledgement's `result`, or, when it cannot acknowledge, the read's reply with the handoff
+   * removed; it composes nothing (Amendment 40 stands).
+   */
+  acknowledgeDirectSend?(
+    input: SurfaceDeliveryAckInput,
+  ): Promise<{ readonly acknowledged: true; readonly result: ReadResult }>;
 }

@@ -291,6 +291,49 @@ export interface ImportSettledItemInput extends UpsertItemInput {
   readonly screened_hash?: string | null;
 }
 
+/**
+ * Why an item has its level (L0 Amendment 48), read in one statement from the store's one resolver.
+ * `rule` is the owner rule the resolver's order picked, or null when no rule decided (`judge`,
+ * `pending`, `secret_screen`). When it is not null, `rule.tier === tier`.
+ */
+export interface ItemLevelReason {
+  readonly item_id: string;
+  readonly status: ItemStatus;
+  readonly tier: Level;
+  readonly tier_source: TierSource;
+  readonly rule: OwnerRule | null;
+  readonly tier_model: string | null;
+  readonly judge_version: string | null;
+}
+
+/** The fields a write names an item by (L0 Amendment 47 part 2). */
+export interface ImportedItemKey {
+  readonly account_id: string;
+  readonly source: string;
+  readonly part?: string;
+  readonly external_id: string;
+}
+
+/**
+ * What the store holds for one imported item, as four booleans and no string but ids
+ * (L0 Amendment 47 part 2).
+ * `text`: the row holds a column an ended row may not hold.
+ * `pieces`: the item has a piece.
+ * `vectors`: a piece of it has a vector, in the table or in the index.
+ * `search_rows`: it has a full-text row or a name row.
+ */
+export interface ImportedItemInspection {
+  readonly item_id: string;
+  readonly tier: Level;
+  readonly status: ItemStatus;
+  readonly holds: {
+    readonly text: boolean;
+    readonly pieces: boolean;
+    readonly vectors: boolean;
+    readonly search_rows: boolean;
+  };
+}
+
 /** Hash-checked chunk replacement so stale queue workers cannot overwrite newer text. */
 export interface ReplaceChunksInput {
   readonly item_id: string;
