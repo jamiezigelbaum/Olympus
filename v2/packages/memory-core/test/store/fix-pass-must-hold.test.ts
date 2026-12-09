@@ -482,7 +482,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
               end_char: `Caption ${token}`.length,
               text: `Caption ${token}`,
               text_hash: 'chh-own',
-              media_sha256: 'sha-vault-photo',
+              media_sha256: 'c'.repeat(64),
               embedding: vecBytes,
               embedding_dim: 4,
               index_version: 'v1',

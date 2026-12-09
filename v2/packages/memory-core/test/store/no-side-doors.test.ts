@@ -2,73 +2,11 @@
 import { strict as assert } from 'node:assert';
 import { test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
-import type { Store, UpsertChunkInput } from '../../src/contracts/store.ts';
+import { STORE_CONTRACT_METHODS } from '../../conformance/no-side-doors.ts';
+import type { UpsertChunkInput } from '../../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openStore } from '../../src/store/index.ts';
 import { LEVEL_SECURE, createElevatedReadScope } from '../../src/types.ts';
-
-// Frozen Store surface. The conformance helper is not present at this revision.
-const storeMethods = {
-  close: true,
-  settleJournal: true,
-  upsertItem: true,
-  recordJudgeVerdict: true,
-  recordExtractResult: true,
-  importSettledItem: true,
-  replaceChunks: true,
-  rescreenItem: true,
-  getItem: true,
-  getItems: true,
-  listItems: true,
-  listConversations: true,
-  listFolders: true,
-  countItems: true,
-  getConversationWindow: true,
-  getChunksForItem: true,
-  searchFts: true,
-  searchTitles: true,
-  countSearchMatches: true,
-  searchVectors: true,
-  searchNames: true,
-  getReplyEdges: true,
-  getItemAttachments: true,
-  getCoverageStats: true,
-  upsertAccount: true,
-  getAccount: true,
-  listAccounts: true,
-  updateAccountHealth: true,
-  upsertConversation: true,
-  upsertFolder: true,
-  upsertPerson: true,
-  upsertIdentity: true,
-  findIdentity: true,
-  joinPeople: true,
-  getPersonWithIdentities: true,
-  findPeopleByQuery: true,
-  ensureOwnerPerson: true,
-  addPeopleExclusion: true,
-  listPeopleExclusions: true,
-  applyOwnerRuleChange: true,
-  checkOwnerRuleChange: true,
-  upsertOwnerRule: true,
-  deleteOwnerRule: true,
-  undoOwnerRuleChange: true,
-  listOwnerRules: true,
-  getActiveIndexVersion: true,
-  setActiveIndexVersion: true,
-  nextPendingWork: true,
-  recordWorkFailure: true,
-  clearWorkFailure: true,
-  listWorkFailures: true,
-  recordChange: true,
-  getChange: true,
-  getLatestUndoableChange: true,
-  markChangeUndone: true,
-  listChanges: true,
-  recordSpending: true,
-  getDailySpending: true,
-  listSpending: true,
-} satisfies Record<keyof Store, true>;
 
 test('the Store exposes exactly the frozen Store methods', async () => {
   await withTempDir('l1-store-surface-', async (dir) => {
@@ -78,8 +16,11 @@ test('the Store exposes exactly the frozen Store methods', async () => {
     });
     try {
       assert.deepEqual(Object.getOwnPropertySymbols(store), []);
-      assert.deepEqual(Object.getOwnPropertyNames(store).sort(), Object.keys(storeMethods).sort());
-      for (const key of Object.keys(storeMethods)) {
+      assert.deepEqual(
+        Object.getOwnPropertyNames(store).sort(),
+        [...STORE_CONTRACT_METHODS].sort(),
+      );
+      for (const key of STORE_CONTRACT_METHODS) {
         const descriptor = Object.getOwnPropertyDescriptor(store, key);
         assert.equal(typeof descriptor?.value, 'function', key);
       }
