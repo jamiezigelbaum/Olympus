@@ -286,7 +286,7 @@ function createSyntheticApprovalSurfaceClient(): SurfaceClient<
         status: 'done',
         hits: [],
         total_matching: 0,
-        facets: { by_source: [], by_year: [], by_person: [] },
+        facets: { by_source: [], by_year: [], by_person: [], by_folder: [] },
         pool_capped: false,
       };
     },
@@ -303,6 +303,7 @@ function createSyntheticApprovalSurfaceClient(): SurfaceClient<
           parked_failure_count: 0,
           unreadable_count: 0,
           partial_extract_count: 0,
+          names_only_count: 0,
           stale_accounts: [],
         },
         model_used: 'synthetic',

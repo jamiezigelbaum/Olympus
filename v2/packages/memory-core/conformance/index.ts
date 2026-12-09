@@ -49,7 +49,12 @@ export type {
   SurfaceClientFactoryOptions,
 } from './surface-client.ts';
 export { runVerbsConformance } from './verbs.ts';
-export type { VerbsFactory, VerbsSeededFixture, VerbsTestHarness } from './verbs.ts';
+export type {
+  VerbsFactory,
+  VerbsFoldersAndNamesOnlyFixture,
+  VerbsSeededFixture,
+  VerbsTestHarness,
+} from './verbs.ts';
 export { runSortStageConformance } from './sort-stage.ts';
 export type { SortStageFactory } from './sort-stage.ts';
 export { runQueueConformance } from './queue.ts';
