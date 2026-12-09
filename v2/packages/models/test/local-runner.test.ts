@@ -1,44 +1,20 @@
-// Local runner tests: downloader, framed stdio helper, single-flight start, child tracking,
+// Local runner tests: framed stdio helper, single-flight start, child tracking,
 // cancel/restart, RAM check, idle shutdown, and llama-server health polling.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { deflateRawSync } from 'node:zlib';
-import { DEFAULT_LIMITS, isModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
-import { describe, expect, test, withTempDir } from '../../../testkit.ts';
+import { DEFAULT_LIMITS, isModelCallError, type Limits } from '@olympus/memory-core';
 import {
-  downloadPinnedArtifact,
-  downloadPinnedRuntimeArtifact,
-  extractPinnedRuntimeArtifact,
-  loadModelsRegistry,
+  createLocalProvider,
   LocalRunnerSupervisor,
-  TRUST_LABELS,
   type DownloadProgressEvent,
-} from '../src/index.ts';
-import {
-  extractEmbedHelperConfig,
-  parseEmbedHelperConfig,
-} from '../src/local-runner/embed-config.ts';
-import { extractZipEntry } from '../src/local-runner/zip.ts';
+} from '@olympus/models';
+import { describe, expect, fail, test, withTempDir } from '../../../testkit.ts';
 import { startFakeModelServer } from './helpers.ts';
-
-function makeLocalSpec(overrides: Partial<ModelSpec> = {}): ModelSpec {
-  return {
-    short_name: 'local-embed-test',
-    provider: 'local',
-    provider_model_id: 'embeddinggemma-2-litert-24d962e',
-    trust_kind: 'local',
-    trust_label: TRUST_LABELS.local,
-    context_window: 2048,
-    capabilities: { image_embed: true },
-    min_ram_gb: 2,
-    quirks: { runner: 'embed-stdio' },
-    ...overrides,
-  };
-}
+import { makeLocalSpec } from './local-runner-test-spec.ts';
 
 function pidsMatchingArg(marker: string): number[] {
   if (process.platform === 'linux') {
@@ -175,7 +151,11 @@ rl.on('line', (raw) => {
 
 async function writeFakeLlamaServerBin(
   dir: string,
-  options: { readonly fileName?: string; readonly exitCode?: number; readonly readyDelayMs?: number } = {},
+  options: {
+    readonly fileName?: string;
+    readonly exitCode?: number;
+    readonly readyDelayMs?: number;
+  } = {},
 ): Promise<string> {
   const scriptPath = join(dir, `${options.fileName ?? 'fake-llama'}.mjs`);
   const binPath = join(dir, options.fileName ?? 'fake-llama');
@@ -204,89 +184,60 @@ if (delay > 0) setTimeout(start, delay);
 else start();
 `;
   await writeFile(scriptPath, script, 'utf8');
-  await writeFile(binPath, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`, 'utf8');
+  await writeFile(
+    binPath,
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`,
+    'utf8',
+  );
   await chmod(binPath, 0o755);
   return binPath;
 }
 
-describe('Local runner downloader', () => {
-  test('downloads, verifies SHA-256, atomically renames, emits progress, resumes via Range, and skips verified cache', async () => {
-    const payload = Buffer.from('synthetic-gguf-weights-payload-0123456789abcdef', 'utf8');
-    const sha256 = createHash('sha256').update(payload).digest('hex');
-    const spec = makeLocalSpec({ short_name: 'local-dl-test' });
-    let hits = 0;
-    const server = await startFakeModelServer((req, res) => {
-      hits += 1;
-      const range = req.headers.range;
-      if (typeof range === 'string' && range.startsWith('bytes=')) {
-        const start = Number(range.slice('bytes='.length).split('-')[0]);
-        const slice = payload.subarray(start);
-        res.writeHead(206, { 'Content-Length': String(slice.length) });
-        res.end(slice);
-        return;
-      }
-      res.writeHead(200, { 'Content-Length': String(payload.length) });
-      res.end(payload);
-    });
-    try {
-      await withTempDir('olympus-dl-', async (dir) => {
-        const events: DownloadProgressEvent[] = [];
-        const artifact = {
-          name: 'weights.bin',
-          url: `${server.baseUrl}/weights.bin`,
-          bytes: payload.length,
-          sha256,
-        };
-
-        const outPath = await downloadPinnedArtifact(artifact, {
-          spec,
-          destDir: dir,
-          limits: DEFAULT_LIMITS,
-          onProgress: (e) => events.push(e),
-        });
-        expect(outPath).toBe(join(dir, 'weights.bin'));
-        expect(existsSync(`${outPath}.part`)).toBe(false);
-        expect((await readFile(outPath)).equals(payload)).toBe(true);
-        expect(events.map((e) => e.status)).toContain('downloading');
-        expect(events.map((e) => e.status)).toContain('verifying');
-        expect(events[events.length - 1]?.status).toBe('verified');
-        expect(hits).toBe(1);
-
-        // Verified cache hit makes zero HTTP requests.
-        await downloadPinnedArtifact(artifact, { spec, destDir: dir, limits: DEFAULT_LIMITS });
-        expect(hits).toBe(1);
-
-        // Resume from partial .part file via Range header.
-        const resumeDir = join(dir, 'resume');
-        await mkdir(resumeDir, { recursive: true });
-        await writeFile(join(dir, 'seed.part'), payload.subarray(0, 12));
-        await rename(join(dir, 'seed.part'), join(resumeDir, 'weights.bin.part'));
-        const resumed = await downloadPinnedArtifact(artifact, {
-          spec,
-          destDir: resumeDir,
-          limits: DEFAULT_LIMITS,
-        });
-        expect((await readFile(resumed)).equals(payload)).toBe(true);
-        expect(server.requests[server.requests.length - 1]?.headers.range).toBe('bytes=12-');
-
-        // Rejects SHA-256 mismatch and leaves no final file or .part.
-        const badDir = join(dir, 'bad');
-        await expect(
-          downloadPinnedArtifact(
-            { ...artifact, sha256: '0'.repeat(64) },
-            { spec, destDir: badDir, limits: DEFAULT_LIMITS },
-          ),
-        ).rejects.toThrow(/SHA-256 mismatch/);
-        expect(existsSync(join(badDir, 'weights.bin'))).toBe(false);
-        expect(existsSync(join(badDir, 'weights.bin.part'))).toBe(false);
-      });
-    } finally {
-      await server.close();
-    }
-  });
-});
-
 describe('LocalRunnerSupervisor', () => {
+  test('must-hold: helper exit after taking a request is a retryable provider error', async () => {
+    await withTempDir('olympus-embed-exit-', async (dir) => {
+      const helperPath = join(dir, 'exit-after-request.ts');
+      const receiptPath = join(dir, 'received.json');
+      await writeFile(
+        helperPath,
+        String.raw`
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const requests = createInterface({ input: process.stdin });
+process.stdout.write('\x1e' + JSON.stringify({ ready: true }) + '\n');
+for await (const line of requests) {
+  const { items } = JSON.parse(line);
+  writeFileSync(process.argv[2], JSON.stringify(items));
+  process.exit(1);
+}
+`,
+      );
+
+      const supervisor = new LocalRunnerSupervisor({
+        limits: DEFAULT_LIMITS,
+        embedHelperCommand: [process.execPath, helperPath, receiptPath],
+      });
+      const provider = createLocalProvider({ supervisor, limits: DEFAULT_LIMITS });
+      const spec = makeLocalSpec({ min_ram_gb: 0 });
+      const items = [{ id: 'lantern', text: 'A lantern hangs over the gate.' }];
+
+      try {
+        const error: unknown = await provider.run('embed', spec, { items }).then(
+          () => fail('Expected the helper exit to reject the request'),
+          (rejection: unknown) => rejection,
+        );
+        const [received] = JSON.parse(await readFile(receiptPath, 'utf8'));
+        expect(received.text).toBe(items[0]!.text);
+        if (!isModelCallError(error)) fail('Expected a typed model call error');
+        expect(error.kind).toBe('provider_error');
+        expect(error.retryable).toBe(true);
+      } finally {
+        await supervisor.stopAll();
+      }
+    });
+  });
+
   test('fetches pinned artifact through checksummed downloader before launching runner', async () => {
     const payload = Buffer.from('pinned-embeddinggemma-model-bytes-v2', 'utf8');
     const sha256 = createHash('sha256').update(payload).digest('hex');
@@ -371,7 +322,10 @@ describe('LocalRunnerSupervisor', () => {
         const lines = (await readFile(recordFile, 'utf8'))
           .trim()
           .split('\n')
-          .map((l) => JSON.parse(l) as { event: string; req?: { items?: Array<{ image_bytes?: string }> } });
+          .map(
+            (l) =>
+              JSON.parse(l) as { event: string; req?: { items?: Array<{ image_bytes?: string }> } },
+          );
         const msg = lines.find((e) => e.event === 'message');
         expect(msg?.req?.items?.[0]?.image_bytes).toBe(Buffer.from(imgBytes).toString('base64'));
       } finally {
@@ -416,7 +370,10 @@ describe('LocalRunnerSupervisor', () => {
         for (let attempt = 0; attempt < 25; attempt += 1) {
           const text = await readFile(cancelLog, 'utf8').catch(() => '');
           const events = text.trim()
-            ? text.trim().split('\n').map((l) => JSON.parse(l) as { event: string; id?: number })
+            ? text
+                .trim()
+                .split('\n')
+                .map((l) => JSON.parse(l) as { event: string; id?: number })
             : [];
           if (events.some((e) => e.event === 'cancelled' && e.id === 1)) {
             sawCancel = true;
@@ -528,7 +485,10 @@ describe('LocalRunnerSupervisor', () => {
       expect(pidsMatchingArg(helperScript).length).toBe(0);
 
       sup.registerRunner('whisper', async () => ({ kind: 'whisper', stop: async () => undefined }));
-      const whisperSpec = makeLocalSpec({ short_name: 'local-whisper', quirks: { runner: 'whisper' } });
+      const whisperSpec = makeLocalSpec({
+        short_name: 'local-whisper',
+        quirks: { runner: 'whisper' },
+      });
       expect(sup.checkAvailability(whisperSpec).available).toBe(true);
 
       const progressHelper = await writeFramedEmbedHelper(dir, {
@@ -721,218 +681,5 @@ describe('LocalRunnerSupervisor', () => {
         await crashSup.stopAll();
       }
     });
-  });
-});
-
-function buildTestZip(
-  entries: ReadonlyArray<{ readonly name: string; readonly data: Buffer; readonly deflate?: boolean }>,
-): Buffer {
-  const localParts: Buffer[] = [];
-  const cdParts: Buffer[] = [];
-  let offset = 0;
-  for (const entry of entries) {
-    const nameBuf = Buffer.from(entry.name, 'utf8');
-    const method = entry.deflate ? 8 : 0;
-    const payload = entry.deflate ? deflateRawSync(entry.data) : entry.data;
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0);
-    local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(payload.byteLength, 18);
-    local.writeUInt32LE(entry.data.byteLength, 22);
-    local.writeUInt16LE(nameBuf.byteLength, 26);
-    localParts.push(local, nameBuf, payload);
-
-    const cd = Buffer.alloc(46);
-    cd.writeUInt32LE(0x02014b50, 0);
-    cd.writeUInt16LE(20, 4);
-    cd.writeUInt16LE(20, 6);
-    cd.writeUInt16LE(method, 10);
-    cd.writeUInt32LE(payload.byteLength, 20);
-    cd.writeUInt32LE(entry.data.byteLength, 24);
-    cd.writeUInt16LE(nameBuf.byteLength, 28);
-    cd.writeUInt32LE(offset, 42);
-    cdParts.push(cd, nameBuf);
-
-    offset += local.byteLength + nameBuf.byteLength + payload.byteLength;
-  }
-  const cdBuf = Buffer.concat(cdParts);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(cdBuf.byteLength, 12);
-  eocd.writeUInt32LE(offset, 16);
-  return Buffer.concat([...localParts, cdBuf, eocd]);
-}
-
-describe('Shipped embed helper and runtime wheel downloads', () => {
-  test('extracts stored and deflated ZIP entries and downloads pinned runtime wheels', async () => {
-    const dylibBytes = Buffer.from('synthetic-litert-native-library-bytes-0123456789'.repeat(8));
-    const storedBytes = Buffer.from('stored-metadata-entry');
-    const wheel = buildTestZip([
-      { name: 'litert_lm/META', data: storedBytes, deflate: false },
-      { name: 'litert_lm/liblitert-lm.dylib', data: dylibBytes, deflate: true },
-    ]);
-    expect(Buffer.from(extractZipEntry(wheel, 'litert_lm/META')!).equals(storedBytes)).toBe(true);
-    expect(Buffer.from(extractZipEntry(wheel, 'litert_lm/liblitert-lm.dylib')!).equals(dylibBytes)).toBe(true);
-    expect(extractZipEntry(wheel, 'litert_lm/missing.so')).toBeNull();
-
-    const wheelSha = createHash('sha256').update(wheel).digest('hex');
-    let hits = 0;
-    const server = await startFakeModelServer((_req, res) => {
-      hits += 1;
-      res.writeHead(200, { 'Content-Length': String(wheel.byteLength) });
-      res.end(wheel);
-    });
-    try {
-      await withTempDir('olympus-wheel-dl-', async (dir) => {
-        const spec = makeLocalSpec({ short_name: 'wheel-test' });
-        const runtimeArtifact = {
-          name: 'litert_lm_api-test.whl',
-          url: `${server.baseUrl}/litert_lm_api-test.whl`,
-          bytes: wheel.byteLength,
-          sha256: wheelSha,
-          archiveEntry: 'litert_lm/liblitert-lm.dylib',
-          extractedName: 'liblitert-lm.dylib',
-        };
-        const libPath = await downloadPinnedRuntimeArtifact(runtimeArtifact, {
-          spec,
-          destDir: dir,
-          limits: DEFAULT_LIMITS,
-        });
-        expect((await readFile(libPath)).equals(dylibBytes)).toBe(true);
-        expect(existsSync(`${libPath}.part`)).toBe(false);
-        expect(hits).toBe(1);
-
-        // Second call uses verified cache and skips HTTP.
-        const secondPath = await downloadPinnedRuntimeArtifact(runtimeArtifact, {
-          spec,
-          destDir: dir,
-          limits: DEFAULT_LIMITS,
-        });
-        expect(secondPath).toBe(libPath);
-        expect(hits).toBe(1);
-      });
-    } finally {
-      await server.close();
-    }
-  });
-
-  test('models.yaml embedding entry carries all M0 1a settings and pinned runtime downloads', async () => {
-    const registry = await loadModelsRegistry();
-    const spec = registry.jobs.embed[0]!;
-    const raw = extractEmbedHelperConfig(spec);
-    expect(raw).not.toBeNull();
-    const parsed = parseEmbedHelperConfig(raw);
-    expect(typeof parsed).toBe('object');
-    if (typeof parsed === 'string') throw new Error(parsed);
-    expect(parsed.dimension).toBe(768);
-    expect(parsed.vision_tokens_per_image).toBe(140);
-    expect(parsed.max_input_length).toBe(2048);
-    expect(parsed.min_input_length).toBe(128);
-    expect(parsed.max_image_bytes).toBe(16_777_216);
-    expect(parsed.num_threads).toBe(2);
-    expect(parsed.activation_data_type).toBe(0);
-    expect(parsed.overflow_strategy).toBe(0);
-    expect(parsed.normalize).toBe(true);
-    expect(parsed.min_log_level).toBe(4);
-    expect(parsed.device_order).toEqual([
-      { device: 'gpu', vision: true },
-      { device: 'cpu', vision: true },
-      { device: 'gpu', vision: false },
-      { device: 'cpu', vision: false },
-    ]);
-
-    for (const platform of ['darwin-arm64', 'linux-x64', 'linux-arm64']) {
-      const rt = extractPinnedRuntimeArtifact(spec, platform);
-      expect(rt).not.toBeNull();
-      expect(rt?.sha256).toMatch(/^[a-f0-9]{64}$/);
-      expect(rt?.archiveEntry).toContain('liblitert-lm.');
-    }
-    expect(typeof parseEmbedHelperConfig({ dimension: 768 })).toBe('string');
-  });
-
-  test('shipped embed-helper reports clean unavailable fatals with no leaked child across missing assets', async () => {
-    const registry = await loadModelsRegistry();
-    const spec = registry.jobs.embed[0]!;
-
-    // 1. Nothing configured at all -> starts shipped helper -> framed fatal -> unavailable.
-    const bareSup = new LocalRunnerSupervisor({
-      limits: DEFAULT_LIMITS,
-      getFreeRamBytes: () => 16 * 1024 * 1024 * 1024,
-    });
-    try {
-      let caught: unknown;
-      try {
-        await bareSup.withRunner(spec, undefined, async () => 'never');
-      } catch (err) {
-        caught = err;
-      }
-      expect(isModelCallError(caught) && caught.kind === 'unavailable').toBe(true);
-      expect((caught as Error).message).toMatch(/fatal: .*librar/i);
-    } finally {
-      await bareSup.stopAll();
-    }
-
-    // 2. Unloadable corrupt library downloaded from pinned wheel alongside weights -> framed fatal.
-    const fakeWeights = Buffer.from('fake-litert-model-bytes');
-    const fakeLib = Buffer.from('not-a-valid-shared-library');
-    const platformKey = `${process.platform}-${process.arch}`;
-    const libName = process.platform === 'darwin' ? 'liblitert-lm.dylib' : 'liblitert-lm.so';
-    const wheel = buildTestZip([{ name: `litert_lm/${libName}`, data: fakeLib, deflate: true }]);
-    const server = await startFakeModelServer((req, res) => {
-      const body = req.url?.endsWith('.whl') ? wheel : fakeWeights;
-      res.writeHead(200, { 'Content-Length': String(body.byteLength) });
-      res.end(body);
-    });
-    try {
-      await withTempDir('olympus-shipped-corrupt-', async (dir) => {
-        const modelsDir = join(dir, 'models');
-        const testSpec: ModelSpec = {
-          ...spec,
-          quirks: {
-            ...spec.quirks,
-            download: {
-              name: 'test.litertlm',
-              url: `${server.baseUrl}/test.litertlm`,
-              bytes: fakeWeights.byteLength,
-              sha256: createHash('sha256').update(fakeWeights).digest('hex'),
-            },
-            runtime_downloads: {
-              [platformKey]: {
-                name: 'test-litert.whl',
-                url: `${server.baseUrl}/test-litert.whl`,
-                bytes: wheel.byteLength,
-                sha256: createHash('sha256').update(wheel).digest('hex'),
-                archive_entry: `litert_lm/${libName}`,
-                extracted_name: libName,
-              },
-            },
-          },
-        };
-        const sup = new LocalRunnerSupervisor({
-          limits: DEFAULT_LIMITS,
-          modelsDir,
-          getFreeRamBytes: () => 16 * 1024 * 1024 * 1024,
-        });
-        try {
-          let caught: unknown;
-          try {
-            await sup.withRunner(testSpec, undefined, async () => 'never');
-          } catch (err) {
-            caught = err;
-          }
-          expect(isModelCallError(caught) && caught.kind === 'unavailable').toBe(true);
-          expect((caught as Error).message).toMatch(/fatal: .*load.*librar/i);
-          expect(existsSync(join(modelsDir, 'test.litertlm'))).toBe(true);
-          expect(existsSync(join(modelsDir, 'test-litert.whl'))).toBe(true);
-        } finally {
-          await sup.stopAll();
-        }
-      });
-    } finally {
-      await server.close();
-    }
   });
 });
