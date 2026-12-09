@@ -13,9 +13,24 @@ export function runVectorIndexConformance(
     test('upserts vectors and returns top-k hits ordered by descending similarity', async () => {
       const index = await makeIndex();
       await index.upsert([
-        { chunk_id: 'c1', item_id: 'i1', vector: new Float32Array([1, 0, 0, 0]), index_version: 'v1' },
-        { chunk_id: 'c2', item_id: 'i2', vector: new Float32Array([0.7, 0.7, 0, 0]), index_version: 'v1' },
-        { chunk_id: 'c3', item_id: 'i3', vector: new Float32Array([0, 1, 0, 0]), index_version: 'v1' },
+        {
+          chunk_id: 'c1',
+          item_id: 'i1',
+          vector: new Float32Array([1, 0, 0, 0]),
+          index_version: 'v1',
+        },
+        {
+          chunk_id: 'c2',
+          item_id: 'i2',
+          vector: new Float32Array([0.7, 0.7, 0, 0]),
+          index_version: 'v1',
+        },
+        {
+          chunk_id: 'c3',
+          item_id: 'i3',
+          vector: new Float32Array([0, 1, 0, 0]),
+          index_version: 'v1',
+        },
       ]);
 
       const hits = await index.search(new Float32Array([1, 0, 0, 0]), 2);
@@ -28,9 +43,24 @@ export function runVectorIndexConformance(
     test('respects allowed_item_ids narrow filter with exact recall', async () => {
       const index = await makeIndex();
       await index.upsert([
-        { chunk_id: 'c1', item_id: 'i1', vector: new Float32Array([1, 0, 0, 0]), index_version: 'v1' },
-        { chunk_id: 'c2', item_id: 'i2', vector: new Float32Array([0.9, 0.1, 0, 0]), index_version: 'v1' },
-        { chunk_id: 'c3', item_id: 'i3', vector: new Float32Array([0, 1, 0, 0]), index_version: 'v1' },
+        {
+          chunk_id: 'c1',
+          item_id: 'i1',
+          vector: new Float32Array([1, 0, 0, 0]),
+          index_version: 'v1',
+        },
+        {
+          chunk_id: 'c2',
+          item_id: 'i2',
+          vector: new Float32Array([0.9, 0.1, 0, 0]),
+          index_version: 'v1',
+        },
+        {
+          chunk_id: 'c3',
+          item_id: 'i3',
+          vector: new Float32Array([0, 1, 0, 0]),
+          index_version: 'v1',
+        },
       ]);
 
       const hits = await index.search(new Float32Array([1, 0, 0, 0]), 5, {
@@ -42,8 +72,18 @@ export function runVectorIndexConformance(
     test('respects index_version filter', async () => {
       const index = await makeIndex();
       await index.upsert([
-        { chunk_id: 'c-old', item_id: 'i1', vector: new Float32Array([1, 0, 0, 0]), index_version: 'v1' },
-        { chunk_id: 'c-new', item_id: 'i2', vector: new Float32Array([1, 0, 0, 0]), index_version: 'v2' },
+        {
+          chunk_id: 'c-old',
+          item_id: 'i1',
+          vector: new Float32Array([1, 0, 0, 0]),
+          index_version: 'v1',
+        },
+        {
+          chunk_id: 'c-new',
+          item_id: 'i2',
+          vector: new Float32Array([1, 0, 0, 0]),
+          index_version: 'v2',
+        },
       ]);
 
       const hits = await index.search(new Float32Array([1, 0, 0, 0]), 5, {
@@ -55,9 +95,24 @@ export function runVectorIndexConformance(
     test('deleteByItemIds and deleteByChunkIds remove entries and update stats', async () => {
       const index = await makeIndex();
       await index.upsert([
-        { chunk_id: 'c1', item_id: 'i1', vector: new Float32Array([1, 0, 0, 0]), index_version: 'v1' },
-        { chunk_id: 'c2', item_id: 'i1', vector: new Float32Array([0, 1, 0, 0]), index_version: 'v1' },
-        { chunk_id: 'c3', item_id: 'i2', vector: new Float32Array([0, 0, 1, 0]), index_version: 'v1' },
+        {
+          chunk_id: 'c1',
+          item_id: 'i1',
+          vector: new Float32Array([1, 0, 0, 0]),
+          index_version: 'v1',
+        },
+        {
+          chunk_id: 'c2',
+          item_id: 'i1',
+          vector: new Float32Array([0, 1, 0, 0]),
+          index_version: 'v1',
+        },
+        {
+          chunk_id: 'c3',
+          item_id: 'i2',
+          vector: new Float32Array([0, 0, 1, 0]),
+          index_version: 'v1',
+        },
       ]);
 
       const removedItems = await index.deleteByItemIds(['i1']);
@@ -72,7 +127,12 @@ export function runVectorIndexConformance(
     test('clear empties the index', async () => {
       const index = await makeIndex();
       await index.upsert([
-        { chunk_id: 'c1', item_id: 'i1', vector: new Float32Array([1, 0, 0, 0]), index_version: 'v1' },
+        {
+          chunk_id: 'c1',
+          item_id: 'i1',
+          vector: new Float32Array([1, 0, 0, 0]),
+          index_version: 'v1',
+        },
       ]);
       await index.clear();
       const st = await index.stats();

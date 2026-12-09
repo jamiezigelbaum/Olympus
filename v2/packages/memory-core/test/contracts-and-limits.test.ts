@@ -37,12 +37,15 @@ import {
   parseLimitsYaml,
   requiresOwnerTapToRaise,
   type AttachmentSummary,
+  type ChunkMemberInput,
+  type ChunkWriteRefusal,
   type Connector,
   type ConnectorContext,
   type CreateQueue,
   type CreateSortStage,
   type CreateVerbs,
   type CustomSessionContext,
+  type DisambiguationCandidate,
   type FreshnessReport,
   type FreshnessRequestOptions,
   type Item,
@@ -51,6 +54,7 @@ import {
   type ItemFilter,
   type Limits,
   type NormalizedSenderFact,
+  type OpenStore,
   type Queue,
   type QueueDeps,
   type QueueStageCounts,
@@ -58,6 +62,7 @@ import {
   type QueueStatus,
   type ReadItemPayload,
   type ReadScope,
+  type ReplaceChunksResult,
   type RescreenItemResult,
   type ResolvedSender,
   type SearchHit,
@@ -74,21 +79,32 @@ import {
   type SourceFreshnessErrorCode,
   type SourceFreshnessOutcome,
   type Store,
+  type StoreDeps,
+  type StoreFtsHit,
+  type StoreVectorHit,
+  type StoreVectorQuery,
+  type StoreVectorResult,
+  type UpsertChunkInput,
   type UpsertItemInput,
+  type UpsertOwnerRuleInput,
   type VerbCallOptions,
   type Verbs,
   type VerbsDeps,
 } from '../src/index.ts';
 import {
+  assertStoreModuleExports,
+  collectStoreModuleExportIssues,
   createScriptedConnectorContext,
   runConnectorConformance,
   runQueueConformance,
   runSortStageConformance,
+  runStoreExportsConformance,
   runVerbsConformance,
   verifyConnectorFollowsChangedLimit,
   type ConnectorTestHarness,
   type ExtractorFactoryOptions,
   type ModelProviderFactoryOptions,
+  type StoreFactory,
   type StoreFactoryOptions,
   type SurfaceClientFactoryOptions,
 } from '../conformance/index.ts';
@@ -166,9 +182,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
     ).toThrow('Invalid readable maxLevel');
   });
 
-  test('limits table has 69 entries within the 75 cap and flags rows 12, 14, 15', () => {
+  test('limits table has 70 entries within the 75 cap and flags rows 12, 14, 15', () => {
     const count = assertLimitsCountWithinCap(DEFAULT_LIMITS);
-    expect(count).toBe(69);
+    expect(count).toBe(70);
     expect(count).toBeLessThanOrEqual(LIMITS_MAX_COUNT);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_FREQUENT_MS).toBe(900_000);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS).toBe(86_400_000);
@@ -176,6 +192,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(DEFAULT_LIMITS.MODEL_FIRST_BYTE_STALL_MS).toBe(600_000);
     expect(DEFAULT_LIMITS.MODEL_TRUST_RECHECK_MS).toBe(600_000);
     expect(DEFAULT_LIMITS.LOCAL_MODEL_START_POLL_MS).toBe(1_000);
+    expect(DEFAULT_LIMITS.KEYRING_COMMAND_STALL_MS).toBe(15_000);
 
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_FLOW_CHARS')).toBe(true);
@@ -339,7 +356,8 @@ describe('L0 memory-core contracts, types, and limits', () => {
 
     // Compile-time invariants from Amendment 2 corrections:
     // 1. SortStage.sort returns Promise<SortStageResult> ({ verdicts, undecided }).
-    type SortReturnCheck = ReturnType<SortStage['sort']> extends Promise<SortStageResult> ? true : never;
+    type SortReturnCheck =
+      ReturnType<SortStage['sort']> extends Promise<SortStageResult> ? true : never;
     const sortReturnOk: SortReturnCheck = true;
     // 2. QueueDeps never carries secretScreen; Store exposes rescreenItem.
     type NoQueueSecretScreen = 'secretScreen' extends keyof QueueDeps ? never : true;
@@ -349,7 +367,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
     type NoWaitBudget = 'waitBudgetMs' extends keyof FreshnessRequestOptions ? never : true;
     const noWaitBudgetOk: NoWaitBudget = true;
     type FreshnessErrorCheck =
-      Exclude<SourceFreshnessEntry['error'], undefined> extends SourceFreshnessErrorCode ? true : never;
+      Exclude<SourceFreshnessEntry['error'], undefined> extends SourceFreshnessErrorCode
+        ? true
+        : never;
     const freshnessErrorOk: FreshnessErrorCheck = true;
 
     expect(sortReturnOk).toBe(true);
@@ -405,7 +425,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
-    expect(STORE_CONTRACT_METHODS).toHaveLength(48);
+    expect(STORE_CONTRACT_METHODS).toHaveLength(50);
     expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
@@ -420,7 +440,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
 
     class CleanQueue {
       #secret = { prepare: () => null };
-      async start() { void this.#secret; }
+      async start() {
+        void this.#secret;
+      }
       async stop() {}
       async requestFreshness() {}
       async status() {}
@@ -448,8 +470,8 @@ describe('L0 memory-core contracts, types, and limits', () => {
 
     const missingMethod = { list: async () => {}, read: async () => {}, search: async () => {} };
     expect(
-      collectSideDoorIssues(missingMethod, VERBS_CONTRACT_METHODS, 'Verbs').some((m) =>
-        m.includes('missing') && m.includes('answer'),
+      collectSideDoorIssues(missingMethod, VERBS_CONTRACT_METHODS, 'Verbs').some(
+        (m) => m.includes('missing') && m.includes('answer'),
       ),
     ).toBe(true);
 
@@ -478,9 +500,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     ).toBe(true);
   });
 
-  test(
-    'Amendment 7: exports FORWARDED_ORIGIN_UNKNOWN for forwarded_from across contract types',
-    () => {
+  test('Amendment 7: exports FORWARDED_ORIGIN_UNKNOWN for forwarded_from across contract types', () => {
     expect(typeof FORWARDED_ORIGIN_UNKNOWN).toBe('string');
     expect(FORWARDED_ORIGIN_UNKNOWN.length).toBeGreaterThan(0);
 
@@ -500,8 +520,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 8: ConnectorContext and factory options require Limits and conformance catches default-limits contexts', async () => {
-    type RequiredLimits<T extends { readonly limits: Limits }> =
-      undefined extends T['limits'] ? never : true;
+    type RequiredLimits<T extends { readonly limits: Limits }> = undefined extends T['limits']
+      ? never
+      : true;
     const checks: readonly [
       RequiredLimits<ConnectorContext>,
       RequiredLimits<CustomSessionContext>,
@@ -654,10 +675,119 @@ describe('L0 memory-core contracts, types, and limits', () => {
     ).rejects.toThrow();
 
     // 3. Fails against a connector that ignores ctx.limits and reads DEFAULT_LIMITS instead.
-    await expect(
-      verifyConnectorFollowsChangedLimit(makeSyntheticHarness(true)),
-    ).rejects.toThrow();
+    await expect(verifyConnectorFollowsChangedLimit(makeSyntheticHarness(true))).rejects.toThrow();
   });
+
+  test(
+    'Amendment 9: three walls types, no vectorIndex in deps, item disambiguation,' +
+      ' and store export guard',
+    () => {
+      type NoVerbsVectorIndex = 'vectorIndex' extends keyof VerbsDeps ? never : true;
+      type NoQueueVectorIndex = 'vectorIndex' extends keyof QueueDeps ? never : true;
+      type OpenStoreAssignable = OpenStore extends StoreFactory ? true : never;
+      type RequiredStoreDepsLimits = undefined extends StoreDeps['limits'] ? never : true;
+      const typeChecks: readonly [
+        NoVerbsVectorIndex,
+        NoQueueVectorIndex,
+        OpenStoreAssignable,
+        RequiredStoreDepsLimits,
+      ] = [true, true, true, true];
+      expect(typeChecks.every(Boolean)).toBe(true);
+
+      const member: ChunkMemberInput = { item_id: 'i1', body_hash: 'h1' };
+      const chunk: UpsertChunkInput = {
+        chunk_index: 0,
+        start_char: 0,
+        end_char: 5,
+        text: 'hello',
+        text_hash: 'th1',
+        index_version: 'v1',
+        members: [member],
+      };
+      const refusals: readonly ChunkWriteRefusal[] = [
+        'stale_body',
+        'stale_member',
+        'member_not_eligible',
+        'member_outside_conversation',
+      ];
+      const replaceRes: ReplaceChunksResult = {
+        applied: false,
+        reason: refusals[1],
+        released_media_sha256s: [],
+      };
+      const ftsHit: StoreFtsHit = {
+        item_id: 'i1',
+        chunk_id: 'c1',
+        rank: -1,
+        start_char: 0,
+        end_char: 5,
+        heading: null,
+        tier: LEVEL_SECURE,
+        content_withheld: true,
+        snippet: null,
+      };
+      const vecQuery: StoreVectorQuery = {
+        vector: new Float32Array([1, 0, 0, 0]),
+        limit: 5,
+        index_version: 'v1',
+      };
+      const vecHit: StoreVectorHit = {
+        item_id: 'i1',
+        chunk_id: 'c1',
+        score: 0.99,
+        tier: LEVEL_SECURE,
+        content_withheld: true,
+      };
+      const vecRes: StoreVectorResult = { hits: [vecHit] };
+      const ruleInput: UpsertOwnerRuleInput = {
+        target_kind: 'folder',
+        target_id: 'f1',
+        rule_kind: 'tier',
+        tier: LEVEL_SECURE,
+        source_origin: 'dashboard',
+        change: { actor: 'owner_dashboard', op: 'set_folder_tier' },
+      };
+      const itemCandidate: DisambiguationCandidate = {
+        kind: 'item',
+        id: 'i1',
+        title: 'Passport Scan',
+      };
+      const searchVectorsRef: Store['searchVectors'] | undefined = undefined;
+      const undoRuleRef: Store['undoOwnerRuleChange'] | undefined = undefined;
+
+      expect(chunk.members).toHaveLength(1);
+      expect(replaceRes.reason).toBe('stale_member');
+      expect(ftsHit.content_withheld).toBe(true);
+      expect(vecQuery.limit).toBe(5);
+      expect(vecRes.hits[0]?.content_withheld).toBe(true);
+      expect(ruleInput.change?.actor).toBe('owner_dashboard');
+      expect(itemCandidate.kind).toBe('item');
+      expect(searchVectorsRef).toBeUndefined();
+      expect(undoRuleRef).toBeUndefined();
+      expect(typeof runStoreExportsConformance).toBe('function');
+
+      // Store module namespace export guard (item 12)
+      const validModule = { openStore: async () => ({}) };
+      expect(() => assertStoreModuleExports(validModule, 'ValidStore')).not.toThrow();
+
+      expect(collectStoreModuleExportIssues({}, 'EmptyStore')).toHaveLength(1);
+      expect(() => assertStoreModuleExports({}, 'EmptyStore')).toThrow();
+
+      const leakyModule = {
+        openStore: async () => ({}),
+        openDatabase: () => null,
+        ExactVectorIndex: class {},
+      };
+      expect(collectStoreModuleExportIssues(leakyModule, 'LeakyStore')).toHaveLength(2);
+      expect(() => assertStoreModuleExports(leakyModule, 'LeakyStore')).toThrow();
+
+      const nonFnModule = { openStore: 'not-a-function' };
+      expect(() => assertStoreModuleExports(nonFnModule, 'NonFnStore')).toThrow();
+
+      const withDefault = { openStore: async () => ({}), default: () => null };
+      expect(() => assertStoreModuleExports(withDefault, 'DefaultStore')).toThrow();
+    },
+  );
 });
 
 runConnectorConformance(() => {

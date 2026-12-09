@@ -3,7 +3,11 @@
 
 import { expect, test, withTempDir } from '../../../testkit.ts';
 import type { QueueDeps } from '../src/contracts/queue.ts';
-import type { SortStage, SortStageUndecided, SortStageVerdict } from '../src/contracts/sort-stage.ts';
+import type {
+  SortStage,
+  SortStageUndecided,
+  SortStageVerdict,
+} from '../src/contracts/sort-stage.ts';
 import type {
   NextPendingWorkOptions,
   RecordJudgeVerdictInput,
@@ -11,12 +15,7 @@ import type {
   Store,
 } from '../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../src/limits.ts';
-import {
-  LEVEL_PRIVATE,
-  LEVEL_SECURE,
-  type ReadScope,
-  type WorkStage,
-} from '../src/types.ts';
+import { LEVEL_PRIVATE, LEVEL_SECURE, type ReadScope, type WorkStage } from '../src/types.ts';
 import type { QueueConformanceFactory, QueueConformanceHarness } from './queue.ts';
 
 export interface QueueStageHelpers {
@@ -36,10 +35,7 @@ export interface QueueStageHelpers {
     bodyText: string,
     bodyHash: string,
   ) => Promise<{ readonly accountId: string; readonly itemId: string }>;
-  readonly waitUntil: (
-    predicate: () => boolean | Promise<boolean>,
-    label: string,
-  ) => Promise<void>;
+  readonly waitUntil: (predicate: () => boolean | Promise<boolean>, label: string) => Promise<void>;
   readonly sleepMs: (ms: number) => Promise<void>;
 }
 

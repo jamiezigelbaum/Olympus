@@ -148,6 +148,8 @@ export const DEFAULT_LIMITS = {
   MODEL_TRUST_RECHECK_MS: 600_000,
   // 69. Interval between health checks while a local model server starts
   LOCAL_MODEL_START_POLL_MS: 1_000,
+  // 71. How long the credential store waits on the operating system's keyring command before it reports the keyring as not answering (Amendment 12)
+  KEYRING_COMMAND_STALL_MS: 15_000,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;
@@ -226,8 +228,14 @@ export function mergeLimitsOverrides(
     }
   }
   if (approvedRaises !== undefined) {
-    if (approvedRaises === null || typeof approvedRaises !== 'object' || Array.isArray(approvedRaises)) {
-      throw new Error('approvedRaises must be a mapping of limit names to non-negative integer values');
+    if (
+      approvedRaises === null ||
+      typeof approvedRaises !== 'object' ||
+      Array.isArray(approvedRaises)
+    ) {
+      throw new Error(
+        'approvedRaises must be a mapping of limit names to non-negative integer values',
+      );
     }
   }
 
@@ -284,13 +292,15 @@ export function mergeLimitsOverrides(
   }
 
   const values = Object.freeze(merged) as Limits;
-  const entries: ResolvedLimitEntry[] = (Object.keys(DEFAULT_LIMITS) as LimitName[]).map((name) => ({
-    name,
-    value: values[name],
-    defaultValue: DEFAULT_LIMITS[name],
-    overridden: name in appliedOverrides,
-    requiresOwnerTapToRaise: OWNER_TAP_TO_RAISE_LIMITS.has(name),
-  }));
+  const entries: ResolvedLimitEntry[] = (Object.keys(DEFAULT_LIMITS) as LimitName[]).map(
+    (name) => ({
+      name,
+      value: values[name],
+      defaultValue: DEFAULT_LIMITS[name],
+      overridden: name in appliedOverrides,
+      requiresOwnerTapToRaise: OWNER_TAP_TO_RAISE_LIMITS.has(name),
+    }),
+  );
 
   return {
     values,
