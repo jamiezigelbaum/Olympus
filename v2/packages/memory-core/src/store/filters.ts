@@ -1,0 +1,174 @@
+// Parameterized SQL filter builder for ItemFilter and safe FTS5 query formatters.
+
+import { LEVEL_SECRET, type DisambiguationCandidate, type ItemFilter } from '../types.ts';
+import type { SqlParam } from './driver.ts';
+
+export interface BuiltFilter {
+  readonly clauses: string[];
+  readonly params: SqlParam[];
+}
+export const escapeLike = (raw: string): string => raw.replace(/[\\%_]/g, '\\$&');
+export const placeholders = (n: number): string => new Array<string>(n).fill('?').join(', ');
+
+export function buildFtsQuery(raw: string): string | null {
+  const matches = raw.match(/[\p{L}\p{N}_]+(\*)?/gu);
+  if (!matches?.length) return null;
+  const parts = matches
+    .map((t) =>
+      t.endsWith('*')
+        ? t.length > 1
+          ? `"${t.slice(0, -1).replace(/"/g, '""')}"*`
+          : ''
+        : `"${t.replace(/"/g, '""')}"`,
+    )
+    .filter(Boolean);
+  return parts.length ? parts.join(' ') : null;
+}
+
+export const buildTrigramQuery = (raw: string): string | null => {
+  const t = raw.trim();
+  return t.length > 2 ? `"${t.replace(/"/g, '""')}"` : null;
+};
+
+export function pushInFilter(
+  clauses: string[],
+  params: SqlParam[],
+  col: string,
+  val: string | readonly string[] | undefined,
+): void {
+  if (val === undefined) return;
+  const list = Array.isArray(val) ? val : [val];
+  if (list.length === 0) clauses.push('1 = 0');
+  else if (list.length === 1) {
+    clauses.push(`${col} = ?`);
+    params.push(list[0]!);
+  } else {
+    clauses.push(`${col} IN (${placeholders(list.length)})`);
+    params.push(...list);
+  }
+}
+
+export function whereEq(pairs: readonly (readonly [string, SqlParam | undefined])[]): {
+  readonly where: string;
+  readonly params: SqlParam[];
+} {
+  const c: string[] = [];
+  const p: SqlParam[] = [];
+  for (const [col, val] of pairs) {
+    if (val !== undefined) {
+      c.push(`${col} = ?`);
+      p.push(val);
+    }
+  }
+  return { where: c.length ? `WHERE ${c.join(' AND ')}` : '', params: p };
+}
+
+export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilter {
+  const clauses: string[] = [];
+  const params: SqlParam[] = [];
+  if (!filter) return { clauses, params };
+
+  pushInFilter(clauses, params, `${alias}.source`, filter.source);
+  if (filter.account_id !== undefined) {
+    clauses.push(`${alias}.account_id = ?`);
+    params.push(filter.account_id);
+  }
+  if (filter.conversation_id !== undefined) {
+    clauses.push(`${alias}.conversation_id = ?`);
+    params.push(filter.conversation_id);
+  }
+
+  if (filter.conversation_query?.trim()) {
+    const q = filter.conversation_query.trim();
+    const like = `%${escapeLike(q.toLowerCase())}%`;
+    const tri = buildTrigramQuery(q);
+    clauses.push(
+      tri
+        ? `EXISTS (SELECT 1 FROM conversations cq WHERE cq.id = ${alias}.conversation_id AND (LOWER(cq.title) LIKE ? ESCAPE '\\' OR cq.id IN (SELECT ne.target_id FROM names_trigram_fts nf JOIN names_fts_entries ne ON ne.rowid = nf.rowid WHERE ne.entity_kind = 'conversation' AND names_trigram_fts MATCH ?)))`
+        : `EXISTS (SELECT 1 FROM conversations cq WHERE cq.id = ${alias}.conversation_id AND LOWER(cq.title) LIKE ? ESCAPE '\\')`,
+    );
+    if (tri) params.push(like, tri);
+    else params.push(like);
+  }
+  if (filter.folder !== undefined) {
+    const f = filter.folder;
+    clauses.push(
+      `EXISTS (SELECT 1 FROM item_folders ifd JOIN folders fld ON fld.id = ifd.folder_id WHERE ifd.item_id = ${alias}.id AND (fld.id = ? OR LOWER(fld.name) = LOWER(?) OR LOWER(COALESCE(fld.path, '')) = LOWER(?)))`,
+    );
+    params.push(f, f, f);
+  }
+  if (filter.person !== undefined) {
+    const p = filter.person;
+    clauses.push(
+      `(EXISTS (SELECT 1 FROM item_people ip JOIN people per ON per.id = ip.person_id LEFT JOIN identities pid ON pid.person_id = per.id WHERE ip.item_id = ${alias}.id AND (per.id = ? OR LOWER(per.display_name) = LOWER(?) OR LOWER(COALESCE(pid.display_name, '')) = LOWER(?) OR LOWER(COALESCE(pid.value_norm, '')) = LOWER(?))) OR EXISTS (SELECT 1 FROM identities sid JOIN people sp ON sp.id = sid.person_id WHERE sid.id = ${alias}.sender_identity_id AND (sp.id = ? OR LOWER(sp.display_name) = LOWER(?) OR LOWER(COALESCE(sid.display_name, '')) = LOWER(?) OR LOWER(sid.value_norm) = LOWER(?))))`,
+    );
+    params.push(p, p, p, p, p, p, p, p);
+  }
+  if (filter.author !== undefined) {
+    const a = filter.author;
+    clauses.push(
+      `(EXISTS (SELECT 1 FROM identities sid JOIN people sp ON sp.id = sid.person_id WHERE sid.id = ${alias}.sender_identity_id AND (sid.id = ? OR sp.id = ? OR LOWER(sp.display_name) = LOWER(?) OR LOWER(COALESCE(sid.display_name, '')) = LOWER(?) OR LOWER(sid.value_norm) = LOWER(?))) OR EXISTS (SELECT 1 FROM item_people ip JOIN people per ON per.id = ip.person_id LEFT JOIN identities pid ON pid.person_id = per.id WHERE ip.item_id = ${alias}.id AND ip.role = 'sender' AND (per.id = ? OR LOWER(per.display_name) = LOWER(?) OR LOWER(COALESCE(pid.display_name, '')) = LOWER(?) OR LOWER(COALESCE(pid.value_norm, '')) = LOWER(?))))`,
+    );
+    params.push(a, a, a, a, a, a, a, a, a);
+  }
+  if (filter.from_me !== undefined) {
+    clauses.push(`${alias}.is_from_me = ?`);
+    params.push(filter.from_me ? 1 : 0);
+  }
+  if (filter.parent_item_id !== undefined) {
+    clauses.push(`${alias}.parent_item_id = ?`);
+    params.push(filter.parent_item_id);
+  }
+  if (filter.has_attachment !== undefined) {
+    const ex = `EXISTS (SELECT 1 FROM items ch WHERE ch.parent_item_id = ${alias}.id AND ch.status = 'live' AND ch.tier != ?)`;
+    clauses.push(filter.has_attachment ? ex : `NOT ${ex}`);
+    params.push(LEVEL_SECRET);
+  }
+  pushInFilter(clauses, params, `${alias}.media_kind`, filter.media_kind);
+
+  const dateCol =
+    filter.date_field === 'saved_at'
+      ? `${alias}.saved_at`
+      : `COALESCE(${alias}.authored_at, ${alias}.saved_at)`;
+  if (filter.after !== undefined) {
+    clauses.push(`${dateCol} >= ?`);
+    params.push(filter.after);
+  }
+  if (filter.before !== undefined) {
+    clauses.push(`${dateCol} <= ?`);
+    params.push(filter.before);
+  }
+  return { clauses, params };
+}
+
+export function hasItemLevelFilter(f?: ItemFilter): boolean {
+  return (
+    f !== undefined &&
+    (f.conversation_id !== undefined ||
+      Boolean(f.conversation_query?.trim()) ||
+      f.person !== undefined ||
+      f.author !== undefined ||
+      f.from_me !== undefined ||
+      f.parent_item_id !== undefined ||
+      f.has_attachment !== undefined ||
+      f.media_kind !== undefined ||
+      f.after !== undefined ||
+      f.before !== undefined)
+  );
+}
+
+export function expandSearchNameKinds(
+  kinds?: readonly DisambiguationCandidate['kind'][],
+): string[] | undefined {
+  if (kinds === undefined) return undefined;
+  const out: string[] = [];
+  for (const k of kinds) {
+    if (k === 'person') {
+      if (!out.includes('person')) out.push('person');
+      if (!out.includes('identity')) out.push('identity');
+    } else if (!out.includes(k)) {
+      out.push(k);
+    }
+  }
+  return out;
+}
