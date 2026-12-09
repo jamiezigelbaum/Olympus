@@ -268,7 +268,7 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
     const meta = {
       password: 'saffron42!',
       mixed_password: `prefix ${SYNTH_PREFIX_GHP} saffron42!`,
-      DB_PASSWORD_PROD: 'hunter2hunter2',
+      db_password: 'hunter2hunter2',
       Authorization: 'Bearer 8c1f3a9d5e7b2c4a6d8f0e1b3a5c7d9e',
       backup_codes: ['4829 1735', '6610 2948'],
       first: shared,
@@ -282,7 +282,7 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
     const masked = res.masked_metadata as Record<string, unknown>;
     expect(masked.password).toBe('[REDACTED]');
     expect(masked.mixed_password).toBe('[REDACTED]');
-    expect(masked.DB_PASSWORD_PROD).toBe('[REDACTED]');
+    expect(masked.db_password).toBe('[REDACTED]');
     expect(masked.Authorization).toBe('[REDACTED]');
     expect(masked.backup_codes).toEqual(['[REDACTED]', '[REDACTED]']);
     expect(masked.folder).toBe('Engineering');

@@ -27,7 +27,6 @@ export {
 } from './patterns.ts';
 
 const REDACTED = '[REDACTED]';
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 
 interface MaskResult {
   readonly value: unknown;
@@ -56,10 +55,16 @@ function hasSecretInText(text: string, specs: readonly SharedSecretPattern[]): b
   return specs.some((spec) => hasSecretPatternHit(text, spec, variants));
 }
 
-function pairHasSecret(key: string, val: string, specs: readonly SharedSecretPattern[]): boolean {
-  if (!key || !val) return false;
-  if (hasSecretInText(`${key}: ${val}`, specs)) return true;
-  return ENV_KEY_RE.test(key) && hasSecretInText(`${key}=${JSON.stringify(val)}`, specs);
+function pairText(key: string, value: string | number): string {
+  return `${key}: ${value}`;
+}
+
+function nextRedactedKey(occupied: Set<string>): string {
+  if (!occupied.has(REDACTED)) return REDACTED;
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `[REDACTED ${suffix}]`;
+    if (!occupied.has(candidate)) return candidate;
+  }
 }
 
 function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -84,11 +89,11 @@ function maskMetadata(
   if (typeof value === 'string') {
     const hit =
       hasSecretInText(value, specs) ||
-      (nearestKey !== null && pairHasSecret(nearestKey, value, specs));
+      (nearestKey !== null && hasSecretInText(pairText(nearestKey, value), specs));
     return hit ? { value: REDACTED, hit: true } : { value, hit: false };
   }
   if (typeof value === 'number') {
-    const hit = nearestKey !== null && pairHasSecret(nearestKey, String(value), specs);
+    const hit = nearestKey !== null && hasSecretInText(pairText(nearestKey, value), specs);
     return hit ? { value: REDACTED, hit: true } : { value, hit: false };
   }
   if (value === null || typeof value !== 'object') {
@@ -125,12 +130,25 @@ function maskMetadata(
 
   const out: Record<string, unknown> = {};
   state.objectActive.set(value, out);
+  const entries = Object.entries(value as Record<string, unknown>).map(([key, child]) => ({
+    key,
+    child,
+    keyHit: hasSecretInText(key, specs),
+  }));
+  const occupied = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.keyHit) occupied.add(entry.key);
+  }
   let hit = false;
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    const keyHit = hasSecretInText(k, specs);
-    const vr = maskMetadata(v, keyHit ? null : k, specs, state);
-    if (keyHit || vr.hit) hit = true;
-    setOwnProperty(out, keyHit ? REDACTED : k, vr.value);
+  for (const { key, child, keyHit } of entries) {
+    const outputKey = keyHit ? nextRedactedKey(occupied) : key;
+    if (keyHit) {
+      hit = true;
+      occupied.add(outputKey);
+    }
+    const vr = maskMetadata(child, keyHit ? null : key, specs, state);
+    if (vr.hit) hit = true;
+    setOwnProperty(out, outputKey, vr.value);
   }
   state.objectActive.delete(value);
   const res: MaskResult = hit ? { value: out, hit: true } : { value, hit: false };
