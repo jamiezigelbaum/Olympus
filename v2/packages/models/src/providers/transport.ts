@@ -1,10 +1,11 @@
-// Single request sender for @olympus/models (L3 Fourth step: one table of endings, single usage source).
+// Single request sender for @olympus/models (L3 Fifth step: ending before describing).
 // Sole file in src/ that sends network requests, runs preflight/trust checks,
 // arms stall timers, or builds media bodies. All call endings go through endings.ts.
 
-import { isModelCallError } from '@olympus/memory-core';
+import { ModelCallError } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
 import * as codecs from '../codecs.ts';
+import { safeInstanceOf } from '../err-msg.ts';
 import { unrefTimer, type LocalRunnerFailure } from '../local-runner/process.ts';
 import {
   CALL_ENDINGS,
@@ -12,18 +13,13 @@ import {
   finishCall,
   finishLocalRunnerCause,
   type CallPhase,
+  type FinishCallCommon,
   type FixedEndingKey,
 } from './endings.ts';
-import {
-  createSpendGate,
-  estimateStepSpend,
-  type SpendGate,
-  type SpendReservation,
-} from './spend-gate.ts';
+import { createSpendGate, estimateStepSpend, type SpendReservation } from './spend-gate.ts';
 import {
   BodyErr,
   classifyBodyErr,
-  errMsg,
   isLoopback,
   isRedirect,
   raceAbort,
@@ -47,8 +43,15 @@ interface TransportProvider extends MC.ModelProvider {
 
 type PreflightOut =
   | { ok: true; verifiedTrustKind: MC.ModelTrustKind }
-  | { ok: false; cancelled: true; message: string; cause?: unknown }
-  | { ok: false; cancelled?: false; ending: FixedEndingKey; message: string; cause?: unknown };
+  | { ok: false; cancelled: true; cause?: unknown }
+  | {
+      ok: false;
+      cancelled?: false;
+      ending: FixedEndingKey;
+      message?: string;
+      messagePrefix?: string;
+      cause?: unknown;
+    };
 
 interface Endpoint {
   baseUrl: string;
@@ -127,8 +130,8 @@ async function readBody(
       } catch (err) {
         if (opts.signal?.aborted) throw new BodyErr('cancelled', 'Cancelled', opts.signal.reason);
         if (guardErr) throw guardErr;
-        if (err instanceof BodyErr || codecs.isCodecFailure(err)) throw err;
-        throw new BodyErr('reset', `Stream: ${errMsg(err)}`, err);
+        if (safeInstanceOf(err, BodyErr) || codecs.isCodecFailure(err)) throw err;
+        throw new BodyErr('reset', undefined, err, 'Stream: ');
       } finally {
         clearTimeout(timer);
         if (onAbort) opts.signal?.removeEventListener('abort', onAbort);
@@ -175,6 +178,49 @@ export function createTransportProvider(
   const spendGate = binding?.spendGate ?? createSpendGate({ limits, now });
   const proofs = createProofStore();
 
+  function makeResult<J extends MC.ModelJob>(
+    job: J,
+    spec: MC.ModelSpec,
+    output: MC.ModelJobOutputMap[J],
+    started: number,
+    spend?: MC.ModelSpendReport,
+  ): MC.ModelRunResult<J> {
+    return {
+      job,
+      output,
+      model_short_name: spec.short_name,
+      provider: adapter.descriptor.providerId,
+      latency_ms: Date.now() - started,
+      spend: spend ?? { bucket: spendBucket, cost_microusd: 0 },
+    };
+  }
+
+  async function tryPreSend<T>(
+    job: MC.ModelJob,
+    spec: MC.ModelSpec,
+    signal: AbortSignal | undefined,
+    fn: () => T | Promise<T>,
+  ): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      const base = { job, spec, signal, cause: err };
+      if (signal?.aborted) {
+        await finishCall({
+          ...base,
+          ending: 'any: caller cancels',
+          phase: 'check',
+          cause: signal.reason,
+        });
+      } else if (codecs.isCodecFailure(err)) {
+        await finishCall({ ...base, ending: 'check: request refused' });
+      } else {
+        await finishCall({ ...base, ending: 'any: unexpected fault', phase: 'check' });
+      }
+      throw err;
+    }
+  }
+
   function isProofFresh(spec: MC.ModelSpec): boolean {
     const c = proofs.get(specKey(spec));
     if (!c || c.verifiedTrustKind !== spec.trust_kind) return false;
@@ -197,18 +243,13 @@ export function createTransportProvider(
   }
 
   async function runPreflight(spec: MC.ModelSpec, signal?: AbortSignal): Promise<PreflightOut> {
-    const bad = (ending: FixedEndingKey, message: string, cause?: unknown): PreflightOut => ({
-      ok: false,
-      ending,
-      message,
-      cause,
-    });
-    const aborted = (cause?: unknown): PreflightOut => ({
-      ok: false,
-      cancelled: true,
-      message: 'Cancelled',
-      cause,
-    });
+    const bad = (
+      ending: FixedEndingKey,
+      message?: string,
+      cause?: unknown,
+      messagePrefix?: string,
+    ): PreflightOut => ({ ok: false, ending, message, messagePrefix, cause });
+    const aborted = (cause?: unknown): PreflightOut => ({ ok: false, cancelled: true, cause });
     if (signal?.aborted) return aborted(signal.reason);
     if (!adapter.configured) {
       const m =
@@ -269,19 +310,22 @@ export function createTransportProvider(
     } catch (err) {
       if (signal?.aborted) return aborted(signal.reason);
       if (gotHeaders) {
-        const msg = timedOut
-          ? `${spec.provider} preflight body timed out after ${ms}ms`
-          : `${spec.provider} preflight body failed: ${errMsg(err, adapter.apiKey)}`;
-        return bad('prove: body cut, silent or unreadable', msg, err);
+        return bad(
+          'prove: body cut, silent or unreadable',
+          timedOut ? `${spec.provider} preflight body timed out after ${ms}ms` : undefined,
+          err,
+          timedOut ? undefined : `${spec.provider} preflight body failed: `,
+        );
       }
       if (plan.kind === 'attested' && plan.isTrustFailure(err)) {
-        const msg = errMsg(new Error(plan.formatTrustFailure(err)), adapter.apiKey);
-        return bad('prove: trust mismatch', msg, err);
+        return bad('prove: trust mismatch', undefined, err, plan.trustFailurePrefix);
       }
-      const msg = timedOut
-        ? `${spec.provider} preflight timed out after ${ms}ms`
-        : `${spec.provider} unreachable: ${errMsg(err, adapter.apiKey)}`;
-      return bad('prove: no response headers', msg, err);
+      return bad(
+        'prove: no response headers',
+        timedOut ? `${spec.provider} preflight timed out after ${ms}ms` : undefined,
+        err,
+        timedOut ? undefined : `${spec.provider} unreachable: `,
+      );
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -290,15 +334,7 @@ export function createTransportProvider(
 
   function endPreflightFailure(
     out: Extract<PreflightOut, { ok: false }>,
-    ctx: {
-      job: MC.ModelJob;
-      spec: MC.ModelSpec;
-      signal?: AbortSignal;
-      proofKey: string;
-      reservation?: SpendReservation | null;
-      spendGate?: SpendGate;
-      priorSpend?: MC.ModelSpendReport;
-    },
+    ctx: FinishCallCommon,
   ): Promise<MC.ModelSpendReport | undefined> {
     if (out.cancelled) {
       return finishCall({
@@ -314,30 +350,10 @@ export function createTransportProvider(
       proofs,
       ending: out.ending,
       message: out.message,
+      messagePrefix: out.messagePrefix,
+      redactKey: adapter.apiKey,
       cause: out.cause,
     });
-  }
-
-  async function failPreSend(
-    job: MC.ModelJob,
-    spec: MC.ModelSpec,
-    err: unknown,
-    signal?: AbortSignal,
-  ): Promise<never> {
-    const base = { job, spec, signal, message: errMsg(err), cause: err };
-    if (signal?.aborted) {
-      await finishCall({
-        ...base,
-        ending: 'any: caller cancels',
-        phase: 'check',
-        cause: signal.reason,
-      });
-    } else if (codecs.isCodecFailure(err)) {
-      await finishCall({ ...base, ending: 'check: request refused' });
-    } else {
-      await finishCall({ ...base, ending: 'any: unexpected fault', phase: 'check' });
-    }
-    throw err;
   }
 
   async function executeHttpPlan<J extends MC.ModelJob>(
@@ -374,29 +390,23 @@ export function createTransportProvider(
         stepEnded = true;
         const current = reservation;
         reservation = null;
-        return { ...base, reservation: current, priorSpend: totalSpend };
+        return { ...base, reservation: current, priorSpend: totalSpend, redactKey: ep.apiKey };
       };
       const end = (
         ending: FixedEndingKey,
         message?: string,
-        extra?: { cause?: unknown; usage?: codecs.TokenUsage },
+        extra?: { messagePrefix?: string; cause?: unknown; usage?: codecs.TokenUsage },
       ) => finishCall({ ...consume(), ending, message, ...extra });
       const cancel = (atPhase: CallPhase, cause?: unknown, usage?: codecs.TokenUsage) =>
         finishCall({ ...consume(), ending: 'any: caller cancels', phase: atPhase, cause, usage });
-      const fault = (atPhase: CallPhase, err: unknown, usage?: codecs.TokenUsage) =>
-        finishCall({
-          ...consume(),
-          ending: 'any: unexpected fault',
-          phase: atPhase,
-          message: errMsg(err, ep.apiKey),
-          cause: err,
-          usage,
-        });
+      const fault = (atPhase: CallPhase, cause: unknown, usage?: codecs.TokenUsage) =>
+        finishCall({ ...consume(), ending: 'any: unexpected fault', phase: atPhase, cause, usage });
       const endBodyErr = async (err: unknown, usage?: codecs.TokenUsage): Promise<never> => {
-        const c = classifyBodyErr(err, signal, ep.apiKey);
+        const c = classifyBodyErr(err, signal);
         if (c.kind === 'cancelled') await cancel('body', c.cause, usage);
         else if (c.kind === 'unexpected') throw err;
-        else await end(c.ending, c.message, { cause: c.cause, usage });
+        else
+          await end(c.ending, c.message, { messagePrefix: c.messagePrefix, cause: c.cause, usage });
         throw err;
       };
 
@@ -433,6 +443,7 @@ export function createTransportProvider(
       let phase: CallPhase = 'prove';
       let stepUsage: codecs.TokenUsage | undefined;
       let caught: unknown;
+      let hasCaught = false;
 
       // Phase 1: admit
       if (billed) {
@@ -505,14 +516,15 @@ export function createTransportProvider(
           clearTimeout(firstTimer);
           if (signal?.aborted) {
             await cancel('headers', signal.reason);
+          } else if (firstTimedOut) {
+            await end('headers: first byte stalls', stallMsg(true, job, spec, firstMs), {
+              cause: err,
+            });
           } else {
-            const ending: FixedEndingKey = firstTimedOut
-              ? 'headers: first byte stalls'
-              : 'headers: connection reset';
-            const msg = firstTimedOut
-              ? stallMsg(true, job, spec, firstMs)
-              : `${spec.provider} dropped: ${errMsg(err, ep.apiKey)}`;
-            await end(ending, msg, { cause: err });
+            await end('headers: connection reset', undefined, {
+              messagePrefix: `${spec.provider} dropped: `,
+              cause: err,
+            });
           }
           throw err;
         }
@@ -536,7 +548,7 @@ export function createTransportProvider(
           } catch (readErr) {
             await endBodyErr(readErr);
           }
-          const detail = errMsg(new Error(errBody.trim()), ep.apiKey);
+          const detail = errBody.trim();
           const retry = res.status === 408 || res.status === 429 || res.status >= 500;
           const ending: FixedEndingKey = retry
             ? 'body: retryable HTTP error'
@@ -546,7 +558,6 @@ export function createTransportProvider(
 
         let stepVal: unknown;
         try {
-          let parsed: codecs.StepParseResult;
           if ((res.headers.get('content-type') ?? '').includes('text/event-stream') && res.body) {
             if (!step.parseSseEvent || !step.finalizeSse) {
               void res.body.cancel().catch(() => undefined);
@@ -557,8 +568,7 @@ export function createTransportProvider(
             const handleSseLine = (raw: string): void => {
               const doc = codecs.decodeSseLine(raw);
               if (doc === undefined) return;
-              const u = codecs.extractUsageFromPayload(doc);
-              if (u) stepUsage = u;
+              stepUsage = codecs.extractUsageFromPayload(doc) ?? stepUsage;
               step.parseSseEvent!(doc, acc);
             };
             await readBody(res, {
@@ -572,15 +582,13 @@ export function createTransportProvider(
               },
             });
             if (buf.trim().length > 0) handleSseLine(buf);
-            parsed = step.finalizeSse(acc);
+            stepVal = step.finalizeSse(acc);
           } else {
             const data: unknown = JSON.parse(await readText(res, readBase));
-            const u = codecs.extractUsageFromPayload(data);
-            if (u) stepUsage = u;
-            parsed = step.parseJson(data);
+            stepUsage = codecs.extractUsageFromPayload(data) ?? stepUsage;
+            stepVal = step.parseJson(data);
             callOptions?.onProgress?.();
           }
-          stepVal = parsed.value;
         } catch (bodyErr) {
           await endBodyErr(bodyErr, stepUsage);
         }
@@ -590,16 +598,19 @@ export function createTransportProvider(
         values.push(stepVal);
       } catch (err) {
         caught = err;
+        hasCaught = true;
         throw err;
       } finally {
         clearTimeout(firstTimer);
         signal?.removeEventListener('abort', onAbort);
         if (!stepEnded || reservation !== null) {
-          if (signal?.aborted) {
-            await cancel(phase, signal.reason, stepUsage);
-          } else {
-            await fault(phase, caught ?? new Error('Step exited without settling'), stepUsage);
-          }
+          if (signal?.aborted) await cancel(phase, signal.reason, stepUsage);
+          else
+            await fault(
+              phase,
+              hasCaught ? caught : new Error('Step exited without settling'),
+              stepUsage,
+            );
         }
       }
     }
@@ -614,21 +625,14 @@ export function createTransportProvider(
         job,
         spec,
         signal,
-        message: errMsg(err, ep.apiKey),
         cause: err,
+        redactKey: ep.apiKey,
         priorSpend: totalSpend,
       });
       throw err;
     }
 
-    return {
-      job,
-      output,
-      model_short_name: spec.short_name,
-      provider: adapter.descriptor.providerId,
-      latency_ms: Date.now() - started,
-      spend: totalSpend ?? { bucket: spendBucket, cost_microusd: 0 },
-    };
+    return makeResult(job, spec, output, started, totalSpend);
   }
 
   async function runLocal<J extends MC.ModelJob>(
@@ -640,16 +644,16 @@ export function createTransportProvider(
     callOptions?: MC.ModelCallOptions,
   ): Promise<MC.ModelRunResult<J>> {
     const signal = callOptions?.signal;
-    const key = specKey(spec);
+    const localBase = { job, spec, signal, proofs, proofKey: specKey(spec) };
     const end = (ending: FixedEndingKey, message?: string, cause?: unknown) =>
-      finishCall({ ending, job, spec, signal, proofs, proofKey: key, message, cause });
+      finishCall({ ...localBase, ending, message, cause });
 
     if (!isProofFresh(spec)) {
       const out = await runPreflight(spec, signal);
-      if (!out.ok) await endPreflightFailure(out, { job, spec, signal, proofKey: key });
+      if (!out.ok) await endPreflightFailure(out, localBase);
     }
     const onFail = (f: LocalRunnerFailure): Promise<never> =>
-      finishLocalRunnerCause({ ...f, spec, job, signal, proofs, proofKey: key });
+      finishLocalRunnerCause({ ...localBase, ...f });
 
     return await adapter.supervisor!.withRunner(
       spec,
@@ -658,23 +662,16 @@ export function createTransportProvider(
         if (handle.kind === 'embed-stdio' && 'embed' in handle) {
           if (job !== 'embed')
             await end('check: request refused', 'embed-stdio only supports embed');
-          let batches: readonly (readonly MC.EmbedJobInput['items'][number][])[];
-          try {
-            batches = codecs.buildEmbedBatches(input as MC.EmbedJobInput, spec);
-          } catch (err) {
-            return await failPreSend(job, spec, err, signal);
-          }
+          const batches = await tryPreSend(job, spec, signal, () =>
+            codecs.buildEmbedBatches(input as MC.EmbedJobInput, spec),
+          );
           const vectors: MC.EmbedOutputItem[] = [];
           for (const batch of batches) {
             if (signal?.aborted) {
               await finishCall({
+                ...localBase,
                 ending: 'any: caller cancels',
                 phase: 'body',
-                job,
-                spec,
-                signal,
-                proofs,
-                proofKey: key,
                 cause: signal.reason,
               });
             }
@@ -685,24 +682,17 @@ export function createTransportProvider(
             );
           }
           await end('body: decoded success');
-          return {
-            job,
-            output: { vectors } as unknown as MC.ModelJobOutputMap[J],
-            model_short_name: spec.short_name,
-            provider: adapter.descriptor.providerId,
-            latency_ms: Date.now() - started,
-            spend: { bucket: 'local', cost_microusd: 0 },
-          };
+          return makeResult(job, spec, { vectors } as unknown as MC.ModelJobOutputMap[J], started, {
+            bucket: 'local',
+            cost_microusd: 0,
+          });
         }
         if (handle.kind === 'llama-server' && 'baseUrl' in handle) {
           if (!isLoopback(handle.baseUrl))
             await end('check: request refused', 'Local runner not on loopback');
-          let plan: codecs.HttpJobPlan<J>;
-          try {
-            plan = codecs.buildOpenAIJobPlan(job, spec, input, limits, media);
-          } catch (err) {
-            return await failPreSend(job, spec, err, signal);
-          }
+          const plan = await tryPreSend(job, spec, signal, () =>
+            codecs.buildOpenAIJobPlan(job, spec, input, limits, media),
+          );
           const ep: Endpoint = {
             baseUrl: handle.baseUrl,
             apiKey: handle.apiKey,
@@ -725,7 +715,7 @@ export function createTransportProvider(
     [META_SYM]: {
       billed,
       configured: adapter.configured,
-      ...(adapter.unconfiguredReason ? { unconfiguredReason: adapter.unconfiguredReason } : {}),
+      unconfiguredReason: adapter.unconfiguredReason,
       hasLedger: spending !== undefined,
     },
     [BIND_SYM]: (nextBinding) => createTransportProvider(adapter, nextBinding),
@@ -736,9 +726,12 @@ export function createTransportProvider(
       try {
         await endPreflightFailure(out, { job, spec, signal, proofKey: specKey(spec) });
       } catch (err) {
-        if (isModelCallError(err) && err.kind === 'cancelled') throw err;
+        if (safeInstanceOf(err, ModelCallError)) {
+          if (err.kind === 'cancelled') throw err;
+          return { available: false, reason: err.message };
+        }
       }
-      return { available: false, reason: out.message };
+      return { available: false, reason: (!out.cancelled && out.message) || 'Unavailable' };
     },
     async run(job, spec, input, callOptions) {
       const signal = callOptions?.signal;
@@ -753,29 +746,25 @@ export function createTransportProvider(
         });
       }
       const started = Date.now();
-      let media: codecs.PreparedMedia;
-      try {
-        media = await codecs.prepareMedia(job, spec, input, limits);
-      } catch (err) {
-        return await failPreSend(job, spec, err, signal);
-      }
+      const media = await tryPreSend(job, spec, signal, () =>
+        codecs.prepareMedia(job, spec, input, limits),
+      );
       if (adapter.supervisor) return await runLocal(job, spec, input, media, started, callOptions);
-      let plan: codecs.HttpJobPlan<typeof job>;
-      try {
-        plan =
+      const plan = await tryPreSend(
+        job,
+        spec,
+        signal,
+        () =>
           adapter.customHttpPlan?.(job, spec, input, limits, media) ??
-          codecs.buildOpenAIJobPlan(job, spec, input, limits, media, adapter.extraChatBody);
-      } catch (err) {
-        return await failPreSend(job, spec, err, signal);
-      }
-      const fetchFn =
-        adapter.preflight.kind === 'attested'
-          ? adapter.preflight.getClient().fetch
-          : (adapter.fetchImpl ?? fetch);
+          codecs.buildOpenAIJobPlan(job, spec, input, limits, media, adapter.extraChatBody),
+      );
       const ep: Endpoint = {
         baseUrl: adapter.baseUrl ?? '',
         apiKey: adapter.apiKey,
-        fetchFn,
+        fetchFn:
+          adapter.preflight.kind === 'attested'
+            ? adapter.preflight.getClient().fetch
+            : (adapter.fetchImpl ?? fetch),
         pathPrefix: adapter.pathPrefix,
       };
       return await executeHttpPlan(job, spec, plan, ep, started, callOptions);

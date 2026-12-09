@@ -10,6 +10,7 @@ import {
   type HttpJobPlan,
   type HttpJobStep,
 } from '../codecs.ts';
+import { safeInstanceOf } from '../err-msg.ts';
 import { createTransportProvider } from './transport.ts';
 import {
   admitBaseJob,
@@ -97,13 +98,12 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
             `tinfoil (${spec.short_name}) decision missing Private/Secure probabilities`,
           );
         const isPriv = pPriv > pSec;
-        const verdict: MC.SortVerdict = {
+        return {
           item_id: item.item_id,
           window_index: item.window_index,
           level: isPriv ? LEVEL_PRIVATE : LEVEL_SECURE,
           reason: isPriv ? 'Decision favored Private' : 'Decision held Secure',
-        };
-        return { value: verdict };
+        } satisfies MC.SortVerdict;
       },
     });
   }
@@ -136,9 +136,9 @@ export function createTinfoilProvider(options: TinfoilProviderOptions): MC.Model
       kind: 'attested',
       proofLifetime: 'connection',
       getClient,
-      isTrustFailure: (err) => err instanceof AttestationError || err instanceof ConfigurationError,
-      formatTrustFailure: (err) =>
-        `Tinfoil sealed-hardware attestation check failed; refusing to send: ${err instanceof Error ? err.message : String(err)}`,
+      isTrustFailure: (err) =>
+        safeInstanceOf(err, AttestationError) || safeInstanceOf(err, ConfigurationError),
+      trustFailurePrefix: 'Tinfoil sealed-hardware attestation check failed; refusing to send: ',
     },
     customHttpPlan<J extends MC.ModelJob>(job: J, spec: MC.ModelSpec, input: unknown) {
       return job === 'sort' && spec.quirks?.tinfoil_endpoint === 'decisions'

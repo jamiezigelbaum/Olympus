@@ -1,8 +1,9 @@
 // Six-job model router: configured chains at load, preflight-only failover, thin dispatch.
 // Holds zero timers, zero fetch calls, zero spend ledger writes, and zero provider names.
 
-import { MODEL_JOBS, isModelCallError } from '@olympus/memory-core';
+import { MODEL_JOBS, ModelCallError } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
+import { safeInstanceOf } from './err-msg.ts';
 import {
   CALL_ENDINGS,
   bindProviderRuntime,
@@ -88,8 +89,8 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
     spec: MC.ModelSpec,
     extra?: { signal?: AbortSignal; priorSpend?: MC.ModelSpendReport },
   ) => finishCall({ ending: 'any: caller cancels', phase: 'route', job, spec, ...extra });
-  const fault = (job: MC.ModelJob, spec: MC.ModelSpec, message: string, cause: unknown) =>
-    finishCall({ ending: 'any: unexpected fault', phase: 'route', job, spec, message, cause });
+  const fault = (job: MC.ModelJob, spec: MC.ModelSpec, cause: unknown) =>
+    finishCall({ ending: 'any: unexpected fault', phase: 'route', job, spec, cause });
   const failoverKind = CALL_ENDINGS['prove: no response headers'].result;
 
   return {
@@ -115,7 +116,7 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
           lastActive.set(job, { spec, reason });
           return result;
         } catch (err) {
-          if (isModelCallError(err)) {
+          if (safeInstanceOf(err, ModelCallError)) {
             if (signal?.aborted && err.kind !== 'cancelled') {
               await cancel(job, spec, { signal, priorSpend: err.spend });
             }
@@ -127,8 +128,7 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
             throw err;
           }
           if (signal?.aborted) await cancel(job, spec, { signal });
-          const message = err instanceof Error ? err.message : String(err);
-          await fault(job, spec, message, err);
+          await fault(job, spec, err);
         }
       }
 

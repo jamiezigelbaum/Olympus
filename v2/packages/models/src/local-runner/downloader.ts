@@ -5,7 +5,8 @@ import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { Limits, ModelSpec } from '@olympus/memory-core';
-import { runnerCancel, runnerFail } from './process.ts';
+import { errMsg } from '../err-msg.ts';
+import { runnerCancel, runnerFail, unrefTimer } from './process.ts';
 import { extractZipEntry } from './zip.ts';
 
 export interface PinnedArtifact {
@@ -157,7 +158,7 @@ export async function downloadPinnedArtifact(
       stallReason = `Download stalled waiting for ${waitingOn} (${artifact.name}) after ${ms}ms`;
       controller.abort(new Error(stallReason));
     }, ms);
-    if (typeof timer === 'object' && 'unref' in timer) timer.unref();
+    unrefTimer(timer);
   };
   const onAbort = (): void => controller.abort(options.signal?.reason);
   options.signal?.addEventListener('abort', onAbort, { once: true });
@@ -215,7 +216,7 @@ export async function downloadPinnedArtifact(
     return finalPath;
   } catch (err) {
     const partial = await fileSizeOrZero(partPath);
-    const msg = stallReason ?? (err instanceof Error ? err.message : String(err));
+    const msg = stallReason ?? errMsg(err);
     emit('failed', partial, msg);
     throw stallReason ? new Error(stallReason) : err;
   } finally {
@@ -297,10 +298,9 @@ export async function resolveModelAssets(
       return await run();
     } catch (err) {
       if (signal?.aborted) throw runnerCancel(signal.reason);
-      const detail = err instanceof Error ? err.message : String(err);
       throw runnerFail(
         'did_not_start',
-        `Failed to fetch pinned ${label} for "${spec.short_name}": ${detail}`,
+        `Failed to fetch pinned ${label} for "${spec.short_name}": ${errMsg(err)}`,
         err,
       );
     }
@@ -315,7 +315,7 @@ export async function resolveModelAssets(
     ? opts.libraryPathResolver(spec)
     : runtime && dlOpts
       ? await fetchOne('runtime library', () => downloadPinnedRuntimeArtifact(runtime, dlOpts))
-      : modelPath && runtime?.extractedName
+      : modelPath && runtime?.extractedName && runtime.extractedSha256
         ? join(dirname(modelPath), runtime.extractedName)
         : null;
   const librarySha256 = runtime?.extractedSha256 ?? null;

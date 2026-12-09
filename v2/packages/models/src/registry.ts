@@ -8,6 +8,7 @@ import yaml from 'js-yaml';
 import { MODEL_JOBS } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
 import { readNonNegativeQuirk, readPositiveIntQuirk } from './codecs.ts';
+import { errMsg } from './err-msg.ts';
 import {
   KNOWN_PROVIDERS,
   PRICING_QUIRK_KEYS,
@@ -72,11 +73,14 @@ export interface ModelsRegistry {
   ): readonly MC.ModelJobAssignment[];
 }
 
-export interface LoadModelsOptions {
-  readonly defaultFilePath?: string;
-  readonly dataDir?: string;
+export interface RegistryBuildOptions {
   readonly photoSearchEnabled?: boolean;
   readonly allowedProviders?: ReadonlySet<string>;
+}
+
+export interface LoadModelsOptions extends RegistryBuildOptions {
+  readonly defaultFilePath?: string;
+  readonly dataDir?: string;
 }
 
 export class ModelsConfigError extends Error {
@@ -228,10 +232,7 @@ function validateModelEntry(
 export function buildModelsRegistry(
   defaultsRaw: unknown,
   overridesRaw?: unknown,
-  options: {
-    readonly photoSearchEnabled?: boolean;
-    readonly allowedProviders?: ReadonlySet<string>;
-  } = {},
+  options: RegistryBuildOptions = {},
 ): ModelsRegistry {
   if (!isObj(defaultsRaw)) fail('Default models.yaml must be a YAML mapping');
   if (overridesRaw !== undefined && overridesRaw !== null && !isObj(overridesRaw)) {
@@ -357,17 +358,14 @@ function loadYaml(text: string, label: string): unknown {
   try {
     return yaml.load(text);
   } catch (err) {
-    fail(`Failed to parse ${label}: ${err instanceof Error ? err.message : String(err)}`);
+    fail(`Failed to parse ${label}: ${errMsg(err)}`);
   }
 }
 
 export function parseModelsYaml(
   defaultsYaml: string,
   overridesYaml?: string,
-  options?: {
-    readonly photoSearchEnabled?: boolean;
-    readonly allowedProviders?: ReadonlySet<string>;
-  },
+  options?: RegistryBuildOptions,
 ): ModelsRegistry {
   const def = loadYaml(defaultsYaml, 'default models.yaml');
   const ov = overridesYaml?.trim() ? loadYaml(overridesYaml, 'owner models.yaml') : undefined;

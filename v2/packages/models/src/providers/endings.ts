@@ -1,8 +1,9 @@
-// Single table of call endings and sole ending function for @olympus/models (Fourth step).
+// Single table of call endings and sole ending function for @olympus/models (Fifth step).
 // Owns the only src/ call sites for modelError, cancelledError, clearProof, settle, releaseReservation.
 
 import type * as MC from '@olympus/memory-core';
 import { cancelledError, modelError, type TokenUsage } from '../codecs.ts';
+import { errMsg } from '../err-msg.ts';
 import type { LocalRunnerCause } from '../local-runner/process.ts';
 import {
   computeUsageSpend,
@@ -101,10 +102,12 @@ export function createProofStore(): ProofStore {
   };
 }
 
-interface FinishCallCommon {
+export interface FinishCallCommon {
   readonly job: MC.ModelJob;
   readonly spec: MC.ModelSpec;
   readonly message?: string;
+  readonly messagePrefix?: string;
+  readonly redactKey?: string;
   readonly cause?: unknown;
   readonly signal?: AbortSignal;
   readonly proofs?: ProofStore;
@@ -186,7 +189,22 @@ export async function finishCall(i: FinishCallInput): Promise<MC.ModelSpendRepor
   }
   if (res === 'result') return total;
   const kind: MC.ModelCallErrorKind = res === 'retry_prove' || res === 'preserve' ? PE : res;
-  throw modelError(kind, i.spec, row.retryable, i.message ?? i.ending, i.cause, total);
+  const rawMsg =
+    i.message !== undefined
+      ? errMsg(i.message, i.redactKey)
+      : i.messagePrefix !== undefined
+        ? `${i.messagePrefix}${errMsg(i.cause, i.redactKey)}`
+        : i.cause !== undefined
+          ? errMsg(i.cause, i.redactKey)
+          : i.ending;
+  throw modelError(
+    kind,
+    i.spec,
+    row.retryable,
+    rawMsg.length > 0 ? rawMsg : i.ending,
+    i.cause,
+    total,
+  );
 }
 
 const RUNNER_ENDINGS: Readonly<Record<Exclude<LocalRunnerCause, 'cancelled'>, FixedEndingKey>> =
@@ -207,19 +225,11 @@ export async function finishLocalRunnerCause(opts: {
   readonly proofs?: ProofStore;
   readonly proofKey?: string;
 }): Promise<never> {
+  const job = opts.job ?? 'embed';
   if (opts.runnerCause === 'cancelled') {
-    await finishCall({
-      ...opts,
-      ending: 'any: caller cancels',
-      phase: 'prove',
-      job: opts.job ?? 'embed',
-    });
+    await finishCall({ ...opts, job, ending: 'any: caller cancels', phase: 'prove' });
   } else {
-    await finishCall({
-      ...opts,
-      ending: RUNNER_ENDINGS[opts.runnerCause],
-      job: opts.job ?? 'embed',
-    });
+    await finishCall({ ...opts, job, ending: RUNNER_ENDINGS[opts.runnerCause] });
   }
   throw new Error('Unreachable: local runner cause did not end call');
 }

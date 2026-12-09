@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeSync } from 'node:f
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { errMsg } from '../err-msg.ts';
 import {
   parseEmbedHelperArgs,
   parseEmbedHelperConfig,
@@ -260,7 +261,7 @@ function loadConfig(raw: string | undefined): EmbedHelperConfig {
     if (typeof checked === 'string') emitFatal(checked);
     return checked;
   } catch (err) {
-    emitFatal(`Invalid --config JSON: ${err instanceof Error ? err.message : String(err)}`);
+    emitFatal(`Invalid --config JSON: ${errMsg(err)}`);
   }
 }
 
@@ -289,8 +290,7 @@ function main(): void {
   try {
     lib = openLiteRtLibrary(libraryPath);
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    emitFatal(`Failed to load LiteRT-LM native library at ${libraryPath}: ${detail}`);
+    emitFatal(`Failed to load LiteRT-LM native library at ${libraryPath}: ${errMsg(err)}`);
   }
 
   lib.litert_lm_set_min_log_level(cfg.min_log_level);
@@ -346,7 +346,7 @@ function main(): void {
       const b64 = Buffer.from(flat.buffer, flat.byteOffset, flat.byteLength).toString('base64');
       emitFrame({ id: reqId, dimension: outDim, vectors: b64 });
     } catch (err) {
-      emitFrame({ id: reqId, error: err instanceof Error ? err.message : String(err) });
+      emitFrame({ id: reqId, error: errMsg(err) });
     }
   });
   rl.on('close', shutdown);

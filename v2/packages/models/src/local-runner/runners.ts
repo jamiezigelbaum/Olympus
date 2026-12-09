@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { EmbedJobInput, EmbedJobOutput, ModelSpec } from '@olympus/memory-core';
+import { errMsg } from '../err-msg.ts';
 import {
   allocateLoopbackPort,
   parseFramedMessage,
@@ -141,11 +142,11 @@ export function spawnStdioEmbedRunner(
 
     child.stdin?.on('error', (err) => {
       if (startupFatal !== null) return;
-      failProcess(`Embed helper stdin failed: ${err.message}`, err);
+      failProcess(`Embed helper stdin failed: ${errMsg(err)}`, err);
     });
     child.on('error', (err) => {
       if (startupFatal !== null) return;
-      failProcess(`Embed helper failed: ${err.message}`, err);
+      failProcess(`Embed helper failed: ${errMsg(err)}`, err);
     });
     child.on('close', (code, sig) => {
       if (startupFatal !== null) return;
@@ -200,8 +201,7 @@ export function spawnStdioEmbedRunner(
           } catch (err) {
             pending.delete(id);
             callSig?.removeEventListener('abort', onAbort);
-            const msg = err instanceof Error ? err.message : String(err);
-            rej(runnerFail('did_not_start', `Failed to write embed request: ${msg}`, err));
+            rej(runnerFail('did_not_start', `Failed to write embed request: ${errMsg(err)}`, err));
           }
         });
       },
@@ -327,7 +327,7 @@ export async function spawnLlamaServer(
     }
     if (tracked.isExited()) {
       const detail = spawnError
-        ? `failed to start: ${spawnError.message}`
+        ? `failed to start: ${errMsg(spawnError)}`
         : `exited during startup (code ${String(child.exitCode)})`;
       throw runnerFail('did_not_start', `llama-server ${detail}`, spawnError ?? undefined);
     }

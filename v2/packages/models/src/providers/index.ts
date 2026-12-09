@@ -13,15 +13,10 @@ import { createVeniceProvider, veniceDescriptor, type VeniceProviderOptions } fr
 
 export { CALL_ENDINGS, finishCall, finishLocalRunnerCause } from './endings.ts';
 export type { AnyEndingKey, CallEndingRow, EndingKey, FixedEndingKey } from './endings.ts';
-export { createLocalProvider, localDescriptor, type LocalProviderOptions } from './local.ts';
-export { createServerProvider, serverDescriptor, type ServerProviderOptions } from './server.ts';
+export * from './local.ts';
+export * from './server.ts';
 export { createSpendGate, type SpendGate } from './spend-gate.ts';
-export {
-  createTinfoilProvider,
-  tinfoilDescriptor,
-  type TinfoilAttestedClient,
-  type TinfoilProviderOptions,
-} from './tinfoil.ts';
+export * from './tinfoil.ts';
 export {
   bindProviderRuntime,
   getProviderUnconfiguredReason,
@@ -33,12 +28,7 @@ export {
   type PricingQuirkKey,
   type ProviderDescriptor,
 } from './types.ts';
-export {
-  createVeniceProvider,
-  DEFAULT_VENICE_BASE_URL,
-  veniceDescriptor,
-  type VeniceProviderOptions,
-} from './venice.ts';
+export * from './venice.ts';
 
 export const PROVIDER_DESCRIPTORS: ReadonlyMap<string, ProviderDescriptor> = new Map([
   [localDescriptor.providerId, localDescriptor],

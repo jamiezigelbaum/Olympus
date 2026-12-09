@@ -2,6 +2,7 @@
 
 import type { ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
+import { safeInstanceOf } from '../err-msg.ts';
 
 export const FRAME_SEPARATOR = '\x1e';
 
@@ -21,7 +22,7 @@ export class LocalRunnerFailure extends Error {
 }
 
 export const isLocalRunnerFailure = (err: unknown): err is LocalRunnerFailure =>
-  err instanceof LocalRunnerFailure;
+  safeInstanceOf(err, LocalRunnerFailure);
 export const runnerFail = (cause: LocalRunnerCause, msg: string, err?: unknown) =>
   new LocalRunnerFailure(cause, msg, err);
 export const runnerCancel = (reason?: unknown) =>

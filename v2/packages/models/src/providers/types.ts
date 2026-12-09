@@ -44,7 +44,7 @@ export type PreflightSpec =
       readonly proofLifetime: TrustProofLifetime;
       getClient(): AttestedClientHandle;
       isTrustFailure(err: unknown): boolean;
-      formatTrustFailure(err: unknown): string;
+      readonly trustFailurePrefix: string;
     }
   | {
       readonly kind: 'local';

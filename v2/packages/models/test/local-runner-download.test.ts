@@ -384,6 +384,30 @@ describe('Shipped embed helper and runtime wheel downloads', () => {
         } finally {
           await sup.stopAll();
         }
+
+        // Library found beside the model file (no libraryPathResolver) must also match its pinned hash.
+        const runtime = extractPinnedRuntimeArtifact(embedSpec);
+        if (runtime?.extractedName) {
+          const besideLibPath = join(dir, runtime.extractedName);
+          await writeFile(besideLibPath, tampered);
+          const besideSup = new LocalRunnerSupervisor({
+            limits: DEFAULT_LIMITS,
+            modelPathResolver: () => modelPath,
+            getFreeRamBytes: () => 16 * 1024 * 1024 * 1024,
+          });
+          try {
+            let caught: unknown;
+            try {
+              await besideSup.withRunner(embedSpec, undefined, async () => 'never');
+            } catch (err) {
+              caught = err;
+            }
+            expect(isModelCallError(caught) && caught.kind === 'unavailable').toBe(true);
+            expect((caught as Error).message).toMatch(/SHA-256 mismatch/i);
+          } finally {
+            await besideSup.stopAll();
+          }
+        }
       });
     } finally {
       await server.close();

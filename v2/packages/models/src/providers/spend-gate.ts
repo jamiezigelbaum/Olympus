@@ -3,6 +3,7 @@
 
 import type * as MC from '@olympus/memory-core';
 import { readNonNegativeQuirk, type TokenUsage } from '../codecs.ts';
+import { errMsg } from '../err-msg.ts';
 
 export interface SpendRow {
   readonly bucket: string;
@@ -52,7 +53,6 @@ interface BucketState {
 }
 
 const utcDay = (ms: number): string => new Date(ms).toISOString().split('T')[0]!;
-const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 function priceFromCounts(
   spec: MC.ModelSpec,
@@ -154,56 +154,51 @@ export function createSpendGate(options: { limits: MC.Limits; now?: () => number
     return run;
   }
 
-  const cancel = (s?: AbortSignal): SpendAdmitResult => ({
-    ok: false,
-    ending: 'any: caller cancels',
-    cause: s?.reason,
-  });
   const deny = (
     ending: 'admit: cap reached' | 'admit: ledger unavailable',
     message: string,
     cause?: unknown,
-  ): SpendAdmitResult => ({
-    ok: false,
-    ending,
-    message,
-    cause,
-  });
+  ): SpendAdmitResult => ({ ok: false, ending, message, cause });
 
   return {
     admit: ({ bucket, ledger, estimateMicrousd, signal }) =>
       enqueue(bucket, async (): Promise<SpendAdmitResult> => {
-        if (signal?.aborted) return cancel(signal);
+        const cancel = (): SpendAdmitResult => ({
+          ok: false,
+          ending: 'any: caller cancels',
+          cause: signal?.reason,
+        });
+        if (signal?.aborted) return cancel();
         const state = stateFor(bucket);
         while (state.pending.length > 0) {
-          if (signal?.aborted) return cancel(signal);
+          if (signal?.aborted) return cancel();
           const next = state.pending[0]!;
           try {
             await next.ledger.recordSpend(next.row);
             state.pending.shift();
           } catch (err) {
-            if (signal?.aborted) return cancel(signal);
+            if (signal?.aborted) return cancel();
             return deny(
               'admit: ledger unavailable',
-              `Spend could not be recorded for bucket "${bucket}"; refusing to send: ${errText(err)}`,
+              `Spend could not be recorded for bucket "${bucket}"; refusing to send: ${errMsg(err)}`,
               err,
             );
           }
         }
-        if (signal?.aborted) return cancel(signal);
+        if (signal?.aborted) return cancel();
         const dayUtc = utcDay(now());
         let cap: MC.ModelSpendCapStatus;
         try {
           cap = await ledger.checkDailyCap(bucket, dayUtc);
         } catch (err) {
-          if (signal?.aborted) return cancel(signal);
+          if (signal?.aborted) return cancel();
           return deny(
             'admit: ledger unavailable',
-            `Spend could not be recorded because the ledger read failed for bucket "${bucket}": ${errText(err)}`,
+            `Spend could not be recorded because the ledger read failed for bucket "${bucket}": ${errMsg(err)}`,
             err,
           );
         }
-        if (signal?.aborted) return cancel(signal);
+        if (signal?.aborted) return cancel();
         const limit = cap.cap_microusd ?? limits.PROVIDER_DAILY_CAP_MICROUSD;
         let committed = cap.spent_microusd;
         for (const r of state.reservations.values())

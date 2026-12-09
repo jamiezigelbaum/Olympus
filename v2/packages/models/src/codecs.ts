@@ -4,6 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import { LEVEL_PRIVATE, LEVEL_SECURE, ModelCallError } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
+import { errMsg, safeInstanceOf } from './err-msg.ts';
 
 export const FIXED_SEE_INSTRUCTION =
   'Transcribe all visible text and briefly describe what the image shows.';
@@ -27,7 +28,8 @@ export class CodecFailure extends Error {
   }
 }
 
-export const isCodecFailure = (err: unknown): err is CodecFailure => err instanceof CodecFailure;
+export const isCodecFailure = (err: unknown): err is CodecFailure =>
+  safeInstanceOf(err, CodecFailure);
 function refuse(msg: string, cause?: unknown): never {
   throw new CodecFailure('input_refused', msg, cause);
 }
@@ -55,10 +57,6 @@ export interface StreamAccumulator {
   text: string;
 }
 
-export interface StepParseResult {
-  readonly value: unknown;
-}
-
 export interface HttpJobStep {
   readonly path: string;
   readonly payload: StepPayload;
@@ -66,21 +64,14 @@ export interface HttpJobStep {
   readonly maxOutputTokens?: number;
   readonly audioSeconds?: number;
   readonly imageCount?: number;
-  parseJson(data: unknown): StepParseResult;
+  parseJson(data: unknown): unknown;
   parseSseEvent?(data: unknown, acc: StreamAccumulator): void;
-  finalizeSse?(acc: StreamAccumulator): StepParseResult;
+  finalizeSse?(acc: StreamAccumulator): unknown;
 }
 
 export interface HttpJobPlan<J extends MC.ModelJob> {
   readonly steps: readonly HttpJobStep[];
   assemble(values: readonly unknown[]): MC.ModelJobOutputMap[J];
-}
-
-interface RawUsage {
-  readonly prompt_tokens?: number;
-  readonly input_tokens?: number;
-  readonly completion_tokens?: number;
-  readonly output_tokens?: number;
 }
 
 export const modelError = (
@@ -160,8 +151,7 @@ async function readInput(filePath: string, spec: MC.ModelSpec): Promise<Buffer> 
   try {
     return await readFile(filePath);
   } catch (err) {
-    const raw = err instanceof Error ? err.message : String(err);
-    refuse(`Failed to read file for ${spec.short_name}: ${raw}`, err);
+    refuse(`Failed to read file for ${spec.short_name}: ${errMsg(err)}`, err);
   }
 }
 
@@ -322,7 +312,11 @@ export function buildEmbedBatches(
   return sliceBatches(input.items, readPositiveIntQuirk(spec, 'max_batch_items'));
 }
 
-function parseUsage(u?: RawUsage | null): TokenUsage | undefined {
+export function extractUsageFromPayload(data: unknown): TokenUsage | undefined {
+  const u =
+    data && typeof data === 'object'
+      ? (data as { usage?: Record<string, unknown> | null }).usage
+      : undefined;
   if (!u || typeof u !== 'object') return undefined;
   const rawIn = u.prompt_tokens ?? u.input_tokens;
   const rawOut = u.completion_tokens ?? u.output_tokens;
@@ -332,11 +326,6 @@ function parseUsage(u?: RawUsage | null): TokenUsage | undefined {
     ? { inputTokens: hasIn ? rawIn : 0, outputTokens: hasOut ? rawOut : 0 }
     : undefined;
 }
-
-export const extractUsageFromPayload = (data: unknown): TokenUsage | undefined =>
-  data && typeof data === 'object'
-    ? parseUsage((data as { usage?: RawUsage | null }).usage)
-    : undefined;
 
 function chatStep(
   spec: MC.ModelSpec,
@@ -364,14 +353,14 @@ function chatStep(
       const r = data as { choices?: Array<{ message?: { content?: string } }> } | null;
       const text = r?.choices?.[0]?.message?.content;
       if (typeof text !== 'string') decodeFail(`${spec.short_name} missing chat text`);
-      return { value: parseText(text) };
+      return parseText(text);
     },
     parseSseEvent(data, acc) {
       const c = data as { choices?: Array<{ delta?: { content?: string } }> } | null;
       const delta = c?.choices?.[0]?.delta?.content;
       if (typeof delta === 'string') acc.text += delta;
     },
-    finalizeSse: (acc) => ({ value: parseText(acc.text) }),
+    finalizeSse: (acc) => parseText(acc.text),
   };
 }
 
@@ -514,7 +503,7 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
           if (typeof item.index === 'number' && batch[item.index])
             scores.push({ id: batch[item.index]!.id, score: item.relevance_score ?? 0 });
         }
-        return { value: scores };
+        return scores;
       },
     }));
     return {
@@ -552,22 +541,19 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
               text: s.text ?? '',
             }))
           : undefined;
-        const out: MC.TranscribeJobOutput = {
+        return {
           text: r.text,
           ...(typeof r.language === 'string' ? { language: r.language } : {}),
           duration_seconds: dur,
           ...(segs && segs.length > 0 ? { segments: segs } : {}),
-        };
-        return { value: out };
+        } satisfies MC.TranscribeJobOutput;
       },
       parseSseEvent(data, acc) {
         const ev = data as { delta?: string; text?: string } | null;
         if (typeof ev?.delta === 'string') acc.text += ev.delta;
         else if (typeof ev?.text === 'string') acc.text = ev.text;
       },
-      finalizeSse: (acc) => ({
-        value: { text: acc.text, duration_seconds: dur } as MC.TranscribeJobOutput,
-      }),
+      finalizeSse: (acc): MC.TranscribeJobOutput => ({ text: acc.text, duration_seconds: dur }),
     });
   }
 

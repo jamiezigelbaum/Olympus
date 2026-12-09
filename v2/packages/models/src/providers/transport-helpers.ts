@@ -2,13 +2,21 @@
 
 import type * as MC from '@olympus/memory-core';
 import * as codecs from '../codecs.ts';
+import { safeInstanceOf } from '../err-msg.ts';
 import type { FixedEndingKey } from './endings.ts';
 
 export class BodyErr extends Error {
   readonly kind: 'cancelled' | 'stall' | 'reset';
-  constructor(kind: 'cancelled' | 'stall' | 'reset', message: string, cause?: unknown) {
-    super(message, cause !== undefined ? { cause } : undefined);
+  readonly messagePrefix?: string;
+  constructor(
+    kind: 'cancelled' | 'stall' | 'reset',
+    message?: string,
+    cause?: unknown,
+    messagePrefix?: string,
+  ) {
+    super(message ?? '', cause !== undefined ? { cause } : undefined);
     this.kind = kind;
+    this.messagePrefix = messagePrefix;
   }
 }
 
@@ -18,7 +26,8 @@ export type ClassifiedBodyErr =
   | {
       readonly kind: 'fixed';
       readonly ending: FixedEndingKey;
-      readonly message: string;
+      readonly message?: string;
+      readonly messagePrefix?: string;
       readonly cause?: unknown;
     };
 
@@ -30,12 +39,6 @@ export const isRedirect = (r: Response) =>
 
 export const stallMsg = (first: boolean, job: MC.ModelJob, s: MC.ModelSpec, ms: number) =>
   `Model response stalled ${first ? 'waiting for first byte' : 'between bytes'} on "${job}" (${s.provider}/${s.short_name}) after ${ms}ms`;
-
-export function errMsg(err: unknown, apiKey?: string): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const masked = raw.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
-  return apiKey ? masked.split(apiKey).join('[redacted]') : masked;
-}
 
 export function isLoopback(rawUrl: string): boolean {
   try {
@@ -71,25 +74,22 @@ export async function raceAbort<T>(
   }
 }
 
-export function classifyBodyErr(
-  err: unknown,
-  signal?: AbortSignal,
-  apiKey?: string,
-): ClassifiedBodyErr {
+export function classifyBodyErr(err: unknown, signal?: AbortSignal): ClassifiedBodyErr {
   if (signal?.aborted) return { kind: 'cancelled', cause: signal.reason };
-  if (err instanceof BodyErr) {
+  if (safeInstanceOf(err, BodyErr)) {
     if (err.kind === 'cancelled') return { kind: 'cancelled', cause: err.cause };
     const ending: FixedEndingKey =
       err.kind === 'stall' ? 'body: stalls between bytes' : 'body: connection reset';
-    return { kind: 'fixed', ending, message: err.message, cause: err.cause };
-  }
-  if (codecs.isCodecFailure(err) || err instanceof SyntaxError) {
     return {
       kind: 'fixed',
-      ending: 'body: undecodable success',
-      message: errMsg(err, apiKey),
-      cause: err,
+      ending,
+      message: err.message || undefined,
+      messagePrefix: err.messagePrefix,
+      cause: err.cause,
     };
+  }
+  if (codecs.isCodecFailure(err) || safeInstanceOf(err, SyntaxError)) {
+    return { kind: 'fixed', ending: 'body: undecodable success', cause: err };
   }
   return { kind: 'unexpected' };
 }

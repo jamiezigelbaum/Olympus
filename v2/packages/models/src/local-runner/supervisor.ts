@@ -3,7 +3,8 @@
 import { freemem } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
+import { ModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
+import { errMsg, safeInstanceOf } from '../err-msg.ts';
 import { finishLocalRunnerCause } from '../providers/index.ts';
 import { resolveModelAssets, type DownloadProgressEvent } from './downloader.ts';
 import { buildEmbedCommand } from './embed-config.ts';
@@ -236,11 +237,10 @@ export class LocalRunnerSupervisor {
           });
         } catch (err) {
           if (controller.signal.aborted) throw runnerCancel(controller.signal.reason);
-          if (isLocalRunnerFailure(err) || isModelCallError(err)) throw err;
-          const detail = err instanceof Error ? err.message : String(err);
+          if (isLocalRunnerFailure(err) || safeInstanceOf(err, ModelCallError)) throw err;
           throw runnerFail(
             'did_not_start',
-            `Failed to start local runner for "${spec.short_name}": ${detail}`,
+            `Failed to start local runner for "${spec.short_name}": ${errMsg(err)}`,
             err,
           );
         }
