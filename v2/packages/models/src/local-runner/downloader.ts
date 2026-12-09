@@ -18,6 +18,7 @@ export interface PinnedArtifact {
 export interface PinnedRuntimeArtifact extends PinnedArtifact {
   readonly archiveEntry?: string;
   readonly extractedName?: string;
+  readonly extractedSha256?: string;
 }
 
 export type DownloadStatus = 'downloading' | 'verifying' | 'verified' | 'failed';
@@ -44,10 +45,15 @@ function parsePinnedArtifact(raw: unknown): PinnedArtifact | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const { name, url, bytes, sha256 } = raw as Record<string, unknown>;
   if (
-    typeof name !== 'string' || !name.trim() ||
-    typeof url !== 'string' || !url.trim() ||
-    typeof bytes !== 'number' || !Number.isInteger(bytes) || bytes < 0 ||
-    typeof sha256 !== 'string' || !sha256.trim()
+    typeof name !== 'string' ||
+    !name.trim() ||
+    typeof url !== 'string' ||
+    !url.trim() ||
+    typeof bytes !== 'number' ||
+    !Number.isInteger(bytes) ||
+    bytes < 0 ||
+    typeof sha256 !== 'string' ||
+    !sha256.trim()
   ) {
     return null;
   }
@@ -70,10 +76,12 @@ export function extractPinnedRuntimeArtifact(
   const rec = raw as Record<string, unknown>;
   const entry = typeof rec.archive_entry === 'string' ? rec.archive_entry.trim() : '';
   const extracted = typeof rec.extracted_name === 'string' ? rec.extracted_name.trim() : '';
+  const extractedSha = typeof rec.extracted_sha256 === 'string' ? rec.extracted_sha256.trim() : '';
   return {
     ...base,
     ...(entry ? { archiveEntry: entry } : {}),
     ...(extracted ? { extractedName: extracted } : {}),
+    ...(extractedSha ? { extractedSha256: extractedSha } : {}),
   };
 }
 
@@ -220,21 +228,36 @@ export async function downloadPinnedRuntimeArtifact(
   artifact: PinnedRuntimeArtifact,
   options: DownloadOptions,
 ): Promise<string> {
-  const archivePath = await downloadPinnedArtifact(artifact, options);
   if (!artifact.archiveEntry) {
-    return archivePath;
+    return downloadPinnedArtifact(artifact, options);
+  }
+  const expectedExtractedSha = artifact.extractedSha256?.trim().toLowerCase();
+  if (!expectedExtractedSha) {
+    throw new Error(
+      `Pinned runtime artifact ${artifact.name} is missing extracted_sha256 checksum for ${artifact.archiveEntry}`,
+    );
   }
   const outDir = join(options.destDir, 'runtime', artifact.sha256.toLowerCase());
   const fileName = artifact.extractedName ?? basename(artifact.archiveEntry);
   const outPath = join(outDir, fileName);
   if ((await fileSizeOrZero(outPath)) > 0) {
-    return outPath;
+    if ((await sha256File(outPath)) === expectedExtractedSha) {
+      return outPath;
+    }
+    await unlink(outPath).catch(() => undefined);
   }
+  const archivePath = await downloadPinnedArtifact(artifact, options);
   await mkdir(outDir, { recursive: true });
   const archiveBytes = await readFile(archivePath);
   const extracted = extractZipEntry(archiveBytes, artifact.archiveEntry);
   if (!extracted) {
     throw new Error(`Archive ${artifact.name} does not contain ${artifact.archiveEntry}`);
+  }
+  const actualSha = createHash('sha256').update(extracted).digest('hex');
+  if (actualSha !== expectedExtractedSha) {
+    throw new Error(
+      `SHA-256 mismatch for extracted ${fileName}: expected ${expectedExtractedSha}, got ${actualSha}`,
+    );
   }
   const partPath = `${outPath}.part`;
   await writeFile(partPath, extracted);
@@ -256,6 +279,7 @@ export async function resolveModelAssets(
 ): Promise<{
   readonly modelPath: string | null;
   readonly libraryPath: string | null;
+  readonly librarySha256: string | null;
   readonly cacheDir: string | null;
 }> {
   const dlOpts = opts.modelsDir
@@ -296,6 +320,7 @@ export async function resolveModelAssets(
       : modelPath && runtime?.extractedName
         ? join(dirname(modelPath), runtime.extractedName)
         : null;
+  const librarySha256 = runtime?.extractedSha256 ?? null;
   const cacheDir = opts.modelsDir ? join(opts.modelsDir, 'cache') : null;
-  return { modelPath, libraryPath, cacheDir };
+  return { modelPath, libraryPath, librarySha256, cacheDir };
 }

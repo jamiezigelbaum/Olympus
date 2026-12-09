@@ -28,7 +28,9 @@ test('must-hold: startup health checks use the configured poll interval', async 
     const launcher = join(dir, 'launcher');
     const modelPath = join(dir, 'weights.gguf');
     await writeFile(modelPath, 'fixture weights');
-    await writeFile(script, `
+    await writeFile(
+      script,
+      `
 const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
 let checks = 0;
 Bun.serve({
@@ -42,7 +44,8 @@ Bun.serve({
     return new Response(null, { status: checks === 1 ? 503 : 200 });
   },
 });
-`);
+`,
+    );
     await writeFile(launcher, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
     await chmod(launcher, 0o700);
 
@@ -75,22 +78,27 @@ async function probeShippedHelper(dir: string, useDefaultCommand: boolean) {
   await writeFile(modelPath, 'fixture weights with no native library beside them');
 
   // Observe the actual Bun entrypoint without replacing the helper.
-  await writeFile(preload, `
+  await writeFile(
+    preload,
+    `
 import { writeFileSync } from 'node:fs';
 
 if (process.argv[1] === ${JSON.stringify(shippedHelper)}) {
   writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ pid: process.pid }));
 }
-`);
+`,
+  );
 
-  await writeFile(driver, `
+  await writeFile(
+    driver,
+    `
 import { existsSync, readFileSync } from 'node:fs';
 import { DEFAULT_LIMITS, isModelCallError } from ${JSON.stringify(
-    import.meta.resolve('@olympus/memory-core'),
-  )};
+      import.meta.resolve('@olympus/memory-core'),
+    )};
 import { loadModelsRegistry, LocalRunnerSupervisor } from ${JSON.stringify(
-    import.meta.resolve('@olympus/models'),
-  )};
+      import.meta.resolve('@olympus/models'),
+    )};
 
 const registry = await loadModelsRegistry();
 const [spec] = registry.jobs.embed;
@@ -126,7 +134,8 @@ try {
 } finally {
   await supervisor.stopAll();
 }
-`);
+`,
+  );
 
   const { stdout } = await runProcess(process.execPath, [driver], {
     cwd: dir,

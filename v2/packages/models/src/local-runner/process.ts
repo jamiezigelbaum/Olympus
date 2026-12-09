@@ -2,11 +2,7 @@
 
 import type { ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
-import {
-  ModelCallError,
-  type ModelCallErrorKind,
-  type ModelSpec,
-} from '@olympus/memory-core';
+import { ModelCallError, type ModelCallErrorKind, type ModelSpec } from '@olympus/memory-core';
 
 export const FRAME_SEPARATOR = '\x1e';
 

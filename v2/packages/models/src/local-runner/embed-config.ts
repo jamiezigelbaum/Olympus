@@ -19,11 +19,13 @@ export interface EmbedHelperConfig {
   readonly overflow_strategy: number;
   readonly normalize: boolean;
   readonly min_log_level: number;
+  readonly query_prefix: string;
+  readonly document_prefix: string;
   readonly device_order: readonly DeviceAttempt[];
 }
 
 export type ParsedEmbedHelperArgs = Partial<
-  Record<'modelPath' | 'libraryPath' | 'cacheDir' | 'configRaw', string>
+  Record<'modelPath' | 'libraryPath' | 'librarySha256' | 'cacheDir' | 'configRaw', string>
 >;
 
 const ACTIVATION_MODES: Readonly<Record<string, number>> = { float32: 0 };
@@ -39,6 +41,7 @@ const POS_INT_KEYS = [
 const FLAG_MAP: Readonly<Record<string, keyof ParsedEmbedHelperArgs>> = {
   '--model': 'modelPath',
   '--library': 'libraryPath',
+  '--library-sha256': 'librarySha256',
   '--cache-dir': 'cacheDir',
   '--config': 'configRaw',
 };
@@ -76,6 +79,8 @@ export function parseEmbedHelperConfig(raw: unknown): EmbedHelperConfig | string
   if (overflow === undefined) return 'Missing valid setting: overflow_strategy';
   if (typeof r.normalize !== 'boolean') return 'Missing boolean setting: normalize';
   if (!isInt(r.min_log_level, 0)) return 'Missing non-negative integer setting: min_log_level';
+  if (typeof r.query_prefix !== 'string') return 'Missing string setting: query_prefix';
+  if (typeof r.document_prefix !== 'string') return 'Missing string setting: document_prefix';
   const deviceOrder = readDeviceOrder(r.device_order);
   if (!deviceOrder) return 'Missing non-empty setting: device_order';
   return {
@@ -84,6 +89,8 @@ export function parseEmbedHelperConfig(raw: unknown): EmbedHelperConfig | string
     overflow_strategy: overflow,
     normalize: r.normalize,
     min_log_level: r.min_log_level,
+    query_prefix: r.query_prefix,
+    document_prefix: r.document_prefix,
     device_order: deviceOrder,
   } as unknown as EmbedHelperConfig;
 }
@@ -111,6 +118,7 @@ export function buildEmbedCommand(
   ctx: {
     readonly modelPath: string | null;
     readonly libraryPath?: string | null;
+    readonly librarySha256?: string | null;
     readonly cacheDir?: string | null;
   },
 ): readonly string[] {
@@ -124,6 +132,7 @@ export function buildEmbedCommand(
     usingDefault || (typeof base[1] === 'string' && resolve(base[1]) === shippedPath);
   if (isShipped) {
     if (ctx.libraryPath) cmd.push('--library', ctx.libraryPath);
+    if (ctx.librarySha256) cmd.push('--library-sha256', ctx.librarySha256);
     if (ctx.cacheDir) cmd.push('--cache-dir', ctx.cacheDir);
     const embedConfig = extractEmbedHelperConfig(spec);
     if (embedConfig) cmd.push('--config', JSON.stringify(embedConfig));

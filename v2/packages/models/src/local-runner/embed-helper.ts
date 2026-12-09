@@ -2,6 +2,7 @@
 // All model settings arrive from models.yaml via --config; this file holds no model numbers.
 
 import { dlopen, FFIType, ptr, toArrayBuffer, type Pointer } from 'bun:ffi';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -73,24 +74,48 @@ function openLiteRtLibrary(libraryPath: string) {
 
 type LiteRtSymbols = ReturnType<typeof openLiteRtLibrary>;
 
+const ALLOWED_ITEM_KEYS = new Set(['text', 'image', 'image_bytes', 'task']);
+
 function assertImageSize(size: number, maxBytes: number, label: string): void {
   if (size <= 0) throw new Error(`${label} is empty`);
   if (size > maxBytes) throw new Error(`${label} exceeds model cap (${maxBytes} bytes)`);
 }
 
 function readImageBytes(item: Record<string, unknown>, maxImageBytes: number): Buffer | null {
-  if (typeof item.image_bytes === 'string' && item.image_bytes.length > 0) {
+  const hasImageBytes = item.image_bytes !== undefined;
+  const hasImagePath = item.image !== undefined;
+  if (hasImageBytes && hasImagePath) {
+    throw new Error('Embed item cannot specify both image_path and image_bytes');
+  }
+  if (hasImageBytes) {
+    if (typeof item.image_bytes !== 'string' || item.image_bytes.length === 0) {
+      throw new Error('Image bytes payload is empty');
+    }
     const decoded = Buffer.from(item.image_bytes, 'base64');
     assertImageSize(decoded.byteLength, maxImageBytes, 'Image bytes payload');
     return decoded;
   }
-  if (typeof item.image === 'string' && item.image.length > 0) {
+  if (hasImagePath) {
+    if (typeof item.image !== 'string' || item.image.length === 0) {
+      throw new Error('Image path must be a non-empty string');
+    }
     const info = statSync(item.image);
     if (!info.isFile()) throw new Error(`Image path is not a regular file: ${item.image}`);
     assertImageSize(info.size, maxImageBytes, `Image file ${item.image}`);
     return readFileSync(item.image);
   }
   return null;
+}
+
+function verifyLibraryChecksum(libraryPath: string, expectedSha256: string | undefined): void {
+  if (!expectedSha256) return;
+  const expected = expectedSha256.trim().toLowerCase();
+  const actual = createHash('sha256').update(readFileSync(libraryPath)).digest('hex');
+  if (actual !== expected) {
+    emitFatal(
+      `LiteRT-LM native library SHA-256 mismatch at ${libraryPath}: expected ${expected}, got ${actual}`,
+    );
+  }
 }
 
 function createEngine(
@@ -131,6 +156,44 @@ function createEngine(
   emitFatal('LiteRT-LM failed to initialize embedding engine on any configured device');
 }
 
+export interface PreparedEmbedInput {
+  readonly text: string;
+  readonly imageBuf: Buffer | null;
+}
+
+export function prepareEmbedItem(
+  item: Record<string, unknown>,
+  activeVision: boolean,
+  cfg: EmbedHelperConfig,
+): PreparedEmbedInput {
+  for (const key of Object.keys(item)) {
+    if (!ALLOWED_ITEM_KEYS.has(key)) {
+      throw new Error(`Unsupported embed item field: ${key}`);
+    }
+  }
+  if (item.text !== undefined && typeof item.text !== 'string') {
+    throw new Error('Embed item text must be a string');
+  }
+  if (item.task !== undefined && item.task !== 'query' && item.task !== 'document') {
+    throw new Error(`Unsupported embed task: ${String(item.task)}`);
+  }
+  const rawText = item.text ?? '';
+  const imageBuf = readImageBytes(item, cfg.max_image_bytes);
+  if (imageBuf && !activeVision) {
+    throw new Error('Image embedding requested while vision encoder is unavailable');
+  }
+  if (rawText.length === 0 && !imageBuf) {
+    throw new Error('Embed item requires non-empty text or an image');
+  }
+  const text =
+    item.task === 'query'
+      ? `${cfg.query_prefix}${rawText}`
+      : item.task === 'document'
+        ? `${cfg.document_prefix}${rawText}`
+        : rawText;
+  return { text, imageBuf };
+}
+
 function embedOneItem(
   lib: LiteRtSymbols,
   engine: Pointer,
@@ -139,22 +202,17 @@ function embedOneItem(
   activeVision: boolean,
   cfg: EmbedHelperConfig,
 ): { dim: number; vector: Float32Array } {
-  const text = typeof item.text === 'string' ? item.text : '';
-  const imageBuf = readImageBytes(item, cfg.max_image_bytes);
-  if (imageBuf && !activeVision) {
-    throw new Error('Image embedding requested while vision encoder is unavailable');
-  }
-  if (text.length === 0 && !imageBuf) {
-    throw new Error('Embed item requires non-empty text or an image');
-  }
+  const { text, imageBuf } = prepareEmbedItem(item, activeVision, cfg);
 
   const handles: Pointer[] = [];
   const pinned: Buffer[] = [];
   const pushInput = (kind: number, buf: Buffer, label: string): void => {
     pinned.push(buf);
-    const h = lib.litert_lm_input_data_create(kind, ptr(buf), BigInt(buf.byteLength)) as
-      | Pointer
-      | null;
+    const h = lib.litert_lm_input_data_create(
+      kind,
+      ptr(buf),
+      BigInt(buf.byteLength),
+    ) as Pointer | null;
     if (!h) throw new Error(`LiteRT-LM failed to create ${label} input handle`);
     handles.push(h);
   };
@@ -225,6 +283,7 @@ function main(): void {
     'Embedding model weights',
   );
   const cfg = loadConfig(args.configRaw);
+  verifyLibraryChecksum(libraryPath, args.librarySha256);
 
   let lib: LiteRtSymbols;
   try {

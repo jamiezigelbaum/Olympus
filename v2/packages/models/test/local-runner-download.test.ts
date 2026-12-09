@@ -17,6 +17,7 @@ import {
   extractEmbedHelperConfig,
   parseEmbedHelperConfig,
 } from '../src/local-runner/embed-config.ts';
+import { prepareEmbedItem } from '../src/local-runner/embed-helper.ts';
 import { extractZipEntry } from '../src/local-runner/zip.ts';
 import { startFakeModelServer } from './helpers.ts';
 import { makeLocalSpec } from './local-runner-test-spec.ts';
@@ -267,6 +268,8 @@ describe('Shipped embed helper and runtime wheel downloads', () => {
     expect(parsed.overflow_strategy).toBe(0);
     expect(parsed.normalize).toBe(true);
     expect(parsed.min_log_level).toBe(4);
+    expect(parsed.query_prefix).toBe('task: search result | query: ');
+    expect(parsed.document_prefix).toBe('title: none | text: ');
     expect(parsed.device_order).toEqual([
       { device: 'gpu', vision: true },
       { device: 'cpu', vision: true },
@@ -278,9 +281,113 @@ describe('Shipped embed helper and runtime wheel downloads', () => {
       const rt = extractPinnedRuntimeArtifact(spec, platform);
       expect(rt).not.toBeNull();
       expect(rt?.sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(rt?.extractedSha256).toMatch(/^[a-f0-9]{64}$/);
       expect(rt?.archiveEntry).toContain('liblitert-lm.');
     }
     expect(typeof parseEmbedHelperConfig({ dimension: 768 })).toBe('string');
+  });
+
+  test('prepareEmbedItem applies task prefixes and refuses invalid or conflicting fields', async () => {
+    const registry = await loadModelsRegistry();
+    const spec = registry.jobs.embed[0]!;
+    const cfg = parseEmbedHelperConfig(extractEmbedHelperConfig(spec));
+    if (typeof cfg === 'string') throw new Error(cfg);
+
+    expect(prepareEmbedItem({ text: 'garden wall', task: 'query' }, true, cfg).text).toBe(
+      'task: search result | query: garden wall',
+    );
+    expect(prepareEmbedItem({ text: 'garden wall', task: 'document' }, true, cfg).text).toBe(
+      'title: none | text: garden wall',
+    );
+    expect(prepareEmbedItem({ text: 'garden wall' }, true, cfg).text).toBe('garden wall');
+    const b64 = Buffer.from([1, 2, 3]).toString('base64');
+    const imgOnly = prepareEmbedItem({ text: '', image_bytes: b64 }, true, cfg);
+    expect(imgOnly.text).toBe('');
+    expect(imgOnly.imageBuf?.byteLength).toBe(3);
+
+    expect(() => prepareEmbedItem({ text: 'hi', task: 'bogus' }, true, cfg)).toThrow(
+      /Unsupported embed task/,
+    );
+    expect(() =>
+      prepareEmbedItem({ text: 'hi', image: '/tmp/a.jpg', image_bytes: b64 }, true, cfg),
+    ).toThrow(/both image_path and image_bytes/);
+    expect(() => prepareEmbedItem({ text: 'hi', image_bytes: '' }, true, cfg)).toThrow(/empty/);
+    expect(() => prepareEmbedItem({ text: 'hi', image: '' }, true, cfg)).toThrow(/non-empty/);
+    expect(() => prepareEmbedItem({ text: '', task: 'document' }, true, cfg)).toThrow(
+      /non-empty text or an image/,
+    );
+    expect(() => prepareEmbedItem({ text: 'hi', extra: true }, true, cfg)).toThrow(
+      /Unsupported embed item field/,
+    );
+  });
+
+  test('refuses runtime archive missing extracted_sha256 and refuses tampered library before dlopen', async () => {
+    const library = Buffer.from('fake-native-library-for-checksum-check');
+    const tampered = Buffer.from(library);
+    tampered[0] = tampered[0]! ^ 1;
+    const wheel = buildTestZip([{ name: 'litert_lm/liblitert-lm.dylib', data: library }]);
+    const server = await startFakeModelServer((_req, res) => {
+      res.end(wheel);
+    });
+    try {
+      await withTempDir('olympus-rt-guard-', async (dir) => {
+        const spec = makeLocalSpec();
+        await expect(
+          downloadPinnedRuntimeArtifact(
+            {
+              name: 'no-ext-sha.whl',
+              url: `${server.baseUrl}/no-ext-sha.whl`,
+              bytes: wheel.byteLength,
+              sha256: createHash('sha256').update(wheel).digest('hex'),
+              archiveEntry: 'litert_lm/liblitert-lm.dylib',
+            },
+            { spec, destDir: dir, limits: DEFAULT_LIMITS },
+          ),
+        ).rejects.toThrow(/extracted_sha256/);
+
+        await expect(
+          downloadPinnedRuntimeArtifact(
+            {
+              name: 'bad-ext-sha.whl',
+              url: `${server.baseUrl}/bad-ext-sha.whl`,
+              bytes: wheel.byteLength,
+              sha256: createHash('sha256').update(wheel).digest('hex'),
+              archiveEntry: 'litert_lm/liblitert-lm.dylib',
+              extractedName: 'liblitert-lm.dylib',
+              extractedSha256: '0'.repeat(64),
+            },
+            { spec, destDir: dir, limits: DEFAULT_LIMITS },
+          ),
+        ).rejects.toThrow(/SHA-256 mismatch/);
+
+        const registry = await loadModelsRegistry();
+        const embedSpec = registry.jobs.embed[0]!;
+        const modelPath = join(dir, 'weights.litertlm');
+        const libPath = join(dir, 'tampered.dylib');
+        await writeFile(modelPath, 'fake-weights');
+        await writeFile(libPath, tampered);
+        const sup = new LocalRunnerSupervisor({
+          limits: DEFAULT_LIMITS,
+          modelPathResolver: () => modelPath,
+          libraryPathResolver: () => libPath,
+          getFreeRamBytes: () => 16 * 1024 * 1024 * 1024,
+        });
+        try {
+          let caught: unknown;
+          try {
+            await sup.withRunner(embedSpec, undefined, async () => 'never');
+          } catch (err) {
+            caught = err;
+          }
+          expect(isModelCallError(caught) && caught.kind === 'unavailable').toBe(true);
+          expect((caught as Error).message).toMatch(/SHA-256 mismatch/i);
+        } finally {
+          await sup.stopAll();
+        }
+      });
+    } finally {
+      await server.close();
+    }
   });
 
   test('shipped embed-helper reports clean unavailable fatals with no leaked child across missing assets', async () => {

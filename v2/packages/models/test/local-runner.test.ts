@@ -682,4 +682,30 @@ for await (const line of requests) {
       }
     });
   });
+
+  test('embed helper exit before ready stays unavailable (never took a request)', async () => {
+    await withTempDir('olympus-embed-early-exit-', async (dir) => {
+      const earlyExit = join(dir, 'early-exit.ts');
+      await writeFile(earlyExit, 'process.exit(1);\n');
+      const supervisor = new LocalRunnerSupervisor({
+        limits: DEFAULT_LIMITS,
+        embedHelperCommand: [process.execPath, earlyExit],
+      });
+      const provider = createLocalProvider({ supervisor, limits: DEFAULT_LIMITS });
+      const spec = makeLocalSpec({ min_ram_gb: 0 });
+      try {
+        const error: unknown = await provider
+          .run('embed', spec, { items: [{ id: 'e1', text: 'hello' }] })
+          .then(
+            () => fail('Expected early exit to reject'),
+            (rejection: unknown) => rejection,
+          );
+        if (!isModelCallError(error)) fail('Expected a typed model call error');
+        expect(error.kind).toBe('unavailable');
+        expect(error.retryable).toBe(true);
+      } finally {
+        await supervisor.stopAll();
+      }
+    });
+  });
 });

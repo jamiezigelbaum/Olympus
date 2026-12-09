@@ -6,13 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { isModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
 import { resolveModelAssets, type DownloadProgressEvent } from './downloader.ts';
 import { buildEmbedCommand } from './embed-config.ts';
-import {
-  localCancel,
-  localErr,
-  raceWithAbort,
-  unrefTimer,
-  type TrackedChild,
-} from './process.ts';
+import { localCancel, localErr, raceWithAbort, unrefTimer, type TrackedChild } from './process.ts';
 import { spawnLlamaServer, spawnStdioEmbedRunner, type RunnerHandle } from './runners.ts';
 
 export {
@@ -35,6 +29,7 @@ export type RunnerFactory = (
     readonly signal?: AbortSignal;
     readonly modelPath: string | null;
     readonly libraryPath?: string | null;
+    readonly librarySha256?: string | null;
     readonly cacheDir?: string | null;
   },
 ) => Promise<RunnerHandle>;
@@ -225,6 +220,7 @@ export class LocalRunnerSupervisor {
             signal: controller.signal,
             modelPath: assets.modelPath,
             libraryPath: assets.libraryPath,
+            librarySha256: assets.librarySha256,
             cacheDir: assets.cacheDir,
           });
         } catch (err) {
@@ -278,7 +274,11 @@ export class LocalRunnerSupervisor {
 
       let pending = this.starting.get(key);
       if (pending?.stopped) {
-        await raceWithAbort(pending.promise.catch(() => undefined), spec, signal);
+        await raceWithAbort(
+          pending.promise.catch(() => undefined),
+          spec,
+          signal,
+        );
         continue;
       }
       if (!pending) {

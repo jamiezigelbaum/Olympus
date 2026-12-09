@@ -18,7 +18,9 @@ const spec: ModelSpec = {
 
 async function writeHelper(dir: string, noisy: boolean): Promise<string> {
   const helper = join(dir, 'embed-helper.mjs');
-  await writeFile(helper, String.raw`
+  await writeFile(
+    helper,
+    String.raw`
 import { createInterface } from 'node:readline';
 
 const noisy = ${noisy};
@@ -49,7 +51,8 @@ for await (const request of requests) {
   }
   reply(result);
 }
-`);
+`,
+  );
   return helper;
 }
 
@@ -78,7 +81,8 @@ function helperPids(helper: string): number[] {
   const listing = execFileSync('ps', ['-axww', '-o', 'pid=', '-o', 'command='], {
     encoding: 'utf8',
   });
-  return listing.split('\n')
+  return listing
+    .split('\n')
     .filter((line) => line.trimEnd().endsWith(` ${helper}`))
     .map((line) => Number(line.trimStart().split(/\s+/, 1)[0]));
 }

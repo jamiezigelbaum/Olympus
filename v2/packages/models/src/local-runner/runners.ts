@@ -44,14 +44,19 @@ export interface CustomRunnerHandle {
 export type RunnerHandle = EmbedRunnerHandle | HttpRunnerHandle | CustomRunnerHandle;
 
 function encodeEmbedItem(item: EmbedJobInput['items'][number]): Record<string, unknown> {
-  const bytes = item.image_bytes
-    ? Buffer.from(item.image_bytes.buffer, item.image_bytes.byteOffset, item.image_bytes.byteLength)
-    : null;
+  const bytes =
+    item.image_bytes !== undefined
+      ? Buffer.from(
+          item.image_bytes.buffer,
+          item.image_bytes.byteOffset,
+          item.image_bytes.byteLength,
+        )
+      : null;
   return {
     text: item.text ?? '',
-    ...(item.image_path ? { image: item.image_path } : {}),
-    ...(bytes ? { image_bytes: bytes.toString('base64') } : {}),
-    ...(item.task ? { task: item.task } : {}),
+    ...(item.image_path !== undefined ? { image: item.image_path } : {}),
+    ...(bytes !== null ? { image_bytes: bytes.toString('base64') } : {}),
+    ...(item.task !== undefined ? { task: item.task } : {}),
   };
 }
 
@@ -111,14 +116,14 @@ export function spawnStdioEmbedRunner(
       child.stdin?.end();
       void tracked.terminate(connectMs);
     };
-    const failProcess = (err: Error): void => {
+    const failProcess = (startupRetryable: boolean, message: string, cause?: unknown): void => {
       if (!ready) {
-        failStartup(err);
+        failStartup(localErr('unavailable', spec, startupRetryable, message, cause));
         return;
       }
       closing = true;
       rl.close();
-      failAll(err);
+      failAll(localErr('provider_error', spec, true, message, cause));
     };
     const abortStart = (err: Error): void => {
       if (ready) return;
@@ -135,14 +140,18 @@ export function spawnStdioEmbedRunner(
     }, connectMs);
     unrefTimer(startupTimer);
 
+    child.stdin?.on('error', (err) => {
+      if (startupFatal !== null) return;
+      failProcess(true, `Embed helper stdin failed: ${err.message}`, err);
+    });
     child.on('error', (err) => {
       if (startupFatal !== null) return;
-      failProcess(localErr('unavailable', spec, false, `Embed helper failed: ${err.message}`, err));
+      failProcess(false, `Embed helper failed: ${err.message}`, err);
     });
-    child.on('close', (code) => {
+    child.on('close', (code, sig) => {
       if (startupFatal !== null) return;
-      const msg = `Embed helper exited (code ${String(code)})`;
-      failProcess(localErr('unavailable', spec, true, msg));
+      const detail = code !== null ? `code ${String(code)}` : `signal ${String(sig)}`;
+      failProcess(true, `Embed helper exited (${detail})`);
     });
 
     const handle: EmbedRunnerHandle = {
@@ -275,10 +284,14 @@ export async function spawnLlamaServer(
   const port = await allocateLoopbackPort();
   const apiKey = randomUUID().replace(/-/g, '');
   const args = [
-    '--host', '127.0.0.1',
-    '--port', String(port),
-    '--model', modelPath,
-    '--api-key', apiKey,
+    '--host',
+    '127.0.0.1',
+    '--port',
+    String(port),
+    '--model',
+    modelPath,
+    '--api-key',
+    apiKey,
     ...(spec.context_window ? ['--ctx-size', String(spec.context_window)] : []),
   ];
   const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
