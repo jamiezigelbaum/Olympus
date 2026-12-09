@@ -36,9 +36,7 @@ export interface VerbsTestHarness {
   readonly cleanup?: () => void | Promise<void>;
 }
 
-export type VerbsFactory = (
-  dataDir: string,
-) => VerbsTestHarness | Promise<VerbsTestHarness>;
+export type VerbsFactory = (dataDir: string) => VerbsTestHarness | Promise<VerbsTestHarness>;
 
 const MAX_CALL_ID_POLLS = 8;
 
@@ -59,10 +57,7 @@ async function awaitVerbDone<T>(
   throw new Error(`Verb did not reach status: 'done' within ${MAX_CALL_ID_POLLS} call_id polls`);
 }
 
-export function runVerbsConformance(
-  makeVerbs: VerbsFactory,
-  label = 'Verbs',
-): void {
+export function runVerbsConformance(makeVerbs: VerbsFactory, label = 'Verbs'): void {
   describe(`${label} conformance`, () => {
     test('D/A2: refuses unminted ReadScope (plain object and spread copy) across all four verbs', async () => {
       await withTempDir('olympus-verbs-scope-', async (dir) => {
@@ -79,9 +74,9 @@ export function runVerbsConformance(
           } as ReadScope;
 
           for (const forged of [forgedPlain, forgedSpread]) {
-            await expect(
-              harness.verbs.list(forged, { kind: 'items' }),
-            ).rejects.toThrow(/ReadScope|unminted/i);
+            await expect(harness.verbs.list(forged, { kind: 'items' })).rejects.toThrow(
+              /ReadScope|unminted/i,
+            );
             await expect(
               harness.verbs.read(forged, { item_ids: [harness.fixture.privateItemId] }),
             ).rejects.toThrow(/ReadScope|unminted/i);
@@ -262,7 +257,7 @@ export function runVerbsConformance(
           expect(first?.verbatim).toBe(true);
           expect(typeof first?.text).toBe('string');
           expect((first?.text ?? '').length).toBeGreaterThan(0);
-          expect((first?.end_char ?? 0)).toBeGreaterThan(first?.start_char ?? 0);
+          expect(first?.end_char ?? 0).toBeGreaterThan(first?.start_char ?? 0);
 
           const filteredRes = await awaitVerbDone((call_id) =>
             verbs.read(privateScope, {
