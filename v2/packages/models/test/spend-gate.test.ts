@@ -91,7 +91,9 @@ describe('SpendGate and sharpened transport edge cases', () => {
     };
     const router = createModelRouter({
       registry: parseModelsYaml(TOKEN_PRICED_YAML),
-      providers: [createVeniceProvider({ baseUrl: server.baseUrl, apiKey: 'k', limits: capLimits })],
+      providers: [
+        createVeniceProvider({ baseUrl: server.baseUrl, apiKey: 'k', limits: capLimits }),
+      ],
       limits: capLimits,
       spending: ledger,
       spendBucket: 'est-bucket',
@@ -178,7 +180,9 @@ describe('SpendGate and sharpened transport edge cases', () => {
     };
     const router = createModelRouter({
       registry: parseModelsYaml(TOKEN_PRICED_YAML),
-      providers: [createVeniceProvider({ baseUrl: server.baseUrl, apiKey: 'k', limits: DEFAULT_LIMITS })],
+      providers: [
+        createVeniceProvider({ baseUrl: server.baseUrl, apiKey: 'k', limits: DEFAULT_LIMITS }),
+      ],
       limits: DEFAULT_LIMITS,
       spending: ledger,
     });
@@ -194,13 +198,15 @@ describe('SpendGate and sharpened transport edge cases', () => {
       expect(caught.kind).toBe('provider_error');
       expect(caught.retryable).toBe(true);
       expect(caught.message).toContain('HTTP 502');
-      expect(caught.spend?.cost_microusd).toBeGreaterThan(0);
+      expect(caught.spend?.cost_microusd).toBe(0);
     }
     expect(rows).toHaveLength(0);
 
     const ok = await router.run('answer', SAMPLE_ANSWER);
     expect(ok.model_short_name).toBe('venice-priced');
     expect(rows).toHaveLength(2);
+    expect(rows[0]?.cost_microusd).toBe(0);
+    expect(rows[1]?.cost_microusd).toBeGreaterThan(0);
   });
 
   test('preflight timer firing after headers arrived ends as retryable provider_error without failover', async () => {

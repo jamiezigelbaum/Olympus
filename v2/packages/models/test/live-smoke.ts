@@ -55,7 +55,8 @@ async function main(): Promise<void> {
     max_output_tokens: 64,
   };
 
-  const veniceSpec = registry.models['venice-deepseek-v4-flash'] ?? registry.models['venice-kimi-k3'];
+  const veniceSpec =
+    registry.models['venice-deepseek-v4-flash'] ?? registry.models['venice-kimi-k3'];
   if (!veniceSpec) throw new Error('Missing Venice model entry in default models.yaml');
   const veniceProvider = createVeniceProvider({
     apiKey: readSecretInline('Test Venice API Credentials'),
@@ -67,7 +68,8 @@ async function main(): Promise<void> {
     `[LIVE VENICE OK] model=${veniceRes.model_short_name} provider=${veniceRes.provider} chars=${veniceRes.output.text.length} latency_ms=${veniceRes.latency_ms}`,
   );
 
-  const tinfoilSpec = registry.models['tinfoil-deepseek-v4-1-flash'] ?? registry.models['tinfoil-kimi-k3-1-pro'];
+  const tinfoilSpec =
+    registry.models['tinfoil-deepseek-v4-1-flash'] ?? registry.models['tinfoil-kimi-k3-1-pro'];
   if (!tinfoilSpec) throw new Error('Missing Tinfoil model entry in default models.yaml');
   const tinfoilProvider = createTinfoilProvider({
     apiKey: readSecretInline('tinfoil-api-key'),

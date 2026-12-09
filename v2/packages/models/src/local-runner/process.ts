@@ -2,9 +2,30 @@
 
 import type { ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
-import { ModelCallError, type ModelCallErrorKind, type ModelSpec } from '@olympus/memory-core';
 
 export const FRAME_SEPARATOR = '\x1e';
+
+export type LocalRunnerCause =
+  | 'did_not_start'
+  | 'exited_after_request'
+  | 'reply_error'
+  | 'reply_unreadable'
+  | 'cancelled';
+
+export class LocalRunnerFailure extends Error {
+  readonly runnerCause: LocalRunnerCause;
+  constructor(runnerCause: LocalRunnerCause, message: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.runnerCause = runnerCause;
+  }
+}
+
+export const isLocalRunnerFailure = (err: unknown): err is LocalRunnerFailure =>
+  err instanceof LocalRunnerFailure;
+export const runnerFail = (cause: LocalRunnerCause, msg: string, err?: unknown) =>
+  new LocalRunnerFailure(cause, msg, err);
+export const runnerCancel = (reason?: unknown) =>
+  new LocalRunnerFailure('cancelled', 'Local runner cancelled', reason);
 
 export interface TrackedChild {
   readonly child: ChildProcess;
@@ -15,27 +36,6 @@ export interface TrackedChild {
 
 export function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
   if (typeof timer === 'object' && 'unref' in timer) timer.unref();
-}
-
-export function localErr(
-  kind: ModelCallErrorKind,
-  spec: ModelSpec,
-  retryable: boolean,
-  message: string,
-  cause?: unknown,
-): ModelCallError {
-  return new ModelCallError(message, {
-    kind,
-    provider: 'local',
-    model_short_name: spec.short_name,
-    retryable,
-    cause,
-  });
-}
-
-export function localCancel(spec: ModelSpec, cause?: unknown): ModelCallError {
-  const msg = `Model call cancelled (local/${spec.short_name})`;
-  return localErr('cancelled', spec, false, msg, cause);
 }
 
 export function trackChildProcess(child: ChildProcess): TrackedChild {
@@ -139,15 +139,11 @@ export async function sleepUntilEvent(
   });
 }
 
-export function raceWithAbort<T>(
-  promise: Promise<T>,
-  spec: ModelSpec,
-  signal?: AbortSignal,
-): Promise<T> {
+export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(localCancel(spec, signal.reason));
+  if (signal.aborted) return Promise.reject(runnerCancel(signal.reason));
   return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(localCancel(spec, signal.reason));
+    const onAbort = (): void => reject(runnerCancel(signal.reason));
     signal.addEventListener('abort', onAbort, { once: true });
     promise.then(
       (value) => {

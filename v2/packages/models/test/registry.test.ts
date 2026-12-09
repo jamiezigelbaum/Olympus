@@ -138,17 +138,31 @@ models:
     quirks: { pricing_microusd_per_1m_in: 1000, pricing_microusd_per_1m_out: 2000 }
 jobs: { sort: [], answer: [v], embed: [], rerank: [], transcribe: [], see: [] }
 `;
-    expect(() => parseModelsYaml(veniceAsSealed)).toThrow(/cannot claim trust_kind "sealed_hardware"/);
+    expect(() => parseModelsYaml(veniceAsSealed)).toThrow(
+      /cannot claim trust_kind "sealed_hardware"/,
+    );
 
-    const tinfoilAsPromise = MINIMAL_VALID_YAML
-      .replace('trust_kind: sealed_hardware', 'trust_kind: provider_promise')
-      .replace(`trust_label: "${TRUST_LABELS.sealed_hardware}"`, `trust_label: "${TRUST_LABELS.provider_promise}"`);
-    expect(() => parseModelsYaml(tinfoilAsPromise)).toThrow(/cannot claim trust_kind "provider_promise"/);
+    const tinfoilAsPromise = MINIMAL_VALID_YAML.replace(
+      'trust_kind: sealed_hardware',
+      'trust_kind: provider_promise',
+    ).replace(
+      `trust_label: "${TRUST_LABELS.sealed_hardware}"`,
+      `trust_label: "${TRUST_LABELS.provider_promise}"`,
+    );
+    expect(() => parseModelsYaml(tinfoilAsPromise)).toThrow(
+      /cannot claim trust_kind "provider_promise"/,
+    );
 
-    const localAsSealed = MINIMAL_VALID_YAML
-      .replace('trust_kind: local', 'trust_kind: sealed_hardware')
-      .replace(`trust_label: "${TRUST_LABELS.local}"`, `trust_label: "${TRUST_LABELS.sealed_hardware}"`);
-    expect(() => parseModelsYaml(localAsSealed)).toThrow(/cannot claim trust_kind "sealed_hardware"/);
+    const localAsSealed = MINIMAL_VALID_YAML.replace(
+      'trust_kind: local',
+      'trust_kind: sealed_hardware',
+    ).replace(
+      `trust_label: "${TRUST_LABELS.local}"`,
+      `trust_label: "${TRUST_LABELS.sealed_hardware}"`,
+    );
+    expect(() => parseModelsYaml(localAsSealed)).toThrow(
+      /cannot claim trust_kind "sealed_hardware"/,
+    );
   });
 
   test('refuses self-declared venice_mode and unverified Venice TEE/E2EE model ids at load', () => {
@@ -185,9 +199,10 @@ jobs: { sort: [], answer: [v-sealed], embed: [], rerank: [], transcribe: [], see
   });
 
   test('pricing required at load for every billed provider entry', () => {
-    const noPrice = MINIMAL_VALID_YAML
-      .replace('pricing_microusd_per_1m_in: 4000000', '# removed')
-      .replace('pricing_microusd_per_1m_out: 20000000', '# removed');
+    const noPrice = MINIMAL_VALID_YAML.replace(
+      'pricing_microusd_per_1m_in: 4000000',
+      '# removed',
+    ).replace('pricing_microusd_per_1m_out: 20000000', '# removed');
     expect(() => parseModelsYaml(noPrice)).toThrow(/requires positive pricing/);
 
     const zeroPrice = `
@@ -220,28 +235,58 @@ jobs: { sort: [], answer: [], embed: [], rerank: [], transcribe: [tf-whisper], s
   });
 
   test('refuses a seventh job name, unknown short name, or unsupported provider', () => {
-    expect(() => parseModelsYaml(`${MINIMAL_VALID_YAML}  summarize: [tinfoil-main]\n`)).toThrow(/Unknown job "summarize"/);
-    expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('answer: [tinfoil-main]', 'answer: [missing-model]'))).toThrow(/missing-model/);
-    expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('provider: tinfoil', 'provider: openai-frontier'))).toThrow(/unsupported provider "openai-frontier"/);
+    expect(() => parseModelsYaml(`${MINIMAL_VALID_YAML}  summarize: [tinfoil-main]\n`)).toThrow(
+      /Unknown job "summarize"/,
+    );
+    expect(() =>
+      parseModelsYaml(
+        MINIMAL_VALID_YAML.replace('answer: [tinfoil-main]', 'answer: [missing-model]'),
+      ),
+    ).toThrow(/missing-model/);
+    expect(() =>
+      parseModelsYaml(MINIMAL_VALID_YAML.replace('provider: tinfoil', 'provider: openai-frontier')),
+    ).toThrow(/unsupported provider "openai-frontier"/);
   });
 
   test('refuses entries lacking required job capabilities, thresholds, runner support, or embed locality', () => {
-    expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('vision: true', 'vision: false'))).toThrow(/Job "see" entry "tinfoil-main".*vision/);
-    expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('context_window: 131072', '# removed'))).toThrow(/Job "answer" entry "tinfoil-main".*context_window/);
-    expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('structured_output: true', 'structured_output: false'))).toThrow(/Job "sort" entry "tinfoil-main".*structured_output/);
+    expect(() =>
+      parseModelsYaml(MINIMAL_VALID_YAML.replace('vision: true', 'vision: false')),
+    ).toThrow(/Job "see" entry "tinfoil-main".*vision/);
+    expect(() =>
+      parseModelsYaml(MINIMAL_VALID_YAML.replace('context_window: 131072', '# removed')),
+    ).toThrow(/Job "answer" entry "tinfoil-main".*context_window/);
+    expect(() =>
+      parseModelsYaml(
+        MINIMAL_VALID_YAML.replace('structured_output: true', 'structured_output: false'),
+      ),
+    ).toThrow(/Job "sort" entry "tinfoil-main".*structured_output/);
 
     const noImgEmbed = MINIMAL_VALID_YAML.replace('image_embed: true', 'image_embed: false');
-    expect(() => parseModelsYaml(noImgEmbed)).toThrow(/Job "embed" entry "local-embed".*image_embed/);
-    expect(parseModelsYaml(noImgEmbed, undefined, { photoSearchEnabled: false }).jobs.embed).toHaveLength(1);
+    expect(() => parseModelsYaml(noImgEmbed)).toThrow(
+      /Job "embed" entry "local-embed".*image_embed/,
+    );
+    expect(
+      parseModelsYaml(noImgEmbed, undefined, { photoSearchEnabled: false }).jobs.embed,
+    ).toHaveLength(1);
 
-    expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('relevance_bar: 0.73', '# removed'))).toThrow(/relevance_bar/);
-    expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('calibration_set: test-set-v1', '# removed'))).toThrow(/calibration_set/);
-    expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace('embed: [local-embed]', 'embed: [local-embed, local-embed]'))).toThrow(/at most one model/);
+    expect(() =>
+      parseModelsYaml(MINIMAL_VALID_YAML.replace('relevance_bar: 0.73', '# removed')),
+    ).toThrow(/relevance_bar/);
+    expect(() =>
+      parseModelsYaml(MINIMAL_VALID_YAML.replace('calibration_set: test-set-v1', '# removed')),
+    ).toThrow(/calibration_set/);
+    expect(() =>
+      parseModelsYaml(
+        MINIMAL_VALID_YAML.replace('embed: [local-embed]', 'embed: [local-embed, local-embed]'),
+      ),
+    ).toThrow(/at most one model/);
 
-    const remoteEmbed = MINIMAL_VALID_YAML
-      .replace('provider: local', 'provider: server')
+    const remoteEmbed = MINIMAL_VALID_YAML.replace('provider: local', 'provider: server')
       .replace('trust_kind: local', 'trust_kind: provider_promise')
-      .replace(`trust_label: "${TRUST_LABELS.local}"`, `trust_label: "${TRUST_LABELS.provider_promise}"`);
+      .replace(
+        `trust_label: "${TRUST_LABELS.local}"`,
+        `trust_label: "${TRUST_LABELS.provider_promise}"`,
+      );
     expect(() => parseModelsYaml(remoteEmbed)).toThrow(/embed models must run locally/);
 
     const decisionAsAnswer = `
@@ -280,7 +325,10 @@ jobs: { answer: [tf-dec] }
     expect(readModelCapQuirk(spec, 'max_audio_bytes')).toBe(25_000_000);
     expect(readModelCapQuirk(spec, 'max_image_bytes')).toBe(10_000_000);
     expect(readModelCapQuirk(spec, 'max_batch_items')).toBe(16);
-    expect(getTranscribeAudioLimits(spec, DEFAULT_LIMITS)).toEqual({ maxSeconds: 300, maxBytes: 25_000_000 });
+    expect(getTranscribeAudioLimits(spec, DEFAULT_LIMITS)).toEqual({
+      maxSeconds: 300,
+      maxBytes: 25_000_000,
+    });
     expect(getTranscribeAudioLimits(reg.models['local-embed']!, DEFAULT_LIMITS)).toEqual({
       maxSeconds: DEFAULT_LIMITS.AUDIO_CHUNK_MAX_SECONDS,
       maxBytes: null,
@@ -291,6 +339,8 @@ jobs: { answer: [tf-dec] }
       'pricing_microusd_per_1m_out: 20000000\n      max_audio_bytes: 0',
     );
     expect(() => parseModelsYaml(badCap)).toThrow(/max_audio_bytes.*positive integer/);
-    expect(() => parseModelsYaml('models: [unclosed')).toThrow(/Failed to parse default models\.yaml/);
+    expect(() => parseModelsYaml('models: [unclosed')).toThrow(
+      /Failed to parse default models\.yaml/,
+    );
   });
 });

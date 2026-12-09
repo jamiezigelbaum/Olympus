@@ -1,24 +1,25 @@
 // Owner's own OpenAI-compatible model server adapter (Plan 7, R46).
 // Pure data + pure functions; transport.ts sends all requests.
 
-import type { Limits, ModelJob, ModelProvider, ModelSpec } from '@olympus/memory-core';
+import type * as MC from '@olympus/memory-core';
 import { createTransportProvider } from './transport.ts';
-import {
-  admitBaseJob,
-  admitBaseModel,
-  type AdmitContext,
-  type ProviderDescriptor,
-} from './types.ts';
+import { admitBaseJob, admitBaseModel, type ProviderDescriptor } from './types.ts';
 
 export interface ServerProviderOptions {
   readonly baseUrl?: string;
   readonly apiKey?: string;
   readonly fetchImpl?: typeof fetch;
-  readonly supportedJobs?: readonly ModelJob[];
-  readonly limits: Limits;
+  readonly supportedJobs?: readonly MC.ModelJob[];
+  readonly limits: MC.Limits;
 }
 
-const DEFAULT_SERVER_JOBS: readonly ModelJob[] = ['answer', 'sort', 'rerank', 'see', 'transcribe'];
+const DEFAULT_SERVER_JOBS: readonly MC.ModelJob[] = [
+  'answer',
+  'sort',
+  'rerank',
+  'see',
+  'transcribe',
+];
 
 export const serverDescriptor: ProviderDescriptor = {
   providerId: 'server',
@@ -26,20 +27,12 @@ export const serverDescriptor: ProviderDescriptor = {
   trustLabel: "the provider's promise",
   billed: false,
   supportedJobs: DEFAULT_SERVER_JOBS,
-
-  admitModel(spec: ModelSpec): string | null {
-    return admitBaseModel(serverDescriptor, spec);
-  },
-
-  admit(spec: ModelSpec, job: ModelJob, context: AdmitContext): string | null {
-    return (
-      serverDescriptor.admitModel(spec) ??
-      admitBaseJob(serverDescriptor, spec, job, context)
-    );
-  },
+  admitModel: (spec) => admitBaseModel(serverDescriptor, spec),
+  admit: (spec, job, context) =>
+    serverDescriptor.admitModel(spec) ?? admitBaseJob(serverDescriptor, spec, job, context),
 };
 
-export function createServerProvider(options: ServerProviderOptions): ModelProvider {
+export function createServerProvider(options: ServerProviderOptions): MC.ModelProvider {
   const baseUrl = options.baseUrl?.trim() ?? '';
   const descriptor = options.supportedJobs
     ? { ...serverDescriptor, supportedJobs: options.supportedJobs }

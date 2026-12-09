@@ -20,7 +20,7 @@ const millisecondsPerSecond = 1_000;
 const limits = {
   ...DEFAULT_LIMITS,
   MODEL_FIRST_BYTE_STALL_MS: DEFAULT_LIMITS.MODEL_FIRST_BYTE_STALL_MS / millisecondsPerSecond,
-  MODEL_STREAM_STALL_MS: 2 * DEFAULT_LIMITS.MODEL_STREAM_STALL_MS / millisecondsPerSecond,
+  MODEL_STREAM_STALL_MS: (2 * DEFAULT_LIMITS.MODEL_STREAM_STALL_MS) / millisecondsPerSecond,
 };
 const pricePerCall = 1;
 const cappedLimits = { ...limits, PROVIDER_DAILY_CAP_MICROUSD: 2 * pricePerCall };
@@ -39,9 +39,10 @@ const vision = {
 const fixtureText = 'Fixture response';
 const jsonReply = JSON.stringify({ choices: [{ message: { content: fixtureText } }] });
 const contextWindow = DEFAULT_LIMITS.ANSWER_CONTEXT_RESERVE_TOKENS * 2;
-const modelList = (privacy: string) => JSON.stringify({
-  data: [{ id: 'fake-model', type: 'text', model_spec: { privacy } }],
-});
+const modelList = (privacy: string) =>
+  JSON.stringify({
+    data: [{ id: 'fake-model', type: 'text', model_spec: { privacy } }],
+  });
 
 const modelsYaml = `
 models:
@@ -127,7 +128,8 @@ function ledgerFixture(cap: number = DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD)
   const rows: SpendRow[] = [];
   const ledger: ModelSpendLedger = {
     async checkDailyCap(bucket, dayUtc) {
-      const spent = rows.filter((row) => row.bucket === bucket && row.day_utc === dayUtc)
+      const spent = rows
+        .filter((row) => row.bucket === bucket && row.day_utc === dayUtc)
         .reduce((sum, row) => sum + row.cost_microusd, 0);
       return { allowed: spent < cap, bucket, spent_microusd: spent, cap_microusd: cap };
     },
@@ -138,11 +140,7 @@ function ledgerFixture(cap: number = DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD)
   return { ledger, rows };
 }
 
-function listedRouter(
-  server: FakeModelServer,
-  spending: ModelSpendLedger,
-  now?: () => number,
-) {
+function listedRouter(server: FakeModelServer, spending: ModelSpendLedger, now?: () => number) {
   return createModelRouter({
     registry: parseModelsYaml(`${modelsYaml}\njobs: { answer: [listed-chat] }`),
     providers: [listedProvider(server)],
@@ -245,9 +243,7 @@ async function expectConcurrentCap(useTwoProviders: boolean) {
 ${modelsYaml}
 jobs: { answer: [listed-chat], sort: [sealed-sort] }
 `),
-    providers: other
-      ? [listedProvider(primary), sealedProvider(other)]
-      : [listedProvider(primary)],
+    providers: other ? [listedProvider(primary), sealedProvider(other)] : [listedProvider(primary)],
     limits: cappedLimits,
     spending: ledger,
     spendBucket: bucket,
@@ -255,18 +251,21 @@ jobs: { answer: [listed-chat], sort: [sealed-sort] }
   // Release only after each request has arrived or been refused. The watchdog is for teardown.
   const signal = AbortSignal.timeout(limits.MODEL_FIRST_BYTE_STALL_MS * 2);
   signal.addEventListener('abort', () => release(), { once: true });
-  const results = await Promise.all(Array.from({ length: callsAtOnce }, (_, index) => {
-    const call = useTwoProviders && index % 2 === 1
-      ? router.run('sort', sort, { signal })
-      : router.run('answer', answer, { signal });
-    return call.then(
-      (result) => result.model_short_name,
-      (error: unknown) => {
-        observe();
-        return typedError(error).kind;
-      },
-    );
-  }));
+  const results = await Promise.all(
+    Array.from({ length: callsAtOnce }, (_, index) => {
+      const call =
+        useTwoProviders && index % 2 === 1
+          ? router.run('sort', sort, { signal })
+          : router.run('answer', answer, { signal });
+      return call.then(
+        (result) => result.model_short_name,
+        (error: unknown) => {
+          observe();
+          return typedError(error).kind;
+        },
+      );
+    }),
+  );
   const posted = posts(primary).length + (other ? posts(other).length : 0);
   expect(posted).toBe(2);
   expect(results.filter((result) => result === 'cap_reached')).toHaveLength(callsAtOnce - 2);
@@ -298,18 +297,22 @@ test('must-hold: a failed spend write is retried before the next send', async ()
   });
   const { ledger, rows } = ledgerFixture();
   let failNextWrite = true;
-  const router = listedRouter(server, {
-    ...ledger,
-    async recordSpend(row) {
-      if (failNextWrite) {
-        failNextWrite = false;
-        events.push('write failed');
-        throw new Error('fixture ledger unavailable');
-      }
-      events.push('recorded');
-      await ledger.recordSpend(row);
+  const router = listedRouter(
+    server,
+    {
+      ...ledger,
+      async recordSpend(row) {
+        if (failNextWrite) {
+          failNextWrite = false;
+          events.push('write failed');
+          throw new Error('fixture ledger unavailable');
+        }
+        events.push('recorded');
+        await ledger.recordSpend(row);
+      },
     },
-  }, () => now);
+    () => now,
+  );
 
   const first = await router.run('answer', answer).catch(typedError);
   expect(first.spend?.cost_microusd).toBe(pricePerCall);

@@ -109,7 +109,9 @@ function fakeProvider(
     trustLabel: TRUST_LABELS[trustKind],
     supportedJobs: ['answer', 'sort', 'embed', 'rerank', 'transcribe', 'see'],
     async isAvailable() {
-      return behavior.available === false ? { available: false, reason: 'probe offline' } : { available: true };
+      return behavior.available === false
+        ? { available: false, reason: 'probe offline' }
+        : { available: true };
     },
     run:
       behavior.run ??
@@ -119,7 +121,12 @@ function fakeProvider(
         model_short_name: spec.short_name,
         provider: providerId,
         latency_ms: 1,
-        spend: { bucket: 'custom-daily-bucket', cost_microusd: 1_000, input_tokens: 100, output_tokens: 50 },
+        spend: {
+          bucket: 'custom-daily-bucket',
+          cost_microusd: 1_000,
+          input_tokens: 100,
+          output_tokens: 50,
+        },
       })),
   };
 }
@@ -157,8 +164,10 @@ describe('ModelRouter', () => {
       expect(res.model_short_name).toBe('venice-backup');
       expect(res.spend.bucket).toBe('custom-daily-bucket');
       expect(router.getActiveModel('answer')?.short_name).toBe('venice-backup');
-      expect(router.listJobAssignments().find((a) => a.job === 'answer')?.reason).toContain('Skipped tinfoil-primary');
-      expect(checkedBuckets).toEqual(['custom-daily-bucket']);
+      expect(router.listJobAssignments().find((a) => a.job === 'answer')?.reason).toContain(
+        'Skipped tinfoil-primary',
+      );
+      expect(checkedBuckets).toEqual(['custom-daily-bucket', 'custom-daily-bucket']);
       expect(entries).toHaveLength(1);
       expect(entries[0]?.bucket).toBe('custom-daily-bucket');
       expect(entries[0]?.model_short_name).toBe('venice-backup');
@@ -171,7 +180,10 @@ describe('ModelRouter', () => {
     const server = await startFakeModelServer();
     try {
       const registry = parseModelsYaml(
-        ROUTER_TEST_YAML.replace('answer: [tinfoil-primary, venice-backup]', 'answer: [tinfoil-primary, server-primary]'),
+        ROUTER_TEST_YAML.replace(
+          'answer: [tinfoil-primary, venice-backup]',
+          'answer: [tinfoil-primary, server-primary]',
+        ),
       );
       const router = createModelRouter({
         registry,
@@ -206,7 +218,10 @@ describe('ModelRouter', () => {
           createTinfoilProvider({
             apiKey: 'tf-key',
             limits: DEFAULT_LIMITS,
-            clientFactory: () => ({ ready: async () => undefined, fetch: async () => new Response('{}') }),
+            clientFactory: () => ({
+              ready: async () => undefined,
+              fetch: async () => new Response('{}'),
+            }),
           }),
         ],
       });
@@ -219,7 +234,10 @@ describe('ModelRouter', () => {
 
   test('does NOT fail over on reachable server 5xx and re-preflights next call after a dropped content socket', async () => {
     const registry = parseModelsYaml(
-      ROUTER_TEST_YAML.replace('answer: [tinfoil-primary, venice-backup]', 'answer: [server-primary, venice-backup]'),
+      ROUTER_TEST_YAML.replace(
+        'answer: [tinfoil-primary, venice-backup]',
+        'answer: [server-primary, venice-backup]',
+      ),
     );
     for (const status of [500, 502, 503, 504]) {
       const server = await startFakeModelServer((_req, res) => {
@@ -300,11 +318,17 @@ describe('ModelRouter', () => {
       } catch (err) {
         firstErr = err;
       }
-      expect(isModelCallError(firstErr) && firstErr.kind === 'provider_error' && firstErr.retryable).toBe(true);
+      expect(
+        isModelCallError(firstErr) && firstErr.kind === 'provider_error' && firstErr.retryable,
+      ).toBe(true);
       expect(backup.requests.filter((r) => r.method === 'POST')).toHaveLength(0);
 
       phase = 2;
-      const retryRes = await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
+      const retryRes = await router.run('answer', {
+        question: 'Q?',
+        system_prompt: 'S',
+        evidence: [],
+      });
       expect(retryRes.model_short_name).toBe('venice-backup');
       expect(flaky.requests.filter((r) => r.method === 'GET').length).toBeGreaterThanOrEqual(2);
     } finally {
@@ -324,7 +348,10 @@ describe('ModelRouter', () => {
     });
     try {
       const registry = parseModelsYaml(
-        ROUTER_TEST_YAML.replace('answer: [tinfoil-primary, venice-backup]', 'answer: [server-primary, venice-backup]'),
+        ROUTER_TEST_YAML.replace(
+          'answer: [tinfoil-primary, venice-backup]',
+          'answer: [server-primary, venice-backup]',
+        ),
       );
       const { ledger } = makeInMemorySpendLedger();
       let backupCalled = false;
@@ -349,7 +376,11 @@ describe('ModelRouter', () => {
           }),
         ],
       });
-      const res = await router.run('answer', { question: 'What is the date?', system_prompt: 'S', evidence: [] });
+      const res = await router.run('answer', {
+        question: 'What is the date?',
+        system_prompt: 'S',
+        evidence: [],
+      });
       expect(res.model_short_name).toBe('server-primary');
       expect(backupCalled).toBe(false);
     } finally {
@@ -392,9 +423,16 @@ describe('ModelRouter', () => {
   });
 
   test('stream stall timer fires only on event streams, never on non-streamed JSON replies', async () => {
-    const fastLimits: Limits = { ...DEFAULT_LIMITS, MODEL_STREAM_STALL_MS: 180, MODEL_CONNECT_TIMEOUT_MS: 500 };
+    const fastLimits: Limits = {
+      ...DEFAULT_LIMITS,
+      MODEL_STREAM_STALL_MS: 180,
+      MODEL_CONNECT_TIMEOUT_MS: 500,
+    };
     const registry = parseModelsYaml(
-      ROUTER_TEST_YAML.replace('answer: [tinfoil-primary, venice-backup]', 'answer: [server-primary]'),
+      ROUTER_TEST_YAML.replace(
+        'answer: [tinfoil-primary, venice-backup]',
+        'answer: [server-primary]',
+      ),
     );
 
     const stallServer = await startFakeModelServer((req, res, rawReq) => {
@@ -410,7 +448,9 @@ describe('ModelRouter', () => {
         'Transfer-Encoding': 'chunked',
       });
       res.flushHeaders();
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'start ' } }], delta: 'start ' })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'start ' } }], delta: 'start ' })}\n\n`,
+      );
     });
     try {
       await withTempDir('olympus-stall-', async (dir) => {
@@ -419,11 +459,18 @@ describe('ModelRouter', () => {
         const router = createModelRouter({
           registry,
           limits: fastLimits,
-          providers: [createServerProvider({ baseUrl: stallServer.baseUrl, apiKey: 'k', limits: fastLimits })],
+          providers: [
+            createServerProvider({ baseUrl: stallServer.baseUrl, apiKey: 'k', limits: fastLimits }),
+          ],
         });
         for (const runCall of [
           () => router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] }),
-          () => router.run('see', { image_bytes: new Uint8Array([1, 2]), mime_type: 'image/png', prompt: 'read' }),
+          () =>
+            router.run('see', {
+              image_bytes: new Uint8Array([1, 2]),
+              mime_type: 'image/png',
+              prompt: 'read',
+            }),
           () => router.run('transcribe', { audio_path: wavPath }),
         ]) {
           let caught: unknown;
@@ -464,7 +511,13 @@ describe('ModelRouter', () => {
       const router = createModelRouter({
         registry,
         limits: fastLimits,
-        providers: [createServerProvider({ baseUrl: producingServer.baseUrl, apiKey: 'k', limits: fastLimits })],
+        providers: [
+          createServerProvider({
+            baseUrl: producingServer.baseUrl,
+            apiKey: 'k',
+            limits: fastLimits,
+          }),
+        ],
       });
       const ok = await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
       expect(ok.output.text).toBe('The meeting is on May 3.');
@@ -488,15 +541,33 @@ describe('ModelRouter', () => {
         const router = createModelRouter({
           registry,
           limits: fastLimits,
-          providers: [createServerProvider({ baseUrl: slowJsonServer.baseUrl, apiKey: 'k', limits: fastLimits })],
+          providers: [
+            createServerProvider({
+              baseUrl: slowJsonServer.baseUrl,
+              apiKey: 'k',
+              limits: fastLimits,
+            }),
+          ],
         });
         let ticks = 0;
-        const tRes = await router.run('transcribe', { audio_path: wavPath }, { onProgress: () => { ticks += 1; } });
+        const tRes = await router.run(
+          'transcribe',
+          { audio_path: wavPath },
+          {
+            onProgress: () => {
+              ticks += 1;
+            },
+          },
+        );
         expect(tRes.output.text).toBe('Synthetic audio transcript.');
         const rRes = await router.run(
           'rerank',
           { query: 'invoice', documents: [{ id: 'd1', text: 'invoice' }] },
-          { onProgress: () => { ticks += 1; } },
+          {
+            onProgress: () => {
+              ticks += 1;
+            },
+          },
         );
         expect(rRes.output.results).toHaveLength(1);
         expect(ticks).toBe(2);
@@ -551,7 +622,11 @@ describe('ModelRouter', () => {
     });
     let caught: unknown;
     try {
-      await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] }, { signal: ac.signal });
+      await router.run(
+        'answer',
+        { question: 'Q?', system_prompt: 'S', evidence: [] },
+        { signal: ac.signal },
+      );
     } catch (err) {
       caught = err;
     }
@@ -585,10 +660,15 @@ describe('ModelRouter', () => {
             limits: DEFAULT_LIMITS,
             clientFactory: () => ({
               ready: async () => undefined,
-              fetch: (input, init) => fetch(`${noUsageServer.baseUrl.replace(/\/v1$/, '')}${String(input)}`, init),
+              fetch: (input, init) =>
+                fetch(`${noUsageServer.baseUrl.replace(/\/v1$/, '')}${String(input)}`, init),
             }),
           }),
-          createVeniceProvider({ apiKey: 'vn-k', baseUrl: noUsageServer.baseUrl, limits: DEFAULT_LIMITS }),
+          createVeniceProvider({
+            apiKey: 'vn-k',
+            baseUrl: noUsageServer.baseUrl,
+            limits: DEFAULT_LIMITS,
+          }),
         ],
       });
       const res = await router.run('answer', { question: 'Q?', system_prompt: 'S', evidence: [] });
@@ -597,7 +677,9 @@ describe('ModelRouter', () => {
       expect(entries[0]!.cost_microusd).toBeGreaterThan(0);
 
       // Cap reached stops immediately before sending without falling over to backup.
-      const { ledger: fullLedger } = makeInMemorySpendLedger(DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD);
+      const { ledger: fullLedger } = makeInMemorySpendLedger(
+        DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD,
+      );
       const postsBefore = noUsageServer.requests.filter((r) => r.method === 'POST').length;
       const cappedRouter = createModelRouter({
         registry,
@@ -609,10 +691,15 @@ describe('ModelRouter', () => {
             limits: DEFAULT_LIMITS,
             clientFactory: () => ({
               ready: async () => undefined,
-              fetch: (input, init) => fetch(`${noUsageServer.baseUrl.replace(/\/v1$/, '')}${String(input)}`, init),
+              fetch: (input, init) =>
+                fetch(`${noUsageServer.baseUrl.replace(/\/v1$/, '')}${String(input)}`, init),
             }),
           }),
-          createVeniceProvider({ apiKey: 'vn-k', baseUrl: noUsageServer.baseUrl, limits: DEFAULT_LIMITS }),
+          createVeniceProvider({
+            apiKey: 'vn-k',
+            baseUrl: noUsageServer.baseUrl,
+            limits: DEFAULT_LIMITS,
+          }),
         ],
       });
       let caught: unknown;

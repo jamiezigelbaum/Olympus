@@ -1,27 +1,22 @@
 // Local provider adapter: pure descriptor + supervisor configuration.
 // Zero network calls, zero timers, zero try/catch.
 
-import type { Limits, ModelJob, ModelProvider, ModelSpec } from '@olympus/memory-core';
+import type * as MC from '@olympus/memory-core';
 import type { LocalRunnerSupervisor } from '../local-runner/supervisor.ts';
 import { createTransportProvider } from './transport.ts';
-import {
-  admitBaseJob,
-  admitBaseModel,
-  type AdmitContext,
-  type ProviderDescriptor,
-} from './types.ts';
+import { admitBaseJob, admitBaseModel, type ProviderDescriptor } from './types.ts';
 
 export interface LocalProviderOptions {
   readonly supervisor: LocalRunnerSupervisor;
-  readonly limits: Limits;
+  readonly limits: MC.Limits;
   readonly fetchImpl?: typeof fetch;
-  readonly supportedJobs?: readonly ModelJob[];
+  readonly supportedJobs?: readonly MC.ModelJob[];
 }
 
-const DEFAULT_LOCAL_JOBS: readonly ModelJob[] = ['embed', 'sort', 'answer'];
-const LLAMA_SERVER_JOBS: ReadonlySet<ModelJob> = new Set(['answer', 'sort']);
+const DEFAULT_LOCAL_JOBS: readonly MC.ModelJob[] = ['embed', 'sort', 'answer'];
+const LLAMA_SERVER_JOBS: ReadonlySet<MC.ModelJob> = new Set(['answer', 'sort']);
 
-function runnerKindOf(spec: ModelSpec): string {
+function runnerKindOf(spec: MC.ModelSpec): string {
   const r = spec.quirks?.runner;
   return typeof r === 'string' && r.trim() ? r.trim() : 'llama-server';
 }
@@ -32,18 +27,15 @@ export const localDescriptor: ProviderDescriptor = {
   trustLabel: 'on this computer',
   billed: false,
   supportedJobs: DEFAULT_LOCAL_JOBS,
-
-  admitModel(spec: ModelSpec): string | null {
+  admitModel(spec) {
     const baseErr = admitBaseModel(localDescriptor, spec);
     if (baseErr) return baseErr;
     const runner = runnerKindOf(spec);
-    if (runner !== 'embed-stdio' && runner !== 'llama-server') {
-      return `Model "${spec.short_name}": local runner "${runner}" is not implemented`;
-    }
-    return null;
+    return runner !== 'embed-stdio' && runner !== 'llama-server'
+      ? `Model "${spec.short_name}": local runner "${runner}" is not implemented`
+      : null;
   },
-
-  admit(spec: ModelSpec, job: ModelJob, context: AdmitContext): string | null {
+  admit(spec, job, context) {
     const err = localDescriptor.admitModel(spec);
     if (err) return err;
     const runner = runnerKindOf(spec);
@@ -51,16 +43,13 @@ export const localDescriptor: ProviderDescriptor = {
       return `Job "${job}" entry "${spec.short_name}": runner "embed-stdio" only supports "embed"`;
     }
     if (runner === 'llama-server' && !LLAMA_SERVER_JOBS.has(job)) {
-      return (
-        `Job "${job}" entry "${spec.short_name}": ` +
-        `runner "llama-server" does not support "${job}"`
-      );
+      return `Job "${job}" entry "${spec.short_name}": runner "llama-server" does not support "${job}"`;
     }
     return admitBaseJob(localDescriptor, spec, job, context);
   },
 };
 
-export function createLocalProvider(options: LocalProviderOptions): ModelProvider {
+export function createLocalProvider(options: LocalProviderOptions): MC.ModelProvider {
   const descriptor = options.supportedJobs
     ? { ...localDescriptor, supportedJobs: options.supportedJobs }
     : localDescriptor;

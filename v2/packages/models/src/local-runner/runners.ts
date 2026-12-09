@@ -6,9 +6,9 @@ import { createInterface } from 'node:readline';
 import type { EmbedJobInput, EmbedJobOutput, ModelSpec } from '@olympus/memory-core';
 import {
   allocateLoopbackPort,
-  localCancel,
-  localErr,
   parseFramedMessage,
+  runnerCancel,
+  runnerFail,
   sleepUntilEvent,
   trackChildProcess,
   unrefTimer,
@@ -74,12 +74,12 @@ export function spawnStdioEmbedRunner(
   signal?: AbortSignal,
   onChildSpawned?: (tracked: TrackedChild) => void,
 ): Promise<EmbedRunnerHandle> {
-  if (signal?.aborted) return Promise.reject(localCancel(spec, signal.reason));
+  if (signal?.aborted) return Promise.reject(runnerCancel(signal.reason));
   const [bin, ...args] = command;
-  if (!bin) {
-    const msg = `No embed helper configured for "${spec.short_name}"`;
-    return Promise.reject(localErr('unavailable', spec, false, msg));
-  }
+  if (!bin)
+    return Promise.reject(
+      runnerFail('did_not_start', `No embed helper configured for "${spec.short_name}"`),
+    );
 
   return new Promise<EmbedRunnerHandle>((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -116,14 +116,14 @@ export function spawnStdioEmbedRunner(
       child.stdin?.end();
       void tracked.terminate(connectMs);
     };
-    const failProcess = (startupRetryable: boolean, message: string, cause?: unknown): void => {
+    const failProcess = (message: string, cause?: unknown): void => {
       if (!ready) {
-        failStartup(localErr('unavailable', spec, startupRetryable, message, cause));
+        failStartup(runnerFail('did_not_start', message, cause));
         return;
       }
       closing = true;
       rl.close();
-      failAll(localErr('provider_error', spec, true, message, cause));
+      failAll(runnerFail('exited_after_request', message, cause));
     };
     const abortStart = (err: Error): void => {
       if (ready) return;
@@ -131,37 +131,40 @@ export function spawnStdioEmbedRunner(
       void tracked.terminate(connectMs);
       failStartup(err);
     };
-    const onStartAbort = (): void => abortStart(localCancel(spec, signal?.reason));
+    const onStartAbort = (): void => abortStart(runnerCancel(signal?.reason));
 
     signal?.addEventListener('abort', onStartAbort, { once: true });
     const startupTimer = setTimeout(() => {
-      const msg = `Embed helper timed out after ${connectMs}ms`;
-      abortStart(localErr('unavailable', spec, true, msg));
+      abortStart(runnerFail('did_not_start', `Embed helper timed out after ${connectMs}ms`));
     }, connectMs);
     unrefTimer(startupTimer);
 
     child.stdin?.on('error', (err) => {
       if (startupFatal !== null) return;
-      failProcess(true, `Embed helper stdin failed: ${err.message}`, err);
+      failProcess(`Embed helper stdin failed: ${err.message}`, err);
     });
     child.on('error', (err) => {
       if (startupFatal !== null) return;
-      failProcess(false, `Embed helper failed: ${err.message}`, err);
+      failProcess(`Embed helper failed: ${err.message}`, err);
     });
     child.on('close', (code, sig) => {
       if (startupFatal !== null) return;
       const detail = code !== null ? `code ${String(code)}` : `signal ${String(sig)}`;
-      failProcess(true, `Embed helper exited (${detail})`);
+      failProcess(`Embed helper exited (${detail})`);
     });
 
     const handle: EmbedRunnerHandle = {
       kind: 'embed-stdio',
       isAlive,
       embed(input, callSig, onProgress) {
-        if (callSig?.aborted) return Promise.reject(localCancel(spec, callSig.reason));
+        if (callSig?.aborted) return Promise.reject(runnerCancel(callSig.reason));
         if (!isAlive()) {
-          const msg = `Embed helper is no longer running for "${spec.short_name}"`;
-          return Promise.reject(localErr('unavailable', spec, true, msg));
+          return Promise.reject(
+            runnerFail(
+              'did_not_start',
+              `Embed helper is no longer running for "${spec.short_name}"`,
+            ),
+          );
         }
         const id = nextId++;
         const payload = { id, items: input.items.map(encodeEmbedItem) };
@@ -177,7 +180,7 @@ export function spawnStdioEmbedRunner(
             } else {
               killHelper();
             }
-            rej(localCancel(spec, callSig?.reason));
+            rej(runnerCancel(callSig?.reason));
           };
           callSig?.addEventListener('abort', onAbort, { once: true });
           pending.set(id, {
@@ -198,7 +201,7 @@ export function spawnStdioEmbedRunner(
             pending.delete(id);
             callSig?.removeEventListener('abort', onAbort);
             const msg = err instanceof Error ? err.message : String(err);
-            rej(localErr('unavailable', spec, true, `Failed to write embed request: ${msg}`, err));
+            rej(runnerFail('did_not_start', `Failed to write embed request: ${msg}`, err));
           }
         });
       },
@@ -226,7 +229,7 @@ export function spawnStdioEmbedRunner(
           clearTimeout(startupTimer);
           signal?.removeEventListener('abort', onStartAbort);
           void tracked.terminate(connectMs).finally(() => {
-            failStartup(localErr('unavailable', spec, false, `Embed helper fatal: ${fatalReason}`));
+            failStartup(runnerFail('did_not_start', `Embed helper fatal: ${fatalReason}`));
           });
         }
         return;
@@ -240,7 +243,7 @@ export function spawnStdioEmbedRunner(
       if (!req) return;
       pending.delete(msg.id as number);
       if (typeof msg.error === 'string') {
-        req.reject(localErr('provider_error', spec, false, msg.error));
+        req.reject(runnerFail('reply_error', msg.error));
         return;
       }
       if (
@@ -249,14 +252,14 @@ export function spawnStdioEmbedRunner(
         !Number.isInteger(msg.dimension) ||
         msg.dimension <= 0
       ) {
-        req.reject(localErr('bad_output', spec, false, 'Embed helper returned malformed vectors'));
+        req.reject(runnerFail('reply_unreadable', 'Embed helper returned malformed vectors'));
         return;
       }
       const raw = Buffer.from(msg.vectors, 'base64');
       const dim = msg.dimension;
       const stride = dim * Float32Array.BYTES_PER_ELEMENT;
       if (raw.byteLength < req.ids.length * stride) {
-        req.reject(localErr('bad_output', spec, false, 'Embed helper returned truncated vectors'));
+        req.reject(runnerFail('reply_unreadable', 'Embed helper returned truncated vectors'));
         return;
       }
       req.onProgress?.();
@@ -280,7 +283,7 @@ export async function spawnLlamaServer(
   signal?: AbortSignal,
   onChildSpawned?: (tracked: TrackedChild) => void,
 ): Promise<HttpRunnerHandle> {
-  if (signal?.aborted) throw localCancel(spec, signal.reason);
+  if (signal?.aborted) throw runnerCancel(signal.reason);
   const port = await allocateLoopbackPort();
   const apiKey = randomUUID().replace(/-/g, '');
   const args = [
@@ -320,13 +323,13 @@ export async function spawnLlamaServer(
   const checkStartupState = async (): Promise<void> => {
     if (signal?.aborted) {
       await tracked.terminate(connectMs);
-      throw localCancel(spec, signal.reason);
+      throw runnerCancel(signal.reason);
     }
     if (tracked.isExited()) {
       const detail = spawnError
         ? `failed to start: ${spawnError.message}`
         : `exited during startup (code ${String(child.exitCode)})`;
-      throw localErr('unavailable', spec, false, `llama-server ${detail}`, spawnError ?? undefined);
+      throw runnerFail('did_not_start', `llama-server ${detail}`, spawnError ?? undefined);
     }
   };
 
@@ -357,8 +360,7 @@ export async function spawnLlamaServer(
       await sleepUntilEvent(Math.min(remaining, pollIntervalMs), signal, tracked.exitPromise);
     }
     await tracked.terminate(connectMs);
-    const msg = `llama-server did not become healthy within ${connectMs}ms`;
-    throw localErr('unavailable', spec, true, msg);
+    throw runnerFail('did_not_start', `llama-server did not become healthy within ${connectMs}ms`);
   } finally {
     clearTimeout(deadlineTimer);
     signal?.removeEventListener('abort', onAbort);

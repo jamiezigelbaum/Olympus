@@ -5,7 +5,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { Limits, ModelSpec } from '@olympus/memory-core';
-import { localCancel, localErr } from './process.ts';
+import { runnerCancel, runnerFail } from './process.ts';
 import { extractZipEntry } from './zip.ts';
 
 export interface PinnedArtifact {
@@ -296,12 +296,10 @@ export async function resolveModelAssets(
     try {
       return await run();
     } catch (err) {
-      if (signal?.aborted) throw localCancel(spec, signal.reason);
+      if (signal?.aborted) throw runnerCancel(signal.reason);
       const detail = err instanceof Error ? err.message : String(err);
-      throw localErr(
-        'unavailable',
-        spec,
-        true,
+      throw runnerFail(
+        'did_not_start',
         `Failed to fetch pinned ${label} for "${spec.short_name}": ${detail}`,
         err,
       );

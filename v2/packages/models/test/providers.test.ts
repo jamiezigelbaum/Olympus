@@ -16,7 +16,15 @@ import {
   type ModelSpec,
   type ModelSpendLedger,
 } from '@olympus/memory-core';
-import { afterAll, beforeAll, describe, expect, makeTempDir, test, type TempDirHandle } from '../../../testkit.ts';
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  makeTempDir,
+  test,
+  type TempDirHandle,
+} from '../../../testkit.ts';
 import {
   createLocalProvider,
   createServerProvider,
@@ -25,7 +33,12 @@ import {
   LocalRunnerSupervisor,
   TRUST_LABELS,
 } from '../src/index.ts';
-import { makeSyntheticPcmWav, startFakeModelServer, writeFakeEmbedHelperScript, type FakeModelServer } from './helpers.ts';
+import {
+  makeSyntheticPcmWav,
+  startFakeModelServer,
+  writeFakeEmbedHelperScript,
+  type FakeModelServer,
+} from './helpers.ts';
 
 let fakeServer: FakeModelServer;
 let tempDir: TempDirHandle;
@@ -65,10 +78,18 @@ function specFor(provider: string, job: ModelJob): ModelSpec {
     };
   }
   const trustKind =
-    provider === 'local' ? 'local' : provider === 'tinfoil' ? 'sealed_hardware' : 'provider_promise';
+    provider === 'local'
+      ? 'local'
+      : provider === 'tinfoil'
+        ? 'sealed_hardware'
+        : 'provider_promise';
   const quirks: Record<string, unknown> =
     provider === 'venice'
-      ? { disable_thinking: true, pricing_microusd_per_1m_in: 130_000, pricing_microusd_per_1m_out: 260_000 }
+      ? {
+          disable_thinking: true,
+          pricing_microusd_per_1m_in: 130_000,
+          pricing_microusd_per_1m_out: 260_000,
+        }
       : provider === 'tinfoil'
         ? { pricing_microusd_per_1m_in: 600_000, pricing_microusd_per_1m_out: 1_450_000 }
         : {};
@@ -144,7 +165,8 @@ runModelProviderConformance(
       spending: makeTestLedger(),
       clientFactory: () => ({
         ready: async () => undefined,
-        fetch: (input, init) => fetch(`${fakeServer.baseUrl.replace(/\/v1$/, '')}${String(input)}`, init),
+        fetch: (input, init) =>
+          fetch(`${fakeServer.baseUrl.replace(/\/v1$/, '')}${String(input)}`, init),
       }),
     }),
     specForJob: (job) => specFor('tinfoil', job),
@@ -189,7 +211,16 @@ describe('Structural single-sender and limits invariants', () => {
     walk(srcRoot);
 
     const violations: string[] = [];
-    const socketMods = new Set(['node:http', 'node:https', 'node:net', 'node:tls', 'http', 'https', 'net', 'tls']);
+    const socketMods = new Set([
+      'node:http',
+      'node:https',
+      'node:net',
+      'node:tls',
+      'http',
+      'https',
+      'net',
+      'tls',
+    ]);
     const ledgerMethods = new Set(['recordSpend', 'checkDailyCap']);
 
     for (const file of files) {
@@ -335,12 +366,17 @@ describe('Provider-specific guarantees', () => {
       spending: makeTestLedger(),
       clientFactory: () => ({
         ready: async () => undefined,
-        fetch: (input, init) => fetch(`${fakeServer.baseUrl.replace(/\/v1$/, '')}${String(input)}`, init),
+        fetch: (input, init) =>
+          fetch(`${fakeServer.baseUrl.replace(/\/v1$/, '')}${String(input)}`, init),
       }),
     });
     const decisionSpec: ModelSpec = {
       ...specFor('tinfoil', 'sort'),
-      quirks: { tinfoil_endpoint: 'decisions', pricing_microusd_per_1m_in: 60_000, pricing_microusd_per_1m_out: 0 },
+      quirks: {
+        tinfoil_endpoint: 'decisions',
+        pricing_microusd_per_1m_in: 60_000,
+        pricing_microusd_per_1m_out: 0,
+      },
     };
     const res = await provider.run('sort', decisionSpec, {
       policy_prompt: 'Keep private things Secure.',
@@ -378,11 +414,36 @@ describe('Provider-specific guarantees', () => {
 
   test('strict sort output: rejects missing id, unknown item/window, duplicates, count mismatch, and invalid level', async () => {
     const badPayloads = [
-      JSON.stringify({ verdicts: [{ window_index: 0, level: 0, reason: 'ok' }, { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' }] }),
-      JSON.stringify({ verdicts: [{ item_id: 'i1', window_index: 9, level: 0, reason: 'ok' }, { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' }] }),
-      JSON.stringify({ verdicts: [{ item_id: 'i1', window_index: 0, level: 0, reason: 'ok' }, { item_id: 'i1', window_index: 0, level: 10, reason: 'ok' }] }),
-      JSON.stringify({ verdicts: [{ item_id: 'i1', window_index: 0, level: 99, reason: 'ok' }, { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' }] }),
-      JSON.stringify({ verdicts: [{ item_id: 'i1', window_index: 0, level: 'maybe', reason: 'ok' }, { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' }] }),
+      JSON.stringify({
+        verdicts: [
+          { window_index: 0, level: 0, reason: 'ok' },
+          { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' },
+        ],
+      }),
+      JSON.stringify({
+        verdicts: [
+          { item_id: 'i1', window_index: 9, level: 0, reason: 'ok' },
+          { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' },
+        ],
+      }),
+      JSON.stringify({
+        verdicts: [
+          { item_id: 'i1', window_index: 0, level: 0, reason: 'ok' },
+          { item_id: 'i1', window_index: 0, level: 10, reason: 'ok' },
+        ],
+      }),
+      JSON.stringify({
+        verdicts: [
+          { item_id: 'i1', window_index: 0, level: 99, reason: 'ok' },
+          { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' },
+        ],
+      }),
+      JSON.stringify({
+        verdicts: [
+          { item_id: 'i1', window_index: 0, level: 'maybe', reason: 'ok' },
+          { item_id: 'i2', window_index: 1, level: 10, reason: 'ok' },
+        ],
+      }),
       JSON.stringify({ verdicts: [{ item_id: 'i1', window_index: 0, level: 0, reason: 'ok' }] }),
     ];
 
@@ -397,7 +458,11 @@ describe('Provider-specific guarantees', () => {
         res.end(JSON.stringify({ choices: [{ message: { content: badContent } }] }));
       });
       try {
-        const provider = createServerProvider({ baseUrl: srv.baseUrl, apiKey: 'k', limits: DEFAULT_LIMITS });
+        const provider = createServerProvider({
+          baseUrl: srv.baseUrl,
+          apiKey: 'k',
+          limits: DEFAULT_LIMITS,
+        });
         let caught: unknown;
         try {
           await provider.run('sort', specFor('server', 'sort'), {
@@ -429,10 +494,18 @@ describe('Provider-specific guarantees', () => {
       res.end('{not-valid-json');
     });
     try {
-      const provider = createServerProvider({ baseUrl: badJsonServer.baseUrl, apiKey: 'k', limits: DEFAULT_LIMITS });
+      const provider = createServerProvider({
+        baseUrl: badJsonServer.baseUrl,
+        apiKey: 'k',
+        limits: DEFAULT_LIMITS,
+      });
       let jsonErr: unknown;
       try {
-        await provider.run('answer', specFor('server', 'answer'), { question: 'Q?', system_prompt: 'S', evidence: [] });
+        await provider.run('answer', specFor('server', 'answer'), {
+          question: 'Q?',
+          system_prompt: 'S',
+          evidence: [],
+        });
       } catch (err) {
         jsonErr = err;
       }
@@ -476,7 +549,9 @@ describe('Provider-specific guarantees', () => {
       // Valid prepared WAV succeeds with one request.
       const goodWav = join(tempDir.dir, 'good.wav');
       await writeFile(goodWav, makeSyntheticPcmWav(2, 16000));
-      const ok = await provider.run('transcribe', specFor('server', 'transcribe'), { audio_path: goodWav });
+      const ok = await provider.run('transcribe', specFor('server', 'transcribe'), {
+        audio_path: goodWav,
+      });
       expect(ok.output.text).toBe('Synthetic audio transcript.');
       const sentBeforeRefusals = srv.requests.filter((r) => r.method === 'POST').length;
 
@@ -485,7 +560,9 @@ describe('Provider-specific guarantees', () => {
       await writeFile(wrongRate, makeSyntheticPcmWav(1, 8000));
       let errRate: unknown;
       try {
-        await provider.run('transcribe', specFor('server', 'transcribe'), { audio_path: wrongRate });
+        await provider.run('transcribe', specFor('server', 'transcribe'), {
+          audio_path: wrongRate,
+        });
       } catch (err) {
         errRate = err;
       }
@@ -530,7 +607,9 @@ describe('Provider-specific guarantees', () => {
       } catch (err) {
         errLimit = err;
       }
-      expect(isModelCallError(errLimit) && /AUDIO_CHUNK_MAX_SECONDS/i.test(errLimit.message)).toBe(true);
+      expect(isModelCallError(errLimit) && /AUDIO_CHUNK_MAX_SECONDS/i.test(errLimit.message)).toBe(
+        true,
+      );
 
       expect(srv.requests.filter((r) => r.method === 'POST').length).toBe(sentBeforeRefusals);
     } finally {
@@ -554,7 +633,9 @@ describe('Provider-specific guarantees', () => {
     });
     const posts = fakeServer.requests.filter((r) => r.method === 'POST');
     expect(posts.length).toBe(beforePosts + 1);
-    const parsedBody = JSON.parse(posts[beforePosts]!.body) as { venice_parameters?: Record<string, unknown> };
+    const parsedBody = JSON.parse(posts[beforePosts]!.body) as {
+      venice_parameters?: Record<string, unknown>;
+    };
     expect(parsedBody.venice_parameters?.enable_web_search).toBe('off');
     expect(parsedBody.venice_parameters?.include_venice_system_prompt).toBe(false);
     expect(parsedBody.venice_parameters?.disable_thinking).toBe(true);
@@ -598,8 +679,20 @@ describe('Provider-specific guarantees', () => {
     const embedRes = await localProvider.run(
       'embed',
       { ...specFor('local', 'embed'), quirks: { runner: 'embed-stdio', max_batch_items: 2 } },
-      { items: [{ id: 'e1', text: 'a' }, { id: 'e2', text: 'b' }, { id: 'e3', text: 'c' }, { id: 'e4', text: 'd' }, { id: 'e5', text: 'e' }] },
-      { onProgress: () => { embedTicks += 1; } },
+      {
+        items: [
+          { id: 'e1', text: 'a' },
+          { id: 'e2', text: 'b' },
+          { id: 'e3', text: 'c' },
+          { id: 'e4', text: 'd' },
+          { id: 'e5', text: 'e' },
+        ],
+      },
+      {
+        onProgress: () => {
+          embedTicks += 1;
+        },
+      },
     );
     expect(embedRes.output.vectors.map((v) => v.id)).toEqual(['e1', 'e2', 'e3', 'e4', 'e5']);
     expect(embedTicks).toBe(3);
@@ -620,7 +713,11 @@ describe('Provider-specific guarantees', () => {
           { id: 'd5', text: 'weather report' },
         ],
       },
-      { onProgress: () => { rerankTicks += 1; } },
+      {
+        onProgress: () => {
+          rerankTicks += 1;
+        },
+      },
     );
     expect(fakeServer.requests.filter((r) => r.method === 'POST').length - reqsBefore).toBe(3);
     expect(rerankTicks).toBe(3);

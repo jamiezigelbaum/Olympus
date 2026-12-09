@@ -1,104 +1,76 @@
-// Single request sender for @olympus/models (L3 step-back + fix round).
+// Single request sender for @olympus/models (L3 Third step: one table of endings).
 // Sole file in src/ that sends network requests, runs preflight/trust checks,
-// arms stall timers, or builds media bodies. Spend accounting lives in spend-gate.ts.
+// arms stall timers, or builds media bodies. All call endings go through endings.ts.
 
+import { isModelCallError } from '@olympus/memory-core';
+import type * as MC from '@olympus/memory-core';
+import * as codecs from '../codecs.ts';
+import { unrefTimer, type LocalRunnerFailure } from '../local-runner/process.ts';
 import {
-  isModelCallError,
-  type EmbedJobInput,
-  type EmbedOutputItem,
-  type ModelAvailability,
-  type ModelCallOptions,
-  type ModelJob,
-  type ModelJobInputMap,
-  type ModelJobOutputMap,
-  type ModelProvider,
-  type ModelRunResult,
-  type ModelSpec,
-  type ModelSpendReport,
-  type ModelTrustKind,
-} from '@olympus/memory-core';
-import {
-  FIXED_AUDIO_FILENAME,
-  FIXED_AUDIO_MIME,
-  buildEmbedBatches,
-  buildOpenAIJobPlan,
-  cancelledError,
-  consumeSseLine,
-  modelError,
-  prepareMedia,
-  type HttpJobPlan,
-  type HttpJobStep,
-  type StepParseResult,
-  type StreamAccumulator,
-  type TokenUsage,
-} from '../codecs.ts';
-import {
-  attachSpend,
-  computeStepSpend,
-  createSpendGate,
-  mergeSpend,
-  type SpendReservation,
-} from './spend-gate.ts';
-import type { BillingBinding, ProviderAdapter } from './types.ts';
+  CALL_ENDINGS,
+  createProofStore,
+  finishCall,
+  finishLocalRunnerCause,
+  type CallPhase,
+  type EndingKey,
+  type FinishCallInput,
+} from './endings.ts';
+import { createSpendGate, estimateStepSpend, type SpendReservation } from './spend-gate.ts';
+import type { BillingBinding, ProviderAdapter, TrustCheckFailure } from './types.ts';
 
-const DEFAULT_SPEND_BUCKET = 'providers';
-const LOCAL_SPEND_BUCKET = 'local';
-const INTERNAL_BIND = Symbol('olympus.models.bindRuntime');
-const INTERNAL_META = Symbol('olympus.models.providerMeta');
+const BIND_SYM = Symbol('olympus.models.bindRuntime');
+const META_SYM = Symbol('olympus.models.providerMeta');
 
-interface InternalMeta {
-  readonly billed: boolean;
-  readonly configured: boolean;
-  readonly unconfiguredReason?: string;
-  readonly hasLedger: boolean;
+interface TransportProvider extends MC.ModelProvider {
+  readonly [META_SYM]: {
+    billed: boolean;
+    configured: boolean;
+    unconfiguredReason?: string;
+    hasLedger: boolean;
+  };
+  readonly [BIND_SYM]: (binding: BillingBinding) => MC.ModelProvider;
 }
 
-interface TransportProvider extends ModelProvider {
-  readonly [INTERNAL_META]: InternalMeta;
-  readonly [INTERNAL_BIND]: (binding: BillingBinding) => ModelProvider;
+type PreflightOut =
+  | { ok: true; verifiedTrustKind: MC.ModelTrustKind }
+  | { ok: false; ending: EndingKey; message: string; cause?: unknown };
+
+interface Endpoint {
+  baseUrl: string;
+  apiKey?: string;
+  fetchFn: typeof fetch;
+  pathPrefix?: string;
 }
 
-type PreflightOutcome =
-  | { readonly status: 'reachable'; readonly verifiedTrustKind: ModelTrustKind }
-  | { readonly status: 'unavailable'; readonly reason: string }
-  | { readonly status: 'failed'; readonly reason: string; readonly retryable: boolean };
-
-interface PreflightRecord {
-  readonly verifiedTrustKind: ModelTrustKind;
-  readonly verifiedAtMs: number;
-}
-
-interface EndpointConfig {
-  readonly baseUrl: string;
-  readonly apiKey?: string;
-  readonly fetchFn: typeof fetch;
-  readonly pathPrefix?: string;
-  readonly redirectError?: boolean;
-}
-
-interface BodyReadBase {
-  readonly job: ModelJob;
-  readonly spec: ModelSpec;
-  readonly reqStartedMs: number;
-  readonly firstByteStallMs: number;
-  readonly streamStallMs: number;
-  readonly reqAc: AbortController;
-  readonly signal?: AbortSignal;
-}
-
-interface BodyReadOptions extends BodyReadBase {
-  readonly onChunk: (chunkText: string) => void;
-  readonly onProgress?: () => void;
-}
-
-const specKey = (s: ModelSpec): string =>
-  `${s.short_name}\0${s.provider_model_id}\0${s.trust_kind}`;
-
-function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
-  if (typeof timer === 'object' && 'unref' in timer) {
-    timer.unref();
+class BodyErr extends Error {
+  readonly kind: 'cancelled' | 'stall' | 'reset';
+  constructor(kind: 'cancelled' | 'stall' | 'reset', message: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.kind = kind;
   }
 }
+
+interface ReadBase {
+  job: MC.ModelJob;
+  spec: MC.ModelSpec;
+  startedMs: number;
+  firstMs: number;
+  streamMs: number;
+  reqAc: AbortController;
+  signal?: AbortSignal;
+}
+
+const TRUST_ENDING: Readonly<Record<TrustCheckFailure, EndingKey>> = Object.freeze({
+  error_status: 'prove: error status or redirect',
+  unreadable: 'prove: body cut, silent or unreadable',
+  trust_mismatch: 'prove: trust mismatch',
+});
+
+const specKey = (s: MC.ModelSpec) => `${s.short_name}\0${s.provider_model_id}\0${s.trust_kind}`;
+const isRedirect = (r: Response) =>
+  (r.status >= 300 && r.status < 400) || r.type === 'opaqueredirect';
+const stallMsg = (first: boolean, job: MC.ModelJob, s: MC.ModelSpec, ms: number) =>
+  `Model response stalled ${first ? 'waiting for first byte' : 'between bytes'} on "${job}" (${s.provider}/${s.short_name}) after ${ms}ms`;
 
 function errMsg(err: unknown, apiKey?: string): string {
   const raw = err instanceof Error ? err.message : String(err);
@@ -106,7 +78,7 @@ function errMsg(err: unknown, apiKey?: string): string {
   return apiKey ? masked.split(apiKey).join('[redacted]') : masked;
 }
 
-function isLoopbackUrl(rawUrl: string): boolean {
+function isLoopback(rawUrl: string): boolean {
   try {
     const h = new URL(rawUrl).hostname.toLowerCase();
     return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
@@ -115,151 +87,100 @@ function isLoopbackUrl(rawUrl: string): boolean {
   }
 }
 
-async function raceWithAbort<T>(
-  promise: Promise<T>,
-  abortSignal: AbortSignal,
-  onAbort?: () => void,
-): Promise<T> {
-  promise.catch(() => undefined);
-  let listener: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_, reject) => {
-    const fire = (): void => {
+async function raceAbort<T>(p: Promise<T>, sig: AbortSignal, onAbort?: () => void): Promise<T> {
+  p.catch(() => undefined);
+  if (sig.aborted) {
+    onAbort?.();
+    throw sig.reason;
+  }
+  let fn: (() => void) | undefined;
+  const aborted = new Promise<never>((_, rej) => {
+    fn = () => {
       onAbort?.();
-      reject(abortSignal.reason);
+      rej(sig.reason);
     };
-    if (abortSignal.aborted) {
-      fire();
-      return;
-    }
-    listener = fire;
-    abortSignal.addEventListener('abort', fire, { once: true });
+    sig.addEventListener('abort', fn, { once: true });
   });
   try {
-    return await Promise.race([promise, abortPromise]);
+    return await Promise.race([p, aborted]);
   } finally {
-    if (listener) {
-      abortSignal.removeEventListener('abort', listener);
-    }
+    if (fn) sig.removeEventListener('abort', fn);
   }
 }
 
 /** Sole media-request FormData builder: fixed filename & mime, zero metadata. */
-function buildMediaAudioForm(modelId: string, wavBytes: Buffer): FormData {
+function buildAudioForm(modelId: string, wavBytes: Buffer): FormData {
   const form = new FormData();
   form.append('model', modelId);
-  const blob = new Blob([new Uint8Array(wavBytes)], { type: FIXED_AUDIO_MIME });
-  form.append('file', blob, FIXED_AUDIO_FILENAME);
+  const blob = new Blob([new Uint8Array(wavBytes)], { type: codecs.FIXED_AUDIO_MIME });
+  form.append('file', blob, codecs.FIXED_AUDIO_FILENAME);
   return form;
 }
 
-function firstByteStallMessage(job: ModelJob, spec: ModelSpec, waitMs: number): string {
-  return (
-    `Model request stalled waiting for first byte on "${job}" ` +
-    `(${spec.provider}/${spec.short_name}) after ${waitMs}ms`
-  );
-}
-
-function betweenBytesStallMessage(job: ModelJob, spec: ModelSpec, waitMs: number): string {
-  return (
-    `Model response stalled between bytes on "${job}" ` +
-    `(${spec.provider}/${spec.short_name}) after ${waitMs}ms`
-  );
-}
-
-/** Single body reader loop for every content response (SSE streams and JSON/text bodies). */
-async function readResponseBody(res: Response, opts: BodyReadOptions): Promise<void> {
-  if (!res.body) {
-    return;
-  }
+/** Single body reader loop for every content response (SSE streams, JSON, and error bodies). */
+async function readBody(
+  res: Response,
+  opts: ReadBase & { onChunk: (text: string) => void; onProgress?: () => void },
+): Promise<void> {
+  if (!res.body) return;
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  let gotFirstByte = false;
-
-  async function nextChunk() {
-    if (opts.signal?.aborted) {
-      throw cancelledError(opts.spec, opts.signal.reason);
-    }
-    const waitMs = gotFirstByte
-      ? opts.streamStallMs
-      : Math.max(0, opts.firstByteStallMs - (Date.now() - opts.reqStartedMs));
-    const stallMsg = gotFirstByte
-      ? betweenBytesStallMessage(opts.job, opts.spec, opts.streamStallMs)
-      : firstByteStallMessage(opts.job, opts.spec, opts.firstByteStallMs);
-    if (!gotFirstByte && waitMs === 0) {
-      const err = modelError('stalled', opts.spec, true, stallMsg);
-      opts.reqAc.abort(err);
-      await reader.cancel(err).catch(() => undefined);
-      throw err;
-    }
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-    let guardErr: ReturnType<typeof modelError> | null = null;
-    const guard = new Promise<never>((_, reject) => {
-      const cancelWith = (err: ReturnType<typeof modelError>): void => {
-        guardErr = err;
-        reject(err);
-        opts.reqAc.abort(err);
-        void reader.cancel(err).catch(() => undefined);
-      };
-      timer = setTimeout(
-        () => cancelWith(modelError('stalled', opts.spec, true, stallMsg)),
-        waitMs,
-      );
-      unrefTimer(timer);
-      onAbort = () => cancelWith(cancelledError(opts.spec, opts.signal?.reason));
-      opts.signal?.addEventListener('abort', onAbort, { once: true });
-    });
-
-    try {
-      const readPromise = reader.read();
-      readPromise.catch(() => undefined);
-      const chunk = await Promise.race([readPromise, guard]);
-      if (guardErr) {
-        throw guardErr;
-      }
-      return chunk;
-    } catch (err) {
-      if (opts.signal?.aborted) {
-        throw cancelledError(opts.spec, opts.signal.reason);
-      }
-      if (guardErr) {
-        throw guardErr;
-      }
-      if (isModelCallError(err)) {
-        throw err;
-      }
-      throw modelError('provider_error', opts.spec, true, `Stream: ${errMsg(err)}`, err);
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-      if (onAbort) {
-        opts.signal?.removeEventListener('abort', onAbort);
-      }
-    }
-  }
+  let gotFirst = false;
 
   try {
     while (true) {
-      const { done, value } = await nextChunk();
-      if (done) {
+      if (opts.signal?.aborted) throw new BodyErr('cancelled', 'Cancelled', opts.signal.reason);
+      const waitMs = gotFirst
+        ? opts.streamMs
+        : Math.max(0, opts.firstMs - (Date.now() - opts.startedMs));
+      const msg = stallMsg(!gotFirst, opts.job, opts.spec, gotFirst ? opts.streamMs : opts.firstMs);
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      let guardErr: BodyErr | null = null;
+      const guard = new Promise<never>((_, rej) => {
+        const fail = (e: BodyErr): void => {
+          guardErr = e;
+          rej(e);
+          opts.reqAc.abort(e);
+          void reader.cancel(e).catch(() => undefined);
+        };
+        if (!gotFirst && waitMs === 0) return fail(new BodyErr('stall', msg));
+        timer = setTimeout(() => fail(new BodyErr('stall', msg)), waitMs);
+        unrefTimer(timer);
+        onAbort = () => fail(new BodyErr('cancelled', 'Cancelled', opts.signal?.reason));
+        opts.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+
+      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        const readP = reader.read();
+        readP.catch(() => undefined);
+        chunk = await Promise.race([readP, guard]);
+        if (guardErr) throw guardErr;
+      } catch (err) {
+        if (opts.signal?.aborted) throw new BodyErr('cancelled', 'Cancelled', opts.signal.reason);
+        if (guardErr) throw guardErr;
+        if (err instanceof BodyErr || codecs.isCodecFailure(err)) throw err;
+        throw new BodyErr('reset', `Stream: ${errMsg(err)}`, err);
+      } finally {
+        clearTimeout(timer);
+        if (onAbort) opts.signal?.removeEventListener('abort', onAbort);
+      }
+
+      if (chunk.done) {
         const tail = decoder.decode();
-        if (tail) {
-          opts.onChunk(tail);
-        }
+        if (tail) opts.onChunk(tail);
         break;
       }
-      if (!value || value.byteLength === 0) {
-        continue;
-      }
-      gotFirstByte = true;
-      opts.onChunk(decoder.decode(value, { stream: true }));
+      if (!chunk.value || chunk.value.byteLength === 0) continue;
+      gotFirst = true;
+      opts.onChunk(decoder.decode(chunk.value, { stream: true }));
       opts.onProgress?.();
       if (opts.signal?.aborted) {
         opts.reqAc.abort(opts.signal.reason);
         await reader.cancel(opts.signal.reason).catch(() => undefined);
-        throw cancelledError(opts.spec, opts.signal.reason);
+        throw new BodyErr('cancelled', 'Cancelled', opts.signal.reason);
       }
     }
   } finally {
@@ -267,193 +188,225 @@ async function readResponseBody(res: Response, opts: BodyReadOptions): Promise<v
   }
 }
 
-async function readSseBody(
-  res: Response,
-  step: HttpJobStep,
-  base: BodyReadBase,
-  onProgress?: () => void,
-): Promise<{ readonly parsed: StepParseResult; readonly outputChars: number }> {
-  if (!step.parseSseEvent || !step.finalizeSse) {
-    throw modelError('bad_output', base.spec, false, `${base.spec.short_name}: unexpected stream`);
+async function readText(res: Response, base: ReadBase): Promise<string> {
+  let out = '';
+  await readBody(res, { ...base, onChunk: (c) => void (out += c) });
+  return out;
+}
+
+function classifyBodyErr(err: unknown, signal?: AbortSignal, apiKey?: string) {
+  if (signal?.aborted)
+    return {
+      ending: 'any: caller cancels' as EndingKey,
+      message: 'Cancelled',
+      cause: signal.reason,
+    };
+  if (err instanceof BodyErr) {
+    const ending: EndingKey =
+      err.kind === 'cancelled'
+        ? 'any: caller cancels'
+        : err.kind === 'stall'
+          ? 'body: stalls between bytes'
+          : 'body: connection reset';
+    return { ending, message: err.message, cause: err.cause };
   }
-  const acc: StreamAccumulator = { text: '' };
-  let buf = '';
-  await readResponseBody(res, {
-    ...base,
-    onProgress,
-    onChunk(chunkText) {
-      buf += chunkText;
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const raw of lines) {
-        consumeSseLine(raw, step, base.spec, acc);
-      }
-    },
-  });
-  if (buf.trim().length > 0) {
-    consumeSseLine(buf, step, base.spec, acc);
-  }
-  return { parsed: step.finalizeSse(acc), outputChars: acc.text.length };
+  const ending: EndingKey =
+    codecs.isCodecFailure(err) || err instanceof SyntaxError
+      ? 'body: undecodable success'
+      : 'body: connection reset';
+  return { ending, message: errMsg(err, apiKey), cause: err };
 }
 
 export function createTransportProvider(
   adapter: ProviderAdapter,
   binding?: BillingBinding,
-): ModelProvider {
+): MC.ModelProvider {
   const limits = binding?.limits ?? adapter.limits;
   const spending = binding?.spending ?? adapter.spending;
   const billed = adapter.descriptor.billed;
   const spendBucket =
-    binding?.spendBucket ??
-    adapter.spendBucket ??
-    (billed ? DEFAULT_SPEND_BUCKET : LOCAL_SPEND_BUCKET);
+    binding?.spendBucket ?? adapter.spendBucket ?? (billed ? 'providers' : 'local');
   const now = binding?.now ?? Date.now;
   const spendGate = binding?.spendGate ?? createSpendGate({ limits, now });
-  const preflightState = new Map<string, PreflightRecord>();
+  const proofs = createProofStore();
 
-  function verifyTrust(
-    spec: ModelSpec,
-    verified: ModelTrustKind,
-    verifiedAtMs: number,
-  ): PreflightOutcome {
-    if (verified !== spec.trust_kind) {
-      preflightState.delete(specKey(spec));
-      const msg = `${spec.provider} verified "${verified}", not "${spec.trust_kind}"`;
-      return { status: 'failed', reason: `${msg}; nothing was sent`, retryable: false };
-    }
-    preflightState.set(specKey(spec), { verifiedTrustKind: verified, verifiedAtMs });
-    return { status: 'reachable', verifiedTrustKind: verified };
+  function isProofFresh(spec: MC.ModelSpec): boolean {
+    const c = proofs.get(specKey(spec));
+    if (!c || c.verifiedTrustKind !== spec.trust_kind) return false;
+    if (adapter.preflight.proofLifetime !== 'recheck') return true;
+    const age = now() - c.verifiedAtMs;
+    return age >= 0 && age < limits.MODEL_TRUST_RECHECK_MS;
   }
 
-  async function runPreflight(spec: ModelSpec, signal?: AbortSignal): Promise<PreflightOutcome> {
-    if (signal?.aborted) {
-      throw cancelledError(spec, signal.reason);
+  function recordVerifiedProof(
+    spec: MC.ModelSpec,
+    verified: MC.ModelTrustKind,
+    atMs: number,
+  ): PreflightOut {
+    if (verified !== spec.trust_kind) {
+      const msg = `${spec.provider} verified "${verified}", not "${spec.trust_kind}"; nothing was sent`;
+      return { ok: false, ending: 'prove: trust mismatch', message: msg };
     }
+    proofs.setProof(specKey(spec), { verifiedTrustKind: verified, verifiedAtMs: atMs });
+    return { ok: true, verifiedTrustKind: verified };
+  }
+
+  async function runPreflight(spec: MC.ModelSpec, signal?: AbortSignal): Promise<PreflightOut> {
+    const bad = (ending: EndingKey, message: string, cause?: unknown): PreflightOut => ({
+      ok: false,
+      ending,
+      message,
+      cause,
+    });
+    if (signal?.aborted) return bad('any: caller cancels', 'Cancelled', signal.reason);
     if (!adapter.configured) {
-      const fallback = `Provider "${adapter.descriptor.providerId}" not configured`;
-      return { status: 'unavailable', reason: adapter.unconfiguredReason ?? fallback };
+      const m =
+        adapter.unconfiguredReason ?? `Provider "${adapter.descriptor.providerId}" not configured`;
+      return bad('prove: no response headers', m);
     }
     const plan = adapter.preflight;
     if (plan.kind === 'local') {
-      const check = plan.check(spec);
-      if (!check.available) {
-        return { status: 'unavailable', reason: check.reason ?? 'Local runner unavailable' };
-      }
-      return verifyTrust(spec, 'local', now());
+      const chk = plan.check(spec);
+      return chk.available
+        ? recordVerifiedProof(spec, 'local', now())
+        : bad('prove: no response headers', chk.reason ?? 'Local runner unavailable');
     }
 
-    const timeoutMs = limits.MODEL_CONNECT_TIMEOUT_MS;
+    const ms = limits.MODEL_CONNECT_TIMEOUT_MS;
     const ac = new AbortController();
     let timedOut = false;
-    let headersArrived = false;
-    const onAbort = (): void => ac.abort(signal?.reason);
+    let gotHeaders = false;
+    const onAbort = () => ac.abort(signal?.reason);
     signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       timedOut = true;
-      ac.abort(new Error(`Preflight timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      ac.abort(new Error(`Preflight timed out after ${ms}ms`));
+    }, ms);
     unrefTimer(timer);
 
     try {
-      const checkedAtMs = now();
+      const checkedAt = now();
       if (plan.kind === 'attested') {
-        await raceWithAbort(plan.getClient().ready(), ac.signal);
-        if (signal?.aborted) {
-          throw cancelledError(spec, signal.reason);
-        }
-        return verifyTrust(spec, 'sealed_hardware', checkedAtMs);
+        await raceAbort(plan.getClient().ready(), ac.signal);
+        return signal?.aborted
+          ? bad('any: caller cancels', 'Cancelled', signal.reason)
+          : recordVerifiedProof(spec, 'sealed_hardware', checkedAt);
       }
-
-      const fetchFn = adapter.fetchImpl ?? fetch;
       const url = `${(adapter.baseUrl ?? '').replace(/\/+$/, '')}${plan.path}`;
       const headers: Record<string, string> = adapter.apiKey
         ? { Authorization: `Bearer ${adapter.apiKey}` }
         : {};
-      const res = await fetchFn(url, { method: plan.method, headers, signal: ac.signal });
-      headersArrived = true;
-      const bodyText = await raceWithAbort(res.text(), ac.signal, () => {
-        void res.body?.cancel(ac.signal.reason).catch(() => undefined);
+      const res = await (adapter.fetchImpl ?? fetch)(url, {
+        method: plan.method,
+        headers,
+        signal: ac.signal,
+        redirect: 'manual',
       });
-      if (signal?.aborted) {
-        throw cancelledError(spec, signal.reason);
+      gotHeaders = true;
+      if (isRedirect(res)) {
+        void res.body?.cancel().catch(() => undefined);
+        const msg = `${spec.provider} preflight redirected (HTTP ${res.status}); nothing was sent`;
+        return bad('prove: error status or redirect', msg);
       }
-
-      const trust = plan.verify(res.status, bodyText, spec);
-      if (!trust.ok) {
-        preflightState.delete(specKey(spec));
-        return {
-          status: 'failed',
-          reason: trust.reason,
-          retryable: trust.retryable === true,
-        };
-      }
-      return verifyTrust(spec, trust.verifiedTrustKind, checkedAtMs);
+      const cancelBody = () => void res.body?.cancel(ac.signal.reason).catch(() => undefined);
+      const text = await raceAbort(res.text(), ac.signal, cancelBody);
+      if (signal?.aborted) return bad('any: caller cancels', 'Cancelled', signal.reason);
+      const trust = plan.verify(res.status, text, spec);
+      return trust.ok
+        ? recordVerifiedProof(spec, trust.verifiedTrustKind, checkedAt)
+        : bad(TRUST_ENDING[trust.failure], trust.reason);
     } catch (err) {
-      preflightState.delete(specKey(spec));
-      if (signal?.aborted) {
-        throw cancelledError(spec, signal.reason);
-      }
-      if (headersArrived) {
-        const reason = timedOut
-          ? `${spec.provider} preflight body timed out after ${timeoutMs}ms`
+      if (signal?.aborted) return bad('any: caller cancels', 'Cancelled', signal.reason);
+      if (gotHeaders) {
+        const msg = timedOut
+          ? `${spec.provider} preflight body timed out after ${ms}ms`
           : `${spec.provider} preflight body failed: ${errMsg(err, adapter.apiKey)}`;
-        return { status: 'failed', reason, retryable: true };
+        return bad('prove: body cut, silent or unreadable', msg, err);
       }
       if (plan.kind === 'attested' && plan.isTrustFailure(err)) {
-        const reason = errMsg(new Error(plan.formatTrustFailure(err)), adapter.apiKey);
-        return { status: 'failed', reason, retryable: false };
+        const msg = errMsg(new Error(plan.formatTrustFailure(err)), adapter.apiKey);
+        return bad('prove: trust mismatch', msg, err);
       }
-      const reason = timedOut
-        ? `${spec.provider} preflight timed out after ${timeoutMs}ms`
+      const msg = timedOut
+        ? `${spec.provider} preflight timed out after ${ms}ms`
         : `${spec.provider} unreachable: ${errMsg(err, adapter.apiKey)}`;
-      return { status: 'unavailable', reason };
+      return bad('prove: no response headers', msg, err);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
     }
   }
 
-  async function ensurePreflight(spec: ModelSpec, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) {
-      throw cancelledError(spec, signal.reason);
-    }
-    const cached = preflightState.get(specKey(spec));
-    const ages = adapter.preflight.proofLifetime === 'recheck';
-    const ageMs = cached ? now() - cached.verifiedAtMs : -1;
-    const fresh =
-      cached !== undefined &&
-      cached.verifiedTrustKind === spec.trust_kind &&
-      (!ages || (ageMs >= 0 && ageMs < limits.MODEL_TRUST_RECHECK_MS));
-    if (fresh) {
-      return;
-    }
-    const outcome = await runPreflight(spec, signal);
-    if (outcome.status === 'reachable') {
-      return;
-    }
-    if (outcome.status === 'unavailable') {
-      throw modelError('unavailable', spec, true, outcome.reason);
-    }
-    throw modelError('provider_error', spec, outcome.retryable, outcome.reason);
+  async function failPreSend(
+    job: MC.ModelJob,
+    spec: MC.ModelSpec,
+    err: unknown,
+    signal?: AbortSignal,
+  ): Promise<never> {
+    const ending: EndingKey = signal?.aborted
+      ? 'any: caller cancels'
+      : codecs.isCodecFailure(err) && err.failureKind === 'decode_failed'
+        ? 'body: undecodable success'
+        : 'body: nonretryable HTTP error';
+    await finishCall({
+      ending,
+      phase: 'admit',
+      job,
+      spec,
+      signal,
+      message: errMsg(err),
+      cause: err,
+      left: false,
+    });
+    throw err;
   }
 
-  async function executeHttpPlan<J extends ModelJob>(
+  async function executeHttpPlan<J extends MC.ModelJob>(
     job: J,
-    spec: ModelSpec,
-    plan: HttpJobPlan<J>,
-    ep: EndpointConfig,
+    spec: MC.ModelSpec,
+    plan: codecs.HttpJobPlan<J>,
+    ep: Endpoint,
     started: number,
-    callOptions?: ModelCallOptions,
-  ): Promise<ModelRunResult<J>> {
+    callOptions?: MC.ModelCallOptions,
+  ): Promise<MC.ModelRunResult<J>> {
     const signal = callOptions?.signal;
     const key = specKey(spec);
     const values: unknown[] = [];
-    let totalSpend: ModelSpendReport | undefined;
+    let totalSpend: MC.ModelSpendReport | undefined;
 
     for (const step of plan.steps) {
-      if (signal?.aborted) {
-        throw cancelledError(spec, signal.reason, totalSpend);
-      }
+      const estimate = estimateStepSpend(spec, billed, spendBucket, step);
+      let reservation: SpendReservation | null = null;
+      const base = {
+        job,
+        spec,
+        signal,
+        proofs,
+        proofKey: key,
+        spendGate,
+        estimate,
+        billed,
+        spendBucket,
+        audioSeconds: step.audioSeconds,
+        imageCount: step.imageCount,
+      };
+      const end = (
+        ending: EndingKey,
+        phase: CallPhase,
+        message?: string,
+        extra?: Partial<FinishCallInput>,
+      ) =>
+        finishCall({
+          ...base,
+          reservation,
+          priorSpend: totalSpend,
+          ending,
+          phase,
+          message,
+          ...extra,
+        });
+
+      if (signal?.aborted) await end('any: caller cancels', 'admit', undefined, { left: false });
 
       const url = ep.pathPrefix
         ? `${ep.pathPrefix}${step.path}`
@@ -466,192 +419,186 @@ export function createTransportProvider(
         headers['Content-Type'] = 'application/json';
         body = JSON.stringify(step.payload.body);
       } else {
-        body = buildMediaAudioForm(step.payload.modelId, step.payload.wavBytes);
+        body = buildAudioForm(step.payload.modelId, step.payload.wavBytes);
       }
 
-      let reservation: SpendReservation | null = null;
+      // Phase 1: admit
       if (billed) {
         if (!spending) {
           const msg = `ModelSpendLedger is required for billed provider "${spec.provider}"`;
-          throw modelError('provider_error', spec, false, msg, undefined, totalSpend);
+          await end('body: nonretryable HTTP error', 'admit', msg, { left: false });
         }
-        const estimate = computeStepSpend(spec, true, spendBucket, {
-          fallbackInputChars: step.fallbackInputChars,
-          fallbackOutputChars: 0,
-          estimatedOutputTokens: step.maxOutputTokens,
-          audioSeconds: step.audioSeconds,
-          imageCount: step.imageCount,
-        });
-        reservation = await spendGate.admit({
+        const adm = await spendGate.admit({
           bucket: spendBucket,
-          ledger: spending,
-          spec,
+          ledger: spending!,
           estimateMicrousd: estimate.cost_microusd,
           signal,
-          priorSpend: totalSpend,
         });
+        if (!adm.ok) {
+          const msg = 'message' in adm ? adm.message : undefined;
+          const cause = 'cause' in adm ? adm.cause : undefined;
+          await end(adm.ending, 'admit', msg, { cause, left: false });
+        } else {
+          reservation = adm.reservation;
+        }
       }
 
-      let stepUsage: TokenUsage | undefined;
-      let stepOutChars = 0;
-      let stepAudioSec = step.audioSeconds;
-      let stepError: ReturnType<typeof modelError> | null = null;
-      let stepVal: unknown;
-
       const reqAc = new AbortController();
-      const onCallerAbort = (): void => reqAc.abort(signal?.reason);
-      signal?.addEventListener('abort', onCallerAbort, { once: true });
-
-      const firstByteStallMs = limits.MODEL_FIRST_BYTE_STALL_MS;
-      const streamStallMs = limits.MODEL_STREAM_STALL_MS;
-      const reqStartedMs = Date.now();
-      const bodyReadBase: BodyReadBase = {
-        job,
-        spec,
-        reqStartedMs,
-        firstByteStallMs,
-        streamStallMs,
-        reqAc,
-        signal,
-      };
-      let firstByteTimedOut = false;
-      let firstByteTimer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => reqAc.abort(signal?.reason);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const firstMs = limits.MODEL_FIRST_BYTE_STALL_MS;
+      const streamMs = limits.MODEL_STREAM_STALL_MS;
+      let firstTimedOut = false;
+      let firstTimer: ReturnType<typeof setTimeout> | undefined;
+      let startedMs = 0;
 
       try {
-        let res: Response;
-        firstByteTimer = setTimeout(() => {
-          firstByteTimedOut = true;
-          reqAc.abort(new Error(`First-byte stall after ${firstByteStallMs}ms`));
-        }, firstByteStallMs);
-        unrefTimer(firstByteTimer);
-
-        try {
-          const reqInit: RequestInit = {
+        // Phase 2 (prove) and Phase 3 (leave): proof age read synchronously right before fetch.
+        let fetchP: Promise<Response>;
+        let refreshed = false;
+        let proved = false;
+        while (true) {
+          if (!isProofFresh(spec)) {
+            proved = true;
+            const out = await runPreflight(spec, signal);
+            if (!out.ok) await end(out.ending, 'prove', out.message, { cause: out.cause });
+          }
+          if (signal?.aborted) await end('any: caller cancels', proved ? 'prove' : 'leave');
+          if (!isProofFresh(spec)) {
+            if (
+              CALL_ENDINGS['leave: aged proof is refreshed'].result === 'retry_prove' &&
+              !refreshed
+            ) {
+              refreshed = true;
+              continue;
+            }
+            const msg = `Trust proof expired before send (${spec.provider}/${spec.short_name}); nothing was sent`;
+            await end('prove: trust mismatch', 'prove', msg);
+          }
+          startedMs = Date.now();
+          firstTimer = setTimeout(() => {
+            firstTimedOut = true;
+            reqAc.abort(new Error(`First-byte stall after ${firstMs}ms`));
+          }, firstMs);
+          unrefTimer(firstTimer);
+          fetchP = ep.fetchFn(url, {
             method: 'POST',
             headers,
             body,
             signal: reqAc.signal,
-            ...(ep.redirectError ? { redirect: 'error' as const } : {}),
-          };
-          res = await raceWithAbort(ep.fetchFn(url, reqInit), reqAc.signal);
-        } catch (err) {
-          if (signal?.aborted) {
-            throw cancelledError(spec, signal.reason);
-          }
-          if (firstByteTimedOut) {
-            const msg = firstByteStallMessage(job, spec, firstByteStallMs);
-            throw modelError('stalled', spec, true, msg, err);
-          }
-          if (adapter.preflight.kind === 'attested' && adapter.preflight.isTrustFailure(err)) {
-            const msg = errMsg(new Error(adapter.preflight.formatTrustFailure(err)), ep.apiKey);
-            throw modelError('provider_error', spec, false, msg, err);
-          }
-          preflightState.delete(key);
-          const msg = `${spec.provider} dropped: ${errMsg(err, ep.apiKey)}`;
-          throw modelError('provider_error', spec, true, msg, err);
-        } finally {
-          if (firstByteTimer !== undefined) {
-            clearTimeout(firstByteTimer);
-            firstByteTimer = undefined;
-          }
+            redirect: 'manual',
+          });
+          break;
         }
 
+        // Phase 4: headers
+        let res: Response;
+        try {
+          res = await raceAbort(fetchP, reqAc.signal);
+        } catch (err) {
+          clearTimeout(firstTimer);
+          const ending: EndingKey = signal?.aborted
+            ? 'any: caller cancels'
+            : firstTimedOut
+              ? 'headers: first byte stalls'
+              : 'headers: connection reset';
+          const msg = firstTimedOut
+            ? stallMsg(true, job, spec, firstMs)
+            : `${spec.provider} dropped: ${errMsg(err, ep.apiKey)}`;
+          await end(ending, 'headers', msg, { cause: err });
+          throw err;
+        }
+        clearTimeout(firstTimer);
+
+        if (isRedirect(res)) {
+          void res.body?.cancel().catch(() => undefined);
+          await end(
+            'headers: redirect',
+            'headers',
+            `${spec.provider} redirected content request (HTTP ${res.status})`,
+          );
+        }
+
+        // Phase 5: body
+        const readBase: ReadBase = { job, spec, startedMs, firstMs, streamMs, reqAc, signal };
         if (!res.ok) {
           let errBody = '';
           try {
-            await readResponseBody(res, {
-              ...bodyReadBase,
-              onChunk(chunk) {
-                errBody += chunk;
-              },
-            });
+            errBody = await readText(res, readBase);
           } catch (readErr) {
-            if (signal?.aborted) {
-              throw cancelledError(spec, signal.reason);
-            }
-            void readErr;
+            const c = classifyBodyErr(readErr, signal, ep.apiKey);
+            await end(c.ending, 'body', c.message, { cause: c.cause });
           }
           const detail = errMsg(new Error(errBody.trim()), ep.apiKey);
-          const retry = res.status === 429 || res.status >= 500;
-          const msg = `${spec.provider} HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
-          throw modelError('provider_error', spec, retry, msg);
+          const retry = res.status === 408 || res.status === 429 || res.status >= 500;
+          const ending: EndingKey = retry
+            ? 'body: retryable HTTP error'
+            : 'body: nonretryable HTTP error';
+          await end(
+            ending,
+            'body',
+            `${spec.provider} HTTP ${res.status}${detail ? `: ${detail}` : ''}`,
+          );
         }
 
-        const isSse = (res.headers.get('content-type') ?? '').includes('text/event-stream');
-        if (isSse && res.body) {
-          const s = await readSseBody(res, step, bodyReadBase, callOptions?.onProgress);
-          stepVal = s.parsed.value;
-          stepUsage = s.parsed.usage;
-          stepOutChars = s.parsed.outputChars ?? s.outputChars;
-          if (s.parsed.audioSeconds !== undefined) {
-            stepAudioSec = s.parsed.audioSeconds;
-          }
-        } else {
-          let rawText = '';
-          await readResponseBody(res, {
-            ...bodyReadBase,
-            onChunk(chunk) {
-              rawText += chunk;
-            },
-          });
-          let data: unknown;
-          try {
-            data = JSON.parse(rawText);
-          } catch (err) {
-            if (signal?.aborted) {
-              throw cancelledError(spec, signal.reason);
+        let stepVal: unknown;
+        let stepUsage: codecs.TokenUsage | undefined;
+        let stepAudioSec = step.audioSeconds;
+        try {
+          let parsed: codecs.StepParseResult;
+          if ((res.headers.get('content-type') ?? '').includes('text/event-stream') && res.body) {
+            if (!step.parseSseEvent || !step.finalizeSse) {
+              void res.body.cancel().catch(() => undefined);
+              throw new SyntaxError(`${spec.short_name}: unexpected stream`);
             }
-            throw modelError('bad_output', spec, false, errMsg(err), err);
+            const acc: codecs.StreamAccumulator = { text: '' };
+            let buf = '';
+            try {
+              await readBody(res, {
+                ...readBase,
+                onProgress: callOptions?.onProgress,
+                onChunk(txt) {
+                  buf += txt;
+                  const lines = buf.split('\n');
+                  buf = lines.pop() ?? '';
+                  for (const raw of lines) codecs.consumeSseLine(raw, step, spec, acc);
+                },
+              });
+              if (buf.trim().length > 0) codecs.consumeSseLine(buf, step, spec, acc);
+              parsed = step.finalizeSse(acc);
+              stepUsage = parsed.usage ?? acc.usage;
+            } catch (sseErr) {
+              stepUsage = acc.usage;
+              throw sseErr;
+            }
+          } else {
+            const data: unknown = JSON.parse(await readText(res, readBase));
+            stepUsage = codecs.extractUsageFromPayload(data);
+            parsed = step.parseJson(data);
+            stepUsage = parsed.usage ?? stepUsage;
+            callOptions?.onProgress?.();
           }
-          const parsed = step.parseJson(data);
           stepVal = parsed.value;
-          stepUsage = parsed.usage;
-          stepOutChars = parsed.outputChars ?? 0;
-          if (parsed.audioSeconds !== undefined) {
-            stepAudioSec = parsed.audioSeconds;
-          }
-          callOptions?.onProgress?.();
-        }
-      } catch (err) {
-        if (signal?.aborted) {
-          stepError = cancelledError(spec, signal.reason);
-        } else if (isModelCallError(err)) {
-          stepError = err;
-        } else {
-          stepError = modelError('provider_error', spec, false, errMsg(err, ep.apiKey), err);
-        }
-      } finally {
-        if (firstByteTimer !== undefined) {
-          clearTimeout(firstByteTimer);
-        }
-        signal?.removeEventListener('abort', onCallerAbort);
-        const stepSpend = computeStepSpend(spec, billed, spendBucket, {
-          usage: stepUsage,
-          fallbackInputChars: step.fallbackInputChars,
-          fallbackOutputChars: stepOutChars,
-          audioSeconds: stepAudioSec,
-          imageCount: step.imageCount,
-        });
-        totalSpend = mergeSpend(totalSpend, stepSpend);
-        if (reservation !== null) {
-          const units =
-            (stepSpend.input_tokens ?? 0) +
-            (stepSpend.output_tokens ?? 0) +
-            (stepSpend.audio_seconds ?? 0) +
-            (stepSpend.image_count ?? 0);
-          await spendGate.settle(reservation, {
-            job,
-            model_short_name: spec.short_name,
-            cost_microusd: stepSpend.cost_microusd,
-            units,
+          if (parsed.audioSeconds !== undefined) stepAudioSec = parsed.audioSeconds;
+        } catch (bodyErr) {
+          const c = classifyBodyErr(bodyErr, signal, ep.apiKey);
+          await end(c.ending, 'body', c.message, {
+            cause: c.cause,
+            usage: stepUsage,
+            audioSeconds: stepAudioSec,
           });
         }
-      }
 
-      if (stepError) {
-        throw attachSpend(stepError, totalSpend);
+        // Phase 6: settle (and post-settle caller signal check per ruling 6)
+        totalSpend = await end('body: decoded success', 'settle', undefined, {
+          usage: stepUsage,
+          audioSeconds: stepAudioSec,
+        });
+        values.push(stepVal);
+      } finally {
+        clearTimeout(firstTimer);
+        signal?.removeEventListener('abort', onAbort);
       }
-      values.push(stepVal);
     }
 
     return {
@@ -664,118 +611,179 @@ export function createTransportProvider(
     };
   }
 
-  const provider: TransportProvider = {
+  async function runLocal<J extends MC.ModelJob>(
+    job: J,
+    spec: MC.ModelSpec,
+    input: MC.ModelJobInputMap[J],
+    media: codecs.PreparedMedia,
+    started: number,
+    callOptions?: MC.ModelCallOptions,
+  ): Promise<MC.ModelRunResult<J>> {
+    const signal = callOptions?.signal;
+    const key = specKey(spec);
+    const end = (ending: EndingKey, phase: CallPhase, message?: string, cause?: unknown) =>
+      finishCall({
+        ending,
+        phase,
+        job,
+        spec,
+        signal,
+        proofs,
+        proofKey: key,
+        left: false,
+        message,
+        cause,
+      });
+
+    if (!isProofFresh(spec)) {
+      const out = await runPreflight(spec, signal);
+      if (!out.ok) await end(out.ending, 'prove', out.message, out.cause);
+    }
+    const onFail = (f: LocalRunnerFailure): Promise<never> =>
+      finishLocalRunnerCause({ ...f, spec, job, signal, proofs, proofKey: key });
+
+    return await adapter.supervisor!.withRunner(
+      spec,
+      signal,
+      async (handle) => {
+        if (handle.kind === 'embed-stdio' && 'embed' in handle) {
+          if (job !== 'embed')
+            await end('body: nonretryable HTTP error', 'admit', 'embed-stdio only supports embed');
+          let batches: readonly (readonly MC.EmbedJobInput['items'][number][])[];
+          try {
+            batches = codecs.buildEmbedBatches(input as MC.EmbedJobInput, spec);
+          } catch (err) {
+            return await failPreSend(job, spec, err, signal);
+          }
+          const vectors: MC.EmbedOutputItem[] = [];
+          for (const batch of batches) {
+            if (signal?.aborted) await end('any: caller cancels', 'body');
+            if (!handle.isAlive())
+              await end('headers: connection reset', 'headers', 'Local embed runner exited');
+            vectors.push(
+              ...(await handle.embed({ items: batch }, signal, callOptions?.onProgress)).vectors,
+            );
+          }
+          await end('body: decoded success', 'settle');
+          return {
+            job,
+            output: { vectors } as unknown as MC.ModelJobOutputMap[J],
+            model_short_name: spec.short_name,
+            provider: adapter.descriptor.providerId,
+            latency_ms: Date.now() - started,
+            spend: { bucket: 'local', cost_microusd: 0 },
+          };
+        }
+        if (handle.kind === 'llama-server' && 'baseUrl' in handle) {
+          if (!isLoopback(handle.baseUrl))
+            await end('body: nonretryable HTTP error', 'admit', 'Local runner not on loopback');
+          let plan: codecs.HttpJobPlan<J>;
+          try {
+            plan = codecs.buildOpenAIJobPlan(job, spec, input, limits, media);
+          } catch (err) {
+            return await failPreSend(job, spec, err, signal);
+          }
+          const ep: Endpoint = {
+            baseUrl: handle.baseUrl,
+            apiKey: handle.apiKey,
+            fetchFn: adapter.fetchImpl ?? fetch,
+          };
+          return await executeHttpPlan(job, spec, plan, ep, started, callOptions);
+        }
+        await end('body: nonretryable HTTP error', 'admit', `Unsupported runner "${handle.kind}"`);
+        throw new Error(`Unsupported runner "${handle.kind}"`);
+      },
+      onFail,
+    );
+  }
+
+  return {
     providerId: adapter.descriptor.providerId,
     trustKind: adapter.descriptor.trustKind,
     trustLabel: adapter.descriptor.trustLabel,
     supportedJobs: adapter.descriptor.supportedJobs,
-    [INTERNAL_META]: {
+    [META_SYM]: {
       billed,
       configured: adapter.configured,
       ...(adapter.unconfiguredReason ? { unconfiguredReason: adapter.unconfiguredReason } : {}),
       hasLedger: spending !== undefined,
     },
-    [INTERNAL_BIND](nextBinding: BillingBinding): ModelProvider {
-      return createTransportProvider(adapter, nextBinding);
+    [BIND_SYM]: (nextBinding) => createTransportProvider(adapter, nextBinding),
+    async isAvailable(spec, signal) {
+      const out = await runPreflight(spec, signal);
+      if (out.ok) return { available: true };
+      try {
+        await finishCall({
+          ending: out.ending,
+          phase: 'prove',
+          job: adapter.descriptor.supportedJobs[0] ?? 'answer',
+          spec,
+          signal,
+          message: out.message,
+          cause: out.cause,
+          proofs,
+          proofKey: specKey(spec),
+          left: false,
+        });
+      } catch (err) {
+        if (isModelCallError(err) && err.kind === 'cancelled') throw err;
+      }
+      return { available: false, reason: out.message };
     },
-    async isAvailable(spec: ModelSpec, signal?: AbortSignal): Promise<ModelAvailability> {
-      const outcome = await runPreflight(spec, signal);
-      return outcome.status === 'reachable'
-        ? { available: true }
-        : { available: false, reason: outcome.reason };
-    },
-    async run<J extends ModelJob>(
-      job: J,
-      spec: ModelSpec,
-      input: ModelJobInputMap[J],
-      callOptions?: ModelCallOptions,
-    ): Promise<ModelRunResult<J>> {
+    async run(job, spec, input, callOptions) {
       const signal = callOptions?.signal;
       if (signal?.aborted) {
-        throw cancelledError(spec, signal.reason);
-      }
-      const started = Date.now();
-      await ensurePreflight(spec, signal);
-      const media = await prepareMedia(job, spec, input, limits);
-
-      if (adapter.supervisor) {
-        return await adapter.supervisor.withRunner(spec, signal, async (handle) => {
-          if (handle.kind === 'embed-stdio' && 'embed' in handle) {
-            if (job !== 'embed') {
-              throw modelError('provider_error', spec, false, 'embed-stdio only supports embed');
-            }
-            const vectors: EmbedOutputItem[] = [];
-            for (const batch of buildEmbedBatches(input as EmbedJobInput, spec)) {
-              if (signal?.aborted) {
-                throw cancelledError(spec, signal.reason);
-              }
-              if (!handle.isAlive()) {
-                preflightState.delete(specKey(spec));
-                throw modelError('provider_error', spec, true, 'Local embed runner exited');
-              }
-              const out = await handle.embed({ items: batch }, signal, callOptions?.onProgress);
-              vectors.push(...out.vectors);
-            }
-            return {
-              job,
-              output: { vectors } as unknown as ModelJobOutputMap[J],
-              model_short_name: spec.short_name,
-              provider: adapter.descriptor.providerId,
-              latency_ms: Date.now() - started,
-              spend: { bucket: LOCAL_SPEND_BUCKET, cost_microusd: 0 },
-            };
-          }
-          if (handle.kind === 'llama-server' && 'baseUrl' in handle) {
-            if (!isLoopbackUrl(handle.baseUrl)) {
-              throw modelError('provider_error', spec, false, 'Local runner not on loopback');
-            }
-            const plan = buildOpenAIJobPlan(job, spec, input, limits, media);
-            const ep: EndpointConfig = {
-              baseUrl: handle.baseUrl,
-              apiKey: handle.apiKey,
-              fetchFn: adapter.fetchImpl ?? fetch,
-            };
-            return await executeHttpPlan(job, spec, plan, ep, started, callOptions);
-          }
-          throw modelError('provider_error', spec, false, `Unsupported runner "${handle.kind}"`);
+        await finishCall({
+          ending: 'any: caller cancels',
+          phase: 'admit',
+          job,
+          spec,
+          signal,
+          left: false,
         });
       }
-
-      const plan =
-        adapter.customHttpPlan?.(job, spec, input, limits, media) ??
-        buildOpenAIJobPlan(job, spec, input, limits, media, adapter.extraChatBody);
-      const ep: EndpointConfig = {
+      const started = Date.now();
+      let media: codecs.PreparedMedia;
+      try {
+        media = await codecs.prepareMedia(job, spec, input, limits);
+      } catch (err) {
+        return await failPreSend(job, spec, err, signal);
+      }
+      if (adapter.supervisor) return await runLocal(job, spec, input, media, started, callOptions);
+      let plan: codecs.HttpJobPlan<typeof job>;
+      try {
+        plan =
+          adapter.customHttpPlan?.(job, spec, input, limits, media) ??
+          codecs.buildOpenAIJobPlan(job, spec, input, limits, media, adapter.extraChatBody);
+      } catch (err) {
+        return await failPreSend(job, spec, err, signal);
+      }
+      const fetchFn =
+        adapter.preflight.kind === 'attested'
+          ? adapter.preflight.getClient().fetch
+          : (adapter.fetchImpl ?? fetch);
+      const ep: Endpoint = {
         baseUrl: adapter.baseUrl ?? '',
         apiKey: adapter.apiKey,
-        fetchFn:
-          adapter.preflight.kind === 'attested'
-            ? adapter.preflight.getClient().fetch
-            : (adapter.fetchImpl ?? fetch),
+        fetchFn,
         pathPrefix: adapter.pathPrefix,
-        redirectError: adapter.preflight.kind === 'attested',
       };
       return await executeHttpPlan(job, spec, plan, ep, started, callOptions);
     },
-  };
-  return provider;
+  } as TransportProvider;
 }
 
-export function bindProviderRuntime(
-  provider: ModelProvider,
-  binding: BillingBinding,
-): ModelProvider {
-  const c = provider as Partial<TransportProvider>;
-  return typeof c[INTERNAL_BIND] === 'function' ? c[INTERNAL_BIND](binding) : provider;
-}
+export const bindProviderRuntime = (p: MC.ModelProvider, b: BillingBinding): MC.ModelProvider => {
+  const c = p as Partial<TransportProvider>;
+  return typeof c[BIND_SYM] === 'function' ? c[BIND_SYM](b) : p;
+};
 
-export function getProviderUnconfiguredReason(provider: ModelProvider): string | null {
-  const meta = (provider as Partial<TransportProvider>)[INTERNAL_META];
-  if (!meta || meta.configured) {
-    return null;
-  }
-  return meta.unconfiguredReason ?? `Provider "${provider.providerId}" is not configured`;
-}
+export const getProviderUnconfiguredReason = (p: MC.ModelProvider): string | null => {
+  const m = (p as Partial<TransportProvider>)[META_SYM];
+  return !m || m.configured
+    ? null
+    : (m.unconfiguredReason ?? `Provider "${p.providerId}" is not configured`);
+};
 
-export function providerHasLedger(provider: ModelProvider): boolean {
-  return (provider as Partial<TransportProvider>)[INTERNAL_META]?.hasLedger === true;
-}
+export const providerHasLedger = (p: MC.ModelProvider): boolean =>
+  (p as Partial<TransportProvider>)[META_SYM]?.hasLedger === true;

@@ -52,7 +52,8 @@ export async function startFakeModelServer(handler?: FakeRouteHandler): Promise<
   return {
     baseUrl: `http://127.0.0.1:${addr.port}/v1`,
     requests,
-    close: () => new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
+    close: () =>
+      new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
   };
 }
 
@@ -69,47 +70,64 @@ export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse):
   }
   if (req.url === '/v1/decisions' && req.method === 'POST') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      answers: [{
-        type: 'choice',
-        name: 'level',
-        probabilities: [{ value: 'Private', probability: 0.85 }, { value: 'Secure', probability: 0.15 }],
-      }],
-    }));
+    res.end(
+      JSON.stringify({
+        answers: [
+          {
+            type: 'choice',
+            name: 'level',
+            probabilities: [
+              { value: 'Private', probability: 0.85 },
+              { value: 'Secure', probability: 0.15 },
+            ],
+          },
+        ],
+      }),
+    );
     return;
   }
   if (req.url === '/v1/chat/completions' && req.method === 'POST') {
     const body = JSON.parse(req.body) as { stream?: boolean; response_format?: { type?: string } };
     const isSort = body.response_format?.type === 'json_object';
     const content = isSort
-      ? JSON.stringify({ verdicts: [{ item_id: 'i1', window_index: 0, level: 0, reason: 'Public newsletter' }] })
+      ? JSON.stringify({
+          verdicts: [{ item_id: 'i1', window_index: 0, level: 0, reason: 'Public newsletter' }],
+        })
       : 'The meeting is on May 3 [cite:i1:0-24].';
     if (body.stream) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       const mid = Math.max(1, Math.floor(content.length / 2));
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(0, mid) } }] })}\n\n`);
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(mid) } }], usage: { prompt_tokens: 40, completion_tokens: 20 } })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(0, mid) } }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(mid) } }], usage: { prompt_tokens: 40, completion_tokens: 20 } })}\n\n`,
+      );
       res.write('data: [DONE]\n\n');
       res.end();
       return;
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      choices: [{ message: { content } }],
-      usage: { prompt_tokens: 40, completion_tokens: 20 },
-    }));
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { content } }],
+        usage: { prompt_tokens: 40, completion_tokens: 20 },
+      }),
+    );
     return;
   }
   if (req.url === '/v1/rerank' && req.method === 'POST') {
     const body = JSON.parse(req.body) as { documents?: string[] };
     const docs = body.documents ?? [];
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      results: docs.map((doc, index) => ({
-        index,
-        relevance_score: /invoice|target/i.test(doc) ? 0.95 : Math.max(0.05, 0.5 - index * 0.1),
-      })),
-    }));
+    res.end(
+      JSON.stringify({
+        results: docs.map((doc, index) => ({
+          index,
+          relevance_score: /invoice|target/i.test(doc) ? 0.95 : Math.max(0.05, 0.5 - index * 0.1),
+        })),
+      }),
+    );
     return;
   }
   if (req.url === '/v1/audio/transcriptions' && req.method === 'POST') {
@@ -160,8 +178,13 @@ export interface FakeEmbedHelperOptions {
   readonly recordFile?: string;
 }
 
-export async function writeFakeEmbedHelperScript(dir: string, options: FakeEmbedHelperOptions = {}): Promise<string> {
-  const name = options.fileName ?? (options.emitProgress ? 'fake-embed-progress.mjs' : 'fake-embed-helper.mjs');
+export async function writeFakeEmbedHelperScript(
+  dir: string,
+  options: FakeEmbedHelperOptions = {},
+): Promise<string> {
+  const name =
+    options.fileName ??
+    (options.emitProgress ? 'fake-embed-progress.mjs' : 'fake-embed-helper.mjs');
   const scriptPath = join(dir, name);
   const recordLine = options.recordFile
     ? `appendFileSync(${JSON.stringify(options.recordFile)}, JSON.stringify(ev) + '\\n');`
@@ -171,7 +194,7 @@ import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const record = (ev) => { ${recordLine} };
 record({ event: 'start', argv: process.argv.slice(2), pid: process.pid });
-process.stdout.write(JSON.stringify({ ready: true, device: 'cpu', vision: true, supports_cancel: ${options.supportsCancel ? 'true' : 'false'} }) + '\\n');
+process.stdout.write('\\x1e' + JSON.stringify({ ready: true, device: 'cpu', vision: true, supports_cancel: ${options.supportsCancel ? 'true' : 'false'} }) + '\\n');
 const timers = new Map();
 const rl = createInterface({ input: process.stdin });
 rl.on('line', (line) => {
@@ -185,7 +208,7 @@ rl.on('line', (line) => {
   }
   const finish = () => {
     timers.delete(req.id);
-    ${options.emitProgress ? "process.stdout.write(JSON.stringify({ id: req.id, progress: true }) + '\\n');" : ''}
+    ${options.emitProgress ? "process.stdout.write('\\x1e' + JSON.stringify({ id: req.id, progress: true }) + '\\n');" : ''}
     const dim = 4;
     const arr = new Float32Array(req.items.length * dim);
     for (let i = 0; i < req.items.length; i += 1) {
@@ -193,7 +216,7 @@ rl.on('line', (line) => {
       arr[base] = 0.5; arr[base + 1] = 0.25; arr[base + 2] = 0.125; arr[base + 3] = 0.75;
     }
     const b64 = Buffer.from(arr.buffer).toString('base64');
-    process.stdout.write(JSON.stringify({ id: req.id, vectors: b64, dimension: dim }) + '\\n');
+    process.stdout.write('\\x1e' + JSON.stringify({ id: req.id, vectors: b64, dimension: dim }) + '\\n');
   };
   const delay = ${options.delayMs ?? 0};
   if (delay > 0) {

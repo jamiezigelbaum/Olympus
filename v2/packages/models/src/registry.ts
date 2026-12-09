@@ -5,17 +5,17 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
-import {
-  MODEL_JOBS,
-  type Limits, type ModelAvailability, type ModelCapabilities, type ModelJob,
-  type ModelJobAssignment, type ModelSpec, type ModelTrustKind,
-} from '@olympus/memory-core';
+import { MODEL_JOBS } from '@olympus/memory-core';
+import type * as MC from '@olympus/memory-core';
 import { readNonNegativeQuirk, readPositiveIntQuirk } from './codecs.ts';
 import {
-  KNOWN_PROVIDERS, PRICING_QUIRK_KEYS, getProviderDescriptor, type PricingQuirkKey,
+  KNOWN_PROVIDERS,
+  PRICING_QUIRK_KEYS,
+  getProviderDescriptor,
+  type PricingQuirkKey,
 } from './providers/index.ts';
 
-export const TRUST_LABELS: Readonly<Record<ModelTrustKind, string>> = Object.freeze({
+export const TRUST_LABELS: Readonly<Record<MC.ModelTrustKind, string>> = Object.freeze({
   local: 'on this computer',
   sealed_hardware: 'sealed hardware, checked by Olympus on each connection',
   provider_promise: "the provider's promise",
@@ -36,25 +36,19 @@ export type ModelCapQuirkKey = (typeof MODEL_CAP_QUIRK_KEYS)[number];
 export const MODEL_PRICING_QUIRK_KEYS = PRICING_QUIRK_KEYS;
 export type ModelPricingQuirkKey = PricingQuirkKey;
 
-export function readModelCapQuirk(spec: ModelSpec, key: ModelCapQuirkKey): number | undefined {
-  return readPositiveIntQuirk(spec, key);
-}
-
-export function readModelPriceQuirk(
-  spec: ModelSpec,
-  key: ModelPricingQuirkKey,
-): number | undefined {
-  return readNonNegativeQuirk(spec, key);
-}
+export const readModelCapQuirk = (spec: MC.ModelSpec, key: ModelCapQuirkKey) =>
+  readPositiveIntQuirk(spec, key);
+export const readModelPriceQuirk = (spec: MC.ModelSpec, key: ModelPricingQuirkKey) =>
+  readNonNegativeQuirk(spec, key);
 
 export function getTranscribeAudioLimits(
-  spec: ModelSpec,
-  limits: Limits,
+  spec: MC.ModelSpec,
+  limits: MC.Limits,
 ): { readonly maxSeconds: number; readonly maxBytes: number | null } {
-  const quirkSec = readModelCapQuirk(spec, 'max_audio_seconds');
+  const qSec = readModelCapQuirk(spec, 'max_audio_seconds');
   const maxSeconds =
-    quirkSec !== undefined
-      ? Math.min(limits.AUDIO_CHUNK_MAX_SECONDS, quirkSec)
+    qSec !== undefined
+      ? Math.min(limits.AUDIO_CHUNK_MAX_SECONDS, qSec)
       : limits.AUDIO_CHUNK_MAX_SECONDS;
   return { maxSeconds, maxBytes: readModelCapQuirk(spec, 'max_audio_bytes') ?? null };
 }
@@ -66,16 +60,16 @@ export interface JobCalibrationStatus {
 }
 
 export interface ModelsRegistry {
-  readonly models: Readonly<Record<string, ModelSpec>>;
-  readonly jobs: Readonly<Record<ModelJob, readonly ModelSpec[]>>;
-  readonly jobShortNames: Readonly<Record<ModelJob, readonly string[]>>;
+  readonly models: Readonly<Record<string, MC.ModelSpec>>;
+  readonly jobs: Readonly<Record<MC.ModelJob, readonly MC.ModelSpec[]>>;
+  readonly jobShortNames: Readonly<Record<MC.ModelJob, readonly string[]>>;
   readonly calibrationSets: Readonly<Record<string, string>>;
-  readonly jobCalibration: Readonly<Record<ModelJob, JobCalibrationStatus>>;
+  readonly jobCalibration: Readonly<Record<MC.ModelJob, JobCalibrationStatus>>;
   readonly overriddenModels: readonly string[];
-  readonly overriddenJobs: readonly ModelJob[];
+  readonly overriddenJobs: readonly MC.ModelJob[];
   describeAssignments(
-    availability?: Readonly<Record<string, ModelAvailability>>,
-  ): readonly ModelJobAssignment[];
+    availability?: Readonly<Record<string, MC.ModelAvailability>>,
+  ): readonly MC.ModelJobAssignment[];
 }
 
 export interface LoadModelsOptions {
@@ -92,124 +86,141 @@ export class ModelsConfigError extends Error {
   }
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
+const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
-
-function fail(message: string): never {
-  throw new ModelsConfigError(message);
+function fail(msg: string): never {
+  throw new ModelsConfigError(msg);
 }
 
-function assertOptPosInt(val: unknown, label: string): number | undefined {
+export function selectJobAssignment(
+  job: MC.ModelJob,
+  chain: readonly MC.ModelSpec[],
+  avail?: Readonly<Record<string, MC.ModelAvailability>>,
+  prefix = '',
+): MC.ModelJobAssignment {
+  if (chain.length === 0) {
+    return {
+      job,
+      chain,
+      active: null,
+      reason: prefix ? `${prefix}no configured models remain` : 'No models configured for this job',
+    };
+  }
+  if (!avail || Object.keys(avail).length === 0) {
+    const first = chain[0]!;
+    return {
+      job,
+      chain,
+      active: first,
+      reason: `${prefix}First configured (${first.trust_label})`,
+    };
+  }
+  const skipped: string[] = [];
+  for (const s of chain) {
+    const st = avail[s.short_name];
+    if (st?.available) {
+      const p = skipped.length > 0 ? `Skipped ${skipped.join('; ')}; using ` : 'Reachable: ';
+      return { job, chain, active: s, reason: `${prefix}${p}${s.short_name} (${s.trust_label})` };
+    }
+    skipped.push(`${s.short_name} (${st?.reason ?? 'unavailable'})`);
+  }
+  return { job, chain, active: null, reason: `${prefix}No reachable model: ${skipped.join('; ')}` };
+}
+
+function optNum(val: unknown, label: string, posInt: boolean): number | undefined {
   if (val === undefined || val === null) return undefined;
-  if (typeof val !== 'number' || !Number.isInteger(val) || val <= 0) {
-    fail(`${label} must be a positive integer`);
-  }
-  return val;
-}
-
-function assertOptNonNeg(val: unknown, label: string): number | undefined {
-  if (val === undefined || val === null) return undefined;
-  if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
-    fail(`${label} must be a non-negative number`);
-  }
-  return val;
-}
-
-function parseCapabilities(shortName: string, raw: unknown): ModelCapabilities {
-  if (raw === undefined || raw === null) return Object.freeze({});
-  if (!isRecord(raw)) fail(`Model "${shortName}": capabilities must be a mapping`);
-  const out: { vision?: boolean; image_embed?: boolean; structured_output?: boolean } = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (!CAP_KEYS.has(k)) fail(`Model "${shortName}": unknown capability "${k}"`);
-    if (typeof v !== 'boolean') fail(`Model "${shortName}": capability "${k}" must be a boolean`);
-    if (k === 'vision') out.vision = v;
-    else if (k === 'image_embed') out.image_embed = v;
-    else out.structured_output = v;
-  }
-  return Object.freeze(out);
-}
-
-function parseQuirks(
-  shortName: string,
-  raw: unknown,
-): Readonly<Record<string, unknown>> | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (!isRecord(raw)) fail(`Model "${shortName}": quirks must be a mapping`);
-  for (const key of MODEL_CAP_QUIRK_KEYS) {
-    assertOptPosInt(raw[key], `Model "${shortName}": quirk "${key}"`);
-  }
-  for (const key of MODEL_PRICING_QUIRK_KEYS) {
-    assertOptNonNeg(raw[key], `Model "${shortName}": quirk "${key}"`);
-  }
-  return Object.freeze({ ...raw });
+  const ok =
+    typeof val === 'number' &&
+    (posInt ? Number.isInteger(val) && val > 0 : Number.isFinite(val) && val >= 0);
+  if (!ok) fail(`${label} must be a ${posInt ? 'positive integer' : 'non-negative number'}`);
+  return val as number;
 }
 
 function validateModelEntry(
-  shortName: string,
+  name: string,
   raw: unknown,
   allowedProviders: ReadonlySet<string>,
-): { readonly spec: ModelSpec; readonly calibrationSet?: string } {
-  if (!shortName.trim() || /\s/.test(shortName)) fail(`Invalid model short name "${shortName}"`);
-  if (!isRecord(raw)) fail(`Model "${shortName}": entry must be a mapping`);
+): { spec: MC.ModelSpec; calibrationSet?: string } {
+  function bad(m: string): never {
+    fail(`Model "${name}": ${m}`);
+  }
+  if (!name.trim() || /\s/.test(name)) fail(`Invalid model short name "${name}"`);
+  if (!isObj(raw)) bad('entry must be a mapping');
   const provider = raw.provider;
   if (typeof provider !== 'string' || !allowedProviders.has(provider)) {
-    fail(`Model "${shortName}": unsupported provider "${String(provider)}" (secure only)`);
+    bad(`unsupported provider "${String(provider)}" (secure only)`);
   }
   const providerModelId = raw.provider_model_id;
-  if (typeof providerModelId !== 'string' || !providerModelId.trim()) {
-    fail(`Model "${shortName}": missing non-empty provider_model_id`);
-  }
+  if (typeof providerModelId !== 'string' || !providerModelId.trim())
+    bad('missing non-empty provider_model_id');
   const trustKind = raw.trust_kind;
-  const validTrust =
-    trustKind === 'local' || trustKind === 'sealed_hardware' || trustKind === 'provider_promise';
-  if (!validTrust) fail(`Model "${shortName}": invalid trust_kind "${String(trustKind)}"`);
+  if (
+    trustKind !== 'local' &&
+    trustKind !== 'sealed_hardware' &&
+    trustKind !== 'provider_promise'
+  ) {
+    bad(`invalid trust_kind "${String(trustKind)}"`);
+  }
   const expectedLabel = TRUST_LABELS[trustKind];
   const trustLabel = raw.trust_label ?? expectedLabel;
-  if (trustLabel !== expectedLabel) {
-    fail(`Model "${shortName}": trust_label "${String(trustLabel)}" must be "${expectedLabel}"`);
+  if (trustLabel !== expectedLabel)
+    bad(`trust_label "${String(trustLabel)}" must be "${expectedLabel}"`);
+
+  const contextWindow = optNum(raw.context_window, `Model "${name}": context_window`, true);
+  const minRamGb = optNum(raw.min_ram_gb, `Model "${name}": min_ram_gb`, false);
+  const capOut: { vision?: boolean; image_embed?: boolean; structured_output?: boolean } = {};
+  if (raw.capabilities !== undefined && raw.capabilities !== null) {
+    if (!isObj(raw.capabilities)) bad('capabilities must be a mapping');
+    for (const [k, v] of Object.entries(raw.capabilities)) {
+      if (!CAP_KEYS.has(k)) bad(`unknown capability "${k}"`);
+      if (typeof v !== 'boolean') bad(`capability "${k}" must be a boolean`);
+      capOut[k as keyof typeof capOut] = v;
+    }
   }
 
-  const contextWindow = assertOptPosInt(raw.context_window, `Model "${shortName}": context_window`);
-  const minRamGb = assertOptNonNeg(raw.min_ram_gb, `Model "${shortName}": min_ram_gb`);
-  const capabilities = parseCapabilities(shortName, raw.capabilities);
-  const quirks = parseQuirks(shortName, raw.quirks);
+  let quirks: Readonly<Record<string, unknown>> | undefined;
+  if (raw.quirks !== undefined && raw.quirks !== null) {
+    if (!isObj(raw.quirks)) bad('quirks must be a mapping');
+    for (const k of MODEL_CAP_QUIRK_KEYS)
+      optNum(raw.quirks[k], `Model "${name}": quirk "${k}"`, true);
+    for (const k of MODEL_PRICING_QUIRK_KEYS)
+      optNum(raw.quirks[k], `Model "${name}": quirk "${k}"`, false);
+    quirks = { ...raw.quirks };
+  }
 
   let thresholds: Readonly<Record<string, number>> | undefined;
   if (raw.calibrated_thresholds !== undefined && raw.calibrated_thresholds !== null) {
-    if (!isRecord(raw.calibrated_thresholds)) {
-      fail(`Model "${shortName}": calibrated_thresholds must be a mapping`);
-    }
+    if (!isObj(raw.calibrated_thresholds)) bad('calibrated_thresholds must be a mapping');
     const map: Record<string, number> = {};
     for (const [k, v] of Object.entries(raw.calibrated_thresholds)) {
-      if (typeof v !== 'number' || !Number.isFinite(v)) {
-        fail(`Model "${shortName}": threshold "${k}" not finite`);
-      }
+      if (typeof v !== 'number' || !Number.isFinite(v)) bad(`threshold "${k}" not finite`);
       map[k] = v;
     }
-    thresholds = Object.freeze(map);
+    thresholds = map;
   }
-  const rawSet = raw.calibration_set;
-  const calibrationSet = typeof rawSet === 'string' && rawSet.trim() ? rawSet.trim() : undefined;
+  const calibrationSet =
+    typeof raw.calibration_set === 'string' && raw.calibration_set.trim()
+      ? raw.calibration_set.trim()
+      : undefined;
   if (thresholds && Object.keys(thresholds).length > 0 && !calibrationSet) {
-    fail(`Model "${shortName}": calibrated_thresholds requires calibration_set`);
+    bad('calibrated_thresholds requires calibration_set');
   }
 
-  const spec: ModelSpec = Object.freeze({
-    short_name: shortName,
+  const spec: MC.ModelSpec = {
+    short_name: name,
     provider,
     provider_model_id: providerModelId,
     trust_kind: trustKind,
     trust_label: trustLabel,
+    capabilities: capOut,
     ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
-    capabilities,
     ...(minRamGb !== undefined ? { min_ram_gb: minRamGb } : {}),
     ...(quirks ? { quirks } : {}),
     ...(thresholds ? { calibrated_thresholds: thresholds } : {}),
-  });
-
-  const descriptor = getProviderDescriptor(provider);
-  if (!descriptor) fail(`Model "${shortName}": provider "${provider}" has no adapter descriptor`);
-  const admitErr = descriptor.admitModel(spec);
+  };
+  const desc = getProviderDescriptor(provider);
+  if (!desc) bad(`provider "${provider}" has no adapter descriptor`);
+  const admitErr = desc.admitModel(spec);
   if (admitErr) fail(admitErr);
   return { spec, ...(calibrationSet ? { calibrationSet } : {}) };
 }
@@ -222,32 +233,30 @@ export function buildModelsRegistry(
     readonly allowedProviders?: ReadonlySet<string>;
   } = {},
 ): ModelsRegistry {
-  if (!isRecord(defaultsRaw)) fail('Default models.yaml must be a YAML mapping');
-  if (overridesRaw !== undefined && overridesRaw !== null && !isRecord(overridesRaw)) {
+  if (!isObj(defaultsRaw)) fail('Default models.yaml must be a YAML mapping');
+  if (overridesRaw !== undefined && overridesRaw !== null && !isObj(overridesRaw)) {
     fail('Owner models.yaml override must be a YAML mapping');
   }
   const photoSearchEnabled = options.photoSearchEnabled ?? true;
   const allowedProviders = options.allowedProviders ?? KNOWN_PROVIDERS;
-  const overrides = isRecord(overridesRaw) ? overridesRaw : {};
-  const mergedRaw: Record<string, unknown> = isRecord(defaultsRaw.models)
+  const overrides = isObj(overridesRaw) ? overridesRaw : {};
+  const mergedRaw: Record<string, unknown> = isObj(defaultsRaw.models)
     ? { ...defaultsRaw.models }
     : {};
   const overriddenModels: string[] = [];
 
   if (overrides.models !== undefined && overrides.models !== null) {
-    if (!isRecord(overrides.models)) fail('Owner models.yaml "models" section must be a mapping');
+    if (!isObj(overrides.models)) fail('Owner models.yaml "models" section must be a mapping');
     for (const [k, v] of Object.entries(overrides.models)) {
-      const base = mergedRaw[k];
-      if (isRecord(v) && isRecord(base)) {
+      const b = mergedRaw[k];
+      if (isObj(v) && isObj(b)) {
         const quirks =
-          isRecord(base.quirks) && isRecord(v.quirks)
-            ? { quirks: { ...base.quirks, ...v.quirks } }
-            : {};
+          isObj(b.quirks) && isObj(v.quirks) ? { quirks: { ...b.quirks, ...v.quirks } } : {};
         const caps =
-          isRecord(base.capabilities) && isRecord(v.capabilities)
-            ? { capabilities: { ...base.capabilities, ...v.capabilities } }
+          isObj(b.capabilities) && isObj(v.capabilities)
+            ? { capabilities: { ...b.capabilities, ...v.capabilities } }
             : {};
-        mergedRaw[k] = { ...base, ...v, ...quirks, ...caps };
+        mergedRaw[k] = { ...b, ...v, ...quirks, ...caps };
       } else {
         mergedRaw[k] = v;
       }
@@ -255,7 +264,7 @@ export function buildModelsRegistry(
     }
   }
 
-  const models: Record<string, ModelSpec> = {};
+  const models: Record<string, MC.ModelSpec> = {};
   const calibrationSets: Record<string, string> = {};
   for (const [name, entry] of Object.entries(mergedRaw)) {
     const parsed = validateModelEntry(name, entry, allowedProviders);
@@ -263,45 +272,42 @@ export function buildModelsRegistry(
     if (parsed.calibrationSet) calibrationSets[name] = parsed.calibrationSet;
   }
 
-  const defJobs: Record<string, unknown> = isRecord(defaultsRaw.jobs) ? defaultsRaw.jobs : {};
-  const ovJobsRaw = overrides.jobs !== undefined && overrides.jobs !== null ? overrides.jobs : {};
-  if (!isRecord(ovJobsRaw)) fail('Owner models.yaml "jobs" section must be a mapping');
-  for (const key of [...Object.keys(defJobs), ...Object.keys(ovJobsRaw)]) {
-    if (!VALID_JOBS.has(key)) {
+  const defJobs: Record<string, unknown> = isObj(defaultsRaw.jobs) ? defaultsRaw.jobs : {};
+  const ovJobs = overrides.jobs !== undefined && overrides.jobs !== null ? overrides.jobs : {};
+  if (!isObj(ovJobs)) fail('Owner models.yaml "jobs" section must be a mapping');
+  for (const key of [...Object.keys(defJobs), ...Object.keys(ovJobs)]) {
+    if (!VALID_JOBS.has(key))
       fail(`Unknown job "${key}" in models.yaml (only ${MODEL_JOBS.join(', ')})`);
-    }
   }
 
-  const jobs = {} as Record<ModelJob, readonly ModelSpec[]>;
-  const jobShortNames = {} as Record<ModelJob, readonly string[]>;
-  const overriddenJobs: ModelJob[] = [];
+  const jobs = {} as Record<MC.ModelJob, readonly MC.ModelSpec[]>;
+  const jobShortNames = {} as Record<MC.ModelJob, readonly string[]>;
+  const overriddenJobs: MC.ModelJob[] = [];
 
   for (const job of MODEL_JOBS) {
-    const hasOv = Object.prototype.hasOwnProperty.call(ovJobsRaw, job);
+    const hasOv = Object.prototype.hasOwnProperty.call(ovJobs, job);
     if (hasOv) overriddenJobs.push(job);
-    const listRaw = hasOv ? ovJobsRaw[job] : defJobs[job];
+    const listRaw = hasOv ? ovJobs[job] : defJobs[job];
     if (listRaw === undefined || listRaw === null) {
-      jobs[job] = Object.freeze([]);
-      jobShortNames[job] = Object.freeze([]);
+      jobs[job] = [];
+      jobShortNames[job] = [];
       continue;
     }
     if (!Array.isArray(listRaw)) fail(`Job "${job}": must be an ordered list of model short names`);
     if (job === 'embed' && listRaw.length > 1) {
       fail('Job "embed": may list at most one model (embed never fails over at runtime)');
     }
-    const specs: ModelSpec[] = [];
+    const specs: MC.ModelSpec[] = [];
     const names: string[] = [];
     for (const item of listRaw) {
-      if (typeof item !== 'string' || !item.trim()) {
+      if (typeof item !== 'string' || !item.trim())
         fail(`Job "${job}": entry must be a short name`);
-      }
       const spec = models[item];
       if (!spec) fail(`Job "${job}" entry "${item}": unknown model short name`);
-      const descriptor = getProviderDescriptor(spec.provider);
-      if (!descriptor) {
+      const desc = getProviderDescriptor(spec.provider);
+      if (!desc)
         fail(`Job "${job}" entry "${item}": provider "${spec.provider}" has no descriptor`);
-      }
-      const admitErr = descriptor.admit(spec, job, { photoSearchEnabled });
+      const admitErr = desc.admit(spec, job, { photoSearchEnabled });
       if (admitErr) fail(admitErr);
       if (job === 'embed' && !calibrationSets[item]) {
         fail(`Job "embed" entry "${item}": missing calibration_set for calibrated thresholds`);
@@ -309,68 +315,45 @@ export function buildModelsRegistry(
       specs.push(spec);
       names.push(item);
     }
-    jobs[job] = Object.freeze(specs);
-    jobShortNames[job] = Object.freeze(names);
+    jobs[job] = specs;
+    jobShortNames[job] = names;
   }
 
-  const calSource = overrides.job_calibration ?? defaultsRaw.job_calibration;
-  const rawCal: Record<string, unknown> = isRecord(calSource) ? calSource : {};
-  const jobCalibration = {} as Record<ModelJob, JobCalibrationStatus>;
+  const rawCal = isObj(overrides.job_calibration ?? defaultsRaw.job_calibration)
+    ? ((overrides.job_calibration ?? defaultsRaw.job_calibration) as Record<string, unknown>)
+    : {};
+  const jobCalibration = {} as Record<MC.ModelJob, JobCalibrationStatus>;
   for (const job of MODEL_JOBS) {
     const e = rawCal[job];
-    if (isRecord(e)) {
-      const s = e.status;
-      if (s !== 'calibrated' && s !== 'uncalibrated' && s !== 'not_applicable') {
-        fail(`job_calibration.${job}: invalid status "${String(s)}"`);
-      }
-      jobCalibration[job] = Object.freeze({
-        status: s,
-        ...(typeof e.calibration_set === 'string' ? { calibration_set: e.calibration_set } : {}),
-        ...(typeof e.note === 'string' ? { note: e.note } : {}),
-      });
-    } else {
-      jobCalibration[job] = Object.freeze({ status: 'uncalibrated' });
+    if (!isObj(e)) {
+      jobCalibration[job] = { status: 'uncalibrated' };
+      continue;
     }
+    const s = e.status;
+    if (s !== 'calibrated' && s !== 'uncalibrated' && s !== 'not_applicable') {
+      fail(`job_calibration.${job}: invalid status "${String(s)}"`);
+    }
+    jobCalibration[job] = {
+      status: s,
+      ...(typeof e.calibration_set === 'string' ? { calibration_set: e.calibration_set } : {}),
+      ...(typeof e.note === 'string' ? { note: e.note } : {}),
+    };
   }
 
-  const frozenJobs = Object.freeze(jobs);
-  return Object.freeze({
-    models: Object.freeze(models),
-    jobs: frozenJobs,
-    jobShortNames: Object.freeze(jobShortNames),
-    calibrationSets: Object.freeze(calibrationSets),
-    jobCalibration: Object.freeze(jobCalibration),
-    overriddenModels: Object.freeze(overriddenModels),
-    overriddenJobs: Object.freeze(overriddenJobs),
-    describeAssignments(
-      availability?: Readonly<Record<string, ModelAvailability>>,
-    ): readonly ModelJobAssignment[] {
-      return MODEL_JOBS.map((job): ModelJobAssignment => {
-        const chain = frozenJobs[job];
-        if (chain.length === 0) {
-          return { job, chain, active: null, reason: 'No models configured for this job' };
-        }
-        if (!availability) {
-          const first = chain[0]!;
-          return { job, chain, active: first, reason: `First configured (${first.trust_label})` };
-        }
-        const skipped: string[] = [];
-        for (const spec of chain) {
-          const st = availability[spec.short_name];
-          if (st?.available) {
-            const p = skipped.length > 0 ? `Skipped ${skipped.join('; ')}; using ` : 'Reachable: ';
-            const reason = `${p}${spec.short_name} (${spec.trust_label})`;
-            return { job, chain, active: spec, reason };
-          }
-          skipped.push(`${spec.short_name} (${st?.reason ?? 'unavailable'})`);
-        }
-        return { job, chain, active: null, reason: `No reachable model: ${skipped.join('; ')}` };
-      });
-    },
-  });
+  return {
+    models,
+    jobs,
+    jobShortNames,
+    calibrationSets,
+    jobCalibration,
+    overriddenModels,
+    overriddenJobs,
+    describeAssignments: (avail) =>
+      MODEL_JOBS.map((job) => selectJobAssignment(job, jobs[job], avail)),
+  };
 }
 
-function loadYamlDocument(text: string, label: string): unknown {
+function loadYaml(text: string, label: string): unknown {
   try {
     return yaml.load(text);
   } catch (err) {
@@ -386,19 +369,14 @@ export function parseModelsYaml(
     readonly allowedProviders?: ReadonlySet<string>;
   },
 ): ModelsRegistry {
-  const defaultsRaw = loadYamlDocument(defaultsYaml, 'default models.yaml');
-  const overridesRaw = overridesYaml?.trim()
-    ? loadYamlDocument(overridesYaml, 'owner models.yaml')
-    : undefined;
-  return buildModelsRegistry(defaultsRaw, overridesRaw, options);
+  const def = loadYaml(defaultsYaml, 'default models.yaml');
+  const ov = overridesYaml?.trim() ? loadYaml(overridesYaml, 'owner models.yaml') : undefined;
+  return buildModelsRegistry(def, ov, options);
 }
 
-export async function loadModelsRegistry(
-  options: LoadModelsOptions = {},
-): Promise<ModelsRegistry> {
-  const defaultPath =
-    options.defaultFilePath ?? fileURLToPath(new URL('../models.yaml', import.meta.url));
-  const defaultsYaml = await readFile(defaultPath, 'utf8');
+export async function loadModelsRegistry(options: LoadModelsOptions = {}): Promise<ModelsRegistry> {
+  const path = options.defaultFilePath ?? fileURLToPath(new URL('../models.yaml', import.meta.url));
+  const defaultsYaml = await readFile(path, 'utf8');
   let overridesYaml: string | undefined;
   if (options.dataDir) {
     try {

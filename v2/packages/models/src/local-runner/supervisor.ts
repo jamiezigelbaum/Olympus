@@ -4,9 +4,18 @@ import { freemem } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
+import { finishLocalRunnerCause } from '../providers/index.ts';
 import { resolveModelAssets, type DownloadProgressEvent } from './downloader.ts';
 import { buildEmbedCommand } from './embed-config.ts';
-import { localCancel, localErr, raceWithAbort, unrefTimer, type TrackedChild } from './process.ts';
+import {
+  isLocalRunnerFailure,
+  raceWithAbort,
+  runnerCancel,
+  runnerFail,
+  unrefTimer,
+  type LocalRunnerFailure,
+  type TrackedChild,
+} from './process.ts';
 import { spawnLlamaServer, spawnStdioEmbedRunner, type RunnerHandle } from './runners.ts';
 
 export {
@@ -105,7 +114,7 @@ export class LocalRunnerSupervisor {
     this.factories.set('llama-server', async (spec, ctx) => {
       if (!options.llamaServerBin || !ctx.modelPath) {
         const msg = `Local llama-server binary or model not installed for "${spec.short_name}"`;
-        throw localErr('unavailable', spec, false, msg);
+        throw runnerFail('did_not_start', msg);
       }
       return spawnLlamaServer(
         options.llamaServerBin,
@@ -206,12 +215,14 @@ export class LocalRunnerSupervisor {
       try {
         const assets = await resolveModelAssets(spec, this.opts, controller.signal);
         if (pending.stopped || this.starting.get(key) !== pending) {
-          throw localCancel(spec, controller.signal.reason);
+          throw runnerCancel(controller.signal.reason);
         }
         const factory = this.factories.get(this.runnerKindFor(spec));
         if (!factory) {
-          const msg = `Local runner "${this.runnerKindFor(spec)}" is not available yet`;
-          throw localErr('unavailable', spec, false, msg);
+          throw runnerFail(
+            'did_not_start',
+            `Local runner "${this.runnerKindFor(spec)}" is not available yet`,
+          );
         }
         let handle: RunnerHandle;
         try {
@@ -224,16 +235,19 @@ export class LocalRunnerSupervisor {
             cacheDir: assets.cacheDir,
           });
         } catch (err) {
-          if (controller.signal.aborted) throw localCancel(spec, controller.signal.reason);
-          if (isModelCallError(err)) throw err;
+          if (controller.signal.aborted) throw runnerCancel(controller.signal.reason);
+          if (isLocalRunnerFailure(err) || isModelCallError(err)) throw err;
           const detail = err instanceof Error ? err.message : String(err);
-          const msg = `Failed to start local runner for "${spec.short_name}": ${detail}`;
-          throw localErr('unavailable', spec, true, msg, err);
+          throw runnerFail(
+            'did_not_start',
+            `Failed to start local runner for "${spec.short_name}": ${detail}`,
+            err,
+          );
         }
         if (pending.stopped || this.starting.get(key) !== pending) {
           await handle.stop().catch(() => undefined);
           await this.reapTrackedChildren(key);
-          throw localCancel(spec, controller.signal.reason);
+          throw runnerCancel(controller.signal.reason);
         }
         const entry: ActiveRunner = { spec, handle, inFlight: 0, lastUsedAt: this.now() };
         this.starting.delete(key);
@@ -256,11 +270,11 @@ export class LocalRunnerSupervisor {
   private async acquireRunner(spec: ModelSpec, signal?: AbortSignal): Promise<ActiveRunner> {
     const key = spec.short_name;
     while (true) {
-      if (signal?.aborted) throw localCancel(spec, signal.reason);
+      if (signal?.aborted) throw runnerCancel(signal.reason);
 
       const inFlightStop = this.stopping.get(key);
       if (inFlightStop) {
-        await raceWithAbort(inFlightStop, spec, signal);
+        await raceWithAbort(inFlightStop, signal);
         continue;
       }
 
@@ -268,7 +282,7 @@ export class LocalRunnerSupervisor {
       if (existing) {
         const alive = existing.handle.isAlive ? existing.handle.isAlive() : true;
         if (alive) return this.markInUse(existing);
-        await raceWithAbort(this.stop(spec), spec, signal);
+        await raceWithAbort(this.stop(spec), signal);
         continue;
       }
 
@@ -276,7 +290,6 @@ export class LocalRunnerSupervisor {
       if (pending?.stopped) {
         await raceWithAbort(
           pending.promise.catch(() => undefined),
-          spec,
           signal,
         );
         continue;
@@ -284,15 +297,17 @@ export class LocalRunnerSupervisor {
       if (!pending) {
         const check = this.checkAvailability(spec);
         if (!check.available) {
-          const msg = check.reason ?? `Local runner unavailable for "${spec.short_name}"`;
-          throw localErr('unavailable', spec, false, msg);
+          throw runnerFail(
+            'did_not_start',
+            check.reason ?? `Local runner unavailable for "${spec.short_name}"`,
+          );
         }
         pending = this.beginStart(spec);
       }
 
       pending.waiters += 1;
       try {
-        const started = await raceWithAbort(pending.promise, spec, signal);
+        const started = await raceWithAbort(pending.promise, signal);
         const alive = !started.handle.isAlive || started.handle.isAlive();
         if (this.active.get(key) === started && alive) return this.markInUse(started);
       } finally {
@@ -309,10 +324,24 @@ export class LocalRunnerSupervisor {
     spec: ModelSpec,
     signal: AbortSignal | undefined,
     fn: (handle: RunnerHandle) => Promise<T>,
+    onRunnerFailure?: (failure: LocalRunnerFailure) => Promise<never>,
   ): Promise<T> {
-    const entry = await this.acquireRunner(spec, signal);
+    const mapFailure = (err: unknown): Promise<never> => {
+      if (!isLocalRunnerFailure(err)) throw err;
+      if (onRunnerFailure) return onRunnerFailure(err);
+      return finishLocalRunnerCause({
+        runnerCause: err.runnerCause,
+        message: err.message,
+        cause: err.cause,
+        spec,
+        signal,
+      });
+    };
+    const entry = await this.acquireRunner(spec, signal).catch(mapFailure);
     try {
       return await fn(entry.handle);
+    } catch (err) {
+      return await mapFailure(err);
     } finally {
       entry.inFlight -= 1;
       entry.lastUsedAt = this.now();

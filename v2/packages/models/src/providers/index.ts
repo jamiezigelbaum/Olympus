@@ -3,61 +3,44 @@
 import type { ModelProvider } from '@olympus/memory-core';
 import { createLocalProvider, localDescriptor, type LocalProviderOptions } from './local.ts';
 import { createServerProvider, serverDescriptor, type ServerProviderOptions } from './server.ts';
-import { createSpendGate, type SpendGate } from './spend-gate.ts';
 import {
+  createTinfoilProvider,
+  tinfoilDescriptor,
+  type TinfoilProviderOptions,
+} from './tinfoil.ts';
+import type { ProviderDescriptor } from './types.ts';
+import { createVeniceProvider, veniceDescriptor, type VeniceProviderOptions } from './venice.ts';
+
+export { CALL_ENDINGS, finishCall, finishLocalRunnerCause } from './endings.ts';
+export type { CallEndingRow, EndingKey } from './endings.ts';
+export { createLocalProvider, localDescriptor, type LocalProviderOptions } from './local.ts';
+export { createServerProvider, serverDescriptor, type ServerProviderOptions } from './server.ts';
+export { createSpendGate, type SpendGate } from './spend-gate.ts';
+export {
   createTinfoilProvider,
   tinfoilDescriptor,
   type TinfoilAttestedClient,
   type TinfoilProviderOptions,
 } from './tinfoil.ts';
-import {
+export {
   bindProviderRuntime,
   getProviderUnconfiguredReason,
   providerHasLedger,
 } from './transport.ts';
-import {
+export {
   PRICING_QUIRK_KEYS,
   type AdmitContext,
   type PricingQuirkKey,
   type ProviderDescriptor,
 } from './types.ts';
-import {
+export {
   createVeniceProvider,
   DEFAULT_VENICE_BASE_URL,
   veniceDescriptor,
   type VeniceProviderOptions,
 } from './venice.ts';
 
-export {
-  bindProviderRuntime,
-  createSpendGate,
-  getProviderUnconfiguredReason,
-  providerHasLedger,
-  PRICING_QUIRK_KEYS,
-  type AdmitContext,
-  type PricingQuirkKey,
-  type ProviderDescriptor,
-  type SpendGate,
-};
-export { createLocalProvider, localDescriptor, type LocalProviderOptions };
-export { createServerProvider, serverDescriptor, type ServerProviderOptions };
-export {
-  createTinfoilProvider,
-  tinfoilDescriptor,
-  type TinfoilAttestedClient,
-  type TinfoilProviderOptions,
-};
-export {
-  createVeniceProvider,
-  DEFAULT_VENICE_BASE_URL,
-  veniceDescriptor,
-  type VeniceProviderOptions,
-};
-
-export const PROVIDER_DESCRIPTORS: ReadonlyMap<string, ProviderDescriptor> = new Map<
-  string,
-  ProviderDescriptor
->([
+export const PROVIDER_DESCRIPTORS: ReadonlyMap<string, ProviderDescriptor> = new Map([
   [localDescriptor.providerId, localDescriptor],
   [serverDescriptor.providerId, serverDescriptor],
   [tinfoilDescriptor.providerId, tinfoilDescriptor],
@@ -65,14 +48,10 @@ export const PROVIDER_DESCRIPTORS: ReadonlyMap<string, ProviderDescriptor> = new
 ]);
 
 export const KNOWN_PROVIDERS: ReadonlySet<string> = new Set(PROVIDER_DESCRIPTORS.keys());
-
-export function getProviderDescriptor(providerId: string): ProviderDescriptor | undefined {
-  return PROVIDER_DESCRIPTORS.get(providerId);
-}
-
-export function isBilledProvider(providerId: string): boolean {
-  return PROVIDER_DESCRIPTORS.get(providerId)?.billed === true;
-}
+export const getProviderDescriptor = (id: string): ProviderDescriptor | undefined =>
+  PROVIDER_DESCRIPTORS.get(id);
+export const isBilledProvider = (id: string): boolean =>
+  PROVIDER_DESCRIPTORS.get(id)?.billed === true;
 
 export interface DefaultProvidersConfig {
   readonly local: LocalProviderOptions;
@@ -83,14 +62,8 @@ export interface DefaultProvidersConfig {
 
 export function createDefaultProviders(config: DefaultProvidersConfig): readonly ModelProvider[] {
   const out: ModelProvider[] = [createLocalProvider(config.local)];
-  if (config.server) {
-    out.push(createServerProvider(config.server));
-  }
-  if (config.tinfoil) {
-    out.push(createTinfoilProvider(config.tinfoil));
-  }
-  if (config.venice) {
-    out.push(createVeniceProvider(config.venice));
-  }
+  if (config.server) out.push(createServerProvider(config.server));
+  if (config.tinfoil) out.push(createTinfoilProvider(config.tinfoil));
+  if (config.venice) out.push(createVeniceProvider(config.venice));
   return out;
 }

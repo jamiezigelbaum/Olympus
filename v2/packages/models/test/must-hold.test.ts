@@ -1,11 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import {
-  DEFAULT_LIMITS,
-  ModelCallError,
-  type ModelSpendLedger,
-} from '@olympus/memory-core';
+import { DEFAULT_LIMITS, ModelCallError, type ModelSpendLedger } from '@olympus/memory-core';
 import { afterEach, expect, test, withTempDir } from '../../../testkit.ts';
 import {
   createModelRouter,
@@ -109,7 +105,10 @@ function spendRecorder() {
       const spent = rows.reduce((total, row) => total + row.cost_microusd, 0);
       const cap = limits.PROVIDER_DAILY_CAP_MICROUSD;
       return {
-        allowed: spent < cap, bucket: checkedBucket, spent_microusd: spent, cap_microusd: cap,
+        allowed: spent < cap,
+        bucket: checkedBucket,
+        spent_microusd: spent,
+        cap_microusd: cap,
       };
     },
     async recordSpend(row) {
@@ -163,7 +162,8 @@ jobs: { answer: ${chain} }
       spending: spendRecorder().spending,
       limits,
     });
-    const result = await router.run('answer', answerInput, { signal: controller.signal })
+    const result = await router
+      .run('answer', answerInput, { signal: controller.signal })
       .catch(failure);
     outcomes.push({
       scenario,
@@ -176,16 +176,28 @@ jobs: { answer: ${chain} }
   }
   expect(outcomes).toEqual([
     {
-      scenario: 'dropped content', result: 'provider_error', retryable: true,
-      ownerSent: true, ownerProbed: true, backupSent: false,
+      scenario: 'dropped content',
+      result: 'provider_error',
+      retryable: true,
+      ownerSent: true,
+      ownerProbed: true,
+      backupSent: false,
     },
     {
-      scenario: 'silent preflight', result: 'sealed-chat', retryable: undefined,
-      ownerSent: false, ownerProbed: true, backupSent: true,
+      scenario: 'silent preflight',
+      result: 'sealed-chat',
+      retryable: undefined,
+      ownerSent: false,
+      ownerProbed: true,
+      backupSent: true,
     },
     {
-      scenario: 'abort on last preflight', result: 'cancelled', retryable: false,
-      ownerSent: false, ownerProbed: true, backupSent: false,
+      scenario: 'abort on last preflight',
+      result: 'cancelled',
+      retryable: false,
+      ownerSent: false,
+      ownerProbed: true,
+      backupSent: false,
     },
   ]);
 });
@@ -193,17 +205,20 @@ jobs: { answer: ${chain} }
 test('must-hold: Venice trust comes from the model list', async () => {
   await withTempDir('models-trust-', async (dir) => {
     const shipped = await loadModelsRegistry();
-    const entry = Object.values(shipped.models).find((model) => (
-      model.provider === 'venice' && model.context_window !== undefined
-    ));
+    const entry = Object.values(shipped.models).find(
+      (model) => model.provider === 'venice' && model.context_window !== undefined,
+    );
     if (!entry) throw new Error('Expected a Venice entry in the shipped catalog');
     const modelId = 'overridden-model';
-    await writeFile(join(dir, 'models.yaml'), `
+    await writeFile(
+      join(dir, 'models.yaml'),
+      `
 models:
   ${entry.short_name}: { provider_model_id: ${modelId} }${ownerServerYaml}
 jobs:
   answer: [${entry.short_name}, owner-server]
-`);
+`,
+    );
     const registry = await loadModelsRegistry({ dataDir: dir });
     const outcomes = [];
     for (const scenario of ['anonymized', 'list unreachable']) {
@@ -214,10 +229,14 @@ jobs:
             return;
           }
           response.setHeader('content-type', 'application/json');
-          response.end(JSON.stringify({ data: [
-            { id: 'other-model', type: 'text', model_spec: { privacy: 'private' } },
-            { id: modelId, type: 'text', model_spec: { privacy: 'anonymized' } },
-          ] }));
+          response.end(
+            JSON.stringify({
+              data: [
+                { id: 'other-model', type: 'text', model_spec: { privacy: 'private' } },
+                { id: modelId, type: 'text', model_spec: { privacy: 'anonymized' } },
+              ],
+            }),
+          );
           return;
         }
         defaultOpenAIHandler(request, response);
@@ -237,18 +256,20 @@ jobs:
         scenario,
         listRequested: venice.requests.some((request) => request.url.startsWith('/v1/models')),
         veniceSent: contentRequests(venice).length > 0,
-        stoppedOnMismatch: scenario !== 'anonymized' || (
-          result instanceof ModelCallError &&
-          result.kind !== 'unavailable' &&
-          /anonymized/i.test(result.message) &&
-          contentRequests(backup).length === 0
-        ),
+        stoppedOnMismatch:
+          scenario !== 'anonymized' ||
+          (result instanceof ModelCallError &&
+            result.kind !== 'unavailable' &&
+            /anonymized/i.test(result.message) &&
+            contentRequests(backup).length === 0),
       });
     }
     expect(outcomes).toEqual([
       { scenario: 'anonymized', listRequested: true, veniceSent: false, stoppedOnMismatch: true },
       {
-        scenario: 'list unreachable', listRequested: true, veniceSent: false,
+        scenario: 'list unreachable',
+        listRequested: true,
+        veniceSent: false,
         stoppedOnMismatch: true,
       },
     ]);
@@ -293,42 +314,55 @@ jobs: { answer: [sealed-chat], sort: [sealed-decisions] }
       }
       if (scenario === 'success') {
         response.setHeader('content-type', 'application/json');
-        response.end(JSON.stringify({
-          choices: [{ message: { content: 'fixture answer' } }],
-          usage: { prompt_tokens: 2, completion_tokens: 1 },
-        }));
+        response.end(
+          JSON.stringify({
+            choices: [{ message: { content: 'fixture answer' } }],
+            usage: { prompt_tokens: 2, completion_tokens: 1 },
+          }),
+        );
         return;
       }
       defaultOpenAIHandler(request, response);
     });
     const router = createModelRouter({
-      registry, providers: [attestedProvider(server)], spending, spendBucket: bucket, limits,
+      registry,
+      providers: [attestedProvider(server)],
+      spending,
+      spendBucket: bucket,
+      limits,
     });
     const result = await (scenario === 'second batch fails'
       ? router.run('sort', {
-        policy_prompt: 'Classify these fixtures',
-        items: ['first', 'second', 'third'].map((id) => ({
-          item_id: id, window_index: 0, text: `Fixture ${id}`,
-        })),
-      })
+          policy_prompt: 'Classify these fixtures',
+          items: ['first', 'second', 'third'].map((id) => ({
+            item_id: id,
+            window_index: 0,
+            text: `Fixture ${id}`,
+          })),
+        })
       : router.run('answer', answerInput, {
-        signal: controller.signal,
-        onProgress: () => {
-          if (scenario === 'abort' && sent > 0) controller.abort();
-        },
-      })).catch(failure);
+          signal: controller.signal,
+          onProgress: () => {
+            if (scenario === 'abort' && sent > 0) controller.abort();
+          },
+        })
+    ).catch(failure);
     outcomes.push({
       scenario,
       ending: result instanceof ModelCallError ? result.kind : 'success',
       sent,
       rows: rows.length,
-      allPositive: rows.every((row) => row.cost_microusd > 0),
+      // Third step ruling 5: error HTTP status (502 on batch 2) records a row of zero; other sent requests record > 0.
+      allPositive:
+        scenario === 'second batch fails'
+          ? rows.length === 2 && rows[0]!.cost_microusd > 0 && rows[1]!.cost_microusd === 0
+          : rows.every((row) => row.cost_microusd > 0),
       usagePriced: scenario !== 'success' || rows[0]?.cost_microusd === 2 + 1,
       sumReported:
         result.spend?.cost_microusd === rows.reduce((n, row) => n + row.cost_microusd, 0),
-      checkedAndRecordedEach: events.join('|') === Array.from({ length: sent }, () => (
-        `check:${bucket}|sent|record:${bucket}`
-      )).join('|'),
+      checkedAndRecordedEach:
+        events.join('|') ===
+        Array.from({ length: sent }, () => `check:${bucket}|sent|record:${bucket}`).join('|'),
     });
   }
   const expectedOutcomes = [
@@ -338,8 +372,12 @@ jobs: { answer: [sealed-chat], sort: [sealed-decisions] }
     { scenario: 'abort', ending: 'cancelled', sent: 1 },
     { scenario: 'socket drop', ending: 'provider_error', sent: 1 },
   ].map((expected) => ({
-    ...expected, rows: expected.sent, allPositive: true, usagePriced: true,
-    sumReported: true, checkedAndRecordedEach: true,
+    ...expected,
+    rows: expected.sent,
+    allPositive: true,
+    usagePriced: true,
+    sumReported: true,
+    checkedAndRecordedEach: true,
   }));
   expect(outcomes).toEqual(expectedOutcomes);
 });
@@ -368,14 +406,18 @@ test('must-hold: media requests omit metadata and honor audio and stream rules',
     const png = join(dir, `${filename}.png`);
     const oversized = join(dir, 'over-limit.wav');
     await writeFile(wav, makeSyntheticPcmWav(1, preparedSamplesPerSecond));
-    await writeFile(png, Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEA' +
-        'X+XDSwAAAABJRU5ErkJggg==',
-      'base64',
-    ));
-    await writeFile(oversized, makeSyntheticPcmWav(
-      limits.AUDIO_CHUNK_MAX_SECONDS + 1, preparedSamplesPerSecond,
-    ));
+    await writeFile(
+      png,
+      Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEA' +
+          'X+XDSwAAAABJRU5ErkJggg==',
+        'base64',
+      ),
+    );
+    await writeFile(
+      oversized,
+      makeSyntheticPcmWav(limits.AUDIO_CHUNK_MAX_SECONDS + 1, preparedSamplesPerSecond),
+    );
     const server = await listen(async (request, response) => {
       if (request.url === '/v1/chat/completions') {
         await delay(limits.MODEL_STREAM_STALL_MS * 2);
@@ -400,16 +442,19 @@ jobs: { transcribe: [owner-server], see: [owner-server] }
     const vision = await router.run('see', image).catch(failure);
     const mediaRequests = contentRequests(server);
     const countBeforeOversized = mediaRequests.length;
-    const tooLong = await router.run('transcribe', {
-      audio_path: oversized, mime_type: 'audio/wav',
-    }).catch(failure);
+    const tooLong = await router
+      .run('transcribe', {
+        audio_path: oversized,
+        mime_type: 'audio/wav',
+      })
+      .catch(failure);
     expect({
       transcript: transcription.output.text,
       imageText: vision instanceof ModelCallError ? vision.kind : vision.output.text,
       mediaRequests: mediaRequests.length,
-      leakedMetadata: mediaRequests.filter(({ body }) => (
-        body.includes(filename) || body.includes(title)
-      )).map(({ url }) => url),
+      leakedMetadata: mediaRequests
+        .filter(({ body }) => body.includes(filename) || body.includes(title))
+        .map(({ url }) => url),
       oversizedRefused: tooLong instanceof ModelCallError && /audio|wav/i.test(tooLong.message),
       oversizedRequests: contentRequests(server).length - countBeforeOversized,
     }).toEqual({
