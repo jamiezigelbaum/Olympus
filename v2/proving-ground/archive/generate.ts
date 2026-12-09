@@ -1,36 +1,48 @@
 /**
  * CLI entry point for the deterministic made-up proving-ground archive.
- * Usage: bun v2/proving-ground/archive/generate.ts --seed <n> --out <dir> [--scale small|full]
- * Never deletes existing files; refuses an existing non-empty --out directory.
+ * Usage: bun v2/proving-ground/archive/generate.ts --seed <n> --out <dir> --speech-program <abs-path> [--scale small|full]
+ * Creates --out atomically and fails if it already exists; never deletes caller files.
  */
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { openOwnedDir } from '../../packages/memory-core/src/owned-dir.ts';
 import { writePracticeAsks } from './asks.ts';
 import { writeConnectorFixtures } from './connector-fixtures.ts';
 import { SeededRng } from './util.ts';
 import { writeV1DataRoot } from './v1-writer.ts';
 import { buildCanaries, type ArchiveScale } from './world.ts';
 
-function prepareCleanOutDir(outDir: string): void {
-  if (existsSync(outDir)) {
-    if (!statSync(outDir).isDirectory()) {
-      throw new Error(`archive_out_not_directory:${outDir}`);
+function prepareNewOutDir(outDir: string): void {
+  mkdirSync(dirname(outDir), { recursive: true });
+  try {
+    mkdirSync(outDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(`archive_out_exists:${outDir}`);
     }
-    if (readdirSync(outDir).length > 0) {
-      throw new Error(`archive_out_not_empty:${outDir}`);
-    }
-    return;
+    throw err;
   }
-  mkdirSync(outDir, { recursive: true });
 }
 
 export function generateArchive(opts: {
   seed: number;
   outDir: string;
   scale: ArchiveScale;
+  speechProgram: string;
   embedModelId?: string;
 }): void {
-  prepareCleanOutDir(opts.outDir);
+  if (!opts.speechProgram || !isAbsolute(opts.speechProgram)) {
+    throw new Error(`speech_program_not_absolute:${opts.speechProgram}`);
+  }
+  if (!existsSync(opts.speechProgram)) {
+    throw new Error(`no_tts_binary_for_speech_wav:program=${opts.speechProgram}`);
+  }
+  prepareNewOutDir(opts.outDir);
+  openOwnedDir({
+    parent: opts.outDir,
+    name: '.olympus-archive-work',
+    owner: '@olympus/proving-ground',
+  });
   const rng = new SeededRng(opts.seed);
   const canaries = buildCanaries(rng);
   const summary = writeV1DataRoot({
@@ -38,9 +50,11 @@ export function generateArchive(opts: {
     rng,
     scale: opts.scale,
     canaries,
+    speechProgram: opts.speechProgram,
+    workDir: opts.outDir,
     embedModelId: opts.embedModelId,
   });
-  writeConnectorFixtures(opts.outDir, summary.xSummary);
+  writeConnectorFixtures(opts.outDir, summary.xSummary, opts.speechProgram, opts.outDir);
   const asks = writePracticeAsks(
     opts.outDir,
     canaries,
@@ -81,17 +95,22 @@ if (import.meta.main) {
   }
   const seed = Number(f.get('--seed'));
   const outDir = f.get('--out');
+  const speechProgram = f.get('--speech-program');
   const scale = (f.get('--scale') ?? 'small') as ArchiveScale;
   if (!Number.isInteger(seed) || !outDir || (scale !== 'small' && scale !== 'full')) {
     throw new Error(
       'Usage: bun v2/proving-ground/archive/generate.ts ' +
-        '--seed <n> --out <dir> [--scale small|full]',
+        '--seed <n> --out <dir> --speech-program <abs-path> [--scale small|full]',
     );
+  }
+  if (!speechProgram || !isAbsolute(speechProgram)) {
+    throw new Error(`speech_program_not_absolute:${speechProgram ?? ''}`);
   }
   generateArchive({
     seed,
     outDir: resolve(outDir),
     scale,
+    speechProgram,
     embedModelId: f.get('--embed-model-id'),
   });
 }
