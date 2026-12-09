@@ -424,6 +424,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       'requestFreshness',
       'status',
       'withConnector',
+      'withPendingConnector',
     ]);
 
     // Clean plain object and clean class with JS #private state pass.
@@ -445,6 +446,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       async requestFreshness() {}
       async status() {}
       async withConnector() {}
+      async withPendingConnector() {}
     }
     expect(collectSideDoorIssues(new CleanQueue(), QUEUE_CONTRACT_METHODS, 'Queue')).toEqual([]);
 
