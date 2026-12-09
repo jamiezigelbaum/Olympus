@@ -3,9 +3,9 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { ENGINE_DEFAULT_HOST } from '../install-defaults.ts';
 
 export const SESSION_COOKIE_NAME = 'olympus_session';
-const LOOPBACK_HOST = '127.0.0.1';
 
 export class BodyTooLargeError extends Error {
   constructor() {
@@ -143,7 +143,7 @@ export async function startLoopbackHttpServer(
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let url: URL;
     try {
-      url = new URL(req.url ?? '/', `http://${LOOPBACK_HOST}`);
+      url = new URL(req.url ?? '/', `http://${ENGINE_DEFAULT_HOST}`);
     } catch {
       sendJson(req, res, {
         status: 400,
@@ -192,7 +192,7 @@ export async function startLoopbackHttpServer(
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, LOOPBACK_HOST, () => {
+    server.listen(port, ENGINE_DEFAULT_HOST, () => {
       server.removeListener('error', reject);
       resolve();
     });
@@ -200,9 +200,9 @@ export async function startLoopbackHttpServer(
 
   const addr = server.address() as AddressInfo;
   return {
-    host: LOOPBACK_HOST,
+    host: ENGINE_DEFAULT_HOST,
     port: addr.port,
-    url: `http://${LOOPBACK_HOST}:${addr.port}`,
+    url: `http://${ENGINE_DEFAULT_HOST}:${addr.port}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));

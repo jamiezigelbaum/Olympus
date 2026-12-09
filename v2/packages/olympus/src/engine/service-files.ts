@@ -2,9 +2,10 @@
 // (Plan 11.8, 11.11, R17, R27, freeze review F, Wall 3, Amendment 16).
 
 import { access } from 'node:fs/promises';
-import { homedir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { userInfo } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import type { ResolvedLimits, SurfaceTokenRecord } from '@olympus/memory-core';
+import { ENGINE_DEFAULT_HOST, ENV_DATA_DIR, ENV_PORT } from '../install-defaults.ts';
 import type { DoctorCheck, PasskeySummary } from './api-types.ts';
 import type { UnsandboxedShellObservation } from './deps.ts';
 
@@ -29,8 +30,8 @@ export function renderSystemdUserUnit(opts: ServiceFileOptions): string {
     '[Service]',
     'Type=simple',
     `ExecStart=${cmd}`,
-    `Environment="OLYMPUS_DATA_DIR=${opts.dataDir}"`,
-    `Environment="OLYMPUS_PORT=${opts.port}"`,
+    `Environment="${ENV_DATA_DIR}=${opts.dataDir}"`,
+    `Environment="${ENV_PORT}=${opts.port}"`,
     'Restart=always',
     'UMask=0077',
     'NoNewPrivileges=yes',
@@ -55,8 +56,8 @@ export function renderLaunchdAgentPlist(opts: ServiceFileOptions): string {
     argsXml,
     '  </array>',
     '  <key>EnvironmentVariables</key><dict>',
-    `    <key>OLYMPUS_DATA_DIR</key><string>${escXml(opts.dataDir)}</string>`,
-    `    <key>OLYMPUS_PORT</key><string>${opts.port}</string>`,
+    `    <key>${ENV_DATA_DIR}</key><string>${escXml(opts.dataDir)}</string>`,
+    `    <key>${ENV_PORT}</key><string>${opts.port}</string>`,
     '  </dict>',
     '  <key>RunAtLoad</key><true/>',
     '  <key>KeepAlive</key><true/>',
@@ -67,11 +68,29 @@ export function renderLaunchdAgentPlist(opts: ServiceFileOptions): string {
   ].join('\n');
 }
 
-export async function defaultInspectUnsandboxedShell(): Promise<UnsandboxedShellObservation> {
-  const home = homedir();
-  const user = userInfo().username;
+export async function defaultInspectUnsandboxedShell(
+  homeDir?: string,
+): Promise<UnsandboxedShellObservation> {
+  if (!homeDir || !isAbsolute(homeDir)) {
+    return {
+      detected: false,
+      detail:
+        'Home folder not passed to engine; cannot check for local agent harness state ' +
+        '(cannot see sandboxing settings of external processes or other accounts).',
+    };
+  }
+  let user = 'current account';
+  try {
+    user = userInfo().username;
+  } catch {
+    // Strip-down environments may lack /etc/passwd entries.
+  }
   const found: string[] = [];
-  for (const dir of [join(home, '.openclaw'), join(home, '.claude'), join(home, '.codex')]) {
+  for (const dir of [
+    join(homeDir, '.openclaw'),
+    join(homeDir, '.claude'),
+    join(homeDir, '.codex'),
+  ]) {
     try {
       await access(dir);
       found.push(dir);
@@ -136,7 +155,7 @@ export async function runEngineDoctor(ctx: DoctorContext): Promise<{
       name: 'engine',
       status: ctx.readyForReads ? 'ok' : 'fail',
       message: ctx.readyForReads
-        ? `Engine up on 127.0.0.1:${ctx.port}`
+        ? `Engine up on ${ENGINE_DEFAULT_HOST}:${ctx.port}`
         : 'Engine not ready for reads',
     },
     {

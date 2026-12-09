@@ -2,8 +2,7 @@
 // Loads limits once, composes Store -> Models -> Scope -> Queue -> Verbs -> Settings -> Gate,
 // serves reads before background work starts, and stops cleanly on SIGTERM.
 
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import {
   loadLimitsFromDataDir,
   type ModelRouter,
@@ -12,6 +11,7 @@ import {
   type Store,
   type Verbs,
 } from '@olympus/memory-core';
+import { ENGINE_DEFAULT_PORT } from '../install-defaults.ts';
 import type { HealthResponse } from './api-types.ts';
 import type {
   EngineConnectorContext,
@@ -25,12 +25,12 @@ import { createEngineSettingsExecutor } from './settings.ts';
 import { createTokenManager, type TokenManager } from './tokens.ts';
 import { createUnlockManager, type PasskeyVerifier, type UnlockManager } from './unlock.ts';
 
-export const DEFAULT_ENGINE_PORT = 41_900; // number-ok: default loopback port when OLYMPUS_PORT unset
 const MAX_TCP_PORT = 65_535; // number-ok: TCP port ceiling
 
 export interface EngineDaemonConfig {
-  readonly dataDir?: string;
+  readonly dataDir: string;
   readonly port?: number;
+  readonly homeDir?: string;
   readonly engineVersion?: string;
   readonly allowedOrigins?: readonly string[];
   readonly passkeyVerifier?: PasskeyVerifier;
@@ -57,28 +57,20 @@ export interface EngineDaemon {
   stop(): Promise<void>;
 }
 
-export function resolveEngineDataDir(explicit?: string): string {
-  return explicit ?? process.env.OLYMPUS_DATA_DIR ?? join(homedir(), '.olympus');
-}
-
-export function resolveEnginePort(explicit?: number): number {
-  const val =
-    explicit !== undefined
-      ? explicit
-      : process.env.OLYMPUS_PORT
-        ? Number(process.env.OLYMPUS_PORT)
-        : DEFAULT_ENGINE_PORT;
-  if (!Number.isInteger(val) || val < 0 || val > MAX_TCP_PORT) {
-    throw new Error(`Invalid port: ${String(val)}`);
-  }
-  return val;
-}
-
 export async function startEngineDaemon(config: EngineDaemonConfig): Promise<EngineDaemon> {
   const nowMs = config.nowMs ?? Date.now;
   const startedAt = nowMs();
-  const dataDir = resolveEngineDataDir(config.dataDir);
-  const requestedPort = resolveEnginePort(config.port);
+  const dataDir = config.dataDir;
+  if (!isAbsolute(dataDir)) {
+    throw new Error(`data folder must be an absolute path: ${dataDir}`);
+  }
+  if (config.homeDir !== undefined && !isAbsolute(config.homeDir)) {
+    throw new Error(`home folder must be an absolute path: ${config.homeDir}`);
+  }
+  const requestedPort = config.port ?? ENGINE_DEFAULT_PORT;
+  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > MAX_TCP_PORT) {
+    throw new Error(`Invalid port: ${String(requestedPort)}`);
+  }
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
   const policy = await createPolicyStore(dataDir, nowMs);
@@ -154,6 +146,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
 
   const settings = createEngineSettingsExecutor({
     dataDir,
+    homeDir: config.homeDir,
     engineVersion,
     limits: resolvedLimits,
     policy,

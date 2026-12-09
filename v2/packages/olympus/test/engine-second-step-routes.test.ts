@@ -325,7 +325,7 @@ test('must-hold: no route reply carries a bearer key', async () => {
       for (const operation of operations) {
         const label = 'op' in operation ? operation.op : operation.action;
         const response = await endpoint(engine.url, routes.manage, cli?.token, { operation, turn });
-        if (label === 'register_secure_agent') {
+        if (label === 'register_secure_agent' || label === 'revoke_secure_agent') {
           if ((await reply(response.clone())) !== 'not_found') unexpected.push(label);
         } else if (!response.ok) {
           unexpected.push(label);

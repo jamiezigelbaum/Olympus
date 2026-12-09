@@ -4,7 +4,7 @@
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { type Schema, Validator } from '@cfworker/json-schema';
 import type { Limits } from '@olympus/memory-core';
 import {
@@ -743,6 +743,9 @@ export async function resetEngineUnlock(dataDir: string): Promise<{
   readonly cleared_phrase: boolean;
   readonly cleared_sessions: number;
 }> {
+  if (!isAbsolute(dataDir)) {
+    throw new Error(`data folder must be an absolute path: ${dataDir}`);
+  }
   const filePath = join(dataDir, 'unlock.json');
   let prev: Partial<DiskState> | null = null;
   try {

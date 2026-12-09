@@ -2,10 +2,10 @@
 // gate-minted background ReadScope (Freeze Review D), service files, and doctor (R17).
 
 import { spawn } from 'node:child_process';
-import { readdir } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { describe, expect, test, withTempDir } from '../../../testkit.ts';
+import { mkdir, readdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { isMintedReadScope, LEVEL_SECURE } from '@olympus/memory-core';
+import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import {
   ENGINE_V1_ROUTES,
   type HealthResponse,
@@ -14,6 +14,7 @@ import {
 import {
   renderLaunchdAgentPlist,
   renderSystemdUserUnit,
+  resetEngineUnlock,
   startEngineDaemon,
 } from '../src/engine/index.ts';
 import { createPolicyStore } from '../src/engine/policy.ts';
@@ -180,7 +181,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
 
     const plist = renderLaunchdAgentPlist({
       execPath: '/usr/local/bin/olympus-engine',
-      dataDir: '/Users/demo/.olympus',
+      dataDir: '/Users/demo/Library/Application Support/Olympus2',
       port: 41_900,
     });
     expect(plist).toContain('<string>ai.olympusplugin.engine</string>');
@@ -271,6 +272,77 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         expect(journalWarn?.message).toContain('journal');
         expect(journalWarn?.message).toContain('another program');
         expect(journalWarn?.message).toContain(new Date(owedAt).toISOString());
+      } finally {
+        await daemon.stop();
+      }
+    });
+  });
+
+  test('tokens.revoke takes only a token id and daemon requires absolute dataDir and homeDir (Amendment 22)', async () => {
+    await withTempDir('olympus-l4-third-step-', async (dir) => {
+      const fakeHome = join(dir, 'fake-home');
+      await mkdir(join(fakeHome, '.codex'), { recursive: true });
+      const dataDir = join(dir, 'data');
+      await mkdir(dataDir, { recursive: true });
+
+      const harness = createFakeEngineHarness({ dataDir });
+      // Remove test override so doctor uses defaultInspectUnsandboxedShell(homeDir).
+      const { inspectUnsandboxedShell: _unused, ...depsWithoutShellOverride } = harness.deps;
+
+      await expect(
+        startEngineDaemon({ dataDir: 'relative/data', port: 0, deps: depsWithoutShellOverride }),
+      ).rejects.toThrow(/absolute/i);
+      await expect(
+        startEngineDaemon({
+          dataDir,
+          homeDir: 'relative/home',
+          port: 0,
+          deps: depsWithoutShellOverride,
+        }),
+      ).rejects.toThrow(/absolute/i);
+      await expect(resetEngineUnlock('relative/data')).rejects.toThrow(/absolute/i);
+
+      const daemon = await startEngineDaemon({
+        dataDir,
+        homeDir: fakeHome,
+        port: 0,
+        deps: depsWithoutShellOverride,
+      });
+      try {
+        const agent = await daemon.tokens.issue({
+          surface: 'openclaw',
+          label: 'Synthetic Agent Name',
+          is_secure_model_agent: true,
+        });
+        // Name/label does NOT revoke; only exact token id does.
+        expect(await daemon.tokens.revoke('Synthetic Agent Name')).toBe(false);
+        expect(await daemon.tokens.authenticate(agent.token)).not.toBeNull();
+        expect(await daemon.tokens.revoke(agent.record.id)).toBe(true);
+        expect(await daemon.tokens.authenticate(agent.token)).toBeNull();
+
+        // Doctor checks the handed-in homeDir for .openclaw / .claude / .codex existence only.
+        const cli = await daemon.tokens.issue({ surface: 'cli', label: 'CLI' });
+        const docRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.manage}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cli.token}` },
+          body: JSON.stringify({
+            operation: { action: 'doctor' },
+            turn: {
+              session_id: 'c1',
+              session_kind: 'cli',
+              sender_is_owner: false,
+              supports_direct_send: false,
+              approval_channel: 'approval_page',
+            },
+          }),
+        });
+        expect(docRes.status).toBe(200);
+        const doc = (await docRes.json()) as {
+          checks: Array<{ name: string; status: string; message: string }>;
+        };
+        const shell = doc.checks.find((c) => c.name === 'os_shell_isolation');
+        expect(shell?.status).toBe('warn');
+        expect(shell?.message).toContain(join(fakeHome, '.codex'));
       } finally {
         await daemon.stop();
       }

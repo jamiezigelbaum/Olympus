@@ -32,11 +32,11 @@ const ENGINE_SETUP_OPS = new Set<ManageSetupOp['op']>([
   'open_dashboard_link',
   'set_policy',
   'set_limit',
-  'revoke_secure_agent',
 ]);
 
 export interface SettingsExecutorDeps {
   readonly dataDir: string;
+  readonly homeDir?: string;
   readonly engineVersion: string;
   readonly limits: ResolvedLimits;
   readonly policy: PolicyStore;
@@ -149,11 +149,18 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
 
     if (op.op === 'set_limit') {
       const value = op.limit_value;
-      const known = op.limit_name
-        ? deps.limits.entries.find((entry) => entry.name === op.limit_name)
-        : undefined;
-      if (!known || typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      if (
+        typeof op.limit_name !== 'string' ||
+        !op.limit_name.trim() ||
+        typeof value !== 'number' ||
+        !Number.isInteger(value) ||
+        value < 0
+      ) {
         throw new EngineApiError('bad_request', 'Invalid limit_name or limit_value');
+      }
+      const known = deps.limits.entries.find((entry) => entry.name === op.limit_name);
+      if (!known) {
+        throw new EngineApiError('not_found', `Unknown limit "${op.limit_name}"`);
       }
       const outcome = await deps.policy.transact<ManageExecution>(async (currentPolicy) => {
         const persisted = await loadLimitsFromDataDir(
@@ -203,18 +210,6 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       return outcome;
     }
 
-    if (op.op === 'revoke_secure_agent') {
-      if (tap === 'check') return { status: 'no_tap_needed' };
-      const target = op.agent_name?.trim() || op.account_id?.trim();
-      if (!target) throw new EngineApiError('bad_request', 'agent_name is required');
-      const revoked = await deps.tokens.revoke(target);
-      if (!revoked) throw new EngineApiError('not_found', 'Token not found');
-      return {
-        status: 'settled',
-        outcome: { status: 'done', action: 'setup', summary: `Revoked token ${target}` },
-      };
-    }
-
     throw new EngineApiError('not_found', `Setup op "${op.op}" is not an engine setting`);
   };
 
@@ -243,7 +238,8 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           passkeys: deps.unlock.listPasskeys(),
           limits: deps.limits,
           journalClearOwedSince: qs.journal_clear_owed_since,
-          inspectUnsandboxedShell: deps.inspectUnsandboxedShell ?? defaultInspectUnsandboxedShell,
+          inspectUnsandboxedShell:
+            deps.inspectUnsandboxedShell ?? (() => defaultInspectUnsandboxedShell(deps.homeDir)),
         });
         return { status: 'settled', outcome: { status: 'done', action: 'doctor', ...doc } };
       }

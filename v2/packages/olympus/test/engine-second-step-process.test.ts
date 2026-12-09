@@ -101,11 +101,13 @@ test('must-hold: every acknowledged holder change survives SIGKILL', async () =>
       const beforeRevoke = await endpoint(url, routes.status, agent);
       expect(beforeRevoke.ok).toBe(true);
       await beforeRevoke.text();
-      await restartAtReply(
+      const revokeReply = await json<ApiErrorResponse>(
         await manage({ action: 'setup', op: 'revoke_secure_agent', agent_name: agentName }),
       );
-      const revoked = await json<ApiErrorResponse>(await endpoint(url, routes.status, agent));
-      expect(revoked.error.code).toBe('unauthorized');
+      expect(revokeReply.error.code).toBe('not_found');
+      const stillActive = await endpoint(url, routes.status, agent);
+      expect(stillActive.ok).toBe(true);
+      await stillActive.text();
 
       const challengeResponse = await endpoint(url, routes.unlockChallenge, dashboard, {
         purpose: 'register',

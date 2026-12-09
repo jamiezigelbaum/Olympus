@@ -51,7 +51,7 @@ export interface AuthenticatedToken {
 export interface TokenManager {
   issue(input: IssueTokenInput): Promise<IssuedSurfaceToken>;
   authenticate(bearerToken: string): Promise<AuthenticatedToken | null>;
-  revoke(tokenIdOrAgentName: string): Promise<boolean>;
+  revoke(tokenId: string): Promise<boolean>;
   list(): Promise<readonly SurfaceTokenRecord[]>;
 }
 
@@ -220,30 +220,19 @@ export function createTokenManager(
       return { record: matched.record, grant: matched.grant };
     },
 
-    revoke: (tokenIdOrAgentName) =>
+    revoke: (tokenId) =>
       serialize(async () => {
-        const directKey = `${TOKEN_KEY_PREFIX}${tokenIdOrAgentName}`;
-        const existing = await credentials.get(directKey);
-        let key = directKey;
+        if (!tokenId.trim()) return false;
+        const key = `${TOKEN_KEY_PREFIX}${tokenId}`;
+        const existing = await credentials.get(key);
+        if (!existing) return false;
         let parsed: StoredTokenEntry | null = null;
-        if (existing) {
-          try {
-            parsed = parseStoredEntry(JSON.parse(existing.secret));
-          } catch {
-            parsed = null;
-          }
+        try {
+          parsed = parseStoredEntry(JSON.parse(existing.secret));
+        } catch {
+          parsed = null;
         }
-        if (!parsed) {
-          const match = (await loadEntries()).find(
-            (entry) =>
-              entry.record.is_secure_model_agent &&
-              entry.record.revoked_at === null &&
-              entry.record.label === tokenIdOrAgentName,
-          );
-          if (!match) return false;
-          key = `${TOKEN_KEY_PREFIX}${match.record.id}`;
-          parsed = match;
-        }
+        if (!parsed || parsed.record.id !== tokenId) return false;
         if (parsed.record.revoked_at !== null) return true;
         const revoked = Object.freeze({ ...parsed.record, revoked_at: nowMs() });
         await credentials.set(key, JSON.stringify({ ...parsed, record: revoked }));
