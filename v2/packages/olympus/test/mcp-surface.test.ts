@@ -51,10 +51,10 @@ async function withStdioClient<T>(
   const output = new PassThrough();
   const handle = await startMcpStdioServer(config, { input, output });
   const client = new Client({ name: 'test-mcp-client', version: '1.0.0' });
-  // The transport frames JSON-RPC in either direction. Reverse the streams for the client.
-  const transport = new StdioServerTransport(output, input);
+  // The stdio link frames JSON-RPC in either direction. Reverse the streams for the client.
+  const stdio = new StdioServerTransport(output, input);
   try {
-    await client.connect(transport);
+    await client.connect(stdio);
     return await fn(client);
   } finally {
     await client.close();

@@ -1,7 +1,7 @@
 // L5b tests: CLI SurfaceClient conformance, R36 single wait, Amendment 22 defaults,
 // CLI Secure withholding, Amendment 8 & 9, engine down.
 import { execFile, spawn } from 'node:child_process';
-import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -690,5 +690,74 @@ describe('L5b command line (`olympus`)', () => {
     expect(parsed.hits[0]!.snippet).toBe(CLI_SECURE_NOTICE);
     expect(parsed.hits[0]!.heading).toBeNull();
     expect(parsed.hits[0]!.replies_to[0]!.snippet).toBe(CLI_SECURE_NOTICE);
+  });
+
+  test('setup rejects non-regular directory targets before writing, writes 0600 token atomically, and leaves no temp files', async () => {
+    const tokens: Record<string, FakeTokenInfo> = {};
+    const engine = await startFakeEngine({ tokens });
+    try {
+      await withTempDir('olympus-cli-setup-nonreg-', async (home) => {
+        const dataDir = join(home, 'data');
+        const servicePath = join(home, 'service', 'engine');
+        const tokenPath = surfaceTokenPath(dataDir, 'cli');
+        await mkdir(servicePath, { recursive: true });
+        let started = false;
+        const provisioner: CliSetupProvisioner = {
+          homeDir: home,
+          renderServiceFile: () => ({ path: servicePath, content: 'unit\n' }),
+          startEngine: async () => {
+            started = true;
+          },
+          issueCliToken: async () => ({ token: 'oly_should_not_mint' }),
+        };
+
+        const badService = await runCli(
+          ['setup', '--data-dir', dataDir, '--port', String(engine.port)],
+          { setupProvisioner: provisioner },
+        );
+        expect(badService.exitCode).not.toBe(0);
+        expect(badService.stderr).toContain(servicePath);
+        expect(started).toBe(false);
+
+        const okServicePath = join(home, 'ok-service', 'engine');
+        await mkdir(tokenPath, { recursive: true });
+        const badToken = await runCli(
+          ['setup', '--data-dir', dataDir, '--port', String(engine.port)],
+          {
+            setupProvisioner: {
+              ...provisioner,
+              renderServiceFile: () => ({ path: okServicePath, content: 'unit\n' }),
+            },
+          },
+        );
+        expect(badToken.exitCode).not.toBe(0);
+        expect(badToken.stderr).toContain(tokenPath);
+        expect(started).toBe(false);
+        await expect(stat(okServicePath)).rejects.toThrow();
+      });
+
+      await withTempDir('olympus-cli-setup-atomic-', async (home) => {
+        const dataDir = join(home, 'data');
+        const servicePath = join(home, 'service', 'engine');
+        const tokenPath = surfaceTokenPath(dataDir, 'cli');
+        const minted = 'oly_atomic_token';
+        tokens[minted] = { surface: 'cli' };
+
+        const ok = await runCli(['setup', '--data-dir', dataDir, '--port', String(engine.port)], {
+          setupProvisioner: {
+            homeDir: home,
+            renderServiceFile: () => ({ path: servicePath, content: 'unit\n' }),
+            startEngine: async () => {},
+            issueCliToken: async () => ({ token: minted }),
+          },
+        });
+        expect(ok.exitCode).toBe(0);
+        expect((await stat(tokenPath)).mode & 0o777).toBe(0o600);
+        expect(await readdir(join(home, 'service'))).toEqual(['engine']);
+        expect(await readdir(join(dataDir, 'tokens'))).toEqual(['cli.token']);
+      });
+    } finally {
+      await engine.close();
+    }
   });
 });

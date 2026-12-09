@@ -1,15 +1,19 @@
 // Milestone 1 `olympus setup`: install engine service, start and wait for engine,
 // issue CLI token, verify bearer auth, and print dashboard URL (Plan 11.8, 11.11, R17, R27).
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import {
   access,
-  chmod,
   constants as fsConstants,
+  lstat,
   mkdir,
+  open,
   readFile,
-  rm,
+  rename,
   stat,
-  writeFile,
+  unlink,
+  type FileHandle,
 } from 'node:fs/promises';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -99,6 +103,74 @@ async function readFileIfPresent(path: string): Promise<string | null> {
   }
 }
 
+async function unlinkOwnedFile(path: string): Promise<void> {
+  try {
+    await unlink(path);
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+}
+
+async function inspectTargetFile(targetPath: string): Promise<'missing' | 'regular'> {
+  let info: Stats;
+  try {
+    info = await lstat(targetPath);
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
+      return 'missing';
+    }
+    throw err;
+  }
+  if (info.isSymbolicLink()) {
+    throw new Error(`Refusing to write through symbolic link: ${targetPath}`);
+  }
+  if (!info.isFile()) {
+    throw new Error(`Refusing to write to non-regular file: ${targetPath}`);
+  }
+  return 'regular';
+}
+
+async function writeSetupFile(
+  targetPath: string,
+  content: string,
+  mode?: number,
+): Promise<{ readonly created: boolean }> {
+  const existing = await inspectTargetFile(targetPath);
+  const dir = dirname(targetPath);
+  await mkdir(dir, { recursive: true });
+  const tempPath = join(dir, `.${basename(targetPath)}.tmp-${randomUUID()}`);
+  let tempCreated = false;
+  let handle: FileHandle | null = null;
+  try {
+    handle = await open(tempPath, 'wx', mode);
+    tempCreated = true;
+    await handle.writeFile(content, 'utf8');
+    if (mode !== undefined) {
+      await handle.chmod(mode);
+    }
+    await handle.close();
+    handle = null;
+    await inspectTargetFile(targetPath);
+    await rename(tempPath, targetPath);
+    tempCreated = false;
+    return { created: existing === 'missing' };
+  } catch (err) {
+    if (handle !== null) {
+      try {
+        await handle.close();
+      } catch {
+        // Best-effort close before unlinking the temp file created by this call.
+      }
+    }
+    if (tempCreated) {
+      await unlinkOwnedFile(tempPath);
+    }
+    throw err;
+  }
+}
+
 export async function resolveProgramOnPath(
   program: string,
   pathEnv: string | undefined,
@@ -151,83 +223,89 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
   }
   const platform: 'darwin' | 'linux' = rawPlatform ?? 'linux';
 
-  // 1. Render service file and verify the OS service manager exists before writing anything.
+  // 1. Render service file, verify OS service manager, and check both targets before writing.
   const spec = await provisioner.renderServiceFile({ platform, homeDir, dataDir, port });
   const pathEnv = options.pathEnv ?? options.installFacts?.env.PATH;
   const program = platform === 'darwin' ? 'launchctl' : 'systemctl';
   const programPath = provisioner.startEngine ? null : await resolveProgramOnPath(program, pathEnv);
 
-  if ((await readFileIfPresent(spec.path)) !== spec.content) {
-    await mkdir(dirname(spec.path), { recursive: true });
-    await writeFile(spec.path, spec.content, 'utf8');
-  }
-
-  // 2. Start the engine service and verify it answers before issuing a token.
-  if (provisioner.startEngine) {
-    await provisioner.startEngine({ platform, servicePath: spec.path, dataDir, port });
-  } else {
-    const args =
-      platform === 'darwin'
-        ? ['load', '-w', spec.path]
-        : ['--user', 'enable', '--now', basename(spec.path)];
-    try {
-      await execFileAsync(programPath!, args, {
-        env: { HOME: homeDir, PATH: pathEnv ?? '' },
-      });
-    } catch (err) {
-      if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
-        throw new Error(`Program "${program}" could not be executed at ${programPath}`);
-      }
-      throw err;
-    }
-  }
-
-  const verifyClient = createEngineSurfaceClient({ surfaceKind: 'cli', dataDir, host, port });
-  const health = await verifyClient.health();
-  if (!health.reachable) {
-    throw new EngineUnavailableError();
-  }
-
-  // 3. Issue and store the CLI bearer token if not already present, then verify auth.
   const tokenPath = surfaceTokenPath(dataDir, 'cli');
-  let tokenCreated = false;
-  if (!(await readSurfaceToken(tokenPath))) {
-    const issued = await provisioner.issueCliToken({ dataDir, label: 'Local CLI' });
-    const trimmed = issued.token.trim();
-    if (!trimmed) {
-      throw new Error('Engine token issuer returned an empty CLI bearer token');
-    }
-    await mkdir(dirname(tokenPath), { recursive: true });
-    await writeFile(tokenPath, `${trimmed}\n`, {
-      encoding: 'utf8',
-      mode: TOKEN_FILE_MODE,
-    });
-    await chmod(tokenPath, TOKEN_FILE_MODE);
-    tokenCreated = true;
-  }
+  const serviceState = await inspectTargetFile(spec.path);
+  const tokenState = await inspectTargetFile(tokenPath);
 
+  const createdFiles: string[] = [];
   try {
+    const existingService = serviceState === 'regular' ? await readFileIfPresent(spec.path) : null;
+    if (existingService !== spec.content) {
+      const { created } = await writeSetupFile(spec.path, spec.content);
+      if (created) {
+        createdFiles.push(spec.path);
+      }
+    }
+
+    // 2. Start the engine service and verify it answers before issuing a token.
+    if (provisioner.startEngine) {
+      await provisioner.startEngine({ platform, servicePath: spec.path, dataDir, port });
+    } else {
+      const args =
+        platform === 'darwin'
+          ? ['load', '-w', spec.path]
+          : ['--user', 'enable', '--now', basename(spec.path)];
+      try {
+        await execFileAsync(programPath!, args, {
+          env: { HOME: homeDir, PATH: pathEnv ?? '' },
+        });
+      } catch (err) {
+        if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
+          throw new Error(`Program "${program}" could not be executed at ${programPath}`);
+        }
+        throw err;
+      }
+    }
+
+    const verifyClient = createEngineSurfaceClient({ surfaceKind: 'cli', dataDir, host, port });
+    const health = await verifyClient.health();
+    if (!health.reachable) {
+      throw new EngineUnavailableError();
+    }
+
+    // 3. Issue and store the CLI bearer token if not already present, then verify auth.
+    let tokenCreated = false;
+    const existingToken = tokenState === 'regular' ? await readSurfaceToken(tokenPath) : null;
+    if (!existingToken) {
+      const issued = await provisioner.issueCliToken({ dataDir, label: 'Local CLI' });
+      const trimmed = issued.token.trim();
+      if (!trimmed) {
+        throw new Error('Engine token issuer returned an empty CLI bearer token');
+      }
+      const { created } = await writeSetupFile(tokenPath, `${trimmed}\n`, TOKEN_FILE_MODE);
+      if (created) {
+        createdFiles.push(tokenPath);
+      }
+      tokenCreated = true;
+    }
+
     await verifyClient.status();
+
+    // 4. Report dashboard address.
+    const dashboardUrl = provisioner.dashboardUrl
+      ? await provisioner.dashboardUrl({ dataDir, port })
+      : `http://localhost:${port}`;
+
+    return {
+      data_dir: dataDir,
+      port,
+      service_path: spec.path,
+      token_path: tokenPath,
+      token_created: tokenCreated,
+      engine_reachable: true,
+      authenticated: true,
+      dashboard_url: dashboardUrl,
+    };
   } catch (err) {
-    if (tokenCreated) {
-      await rm(tokenPath, { force: true });
+    for (let i = createdFiles.length - 1; i >= 0; i -= 1) {
+      await unlinkOwnedFile(createdFiles[i]!);
     }
     throw err;
   }
-
-  // 4. Report dashboard address.
-  const dashboardUrl = provisioner.dashboardUrl
-    ? await provisioner.dashboardUrl({ dataDir, port })
-    : `http://localhost:${port}`;
-
-  return {
-    data_dir: dataDir,
-    port,
-    service_path: spec.path,
-    token_path: tokenPath,
-    token_created: tokenCreated,
-    engine_reachable: true,
-    authenticated: true,
-    dashboard_url: dashboardUrl,
-  };
 }

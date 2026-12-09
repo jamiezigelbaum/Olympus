@@ -7,7 +7,6 @@ import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import {
   CallToolRequestSchema,
   ErrorCode,
@@ -64,10 +63,12 @@ export interface McpServerConfig {
   readonly tools?: readonly OlympusToolDefinition[];
 }
 
+export type McpServerChannel = Parameters<Server['connect']>[0];
+
 export interface OlympusMcpServer {
   readonly server: Server;
   readonly sessionId: string;
-  connect(transport: Transport): Promise<void>;
+  connect(channel: McpServerChannel): Promise<void>;
   close(): Promise<void>;
   listTools(): Promise<readonly OlympusToolDefinition[]>;
 }
@@ -81,7 +82,8 @@ const textResult = (text: string, isError = false): McpToolCallResult =>
     : { content: [{ type: 'text', text }] };
 
 const isContentWithheldHit = (hit: SearchHit): boolean =>
-  (hit as { readonly content_withheld?: unknown }).content_withheld === true;
+  (hit as { readonly content_withheld?: unknown }).content_withheld === true ||
+  hit.omitted_reason === 'secure_withheld';
 
 function formatVerbatimRead(
   res: ReadResult & { readonly status: 'done' },
@@ -143,6 +145,9 @@ function formatVerbatimRead(
   }
   if (res.direct_send) {
     blocks.push({ type: 'text', text: JSON.stringify({ direct_send: res.direct_send }) });
+  }
+  if (res.freshness) {
+    blocks.push({ type: 'text', text: JSON.stringify({ freshness: res.freshness }) });
   }
   return { content: blocks };
 }
@@ -324,7 +329,7 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
   return {
     server,
     sessionId,
-    connect: (transport: Transport) => server.connect(transport),
+    connect: (channel: McpServerChannel) => server.connect(channel),
     close: () => server.close(),
     listTools,
   };
@@ -335,8 +340,8 @@ export async function startMcpStdioServer(
   io?: { readonly input?: Readable; readonly output?: Writable },
 ): Promise<{ readonly server: OlympusMcpServer; close(): Promise<void> }> {
   const mcpServer = createMcpServer(config);
-  const transport = new StdioServerTransport(io?.input, io?.output);
-  await mcpServer.connect(transport);
+  const stdio = new StdioServerTransport(io?.input, io?.output);
+  await mcpServer.connect(stdio);
   return {
     server: mcpServer,
     close: () => mcpServer.close(),
