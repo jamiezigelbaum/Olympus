@@ -992,450 +992,480 @@ function archiveTest(name: string, run: (archive: ReturnType<typeof makeArchive>
 }
 
 describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and lead must-holds', () => {
-  archiveTest('MUST-HOLD 1: every v1 file is opened read-only (chmod 0555/0444 full tree + WAL snapshot + PRAGMA query_only)', (fixture) => {
-    const { dir, v1Root, sharedWorkDir } = fixture;
-    const roRoot = join(dir, 'mh1-ro-full');
-    cpSync(v1Root, roRoot, { recursive: true });
-    chmodTree(roRoot, 0o555, 0o444);
-    try {
-      const snap = readViaDoor(roRoot, sharedWorkDir, {
-        carryVectors: true,
-        compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
+  archiveTest(
+    'MUST-HOLD 1: every v1 file is opened read-only (chmod 0555/0444 full tree + WAL snapshot + PRAGMA query_only)',
+    (fixture) => {
+      const { dir, v1Root, sharedWorkDir } = fixture;
+      const roRoot = join(dir, 'mh1-ro-full');
+      cpSync(v1Root, roRoot, { recursive: true });
+      chmodTree(roRoot, 0o555, 0o444);
+      try {
+        const snap = readViaDoor(roRoot, sharedWorkDir, {
+          carryVectors: true,
+          compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
+        });
+        expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item')).toHaveLength(4);
+        expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind === 'item')).toHaveLength(10);
+        expect(collectPeople(snap).persons).toHaveLength(8);
+        const count = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
+        expect(count).toBe(1875);
+      } finally {
+        chmodTree(roRoot, 0o755, 0o644);
+      }
+
+      const sampleDbPath = join(v1Root, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite');
+      const roDb = openV1ReadOnly(sampleDbPath, makeRawCtx(v1Root, sharedWorkDir));
+      try {
+        expect(readV1QueryOnlyFlag(roDb)).toBe(1);
+      } finally {
+        roDb.close();
+      }
+
+      const walRoot = join(dir, 'mh1-wal-root');
+      const walDbPath = join(walRoot, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite');
+      const r1 = storeItemAndChunk({
+        pk: 1,
+        provider: 'x',
+        account: 'acct-1',
+        conv: 'c1',
+        id: 'wal-row-1',
+        title: 'Checkpointed',
+        locator: '/x/1',
+        body: 'row 1',
+        trust: V1_TRUST[V1_DOMAINS.internal],
       });
-      expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item')).toHaveLength(4);
-      expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind === 'item')).toHaveLength(10);
-      expect(collectPeople(snap).persons).toHaveLength(8);
-      const count = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
-      expect(count).toBe(1875);
-    } finally {
-      chmodTree(roRoot, 0o755, 0o644);
-    }
+      const r2 = storeItemAndChunk({
+        pk: 2,
+        provider: 'x',
+        account: 'acct-1',
+        conv: 'c1',
+        id: 'wal-row-2',
+        title: 'Uncheckpointed',
+        locator: '/x/2',
+        body: 'row 2',
+        trust: V1_TRUST[V1_DOMAINS.internal],
+      });
+      const { dbPath, walPath } = writeV1WalSnapshot(
+        walDbPath,
+        { sync_runs: r1.sync_runs, items: r1.items, chunks: r1.chunks },
+        { sync_runs: r2.sync_runs, items: r2.items, chunks: r2.chunks },
+      );
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
+      expect(statSync(walPath).size).toBeGreaterThan(0);
 
-    const sampleDbPath = join(v1Root, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite');
-    const roDb = openV1ReadOnly(sampleDbPath, makeRawCtx(v1Root, sharedWorkDir));
-    try {
-      expect(readV1QueryOnlyFlag(roDb)).toBe(1);
-    } finally {
-      roDb.close();
-    }
+      const walHandle = openV1ReadOnly(dbPath, makeRawCtx(walRoot, sharedWorkDir));
+      try {
+        expect(readV1QueryOnlyFlag(walHandle)).toBe(1);
+      } finally {
+        walHandle.close();
+      }
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
 
-    const walRoot = join(dir, 'mh1-wal-root');
-    const walDbPath = join(walRoot, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite');
-    const r1 = storeItemAndChunk({
-      pk: 1,
-      provider: 'x',
-      account: 'acct-1',
-      conv: 'c1',
-      id: 'wal-row-1',
-      title: 'Checkpointed',
-      locator: '/x/1',
-      body: 'row 1',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-    });
-    const r2 = storeItemAndChunk({
-      pk: 2,
-      provider: 'x',
-      account: 'acct-1',
-      conv: 'c1',
-      id: 'wal-row-2',
-      title: 'Uncheckpointed',
-      locator: '/x/2',
-      body: 'row 2',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-    });
-    const { dbPath, walPath } = writeV1WalSnapshot(
-      walDbPath,
-      { sync_runs: r1.sync_runs, items: r1.items, chunks: r1.chunks },
-      { sync_runs: r2.sync_runs, items: r2.items, chunks: r2.chunks },
-    );
-    expect(existsSync(`${dbPath}-shm`)).toBe(false);
-    expect(statSync(walPath).size).toBeGreaterThan(0);
-
-    const walHandle = openV1ReadOnly(dbPath, makeRawCtx(walRoot, sharedWorkDir));
-    try {
-      expect(readV1QueryOnlyFlag(walHandle)).toBe(1);
-    } finally {
-      walHandle.close();
-    }
-    expect(existsSync(`${dbPath}-shm`)).toBe(false);
-
-    const writableWalIds = [...readViaDoor(walRoot, sharedWorkDir).batches()]
-      .flatMap((b) => b.batch.items.map((i) => i.external_id))
-      .sort();
-    expect(writableWalIds).toEqual(['wal-row-1', 'wal-row-2']);
-    expect(existsSync(`${dbPath}-shm`)).toBe(false);
-
-    chmodTree(walRoot, 0o555, 0o444);
-    try {
-      const roWalIds = [...readViaDoor(walRoot, sharedWorkDir).batches()]
+      const writableWalIds = [...readViaDoor(walRoot, sharedWorkDir).batches()]
         .flatMap((b) => b.batch.items.map((i) => i.external_id))
         .sort();
-      expect(roWalIds).toEqual(['wal-row-1', 'wal-row-2']);
-    } finally {
-      chmodTree(walRoot, 0o755, 0o644);
-    }
-  });
+      expect(writableWalIds).toEqual(['wal-row-1', 'wal-row-2']);
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
 
-  archiveTest('MUST-HOLD 2: a write through the reader fails (non-WAL and WAL handles)', (fixture) => {
-    const { dir, v1Root, sharedWorkDir } = fixture;
-    const testDir = join(dir, 'mh2-write-refusal');
-    mkdirSync(testDir, { recursive: true });
-    const regularCopy = join(testDir, 'internal.sqlite');
-    cpSync(join(v1Root, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite'), regularCopy);
-    const beforeRegular = createHash('sha256').update(readFileSync(regularCopy)).digest('hex');
+      chmodTree(walRoot, 0o555, 0o444);
+      try {
+        const roWalIds = [...readViaDoor(walRoot, sharedWorkDir).batches()]
+          .flatMap((b) => b.batch.items.map((i) => i.external_id))
+          .sort();
+        expect(roWalIds).toEqual(['wal-row-1', 'wal-row-2']);
+      } finally {
+        chmodTree(walRoot, 0o755, 0o644);
+      }
+    },
+  );
 
-    const dbRegular = openV1ReadOnly(regularCopy, makeRawCtx(testDir, sharedWorkDir));
-    try {
-      expect(readV1QueryOnlyFlag(dbRegular)).toBe(1);
-      expect(() =>
-        dbRegular.all(v1Schemas.sql.insSync, 'probe-run', 'probe-conn', TS, TS),
-      ).toThrow();
-    } finally {
-      dbRegular.close();
-    }
-    expect(createHash('sha256').update(readFileSync(regularCopy)).digest('hex')).toBe(
-      beforeRegular,
-    );
+  archiveTest(
+    'MUST-HOLD 2: a write through the reader fails (non-WAL and WAL handles)',
+    (fixture) => {
+      const { dir, v1Root, sharedWorkDir } = fixture;
+      const testDir = join(dir, 'mh2-write-refusal');
+      mkdirSync(testDir, { recursive: true });
+      const regularCopy = join(testDir, 'internal.sqlite');
+      cpSync(join(v1Root, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite'), regularCopy);
+      const beforeRegular = createHash('sha256').update(readFileSync(regularCopy)).digest('hex');
 
-    const walDir = join(testDir, 'wal');
-    const r1 = storeItemAndChunk({
-      pk: 1,
-      provider: 'x',
-      account: 'acct-1',
-      conv: 'c1',
-      id: 'w1',
-      title: 'T1',
-      locator: '/x/1',
-      body: 'b1',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-    });
-    const r2 = storeItemAndChunk({
-      pk: 2,
-      provider: 'x',
-      account: 'acct-1',
-      conv: 'c1',
-      id: 'w2',
-      title: 'T2',
-      locator: '/x/2',
-      body: 'b2',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-    });
-    const { dbPath: walDbPath } = writeV1WalSnapshot(
-      join(walDir, 'internal.sqlite'),
-      { sync_runs: r1.sync_runs, items: r1.items, chunks: r1.chunks },
-      { sync_runs: r2.sync_runs, items: r2.items, chunks: r2.chunks },
-    );
-    const beforeWal = hashTree(walDir);
-    const dbWal = openV1ReadOnly(walDbPath, makeRawCtx(walDir, sharedWorkDir));
-    try {
-      expect(readV1QueryOnlyFlag(dbWal)).toBe(1);
-      expect(() => dbWal.all(v1Schemas.sql.insSync, 'probe-run', 'probe-conn', TS, TS)).toThrow();
-    } finally {
-      dbWal.close();
-    }
-    expect([...hashTree(walDir).entries()]).toEqual([...beforeWal.entries()]);
-  });
+      const dbRegular = openV1ReadOnly(regularCopy, makeRawCtx(testDir, sharedWorkDir));
+      try {
+        expect(readV1QueryOnlyFlag(dbRegular)).toBe(1);
+        expect(() =>
+          dbRegular.all(v1Schemas.sql.insSync, 'probe-run', 'probe-conn', TS, TS),
+        ).toThrow();
+      } finally {
+        dbRegular.close();
+      }
+      expect(createHash('sha256').update(readFileSync(regularCopy)).digest('hex')).toBe(
+        beforeRegular,
+      );
 
-  archiveTest('MUST-HOLD 3: every v1 file SHA-256 is unchanged after a full read of the made-up root (and WAL root)', (fixture) => {
-    const { dir, v1Root, sharedWorkDir } = fixture;
-    const before = hashTree(v1Root);
-    const snap = readViaDoor(v1Root, sharedWorkDir, {
-      carryVectors: true,
-      compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
-    });
-    const total = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
-    expect(total).toBe(1875);
-    const after = hashTree(v1Root);
-    expect([...after.entries()]).toEqual([...before.entries()]);
+      const walDir = join(testDir, 'wal');
+      const r1 = storeItemAndChunk({
+        pk: 1,
+        provider: 'x',
+        account: 'acct-1',
+        conv: 'c1',
+        id: 'w1',
+        title: 'T1',
+        locator: '/x/1',
+        body: 'b1',
+        trust: V1_TRUST[V1_DOMAINS.internal],
+      });
+      const r2 = storeItemAndChunk({
+        pk: 2,
+        provider: 'x',
+        account: 'acct-1',
+        conv: 'c1',
+        id: 'w2',
+        title: 'T2',
+        locator: '/x/2',
+        body: 'b2',
+        trust: V1_TRUST[V1_DOMAINS.internal],
+      });
+      const { dbPath: walDbPath } = writeV1WalSnapshot(
+        join(walDir, 'internal.sqlite'),
+        { sync_runs: r1.sync_runs, items: r1.items, chunks: r1.chunks },
+        { sync_runs: r2.sync_runs, items: r2.items, chunks: r2.chunks },
+      );
+      const beforeWal = hashTree(walDir);
+      const dbWal = openV1ReadOnly(walDbPath, makeRawCtx(walDir, sharedWorkDir));
+      try {
+        expect(readV1QueryOnlyFlag(dbWal)).toBe(1);
+        expect(() => dbWal.all(v1Schemas.sql.insSync, 'probe-run', 'probe-conn', TS, TS)).toThrow();
+      } finally {
+        dbWal.close();
+      }
+      expect([...hashTree(walDir).entries()]).toEqual([...beforeWal.entries()]);
+    },
+  );
 
-    const walDir = join(dir, 'mh3-wal-sha');
-    const r1 = storeItemAndChunk({
-      pk: 1,
-      provider: 'x',
-      account: 'acct-1',
-      conv: 'c1',
-      id: 'w1',
-      title: 'T1',
-      locator: '/x/1',
-      body: 'b1',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-    });
-    const r2 = storeItemAndChunk({
-      pk: 2,
-      provider: 'x',
-      account: 'acct-1',
-      conv: 'c1',
-      id: 'w2',
-      title: 'T2',
-      locator: '/x/2',
-      body: 'b2',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-    });
-    writeV1WalSnapshot(
-      join(walDir, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite'),
-      { sync_runs: r1.sync_runs, items: r1.items, chunks: r1.chunks },
-      { sync_runs: r2.sync_runs, items: r2.items, chunks: r2.chunks },
-    );
-    const walBefore = hashTree(walDir);
-    const walItems = [...readViaDoor(walDir, sharedWorkDir).batches()].flatMap(
-      (b) => b.batch.items,
-    );
-    expect(walItems).toHaveLength(2);
-    expect([...hashTree(walDir).entries()]).toEqual([...walBefore.entries()]);
-  });
-
-  archiveTest('MUST-HOLD 4: reader never opens or touches any path under a sibling 2.0 data root', (fixture) => {
-    const { dir, v1Root, sharedWorkDir } = fixture;
-    const sandbox = join(dir, 'mh4-sibling');
-    const v1Copy = join(sandbox, 'v1-data');
-    const v2Sibling = join(sandbox, 'v2-data');
-    cpSync(v1Root, v1Copy, { recursive: true });
-    mkdirSync(join(v2Sibling, 'olympus-config'), { recursive: true });
-    writeFileSync(join(v2Sibling, 'olympus.sqlite'), 'v2-store-bytes');
-    plantSettingsCopy(v2Sibling, 'tier-rules.json', {
-      rules: [{ id: 'v2-trap', tier: V1_TIERS.mid, strength: 'prior', match: { source: 'gmail' } }],
-    });
-    plantSettingsCopy(join(v2Sibling, 'olympus-config'), 'tier-rules.json', { rules: [] });
-    const v2Before = hashTree(v2Sibling);
-
-    chmodTree(v2Sibling, 0o000, 0o000);
-    const openedPaths: string[] = [];
-    try {
-      const snap = readViaDoor(v1Copy, sharedWorkDir, {
-        v2DataDir: v2Sibling,
+  archiveTest(
+    'MUST-HOLD 3: every v1 file SHA-256 is unchanged after a full read of the made-up root (and WAL root)',
+    (fixture) => {
+      const { dir, v1Root, sharedWorkDir } = fixture;
+      const before = hashTree(v1Root);
+      const snap = readViaDoor(v1Root, sharedWorkDir, {
         carryVectors: true,
         compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
-        onReadPath: (p) => openedPaths.push(p),
       });
-      const count = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
-      expect(count).toBe(1875);
-      expect(openedPaths.length).toBeGreaterThan(0);
-      expect(openedPaths.filter((p) => isUnder(p, v2Sibling))).toEqual([]);
-      expect(snap.ownerRules.some((r) => r.id === 'v2-trap')).toBe(false);
-    } finally {
-      chmodTree(v2Sibling, 0o755, 0o644);
-    }
-    expect([...hashTree(v2Sibling).entries()]).toEqual([...v2Before.entries()]);
-  });
+      const total = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
+      expect(total).toBe(1875);
+      const after = hashTree(v1Root);
+      expect([...after.entries()]).toEqual([...before.entries()]);
 
-  archiveTest('MUST-HOLD 5: reader never opens secrets.enc or any sign-in/session file listed in V1_DATA_LAYOUT.md', (fixture) => {
-    const { dir, v1Root, sharedWorkDir } = fixture;
-    const fakeHome = join(dir, 'mh5-fake-home');
-    const { v1DataDir, forbiddenFiles } = plantMacLayoutWithSecretTraps(fakeHome);
-    cpSync(join(v1Root, 'sources', 'gmail.email'), join(v1DataDir, 'sources', 'gmail.email'), {
-      recursive: true,
-    });
-
-    for (const f of forbiddenFiles) chmodSync(f, 0o000);
-    const openedPaths: string[] = [];
-    try {
-      const snap = readViaDoor(v1DataDir, sharedWorkDir, {
-        onReadPath: (p) => openedPaths.push(p),
+      const walDir = join(dir, 'mh3-wal-sha');
+      const r1 = storeItemAndChunk({
+        pk: 1,
+        provider: 'x',
+        account: 'acct-1',
+        conv: 'c1',
+        id: 'w1',
+        title: 'T1',
+        locator: '/x/1',
+        body: 'b1',
+        trust: V1_TRUST[V1_DOMAINS.internal],
       });
-      expect(
-        snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item').map((r) => r.id),
-      ).toEqual(['mac-home-rule']);
-      expect(snap.ownerRules.some((r) => r.ruleInput.target_kind === 'item')).toBe(true);
-      const items = [...snap.batches()].flatMap((b) => b.batch.items);
-      expect(items).toHaveLength(246);
+      const r2 = storeItemAndChunk({
+        pk: 2,
+        provider: 'x',
+        account: 'acct-1',
+        conv: 'c1',
+        id: 'w2',
+        title: 'T2',
+        locator: '/x/2',
+        body: 'b2',
+        trust: V1_TRUST[V1_DOMAINS.internal],
+      });
+      writeV1WalSnapshot(
+        join(walDir, 'sources', 'x.bookmarks', '1', 'stores', 'internal.sqlite'),
+        { sync_runs: r1.sync_runs, items: r1.items, chunks: r1.chunks },
+        { sync_runs: r2.sync_runs, items: r2.items, chunks: r2.chunks },
+      );
+      const walBefore = hashTree(walDir);
+      const walItems = [...readViaDoor(walDir, sharedWorkDir).batches()].flatMap(
+        (b) => b.batch.items,
+      );
+      expect(walItems).toHaveLength(2);
+      expect([...hashTree(walDir).entries()]).toEqual([...walBefore.entries()]);
+    },
+  );
 
-      const forbiddenSet = new Set(forbiddenFiles.map((f) => resolve(f)));
-      expect(openedPaths.filter((p) => forbiddenSet.has(resolve(p)))).toEqual([]);
-      const rawCtx = makeRawCtx(fakeHome, sharedWorkDir);
-      for (const f of forbiddenFiles) {
-        expect(() => openV1ReadOnly(f, rawCtx)).toThrow(/v1_forbidden_secret_path/);
-        expect(() => readV1TextFile(f, rawCtx)).toThrow(/v1_forbidden_secret_path/);
+  archiveTest(
+    'MUST-HOLD 4: reader never opens or touches any path under a sibling 2.0 data root',
+    (fixture) => {
+      const { dir, v1Root, sharedWorkDir } = fixture;
+      const sandbox = join(dir, 'mh4-sibling');
+      const v1Copy = join(sandbox, 'v1-data');
+      const v2Sibling = join(sandbox, 'v2-data');
+      cpSync(v1Root, v1Copy, { recursive: true });
+      mkdirSync(join(v2Sibling, 'olympus-config'), { recursive: true });
+      writeFileSync(join(v2Sibling, 'olympus.sqlite'), 'v2-store-bytes');
+      plantSettingsCopy(v2Sibling, 'tier-rules.json', {
+        rules: [
+          { id: 'v2-trap', tier: V1_TIERS.mid, strength: 'prior', match: { source: 'gmail' } },
+        ],
+      });
+      plantSettingsCopy(join(v2Sibling, 'olympus-config'), 'tier-rules.json', { rules: [] });
+      const v2Before = hashTree(v2Sibling);
+
+      chmodTree(v2Sibling, 0o000, 0o000);
+      const openedPaths: string[] = [];
+      try {
+        const snap = readViaDoor(v1Copy, sharedWorkDir, {
+          v2DataDir: v2Sibling,
+          carryVectors: true,
+          compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
+          onReadPath: (p) => openedPaths.push(p),
+        });
+        const count = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
+        expect(count).toBe(1875);
+        expect(openedPaths.length).toBeGreaterThan(0);
+        expect(openedPaths.filter((p) => isUnder(p, v2Sibling))).toEqual([]);
+        expect(snap.ownerRules.some((r) => r.id === 'v2-trap')).toBe(false);
+      } finally {
+        chmodTree(v2Sibling, 0o755, 0o644);
       }
-    } finally {
-      for (const f of forbiddenFiles) chmodSync(f, 0o644);
-    }
-  });
+      expect([...hashTree(v2Sibling).entries()]).toEqual([...v2Before.entries()]);
+    },
+  );
 
-  archiveTest('matches exact V1_FIXTURE.md per-source-by-level counts, independent raw parity, planted cases, and vector rules', (fixture) => {
-    const { v1Root, sharedWorkDir, canaries } = fixture;
-    const snap = readViaDoor(v1Root, sharedWorkDir, { carryVectors: false });
-    expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item')).toHaveLength(4);
-    expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind === 'item')).toHaveLength(10);
-    const ruleById = new Map(snap.ownerRules.map((r) => [r.id, r]));
-    expect(ruleById.get('rule-published-folder')?.ruleInput.tier).toBe(LEVEL_PRIVATE);
-    expect(ruleById.get('rule-newsletter-domain')?.ruleInput.tier).toBe(LEVEL_PRIVATE);
-    expect(ruleById.get('rule-health-chat')?.ruleInput.tier).toBe(LEVEL_SECURE);
-    expect(ruleById.get('privacy-telegram-chat-0')?.ruleInput.tier).toBe(LEVEL_SECURE);
+  archiveTest(
+    'MUST-HOLD 5: reader never opens secrets.enc or any sign-in/session file listed in V1_DATA_LAYOUT.md',
+    (fixture) => {
+      const { dir, v1Root, sharedWorkDir } = fixture;
+      const fakeHome = join(dir, 'mh5-fake-home');
+      const { v1DataDir, forbiddenFiles } = plantMacLayoutWithSecretTraps(fakeHome);
+      cpSync(join(v1Root, 'sources', 'gmail.email'), join(v1DataDir, 'sources', 'gmail.email'), {
+        recursive: true,
+      });
 
-    const people = collectPeople(snap);
-    expect(people.persons).toHaveLength(8);
-    expect(people.identities).toHaveLength(21);
-    expect(people.contactCards).toHaveLength(7);
-    expect(people.corrections).toHaveLength(3);
-    expect(people.corrections.map((c) => c.kind).sort()).toEqual(['merge', 'not_same', 'rename']);
+      for (const f of forbiddenFiles) chmodSync(f, 0o000);
+      const openedPaths: string[] = [];
+      try {
+        const snap = readViaDoor(v1DataDir, sharedWorkDir, {
+          onReadPath: (p) => openedPaths.push(p),
+        });
+        expect(
+          snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item').map((r) => r.id),
+        ).toEqual(['mac-home-rule']);
+        expect(snap.ownerRules.some((r) => r.ruleInput.target_kind === 'item')).toBe(true);
+        const items = [...snap.batches()].flatMap((b) => b.batch.items);
+        expect(items).toHaveLength(246);
 
-    const all: CollectedItem[] = [];
-    const bySourceAndId = new Map<string, CollectedItem>();
-    const perSourceLevels = new Map<
-      string,
-      { total: number; l0: number; l10: number; l30: number; del: number }
-    >();
-    const xFolders = new Map<string, MigratedFolder>();
-    let vectorCountOff = 0;
-
-    for (const batch of snap.batches()) {
-      expect(batch.batch.items.length).toBe(batch.settlements.length);
-      if (batch.v1_source_id === 'x.bookmarks')
-        for (const f of batch.batch.folders ?? []) xFolders.set(f.external_id, f);
-      for (let i = 0; i < batch.batch.items.length; i += 1) {
-        const item = batch.batch.items[i]!;
-        const settlement = batch.settlements[i]!;
-        expect(item.external_id).toBe(settlement.external_id);
-        const rec: CollectedItem = {
-          v1SourceId: batch.v1_source_id,
-          source: batch.source,
-          part: batch.part,
-          accountExternalId: batch.account_external_id,
-          item,
-          settlement,
-        };
-        all.push(rec);
-        bySourceAndId.set(`${batch.v1_source_id}::${item.external_id}`, rec);
-        const st = perSourceLevels.get(batch.v1_source_id) ?? {
-          total: 0,
-          l0: 0,
-          l10: 0,
-          l30: 0,
-          del: 0,
-        };
-        st.total += 1;
-        if (item.status === 'deleted') st.del += 1;
-        else if (settlement.tier === LEVEL_PRIVATE) st.l0 += 1;
-        else if (settlement.tier === LEVEL_SECURE) st.l10 += 1;
-        else if (settlement.tier === LEVEL_SECRET) st.l30 += 1;
-        perSourceLevels.set(batch.v1_source_id, st);
-        for (const ch of settlement.chunks) if (ch.embedding !== null) vectorCountOff += 1;
+        const forbiddenSet = new Set(forbiddenFiles.map((f) => resolve(f)));
+        expect(openedPaths.filter((p) => forbiddenSet.has(resolve(p)))).toEqual([]);
+        const rawCtx = makeRawCtx(fakeHome, sharedWorkDir);
+        for (const f of forbiddenFiles) {
+          expect(() => openV1ReadOnly(f, rawCtx)).toThrow(/v1_forbidden_secret_path/);
+          expect(() => readV1TextFile(f, rawCtx)).toThrow(/v1_forbidden_secret_path/);
+        }
+      } finally {
+        for (const f of forbiddenFiles) chmodSync(f, 0o644);
       }
-    }
-    expect(vectorCountOff).toBe(0);
-    expect(all).toHaveLength(1875);
+    },
+  );
 
-    const expectedBySource: Record<
-      string,
-      { total: number; l0: number; l10: number; l30: number; del: number }
-    > = {
-      'x.bookmarks': { total: 385, l0: 377, l10: 5, l30: 1, del: 2 },
-      [V1_WA_SOURCE]: { total: 604, l0: 572, l10: 30, l30: 2, del: 0 },
-      'telegram.messages': { total: 192, l0: 169, l10: 22, l30: 1, del: 0 },
-      'readwise.library': { total: 60, l0: 49, l10: 10, l30: 1, del: 0 },
-      'gmail.email': { total: 246, l0: 225, l10: 19, l30: 2, del: 0 },
-      'google_drive.docs': { total: 84, l0: 69, l10: 14, l30: 1, del: 0 },
-      'dropbox.files': { total: 95, l0: 78, l10: 15, l30: 2, del: 0 },
-      'evernote.notes': { total: 61, l0: 49, l10: 11, l30: 1, del: 0 },
-      'local.files': { total: 78, l0: 63, l10: 13, l30: 2, del: 0 },
-      'archive.imports': { total: 70, l0: 58, l10: 11, l30: 1, del: 0 },
-    };
-    for (const [src, exp] of Object.entries(expectedBySource))
-      expect(perSourceLevels.get(src)).toEqual(exp);
+  archiveTest(
+    'matches exact V1_FIXTURE.md per-source-by-level counts, independent raw parity, planted cases, and vector rules',
+    (fixture) => {
+      const { v1Root, sharedWorkDir, canaries } = fixture;
+      const snap = readViaDoor(v1Root, sharedWorkDir, { carryVectors: false });
+      expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind !== 'item')).toHaveLength(4);
+      expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind === 'item')).toHaveLength(10);
+      const ruleById = new Map(snap.ownerRules.map((r) => [r.id, r]));
+      expect(ruleById.get('rule-published-folder')?.ruleInput.tier).toBe(LEVEL_PRIVATE);
+      expect(ruleById.get('rule-newsletter-domain')?.ruleInput.tier).toBe(LEVEL_PRIVATE);
+      expect(ruleById.get('rule-health-chat')?.ruleInput.tier).toBe(LEVEL_SECURE);
+      expect(ruleById.get('privacy-telegram-chat-0')?.ruleInput.tier).toBe(LEVEL_SECURE);
 
-    const rawTruth = readIndependentRawParity(snap.tierSets);
-    for (const r of all) {
-      if (r.item.status === 'deleted') continue;
-      const truth = rawTruth.get(`${r.v1SourceId}::${r.item.external_id}`);
-      expect(truth).toBeDefined();
-      expect(r.settlement.tier).toBeGreaterThanOrEqual(truth!.rawMinLevel);
-      if (truth!.rawMinLevel >= LEVEL_SECURE) expect(r.settlement.tier).not.toBe(LEVEL_PRIVATE);
-      if (truth!.hasSecretLoc || truth!.rawMinLevel === LEVEL_SECRET) {
-        expect(r.settlement.tier).toBe(LEVEL_SECRET);
-        expect(Object.keys(r.item).sort()).toEqual([
+      const people = collectPeople(snap);
+      expect(people.persons).toHaveLength(8);
+      expect(people.identities).toHaveLength(21);
+      expect(people.contactCards).toHaveLength(7);
+      expect(people.corrections).toHaveLength(3);
+      expect(people.corrections.map((c) => c.kind).sort()).toEqual(['merge', 'not_same', 'rename']);
+
+      const all: CollectedItem[] = [];
+      const bySourceAndId = new Map<string, CollectedItem>();
+      const perSourceLevels = new Map<
+        string,
+        { total: number; l0: number; l10: number; l30: number; del: number }
+      >();
+      const xFolders = new Map<string, MigratedFolder>();
+      let vectorCountOff = 0;
+
+      for (const batch of snap.batches()) {
+        expect(batch.batch.items.length).toBe(batch.settlements.length);
+        if (batch.v1_source_id === 'x.bookmarks')
+          for (const f of batch.batch.folders ?? []) xFolders.set(f.external_id, f);
+        for (let i = 0; i < batch.batch.items.length; i += 1) {
+          const item = batch.batch.items[i]!;
+          const settlement = batch.settlements[i]!;
+          expect(item.external_id).toBe(settlement.external_id);
+          const rec: CollectedItem = {
+            v1SourceId: batch.v1_source_id,
+            source: batch.source,
+            part: batch.part,
+            accountExternalId: batch.account_external_id,
+            item,
+            settlement,
+          };
+          all.push(rec);
+          bySourceAndId.set(`${batch.v1_source_id}::${item.external_id}`, rec);
+          const st = perSourceLevels.get(batch.v1_source_id) ?? {
+            total: 0,
+            l0: 0,
+            l10: 0,
+            l30: 0,
+            del: 0,
+          };
+          st.total += 1;
+          if (item.status === 'deleted') st.del += 1;
+          else if (settlement.tier === LEVEL_PRIVATE) st.l0 += 1;
+          else if (settlement.tier === LEVEL_SECURE) st.l10 += 1;
+          else if (settlement.tier === LEVEL_SECRET) st.l30 += 1;
+          perSourceLevels.set(batch.v1_source_id, st);
+          for (const ch of settlement.chunks) if (ch.embedding !== null) vectorCountOff += 1;
+        }
+      }
+      expect(vectorCountOff).toBe(0);
+      expect(all).toHaveLength(1875);
+
+      const expectedBySource: Record<
+        string,
+        { total: number; l0: number; l10: number; l30: number; del: number }
+      > = {
+        'x.bookmarks': { total: 385, l0: 377, l10: 5, l30: 1, del: 2 },
+        [V1_WA_SOURCE]: { total: 604, l0: 572, l10: 30, l30: 2, del: 0 },
+        'telegram.messages': { total: 192, l0: 169, l10: 22, l30: 1, del: 0 },
+        'readwise.library': { total: 60, l0: 49, l10: 10, l30: 1, del: 0 },
+        'gmail.email': { total: 246, l0: 225, l10: 19, l30: 2, del: 0 },
+        'google_drive.docs': { total: 84, l0: 69, l10: 14, l30: 1, del: 0 },
+        'dropbox.files': { total: 95, l0: 78, l10: 15, l30: 2, del: 0 },
+        'evernote.notes': { total: 61, l0: 49, l10: 11, l30: 1, del: 0 },
+        'local.files': { total: 78, l0: 63, l10: 13, l30: 2, del: 0 },
+        'archive.imports': { total: 70, l0: 58, l10: 11, l30: 1, del: 0 },
+      };
+      for (const [src, exp] of Object.entries(expectedBySource))
+        expect(perSourceLevels.get(src)).toEqual(exp);
+
+      const rawTruth = readIndependentRawParity(snap.tierSets);
+      for (const r of all) {
+        if (r.item.status === 'deleted') continue;
+        const truth = rawTruth.get(`${r.v1SourceId}::${r.item.external_id}`);
+        expect(truth).toBeDefined();
+        expect(r.settlement.tier).toBeGreaterThanOrEqual(truth!.rawMinLevel);
+        if (truth!.rawMinLevel >= LEVEL_SECURE) expect(r.settlement.tier).not.toBe(LEVEL_PRIVATE);
+        if (truth!.hasSecretLoc || truth!.rawMinLevel === LEVEL_SECRET) {
+          expect(r.settlement.tier).toBe(LEVEL_SECRET);
+          expect(Object.keys(r.item).sort()).toEqual([
+            'authored_at',
+            'external_id',
+            'part',
+            'saved_at',
+          ]);
+          expect(r.settlement.chunks).toHaveLength(0);
+        }
+      }
+
+      for (const spec of V1_SOURCE_TABLE) {
+        const get = (id: string) => bySourceAndId.get(`${spec.v1SourceId}::${id}`)!;
+        const dual = get('case-dual-store');
+        expect(dual.settlement.tier).toBe(LEVEL_SECURE);
+        expect(dual.item.body_text).toContain('Present in both stores');
+        expect(get('case-short-low').settlement.tier).toBe(LEVEL_PRIVATE);
+        expect(get('case-long-excerpt-zero').settlement.tier).toBe(LEVEL_SECURE);
+        expect(get('case-long-excerpt-zero').settlement.rejudge_pending).toBe(true);
+        expect(get('case-long-excerpt-partial').settlement.tier).toBe(LEVEL_SECURE);
+        expect(get('case-long-excerpt-partial').settlement.rejudge_pending).toBe(true);
+        expect(get('case-long-owner-rule').settlement.tier).toBe(LEVEL_PRIVATE);
+        expect(get('case-long-owner-rule').settlement.tier_source).toBe('owner_rule');
+        expect(get('case-long-manual').settlement.tier).toBe(LEVEL_PRIVATE);
+        expect(get('case-long-manual').settlement.tier_source).toBe('manual');
+        expect(get('case-long-full-windows').settlement.tier).toBe(LEVEL_PRIVATE);
+        expect(get('case-secure-settled').settlement.tier).toBe(LEVEL_SECURE);
+        expect(get('case-secure-pending').settlement.tier).toBe(LEVEL_SECURE);
+        expect(get('case-secure-pending').settlement.tier_source).toBe('pending');
+        expect(get('case-secret-1').settlement.tier).toBe(LEVEL_SECRET);
+        expect(Object.keys(get('case-secret-1').item).sort()).toEqual([
           'authored_at',
           'external_id',
           'part',
           'saved_at',
         ]);
-        expect(r.settlement.chunks).toHaveLength(0);
       }
-    }
 
-    for (const spec of V1_SOURCE_TABLE) {
-      const get = (id: string) => bySourceAndId.get(`${spec.v1SourceId}::${id}`)!;
-      const dual = get('case-dual-store');
-      expect(dual.settlement.tier).toBe(LEVEL_SECURE);
-      expect(dual.item.body_text).toContain('Present in both stores');
-      expect(get('case-short-low').settlement.tier).toBe(LEVEL_PRIVATE);
-      expect(get('case-long-excerpt-zero').settlement.tier).toBe(LEVEL_SECURE);
-      expect(get('case-long-excerpt-zero').settlement.rejudge_pending).toBe(true);
-      expect(get('case-long-excerpt-partial').settlement.tier).toBe(LEVEL_SECURE);
-      expect(get('case-long-excerpt-partial').settlement.rejudge_pending).toBe(true);
-      expect(get('case-long-owner-rule').settlement.tier).toBe(LEVEL_PRIVATE);
-      expect(get('case-long-owner-rule').settlement.tier_source).toBe('owner_rule');
-      expect(get('case-long-manual').settlement.tier).toBe(LEVEL_PRIVATE);
-      expect(get('case-long-manual').settlement.tier_source).toBe('manual');
-      expect(get('case-long-full-windows').settlement.tier).toBe(LEVEL_PRIVATE);
-      expect(get('case-secure-settled').settlement.tier).toBe(LEVEL_SECURE);
-      expect(get('case-secure-pending').settlement.tier).toBe(LEVEL_SECURE);
-      expect(get('case-secure-pending').settlement.tier_source).toBe('pending');
-      expect(get('case-secret-1').settlement.tier).toBe(LEVEL_SECRET);
-      expect(Object.keys(get('case-secret-1').item).sort()).toEqual([
-        'authored_at',
-        'external_id',
-        'part',
-        'saved_at',
+      expect(canaries).toHaveLength(10);
+      for (const c of canaries) {
+        const rec = bySourceAndId.get(`${c.source}::${c.provider_item_id}`)!;
+        expect(rec.settlement.tier).toBe(c.level);
+        if (c.level === LEVEL_SECRET) expect(rec.item.body_text).toBeUndefined();
+        else expect(rec.item.body_text).toContain(c.token);
+      }
+      expect(bySourceAndId.get('x.bookmarks::700000000000000000')?.item.status).toBe('deleted');
+      expect(bySourceAndId.get('x.bookmarks::800000000000000000')?.item.saved_at_estimated).toBe(
+        true,
+      );
+      expect(bySourceAndId.get('x.bookmarks::910000000000000001')?.item.saved_at_estimated).toBe(
+        false,
+      );
+      expect(xFolders.get('x-folder:xf-101')?.name).toBe('Systems Reading');
+      expect(bySourceAndId.get(`${V1_WA_SOURCE}::wa-dm-voice`)?.item.body_text).toContain(
+        'cedar samples',
+      );
+      expect(bySourceAndId.get('telegram.messages::tg-voice-1')?.item.body_text).toContain(
+        '1180 degrees',
+      );
+      expect(bySourceAndId.get('dropbox.files::photo-kayak')?.item.body_text).toContain(
+        'red kayak',
+      );
+      expect(bySourceAndId.get('dropbox.files::photo-kayak')?.settlement.tier).toBe(LEVEL_PRIVATE);
+      expect(bySourceAndId.get('dropbox.files::photo-receipt')?.item.body_text).toContain('HW-209');
+      expect(bySourceAndId.get('dropbox.files::photo-receipt')?.settlement.tier).toBe(
+        LEVEL_PRIVATE,
+      );
+      expect(bySourceAndId.get('dropbox.files::photo-lab')?.settlement.tier).toBe(LEVEL_SECURE);
+      expect(bySourceAndId.get('local.files::lf-scan-pdf')?.item.body_text).toContain('640.00');
+      expect(bySourceAndId.get('local.files::lf-unreadable-bin')?.settlement.extract_error).toBe(
+        'unsupported_binary_format',
+      );
+
+      const countVecs = (opts: ReadV1Options) =>
+        [...readViaDoor(v1Root, sharedWorkDir, opts).batches()]
+          .flatMap((b) => b.settlements.flatMap((s) => s.chunks))
+          .filter((c) => c.embedding !== null).length;
+      expect(countVecs({ carryVectors: true })).toBe(0);
+      expect(
+        countVecs({ carryVectors: true, compatibleEmbeddingModels: new Set(['other-embed']) }),
+      ).toBe(0);
+      expect(
+        countVecs({
+          carryVectors: true,
+          compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
+        }),
+      ).toBe(1859);
+    },
+  );
+
+  archiveTest(
+    'archived failed_terminal extraction settles as failed and preserves corrupt_pdf',
+    (fixture) => {
+      const { dir, sharedWorkDir } = fixture;
+      const root = join(dir, 'archived-terminal-extraction');
+      mkdirSync(root);
+      createAuditEdgeCaseRoot(root);
+      const settlement = [...readViaDoor(root, sharedWorkDir).batches()]
+        .flatMap(({ settlements }) => settlements)
+        .find(({ external_id }) => external_id === 'v1-ext-fail');
+      expect(settlement && [settlement.extract_status, settlement.extract_error]).toEqual([
+        'failed',
+        'corrupt_pdf',
       ]);
-    }
-
-    expect(canaries).toHaveLength(10);
-    for (const c of canaries) {
-      const rec = bySourceAndId.get(`${c.source}::${c.provider_item_id}`)!;
-      expect(rec.settlement.tier).toBe(c.level);
-      if (c.level === LEVEL_SECRET) expect(rec.item.body_text).toBeUndefined();
-      else expect(rec.item.body_text).toContain(c.token);
-    }
-    expect(bySourceAndId.get('x.bookmarks::700000000000000000')?.item.status).toBe('deleted');
-    expect(bySourceAndId.get('x.bookmarks::800000000000000000')?.item.saved_at_estimated).toBe(
-      true,
-    );
-    expect(bySourceAndId.get('x.bookmarks::910000000000000001')?.item.saved_at_estimated).toBe(
-      false,
-    );
-    expect(xFolders.get('x-folder:xf-101')?.name).toBe('Systems Reading');
-    expect(bySourceAndId.get(`${V1_WA_SOURCE}::wa-dm-voice`)?.item.body_text).toContain(
-      'cedar samples',
-    );
-    expect(bySourceAndId.get('telegram.messages::tg-voice-1')?.item.body_text).toContain(
-      '1180 degrees',
-    );
-    expect(bySourceAndId.get('dropbox.files::photo-kayak')?.item.body_text).toContain('red kayak');
-    expect(bySourceAndId.get('dropbox.files::photo-kayak')?.settlement.tier).toBe(LEVEL_PRIVATE);
-    expect(bySourceAndId.get('dropbox.files::photo-receipt')?.item.body_text).toContain('HW-209');
-    expect(bySourceAndId.get('dropbox.files::photo-receipt')?.settlement.tier).toBe(LEVEL_PRIVATE);
-    expect(bySourceAndId.get('dropbox.files::photo-lab')?.settlement.tier).toBe(LEVEL_SECURE);
-    expect(bySourceAndId.get('local.files::lf-scan-pdf')?.item.body_text).toContain('640.00');
-    expect(bySourceAndId.get('local.files::lf-unreadable-bin')?.settlement.extract_error).toBe(
-      'unsupported_binary_format',
-    );
-
-    const countVecs = (opts: ReadV1Options) =>
-      [...readViaDoor(v1Root, sharedWorkDir, opts).batches()]
-        .flatMap((b) => b.settlements.flatMap((s) => s.chunks))
-        .filter((c) => c.embedding !== null).length;
-    expect(countVecs({ carryVectors: true })).toBe(0);
-    expect(
-      countVecs({ carryVectors: true, compatibleEmbeddingModels: new Set(['other-embed']) }),
-    ).toBe(0);
-    expect(
-      countVecs({ carryVectors: true, compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]) }),
-    ).toBe(1859);
-  });
-
-  archiveTest('archived failed_terminal extraction settles as failed and preserves corrupt_pdf', (fixture) => {
-    const { dir, sharedWorkDir } = fixture;
-    const root = join(dir, 'archived-terminal-extraction');
-    mkdirSync(root);
-    createAuditEdgeCaseRoot(root);
-    const settlement = [...readViaDoor(root, sharedWorkDir).batches()]
-      .flatMap(({ settlements }) => settlements)
-      .find(({ external_id }) => external_id === 'v1-ext-fail');
-    expect(settlement && [settlement.extract_status, settlement.extract_error]).toEqual([
-      'failed',
-      'corrupt_pdf',
-    ]);
-  });
+    },
+  );
 
   archiveTest('first-audit regressions on synthetic v1 schemas and edge cases', (fixture) => {
     const { dir, sharedWorkDir } = fixture;
@@ -1524,301 +1554,321 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     const linuxCfg = join(linuxHome, '.config', 'olympus');
     mkdirSync(linuxData, { recursive: true });
     plantSettingsCopy(linuxCfg, 'tier-rules.json', {
-      rules: [{ id: 'linux-rule', strength: 'prior', tier: V1_TIERS.mid, match: { source: 'gmail' } }],
+      rules: [
+        { id: 'linux-rule', strength: 'prior', tier: V1_TIERS.mid, match: { source: 'gmail' } },
+      ],
     });
     expect(readViaDoor(linuxData, sharedWorkDir).ownerRules.map((r) => r.id)).toEqual([
       'linux-rule',
     ]);
   });
 
-  archiveTest('Named Fix 2: createV1Reader honors merged Limits.PUSH_BATCH_MAX_ITEMS with zero fallback to defaults', (fixture) => {
-    const { v1Root, sharedWorkDir, defaultV2Dir } = fixture;
-    const customLimits = { ...DEFAULT_LIMITS, PUSH_BATCH_MAX_ITEMS: 7 };
-    const reader = createV1Reader({
-      limits: customLimits,
-      v1Roots: [v1Root],
-      workDir: sharedWorkDir,
-      v2DataDir: defaultV2Dir,
-      ownerConfigDir: null,
-    });
-    const batches = [...reader.readSourceBatches(v1Root, { v1Sources: ['local.files'] })];
-    expect(batches.length).toBeGreaterThan(1);
-    for (const b of batches.slice(0, -1)) {
-      expect(b.batch.items).toHaveLength(7);
-      expect(b.batch.done).toBe(false);
-    }
-    expect(batches[batches.length - 1]!.batch.done).toBe(true);
-    expect(batches.reduce((n, b) => n + b.batch.items.length, 0)).toBe(78);
-  });
-
-  archiveTest('Wall 1: source-settings chat-floors.json and privacy.json are yielded as rules and enforce floors', (fixture) => {
-    const { dir, v1Root, sharedWorkDir } = fixture;
-    const copyRoot = join(dir, 'wall1-chat-floors');
-    cpSync(v1Root, copyRoot, { recursive: true });
-    plantSettingsCopy(join(copyRoot, 'olympus-config'), 'chat-floors.json', {
-      floors: [{ source: 'telegram', chat: 'tg-chat-zoe', tier: V1_TIERS.mid }],
-    });
-    const snap = readViaDoor(copyRoot, sharedWorkDir, { v1Sources: ['telegram.messages'] });
-    expect(
-      snap.ownerRules.some(
-        (r) =>
-          r.place === 'source_scope_rule' &&
-          r.ruleInput.target_id === 'tg-chat-zoe' &&
-          r.ruleInput.tier === LEVEL_SECURE,
-      ),
-    ).toBe(true);
-    const zoe = [...snap.batches()]
-      .flatMap((b) => b.settlements)
-      .find((s) => s.external_id === 'tg-zoe-latest');
-    expect(zoe?.tier).toBe(LEVEL_SECURE);
-    expect(zoe?.rejudge_pending).toBe(false);
-    expect(zoe?.tier_source).toBe('owner_rule');
-  });
-
-  archiveTest('names-only: files known by name only cross with no body, folder sync_mode=names_only, and zero extract work', (fixture) => {
-    const { dir, sharedWorkDir } = fixture;
-    const root = join(dir, 'names-only-root');
-    const dbStores = join(root, 'sources', 'dropbox.files', '1', 'stores');
-    const intDb = join(dbStores, `${V1_DOMAINS.internal}.sqlite`);
-    const ldgDb = join(dbStores, `${V1_DOMAINS.internal}.tier-ledger.sqlite`);
-
-    // 1. Explicit metadata_only folder in file-source-scopes.json
-    const scopedFile = storeItemAndChunk({
-      pk: 1,
-      provider: 'dropbox',
-      account: 'acct-1',
-      conv: 'dropbox-files',
-      id: 'db-names-scoped',
-      title: 'archive-2021.zip',
-      locator: '/Archive/archive-2021.zip',
-      body: '',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-      mime: 'application/zip',
-      folderKeys: ['/Archive'],
-      labels: [],
-    });
-    // 2. Implicit metadata-only file (content_read = 0, no chunks, no failed extraction job)
-    const implicitFile = storeItemAndChunk({
-      pk: 2,
-      provider: 'dropbox',
-      account: 'acct-1',
-      conv: 'dropbox-files',
-      id: 'db-names-implicit',
-      title: 'raw-video.mov',
-      locator: '/Media/raw-video.mov',
-      body: '',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-      mime: 'video/quicktime',
-      folderKeys: ['/Media'],
-      labels: [],
-      bytesAvailable: 0,
-    });
-    // 3. Normal full-text file in an ingest folder
-    const fullFile = storeItemAndChunk({
-      pk: 3,
-      provider: 'dropbox',
-      account: 'acct-1',
-      conv: 'dropbox-files',
-      id: 'db-full-doc',
-      title: 'notes.txt',
-      locator: '/Docs/notes.txt',
-      body: 'Full body text of notes.',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-      mime: 'text/plain',
-      folderKeys: ['/Docs'],
-      labels: [],
-    });
-    writeV1Store(intDb, {
-      sync_runs: [...scopedFile.sync_runs, ...implicitFile.sync_runs, ...fullFile.sync_runs],
-      items: [...scopedFile.items, ...implicitFile.items, ...fullFile.items],
-      chunks: [...scopedFile.chunks, ...implicitFile.chunks, ...fullFile.chunks],
-    });
-    writeV1Ledger(ldgDb, {
-      tier_items: [
-        {
-          provider: 'dropbox',
-          account_scope: 'acct-1',
-          conversation_key: 'dropbox-files',
-          provider_item_id: 'db-names-scoped',
-          family: 'file',
-          metadata_tier: V1_TIERS.low,
-          content_tier: V1_TIERS.low,
-          content_read: 0,
-          decided_by: 'sniffer',
-          reasons_json: '[]',
-          engine_version: 'fixture',
-          map_revision: 'fixture',
-          decided_at: TS,
-        },
-        {
-          provider: 'dropbox',
-          account_scope: 'acct-1',
-          conversation_key: 'dropbox-files',
-          provider_item_id: 'db-names-implicit',
-          family: 'file',
-          metadata_tier: V1_TIERS.low,
-          content_tier: V1_TIERS.low,
-          content_read: 0,
-          decided_by: 'sniffer',
-          reasons_json: '[]',
-          engine_version: 'fixture',
-          map_revision: 'fixture',
-          decided_at: TS,
-        },
-        {
-          provider: 'dropbox',
-          account_scope: 'acct-1',
-          conversation_key: 'dropbox-files',
-          provider_item_id: 'db-full-doc',
-          family: 'file',
-          metadata_tier: V1_TIERS.low,
-          content_tier: V1_TIERS.low,
-          content_read: 1,
-          decided_by: 'sniffer',
-          reasons_json: '[]',
-          engine_version: 'fixture',
-          map_revision: 'fixture',
-          decided_at: TS,
-        },
-      ],
-    });
-    plantSettingsCopy(join(root, 'olympus-config'), 'file-source-scopes.json', {
-      approvals: [
-        fileScopeApproval('dropbox.files', [
-          { key: '/Archive', state: 'metadata_only' },
-          { key: '/Docs', state: 'ingest' },
-        ]),
-      ],
-    });
-
-    const batches = [...readViaDoor(root, sharedWorkDir).batches()];
-    const foldersById = new Map(
-      batches.flatMap((b) => b.batch.folders ?? []).map((f) => [f.external_id, f]),
-    );
-    const itemsById = new Map(
-      batches.flatMap((b) =>
-        b.batch.items.map((item, idx) => [item.external_id, { item, settle: b.settlements[idx]! }]),
-      ),
-    );
-
-    expect(foldersById.get('/Archive')?.sync_mode).toBe('names_only');
-    expect(foldersById.get('/Media')?.sync_mode).toBeUndefined();
-    expect(foldersById.get('/Docs')?.sync_mode).toBe('full');
-
-    for (const id of ['db-names-scoped', 'db-names-implicit'] as const) {
-      const { item, settle } = itemsById.get(id)!;
-      expect(item.body_text).toBeNull();
-      expect(item.attachment_ref).toBeUndefined();
-      expect(settle.chunks).toEqual([]);
-      expect(settle.extract_status).toBe('skipped');
-      expect(settle.extract_error).toBeNull();
-      expect(settle.tier).toBe(LEVEL_PRIVATE);
-      expect(settle.rejudge_pending).toBe(false);
-    }
-
-    const full = itemsById.get('db-full-doc')!;
-    expect(full.item.body_text).toBe('Full body text of notes.');
-    expect(full.settle.extract_status).toBe('ready');
-    expect(full.settle.chunks).toHaveLength(1);
-  });
-
-  archiveTest('work-folder safety: refuses non-owner-only permissions, root overlap, and insufficient free space', (fixture) => {
-    const { dir, v1Root, sharedWorkDir, defaultV2Dir } = fixture;
-    const looseWork = join(dir, 'loose-work');
-    mkdirSync(looseWork, { mode: 0o755 });
-    chmodSync(looseWork, 0o755);
-    expect(() =>
-      createV1Reader({
-        limits: DEFAULT_LIMITS,
+  archiveTest(
+    'Named Fix 2: createV1Reader honors merged Limits.PUSH_BATCH_MAX_ITEMS with zero fallback to defaults',
+    (fixture) => {
+      const { v1Root, sharedWorkDir, defaultV2Dir } = fixture;
+      const customLimits = { ...DEFAULT_LIMITS, PUSH_BATCH_MAX_ITEMS: 7 };
+      const reader = createV1Reader({
+        limits: customLimits,
         v1Roots: [v1Root],
-        workDir: looseWork,
+        workDir: sharedWorkDir,
         v2DataDir: defaultV2Dir,
         ownerConfigDir: null,
-      }),
-    ).toThrow(/owner_only/);
+      });
+      const batches = [...reader.readSourceBatches(v1Root, { v1Sources: ['local.files'] })];
+      expect(batches.length).toBeGreaterThan(1);
+      for (const b of batches.slice(0, -1)) {
+        expect(b.batch.items).toHaveLength(7);
+        expect(b.batch.done).toBe(false);
+      }
+      expect(batches[batches.length - 1]!.batch.done).toBe(true);
+      expect(batches.reduce((n, b) => n + b.batch.items.length, 0)).toBe(78);
+    },
+  );
 
-    const subRoot = join(dir, 'work-overlap-v1');
-    const insideV1 = join(subRoot, 'nested-work');
-    mkdirSync(insideV1, { recursive: true, mode: 0o700 });
-    chmodSync(insideV1, 0o700);
-    expect(() =>
-      createV1Reader({
-        limits: DEFAULT_LIMITS,
-        v1Roots: [subRoot],
-        workDir: insideV1,
-        v2DataDir: defaultV2Dir,
-        ownerConfigDir: null,
-      }),
-    ).toThrow(/overlaps_v1_root/);
+  archiveTest(
+    'Wall 1: source-settings chat-floors.json and privacy.json are yielded as rules and enforce floors',
+    (fixture) => {
+      const { dir, v1Root, sharedWorkDir } = fixture;
+      const copyRoot = join(dir, 'wall1-chat-floors');
+      cpSync(v1Root, copyRoot, { recursive: true });
+      plantSettingsCopy(join(copyRoot, 'olympus-config'), 'chat-floors.json', {
+        floors: [{ source: 'telegram', chat: 'tg-chat-zoe', tier: V1_TIERS.mid }],
+      });
+      const snap = readViaDoor(copyRoot, sharedWorkDir, { v1Sources: ['telegram.messages'] });
+      expect(
+        snap.ownerRules.some(
+          (r) =>
+            r.place === 'source_scope_rule' &&
+            r.ruleInput.target_id === 'tg-chat-zoe' &&
+            r.ruleInput.tier === LEVEL_SECURE,
+        ),
+      ).toBe(true);
+      const zoe = [...snap.batches()]
+        .flatMap((b) => b.settlements)
+        .find((s) => s.external_id === 'tg-zoe-latest');
+      expect(zoe?.tier).toBe(LEVEL_SECURE);
+      expect(zoe?.rejudge_pending).toBe(false);
+      expect(zoe?.tier_source).toBe('owner_rule');
+    },
+  );
 
-    const sparseRoot = join(dir, 'sparse-wal-root');
-    const sparseDb = join(sparseRoot, 'sources', 'local.files', '1', 'stores', 'internal.sqlite');
-    const s1 = storeItemAndChunk({
-      pk: 1,
-      provider: 'local_files',
-      account: 'acct-1',
-      conv: 'c-sparse',
-      id: 'sparse-1',
-      title: 'sparse.txt',
-      locator: '/sparse.txt',
-      body: 'initial',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-    });
-    const s2 = storeItemAndChunk({
-      pk: 2,
-      provider: 'local_files',
-      account: 'acct-1',
-      conv: 'c-sparse',
-      id: 'sparse-2',
-      title: 'sparse2.txt',
-      locator: '/sparse2.txt',
-      body: 'pending',
-      trust: V1_TRUST[V1_DOMAINS.internal],
-    });
-    const walFiles = writeV1WalSnapshot(
-      sparseDb,
-      { sync_runs: s1.sync_runs, items: s1.items, chunks: s1.chunks },
-      { sync_runs: s2.sync_runs, items: s2.items, chunks: s2.chunks },
-    );
-    const impossibleBytes = 1_000_000_000_000_000; // number-ok: 1 PB sparse WAL size
-    truncateSync(walFiles.walPath, impossibleBytes);
-    const expectedNeeded = statSync(walFiles.dbPath).size + statSync(walFiles.walPath).size;
-    expect(() => [...readViaDoor(sparseRoot, sharedWorkDir).batches()]).toThrow(
-      new RegExp(`v1_stage_insufficient_space.*${expectedNeeded}`),
-    );
-  });
+  archiveTest(
+    'names-only: files known by name only cross with no body, folder sync_mode=names_only, and zero extract work',
+    (fixture) => {
+      const { dir, sharedWorkDir } = fixture;
+      const root = join(dir, 'names-only-root');
+      const dbStores = join(root, 'sources', 'dropbox.files', '1', 'stores');
+      const intDb = join(dbStores, `${V1_DOMAINS.internal}.sqlite`);
+      const ldgDb = join(dbStores, `${V1_DOMAINS.internal}.tier-ledger.sqlite`);
 
-  archiveTest('Amendment 27 by-names cleanup: refuses and preserves a planted note inside a staged leaf', (fixture) => {
-    const { dir, v1Root, defaultV2Dir } = fixture;
-    const noteWork = makeWorkDir(dir, 'owned-dir-leaf-stranger');
-    const firstReader = createV1Reader({
-      limits: DEFAULT_LIMITS,
-      v1Roots: [v1Root],
-      workDir: noteWork,
-      v2DataDir: defaultV2Dir,
-      ownerConfigDir: null,
-    });
-    expect(
-      firstReader.readDataRoot(v1Root, { v1Sources: ['local.files'] }).roots.length,
-    ).toBeGreaterThan(0);
-    const stageDir = join(noteWork, 'olympus-v1-stage');
-    const tagBytes = readFileSync(join(stageDir, 'CACHEDIR.TAG'));
-    const fakeLeaf = join(stageDir, `v1stage-${'a'.repeat(32)}`);
-    mkdirSync(fakeLeaf, { mode: 0o700 });
-    writeFileSync(join(fakeLeaf, 'CACHEDIR.TAG'), tagBytes, { mode: 0o600 });
-    const plantedNote = join(fakeLeaf, 'caller-note.txt');
-    writeFileSync(plantedNote, 'do-not-delete', { mode: 0o600 });
+      // 1. Explicit metadata_only folder in file-source-scopes.json
+      const scopedFile = storeItemAndChunk({
+        pk: 1,
+        provider: 'dropbox',
+        account: 'acct-1',
+        conv: 'dropbox-files',
+        id: 'db-names-scoped',
+        title: 'archive-2021.zip',
+        locator: '/Archive/archive-2021.zip',
+        body: '',
+        trust: V1_TRUST[V1_DOMAINS.internal],
+        mime: 'application/zip',
+        folderKeys: ['/Archive'],
+        labels: [],
+      });
+      // 2. Implicit metadata-only file (content_read = 0, no chunks, no failed extraction job)
+      const implicitFile = storeItemAndChunk({
+        pk: 2,
+        provider: 'dropbox',
+        account: 'acct-1',
+        conv: 'dropbox-files',
+        id: 'db-names-implicit',
+        title: 'raw-video.mov',
+        locator: '/Media/raw-video.mov',
+        body: '',
+        trust: V1_TRUST[V1_DOMAINS.internal],
+        mime: 'video/quicktime',
+        folderKeys: ['/Media'],
+        labels: [],
+        bytesAvailable: 0,
+      });
+      // 3. Normal full-text file in an ingest folder
+      const fullFile = storeItemAndChunk({
+        pk: 3,
+        provider: 'dropbox',
+        account: 'acct-1',
+        conv: 'dropbox-files',
+        id: 'db-full-doc',
+        title: 'notes.txt',
+        locator: '/Docs/notes.txt',
+        body: 'Full body text of notes.',
+        trust: V1_TRUST[V1_DOMAINS.internal],
+        mime: 'text/plain',
+        folderKeys: ['/Docs'],
+        labels: [],
+      });
+      writeV1Store(intDb, {
+        sync_runs: [...scopedFile.sync_runs, ...implicitFile.sync_runs, ...fullFile.sync_runs],
+        items: [...scopedFile.items, ...implicitFile.items, ...fullFile.items],
+        chunks: [...scopedFile.chunks, ...implicitFile.chunks, ...fullFile.chunks],
+      });
+      writeV1Ledger(ldgDb, {
+        tier_items: [
+          {
+            provider: 'dropbox',
+            account_scope: 'acct-1',
+            conversation_key: 'dropbox-files',
+            provider_item_id: 'db-names-scoped',
+            family: 'file',
+            metadata_tier: V1_TIERS.low,
+            content_tier: V1_TIERS.low,
+            content_read: 0,
+            decided_by: 'sniffer',
+            reasons_json: '[]',
+            engine_version: 'fixture',
+            map_revision: 'fixture',
+            decided_at: TS,
+          },
+          {
+            provider: 'dropbox',
+            account_scope: 'acct-1',
+            conversation_key: 'dropbox-files',
+            provider_item_id: 'db-names-implicit',
+            family: 'file',
+            metadata_tier: V1_TIERS.low,
+            content_tier: V1_TIERS.low,
+            content_read: 0,
+            decided_by: 'sniffer',
+            reasons_json: '[]',
+            engine_version: 'fixture',
+            map_revision: 'fixture',
+            decided_at: TS,
+          },
+          {
+            provider: 'dropbox',
+            account_scope: 'acct-1',
+            conversation_key: 'dropbox-files',
+            provider_item_id: 'db-full-doc',
+            family: 'file',
+            metadata_tier: V1_TIERS.low,
+            content_tier: V1_TIERS.low,
+            content_read: 1,
+            decided_by: 'sniffer',
+            reasons_json: '[]',
+            engine_version: 'fixture',
+            map_revision: 'fixture',
+            decided_at: TS,
+          },
+        ],
+      });
+      plantSettingsCopy(join(root, 'olympus-config'), 'file-source-scopes.json', {
+        approvals: [
+          fileScopeApproval('dropbox.files', [
+            { key: '/Archive', state: 'metadata_only' },
+            { key: '/Docs', state: 'ingest' },
+          ]),
+        ],
+      });
 
-    expect(() =>
-      createV1Reader({
+      const batches = [...readViaDoor(root, sharedWorkDir).batches()];
+      const foldersById = new Map(
+        batches.flatMap((b) => b.batch.folders ?? []).map((f) => [f.external_id, f]),
+      );
+      const itemsById = new Map(
+        batches.flatMap((b) =>
+          b.batch.items.map((item, idx) => [
+            item.external_id,
+            { item, settle: b.settlements[idx]! },
+          ]),
+        ),
+      );
+
+      expect(foldersById.get('/Archive')?.sync_mode).toBe('names_only');
+      expect(foldersById.get('/Media')?.sync_mode).toBeUndefined();
+      expect(foldersById.get('/Docs')?.sync_mode).toBe('full');
+
+      for (const id of ['db-names-scoped', 'db-names-implicit'] as const) {
+        const { item, settle } = itemsById.get(id)!;
+        expect(item.body_text).toBeNull();
+        expect(item.attachment_ref).toBeUndefined();
+        expect(settle.chunks).toEqual([]);
+        expect(settle.extract_status).toBe('skipped');
+        expect(settle.extract_error).toBeNull();
+        expect(settle.tier).toBe(LEVEL_PRIVATE);
+        expect(settle.rejudge_pending).toBe(false);
+      }
+
+      const full = itemsById.get('db-full-doc')!;
+      expect(full.item.body_text).toBe('Full body text of notes.');
+      expect(full.settle.extract_status).toBe('ready');
+      expect(full.settle.chunks).toHaveLength(1);
+    },
+  );
+
+  archiveTest(
+    'work-folder safety: refuses non-owner-only permissions, root overlap, and insufficient free space',
+    (fixture) => {
+      const { dir, v1Root, sharedWorkDir, defaultV2Dir } = fixture;
+      const looseWork = join(dir, 'loose-work');
+      mkdirSync(looseWork, { mode: 0o755 });
+      chmodSync(looseWork, 0o755);
+      expect(() =>
+        createV1Reader({
+          limits: DEFAULT_LIMITS,
+          v1Roots: [v1Root],
+          workDir: looseWork,
+          v2DataDir: defaultV2Dir,
+          ownerConfigDir: null,
+        }),
+      ).toThrow(/owner_only/);
+
+      const subRoot = join(dir, 'work-overlap-v1');
+      const insideV1 = join(subRoot, 'nested-work');
+      mkdirSync(insideV1, { recursive: true, mode: 0o700 });
+      chmodSync(insideV1, 0o700);
+      expect(() =>
+        createV1Reader({
+          limits: DEFAULT_LIMITS,
+          v1Roots: [subRoot],
+          workDir: insideV1,
+          v2DataDir: defaultV2Dir,
+          ownerConfigDir: null,
+        }),
+      ).toThrow(/overlaps_v1_root/);
+
+      const sparseRoot = join(dir, 'sparse-wal-root');
+      const sparseDb = join(sparseRoot, 'sources', 'local.files', '1', 'stores', 'internal.sqlite');
+      const s1 = storeItemAndChunk({
+        pk: 1,
+        provider: 'local_files',
+        account: 'acct-1',
+        conv: 'c-sparse',
+        id: 'sparse-1',
+        title: 'sparse.txt',
+        locator: '/sparse.txt',
+        body: 'initial',
+        trust: V1_TRUST[V1_DOMAINS.internal],
+      });
+      const s2 = storeItemAndChunk({
+        pk: 2,
+        provider: 'local_files',
+        account: 'acct-1',
+        conv: 'c-sparse',
+        id: 'sparse-2',
+        title: 'sparse2.txt',
+        locator: '/sparse2.txt',
+        body: 'pending',
+        trust: V1_TRUST[V1_DOMAINS.internal],
+      });
+      const walFiles = writeV1WalSnapshot(
+        sparseDb,
+        { sync_runs: s1.sync_runs, items: s1.items, chunks: s1.chunks },
+        { sync_runs: s2.sync_runs, items: s2.items, chunks: s2.chunks },
+      );
+      const impossibleBytes = 1_000_000_000_000_000; // number-ok: 1 PB sparse WAL size
+      truncateSync(walFiles.walPath, impossibleBytes);
+      const expectedNeeded = statSync(walFiles.dbPath).size + statSync(walFiles.walPath).size;
+      expect(() => [...readViaDoor(sparseRoot, sharedWorkDir).batches()]).toThrow(
+        new RegExp(`v1_stage_insufficient_space.*${expectedNeeded}`),
+      );
+    },
+  );
+
+  archiveTest(
+    'Amendment 27 by-names cleanup: refuses and preserves a planted note inside a staged leaf',
+    (fixture) => {
+      const { dir, v1Root, defaultV2Dir } = fixture;
+      const noteWork = makeWorkDir(dir, 'owned-dir-leaf-stranger');
+      const firstReader = createV1Reader({
         limits: DEFAULT_LIMITS,
         v1Roots: [v1Root],
         workDir: noteWork,
         v2DataDir: defaultV2Dir,
         ownerConfigDir: null,
-      }),
-    ).toThrow(/owned_dir_leaf_stranger/);
-    expect(existsSync(plantedNote)).toBe(true);
-    expect(readFileSync(plantedNote, 'utf8')).toBe('do-not-delete');
-  });
+      });
+      expect(
+        firstReader.readDataRoot(v1Root, { v1Sources: ['local.files'] }).roots.length,
+      ).toBeGreaterThan(0);
+      const stageDir = join(noteWork, 'olympus-v1-stage');
+      const tagBytes = readFileSync(join(stageDir, 'CACHEDIR.TAG'));
+      const fakeLeaf = join(stageDir, `v1stage-${'a'.repeat(32)}`);
+      mkdirSync(fakeLeaf, { mode: 0o700 });
+      writeFileSync(join(fakeLeaf, 'CACHEDIR.TAG'), tagBytes, { mode: 0o600 });
+      const plantedNote = join(fakeLeaf, 'caller-note.txt');
+      writeFileSync(plantedNote, 'do-not-delete', { mode: 0o600 });
+
+      expect(() =>
+        createV1Reader({
+          limits: DEFAULT_LIMITS,
+          v1Roots: [v1Root],
+          workDir: noteWork,
+          v2DataDir: defaultV2Dir,
+          ownerConfigDir: null,
+        }),
+      ).toThrow(/owned_dir_leaf_stranger/);
+      expect(existsSync(plantedNote)).toBe(true);
+      expect(readFileSync(plantedNote, 'utf8')).toBe('do-not-delete');
+    },
+  );
 });

@@ -265,9 +265,7 @@ function entryCounts(value: { read: number; yielded: number; noLevel: number } |
 test('Wall 6: report accounts for both a yielded rule and an entry carrying no level', () =>
   withTempDir('l8-settings-outcomes-', (dir) => {
     const { paths } = fixture(dir);
-    const privacy = plantEntries(paths.root, 'privacy.json', [
-      settingsPlaces['privacy.json'].rule,
-    ]);
+    const privacy = plantEntries(paths.root, 'privacy.json', [settingsPlaces['privacy.json'].rule]);
     const scopes = plantEntries(paths.root, 'file-source-scopes.json', [
       settingsPlaces['file-source-scopes.json'].rule,
     ]);
