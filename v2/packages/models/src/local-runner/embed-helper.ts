@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeSync } from 'node:f
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { errMsg } from '../err-msg.ts';
+import { errMsg, isObj } from '../err-msg.ts';
 import {
   parseEmbedHelperArgs,
   parseEmbedHelperConfig,
@@ -175,13 +175,11 @@ export function prepareEmbedItem(
   for (const key of Object.keys(item)) {
     if (!ALLOWED_ITEM_KEYS.has(key)) throw new Error(`Unsupported embed item field: ${key}`);
   }
-  if (item.id !== undefined && typeof item.id !== 'string') {
+  if (item.id !== undefined && typeof item.id !== 'string')
     throw new Error('Embed item id must be a string');
-  }
   const label = typeof item.id === 'string' && item.id.length > 0 ? item.id : 'unnamed';
-  if (item.text !== undefined && typeof item.text !== 'string') {
+  if (item.text !== undefined && typeof item.text !== 'string')
     throw new Error(`Embed item "${label}" text must be a string`);
-  }
   if (item.task !== 'query' && item.task !== 'document') {
     throw new Error(
       item.task === undefined
@@ -191,12 +189,10 @@ export function prepareEmbedItem(
   }
   const rawText = item.text ?? '';
   const imageBuf = readImageBytes(item, cfg.max_image_bytes);
-  if (imageBuf && !activeVision) {
+  if (imageBuf && !activeVision)
     throw new Error('Image embedding requested while vision encoder is unavailable');
-  }
-  if (rawText.length === 0 && !imageBuf) {
+  if (rawText.length === 0 && !imageBuf)
     throw new Error('Embed item requires non-empty text or an image');
-  }
   const text =
     item.task === 'query' ? prepareQueryText(rawText, cfg) : prepareDocumentText(rawText, cfg);
   return { text, imageBuf };
@@ -331,10 +327,8 @@ function main(): void {
       }
       reqId = req.id;
       const prepared = req.items.map((rawItem) => {
-        if (typeof rawItem !== 'object' || rawItem === null || Array.isArray(rawItem)) {
-          throw new Error('Embed item must be an object');
-        }
-        return prepareEmbedItem(rawItem as Record<string, unknown>, vision, cfg);
+        if (!isObj(rawItem)) throw new Error('Embed item must be an object');
+        return prepareEmbedItem(rawItem, vision, cfg);
       });
       const vectors: Float32Array[] = [];
       let outDim = 0;

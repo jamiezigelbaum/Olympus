@@ -1,7 +1,6 @@
 // models.yaml loader, owner override merger, adapter-delegated validator, and merged view.
 // Holds zero provider knowledge: every provider/job admission check is delegated to the adapter.
 
-import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +8,7 @@ import yaml from 'js-yaml';
 import { MODEL_JOBS } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
 import { readNonNegativeQuirk, readPositiveIntQuirk } from './codecs.ts';
-import { errMsg } from './err-msg.ts';
+import { errMsg, isObj } from './err-msg.ts';
 import {
   KNOWN_PROVIDERS,
   PRICING_QUIRK_KEYS,
@@ -54,25 +53,7 @@ export function getTranscribeAudioLimits(
   };
 }
 
-/** Sole embed space identity: sha256 over weights/model identity and the five prompt/input settings. */
-export function embedSpaceId(entry: MC.ModelSpec): string {
-  const q = entry.quirks;
-  const dl = q?.download;
-  const sha = isObj(dl) && typeof dl.sha256 === 'string' ? dl.sha256.trim().toLowerCase() : null;
-  const identity =
-    entry.provider === 'local'
-      ? ['local', sha]
-      : ['remote', entry.provider, entry.provider_model_id];
-  const payload = JSON.stringify([
-    identity,
-    q?.query_prefix ?? null,
-    q?.document_prefix ?? null,
-    q?.max_input_length ?? null,
-    q?.overflow_strategy ?? null,
-    q?.vision_tokens_per_image ?? null,
-  ]);
-  return createHash('sha256').update(payload).digest('hex');
-}
+export { embedSpaceId } from './local-runner/embed-config.ts';
 
 export interface JobCalibrationStatus {
   readonly status: 'calibrated' | 'uncalibrated' | 'not_applicable';
@@ -107,8 +88,6 @@ export class ModelsConfigError extends Error {
   override name = 'ModelsConfigError';
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 function fail(msg: string): never {
   throw new ModelsConfigError(msg);
 }
@@ -175,9 +154,8 @@ function validateModelEntry(
   if (typeof providerModelId !== 'string' || !providerModelId.trim())
     bad('missing non-empty provider_model_id');
   const trustKind = raw.trust_kind;
-  if (typeof trustKind !== 'string' || !(trustKind in TRUST_LABELS)) {
+  if (typeof trustKind !== 'string' || !(trustKind in TRUST_LABELS))
     bad(`invalid trust_kind "${String(trustKind)}"`);
-  }
   const checkedTrustKind = trustKind as MC.ModelTrustKind;
   const expectedLabel = TRUST_LABELS[checkedTrustKind];
   const trustLabel = raw.trust_label ?? expectedLabel;
@@ -341,9 +319,8 @@ export function buildModelsRegistry(
       continue;
     }
     const s = e.status;
-    if (s !== 'calibrated' && s !== 'uncalibrated' && s !== 'not_applicable') {
+    if (s !== 'calibrated' && s !== 'uncalibrated' && s !== 'not_applicable')
       fail(`job_calibration.${job}: invalid status "${String(s)}"`);
-    }
     jobCalibration[job] = {
       status: s,
       ...(typeof e.calibration_set === 'string' ? { calibration_set: e.calibration_set } : {}),

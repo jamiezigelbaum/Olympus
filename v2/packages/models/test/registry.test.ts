@@ -45,6 +45,15 @@ models:
       photo_margin_low: 0.025
     quirks:
       runner: embed-stdio
+      query_prefix: "query: "
+      document_prefix: "document: "
+      overflow_strategy: chunk_and_average
+      vision_tokens_per_image: 140
+      download:
+        name: fixture-embed.litertlm
+        url: "https://example.test/fixture-embed.litertlm"
+        bytes: 1
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 jobs:
   sort: [tinfoil-main]
   answer: [tinfoil-main]
@@ -342,5 +351,22 @@ jobs: { answer: [tf-dec] }
     expect(() => parseModelsYaml('models: [unclosed')).toThrow(
       /Failed to parse default models\.yaml/,
     );
+  });
+
+  test('refuses embed entries missing any effective space setting by name', () => {
+    for (const [field, snippet] of [
+      [
+        'download.sha256',
+        'sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+      ],
+      ['query_prefix', 'query_prefix: "query: "'],
+      ['document_prefix', 'document_prefix: "document: "'],
+      ['overflow_strategy', 'overflow_strategy: chunk_and_average'],
+      ['vision_tokens_per_image', 'vision_tokens_per_image: 140'],
+    ] as const) {
+      expect(() => parseModelsYaml(MINIMAL_VALID_YAML.replace(snippet, '# removed'))).toThrow(
+        new RegExp(`local-embed.*${field.replace('.', '\\.')}`),
+      );
+    }
   });
 });

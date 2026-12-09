@@ -58,7 +58,17 @@ models:
     capabilities: { image_embed: true }
     calibration_set: test-v1
     calibrated_thresholds: { relevance_bar: 0.73, photo_margin_high: 0.04, photo_margin_low: 0.025 }
-    quirks: { runner: embed-stdio }
+    quirks:
+      runner: embed-stdio
+      query_prefix: "query: "
+      document_prefix: "document: "
+      overflow_strategy: chunk_and_average
+      vision_tokens_per_image: 140
+      download:
+        name: fixture-embed.litertlm
+        url: "https://example.test/fixture-embed.litertlm"
+        bytes: 1
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 jobs:
   sort: [tinfoil-primary, venice-backup]
   answer: [tinfoil-primary, venice-backup]
