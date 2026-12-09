@@ -95,8 +95,6 @@ export interface VerbsDeps {
   readonly freshness?: Pick<Queue, 'requestFreshness'>;
   /** Optional Analyst system prompt override for `answer`. */
   readonly answerSystemPrompt?: string;
-  /** Active vector index version for `search` and `answer` retrieval. */
-  readonly activeIndexVersion?: string | (() => string | undefined);
   /** Optional injectable clock (epoch ms) for deterministic `call_id` TTL handling; defaults to Date.now. */
   readonly nowMs?: () => number;
 }

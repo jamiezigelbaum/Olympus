@@ -336,6 +336,21 @@ export interface Store {
   }): Promise<readonly OwnerRule[]>;
 
   // Derived queue "next work" reads and failure tracking (Plan 3.2, R9)
+  /**
+   * The active index version (chunker and embedding model) is a fact the store holds
+   * (L0 Amendment 25). One write changes it; nothing else names it.
+   * - `setActiveIndexVersion` writes the version and marks what the embed stage owes for it, in
+   *   one transaction. It is the only statement in the store that walks items for the embed
+   *   stage. The same version again writes nothing and walks nothing (`changed: false`).
+   *   A read-only store refuses it.
+   * - `nextPendingWork` takes no version and writes nothing, on a writable or a read-only store,
+   *   at every stage. With no active version set, the embed stage owes nothing.
+   * - `searchVectors` searches the active version. With none set it returns no hits.
+   */
+  getActiveIndexVersion(): Promise<string | null>;
+  setActiveIndexVersion(
+    version: string,
+  ): Promise<{ readonly changed: boolean; readonly embed_owed: number }>;
   nextPendingWork(
     stage: WorkStage,
     options: NextPendingWorkOptions,

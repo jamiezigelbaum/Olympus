@@ -374,7 +374,6 @@ export interface StoreVectorQuery {
   readonly vector: Float32Array;
   readonly limit: number;
   readonly filter?: ItemFilter;
-  readonly index_version?: string;
 }
 
 /**
@@ -561,7 +560,6 @@ export type ApplyOwnerRuleChangeResult =
 export interface NextPendingWorkOptions {
   readonly limit: number;
   readonly now_ms: number;
-  readonly active_index_version?: string;
   readonly priority_item_ids?: readonly string[];
 }
 

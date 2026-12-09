@@ -168,10 +168,10 @@ export function registerStoreFoldersConformance(helpers: StoreCoreHelpers): void
           });
           expect(pendingExtract.some((w) => w.item_id === file.item_id)).toBe(false);
 
+          await store.setActiveIndexVersion('v1');
           const pendingEmbed = await store.nextPendingWork('embed', {
             limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
             now_ms: nowMs,
-            active_index_version: 'v1',
           });
           expect(pendingEmbed.some((w) => w.item_id === file.item_id)).toBe(false);
         } finally {

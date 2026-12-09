@@ -84,6 +84,7 @@ async function seedSecretGoneFixture(
   baseTs: number,
 ): Promise<SecretGoneFixture> {
   const accountId = await helpers.seedAccount(store);
+  await store.setActiveIndexVersion('v1');
   const conv = await store.upsertConversation({
     account_id: accountId,
     external_id: `conv-${prefix}`,
@@ -273,6 +274,7 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
       await withTempDir('olympus-store-commit-guard-', async (dir) => {
         const store = await makeStore(dir, makeOptions());
         try {
+          await store.setActiveIndexVersion('v1');
           const accountId = await seedAccount(store);
           const privateScope = createPrivateReadScope('conformance-commit-guard');
           const origToken = 'COMMIT_GUARD_ORIGINAL_TOKEN';
@@ -396,6 +398,7 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
       await withTempDir('olympus-store-mixed-chunk-', async (dir) => {
         const store = await makeStore(dir, makeOptions());
         try {
+          await store.setActiveIndexVersion('v1');
           const accountId = await seedAccount(store);
           const privateScope = createPrivateReadScope('conformance-mixed-priv');
           const elevatedScope = createElevatedReadScope({

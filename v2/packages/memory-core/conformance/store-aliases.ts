@@ -505,10 +505,10 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         });
         expect(replaced.applied).toBe(true);
 
+        await store.setActiveIndexVersion('v1');
         const pendingBefore = await store.nextPendingWork('embed', {
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
           now_ms: baseTs + 3000,
-          active_index_version: 'v1',
         });
         const beforeIds = new Set(pendingBefore.map((p) => p.item_id));
         expect(beforeIds.has(b1.item_id)).toBe(false);
@@ -540,7 +540,6 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         const pendingAfter = await store.nextPendingWork('embed', {
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
           now_ms: baseTs + 4000,
-          active_index_version: 'v1',
         });
         const afterIds = new Set(pendingAfter.map((p) => p.item_id));
         expect(afterIds.has(b1.item_id)).toBe(true);

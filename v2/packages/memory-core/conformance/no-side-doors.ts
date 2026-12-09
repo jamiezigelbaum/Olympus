@@ -56,6 +56,8 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   undoOwnerRuleChange: true,
   listOwnerRules: true,
   // Derived queue
+  getActiveIndexVersion: true,
+  setActiveIndexVersion: true,
   nextPendingWork: true,
   recordWorkFailure: true,
   clearWorkFailure: true,
