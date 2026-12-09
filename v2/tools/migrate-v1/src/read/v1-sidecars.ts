@@ -1,9 +1,3 @@
-// Streaming one-item-at-a-time SQLite loader for a v1 tier set (strictly read-only, Rule 8).
-// Wall 1: collects every level fact across every store and sidecar with zero filtering on level.
-// Wall 2: every side table joins through buildV1JoinKey(account, source, providerItemId, copy?).
-// Rule 8: page buffer holds item rows' own columns only; per-item chunks, vectors, media and
-//         single-row SQL level facts are loaded at the item's turn and let go after batching.
-
 import { LEVEL_SECURE, type Level } from '@olympus/memory-core';
 import {
   V1_LEDGER_TIER_MAP,
@@ -37,7 +31,9 @@ import {
   type V1ReadOnlyDb,
 } from './v1-sql.ts';
 import {
+  hasRows,
   hasWindowVerdictInSniffers,
+  maxLvl,
   openSnifferHandles,
   queryPagedVerdicts,
   type ConvKeySource,
@@ -56,8 +52,6 @@ export const buildV1JoinKey = (p: V1JoinKeyParts): string =>
       ? [p.account, p.source, p.providerItemId, p.copy]
       : [p.account, p.source, p.providerItemId],
   );
-export const joinKey = (a: string, s: string, id: string, copy?: string): string =>
-  buildV1JoinKey({ account: a, source: s, providerItemId: id, copy });
 
 export interface V1LoadedItem {
   readonly allCopies: readonly StoreCopy[];
@@ -168,17 +162,11 @@ const LEDGER_RULE =
   `OR INSTR(COALESCE(${REASONS_ARR}, ''), '"metadata:owner_rule:') > 0))`;
 const LEDGER_AUTO = `(NOT ${LEDGER_OV} AND NOT ${LEDGER_RULE})`;
 
-const hasRows = (db: V1ReadOnlyDb, tbl: string, w = '') =>
-  tableExists(db, tbl) && Boolean(db.get(`SELECT 1 FROM ${tbl}${w ? ` WHERE ${w}` : ''} LIMIT 1`));
-const maxLvl = (a: Level | null, b: number | null | undefined): Level | null =>
-  b == null ? a : a === null || b > a ? (b as Level) : a;
-
 function* streamDistinctItemKeys(
   db: V1ReadOnlyDb,
   from: string,
-  pageSize: number,
+  limit: number,
 ): Generator<(KeyRow & { _rowid: number })[], void, void> {
-  const limit = Math.max(1, Math.min(pageSize, V1_READ_PAGE_SIZE));
   const grp = `${from} GROUP BY provider, account_scope, provider_item_id`;
   const firstSql = `SELECT MIN(rowid) AS _rowid, provider, account_scope, provider_item_id ${grp} ORDER BY _rowid ASC LIMIT ?`;
   const nextSql = `SELECT MIN(rowid) AS _rowid, provider, account_scope, provider_item_id ${grp} HAVING MIN(rowid) > ? ORDER BY _rowid ASC LIMIT ?`;
@@ -195,6 +183,21 @@ function* streamDistinctItemKeys(
   }
 }
 
+const LEDGER_PAIRS = [
+  [LEDGER_AUTO, LEDGER_META_EXPR, 'am', 'autoMetaClaim', 'autoMetaOkClaim'],
+  [LEDGER_AUTO, LEDGER_CONT_EXPR, 'ac', 'autoContClaim', 'autoContOkClaim'],
+  [LEDGER_OV, LEDGER_META_EXPR, 'om', 'ovMetaClaim', 'ovMetaOkClaim'],
+  [LEDGER_OV, LEDGER_CONT_EXPR, 'oc', 'ovContClaim', 'ovContOkClaim'],
+  [LEDGER_RULE, LEDGER_META_EXPR, 'rm', 'ruleMetaClaim', 'ruleMetaOkClaim'],
+  [LEDGER_RULE, LEDGER_CONT_EXPR, 'rc', 'ruleContClaim', 'ruleContOkClaim'],
+] as const;
+const LEDGER_OPTS = [
+  ['target_metadata_tier', LEDGER_TMETA_EXPR, 'tm', 'targetMetaClaim'],
+  ['target_content_tier', LEDGER_TCONT_EXPR, 'tc', 'targetContClaim'],
+  ['stored_trust_domain', LEDGER_SDOM_EXPR, 'sd', 'storedDomainClaim'],
+  ['stored_trust_tier', LEDGER_STRUST_EXPR, 'st', 'storedTrustClaim'],
+] as const;
+
 const ldgPair = (cond: string, ex: { claimSql: string; knownSql: string }, a: string) =>
   `MAX(CASE WHEN ${cond} THEN ${ex.claimSql} END) AS ${a}, ` +
   `MAX(CASE WHEN ${cond} AND NOT ${LEDGER_PENDING} AND ${ex.knownSql} = 1 THEN ${ex.claimSql} END) AS ${a}k`;
@@ -207,16 +210,8 @@ function buildLedgerAggSql(db: V1ReadOnlyDb): string {
       : `NULL AS ${alias}`;
   return [
     'SELECT COUNT(*) AS cnt',
-    ldgPair(LEDGER_AUTO, LEDGER_META_EXPR, 'am'),
-    ldgPair(LEDGER_AUTO, LEDGER_CONT_EXPR, 'ac'),
-    ldgPair(LEDGER_OV, LEDGER_META_EXPR, 'om'),
-    ldgPair(LEDGER_OV, LEDGER_CONT_EXPR, 'oc'),
-    ldgPair(LEDGER_RULE, LEDGER_META_EXPR, 'rm'),
-    ldgPair(LEDGER_RULE, LEDGER_CONT_EXPR, 'rc'),
-    optClaim('target_metadata_tier', LEDGER_TMETA_EXPR, 'tm'),
-    optClaim('target_content_tier', LEDGER_TCONT_EXPR, 'tc'),
-    optClaim('stored_trust_domain', LEDGER_SDOM_EXPR, 'sd'),
-    optClaim('stored_trust_tier', LEDGER_STRUST_EXPR, 'st'),
+    ...LEDGER_PAIRS.map(([cond, expr, alias]) => ldgPair(cond, expr, alias)),
+    ...LEDGER_OPTS.map(([col, expr, alias]) => optClaim(col, expr, alias)),
     `MAX(CASE WHEN ${LEDGER_PENDING} THEN 1 ELSE 0 END) AS pend`,
     'MAX(CASE WHEN routed = 1 THEN 1 ELSE 0 END) AS rtd',
     `${hasCol('content_read') ? 'MAX(CASE WHEN content_read = 0 THEN 1 ELSE 0 END)' : '0'} AS unr FROM tier_items WHERE ${ITEM_W}`,
@@ -501,27 +496,15 @@ export function openV1TierSetSession(
         const r = h.db.get<SqlRow>(h.ledgerSql, ...kp);
         if (r && Number(r.cnt) > 0) {
           addConv(h.db, 'FROM tier_items');
-          ledgerFacts.push({
-            autoMetaClaim: asLvl(r.am),
-            autoMetaOkClaim: asLvl(r.amk),
-            autoContClaim: asLvl(r.ac),
-            autoContOkClaim: asLvl(r.ack),
-            ovMetaClaim: asLvl(r.om),
-            ovMetaOkClaim: asLvl(r.omk),
-            ovContClaim: asLvl(r.oc),
-            ovContOkClaim: asLvl(r.ock),
-            ruleMetaClaim: asLvl(r.rm),
-            ruleMetaOkClaim: asLvl(r.rmk),
-            ruleContClaim: asLvl(r.rc),
-            ruleContOkClaim: asLvl(r.rck),
-            targetMetaClaim: asLvl(r.tm),
-            targetContClaim: asLvl(r.tc),
-            storedDomainClaim: asLvl(r.sd),
-            storedTrustClaim: asLvl(r.st),
+          const fact: Record<string, Level | boolean | null> = {
             anyPending: r.pend === 1,
             anyRouted: r.rtd === 1,
             anyUnread: r.unr === 1,
-          });
+          };
+          for (const [, , a, k, ok] of LEDGER_PAIRS)
+            [fact[k], fact[ok]] = [asLvl(r[a]), asLvl(r[`${a}k`])];
+          for (const [, , a, k] of LEDGER_OPTS) fact[k] = asLvl(r[a]);
+          ledgerFacts.push(fact as unknown as LedgerFact);
         }
       }
       if (h.copies) {

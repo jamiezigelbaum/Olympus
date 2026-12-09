@@ -1,6 +1,3 @@
-// Wall 1 record collector: turns every v1 row, sidecar entry, and matching rule for an item
-// into flat V1LevelRecord entries with zero filtering on level, copy state, or rule direction.
-
 import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
 import {
@@ -262,41 +259,37 @@ export function countV1ExcerptWindows(text: string): number {
   return count;
 }
 
-export function parseJsonArr(raw: string | null): {
-  readonly values: string[];
-  readonly bad: boolean;
-} {
-  if (!raw) return { values: [], bad: false };
+export function parseJsonStrings(raw: string | null, allowLabels = false): string[] {
+  if (!raw) return [];
   try {
     const p = JSON.parse(raw);
     const list = Array.isArray(p)
       ? p
-      : p && typeof p === 'object' && Array.isArray((p as { labels?: unknown }).labels)
+      : allowLabels &&
+          p &&
+          typeof p === 'object' &&
+          Array.isArray((p as { labels?: unknown }).labels)
         ? (p as { labels: unknown[] }).labels
         : null;
-    return list
-      ? { values: list.filter((x): x is string => typeof x === 'string'), bad: false }
-      : { values: [], bad: true };
+    return list ? list.filter((x): x is string => typeof x === 'string') : [];
   } catch {
-    return { values: [], bad: true };
+    return [];
   }
 }
 
 function areCurrentWindowsComplete(
-  rawBody: string,
   chunks: readonly RawChunk[],
   subj: string | null,
   hasWindowVerdict: (subj: string, contentHash: string, windowIndex: number) => boolean,
 ): boolean {
   if (!subj || !chunks.length) return false;
-  let [covered, total] = [0, 0];
+  let total = 0;
   for (const ch of chunks) {
-    covered += ch.bounded_text.length;
     const n = countV1ExcerptWindows(ch.bounded_text);
     total += n;
     for (let w = 0; w < n; w += 1) if (!hasWindowVerdict(subj, ch.content_hash, w)) return false;
   }
-  return total > 0 && covered >= rawBody.length;
+  return total > 0;
 }
 
 export interface CollectLevelInput {
@@ -322,19 +315,9 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
     p.onRecordRead?.(place);
     recs.push({ place, claim, about, complete });
   };
-  const mapAdd = (
-    place: V1LevelPlaceId,
-    raw: string | null | undefined,
-    about: V1RecordAbout,
-    ok: boolean,
-  ) => {
-    const m = V1_LEVEL_PLACE_BY_ID[place].mapRaw(raw);
-    add(place, m.claim, about, ok && m.known);
-  };
-
   for (const c of p.allCopies) {
     const about: V1RecordAbout = c.active ? 'current_body' : 'older_copy';
-    mapAdd('store_domain', c.domain, about, false);
+    add('store_domain', V1_LEVEL_PLACE_BY_ID.store_domain.mapRaw(c.domain).claim, about, false);
     add('store_trust_tier', c.maxTrustClaim, about, false);
   }
   for (const tc of p.tierCopyFacts) {
@@ -385,8 +368,7 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
   }
   const hasCurWin = p.windowFacts.some((f) => f.curMax !== null);
   const winOk =
-    hasCurWin &&
-    areCurrentWindowsComplete(p.rawBody, p.chosenChunks, p.primarySubj, p.hasWindowVerdict);
+    hasCurWin && areCurrentWindowsComplete(p.chosenChunks, p.primarySubj, p.hasWindowVerdict);
   for (const f of p.windowFacts) {
     if (f.curMax !== null)
       add('chunk_window_verdict', f.curMax, 'current_body', winOk && f.curKnown);

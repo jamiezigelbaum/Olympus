@@ -1,18 +1,8 @@
-// Wall 6: closed v1 settings shapes with field roles (identity, selector, effect, note),
-// sole whole-copy validator, shape-load table verification, and generic entry extractor.
-
 import { V1_LEDGER_TIER_MAP, V1_LEGACY_WHATSAPP_SOURCE_ID } from './v1-levels.ts';
 
 export type V1FieldRole = 'identity' | 'selector' | 'effect' | 'note';
 export type V1SelectorGroup = 'all' | 'any';
-export type V1SettingsFileKind =
-  | 'tier_rules'
-  | 'privacy_profile'
-  | 'mail_source_scopes'
-  | 'chat_floors'
-  | 'file_source_scopes'
-  | 'ingestion_exclusions'
-  | 'whatsapp_capture_grant';
+export type V1SettingsFileKind = keyof typeof SETTINGS_SHAPES;
 export type StopCode =
   | 'not a document'
   | 'wrong type'
@@ -110,15 +100,13 @@ const fName = (rk: string) => (rk.endsWith('?') ? rk.slice(0, -1) : rk);
 function asNotes(sh: Shape, note: string, req?: readonly string[]): Shape {
   if (sh.t === 'arr') return arr(asNotes(sh.item, note, req));
   if (sh.t !== 'obj') return sh;
-  const f: Record<string, FieldSpec> = {};
-  for (const [rk, sp] of Object.entries(sh.f)) {
-    f[req?.includes(fName(rk)) ? fName(rk) : rk] = nt(asNotes(sp.shape, note, req), note);
-  }
-  const extra: Omit<ObjShape, 't' | 'f'> = {
-    ...(sh.nonEmpty ? { nonEmpty: true } : {}),
-    ...(sh.reqAny ? { reqAny: sh.reqAny } : {}),
-  };
-  return obj(f, extra);
+  const f = Object.fromEntries(
+    Object.entries(sh.f).map(([rk, sp]) => [
+      req?.includes(fName(rk)) ? fName(rk) : rk,
+      nt(asNotes(sp.shape, note, req), note),
+    ]),
+  );
+  return obj(f, { nonEmpty: sh.nonEmpty, reqAny: sh.reqAny });
 }
 
 const V1 = en(1);
@@ -297,7 +285,7 @@ const waProducer = obj({
   secretEnvironment: nt(arr(waSecretEnvItem), 'Secret env key names only; never read or resolved.'),
 });
 
-export const SETTINGS_SHAPES: Readonly<Record<V1SettingsFileKind, Shape>> = {
+export const SETTINGS_SHAPES = {
   tier_rules: obj({
     schemaVersion: nt(V1, 'Format version of tier-rules.json.'),
     rules: boxF(arr(tierRule())),
@@ -342,7 +330,7 @@ export const SETTINGS_SHAPES: Readonly<Record<V1SettingsFileKind, Shape>> = {
     producer: boxF(waProducer),
     grantedAt: nt(S, 'ISO timestamp when capture grant was written.'),
   }),
-};
+} satisfies Readonly<Record<string, Shape>>;
 
 const ROLES = new Set<V1FieldRole>(['identity', 'selector', 'effect', 'note']);
 
@@ -393,6 +381,8 @@ export function verifySettingsShapes(
 
 const joinPlace = (b: string, seg: string | number) =>
   typeof seg === 'number' ? `${b === '$' ? '' : b}[${seg}]` : b === '$' ? seg : `${b}.${seg}`;
+const pickBranch = (sh: Extract<Shape, { t: 'branch' }>, val: object): Shape =>
+  Object.hasOwn(val, sh.key) ? sh.then : sh.other;
 
 /** Sole code that tests the types and structure of any settings document. */
 export function checkShape(
@@ -423,8 +413,7 @@ export function checkShape(
   if (val === null || typeof val !== 'object' || Array.isArray(val))
     return err(pl === '$' ? 'not a document' : 'wrong type');
   const rec = val as Record<string, unknown>;
-  if (sh.t === 'branch')
-    return checkShape(rec, Object.hasOwn(rec, sh.key) ? sh.then : sh.other, pl);
+  if (sh.t === 'branch') return checkShape(rec, pickBranch(sh, rec), pl);
   if (sh.t === 'tagged') {
     const tp = joinPlace(pl, sh.tag);
     if (!Object.hasOwn(rec, sh.tag)) return err('missing field', tp);
@@ -501,14 +490,7 @@ export function extractEntries(
 ): void {
   if (val == null) return;
   if (sh.t === 'branch')
-    return extractEntries(
-      fk,
-      Object.hasOwn(val as object, sh.key) ? sh.then : sh.other,
-      val,
-      inh,
-      out,
-      idx,
-    );
+    return extractEntries(fk, pickBranch(sh, val as object), val, inh, out, idx);
   if (sh.t === 'tagged')
     return extractEntries(fk, sh.v[(val as Record<string, string>)[sh.tag]!]!, val, inh, out, idx);
   if (sh.t === 'arr')

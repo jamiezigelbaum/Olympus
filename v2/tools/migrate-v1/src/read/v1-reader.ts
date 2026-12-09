@@ -1,12 +1,3 @@
-// One shared strictly read-only streaming reader for all ten v1 sources (Plan 12, R24a-e, P15).
-// Wall 1: hands every record for an item (unfiltered) to resolveV1ItemLevel; Secret items cross as
-//         one minimal 4-key shape built directly (names_releasable is never read).
-// Wall 2: every side table joins through buildV1JoinKey / joinKey (including copy version).
-// Wall 3 & 5: roots and the reader's tagged stage dir are frozen values; v2DataDir is required.
-// Wall 4: createV1Reader(deps) is the single door with zero defaults.
-// Wall 6: every settings copy is checked whole against its closed shape before reading entries.
-// Wall 7 & 8: 5-row yield table decides every yielded field; five bounded sizes; counts-only report.
-
 import { existsSync, statSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import {
@@ -55,10 +46,11 @@ import {
   choosePrimaryCopy,
   collectItemLevelRecords,
   inferConvKind,
-  parseJsonArr,
+  parseJsonStrings,
   parseMs,
   v1SubjectKey,
   type MigratedChunk,
+  type RawRow,
 } from './v1-records.ts';
 import {
   loadV1Settings,
@@ -249,6 +241,14 @@ function measureItemBytes(item: MigratedItem, settlement: MigratedItemSettlement
   return measureValueBytes(item) + measureValueBytes(settlement);
 }
 
+const emptyBuf = (): BatchBuf => ({
+  items: [],
+  settlements: [],
+  convs: new Map(),
+  folders: new Map(),
+  bytes: 0,
+});
+
 function flushBuf(
   set: V1TierSet,
   part: string,
@@ -272,13 +272,7 @@ function flushBuf(
     },
     settlements: buf.settlements,
   };
-  Object.assign(buf, {
-    items: [],
-    settlements: [],
-    convs: new Map(),
-    folders: new Map(),
-    bytes: 0,
-  });
+  Object.assign(buf, emptyBuf());
   return out;
 }
 
@@ -303,13 +297,7 @@ function* readTierSetBatches(
   );
   const configJson = Object.keys(accountConfig).length > 0 ? JSON.stringify(accountConfig) : null;
   let activeAccount: string | null = null;
-  const buf: BatchBuf = {
-    items: [],
-    settlements: [],
-    convs: new Map(),
-    folders: new Map(),
-    bytes: 0,
-  };
+  const buf = emptyBuf();
 
   try {
     for (const loaded of session.streamItems(opts.batchSize)) {
@@ -333,8 +321,8 @@ function* readTierSetBatches(
           ? primary.chunks
           : (governing.find((c) => c.chunks.length > 0)?.chunks ?? [])
         : [];
-      const fKeys = row ? parseJsonArr(row.folder_keys_json).values : [];
-      const labels = row ? parseJsonArr(row.labels_json).values : [];
+      const fKeys = row ? parseJsonStrings(row.folder_keys_json, true) : [];
+      const labels = row ? parseJsonStrings(row.labels_json, true) : [];
       const [provider, itemId] = [
         row?.provider ?? sec!.provider,
         row?.provider_item_id ?? sec!.provider_item_id,
@@ -354,11 +342,7 @@ function* readTierSetBatches(
           })
         : null;
       const rawBody =
-        !row || row.tombstoned === 1
-          ? ''
-          : chosenChunks.length
-            ? chosenChunks.map((c) => c.bounded_text).join('')
-            : '';
+        !row || row.tombstoned === 1 ? '' : chosenChunks.map((c) => c.bounded_text).join('');
       const primarySubj = row
         ? v1SubjectKey(row.provider, row.account_scope, row.conv, row.provider_item_id)
         : null;
@@ -433,21 +417,15 @@ function* readTierSetBatches(
       if (isFile) report.fileYieldCounts[yieldRow.count] += 1;
       if (fileStateId) report.fileStateCounts[fileStateId].count += 1;
 
-      const buildStandard = (status: 'live' | 'deleted') => {
+      const buildStandard = (status: 'live' | 'deleted', r: RawRow) => {
         const outIds = [...new Set([...fKeys, ...labels])];
         if (isFile && yieldRow.carryText && underNamesOnly && !fKeys.length) {
           const fallbackDir = locator && dirname(locator) !== '.' ? dirname(locator) : 'names-only';
           const fb = policy.access?.key ?? defaultMatch?.key ?? fallbackDir;
           if (!outIds.includes(fb)) outIds.unshift(fb);
         }
-        const mediaKind = row
-          ? inferV2MediaKind(row.mime_type, set.spec, set.family)
-          : set.spec.defaultMediaKind;
-        const sender = row
-          ? buildSenderFact(row.sender_id, row.sender_label, row.sender_is_owner)
-          : null;
-        const parentExternalId = row?.parent_local_item_id
-          ? loaded.lookupParentExternalId(row.provider, row.account_scope, row.parent_local_item_id)
+        const parentExternalId = r.parent_local_item_id
+          ? loaded.lookupParentExternalId(r.provider, r.account_scope, r.parent_local_item_id)
           : null;
         return {
           item: {
@@ -456,14 +434,14 @@ function* readTierSetBatches(
             ...(parentExternalId ? { parent_external_id: parentExternalId } : {}),
             conversation_external_id: conv || null,
             ...(outIds.length ? { folder_external_ids: outIds } : {}),
-            media_kind: mediaKind,
-            title: row ? row.title : null,
-            ...(row ? { sender } : {}),
+            media_kind: inferV2MediaKind(r.mime_type, set.spec, set.family),
+            title: r.title,
+            sender: buildSenderFact(r.sender_id, r.sender_label, r.sender_is_owner),
             canonical_url: locator,
             body_text: yieldRow.carryText && fileState?.keepText ? rawBody : null,
             authored_at: authoredMs,
             saved_at: savedAt,
-            ...(row ? { saved_at_estimated: primary!.connectorId === 'x_bookmarks_archive' } : {}),
+            saved_at_estimated: primary!.connectorId === 'x_bookmarks_archive',
             status,
           } as MigratedItem,
           folders: outIds.map((fid): MigratedFolder => {
@@ -475,14 +453,13 @@ function* readTierSetBatches(
               ...(m ? { sync_mode: m } : {}),
             };
           }),
-          conv:
-            row && conv
-              ? ({
-                  external_id: conv,
-                  kind: inferConvKind(conv, set.spec.defaultConversationKind),
-                  title: row.title ?? conv,
-                } as NormalizedConversation)
-              : null,
+          conv: conv
+            ? ({
+                external_id: conv,
+                kind: inferConvKind(conv, set.spec.defaultConversationKind),
+                title: r.title ?? conv,
+              } as NormalizedConversation)
+            : null,
         };
       };
       const emitted = (
@@ -492,8 +469,8 @@ function* readTierSetBatches(
             folders: [] as MigratedFolder[],
             conv: null as NormalizedConversation | null,
           }),
-          deleted_item: () => buildStandard('deleted'),
-          live_item: () => buildStandard('live'),
+          deleted_item: () => buildStandard('deleted', row!),
+          live_item: () => buildStandard('live', row!),
         } satisfies Record<V1YieldRow['yields'], () => unknown>
       )[yieldRow.yields]();
       const keepText = Boolean(fileState?.keepText);
