@@ -94,7 +94,7 @@ for (let batch = 0; batch < 4; batch++) {
           const check = (step: string) => {
             const rows = db
               .prepare("SELECT id, tier FROM items WHERE account_id = ? AND status = 'live'")
-              .all<{ id: string; tier: number }>(owner.id);
+              .all<{ id: string; tier: number }>(1_000, owner.id);
             assert.equal(rows.length, items.size, step);
             for (const { id, tier } of rows) {
               const item = items.get(id);

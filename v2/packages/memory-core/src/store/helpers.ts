@@ -2,6 +2,7 @@
 
 import { createHash } from 'node:crypto';
 import type { ItemOriginal, ScopedItem, UpsertChunkInput } from '../contracts/store.ts';
+import type { LimitName, Limits } from '../limits.ts';
 import {
   LEVEL_PRIVATE,
   secureUnitKey,
@@ -15,7 +16,21 @@ import {
   type TotalMatching,
   type WorkFailure,
 } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
+
+export function assertWithinLimit(
+  value: number,
+  limitName: LimitName,
+  limits: Limits,
+  capGlobal = false,
+): void {
+  const max = limits[limitName];
+  if (value > max) throw new RangeError(`Requested ${value} exceeds ${limitName} (${max})`);
+  if (capGlobal && value > limits.TOTAL_MATCHING_CAP) {
+    throw new RangeError(
+      `Requested ${value} exceeds TOTAL_MATCHING_CAP (${limits.TOTAL_MATCHING_CAP})`,
+    );
+  }
+}
 
 export const hashItemId = (accountId: string, externalId: string): string =>
   createHash('sha256').update(accountId).update('\0').update(externalId).digest('hex');
@@ -82,21 +97,14 @@ export function validateChunkOffsets(
   }
 }
 
-const ORIGINALS_TABLE_DBS = new WeakSet<SqliteDatabase>();
-
-export function hasOriginalsTable(db: SqliteDatabase): boolean {
-  if (ORIGINALS_TABLE_DBS.has(db)) return true;
-  const row = db
-    .prepare(
-      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'originals_owed'",
-      'orig_has_tbl',
-    )
-    .get<{ ok: number }>();
-  if (row !== undefined) {
-    ORIGINALS_TABLE_DBS.add(db);
-    return true;
+export function parseStringArrayJson(raw: unknown): string[] {
+  if (typeof raw !== 'string' || raw.length === 0 || raw === '[]') return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
   }
-  return false;
 }
 
 export function serializeItemOriginal(original: ItemOriginal): string {
@@ -216,17 +224,51 @@ export interface ScopedUnitRow {
 }
 
 /**
- * Single withholding predicate for every scoped read (L0 Amendment 24, part A).
- * A row above Private is returned with its content only if `scope.maxLevel >= tier`
- * and, when `scope.secureUnits` is present, `scope.secureUnits.has(secureUnitKey(row))`.
+ * Single withholding predicate for every scoped read (L0 Amendment 24, part A; Job C).
+ * A row or chunk above Private is returned with its content only if `scope.maxLevel >= tier`
+ * and, when `scope.secureUnits` is present, every protected member passes
+ * `scope.secureUnits.has(secureUnitKey(row))`.
  */
-export function isContentWithheld(scope: ReadScope, tier: Level, row: ScopedUnitRow): boolean {
+export function isContentWithheld(
+  scope: ReadScope,
+  tier: Level,
+  rows: ScopedUnitRow | readonly ScopedUnitRow[],
+): boolean {
+  if (scope.metadataOnly) return true;
   if (tier <= LEVEL_PRIVATE) return false;
   if (tier > scope.maxLevel) return true;
-  if (scope.secureUnits !== undefined) {
-    return !scope.secureUnits.has(secureUnitKey(row));
+  if (scope.secureUnits === undefined) return false;
+  const list = Array.isArray(rows) ? rows : [rows];
+  if (list.length === 0) return true;
+  for (const row of list) {
+    if (!scope.secureUnits.has(secureUnitKey(row))) return true;
   }
   return false;
+}
+
+export function parseProtectedMembers(raw: unknown): readonly ScopedUnitRow[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: ScopedUnitRow[] = [];
+    for (const entry of parsed) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        typeof (entry as { id?: unknown }).id === 'string'
+      ) {
+        const rec = entry as { id: string; conversation_id?: unknown };
+        out.push({
+          id: rec.id,
+          conversation_id: rec.conversation_id == null ? null : String(rec.conversation_id),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export function sqlMaxLevelForScope(scope: ReadScope): Level {
@@ -237,7 +279,7 @@ export function sqlMaxLevelForScope(scope: ReadScope): Level {
 
 export function mapScopedItem(
   r: Record<string, unknown>,
-  folderNames: readonly string[],
+  namesOnly: boolean,
   scope: ReadScope,
 ): ScopedItem {
   const {
@@ -246,6 +288,7 @@ export function mapScopedItem(
     sender_name_source: _3,
     sender_value_norm: _4,
     sender_person_name: _5,
+    _folder_names_json: rawFolders,
     ...base
   } = r;
   const tier = Number(r.tier) as Level;
@@ -257,12 +300,14 @@ export function mapScopedItem(
   return {
     ...(base as unknown as ScopedItem),
     body_text: withheld || r.body_text == null ? null : String(r.body_text),
+    body_chars: Number(r.body_chars ?? 0),
     is_from_me: Number(r.is_from_me) === 1,
     saved_at_estimated: Number(r.saved_at_estimated) === 1,
     extract_partial: Number(r.extract_partial) === 1,
     content_withheld: withheld,
     resolved_sender: buildResolvedSender(r),
     conversation_title: r.conversation_title == null ? null : String(r.conversation_title),
-    folder_names: folderNames,
+    folder_names: parseStringArrayJson(rawFolders),
+    names_only: namesOnly,
   };
 }

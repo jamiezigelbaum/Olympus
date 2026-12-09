@@ -19,7 +19,7 @@ storeTest('a mixed chunk is withheld at Private and visible at Secure', async (s
   const { first, members } = await stretch(store);
   const data = chunk('mixed', members.map(({ input }) => input.body_text).join('\n'), members);
   assert.equal((await replace(store, first, data)).applied, true);
-  assert.deepEqual(await store.getChunksForItem(low, first.item_id), []);
+  assert.deepEqual(await store.getChunksForItem(low, first.item_id, { limit: 20 }), []);
 
   const canaries = ['opening', 'midstretchcanary', 'closing', data.heading];
   for (const query of ['midstretchcanary', data.heading]) {

@@ -102,7 +102,10 @@ for (const promotion of ['content write', 'rescreenItem'] as const) {
           (await tokenHits(path, token))['olympus.db']! > 0,
           'canary must first reach the main database',
         );
-        assert.equal((await store.getChunksForItem(scope, item.item_id))[0]?.text, body);
+        assert.equal(
+          (await store.getChunksForItem(scope, item.item_id, { limit: 20 }))[0]?.text,
+          body,
+        );
         assert.equal((await store.searchFts(scope, query)).hits[0]?.chunk_id, chunkId);
         assert.equal(
           (
@@ -142,7 +145,7 @@ for (const promotion of ['content write', 'rescreenItem'] as const) {
         }
 
         assert.deepEqual(
-          await store.getChunksForItem(scope, item.item_id),
+          await store.getChunksForItem(scope, item.item_id, { limit: 20 }),
           [],
           'Secret chunks remain readable',
         );
