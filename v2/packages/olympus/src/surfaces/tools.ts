@@ -490,7 +490,9 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
       obj<AnswerInput>(
         {
           question: str('Question to answer with citations.'),
-          item_ids: strArray(),
+          item_ids: strArray(
+            `Item IDs to answer from (max ${lim('READ_MAX_ITEMS')}; not with conversation_id or filter).`,
+          ),
           filter,
           conversation_id: str(),
           deep_read: bool('Read long docs, threads, or folders in sections.'),

@@ -403,7 +403,11 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
           await settlePrivateViaJudge(store, child.item_id, 'h-child');
 
           const scope = createPrivateReadScope('conformance-r10');
-          const edges = await store.getReplyEdges(scope, [child.item_id]);
+          const edges = await store.getReplyEdges(
+            scope,
+            [child.item_id],
+            DEFAULT_LIMITS.READ_MAX_ITEMS,
+          );
           const edge = edges.find((e) => e.src_id === child.item_id && e.dst_id === parent.item_id);
           expect(edge?.effective_tier).toBe(LEVEL_SECURE);
           expect(edge?.content_withheld).toBe(true);
