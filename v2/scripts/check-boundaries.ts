@@ -62,6 +62,8 @@ export type { Breach, CheckOptions, CheckReport } from './boundaries/types.ts';
 const OWNED_DIR_MODULE = 'packages/memory-core/src/owned-dir.ts';
 const REMOVAL_ALLOWLIST_REL = 'scripts/removal-allowlist.json';
 const REMOVAL_CALLS = new Set(['rm', 'rmSync', 'rmdir', 'rmdirSync', 'unlink', 'unlinkSync']);
+// Bun's own file removal (`Bun.file(p).delete()`), named this way in the removal list.
+const BUN_FILE_DELETE = 'Bun.file.delete';
 const FS_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises']);
 const CP_MODULES = new Set(['node:child_process', 'child_process']);
 const SPAWN_FILE_CALLS = new Set(['spawn', 'spawnSync', 'execFile', 'execFileSync']);
@@ -108,7 +110,11 @@ function loadRemovalAllowlist(
         continue;
       }
       const { file, call, reason } = entry as { file: string; call: string; reason: string };
-      if (!file.trim() || !reason.trim() || !REMOVAL_CALLS.has(call)) {
+      if (
+        !file.trim() ||
+        !reason.trim() ||
+        !(REMOVAL_CALLS.has(call) || call === BUN_FILE_DELETE)
+      ) {
         add(
           11,
           REMOVAL_ALLOWLIST_REL,
@@ -258,6 +264,45 @@ function resolveCallName(
   return null;
 }
 
+function isBunFileCall(expr: ts.Expression): boolean {
+  if (!ts.isCallExpression(expr)) return false;
+  const callee = expr.expression;
+  return (
+    ts.isPropertyAccessExpression(callee) &&
+    ts.isIdentifier(callee.expression) &&
+    callee.expression.text === 'Bun' &&
+    callee.name.text === 'file'
+  );
+}
+
+// `Bun.file(p).delete()`, or `.delete()` on a name declared in this file as `Bun.file(p)`.
+function isBunFileDelete(node: ts.CallExpression): boolean {
+  const callee = node.expression;
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'delete') return false;
+  let target: ts.Expression = callee.expression;
+  while (ts.isParenthesizedExpression(target)) target = target.expression;
+  if (isBunFileCall(target)) return true;
+  if (!ts.isIdentifier(target)) return false;
+  const name = target.text;
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      n.name.text === name &&
+      n.initializer &&
+      isBunFileCall(n.initializer)
+    ) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(node.getSourceFile());
+  return found;
+}
+
 function checkRule11AstNode(
   node: ts.Node,
   rel: string,
@@ -267,6 +312,17 @@ function checkRule11AstNode(
   add: (rule: number, path: string, line: number, reason: string) => void,
 ): void {
   if (ts.isCallExpression(node)) {
+    if (isBunFileDelete(node)) {
+      if (rel !== OWNED_DIR_MODULE && !allowlist.has(`${rel}\0${BUN_FILE_DELETE}`)) {
+        add(
+          11,
+          rel,
+          line,
+          `calls Bun.file().delete() outside owned-dir.ts and ${REMOVAL_ALLOWLIST_REL}`,
+        );
+      }
+      return;
+    }
     const removalCall = resolveCallName(node.expression, REMOVAL_CALLS, ctx.removalAliases);
     if (removalCall) {
       const hasRecursive = node.arguments.some((arg) => objectHasRecursive(arg, ctx.recursiveVars));
