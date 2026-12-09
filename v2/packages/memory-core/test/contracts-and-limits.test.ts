@@ -63,6 +63,10 @@ import {
   type DisambiguationCandidate,
   type FreshnessReport,
   type FreshnessRequestOptions,
+  type IngestEnvelope,
+  type IngestHandler,
+  type IngestItemError,
+  type IngestResponse,
   type Item,
   type ItemAttachmentInfo,
   type ItemCard,
@@ -1138,6 +1142,47 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(resShape).toBe('local');
     expect(pendingShape.kind).toBe('remote');
     expect(journalState.originals_owed).toBe(0);
+  });
+
+  test('Amendment 21 (1/2): memory-core exports IngestEnvelope, IngestItemError, IngestResponse, and IngestHandler', async () => {
+    const envelope: IngestEnvelope = {
+      account_id: 'acct-1',
+      source: 'synthetic-source',
+      part: 'default',
+    };
+    const itemError: IngestItemError = {
+      external_id: 'ext-bad',
+      message: 'missing saved_at',
+    };
+    const response: IngestResponse = {
+      accepted: 1,
+      created: 1,
+      updated: 0,
+      rejected: 1,
+      errors: [itemError],
+    };
+    const handler: IngestHandler = {
+      async ingest(env) {
+        expect(env.account_id).toBe('acct-1');
+        return response;
+      },
+    };
+    const out = await handler.ingest(
+      envelope,
+      { items: [] },
+      {
+        id: 'tok-1',
+        surface: 'cli',
+        label: 'cli',
+        is_secure_model_agent: false,
+        may_vouch_owner_turn: true,
+        approval_channels: [],
+        created_at: 1,
+        revoked_at: null,
+      },
+    );
+    expect(out.accepted).toBe(1);
+    expect(out.errors?.[0]?.external_id).toBe('ext-bad');
   });
 });
 
