@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Publishes the olympusplugin.ai static site to the relay host.
 #
-#   site/deploy/deploy.sh            # copy site/ (minus deploy/) to the host
-#   site/deploy/deploy.sh --dry-run  # show what would change, copy nothing
+#   site/deploy/deploy.sh --version <semver>            # copy site/ (minus deploy/) to the host
+#   site/deploy/deploy.sh --version <semver> --dry-run  # show what would change, copy nothing
+#
+# --version is required and has no default: it is the release the served
+# installers must pin, and both installer checks below refuse any other.
 #
 # The site includes the Mac installer: site/install.sh and the release tarball
 # under site/releases/<version>/, both written by
@@ -27,11 +30,19 @@ REMOTE_DIR="${SITE_REMOTE_DIR:-/srv/olympus-site}"
 SITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 DRY_RUN=()
-case "${1:-}" in
-  "") ;;
-  --dry-run) DRY_RUN=(--dry-run) ;;
-  *) echo "Usage: $0 [--dry-run]" >&2; exit 2 ;;
-esac
+VERSION=""
+usage() { echo "Usage: $0 --version <semver> [--dry-run]" >&2; exit 2; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=(--dry-run); shift ;;
+    --version) [ $# -ge 2 ] && [ -n "$2" ] || usage; VERSION="$2"; shift 2 ;;
+    *) usage ;;
+  esac
+done
+if [ -z "$VERSION" ]; then
+  echo "Refusing to publish: name the release the site must serve with --version <semver>." >&2
+  usage
+fi
 
 if [ ! -f "$SITE_DIR/index.html" ]; then
   echo "No index.html in $SITE_DIR; refusing to publish." >&2
@@ -56,7 +67,7 @@ if [ ${#missing[@]} -gt 0 ]; then
   echo "Refusing to publish: missing $(printf '%s\n' "${missing[@]}" | sort -u | tr '\n' ' ')(copy the films from the Olympus Brand folder into site/media/)." >&2
   exit 1
 fi
-if ! bun "$SITE_DIR/../scripts/publish-release-to-site.ts" --check; then
+if ! bun "$SITE_DIR/../scripts/publish-release-to-site.ts" --check --version "$VERSION"; then
   echo "Refusing to publish: run bun scripts/publish-release-to-site.ts first." >&2
   exit 1
 fi
@@ -64,7 +75,7 @@ fi
 # it, it must be here and check out, or --delete would leave every Omarchy
 # install command a 404.
 if grep -rqF '/install-linux.sh' --include='*.html' "$SITE_DIR" &&
-   ! bun "$SITE_DIR/../scripts/publish-release-to-site.ts" --linux --check; then
+   ! bun "$SITE_DIR/../scripts/publish-release-to-site.ts" --linux --check --version "$VERSION"; then
   echo "Refusing to publish: the site offers install-linux.sh; run bun scripts/publish-release-to-site.ts --linux --artifact <artifact> first." >&2
   exit 1
 fi
