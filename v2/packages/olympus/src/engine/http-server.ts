@@ -121,8 +121,16 @@ export async function startLoopbackHttpServer(
   port: number,
   handler: HttpRequestHandler,
 ): Promise<LoopbackHttpServer> {
-  const sendJson = (req: IncomingMessage, res: ServerResponse, spec: HttpResponseSpec): void => {
-    if (res.writableEnded) return;
+  let closing = false;
+  const inFlight = new Set<Promise<void>>();
+  let closePromise: Promise<void> | null = null;
+
+  const sendJson = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    spec: HttpResponseSpec,
+  ): Promise<void> => {
+    if (res.writableEnded || res.destroyed) return Promise.resolve();
     res.statusCode = spec.status;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     if (spec.headers) {
@@ -130,22 +138,42 @@ export async function startLoopbackHttpServer(
         res.setHeader(key, Array.isArray(val) ? [...val] : val);
       }
     }
-    if (spec.closeConnection) {
+    const closeAfter = Boolean(spec.closeConnection || closing);
+    if (closeAfter) {
       res.setHeader('Connection', 'close');
-      res.end(JSON.stringify(spec.body), () => {
-        req.socket?.end();
-      });
-      return;
     }
-    res.end(JSON.stringify(spec.body));
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        res.off('close', done);
+        res.off('error', done);
+        resolve();
+      };
+      res.once('close', done);
+      res.once('error', done);
+      res.end(JSON.stringify(spec.body), () => {
+        if (closeAfter) req.socket?.end();
+        done();
+      });
+    });
   };
 
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (closing) {
+      void sendJson(req, res, {
+        status: 503,
+        body: { ok: false, error: { code: 'unavailable', message: 'Engine is shutting down' } },
+        closeConnection: true,
+      });
+      return;
+    }
     let url: URL;
     try {
       url = new URL(req.url ?? '/', `http://${host}`);
     } catch {
-      sendJson(req, res, {
+      void sendJson(req, res, {
         status: 400,
         body: { ok: false, error: { code: 'bad_request', message: 'Malformed request URL' } },
       });
@@ -157,7 +185,7 @@ export async function startLoopbackHttpServer(
     }
     const parsedCookies = parseCookieHeader(headers.cookie);
     if (parsedCookies.invalid) {
-      sendJson(req, res, {
+      void sendJson(req, res, {
         status: 400,
         body: { ok: false, error: { code: 'bad_request', message: 'Malformed Cookie header' } },
       });
@@ -174,20 +202,28 @@ export async function startLoopbackHttpServer(
         return raw.trim() ? JSON.parse(raw) : {};
       },
     };
-    void handler(ctx)
+    const task = handler(ctx)
       .then((spec) => sendJson(req, res, spec))
-      .catch((err) => {
+      .catch(async (err) => {
         console.error('[olympus-engine] unhandled HTTP error:', err);
         if (!res.headersSent) {
-          sendJson(req, res, {
-            status: 500,
-            body: {
-              ok: false,
-              error: { code: 'internal_error', message: 'Internal server error' },
-            },
-          });
+          try {
+            await sendJson(req, res, {
+              status: 500,
+              body: {
+                ok: false,
+                error: { code: 'internal_error', message: 'Internal server error' },
+              },
+            });
+          } catch (sendErr) {
+            console.error('[olympus-engine] failed to send error response:', sendErr);
+          }
         }
       });
+    inFlight.add(task);
+    void task.finally(() => {
+      inFlight.delete(task);
+    });
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -203,10 +239,36 @@ export async function startLoopbackHttpServer(
     host,
     port: addr.port,
     url: `http://${host}:${addr.port}`,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
+    close: () => {
+      if (closePromise) return closePromise;
+      closing = true;
+      closePromise = (async () => {
+        let closeError: unknown;
+        let hasCloseError = false;
+        const closed = new Promise<void>((resolve) => {
+          try {
+            server.close((err) => {
+              if (err) {
+                closeError = err;
+                hasCloseError = true;
+              }
+              resolve();
+            });
+          } catch (err) {
+            closeError = err;
+            hasCloseError = true;
+            resolve();
+          }
+        });
+        server.closeIdleConnections?.();
+        while (inFlight.size > 0) {
+          await Promise.allSettled([...inFlight]);
+        }
         server.closeAllConnections?.();
-      }),
+        await closed;
+        if (hasCloseError) throw closeError;
+      })();
+      return closePromise;
+    },
   };
 }

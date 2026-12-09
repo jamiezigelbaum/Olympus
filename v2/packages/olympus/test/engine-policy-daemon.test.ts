@@ -469,4 +469,83 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       expect(parsed.message).toContain('temp unlink failed');
     });
   });
+
+  test('daemon.stop runs every step in order, releases folder hold last, and aggregates all errors', async () => {
+    await withTempDir('olympus-l4-stop-order-', async (dir) => {
+      const install = await allocateTestInstall(dir);
+      const events: string[] = [];
+      const baseHold = createMemoryFolderHolder();
+      const { deps } = createFakeEngineHarness({ dataDir: dir });
+      const daemon = await startEngineDaemon({
+        ...install,
+        holdDataFolder: (targetDir) => {
+          const hold = baseHold(targetDir);
+          return {
+            ...hold,
+            release() {
+              events.push('hold.release');
+              hold.release();
+              throw new Error('hold release fault');
+            },
+          };
+        },
+        deps: {
+          ...deps,
+          async openStore(limits) {
+            const store = await deps.openStore(limits);
+            return {
+              ...store,
+              close() {
+                events.push('store.close');
+                store.close();
+                throw new Error('store close fault');
+              },
+            };
+          },
+          queue: {
+            ...deps.queue,
+            createQueue(input) {
+              const queue = deps.queue.createQueue(input);
+              return {
+                ...queue,
+                async start() {
+                  events.push('queue.start');
+                  throw new Error('queue start fault');
+                },
+                async stop() {
+                  events.push('queue.stop');
+                  throw new Error('queue stop fault');
+                },
+              };
+            },
+          },
+        },
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      let caught: unknown;
+      try {
+        await daemon.stop();
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(events).toEqual(['queue.start', 'queue.stop', 'store.close', 'hold.release']);
+      expect(caught instanceof AggregateError).toBe(true);
+      const messages = (caught as AggregateError).errors.map((e) =>
+        e instanceof Error ? e.message : String(e),
+      );
+      expect(messages).toEqual([
+        'queue start fault',
+        'queue stop fault',
+        'store close fault',
+        'hold release fault',
+      ]);
+
+      // Hold was released despite every step failing.
+      const reacquired = baseHold(dir);
+      expect(reacquired.released).toBe(false);
+      reacquired.release();
+    });
+  });
 });

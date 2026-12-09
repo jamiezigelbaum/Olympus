@@ -174,7 +174,11 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     const requestRestart = (): Promise<void> | void => {
       if (config.restart) return config.restart();
       setImmediate(() => {
-        void stopFn().finally(() => process.exit(0));
+        void stopFn()
+          .catch((err) => {
+            console.error('[olympus-engine] shutdown error during restart:', err);
+          })
+          .finally(() => process.exit(0));
       });
     };
 
@@ -224,6 +228,8 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       if (stopped) return;
       await queue.start();
     });
+    // Mark rejections handled while running; stop() awaits bgStarted so no error is lost.
+    bgStarted.catch(() => {});
 
     let stopPromise: Promise<void> | null = null;
     let onSignal: (() => void) | null = null;
@@ -232,21 +238,35 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       stopped = true;
       readyForReads = false;
       stopPromise = (async () => {
-        try {
-          if (onSignal) {
-            process.off('SIGTERM', onSignal);
-            process.off('SIGINT', onSignal);
+        const errors: unknown[] = [];
+        const runStep = async (fn: () => Promise<void> | void): Promise<void> => {
+          try {
+            await fn();
+          } catch (err) {
+            errors.push(err);
           }
-          await bgStarted.catch(() => {});
-          await queue.stop();
-          if (server) await server.close();
-          if (store) {
-            const s = store;
-            store = null;
-            await s.close();
-          }
-        } finally {
-          folderHold.release();
+        };
+        if (onSignal) {
+          process.off('SIGTERM', onSignal);
+          process.off('SIGINT', onSignal);
+          onSignal = null;
+        }
+        if (server) {
+          const srv = server;
+          server = null;
+          await runStep(() => srv.close());
+        }
+        await runStep(() => bgStarted);
+        await runStep(() => queue.stop());
+        if (store) {
+          const s = store;
+          store = null;
+          await runStep(() => s.close());
+        }
+        await runStep(() => folderHold.release());
+        if (errors.length === 1) throw errors[0];
+        if (errors.length > 1) {
+          throw new AggregateError(errors, `Engine shutdown failed with ${errors.length} errors`);
         }
       })();
       return stopPromise;
@@ -255,9 +275,13 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
 
     if (config.installSignalHandlers) {
       onSignal = () => {
-        void stop().finally(() => {
-          config.onSignalStop?.();
-        });
+        void stop()
+          .catch((err) => {
+            console.error('[olympus-engine] shutdown error on signal:', err);
+          })
+          .finally(() => {
+            config.onSignalStop?.();
+          });
       };
       process.on('SIGTERM', onSignal);
       process.on('SIGINT', onSignal);
@@ -282,13 +306,26 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       stop,
     };
   } catch (err) {
-    if (server) await server.close().catch(() => {});
+    const errors: unknown[] = [err];
+    const runCleanup = async (fn: () => Promise<void> | void): Promise<void> => {
+      try {
+        await fn();
+      } catch (cleanupErr) {
+        errors.push(cleanupErr);
+      }
+    };
+    if (server) {
+      const srv = server;
+      server = null;
+      await runCleanup(() => srv.close());
+    }
     if (store) {
       const s = store;
       store = null;
-      await s.close().catch(() => {});
+      await runCleanup(() => s.close());
     }
-    folderHold.release();
-    throw err;
+    await runCleanup(() => folderHold.release());
+    if (errors.length === 1) throw errors[0];
+    throw new AggregateError(errors, `Engine startup failed with ${errors.length} errors`);
   }
 }
