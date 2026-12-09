@@ -39,6 +39,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   getReplyEdges: true,
   getItemAttachments: true,
   getCoverageStats: true,
+  getCoverageStatsForItems: true,
   // Accounts, conversations, folders, people
   upsertAccount: true,
   getAccount: true,
