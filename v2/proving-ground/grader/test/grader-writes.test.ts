@@ -87,27 +87,26 @@ test('createGraderFile enforces wx and writes through its open handle across pat
     assert.equal(await Bun.file(existingInput).text(), 'secret-token');
   }));
 
-test('grader CLI refuses output_file pointing at an absent target_evidence input or proxy_log', () =>
+test('grader CLI refuses the retired output_file and proxy_log settings', () =>
   withArchive(async (archive) => {
     const fixture = await makeRunFixture(archive);
     try {
       await fixture.selectAsks([fixture.askDoc.asks[0]!]);
       const runFile = fixture.path('run.json');
-      // Absent target_evidence input
-      assert.equal(await Bun.file(fixture.evidenceFile).exists(), false);
-      await writeJson(runFile, { ...fixture.config, output_file: fixture.evidenceFile });
+      const absent = fixture.path('absent-evidence.json');
+      await writeJson(runFile, { ...fixture.config, target_evidence: absent, output_file: absent });
       const r1 = await cli(runProgram, [runFile]);
       assert.notEqual(r1.code, 0);
-      assert.ok(r1.stderr.includes(fixture.evidenceFile), r1.stderr);
-      assert.equal(await Bun.file(fixture.evidenceFile).exists(), false);
+      assert.match(r1.stderr, /output_file/);
+      assert.equal(await Bun.file(absent).exists(), false);
       assert.equal(await Bun.file(fixture.logFile).exists(), false);
 
-      // output_file === proxy_log (both absent)
+      // A caller cannot choose either fixed filename.
       const shared = fixture.path('shared.out');
       await writeJson(runFile, { ...fixture.config, output_file: shared, proxy_log: shared });
       const r2 = await cli(runProgram, [runFile]);
       assert.notEqual(r2.code, 0);
-      assert.ok(r2.stderr.includes(shared), r2.stderr);
+      assert.match(r2.stderr, /output_file|proxy_log/);
       assert.equal(await Bun.file(shared).exists(), false);
     } finally {
       await fixture.close();

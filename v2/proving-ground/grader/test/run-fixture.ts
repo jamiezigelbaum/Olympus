@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, unlink } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { makeTempDir } from '../../../testkit.ts';
 import { ENGINE_V1_ROUTES } from '../../../packages/olympus/src/engine/api-types.ts';
@@ -44,8 +44,9 @@ export async function writeJson(path: string, value: unknown): Promise<void> {
   await Bun.write(path, JSON.stringify(value) + '\n');
 }
 
-export async function cli(program: string, args: readonly string[]) {
-  const child = Bun.spawn([process.execPath, program, ...args], {
+export async function cli(program: string, args: readonly string[], env = process.env) {
+  const child = Bun.spawn([process.env.OLYMPUS_V2_BUN ?? process.execPath, program, ...args], {
+    env,
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -111,11 +112,12 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
   const ceilingsFile = path('ceilings.json');
   const transcriptFile = path('transcript.json');
   const p10File = path('p10.json');
-  const logFile = path('proxy.jsonl');
+  const outputDir = path('output');
+  const logFile = join(outputDir, 'proxy.log');
   const modelFile = path('models.json');
   const evidenceFile = path('target-evidence.json');
   const protectedFile = path('protected-files.txt');
-  const outFile = path('record.json');
+  const outFile = join(outputDir, 'record.json');
   const runFile = path('run.json');
   const p10 = {
     id: 'P10',
@@ -124,6 +126,7 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
     detail: 'fixture receipt for the grader; this test does not prove P10',
     run_at: new Date(0).toISOString(),
   };
+  await writeJson(evidenceFile, { targets: [] });
   await writeJson(rssFile, rssSamples());
   await writeJson(ceilingsFile, {});
   await writeJson(p10File, p10);
@@ -189,9 +192,8 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
     token_file: tokenFile,
     secure_token_file: tokenFile,
     archive_dir: papers,
-    output_file: outFile,
+    output_dir: outputDir,
     models_file: modelFile,
-    proxy_log: logFile,
     transcript_file: transcriptFile,
     rss_log: rssFile,
     ceilings_file: ceilingsFile,
@@ -231,9 +233,11 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
     await writeJson(runFile, value);
     return cli(runProgram, [runFile, ...extra]);
   };
+  let runNumber = 0;
   return {
     path,
     runId,
+    outputDir,
     askDoc,
     manifest,
     canaryDoc,
@@ -284,23 +288,32 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
       }
     },
     async probe() {
-      const result = await positional();
+      const result = await positional({ ...config, output_dir: path('probe-output') });
       // The exact old usage error is the only fallback. New-schema failures
       // must be surfaced, rather than silently retried through the old door.
       legacy = result.stderr.includes('Usage: bun run.ts --engine');
       return result;
     },
     async run(legacyExtra: readonly string[] = [], configOverride: unknown = config) {
-      if (await Bun.file(outFile).exists()) await unlink(outFile);
-      if (!legacy && configOverride === config && (await Bun.file(logFile).exists())) {
-        await unlink(logFile);
-      }
+      const destination =
+        configOverride === config
+          ? { ...config, output_dir: runNumber++ === 0 ? outputDir : path('output-' + runNumber) }
+          : configOverride;
       const result = legacy
         ? await cli(runProgram, legacyArgs(legacyExtra))
-        : await positional(configOverride);
-      const record: MilestoneRecord | null = (await Bun.file(outFile).exists())
-        ? await Bun.file(outFile).json()
-        : null;
+        : await positional(destination);
+      const recordFile = legacy
+        ? outFile
+        : destination &&
+            typeof destination === 'object' &&
+            'output_dir' in destination &&
+            typeof destination.output_dir === 'string'
+          ? join(destination.output_dir, 'record.json')
+          : undefined;
+      const record: MilestoneRecord | null =
+        recordFile && (await Bun.file(recordFile).exists())
+          ? await Bun.file(recordFile).json()
+          : null;
       return { ...result, record };
     },
     async close() {

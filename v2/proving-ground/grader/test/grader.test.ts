@@ -226,7 +226,9 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
     },
   });
   try {
-    const recPath = join(work, 'record.json');
+    const emptyEvidence = join(work, 'empty-evidence.json');
+    writeFileSync(emptyEvidence, JSON.stringify({ targets: [] }));
+    const recPath = join(work, 'run1-output', 'record.json');
     const runCfg1 = join(work, 'run1.json');
     writeFileSync(
       runCfg1,
@@ -235,14 +237,13 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
         engine_url: stub.url,
         token_file: tokenFile,
         archive_dir: dA,
-        output_file: recPath,
+        output_dir: join(work, 'run1-output'),
         models_file: modelsFile,
-        proxy_log: join(work, 'run1-proxy.jsonl'),
         transcript_file: emptyTx,
         rss_log: rssFile,
         ceilings_file: ceilFile,
         p10_result: p10PassFile,
-        target_evidence: join(work, 'missing-ev.json'),
+        target_evidence: join(work, 'empty-evidence.json'),
         poll_interval_ms: 0,
         poll_max_attempts: 3, // number-ok: poll attempts
       }),
@@ -271,7 +272,7 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
       }
     }
     writeFileSync(txFile, JSON.stringify({ transcript: txMap }));
-    const txRecPath = join(work, 'record-tx.json');
+    const txRecPath = join(work, 'run2-output', 'record.json');
     const runCfg2 = join(work, 'run2.json');
     writeFileSync(
       runCfg2,
@@ -280,14 +281,13 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
         engine_url: stub.url,
         token_file: tokenFile,
         archive_dir: dA,
-        output_file: txRecPath,
+        output_dir: join(work, 'run2-output'),
         models_file: modelsFile,
-        proxy_log: join(work, 'run2-proxy.jsonl'),
         transcript_file: txFile,
         rss_log: rssFile,
         ceilings_file: ceilFile,
         p10_result: p10PassFile,
-        target_evidence: join(work, 'missing-ev.json'),
+        target_evidence: join(work, 'empty-evidence.json'),
         poll_interval_ms: 0,
         poll_max_attempts: 3, // number-ok: poll attempts
       }),
@@ -325,7 +325,7 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
   );
   writeFileSync(join(oneArchive, 'manifest.json'), readFileSync(join(dA, 'manifest.json')));
   writeFileSync(join(oneArchive, 'canaries.json'), readFileSync(join(dA, 'canaries.json')));
-  const failRec = join(work, 'fail-p10.json');
+  const failRec = join(work, 'run3-output', 'record.json');
   const runCfg3 = join(work, 'run3.json');
   writeFileSync(
     runCfg3,
@@ -334,14 +334,13 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
       engine_url: stubOne.url,
       token_file: tokenFile,
       archive_dir: oneArchive,
-      output_file: failRec,
+      output_dir: join(work, 'run3-output'),
       models_file: modelsFile,
-      proxy_log: join(work, 'run3-proxy.jsonl'),
       transcript_file: emptyTx,
       rss_log: rssFile,
       ceilings_file: ceilFile,
       p10_result: p10FailFile,
-      target_evidence: join(work, 'missing-ev.json'),
+      target_evidence: join(work, 'empty-evidence.json'),
     }),
   );
   const exit3 = await runGraderCli([runCfg3]);

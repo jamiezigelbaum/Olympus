@@ -8,7 +8,7 @@ import { cli, makeRunFixture, runProgram, withArchive, writeJson } from './run-f
 const oldTime = new Date('2000-01-01T00:00:00Z');
 
 for (const name of ['token', 'run.json', 'existing.txt']) {
-  test('Rule 7: proxy_log refuses the existing ' + name + ' without changing files', () =>
+  test('Rule 7: output_dir refuses the existing ' + name + ' without changing files', () =>
     withArchive(async (archive) => {
       const fixture = await makeRunFixture(archive);
       try {
@@ -16,7 +16,7 @@ for (const name of ['token', 'run.json', 'existing.txt']) {
         const path = fixture.path(name);
         const runFile = fixture.path('run.json');
         if (name === 'existing.txt') await Bun.write(path, 'made-up existing bytes\n');
-        await writeJson(runFile, { ...fixture.config, proxy_log: path });
+        await writeJson(runFile, { ...fixture.config, output_dir: path });
         const files = [...new Set([path, runFile, fixture.config.token_file])];
         for (const file of files) await utimes(file, oldTime, oldTime);
         const snapshot = () =>
@@ -34,8 +34,8 @@ for (const name of ['token', 'run.json', 'existing.txt']) {
 
         const result = await cli(runProgram, [runFile]);
 
-        assert.deepEqual(await snapshot(), before, 'proxy_log modified an existing file: ' + path);
-        assert.notEqual(result.code, 0);
+        assert.deepEqual(await snapshot(), before, 'output_dir modified an existing file: ' + path);
+        assert.equal(result.code, 2);
         assert.ok(result.stderr.includes(path), result.stderr);
         assert.equal(engineRequests, 0);
         assert.equal(await Bun.file(fixture.outFile).exists(), false);
@@ -60,7 +60,7 @@ test('the run refuses a ceiling for a package outside the built-in list', () =>
         result.stderr.includes(unknownPackage),
         'the CLI accepted the key: ' + unknownPackage,
       );
-      assert.notEqual(result.code, 0);
+      assert.equal(result.code, 2);
       assert.equal(result.record, null);
     } finally {
       await fixture.close();

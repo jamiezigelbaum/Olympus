@@ -89,6 +89,12 @@ for (const spec of externalTargets) {
             targets: mutation === 'missing row' ? others : targets,
           });
           const outcome = await fixture.run();
+          if (mutation === 'missing file') {
+            assert.equal(outcome.code, 2, outcome.stderr);
+            assert.equal(outcome.record, null, 'a missing named receipt stops before output');
+            assert.ok(outcome.stderr.includes(row.source_file), outcome.stderr);
+            continue;
+          }
           assert.equal(outcome.record?.verdict, 'incomplete', mutation + ' ' + outcome.stderr);
           assert.equal(outcome.code, 2, mutation);
           assert.equal(
@@ -127,7 +133,7 @@ test('Wall 4: P20 is unmeasured when the transcript has no list/read turns', () 
       await writeJson(fixture.transcriptFile, transcriptFor(asks.slice(2)));
       const mutant = await fixture.run([], {
         ...fixture.config,
-        proxy_log: fixture.path('mutant.jsonl'),
+        output_dir: fixture.path('mutant-output'),
       });
       assert.deepEqual(
         [p20(mutant)?.measured, p20(mutant)?.sample_count],

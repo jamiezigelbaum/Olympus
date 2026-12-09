@@ -585,7 +585,8 @@ test('wrong-polling-and-rss-hardwired-defaults', async () => {
   mkdirSync(join(work, 'archive'), { recursive: true });
   const token = 'tok-poll';
   const tokenFile = join(work, 'token.txt');
-  const outFile = join(work, 'rec.json');
+  const outputDir = join(work, 'output');
+  writeFileSync(join(work, 'ev.json'), JSON.stringify({ targets: [] }));
   const rssFile = join(work, 'rss.json');
   const modelsFile = join(work, 'models.json');
   const txFile = join(work, 'tx.json');
@@ -668,9 +669,8 @@ test('wrong-polling-and-rss-hardwired-defaults', async () => {
     engine_url: stub.url,
     token_file: tokenFile,
     archive_dir: join(work, 'archive'),
-    output_file: outFile,
+    output_dir: outputDir,
     models_file: modelsFile,
-    proxy_log: join(work, 'proxy.jsonl'),
     transcript_file: txFile,
     ceilings_file: ceilFile,
     p10_result: p10File,

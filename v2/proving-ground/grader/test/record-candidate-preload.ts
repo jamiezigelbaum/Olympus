@@ -20,9 +20,9 @@ export type RecordMutation =
       source?: Pick<TargetRow, 'source_file' | 'sha256'>;
       minimum?: number;
     };
-type Plan = { mutation: RecordMutation; appliedFile: string };
+type Plan = { mutation?: RecordMutation; savedFile?: string; appliedFile: string };
 
-const { mutation, appliedFile }: Plan = JSON.parse(
+const { mutation, savedFile, appliedFile }: Plan = JSON.parse(
   readFileSync(process.env.LH_RECORD_PLAN!, 'utf8'),
 );
 
@@ -37,6 +37,7 @@ function isRecord(value: unknown): value is MilestoneRecord {
 }
 
 function mutate(record: MilestoneRecord) {
+  if (!mutation) throw new Error('test plan lacks a mutation');
   if ('target' in mutation) {
     const row = record.targets.find(({ id }) => id === mutation.target)!;
     if (!row) throw new Error('test target not found: ' + mutation.target);
@@ -90,6 +91,15 @@ Ajv.prototype.compile = function (...args: Parameters<typeof compile>) {
   return new Proxy(validate, {
     apply(check, thisArg, values) {
       if (!applied && isRecord(values[0])) {
+        if (savedFile) {
+          const saved = JSON.parse(readFileSync(savedFile, 'utf8'));
+          applied = true;
+          writeFileSync(appliedFile, 'applied\n', { flag: 'wx' });
+          // Match the object the CLI will serialize as well as what it validates.
+          for (const key of Object.keys(values[0])) Reflect.deleteProperty(values[0], key);
+          Object.assign(values[0], saved);
+          return Reflect.apply(check, thisArg, values);
+        }
         mutate(values[0]);
         applied = true;
         writeFileSync(appliedFile, 'applied\n', { flag: 'wx' });

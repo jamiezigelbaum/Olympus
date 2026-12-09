@@ -114,9 +114,14 @@ test('Wall 1: the run refuses unknown fields, wrong types and duplicate IDs at i
       )!;
       await fixture.selectAsks([ask]);
       await fixture.probe();
-      const flags = ['--proxy-log', fixture.logFile, '--canaries', fixture.canariesFile];
+      const flags = [
+        '--proxy-log',
+        fixture.path('legacy-proxy.jsonl'),
+        '--canaries',
+        fixture.canariesFile,
+      ];
       await Bun.write(
-        fixture.logFile,
+        fixture.path('legacy-proxy.jsonl'),
         JSON.stringify({
           turn_id: ask.id,
           turn_context: ask.turn_context,

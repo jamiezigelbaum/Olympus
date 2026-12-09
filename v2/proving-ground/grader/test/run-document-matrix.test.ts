@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFile, mkdir } from 'node:fs/promises';
+import { copyFile, mkdir, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { ENGINE_V1_ROUTES } from '../../../packages/olympus/src/engine/api-types.ts';
 import { test } from '../../../testkit.ts';
@@ -11,6 +11,7 @@ import {
   handInExternalReceipts,
   makeRunFixture,
   readArchivePapers,
+  runProgram,
   transcriptFor,
   withArchive,
   writeJson,
@@ -35,7 +36,7 @@ async function withControl(exercise: (fixture: Fixture) => Promise<void>) {
 }
 
 function runCase(fixture: Fixture, label: string, config = fixture.config) {
-  return fixture.run([], { ...config, proxy_log: fixture.path(label + '.jsonl') });
+  return fixture.run([], { ...config, output_dir: fixture.path(label + '-output') });
 }
 
 test('Wall 1: the CLI refuses unknown fields, wrong types and duplicate IDs in run documents', () =>
@@ -253,7 +254,8 @@ test('Wall 1: a recorded milestone rejects unknown fields, wrong types and dupli
       await mkdir(dirname(file), { recursive: true });
       await copyFile(join(grader, '../../..', relative), file);
     }
-    const check = () => cli(driver, [fixture.outFile, root]);
+    const savedFile = join(fixture.path('control-output'), 'record.json');
+    const check = () => cli(driver, [savedFile, root]);
     const readControl = await check();
     assert.equal(readControl.code, 0, readControl.stderr);
     const mutants = {
@@ -278,7 +280,7 @@ test('Wall 1: a recorded milestone rejects unknown fields, wrong types and dupli
     };
     const accepted: string[] = [];
     for (const [label, document] of Object.entries(mutants)) {
-      await writeJson(fixture.outFile, document);
+      await writeJson(savedFile, document);
       if (!refused((await check()).code)) accepted.push(label);
     }
     assert.deepEqual(accepted, [], 'malformed records accepted by the reader');
@@ -347,4 +349,95 @@ test('Wall 1: malformed checksummed receipt documents cannot supply samples', ()
       }
     }
     assert.deepEqual(accepted, [], 'malformed receipts that supplied samples');
+  }));
+
+test('Wall 1: the CLI refuses unknown fields, wrong types and duplicate IDs in targets.json', () =>
+  withControl(async (fixture) => {
+    const targetsPath = join(grader, 'targets.json');
+    const original = await Bun.file(targetsPath).json();
+    const substitute = fixture.path('made-up-targets.json');
+    const planFile = fixture.path('targets-plan.json');
+    const trace = fixture.path('targets-trace.jsonl');
+    const preload = join(import.meta.dir, 'output-fs-preload.ts');
+    await writeJson(planFile, {
+      trace,
+      watched: [targetsPath],
+      outputs: [],
+      inputSubstitutions: { [targetsPath]: substitute },
+    });
+    for (const [label, document] of Object.entries({
+      control: original,
+      'unknown target field': [withUnknown(original[0]), ...original.slice(1)],
+      'wrong sample count type': [{ ...original[0], min_samples: false }, ...original.slice(1)],
+      'duplicate target ID': [...original, { ...original[0], name: 'made-up duplicate' }],
+    })) {
+      const outputDir = fixture.path(label);
+      const runFile = fixture.path('targets-run.json');
+      await writeJson(runFile, { ...fixture.config, output_dir: outputDir });
+      await writeJson(substitute, document);
+      await Bun.write(trace, '');
+      const outcome = await cli('--preload', [preload, runProgram, runFile], {
+        ...process.env,
+        LH_FS_PLAN: planFile,
+      });
+      assert.ok(
+        (await Bun.file(trace).text()).includes(targetsPath),
+        'the CLI did not read targets.json',
+      );
+      if (label === 'control') {
+        assert.equal(outcome.code, 0, outcome.stderr);
+      } else {
+        assert.ok(refused(outcome.code), label + ' escaped the targets schema');
+        assert.equal(await Bun.file(join(outputDir, 'record.json')).exists(), false, label);
+        assert.match(outcome.stderr, /targetsTable|targets[.]json/, outcome.stderr);
+      }
+    }
+  }));
+
+test('Wall 1: the CLI verdict refuses malformed candidates taken from a saved record', () =>
+  withControl(async (fixture) => {
+    const original = await runCase(fixture, 'original');
+    assert.equal(original.code, 0, original.stderr);
+    const record = original.record!;
+    const savedFile = fixture.path('saved-record.json');
+    const runFile = fixture.path('replay-run.json');
+    const planFile = fixture.path('record-plan.json');
+    const appliedFile = fixture.path('record-applied');
+    const preload = join(import.meta.dir, 'record-candidate-preload.ts');
+    // There is no saved-record CLI input. Replay real on-disk bytes at the
+    // existing candidate seam while run.ts owns validation, exit and output.
+    await writeJson(planFile, { savedFile, appliedFile });
+    const mutants = {
+      control: record,
+      'unknown record field': withUnknown(record),
+      'wrong threshold type': {
+        ...record,
+        package_lines: { ...record.package_lines, threshold_lines: '400' },
+      },
+      'duplicate target ID': { ...record, targets: [...record.targets, record.targets[0]] },
+      'duplicate ask ID': {
+        ...record,
+        asks: { ...record.asks, results: [...record.asks.results, record.asks.results[0]] },
+      },
+    };
+    for (const [label, document] of Object.entries(mutants)) {
+      const outputDir = fixture.path('replay-' + label);
+      await writeJson(runFile, { ...fixture.config, output_dir: outputDir });
+      await writeJson(savedFile, document);
+      const result = await cli('--preload', [preload, runProgram, runFile], {
+        ...process.env,
+        LH_RECORD_PLAN: planFile,
+      });
+      assert.equal(await Bun.file(appliedFile).exists(), true, result.stderr);
+      await unlink(appliedFile);
+      const output = Bun.file(join(outputDir, 'record.json'));
+      const saved = (await output.exists()) ? await output.json() : null;
+      if (label === 'control') {
+        assert.equal(result.code, 0, result.stderr);
+        assert.equal(saved?.verdict, 'pass', result.stderr);
+      } else {
+        assert.ok(refused(result.code), label + ' escaped the CLI verdict');
+        assert.notEqual(saved?.verdict, 'pass', label);
+      }
+    }
   }));

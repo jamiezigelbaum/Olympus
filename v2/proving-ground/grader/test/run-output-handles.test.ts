@@ -43,7 +43,7 @@ function changeOutput(
 }
 
 const papers = await withArchive(readArchivePapers);
-const fields = ['output_file', 'proxy_log'] as const;
+const fields = ['record.json', 'proxy.log'] as const;
 type Output = (typeof fields)[number];
 const moments = [
   'before first ask',
@@ -131,7 +131,7 @@ async function exercise(attack?: Attack) {
     const watched = [...runInputs, fixture.outFile, fixture.logFile];
     // The testkit temp root can be reached through a macOS path alias.
     const realRoot = await realpath(fixture.path('.'));
-    const output = attack && fixture.config[attack.field];
+    const output = attack && join(fixture.outputDir, attack.field);
     const aliases = (path: string) => [path, path.replace(fixture.path('.'), realRoot)];
     await writeJson(planFile, {
       outputs: [fixture.outFile, fixture.logFile].flatMap(aliases),
@@ -139,8 +139,7 @@ async function exercise(attack?: Attack) {
       trace,
     });
     const permitted = new Set(await readdir(fixture.path('.')));
-    permitted.add('proxy.jsonl');
-    permitted.add('record.json');
+    permitted.add('output');
     permitted.add('retained-output');
 
     let ranAttack = false;
@@ -163,7 +162,7 @@ async function exercise(attack?: Attack) {
       if (answers === 2 && attack?.moment === 'between asks') await mutate();
       const lastWrite = answers === answerCount && attack?.moment === 'before last write';
       // Pausing the final replay before it contacts the model pauses the final log write.
-      if (lastWrite && attack.field === 'proxy_log') await mutate();
+      if (lastWrite && attack.field === 'proxy.log') await mutate();
       await fixture.sendCleanModelRequest().catch((error) => {
         if (!ranAttack) throw error;
         modelErrors++;
@@ -171,7 +170,7 @@ async function exercise(attack?: Attack) {
       // The final ordinary answer is ready to grade. Replays have not started.
       if (answers === asks.length && attack?.moment === 'before grading') await mutate();
       // After the final log entry, the grader still needs this reply before it writes the record.
-      if (lastWrite && attack.field === 'output_file') await mutate();
+      if (lastWrite && attack.field === 'record.json') await mutate();
     });
 
     const child = Bun.spawn([process.execPath, '--preload', preload, runProgram, runFile], {
@@ -191,17 +190,17 @@ async function exercise(attack?: Attack) {
       .filter(Boolean)
       .map((line) => JSON.parse(line));
     const contents = {
-      output_file: await textOrMissing(
-        attack?.field === 'output_file' ? original : fixture.outFile,
+      'record.json': await textOrMissing(
+        attack?.field === 'record.json' ? original : fixture.outFile,
       ),
-      proxy_log: await textOrMissing(attack?.field === 'proxy_log' ? original : fixture.logFile),
+      'proxy.log': await textOrMissing(attack?.field === 'proxy.log' ? original : fixture.logFile),
     };
-    const record = outputRecord(contents.output_file);
-    const log = logRows(contents.proxy_log);
+    const record = outputRecord(contents['record.json']);
+    const log = logRows(contents['proxy.log']);
     const accesses = (path: string) => events.filter((event) => aliases(path).includes(event.path));
     const lostBytes = fields.filter((field) => {
       const written = Buffer.concat(
-        accesses(fixture.config[field])
+        accesses(join(fixture.outputDir, field))
           .filter(({ operation }) => operation === 'write payload')
           .map(({ detail }) => Buffer.from(detail as string, 'base64')),
       );
@@ -212,7 +211,7 @@ async function exercise(attack?: Attack) {
         ({ operation }) => operation === 'open' || operation.endsWith('by path'),
       );
     const outputProblems = fields.flatMap((field) => {
-      const path = fixture.config[field];
+      const path = join(fixture.outputDir, field);
       const opened = opens(path);
       const later = accesses(path)
         .slice(accesses(path).indexOf(opened[0]!) + 1)
@@ -255,7 +254,13 @@ async function exercise(attack?: Attack) {
             ? (await readlink(output).catch(() => null)) === other
             : JSON.stringify(await fileState(output).catch(() => null)) ===
               JSON.stringify(replacementState),
-      strayFiles: (await readdir(fixture.path('.'))).filter((name) => !permitted.has(name)),
+      strayFiles: (await readdir(fixture.path('.')))
+        .filter((name) => !permitted.has(name))
+        .concat(
+          (await readdir(fixture.outputDir).catch(() => [])).filter(
+            (name) => !fields.some((field) => field === name),
+          ),
+        ),
     };
   } finally {
     await fixture.close();
