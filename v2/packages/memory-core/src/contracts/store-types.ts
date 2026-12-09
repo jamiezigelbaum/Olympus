@@ -4,6 +4,7 @@
 import type { SortVerdictLevel } from './model-provider.ts';
 import type {
   AccountErrorCode,
+  LinkReasonCode,
   AccountStatus,
   WorkFailureCode,
   AttachmentSummary,
@@ -576,7 +577,7 @@ export interface UpsertIdentityInput {
   readonly display_name?: string | null;
   readonly name_source?: IdentityNameSource;
   readonly is_shared?: boolean;
-  readonly link_reason: string;
+  readonly link_reason: LinkReasonCode;
   readonly source: string;
 }
 

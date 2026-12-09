@@ -165,7 +165,7 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
           value_norm: 'alice@example.test',
           display_name: 'Alice Vance',
           name_source: 'contact',
-          link_reason: 'exact_email',
+          link_reason: 'shared_email',
           source: 'synthetic-source',
         });
         const bobId = await store.upsertIdentity({
@@ -174,7 +174,7 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
           value_norm: 'bob@example.test',
           display_name: 'Bob Chen',
           name_source: 'contact',
-          link_reason: 'exact_email',
+          link_reason: 'shared_email',
           source: 'synthetic-source',
         });
 
@@ -371,7 +371,7 @@ export function registerStorePagingConformance(helpers: StorePagingHelpers): voi
             value_norm: 'maya@example.test',
             display_name: 'Maya Lin',
             name_source: 'contact',
-            link_reason: 'exact_email',
+            link_reason: 'shared_email',
             source: 'synthetic-source',
           });
 
