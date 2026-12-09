@@ -1,5 +1,5 @@
 // Wall 6: multi-location v1 settings discovery, byte-equality conflict detection,
-// ignored-copy reporting, and entry-level outcome counting with strict validation.
+// per-entry outcome classification (no strict flag), and ignored-copy reporting.
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -84,7 +84,6 @@ export interface V1LoadedSettings {
   readonly settingsEntryCounts: Record<string, V1EntryOutcomeCount>;
   readonly ignoredSettingsCopies: readonly V1IgnoredSettingsCopy[];
 }
-
 export type V1SettingsFileKind =
   | 'tier_rules'
   | 'privacy_profile'
@@ -93,33 +92,29 @@ export type V1SettingsFileKind =
   | 'file_source_scopes'
   | 'ingestion_exclusions';
 
-interface SettingsPlaceSpec {
-  readonly kind: V1SettingsFileKind;
-  readonly relPath: string;
-  readonly carriesLevels: boolean;
-}
+type SettingsPayload =
+  | { readonly kind: 'rule'; readonly rule: MigratedOwnerRule; readonly raisesLevel: boolean }
+  | { readonly kind: 'scope'; readonly scope: V1FolderScopeSelection }
+  | { readonly kind: 'exclusion'; readonly exclusion: V1IngestionExclusionRule };
 
-/** Declarative table of every v1 settings file and whether its entries carry privacy levels. */
-export const V1_SETTINGS_PLACES: readonly SettingsPlaceSpec[] = Object.freeze([
-  Object.freeze({ kind: 'tier_rules', relPath: 'tier-rules.json', carriesLevels: true }),
-  Object.freeze({ kind: 'privacy_profile', relPath: 'privacy.json', carriesLevels: true }),
-  Object.freeze({
-    kind: 'mail_source_scopes',
-    relPath: 'mail-source-scopes.json',
-    carriesLevels: true,
-  }),
-  Object.freeze({ kind: 'chat_floors', relPath: 'chat-floors.json', carriesLevels: true }),
-  Object.freeze({
-    kind: 'file_source_scopes',
-    relPath: 'file-source-scopes.json',
-    carriesLevels: false,
-  }),
-  Object.freeze({
-    kind: 'ingestion_exclusions',
-    relPath: 'sources/ingestion-exclusions.json',
-    carriesLevels: false,
-  }),
-]);
+/** Closed outcome list for reading one v1 settings entry (chosen or unchosen copy alike). */
+export type V1SettingsEntryOutcome =
+  | { readonly outcome: 'applied'; readonly payload: SettingsPayload }
+  | { readonly outcome: 'applied_protective'; readonly payload: SettingsPayload }
+  | { readonly outcome: 'not_applied'; readonly carriesLevel: boolean }
+  | { readonly outcome: 'unreadable' };
+
+const SETTINGS_ROWS: readonly [V1SettingsFileKind, string][] = [
+  ['tier_rules', 'tier-rules.json'],
+  ['privacy_profile', 'privacy.json'],
+  ['mail_source_scopes', 'mail-source-scopes.json'],
+  ['chat_floors', 'chat-floors.json'],
+  ['file_source_scopes', 'file-source-scopes.json'],
+  ['ingestion_exclusions', 'sources/ingestion-exclusions.json'],
+];
+export const V1_SETTINGS_PLACES = Object.freeze(
+  SETTINGS_ROWS.map(([kind, relPath]) => Object.freeze({ kind, relPath })),
+);
 
 const MATCH_TO_TARGET: Readonly<Record<V1RuleMatchKind, OwnerRuleTargetKind>> = {
   pathPrefix: 'folder',
@@ -130,17 +125,29 @@ const MATCH_TO_TARGET: Readonly<Record<V1RuleMatchKind, OwnerRuleTargetKind>> = 
   source: 'source',
   item: 'item',
 };
-
 const MAIL_SENDER_RE = /^(?:[^\s@"()]+)?@[a-z0-9.-]+\.[a-z]{2,}$/;
+const DISPOSITION_MODE: Readonly<Record<string, SyncMode>> = {
+  metadata_only: 'names_only',
+  on_demand: 'names_only',
+  names_only: 'names_only',
+  ingest: 'full',
+  full: 'full',
+  exclude: 'skip',
+  skip: 'skip',
+};
+const EXCLUSION_MODE: Readonly<Record<string, SyncMode>> = {
+  metadata_only: 'names_only',
+  on_demand: 'names_only',
+  exclude: 'skip',
+};
+const UNREADABLE: V1SettingsEntryOutcome = Object.freeze({ outcome: 'unreadable' });
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+const isObj = (v: unknown): v is Record<string, unknown> =>
   Boolean(v && typeof v === 'object' && !Array.isArray(v));
-
+const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+const formatPair = (raw: string, real: string): string =>
+  raw === real ? real : `${raw} (${real})`;
 export const normalizeScopePath = (k: string): string => k.trim().replace(/\/+$/, '').toLowerCase();
-
-function formatPair(rawPath: string, realPath: string): string {
-  return rawPath === realPath ? realPath : `${rawPath} (${realPath})`;
-}
 
 export interface RuleSpec {
   readonly id: string;
@@ -155,7 +162,6 @@ export interface RuleSpec {
 
 export function makeMigratedOwnerRule(s: RuleSpec): MigratedOwnerRule {
   const strength = s.str ?? 'force';
-  const match = { kind: s.kind, value: s.val };
   const meta = {
     strength,
     v1_match_kind: s.kind,
@@ -168,7 +174,7 @@ export function makeMigratedOwnerRule(s: RuleSpec): MigratedOwnerRule {
     source: s.src,
     strength,
     place: s.place,
-    match,
+    match: { kind: s.kind, value: s.val },
     ruleInput: {
       id: s.id,
       target_kind: MATCH_TO_TARGET[s.kind],
@@ -182,33 +188,28 @@ export function makeMigratedOwnerRule(s: RuleSpec): MigratedOwnerRule {
 }
 
 function parseRuleMatch(raw: unknown): MigratedOwnerRule['match'] | null {
-  if (!isPlainObject(raw)) return null;
-  if (
-    typeof raw.kind === 'string' &&
-    typeof raw.value === 'string' &&
-    raw.value.trim() &&
-    Object.hasOwn(MATCH_TO_TARGET, raw.kind)
-  ) {
-    return { kind: raw.kind as V1RuleMatchKind, value: raw.value.trim() };
+  if (!isObj(raw)) return null;
+  const val = str(raw.value);
+  if (typeof raw.kind === 'string' && val && Object.hasOwn(MATCH_TO_TARGET, raw.kind)) {
+    return { kind: raw.kind as V1RuleMatchKind, value: val };
   }
   for (const kind of Object.keys(MATCH_TO_TARGET) as V1RuleMatchKind[]) {
-    if (typeof raw[kind] === 'string' && raw[kind].trim()) return { kind, value: raw[kind].trim() };
+    const v = str(raw[kind]);
+    if (v) return { kind, value: v };
   }
   return null;
 }
 
-function mapV1DispositionToSyncMode(state: unknown): SyncMode | null {
-  if (state === 'metadata_only' || state === 'on_demand' || state === 'names_only')
-    return 'names_only';
-  if (state === 'ingest' || state === 'full') return 'full';
-  if (state === 'exclude' || state === 'skip') return 'skip';
-  return null;
-}
-
-function mapExclusionMode(mode: unknown): SyncMode | null {
-  if (mode === 'metadata_only' || mode === 'on_demand') return 'names_only';
-  if (mode === 'exclude') return 'skip';
-  return null;
+function parseStringList(raw: unknown): string[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (const item of raw) {
+    const v = str(item);
+    if (!v) return null;
+    out.push(v);
+  }
+  return out;
 }
 
 interface DiscoveredCopy {
@@ -216,18 +217,13 @@ interface DiscoveredCopy {
   readonly realPath: string;
   readonly bytes: Buffer;
 }
-
-function collectCandidateDirs(
-  resolved: V1ResolvedRoots,
-  opts: V1OwnerRulesOptions,
-): readonly string[] {
-  return [
-    ...(opts.ownerConfigDir ? [opts.ownerConfigDir] : []),
-    join(resolved.primaryRoot, 'olympus-config'),
-    resolved.primaryRoot,
-    ...resolved.configRoots,
-    ...opts.homeConfigRoots,
-  ];
+interface RawEntry {
+  readonly raw: unknown;
+  readonly index: number;
+  readonly seq: number;
+  readonly sourceId?: string | null;
+  readonly approved?: boolean;
+  readonly badContainer?: boolean;
 }
 
 function discoverSettingsCopies(
@@ -236,293 +232,226 @@ function discoverSettingsCopies(
   relPath: string,
   opts: V1OwnerRulesOptions,
 ): readonly DiscoveredCopy[] {
+  const dirs = [
+    ...(opts.ownerConfigDir ? [opts.ownerConfigDir] : []),
+    join(resolved.primaryRoot, 'olympus-config'),
+    resolved.primaryRoot,
+    ...resolved.configRoots,
+    ...opts.homeConfigRoots,
+  ];
   const byReal = new Map<string, DiscoveredCopy>();
-  for (const dir of collectCandidateDirs(resolved, opts)) {
+  for (const dir of dirs) {
     const rawPath = join(dir, relPath);
     resolveV1PathInRoots(rawPath, ctx.places.readRoots);
     if (!existsSync(rawPath)) continue;
     const realPath = resolveV1PathInRoots(rawPath, ctx.places.readRoots);
-    if (byReal.has(realPath)) continue;
-    const bytes = readV1FileBytes(rawPath, ctx);
-    byReal.set(realPath, { rawPath, realPath, bytes });
+    if (!byReal.has(realPath)) {
+      byReal.set(realPath, { rawPath, realPath, bytes: readV1FileBytes(rawPath, ctx) });
+    }
   }
   return [...byReal.values()];
 }
 
-interface ParsedSettingsOutcome {
-  readonly rules: MigratedOwnerRule[];
-  readonly fileSourceScopes: V1FolderScopeSelection[];
-  readonly ingestionExclusions: V1IngestionExclusionRule[];
-  readonly counts: V1EntryOutcomeCount;
-  readonly levelRaises: number;
-}
-
-function parseSettingsDocument(
-  spec: SettingsPlaceSpec,
-  copy: DiscoveredCopy,
-  strict: boolean,
-): ParsedSettingsOutcome | null {
+/** Parses JSON and extracts raw entry envelopes; returns null when the file is not a document. */
+function extractSettingsEntries(
+  kind: V1SettingsFileKind,
+  bytes: Buffer,
+): readonly RawEntry[] | null {
   let doc: unknown;
   try {
-    doc = JSON.parse(copy.bytes.toString('utf8'));
+    doc = JSON.parse(bytes.toString('utf8'));
   } catch {
-    if (!strict) return null;
-    throw new Error(`v1_settings_invalid: cannot parse ${formatPair(copy.rawPath, copy.realPath)}`);
+    return null;
   }
-  if (!isPlainObject(doc)) {
-    if (!strict) return null;
-    throw new Error(
-      `v1_settings_invalid: root of ${formatPair(copy.rawPath, copy.realPath)} must be a JSON object`,
-    );
-  }
-
-  const counts: V1EntryOutcomeCount = { read: 0, yielded: 0, noLevel: 0, notUnderstood: 0 };
-  const rules: MigratedOwnerRule[] = [];
-  const fileSourceScopes: V1FolderScopeSelection[] = [];
-  const ingestionExclusions: V1IngestionExclusionRule[] = [];
-  let levelRaises = 0;
-
-  function failEntry(index: number): never {
-    counts.notUnderstood += 1;
-    throw new Error(
-      `v1_settings_entry_invalid: ${formatPair(copy.rawPath, copy.realPath)} entry at index ${index} is not understood`,
-    );
-  }
-  function failDoc(): never {
-    throw new Error(
-      `v1_settings_invalid: unexpected structure in ${formatPair(copy.rawPath, copy.realPath)}`,
-    );
-  }
-  const addRule = (rs: RuleSpec): void => {
-    counts.yielded += 1;
-    if (rs.tier > LEVEL_PRIVATE) levelRaises += 1;
-    rules.push(makeMigratedOwnerRule(rs));
+  if (!isObj(doc)) return null;
+  const entries: RawEntry[] = [];
+  let seq = 0;
+  const pushList = (list: unknown, extra?: Partial<RawEntry>): boolean => {
+    if (list === undefined) return true;
+    if (!Array.isArray(list)) return false;
+    for (let i = 0; i < list.length; i += 1) {
+      entries.push({ raw: list[i], index: i, seq: seq++, ...extra });
+    }
+    return true;
   };
 
-  try {
-    if (spec.kind === 'tier_rules') {
-      if (doc.rules !== undefined && !Array.isArray(doc.rules)) failDoc();
-      const list = (doc.rules as unknown[] | undefined) ?? [];
-      for (let i = 0; i < list.length; i += 1) {
-        counts.read += 1;
-        const r = list[i];
-        if (!isPlainObject(r)) failEntry(i);
-        const m = parseRuleMatch(r.match);
-        const badStrength =
-          r.strength !== undefined && r.strength !== 'prior' && r.strength !== 'force';
-        if (
-          typeof r.id !== 'string' ||
-          !r.id.trim() ||
-          typeof r.tier !== 'string' ||
-          !r.tier.trim() ||
-          !m ||
-          badStrength
-        ) {
-          failEntry(i);
-        }
-        const tier = V1_LEVEL_PLACE_BY_ID.owner_tier_rule.mapRaw(r.tier).claim;
-        addRule({
-          id: r.id,
-          src: typeof r.source === 'string' ? r.source : null,
-          str: r.strength === 'force' ? 'force' : 'prior',
-          place: 'owner_tier_rule',
-          kind: m.kind,
-          val: m.value,
-          tier,
-        });
-      }
-    } else if (spec.kind === 'privacy_profile') {
-      if (doc.rules !== undefined && !Array.isArray(doc.rules)) failDoc();
-      const list = (doc.rules as unknown[] | undefined) ?? [];
-      for (let i = 0; i < list.length; i += 1) {
-        counts.read += 1;
-        const r = list[i];
-        if (!isPlainObject(r) || typeof r.kind !== 'string') failEntry(i);
-        const val =
-          (typeof r.key === 'string' && r.key.trim()) ||
-          (typeof r.value === 'string' && r.value.trim()) ||
-          '';
-        if (!val) failEntry(i);
-        const src =
-          typeof r.source_id === 'string'
-            ? (findV1SourceSpec(r.source_id)?.v1Provider ?? r.source_id)
-            : null;
-        const kind: V1RuleMatchKind | null =
-          r.kind === 'folder'
-            ? src === 'dropbox'
-              ? 'pathPrefix'
-              : 'folderKey'
-            : r.kind === 'chat' || r.kind === 'label' || r.kind === 'sender'
-              ? r.kind
-              : null;
-        if (!kind) failEntry(i);
-        addRule({
-          id: `privacy-${src ?? 'any'}-${kind}-${i}`,
-          src,
-          place: 'privacy_profile_rule',
-          kind,
-          val,
-          tier: LEVEL_SECURE,
-        });
-      }
-    } else if (spec.kind === 'chat_floors') {
-      if (doc.floors !== undefined && !Array.isArray(doc.floors)) failDoc();
-      const list = (doc.floors as unknown[] | undefined) ?? [];
-      for (let i = 0; i < list.length; i += 1) {
-        counts.read += 1;
-        const f = list[i];
-        if (
-          !isPlainObject(f) ||
-          typeof f.chat !== 'string' ||
-          !f.chat.trim() ||
-          typeof f.tier !== 'string' ||
-          !f.tier.trim()
-        ) {
-          failEntry(i);
-        }
-        const src = typeof f.source === 'string' ? f.source : null;
-        const tier = V1_LEVEL_PLACE_BY_ID.source_scope_rule.mapRaw(f.tier).claim;
-        addRule({
-          id: `v1-chat-floor-${src ?? 'any'}-${i}`,
-          src,
-          place: 'source_scope_rule',
-          kind: 'chat',
-          val: f.chat.trim(),
-          tier,
-        });
-      }
-    } else if (spec.kind === 'mail_source_scopes') {
-      let mailIdx = 0;
-      const scopeLists: unknown[][] = [];
-      const collectScope = (scopeObj: unknown) => {
-        if (!isPlainObject(scopeObj)) failDoc();
-        if (scopeObj.always_private_senders !== undefined) {
-          if (!Array.isArray(scopeObj.always_private_senders)) failDoc();
-          scopeLists.push(scopeObj.always_private_senders);
-        }
-      };
-      if (doc.mail_scope !== undefined) collectScope(doc.mail_scope);
-      if (doc.carried_owner_rules !== undefined) collectScope(doc.carried_owner_rules);
-      if (doc.approvals !== undefined) {
-        const vals = Array.isArray(doc.approvals)
-          ? doc.approvals
-          : isPlainObject(doc.approvals)
-            ? Object.values(doc.approvals)
-            : failDoc();
-        for (const app of vals) {
-          if (!isPlainObject(app)) failDoc();
-          if (app.mail_scope !== undefined) collectScope(app.mail_scope);
-        }
-      }
-      for (const senders of scopeLists) {
-        for (let i = 0; i < senders.length; i += 1) {
-          counts.read += 1;
-          const raw = senders[i];
-          const sender = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-          if (!sender || !MAIL_SENDER_RE.test(sender)) failEntry(i);
-          addRule({
-            id: `v1-mail-scope-sender-${mailIdx++}`,
-            src: 'gmail',
-            place: 'source_scope_rule',
-            kind: 'sender',
-            val: sender,
-            tier: LEVEL_SECURE,
-          });
-        }
-      }
-    } else if (spec.kind === 'file_source_scopes') {
-      const readSelection = (
-        sel: unknown,
-        index: number,
-        sourceId: string | null,
-        active: boolean,
-      ) => {
-        counts.read += 1;
-        if (!isPlainObject(sel) || typeof sel.key !== 'string' || !sel.key.trim()) failEntry(index);
-        const syncMode = mapV1DispositionToSyncMode(sel.state);
-        if (!syncMode) failEntry(index);
-        counts.noLevel += 1;
-        if (!active) return;
-        const effectiveSourceId =
-          sourceId ?? (typeof sel.source_id === 'string' ? sel.source_id : null);
-        const foundSpec = effectiveSourceId ? findV1SourceSpec(effectiveSourceId) : undefined;
-        fileSourceScopes.push({
-          sourceId: effectiveSourceId?.toLowerCase() ?? null,
-          provider: foundSpec?.v1Provider.toLowerCase() ?? effectiveSourceId?.toLowerCase() ?? null,
-          rawKey: sel.key.trim(),
-          normKey: normalizeScopePath(sel.key),
-          syncMode,
-        });
-      };
-      if (doc.approvals !== undefined) {
-        if (!Array.isArray(doc.approvals)) failDoc();
-        for (let a = 0; a < doc.approvals.length; a += 1) {
-          const app = doc.approvals[a];
-          if (!isPlainObject(app)) failEntry(a);
-          const approved = app.status === undefined || app.status === 'approved';
-          const sid = typeof app.source_id === 'string' ? app.source_id : null;
-          if (app.selections !== undefined) {
-            if (!Array.isArray(app.selections)) failDoc();
-            for (let i = 0; i < app.selections.length; i += 1) {
-              readSelection(app.selections[i], i, sid, approved);
-            }
-          }
-        }
-      }
-      if (doc.selections !== undefined) {
-        if (!Array.isArray(doc.selections)) failDoc();
-        for (let i = 0; i < doc.selections.length; i += 1) {
-          readSelection(doc.selections[i], i, null, true);
-        }
-      }
-    } else if (spec.kind === 'ingestion_exclusions') {
-      if (doc.rules !== undefined && !Array.isArray(doc.rules)) failDoc();
-      const list = (doc.rules as unknown[] | undefined) ?? [];
-      for (let i = 0; i < list.length; i += 1) {
-        counts.read += 1;
-        const r = list[i];
-        if (!isPlainObject(r)) failEntry(i);
-        const syncMode = mapExclusionMode(r.mode);
-        if (!syncMode) failEntry(i);
-        const rawSources = r.sources === undefined ? [] : r.sources;
-        const rawPrefixes = r.path_prefixes === undefined ? [] : r.path_prefixes;
-        const rawFolders = r.folder_ids === undefined ? [] : r.folder_ids;
-        if (
-          !Array.isArray(rawSources) ||
-          !Array.isArray(rawPrefixes) ||
-          !Array.isArray(rawFolders)
-        ) {
-          failEntry(i);
-        }
-        const sources: string[] = [];
-        const providers: string[] = [];
-        for (const s of rawSources) {
-          if (typeof s !== 'string' || !s.trim()) failEntry(i);
-          const norm = s.trim().toLowerCase();
-          sources.push(norm);
-          const foundSpec = findV1SourceSpec(s.trim());
-          providers.push(foundSpec?.v1Provider.toLowerCase() ?? norm);
-        }
-        const pathPrefixes: { readonly raw: string; readonly norm: string }[] = [];
-        for (const p of rawPrefixes) {
-          if (typeof p !== 'string' || !p.trim()) failEntry(i);
-          pathPrefixes.push({ raw: p.trim(), norm: normalizeScopePath(p) });
-        }
-        const folderIds: string[] = [];
-        for (const f of rawFolders) {
-          if (typeof f !== 'string' || !f.trim()) failEntry(i);
-          folderIds.push(f.trim().toLowerCase());
-        }
-        counts.noLevel += 1;
-        ingestionExclusions.push({ sources, providers, pathPrefixes, folderIds, syncMode });
+  if (kind === 'tier_rules' || kind === 'privacy_profile' || kind === 'ingestion_exclusions') {
+    return pushList(doc.rules) ? entries : null;
+  }
+  if (kind === 'chat_floors') return pushList(doc.floors) ? entries : null;
+  if (kind === 'mail_source_scopes') {
+    const readScope = (o: unknown) => isObj(o) && pushList(o.always_private_senders);
+    if (doc.mail_scope !== undefined && !readScope(doc.mail_scope)) return null;
+    if (doc.carried_owner_rules !== undefined && !readScope(doc.carried_owner_rules)) return null;
+    if (doc.approvals !== undefined) {
+      const vals = Array.isArray(doc.approvals)
+        ? doc.approvals
+        : isObj(doc.approvals)
+          ? Object.values(doc.approvals)
+          : null;
+      if (
+        !vals ||
+        vals.some((a) => !isObj(a) || (a.mail_scope !== undefined && !readScope(a.mail_scope)))
+      ) {
+        return null;
       }
     }
-  } catch (err) {
-    if (!strict) return null;
-    throw err;
+    return entries;
+  }
+  if (doc.approvals !== undefined) {
+    if (!Array.isArray(doc.approvals)) return null;
+    for (let a = 0; a < doc.approvals.length; a += 1) {
+      const app = doc.approvals[a];
+      if (!isObj(app)) {
+        entries.push({ raw: app, index: a, seq: seq++, badContainer: true });
+        continue;
+      }
+      const approved = app.status === undefined || app.status === 'approved';
+      const sourceId = typeof app.source_id === 'string' ? app.source_id : null;
+      if (!pushList(app.selections, { sourceId, approved })) return null;
+    }
+  }
+  return pushList(doc.selections, { sourceId: null, approved: true }) ? entries : null;
+}
+
+function ruleOutcome(rule: MigratedOwnerRule, chosen: boolean): V1SettingsEntryOutcome {
+  const raisesLevel = (rule.ruleInput.tier ?? LEVEL_PRIVATE) > LEVEL_PRIVATE;
+  if (chosen) return { outcome: 'applied', payload: { kind: 'rule', rule, raisesLevel } };
+  return raisesLevel
+    ? { outcome: 'applied_protective', payload: { kind: 'rule', rule, raisesLevel: true } }
+    : { outcome: 'not_applied', carriesLevel: true };
+}
+
+function parseRuleEntry(kind: V1SettingsFileKind, entry: RawEntry): RuleSpec | null {
+  const r = entry.raw;
+  if (kind === 'tier_rules') {
+    if (!isObj(r)) return null;
+    const id = str(r.id);
+    const tierRaw = str(r.tier);
+    const m = parseRuleMatch(r.match);
+    const badStr = r.strength !== undefined && r.strength !== 'prior' && r.strength !== 'force';
+    if (!id || !tierRaw || !m || badStr) return null;
+    return {
+      id: r.id as string,
+      src: typeof r.source === 'string' ? r.source : null,
+      str: r.strength === 'force' ? 'force' : 'prior',
+      place: 'owner_tier_rule',
+      kind: m.kind,
+      val: m.value,
+      tier: V1_LEVEL_PLACE_BY_ID.owner_tier_rule.mapRaw(tierRaw).claim,
+    };
+  }
+  if (kind === 'privacy_profile') {
+    if (!isObj(r) || typeof r.kind !== 'string') return null;
+    const val = str(r.key) ?? str(r.value);
+    const src =
+      typeof r.source_id === 'string'
+        ? (findV1SourceSpec(r.source_id)?.v1Provider ?? r.source_id)
+        : null;
+    const mk: V1RuleMatchKind | null =
+      r.kind === 'folder'
+        ? src === 'dropbox'
+          ? 'pathPrefix'
+          : 'folderKey'
+        : r.kind === 'chat' || r.kind === 'label' || r.kind === 'sender'
+          ? r.kind
+          : null;
+    return val && mk
+      ? {
+          id: `privacy-${src ?? 'any'}-${mk}-${entry.index}`,
+          src,
+          place: 'privacy_profile_rule',
+          kind: mk,
+          val,
+          tier: LEVEL_SECURE,
+        }
+      : null;
+  }
+  if (kind === 'chat_floors') {
+    if (!isObj(r)) return null;
+    const chat = str(r.chat);
+    const tierRaw = str(r.tier);
+    if (!chat || !tierRaw) return null;
+    const src = typeof r.source === 'string' ? r.source : null;
+    return {
+      id: `v1-chat-floor-${src ?? 'any'}-${entry.index}`,
+      src,
+      place: 'source_scope_rule',
+      kind: 'chat',
+      val: chat,
+      tier: V1_LEVEL_PLACE_BY_ID.source_scope_rule.mapRaw(tierRaw).claim,
+    };
+  }
+  const sender = str(r)?.toLowerCase() ?? '';
+  return sender && MAIL_SENDER_RE.test(sender)
+    ? {
+        id: `v1-mail-scope-sender-${entry.seq}`,
+        src: 'gmail',
+        place: 'source_scope_rule',
+        kind: 'sender',
+        val: sender,
+        tier: LEVEL_SECURE,
+      }
+    : null;
+}
+
+/** Sole entry reader for both chosen and unchosen settings copies (closed 4-outcome union). */
+export function readV1SettingsEntry(
+  kind: V1SettingsFileKind,
+  entry: RawEntry,
+  chosen: boolean,
+): V1SettingsEntryOutcome {
+  if (entry.badContainer) return UNREADABLE;
+  if (kind !== 'file_source_scopes' && kind !== 'ingestion_exclusions') {
+    const spec = parseRuleEntry(kind, entry);
+    return spec ? ruleOutcome(makeMigratedOwnerRule(spec), chosen) : UNREADABLE;
+  }
+  const r = entry.raw;
+  if (!isObj(r)) return UNREADABLE;
+
+  if (kind === 'file_source_scopes') {
+    const key = str(r.key);
+    const syncMode = typeof r.state === 'string' ? (DISPOSITION_MODE[r.state] ?? null) : null;
+    if (!key || !syncMode) return UNREADABLE;
+    if (entry.approved === false) return { outcome: 'not_applied', carriesLevel: false };
+    const sid = entry.sourceId ?? (typeof r.source_id === 'string' ? r.source_id : null);
+    const scope: V1FolderScopeSelection = {
+      sourceId: sid?.toLowerCase() ?? null,
+      provider:
+        (sid ? findV1SourceSpec(sid)?.v1Provider : null)?.toLowerCase() ??
+        sid?.toLowerCase() ??
+        null,
+      rawKey: key,
+      normKey: normalizeScopePath(key),
+      syncMode,
+      ...(chosen ? {} : { fromUnchosenCopy: true }),
+    };
+    if (chosen) return { outcome: 'applied', payload: { kind: 'scope', scope } };
+    return syncMode === 'names_only' || syncMode === 'skip'
+      ? { outcome: 'applied_protective', payload: { kind: 'scope', scope } }
+      : { outcome: 'not_applied', carriesLevel: false };
   }
 
-  return { rules, fileSourceScopes, ingestionExclusions, counts, levelRaises };
+  const syncMode = typeof r.mode === 'string' ? (EXCLUSION_MODE[r.mode] ?? null) : null;
+  const rawSources = parseStringList(r.sources);
+  const rawPrefixes = parseStringList(r.path_prefixes);
+  const rawFolders = parseStringList(r.folder_ids);
+  if (!syncMode || !rawSources || !rawPrefixes || !rawFolders) return UNREADABLE;
+  return {
+    outcome: chosen ? 'applied' : 'applied_protective',
+    payload: {
+      kind: 'exclusion',
+      exclusion: {
+        sources: rawSources.map((s) => s.toLowerCase()),
+        providers: rawSources.map(
+          (s) => findV1SourceSpec(s)?.v1Provider.toLowerCase() ?? s.toLowerCase(),
+        ),
+        pathPrefixes: rawPrefixes.map((p) => ({ raw: p, norm: normalizeScopePath(p) })),
+        folderIds: rawFolders.map((f) => f.toLowerCase()),
+        syncMode,
+      },
+    },
+  };
 }
 
 /** Loads every v1 settings file across all candidate locations with Wall 6 guarantees. */
@@ -538,30 +467,78 @@ export function loadV1Settings(
   const ignoredSettingsCopies: V1IgnoredSettingsCopy[] = [];
 
   const chosenDir = options.ownerConfigDir ?? null;
-  if (chosenDir !== null) {
-    resolveV1PathInRoots(chosenDir, ctx.places.readRoots);
-  }
+  if (chosenDir !== null) resolveV1PathInRoots(chosenDir, ctx.places.readRoots);
 
-  for (const spec of V1_SETTINGS_PLACES) {
-    const copies = discoverSettingsCopies(resolved, ctx, spec.relPath, options);
+  const applyCopy = (kind: V1SettingsFileKind, copy: DiscoveredCopy, chosen: boolean): void => {
+    const entries = extractSettingsEntries(kind, copy.bytes);
+    if (entries === null) {
+      if (chosen)
+        throw new Error(
+          `v1_settings_invalid: cannot read ${formatPair(copy.rawPath, copy.realPath)}`,
+        );
+      ignoredSettingsCopies.push({ path: copy.realPath, readable: false });
+      return;
+    }
+    const counts: V1EntryOutcomeCount = { read: 0, yielded: 0, noLevel: 0, notUnderstood: 0 };
+    let levelRaises = 0;
+    let protectiveEntriesApplied = 0;
+    for (const entry of entries) {
+      counts.read += 1;
+      const res = readV1SettingsEntry(kind, entry, chosen);
+      if (res.outcome === 'unreadable') {
+        counts.notUnderstood += 1;
+        if (chosen) {
+          throw new Error(
+            `v1_settings_entry_invalid: ${formatPair(copy.rawPath, copy.realPath)} entry at index ${entry.index} is not understood`,
+          );
+        }
+        continue;
+      }
+      if (res.outcome === 'not_applied') {
+        if (!res.carriesLevel) counts.noLevel += 1;
+        continue;
+      }
+      if (res.outcome === 'applied_protective') protectiveEntriesApplied += 1;
+      if (res.payload.kind === 'rule') {
+        counts.yielded += 1;
+        if (res.payload.raisesLevel) levelRaises += 1;
+        ownerRules.push(res.payload.rule);
+      } else if (res.payload.kind === 'scope') {
+        counts.noLevel += 1;
+        fileSourceScopes.push(res.payload.scope);
+      } else {
+        counts.noLevel += 1;
+        ingestionExclusions.push(res.payload.exclusion);
+      }
+    }
+    settingsEntryCounts[copy.realPath] = counts;
+    if (!chosen) {
+      ignoredSettingsCopies.push({
+        path: copy.realPath,
+        entries: counts.read,
+        levelRaises,
+        protectiveEntriesApplied,
+      });
+    }
+  };
+
+  for (const { kind, relPath } of V1_SETTINGS_PLACES) {
+    const copies = discoverSettingsCopies(resolved, ctx, relPath, options);
     if (copies.length === 0) continue;
-
     let active: DiscoveredCopy | null = null;
     let ignored: DiscoveredCopy[] = [];
-
     if (chosenDir === null) {
       const first = copies[0]!;
-      for (let i = 1; i < copies.length; i += 1) {
-        const other = copies[i]!;
+      for (const other of copies.slice(1)) {
         if (!first.bytes.equals(other.bytes)) {
           throw new Error(
-            `v1_settings_conflict: conflicting copies of ${spec.relPath} at ${formatPair(first.rawPath, first.realPath)} and ${formatPair(other.rawPath, other.realPath)}; select one via ownerConfigDir`,
+            `v1_settings_conflict: conflicting copies of ${relPath} at ${formatPair(first.rawPath, first.realPath)} and ${formatPair(other.rawPath, other.realPath)}; select one via ownerConfigDir`,
           );
         }
       }
       active = first;
     } else {
-      const selectedRaw = join(chosenDir, spec.relPath);
+      const selectedRaw = join(chosenDir, relPath);
       const selectedReal = existsSync(selectedRaw)
         ? resolveV1PathInRoots(selectedRaw, ctx.places.readRoots)
         : null;
@@ -570,42 +547,8 @@ export function loadV1Settings(
         (c) => c.realPath !== selectedReal && !(active && c.bytes.equals(active.bytes)),
       );
     }
-
-    if (active) {
-      const parsed = parseSettingsDocument(spec, active, true)!;
-      settingsEntryCounts[active.realPath] = parsed.counts;
-      ownerRules.push(...parsed.rules);
-      fileSourceScopes.push(...parsed.fileSourceScopes);
-      ingestionExclusions.push(...parsed.ingestionExclusions);
-    }
-
-    for (const copy of ignored) {
-      const summary = parseSettingsDocument(spec, copy, false);
-      if (!summary) {
-        ignoredSettingsCopies.push({ path: copy.realPath, readable: false });
-      } else {
-        const protectiveRules = summary.rules.filter(
-          (r) => (r.ruleInput.tier ?? LEVEL_PRIVATE) > LEVEL_PRIVATE,
-        );
-        const protectiveScopes = summary.fileSourceScopes.filter(
-          (s) => s.syncMode === 'names_only' || s.syncMode === 'skip',
-        );
-        const protectiveExclusions = summary.ingestionExclusions;
-        ownerRules.push(...protectiveRules);
-        for (const s of protectiveScopes) {
-          fileSourceScopes.push({ ...s, fromUnchosenCopy: true });
-        }
-        ingestionExclusions.push(...protectiveExclusions);
-        const protectiveEntriesApplied =
-          protectiveRules.length + protectiveScopes.length + protectiveExclusions.length;
-        ignoredSettingsCopies.push({
-          path: copy.realPath,
-          entries: summary.counts.read,
-          levelRaises: summary.levelRaises,
-          protectiveEntriesApplied,
-        });
-      }
-    }
+    if (active) applyCopy(kind, active, true);
+    for (const copy of ignored) applyCopy(kind, copy, false);
   }
 
   return {

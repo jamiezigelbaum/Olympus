@@ -25,6 +25,7 @@ import {
   type OverrideEntry,
   type RawChunk,
   type SecretLocRow,
+  type SnifferVerdictRow,
   type StoreCopy,
   type TierCopyRow,
   type WindowVerdictRow,
@@ -144,20 +145,12 @@ export function collectSubjectKeys(
   secRows: readonly SecretLocRow[],
 ): string[] {
   const seen = new Set<string>();
+  const add = (p: string, a: string, c: string, id: string) => seen.add(v1SubjectKey(p, a, c, id));
   for (const c of copies)
-    seen.add(v1SubjectKey(c.row.provider, c.row.account_scope, c.row.conv, c.row.provider_item_id));
-  for (const l of ledgerRows)
-    seen.add(
-      v1SubjectKey(l.provider, l.account_scope, l.conversation_key ?? '', l.provider_item_id),
-    );
-  for (const tc of tierCopyRows)
-    seen.add(
-      v1SubjectKey(tc.provider, tc.account_scope, tc.conversation_key ?? '', tc.provider_item_id),
-    );
-  for (const s of secRows)
-    seen.add(
-      v1SubjectKey(s.provider, s.account_scope, s.conversation_key ?? '', s.provider_item_id),
-    );
+    add(c.row.provider, c.row.account_scope, c.row.conv, c.row.provider_item_id);
+  for (const r of [...ledgerRows, ...tierCopyRows, ...secRows]) {
+    add(r.provider, r.account_scope, r.conversation_key ?? '', r.provider_item_id);
+  }
   return [...seen];
 }
 
@@ -246,10 +239,11 @@ export interface CollectLevelInput {
   readonly overrideEntries: readonly OverrideEntry[];
   readonly intentKinds: readonly string[];
   readonly secRows: readonly SecretLocRow[];
-  readonly snifferVerdicts: readonly string[];
+  readonly snifferVerdicts: readonly SnifferVerdictRow[];
   readonly windowRows: readonly WindowVerdictRow[];
   readonly chosenChunks: readonly RawChunk[];
   readonly primarySubj: string | null;
+  readonly primaryContentHash: string | null;
   readonly rawBody: string;
   readonly windowsByCopy: ReadonlyMap<string, Map<number, string[]>>;
   readonly matchedRules: readonly MigratedOwnerRule[];
@@ -323,9 +317,17 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
   for (const k of p.intentKinds)
     if (k === 'secret') add('tier_write_intent', LEVEL_SECRET, 'item', true);
   for (let i = 0; i < p.secRows.length; i += 1) add('secret_location', LEVEL_SECRET, 'item', true);
-  for (const v of p.snifferVerdicts) mapAdd('sniffer_verdict', v, 'current_body', false);
 
   const curHashes = new Set(p.chosenChunks.map((c) => c.content_hash));
+  if (p.primaryContentHash) curHashes.add(p.primaryContentHash);
+  for (const v of p.snifferVerdicts) {
+    const isCur =
+      p.primarySubj !== null &&
+      v.model_subject === p.primarySubj &&
+      (v.content_hash === null || curHashes.has(v.content_hash));
+    mapAdd('sniffer_verdict', v.tier, isCur ? 'current_body' : 'older_copy', false);
+  }
+
   const winOk = areCurrentWindowsComplete(
     p.rawBody,
     p.chosenChunks,

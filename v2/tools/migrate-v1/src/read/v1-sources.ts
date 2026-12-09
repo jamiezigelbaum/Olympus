@@ -1,6 +1,7 @@
 // Declarative table of all ten v1 sources and read-only store/sidecar discovery.
+// Source/slot/store directories are owner configuration; top-level dataDir is streamed via opendirSync.
 
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, opendirSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ConversationKind, GroupingKind, MediaKind } from '@olympus/memory-core';
 import { V1_LEGACY_WHATSAPP_SOURCE_ID } from './v1-levels.ts';
@@ -113,6 +114,18 @@ function parseStoreFile(file: string): { family: string | null; domain: V1TrustD
       : null;
 }
 
+/** Streams directory entry names one at a time without materializing an unbounded listing. */
+function forEachDirName(dirPath: string, onName: (name: string) => void): void {
+  const dir = opendirSync(dirPath);
+  try {
+    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+      onName(entry.name);
+    }
+  } finally {
+    dir.closeSync();
+  }
+}
+
 export function discoverV1TierSets(
   resolved: V1ResolvedRoots,
   ctx: V1ReadContext,
@@ -156,6 +169,7 @@ export function discoverV1TierSets(
     byKey.set(k, cur);
   };
 
+  // Configuration layout: sources/<sourceId>/<slot>/stores/<domain>.sqlite.
   const sourcesDir = safeDir(join(dataDir, 'sources'));
   if (sourcesDir) {
     for (const srcDir of readdirSync(sourcesDir).sort()) {
@@ -185,7 +199,11 @@ export function discoverV1TierSets(
   const archiveSpec = findV1SourceSpec('archive.imports');
   const realDataDir = safeDir(dataDir);
   if (archiveSpec && realDataDir) {
-    for (const file of readdirSync(realDataDir).sort()) {
+    const matched: string[] = [];
+    forEachDirName(realDataDir, (file) => {
+      if (LEGACY_ARCHIVE_RE.test(file)) matched.push(file);
+    });
+    for (const file of matched.sort()) {
       const m = LEGACY_ARCHIVE_RE.exec(file);
       const full = m ? safeFile(join(realDataDir, file)) : null;
       if (m && full) {
@@ -217,20 +235,21 @@ export function discoverV1TierSets(
     const sidecars = (suffix: string): string[] => {
       const seen = new Set<string>();
       for (const d of ALL_DOMAINS) {
-        const a = e.stores[d]
-          ? safeFile(`${e.stores[d]!.replace(/\.sqlite$/, '')}${suffix}`)
-          : null;
-        if (a) seen.add(a);
-        const b = e.storesDir
-          ? safeFile(join(e.storesDir, `${e.family ? `${e.family}.` : ''}${d}${suffix}`))
-          : null;
-        if (b) seen.add(b);
+        for (const p of [
+          e.stores[d] ? `${e.stores[d]!.replace(/\.sqlite$/, '')}${suffix}` : null,
+          e.storesDir ? join(e.storesDir, `${e.family ? `${e.family}.` : ''}${d}${suffix}`) : null,
+        ]) {
+          const ok = p ? safeFile(p) : null;
+          if (ok) seen.add(ok);
+        }
       }
       return [...seen];
     };
-    const ledgerPaths = sidecars('.tier-ledger.sqlite');
-    const snifferPaths = sidecars('.tier-sniffer.sqlite');
-    const secretLocationsPaths = sidecars('.secret-locations.sqlite');
+    const [ledgerPaths, snifferPaths, secretLocationsPaths] = [
+      sidecars('.tier-ledger.sqlite'),
+      sidecars('.tier-sniffer.sqlite'),
+      sidecars('.secret-locations.sqlite'),
+    ];
     return {
       spec: e.spec,
       slot: e.slot,

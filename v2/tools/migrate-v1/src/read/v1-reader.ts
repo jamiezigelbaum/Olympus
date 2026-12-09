@@ -4,8 +4,8 @@
 // Wall 2: every side table joins through buildV1JoinKey / joinKey (including copy version).
 // Wall 3 & 5: roots and the reader's tagged stage dir are frozen values; v2DataDir is required.
 // Wall 4: createV1Reader(deps) is the single door with zero defaults.
-// Wall 6: settings files are read across all locations with conflict stop and entry counting.
-// Wall 7: folder sync mode comes from settings alone; file state comes from one pure table.
+// Wall 6: settings files are read across all locations with per-entry outcomes (no strict flag).
+// Wall 7 & 8: folder mode from settings alone; one yield table; one batch buffer in flight.
 
 import { dirname } from 'node:path';
 import {
@@ -24,9 +24,9 @@ import {
 import {
   matchingOwnerRules,
   openV1ExtractionReader,
+  openV1XFolderReader,
   readV1ManualChoiceRules,
   readV1People,
-  readV1XReconcileFolders,
   type MigratedPeopleData,
   type V1ExtractionReader,
 } from './v1-aux.ts';
@@ -35,6 +35,7 @@ import {
   resolveV1FileState,
   resolveV1FolderMode,
   resolveV1FolderModeMatch,
+  resolveV1YieldRow,
   type V1FileStateCount,
   type V1FileStateId,
 } from './v1-file-state.ts';
@@ -56,7 +57,6 @@ import {
   parseJsonArr,
   parseMs,
   type MigratedChunk,
-  type MigratedSecretItem,
 } from './v1-records.ts';
 import {
   loadV1Settings,
@@ -69,6 +69,7 @@ import {
   joinKey,
   openV1TierSetSession,
   v1SubjectKey,
+  type SnifferVerdictRow,
   type WindowVerdictRow,
 } from './v1-sidecars.ts';
 import {
@@ -100,15 +101,14 @@ export interface MigratedItemSettlement {
   readonly tier_source: TierSource;
   readonly rejudge_pending: boolean;
   readonly secret_tombstone: boolean;
+  readonly file_state_id?: V1FileStateId | null;
   readonly extract_status: ExtractStatus;
   readonly extract_error: string | null;
   readonly chunks: readonly MigratedChunk[];
   readonly level_records: readonly V1LevelRecord[];
   readonly v1_parity: V1ItemParityFact;
 }
-export type MigratedItem = Omit<NormalizedItem, 'media_kind'> & {
-  readonly media_kind?: MediaKind;
-};
+export type MigratedItem = Omit<NormalizedItem, 'media_kind'> & { readonly media_kind?: MediaKind };
 export interface MigratedFolder extends NormalizedFolder {
   readonly sync_mode?: SyncMode | null;
 }
@@ -182,7 +182,7 @@ export interface V1Reader {
   ): Generator<MigratedSourceBatch, void, void>;
 }
 
-const FAILED_EXTRACT_STATUSES = new Set(['failed', 'failed_terminal', 'failed_retryable']);
+const FAILED_EXTRACT = new Set(['failed', 'failed_terminal', 'failed_retryable']);
 
 function makeEmptyLevelRecordCounts(): Record<V1LevelPlaceId, V1LevelPlaceCount> {
   const out = {} as Record<V1LevelPlaceId, V1LevelPlaceCount>;
@@ -207,18 +207,18 @@ function noteReport(
   }
 }
 
-interface AccountBatchBuffer {
+interface BatchBuf {
   items: MigratedItem[];
   settlements: MigratedItemSettlement[];
   convs: Map<string, NormalizedConversation>;
   folders: Map<string, MigratedFolder>;
 }
 
-function flushAccountBuffer(
+function flushBuf(
   set: V1TierSet,
   part: string,
-  accountExternalId: string,
-  buf: AccountBatchBuffer,
+  account: string,
+  buf: BatchBuf,
   done: boolean,
 ): MigratedSourceBatch {
   const out: MigratedSourceBatch = {
@@ -226,7 +226,7 @@ function flushAccountBuffer(
     source: set.spec.v2Source,
     part,
     slot: set.slot,
-    account_external_id: accountExternalId,
+    account_external_id: account,
     batch: {
       conversations: [...buf.convs.values()],
       folders: [...buf.folders.values()],
@@ -257,23 +257,25 @@ function* readTierSetBatches(
   report: V1ReadReport,
   opts: BatchRunOpts,
 ): Generator<MigratedSourceBatch, void, void> {
-  const xFolderNames = readV1XReconcileFolders(set.reconcileDbPath, opts.ctx);
+  const xFolderReader = openV1XFolderReader(set.reconcileDbPath, opts.ctx);
   const canCarry = opts.carryVectors && Boolean(opts.compatibleModels?.size);
   const session = openV1TierSetSession(set, opts.ctx, canCarry, opts.compatibleModels);
   const part = set.family ?? set.spec.defaultPart;
-  const buffers = new Map<string, AccountBatchBuffer>();
-  const getBuf = (accountId: string): AccountBatchBuffer => {
-    let b = buffers.get(accountId);
-    if (!b) {
-      b = { items: [], settlements: [], convs: new Map(), folders: new Map() };
-      buffers.set(accountId, b);
-    }
-    return b;
-  };
+  let activeAccount: string | null = null;
+  const buf: BatchBuf = { items: [], settlements: [], convs: new Map(), folders: new Map() };
 
   try {
     for (const page of session.streamItemPages(opts.batchSize)) {
       const extractions = extractionReader.lookupForItems(page.providerItemIds);
+      const pageFolderIds: string[] = [];
+      for (const copies of page.groups.values()) {
+        for (const c of copies) {
+          if (c.row.folder_keys_json)
+            pageFolderIds.push(...parseJsonArr(c.row.folder_keys_json).values);
+        }
+      }
+      const xFolderNames = xFolderReader.lookupForFolders(pageFolderIds);
+
       for (const k of page.keys) {
         const allCopies = page.groups.get(k) ?? [];
         const secRows = page.secrets.get(k) ?? [];
@@ -282,13 +284,16 @@ function* readTierSetBatches(
         const tierCopyRows = page.tierCopies.get(k) ?? [];
         const overrideEntries = page.overrides.get(k) ?? [];
         const intentKinds = page.intents.get(k) ?? [];
-        const onlyDeletion =
+        if (
           intentKinds.includes('deletion') &&
           !intentKinds.includes('secret') &&
-          secRows.length === 0;
-        if (onlyDeletion && !allCopies.some((c) => c.row.tombstoned === 1)) continue;
+          secRows.length === 0 &&
+          !allCopies.some((c) => c.row.tombstoned === 1)
+        ) {
+          continue;
+        }
 
-        const snifferVerdicts: string[] = [];
+        const snifferVerdicts: SnifferVerdictRow[] = [];
         const windowRows: WindowVerdictRow[] = [];
         for (const sk of collectSubjectKeys(allCopies, ledgerRows, tierCopyRows, secRows)) {
           const sv = page.snifferBySubj.get(sk);
@@ -297,12 +302,12 @@ function* readTierSetBatches(
           if (wv) windowRows.push(...wv);
         }
 
-        const activeList = allCopies.filter((c) => c.active);
-        const governing = activeList.length > 0 ? activeList : allCopies;
+        const activeCopies = allCopies.filter((c) => c.active);
+        const governing = activeCopies.length > 0 ? activeCopies : allCopies;
         const primary = governing.length > 0 ? choosePrimaryCopy(governing) : null;
         const row = primary?.row ?? null;
         const sec = secRows[0] ?? null;
-        const accountExternalId = row?.account_scope || sec?.account_scope || 'acct-1';
+        const account = row?.account_scope || sec?.account_scope || 'acct-1';
         const chosenChunks = primary
           ? primary.chunks.length > 0
             ? primary.chunks
@@ -314,15 +319,16 @@ function* readTierSetBatches(
         const itemId = row?.provider_item_id ?? sec!.provider_item_id;
         const conv = row?.conv ?? sec?.conversation_key ?? '';
         const locator = row ? row.locator_uri : (sec?.locator ?? null);
-        const extKey = row
-          ? joinKey(
-              extractions.hasAccountScope ? row.account_scope : '',
-              row.provider,
-              row.provider_item_id,
-              extractions.hasSourceVersion ? (row.source_version ?? '') : '',
-            )
-          : '';
-        const ext = row ? (extractions.byKey.get(extKey) ?? null) : null;
+        const ext = row
+          ? (extractions.byKey.get(
+              joinKey(
+                extractions.hasAccountScope ? row.account_scope : '',
+                row.provider,
+                row.provider_item_id,
+                extractions.hasSourceVersion ? (row.source_version ?? '') : '',
+              ),
+            ) ?? null)
+          : null;
         const isDel = row?.tombstoned === 1;
         const rawBody =
           !row || isDel
@@ -353,6 +359,7 @@ function* readTierSetBatches(
           windowRows,
           chosenChunks,
           primarySubj,
+          primaryContentHash: row?.content_hash ?? null,
           rawBody,
           windowsByCopy: page.windowsByCopy,
           matchedRules,
@@ -363,12 +370,20 @@ function* readTierSetBatches(
         const resolved = resolveV1ItemLevel(levelRecords);
         noteReport(report, itemId, resolved, levelRecords);
 
-        const buf = getBuf(accountExternalId);
-        if (buf.items.length >= opts.batchSize) {
-          yield flushAccountBuffer(set, part, accountExternalId, buf, false);
+        if (
+          activeAccount !== null &&
+          buf.items.length > 0 &&
+          (activeAccount !== account || buf.items.length >= opts.batchSize)
+        ) {
+          yield flushBuf(set, part, activeAccount, buf, false);
         }
+        activeAccount = account;
 
-        const isSecret = resolved.tier === LEVEL_SECRET;
+        const yieldRow = resolveV1YieldRow({
+          hasStoreRow: row !== null,
+          isDeleted: isDel,
+          isSecret: resolved.tier === LEVEL_SECRET,
+        });
         const authoredMs = row ? parseMs(row.authored_at) : null;
         const savedAt = row
           ? (parseMs(row.fetched_at) ?? parseMs(row.indexed_at) ?? authoredMs ?? 0)
@@ -383,27 +398,31 @@ function* readTierSetBatches(
         const fKeyModes = fKeys.map((fk) =>
           resolveV1FolderMode(folderModeSettings, set.spec.v1SourceId, provider, fk),
         );
-        const underSkip = pathScope?.syncMode === 'skip' || fKeyModes.includes('skip');
         const underNamesOnly =
-          pathScope?.syncMode === 'names_only' || fKeyModes.includes('names_only');
-        const extFail = !isDel && ext !== null && FAILED_EXTRACT_STATUSES.has(ext.status);
-        const neverRead =
-          ledgerRows.some((l) => l.content_read === 0) ||
-          row?.bytes_available === 0 ||
-          ext?.status === 'metadata_only' ||
-          ext?.policyDecision === 'metadata_only';
+          pathScope?.syncMode === 'names_only' ||
+          pathScope?.syncMode === 'skip' ||
+          fKeyModes.includes('names_only') ||
+          fKeyModes.includes('skip');
         const fileState =
-          row && !isDel
+          yieldRow.carryFileStateId && !isDel
             ? resolveV1FileState({
-                underNamesOnly: underNamesOnly || underSkip,
+                underNamesOnly,
                 hasText: rawBody.length > 0,
-                hasFailedExtract: extFail,
-                neverRead,
+                hasFailedExtract: !isDel && ext !== null && FAILED_EXTRACT.has(ext.status),
+                neverRead:
+                  ledgerRows.some((l) => l.content_read === 0) ||
+                  row?.bytes_available === 0 ||
+                  ext?.status === 'metadata_only' ||
+                  ext?.policyDecision === 'metadata_only',
               })
             : null;
-        if (fileState && (isV1FileSource(set.spec.v1SourceId) || row!.family === 'file')) {
-          report.fileStateCounts[fileState.id].count += 1;
-          report.fileStateCounts[fileState.id].ids.push(itemId);
+        const fileStateId =
+          fileState && (isV1FileSource(set.spec.v1SourceId) || row?.family === 'file')
+            ? fileState.id
+            : null;
+        if (fileStateId) {
+          report.fileStateCounts[fileStateId].count += 1;
+          report.fileStateCounts[fileStateId].ids.push(itemId);
         }
 
         const parity: V1ItemParityFact = {
@@ -413,122 +432,110 @@ function* readTierSetBatches(
             allCopies.length > 0 ? [...new Set(allCopies.map((c) => c.domain))] : ['secure_local'],
           min_expected_level: resolved.minExpectedLevel,
         };
+        const isTombstone = yieldRow.yields === 'secret_tombstone';
 
-        if (isSecret) {
+        if (isTombstone) {
           buf.items.push(
             buildSecretItem({ externalId: itemId, part, authoredAt: authoredMs, savedAt }),
           );
-          buf.settlements.push({
+        } else {
+          const outFolders = [...new Set([...fKeys, ...labels])];
+          if (!isDel && underNamesOnly && fKeys.length === 0) {
+            const fallback =
+              pathScope?.key ??
+              (locator && dirname(locator) !== '.' ? dirname(locator) : 'names-only');
+            if (!outFolders.includes(fallback)) outFolders.unshift(fallback);
+          }
+          for (const fid of outFolders) {
+            if (buf.folders.has(fid)) continue;
+            const syncMode = resolveV1FolderMode(
+              folderModeSettings,
+              set.spec.v1SourceId,
+              provider,
+              fid,
+            );
+            const fk = joinKey(xFolderNames.hasAccountId ? account : '', 'x', fid);
+            buf.folders.set(fid, {
+              external_id: fid,
+              grouping_kind: set.spec.groupingKind,
+              name: xFolderNames.byKey.get(fk) ?? fid,
+              ...(syncMode ? { sync_mode: syncMode } : {}),
+            });
+          }
+          if (row && conv && !buf.convs.has(conv)) {
+            buf.convs.set(conv, {
+              external_id: conv,
+              kind: inferConvKind(conv, set.spec.defaultConversationKind),
+              title: row.title ?? conv,
+            });
+          }
+          buf.items.push({
+            part,
             external_id: itemId,
-            tier: LEVEL_SECRET,
-            tier_source: resolved.tierSource,
-            rejudge_pending: false,
-            secret_tombstone: true,
-            extract_status: 'skipped',
-            extract_error: null,
-            chunks: [],
-            level_records: levelRecords,
-            v1_parity: parity,
-          });
-          continue;
-        }
-
-        const outFolders = [...new Set([...fKeys, ...labels])];
-        if (!isDel && (underNamesOnly || underSkip) && fKeys.length === 0) {
-          const fallbackFolder =
-            pathScope?.key ??
-            (locator && dirname(locator) !== '.' ? dirname(locator) : 'names-only');
-          if (!outFolders.includes(fallbackFolder)) outFolders.unshift(fallbackFolder);
-        }
-        for (const fid of outFolders) {
-          if (buf.folders.has(fid)) continue;
-          const syncMode = resolveV1FolderMode(
-            folderModeSettings,
-            set.spec.v1SourceId,
-            provider,
-            fid,
-          );
-          const fk = joinKey(xFolderNames.hasAccountId ? accountExternalId : '', 'x', fid);
-          buf.folders.set(fid, {
-            external_id: fid,
-            grouping_kind: set.spec.groupingKind,
-            name: xFolderNames.byKey.get(fk) ?? fid,
-            ...(syncMode ? { sync_mode: syncMode } : {}),
-          });
-        }
-        if (row && conv && !buf.convs.has(conv)) {
-          buf.convs.set(conv, {
-            external_id: conv,
-            kind: inferConvKind(conv, set.spec.defaultConversationKind),
-            title: row.title ?? conv,
+            conversation_external_id: conv || null,
+            ...(outFolders.length > 0 ? { folder_external_ids: outFolders } : {}),
+            media_kind: row
+              ? inferV2MediaKind(row.mime_type, set.spec, set.family)
+              : set.spec.defaultMediaKind,
+            title: row ? row.title : null,
+            ...(row
+              ? { sender: buildSenderFact(row.sender_id, row.sender_label, row.sender_is_owner) }
+              : {}),
+            canonical_url: locator,
+            body_text: fileState?.keepText ? rawBody : null,
+            authored_at: authoredMs,
+            saved_at: savedAt,
+            ...(row ? { saved_at_estimated: primary!.connectorId === 'x_bookmarks_archive' } : {}),
+            status: yieldRow.yields === 'deleted_item' ? 'deleted' : 'live',
           });
         }
 
-        const bodyText = fileState?.keepText ? rawBody : null;
-        const extractStatus: ExtractStatus = fileState ? fileState.extractStatus : 'skipped';
-        const extractError = fileState?.keepError ? (ext?.error ?? 'extract_failed') : null;
-        const outChunks = fileState?.keepText ? buildMigratedChunks(chosenChunks) : [];
-
-        buf.items.push({
-          part,
-          external_id: itemId,
-          conversation_external_id: conv || null,
-          ...(outFolders.length > 0 ? { folder_external_ids: outFolders } : {}),
-          media_kind: row
-            ? inferV2MediaKind(row.mime_type, set.spec, set.family)
-            : set.spec.defaultMediaKind,
-          title: row ? row.title : null,
-          ...(row
-            ? { sender: buildSenderFact(row.sender_id, row.sender_label, row.sender_is_owner) }
-            : {}),
-          canonical_url: locator,
-          body_text: bodyText,
-          authored_at: authoredMs,
-          saved_at: savedAt,
-          ...(row ? { saved_at_estimated: primary!.connectorId === 'x_bookmarks_archive' } : {}),
-          status: isDel ? 'deleted' : 'live',
-        });
         buf.settlements.push({
           external_id: itemId,
-          tier: isDel && resolved.tier === LEVEL_PRIVATE ? LEVEL_PRIVATE : resolved.tier,
+          tier: isTombstone
+            ? LEVEL_SECRET
+            : isDel && resolved.tier === LEVEL_PRIVATE
+              ? LEVEL_PRIVATE
+              : resolved.tier,
           tier_source: resolved.tierSource,
-          rejudge_pending: !isDel && resolved.rejudgePending,
-          secret_tombstone: false,
-          extract_status: extractStatus,
-          extract_error: extractError,
-          chunks: outChunks,
+          rejudge_pending: !isTombstone && !isDel && resolved.rejudgePending,
+          secret_tombstone: isTombstone,
+          file_state_id: fileStateId,
+          extract_status: isTombstone ? 'skipped' : (fileState?.extractStatus ?? 'skipped'),
+          extract_error:
+            !isTombstone && fileState?.keepError ? (ext?.error ?? 'extract_failed') : null,
+          chunks: !isTombstone && fileState?.keepText ? buildMigratedChunks(chosenChunks) : [],
           level_records: levelRecords,
           v1_parity: parity,
         });
       }
     }
-    for (const [accountExternalId, buf] of buffers.entries()) {
-      if (buf.items.length > 0) yield flushAccountBuffer(set, part, accountExternalId, buf, true);
+    if (activeAccount !== null && buf.items.length > 0) {
+      yield flushBuf(set, part, activeAccount, buf, true);
     }
   } finally {
     session.close();
+    xFolderReader.close();
   }
 }
 
-function validateLimits(limits: unknown): Limits {
-  if (!limits || typeof limits !== 'object') {
-    throw new Error('v1_limits_required: createV1Reader requires a merged Limits object');
-  }
-  const maxBatch = (limits as Partial<Limits>).PUSH_BATCH_MAX_ITEMS;
-  if (typeof maxBatch !== 'number' || !Number.isInteger(maxBatch) || maxBatch < 1) {
-    throw new Error('v1_limits_invalid: limits.PUSH_BATCH_MAX_ITEMS must be a positive integer');
-  }
-  return limits as Limits;
-}
-
-/** Sole factory for the v1 read-only migrator reader (Wall 4: one door, zero defaults). */
-export function createV1Reader(deps: V1ReaderDeps): V1Reader {
+function assertDeps(deps: V1ReaderDeps): Limits {
   if (!deps || typeof deps !== 'object') {
     throw new Error(
       'v1_deps_required: createV1Reader requires { limits, v1Roots, workDir, v2DataDir, ownerConfigDir }',
     );
   }
-  const limits = validateLimits(deps.limits);
+  const lim = deps.limits as Partial<Limits> | undefined;
+  if (!lim || typeof lim !== 'object') {
+    throw new Error('v1_limits_required: createV1Reader requires a merged Limits object');
+  }
+  if (
+    typeof lim.PUSH_BATCH_MAX_ITEMS !== 'number' ||
+    !Number.isInteger(lim.PUSH_BATCH_MAX_ITEMS) ||
+    lim.PUSH_BATCH_MAX_ITEMS < 1
+  ) {
+    throw new Error('v1_limits_invalid: limits.PUSH_BATCH_MAX_ITEMS must be a positive integer');
+  }
   if (!Array.isArray(deps.v1Roots)) {
     throw new Error('v1_roots_required: createV1Reader requires v1Roots: readonly string[]');
   }
@@ -543,13 +550,16 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
       'v1_owner_config_dir_required: createV1Reader requires ownerConfigDir (a non-empty path or null)',
     );
   }
-  const homeDir = deps.homeDir === undefined ? null : deps.homeDir;
-  const whatsappStateDir = deps.whatsappStateDir === undefined ? null : deps.whatsappStateDir;
+  return deps.limits;
+}
 
+/** Sole factory for the v1 read-only migrator reader (Wall 4: one door, zero defaults). */
+export function createV1Reader(deps: V1ReaderDeps): V1Reader {
+  const limits = assertDeps(deps);
   const frozenRootSet = resolveV1RootSet(deps.v1Roots, deps.v2DataDir, {
     ownerConfigDir: deps.ownerConfigDir,
-    homeDir,
-    whatsappStateDir,
+    homeDir: deps.homeDir ?? null,
+    whatsappStateDir: deps.whatsappStateDir ?? null,
   });
   const { places, removedStagedCopies } = prepareV1WorkDir(
     deps.workDir,
@@ -574,7 +584,6 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
       }
     }
     const batchSize = options.batchSize ?? maxBatch;
-
     const primaryRoot = resolveV1PathInRoots(dataDir, frozenRootSet.roots);
     const resolvedRoots = frozenRootSet.byPrimary.get(primaryRoot);
     if (!resolvedRoots) {
@@ -590,7 +599,6 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
       stagedStores,
       stagedSeen: new Set(),
     };
-
     const filter = options.v1Sources ? new Set(options.v1Sources) : null;
     const settings = loadV1Settings(resolvedRoots, ctx, {
       ownerConfigDir: frozenRootSet.ownerConfigDir,

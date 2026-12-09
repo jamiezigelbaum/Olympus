@@ -45,11 +45,8 @@ export interface V1ReadContext {
 
 export interface V1ResolvedRoots {
   readonly primaryRoot: string;
-  readonly roots: readonly string[];
-  readonly skippedRoots: readonly string[];
   readonly configRoots: readonly string[];
   readonly whatsappLegacyDirs: readonly string[];
-  readonly standaloneLinux: boolean;
 }
 
 export interface V1ExtraRootDeps {
@@ -70,6 +67,7 @@ export interface V1FrozenRootSet {
 }
 
 const OWNER_ONLY_MASK = 0o077; // number-ok: POSIX group/other permission bits
+export const V1_READ_PAGE_SIZE = 500; // number-ok: SQLite keyset page size
 const STAGE_DIR_NAME = 'olympus-v1-stage';
 const STAGE_OWNER = '@olympus/migrate-v1';
 const STAGE_LEAF_PREFIX = 'v1stage';
@@ -221,20 +219,15 @@ export function assertNoV2Overlap(
   rawV2Dir: string,
 ): string {
   const realV2 = resolveRealTarget(resolve(assertAbsolutePath(rawV2Dir, 'v2DataDir')));
-  for (const root of roots) {
-    if (pathsOverlap(root, realV2)) {
-      throw new Error(
-        `v1_root_overlaps_v2_data_dir: v1 root ${root} overlaps v2 data dir ${realV2}`,
-      );
+  const check = (dirs: readonly string[], code: string, label: string) => {
+    for (const dir of dirs) {
+      if (pathsOverlap(dir, realV2)) {
+        throw new Error(`${code}: ${label} ${dir} overlaps v2 data dir ${realV2}`);
+      }
     }
-  }
-  for (const dir of workOrStageDirs) {
-    if (pathsOverlap(dir, realV2)) {
-      throw new Error(
-        `v1_work_dir_overlaps_v2_data_dir: work dir ${dir} overlaps v2 data dir ${realV2}`,
-      );
-    }
-  }
+  };
+  check(roots, 'v1_root_overlaps_v2_data_dir', 'v1 root');
+  check(workOrStageDirs, 'v1_work_dir_overlaps_v2_data_dir', 'work dir');
   return realV2;
 }
 
@@ -262,34 +255,27 @@ export function resolveV1RootSet(
 
   for (const rawRoot of callerRoots) {
     const primaryRoot = resolveRealTarget(resolve(assertAbsolutePath(rawRoot, 'v1Roots')));
-    const roots = [primaryRoot];
-    const skippedRoots: string[] = [];
+    if (!allRoots.includes(primaryRoot)) allRoots.push(primaryRoot);
     const configRoots: string[] = [];
     const whatsappLegacyDirs: string[] = [];
     const inf = inferHomeFromV1DataDir(primaryRoot);
-    const standaloneLinux = inf?.standaloneLinux ?? false;
     if (inf) {
       collectHomeSubdirs(
         resolveRealTarget(inf.home),
-        standaloneLinux,
+        inf.standaloneLinux,
         configRoots,
         whatsappLegacyDirs,
-        roots,
-        skippedRoots,
+        allRoots,
+        allSkipped,
       );
     }
-    for (const r of roots) if (!allRoots.includes(r)) allRoots.push(r);
-    for (const s of skippedRoots) if (!allSkipped.includes(s)) allSkipped.push(s);
     if (!byPrimary.has(primaryRoot)) {
       byPrimary.set(
         primaryRoot,
         Object.freeze({
           primaryRoot,
-          roots: Object.freeze(roots),
-          skippedRoots: Object.freeze(skippedRoots),
           configRoots: Object.freeze(configRoots),
           whatsappLegacyDirs: Object.freeze(whatsappLegacyDirs),
-          standaloneLinux,
         }),
       );
     }
@@ -581,3 +567,51 @@ export const columnExists = (db: V1ReadOnlyDb, table: string, col: string): bool
   db
     .all<{ name: string }>('SELECT name FROM pragma_table_info(?)', table)
     .some((r) => r.name === col);
+
+/** Streams any v1 SQLite table or filtered slice in keyset pages bounded by V1_READ_PAGE_SIZE. */
+export function* streamRowidPages<T>(
+  db: V1ReadOnlyDb,
+  fromClause: string,
+  cols: string,
+  whereSql = '',
+  params: readonly unknown[] = [],
+  pageSize = V1_READ_PAGE_SIZE,
+): Generator<(T & { _rowid: number })[], void, void> {
+  const limit = Math.max(1, Math.min(pageSize, V1_READ_PAGE_SIZE));
+  const firstSql = `SELECT rowid AS _rowid, ${cols} ${fromClause}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY rowid ASC LIMIT ?`;
+  const nextSql = `SELECT rowid AS _rowid, ${cols} ${fromClause} WHERE ${whereSql ? `${whereSql} AND ` : ''}rowid > ? ORDER BY rowid ASC LIMIT ?`;
+  let last: number | null = null;
+  for (;;) {
+    const rows =
+      last === null
+        ? db.all<T & { _rowid: number }>(firstSql, ...params, limit)
+        : db.all<T & { _rowid: number }>(nextSql, ...params, last, limit);
+    if (rows.length === 0) break;
+    last = rows[rows.length - 1]!._rowid;
+    yield rows;
+    if (rows.length < limit) break;
+  }
+}
+
+/** Visits every matching row of an IN-key lookup in bounded key slices and keyset row pages. */
+export function forEachInRow<T, K = string>(
+  db: V1ReadOnlyDb,
+  fromClause: string,
+  keyCol: string,
+  cols: string,
+  keys: readonly K[],
+  onRow: (row: T) => void,
+  extraWhere = '',
+  extraParams: readonly unknown[] = [],
+): void {
+  for (let off = 0; off < keys.length; off += V1_READ_PAGE_SIZE) {
+    const slice = keys.slice(off, off + V1_READ_PAGE_SIZE);
+    const where = `${keyCol} IN (${slice.map(() => '?').join(',')})${extraWhere ? ` AND ${extraWhere}` : ''}`;
+    for (const page of streamRowidPages<T>(db, fromClause, cols, where, [
+      ...slice,
+      ...extraParams,
+    ])) {
+      for (const row of page) onRow(row);
+    }
+  }
+}

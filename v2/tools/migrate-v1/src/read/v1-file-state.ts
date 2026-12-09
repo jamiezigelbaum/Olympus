@@ -1,11 +1,10 @@
-// Wall 7: folder sync mode comes from owner/source settings alone, and every file's state is
-// decided by one pure table over its settings match, text, ledger, and copy-keyed extraction row.
+// Wall 7: folder sync mode comes from owner/source settings alone; every file's state and
+// every reader yield (including Secret tombstones) is decided by one pure declarative table.
 
 import type { ExtractStatus, SyncMode } from '@olympus/memory-core';
 import { normalizeScopePath, type V1FolderModeSettings } from './v1-settings.ts';
 
 export type V1FolderModePlaceId = 'ingestion_exclusions' | 'file_source_scopes' | 'source_default';
-
 export interface V1FolderModePlaceSpec {
   readonly id: V1FolderModePlaceId;
   readonly location: string;
@@ -18,16 +17,8 @@ export const V1_FOLDER_MODE_PLACES: readonly V1FolderModePlaceSpec[] = Object.fr
   Object.freeze({ id: 'source_default', location: 'source default policy (Dropbox /Archive)' }),
 ]);
 
-interface SourceDefaultFolderMode {
-  readonly v1SourceId: string;
-  readonly v1Provider: string;
-  readonly rawPrefix: string;
-  readonly normPrefix: string;
-  readonly syncMode: SyncMode;
-}
-
 // Derived from v1 src/core/source-ingestion-policy.ts:180-185 (Dropbox /Archive default).
-export const V1_SOURCE_DEFAULT_FOLDER_MODES: readonly SourceDefaultFolderMode[] = Object.freeze([
+export const V1_SOURCE_DEFAULT_FOLDER_MODES = Object.freeze([
   Object.freeze({
     v1SourceId: 'dropbox.files',
     v1Provider: 'dropbox',
@@ -37,20 +28,11 @@ export const V1_SOURCE_DEFAULT_FOLDER_MODES: readonly SourceDefaultFolderMode[] 
   }),
 ]);
 
-const MODE_STRICTNESS: Readonly<Record<SyncMode, number>> = {
-  full: 0,
-  names_only: 1,
-  skip: 2,
-};
-
-function isPrefixMatch(normTarget: string, normPrefix: string): boolean {
-  return normTarget === normPrefix || normTarget.startsWith(`${normPrefix}/`);
-}
-
-function stricterMode(a: SyncMode | null, b: SyncMode): SyncMode {
-  if (!a) return b;
-  return MODE_STRICTNESS[b] > MODE_STRICTNESS[a] ? b : a;
-}
+const MODE_STRICTNESS: Readonly<Record<SyncMode, number>> = { full: 0, names_only: 1, skip: 2 };
+const isPrefixMatch = (target: string, pfx: string): boolean =>
+  target === pfx || target.startsWith(`${pfx}/`);
+const stricter = (a: SyncMode, b: SyncMode): SyncMode =>
+  MODE_STRICTNESS[b] > MODE_STRICTNESS[a] ? b : a;
 
 export interface V1FolderModeMatch {
   readonly key: string;
@@ -65,42 +47,28 @@ export function resolveV1FolderModeMatch(
   v1Provider: string,
   target: string | null,
 ): V1FolderModeMatch | null {
-  if (!target || !target.trim()) return null;
+  if (!target?.trim()) return null;
   const srcLower = v1SourceId.toLowerCase();
   const provLower = v1Provider.toLowerCase();
   const norm = normalizeScopePath(target);
 
-  // 1. Ingestion exclusions (strictest matching rule wins, independent of file order).
   let bestExcl: { key: string; syncMode: SyncMode } | null = null;
   for (const rule of settings.ingestionExclusions) {
     if (
-      rule.sources.length > 0 &&
+      rule.sources.length &&
       !rule.sources.includes(srcLower) &&
       !rule.providers.includes(provLower)
-    ) {
+    )
       continue;
-    }
-    let matchedKey: string | null = null;
-    if (rule.folderIds.includes(norm)) {
-      matchedKey = target.trim();
-    } else {
-      for (const pfx of rule.pathPrefixes) {
-        if (isPrefixMatch(norm, pfx.norm)) {
-          matchedKey = pfx.raw;
-          break;
-        }
-      }
-    }
-    if (!matchedKey) continue;
-    if (!bestExcl || MODE_STRICTNESS[rule.syncMode] > MODE_STRICTNESS[bestExcl.syncMode]) {
-      bestExcl = { key: matchedKey, syncMode: rule.syncMode };
+    const key = rule.folderIds.includes(norm)
+      ? target.trim()
+      : (rule.pathPrefixes.find((p) => isPrefixMatch(norm, p.norm))?.raw ?? null);
+    if (key && (!bestExcl || MODE_STRICTNESS[rule.syncMode] > MODE_STRICTNESS[bestExcl.syncMode])) {
+      bestExcl = { key, syncMode: rule.syncMode };
     }
   }
-  if (bestExcl) {
-    return { key: bestExcl.key, syncMode: bestExcl.syncMode, place: 'ingestion_exclusions' };
-  }
+  if (bestExcl) return { ...bestExcl, place: 'ingestion_exclusions' };
 
-  // 2. File source scopes (longest prefix wins within chosen copy; unchosen copies only protect).
   let bestScope: { len: number; key: string; syncMode: SyncMode } | null = null;
   let bestUnchosen: { key: string; syncMode: SyncMode } | null = null;
   for (const sel of settings.fileSourceScopes) {
@@ -110,46 +78,39 @@ export function resolveV1FolderModeMatch(
       if (!bestUnchosen || MODE_STRICTNESS[sel.syncMode] > MODE_STRICTNESS[bestUnchosen.syncMode]) {
         bestUnchosen = { key: sel.rawKey, syncMode: sel.syncMode };
       }
-      continue;
-    }
-    if (!bestScope || sel.normKey.length > bestScope.len) {
+    } else if (!bestScope || sel.normKey.length > bestScope.len) {
       bestScope = { len: sel.normKey.length, key: sel.rawKey, syncMode: sel.syncMode };
     } else if (sel.normKey.length === bestScope.len) {
-      bestScope = {
-        len: bestScope.len,
-        key: bestScope.key,
-        syncMode: stricterMode(bestScope.syncMode, sel.syncMode),
-      };
+      bestScope = { ...bestScope, syncMode: stricter(bestScope.syncMode, sel.syncMode) };
     }
   }
   if (bestScope || bestUnchosen) {
-    const winner =
+    const win =
       bestUnchosen &&
       (!bestScope || MODE_STRICTNESS[bestUnchosen.syncMode] > MODE_STRICTNESS[bestScope.syncMode])
         ? bestUnchosen
         : bestScope!;
-    return { key: winner.key, syncMode: winner.syncMode, place: 'file_source_scopes' };
+    return { key: win.key, syncMode: win.syncMode, place: 'file_source_scopes' };
   }
 
-  // 3. Source default folder policy (e.g. Dropbox /Archive -> names_only).
   for (const def of V1_SOURCE_DEFAULT_FOLDER_MODES) {
-    if (def.v1SourceId !== srcLower && def.v1Provider !== provLower) continue;
-    if (isPrefixMatch(norm, def.normPrefix)) {
+    if (
+      (def.v1SourceId === srcLower || def.v1Provider === provLower) &&
+      isPrefixMatch(norm, def.normPrefix)
+    ) {
       return { key: def.rawPrefix, syncMode: def.syncMode, place: 'source_default' };
     }
   }
-
   return null;
 }
 
-export function resolveV1FolderMode(
+export const resolveV1FolderMode = (
   settings: V1FolderModeSettings,
   v1SourceId: string,
   v1Provider: string,
   folderKey: string,
-): SyncMode | null {
-  return resolveV1FolderModeMatch(settings, v1SourceId, v1Provider, folderKey)?.syncMode ?? null;
-}
+): SyncMode | null =>
+  resolveV1FolderModeMatch(settings, v1SourceId, v1Provider, folderKey)?.syncMode ?? null;
 
 export type V1FileStateId =
   | 'names_only_with_text_and_failure'
@@ -168,7 +129,6 @@ export interface V1FileStateInput {
   readonly hasFailedExtract: boolean;
   readonly neverRead: boolean;
 }
-
 export interface V1FileStateRow {
   readonly id: V1FileStateId;
   readonly underNamesOnly: boolean;
@@ -179,119 +139,68 @@ export interface V1FileStateRow {
   readonly extractStatus: ExtractStatus;
   readonly keepError: boolean;
 }
-
 export interface V1FileStateCount {
   readonly ids: string[];
   count: number;
 }
 
-/** Complete, mutually exclusive decision table for every live non-secret file item (Wall 7). */
-export const V1_FILE_STATE_TABLE: readonly V1FileStateRow[] = Object.freeze([
-  Object.freeze({
-    id: 'names_only_with_text_and_failure',
-    underNamesOnly: true,
-    hasText: true,
-    hasFailedExtract: true,
-    neverRead: null,
-    keepText: false,
-    extractStatus: 'skipped' as ExtractStatus,
-    keepError: false,
-  }),
-  Object.freeze({
-    id: 'names_only_with_text',
-    underNamesOnly: true,
-    hasText: true,
-    hasFailedExtract: false,
-    neverRead: null,
-    keepText: false,
-    extractStatus: 'skipped' as ExtractStatus,
-    keepError: false,
-  }),
-  Object.freeze({
-    id: 'names_only_with_failure',
-    underNamesOnly: true,
-    hasText: false,
-    hasFailedExtract: true,
-    neverRead: null,
-    keepText: false,
-    extractStatus: 'skipped' as ExtractStatus,
-    keepError: false,
-  }),
-  Object.freeze({
-    id: 'names_only_no_text',
-    underNamesOnly: true,
-    hasText: false,
-    hasFailedExtract: false,
-    neverRead: null,
-    keepText: false,
-    extractStatus: 'skipped' as ExtractStatus,
-    keepError: false,
-  }),
-  Object.freeze({
-    id: 'text_and_failed_extract',
-    underNamesOnly: false,
-    hasText: true,
-    hasFailedExtract: true,
-    neverRead: null,
-    keepText: false,
-    extractStatus: 'failed' as ExtractStatus,
-    keepError: true,
-  }),
-  Object.freeze({
-    id: 'failed_extract_no_text',
-    underNamesOnly: false,
-    hasText: false,
-    hasFailedExtract: true,
-    neverRead: null,
-    keepText: false,
-    extractStatus: 'failed' as ExtractStatus,
-    keepError: true,
-  }),
-  Object.freeze({
-    id: 'ready_with_text',
-    underNamesOnly: false,
-    hasText: true,
-    hasFailedExtract: false,
-    neverRead: null,
-    keepText: true,
-    extractStatus: 'ready' as ExtractStatus,
-    keepError: false,
-  }),
-  Object.freeze({
-    id: 'unread_no_text',
-    underNamesOnly: false,
-    hasText: false,
-    hasFailedExtract: false,
-    neverRead: true,
-    keepText: false,
-    extractStatus: 'skipped' as ExtractStatus,
-    keepError: false,
-  }),
-  Object.freeze({
-    id: 'empty_no_text',
-    underNamesOnly: false,
-    hasText: false,
-    hasFailedExtract: false,
-    neverRead: false,
-    keepText: false,
-    extractStatus: 'skipped' as ExtractStatus,
-    keepError: false,
-  }),
-]);
+const FILE_STATE_ROWS: readonly [
+  V1FileStateId,
+  boolean,
+  boolean,
+  boolean,
+  boolean | null,
+  boolean,
+  ExtractStatus,
+  boolean,
+][] = [
+  ['names_only_with_text_and_failure', true, true, true, null, false, 'skipped', false],
+  ['names_only_with_text', true, true, false, null, false, 'skipped', false],
+  ['names_only_with_failure', true, false, true, null, false, 'skipped', false],
+  ['names_only_no_text', true, false, false, null, false, 'skipped', false],
+  ['text_and_failed_extract', false, true, true, null, false, 'failed', true],
+  ['failed_extract_no_text', false, false, true, null, false, 'failed', true],
+  ['ready_with_text', false, true, false, null, true, 'ready', false],
+  ['unread_no_text', false, false, false, true, false, 'skipped', false],
+  ['empty_no_text', false, false, false, false, false, 'skipped', false],
+];
 
-/** Pure table lookup mapping every file's record tuple to exactly one state row. */
+/** Complete, mutually exclusive decision table for every non-deleted file item (Wall 7). */
+export const V1_FILE_STATE_TABLE: readonly V1FileStateRow[] = Object.freeze(
+  FILE_STATE_ROWS.map(
+    ([
+      id,
+      underNamesOnly,
+      hasText,
+      hasFailedExtract,
+      neverRead,
+      keepText,
+      extractStatus,
+      keepError,
+    ]) =>
+      Object.freeze({
+        id,
+        underNamesOnly,
+        hasText,
+        hasFailedExtract,
+        neverRead,
+        keepText,
+        extractStatus,
+        keepError,
+      }),
+  ),
+);
+
 export function resolveV1FileState(input: V1FileStateInput): V1FileStateRow {
-  for (const row of V1_FILE_STATE_TABLE) {
-    if (
-      row.underNamesOnly === input.underNamesOnly &&
-      row.hasText === input.hasText &&
-      row.hasFailedExtract === input.hasFailedExtract &&
-      (row.neverRead === null || row.neverRead === input.neverRead)
-    ) {
-      return row;
-    }
-  }
-  throw new Error('v1_file_state_unreachable: file state table is incomplete');
+  const row = V1_FILE_STATE_TABLE.find(
+    (r) =>
+      r.underNamesOnly === input.underNamesOnly &&
+      r.hasText === input.hasText &&
+      r.hasFailedExtract === input.hasFailedExtract &&
+      (r.neverRead === null || r.neverRead === input.neverRead),
+  );
+  if (!row) throw new Error('v1_file_state_unreachable: file state table is incomplete');
+  return row;
 }
 
 export function makeEmptyFileStateCounts(): Record<V1FileStateId, V1FileStateCount> {
@@ -299,3 +208,51 @@ export function makeEmptyFileStateCounts(): Record<V1FileStateId, V1FileStateCou
   for (const row of V1_FILE_STATE_TABLE) out[row.id] = { ids: [], count: 0 };
   return out;
 }
+
+export type V1YieldKind =
+  | 'secret_location_only'
+  | 'secret_store_item'
+  | 'deleted_store_item'
+  | 'live_store_item';
+export interface V1YieldRow {
+  readonly kind: V1YieldKind;
+  readonly listedIn: 'secret_locations' | 'store';
+  readonly yields: 'secret_tombstone' | 'deleted_item' | 'live_item';
+  readonly levelRule: 'secret' | 'resolved';
+  readonly carryFileStateId: boolean;
+  readonly ids: readonly string[];
+}
+
+const FILE_IDS = Object.freeze(['external_id', 'part', 'account_external_id', 'file_state_id']);
+const BASE_IDS = Object.freeze(['external_id', 'part', 'account_external_id']);
+
+/** Sole yield table: v1 kind, where v1 listed it, what is yielded, level rule, and ids carried. */
+export const V1_YIELD_TABLE: readonly V1YieldRow[] = Object.freeze(
+  (
+    [
+      ['secret_location_only', 'secret_locations', 'secret_tombstone', 'secret', true, FILE_IDS],
+      ['secret_store_item', 'store', 'secret_tombstone', 'secret', true, FILE_IDS],
+      ['deleted_store_item', 'store', 'deleted_item', 'resolved', false, BASE_IDS],
+      ['live_store_item', 'store', 'live_item', 'resolved', true, FILE_IDS],
+    ] as const
+  ).map(([kind, listedIn, yields, levelRule, carryFileStateId, ids]) =>
+    Object.freeze({ kind, listedIn, yields, levelRule, carryFileStateId, ids }),
+  ),
+);
+
+const YIELD_BY_KIND = new Map(V1_YIELD_TABLE.map((r) => [r.kind, r]));
+
+export const resolveV1YieldRow = (i: {
+  readonly hasStoreRow: boolean;
+  readonly isDeleted: boolean;
+  readonly isSecret: boolean;
+}): V1YieldRow =>
+  YIELD_BY_KIND.get(
+    i.isSecret
+      ? i.hasStoreRow
+        ? 'secret_store_item'
+        : 'secret_location_only'
+      : i.isDeleted
+        ? 'deleted_store_item'
+        : 'live_store_item',
+  )!;

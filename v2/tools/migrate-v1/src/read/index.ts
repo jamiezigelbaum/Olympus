@@ -10,6 +10,8 @@ export type {
   V1FileStateRow,
   V1FolderModePlaceId,
   V1FolderModePlaceSpec,
+  V1YieldKind,
+  V1YieldRow,
 } from './v1-file-state.ts';
 export type {
   V1LevelPlaceId,
