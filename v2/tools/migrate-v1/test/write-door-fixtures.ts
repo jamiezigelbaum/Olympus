@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_LIMITS, type OpenStore, type Store } from '@olympus/memory-core';
+import { openStore } from '@olympus/memory-core/store';
 import { buildCanaries, type ArchiveScale } from '../../../proving-ground/archive/world.ts';
 import { SeededRng } from '../../../proving-ground/archive/util.ts';
 import { fixtureAudio, writeReaderArchive } from './archive-with-audio.ts';
@@ -93,29 +94,28 @@ export function oracle(p: Paths) {
   }).readDataRoot(p.root, { carryVectors: true });
 }
 
-export async function realStore(): Promise<OpenStore> {
-  // @ts-ignore L1's factory is declared by the package exports but absent on this head.
-  const module = (await import('@olympus/memory-core/store')) as { openStore: OpenStore };
-  return module.openStore;
-}
-
 export function watchStore(
   before: StoreCall,
   after?: (method: keyof Store, args: readonly unknown[], result: unknown) => void | Promise<void>,
 ): OpenStore {
   return async (dir, deps) => {
-    const store = await (await realStore())(dir, deps);
-    return new Proxy(store, {
-      get(target, key: keyof Store) {
-        const method = target[key];
-        return async (...args: unknown[]) => {
-          await before(key, args);
-          const result: unknown = await Reflect.apply(method, target, args);
-          await after?.(key, args, result);
-          return result;
-        };
+    const store = await openStore(dir, deps);
+    // The real Store is frozen. Wrap a copy while forwarding every call to the original.
+    return new Proxy(
+      { ...store },
+      {
+        get(target, key: keyof Store) {
+          const method = target[key];
+          if (typeof method !== 'function') return method;
+          return async (...args: unknown[]) => {
+            await before(key, args);
+            const result: unknown = await Reflect.apply(method, store, args);
+            await after?.(key, args, result);
+            return result;
+          };
+        },
       },
-    });
+    );
   };
 }
 

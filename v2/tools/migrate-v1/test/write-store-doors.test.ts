@@ -20,7 +20,14 @@ import {
   successful,
   watchStore,
 } from './write-door-fixtures.ts';
-import { evidenceScope, inspectDb, withEvidenceStore } from './write-store-evidence.ts';
+import {
+  archiveKeys,
+  emptyHolds,
+  evidenceScope,
+  inspectDb,
+  inspectImportedItems,
+  withEvidenceStore,
+} from './write-store-evidence.ts';
 
 const forbiddenWrites = new Set(['upsertItem', 'recordExtractResult', 'recordJudgeVerdict']);
 const parentKey = 'gm-e2-parent';
@@ -218,6 +225,7 @@ test('Extract errors stop as closed codes, Secret metadata and hashes are stripp
         captured.push(input);
         const item = input as ImportSettledItemInput;
         if (item.external_id !== 'secret-keys') return;
+        assert.equal(item.body_text ?? null, null);
         assert.equal(item.title ?? null, null);
         assert.equal(item.body_hash ?? null, null);
         assert.deepEqual(JSON.parse(item.metadata_json ?? '{}'), {});
@@ -229,20 +237,31 @@ test('Extract errors stop as closed codes, Secret metadata and hashes are stripp
       assert.ok(row, id);
       return row;
     };
-    const tombstone = find('secret-keys');
+    const ended = await withEvidenceStore(p.dataDir, async (store) => {
+      const keys = await archiveKeys(store, p);
+      return inspectImportedItems(
+        store,
+        ['secret-keys', 'removed-file'].map((externalId) => {
+          const key = keys.find(({ external_id }) => external_id === externalId);
+          assert.ok(key?.account_id, externalId);
+          const { account_id, source, part, external_id } = key;
+          return { account_id, source, part, external_id };
+        }),
+      );
+    });
+    const [tombstone, removed] = ended;
+    assert.ok(tombstone);
     assert.equal(tombstone.tier, LEVEL_SECRET);
-    assert.equal(tombstone.title, null);
-    assert.equal(tombstone.body_text, null);
-    assert.equal(tombstone.body_hash, null);
-    assert.deepEqual(JSON.parse(tombstone.metadata_json), {});
-    assert.ok(!data.chunks.some((chunk) => chunk.item_id === tombstone.id));
-    assert.equal(find('removed-file').status, 'deleted');
-    assert.notEqual(find('removed-file').tier, LEVEL_SECRET);
+    assert.deepEqual(tombstone.holds, emptyHolds);
+    assert.ok(removed);
+    assert.equal(removed.status, 'deleted');
+    assert.notEqual(removed.tier, LEVEL_SECRET);
+    assert.deepEqual(removed.holds, emptyHolds);
     assert.equal(find('failed-file').extract_status, 'failed');
     assert.equal(find('failed-file').extract_error, 'failed');
     assert.equal(find('name-only').extract_status, 'skipped');
     assert.equal(find('name-only').body_text, null);
-    const outputs = JSON.stringify({ data, result, captured });
+    const outputs = JSON.stringify({ data, ended, result, captured });
     assert.ok(!outputs.includes(rawError));
     assert.ok(!outputs.includes(secret));
   }));

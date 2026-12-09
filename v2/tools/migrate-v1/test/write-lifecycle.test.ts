@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
@@ -125,6 +132,45 @@ test('Backup refuses short space before opening the writable Store or copying da
     assert.deepEqual(readdirSync(p.backupDir), []);
   }));
 
+test('Backup checks the bytes it will copy, refusing one byte short and accepting an exact fit', () =>
+  withTempDir('l14-backup-space-', async (dir) => {
+    migrationDoor();
+    for (const short of [true, false]) {
+      const p = paths(join(dir, short ? 'short' : 'exact'));
+      await archive(p.root);
+      const excluded = 'secrets.enc';
+      writeFileSync(join(p.root, excluded), 'made-up excluded bytes');
+      const before = fileHashes(p.root);
+      const expected = { ...before };
+      delete expected[excluded];
+      const bytes = Object.keys(expected).reduce(
+        (sum, name) => sum + statSync(join(p.root, name)).size,
+        0,
+      );
+      assert.ok(bytes > 1);
+      let checks = 0;
+      const result = await migrate(p, {
+        freeBytes(path) {
+          checks++;
+          assert.equal(realpathSync(path), realpathSync(p.backupDir));
+          assert.deepEqual(readdirSync(p.backupDir), []);
+          return bytes - Number(short);
+        },
+        openStore: short ? async () => assert.fail('short space reached the Store') : undefined,
+      });
+      assert.equal(checks, 1);
+      if (short) {
+        assert.notEqual(result.exitCode, 0);
+        assert.ok(result.codes.includes('insufficient_space'));
+        assert.deepEqual(readdirSync(p.backupDir), []);
+      } else {
+        assert.equal(result.exitCode, 0, JSON.stringify(result.codes));
+        assert.deepEqual(backupHashes(p.backupDir), expected);
+      }
+      assert.deepEqual(fileHashes(p.root), before);
+    }
+  }));
+
 for (const scale of ['small', 'full'] as const) {
   test(`Must-holds (${scale}): v1 byte integrity, zero-write replay, and committed SIGKILL resume`, () =>
     withTempDir('l14-restart-', async (dir) => {
@@ -135,13 +181,13 @@ for (const scale of ['small', 'full'] as const) {
       assert.ok(Object.keys(sourceBefore).length > 0);
       assert.equal((await child(p, 'run').result()).status, 0);
       assert.deepEqual(fileHashes(p.root), sourceBefore);
-      const first = await snapshotDigest(p.dataDir);
+      const first = await snapshotDigest(p);
       assert.ok(first.items > 0);
       const replay = await child(p, 'run').result();
       assert.equal(replay.status, 0);
       assert.equal(replay.report.writes, 0);
       assert.ok(replay.report.codes.includes('no_changes'));
-      assert.deepEqual(await snapshotDigest(p.dataDir), first);
+      assert.deepEqual(await snapshotDigest(p), first);
       assert.deepEqual(fileHashes(p.root), sourceBefore);
 
       const interrupted = paths(join(dir, 'interrupted'), p.root);
@@ -153,12 +199,12 @@ for (const scale of ['small', 'full'] as const) {
         await job.proc.exited;
       }
       assert.equal(job.proc.signalCode, 'SIGKILL');
-      const partial = await snapshotDigest(interrupted.dataDir);
+      const partial = await snapshotDigest(interrupted);
       assert.ok(partial.items > 0, 'kill occurred after a commit');
       assert.ok(partial.items < first.items, 'kill was partial');
       assert.deepEqual(fileHashes(p.root), sourceBefore);
       assert.equal((await child(interrupted, 'run').result()).status, 0);
-      assert.deepEqual(await snapshotDigest(interrupted.dataDir), first);
+      assert.deepEqual(await snapshotDigest(interrupted), first);
       assert.deepEqual(fileHashes(p.root), sourceBefore);
     }));
 }

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_LIMITS, type ImportSettledItemInput } from '@olympus/memory-core';
+import { openStore } from '@olympus/memory-core/store';
 import { embedSpaceId, parseModelsYaml } from '../../../packages/models/src/registry.ts';
 import { encodeFloat32Vector } from '../../../proving-ground/archive/util.ts';
 import { writeV1Ledger, writeV1Store } from '../../../proving-ground/archive/v1-writer.ts';
@@ -10,13 +12,16 @@ import { BODY, TIMESTAMP, ledgerRow, storeRows, storeStem } from './reader-door-
 import {
   migrationDoor,
   paths,
-  realStore,
   successful,
   v1VectorModel,
   watchStore,
 } from './write-door-fixtures.ts';
-import { evidenceScope, inspectDb } from './write-store-evidence.ts';
-import * as core from '@olympus/memory-core';
+import {
+  evidenceScope,
+  inspectDb,
+  inspectImportedItems,
+  withEvidenceStore,
+} from './write-store-evidence.ts';
 
 const weights = 'e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c';
 const dimension = 768; // v1's stored vector format
@@ -85,6 +90,14 @@ function vectorArchive(root: string) {
 for (const policy of ['shipped', 'checksum', 'space'] as const) {
   test(`Vectors (${policy}): carry unchanged bytes only on four stored facts, pinned weights and matching space`, () =>
     withTempDir('l14-vectors-', async (dir) => {
+      // This stays red until the spine exports the version maker in L0 Amendment 47.
+      // @ts-ignore L0 Amendment 47 adds this named export to the package entry.
+      const { makeIndexVersion } = await import('@olympus/memory-core');
+      assert.equal(
+        typeof makeIndexVersion,
+        'function',
+        'memory-core must export the shared index version maker',
+      );
       migrationDoor();
       const p = paths(dir);
       const fixtures = vectorArchive(p.root);
@@ -105,18 +118,37 @@ for (const policy of ['shipped', 'checksum', 'space'] as const) {
       writeFileSync(shippedModelsFile, shippedText);
       writeFileSync(modelsFile, effectiveText);
       let activations = 0;
+      const writes = new Map<string, NonNullable<ImportSettledItemInput['chunks']>[number]>();
+
       const rows = new Map<string, readonly string[]>();
       const result = await successful(p, {
         shippedModelsFile,
         modelsFile,
         onParityRow: (row) => rows.set(row.v1Id, row.codes),
-        openStore: watchStore((method) => {
+        openStore: watchStore((method, [input]) => {
           if (method === 'setActiveIndexVersion') activations++;
+          if (method === 'importSettledItem') {
+            const item = input as ImportSettledItemInput;
+            assert.equal(item.chunks?.length, 1, item.external_id);
+            writes.set(item.external_id, item.chunks![0]!);
+          }
         }),
       });
       // The later embed ruling assigns activation to the engine's first start.
       assert.equal(activations, 0);
       const data = await inspectDb(p.dataDir);
+      const inspected = await withEvidenceStore(p.dataDir, (store) =>
+        inspectImportedItems(
+          store,
+          data.items.map(({ account_id, source, part, external_id }) => ({
+            account_id,
+            source,
+            part,
+            external_id,
+          })),
+        ),
+      );
+      const vectors = new Map(inspected.map((row) => [row?.item_id, row?.holds.vectors]));
       const versions = new Set<string>();
       let carried = 0;
       for (const fixture of fixtures) {
@@ -125,13 +157,17 @@ for (const policy of ['shipped', 'checksum', 'space'] as const) {
         const chunks = data.chunks.filter((chunk) => chunk.item_id === item.id);
         assert.equal(chunks.length, 1, fixture.id);
         const chunk = chunks[0]!;
+        const written = writes.get(fixture.id);
+        assert.ok(written, fixture.id);
         if (policy === 'shipped' && ['good', 'other-epoch'].includes(fixture.id)) {
-          assert.deepEqual([...(chunk.embedding ?? [])], [...vector], fixture.id);
+          assert.deepEqual([...(written.embedding ?? [])], [...vector], fixture.id);
+          assert.equal(vectors.get(item.id), true, fixture.id);
           assert.ok(chunk.index_version);
           versions.add(chunk.index_version);
           carried++;
         } else {
-          assert.equal(chunk.embedding, null, fixture.id);
+          assert.equal(written.embedding ?? null, null, fixture.id);
+          assert.equal(vectors.get(item.id), false, fixture.id);
           const reason =
             policy === 'space'
               ? 'embed_space_changed'
@@ -148,8 +184,8 @@ for (const policy of ['shipped', 'checksum', 'space'] as const) {
         assert.equal(result.counts.vectorEpochs[epoch], 1);
         assert.equal(result.counts.vectorEpochs['other-fixture-epoch'], 1);
         // Exercise the post-migration handoff once on the same real store.
-        const store = await (await realStore())(p.dataDir, {
-          limits: core.DEFAULT_LIMITS,
+        const store = await openStore(p.dataDir, {
+          limits: DEFAULT_LIMITS,
           secretScreen: {
             rulesVersion: 'fixture',
             screen: () => ({
@@ -162,14 +198,7 @@ for (const policy of ['shipped', 'checksum', 'space'] as const) {
         });
         try {
           assert.equal(await store.getActiveIndexVersion(), null);
-          const makeIndexVersion = (core as { makeIndexVersion?: (spaceId: string) => string })
-            .makeIndexVersion;
-          assert.equal(
-            typeof makeIndexVersion,
-            'function',
-            'memory-core must export the shared index version maker',
-          );
-          const version = makeIndexVersion!(shippedSpace);
+          const version = makeIndexVersion(shippedSpace);
           assert.deepEqual([...versions], [version]);
           const { changed, embed_owed } = await store.setActiveIndexVersion(version);
           assert.equal(changed, true);

@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
-import type { ImportSettledItemInput } from '@olympus/memory-core';
+import {
+  DEFAULT_LIMITS,
+  type Chunk,
+  type ImportSettledItemInput,
+  type UpsertItemResult,
+} from '@olympus/memory-core';
 import { sha256Hex } from '../../../proving-ground/archive/formats.ts';
 import {
   writeV1Extraction,
@@ -8,11 +13,12 @@ import {
   writeV1Store,
 } from '../../../proving-ground/archive/v1-writer.ts';
 import { test, withTempDir } from '../../../testkit.ts';
-import { V1_BATCH_MAX_BYTES } from '../src/read/v1-sql.ts';
+import { createV1Reader, type MigratedSourceBatch } from '../src/read/index.ts';
+import { V1_BATCH_MAX_BYTES, V1_READ_PAGE_SIZE } from '../src/read/v1-sql.ts';
 import { currentVersion, extractionFile, failedJob, source } from './file-state-fixtures.ts';
 import { TIMESTAMP, ledgerRow, storeRows, storeStem } from './reader-door-fixtures.ts';
-import { migrationDoor, paths, successful, watchStore } from './write-door-fixtures.ts';
-import { inspectDb, withMigrationSqlBounds } from './write-store-evidence.ts';
+import { migrationDoor, oracle, paths, successful, watchStore } from './write-door-fixtures.ts';
+import { evidenceScope, readItems, withEvidenceStore } from './write-store-evidence.ts';
 
 const V1_CHUNK_CHARS = 4_000; // number-ok: v1-archive src/workers/connector-store/local-index.ts:273
 const V1_CUT_CHARS = 2_000_000; // number-ok: v1-archive src/workers/file-extraction/extractors/bounded-text.ts:27
@@ -52,7 +58,7 @@ function plantTextFile(p: ReturnType<typeof paths>, id: string, pieces: readonly
   return { subject, item, body };
 }
 
-test('migrateV1 stores v1 bounded text as a partial read with the partial_read code', () =>
+test('migrateV1 stores v1 bounded text as ready and partial without an extract error', () =>
   withTempDir('l14-cut-text-', async (dir) => {
     migrationDoor();
     const p = paths(dir);
@@ -93,18 +99,22 @@ test('migrateV1 stores v1 bounded text as a partial read with the partial_read c
       ],
     });
 
+    const cut = [...oracle(p).batches()]
+      .flatMap(({ settlements }) => settlements)
+      .find(({ external_id }) => external_id === subject.id);
+    assert.equal(cut?.extract_partial, true);
     await successful(p);
-    const { items } = await inspectDb(p.dataDir);
+    const items = await withEvidenceStore(p.dataDir, readItems);
     const stored = items.find(({ external_id }) => external_id === subject.id);
     assert.ok(stored?.body_text);
     assert.equal(sha256Hex(stored.body_text), sha256Hex(body));
     assert.deepEqual(
       [stored.extract_status, stored.extract_partial, stored.extract_error],
-      ['ready', true, 'partial_read'],
+      ['ready', true, null],
     );
   }));
 
-test('migrateV1 stores all 500 pieces and 2.2 MB of text within the named byte and SQL row limits', () =>
+test('migrateV1 stores all 500 pieces and 2.2 MB of text within the named byte and row limits at the reader and Store doors', () =>
   withTempDir('l14-large-text-', async (dir) => {
     migrationDoor();
     const p = paths(dir);
@@ -120,34 +130,87 @@ test('migrateV1 stores all 500 pieces and 2.2 MB of text within the named byte a
     const { subject, body } = plantTextFile(p, 'large-file.txt', pieces);
 
     let imports = 0;
-    await withMigrationSqlBounds(p, () =>
-      successful(p, {
-        openStore: watchStore((method, [input]) => {
+    let readPieces = 0;
+    const committedIds: string[] = [];
+    await successful(p, {
+      createReader(deps) {
+        const reader = createV1Reader(deps);
+        return {
+          ...reader,
+          readDataRoot(root, options) {
+            const snapshot = reader.readDataRoot(root, options);
+            function observe(batch: MigratedSourceBatch) {
+              for (const settlement of batch.settlements) {
+                if (settlement.external_id === subject.id) readPieces += settlement.chunks.length;
+              }
+              assert.ok(batch.settlements.length <= V1_READ_PAGE_SIZE);
+              return batch;
+            }
+            return {
+              ...snapshot,
+              *pages() {
+                for (const page of snapshot.pages()) yield 'batch' in page ? observe(page) : page;
+              },
+              *batches() {
+                for (const batch of snapshot.batches()) yield observe(batch);
+              },
+            };
+          },
+        };
+      },
+      openStore: watchStore(
+        (method, [input]) => {
           if (method !== 'importSettledItem') return;
           const item = input as ImportSettledItemInput;
           if (item.external_id !== subject.id) return;
           imports++;
-          const batchBytes = Buffer.byteLength(JSON.stringify(item));
           assert.ok(
-            batchBytes <= V1_BATCH_MAX_BYTES,
+            Buffer.byteLength(JSON.stringify(item)) <= V1_BATCH_MAX_BYTES,
             'writer input exceeds the v1 batch byte limit',
           );
-        }),
-      }),
-    );
+          assert.ok((item.chunks?.length ?? 0) <= DEFAULT_LIMITS.STORE_PAGE_ROWS);
+        },
+        (method, [input], receipt) => {
+          if (
+            method === 'importSettledItem' &&
+            (input as ImportSettledItemInput).external_id === subject.id
+          ) {
+            committedIds.push((receipt as UpsertItemResult).item_id);
+          }
+        },
+      ),
+    });
+    assert.equal(readPieces, PIECES, 'all planted v1 pieces crossed the real reader door');
     assert.equal(imports, 1, 'one planted item passed through the settled import door');
-    const { items, chunks } = await inspectDb(p.dataDir);
-    const stored = items.find(({ external_id }) => external_id === subject.id);
-    assert.ok(stored?.body_text);
-    assert.equal(Buffer.byteLength(stored.body_text), LARGE_TEXT_BYTES);
-    assert.equal(sha256Hex(stored.body_text), sha256Hex(body));
-    assert.deepEqual(
-      chunks.map(({ item_id, last_item_id, chunk_index, text }) => [
-        item_id,
-        last_item_id,
-        chunk_index,
-        sha256Hex(text),
-      ]),
-      pieces.map((text, index) => [stored.id, null, index, sha256Hex(text)]),
-    );
+    await withEvidenceStore(p.dataDir, async (store) => {
+      const items = await readItems(store);
+      const stored = items.find(({ external_id }) => external_id === subject.id);
+      assert.ok(stored?.body_text);
+      assert.deepEqual(committedIds, [stored.id]);
+      assert.equal(Buffer.byteLength(stored.body_text), LARGE_TEXT_BYTES);
+      assert.equal(sha256Hex(stored.body_text), sha256Hex(body));
+
+      const chunks = new Map<string, Chunk>();
+      const limit = DEFAULT_LIMITS.LIST_MAX_LIMIT;
+      // Seek through character windows small enough for the scoped Store read.
+      const window = V1_CHUNK_CHARS * (limit - 1);
+      for (let from = 0; from < body.length; from += window) {
+        const rows = await store.getChunksForItem(evidenceScope, stored.id, {
+          from_char: from,
+          to_char: from + window,
+          limit,
+        });
+        assert.ok(rows.length < limit, 'scoped chunk window was capped');
+        for (const row of rows) chunks.set(row.id, row);
+      }
+      assert.deepEqual(
+        [...chunks.values()].map(({ item_id, last_item_id, chunk_index, text }) => [
+          item_id,
+          last_item_id,
+          chunk_index,
+          sha256Hex(text),
+        ]),
+        pieces.map((text, index) => [stored.id, null, index, sha256Hex(text)]),
+      );
+    });
   }));
