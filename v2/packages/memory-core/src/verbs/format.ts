@@ -100,7 +100,7 @@ export function formatItemExcerpt(
   maxChars: number,
   query = '',
 ): string {
-  if (item.resolved_sender || item.conversation_id) {
+  if (item.resolved_sender || item.is_from_me || item.conversation_id) {
     const header = formatSenderLine(itemTimestampMs(item), fallbackSender(item));
     return `${header} | ${cutSnippet(text, query, Math.max(1, maxChars - header.length))}`;
   }

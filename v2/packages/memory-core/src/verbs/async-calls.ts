@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Limits } from '../limits.ts';
 import type { ReadScope, VerbOutcome } from '../types.ts';
+import { abortError, throwIfAborted } from './shared.ts';
 
 export type VerbName = 'list' | 'read' | 'search' | 'answer';
 
@@ -34,13 +35,6 @@ function fingerprintOf(verb: VerbName, scope: ReadScope, input: object): string 
   return createHash('sha256')
     .update(`${verb}:${scope.maxLevel}:${scope.callerId}:${unitsKey}:${stableJson(clean)}`)
     .digest('hex');
-}
-
-function abortError(signal: AbortSignal): Error {
-  if (signal.reason instanceof Error) return signal.reason;
-  const err = new Error(typeof signal.reason === 'string' ? signal.reason : 'Verb call aborted');
-  err.name = 'AbortError';
-  return err;
 }
 
 function waitBudget(
@@ -80,6 +74,7 @@ export function createAsyncCallRegistry(limits: Limits, nowMs: () => number) {
       signal: AbortSignal | undefined,
       execute: () => Promise<T>,
     ): Promise<VerbOutcome<T>> {
+      throwIfAborted(signal);
       const now = nowMs();
       for (const [id, e] of entries) {
         if (e.finishedAt !== null && now - e.finishedAt >= limits.ASYNC_CALL_TTL_MS) {

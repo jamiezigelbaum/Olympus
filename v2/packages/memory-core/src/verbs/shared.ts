@@ -1,15 +1,17 @@
 // Shared verb helpers: filter validation, freshness dispatch, shared item metadata projection,
-// names-only detection, and the ONE name resolver for `resolveNames` & `conversation_query` (A15).
+// unified `OmittedReason` logic (A26), abort checks, and the ONE name resolver (A15).
 
 import type { FreshnessReport } from '../contracts/queue.ts';
 import type { ItemAttachmentInfo, ScopedItem } from '../contracts/store.ts';
 import type { VerbsDeps } from '../contracts/verbs.ts';
-import type {
-  DisambiguationCandidate,
-  ItemFilter,
-  ListInput,
-  ReadScope,
-  TotalMatching,
+import {
+  LEVEL_PRIVATE,
+  type DisambiguationCandidate,
+  type ItemFilter,
+  type ListInput,
+  type OmittedReason,
+  type ReadScope,
+  type TotalMatching,
 } from '../types.ts';
 import { normalizeName } from './format.ts';
 
@@ -35,6 +37,39 @@ export const clampLimit = (req: number | undefined, def: number, max: number): n
 
 export const formatTotalMatching = (count: number, cap: number): TotalMatching =>
   count > cap ? (`${cap}+` as TotalMatching) : count;
+
+export function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const err = new Error(typeof signal.reason === 'string' ? signal.reason : 'Verb call aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
+}
+
+export function resolveOmittedReason(
+  item: ScopedItem,
+  opts: {
+    readonly text: string | null;
+    readonly withheld?: boolean;
+    readonly truncated?: boolean;
+    readonly alwaysWithholdSecure?: boolean;
+  },
+): OmittedReason | undefined {
+  if (
+    opts.withheld ||
+    item.content_withheld ||
+    (opts.alwaysWithholdSecure && item.tier > LEVEL_PRIVATE)
+  ) {
+    return 'secure_withheld';
+  }
+  if (item.names_only) return 'names_only';
+  if (opts.truncated) return 'truncated_to_link';
+  if (opts.text === null && item.extract_status === 'pending') return 'pending_extract';
+  return undefined;
+}
 
 export const baseItemMeta = (item: ScopedItem, att?: ItemAttachmentInfo) => ({
   item_id: item.id,
@@ -65,34 +100,8 @@ export function extractFilterFromListInput(input: ListInput): ItemFilter {
   return out as ItemFilter;
 }
 
-export const hasFilterCriteria = (filter: ItemFilter | undefined): boolean =>
-  filter !== undefined &&
-  FILTER_KEYS.some((k) =>
-    k === 'conversation_query'
-      ? Boolean(filter.conversation_query?.trim())
-      : filter[k] !== undefined,
-  );
-
-export function extractQueryTerms(query: string, maxTerms: number): string[] {
-  const trimmed = query.trim();
-  if (!trimmed) return [];
-  const seen = new Set([trimmed.toLowerCase()]);
-  const terms = [trimmed];
-  for (const tok of trimmed.match(/[\p{L}\p{N}_]+/gu) ?? []) {
-    const low = tok.toLowerCase();
-    if (tok.length <= 2 || seen.has(low)) continue;
-    seen.add(low);
-    terms.push(tok);
-    if (terms.length >= maxTerms) break;
-  }
-  return terms;
-}
-
 export const attachFreshness = <T extends object>(res: T, freshness?: FreshnessReport): T =>
   freshness ? Object.assign({}, res, { freshness }) : res;
-
-export const isNamesOnlyItem = (item: ScopedItem): boolean =>
-  !item.content_withheld && item.body_text === null && item.extract_status === 'skipped';
 
 export async function resolveNameCandidates(
   scope: ReadScope,
@@ -111,7 +120,8 @@ export async function resolveNameCandidates(
   const has = (k: DisambiguationCandidate['kind']) => [...byKey.values()].some((c) => c.kind === k);
 
   if (kinds.includes('conversation') && !has('conversation')) {
-    for (const c of await deps.store.listConversations(scope, { limit })) {
+    const { conversations } = await deps.store.listConversations(scope, { limit });
+    for (const c of conversations) {
       if (!normalizeName(c.title).includes(qNorm)) continue;
       byKey.set(`conversation:${c.conversation_id}`, {
         kind: 'conversation',
@@ -123,7 +133,8 @@ export async function resolveNameCandidates(
     }
   }
   if (kinds.includes('folder') && !has('folder')) {
-    for (const f of await deps.store.listFolders(scope, { limit })) {
+    const { folders } = await deps.store.listFolders(scope, { limit });
+    for (const f of folders) {
       if (
         !normalizeName(f.name).includes(qNorm) &&
         !(f.path && normalizeName(f.path).includes(qNorm))
@@ -179,7 +190,7 @@ async function resolveSingleName(
   if (winner) return { id: winner.id };
   if (kind === 'folder' && scoped.length === 0) {
     const byId = await deps.store.listFolders(scope, { filter: { folder: trimmed }, limit: 1 });
-    if (byId[0]?.folder_id === trimmed) return { id: trimmed };
+    if (byId.folders[0]?.folder_id === trimmed) return { id: trimmed };
   }
   return { unresolved: exact.length > 1 ? exact : scoped };
 }

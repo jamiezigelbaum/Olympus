@@ -1,12 +1,12 @@
-// Shared hybrid retrieval for `search` and `answer`: FTS + vectors + name lookup,
-// RRF fusion, optional rerank, and M1 `sent_by` tagging (Plan 3.4, 5.1, 8, R35, R41, A9 & A14).
+// Shared hybrid retrieval for `search` and `answer`: FTS + vectors + title/folder search
+// through the store's door, RRF fusion, optional rerank, and M1 `sent_by` tagging
+// (Plan 3.4, 5.1, 8, R35, R41, Amendments 9, 14, 25 & 26).
 
 import { isModelCallError } from '../contracts/model-provider.ts';
-import type { ScopedItem } from '../contracts/store.ts';
+import type { ScopedItem, StoreVectorHit } from '../contracts/store.ts';
 import type { VerbsDeps } from '../contracts/verbs.ts';
-import type { ItemFilter, PersonMatchTag, ReadScope } from '../types.ts';
+import type { ItemFilter, PersonMatchTag, ReadScope, SearchDegradation } from '../types.ts';
 import { normalizeName } from './format.ts';
-import { extractQueryTerms, hasFilterCriteria } from './shared.ts';
 
 const RRF_K = 60; // number-ok: standard RRF rank smoothing constant (Cormack et al. 2009)
 
@@ -25,8 +25,8 @@ export interface RetrievedCandidate {
 const makeCand = (
   item_id: string,
   score: number,
-  over?: Partial<RetrievedCandidate & { loadChunk: boolean }>,
-): RetrievedCandidate & { loadChunk: boolean } => ({
+  over?: Partial<RetrievedCandidate>,
+): RetrievedCandidate => ({
   item_id,
   chunk_id: null,
   score,
@@ -35,7 +35,6 @@ const makeCand = (
   heading: null,
   chunk_text: null,
   content_withheld: false,
-  loadChunk: false,
   ...over,
 });
 
@@ -45,8 +44,11 @@ async function runVectorSearch(
   filter: ItemFilter | undefined,
   deps: VerbsDeps,
   signal?: AbortSignal,
-) {
-  if (!deps.models.getActiveModel('embed')) return { hits: [] as const };
+): Promise<{
+  readonly hits: readonly StoreVectorHit[];
+  readonly degraded?: SearchDegradation;
+}> {
+  if (!deps.models.getActiveModel('embed')) return { hits: [] };
   try {
     const emb = await deps.models.run(
       'embed',
@@ -54,66 +56,18 @@ async function runVectorSearch(
       { signal, priority: 'interactive' },
     );
     const vector = emb.output.vectors[0]?.vector;
-    if (!vector) return { hits: [] as const };
-    const idxVer =
-      typeof deps.activeIndexVersion === 'function'
-        ? deps.activeIndexVersion()
-        : deps.activeIndexVersion;
+    if (!vector) return { hits: [] };
     return await deps.store.searchVectors(scope, {
       vector,
       limit: deps.limits.SEARCH_VECTOR_CANDIDATES,
       filter,
-      index_version: idxVer,
     });
   } catch (err) {
-    if (isModelCallError(err) && err.kind === 'unavailable') return { hits: [] as const };
+    if (isModelCallError(err) && err.kind === 'unavailable') {
+      return { hits: [], degraded: 'meaning_unavailable' };
+    }
     throw err;
   }
-}
-
-async function findNameMatchedIds(
-  scope: ReadScope,
-  query: string,
-  filter: ItemFilter | undefined,
-  deps: VerbsDeps,
-): Promise<readonly string[]> {
-  const itemIds: string[] = [];
-  const seen = new Set<string>();
-  const folders = new Set<string>();
-  for (const term of extractQueryTerms(query, deps.limits.LIST_DEFAULT_LIMIT)) {
-    const found = await deps.store.searchNames(scope, term, deps.limits.SEARCH_MAX_LIMIT, [
-      'item',
-      'folder',
-    ]);
-    for (const c of found) {
-      if (c.kind === 'item' && !seen.has(c.id)) {
-        seen.add(c.id);
-        itemIds.push(c.id);
-      } else if (c.kind === 'folder') {
-        folders.add(c.id);
-      }
-    }
-  }
-  let out = itemIds;
-  if (out.length > 0 && hasFilterCriteria(filter)) {
-    const allowed = await deps.store.listMatchingItemIds(scope, filter);
-    out = out.filter((id) => allowed.has(id));
-  }
-  if (filter?.folder === undefined) {
-    for (const fid of [...folders].slice(0, deps.limits.LIST_DEFAULT_LIMIT)) {
-      const res = await deps.store.listItems(scope, {
-        filter: { ...filter, folder: fid },
-        limit: deps.limits.SEARCH_MAX_LIMIT,
-      });
-      for (const it of res.items) {
-        if (!seen.has(it.id)) {
-          seen.add(it.id);
-          out.push(it.id);
-        }
-      }
-    }
-  }
-  return out;
 }
 
 export async function retrieveCandidates(
@@ -122,40 +76,72 @@ export async function retrieveCandidates(
   filter: ItemFilter | undefined,
   deps: VerbsDeps,
   signal?: AbortSignal,
+  opts: { readonly fallbackTerms?: boolean } = {},
 ): Promise<{
   readonly candidates: readonly RetrievedCandidate[];
   readonly itemsById: ReadonlyMap<string, ScopedItem>;
   readonly pool_capped: boolean;
+  readonly degraded: readonly SearchDegradation[];
 }> {
   const trimmed = query.trim();
-  if (!trimmed) return { candidates: [], itemsById: new Map(), pool_capped: false };
+  if (!trimmed) {
+    return { candidates: [], itemsById: new Map(), pool_capped: false, degraded: [] };
+  }
 
   const ftsLim = deps.limits.SEARCH_FTS_CANDIDATES;
-  const vecLim = deps.limits.SEARCH_VECTOR_CANDIDATES;
-  const [ftsRes, vecRes, nameIds] = await Promise.all([
+  const [ftsRes, vecRes, titleRes] = await Promise.all([
     deps.store.searchFts(scope, { query: trimmed, filter, limit: ftsLim }),
     runVectorSearch(scope, trimmed, filter, deps, signal),
-    findNameMatchedIds(scope, trimmed, filter, deps),
+    deps.store.searchTitles(scope, { query: trimmed, filter, limit: ftsLim }),
   ]);
+  const ftsHits = [...ftsRes.hits];
+  const titleHits = [...titleRes.hits];
+  if (opts.fallbackTerms && ftsHits.length === 0 && titleHits.length === 0) {
+    const terms = [...new Set(trimmed.match(/[\p{L}\p{N}_]+/gu) ?? [])]
+      .filter((t) => t.length > 2)
+      .slice(0, deps.limits.LIST_DEFAULT_LIMIT);
+    if (terms.length > 1) {
+      const extra = await Promise.all(
+        terms.map(async (term) =>
+          Promise.all([
+            deps.store.searchFts(scope, { query: term, filter, limit: ftsLim }),
+            deps.store.searchTitles(scope, { query: term, filter, limit: ftsLim }),
+          ]),
+        ),
+      );
+      for (const [f, t] of extra) {
+        ftsHits.push(...f.hits);
+        titleHits.push(...t.hits);
+      }
+    }
+  }
+  const degraded: SearchDegradation[] = [];
+  if (vecRes.degraded) degraded.push(vecRes.degraded);
   const poolCapped =
     ftsRes.hits.length >= ftsLim ||
     ftsRes.next_cursor !== undefined ||
-    vecRes.hits.length >= vecLim;
+    titleRes.hits.length >= ftsLim;
 
   const rrf = (rank: number) => 1 / (RRF_K + rank + 1);
-  const byChunk = new Map<string, RetrievedCandidate & { loadChunk: boolean }>();
-  ftsRes.hits.forEach((h, r) => {
-    byChunk.set(
-      h.chunk_id,
-      makeCand(h.item_id, rrf(r), {
-        chunk_id: h.chunk_id,
-        start_char: h.start_char,
-        end_char: h.end_char,
-        heading: h.content_withheld ? null : h.heading,
-        chunk_text: h.content_withheld ? null : h.snippet,
-        content_withheld: h.content_withheld,
-      }),
-    );
+  const byChunk = new Map<string, RetrievedCandidate>();
+  ftsHits.forEach((h, r) => {
+    const add = rrf(r);
+    const cur = byChunk.get(h.chunk_id);
+    if (cur) {
+      cur.score += add;
+    } else {
+      byChunk.set(
+        h.chunk_id,
+        makeCand(h.item_id, add, {
+          chunk_id: h.chunk_id,
+          start_char: h.start_char,
+          end_char: h.end_char,
+          heading: h.content_withheld ? null : h.heading,
+          chunk_text: h.content_withheld ? null : h.snippet,
+          content_withheld: h.content_withheld,
+        }),
+      );
+    }
   });
   vecRes.hits.forEach((h, r) => {
     const add = rrf(r);
@@ -166,30 +152,32 @@ export async function retrieveCandidates(
         cur.content_withheld = true;
         cur.chunk_text = null;
         cur.heading = null;
-        cur.loadChunk = false;
       }
     } else {
       byChunk.set(
         h.chunk_id,
         makeCand(h.item_id, add, {
           chunk_id: h.chunk_id,
+          start_char: h.start_char,
+          end_char: h.end_char,
+          heading: h.content_withheld ? null : h.heading,
+          chunk_text: h.content_withheld ? null : h.snippet,
           content_withheld: h.content_withheld,
-          loadChunk: !h.content_withheld,
         }),
       );
     }
   });
 
-  const byItem = new Map<string, RetrievedCandidate & { loadChunk: boolean }>();
+  const byItem = new Map<string, RetrievedCandidate>();
   for (const a of byChunk.values()) {
     const prev = byItem.get(a.item_id);
     if (!prev || a.score > prev.score) byItem.set(a.item_id, a);
   }
-  nameIds.forEach((id, r) => {
+  titleHits.forEach((h, r) => {
     const add = rrf(r);
-    const cur = byItem.get(id);
+    const cur = byItem.get(h.item_id);
     if (cur) cur.score += add;
-    else byItem.set(id, makeCand(id, add));
+    else byItem.set(h.item_id, makeCand(h.item_id, add));
   });
 
   let ranked = [...byItem.values()].sort(
@@ -205,31 +193,19 @@ export async function retrieveCandidates(
   const itemsById = new Map(items.map((it) => [it.id, it]));
   ranked = ranked.filter((c) => itemsById.has(c.item_id));
 
-  const toLoad: (RetrievedCandidate & { loadChunk: boolean })[] = [];
   for (const c of ranked) {
     const it = itemsById.get(c.item_id)!;
     if (it.content_withheld || c.content_withheld) {
       c.content_withheld = true;
       c.chunk_text = null;
       c.heading = null;
-    } else if (c.loadChunk && c.chunk_id) {
-      toLoad.push(c);
+      c.start_char = 0;
+      c.end_char = 0;
+    } else if (c.chunk_text === null && !it.names_only && it.body_text) {
+      c.chunk_text = it.body_text;
+      c.start_char = 0;
+      c.end_char = it.body_text.length;
     }
-  }
-  if (toLoad.length > 0) {
-    await Promise.all(
-      toLoad.map(async (c) => {
-        const ch = (await deps.store.getChunksForItem(scope, c.item_id)).find(
-          (x) => x.id === c.chunk_id,
-        );
-        if (ch) {
-          c.chunk_text = ch.text;
-          c.start_char = ch.start_char;
-          c.end_char = ch.end_char;
-          c.heading = ch.heading;
-        }
-      }),
-    );
   }
 
   const rerankCap = deps.limits.RERANK_MAX_CANDIDATES;
@@ -253,7 +229,11 @@ export async function retrieveCandidates(
       head.sort((a, b) => b.score - a.score || a.item_id.localeCompare(b.item_id));
       ranked = [...head, ...ranked.slice(rerankCap)];
     } catch (err) {
-      if (!(isModelCallError(err) && err.kind === 'unavailable')) throw err;
+      if (isModelCallError(err) && err.kind === 'unavailable') {
+        degraded.push('rerank_unavailable');
+      } else {
+        throw err;
+      }
     }
   }
 
@@ -272,5 +252,5 @@ export async function retrieveCandidates(
       }
     }
   }
-  return { candidates: ranked, itemsById, pool_capped: poolCapped };
+  return { candidates: ranked, itemsById, pool_capped: poolCapped, degraded };
 }

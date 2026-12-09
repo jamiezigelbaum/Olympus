@@ -11,10 +11,11 @@ import {
   type AnswerInput,
   type AnswerResult,
   type ReadScope,
+  type SearchDegradation,
 } from '../types.ts';
 import { formatSenderLine, itemTimestampMs } from './format.ts';
 import { retrieveCandidates, type RetrievedCandidate } from './retrieve.ts';
-import { attachFreshness, isNamesOnlyItem, prepareFilter } from './shared.ts';
+import { attachFreshness, prepareFilter } from './shared.ts';
 
 export const DEFAULT_ANSWER_SYSTEM_PROMPT = [
   'Answer the question using ONLY the provided evidence.',
@@ -52,6 +53,7 @@ export async function executeAnswer(
 
   let itemsById = new Map<string, ScopedItem>();
   let ordered: RetrievedCandidate[] = [];
+  let degraded: readonly SearchDegradation[] = [];
   if (input.item_ids?.length) {
     const rows = await deps.store.getItems(scope, input.item_ids);
     itemsById = new Map(rows.map((it) => [it.id, it]));
@@ -64,9 +66,12 @@ export async function executeAnswer(
     itemsById = new Map(rows.map((it) => [it.id, it]));
     ordered = toCands(rows);
   } else if (!prep.unresolved) {
-    const ret = await retrieveCandidates(scope, input.question, prep.filter, deps, signal);
+    const ret = await retrieveCandidates(scope, input.question, prep.filter, deps, signal, {
+      fallbackTerms: true,
+    });
     itemsById = new Map(ret.itemsById);
     ordered = [...ret.candidates];
+    degraded = ret.degraded;
   }
 
   const active = deps.models.getActiveModel('answer');
@@ -115,7 +120,7 @@ export async function executeAnswer(
       omittedSecure += 1;
       continue;
     }
-    if (isNamesOnlyItem(item)) {
+    if (item.names_only) {
       namesOnlyCount += 1;
       continue;
     }
@@ -197,6 +202,7 @@ export async function executeAnswer(
           ? { deep_read_sections_read: deepSections, deep_read_truncated: deepTruncated }
           : {}),
         ...(omittedSecure > 0 ? { omitted_secure_count: omittedSecure } : {}),
+        ...(degraded.length > 0 ? { degraded } : {}),
       },
       model_used: res.model_short_name,
       secure: usedSecure,

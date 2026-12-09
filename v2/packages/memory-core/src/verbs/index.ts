@@ -26,6 +26,8 @@ import {
   formatTotalMatching,
   prepareFilter,
   resolveNameCandidates,
+  resolveOmittedReason,
+  throwIfAborted,
 } from './shared.ts';
 
 async function executeList(
@@ -70,7 +72,7 @@ async function executeList(
   }
 
   if (kind === 'conversations') {
-    const convs = await deps.store.listConversations(scope, {
+    const res = await deps.store.listConversations(scope, {
       filter: effective,
       limit,
       cursor: input.cursor,
@@ -78,16 +80,16 @@ async function executeList(
     return attachFreshness(
       {
         kind,
-        conversations: convs,
-        total_matching: formatTotalMatching(convs.length, cap),
-        next_cursor: null,
+        conversations: res.conversations,
+        total_matching: res.total_matching,
+        next_cursor: res.next_cursor,
       },
       prep.freshness,
     );
   }
 
   if (kind === 'folders') {
-    const folders = await deps.store.listFolders(scope, {
+    const res = await deps.store.listFolders(scope, {
       filter: effective,
       limit,
       cursor: input.cursor,
@@ -95,9 +97,9 @@ async function executeList(
     return attachFreshness(
       {
         kind,
-        folders,
-        total_matching: formatTotalMatching(folders.length, cap),
-        next_cursor: null,
+        folders: res.folders,
+        total_matching: res.total_matching,
+        next_cursor: res.next_cursor,
       },
       prep.freshness,
     );
@@ -116,10 +118,18 @@ async function executeList(
           page.items.map((it) => it.id),
         )
       : new Map();
-  const previewMax = deps.limits.CHUNK_OVERLAP_CHARS;
+  const previewMax = deps.limits.SNIPPET_MAX_CHARS;
   const items: ItemCard[] = page.items.map((it) => {
     const att = attMap.get(it.id);
     const secure = it.content_withheld || it.tier > LEVEL_PRIVATE;
+    const omittedReason = resolveOmittedReason(it, {
+      text: it.body_text,
+      alwaysWithholdSecure: true,
+    });
+    const preview =
+      omittedReason === undefined && it.body_text
+        ? formatItemExcerpt(it, it.body_text, previewMax)
+        : null;
     return {
       ...baseItemMeta(it, att),
       account_id: it.account_id,
@@ -132,10 +142,8 @@ async function executeList(
       secure,
       tier_source: it.tier_source,
       extract_status: it.extract_status,
-      preview:
-        !it.content_withheld && !secure && it.body_text
-          ? formatItemExcerpt(it, it.body_text, previewMax)
-          : null,
+      preview,
+      ...(omittedReason ? { omitted_reason: omittedReason } : {}),
     };
   });
   return attachFreshness(
@@ -176,6 +184,7 @@ export const createVerbs: CreateVerbs = (deps: VerbsDeps): Verbs => {
     async read(scope: ReadScope, input: ReadInput, options?: VerbCallOptions) {
       assertMintedReadScope(scope);
       if (options?.probe) {
+        throwIfAborted(options.signal);
         return { status: 'done', ...(await executeRead(scope, input, deps, options.signal, true)) };
       }
       return calls.run('read', scope, input, options?.signal, () =>
@@ -192,6 +201,7 @@ export const createVerbs: CreateVerbs = (deps: VerbsDeps): Verbs => {
     ) {
       assertMintedReadScope(scope);
       rejectProbe('resolveNames', options);
+      throwIfAborted(options?.signal);
       return resolveNameCandidates(scope, query, kinds, deps);
     },
   };
