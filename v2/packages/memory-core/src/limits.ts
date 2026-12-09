@@ -152,6 +152,8 @@ export const DEFAULT_LIMITS = {
   API_REQUEST_MAX_BYTES: 1_048_576,
   // 71. How long the credential store waits on the operating system's keyring command before it reports the keyring as not answering (Amendment 12)
   KEYRING_COMMAND_STALL_MS: 15_000,
+  // 72. A helper program that has neither ended nor written output for this long is stopped (L0 Amendment 17)
+  HELPER_COMMAND_STALL_MS: 60_000,
 } as const;
 
 export type LimitName = keyof typeof DEFAULT_LIMITS;
