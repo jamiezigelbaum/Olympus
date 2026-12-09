@@ -2,17 +2,28 @@
 // api-types updates, and SurfaceClient approval-check conformance.
 // Runs green under both `bun test` and `node --test`.
 
+import { readFileSync } from 'node:fs';
 import type {
   ApprovalPromptRef,
+  DeleteOwnerRuleChange as CoreDeleteOwnerRuleChange,
   DisambiguationCandidate,
+  IngestEnvelope as CoreIngestEnvelope,
+  IngestHandler as CoreIngestHandler,
+  IngestItemError as CoreIngestItemError,
+  IngestResponse as CoreIngestResponse,
+  NormalizedBatch,
+  OwnerRuleChange as CoreOwnerRuleChange,
   ReadInput,
+  SetOwnerRuleChange as CoreSetOwnerRuleChange,
   SurfaceApprovalCheck,
   SurfaceClient,
   SurfaceManageInput,
   SurfaceManageResult,
   TurnFacts,
+  UndoOwnerRuleChange as CoreUndoOwnerRuleChange,
 } from '@olympus/memory-core';
 import { runSurfaceClientConformance } from '@olympus/memory-core/conformance/surface-client';
+import ts from 'typescript';
 import { describe, expect, test } from '../../../testkit.ts';
 import {
   runGateManageNameConformance,
@@ -20,18 +31,25 @@ import {
 } from '../conformance/gate-manage-names.ts';
 import {
   EngineApiError,
+  type DeleteOwnerRuleChange as ContractsDeleteOwnerRuleChange,
   type EnginePolicy,
   type Gate,
   type GateCaller,
   type GateEngineDeps,
   type GateModule,
+  type IngestEnvelope as ContractsIngestEnvelope,
   type IngestHandler,
+  type IngestItemError as ContractsIngestItemError,
+  type IngestResponse as ContractsIngestResponse,
   type ManageExecution,
   type ManageExecutor,
+  type OwnerRuleChange as ContractsOwnerRuleChange,
   type PolicyReader,
   type SecureSendMode,
+  type SetOwnerRuleChange as ContractsSetOwnerRuleChange,
   type StatusParts,
   type TapProof,
+  type UndoOwnerRuleChange as ContractsUndoOwnerRuleChange,
   type UnlockFacts,
 } from '../src/contracts.ts';
 import {
@@ -40,6 +58,11 @@ import {
   type ApprovalCheckResponse,
   type ApprovalKind,
   type EngineReadResult,
+  type IngestEnvelope as WireIngestEnvelope,
+  type IngestHandler as WireIngestHandler,
+  type IngestItemError as WireIngestItemError,
+  type IngestRequest,
+  type IngestResponse as WireIngestResponse,
   type ManageOperation,
   type ManagePeopleOp,
   type ManagePrivacyOp,
@@ -226,6 +249,94 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
     expect(setupRes.candidates).toHaveLength(1);
     expect(privacyRes.candidates).toHaveLength(1);
     expect(peopleRes.candidates).toHaveLength(1);
+  });
+
+  test('Amendment 21 (1/2): ingest shapes live in memory-core, re-exported identically, and api-types declares only IngestRequest', () => {
+    type ExactSame<A, B> =
+      (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+
+    const sameHandlerContracts: ExactSame<CoreIngestHandler, IngestHandler> = true;
+    const sameHandlerWire: ExactSame<CoreIngestHandler, WireIngestHandler> = true;
+    const sameEnvelopeContracts: ExactSame<CoreIngestEnvelope, ContractsIngestEnvelope> = true;
+    const sameEnvelopeWire: ExactSame<CoreIngestEnvelope, WireIngestEnvelope> = true;
+    const sameItemErrorContracts: ExactSame<CoreIngestItemError, ContractsIngestItemError> = true;
+    const sameItemErrorWire: ExactSame<CoreIngestItemError, WireIngestItemError> = true;
+    const sameResponseContracts: ExactSame<CoreIngestResponse, ContractsIngestResponse> = true;
+    const sameResponseWire: ExactSame<CoreIngestResponse, WireIngestResponse> = true;
+
+    type IngestRequestExtendsEnvelope = IngestRequest extends CoreIngestEnvelope ? true : never;
+    type IngestRequestKeys = ExactSame<
+      keyof IngestRequest,
+      'account_id' | 'source' | 'part' | 'batch'
+    >;
+    type IngestRequestBatchField = ExactSame<IngestRequest['batch'], NormalizedBatch>;
+    const reqExtendsEnvelope: IngestRequestExtendsEnvelope = true;
+    const reqKeysOk: IngestRequestKeys = true;
+    const reqBatchOk: IngestRequestBatchField = true;
+
+    expect(
+      [
+        sameHandlerContracts,
+        sameHandlerWire,
+        sameEnvelopeContracts,
+        sameEnvelopeWire,
+        sameItemErrorContracts,
+        sameItemErrorWire,
+        sameResponseContracts,
+        sameResponseWire,
+        reqExtendsEnvelope,
+        reqKeysOk,
+        reqBatchOk,
+      ].every(Boolean),
+    ).toBe(true);
+
+    const collectDeclaredIngestTypes = (relPath: string): readonly string[] => {
+      const source = readFileSync(new URL(relPath, import.meta.url), 'utf8');
+      const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true);
+      const declared: string[] = [];
+      for (const stmt of sf.statements) {
+        if (
+          (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) &&
+          stmt.name.text.startsWith('Ingest')
+        ) {
+          declared.push(stmt.name.text);
+        }
+      }
+      return declared;
+    };
+
+    expect(collectDeclaredIngestTypes('../src/engine/api-types.ts')).toEqual(['IngestRequest']);
+    expect(collectDeclaredIngestTypes('../src/contracts.ts')).toEqual([]);
+  });
+
+  test('Amendment 24 (part C): OwnerRuleChange shapes live in memory-core, re-exported identically by olympus/src/contracts.ts without declaring them', () => {
+    type ExactSame<A, B> =
+      (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+
+    const sameSet: ExactSame<CoreSetOwnerRuleChange, ContractsSetOwnerRuleChange> = true;
+    const sameDelete: ExactSame<CoreDeleteOwnerRuleChange, ContractsDeleteOwnerRuleChange> = true;
+    const sameUndo: ExactSame<CoreUndoOwnerRuleChange, ContractsUndoOwnerRuleChange> = true;
+    const sameUnion: ExactSame<CoreOwnerRuleChange, ContractsOwnerRuleChange> = true;
+    expect([sameSet, sameDelete, sameUndo, sameUnion].every(Boolean)).toBe(true);
+
+    const movedNames = new Set([
+      'SetOwnerRuleChange',
+      'DeleteOwnerRuleChange',
+      'UndoOwnerRuleChange',
+      'OwnerRuleChange',
+    ]);
+    const source = readFileSync(new URL('../src/contracts.ts', import.meta.url), 'utf8');
+    const sf = ts.createSourceFile('contracts.ts', source, ts.ScriptTarget.Latest, true);
+    const declared: string[] = [];
+    for (const stmt of sf.statements) {
+      if (
+        (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) &&
+        movedNames.has(stmt.name.text)
+      ) {
+        declared.push(stmt.name.text);
+      }
+    }
+    expect(declared).toEqual([]);
   });
 });
 
