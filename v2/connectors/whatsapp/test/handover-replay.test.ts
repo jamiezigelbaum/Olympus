@@ -33,7 +33,7 @@ function batchStore(dir: string) {
   };
 }
 
-test('A failed remove replays the same batch and preserves the whole batch store', async () => {
+test('A failed remove replays identical batch bytes after the connector clock advances', async () => {
   await withTempDir('l7-handover-replay-', async (dir) => {
     const helper = await writeBridgeHandover(dir);
     const storeDir = join(dir, 'store');
@@ -45,12 +45,13 @@ test('A failed remove replays the same batch and preserves the whole batch store
       attempts += 1;
       if (attempts === 1) throw new Error('injected remove failure after emit');
     };
-    async function sync() {
+    async function sync(nowMs: number) {
       const ctx = handoverContext(helper, beforeRemove).ctx;
       const batches: NormalizedBatch[] = [];
       const result = await createWhatsAppConnector()
         .sync({
           ...ctx,
+          nowMs: () => nowMs,
           getCursor: store.getCursor,
           isKnownExternalId: store.isKnownExternalId,
           async emit(batch) {
@@ -63,7 +64,7 @@ test('A failed remove replays the same batch and preserves the whole batch store
       return { result, batches };
     }
 
-    const first = await sync();
+    const first = await sync(Date.parse('2026-12-08T11:00:00Z'));
     expect(attempts).toBe(1);
     expect(first.batches.flatMap((batch) => batch.items).map((item) => item.external_id)).toEqual([
       fixtureId,
@@ -71,11 +72,13 @@ test('A failed remove replays the same batch and preserves the whole batch store
     expect(await readdir(join(helper, handover))).not.toEqual([]);
     const before = await store.snapshot();
 
-    const replay = await sync();
+    const replay = await sync(Date.parse('2026-12-09T12:00:00Z'));
 
     if ('error' in replay.result) throw replay.result.error;
     expect(replay.result.outcome).toBe('ok');
-    expect(replay.batches).toEqual(first.batches);
+    expect(replay.batches.map((batch) => JSON.stringify(batch))).toEqual(
+      first.batches.map((batch) => JSON.stringify(batch)),
+    );
     expect(await store.snapshot()).toEqual(before);
     expect(await readdir(join(helper, handover))).toEqual([]);
   });
