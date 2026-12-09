@@ -196,6 +196,13 @@ export type ManagePeopleOp = {
   readonly target_id?: string;
   /** The target item's title or folder's name (Amendment 15; mutually exclusive with `target_id`). */
   readonly target?: string;
+  /**
+   * `op: 'list'` only (Amendment 29): the page size, `LIST_DEFAULT_LIMIT` when absent, refused
+   * above `LIST_MAX_LIMIT`.
+   */
+  readonly limit?: number;
+  /** `op: 'list'` only (Amendment 29): the `next_cursor` of the page before. */
+  readonly cursor?: string;
 };
 
 export type ManageModelsOp = {
@@ -293,6 +300,8 @@ export type ManageResult =
       readonly summary: string;
       readonly change_id?: string;
       readonly people?: readonly Person[];
+      /** More people follow (`op: 'list'`, Amendment 29); absent on the last page. */
+      readonly next_cursor?: string;
       readonly approval_required?: ApprovalPromptRef;
       readonly candidates?: readonly DisambiguationCandidate[];
     }
