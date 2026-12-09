@@ -137,7 +137,7 @@ if (process.platform === 'linux') {
 
 // Skip unless macOS: there is no /proc/self/fd, so the reader probes descriptor numbers directly.
 if (process.platform === 'darwin') {
-  test('wall 1(a) macOS extract child has exactly three open pipes', async () => {
+  test('wall 1(a) macOS extract child inherits only standard descriptors', async () => {
     await withTempDir('l9-macos-descriptor-table-', async (temp) => {
       const allowedRoot = join(temp, 'inputs');
       const scratchRoot = join(temp, 'scratch');
@@ -145,7 +145,7 @@ if (process.platform === 'darwin') {
       const input = join(allowedRoot, 'probe.txt');
       const canary = join(temp, 'canary.bin');
       const content = 'Synthetic descriptor probe.';
-      const descriptorCeiling = 1024; // number-ok: exclusive descriptor probe bound
+      const descriptorCeiling = 1024; // number-ok: probe every descriptor from 0 through 1023
       await Promise.all([mkdir(allowedRoot), mkdir(scratchRoot)]);
       await writeFile(input, content);
       await writeFile(canary, 'synthetic descriptor canary');
@@ -158,12 +158,22 @@ if (process.platform === 'darwin') {
           const descriptors = [];
           for (let fd = 0; fd < ${descriptorCeiling}; fd++) {
             try {
-              fstatSync(fd);
+              const info = fstatSync(fd, { bigint: true });
+              // Darwin reports the anonymous kqueue's mode as FIFO.
+              const anonymousKqueue =
+                info.mode === 0o010000n && info.dev === 0n && info.ino === 0n;
+              descriptors.push({
+                fd,
+                dev: String(info.dev),
+                ino: String(info.ino),
+                forbiddenKind:
+                  info.isFile() || info.isDirectory() || info.isSocket() ||
+                  (info.isFIFO() && !anonymousKqueue),
+              });
             } catch (error) {
               if (error.code === 'EBADF') continue;
               throw error;
             }
-            descriptors.push(fd);
           }
           return { status: 'ready', partial: false, text: JSON.stringify(descriptors) };
         });
@@ -180,6 +190,7 @@ if (process.platform === 'darwin') {
       try {
         expect(parentHandle.fd).toBeGreaterThan(2);
         expect(parentHandle.fd).toBeLessThan(descriptorCeiling);
+        const canaryInfo = await parentHandle.stat({ bigint: true });
         const result = await runner.extract({
           item_id: 'descriptor-table',
           file_path: input,
@@ -188,7 +199,22 @@ if (process.platform === 'darwin') {
         });
         if (result.status !== 'ready')
           fail(`Descriptor inventory did not run: ${JSON.stringify(result)}`);
-        expect(JSON.parse(result.text)).toEqual([0, 1, 2]);
+        const descriptors: { fd: number; dev: string; ino: string; forbiddenKind: boolean }[] =
+          JSON.parse(result.text);
+        const standardDescriptors = descriptors.filter(({ fd }) => fd <= 2);
+        expect(standardDescriptors.map(({ fd }) => fd)).toEqual([0, 1, 2]);
+        for (const { fd, dev, ino, forbiddenKind } of descriptors) {
+          if (dev === String(canaryInfo.dev) && ino === String(canaryInfo.ino)) {
+            fail(`Child fd ${fd} matches the parent's open canary`);
+          }
+          if (fd <= 2) continue;
+          const standardMatch = standardDescriptors.find(
+            (standard) => standard.dev === dev && standard.ino === ino,
+          );
+          if (standardMatch) fail(`Child fd ${fd} duplicates standard fd ${standardMatch.fd}`);
+          if (forbiddenKind)
+            fail(`Unexpected file, directory, socket, pipe or FIFO on child fd ${fd}`);
+        }
       } finally {
         await parentHandle.close();
       }
