@@ -1,10 +1,12 @@
-// Signed connector HTTP client with stall timers, retries, and typed outcomes
-// (Plan 9, R34, freeze review B). Connectors never read credentials or call global fetch.
+// Signed connector HTTP client with origin enforcement, stall timers, retries, and typed outcomes
+// (Plan 9, R34, freeze review B, L0 Amendments 17 & 21). Connectors never read credentials or call global fetch.
 
-import type {
-  ConnectorHttpRequest,
-  ConnectorHttpResponse,
-  SourceAuthSpec,
+import {
+  checkConnectorUrl,
+  type ConnectorHttpRequest,
+  type ConnectorHttpResponse,
+  type SourceAuthSpec,
+  type SourceHttpSpec,
 } from '../contracts/connector.ts';
 import type { CredentialStore } from '../contracts/credential-store.ts';
 import type { Limits } from '../limits.ts';
@@ -13,10 +15,19 @@ import { apiKeyCredentialKey, oauthAccessKey, refreshOAuth2Token } from './oauth
 export interface ConnectorHttpDeps {
   readonly accountId: string;
   readonly auth: SourceAuthSpec;
+  readonly httpSpec?: SourceHttpSpec;
   readonly credentialStore: CredentialStore;
   readonly limits: Limits;
   readonly signal: AbortSignal;
   readonly nowMs: () => number;
+  readonly maxBytes?: number;
+}
+
+export class ResponseTooLargeError extends Error {
+  constructor() {
+    super('Response exceeded maximum byte limit');
+    this.name = 'ResponseTooLargeError';
+  }
 }
 
 function parseRetryAfterMs(val: string | null, nowMs: number): number | null {
@@ -42,11 +53,28 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function hasHeaderCaseInsensitive(
+  headers: Readonly<Record<string, string>> | undefined,
+  name: string,
+): boolean {
+  if (!headers) return false;
+  const target = name.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === target);
+}
+
 async function readWithStall(
   res: Response,
   stallMs: number,
   outer: AbortSignal,
+  maxBytes?: number,
 ): Promise<Uint8Array> {
+  if (maxBytes !== undefined) {
+    const contentLen = Number(res.headers.get('content-length'));
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      await res.body?.cancel('too_large').catch(() => undefined);
+      throw new ResponseTooLargeError();
+    }
+  }
   if (!res.body) return new Uint8Array();
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -68,8 +96,12 @@ async function readWithStall(
   try {
     for (let step = await reader.read(); !step.done; step = await reader.read()) {
       reset();
-      chunks.push(step.value);
       total += step.value.byteLength;
+      if (maxBytes !== undefined && total > maxBytes) {
+        await reader.cancel('too_large').catch(() => undefined);
+        throw new ResponseTooLargeError();
+      }
+      chunks.push(step.value);
     }
     if (stalled) throw new Error('Connector HTTP response stalled');
   } finally {
@@ -84,13 +116,14 @@ type SignResult =
       readonly ok: true;
       readonly url: string;
       readonly headers: Record<string, string>;
+      readonly signed: boolean;
       readonly token?: string;
     }
   | { readonly ok: false; readonly response: ConnectorHttpResponse };
 
-const badReq = (message: string): SignResult => ({
+const badReq = (message: string, status = 0): SignResult => ({
   ok: false,
-  response: { outcome: 'item_bad', status: 400, message },
+  response: { outcome: 'item_bad', status, message },
 });
 const authFail = (message: string): SignResult => ({
   ok: false,
@@ -106,25 +139,40 @@ export function createConnectorHttp(
   deps: ConnectorHttpDeps,
 ): (req: ConnectorHttpRequest) => Promise<ConnectorHttpResponse> {
   async function sign(req: ConnectorHttpRequest, failedToken?: string): Promise<SignResult> {
-    let url: URL;
-    try {
-      url = new URL(req.url);
-    } catch {
-      return badReq('Invalid URL');
-    }
-    if (url.protocol === 'file:') return badReq('file: URLs refused');
+    const checked = checkConnectorUrl(deps.httpSpec, req.url);
+    if (!checked.ok) return badReq(checked.reason, 0);
+    const url = new URL(req.url);
     const headers: Record<string, string> = { ...(req.headers ?? {}) };
+
     if (deps.auth.kind === 'none' || deps.auth.kind === 'custom_session') {
-      return { ok: true, url: url.toString(), headers };
+      return { ok: true, url: url.href, headers, signed: false };
     }
     if (deps.auth.kind === 'api_key') {
+      const { placement } = deps.auth;
+      if (placement.in === 'header' && hasHeaderCaseInsensitive(req.headers, placement.name)) {
+        return badReq(
+          `connector request to host "${url.hostname}" must not set sign-in header "${placement.name}"`,
+        );
+      }
+      if (placement.in === 'query' && url.searchParams.has(placement.name)) {
+        return badReq(
+          `connector request to host "${url.hostname}" must not set sign-in query parameter "${placement.name}"`,
+        );
+      }
+      if (!checked.signed) return { ok: true, url: url.href, headers, signed: false };
       const rec = await deps.credentialStore.get(apiKeyCredentialKey(deps.accountId));
       if (!rec) return authFail('API key missing');
-      const val = `${deps.auth.placement.prefix ?? ''}${rec.secret}`;
-      if (deps.auth.placement.in === 'header') headers[deps.auth.placement.name] = val;
-      else url.searchParams.set(deps.auth.placement.name, val);
-      return { ok: true, url: url.toString(), headers };
+      const val = `${placement.prefix ?? ''}${rec.secret}`;
+      if (placement.in === 'header') headers[placement.name] = val;
+      else url.searchParams.set(placement.name, val);
+      return { ok: true, url: url.href, headers, signed: true };
     }
+    if (hasHeaderCaseInsensitive(req.headers, 'authorization')) {
+      return badReq(
+        `connector request to host "${url.hostname}" must not set sign-in header "Authorization"`,
+      );
+    }
+    if (!checked.signed) return { ok: true, url: url.href, headers, signed: false };
     const rec = await deps.credentialStore.get(oauthAccessKey(deps.accountId));
     const fresh =
       rec &&
@@ -139,7 +187,7 @@ export function createConnectorHttp(
           });
     if (!fresh) return authFail('OAuth expired');
     headers.authorization = `Bearer ${fresh}`;
-    return { ok: true, url: url.toString(), headers, token: fresh };
+    return { ok: true, url: url.href, headers, signed: true, token: fresh };
   }
 
   return async (req) => {
@@ -161,6 +209,7 @@ export function createConnectorHttp(
           method: req.method,
           headers: signed.headers,
           body,
+          redirect: 'manual',
           signal: AbortSignal.any([
             outer,
             AbortSignal.timeout(deps.limits.CONNECTOR_HTTP_STALL_MS),
@@ -174,7 +223,7 @@ export function createConnectorHttp(
         continue;
       }
 
-      if (res.status === 401 && deps.auth.kind === 'oauth2' && !refreshed) {
+      if (res.status === 401 && signed.signed && deps.auth.kind === 'oauth2' && !refreshed) {
         refreshed = true;
         failedToken = signed.token;
         attempt -= 1;
@@ -206,7 +255,12 @@ export function createConnectorHttp(
         };
       }
       try {
-        const bytes = await readWithStall(res, deps.limits.CONNECTOR_HTTP_STALL_MS, outer);
+        const bytes = await readWithStall(
+          res,
+          deps.limits.CONNECTOR_HTTP_STALL_MS,
+          outer,
+          deps.maxBytes,
+        );
         const headers: Record<string, string> = {};
         res.headers.forEach((v, k) => {
           headers[k.toLowerCase()] = v;
@@ -219,6 +273,9 @@ export function createConnectorHttp(
           bodyBytes: bytes,
         };
       } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+          return { outcome: 'item_bad', status: 413, message: 'too_large' };
+        }
         if (attempt < deps.limits.CONNECTOR_HTTP_MAX_RETRIES && !outer.aborted) continue;
         return transientErr(res.status, err instanceof Error ? err.message : 'Stream stalled');
       }

@@ -2,6 +2,8 @@
 // (Plan 3.2, 7, R9, P12, Amendments 2, 4, 5, 9).
 
 import { orderByParent } from '../connectors/ingest.ts';
+import type { ConnectorRegistryView } from '../connectors/registry.ts';
+import type { CredentialStore } from '../contracts/credential-store.ts';
 import type { Extractor } from '../contracts/extractor.ts';
 import {
   isModelCallError,
@@ -20,9 +22,12 @@ export interface StageContext {
   readonly models: ModelRouter;
   readonly extractors: readonly Extractor[];
   readonly sortStage: SortStage;
+  readonly connectorRegistry: ConnectorRegistryView;
+  readonly credentialStore: CredentialStore;
   readonly limits: Limits;
   readonly elevatedScope: ReadScope;
   readonly activeIndexVersion?: string;
+  readonly dataDir?: string;
   readonly nowMs: () => number;
   readonly supervisor: WorkerSupervisor;
   readonly signal: AbortSignal;
@@ -36,9 +41,6 @@ export async function loadPending(ctx: StageContext, stage: WorkStage): Promise<
   const pending = await ctx.store.nextPendingWork(stage, {
     limit: ctx.limits.JUDGE_BATCH_SIZE,
     now_ms: ctx.nowMs(),
-    ...(stage === 'embed' && ctx.activeIndexVersion !== undefined
-      ? { active_index_version: ctx.activeIndexVersion }
-      : {}),
   });
   if (pending.length === 0) return [];
   const items = await ctx.store.getItems(

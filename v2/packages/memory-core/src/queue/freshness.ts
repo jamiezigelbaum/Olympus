@@ -1,6 +1,7 @@
 // On-ask freshness checks and scheduled connector syncs (Plan 9, P14, R3, R34, Amendment 2).
 
 import { createManagedConnectorContext, isDailySpendCapReached } from '../connectors/context.ts';
+import type { HelperSupervisor, HelperTable } from '../connectors/helpers.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
 import type { SpendGuard } from '../connectors/spend.ts';
 import type {
@@ -39,6 +40,9 @@ export interface SyncRunnerDeps {
   readonly onSyncStart: (accountId: string) => void;
   readonly onSyncEnd: (accountId: string, updated: Account | null) => void;
   readonly signal: AbortSignal;
+  readonly dataDir?: string;
+  readonly helpers?: HelperTable;
+  readonly helperSupervisor?: HelperSupervisor;
 }
 
 const findPart = (
@@ -169,7 +173,16 @@ export function runAccountSync(
       spendGuard: deps.spendGuard,
       trackedWrite: deps.trackedWrite,
       onEmit: deps.onEmit,
+      dataDir: deps.dataDir,
+      helpers: deps.helpers,
+      beforeHelperAction: async (accountId, _helper, action) => {
+        if (action === 'unlink') await deps.helperSupervisor?.stopAccount(accountId);
+      },
+      onDetachedHelper: (child) => {
+        deps.helperSupervisor?.trackDetached(child);
+      },
     });
+    await deps.helperSupervisor?.reconcileAccount(account, descriptor);
     try {
       const res = await connector.sync(managed.ctx);
       const now = deps.nowMs();
@@ -236,6 +249,7 @@ export async function runFreshnessRequest(
       if (deps.isStopping()) {
         return makeEntry(account, 'skipped', now);
       }
+      await deps.helperSupervisor?.reconcileAccount(account, descriptor);
       if (
         !options?.force &&
         account.last_success_at !== null &&

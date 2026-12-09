@@ -1,8 +1,9 @@
 // Single NormalizedBatch validator shared by connector emit, user sources, and /v1/ingest
-// (Plan 9, R31, Amendment 11). Refuses invalid batches before any store write occurs.
+// (Plan 9, R31, Amendments 11, 17, 18). Refuses invalid batches before any store write occurs.
 
-import type { NormalizedBatch } from '../contracts/connector.ts';
+import type { NormalizedBatch, SourceLocalSpec } from '../contracts/connector.ts';
 import type { Limits } from '../limits.ts';
+import { checkLocalRelPath, localRelInside } from './local-path.ts';
 
 export interface BatchValidationError {
   readonly external_id: string;
@@ -53,6 +54,7 @@ function checkItem(
   raw: unknown,
   idx: number,
   mode: 'connector' | 'push',
+  localSpec: SourceLocalSpec | undefined,
   err: BatchValidationError[],
 ): void {
   const fb = `items[${idx}]`;
@@ -123,8 +125,19 @@ function checkItem(
         add('attachment_ref.url invalid');
       }
       if (a.local_path !== undefined) {
-        if (mode === 'push') add('attachment_ref.local_path is not allowed on pushed batches');
-        else if (!isStr(a.local_path)) add('attachment_ref.local_path invalid');
+        if (mode === 'push') {
+          add('attachment_ref.local_path is not allowed on pushed batches');
+        } else if (!isStr(a.local_path)) {
+          add('attachment_ref.local_path invalid');
+        } else if (localSpec) {
+          const pathErr = checkLocalRelPath(a.local_path, false);
+          if (pathErr !== null) add(`attachment_ref.local_path invalid: ${pathErr}`);
+          else if (!localRelInside(a.local_path, localSpec.handover)) {
+            add('attachment_ref.local_path must lie inside handover');
+          }
+        } else {
+          add('attachment_ref.local_path is not allowed for sources without local');
+        }
       }
       if (a.filename !== undefined && typeof a.filename !== 'string') {
         add('attachment_ref.filename invalid');
@@ -139,7 +152,11 @@ function checkItem(
 
 export function validateNormalizedBatch(
   raw: unknown,
-  options: { readonly limits: Limits; readonly mode: 'connector' | 'push' },
+  options: {
+    readonly limits: Limits;
+    readonly mode: 'connector' | 'push';
+    readonly localSpec?: SourceLocalSpec;
+  },
 ): BatchValidationResult {
   const err: BatchValidationError[] = [];
   if (!isObj(raw)) {
@@ -170,14 +187,39 @@ export function validateNormalizedBatch(
   checkList(raw.conversations, 'conversations', (c, cid) => {
     if (!isStr(c.external_id))
       err.push({ external_id: cid, message: 'conversations.external_id invalid' });
-    if (
-      c.alias_external_ids !== undefined &&
-      (!Array.isArray(c.alias_external_ids) || c.alias_external_ids.some((v: unknown) => !isStr(v)))
-    ) {
-      err.push({
-        external_id: cid,
-        message: 'conversations.alias_external_ids must be an array of non-empty strings',
-      });
+    if (c.alias_external_ids !== undefined) {
+      if (!Array.isArray(c.alias_external_ids)) {
+        err.push({
+          external_id: cid,
+          message: 'conversations.alias_external_ids must be an array of non-empty strings',
+        });
+      } else {
+        const seen = new Set<string>();
+        for (const alias of c.alias_external_ids) {
+          if (!isStr(alias)) {
+            err.push({
+              external_id: cid,
+              message: 'conversations.alias_external_ids must be an array of non-empty strings',
+            });
+            break;
+          }
+          if (alias === c.external_id) {
+            err.push({
+              external_id: cid,
+              message: 'conversations.alias_external_ids must not include external_id',
+            });
+            break;
+          }
+          if (seen.has(alias)) {
+            err.push({
+              external_id: cid,
+              message: 'conversations.alias_external_ids must not contain duplicates',
+            });
+            break;
+          }
+          seen.add(alias);
+        }
+      }
     }
     if (c.parent_external_id != null && typeof c.parent_external_id !== 'string') {
       err.push({
@@ -223,7 +265,7 @@ export function validateNormalizedBatch(
       err.push({ external_id: fid, message: 'folders.metadata must be an object' });
     }
   });
-  raw.items.forEach((item, idx) => checkItem(item, idx, options.mode, err));
+  raw.items.forEach((item, idx) => checkItem(item, idx, options.mode, options.localSpec, err));
   if (raw.cursor !== undefined && !isObj(raw.cursor))
     err.push({ external_id: 'batch', message: 'cursor must be an object' });
   if (raw.done !== undefined && typeof raw.done !== 'boolean')

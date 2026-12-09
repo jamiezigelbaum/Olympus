@@ -1,18 +1,25 @@
-// Shared batch commit (parents before children, people resolution, cursor advancement)
-// and /v1/ingest handler (Plan 9, R31, Amendments 5, 7, 11).
+// Shared batch commit (parents before children, people resolution, local original moves, cursor)
+// and /v1/ingest handler (Plan 9, R31, Amendments 5, 7, 11, 17, 18, 26).
 
 import { createHash } from 'node:crypto';
-import type { NormalizedBatch, NormalizedItem } from '../contracts/connector.ts';
+import type { NormalizedBatch, NormalizedItem, SourceLocalSpec } from '../contracts/connector.ts';
 import type { Store } from '../contracts/store.ts';
 import type { SurfaceTokenRecord } from '../contracts/surface-client.ts';
 import type { Limits } from '../limits.ts';
 import { resolveIdentityPerson, resolveSenderPeople } from '../people/index.ts';
 import {
+  type ConversationCard,
   createPrivateReadScope,
   type ExtractStatus,
+  type FolderCard,
   type ItemPersonRole,
   type ReadScope,
 } from '../types.ts';
+import {
+  buildItemOriginal,
+  moveKeptLocalOriginals,
+  validateBatchLocalAttachments,
+} from './local-files.ts';
 import { type BatchValidationError, validateNormalizedBatch } from './validate.ts';
 
 export interface IngestEnvelope {
@@ -41,19 +48,16 @@ export interface BatchCommitOptions {
   readonly folderCache?: Map<string, string>;
   readonly trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly onEmit?: () => void;
+  readonly dataDir?: string;
+  readonly localRoot?: string;
+  readonly localSpec?: SourceLocalSpec;
 }
 
 export const hashExternalItemId = (accountId: string, externalId: string): string =>
   createHash('sha256').update(accountId).update('\0').update(externalId).digest('hex');
 
 const hashExternalEntityId = (kind: string, accountId: string, externalId: string): string =>
-  createHash('sha256')
-    .update(kind)
-    .update('\0')
-    .update(accountId)
-    .update('\0')
-    .update(externalId)
-    .digest('hex');
+  createHash('sha256').update(`${kind}\0${accountId}\0${externalId}`).digest('hex');
 
 const EXTRACT_MEDIA = new Set(['audio', 'image', 'document', 'video']);
 const lastCommittedPayload = new WeakMap<Store, Map<string, string>>();
@@ -73,18 +77,15 @@ function hashBatchPayload(
   defaultPart: string,
   batch: NormalizedBatch,
 ): string {
-  return createHash('sha256')
-    .update(
-      canonicalJson({
-        accountId,
-        source,
-        defaultPart,
-        conversations: batch.conversations ?? null,
-        folders: batch.folders ?? null,
-        items: batch.items,
-      }),
-    )
-    .digest('hex');
+  const payload = {
+    accountId,
+    source,
+    defaultPart,
+    conversations: batch.conversations ?? null,
+    folders: batch.folders ?? null,
+    items: batch.items,
+  };
+  return createHash('sha256').update(canonicalJson(payload)).digest('hex');
 }
 
 function sameCursorJson(
@@ -148,22 +149,45 @@ function inferExtractStatus(item: NormalizedItem): ExtractStatus {
   return hasBody || !EXTRACT_MEDIA.has(item.media_kind) ? 'ready' : 'pending';
 }
 
+function recordCommittedPayload(store: Store, accountId: string, payloadHash: string): void {
+  let byAccount = lastCommittedPayload.get(store);
+  if (!byAccount) {
+    byAccount = new Map<string, string>();
+    lastCommittedPayload.set(store, byAccount);
+  }
+  byAccount.set(accountId, payloadHash);
+}
+
+const failBatch = (errors: readonly BatchValidationError[]) => ({
+  accepted: 0,
+  created: 0,
+  updated: 0,
+  rejected: errors.length,
+  errors,
+  validationFailed: true,
+});
+
 export async function commitNormalizedBatch(
   rawBatch: unknown,
   opts: BatchCommitOptions,
 ): Promise<IngestResponse & { readonly validationFailed: boolean }> {
-  const check = validateNormalizedBatch(rawBatch, { limits: opts.limits, mode: opts.mode });
-  if (!check.ok) {
-    return {
-      accepted: 0,
-      created: 0,
-      updated: 0,
-      rejected: check.errors.length,
-      errors: check.errors,
-      validationFailed: true,
-    };
-  }
+  const check = validateNormalizedBatch(rawBatch, {
+    limits: opts.limits,
+    mode: opts.mode,
+    localSpec: opts.localSpec,
+  });
+  if (!check.ok) return failBatch(check.errors);
   const { batch } = check;
+  const localCheck = await validateBatchLocalAttachments({
+    items: batch.items,
+    accountId: opts.accountId,
+    hashItemId: hashExternalItemId,
+    dataDir: opts.dataDir,
+    localRoot: opts.localRoot,
+    localSpec: opts.localSpec,
+  });
+  if (!localCheck.ok) return failBatch(localCheck.errors);
+
   const { store, accountId, source } = opts;
   const nextCursor = batch.cursor;
   const nextCursorJson = nextCursor !== undefined ? JSON.stringify(nextCursor) : null;
@@ -186,10 +210,11 @@ export async function commitNormalizedBatch(
     const cached = convMap.get(externalId);
     if (cached !== undefined) return cached;
     const candidate = hashExternalEntityId('conv', accountId, externalId);
-    const rows = await store.listConversations(scope, {
+    const res = await store.listConversations(scope, {
       filter: { account_id: accountId, conversation_id: candidate },
       limit: 1,
     });
+    const rows = Array.isArray(res) ? (res as readonly ConversationCard[]) : res.conversations;
     const found = rows[0]?.conversation_id ?? null;
     if (found) convMap.set(externalId, found);
     return found;
@@ -199,10 +224,11 @@ export async function commitNormalizedBatch(
     const cached = folderMap.get(externalId);
     if (cached !== undefined) return cached;
     const candidate = hashExternalEntityId('folder', accountId, externalId);
-    const rows = await store.listFolders(scope, {
+    const res = await store.listFolders(scope, {
       filter: { account_id: accountId, folder: candidate },
       limit: 1,
     });
+    const rows = Array.isArray(res) ? (res as readonly FolderCard[]) : res.folders;
     const found = rows.find((row) => row.folder_id === candidate)?.folder_id ?? null;
     if (found) folderMap.set(externalId, found);
     return found;
@@ -211,13 +237,7 @@ export async function commitNormalizedBatch(
   const runWrites = async () => {
     if (lastCommittedPayload.get(store)?.get(accountId) === payloadHash) {
       await advanceCursorIfNeeded();
-      return {
-        accepted: 0,
-        created: 0,
-        updated: 0,
-        rejected: 0,
-        validationFailed: false,
-      };
+      return { accepted: 0, created: 0, updated: 0, rejected: 0, validationFailed: false };
     }
     for (const c of orderExternal(batch.conversations)) {
       const parentConvId = c.parent_external_id ? await resolveConvId(c.parent_external_id) : null;
@@ -259,6 +279,7 @@ export async function commitNormalizedBatch(
     let updated = 0;
     let rejected = 0;
     const errors: BatchValidationError[] = [];
+    const keptLocalMoves: { readonly itemId: string; readonly srcPath: string }[] = [];
 
     for (const item of orderExternal(batch.items)) {
       const parentItemId = item.parent_external_id
@@ -292,9 +313,7 @@ export async function commitNormalizedBatch(
         const res = await resolveIdentityPerson(store, r, source, true);
         if (res.personId) people.push({ person_id: res.personId, role: 'recipient' });
       }
-      const meta = item.attachment_ref
-        ? { ...(item.metadata ?? {}), attachment_ref: item.attachment_ref }
-        : item.metadata;
+      const original = buildItemOriginal(item);
       try {
         const res = await store.upsertItem({
           account_id: accountId,
@@ -321,12 +340,17 @@ export async function commitNormalizedBatch(
               hashExternalItemId(accountId, item.superseded_by_external_id))
             : null,
           extract_status: inferExtractStatus(item),
-          metadata_json: meta ? JSON.stringify(meta) : undefined,
+          metadata_json: item.metadata ? JSON.stringify(item.metadata) : undefined,
           folder_ids: folderIds,
           people: people.length > 0 ? people : undefined,
           reply_to_external_ids: item.reply_to_external_ids,
+          ...(original !== undefined ? { original } : {}),
         });
         itemMap.set(item.external_id, res.item_id);
+        const srcPath = localCheck.sources.get(item);
+        if (res.original === 'local' && srcPath !== undefined) {
+          keptLocalMoves.push({ itemId: res.item_id, srcPath });
+        }
         if (res.created) {
           accepted += 1;
           created += 1;
@@ -345,13 +369,12 @@ export async function commitNormalizedBatch(
     }
 
     if (rejected === 0) {
-      let byAccount = lastCommittedPayload.get(store);
-      if (!byAccount) {
-        byAccount = new Map<string, string>();
-        lastCommittedPayload.set(store, byAccount);
-      }
-      byAccount.set(accountId, payloadHash);
+      if (keptLocalMoves.length === 0) recordCommittedPayload(store, accountId, payloadHash);
       await advanceCursorIfNeeded();
+    }
+    if (keptLocalMoves.length > 0 && opts.dataDir) {
+      await moveKeptLocalOriginals(opts.dataDir, accountId, keptLocalMoves);
+      if (rejected === 0) recordCommittedPayload(store, accountId, payloadHash);
     }
     if (accepted > 0) opts.onEmit?.();
     return {

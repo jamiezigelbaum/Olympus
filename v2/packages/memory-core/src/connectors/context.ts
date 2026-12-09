@@ -1,8 +1,11 @@
-// Spine-supplied ConnectorContext factory (Plan 9, freeze review B, Amendment 8).
+// Spine-supplied ConnectorContext factory (Plan 9, freeze review B, Amendments 8, 17, 18, 21).
 
+import type { ChildProcess } from 'node:child_process';
+import { accountHelperFolder } from '../account-files.ts';
 import type {
   ConnectorContext,
   ConnectorHttpResponse,
+  ConnectorLocal,
   SourceCostModel,
   SourceDescriptor,
   SourcePartDescriptor,
@@ -11,8 +14,10 @@ import type { CredentialStore } from '../contracts/credential-store.ts';
 import type { Store } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import { type Account, createPrivateReadScope, type ReadScope } from '../types.ts';
+import type { HelperTable } from './helpers.ts';
 import { createConnectorHttp } from './http.ts';
 import { commitNormalizedBatch, hashExternalItemId } from './ingest.ts';
+import { createConnectorLocal } from './local-files.ts';
 import { createCustomSessionStore } from './oauth.ts';
 import { createSpendGuard, type SpendGuard, type SpendReservation, utcDayString } from './spend.ts';
 
@@ -33,6 +38,15 @@ export interface CreateConnectorContextOptions {
   readonly spendGuard?: SpendGuard;
   readonly trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly onEmit?: () => void;
+  readonly dataDir?: string;
+  readonly localRoot?: string;
+  readonly helpers?: HelperTable;
+  readonly beforeHelperAction?: (
+    accountId: string,
+    helper: string,
+    action: string,
+  ) => Promise<void>;
+  readonly onDetachedHelper?: (child: ChildProcess) => void;
 }
 
 export async function isDailySpendCapReached(
@@ -46,6 +60,14 @@ export async function isDailySpendCapReached(
   if (costModel.kind !== 'metered' || !costModel.daily_cap_limit_name) return false;
   const spent = await store.getDailySpending(costModel.bucket, utcDayString(nowMs));
   return spent.total_microusd >= limits[costModel.daily_cap_limit_name];
+}
+
+function unconfiguredLocal(): ConnectorLocal {
+  const fail = async () => ({
+    outcome: 'item_bad' as const,
+    message: 'local helper folder not configured',
+  });
+  return Object.freeze({ list: fail, read: fail, remove: fail, run: fail });
 }
 
 export function createManagedConnectorContext(opts: CreateConnectorContextOptions): {
@@ -65,9 +87,14 @@ export function createManagedConnectorContext(opts: CreateConnectorContextOption
     opts.descriptor.parts[0];
   const costModel: SourceCostModel = part?.costModel ?? { kind: 'free' };
 
+  const localRoot =
+    opts.localRoot ??
+    (opts.dataDir ? accountHelperFolder(opts.dataDir, opts.account.id) : undefined);
+
   const rawHttp = createConnectorHttp({
     accountId: opts.account.id,
     auth: opts.descriptor.auth,
+    httpSpec: opts.descriptor.http,
     credentialStore: opts.credentialStore,
     limits,
     signal: opts.signal,
@@ -97,6 +124,22 @@ export function createManagedConnectorContext(opts: CreateConnectorContextOption
       throw err;
     }
   }
+
+  const local: ConnectorLocal | undefined = opts.descriptor.local
+    ? localRoot
+      ? createConnectorLocal({
+          accountId: opts.account.id,
+          localSpec: opts.descriptor.local,
+          rootDir: localRoot,
+          store: opts.store,
+          limits,
+          signal: opts.signal,
+          helpers: opts.helpers,
+          beforeAction: opts.beforeHelperAction,
+          onDetachedStart: opts.onDetachedHelper,
+        })
+      : unconfiguredLocal()
+    : undefined;
 
   const ctx: ConnectorContext = {
     accountId: opts.account.id,
@@ -132,6 +175,9 @@ export function createManagedConnectorContext(opts: CreateConnectorContextOption
         folderCache,
         trackedWrite: opts.trackedWrite,
         onEmit: opts.onEmit,
+        dataDir: opts.dataDir,
+        localRoot,
+        localSpec: opts.descriptor.local,
       });
       if (res.validationFailed) {
         const first = res.errors?.[0];
@@ -153,6 +199,7 @@ export function createManagedConnectorContext(opts: CreateConnectorContextOption
     ...(opts.descriptor.auth.kind === 'custom_session'
       ? { sessionStore: createCustomSessionStore(opts.credentialStore, opts.account.id) }
       : {}),
+    ...(local ? { local } : {}),
   };
 
   return {

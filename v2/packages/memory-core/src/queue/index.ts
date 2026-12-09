@@ -1,6 +1,11 @@
 // Derived background queue (Plan 3.2, 9, R9, P12, P14, P21, Amendments 2, 6, 8, 9, 16, 20).
 // No jobs table, single writer, worker-thread pure work, unified scheduler, quiet idle, frozen surface.
 
+import {
+  createBuiltinHelperTable,
+  createHelperSupervisor,
+  type HelperTable,
+} from '../connectors/helpers.ts';
 import { createSpendGuard } from '../connectors/spend.ts';
 import type { Connector } from '../contracts/connector.ts';
 import type {
@@ -17,13 +22,19 @@ import {
   runFreshnessRequest,
   type SyncRunnerDeps,
 } from './freshness.ts';
-import { runPrepareStage } from './prepare.ts';
+import { runPrepareStage, sweepExtractWorkDir } from './prepare.ts';
 import { createWorkerSupervisor } from './spawn.ts';
 import { runEmbedStage, runJudgeStage, runScreenStage, type StageContext } from './stages.ts';
 
 const STAGES: readonly WorkStage[] = ['extract', 'screen', 'judge', 'embed'];
 
-export const createQueue: CreateQueue = (deps: QueueDeps): Queue => {
+export interface QueueRuntimeDeps extends QueueDeps {
+  readonly dataDir?: string;
+  readonly helpers?: HelperTable;
+  readonly installBinDir?: string;
+}
+
+export function createQueue(deps: QueueRuntimeDeps): Queue {
   assertMintedReadScope(deps.elevatedScope);
   if (!deps.limits || typeof deps.limits !== 'object')
     throw new Error('createQueue requires deps.limits');
@@ -33,6 +44,13 @@ export const createQueue: CreateQueue = (deps: QueueDeps): Queue => {
   for (const c of deps.connectors ?? []) connectorsBySource.set(c.descriptor.sourceId, c);
 
   const supervisor = createWorkerSupervisor();
+  const helpers =
+    deps.helpers ?? (deps.installBinDir ? createBuiltinHelperTable(deps.installBinDir) : undefined);
+  const helperSupervisor = createHelperSupervisor({
+    dataDir: deps.dataDir,
+    helpers,
+    limits: deps.limits,
+  });
   const spendGuard = createSpendGuard();
   const convCaches = new Map<string, Map<string, string>>();
   const folderCaches = new Map<string, Map<string, string>>();
@@ -109,6 +127,9 @@ export const createQueue: CreateQueue = (deps: QueueDeps): Queue => {
       rearmWakeTimer();
     },
     signal: bgAbort.signal,
+    dataDir: deps.dataDir,
+    helpers,
+    helperSupervisor,
   });
 
   function startDueSyncs(accounts: readonly Account[]): void {
@@ -231,7 +252,21 @@ export const createQueue: CreateQueue = (deps: QueueDeps): Queue => {
       bgAbort = new AbortController();
       knownAccounts.clear();
       retryDeadlines.clear();
+      if (deps.dataDir) await sweepExtractWorkDir(deps.dataDir);
+      if (
+        deps.activeIndexVersion !== undefined &&
+        typeof deps.store.getActiveIndexVersion === 'function' &&
+        typeof deps.store.setActiveIndexVersion === 'function'
+      ) {
+        const current = await deps.store.getActiveIndexVersion();
+        if (current !== deps.activeIndexVersion) {
+          await deps.store.setActiveIndexVersion(deps.activeIndexVersion);
+        }
+      }
       for (const acct of await deps.store.listAccounts()) knownAccounts.set(acct.id, acct);
+      await helperSupervisor.reconcileAll([...knownAccounts.values()], (sourceId) =>
+        deps.connectorRegistry.find(sourceId),
+      );
       const pendingFailures = await deps.store.listWorkFailures({
         parked: false,
         limit: deps.limits.LIST_MAX_LIMIT,
@@ -266,6 +301,7 @@ export const createQueue: CreateQueue = (deps: QueueDeps): Queue => {
           if (inFlightWrites > 0) {
             await new Promise<void>((resolve) => writeWaiters.push(resolve));
           }
+          await helperSupervisor.stopAll();
           await supervisor.stop();
           state = 'stopped';
         }
@@ -286,9 +322,6 @@ export const createQueue: CreateQueue = (deps: QueueDeps): Queue => {
           await deps.store.nextPendingWork(stage, {
             limit: deps.limits.LIST_MAX_LIMIT,
             now_ms: now,
-            ...(stage === 'embed' && deps.activeIndexVersion !== undefined
-              ? { active_index_version: deps.activeIndexVersion }
-              : {}),
           })
         ).length;
         const retrying = failures.filter((f) => f.stage === stage && !f.parked).length;
@@ -310,4 +343,7 @@ export const createQueue: CreateQueue = (deps: QueueDeps): Queue => {
     },
   };
   return Object.freeze(queue);
-};
+}
+
+const _assertCreateQueue: CreateQueue = createQueue;
+void _assertCreateQueue;

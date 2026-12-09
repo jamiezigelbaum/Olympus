@@ -52,6 +52,7 @@ describe('L11 connector auth and chat kit', () => {
       try {
         const headerDesc: SourceDescriptor = {
           ...descriptor,
+          http: { signed: ['https://fixture.invalid'] },
           auth: {
             kind: 'api_key',
             label: 'API key',
@@ -77,6 +78,7 @@ describe('L11 connector auth and chat kit', () => {
 
         const queryDesc: SourceDescriptor = {
           ...descriptor,
+          http: { signed: ['https://fixture.invalid'] },
           auth: {
             kind: 'api_key',
             label: 'API key',
