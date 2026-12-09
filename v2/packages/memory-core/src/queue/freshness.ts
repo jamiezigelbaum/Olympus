@@ -1,21 +1,13 @@
 // On-ask freshness checks and scheduled connector syncs (Plan 9, P14, R3, R34, Amendment 2).
 
-import {
-  createConnectorContext,
-  isDailySpendCapReached,
-  unconfiguredLocal,
-} from '../connectors/context.ts';
+import { createConnectorContext, isDailySpendCapReached } from '../connectors/context.ts';
 import type { HelperSupervisor, HelperTable } from '../connectors/helpers.ts';
 import { InvalidBatchError } from '../connectors/ingest.ts';
-import { createConnectorLocal } from '../connectors/local-files.ts';
-import { createCustomSessionStore } from '../connectors/oauth.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
 import type { SpendGuard } from '../connectors/spend.ts';
 import type {
   Connector,
   ConnectorContext,
-  ConnectorLocal,
-  CustomSessionStore,
   SourceDescriptor,
   SourcePartDescriptor,
 } from '../contracts/connector.ts';
@@ -47,14 +39,10 @@ export interface SyncRunnerDeps {
   readonly spendGuard: SpendGuard;
   readonly admit: <T>(fn: (signal: AbortSignal) => Promise<T>) => Promise<T> | null;
   readonly withAccountHold: <T>(accountId: string, fn: () => Promise<T>) => Promise<T>;
-  readonly activeAccountSignals: Map<string, AbortSignal>;
   readonly nowMs: () => number;
   readonly onEmit: () => void;
   readonly onSyncStart: (accountId: string) => void;
   readonly onSyncEnd: (accountId: string, updated: Account | null, deferUntilMs?: number) => void;
-  readonly getSignal: () => AbortSignal;
-  readonly localHandles: Map<string, ConnectorLocal>;
-  readonly sessionStores: Map<string, CustomSessionStore>;
   readonly dataDir?: string;
   readonly helpers?: HelperTable;
   readonly helperSupervisor?: HelperSupervisor;
@@ -124,13 +112,23 @@ function toAccountErrorCode(raw: string | undefined): AccountErrorCode {
 
 interface UnitScope {
   readonly signal: AbortSignal;
-  readonly isOpen: () => boolean;
-  readonly close: () => void;
+  readonly enter: <T>(fn: () => T) => T;
+  readonly close: () => Promise<void>;
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { readonly then?: unknown }).then === 'function'
+  );
 }
 
 function createUnitScope(parentSignal: AbortSignal): UnitScope {
   const controller = new AbortController();
   let open = true;
+  let active = 0;
+  let drainResolve: (() => void) | null = null;
   const onParentAbort = (): void => {
     controller.abort(parentSignal.reason);
   };
@@ -139,64 +137,76 @@ function createUnitScope(parentSignal: AbortSignal): UnitScope {
   } else {
     parentSignal.addEventListener('abort', onParentAbort, { once: true });
   }
+  const finishCall = (): void => {
+    active -= 1;
+    if (!open && active === 0 && drainResolve) {
+      const resolve = drainResolve;
+      drainResolve = null;
+      resolve();
+    }
+  };
   return {
     signal: controller.signal,
-    isOpen: () => open,
-    close: () => {
+    enter<T>(fn: () => T): T {
+      if (!open) throw new Error('Connector context is closed');
+      active += 1;
+      let result: T;
+      try {
+        result = fn();
+      } catch (err) {
+        finishCall();
+        throw err;
+      }
+      if (isPromiseLike(result)) {
+        void Promise.resolve(result).then(finishCall, finishCall);
+      } else {
+        finishCall();
+      }
+      return result;
+    },
+    async close(): Promise<void> {
       open = false;
+      if (active > 0) {
+        await new Promise<void>((resolve) => {
+          drainResolve = resolve;
+        });
+      }
       parentSignal.removeEventListener('abort', onParentAbort);
       if (!controller.signal.aborted) controller.abort();
     },
   };
 }
 
-function getOrMakeLocal(
-  deps: SyncRunnerDeps,
-  account: Account,
-  descriptor: SourceDescriptor,
-): ConnectorLocal | undefined {
-  const localSpec = descriptor.local;
-  if (!localSpec) return undefined;
-  const key = `${account.id}\0${descriptor.sourceId}\0${localSpec.helper}\0${localSpec.handover}`;
-  const existing = deps.localHandles.get(key);
-  if (existing) return existing;
-  const isOpen = (): boolean => deps.activeAccountSignals.has(account.id);
-  const handle = deps.dataDir
-    ? createConnectorLocal({
-        accountId: account.id,
-        localSpec,
-        dataDir: deps.dataDir,
-        store: deps.store,
-        limits: deps.limits,
-        signal: deps.getSignal(),
-        getSignal: () => deps.activeAccountSignals.get(account.id) ?? deps.getSignal(),
-        isOpen,
-        helpers: deps.helpers,
-        beforeAction: async (accountId, _helper, action) => {
-          if (action === 'unlink') await deps.helperSupervisor?.stopAccount(accountId);
-        },
-        onDetachedStart: (child) => {
-          deps.helperSupervisor?.trackDetached(child);
-        },
-      })
-    : unconfiguredLocal(isOpen);
-  deps.localHandles.set(key, handle);
-  return handle;
+function hasFunctionOwnKey(value: object): boolean {
+  return Reflect.ownKeys(value).some((key) => typeof Reflect.get(value, key) === 'function');
 }
 
-function getOrMakeSessionStore(
-  deps: SyncRunnerDeps,
-  account: Account,
-  descriptor: SourceDescriptor,
-): CustomSessionStore | undefined {
-  if (descriptor.auth.kind !== 'custom_session') return undefined;
-  const existing = deps.sessionStores.get(account.id);
-  if (existing) return existing;
-  const created = createCustomSessionStore(deps.credentialStore, account.id, () =>
-    deps.activeAccountSignals.has(account.id),
-  );
-  deps.sessionStores.set(account.id, created);
-  return created;
+function bindDoors<T extends object>(handle: T, scope: UnitScope): T {
+  const bound: Record<PropertyKey, unknown> = {};
+  for (const key of Reflect.ownKeys(handle)) {
+    const value: unknown = Reflect.get(handle, key);
+    if (typeof value === 'function') {
+      const fn = value as (...args: readonly unknown[]) => unknown;
+      bound[key] = (...args: readonly unknown[]): unknown => {
+        if (key === 'nowMs') return scope.enter(() => Reflect.apply(fn, handle, args));
+        try {
+          return scope.enter(() => Reflect.apply(fn, handle, args));
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      };
+    } else if (
+      value !== null &&
+      typeof value === 'object' &&
+      !(value instanceof AbortSignal) &&
+      hasFunctionOwnKey(value)
+    ) {
+      bound[key] = bindDoors(value, scope);
+    } else {
+      bound[key] = value;
+    }
+  }
+  return Object.freeze(bound) as T;
 }
 
 function makeAccountConnectorContext(
@@ -206,7 +216,7 @@ function makeAccountConnectorContext(
   part: SourcePartDescriptor,
   scope: UnitScope,
 ): ConnectorContext {
-  return createConnectorContext({
+  const raw = createConnectorContext({
     store: deps.store,
     account,
     descriptor,
@@ -214,16 +224,20 @@ function makeAccountConnectorContext(
     credentialStore: deps.credentialStore,
     limits: deps.limits,
     signal: scope.signal,
-    isOpen: scope.isOpen,
     nowMs: deps.nowMs,
     readScope: deps.elevatedScope,
     spendGuard: deps.spendGuard,
     onEmit: deps.onEmit,
     dataDir: deps.dataDir,
     helpers: deps.helpers,
-    local: getOrMakeLocal(deps, account, descriptor),
-    sessionStore: getOrMakeSessionStore(deps, account, descriptor),
+    beforeHelperAction: async (accountId, _helper, action) => {
+      if (action === 'unlink') await deps.helperSupervisor?.stopAccount(accountId);
+    },
+    onDetachedHelper: (child) => {
+      deps.helperSupervisor?.trackDetached(child);
+    },
   });
+  return bindDoors(raw, scope);
 }
 
 async function withAccountContext<T>(
@@ -235,13 +249,11 @@ async function withAccountContext<T>(
   fn: (ctx: ConnectorContext) => Promise<T>,
 ): Promise<T> {
   const scope = createUnitScope(parentSignal);
-  deps.activeAccountSignals.set(account.id, scope.signal);
   const ctx = makeAccountConnectorContext(deps, account, descriptor, part, scope);
   try {
     return await fn(ctx);
   } finally {
-    deps.activeAccountSignals.delete(account.id);
-    scope.close();
+    await scope.close();
   }
 }
 

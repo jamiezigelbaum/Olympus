@@ -4,11 +4,21 @@ import {
   oauthAccessKey,
   oauthRefreshKey,
   type OAuth2Spec,
-  refreshOAuth2Token,
   revokeOAuth2,
 } from '../../src/connectors/oauth.ts';
 import { checkConnectorUrl } from '../../src/contracts/connector.ts';
-import { epoch, limits, makeCredentials } from '../queue/fixture.ts';
+import { createQueue } from '../../src/queue/index.ts';
+import {
+  addAccount,
+  descriptor,
+  epoch,
+  limits,
+  makeCredentials,
+  queueDeps,
+  queueRoots,
+  scriptedConnector,
+  withStore,
+} from '../queue/fixture.ts';
 
 const origin = 'https://oauth-fixture.invalid';
 const otherHost = 'https://other-fixture.invalid';
@@ -27,7 +37,39 @@ const auth = {
 
 type Operation = 'exchange' | 'refresh' | 'revoke';
 
+async function refreshThroughQueue(spec: OAuth2Spec) {
+  return withStore(async (store, dir) => {
+    const account = await addAccount(store);
+    const connector = scriptedConnector(async () => ({ outcome: 'ok', items_emitted: 0 }), {
+      ...descriptor,
+      auth: spec,
+      http,
+    });
+    const deps = queueDeps(store, [connector]);
+    await deps.credentialStore.set(oauthAccessKey(account.id), 'expired-fixture-access', {
+      account_id: account.id,
+      expires_at: epoch - 1,
+    });
+    await deps.credentialStore.set(oauthRefreshKey(account.id), 'fixture-refresh', {
+      account_id: account.id,
+      client_id: 'fixture-client',
+    });
+    const queue = createQueue({ ...deps, ...queueRoots(dir), nowMs: () => epoch });
+    try {
+      const result = await queue.withConnector(account.id, (_connector, ctx) =>
+        ctx.http({ method: 'GET', url: `${origin}/records` }),
+      );
+      return result.outcome === 'auth_expired' ? null : result;
+    } catch {
+      return 'error';
+    } finally {
+      await queue.stop();
+    }
+  });
+}
+
 async function runOAuth(operation: Operation, spec: OAuth2Spec) {
+  if (operation === 'refresh') return refreshThroughQueue(spec);
   const store = makeCredentials();
   await store.set(oauthRefreshKey(accountId), 'fixture-refresh', { account_id: accountId });
   try {
@@ -39,8 +81,6 @@ async function runOAuth(operation: Operation, spec: OAuth2Spec) {
           limits,
         });
         return (await store.get(oauthAccessKey(accountId)))?.secret;
-      case 'refresh':
-        return await refreshOAuth2Token(spec, store, accountId, { limits, nowMs: () => epoch });
       case 'revoke':
         await revokeOAuth2(spec, store, accountId, limits);
         return 'revoked';

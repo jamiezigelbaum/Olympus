@@ -41,7 +41,6 @@ export interface CreateConnectorContextOptions {
   readonly nowMs?: () => number;
   readonly readScope?: ReadScope;
   readonly spendGuard?: SpendGuard;
-  readonly isOpen?: () => boolean;
   readonly onEmit?: () => void;
   readonly dataDir?: string;
   readonly helpers?: HelperTable;
@@ -51,8 +50,6 @@ export interface CreateConnectorContextOptions {
     action: string,
   ) => Promise<void>;
   readonly onDetachedHelper?: (child: ChildProcess) => void;
-  readonly local?: ConnectorLocal;
-  readonly sessionStore?: CustomSessionStore;
 }
 
 export async function isDailySpendCapReached(
@@ -68,14 +65,11 @@ export async function isDailySpendCapReached(
   return spent.total_microusd >= limits[costModel.daily_cap_limit_name];
 }
 
-export function unconfiguredLocal(isOpen?: () => boolean): ConnectorLocal {
-  const fail = async () => {
-    if (isOpen && !isOpen()) throw new Error('Connector context is closed');
-    return {
-      outcome: 'item_bad' as const,
-      message: 'local helper folder not configured',
-    };
-  };
+export function unconfiguredLocal(): ConnectorLocal {
+  const fail = async () => ({
+    outcome: 'item_bad' as const,
+    message: 'local helper folder not configured',
+  });
   return Object.freeze({ list: fail, read: fail, remove: fail, run: fail });
 }
 
@@ -84,9 +78,6 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
   const limits = Object.isFrozen(opts.limits) ? opts.limits : Object.freeze({ ...opts.limits });
   const scope = opts.readScope ?? createPrivateReadScope('connector-known');
   const spendGuard = opts.spendGuard ?? createSpendGuard();
-  const assertOpen = (): void => {
-    if (opts.isOpen && !opts.isOpen()) throw new Error('Connector context is closed');
-  };
   const part =
     opts.part ??
     opts.descriptor.parts.find((p) => p.partId === opts.account.part) ??
@@ -105,7 +96,6 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
   });
 
   async function http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse> {
-    assertOpen();
     if (costModel.kind !== 'metered') return (await rawHttp(req)).response;
     const spendErr = validateRequestSpend(req.spend);
     if (spendErr !== null) return { outcome: 'item_bad', status: 0, message: spendErr };
@@ -116,7 +106,6 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
       limits,
       nowMs(),
       spend.max_cost_microusd,
-      opts.isOpen,
     );
     if (!slot.allowed) {
       return {
@@ -144,26 +133,23 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
   }
 
   const local: ConnectorLocal | undefined = opts.descriptor.local
-    ? (opts.local ??
-      (opts.dataDir
-        ? createConnectorLocal({
-            accountId: opts.account.id,
-            localSpec: opts.descriptor.local,
-            dataDir: opts.dataDir,
-            store: opts.store,
-            limits,
-            signal: opts.signal,
-            helpers: opts.helpers,
-            beforeAction: opts.beforeHelperAction,
-            onDetachedStart: opts.onDetachedHelper,
-            isOpen: opts.isOpen,
-          })
-        : unconfiguredLocal(opts.isOpen)))
+    ? opts.dataDir
+      ? createConnectorLocal({
+          accountId: opts.account.id,
+          localSpec: opts.descriptor.local,
+          dataDir: opts.dataDir,
+          store: opts.store,
+          limits,
+          signal: opts.signal,
+          helpers: opts.helpers,
+          beforeAction: opts.beforeHelperAction,
+          onDetachedStart: opts.onDetachedHelper,
+        })
+      : unconfiguredLocal()
     : undefined;
   const sessionStore: CustomSessionStore | undefined =
     opts.descriptor.auth.kind === 'custom_session'
-      ? (opts.sessionStore ??
-        createCustomSessionStore(opts.credentialStore, opts.account.id, opts.isOpen))
+      ? createCustomSessionStore(opts.credentialStore, opts.account.id)
       : undefined;
 
   const ctx: ConnectorContext = {
@@ -175,7 +161,6 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
     nowMs,
     http,
     async getCursor() {
-      assertOpen();
       const fresh = await opts.store.getAccount(opts.account.id);
       try {
         const parsed = JSON.parse(fresh?.cursor_json ?? opts.account.cursor_json) as unknown;
@@ -186,14 +171,9 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
         return {};
       }
     },
-    isKnownExternalId: async (externalId) => {
-      assertOpen();
-      return (
-        (await opts.store.getItem(scope, hashExternalItemId(opts.account.id, externalId))) !== null
-      );
-    },
+    isKnownExternalId: async (externalId) =>
+      (await opts.store.getItem(scope, hashExternalItemId(opts.account.id, externalId))) !== null,
     async emit(batch) {
-      assertOpen();
       const res = await commitNormalizedBatch(batch, {
         store: opts.store,
         limits,

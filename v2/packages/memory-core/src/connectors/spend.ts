@@ -29,7 +29,6 @@ export interface SpendGuard {
     limits: Limits,
     nowMs: number,
     maxCostMicrousd: number,
-    isOpen?: () => boolean,
   ): Promise<{ readonly allowed: true; readonly hold: SpendHold } | { readonly allowed: false }>;
 }
 
@@ -110,15 +109,13 @@ export function createSpendGuard(): SpendGuard {
       });
     },
 
-    async tryHold(store, costModel, limits, nowMs, maxCostMicrousd, isOpen) {
+    async tryHold(store, costModel, limits, nowMs, maxCostMicrousd) {
       const dayUtc = utcDayString(nowMs);
       const key = `${costModel.bucket}\0${dayUtc}`;
       const cap = costModel.daily_cap_limit_name ? limits[costModel.daily_cap_limit_name] : null;
       return withLock(key, async () => {
-        if (isOpen && !isOpen()) throw new Error('Connector context is closed');
         if (cap !== null) {
           const spent = await store.getDailySpending(costModel.bucket, dayUtc);
-          if (isOpen && !isOpen()) throw new Error('Connector context is closed');
           const effective = spent.total_microusd + (heldByKey.get(key) ?? 0) + maxCostMicrousd;
           if (effective > cap) return { allowed: false };
         }
@@ -130,11 +127,7 @@ export function createSpendGuard(): SpendGuard {
               if (settled) return;
               settled = true;
               try {
-                if (
-                  booking &&
-                  (booking.cost_microusd > 0 || booking.units > 0) &&
-                  (!isOpen || isOpen())
-                ) {
+                if (booking && (booking.cost_microusd > 0 || booking.units > 0)) {
                   await store.recordSpending({
                     bucket: costModel.bucket,
                     job: 'sync',
