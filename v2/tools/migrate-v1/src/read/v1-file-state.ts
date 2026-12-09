@@ -3,8 +3,10 @@
 
 import { LEVEL_SECRET, type ExtractStatus, type Level, type SyncMode } from '@olympus/memory-core';
 import {
+  MODE_RANK,
   applyV1SettingsToTarget,
   normalizeScopePath,
+  under,
   type V1AppliedPolicy,
   type V1AppliedSettingsEntry,
   type V1PolicyTarget,
@@ -43,9 +45,6 @@ export const V1_SOURCE_DEFAULT_FOLDER_MODES = Object.freeze([
   }),
 ]);
 
-const MODE_STRICTNESS: Readonly<Record<SyncMode, number>> = { full: 0, names_only: 1, skip: 2 };
-const isPrefixMatch = (t: string, p: string) => t === p || t.startsWith(`${p}/`);
-
 function matchSourceDefault(
   v1SourceId: string,
   v1Provider: string,
@@ -55,7 +54,7 @@ function matchSourceDefault(
   for (const def of V1_SOURCE_DEFAULT_FOLDER_MODES) {
     if (def.v1SourceId !== srcL && def.v1Provider !== provL) continue;
     for (const raw of targets) {
-      if (raw?.trim() && isPrefixMatch(normalizeScopePath(raw), def.normPrefix)) {
+      if (raw?.trim() && under(normalizeScopePath(raw), def.normPrefix)) {
         return { key: def.rawPrefix, syncMode: def.syncMode, place: 'source_default' };
       }
     }
@@ -78,18 +77,17 @@ export function resolveV1ItemPolicy(
 }
 
 /** Resolves a folder or path's sync mode strictly from owner and source settings (never items). */
-export function resolveV1FolderModeMatch(
+export function resolveV1FolderMode(
   entries: readonly V1AppliedSettingsEntry[],
   v1SourceId: string,
   v1Provider: string,
-  target: string | null,
-): V1FolderModeMatch | null {
-  if (!target?.trim()) return null;
-  const trimmed = target.trim();
-  const [src, prov] = [v1SourceId, v1Provider];
-  const empty = {
-    v1SourceId: src,
-    provider: prov,
+  folderKey: string,
+): SyncMode | null {
+  const trimmed = folderKey.trim();
+  if (!trimmed) return null;
+  const { access } = applyV1SettingsToTarget(entries, {
+    v1SourceId,
+    provider: v1Provider,
     conv: '',
     path: trimmed,
     folders: [trimmed],
@@ -99,33 +97,25 @@ export function resolveV1FolderModeMatch(
     mimeType: null,
     sizeBytes: null,
     isFolderTarget: true,
-  };
-  const { access } = applyV1SettingsToTarget(entries, empty);
-  const def = matchSourceDefault(src, prov, [trimmed]);
-  if (access && (!def || MODE_STRICTNESS[access.mode] >= MODE_STRICTNESS[def.syncMode])) {
-    return { key: access.key ?? trimmed, syncMode: access.mode, place: access.place };
-  }
-  return def;
+  });
+  const def = matchSourceDefault(v1SourceId, v1Provider, [trimmed]);
+  if (access && (!def || MODE_RANK[access.mode] >= MODE_RANK[def.syncMode])) return access.mode;
+  return def?.syncMode ?? null;
 }
 
-export const resolveV1FolderMode = (
-  entries: readonly V1AppliedSettingsEntry[],
-  v1SourceId: string,
-  v1Provider: string,
-  folderKey: string,
-): SyncMode | null =>
-  resolveV1FolderModeMatch(entries, v1SourceId, v1Provider, folderKey)?.syncMode ?? null;
+const FILE_STATE_SPECS = [
+  ['names_only_with_text_and_failure', true, true, true, null, false, 'skipped', false],
+  ['names_only_with_text', true, true, false, null, false, 'skipped', false],
+  ['names_only_with_failure', true, false, true, null, false, 'skipped', false],
+  ['names_only_no_text', true, false, false, null, false, 'skipped', false],
+  ['text_and_failed_extract', false, true, true, null, false, 'failed', true],
+  ['failed_extract_no_text', false, false, true, null, false, 'failed', true],
+  ['ready_with_text', false, true, false, null, true, 'ready', false],
+  ['unread_no_text', false, false, false, true, false, 'skipped', false],
+  ['empty_no_text', false, false, false, false, false, 'skipped', false],
+] as const;
 
-export type V1FileStateId =
-  | 'names_only_with_text_and_failure'
-  | 'names_only_with_text'
-  | 'names_only_with_failure'
-  | 'names_only_no_text'
-  | 'text_and_failed_extract'
-  | 'failed_extract_no_text'
-  | 'ready_with_text'
-  | 'unread_no_text'
-  | 'empty_no_text';
+export type V1FileStateId = (typeof FILE_STATE_SPECS)[number][0];
 export interface V1FileStateInput {
   readonly underNamesOnly: boolean;
   readonly hasText: boolean;
@@ -142,18 +132,6 @@ export interface V1FileStateRow extends Omit<V1FileStateInput, 'neverRead'> {
 export interface V1FileStateCount {
   count: number;
 }
-
-const FILE_STATE_SPECS = [
-  ['names_only_with_text_and_failure', true, true, true, null, false, 'skipped', false],
-  ['names_only_with_text', true, true, false, null, false, 'skipped', false],
-  ['names_only_with_failure', true, false, true, null, false, 'skipped', false],
-  ['names_only_no_text', true, false, false, null, false, 'skipped', false],
-  ['text_and_failed_extract', false, true, true, null, false, 'failed', true],
-  ['failed_extract_no_text', false, false, true, null, false, 'failed', true],
-  ['ready_with_text', false, true, false, null, true, 'ready', false],
-  ['unread_no_text', false, false, false, true, false, 'skipped', false],
-  ['empty_no_text', false, false, false, false, false, 'skipped', false],
-] as const;
 
 /** Complete, mutually exclusive decision table for every live file item (Wall 7). */
 export const V1_FILE_STATE_TABLE: readonly V1FileStateRow[] = Object.freeze(
