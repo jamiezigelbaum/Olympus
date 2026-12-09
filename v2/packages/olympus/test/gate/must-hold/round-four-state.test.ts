@@ -1,6 +1,15 @@
 // Class doors: Gate.manage (rule paging), Gate.read (delivery notice), Gate.read and Gate.answer (caps).
+// Round six delivery endings: Gate.read and Gate.acknowledgeDelivery.
+// Round six overlapping turns: Gate.read and Gate.answer.
+import { createHash } from 'node:crypto';
 import { expect, test } from '../../../../../testkit.ts';
-import { LEVEL_SECURE, type Store, type Verbs } from '../../../../memory-core/src/index.ts';
+import {
+  LEVEL_PRIVATE,
+  LEVEL_SECURE,
+  type ReadItemPayload,
+  type Store,
+  type Verbs,
+} from '../../../../memory-core/src/index.ts';
 import type { GateEngineDeps, SecureSendMode } from '../../../src/contracts.ts';
 import { createGateBundle, type GateBundle } from '../../../src/gate/index.ts';
 import {
@@ -22,14 +31,18 @@ async function withObservedGate(
     open: (mode?: SecureSendMode, store?: Store) => GateBundle,
     advance: (ms: number) => void,
     wrapRead: (wrap: (read: Verbs['read']) => Verbs['read']) => void,
+    wrapAnswer: (wrap: (answer: Verbs['answer']) => Verbs['answer']) => void,
   ) => Promise<void>,
+  answerText?: string,
 ) {
   let now = 1;
   let readOverride: Verbs['read'] | undefined;
+  let answerOverride: Verbs['answer'] | undefined;
   let realVerbs: Verbs | undefined;
   await withGate(
     {
       requireRealVerbs: true,
+      answerText,
       wrapVerbs(verbs) {
         realVerbs = verbs;
         return verbs;
@@ -38,7 +51,11 @@ async function withObservedGate(
     async (fixture) => {
       const open = (mode: SecureSendMode = 'send_it', store = fixture.store): GateBundle => {
         const deps: GateEngineDeps = {
-          verbs: { ...required(realVerbs), read: readOverride ?? required(realVerbs).read },
+          verbs: {
+            ...required(realVerbs),
+            read: readOverride ?? required(realVerbs).read,
+            answer: answerOverride ?? required(realVerbs).answer,
+          },
           policy: {
             get: () => ({
               version: 1,
@@ -67,6 +84,9 @@ async function withObservedGate(
         },
         (wrap) => {
           readOverride = wrap(required(realVerbs).read);
+        },
+        (wrap) => {
+          answerOverride = wrap(required(realVerbs).answer);
         },
       );
     },
@@ -287,4 +307,217 @@ test('must-hold: raw and answer counters retain the current turn per live sessio
     expect(status().raw_turn_buckets).toBe(0);
     expect(status().answer_turn_buckets).toBe(0);
   });
+});
+
+function draw<T>(values: readonly T[], seed: string): T[] {
+  return values
+    .map((value, index) => ({
+      value,
+      rank: createHash('sha256').update(`${seed}/${index}`).digest('hex'),
+    }))
+    .sort((left, right) => left.rank.localeCompare(right.rank))
+    .map(({ value }) => value);
+}
+
+test('must-hold: each failed delivery is named in exactly one completed owner result', async () => {
+  await withObservedGate(async (fixture, open, _advance, wrapRead) => {
+    const [readId] = await seedCanaries(fixture);
+    const callId = 'running owner read';
+    wrapRead((read) => async (scope, input, options) => {
+      if (!options?.probe && input.item_ids?.includes(readId)) {
+        if (!input.call_id) return { status: 'running', call_id: callId };
+        return read(scope, { ...input, call_id: undefined }, options);
+      }
+      return read(scope, input, options);
+    });
+    const { gate, status } = open();
+    const deliveryCases = [
+      { name: 'sent acknowledgement', ack: { status: 'sent', parts_sent: 1 } },
+      { name: 'failed acknowledgement', ack: { status: 'failed', parts_sent: 0 } },
+      {
+        name: 'surface send error',
+        ack: { status: 'failed', parts_sent: 1, error: 'Second part failed on the host' },
+      },
+      { name: 'no acknowledgement', ack: null },
+    ] as const;
+    const observed = [];
+    const expected = [];
+    let failures = 0;
+    for (const { name, ack } of draw(deliveryCases, 'delivery outcomes')) {
+      const paragraph = 'o'.repeat(Math.ceil(limits.DIRECT_SEND_PART_MAX_CHARS / 2));
+      const text =
+        ack?.status === 'failed' && ack.parts_sent === 1
+          ? `${paragraph}\n\n${paragraph}`
+          : 'An orchard delivery';
+      const item = await fixture.put(name, text);
+      await fixture.judge(item, LEVEL_PRIVATE);
+      const sending = owner({ turn_id: `send ${name}` });
+      const sent = done(
+        await gate.read(sending, { item_ids: [item.item_id], send_to_owner: true }),
+      );
+      const handoff = required(sent.direct_send_handoff);
+      if (ack) {
+        expect(handoff.parts.length).toBeGreaterThanOrEqual(ack.parts_sent);
+        if ('error' in ack) expect(handoff.parts.length).toBeGreaterThan(ack.parts_sent);
+        expect(await gate.acknowledgeDelivery(sending, handoff.delivery_id, ack)).toEqual({
+          acknowledged: true,
+        });
+      }
+      const reading = owner({ turn_id: `read ${name}` });
+      const readInput = { item_ids: [readId] };
+      const running = await gate.read(reading, readInput);
+      expect(running).toEqual({ status: 'running', call_id: callId });
+      const results = [
+        done(await gate.read(reading, { ...readInput, call_id: callId })),
+        done(
+          await gate.read(owner({ turn_id: `later ${name}` }), { ...readInput, call_id: callId }),
+        ),
+      ];
+      const notices = results.flatMap((result, index) => {
+        const notice = String(Reflect.get(result, 'delivery_notice') ?? '');
+        return notice.includes(item.item_id) ? [index] : [];
+      });
+      const failed = ack?.status !== 'sent';
+      if (failed) failures += 1;
+      observed.push({ name, notices, failures: status().failed_deliveries });
+      expected.push({ name, notices: failed ? [0] : [], failures });
+    }
+    expect(observed).toEqual(expected);
+  });
+});
+
+test('must-hold: live overlapping turns keep their raw and answer caps', async () => {
+  type Observation = { schedule: string; name: string } & (
+    | { lateRead: Pick<ReadItemPayload, 'item_id' | 'text' | 'omitted_reason'>[] }
+    | { extraAnswerChars: number; answerCapped: boolean }
+  );
+  const rawCap = limits.PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN;
+  const answerCap = limits.PRIVATE_MODEL_ANSWER_TURN_MAX_CHARS;
+  const answerText = '※'.repeat(answerCap);
+  const schedules = [
+    ['first session', 'first session'],
+    ['first session', 'second session'],
+    ['first session', 'first session', 'first session'],
+    ['first session', 'second session', 'first session'],
+  ];
+
+  await withObservedGate(async (fixture, open, _advance, wrapRead, wrapAnswer) => {
+    const baselineIds: string[] = [];
+    for (let index = 0; index < rawCap; index += 1) {
+      const item = await fixture.put(`restricted record ${index}`, `Secure notes ${index}`);
+      baselineIds.push(item.item_id);
+    }
+
+    const observed: Observation[] = [];
+    const expected: Observation[] = [];
+    const settledCounts: [number, number][] = [];
+    for (const sessions of schedules) {
+      const turns = await Promise.all(
+        sessions.map(async (session_id, index) => {
+          const turn_id = `turn ${index}`;
+          const item = await fixture.put(
+            `late record ${sessions.length}/${turn_id}`,
+            'Late Secure notes',
+          );
+          return {
+            caller: owner({ session_id, turn_id }),
+            itemId: item.item_id,
+            question: `Delayed summary for ${turn_id}`,
+            readEntered: Promise.withResolvers<void>(),
+            readResume: Promise.withResolvers<void>(),
+            answerEntered: Promise.withResolvers<void>(),
+            answerResume: Promise.withResolvers<void>(),
+          };
+        }),
+      );
+      wrapRead((read) => async (scope, input, options) => {
+        const turn = turns.find((entry) => input.item_ids?.includes(entry.itemId));
+        if (turn && options?.probe) {
+          turn.readEntered.resolve();
+          await turn.readResume.promise;
+        }
+        return read(scope, input, options);
+      });
+      wrapAnswer((answer) => async (scope, input, options) => {
+        const turn = turns.find((entry) => entry.question === input.question);
+        if (turn) {
+          turn.answerEntered.resolve();
+          await turn.answerResume.promise;
+        }
+        return answer(scope, input, options);
+      });
+
+      const { gate, status } = open();
+      const delayed = turns.map((turn) => ({
+        turn,
+        read: gate.read(turn.caller, { item_ids: [turn.itemId] }),
+        answer: gate.answer(turn.caller, { question: turn.question, item_ids: baselineIds }),
+      }));
+      const order = draw(delayed, sessions.join('/'));
+      const released: (() => Promise<void>)[] = [];
+      try {
+        for (const { turn } of delayed) {
+          await Promise.all([turn.readEntered.promise, turn.answerEntered.promise]);
+        }
+        for (const { turn } of order) {
+          const read = done(await gate.read(turn.caller, { item_ids: baselineIds }));
+          expect(read.items.filter((item) => item.text !== null)).toHaveLength(rawCap);
+          const answer = done(
+            await gate.answer(turn.caller, {
+              question: 'Summarize the restricted records',
+              item_ids: baselineIds,
+            }),
+          );
+          expect(answer.answer).toBe(answerText);
+        }
+        for (const { turn, read, answer } of order) {
+          const name = `${turn.caller.turn?.session_id}/${turn.caller.turn?.turn_id}`;
+          const schedule = sessions.join('/');
+          released.push(async () => {
+            turn.readResume.resolve();
+            const lateRead = done(await read);
+            observed.push({
+              schedule,
+              name,
+              lateRead: lateRead.items.map(({ item_id, text, omitted_reason }) => ({
+                item_id,
+                text,
+                omitted_reason,
+              })),
+            });
+            expected.push({
+              schedule,
+              name,
+              lateRead: [{ item_id: turn.itemId, text: null, omitted_reason: 'secure_withheld' }],
+            });
+          });
+          released.push(async () => {
+            turn.answerResume.resolve();
+            const lateAnswer = done(await answer);
+            observed.push({
+              schedule,
+              name,
+              extraAnswerChars: lateAnswer.answer.split('※').length - 1,
+              answerCapped: Boolean(lateAnswer.truncated_at_turn_cap),
+            });
+            expected.push({ schedule, name, extraAnswerChars: 0, answerCapped: true });
+          });
+        }
+        for (const release of draw(released, `resume ${sessions.join('/')}`)) {
+          await release();
+        }
+      } finally {
+        for (const { turn } of delayed) {
+          turn.readResume.resolve();
+          turn.answerResume.resolve();
+        }
+        await Promise.allSettled(delayed.flatMap(({ read, answer }) => [read, answer]));
+      }
+
+      const { raw_turn_buckets, answer_turn_buckets } = status();
+      settledCounts.push([raw_turn_buckets, answer_turn_buckets]);
+    }
+    expect(observed).toEqual(expected);
+    expect(settledCounts).toEqual(schedules.map(() => [0, 0]));
+  }, answerText);
 });

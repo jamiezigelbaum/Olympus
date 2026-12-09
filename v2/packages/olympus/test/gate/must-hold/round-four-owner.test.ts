@@ -200,3 +200,22 @@ test('must-hold: one owner door covers every state-changing gate method', async 
     expect(failures).toEqual({});
   });
 });
+
+test('must-hold: an unvouched turn cannot create a pending approval', async () => {
+  await withGate({ mode: 'ask_me_first', requireRealVerbs: true }, async (fixture) => {
+    const [, itemId] = await seedCanaries(fixture);
+    const { gate } = fixture;
+    const caller = owner();
+    const missingTurn = { ...caller, turn: null };
+    const input = { item_ids: [itemId] };
+    const request = { verb: 'read', input, turn: required(caller.turn) } as const;
+
+    const unvouched = await gate.checkApproval(missingTurn, request);
+    const beforeOwnerCheck = await gate.listApprovals(caller);
+    const vouched = required(await gate.checkApproval(caller, request));
+    const afterOwnerCheck = await gate.listApprovals(caller);
+
+    expect(afterOwnerCheck.map(({ approval_id }) => approval_id)).toEqual([vouched.approval_id]);
+    expect({ unvouched, beforeOwnerCheck }).toEqual({ unvouched: null, beforeOwnerCheck: [] });
+  });
+});
