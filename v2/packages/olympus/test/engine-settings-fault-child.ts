@@ -11,6 +11,7 @@ export interface ChildConfig {
   readonly fault?: { readonly index: number; readonly mode: FaultMode };
   readonly rejectRestart?: boolean;
   readonly noTap?: boolean;
+  readonly folderHoldPort?: number;
 }
 
 export type ChildMessage =
@@ -59,8 +60,12 @@ fs.rename = async (from, to) => {
 };
 
 const { issue, startSecondStep } = await import('./engine-second-step-fixture.ts');
+const holdDataFolder = config.folderHoldPort
+  ? (await import('./engine-folder-hold-fixture.ts')).folderHoldOnPort(config.folderHoldPort)
+  : undefined;
 const engine = await startSecondStep(config.install.dataDir, {
   install: config.install,
+  holdDataFolder,
   nowMs: () => config.now,
   tap: config.noTap ? 'none' : 'given',
   includePolicyPrompt: true,

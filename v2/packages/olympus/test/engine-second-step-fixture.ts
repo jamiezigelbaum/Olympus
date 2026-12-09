@@ -3,6 +3,7 @@ import type { CredentialStore, Store, SurfaceKind } from '@olympus/memory-core';
 import { EngineApiError, type Gate, type GateEngineDeps, type TapProof } from '../src/contracts.ts';
 import { type EngineDaemonConfig, startEngineDaemon } from '../src/engine/index.ts';
 import type { resolveInstall } from '../src/install-defaults.ts';
+import type { folderHoldOnPort } from './engine-folder-hold-fixture.ts';
 import {
   allocateTestInstall,
   createFakeEngineHarness,
@@ -101,6 +102,7 @@ export async function startSecondStep(
     tap?: TapProof;
     includePolicyPrompt?: boolean;
     install?: ReturnType<typeof resolveInstall>;
+    holdDataFolder?: ReturnType<typeof folderHoldOnPort>;
   } = {},
 ) {
   const { deps } = createFakeEngineHarness({ dataDir, credentials: options.credentials });
@@ -117,6 +119,7 @@ export async function startSecondStep(
   const install = options.install ?? (await allocateTestInstall(dataDir));
   return startEngineDaemon({
     ...install,
+    ...{ holdDataFolder: options.holdDataFolder },
     allowedOrigins: [origin],
     passkeyVerifier: createTestWebAuthnVerifier(),
     nowMs: options.nowMs,

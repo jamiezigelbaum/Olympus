@@ -1,10 +1,14 @@
 // must-hold: the reply and the restart agree — POST /v1/manage, GET /v1/status,
 // and POST /v1/unlock/redeem-link on a composed loopback process.
 // must-hold: no approval above the value in force — GET /v1/status and POST /v1/manage.
-// must-hold: a terminal reset stays done — terminal reset, then GET /v1/unlock/status.
+// must-hold: a terminal reset stays done — terminal reset in a second Bun process,
+// plus the daemon's HTTP unlock routes and a restart.
 // must-hold: nothing is left — POST /v1/manage and GET /v1/status, with a data folder inventory.
+// must-hold: set_limit changes one row — POST /v1/manage and GET /v1/status after restart.
+import { spawn } from 'node:child_process';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_LIMITS, type LimitName } from '@olympus/memory-core';
 import { expect, test, withTempDir } from '../../../testkit.ts';
 import {
@@ -13,10 +17,10 @@ import {
   type ManageOperation,
   type ManageResponse,
   type RedeemOneTimeLinkResponse,
+  type UnlockChallengeResponse,
   type UnlockStatusResponse,
 } from '../src/engine/api-types.ts';
-import { resetEngineUnlock } from '../src/engine/index.ts';
-import { phrase } from './engine-second-step-fixture.ts';
+import { origin, phrase } from './engine-second-step-fixture.ts';
 import type { ChildConfig, FaultMode } from './engine-settings-fault-child.ts';
 import {
   type DaemonAddress,
@@ -24,7 +28,11 @@ import {
   holders,
   withSettingsDaemon,
 } from './engine-settings-process.ts';
-import { allocateTestInstall, extractSessionCookie } from './engine-test-helpers.ts';
+import {
+  allocateTestInstall,
+  createSoftAuthenticator,
+  extractSessionCookie,
+} from './engine-test-helpers.ts';
 import { endpoint, json, turn } from './engine-wall-fixture.ts';
 
 const privacyLimit = 'PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN';
@@ -268,9 +276,129 @@ function observations() {
   return runs;
 }
 
+async function observeTappedRaise(
+  baseline: Files,
+  fileValue: number | undefined,
+  approval: number,
+  requested: number,
+  fault?: ChildConfig['fault'],
+) {
+  return withTempDir('engine-tapped-raise-', async (dir) => {
+    await copyFiles(baseline, dir);
+    if (fileValue !== undefined) await handEdit(dir, fileValue);
+    const install = await allocateTestInstall(dir);
+    const before = Math.min(fileValue ?? defaultValue, approval);
+    const { reply, trace } = await withSettingsDaemon(
+      { install, now: 2, fault },
+      async (daemon, trace) => {
+        const status = await readStatus(daemon);
+        expect(status.limits.find((entry) => entry.name === privacyLimit)?.value).toBe(before);
+        const response = await manage(daemon, setLimit(privacyLimit, requested)).catch(
+          (error: unknown) => {
+            if (!trace.interrupted) throw error;
+            return null;
+          },
+        );
+        if (!response) return { reply: 'no reply', trace } as const;
+        if (response.ok) {
+          await done(response);
+          return { reply: 'success', trace } as const;
+        }
+        const error = await json<ApiErrorResponse>(response);
+        expect(error.error.code).toBe('internal_error');
+        return { reply: 'failure', trace } as const;
+      },
+    );
+    const after = await withSettingsDaemon({ install, now: 2 }, async (daemon) => {
+      const status = await readStatus(daemon);
+      return status.limits.find((entry) => entry.name === privacyLimit)?.value;
+    });
+    return { before, reply, after, trace };
+  });
+}
+
+async function checkTappedRaises() {
+  const { fresh, approved } = await seed();
+  const scenarios = [
+    { name: 'absent row', baseline: fresh, fileValue: undefined, approval: defaultValue },
+    { name: 'below default', baseline: fresh, fileValue: defaultValue - 1, approval: defaultValue },
+    {
+      name: 'approved raise',
+      baseline: approved,
+      fileValue: higherApproval,
+      approval: higherApproval,
+    },
+    {
+      name: 'above approval',
+      baseline: approved,
+      fileValue: higherApproval + 2,
+      approval: higherApproval,
+    },
+  ];
+  const checks = scenarios.flatMap(({ name, baseline, fileValue, approval }) => {
+    const file = fileValue ?? defaultValue;
+    const candidates = [file - 1, file, Math.max(defaultValue, file) + 1];
+    return (
+      candidates
+        // Only values above both the default and the value in force are tapped raises.
+        .filter((requested) => requested > defaultValue && requested > Math.min(file, approval))
+        .map((requested) => ({ name, baseline, fileValue, approval, requested }))
+    );
+  });
+  const results = await Promise.all(
+    checks.map(async ({ name, baseline, fileValue, approval, requested }) => {
+      const differences: string[] = [];
+      const label = `${name} (file ${fileValue ?? 'absent'}, approval ${approval}, ask ${requested})`;
+      const saved = await observeTappedRaise(baseline, fileValue, approval, requested);
+      expect(saved.reply).toBe('success');
+      expect(saved.after).toBe(requested);
+      const binding = (fileValue ?? defaultValue) > approval ? 'policy.json' : limitsFile;
+      const expectedWrites =
+        fileValue === requested
+          ? ['policy.json']
+          : binding === 'policy.json'
+            ? [limitsFile, binding]
+            : ['policy.json', binding];
+      if (JSON.stringify(saved.trace.writes) !== JSON.stringify(expectedWrites)) {
+        differences.push(
+          `${label}: wrote ${saved.trace.writes.join(', ')}; expected ${expectedWrites.join(', ')}`,
+        );
+      }
+
+      for (const [index, holder] of saved.trace.writes.entries()) {
+        await Promise.all(
+          faultModes.map(async (mode) => {
+            const run = await observeTappedRaise(baseline, fileValue, approval, requested, {
+              index,
+              mode,
+            });
+            const point = `${label}, ${mode} replacement ${index + 1} of ${holder}`;
+            expect(run.trace.writes[index]).toBe(holder);
+            expect(run.trace.interrupted).toBe(mode !== 'fail');
+            expect(run.reply).toBe(mode === 'fail' ? 'failure' : 'no reply');
+            if (mode !== 'fail') expect(run.trace.signal).toBe('SIGKILL');
+            const allowed = run.reply === 'failure' ? [run.before] : [run.before, requested];
+            if (!allowed.includes(run.after ?? NaN)) {
+              differences.push(
+                `${point}: restart applied ${run.after}; expected ${allowed.join(' or ')}`,
+              );
+            }
+          }),
+        );
+      }
+      return differences;
+    }),
+  );
+  return results.flat();
+}
+
 test('must-hold: the reply and the restart agree', async () => {
   const differences: string[] = [];
-  for (const { scenario, cases } of await observations()) {
+  const [casesByScenario, tappedRaiseDifferences] = await Promise.all([
+    observations(),
+    checkTappedRaises(),
+  ]);
+  for (const { scenario, cases } of casesByScenario) {
     for (const run of cases) {
       const label = `${scenario.name}, ${run.label}`;
       const changed = changedSettings(run.before, scenario);
@@ -299,6 +427,7 @@ test('must-hold: the reply and the restart agree', async () => {
       }
     }
   }
+  differences.push(...tappedRaiseDifferences.sort());
   expect(differences).toEqual([]);
 });
 
@@ -354,35 +483,192 @@ test('must-hold: no approval above the value in force', async () => {
   expect(differences.sort()).toEqual([]);
 });
 
+async function terminalReset(dir: string, port: number) {
+  const entry = fileURLToPath(new URL('./engine-reset-process-child.ts', import.meta.url));
+  const child = spawn(process.execPath, [entry, dir, String(port)], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let diagnostics = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (text: string) => {
+    diagnostics += text;
+  });
+  return new Promise<{ code: number | null; diagnostics: string }>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ code, diagnostics }));
+  });
+}
+
+async function unlockStatus(daemon: DaemonAddress, cookie: string) {
+  const response = await endpoint(
+    daemon.url,
+    routes.unlockStatus,
+    daemon.dashboard,
+    undefined,
+    cookie,
+  );
+  expect(response.ok).toBe(true);
+  return json<UnlockStatusResponse>(response);
+}
+
+async function claimUnlock(daemon: DaemonAddress) {
+  const challengeReply = await endpoint(daemon.url, routes.unlockChallenge, daemon.dashboard, {
+    purpose: 'register',
+    origin,
+  });
+  expect(challengeReply.ok).toBe(true);
+  const challenge = await json<UnlockChallengeResponse>(challengeReply);
+  const authenticator = createSoftAuthenticator(challenge.rp_id, origin);
+  const claim = await endpoint(daemon.url, routes.unlockVerifyPasskey, daemon.dashboard, {
+    challenge_id: challenge.challenge_id,
+    response_json: authenticator.register(challenge.challenge),
+  });
+  expect(claim.ok).toBe(true);
+  const passkeyCookie = extractSessionCookie(claim.headers.get('set-cookie'));
+  if (!passkeyCookie) throw new Error('Expected the passkey session cookie');
+  const fallback = await endpoint(
+    daemon.url,
+    routes.unlockVerifyPhrase,
+    daemon.dashboard,
+    { purpose: 'setup', phrase },
+    passkeyCookie,
+  );
+  expect(fallback.ok).toBe(true);
+  const cookie = extractSessionCookie(fallback.headers.get('set-cookie'));
+  if (!cookie) throw new Error('Expected the phrase session cookie');
+  return cookie;
+}
+
 test('must-hold: a terminal reset stays done', async () => {
   const differences: string[] = [];
-  await Promise.all(
-    (await observations()).map(async ({ scenario, cases, cookie }) => {
-      for (const run of cases) {
-        await withTempDir('engine-settings-reset-', async (dir) => {
-          await copyFiles(run.stopped, dir);
-          await resetEngineUnlock(dir);
-          expect(await readdir(dir)).not.toContain(unlockFile);
-          const install = await allocateTestInstall(dir);
-          await withSettingsDaemon({ install, now: 2 }, async (daemon) => {
-            const response = await endpoint(
-              daemon.url,
-              routes.unlockStatus,
-              daemon.dashboard,
-              undefined,
-              cookie,
-            );
-            expect(response.ok).toBe(true);
-            const status = await json<UnlockStatusResponse>(response);
-            if (status.claimed || status.unlocked || (await readdir(dir)).includes(unlockFile)) {
-              differences.push(`${scenario.name}, ${run.label}: restart undid the terminal reset`);
-            }
-          });
-        });
+  const busyReset = withTempDir('engine-reset-while-running-', async (dir) => {
+    const install = await allocateTestInstall(dir);
+    let { port: folderHoldPort } = await allocateTestInstall(dir);
+    while (folderHoldPort === install.port) {
+      folderHoldPort = (await allocateTestInstall(dir)).port;
+    }
+    const config = { install, now: 1, folderHoldPort };
+    const cookie = await withSettingsDaemon(config, async (daemon) => {
+      const cookie = await claimUnlock(daemon);
+      const before = await unlockStatus(daemon, cookie);
+      expect(before.unlocked).toBe(true);
+      expect(before.passkeys).toHaveLength(1);
+      expect(before.methods).toContain('phrase');
+      const path = join(dir, unlockFile);
+      const bytes = await readFile(path);
+      const reset = await terminalReset(dir, folderHoldPort);
+      if (reset.code === 0) {
+        differences.push('terminal reset succeeded while the daemon held the folder');
+      } else if (!reset.diagnostics.includes(dir) || !/stop the engine/i.test(reset.diagnostics)) {
+        differences.push('busy reset did not name the folder and say to stop the engine');
       }
-    }),
+      if (!(await readdir(dir)).includes(unlockFile) || !bytes.equals(await readFile(path))) {
+        differences.push('busy reset changed unlock.json');
+      }
+      return cookie;
+    });
+    await withSettingsDaemon(config, async (daemon) => {
+      const status = await unlockStatus(daemon, cookie);
+      if (!status.unlocked || !status.claimed) {
+        differences.push('the old cookie stopped unlocking after the busy reset and restart');
+      }
+    });
+    const stoppedReset = await terminalReset(dir, folderHoldPort);
+    expect(stoppedReset.code).toBe(0);
+    await withSettingsDaemon(config, async (daemon) => {
+      const status = await unlockStatus(daemon, cookie);
+      expect(status.claimed).toBe(false);
+      expect(status.unlocked).toBe(false);
+      expect(status.methods).toEqual([]);
+      expect(status.passkeys).toEqual([]);
+      expect(status.session_expires_at).toBeNull();
+    });
+  });
+  const resetAfterFaults = (await observations()).flatMap(({ scenario, cases, cookie }) =>
+    cases.map((run) =>
+      withTempDir('engine-settings-reset-', async (dir) => {
+        await copyFiles(run.stopped, dir);
+        const { port } = await allocateTestInstall(dir);
+        const reset = await terminalReset(dir, port);
+        expect(reset.code).toBe(0);
+        expect(await readdir(dir)).not.toContain(unlockFile);
+        const install = await allocateTestInstall(dir);
+        await withSettingsDaemon({ install, now: 2 }, async (daemon) => {
+          const status = await unlockStatus(daemon, cookie);
+          if (status.claimed || status.unlocked || (await readdir(dir)).includes(unlockFile)) {
+            differences.push(`${scenario.name}, ${run.label}: restart undid the terminal reset`);
+          }
+        });
+      }),
+    ),
   );
+  await Promise.all([busyReset, ...resetAfterFaults]);
   expect(differences.sort()).toEqual([]);
+});
+
+test('must-hold: set_limit changes one row', async () => {
+  const differences: string[] = [];
+  const otherLimit = 'UNLOCK_FRESH_TOUCH_MS';
+  const original = [
+    '# The owner keeps this comment and the order of the rows.',
+    `${privacyLimit}: ${higherApproval}`,
+    `${otherLimit}: ${DEFAULT_LIMITS[otherLimit]} # explicit default`,
+    `${ordinaryLimit}: ${DEFAULT_LIMITS[ordinaryLimit]}`,
+    '',
+  ];
+  const [comment, pending, explicitDefault] = original;
+  const requested = DEFAULT_LIMITS[ordinaryLimit] - 1;
+  const expected = [comment, pending, explicitDefault, `${ordinaryLimit}: ${requested}`, ''];
+  await withTempDir('engine-limits-one-row-', async (dir) => {
+    const path = join(dir, limitsFile);
+    await writeFile(path, original.join('\n'));
+    const install = await allocateTestInstall(dir);
+    await withSettingsDaemon({ install, now: 1 }, async (daemon) => {
+      await done(await manage(daemon, setLimit(ordinaryLimit, requested)));
+    });
+    const replaced = await readFile(path);
+    if (!replaced.equals(Buffer.from(expected.join('\n')))) {
+      differences.push(`single-row change rewrote unrelated bytes in ${limitsFile}`);
+    }
+    await withSettingsDaemon({ install, now: 1 }, async (daemon) => {
+      const status = await readStatus(daemon);
+      expect(status.limits.find((entry) => entry.name === ordinaryLimit)?.value).toBe(requested);
+      if (!status.unapproved_limit_raises?.includes(privacyLimit)) {
+        differences.push('restart lost the unrelated pending raise');
+      }
+    });
+
+    // Both rows refer to the same multiline scalar. A one-line edit cannot change just one value.
+    const shared = Buffer.from(
+      [
+        `${ordinaryLimit}: &shared`,
+        `  ${DEFAULT_LIMITS[ordinaryLimit]}`,
+        `${otherLimit}: *shared`,
+        '',
+      ].join('\n'),
+    );
+    await writeFile(path, shared);
+    await withSettingsDaemon({ install, now: 1 }, async (daemon) => {
+      const status = await readStatus(daemon);
+      expect(status.limits.find((entry) => entry.name === otherLimit)?.value).toBe(
+        DEFAULT_LIMITS[ordinaryLimit],
+      );
+      const response = await manage(daemon, setLimit(ordinaryLimit, requested));
+      if (response.ok) {
+        await response.text();
+        differences.push('set_limit accepted a change it could not express in one line');
+      } else {
+        const reply = await json<ApiErrorResponse>(response);
+        if (!reply.error.message.includes(limitsFile)) {
+          differences.push('refusal did not name limits.yaml');
+        }
+      }
+    });
+    if (!(await readFile(path)).equals(shared)) {
+      differences.push('the uneditable mapping changed on disk');
+    }
+  });
+  expect(differences).toEqual([]);
 });
 
 test('must-hold: nothing is left', async () => {
