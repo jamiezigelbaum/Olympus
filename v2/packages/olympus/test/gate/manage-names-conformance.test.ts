@@ -1,11 +1,14 @@
 // Runs L0's Amendment 15 Gate target-by-name conformance suite against L12's GateModule.
 
 import { DEFAULT_LIMITS, type DisambiguationCandidate, type Verbs } from '@olympus/memory-core';
+import { makeTempDir } from '../../../../testkit.ts';
+import { createScriptedSecretScreen } from '../../../memory-core/conformance/store.ts';
 import { runGateManageNameConformance } from '../../conformance/gate-manage-names.ts';
 import type { EnginePolicy, ManageExecutor } from '../../src/contracts.ts';
 import type { ManageOperation } from '../../src/engine/api-types.ts';
 import { createGate } from '../../src/gate/index.ts';
-import { owner } from './must-hold/fixture.ts';
+import { openLaneStore } from './harness/open-store.ts';
+import { owner, secretText } from './must-hold/fixture.ts';
 
 const unexpectedVerb = () => Promise.reject(new Error('Unexpected content verb'));
 
@@ -40,7 +43,7 @@ runGateManageNameConformance(async () => {
 
   const executorCalls: ManageOperation[] = [];
   const recordingExecutor: ManageExecutor = {
-    handles: (op) => op.action === 'setup' || op.action === 'privacy' || op.action === 'people',
+    handles: (op) => op.action === 'setup' || op.action === 'privacy',
     async execute(op, _caller, tap) {
       if (tap === 'check') return { status: 'no_tap_needed' };
       executorCalls.push(structuredClone(op));
@@ -56,14 +59,22 @@ runGateManageNameConformance(async () => {
           outcome: { status: 'done', action: 'privacy', summary: 'Updated' },
         };
       }
-      return {
-        status: 'settled',
-        outcome: { status: 'done', action: 'people', summary: 'Updated' },
-      };
+      throw new Error(`Unexpected management action: ${op.action}`);
     },
   };
 
+  const { dir: dataDir, cleanup } = await makeTempDir('olympus-l12-manage-names-');
+  const store = await openLaneStore(dataDir, {
+    limits: DEFAULT_LIMITS,
+    secretScreen: createScriptedSecretScreen(secretText),
+  }).catch(async (error: unknown) => {
+    await cleanup();
+    throw error;
+  });
   const gate = createGate({
+    store,
+    dataDir,
+    dashboardBaseUrl: 'http://localhost',
     verbs,
     policy: {
       get: (): EnginePolicy => ({
@@ -76,7 +87,7 @@ runGateManageNameConformance(async () => {
         updated_at: 0,
       }),
     },
-    settings: recordingExecutor,
+    executors: [recordingExecutor],
     limits: DEFAULT_LIMITS,
     nowMs: Date.now,
   });
@@ -86,6 +97,13 @@ runGateManageNameConformance(async () => {
       gate,
       ownerCaller: owner(),
       getExecutorCalls: () => executorCalls,
+      async cleanup() {
+        try {
+          await store.close();
+        } finally {
+          await cleanup();
+        }
+      },
     },
     fixture: {
       uniqueFolder: { name: uniqueFolder.title, id: uniqueFolder.id },
