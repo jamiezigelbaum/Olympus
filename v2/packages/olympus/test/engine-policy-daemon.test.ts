@@ -18,6 +18,7 @@ import {
   startEngineDaemon,
 } from '../src/engine/index.ts';
 import { createPolicyStore } from '../src/engine/policy.ts';
+import { turn } from './engine-wall-fixture.ts';
 import {
   allocateTestInstall,
   createFakeEngineHarness,
@@ -87,15 +88,11 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
   test('P16 & Freeze Review D: daemon serves reads before background queue finishes and passes gate-minted scope', async () => {
     await withTempDir('olympus-l4-start-', async (dir) => {
       const harness = createFakeEngineHarness({ dataDir: dir, queueStartDelayMs: 120 });
-      const receivedJudgeScopes: unknown[] = [];
 
       const daemon = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
         holdDataFolder: createMemoryFolderHolder(),
-        deps: {
-          ...harness.deps,
-          onBackgroundScope: (scope) => receivedJudgeScopes.push(scope),
-        },
+        deps: harness.deps,
       });
       try {
         // Immediately ready for health + list BEFORE queue start finishes!
@@ -133,19 +130,21 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         // VerbsDeps received store/models/vectorIndex/limits/connectorRegistry and freshness wired to queue.
         expect(harness.capturedQueueDeps).not.toBeNull();
         expect(harness.capturedQueueDeps?.elevatedScope).toBe(harness.backgroundScopes[0]);
-        expect(harness.capturedQueueDeps?.credentialStore).toBe(harness.deps.credentials);
+        expect(harness.capturedQueueDeps?.credentialStore).toBe(harness.credentials);
         expect(harness.capturedQueueDeps?.models).toBe(harness.deps.models);
         expect(harness.capturedVerbsDeps).not.toBeNull();
         expect(harness.capturedVerbsDeps?.store).toBe(harness.capturedQueueDeps?.store);
         expect(daemon.queue).not.toBeNull();
         expect(harness.capturedVerbsDeps?.freshness).toBe(daemon.queue ?? undefined);
 
-        // /v1/status reads content-free stage counts directly from Queue.status().
+        // Management status reports content-free stage counts from Queue.status().
         harness.queueStages.extract = { pending: 2, in_flight: 1, retrying: 0, parked: 0 };
         harness.queueStages.judge = { pending: 4, in_flight: 1, retrying: 1, parked: 0 };
         harness.queueStages.embed = { pending: 3, in_flight: 0, retrying: 0, parked: 0 };
-        const stRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.status}`, {
-          headers: { Authorization: `Bearer ${tok}` },
+        const stRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.manage}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ operation: { action: 'status' }, turn }),
         });
         expect(stRes.status).toBe(200);
         const stJson = (await stRes.json()) as Extract<ManageResponse, { action: 'status' }>;
@@ -153,13 +152,11 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         expect(stJson.data.in_progress.judging).toBe(6);
         expect(stJson.data.in_progress.embedding).toBe(3);
 
-        // Wait for background startup to complete and verify the ONE gate-minted scope was passed to queue & judge hook.
+        // Wait for background startup to complete and verify the ONE gate-minted scope was passed to queue.
         await new Promise((r) => setTimeout(r, 160));
         expect(harness.queueEvents).toContain('start:begin:10');
         expect(harness.queueEvents).toContain('start:end');
         expect(harness.backgroundScopes).toHaveLength(1);
-        expect(receivedJudgeScopes).toHaveLength(1);
-        expect(receivedJudgeScopes[0]).toBe(harness.backgroundScopes[0]);
         expect(isMintedReadScope(harness.backgroundScopes[0])).toBe(true);
         expect(harness.backgroundScopes[0]?.maxLevel).toBe(LEVEL_SECURE);
       } finally {
@@ -192,9 +189,14 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
 
     await withTempDir('olympus-l4-doctor-', async (dir) => {
       const fixedNow = Date.UTC(2026, 11, 8, 18, 0, 0);
-      const harness = createFakeEngineHarness({ dataDir: dir, unsandboxedDetected: true });
+      const fakeHome = join(dir, 'fake-home');
+      await mkdir(join(fakeHome, '.codex'), { recursive: true });
+      const dataDir = join(dir, 'data');
+      await mkdir(dataDir, { recursive: true });
+      const harness = createFakeEngineHarness({ dataDir });
       const daemon = await startEngineDaemon({
-        ...(await allocateTestInstall(dir)),
+        ...(await allocateTestInstall(dataDir)),
+        homeDir: fakeHome,
         holdDataFolder: createMemoryFolderHolder(),
         deps: harness.deps,
         passkeyVerifier: createTestWebAuthnVerifier(),
@@ -288,8 +290,6 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       await mkdir(dataDir, { recursive: true });
 
       const harness = createFakeEngineHarness({ dataDir });
-      // Remove test override so doctor uses defaultInspectUnsandboxedShell(homeDir).
-      const { inspectUnsandboxedShell: _unused, ...depsWithoutShellOverride } = harness.deps;
 
       const install = await allocateTestInstall(dataDir);
       const holdDataFolder = createMemoryFolderHolder();
@@ -298,7 +298,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
           ...install,
           holdDataFolder,
           dataDir: 'relative/data',
-          deps: depsWithoutShellOverride,
+          deps: harness.deps,
         }),
       ).rejects.toThrow(/absolute/i);
       await expect(
@@ -306,14 +306,12 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
           ...install,
           holdDataFolder,
           homeDir: 'relative/home',
-          deps: depsWithoutShellOverride,
+          deps: harness.deps,
         }),
       ).rejects.toThrow(/absolute/i);
       await expect(resetEngineUnlock('relative/data', holdDataFolder)).rejects.toThrow(/absolute/i);
       await expect(
-        Reflect.apply(startEngineDaemon, undefined, [
-          { ...install, deps: depsWithoutShellOverride },
-        ]),
+        Reflect.apply(startEngineDaemon, undefined, [{ ...install, deps: harness.deps }]),
       ).rejects.toThrow(/holdDataFolder/i);
       await expect(Reflect.apply(resetEngineUnlock, undefined, [dataDir])).rejects.toThrow(
         /holdDataFolder/i,
@@ -323,7 +321,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         ...install,
         holdDataFolder,
         homeDir: fakeHome,
-        deps: depsWithoutShellOverride,
+        deps: harness.deps,
       });
       try {
         const agent = await daemon.tokens.issue({
@@ -507,6 +505,15 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         },
       });
       await new Promise<void>((resolve) => setImmediate(resolve));
+      const cli = await daemon.tokens.issue({ surface: 'cli', label: 'CLI' });
+      const healthBody = await (
+        await fetch(`${daemon.url}${ENGINE_V1_ROUTES.health}`, {
+          headers: { Authorization: `Bearer ${cli.token}` },
+        })
+      ).text();
+      expect(healthBody).toContain('"status":"degraded"');
+      expect(healthBody).toContain('"failed_parts":["queue"]');
+      expect(healthBody).not.toContain('queue start fault');
 
       let caught: unknown;
       try {

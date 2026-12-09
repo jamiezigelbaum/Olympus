@@ -46,6 +46,36 @@ export interface PolicyStore extends PolicyReader {
   ): Promise<R>;
 }
 
+export function createSerialQueue(): <T>(fn: () => Promise<T>) => Promise<T> {
+  let chain: Promise<void> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = chain.then(fn, fn);
+    chain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+}
+
+export async function readJsonFileOrNull(
+  filePath: string,
+  makeError: (reason: string, cause?: unknown) => Error,
+): Promise<unknown | null> {
+  let rawText: string;
+  try {
+    rawText = await readFile(filePath, 'utf8');
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return null;
+    throw makeError(err instanceof Error ? err.message : String(err), err);
+  }
+  try {
+    return JSON.parse(rawText);
+  } catch (err) {
+    throw makeError('invalid JSON', err);
+  }
+}
+
 async function syncDir(dir: string): Promise<void> {
   try {
     const dirHandle = await open(dir, 'r');
@@ -76,44 +106,30 @@ export async function writeFileAtomic(
     await handle.close();
     await rename(tmpPath, filePath);
   } catch (err) {
-    let closeErr: unknown = null;
+    const cleanupErrors: Array<{ readonly label: string; readonly error: unknown }> = [];
     if (opened) {
       try {
         await handle.close();
       } catch (e) {
-        closeErr = e;
+        cleanupErrors.push({ label: `close temp ${tmpPath}`, error: e });
       }
     }
-    let unlinkErr: unknown = null;
     try {
       await unlink(tmpPath);
     } catch (e) {
       if ((e as { code?: unknown } | null)?.code !== 'ENOENT') {
-        unlinkErr = e;
+        cleanupErrors.push({ label: `unlink temp ${tmpPath}`, error: e });
       }
     }
-    if (closeErr !== null || unlinkErr !== null) {
-      const cleanupParts: string[] = [];
-      const errors: unknown[] = [err];
-      if (closeErr !== null) {
-        errors.push(closeErr);
-        cleanupParts.push(
-          `close temp ${tmpPath}: ${closeErr instanceof Error ? closeErr.message : String(closeErr)}`,
-        );
-      }
-      if (unlinkErr !== null) {
-        errors.push(unlinkErr);
-        cleanupParts.push(
-          `unlink temp ${tmpPath}: ${unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr)}`,
-        );
-      }
+    if (cleanupErrors.length > 0) {
       const primaryMsg = err instanceof Error ? err.message : String(err);
+      const parts = cleanupErrors.map(
+        ({ label, error }) => `${label}: ${error instanceof Error ? error.message : String(error)}`,
+      );
       throw new AggregateError(
-        errors,
-        `${primaryMsg} (cleanup failed: ${cleanupParts.join('; ')})`,
-        {
-          cause: err,
-        },
+        [err, ...cleanupErrors.map((item) => item.error)],
+        `${primaryMsg} (cleanup failed: ${parts.join('; ')})`,
+        { cause: err },
       );
     }
     throw err;
@@ -278,35 +294,11 @@ export async function createPolicyStore(
   nowMs: () => number = Date.now,
 ): Promise<PolicyStore> {
   const filePath = join(dataDir, 'policy.json');
-  let current = defaultPolicy(nowMs());
-  let chain: Promise<void> = Promise.resolve();
-
-  const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = chain.then(fn, fn);
-    chain = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
-  };
-
-  let rawText: string | null = null;
-  try {
-    rawText = await readFile(filePath, 'utf8');
-  } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
-      throw damagedPolicy(filePath, err instanceof Error ? err.message : String(err), err);
-    }
-  }
-  if (rawText !== null) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch (err) {
-      throw damagedPolicy(filePath, 'invalid JSON', err);
-    }
-    current = parsePolicy(parsed, filePath);
-  }
+  const serialize = createSerialQueue();
+  const parsed = await readJsonFileOrNull(filePath, (reason, cause) =>
+    damagedPolicy(filePath, reason, cause),
+  );
+  let current = parsed !== null ? parsePolicy(parsed, filePath) : defaultPolicy(nowMs());
 
   const writePolicy: PolicyWriter = async (patch) => {
     const next = applyPatch(current, patch, nowMs(), filePath);

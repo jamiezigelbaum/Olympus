@@ -51,7 +51,11 @@ function settingsGate(
   return {
     ...refusingGate,
     async manage(caller, operation, callId) {
-      const result = await engine.settings.execute(
+      const executor = engine.executors.find((part) => part.handles(operation));
+      if (!executor) {
+        throw new EngineApiError('not_found', 'No fixture executor for this operation');
+      }
+      const result = await executor.execute(
         operation,
         {
           ...turn,
