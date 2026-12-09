@@ -108,6 +108,27 @@ export const RULES_4_10_MUST_CATCH: readonly MustCatchCase[] = [
   },
   {
     rule: 9,
+    label: 'environment, home, temporary folder and working directory below an entry point',
+    minCount: 5,
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'packages/olympus/src/engine/ambient.ts',
+        [
+          "import { homedir, tmpdir } from 'node:os';",
+          "import os from 'node:os';",
+          'export const a = process.env.OLYMPUS_DATA_DIR;',
+          'export const b = homedir();',
+          'export const c = tmpdir();',
+          'export const d = process.cwd();',
+          'export const e = os.homedir();',
+        ].join('\n') + '\n',
+      );
+      return { rootDir: dir };
+    },
+  },
+  {
+    rule: 9,
     label: 'all Section E bare integers (>2) + destructured disallowed env var',
     minCount: 10,
     setup: (dir) => {

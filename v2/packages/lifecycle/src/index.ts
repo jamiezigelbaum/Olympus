@@ -1,2 +1,17 @@
-// Skeleton entrypoint for @olympus/lifecycle (implemented by lane L2 and Milestone 4).
-export {};
+export {
+  DataFolderLockedError,
+  holdDataFolder,
+  type DataFolderHold,
+} from './data-folder-hold.ts';
+export {
+  CredentialStoreError,
+  FileCredentialStore,
+  createCredentialStore,
+  type CredentialErrorCode,
+  type CredentialFileIo,
+  type CredentialKeyBackend,
+  type FileCredentialStoreOptions,
+  type KeyringAdapter,
+  type KeyringGetResult,
+  type KeyringSetResult,
+} from './credentials.ts';
