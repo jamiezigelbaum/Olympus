@@ -1,16 +1,17 @@
 /**
- * Wall 1 & Wall 5.2 (One decode, one loader): single Ajv JSON Schema validator
- * and the SOLE file in the grader that calls `readFileSync` or `JSON.parse`.
- * Every frozen `/v1` and grader document schema is derived from its TypeScript
- * type tables in the repo; uniqueness and cross-field consistency are schema rules.
+ * Wall 1 & Wall 5.2 (One decode, one loader, one writer): single Ajv JSON Schema
+ * validator and the SOLE file in the grader that calls `readFileSync`, `JSON.parse`,
+ * `writeFileSync`, or `appendFileSync`. Every frozen `/v1` and grader document
+ * schema is derived from its TypeScript type tables in the repo.
  */
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { Ajv, type SchemaObject, type ValidateFunction } from 'ajv';
 import ts from 'typescript';
 import type { ItemFilter, MediaKind } from '../../packages/memory-core/src/types.ts';
 import { ENGINE_V1_ROUTES } from '../../packages/olympus/src/engine/api-types.ts';
-import type { CheckSpec, ToolName, TurnContext } from '../archive/asks.ts';
+import type { AskSpec, CheckSpec, ToolName, TurnContext } from '../archive/asks.ts';
+import type { RunConfig } from './run.ts';
 
 const V2_DIR = resolve(dirname(new URL(import.meta.url).pathname), '../..');
 const TYPE_FILES = [
@@ -36,12 +37,8 @@ export const readBytesFile = (filePath: string): Buffer => readFileSync(filePath
 export const parseJson = (raw: string): unknown => JSON.parse(raw);
 
 for (const rel of TYPE_FILES) {
-  const sf = ts.createSourceFile(
-    rel,
-    readTextFile(resolve(V2_DIR, rel)),
-    ts.ScriptTarget.Latest,
-    true,
-  );
+  const txt = readTextFile(resolve(V2_DIR, rel));
+  const sf = ts.createSourceFile(rel, txt, ts.ScriptTarget.Latest, true);
   for (const st of sf.statements) {
     if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) decls.set(st.name.text, st);
     else if (ts.isVariableStatement(st)) {
@@ -123,14 +120,12 @@ function evalConst(expr: ts.Expression): unknown {
   if (expr.kind === ts.SyntaxKind.TrueKeyword) return true;
   if (expr.kind === ts.SyntaxKind.FalseKeyword) return false;
   if (ts.isArrayLiteralExpression(expr)) return expr.elements.map(evalConst);
-  if (ts.isObjectLiteralExpression(expr)) {
-    return Object.fromEntries(
-      expr.properties
-        .filter(ts.isPropertyAssignment)
-        .map((p) => [p.name.getText().replaceAll("'", ''), evalConst(p.initializer)]),
-    );
-  }
-  return undefined;
+  if (!ts.isObjectLiteralExpression(expr)) return undefined;
+  return Object.fromEntries(
+    expr.properties
+      .filter(ts.isPropertyAssignment)
+      .map((p) => [p.name.getText().replaceAll("'", ''), evalConst(p.initializer)]),
+  );
 }
 
 function mergeObjs(list: readonly SchemaObject[]): SchemaObject {
@@ -150,15 +145,12 @@ function refine(name: string, parent: string, s: SchemaObject): SchemaObject {
   if (name === 'ts_ms') return nonNegNum;
   if (name === 'rss_mb') return posNum;
   if (name === 'duration_sec') return nonNegNum;
-  if (parent === 'ArchiveManifest' && name === 'perSource') {
+  if (parent === 'ArchiveManifest' && name === 'perSource')
     return { type: 'object', additionalProperties: int0 };
-  }
-  if (parent === 'AskGradeResult' && name === 'language') {
+  if (parent === 'AskGradeResult' && name === 'language')
     return { type: 'string', pattern: '^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$' };
-  }
-  if (parent === 'MilestoneRecord' && name === 'protected_file_checksums') {
+  if (parent === 'MilestoneRecord' && name === 'protected_file_checksums')
     return { type: 'object', minProperties: 1, additionalProperties: sha256Str };
-  }
   if (parent === 'RssSlopeReport') {
     if (name === 'start_rss_mb' || name === 'end_rss_mb')
       return { anyOf: [posNum, { type: 'null' }] };
@@ -167,13 +159,12 @@ function refine(name: string, parent: string, s: SchemaObject): SchemaObject {
   if (parent === 'CheckSpec') {
     if (name === 'expected' && s.type === 'array') return uniqStr(0);
     if (name === 'expected_all') return uniqStr(1);
-    if (name === 'item_facts') {
+    if (name === 'item_facts')
       return {
         type: 'object',
         minProperties: 1,
         additionalProperties: { oneOf: [sStr, uniqStr(1)] },
       };
-    }
     if (name === 'buckets') return { type: 'object', minProperties: 1, additionalProperties: int0 };
     if (name === 'total') return int0;
   }
@@ -192,17 +183,19 @@ function refine(name: string, parent: string, s: SchemaObject): SchemaObject {
   if (s.type === 'array') {
     if (name === 'checks' && ASK_PARENTS.has(parent)) return { ...s, minItems: 1 };
     if (name === 'results' && parent === 'MilestoneRecord') return { ...s, minItems: 1 };
-    if (name === 'canaries' && parent === 'CanariesDoc') {
+    if (name === 'canaries' && parent === 'CanariesDoc')
       return { ...s, uniqueItems: true, uniqueBy: 'item_id,token' };
-    }
     if (UNIQUE_BY[name]) {
-      const min =
+      const reqMin =
         name === 'must_hold' ||
         name === 'senders' ||
-        (name === 'targets' && parent === 'MilestoneRecord')
-          ? { minItems: 1 }
-          : {};
-      return { ...s, ...min, uniqueItems: true, uniqueBy: UNIQUE_BY[name] };
+        (name === 'targets' && parent === 'MilestoneRecord');
+      return {
+        ...s,
+        ...(reqMin ? { minItems: 1 } : {}),
+        uniqueItems: true,
+        uniqueBy: UNIQUE_BY[name],
+      };
     }
     if (name === 'citations') return { ...s, uniqueItems: true };
     if (name === 'item_ids') return uniqStr(ASK_PARENTS.has(parent) ? 1 : 0);
@@ -245,9 +238,8 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
   if (node.kind === ts.SyntaxKind.StringKeyword) return anyStr;
   if (node.kind === ts.SyntaxKind.NumberKeyword) return num;
   if (node.kind === ts.SyntaxKind.BooleanKeyword) return bool;
-  if (node.kind === ts.SyntaxKind.UnknownKeyword || node.kind === ts.SyntaxKind.AnyKeyword) {
+  if (node.kind === ts.SyntaxKind.UnknownKeyword || node.kind === ts.SyntaxKind.AnyKeyword)
     return {};
-  }
   if (ts.isLiteralTypeNode(node)) {
     const l = node.literal;
     if (l.kind === ts.SyntaxKind.NullKeyword) return { type: 'null' };
@@ -259,26 +251,23 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
   if (ts.isTemplateLiteralTypeNode(node)) {
     const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     let pat = '^' + esc(node.head.text);
-    for (const sp of node.templateSpans) {
+    for (const sp of node.templateSpans)
       pat +=
         (sp.type.kind === ts.SyntaxKind.NumberKeyword ? '[0-9]+' : '.*') + esc(sp.literal.text);
-    }
     return { type: 'string', pattern: pat + '$' };
   }
+  const constVal = (name: string) => (consts.has(name) ? evalConst(consts.get(name)!) : undefined);
   if (ts.isArrayTypeNode(node)) return arr(nodeToSchema(node.elementType, parent, env));
   if (ts.isTypeOperatorNode(node)) {
-    if (node.operator === ts.SyntaxKind.ReadonlyKeyword) {
+    if (node.operator === ts.SyntaxKind.ReadonlyKeyword)
       return nodeToSchema(node.type, parent, env);
-    }
     if (node.operator === ts.SyntaxKind.KeyOfKeyword && ts.isTypeQueryNode(node.type)) {
-      const v = consts.get(node.type.exprName.getText());
-      const o = v ? evalConst(v) : undefined;
+      const o = constVal(node.type.exprName.getText());
       return o && typeof o === 'object' && !Array.isArray(o) ? en(Object.keys(o)) : sStr;
     }
   }
   if (ts.isTypeQueryNode(node)) {
-    const v = consts.get(node.exprName.getText());
-    const ev = v ? evalConst(v) : undefined;
+    const ev = constVal(node.exprName.getText());
     return ev !== undefined ? { const: ev } : {};
   }
   if (ts.isIndexedAccessTypeNode(node)) {
@@ -286,8 +275,7 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
       const t = ts.isParenthesizedTypeNode(node.objectType)
         ? node.objectType.type
         : node.objectType;
-      const v = ts.isTypeQueryNode(t) ? consts.get(t.exprName.getText()) : undefined;
-      const ev = v ? evalConst(v) : undefined;
+      const ev = ts.isTypeQueryNode(t) ? constVal(t.exprName.getText()) : undefined;
       if (Array.isArray(ev)) return en(ev);
     }
     if (ts.isLiteralTypeNode(node.indexType) && ts.isStringLiteral(node.indexType.literal)) {
@@ -308,21 +296,15 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
     const subs = node.types.map((t) => nodeToSchema(t, parent, env));
     if (subs.every((s) => 'const' in s)) return en(subs.map((s) => s.const));
     const rest = subs.filter((s) => s.type !== 'null');
-    if (
-      rest.length === 1 &&
-      subs.length === 2 &&
-      typeof rest[0]!.type === 'string' &&
-      Object.keys(rest[0]!).length === 1
-    ) {
-      return { type: [rest[0]!.type, 'null'] };
+    if (rest.length === 1 && subs.length === 2 && typeof rest[0]!.type === 'string') {
+      if (Object.keys(rest[0]!).length === 1) return { type: [rest[0]!.type, 'null'] };
     }
     return { anyOf: subs };
   }
   if (ts.isIntersectionTypeNode(node)) {
     const subs = node.types.map((t) => nodeToSchema(t, parent, env));
-    if (subs.some((s) => s.type === 'string') && subs.some((s) => s.type === 'object')) {
+    if (subs.some((s) => s.type === 'string') && subs.some((s) => s.type === 'object'))
       return anyStr;
-    }
     const uIdx = subs.findIndex((s) => Array.isArray(s.anyOf));
     if (uIdx >= 0) {
       const rest = subs.filter((_, i) => i !== uIdx);
@@ -330,9 +312,8 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
     }
     return mergeObjs(subs);
   }
-  if (ts.isImportTypeNode(node) && node.qualifier) {
+  if (ts.isImportTypeNode(node) && node.qualifier)
     return schemaFromType(node.qualifier.getText(), [], env);
-  }
   if (ts.isTypeReferenceNode(node)) {
     const name = node.typeName.getText();
     const rawArgs = node.typeArguments ?? [];
@@ -340,27 +321,23 @@ function nodeToSchema(node: ts.TypeNode, parent: string, env: Env): SchemaObject
       const base = nodeToSchema(rawArgs[0]!, parent, env);
       const keys = new Set(keyList(rawArgs[1]!));
       const keep = (k: string) => (name === 'Pick' ? keys.has(k) : !keys.has(k));
-      const props = Object.fromEntries(
-        Object.entries((base.properties ?? {}) as Record<string, SchemaObject>).filter(([k]) =>
-          keep(k),
-        ),
+      const ents = Object.entries((base.properties ?? {}) as Record<string, SchemaObject>);
+      return obj(
+        Object.fromEntries(ents.filter(([k]) => keep(k))),
+        ((base.required ?? []) as string[]).filter(keep),
       );
-      return obj(props, ((base.required ?? []) as string[]).filter(keep));
     }
-    if (name === 'Partial' && rawArgs[0]) {
+    if (name === 'Partial' && rawArgs[0])
       return obj(
         (nodeToSchema(rawArgs[0], parent, env).properties ?? {}) as Record<string, SchemaObject>,
-        [],
       );
-    }
     const args = rawArgs.map((a) => nodeToSchema(a, parent, env));
     if (name === 'Array' || name === 'ReadonlyArray') return arr(args[0] ?? {});
     if (name === 'Readonly' && args[0]) return args[0];
-    if (name === 'Record') {
+    if (name === 'Record')
       return args[1] && Object.keys(args[1]).length
         ? { type: 'object', additionalProperties: args[1] }
         : { type: 'object' };
-    }
     if (name === 'Uint8Array') return {};
     return env.get(name) ?? schemaFromType(name, args, env);
   }
@@ -423,14 +400,75 @@ export const TARGET_STATES = [
   'approval_required',
 ] as const;
 export const FILTER_KEYS = Object.keys(
-  schemaFromType('ItemFilter').properties as Record<string, unknown>,
+  schemaFromType('ItemFilter').properties ?? {},
 ) as readonly (keyof ItemFilter)[];
 export const MEDIA_KINDS = schemaFromType('MediaKind').enum as readonly MediaKind[];
+type RunOutKey = 'output_file' | 'proxy_log';
+const runKeys = Object.keys(schemaFromType('RunConfig').properties ?? {}) as (keyof RunConfig)[];
+const runOutSet = wSet('output_file proxy_log');
+const runNonPath = wSet('run_id engine_url poll_max_attempts poll_interval_ms');
+export const RUN_OUTPUT_FIELDS = runKeys.filter((k) => runOutSet.has(k)) as readonly RunOutKey[];
+export const RUN_INPUT_PATH_FIELDS = runKeys.filter((k) => !runOutSet.has(k) && !runNonPath.has(k));
+
+const createdGraderFiles = new Set<string>();
+
+export function canonicalPath(filePath: string): string {
+  let cur = resolve(filePath);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...tail.reverse());
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const parent = dirname(cur);
+      if ((code !== 'ENOENT' && code !== 'ENOTDIR') || parent === cur) return resolve(filePath);
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+export function assertGraderOutputPath(filePath: string, inputPaths: readonly string[] = []) {
+  const target = canonicalPath(filePath);
+  if (inputPaths.some((p) => canonicalPath(p) === target)) {
+    throw new Error(`grader_output_collides_with_input:${filePath}`);
+  }
+  return target;
+}
+
+export function createGraderFile(
+  filePath: string,
+  content: string,
+  inputPaths: readonly string[] = [],
+) {
+  assertGraderOutputPath(filePath, inputPaths);
+  try {
+    writeFileSync(filePath, content, { encoding: 'utf8', flag: 'wx' });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(`grader_output_exists:${filePath}`);
+    }
+    throw err;
+  }
+  const owned = canonicalPath(filePath);
+  createdGraderFiles.add(owned);
+  return {
+    path: owned,
+    append(chunk: string) {
+      const ok =
+        createdGraderFiles.has(owned) && existsSync(owned) && canonicalPath(filePath) === owned;
+      if (!ok) throw new Error(`grader_append_unowned:${filePath}`);
+      appendFileSync(owned, chunk, 'utf8');
+    },
+    close: () => void createdGraderFiles.delete(owned),
+  };
+}
 
 const asksListSchema = () => arr(schemaFromType('AskSpec'), { minItems: 1, uniqueBy: 'id' });
 const txEntry = () => obj({ tool_calls: arr(en(TOOLS), { minItems: 1 }) }, ['tool_calls']);
 function buildMilestoneRecordSchema(): SchemaObject {
   const baseAskRow = schemaFromType('AskGradeResult');
+  const req = baseAskRow.required as string[];
   const askRowProps = {
     ...(baseAskRow.properties as Record<string, SchemaObject>),
     filters_passed: obj(Object.fromEntries(FILTER_KEYS.map((k) => [k, bool]))),
@@ -440,6 +478,12 @@ function buildMilestoneRecordSchema(): SchemaObject {
   );
   const rawRecord = schemaFromType('MilestoneRecord');
   const asksProp = (rawRecord.properties as Record<string, SchemaObject>).asks!;
+  const rowSchema = {
+    oneOf: [
+      obj({ ...heldOutProps, held_out: { const: true } }, req),
+      obj({ ...askRowProps, held_out: { const: false } }, req),
+    ],
+  };
   return {
     ...rawRecord,
     properties: {
@@ -448,21 +492,7 @@ function buildMilestoneRecordSchema(): SchemaObject {
         ...asksProp,
         properties: {
           ...asksProp.properties,
-          results: arr(
-            {
-              oneOf: [
-                obj(
-                  { ...heldOutProps, held_out: { const: true } },
-                  baseAskRow.required as string[],
-                ),
-                obj(
-                  { ...askRowProps, held_out: { const: false } },
-                  baseAskRow.required as string[],
-                ),
-              ],
-            },
-            { minItems: 1, uniqueBy: 'id' },
-          ),
+          results: arr(rowSchema, { minItems: 1, uniqueBy: 'id' }),
         },
       },
     },
@@ -500,8 +530,9 @@ const lazyCompile = (build: () => SchemaObject): ValidateFunction => {
   return fn;
 };
 const compile = (s: SchemaObject): ValidateFunction => lazyCompile(() => s);
+const typeValidator = (t: string): ValidateFunction => lazyCompile(() => schemaFromType(t));
 const compileRoutes = (pairs: ReadonlyArray<readonly [string, string]>) =>
-  Object.fromEntries(pairs.map(([r, t]) => [r, lazyCompile(() => schemaFromType(t))]));
+  Object.fromEntries(pairs.map(([r, t]) => [r, typeValidator(t)]));
 
 export const validateAsksDoc = lazyCompile(() => ({
   oneOf: [asksListSchema(), obj({ schema_version: int1, asks: asksListSchema() }, ['asks'])],
@@ -509,43 +540,35 @@ export const validateAsksDoc = lazyCompile(() => ({
 export const validateChecksList = lazyCompile(() =>
   arr(schemaFromType('CheckSpec'), { minItems: 1 }),
 );
+const txRow = () =>
+  obj({ ask_id: sStr, tool_calls: arr(en(TOOLS), { minItems: 1 }) }, ['ask_id', 'tool_calls']);
 export const validateTranscriptDoc = lazyCompile(() => ({
   oneOf: [
-    arr(
-      obj({ ask_id: sStr, tool_calls: arr(en(TOOLS), { minItems: 1 }) }, ['ask_id', 'tool_calls']),
-      {
-        uniqueBy: 'ask_id',
-      },
-    ),
+    arr(txRow(), { uniqueBy: 'ask_id' }),
     obj({ transcript: { type: 'object', additionalProperties: txEntry() } }, ['transcript']),
     { type: 'object', properties: { transcript: false }, additionalProperties: txEntry() },
   ],
 }));
-export const validateP10Doc = lazyCompile(() => schemaFromType('P10TestResult'));
+export const validateP10Doc = typeValidator('P10TestResult');
 export const validateRecordDoc = lazyCompile(() => buildMilestoneRecordSchema());
-export const validateApiErrorDoc = lazyCompile(() => schemaFromType('ApiErrorResponse'));
+export const validateApiErrorDoc = typeValidator('ApiErrorResponse');
 
 const rssSampleArr = () =>
   arr(schemaFromType('RssSample'), { uniqueItems: true, uniqueBy: 'ts_ms' });
-const receiptBase = {
-  target_id: sStr,
-  run_id: sStr,
-  commit_sha: sStr,
-  producer: sStr,
-};
+const receiptBase = { target_id: sStr, run_id: sStr, commit_sha: sStr, producer: sStr };
 const receiptReq = ['target_id', 'run_id', 'commit_sha', 'producer', 'samples'] as const;
 
 const DOCUMENT_VALIDATORS = {
-  runConfig: lazyCompile(() => schemaFromType('RunConfig')),
-  models: lazyCompile(() => schemaFromType('ModelsFileDoc')),
+  runConfig: typeValidator('RunConfig'),
+  models: typeValidator('ModelsFileDoc'),
   asks: validateAsksDoc,
   transcript: validateTranscriptDoc,
-  manifest: lazyCompile(() => schemaFromType('ArchiveManifest')),
-  canaries: lazyCompile(() => schemaFromType('CanariesDoc')),
-  rssLog: lazyCompile(() => rssSampleArr()),
+  manifest: typeValidator('ArchiveManifest'),
+  canaries: typeValidator('CanariesDoc'),
+  rssLog: lazyCompile(rssSampleArr),
   ceilings: compile({ type: 'object', additionalProperties: int1 }),
   p10: validateP10Doc,
-  targetEvidence: lazyCompile(() => schemaFromType('TargetEvidenceDoc')),
+  targetEvidence: typeValidator('TargetEvidenceDoc'),
   externalNumericReceipt: compile(obj({ ...receiptBase, samples: arr(num) }, receiptReq)),
   externalRssReceipt: lazyCompile(() =>
     obj({ ...receiptBase, samples: rssSampleArr() }, receiptReq),
@@ -553,7 +576,7 @@ const DOCUMENT_VALIDATORS = {
   targetsTable: lazyCompile(() =>
     arr(schemaFromType('TargetSpec'), { minItems: 1, uniqueBy: 'id' }),
   ),
-  proxyLogLine: lazyCompile(() => schemaFromType('ProxyLogRecord')),
+  proxyLogLine: typeValidator('ProxyLogRecord'),
   record: validateRecordDoc,
 } as const;
 
@@ -562,43 +585,35 @@ export type DocumentSchemaName = keyof typeof DOCUMENT_VALIDATORS;
 export function loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
   if (!existsSync(filePath)) throw new Error(`document_missing:${name}:${filePath}`);
   const raw = readTextFile(filePath).trim();
-  const parsed: unknown =
-    name === 'transcript' && !raw.startsWith('{') && !raw.startsWith('[')
-      ? raw
-          .split('\n')
-          .filter((l) => l.trim())
-          .map((l) => parseJson(l))
-      : parseJson(raw);
+  const isJsonl = name === 'transcript' && !raw.startsWith('{') && !raw.startsWith('[');
+  const parsed: unknown = isJsonl
+    ? raw
+        .split('\n')
+        .filter((l) => l.trim())
+        .map(parseJson)
+    : parseJson(raw);
   assertSchema(DOCUMENT_VALIDATORS[name], parsed, `document_invalid:${name}`);
   if (name === 'asks') {
-    const list = (Array.isArray(parsed) ? parsed : (parsed as { asks: unknown[] }).asks) as Array<{
-      id: string;
-      checks: readonly CheckSpec[];
-      follow_up?: { checks: readonly CheckSpec[] };
-    }>;
+    const list = (
+      Array.isArray(parsed) ? parsed : (parsed as { asks: AskSpec[] }).asks
+    ) as AskSpec[];
     for (const ask of list) {
-      if (ask.checks.some((c) => c.kind === 'first_tool')) {
+      if (ask.checks.some((c) => c.kind === 'first_tool'))
         throw new Error(`document_invalid:asks:first_tool_check_forbidden:${ask.id}`);
-      }
-      if (ask.follow_up?.checks.some((c) => c.kind === 'first_tool')) {
+      if (ask.follow_up?.checks.some((c) => c.kind === 'first_tool'))
         throw new Error(`document_invalid:asks:first_tool_check_forbidden:${ask.id}.follow_up`);
-      }
     }
   }
   return parsed as T;
 }
 
-export function loadJsonLines<T>(
-  filePath: string,
-  name: DocumentSchemaName,
-): { records: T[]; unparseable: number } {
+export function loadJsonLines<T>(filePath: string, name: DocumentSchemaName) {
   if (!existsSync(filePath)) throw new Error(`document_missing:${name}:${filePath}`);
   const fn = DOCUMENT_VALIDATORS[name];
   const records: T[] = [];
   let unparseable = 0;
-  for (const line of readTextFile(filePath)
-    .split('\n')
-    .filter((l) => l.trim())) {
+  for (const line of readTextFile(filePath).split('\n')) {
+    if (!line.trim()) continue;
     try {
       const parsed = parseJson(line);
       if (fn(parsed)) records.push(parsed as T);
