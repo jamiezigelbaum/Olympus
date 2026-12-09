@@ -81,22 +81,21 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
           answers?: Array<{ probabilities?: Array<{ value?: string; probability?: number }> }>;
         } | null;
         const probs = r?.answers?.[0]?.probabilities;
-        const pPriv = Array.isArray(probs)
-          ? probs.find((p) => p.value === 'Private')?.probability
-          : undefined;
-        const pSec = Array.isArray(probs)
-          ? probs.find((p) => p.value === 'Secure')?.probability
-          : undefined;
-        const ok =
-          typeof pPriv === 'number' &&
-          Number.isFinite(pPriv) &&
-          typeof pSec === 'number' &&
-          Number.isFinite(pSec);
-        if (!ok)
+        const prob = (value: string) =>
+          Array.isArray(probs) ? probs.find((p) => p.value === value)?.probability : undefined;
+        const pPriv = prob('Private');
+        const pSec = prob('Secure');
+        if (
+          typeof pPriv !== 'number' ||
+          !Number.isFinite(pPriv) ||
+          typeof pSec !== 'number' ||
+          !Number.isFinite(pSec)
+        ) {
           throw new CodecFailure(
             'decode_failed',
             `tinfoil (${spec.short_name}) decision missing Private/Secure probabilities`,
           );
+        }
         const isPriv = pPriv > pSec;
         return {
           item_id: item.item_id,

@@ -4,22 +4,19 @@ import { isoOffset, makeSpeechWav } from './formats.ts';
 import { V1_WA_SOURCE } from './v1-names.ts';
 import { PEOPLE, PLANTED_FACTS } from './world.ts';
 
-export function writeArchiveSpools(v1Root: string, ts: string): void {
+export function writeArchiveSpools(
+  v1Root: string,
+  ts: string,
+  speechProgram: string,
+  workDir: string,
+): void {
   const waSpool = join(v1Root, 'sources', `${V1_WA_SOURCE}/1/raw/whatsapp/spool`);
   const waAudio = join(v1Root, 'sources', `${V1_WA_SOURCE}/1/raw/whatsapp/media/audio`);
   const tgSpool = join(v1Root, 'sources', 'telegram.messages/1/raw/telegram-spool');
   const arcRaw = join(v1Root, 'sources', 'archive.imports/1/raw');
-  for (const d of [waSpool, waAudio, tgSpool, arcRaw]) {
-    mkdirSync(d, { recursive: true });
-  }
-  const vnEn = makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en');
-  const vnPt = makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt');
-  const vnSelf = makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en');
-  writeFileSync(join(waAudio, 'vn-en-01.wav'), vnEn.bytes);
-  writeFileSync(join(waAudio, 'vn-pt-long.wav'), vnPt.bytes);
-  writeFileSync(join(waAudio, 'vn-self-01.wav'), vnSelf.bytes);
-  const spoolDefs = [
-    ['wa-dm-voice', 2, 2, true, false, -40, 'vn-en-01.wav', vnEn.durationSec], // number-ok: min
+  for (const d of [waSpool, waAudio, tgSpool, arcRaw]) mkdirSync(d, { recursive: true });
+  const clips = [
+    ['wa-dm-voice', 2, 2, true, false, -40, 'vn-en-01.wav', 'en', PLANTED_FACTS.voiceTranscript], // number-ok: min
     [
       'wa-dm-voice-pt-long',
       4,
@@ -28,8 +25,9 @@ export function writeArchiveSpools(v1Root: string, ts: string): void {
       false,
       -12,
       'vn-pt-long.wav',
-      vnPt.durationSec, // number-ok: min
-    ],
+      'pt',
+      PLANTED_FACTS.ptVoiceTranscript,
+    ], // number-ok: min
     [
       'wa-dm-voice-self',
       4,
@@ -38,10 +36,13 @@ export function writeArchiveSpools(v1Root: string, ts: string): void {
       true,
       -6,
       'vn-self-01.wav',
-      vnSelf.durationSec, // number-ok: min
-    ],
+      'en',
+      PLANTED_FACTS.selfVoiceTranscript,
+    ], // number-ok: min
   ] as const;
-  const spoolLines = spoolDefs.map(([id, cIdx, sIdx, lid, fromMe, min, file, dur]) => {
+  const spoolLines = clips.map(([id, cIdx, sIdx, lid, fromMe, min, file, lang, text]) => {
+    const wav = makeSpeechWav(text, lang, speechProgram, workDir);
+    writeFileSync(join(waAudio, file), wav.bytes);
     const ch = PEOPLE[cIdx]!;
     const se = PEOPLE[sIdx]!;
     return JSON.stringify({
@@ -57,7 +58,7 @@ export function writeArchiveSpools(v1Root: string, ts: string): void {
       media_type: 'audio',
       media_path: `media/audio/${file}`,
       media_mime: 'audio/wav',
-      media_duration_seconds: dur,
+      media_duration_seconds: wav.durationSec,
     });
   });
   writeFileSync(join(waSpool, '2026-12-08.jsonl'), spoolLines.join('\n') + '\n');

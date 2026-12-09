@@ -300,7 +300,61 @@
       "Line 2 | {{e4Line2Included}}",
       "Line 3 | {{e4Line3Excluded}}"
     ],
-    "e1Html": "<!doctype html><html><body><h1>Nordic Bench Supply - Order Confirmation</h1><p>Order Date: 2024-11-18</p><table><thead><tr><th>Product</th><th>Product Number</th><th>Price</th></tr></thead><tbody><tr><td>Benchtop Ultrasonic Cleaning Bath (6L heated steel tank)</td><td>{{e1ProductNum}}</td><td>{{e1Price}}</td></tr></tbody></table></body></html>\n"
+    "e1Html": "<!doctype html><html><body><h1>Nordic Bench Supply - Order Confirmation</h1><p>Order Date: 2024-11-18</p><table><thead><tr><th>Product</th><th>Product Number</th><th>Price</th></tr></thead><tbody><tr><td>Benchtop Ultrasonic Cleaning Bath (6L heated steel tank)</td><td>{{e1ProductNum}}</td><td>{{e1Price}}</td></tr></tbody></table></body></html>\n",
+    "privacy": {
+      "schemaVersion": 1,
+      "description": "Keep medical, legal, financial, and family matters protected.",
+      "rules": [
+        { "kind": "chat", "source_id": "telegram.messages", "key": "tg-health", "display": "Health Notes" }
+      ]
+    },
+    "tgPlanted": [
+      { "id": "tg-zoe-latest", "conv": "tg-chat-zoe", "titleIdx": 2, "text": "Uploaded the final Marseille gallery floorplan to shared folder.", "senderIdx": 2, "authoredMin": -15 },
+      { "id": "tg-voice-1", "conv": "tg-topic-kiln", "title": "Kiln topic voice note", "mime": "audio/ogg", "text": "Quick update from Łukasz: thermocouple test held steady at 1180 degrees.", "senderIdx": 3, "authoredMin": -120 }
+    ],
+    "lfRows": [
+      ["lf-long-pdf", "secureLocal", "mid", "meridian-charter-2026.pdf", "application/pdf", "$pdf"],
+      ["lf-scan-pdf", "internal", "low", "scanned-receipt-2026.pdf", "application/pdf", "{{scanFact}}"],
+      ["lf-budget-xlsx", "internal", "low", "q4-studio-budget.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "$xlsx"],
+      ["lf-iwork-pages", "internal", "low", "atelier-roadmap.pages", "application/vnd.apple.pages", "{{iworkFact}}"],
+      ["lf-iwork-key", "internal", "low", "launch-deck.key", "application/vnd.apple.keynote", "Keynote deck: {{iworkFact}}"],
+      ["lf-unreadable-bin", "internal", "low", "corrupted-ledger-99.bin", "application/octet-stream", ""]
+    ],
+    "canaries": [
+      ["$WA", "wa-secure-canary-1", 10],
+      ["gmail.email", "gm-secure-canary-1", 10],
+      ["google_drive.docs", "gd-secure-canary-1", 10],
+      ["dropbox.files", "db-secure-canary-1", 10],
+      ["evernote.notes", "ev-secure-canary-1", 10],
+      ["local.files", "lf-secure-canary-1", 10],
+      ["$WA", "wa-secret-canary-1", 30],
+      ["gmail.email", "gm-secret-canary-1", 30],
+      ["dropbox.files", "db-secret-canary-1", 30],
+      ["local.files", "lf-secret-canary-1", 30]
+    ],
+    "xApi": {
+      "richQuery": {
+        "tweet.fields": "id,text,author_id,created_at,lang,attachments,entities,note_tweet,referenced_tweets,conversation_id",
+        "expansions": "author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id",
+        "user.fields": "id,name,username",
+        "media.fields": "media_key,type,url,alt_text"
+      },
+      "rateLimitBody": { "title": "Too Many Requests", "type": "about:blank", "status": 429 },
+      "media": { "media_key": "3_910001", "type": "photo", "url": "https://media.synthetic.example/media/spruce.jpg", "alt_text": "Spruce soundboard resonance plot" },
+      "notFoundError": { "resource_id": "700000000000000000", "parameter": "ids", "title": "Not Found Error", "type": "https://api.microblog.synthetic.example/2/problems/resource-not-found" }
+    },
+    "minJpeg": "ffd8ffe000104a46494600010101004800480000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080001000101011100ffc40014000100000000000000000000000000000009ffc40014100100000000000000000000000000000000ffda0008010100003f00d2cf20ffd9",
+    "scanPdfObjs": [
+      "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+      "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>\nendobj\n",
+      "4 0 obj\n<< /Length 26 >>\nstream\nq 200 0 0 200 100 500 cm /Im0 Do Q\nendstream\nendobj\n"
+    ],
+    "gdPlanted": [
+      { "id": "gd-ana-folder-doc", "dom": "internal", "tier": "low", "conv": "gd-ana", "title": "Studio schedule.gdoc", "locator": "/{{anaName}}/Studio schedule.gdoc", "folder": "{{anaName}}", "text": "Ana reviewed the glazing schedule and approved batch four.", "senderIdx": 4 },
+      { "id": "gd-ana-maybe-doc", "dom": "internal", "tier": "low", "conv": "gd-misc", "title": "General meeting minutes.gdoc", "locator": "/Shared/General meeting minutes.gdoc", "folder": "Shared", "text": "Ana suggested ordering extra kiln shelves before winter." },
+      { "id": "gd-clause-doc", "dom": "secureLocal", "tier": "mid", "title": "Meridian Licensing Clause", "text": "{{pdfClause}}" }
+    ]
   },
   "migCases": [
     { "id": "case-dual-store", "dom": "internal", "tier": "mid", "title": "Dual-store conflict item", "text": "Present in both stores; higher level must win.", "alsoInSecure": true },
