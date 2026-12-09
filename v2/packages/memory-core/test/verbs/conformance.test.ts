@@ -180,17 +180,19 @@ runVerbsConformance(async (dir) => {
     folder_ids: [namesOnlyFolder.id],
   });
 
+  await store.setActiveIndexVersion('v1');
   const verbs = createVerbs({
     store,
     models: fakeModels.router,
     limits,
-    activeIndexVersion: 'v1',
   });
 
   return {
     verbs,
     createVerbs,
-    makeStore: openStore,
+    // The conformance recorders wrap methods in a proxy. Give them a mutable facade
+    // over the real store because openStore freezes its own method properties.
+    makeStore: async (root, options) => ({ ...(await openStore(root, options)) }),
     fixture: {
       privateItemId: privUp.item_id,
       privateCanary,

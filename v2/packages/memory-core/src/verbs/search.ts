@@ -1,5 +1,5 @@
-// Verb 3: `search` — paging, facets, attachments, 1-hop reply context, and snippets
-// (Plan 5.1, R19, R35, R42, Amendments 4, 9 & 14).
+// Verb 3: `search` — paging, store-door counts & facets, attachments, 1-hop reply context,
+// and snippets (Plan 5.1, R19, R35, R42, Amendments 4, 9, 14 & 26).
 
 import type { ScopedEdge, ScopedItem } from '../contracts/store.ts';
 import type { VerbsDeps } from '../contracts/verbs.ts';
@@ -7,7 +7,6 @@ import {
   LEVEL_PRIVATE,
   type ReadScope,
   type ReplyContext,
-  type SearchFacetBucket,
   type SearchFacets,
   type SearchHit,
   type SearchInput,
@@ -19,9 +18,12 @@ import {
   attachFreshness,
   baseItemMeta,
   clampLimit,
-  formatTotalMatching,
+  getItemsBounded,
   prepareFilter,
+  resolveOmittedReason,
 } from './shared.ts';
+
+const EMPTY_FACETS: SearchFacets = { by_source: [], by_year: [], by_person: [], by_folder: [] };
 
 function decodeSearchCursor(cursor: string, sort: string): number {
   try {
@@ -34,42 +36,6 @@ function decodeSearchCursor(cursor: string, sort: string): number {
     // invalid cursor
   }
   throw new Error('Invalid search cursor');
-}
-
-function buildFacets(
-  items: readonly ScopedItem[],
-  folderIds: ReadonlyMap<string, string>,
-  cap: number,
-): SearchFacets {
-  type BucketMap = Map<string, { label: string; count: number }>;
-  const make = (): BucketMap => new Map();
-  const [bySource, byYear, byPerson, byFolder] = [make(), make(), make(), make()];
-  const inc = (m: BucketMap, k: string, label: string) => {
-    const prev = m.get(k);
-    if (prev) prev.count += 1;
-    else m.set(k, { label, count: 1 });
-  };
-  for (const it of items) {
-    inc(bySource, it.source, it.source);
-    const yr = String(new Date(itemTimestampMs(it)).getUTCFullYear());
-    inc(byYear, yr, yr);
-    if (it.resolved_sender?.person_id) {
-      inc(byPerson, it.resolved_sender.person_id, it.resolved_sender.display_name);
-    }
-    for (const fn of it.folder_names) {
-      inc(byFolder, folderIds.get(`${it.account_id}:${fn}`) ?? fn, fn);
-    }
-  }
-  const toBuckets = (m: BucketMap): readonly SearchFacetBucket[] =>
-    [...m.entries()]
-      .sort(([, a], [, b]) => b.count - a.count || a.label.localeCompare(b.label))
-      .map(([key, v]) => ({ key, label: v.label, count: formatTotalMatching(v.count, cap) }));
-  return {
-    by_source: toBuckets(bySource),
-    by_year: toBuckets(byYear),
-    by_person: toBuckets(byPerson),
-    by_folder: toBuckets(byFolder),
-  };
 }
 
 function buildReplies(
@@ -91,7 +57,7 @@ function buildReplies(
       title: other.title,
       sender: other.resolved_sender,
       authored_at: other.authored_at,
-      secure: withheld || other.tier > LEVEL_PRIVATE,
+      secure: e.effective_tier > LEVEL_PRIVATE || other.tier > LEVEL_PRIVATE,
       snippet:
         !withheld && other.body_text ? formatItemExcerpt(other, other.body_text, snippetMax) : null,
     });
@@ -111,7 +77,7 @@ export async function executeSearch(
       {
         hits: [],
         total_matching: 0,
-        facets: { by_source: [], by_year: [], by_person: [], by_folder: [] },
+        facets: EMPTY_FACETS,
         pool_capped: false,
         candidates: prep.unresolved,
       },
@@ -119,6 +85,7 @@ export async function executeSearch(
     );
   }
 
+  const trimmed = input.query.trim();
   const sort = input.sort ?? 'relevance';
   const limit = clampLimit(
     input.limit,
@@ -126,13 +93,14 @@ export async function executeSearch(
     deps.limits.SEARCH_MAX_LIMIT,
   );
   const offset = input.cursor ? decodeSearchCursor(input.cursor, sort) : 0;
-  const { candidates, itemsById, pool_capped } = await retrieveCandidates(
-    scope,
-    input.query,
-    prep.filter,
-    deps,
-    signal,
-  );
+
+  const [ret, countRes] = await Promise.all([
+    retrieveCandidates(scope, trimmed, prep.filter, deps, signal),
+    trimmed
+      ? deps.store.countSearchMatches(scope, { query: trimmed, filter: prep.filter })
+      : Promise.resolve({ total_matching: 0 as const, facets: EMPTY_FACETS }),
+  ]);
+  const { candidates, itemsById, pool_capped, degraded } = ret;
 
   const ordered =
     sort === 'newest'
@@ -142,41 +110,41 @@ export async function executeSearch(
         })
       : candidates;
 
-  const folders = await deps.store.listFolders(scope, {
-    filter: prep.filter
-      ? { source: prep.filter.source, account_id: prep.filter.account_id }
-      : undefined,
-    limit: deps.limits.LIST_MAX_LIMIT,
-  });
-  const folderIds = new Map(folders.map((f) => [`${f.account_id}:${f.name}`, f.folder_id]));
-  const facets = buildFacets(
-    ordered.map((c) => itemsById.get(c.item_id)!),
-    folderIds,
-    deps.limits.TOTAL_MATCHING_CAP,
-  );
-
   const page = ordered.slice(offset, offset + limit);
   const pageIds = page.map((c) => c.item_id);
+  const perItem = deps.limits.READ_MAX_ITEMS;
+  const fetchEdges = async (ids: readonly string[]): Promise<readonly ScopedEdge[]> => {
+    const batchMax = Math.max(1, Math.floor(deps.limits.TOTAL_MATCHING_CAP / (perItem * 2)));
+    if (ids.length <= batchMax) return deps.store.getReplyEdges(scope, ids, perItem);
+    const out: ScopedEdge[] = [];
+    for (let i = 0; i < ids.length; i += batchMax) {
+      out.push(...(await deps.store.getReplyEdges(scope, ids.slice(i, i + batchMax), perItem)));
+    }
+    return out;
+  };
   const [attMap, edges] =
     pageIds.length > 0
-      ? await Promise.all([
-          deps.store.getItemAttachments(scope, pageIds),
-          deps.store.getReplyEdges(scope, pageIds),
-        ])
+      ? await Promise.all([deps.store.getItemAttachments(scope, pageIds), fetchEdges(pageIds)])
       : [new Map(), []];
   const missing = [
     ...new Set(edges.flatMap((e) => [e.src_id, e.dst_id]).filter((id) => !itemsById.has(id))),
   ];
   const allItems = new Map(itemsById);
   if (missing.length > 0) {
-    for (const n of await deps.store.getItems(scope, missing)) allItems.set(n.id, n);
+    for (const n of await getItemsBounded(scope, missing, deps)) allItems.set(n.id, n);
   }
 
-  const snippetMax = deps.limits.CHUNK_OVERLAP_CHARS;
+  const snippetMax = deps.limits.SNIPPET_MAX_CHARS;
   const hits: SearchHit[] = page.map((c) => {
     const it = allItems.get(c.item_id)!;
     const att = attMap.get(it.id);
     const withheld = c.content_withheld || it.content_withheld;
+    const snippetText = withheld ? null : c.chunk_text;
+    const omittedReason = resolveOmittedReason(it, { text: snippetText, withheld });
+    const snippet =
+      omittedReason === undefined && snippetText
+        ? formatItemExcerpt(it, snippetText, snippetMax, trimmed)
+        : null;
     return {
       ...baseItemMeta(it, att),
       chunk_id: c.chunk_id,
@@ -184,11 +152,9 @@ export async function executeSearch(
       attachment_count: att?.attachment_count ?? 0,
       conversation_id: it.conversation_id,
       conversation_title: it.conversation_title,
-      secure: withheld || it.tier > LEVEL_PRIVATE,
-      snippet:
-        !withheld && c.chunk_text
-          ? formatItemExcerpt(it, c.chunk_text, snippetMax, input.query)
-          : null,
+      secure: c.tier > LEVEL_PRIVATE || it.tier > LEVEL_PRIVATE,
+      snippet,
+      ...(omittedReason ? { omitted_reason: omittedReason } : {}),
       span: {
         item_id: it.id,
         start_char: withheld ? 0 : c.start_char,
@@ -209,10 +175,11 @@ export async function executeSearch(
   return attachFreshness(
     {
       hits,
-      total_matching: formatTotalMatching(ordered.length, deps.limits.TOTAL_MATCHING_CAP),
-      facets,
+      total_matching: countRes.total_matching,
+      facets: countRes.facets,
       ...(nextCursor ? { next_cursor: nextCursor } : {}),
       pool_capped,
+      ...(degraded.length > 0 ? { degraded } : {}),
     },
     prep.freshness,
   );
