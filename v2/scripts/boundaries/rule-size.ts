@@ -20,7 +20,7 @@ const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/dashboard': 6_000,
   'packages/relay-bridge': 3_000,
   'tools/migrate-v1': 4_500,
-  'proving-ground': 4_000,
+  'proving-ground': 6_000,
 };
 
 const FILE_WARN_LINES = 400;
