@@ -1,6 +1,6 @@
-// Connector contract: SourceDescriptor, normalized item batch, connector context,
-// typed HTTP errors, sign-in lifecycle, and spend reporting (Plan section 9, R23, R31, R34, R42).
-// Interfaces and constants only.
+// Connector contract: SourceDescriptor, SourceHttpSpec, checkConnectorUrl, normalized item batch,
+// connector context, typed HTTP errors, sign-in lifecycle, and spend reporting
+// (Plan section 9, R23, R31, R34, R42, L0 Amendments 17, 18, 21).
 
 import type { LimitName, Limits } from '../limits.ts';
 import type {
@@ -93,11 +93,32 @@ export interface SourceLocalSpec {
   readonly handover: string;
 }
 
+/**
+ * The hosts a source's requests may go to (L0 Amendment 21). Each entry is an origin:
+ * `https://api.example.com`, or `https://*.example.net` for every host under a name.
+ * `https` only, with one exception: an address on this machine written out whole with its port
+ * (`http://127.0.0.1:8123`, `http://[::1]:8123`) may be `http`. Numbers only, never the name
+ * `localhost`, never a pattern. An address on this machine or on a private network matches no
+ * pattern and has to be written out whole, which only a built-in source may do.
+ */
+export interface SourceHttpSpec {
+  /** Requests to these are signed with the account's stored sign-in. */
+  readonly signed: readonly string[];
+  /** Requests to these are sent with no sign-in (media hosts, public pages). */
+  readonly open?: readonly string[];
+}
+
+/**
+ * Declarative source descriptor (L0 Amendment 21).
+ * `http` is optional for every source: a descriptor with no `http` has declared no origin, and
+ * every `ctx.http` call it makes is `item_bad`.
+ */
 export interface SourceDescriptor {
   readonly sourceId: string;
   readonly displayName: string;
   readonly logoSvg: string;
   readonly auth: SourceAuthSpec;
+  readonly http?: SourceHttpSpec;
   readonly capabilities: SourceCapabilities;
   readonly ruleGroupings: readonly OwnerRuleTargetKind[];
   readonly parts: readonly SourcePartDescriptor[];
@@ -350,9 +371,8 @@ export interface ConnectorLocal {
 }
 
 /**
- * Spine-supplied runtime context for connectors (freeze review B).
- * - `http` automatically signs requests from stored credentials per SourceAuthSpec and refreshes once before reporting `auth_expired`.
- * - `http` is for the network. A `file:` address is `item_bad`.
+ * Spine-supplied runtime context for connectors (freeze review B, L0 Amendment 21).
+ * - `http` enforces declared origins (`SourceHttpSpec`) and sign-in attachment rules; see `http`.
  * - No credential getters/setters exist; declarative connectors never see a credential.
  * - A cursor is written only by `emit`, after the last write of the batch it came with has
  *   committed; every write of a batch can be repeated, so a batch written twice leaves the store
@@ -372,6 +392,24 @@ export interface ConnectorContext {
    */
   readonly limits: Limits;
   nowMs(): number;
+  /**
+   * Network HTTP client for connectors (L0 Amendment 21):
+   * - A request goes only to a declared origin (`SourceDescriptor.http`). One to any other origin
+   *   is answered `item_bad` before anything is sent, and the message names the host and never
+   *   the path or the query.
+   * - The stored sign-in is attached only for an origin in `signed` (refreshing once before
+   *   reporting `auth_expired`). A header or query value the connector sets under the name the
+   *   sign-in uses is refused the same way.
+   * - No redirect is followed by itself. A redirect is returned to the connector as the response
+   *   it is; following it is a new request through the same check.
+   * - A `file:` address stays refused (Amendment 17), now because it is not `https`:
+   *   `checkConnectorUrl` is the only check of an address on `ctx.http`.
+   * - The request is sent to the address as parsed (the parsed address written out again), never
+   *   to the text the connector gave. What was checked is what is asked.
+   * - The sign-in addresses in `SourceAuthSpec` (`authUrl`, `tokenUrl`, `revocationUrl`) are the
+   *   spine's own requests and are not in this list.
+   * - One pure function decides origin and signing eligibility: `checkConnectorUrl`.
+   */
   http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
   getCursor(): Promise<Readonly<Record<string, unknown>>>;
   isKnownExternalId(externalId: string): Promise<boolean>;
@@ -441,3 +479,7 @@ export interface Connector {
   /** Present ONLY when `descriptor.auth.kind === 'custom_session'`. Declarative sources omit it. */
   readonly session?: CustomSessionAuth;
 }
+
+// --- Connector URL host check (L0 Amendment 21): code in ../connectors/connector-url.ts ---
+
+export { checkConnectorUrl, type ConnectorUrlCheckResult } from '../connectors/connector-url.ts';
