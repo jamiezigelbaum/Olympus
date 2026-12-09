@@ -8,7 +8,7 @@ set -euo pipefail
 #   run.sh validate-self-test
 #
 # Supported <test>:
-#   generate | 1a | 1b | 2a | 2b | 4 | 7 | 8 | 11 | 12 | all
+#   generate | 1a | 1b | 2a | 2a-readers | 2b | 4 | 7 | 8 | 11 | 12 | all
 #
 # Works on Linux x86-64 and macOS arm64. Never calls v1 store code.
 # Every test validates its JSON output against its strict Rule-2 schema
@@ -53,6 +53,7 @@ run_one() {
     1a) script="$SCRIPT_DIR/tests/test-1a.ts" ;;
     1b) script="$SCRIPT_DIR/tests/test-1b.ts" ;;
     2a) script="$SCRIPT_DIR/tests/test-2a.ts" ;;
+    2a-readers) script="$SCRIPT_DIR/tests/test-2a-readers.ts" ;;
     2b) script="$SCRIPT_DIR/tests/test-2b.ts" ;;
     4)  script="$SCRIPT_DIR/tests/test-4.ts" ;;
     7)  script="$SCRIPT_DIR/tests/test-7.ts" ;;

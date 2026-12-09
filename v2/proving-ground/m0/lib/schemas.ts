@@ -23,6 +23,7 @@ export const TEST_IDS = [
   '1a',
   '1b',
   '2a',
+  '2a-readers',
   '2b',
   '4',
   '7',
@@ -105,6 +106,8 @@ export const SCRIPT_FILE_IDS = [
   'tests/test-1b-node.mjs',
   'tests/test-2a.ts',
   'tests/test-2a-sqlitevec-node.mjs',
+  'tests/test-2a-readers.ts',
+  'tests/test-2a-readers-worker.ts',
   'tests/test-2b.ts',
   'tests/test-2b-driver-bun.ts',
   'tests/test-2b-driver-node.mjs',
@@ -136,6 +139,19 @@ export const ARM_2A = [
   'pgvector_hnsw',
   'pgvector_hnsw_iterative',
 ] as const;
+
+export const ARM_2AR = [
+  'engine_f32',
+  'engine_f32_mmap',
+  'engine_int8',
+  'engine_binary_rescore',
+  'engine_mrl256_rescore',
+  'sqlite_vec',
+  'pgvector_exact',
+  'pgvector_hnsw',
+] as const;
+export const MODE_2AR = ['one_reader', 'four_shared', 'four_private'] as const;
+export const MECHANISM_2AR = ['shared_buffer_atomics', 'file_mmap_atomics', 'sqlite_wal_next_read', 'postgres_commit'] as const;
 
 export const ARM_2B = ['bun_sqlite', 'node_better_sqlite3', 'postgres_pgvector'] as const;
 export const CASE_2B = [
@@ -334,6 +350,78 @@ export const TEST_SCHEMAS: Record<TestId, SchemaNode> = {
             needed_gb: numOrNull,
           },
           optional: ['needed_gb'],
+        },
+      },
+    },
+  },
+
+  '2a-readers': {
+    kind: 'object',
+    properties: {
+      ...baseHeaderProps,
+      vector_count: int,
+      vector_dim: int,
+      query_count: int,
+      reader_threads: int,
+      fresh_trials: int,
+      available_gb_at_start: num,
+      sharing: {
+        kind: 'array',
+        maxItems: 64,
+        item: {
+          kind: 'object',
+          properties: {
+            arm: { kind: 'enum', values: ARM_2AR },
+            mode: { kind: 'enum', values: MODE_2AR },
+            status: { kind: 'enum', values: STATUS_CODES },
+            reason_code: { kind: 'enum', values: ERROR_CODES },
+            threads: int,
+            query_count: int,
+            index_bytes: intOrNull,
+            load_ms: numOrNull,
+            baseline_rss_mb: numOrNull,
+            rss_mb: numOrNull,
+            pss_mb: numOrNull,
+            server_rss_mb: numOrNull,
+            p50_ms: numOrNull,
+            p95_ms: numOrNull,
+            p99_ms: numOrNull,
+            results_match_single: { kind: 'boolean', nullable: true },
+            needed_gb: numOrNull,
+          },
+        },
+      },
+      freshness: {
+        kind: 'array',
+        maxItems: 16,
+        item: {
+          kind: 'object',
+          properties: {
+            arm: { kind: 'enum', values: ARM_2AR },
+            status: { kind: 'enum', values: STATUS_CODES },
+            reason_code: { kind: 'enum', values: ERROR_CODES },
+            mechanism: { kind: 'enum', values: MECHANISM_2AR },
+            seen_without_reopen: { kind: 'boolean', nullable: true },
+            trials: int,
+            readers: int,
+            missed: int,
+            fresh_p50_ms: numOrNull,
+            fresh_p95_ms: numOrNull,
+            fresh_max_ms: numOrNull,
+            scan_p50_ms: numOrNull,
+          },
+        },
+      },
+      answers: {
+        kind: 'array',
+        maxItems: 16,
+        item: {
+          kind: 'object',
+          properties: {
+            arm: { kind: 'enum', values: ARM_2AR },
+            one_copy_serves_four: { kind: 'boolean', nullable: true },
+            fresh_without_reopen: { kind: 'boolean', nullable: true },
+          },
         },
       },
     },

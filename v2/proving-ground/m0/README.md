@@ -54,6 +54,7 @@ No pass-mark threshold from the decision guides exists anywhere in test code (Ru
 - `M0_1B_DURATION_SEC` — per-arm duration for Test 1b (default `7200` = 2 hours)
 - `M0_2A_QUERIES` — query count for Test 2a (default `200`)
 - `M0_2A_SCALES` (`1x`, `3x` or `1x,3x`, default both) and `M0_2A_ARMS` (`inproc` = engine_* and sqlite_vec, `pg`, or `all`) — which part of Test 2a runs; Postgres arms always run last. Before each arm Test 2a estimates its memory need and records `does_not_fit` with `needed_gb` instead of running it when it exceeds available RAM minus `M0_2A_MEM_MARGIN_GB` (default `1.5`); typed arrays are chunked below 2^31 elements (`M0_2A_CHUNK_ELEMS` only shrinks chunks, for proving)
+- `M0_2AR_COUNT`, `M0_2AR_QUERIES`, `M0_2AR_READERS`, `M0_2AR_TRIALS`, `M0_2AR_ARMS` (`all` or a list of `inproc`, `sqlite`, `pg`) — Test `2a-readers` (defaults `1212007` made-up 768-d vectors, `200` queries, `4` reader threads, `10` freshness trials): whether one vector copy serves four Bun reader threads (shared buffer, mmap, sqlite-vec and Postgres connections) against four private copies, and how fast a reader sees an appended vector without reopening
 - `M0_PG_URL` — optional Postgres 17 + `pgvector` connection URL for Tests 2a and 2b
 - `M0_2B_ITEMS`, `M0_2B_NAMES_ONLY`, `M0_2B_CHUNKS`, `M0_2B_READER_HOLD_SEC` — Test 2b scale (defaults `1530000`, `533000` names-only items with no text or chunks, `1380000`, `60`)
 - `M0_RERANKER_GGUF`, `M0_LLAMA_SERVER_BIN`, `M0_7_SYNTHETIC` — Test 7 `Qwen3-Reranker-0.6B` model/server paths & made-up mode for `test-mac`

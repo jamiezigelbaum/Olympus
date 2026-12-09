@@ -32,7 +32,7 @@ if [[ -z "$synth" ]]; then
   btrfs subvolume delete "$data" >/dev/null 2>&1
   btrfs subvolume snapshot "$P/data/v1-master" "$data" >/dev/null || { echo "$t: snapshot failed"; exit 1; }
 fi
-pg=0; if [[ "$t" == 2a || "$t" == 2b ]]; then start_pg && pg=1; fi
+pg=0; if [[ "$t" == 2a || "$t" == 2a-readers || "$t" == 2b ]]; then start_pg && pg=1; fi
 start=$(date +%s)
 systemd-run --wait --pipe --quiet --uid=proving --gid=proving \
   -p PrivateNetwork=yes -p UMask=0077 -p WorkingDirectory=$P \
