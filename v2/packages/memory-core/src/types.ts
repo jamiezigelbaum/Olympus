@@ -330,7 +330,7 @@ export interface Identity {
   readonly display_name: string | null;
   readonly name_source: IdentityNameSource;
   readonly is_shared: boolean;
-  readonly link_reason: string;
+  readonly link_reason: LinkReasonCode;
   readonly source: string;
   readonly created_at: number;
   readonly updated_at: number;
@@ -357,9 +357,10 @@ export type ItemStatus = 'live' | 'superseded' | 'deleted';
 /**
  * The store holds nobody's words outside an item's content (L0 Amendment 42, ruling C). Three columns
  * hold a code from a closed list, each written once here. The store refuses a value that is not an own
- * key of its list, before anything is written. The queue, their one writer, maps what it was handed to
- * a code and drops the string: not stored, not logged, not returned. Each list's last member is
- * "anything else". A code added later is a one-line amendment.
+ * key of its list, before anything is written. The queue, their one writer at run time, maps what it
+ * was handed to a code and drops the string: not stored, not logged, not returned. The migrator's
+ * writer also writes `extract_error`, mapped from what v1 stored, never carried. Each list's last
+ * member is "anything else". A code added later is a one-line amendment.
  */
 export const EXTRACT_ERROR_CODES = {
   no_file: 'the item names no file to read',
@@ -397,6 +398,19 @@ export const ACCOUNT_ERROR_CODES = {
   transient: 'anything else',
 } as const;
 export type AccountErrorCode = keyof typeof ACCOUNT_ERROR_CODES;
+
+/**
+ * Why an identity links its person (L0 Amendment 42, `rulings-1537.md` section 10). Closed. The people
+ * code builds `shared_<kind>` only from a strong kind, otherwise `explicit_link` or `self`. The store
+ * refuses a value outside the list.
+ */
+export const LINK_REASON_CODES = {
+  self: 'the identity stands for its own person',
+  shared_email: 'the same email was seen',
+  shared_phone: 'the same phone number was seen',
+  explicit_link: 'the source says this identity is a stable id of the sender',
+} as const;
+export type LinkReasonCode = keyof typeof LINK_REASON_CODES;
 export type TierSource = 'pending' | 'owner_rule' | 'judge' | 'manual' | 'secret_screen';
 export type ExtractStatus = 'pending' | 'ready' | 'failed' | 'skipped';
 

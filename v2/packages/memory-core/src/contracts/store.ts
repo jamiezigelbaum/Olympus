@@ -3,6 +3,7 @@
 
 import type { Limits } from '../limits.ts';
 import type {
+  LinkReasonCode,
   Account,
   AccountStatus,
   Change,
@@ -437,7 +438,11 @@ export interface Store {
    */
   upsertIdentity(input: UpsertIdentityInput): Promise<Identity>;
   findIdentity(key: IdentityKey): Promise<Identity | null>;
-  joinPeople(fromPersonId: string, intoPersonId: string, reason: string): Promise<JoinPeopleResult>;
+  joinPeople(
+    fromPersonId: string,
+    intoPersonId: string,
+    reason: LinkReasonCode,
+  ): Promise<JoinPeopleResult>;
   /**
    * A person with more than `TOTAL_MATCHING_CAP` identities is refused with a `RangeError` naming
    * the limit, never cut (L0 Amendment 31). The same holds for `listPeopleExclusions`.

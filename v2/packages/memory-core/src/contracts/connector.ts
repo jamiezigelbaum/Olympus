@@ -140,6 +140,11 @@ export interface NormalizedSenderIdentity {
   readonly display_name?: string | null;
   readonly name_source: IdentityNameSource;
   readonly is_shared?: boolean;
+  /**
+   * Present and not blank: the source says this identity is a stable id of the sender. The spine's
+   * validation replaces a present reason with `explicit_link`, so the connector's or a client's words
+   * stop there: not stored, not logged, not returned (L0 Amendment 42).
+   */
   readonly link_reason?: string;
 }
 
