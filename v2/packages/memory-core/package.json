@@ -17,7 +17,6 @@
     "./conformance": "./conformance/index.ts",
     "./conformance/store": "./conformance/store.ts",
     "./conformance/secret-screen": "./conformance/secret-screen.ts",
-    "./conformance/vector-index": "./conformance/vector-index.ts",
     "./conformance/model-provider": "./conformance/model-provider.ts",
     "./conformance/connector": "./conformance/connector.ts",
     "./conformance/extractor": "./conformance/extractor.ts",
