@@ -157,26 +157,39 @@ function wrapDatabase(
     };
   };
 
+  const abortTransaction = (): void => {
+    try {
+      raw.exec('ROLLBACK');
+    } catch {
+      // Rollback failure after an earlier error should not mask the original error.
+    }
+    txDepth = 0;
+  };
+
   const transaction =
     <T>(fn: () => T): (() => T) =>
     () => {
       const outer = txDepth === 0;
       const sp = `sp_${txDepth}`;
-      txDepth += 1;
       raw.exec(outer ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${sp}`);
+      txDepth += 1;
       try {
         const res = fn();
         raw.exec(outer ? 'COMMIT' : `RELEASE SAVEPOINT ${sp}`);
+        txDepth = outer ? 0 : txDepth - 1;
         return res;
       } catch (err) {
-        try {
-          raw.exec(outer ? 'ROLLBACK' : `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
-        } catch {
-          // Rollback failure after an earlier error should not mask the original error.
+        if (outer) {
+          abortTransaction();
+        } else {
+          try {
+            raw.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+            txDepth -= 1;
+          } catch {
+            abortTransaction();
+          }
         }
         throw err;
-      } finally {
-        txDepth -= 1;
       }
     };
 
