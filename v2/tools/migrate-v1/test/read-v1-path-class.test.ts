@@ -1,7 +1,8 @@
 import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { expect, test, withTempDir } from '../../../testkit.ts';
-import { readV1DataRoot, type ReadV1Options } from '../src/read/index.ts';
+import { createV1Reader, type ReadV1Options } from '../src/read/index.ts';
 
 const LOCAL_RULE = { id: 'v1-rule', tier: 'secure', match: { pathPrefix: '/synthetic/v1' } };
 const SIBLING_RULE = { id: 'sibling-rule', tier: 'secure', match: { pathPrefix: '/synthetic/v2' } };
@@ -11,14 +12,24 @@ for (const escape of ['symlink', '..'] as const) {
     withTempDir('olympus-l8-path-class-', (dir) => {
       const root = join(dir, 'v1-data');
       const sibling = join(dir, 'v2-data');
+      const workDir = join(dir, 'reader-work');
       mkdirSync(root);
       mkdirSync(sibling);
+      mkdirSync(workDir, { mode: 0o700 });
+
+      const readRoot = (options?: ReadV1Options) =>
+        createV1Reader({
+          limits: DEFAULT_LIMITS,
+          v1Roots: [root],
+          workDir,
+          v2DataDir: sibling,
+        }).readDataRoot(root, options);
 
       const normalPath = join(root, 'tier-rules.json');
       writeFileSync(normalPath, JSON.stringify({ rules: [LOCAL_RULE] }));
       const plantedPath = join(sibling, 'tier-rules.json');
       writeFileSync(plantedPath, JSON.stringify({ rules: [SIBLING_RULE] }));
-      expect(readV1DataRoot(root).ownerRules.map(({ id }) => id)).toEqual([LOCAL_RULE.id]);
+      expect(readRoot().ownerRules.map(({ id }) => id)).toEqual([LOCAL_RULE.id]);
 
       const opened: string[] = [];
       const options: ReadV1Options = {
@@ -33,7 +44,7 @@ for (const escape of ['symlink', '..'] as const) {
 
       let rules: readonly { readonly id: string }[] = [];
       try {
-        rules = readV1DataRoot(root, options).ownerRules;
+        rules = readRoot(options).ownerRules;
       } catch {
         // Rejecting the candidate or aborting the migration are both safe.
       }

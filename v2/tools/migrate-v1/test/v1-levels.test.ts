@@ -14,13 +14,13 @@ import {
   V1_TRUST_DOMAIN_MAP,
   V1_TRUST_TIER_MAP,
   V1_WINDOW_VERDICT_MAP,
-  buildV1JoinKey,
-  countV1ExcerptWindows,
   resolveV1ItemLevel,
   type V1LevelPlaceId,
   type V1LevelRecord,
   type V1RecordAbout,
-} from '../src/read/index.ts';
+} from '../src/read/v1-levels.ts';
+import { countV1ExcerptWindows } from '../src/read/v1-records.ts';
+import { buildV1JoinKey } from '../src/read/v1-sidecars.ts';
 
 function makeRng(seed: number): () => number {
   let state = seed >>> 0;

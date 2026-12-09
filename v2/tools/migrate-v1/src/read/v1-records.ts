@@ -102,13 +102,14 @@ export interface CollectLevelInput {
   readonly primarySubj: string | null;
   readonly rawBody: string;
   readonly windowsByCopy: ReadonlyMap<string, Map<number, string[]>>;
-  readonly mediaVerdicts: ReadonlyMap<string, string[]>;
   readonly matchedRules: readonly MigratedOwnerRule[];
+  readonly onRecordRead?: (place: V1LevelPlaceId) => void;
 }
 
 export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
   const recs: V1LevelRecord[] = [];
   const add = (place: V1LevelPlaceId, claim: Level, about: V1RecordAbout, complete: boolean) => {
+    p.onRecordRead?.(place);
     recs.push({ place, claim, about, complete });
   };
   const mapAdd = (
@@ -190,12 +191,11 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
     const about: V1RecordAbout = c.active ? 'current_body' : 'older_copy';
     for (const ch of c.chunks) {
       if (!ch.media_sha256) continue;
-      const mv = p.mediaVerdicts.get(ch.media_sha256);
-      if (!mv?.length) {
+      if (ch.media_verdicts.length === 0) {
         add('media_judgment', LEVEL_SECURE, about, false);
         continue;
       }
-      for (const verdict of mv) {
+      for (const verdict of ch.media_verdicts) {
         const m = V1_LEVEL_PLACE_BY_ID.media_judgment.mapRaw(verdict);
         add('media_judgment', m.claim, about, c.active && m.known && m.claim >= LEVEL_SECURE);
       }

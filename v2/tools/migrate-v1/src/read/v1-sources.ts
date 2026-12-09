@@ -4,12 +4,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ConversationKind, GroupingKind, MediaKind } from '@olympus/memory-core';
 import { V1_LEGACY_WHATSAPP_SOURCE_ID } from './v1-levels.ts';
-import {
-  resolveV1PathInRoots,
-  resolveV1Roots,
-  withV1AllowedRoots,
-  type V1ResolvedRoots,
-} from './v1-sql.ts';
+import { resolveV1PathInRoots, type V1ReadContext, type V1ResolvedRoots } from './v1-sql.ts';
 
 export type V1TrustDomainName = 'public_safe' | 'internal' | 'secure_local';
 
@@ -37,6 +32,7 @@ export interface V1TierSet {
 }
 
 const ALL_DOMAINS: readonly V1TrustDomainName[] = ['secure_local', 'internal', 'public_safe'];
+const FILE_SOURCE_IDS = new Set(['local.files', 'dropbox.files', 'google_drive.docs']);
 const SOURCE_ROWS: readonly [
   string,
   string,
@@ -72,6 +68,7 @@ export const V1_SOURCE_TABLE: readonly V1SourceSpec[] = Object.freeze(
 
 const SPEC_BY_V1_ID = new Map(V1_SOURCE_TABLE.map((s) => [s.v1SourceId, s]));
 export const findV1SourceSpec = (id: string): V1SourceSpec | undefined => SPEC_BY_V1_ID.get(id);
+export const isV1FileSource = (v1SourceId: string): boolean => FILE_SOURCE_IDS.has(v1SourceId);
 
 const LEGACY_FILES: readonly [string, string, V1TrustDomainName][] = [
   ['gmail-connector-store.sqlite', 'gmail.email', 'internal'],
@@ -116,135 +113,133 @@ function parseStoreFile(file: string): { family: string | null; domain: V1TrustD
       : null;
 }
 
-const safeDir = (p: string): string | null => {
-  if (!existsSync(p)) return null;
-  const r = resolveV1PathInRoots(p);
-  return statSync(r).isDirectory() ? r : null;
-};
-const safeFile = (p: string): string | null => (existsSync(p) ? resolveV1PathInRoots(p) : null);
-
 export function discoverV1TierSets(
-  dataDirOrRoots: string | V1ResolvedRoots,
+  resolved: V1ResolvedRoots,
+  ctx: V1ReadContext,
   options: { readonly whatsappStateDir?: string } = {},
 ): V1TierSet[] {
-  const resolved =
-    typeof dataDirOrRoots === 'string' ? resolveV1Roots(dataDirOrRoots) : dataDirOrRoots;
   const dataDir = resolved.primaryRoot;
-  return withV1AllowedRoots(resolved.roots, () => {
-    const byKey = new Map<
-      string,
-      {
-        spec: V1SourceSpec;
-        slot: string;
-        family: string | null;
-        storesDir: string | null;
-        stores: Partial<Record<V1TrustDomainName, string>>;
-        reconcileDbPath: string | null;
+  const safeDir = (p: string): string | null => {
+    if (!existsSync(p)) return null;
+    const r = resolveV1PathInRoots(p, ctx.roots);
+    return statSync(r).isDirectory() ? r : null;
+  };
+  const safeFile = (p: string): string | null =>
+    existsSync(p) ? resolveV1PathInRoots(p, ctx.roots) : null;
+
+  const byKey = new Map<
+    string,
+    {
+      spec: V1SourceSpec;
+      slot: string;
+      family: string | null;
+      storesDir: string | null;
+      stores: Partial<Record<V1TrustDomainName, string>>;
+      reconcileDbPath: string | null;
+    }
+  >();
+  const add = (
+    spec: V1SourceSpec,
+    slot: string,
+    family: string | null,
+    domain: V1TrustDomainName,
+    dbPath: string,
+    reconcileDbPath: string | null = null,
+    storesDir: string | null = null,
+  ) => {
+    const k = `${spec.v1SourceId}\0${slot}\0${family ?? ''}`;
+    const cur = byKey.get(k) ?? { spec, slot, family, storesDir, stores: {}, reconcileDbPath };
+    if (!cur.stores[domain]) cur.stores[domain] = dbPath;
+    byKey.set(k, cur);
+  };
+
+  const sourcesDir = safeDir(join(dataDir, 'sources'));
+  if (sourcesDir) {
+    for (const srcDir of readdirSync(sourcesDir).sort()) {
+      const spec = findV1SourceSpec(srcDir);
+      const srcPath = spec ? safeDir(join(sourcesDir, srcDir)) : null;
+      if (!spec || !srcPath) continue;
+      for (const slot of readdirSync(srcPath).sort()) {
+        const storesDir = safeDir(join(srcPath, slot, 'stores'));
+        if (!storesDir) continue;
+        const recPath = safeFile(join(srcPath, slot, 'raw', 'x-reconcile.sqlite'));
+        for (const file of readdirSync(storesDir).sort()) {
+          const parsed = parseStoreFile(file);
+          const realStore = parsed ? safeFile(join(storesDir, file)) : null;
+          if (parsed && realStore)
+            add(spec, slot, parsed.family, parsed.domain, realStore, recPath, storesDir);
+        }
       }
-    >();
-    const add = (
-      spec: V1SourceSpec,
-      slot: string,
-      family: string | null,
-      domain: V1TrustDomainName,
-      dbPath: string,
-      reconcileDbPath: string | null = null,
-      storesDir: string | null = null,
-    ) => {
-      const k = `${spec.v1SourceId}\0${slot}\0${family ?? ''}`;
-      const cur = byKey.get(k) ?? { spec, slot, family, storesDir, stores: {}, reconcileDbPath };
-      if (!cur.stores[domain]) cur.stores[domain] = dbPath;
-      byKey.set(k, cur);
+    }
+  }
+
+  for (const [file, id, domain] of LEGACY_FILES) {
+    const spec = findV1SourceSpec(id);
+    const full = spec ? safeFile(join(dataDir, file)) : null;
+    if (spec && full) add(spec, 'legacy', null, domain, full);
+  }
+
+  const archiveSpec = findV1SourceSpec('archive.imports');
+  const realDataDir = safeDir(dataDir);
+  if (archiveSpec && realDataDir) {
+    for (const file of readdirSync(realDataDir).sort()) {
+      const m = LEGACY_ARCHIVE_RE.exec(file);
+      const full = m ? safeFile(join(realDataDir, file)) : null;
+      if (m && full) {
+        const dom: V1TrustDomainName =
+          m[2] === 'internal' ? 'internal' : m[2] === 'public' ? 'public_safe' : 'secure_local';
+        add(archiveSpec, 'legacy', m[1]!, dom, full);
+      }
+    }
+  }
+
+  const waSpec = findV1SourceSpec(V1_LEGACY_WHATSAPP_SOURCE_ID);
+  if (waSpec) {
+    const waDirs = [
+      dataDir,
+      join(dataDir, 'whatsapp-live'),
+      ...(options.whatsappStateDir ? [options.whatsappStateDir] : []),
+      ...resolved.whatsappLegacyDirs,
+    ];
+    for (const dir of waDirs) {
+      for (const [file, dom] of LEGACY_WA) {
+        const full = safeFile(join(dir, file));
+        if (full) add(waSpec, 'legacy', null, dom, full);
+      }
+    }
+  }
+
+  return [...byKey.values()].map((e) => {
+    const sidecars = (suffix: string): string[] => {
+      const seen = new Set<string>();
+      for (const d of ALL_DOMAINS) {
+        const a = e.stores[d]
+          ? safeFile(`${e.stores[d]!.replace(/\.sqlite$/, '')}${suffix}`)
+          : null;
+        if (a) seen.add(a);
+        const b = e.storesDir
+          ? safeFile(join(e.storesDir, `${e.family ? `${e.family}.` : ''}${d}${suffix}`))
+          : null;
+        if (b) seen.add(b);
+      }
+      return [...seen];
     };
-
-    const sourcesDir = safeDir(join(dataDir, 'sources'));
-    if (sourcesDir) {
-      for (const srcDir of readdirSync(sourcesDir).sort()) {
-        const spec = findV1SourceSpec(srcDir);
-        const srcPath = spec ? safeDir(join(sourcesDir, srcDir)) : null;
-        if (!spec || !srcPath) continue;
-        for (const slot of readdirSync(srcPath).sort()) {
-          const storesDir = safeDir(join(srcPath, slot, 'stores'));
-          if (!storesDir) continue;
-          const recPath = safeFile(join(srcPath, slot, 'raw', 'x-reconcile.sqlite'));
-          for (const file of readdirSync(storesDir).sort()) {
-            const parsed = parseStoreFile(file);
-            const realStore = parsed ? safeFile(join(storesDir, file)) : null;
-            if (parsed && realStore)
-              add(spec, slot, parsed.family, parsed.domain, realStore, recPath, storesDir);
-          }
-        }
-      }
-    }
-
-    for (const [file, id, domain] of LEGACY_FILES) {
-      const spec = findV1SourceSpec(id);
-      const full = spec ? safeFile(join(dataDir, file)) : null;
-      if (spec && full) add(spec, 'legacy', null, domain, full);
-    }
-
-    const archiveSpec = findV1SourceSpec('archive.imports');
-    const realDataDir = safeDir(dataDir);
-    if (archiveSpec && realDataDir) {
-      for (const file of readdirSync(realDataDir).sort()) {
-        const m = LEGACY_ARCHIVE_RE.exec(file);
-        const full = m ? safeFile(join(realDataDir, file)) : null;
-        if (m && full) {
-          const dom: V1TrustDomainName =
-            m[2] === 'internal' ? 'internal' : m[2] === 'public' ? 'public_safe' : 'secure_local';
-          add(archiveSpec, 'legacy', m[1]!, dom, full);
-        }
-      }
-    }
-
-    const waSpec = findV1SourceSpec(V1_LEGACY_WHATSAPP_SOURCE_ID);
-    if (waSpec) {
-      const waDirs = [
-        dataDir,
-        join(dataDir, 'whatsapp-live'),
-        ...(options.whatsappStateDir ? [options.whatsappStateDir] : []),
-        ...resolved.whatsappLegacyDirs,
-      ];
-      for (const dir of waDirs) {
-        for (const [file, dom] of LEGACY_WA) {
-          const full = safeFile(join(dir, file));
-          if (full) add(waSpec, 'legacy', null, dom, full);
-        }
-      }
-    }
-
-    return [...byKey.values()].map((e) => {
-      const sidecars = (suffix: string): string[] => {
-        const seen = new Set<string>();
-        for (const d of ALL_DOMAINS) {
-          const a = e.stores[d]
-            ? safeFile(`${e.stores[d]!.replace(/\.sqlite$/, '')}${suffix}`)
-            : null;
-          if (a) seen.add(a);
-          const b = e.storesDir
-            ? safeFile(join(e.storesDir, `${e.family ? `${e.family}.` : ''}${d}${suffix}`))
-            : null;
-          if (b) seen.add(b);
-        }
-        return [...seen];
-      };
-      const ledgerPaths = sidecars('.tier-ledger.sqlite');
-      const snifferPaths = sidecars('.tier-sniffer.sqlite');
-      const secretLocationsPaths = sidecars('.secret-locations.sqlite');
-      return {
-        spec: e.spec,
-        slot: e.slot,
-        family: e.family,
-        stores: e.stores,
-        ledgerPath: ledgerPaths[0] ?? null,
-        snifferPath: snifferPaths[0] ?? null,
-        secretLocationsPath: secretLocationsPaths[0] ?? null,
-        ledgerPaths,
-        snifferPaths,
-        secretLocationsPaths,
-        reconcileDbPath: e.reconcileDbPath,
-      };
-    });
+    const ledgerPaths = sidecars('.tier-ledger.sqlite');
+    const snifferPaths = sidecars('.tier-sniffer.sqlite');
+    const secretLocationsPaths = sidecars('.secret-locations.sqlite');
+    return {
+      spec: e.spec,
+      slot: e.slot,
+      family: e.family,
+      stores: e.stores,
+      ledgerPath: ledgerPaths[0] ?? null,
+      snifferPath: snifferPaths[0] ?? null,
+      secretLocationsPath: secretLocationsPaths[0] ?? null,
+      ledgerPaths,
+      snifferPaths,
+      secretLocationsPaths,
+      reconcileDbPath: e.reconcileDbPath,
+    };
   });
 }
 

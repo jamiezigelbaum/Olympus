@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import {
   copyFileSync,
   mkdirSync,
@@ -9,46 +8,54 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_LIMITS,
   LEVEL_PRIVATE,
   LEVEL_SECRET,
   LEVEL_SECURE,
   type Level,
   type UpsertOwnerRuleInput,
 } from '@olympus/memory-core';
-import { afterAll, beforeAll, expect, fail, makeTempDir, test } from '../../../testkit.ts';
-import { readV1DataRoot, V1_LEDGER_TIER_MAP, type V1DataRootSnapshot } from '../src/read/index.ts';
+import { SeededRng } from '../../../proving-ground/archive/util.ts';
+import { V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
+import { writeV1DataRoot } from '../../../proving-ground/archive/v1-writer.ts';
+import { buildCanaries } from '../../../proving-ground/archive/world.ts';
+import { afterAll, expect, fail, makeTempDir, test } from '../../../testkit.ts';
+import { createV1Reader, type ReadV1Options, type V1DataRootSnapshot } from '../src/read/index.ts';
 
 const LOCAL_SOURCE = 'local.files';
 const RULE_TARGET = 'files/scanned-receipt-2026.pdf';
-const GENERATE_ARCHIVE = fileURLToPath(
-  new URL('../../../proving-ground/archive/generate.ts', import.meta.url),
-);
+const LEGACY_BY_LEVEL: Readonly<Record<Level, string>> = {
+  [LEVEL_PRIVATE]: V1_TIERS.low,
+  [LEVEL_SECURE]: V1_TIERS.mid,
+  20: V1_TIERS.mid,
+  [LEVEL_SECRET]: V1_TIERS.secret,
+};
 
-let temp: Awaited<ReturnType<typeof makeTempDir>>;
-let archive: string;
-
-beforeAll(async () => {
-  temp = await makeTempDir('olympus-l8-stepback-');
-  execFileSync(process.execPath, [
-    GENERATE_ARCHIVE,
-    '--seed',
-    '42',
-    '--scale',
-    'small',
-    '--out',
-    temp.dir,
-  ]);
-  archive = join(temp.dir, 'v1-data');
-});
+const temp = await makeTempDir('olympus-l8-stepback-');
+const initRng = new SeededRng(42);
+const initCanaries = buildCanaries(initRng);
+const archive = join(temp.dir, 'v1-data');
+writeV1DataRoot({ v1Root: archive, rng: initRng, scale: 'small', canaries: initCanaries });
+const workDir = join(temp.dir, 'reader-work');
+mkdirSync(workDir, { mode: 0o700 });
 
 afterAll(async () => {
-  await temp?.cleanup();
+  await temp.cleanup();
 });
 
+function readRoot(root: string, options: ReadV1Options = {}): V1DataRootSnapshot {
+  const reader = createV1Reader({
+    limits: DEFAULT_LIMITS,
+    v1Roots: [root],
+    workDir,
+    ...(options.v2DataDir ? { v2DataDir: options.v2DataDir } : {}),
+  });
+  return reader.readDataRoot(root, options);
+}
+
 function readLocal(root: string) {
-  return readV1DataRoot(root, { v1Sources: [LOCAL_SOURCE] });
+  return readRoot(root, { v1Sources: [LOCAL_SOURCE] });
 }
 
 function localItem(snapshot: V1DataRootSnapshot, id: string) {
@@ -63,10 +70,7 @@ function localItem(snapshot: V1DataRootSnapshot, id: string) {
 function withPathRule(target: string, tier: Level, run: () => void) {
   const file = join(archive, 'olympus-config', 'tier-rules.json');
   const savedRules = readFileSync(file);
-  const legacyTier = Object.keys(V1_LEDGER_TIER_MAP).find(
-    (key) => V1_LEDGER_TIER_MAP[key] === tier,
-  );
-  if (!legacyTier) fail(`No v1 encoding for level ${tier}`);
+  const legacyTier = LEGACY_BY_LEVEL[tier];
   try {
     writeFileSync(
       file,
@@ -166,7 +170,7 @@ test('Wall 3: a caller root symlink is pinned before the first open', () => {
   expect(localItem(readLocal(link), 'lf-scan-pdf')).toEqual(expected);
 
   const opened: string[] = [];
-  const snapshot = readV1DataRoot(link, {
+  const snapshot = readRoot(link, {
     v1Sources: [LOCAL_SOURCE],
     onReadPath(path) {
       opened.push(path);
@@ -199,8 +203,8 @@ test('Wall 3: reports both the real caller root and real discovered roots', () =
   const link = join(home, 'named-install');
   symlinkSync(root, link, 'dir');
 
-  const discovered: RootReport = readV1DataRoot(root) as V1DataRootSnapshot & RootReport;
-  const named: RootReport = readV1DataRoot(link) as V1DataRootSnapshot & RootReport;
+  const discovered: RootReport = readRoot(root) as V1DataRootSnapshot & RootReport;
+  const named: RootReport = readRoot(link) as V1DataRootSnapshot & RootReport;
   expect(discovered.roots?.slice().sort()).toEqual(
     [realpathSync(root), realpathSync(config)].sort(),
   );
@@ -215,7 +219,7 @@ test('Wall 3: an automatically discovered config symlink is skipped and reported
   mkdirSync(root, { recursive: true });
   symlinkSync(join(archive, 'olympus-config'), discovered, 'dir');
   const opened: string[] = [];
-  const snapshot = readV1DataRoot(root, {
+  const snapshot = readRoot(root, {
     onReadPath: (path) => opened.push(path),
   }) as V1DataRootSnapshot & RootReport;
   expect(opened).toEqual([]);
@@ -251,7 +255,7 @@ for (const relation of [
     const opened: string[] = [];
     let message: string | undefined;
     try {
-      const snapshot = readV1DataRoot(discoversRoots ? v1 : alias, {
+      const snapshot = readRoot(discoversRoots ? v1 : alias, {
         onReadPath: (path) => opened.push(path),
       });
       [...snapshot.batches()];
