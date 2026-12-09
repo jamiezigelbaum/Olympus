@@ -16,6 +16,7 @@ import {
   type UpsertItemInput,
   type VerbOutcome,
   type Verbs,
+  type VerbsDeps,
 } from '../../../../memory-core/src/index.ts';
 import type {
   EnginePolicy,
@@ -133,19 +134,22 @@ interface Options {
   readonly settings?: ManageExecutor;
   readonly answerText?: string;
   readonly wrapVerbs?: (verbs: Verbs) => Verbs;
+  readonly requireRealVerbs?: boolean;
+  readonly freshness?: VerbsDeps['freshness'];
 }
 
 import { openLaneStore } from '../harness/open-store.ts';
 import { createLocalFallbackVerbs } from '../harness/store-backed-verbs.ts';
 
-async function loadCreateVerbs(): Promise<CreateVerbs> {
+async function loadCreateVerbs(requireRealVerbs: boolean): Promise<CreateVerbs> {
   try {
     const verbsModule: { createVerbs: CreateVerbs } = await import(
       // @ts-ignore L10 supplies this module.
       '../../../../memory-core/src/verbs/index.ts'
     );
     return verbsModule.createVerbs;
-  } catch {
+  } catch (error) {
+    if (requireRealVerbs) throw error;
     return createLocalFallbackVerbs;
   }
 }
@@ -174,7 +178,7 @@ async function withStoreAt(
 export async function withGate(options: Options, run: (fixture: Fixture) => Promise<void>) {
   // The composition entry may be adapted here when L12 wires up the frozen GateModule.
   const gateModule: GateModule = await import('../../../src/gate/index.ts');
-  const createVerbs = await loadCreateVerbs();
+  const createVerbs = await loadCreateVerbs(options.requireRealVerbs === true);
   const runWithStore =
     options.dataDir === undefined ? withStore : withStoreAt.bind(null, options.dataDir);
   await runWithStore(async (store, dataDir) => {
@@ -188,6 +192,7 @@ export async function withGate(options: Options, run: (fixture: Fixture) => Prom
     const verbs = createVerbs({
       store,
       models: recordingRouter(modelInputs, options.answerText),
+      freshness: options.freshness,
       limits,
     });
     const engine = {
