@@ -17,7 +17,6 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import type {
   AnswerInput,
-  ApprovalPromptRef,
   ConnectorRegistryView,
   ListInput,
   ReadInput,
@@ -101,6 +100,13 @@ function formatVerbatimRead(
   }
 
   for (const item of res.items) {
+    const isLinkOnly =
+      item.omitted_reason === 'truncated_to_link' ||
+      (item.verbatim && item.text === null && Boolean(item.exact_text_url));
+    if (!isLinkOnly && !(item.verbatim && item.text !== null)) {
+      blocks.push({ type: 'text', text: JSON.stringify(item) });
+      continue;
+    }
     const label = item.title ? `${item.item_id} (${item.title})` : item.item_id;
     const attachments = item.attachments
       .map((a) => `${a.item_id}:${a.title ?? a.media_kind}`)
@@ -116,27 +122,22 @@ function formatVerbatimRead(
       .join(', ');
     const metaSuffix = meta ? `, ${meta}` : '';
 
-    if (
-      item.omitted_reason === 'truncated_to_link' ||
-      (item.verbatim && item.text === null && item.exact_text_url)
-    ) {
+    if (isLinkOnly) {
       const capText = verbatimMaxChars !== null ? `, exceeds ${verbatimMaxChars} chars` : '';
       const linkText = item.exact_text_url ?? '(unavailable)';
       blocks.push({
         type: 'text',
         text: `Item ${label} (${item.total_chars} chars${capText}${metaSuffix}). Exact text link: ${linkText}`,
       });
-    } else if (item.verbatim && item.text !== null) {
+    } else {
       const link = item.exact_text_url ? ` Exact text link: ${item.exact_text_url}` : '';
       blocks.push({
         type: 'text',
         text:
-          `Verbatim text (${item.text.length} chars, item ${label}${metaSuffix}). ` +
+          `Verbatim text (${item.text!.length} chars, item ${label}${metaSuffix}). ` +
           `Show the following text unchanged.${link}`,
       });
-      blocks.push({ type: 'text', text: item.text });
-    } else {
-      blocks.push({ type: 'text', text: JSON.stringify(item) });
+      blocks.push({ type: 'text', text: item.text! });
     }
   }
 
@@ -157,13 +158,12 @@ function formatOutcome(
   outcome: VerbOutcome<unknown>,
   verbatimMaxChars: number | null,
 ): McpToolCallResult {
-  if (outcome.status === 'running') {
+  if (route === ENGINE_V1_ROUTES.manage || outcome.status === 'running') {
     return textResult(JSON.stringify(outcome));
   }
   const ref = (outcome as { readonly approval_required?: unknown }).approval_required;
   if (isRecord(ref) && typeof ref.summary === 'string') {
-    const prompt = ref as unknown as ApprovalPromptRef;
-    return textResult(prompt.summary.trim() || FALLBACK_APPROVAL);
+    return textResult(ref.summary.trim() || FALLBACK_APPROVAL);
   }
   if (route === ENGINE_V1_ROUTES.verbRead) {
     const readOutcome = outcome as ReadResult & { readonly status: 'done' };
@@ -189,85 +189,66 @@ function formatOutcome(
   return textResult(JSON.stringify(outcome));
 }
 
-export function createMcpSurfaceClient(
+export const createMcpSurfaceClient = (
   options: Omit<EngineSurfaceClientOptions, 'surfaceKind'> = {},
-): EngineSurfaceClient {
-  return createEngineSurfaceClient({ ...options, surfaceKind: 'mcp' });
-}
+): EngineSurfaceClient => createEngineSurfaceClient({ ...options, surfaceKind: 'mcp' });
 
 export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
   const sessionId = config.sessionId ?? `mcp_${randomUUID()}`;
   const server = new Server(
-    {
-      name: config.serverName ?? 'olympus',
-      version: config.serverVersion ?? '2.0.0-alpha.0',
-    },
+    { name: config.serverName ?? 'olympus', version: config.serverVersion ?? '2.0.0-alpha.0' },
     { capabilities: { tools: { listChanged: false } } },
   );
 
   let cachedTools: readonly OlympusToolDefinition[] | null = config.tools ?? null;
   let cachedVerbatimMaxChars: number | null = null;
 
-  async function ensureEngineState(): Promise<{
-    readonly tools: readonly OlympusToolDefinition[];
-    readonly verbatimMaxChars: number | null;
-  }> {
-    if (cachedTools !== null && cachedVerbatimMaxChars !== null) {
-      return { tools: cachedTools, verbatimMaxChars: cachedVerbatimMaxChars };
-    }
-    const status = await config.client.status();
-    cachedVerbatimMaxChars = findLimitValue(status.limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
-    if (cachedTools === null) {
-      cachedTools = createToolTable({ limits: status.limits, registry: config.registry });
-    }
-    return { tools: cachedTools, verbatimMaxChars: cachedVerbatimMaxChars };
+  async function loadLimits() {
+    const { limits } = await config.client.limits();
+    cachedVerbatimMaxChars = findLimitValue(limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
+    return limits;
   }
 
   async function listTools(): Promise<readonly OlympusToolDefinition[]> {
-    if (config.tools) {
-      return config.tools;
+    if (cachedTools === null) {
+      cachedTools = createToolTable({ limits: await loadLimits(), registry: config.registry });
     }
-    const state = await ensureEngineState();
-    return state.tools;
+    return cachedTools;
   }
 
-  const makeTurn = (): TurnFacts => ({
+  const turn: TurnFacts = {
     session_id: sessionId,
     session_kind: 'local_mcp',
     sender_is_owner: true,
     supports_direct_send: false,
     approval_channel: 'approval_page',
-  });
+  };
 
-  const dispatch: Readonly<
-    Record<
-      OlympusToolRoute,
-      (args: Record<string, unknown>, t: TurnFacts) => Promise<VerbOutcome<unknown>>
-    >
-  > = {
-    [ENGINE_V1_ROUTES.verbList]: (a, t) => config.client.list(a as unknown as ListInput, t),
-    [ENGINE_V1_ROUTES.verbRead]: (a, t) => config.client.read(a as unknown as ReadInput, t),
-    [ENGINE_V1_ROUTES.verbSearch]: (a, t) => config.client.search(a as unknown as SearchInput, t),
-    [ENGINE_V1_ROUTES.verbAnswer]: (a, t) => config.client.answer(a as unknown as AnswerInput, t),
-    [ENGINE_V1_ROUTES.manage]: (a, t) => {
-      const { call_id: rawCid, ...op } = a;
-      const cid = typeof rawCid === 'string' && rawCid.trim().length > 0 ? rawCid : undefined;
-      return config.client.manage(op as unknown as ManageOperation, t, cid);
-    },
+  const runRoute = (route: OlympusToolRoute, a: Record<string, unknown>) => {
+    if (route === ENGINE_V1_ROUTES.verbList) {
+      return config.client.list(a as unknown as ListInput, turn);
+    }
+    if (route === ENGINE_V1_ROUTES.verbRead) {
+      return config.client.read(a as unknown as ReadInput, turn);
+    }
+    if (route === ENGINE_V1_ROUTES.verbSearch) {
+      return config.client.search(a as unknown as SearchInput, turn);
+    }
+    if (route === ENGINE_V1_ROUTES.verbAnswer) {
+      return config.client.answer(a as unknown as AnswerInput, turn);
+    }
+    const { call_id: rawCid, ...op } = a;
+    const cid = typeof rawCid === 'string' && rawCid.trim().length > 0 ? rawCid : undefined;
+    return config.client.manage(op as unknown as ManageOperation, turn, cid);
   };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     try {
-      const tools = await listTools();
       return {
-        tools: tools.map(({ name, description, inputSchema }) => ({
+        tools: (await listTools()).map(({ name, description, inputSchema }) => ({
           name,
           description,
-          inputSchema: inputSchema as {
-            type: 'object';
-            properties?: Record<string, object>;
-            required?: string[];
-          },
+          inputSchema: inputSchema as { type: 'object'; properties?: Record<string, object> },
         })),
       };
     } catch (err) {
@@ -283,35 +264,23 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
     const args = isRecord(request.params.arguments) ? request.params.arguments : {};
 
     try {
-      let tools: readonly OlympusToolDefinition[];
-      let verbatimMaxChars = cachedVerbatimMaxChars;
-      if (cachedTools !== null) {
-        tools = cachedTools;
-      } else {
-        const state = await ensureEngineState();
-        tools = state.tools;
-        verbatimMaxChars = state.verbatimMaxChars;
-      }
-
-      const route = getToolDefinition(name, tools)?.route;
+      const route = getToolDefinition(name, await listTools())?.route;
       if (!route) {
         throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
       }
 
-      const outcome = await dispatch[route](args, makeTurn());
+      const outcome = await runRoute(route, args);
       if (
         route === ENGINE_V1_ROUTES.verbRead &&
         outcome.status === 'done' &&
-        verbatimMaxChars === null &&
+        cachedVerbatimMaxChars === null &&
         (outcome as unknown as ReadResult).items.some(
           (i) => i.omitted_reason === 'truncated_to_link' || (i.verbatim && i.text === null),
         )
       ) {
-        const status = await config.client.status();
-        verbatimMaxChars = findLimitValue(status.limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
-        cachedVerbatimMaxChars = verbatimMaxChars;
+        await loadLimits();
       }
-      return formatOutcome(route, outcome, verbatimMaxChars);
+      return formatOutcome(route, outcome, cachedVerbatimMaxChars);
     } catch (err) {
       if (err instanceof McpError) {
         throw err;
@@ -339,28 +308,19 @@ export async function startMcpStdioServer(
   config: McpServerConfig,
   io?: { readonly input?: Readable; readonly output?: Writable },
 ): Promise<{ readonly server: OlympusMcpServer; close(): Promise<void> }> {
-  const mcpServer = createMcpServer(config);
-  const stdio = new StdioServerTransport(io?.input, io?.output);
-  await mcpServer.connect(stdio);
-  return {
-    server: mcpServer,
-    close: () => mcpServer.close(),
-  };
+  const server = createMcpServer(config);
+  await server.connect(new StdioServerTransport(io?.input, io?.output));
+  return { server, close: () => server.close() };
 }
 
-const isMain =
+if (
   typeof process !== 'undefined' &&
   typeof process.argv[1] === 'string' &&
-  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
-  const facts = readInstallFacts(process.platform, homedir(), process.env);
-  const install = resolveSurfaceInstall({}, facts);
-  await startMcpStdioServer({
-    client: createMcpSurfaceClient({
-      dataDir: install.dataDir,
-      host: install.host,
-      port: install.port,
-    }),
-  });
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+) {
+  const install = resolveSurfaceInstall(
+    {},
+    readInstallFacts(process.platform, homedir(), process.env),
+  );
+  await startMcpStdioServer({ client: createMcpSurfaceClient(install) });
 }
