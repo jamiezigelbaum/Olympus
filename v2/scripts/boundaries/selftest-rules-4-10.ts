@@ -287,4 +287,17 @@ export const RULES_4_10_MUST_CATCH: readonly MustCatchCase[] = [
       return { rootDir: dir };
     },
   },
+  {
+    rule: 8,
+    label: 'proving ground (no src/) over its ceiling by non-test .ts lines caught (A50)',
+    setup: (dir) => {
+      for (let f = 0; f < 9; f++)
+        writeFixture(
+          dir,
+          `proving-ground/grader/part-${f}.ts`,
+          Array.from({ length: 720 }, (_, i) => `export const v${i} = true;`).join('\n') + '\n',
+        );
+      return { rootDir: dir };
+    },
+  },
 ];
