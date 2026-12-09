@@ -107,6 +107,27 @@ export function taggedPng(): Buffer {
   ]);
 }
 
+export function makeWav(samples: number, toneHz: number): Uint8Array {
+  const rate = 8000; // number-ok: synthetic unsigned PCM sample rate
+  const buf = Buffer.alloc(44 + samples); // number-ok: canonical WAV header size
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + samples, 4); // number-ok: RIFF chunk length offset
+  buf.write('WAVEfmt ', 8); // number-ok: WAVEfmt offset
+  buf.writeUInt32LE(16, 16); // number-ok: PCM fmt chunk size
+  buf.writeUInt16LE(1, 20); // number-ok: PCM audio format offset
+  buf.writeUInt16LE(1, 22); // number-ok: mono channel count offset
+  buf.writeUInt32LE(rate, 24); // number-ok: sample rate offset
+  buf.writeUInt32LE(rate, 28); // number-ok: byte rate offset
+  buf.writeUInt16LE(1, 32); // number-ok: block align offset
+  buf.writeUInt16LE(8, 34); // number-ok: bits per sample offset
+  buf.write('data', 36); // number-ok: data tag offset
+  buf.writeUInt32LE(samples, 40); // number-ok: data length offset
+  for (let i = 0; i < samples; i++) {
+    buf[44 + i] = Math.round(128 + 48 * Math.sin((2 * Math.PI * toneHz * i) / rate)); // number-ok: unsigned PCM offset and tone amplitude
+  }
+  return buf;
+}
+
 export function taggedWav(seconds: number): Buffer {
   const sourceRate = 8000; // number-ok: synthetic unsigned PCM sample rate
   const toneHz = 440; // number-ok: synthetic fixture tone

@@ -1,5 +1,5 @@
-// Wall 1 file-and-network sandbox resolution, scratch lifecycle, and child process runner.
-// Confines children to one read-only input file and one empty scratch directory, with no network.
+// Wall 1 file-and-network sandbox: one child view list, platform command builders, scratch lifecycle,
+// and the single child-spawn site for real extraction work.
 
 import { spawn, spawnSync } from 'node:child_process';
 import {
@@ -12,40 +12,56 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 
-export type SandboxBackend = 'darwin-sandbox-exec' | 'linux-bwrap' | 'linux-systemd-run' | 'custom';
+export type SandboxBackend = 'darwin-sandbox-exec' | 'linux-bwrap' | 'custom';
 
 export interface SandboxFileScope {
   readonly inputPath?: string;
   readonly scratchDir: string;
-  readonly extraReadPaths?: readonly string[];
+}
+
+export interface SandboxReadEntry {
+  readonly path: string;
+  readonly kind: 'file' | 'tree';
+  readonly category: 'input' | 'runtime';
+  readonly reason: string;
+}
+
+export interface SandboxServiceEntry {
+  readonly name: string;
+  readonly reason: string;
+}
+
+export interface SandboxChildView {
+  readonly platform: NodeJS.Platform;
+  readonly programPath: string;
+  readonly reads: readonly SandboxReadEntry[];
+  readonly scratchDir: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly machServices: readonly SandboxServiceEntry[];
 }
 
 export interface SandboxCommand {
   readonly command: string;
   readonly args: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
   readonly backend: SandboxBackend;
-  readonly cleanup?: () => void;
 }
 
-type SandboxWrapper = (
-  cmd: string,
-  args: readonly string[],
-  scope: SandboxFileScope,
-) => SandboxCommand;
+type SandboxWrapper = (view: SandboxChildView, args: readonly string[]) => SandboxCommand;
 
 export type SandboxResolution =
-  | { readonly ok: true; readonly backend: SandboxBackend; readonly wrap: SandboxWrapper }
+  | {
+      readonly ok: true;
+      readonly backend: SandboxBackend;
+      readonly platform: NodeJS.Platform;
+      readonly wrap: SandboxWrapper;
+    }
   | { readonly ok: false; readonly reason: string };
 
 export type SandboxProbe = (platform: NodeJS.Platform) => SandboxResolution;
-
-export interface SystemdBinaries {
-  readonly systemdRun?: string;
-  readonly systemctl?: string;
-}
 
 export interface SandboxedChildOptions {
   readonly sandbox: SandboxResolution;
@@ -69,29 +85,65 @@ export interface SandboxedChildResult {
   readonly error?: string;
 }
 
-const DARWIN_SYSTEM_READ =
-  '/System /usr /bin /sbin /Library /dev /private/etc /private/var/db /opt/homebrew /usr/local'.split(
-    ' ',
-  );
-const LINUX_SYSTEM_RO =
-  '/usr /bin /sbin /lib /lib64 /lib32 /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d /etc/alternatives /etc/ssl /opt'.split(
-    ' ',
-  );
-const LINUX_INACCESSIBLE = '/tmp /var/tmp /media /mnt /run/media'.split(' ');
-const DARWIN_HEADER =
-  '(version 1)\n(deny default)\n(allow process-exec)\n(allow process-fork)\n(allow signal (target self))\n(allow sysctl-read)\n(allow mach-lookup)\n(allow file-map-executable)\n(allow file-read-metadata)';
+const rt = (path: string, kind: 'file' | 'tree', reason: string): SandboxReadEntry => ({
+  path,
+  kind,
+  category: 'runtime',
+  reason,
+});
+
+// Empirically verified on macOS (xanthos): start with only the executable and add a row only when
+// starting Bun or ffmpeg fails without it. No user-data or service-data trees.
+export const DARWIN_RUNTIME_READS: readonly SandboxReadEntry[] = [
+  rt('/', 'file', 'dyld and Bun abort with SIGABRT on startup without opening root directory'),
+  rt('/dev/fd', 'tree', 'process own open-descriptor listing fails with EPERM without /dev/fd'),
+  rt('/opt/homebrew/Cellar', 'tree', 'Homebrew ffmpeg aborts (dyld libavdevice) without Cellar'),
+];
+
+// Found by test starting from empty: neither Bun nor ffmpeg requires any Mach service on macOS.
+export const DARWIN_MACH_SERVICES: readonly SandboxServiceEntry[] = [];
+
+// Linux bubblewrap runtime reads (built from Linux bundle trace; unproven on macOS xanthos).
+export const LINUX_RUNTIME_READS: readonly SandboxReadEntry[] = [
+  rt('/usr/lib', 'tree', 'system shared libraries for Bun and ffmpeg'),
+  rt('/lib', 'tree', 'ELF dynamic linker and base shared libraries'),
+  rt('/lib64', 'tree', '64-bit ELF dynamic linker'),
+  rt('/usr/lib64', 'tree', '64-bit system shared libraries'),
+  rt('/etc/ld.so.cache', 'file', 'ELF dynamic linker cache'),
+  rt('/usr/share/zoneinfo', 'tree', 'IANA timezone database for runtime startup'),
+  rt('/etc/localtime', 'file', 'system timezone file for runtime startup'),
+  rt('/sys/devices/system/cpu', 'tree', 'read-only kernel CPU topology for runtime thread pool'),
+];
+
 const BWRAP_BASE =
-  '--unshare-net --die-with-parent --new-session --tmpfs / --dev /dev --proc /proc'.split(' ');
-const SYSTEMD_PROPS =
-  'PrivateNetwork=yes KillMode=control-group NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes'.split(
+  '--unshare-all --die-with-parent --new-session --tmpfs / --dev /dev --proc /proc --clearenv'.split(
     ' ',
   );
-const SYSTEMD_RUN_FLAGS = '--pipe --wait --collect'.split(' ');
-const SYSTEMCTL_KILL = 'kill --signal=SIGKILL --kill-who=all'.split(' ');
 
-let systemdUnitSeq = 0;
+const PROBE_SCRIPT = [
+  "import { readFileSync } from 'node:fs';",
+  'const [okPath, sibPath, awayPath] = process.argv.slice(2);',
+  "if (readFileSync(okPath, 'utf8') !== 'ok') process.exit(1);",
+  'for (const p of [sibPath, awayPath]) {',
+  "  try { readFileSync(p, 'utf8'); process.exit(2); } catch {}",
+  '}',
+].join('\n');
 
-function safeRealpath(target: string): string {
+interface BunRuntimeApi {
+  which(cmd: string): string | null;
+  build(opts: { entrypoints: string[]; target: 'bun' }): Promise<{
+    readonly success: boolean;
+    readonly outputs: readonly { arrayBuffer(): Promise<ArrayBuffer> }[];
+  }>;
+}
+
+export function getBunRuntime(): BunRuntimeApi {
+  const bun = (globalThis as { Bun?: BunRuntimeApi }).Bun;
+  if (!bun) throw new Error('Bun runtime required');
+  return bun;
+}
+
+export function safeRealpath(target: string): string {
   try {
     return realpathSync(target);
   } catch {
@@ -104,12 +156,18 @@ function escapeSeatbeltPath(target: string): string {
   return target.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-function isDirSync(target: string): boolean {
-  try {
-    return statSync(target).isDirectory();
-  } catch {
-    return false;
-  }
+const DARWIN_BASE =
+  '(version 1)\n(deny default)\n(allow signal (target self))\n(allow sysctl-read)\n(allow file-read-metadata)';
+
+/** Resolves an executable name or absolute path once to its real absolute path, or null. */
+export function resolveExecutablePath(command: string): string | null {
+  if (!command) return null;
+  const found = isAbsolute(command)
+    ? existsSync(command) && statSync(command).isFile()
+      ? command
+      : null
+    : getBunRuntime().which(command);
+  return found ? safeRealpath(found) : null;
 }
 
 /** Creates an empty scratch directory, passes its canonical path to fn, and always removes it. */
@@ -120,20 +178,6 @@ export async function withScratchDir<T>(fn: (scratchDir: string) => Promise<T>):
   } finally {
     await rm(real, { recursive: true, force: true }).catch(() => {});
   }
-}
-
-/** Finds the workspace/package code root for a JS reader module (never home or temp). */
-export function findReaderCodeRoot(modulePath: string): string {
-  const realMod = safeRealpath(modulePath);
-  const stop = new Set([safeRealpath(homedir()), safeRealpath(tmpdir()), '/']);
-  let best: string | null = null;
-  for (let cur = dirname(realMod); !stop.has(cur); ) {
-    if (existsSync(join(cur, 'package.json'))) best = cur;
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  return best ?? realMod;
 }
 
 export async function readStdinJson<T>(): Promise<T> {
@@ -150,134 +194,119 @@ export function writeStdoutLine(line: string): Promise<void> {
   });
 }
 
-/** Builds a macOS Seatbelt deny-default profile confining network and all file opens. */
-export function buildDarwinProfile(cmd: string, scope: SandboxFileScope): string {
-  const scratch = safeRealpath(scope.scratchDir);
-  const readClauses = [
-    '(literal "/")',
-    ...DARWIN_SYSTEM_READ.map((p) => `(subpath "${escapeSeatbeltPath(p)}")`),
+/** Single source of truth for one child run's view: reads, one scratch, fixed env, and services. */
+export function buildChildView(
+  platform: NodeJS.Platform,
+  programPath: string,
+  scope: SandboxFileScope,
+): SandboxChildView {
+  if (!isAbsolute(programPath)) throw new Error('Child program path must be absolute');
+  const realProgram = safeRealpath(programPath);
+  const scratchDir = safeRealpath(scope.scratchDir);
+  const runtimeTable =
+    platform === 'darwin' ? DARWIN_RUNTIME_READS : platform === 'linux' ? LINUX_RUNTIME_READS : [];
+  const reads: SandboxReadEntry[] = [
+    rt(realProgram, 'file', 'child executable file'),
+    ...runtimeTable,
   ];
-  if (isAbsolute(cmd)) {
-    const realCmd = safeRealpath(cmd);
-    readClauses.push(`(literal "${escapeSeatbeltPath(realCmd)}")`);
-    if (realCmd !== cmd) readClauses.push(`(literal "${escapeSeatbeltPath(cmd)}")`);
-  }
-  for (const extra of scope.extraReadPaths ?? []) {
-    const realExtra = safeRealpath(extra);
-    readClauses.push(
-      `(${isDirSync(realExtra) ? 'subpath' : 'literal'} "${escapeSeatbeltPath(realExtra)}")`,
-    );
-  }
-  const lines = [DARWIN_HEADER, `(allow file-read-data ${readClauses.join(' ')})`];
   if (scope.inputPath) {
-    const realInput = safeRealpath(scope.inputPath);
-    lines.push(
-      `(deny file-read-data (subpath "${escapeSeatbeltPath(dirname(realInput))}"))`,
-      `(allow file-read-data (literal "${escapeSeatbeltPath(realInput)}"))`,
-    );
+    reads.push({
+      path: safeRealpath(scope.inputPath),
+      kind: 'file',
+      category: 'input',
+      reason: 'single extraction input file',
+    });
+  }
+  return {
+    platform,
+    programPath: realProgram,
+    reads,
+    scratchDir,
+    env: { HOME: scratchDir, LC_ALL: 'C.UTF-8', TMPDIR: scratchDir },
+    machServices: platform === 'darwin' ? DARWIN_MACH_SERVICES : [],
+  };
+}
+
+/** Builds a macOS Seatbelt deny-default profile strictly from a SandboxChildView. */
+export function buildDarwinProfile(view: SandboxChildView): string {
+  const readClauses = view.reads.map(
+    (r) => `(${r.kind === 'tree' ? 'subpath' : 'literal'} "${escapeSeatbeltPath(r.path)}")`,
+  );
+  const lines = [
+    DARWIN_BASE,
+    `(allow process-exec (literal "${escapeSeatbeltPath(view.programPath)}"))`,
+  ];
+  if (view.machServices.length > 0) {
+    const svcs = view.machServices.map((s) => `(global-name "${escapeSeatbeltPath(s.name)}")`);
+    lines.push(`(allow mach-lookup ${svcs.join(' ')})`);
   }
   lines.push(
-    `(allow file-read* file-write* (subpath "${escapeSeatbeltPath(scratch)}"))`,
-    '(allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper"))',
+    `(allow file-read-data ${readClauses.join(' ')})`,
+    `(allow file-read* file-write* (subpath "${escapeSeatbeltPath(view.scratchDir)}"))`,
   );
   return lines.join('\n');
 }
 
-/** Builds a Linux bubblewrap command with isolated network and fresh empty tmpfs root. */
+/** Builds a Linux bubblewrap command strictly from a SandboxChildView (unproven on macOS). */
 export function buildBwrapCommand(
-  cmd: string,
+  view: SandboxChildView,
   args: readonly string[],
-  scope: SandboxFileScope,
-  bwrapBin = 'bwrap',
+  bwrapBin = '/usr/bin/bwrap',
 ): SandboxCommand {
-  const scratch = safeRealpath(scope.scratchDir);
-  const bwrapArgs = [...BWRAP_BASE, '--chdir', scratch];
-  for (const p of LINUX_SYSTEM_RO) bwrapArgs.push('--ro-bind-try', p, p);
-  const seen = new Set<string>(LINUX_SYSTEM_RO);
-  const addRo = (p: string): void => {
-    const rp = safeRealpath(p);
-    if (!seen.has(rp)) {
-      seen.add(rp);
-      bwrapArgs.push('--ro-bind', rp, rp);
-    }
-  };
-  if (isAbsolute(cmd)) addRo(cmd);
-  for (const extra of scope.extraReadPaths ?? []) addRo(extra);
-  if (scope.inputPath) {
-    const realInput = safeRealpath(scope.inputPath);
-    bwrapArgs.push('--ro-bind', realInput, realInput);
+  const bwrapArgs = [...BWRAP_BASE];
+  for (const [k, v] of Object.entries(view.env)) bwrapArgs.push('--setenv', k, v);
+  bwrapArgs.push('--chdir', view.scratchDir);
+  const seen = new Set<string>();
+  for (const entry of view.reads) {
+    if (seen.has(entry.path)) continue;
+    seen.add(entry.path);
+    const bindFlag =
+      entry.category === 'input' || entry.path === view.programPath ? '--ro-bind' : '--ro-bind-try';
+    bwrapArgs.push(bindFlag, entry.path, entry.path);
   }
-  bwrapArgs.push('--bind', scratch, scratch, '--', cmd, ...args);
-  return { command: bwrapBin, args: bwrapArgs, backend: 'linux-bwrap' };
+  bwrapArgs.push('--bind', view.scratchDir, view.scratchDir, '--', view.programPath, ...args);
+  return { command: bwrapBin, args: bwrapArgs, env: view.env, backend: 'linux-bwrap' };
 }
 
-/** Builds a Linux systemd-run transient service confining network and filesystem paths. */
-export function buildSystemdRunCommand(
-  cmd: string,
-  args: readonly string[],
-  userMode: boolean,
-  scope: SandboxFileScope,
-  binaries?: SystemdBinaries,
-): SandboxCommand {
-  systemdUnitSeq += 1;
-  const unit = `olympus-extract-${process.pid}-${systemdUnitSeq}.service`;
-  const scopeFlags = userMode ? ['--user'] : [];
-  const scratch = safeRealpath(scope.scratchDir);
-  const propList = [
-    ...SYSTEMD_PROPS,
-    `WorkingDirectory=${scratch}`,
-    ...LINUX_INACCESSIBLE.map((d) => `InaccessiblePaths=${d}`),
-  ];
-  if (scope.inputPath) {
-    const realInput = safeRealpath(scope.inputPath);
-    propList.push(`InaccessiblePaths=${dirname(realInput)}`, `BindReadOnlyPaths=${realInput}`);
-  }
-  propList.push(`BindPaths=${scratch}`, `ReadWritePaths=${scratch}`);
-  const cleanup = (): void => {
-    spawnSync(binaries?.systemctl ?? 'systemctl', [...scopeFlags, ...SYSTEMCTL_KILL, unit], {
-      stdio: 'ignore',
-    });
-  };
-  return {
-    command: binaries?.systemdRun ?? 'systemd-run',
-    backend: 'linux-systemd-run',
-    cleanup,
-    args: [
-      ...scopeFlags,
-      '--unit',
-      unit,
-      ...SYSTEMD_RUN_FLAGS,
-      ...propList.flatMap((p) => ['-p', p]),
-      '--',
-      cmd,
-      ...args,
-    ],
-  };
+function probeFail(res: ReturnType<typeof spawnSync>): { ok: false; reason: string } {
+  const reason =
+    res.error?.message || res.stderr?.toString('utf8').trim() || `exit ${String(res.status)}`;
+  return { ok: false, reason };
 }
 
-function probeFileConfinement(wrap: SandboxWrapper): { ok: true } | { ok: false; reason: string } {
+// Liveness check that the platform sandbox is alive and denies both a sibling and a second fresh
+// folder away from the input. Uses the same buildChildView list; the guarantee is the command built
+// from that list and the Wall 1 class test.
+function probeFileConfinement(
+  platform: NodeJS.Platform,
+  wrap: SandboxWrapper,
+): { ok: true } | { ok: false; reason: string } {
+  const runtimeBin = resolveExecutablePath(process.execPath);
+  if (!runtimeBin) return { ok: false, reason: 'runtime executable path could not be resolved' };
   const dir = safeRealpath(mkdtempSync(join(tmpdir(), 'olympus-sb-probe-')));
+  const awayDir = safeRealpath(mkdtempSync(join(tmpdir(), 'olympus-sb-away-')));
   try {
     const inputPath = join(dir, 'in.txt');
     const siblingPath = join(dir, 'sib.txt');
+    const awayPath = join(awayDir, 'away.txt');
     const scratchDir = join(dir, 'scratch');
-    writeFileSync(inputPath, 'ok', 'utf8');
-    writeFileSync(siblingPath, 'secret', 'utf8');
     mkdirSync(scratchDir);
-    const wrapped = wrap(
-      '/bin/sh',
-      ['-c', 'cat "$1" >/dev/null && ! cat "$2" 2>/dev/null', 'sh', inputPath, siblingPath],
-      { inputPath, scratchDir },
-    );
-    const res = spawnSync(wrapped.command, [...wrapped.args], { stdio: 'pipe', cwd: scratchDir });
-    if (!res.error && res.status === 0) return { ok: true };
-    return {
-      ok: false,
-      reason:
-        res.error?.message || res.stderr?.toString('utf8').trim() || `exit ${String(res.status)}`,
-    };
+    const probeScript = join(scratchDir, 'probe.js');
+    writeFileSync(inputPath, 'ok', 'utf8');
+    writeFileSync(siblingPath, 's', 'utf8');
+    writeFileSync(awayPath, 'a', 'utf8');
+    writeFileSync(probeScript, PROBE_SCRIPT, 'utf8');
+    const view = buildChildView(platform, runtimeBin, { inputPath, scratchDir });
+    const wrapped = wrap(view, [probeScript, inputPath, siblingPath, awayPath]);
+    const res = spawnSync(wrapped.command, [...wrapped.args], {
+      stdio: 'pipe',
+      cwd: view.scratchDir,
+      env: { ...wrapped.env },
+    });
+    return !res.error && res.status === 0 ? { ok: true } : probeFail(res);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(awayDir, { recursive: true, force: true });
   }
 }
 
@@ -285,41 +314,26 @@ export function resolveFileSandbox(
   platform: NodeJS.Platform = process.platform,
 ): SandboxResolution {
   if (platform === 'darwin') {
-    const cmd = '/usr/bin/sandbox-exec';
-    const wrap: SandboxWrapper = (t, a, scope) => ({
-      command: cmd,
-      args: ['-p', buildDarwinProfile(t, scope), t, ...a],
+    const wrap: SandboxWrapper = (view, args) => ({
+      command: '/usr/bin/sandbox-exec',
+      args: ['-p', buildDarwinProfile(view), view.programPath, ...args],
+      env: view.env,
       backend: 'darwin-sandbox-exec',
     });
-    const check = probeFileConfinement(wrap);
+    const check = probeFileConfinement('darwin', wrap);
     return check.ok
-      ? { ok: true, backend: 'darwin-sandbox-exec', wrap }
+      ? { ok: true, backend: 'darwin-sandbox-exec', platform: 'darwin', wrap }
       : { ok: false, reason: `macOS file-and-network sandbox unavailable: ${check.reason}` };
   }
   if (platform === 'linux') {
-    const failures: string[] = [];
-    const bwrapWrap: SandboxWrapper = (t, a, s) => buildBwrapCommand(t, a, s);
-    const bwrapCheck = probeFileConfinement(bwrapWrap);
-    if (bwrapCheck.ok) return { ok: true, backend: 'linux-bwrap', wrap: bwrapWrap };
-    failures.push(`bwrap: ${bwrapCheck.reason}`);
-    const ctl = spawnSync('systemctl', ['--version'], { stdio: 'pipe' });
-    for (const [label, userMode] of [
-      ['systemd-run', false],
-      ['systemd-run --user', true],
-    ] as const) {
-      if (ctl.error || ctl.status !== 0) {
-        failures.push(`${label}: systemctl unavailable`);
-        continue;
-      }
-      const wrap: SandboxWrapper = (t, a, s) => buildSystemdRunCommand(t, a, userMode, s);
-      const check = probeFileConfinement(wrap);
-      if (check.ok) return { ok: true, backend: 'linux-systemd-run', wrap };
-      failures.push(`${label}: ${check.reason}`);
-    }
-    return {
-      ok: false,
-      reason: `Linux file-and-network sandbox unavailable (install bubblewrap or configure systemd-run): ${failures.join('; ')}`,
-    };
+    const bwrapBin = resolveExecutablePath('bwrap');
+    const failPrefix = 'Linux file-and-network sandbox unavailable (install bubblewrap)';
+    if (!bwrapBin) return { ok: false, reason: `${failPrefix}: bwrap not found` };
+    const wrap: SandboxWrapper = (view, args) => buildBwrapCommand(view, args, bwrapBin);
+    const check = probeFileConfinement('linux', wrap);
+    return check.ok
+      ? { ok: true, backend: 'linux-bwrap', platform: 'linux', wrap }
+      : { ok: false, reason: `${failPrefix}: ${check.reason}` };
   }
   return { ok: false, reason: `No file-and-network sandbox supported on platform "${platform}"` };
 }
@@ -335,28 +349,32 @@ function failChild(error: string, aborted = false): Promise<SandboxedChildResult
   });
 }
 
+/** The one place in @olympus/extract that starts a child process for real extraction work. */
 export function runSandboxedChild(opts: SandboxedChildOptions): Promise<SandboxedChildResult> {
   if (!opts.sandbox.ok) return failChild(opts.sandbox.reason);
   if (opts.signal?.aborted) return failChild('aborted', true);
-  const wrapped = opts.sandbox.wrap(opts.command, opts.args, opts.scope);
+  let view: SandboxChildView;
+  try {
+    view = buildChildView(opts.sandbox.platform, opts.command, opts.scope);
+  } catch (err) {
+    return failChild(err instanceof Error ? err.message : 'invalid_sandbox_view');
+  }
+  const wrapped = opts.sandbox.wrap(view, opts.args);
   return new Promise((resolvePromise) => {
     const detached = process.platform !== 'win32';
     const child = spawn(wrapped.command, [...wrapped.args], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      cwd: opts.scope.scratchDir,
+      cwd: view.scratchDir,
+      env: { ...wrapped.env },
       detached,
     });
     let settled = false;
     let stalled = false;
     let aborted = false;
-    let stdoutBuf = '';
-    let stderrBuf = '';
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const buffers = ['', ''];
 
     const killTree = (): void => {
-      try {
-        wrapped.cleanup?.();
-      } catch {}
       try {
         if (detached && child.pid) process.kill(-child.pid, 'SIGKILL');
         else child.kill('SIGKILL');
@@ -378,20 +396,25 @@ export function runSandboxedChild(opts: SandboxedChildOptions): Promise<Sandboxe
       aborted = true;
       killTree();
     };
-    const feed = (buf: string, onLine?: (l: string) => void): string => {
-      for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
-        onLine?.(buf.slice(0, nl));
-        buf = buf.slice(nl + 1);
-      }
-      return buf;
+    const attach = (stream: NodeJS.ReadableStream, idx: 0 | 1, onLine?: (l: string) => void) => {
+      stream.setEncoding('utf8');
+      stream.on('data', (chunk: string) => {
+        resetTimer();
+        let buf = buffers[idx]! + chunk;
+        for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+          onLine?.(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+        }
+        buffers[idx] = buf;
+      });
     };
     const finish = (code: number | null, sig: NodeJS.Signals | null, spawnErr?: string): void => {
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onAbort);
-      if (stdoutBuf.length > 0) opts.onStdoutLine?.(stdoutBuf);
-      if (stderrBuf.length > 0) opts.onStderrLine?.(stderrBuf);
+      if (buffers[0]) opts.onStdoutLine?.(buffers[0]);
+      if (buffers[1]) opts.onStderrLine?.(buffers[1]);
       resolvePromise({
         ok: !spawnErr && !stalled && !aborted && code === 0,
         exitCode: code,
@@ -404,16 +427,8 @@ export function runSandboxedChild(opts: SandboxedChildOptions): Promise<Sandboxe
 
     opts.signal?.addEventListener('abort', onAbort, { once: true });
     resetTimer();
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      resetTimer();
-      stdoutBuf = feed(stdoutBuf + chunk, opts.onStdoutLine);
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      resetTimer();
-      stderrBuf = feed(stderrBuf + chunk, opts.onStderrLine);
-    });
+    attach(child.stdout, 0, opts.onStdoutLine);
+    attach(child.stderr, 1, opts.onStderrLine);
     child.stdin.on('error', () => {});
     if (opts.stdinText !== undefined) child.stdin.write(opts.stdinText);
     child.stdin.end();

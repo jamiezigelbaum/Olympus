@@ -1,7 +1,9 @@
 // Unified sandboxed extractor runner (Walls 1-3, Plan P9, 3.2, R37).
 // One unexported function in this module calls models.run, always from freshly sandbox-encoded media.
 
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   ExtractRequest,
@@ -29,10 +31,12 @@ import {
 } from './boundary.ts';
 import type { ExtractErrorCode } from './boundary.ts';
 import {
-  findReaderCodeRoot,
+  getBunRuntime,
   readStdinJson,
+  resolveExecutablePath,
   resolveFileSandbox,
   runSandboxedChild,
+  safeRealpath,
   withScratchDir,
   writeStdoutLine,
 } from './sandbox.ts';
@@ -83,6 +87,28 @@ const PRE_SCREEN_SEE_INSTRUCTION =
   'Transcribe all visible text verbatim and describe the image factually.';
 const CHILD_FLAG = '--olympus-extract-child';
 const IPC_PREFIX = '\u001eOLYMPUS_EXTRACT:';
+const readerBundleCache = new Map<string, Promise<Uint8Array | null>>();
+
+/** Bundles a reader module to a single Bun output once per process; refuses >1 outputs. */
+function bundleReaderOnce(modulePath: string): Promise<Uint8Array | null> {
+  const realMod = safeRealpath(modulePath);
+  if (!existsSync(realMod)) return Promise.resolve(null);
+  let pending = readerBundleCache.get(realMod);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const built = await getBunRuntime().build({ entrypoints: [realMod], target: 'bun' });
+        return built.success && built.outputs.length === 1
+          ? new Uint8Array(await built.outputs[0]!.arrayBuffer())
+          : null;
+      } catch {
+        return null;
+      }
+    })();
+    readerBundleCache.set(realMod, pending);
+  }
+  return pending;
+}
 
 function isRetryableModelError(err: unknown, aborted: boolean): boolean {
   if (aborted) return true;
@@ -96,7 +122,7 @@ interface MediaExtractDeps {
   readonly models: Pick<ModelRouter, 'run'>;
   readonly limits: ExtractLimits;
   readonly allowedRoot?: string;
-  readonly ffmpegCmd: string;
+  readonly ffmpegCmd: string | null;
   readonly priority?: 'interactive' | 'background';
   readonly onProgress?: (progress: AudioProgress) => void;
   readonly getSandbox: () => SandboxResolution;
@@ -124,6 +150,14 @@ async function extractMediaWithModel(
   if (checked.sizeBytes === 0) return { status: 'skipped', reason: 'file_empty' };
   const sandbox = deps.getSandbox();
   if (!sandbox.ok) return { status: 'failed', error: 'sandbox_unavailable', retryable: false };
+  const ffmpegCmd = deps.ffmpegCmd;
+  if (!ffmpegCmd) {
+    return {
+      status: 'failed',
+      error: job === 'see' ? 'invalid_media' : 'audio_prep_failed',
+      retryable: false,
+    };
+  }
   const modelOpts = {
     ...(req.signal ? { signal: req.signal } : {}),
     ...(deps.priority ? { priority: deps.priority } : {}),
@@ -136,7 +170,7 @@ async function extractMediaWithModel(
         inputPath: checked.realPath,
         scratchDir,
         stallMs: deps.limits.EXTRACT_CHILD_STALL_MS,
-        ffmpegCmd: deps.ffmpegCmd,
+        ffmpegCmd,
         signal: req.signal,
       });
       if (!prepared.ok) {
@@ -175,7 +209,7 @@ async function extractMediaWithModel(
       scratchDir,
       maxChunkSeconds: deps.limits.AUDIO_CHUNK_MAX_SECONDS,
       stallMs: deps.limits.EXTRACT_CHILD_STALL_MS,
-      ffmpegCmd: deps.ffmpegCmd,
+      ffmpegCmd,
       signal: req.signal,
     });
     if (!prepared.ok) {
@@ -245,7 +279,8 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
   const probe = options.sandbox ?? resolveFileSandbox;
   const maxFileBytes = options.limits.EXTRACT_MAX_FILE_BYTES;
   const stallMs = options.limits.EXTRACT_CHILD_STALL_MS;
-  const ffmpegCmd = options.ffmpegCommand ?? 'ffmpeg';
+  const runtimeBin = resolveExecutablePath(process.execPath);
+  const ffmpegCmd = resolveExecutablePath(options.ffmpegCommand ?? 'ffmpeg');
   let cachedSandbox: SandboxResolution | null = null;
   const getSandbox = (): SandboxResolution => (cachedSandbox ??= probe(process.platform));
   const findReader = (mimeType: string, filename?: string): RegisteredReader | undefined =>
@@ -300,8 +335,13 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
       if (!checked.ok) return checked.result;
       const sandbox = getSandbox();
       if (!sandbox.ok) return { status: 'failed', error: 'sandbox_unavailable', retryable: false };
-      const codeRoot = findReaderCodeRoot(reader.modulePath);
+      const bundleBytes = await bundleReaderOnce(reader.modulePath);
+      if (!bundleBytes || !runtimeBin) {
+        return { status: 'failed', error: 'child_failed', retryable: false };
+      }
       return withScratchDir(async (scratchDir): Promise<ExtractResult> => {
+        const bundlePath = join(scratchDir, 'reader.js');
+        await writeFile(bundlePath, bundleBytes);
         const box: { result: ExtractResult | null } = { result: null };
         const payload = JSON.stringify({
           exportName: reader.exportName ?? 'default',
@@ -316,16 +356,15 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
         });
         const childRes = await runSandboxedChild({
           sandbox,
-          scope: { inputPath: checked.realPath, scratchDir, extraReadPaths: [codeRoot] },
-          command: process.execPath,
-          args: [resolve(reader.modulePath), CHILD_FLAG],
+          scope: { inputPath: checked.realPath, scratchDir },
+          command: runtimeBin,
+          args: [bundlePath, CHILD_FLAG],
           stallMs,
           label: reader.name,
           stdinText: `${payload}\n`,
           signal: req.signal,
           onStdoutLine: (line) => {
-            const parsed = parseRunnerReplyLine(line);
-            if (parsed !== null) box.result = parsed;
+            box.result = parseRunnerReplyLine(line) ?? box.result;
           },
         });
         if (childRes.aborted) return { status: 'failed', error: 'aborted', retryable: true };

@@ -23,10 +23,10 @@ import type {
   SeeJobInput,
   TranscribeJobInput,
 } from '@olympus/memory-core';
-import { makeMultiPagePdf, makeWav } from '../../../proving-ground/archive/formats.ts';
+import { makeMultiPagePdf } from '../../../proving-ground/archive/formats.ts';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { toRecordExtractResultInput } from '../src/boundary.ts';
-import { canary, taggedPng } from './fixtures/media-boundary.ts';
+import { canary, makeWav, taggedPng } from './fixtures/media-boundary.ts';
 
 const FIXTURES_MODULE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'readers.ts');
 const EXPECTED_SEE_INSTRUCTION =

@@ -1,21 +1,15 @@
 // Conformance and proof tests for ExtractRunner (L9, Plan 3.2, R37, P14, M0 test 1a).
 // Runs under `bun test` via v2/testkit.ts.
 
-import { spawnSync } from 'node:child_process';
-import { chmod, mkdir, readFile, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createExtractRunner } from '@olympus/extract';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { runExtractorConformance } from '@olympus/memory-core/conformance/extractor';
-import { createExtractRunner } from '@olympus/extract';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import {
-  buildBwrapCommand,
-  buildSystemdRunCommand,
-  resolveFileSandbox,
-  runSandboxedChild,
-} from '../src/sandbox.ts';
+import { buildBwrapCommand, buildChildView, resolveFileSandbox } from '../src/sandbox.ts';
 
 const FIXTURES_MODULE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'readers.ts');
 const PROGRESS_MODULE = join(
@@ -43,64 +37,6 @@ runExtractorConformance(
   }),
   'ExtractRunner',
 );
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function writeSystemdShims(
-  dir: string,
-  stateFile: string,
-  logFile: string,
-  expectUserFlag: boolean,
-): Promise<{ readonly systemdRun: string; readonly systemctl: string }> {
-  const systemdRun = join(dir, 'fake-systemd-run');
-  const systemctl = join(dir, 'fake-systemctl');
-  const runScript = [
-    `#!${process.execPath}`,
-    "import { spawn } from 'node:child_process';",
-    "import { writeFileSync } from 'node:fs';",
-    'const argv = process.argv.slice(2);',
-    'const sep = argv.indexOf("--");',
-    'const flags = argv.slice(0, sep);',
-    'const cmd = argv[sep + 1];',
-    'const cmdArgs = argv.slice(sep + 2);',
-    'const unitIdx = flags.indexOf("--unit");',
-    'const unit = unitIdx >= 0 ? flags[unitIdx + 1] : "";',
-    'const ok = Boolean(unit) && flags.includes("PrivateNetwork=yes") &&',
-    '  flags.includes("KillMode=control-group") &&',
-    `  (${String(expectUserFlag)} ? flags[0] === "--user" : !flags.includes("--user"));`,
-    'if (!ok || !cmd) process.exit(2);',
-    'const escaped = spawn(cmd, cmdArgs, { detached: true, stdio: "ignore" });',
-    `writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ unit, pid: escaped.pid }));`,
-    'escaped.unref();',
-    'setInterval(() => {}, 60000);',
-  ].join('\n');
-  const ctlScript = [
-    `#!${process.execPath}`,
-    "import { appendFileSync, readFileSync } from 'node:fs';",
-    'const argv = process.argv.slice(2);',
-    `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(argv) + "\\n");`,
-    `const state = JSON.parse(readFileSync(${JSON.stringify(stateFile)}, "utf8"));`,
-    `const expected = [${expectUserFlag ? '"--user", ' : ''}`,
-    '  "kill", "--signal=SIGKILL", "--kill-who=all", state.unit];',
-    'if (JSON.stringify(argv) !== JSON.stringify(expected)) process.exit(3);',
-    'try { process.kill(-state.pid, "SIGKILL"); } catch {',
-    '  try { process.kill(state.pid, "SIGKILL"); } catch {}',
-    '}',
-    'process.exit(0);',
-  ].join('\n');
-  await writeFile(systemdRun, `${runScript}\n`, 'utf8');
-  await writeFile(systemctl, `${ctlScript}\n`, 'utf8');
-  await chmod(systemdRun, 0o755);
-  await chmod(systemctl, 0o755);
-  return { systemdRun, systemctl };
-}
 
 describe('ExtractRunner proofs (L9)', () => {
   test('good file extracts inside no-network child and routes by MIME type', async () => {
@@ -465,18 +401,20 @@ describe('ExtractRunner proofs (L9)', () => {
 
       const linuxProbe = resolveFileSandbox('linux');
       if (linuxProbe.ok) {
-        expect(['linux-bwrap', 'linux-systemd-run']).toContain(linuxProbe.backend);
+        expect(linuxProbe.backend).toBe('linux-bwrap');
       } else {
-        expect(linuxProbe.reason).toMatch(/bwrap.*systemd-run/i);
+        expect(linuxProbe.reason).toMatch(/bubblewrap|bwrap/i);
       }
 
-      const bwrapCmd = buildBwrapCommand('/usr/bin/ffmpeg', ['-version'], {
+      const view = buildChildView('linux', '/usr/bin/ffmpeg', {
         inputPath: filePath,
         scratchDir: dir,
       });
+      const bwrapCmd = buildBwrapCommand(view, ['-version']);
       expect(bwrapCmd.backend).toBe('linux-bwrap');
-      expect(bwrapCmd.args).toContain('--unshare-net');
+      expect(bwrapCmd.args).toContain('--unshare-all');
       expect(bwrapCmd.args).toContain('--tmpfs');
+      expect(bwrapCmd.args).toContain('--clearenv');
       expect(bwrapCmd.args).toContain('--ro-bind');
       expect(bwrapCmd.args).toContain('--bind');
 
@@ -536,81 +474,5 @@ describe('ExtractRunner proofs (L9)', () => {
         expect(res.retryable).toBe(true);
       }
     });
-  });
-
-  test('systemd-run production systemctl cleanup kills detached child on stall', async () => {
-    for (const userMode of [false, true]) {
-      await withTempDir('olympus-l9-systemd-', async (dir) => {
-        const stateFile = join(dir, 'unit.json');
-        const logFile = join(dir, 'systemctl.log');
-        const binaries = await writeSystemdShims(dir, stateFile, logFile, userMode);
-
-        const res = await runSandboxedChild({
-          sandbox: {
-            ok: true,
-            backend: 'linux-systemd-run',
-            wrap: (cmd, args, scope) =>
-              buildSystemdRunCommand(cmd, args, userMode, scope, binaries),
-          },
-          scope: { scratchDir: dir },
-          command: process.execPath,
-          args: ['-e', 'setInterval(() => {}, 60000)'],
-          stallMs: 250,
-          label: 'systemd-cleanup-proof',
-        });
-
-        expect(res.stalled).toBe(true);
-        const state = JSON.parse(await readFile(stateFile, 'utf8')) as {
-          unit: string;
-          pid: number;
-        };
-        expect(state.pid).toBeGreaterThan(0);
-        const invoked = JSON.parse((await readFile(logFile, 'utf8')).trim()) as string[];
-        const expected = [
-          ...(userMode ? ['--user'] : []),
-          'kill',
-          '--signal=SIGKILL',
-          '--kill-who=all',
-          state.unit,
-        ];
-        expect(invoked).toEqual(expected);
-        await new Promise((r) => setTimeout(r, 80));
-        expect(isProcessAlive(state.pid)).toBe(false);
-      });
-    }
-
-    if (process.platform === 'linux') {
-      const userCheck = spawnSync(
-        'systemd-run',
-        ['--user', '--pipe', '--wait', '--collect', '-p', 'PrivateNetwork=yes', '--', 'true'],
-        { stdio: 'ignore' },
-      );
-      if (userCheck.status === 0) {
-        await withTempDir('olympus-l9-systemd-live-', async (dir) => {
-          const pidFile = join(dir, 'child.pid');
-          const script = [
-            "const fs = require('node:fs');",
-            `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
-            'setInterval(() => {}, 60000);',
-          ].join('');
-          const live = await runSandboxedChild({
-            sandbox: {
-              ok: true,
-              backend: 'linux-systemd-run',
-              wrap: (cmd, args, scope) => buildSystemdRunCommand(cmd, args, true, scope),
-            },
-            scope: { scratchDir: dir },
-            command: process.execPath,
-            args: ['-e', script],
-            stallMs: 400,
-            label: 'systemd-live-proof',
-          });
-          expect(live.stalled).toBe(true);
-          await new Promise((r) => setTimeout(r, 150));
-          const livePid = Number(await readFile(pidFile, 'utf8'));
-          expect(isProcessAlive(livePid)).toBe(false);
-        });
-      }
-    }
   });
 });

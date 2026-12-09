@@ -4,8 +4,8 @@ import { createExtractRunner } from '@olympus/extract';
 import type { AudioProgress } from '@olympus/extract';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import type { ModelJob, ModelRunResult } from '@olympus/memory-core';
-import { makeWav } from '../../../proving-ground/archive/formats.ts';
 import { expect, test, withTempDir } from '../../../testkit.ts';
+import { makeWav } from './fixtures/media-boundary.ts';
 
 test('Audio cuts within silence that began before the current chunk', async () => {
   await withTempDir('l9-audio-overlap-', async (dir) => {

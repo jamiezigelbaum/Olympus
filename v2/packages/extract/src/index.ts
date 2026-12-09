@@ -14,11 +14,13 @@ export type { AudioProgress } from './audio.ts';
 export type { ExtractErrorCode } from './boundary.ts';
 export type {
   SandboxBackend,
+  SandboxChildView,
   SandboxCommand,
   SandboxFileScope,
   SandboxProbe,
+  SandboxReadEntry,
   SandboxResolution,
+  SandboxServiceEntry,
   SandboxedChildOptions,
   SandboxedChildResult,
-  SystemdBinaries,
 } from './sandbox.ts';

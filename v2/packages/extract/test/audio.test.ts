@@ -14,10 +14,11 @@ import type {
   TranscribeJobInput,
 } from '@olympus/memory-core';
 import { runExtractorConformance } from '@olympus/memory-core/conformance/extractor';
-import { writeConnectorFixtures } from '../../../proving-ground/archive/connector-fixtures.ts';
-import { makeWav } from '../../../proving-ground/archive/formats.ts';
+import { makeSpeechWav } from '../../../proving-ground/archive/formats.ts';
+import { generateArchive } from '../../../proving-ground/archive/generate.ts';
 import { PLANTED_FACTS } from '../../../proving-ground/archive/world.ts';
-import { describe, expect, test, withTempDir } from '../../../testkit.ts';
+import { beforeAll, describe, expect, test, withTempDir } from '../../../testkit.ts';
+import { makeWav } from './fixtures/media-boundary.ts';
 
 interface TestWavInfo {
   readonly sampleRate: number;
@@ -141,17 +142,30 @@ runExtractorConformance(
 );
 
 describe('AudioExtractor proofs (L9)', () => {
+  // Warm LH's in-memory speechCache in separate hooks so each macOS `say` call stays well under 5s.
+  beforeAll(() => {
+    makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en');
+  });
+  beforeAll(() => {
+    makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt');
+  });
+  beforeAll(() => {
+    makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en');
+  });
+
   test('transcribes LH connector voice-note fixtures re-encoded to 16kHz mono inside sandbox', async () => {
     await withTempDir('olympus-l9-lh-voice-', async (dir) => {
-      writeConnectorFixtures(dir);
+      generateArchive({ seed: 1, outDir: dir, scale: 'small' });
       const connectorsDir = join(dir, 'connectors');
       const files = await readdir(connectorsDir);
       const transcriptFile = files.find((f) => f.endsWith('-transcripts.json'));
       expect(transcriptFile).toBeDefined();
       const map = JSON.parse(
         await readFile(join(connectorsDir, transcriptFile!), 'utf8'),
-      ) as Record<string, string>;
-      const entries = Object.entries(map);
+      ) as Record<string, string | { readonly transcript: string }>;
+      const entries = Object.entries(map).map(
+        ([rel, val]) => [rel, typeof val === 'string' ? val : val.transcript] as const,
+      );
       expect(entries.length).toBeGreaterThan(0);
 
       const seenCalls: TranscribeJobInput[] = [];
@@ -169,6 +183,7 @@ describe('AudioExtractor proofs (L9)', () => {
         }),
       });
 
+      const returnedTexts: string[] = [];
       for (const [relPath, expectedTranscript] of entries) {
         currentExpected = expectedTranscript;
         const audioPath = join(connectorsDir, relPath);
@@ -183,11 +198,12 @@ describe('AudioExtractor proofs (L9)', () => {
         expect(res.status).toBe('ready');
         if (res.status === 'ready') {
           expect(res.text).toBe(expectedTranscript);
-          expect(res.text).toBe(PLANTED_FACTS.voiceTranscript);
+          returnedTexts.push(res.text);
           expect(res.partial).toBe(false);
           expect(res.model_used).toBe('stub-transcribe');
         }
       }
+      expect(returnedTexts).toContain(PLANTED_FACTS.voiceTranscript);
       expect(seenCalls.length).toBe(entries.length);
       expect(seenCalls[0]!.mime_type).toBe('audio/wav');
     });
