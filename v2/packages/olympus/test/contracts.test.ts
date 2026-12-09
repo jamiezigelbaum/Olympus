@@ -50,6 +50,8 @@ import {
   type SignInCallbackInput,
   type SignInCallbackOutcome,
   type SignInDoor,
+  type SignInOpenInput,
+  type SignInOpenOutcome,
   type StatusParts,
   type TapProof,
   type UndoOwnerRuleChange as ContractsUndoOwnerRuleChange,
@@ -353,8 +355,19 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
 
     const stored: SignInSecretRequest[] = [];
     const door: SignInDoor = {
+      async openSignIn(input: SignInOpenInput): Promise<SignInOpenOutcome> {
+        if (!input.token) {
+          return { kind: 'refused' };
+        }
+        return {
+          kind: 'redirect',
+          location: 'https://auth.example.test/authorize',
+          cookie_value: 'ck-1',
+          expires_at: 2_000_000,
+        };
+      },
       async completeCallback(input: SignInCallbackInput): Promise<SignInCallbackOutcome> {
-        if (input.error !== undefined || !input.code) {
+        if (input.cookie !== 'ck-1' || input.error !== undefined || !input.code) {
           return 'refused';
         }
         return 'done';
@@ -364,8 +377,12 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
       },
     };
 
-    expect(await door.completeCallback({ state: 'st-1', code: 'cd-1' })).toBe('done');
-    expect(await door.completeCallback({ state: 'st-1', error: 'access_denied' })).toBe('refused');
+    expect(await door.completeCallback({ state: 'st-1', cookie: 'ck-1', code: 'cd-1' })).toBe(
+      'done',
+    );
+    expect(
+      await door.completeCallback({ state: 'st-1', cookie: 'ck-1', error: 'access_denied' }),
+    ).toBe('refused');
     await door.storeSecret(withSecret);
     await door.storeSecret(withoutSecret);
     expect(stored).toHaveLength(2);
@@ -453,6 +470,9 @@ function createSyntheticApprovalSurfaceClient(): SurfaceClient<
     surfaceKind: 'openclaw',
     async health() {
       return { reachable: true, status: 'ok', engine_version: '2.0.0-alpha.0' };
+    },
+    async limits() {
+      return { engine_version: '2.0.0-alpha.0', limits: [] };
     },
     async list(input, turn) {
       return {

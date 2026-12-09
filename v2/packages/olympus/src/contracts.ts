@@ -1,5 +1,5 @@
 // Internal contracts between modules inside `@olympus/olympus`
-// (freeze review A.7, Amendments 11, 43, 44).
+// (freeze review A.7, Amendments 11, 43, 44, 46).
 // Holds types and the one `EngineApiError` class — no other implementation.
 //
 // `olympus/src/privacy/` (lane L13) resolves what an owner rule means and calls
@@ -173,6 +173,19 @@ export interface Gate {
     decision: 'approve' | 'deny',
     channel: ApprovalDecisionChannel,
   ): Promise<ApprovalRecord>;
+  /**
+   * Confirms or reports failure of a direct-send handoff (L0 Amendment 46, part 3).
+   * - The only thing that ends a pending delivery record before its window
+   *   (`TURN_FALLBACK_WINDOW_MS`). No other call, turn or session ends a record.
+   * - For `status: 'sent'`, returns `{ acknowledged: true, result }` where `result` is the kept
+   *   read reply with the handed-over entries at `sent_to_owner` and the `direct_send` receipt.
+   * - For `status: 'failed'`, returns `{ acknowledged: true, result }` where `result` is the kept
+   *   read reply as it was (`send_not_confirmed`, no receipt).
+   * - Either way the record is removed, one audit line is written and counters move.
+   * - An acknowledgement the gate does not know, from another token, or after the record's time is
+   *   refused with `EngineApiError` carrying a `DeliveryAckRefusalCode` (`detail.reason`) and
+   *   changes nothing.
+   */
   acknowledgeDelivery(
     caller: GateCaller,
     deliveryId: string,
@@ -330,12 +343,39 @@ export interface StatusParts {
 }
 
 /**
- * Query values forwarded from `GET /v1/sign-in/callback` to `SignInDoor.completeCallback`
- * (L0 Amendment 44). Never logged or echoed; a provider's `error` is mapped to a closed code
- * where it arrives and never returned in any reply.
+ * Query value forwarded from `GET /v1/sign-in/open` to `SignInDoor.openSignIn`
+ * (L0 Amendment 46, part 4). Never logged or echoed.
+ */
+export interface SignInOpenInput {
+  readonly token: string;
+}
+
+/**
+ * Closed result of `SignInDoor.openSignIn` (L0 Amendment 46, part 4).
+ * - `redirect`: the engine answers a redirect to `location` (the provider's sign-in address) and
+ *   sets one cookie holding `cookie_value` (a random value kept with the sign-in that names
+ *   nothing), bounded by `expires_at` (epoch ms).
+ * - `refused`: the engine answers the fixed page, with no outbound request, no write and no
+ *   cookie.
+ */
+export type SignInOpenOutcome =
+  | {
+      readonly kind: 'redirect';
+      readonly location: string;
+      readonly cookie_value: string;
+      readonly expires_at: number;
+    }
+  | { readonly kind: 'refused' };
+
+/**
+ * Query and cookie values forwarded from `GET /v1/sign-in/callback` to
+ * `SignInDoor.completeCallback` (L0 Amendments 44, 46). Never logged or echoed; a provider's
+ * `error` is mapped to a closed code where it arrives and never returned in any reply.
  */
 export interface SignInCallbackInput {
   readonly state: string;
+  /** Random cookie value set by `GET /v1/sign-in/open` for this sign-in, or `null` when absent. */
+  readonly cookie: string | null;
   readonly code?: string;
   readonly error?: string;
 }
@@ -348,19 +388,26 @@ export type SignInCallbackOutcome = 'done' | 'refused';
 
 /**
  * Seam between the engine's `/v1/sign-in/*` routes (caller, lane L4) and `olympus/src/sources/`
- * (implementer, lane L16; L0 Amendment 44).
+ * (implementer, lane L16; L0 Amendments 44, 46).
  * Made once in the engine's startup order with the executors (Amendment 43).
  *
  * Rules:
- * - `completeCallback`: `state` is the callback's only authority — one sign-in begun by an
- *   approved `connect_source`, used once (consumed before any token exchange), ended with that
- *   approval and with the process. An unknown, used or expired `state` returns `'refused'` with
- *   no outbound request and no write. The query is never logged or echoed; the outcome carries
- *   no value from the request, the provider or an error.
+ * - `openSignIn`: consumes the single-use open token made with the sign-in that an approved
+ *   `connect_source` began (ended with that approval and with the process); returns
+ *   `{ kind: 'redirect', location, cookie_value, expires_at }` where `location` is the provider's
+ *   sign-in address and `cookie_value` is a random value kept with the sign-in that names nothing.
+ *   Anything else returns `{ kind: 'refused' }` with no outbound request and no write.
+ * - `completeCallback`: answered only when the request carries both the matching `cookie` set by
+ *   `openSignIn` for that sign-in and the sign-in's single-use `state` (consumed before any token
+ *   exchange), ended with that approval and with the process. Missing or mismatched `cookie`, or
+ *   an unknown, used or expired `state`, returns `'refused'` with no outbound request and no
+ *   write. The query and cookie are never logged or echoed; the outcome carries no value from the
+ *   request, the provider or an error.
  * - `storeSecret`: stores the submitted values only through the credential store; they appear
  *   in no reply and no log line.
  */
 export interface SignInDoor {
+  openSignIn(input: SignInOpenInput): Promise<SignInOpenOutcome>;
   completeCallback(input: SignInCallbackInput): Promise<SignInCallbackOutcome>;
   storeSecret(request: SignInSecretRequest): Promise<void>;
 }

@@ -362,6 +362,10 @@ export type ItemStatus = 'live' | 'superseded' | 'deleted';
  * writer also writes `extract_error`, mapped from what v1 stored, never carried. Each list's last
  * member is "anything else". A code added later is a one-line amendment.
  */
+/**
+ * The list holds the reasons an item has no text (L0 Amendment 47 part 3). An item read in part is
+ * `ready` with `extract_partial` true and no `extract_error`; there is no code for a partial read.
+ */
 export const EXTRACT_ERROR_CODES = {
   no_file: 'the item names no file to read',
   too_large: 'the file is above EXTRACT_MAX_FILE_BYTES',
@@ -548,6 +552,12 @@ export interface WorkFailure {
 
 export type ChangeActor = 'owner_agent' | 'owner_dashboard' | 'owner_cli';
 
+/**
+ * One owner change, kept for undo.
+ * For a change to a rule, `target_kind` is `owner_rule` and `target_id` is the rule's id
+ * (Amendment 46 part 6b).
+ * The rule's own target is in `after_json`, or in `before_json` for a removal.
+ */
 export interface Change {
   readonly id: string;
   readonly actor: ChangeActor;
@@ -620,7 +630,12 @@ export interface FormattedMessage {
   readonly formatted_line: string | null;
   readonly text: string | null;
   readonly secure: boolean;
-  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'deleted' | 'sent_to_owner';
+  readonly omitted_reason?:
+    | 'secure_withheld'
+    | 'pending_extract'
+    | 'deleted'
+    | 'sent_to_owner'
+    | 'send_not_confirmed';
 }
 
 // Re-export the four verbs' inputs and results from verb-types.ts (freeze review section J).

@@ -8,6 +8,9 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@olympus/memory-core": "workspace:*"
+    "@olympus/lifecycle": "workspace:*",
+    "@olympus/memory-core": "workspace:*",
+    "@olympus/models": "workspace:*",
+    "@olympus/olympus": "workspace:*"
   }
 }
