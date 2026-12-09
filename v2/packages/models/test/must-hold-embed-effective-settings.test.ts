@@ -6,12 +6,19 @@
 // - an inherited mode name is refused: loadModelsRegistry.
 // - changing normalize changes the space id: loadModelsRegistry and embedSpaceId.
 // - shipped embed space id is pinned: loadModelsRegistry and embedSpaceId.
+// - embed ids agree exactly with observed runs: loadModelsRegistry, embedSpaceId, ModelRouter.run.
+// - configured helper path is compared as given: loadModelsRegistry and ModelRouter.run.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_LIMITS, type ModelSpec } from '@olympus/memory-core';
+import {
+  DEFAULT_LIMITS,
+  type EmbedJobInput,
+  isModelCallError,
+  type ModelSpec,
+} from '@olympus/memory-core';
 import {
   createLocalProvider,
   createModelRouter,
@@ -21,6 +28,7 @@ import {
   type ModelsRegistry,
 } from '@olympus/models';
 import { expect, fail, test, withTempDir } from '../../../testkit.ts';
+import { writeFakeEmbedHelperScript } from './helpers.ts';
 
 const limits = DEFAULT_LIMITS;
 const librarySource = fileURLToPath(new URL('./fixtures/embed-seam-litert.c', import.meta.url));
@@ -103,12 +111,18 @@ async function tryLoad(load: () => Promise<ModelsRegistry>) {
   );
 }
 
-async function runNative(registry: ModelsRegistry, weights: string, library: string) {
+async function runNative(
+  registry: ModelsRegistry,
+  weights: string,
+  library: string,
+  options: { input?: EmbedJobInput; command?: readonly string[] } = {},
+) {
   const supervisor = new LocalRunnerSupervisor({
     limits,
     getFreeRamBytes: () => Number.MAX_SAFE_INTEGER,
     modelPathResolver: () => weights,
     libraryPathResolver: () => library,
+    embedHelperCommand: options.command,
   });
   const router = createModelRouter({
     limits,
@@ -116,12 +130,15 @@ async function runNative(registry: ModelsRegistry, weights: string, library: str
     providers: [createLocalProvider({ limits, supervisor })],
   });
   try {
-    return await router.run('embed', {
-      items: [
-        { id: 'query', task: 'query', text: query },
-        { id: 'document', task: 'document', text: document },
-      ],
-    });
+    return await router.run(
+      'embed',
+      options.input ?? {
+        items: [
+          { id: 'query', task: 'query', text: query },
+          { id: 'document', task: 'document', text: document },
+        ],
+      },
+    );
   } finally {
     await supervisor.stopAll();
   }
@@ -287,4 +304,147 @@ test('must-hold: shipped embed space id is pinned', async () => {
   expect(embedSpaceId(shipped)).toBe(
     '75069668fb9622fb756185f78e3002b2c2a5477830b5d3470ec78817f0fd27cd',
   );
+});
+
+const firstHalf = '\uD800';
+const secondHalf = '\uDC00';
+const stringDraws = [
+  '',
+  'plain',
+  firstHalf,
+  secondHalf,
+  firstHalf + secondHalf,
+  '\uFFFD',
+  'before\0after',
+  '\u00E9',
+  'e\u0301',
+  `join${firstHalf}`,
+];
+
+function settingDraws(settings: ReturnType<typeof generatedSettings>) {
+  return Object.entries(settings).flatMap(([field, baseline]) => {
+    let values: readonly unknown[];
+    let accepts: (value: unknown) => boolean;
+    if (typeof baseline === 'number') {
+      const minimum = field === 'min_log_level' ? 0 : 1;
+      values = [minimum - 1, minimum, maxSignedNativeInt, maxSignedNativeInt + 1];
+      accepts = (value) => value === minimum || value === maxSignedNativeInt;
+    } else if (Object.hasOwn(modes, field)) {
+      values = [baseline, 'constructor', 'toString', '__proto__'];
+      accepts = (value) => value === baseline;
+    } else if (typeof baseline === 'string') {
+      values = stringDraws;
+      accepts = (value) => typeof value === 'string' && value.isWellFormed();
+    } else if (typeof baseline === 'boolean') {
+      values = [false, true];
+      accepts = () => true;
+    } else {
+      values = [baseline, [{ device: 'gpu', vision: true }]];
+      accepts = () => true;
+    }
+    return values.map((value) => ({ field, value, accepted: accepts(value) }));
+  });
+}
+
+test('must-hold: embed ids agree exactly with observed runs', async () => {
+  await withTempDir('olympus-embed-pairs-', async (dir) => {
+    const { load, weights, library } = await fixture(dir);
+    execFileSync('cc', ['-shared', '-fPIC', '-o', library, librarySource], {
+      timeout: limits.MODEL_CONNECT_TIMEOUT_MS,
+    });
+    const runtime_downloads = {
+      [`${process.platform}-${process.arch}`]: {
+        name: 'fake-runtime',
+        url: 'https://example.test/fake-runtime',
+        bytes: 1,
+        sha256: sha256('fake runtime'),
+        extracted_sha256: sha256(await readFile(library)),
+      },
+    };
+    const settings = generatedSettings(0);
+    const fixedReply = `dimension ${settings.dimension}\n`;
+    const input: EmbedJobInput = {
+      items: [
+        { id: 'query', task: 'query', text: query },
+        { id: 'document', task: 'document', text: secondHalf + document },
+      ],
+    };
+    const runs: { draw: string; id: string; observation: string }[] = [];
+    const mismatches: string[] = [];
+    for (const { field, value, accepted } of settingDraws(settings)) {
+      const draw = `${field}=${JSON.stringify(value)}`;
+      const registry = await load({ ...settings, runtime_downloads, [field]: value }).catch(
+        (error: unknown) => {
+          if (accepted) throw error;
+          expect(String(error)).toContain(modelName);
+          expect(String(error)).toContain(field);
+          return null;
+        },
+      );
+      if (!registry) continue;
+      if (!accepted) mismatches.push(`${draw} loaded instead of naming the invalid field`);
+
+      await writeFile(weights, fixedReply);
+      const outcome = await runNative(registry, weights, library, { input }).then(
+        ({ latency_ms: _, ...result }) => result,
+        (error: unknown) => {
+          // A dimension draw can disagree with the fixed reply. Compare the public rejection too.
+          if (field !== 'dimension' || !isModelCallError(error)) throw error;
+          expect(error.message).toMatch(/embedding dimension/i);
+          return { kind: error.kind, retryable: error.retryable, message: error.message };
+        },
+      );
+      const receipt = (await readFile(weights, 'utf8')).slice(fixedReply.length);
+      const calls = receipt.split('\n').filter(Boolean);
+      expect(calls.some((call) => call.startsWith('input '))).toBe(true);
+      // The image cap has no native call and these fixed requests carry only text.
+      const vectorCalls = calls.filter(
+        (call) => !/^(num_threads|min_log_level|device) /.test(call),
+      );
+      runs.push({
+        draw,
+        id: embedSpaceId(embedEntry(registry)),
+        observation: JSON.stringify({ calls: vectorCalls, outcome }),
+      });
+    }
+    for (const [index, left] of runs.entries()) {
+      for (const right of runs.slice(index + 1)) {
+        const sameId = left.id === right.id;
+        const sameRun = left.observation === right.observation;
+        if (sameId === sameRun) continue;
+        const difference = sameId ? 'same id, different runs' : 'different ids, same run';
+        mismatches.push(`${left.draw} vs ${right.draw}: ${difference}`);
+      }
+    }
+    expect(mismatches).toEqual([]);
+  });
+});
+
+test('must-hold: configured helper path is compared as given', async () => {
+  await withTempDir('olympus-embed-helper-path-', async (dir) => {
+    const { load, weights, library } = await fixture(dir);
+    const recordFile = join(dir, 'argv.jsonl');
+    const launcher = await writeFakeEmbedHelperScript(dir, { recordFile });
+    const script = await readFile(launcher, 'utf8');
+    await writeFile(launcher, `#!${process.execPath}\n${script}`);
+    await chmod(launcher, 0o700);
+    const shippedPath = fileURLToPath(
+      new URL('../src/local-runner/embed-helper.ts', import.meta.url),
+    );
+    const relativePath = relative(process.cwd(), shippedPath);
+    const registry = await load(generatedSettings(0));
+    await writeFile(weights, 'fake weights');
+
+    const argvByPath: string[][] = [];
+    for (const helperPath of [shippedPath, relativePath]) {
+      await writeFile(recordFile, '');
+      await runNative(registry, weights, library, { command: [launcher, helperPath] });
+      const [startup] = (await readFile(recordFile, 'utf8')).split('\n');
+      if (!startup) fail('The helper child did not record its arguments');
+      const { argv } = JSON.parse(startup) as { argv: string[] };
+      argvByPath.push(argv);
+    }
+    expect(argvByPath[0]).toContain('--config');
+    expect(argvByPath[1]).toEqual([relativePath, '--model', weights]);
+  });
 });
