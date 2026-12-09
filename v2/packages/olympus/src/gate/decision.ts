@@ -12,7 +12,7 @@ import {
   type VerbOutcome,
   type Verbs,
 } from '@olympus/memory-core';
-import { EngineApiError, type ManageExecutor, type TapProof } from '../contracts.ts';
+import { EngineApiError, type ManageExecutor } from '../contracts.ts';
 import { FOURTH_ITEM_REFUSAL } from '../delivery/index.ts';
 import type {
   ApprovalCheckRequest,
@@ -39,17 +39,13 @@ const invokeVerbsRead = (
   verbs: Verbs,
   scope: ReadScope,
   input: ReadInput,
-  options?: VerbCallOptions,
-): Promise<VerbOutcome<ReadResult>> => verbs.read(scope, input, options);
+  opts?: VerbCallOptions,
+) => verbs.read(scope, input, opts);
 
 export interface GateHandlerDeps extends ResponseDeps {
   readonly verbs: Verbs;
   readonly importRoot?: string;
   readonly findExecutor: (op: ManageOperation) => ManageExecutor;
-  readonly finish: <T extends object>(
-    asker: Asker,
-    outcome: VerbOutcome<T>,
-  ) => Promise<VerbOutcome<T>>;
 }
 
 interface ScopedReadPlan {
@@ -62,15 +58,12 @@ interface ScopedReadPlan {
 }
 
 function summarizeUnits(probe: readonly SecureUnitRef[], allowed: ReadonlySet<string>): string {
-  const titles = probe
-    .filter((entry) => allowed.has(entry.unit))
-    .map((entry) => entry.title)
-    .filter((title): title is string => Boolean(title));
+  const titles = probe.flatMap((e) => (allowed.has(e.unit) && e.title ? [e.title] : []));
   return titles.length > 0 ? titles.join(', ') : `${allowed.size} Secure item(s)`;
 }
 
 export function createGateHandlers(deps: GateHandlerDeps) {
-  const { verbs, policy, limits, nowMs, importRoot, approvals, caps, findExecutor, finish } = deps;
+  const { verbs, policy, limits, nowMs, importRoot, approvals, caps, findExecutor } = deps;
 
   const needsInteractiveApproval = (asker: Asker): boolean =>
     asker.permissions.readFollowsSetting &&
@@ -80,29 +73,30 @@ export function createGateHandlers(deps: GateHandlerDeps) {
     asker: Asker,
     omittedSecure: number,
   ): ApprovalPromptRef | undefined => {
-    const { context } = asker;
-    const job = context.scheduled_job;
+    const job = asker.context.scheduled_job;
     if (
       omittedSecure <= 0 ||
       !job ||
-      (context.session_kind !== 'cron' && context.session_kind !== 'heartbeat')
+      (asker.context.session_kind !== 'cron' && asker.context.session_kind !== 'heartbeat')
     ) {
       return undefined;
     }
-    const pending = approvals.getOrCreatePending({
-      callerKey: callerBindingKey(context),
-      callerLabel: asker.callerLabel,
-      requestHash: hashGateRequest('owner_rule', {
+    const { job_id, instructions_hash } = job;
+    return approvals.toPromptRef(
+      approvals.getOrCreatePending({
+        callerKey: callerBindingKey(asker.context),
+        callerLabel: asker.callerLabel,
+        requestHash: hashGateRequest('owner_rule', {
+          kind: 'scheduled_job_grant',
+          job_id,
+          instructions_hash,
+        }),
         kind: 'scheduled_job_grant',
-        job_id: job.job_id,
-        instructions_hash: job.instructions_hash,
+        summary: `Allow scheduled job ${job_id} to read Secure items`,
+        metadata: { job_id, instructions_hash },
+        nowMs: nowMs(),
       }),
-      kind: 'scheduled_job_grant',
-      summary: `Allow scheduled job ${job.job_id} to read Secure items`,
-      metadata: { job_id: job.job_id, instructions_hash: job.instructions_hash },
-      nowMs: nowMs(),
-    });
-    return approvals.toPromptRef(pending);
+    );
   };
 
   async function executeScopedRead(
@@ -112,30 +106,26 @@ export function createGateHandlers(deps: GateHandlerDeps) {
   ): Promise<VerbOutcome<EngineReadResult>> {
     const readOutcome = await invokeVerbsRead(verbs, plan.scope, input);
     if (readOutcome.status !== 'done') return readOutcome;
+    const { status: _done, ...readBody } = readOutcome;
     const prompt =
       plan.prompt ??
-      (plan.jobGrant ? maybeCreateJobGrant(asker, readOutcome.omitted_secure_count) : undefined);
+      (plan.jobGrant ? maybeCreateJobGrant(asker, readBody.omitted_secure_count) : undefined);
     const result: ReadResult = {
-      ...readOutcome,
-      ...(plan.deniedReason
-        ? { denied_reason: readOutcome.denied_reason ?? plan.deniedReason }
-        : {}),
+      ...readBody,
+      ...(plan.deniedReason ? { denied_reason: readBody.denied_reason ?? plan.deniedReason } : {}),
       ...(prompt ? { approval_required: prompt } : {}),
     };
     const entries = [...result.items, ...(result.messages ?? [])];
     const secureIds = plan.secure
       ? entries.filter((e) => e.secure && e.text !== null).map((e) => e.item_id)
       : [];
-    return finish(
+    return deliverRead(
+      deps,
       asker,
-      await deliverRead(
-        deps,
-        asker,
-        input,
-        result,
-        secureIds,
-        !plan.secure || Boolean(plan.skipMarker),
-      ),
+      input,
+      result,
+      secureIds,
+      !plan.secure || Boolean(plan.skipMarker),
     );
   }
 
@@ -192,15 +182,15 @@ export function createGateHandlers(deps: GateHandlerDeps) {
       return preview.allowedUnits.size === 0 ? null : makePrompt();
     }
     if (preview.allowedUnits.size === 0) {
-      return { scope: privScope(), deniedReason: FOURTH_ITEM_REFUSAL } as ScopedReadPlan;
+      return { scope: privScope(), deniedReason: FOURTH_ITEM_REFUSAL };
     }
     const claimed = approvals.claimApproved(callerKey, requestHash, now);
-    if (!claimed) return { scope: privScope(), prompt: makePrompt() } as ScopedReadPlan;
+    if (!claimed) return { scope: privScope(), prompt: makePrompt() };
     const namedSet = new Set(approvedUnitsOf(claimed) ?? []);
     const candidateUnits = units.filter((unit) => namedSet.has(unit));
-    if (candidateUnits.length === 0)
-      return { scope: privScope(), jobGrant: true } as ScopedReadPlan;
-    return planReserved(candidateUnits, preview.blockedUnits.size > 0);
+    return candidateUnits.length === 0
+      ? { scope: privScope(), jobGrant: true }
+      : planReserved(candidateUnits, preview.blockedUnits.size > 0);
   }
 
   async function runManage(
@@ -221,14 +211,17 @@ export function createGateHandlers(deps: GateHandlerDeps) {
     try {
       resolved = await resolveManageTargets(rawOp, verbs, mintMetadataScope(asker.callerId));
       if (resolved.status === 'ambiguous') {
-        return mode === 'check' ? null : finish(asker, { status: 'done', ...resolved.result });
+        return mode === 'check' ? null : { status: 'done', ...resolved.result };
       }
       operation = resolved.operation;
-      if (operation.action === 'setup' && operation.op === 'import_archive') {
+      const rawOperation = operation as Record<string, unknown>;
+      if (rawOperation.action === 'setup' && rawOperation.op === 'import_archive') {
+        const archivePath =
+          typeof rawOperation.archive_path === 'string' ? rawOperation.archive_path : undefined;
         operation = {
-          ...operation,
-          archive_path: await resolveImportArchivePath(operation.archive_path, importRoot),
-        };
+          ...rawOperation,
+          archive_path: await resolveImportArchivePath(archivePath, importRoot),
+        } as unknown as ManageOperation;
       }
       executor = findExecutor(operation);
     } catch (err) {
@@ -270,32 +263,29 @@ export function createGateHandlers(deps: GateHandlerDeps) {
     };
 
     if (mode === 'check') {
-      if (asker.freshTouch || approvals.findApprovedUnconsumed(callerKey, requestHash, now))
+      if (asker.freshTouch || approvals.findApprovedUnconsumed(callerKey, requestHash, now)) {
         return null;
+      }
       if (tableTap) return holdTap(tableTap).prompt;
       const checkRes = await executor.execute(operation, context, 'check', callId);
       return checkRes.status === 'needs_tap' ? holdTap(checkRes).prompt : null;
     }
 
     const heldOutcome = (req: Parameters<typeof holdTap>[0]) => {
-      const held = holdTap(req);
-      return finish(asker, emptyManage(operation.action, held.summary, held.prompt));
+      const { summary, prompt } = holdTap(req);
+      return emptyManage(operation.action, summary, prompt);
     };
-
     const tapGiven =
       asker.freshTouch || approvals.claimApproved(callerKey, requestHash, now) !== null;
     if (tableTap && !tapGiven) return heldOutcome(tableTap);
-    const tap: TapProof = tapGiven ? 'given' : 'none';
-    const execRes = await executor.execute(operation, context, tap, callId);
+    const execRes = await executor.execute(operation, context, tapGiven ? 'given' : 'none', callId);
     if (execRes.status === 'needs_tap') return heldOutcome(execRes);
     if (execRes.status === 'no_tap_needed') {
-      return finish(asker, emptyManage(operation.action, 'No change applied.'));
+      return emptyManage(operation.action, 'No change applied.');
     }
-    if (execRes.outcome.status !== 'done') return execRes.outcome;
-    return finish(asker, {
-      ...attachResolvedLabels(execRes.outcome, resolved.resolvedLabels),
-      status: 'done',
-    });
+    return execRes.outcome.status !== 'done'
+      ? execRes.outcome
+      : { ...attachResolvedLabels(execRes.outcome, resolved.resolvedLabels), status: 'done' };
   }
 
   return {
@@ -304,15 +294,16 @@ export function createGateHandlers(deps: GateHandlerDeps) {
     async read(asker: Asker, rawInput: ReadInput): Promise<VerbOutcome<EngineReadResult>> {
       const input = sanitizeReadInput(rawInput);
       const { callerId, context, permissions } = asker;
-      if (permissions.read === 'none')
+      if (permissions.read === 'none') {
         return { status: 'done', items: [], omitted_secure_count: 0 };
+      }
       if (input.send_to_owner === true && context.supports_direct_send && !permissions.directSend) {
-        return finish(asker, {
+        return {
           status: 'done',
           items: [],
           omitted_secure_count: 0,
           denied_reason: 'Direct send requires an owner turn.',
-        });
+        };
       }
       if (permissions.read === 'private') {
         return executeScopedRead(asker, input, {
@@ -344,20 +335,19 @@ export function createGateHandlers(deps: GateHandlerDeps) {
       if (asker.kind === 'nobody') return null;
       if (request.verb === 'read') {
         const input = sanitizeReadInput(request.input);
-        if (
-          asker.permissions.read !== 'secure' ||
-          !asker.permissions.readCapped ||
-          (input.send_to_owner === true &&
-            asker.context.supports_direct_send &&
-            !asker.permissions.directSend)
-        ) {
+        const blockedDirect =
+          input.send_to_owner === true &&
+          asker.context.supports_direct_send &&
+          !asker.permissions.directSend;
+        if (asker.permissions.read !== 'secure' || !asker.permissions.readCapped || blockedDirect) {
           return null;
         }
         return (await planInteractiveRead(asker, input, 'check')) as ApprovalPromptRef | null;
       }
       if (request.verb === 'answer') {
-        if (asker.permissions.read !== 'secure' || !asker.permissions.readFollowsSetting)
+        if (asker.permissions.read !== 'secure' || !asker.permissions.readFollowsSetting) {
           return null;
+        }
         const existing = approvals.findExistingPending(
           callerBindingKey(asker.context),
           hashGateRequest('answer', sanitizeAnswerInput(request.input)),

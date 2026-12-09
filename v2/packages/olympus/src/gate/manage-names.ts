@@ -51,22 +51,20 @@ export async function resolveManageTargets(
   verbs: Verbs,
   scope: ReadScope,
 ): Promise<ResolveManageResult> {
-  if (
-    operation.action !== 'setup' &&
-    operation.action !== 'privacy' &&
-    operation.action !== 'people'
-  ) {
+  const action = operation.action as string;
+  if (action !== 'setup' && action !== 'privacy' && action !== 'people') {
     return { status: 'resolved', operation, resolvedLabels: [] };
   }
   const bag: Record<string, unknown> = { ...operation };
+  const targetKind = bag['target_kind'] as OwnerRuleTargetKind | undefined;
   const labels: string[] = [];
   const pairs: readonly (readonly [string, string, readonly CandidateKind[] | 'id_only'])[] =
-    operation.action === 'setup'
+    action === 'setup'
       ? [['folder_id', 'folder', ['folder']]]
-      : operation.action === 'privacy'
+      : action === 'privacy'
         ? [
             ['item_id', 'item', ['item']],
-            ['target_id', 'target', kindsForPrivacyTarget(operation.target_kind)],
+            ['target_id', 'target', kindsForPrivacyTarget(targetKind)],
           ]
         : [
             ['person_id', 'person', ['person']],
@@ -74,9 +72,7 @@ export async function resolveManageTargets(
             [
               'target_id',
               'target',
-              operation.target_kind === 'item' || operation.target_kind === 'folder'
-                ? [operation.target_kind]
-                : ['folder', 'item'],
+              targetKind === 'item' || targetKind === 'folder' ? [targetKind] : ['folder', 'item'],
             ],
           ];
 
@@ -85,14 +81,13 @@ export async function resolveManageTargets(
       throw new EngineApiError('bad_request', `Give ${idKey} or ${nameKey}, never both.`);
     }
   }
-  const targetKindLabel = 'target_kind' in operation ? operation.target_kind : undefined;
   for (const [idKey, nameKey, kinds] of pairs) {
     const query = bag[nameKey];
     if (typeof query !== 'string') continue;
     if (kinds === 'id_only') {
       throw new EngineApiError(
         'bad_request',
-        `Specify ${targetKindLabel ?? 'this target'} by ${idKey}, not ${nameKey}.`,
+        `Specify ${targetKind ?? 'this target'} by ${idKey}, not ${nameKey}.`,
       );
     }
     const matches = query.trim().length > 0 ? await verbs.resolveNames(scope, query, kinds) : [];
@@ -106,7 +101,7 @@ export async function resolveManageTargets(
             : `Multiple matches found for "${query}". Choose one by id.`;
       return {
         status: 'ambiguous',
-        result: { action: operation.action, summary, candidates: matches },
+        result: { action, summary, candidates: matches } as ManageResult,
       };
     }
     labels.push(winner.title);

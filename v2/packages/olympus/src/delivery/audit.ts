@@ -1,10 +1,29 @@
-// Content-free audit log (`audit.jsonl`) with size-based rotation and delivery ack tracking (R12, R18).
+// Content-free audit log (`audit.jsonl`) with no-follow opens, size rotation, and post-send delivery acks (R12, R18, A46).
 
-import { appendFile, mkdir, rename, stat } from 'node:fs/promises';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  writeSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { CallerContext, Limits, SurfaceKind } from '@olympus/memory-core';
-import type { SecureSendMode } from '../contracts.ts';
-import type { DeliveryAckRequest } from '../engine/api-types.ts';
+import type {
+  CallerContext,
+  DirectSendReceipt,
+  Limits,
+  ReadResult,
+  SurfaceKind,
+} from '@olympus/memory-core';
+import { EngineApiError, type SecureSendMode } from '../contracts.ts';
+import type {
+  DeliveryAckRefusalCode,
+  DeliveryAckRequest,
+  DeliveryAckResponse,
+} from '../engine/api-types.ts';
+import { confirmDirectSendResult } from './direct-send.ts';
 
 export interface SecureAuditEntry {
   readonly ts: number;
@@ -17,127 +36,164 @@ export interface SecureAuditEntry {
   readonly session_id: string;
   readonly turn_id: string | null;
   readonly delivery_id?: string;
-  readonly status?: 'sent' | 'failed';
+  readonly status?: 'handed_off' | 'sent' | 'failed' | 'not_confirmed';
   readonly parts_sent?: number;
 }
 
-export interface PendingDelivery {
-  readonly surfaceTokenId: string;
-  readonly surface: SurfaceKind;
-  readonly sessionId: string;
-  readonly turnId: string | null;
-  readonly itemIds: readonly string[];
-  readonly chars: number;
-  readonly mode: SecureSendMode;
-  readonly createdAt?: number;
-}
+export type AuditCallerMeta = Pick<
+  CallerContext,
+  'surface' | 'surface_token_id' | 'session_id' | 'turn_id'
+>;
 
-export interface FailedDeliveryRef {
-  readonly deliveryId: string;
+export interface PendingDelivery {
+  readonly caller: AuditCallerMeta;
   readonly itemIds: readonly string[];
+  readonly mode: SecureSendMode;
+  readonly createdAt: number;
+  readonly reply: ReadResult;
+  readonly receipt: DirectSendReceipt;
 }
 
 export type AuditLogger = ReturnType<typeof createAuditLogger>;
 
+const AUDIT_OPEN_FLAGS =
+  constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW;
+const NON_REGULAR_ERRNOS = new Set(['ELOOP', 'EISDIR', 'ENOTDIR', 'ENXIO']);
+
+export const nonRegularGateFileError = (): EngineApiError =>
+  new EngineApiError('forbidden', 'Gate state file must be a regular file.', {
+    reason: 'non_regular_file',
+  });
+
+/** Opens `filePath` with `O_NOFOLLOW` and verifies it is a regular file; returns null on ENOENT when allowed. */
+export function openRegularFileSync(
+  filePath: string,
+  flags: number,
+  allowMissing = false,
+): { readonly fd: number; readonly size: number } | null {
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags | constants.O_NOFOLLOW);
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (allowMissing && code === 'ENOENT') return null;
+    if (typeof code === 'string' && NON_REGULAR_ERRNOS.has(code)) throw nonRegularGateFileError();
+    throw err;
+  }
+  const st = fstatSync(fd);
+  if (!st.isFile()) {
+    closeSync(fd);
+    throw nonRegularGateFileError();
+  }
+  return { fd, size: st.size };
+}
+
+const ackRefusal = (
+  code: 'not_found' | 'forbidden' | 'bad_request',
+  reason: DeliveryAckRefusalCode,
+  message: string,
+): EngineApiError => new EngineApiError(code, message, { reason });
+
 export function createAuditLogger(params: { readonly dataDir?: string; readonly limits: Limits }) {
   const filePath = params.dataDir ? join(params.dataDir, 'audit.jsonl') : null;
   const pending = new Map<string, PendingDelivery>();
-  const unnotifiedFailed: FailedDeliveryRef[] = [];
   let failedCount = 0;
   let dirReady = false;
-  let currentBytes: number | null = null;
-  let writeChain: Promise<void> = Promise.resolve();
 
-  const record = async (entry: SecureAuditEntry): Promise<void> => {
+  const appendEntry = (entry: SecureAuditEntry): void => {
     if (!filePath) return;
+    if (!dirReady) {
+      mkdirSync(dirname(filePath), { recursive: true });
+      dirReady = true;
+    }
     const line = `${JSON.stringify(entry)}\n`;
     const incoming = Buffer.byteLength(line, 'utf8');
-    const run = async (): Promise<void> => {
-      if (!dirReady) {
-        await mkdir(dirname(filePath), { recursive: true });
-        dirReady = true;
-      }
-      if (currentBytes === null) {
-        currentBytes = await stat(filePath).then(
-          (s) => s.size,
-          (err: { code?: unknown }) => {
-            if (err?.code === 'ENOENT') return 0;
-            throw err;
-          },
-        );
-      }
-      if (currentBytes > 0 && currentBytes + incoming > params.limits.AUDIT_LOG_MAX_BYTES) {
-        await rename(filePath, `${filePath}.1`);
-        currentBytes = 0;
-      }
-      await appendFile(filePath, line, 'utf8');
-      currentBytes += incoming;
-    };
-    writeChain = writeChain.then(run, run);
-    await writeChain;
+    let opened = openRegularFileSync(filePath, AUDIT_OPEN_FLAGS)!;
+    if (opened.size > 0 && opened.size + incoming > params.limits.AUDIT_LOG_MAX_BYTES) {
+      closeSync(opened.fd);
+      renameSync(filePath, `${filePath}.1`);
+      opened = openRegularFileSync(filePath, AUDIT_OPEN_FLAGS)!;
+    }
+    try {
+      writeSync(opened.fd, line, undefined, 'utf8');
+    } finally {
+      closeSync(opened.fd);
+    }
   };
 
-  /** Single path that ends any pending delivery; every non-sent ending stays until noticed. */
-  const endDelivery = async (
+  const endDelivery = (
     deliveryId: string,
-    status: 'sent' | 'failed',
+    info: PendingDelivery,
+    status: 'sent' | 'failed' | 'not_confirmed',
     nowMs: number,
     partsSent?: number,
-  ): Promise<boolean> => {
-    const info = pending.get(deliveryId);
-    if (!info) return false;
+  ): void => {
     pending.delete(deliveryId);
-    if (status !== 'sent') {
-      failedCount += 1;
-      unnotifiedFailed.push({ deliveryId, itemIds: info.itemIds });
-    }
-    await record({
+    if (status !== 'sent') failedCount += 1;
+    const { surface, surface_token_id, session_id, turn_id } = info.caller;
+    appendEntry({
       ts: nowMs,
       event: 'delivery_ack',
       item_ids: info.itemIds,
-      chars: info.chars,
+      chars: info.receipt.chars,
       mode: info.mode,
-      surface: info.surface,
-      surface_token_id: info.surfaceTokenId,
-      session_id: info.sessionId,
-      turn_id: info.turnId,
+      surface,
+      surface_token_id,
+      session_id,
+      turn_id: turn_id ?? null,
       delivery_id: deliveryId,
       status,
       parts_sent: partsSent,
     });
-    return true;
+  };
+
+  const expireDeliveries = (nowMs: number): void => {
+    if (pending.size === 0) return;
+    const windowMs = params.limits.TURN_FALLBACK_WINDOW_MS;
+    for (const [id, info] of Array.from(pending.entries())) {
+      if (nowMs >= info.createdAt + windowMs) endDelivery(id, info, 'not_confirmed', nowMs);
+    }
   };
 
   return {
-    record,
+    record: async (entry: SecureAuditEntry): Promise<void> => appendEntry(entry),
     registerDelivery: (id: string, info: PendingDelivery): void => void pending.set(id, info),
+    expireDeliveries,
     async acknowledgeDelivery(p: {
       readonly deliveryId: string;
       readonly surfaceTokenId: string;
       readonly ack: DeliveryAckRequest;
       readonly nowMs: number;
-    }): Promise<boolean> {
+    }): Promise<DeliveryAckResponse> {
       const info = pending.get(p.deliveryId);
-      if (!info || info.surfaceTokenId !== p.surfaceTokenId) return false;
-      return endDelivery(p.deliveryId, p.ack.status, p.nowMs, p.ack.parts_sent);
-    },
-    async takeFailedDeliveries(
-      c: CallerContext,
-      nowMs: number,
-    ): Promise<readonly FailedDeliveryRef[]> {
-      const curTurn = c.turn_id ?? null;
-      for (const [id, info] of Array.from(pending.entries())) {
-        const sameTurn =
-          info.surfaceTokenId === c.surface_token_id &&
-          info.sessionId === c.session_id &&
-          info.turnId === curTurn &&
-          (info.turnId !== null ||
-            info.createdAt === undefined ||
-            nowMs < info.createdAt + params.limits.TURN_FALLBACK_WINDOW_MS);
-        if (!sameTurn) await endDelivery(id, 'failed', nowMs);
+      if (!info) {
+        expireDeliveries(p.nowMs);
+        throw ackRefusal('not_found', 'unknown_delivery', 'Pending delivery not found.');
       }
-      return unnotifiedFailed.splice(0);
+      if (info.caller.surface_token_id !== p.surfaceTokenId) {
+        throw ackRefusal('forbidden', 'caller_mismatch', 'Delivery belongs to another token.');
+      }
+      const expired = p.nowMs >= info.createdAt + params.limits.TURN_FALLBACK_WINDOW_MS;
+      endDelivery(
+        p.deliveryId,
+        info,
+        expired ? 'not_confirmed' : p.ack.status,
+        p.nowMs,
+        expired ? undefined : p.ack.parts_sent,
+      );
+      expireDeliveries(p.nowMs);
+      if (expired) {
+        throw ackRefusal('bad_request', 'expired', 'Delivery acknowledgement window has expired.');
+      }
+      return {
+        acknowledged: true,
+        result:
+          p.ack.status === 'sent' ? confirmDirectSendResult(info.reply, info.receipt) : info.reply,
+      };
     },
-    counts: () => ({ pending: pending.size, failed: failedCount }),
+    counts(nowMs?: number) {
+      if (nowMs !== undefined) expireDeliveries(nowMs);
+      return { pending: pending.size, failed: failedCount };
+    },
   };
 }

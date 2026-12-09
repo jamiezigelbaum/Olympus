@@ -11,6 +11,7 @@ import {
   type ItemCard,
   type LimitName,
   type ReadItemPayload,
+  type ReadResult,
   type SearchHit,
   type TurnFacts,
 } from '@olympus/memory-core';
@@ -23,6 +24,7 @@ import {
   type DeliveryAckRequest,
   type EngineReadResult,
   type HealthResponse,
+  type LimitsResponse,
   type ManageRequest,
   type StatusResponse,
   type VerbAnswerRequest,
@@ -197,6 +199,7 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
   const approvalChannels = options.approvalChannels ?? ['openclaw'];
   let askMeFirst = options.askMeFirst ?? false;
   let directSendHandoff = options.directSendHandoff;
+  const pendingDeliveries = new Map<string, { result: ReadResult; chars: number; parts: number }>();
   let runningPollsBeforeDone = options.runningPollsBeforeDone ?? 0;
   let failDeliveryAck = options.failDeliveryAck ?? false;
   let standingJobGrants = [...(options.standingJobGrants ?? [])];
@@ -347,6 +350,15 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       return;
     }
 
+    if (method === 'GET' && path === ENGINE_V1_ROUTES.limits) {
+      const payload: LimitsResponse = {
+        engine_version: '2.0.0-test',
+        limits: resolvedLimits.entries,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
     if (method === 'GET' && path === ENGINE_V1_ROUTES.status) {
       const payload: StatusResponse = {
         engine_version: '2.0.0-test',
@@ -426,7 +438,25 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
         });
         return;
       }
-      sendJson(res, 200, { acknowledged: true });
+      const pending = pendingDeliveries.get(delivery_id);
+      if (!pending) {
+        sendJson(res, 404, { error: { code: 'not_found', message: 'Unknown fixture delivery' } });
+        return;
+      }
+      pendingDeliveries.delete(delivery_id);
+      const ack = body as DeliveryAckRequest;
+      const result: ReadResult =
+        ack.status === 'sent'
+          ? {
+              ...pending.result,
+              items: pending.result.items.map((row) => ({
+                ...row,
+                omitted_reason: 'sent_to_owner',
+              })),
+              direct_send: { sent: true, chars: pending.chars, parts: pending.parts },
+            }
+          : pending.result;
+      sendJson(res, 200, { acknowledged: true, result });
       return;
     }
 
@@ -502,26 +532,32 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
         });
         return;
       }
-      const result: { status: 'done' } & EngineReadResult = {
-        status: 'done',
-        items:
-          reqBody.input.send_to_owner && directSendHandoff
-            ? []
-            : [
-                {
-                  ...SAMPLE_READ_ITEM,
-                  item_id: reqBody.input.item_ids?.[0] ?? SAMPLE_READ_ITEM.item_id,
-                  text: `Synthetic verbatim text for ${reqBody.input.item_ids?.[0] ?? SAMPLE_READ_ITEM.item_id}.`,
-                },
-              ],
+      const handoff = reqBody.input.send_to_owner ? directSendHandoff : undefined;
+      const itemId = reqBody.input.item_ids?.[0] ?? SAMPLE_READ_ITEM.item_id;
+      const row = { ...SAMPLE_READ_ITEM, item_id: itemId };
+      const result: ReadResult = {
+        items: [
+          handoff
+            ? { ...row, text: null, heading: null, omitted_reason: 'send_not_confirmed' }
+            : { ...row, text: `Synthetic verbatim text for ${itemId}.` },
+        ],
         ...(reqBody.input.filter ? { messages: [], next_cursor: 'cursor-page-2' } : {}),
-        ...(reqBody.input.send_to_owner && directSendHandoff
-          ? { direct_send: directSendHandoff.receipt, direct_send_handoff: directSendHandoff }
-          : {}),
         secure_marker: 'Secure, sent at your request',
         omitted_secure_count: 0,
       };
-      sendJson(res, 200, result);
+      if (handoff) {
+        const parts = handoff.attachment ? 1 : handoff.parts.length;
+        const chars =
+          handoff.attachment?.content.length ??
+          handoff.parts.reduce((sum, part) => sum + part.text.length, 0);
+        pendingDeliveries.set(handoff.delivery_id, { result, chars, parts });
+      }
+      const wire: { status: 'done' } & EngineReadResult = {
+        status: 'done',
+        ...result,
+        ...(handoff ? { direct_send_handoff: handoff } : {}),
+      };
+      sendJson(res, 200, wire);
       return;
     }
 

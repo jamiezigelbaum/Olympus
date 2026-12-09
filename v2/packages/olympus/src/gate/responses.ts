@@ -34,19 +34,22 @@ const EMPTY_COUNTS = {
   names_only_count: 0,
 } as const;
 
-export function emptyList(input: ListInput): VerbOutcome<ListResult> {
+export const emptyList = (input: ListInput): VerbOutcome<ListResult> => {
   const kind = input.kind ?? 'items';
   return {
     status: 'done',
     kind,
-    ...(kind === 'items' ? { items: [] } : {}),
-    ...(kind === 'conversations' ? { conversations: [] } : {}),
-    ...(kind === 'folders' ? { folders: [] } : {}),
-    ...(kind === 'count' ? { counts: [], exact_count: 0 } : {}),
+    ...(kind === 'items'
+      ? { items: [] }
+      : kind === 'conversations'
+        ? { conversations: [] }
+        : kind === 'folders'
+          ? { folders: [] }
+          : { counts: [], exact_count: 0 }),
     total_matching: 0,
     next_cursor: null,
   };
-}
+};
 
 export const emptySearch = (): VerbOutcome<SearchResult> => ({
   status: 'done',
@@ -56,7 +59,7 @@ export const emptySearch = (): VerbOutcome<SearchResult> => ({
   pool_capped: false,
 });
 
-export const emptyAnswer = (): VerbOutcome<AnswerResult> => ({
+export const emptyAnswer = (): { readonly status: 'done' } & AnswerResult => ({
   status: 'done',
   answer: '',
   citations: [],
@@ -94,19 +97,14 @@ export function emptyManage(
       },
     };
   }
-  if (action === 'doctor') return { status: 'done', action, summary, checks: [], passkeys: [] };
-  if (action === 'models')
-    return { status: 'done', action, summary, assignments: [], approval_required };
-  return { status: 'done', action, summary, approval_required };
+  const extra =
+    action === 'doctor'
+      ? { checks: [], passkeys: [] }
+      : (action as string) === 'models'
+        ? { assignments: [], approval_required }
+        : { approval_required };
+  return { status: 'done', action, summary, ...extra } as unknown as VerbOutcome<ManageResult>;
 }
-
-export const withNotice = <T extends object>(
-  outcome: VerbOutcome<T>,
-  notice?: string,
-): VerbOutcome<T> =>
-  notice && outcome.status === 'done'
-    ? ({ ...outcome, delivery_notice: notice } as VerbOutcome<T>)
-    : outcome;
 
 const auditMeta = (c: CallerContext, mode: SecureSendMode, ts: number) => ({
   ts,
@@ -152,30 +150,34 @@ export async function deliverRead(
   const now = deps.nowMs();
   const mode = currentPolicy.secure_send_mode;
   const handoff = delivered.result.direct_send_handoff;
-  if (handoff) {
-    const entries = [...result.items, ...(result.messages ?? [])];
+  if (handoff && delivered.directSendReceipt) {
+    const { direct_send_handoff: _omitted, ...reply } = delivered.result;
+    const itemIds = [...result.items, ...(result.messages ?? [])]
+      .filter((e) => e.text !== null)
+      .map((e) => e.item_id);
     deps.audit.registerDelivery(handoff.delivery_id, {
-      surfaceTokenId: context.surface_token_id,
-      surface: context.surface,
-      sessionId: context.session_id,
-      turnId: context.turn_id ?? null,
-      itemIds: entries.filter((e) => e.text !== null).map((e) => e.item_id),
-      chars: handoff.receipt.chars,
+      caller: context,
+      itemIds,
       mode,
       createdAt: now,
+      reply,
+      receipt: delivered.directSendReceipt,
     });
   }
   if (secureIds.length > 0) {
-    const deliveredEntries = [...delivered.result.items, ...(delivered.result.messages ?? [])];
     const chars = handoff
-      ? handoff.receipt.chars
-      : deliveredEntries.reduce((sum, e) => sum + (e.secure && e.text ? e.text.length : 0), 0);
+      ? delivered.directSendChars
+      : [...delivered.result.items, ...(delivered.result.messages ?? [])].reduce(
+          (sum, e) => sum + (e.secure && e.text ? e.text.length : 0),
+          0,
+        );
     await deps.audit.record({
       ...auditMeta(context, mode, now),
       event: handoff ? 'secure_direct_send' : 'secure_read',
       item_ids: secureIds,
       chars,
       delivery_id: handoff?.delivery_id,
+      ...(handoff ? { status: 'handed_off' as const } : {}),
     });
   }
   return { status: 'done', ...delivered.result };
@@ -227,9 +229,7 @@ export async function finalizeAnswer(
         nowMs: now,
       });
       return {
-        status: 'done',
-        answer: '',
-        citations: [],
+        ...emptyAnswer(),
         coverage: outcome.coverage,
         model_used: outcome.model_used,
         secure: true,
@@ -239,14 +239,16 @@ export async function finalizeAnswer(
   }
   deps.caps.commitAnswerChars(asker, effectiveLen, now);
   await recordAudit(effectiveLen);
-  if (outcome.answer.length > remaining) {
-    return {
-      ...outcome,
-      answer: `${outcome.answer.slice(0, remaining)}\n${ANSWER_TURN_CAP_HINT}`,
-      truncated_at_turn_cap: true,
-      continuation_hint: ANSWER_TURN_CAP_HINT,
-      secure_marker: SECURE_SENT_MARKER,
-    };
-  }
-  return { ...outcome, secure_marker: SECURE_SENT_MARKER };
+  const capped = outcome.answer.length > remaining;
+  return {
+    ...outcome,
+    ...(capped
+      ? {
+          answer: `${outcome.answer.slice(0, remaining)}\n${ANSWER_TURN_CAP_HINT}`,
+          truncated_at_turn_cap: true,
+          continuation_hint: ANSWER_TURN_CAP_HINT,
+        }
+      : {}),
+    secure_marker: SECURE_SENT_MARKER,
+  };
 }

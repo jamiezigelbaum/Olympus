@@ -1,3 +1,4 @@
+// Class door for connect_source: Gate.checkApproval, Gate.manage and Gate.decideApproval.
 import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, test } from '../../../../../testkit.ts';
@@ -68,6 +69,9 @@ for (const { name, operation } of tapCases) {
       handles: (request) =>
         request.action === operation.action && 'op' in request && request.op === operation.op,
       async execute(request, _caller, tap) {
+        if (request.action === 'setup' && request.op === 'connect_source' && tap !== 'given') {
+          return { status: 'needs_tap', kind: 'connect_source', summary: 'Connect a source' };
+        }
         if (tap === 'check') return { status: 'no_tap_needed' };
         changes.push({ operation: structuredClone(request), tap });
         const outcome =
@@ -216,5 +220,64 @@ test('must-hold: import_archive refuses a symlink outside the import root', asyn
       }
     });
     expect(dispatched).toHaveLength(1);
+  });
+});
+
+test('must-hold: connect_source skips a tap only to finish a live approved sign-in', async () => {
+  const account = 'approved-account';
+  let live = false;
+  const writes: string[] = [];
+  const settings: ManageExecutor = {
+    handles: (request) => request.action === 'setup' && request.op === 'connect_source',
+    async execute(request, _caller, tap) {
+      if (request.action !== 'setup' || request.op !== 'connect_source') {
+        throw new Error('Expected connect_source');
+      }
+      const finishesApprovedSignIn = live && request.account_id === account;
+      if (tap !== 'given' && !finishesApprovedSignIn) {
+        return { status: 'needs_tap', kind: 'connect_source', summary: 'Connect a source' };
+      }
+      if (tap === 'check') return { status: 'no_tap_needed' };
+      writes.push(finishesApprovedSignIn ? 'finish approved sign-in' : 'begin approved sign-in');
+      live = !finishesApprovedSignIn;
+      return {
+        status: 'settled',
+        outcome: { status: 'done', action: 'setup', summary: 'Sign-in advanced' },
+      };
+    },
+  };
+  await withGate({ settings }, async ({ gate }) => {
+    const caller = owner();
+    const turn = required(caller.turn);
+    const begin = { action: 'setup', op: 'connect_source', source: 'synthetic-source' } as const;
+    const finish = { ...begin, account_id: account };
+    const other = { ...begin, account_id: 'different-account' };
+    const check = (operation: ManageOperation) =>
+      gate.checkApproval(caller, { verb: 'manage', operation, turn });
+    const first = required(await check(begin));
+    const held = done(await gate.manage(caller, begin));
+    expect('approval_required' in held && held.approval_required).toEqual(first);
+    expect(writes).toEqual([]);
+    await gate.decideApproval(caller, first.approval_id, 'approve', 'openclaw');
+    done(await gate.manage(caller, begin));
+    const otherPrompt = required(await check(other));
+    const otherRecord = await gate.getApproval(caller, otherPrompt.approval_id);
+    expect(required(otherRecord).kind).toBe('connect_source');
+    done(await gate.manage(caller, other));
+    expect(writes).toEqual(['begin approved sign-in']);
+
+    const finishCheck = await check(finish);
+    const finished = done(await gate.manage(caller, finish));
+    expect({ finishCheck, writes }).toEqual({
+      finishCheck: null,
+      writes: ['begin approved sign-in', 'finish approved sign-in'],
+    });
+    expect('approval_required' in finished).toBe(false);
+
+    const finishPrompt = required(await check(finish));
+    const finishRecord = await gate.getApproval(caller, finishPrompt.approval_id);
+    expect(required(finishRecord).kind).toBe('connect_source');
+    done(await gate.manage(caller, finish));
+    expect(writes).toHaveLength(2);
   });
 });

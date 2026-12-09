@@ -11,6 +11,7 @@ import {
 import { expect, test } from '../../../../testkit.ts';
 import {
   ENGINE_V1_ROUTES,
+  type DeliveryAckRequest,
   type EngineReadResult,
   type VerbReadRequest,
 } from '../../src/engine/api-types.ts';
@@ -143,14 +144,37 @@ test('must-hold: read replies conserve resolved entries and exact delivered text
         const mix = await seedReadMix(fixture);
         const captured: (EngineReadResult & { status: 'done' })[] = [];
         let sentBodies: Buffer[] = [];
+        const deliveryAcks: DeliveryAckRequest[] = [];
+        let acknowledged: ReadResult | undefined;
+        let handoffCaller: ReturnType<typeof owner> | undefined;
         const engine = await startFakeEngine({
           async reply(request, response) {
-            if (request.path !== ENGINE_V1_ROUTES.verbRead) return false;
-            const { input, turn } = request.body as VerbReadRequest;
-            const wire = done(await fixture.gate.read(owner(turn), input));
-            captured.push(wire);
+            if (request.path === ENGINE_V1_ROUTES.verbRead) {
+              const { input, turn } = request.body as VerbReadRequest;
+              handoffCaller = owner(turn);
+              const wire = done(await fixture.gate.read(handoffCaller, input));
+              captured.push(wire);
+              response.setHeader('content-type', 'application/json');
+              response.end(JSON.stringify(wire));
+              return true;
+            }
+            const handoff = captured[0]?.direct_send_handoff;
+            if (!handoff) return false;
+            const ackPath = ENGINE_V1_ROUTES.deliveryAck.replace(
+              ':delivery_id',
+              handoff.delivery_id,
+            );
+            if (request.path !== ackPath) return false;
+            const ack = request.body as DeliveryAckRequest;
+            deliveryAcks.push(ack);
+            const confirmation = await fixture.gate.acknowledgeDelivery(
+              required(handoffCaller),
+              handoff.delivery_id,
+              ack,
+            );
+            acknowledged = confirmation.result;
             response.setHeader('content-type', 'application/json');
-            response.end(JSON.stringify(wire));
+            response.end(JSON.stringify(confirmation));
             return true;
           },
         });
@@ -193,7 +217,8 @@ test('must-hold: read replies conserve resolved entries and exact delivered text
                 const cell = `${mode} / ${app} / send=${send_to_owner} / ${label}`;
                 const problems: string[] = [];
                 const direct = app === 'openclaw' && send_to_owner;
-                const acknowledgementsBefore = engine.deliveryAcks.length;
+                const acknowledgementsBefore = deliveryAcks.length;
+                acknowledged = undefined;
                 sentBodies = [];
                 captured.length = 0;
                 recorded.length = 0;
@@ -209,13 +234,19 @@ test('must-hold: read replies conserve resolved entries and exact delivered text
                     ...modelReply
                   } = required(captured[0]);
                   try {
-                    reply = JSON.parse(required(result.content[0]?.text));
+                    const { status: _status, ...payload } = JSON.parse(
+                      required(result.content[0]?.text),
+                    );
+                    reply = payload;
                   } catch {
                     reply = { items: [], omitted_secure_count: 0 };
                   }
                   if (
                     result.isError === true ||
-                    !isDeepStrictEqual(reply, JSON.parse(JSON.stringify(modelReply)))
+                    !isDeepStrictEqual(
+                      reply,
+                      JSON.parse(JSON.stringify(acknowledged ?? modelReply)),
+                    )
                   ) {
                     problems.push('OpenClaw changed the engine reply');
                   }
@@ -301,10 +332,10 @@ test('must-hold: read replies conserve resolved entries and exact delivered text
                 if (reply.direct_send?.sent !== (expectedBodies.length > 0 ? true : undefined)) {
                   problems.push('reply has the wrong delivery receipt');
                 }
-                const acks = engine.deliveryAcks.slice(acknowledgementsBefore);
+                const acks = deliveryAcks.slice(acknowledgementsBefore);
                 if (
                   acks.length !== Number(expectedBodies.length > 0) ||
-                  acks.some(({ ack }) => ack.status !== 'sent')
+                  acks.some((ack) => ack.status !== 'sent')
                 ) {
                   problems.push('OpenClaw did not acknowledge the released text exactly once');
                 }

@@ -27,6 +27,8 @@ import type {
   ManageExecutor,
 } from '../../../src/contracts.ts';
 
+import { createGateBundle, type GateBundle } from '../../../src/gate/index.ts';
+
 export const limits = Object.freeze({ ...DEFAULT_LIMITS });
 // These observers target individual fixtures. The Store dependency may still return an array
 // until its implementation of Amendment 41 lands.
@@ -133,6 +135,7 @@ function recordingRouter(recorded: unknown[], answerText?: string): ModelRouter 
 export interface Fixture {
   readonly gate: Gate;
   makeGate(storeOverride?: Store): Gate;
+  makeGateBundle(nowMs: () => number): GateBundle;
   readonly store: Store;
   readonly modelInputs: unknown[];
   readonly importRoot: string;
@@ -211,10 +214,15 @@ export async function withGate(options: Options, run: (fixture: Fixture) => Prom
       });
       return options.wrapVerbs?.(verbs) ?? verbs;
     }
+    const settings = options.settings ?? {
+      handles: () => false,
+      execute: () => Promise.reject(new Error('Unexpected settings operation')),
+    };
     const engine = {
       store,
       dataDir,
       importRoot,
+      dashboardBaseUrl: 'http://localhost',
       limits,
       nowMs: Date.now,
       verbs: verbsFor(store),
@@ -229,10 +237,8 @@ export async function withGate(options: Options, run: (fixture: Fixture) => Prom
           updated_at: 0,
         }),
       },
-      settings: options.settings ?? {
-        handles: () => false,
-        execute: () => Promise.reject(new Error('Unexpected settings operation')),
-      },
+      settings,
+      executors: [settings],
     };
     const gate = gateModule.createGate(engine);
     await run({
@@ -244,6 +250,9 @@ export async function withGate(options: Options, run: (fixture: Fixture) => Prom
           verbs: storeOverride === store ? engine.verbs : verbsFor(storeOverride),
         };
         return gateModule.createGate(deps);
+      },
+      makeGateBundle(nowMs) {
+        return createGateBundle({ ...engine, nowMs });
       },
       store,
       modelInputs,

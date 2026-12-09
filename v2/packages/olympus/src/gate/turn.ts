@@ -81,9 +81,7 @@ export interface Asker {
   readonly tokenRevoked: boolean;
   readonly approvalChannels: readonly ApprovalDecisionChannel[];
   readonly dashboardUnlocked: boolean;
-  readonly sessionKey: string;
   readonly turnKey: string;
-  readonly hasTurnId: boolean;
 }
 
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
@@ -180,8 +178,6 @@ export function whoAsks(caller: GateCaller, grants: StandingJobGrantStore): Aske
     surface_token_id: token.id,
     is_secure_model_agent: secureAgent,
   });
-  const sessionKey = `${token.id}\0${sessionId}`;
-
   return Object.freeze({
     kind,
     freshTouch,
@@ -193,9 +189,7 @@ export function whoAsks(caller: GateCaller, grants: StandingJobGrantStore): Aske
     tokenRevoked,
     approvalChannels: Object.freeze([...token.approval_channels]),
     dashboardUnlocked,
-    sessionKey,
-    turnKey: turnId !== null ? `${sessionKey}\0t:${turnId}` : `${sessionKey}\0w`,
-    hasTurnId: turnId !== null,
+    turnKey: `${token.id}\0${sessionId}\0${turnId !== null ? `t:${turnId}` : 'w'}`,
   });
 }
 
@@ -210,8 +204,9 @@ export function assertOwnerDoor(
   door: 'direct_send' | 'decide_approval',
   channel?: ApprovalDecisionChannel,
 ): void {
-  if (asker.tokenRevoked)
+  if (asker.tokenRevoked) {
     throw new EngineApiError('unauthorized', 'Bearer token has been revoked.');
+  }
   if (door === 'direct_send') {
     if (!asker.permissions.directSend) {
       throw new EngineApiError(
@@ -224,25 +219,25 @@ export function assertOwnerDoor(
   if (!channel || !asker.approvalChannels.includes(channel)) {
     throw new EngineApiError('forbidden', 'Token is not authorized for this approval channel.');
   }
-  if (channel === 'dashboard_touch') {
-    if (asker.permissions.decide !== 'fresh_touch') {
-      const needsUnlock = asker.context.surface === 'dashboard' && !asker.dashboardUnlocked;
-      throw new EngineApiError(
-        needsUnlock ? 'unlock_required' : 'forbidden',
-        needsUnlock
-          ? 'Dashboard unlock is required to approve.'
-          : 'Only an unlocked dashboard session may decide approvals via dashboard_touch.',
-      );
-    }
-    if (!asker.freshTouch) {
-      throw new EngineApiError(
-        'fresh_touch_required',
-        'A fresh dashboard touch is required to approve.',
-      );
+  if (channel !== 'dashboard_touch') {
+    if (asker.permissions.decide !== 'held_channel') {
+      throw new EngineApiError('forbidden', 'Only a host-vouched owner turn may decide approvals.');
     }
     return;
   }
-  if (asker.permissions.decide !== 'held_channel') {
-    throw new EngineApiError('forbidden', 'Only a host-vouched owner turn may decide approvals.');
+  if (asker.permissions.decide !== 'fresh_touch') {
+    const needsUnlock = asker.context.surface === 'dashboard' && !asker.dashboardUnlocked;
+    throw new EngineApiError(
+      needsUnlock ? 'unlock_required' : 'forbidden',
+      needsUnlock
+        ? 'Dashboard unlock is required to approve.'
+        : 'Only an unlocked dashboard session may decide approvals via dashboard_touch.',
+    );
+  }
+  if (!asker.freshTouch) {
+    throw new EngineApiError(
+      'fresh_touch_required',
+      'A fresh dashboard touch is required to approve.',
+    );
   }
 }

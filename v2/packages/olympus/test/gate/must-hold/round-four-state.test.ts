@@ -1,16 +1,13 @@
-// Class doors: Gate.manage (rule paging), Gate.read (delivery notice), Gate.read and Gate.answer (caps).
-// Round six delivery endings: Gate.read and Gate.acknowledgeDelivery.
-// Round six overlapping turns: Gate.read and Gate.answer.
+// Class doors: Gate.manage (rule paging), Gate.checkApproval (expiry), Gate.read and Gate.answer (caps).
 import { createHash } from 'node:crypto';
 import { expect, test } from '../../../../../testkit.ts';
 import {
-  LEVEL_PRIVATE,
   LEVEL_SECURE,
   type ReadItemPayload,
   type Store,
   type Verbs,
 } from '../../../../memory-core/src/index.ts';
-import type { GateEngineDeps, SecureSendMode } from '../../../src/contracts.ts';
+import type { GateEngineDeps, ManageExecutor, SecureSendMode } from '../../../src/contracts.ts';
 import { createGateBundle, type GateBundle } from '../../../src/gate/index.ts';
 import {
   done,
@@ -50,7 +47,14 @@ async function withObservedGate(
     },
     async (fixture) => {
       const open = (mode: SecureSendMode = 'send_it', store = fixture.store): GateBundle => {
-        const deps: GateEngineDeps = {
+        const settings: ManageExecutor = {
+          handles: () => false,
+          execute: () => Promise.reject(new Error('Unexpected settings operation')),
+        };
+        const deps: GateEngineDeps & { settings: ManageExecutor } = {
+          store,
+          dataDir: fixture.dataDir,
+          dashboardBaseUrl: 'http://localhost',
           verbs: {
             ...required(realVerbs),
             read: readOverride ?? required(realVerbs).read,
@@ -67,10 +71,8 @@ async function withObservedGate(
               updated_at: 0,
             }),
           },
-          settings: {
-            handles: () => false,
-            execute: () => Promise.reject(new Error('Unexpected settings operation')),
-          },
+          settings,
+          executors: [settings],
           limits,
           nowMs: () => now,
         };
@@ -196,99 +198,15 @@ test('must-hold: expired approvals leave the index and Needs you', async () => {
   });
 });
 
-test('must-hold: pending deliveries end on the next owner turn', async () => {
-  await withObservedGate(async (fixture, open) => {
-    const bundle = open();
-    const { gate } = bundle;
-    const [itemId] = await seedCanaries(fixture);
-    const input = { item_ids: [itemId], send_to_owner: true };
-    const deliveries: string[] = [];
-    let lastCaller = owner();
-    for (let index = 0; index < sampleCount; index += 1) {
-      lastCaller = owner({ turn_id: `delivery fixture ${index}` });
-      const result = done(await gate.read(lastCaller, input));
-      deliveries.push(required(result.direct_send_handoff).delivery_id);
-    }
-    const pendingBefore = bundle.status?.().pending_deliveries;
-    const current = required(deliveries.pop());
-    const ack = { status: 'sent' } as const;
-    expect(await gate.acknowledgeDelivery(lastCaller, current, ack)).toEqual({
-      acknowledged: true,
-    });
-    let acceptedExpired = 0;
-    for (const id of deliveries) {
-      const accepted = await gate.acknowledgeDelivery(lastCaller, id, ack).then(
-        () => true,
-        () => false,
-      );
-      if (accepted) acceptedExpired += 1;
-    }
-    const pendingAfter = bundle.status?.().pending_deliveries;
-    expect({ acceptedExpired, pendingBefore, pendingAfter }).toEqual({
-      acceptedExpired: 0,
-      pendingBefore: 1,
-      pendingAfter: 0,
-    });
-  });
-});
-
-test('must-hold: the next owner turn names and counts an undelivered answer', async () => {
-  await withObservedGate(async (fixture, open) => {
-    const bundle = open();
-    const { gate } = bundle;
-    const [itemId, nextItemId] = await seedCanaries(fixture);
-    const first = done(await gate.read(owner(), { item_ids: [itemId], send_to_owner: true }));
-    expect(first.direct_send_handoff).toBeDefined();
-    const before = bundle.status?.().failed_deliveries;
-    const nextCaller = owner({ turn_id: 'next owner request' });
-    const next = done(await gate.read(nextCaller, { item_ids: [nextItemId] }));
-    const response = JSON.stringify(next);
-    const after = bundle.status?.().failed_deliveries;
-    expect({
-      itemNamed: response.includes(itemId),
-      failureNotice: /could not be delivered|delivery failed|couldn't be delivered/i.test(response),
-      failureCountIncrease:
-        before === undefined || after === undefined ? undefined : after - before,
-    }).toEqual({ itemNamed: true, failureNotice: true, failureCountIncrease: 1 });
-  });
-});
-
-test('must-hold: a running read preserves the failed delivery notice', async () => {
-  await withObservedGate(async (fixture, open, _advance, wrapRead) => {
-    const [sentId, nextId] = await seedCanaries(fixture);
-    const callId = 'running extract fixture';
-    wrapRead((read) => async (scope, input, options) => {
-      if (!options?.probe && input.item_ids?.includes(nextId) && !input.call_id) {
-        return { status: 'running', call_id: callId };
-      }
-      return read(scope, input, options);
-    });
-    const { gate, status } = open();
-    const first = done(await gate.read(owner(), { item_ids: [sentId], send_to_owner: true }));
-    expect(first.direct_send_handoff).toBeDefined();
-    const before = status().failed_deliveries;
-
-    const caller = owner({ turn_id: 'next owner request' });
-    const input = { item_ids: [nextId] };
-    const waiting = await gate.read(caller, input);
-    expect(waiting.status).toBe('running');
-    const retried = done(await gate.read(caller, { ...input, call_id: callId }));
-    const laterCaller = owner({ turn_id: 'later owner request' });
-    const later = done(await gate.read(laterCaller, { ...input, call_id: callId }));
-    expect(status().failed_deliveries).toBe(before + 1);
-    const notice = String(Reflect.get(retried, 'delivery_notice') ?? '');
-    expect(notice.split(sentId)).toHaveLength(2);
-    expect(Reflect.get(later, 'delivery_notice')).toBeUndefined();
-  });
-});
-
-test('must-hold: raw and answer counters retain the current turn per live session', async () => {
+test('must-hold: raw and answer counts expire from the last completed call', async () => {
   await withObservedGate(async (fixture, open, advance) => {
     const { gate, status } = open();
     const [, itemId] = await seedCanaries(fixture);
     const input = { item_ids: [itemId] };
     const sessions = ['first owner session', 'second owner session'];
-    for (const turn_id of ['initial owner turn', 'next owner turn']) {
+    const turnIds = ['initial owner turn', 'next owner turn'];
+    for (const [index, turn_id] of turnIds.entries()) {
+      if (index === 1) advance(limits.TURN_FALLBACK_WINDOW_MS - 1);
       for (const session_id of sessions) {
         const caller = owner({ session_id, turn_id });
         const read = done(await gate.read(caller, input));
@@ -301,9 +219,12 @@ test('must-hold: raw and answer counters retain the current turn per live sessio
         expect(answer.answer).toBeTruthy();
       }
     }
+    expect(status().raw_turn_buckets).toBe(sessions.length * turnIds.length);
+    expect(status().answer_turn_buckets).toBe(sessions.length * turnIds.length);
+    advance(2);
     expect(status().raw_turn_buckets).toBe(sessions.length);
     expect(status().answer_turn_buckets).toBe(sessions.length);
-    advance(limits.TURN_FALLBACK_WINDOW_MS + 1);
+    advance(limits.TURN_FALLBACK_WINDOW_MS);
     expect(status().raw_turn_buckets).toBe(0);
     expect(status().answer_turn_buckets).toBe(0);
   });
@@ -318,73 +239,6 @@ function draw<T>(values: readonly T[], seed: string): T[] {
     .sort((left, right) => left.rank.localeCompare(right.rank))
     .map(({ value }) => value);
 }
-
-test('must-hold: each failed delivery is named in exactly one completed owner result', async () => {
-  await withObservedGate(async (fixture, open, _advance, wrapRead) => {
-    const [readId] = await seedCanaries(fixture);
-    const callId = 'running owner read';
-    wrapRead((read) => async (scope, input, options) => {
-      if (!options?.probe && input.item_ids?.includes(readId)) {
-        if (!input.call_id) return { status: 'running', call_id: callId };
-        return read(scope, { ...input, call_id: undefined }, options);
-      }
-      return read(scope, input, options);
-    });
-    const { gate, status } = open();
-    const deliveryCases = [
-      { name: 'sent acknowledgement', ack: { status: 'sent', parts_sent: 1 } },
-      { name: 'failed acknowledgement', ack: { status: 'failed', parts_sent: 0 } },
-      {
-        name: 'surface send error',
-        ack: { status: 'failed', parts_sent: 1, error: 'Second part failed on the host' },
-      },
-      { name: 'no acknowledgement', ack: null },
-    ] as const;
-    const observed = [];
-    const expected = [];
-    let failures = 0;
-    for (const { name, ack } of draw(deliveryCases, 'delivery outcomes')) {
-      const paragraph = 'o'.repeat(Math.ceil(limits.DIRECT_SEND_PART_MAX_CHARS / 2));
-      const text =
-        ack?.status === 'failed' && ack.parts_sent === 1
-          ? `${paragraph}\n\n${paragraph}`
-          : 'An orchard delivery';
-      const item = await fixture.put(name, text);
-      await fixture.judge(item, LEVEL_PRIVATE);
-      const sending = owner({ turn_id: `send ${name}` });
-      const sent = done(
-        await gate.read(sending, { item_ids: [item.item_id], send_to_owner: true }),
-      );
-      const handoff = required(sent.direct_send_handoff);
-      if (ack) {
-        expect(handoff.parts.length).toBeGreaterThanOrEqual(ack.parts_sent);
-        if ('error' in ack) expect(handoff.parts.length).toBeGreaterThan(ack.parts_sent);
-        expect(await gate.acknowledgeDelivery(sending, handoff.delivery_id, ack)).toEqual({
-          acknowledged: true,
-        });
-      }
-      const reading = owner({ turn_id: `read ${name}` });
-      const readInput = { item_ids: [readId] };
-      const running = await gate.read(reading, readInput);
-      expect(running).toEqual({ status: 'running', call_id: callId });
-      const results = [
-        done(await gate.read(reading, { ...readInput, call_id: callId })),
-        done(
-          await gate.read(owner({ turn_id: `later ${name}` }), { ...readInput, call_id: callId }),
-        ),
-      ];
-      const notices = results.flatMap((result, index) => {
-        const notice = String(Reflect.get(result, 'delivery_notice') ?? '');
-        return notice.includes(item.item_id) ? [index] : [];
-      });
-      const failed = ack?.status !== 'sent';
-      if (failed) failures += 1;
-      observed.push({ name, notices, failures: status().failed_deliveries });
-      expected.push({ name, notices: failed ? [0] : [], failures });
-    }
-    expect(observed).toEqual(expected);
-  });
-});
 
 test('must-hold: live overlapping turns keep their raw and answer caps', async () => {
   type Observation = { schedule: string; name: string } & (
@@ -401,7 +255,7 @@ test('must-hold: live overlapping turns keep their raw and answer caps', async (
     ['first session', 'second session', 'first session'],
   ];
 
-  await withObservedGate(async (fixture, open, _advance, wrapRead, wrapAnswer) => {
+  await withObservedGate(async (fixture, open, advance, wrapRead, wrapAnswer) => {
     const baselineIds: string[] = [];
     for (let index = 0; index < rawCap; index += 1) {
       const item = await fixture.put(`restricted record ${index}`, `Secure notes ${index}`);
@@ -411,6 +265,7 @@ test('must-hold: live overlapping turns keep their raw and answer caps', async (
     const observed: Observation[] = [];
     const expected: Observation[] = [];
     const settledCounts: [number, number][] = [];
+    const expiredCounts: [number, number][] = [];
     for (const sessions of schedules) {
       const turns = await Promise.all(
         sessions.map(async (session_id, index) => {
@@ -503,6 +358,7 @@ test('must-hold: live overlapping turns keep their raw and answer caps', async (
             expected.push({ schedule, name, extraAnswerChars: 0, answerCapped: true });
           });
         }
+        advance(limits.TURN_FALLBACK_WINDOW_MS - 1);
         for (const release of draw(released, `resume ${sessions.join('/')}`)) {
           await release();
         }
@@ -516,8 +372,39 @@ test('must-hold: live overlapping turns keep their raw and answer caps', async (
 
       const { raw_turn_buckets, answer_turn_buckets } = status();
       settledCounts.push([raw_turn_buckets, answer_turn_buckets]);
+      advance(2);
+      expect(status().raw_turn_buckets).toBe(turns.length);
+      expect(status().answer_turn_buckets).toBe(turns.length);
+      advance(limits.TURN_FALLBACK_WINDOW_MS);
+      expiredCounts.push([status().raw_turn_buckets, status().answer_turn_buckets]);
     }
     expect(observed).toEqual(expected);
-    expect(settledCounts).toEqual(schedules.map(() => [0, 0]));
+    expect(settledCounts).toEqual(schedules.map((sessions) => [sessions.length, sessions.length]));
+    expect(expiredCounts).toEqual(schedules.map(() => [0, 0]));
   }, answerText);
+});
+
+test('must-hold: an intervening turn cannot reset the first turn’s raw Secure cap', async () => {
+  await withObservedGate(async (fixture, open, advance) => {
+    const cap = limits.PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN;
+    const ids: string[] = [];
+    for (let index = 0; index <= cap; index += 1) {
+      const row = await fixture.put(`Restricted record ${index}`, `Secure fixture ${index}`);
+      ids.push(row.item_id);
+    }
+    const { gate } = open();
+    const turnA = owner({ turn_id: 'turn A' });
+    const turnB = owner({ turn_id: 'turn B' });
+    const extra = { item_ids: [required(ids.at(-1))] };
+    const first = done(await gate.read(turnA, { item_ids: ids.slice(0, cap) }));
+    expect(first.items.filter((item) => item.text !== null)).toHaveLength(cap);
+    const intervening = done(await gate.read(turnB, extra));
+    expect(required(intervening.items[0]).text).toBeTruthy();
+    const replay = done(await gate.read(turnA, extra));
+    expect(required(replay.items[0]).text).toBeNull();
+    expect(required(replay.items[0]).omitted_reason).toBe('secure_withheld');
+    advance(limits.TURN_FALLBACK_WINDOW_MS + 1);
+    const afterExpiry = done(await gate.read(turnA, extra));
+    expect(required(afterExpiry.items[0]).text).toBeTruthy();
+  });
 });

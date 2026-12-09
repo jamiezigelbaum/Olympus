@@ -43,25 +43,19 @@ export function normalizeSearchDelivery(result: SearchResult): SearchResult {
   return { ...result, hits };
 }
 
-export function formatFailedDeliveryNotice(
-  failed: readonly { readonly deliveryId: string; readonly itemIds: readonly string[] }[],
-): string | undefined {
-  if (failed.length === 0) return undefined;
-  const ids = Array.from(new Set(failed.flatMap((entry) => entry.itemIds)));
-  const about = ids.length > 0 ? ids.join(', ') : failed.map((e) => e.deliveryId).join(', ');
-  return `A previous answer could not be delivered (${about}).`;
-}
-
 export {
   createAuditLogger,
+  nonRegularGateFileError,
+  openRegularFileSync,
   type AuditLogger,
-  type FailedDeliveryRef,
   type SecureAuditEntry,
 } from './audit.ts';
 export {
   applyReadDelivery,
   buildDirectSendHandoff,
+  confirmDirectSendResult,
   sanitizeAttachmentFilename,
+  type BuiltDirectSendHandoff,
   type ReadDeliveryOptions,
   type ReadDeliveryOutcome,
 } from './direct-send.ts';
