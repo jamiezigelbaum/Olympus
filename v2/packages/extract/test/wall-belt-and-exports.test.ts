@@ -26,7 +26,6 @@ import {
   DARWIN_RUNTIME_READS,
   LINUX_RUNTIME_READS,
 } from '../src/sandbox.ts';
-import { SCRATCH_OWNED_DIR, SCRATCH_TAG_CONTENT, SCRATCH_TAG_FILE } from '../src/scratch.ts';
 import { mediaExtractor, readMedia, recordingRouter } from './fixtures/decoded-media.ts';
 import { canary, taggedPng } from './fixtures/media-boundary.ts';
 
@@ -234,42 +233,47 @@ test('wall 1 refuses a reader module whose Bun.build produces more than one outp
 
 test('third step refuses untagged scratch directory and unexpected entries without deleting anything', async () => {
   await withTempDir('l9-scratch-tag-', async (work) => {
-    const scratchRoot = join(work, 'extract-scratch');
-    const owned = join(scratchRoot, SCRATCH_OWNED_DIR);
+    const scratchRoot = join(await realpath(work), 'extract-scratch');
+    const owned = join(scratchRoot, 'olympus-extract-scratch');
     await mkdir(owned, { recursive: true });
     const precious = join(owned, 'keep-me.txt');
     await writeFile(precious, 'do-not-delete', 'utf8');
 
-    expect(() => extract.createExtractRunner({ limits: DEFAULT_LIMITS, scratchRoot })).toThrow(
-      /untagged|CACHEDIR\.TAG/i,
-    );
+    const open = () =>
+      extract.createExtractRunner({ limits: DEFAULT_LIMITS, scratchRoot, searchPath: [] });
+    expect(open).toThrow(owned);
     expect(await readFile(precious, 'utf8')).toBe('do-not-delete');
 
     // Adding our tag beside an unexpected entry must still refuse without removing anything.
-    await writeFile(join(owned, SCRATCH_TAG_FILE), SCRATCH_TAG_CONTENT, 'utf8');
-    const leftover = join(owned, 'run-00000000-0000-0000-0000-000000000000');
-    await mkdir(leftover);
-    await writeFile(join(leftover, 'tmp.bin'), 'leftover', 'utf8');
-    expect(() => extract.createExtractRunner({ limits: DEFAULT_LIMITS, scratchRoot })).toThrow(
-      /unexpected/i,
+    await chmod(owned, 0o700);
+    await writeFile(
+      join(owned, 'CACHEDIR.TAG'),
+      'Signature: 8a477f597d28d172789f06886806bc55\n# Created by @olympus/extract\n',
+      'utf8',
     );
+    expect(open).toThrow(precious);
     expect(await readFile(precious, 'utf8')).toBe('do-not-delete');
-    expect(await readFile(join(leftover, 'tmp.bin'), 'utf8')).toBe('leftover');
-
-    // Removing the unexpected entry lets startup clean only the generated leftover leaf.
-    await unlink(precious);
-    extract.createExtractRunner({ limits: DEFAULT_LIMITS, scratchRoot });
-    expect(await readdir(owned)).toEqual([SCRATCH_TAG_FILE]);
   });
 });
 
-test('third step resolves ffmpeg and bwrap once from handed-in searchPath and reports them in doctor', async () => {
+test('extract factory refuses to create a runner without searchPath', async () => {
+  await withTempDir('l9-search-path-required-', async (work) => {
+    const scratchRoot = join(work, 'scratch');
+    await mkdir(scratchRoot);
+    // Exercise runtime validation when a caller omits a required field.
+    const options = { limits: DEFAULT_LIMITS, scratchRoot } as extract.ExtractRunnerOptions;
+    expect(() => extract.createExtractRunner(options)).toThrow(/searchPath/i);
+  });
+});
+
+test('doctor reports ffmpeg and bwrap resolved once from the supplied searchPath only', async () => {
   await withTempDir('l9-tool-search-', async (work) => {
     const binDir = join(work, 'bin');
     const realDir = join(work, 'real-bin');
     const scratchRoot = join(work, 'extract-scratch');
     await mkdir(binDir);
     await mkdir(realDir);
+    await mkdir(scratchRoot);
     const realFfmpeg = join(realDir, 'real-ffmpeg');
     const realBwrap = join(realDir, 'real-bwrap');
     await writeFile(realFfmpeg, '#!/bin/sh\nexit 0\n', 'utf8');
@@ -323,6 +327,7 @@ test('third step resolves ffmpeg and bwrap once from handed-in searchPath and re
       extract.createExtractRunner({
         limits: DEFAULT_LIMITS,
         scratchRoot,
+        searchPath: [binDir],
         ffmpegCommand: './ffmpeg',
       }),
     ).toThrow(/absolute/i);

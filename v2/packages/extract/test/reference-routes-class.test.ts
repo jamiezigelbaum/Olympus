@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
@@ -13,9 +14,11 @@ import {
 } from './fixtures/reference-media.ts';
 
 const runnerEntry = fileURLToPath(new URL('../src/index.ts', import.meta.url));
+const referenceReader = fileURLToPath(new URL('./fixtures/reference-reader.ts', import.meta.url));
 for (const fixture of referenceFixtures) {
   test(`wall 1(b) ${fixture.name} exposes no outside bytes on any registered route`, async () => {
-    await withTempDir('l9-reference-routes-', async (work) => {
+    await withTempDir('l9-reference-routes-', async (temp) => {
+      const work = await realpath(temp);
       const allowedRoot = join(work, 'inputs');
       const outside = join(work, 'outside');
       const scratchRoot = join(work, 'scratch');
@@ -30,15 +33,14 @@ for (const fixture of referenceFixtures) {
       await writeFile(
         modulePath,
         `
-        import { readFile } from 'node:fs/promises';
         import { runReaderChildIfMain } from ${JSON.stringify(runnerEntry)};
-        runReaderChildIfMain(import.meta.url, async (req) => ({
-          status: 'ready', partial: false, text: await readFile(req.file_path, 'utf8'),
-        }));
+        import { readFixtureReference } from ${JSON.stringify(referenceReader)};
+        runReaderChildIfMain(import.meta.url, readFixtureReference);
       `,
       );
       const { models, calls } = recordingRouter();
-      const paths = { allowedRoot, scratchRoot };
+      const searchPath = (process.env.PATH ?? '').split(':').filter((path) => path.startsWith('/'));
+      const paths = { allowedRoot, scratchRoot, searchPath };
       const media = createExtractRunner({ ...paths, limits: DEFAULT_LIMITS, models });
       const registered = readerFixtures.map((reader) => ({
         reader,
@@ -76,22 +78,42 @@ for (const fixture of referenceFixtures) {
         ),
       ];
 
+      // Following this reference opens the one file the registered reader is allowed to read.
+      const control = join(allowedRoot, 'control', fixture.filename);
+      await mkdir(join(allowedRoot, 'control'));
+      const controlBytes = fixture.bytes(control);
+      await writeFile(control, controlBytes);
+      const controlDigest = createHash('sha256').update(controlBytes).digest('hex');
+
       for (const route of routes) {
         const label = `${route.name} ${route.mime} ${route.filename}`;
         if (!route.runner.supports(route.mime, route.filename))
           fail(`Unreachable fixture route: ${label}`);
-        const result = await route.runner.extract({
+        const request = {
           item_id: label,
           file_path: input,
           mime_type: route.mime,
           filename: route.filename,
           size_bytes: bytes.length,
-        });
+        };
+        if (route.externalReader) {
+          const followed = await route.runner.extract({
+            ...request,
+            file_path: control,
+            size_bytes: controlBytes.length,
+          });
+          expect(followed.status === 'ready' && followed.text).toBe(controlDigest);
+        }
+        const result = await route.runner.extract(request);
         expect(JSON.stringify(result)).not.toContain(canary.audio);
         for (const call of calls) expect(call.bytes.includes(canary.audio)).toBe(false);
         // All three fixtures contain only references, so media has nothing local to send.
         expect(calls).toEqual([]);
-        if (!route.externalReader) expect(result.status).toBe('failed');
+        if (route.externalReader) {
+          expect(result.status === 'ready' && result.text).toBe('reference denied');
+        } else {
+          expect(result.status).toBe('failed');
+        }
         if (result.status === 'failed' && result.error === 'sandbox_unavailable') {
           fail(`Sandbox unavailable on fixture route: ${label}`);
         }
