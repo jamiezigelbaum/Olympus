@@ -30,13 +30,17 @@ async function seedCredentials(hasTokens: boolean) {
   return store;
 }
 
-async function withProvider(status: number, run: (requests: Request[]) => Promise<void>) {
+async function withProvider(
+  status: number,
+  run: (requests: Request[]) => Promise<void>,
+  respond = () => new Response(null, { status }),
+) {
   const requests: Request[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = Object.assign(
     async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       requests.push(new Request(input, init));
-      return new Response(null, { status });
+      return respond();
     },
     originalFetch,
   );
@@ -68,17 +72,103 @@ for (const [label, address, hasTokens, status, expectedUrls, value] of cases) {
   });
 }
 
-test('revokeOAuth2 throws when removing the sign-in fails', async () => {
+interface RevocationCall {
+  label: string;
+  removesKey?: string;
+}
+
+async function runRevocation(failAt?: number) {
   const store = await seedCredentials(true);
-  const failingStore = {
-    ...store,
-    async delete() {
-      throw new Error('fixture credential removal failed');
+  const calls: RevocationCall[] = [];
+  const fault = new Error('scripted revocation failure');
+  function record(label: string, removesKey?: string) {
+    calls.push({ label, removesKey });
+    if (calls.length - 1 === failAt) throw fault;
+  }
+
+  const recordingStore = new Proxy(store, {
+    get(target, property, receiver) {
+      const method = Reflect.get(target, property, receiver);
+      if (typeof method !== 'function') return method;
+      return async (...args: unknown[]) => {
+        const key = typeof args[0] === 'string' ? args[0] : undefined;
+        const name = String(property);
+        record(
+          key === undefined ? `store.${name}` : `store.${name}(${key})`,
+          name === 'delete' ? key : undefined,
+        );
+        return Reflect.apply(method, target, args);
+      };
     },
-  };
-  await withProvider(200, async () => {
-    await expect(
-      revokeOAuth2({ ...auth, revocationUrl }, failingStore, accountId, limits),
-    ).rejects.toThrow('fixture credential removal failed');
   });
+
+  function providerResponse() {
+    record('provider request');
+    return new Proxy(new Response('fixture reply'), {
+      get(target, property) {
+        const name = `provider response.${String(property)}`;
+        const member = Reflect.get(target, property, target);
+        if (typeof member === 'function') {
+          return (...args: unknown[]) => {
+            record(name);
+            return Reflect.apply(member, target, args);
+          };
+        }
+        record(name);
+        if (property !== 'body' || !member) return member;
+        return new Proxy(member as ReadableStream, {
+          get(stream, methodName) {
+            const method = Reflect.get(stream, methodName, stream);
+            if (typeof method !== 'function') return method;
+            return async (...args: unknown[]) => {
+              record(`${name}.${String(methodName)}`);
+              return Reflect.apply(method, stream, args);
+            };
+          },
+        });
+      },
+    });
+  }
+
+  let outcome: unknown;
+  await withProvider(
+    200,
+    async () => {
+      try {
+        outcome = await revokeOAuth2({ ...auth, revocationUrl }, recordingStore, accountId, limits);
+      } catch (error) {
+        outcome = error === fault ? 'threw scripted failure' : error;
+      }
+    },
+    providerResponse,
+  );
+  const remainingKeys = await store.listKeys(`${accountId}.oauth.`);
+  return { calls, outcome, remainingKeys };
+}
+
+test('revokeOAuth2 removes all keys even when the token read before the guarded block fails', async () => {
+  const clean = await runRevocation();
+  expect(clean.outcome).toBe('confirmed');
+  expect(clean.remainingKeys).toEqual([]);
+  expect(clean.calls.flatMap(({ removesKey }) => (removesKey ? [removesKey] : [])).sort()).toEqual(
+    [oauthAccessKey(accountId), oauthRefreshKey(accountId), oauthClientSecretKey(accountId)].sort(),
+  );
+
+  const actual = [];
+  const expected = [];
+  for (const [index, call] of clean.calls.entries()) {
+    const replay = await runRevocation(index);
+    expect(replay.calls.slice(0, index + 1)).toEqual(clean.calls.slice(0, index + 1));
+    actual.push({
+      call: call.label,
+      outcome: replay.outcome,
+      ...(call.removesKey ? {} : { remainingKeys: replay.remainingKeys }),
+    });
+    expected.push(
+      call.removesKey
+        ? { call: call.label, outcome: 'threw scripted failure' }
+        : { call: call.label, outcome: 'not_confirmed', remainingKeys: [] },
+    );
+  }
+  expect(actual).toEqual(expected);
 });
