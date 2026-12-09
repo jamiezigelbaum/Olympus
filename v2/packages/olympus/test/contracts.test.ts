@@ -585,6 +585,7 @@ function createSyntheticManageNameCase(): ReturnType<GateManageNameFactory> {
     getApproval: notUsed,
     decideApproval: notUsed,
     acknowledgeDelivery: notUsed,
+    needsYou: notUsed,
     async manage(_caller, op) {
       const resolvedLabels: string[] = [];
       let nextOp: ManageOperation = op;

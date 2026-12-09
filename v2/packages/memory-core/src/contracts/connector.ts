@@ -1,6 +1,6 @@
 // Connector contract: SourceDescriptor, SourceHttpSpec, checkConnectorUrl, normalized item batch,
 // connector context, typed HTTP errors, sign-in lifecycle, and spend reporting
-// (Plan section 9, R23, R31, R34, R42, L0 Amendments 17, 18, 21).
+// (Plan section 9, R23, R31, R34, R42, L0 Amendments 17, 18, 21, 43).
 
 import type { LimitName, Limits } from '../limits.ts';
 import type {
@@ -52,7 +52,14 @@ export interface SourceCapabilities {
 
 /** Freshness schedule referencing named limits from limits.ts (never raw numbers, freeze review B.6). */
 export type SourceFreshnessSpec =
-  | { readonly mode: 'interval'; readonly intervalLimit: LimitName }
+  | {
+      /**
+       * The cadence counts from the end of a sync; an account that has never synced is due when
+       * it is made (L0 Amendment 43).
+       */
+      readonly mode: 'interval';
+      readonly intervalLimit: LimitName;
+    }
   | {
       readonly mode: 'on_ask';
       readonly scheduledIntervalLimit?: LimitName;
