@@ -1,0 +1,594 @@
+// Single write transaction entered by typed Store methods
+// (Plan 3.2, R8, P10, freeze review A.1-A.6, Amendments 2, 4, 5, 7, 9, 32, 38 & 42).
+
+import type { SecretScreen } from '../contracts/secret-screen.ts';
+import type {
+  ImportSettledItemInput,
+  RecordExtractResultInput,
+  RecordJudgeVerdictInput,
+  RecordJudgeVerdictResult,
+  ReplaceChunksInput,
+  ReplaceChunksResult,
+  RescreenItemResult,
+  UpsertItemInput,
+  UpsertItemResult,
+} from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
+import {
+  EXTRACT_ERROR_CODES,
+  LEVEL_PRIVATE,
+  LEVEL_SECRET,
+  LEVEL_SECURE,
+  type ExtractStatus,
+  type ItemStatus,
+  type Level,
+  type MessageKind,
+  type TierSource,
+} from '../types.ts';
+import { endItem, resolveChunkMediaPaths, runLiveItemStatement } from './chunks.ts';
+import type { SqliteDatabase } from './driver.ts';
+import { assertClosedCode, hashItemId, originalKindFromRaw } from './helpers.ts';
+import type { SingleItemRuleInput } from './rule-resolver.ts';
+import {
+  applyItemChunks,
+  computeBodyHash,
+  propagateParentChanges,
+  resolveChildFields,
+  resolveNextOriginalJson,
+  resolveWriteTier,
+  type DbItemRow,
+  type ParentRow,
+} from './write-helpers.ts';
+import {
+  handleReplaceChunks,
+  handleRescreen,
+  handleVerdict,
+  writeEditExisting,
+} from './write-ops.ts';
+
+export { runLiveItemStatement } from './chunks.ts';
+
+type ContentWriteCmd =
+  | { readonly kind: 'upsert'; readonly input: UpsertItemInput }
+  | { readonly kind: 'extract'; readonly input: RecordExtractResultInput }
+  | { readonly kind: 'import_settled'; readonly input: ImportSettledItemInput };
+
+const UPSERT_ITEM_SQL =
+  'INSERT INTO items(' +
+  'id, account_id, source, part, external_id, parent_item_id, conversation_id, media_kind, ' +
+  'message_kind, title, sender_identity_id, is_from_me, forwarded_from, quoted_author, ' +
+  'canonical_url, body_text, body_hash, authored_at, saved_at, saved_at_estimated, updated_at, ' +
+  'status, superseded_by, deleted_at, tier, tier_source, tier_model, judge_version, ' +
+  'judged_hash, judged_at, screened_hash, extract_status, extract_partial, extract_model, ' +
+  'extract_error, metadata_json, body_chars, original' +
+  ') VALUES (' +
+  '?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?' +
+  ') ON CONFLICT(id) DO UPDATE SET ' +
+  'part = excluded.part, parent_item_id = excluded.parent_item_id, ' +
+  'conversation_id = excluded.conversation_id, media_kind = excluded.media_kind, ' +
+  'message_kind = excluded.message_kind, title = excluded.title, ' +
+  'sender_identity_id = excluded.sender_identity_id, is_from_me = excluded.is_from_me, ' +
+  'forwarded_from = excluded.forwarded_from, quoted_author = excluded.quoted_author, ' +
+  'canonical_url = excluded.canonical_url, body_text = excluded.body_text, ' +
+  'body_hash = excluded.body_hash, authored_at = excluded.authored_at, ' +
+  'updated_at = excluded.updated_at, status = excluded.status, ' +
+  'superseded_by = excluded.superseded_by, deleted_at = excluded.deleted_at, ' +
+  'tier = excluded.tier, tier_source = excluded.tier_source, tier_model = excluded.tier_model, ' +
+  'judge_version = excluded.judge_version, judged_hash = excluded.judged_hash, ' +
+  'judged_at = excluded.judged_at, screened_hash = excluded.screened_hash, ' +
+  'extract_status = excluded.extract_status, extract_partial = excluded.extract_partial, ' +
+  'extract_model = excluded.extract_model, extract_error = excluded.extract_error, ' +
+  'metadata_json = excluded.metadata_json, body_chars = excluded.body_chars, ' +
+  'original = excluded.original';
+
+const INSERT_SKELETON_SQL =
+  'INSERT INTO items(' +
+  'id, account_id, source, part, external_id, parent_item_id, conversation_id, media_kind, ' +
+  'message_kind, sender_identity_id, authored_at, saved_at, saved_at_estimated, updated_at, ' +
+  'superseded_by, extract_status' +
+  ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped')";
+
+function endedReceipt(
+  itemId: string,
+  tier: Level,
+  tierSource: TierSource,
+  savedAt: number,
+  flags: { secretDetected?: boolean; created?: boolean; purgedDerived?: boolean } = {},
+): UpsertItemResult {
+  return {
+    item_id: itemId,
+    tier,
+    tier_source: tierSource,
+    saved_at: savedAt,
+    body_hash: null,
+    screened_hash: null,
+    secret_detected: flags.secretDetected ?? false,
+    created: flags.created ?? false,
+    body_changed: false,
+    chunks_replaced: false,
+    purged_derived: flags.purgedDerived ?? false,
+    original: null,
+  };
+}
+
+function writeItemContent(
+  db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
+  secretScreen: SecretScreen,
+  cmd: ContentWriteCmd,
+): UpsertItemResult {
+  const now = Date.now();
+  const isExt = cmd.kind === 'extract';
+  const isImp = cmd.kind === 'import_settled';
+  const itemId = isExt
+    ? cmd.input.item_id
+    : hashItemId(cmd.input.account_id, cmd.input.external_id);
+  const ex = db
+    .prepare('SELECT * FROM items WHERE id = ?', 'write_get_item')
+    .get<DbItemRow>(itemId);
+  if (isExt && !ex) throw new Error(`Item not found: ${itemId}`);
+  if (ex && Number(ex.tier) === LEVEL_SECRET) {
+    return endedReceipt(ex.id, LEVEL_SECRET, ex.tier_source, ex.saved_at);
+  }
+  if (cmd.input.extract_error !== undefined && cmd.input.extract_error !== null) {
+    assertClosedCode(cmd.input.extract_error, EXTRACT_ERROR_CODES, 'extract_error');
+  }
+  resolveChunkMediaPaths(dataDir, cmd.input.chunks);
+  if (isExt && ex!.status === 'deleted') {
+    return endedReceipt(ex!.id, LEVEL_SECURE, 'pending', ex!.saved_at);
+  }
+
+  const u = isExt ? undefined : cmd.input;
+  const wasDeleted = !isExt && ex?.status === 'deleted';
+  if (
+    cmd.kind === 'upsert' &&
+    u?.message_kind === 'edit' &&
+    ex !== undefined &&
+    !wasDeleted &&
+    ex.source === u.source &&
+    ex.part === (u.part ?? 'default')
+  ) {
+    return writeEditExisting(db, dataDir, limits, secretScreen, ex, u, now);
+  }
+
+  const effectiveEx = wasDeleted ? undefined : ex;
+  const pick = <T>(v: T | undefined, fb: T): T => (v !== undefined ? v : fb);
+  const parentItemId = pick(u?.parent_item_id, effectiveEx?.parent_item_id ?? null);
+  const parent =
+    !isExt && parentItemId
+      ? db
+          .prepare(
+            'SELECT id, conversation_id, sender_identity_id, is_from_me, authored_at, saved_at, saved_at_estimated FROM items WHERE id = ?',
+            'write_get_parent',
+          )
+          .get<ParentRow>(parentItemId)
+      : undefined;
+  if (!isExt && parentItemId && !parent) throw new Error(`Parent item not found: ${parentItemId}`);
+
+  const exInh =
+    !isExt && effectiveEx && parent
+      ? db
+          .prepare(
+            'SELECT follows_conv, follows_folders FROM child_inheritance WHERE item_id = ?',
+            'write_get_inh',
+          )
+          .get<{ follows_conv: number; follows_folders: number }>(itemId)
+      : undefined;
+
+  const inh = resolveChildFields(u, ex, effectiveEx, parent, exInh, now);
+  const accountId = u ? u.account_id : ex!.account_id;
+  const source = u ? u.source : ex!.source;
+  const externalId = u ? u.external_id : ex!.external_id;
+  const part = u?.part ?? effectiveEx?.part ?? ex?.part ?? 'default';
+  const mediaKind = u ? u.media_kind : ex!.media_kind;
+  const rawKind: MessageKind = u?.message_kind ?? effectiveEx?.message_kind ?? 'message';
+  const messageKind: MessageKind = rawKind === 'edit' ? 'message' : rawKind;
+  const status: ItemStatus = isExt
+    ? ex!.status
+    : (u?.status ?? (wasDeleted ? 'live' : ex?.status) ?? 'live');
+  const supersededBy = pick(u?.superseded_by, effectiveEx?.superseded_by ?? null);
+
+  const insertSkeletonIfNew = (): void => {
+    if (ex) return;
+    runLiveItemStatement({ tier: LEVEL_SECURE, status: 'live' }, () =>
+      db
+        .prepare(INSERT_SKELETON_SQL, 'write_ins_skeleton')
+        .run(
+          itemId,
+          accountId,
+          source,
+          part,
+          externalId,
+          parentItemId,
+          inh.convId,
+          mediaKind,
+          messageKind,
+          inh.senderId,
+          inh.authoredAt,
+          inh.savedAt,
+          inh.savedAtEstimated,
+          now,
+          supersededBy,
+        ),
+    );
+  };
+
+  if (status === 'deleted') {
+    insertSkeletonIfNew();
+    const hadChunks = endItem(db, {
+      kind: 'deleted',
+      itemId,
+      deletedAt: u?.deleted_at ?? now,
+      now,
+    });
+    return endedReceipt(itemId, LEVEL_SECURE, 'pending', inh.savedAt, {
+      created: !ex,
+      purgedDerived: hadChunks || Boolean(cmd.input.chunks?.length),
+    });
+  }
+
+  const rawTitle = pick(u?.title, effectiveEx?.title ?? null);
+  const rawMeta = u?.metadata_json ?? effectiveEx?.metadata_json ?? '{}';
+  const keepExtract = !isExt && !isImp && effectiveEx !== undefined;
+  const extractStatus: ExtractStatus = isExt
+    ? cmd.input.extract_status
+    : keepExtract
+      ? effectiveEx.extract_status
+      : (u?.extract_status ?? 'pending');
+  const extractPartial = isExt
+    ? cmd.input.extract_partial !== undefined
+      ? cmd.input.extract_partial
+        ? 1
+        : 0
+      : ex!.extract_partial
+    : keepExtract
+      ? effectiveEx.extract_partial
+      : u?.extract_partial
+        ? 1
+        : 0;
+  const extractModel = isExt
+    ? pick(cmd.input.extract_model, ex!.extract_model)
+    : keepExtract
+      ? effectiveEx.extract_model
+      : (u?.extract_model ?? null);
+  const extractError = isExt
+    ? pick(cmd.input.extract_error, ex!.extract_error)
+    : keepExtract
+      ? effectiveEx.extract_error
+      : (u?.extract_error ?? null);
+
+  const candBody = pick(cmd.input.body_text, effectiveEx?.body_text ?? null);
+  const bodyHash = computeBodyHash(
+    cmd.input.body_hash,
+    cmd.input.body_text,
+    effectiveEx?.body_hash ?? null,
+  );
+  const bodyChanged = effectiveEx ? effectiveEx.body_hash !== bodyHash : bodyHash !== null;
+
+  const foldersSpec: SingleItemRuleInput['folders'] =
+    inh.followsFolders && parent
+      ? { kind: 'table', itemId: parent.id }
+      : u?.folder_ids !== undefined
+        ? { kind: 'list', ids: u.folder_ids }
+        : ex
+          ? { kind: 'table', itemId }
+          : { kind: 'none' };
+
+  const callerPeople = !isExt && u?.people !== undefined ? u.people : undefined;
+  const inheritParentPeople = !isExt && !effectiveEx && parent !== undefined;
+  const inheritSender =
+    inheritParentPeople && !(callerPeople?.some((p) => p.role === 'sender') ?? false);
+  const inheritRecipient =
+    inheritParentPeople && !(callerPeople?.some((p) => p.role === 'recipient') ?? false);
+  const peopleSpec: SingleItemRuleInput['people'] =
+    !isExt && (!effectiveEx || callerPeople !== undefined)
+      ? {
+          kind: 'write',
+          ids: (callerPeople ?? []).map((p) => p.person_id),
+          inheritParentId: inheritParentPeople ? parent.id : null,
+          inheritSender,
+          inheritRecipient,
+        }
+      : { kind: 'table', itemId };
+
+  const resolved = resolveWriteTier({
+    db,
+    secretScreen,
+    kind: cmd.kind,
+    input: cmd.input,
+    ex: effectiveEx,
+    itemId,
+    accountId,
+    source,
+    parentItemId,
+    convId: inh.convId,
+    senderId: inh.senderId,
+    folders: foldersSpec,
+    people: peopleSpec,
+    rawTitle,
+    rawMeta,
+    candBody,
+    bodyHash,
+    bodyChanged,
+  });
+
+  const writeRelations = (): void => {
+    if (!isExt && parent) {
+      db.prepare(
+        'INSERT OR REPLACE INTO child_inheritance(item_id, follows_conv, follows_folders) VALUES (?, ?, ?)',
+        'write_inh',
+      ).run(itemId, inh.followsConv, inh.followsFolders);
+    } else if (!isExt && effectiveEx && !parent && effectiveEx.parent_item_id !== null) {
+      db.prepare('DELETE FROM child_inheritance WHERE item_id = ?', 'write_del_inh').run(itemId);
+    }
+    if (!isExt && inh.followsFolders === 1 && parent) {
+      if (effectiveEx) {
+        db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
+      }
+      db.prepare(
+        `INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at)
+         SELECT ?, folder_id, ? FROM item_folders WHERE item_id = ?`,
+        'write_copy_pf',
+      ).run(itemId, now, parent.id);
+    } else if (!isExt && u?.folder_ids !== undefined) {
+      if (effectiveEx) {
+        db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
+      }
+      const ins = db.prepare(
+        'INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at) VALUES (?, ?, ?)',
+        'write_ins_f',
+      );
+      for (const fid of u.folder_ids) ins.run(itemId, fid, now);
+    }
+    if (!isExt && (callerPeople !== undefined || inheritSender || inheritRecipient)) {
+      if (effectiveEx) {
+        db.prepare('DELETE FROM item_people WHERE item_id = ?', 'write_clr_p').run(itemId);
+      }
+      if (callerPeople && callerPeople.length > 0) {
+        const ins = db.prepare(
+          'INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at) VALUES (?, ?, ?, ?)',
+          'write_ins_p',
+        );
+        for (const p of callerPeople) ins.run(itemId, p.person_id, p.role, now);
+      }
+      if (parent && (inheritSender || inheritRecipient)) {
+        db.prepare(
+          `INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at)
+           SELECT ?, person_id, role, ? FROM item_people
+           WHERE item_id = ? AND ((? = 1 AND role = 'sender') OR (? = 1 AND role = 'recipient'))`,
+          'write_copy_pp',
+        ).run(itemId, now, parent.id, inheritSender ? 1 : 0, inheritRecipient ? 1 : 0);
+      }
+    }
+    if (u?.reply_to_external_ids !== undefined) {
+      const findDst = db.prepare(
+        'SELECT id FROM items WHERE account_id = ? AND external_id = ?',
+        'write_find_dst',
+      );
+      const insEdge = db.prepare(
+        `INSERT INTO edges(src_id, account_id, dst_external_id, dst_id, kind, created_at)
+         VALUES (?, ?, ?, ?, 'replies_to', ?)
+         ON CONFLICT(src_id, dst_external_id, kind) DO UPDATE SET
+           dst_id = COALESCE(excluded.dst_id, edges.dst_id)`,
+        'write_edge',
+      );
+      for (const dstExt of u.reply_to_external_ids) {
+        insEdge.run(
+          itemId,
+          accountId,
+          dstExt,
+          findDst.get<{ id: string }>(accountId, dstExt)?.id ?? null,
+          now,
+        );
+      }
+    }
+    db.prepare(
+      'UPDATE edges SET dst_id = ? WHERE account_id = ? AND dst_external_id = ? AND dst_id IS NULL',
+      'write_backfill_edges',
+    ).run(itemId, accountId, externalId);
+  };
+
+  const maybePropagate = (): void => {
+    if (
+      !isExt &&
+      ex &&
+      (ex.parent_item_id !== parentItemId ||
+        ex.conversation_id !== inh.convId ||
+        u?.folder_ids !== undefined ||
+        inh.followsFolders === 1)
+    ) {
+      propagateParentChanges(db, limits, itemId, inh.convId, now);
+    }
+  };
+
+  if (resolved.tier === LEVEL_SECRET) {
+    insertSkeletonIfNew();
+    if (ex && !isExt) {
+      runLiveItemStatement({ tier: LEVEL_SECURE, status: 'live' }, () =>
+        db
+          .prepare(
+            `UPDATE items SET parent_item_id = ?, conversation_id = ?, sender_identity_id = ?,
+               authored_at = ?, superseded_by = ?, updated_at = ? WHERE id = ?`,
+            'write_kept_refs',
+          )
+          .run(parentItemId, inh.convId, inh.senderId, inh.authoredAt, supersededBy, now, itemId),
+      );
+    }
+    writeRelations();
+    endItem(db, {
+      kind: 'secret',
+      itemId,
+      tierSource: resolved.tierSource,
+      status: status === 'superseded' ? 'superseded' : 'live',
+      now,
+    });
+    maybePropagate();
+    return endedReceipt(itemId, LEVEL_SECRET, resolved.tierSource, inh.savedAt, {
+      secretDetected: resolved.secretDetected,
+      created: !effectiveEx,
+      purgedDerived: true,
+    });
+  }
+
+  const nextOriginalJson = resolveNextOriginalJson({
+    kind: cmd.kind,
+    status,
+    tier: resolved.tier,
+    inputOriginal: u?.original,
+    existingOriginal: effectiveEx?.original,
+  });
+
+  runLiveItemStatement({ tier: resolved.tier, status }, () =>
+    db
+      .prepare(UPSERT_ITEM_SQL, 'write_upsert_item')
+      .run(
+        itemId,
+        accountId,
+        source,
+        part,
+        externalId,
+        parentItemId,
+        inh.convId,
+        mediaKind,
+        messageKind,
+        rawTitle,
+        inh.senderId,
+        inh.isFromMe,
+        pick(u?.forwarded_from, effectiveEx?.forwarded_from ?? null),
+        pick(u?.quoted_author, effectiveEx?.quoted_author ?? null),
+        pick(u?.canonical_url, effectiveEx?.canonical_url ?? null),
+        candBody,
+        bodyHash,
+        inh.authoredAt,
+        inh.savedAt,
+        inh.savedAtEstimated,
+        now,
+        status,
+        supersededBy,
+        pick(u?.deleted_at, effectiveEx?.deleted_at ?? null),
+        resolved.tier,
+        resolved.tierSource,
+        resolved.tierModel,
+        resolved.judgeVersion,
+        resolved.judgedHash,
+        resolved.judgedAt,
+        resolved.screenedHash,
+        extractStatus,
+        extractPartial,
+        extractModel,
+        extractError,
+        rawMeta,
+        candBody === null ? 0 : candBody.length,
+        nextOriginalJson,
+      ),
+  );
+
+  if (
+    isImp &&
+    cmd.input.settled_tier_source === 'judge' &&
+    (cmd.input.settled_tier === LEVEL_PRIVATE || cmd.input.settled_tier === LEVEL_SECURE) &&
+    (cmd.input.judged_hash ?? bodyHash)
+  ) {
+    db.prepare(
+      `INSERT OR REPLACE INTO item_judge_verdicts(
+         item_id, judged_hash, level, judge_version, tier_model, judged_at
+       ) VALUES (?, ?, ?, ?, ?, ?)`,
+      'write_imp_jv',
+    ).run(
+      itemId,
+      cmd.input.judged_hash ?? bodyHash!,
+      cmd.input.settled_tier,
+      cmd.input.judge_version ?? '',
+      cmd.input.tier_model ?? '',
+      cmd.input.judged_at ?? now,
+    );
+  }
+  if (inh.convId && status === 'live') {
+    db.prepare(
+      'UPDATE conversations SET last_item_at = MAX(COALESCE(last_item_at, 0), ?) WHERE id = ?',
+      'write_conv_ts',
+    ).run(inh.authoredAt ?? inh.savedAt, inh.convId);
+  }
+  writeRelations();
+  if (isExt && (extractStatus === 'ready' || extractStatus === 'skipped')) {
+    db.prepare(
+      "DELETE FROM work_failures WHERE item_id = ? AND stage = 'extract'",
+      'write_clr_ext_wf',
+    ).run(itemId);
+  }
+
+  const { chunksReplaced, purgedDerived } = applyItemChunks({
+    db,
+    dataDir,
+    limits,
+    anchor: {
+      id: itemId,
+      account_id: accountId,
+      conversation_id: inh.convId,
+      status,
+      tier: resolved.tier,
+      body_hash: bodyHash,
+      body_text: candBody,
+    },
+    chunks: cmd.input.chunks,
+    deleteExistingOnOmit: false,
+    bodyChanged,
+    hadExisting: effectiveEx !== undefined,
+    now,
+  });
+
+  maybePropagate();
+
+  return {
+    item_id: itemId,
+    tier: resolved.tier,
+    tier_source: resolved.tierSource,
+    saved_at: inh.savedAt,
+    body_hash: bodyHash,
+    screened_hash: resolved.screenedHash,
+    secret_detected: resolved.secretDetected,
+    created: !effectiveEx,
+    body_changed: bodyChanged,
+    chunks_replaced: chunksReplaced,
+    purged_derived: purgedDerived,
+    original: originalKindFromRaw(nextOriginalJson),
+  };
+}
+
+/** Single internal write transaction entry point (freeze review A.6, Amendment 42). */
+export function runWriteTx<T>(
+  db: SqliteDatabase,
+  afterWrite: (() => void) | undefined,
+  fn: () => T,
+): T {
+  const result = db.transaction(fn)();
+  afterWrite?.();
+  return result;
+}
+
+export function createItemWriters(
+  db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
+  secretScreen: SecretScreen,
+  afterWrite?: () => void,
+) {
+  const run = async <T>(fn: () => T): Promise<T> => runWriteTx(db, afterWrite, fn);
+  return {
+    upsertItem: (input: UpsertItemInput): Promise<UpsertItemResult> =>
+      run(() => writeItemContent(db, dataDir, limits, secretScreen, { kind: 'upsert', input })),
+    recordJudgeVerdict: (input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult> =>
+      run(() => handleVerdict(db, input)),
+    recordExtractResult: (input: RecordExtractResultInput): Promise<UpsertItemResult> =>
+      run(() => writeItemContent(db, dataDir, limits, secretScreen, { kind: 'extract', input })),
+    importSettledItem: (input: ImportSettledItemInput): Promise<UpsertItemResult> =>
+      run(() =>
+        writeItemContent(db, dataDir, limits, secretScreen, { kind: 'import_settled', input }),
+      ),
+    replaceChunks: (input: ReplaceChunksInput): Promise<ReplaceChunksResult> =>
+      run(() => handleReplaceChunks(db, dataDir, limits, input)),
+    rescreenItem: (itemId: string): Promise<RescreenItemResult> =>
+      run(() => handleRescreen(db, secretScreen, itemId)),
+  };
+}
