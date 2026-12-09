@@ -285,19 +285,40 @@ func buildSpoolRecord(
 	rec.applyLinkPreview(payloadMsg.GetExtendedTextMessage())
 	if !isEdit {
 		rec.applyReaction(payloadMsg.GetReactionMessage())
+		var waitingMedia capturableMedia
+		var waitingSeconds uint32
 		if audio := payloadMsg.GetAudioMessage(); audio != nil {
-			rec.applyAudioCapture(audioStore.capture(ctx, rec.ChatJID, rec.ID, audio))
+			res := audioStore.capture(ctx, rec.ChatJID, rec.ID, audio)
+			rec.applyAudioCapture(res)
+			if res.DownloadStatus == mediaWaitingStatus {
+				waitingMedia, waitingSeconds = audio, audio.GetSeconds()
+			}
 		}
 		// Pictures and videos are saved too, whatever their size, so the
 		// extraction factory can read them as their message's media.
 		if audioStore != nil {
 			if image := payloadMsg.GetImageMessage(); image != nil && audioStore.images != nil {
-				rec.applyAudioCapture(audioStore.images.captureMedia(ctx, rec.ChatJID, rec.ID, image, 0))
+				res := audioStore.images.captureMedia(ctx, rec.ChatJID, rec.ID, image, 0)
+				rec.applyAudioCapture(res)
+				if res.DownloadStatus == mediaWaitingStatus {
+					waitingMedia, waitingSeconds = image, 0
+				}
 			} else if video := payloadMsg.GetVideoMessage(); video != nil && audioStore.video != nil {
-				rec.applyAudioCapture(audioStore.video.captureMedia(ctx, rec.ChatJID, rec.ID, video, video.GetSeconds()))
+				res := audioStore.video.captureMedia(ctx, rec.ChatJID, rec.ID, video, video.GetSeconds())
+				rec.applyAudioCapture(res)
+				if res.DownloadStatus == mediaWaitingStatus {
+					waitingMedia, waitingSeconds = video, video.GetSeconds()
+				}
 			} else if note := payloadMsg.GetPtvMessage(); note != nil && audioStore.video != nil {
-				rec.applyAudioCapture(audioStore.video.captureMedia(ctx, rec.ChatJID, rec.ID, note, note.GetSeconds()))
+				res := audioStore.video.captureMedia(ctx, rec.ChatJID, rec.ID, note, note.GetSeconds())
+				rec.applyAudioCapture(res)
+				if res.DownloadStatus == mediaWaitingStatus {
+					waitingMedia, waitingSeconds = note, note.GetSeconds()
+				}
 			}
+		}
+		if waitingMedia != nil && audioStore != nil && audioStore.floor != nil {
+			audioStore.floor.addWaiting(waitingEntryFor(rec, waitingMedia, waitingSeconds))
 		}
 	}
 	return rec, true

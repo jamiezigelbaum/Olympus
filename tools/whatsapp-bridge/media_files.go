@@ -270,6 +270,13 @@ func (store *audioMediaStore) downloadPath(ctx context.Context, chatJID string, 
 	if err != nil {
 		return "", 0, err
 	}
+	if store.helperDir != "" {
+		rel, err := filepath.Rel(store.helperDir, path)
+		if err != nil {
+			return "", 0, err
+		}
+		return filepath.ToSlash(rel), info.Size(), nil
+	}
 	return path, info.Size(), nil
 }
 

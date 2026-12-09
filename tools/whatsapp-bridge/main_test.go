@@ -472,8 +472,14 @@ func TestRecordFromMessageDownloadsAudioAndKeepsRetryFields(t *testing.T) {
 	if rec.MediaMime != "audio/ogg; codecs=opus" || rec.MediaDurationSeconds != 7 || rec.MediaSizeBytes != int64(len(downloader.bytes)) {
 		t.Fatalf("unexpected metadata: %#v", rec)
 	}
-	if rec.MediaKey != "AQID" || rec.MediaFileSHA256 != "BAUG" || rec.MediaFileEncSHA256 != "BwgJ" || rec.MediaDirectPath != "/mms/audio" {
-		t.Fatalf("retry fields were not persisted: %#v", rec)
+	encoded, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal record: %v", err)
+	}
+	for _, forbidden := range []string{"media_key", "media_direct_path", "media_file_sha256", "media_file_enc_sha256", "media_key_timestamp", "secret_redacted"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("record carried forbidden field %s: %s", forbidden, encoded)
+		}
 	}
 	info, err := os.Stat(rec.MediaPath)
 	if err != nil {

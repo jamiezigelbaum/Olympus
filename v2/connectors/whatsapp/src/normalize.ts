@@ -3,12 +3,11 @@ import type * as M from '@olympus/memory-core';
 
 const JID_RE = /@(?:s\.whatsapp\.net|lid|g\.us|c\.us|broadcast|newsletter)$/i;
 const MSG_KINDS = new Set(['message', 'reaction', 'edit', 'system']);
-// `quoted_text` is omitted: a quoted Secure message must not ride inside a reply.
+// `quoted_text` and all five media fetch/decrypt fields are omitted by contract.
 const PASS_META = (
   'record_version sender_alt_source chat_alt_source quoted_author_alt_source ' +
   'forwarded_channel_jid forwarded_channel_name mentions preview_title preview_description ' +
-  'media_type media_duration_seconds download_status media_key media_direct_path ' +
-  'media_file_sha256 media_file_enc_sha256 media_key_timestamp edited_target_id ' +
+  'media_type media_duration_seconds download_status edited_target_id ' +
   'reaction_key reaction_removed reaction_target_id reaction_sender_timestamp_ms'
 ).split(' ');
 const PASS_JID =
@@ -31,16 +30,17 @@ export function normalizeJid(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const s = raw.trim().toLowerCase();
   const at = s.lastIndexOf('@');
-  const srv = at > 0 ? s.slice(at + 1) : '';
-  return at <= 0
-    ? s
-    : `${s.slice(0, at).split(':')[0]!}@${srv === 'c.us' ? 's.whatsapp.net' : srv}`;
+  if (at <= 0) return s;
+  const srv = s.slice(at + 1);
+  return `${s.slice(0, at).split(':')[0]!}@${srv === 'c.us' ? 's.whatsapp.net' : srv}`;
 }
+
+export const isGrp = (j: string) => j.endsWith('@g.us');
 const isPn = (j: string) => /^\d+@s\.whatsapp\.net$/.test(j);
 const isLid = (j: string) => /^\d+@lid$/.test(j);
-const isGrp = (j: string) => j.endsWith('@g.us');
 const isChan = (j: string) => j.endsWith('@broadcast') || j.endsWith('@newsletter');
 const isUser = (j: string) => Boolean(j) && !isGrp(j) && !isChan(j);
+const isPair = (a: string, b: string) => (isLid(a) && isPn(b)) || (isPn(a) && isLid(b));
 const phoneOf = (j: string) => (isPn(j) ? `+${j.slice(0, j.indexOf('@'))}` : null);
 const unsavedLid = (lid: string) =>
   `Unsaved WhatsApp contact ·${/\d{1,4}$/.exec(lid.slice(0, lid.indexOf('@')))?.[0] ?? lid}`;
@@ -48,66 +48,8 @@ const toPn = (raw: unknown) => {
   const n = normalizeJid(raw);
   return isPn(n) ? n : /^\+?\d+$/.test(n) ? `${n.replace(/^\+/, '')}@s.whatsapp.net` : '';
 };
-const sortObj = (es: Iterable<[string, string]>) =>
-  Object.fromEntries([...es].sort(([a], [b]) => a.localeCompare(b)));
-
-export class LidDirectory {
-  private readonly peers = new Map<string, string>();
-  private readonly dmIds = new Map<string, string>();
-  private readonly displaced = new Set<string>();
-  constructor(lidMap?: unknown, dmIds?: unknown) {
-    for (const [k, v] of Object.entries(asRecord(lidMap) ?? {}))
-      if (typeof v === 'string') this.learnPair(k, v);
-    for (const [k, v] of Object.entries(asRecord(dmIds) ?? {})) {
-      const [nk, nv] = [normalizeJid(k), normalizeJid(v)];
-      if (nk && nv) this.dmIds.set(nk, nv);
-    }
-  }
-  learnPair(a: unknown, b: unknown): void {
-    const [na, nb] = [normalizeJid(a), normalizeJid(b)];
-    const [lid, other] = isLid(na) ? [na, nb] : isLid(nb) ? [nb, na] : ['', ''];
-    const pn = lid ? toPn(other) : '';
-    if (!lid || !pn) return;
-    this.peers.set(lid, pn);
-    this.peers.set(pn, lid);
-    const [pLid, pPn] = [this.dmIds.get(lid), this.dmIds.get(pn)];
-    if (pLid && pPn && pLid !== pPn) {
-      for (const [k, v] of this.dmIds) {
-        if (v !== pLid && v !== pPn) continue;
-        if (v !== pn) this.displaced.add(k);
-        this.dmIds.set(k, pn);
-      }
-    }
-  }
-  learnFromEvent(evt: RawBridgeEvent): void {
-    const [s, c] = [normalizeJid(evt['sender_jid']), normalizeJid(evt['chat_jid'])];
-    const refs = [evt['sender_alt_jid'], evt['sender_phone_jid'], evt['sender_lid']];
-    for (const r of refs) this.learnPair(s, r);
-    if (isUser(c)) this.learnPair(c, evt['chat_alt_jid']);
-    this.learnPair(evt['quoted_author_jid'], evt['quoted_author_alt_jid']);
-    if (evt['from_me'] !== true && isUser(c)) {
-      this.learnPair(s, c);
-      for (const r of refs) this.learnPair(c, r);
-    }
-  }
-  counterpartFor = (j: string) => this.peers.get(j);
-  exportMap = () => sortObj([...this.peers].filter(([k]) => isLid(k)));
-  exportDmConvIds = () => sortObj(this.dmIds);
-  consumeDisplaced() {
-    const out = new Set(this.displaced);
-    this.displaced.clear();
-    return out;
-  }
-  resolveDmConversationId(raw: string): string {
-    if (!isUser(raw)) return raw;
-    const peer = this.peers.get(raw);
-    const prev = this.dmIds.get(raw) ?? (peer ? this.dmIds.get(peer) : undefined);
-    const canon = prev ?? (isLid(raw) && peer ? peer : raw);
-    this.dmIds.set(raw, canon);
-    if (peer) this.dmIds.set(peer, canon);
-    return canon;
-  }
-}
+export const sortObj = (es: Iterable<[string, string]>) =>
+  Object.fromEntries([...es].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 export const parseJsonObject = (raw: string | undefined): Record<string, unknown> => {
   try {
@@ -116,34 +58,37 @@ export const parseJsonObject = (raw: string | undefined): Record<string, unknown
     return {};
   }
 };
-export const parseSpoolFileListing = (bodyText: string): readonly string[] => {
-  try {
-    const p = JSON.parse(bodyText) as unknown;
-    if (!Array.isArray(p)) return [];
-    const names = p.filter((e): e is string => typeof e === 'string').map((e) => e.trim());
-    return names.filter((n) => n.endsWith('.jsonl') && !/[\\/]|(?:\.\.)/.test(n)).sort();
-  } catch {
-    return [];
-  }
-};
+
 export const parseSpoolLines = (lines: readonly string[]): readonly RawBridgeEvent[] =>
   lines
     .map((r) => parseJsonObject(r.trim()))
     .filter((r): r is RawBridgeEvent => Boolean(nonEmpty(r['id']) && nonEmpty(r['chat_jid'])));
 
-function buildSender(evt: RawBridgeEvent, lids: LidDirectory, selfJid: string, selfLid: string) {
+function resolveChat(evt: RawBridgeEvent, sJids: readonly string[]) {
+  const raw = normalizeJid(evt.chat_jid);
+  if (!isUser(raw)) return { chat: raw, alias: '' };
+  const cands = [normalizeJid(evt['chat_alt_jid']), ...(evt['from_me'] !== true ? sJids : [])];
+  const alt = cands.find((c) => isPair(raw, c)) ?? '';
+  if (!alt) return { chat: raw, alias: '' };
+  return isPn(raw) ? { chat: raw, alias: alt } : { chat: alt, alias: raw };
+}
+
+function cleanName(v: unknown): string | null {
+  const s = nonEmpty(v);
+  return s && !JID_RE.test(s) ? s : null;
+}
+
+function buildSender(evt: RawBridgeEvent, sJids: readonly string[], selfJ: string, selfL: string) {
   const fromMe = evt['from_me'] === true;
-  const [rawS, chat] = [normalizeJid(evt['sender_jid']), normalizeJid(evt['chat_jid'])];
-  const eff = isUser(rawS) ? rawS : fromMe ? selfJid || selfLid : isUser(chat) ? chat : '';
-  const alt = normalizeJid(evt['sender_alt_jid']);
+  const [rawS, alt] = [sJids[0]!, sJids[1]!];
+  const [chat, chatAlt] = [normalizeJid(evt['chat_jid']), normalizeJid(evt['chat_alt_jid'])];
+  const eff = isUser(rawS) ? rawS : fromMe ? selfJ || selfL : isUser(chat) ? chat : '';
   const aSrc = nonEmpty(evt['sender_alt_source']);
   const altR = aSrc ? `whatsapp_alt_${aSrc}` : 'whatsapp_lid_map';
-  const iPn = [eff, alt].find(isPn) || toPn(evt['sender_phone_jid']);
-  const iLid = [eff, alt, normalizeJid(evt['sender_lid'])].find(isLid) ?? '';
-  const pnJ = iPn || lids.counterpartFor(iLid) || (fromMe && isPn(selfJid) ? selfJid : '');
-  const lidJ = iLid || lids.counterpartFor(pnJ) || (fromMe && isLid(selfLid) ? selfLid : '');
-  const clean = (v: unknown) => (nonEmpty(v) && !JID_RE.test(nonEmpty(v)!) ? nonEmpty(v)! : null);
-  const [contact, profile] = [clean(evt['sender_contact_name']), clean(evt['sender_name'])];
+  const pool = [eff, ...sJids.slice(1), ...(!fromMe && isUser(chat) ? [chat, chatAlt] : [])];
+  const pnJ = pool.find(isPn) ?? (fromMe && isPn(selfJ) ? selfJ : '');
+  const lidJ = pool.find(isLid) ?? (fromMe && isLid(selfL) ? selfL : '');
+  const [contact, profile] = [cleanName(evt['sender_contact_name']), cleanName(evt['sender_name'])];
   const phone = phoneOf(pnJ);
   const raw = phone ?? (lidJ ? unsavedLid(lidJ) : eff || 'WhatsApp System');
   const best = contact ?? profile ?? raw;
@@ -164,14 +109,14 @@ function buildSender(evt: RawBridgeEvent, lids: LidDirectory, selfJid: string, s
   if (phone) add('phone', phone, false, pnR);
   if (lidJ) add('whatsapp_lid', lidJ, Boolean(phone), lidR);
   if (pnJ) add('provider_id', pnJ, true, pnR);
-  const fbId = eff || 'system@whatsapp';
-  if (!ids.length) add('provider_id', fbId, false, eff ? 'whatsapp_jid' : 'whatsapp_system', !eff);
+  const fb = eff || 'system@whatsapp';
+  if (!ids.length) add('provider_id', fb, false, eff ? 'whatsapp_jid' : 'whatsapp_system', !eff);
   const fwdFlag = evt['forwarded'] === true || evt['is_forwarded'] === true;
   const fwd = pickStr(evt, ...FWD_SRC) ?? (fwdFlag ? FORWARDED_ORIGIN_UNKNOWN : undefined);
   const qJ = normalizeJid(evt['quoted_author_jid']);
-  const qA = qJ ? normalizeJid(evt['quoted_author_alt_jid']) || lids.counterpartFor(qJ) || '' : '';
-  const qa =
-    nonEmpty(evt['quoted_author']) ?? (qJ ? (phoneOf(qJ) ?? phoneOf(qA) ?? qJ) : undefined);
+  const qA = qJ ? normalizeJid(evt['quoted_author_alt_jid']) : '';
+  const qFb = qJ ? (phoneOf(qJ) ?? phoneOf(qA) ?? qJ) : undefined;
+  const qa = nonEmpty(evt['quoted_author']) ?? qFb;
   const opt = { ...(fwd && { forwarded_from: fwd }), ...(qa && { quoted_author: qa }) };
   const sender = { identities: ids, is_from_me: fromMe, ...opt };
   const names = { ...(contact && { contact }), ...(profile && { profile }), raw };
@@ -185,28 +130,35 @@ export type NormCtx = {
   selfLid: string;
   nowMs: () => number;
 };
-export function normalizeEvents(events: readonly RawBridgeEvent[], lids: LidDirectory, c: NormCtx) {
-  for (const e of events) {
-    if (e['secret_redacted'] === true) continue;
-    lids.learnFromEvent(e);
-    const t = verbatimTitle(e['chat_name']);
-    if (t !== undefined) c.gn.set(normalizeJid(e.chat_jid), t);
-  }
-  type Acc = { c: M.NormalizedConversation; p: Map<string, M.NormalizedSenderIdentity> };
+
+export function normalizeEvents(events: readonly RawBridgeEvent[], c: NormCtx) {
+  type Acc = {
+    c: M.NormalizedConversation;
+    p: Map<string, M.NormalizedSenderIdentity>;
+    a: Set<string>;
+  };
   const convMap = new Map<string, Acc>();
   const items: M.NormalizedItem[] = [];
-  let skippedRedacted = 0;
+  const mediaPaths = new Set<string>();
+  let skipped = 0;
+
   for (const evt of events) {
+    const lp = nonEmpty(evt['media_path']);
+    if (lp) mediaPaths.add(lp);
     if (evt['secret_redacted'] === true) {
-      skippedRedacted += 1;
+      skipped += 1;
       continue;
     }
-    const rawChat = normalizeJid(evt.chat_jid);
-    const chat = lids.resolveDmConversationId(rawChat);
-    const peer = lids.counterpartFor(rawChat) ?? lids.counterpartFor(chat);
+    const sJids = [
+      normalizeJid(evt['sender_jid']),
+      normalizeJid(evt['sender_alt_jid']),
+      toPn(evt['sender_phone_jid']),
+      normalizeJid(evt['sender_lid']),
+    ];
+    const { chat, alias } = resolveChat(evt, sJids);
     const rawT = verbatimTitle(evt['chat_name']);
-    if (chat && rawT !== undefined) c.gn.set(chat, rawT);
-    const { sender, names, unmappedLid } = buildSender(evt, lids, c.selfJid, c.selfLid);
+    if (isGrp(chat) && rawT !== undefined) c.gn.set(chat, rawT);
+    const { sender, names, unmappedLid } = buildSender(evt, sJids, c.selfJid, c.selfLid);
     const ts = evt['timestamp'];
     const ms = typeof ts === 'number' ? ts : typeof ts === 'string' ? Date.parse(ts) : NaN;
     const at = Number.isFinite(ms) ? ms : null;
@@ -216,23 +168,23 @@ export function normalizeEvents(events: readonly RawBridgeEvent[], lids: LidDire
     const mkDef = mt === 'reaction' ? 'reaction' : ed ? 'edit' : 'message';
     const mk = (MSG_KINDS.has(mk0) ? mk0 : mkDef) as M.MessageKind;
     const isM = /^(audio|image|video|document)$/.test(mt);
-    const mKind = (
-      mk === 'reaction' ? 'text' : (MEDIA_ALT[mt] ?? (isM ? mt : 'text'))
-    ) as M.MediaKind;
+    const mDef = MEDIA_ALT[mt] ?? (isM ? mt : 'text');
+    const mKind = (mk === 'reaction' ? 'text' : mDef) as M.MediaKind;
     const rm = mk === 'reaction' && evt['reaction_removed'] === true;
     const del =
       evt['deleted'] === true || evt['revoked'] === true || evt['status'] === 'deleted' || rm;
     const rawId = evt.id.trim();
-    const known = c.gn.get(chat) ?? c.gn.get(rawChat) ?? (peer && c.gn.get(peer)) ?? rawT ?? '';
+    const known = (isGrp(chat) ? c.gn.get(chat) : undefined) ?? rawT ?? '';
     const dmP =
       sender.is_from_me || isGrp(chat) ? '' : (names.contact ?? names.profile ?? names.raw);
-    const fb = phoneOf(chat) ?? (peer && phoneOf(peer)) ?? (isLid(chat) ? unsavedLid(chat) : chat);
+    const fb = phoneOf(chat) ?? (isLid(chat) ? unsavedLid(chat) : chat);
     const kind: M.ConversationKind = isGrp(chat) ? 'group' : isChan(chat) ? 'channel' : 'dm';
     let entry = convMap.get(chat);
     if (!entry) {
       const c0 = { external_id: chat, kind, title: known || dmP || fb, last_item_at: at };
-      convMap.set(chat, (entry = { c: c0, p: new Map() }));
+      convMap.set(chat, (entry = { c: c0, p: new Map(), a: new Set() }));
     }
+    if (alias && alias !== chat) entry.a.add(alias);
     const prevAt = entry.c.last_item_at;
     const last = at !== null && (prevAt == null || at > prevAt) ? at : prevAt;
     entry.c = { ...entry.c, title: known || entry.c.title, last_item_at: last };
@@ -241,7 +193,6 @@ export function normalizeEvents(events: readonly RawBridgeEvent[], lids: LidDire
     const txt = typeof evt['text'] === 'string' ? evt['text'] : '';
     const rawBody = mKind === 'audio' ? (nonEmpty(txt) ?? null) : txt || null;
     const body = del ? null : mk === 'reaction' ? (nonEmpty(evt['reaction_key']) ?? null) : rawBody;
-    const lp = nonEmpty(evt['media_path']);
     const sz = evt['media_size_bytes'];
     const defMime = MIME[mKind as keyof typeof MIME] ?? 'application/octet-stream';
     const mime = nonEmpty(evt['media_mime']) ?? defMime;
@@ -282,6 +233,12 @@ export function normalizeEvents(events: readonly RawBridgeEvent[], lids: LidDire
       ...att,
     });
   }
-  const toConv = (e: Acc) => ({ ...e.c, participants: [...e.p.values()] });
-  return { conversations: [...convMap.values()].map(toConv), items, skippedRedacted };
+
+  const toConv = (e: Acc): M.NormalizedConversation => ({
+    ...e.c,
+    ...(e.a.size > 0 ? { alias_external_ids: [...e.a].sort() } : {}),
+    participants: [...e.p.values()],
+  });
+  const conversations = [...convMap.values()].map(toConv);
+  return { conversations, items, mediaPaths: [...mediaPaths], skipped };
 }

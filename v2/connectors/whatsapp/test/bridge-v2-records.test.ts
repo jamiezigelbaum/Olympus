@@ -1,44 +1,16 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import {
-  FORWARDED_ORIGIN_UNKNOWN,
-  type ConnectorHttpRequest,
-  type ConnectorHttpResponse,
-} from '@olympus/memory-core';
+import { FORWARDED_ORIGIN_UNKNOWN } from '@olympus/memory-core';
 import { createScriptedConnectorContext } from '@olympus/memory-core/conformance/connector';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import { whatsappConnector } from '../src/index.ts';
+import { WHATSAPP_DESCRIPTOR, whatsappConnector } from '../src/index.ts';
+import { makeLocalHandler } from './bridge-transport-fixture.ts';
 
-function makeHandler(stateDir: string) {
-  return (req: ConnectorHttpRequest): ConnectorHttpResponse => {
-    const target = fileURLToPath(req.url);
-    if (!existsSync(target)) {
-      return { outcome: 'item_bad', status: 404, message: `not found: ${target}` };
-    }
-    if (statSync(target).isDirectory()) {
-      return {
-        outcome: 'ok',
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-        bodyText: JSON.stringify(readdirSync(target).sort()),
-      };
-    }
-    return {
-      outcome: 'ok',
-      status: 200,
-      headers: { 'content-type': 'text/plain; charset=utf-8' },
-      bodyText: readFileSync(target, 'utf8'),
-    };
-  };
-}
-
-describe('WhatsApp bridge v2 versioned spool records (R42, Amendment 7)', () => {
-  test('distinguishes version-2 absent facts from unversioned v1 unknown facts, reads alt IDs with provenance, drops quoted_text, and handles channel/unknown forwards, edits, and reactions', async () => {
-    await withTempDir('olympus-l7-v2rec-', async (stateDir) => {
-      const spoolDir = join(stateDir, 'spool');
+describe('WhatsApp bridge v2 versioned spool records (R42, Amendment 7, Amendment 18)', () => {
+  test('distinguishes version-2 absent facts from unversioned v1 unknown facts, reads alt IDs with provenance, emits conversation aliases, drops quoted_text, and handles channel/unknown forwards, edits, and reactions', async () => {
+    await withTempDir('olympus-l7-v2rec-', async (helperDir) => {
+      const spoolDir = join(helperDir, 'spool');
       mkdirSync(spoolDir, { recursive: true });
-      const stateDirUrl = pathToFileURL(stateDir).href;
 
       const records = [
         // 1. Plain v2 record (no quote/forward/edit): zero unknown_facts
@@ -202,21 +174,23 @@ describe('WhatsApp bridge v2 versioned spool records (R42, Amendment 7)', () => 
       ];
 
       writeFileSync(
-        join(spoolDir, '2026-12-08.jsonl'),
+        join(spoolDir, '00000000000000000001.jsonl'),
         records.map((r) => JSON.stringify(r)).join('\n') + '\n',
       );
 
       const handle = createScriptedConnectorContext('whatsapp', {
         partId: 'messages',
         includeSessionStore: true,
-        initialSessionData: { state_dir_url: stateDirUrl },
-        httpHandler: makeHandler(stateDir),
+        local: WHATSAPP_DESCRIPTOR.local!,
+        localHandler: makeLocalHandler(helperDir),
       });
       const res = await whatsappConnector.sync(handle.ctx);
       expect(res.outcome).toBe('ok');
       expect(res.items_emitted).toBe(records.length);
+      expect(readdirSync(spoolDir)).toEqual([]);
 
       const items = handle.emittedBatches.flatMap((b) => b.items);
+      const convs = handle.emittedBatches.flatMap((b) => b.conversations ?? []);
       const findLive = (id: string) =>
         items.find((i) => i.external_id === id && i.message_kind !== 'edit')!;
 
@@ -236,9 +210,12 @@ describe('WhatsApp bridge v2 versioned spool records (R42, Amendment 7)', () => 
       const unmapped = findLive('v2-unmapped');
       expect(unmapped.metadata?.['unknown_facts']).toEqual(['sender_phone_jid']);
 
-      // 3. DM with chat_alt_jid resolves canonical phone DM conversation + bridge_map link_reason
+      // 3. DM with chat_alt_jid emits canonical phone conversation + LID alias + bridge_map link_reason
       const dmAlt = findLive('v2-dm-alt');
       expect(dmAlt.conversation_external_id).toBe('15550200@s.whatsapp.net');
+      expect(
+        convs.find((c) => c.external_id === '15550200@s.whatsapp.net')?.alias_external_ids,
+      ).toEqual(['420002@lid']);
       expect(dmAlt.metadata?.['chat_alt_jid']).toBe('15550200@s.whatsapp.net');
       expect(dmAlt.metadata?.['chat_alt_source']).toBe('message');
       expect(dmAlt.sender?.identities.find((i) => i.kind === 'whatsapp_lid')?.link_reason).toBe(

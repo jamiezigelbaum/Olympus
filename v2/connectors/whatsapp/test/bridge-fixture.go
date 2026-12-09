@@ -13,6 +13,32 @@ func TestConnectorFixture(t *testing.T) {
 	stateDir := os.Getenv(stateDirEnv)
 	switch os.Getenv("L7_BRIDGE_FIXTURE") {
 	case "spool":
+		if os.Getenv(allowedChatsEnv) != "" {
+			allowed, err := approvedCaptureChats(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in, err := os.Open(os.Getenv("L7_ARCHIVE_STREAM"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer in.Close()
+			var record spoolRecord
+			if err := json.NewDecoder(in).Decode(&record); err != nil {
+				t.Fatal(err)
+			}
+			spoolDir := filepath.Join(stateDir, "spool")
+			if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writer := newSpoolWriter(spoolDir)
+			go writer.run()
+			if chatCaptureAllowed(record.ChatJID, allowed) {
+				writer.enqueue(record)
+			}
+			writer.close()
+			return
+		}
 		in, err := os.Open(os.Getenv("L7_ARCHIVE_STREAM"))
 		if err != nil {
 			t.Fatal(err)
@@ -23,7 +49,7 @@ func TestConnectorFixture(t *testing.T) {
 			t.Fatal(err)
 		}
 		spoolDir := filepath.Join(stateDir, "spool")
-		if err := os.Mkdir(spoolDir, 0o700); err != nil {
+		if err := os.MkdirAll(spoolDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		writer := newSpoolWriter(spoolDir)

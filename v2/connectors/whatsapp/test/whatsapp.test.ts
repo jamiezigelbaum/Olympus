@@ -1,21 +1,8 @@
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   createConnectorRegistry,
-  type ConnectorHttpRequest,
-  type ConnectorHttpResponse,
   type CustomSessionContext,
   type NormalizedItem,
 } from '@olympus/memory-core';
@@ -23,10 +10,11 @@ import {
   createScriptedConnectorContext,
   runConnectorConformance,
 } from '@olympus/memory-core/conformance/connector';
-import { afterAll, describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { generateArchive } from '../../../proving-ground/archive/generate.ts';
 import { GROUPS, PEOPLE, PLANTED_FACTS } from '../../../proving-ground/archive/world.ts';
+import { afterAll, describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { WHATSAPP_DESCRIPTOR, createWhatsAppConnector, whatsappConnector } from '../src/index.ts';
+import { makeLocalHandler } from './bridge-transport-fixture.ts';
 
 const [owner, jose, zoe, lukasz, ana, , , unsaved] = PEOPLE;
 
@@ -38,38 +26,45 @@ const lhTranscripts = JSON.parse(
   readFileSync(join(lhOutDir, 'connectors', 'whatsapp-transcripts.json'), 'utf8'),
 ) as Record<string, { duration_seconds: number; lang: string; transcript: string }>;
 
-const lhStateDir = mkdtempSync(join(tmpdir(), 'olympus-l7-state-'));
-mkdirSync(join(lhStateDir, 'spool'), { recursive: true });
-copyFileSync(lhStreamPath, join(lhStateDir, 'spool', '2026-12-08.jsonl'));
-writeFileSync(
-  join(lhStateDir, 'qr.png'),
-  new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-);
-writeFileSync(join(lhStateDir, 'pairing-status.json'), JSON.stringify({ status: 'linked' }));
-writeFileSync(
-  join(lhStateDir, 'native-service-readiness.json'),
-  JSON.stringify({
-    kind: 'whatsapp_capture_service_readiness',
-    instance_id: '00000000-0000-0000-0000-000000000001',
-    pid: 1,
-    paired: true,
-    connected: true,
-  }),
-);
-writeFileSync(
-  join(lhStateDir, 'spool', 'capture-status.json'),
-  JSON.stringify({
-    kind: 'whatsapp_capture_status',
-    updated_at: '2026-12-08T12:00:00Z',
-    connected: true,
-    dropped_messages: 0,
-  }),
-);
+const tempDirs: string[] = [lhOutDir];
 
-const tombstoneStateDir = mkdtempSync(join(tmpdir(), 'olympus-l7-tomb-'));
-mkdirSync(join(tombstoneStateDir, 'spool'), { recursive: true });
-writeFileSync(
-  join(tombstoneStateDir, 'spool', '2026-12-08.jsonl'),
+function makeSeededHelperDir(streamContent?: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'olympus-l7-helper-'));
+  tempDirs.push(dir);
+  mkdirSync(join(dir, 'spool'), { recursive: true });
+  if (streamContent !== undefined) {
+    writeFileSync(join(dir, 'spool', '00000000000000000001.jsonl'), streamContent);
+  } else {
+    copyFileSync(lhStreamPath, join(dir, 'spool', '00000000000000000001.jsonl'));
+  }
+  writeFileSync(
+    join(dir, 'qr.png'),
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  );
+  writeFileSync(join(dir, 'pairing-status.json'), JSON.stringify({ status: 'linked' }));
+  writeFileSync(
+    join(dir, 'native-service-readiness.json'),
+    JSON.stringify({
+      kind: 'whatsapp_capture_service_readiness',
+      instance_id: '00000000-0000-0000-0000-000000000001',
+      pid: 1,
+      paired: true,
+      connected: true,
+    }),
+  );
+  writeFileSync(
+    join(dir, 'capture-status.json'),
+    JSON.stringify({
+      kind: 'whatsapp_capture_status',
+      updated_at: '2026-12-08T12:00:00Z',
+      connected: true,
+      dropped_messages: 0,
+    }),
+  );
+  return dir;
+}
+
+const tombstoneRecord =
   JSON.stringify({
     id: 'wa-ev-6-remove',
     chat_jid: GROUPS.studioJid,
@@ -85,89 +80,54 @@ writeFileSync(
     reaction_target_chat_jid: GROUPS.studioJid,
     reaction_key: '👍',
     reaction_removed: true,
-  }) + '\n',
-);
+  }) + '\n';
 
 afterAll(() => {
-  rmSync(lhOutDir, { recursive: true, force: true });
-  rmSync(lhStateDir, { recursive: true, force: true });
-  rmSync(tombstoneStateDir, { recursive: true, force: true });
+  for (const dir of tempDirs) {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-function makeStateDirHttpHandler(stateDir: string) {
-  const rootPrefix = `${pathToFileURL(stateDir).href.replace(/\/+$/, '')}/`;
-  return (req: ConnectorHttpRequest): ConnectorHttpResponse => {
-    if (!req.url.startsWith(rootPrefix) && req.url !== rootPrefix.slice(0, -1)) {
-      return { outcome: 'item_bad', status: 403, message: `unexpected URL ${req.url}` };
-    }
-    const target = fileURLToPath(req.url);
-    if (req.method !== 'GET') {
-      // Only a receipt for generic connector conformance. The bridge transport
-      // regression separately exercises the real unlink command under its lock.
-      return { outcome: 'ok', status: 200, headers: {}, bodyText: '{"unlinked":true}' };
-    }
-    if (!existsSync(target)) {
-      return { outcome: 'item_bad', status: 404, message: `not found: ${target}` };
-    }
-    if (statSync(target).isDirectory()) {
-      return {
-        outcome: 'ok',
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-        bodyText: JSON.stringify(readdirSync(target).sort()),
-      };
-    }
-    const bodyBytes = new Uint8Array(readFileSync(target));
-    return {
-      outcome: 'ok',
-      status: 200,
-      headers: {
-        'content-type': target.endsWith('.png') ? 'image/png' : 'text/plain; charset=utf-8',
-      },
-      bodyText: new TextDecoder().decode(bodyBytes),
-      bodyBytes,
-    };
-  };
-}
-
-const lhStateDirUrl = pathToFileURL(lhStateDir).href;
-const tombStateDirUrl = pathToFileURL(tombstoneStateDir).href;
-
-// 1. Official L0 Connector Conformance Suite replaying LH's actual generated whatsapp-stream.jsonl
-runConnectorConformance(
-  () => ({
-    connector: createWhatsAppConnector({ stateDirUrl: lhStateDirUrl }),
+// 1. Official L0 Connector Conformance Suite (including A17 local handover + A18 aliases)
+runConnectorConformance(() => {
+  const lhDir = makeSeededHelperDir();
+  const tombDir = makeSeededHelperDir(tombstoneRecord);
+  return {
+    connector: createWhatsAppConnector(),
     script: {
       partId: 'messages',
       expectedMinItems: 13,
       initialSessionData: {
-        state_dir_url: lhStateDirUrl,
         external_account_id: owner!.waJid!,
         display_name: owner!.name,
         paired: 'true',
       },
       authCompleteInput: { sessionId: 'pair-lh-1' },
-      httpHandler: makeStateDirHttpHandler(lhStateDir),
+      local: WHATSAPP_DESCRIPTOR.local!,
+      localHandler: makeLocalHandler(lhDir),
     },
     tombstoneScript: {
       partId: 'messages',
       expectedMinItems: 1,
-      initialSessionData: { state_dir_url: tombStateDirUrl },
-      httpHandler: makeStateDirHttpHandler(tombstoneStateDir),
+      local: WHATSAPP_DESCRIPTOR.local!,
+      localHandler: makeLocalHandler(tombDir),
     },
     limitsScript: {
       limitName: 'PUSH_BATCH_MAX_ITEMS',
       overrideValue: 2,
-      makeScript: () => ({
-        partId: 'messages',
-        initialSessionData: {
-          state_dir_url: lhStateDirUrl,
-          external_account_id: owner!.waJid!,
-          display_name: owner!.name,
-          paired: 'true',
-        },
-        httpHandler: makeStateDirHttpHandler(lhStateDir),
-      }),
+      makeScript: () => {
+        const freshDir = makeSeededHelperDir();
+        return {
+          partId: 'messages',
+          initialSessionData: {
+            external_account_id: owner!.waJid!,
+            display_name: owner!.name,
+            paired: 'true',
+          },
+          local: WHATSAPP_DESCRIPTOR.local!,
+          localHandler: makeLocalHandler(freshDir),
+        };
+      },
       assertBehaviour: (overridden, baseline) => {
         expect(overridden.result.outcome).toBe('ok');
         expect(baseline.result.outcome).toBe('ok');
@@ -179,37 +139,42 @@ runConnectorConformance(
         expect(overridden.handle.committedCursors).toHaveLength(1);
       },
     },
-  }),
-  'WhatsApp Connector',
-);
+  };
+}, 'WhatsApp Connector');
 
-// 2. LH Fixture Semantics: R42 Senders, LID<->Phone, Group/DM, Edits, Reactions, Forwards, Quotes, Voice Notes, Accents
+// 2. LH Fixture Semantics: R42 Senders, Aliases, Group/DM, Edits, Reactions, Forwards, Quotes, Voice Notes, Accents
 describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => {
-  test('registers cleanly in createConnectorRegistry without duplicates', () => {
+  test('registers cleanly in createConnectorRegistry with local handover spec', () => {
     const registry = createConnectorRegistry([WHATSAPP_DESCRIPTOR]);
     expect(registry.find('whatsapp')?.displayName).toBe('WhatsApp');
     expect(registry.listSourceIds()).toEqual(['whatsapp']);
     expect(whatsappConnector.descriptor.auth.kind).toBe('custom_session');
+    expect(whatsappConnector.descriptor.local).toEqual({
+      helper: 'whatsapp-bridge',
+      handover: 'spool',
+    });
     expect(whatsappConnector.descriptor.ruleGroupings).toContain('conversation');
     expect(whatsappConnector.descriptor.ruleGroupings).toContain('person');
   });
 
-  test('replays LH generated whatsapp-stream.jsonl with exact senders, LID+phone mapping, edits, reactions, forwards, quotes, voice notes, and decorated names', async () => {
+  test('replays LH generated whatsapp-stream.jsonl with exact senders, aliases, edits, reactions, forwards, quotes, voice notes, and decorated names', async () => {
+    const lhDir = makeSeededHelperDir();
     const handle = createScriptedConnectorContext('whatsapp', {
       partId: 'messages',
       includeSessionStore: true,
       initialSessionData: {
-        state_dir_url: lhStateDirUrl,
         external_account_id: owner!.waJid!,
         display_name: owner!.name,
         paired: 'true',
       },
-      httpHandler: makeStateDirHttpHandler(lhStateDir),
+      local: WHATSAPP_DESCRIPTOR.local!,
+      localHandler: makeLocalHandler(lhDir),
     });
 
     const result = await whatsappConnector.sync(handle.ctx);
     expect(result.outcome).toBe('ok');
     expect(result.items_emitted).toBe(13);
+    expect(handle.httpCalls).toHaveLength(0);
 
     const allItems = handle.emittedBatches.flatMap((b) => b.items);
     const byId = new Map<string, NormalizedItem>();
@@ -227,6 +192,7 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
     expect(convById.get(GROUPS.ptJid)?.kind).toBe('group');
     expect(convById.get(zoe!.waJid!)?.title).toBe('Zoë Laurent');
     expect(convById.get(zoe!.waJid!)?.kind).toBe('dm');
+    expect(convById.get(zoe!.waJid!)?.alias_external_ids).toEqual([zoe!.waLid]);
     expect(convById.get(lukasz!.waJid!)?.title).toBe('Łukasz Kowalski');
     expect(convById.get(ana!.waJid!)?.title).toBe('Ana Sofía Herrera');
 
@@ -236,9 +202,6 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
     expect(ev1.message_kind).toBe('message');
     expect(ev1.sender?.identities.map((i) => `${i.kind}:${i.value_norm}`)).toContain(
       `phone:${zoe!.phone}`,
-    );
-    expect(ev1.sender?.identities.map((i) => `${i.kind}:${i.value_norm}`)).toContain(
-      `whatsapp_lid:${zoe!.waLid}`,
     );
     expect(
       ev1.sender?.identities.some(
@@ -263,7 +226,7 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
       'quoted_author',
     );
 
-    // Edit under LID (wa-ev-3): Amendment 7 targets wa-ev-1 via external_id, never parent_external_id
+    // Edit under LID in DM (wa-ev-3): carries both LID + phone on the record, targets wa-ev-1 via external_id
     const ev3 = allItems.find((i) => i.message_kind === 'edit')!;
     expect(ev3.message_kind).toBe('edit');
     expect(ev3.external_id).toBe('wa-ev-1');
@@ -292,6 +255,7 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
       lhTranscripts['whatsapp-media/wa-vn-en-01.wav']!.duration_seconds,
     );
     expect(ev4.sender?.identities.map((i) => i.value_norm)).toContain(zoe!.phone);
+    expect(ev4.sender?.identities.map((i) => i.value_norm)).toContain(zoe!.waLid);
 
     const ev4b = byId.get('wa-ev-4b')!;
     expect(ev4b.media_kind).toBe('audio');
@@ -326,9 +290,6 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
     expect(ev6.body_text).toBe('👍');
     expect(ev6.status).toBe('live');
     expect(ev6.sender?.identities.map((i) => `${i.kind}:${i.value_norm}`)).toContain(
-      `phone:${zoe!.phone}`,
-    );
-    expect(ev6.sender?.identities.map((i) => `${i.kind}:${i.value_norm}`)).toContain(
       `whatsapp_lid:${zoe!.waLid}`,
     );
 
@@ -351,24 +312,24 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
     expect(ev8.sender?.identities[0]?.name_source).toBe('raw');
     expect(ev8.metadata?.['unknown_facts']).toContain('sender_phone_jid');
 
-    // Cursor persisted file:line position, learned LID map, DM canonical IDs, and group names through emit()
+    // Cursor holds only group_names — no spool_file, spool_line, lid_map, or dm_conv_ids
     const savedCursor = await handle.ctx.getCursor();
-    expect(savedCursor['spool_file']).toBe('2026-12-08.jsonl');
-    expect(savedCursor['spool_line']).toBe(13);
-    expect((savedCursor['lid_map'] as Record<string, string>)[zoe!.waLid!]).toBe(zoe!.waJid);
+    expect(savedCursor['spool_file']).toBeUndefined();
+    expect(savedCursor['spool_line']).toBeUndefined();
+    expect(savedCursor['lid_map']).toBeUndefined();
+    expect(savedCursor['dm_conv_ids']).toBeUndefined();
     expect((savedCursor['group_names'] as Record<string, string>)[GROUPS.ptJid]).toBe(
       GROUPS.ptName,
     );
   });
 
-  test('resumes multi-file spool with persisted LID map, handles system/waiting-media/malformed lines, and reports passkey/logged-out session states', async () => {
-    await withTempDir('olympus-l7-multi-', async (stateDir) => {
-      const spoolDir = join(stateDir, 'spool');
+  test('drains multi-file hand-over in byte order, drops all five media fetch fields from metadata, and reports passkey/logged-out/idle session states', async () => {
+    await withTempDir('olympus-l7-multi-', async (helperDir) => {
+      const spoolDir = join(helperDir, 'spool');
       mkdirSync(spoolDir, { recursive: true });
-      const stateDirUrl = pathToFileURL(stateDir).href;
 
       writeFileSync(
-        join(spoolDir, '2026-12-08.jsonl'),
+        join(spoolDir, '00000000000000000001.jsonl'),
         [
           'not-valid-json-line',
           JSON.stringify({
@@ -383,11 +344,13 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
         ].join('\n') + '\n',
       );
       writeFileSync(
-        join(spoolDir, '2026-12-09.jsonl'),
+        join(spoolDir, '00000000000000000002.jsonl'),
         JSON.stringify({
           id: 'wa-wait-1',
           chat_jid: GROUPS.studioJid,
           sender_jid: `${zoe!.waLid!.split('@')[0]}:4@lid`,
+          sender_alt_jid: zoe!.waJid,
+          sender_alt_source: 'bridge_map',
           sender_name: 'Zoe L.',
           from_me: false,
           timestamp: '2026-12-09T11:05:00.000Z',
@@ -397,20 +360,17 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
           download_status: 'waiting_for_disk',
           media_key: 'bWVkaWEta2V5',
           media_direct_path: '/v/t62.7117-24/synth',
+          media_file_sha256: 'c2hh',
+          media_file_enc_sha256: 'ZW5j',
+          media_key_timestamp: 123456,
         }) + '\n',
       );
 
       const handle = createScriptedConnectorContext('whatsapp', {
         partId: 'messages',
         includeSessionStore: true,
-        initialSessionData: { state_dir_url: stateDirUrl },
-        initialCursor: {
-          spool_file: '2026-12-08.jsonl',
-          spool_line: 0,
-          lid_map: { [zoe!.waLid!]: zoe!.waJid! },
-          group_names: { [GROUPS.studioJid]: GROUPS.studioName },
-        },
-        httpHandler: makeStateDirHttpHandler(stateDir),
+        local: WHATSAPP_DESCRIPTOR.local!,
+        localHandler: makeLocalHandler(helperDir),
       });
 
       const res = await whatsappConnector.sync(handle.ctx);
@@ -425,12 +385,21 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
       expect(items[1]?.media_kind).toBe('audio');
       expect(items[1]?.attachment_ref).toBeUndefined();
       expect(items[1]?.metadata?.['download_status']).toBe('waiting_for_disk');
-      expect(items[1]?.metadata?.['media_direct_path']).toBe('/v/t62.7117-24/synth');
+      // All five media fetch/decrypt fields MUST be stripped from item.metadata
+      for (const forbidden of [
+        'media_key',
+        'media_direct_path',
+        'media_file_sha256',
+        'media_file_enc_sha256',
+        'media_key_timestamp',
+      ]) {
+        expect(items[1]?.metadata?.[forbidden]).toBeUndefined();
+      }
       expect(items[1]?.sender?.identities.map((i) => i.value_norm)).toContain(zoe!.phone);
 
       // Custom session: passkey unsupported flow & logged_out validate read from pairing-status.json
       writeFileSync(
-        join(stateDir, 'pairing-status.json'),
+        join(helperDir, 'pairing-status.json'),
         JSON.stringify({
           status: 'unsupported_link_step',
           step: 'passkey_prologue_request',
@@ -439,8 +408,8 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
       );
       const passkeyHandle = createScriptedConnectorContext('whatsapp', {
         includeSessionStore: true,
-        initialSessionData: { state_dir_url: stateDirUrl },
-        httpHandler: makeStateDirHttpHandler(stateDir),
+        local: WHATSAPP_DESCRIPTOR.local!,
+        localHandler: makeLocalHandler(helperDir),
       });
       const sessionCtx = passkeyHandle.ctx as CustomSessionContext;
       const began = await whatsappConnector.session!.begin(sessionCtx);
@@ -448,7 +417,7 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
       expect(began.prompt).toContain('passkey');
 
       writeFileSync(
-        join(stateDir, 'pairing-status.json'),
+        join(helperDir, 'pairing-status.json'),
         JSON.stringify({ logged_out: true, status: 'logged_out', message: 'Removed on phone' }),
       );
       const validated = await whatsappConnector.session!.validate(sessionCtx);

@@ -44,7 +44,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -56,6 +55,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -90,6 +90,7 @@ const (
 
 	defaultStateRel = ".local/share/olympus/whatsapp-live"
 	spoolDirName    = "spool"
+	spoolSeqName    = "spool-seq"
 	qrFileName      = "qr.txt"
 	qrPNGFileName   = "qr.png"
 	sessionDBName   = "session.db"
@@ -218,14 +219,6 @@ type spoolRecord struct {
 	MediaDurationSeconds  uint32            `json:"media_duration_seconds,omitempty"`
 	MediaSizeBytes        int64             `json:"media_size_bytes,omitempty"`
 	DownloadStatus        string            `json:"download_status,omitempty"`
-	MediaKey              string            `json:"media_key,omitempty"`
-	MediaDirectPath       string            `json:"media_direct_path,omitempty"`
-	MediaFileSHA256       string            `json:"media_file_sha256,omitempty"`
-	MediaFileEncSHA256    string            `json:"media_file_enc_sha256,omitempty"`
-	MediaKeyTimestamp     int64             `json:"media_key_timestamp,omitempty"`
-	// Set by Olympus on a line it cleared as Secrets, so a replay of the line
-	// is judged Secrets again.
-	SecretRedacted bool `json:"secret_redacted,omitempty"`
 	// Reaction payload. Present only on media_type "reaction" lines, which stay
 	// empty-text records with every required field populated so an older
 	// connector build still counts them as valid (it just ignores these).
@@ -266,10 +259,16 @@ type bridgeDeps struct {
 func defaultBridgeDeps() bridgeDeps {
 	return bridgeDeps{
 		pairOnly: runPairOnlyMode,
-		unlink: func(_ string, container *sqlstore.Container) error {
+		unlink: func(stateDir string, container *sqlstore.Container) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
-			return runUnlinkMode(ctx, container)
+			if err := runUnlinkMode(ctx, container); err != nil {
+				return err
+			}
+			_ = container.Close()
+			clearHelperState(stateDir)
+			fmt.Println(`{"unlinked":true}`)
+			return nil
 		},
 		listChats: func(stateDir string, container *sqlstore.Container) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -353,6 +352,8 @@ func run(args []string, deps bridgeDeps) error {
 		dbPath := filepath.Join(stateDir, sessionDBName)
 		if info, err := os.Stat(dbPath); err != nil || !info.Mode().IsRegular() {
 			// Nothing was ever linked from here.
+			clearHelperState(stateDir)
+			fmt.Println(`{"unlinked":true}`)
 			return nil
 		}
 		release, err := holdBridgeSessionLock(stateDir)
@@ -492,11 +493,9 @@ func startManualPairing(stateDir string, spoolDir string, allowed map[string]str
 	audioStore := newAudioMediaStore(stateDir, client)
 	// What a bridge killed mid-download left behind goes before anything is captured.
 	audioStore.sweepTemps(time.Now())
-	// Media waiting for disk space is said in the status receipt; Olympus fetches it through the one local
-	// download call (media_serve.go).
 	audioStore.floor.status = writer.status
+	audioStore.floor.onRoom = func() { audioStore.drainWaiting(ctx, writer.enqueueWait) }
 	go audioStore.floor.watch(ctx)
-	go audioStore.serveDownloads(ctx, stateDir)
 	go writer.run()
 
 	fatalEvents := make(chan string, 1)
@@ -545,6 +544,7 @@ func startManualPairing(stateDir string, spoolDir string, allowed map[string]str
 		log.Print(existingSessionConnectedLogLine())
 		// History the pair-only run kept, now read with the owner's chat choice.
 		go drainKeptHistory(ctx, client, audioStore, writer, allowed, stateDir)
+		go audioStore.drainWaiting(ctx, writer.enqueueWait)
 	}
 	return client, writer, fatalEvents
 }
@@ -935,11 +935,9 @@ func startNativeCapture(stateDir string, spoolDir string, native nativeCaptureCo
 	audioStore := newAudioMediaStore(stateDir, client)
 	// What a bridge killed mid-download left behind goes before anything is captured.
 	audioStore.sweepTemps(time.Now())
-	// Media waiting for disk space is said in the status receipt; Olympus fetches it through the one local
-	// download call (media_serve.go).
 	audioStore.floor.status = writer.status
+	audioStore.floor.onRoom = func() { audioStore.drainWaiting(ctx, writer.enqueueWait) }
 	go audioStore.floor.watch(ctx)
-	go audioStore.serveDownloads(ctx, stateDir)
 	go writer.run()
 
 	fatalEvents := make(chan string, 1)
@@ -952,6 +950,7 @@ func startNativeCapture(stateDir string, spoolDir string, native nativeCaptureCo
 	log.Print(existingSessionConnectedLogLine())
 	// History the pair-only run kept, now read with the owner's chat choice.
 	go drainKeptHistory(ctx, client, audioStore, writer, allowed, stateDir)
+	go audioStore.drainWaiting(ctx, writer.enqueueWait)
 	return client, writer, fatalEvents, nil
 }
 
@@ -1083,14 +1082,14 @@ func handleEvent(ctx context.Context, client *whatsmeow.Client, audioStore *audi
 			return
 		}
 		if writer != nil {
-			groupNamesFor(ctx, client, writer.spoolDir)
+			groupNamesFor(ctx, client, helperDirOf(writer.spoolDir))
 		}
 		if rec, ok := recordFromMessage(ctx, client, audioStore, v); ok {
 			writer.enqueue(rec)
 		}
 	case *events.GroupInfo:
 		if v.Name != nil && strings.TrimSpace(v.Name.Name) != "" && writer != nil {
-			groupNamesFor(ctx, client, writer.spoolDir).remember(v.JID, v.Name.Name)
+			groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)).remember(v.JID, v.Name.Name)
 		}
 	case *events.HistorySync:
 		// The SDK dispatches these from its own history goroutine, never the
@@ -1103,7 +1102,7 @@ func handleEvent(ctx context.Context, client *whatsmeow.Client, audioStore *audi
 		writer.markConnected(true)
 		log.Printf("olympus-whatsapp-bridge: connected")
 		if writer != nil {
-			if cache := groupNamesFor(ctx, client, writer.spoolDir); cache != nil {
+			if cache := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)); cache != nil {
 				go cache.seedFromJoined()
 			}
 		}
@@ -1189,11 +1188,6 @@ func (rec *spoolRecord) applyAudioCapture(result audioCaptureResult) {
 	rec.MediaSizeBytes = result.MediaSizeBytes
 	rec.DownloadStatus = result.DownloadStatus
 	rec.MediaPath = result.MediaPath
-	rec.MediaKey = result.MediaKey
-	rec.MediaDirectPath = result.MediaDirectPath
-	rec.MediaFileSHA256 = result.MediaFileSHA256
-	rec.MediaFileEncSHA256 = result.MediaFileEncSHA256
-	rec.MediaKeyTimestamp = result.MediaKeyTimestamp
 }
 
 // classifyPayload returns the text of a text message, or an empty text plus a
@@ -1357,12 +1351,13 @@ func contactInfoDisplayName(contact types.ContactInfo) string {
 // --- Audio media capture -----------------------------------------------------
 
 type audioMediaStore struct {
+	helperDir  string
 	dir        string
 	downloader mediaDownloader
 	// The free-space floor and the downloads waiting for it, shared by every kind (media_waiting.go).
 	floor *mediaFloor
-	// Pictures and videos are saved beside the voice notes, each kind in its
-	// own folder (nil: that kind keeps metadata only).
+	// Pictures and videos are saved beside the voice notes inside the hand-over,
+	// each kind in its own folder (nil: that kind keeps metadata only).
 	images *audioMediaStore
 	video  *audioMediaStore
 }
@@ -1382,21 +1377,18 @@ type audioCaptureResult struct {
 	MediaDurationSeconds uint32
 	MediaSizeBytes       int64
 	DownloadStatus       string
-	MediaKey             string
-	MediaDirectPath      string
-	MediaFileSHA256      string
-	MediaFileEncSHA256   string
-	MediaKeyTimestamp    int64
 }
 
 func newAudioMediaStore(stateDir string, downloader mediaDownloader) *audioMediaStore {
 	floor := newMediaFloor(stateDir)
+	mediaRoot := filepath.Join(stateDir, spoolDirName, "media")
 	return &audioMediaStore{
-		dir:        filepath.Join(stateDir, "media", "audio"),
+		helperDir:  stateDir,
+		dir:        filepath.Join(mediaRoot, "audio"),
 		downloader: downloader,
 		floor:      floor,
-		images:     &audioMediaStore{dir: filepath.Join(stateDir, "media", "images"), downloader: downloader, floor: floor},
-		video:      &audioMediaStore{dir: filepath.Join(stateDir, "media", "video"), downloader: downloader, floor: floor},
+		images:     &audioMediaStore{helperDir: stateDir, dir: filepath.Join(mediaRoot, "images"), downloader: downloader, floor: floor},
+		video:      &audioMediaStore{helperDir: stateDir, dir: filepath.Join(mediaRoot, "video"), downloader: downloader, floor: floor},
 	}
 }
 
@@ -1404,15 +1396,16 @@ func (store *audioMediaStore) capture(ctx context.Context, chatJID string, messa
 	return store.captureMedia(ctx, chatJID, messageID, audio, audio.GetSeconds())
 }
 
-// captureMedia saves one piece of media, whatever its size, and says what
-// happened in the record's download status; the re-download fields are kept
-// either way. Below the free-space floor the media waits (media_waiting.go).
+// captureMedia saves one piece of media into the hand-over, whatever its size,
+// and says what happened in the record's download status; keys never leave the
+// helper. Below the free-space floor the media waits (media_waiting.go).
 // A store that is not there keeps metadata only.
 func (store *audioMediaStore) captureMedia(ctx context.Context, chatJID string, messageID string, media capturableMedia, seconds uint32) audioCaptureResult {
-	result := mediaRetryFields(media)
-	result.MediaMime = media.GetMimetype()
-	result.MediaDurationSeconds = seconds
-	result.MediaSizeBytes = int64(media.GetFileLength())
+	result := audioCaptureResult{
+		MediaMime:            media.GetMimetype(),
+		MediaDurationSeconds: seconds,
+		MediaSizeBytes:       int64(media.GetFileLength()),
+	}
 	if store == nil || store.downloader == nil {
 		result.DownloadStatus = "failed:not_configured"
 		return result
@@ -1420,7 +1413,6 @@ func (store *audioMediaStore) captureMedia(ctx context.Context, chatJID string, 
 	// Streamed into a temp (media_files.go): never held in memory, however large.
 	path, size, err := store.download(ctx, chatJID, messageID, result.MediaMime, media)
 	if errors.Is(err, errWaitingForDisk) {
-		// Spooled with what a later download needs; Olympus asks for it once the message is judged (media_waiting.go).
 		result.DownloadStatus = mediaWaitingStatus
 		store.floor.noteWaiting()
 		return result
@@ -1433,20 +1425,6 @@ func (store *audioMediaStore) captureMedia(ctx context.Context, chatJID string, 
 	result.MediaPath = path
 	result.DownloadStatus = "ok"
 	return result
-}
-
-func audioRetryFields(audio *waE2E.AudioMessage) audioCaptureResult {
-	return mediaRetryFields(audio)
-}
-
-func mediaRetryFields(media capturableMedia) audioCaptureResult {
-	return audioCaptureResult{
-		MediaKey:           base64.StdEncoding.EncodeToString(media.GetMediaKey()),
-		MediaDirectPath:    media.GetDirectPath(),
-		MediaFileSHA256:    base64.StdEncoding.EncodeToString(media.GetFileSHA256()),
-		MediaFileEncSHA256: base64.StdEncoding.EncodeToString(media.GetFileEncSHA256()),
-		MediaKeyTimestamp:  media.GetMediaKeyTimestamp(),
-	}
 }
 
 // mediaFileStem is the readable message id plus a hash of the normalized chat
@@ -1631,23 +1609,76 @@ func contactDisplayName(ctx context.Context, contacts contactLookup, jid types.J
 
 // --- Spool writer --------------------------------------------------------------
 
-// spoolWriter serializes all spool appends through one goroutine. Each wake-up
-// drains everything queued, writes the lines, then fsyncs once per batch — a
-// durability/throughput trade that keeps a burst of messages from costing one
-// fsync each.
+// helperDirOf returns the helper state folder holding spoolDir when spoolDir is
+// named "spool", or spoolDir itself for standalone test directories.
+func helperDirOf(spoolDir string) string {
+	clean := filepath.Clean(spoolDir)
+	if filepath.Base(clean) == spoolDirName {
+		return filepath.Dir(clean)
+	}
+	return clean
+}
+
+// spoolSeqPath keeps the monotonic batch counter beside session.db (outside the
+// hand-over so emptying spool/ never resets the sequence).
+func spoolSeqPath(spoolDir string) string {
+	clean := filepath.Clean(spoolDir)
+	if filepath.Base(clean) == spoolDirName {
+		return filepath.Join(filepath.Dir(clean), spoolSeqName)
+	}
+	return filepath.Join(clean, "."+spoolSeqName)
+}
+
+func readSpoolSeq(path string) uint64 {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// clearHelperState removes helper-owned state files when unlinking an account.
+func clearHelperState(stateDir string) {
+	for _, name := range []string{
+		sessionDBName,
+		sessionDBName + "-wal",
+		sessionDBName + "-shm",
+		mediaWaitingFileName,
+		groupNamesFileName,
+		captureStatusName,
+		"pairing-status.json",
+		readinessName,
+		qrPNGFileName,
+		qrFileName,
+		spoolSeqName,
+	} {
+		_ = os.Remove(filepath.Join(stateDir, name))
+	}
+	_ = os.RemoveAll(filepath.Join(stateDir, historyPendingDir))
+}
+
+// spoolWriter serializes all hand-over writes through one goroutine. Each batch
+// becomes one complete file written under a dot-prefixed temp name, fsynced,
+// and renamed into spool/ under a monotonically increasing counter name.
 type spoolWriter struct {
 	spoolDir string
+	seqPath  string
+	seq      uint64
 	records  chan spoolRecord
 	done     chan struct{}
 	status   *captureStatus
-
-	file     *os.File
-	fileDate string
 }
 
 func newSpoolWriter(spoolDir string) *spoolWriter {
+	seqPath := spoolSeqPath(spoolDir)
 	return &spoolWriter{
 		spoolDir: spoolDir,
+		seqPath:  seqPath,
+		seq:      readSpoolSeq(seqPath),
 		records:  make(chan spoolRecord, spoolQueueSize),
 		done:     make(chan struct{}),
 		status:   newCaptureStatus(spoolDir),
@@ -1699,9 +1730,6 @@ func (w *spoolWriter) run() {
 			log.Fatalf("olympus-whatsapp-bridge: spool write failed: %v", err)
 		}
 	}
-	if w.file != nil {
-		w.file.Close()
-	}
 }
 
 // markConnected records whether the session is connected, for the capture
@@ -1719,41 +1747,63 @@ func (w *spoolWriter) close() {
 }
 
 func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
-	for _, rec := range batch {
-		date := time.Now().UTC().Format("2006-01-02")
-		if w.file == nil || date != w.fileDate {
-			if err := w.rotate(date); err != nil {
-				return err
-			}
+	if len(batch) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(w.spoolDir, 0o700); err != nil {
+		return fmt.Errorf("creating spool dir %s: %w", w.spoolDir, err)
+	}
+	tmp, err := os.CreateTemp(w.spoolDir, ".batch-*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating batch temp in %s: %w", w.spoolDir, err)
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
 		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	for _, rec := range batch {
 		line, err := json.Marshal(rec)
 		if err != nil {
+			tmp.Close()
 			return fmt.Errorf("encoding spool record: %w", err)
 		}
-		if _, err := w.file.Write(append(line, '\n')); err != nil {
-			return fmt.Errorf("appending to %s: %w", w.file.Name(), err)
+		if _, err := tmp.Write(append(line, '\n')); err != nil {
+			tmp.Close()
+			return fmt.Errorf("writing batch temp %s: %w", tmpName, err)
 		}
 	}
-	if err := w.file.Sync(); err != nil {
-		return fmt.Errorf("fsync %s: %w", w.file.Name(), err)
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("fsync %s: %w", tmpName, err)
 	}
-	return nil
-}
-
-func (w *spoolWriter) rotate(date string) error {
-	if w.file != nil {
-		if err := w.file.Sync(); err != nil {
-			return err
-		}
-		w.file.Close()
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("closing %s: %w", tmpName, err)
 	}
-	path := filepath.Join(w.spoolDir, date+".jsonl")
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("opening spool file %s: %w", path, err)
+	next := w.seq
+	if onDisk := readSpoolSeq(w.seqPath); onDisk > next {
+		next = onDisk
 	}
-	w.file = file
-	w.fileDate = date
+	next++
+	if err := writeFileAtomicPrivate(w.seqPath, []byte(fmt.Sprintf("%d\n", next))); err != nil {
+		return fmt.Errorf("persisting spool sequence %s: %w", w.seqPath, err)
+	}
+	w.seq = next
+	finalPath := filepath.Join(w.spoolDir, fmt.Sprintf("%020d.jsonl", next))
+	if err := os.Rename(tmpName, finalPath); err != nil {
+		return fmt.Errorf("publishing batch %s: %w", finalPath, err)
+	}
+	renamed = true
+	if dir, err := os.Open(w.spoolDir); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
 	return nil
 }
 

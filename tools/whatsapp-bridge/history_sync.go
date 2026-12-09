@@ -94,7 +94,7 @@ func captureHistorySyncNamed(data *waHistorySync.HistorySync, allowed map[string
 func spoolHistorySync(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, data *waHistorySync.HistorySync) {
 	var onGroupName func(types.JID, string)
 	if writer != nil {
-		if cache := groupNamesFor(ctx, client, writer.spoolDir); cache != nil {
+		if cache := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)); cache != nil {
 			onGroupName = cache.remember
 		}
 	}
@@ -187,8 +187,32 @@ func readKeptHistoryNotifications(stateDir string, now time.Time) []keptHistoryN
 // spooled and deleted from the server; one that fails is retried at the next
 // start until it is a week old.
 func drainKeptHistory(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, stateDir string) {
+	drainKeptHistoryWith(
+		ctx,
+		stateDir,
+		func(ctx context.Context, notif *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error) {
+			return client.DownloadHistorySync(ctx, notif, false)
+		},
+		func(ctx context.Context, notif *waE2E.HistorySyncNotification) {
+			if notif.InitialHistBootstrapInlinePayload == nil {
+				_ = client.DeleteMedia(ctx, whatsmeow.MediaHistory, notif.GetDirectPath(), notif.GetFileEncSHA256(), notif.GetEncHandle())
+			}
+		},
+		func(data *waHistorySync.HistorySync) {
+			spoolHistorySync(ctx, client, audioStore, writer, allowed, data)
+		},
+	)
+}
+
+func drainKeptHistoryWith(
+	ctx context.Context,
+	stateDir string,
+	download func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error),
+	deleteMedia func(context.Context, *waE2E.HistorySyncNotification),
+	spool func(*waHistorySync.HistorySync),
+) {
 	for _, kept := range readKeptHistoryNotifications(stateDir, time.Now()) {
-		data, err := client.DownloadHistorySync(ctx, kept.notif, false)
+		data, err := download(ctx, kept.notif)
 		if err != nil {
 			log.Printf("olympus-whatsapp-bridge: kept history sync could not be read yet (%v)", err)
 			if kept.age > historyPendingMaxAge {
@@ -196,11 +220,17 @@ func drainKeptHistory(ctx context.Context, client *whatsmeow.Client, audioStore 
 			}
 			continue
 		}
-		spoolHistorySync(ctx, client, audioStore, writer, allowed, data)
-		if kept.notif.InitialHistBootstrapInlinePayload == nil {
-			_ = client.DeleteMedia(ctx, whatsmeow.MediaHistory, kept.notif.GetDirectPath(), kept.notif.GetFileEncSHA256(), kept.notif.GetEncHandle())
+		if spool != nil {
+			spool(data)
+		}
+		if deleteMedia != nil {
+			deleteMedia(ctx, kept.notif)
 		}
 		_ = os.Remove(kept.path)
+	}
+	dir := filepath.Join(stateDir, historyPendingDir)
+	if entries, err := os.ReadDir(dir); err == nil && len(entries) == 0 {
+		_ = os.Remove(dir)
 	}
 }
 

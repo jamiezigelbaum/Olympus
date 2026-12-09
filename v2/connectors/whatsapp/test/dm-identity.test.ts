@@ -1,87 +1,72 @@
-import { appendFile, mkdir, readFile, readdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { createScriptedConnectorContext } from '@olympus/memory-core/conformance/connector';
-import { generateArchive } from '../../../proving-ground/archive/generate.ts';
 import { PEOPLE } from '../../../proving-ground/archive/world.ts';
 import { expect, test, withTempDir } from '../../../testkit.ts';
-import { createWhatsAppConnector } from '../src/index.ts';
-import { fetchThroughContext } from './bridge-transport-fixture.ts';
+import { WHATSAPP_DESCRIPTOR, createWhatsAppConnector } from '../src/index.ts';
+import { makeLocalHandler } from './bridge-transport-fixture.ts';
 
 const person = PEOPLE[2]!;
 const lid = person.waLid!;
 const phone = person.waJid!;
 
-for (const [first, second, order] of [
-  [lid, phone, 'LID then phone'],
-  [phone, lid, 'phone then LID'],
+for (const [primary, alt, order] of [
+  [lid, phone, 'LID primary with phone alt'],
+  [phone, lid, 'phone primary with LID alt'],
 ] as const) {
-  test(`One DM has one id after a late mapping (${order})`, async () => {
-    await withTempDir('l7-dm-identity-', async (dir) => {
-      const archive = join(dir, 'archive');
-      generateArchive({ seed: 1, outDir: archive, scale: 'small' });
-      const stream = await readFile(join(archive, 'connectors', 'whatsapp-stream.jsonl'), 'utf8');
-      const message = JSON.parse(stream.split('\n')[0]!) as Record<string, unknown>;
+  test(`DM record carrying both provider addresses emits one conversation with one alias (${order})`, async () => {
+    await withTempDir('l7-dm-alias-', async (dir) => {
       const spool = join(dir, 'spool');
       await mkdir(spool);
-      const spoolFile = join(spool, '2026-12-08.jsonl');
-      const root = pathToFileURL(dir).href;
-      const connector = createWhatsAppConnector({ stateDirUrl: root });
+      const record = {
+        record_version: 2,
+        id: 'dm-alias-1',
+        chat_jid: primary,
+        chat_alt_jid: alt,
+        chat_alt_source: 'message',
+        chat_name: person.name,
+        sender_jid: primary,
+        sender_alt_jid: alt,
+        sender_alt_source: 'message',
+        sender_contact_name: person.name,
+        from_me: false,
+        timestamp: '2026-12-08T10:00:00Z',
+        text: 'Hello across both addresses',
+      };
+      await writeFile(join(spool, '00000000000000000001.jsonl'), `${JSON.stringify(record)}\n`);
+
+      const connector = createWhatsAppConnector();
       const handle = createScriptedConnectorContext('whatsapp', {
         partId: 'messages',
-        async httpHandler(req) {
-          // The identity case is independent of the live transport regression.
-          if (req.method === 'GET' && req.url === `${root}/spool/`) {
-            return {
-              outcome: 'ok',
-              status: 200,
-              headers: {},
-              bodyText: JSON.stringify(await readdir(spool)),
-            };
-          }
-          return fetchThroughContext(req);
-        },
+        local: WHATSAPP_DESCRIPTOR.local!,
+        localHandler: makeLocalHandler(dir),
       });
 
-      const pages = [
-        {
-          id: 'dm-late-first',
-          chat_jid: first,
-          sender_jid: first,
-          chat_name: 'First profile name',
-          sender_contact_name: 'First profile name',
-        },
-        {
-          id: 'dm-late-second',
-          chat_jid: second,
-          sender_jid: second,
-          chat_name: 'Second profile name',
-          sender_contact_name: 'Second profile name',
-        },
-        {
-          id: 'dm-late-mapping',
-          chat_jid: lid,
-          chat_alt_jid: phone,
-          sender_jid: lid,
-          sender_alt_jid: phone,
-        },
-      ];
-      for (const page of pages) {
-        await appendFile(spoolFile, `${JSON.stringify({ ...message, ...page })}\n`);
-        expect((await connector.sync(handle.ctx)).outcome).toBe('ok');
-      }
+      const result = await connector.sync(handle.ctx);
+      expect(result.outcome).toBe('ok');
 
-      // Re-emitting a prior item is one way to update its conversation after mapping.
-      const currentItems = new Map(
-        handle.emittedBatches.flatMap((batch) =>
-          batch.items.map((item) => [item.external_id, item] as const),
-        ),
+      const conversations = handle.emittedBatches.flatMap((batch) => batch.conversations ?? []);
+      expect(conversations).toHaveLength(1);
+      const [conv] = conversations;
+      expect(conv!.external_id).toBe(phone);
+      expect(conv!.alias_external_ids).toEqual([lid]);
+
+      const items = handle.emittedBatches.flatMap((batch) => batch.items);
+      expect(items).toHaveLength(1);
+      expect(items[0]!.conversation_external_id).toBe(phone);
+      expect(items[0]!.sender?.identities.map((i) => `${i.kind}:${i.value_norm}`)).toContain(
+        `phone:${person.phone}`,
       );
-      const conversationIds = pages.map(
-        (page) => currentItems.get(page.id)?.conversation_external_id,
+      expect(items[0]!.sender?.identities.map((i) => `${i.kind}:${i.value_norm}`)).toContain(
+        `whatsapp_lid:${lid}`,
       );
-      expect(conversationIds.every(Boolean)).toBe(true);
-      expect(conversationIds).toEqual(pages.map(() => conversationIds[0]));
+
+      // No LID directory or DM map stored in the cursor.
+      const cursor = await handle.ctx.getCursor();
+      expect(cursor['lid_map']).toBeUndefined();
+      expect(cursor['dm_conv_ids']).toBeUndefined();
+      expect(cursor['spool_file']).toBeUndefined();
+      expect(cursor['spool_line']).toBeUndefined();
     });
   });
 }

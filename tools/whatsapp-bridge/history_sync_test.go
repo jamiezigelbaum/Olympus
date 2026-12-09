@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,6 +110,37 @@ func TestHistorySyncNotificationIsKeptForCapture(t *testing.T) {
 	kept := readKeptHistoryNotifications(stateDir, time.Now())
 	if len(kept) != 1 || kept[0].notif.GetDirectPath() != "/v/t62/history" {
 		t.Fatalf("read back %+v", kept)
+	}
+}
+
+func TestDrainKeptHistoryLeavesNothingBehind(t *testing.T) {
+	stateDir := t.TempDir()
+	notif := &waE2E.HistorySyncNotification{DirectPath: proto.String("/v/t62/history-drain"), FileEncSHA256: []byte{1, 2, 3}}
+	if err := keepHistorySyncNotification(stateDir, "hist-1", notif); err != nil {
+		t.Fatal(err)
+	}
+	var drained int
+	drainKeptHistoryWith(
+		context.Background(),
+		stateDir,
+		func(_ context.Context, _ *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error) {
+			return &waHistorySync.HistorySync{Conversations: []*waHistorySync.Conversation{
+				historyConversation("351910000001@s.whatsapp.net", "h1"),
+			}}, nil
+		},
+		nil,
+		func(data *waHistorySync.HistorySync) {
+			drained += len(data.GetConversations())
+		},
+	)
+	if drained != 1 {
+		t.Fatalf("drained = %d, want 1", drained)
+	}
+	if kept := readKeptHistoryNotifications(stateDir, time.Now()); len(kept) != 0 {
+		t.Fatalf("kept history notifications left after drain: %+v", kept)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, historyPendingDir)); !os.IsNotExist(err) {
+		t.Fatalf("history-pending directory still exists after drain: %v", err)
 	}
 }
 

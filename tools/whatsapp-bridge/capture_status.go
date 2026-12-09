@@ -52,7 +52,7 @@ type captureStatus struct {
 
 func newCaptureStatus(spoolDir string) *captureStatus {
 	status := &captureStatus{
-		path: filepath.Join(spoolDir, captureStatusName),
+		path: filepath.Join(helperDirOf(spoolDir), captureStatusName),
 		now:  time.Now,
 		wake: make(chan struct{}, 1),
 	}
