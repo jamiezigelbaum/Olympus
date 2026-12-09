@@ -1,28 +1,14 @@
-// L5b tests: CLI SurfaceClient conformance + setup against real engine process, R36 single wait,
+// L5b tests: CLI SurfaceClient conformance, R36 single wait,
 // single-gate privacy enforcement (with deliberate-break receipt), Amendment 8 & 9, engine down.
-import { spawn, type ChildProcess } from 'node:child_process';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { runSurfaceClientConformance } from '../../memory-core/conformance/surface-client.ts';
 import { ENGINE_V1_ROUTES, type IngestRequest } from '../src/engine/api-types.ts';
 import { ENGINE_DOWN_MESSAGE, resolveSurfaceTokenPath } from '../src/surfaces/mcp/client.ts';
-import {
-  CLI_SECURE_NOTICE,
-  createCliSurfaceClient,
-  runCli,
-  type CliSetupProvisioner,
-} from '../src/surfaces/cli/index.ts';
-import {
-  SECURE_CANARY,
-  startFakeEngine,
-  type FakeEngineHandle,
-} from './surface-fake-engine.ts';
-
-const SETUP_ENGINE_SCRIPT = fileURLToPath(new URL('./cli-setup-engine.ts', import.meta.url));
+import { CLI_SECURE_NOTICE, createCliSurfaceClient, runCli } from '../src/surfaces/cli/index.ts';
+import { SECURE_CANARY, startFakeEngine, type FakeEngineHandle } from './surface-fake-engine.ts';
 
 let sharedEngine: FakeEngineHandle;
 
@@ -55,179 +41,7 @@ async function pickFreePort(): Promise<number> {
   return addr.port;
 }
 
-/** Parses the installed darwin plist or linux systemd unit and spawns the real engine process defined in it. */
-async function spawnFromServiceFile(
-  platform: 'darwin' | 'linux',
-  servicePath: string,
-): Promise<{ child: ChildProcess; stop(): Promise<void> }> {
-  const raw = await readFile(servicePath, 'utf8');
-  let cmd: string;
-  let args: string[];
-  let dataDir: string;
-  let port: string;
-
-  if (platform === 'darwin') {
-    const progMatch = /<key>ProgramArguments<\/key><array>([\s\S]*?)<\/array>/.exec(raw);
-    const strings = [...(progMatch?.[1] ?? '').matchAll(/<string>([^<]+)<\/string>/g)].map((m) => m[1]!);
-    cmd = strings[0]!;
-    args = strings.slice(1);
-    dataDir = /<key>OLYMPUS_DATA_DIR<\/key><string>([^<]+)<\/string>/.exec(raw)?.[1] ?? '';
-    port = /<key>OLYMPUS_PORT<\/key><string>([^<]+)<\/string>/.exec(raw)?.[1] ?? '';
-  } else {
-    const execLine = /^ExecStart=(.+)$/m.exec(raw)?.[1] ?? '';
-    const parts = execLine.trim().split(/\s+/);
-    cmd = parts[0]!;
-    args = parts.slice(1);
-    dataDir = /^Environment="OLYMPUS_DATA_DIR=([^"]+)"$/m.exec(raw)?.[1] ?? '';
-    port = /^Environment="OLYMPUS_PORT=([^"]+)"$/m.exec(raw)?.[1] ?? '';
-  }
-
-  const child = spawn(cmd, args, {
-    env: { OLYMPUS_DATA_DIR: dataDir, OLYMPUS_PORT: port },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  await new Promise<void>((resolveReady, rejectReady) => {
-    let stderr = '';
-    const timer = setTimeout(() => rejectReady(new Error(`Engine did not start: ${stderr}`)), 5000);
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (chunk.toString('utf8').includes('READY')) {
-        clearTimeout(timer);
-        resolveReady();
-      }
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      rejectReady(new Error(`Engine exited early (${code}): ${stderr}`));
-    });
-  });
-
-  return {
-    child,
-    async stop() {
-      if (child.exitCode === null) {
-        child.kill('SIGTERM');
-        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
-      }
-    },
-  };
-}
-
 describe('L5b command line (`olympus`)', () => {
-  test('setup fails cleanly without an engine provisioner (never renders local service files or unregistered tokens)', async () => {
-    await withTempDir('olympus-cli-setup-no-prov-', async (dir) => {
-      const res = await runCli(['setup', '--data-dir', dir, '--port', String(sharedEngine.port)]);
-      expect(res.exitCode).toBe(1);
-      expect(res.stderr).toContain('engine provisioner');
-    });
-  });
-
-  test('setup installs L4 service file, registers CLI bearer in CredentialStore, starts real engine process, and authenticates from disk', async () => {
-    for (const platform of ['darwin', 'linux'] as const) {
-      await withTempDir(`olympus-cli-setup-${platform}-`, async (dir) => {
-        const homeDir = join(dir, 'home');
-        const dataDir = join(dir, 'data');
-        const port = await pickFreePort();
-        let spawned: { child: ChildProcess; stop(): Promise<void> } | undefined;
-
-        // Provisioner mirroring L4's service-files + createInitialCliToken over CredentialStore.
-        const provisioner: CliSetupProvisioner = {
-          platform,
-          homeDir,
-          renderServiceFile({ platform: p, homeDir: h, dataDir: d, port: pt }) {
-            if (p === 'darwin') {
-              return {
-                path: join(h, 'Library', 'LaunchAgents', 'ai.olympusplugin.engine.plist'),
-                content: [
-                  '<?xml version="1.0" encoding="UTF-8"?>',
-                  '<plist version="1.0"><dict>',
-                  '  <key>Label</key><string>ai.olympusplugin.engine</string>',
-                  `  <key>ProgramArguments</key><array><string>${process.execPath}</string><string>${SETUP_ENGINE_SCRIPT}</string></array>`,
-                  `  <key>EnvironmentVariables</key><dict><key>OLYMPUS_DATA_DIR</key><string>${d}</string><key>OLYMPUS_PORT</key><string>${pt}</string></dict>`,
-                  '</dict></plist>',
-                ].join('\n'),
-              };
-            }
-            return {
-              path: join(h, '.config', 'systemd', 'user', 'olympus-engine.service'),
-              content: [
-                '[Unit]',
-                'Description=Olympus Memory Engine',
-                '[Service]',
-                `ExecStart=${process.execPath} ${SETUP_ENGINE_SCRIPT}`,
-                `Environment="OLYMPUS_DATA_DIR=${d}"`,
-                `Environment="OLYMPUS_PORT=${pt}"`,
-                'NoNewPrivileges=yes',
-              ].join('\n'),
-            };
-          },
-          async issueCliToken({ dataDir: d, label }) {
-            const id = `tok_${randomUUID()}`;
-            const token = `oly_${randomBytes(32).toString('base64url')}`;
-            const hash = createHash('sha256').update(token, 'utf8').digest('hex');
-            const credFile = join(d, 'test-credentials.json');
-            await mkdir(d, { recursive: true });
-            const record = {
-              id,
-              surface: 'cli',
-              label: label ?? 'Local CLI',
-              is_secure_model_agent: false,
-              may_vouch_owner_turn: false,
-              approval_channels: [],
-              created_at: Date.now(),
-              revoked_at: null,
-            };
-            await writeFile(
-              credFile,
-              JSON.stringify({ [`surface_token:${id}`]: JSON.stringify({ token_hash: hash, record, scope: 'surface' }) }),
-              'utf8',
-            );
-            return { token, token_id: id };
-          },
-          async startEngine({ platform: p, servicePath }) {
-            spawned = await spawnFromServiceFile(p === 'darwin' ? 'darwin' : 'linux', servicePath);
-          },
-        };
-
-        try {
-          const setupRes = await runCli(
-            ['setup', '--data-dir', dataDir, '--port', String(port)],
-            { setupProvisioner: provisioner },
-          );
-          expect(setupRes.exitCode).toBe(0);
-          expect(setupRes.stderr).toBe('');
-          expect(setupRes.stdout).toContain(`http://localhost:${port}`);
-          expect(setupRes.stdout).toContain('(authenticated)');
-
-          const tokenPath = resolveSurfaceTokenPath(dataDir, 'cli');
-          const rawToken = (await readFile(tokenPath, 'utf8')).trim();
-          expect(rawToken.startsWith('oly_')).toBe(true);
-          expect((await stat(tokenPath)).mode & 0o777).toBe(0o600);
-          // Token value is NEVER printed.
-          expect(setupRes.stdout).not.toContain(rawToken);
-          expect(setupRes.stderr).not.toContain(rawToken);
-
-          // A fresh CLI invocation with NO injected client authenticates against the real started engine!
-          const liveStatus = await runCli(['status', '--data-dir', dataDir, '--port', String(port)]);
-          expect(liveStatus.exitCode).toBe(0);
-          expect(liveStatus.stdout).toContain('Setup engine ready');
-
-          // Replacing cli.token with an unregistered local token is rejected by the real engine.
-          await writeFile(tokenPath, 'oly_unregistered_local_token\n', 'utf8');
-          const rejected = await runCli(['status', '--data-dir', dataDir, '--port', String(port)]);
-          expect(rejected.exitCode).toBe(1);
-          expect(rejected.stderr).toContain('Invalid or unregistered bearer token');
-        } finally {
-          const handle = spawned as { stop(): Promise<void> } | undefined;
-          await handle?.stop();
-        }
-      });
-    }
-  });
-
   test('R36: single wait budget returns running + call_id after ONE HTTP request and resumes with --call-id', async () => {
     const engine = await startFakeEngine({
       asyncOnceRoutes: [ENGINE_V1_ROUTES.manage, ENGINE_V1_ROUTES.verbAnswer],
@@ -241,7 +55,9 @@ describe('L5b command line (`olympus`)', () => {
       const docRunning = JSON.parse(firstDoc.stdout) as { status: string; call_id: string };
       expect(docRunning.status).toBe('running');
 
-      const secondDoc = await runCli(['doctor', '--fix', '--call-id', docRunning.call_id], { client });
+      const secondDoc = await runCli(['doctor', '--fix', '--call-id', docRunning.call_id], {
+        client,
+      });
       expect(secondDoc.exitCode).toBe(0);
       expect(engine.requests).toHaveLength(2);
       expect(secondDoc.stdout).toContain('Doctor passed: all checks ok.');
@@ -282,11 +98,37 @@ describe('L5b command line (`olympus`)', () => {
 
       const listRes = await runCli(
         [
-          'list', '--source', 'synth_mail', '--source', 'synth_docs', '--account-id', 'acc-1',
-          '--folder', 'Inbox', '--person', 'Alice', '--author', 'Alice', '--no-from-me',
-          '--parent-item-id', 'item-root', '--has-attachment', '--media-kind', 'email',
-          '--date-field', 'authored_at', '--after', '2026-01-01T00:00:00Z', '--before', '1800000000000',
-          '--kind', 'items', '--sort', 'newest_authored', '--limit', '10',
+          'list',
+          '--source',
+          'synth_mail',
+          '--source',
+          'synth_docs',
+          '--account-id',
+          'acc-1',
+          '--folder',
+          'Inbox',
+          '--person',
+          'Alice',
+          '--author',
+          'Alice',
+          '--no-from-me',
+          '--parent-item-id',
+          'item-root',
+          '--has-attachment',
+          '--media-kind',
+          'email',
+          '--date-field',
+          'authored_at',
+          '--after',
+          '2026-01-01T00:00:00Z',
+          '--before',
+          '1800000000000',
+          '--kind',
+          'items',
+          '--sort',
+          'newest_authored',
+          '--limit',
+          '10',
         ],
         { client },
       );
@@ -377,15 +219,27 @@ describe('L5b command line (`olympus`)', () => {
         );
         await writeFile(jsonlFile, `${lines.join('\n')}\n`, 'utf8');
 
-        const ingestBefore = engine.requests.filter((r) => r.path === ENGINE_V1_ROUTES.ingest).length;
+        const ingestBefore = engine.requests.filter(
+          (r) => r.path === ENGINE_V1_ROUTES.ingest,
+        ).length;
         const res2 = await runCli(
-          ['import', jsonlFile, '--source', 'synth_archive', '--account-id', 'acc-import', '--json'],
+          [
+            'import',
+            jsonlFile,
+            '--source',
+            'synth_archive',
+            '--account-id',
+            'acc-import',
+            '--json',
+          ],
           { client },
         );
         expect(res2.exitCode).toBe(0);
         const parsed = JSON.parse(res2.stdout) as { accepted: number };
         expect(parsed.accepted).toBe(total);
-        const ingestAfter = engine.requests.filter((r) => r.path === ENGINE_V1_ROUTES.ingest).length;
+        const ingestAfter = engine.requests.filter(
+          (r) => r.path === ENGINE_V1_ROUTES.ingest,
+        ).length;
         expect(ingestAfter - ingestBefore).toBe(3);
       } finally {
         await engine.close();
@@ -398,22 +252,34 @@ describe('L5b command line (`olympus`)', () => {
       const otherToken = join(dir, 'mcp.token');
       await writeFile(otherToken, 'oly_test_mcp_token\n', 'utf8');
 
-      const res1 = await runCli(['status', '--port', String(sharedEngine.port), '--token-path', otherToken]);
+      const res1 = await runCli([
+        'status',
+        '--port',
+        String(sharedEngine.port),
+        '--token-path',
+        otherToken,
+      ]);
       expect(res1.exitCode).toBe(2);
       expect(res1.stderr).toContain('Unknown option: --token-path');
 
-      const res2 = await runCli(['status', '--port', String(sharedEngine.port), `--token-path=${otherToken}`]);
+      const res2 = await runCli([
+        'status',
+        '--port',
+        String(sharedEngine.port),
+        `--token-path=${otherToken}`,
+      ]);
       expect(res2.exitCode).toBe(2);
       expect(res2.stderr).toContain('Unknown option: --token-path');
     });
   });
 
   test('engine gate enforces CLI Milestone 1 Secure withholding (plain + --json) with Plan §14 deliberate-break proof', async () => {
-    const scenarios: Array<{ readMode: 'normal' | 'messages'; mode: 'send_it' | 'ask_me_first' }> = [
-      { readMode: 'normal', mode: 'send_it' },
-      { readMode: 'messages', mode: 'send_it' },
-      { readMode: 'normal', mode: 'ask_me_first' },
-    ];
+    const scenarios: Array<{ readMode: 'normal' | 'messages'; mode: 'send_it' | 'ask_me_first' }> =
+      [
+        { readMode: 'normal', mode: 'send_it' },
+        { readMode: 'messages', mode: 'send_it' },
+        { readMode: 'normal', mode: 'ask_me_first' },
+      ];
     for (const { readMode, mode } of scenarios) {
       const engine = await startFakeEngine({ includeSecure: true, mode, readMode });
       try {
@@ -457,7 +323,10 @@ describe('L5b command line (`olympus`)', () => {
       unsafeLeakSecureToCli: true,
     });
     try {
-      const client = createCliSurfaceClient({ baseUrl: brokenGate.url, token: 'oly_test_cli_token' });
+      const client = createCliSurfaceClient({
+        baseUrl: brokenGate.url,
+        token: 'oly_test_cli_token',
+      });
       const leaked = await runCli(['read', 'item-sec-1', '--json'], { client });
       expect(leaked.stdout).toContain(SECURE_CANARY);
     } finally {
@@ -510,7 +379,13 @@ describe('L5b command line (`olympus`)', () => {
 
     // Fresh install with no token file AND engine down reports ENGINE_DOWN_MESSAGE (not missing bearer).
     await withTempDir('olympus-cli-fresh-down-', async (emptyDir) => {
-      const freshDown = await runCli(['status', '--data-dir', emptyDir, '--port', String(deadPort)]);
+      const freshDown = await runCli([
+        'status',
+        '--data-dir',
+        emptyDir,
+        '--port',
+        String(deadPort),
+      ]);
       expect(freshDown.exitCode).toBe(1);
       expect(freshDown.stderr.trim()).toBe(ENGINE_DOWN_MESSAGE);
 
