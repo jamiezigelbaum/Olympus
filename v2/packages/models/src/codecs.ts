@@ -53,13 +53,10 @@ export type StepPayload =
 
 export interface StreamAccumulator {
   text: string;
-  usage?: TokenUsage;
 }
 
 export interface StepParseResult {
   readonly value: unknown;
-  readonly usage?: TokenUsage;
-  readonly audioSeconds?: number;
 }
 
 export interface HttpJobStep {
@@ -364,49 +361,30 @@ function chatStep(
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(imageCount !== undefined ? { imageCount } : {}),
     parseJson(data) {
-      const r = data as {
-        choices?: Array<{ message?: { content?: string } }>;
-        usage?: RawUsage;
-      } | null;
+      const r = data as { choices?: Array<{ message?: { content?: string } }> } | null;
       const text = r?.choices?.[0]?.message?.content;
       if (typeof text !== 'string') decodeFail(`${spec.short_name} missing chat text`);
-      const usage = parseUsage(r?.usage);
-      return { value: parseText(text), ...(usage ? { usage } : {}) };
+      return { value: parseText(text) };
     },
     parseSseEvent(data, acc) {
-      const c = data as {
-        choices?: Array<{ delta?: { content?: string } }>;
-        usage?: RawUsage;
-      } | null;
+      const c = data as { choices?: Array<{ delta?: { content?: string } }> } | null;
       const delta = c?.choices?.[0]?.delta?.content;
       if (typeof delta === 'string') acc.text += delta;
-      const usage = parseUsage(c?.usage);
-      if (usage) acc.usage = usage;
     },
-    finalizeSse: (acc) => ({
-      value: parseText(acc.text),
-      ...(acc.usage ? { usage: acc.usage } : {}),
-    }),
+    finalizeSse: (acc) => ({ value: parseText(acc.text) }),
   };
 }
 
-export function consumeSseLine(
-  raw: string,
-  step: HttpJobStep,
-  _spec: MC.ModelSpec,
-  acc: StreamAccumulator,
-): void {
+export function decodeSseLine(raw: string): unknown | undefined {
   const line = raw.trim();
-  if (!line.startsWith('data:')) return;
+  if (!line.startsWith('data:')) return undefined;
   const payload = line.slice(line.indexOf(':') + 1).trim();
-  if (!payload || payload === '[DONE]') return;
-  let parsed: unknown;
+  if (!payload || payload === '[DONE]') return undefined;
   try {
-    parsed = JSON.parse(payload);
+    return JSON.parse(payload);
   } catch (err) {
     decodeFail('Malformed SSE JSON', err);
   }
-  step.parseSseEvent!(parsed, acc);
 }
 
 /** Pure builder for OpenAI-compatible HTTP job plans shared across adapters. */
@@ -564,12 +542,9 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
         const r = data as {
           text?: string;
           language?: string;
-          duration?: number;
           segments?: Array<{ start?: number; end?: number; text?: string }>;
         } | null;
         if (typeof r?.text !== 'string') decodeFail('Transcribe response missing text');
-        const sec =
-          typeof r.duration === 'number' && Number.isFinite(r.duration) ? r.duration : dur;
         const segs: MC.TranscribeSegment[] | undefined = Array.isArray(r.segments)
           ? r.segments.map((s) => ({
               start_sec: s.start ?? 0,
@@ -580,10 +555,10 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
         const out: MC.TranscribeJobOutput = {
           text: r.text,
           ...(typeof r.language === 'string' ? { language: r.language } : {}),
-          duration_seconds: sec,
+          duration_seconds: dur,
           ...(segs && segs.length > 0 ? { segments: segs } : {}),
         };
-        return { value: out, audioSeconds: sec };
+        return { value: out };
       },
       parseSseEvent(data, acc) {
         const ev = data as { delta?: string; text?: string } | null;
@@ -592,7 +567,6 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
       },
       finalizeSse: (acc) => ({
         value: { text: acc.text, duration_seconds: dur } as MC.TranscribeJobOutput,
-        audioSeconds: dur,
       }),
     });
   }

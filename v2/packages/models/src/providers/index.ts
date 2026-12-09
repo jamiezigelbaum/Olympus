@@ -12,7 +12,7 @@ import type { ProviderDescriptor } from './types.ts';
 import { createVeniceProvider, veniceDescriptor, type VeniceProviderOptions } from './venice.ts';
 
 export { CALL_ENDINGS, finishCall, finishLocalRunnerCause } from './endings.ts';
-export type { CallEndingRow, EndingKey } from './endings.ts';
+export type { AnyEndingKey, CallEndingRow, EndingKey, FixedEndingKey } from './endings.ts';
 export { createLocalProvider, localDescriptor, type LocalProviderOptions } from './local.ts';
 export { createServerProvider, serverDescriptor, type ServerProviderOptions } from './server.ts';
 export { createSpendGate, type SpendGate } from './spend-gate.ts';

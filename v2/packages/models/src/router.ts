@@ -11,7 +11,7 @@ import {
   getProviderUnconfiguredReason,
   isBilledProvider,
   providerHasLedger,
-  type EndingKey,
+  type FixedEndingKey,
 } from './providers/index.ts';
 import { ModelsConfigError, selectJobAssignment, type ModelsRegistry } from './registry.ts';
 
@@ -78,17 +78,18 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
       : selectJobAssignment(job, chains[job], cached, excludedPrefixes[job]);
   };
   const end = (
-    ending: EndingKey,
-    phase: 'admit' | 'prove' | 'body',
+    ending: FixedEndingKey,
     job: MC.ModelJob,
     spec: MC.ModelSpec,
-    extra?: {
-      signal?: AbortSignal;
-      message?: string;
-      cause?: unknown;
-      priorSpend?: MC.ModelSpendReport;
-    },
-  ) => finishCall({ ending, phase, job, spec, left: false, ...extra });
+    extra?: { signal?: AbortSignal; message?: string; cause?: unknown },
+  ) => finishCall({ ending, job, spec, ...extra });
+  const cancel = (
+    job: MC.ModelJob,
+    spec: MC.ModelSpec,
+    extra?: { signal?: AbortSignal; priorSpend?: MC.ModelSpendReport },
+  ) => finishCall({ ending: 'any: caller cancels', phase: 'route', job, spec, ...extra });
+  const fault = (job: MC.ModelJob, spec: MC.ModelSpec, message: string, cause: unknown) =>
+    finishCall({ ending: 'any: unexpected fault', phase: 'route', job, spec, message, cause });
   const failoverKind = CALL_ENDINGS['prove: no response headers'].result;
 
   return {
@@ -98,15 +99,13 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
       if (chain.length === 0) {
         const fb =
           registry.jobs[job][0] ?? ({ provider: 'none', short_name: 'none' } as MC.ModelSpec);
-        if (signal?.aborted) await end('any: caller cancels', 'admit', job, fb, { signal });
-        await end('prove: no response headers', 'prove', job, fb, {
-          message: buildAssignment(job).reason,
-        });
+        if (signal?.aborted) await cancel(job, fb, { signal });
+        await end('route: no reachable entry', job, fb, { message: buildAssignment(job).reason });
       }
 
       const skipped: string[] = [];
       for (const spec of chain) {
-        if (signal?.aborted) await end('any: caller cancels', 'admit', job, spec, { signal });
+        if (signal?.aborted) await cancel(job, spec, { signal });
         try {
           const result = await providerMap.get(spec.provider)!.run(job, spec, input, callOptions);
           cached[spec.short_name] = { available: true };
@@ -118,10 +117,7 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
         } catch (err) {
           if (isModelCallError(err)) {
             if (signal?.aborted && err.kind !== 'cancelled') {
-              await end('any: caller cancels', 'admit', job, spec, {
-                signal,
-                priorSpend: err.spend,
-              });
+              await cancel(job, spec, { signal, priorSpend: err.spend });
             }
             if (err.kind === failoverKind && job !== 'embed') {
               cached[spec.short_name] = { available: false, reason: err.message };
@@ -130,15 +126,15 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
             }
             throw err;
           }
-          if (signal?.aborted) await end('any: caller cancels', 'admit', job, spec, { signal });
+          if (signal?.aborted) await cancel(job, spec, { signal });
           const message = err instanceof Error ? err.message : String(err);
-          await end('body: nonretryable HTTP error', 'body', job, spec, { message, cause: err });
+          await fault(job, spec, message, err);
         }
       }
 
       const reason = `${excludedPrefixes[job]}No reachable model for "${job}": ${skipped.join('; ')}`;
       lastActive.set(job, { spec: null, reason });
-      await end('prove: no response headers', 'prove', job, chain[0]!, { message: reason });
+      await end('route: no reachable entry', job, chain[0]!, { message: reason });
       throw new Error(reason);
     },
 
@@ -150,7 +146,7 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
       const seen = new Set<string>();
       for (const job of MODEL_JOBS) {
         for (const spec of chains[job]) {
-          if (signal?.aborted) await end('any: caller cancels', 'admit', job, spec, { signal });
+          if (signal?.aborted) await cancel(job, spec, { signal });
           if (seen.has(spec.short_name)) continue;
           seen.add(spec.short_name);
           cached[spec.short_name] = await providerMap.get(spec.provider)!.isAvailable(spec, signal);

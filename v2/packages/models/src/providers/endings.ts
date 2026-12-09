@@ -1,4 +1,4 @@
-// Single table of call endings and sole ending function for @olympus/models (Third step).
+// Single table of call endings and sole ending function for @olympus/models (Fourth step).
 // Owns the only src/ call sites for modelError, cancelledError, clearProof, settle, releaseReservation.
 
 import type * as MC from '@olympus/memory-core';
@@ -11,7 +11,15 @@ import {
   type SpendReservation,
 } from './spend-gate.ts';
 
-export type CallPhase = 'admit' | 'prove' | 'leave' | 'headers' | 'body' | 'settle';
+export type CallPhase =
+  | 'check'
+  | 'admit'
+  | 'prove'
+  | 'leave'
+  | 'headers'
+  | 'body'
+  | 'settle'
+  | 'route';
 export type EndingResult = MC.ModelCallErrorKind | 'result' | 'retry_prove' | 'preserve';
 export type MarkAction = 'keep' | 'clear' | 'clear_in_prove_or_headers';
 export type SpendAction =
@@ -46,6 +54,8 @@ const CM: MarkAction = 'clear_in_prove_or_headers';
 const PE: MC.ModelCallErrorKind = 'provider_error';
 
 export const CALL_ENDINGS = Object.freeze({
+  'check: request refused': r('check', PE, false, false, 'keep', 'none'),
+  'route: no reachable entry': r('route', 'unavailable', true, false, 'keep', 'none'),
   'admit: cap reached': r('admit', 'cap_reached', false, false, 'keep', 'none'),
   'admit: ledger unavailable': r('admit', PE, true, false, 'keep', 'none'),
   'prove: no response headers': r('prove', 'unavailable', true, true, 'clear', 'release'),
@@ -64,9 +74,12 @@ export const CALL_ENDINGS = Object.freeze({
   'body: decoded success': r('body', 'result', false, false, 'keep', UOR),
   'settle: ledger write stays pending': r('settle', 'preserve', false, false, 'keep', 'pending'),
   'any: caller cancels': r('any', 'cancelled', false, false, CM, 'by_phase'),
+  'any: unexpected fault': r('any', PE, false, false, CM, 'by_phase'),
 }) satisfies Readonly<Record<string, CallEndingRow>>;
 
 export type EndingKey = keyof typeof CALL_ENDINGS;
+export type AnyEndingKey = 'any: caller cancels' | 'any: unexpected fault';
+export type FixedEndingKey = Exclude<EndingKey, AnyEndingKey>;
 
 export interface ProofRecord {
   readonly verifiedTrustKind: MC.ModelTrustKind;
@@ -88,9 +101,7 @@ export function createProofStore(): ProofStore {
   };
 }
 
-export interface FinishCallInput {
-  readonly ending: EndingKey;
-  readonly phase: CallPhase;
+interface FinishCallCommon {
   readonly job: MC.ModelJob;
   readonly spec: MC.ModelSpec;
   readonly message?: string;
@@ -106,15 +117,17 @@ export interface FinishCallInput {
   readonly spendBucket?: string;
   readonly audioSeconds?: number;
   readonly imageCount?: number;
-  readonly left?: boolean;
   readonly priorSpend?: MC.ModelSpendReport;
 }
+
+export type FinishCallInput =
+  | (FinishCallCommon & { readonly ending: FixedEndingKey; readonly phase?: never })
+  | (FinishCallCommon & { readonly ending: AnyEndingKey; readonly phase: CallPhase });
 
 function resolveStepSpend(
   action: SpendAction,
   i: FinishCallInput,
 ): MC.ModelSpendReport | undefined {
-  if (i.left === false) return undefined;
   const bucket = i.spendBucket ?? i.estimate?.bucket;
   if (!bucket) return undefined;
   if (action === 'zero') return { bucket, cost_microusd: 0 };
@@ -130,19 +143,20 @@ function resolveStepSpend(
 
 export async function finishCall(i: FinishCallInput): Promise<MC.ModelSpendReport | undefined> {
   const row = CALL_ENDINGS[i.ending];
+  const phase: CallPhase = row.phase === 'any' ? i.phase! : row.phase;
   const clear =
-    row.mark === 'clear' || (row.mark === CM && (i.phase === 'prove' || i.phase === 'headers'));
+    row.mark === 'clear' || (row.mark === CM && (phase === 'prove' || phase === 'headers'));
   if (clear && i.proofs && i.proofKey !== undefined) i.proofs.clearProof(i.proofKey);
 
   let total = i.priorSpend;
   const action: SpendAction =
     row.spend !== 'by_phase'
       ? row.spend
-      : i.phase === 'admit' || i.phase === 'settle'
+      : phase === 'check' || phase === 'route' || phase === 'admit' || phase === 'settle'
         ? 'none'
-        : i.phase === 'prove' || i.phase === 'leave'
+        : phase === 'prove' || phase === 'leave'
           ? 'release'
-          : i.phase === 'headers'
+          : phase === 'headers'
             ? 'reservation'
             : UOR;
 
@@ -175,13 +189,12 @@ export async function finishCall(i: FinishCallInput): Promise<MC.ModelSpendRepor
   throw modelError(kind, i.spec, row.retryable, i.message ?? i.ending, i.cause, total);
 }
 
-const RUNNER_ENDINGS: Readonly<Record<LocalRunnerCause, readonly [EndingKey, CallPhase]>> =
+const RUNNER_ENDINGS: Readonly<Record<Exclude<LocalRunnerCause, 'cancelled'>, FixedEndingKey>> =
   Object.freeze({
-    did_not_start: ['prove: no response headers', 'prove'],
-    exited_after_request: ['headers: connection reset', 'headers'],
-    reply_error: ['body: nonretryable HTTP error', 'body'],
-    reply_unreadable: ['body: undecodable success', 'body'],
-    cancelled: ['any: caller cancels', 'prove'],
+    did_not_start: 'prove: no response headers',
+    exited_after_request: 'headers: connection reset',
+    reply_error: 'body: nonretryable HTTP error',
+    reply_unreadable: 'body: undecodable success',
   });
 
 export async function finishLocalRunnerCause(opts: {
@@ -194,7 +207,19 @@ export async function finishLocalRunnerCause(opts: {
   readonly proofs?: ProofStore;
   readonly proofKey?: string;
 }): Promise<never> {
-  const [ending, phase] = RUNNER_ENDINGS[opts.runnerCause];
-  await finishCall({ ...opts, ending, phase, job: opts.job ?? 'embed', left: false });
+  if (opts.runnerCause === 'cancelled') {
+    await finishCall({
+      ...opts,
+      ending: 'any: caller cancels',
+      phase: 'prove',
+      job: opts.job ?? 'embed',
+    });
+  } else {
+    await finishCall({
+      ...opts,
+      ending: RUNNER_ENDINGS[opts.runnerCause],
+      job: opts.job ?? 'embed',
+    });
+  }
   throw new Error('Unreachable: local runner cause did not end call');
 }

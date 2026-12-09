@@ -56,7 +56,7 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
     const key = `${item.item_id}\0${item.window_index}`;
     if (seen.has(key))
       throw new CodecFailure(
-        'decode_failed',
+        'input_refused',
         `Duplicate item/window (${item.item_id}, ${item.window_index}) in sort request`,
       );
     seen.add(key);
@@ -78,7 +78,6 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
       parseJson(data) {
         const r = data as {
           answers?: Array<{ probabilities?: Array<{ value?: string; probability?: number }> }>;
-          usage?: { prompt_tokens?: number; input_tokens?: number };
         } | null;
         const probs = r?.answers?.[0]?.probabilities;
         const pPriv = Array.isArray(probs)
@@ -104,12 +103,7 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
           level: isPriv ? LEVEL_PRIVATE : LEVEL_SECURE,
           reason: isPriv ? 'Decision favored Private' : 'Decision held Secure',
         };
-        const uIn = r?.usage?.prompt_tokens ?? r?.usage?.input_tokens;
-        const usage =
-          typeof uIn === 'number' && Number.isFinite(uIn)
-            ? { inputTokens: uIn, outputTokens: 0 }
-            : undefined;
-        return { value: verdict, ...(usage ? { usage } : {}) };
+        return { value: verdict };
       },
     });
   }

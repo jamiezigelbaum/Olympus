@@ -1,4 +1,4 @@
-// Single request sender for @olympus/models (L3 Third step: one table of endings).
+// Single request sender for @olympus/models (L3 Fourth step: one table of endings, single usage source).
 // Sole file in src/ that sends network requests, runs preflight/trust checks,
 // arms stall timers, or builds media bodies. All call endings go through endings.ts.
 
@@ -12,10 +12,24 @@ import {
   finishCall,
   finishLocalRunnerCause,
   type CallPhase,
-  type EndingKey,
-  type FinishCallInput,
+  type FixedEndingKey,
 } from './endings.ts';
-import { createSpendGate, estimateStepSpend, type SpendReservation } from './spend-gate.ts';
+import {
+  createSpendGate,
+  estimateStepSpend,
+  type SpendGate,
+  type SpendReservation,
+} from './spend-gate.ts';
+import {
+  BodyErr,
+  classifyBodyErr,
+  errMsg,
+  isLoopback,
+  isRedirect,
+  raceAbort,
+  specKey,
+  stallMsg,
+} from './transport-helpers.ts';
 import type { BillingBinding, ProviderAdapter, TrustCheckFailure } from './types.ts';
 
 const BIND_SYM = Symbol('olympus.models.bindRuntime');
@@ -33,21 +47,14 @@ interface TransportProvider extends MC.ModelProvider {
 
 type PreflightOut =
   | { ok: true; verifiedTrustKind: MC.ModelTrustKind }
-  | { ok: false; ending: EndingKey; message: string; cause?: unknown };
+  | { ok: false; cancelled: true; message: string; cause?: unknown }
+  | { ok: false; cancelled?: false; ending: FixedEndingKey; message: string; cause?: unknown };
 
 interface Endpoint {
   baseUrl: string;
   apiKey?: string;
   fetchFn: typeof fetch;
   pathPrefix?: string;
-}
-
-class BodyErr extends Error {
-  readonly kind: 'cancelled' | 'stall' | 'reset';
-  constructor(kind: 'cancelled' | 'stall' | 'reset', message: string, cause?: unknown) {
-    super(message, cause !== undefined ? { cause } : undefined);
-    this.kind = kind;
-  }
 }
 
 interface ReadBase {
@@ -60,53 +67,11 @@ interface ReadBase {
   signal?: AbortSignal;
 }
 
-const TRUST_ENDING: Readonly<Record<TrustCheckFailure, EndingKey>> = Object.freeze({
+const TRUST_ENDING: Readonly<Record<TrustCheckFailure, FixedEndingKey>> = Object.freeze({
   error_status: 'prove: error status or redirect',
   unreadable: 'prove: body cut, silent or unreadable',
   trust_mismatch: 'prove: trust mismatch',
 });
-
-const specKey = (s: MC.ModelSpec) => `${s.short_name}\0${s.provider_model_id}\0${s.trust_kind}`;
-const isRedirect = (r: Response) =>
-  (r.status >= 300 && r.status < 400) || r.type === 'opaqueredirect';
-const stallMsg = (first: boolean, job: MC.ModelJob, s: MC.ModelSpec, ms: number) =>
-  `Model response stalled ${first ? 'waiting for first byte' : 'between bytes'} on "${job}" (${s.provider}/${s.short_name}) after ${ms}ms`;
-
-function errMsg(err: unknown, apiKey?: string): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const masked = raw.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
-  return apiKey ? masked.split(apiKey).join('[redacted]') : masked;
-}
-
-function isLoopback(rawUrl: string): boolean {
-  try {
-    const h = new URL(rawUrl).hostname.toLowerCase();
-    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
-  } catch {
-    return false;
-  }
-}
-
-async function raceAbort<T>(p: Promise<T>, sig: AbortSignal, onAbort?: () => void): Promise<T> {
-  p.catch(() => undefined);
-  if (sig.aborted) {
-    onAbort?.();
-    throw sig.reason;
-  }
-  let fn: (() => void) | undefined;
-  const aborted = new Promise<never>((_, rej) => {
-    fn = () => {
-      onAbort?.();
-      rej(sig.reason);
-    };
-    sig.addEventListener('abort', fn, { once: true });
-  });
-  try {
-    return await Promise.race([p, aborted]);
-  } finally {
-    if (fn) sig.removeEventListener('abort', fn);
-  }
-}
 
 /** Sole media-request FormData builder: fixed filename & mime, zero metadata. */
 function buildAudioForm(modelId: string, wavBytes: Buffer): FormData {
@@ -126,6 +91,7 @@ async function readBody(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let gotFirst = false;
+  let done = false;
 
   try {
     while (true) {
@@ -171,6 +137,7 @@ async function readBody(
       if (chunk.done) {
         const tail = decoder.decode();
         if (tail) opts.onChunk(tail);
+        done = true;
         break;
       }
       if (!chunk.value || chunk.value.byteLength === 0) continue;
@@ -184,6 +151,7 @@ async function readBody(
       }
     }
   } finally {
+    if (!done) opts.reqAc.abort();
     reader.releaseLock();
   }
 }
@@ -192,29 +160,6 @@ async function readText(res: Response, base: ReadBase): Promise<string> {
   let out = '';
   await readBody(res, { ...base, onChunk: (c) => void (out += c) });
   return out;
-}
-
-function classifyBodyErr(err: unknown, signal?: AbortSignal, apiKey?: string) {
-  if (signal?.aborted)
-    return {
-      ending: 'any: caller cancels' as EndingKey,
-      message: 'Cancelled',
-      cause: signal.reason,
-    };
-  if (err instanceof BodyErr) {
-    const ending: EndingKey =
-      err.kind === 'cancelled'
-        ? 'any: caller cancels'
-        : err.kind === 'stall'
-          ? 'body: stalls between bytes'
-          : 'body: connection reset';
-    return { ending, message: err.message, cause: err.cause };
-  }
-  const ending: EndingKey =
-    codecs.isCodecFailure(err) || err instanceof SyntaxError
-      ? 'body: undecodable success'
-      : 'body: connection reset';
-  return { ending, message: errMsg(err, apiKey), cause: err };
 }
 
 export function createTransportProvider(
@@ -252,13 +197,19 @@ export function createTransportProvider(
   }
 
   async function runPreflight(spec: MC.ModelSpec, signal?: AbortSignal): Promise<PreflightOut> {
-    const bad = (ending: EndingKey, message: string, cause?: unknown): PreflightOut => ({
+    const bad = (ending: FixedEndingKey, message: string, cause?: unknown): PreflightOut => ({
       ok: false,
       ending,
       message,
       cause,
     });
-    if (signal?.aborted) return bad('any: caller cancels', 'Cancelled', signal.reason);
+    const aborted = (cause?: unknown): PreflightOut => ({
+      ok: false,
+      cancelled: true,
+      message: 'Cancelled',
+      cause,
+    });
+    if (signal?.aborted) return aborted(signal.reason);
     if (!adapter.configured) {
       const m =
         adapter.unconfiguredReason ?? `Provider "${adapter.descriptor.providerId}" not configured`;
@@ -289,7 +240,7 @@ export function createTransportProvider(
       if (plan.kind === 'attested') {
         await raceAbort(plan.getClient().ready(), ac.signal);
         return signal?.aborted
-          ? bad('any: caller cancels', 'Cancelled', signal.reason)
+          ? aborted(signal.reason)
           : recordVerifiedProof(spec, 'sealed_hardware', checkedAt);
       }
       const url = `${(adapter.baseUrl ?? '').replace(/\/+$/, '')}${plan.path}`;
@@ -310,13 +261,13 @@ export function createTransportProvider(
       }
       const cancelBody = () => void res.body?.cancel(ac.signal.reason).catch(() => undefined);
       const text = await raceAbort(res.text(), ac.signal, cancelBody);
-      if (signal?.aborted) return bad('any: caller cancels', 'Cancelled', signal.reason);
+      if (signal?.aborted) return aborted(signal.reason);
       const trust = plan.verify(res.status, text, spec);
       return trust.ok
         ? recordVerifiedProof(spec, trust.verifiedTrustKind, checkedAt)
         : bad(TRUST_ENDING[trust.failure], trust.reason);
     } catch (err) {
-      if (signal?.aborted) return bad('any: caller cancels', 'Cancelled', signal.reason);
+      if (signal?.aborted) return aborted(signal.reason);
       if (gotHeaders) {
         const msg = timedOut
           ? `${spec.provider} preflight body timed out after ${ms}ms`
@@ -337,27 +288,55 @@ export function createTransportProvider(
     }
   }
 
+  function endPreflightFailure(
+    out: Extract<PreflightOut, { ok: false }>,
+    ctx: {
+      job: MC.ModelJob;
+      spec: MC.ModelSpec;
+      signal?: AbortSignal;
+      proofKey: string;
+      reservation?: SpendReservation | null;
+      spendGate?: SpendGate;
+      priorSpend?: MC.ModelSpendReport;
+    },
+  ): Promise<MC.ModelSpendReport | undefined> {
+    if (out.cancelled) {
+      return finishCall({
+        ...ctx,
+        proofs,
+        ending: 'any: caller cancels',
+        phase: 'prove',
+        cause: out.cause,
+      });
+    }
+    return finishCall({
+      ...ctx,
+      proofs,
+      ending: out.ending,
+      message: out.message,
+      cause: out.cause,
+    });
+  }
+
   async function failPreSend(
     job: MC.ModelJob,
     spec: MC.ModelSpec,
     err: unknown,
     signal?: AbortSignal,
   ): Promise<never> {
-    const ending: EndingKey = signal?.aborted
-      ? 'any: caller cancels'
-      : codecs.isCodecFailure(err) && err.failureKind === 'decode_failed'
-        ? 'body: undecodable success'
-        : 'body: nonretryable HTTP error';
-    await finishCall({
-      ending,
-      phase: 'admit',
-      job,
-      spec,
-      signal,
-      message: errMsg(err),
-      cause: err,
-      left: false,
-    });
+    const base = { job, spec, signal, message: errMsg(err), cause: err };
+    if (signal?.aborted) {
+      await finishCall({
+        ...base,
+        ending: 'any: caller cancels',
+        phase: 'check',
+        cause: signal.reason,
+      });
+    } else if (codecs.isCodecFailure(err)) {
+      await finishCall({ ...base, ending: 'check: request refused' });
+    } else {
+      await finishCall({ ...base, ending: 'any: unexpected fault', phase: 'check' });
+    }
     throw err;
   }
 
@@ -377,6 +356,7 @@ export function createTransportProvider(
     for (const step of plan.steps) {
       const estimate = estimateStepSpend(spec, billed, spendBucket, step);
       let reservation: SpendReservation | null = null;
+      let stepEnded = false;
       const base = {
         job,
         spec,
@@ -390,23 +370,44 @@ export function createTransportProvider(
         audioSeconds: step.audioSeconds,
         imageCount: step.imageCount,
       };
+      const consume = () => {
+        stepEnded = true;
+        const current = reservation;
+        reservation = null;
+        return { ...base, reservation: current, priorSpend: totalSpend };
+      };
       const end = (
-        ending: EndingKey,
-        phase: CallPhase,
+        ending: FixedEndingKey,
         message?: string,
-        extra?: Partial<FinishCallInput>,
-      ) =>
+        extra?: { cause?: unknown; usage?: codecs.TokenUsage },
+      ) => finishCall({ ...consume(), ending, message, ...extra });
+      const cancel = (atPhase: CallPhase, cause?: unknown, usage?: codecs.TokenUsage) =>
+        finishCall({ ...consume(), ending: 'any: caller cancels', phase: atPhase, cause, usage });
+      const fault = (atPhase: CallPhase, err: unknown, usage?: codecs.TokenUsage) =>
         finishCall({
-          ...base,
-          reservation,
-          priorSpend: totalSpend,
-          ending,
-          phase,
-          message,
-          ...extra,
+          ...consume(),
+          ending: 'any: unexpected fault',
+          phase: atPhase,
+          message: errMsg(err, ep.apiKey),
+          cause: err,
+          usage,
         });
+      const endBodyErr = async (err: unknown, usage?: codecs.TokenUsage): Promise<never> => {
+        const c = classifyBodyErr(err, signal, ep.apiKey);
+        if (c.kind === 'cancelled') await cancel('body', c.cause, usage);
+        else if (c.kind === 'unexpected') throw err;
+        else await end(c.ending, c.message, { cause: c.cause, usage });
+        throw err;
+      };
 
-      if (signal?.aborted) await end('any: caller cancels', 'admit', undefined, { left: false });
+      // Phase 0: check
+      if (signal?.aborted) await cancel('check', signal.reason);
+      if (billed && !spending) {
+        await end(
+          'check: request refused',
+          `ModelSpendLedger is required for billed provider "${spec.provider}"`,
+        );
+      }
 
       const url = ep.pathPrefix
         ? `${ep.pathPrefix}${step.path}`
@@ -422,12 +423,19 @@ export function createTransportProvider(
         body = buildAudioForm(step.payload.modelId, step.payload.wavBytes);
       }
 
+      const reqAc = new AbortController();
+      const onAbort = () => reqAc.abort(signal?.reason);
+      const firstMs = limits.MODEL_FIRST_BYTE_STALL_MS;
+      const streamMs = limits.MODEL_STREAM_STALL_MS;
+      let firstTimedOut = false;
+      let firstTimer: ReturnType<typeof setTimeout> | undefined;
+      let startedMs = 0;
+      let phase: CallPhase = 'prove';
+      let stepUsage: codecs.TokenUsage | undefined;
+      let caught: unknown;
+
       // Phase 1: admit
       if (billed) {
-        if (!spending) {
-          const msg = `ModelSpendLedger is required for billed provider "${spec.provider}"`;
-          await end('body: nonretryable HTTP error', 'admit', msg, { left: false });
-        }
         const adm = await spendGate.admit({
           bucket: spendBucket,
           ledger: spending!,
@@ -435,35 +443,32 @@ export function createTransportProvider(
           signal,
         });
         if (!adm.ok) {
-          const msg = 'message' in adm ? adm.message : undefined;
-          const cause = 'cause' in adm ? adm.cause : undefined;
-          await end(adm.ending, 'admit', msg, { cause, left: false });
+          if (adm.ending === 'any: caller cancels') {
+            await cancel('admit', adm.cause);
+          } else {
+            await end(adm.ending, adm.message, { cause: adm.cause });
+          }
         } else {
           reservation = adm.reservation;
         }
       }
 
-      const reqAc = new AbortController();
-      const onAbort = () => reqAc.abort(signal?.reason);
-      signal?.addEventListener('abort', onAbort, { once: true });
-      const firstMs = limits.MODEL_FIRST_BYTE_STALL_MS;
-      const streamMs = limits.MODEL_STREAM_STALL_MS;
-      let firstTimedOut = false;
-      let firstTimer: ReturnType<typeof setTimeout> | undefined;
-      let startedMs = 0;
-
       try {
+        signal?.addEventListener('abort', onAbort, { once: true });
         // Phase 2 (prove) and Phase 3 (leave): proof age read synchronously right before fetch.
         let fetchP: Promise<Response>;
         let refreshed = false;
         let proved = false;
         while (true) {
           if (!isProofFresh(spec)) {
+            phase = 'prove';
             proved = true;
             const out = await runPreflight(spec, signal);
-            if (!out.ok) await end(out.ending, 'prove', out.message, { cause: out.cause });
+            if (!out.ok) await endPreflightFailure(out, consume());
           }
-          if (signal?.aborted) await end('any: caller cancels', proved ? 'prove' : 'leave');
+          phase = proved ? 'prove' : 'leave';
+          if (signal?.aborted) await cancel(phase, signal.reason);
+          phase = 'leave';
           if (!isProofFresh(spec)) {
             if (
               CALL_ENDINGS['leave: aged proof is refreshed'].result === 'retry_prove' &&
@@ -473,7 +478,7 @@ export function createTransportProvider(
               continue;
             }
             const msg = `Trust proof expired before send (${spec.provider}/${spec.short_name}); nothing was sent`;
-            await end('prove: trust mismatch', 'prove', msg);
+            await end('prove: trust mismatch', msg);
           }
           startedMs = Date.now();
           firstTimer = setTimeout(() => {
@@ -481,6 +486,7 @@ export function createTransportProvider(
             reqAc.abort(new Error(`First-byte stall after ${firstMs}ms`));
           }, firstMs);
           unrefTimer(firstTimer);
+          phase = 'headers';
           fetchP = ep.fetchFn(url, {
             method: 'POST',
             headers,
@@ -497,15 +503,17 @@ export function createTransportProvider(
           res = await raceAbort(fetchP, reqAc.signal);
         } catch (err) {
           clearTimeout(firstTimer);
-          const ending: EndingKey = signal?.aborted
-            ? 'any: caller cancels'
-            : firstTimedOut
+          if (signal?.aborted) {
+            await cancel('headers', signal.reason);
+          } else {
+            const ending: FixedEndingKey = firstTimedOut
               ? 'headers: first byte stalls'
               : 'headers: connection reset';
-          const msg = firstTimedOut
-            ? stallMsg(true, job, spec, firstMs)
-            : `${spec.provider} dropped: ${errMsg(err, ep.apiKey)}`;
-          await end(ending, 'headers', msg, { cause: err });
+            const msg = firstTimedOut
+              ? stallMsg(true, job, spec, firstMs)
+              : `${spec.provider} dropped: ${errMsg(err, ep.apiKey)}`;
+            await end(ending, msg, { cause: err });
+          }
           throw err;
         }
         clearTimeout(firstTimer);
@@ -514,36 +522,29 @@ export function createTransportProvider(
           void res.body?.cancel().catch(() => undefined);
           await end(
             'headers: redirect',
-            'headers',
             `${spec.provider} redirected content request (HTTP ${res.status})`,
           );
         }
 
         // Phase 5: body
+        phase = 'body';
         const readBase: ReadBase = { job, spec, startedMs, firstMs, streamMs, reqAc, signal };
         if (!res.ok) {
           let errBody = '';
           try {
             errBody = await readText(res, readBase);
           } catch (readErr) {
-            const c = classifyBodyErr(readErr, signal, ep.apiKey);
-            await end(c.ending, 'body', c.message, { cause: c.cause });
+            await endBodyErr(readErr);
           }
           const detail = errMsg(new Error(errBody.trim()), ep.apiKey);
           const retry = res.status === 408 || res.status === 429 || res.status >= 500;
-          const ending: EndingKey = retry
+          const ending: FixedEndingKey = retry
             ? 'body: retryable HTTP error'
             : 'body: nonretryable HTTP error';
-          await end(
-            ending,
-            'body',
-            `${spec.provider} HTTP ${res.status}${detail ? `: ${detail}` : ''}`,
-          );
+          await end(ending, `${spec.provider} HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
         }
 
         let stepVal: unknown;
-        let stepUsage: codecs.TokenUsage | undefined;
-        let stepAudioSec = step.audioSeconds;
         try {
           let parsed: codecs.StepParseResult;
           if ((res.headers.get('content-type') ?? '').includes('text/event-stream') && res.body) {
@@ -553,57 +554,76 @@ export function createTransportProvider(
             }
             const acc: codecs.StreamAccumulator = { text: '' };
             let buf = '';
-            try {
-              await readBody(res, {
-                ...readBase,
-                onProgress: callOptions?.onProgress,
-                onChunk(txt) {
-                  buf += txt;
-                  const lines = buf.split('\n');
-                  buf = lines.pop() ?? '';
-                  for (const raw of lines) codecs.consumeSseLine(raw, step, spec, acc);
-                },
-              });
-              if (buf.trim().length > 0) codecs.consumeSseLine(buf, step, spec, acc);
-              parsed = step.finalizeSse(acc);
-              stepUsage = parsed.usage ?? acc.usage;
-            } catch (sseErr) {
-              stepUsage = acc.usage;
-              throw sseErr;
-            }
+            const handleSseLine = (raw: string): void => {
+              const doc = codecs.decodeSseLine(raw);
+              if (doc === undefined) return;
+              const u = codecs.extractUsageFromPayload(doc);
+              if (u) stepUsage = u;
+              step.parseSseEvent!(doc, acc);
+            };
+            await readBody(res, {
+              ...readBase,
+              onProgress: callOptions?.onProgress,
+              onChunk(txt) {
+                buf += txt;
+                const lines = buf.split('\n');
+                buf = lines.pop() ?? '';
+                for (const raw of lines) handleSseLine(raw);
+              },
+            });
+            if (buf.trim().length > 0) handleSseLine(buf);
+            parsed = step.finalizeSse(acc);
           } else {
             const data: unknown = JSON.parse(await readText(res, readBase));
-            stepUsage = codecs.extractUsageFromPayload(data);
+            const u = codecs.extractUsageFromPayload(data);
+            if (u) stepUsage = u;
             parsed = step.parseJson(data);
-            stepUsage = parsed.usage ?? stepUsage;
             callOptions?.onProgress?.();
           }
           stepVal = parsed.value;
-          if (parsed.audioSeconds !== undefined) stepAudioSec = parsed.audioSeconds;
         } catch (bodyErr) {
-          const c = classifyBodyErr(bodyErr, signal, ep.apiKey);
-          await end(c.ending, 'body', c.message, {
-            cause: c.cause,
-            usage: stepUsage,
-            audioSeconds: stepAudioSec,
-          });
+          await endBodyErr(bodyErr, stepUsage);
         }
 
         // Phase 6: settle (and post-settle caller signal check per ruling 6)
-        totalSpend = await end('body: decoded success', 'settle', undefined, {
-          usage: stepUsage,
-          audioSeconds: stepAudioSec,
-        });
+        totalSpend = await end('body: decoded success', undefined, { usage: stepUsage });
         values.push(stepVal);
+      } catch (err) {
+        caught = err;
+        throw err;
       } finally {
         clearTimeout(firstTimer);
         signal?.removeEventListener('abort', onAbort);
+        if (!stepEnded || reservation !== null) {
+          if (signal?.aborted) {
+            await cancel(phase, signal.reason, stepUsage);
+          } else {
+            await fault(phase, caught ?? new Error('Step exited without settling'), stepUsage);
+          }
+        }
       }
+    }
+
+    let output: MC.ModelJobOutputMap[J];
+    try {
+      output = plan.assemble(values);
+    } catch (err) {
+      await finishCall({
+        ending: 'any: unexpected fault',
+        phase: 'settle',
+        job,
+        spec,
+        signal,
+        message: errMsg(err, ep.apiKey),
+        cause: err,
+        priorSpend: totalSpend,
+      });
+      throw err;
     }
 
     return {
       job,
-      output: plan.assemble(values),
+      output,
       model_short_name: spec.short_name,
       provider: adapter.descriptor.providerId,
       latency_ms: Date.now() - started,
@@ -621,23 +641,12 @@ export function createTransportProvider(
   ): Promise<MC.ModelRunResult<J>> {
     const signal = callOptions?.signal;
     const key = specKey(spec);
-    const end = (ending: EndingKey, phase: CallPhase, message?: string, cause?: unknown) =>
-      finishCall({
-        ending,
-        phase,
-        job,
-        spec,
-        signal,
-        proofs,
-        proofKey: key,
-        left: false,
-        message,
-        cause,
-      });
+    const end = (ending: FixedEndingKey, message?: string, cause?: unknown) =>
+      finishCall({ ending, job, spec, signal, proofs, proofKey: key, message, cause });
 
     if (!isProofFresh(spec)) {
       const out = await runPreflight(spec, signal);
-      if (!out.ok) await end(out.ending, 'prove', out.message, out.cause);
+      if (!out.ok) await endPreflightFailure(out, { job, spec, signal, proofKey: key });
     }
     const onFail = (f: LocalRunnerFailure): Promise<never> =>
       finishLocalRunnerCause({ ...f, spec, job, signal, proofs, proofKey: key });
@@ -648,7 +657,7 @@ export function createTransportProvider(
       async (handle) => {
         if (handle.kind === 'embed-stdio' && 'embed' in handle) {
           if (job !== 'embed')
-            await end('body: nonretryable HTTP error', 'admit', 'embed-stdio only supports embed');
+            await end('check: request refused', 'embed-stdio only supports embed');
           let batches: readonly (readonly MC.EmbedJobInput['items'][number][])[];
           try {
             batches = codecs.buildEmbedBatches(input as MC.EmbedJobInput, spec);
@@ -657,14 +666,25 @@ export function createTransportProvider(
           }
           const vectors: MC.EmbedOutputItem[] = [];
           for (const batch of batches) {
-            if (signal?.aborted) await end('any: caller cancels', 'body');
+            if (signal?.aborted) {
+              await finishCall({
+                ending: 'any: caller cancels',
+                phase: 'body',
+                job,
+                spec,
+                signal,
+                proofs,
+                proofKey: key,
+                cause: signal.reason,
+              });
+            }
             if (!handle.isAlive())
-              await end('headers: connection reset', 'headers', 'Local embed runner exited');
+              await end('headers: connection reset', 'Local embed runner exited');
             vectors.push(
               ...(await handle.embed({ items: batch }, signal, callOptions?.onProgress)).vectors,
             );
           }
-          await end('body: decoded success', 'settle');
+          await end('body: decoded success');
           return {
             job,
             output: { vectors } as unknown as MC.ModelJobOutputMap[J],
@@ -676,7 +696,7 @@ export function createTransportProvider(
         }
         if (handle.kind === 'llama-server' && 'baseUrl' in handle) {
           if (!isLoopback(handle.baseUrl))
-            await end('body: nonretryable HTTP error', 'admit', 'Local runner not on loopback');
+            await end('check: request refused', 'Local runner not on loopback');
           let plan: codecs.HttpJobPlan<J>;
           try {
             plan = codecs.buildOpenAIJobPlan(job, spec, input, limits, media);
@@ -690,7 +710,7 @@ export function createTransportProvider(
           };
           return await executeHttpPlan(job, spec, plan, ep, started, callOptions);
         }
-        await end('body: nonretryable HTTP error', 'admit', `Unsupported runner "${handle.kind}"`);
+        await end('check: request refused', `Unsupported runner "${handle.kind}"`);
         throw new Error(`Unsupported runner "${handle.kind}"`);
       },
       onFail,
@@ -712,19 +732,9 @@ export function createTransportProvider(
     async isAvailable(spec, signal) {
       const out = await runPreflight(spec, signal);
       if (out.ok) return { available: true };
+      const job = adapter.descriptor.supportedJobs[0] ?? 'answer';
       try {
-        await finishCall({
-          ending: out.ending,
-          phase: 'prove',
-          job: adapter.descriptor.supportedJobs[0] ?? 'answer',
-          spec,
-          signal,
-          message: out.message,
-          cause: out.cause,
-          proofs,
-          proofKey: specKey(spec),
-          left: false,
-        });
+        await endPreflightFailure(out, { job, spec, signal, proofKey: specKey(spec) });
       } catch (err) {
         if (isModelCallError(err) && err.kind === 'cancelled') throw err;
       }
@@ -735,11 +745,11 @@ export function createTransportProvider(
       if (signal?.aborted) {
         await finishCall({
           ending: 'any: caller cancels',
-          phase: 'admit',
+          phase: 'check',
           job,
           spec,
           signal,
-          left: false,
+          cause: signal.reason,
         });
       }
       const started = Date.now();
