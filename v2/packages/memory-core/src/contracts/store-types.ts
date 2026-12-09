@@ -196,6 +196,10 @@ export interface UpsertItemInput {
   readonly body_hash?: string | null;
   readonly authored_at?: number | null;
   readonly saved_at?: number;
+  /**
+   * A write with `saved_at_estimated: true` never replaces the save date of an item the store
+   * already holds (L0 Amendment 38).
+   */
   readonly saved_at_estimated?: boolean;
   readonly status?: ItemStatus;
   readonly superseded_by?: string | null;
@@ -205,6 +209,10 @@ export interface UpsertItemInput {
   readonly extract_model?: string | null;
   readonly extract_error?: string | null;
   readonly metadata_json?: string;
+  /**
+   * Absent: the item's folders stay as they are (L0 Amendment 38). A list replaces them; an empty
+   * list clears them.
+   */
   readonly folder_ids?: readonly string[];
   readonly people?: readonly { readonly person_id: string; readonly role: ItemPersonRole }[];
   /**
@@ -687,4 +695,25 @@ export interface RecordSpendingInput {
   readonly day_utc: string;
   readonly cost_microusd: number;
   readonly units?: number;
+}
+
+/** One page of folder membership, as `Store.applyFolderMembers` takes it (L0 Amendment 38). */
+export interface ApplyFolderMembersInput {
+  readonly account_id: string;
+  readonly folder_external_id: string;
+  readonly part: string;
+  /** At most `PUSH_BATCH_MAX_ITEMS`. */
+  readonly item_external_ids: readonly string[];
+  readonly listing: string;
+  readonly last: boolean;
+}
+
+/** Three numbers, never a list (L0 Amendment 38). */
+export interface ApplyFolderMembersResult {
+  /** Named items the store holds that are now stamped with this listing. */
+  readonly stamped: number;
+  /** Named items the store does not hold; they gain the folder at the next pass. */
+  readonly skipped: number;
+  /** On `last`: items the folder was taken from because their stamp was not this listing. */
+  readonly removed: number;
 }

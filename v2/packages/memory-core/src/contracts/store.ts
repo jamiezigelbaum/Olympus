@@ -27,6 +27,8 @@ import type {
 } from '../types.ts';
 import type { SecretScreen } from './secret-screen.ts';
 import type {
+  ApplyFolderMembersInput,
+  ApplyFolderMembersResult,
   AccountHealthPatch,
   ApplyOwnerRuleChangeResult,
   IdentityKey,
@@ -129,8 +131,9 @@ export interface Store {
    *   throws and never blocks a write.
    * - Removal and a new original cannot cross. The removal happens while the store holds its
    *   write lock. A write that gives an item a `local` original cancels what was owed for that
-   *   item in the same transaction. The caller puts the new file in place only after that write
-   *   commits.
+   *   item in the same transaction. A new file is put in place only by `placeOriginal`, under
+   *   that same lock, after the write that names it has committed; no lane writes, renames or
+   *   creates anything under an account's originals folder (L0 Amendment 37).
    * - No scoped read returns `original`. `nextPendingWork('extract')` is the one place it comes
    *   out.
    * - A late extract result for an item that is Secret stores no text.
@@ -147,10 +150,31 @@ export interface Store {
    *   owed, with the same check of every path component as for originals. It never throws for a
    *   file it cannot remove and never blocks a write. A read-only store reports and removes
    *   nothing. `settleJournal()` reports what is left in `media_owed`.
-   * - No result returns media hashes, and no lane deletes a media file. Whoever puts a media file
-   *   in place does so only after the chunk write that names its hash commits.
+   * - No result returns media hashes, and no lane deletes a media file. A media file is put in
+   *   place only by the store, under its write lock, after reading that a committed chunk names
+   *   its hash. The method arrives with Milestone 2's photo work; until then nothing puts a file
+   *   in the media cache (L0 Amendment 37).
    */
   settleJournal(): Promise<StoreJournalState>;
+  /**
+   * Puts an item's kept original in place (L0 Amendment 37). In one step under the store's write
+   * lock, with no wait inside (the settle function's lock), it reads the item's committed row:
+   * - If the row holds a `local` original, the regular file at `helper_rel` under that item's
+   *   account's helper folder is moved to `accountOriginalPath(dataDir, account, item)` by one
+   *   rename: `placed`.
+   * - If the row holds no `local` original (Secret, removed, or its original cleared since),
+   *   nothing moves: `not_wanted`. The file stays in the hand-over, the connector's to take away.
+   * - The source missing and a regular file already at the destination is `placed` (a replay).
+   * - Anything else is `failed` and changes nothing: a missing source with no destination, a
+   *   link or a directory at either end, a path that fails the layout walk
+   *   (`memory-core/src/layout-walk.ts`, the one walk), a rename the system refuses, an absolute
+   *   `helper_rel` or one with an empty, `.` or `..` part. Never throws for a file, never blocks a
+   *   write, never copies: one rename or nothing.
+   */
+  placeOriginal(input: {
+    readonly item_id: string;
+    readonly helper_rel: string;
+  }): Promise<'placed' | 'not_wanted' | 'failed'>;
 
   // One write transaction entered by these typed methods (Plan 3.2, R8, freeze review A,
   // L0 Amendments 4, 5 & 7). See `UpsertItemInput` for the edit-write, parts-only, and
@@ -343,6 +367,16 @@ export interface Store {
    */
   findConversation(accountId: string, externalId: string): Promise<Conversation | null>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
+  /**
+   * Folder membership has its own door (L0 Amendment 38). In one write: every named item of that
+   * account and part that the store holds gains the folder, and the pair is stamped with
+   * `listing`; a named item the store does not hold is skipped. When `last` is true, the folder
+   * is taken from every item of the account whose stamp for it is not `listing`, by one set
+   * statement that reads no list; a write with `last` false removes nothing. Levels are worked
+   * out again as for any change of an item's folders. A folder the store does not hold, or more
+   * than `PUSH_BATCH_MAX_ITEMS` ids, is refused with a `RangeError` and nothing is written.
+   */
+  applyFolderMembers(input: ApplyFolderMembersInput): Promise<ApplyFolderMembersResult>;
   upsertPerson(input: UpsertPersonInput): Promise<Person>;
   /**
    * Identities and people (L0 Amendment 25):
