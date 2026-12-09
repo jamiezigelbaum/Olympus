@@ -107,7 +107,115 @@ export function readJudgeReply(
   text: string,
   expected: ReadonlySet<number>,
 ): ReadonlyMap<number, JudgeReplyVerdict> {
-  void text;
-  void expected;
-  throw new Error('readJudgeReply: body not built yet (Amendment 52, Neon job on lane/l0)');
+  const verdicts = new Map<number, JudgeReplyVerdict>();
+  const record = parseStrictJsonObject(text);
+  if (!record || !Array.isArray(record.verdicts)) return verdicts;
+
+  const seen = new Set<number>();
+  const repeated = new Set<number>();
+
+  for (const entry of record.verdicts) {
+    if (!isRecord(entry)) continue;
+    const i = entry.i;
+    if (typeof i !== 'number' || !Number.isInteger(i) || !expected.has(i)) continue;
+    if (seen.has(i)) {
+      repeated.add(i);
+      continue;
+    }
+    seen.add(i);
+
+    const tier = entry.tier;
+    if (!isJudgeTierWord(tier)) continue;
+    const rawLevel = JUDGE_TIER_WORDS[tier];
+
+    if (typeof entry.category !== 'string') continue;
+    const category = resolveJudgeCategory(entry.category, rawLevel);
+    if (!category) continue;
+
+    if (!isUnitConfidence(entry.confidence)) continue;
+
+    let ownRecord: boolean;
+    let secureKind: JudgeSecureKind;
+    if (
+      rawLevel === LEVEL_SECURE &&
+      entry.ownRecord === undefined &&
+      entry.secureKind === undefined
+    ) {
+      ownRecord = false;
+      secureKind = 'other';
+    } else if (typeof entry.ownRecord === 'boolean' && isJudgeSecureKind(entry.secureKind)) {
+      ownRecord = entry.ownRecord;
+      secureKind = entry.secureKind;
+    } else {
+      continue;
+    }
+
+    if (rawLevel === LEVEL_PRIVATE && !ownRecord && secureKind !== 'none') continue;
+
+    const level = recordRequiresSecure(ownRecord, secureKind) ? LEVEL_SECURE : rawLevel;
+    verdicts.set(i, { index: i, level, category, confidence: entry.confidence });
+  }
+
+  for (const i of repeated) verdicts.delete(i);
+  return verdicts;
+}
+
+const JUDGE_CATEGORY_SET: ReadonlySet<string> = new Set(JUDGE_CATEGORIES);
+const JUDGE_SECURE_KIND_SET: ReadonlySet<string> = new Set(JUDGE_SECURE_KINDS);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseStrictJsonObject(text: string): Record<string, unknown> | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripCodeFences(text.trim()));
+  } catch {
+    return undefined;
+  }
+  return isRecord(parsed) ? parsed : undefined;
+}
+
+function stripCodeFences(text: string): string {
+  if (!text.startsWith('```')) return text;
+  const withoutOpen = text.replace(/^```[a-zA-Z]*\s*\n?/, '');
+  return withoutOpen.replace(/\n?```\s*$/, '').trim();
+}
+
+function isUnitConfidence(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+function isJudgeTierWord(value: unknown): value is JudgeTierWord {
+  return typeof value === 'string' && Object.hasOwn(JUDGE_TIER_WORDS, value);
+}
+
+function isJudgeCategory(value: string): value is JudgeCategory {
+  return JUDGE_CATEGORY_SET.has(value);
+}
+
+function isJudgeSecureKind(value: unknown): value is JudgeSecureKind {
+  return typeof value === 'string' && JUDGE_SECURE_KIND_SET.has(value);
+}
+
+function resolveJudgeCategory(
+  raw: string,
+  level: typeof LEVEL_PRIVATE | typeof LEVEL_SECURE,
+): JudgeCategory | undefined {
+  if (isJudgeCategory(raw)) return raw;
+  if (level !== LEVEL_SECURE) return undefined;
+  const key = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (isJudgeCategory(key)) return key;
+  if (Object.hasOwn(JUDGE_CATEGORY_SYNONYMS, key)) {
+    return JUDGE_CATEGORY_SYNONYMS[key] ?? 'other';
+  }
+  return 'other';
+}
+
+function recordRequiresSecure(ownRecord: boolean, secureKind: JudgeSecureKind): boolean {
+  return ownRecord && secureKind !== 'none';
 }
