@@ -1,7 +1,10 @@
 // Shared loopback-only HTTP transport for Olympus /v1 (Plan 11.8, R27).
 import type { LimitName, Limits, ResolvedLimitEntry } from '@olympus/memory-core';
 import {
-  ENGINE_V1_ROUTES, type ApiErrorCode, type ApiErrorResponse, type StatusResponse,
+  ENGINE_V1_ROUTES,
+  type ApiErrorCode,
+  type ApiErrorResponse,
+  type StatusResponse,
 } from '../../engine/api-types.ts';
 import type { OpenClawTransportOptions } from './types.ts';
 
@@ -10,15 +13,28 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const DIGITS_ONLY_RE = /^[0-9]+$/;
 
 const REQUIRED_SURFACE_LIMITS: readonly LimitName[] = [
-  'SURFACE_WAIT_BUDGET_MS', 'MODEL_CONNECT_TIMEOUT_MS', 'ASYNC_CALL_TTL_MS',
-  'OPENCLAW_APPROVAL_CARD_WAIT_MS', 'LIST_DEFAULT_LIMIT', 'LIST_MAX_LIMIT', 'READ_MAX_ITEMS',
-  'READ_DEFAULT_WINDOW_MESSAGES', 'READ_MAX_WINDOW_MESSAGES', 'SEARCH_DEFAULT_LIMIT',
+  'SURFACE_WAIT_BUDGET_MS',
+  'MODEL_CONNECT_TIMEOUT_MS',
+  'ASYNC_CALL_TTL_MS',
+  'OPENCLAW_APPROVAL_CARD_WAIT_MS',
+  'LIST_DEFAULT_LIMIT',
+  'LIST_MAX_LIMIT',
+  'READ_MAX_ITEMS',
+  'READ_DEFAULT_WINDOW_MESSAGES',
+  'READ_MAX_WINDOW_MESSAGES',
+  'SEARCH_DEFAULT_LIMIT',
   'SEARCH_MAX_LIMIT',
 ];
 
 const UNAVAILABLE_CODES = new Set([
-  'ECONNREFUSED', 'ECONNRESET', 'ENOENT', 'ENOTFOUND', 'EHOSTUNREACH', 'EPIPE',
-  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOENT',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
 ]);
 
 export const ENGINE_UNAVAILABLE_MESSAGE =
@@ -27,7 +43,6 @@ export const ENGINE_UNAVAILABLE_MESSAGE =
 
 export class EngineUnavailableError extends Error {
   readonly code = 'engine_unavailable' as const;
-
   constructor(message = ENGINE_UNAVAILABLE_MESSAGE) {
     super(message);
     this.name = 'EngineUnavailableError';
@@ -70,14 +85,13 @@ export function assertLoopbackBaseUrl(rawUrl: string): string {
     throw new EngineApiError({
       code: 'forbidden',
       status: 400,
-      message: 'Olympus engine baseUrl must be a valid loopback HTTP URL.',
+      message: 'Olympus engine baseUrl must be a loopback HTTP URL.',
     });
   }
-  const host = parsed.hostname.toLowerCase();
   const rootPathOnly = parsed.pathname === '/' || parsed.pathname === '';
   if (
     parsed.protocol !== 'http:' ||
-    !LOOPBACK_HOSTS.has(host) ||
+    !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) ||
     parsed.username.length > 0 ||
     parsed.password.length > 0 ||
     parsed.search.length > 0 ||
@@ -95,8 +109,7 @@ export function assertLoopbackBaseUrl(rawUrl: string): string {
 
 export function resolveLoopbackBaseUrl(explicit?: string): string {
   if (explicit !== undefined) return assertLoopbackBaseUrl(explicit.trim());
-  const envPort = process.env.OLYMPUS_PORT?.trim();
-  const port = envPort && envPort.length > 0 ? envPort : DEFAULT_ENGINE_PORT;
+  const port = process.env.OLYMPUS_PORT?.trim() || DEFAULT_ENGINE_PORT;
   if (!DIGITS_ONLY_RE.test(port)) {
     throw new EngineApiError({
       code: 'forbidden',
@@ -117,7 +130,6 @@ export function limitsFromStatusEntries(entries: readonly ResolvedLimitEntry[]):
     if (
       !entry ||
       typeof entry.name !== 'string' ||
-      typeof entry.value !== 'number' ||
       !Number.isInteger(entry.value) ||
       entry.value < 0
     ) {
@@ -164,10 +176,10 @@ export async function transportJson<T>(
 
   const signals: AbortSignal[] = [];
   if (signal) signals.push(signal);
-  if (transport.timeoutMs !== undefined && transport.timeoutMs > 0) {
+  if (transport.timeoutMs && transport.timeoutMs > 0) {
     signals.push(AbortSignal.timeout(transport.timeoutMs));
   }
-  const combinedSignal =
+  const combined =
     signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 
   let response: Response;
@@ -177,7 +189,7 @@ export async function transportJson<T>(
       headers,
       redirect: 'manual',
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      ...(combinedSignal ? { signal: combinedSignal } : {}),
+      ...(combined ? { signal: combined } : {}),
     });
   } catch (err) {
     if (signal?.aborted) throw err;
@@ -224,15 +236,42 @@ export async function transportJson<T>(
   return parsed as T;
 }
 
+export function resolveTransportOptions(
+  options: OpenClawTransportOptions,
+  pluginConfig: unknown,
+): OpenClawTransportOptions {
+  const cfg =
+    pluginConfig && typeof pluginConfig === 'object' && !Array.isArray(pluginConfig)
+      ? (pluginConfig as Record<string, unknown>)
+      : {};
+  const cfgBase = typeof cfg.baseUrl === 'string' ? cfg.baseUrl.trim() || undefined : undefined;
+  const cfgPort =
+    typeof cfg.port === 'number' || typeof cfg.port === 'string' ? cfg.port : undefined;
+  const cfgToken =
+    typeof cfg.bearerToken === 'string' ? cfg.bearerToken.trim() || undefined : undefined;
+  const baseUrl =
+    options.baseUrl ??
+    cfgBase ??
+    (cfgPort !== undefined ? `http://127.0.0.1:${String(cfgPort)}` : undefined);
+  const bearerToken = options.bearerToken ?? cfgToken;
+  return {
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    ...(bearerToken !== undefined ? { bearerToken } : {}),
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  };
+}
+
 /** Fetches GET /v1/status over the loopback-only transport (used to bootstrap Limits). */
 export function fetchEngineStatus(
   options: OpenClawTransportOptions = {},
   signal?: AbortSignal,
 ): Promise<StatusResponse> {
-  const baseUrl = resolveLoopbackBaseUrl(options.baseUrl);
-  const fetchFn = options.fetchImpl ?? globalThis.fetch;
   return transportJson<StatusResponse>(
-    { baseUrl, fetchFn, bearerToken: options.bearerToken },
+    {
+      baseUrl: resolveLoopbackBaseUrl(options.baseUrl),
+      fetchFn: options.fetchImpl ?? globalThis.fetch,
+      bearerToken: options.bearerToken,
+    },
     'GET',
     ENGINE_V1_ROUTES.status,
     undefined,

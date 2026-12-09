@@ -1,40 +1,60 @@
-// OpenClaw plugin entry for Olympus 2.0 (Plan 5, 6, R18, R27, R36, M0 tests 3 & 6).
-// Zero top-level await; builds tool table from StatusResponse.limits; before_tool_call prepares
-// and checks pending approvals without running engine operations; execute runs the final
-// host-approved call through SurfaceClient with factory-bound host facts.
+// OpenClaw plugin entry for Olympus 2.0 (Plan 5, 6, R18, R27, R36, M0 tests 3 & 6, A13).
+// Zero top-level await; builds tool table from StatusResponse.limits; before_tool_call asks
+// the engine via checkApproval and carries only approval ids; execute awaits any in-flight
+// decision by host tool-call id and calls SurfaceClient directly.
 
 import type {
-  AnswerInput, ApprovalPromptRef, Limits, ListInput, ReadInput, SearchInput, SearchResult,
-  SurfaceApprovalDecisionResult, TurnFacts,
+  AnswerInput,
+  ApprovalPromptRef,
+  Limits,
+  ListInput,
+  ReadInput,
+  SearchInput,
+  SearchResult,
+  SurfaceApprovalCheck,
+  TurnFacts,
+  VerbOutcome,
 } from '@olympus/memory-core';
 import type { EngineReadResult, ManageOperation, StatusResponse } from '../../engine/api-types.ts';
 import { createToolTable, type OlympusToolDefinition, type OlympusToolName } from '../tools.ts';
 import {
-  asRecord, extractApproval, isOwnerApprovalResolution, matchServerApproval, requestKey,
-} from './approvals.ts';
-import {
-  ENGINE_UNAVAILABLE_MESSAGE, EngineApiError, EngineUnavailableError, createOpenClawClient,
-  fetchEngineStatus, limitsFromStatusEntries, stripDirectSendHandoff, waitForVerbOutcome,
+  ENGINE_UNAVAILABLE_MESSAGE,
+  EngineApiError,
+  EngineUnavailableError,
+  createOpenClawClient,
+  fetchEngineStatus,
+  limitsFromStatusEntries,
+  resolveTransportOptions,
+  stripDirectSendHandoff,
+  waitForVerbOutcome,
   type OpenClawSurfaceClient,
 } from './client.ts';
 import { executeDirectSend } from './direct-send.ts';
-import { extractTurnFacts, isPrivateModelAgent, sanitizeTurnFacts } from './host-facts.ts';
+import {
+  extractTurnFacts,
+  isPrivateModelAgent,
+  mergeFactoryContext,
+  sanitizeTurnFacts,
+} from './host-facts.ts';
 import type {
-  OpenClawBeforeToolCallEvent, OpenClawBeforeToolCallResult, OpenClawCronService,
-  OpenClawGatewayServiceContext, OpenClawPluginApi, OpenClawPluginOptions, OpenClawToolContext,
+  OpenClawBeforeToolCallEvent,
+  OpenClawBeforeToolCallResult,
+  OpenClawCronService,
+  OpenClawGatewayServiceContext,
+  OpenClawPluginApi,
+  OpenClawPluginHostApi,
+  OpenClawPluginOptions,
+  OpenClawToolContext,
   OpenClawToolResult,
 } from './types.ts';
 
 const OLYMPUS_TOOL_NAMES: readonly OlympusToolName[] = [
-  'olympus_list', 'olympus_read', 'olympus_search', 'olympus_answer', 'olympus_manage',
+  'olympus_list',
+  'olympus_read',
+  'olympus_search',
+  'olympus_answer',
+  'olympus_manage',
 ];
-const APPROVAL_ELIGIBLE = new Set<OlympusToolName>([
-  'olympus_read', 'olympus_answer', 'olympus_manage',
-]);
-
-type CallGateState =
-  | { readonly kind: 'approved'; readonly decisionPromise: Promise<SurfaceApprovalDecisionResult> }
-  | { readonly kind: 'blocked'; readonly reason: string };
 
 interface SurfaceRuntime {
   readonly limits: Limits;
@@ -42,15 +62,10 @@ interface SurfaceRuntime {
   readonly toolsByName: ReadonlyMap<OlympusToolName, OlympusToolDefinition>;
 }
 
-function gateKeyFor(
-  toolCallId: string | undefined,
-  toolName: OlympusToolName,
-  params: unknown,
-): string {
-  return toolCallId && toolCallId.trim().length > 0
-    ? `id:${toolCallId}`
-    : `sig:${requestKey(toolName, params)}`;
-}
+const asRecord = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
 
 const textResult = (text: string, details?: unknown, isError?: boolean): OpenClawToolResult => ({
   content: [{ type: 'text', text }],
@@ -58,23 +73,30 @@ const textResult = (text: string, details?: unknown, isError?: boolean): OpenCla
   ...(isError ? { isError: true } : {}),
 });
 
-function mergeFactoryContext(
-  hookCtx: OpenClawToolContext | undefined,
-  factoryContexts: ReadonlyMap<string, OpenClawToolContext>,
-): OpenClawToolContext | undefined {
-  const byKey = hookCtx?.sessionKey ? factoryContexts.get(`key:${hookCtx.sessionKey}`) : undefined;
-  const byId = hookCtx?.sessionId ? factoryContexts.get(`id:${hookCtx.sessionId}`) : undefined;
-  const factoryCtx = byKey ?? byId;
-  if (!factoryCtx) return hookCtx;
-  if (!hookCtx) return factoryCtx;
-  return {
-    ...factoryCtx,
-    ...hookCtx,
-    senderIsOwner: hookCtx.senderIsOwner ?? factoryCtx.senderIsOwner,
-    requester: hookCtx.requester ?? factoryCtx.requester,
-    inputProvenance: hookCtx.inputProvenance ?? factoryCtx.inputProvenance,
-    trigger: hookCtx.trigger ?? factoryCtx.trigger,
-  };
+function extractApproval(value: unknown): ApprovalPromptRef | undefined {
+  const c = asRecord(asRecord(value).approval_required);
+  return typeof c.approval_id === 'string' &&
+    typeof c.approval_url === 'string' &&
+    typeof c.expires_at === 'number' &&
+    typeof c.summary === 'string'
+    ? (c as unknown as ApprovalPromptRef)
+    : undefined;
+}
+
+function buildApprovalCheck(
+  toolName: string,
+  params: unknown,
+): SurfaceApprovalCheck<ManageOperation> | undefined {
+  const args = asRecord(params);
+  if (toolName === 'olympus_read') return { verb: 'read', input: args as unknown as ReadInput };
+  if (toolName === 'olympus_answer') {
+    return { verb: 'answer', input: args as unknown as AnswerInput };
+  }
+  if (toolName === 'olympus_manage') {
+    const { call_id: _ignored, ...operation } = args;
+    return { verb: 'manage', operation: operation as unknown as ManageOperation };
+  }
+  return undefined;
 }
 
 function formatSearchResult(result: SearchResult): OpenClawToolResult {
@@ -101,46 +123,64 @@ function formatError(err: unknown): OpenClawToolResult {
   throw err;
 }
 
+function executeViaClient(
+  rt: SurfaceRuntime,
+  toolName: OlympusToolName,
+  params: unknown,
+  turn: TurnFacts,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const args = asRecord(params);
+  const cleanTurn = sanitizeTurnFacts(turn);
+  const withCallId = <T>(cid?: string): T =>
+    ({ ...args, ...(cid ? { call_id: cid } : {}) }) as unknown as T;
+
+  return waitForVerbOutcome<unknown>(
+    (cid): Promise<VerbOutcome<unknown>> => {
+      switch (toolName) {
+        case 'olympus_list':
+          return rt.client.list(withCallId<ListInput>(cid), cleanTurn, signal);
+        case 'olympus_read':
+          return rt.client.read(withCallId<ReadInput>(cid), cleanTurn, signal);
+        case 'olympus_search':
+          return rt.client.search(withCallId<SearchInput>(cid), cleanTurn, signal);
+        case 'olympus_answer':
+          return rt.client.answer(withCallId<AnswerInput>(cid), cleanTurn, signal);
+        case 'olympus_manage': {
+          const { call_id: initialCallId, ...operation } = args;
+          const callId = cid ?? (typeof initialCallId === 'string' ? initialCallId : undefined);
+          return rt.client.manage(
+            operation as unknown as ManageOperation,
+            cleanTurn,
+            callId,
+            signal,
+          );
+        }
+      }
+    },
+    { maxWaitMs: rt.limits.ASYNC_CALL_TTL_MS, signal },
+  );
+}
+
 export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
   return {
     id: 'olympus',
     name: 'Olympus',
     description: 'Thin OpenClaw surface client for the local Olympus 2.0 engine.',
 
-    register(api: OpenClawPluginApi): void {
-      const cfg = asRecord(api.pluginConfig);
-      const cfgBase =
-        typeof cfg.baseUrl === 'string' && cfg.baseUrl.trim() ? cfg.baseUrl.trim() : undefined;
-      const cfgPort =
-        typeof cfg.port === 'number' || typeof cfg.port === 'string' ? cfg.port : undefined;
-      const cfgToken =
-        typeof cfg.bearerToken === 'string' && cfg.bearerToken.trim()
-          ? cfg.bearerToken.trim()
-          : undefined;
+    register(hostApi: OpenClawPluginHostApi): void {
+      const api = hostApi as OpenClawPluginApi;
+      const transportOpts = resolveTransportOptions(options, api.pluginConfig);
 
-      const baseUrl =
-        options.baseUrl ??
-        cfgBase ??
-        (cfgPort !== undefined ? `http://127.0.0.1:${String(cfgPort)}` : undefined);
-      const bearerToken = options.bearerToken ?? cfgToken;
-      const transportOpts = {
-        ...(baseUrl !== undefined ? { baseUrl } : {}),
-        ...(bearerToken !== undefined ? { bearerToken } : {}),
-        ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
-      };
-
-      const buildRuntimeFromStatus = (status: StatusResponse): SurfaceRuntime => {
+      const buildRuntime = (status: StatusResponse): SurfaceRuntime => {
         const limits = limitsFromStatusEntries(status.limits);
         const client = createOpenClawClient({ ...transportOpts, limits });
         const table = createToolTable({ limits: status.limits, registry: options.registry });
-        const toolsByName = new Map<OlympusToolName, OlympusToolDefinition>(
-          table.map((entry) => [entry.name, entry]),
-        );
-        return { limits, client, toolsByName };
+        return { limits, client, toolsByName: new Map(table.map((entry) => [entry.name, entry])) };
       };
 
       let runtime: SurfaceRuntime | undefined = options.initialStatus
-        ? buildRuntimeFromStatus(options.initialStatus)
+        ? buildRuntime(options.initialStatus)
         : undefined;
       let bootstrapPromise: Promise<SurfaceRuntime> | undefined;
 
@@ -149,7 +189,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
         if (!bootstrapPromise) {
           bootstrapPromise = fetchEngineStatus(transportOpts, signal)
             .then((status) => {
-              runtime = buildRuntimeFromStatus(status);
+              runtime = buildRuntime(status);
               return runtime;
             })
             .finally(() => {
@@ -162,8 +202,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
       let hostCron: OpenClawCronService | undefined;
       const getCron = (): OpenClawCronService | undefined => options.getCron?.() ?? hostCron;
       const factoryContexts = new Map<string, OpenClawToolContext>();
-      const pendingApprovals = new Map<string, ApprovalPromptRef>();
-      const callGates = new Map<string, CallGateState>();
+      const pendingDecisions = new Map<string, Promise<void>>();
 
       api.registerService?.({
         id: 'olympus-gateway-service',
@@ -191,72 +230,13 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
         void ensureRuntime().catch(() => undefined);
       });
 
-      function executeViaClient(
-        rt: SurfaceRuntime,
-        toolName: OlympusToolName,
-        params: unknown,
-        turn: TurnFacts,
-        signal?: AbortSignal,
-      ): Promise<unknown> {
-        const args = asRecord(params);
-        const cleanTurn = sanitizeTurnFacts(turn);
-        const waitOpts = {
-          maxWaitMs: rt.limits.ASYNC_CALL_TTL_MS,
-          signal,
-          pollDelayMs: options.pollDelayMs,
-        };
-        const withCallId = <T>(cid?: string): T =>
-          ({ ...args, ...(cid ? { call_id: cid } : {}) }) as unknown as T;
-
-        if (toolName === 'olympus_list') {
-          return waitForVerbOutcome(
-            (cid) => rt.client.list(withCallId<ListInput>(cid), cleanTurn, signal),
-            waitOpts,
-          );
-        }
-        if (toolName === 'olympus_read') {
-          const readArgs = args as unknown as ReadInput;
-          return waitForVerbOutcome((cid) => {
-            const input = withCallId<ReadInput>(cid);
-            return readArgs.send_to_owner === true
-              ? rt.client.readWithHandoff(input, cleanTurn, signal)
-              : rt.client.read(input, cleanTurn, signal);
-          }, waitOpts);
-        }
-        if (toolName === 'olympus_search') {
-          return waitForVerbOutcome(
-            (cid) => rt.client.search(withCallId<SearchInput>(cid), cleanTurn, signal),
-            waitOpts,
-          );
-        }
-        if (toolName === 'olympus_answer') {
-          return waitForVerbOutcome(
-            (cid) => rt.client.answer(withCallId<AnswerInput>(cid), cleanTurn, signal),
-            waitOpts,
-          );
-        }
-        const { call_id: initialCallId, ...operation } = args;
-        return waitForVerbOutcome(
-          (cid) =>
-            rt.client.manage(
-              operation as unknown as ManageOperation,
-              cleanTurn,
-              cid ?? (typeof initialCallId === 'string' ? initialCallId : undefined),
-              signal,
-            ),
-          waitOpts,
-        );
-      }
-
       async function formatDoneResult(
         rt: SurfaceRuntime,
         toolName: OlympusToolName,
-        params: unknown,
         result: unknown,
       ): Promise<OpenClawToolResult> {
         const approval = extractApproval(result);
         if (approval) {
-          pendingApprovals.set(requestKey(toolName, params), approval);
           const urlPart = approval.approval_url ? ` (${approval.approval_url})` : '';
           return textResult(
             `Approval required from the owner before continuing: ${approval.summary}${urlPart}`,
@@ -270,6 +250,10 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
             const delivered = await executeDirectSend(readResult.direct_send_handoff, {
               openClawConfig: api.config,
               sendDurableMessageBatch: options.sendDurableMessageBatch,
+              saveMediaBuffer:
+                options.saveMediaBuffer ??
+                api.runtime?.media?.saveMediaBuffer ??
+                api.runtime?.channel?.media?.saveMediaBuffer,
               acknowledgeDirectSend: (ack) => rt.client.acknowledgeDirectSend(ack),
             });
             return delivered.ok
@@ -279,8 +263,9 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
           const clean = stripDirectSendHandoff(readResult);
           return textResult(JSON.stringify(clean), clean);
         }
-        if (toolName === 'olympus_search') return formatSearchResult(result as SearchResult);
-        return textResult(JSON.stringify(result), result);
+        return toolName === 'olympus_search'
+          ? formatSearchResult(result as SearchResult)
+          : textResult(JSON.stringify(result), result);
       }
 
       attachHook(
@@ -290,83 +275,66 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
           rawCtx?: unknown,
         ): Promise<OpenClawBeforeToolCallResult | undefined> => {
           const ev = asRecord(rawEvent) as OpenClawBeforeToolCallEvent;
-          const rawName =
+          const toolName =
             typeof ev.toolName === 'string'
               ? ev.toolName
               : typeof ev.name === 'string'
                 ? ev.name
                 : '';
-          if (!(OLYMPUS_TOOL_NAMES as readonly string[]).includes(rawName)) return undefined;
-          const toolName = rawName as OlympusToolName;
-          if (!APPROVAL_ELIGIBLE.has(toolName)) return undefined;
+          const check = buildApprovalCheck(toolName, ev.params);
+          const toolCallId =
+            typeof ev.toolCallId === 'string' ? ev.toolCallId.trim() || undefined : undefined;
+          if (!check || !toolCallId) return undefined;
 
           const effectiveCtx = mergeFactoryContext(
             rawCtx as OpenClawToolContext | undefined,
             factoryContexts,
           );
           const turn = await extractTurnFacts(effectiveCtx, getCron());
-          if (!turn.sender_is_owner && !turn.scheduled_job) return undefined;
 
           let rt: SurfaceRuntime;
+          let approval: ApprovalPromptRef | null;
           try {
             rt = await ensureRuntime();
+            approval = await rt.client.checkApproval(check, turn);
           } catch {
             return undefined;
           }
-
-          const nowMs = Date.now();
-          const reqKey = requestKey(toolName, ev.params);
-          let approval = pendingApprovals.get(reqKey);
-          if (approval && approval.expires_at <= nowMs) {
-            pendingApprovals.delete(reqKey);
-            approval = undefined;
-          }
-          if (!approval) {
-            try {
-              const listed = await rt.client.listApprovals();
-              approval = matchServerApproval(toolName, ev.params, listed.approvals, nowMs);
-            } catch {
-              approval = undefined;
-            }
-          }
           if (!approval) return undefined;
-
-          const gateKey = gateKeyFor(ev.toolCallId, toolName, ev.params);
-          callGates.set(gateKey, { kind: 'blocked', reason: 'Waiting for owner approval.' });
 
           const modelLine = isPrivateModelAgent(api.config, options.verifySecureModelSlots)
             ? 'This agent is running on a private model.'
             : 'This agent is running on a secure model.';
-          const approvalRef = approval;
 
           return {
             requireApproval: {
               title: 'Olympus approval required',
               description:
-                `${approvalRef.summary}\n\n${modelLine} Approve once to allow this call, ` +
+                `${approval.summary}\n\n${modelLine} Approve once to allow this call, ` +
                 'or deny to block it. If unanswered or denied, it stays under Needs you.',
               severity: 'warning',
               timeoutMs: rt.limits.OPENCLAW_APPROVAL_CARD_WAIT_MS,
               allowedDecisions: ['allow-once', 'deny'],
-              onResolution: async (resolution, meta) => {
-                if (resolution === 'allow-once' && isOwnerApprovalResolution(meta)) {
-                  const decisionPromise = rt.client.decideApproval({
-                    approval_id: approvalRef.approval_id,
-                    decision: 'approve',
+              onResolution: (resolution) => {
+                if (resolution !== 'allow-once' && resolution !== 'deny') return;
+                const decision = resolution === 'allow-once' ? 'approve' : 'deny';
+                const promise = rt.client
+                  .decideApproval({
+                    approval_id: approval.approval_id,
+                    decision,
                     channel: 'openclaw',
+                  })
+                  .then(
+                    () => undefined,
+                    () => undefined,
+                  )
+                  .finally(() => {
+                    if (pendingDecisions.get(toolCallId) === promise) {
+                      pendingDecisions.delete(toolCallId);
+                    }
                   });
-                  callGates.set(gateKey, { kind: 'approved', decisionPromise });
-                  const decided = await decisionPromise;
-                  if (decided.status === 'approved') pendingApprovals.delete(reqKey);
-                  return;
-                }
-                const reason =
-                  resolution === 'deny'
-                    ? 'Owner denied approval; the pending request stays under Needs you.'
-                    : resolution === 'allow-once'
-                      ? 'Owner approval could not be verified; call not executed.'
-                      : 'Approval did not complete; the pending request stays under Needs you.';
-                callGates.set(gateKey, { kind: 'blocked', reason });
+                pendingDecisions.set(toolCallId, promise);
+                return promise;
               },
             },
           };
@@ -374,50 +342,40 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
       );
 
       for (const toolName of OLYMPUS_TOOL_NAMES) {
-        api.registerTool((toolContext?: OpenClawToolContext) => {
-          if (toolContext?.sessionKey) {
-            factoryContexts.set(`key:${toolContext.sessionKey}`, toolContext);
-          }
-          if (toolContext?.sessionId) {
-            factoryContexts.set(`id:${toolContext.sessionId}`, toolContext);
-          }
-          const def = runtime?.toolsByName.get(toolName);
-          return {
-            name: toolName,
-            label: toolName,
-            description: def?.description ?? ENGINE_UNAVAILABLE_MESSAGE,
-            parameters: def?.inputSchema ?? { type: 'object', properties: {} },
-            async execute(
-              toolCallId: string,
-              params: unknown,
-              signal?: AbortSignal,
-            ): Promise<OpenClawToolResult> {
-              const gateKey = gateKeyFor(toolCallId, toolName, params);
-              const gate = callGates.get(gateKey);
-              if (gate) callGates.delete(gateKey);
-              try {
-                if (gate?.kind === 'blocked') return textResult(gate.reason, undefined, true);
-                if (gate?.kind === 'approved') {
-                  const decided = await gate.decisionPromise;
-                  if (decided.status !== 'approved') {
-                    const msg = `Approval is ${decided.status}; call not executed.`;
-                    return textResult(msg, undefined, true);
-                  }
+        api.registerTool(
+          (toolContext?: OpenClawToolContext) => {
+            if (toolContext?.sessionKey) {
+              factoryContexts.set(`key:${toolContext.sessionKey}`, toolContext);
+            }
+            if (toolContext?.sessionId) {
+              factoryContexts.set(`id:${toolContext.sessionId}`, toolContext);
+            }
+            const def = runtime?.toolsByName.get(toolName);
+            return {
+              name: toolName,
+              label: toolName,
+              description: def?.description ?? ENGINE_UNAVAILABLE_MESSAGE,
+              parameters: def?.inputSchema ?? { type: 'object', properties: {} },
+              async execute(
+                toolCallId: string,
+                params: unknown,
+                signal?: AbortSignal,
+              ): Promise<OpenClawToolResult> {
+                const pending = toolCallId ? pendingDecisions.get(toolCallId) : undefined;
+                if (pending) await pending;
+                try {
+                  const rt = await ensureRuntime(signal);
+                  const turn = await extractTurnFacts(toolContext, getCron());
+                  const outcome = await executeViaClient(rt, toolName, params, turn, signal);
+                  return await formatDoneResult(rt, toolName, outcome);
+                } catch (err) {
+                  return formatError(err);
                 }
-                const rt = await ensureRuntime(signal);
-                const turn = await extractTurnFacts(toolContext, getCron());
-                const outcome = await executeViaClient(rt, toolName, params, turn, signal);
-                return await formatDoneResult(rt, toolName, params, outcome);
-              } catch (err) {
-                if (err instanceof EngineApiError && err.code === 'approval_required') {
-                  const approval = extractApproval(err.detail);
-                  if (approval) pendingApprovals.set(requestKey(toolName, params), approval);
-                }
-                return formatError(err);
-              }
-            },
-          };
-        });
+              },
+            };
+          },
+          { name: toolName },
+        );
       }
     },
   };

@@ -1,31 +1,42 @@
 // Host-side durable direct send for OpenClaw (Plan 6, R18, P8, P11).
-// Posts strictly to handoff.owner_target — never deliveryContext.to or tool args.
-// Uses OpenClaw ReplyPayload (mediaUrl references, never inline attachments), validates before
-// sending, reconciles per-part payloadOutcomes, and reports engine acknowledgement failures.
+// Posts strictly to handoff.owner_target through channel-outbound, stores attachments in
+// OpenClaw's media store so the delivery queue owns file lifetime, and maps every SDK outcome
+// through one exhaustive switch.
 
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename } from 'node:path';
 import type {
-  DirectSendAttachment, DirectSendHandoff, DirectSendReceipt, SurfaceDeliveryAckInput,
+  DirectSendHandoff,
+  DirectSendReceipt,
+  SurfaceDeliveryAckInput,
 } from '@olympus/memory-core';
-import type {
-  DurableSendPayloadOutcome, DurableSendResult, ReplyPayload,
-} from 'openclaw/plugin-sdk/channel-outbound';
-import type { OpenClawDurableSend } from './types.ts';
+import type { DurableMessageBatchSendResult } from 'openclaw/plugin-sdk/channel-outbound';
+import type { ReplyPayload } from 'openclaw/plugin-sdk/reply-payload';
+import type { OpenClawDurableSend, OpenClawSaveMediaBuffer } from './types.ts';
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/u;
 const CHANNEL_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const SAFE_FILENAME_RE = /[^A-Za-z0-9._-]/g;
 
-const ALLOWED_REPLY_PAYLOAD_KEYS = new Set([
-  'text', 'mediaUrl', 'mediaUrls', 'replyToId', 'replyToTag', 'replyToCurrent',
-  'audioAsVoice', 'isError', 'isReasoning', 'isCompactionNotice', 'channelData',
-]);
-
 export interface ParsedOwnerTarget {
   readonly channel: string;
   readonly to: string;
+}
+
+export type MappedDeliveryOutcome =
+  | { readonly status: 'sent'; readonly partsSent: number }
+  | { readonly status: 'failed'; readonly partsSent: number; readonly reason: string };
+
+export type DirectSendExecutionResult =
+  | { readonly ok: true; readonly receipt: DirectSendReceipt }
+  | { readonly ok: false; readonly error: string };
+
+export interface DirectSendDeps {
+  readonly openClawConfig: unknown;
+  readonly sendDurableMessageBatch?: OpenClawDurableSend;
+  readonly saveMediaBuffer?: OpenClawSaveMediaBuffer;
+  readonly acknowledgeDirectSend: (
+    input: SurfaceDeliveryAckInput,
+  ) => Promise<{ readonly acknowledged: true }>;
 }
 
 export function parseOwnerTarget(ownerTarget: string): ParsedOwnerTarget {
@@ -42,12 +53,10 @@ export function parseOwnerTarget(ownerTarget: string): ParsedOwnerTarget {
   return { channel, to };
 }
 
-async function loadOpenClawDurableSend(): Promise<OpenClawDurableSend> {
-  const sdk = await import('openclaw/plugin-sdk/channel-outbound');
-  if (typeof sdk.sendDurableMessageBatch !== 'function') {
-    throw new Error('OpenClaw durable outbound SDK unavailable.');
-  }
-  return sdk.sendDurableMessageBatch;
+function formatHostError(error: unknown, fallback: string): string {
+  if (typeof error === 'string' && error.trim().length > 0) return error.trim();
+  if (error instanceof Error && error.message.trim().length > 0) return error.message.trim();
+  return fallback;
 }
 
 function sanitizeAttachmentName(filename: string): string {
@@ -56,119 +65,95 @@ function sanitizeAttachmentName(filename: string): string {
   return safe.toLowerCase().endsWith('.txt') ? safe : `${safe}.txt`;
 }
 
-async function materializeTextAttachment(
-  attachment: DirectSendAttachment,
-): Promise<{ readonly mediaUrl: string; readonly cleanup: () => Promise<void> }> {
-  const dir = await mkdtemp(join(tmpdir(), 'olympus-direct-send-'));
-  const filePath = join(dir, sanitizeAttachmentName(attachment.filename));
-  const mode = 0o600; // number-ok: POSIX owner-only file mode
-  await writeFile(filePath, attachment.content, { encoding: 'utf8', mode });
-  return {
-    mediaUrl: filePath,
-    cleanup: () => rm(dir, { recursive: true, force: true }),
-  };
-}
-
-/** Validates OpenClaw ReplyPayload shapes strictly before invoking channel-outbound. */
-export function validateReplyPayloads(
-  payloads: readonly ReplyPayload[],
-  mode: DirectSendHandoff['mode'],
-): string | null {
-  if (!Array.isArray(payloads) || payloads.length === 0) return 'empty_direct_send_payload';
-  let hasMediaRef = false;
-  for (const payload of payloads) {
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      return 'invalid_reply_payload';
+function countSentPayloads(outcome: DurableMessageBatchSendResult, expectedCount: number): number {
+  const sent = new Set<number>();
+  for (const item of outcome.payloadOutcomes ?? []) {
+    if (
+      item?.status === 'sent' &&
+      Number.isInteger(item.index) &&
+      item.index >= 0 &&
+      item.index < expectedCount
+    ) {
+      sent.add(item.index);
     }
-    for (const key of Object.keys(payload as Record<string, unknown>)) {
-      if (!ALLOWED_REPLY_PAYLOAD_KEYS.has(key)) return 'invalid_reply_payload_field';
-    }
-    const hasText = typeof payload.text === 'string' && payload.text.length > 0;
-    const validMediaUrl =
-      typeof payload.mediaUrl === 'string' &&
-      payload.mediaUrl.length > 0 &&
-      !CONTROL_CHARS_RE.test(payload.mediaUrl);
-    if (payload.mediaUrl !== undefined && !validMediaUrl) return 'invalid_media_url';
-    let validMediaUrls = false;
-    if (payload.mediaUrls !== undefined) {
-      if (!Array.isArray(payload.mediaUrls) || payload.mediaUrls.length === 0) {
-        return 'invalid_media_urls';
-      }
-      for (const entry of payload.mediaUrls) {
-        if (typeof entry !== 'string' || entry.length === 0 || CONTROL_CHARS_RE.test(entry)) {
-          return 'invalid_media_urls';
-        }
-      }
-      validMediaUrls = true;
-    }
-    if (validMediaUrl || validMediaUrls) hasMediaRef = true;
-    if (!hasText && !validMediaUrl && !validMediaUrls) return 'empty_reply_payload';
   }
-  if (mode === 'text_attachment' && !hasMediaRef) return 'missing_attachment_media_ref';
-  return null;
+  return sent.size;
 }
 
-const isDeliveredStatus = (status: string): boolean => status === 'sent' || status === 'delivered';
-
-/** Reconciles every expected part index against its individual payloadOutcome. */
-export function reconcileDurableSend(
+/** Exhaustive mapping from OpenClaw DurableMessageBatchSendResult to engine ack state. */
+export function mapDurableSendOutcome(
   expectedCount: number,
-  outcome: DurableSendResult | undefined,
-): { readonly ok: boolean; readonly deliveredParts: number; readonly errorCode?: string } {
-  if (!outcome || typeof outcome !== 'object') {
-    return { ok: false, deliveredParts: 0, errorCode: 'direct_send_failed' };
-  }
-  const list = outcome.payloadOutcomes;
-  if (!Array.isArray(list) || list.length === 0) {
-    return { ok: false, deliveredParts: 0, errorCode: 'missing_part_outcomes' };
-  }
-
-  const byIndex = new Map<number, DurableSendPayloadOutcome>();
-  for (const item of list) {
-    if (!item || typeof item.index !== 'number' || !Number.isInteger(item.index)) {
-      return { ok: false, deliveredParts: 0, errorCode: 'invalid_part_outcome' };
+  outcome: DurableMessageBatchSendResult,
+): MappedDeliveryOutcome {
+  const partsSent = countSentPayloads(outcome, expectedCount);
+  switch (outcome.status) {
+    case 'sent':
+      if (expectedCount > 0 && partsSent === expectedCount) {
+        return { status: 'sent', partsSent };
+      }
+      return {
+        status: 'failed',
+        partsSent,
+        reason: 'Host reported sent without confirming every payload.',
+      };
+    case 'suppressed':
+      return { status: 'failed', partsSent, reason: outcome.reason };
+    case 'partial_failed':
+      return {
+        status: 'failed',
+        partsSent,
+        reason: formatHostError(outcome.error, 'Host reported partial delivery failure.'),
+      };
+    case 'failed':
+      return {
+        status: 'failed',
+        partsSent,
+        reason: formatHostError(outcome.error, 'Host durable send failed.'),
+      };
+    default: {
+      const unreachable: never = outcome;
+      return {
+        status: 'failed',
+        partsSent,
+        reason: `Unexpected durable send status: ${String(unreachable)}`,
+      };
     }
-    if (item.index >= 0 && item.index < expectedCount) byIndex.set(item.index, item);
   }
-
-  let deliveredParts = 0;
-  let failureCode: string | undefined;
-  for (let i = 0; i < expectedCount; i += 1) {
-    const part = byIndex.get(i);
-    if (!part) {
-      failureCode ??= 'missing_part_outcome';
-    } else if (isDeliveredStatus(part.status)) {
-      deliveredParts += 1;
-    } else {
-      failureCode ??= part.status === 'suppressed' ? 'part_suppressed' : 'part_failed';
-    }
-  }
-
-  if (!isDeliveredStatus(outcome.status)) {
-    return { ok: false, deliveredParts, errorCode: failureCode ?? 'direct_send_failed' };
-  }
-  if (deliveredParts !== expectedCount) {
-    return { ok: false, deliveredParts, errorCode: failureCode ?? 'partial_delivery' };
-  }
-  return { ok: true, deliveredParts };
 }
 
-export type DirectSendExecutionResult =
-  | { readonly ok: true; readonly receipt: DirectSendReceipt }
-  | { readonly ok: false; readonly error: string };
-
-export interface DirectSendDeps {
-  readonly openClawConfig: unknown;
-  readonly sendDurableMessageBatch?: OpenClawDurableSend;
-  readonly acknowledgeDirectSend: (
-    input: SurfaceDeliveryAckInput,
-  ) => Promise<{ readonly acknowledged: true }>;
+async function buildPayloads(
+  handoff: DirectSendHandoff,
+  saveMediaBuffer?: OpenClawSaveMediaBuffer,
+): Promise<ReplyPayload[]> {
+  if (handoff.mode !== 'text_attachment') {
+    return [...handoff.parts]
+      .sort((a, b) => a.index - b.index)
+      .map((part) => ({ text: part.text }));
+  }
+  const att = handoff.attachment;
+  if (!att?.filename.trim() || !att.content) {
+    throw new Error('Required text attachment is missing.');
+  }
+  const save = saveMediaBuffer ?? (await import('openclaw/plugin-sdk/media-store')).saveMediaBuffer;
+  const saved = await save(
+    Buffer.from(att.content, 'utf8'),
+    att.mime_type || 'text/plain',
+    'outbound',
+    undefined,
+    sanitizeAttachmentName(att.filename),
+  );
+  const path =
+    saved && typeof saved === 'object' && 'path' in saved
+      ? (saved as { readonly path?: unknown }).path
+      : undefined;
+  if (typeof path !== 'string' || path.length === 0) {
+    throw new Error('OpenClaw media store did not return a file path.');
+  }
+  const header = handoff.parts[0]?.text;
+  return [{ ...(header ? { text: header } : {}), mediaUrl: path }];
 }
 
-async function sendAckStrict(
-  deps: DirectSendDeps,
-  input: SurfaceDeliveryAckInput,
-): Promise<boolean> {
+async function ackDelivery(deps: DirectSendDeps, input: SurfaceDeliveryAckInput): Promise<boolean> {
   try {
     return (await deps.acknowledgeDirectSend(input))?.acknowledged === true;
   } catch {
@@ -176,135 +161,64 @@ async function sendAckStrict(
   }
 }
 
-async function failWithAck(
-  deps: DirectSendDeps,
-  deliveryId: string,
-  errorCode: string,
-  partsSent: number,
-  message: string,
-): Promise<DirectSendExecutionResult> {
-  const ackOk = await sendAckStrict(deps, {
-    delivery_id: deliveryId,
-    status: 'failed',
-    error: errorCode,
-    parts_sent: partsSent,
-  });
-  return {
-    ok: false,
-    error: ackOk ? message : `${message} Engine delivery acknowledgement also failed.`,
-  };
-}
-
 export async function executeDirectSend(
   handoff: DirectSendHandoff,
   deps: DirectSendDeps,
 ): Promise<DirectSendExecutionResult> {
-  let target: ParsedOwnerTarget;
+  let mapped: MappedDeliveryOutcome;
   try {
-    target = parseOwnerTarget(handoff.owner_target);
-  } catch {
-    return failWithAck(
-      deps,
-      handoff.delivery_id,
-      'invalid_owner_target',
-      0,
-      'Direct send failed: invalid owner target.',
-    );
-  }
-
-  let cleanup: (() => Promise<void>) | undefined;
-  try {
-    let payloads: readonly ReplyPayload[];
-    if (handoff.mode === 'text_attachment') {
-      const att = handoff.attachment;
-      if (!att || typeof att.filename !== 'string' || att.filename.trim().length === 0 ||
-          typeof att.content !== 'string' || att.content.length === 0) {
-        return failWithAck(
-          deps,
-          handoff.delivery_id,
-          'missing_attachment',
-          0,
-          'Direct send failed: required text attachment is missing.',
-        );
-      }
-      const materialized = await materializeTextAttachment(att);
-      cleanup = materialized.cleanup;
-      const header = handoff.parts[0]?.text;
-      const payload: ReplyPayload = {
-        ...(header && header.length > 0 ? { text: header } : {}),
-        mediaUrl: materialized.mediaUrl,
-      };
-      payloads = [payload];
-    } else {
-      payloads = [...handoff.parts]
-        .sort((a, b) => a.index - b.index)
-        .map((part) => ({ text: part.text }));
-    }
-
-    const validationError = validateReplyPayloads(payloads, handoff.mode);
-    if (validationError) {
-      return failWithAck(
-        deps,
-        handoff.delivery_id,
-        validationError,
-        0,
-        `Direct send failed: invalid outbound payload (${validationError}).`,
-      );
-    }
-
-    let outcome: DurableSendResult | undefined;
-    try {
-      const send = deps.sendDurableMessageBatch ?? (await loadOpenClawDurableSend());
-      outcome = await send({
-        cfg: deps.openClawConfig,
-        channel: target.channel,
-        to: target.to,
-        payloads,
-        durability: 'required',
-        bestEffort: false,
-      });
-    } catch {
-      outcome = undefined;
-    }
-
-    const reconciled = reconcileDurableSend(payloads.length, outcome);
-    if (!reconciled.ok) {
-      return failWithAck(
-        deps,
-        handoff.delivery_id,
-        reconciled.errorCode ?? 'direct_send_failed',
-        reconciled.deliveredParts,
-        'Direct send to the owner chat failed before all parts were delivered.',
-      );
-    }
-
-    const ackOk = await sendAckStrict(deps, {
-      delivery_id: handoff.delivery_id,
-      status: 'sent',
-      parts_sent: reconciled.deliveredParts,
+    const target = parseOwnerTarget(handoff.owner_target);
+    const payloads = await buildPayloads(handoff, deps.saveMediaBuffer);
+    const send =
+      deps.sendDurableMessageBatch ??
+      (await import('openclaw/plugin-sdk/channel-outbound')).sendDurableMessageBatch;
+    const outcome = await send({
+      cfg: deps.openClawConfig as Parameters<OpenClawDurableSend>[0]['cfg'],
+      channel: target.channel,
+      to: target.to,
+      payloads,
+      durability: 'required',
+      bestEffort: false,
     });
-    if (!ackOk) {
-      return {
-        ok: false,
-        error: 'Direct send delivered to owner chat, but engine delivery acknowledgement failed.',
-      };
-    }
-
-    return {
-      ok: true,
-      receipt: {
-        sent: true,
-        chars: handoff.receipt.chars,
-        parts: handoff.receipt.parts,
-      },
+    mapped = mapDurableSendOutcome(payloads.length, outcome);
+  } catch (err) {
+    mapped = {
+      status: 'failed',
+      partsSent: 0,
+      reason: formatHostError(err, 'Host durable send failed.'),
     };
-  } finally {
-    if (cleanup) {
-      try {
-        await cleanup();
-      } catch {
-        // Best-effort cleanup of temp file after durable send finishes.
-      }
-    }
   }
+
+  if (mapped.status !== 'sent') {
+    const ackOk = await ackDelivery(deps, {
+      delivery_id: handoff.delivery_id,
+      status: 'failed',
+      error: mapped.reason,
+      parts_sent: mapped.partsSent,
+    });
+    const base =
+      `Direct send to the owner chat was not confirmed (${mapped.reason}). ` +
+      'Do not retry or send this content another way.';
+    return {
+      ok: false,
+      error: ackOk ? base : `${base} Engine delivery acknowledgement also failed.`,
+    };
+  }
+
+  const ackOk = await ackDelivery(deps, {
+    delivery_id: handoff.delivery_id,
+    status: 'sent',
+    parts_sent: mapped.partsSent,
+  });
+  if (!ackOk) {
+    return {
+      ok: false,
+      error: 'Direct send delivered to owner chat, but engine delivery acknowledgement failed.',
+    };
+  }
+
+  return {
+    ok: true,
+    receipt: { sent: true, chars: handoff.receipt.chars, parts: handoff.receipt.parts },
+  };
 }

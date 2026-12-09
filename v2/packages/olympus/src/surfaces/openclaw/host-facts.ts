@@ -31,9 +31,10 @@ function nonEmpty(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function classifySession(
-  ctx: OpenClawToolContext | undefined,
-): { kind: SessionKind; validDirectKey: boolean } {
+function classifySession(ctx: OpenClawToolContext | undefined): {
+  kind: SessionKind;
+  validDirectKey: boolean;
+} {
   if (!ctx) return { kind: 'owner_dm', validDirectKey: false };
 
   const chatType = (nonEmpty(ctx.chatType) ?? nonEmpty(ctx.conversationType))?.toLowerCase();
@@ -94,7 +95,7 @@ export async function resolveScheduledJob(
 
   const job = jobs.find((entry) => entry?.id === jobId || entry?.jobId === jobId);
   const rawMessage = job?.payload?.message;
-  if (typeof rawMessage !== 'string' || rawMessage.trim().length === 0) {
+  if (typeof rawMessage !== 'string') {
     return null;
   }
 
@@ -157,6 +158,26 @@ export function sanitizeTurnFacts(turn: TurnFacts): TurnFacts {
     ...(scheduledJob !== undefined ? { scheduled_job: scheduledJob } : {}),
     supports_direct_send: Boolean(turn.supports_direct_send),
     approval_channel: turn.approval_channel,
+  };
+}
+
+/** Merges hook context with factory-bound turn context (id first, then sessionKey). */
+export function mergeFactoryContext(
+  hookCtx: OpenClawToolContext | undefined,
+  factoryContexts: ReadonlyMap<string, OpenClawToolContext>,
+): OpenClawToolContext | undefined {
+  const byId = hookCtx?.sessionId ? factoryContexts.get(`id:${hookCtx.sessionId}`) : undefined;
+  const byKey = hookCtx?.sessionKey ? factoryContexts.get(`key:${hookCtx.sessionKey}`) : undefined;
+  const factoryCtx = byId ?? byKey;
+  if (!factoryCtx) return hookCtx;
+  if (!hookCtx) return factoryCtx;
+  return {
+    ...factoryCtx,
+    ...hookCtx,
+    senderIsOwner: hookCtx.senderIsOwner ?? factoryCtx.senderIsOwner,
+    requester: hookCtx.requester ?? factoryCtx.requester,
+    inputProvenance: hookCtx.inputProvenance ?? factoryCtx.inputProvenance,
+    trigger: hookCtx.trigger ?? factoryCtx.trigger,
   };
 }
 

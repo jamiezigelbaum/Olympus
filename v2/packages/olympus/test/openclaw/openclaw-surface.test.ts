@@ -49,7 +49,10 @@ import {
 let conformanceEngine: FakeEngineHandle;
 
 beforeAll(async () => {
-  conformanceEngine = await startFakeEngine({ expectedBearer: 'openclaw-test-token' });
+  conformanceEngine = await startFakeEngine({
+    expectedBearer: 'openclaw-test-token',
+    askMeFirst: true,
+  });
 });
 
 afterAll(async () => {
@@ -64,6 +67,13 @@ runSurfaceClientConformance(
       limits,
     }),
   'OpenClaw SurfaceClient',
+  {
+    approvalCheck: {
+      heldRead: { item_ids: ['conformance-item-1'] },
+      otherHeldRead: { item_ids: ['conformance-item-2'] },
+      decisionChannel: 'openclaw',
+    },
+  },
 );
 
 // --- 2. Fix 6 & 7: Native plugin manifest, OpenClaw-style loading, and StatusResponse.limits ---
@@ -294,8 +304,16 @@ describe('OpenClaw surface: host facts and edited scheduled job (Fixes 3 & 8)', 
       }),
     ).toBeNull();
     expect(
-      await resolveScheduledJob('job-empty', {
-        list: () => [{ id: 'job-empty', payload: { message: '   ' } }],
+      await resolveScheduledJob('job-spaces', {
+        list: () => [{ id: 'job-spaces', payload: { message: '   ' } }],
+      }),
+    ).toEqual({
+      job_id: 'job-spaces',
+      instructions_hash: createHash('sha256').update('   ', 'utf8').digest('hex'),
+    });
+    expect(
+      await resolveScheduledJob('job-missing-message', {
+        list: () => [{ id: 'job-missing-message', payload: {} }],
       }),
     ).toBeNull();
   });

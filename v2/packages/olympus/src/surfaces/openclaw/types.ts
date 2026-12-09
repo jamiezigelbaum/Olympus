@@ -1,19 +1,28 @@
-// OpenClaw host SDK shapes, plugin config, and surface options (Plan 5, 6, R18, R21, R27).
+// OpenClaw surface types backed by OpenClaw's own Plugin SDK (Plan 5, 6, R18, R21, R27).
 import type { ConnectorRegistryView, Limits } from '@olympus/memory-core';
-import type { DurableSendParams, DurableSendResult } from 'openclaw/plugin-sdk/channel-outbound';
+import type { sendDurableMessageBatch } from 'openclaw/plugin-sdk/channel-outbound';
+import type {
+  OpenClawPluginApi as SdkOpenClawPluginApi,
+  OpenClawPluginToolContext,
+} from 'openclaw/plugin-sdk/core';
 import type { StatusResponse } from '../../engine/api-types.ts';
 
-export type OpenClawDurableSend = (params: DurableSendParams) => Promise<DurableSendResult>;
+export type OpenClawDurableSend = typeof sendDurableMessageBatch;
 
-export interface OpenClawToolContext {
-  readonly sessionId?: string;
-  readonly sessionKey?: string;
+export type OpenClawSaveMediaBuffer = (
+  buffer: Buffer,
+  contentType?: string,
+  subdir?: string,
+  maxBytes?: number,
+  originalFilename?: string,
+) => Promise<unknown>;
+
+export interface OpenClawToolContext
+  extends Omit<OpenClawPluginToolContext, 'inputProvenance' | 'deliveryContext'> {
   readonly turnId?: string;
-  readonly runId?: string;
   readonly chatType?: string;
   readonly conversationType?: string;
   readonly isGroup?: boolean;
-  readonly senderIsOwner?: boolean;
   readonly requester?: { readonly senderIsOwner?: boolean; readonly senderId?: string };
   readonly trigger?: string;
   readonly inputProvenance?: {
@@ -56,22 +65,13 @@ export type OpenClawApprovalResolution =
   | 'timeout'
   | 'cancelled';
 
-export interface OpenClawApprovalResolutionMeta {
-  readonly senderIsOwner?: boolean;
-  readonly approverId?: string;
-  readonly approvers?: readonly string[];
-}
-
 export interface OpenClawRequireApproval {
   readonly title: string;
   readonly description: string;
   readonly severity?: 'info' | 'warning' | 'critical';
   readonly timeoutMs: number;
   readonly allowedDecisions: readonly OpenClawApprovalDecision[];
-  readonly onResolution?: (
-    resolution: OpenClawApprovalResolution,
-    meta?: OpenClawApprovalResolutionMeta,
-  ) => Promise<void> | void;
+  readonly onResolution?: (resolution: OpenClawApprovalResolution) => Promise<void> | void;
 }
 
 export interface OpenClawBeforeToolCallResult {
@@ -97,10 +97,19 @@ export interface OpenClawTool {
 
 export type OpenClawToolFactory = (toolContext?: OpenClawToolContext) => OpenClawTool;
 
+export interface OpenClawPluginRuntimeMedia {
+  readonly media?: { readonly saveMediaBuffer?: OpenClawSaveMediaBuffer };
+  readonly channel?: { readonly media?: { readonly saveMediaBuffer?: OpenClawSaveMediaBuffer } };
+}
+
 export interface OpenClawPluginApi {
   readonly pluginConfig?: unknown;
   readonly config?: unknown;
-  registerTool(toolOrFactory: OpenClawTool | OpenClawToolFactory): void;
+  readonly runtime?: OpenClawPluginRuntimeMedia;
+  registerTool(
+    toolOrFactory: OpenClawTool | OpenClawToolFactory,
+    opts?: { readonly name?: string },
+  ): void;
   on?(hookName: string, handler: (...args: unknown[]) => unknown): void;
   registerHook?(hookName: string, handler: (...args: unknown[]) => unknown): void;
   registerService?(service: {
@@ -109,6 +118,8 @@ export interface OpenClawPluginApi {
     stop?(): Promise<void> | void;
   }): void;
 }
+
+export type OpenClawPluginHostApi = OpenClawPluginApi | SdkOpenClawPluginApi;
 
 /** Reserved extension seam for Milestone 4's R21 Argus all-slot model check. */
 export type SecureModelSlotVerifier = (openClawConfig: unknown) => boolean;
@@ -125,9 +136,9 @@ export interface OpenClawClientOptions extends OpenClawTransportOptions {
 
 export interface OpenClawPluginOptions extends OpenClawTransportOptions {
   readonly sendDurableMessageBatch?: OpenClawDurableSend;
+  readonly saveMediaBuffer?: OpenClawSaveMediaBuffer;
   readonly getCron?: () => OpenClawCronService | undefined;
   readonly registry?: Pick<ConnectorRegistryView, 'listSourceIds'>;
   readonly initialStatus?: StatusResponse;
-  readonly pollDelayMs?: number;
   readonly verifySecureModelSlots?: SecureModelSlotVerifier;
 }
