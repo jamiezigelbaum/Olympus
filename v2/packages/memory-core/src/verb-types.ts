@@ -40,7 +40,12 @@ export type OmittedReason =
   /** No text because its extract failed or was skipped, and the item is not names-only. */
   | 'unreadable'
   /** Its text went to the owner by direct send and is not in this reply (L0 Amendment 40). */
-  | 'sent_to_owner';
+  | 'sent_to_owner'
+  /**
+   * Its text was handed to the surface for direct send and the send has not been confirmed
+   * (L0 Amendment 46, part 3).
+   */
+  | 'send_not_confirmed';
 
 export type SearchDegradation = 'meaning_unavailable' | 'rerank_unavailable';
 
@@ -239,10 +244,13 @@ export interface DirectSendAttachment {
 }
 
 /**
- * Host-only direct-send handoff produced by the engine from policy.json's owner target.
- * A surface sends, acknowledges via /v1/delivery/:delivery_id/ack, removes this field and passes
- * the rest of the engine's reply on unchanged; it composes nothing (L0 Amendment 40). The model
- * never sees owner_target or parts.
+ * Host-only direct-send handoff produced by the engine from policy.json's owner target
+ * (L0 Amendments 40, 46).
+ * In a read reply that carries `direct_send_handoff`, the handed-over items' entries say
+ * `send_not_confirmed` and the reply has no `direct_send` receipt. The surface sends,
+ * acknowledges via `/v1/delivery/:delivery_id/ack` and gives the model the acknowledgement's
+ * `result`, or, when it cannot acknowledge, the read's reply with this field removed; it composes
+ * nothing (Amendment 40 stands). The model never sees `owner_target` or `parts`.
  */
 export interface DirectSendHandoff {
   readonly delivery_id: string;
@@ -250,7 +258,6 @@ export interface DirectSendHandoff {
   readonly mode: 'inline_parts' | 'text_attachment';
   readonly parts: readonly DirectSendPart[];
   readonly attachment?: DirectSendAttachment;
-  readonly receipt: DirectSendReceipt;
 }
 
 export interface SecureUnitRef {
@@ -263,6 +270,10 @@ export interface SecureUnitRef {
 /**
  * `items` and `messages` hold one entry for every item the read resolved, at every scope and in
  * every delivery mode; an entry has its text or says why not (`omitted_reason`) (L0 Amendment 40).
+ * In a read reply that carries `direct_send_handoff`, the handed-over items' entries say
+ * `send_not_confirmed` and `direct_send` is absent; for a confirmed direct send, the
+ * acknowledgement's `result` carries those entries at `sent_to_owner` with `direct_send`
+ * (L0 Amendment 46, part 3).
  */
 export interface ReadResult {
   readonly items: readonly ReadItemPayload[];
