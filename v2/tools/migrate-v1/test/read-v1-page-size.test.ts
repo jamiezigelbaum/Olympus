@@ -21,6 +21,7 @@ const TABLES = [
   'chunk_window_verdicts',
   'secret_locations',
   'extraction_jobs',
+  'extraction_artifacts',
   'people_persons',
   'people_identities',
   'people_contact_cards',

@@ -1,17 +1,7 @@
-import v1Schemas from '../../../proving-ground/archive/v1-schemas.json' with { type: 'json' };
-import { observeReads, type ObservedHandle } from './reader-page-counter.ts';
 import { join } from 'node:path';
-import { prepareReader } from './prepared-reader.ts';
-import {
-  bufferedItems,
-  payloadLeaves,
-  plantLeaf,
-  resetBuffered,
-  clearLeaf,
-} from './item-byte-probe.ts';
+import { prepareReader, runReaderProbe } from './prepared-reader.ts';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { LEVEL_SECURE } from '@olympus/memory-core';
 import { encodeFloat32Vector } from '../../../proving-ground/archive/util.ts';
 import { V1_SNIFFER_TIERS } from '../../../proving-ground/archive/v1-names.ts';
 import {
@@ -60,25 +50,14 @@ function plant(paths: Paths, count: number, chunksPerItem: number, senderLabel?:
   return { path, subjects };
 }
 
-function batches(paths: Paths, batchSize = 8, factory = createV1Reader) {
+function batches(paths: Paths, batchSize = 8) {
   const deps = doorDeps(paths);
   deps.limits.PUSH_BATCH_MAX_ITEMS = Math.max(batchSize, 2);
-  return factory(deps).readDataRoot(paths.root, { batchSize }).batches();
-}
-
-async function importProbe(dir: string): Promise<typeof createV1Reader> {
-  const { createV1Reader: factory } = await import(join(dir, 'index.ts'));
-  return factory;
-}
-
-async function prepareProbe(parent: string) {
-  const dir = join(parent, 'reader-probe');
-  prepareReader(dir);
-  return importProbe(dir);
+  return createV1Reader(deps).readDataRoot(paths.root, { batchSize }).batches();
 }
 
 function assertChunkOrder(count: number) {
-  return withTempDir('l8-chunk-order-', async (dir) => {
+  return withTempDir('l8-chunk-order-', (dir) => {
     const paths = makePaths(dir);
     plant(paths, 2, count);
     const isolatedReader = join(dir, 'reader-probe');
@@ -92,36 +71,7 @@ function assertChunkOrder(count: number) {
       `import { noteBuffered } from ${JSON.stringify(new URL('./item-byte-probe.ts', import.meta.url).href)};\n` +
         source.replace(append, append + ' noteBuffered();'),
     );
-    const createProbe = await importProbe(isolatedReader);
-    const seen = new Map<number, number>();
-    const chunkReadAfter = new Map<number, number>();
-    let itemPageRows = 0;
-    resetBuffered();
-    const deps = doorDeps(paths);
-    deps.limits.PUSH_BATCH_MAX_ITEMS = 2;
-    const output = observeReads(
-      (_db, sql, rows) => {
-        if (/\bFROM\s+items\b/i.test(sql)) itemPageRows = Math.max(itemPageRows, rows.length);
-        if (!/\bFROM\s+chunks\b/i.test(sql)) return;
-        for (const row of rows as { item_pk?: number }[]) {
-          if (row.item_pk === undefined) continue;
-          seen.set(row.item_pk, (seen.get(row.item_pk) ?? 0) + 1);
-          if (!chunkReadAfter.has(row.item_pk)) chunkReadAfter.set(row.item_pk, bufferedItems);
-        }
-      },
-      () => [...createProbe(deps).readDataRoot(paths.root, { batchSize: 2 }).batches()],
-    );
-    assert.equal(itemPageRows, 2, 'both item rows fit in one SQL page');
-    assert.deepEqual(
-      output.flatMap(({ settlements }) => settlements.map(({ chunks }) => chunks.length)),
-      [count, count],
-    );
-    assert.deepEqual([...seen.values()], [count, count]);
-    assert.deepEqual(
-      [...chunkReadAfter.values()],
-      [0, 1],
-      'the second item’s first chunk read follows the first append',
-    );
+    runReaderProbe(isolatedReader, 'checkChunkOrder', doorDeps(paths), count);
   });
 }
 
@@ -149,7 +99,7 @@ test('Rule 8 audit: two 2.5 MB sender labels close separate batches at the 4 MiB
   }));
 
 test('Rule 8: 100,000 historical verdicts return one answer row for their place', () =>
-  withTempDir('l8-verdict-history-', async (dir) => {
+  withTempDir('l8-verdict-history-', (dir) => {
     const paths = makePaths(dir);
     const {
       path,
@@ -169,27 +119,11 @@ test('Rule 8: 100,000 historical verdicts return one answer row for their place'
         model_subject: key,
       })),
     });
-    const probe = await prepareProbe(dir);
-    let answerRows = 0;
-    const output = observeReads(
-      (_db, sql, rows) => {
-        // Ignore schema and existence probes; a verdict lookup returns facts.
-        if (/\bFROM\s+sniffer_verdicts\b/i.test(sql) && !/^\s*SELECT\s+1\b/i.test(sql))
-          answerRows += rows.length;
-      },
-      () => [...batches(paths, 8, probe)],
-    );
-    const settlement = output[0]!.settlements[0]!;
-    assert.equal(
-      settlement.tier,
-      LEVEL_SECURE,
-      'SQL must preserve the strongest verdict in the history',
-    );
-    assert.equal(answerRows, 1);
-    assert.equal(
-      settlement.level_records.filter(({ place }) => place === 'sniffer_verdict').length,
-      1,
-    );
+    const probeDir = join(dir, 'reader-probe');
+    prepareReader(probeDir);
+    const deps = doorDeps(paths);
+    deps.limits.PUSH_BATCH_MAX_ITEMS = 8;
+    runReaderProbe(probeDir, 'checkVerdictHistory', deps);
   }));
 
 test('Vector parity: a missing v1 input hash leaves the chunk owed even when the content hash matches', () =>
@@ -250,7 +184,7 @@ test('Vector parity: a missing v1 input hash leaves the chunk owed even when the
 
 for (const wal of [false, true]) {
   test(`Must-hold 2: the factory’s ${wal ? 'staged WAL' : 'regular'} handle refuses a write`, () =>
-    withTempDir('l8-door-write-refusal-', async (dir) => {
+    withTempDir('l8-door-write-refusal-', (dir) => {
       const paths = makePaths(dir);
       const dbPath = storeStem(paths.root) + '.sqlite';
       const first = storeRows({ id: 'checkpointed' }, BODY, 1);
@@ -258,37 +192,16 @@ for (const wal of [false, true]) {
       const files = [dbPath];
       if (wal) files.push(writeV1WalSnapshot(dbPath, first, second).walPath);
       else writeV1Store(dbPath, first);
-      const originals = files.map((file) => readFileSync(file));
-      const probe = await prepareProbe(dir);
-      const checked = new Set<ObservedHandle>();
-      const output = observeReads(
-        (db, sql) => {
-          if (!/\bFROM\s+items\b/i.test(sql) || checked.has(db)) return;
-          checked.add(db);
-          assert.throws(
-            () =>
-              db
-                .query(v1Schemas.sql.insSync)
-                .run('synthetic-write-probe', 'fixture', TIMESTAMP, TIMESTAMP),
-            /readonly|read.only/i,
-          );
-        },
-        () => [...batches(paths, 8, probe)],
-      );
-      assert.equal(checked.size, 1);
-      assert.deepEqual(
-        output.flatMap(({ batch }) => batch.items.map(({ external_id }) => external_id)),
-        wal ? ['checkpointed', 'pending-wal'] : ['checkpointed'],
-      );
-      assert.deepEqual(
-        files.map((file) => readFileSync(file)),
-        originals,
-      );
+      const probeDir = join(dir, 'reader-probe');
+      prepareReader(probeDir);
+      const deps = doorDeps(paths);
+      deps.limits.PUSH_BATCH_MAX_ITEMS = 8;
+      runReaderProbe(probeDir, 'checkWriteRefusal', deps, files, wal, TIMESTAMP);
     }));
 }
 
 test('Rule 8: every carried string and byte field independently closes the batch', () =>
-  withTempDir('l8-whole-item-bytes-', async (dir) => {
+  withTempDir('l8-whole-item-bytes-', (dir) => {
     const paths = makePaths(dir);
     const { path } = plant(paths, 2, 1);
     const [first, second] = [1, 2].map(
@@ -331,40 +244,7 @@ test('Rule 8: every carried string and byte field independently closes the batch
           'measureItemBytes(...enlargePayload(emitted.item, settlement))',
         ),
     );
-    const createProbe = await importProbe(isolatedReader);
     const deps = doorDeps(paths);
     deps.limits.PUSH_BATCH_MAX_ITEMS = 8;
-    const fixture = () => [
-      ...createProbe(deps)
-        .readDataRoot(paths.root, {
-          batchSize: 8,
-          carryVectors: true,
-          compatibleEmbeddingModels: new Set([MODEL]),
-        })
-        .batches(),
-    ];
-    const baseline = fixture();
-    assert.deepEqual(
-      baseline.map(({ batch }) => batch.items.length),
-      [2],
-    );
-    assert.ok(baseline[0]!.settlements[0]!.chunks[0]!.embedding?.length);
-    const leaves = payloadLeaves({
-      item: baseline[0]!.batch.items[0],
-      settlement: baseline[0]!.settlements[0],
-    });
-    // Nullable string and optional media fields from the public item settlement.
-    leaves.push(['settlement', 'extract_error']);
-    for (const field of ['media_path', 'media_sha256'])
-      leaves.push(['settlement', 'chunks', '0', field]);
-    const failures: string[] = [];
-    for (const leaf of leaves) {
-      plantLeaf(leaf, Math.ceil(budget * 0.6));
-      const output = fixture();
-      if (output.length !== 2 || output.some(({ batch }) => batch.items.length !== 1)) {
-        failures.push(leaf.join('.'));
-      }
-    }
-    clearLeaf();
-    assert.deepEqual(failures, []);
+    runReaderProbe(isolatedReader, 'checkByteAccounting', deps, MODEL, budget);
   }));

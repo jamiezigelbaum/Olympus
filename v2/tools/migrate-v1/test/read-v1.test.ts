@@ -1010,7 +1010,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
         expect(snap.ownerRules.filter((r) => r.ruleInput.target_kind === 'item')).toHaveLength(10);
         expect(collectPeople(snap).persons).toHaveLength(8);
         const count = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
-        expect(count).toBe(1875);
+        expect(count).toBe(1876);
       } finally {
         chmodTree(roRoot, 0o755, 0o644);
       }
@@ -1154,7 +1154,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
         compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
       });
       const total = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
-      expect(total).toBe(1875);
+      expect(total).toBe(1876);
       const after = hashTree(v1Root);
       expect([...after.entries()]).toEqual([...before.entries()]);
 
@@ -1223,7 +1223,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
           onReadPath: (p) => openedPaths.push(p),
         });
         const count = [...snap.batches()].reduce((sum, b) => sum + b.batch.items.length, 0);
-        expect(count).toBe(1875);
+        expect(count).toBe(1876);
         expect(openedPaths.length).toBeGreaterThan(0);
         expect(openedPaths.filter((p) => isUnder(p, v2Sibling))).toEqual([]);
         expect(snap.ownerRules.some((r) => r.id === 'v2-trap')).toBe(false);
@@ -1334,7 +1334,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
         }
       }
       expect(vectorCountOff).toBe(0);
-      expect(all).toHaveLength(1875);
+      expect(all).toHaveLength(1876);
 
       const expectedBySource: Record<
         string,
@@ -1348,7 +1348,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
         'google_drive.docs': { total: 84, l0: 69, l10: 14, l30: 1, del: 0 },
         'dropbox.files': { total: 95, l0: 78, l10: 15, l30: 2, del: 0 },
         'evernote.notes': { total: 61, l0: 49, l10: 11, l30: 1, del: 0 },
-        'local.files': { total: 78, l0: 63, l10: 13, l30: 2, del: 0 },
+        'local.files': { total: 79, l0: 63, l10: 14, l30: 2, del: 0 },
         'archive.imports': { total: 70, l0: 58, l10: 11, l30: 1, del: 0 },
       };
       for (const [src, exp] of Object.entries(expectedBySource))
@@ -1601,7 +1601,7 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
         expect(b.batch.done).toBe(false);
       }
       expect(batches[batches.length - 1]!.batch.done).toBe(true);
-      expect(batches.reduce((n, b) => n + b.batch.items.length, 0)).toBe(78);
+      expect(batches.reduce((n, b) => n + b.batch.items.length, 0)).toBe(79);
     },
   );
 

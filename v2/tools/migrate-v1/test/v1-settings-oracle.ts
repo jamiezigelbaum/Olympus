@@ -7,6 +7,8 @@
 // Xanthos, Bun 1.4.5: all 1,792 generated cases agreed with v1 functions.
 // Tier rules 100, privacy 56, chat matching + floor 16, file scopes 100,
 // mail scopes 248, exclusions 1,272.
+import { V1_SNIFFER_TIERS } from '../../../proving-ground/archive/v1-names.ts';
+
 export type Tier = 'public' | 'private' | 'secure' | 'secrets';
 export type Access = 'whole' | 'names only' | 'skipped';
 export type Decision = { access: Access; tier: Tier };
@@ -80,7 +82,7 @@ export type SettingsKind = keyof Document;
 export const tiers = ['public', 'private', 'secure', 'secrets'] as const;
 export const accessKinds = ['skipped', 'names only', 'whole'] as const;
 export const categoryLabels = {
-  primary: 'CATEGORY_PERSONAL',
+  primary: `CATEGORY_${V1_SNIFFER_TIERS.low.toUpperCase()}`,
   social: 'CATEGORY_SOCIAL',
   promotions: 'CATEGORY_PROMOTIONS',
   updates: 'CATEGORY_UPDATES',

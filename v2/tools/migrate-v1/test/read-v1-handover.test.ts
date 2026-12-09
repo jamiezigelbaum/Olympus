@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { V1_WA_SOURCE } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
   writeV1NamedFile,
@@ -52,11 +53,10 @@ test('(a) the unmodified archive yields OCR only for the item with the OCR artif
     assert.equal(Reflect.get(scan, 'ocr'), true);
   }));
 
-const waSource = 'whatsapp.personal.messages';
 const parent = {
   id: 'synthetic-parent',
   provider: 'whatsapp',
-  account: 'personal',
+  account: 'synthetic-wa-account',
   conversation: 'workshop@g.us',
 };
 const child = { ...parent, id: parent.id + '#part:1' };
@@ -68,7 +68,7 @@ function plantAttachment(dir: string, kept = false) {
   if (kept) writeV1NamedFile(original, BODY);
   const parentRows = storeRows(parent, 'Synthetic parent message.');
   const childRows = storeRows(child, BODY, 2, undefined, mime);
-  const stem = storeStem(paths.root, undefined, waSource);
+  const stem = storeStem(paths.root, undefined, V1_WA_SOURCE);
   writeV1Store(stem + '.sqlite', {
     sync_runs: [...parentRows.sync_runs, ...childRows.sync_runs],
     items: [

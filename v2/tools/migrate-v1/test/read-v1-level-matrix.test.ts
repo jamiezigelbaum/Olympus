@@ -255,7 +255,8 @@ function plantCell(root: string, cell: Cell, pk: number, anchor: 'none' | 'low' 
       break;
     case 'tier_write_intent':
       writeV1Ledger(`${primary}.tier-ledger.sqlite`, {
-        tier_write_intents: [{ ...keyed(subject), kind: 'secret', created_at: TIMESTAMP }],
+        // v1-archive: src/workers/classification/tier-ledger.ts:6828.
+        tier_write_intents: [{ ...keyed(subject), kind: 'secret', written_at: TIMESTAMP }],
       });
       add(place, claim, about, complete);
       break;

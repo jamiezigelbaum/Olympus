@@ -89,14 +89,12 @@ export interface LedgerFact {
   readonly anyPending: boolean;
   readonly anyRouted: boolean;
   readonly anyUnread: boolean;
-  readonly convKeys: readonly string[];
 }
 export interface TierCopyFact {
   readonly curBodyClaim: Level | null;
   readonly oldBodyClaim: Level | null;
   readonly curMetaClaim: Level | null;
   readonly oldMetaClaim: Level | null;
-  readonly convKeys: readonly string[];
 }
 export interface OverrideFact {
   readonly maxClaim: Level | null;
@@ -116,6 +114,7 @@ export interface StoreCopy {
   readonly maxTrustClaim: Level;
   readonly anyTombstoned: boolean;
   readonly chunks: readonly RawChunk[];
+  readonly extraMediaClaim: Level | null;
   readonly connectorId: string | null;
   readonly active: boolean;
 }
@@ -233,34 +232,6 @@ export function buildMigratedChunks(chunks: readonly RawChunk[]): MigratedChunk[
 
 export const inferConvKind = (id: string, fallback: ConversationKind): ConversationKind =>
   id.endsWith('@g.us') ? 'group' : id.includes('topic') ? 'topic' : fallback;
-
-export function collectSubjectKeys(
-  key: {
-    readonly provider: string;
-    readonly account_scope: string;
-    readonly provider_item_id: string;
-  },
-  copies: readonly StoreCopy[],
-  ledgerFacts: readonly LedgerFact[],
-  tierCopyFacts: readonly TierCopyFact[],
-  secRows: readonly SecretLocRow[],
-): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  const add = (p: string, a: string, c: string, id: string) => {
-    const k = `${p}\0${a}\0${c}\0${id}`;
-    if (seen.has(k)) return;
-    seen.add(k);
-    out.push(v1SubjectKey(p, a, c, id));
-  };
-  for (const c of copies)
-    add(c.row.provider, c.row.account_scope, c.row.conv, c.row.provider_item_id);
-  for (const f of [...ledgerFacts, ...tierCopyFacts])
-    for (const ck of f.convKeys) add(key.provider, key.account_scope, ck, key.provider_item_id);
-  for (const r of secRows)
-    add(r.provider, r.account_scope, r.conversation_key ?? '', r.provider_item_id);
-  return out;
-}
 
 export function choosePrimaryCopy(copies: readonly StoreCopy[]): StoreCopy {
   let best = copies[0]!;
@@ -434,6 +405,7 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
         add('media_judgment', m.claim, about, c.active && m.known && m.claim >= LEVEL_SECURE);
       }
     }
+    if (c.extraMediaClaim !== null) add('media_judgment', c.extraMediaClaim, 'older_copy', false);
   }
   for (const rule of p.matchedRules)
     add(rule.place, rule.ruleInput.tier ?? LEVEL_SECURE, 'item', true);

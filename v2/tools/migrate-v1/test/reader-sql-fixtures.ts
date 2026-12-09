@@ -110,10 +110,11 @@ export function plantPages(root: string) {
       override_json: JSON.stringify({ kind: 'tier', tier: V1_TIERS.low }),
       set_at: TIMESTAMP,
     })),
+    // v1-archive: src/workers/classification/tier-ledger.ts:6828.
     tier_write_intents: items.map((item) => ({
       ...keyed(item),
       kind: 'content',
-      created_at: TIMESTAMP,
+      written_at: TIMESTAMP,
     })),
   });
   writeV1Sniffer(`${stem}.tier-sniffer.sqlite`, {
@@ -166,7 +167,8 @@ export function plantPages(root: string) {
         artifact_index: n,
         extractor_kind: 'ocr',
         extractor_version: 'fixture',
-        artifact_kind: 'ocr_text',
+        // v1-archive: src/workers/file-extraction/types.ts:274-280.
+        artifact_kind: 'page',
         chars: BODY.length,
         derived_at: TIMESTAMP,
       })),

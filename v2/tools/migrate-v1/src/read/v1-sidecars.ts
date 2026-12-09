@@ -7,10 +7,9 @@
 import { LEVEL_SECURE, type Level } from '@olympus/memory-core';
 import {
   V1_LEDGER_TIER_MAP,
-  V1_SNIFFER_VERDICT_MAP,
+  V1_MEDIA_JUDGMENT_MAP,
   V1_TRUST_DOMAIN_MAP,
   V1_TRUST_TIER_MAP,
-  V1_WINDOW_VERDICT_MAP,
   sqlLevelCaseExpr,
 } from './v1-levels.ts';
 import type {
@@ -37,6 +36,13 @@ import {
   type V1ReadContext,
   type V1ReadOnlyDb,
 } from './v1-sql.ts';
+import {
+  hasWindowVerdictInSniffers,
+  openSnifferHandles,
+  queryPagedVerdicts,
+  type ConvKeySource,
+  type SnifferHandle,
+} from './v1-verdicts.ts';
 
 export interface V1JoinKeyParts {
   readonly account: string;
@@ -61,7 +67,6 @@ export interface V1LoadedItem {
   readonly intentFact: IntentFact;
   readonly secRows: readonly SecretLocRow[];
   readonly queryVerdicts: (
-    subjs: readonly string[],
     primarySubj: string | null,
     curHashes: readonly string[],
   ) => {
@@ -99,13 +104,6 @@ type EmbedMeta = {
   readonly epoch: string | null;
 };
 type OpenStore = ReturnType<typeof openStoreHandle>;
-type VerdictSpec = {
-  from: string;
-  col: string;
-  expr: { claimSql: string; knownSql: string };
-  hasHash: boolean;
-  allowNull: boolean;
-};
 
 const DOMAINS: readonly V1TrustDomainName[] = ['public_safe', 'internal', 'secure_local'];
 const ITEM_W = 'provider = ? AND account_scope = ? AND provider_item_id = ?';
@@ -115,14 +113,19 @@ const ITEM_AGG_SQL =
   `SELECT COUNT(*) AS cnt, MAX(${TRUST_EXPR.claimSql}) AS mt, ` +
   `MAX(CASE WHEN tombstoned = 1 THEN 1 ELSE 0 END) AS tb FROM items WHERE ${ITEM_W}`;
 const INTENT_SQL =
-  "SELECT COALESCE(MAX(CASE WHEN kind = 'secret' THEN 1 ELSE 0 END), 0) AS s, " +
+  "SELECT COUNT(*) AS cnt, COALESCE(MAX(CASE WHEN kind = 'secret' THEN 1 ELSE 0 END), 0) AS s, " +
   `COALESCE(MAX(CASE WHEN kind = 'deletion' THEN 1 ELSE 0 END), 0) AS d FROM tier_write_intents WHERE ${ITEM_W}`;
 const SECRET_SQL = `SELECT COUNT(*) AS cnt, MIN(conversation_key) AS ck, MIN(locator) AS loc, MAX(detected_at) AS det FROM secret_locations WHERE ${ITEM_W}`;
-const WIN_SQL =
-  'SELECT 1 FROM chunk_window_verdicts WHERE subject_key = ? AND content_hash = ? AND window_index = ? LIMIT 1';
 const CONN_SQL = 'SELECT connector_id FROM sync_runs WHERE sync_run_id = ? LIMIT 1';
 const PARENT_SQL =
   'SELECT provider_item_id FROM items WHERE provider = ? AND account_scope = ? AND local_item_id = ? LIMIT 1';
+const MEDIA_EXPR = sqlLevelCaseExpr(V1_MEDIA_JUDGMENT_MAP, 'mj.verdict');
+const EXTRA_MEDIA_SQL =
+  `SELECT MAX(CASE WHEN mj.media_sha256 IS NOT NULL THEN ${MEDIA_EXPR.claimSql} END) AS mm, ` +
+  'MAX(CASE WHEN mj.media_sha256 IS NULL THEN 1 ELSE 0 END) AS unj ' +
+  'FROM items JOIN chunks ON chunks.item_pk = items.item_pk ' +
+  'LEFT JOIN media_judgments mj ON mj.media_sha256 = chunks.media_sha256 ' +
+  `WHERE ${ITEM_W_QUAL} AND items.item_pk != ? AND chunks.media_sha256 IS NOT NULL AND chunks.media_sha256 != ''`;
 const COPY_DOM_EXPR = sqlLevelCaseExpr(V1_TRUST_DOMAIN_MAP, 'trust_domain');
 const COPY_AGG_SQL =
   'SELECT COUNT(*) AS cnt, ' +
@@ -132,8 +135,8 @@ const COPY_AGG_SQL =
   `MAX(CASE WHEN COALESCE(copy_state, '') != 'current' AND layers = 'metadata' THEN ${COPY_DOM_EXPR.claimSql} END) AS om, ` +
   "MAX(CASE WHEN copy_state = 'current' AND layers IN ('content', 'both') AND trust_domain = 'public_safe' THEN 1 ELSE 0 END) AS dp, " +
   "MAX(CASE WHEN copy_state = 'current' AND layers IN ('content', 'both') AND trust_domain = 'internal' THEN 1 ELSE 0 END) AS di, " +
-  "MAX(CASE WHEN copy_state = 'current' AND layers IN ('content', 'both') AND trust_domain = 'secure_local' THEN 1 ELSE 0 END) AS ds, " +
-  `MIN(conversation_key) AS ck1, MAX(conversation_key) AS ck2 FROM tier_copies WHERE ${ITEM_W}`;
+  "MAX(CASE WHEN copy_state = 'current' AND layers IN ('content', 'both') AND trust_domain = 'secure_local' THEN 1 ELSE 0 END) AS ds " +
+  `FROM tier_copies WHERE ${ITEM_W}`;
 const OV_TIER_EXPR = sqlLevelCaseExpr(V1_LEDGER_TIER_MAP, "json_extract(override_json, '$.tier')");
 const OV_OBJ = "(json_valid(override_json) = 1 AND json_type(override_json) = 'object')";
 const OV_IS_TIER = `(${OV_OBJ} AND json_extract(override_json, '$.kind') = 'tier' AND json_type(override_json, '$.tier') = 'text')`;
@@ -151,7 +154,8 @@ const LEDGER_TCONT_EXPR = sqlLevelCaseExpr(V1_LEDGER_TIER_MAP, 'target_content_t
 const LEDGER_SDOM_EXPR = sqlLevelCaseExpr(V1_TRUST_DOMAIN_MAP, 'stored_trust_domain');
 const LEDGER_STRUST_EXPR = sqlLevelCaseExpr(V1_TRUST_TIER_MAP, 'stored_trust_tier');
 const REASONS_ARR =
-  "CASE WHEN json_valid(reasons_json) = 1 AND json_type(reasons_json) = 'array' THEN json(reasons_json) " +
+  "CASE WHEN reasons_json = '[]' THEN '[]' " +
+  "WHEN json_valid(reasons_json) = 1 AND json_type(reasons_json) = 'array' THEN json(reasons_json) " +
   "WHEN json_valid(reasons_json) = 1 AND json_type(reasons_json) = 'object' AND json_type(reasons_json, '$.labels') = 'array' THEN json_extract(reasons_json, '$.labels') " +
   'ELSE NULL END';
 const REASONS_BAD = `(reasons_json IS NOT NULL AND reasons_json != '' AND (${REASONS_ARR}) IS NULL)`;
@@ -163,22 +167,11 @@ const LEDGER_RULE =
   `(NOT ${LEDGER_OV} AND (decided_by = 'owner_rule' ` +
   `OR INSTR(COALESCE(${REASONS_ARR}, ''), '"metadata:owner_rule:') > 0))`;
 const LEDGER_AUTO = `(NOT ${LEDGER_OV} AND NOT ${LEDGER_RULE})`;
-const SNIFFER_EXPR = sqlLevelCaseExpr(V1_SNIFFER_VERDICT_MAP, 'tier');
-const WIN_SPEC: VerdictSpec = {
-  from: 'FROM chunk_window_verdicts',
-  col: 'subject_key',
-  expr: sqlLevelCaseExpr(V1_WINDOW_VERDICT_MAP, 'tier'),
-  hasHash: true,
-  allowNull: false,
-};
 
 const hasRows = (db: V1ReadOnlyDb, tbl: string, w = '') =>
   tableExists(db, tbl) && Boolean(db.get(`SELECT 1 FROM ${tbl}${w ? ` WHERE ${w}` : ''} LIMIT 1`));
 const maxLvl = (a: Level | null, b: number | null | undefined): Level | null =>
   b == null ? a : a === null || b > a ? (b as Level) : a;
-const ph = (n: number) => Array(n).fill('?').join(',');
-const uniqNonNull = (a: string | null, b: string | null): string[] =>
-  a === null ? (b === null ? [] : [b]) : b === null || b === a ? [a] : [a, b];
 
 function* streamDistinctItemKeys(
   db: V1ReadOnlyDb,
@@ -226,8 +219,7 @@ function buildLedgerAggSql(db: V1ReadOnlyDb): string {
     optClaim('stored_trust_tier', LEDGER_STRUST_EXPR, 'st'),
     `MAX(CASE WHEN ${LEDGER_PENDING} THEN 1 ELSE 0 END) AS pend`,
     'MAX(CASE WHEN routed = 1 THEN 1 ELSE 0 END) AS rtd',
-    `${hasCol('content_read') ? 'MAX(CASE WHEN content_read = 0 THEN 1 ELSE 0 END)' : '0'} AS unr`,
-    `MIN(conversation_key) AS ck1, MAX(conversation_key) AS ck2 FROM tier_items WHERE ${ITEM_W}`,
+    `${hasCol('content_read') ? 'MAX(CASE WHEN content_read = 0 THEN 1 ELSE 0 END)' : '0'} AS unr FROM tier_items WHERE ${ITEM_W}`,
   ].join(', ');
 }
 
@@ -261,8 +253,12 @@ function openStoreHandle(
   }
   const opt = (c: string, a = c) =>
     columnExists(db, 'items', c) ? `items.${c} AS ${a}` : `NULL AS ${a}`;
-  const conv =
+  const convCol =
     hasItems && columnExists(db, 'items', 'normalized_conversation')
+      ? 'normalized_conversation'
+      : "COALESCE(provider_conversation_id, '')";
+  const conv =
+    convCol === 'normalized_conversation'
       ? 'items.normalized_conversation'
       : "COALESCE(items.provider_conversation_id, '')";
   const itemCols = hasItems
@@ -291,10 +287,15 @@ function openStoreHandle(
   return {
     domain,
     db,
+    convCol,
     hasItems,
     hasSyncRuns: hasItems && tableExists(db, 'sync_runs'),
     hasChunks,
     hasMedia: hasChunks && hasRows(db, 'media_judgments'),
+    hasMediaTable:
+      hasMediaCols &&
+      hasRows(db, 'chunks', "media_sha256 IS NOT NULL AND media_sha256 != ''") &&
+      tableExists(db, 'media_judgments'),
     hasEmb: hasChunks && canCarry && hasRows(db, 'chunk_embeddings'),
     repSql,
     repChunkSql,
@@ -414,66 +415,6 @@ function existsKeyRow(db: V1ReadOnlyDb, from: string, r: KeyRow): boolean {
   );
 }
 
-/** Single-row SQL aggregate for either sniffer_verdicts or chunk_window_verdicts. */
-function queryVerdictOneRow(
-  db: V1ReadOnlyDb,
-  sp: VerdictSpec,
-  subjs: readonly string[],
-  pSubj: string | null,
-  hashes: readonly string[],
-): WindowFact {
-  const { from, col, expr, hasHash, allowNull } = sp;
-  const agg = (w: string, ...p: unknown[]) =>
-    db.get<{ cnt: number; mc: number | null; kn: number | null }>(
-      `SELECT COUNT(*) AS cnt, MAX(${expr.claimSql}) AS mc, MIN(${expr.knownSql}) AS kn ${from} WHERE ${w}`,
-      ...p,
-    );
-  if (hashes.length <= V1_READ_PAGE_SIZE) {
-    let isCur = '0';
-    const cp: unknown[] = [];
-    if (pSubj !== null) {
-      if (!hasHash) [isCur, cp[0]] = [`${col} = ?`, pSubj];
-      else if (hashes.length > 0) {
-        isCur = `(${col} = ? AND (${allowNull ? 'content_hash IS NULL OR ' : ''}content_hash IN (${ph(hashes.length)})))`;
-        cp.push(pSubj, ...hashes);
-      } else if (allowNull) [isCur, cp[0]] = [`(${col} = ? AND content_hash IS NULL)`, pSubj];
-    }
-    const sql =
-      `SELECT MAX(CASE WHEN ${isCur} THEN ${expr.claimSql} END) AS cm, ` +
-      `MIN(CASE WHEN ${isCur} THEN ${expr.knownSql} END) AS ck, ` +
-      `MAX(CASE WHEN NOT (${isCur}) THEN ${expr.claimSql} END) AS om ${from} WHERE ${col} IN (${ph(subjs.length)})`;
-    const r = db.get<{ cm: number | null; ck: number | null; om: number | null }>(
-      sql,
-      ...cp,
-      ...cp,
-      ...cp,
-      ...subjs,
-    );
-    return { curMax: maxLvl(null, r?.cm), curKnown: r?.ck === 1, oldMax: maxLvl(null, r?.om) };
-  }
-  const all = agg(`${col} IN (${ph(subjs.length)})`, ...subjs);
-  if (!all?.cnt) return { curMax: null, curKnown: false, oldMax: null };
-  let [curMax, curKnown, curCnt] = [null as Level | null, true, 0];
-  const fold = (r: ReturnType<typeof agg>) => {
-    if (!r?.cnt) return;
-    curCnt += r.cnt;
-    curMax = maxLvl(curMax, r.mc);
-    if (r.kn !== 1) curKnown = false;
-  };
-  if (pSubj !== null) {
-    if (allowNull) fold(agg(`${col} = ? AND content_hash IS NULL`, pSubj));
-    for (let i = 0; i < hashes.length; i += V1_READ_PAGE_SIZE) {
-      const s = hashes.slice(i, i + V1_READ_PAGE_SIZE);
-      fold(agg(`${col} = ? AND content_hash IN (${ph(s.length)})`, pSubj, ...s));
-    }
-  }
-  return {
-    curMax,
-    curKnown: curCnt > 0 && curKnown,
-    oldMax: curCnt < all.cnt ? maxLvl(null, all.mc) : null,
-  };
-}
-
 export function openV1TierSetSession(
   set: V1TierSet,
   ctx: V1ReadContext,
@@ -493,7 +434,7 @@ export function openV1TierSetSession(
     ov: boolean;
     intents: boolean;
   }[] = [];
-  let sniffers: { db: V1ReadOnlyDb; sniff: VerdictSpec | null; win: VerdictSpec | null }[] = [];
+  let sniffers: SnifferHandle[] = [];
   let secrets: { db: V1ReadOnlyDb; has: boolean }[] = [];
 
   try {
@@ -513,23 +454,7 @@ export function openV1TierSetSession(
         intents: hasRows(db, 'tier_write_intents'),
       };
     });
-    sniffers = set.snifferPaths.map((p) => {
-      const db = openDb(p);
-      const hasS =
-        tableExists(db, 'sniffer_verdicts') &&
-        columnExists(db, 'sniffer_verdicts', 'model_subject') &&
-        hasRows(db, 'sniffer_verdicts', 'model_subject IS NOT NULL');
-      const sniff: VerdictSpec | null = hasS
-        ? {
-            from: 'FROM sniffer_verdicts',
-            col: 'model_subject',
-            expr: SNIFFER_EXPR,
-            hasHash: columnExists(db, 'sniffer_verdicts', 'content_hash'),
-            allowNull: true,
-          }
-        : null;
-      return { db, sniff, win: hasRows(db, 'chunk_window_verdicts') ? WIN_SPEC : null };
-    });
+    sniffers = openSnifferHandles(set.snifferPaths, openDb);
     secrets = set.secretLocationsPaths.map((p) => {
       const db = openDb(p);
       return { db, has: hasRows(db, 'secret_locations') };
@@ -540,7 +465,7 @@ export function openV1TierSetSession(
   }
 
   const hasWindowVerdict = (subj: string, hash: string, idx: number) =>
-    sniffers.some((h) => h.win && Boolean(h.db.get(WIN_SQL, subj, hash, idx)));
+    hasWindowVerdictInSniffers(sniffers, subj, hash, idx);
   const lookupParentExternalId = (provider: string, account: string, parentLocalId: string) => {
     for (const s of activeStores) {
       const hit = s.db.get<{ provider_item_id: string }>(
@@ -553,32 +478,11 @@ export function openV1TierSetSession(
     }
     return null;
   };
-  const queryVerdicts = (
-    subjs: readonly string[],
-    pSubj: string | null,
-    hashes: readonly string[],
-  ) => {
-    const snifferFacts: SnifferFact[] = [];
-    const windowFacts: WindowFact[] = [];
-    if (!subjs.length) return { snifferFacts, windowFacts };
-    for (const h of sniffers) {
-      if (h.sniff) {
-        const f = queryVerdictOneRow(h.db, h.sniff, subjs, pSubj, hashes);
-        if (f.curMax !== null || f.oldMax !== null)
-          snifferFacts.push({ curMax: f.curMax, oldMax: f.oldMax });
-      }
-      if (h.win) {
-        const f = queryVerdictOneRow(h.db, h.win, subjs, pSubj, hashes);
-        if (f.curMax !== null || f.oldMax !== null) windowFacts.push(f);
-      }
-    }
-    return { snifferFacts, windowFacts };
-  };
+  const hasActiveSniffers = sniffers.some((h) => h.sniff !== null || h.win !== null);
 
   type SecAgg = { cnt: number; ck: string | null; loc: string | null; det: string | null };
   type SqlRow = Record<string, number | string | null>;
   const asLvl = (v: unknown): Level | null => (typeof v === 'number' ? (v as Level) : null);
-  const asStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 
   const loadOneItem = (key: KeyRow, originIdx: number): V1LoadedItem => {
     const kp = [key.provider, key.account_scope, key.provider_item_id] as const;
@@ -586,12 +490,17 @@ export function openV1TierSetSession(
     const tierCopyFacts: TierCopyFact[] = [];
     const overrideFacts: OverrideFact[] = [];
     const secRows: SecretLocRow[] = [];
+    const convSources: ConvKeySource[] = [];
+    const addConv = (db: V1ReadOnlyDb, from: string, col = 'conversation_key') => {
+      if (hasActiveSniffers) convSources.push({ db, from, col });
+    };
     const curDoms = new Set<V1TrustDomainName>();
     let [hasSecret, hasDeletion] = [false, false];
     for (const h of ledgers) {
       if (h.ledgerSql) {
         const r = h.db.get<SqlRow>(h.ledgerSql, ...kp);
         if (r && Number(r.cnt) > 0) {
+          addConv(h.db, 'FROM tier_items');
           ledgerFacts.push({
             autoMetaClaim: asLvl(r.am),
             autoMetaOkClaim: asLvl(r.amk),
@@ -612,19 +521,18 @@ export function openV1TierSetSession(
             anyPending: r.pend === 1,
             anyRouted: r.rtd === 1,
             anyUnread: r.unr === 1,
-            convKeys: uniqNonNull(asStr(r.ck1), asStr(r.ck2)),
           });
         }
       }
       if (h.copies) {
         const c = h.db.get<SqlRow>(COPY_AGG_SQL, ...kp);
         if (c && Number(c.cnt) > 0) {
+          addConv(h.db, 'FROM tier_copies');
           tierCopyFacts.push({
             curBodyClaim: asLvl(c.cb),
             oldBodyClaim: asLvl(c.ob),
             curMetaClaim: asLvl(c.cm),
             oldMetaClaim: asLvl(c.om),
-            convKeys: uniqNonNull(asStr(c.ck1), asStr(c.ck2)),
           });
           if (c.dp === 1) curDoms.add('public_safe');
           if (c.di === 1) curDoms.add('internal');
@@ -634,6 +542,7 @@ export function openV1TierSetSession(
       if (h.ov) {
         const o = h.db.get<SqlRow>(OV_AGG_SQL, ...kp);
         if (o && Number(o.cnt) > 0) {
+          addConv(h.db, 'FROM tier_overrides');
           overrideFacts.push({
             maxClaim: asLvl(o.mc),
             maxKnownClaim: asLvl(o.mkc),
@@ -642,7 +551,8 @@ export function openV1TierSetSession(
         }
       }
       if (h.intents) {
-        const f = h.db.get<{ s: number; d: number }>(INTENT_SQL, ...kp);
+        const f = h.db.get<{ cnt: number; s: number; d: number }>(INTENT_SQL, ...kp);
+        if (f && Number(f.cnt) > 0) addConv(h.db, 'FROM tier_write_intents');
         if (f?.s === 1) hasSecret = true;
         if (f?.d === 1) hasDeletion = true;
       }
@@ -650,13 +560,15 @@ export function openV1TierSetSession(
     for (const h of secrets) {
       if (!h.has) continue;
       const f = h.db.get<SecAgg>(SECRET_SQL, ...kp);
-      if (f && Number(f.cnt) > 0)
+      if (f && Number(f.cnt) > 0) {
+        addConv(h.db, 'FROM secret_locations');
         secRows.push({
           ...key,
           conversation_key: f.ck ?? '',
           locator: f.loc ?? null,
           detected_at: f.det ?? '',
         });
+      }
     }
     const anyRouted = ledgerFacts.some((l) => l.anyRouted);
     const allCopies: StoreCopy[] = [];
@@ -667,7 +579,9 @@ export function openV1TierSetSession(
         ...kp,
       );
       if (!agg || Number(agg.cnt) === 0) continue;
-      const row = s.db.get<RawRow>(Number(agg.cnt) > 1 ? s.repChunkSql : s.repSql, ...kp);
+      const multi = Number(agg.cnt) > 1;
+      if (multi) addConv(s.db, 'FROM items', s.convCol);
+      const row = s.db.get<RawRow>(multi ? s.repChunkSql : s.repSql, ...kp);
       if (!row) continue;
       const conn =
         row.sync_run_id && s.hasSyncRuns
@@ -675,12 +589,17 @@ export function openV1TierSetSession(
           : null;
       const stale = row.tombstoned !== 1 && anyRouted && curDoms.size > 0 && !curDoms.has(s.domain);
       const chunks = loadChunksForOneItem(s, row.item_pk);
+      const em =
+        multi && s.hasMediaTable
+          ? s.db.get<{ mm: number | null; unj: number | null }>(EXTRA_MEDIA_SQL, ...kp, row.item_pk)
+          : null;
       allCopies.push({
         domain: s.domain,
         row,
         maxTrustClaim: asLvl(agg.mt) ?? LEVEL_SECURE,
         anyTombstoned: agg.tb === 1,
         chunks,
+        extraMediaClaim: maxLvl(asLvl(em?.mm), em?.unj === 1 ? LEVEL_SECURE : null),
         connectorId: conn,
         active: !stale,
       });
@@ -692,7 +611,8 @@ export function openV1TierSetSession(
       overrideFacts,
       intentFact: { hasSecret, hasDeletion },
       secRows,
-      queryVerdicts,
+      queryVerdicts: (pSubj, hashes) =>
+        queryPagedVerdicts(sniffers, kp, allCopies, convSources, pSubj, hashes),
       hasWindowVerdict,
       lookupParentExternalId,
     };

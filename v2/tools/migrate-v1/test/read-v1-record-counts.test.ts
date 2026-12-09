@@ -95,7 +95,8 @@ test('Wall 1: the report counts each planted record before and after the level h
         },
         { ...keyed(malformed), override_json: '{', set_at: TIMESTAMP },
       ],
-      tier_write_intents: [{ ...keyed(main), kind: 'secret', created_at: TIMESTAMP }],
+      // v1-archive: src/workers/classification/tier-ledger.ts:6828.
+      tier_write_intents: [{ ...keyed(main), kind: 'secret', written_at: TIMESTAMP }],
     });
     writeV1Sniffer(`${stem}.tier-sniffer.sqlite`, {
       sniffer_verdicts: [
