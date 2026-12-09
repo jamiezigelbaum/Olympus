@@ -1,4 +1,4 @@
-// Byte-exact direct-send handoff and verbatim fallback formatting (Plan 6, P8, R18, M0 test 13).
+// Byte-exact direct-send handoff and verbatim fallback formatting (Plan 6, P8, R18, M0 test 13, A40).
 
 import { randomUUID } from 'node:crypto';
 import type {
@@ -51,27 +51,30 @@ export function sanitizeAttachmentFilename(title: string): string {
     .replace(/^[-_]+|[-_]+$/g, '')
     .slice(0, ATTACHMENT_STEM_MAX)
     .replace(/[-_]+$/g, '');
-  return `${stem.length > 0 ? stem : 'olympus-text'}.txt`;
+  return `${stem || 'olympus-text'}.txt`;
 }
 
 function collectUnits(result: ReadResult): readonly DeliverableUnit[] {
-  const fromItems = result.items
-    .filter((i): i is ReadItemPayload & { readonly text: string } => i.text !== null)
-    .map((i) => ({
-      title: i.title ?? i.item_id,
-      sender: i.sender?.display_name ?? 'Unknown sender',
-      dateIso: formatIso(i.authored_at ?? i.saved_at),
-      text: i.text,
-    }));
-  if (fromItems.length > 0 || !result.messages) return fromItems;
-  return result.messages
-    .filter((m): m is FormattedMessage & { readonly text: string } => m.text !== null)
-    .map((m) => ({
-      title: m.item_id,
-      sender: m.sender.display_name,
-      dateIso: formatIso(m.timestamp_ms),
-      text: m.text,
-    }));
+  const units: DeliverableUnit[] = [];
+  for (const item of result.items) {
+    if (item.text === null) continue;
+    units.push({
+      title: item.title ?? item.item_id,
+      sender: item.sender?.display_name ?? 'Unknown sender',
+      dateIso: formatIso(item.authored_at ?? item.saved_at),
+      text: item.text,
+    });
+  }
+  for (const msg of result.messages ?? []) {
+    if (msg.text === null) continue;
+    units.push({
+      title: msg.item_id,
+      sender: msg.sender.display_name,
+      dateIso: formatIso(msg.timestamp_ms),
+      text: msg.text,
+    });
+  }
+  return units;
 }
 
 export function buildDirectSendHandoff(params: {
@@ -146,90 +149,77 @@ export function applyReadDelivery(options: ReadDeliveryOptions): ReadDeliveryOut
     limits,
     dashboardBaseUrl,
   } = options;
-  if (sendToOwner && supportsDirectSend) {
-    const deny = (reason: string): ReadDeliveryOutcome => ({
+  const direct = sendToOwner && supportsDirectSend;
+  const target = ownerDirectSendTarget?.trim() ?? '';
+  if (direct && (!options.isOwnerTurn || !target)) {
+    const reason = options.isOwnerTurn
+      ? MISSING_OWNER_TARGET_REASON
+      : 'Direct send requires an owner turn.';
+    return {
       result: { ...result, items: [], messages: undefined, denied_reason: reason },
       directSendChars: 0,
-    });
-    if (!options.isOwnerTurn) return deny('Direct send requires an owner turn.');
-    const target = ownerDirectSendTarget?.trim() ?? '';
-    if (!target) return deny(MISSING_OWNER_TARGET_REASON);
-    const handoff = buildDirectSendHandoff({ result, ownerTarget: target, limits });
-    const base: EngineReadResult = {
-      items: [],
-      omitted_secure_count: result.omitted_secure_count,
-      secure_marker: result.secure_marker,
-      denied_reason: result.denied_reason,
-      approval_required: result.approval_required,
-      freshness: result.freshness,
     };
-    return handoff
-      ? {
-          result: { ...base, direct_send: handoff.receipt, direct_send_handoff: handoff },
-          directSendChars: handoff.receipt.chars,
-        }
-      : { result: base, directSendChars: 0 };
   }
 
-  const verbatimFields = (
-    item_id: string,
-    text: string | null,
-    start_char: number,
-    end_char: number,
-    omitted_reason?: string,
-    existingUrl?: string | null,
-  ) => {
-    const exact_text_url =
-      omitted_reason === 'names_only'
+  const handoff = direct ? buildDirectSendHandoff({ result, ownerTarget: target, limits }) : null;
+  const maxVerbatim = limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
+
+  const deliverItem = (entry: ReadItemPayload): ReadItemPayload => {
+    if (direct) {
+      return entry.text === null
+        ? entry
+        : { ...entry, text: null, heading: null, omitted_reason: 'sent_to_owner' };
+    }
+    const truncated = entry.text !== null && entry.text.length > maxVerbatim;
+    const exactUrl =
+      entry.omitted_reason === 'names_only'
         ? null
-        : (existingUrl ?? buildExactTextUrl(dashboardBaseUrl, { item_id, start_char, end_char }));
-    const truncated = text !== null && text.length > limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
+        : (entry.exact_text_url ?? buildExactTextUrl(dashboardBaseUrl, entry));
     return {
-      text: truncated ? null : text,
-      total_chars: text?.length ?? 0,
-      truncated,
-      exact_text_url,
+      ...entry,
+      verbatim: true,
+      text: truncated ? null : entry.text,
+      total_chars: entry.text === null ? entry.total_chars : entry.text.length,
+      ...(truncated ? { omitted_reason: 'truncated_to_link' as const } : {}),
+      exact_text_url: exactUrl,
     };
   };
 
-  const items: ReadItemPayload[] = result.items.map((item) => {
-    const f = verbatimFields(
-      item.item_id,
-      item.text,
-      item.start_char,
-      item.end_char,
-      item.omitted_reason,
-      item.exact_text_url,
-    );
+  const deliverMessage = (entry: FormattedMessage): FormattedMessage => {
+    if (direct) {
+      return entry.text === null
+        ? entry
+        : { ...entry, text: null, formatted_line: null, omitted_reason: 'sent_to_owner' };
+    }
+    const len = entry.text?.length ?? 0;
+    const truncated = entry.text !== null && len > maxVerbatim;
+    const exactUrl = buildExactTextUrl(dashboardBaseUrl, {
+      item_id: entry.item_id,
+      start_char: 0,
+      end_char: len,
+    });
     return {
-      ...item,
+      ...entry,
+      text: truncated ? null : entry.text,
+      ...(truncated ? { formatted_line: null } : {}),
       verbatim: true,
-      text: f.text,
-      total_chars: item.text === null ? item.total_chars : f.total_chars,
-      ...(f.truncated ? { omitted_reason: 'truncated_to_link' as const } : {}),
-      exact_text_url: f.exact_text_url,
-    };
-  });
-  const messages = result.messages?.map((msg) => {
-    const f = verbatimFields(msg.item_id, msg.text, 0, msg.text?.length ?? 0, msg.omitted_reason);
-    return {
-      ...msg,
-      text: f.text,
-      ...(f.truncated ? { formatted_line: null } : {}),
-      verbatim: true,
-      total_chars: f.total_chars,
-      exact_text_url: f.exact_text_url,
-    };
-  });
-  const verbatimInstruction = sendToOwner ? VERBATIM_INSTRUCTION : undefined;
+      total_chars: len,
+      exact_text_url: exactUrl,
+    } as FormattedMessage;
+  };
+
+  const items = result.items.map(deliverItem);
+  const messages = result.messages?.map(deliverMessage);
+  const verbatimInstruction = !direct && sendToOwner ? VERBATIM_INSTRUCTION : undefined;
   return {
     result: {
       ...result,
       items,
       ...(messages !== undefined ? { messages } : {}),
-      ...(verbatimInstruction !== undefined ? { verbatim_instruction: verbatimInstruction } : {}),
+      ...(handoff ? { direct_send: handoff.receipt, direct_send_handoff: handoff } : {}),
+      ...(verbatimInstruction ? { verbatim_instruction: verbatimInstruction } : {}),
     } as EngineReadResult,
-    directSendChars: 0,
+    directSendChars: handoff?.receipt.chars ?? 0,
     verbatimInstruction,
   };
 }

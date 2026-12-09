@@ -1,4 +1,4 @@
-// OwnerRuleWriter and privacy/undo ManageExecutor backed by Store atomic rule methods (A.5, A.7, A9, A24, Wall 3).
+// OwnerRuleWriter and privacy/undo ManageExecutor backed by Store atomic rule methods (A.5, A.7, A9, A24, A41, Wall 3).
 
 import {
   LEVEL_PRIVATE,
@@ -33,10 +33,7 @@ const originFor = (c: CallerContext): OwnerRuleOrigin =>
 const isLevel = (v: unknown): v is Level =>
   v === LEVEL_PRIVATE || v === LEVEL_SECURE || v === LEVEL_SECRET;
 
-function tapPrompt(change: OwnerRuleChange): {
-  readonly summary: string;
-  readonly metadata: Readonly<Record<string, unknown>>;
-} {
+function tapPrompt(change: OwnerRuleChange) {
   if (change.kind === 'set_rule') {
     const { target_kind, target_id, tier } = change.rule;
     return {
@@ -120,34 +117,46 @@ export function createOwnerRuleEngine(params: {
   };
 
   const executor: ManageExecutor = {
-    handles(op: ManageOperation): boolean {
-      return (
-        op.action === 'undo' ||
-        (op.action === 'privacy' &&
-          (op.op === 'set_item_level' ||
-            op.op === 'set_rule' ||
-            op.op === 'remove_rule' ||
-            op.op === 'list_rules'))
-      );
-    },
+    handles: (op: ManageOperation): boolean =>
+      op.action === 'undo' ||
+      (op.action === 'privacy' &&
+        (op.op === 'set_item_level' ||
+          op.op === 'set_rule' ||
+          op.op === 'remove_rule' ||
+          op.op === 'list_rules')),
+
     async execute(operation, caller, tap): Promise<ManageExecution> {
       if (operation.action === 'privacy' && operation.op === 'list_rules') {
         if (tap === 'check') return { status: 'no_tap_needed' };
-        const targeted = operation.target_kind !== undefined || operation.target_id !== undefined;
-        const allRules = await store.listOwnerRules({
-          target_kind: operation.target_kind,
-          target_id: operation.target_id,
+        const rawLimit = operation.limit;
+        if (
+          rawLimit !== undefined &&
+          (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > limits.LIST_MAX_LIMIT)
+        ) {
+          throw new EngineApiError(
+            'bad_request',
+            `limit must be an integer between 1 and ${limits.LIST_MAX_LIMIT}.`,
+          );
+        }
+        const limit = rawLimit ?? limits.LIST_DEFAULT_LIMIT;
+        const filter =
+          operation.target_kind !== undefined || operation.target_id !== undefined
+            ? { target_kind: operation.target_kind, target_id: operation.target_id }
+            : null;
+        const page = await store.listOwnerRules(filter, {
+          limit,
+          ...(operation.cursor !== undefined ? { cursor: operation.cursor } : {}),
         });
-        const truncated = !targeted && allRules.length > limits.STORE_PAGE_ROWS;
-        const rules = truncated ? allRules.slice(0, limits.STORE_PAGE_ROWS) : allRules;
-        const outcome = {
-          status: 'done' as const,
-          action: 'privacy' as const,
-          summary: `Found ${rules.length} owner rule(s).`,
-          rules,
-          ...(truncated ? { omitted_reason: 'page_limit_reached' } : {}),
+        return {
+          status: 'settled',
+          outcome: {
+            status: 'done',
+            action: 'privacy',
+            summary: `Found ${page.rules.length} owner rule(s).`,
+            rules: page.rules,
+            ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}),
+          },
         };
-        return { status: 'settled', outcome };
       }
 
       let change: OwnerRuleChange;
@@ -156,8 +165,9 @@ export function createOwnerRuleEngine(params: {
         change = { kind: 'undo', change_id: operation.change_id };
         opLabel = 'undo';
       } else if (operation.action === 'privacy' && operation.op === 'remove_rule') {
-        if (!operation.rule_id)
+        if (!operation.rule_id) {
           throw new EngineApiError('bad_request', 'remove_rule requires rule_id.');
+        }
         change = { kind: 'delete_rule', rule_id: operation.rule_id };
         opLabel = 'remove_rule';
       } else if (operation.action === 'privacy') {
@@ -253,10 +263,9 @@ export function createOwnerRuleEngine(params: {
         return { status: 'needs_approval', approval_id: pending.approval_id };
       }
       if (step.status === 'not_found') return { status: 'refused', reason: step.summary };
-      if (step.status === 'applied') {
-        return { status: 'applied', affected_item_count: step.affected, change_id: step.changeId };
-      }
-      return { status: 'refused', reason: 'No rule change applied.' };
+      return step.status === 'applied'
+        ? { status: 'applied', affected_item_count: step.affected, change_id: step.changeId }
+        : { status: 'refused', reason: 'No rule change applied.' };
     },
   };
 

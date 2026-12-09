@@ -15,18 +15,17 @@ export type GateScopeLevel = typeof LEVEL_PRIVATE | typeof LEVEL_SECURE;
 export const mintMetadataScope = (callerId: string): ReadScope => createMetadataReadScope(callerId);
 
 /** Single call site for `createElevatedReadScope` across the entire codebase. */
-function mintElevated(
+const mintElevated = (
   callerId: string,
   reason: string,
   secureUnits?: ReadonlySecureUnits,
-): ReadScope {
-  return createElevatedReadScope({
+): ReadScope =>
+  createElevatedReadScope({
     maxLevel: LEVEL_SECURE,
     callerId,
     reason,
     ...(secureUnits !== undefined ? { secureUnits } : {}),
   });
-}
 
 export const mintBackgroundScope = (): ReadScope =>
   mintElevated('engine:background', 'engine background queue and judge');

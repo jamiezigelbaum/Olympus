@@ -1,4 +1,4 @@
-// Read/answer response finalization, empty non-owner builders, and delivery notices (Plan 6, R18, R20).
+// Read/answer response finalization, empty non-owner builders, and delivery notices (Plan 6, R18, R20, A40).
 
 import type {
   AnswerInput,
@@ -24,17 +24,25 @@ import { callerBindingKey, hashGateRequest, type ApprovalStore } from './approva
 import type { TurnCapTracker } from './caps.ts';
 import type { Asker } from './turn.ts';
 
+const EMPTY_COUNTS = {
+  pending_extract_count: 0,
+  pending_judge_count: 0,
+  parked_failure_count: 0,
+  unreadable_count: 0,
+  partial_extract_count: 0,
+  names_only_count: 0,
+} as const;
+
 export function emptyList(input: ListInput): VerbOutcome<ListResult> {
   const kind = input.kind ?? 'items';
   return {
     status: 'done',
     kind,
-    items: kind === 'items' ? [] : undefined,
-    conversations: kind === 'conversations' ? [] : undefined,
-    folders: kind === 'folders' ? [] : undefined,
-    counts: kind === 'count' ? [] : undefined,
+    ...(kind === 'items' ? { items: [] } : {}),
+    ...(kind === 'conversations' ? { conversations: [] } : {}),
+    ...(kind === 'folders' ? { folders: [] } : {}),
+    ...(kind === 'count' ? { counts: [], exact_count: 0 } : {}),
     total_matching: 0,
-    exact_count: kind === 'count' ? 0 : undefined,
     next_cursor: null,
   };
 }
@@ -51,17 +59,7 @@ export const emptyAnswer = (): VerbOutcome<AnswerResult> => ({
   status: 'done',
   answer: '',
   citations: [],
-  coverage: {
-    searched_sources: [],
-    items_considered: 0,
-    pending_extract_count: 0,
-    pending_judge_count: 0,
-    parked_failure_count: 0,
-    unreadable_count: 0,
-    partial_extract_count: 0,
-    names_only_count: 0,
-    stale_accounts: [],
-  },
+  coverage: { searched_sources: [], items_considered: 0, ...EMPTY_COUNTS, stale_accounts: [] },
   model_used: 'none',
   secure: false,
 });
@@ -96,8 +94,9 @@ export function emptyManage(
     };
   }
   if (action === 'doctor') return { status: 'done', action, summary, checks: [], passkeys: [] };
-  if (action === 'models')
+  if (action === 'models') {
     return { status: 'done', action, summary, assignments: [], approval_required };
+  }
   return { status: 'done', action, summary, approval_required };
 }
 
@@ -119,7 +118,7 @@ export interface ResponseDeps {
   readonly nowMs: () => number;
 }
 
-/** Single delivery door for every `read` outcome (Round 4 finding #6). */
+/** Single delivery door for every completed `read` outcome (Round 4 finding #6, A40). */
 export async function deliverRead(
   deps: ResponseDeps,
   asker: Asker,
@@ -129,45 +128,39 @@ export async function deliverRead(
   skipMarker: boolean,
 ): Promise<VerbOutcome<EngineReadResult>> {
   const { context } = asker;
+  const currentPolicy = deps.policy.get();
   const marked =
     secureIds.length > 0 && !skipMarker ? { ...result, secure_marker: SECURE_SENT_MARKER } : result;
   const delivered = applyReadDelivery({
     result: marked,
     sendToOwner: input.send_to_owner === true,
     supportsDirectSend: context.supports_direct_send,
-    ownerDirectSendTarget: deps.policy.get().owner_direct_send_target,
+    ownerDirectSendTarget: currentPolicy.owner_direct_send_target,
     limits: deps.limits,
     dashboardBaseUrl: deps.dashboardBaseUrl,
     isOwnerTurn: asker.permissions.directSend,
   });
   const now = deps.nowMs();
-  const mode = deps.policy.get().secure_send_mode;
+  const mode = currentPolicy.secure_send_mode;
   const handoff = delivered.result.direct_send_handoff;
   if (handoff) {
-    const itemIds = result.items.filter((i) => i.text !== null).map((i) => i.item_id);
-    const msgIds =
-      itemIds.length > 0
-        ? []
-        : (result.messages ?? []).filter((m) => m.text !== null).map((m) => m.item_id);
+    const entries = [...result.items, ...(result.messages ?? [])];
     deps.audit.registerDelivery(handoff.delivery_id, {
       surfaceTokenId: context.surface_token_id,
       surface: context.surface,
       sessionId: context.session_id,
       turnId: context.turn_id ?? null,
-      itemIds: itemIds.length > 0 ? itemIds : msgIds,
+      itemIds: entries.filter((e) => e.text !== null).map((e) => e.item_id),
       chars: handoff.receipt.chars,
       mode,
       createdAt: now,
     });
   }
   if (secureIds.length > 0) {
+    const deliveredEntries = [...delivered.result.items, ...(delivered.result.messages ?? [])];
     const chars = handoff
       ? handoff.receipt.chars
-      : delivered.result.items.reduce((s, i) => s + (i.secure && i.text ? i.text.length : 0), 0) +
-        (delivered.result.messages ?? []).reduce(
-          (s, m) => s + (m.secure && m.text ? m.text.length : 0),
-          0,
-        );
+      : deliveredEntries.reduce((sum, e) => sum + (e.secure && e.text ? e.text.length : 0), 0);
     await deps.audit.record({
       ts: now,
       event: handoff ? 'secure_direct_send' : 'secure_read',
@@ -189,13 +182,9 @@ export async function finalizeAnswer(
   asker: Asker,
   input: AnswerInput,
   outcome: { readonly status: 'done' } & AnswerResult,
-  opts: {
-    readonly skipCaps: boolean;
-    readonly skipMarker: boolean;
-    readonly requiresApprovalMode: boolean;
-  },
+  requiresApprovalMode: boolean,
 ): Promise<VerbOutcome<AnswerResult>> {
-  const { context } = asker;
+  const { context, permissions } = asker;
   const now = deps.nowMs();
   const mode = deps.policy.get().secure_send_mode;
   const recordAudit = (chars: number) =>
@@ -210,7 +199,7 @@ export async function finalizeAnswer(
       session_id: context.session_id,
       turn_id: context.turn_id ?? null,
     });
-  if (opts.skipCaps) {
+  if (!permissions.readCapped) {
     await recordAudit(outcome.answer.length);
     return outcome;
   }
@@ -221,11 +210,11 @@ export async function finalizeAnswer(
       answer: ANSWER_TURN_CAP_HINT,
       truncated_at_turn_cap: true,
       continuation_hint: ANSWER_TURN_CAP_HINT,
-      secure_marker: opts.skipMarker ? undefined : SECURE_SENT_MARKER,
+      secure_marker: SECURE_SENT_MARKER,
     };
   }
   const effectiveLen = Math.min(outcome.answer.length, remaining);
-  if (opts.requiresApprovalMode && effectiveLen > deps.limits.PRIVATE_MODEL_ANSWER_FLOW_CHARS) {
+  if (requiresApprovalMode && effectiveLen > deps.limits.PRIVATE_MODEL_ANSWER_FLOW_CHARS) {
     const callerKey = callerBindingKey(context);
     const requestHash = hashGateRequest('answer', input);
     if (!deps.approvals.claimApproved(callerKey, requestHash, now)) {
@@ -257,8 +246,8 @@ export async function finalizeAnswer(
       answer: `${outcome.answer.slice(0, remaining)}\n${ANSWER_TURN_CAP_HINT}`,
       truncated_at_turn_cap: true,
       continuation_hint: ANSWER_TURN_CAP_HINT,
-      secure_marker: opts.skipMarker ? undefined : SECURE_SENT_MARKER,
+      secure_marker: SECURE_SENT_MARKER,
     };
   }
-  return opts.skipMarker ? outcome : { ...outcome, secure_marker: SECURE_SENT_MARKER };
+  return { ...outcome, secure_marker: SECURE_SENT_MARKER };
 }

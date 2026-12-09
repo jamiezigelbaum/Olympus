@@ -84,11 +84,9 @@ export function getOwnerTapSpec(operation: ManageOperation): OwnerTapOpSpec | nu
   );
   if (!spec) return null;
   if (operation.action === 'setup' && operation.op === 'set_policy') {
-    if (operation.secure_send_mode === 'ask_me_first' && operation.policy_prompt === undefined) {
-      return null;
-    }
-    if (operation.secure_send_mode === 'send_it' && operation.policy_prompt === undefined) {
-      return { ...spec, kind: 'switch_to_send_it' };
+    if (operation.policy_prompt === undefined) {
+      if (operation.secure_send_mode === 'ask_me_first') return null;
+      if (operation.secure_send_mode === 'send_it') return { ...spec, kind: 'switch_to_send_it' };
     }
   }
   if (operation.action === 'setup' && operation.op === 'set_limit') {
@@ -162,13 +160,10 @@ export async function resolveImportArchivePath(
   if (!isAbsolute(importRoot)) {
     throw new EngineApiError('bad_request', 'Configured import_root must be an absolute path.');
   }
-  const resolveReal = async (target: string, message: string): Promise<string> => {
-    try {
-      return await realpath(target);
-    } catch {
+  const resolveReal = (target: string, message: string) =>
+    realpath(target).catch(() => {
       throw new EngineApiError('bad_request', message);
-    }
-  };
+    });
   const realRoot = await resolveReal(importRoot, 'Configured import root path does not exist.');
   const candidate = isAbsolute(archivePath) ? archivePath : resolve(realRoot, archivePath);
   const realTarget = await resolveReal(

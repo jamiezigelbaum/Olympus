@@ -76,11 +76,9 @@ export function createStandingJobGrantStore(dataDir?: string, nowMs: () => numbe
     revoke(jobId: string): void {
       if (grants.delete(jobId)) persist();
     },
-    isGranted(jobId: string, instructionsHash: string): boolean {
-      return grants.get(jobId) === instructionsHash;
-    },
-    list(): readonly ScheduledJobContext[] {
-      return Array.from(grants, ([job_id, instructions_hash]) => ({ job_id, instructions_hash }));
-    },
+    isGranted: (jobId: string, instructionsHash: string): boolean =>
+      grants.get(jobId) === instructionsHash,
+    list: (): readonly ScheduledJobContext[] =>
+      Array.from(grants, ([job_id, instructions_hash]) => ({ job_id, instructions_hash })),
   };
 }

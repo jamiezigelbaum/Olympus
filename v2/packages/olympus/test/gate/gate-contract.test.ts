@@ -659,4 +659,88 @@ describe('Approval units, absolute path checks, and Wall 1 structural invariants
     expect(verbsReadCalls).toBe(1);
     expect(forbiddenMatches).toEqual([]);
   });
+
+  test('Amendment 41: list_rules forwards limit/cursor, validates bounds, and drops omitted_reason', async () => {
+    await withBundle({ mode: 'send_it' }, async ({ store, dataDir }) => {
+      const ids: string[] = [];
+      for (const title of ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon']) {
+        const { rule } = await store.upsertOwnerRule({
+          target_kind: 'item',
+          target_id: title,
+          rule_kind: 'tier',
+          tier: LEVEL_SECURE,
+          source_origin: 'dashboard',
+        });
+        ids.push(rule.id);
+      }
+      const receivedPages: Array<{ readonly limit: number; readonly cursor?: string }> = [];
+      const pagedStore: typeof store = {
+        ...store,
+        async listOwnerRules(filter, page) {
+          receivedPages.push(page);
+          const raw = await store.listOwnerRules(filter, page);
+          const all = (Array.isArray(raw) ? raw : raw.rules)
+            .slice()
+            .sort((a, b) => a.id.localeCompare(b.id));
+          const start = page.cursor ? Number(page.cursor) : 0;
+          const slice = all.slice(start, start + page.limit);
+          const next = start + page.limit < all.length ? String(start + page.limit) : null;
+          return { rules: slice, next_cursor: next };
+        },
+      };
+      const unused = () => Promise.reject(new Error('unexpected'));
+      const { gate } = createGateBundle({
+        verbs: {
+          list: unused,
+          read: unused,
+          search: unused,
+          answer: unused,
+          resolveNames: unused,
+        },
+        policy: {
+          get: (): EnginePolicy => ({
+            version: 1,
+            policy_prompt: '',
+            secure_send_mode: 'send_it',
+            owner_direct_send_target: 'owner:test',
+            spending_caps_microusd: {},
+            approved_limit_raises: {},
+            updated_at: 0,
+          }),
+        },
+        settings: { handles: () => false, execute: unused },
+        limits: DEFAULT_LIMITS,
+        nowMs: Date.now,
+        store: pagedStore,
+        dataDir,
+      });
+      const caller = owner();
+
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const out = await gate.manage(caller, {
+          action: 'privacy',
+          op: 'list_rules',
+          limit: 2,
+          ...(cursor ? { cursor } : {}),
+        });
+        expect(out.status).toBe('done');
+        if (out.status !== 'done' || out.action !== 'privacy') throw new Error('expected privacy');
+        expect('omitted_reason' in out).toBe(false);
+        for (const r of out.rules ?? []) seen.push(r.id);
+        cursor = out.next_cursor;
+      } while (cursor !== undefined);
+      expect(seen.sort()).toEqual(ids.sort());
+
+      await gate.manage(caller, { action: 'privacy', op: 'list_rules' });
+      expect(receivedPages.at(-1)).toEqual({ limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT });
+
+      for (const badLimit of [0, -1, 1.5, DEFAULT_LIMITS.LIST_MAX_LIMIT + 1]) {
+        await expect(
+          gate.manage(caller, { action: 'privacy', op: 'list_rules', limit: badLimit }),
+        ).rejects.toThrow(/limit/i);
+      }
+    });
+  });
 });

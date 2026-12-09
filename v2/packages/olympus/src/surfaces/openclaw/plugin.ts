@@ -331,15 +331,6 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
         toolName: OlympusToolName,
         result: unknown,
       ): Promise<OpenClawToolResult> {
-        const approval = extractApproval(result);
-        if (approval) {
-          const urlPart = approval.approval_url ? ` (${approval.approval_url})` : '';
-          return textResult(
-            `Approval required from the owner before continuing: ${approval.summary}${urlPart}`,
-            { approval_required: approval },
-            true,
-          );
-        }
         if (toolName === 'olympus_read') {
           const readResult = result as EngineReadResult;
           if (readResult.direct_send_handoff) {
@@ -352,12 +343,24 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 api.runtime?.channel?.media?.saveMediaBuffer,
               acknowledgeDirectSend: (ack) => rt.client.acknowledgeDirectSend(ack),
             });
-            return delivered.ok
-              ? textResult(JSON.stringify(delivered.receipt), delivered.receipt)
-              : textResult(delivered.error, undefined, true);
+            if (!delivered.ok) return textResult(delivered.error, undefined, true);
           }
           const clean = stripDirectSendHandoff(readResult);
-          return textResult(JSON.stringify(clean), clean);
+          const approvalOnly =
+            Boolean(extractApproval(clean)) &&
+            clean.items.length === 0 &&
+            (clean.messages?.length ?? 0) === 0 &&
+            !readResult.direct_send_handoff;
+          return textResult(JSON.stringify(clean), clean, approvalOnly);
+        }
+        const approval = extractApproval(result);
+        if (approval) {
+          const urlPart = approval.approval_url ? ` (${approval.approval_url})` : '';
+          return textResult(
+            `Approval required from the owner before continuing: ${approval.summary}${urlPart}`,
+            { approval_required: approval },
+            true,
+          );
         }
         return toolName === 'olympus_search'
           ? formatSearchResult(result as SearchResult)

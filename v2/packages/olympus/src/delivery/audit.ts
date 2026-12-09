@@ -39,15 +39,6 @@ export interface FailedDeliveryRef {
 
 export type AuditLogger = ReturnType<typeof createAuditLogger>;
 
-async function fileSizeOrZero(filePath: string): Promise<number> {
-  try {
-    return (await stat(filePath)).size;
-  } catch (err) {
-    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return 0;
-    throw err;
-  }
-}
-
 export function createAuditLogger(params: { readonly dataDir?: string; readonly limits: Limits }) {
   const filePath = params.dataDir ? join(params.dataDir, 'audit.jsonl') : null;
   const pending = new Map<string, PendingDelivery>();
@@ -65,7 +56,15 @@ export function createAuditLogger(params: { readonly dataDir?: string; readonly 
         await mkdir(dirname(filePath), { recursive: true });
         dirReady = true;
       }
-      if (currentBytes === null) currentBytes = await fileSizeOrZero(filePath);
+      if (currentBytes === null) {
+        currentBytes = await stat(filePath).then(
+          (s) => s.size,
+          (err: { code?: unknown }) => {
+            if (err?.code === 'ENOENT') return 0;
+            throw err;
+          },
+        );
+      }
       if (currentBytes > 0 && currentBytes + incoming > params.limits.AUDIT_LOG_MAX_BYTES) {
         await rename(filePath, `${filePath}.1`);
         currentBytes = 0;

@@ -31,29 +31,28 @@ function canonicalize(value: unknown): unknown {
   return out;
 }
 
-export function sanitizeReadInput(input: ReadInput): ReadInput {
-  const out: ReadInput = {};
-  if (Array.isArray(input.item_ids)) out.item_ids = [...input.item_ids];
-  if (typeof input.conversation_id === 'string') out.conversation_id = input.conversation_id;
-  if (typeof input.last_n === 'number') out.last_n = input.last_n;
-  if (input.filter !== undefined) out.filter = input.filter;
-  if (input.order === 'newest_first' || input.order === 'oldest_first') out.order = input.order;
-  if (typeof input.cursor === 'string') out.cursor = input.cursor;
-  if (input.span !== undefined) out.span = input.span;
-  if (typeof input.send_to_owner === 'boolean') out.send_to_owner = input.send_to_owner;
-  if (typeof input.call_id === 'string') out.call_id = input.call_id;
-  return out;
-}
+export const sanitizeReadInput = (input: ReadInput): ReadInput => ({
+  ...(Array.isArray(input.item_ids) ? { item_ids: [...input.item_ids] } : {}),
+  ...(typeof input.conversation_id === 'string' ? { conversation_id: input.conversation_id } : {}),
+  ...(typeof input.last_n === 'number' ? { last_n: input.last_n } : {}),
+  ...(input.filter !== undefined ? { filter: input.filter } : {}),
+  ...(input.order === 'newest_first' || input.order === 'oldest_first'
+    ? { order: input.order }
+    : {}),
+  ...(typeof input.cursor === 'string' ? { cursor: input.cursor } : {}),
+  ...(input.span !== undefined ? { span: input.span } : {}),
+  ...(typeof input.send_to_owner === 'boolean' ? { send_to_owner: input.send_to_owner } : {}),
+  ...(typeof input.call_id === 'string' ? { call_id: input.call_id } : {}),
+});
 
-export function sanitizeAnswerInput(input: AnswerInput): AnswerInput {
-  const out: AnswerInput = { question: input.question };
-  if (Array.isArray(input.item_ids)) out.item_ids = [...input.item_ids];
-  if (input.filter !== undefined) out.filter = input.filter;
-  if (typeof input.conversation_id === 'string') out.conversation_id = input.conversation_id;
-  if (typeof input.deep_read === 'boolean') out.deep_read = input.deep_read;
-  if (typeof input.call_id === 'string') out.call_id = input.call_id;
-  return out;
-}
+export const sanitizeAnswerInput = (input: AnswerInput): AnswerInput => ({
+  question: input.question,
+  ...(Array.isArray(input.item_ids) ? { item_ids: [...input.item_ids] } : {}),
+  ...(input.filter !== undefined ? { filter: input.filter } : {}),
+  ...(typeof input.conversation_id === 'string' ? { conversation_id: input.conversation_id } : {}),
+  ...(typeof input.deep_read === 'boolean' ? { deep_read: input.deep_read } : {}),
+  ...(typeof input.call_id === 'string' ? { call_id: input.call_id } : {}),
+});
 
 export function hashGateRequest(
   verb: 'read' | 'answer' | 'manage' | 'owner_rule',
@@ -65,10 +64,9 @@ export function hashGateRequest(
       : verb === 'answer'
         ? sanitizeAnswerInput(payload as AnswerInput)
         : payload;
-  const copy = { ...(normalized as Record<string, unknown>) };
-  delete copy['call_id'];
+  const { call_id: _ignored, ...rest } = normalized as Record<string, unknown>;
   return createHash('sha256')
-    .update(`${verb}:${JSON.stringify(canonicalize(copy))}`)
+    .update(`${verb}:${JSON.stringify(canonicalize(rest))}`)
     .digest('hex');
 }
 
@@ -115,12 +113,9 @@ export function createApprovalStore(params: {
     for (const [id, rec] of records) {
       if (nowMs >= rec.expires_at) {
         records.delete(id);
-        const bucket = byCallerHash.get(rec.bucket_key);
-        if (bucket) {
-          const kept = bucket.filter((e) => e.approval_id !== id);
-          if (kept.length === 0) byCallerHash.delete(rec.bucket_key);
-          else byCallerHash.set(rec.bucket_key, kept);
-        }
+        const kept = byCallerHash.get(rec.bucket_key)?.filter((e) => e.approval_id !== id) ?? [];
+        if (kept.length === 0) byCallerHash.delete(rec.bucket_key);
+        else byCallerHash.set(rec.bucket_key, kept);
       } else if (rec.expires_at < minExp) {
         minExp = rec.expires_at;
       }
@@ -138,6 +133,8 @@ export function createApprovalStore(params: {
     return byCallerHash.get(`${callerKey}\0${requestHash}`)?.find(match) ?? null;
   };
 
+  const isClaimable = (r: StoredApproval) => r.status === 'approved' && !r.consumed;
+
   return {
     getOrCreatePending(p: {
       readonly callerKey: string;
@@ -152,8 +149,10 @@ export function createApprovalStore(params: {
       const existing = find(p.callerKey, p.requestHash, p.nowMs, (r) => r.status === 'pending');
       if (existing) return toPublic(existing);
       const units = normalizeUnits(p.units);
-      const metadata: Record<string, unknown> = p.metadata ? { ...p.metadata } : {};
-      if (units !== undefined) metadata['units'] = units;
+      const metadata: Record<string, unknown> = {
+        ...(p.metadata ?? {}),
+        ...(units ? { units } : {}),
+      };
       const bucketKey = `${p.callerKey}\0${p.requestHash}`;
       const created: StoredApproval = {
         approval_id: `apr_${randomUUID()}`,
@@ -176,34 +175,16 @@ export function createApprovalStore(params: {
       if (created.expires_at < nextExpiryMs) nextExpiryMs = created.expires_at;
       return toPublic(created);
     },
-    findExistingPending(
-      callerKey: string,
-      requestHash: string,
-      nowMs: number,
-    ): ApprovalRecord | null {
+    findExistingPending(callerKey: string, requestHash: string, nowMs: number) {
       const rec = find(callerKey, requestHash, nowMs, (r) => r.status === 'pending');
       return rec ? toPublic(rec) : null;
     },
-    findApprovedUnconsumed(
-      callerKey: string,
-      requestHash: string,
-      nowMs: number,
-    ): ApprovalRecord | null {
-      const rec = find(
-        callerKey,
-        requestHash,
-        nowMs,
-        (r) => r.status === 'approved' && !r.consumed,
-      );
+    findApprovedUnconsumed(callerKey: string, requestHash: string, nowMs: number) {
+      const rec = find(callerKey, requestHash, nowMs, isClaimable);
       return rec ? toPublic(rec) : null;
     },
-    claimApproved(callerKey: string, requestHash: string, nowMs: number): ApprovalRecord | null {
-      const rec = find(
-        callerKey,
-        requestHash,
-        nowMs,
-        (r) => r.status === 'approved' && !r.consumed,
-      );
+    claimApproved(callerKey: string, requestHash: string, nowMs: number) {
+      const rec = find(callerKey, requestHash, nowMs, isClaimable);
       if (!rec) return null;
       rec.consumed = true;
       return toPublic(rec);
@@ -242,19 +223,16 @@ export function createApprovalStore(params: {
     }),
     listNeedsYou(nowMs: number): readonly NeedsYouItem[] {
       pruneExpired(nowMs);
-      const items: NeedsYouItem[] = [];
-      for (const rec of records.values()) {
-        if (rec.status !== 'pending') continue;
-        items.push({
+      return Array.from(records.values())
+        .filter((rec) => rec.status === 'pending')
+        .map((rec) => ({
           id: `needs_${rec.approval_id}`,
-          kind: 'pending_approval',
+          kind: 'pending_approval' as const,
           title: rec.summary,
           detail: `Requested by ${rec.caller_label}`,
           action_label: 'Review',
           target_id: rec.approval_id,
-        });
-      }
-      return items;
+        }));
     },
     count(nowMs: number): number {
       pruneExpired(nowMs);

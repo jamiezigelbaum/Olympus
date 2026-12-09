@@ -516,7 +516,7 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
               ],
         ...(reqBody.input.filter ? { messages: [], next_cursor: 'cursor-page-2' } : {}),
         ...(reqBody.input.send_to_owner && directSendHandoff
-          ? { direct_send_handoff: directSendHandoff }
+          ? { direct_send: directSendHandoff.receipt, direct_send_handoff: directSendHandoff }
           : {}),
         secure_marker: 'Secure, sent at your request',
         omitted_secure_count: 0,

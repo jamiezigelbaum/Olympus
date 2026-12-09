@@ -32,14 +32,14 @@ export function createTurnCapTracker(limits: Limits) {
   ): void => {
     const cutoff = nowMs - limits.TURN_FALLBACK_WINDOW_MS;
     for (const [key, bucket] of store) {
-      if (bucket.turnId === null) {
-        const kept = bucket.entries.filter((e) => e.ts > cutoff);
-        if (kept.length === 0) store.delete(key);
-        else if (kept.length !== bucket.entries.length) {
-          store.set(key, { turnId: null, lastTs: bucket.lastTs, entries: kept });
-        }
-      } else if (bucket.lastTs <= cutoff) {
-        store.delete(key);
+      if (bucket.turnId !== null) {
+        if (bucket.lastTs <= cutoff) store.delete(key);
+        continue;
+      }
+      const kept = bucket.entries.filter((e) => e.ts > cutoff);
+      if (kept.length === 0) store.delete(key);
+      else if (kept.length !== bucket.entries.length) {
+        store.set(key, { turnId: null, lastTs: bucket.lastTs, entries: kept });
       }
     }
   };
