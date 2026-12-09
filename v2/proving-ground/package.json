@@ -6,6 +6,7 @@
   "type": "module",
   "dependencies": {
     "@olympus/memory-core": "workspace:*",
-    "@olympus/olympus": "workspace:*"
+    "@olympus/olympus": "workspace:*",
+    "ajv": "^8.18.0"
   }
 }

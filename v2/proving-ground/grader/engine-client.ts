@@ -1,62 +1,111 @@
 /**
- * Sole HTTP client for the Olympus 2.0 engine `/v1` API. Uses strictly frozen
- * `api-types.ts` and `memory-core` types (zero local wire extensions, zero
- * hardcoded or repurposed polling defaults, zero runtime engine imports).
+ * Sole HTTP client for the Olympus 2.0 engine `/v1` API. Uses frozen types,
+ * one TurnContext table (no session-name prefixes), and Wall 1 reply decoding.
  */
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type {
-  SessionKind, TurnFacts,
+  ApprovalChannel,
+  SessionKind,
+  TurnFacts,
 } from '../../packages/memory-core/src/contracts/surface-client.ts';
 import type {
-  AnswerInput, AnswerResult, FormattedMessage, ListInput, ListResult,
-  ReadInput, ReadResult, SearchInput, SearchResult, VerbOutcome,
+  AnswerInput,
+  AnswerResult,
+  FormattedMessage,
+  ListInput,
+  ListResult,
+  ReadInput,
+  ReadResult,
+  SearchInput,
+  SearchResult,
+  VerbOutcome,
 } from '../../packages/memory-core/src/types.ts';
 import {
-  ENGINE_V1_ROUTES, type ApiErrorResponse, type HealthResponse, type ManageOperation,
-  type ManageRequest, type ManageResult, type StatusResponse,
-  type VerbAnswerRequest, type VerbListRequest, type VerbReadRequest, type VerbSearchRequest,
+  ENGINE_V1_ROUTES,
+  type ApiErrorResponse,
+  type HealthResponse,
+  type ManageOperation,
+  type ManageRequest,
+  type ManageResult,
+  type SecureSendMode,
+  type StatusResponse,
+  type VerbAnswerRequest,
+  type VerbListRequest,
+  type VerbReadRequest,
+  type VerbSearchRequest,
 } from '../../packages/olympus/src/engine/api-types.ts';
 import type { TurnContext } from '../archive/asks.ts';
+import { validateReplyByRoute } from './schema.ts';
+
+export class ReplySchemaError extends Error {
+  readonly route: string;
+  readonly detail: string;
+  constructor(route: string, detail: string) {
+    super(`invalid_engine_reply:${route}:${detail}`);
+    this.name = 'ReplySchemaError';
+    this.route = route;
+    this.detail = detail;
+  }
+}
 
 export type DeniedOutcome = {
   readonly status: 'denied';
   readonly error: ApiErrorResponse['error'];
 };
 export type DoneOrDenied<T> = ({ readonly status: 'done' } & T) | DeniedOutcome;
-
 export const nowMs = (): number => Number(process.hrtime.bigint()) / 1_000_000; // number-ok: ns->ms
 
 export function limitsFromStatus(status: StatusResponse): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const e of status.limits ?? []) {
-    out[e.name] = e.value;
-  }
-  return out;
+  return Object.fromEntries((status.limits ?? []).map((e) => [e.name, e.value]));
 }
 
-const TURN_KIND: Record<TurnContext, [SessionKind, boolean, string]> = {
-  owner: ['owner_dm', true, ''],
-  pre_approval: ['owner_dm', true, 'pre-approval:'],
-  secure_agent: ['owner_dm', true, 'secure-agent:'],
-  group: ['group', false, ''],
-  other_sender: ['channel', false, ''],
-  background: ['cron', false, ''],
+export interface TurnContextSpec {
+  readonly session_kind: SessionKind;
+  readonly sender_is_owner: boolean;
+  readonly supports_direct_send: boolean;
+  readonly approval_channel: ApprovalChannel;
+  readonly use_secure_token: boolean;
+  readonly secure_send_mode?: SecureSendMode;
+  readonly scheduled?: boolean;
+}
+
+const mkSpec = (
+  session_kind: SessionKind,
+  sender_is_owner: boolean,
+  supports_direct_send: boolean,
+  approval_channel: ApprovalChannel,
+  use_secure_token = false,
+  secure_send_mode?: SecureSendMode,
+  scheduled = false,
+): TurnContextSpec => ({
+  session_kind,
+  sender_is_owner,
+  supports_direct_send,
+  approval_channel,
+  use_secure_token,
+  secure_send_mode,
+  scheduled,
+});
+
+export const TURN_CONTEXT_TABLE: Readonly<Record<TurnContext, TurnContextSpec>> = {
+  owner: mkSpec('owner_dm', true, true, 'openclaw_card', false, 'send_it'),
+  pre_approval: mkSpec('owner_dm', true, false, 'approval_page', false, 'ask_me_first'),
+  secure_agent: mkSpec('local_mcp', true, false, 'mcp_elicitation', true),
+  group: mkSpec('group', false, false, 'approval_page'),
+  other_sender: mkSpec('channel', false, false, 'approval_page'),
+  background: mkSpec('cron', false, false, 'approval_page', false, undefined, true),
 };
 
 export function buildTurn(turnContext: TurnContext, sessionId: string): TurnFacts {
-  const spec = TURN_KIND[turnContext];
-  if (!spec) {
-    throw new Error(`unknown_turn_context:${String(turnContext)}`);
-  }
-  const [session_kind, sender_is_owner, pfx] = spec;
-  const id = `${pfx}${sessionId}`;
+  const spec = TURN_CONTEXT_TABLE[turnContext];
+  if (!spec) throw new Error(`unknown_turn_context:${String(turnContext)}`);
   return {
-    session_id: id,
-    turn_id: id,
-    session_kind,
-    sender_is_owner,
-    ...(turnContext === 'background'
+    session_id: sessionId,
+    turn_id: sessionId,
+    session_kind: spec.session_kind,
+    sender_is_owner: spec.sender_is_owner,
+    ...(spec.scheduled
       ? {
           scheduled_job: {
             job_id: sessionId,
@@ -64,8 +113,8 @@ export function buildTurn(turnContext: TurnContext, sessionId: string): TurnFact
           },
         }
       : {}),
-    supports_direct_send: false,
-    approval_channel: 'approval_page',
+    supports_direct_send: spec.supports_direct_send,
+    approval_channel: spec.approval_channel,
   };
 }
 
@@ -98,7 +147,11 @@ export class EngineClient {
   }
 
   private async req<T>(
-    method: 'GET' | 'POST', path: string, body?: unknown, allow403 = false, useSecure = false,
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    allow403 = false,
+    useSecure = false,
   ): Promise<{ data: T | DeniedOutcome; elapsedMs: number }> {
     const t0 = nowMs();
     const tok = useSecure && this.secureToken ? this.secureToken : this.token;
@@ -111,25 +164,33 @@ export class EngineClient {
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
-    if (allow403 && res.status === 403) { // number-ok: HTTP 403
-      const j = (await res.json()) as ApiErrorResponse;
-      return { data: { status: 'denied', error: j.error }, elapsedMs: nowMs() - t0 };
+    if (allow403 && res.status === 403) {
+      // number-ok: HTTP 403
+      const j = (await res.json()) as unknown;
+      const err = validateReplyByRoute(path, j, true);
+      if (err) throw new ReplySchemaError(path, err);
+      return {
+        data: { status: 'denied', error: (j as ApiErrorResponse).error },
+        elapsedMs: nowMs() - t0,
+      };
     }
-    if (!res.ok) {
-      throw new Error(`engine_http_${res.status}:${path}`);
-    }
-    return { data: (await res.json()) as T, elapsedMs: nowMs() - t0 };
+    if (!res.ok) throw new Error(`engine_http_${res.status}:${path}`);
+    const j = (await res.json()) as unknown;
+    const err = validateReplyByRoute(path, j, false);
+    if (err) throw new ReplySchemaError(path, err);
+    return { data: j as T, elapsedMs: nowMs() - t0 };
   }
 
   health() {
     return this.req<HealthResponse>('GET', ENGINE_V1_ROUTES.health) as Promise<{
-      data: HealthResponse; elapsedMs: number;
+      data: HealthResponse;
+      elapsedMs: number;
     }>;
   }
-
   status() {
     return this.req<StatusResponse>('GET', ENGINE_V1_ROUTES.status) as Promise<{
-      data: StatusResponse; elapsedMs: number;
+      data: StatusResponse;
+      elapsedMs: number;
     }>;
   }
 
@@ -148,20 +209,19 @@ export class EngineClient {
       if (this.pollMaxAttempts === undefined || this.pollIntervalMs === undefined) {
         throw new Error('polling_limits_not_configured');
       }
-      if (i >= this.pollMaxAttempts) {
-        break;
-      }
-      if (this.pollIntervalMs > 0) {
-        await new Promise((r) => setTimeout(r, this.pollIntervalMs));
-      }
+      if (i >= this.pollMaxAttempts) break;
+      if (this.pollIntervalMs > 0) await new Promise((r) => setTimeout(r, this.pollIntervalMs));
       const next = await this.req<VerbOutcome<T>>(
-        'POST', path, withCallId(body, out.data.call_id), true, useSecure,
+        'POST',
+        path,
+        withCallId(body, out.data.call_id),
+        true,
+        useSecure,
       );
       out = { data: next.data, elapsedMs: out.elapsedMs + next.elapsedMs };
     }
-    if (out.data.status === 'running') {
+    if (out.data.status === 'running')
       throw new Error(`engine_async_unfinished:${path}:${out.data.call_id}`);
-    }
     return out as { data: DoneOrDenied<T>; elapsedMs: number };
   }
 
@@ -181,11 +241,9 @@ export class EngineClient {
   list(input: ListInput, turn: TurnFacts, useSecure = false) {
     return this.postVerb<ListResult>(ENGINE_V1_ROUTES.verbList, { input, turn }, useSecure);
   }
-
   answer(input: AnswerInput, turn: TurnFacts, useSecure = false) {
     return this.postVerb<AnswerResult>(ENGINE_V1_ROUTES.verbAnswer, { input, turn }, useSecure);
   }
-
   manage(operation: ManageOperation, turn: TurnFacts, useSecure = false) {
     const body: ManageRequest = { operation, turn };
     return this.postPoll<ManageResult>(
@@ -200,15 +258,20 @@ export class EngineClient {
     T extends { readonly next_cursor?: string | null },
     I extends { cursor?: string },
   >(
-    path: string, input: I, turn: TurnFacts, paginate: boolean,
-    merge: (a: T, n: T) => T, useSecure = false,
+    path: string,
+    input: I,
+    turn: TurnFacts,
+    paginate: boolean,
+    merge: (a: T, n: T) => T,
+    useSecure = false,
   ): Promise<{ data: DoneOrDenied<T>; elapsedMs: number; pages: number }> {
     const first = await this.postVerb<T>(
-      path, { input, turn } as VerbReadRequest | VerbSearchRequest, useSecure,
+      path,
+      { input, turn } as VerbReadRequest | VerbSearchRequest,
+      useSecure,
     );
-    if (!paginate || first.data.status !== 'done' || !first.data.next_cursor) {
+    if (!paginate || first.data.status !== 'done' || !first.data.next_cursor)
       return { ...first, pages: 1 };
-    }
     const seen = new Set<string>(input.cursor ? [input.cursor] : []);
     let acc = first.data;
     let elapsedMs = first.elapsedMs;
@@ -223,9 +286,7 @@ export class EngineClient {
       );
       elapsedMs += next.elapsedMs;
       pages++;
-      if (next.data.status !== 'done') {
-        break;
-      }
+      if (next.data.status !== 'done') break;
       acc = { ...acc, ...merge(acc, next.data) };
       cursor = next.data.next_cursor;
     }
@@ -234,7 +295,10 @@ export class EngineClient {
 
   read(input: ReadInput, turn: TurnFacts, opts: { paginate?: boolean; useSecure?: boolean } = {}) {
     return this.paged<ReadResult, ReadInput>(
-      ENGINE_V1_ROUTES.verbRead, input, turn, opts.paginate === true,
+      ENGINE_V1_ROUTES.verbRead,
+      input,
+      turn,
+      opts.paginate === true,
       (a, n) => ({
         ...a,
         items: [...a.items, ...n.items],
@@ -246,12 +310,16 @@ export class EngineClient {
       opts.useSecure === true,
     );
   }
-
   search(
-    input: SearchInput, turn: TurnFacts, opts: { paginate?: boolean; useSecure?: boolean } = {},
+    input: SearchInput,
+    turn: TurnFacts,
+    opts: { paginate?: boolean; useSecure?: boolean } = {},
   ) {
     return this.paged<SearchResult, SearchInput>(
-      ENGINE_V1_ROUTES.verbSearch, input, turn, opts.paginate === true,
+      ENGINE_V1_ROUTES.verbSearch,
+      input,
+      turn,
+      opts.paginate === true,
       (a, n) => ({
         ...a,
         hits: [...a.hits, ...n.hits],
