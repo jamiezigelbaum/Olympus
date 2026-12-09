@@ -11,8 +11,10 @@
     "./conformance/gate-manage-names": "./conformance/gate-manage-names.ts"
   },
   "dependencies": {
+    "@cfworker/json-schema": "4.1.8",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@olympus/memory-core": "workspace:*"
+    "@olympus/memory-core": "workspace:*",
+    "@simplewebauthn/server": "^14.1.0"
   },
   "peerDependencies": {
     "openclaw": ">=2026.12.5"

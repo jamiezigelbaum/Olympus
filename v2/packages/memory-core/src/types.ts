@@ -312,6 +312,15 @@ export function isStrongIdentityKind(kind: string): kind is StrongIdentityKind {
   return (STRONG_IDENTITY_KINDS as readonly string[]).includes(kind);
 }
 export type IdentityNameSource = 'contact' | 'profile' | 'raw';
+/**
+ * The standing of a name's source, lowest first (L0 Amendment 39). Written once here; the store
+ * compares by it and no other file keeps its own order.
+ */
+export const IDENTITY_NAME_SOURCE_ORDER: readonly IdentityNameSource[] = [
+  'raw',
+  'profile',
+  'contact',
+];
 
 export interface Identity {
   readonly id: string;
@@ -546,7 +555,7 @@ export interface FormattedMessage {
   readonly formatted_line: string | null;
   readonly text: string | null;
   readonly secure: boolean;
-  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'deleted';
+  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'deleted' | 'sent_to_owner';
 }
 
 // Re-export the four verbs' inputs and results from verb-types.ts (freeze review section J).

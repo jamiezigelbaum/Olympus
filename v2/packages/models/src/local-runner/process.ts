@@ -140,21 +140,34 @@ export async function sleepUntilEvent(
   });
 }
 
+export async function raceAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  onAbort?: () => void,
+): Promise<T> {
+  promise.catch(() => undefined);
+  if (signal.aborted) {
+    onAbort?.();
+    throw signal.reason;
+  }
+  let onSignal: (() => void) | undefined;
+  const aborted = new Promise<never>((_, rej) => {
+    onSignal = () => {
+      onAbort?.();
+      rej(signal.reason);
+    };
+    signal.addEventListener('abort', onSignal, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    if (onSignal) signal.removeEventListener('abort', onSignal);
+  }
+}
+
 export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(runnerCancel(signal.reason));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(runnerCancel(signal.reason));
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
+  return raceAbort(promise, signal).catch((err) => {
+    throw signal.aborted ? runnerCancel(signal.reason) : err;
   });
 }
