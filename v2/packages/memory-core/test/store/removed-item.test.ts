@@ -4,6 +4,7 @@ import { test } from '../../../../testkit.ts';
 import type { Store, UpsertItemInput } from '../../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openDatabase } from '../../src/store/driver.ts';
+import { hashItemId } from '../../src/store/helpers.ts';
 import {
   createMetadataReadScope,
   LEVEL_PRIVATE,
@@ -163,6 +164,15 @@ for (const { tier, tierSource } of startingLevels) {
         await withEndedItemStore(async ({ store: fresh, db: freshDb }) => {
           const freshInput = await inputFor(fresh, prior);
           if (tierSource === 'owner_rule') await setRule(fresh, freshInput, tier);
+          if (tierSource === 'manual') {
+            await fresh.upsertOwnerRule({
+              target_kind: 'item',
+              target_id: hashItemId(freshInput.account_id, freshInput.external_id),
+              rule_kind: 'tier',
+              tier,
+              source_origin: 'migrator',
+            });
+          }
           const expected = await fresh.upsertItem({
             ...redelivery,
             account_id: freshInput.account_id,

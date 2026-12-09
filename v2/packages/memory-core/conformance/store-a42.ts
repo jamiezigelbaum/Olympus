@@ -231,6 +231,14 @@ export function registerStoreA42Conformance({
         };
         const beforeCalls = screenCalls();
         const expected = secretReceipt(itemId, tierSource);
+        const importSettled = () =>
+          store.importSettledItem({
+            ...changed,
+            settled_tier: LEVEL_PRIVATE,
+            settled_tier_source: 'judge',
+            judged_hash: newHash,
+            screened_hash: newHash,
+          });
         const itemWrites: readonly (() => Promise<UpsertItemResult>)[] = [
           () => store.upsertItem(delivery),
           () => store.upsertItem(changed),
@@ -255,14 +263,7 @@ export function registerStoreA42Conformance({
               extract_status: 'failed',
               extract_error: 'failed',
             }),
-          () =>
-            store.importSettledItem({
-              ...changed,
-              settled_tier: LEVEL_PRIVATE,
-              settled_tier_source: 'judge',
-              judged_hash: newHash,
-              screened_hash: newHash,
-            }),
+          importSettled,
           () =>
             store.upsertItem({
               ...changed,
@@ -272,7 +273,8 @@ export function registerStoreA42Conformance({
           () => store.upsertItem({ ...changed, status: 'live' }),
         ];
         for (const write of itemWrites) {
-          expect(await expectNoWrite(fixture, itemId, write)).toEqual(expected);
+          const receipt = write === importSettled ? { ...expected, kept_by_rule: null } : expected;
+          expect(await expectNoWrite(fixture, itemId, write)).toEqual(receipt);
         }
 
         const derivedWrites = [
