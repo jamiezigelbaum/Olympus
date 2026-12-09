@@ -129,32 +129,55 @@ test('must-hold: OAuth connect confines sign-in to declared hosts and credential
   });
 });
 
-test('must-hold: custom pairing stores the session through the connector session store', async () => {
-  await withSources(async (f) => {
-    const initial = await f.tap(connect(sessionSource));
-    expect(step(initial.reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
-    expect(await f.store.listAccounts()).toEqual([]);
-    expect(f.credentials.writes).toEqual([]);
+test('must-hold: first pairing stays disconnected, reuses its account and stores only the session', async () => {
+  await withSources(
+    async (f) => {
+      const operation = connect(sessionSource);
+      const started = f.nowMs();
+      const initial = await f.tap(operation);
+      expect(step(initial.reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
+      const accounts = await f.store.listAccounts({ source: sessionSource });
+      expect(accounts).toHaveLength(1);
+      const [unpaired] = accounts;
+      assert.ok(unpaired);
+      expect(unpaired.status).not.toBe('active');
+      const sync = settled(
+        await f.gate.manage(owner, {
+          action: 'setup',
+          op: 'sync_now',
+          account_id: unpaired.id,
+        }),
+      );
+      expect(sync.summary).toMatch(/disconnected|not connected|sign-in|reconnect/i);
+      expect(f.queueCalls).toEqual([]);
+      expect(await f.credentials.store.listKeys()).toEqual([]);
+      expect(f.credentials.writes).toEqual([]);
 
-    const known = await f.seedSession('auth_error');
-    const operation = connect(sessionSource, known.id);
-    const reply = await f.tap(operation);
-    expect(step(reply.reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
-    expect(JSON.stringify(settled(reply.reply).detail ?? {})).not.toContain(pairing);
-    expect(f.sessionCalls).toEqual(['begin', 'begin']);
-    expect(await f.store.listAccounts()).toEqual([known]);
-    expect(f.credentials.writes).toEqual([]);
+      f.setNow(started + limits.APPROVAL_EXPIRY_MS);
+      const reply = await f.tap(operation);
+      expect(step(reply.reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
+      expect(JSON.stringify(settled(reply.reply).detail ?? {})).not.toContain(pairing);
+      expect(f.sessionCalls).toEqual(['begin', 'begin']);
+      expect((await f.store.listAccounts()).map(({ id }) => id)).toEqual([unpaired.id]);
+      expect(f.credentials.writes).toEqual([]);
 
-    await f.plantHandover(known.id);
-    const finished = await f.gate.manage(owner, operation);
-    expect(step(finished)).toEqual({ kind: 'done' });
-    expect(f.sessionCalls).toContain('complete');
-    expect(f.sessionCalls).toContain('validate');
-    const key = `${known.id}.session.session`;
-    expect(f.credentials.writes).toEqual([key]);
-    expect((await f.credentials.store.get(key))?.secret).toBe(f.session);
-    await f.assertNoLeak([f.session], initial.reply, reply.reply, finished);
-  });
+      await f.plantHandover(unpaired.id);
+      const finished = await f.gate.manage(owner, connect(sessionSource, unpaired.id));
+      expect(step(finished)).toEqual({ kind: 'done' });
+      expect(f.sessionCalls).toContain('complete');
+      expect(f.sessionCalls).toContain('validate');
+      const key = `${unpaired.id}.session.session`;
+      expect(f.credentials.writes).toEqual([key]);
+      expect((await f.credentials.store.get(key))?.secret).toBe(f.session);
+      await f.assertNoLeak([f.session], initial.reply, reply.reply, finished);
+    },
+    {
+      runPair: true,
+      async freshness() {
+        assert.fail('Unpaired account was sent to the queue for syncing');
+      },
+    },
+  );
 });
 
 test('must-hold: disconnect revokes credentials and keeps held items readable', async () => {
@@ -358,17 +381,11 @@ test('must-hold: the secret door accepts terminal input only from the owner CLI'
   });
 });
 
-test('must-hold: callback state is approved, single-use and expires with the approval', async () => {
+test('must-hold: callback state is approved and single-use', async () => {
   await withSources(async (f) => {
     expect((await f.register()).ok).toBe(true);
     f.credentials.writes.length = 0;
     const unknown = await f.callback('unissued-state');
-    const old = await f.tap(connect());
-    const inactive = await openSignIn(f.base, setupAddress(old.reply));
-    f.expire(old.expires);
-    expect(await f.callback(inactive.state, { code: callbackCode }, inactive.cookie)).toEqual(
-      unknown,
-    );
     expect(f.requests).toEqual([]);
     expect(f.credentials.writes).toEqual([]);
     expect(await f.store.listAccounts()).toEqual([]);

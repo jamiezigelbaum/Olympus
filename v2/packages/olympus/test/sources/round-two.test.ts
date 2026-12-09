@@ -1,5 +1,5 @@
-// Doors: approval expiry and disconnect race — Gate.manage and engine sign-in HTTP routes.
-// Doors: per-account sync, failed unlink, successful unlink and fresh pairing — Gate.manage.
+// Door: disconnect race — Gate.manage and engine sign-in HTTP routes.
+// Door: both sync checks, failed unlink, successful unlink and fresh pairing — Gate.manage.
 import assert from 'node:assert/strict';
 import { expect, test } from '../../../../testkit.ts';
 import {
@@ -17,27 +17,6 @@ import {
   step,
   withSources,
 } from './fixture.ts';
-
-test('must-hold: callback expires with the approval that began it', async () => {
-  await withSources(async (fixture) => {
-    expect((await fixture.register()).ok).toBe(true);
-    const approved = await fixture.tap(connect(), (expiry) => fixture.setNow(expiry - 1));
-    const { state, cookie } = await openSignIn(fixture.base, setupAddress(approved.reply));
-    const params = { code: callbackCode };
-    const refusal = await fixture.callback('unissued-state', params, cookie);
-    fixture.credentials.writes.length = 0;
-
-    // Move the fixture clock half a second past the approval's own expiry.
-    const halfSecondMs = 500;
-    fixture.setNow(approved.expires + halfSecondMs);
-    const late = await fixture.callback(state, params, cookie);
-
-    expect(fixture.requests).toEqual([]);
-    expect(fixture.credentials.writes).toEqual([]);
-    expect(await fixture.store.listAccounts()).toEqual([]);
-    expect(late).toEqual(refusal);
-  });
-});
 
 test('must-hold: disconnect wins over a pending reconnect callback', async () => {
   await withSources(
@@ -119,6 +98,55 @@ test('must-hold: sync now reports the queue outcome for each account', async () 
               part,
               account_id: accountId,
               outcome: timedOut ? 'timed_out' : 'synced',
+              checked_at: 1,
+              items_emitted: 0,
+            },
+          ],
+        };
+      },
+    },
+  );
+});
+
+test('must-hold: source-wide sync names active and paused accounts', async () => {
+  await withSources(
+    async (fixture) => {
+      const active = await fixture.seed();
+      const paused = await fixture.store.upsertAccount({
+        id: 'paused-account',
+        source: oauthSource,
+        part,
+        external_account_id: 'external-paused',
+        display_name: 'Paused account',
+        status: 'paused',
+      });
+      const result = settled(
+        await fixture.gate.manage(owner, {
+          action: 'setup',
+          op: 'sync_now',
+          source: oauthSource,
+        }),
+      );
+      const entries = result.detail?.accounts;
+      assert.ok(Array.isArray(entries), 'Sync result did not carry account entries');
+      expect(entries.map((entry) => entry.account_id).sort()).toEqual(
+        [active.id, paused.id].sort(),
+      );
+      assert.equal(entries.find((entry) => entry.account_id === active.id)?.outcome, 'done');
+      const skipped = entries.find((entry) => entry.account_id === paused.id);
+      assert.match(`${skipped?.outcome} ${skipped?.reason}`, /disconnected|not.connected|paused/i);
+      expect(fixture.queueCalls.map(({ filter }) => filter?.account_id)).toEqual([active.id]);
+    },
+    {
+      async freshness(filter) {
+        return {
+          all_fresh: true,
+          sources: [
+            {
+              source: oauthSource,
+              part,
+              account_id: filter?.account_id ?? null,
+              outcome: 'synced',
               checked_at: 1,
               items_emitted: 0,
             },

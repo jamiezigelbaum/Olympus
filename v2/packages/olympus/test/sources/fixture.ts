@@ -36,7 +36,7 @@ import {
   createMemoryFolderHolder,
 } from '../engine-test-helpers.ts';
 
-const turn: TurnFacts = {
+export const turn: TurnFacts = {
   session_id: 'fixture-session',
   turn_id: 'fixture-turn',
   session_kind: 'owner_dm',
@@ -147,7 +147,7 @@ function fakeConnector(descriptor: SourceDescriptor): Connector {
   };
 }
 
-function recordingCredentials() {
+function recordingCredentials(beforeWrite?: (step: string) => void) {
   const values = new Map<string, Awaited<ReturnType<CredentialStore['get']>>>();
   const backing: CredentialStore = {
     async get(key) {
@@ -172,10 +172,12 @@ function recordingCredentials() {
     store: {
       ...backing,
       async set(key: string, value: string, metadata?: CredentialMetadata) {
+        beforeWrite?.('credential.set');
         writes.push(key);
         await backing.set(key, value, metadata);
       },
       async delete(key: string) {
+        beforeWrite?.('credential.delete');
         writes.push(key);
         return backing.delete(key);
       },
@@ -237,10 +239,11 @@ interface FixtureOptions {
   runPair?: boolean;
   failUnlink?: boolean;
   freshness?: Queue['requestFreshness'];
+  beforeWrite?: (step: string) => void;
 }
 
 async function startFixture(dataDir: string, options: FixtureOptions) {
-  const credentials = recordingCredentials();
+  const credentials = recordingCredentials(options.beforeWrite);
   const { server, requests, undeclared, undeclaredRequests, tokenEntered, tokenRelease } = provider(
     options.holdToken ?? false,
   );
@@ -353,8 +356,18 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
             limits: mergedLimits,
             secretScreen: createScriptedSecretScreen(),
           });
-          realStore = opened;
-          return opened;
+          realStore = {
+            ...opened,
+            async upsertAccount(input) {
+              options.beforeWrite?.('account.upsert');
+              return opened.upsertAccount(input);
+            },
+            async updateAccountHealth(id, patch) {
+              options.beforeWrite?.('account.updateHealth');
+              return opened.updateAccountHealth(id, patch);
+            },
+          };
+          return realStore;
         },
         gate: {
           ...gateModule,
@@ -451,17 +464,14 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
           restore();
         }
       },
-      async tap(operation: ManageOperation, beforeManage?: (expiry: number) => void) {
+      async tap(operation: ManageOperation) {
         const check = await gate.checkApproval(owner, { verb: 'manage', operation, turn });
         if (!check) throw new Error('Expected the gate to ask for a tap');
-        const approved = await gate.decideApproval(owner, check.approval_id, 'approve', 'openclaw');
-        beforeManage?.(approved.expires_at);
+        await gate.decideApproval(owner, check.approval_id, 'approve', 'openclaw');
         const reply = await gate.manage(owner, operation);
-        return { reply, expires: approved.expires_at };
+        return { reply };
       },
-      expire(expires: number) {
-        now = expires + 1;
-      },
+      nowMs,
       setNow(ms: number) {
         now = ms;
       },
