@@ -17,6 +17,7 @@ import { DEFAULT_LIMITS } from '../src/limits.ts';
 import { LEVEL_PRIVATE, LEVEL_SECURE } from '../src/types.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
 import { registerStoreEditsConformance } from './store-edits-reactions.ts';
+import { registerStoreFoldersConformance } from './store-folders.ts';
 import { registerStoreIsolationConformance } from './store-isolation.ts';
 import { registerStoreMembersConformance } from './store-members.ts';
 import { registerStorePagingConformance } from './store-paging.ts';
@@ -298,5 +299,6 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     registerStoreIsolationConformance({ ...shared, label });
     registerStoreMembersConformance(shared);
     registerStoreWallsConformance(shared);
+    registerStoreFoldersConformance(shared);
   });
 }
