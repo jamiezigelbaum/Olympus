@@ -211,7 +211,8 @@ export const createQueue: CreateQueue = (deps: QueueDeps): Queue => {
       const busy =
         inFlightWrites + activeSyncs + STAGES.reduce((sum, s) => sum + stageInFlight[s], 0);
       if (busy === 0) {
-        journalClearOwedSince = (await deps.store.settleJournal()).clear_owed_since;
+        journalClearOwedSince = (await trackedWrite(() => deps.store.settleJournal()))
+          .clear_owed_since;
       }
       if (state !== 'running' || wakeupQueued) continue;
       rearmWakeTimer();

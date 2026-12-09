@@ -2,7 +2,7 @@
 // and /v1/ingest handler (Plan 9, R31, Amendments 5, 7, 11).
 
 import { createHash } from 'node:crypto';
-import type { NormalizedItem } from '../contracts/connector.ts';
+import type { NormalizedBatch, NormalizedItem } from '../contracts/connector.ts';
 import type { Store } from '../contracts/store.ts';
 import type { SurfaceTokenRecord } from '../contracts/surface-client.ts';
 import type { Limits } from '../limits.ts';
@@ -56,6 +56,48 @@ const hashExternalEntityId = (kind: string, accountId: string, externalId: strin
     .digest('hex');
 
 const EXTRACT_MEDIA = new Set(['audio', 'image', 'document', 'video']);
+const lastCommittedPayload = new WeakMap<Store, Map<string, string>>();
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+function hashBatchPayload(
+  accountId: string,
+  source: string,
+  defaultPart: string,
+  batch: NormalizedBatch,
+): string {
+  return createHash('sha256')
+    .update(
+      canonicalJson({
+        accountId,
+        source,
+        defaultPart,
+        conversations: batch.conversations ?? null,
+        folders: batch.folders ?? null,
+        items: batch.items,
+      }),
+    )
+    .digest('hex');
+}
+
+function sameCursorJson(
+  stored: string | undefined,
+  next: Readonly<Record<string, unknown>>,
+): boolean {
+  if (stored === undefined) return false;
+  try {
+    return canonicalJson(JSON.parse(stored)) === canonicalJson(next);
+  } catch {
+    return false;
+  }
+}
 
 export function orderByParent<T>(
   rows: readonly T[],
@@ -123,19 +165,17 @@ export async function commitNormalizedBatch(
   }
   const { batch } = check;
   const { store, accountId, source } = opts;
-  const nextCursorJson = batch.cursor !== undefined ? JSON.stringify(batch.cursor) : null;
-  if (nextCursorJson !== null && Object.keys(batch.cursor!).length > 0) {
+  const nextCursor = batch.cursor;
+  const nextCursorJson = nextCursor !== undefined ? JSON.stringify(nextCursor) : null;
+  const payloadHash = hashBatchPayload(accountId, source, opts.defaultPart, batch);
+
+  const advanceCursorIfNeeded = async (): Promise<void> => {
+    if (nextCursor === undefined || nextCursorJson === null) return;
     const existingAccount = await store.getAccount(accountId);
-    if (existingAccount?.cursor_json === nextCursorJson) {
-      return {
-        accepted: batch.items.length,
-        created: 0,
-        updated: 0,
-        rejected: 0,
-        validationFailed: false,
-      };
+    if (!sameCursorJson(existingAccount?.cursor_json, nextCursor)) {
+      await store.updateAccountHealth(accountId, { cursor_json: nextCursorJson });
     }
-  }
+  };
 
   const scope = opts.readScope ?? createPrivateReadScope('connector-resolve');
   const convMap = opts.convCache ?? new Map<string, string>();
@@ -169,6 +209,16 @@ export async function commitNormalizedBatch(
   };
 
   const runWrites = async () => {
+    if (lastCommittedPayload.get(store)?.get(accountId) === payloadHash) {
+      await advanceCursorIfNeeded();
+      return {
+        accepted: 0,
+        created: 0,
+        updated: 0,
+        rejected: 0,
+        validationFailed: false,
+      };
+    }
     for (const c of orderExternal(batch.conversations)) {
       const parentConvId = c.parent_external_id ? await resolveConvId(c.parent_external_id) : null;
       const saved = await store.upsertConversation({
@@ -277,9 +327,13 @@ export async function commitNormalizedBatch(
           reply_to_external_ids: item.reply_to_external_ids,
         });
         itemMap.set(item.external_id, res.item_id);
-        accepted += 1;
-        created += res.created ? 1 : 0;
-        updated += res.created ? 0 : 1;
+        if (res.created) {
+          accepted += 1;
+          created += 1;
+        } else if (res.body_changed) {
+          accepted += 1;
+          updated += 1;
+        }
       } catch (err) {
         if (err instanceof Error && /parent item not found/i.test(err.message)) {
           rejected += 1;
@@ -290,8 +344,14 @@ export async function commitNormalizedBatch(
       }
     }
 
-    if (rejected === 0 && nextCursorJson !== null) {
-      await store.updateAccountHealth(accountId, { cursor_json: nextCursorJson });
+    if (rejected === 0) {
+      let byAccount = lastCommittedPayload.get(store);
+      if (!byAccount) {
+        byAccount = new Map<string, string>();
+        lastCommittedPayload.set(store, byAccount);
+      }
+      byAccount.set(accountId, payloadHash);
+      await advanceCursorIfNeeded();
     }
     if (accepted > 0) opts.onEmit?.();
     return {
