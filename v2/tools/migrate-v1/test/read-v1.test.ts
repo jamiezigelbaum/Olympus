@@ -1,3 +1,4 @@
+import { fixtureAudio, writeReaderArchive } from './archive-with-audio.ts';
 // Integration proof of L8 migrator reader on LH's made-up v1 data root (V1_FIXTURE.md),
 // all 5 lead must-holds, audit regressions, names-only files, and work-folder checks.
 // Builds every synthetic v1 file through v2/proving-ground/archive/v1-writer.ts (zero SQL here).
@@ -35,7 +36,6 @@ import {
 import v1Schemas from '../../../proving-ground/archive/v1-schemas.json' with { type: 'json' };
 import {
   readV1FixtureRows,
-  writeV1DataRoot,
   writeV1Extraction,
   writeV1Ledger,
   writeV1NamedFile,
@@ -976,19 +976,22 @@ interface CollectedItem {
   settlement: MigratedItemSettlement;
 }
 
-function makeArchive(dir: string) {
+async function makeArchive(dir: string) {
   const rng = new SeededRng(42);
   const canaries = buildCanaries(rng);
   const v1Root = join(dir, 'v1-data');
-  writeV1DataRoot({ v1Root, rng, scale: 'small', canaries });
+  await writeReaderArchive(dir, { v1Root, rng, scale: 'small', canaries }, fixtureAudio);
   const sharedWorkDir = makeWorkDir(dir, 'shared-work');
   const defaultV2Dir = join(dir, 'default-v2-data');
   mkdirSync(defaultV2Dir, { recursive: true });
   return { dir, v1Root, sharedWorkDir, defaultV2Dir, canaries };
 }
 
-function archiveTest(name: string, run: (archive: ReturnType<typeof makeArchive>) => void) {
-  test(name, () => withTempDir('olympus-l8-fixture-', (dir) => run(makeArchive(dir))));
+function archiveTest(
+  name: string,
+  run: (archive: Awaited<ReturnType<typeof makeArchive>>) => void,
+) {
+  test(name, () => withTempDir('olympus-l8-fixture-', async (dir) => run(await makeArchive(dir))));
 }
 
 describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and lead must-holds', () => {

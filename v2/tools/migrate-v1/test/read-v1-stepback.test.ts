@@ -1,3 +1,4 @@
+import { fixtureAudio, writeReaderArchive } from './archive-with-audio.ts';
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -10,7 +11,6 @@ import {
 } from '@olympus/memory-core';
 import { SeededRng } from '../../../proving-ground/archive/util.ts';
 import { V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
-import { writeV1DataRoot } from '../../../proving-ground/archive/v1-writer.ts';
 import { buildCanaries } from '../../../proving-ground/archive/world.ts';
 import { expect, fail, test, withTempDir } from '../../../testkit.ts';
 import { createV1Reader, type ReadV1Options, type V1DataRootSnapshot } from '../src/read/index.ts';
@@ -25,11 +25,11 @@ const LEGACY_BY_LEVEL: Readonly<Record<Level, string>> = {
   [LEVEL_SECRET]: V1_TIERS.secret,
 };
 
-function makeArchive(dir: string) {
+async function makeArchive(dir: string) {
   const rng = new SeededRng(42);
   const canaries = buildCanaries(rng);
   const archive = join(dir, 'v1-data');
-  writeV1DataRoot({ v1Root: archive, rng, scale: 'small', canaries });
+  await writeReaderArchive(dir, { v1Root: archive, rng, scale: 'small', canaries }, fixtureAudio);
   const workDir = join(dir, 'reader-work');
   mkdirSync(workDir, { mode: 0o700 });
   const defaultV2Dir = join(dir, 'v2-data');
@@ -54,8 +54,11 @@ function makeArchive(dir: string) {
   return { dir, archive, readRoot, readLocal };
 }
 
-function archiveTest(name: string, run: (archive: ReturnType<typeof makeArchive>) => void) {
-  test(name, () => withTempDir('olympus-l8-stepback-', (dir) => run(makeArchive(dir))));
+function archiveTest(
+  name: string,
+  run: (archive: Awaited<ReturnType<typeof makeArchive>>) => void,
+) {
+  test(name, () => withTempDir('olympus-l8-stepback-', async (dir) => run(await makeArchive(dir))));
 }
 
 function localItem(snapshot: V1DataRootSnapshot, id: string) {

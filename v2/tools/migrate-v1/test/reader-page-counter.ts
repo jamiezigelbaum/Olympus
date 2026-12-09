@@ -1,9 +1,25 @@
 type Statement = {
+  run(...args: unknown[]): unknown;
   all(...args: unknown[]): unknown[];
   values(...args: unknown[]): unknown[];
   get(...args: unknown[]): unknown;
   iterate(...args: unknown[]): Iterable<unknown>;
 };
+
+export type ObservedHandle = { query(sql: string): Statement };
+
+type Observation = (db: ObservedHandle, sql: string, rows: readonly unknown[]) => void;
+let observation: Observation | undefined;
+
+export function observeReads<T>(observe: Observation, run: () => T): T {
+  const prior = observation;
+  observation = observe;
+  try {
+    return run();
+  } finally {
+    observation = prior;
+  }
+}
 
 export const sqliteReads = new Map<string, number>();
 
@@ -14,22 +30,24 @@ export function countV1Reads<Db extends { query(sql: string): Statement }>(db: D
     const statement = query(sql);
     const cached = wrappers.get(statement);
     if (cached) return cached;
-    const record = (count: number) =>
-      sqliteReads.set(sql, Math.max(sqliteReads.get(sql) ?? 0, count));
+    const record = (rows: readonly unknown[]) => {
+      sqliteReads.set(sql, Math.max(sqliteReads.get(sql) ?? 0, rows.length));
+      observation?.(db, sql, rows);
+    };
     const { all, values, get, iterate } = statement;
     statement.all = (...args) => {
       const rows = all.apply(statement, args);
-      record(rows.length);
+      record(rows);
       return rows;
     };
     statement.values = (...args) => {
       const rows = values.apply(statement, args);
-      record(rows.length);
+      record(rows);
       return rows;
     };
     statement.get = (...args) => {
       const row = get.apply(statement, args);
-      record(row == null ? 0 : 1);
+      record(row == null ? [] : [row]);
       return row;
     };
     statement.iterate = function* (...args) {
@@ -37,10 +55,11 @@ export function countV1Reads<Db extends { query(sql: string): Statement }>(db: D
       try {
         for (const row of iterate.apply(statement, args)) {
           count++;
+          observation?.(db, sql, [row]);
           yield row;
         }
       } finally {
-        record(count);
+        sqliteReads.set(sql, Math.max(sqliteReads.get(sql) ?? 0, count));
       }
     };
     wrappers.set(statement, statement);
