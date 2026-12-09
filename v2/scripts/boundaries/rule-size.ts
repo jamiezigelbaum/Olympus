@@ -21,7 +21,9 @@ const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/lifecycle': 1_500,
   'packages/dashboard': 6_000,
   'packages/relay-bridge': 3_000,
-  'tools/migrate-v1': 4_500,
+  // Working ceiling: the measured size at L8's merge (lead 18:08Z); the final one comes from its
+  // size review.
+  'tools/migrate-v1': 4_965,
   'proving-ground': 6_000,
 };
 
