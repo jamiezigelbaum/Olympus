@@ -1,5 +1,8 @@
+// must-hold: a relative data folder is refused before creation — holdDataFolder.
+
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readdir } from 'node:fs/promises';
 import { mergeLimitsOverrides } from '@olympus/memory-core';
 import { expect, test, withTempDir } from '../../../testkit.ts';
 import { createCredentialStore, holdDataFolder } from '../src/index.ts';
@@ -67,5 +70,35 @@ test('wall 3 refuses a second process while held and accepts its next write afte
       if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
       await holderExit;
     }
+  });
+});
+
+test('must-hold: a relative data folder is refused before creation', async () => {
+  await withTempDir('relative-data-folder-', async (dir) => {
+    const entry = new URL('../src/index.ts', import.meta.url).href;
+    const relative = 'fixture-relative-folder';
+    const script = `
+      import { holdDataFolder } from ${JSON.stringify(entry)};
+      try {
+        holdDataFolder(${JSON.stringify(relative)});
+      } catch (error) {
+        console.log(error.message);
+      }
+    `;
+    const child = spawn(process.execPath, ['-e', script], {
+      cwd: dir,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    let output = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    const [exitCode] = await once(child, 'close');
+    expect(exitCode).toBe(0);
+    expect({
+      namesPath: output.includes(relative),
+      explainsRefusal: /absolute|relative/i.test(output.replace(relative, '')),
+      entries: await readdir(dir),
+    }).toEqual({ namesPath: true, explainsRefusal: true, entries: [] });
   });
 });

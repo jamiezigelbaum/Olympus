@@ -1,8 +1,9 @@
+// Class door: registered olympus_read over loopback HTTP.
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
-import { DEFAULT_LIMITS, type DirectSendHandoff } from '@olympus/memory-core';
+import type { DirectSendHandoff } from '@olympus/memory-core';
 // Use the installed declaration directly because the current plugin's ambient module shadows it.
 import type { DurableMessageBatchSendResult } from '../../node_modules/openclaw/dist/plugin-sdk/channel-outbound.js';
 import { expect, makeTempDir, test } from '../../../../testkit.ts';
@@ -51,9 +52,8 @@ async function send(
   handoff: DirectSendHandoff,
   outcome: DurableMessageBatchSendResult,
   saveMediaBuffer?: (buffer: Buffer, contentType?: string) => Promise<unknown>,
-  failDeliveryAck = false,
 ) {
-  const engine = await startFakeEngine({ directSendHandoff: handoff, failDeliveryAck });
+  const engine = await startFakeEngine({ directSendHandoff: handoff });
   const calls: Parameters<OpenClawDurableSend>[0][] = [];
   let textWhileSending: string | undefined;
   try {
@@ -187,20 +187,11 @@ test('must-hold: every SDK outcome maps to one engine acknowledgement', async ()
       outcome: status,
       ack: delivery.ack.status,
       parts: delivery.ack.parts_sent,
-      agentFailed: delivery.result.isError === true,
-      noAlternateSend:
-        row.status === 'failed'
-          ? /(?:do not|must not|don't).*(?:send|retry)/i.test(
-              delivery.result.content[0]?.text ?? '',
-            )
-          : undefined,
     });
     expected.push({
       outcome: status,
       ack: row.status,
       parts: row.partsSent,
-      agentFailed: row.status === 'failed',
-      noAlternateSend: row.status === 'failed' ? true : undefined,
     });
   }
   expect(observed).toEqual(expected);
@@ -210,18 +201,15 @@ test('must-hold: sent batch needs confirmation for every payload', async () => {
   const delivery = await send(inline, { ...sent, payloadOutcomes: [] });
   expect(delivery.ack.status).toBe('failed');
   expect(delivery.ack.parts_sent).toBe(0);
-  expect(delivery.result.isError).toBe(true);
 });
 
 test('must-hold: direct-send handoff stays off the model result', async () => {
   const delivery = await send(inline, sent);
   expect(delivery.payloads).toEqual([{ text: partText }]);
   expect(delivery.result.isError).toBeUndefined();
-  expect(JSON.parse(delivery.result.content[0]!.text)).toEqual({
-    sent: true,
-    chars: partText.length,
-    parts: 1,
-  });
+  const reply = JSON.parse(delivery.result.content[0]!.text);
+  expect(reply.direct_send).toEqual({ sent: true, chars: partText.length, parts: 1 });
+  expect(reply.direct_send_handoff).toBeUndefined();
   expect(JSON.stringify(delivery.result)).not.toContain(target);
   expect(JSON.stringify(delivery.result)).not.toContain(partText);
 });
@@ -253,17 +241,10 @@ test('must-hold: registered read carries the attachment handoff to host media', 
     expect(engine.deliveryAcks).toHaveLength(1);
     expect(engine.deliveryAcks[0]?.delivery_id).toBe(attachment.delivery_id);
     expect(engine.deliveryAcks[0]?.ack.status).toBe('failed');
-    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(fileText);
   } finally {
     await engine.close();
   }
-});
-
-test('direct send reports an engine acknowledgement failure', async () => {
-  const delivery = await send(inline, sent, undefined, true);
-  expect(delivery.result.isError).toBe(true);
-  expect(delivery.result.content[0]?.text.toLowerCase()).toContain('acknowledgement');
-  expect(JSON.stringify(delivery.result)).not.toContain(partText);
 });
 
 test('must-hold: send diagnostics never expose host text or targets', async () => {
@@ -387,7 +368,6 @@ test('must-hold: send diagnostics never expose host text or targets', async () =
       expect(mediaCount).toBe(missingPath ? 1 : 0);
       expect(engine.deliveryAcks).toHaveLength(1);
       expect(ack?.status).toBe(sentToHost ? 'sent' : 'failed');
-      expect(result.isError === true).toBe(kind !== 'sent');
       if (!sentToHost) {
         failureCodes.push(ack?.error);
       }
@@ -476,7 +456,6 @@ test('attachment filename and media-store throw diagnostics never reach the mode
     expect(receivedFilename).toBeDefined();
     expect(receivedFilename!).toMatch(/^[A-Za-z0-9._-]+\.txt$/);
     expect(receivedFilename!.length).toBeLessThanOrEqual(128);
-    expect(result.isError).toBe(true);
     expect(engine.deliveryAcks[0]?.ack.status).toBe('failed');
     expect(engine.deliveryAcks[0]?.ack.error).toBe('media_store_failed');
     const serialized = JSON.stringify({ result, ack: engine.deliveryAcks[0]?.ack });

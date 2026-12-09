@@ -30,7 +30,7 @@ test('must-hold: the daemon takes a resolved install and refuses port zero', asy
     for (const { input, field, name } of cases) {
       try {
         const engine = await startSecondStep(dir, {
-          install: input as ReturnType<typeof resolveInstall>,
+          install: input as unknown as ReturnType<typeof resolveInstall>,
         });
         await engine.stop();
         failures.push(`${startEngineDaemon.name} accepted ${name}`);
