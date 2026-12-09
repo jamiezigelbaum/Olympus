@@ -161,9 +161,10 @@ describe('L11 connector auth and chat kit', () => {
       });
       expect((await creds.listKeys('acct-oauth.oauth.')).length).toBe(3);
 
-      await revokeOAuth2(oauthAuth, creds, 'acct-oauth', limits);
+      const revocation = await revokeOAuth2(oauthAuth, creds, 'acct-oauth', limits);
       expect(revoked).toBe(true);
       expect(await creds.listKeys('acct-oauth.oauth.')).toEqual([]);
+      expect(revocation).toEqual('confirmed');
     } finally {
       globalThis.fetch = originalFetch;
     }
