@@ -23,7 +23,6 @@ import {
   type HttpResponseSpec,
   SESSION_COOKIE_NAME,
 } from './http-server.ts';
-import { type RequestSessionRenewal, runWithSessionRenewal } from './settings.ts';
 import type { AuthenticatedToken, TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
 import {
@@ -439,32 +438,30 @@ export function createEngineRouter(
       }
 
       // 6. Call the row's handler with only what the rule proved.
-      const renewal: RequestSessionRenewal | null =
-        dashboardUnlocked && cookie ? { cookie, done: false, renewed: false } : null;
-      const runHandler = () =>
-        (matched.handle as (ctx: HandlerContext) => Promise<HttpResponseSpec>)({
-          rt,
-          proof,
-          params,
-          body,
-          cookie,
-          isHttps,
-        });
-      const spec = renewal ? await runWithSessionRenewal(renewal, runHandler) : await runHandler();
+      const spec = await (matched.handle as (ctx: HandlerContext) => Promise<HttpResponseSpec>)({
+        rt,
+        proof,
+        params,
+        body,
+        cookie,
+        isHttps,
+      });
 
-      // 7. Renew an active dashboard session only after the request succeeded.
-      if (renewal && spec.status === 200 && !spec.headers?.['Set-Cookie']) {
-        const renewed = renewal.done
-          ? renewal.renewed
-          : (await rt.unlock.checkSession(renewal.cookie, true)).renewed;
-        if (renewed) {
-          return {
-            ...spec,
-            headers: {
-              ...spec.headers,
-              'Set-Cookie': sessionCookieHeader(rt, renewal.cookie, isHttps),
-            },
-          };
+      // 7. Renew an active dashboard session in its own step after success (best-effort).
+      if (dashboardUnlocked && cookie && spec.status === 200 && !spec.headers?.['Set-Cookie']) {
+        try {
+          const { renewed } = await rt.unlock.checkSession(cookie, true);
+          if (renewed) {
+            return {
+              ...spec,
+              headers: {
+                ...spec.headers,
+                'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps),
+              },
+            };
+          }
+        } catch (err) {
+          console.error('[olympus-engine] session renewal failed:', err);
         }
       }
       return spec;

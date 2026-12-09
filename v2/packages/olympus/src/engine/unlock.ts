@@ -17,7 +17,7 @@ import type {
   UnlockSessionResponse,
   UnlockStatusResponse,
 } from './api-types.ts';
-import { commitHolderWrites, type HolderWrite } from './policy.ts';
+import { writeFileAtomic } from './policy.ts';
 
 const ENTROPY_BYTES = 32; // number-ok: 256-bit challenge/session/link entropy
 const SCRYPT_CFG = { saltBytes: 16, keyBytes: 64, N: 16_384, r: 8, p: 1 } as const; // number-ok: RFC 7914 scrypt parameters
@@ -178,17 +178,12 @@ export interface UnlockManager {
   createOneTimeLink(
     targetPath: string,
     requiresFreshTouch?: boolean,
-    sessionCookie?: string | null,
-  ): Promise<{ readonly token: string; readonly expires_at: number; readonly renewed: boolean }>;
+  ): Promise<{ readonly token: string; readonly expires_at: number }>;
   redeemOneTimeLink(
     token: string,
     sessionCookie: string | null,
   ): Promise<{ readonly response: RedeemOneTimeLinkResponse; readonly renewed: boolean }>;
   revokeSession(sessionCookie: string | null, all?: boolean): Promise<boolean>;
-  withSessionRenewalWrite<T>(
-    sessionCookie: string | null,
-    fn: (renewalWrite: HolderWrite | null) => Promise<T>,
-  ): Promise<{ readonly value: T; readonly renewed: boolean }>;
 }
 
 const NON_EMPTY_STR: Schema = { type: 'string', minLength: 1, pattern: '\\S' };
@@ -375,9 +370,7 @@ export async function createUnlockManager(opts: {
     return next;
   };
   const persistState = async (next: DiskState): Promise<void> => {
-    await commitHolderWrites(opts.dataDir, [
-      { filePath, content: `${JSON.stringify(next, null, 2)}\n` },
-    ]);
+    await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
     state = next;
   };
   const claimed = (): boolean => state.passkeys.length > 0 || state.phrase !== null;
@@ -674,7 +667,7 @@ export async function createUnlockManager(opts: {
         }
         return issueSessionWithState(state, 'phrase', sessionCookie);
       }),
-    createOneTimeLink: (targetPath, requiresFreshTouch = false, sessionCookie = null) =>
+    createOneTimeLink: (targetPath, requiresFreshTouch = false) =>
       serialize(async () => {
         const now = nowMs();
         const token = randomBytes(ENTROPY_BYTES).toString('base64url');
@@ -686,10 +679,8 @@ export async function createUnlockManager(opts: {
           expires_at,
         };
         const liveLinks = state.links.filter((l) => l.expires_at >= now);
-        const chk = sessionCookie ? evaluateSession(sessionCookie, true) : null;
-        const nextSessions = chk?.renewed ? chk.nextSessions : state.sessions;
-        await persistState({ ...state, sessions: nextSessions, links: [...liveLinks, entry] });
-        return { token, expires_at, renewed: chk?.renewed ?? false };
+        await persistState({ ...state, links: [...liveLinks, entry] });
+        return { token, expires_at };
       }),
     redeemOneTimeLink: (token, sessionCookie) =>
       serialize(async () => {
@@ -742,20 +733,6 @@ export async function createUnlockManager(opts: {
         if (idx < 0) return false;
         await persistState({ ...state, sessions: live.filter((_, i) => i !== idx) });
         return true;
-      }),
-    withSessionRenewalWrite: <T>(
-      cookie: string | null,
-      fn: (renewalWrite: HolderWrite | null) => Promise<T>,
-    ): Promise<{ readonly value: T; readonly renewed: boolean }> =>
-      serialize(async () => {
-        const chk = evaluateSession(cookie, true);
-        if (!chk.renewed) {
-          return { value: await fn(null), renewed: false };
-        }
-        const nextState: DiskState = { ...state, sessions: chk.nextSessions };
-        const value = await fn({ filePath, content: `${JSON.stringify(nextState, null, 2)}\n` });
-        state = nextState;
-        return { value, renewed: true };
       }),
   };
 }

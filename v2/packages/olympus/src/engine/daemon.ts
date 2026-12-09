@@ -18,7 +18,7 @@ import type {
   EngineDependencies,
 } from './deps.ts';
 import { type LoopbackHttpServer, startLoopbackHttpServer } from './http-server.ts';
-import { createPolicyStore, type PolicyStore, recoverPendingSettingsWrites } from './policy.ts';
+import { createPolicyStore, type PolicyStore, reconcileApprovedLimitRaises } from './policy.ts';
 import { createEngineRouter } from './routes.ts';
 import { createEngineSettingsExecutor } from './settings.ts';
 import { createTokenManager, type TokenManager } from './tokens.ts';
@@ -82,20 +82,30 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   }
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
-  await recoverPendingSettingsWrites(dataDir);
-
   const policy = await createPolicyStore(dataDir, nowMs);
-  let resolvedLimits: ResolvedLimits;
-  try {
-    resolvedLimits = await loadLimitsFromDataDir(dataDir, policy.get().approved_limit_raises);
-  } catch (err) {
-    const filePath = join(dataDir, 'limits.yaml');
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Damaged limits file ${filePath}: ${detail}. Repair or remove the invalid entry before starting the engine.`,
-      { cause: err },
-    );
-  }
+  const resolvedLimits = await policy.transact(async (current, writePolicy) => {
+    let loaded: ResolvedLimits;
+    try {
+      loaded = await loadLimitsFromDataDir(dataDir, current.approved_limit_raises);
+    } catch (err) {
+      const filePath = join(dataDir, 'limits.yaml');
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Damaged limits file ${filePath}: ${detail}. Repair or remove the invalid entry before starting the engine.`,
+        { cause: err },
+      );
+    }
+    try {
+      const reconciled = await reconcileApprovedLimitRaises(dataDir, current, writePolicy, loaded);
+      return { write: false, result: reconciled };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Cannot write policy file ${policy.filePath}: ${detail}. Repair permissions before starting the engine.`,
+        { cause: err },
+      );
+    }
+  });
   const allowedOrigins = [...(config.allowedOrigins ?? [])];
   const unlock = await createUnlockManager({
     dataDir,

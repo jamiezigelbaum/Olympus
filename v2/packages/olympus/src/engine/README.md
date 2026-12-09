@@ -16,9 +16,9 @@ The benchmark launched 30 fresh Bun processes per variant after one warm-up. It 
 
 Keep the pinned `@cfworker/json-schema`. It matched Ajv on this corpus, added fewer bytes, and had lower start-up time. Ajv was used only for the comparison.
 
-## Multi-holder writes
+## Single-commit settings writes
 
-Every management operation that updates more than one holder (`limits.yaml`, `policy.json`, `unlock.json`) durably writes `<dataDir>/settings-intent.json` holding the before-bytes of every holder it will change before touching any holder, removes that record only after every holder is replaced, and leaves any interrupted write or failed in-call rollback (reported as an `internal_error`) for startup recovery to restore before serving requests.
+Every management call commits with one atomic replace of one file (`policy.json` for `set_policy`, `unlock.json` for `open_dashboard_link`, `limits.yaml` for `set_limit`), and nothing after that commit turns the reply into a failure; a tap-marked `set_limit` raise writes its inert approval to `policy.json` first, `reconcileApprovedLimitRaises` clamps or removes any approval in `policy.json` above its row in `limits.yaml` (or absent from it) inside the policy step after every `set_limit` and at every startup before serving requests, and dashboard session renewals run in the unlock holder's own step after success.
 
 ## Files this lane makes
 
@@ -27,8 +27,7 @@ All paths are resolved inside the absolute `dataDir` (or `logDir`) handed in by 
 - `<dataDir>/policy.json`: owner policy settings (`version`, `policy_prompt`, `secure_send_mode`, `owner_direct_send_target`, `spending_caps_microusd`, `approved_limit_raises`, `updated_at`), written atomically with mode `0600` in a `0700` directory.
 - `<dataDir>/limits.yaml`: persisted limit overrides written atomically by `set_limit` and loaded once at startup via `loadLimitsFromDataDir`.
 - `<dataDir>/unlock.json`: passkey public keys, salted scrypt phrase hash, active dashboard sessions, and durable single-use dashboard links, written atomically with mode `0600` and removed by terminal `resetEngineUnlock`.
-- `<dataDir>/settings-intent.json`: durable multi-holder intent record holding the before-bytes (base64, or `null` when previously absent) of each settings holder during a multi-holder write, unlinked only after every holder is replaced or restored on startup recovery.
-- `<target>.<pid>.<uuid>.tmp`: sibling temporary file beside any atomic write target (`policy.json`, `limits.yaml`, `unlock.json`, `settings-intent.json`), created with `wx` (`0600`), fsynced, and renamed onto `<target>` (unlinked on error).
+- `<target>.<pid>.<uuid>.tmp`: sibling temporary file beside any atomic write target (`policy.json`, `limits.yaml`, `unlock.json`), created with `wx` (`0600`), fsynced, and renamed onto `<target>` (unlinked on error).
 - `<logDir>/engine.stdout.log` and `<logDir>/engine.stderr.log`: service stdout/stderr log paths configured by `renderLaunchdAgentPlist` (`logDir` defaults to `dataDir`).
 
 Read-only / external storage notes:

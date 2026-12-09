@@ -1,9 +1,9 @@
 // Engine settings ManageExecutor (Walls 2 & 3, Amendments 11, 13, 16).
-// Every check and the write it guards happen in one serialized step; tap: 'check' writes nothing.
+// Every management call has one commit point; tap: 'check' writes nothing.
 
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import {
+  type LimitName,
   loadLimitsFromDataDir,
   type ModelRouter,
   type Queue,
@@ -24,26 +24,10 @@ import type {
   StatusResponse,
 } from './api-types.ts';
 import type { UnsandboxedShellObservation } from './deps.ts';
-import { commitHolderWrites, type HolderWrite, type PolicyStore } from './policy.ts';
+import { type PolicyStore, reconcileApprovedLimitRaises, writeFileAtomic } from './policy.ts';
 import { defaultInspectUnsandboxedShell, runEngineDoctor } from './service-files.ts';
 import type { TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
-
-export interface RequestSessionRenewal {
-  readonly cookie: string;
-  done: boolean;
-  renewed: boolean;
-}
-
-const sessionRenewalStore = new AsyncLocalStorage<RequestSessionRenewal>();
-
-/** Runs a route handler with an active dashboard session renewal scope so multi-holder writes include unlock.json. */
-export function runWithSessionRenewal<T>(
-  renewal: RequestSessionRenewal,
-  fn: () => Promise<T>,
-): Promise<T> {
-  return sessionRenewalStore.run(renewal, fn);
-}
 
 const ENGINE_SETUP_OPS = new Set<ManageSetupOp['op']>([
   'open_dashboard_link',
@@ -117,31 +101,10 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
     };
   };
 
-  const commitWithSessionRenewal = async (writes: readonly HolderWrite[]): Promise<void> => {
-    const renewal = sessionRenewalStore.getStore();
-    if (!renewal || renewal.done) {
-      await commitHolderWrites(deps.dataDir, writes);
-      return;
-    }
-    const { renewed } = await deps.unlock.withSessionRenewalWrite(
-      renewal.cookie,
-      async (unlockWrite) => {
-        await commitHolderWrites(deps.dataDir, unlockWrite ? [...writes, unlockWrite] : writes);
-      },
-    );
-    renewal.done = true;
-    renewal.renewed = renewed;
-  };
-
   const executeSetup = async (op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> => {
     if (op.op === 'open_dashboard_link') {
       if (tap === 'check') return { status: 'no_tap_needed' };
-      const renewal = sessionRenewalStore.getStore();
-      const link = await deps.unlock.createOneTimeLink('/', false, renewal?.cookie ?? null);
-      if (renewal && !renewal.done) {
-        renewal.done = true;
-        renewal.renewed = link.renewed;
-      }
+      const link = await deps.unlock.createOneTimeLink('/', false);
       const dashboard_url = `http://localhost:${deps.getPort()}/?link=${encodeURIComponent(link.token)}`;
       return {
         status: 'settled',
@@ -172,7 +135,6 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
             ...(op.policy_prompt !== undefined ? { policy_prompt: op.policy_prompt } : {}),
             ...(op.secure_send_mode !== undefined ? { secure_send_mode: op.secure_send_mode } : {}),
           },
-          commit: commitWithSessionRenewal,
           result: {
             status: 'settled',
             outcome: {
@@ -202,51 +164,79 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
         throw new EngineApiError('not_found', `Unknown limit "${op.limit_name}"`);
       }
       const limitsPath = join(deps.dataDir, 'limits.yaml');
-      const outcome = await deps.policy.transact<ManageExecution>(async (currentPolicy) => {
-        const persisted = await loadLimitsFromDataDir(
-          deps.dataDir,
-          currentPolicy.approved_limit_raises,
-        );
-        const entry = persisted.entries.find((e) => e.name === known.name)!;
-        const needsTap =
-          entry.requiresOwnerTapToRaise && value > entry.defaultValue && value > entry.value;
-        const gated = tapDecision(tap, needsTap, {
-          status: 'needs_tap',
-          kind: 'raise_privacy_limit',
-          summary: `Raising ${entry.name} to ${value} requires owner approval`,
-          metadata: { limit_name: entry.name, limit_value: value },
-        });
-        if (gated) return { write: false, result: gated };
-        const nextOverrides = { ...persisted.overrides, [entry.name]: value };
-        const yamlBody = `${Object.entries(nextOverrides)
-          .map(([k, v]) => `${k}: ${v}`)
-          .join('\n')}\n`;
-        const settled: ManageExecution = {
-          status: 'settled',
-          outcome: {
-            status: 'done',
-            action: 'setup',
-            summary: `Limit ${entry.name} saved as ${value}; engine restarting to apply it.`,
-          },
-        };
-        const prevApproved = currentPolicy.approved_limit_raises[entry.name];
-        const updateCap =
-          needsTap ||
-          (entry.requiresOwnerTapToRaise && prevApproved !== undefined && value < prevApproved);
-        if (updateCap) {
+      const outcome = await deps.policy.transact<ManageExecution>(
+        async (currentPolicy, writePolicy) => {
+          let latestPolicy = currentPolicy;
+          const persisted = await loadLimitsFromDataDir(
+            deps.dataDir,
+            latestPolicy.approved_limit_raises,
+          );
+          const entry = persisted.entries.find((e) => e.name === known.name)!;
+          const needsTap =
+            entry.requiresOwnerTapToRaise && value > entry.defaultValue && value > entry.value;
+          const gated = tapDecision(tap, needsTap, {
+            status: 'needs_tap',
+            kind: 'raise_privacy_limit',
+            summary: `Raising ${entry.name} to ${value} requires owner approval`,
+            metadata: { limit_name: entry.name, limit_value: value },
+          });
+          if (gated) return { write: false, result: gated };
+
+          const nextOverrides = { ...persisted.overrides, [entry.name]: value };
+          const yamlBody = `${Object.entries(nextOverrides)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join('\n')}\n`;
+
+          if (needsTap) {
+            latestPolicy = await writePolicy({ approved_limit_raises: { [entry.name]: value } });
+          }
+
+          let writeErr: unknown = null;
+          try {
+            await writeFileAtomic(limitsPath, yamlBody);
+          } catch (err) {
+            writeErr = err;
+          }
+
+          try {
+            await reconcileApprovedLimitRaises(deps.dataDir, latestPolicy, writePolicy);
+          } catch (reconcileErr) {
+            console.error('[olympus-engine] policy approval reconcile failed:', reconcileErr);
+          }
+
+          if (writeErr !== null) {
+            throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
+              cause: writeErr,
+            });
+          }
+
           return {
-            write: true,
-            patch: { approved_limit_raises: { [entry.name]: value } },
-            companionWrites: [{ filePath: limitsPath, content: yamlBody }],
-            commit: commitWithSessionRenewal,
-            result: settled,
+            write: false,
+            result: {
+              status: 'settled',
+              outcome: {
+                status: 'done',
+                action: 'setup',
+                summary: `Limit ${entry.name} saved as ${value}; engine restarting to apply it.`,
+              },
+            },
+          };
+        },
+      );
+      if (outcome.status === 'settled') {
+        try {
+          await deps.requestRestart();
+        } catch (err) {
+          console.error('[olympus-engine] restart request failed after limit commit:', err);
+          return {
+            status: 'settled',
+            outcome: {
+              status: 'done',
+              action: 'setup',
+              summary: `Limit ${known.name} saved as ${value}; restart the engine to apply it.`,
+            },
           };
         }
-        await commitWithSessionRenewal([{ filePath: limitsPath, content: yamlBody }]);
-        return { write: false, result: settled };
-      });
-      if (outcome.status === 'settled') {
-        await deps.requestRestart();
       }
       return outcome;
     }
@@ -271,6 +261,19 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       if (operation.action === 'doctor') {
         if (tap === 'check') return { status: 'no_tap_needed' };
         const qs = await deps.queue.status();
+        let pendingRestartLimits: LimitName[] = [];
+        let savedLimitsError: string | undefined;
+        try {
+          const saved = await loadLimitsFromDataDir(
+            deps.dataDir,
+            deps.policy.get().approved_limit_raises,
+          );
+          pendingRestartLimits = saved.entries
+            .filter((entry) => entry.value !== deps.limits.values[entry.name])
+            .map((entry) => entry.name);
+        } catch (err) {
+          savedLimitsError = err instanceof Error ? err.message : String(err);
+        }
         const doc = await runEngineDoctor({
           readyForReads: deps.getHealth().ready_for_reads,
           port: deps.getPort(),
@@ -278,6 +281,8 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           tokens: await deps.tokens.list(),
           passkeys: deps.unlock.listPasskeys(),
           limits: deps.limits,
+          pendingRestartLimits,
+          savedLimitsError,
           journalClearOwedSince: qs.journal_clear_owed_since,
           inspectUnsandboxedShell:
             deps.inspectUnsandboxedShell ?? (() => defaultInspectUnsandboxedShell(deps.homeDir)),

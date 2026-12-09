@@ -4,7 +4,7 @@
 import { access } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { ResolvedLimits, SurfaceTokenRecord } from '@olympus/memory-core';
+import type { LimitName, ResolvedLimits, SurfaceTokenRecord } from '@olympus/memory-core';
 import { ENGINE_DEFAULT_HOST, ENV_DATA_DIR, ENV_PORT } from '../install-defaults.ts';
 import type { DoctorCheck, PasskeySummary } from './api-types.ts';
 import type { UnsandboxedShellObservation } from './deps.ts';
@@ -122,6 +122,8 @@ export interface DoctorContext {
   readonly tokens: readonly SurfaceTokenRecord[];
   readonly passkeys: readonly PasskeySummary[];
   readonly limits: ResolvedLimits;
+  readonly pendingRestartLimits?: readonly LimitName[];
+  readonly savedLimitsError?: string;
   readonly journalClearOwedSince?: number | null;
   readonly inspectUnsandboxedShell: () => Promise<UnsandboxedShellObservation>;
 }
@@ -141,13 +143,23 @@ export async function runEngineDoctor(ctx: DoctorContext): Promise<{
       ? ctx.passkeys.map((p) => `${p.label} (${p.rp_id}, added ${day(p.created_at)})`).join('; ')
       : 'No passkeys registered (unclaimed)';
 
+  const limitIssues: string[] = [];
+  if (ctx.limits.unapprovedRaises.length > 0) {
+    limitIssues.push(
+      `Unapproved privacy limit raise(s) ignored: ${ctx.limits.unapprovedRaises.join(', ')}`,
+    );
+  }
+  if (ctx.pendingRestartLimits && ctx.pendingRestartLimits.length > 0) {
+    limitIssues.push(
+      `Saved limits differ from limits in force (restart required): ${ctx.pendingRestartLimits.join(', ')}`,
+    );
+  }
+  if (ctx.savedLimitsError) {
+    limitIssues.push(`Saved limits.yaml could not be read: ${ctx.savedLimitsError}`);
+  }
   const limitsCheck: DoctorCheck =
-    ctx.limits.unapprovedRaises.length > 0
-      ? {
-          name: 'limits',
-          status: 'warn',
-          message: `Unapproved privacy limit raise(s) ignored: ${ctx.limits.unapprovedRaises.join(', ')}`,
-        }
+    limitIssues.length > 0
+      ? { name: 'limits', status: 'warn', message: limitIssues.join('; ') }
       : { name: 'limits', status: 'ok', message: 'All limits within approved caps' };
 
   const checks: DoctorCheck[] = [

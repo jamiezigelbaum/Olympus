@@ -10,7 +10,7 @@ export type {
   EngineVerbsOptions,
   UnsandboxedShellObservation,
 } from './deps.ts';
-export type { HolderWrite, PolicyPatch, PolicyStep, PolicyStore } from './policy.ts';
+export type { PolicyPatch, PolicyStep, PolicyStore, PolicyWriter } from './policy.ts';
 export {
   renderLaunchdAgentPlist,
   renderSystemdUserUnit,
