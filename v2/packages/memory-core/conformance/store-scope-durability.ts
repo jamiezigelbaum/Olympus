@@ -261,7 +261,7 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
           lastFailure = await store.recordWorkFailure({
             item_id: itemRes.item_id,
             stage: 'extract',
-            error: 'corrupt file',
+            error: 'original_unreadable',
             now_ms: now + i,
           });
         }

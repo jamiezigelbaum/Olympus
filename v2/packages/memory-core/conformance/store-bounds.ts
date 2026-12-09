@@ -706,37 +706,37 @@ export function registerStoreBoundsConformance(helpers: StoreCoreHelpers): void 
           await store.recordWorkFailure({
             item_id: idB,
             stage: 'judge',
-            error: 'later',
+            error: 'internal',
             now_ms: baseTs + 5_000,
           }),
           await store.recordWorkFailure({
             item_id: idB,
             stage: 'extract',
-            error: 'tied-time-b',
+            error: 'internal',
             now_ms: baseTs + 2_000,
           }),
           await store.recordWorkFailure({
             item_id: idA,
             stage: 'screen',
-            error: 'tied-time-a-screen',
+            error: 'internal',
             now_ms: baseTs + 2_000,
           }),
           await store.recordWorkFailure({
             item_id: idA,
             stage: 'extract',
-            error: 'tied-time-a-extract',
+            error: 'internal',
             now_ms: baseTs + 2_000,
           }),
           await store.recordWorkFailure({
             item_id: idC,
             stage: 'embed',
-            error: 'earliest',
+            error: 'internal',
             now_ms: baseTs + 1_000,
           }),
           await store.recordWorkFailure({
             item_id: idC,
             stage: 'screen',
-            error: 'latest',
+            error: 'internal',
             now_ms: baseTs + 9_000,
           }),
         ];

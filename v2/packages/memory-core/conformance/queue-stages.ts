@@ -22,6 +22,7 @@ export interface QueueStageHelpers {
   readonly makeQueue: QueueConformanceFactory;
   readonly buildDeps: (
     harness: QueueConformanceHarness,
+    dataDir: string,
     overrides: Partial<QueueDeps> & {
       readonly sortStage: SortStage;
       readonly elevatedScope: ReadScope;
@@ -117,7 +118,7 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
         };
 
         const queue = harness.createQueue(
-          buildDeps(harness, {
+          buildDeps(harness, dir, {
             store: observedStore,
             sortStage,
             elevatedScope,
@@ -231,7 +232,7 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
         };
 
         const queue = harness.createQueue(
-          buildDeps(harness, {
+          buildDeps(harness, dir, {
             store: observedStore,
             sortStage: noopSort,
             elevatedScope,
@@ -284,7 +285,7 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
           },
         );
         const queueOwed = harness.createQueue(
-          buildDeps(harness, {
+          buildDeps(harness, dir, {
             store: owedStore,
             sortStage: noopSort,
             elevatedScope,
@@ -319,7 +320,7 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
           },
         );
         const queueNull = harness.createQueue(
-          buildDeps(harness, {
+          buildDeps(harness, dir, {
             store: nullStore,
             sortStage: noopSort,
             elevatedScope,
@@ -443,7 +444,7 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
         };
 
         const queueWork = harness.createQueue(
-          buildDeps(harness, {
+          buildDeps(harness, dir, {
             store: gatedStore,
             sortStage: gatedSort,
             elevatedScope,
@@ -526,7 +527,7 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
         // 1. Store starts with null: start() with 'v1' sets it to 'v1'.
         expect(await harness.store.getActiveIndexVersion()).toBeNull();
         const q1 = harness.createQueue(
-          buildDeps(harness, {
+          buildDeps(harness, dir, {
             store: observedStore,
             sortStage: noopSort,
             elevatedScope,
@@ -541,7 +542,7 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
         // 2. Store already holds 'v1': start() with 'v1' leaves it untouched (no setActiveIndexVersion call).
         setCalls.length = 0;
         const q2 = harness.createQueue(
-          buildDeps(harness, {
+          buildDeps(harness, dir, {
             store: observedStore,
             sortStage: noopSort,
             elevatedScope,
@@ -556,7 +557,7 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
         // 3. Store holds 'v1', queue is given 'v2': start() updates it to 'v2'.
         setCalls.length = 0;
         const q3 = harness.createQueue(
-          buildDeps(harness, {
+          buildDeps(harness, dir, {
             store: observedStore,
             sortStage: noopSort,
             elevatedScope,
