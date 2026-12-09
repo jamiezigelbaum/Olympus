@@ -43,11 +43,18 @@ export { runCredentialStoreConformance } from './credential-store.ts';
 export type { CredentialStoreFactory } from './credential-store.ts';
 export { runSurfaceClientConformance } from './surface-client.ts';
 export type {
+  SurfaceApprovalCheckFixture,
+  SurfaceClientConformanceOptions,
   SurfaceClientFactory,
   SurfaceClientFactoryOptions,
 } from './surface-client.ts';
 export { runVerbsConformance } from './verbs.ts';
-export type { VerbsFactory, VerbsSeededFixture, VerbsTestHarness } from './verbs.ts';
+export type {
+  VerbsFactory,
+  VerbsFoldersAndNamesOnlyFixture,
+  VerbsSeededFixture,
+  VerbsTestHarness,
+} from './verbs.ts';
 export { runSortStageConformance } from './sort-stage.ts';
 export type { SortStageFactory } from './sort-stage.ts';
 export { runQueueConformance } from './queue.ts';
