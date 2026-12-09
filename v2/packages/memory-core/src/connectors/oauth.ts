@@ -269,29 +269,30 @@ export async function revokeOAuth2(
   accountId: string,
   limits: Limits,
 ): Promise<OAuth2RevocationResult> {
-  return store.withRefreshLock(accountId, async () => {
-    const token =
-      (await store.get(oauthRefreshKey(accountId))) ?? (await store.get(oauthAccessKey(accountId)));
-    let result: OAuth2RevocationResult = 'not_confirmed';
-    try {
+  let result: OAuth2RevocationResult = 'not_confirmed';
+  try {
+    await store.withRefreshLock(accountId, async () => {
+      const token =
+        (await store.get(oauthRefreshKey(accountId))) ??
+        (await store.get(oauthAccessKey(accountId)));
       if (auth.revocationUrl && token) {
         const res = await sendOAuthRequest(auth.revocationUrl, {
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({ token: token.secret }).toString(),
           stallMs: limits.CONNECTOR_HTTP_STALL_MS,
         });
-        if (res.ok) result = 'confirmed';
-        await res.body?.cancel().catch(() => undefined);
+        const confirmed = res.ok;
+        await res.body?.cancel();
+        if (confirmed) result = 'confirmed';
       }
-    } catch {
-      result = 'not_confirmed';
-    } finally {
-      await Promise.all([
-        store.delete(oauthAccessKey(accountId)),
-        store.delete(oauthRefreshKey(accountId)),
-        store.delete(oauthClientSecretKey(accountId)),
-      ]);
-    }
-    return result;
-  });
+    });
+  } catch {
+    result = 'not_confirmed';
+  }
+  await Promise.all([
+    store.delete(oauthAccessKey(accountId)),
+    store.delete(oauthRefreshKey(accountId)),
+    store.delete(oauthClientSecretKey(accountId)),
+  ]);
+  return result;
 }
