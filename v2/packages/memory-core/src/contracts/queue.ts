@@ -21,7 +21,7 @@
 
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
 import type { Limits } from '../limits.ts';
-import type { ItemFilter, ReadScope, WorkStage } from '../types.ts';
+import type { AccountErrorCode, ItemFilter, ReadScope, WorkStage } from '../types.ts';
 import type { Connector } from './connector.ts';
 import type { CredentialStore } from './credential-store.ts';
 import type { Extractor } from './extractor.ts';
@@ -52,12 +52,7 @@ export type SourceFreshnessOutcome =
  * Closed reason code for a failed freshness check (never raw provider text,
  * because freshness reports can reach tool results read by a private model).
  */
-export type SourceFreshnessErrorCode =
-  | 'auth_expired'
-  | 'rate_limited'
-  | 'transient'
-  | 'item_bad'
-  | 'no_connector';
+export type SourceFreshnessErrorCode = AccountErrorCode;
 
 export interface SourceFreshnessEntry {
   readonly source: string;

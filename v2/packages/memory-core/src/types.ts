@@ -262,7 +262,7 @@ export interface Account {
   readonly last_attempt_at: number | null;
   readonly next_attempt_at: number | null;
   readonly consecutive_failures: number;
-  readonly last_error: string | null;
+  readonly last_error: AccountErrorCode | null;
   readonly created_at: number;
   readonly updated_at: number;
 }
@@ -345,7 +345,58 @@ export interface PeopleExclusion {
 export type MediaKind = 'text' | 'audio' | 'image' | 'document' | 'bookmark' | 'email' | 'video';
 
 export type MessageKind = 'message' | 'reaction' | 'edit' | 'system';
+/**
+ * `deleted` is removal: the item's text is ended (L0 Amendment 42, ruling B). A removed item is not
+ * Secret; the level column never says removal. A removed row holds what a Secret row holds and has no
+ * level of its own (as a row never judged). A write that delivers a removed item again is a first
+ * write of it (the screen on what it carries, the rules in force, otherwise pending); a rule he set on
+ * that item still applies. A Secret item that its source removes stays as it is.
+ */
 export type ItemStatus = 'live' | 'superseded' | 'deleted';
+
+/**
+ * The store holds nobody's words outside an item's content (L0 Amendment 42, ruling C). Three columns
+ * hold a code from a closed list, each written once here. The store refuses a value that is not an own
+ * key of its list, before anything is written. The queue, their one writer, maps what it was handed to
+ * a code and drops the string: not stored, not logged, not returned. Each list's last member is
+ * "anything else". A code added later is a one-line amendment.
+ */
+export const EXTRACT_ERROR_CODES = {
+  no_file: 'the item names no file to read',
+  too_large: 'the file is above EXTRACT_MAX_FILE_BYTES',
+  unsupported: 'no extractor reads this kind of file',
+  empty: 'the file holds nothing to read',
+  not_regular_file: 'the original is not a regular file',
+  work_folder: 'the extract work folder refused the file',
+  invalid_media: 'the media could not be decoded',
+  sandbox_unavailable: 'the extractor could not start its sandbox',
+  failed: 'anything else',
+} as const;
+export type ExtractErrorCode = keyof typeof EXTRACT_ERROR_CODES;
+
+export const WORK_FAILURE_CODES = {
+  original_missing: 'the original was not where the store said',
+  original_unreadable: 'the original could not be read',
+  no_connector: 'no connector serves the item',
+  cancelled: 'the work was stopped',
+  stalled: 'the work made no progress in time',
+  model_unavailable: 'no model was available for the job',
+  model_cap_reached: 'the spending cap was reached',
+  model_bad_output: 'the model answered outside its shape',
+  provider_error: 'the provider failed the call',
+  extract_failed: 'the extractor failed and may succeed later',
+  internal: 'anything else',
+} as const;
+export type WorkFailureCode = keyof typeof WORK_FAILURE_CODES;
+
+export const ACCOUNT_ERROR_CODES = {
+  auth_expired: 'the sign-in expired',
+  rate_limited: 'the provider asked us to wait',
+  item_bad: 'the source sent something it cannot read',
+  no_connector: 'no connector serves the account',
+  transient: 'anything else',
+} as const;
+export type AccountErrorCode = keyof typeof ACCOUNT_ERROR_CODES;
 export type TierSource = 'pending' | 'owner_rule' | 'judge' | 'manual' | 'secret_screen';
 export type ExtractStatus = 'pending' | 'ready' | 'failed' | 'skipped';
 
@@ -395,7 +446,7 @@ export interface Item {
   readonly extract_status: ExtractStatus;
   readonly extract_partial: boolean;
   readonly extract_model: string | null;
-  readonly extract_error: string | null;
+  readonly extract_error: ExtractErrorCode | null;
   readonly metadata_json: string;
 }
 
@@ -477,7 +528,7 @@ export interface WorkFailure {
   readonly stage: WorkStage;
   readonly attempts: number;
   readonly next_attempt_at: number;
-  readonly last_error: string;
+  readonly last_error: WorkFailureCode;
   readonly parked: boolean;
 }
 

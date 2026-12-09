@@ -108,6 +108,8 @@ export interface Store {
    *   every later write while it is owed (without waiting), when a store is opened for writing, at
    *   `close()`, and in this method (waiting). A read-only store never tries; this method then
    *   only reports.
+   * - The database writes the journal's debt at every end of an item's text (L0 Amendment 42): the
+   *   row becomes Secret, the row becomes removed, and a row is deleted.
    * - This method returns what is still owed. It never throws for a blocked clear.
    * - The store's own reads are single statements run to their end, so inside one engine a clear
    *   follows its write within the longest single read. Only a program outside the engine can keep
@@ -136,7 +138,8 @@ export interface Store {
    *   creates anything under an account's originals folder (L0 Amendment 37).
    * - No scoped read returns `original`. `nextPendingWork('extract')` is the one place it comes
    *   out.
-   * - A late extract result for an item that is Secret stores no text.
+   * - A late extract result for an item that is Secret stores no text: a case of the rule below,
+   *   "A Secret item is final" (L0 Amendment 42).
    *
    * Media files and disk debt (L0 Amendment 32, Amendment 18's twin):
    * - The database writes the debt. When a chunk that names a `media_sha256` is deleted or stops
@@ -199,6 +202,23 @@ export interface Store {
   //    its parent — while owner rules matching its inherited folders/conversation and any item rule
   //    naming its parent (upward only; see `upsertOwnerRule` / `deleteOwnerRule`) apply in the same
   //    transaction.
+  //
+  // A Secret item is final (L0 Amendment 42, ruling A):
+  // - An item that is Secret stays Secret. Nothing in Milestone 1 takes an item out of Secret: no
+  //   write, no rule change, no lifted or undone rule, no join, no change of folder, no import.
+  // - An item write to a Secret item writes nothing. `upsertItem` (an edit included),
+  //   `recordExtractResult` and `importSettledItem` on an item that is Secret return at once with
+  //   the row's receipt as stored: level Secret, the stored source of the level, every other field
+  //   false or null. `replaceChunks`, `recordJudgeVerdict` and `rescreenItem` answer
+  //   `applied: false`. The screen is not run and no rule is read. Nothing the write carries
+  //   reaches a statement, so nothing of it reaches the database file or the journal.
+  // - What an ended row keeps (Secret or removed) is one list: what recognises the item and where it
+  //   sits (its id and keys, its references to other rows, its dates, its kinds, its status, its
+  //   level and where the level came from). Nothing anyone outside wrote: no title, no metadata
+  //   value, no text, no error, no model name, no hash of its text, no original. Every table with a
+  //   column that references an item is on one of two lists: rows that go when the item ends, and
+  //   rows that stay because they hold only ids. A set statement over many items may move the ids
+  //   of an ended row; it never gives it anything from the first list.
   upsertItem(input: UpsertItemInput): Promise<UpsertItemResult>;
   recordJudgeVerdict(input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult>;
   recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
@@ -449,7 +469,7 @@ export interface Store {
   //   transaction.
   // - Removing that rule re-evaluates the parent and its children in the same transaction, letting
   //   each child fall back to its own judged level (subject to any other still-active rules and
-  //   P10 Secret immutability).
+  //   P10 Secret immutability: "A Secret item is final", beside `upsertItem`, L0 Amendment 42).
   // - Lowering a parent item via an owner click (`target_kind: 'item'`, e.g. to Private) lowers
   //   only that parent item and leaves any Secure (or Secret) child at its own level.
   // Atomic undo ledger (Amendment 9):
