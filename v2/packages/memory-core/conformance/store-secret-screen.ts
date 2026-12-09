@@ -291,6 +291,7 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         expect(await storeV1.settleJournal()).toEqual({
           clear_owed_since: null,
           originals_owed: 0,
+          media_owed: 0,
         });
 
         const accountId = await seedAccount(storeV1);
@@ -356,7 +357,7 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         expect(res.purged_derived).toBe(true);
 
         const rwState = await storeV2.settleJournal();
-        expect(rwState).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(rwState).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
 
         for (const scope of [privateScope, elevatedScope]) {
           expect(await storeV2.getItem(scope, secretItemId)).toBeNull();
@@ -395,7 +396,7 @@ export function registerStoreSecretScreenConformance(helpers: StoreCoreHelpers):
         try {
           const roState = await roStore.settleJournal();
           expect(roState).toEqual(rwState);
-          expect(roState).toEqual({ clear_owed_since: null, originals_owed: 0 });
+          expect(roState).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
           expect((await roStore.getItem(privateScope, cleanItemId))?.body_text).toBe(cleanBody);
         } finally {
           await roStore.close();

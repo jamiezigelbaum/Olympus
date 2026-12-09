@@ -76,16 +76,18 @@ import type {
 
 export type * from './store-types.ts';
 
-/** What a Secret purge or release still owes the journal file and disk (L0 Amendments 16 & 18). */
+/** What a Secret purge or release still owes the journal file and disk (L0 Amendments 16, 18, 32). */
 export interface StoreJournalState {
   /**
-   * null: no file in the data folder holds text that a purge removed and `originals_owed` is 0.
-   * Otherwise the time (epoch ms) since which a clear of the journal file or owed originals has
-   * been owed.
+   * null: no file in the data folder holds text that a purge removed, and `originals_owed` and
+   * `media_owed` are both 0. Otherwise the time (epoch ms) since which a clear of the journal file,
+   * owed originals or owed media files has been owed.
    */
   readonly clear_owed_since: number | null;
   /** Local originals a purge or a release still owes the disk. 0 when none. */
   readonly originals_owed: number;
+  /** Media-cache files the store still owes the disk (L0 Amendment 32). 0 when none. */
+  readonly media_owed: number;
 }
 
 export interface Store {
@@ -132,6 +134,21 @@ export interface Store {
    * - No scoped read returns `original`. `nextPendingWork('extract')` is the one place it comes
    *   out.
    * - A late extract result for an item that is Secret stores no text.
+   *
+   * Media files and disk debt (L0 Amendment 32, Amendment 18's twin):
+   * - The database writes the debt. When a chunk that names a `media_sha256` is deleted or stops
+   *   naming it, by any road (a purge, a chunk replacement, a removal, a chat join, an account's
+   *   removal), and no other chunk names that hash, a row naming the hash is written in that same
+   *   transaction by the database itself, not by a caller that remembers to. A chunk write that
+   *   names a hash cancels what is owed for it in the same transaction.
+   * - One function pays it, at the journal's moments. The function that settles the journal also
+   *   walks the owed hashes in pages and removes `mediaCachePath(dataDir, sha256)` and nothing
+   *   else: a regular file is unlinked, a missing file counts as paid, anything else there stays
+   *   owed, with the same check of every path component as for originals. It never throws for a
+   *   file it cannot remove and never blocks a write. A read-only store reports and removes
+   *   nothing. `settleJournal()` reports what is left in `media_owed`.
+   * - No result returns media hashes, and no lane deletes a media file. Whoever puts a media file
+   *   in place does so only after the chunk write that names its hash commits.
    */
   settleJournal(): Promise<StoreJournalState>;
 
@@ -302,8 +319,8 @@ export interface Store {
    *   the one that stays, in the same transaction: its items move through the one function that
    *   changes an item's conversation (children follow as Amendments 4 and 5 say, a chunk with a
    *   member from the conversation that goes is dropped and its items are pending for embedding
-   *   again by the derived rule, every moved item's level is worked out again), its participants
-   *   are added, owner rules that named it name the conversation that stays, and its row is
+   *   again by the derived rule, every moved item's level is worked out again), owner rules that
+   *   named it name the conversation that stays, and its row is
    *   removed. Each alias is recorded.
    * - Rules never get weaker by a join: after the join every item's stored level equals the level
    *   worked out from nothing for the conversation it is now in. Where both conversations had a
