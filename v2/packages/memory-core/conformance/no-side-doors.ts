@@ -23,6 +23,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   rescreenItem: true,
   // Scoped reads
   getItem: true,
+  explainItemLevel: true,
   getItems: true,
   listItems: true,
   listConversations: true,
