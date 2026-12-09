@@ -17,11 +17,13 @@ import (
 
 func newHandoverTestFolder(t *testing.T) string {
 	t.Helper()
-	spool := filepath.Join(t.TempDir(), "spool")
-	if err := os.Mkdir(spool, 0o700); err != nil {
+	helper := t.TempDir()
+	root, err := ensureTaggedParent(helper, spoolDirName)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return spool
+	_ = root.Close()
+	return filepath.Join(helper, spoolDirName)
 }
 
 func handoverRecordNames(t *testing.T, spool string) []string {

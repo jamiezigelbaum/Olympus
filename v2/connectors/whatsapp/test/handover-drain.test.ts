@@ -36,7 +36,7 @@ test('Sync empties the hand-over and removes media after emit and before the rec
 
     expect(result.outcome).toBe('ok');
     expect(committed).toBe(true);
-    expect(await readdir(join(helper, handover))).toEqual([]);
+    expect((await readdir(join(helper, handover))).filter((n) => !n.startsWith('.'))).toEqual([]);
     expect(removed).toHaveLength(2);
     expect(removed[0]).toBe(fixtureMedia);
   });

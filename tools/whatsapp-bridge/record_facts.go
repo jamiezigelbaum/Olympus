@@ -250,6 +250,13 @@ func buildSpoolRecord(
 	}
 	text, mentions := resolveMessageMentionsWithLookups(ctx, lookups, payloadMsg, text)
 	info := evt.Info
+	if info.IsFromMe && !isOneToOneUserJID(info.Sender.ToNonAD()) {
+		if isOneToOneUserJID(lookups.ownPN) {
+			info.Sender = lookups.ownPN
+		} else if isOneToOneUserJID(lookups.ownLID) {
+			info.Sender = lookups.ownLID
+		}
+	}
 	rec := spoolRecord{
 		RecordVersion: spoolRecordVersion,
 		ID:            eventID,

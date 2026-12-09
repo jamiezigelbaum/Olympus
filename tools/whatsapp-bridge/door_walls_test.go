@@ -577,21 +577,20 @@ func TestDoorTempFilesDoNotOutliveStartAfterKillBeforeAndAfterSync(t *testing.T)
 			"L7_DOOR_TEXT_MARKER=SYNCED_WHOLE_MARKER")
 		assertKilledBySIGKILL(t, err, "batch_temp_after_sync")
 
-		// Confirm a leftover .batch-*.tmp exists before restart and nothing published yet.
+		// Confirm a leftover tagged leaf exists in spool/.tmp/ before restart and nothing published yet.
 		spoolDir := filepath.Join(stateDir, spoolDirName)
+		tmpDir := filepath.Join(spoolDir, spoolTmpDirName)
 		if got := handoverRecordNames(t, spoolDir); len(got) != 0 {
 			t.Fatalf("published before rename: %v", got)
 		}
-		temps, _ := filepath.Glob(filepath.Join(spoolDir, ".batch-*.tmp"))
-		if len(temps) == 0 {
-			t.Fatal("expected leftover .batch-*.tmp after kill between sync and rename")
+		if leaves := auditLeaves(t, tmpDir); len(leaves) == 0 {
+			t.Fatal("expected leftover run leaf after kill between sync and rename")
 		}
 
-		// Restart with no new events: startup recovery publishes the whole batch and removes the temp.
+		// Restart with no new events: startup recovery publishes the whole batch and removes the leaf.
 		_ = runKillChild(t, stateDir, chatA.String(), "capture", "none", "L7_DOOR_NO_EVENTS=1")
-		tempsAfter, _ := filepath.Glob(filepath.Join(spoolDir, ".batch-*.tmp"))
-		if len(tempsAfter) != 0 {
-			t.Fatalf("batch temp outlived restart: %v", tempsAfter)
+		if leaves := auditLeaves(t, tmpDir); len(leaves) != 0 {
+			t.Fatalf("run leaf outlived restart: %v", leaves)
 		}
 		recs := readAllHandoverRecords(t, spoolDir)
 		found := false
@@ -612,29 +611,31 @@ func TestDoorTempFilesDoNotOutliveStartAfterKillBeforeAndAfterSync(t *testing.T)
 			"L7_DOOR_MEDIA_MARKER=PARTIAL_MEDIA_MARKER")
 		assertKilledBySIGKILL(t, err, "media_temp")
 
-		audioDir := filepath.Join(stateDir, spoolDirName, "media", "audio")
-		if temps := mediaTemps(t, audioDir); len(temps) == 0 {
-			t.Fatal("expected leftover media temp after kill during media write")
+		spoolDir := filepath.Join(stateDir, spoolDirName)
+		tmpDir := filepath.Join(spoolDir, spoolTmpDirName)
+		leaves := auditLeaves(t, tmpDir)
+		if len(leaves) != 1 {
+			t.Fatalf("expected one leftover run leaf after kill during media write, got %v", leaves)
 		}
 
-		// Also plant a batch temp with 1 whole record + 1 torn trailing line.
-		spoolDir := filepath.Join(stateDir, spoolDirName)
+		// Also plant a batch temp with 1 whole record + 1 torn trailing line inside that earlier leaf.
+		batchesDir := filepath.Join(tmpDir, leaves[0], "batches")
+		if err := os.MkdirAll(batchesDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
 		wholeLine, _ := json.Marshal(spoolRecord{
 			RecordVersion: 2, ID: "recovered-whole", ChatJID: chatA.String(),
 			SenderJID: chatA.String(), Timestamp: "2026-12-08T10:00:00Z", Text: "WHOLE_BEFORE_TORN",
 		})
 		batchContent := append(append(wholeLine, '\n'), []byte(`{"id":"torn-last","chat_jid":"1555`)...)
-		if err := os.WriteFile(filepath.Join(spoolDir, ".batch-torn.tmp"), batchContent, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(batchesDir, "torn.tmp"), batchContent, 0o600); err != nil {
 			t.Fatal(err)
 		}
 
 		_ = runKillChild(t, stateDir, chatA.String(), "capture", "none", "L7_DOOR_NO_EVENTS=1")
 
-		if temps := mediaTemps(t, audioDir); len(temps) != 0 {
-			t.Fatalf("media temp outlived restart: %v", temps)
-		}
-		if temps, _ := filepath.Glob(filepath.Join(spoolDir, ".batch-*.tmp")); len(temps) != 0 {
-			t.Fatalf("batch temp outlived restart: %v", temps)
+		if after := auditLeaves(t, tmpDir); len(after) != 0 {
+			t.Fatalf("run leaf outlived restart: %v", after)
 		}
 		recs := readAllHandoverRecords(t, spoolDir)
 		var ids []string
@@ -729,8 +730,8 @@ func TestDoorScopeCheckedAcrossAllThreeRoadsOnScopeShrink(t *testing.T) {
 		if len(recs) != 1 || recs[0].ChatJID != chatB.String() || recs[0].ID != "hist-b-1" {
 			t.Fatalf("history records = %+v, want only chatB", recs)
 		}
-		if _, err := os.Stat(filepath.Join(stateDir, historyPendingDir)); !os.IsNotExist(err) {
-			t.Fatalf("history-pending left behind: %v", err)
+		if leaves := auditLeaves(t, filepath.Join(stateDir, historyPendingDir)); len(leaves) != 0 {
+			t.Fatalf("history-pending leaves left behind: %v", leaves)
 		}
 	})
 
@@ -853,14 +854,14 @@ func TestDoorPairOnlyStagesHistoryAndCaptureDrainsIt(t *testing.T) {
 	chatA := types.NewJID("15551230001", types.DefaultUserServer)
 	_ = runKillChild(t, stateDir, chatA.String(), "pair-only", "none")
 
-	if kept := readKeptHistoryNotifications(stateDir, time.Now()); len(kept) != 1 {
+	if kept := keptHistoryNotificationsForTest(t, stateDir); len(kept) != 1 {
 		t.Fatalf("expected 1 kept history notification from pair-only, got %d", len(kept))
 	}
 	_ = runKillChild(t, stateDir, chatA.String(), "capture", "none",
 		"L7_DOOR_NO_EVENTS=1", "L7_DOOR_TEXT_MARKER=PAIR_HISTORY_MARKER")
 
-	if _, err := os.Stat(filepath.Join(stateDir, historyPendingDir)); !os.IsNotExist(err) {
-		t.Fatalf("history-pending survived capture start: %v", err)
+	if leaves := auditLeaves(t, filepath.Join(stateDir, historyPendingDir)); len(leaves) != 0 {
+		t.Fatalf("history-pending leaves survived capture start: %v", leaves)
 	}
 	recs := readAllHandoverRecords(t, filepath.Join(stateDir, spoolDirName))
 	if len(recs) != 1 || recs[0].ID != "hist-msg-1" || !strings.Contains(recs[0].Text, "PAIR_HISTORY_MARKER") {
@@ -895,6 +896,12 @@ func TestDoorScopeCommunityVsGroupThroughRun(t *testing.T) {
 	recs := readAllHandoverRecords(t, filepath.Join(stateDir, spoolDirName))
 	var ids []string
 	for _, r := range recs {
+		if r.RecordKind == recordKindChatName {
+			if r.ChatJID != plainGroup.String() {
+				t.Fatalf("unexpected name record for out-of-scope chat %s", r.ChatJID)
+			}
+			continue
+		}
 		ids = append(ids, r.ID)
 	}
 	slices.Sort(ids)

@@ -28,9 +28,6 @@ func TestConnectorFixture(t *testing.T) {
 				t.Fatal(err)
 			}
 			spoolDir := filepath.Join(stateDir, "spool")
-			if err := os.MkdirAll(spoolDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
 			writer := newSpoolWriter(spoolDir)
 			go writer.run()
 			if chatCaptureAllowed(record.ChatJID, allowed) {
@@ -49,9 +46,6 @@ func TestConnectorFixture(t *testing.T) {
 			t.Fatal(err)
 		}
 		spoolDir := filepath.Join(stateDir, "spool")
-		if err := os.MkdirAll(spoolDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
 		writer := newSpoolWriter(spoolDir)
 		go writer.run()
 		writer.enqueue(record)

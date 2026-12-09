@@ -3,7 +3,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -24,7 +23,7 @@ func TestHistoryStagingWallRestartsWithoutResendingTheNotification(t *testing.T)
 	if len(records) != 1 || records[0].ID != "hist-msg-1" || records[0].Text != "HIST_ORIGINAL_STAGED_HISTORY" {
 		t.Fatalf("restart lost the history staged before the kill: %+v", records)
 	}
-	if entries, err := os.ReadDir(filepath.Join(helper, historyPendingDir)); !os.IsNotExist(err) && (err != nil || len(entries) != 0) {
-		t.Fatalf("history staging was not drained: %v, %v", entries, err)
+	if leaves := auditLeaves(t, filepath.Join(helper, historyPendingDir)); len(leaves) != 0 {
+		t.Fatalf("history staging was not drained: %v", leaves)
 	}
 }

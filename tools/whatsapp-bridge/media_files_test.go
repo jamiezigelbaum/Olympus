@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -46,19 +45,21 @@ func (d *streamingDownloader) DownloadMediaWithPathToFile(_ context.Context, _ s
 	return d.err
 }
 
-func mediaTemps(t *testing.T, dir string) []string {
+func stagedMediaInLeaf(t *testing.T, helperDir, leaf, kind string) []string {
 	t.Helper()
+	if leaf == "" {
+		return nil
+	}
+	dir := filepath.Join(helperDir, spoolDirName, spoolTmpDirName, leaf, "media", kind)
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
-	var temps []string
+	var names []string
 	for _, entry := range entries {
-		if isMediaTemp(entry.Name()) {
-			temps = append(temps, entry.Name())
-		}
+		names = append(names, entry.Name())
 	}
-	return temps
+	return names
 }
 
 // spaceOf is a volume with `free` of `total` bytes free, for a store's floor.
@@ -91,6 +92,11 @@ func TestAPictureOfAnySizeIsSavedWhole(t *testing.T) {
 	if rec.DownloadStatus != "ok" || rec.MediaSizeBytes != 40*1024*1024 {
 		t.Fatalf("record = %#v", rec)
 	}
+	writer := newSpoolWriter(filepath.Join(dir, spoolDirName))
+	writer.leaf = store.images.leaf
+	if err := writer.writeBatch([]spoolRecord{rec}); err != nil {
+		t.Fatal(err)
+	}
 	if info, err := os.Stat(filepath.Join(dir, rec.MediaPath)); err != nil || info.Size() != 40*1024*1024 {
 		t.Fatalf("saved file: %v", err)
 	}
@@ -122,8 +128,8 @@ func TestBelowTheFloorTheMessageIsKeptAndItsMediaWaits(t *testing.T) {
 	if strings.Contains(string(waitingRaw), "the harbour") {
 		t.Fatalf("waiting list leaked message text: %s", waitingRaw)
 	}
-	if temps := mediaTemps(t, filepath.Join(dir, spoolDirName, "media", "images")); len(temps) != 0 {
-		t.Fatalf("temps left: %v", temps)
+	if files := stagedMediaInLeaf(t, dir, store.floor.leaf, "images"); len(files) != 0 {
+		t.Fatalf("staged media left: %v", files)
 	}
 }
 
@@ -145,8 +151,8 @@ func TestADownloadThatTakesTheVolumeBelowTheFloorStopsAndWaits(t *testing.T) {
 	if downloader.written > 4096 {
 		t.Fatalf("written = %d after the floor was reached", downloader.written)
 	}
-	if temps := mediaTemps(t, filepath.Join(dir, spoolDirName, "media", "video")); len(temps) != 0 {
-		t.Fatalf("temps left: %v", temps)
+	if files := stagedMediaInLeaf(t, dir, store.floor.leaf, "video"); len(files) != 0 {
+		t.Fatalf("staged media left: %v", files)
 	}
 }
 
@@ -160,17 +166,8 @@ func TestAFailedDownloadLeavesNoTemp(t *testing.T) {
 	if !strings.HasPrefix(rec.DownloadStatus, "failed:") || rec.MediaPath != "" {
 		t.Fatalf("record = %#v", rec)
 	}
-	if temps := mediaTemps(t, filepath.Join(dir, spoolDirName, "media", "video")); len(temps) != 0 {
-		t.Fatalf("temps left: %v", temps)
-	}
-}
-
-func TestATempNamesItsWriterItsBootAndItsMessage(t *testing.T) {
-	stem := mediaFileStem("15550001111@s.whatsapp.net", "ABC")
-	name := strings.Replace(mediaTempPattern(stem), "*", "123456", 1)
-	pid, boot, ok := mediaTempWriter(name)
-	if !isMediaTemp(name) || !ok || pid != os.Getpid() || boot != bootNonce || !strings.Contains(name, "-"+stem+"-") {
-		t.Fatalf("temp name %q", name)
+	if files := stagedMediaInLeaf(t, dir, store.floor.leaf, "video"); len(files) != 0 {
+		t.Fatalf("staged media left: %v", files)
 	}
 }
 
@@ -197,51 +194,6 @@ func TestIoCopyIntoTheFloorFileStopsAtTheFloor(t *testing.T) {
 		t.Fatalf("copied %d, file %d below the floor", n, info.Size())
 	}
 	var _ whatsmeow.File = file
-}
-
-func TestStartSweepsTempsAKilledBridgeLeftBehind(t *testing.T) {
-	dir := t.TempDir()
-	store := newAudioMediaStore(dir, &fakeDownloader{})
-	images := filepath.Join(dir, spoolDirName, "media", "images")
-	owned, err := ensureOwnedDir(dir, spoolDirName, "media", "images")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = owned.Close()
-	write := func(name string, age time.Duration) string {
-		path := filepath.Join(images, name)
-		if err := os.WriteFile(path, []byte("left behind"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		stamp := time.Now().Add(-age)
-		if err := os.Chtimes(path, stamp, stamp); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-	// A writer that is gone (pid 2^22 + 1 is past Linux's pid limit), a live pid of another boot, an older
-	// build's temp past the age, and one older build's still fresh.
-	dead := write(mediaTempPrefix+"4194305-"+bootNonce+"-stem-1.tmp", time.Second)
-	otherBoot := write(fmt.Sprintf("%s%d-ffffffff-stem-2.tmp", mediaTempPrefix, os.Getpid()), time.Second)
-	older := write(".audio-1.tmp", 2*mediaTempMaxAge)
-	olderFresh := write(".audio-2.tmp", time.Second)
-	// A download of this bridge that stalled for hours is still running: it stays.
-	stalled := write(strings.Replace(mediaTempPattern("stem"), "*", "3", 1), 10*mediaTempMaxAge)
-	saved := write("saved-0123456789abcdef.jpg", 2*mediaTempMaxAge)
-	if bootNonce == "ffffffff" {
-		t.Skip("this boot's nonce is the fixture's other boot")
-	}
-	store.sweepTemps(time.Now())
-	for _, gone := range []string{dead, otherBoot, older} {
-		if _, err := os.Stat(gone); !os.IsNotExist(err) {
-			t.Fatalf("%s survived the sweep", filepath.Base(gone))
-		}
-	}
-	for _, kept := range []string{stalled, olderFresh, saved} {
-		if _, err := os.Stat(kept); err != nil {
-			t.Fatalf("%s was swept: %v", filepath.Base(kept), err)
-		}
-	}
 }
 
 // The same stem Olympus computes (live-connector.ts, whatsAppMediaFileStem), so it finds a message's temps.
@@ -291,6 +243,11 @@ func TestWaitingMediaDownloadsWhenRoomReturnsAndEmitsFollowUpWithoutKeys(t *test
 	}
 	if !strings.HasPrefix(followUp.MediaPath, "spool/") {
 		t.Fatalf("follow-up media path %q is outside hand-over", followUp.MediaPath)
+	}
+	writer := newSpoolWriter(spool)
+	writer.leaf = store.floor.leaf
+	if err := writer.writeBatch([]spoolRecord{followUp}); err != nil {
+		t.Fatal(err)
 	}
 	gotBytes, err := os.ReadFile(filepath.Join(helper, followUp.MediaPath))
 	if err != nil || string(gotBytes) != "picture bytes" {

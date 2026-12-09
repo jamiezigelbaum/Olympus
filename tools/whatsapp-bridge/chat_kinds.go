@@ -135,3 +135,12 @@ func communityLookupFor(ctx context.Context, client providerClient) communityLoo
 	}
 	return cache.isCommunity
 }
+
+func forgetClientCommunities(client providerClient) {
+	if client == nil {
+		return
+	}
+	clientCommunitiesMu.Lock()
+	delete(clientCommunities, client)
+	clientCommunitiesMu.Unlock()
+}

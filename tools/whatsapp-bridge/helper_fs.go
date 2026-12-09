@@ -5,40 +5,40 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
 	bridgeDirTagName    = ".olympus-bridge-owned"
 	bridgeDirTagContent = "olympus-whatsapp-bridge-owned-v1\n"
-	bridgeTempDirName   = ".olympus-tmp"
-	bridgeTempPrefix    = ".olympus-tmp-"
-	bridgeTempSuffix    = ".tmp"
+	spoolTmpDirName     = ".tmp"
+	dirScanPageSize     = 256
 )
 
-var errDirNotBridgeOwned = errors.New("directory is not tagged as bridge-owned")
+var (
+	errDirNotBridgeOwned = errors.New("directory is not tagged as bridge-owned")
+	spoolTmpRel          = []string{spoolDirName, spoolTmpDirName}
+	historyPendingRel    = []string{historyPendingDir}
+	parentCreateMu       sync.Mutex
+)
+
+type removeKind int
+
+const (
+	removeFileInLeaf removeKind = iota
+	removeLeafTree
+	removeRootStateFile
+)
 
 // bridgeRootStateFiles lists the exact fixed bridge state filenames allowed to
 // be removed directly in stateDir. The bridge never walks stateDir to remove.
-var bridgeRootStateFiles = map[string]struct{}{
-	sessionDBName:              {},
-	sessionDBName + "-wal":     {},
-	sessionDBName + "-shm":     {},
-	sessionDBName + "-journal": {},
-	mediaWaitingFileName:       {},
-	groupNamesFileName:         {},
-	captureStatusName:          {},
-	"pairing-status.json":      {},
-	readinessName:              {},
-	qrPNGFileName:              {},
-	qrFileName:                 {},
-	spoolSeqName:               {},
-}
-
-var bridgeRootStateFileOrder = []string{
+var bridgeRootStateFiles = []string{
 	sessionDBName,
 	sessionDBName + "-wal",
 	sessionDBName + "-shm",
@@ -53,179 +53,47 @@ var bridgeRootStateFileOrder = []string{
 	spoolSeqName,
 }
 
-var bridgeRootKnownDirs = map[string]struct{}{
-	spoolDirName:      {},
-	historyPendingDir: {},
-	bridgeTempDirName: {},
-}
-
-var retirableOwnedDirs = map[string]struct{}{
-	historyPendingDir: {},
-	bridgeTempDirName: {},
-}
+func isRootStateFile(name string) bool { return slices.Contains(bridgeRootStateFiles, name) }
 
 func checkHelperBaseName(name string) error {
-	if name == "" || name == "." || name == ".." || filepath.Base(name) != name ||
-		strings.ContainsAny(name, `/\`) {
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
 		return fmt.Errorf("invalid helper file name %q", name)
 	}
 	return nil
 }
 
-func isHex16(s string) bool {
-	if len(s) != 16 {
+func isHex32(s string) bool {
+	if len(s) != 32 {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+	for i := 0; i < 32; i++ {
+		if !((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')) {
 			return false
 		}
 	}
 	return true
 }
 
-func isBridgeAtomicTempName(name string) bool {
-	if checkHelperBaseName(name) != nil || !strings.HasPrefix(name, bridgeTempPrefix) || !strings.HasSuffix(name, bridgeTempSuffix) {
-		return false
+func randomHex(nBytes int) (string, error) {
+	raw := make([]byte, nBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
 	}
-	inner := strings.TrimSuffix(strings.TrimPrefix(name, bridgeTempPrefix), bridgeTempSuffix)
-	dash := strings.LastIndexByte(inner, '-')
-	if dash <= 0 || !isHex16(inner[dash+1:]) {
-		return false
-	}
-	return checkHelperBaseName(inner[:dash]) == nil
+	return hex.EncodeToString(raw), nil
 }
 
-func isBatchTempName(name string) bool {
-	return checkHelperBaseName(name) == nil &&
-		strings.HasPrefix(name, ".batch-") &&
-		strings.HasSuffix(name, ".tmp") &&
-		len(name) > len(".batch-.tmp")
+func syncDir(path string) {
+	if f, err := os.Open(path); err == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
 }
 
-func isPublishedBatchName(name string) bool {
-	if checkHelperBaseName(name) != nil || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".jsonl") {
-		return false
-	}
-	stem := strings.TrimSuffix(name, ".jsonl")
-	if stem == "" {
-		return false
-	}
-	_, err := strconv.ParseUint(stem, 10, 64)
-	return err == nil
+func isAllowedLeafParent(rel []string) bool {
+	return (len(rel) == 2 && rel[0] == spoolDirName && rel[1] == spoolTmpDirName) ||
+		(len(rel) == 1 && rel[0] == historyPendingDir)
 }
 
-func isHistoryNotificationFileName(name string) bool {
-	if checkHelperBaseName(name) != nil || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".pb") {
-		return false
-	}
-	stem := strings.TrimSuffix(name, ".pb")
-	if stem == "" {
-		return false
-	}
-	for _, r := range stem {
-		if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
-			return false
-		}
-	}
-	return true
-}
-
-func historyTempTargetName(name string) (string, bool) {
-	if !isBridgeAtomicTempName(name) {
-		return "", false
-	}
-	inner := strings.TrimSuffix(strings.TrimPrefix(name, bridgeTempPrefix), bridgeTempSuffix)
-	dash := strings.LastIndexByte(inner, '-')
-	target := inner[:dash]
-	if !isHistoryNotificationFileName(target) {
-		return "", false
-	}
-	return target, true
-}
-
-func isHistoryTempFileName(name string) bool {
-	_, ok := historyTempTargetName(name)
-	return ok
-}
-
-// isBridgeMediaFileName matches filenames produced by mediaFileStem + linkTemp:
-// `<readable>-<16hex>[-<attempt>].<ext>`.
-func isBridgeMediaFileName(name string) bool {
-	if checkHelperBaseName(name) != nil || strings.HasPrefix(name, ".") {
-		return false
-	}
-	ext := filepath.Ext(name)
-	if len(ext) < 2 {
-		return false
-	}
-	for i := 1; i < len(ext); i++ {
-		c := ext[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-			return false
-		}
-	}
-	stem := strings.TrimSuffix(name, ext)
-	if dash := strings.LastIndexByte(stem, '-'); dash > 0 && dash < len(stem)-1 {
-		tail := stem[dash+1:]
-		if len(tail) <= 2 {
-			allDigits := true
-			for i := 0; i < len(tail); i++ {
-				if tail[i] < '0' || tail[i] > '9' {
-					allDigits = false
-					break
-				}
-			}
-			if allDigits {
-				stem = stem[:dash]
-			}
-		}
-	}
-	dash := strings.LastIndexByte(stem, '-')
-	if dash <= 0 || !isHex16(stem[dash+1:]) {
-		return false
-	}
-	readable := stem[:dash]
-	if len(readable) == 0 || len(readable) > audioMediaReadableStemMax {
-		return false
-	}
-	for _, r := range readable {
-		switch {
-		case r >= 'a' && r <= 'z',
-			r >= 'A' && r <= 'Z',
-			r >= '0' && r <= '9',
-			r == '-', r == '_', r == '.':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func isBridgeOwnedGeneratedName(relDir []string, name string) bool {
-	switch len(relDir) {
-	case 1:
-		switch relDir[0] {
-		case bridgeTempDirName:
-			return isBridgeAtomicTempName(name) || isMediaTemp(name)
-		case spoolDirName:
-			return isBatchTempName(name)
-		case historyPendingDir:
-			return isHistoryNotificationFileName(name) || isHistoryTempFileName(name)
-		}
-	case 3:
-		if relDir[0] == spoolDirName && relDir[1] == "media" &&
-			(relDir[2] == "audio" || relDir[2] == "images" || relDir[2] == "video") {
-			return isMediaTemp(name) || isBridgeMediaFileName(name)
-		}
-	}
-	return false
-}
-
-// openHelperDirRoot opens dir as an os.Root after checking that dir itself is a
-// real directory (never a symlink). Operations on the returned root cannot
-// escape dir.
 func openHelperDirRoot(dir string) (*os.Root, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -260,8 +128,8 @@ func hasOwnedDirTag(dir *os.Root) bool {
 	return err == nil && string(raw) == bridgeDirTagContent
 }
 
-func writeOwnedDirTag(dir *os.Root) error {
-	f, err := dir.OpenFile(bridgeDirTagName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|noFollowFlag, 0o600)
+func writePrivateFile(dir *os.Root, name string, payload []byte) error {
+	f, err := dir.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, 0o600)
 	if err != nil {
 		return err
 	}
@@ -269,7 +137,7 @@ func writeOwnedDirTag(dir *os.Root) error {
 		_ = f.Close()
 		return err
 	}
-	if _, err := f.Write([]byte(bridgeDirTagContent)); err != nil {
+	if _, err := f.Write(payload); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -280,56 +148,40 @@ func writeOwnedDirTag(dir *os.Root) error {
 	return f.Close()
 }
 
-// openOwnedDirRoot opens a subdirectory inside stateDir without following any
-// symlink at any path component, and verifies the leaf carries the bridge tag.
-func openOwnedDirRoot(stateDir string, relParts ...string) (*os.Root, error) {
-	if len(relParts) == 0 {
-		return nil, errors.New("owned dir path cannot be empty")
-	}
-	cur, err := openHelperDirRoot(stateDir)
-	if err != nil {
-		return nil, err
-	}
-	for _, part := range relParts {
-		next, err := openNoFollowDir(cur, part)
-		_ = cur.Close()
-		if err != nil {
-			return nil, err
-		}
-		cur = next
-	}
-	if !hasOwnedDirTag(cur) {
-		_ = cur.Close()
-		return nil, errDirNotBridgeOwned
-	}
-	return cur, nil
+func ensureTaggedParent(stateDir string, relParts ...string) (*os.Root, error) {
+	parentCreateMu.Lock()
+	defer parentCreateMu.Unlock()
+	return walkTaggedParent(stateDir, true, relParts...)
 }
 
-// ensureOwnedDir ensures relParts exists inside stateDir without following any
-// symlink. Every directory segment the bridge itself creates is tagged on
-// creation; an already-existing untagged directory is never retroactively tagged.
-func ensureOwnedDir(stateDir string, relParts ...string) (*os.Root, error) {
+func openTaggedParent(stateDir string, relParts ...string) (*os.Root, error) {
+	return walkTaggedParent(stateDir, false, relParts...)
+}
+
+// walkTaggedParent walks relParts inside stateDir without following symlinks.
+// Every existing directory must carry the bridge tag; when create is true,
+// missing segments are created and tagged on creation.
+func walkTaggedParent(stateDir string, create bool, relParts ...string) (*os.Root, error) {
 	if len(relParts) == 0 {
-		return nil, errors.New("owned dir path cannot be empty")
+		return nil, errors.New("parent path cannot be empty")
 	}
 	cur, err := openHelperDirRoot(stateDir)
 	if err != nil {
 		return nil, err
 	}
-	for _, part := range relParts {
+	for i, part := range relParts {
 		if err := checkHelperBaseName(part); err != nil {
 			_ = cur.Close()
 			return nil, err
 		}
+		rel := strings.Join(relParts[:i+1], "/")
 		created := false
 		info, err := cur.Lstat(part)
-		if errors.Is(err, os.ErrNotExist) {
-			if err := cur.Mkdir(part, 0o700); err != nil {
-				if !errors.Is(err, os.ErrExist) {
-					_ = cur.Close()
-					return nil, err
-				}
-			} else {
+		if create && errors.Is(err, os.ErrNotExist) {
+			if mkErr := cur.Mkdir(part, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				_ = cur.Close()
+				return nil, mkErr
+			} else if mkErr == nil {
 				created = true
 			}
 			info, err = cur.Lstat(part)
@@ -340,7 +192,7 @@ func ensureOwnedDir(stateDir string, relParts ...string) (*os.Root, error) {
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			_ = cur.Close()
-			return nil, fmt.Errorf("refusing non-directory %q", part)
+			return nil, fmt.Errorf("required parent %q is not a directory", rel)
 		}
 		next, err := cur.OpenRoot(part)
 		_ = cur.Close()
@@ -348,101 +200,250 @@ func ensureOwnedDir(stateDir string, relParts ...string) (*os.Root, error) {
 			return nil, err
 		}
 		if created {
-			if err := writeOwnedDirTag(next); err != nil {
+			if err := writePrivateFile(next, bridgeDirTagName, []byte(bridgeDirTagContent)); err != nil {
 				_ = next.Close()
 				return nil, err
 			}
+		} else if !hasOwnedDirTag(next) {
+			_ = next.Close()
+			return nil, fmt.Errorf("untagged parent directory %q: %w", rel, errDirNotBridgeOwned)
 		}
 		cur = next
 	}
 	return cur, nil
 }
 
-func readRootDirNames(root *os.Root) ([]string, error) {
-	f, err := root.Open(".")
+func createTaggedLeaf(stateDir string, parentRel []string) (string, error) {
+	if !isAllowedLeafParent(parentRel) {
+		return "", fmt.Errorf("disallowed leaf parent %v", parentRel)
+	}
+	parent, err := ensureTaggedParent(stateDir, parentRel...)
+	if err != nil {
+		return "", err
+	}
+	defer parent.Close()
+	leaf, err := randomHex(16)
+	if err != nil {
+		return "", err
+	}
+	if err := parent.Mkdir(leaf, 0o700); err != nil {
+		return "", err
+	}
+	leafRoot, err := openNoFollowDir(parent, leaf)
+	if err != nil {
+		return "", err
+	}
+	err = writePrivateFile(leafRoot, bridgeDirTagName, []byte(bridgeDirTagContent))
+	_ = leafRoot.Close()
+	return leaf, err
+}
+
+func openTaggedLeaf(stateDir string, parentRel []string, leaf string) (*os.Root, error) {
+	if !isAllowedLeafParent(parentRel) || !isHex32(leaf) {
+		return nil, errDirNotBridgeOwned
+	}
+	parent, err := openTaggedParent(stateDir, parentRel...)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	return f.Readdirnames(-1)
+	defer parent.Close()
+	leafRoot, err := openNoFollowDir(parent, leaf)
+	if err != nil {
+		return nil, err
+	}
+	if !hasOwnedDirTag(leafRoot) {
+		_ = leafRoot.Close()
+		return nil, errDirNotBridgeOwned
+	}
+	return leafRoot, nil
 }
 
-func randomTempSuffix() (string, error) {
-	var raw [8]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
+func ensureSubdirInLeaf(leafRoot *os.Root, parts ...string) (*os.Root, error) {
+	cur, closeCur := leafRoot, false
+	for _, part := range parts {
+		if err := checkHelperBaseName(part); err != nil {
+			if closeCur {
+				_ = cur.Close()
+			}
+			return nil, err
+		}
+		if _, err := cur.Lstat(part); errors.Is(err, os.ErrNotExist) {
+			if mkErr := cur.Mkdir(part, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				if closeCur {
+					_ = cur.Close()
+				}
+				return nil, mkErr
+			}
+		}
+		next, err := openNoFollowDir(cur, part)
+		if closeCur {
+			_ = cur.Close()
+		}
+		if err != nil {
+			return nil, err
+		}
+		cur, closeCur = next, true
 	}
-	return hex.EncodeToString(raw[:]), nil
+	return cur, nil
+}
+
+// forEachRootDirName scans a directory in bounded pages so no listing scales
+// with the number of pending files (Rule 8).
+func forEachRootDirName(root *os.Root, visit func(name string) error) error {
+	f, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for {
+		names, err := f.Readdirnames(dirScanPageSize)
+		for _, name := range names {
+			if verr := visit(name); verr != nil {
+				return verr
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func isTaggedLeafDir(parent *os.Root, name string) bool {
+	if !isHex32(name) {
+		return false
+	}
+	sub, err := openNoFollowDir(parent, name)
+	if err != nil {
+		return false
+	}
+	tagged := hasOwnedDirTag(sub)
+	_ = sub.Close()
+	return tagged
+}
+
+// forEachTaggedLeaf visits every tagged 32-hex leaf under parentRel in bounded
+// pages; visit may remove the leaf it is given.
+func forEachTaggedLeaf(stateDir string, parentRel []string, visit func(leaf string) error) error {
+	seen := map[string]struct{}{}
+	for {
+		parent, err := openTaggedParent(stateDir, parentRel...)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, errDirNotBridgeOwned) {
+				return nil
+			}
+			return err
+		}
+		var page []string
+		err = forEachRootDirName(parent, func(name string) error {
+			if len(page) >= dirScanPageSize {
+				return nil
+			}
+			if _, ok := seen[name]; !ok && isTaggedLeafDir(parent, name) {
+				page = append(page, name)
+			}
+			return nil
+		})
+		_ = parent.Close()
+		if err != nil || len(page) == 0 {
+			return err
+		}
+		for _, leaf := range page {
+			seen[leaf] = struct{}{}
+			if err := visit(leaf); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 // removeBridgeOwned is the bridge's single filesystem remover (Rule 7).
-// Every deletion in non-test Go code passes through this one function:
-//   - Never follows any symlink (stateDir, intermediate directories, or target).
-//   - Never walks stateDir to remove; direct removals in stateDir are limited to
-//     fixed bridge state filenames or retiring an empty tagged bridge directory.
-//   - Inside any subdirectory, requires every parent to be a real directory, the
-//     directory to carry the bridge's ownership tag, and the filename to match a
-//     bridge-generated name pattern for that directory.
-func removeBridgeOwned(stateDir string, relDir []string, name string) error {
-	if err := checkHelperBaseName(name); err != nil {
-		return err
-	}
-	var (
-		root      *os.Root
-		err       error
-		expectDir bool
-	)
-	if len(relDir) == 0 {
-		if _, ok := bridgeRootStateFiles[name]; ok {
-			root, err = openHelperDirRoot(stateDir)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				return err
-			}
-		} else if _, ok := retirableOwnedDirs[name]; ok {
-			owned, oerr := openOwnedDirRoot(stateDir, name)
-			if oerr != nil {
-				if errors.Is(oerr, os.ErrNotExist) {
-					return nil
-				}
-				return oerr
-			}
-			entries, rerr := readRootDirNames(owned)
-			_ = owned.Close()
-			if rerr != nil {
-				return rerr
-			}
-			for _, entry := range entries {
-				if entry != bridgeDirTagName {
-					return fmt.Errorf("refusing to remove non-empty owned dir %q", name)
-				}
-			}
-			if err := removeBridgeOwned(stateDir, []string{name}, bridgeDirTagName); err != nil {
-				return err
-			}
-			root, err = openHelperDirRoot(stateDir)
-			if err != nil {
-				return err
-			}
-			expectDir = true
-		} else {
-			return fmt.Errorf("refusing unrecognized helper root removal %q", name)
+// Ownership is a place, never the shape of a filename. Three cases only:
+//  1. removeFileInLeaf: one regular file inside a verified tagged 32-hex leaf.
+//  2. removeLeafTree:   one verified tagged 32-hex leaf tree whole.
+//  3. removeRootStateFile: one exact fixed state filename in stateDir.
+//
+// The bridge never removes anything published in spool/.
+func removeBridgeOwned(stateDir string, kind removeKind, parentRel []string, leaf string, fileRel []string) error {
+	switch kind {
+	case removeFileInLeaf:
+		if len(fileRel) == 0 {
+			return errors.New("leaf file path cannot be empty")
 		}
-	} else {
-		if name != bridgeDirTagName && !isBridgeOwnedGeneratedName(relDir, name) {
-			return fmt.Errorf("refusing unrecognized removal %q in %v", name, relDir)
-		}
-		root, err = openOwnedDirRoot(stateDir, relDir...)
+		cur, err := openTaggedLeaf(stateDir, parentRel, leaf)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
 			return err
 		}
+		defer func() { _ = cur.Close() }()
+		for _, part := range fileRel[:len(fileRel)-1] {
+			next, err := openNoFollowDir(cur, part)
+			_ = cur.Close()
+			cur = next
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+		}
+		return removeRegularInRoot(cur, fileRel[len(fileRel)-1])
+
+	case removeLeafTree:
+		if !isAllowedLeafParent(parentRel) || !isHex32(leaf) {
+			return errDirNotBridgeOwned
+		}
+		parentRoot, err := openTaggedParent(stateDir, parentRel...)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		defer parentRoot.Close()
+		leafRoot, err := openNoFollowDir(parentRoot, leaf)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !hasOwnedDirTag(leafRoot) {
+			_ = leafRoot.Close()
+			return errDirNotBridgeOwned
+		}
+		err = removeLeafContents(leafRoot)
+		_ = leafRoot.Close()
+		if err != nil {
+			return err
+		}
+		return parentRoot.Remove(leaf)
+
+	case removeRootStateFile:
+		if len(fileRel) != 1 || !isRootStateFile(fileRel[0]) {
+			return fmt.Errorf("refusing unrecognized helper root removal %v", fileRel)
+		}
+		root, err := openHelperDirRoot(stateDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		defer root.Close()
+		return removeRegularInRoot(root, fileRel[0])
 	}
-	defer root.Close()
+	return errors.New("unknown removal kind")
+}
+
+func removeRegularInRoot(root *os.Root, name string) error {
+	if err := checkHelperBaseName(name); err != nil {
+		return err
+	}
 	info, err := root.Lstat(name)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -450,17 +451,44 @@ func removeBridgeOwned(stateDir string, relDir []string, name string) error {
 		}
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink removal %q", name)
-	}
-	if expectDir {
-		if !info.IsDir() {
-			return fmt.Errorf("refusing non-directory removal %q", name)
-		}
-	} else if !info.Mode().IsRegular() {
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return fmt.Errorf("refusing non-regular removal %q", name)
 	}
 	return root.Remove(name)
+}
+
+func removeLeafContents(dir *os.Root) error {
+	for {
+		removedAny := false
+		err := forEachRootDirName(dir, func(name string) error {
+			info, err := dir.Lstat(name)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+				sub, err := dir.OpenRoot(name)
+				if err != nil {
+					return err
+				}
+				serr := removeLeafContents(sub)
+				_ = sub.Close()
+				if serr != nil {
+					return serr
+				}
+			}
+			if err := dir.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			removedAny = true
+			return nil
+		})
+		if err != nil || !removedAny {
+			return err
+		}
+	}
 }
 
 func checkRegularOrAbsent(root *os.Root, name string) error {
@@ -474,10 +502,9 @@ func checkRegularOrAbsent(root *os.Root, name string) error {
 	return nil
 }
 
-// writeFileAtomicInDir writes payload to name strictly inside stateDir without
-// following any symlink. Temporary files live inside stateDir/.olympus-tmp/ (a
-// bridge-made, tagged directory), never in the supplied stateDir itself.
-func writeFileAtomicInDir(stateDir string, name string, payload []byte, beforeRename func()) error {
+// writeFileAtomicInDir writes payload to name inside stateDir without following
+// any symlink. The temporary file lives inside spool/.tmp/<leaf>/atomic/.
+func writeFileAtomicInDir(stateDir, leaf, name string, payload []byte, beforeRename func()) error {
 	if err := checkHelperBaseName(name); err != nil {
 		return err
 	}
@@ -489,39 +516,36 @@ func writeFileAtomicInDir(stateDir string, name string, payload []byte, beforeRe
 	if err := checkRegularOrAbsent(stateRoot, name); err != nil {
 		return err
 	}
-	tmpRoot, err := ensureOwnedDir(stateDir, bridgeTempDirName)
+	useLeaf := leaf
+	if useLeaf == "" {
+		useLeaf, err = createTaggedLeaf(stateDir, spoolTmpRel)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, useLeaf, nil) }()
+	}
+	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, useLeaf)
 	if err != nil {
 		return err
 	}
-	defer tmpRoot.Close()
-	suffix, err := randomTempSuffix()
+	defer leafRoot.Close()
+	atomicDir, err := ensureSubdirInLeaf(leafRoot, "atomic")
 	if err != nil {
 		return err
 	}
-	tmpName := fmt.Sprintf("%s%s-%s%s", bridgeTempPrefix, name, suffix, bridgeTempSuffix)
-	file, err := tmpRoot.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, 0o600)
+	defer atomicDir.Close()
+	suffix, err := randomHex(8)
 	if err != nil {
 		return err
 	}
+	tmpName := suffix + ".tmp"
 	renamed := false
 	defer func() {
 		if !renamed {
-			_ = removeBridgeOwned(stateDir, []string{bridgeTempDirName}, tmpName)
+			_ = removeBridgeOwned(stateDir, removeFileInLeaf, spoolTmpRel, useLeaf, []string{"atomic", tmpName})
 		}
 	}()
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if _, err := file.Write(payload); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
+	if err := writePrivateFile(atomicDir, tmpName, payload); err != nil {
 		return err
 	}
 	if beforeRename != nil {
@@ -530,200 +554,97 @@ func writeFileAtomicInDir(stateDir string, name string, payload []byte, beforeRe
 	if err := checkRegularOrAbsent(stateRoot, name); err != nil {
 		return err
 	}
-	if err := stateRoot.Rename(bridgeTempDirName+"/"+tmpName, name); err != nil {
+	srcRel := spoolDirName + "/" + spoolTmpDirName + "/" + useLeaf + "/atomic/" + tmpName
+	if err := stateRoot.Rename(srcRel, name); err != nil {
 		return err
 	}
 	renamed = true
-	_ = removeBridgeOwned(stateDir, nil, bridgeTempDirName)
-	if dirFile, err := os.Open(stateDir); err == nil {
-		_ = dirFile.Sync()
-		_ = dirFile.Close()
-	}
+	syncDir(stateDir)
 	return nil
 }
 
-// writeFileAtomicInOwnedDir writes payload to name inside a bridge-made, tagged
-// subdirectory relDir of stateDir without following any symlink.
-func writeFileAtomicInOwnedDir(stateDir string, relDir []string, name string, payload []byte, beforeRename func()) error {
-	if err := checkHelperBaseName(name); err != nil {
-		return err
+func isIssuedBatchFile(name string, maxSeq uint64) bool {
+	if maxSeq == 0 || len(name) != 26 || !strings.HasSuffix(name, ".jsonl") {
+		return false
 	}
-	dirRoot, err := ensureOwnedDir(stateDir, relDir...)
-	if err != nil {
-		return err
-	}
-	defer dirRoot.Close()
-	if err := checkRegularOrAbsent(dirRoot, name); err != nil {
-		return err
-	}
-	suffix, err := randomTempSuffix()
-	if err != nil {
-		return err
-	}
-	tmpName := fmt.Sprintf("%s%s-%s%s", bridgeTempPrefix, name, suffix, bridgeTempSuffix)
-	file, err := dirRoot.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, 0o600)
-	if err != nil {
-		return err
-	}
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = removeBridgeOwned(stateDir, relDir, tmpName)
-		}
-	}()
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if _, err := file.Write(payload); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if beforeRename != nil {
-		beforeRename()
-	}
-	if err := checkRegularOrAbsent(dirRoot, name); err != nil {
-		return err
-	}
-	if err := dirRoot.Rename(tmpName, name); err != nil {
-		return err
-	}
-	renamed = true
-	dirPath := filepath.Join(append([]string{stateDir}, relDir...)...)
-	if dirFile, err := os.Open(dirPath); err == nil {
-		_ = dirFile.Sync()
-		_ = dirFile.Close()
-	}
-	return nil
+	n, err := strconv.ParseUint(name[:20], 10, 64)
+	return err == nil && n >= 1 && n <= maxSeq
 }
 
-// sweepHelperTemps removes stale bridge-generated temporary files from the
-// bridge's tagged .olympus-tmp directory. Never walks stateDir to remove and
-// never follows symlinks.
-func sweepHelperTemps(stateDir string) {
-	tmpRoot, err := openOwnedDirRoot(stateDir, bridgeTempDirName)
-	if err != nil {
-		return
-	}
-	names, err := readRootDirNames(tmpRoot)
-	_ = tmpRoot.Close()
-	if err != nil {
-		return
-	}
-	for _, name := range names {
-		if isBridgeAtomicTempName(name) || isMediaTemp(name) {
-			_ = removeBridgeOwned(stateDir, []string{bridgeTempDirName}, name)
+func countUnrecognizedInLeafParent(parent *os.Root) int {
+	owned := hasOwnedDirTag(parent)
+	count := 0
+	_ = forEachRootDirName(parent, func(name string) error {
+		info, err := parent.Lstat(name)
+		if err != nil {
+			return nil
 		}
-	}
-	_ = removeBridgeOwned(stateDir, nil, bridgeTempDirName)
+		if info.Mode()&os.ModeSymlink == 0 && owned &&
+			((info.Mode().IsRegular() && name == bridgeDirTagName) || (info.IsDir() && isTaggedLeafDir(parent, name))) {
+			return nil
+		}
+		count++
+		return nil
+	})
+	return count
 }
 
 // countUnrecognizedHelperFiles counts caller or unexpected entries in stateDir
-// and the bridge's known subdirectories without following any symlink or
-// modifying anything on disk.
+// and the bridge's parent directories in bounded pages without following any
+// symlink or modifying anything on disk.
 func countUnrecognizedHelperFiles(stateDir string) int {
 	stateRoot, err := openHelperDirRoot(stateDir)
 	if err != nil {
 		return 0
 	}
 	defer stateRoot.Close()
-	names, err := readRootDirNames(stateRoot)
-	if err != nil {
-		return 0
-	}
 	count := 0
-	for _, name := range names {
+	_ = forEachRootDirName(stateRoot, func(name string) error {
 		info, err := stateRoot.Lstat(name)
 		if err != nil {
-			continue
+			return nil
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			count++
-			continue
-		}
-		if info.IsDir() {
-			if _, ok := bridgeRootKnownDirs[name]; !ok {
-				count++
-			}
-			continue
-		}
-		if info.Mode().IsRegular() {
-			if _, ok := bridgeRootStateFiles[name]; ok || name == "bridge.lock" {
-				continue
-			}
+		if info.Mode()&os.ModeSymlink == 0 &&
+			((info.IsDir() && (name == spoolDirName || name == historyPendingDir)) ||
+				(info.Mode().IsRegular() && (isRootStateFile(name) || name == "bridge.lock"))) {
+			return nil
 		}
 		count++
+		return nil
+	})
+	if histRoot, err := openNoFollowDir(stateRoot, historyPendingDir); err == nil {
+		count += countUnrecognizedInLeafParent(histRoot)
+		_ = histRoot.Close()
 	}
-	count += countUnrecognizedInDir(stateRoot, []string{bridgeTempDirName}, func(owned bool, name string, info os.FileInfo) bool {
-		return owned && info.Mode().IsRegular() && (name == bridgeDirTagName || isBridgeAtomicTempName(name))
-	})
-	count += countUnrecognizedInDir(stateRoot, []string{historyPendingDir}, func(owned bool, name string, info os.FileInfo) bool {
-		return owned && info.Mode().IsRegular() && (name == bridgeDirTagName || isHistoryNotificationFileName(name) || isHistoryTempFileName(name))
-	})
 	if spoolRoot, err := openNoFollowDir(stateRoot, spoolDirName); err == nil {
-		owned := hasOwnedDirTag(spoolRoot)
-		if spoolNames, err := readRootDirNames(spoolRoot); err == nil {
-			for _, name := range spoolNames {
-				info, err := spoolRoot.Lstat(name)
-				if err != nil {
-					continue
-				}
-				if info.Mode()&os.ModeSymlink != 0 {
-					count++
-					continue
-				}
-				if info.IsDir() && name == "media" {
-					count += countUnrecognizedInMedia(spoolRoot)
-					continue
-				}
-				if info.Mode().IsRegular() && (isPublishedBatchName(name) || (owned && (name == bridgeDirTagName || isBatchTempName(name)))) {
-					continue
-				}
-				count++
+		owned, maxSeq := hasOwnedDirTag(spoolRoot), readSpoolSeq(filepath.Join(stateDir, spoolSeqName))
+		_ = forEachRootDirName(spoolRoot, func(name string) error {
+			info, err := spoolRoot.Lstat(name)
+			if err != nil {
+				return nil
 			}
-		}
-		_ = spoolRoot.Close()
-	}
-	return count
-}
-
-func countUnrecognizedInDir(parent *os.Root, rel []string, recognized func(owned bool, name string, info os.FileInfo) bool) int {
-	cur := parent
-	opened := []*os.Root{}
-	defer func() {
-		for i := len(opened) - 1; i >= 0; i-- {
-			_ = opened[i].Close()
-		}
-	}()
-	for _, part := range rel {
-		next, err := openNoFollowDir(cur, part)
-		if err != nil {
-			return 0
-		}
-		opened = append(opened, next)
-		cur = next
-	}
-	owned := hasOwnedDirTag(cur)
-	names, err := readRootDirNames(cur)
-	if err != nil {
-		return 0
-	}
-	count := 0
-	for _, name := range names {
-		info, err := cur.Lstat(name)
-		if err != nil {
-			continue
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !recognized(owned, name, info) {
+			if info.Mode()&os.ModeSymlink != 0 {
+				count++
+				return nil
+			}
+			if info.IsDir() && name == spoolTmpDirName {
+				if tmpRoot, err := openNoFollowDir(spoolRoot, spoolTmpDirName); err == nil {
+					count += countUnrecognizedInLeafParent(tmpRoot)
+					_ = tmpRoot.Close()
+				}
+				return nil
+			}
+			if info.IsDir() && name == "media" {
+				count += countUnrecognizedInMedia(spoolRoot)
+				return nil
+			}
+			if info.Mode().IsRegular() && ((owned && name == bridgeDirTagName) || isIssuedBatchFile(name, maxSeq)) {
+				return nil
+			}
 			count++
-		}
+			return nil
+		})
+		_ = spoolRoot.Close()
 	}
 	return count
 }
@@ -734,58 +655,52 @@ func countUnrecognizedInMedia(spoolRoot *os.Root) int {
 		return 0
 	}
 	defer mediaRoot.Close()
-	owned := hasOwnedDirTag(mediaRoot)
-	names, err := readRootDirNames(mediaRoot)
-	if err != nil {
-		return 0
-	}
-	count := 0
-	for _, name := range names {
+	owned, count := hasOwnedDirTag(mediaRoot), 0
+	_ = forEachRootDirName(mediaRoot, func(name string) error {
 		info, err := mediaRoot.Lstat(name)
 		if err != nil {
-			continue
+			return nil
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			count++
-			continue
+		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() && (name == "audio" || name == "images" || name == "video") {
+			if kindRoot, err := openNoFollowDir(mediaRoot, name); err == nil {
+				kindOwned := hasOwnedDirTag(kindRoot)
+				_ = forEachRootDirName(kindRoot, func(entry string) error {
+					einfo, err := kindRoot.Lstat(entry)
+					if err != nil {
+						return nil
+					}
+					if einfo.Mode()&os.ModeSymlink != 0 || !einfo.Mode().IsRegular() || !kindOwned ||
+						(strings.HasPrefix(entry, ".") && entry != bridgeDirTagName) {
+						count++
+					}
+					return nil
+				})
+				_ = kindRoot.Close()
+			}
+			return nil
 		}
-		if info.IsDir() && (name == "audio" || name == "images" || name == "video") {
-			count += countUnrecognizedInDir(mediaRoot, []string{name}, func(kindOwned bool, entry string, entryInfo os.FileInfo) bool {
-				return kindOwned && entryInfo.Mode().IsRegular() &&
-					(entry == bridgeDirTagName || isMediaTemp(entry) || isBridgeMediaFileName(entry))
-			})
-			continue
-		}
-		if owned && info.Mode().IsRegular() && name == bridgeDirTagName {
-			continue
+		if info.Mode()&os.ModeSymlink == 0 && owned && info.Mode().IsRegular() && name == bridgeDirTagName {
+			return nil
 		}
 		count++
-	}
+		return nil
+	})
 	return count
 }
 
-// clearHelperState removes fixed helper-owned state files and bridge-owned
-// scratch directories when unlinking an account, strictly through the single
-// remover without walking stateDir or following symlinks.
+// clearHelperState removes fixed helper-owned state files and tagged leaves
+// when unlinking an account, strictly through the single remover without
+// walking stateDir or following symlinks.
 func clearHelperState(stateDir string) {
 	if stateDir == "" {
 		return
 	}
-	for _, name := range bridgeRootStateFileOrder {
-		_ = removeBridgeOwned(stateDir, nil, name)
+	for _, name := range bridgeRootStateFiles {
+		_ = removeBridgeOwned(stateDir, removeRootStateFile, nil, "", []string{name})
 	}
-	sweepHelperTemps(stateDir)
-	_ = removeBridgeOwned(stateDir, nil, bridgeTempDirName)
-	if histRoot, err := openOwnedDirRoot(stateDir, historyPendingDir); err == nil {
-		names, rerr := readRootDirNames(histRoot)
-		_ = histRoot.Close()
-		if rerr == nil {
-			for _, name := range names {
-				if isHistoryNotificationFileName(name) || isHistoryTempFileName(name) {
-					_ = removeBridgeOwned(stateDir, []string{historyPendingDir}, name)
-				}
-			}
-		}
-		_ = removeBridgeOwned(stateDir, nil, historyPendingDir)
+	for _, parent := range [][]string{spoolTmpRel, historyPendingRel} {
+		_ = forEachTaggedLeaf(stateDir, parent, func(leaf string) error {
+			return removeBridgeOwned(stateDir, removeLeafTree, parent, leaf, nil)
+		})
 	}
 }

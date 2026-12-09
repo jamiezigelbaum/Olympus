@@ -49,7 +49,7 @@ test('Local handle reads the Go bridge spool under an explicit chat scope and em
     expect(items.map((item) => [item.external_id, item.body_text])).toEqual([
       [first.id, first.text],
     ]);
-    expect(await readdir(join(dir, 'spool'))).toEqual([]);
+    expect((await readdir(join(dir, 'spool'))).filter((n) => !n.startsWith('.'))).toEqual([]);
   });
 });
 

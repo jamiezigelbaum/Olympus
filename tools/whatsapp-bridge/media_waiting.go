@@ -116,6 +116,7 @@ func waitingEntryFor(rec spoolRecord, media capturableMedia, seconds uint32) wai
 type mediaFloor struct {
 	dir         string
 	waitingPath string
+	leaf        string
 	space       func(dir string) (free uint64, total uint64, err error)
 	status      *captureStatus
 	onRoom      func()
@@ -227,7 +228,7 @@ func (q *mediaFloor) saveWaitingLocked(entries []waitingMediaEntry) {
 		return
 	}
 	if len(entries) == 0 {
-		_ = removeBridgeOwned(filepath.Dir(q.waitingPath), nil, mediaWaitingFileName)
+		_ = removeBridgeOwned(filepath.Dir(q.waitingPath), removeRootStateFile, nil, "", []string{mediaWaitingFileName})
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(q.waitingPath), 0o700); err != nil {
@@ -241,7 +242,7 @@ func (q *mediaFloor) saveWaitingLocked(entries []waitingMediaEntry) {
 	if q.onWrite != nil {
 		beforeRename = func() { q.onWrite("media_waiting") }
 	}
-	_ = writeFileAtomicInDir(filepath.Dir(q.waitingPath), filepath.Base(q.waitingPath), append(payload, '\n'), beforeRename)
+	_ = writeFileAtomicInDir(filepath.Dir(q.waitingPath), q.leaf, filepath.Base(q.waitingPath), append(payload, '\n'), beforeRename)
 }
 
 // watch clears the status and fetches waiting media once the volume has room

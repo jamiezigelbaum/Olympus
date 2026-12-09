@@ -7,9 +7,11 @@ package main
 // - The capture daemon turns each HistorySync event into spool lines for the
 //   chats the owner allowed, exactly like live messages.
 // - The pair-only run exits seconds after pairing, before the owner has chosen
-//   chats. It downloads nothing: it keeps each notification in the private
-//   state dir, and the capture daemon reads them at its next start, with the
-//   owner's chat choice in force.
+//   chats. It downloads nothing: it stages each notification in its run leaf
+//   under spool/.tmp/<leaf>/ and moves it into a tagged leaf under
+//   history-pending/<leaf>/; capture drains each leaf one notification at a
+//   time under the owner's chat scope and removes the leaf whole when empty
+//   or a week old.
 
 import (
 	"context"
@@ -17,8 +19,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -120,66 +122,143 @@ func historySyncNotificationOf(evt *events.Message) *waE2E.HistorySyncNotificati
 	return msg.GetProtocolMessage().GetHistorySyncNotification()
 }
 
-// keepHistorySyncNotification writes one notification to the private state
-// dir (0700, like the session store, which holds the same kind of keys).
 func keepHistorySyncNotification(stateDir, messageID string, notif *waE2E.HistorySyncNotification) error {
-	return keepHistorySyncNotificationWith(stateDir, messageID, notif, nil)
+	_, err := keepHistorySyncNotificationWith(stateDir, "", "", messageID, notif, nil)
+	return err
 }
 
-func keepHistorySyncNotificationWith(stateDir, messageID string, notif *waE2E.HistorySyncNotification, onWrite func(string)) error {
+// keepHistorySyncNotificationWith stages one notification in the run's leaf
+// spool/.tmp/<runLeaf>/history/ and moves it into a tagged leaf under
+// history-pending/<histLeaf>/.
+func keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, messageID string, notif *waE2E.HistorySyncNotification, onWrite func(string)) (string, error) {
 	data, err := proto.Marshal(notif)
+	if err != nil {
+		return histLeaf, err
+	}
+	stateRoot, err := openHelperDirRoot(stateDir)
+	if err != nil {
+		return histLeaf, err
+	}
+	defer stateRoot.Close()
+
+	useRunLeaf := runLeaf
+	if useRunLeaf == "" {
+		useRunLeaf, err = createTaggedLeaf(stateDir, spoolTmpRel)
+		if err != nil {
+			return histLeaf, err
+		}
+		defer func() {
+			_ = removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, useRunLeaf, nil)
+		}()
+	}
+	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, useRunLeaf)
+	if err != nil {
+		return histLeaf, err
+	}
+	defer leafRoot.Close()
+	histStage, err := ensureSubdirInLeaf(leafRoot, "history")
+	if err != nil {
+		return histLeaf, err
+	}
+	defer histStage.Close()
+
+	name := safeHistoryFileName(messageID)
+	suffix, err := randomHex(8)
+	if err != nil {
+		return histLeaf, err
+	}
+	tmpName := name + "." + suffix + ".tmp"
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = removeBridgeOwned(stateDir, removeFileInLeaf, spoolTmpRel, useRunLeaf, []string{"history", tmpName})
+		}
+	}()
+	if err := writePrivateFile(histStage, tmpName, data); err != nil {
+		return histLeaf, err
+	}
+	if onWrite != nil {
+		onWrite("history_staging")
+	}
+	useHistLeaf := histLeaf
+	if useHistLeaf == "" {
+		useHistLeaf, err = createTaggedLeaf(stateDir, historyPendingRel)
+		if err != nil {
+			return histLeaf, err
+		}
+	}
+	srcRel := spoolDirName + "/" + spoolTmpDirName + "/" + useRunLeaf + "/history/" + tmpName
+	dstRel := historyPendingDir + "/" + useHistLeaf + "/" + name
+	if err := stateRoot.Rename(srcRel, dstRel); err != nil {
+		return useHistLeaf, err
+	}
+	renamed = true
+	syncDir(filepath.Join(stateDir, historyPendingDir, useHistLeaf))
+	return useHistLeaf, nil
+}
+
+// moveStagedHistoryFromLeaf moves any whole protobuf notification left inside
+// an earlier run leaf's history/ directory into a tagged leaf under
+// history-pending/ before the earlier run leaf is removed whole.
+func moveStagedHistoryFromLeaf(stateDir, oldLeaf string) error {
+	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, oldLeaf)
+	if err != nil {
+		return nil
+	}
+	defer leafRoot.Close()
+	stageRoot, err := openNoFollowDir(leafRoot, "history")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer stageRoot.Close()
+	stateRoot, err := openHelperDirRoot(stateDir)
 	if err != nil {
 		return err
 	}
-	name := safeHistoryFileName(messageID)
-	var beforeRename func()
-	if onWrite != nil {
-		beforeRename = func() { onWrite("history_staging") }
-	}
-	return writeFileAtomicInOwnedDir(stateDir, []string{historyPendingDir}, name, data, beforeRename)
-}
+	defer stateRoot.Close()
 
-// recoverHistoryPendingTemps finishes synced history-staging temp files left
-// by a kill between fsync and rename, and drops torn or duplicate temps through
-// the single remover. Never follows symlinks or touches unrecognized files.
-func recoverHistoryPendingTemps(stateDir string) {
-	histRoot, err := openOwnedDirRoot(stateDir, historyPendingDir)
-	if err != nil {
-		return
-	}
-	defer histRoot.Close()
-	names, err := readRootDirNames(histRoot)
-	if err != nil {
-		return
-	}
-	sort.Strings(names)
-	dirPath := filepath.Join(stateDir, historyPendingDir)
-	for _, name := range names {
-		target, ok := historyTempTargetName(name)
-		if !ok {
-			continue
+	var histLeaf string
+	err = forEachRootDirName(stageRoot, func(name string) error {
+		info, lerr := stageRoot.Lstat(name)
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil
 		}
-		info, err := histRoot.Lstat(name)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			continue
-		}
-		raw, err := histRoot.ReadFile(name)
+		raw, rerr := stageRoot.ReadFile(name)
 		var notif waE2E.HistorySyncNotification
-		valid := err == nil && len(raw) > 0 && proto.Unmarshal(raw, &notif) == nil &&
-			(notif.GetDirectPath() != "" || len(notif.GetInitialHistBootstrapInlinePayload()) > 0)
-		if valid {
-			if _, statErr := histRoot.Lstat(target); errors.Is(statErr, os.ErrNotExist) {
-				if histRoot.Rename(name, target) == nil {
-					if dirFile, derr := os.Open(dirPath); derr == nil {
-						_ = dirFile.Sync()
-						_ = dirFile.Close()
-					}
-					continue
-				}
+		if rerr != nil || len(raw) == 0 || proto.Unmarshal(raw, &notif) != nil ||
+			(notif.GetDirectPath() == "" && len(notif.GetInitialHistBootstrapInlinePayload()) == 0) {
+			return nil
+		}
+		if histLeaf == "" {
+			var cerr error
+			histLeaf, cerr = createTaggedLeaf(stateDir, historyPendingRel)
+			if cerr != nil {
+				return cerr
 			}
 		}
-		_ = removeBridgeOwned(stateDir, []string{historyPendingDir}, name)
+		target := name
+		if base, ok := strings.CutSuffix(name, ".tmp"); ok {
+			if dot := strings.LastIndexByte(base, '.'); dot > 0 && strings.HasSuffix(base[:dot], ".pb") {
+				target = base[:dot]
+			}
+		}
+		if !strings.HasSuffix(target, ".pb") {
+			target = safeHistoryFileName(target)
+		}
+		srcRel := spoolDirName + "/" + spoolTmpDirName + "/" + oldLeaf + "/history/" + name
+		dstRel := historyPendingDir + "/" + histLeaf + "/" + target
+		if _, statErr := stateRoot.Lstat(dstRel); errors.Is(statErr, os.ErrNotExist) {
+			_ = stateRoot.Rename(srcRel, dstRel)
+		}
+		return nil
+	})
+	if histLeaf != "" {
+		syncDir(filepath.Join(stateDir, historyPendingDir, histLeaf))
 	}
+	return err
 }
 
 func safeHistoryFileName(messageID string) string {
@@ -195,48 +274,9 @@ func safeHistoryFileName(messageID string) string {
 	return b.String() + ".pb"
 }
 
-type keptHistoryNotification struct {
-	path  string
-	notif *waE2E.HistorySyncNotification
-	age   time.Duration
-}
-
-func readKeptHistoryNotifications(stateDir string, now time.Time) []keptHistoryNotification {
-	histRoot, err := openOwnedDirRoot(stateDir, historyPendingDir)
-	if err != nil {
-		return nil
-	}
-	defer histRoot.Close()
-	names, err := readRootDirNames(histRoot)
-	if err != nil {
-		return nil
-	}
-	sort.Strings(names)
-	dir := filepath.Join(stateDir, historyPendingDir)
-	var kept []keptHistoryNotification
-	for _, name := range names {
-		if !isHistoryNotificationFileName(name) {
-			continue
-		}
-		info, err := histRoot.Lstat(name)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			continue
-		}
-		data, err := histRoot.ReadFile(name)
-		var notif waE2E.HistorySyncNotification
-		if err != nil || proto.Unmarshal(data, &notif) != nil {
-			_ = removeBridgeOwned(stateDir, []string{historyPendingDir}, name)
-			continue
-		}
-		age := now.Sub(info.ModTime())
-		kept = append(kept, keptHistoryNotification{path: filepath.Join(dir, name), notif: &notif, age: age})
-	}
-	return kept
-}
-
-// drainKeptHistory reads what the pair-only run kept. A blob that downloads is
-// spooled and deleted from the server; one that fails is retried at the next
-// start until it is a week old.
+// drainKeptHistory drains every tagged leaf under history-pending/ one
+// notification at a time (never building a list of decoded notifications) and
+// removes each leaf whole when empty or a week old.
 func drainKeptHistory(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, stateDir string) {
 	drainKeptHistoryWith(
 		ctx,
@@ -262,25 +302,73 @@ func drainKeptHistoryWith(
 	deleteMedia func(context.Context, *waE2E.HistorySyncNotification),
 	spool func(*waHistorySync.HistorySync),
 ) {
-	recoverHistoryPendingTemps(stateDir)
-	for _, kept := range readKeptHistoryNotifications(stateDir, time.Now()) {
-		data, err := download(ctx, kept.notif)
+	now := time.Now()
+	_ = forEachTaggedLeaf(stateDir, historyPendingRel, func(leaf string) error {
+		drainHistoryLeaf(ctx, stateDir, leaf, now, download, deleteMedia, spool)
+		return nil
+	})
+}
+
+func drainHistoryLeaf(
+	ctx context.Context,
+	stateDir, leaf string,
+	now time.Time,
+	download func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error),
+	deleteMedia func(context.Context, *waE2E.HistorySyncNotification),
+	spool func(*waHistorySync.HistorySync),
+) {
+	parentRoot, err := openTaggedParent(stateDir, historyPendingDir)
+	if err != nil {
+		return
+	}
+	leafInfo, lerr := parentRoot.Lstat(leaf)
+	_ = parentRoot.Close()
+	if lerr != nil {
+		return
+	}
+	leafExpired := now.Sub(leafInfo.ModTime()) > historyPendingMaxAge
+	leafRoot, err := openTaggedLeaf(stateDir, historyPendingRel, leaf)
+	if err != nil {
+		return
+	}
+	anyKept := false
+	_ = forEachRootDirName(leafRoot, func(name string) error {
+		if name == bridgeDirTagName {
+			return nil
+		}
+		info, err := leafRoot.Lstat(name)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil
+		}
+		data, err := leafRoot.ReadFile(name)
+		var notif waE2E.HistorySyncNotification
+		if err != nil || proto.Unmarshal(data, &notif) != nil {
+			_ = removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, leaf, []string{name})
+			return nil
+		}
+		decoded, err := download(ctx, &notif)
 		if err != nil {
 			log.Printf("olympus-whatsapp-bridge: kept history sync could not be read yet (%v)", err)
-			if kept.age > historyPendingMaxAge {
-				_ = removeBridgeOwned(stateDir, []string{historyPendingDir}, filepath.Base(kept.path))
+			if now.Sub(info.ModTime()) > historyPendingMaxAge {
+				_ = removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, leaf, []string{name})
+			} else {
+				anyKept = true
 			}
-			continue
+			return nil
 		}
 		if spool != nil {
-			spool(data)
+			spool(decoded)
 		}
 		if deleteMedia != nil {
-			deleteMedia(ctx, kept.notif)
+			deleteMedia(ctx, &notif)
 		}
-		_ = removeBridgeOwned(stateDir, []string{historyPendingDir}, filepath.Base(kept.path))
+		_ = removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, leaf, []string{name})
+		return nil
+	})
+	_ = leafRoot.Close()
+	if !anyKept || leafExpired {
+		_ = removeBridgeOwned(stateDir, removeLeafTree, historyPendingRel, leaf, nil)
 	}
-	_ = removeBridgeOwned(stateDir, nil, historyPendingDir)
 }
 
 // enqueueWait spools a history line without dropping it: history arrives in
@@ -295,7 +383,9 @@ func (w *spoolWriter) enqueueWait(rec spoolRecord) {
 // keepHistoryForCapture makes a short-lived connection (pairing, listing
 // chats) keep history-sync notifications instead of downloading and deleting
 // their blobs, which would lose that history before capture runs.
-func keepHistoryForCapture(client providerClient, stateDir string, onWrite func(string)) {
+func keepHistoryForCapture(client providerClient, stateDir, runLeaf string, onWrite func(string)) {
+	var mu sync.Mutex
+	var histLeaf string
 	client.SetManualHistorySyncDownload(true)
 	client.AddEventHandler(func(raw any) {
 		evt, ok := raw.(*events.Message)
@@ -303,7 +393,13 @@ func keepHistoryForCapture(client providerClient, stateDir string, onWrite func(
 			return
 		}
 		if notif := historySyncNotificationOf(evt); notif != nil {
-			if err := keepHistorySyncNotificationWith(stateDir, string(evt.Info.ID), notif, onWrite); err != nil {
+			mu.Lock()
+			updatedLeaf, err := keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, string(evt.Info.ID), notif, onWrite)
+			if updatedLeaf != "" {
+				histLeaf = updatedLeaf
+			}
+			mu.Unlock()
+			if err != nil {
 				log.Printf("olympus-whatsapp-bridge: could not keep a history sync for capture (%v)", err)
 			}
 		}

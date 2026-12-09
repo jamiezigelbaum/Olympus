@@ -41,6 +41,7 @@ type captureStatusReceipt struct {
 
 type captureStatus struct {
 	path    string
+	leaf    string
 	now     func() time.Time
 	onWrite func(string)
 	wake    chan struct{}
@@ -176,7 +177,7 @@ func (s *captureStatus) write() {
 		if s.onWrite != nil {
 			beforeRename = func() { s.onWrite("capture_status") }
 		}
-		err = writeFileAtomicInDir(filepath.Dir(s.path), filepath.Base(s.path), append(payload, '\n'), beforeRename)
+		err = writeFileAtomicInDir(filepath.Dir(s.path), s.leaf, filepath.Base(s.path), append(payload, '\n'), beforeRename)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

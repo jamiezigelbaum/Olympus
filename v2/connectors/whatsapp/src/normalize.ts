@@ -2,6 +2,7 @@ import { FORWARDED_ORIGIN_UNKNOWN } from '@olympus/memory-core';
 import type * as M from '@olympus/memory-core';
 
 const JID_RE = /@(?:s\.whatsapp\.net|lid|g\.us|c\.us|broadcast|newsletter)$/i;
+const utf8 = new TextDecoder();
 const MSG_KINDS = new Set(['message', 'reaction', 'edit', 'system']);
 // `quoted_text` and all five media fetch/decrypt fields are omitted by contract.
 const PASS_META = (
@@ -76,16 +77,16 @@ function cleanName(v: unknown): string | null {
   return s && !JID_RE.test(s) ? s : null;
 }
 
-function buildSender(evt: RawBridgeEvent, sJids: readonly string[], selfJ: string, selfL: string) {
+function buildSender(evt: RawBridgeEvent, sJids: readonly string[]) {
   const fromMe = evt['from_me'] === true;
   const [rawS, alt] = [sJids[0]!, sJids[1]!];
   const [chat, chatAlt] = [normalizeJid(evt['chat_jid']), normalizeJid(evt['chat_alt_jid'])];
-  const eff = isUser(rawS) ? rawS : fromMe ? selfJ || selfL : isUser(chat) ? chat : '';
+  const eff = isUser(rawS) ? rawS : !fromMe && isUser(chat) ? chat : '';
   const aSrc = nonEmpty(evt['sender_alt_source']);
   const altR = aSrc ? `whatsapp_alt_${aSrc}` : 'whatsapp_lid_map';
   const pool = [eff, ...sJids.slice(1), ...(!fromMe && isUser(chat) ? [chat, chatAlt] : [])];
-  const pnJ = pool.find(isPn) ?? (fromMe && isPn(selfJ) ? selfJ : '');
-  const lidJ = pool.find(isLid) ?? (fromMe && isLid(selfL) ? selfL : '');
+  const pnJ = pool.find(isPn) ?? '';
+  const lidJ = pool.find(isLid) ?? '';
   const [contact, profile] = [cleanName(evt['sender_contact_name']), cleanName(evt['sender_name'])];
   const phone = phoneOf(pnJ);
   const raw = phone ?? (lidJ ? unsavedLid(lidJ) : eff || 'WhatsApp System');
@@ -121,18 +122,13 @@ function buildSender(evt: RawBridgeEvent, sJids: readonly string[], selfJ: strin
   return { sender, names, unmappedLid: Boolean(lidJ && !pnJ) };
 }
 
-export type NormCtx = {
-  partId: string;
-  selfJid: string;
-  selfLid: string;
-};
-
 const parseMs = (v: unknown) => {
   const n = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : Number.NaN;
   return Number.isFinite(n) ? n : null;
 };
 
-export function normalizeEvents(events: readonly RawBridgeEvent[], c: NormCtx) {
+export function normalizeRecordFile(bytes: Uint8Array, partId: string) {
+  const events = parseSpoolLines(utf8.decode(bytes).split('\n'));
   type Acc = {
     c: M.NormalizedConversation;
     p: Map<string, M.NormalizedSenderIdentity>;
@@ -169,28 +165,20 @@ export function normalizeEvents(events: readonly RawBridgeEvent[], c: NormCtx) {
       evt['deleted'] === true || evt['revoked'] === true || evt['status'] === 'deleted' || rm;
     const txt = typeof evt['text'] === 'string' ? evt['text'] : '';
     const kind: M.ConversationKind = isGrp(chat) ? 'group' : isChan(chat) ? 'channel' : 'dm';
-    const nameOnly =
-      isGrp(chat) &&
-      rawT !== undefined &&
-      !txt &&
-      !mt &&
-      !ed &&
-      !del &&
-      !lp &&
-      !nonEmpty(evt['reaction_key']) &&
-      !sJids.some(Boolean);
     let entry = convMap.get(chat);
-    if (nameOnly) {
-      if (!entry) {
-        const c0 = { external_id: chat, kind, title: rawT, last_item_at: at };
-        convMap.set(chat, (entry = { c: c0, p: new Map(), a: new Set() }));
+    if (evt['record_kind'] === 'chat_name') {
+      if (rawT !== undefined) {
+        if (!entry) {
+          const c0 = { external_id: chat, kind, title: rawT, last_item_at: at };
+          convMap.set(chat, (entry = { c: c0, p: new Map(), a: new Set() }));
+        }
+        const prevAt = entry.c.last_item_at;
+        const last = at !== null && (prevAt == null || at > prevAt) ? at : prevAt;
+        entry.c = { ...entry.c, title: rawT, last_item_at: last };
       }
-      const prevAt = entry.c.last_item_at;
-      const last = at !== null && (prevAt == null || at > prevAt) ? at : prevAt;
-      entry.c = { ...entry.c, title: rawT, last_item_at: last };
       continue;
     }
-    const { sender, names, unmappedLid } = buildSender(evt, sJids, c.selfJid, c.selfLid);
+    const { sender, names, unmappedLid } = buildSender(evt, sJids);
     const savedAt = parseMs(evt['saved_at']) ?? at ?? 0;
     const isM = /^(audio|image|video|document)$/.test(mt);
     const mDef = MEDIA_ALT[mt] ?? (isM ? mt : 'text');
@@ -236,7 +224,7 @@ export function normalizeEvents(events: readonly RawBridgeEvent[], c: NormCtx) {
     const repO = replies.length ? { reply_to_external_ids: replies } : {};
     const urlO = url ? { canonical_url: url } : {};
     items.push({
-      part: c.partId,
+      part: partId,
       external_id: mk === 'edit' && ed ? ed : rawId,
       conversation_external_id: chat,
       media_kind: mKind,

@@ -40,17 +40,23 @@ func TestHandoverMediaIsCompleteBeforeItsRecordAndHelperRelative(t *testing.T) {
 	if !filepath.IsLocal(record.MediaPath) {
 		t.Fatalf("record media path %q is not relative to the helper", record.MediaPath)
 	}
+	// Download stays inside the run leaf until writeBatch publishes it with its record.
+	if _, err := os.Stat(filepath.Join(helper, record.MediaPath)); !os.IsNotExist(err) {
+		t.Fatalf("media entered spool/ before batch publication: %v", err)
+	}
+
+	writer := newSpoolWriter(spool)
+	writer.leaf = store.leaf
+	if err := writer.writeBatch([]spoolRecord{record}); err != nil {
+		t.Fatal(err)
+	}
 	media := filepath.Join(helper, record.MediaPath)
 	rel, err := filepath.Rel(spool, media)
 	if err != nil || !filepath.IsLocal(rel) || rel == "." {
 		t.Fatalf("record media path %q is outside the hand-over", record.MediaPath)
 	}
 	if got := handoverFileBytes(t, media); !bytes.Equal(got, voice) {
-		t.Fatal("media bytes were incomplete before the batch was written")
-	}
-
-	if err := newSpoolWriter(spool).writeBatch([]spoolRecord{record}); err != nil {
-		t.Fatal(err)
+		t.Fatal("media bytes were incomplete after batch publication")
 	}
 	records := handoverRecords(t, spool)
 	if len(records) != 1 {

@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -16,6 +15,43 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
+
+func keptHistoryNotificationsForTest(t *testing.T, stateDir string) []*waE2E.HistorySyncNotification {
+	t.Helper()
+	var kept []*waE2E.HistorySyncNotification
+	histDir := filepath.Join(stateDir, historyPendingDir)
+	leaves, err := os.ReadDir(histDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range leaves {
+		if !entry.IsDir() || !isHex32(entry.Name()) {
+			continue
+		}
+		files, err := os.ReadDir(filepath.Join(histDir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			if f.IsDir() || f.Name() == bridgeDirTagName {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(histDir, entry.Name(), f.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var notif waE2E.HistorySyncNotification
+			if err := proto.Unmarshal(raw, &notif); err != nil {
+				t.Fatal(err)
+			}
+			kept = append(kept, &notif)
+		}
+	}
+	return kept
+}
 
 func historyConversation(chat string, ids ...string) *waHistorySync.Conversation {
 	conv := &waHistorySync.Conversation{ID: proto.String(chat)}
@@ -103,12 +139,16 @@ func TestHistorySyncNotificationIsKeptForCapture(t *testing.T) {
 	if err := keepHistorySyncNotification(stateDir, "3EB0/../x", got); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(filepath.Join(stateDir, historyPendingDir, "3EB0x.pb"))
+	histLeaves := auditLeaves(t, filepath.Join(stateDir, historyPendingDir))
+	if len(histLeaves) != 1 {
+		t.Fatalf("expected one history-pending leaf, got %v", histLeaves)
+	}
+	info, err := os.Stat(filepath.Join(stateDir, historyPendingDir, histLeaves[0], "3EB0x.pb"))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("kept notification: %v %v", info, err)
 	}
-	kept := readKeptHistoryNotifications(stateDir, time.Now())
-	if len(kept) != 1 || kept[0].notif.GetDirectPath() != "/v/t62/history" {
+	kept := keptHistoryNotificationsForTest(t, stateDir)
+	if len(kept) != 1 || kept[0].GetDirectPath() != "/v/t62/history" {
 		t.Fatalf("read back %+v", kept)
 	}
 }
@@ -136,11 +176,11 @@ func TestDrainKeptHistoryLeavesNothingBehind(t *testing.T) {
 	if drained != 1 {
 		t.Fatalf("drained = %d, want 1", drained)
 	}
-	if kept := readKeptHistoryNotifications(stateDir, time.Now()); len(kept) != 0 {
+	if kept := keptHistoryNotificationsForTest(t, stateDir); len(kept) != 0 {
 		t.Fatalf("kept history notifications left after drain: %+v", kept)
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, historyPendingDir)); !os.IsNotExist(err) {
-		t.Fatalf("history-pending directory still exists after drain: %v", err)
+	if leaves := auditLeaves(t, filepath.Join(stateDir, historyPendingDir)); len(leaves) != 0 {
+		t.Fatalf("history-pending leaves still exist after drain: %v", leaves)
 	}
 }
 

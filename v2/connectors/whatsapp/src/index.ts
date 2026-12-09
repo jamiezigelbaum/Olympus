@@ -202,23 +202,14 @@ export function createWhatsAppConnector(): M.Connector {
       }
 
       const batchCap = ctx.limits.PUSH_BATCH_MAX_ITEMS;
-      const selfJid = N.normalizeJid(await ctx.sessionStore?.get('external_account_id'));
-      const selfLid = N.normalizeJid(await ctx.sessionStore?.get('self_lid'));
-      const nc: N.NormCtx = {
-        partId: ctx.partId || 'messages',
-        selfJid,
-        selfLid,
-      };
+      const partId = ctx.partId || 'messages';
       let [total, skipped] = [0, 0];
 
       for (let fi = 0; fi < files.length && !ctx.signal.aborted; fi += 1) {
         const rel = `${HANDOVER}/${files[fi]!}`;
         const readRes = await local.read(rel);
         if (readRes.outcome !== 'ok') return syncErr(readRes, total, skipped);
-        const norm = N.normalizeEvents(
-          N.parseSpoolLines(utf8.decode(readRes.bytes).split('\n')),
-          nc,
-        );
+        const norm = N.normalizeRecordFile(readRes.bytes, partId);
         skipped += norm.skipped;
         const step = batchCap > 0 ? batchCap : Math.max(1, norm.items.length);
         const limit = norm.items.length || 1;

@@ -147,8 +147,13 @@ func TestNativeReadinessReceiptReplacesExistingFileAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != readinessName {
-		t.Fatalf("temp artifacts left behind: %v", entries)
+	for _, entry := range entries {
+		if entry.Name() != readinessName && entry.Name() != spoolDirName {
+			t.Fatalf("temp artifacts left behind: %v", entries)
+		}
+	}
+	if leaves := auditLeaves(t, filepath.Join(stateDir, spoolDirName, spoolTmpDirName)); len(leaves) != 0 {
+		t.Fatalf("temp leaves left behind: %v", leaves)
 	}
 }
 
@@ -299,13 +304,22 @@ func TestChatDisplayNameLeavesUnmappedLIDUnnamed(t *testing.T) {
 	}
 }
 
+func publishTestMediaRecord(t *testing.T, helperDir string, store *audioMediaStore, rec spoolRecord) string {
+	t.Helper()
+	writer := newSpoolWriter(filepath.Join(helperDir, spoolDirName))
+	writer.leaf = store.leaf
+	if err := writer.writeBatch([]spoolRecord{rec}); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(helperDir, rec.MediaPath)
+}
+
 func TestRecordFromMessageDownloadsAudioAndKeepsRetryFields(t *testing.T) {
 	dir := t.TempDir()
 	downloader := &fakeDownloader{bytes: []byte("voice-bytes")}
-	store := &audioMediaStore{
-		dir:        filepath.Join(dir, "media", "audio"),
-		downloader: downloader,
-	}
+	store := newAudioMediaStore(dir, downloader)
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
 
 	rec, ok := recordFromMessage(context.Background(), nil, store, audioEvent("voice:1", audioMessage(10)))
 	if !ok {
@@ -339,14 +353,15 @@ func TestRecordFromMessageDownloadsAudioAndKeepsRetryFields(t *testing.T) {
 			t.Fatalf("record carried forbidden field %s: %s", forbidden, encoded)
 		}
 	}
-	info, err := os.Stat(rec.MediaPath)
+	published := publishTestMediaRecord(t, dir, store, rec)
+	info, err := os.Stat(published)
 	if err != nil {
 		t.Fatalf("stat media: %v", err)
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("media mode = %o, want 0600", info.Mode().Perm())
 	}
-	parent, err := os.Stat(filepath.Dir(rec.MediaPath))
+	parent, err := os.Stat(filepath.Dir(published))
 	if err != nil {
 		t.Fatalf("stat media dir: %v", err)
 	}
@@ -358,10 +373,9 @@ func TestRecordFromMessageDownloadsAudioAndKeepsRetryFields(t *testing.T) {
 // Every piece of media is kept (owner, 2026-10-26): a voice note said to be huge is downloaded like any other.
 func TestRecordFromMessageDownloadsAudioWhateverItsStatedSize(t *testing.T) {
 	downloader := &fakeDownloader{bytes: []byte("a long voice note")}
-	store := &audioMediaStore{
-		dir:        filepath.Join(t.TempDir(), "media", "audio"),
-		downloader: downloader,
-	}
+	store := newAudioMediaStore(t.TempDir(), downloader)
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
 	audio := audioMessage(8 * 1024 * 1024 * 1024)
 	rec, ok := recordFromMessage(context.Background(), nil, store, audioEvent("voice-2", audio))
 	if !ok || downloader.calls != 1 || rec.DownloadStatus != "ok" || rec.MediaPath == "" {
@@ -373,10 +387,9 @@ func TestRecordFromMessageDownloadsAudioWhateverItsStatedSize(t *testing.T) {
 }
 
 func TestRecordFromMessageFailedDownloadKeepsMetadataOnlyRecord(t *testing.T) {
-	store := &audioMediaStore{
-		dir:        filepath.Join(t.TempDir(), "media", "audio"),
-		downloader: &fakeDownloader{err: errors.New("network unavailable")},
-	}
+	store := newAudioMediaStore(t.TempDir(), &fakeDownloader{err: errors.New("network unavailable")})
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
 
 	rec, ok := recordFromMessage(context.Background(), nil, store, audioEvent("voice-3", audioMessage(4)))
 	if !ok {
@@ -393,15 +406,18 @@ func TestRecordFromMessageFailedDownloadKeepsMetadataOnlyRecord(t *testing.T) {
 // Nothing is evicted: media saved earlier stays however much there is.
 func TestAudioMediaStoreKeepsEveryEarlierFile(t *testing.T) {
 	dir := t.TempDir()
-	audioDir := filepath.Join(dir, "media", "audio")
-	if err := os.MkdirAll(audioDir, 0o700); err != nil {
+	root, err := ensureTaggedParent(dir, spoolDirName, "media", "audio")
+	if err != nil {
 		t.Fatal(err)
 	}
-	old := filepath.Join(audioDir, "old-1.ogg")
+	_ = root.Close()
+	old := filepath.Join(dir, spoolDirName, "media", "audio", "old-1.ogg")
 	if err := os.WriteFile(old, []byte("1111"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store := &audioMediaStore{dir: audioDir, downloader: &fakeDownloader{bytes: []byte("33333")}}
+	store := newAudioMediaStore(dir, &fakeDownloader{bytes: []byte("33333")})
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
 	rec := store.capture(context.Background(), "15551234567@s.whatsapp.net", "new-voice", audioMessage(5))
 	if rec.DownloadStatus != "ok" {
 		t.Fatalf("capture status = %q, want ok", rec.DownloadStatus)
@@ -417,11 +433,11 @@ func audioEventInChat(chat types.JID, id string, audio *waE2E.AudioMessage) *eve
 	return evt
 }
 
-func newTestAudioStore(dir string, downloader *fakeDownloader) *audioMediaStore {
-	return &audioMediaStore{
-		dir:        dir,
-		downloader: downloader,
-	}
+func newTestAudioStore(helperDir string, downloader *fakeDownloader) *audioMediaStore {
+	store := newAudioMediaStore(helperDir, downloader)
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
+	return store
 }
 
 func readFileOrFail(t *testing.T, path string) string {
@@ -437,8 +453,9 @@ func readFileOrFail(t *testing.T, path string) string {
 // chats must land in two files, and the second capture must not overwrite the
 // first one's audio.
 func TestAudioMediaStoreKeepsSameMessageIDInTwoChatsApart(t *testing.T) {
+	helperDir := t.TempDir()
 	downloader := &fakeDownloader{bytes: []byte("first-chat-voice")}
-	store := newTestAudioStore(filepath.Join(t.TempDir(), "audio"), downloader)
+	store := newTestAudioStore(helperDir, downloader)
 	chatA := types.JID{User: "15551230001", Server: types.DefaultUserServer}
 	chatB := types.NewJID("120363000000000001", types.GroupServer)
 
@@ -455,10 +472,12 @@ func TestAudioMediaStoreKeepsSameMessageIDInTwoChatsApart(t *testing.T) {
 	if first.MediaPath == second.MediaPath {
 		t.Fatalf("both chats share media_path %q", first.MediaPath)
 	}
-	if got := readFileOrFail(t, first.MediaPath); got != "first-chat-voice" {
+	firstPath := publishTestMediaRecord(t, helperDir, store, first)
+	secondPath := publishTestMediaRecord(t, helperDir, store, second)
+	if got := readFileOrFail(t, firstPath); got != "first-chat-voice" {
 		t.Fatalf("first chat's audio = %q, want it untouched", got)
 	}
-	if got := readFileOrFail(t, second.MediaPath); got != "second-chat-voice" {
+	if got := readFileOrFail(t, secondPath); got != "second-chat-voice" {
 		t.Fatalf("second chat's audio = %q", got)
 	}
 }
@@ -467,23 +486,31 @@ func TestAudioMediaStoreKeepsSameMessageIDInTwoChatsApart(t *testing.T) {
 // re-delivered message (device suffix, case) reuses its file instead of
 // writing a second copy.
 func TestAudioMediaStoreReusesFileForRedeliveredMessage(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "audio")
-	store := newTestAudioStore(dir, &fakeDownloader{bytes: []byte("voice")})
+	helperDir := t.TempDir()
+	store := newTestAudioStore(helperDir, &fakeDownloader{bytes: []byte("voice")})
 
 	first := store.capture(context.Background(), "15551230001@s.whatsapp.net", "3EB0REDELIVER", audioMessage(5))
+	publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "r1", ChatJID: "15551230001@s.whatsapp.net", MediaPath: first.MediaPath})
 	again := store.capture(context.Background(), "15551230001:7@S.WhatsApp.net", "3EB0REDELIVER", audioMessage(5))
+	publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "r2", ChatJID: "15551230001@s.whatsapp.net", MediaPath: again.MediaPath})
 	if first.DownloadStatus != "ok" || again.DownloadStatus != "ok" {
 		t.Fatalf("statuses = %q, %q", first.DownloadStatus, again.DownloadStatus)
 	}
 	if first.MediaPath != again.MediaPath {
 		t.Fatalf("redelivery wrote %q, want reuse of %q", again.MediaPath, first.MediaPath)
 	}
-	entries, err := os.ReadDir(dir)
+	entries, err := os.ReadDir(filepath.Join(helperDir, spoolDirName, "media", "audio"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("media dir holds %d entries, want 1 (no leftover temp files)", len(entries))
+	var nonTag []string
+	for _, e := range entries {
+		if e.Name() != bridgeDirTagName {
+			nonTag = append(nonTag, e.Name())
+		}
+	}
+	if len(nonTag) != 1 {
+		t.Fatalf("media dir holds %d files (%v), want 1", len(nonTag), nonTag)
 	}
 }
 
@@ -492,28 +519,32 @@ func TestAudioMediaStoreReusesFileForRedeliveredMessage(t *testing.T) {
 // name and its spool line points there. Files saved under the old
 // message-id-only names stay where their spool lines recorded them.
 func TestAudioMediaStoreNeverOverwritesExistingFiles(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "audio")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	helperDir := t.TempDir()
+	root, err := ensureTaggedParent(helperDir, spoolDirName, "media", "audio")
+	if err != nil {
 		t.Fatal(err)
 	}
+	_ = root.Close()
+	audioDir := filepath.Join(helperDir, spoolDirName, "media", "audio")
 	chat := "15551230001@s.whatsapp.net"
-	occupied := filepath.Join(dir, mediaFileStem(chat, "3EB0TAKEN")+".ogg")
-	legacy := filepath.Join(dir, safeMediaFileStem("3EB0TAKEN")+".ogg")
+	occupied := filepath.Join(audioDir, mediaFileStem(chat, "3EB0TAKEN")+".ogg")
+	legacy := filepath.Join(audioDir, safeMediaFileStem("3EB0TAKEN")+".ogg")
 	for path, body := range map[string]string{occupied: "someone-else", legacy: "legacy-voice"} {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	store := newTestAudioStore(dir, &fakeDownloader{bytes: []byte("new-voice")})
+	store := newTestAudioStore(helperDir, &fakeDownloader{bytes: []byte("new-voice")})
 
 	rec := store.capture(context.Background(), chat, "3EB0TAKEN", audioMessage(9))
 	if rec.DownloadStatus != "ok" {
 		t.Fatalf("capture status = %q", rec.DownloadStatus)
 	}
-	if want := filepath.Join(dir, mediaFileStem(chat, "3EB0TAKEN")+"-1.ogg"); rec.MediaPath != want {
+	if want := filepath.ToSlash(filepath.Join(spoolDirName, "media", "audio", mediaFileStem(chat, "3EB0TAKEN")+"-1.ogg")); rec.MediaPath != want {
 		t.Fatalf("media_path = %q, want %q", rec.MediaPath, want)
 	}
-	if got := readFileOrFail(t, rec.MediaPath); got != "new-voice" {
+	published := publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "3EB0TAKEN", ChatJID: chat, MediaPath: rec.MediaPath})
+	if got := readFileOrFail(t, published); got != "new-voice" {
 		t.Fatalf("new audio = %q", got)
 	}
 	if got := readFileOrFail(t, occupied); got != "someone-else" {
@@ -522,7 +553,7 @@ func TestAudioMediaStoreNeverOverwritesExistingFiles(t *testing.T) {
 	if got := readFileOrFail(t, legacy); got != "legacy-voice" {
 		t.Fatalf("legacy file overwritten: %q", got)
 	}
-	info, err := os.Stat(rec.MediaPath)
+	info, err := os.Stat(published)
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("new media mode: info=%v err=%v", info, err)
 	}
@@ -1172,14 +1203,27 @@ func textEvent(chat types.JID, id string, text string) *events.Message {
 
 // captureThroughHandler drives events through the real event handler and spool
 // writer under the given scope, returning every record that reached the spool.
-func captureThroughHandler(t *testing.T, allowed map[string]struct{}, downloader *fakeDownloader, mediaDir string, incoming ...*events.Message) []spoolRecord {
+func captureThroughHandler(t *testing.T, allowed map[string]struct{}, downloader *fakeDownloader, _ string, incoming ...*events.Message) []spoolRecord {
 	t.Helper()
-	spoolDir := t.TempDir()
+	helperDir := t.TempDir()
+	spoolDir := filepath.Join(helperDir, spoolDirName)
+	leaf, err := createTaggedLeaf(helperDir, spoolTmpRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = removeBridgeOwned(helperDir, removeLeafTree, spoolTmpRel, leaf, nil)
+	}()
 	writer := newSpoolWriter(spoolDir)
+	writer.leaf = leaf
+	writer.status.leaf = leaf
 	go writer.run()
-	audio := &audioMediaStore{
-		dir:        mediaDir,
-		downloader: downloader,
+	var audio *audioMediaStore
+	if downloader != nil {
+		audio = newAudioMediaStore(helperDir, downloader)
+		free := uint64(testVolume)
+		audio.floor.space = spaceOf(&free, testVolume)
+		audio.setLeaf(leaf)
 	}
 	for _, evt := range incoming {
 		handleEvent(context.Background(), nil, audio, writer, make(chan string, 1), nil, allowed, evt)

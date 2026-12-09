@@ -80,6 +80,6 @@ test('A failed remove replays identical batch bytes after the connector clock ad
       first.batches.map((batch) => JSON.stringify(batch)),
     );
     expect(await store.snapshot()).toEqual(before);
-    expect(await readdir(join(helper, handover))).toEqual([]);
+    expect((await readdir(join(helper, handover))).filter((n) => !n.startsWith('.'))).toEqual([]);
   });
 });

@@ -24,17 +24,20 @@ type groupNamesReceipt struct {
 	Groups    map[string]string `json:"groups"`
 }
 
-// groupNameCache resolves WhatsApp group subjects (@g.us) once per group and
-// persists the JID -> name map into spool/group-names.json (0600) so Olympus
-// can both label live messages and backfill already-indexed group messages.
+// groupNameCache holds the bridge's own memory of WhatsApp group subjects
+// (@g.us), persisted in group-names.json (0600). One writer (remember) changes
+// the table and, whenever the value differs from what was held, publishes a
+// standalone name record to the hand-over writer.
 type groupNameCache struct {
 	mu         sync.Mutex
 	names      map[string]string
 	failed     map[string]time.Time
 	spoolDir   string
+	leaf       string
 	loaded     bool
 	lookup     func(chat types.JID) (*types.GroupInfo, error)
 	listJoined func() ([]*types.GroupInfo, error)
+	publish    func(spoolRecord)
 	now        func() time.Time
 	onWrite    func(string)
 }
@@ -104,7 +107,7 @@ func (c *groupNameCache) loadFromDisk() {
 	}
 }
 
-func (c *groupNameCache) persistSnapshot(snapshot map[string]string, dir string) {
+func (c *groupNameCache) persistSnapshot(snapshot map[string]string, dir, leaf string) {
 	if dir == "" || len(snapshot) == 0 {
 		return
 	}
@@ -121,7 +124,7 @@ func (c *groupNameCache) persistSnapshot(snapshot map[string]string, dir string)
 	if c.onWrite != nil {
 		beforeRename = func() { c.onWrite("group_names") }
 	}
-	_ = writeFileAtomicInDir(dir, groupNamesFileName, payload, beforeRename)
+	_ = writeFileAtomicInDir(dir, leaf, groupNamesFileName, payload, beforeRename)
 }
 
 func (c *groupNameCache) cloneNamesLocked() map[string]string {
@@ -132,75 +135,50 @@ func (c *groupNameCache) cloneNamesLocked() map[string]string {
 	return out
 }
 
-type namedGroup struct {
-	JID  types.JID
-	Name string
-}
-
+// remember is the single writer of the group-name table. When the sanitized
+// name differs from the value currently held, it persists the snapshot and
+// hands a standalone name record to publish.
 func (c *groupNameCache) remember(chat types.JID, rawName string) {
-	_, _ = c.rememberChanged(chat, rawName)
-}
-
-func (c *groupNameCache) rememberChanged(chat types.JID, rawName string) (string, bool) {
 	if chat.Server != types.GroupServer || chat.User == "" {
-		return "", false
+		return
 	}
 	clean := sanitizeGroupName(rawName)
 	if clean == "" {
-		return "", false
+		return
 	}
 	key := normalizeChatJID(chat.String())
 	c.mu.Lock()
 	if c.names[key] == clean {
 		c.mu.Unlock()
-		return clean, false
+		return
 	}
 	c.names[key] = clean
 	delete(c.failed, key)
 	snapshot := c.cloneNamesLocked()
 	dir := c.spoolDir
+	leaf := c.leaf
+	publish := c.publish
+	clock := c.now
 	c.mu.Unlock()
-	c.persistSnapshot(snapshot, dir)
-	return clean, true
+	c.persistSnapshot(snapshot, dir, leaf)
+	if publish != nil {
+		publish(newGroupNameRecord(chat, clean, clock))
+	}
 }
 
-func (c *groupNameCache) seedFromJoined() []namedGroup {
+func (c *groupNameCache) seedFromJoined() {
 	if c.listJoined == nil {
-		return nil
+		return
 	}
 	groups, err := c.listJoined()
 	if err != nil || len(groups) == 0 {
-		return nil
+		return
 	}
-	c.mu.Lock()
-	changed := false
-	var updates []namedGroup
 	for _, group := range groups {
-		if group == nil || group.JID.Server != types.GroupServer || group.JID.User == "" {
-			continue
-		}
-		clean := sanitizeGroupName(group.Name)
-		if clean == "" {
-			continue
-		}
-		key := normalizeChatJID(group.JID.String())
-		if c.names[key] != clean {
-			c.names[key] = clean
-			delete(c.failed, key)
-			changed = true
-			updates = append(updates, namedGroup{JID: group.JID, Name: clean})
+		if group != nil {
+			c.remember(group.JID, group.Name)
 		}
 	}
-	var snapshot map[string]string
-	dir := c.spoolDir
-	if changed || (dir != "" && len(c.names) > 0) {
-		snapshot = c.cloneNamesLocked()
-	}
-	c.mu.Unlock()
-	if len(snapshot) > 0 {
-		c.persistSnapshot(snapshot, dir)
-	}
-	return updates
 }
 
 func (c *groupNameCache) nameFor(chat types.JID) string {
@@ -230,19 +208,11 @@ func (c *groupNameCache) nameFor(chat types.JID) string {
 		c.mu.Unlock()
 		return ""
 	}
-	clean := sanitizeGroupName(info.Name)
+	c.remember(chat, info.Name)
 	c.mu.Lock()
-	delete(c.failed, key)
-	if clean != "" {
-		c.names[key] = clean
-		snapshot := c.cloneNamesLocked()
-		dir := c.spoolDir
-		c.mu.Unlock()
-		c.persistSnapshot(snapshot, dir)
-		return clean
-	}
+	name := c.names[key]
 	c.mu.Unlock()
-	return ""
+	return name
 }
 
 var (
@@ -273,4 +243,13 @@ func groupNamesFor(ctx context.Context, client providerClient, spoolDir string) 
 		cache.attachSpoolDir(spoolDir)
 	}
 	return cache
+}
+
+func forgetClientGroupNames(client providerClient) {
+	if client == nil {
+		return
+	}
+	clientGroupNamesMu.Lock()
+	delete(clientGroupNames, client)
+	clientGroupNamesMu.Unlock()
 }
