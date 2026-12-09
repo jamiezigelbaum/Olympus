@@ -64,7 +64,6 @@ export type SourceCostModel =
   | {
       readonly kind: 'metered';
       readonly bucket: string;
-      readonly estimated_microusd_per_item: number;
       readonly daily_cap_limit_name?: LimitName;
     };
 
@@ -248,12 +247,33 @@ export type ConnectorHttpOutcome =
   | 'transient'
   | 'item_bad';
 
+/** What a provider billed for one request, read from its answer (L0 Amendment 34). */
+export interface ConnectorBilled {
+  readonly units: number;
+  readonly cost_microusd: number;
+}
+
+/**
+ * A metered request's price (L0 Amendment 34). `max_cost_microusd`: the most the request can cost,
+ * said before it is sent (0 for a call the provider does not bill). `billed`: the pure function
+ * that reads what the provider billed from an `ok` answer; required when the maximum is above 0.
+ * The bucket is the part's, from its cost model; a request names none.
+ */
+export interface ConnectorRequestSpend {
+  readonly max_cost_microusd: number;
+  readonly billed?: (
+    res: Extract<ConnectorHttpResponse, { readonly outcome: 'ok' }>,
+  ) => ConnectorBilled;
+}
+
 export interface ConnectorHttpRequest {
   readonly method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   readonly url: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string | Uint8Array;
   readonly signal?: AbortSignal;
+  /** Required on a request of a metered part (L0 Amendment 34); see `ConnectorContext.http`. */
+  readonly spend?: ConnectorRequestSpend;
 }
 
 export type ConnectorHttpResponse =
@@ -273,12 +293,6 @@ export type ConnectorHttpResponse =
     }
   | { readonly outcome: 'transient'; readonly status: number | null; readonly message: string }
   | { readonly outcome: 'item_bad'; readonly status: number; readonly message: string };
-
-export interface ConnectorSpendInput {
-  readonly bucket: string;
-  readonly cost_microusd: number;
-  readonly units: number;
-}
 
 /** Encrypted per-account state store exposed ONLY to `custom_session` connectors (freeze review B.4). */
 export interface CustomSessionStore {
@@ -409,12 +423,27 @@ export interface ConnectorContext {
    * - The sign-in addresses in `SourceAuthSpec` (`authUrl`, `tokenUrl`, `revocationUrl`) are the
    *   spine's own requests and are not in this list.
    * - One pure function decides origin and signing eligibility: `checkConnectorUrl`.
+   *
+   * Spend (L0 Amendment 34). What is recorded for a bucket and day never passes its cap:
+   * - A request of a metered part carries `spend`; one that does not, or whose maximum is above 0
+   *   with no `billed`, is answered `item_bad` before anything is sent.
+   * - It is sent only while recorded plus held plus its own maximum is no more than the day's cap;
+   *   otherwise it is answered `rate_limited` ("Daily spend cap reached") before anything is sent.
+   *   The maximum is held from that check until the request ends.
+   * - The hold ends once, where the request ends, in one step with the booking, and no other
+   *   request of the bucket comes between: an `ok` answer handed to the connector books what
+   *   `billed` says; an answer with a success status whose body the spine refused (over the size
+   *   cap), or a `billed` that throws or gives anything but two whole numbers of 0 or more, books
+   *   the maximum; no answer, or the provider's own error status, books nothing.
+   * - No hold lives between requests and none is ended at a sync's end. The connector has no
+   *   second call that books. The freshness check reads recorded plus held.
+   * - Accepted: a provider that bills above the stated maximum is booked what `billed` says; a
+   *   kill between an answer and its booking loses that one request's spend.
    */
   http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
   getCursor(): Promise<Readonly<Record<string, unknown>>>;
   isKnownExternalId(externalId: string): Promise<boolean>;
   emit(batch: NormalizedBatch): Promise<{ readonly accepted: number }>;
-  recordSpend(entry: ConnectorSpendInput): Promise<void>;
   /** Provided by the spine ONLY when `descriptor.auth.kind === 'custom_session'`; undefined otherwise. */
   readonly sessionStore?: CustomSessionStore;
   /** Provided by the spine ONLY when the descriptor declares `local`; undefined otherwise. */
