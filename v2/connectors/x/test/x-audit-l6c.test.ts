@@ -63,7 +63,11 @@ function replay(req: ConnectorHttpRequest): ConnectorHttpResponse {
 }
 
 async function firstSync() {
-  const run = createScriptedConnectorContext('x', { partId: 'bookmarks', httpHandler: replay });
+  const run = createScriptedConnectorContext('x', {
+    partId: 'bookmarks',
+    http: source.descriptor.http,
+    httpHandler: replay,
+  });
   expect((await source.sync(run.ctx)).outcome).toBe('ok');
   const items = run.emittedBatches.flatMap((batch) => batch.items);
   const bookmark = items.find((item) => item.folder_external_ids?.includes(firstFolder.id));
@@ -82,6 +86,7 @@ test('N1: a folder page with HTTP 200 and errors reports failure and keeps membe
   const { bookmark, cursor, knownExternalIds, refreshAt } = await firstSync();
   const run = createScriptedConnectorContext('x', {
     partId: 'bookmarks',
+    http: source.descriptor.http,
     initialCursor: cursor,
     knownExternalIds,
     httpHandler: (req) => {
@@ -117,6 +122,7 @@ test('N2: joining a folder keeps the stored save date missing from known_saved_a
   const { known_saved_at: _missingSavedDates, ...cursorWithoutSavedDates } = cursor;
   const run = createScriptedConnectorContext('x', {
     partId: 'bookmarks',
+    http: source.descriptor.http,
     initialCursor: cursorWithoutSavedDates,
     knownExternalIds,
     httpHandler: (req) => {
@@ -139,6 +145,7 @@ test('N2: joining a folder keeps the stored save date missing from known_saved_a
 test('N3: GET /2/users/me records spend at the published user-read price', async () => {
   const run = createScriptedConnectorContext('x', {
     partId: 'bookmarks',
+    http: source.descriptor.http,
     httpHandler: replay,
   });
 

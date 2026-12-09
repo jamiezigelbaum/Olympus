@@ -8,6 +8,7 @@ import * as N from './normalize.ts';
 export { X_COST_MICROUSD_BY_CALL, X_SOURCE_DESCRIPTOR } from './descriptor.ts';
 
 const X_API_MAX_RESULTS = 100; // number-ok: X API v2 max_results and /2/tweets ids cap (1-100)
+export const X_LOOKUP_BATCH_SIZE = 10; // number-ok: caps /2/tweets hold at $0.05 (1/10 of $0.50 cap)
 
 export type XConnectorOptions = { readonly apiBaseUrl?: string; readonly pageSize?: number };
 type HttpFail = Exclude<Core.ConnectorHttpResponse, { readonly outcome: 'ok' }>;
@@ -28,11 +29,22 @@ const failSync = (res: HttpFail, items_emitted: number): Core.ConnectorSyncResul
   message: res.message,
   ...(res.outcome === 'rate_limited' ? { retry_after_ms: res.retryAfterMs } : {}),
 });
-async function recordPaid(ctx: Core.ConnectorContext, kind: D.XCallKind, units: number) {
-  if (units <= 0) return;
-  const cost_microusd = units * D.X_COST_MICROUSD_BY_CALL[kind];
-  await ctx.recordSpend({ bucket: D.X_SPEND_BUCKET, units, cost_microusd });
-}
+const spendFor = (
+  kind: D.XCallKind,
+  maxUnits: number,
+  count: (p: N.JsonRec) => number = (p) => N.asRecs(p.data).length,
+): Core.ConnectorRequestSpend => {
+  const price = D.X_COST_MICROUSD_BY_CALL[kind];
+  return {
+    max_cost_microusd: maxUnits * price,
+    billed: (res) => {
+      const p = N.parseJsonRecord(res.bodyText);
+      if (!p) throw new Error('Invalid JSON');
+      const units = count(p);
+      return { units, cost_microusd: units * price };
+    },
+  };
+};
 function readMap<T>(raw: unknown, parse: (v: unknown) => T | null): Map<string, T> {
   const out = new Map<string, T>();
   for (const [id, val] of Object.entries(N.asRec(raw) ?? {})) {
@@ -66,23 +78,23 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
   async function fetchJson(
     ctx: Core.ConnectorContext,
     path: string,
-    query?: Readonly<Record<string, string>>,
+    query: Readonly<Record<string, string>> | undefined,
+    spend: Core.ConnectorRequestSpend,
   ): Promise<Res<{ readonly status: number; readonly payload: N.JsonRec }>> {
     if (ctx.signal.aborted) return fail({ outcome: 'transient', status: null, message: 'Aborted' });
     const url = buildUrl(apiBaseUrl, path, query);
-    const res = await ctx.http({ method: 'GET', url, signal: ctx.signal });
+    const res = await ctx.http({ method: 'GET', url, signal: ctx.signal, spend });
     if (res.outcome !== 'ok') return fail(res);
     const payload = N.parseJsonRecord(res.bodyText);
     return payload ? { ok: true, status: res.status, payload } : itemBad(res.status, 'Bad JSON');
   }
 
   async function fetchMe(ctx: Core.ConnectorContext) {
-    const res = await fetchJson(ctx, 'users/me', { 'user.fields': 'id,name,username' });
+    const spend = spendFor('user_read', 1, (p) => (N.parseUserIdentity(p) ? 1 : 0));
+    const res = await fetchJson(ctx, 'users/me', { 'user.fields': 'id,name,username' }, spend);
     if (!res.ok) return res;
     const identity = N.parseUserIdentity(res.payload);
-    if (!identity) return itemBad(res.status, 'No user id');
-    await recordPaid(ctx, 'user_read', 1);
-    return { ok: true as const, identity };
+    return identity ? { ok: true as const, identity } : itemBad(res.status, 'No user id');
   }
 
   async function identify(ctx: Core.ConnectorContext): Promise<Core.ConnectorAccountIdentity> {
@@ -95,21 +107,20 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
   async function readFolderPages(
     ctx: Core.ConnectorContext,
     path: string,
-    baseQuery: Readonly<Record<string, string>>,
-    onRows: (rows: readonly N.JsonRec[]) => number,
+    maxResults: number | undefined,
+    onRows: (rows: readonly N.JsonRec[]) => void,
   ): Promise<Res> {
+    const baseQuery: Record<string, string> =
+      maxResults !== undefined ? { max_results: String(maxResults) } : {};
+    const spend = spendFor('owned_read', maxResults ?? X_API_MAX_RESULTS);
     let token: string | undefined;
     do {
       const q = token ? { ...baseQuery, pagination_token: token } : baseQuery;
-      const res = await fetchJson(ctx, path, Object.keys(q).length > 0 ? q : undefined);
+      const res = await fetchJson(ctx, path, Object.keys(q).length > 0 ? q : undefined, spend);
       if (!res.ok) return res;
-      const rows = N.asRecs(res.payload.data);
       const errMsg = N.folderPayloadError(res.payload);
-      if (errMsg) {
-        await recordPaid(ctx, 'owned_read', rows.length);
-        return itemBad(res.status, errMsg);
-      }
-      await recordPaid(ctx, 'owned_read', onRows(rows));
+      if (errMsg) return itemBad(res.status, errMsg);
+      onRows(N.asRecs(res.payload.data));
       token = N.nextTokenOf(res.payload);
     } while (token);
     return { ok: true };
@@ -121,29 +132,25 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
     const listRes = await readFolderPages(
       ctx,
       `users/${uid}/bookmarks/folders`,
-      { max_results: String(pageSize) },
+      pageSize,
       (rows) => {
-        const batch = rows.flatMap((r): Core.NormalizedFolder[] => {
+        for (const r of rows) {
           const external_id = N.idStr(r.id);
           const name = N.str(r.name);
-          return external_id && name ? [{ external_id, grouping_kind: 'folder', name }] : [];
-        });
-        folders.push(...batch);
-        return batch.length;
+          if (external_id && name) folders.push({ external_id, grouping_kind: 'folder', name });
+        }
       },
     );
     if (!listRes.ok) return listRes;
     const folderMap = new Map<string, string[]>();
     for (const folder of folders) {
       const path = `users/${uid}/bookmarks/folders/${encodeURIComponent(folder.external_id)}`;
-      const memRes = await readFolderPages(ctx, path, {}, (rows) => {
-        const pids = N.asIds(rows.map((r) => r.id));
-        for (const pid of pids) {
+      const memRes = await readFolderPages(ctx, path, undefined, (rows) => {
+        for (const pid of N.asIds(rows.map((r) => r.id))) {
           const prev = folderMap.get(pid) ?? [];
           if (!prev.includes(folder.external_id))
             folderMap.set(pid, [...prev, folder.external_id].sort());
         }
-        return pids.length;
       });
       if (!memRes.ok) return memRes;
     }
@@ -151,9 +158,8 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
   }
 
   async function sync(ctx: Core.ConnectorContext): Promise<Core.ConnectorSyncResult> {
-    if (ctx.partId !== D.X_PART_BOOKMARKS) {
+    if (ctx.partId !== D.X_PART_BOOKMARKS)
       return { outcome: 'item_bad', items_emitted: 0, message: `Unsupported part: ${ctx.partId}` };
-    }
     const cursor = await ctx.getCursor();
     let userId = N.idStr(cursor.user_id);
     if (!userId) {
@@ -247,15 +253,17 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
 
     const lookups: string[] = [...explicitLookups];
     if (!resumingLookups) {
+      const bmPath = `users/${encodeURIComponent(userId)}/bookmarks`;
+      const bmSpend = spendFor('owned_read', pageSize);
       for (;;) {
-        const pageRes = await fetchJson(ctx, `users/${encodeURIComponent(userId)}/bookmarks`, {
+        const q = {
           max_results: String(pageSize),
           ...(nextToken ? { pagination_token: nextToken } : {}),
           ...D.X_RICH_TWEET_QUERY,
-        });
+        };
+        const pageRes = await fetchJson(ctx, bmPath, q, bmSpend);
         if (!pageRes.ok) return failSync(pageRes.response, totalEmitted);
         const page = N.parsePostsPage(pageRes.payload);
-        await recordPaid(ctx, 'owned_read', page.posts.length);
         const batchItems: Core.NormalizedItem[] = [];
         for (const raw of page.posts) {
           const postId = N.idStr(raw.id)!;
@@ -278,9 +286,8 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
         for (const id of page.deletedIds) batchItems.push(await tomb(id, 'not_found'));
         nextToken = stoppedOnOverlap ? undefined : page.nextToken;
         const walkDone = nextToken === undefined;
-        if (walkDone) {
+        if (walkDone)
           lookups.push(...[...pendingFolderChanges.keys()].filter((id) => !lookups.includes(id)));
-        }
         await ctx.emit({
           ...(foldersToEmit ? { folders: foldersToEmit } : {}),
           items: batchItems,
@@ -293,16 +300,14 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
       }
     }
 
-    for (let i = 0; i < lookups.length; i += pageSize) {
-      const chunk = lookups.slice(i, i + pageSize);
-      const rest = lookups.slice(i + pageSize);
-      const lRes = await fetchJson(ctx, 'tweets', {
-        ids: chunk.join(','),
-        ...D.X_RICH_TWEET_QUERY,
-      });
+    const lookupSize = Math.min(pageSize, X_LOOKUP_BATCH_SIZE);
+    for (let i = 0; i < lookups.length; i += lookupSize) {
+      const chunk = lookups.slice(i, i + lookupSize);
+      const rest = lookups.slice(i + lookupSize);
+      const q = { ids: chunk.join(','), ...D.X_RICH_TWEET_QUERY };
+      const lRes = await fetchJson(ctx, 'tweets', q, spendFor('post_lookup', chunk.length));
       if (!lRes.ok) return failSync(lRes.response, totalEmitted);
       const lPage = N.parsePostsPage(lRes.payload);
-      await recordPaid(ctx, 'post_lookup', lPage.posts.length);
       const items: Core.NormalizedItem[] = [];
       const returned = new Set(lPage.posts.map((r) => N.idStr(r.id)!));
       for (const raw of lPage.posts) {

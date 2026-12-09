@@ -39,6 +39,7 @@ export const X_SOURCE_DESCRIPTOR: SourceDescriptor = Object.freeze<SourceDescrip
     revocationUrl: 'https://api.x.com/2/oauth2/revoke',
     scopes: ['tweet.read', 'users.read', 'bookmark.read', 'offline.access'],
   },
+  http: { signed: ['https://api.x.com'] },
   capabilities: {
     folders: true,
     conversations: false,
@@ -57,7 +58,6 @@ export const X_SOURCE_DESCRIPTOR: SourceDescriptor = Object.freeze<SourceDescrip
       costModel: {
         kind: 'metered',
         bucket: X_SPEND_BUCKET,
-        estimated_microusd_per_item: X_COST_MICROUSD_BY_CALL.owned_read,
         daily_cap_limit_name: 'X_BOOKMARKS_DAILY_CAP_MICROUSD',
       },
     },

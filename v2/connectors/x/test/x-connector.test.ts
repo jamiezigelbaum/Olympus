@@ -22,6 +22,7 @@ import { FIXTURE_CFG } from '../../../proving-ground/archive/formats.ts';
 import { PEOPLE, PLANTED_FACTS, X_FOLDERS } from '../../../proving-ground/archive/world.ts';
 import {
   X_COST_MICROUSD_BY_CALL,
+  X_LOOKUP_BATCH_SIZE,
   X_SOURCE_DESCRIPTOR,
   createXConnector,
   xConnector,
@@ -235,10 +236,10 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
       mode: 'on_ask',
       scheduledIntervalLimit: 'SYNC_INTERVAL_DAILY_MS',
     });
+    expect(X_SOURCE_DESCRIPTOR.http).toEqual({ signed: ['https://api.x.com'] });
     expect(X_SOURCE_DESCRIPTOR.parts[0]!.costModel).toEqual({
       kind: 'metered',
       bucket: 'x.bookmarks',
-      estimated_microusd_per_item: X_COST_MICROUSD_BY_CALL.owned_read,
       daily_cap_limit_name: 'X_BOOKMARKS_DAILY_CAP_MICROUSD',
     });
   });
@@ -253,6 +254,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     // Pass 1: fetches /users/me, folders, memberships, bookmarks page 1, then hits 429 on page 2.
     const run1 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       httpHandler: handler,
     });
     const res1 = await connector.sync(run1.ctx);
@@ -273,6 +275,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     // Pass 2: resumes from committed cursor without re-fetching /users/me or folders.
     const run2 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: pausedCursor,
       httpHandler: handler,
     });
@@ -341,12 +344,10 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const spendTotal = [...run1.spendRecords, ...run2.spendRecords];
     expect(spendTotal.length).toBeGreaterThanOrEqual(6);
     expect(spendTotal[0]).toEqual({
-      bucket: 'x.bookmarks',
       units: 1,
       cost_microusd: X_COST_MICROUSD_BY_CALL.user_read,
     });
     for (const entry of spendTotal.slice(1)) {
-      expect(entry.bucket).toBe('x.bookmarks');
       expect(entry.cost_microusd).toBe(entry.units * X_COST_MICROUSD_BY_CALL.owned_read);
     }
   });
@@ -359,6 +360,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
 
     const handle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: {
         user_id: 'u-owner-1',
         high_water_ms: prevHighWater,
@@ -413,9 +415,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     expect(emitted.saved_at).toBeGreaterThan(prevHighWater);
     expect(emitted.body_text).toBe('Self-bookmarked note https://example.org/spec/full');
     expect(emitted.sender?.is_from_me).toBe(true);
-    expect(handle.spendRecords).toEqual([
-      { bucket: 'x.bookmarks', units: 6, cost_microusd: 6_000 },
-    ]);
+    expect(handle.spendRecords).toEqual([{ units: 6, cost_microusd: 6_000 }]);
   });
 
   test('daily folder refresh runs again once SYNC_INTERVAL_DAILY_MS has elapsed', async () => {
@@ -423,6 +423,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const staleAt = Date.UTC(2026, 0, 10) - DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS;
     const handle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: {
         user_id: lhFixture.user_id,
         high_water_ms: staleAt,
@@ -446,6 +447,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     // 1. Folder references deleted ID 700000000000000000 -> /2/tweets lookup emits tombstone.
     const handle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       httpHandler: (req) => {
         const url = new URL(req.url);
         if (url.pathname === `/2/users/${lhFixture.user_id}/bookmarks/folders/xf-101`) {
@@ -474,6 +476,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     // 2. Empty dead-stub row emits tombstone; referenced_tweets.id expansion error does not.
     const stubHandle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: { user_id: 'u-owner-1', folders_synced_at: Date.UTC(2026, 0, 10) },
       httpHandler: () =>
         okJson({
@@ -510,6 +513,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
   test('expired token propagates auth_expired with zero spend and zero emitted items', async () => {
     const handle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       httpHandler: () => ({ outcome: 'auth_expired', status: 401, message: 'OAuth token expired' }),
     });
     const res = await xConnector.sync(handle.ctx);
@@ -524,6 +528,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const now = Date.UTC(2026, 0, 10);
     const handle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       limits: Object.freeze({ ...DEFAULT_LIMITS, CONNECTOR_OVERLAP_STOP_ITEMS: 1 }),
       initialCursor: {
         user_id: 'u-owner-1',
@@ -557,6 +562,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     let folderFetched = false;
     const folderHandle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       limits: Object.freeze({ ...DEFAULT_LIMITS, SYNC_INTERVAL_DAILY_MS: 1_000 }),
       initialCursor: {
         user_id: lhFixture.user_id,
@@ -579,6 +585,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const ids = Array.from({ length: 100 }, (_, i) => `lookup-${String(i + 1)}`);
     const handle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: {
         user_id: 'u-owner-1',
         phase: 'lookups',
@@ -600,13 +607,15 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const res = await xConnector.sync(handle.ctx);
     expect(res.outcome).toBe('ok');
     expect(res.items_emitted).toBe(100);
-    expect(handle.spendRecords).toEqual([
-      {
-        bucket: 'x.bookmarks',
-        units: 100,
-        cost_microusd: X_COST_MICROUSD_BY_CALL.post_lookup * 100,
-      },
-    ]);
+    expect(handle.spendRecords).toHaveLength(100 / X_LOOKUP_BATCH_SIZE);
+    expect(handle.spendRecords.reduce((sum, e) => sum + e.units, 0)).toBe(100);
+    expect(handle.spendRecords.reduce((sum, e) => sum + e.cost_microusd, 0)).toBe(
+      X_COST_MICROUSD_BY_CALL.post_lookup * 100,
+    );
+    for (const entry of handle.spendRecords) {
+      expect(entry.units).toBe(X_LOOKUP_BATCH_SIZE);
+      expect(entry.cost_microusd).toBe(X_COST_MICROUSD_BY_CALL.post_lookup * X_LOOKUP_BATCH_SIZE);
+    }
   });
 
   test('B4: caps bookmarks/folders max_results and /2/tweets chunks at X max (100)', async () => {
@@ -616,6 +625,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
 
     const handle = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: { user_id: 'u-owner-1', lookup_ids: lookupIds },
       httpHandler: (req) => {
         const url = new URL(req.url);
@@ -639,7 +649,11 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const res = await overMaxConnector.sync(handle.ctx);
     expect(res.outcome).toBe('ok');
     expect(requestedMaxResults).toEqual(['100', '100']);
-    expect(lookupChunkSizes).toEqual([100, 5]);
+    const expectedChunks = [
+      ...Array.from({ length: Math.floor(105 / X_LOOKUP_BATCH_SIZE) }, () => X_LOOKUP_BATCH_SIZE),
+      ...(105 % X_LOOKUP_BATCH_SIZE > 0 ? [105 % X_LOOKUP_BATCH_SIZE] : []),
+    ];
+    expect(lookupChunkSizes).toEqual(expectedChunks);
   });
 
   test('B8: older known bookmark added to folder stays behind newer unchanged', async () => {
@@ -648,6 +662,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
 
     const day1 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       httpHandler: baseHandler,
     });
     const day1Res = await connector.sync(day1.ctx);
@@ -674,6 +689,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const day2Time = Date.UTC(2026, 0, 11);
     const day2 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: day1Cursor,
       knownExternalIds: knownAll,
       httpHandler: (req) => {
@@ -738,6 +754,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
 
     const day1 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       httpHandler: baseHandler,
     });
     const day1Res = await connector.sync(day1.ctx);
@@ -757,6 +774,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     // Case 1: HTTP 400 on page 1 of folder xf-101.
     const day2 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: staleCursor,
       knownExternalIds: knownAll,
       httpHandler: (req) => {
@@ -776,6 +794,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     // Case 2: Page 1 of folder xf-101 returns 200 with next_token, page 2 returns HTTP 400.
     const day2Page2 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: staleCursor,
       knownExternalIds: knownAll,
       httpHandler: (req) => {
@@ -805,6 +824,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
 
     const day1 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       httpHandler: baseHandler,
     });
     const day1Res = await connector.sync(day1.ctx);
@@ -831,6 +851,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     let page2Fetched = false;
     const day2 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: staleCursor,
       knownExternalIds: knownAll,
       httpHandler: (req) => {
@@ -887,6 +908,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     const day2Cursor = await day2.ctx.getCursor();
     const day3 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: {
         ...day2Cursor,
         folders_synced_at: Date.UTC(2026, 0, 10) - DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS,
@@ -965,6 +987,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     // Pass 1: completes bookmark walk (4 items), then hits 429 on /2/tweets chunk 1.
     const run1 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       httpHandler: handler,
     });
     const res1 = await connector.sync(run1.ctx);
@@ -975,6 +998,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     // Pass 2: resumes straight into /2/tweets chunk 1, then hits 429 on chunk 2.
     const run2 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: await run1.ctx.getCursor(),
       httpHandler: handler,
     });
@@ -991,6 +1015,7 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     // Pass 3: resumes straight into /2/tweets chunk 2 and finishes with decreasing saved_at.
     const run3 = createScriptedConnectorContext('x', {
       partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
       initialCursor: await run2.ctx.getCursor(),
       httpHandler: handler,
     });
