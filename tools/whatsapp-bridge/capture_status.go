@@ -34,12 +34,21 @@ type captureStatusReceipt struct {
 	LastDroppedAt   string `json:"last_dropped_at,omitempty"`
 	// Media is waiting for disk space (media_waiting.go): said, never counted.
 	MediaWaitingForDisk bool `json:"media_waiting_for_disk,omitempty"`
+	// Entries found in the helper folder or bridge subdirectories that the
+	// bridge did not generate and therefore left untouched (Rule 7).
+	UnrecognizedFiles int `json:"unrecognized_files,omitempty"`
+	// Non-fatal recoverable errors reported to status (Rule 5).
+	ReportedErrors int64 `json:"reported_errors,omitempty"`
+	// Kept history notifications dropped after the provider's 7-day expiry (Rule 1).
+	ExpiredHistoryNotifications int64 `json:"expired_history_notifications,omitempty"`
 }
 
 type captureStatus struct {
-	path string
-	now  func() time.Time
-	wake chan struct{}
+	path    string
+	leaf    string
+	now     func() time.Time
+	onWrite func(string)
+	wake    chan struct{}
 
 	mu               sync.Mutex
 	connected        bool
@@ -47,12 +56,15 @@ type captureStatus struct {
 	dropped          int64
 	lastDropped      time.Time
 	mediaWaiting     bool
+	unrecognized     int
+	reportedErrors   int64
+	expiredHistory   int64
 	writeFailed      bool
 }
 
 func newCaptureStatus(spoolDir string) *captureStatus {
 	status := &captureStatus{
-		path: filepath.Join(spoolDir, captureStatusName),
+		path: filepath.Join(helperDirOf(spoolDir), captureStatusName),
 		now:  time.Now,
 		wake: make(chan struct{}, 1),
 	}
@@ -113,6 +125,21 @@ func (s *captureStatus) setMediaWaiting(waiting bool) {
 	}
 }
 
+// setUnrecognizedFiles records how many non-bridge entries were found and left
+// untouched under the helper folder.
+func (s *captureStatus) setUnrecognizedFiles(count int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	changed := s.unrecognized != count
+	s.unrecognized = count
+	s.mu.Unlock()
+	if changed {
+		s.poke()
+	}
+}
+
 // recordDrop never blocks: it runs on the provider's event loop.
 func (s *captureStatus) recordDrop() {
 	if s == nil {
@@ -125,6 +152,28 @@ func (s *captureStatus) recordDrop() {
 	s.poke()
 }
 
+// recordError notes a reported error on the next status receipt (Rule 5).
+func (s *captureStatus) recordError() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.reportedErrors++
+	s.mu.Unlock()
+	s.poke()
+}
+
+// recordExpiredHistory counts a kept history notification given up after 7 days (Rule 1).
+func (s *captureStatus) recordExpiredHistory() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.expiredHistory++
+	s.mu.Unlock()
+	s.poke()
+}
+
 func (s *captureStatus) receipt() captureStatusReceipt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,11 +182,14 @@ func (s *captureStatus) receipt() captureStatusReceipt {
 		s.connectedThrough = now
 	}
 	receipt := captureStatusReceipt{
-		Kind:                captureStatusKind,
-		UpdatedAt:           now.Format(time.RFC3339),
-		Connected:           s.connected,
-		DroppedMessages:     s.dropped,
-		MediaWaitingForDisk: s.mediaWaiting,
+		Kind:                        captureStatusKind,
+		UpdatedAt:                   now.Format(time.RFC3339),
+		Connected:                   s.connected,
+		DroppedMessages:             s.dropped,
+		MediaWaitingForDisk:         s.mediaWaiting,
+		UnrecognizedFiles:           s.unrecognized,
+		ReportedErrors:              s.reportedErrors,
+		ExpiredHistoryNotifications: s.expiredHistory,
 	}
 	if !s.connectedThrough.IsZero() {
 		receipt.ConnectedThrough = s.connectedThrough.UTC().Format(time.RFC3339)
@@ -151,14 +203,18 @@ func (s *captureStatus) receipt() captureStatusReceipt {
 func (s *captureStatus) write() {
 	payload, err := json.Marshal(s.receipt())
 	if err == nil {
-		err = writeFileAtomicPrivate(s.path, append(payload, '\n'))
+		var beforeRename func()
+		if s.onWrite != nil {
+			beforeRename = func() { s.onWrite("capture_status") }
+		}
+		err = writeFileAtomicInDir(filepath.Dir(s.path), s.leaf, filepath.Base(s.path), append(payload, '\n'), beforeRename)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil && !s.writeFailed {
 		// Logged once per failure run: a disk that refuses this file is
 		// refusing the spool too, and the spool writer reports that loudly.
-		log.Print("olympus-whatsapp-bridge: could not write the capture status receipt")
+		log.Printf("olympus-whatsapp-bridge: could not write the capture status receipt: %v", err)
 	}
 	s.writeFailed = err != nil
 }

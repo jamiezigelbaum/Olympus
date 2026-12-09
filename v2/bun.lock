@@ -101,6 +101,7 @@
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
         "@olympus/olympus": "workspace:*",
+        "ajv": "^8.18.0",
       },
     },
     "tools/migrate-v1": {

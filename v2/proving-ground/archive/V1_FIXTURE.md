@@ -3,10 +3,10 @@
 Generated deterministically by:
 
 ```bash
-bun v2/proving-ground/archive/generate.ts --seed <n> --out <dir> --speech-program <abs-path> [--scale small|full]
+bun v2/proving-ground/archive/generate.ts --seed <n> --out <dir> [--scale small|full]
 ```
 
-The v1 data root lives at `<out>/v1-data/`. Beside it sit `<out>/canaries.json` (Secure `10` and Secret `30` canary tokens, item IDs, and levels), `<out>/manifest.json` (per-source/per-level counts and `item_texts` for structure-only citation span verification), `<out>/asks.practice.json` (52 practice asks and machinery checks hydrated from `archive/asks-template.json`), and `<out>/connectors/` (replayable X API v2, WhatsApp including real spoken two-language WAV voice notes, and email attachment fixtures). Pass `--speech-program <abs-path>` with the absolute path to the TTS binary (e.g. `/usr/bin/say` on macOS or `/usr/bin/espeak-ng` on Linux; the generator never searches `PATH`). Pass `--embed-model-id <id>` to override the synthetic `embedding_models.model_id` (loaded from `archive/fixture-config.json`, 768-dim float32 LE + 256-dim int8 digest). The `--out` output folder must not already exist: any existing directory (empty or non-empty) is rejected without touching or deleting files.
+The v1 data root lives at `<out>/v1-data/`. Beside it sit `<out>/canaries.json` (Secure `10` and Secret `30` canary tokens, item IDs, and levels), `<out>/manifest.json` (per-source/per-level counts and `item_texts` for structure-only citation span verification), `<out>/asks.practice.json` (52 practice asks and machinery checks hydrated from `archive/asks-template.json`), and `<out>/connectors/` (replayable X API v2, WhatsApp including real spoken two-language WAV voice notes, and email attachment fixtures). Pass `--embed-model-id <id>` to override the synthetic `embedding_models.model_id` (loaded from `archive/fixture-config.json`, 768-dim float32 LE + 256-dim int8 digest). Existing non-empty `--out` directories are rejected without deleting files.
 
 All v1 legacy level names and the legacy WhatsApp source identifier string live solely in `archive/v1-names.ts`. Below, v1 levels are referred to strictly as **v1's lowest level** (→ v2 Private `0`), **v1's middle level** (→ v2 Secure `10`), and **v1's secret level** (→ v2 Secret `30`).
 
@@ -55,7 +55,7 @@ Note: store row sums exceed unique active items by 20 because every source plant
 ## Planted Chat, Cross-Source & Email Asks (W1, W2, P1, T1, T2, E1–E5)
 
 - **Accented, decorated Portuguese-only group (W1)**: `120363055889900112@g.us` named `🌿 Café & Cerâmica — Oficina São Bento! 🏺`, asked for by half name `"Oficina Bento"` (`ask-w1-find`), with 8 recent Portuguese messages (`wa-pt-rec-00..07`) graded on exact order and senders (`ask-w1-range`).
-- **Two-language real spoken voice notes (W2)**: synthesized deterministically as non-silent 16 kHz PCM speech WAVs via the required `--speech-program <abs-path>` binary (e.g. `/usr/bin/say` on macOS, `/usr/bin/espeak-ng` on Linux; fails clearly if missing or non-absolute) — English incoming `wa-dm-voice`, long Portuguese incoming `wa-dm-voice-pt-long` (action code `SEG-4082`, deadline `17:00`), and newer outgoing owner voice note `wa-dm-voice-self` (`from_me: true`).
+- **Two-language real spoken voice notes (W2)**: synthesized deterministically as non-silent 16 kHz PCM speech WAVs (`say` on macOS, `espeak-ng`/`espeak` on Linux; fails clearly if no TTS binary exists) — English incoming `wa-dm-voice`, long Portuguese incoming `wa-dm-voice-pt-long` (action code `SEG-4082`, deadline `17:00`), and newer outgoing owner voice note `wa-dm-voice-self` (`from_me: true`).
 - **Cross-source arrangement change (P1)**: earlier Friday `10:30` arrangement with `Łukasz Kowalski` on WhatsApp (`wa-dm-arr-early`), superseded by later Gmail email (`gm-arr-later`, `16:15`); graded structurally with `cites_items` on `gm-arr-later` (`16:15` inside cited span); answer prose stays `not_graded`.
 - **Two-year group with scattered subject, all 18 study links, and 240-message member (T1, T2)**: `120363077119988223@g.us` (`Kiln & Materials Guild`), 280 messages over 730 days — 240 from `José Álvarez` (`ask-t2-member`) and 18 scattered posts with all 18 study URLs graded (`ask-t1-guild`).
 - **Email order HTML table (E1)**: `gm-e1-order` (`2024-11-18`, `files/order-nordic-2024.html`), benchtop ultrasonic cleaning bath, product number `NBS-UL6-4419`, price `785.00 EUR`.
@@ -87,35 +87,3 @@ Every source (and `archive.imports`'s `email` family) contains these exact `prov
 | Archive-migrated X bookmarks | `800000000000000000`–`800000000000000002` (`x.bookmarks`) | Low-domain store, `sync_run_id = 'run-x-archive'` (`x_bookmarks_archive`) | `saved_at_estimated = 1` |
 | Voice transcripts | `wa-dm-voice`, `wa-dm-voice-pt-long`, `wa-dm-voice-self` (`V1_WA_SOURCE`), `tg-voice-1` (`telegram`) | Low-domain store, audio MIME + transcript text chunk + spoken WAVs | Transcript preserved without re-transcription |
 | Photo & scan OCR text | `photo-kayak`, `photo-receipt`, `photo-lab` (`dropbox`), `lf-scan-pdf` (`local.files`) | `chunks.media_path`, `media_sha256`, `media_judgments`, `file-extraction-jobs.sqlite` | OCR text, `media-cache` refs, and vectors preserved |
-
-## Composing L8 class fixtures
-
-Import the following functions from `v1-writer.ts`. SQLite writers take a file
-path and an object keyed by table name, with arrays of rows keyed by v1 column
-name. They create parent directories, use the same schemas as the full archive
-generator, and append the supplied rows in a transaction. Omitted columns use
-the schema defaults. A new store needs a `sync_runs` row before the items
-that reference it. Use `V1_DOMAINS`, `V1_TRUST`, `V1_TIERS`, and
-`V1_SNIFFER_TIERS` from `v1-names.ts` for the different on-disk vocabularies.
-
-| Function | L8 shape |
-|---|---|
-| `writeV1Store` | `sources/<id>/<slot>/stores/[<family>.]<domain>.sqlite` and legacy files such as `archive-chat-connector-store.sqlite` and `whatsapp-live/connector-store.db`. Set account, item, trust, and copy text independently. Supply transcript/OCR chunks, sync runs, embedding models, vectors, digests, and media judgments. |
-| `writeV1Ledger` | `<store-stem>.tier-ledger.sqlite` with classification, target and stored tiers, pending flags, current and superseded copies, overrides, and write intents. Pass malformed JSON as a string to exercise unreadable records. |
-| `writeV1Sniffer` | `<store-stem>.tier-sniffer.sqlite` with excerpt verdicts and versioned windows. Compute subject keys and content hashes with `subjectKey` and `sha256Hex` from `formats.ts`. |
-| `writeV1SecretLocations` | `<store-stem>.secret-locations.sqlite` with independent Secret location marks, including both values of `names_releasable`. |
-| `writeV1Extraction` | `file-extraction-jobs.sqlite` with per-account jobs, failure reasons, and artifacts linked by corpus and local item ID. |
-| `writeV1People` | `people-index.sqlite` with people, identities, contact cards, and corpus-scoped corrections. |
-| `writeV1XReconcile` | `sources/x.bookmarks/<slot>/raw/x-reconcile.sqlite` with per-account folder names and snapshots. |
-| `writeV1WalSnapshot` | A store with checkpointed rows plus a separate uncheckpointed `-wal` and no `-shm`, for testing the reader's staging folder. |
-| `writeV1OwnerConfig` | `tier-rules.json`, `privacy.json`, `mail-source-scopes.json`, or L8's `chat-floors.json` compatibility input. It writes the document as supplied, including duplicate matches with different rule IDs. |
-| `writeV1Root` | Real directories and directory symlinks. Use a made-up home with `.local/share/openclaw/olympus`, sibling `.olympus` and `.config/olympus`, or `.local/share/olympus/whatsapp-live` to exercise discovery. |
-| `writeV1NamedFile` | A named sentinel, or supplied synthetic bytes, for excluded sign-in/session filenames and name-only path probes. |
-| `readV1FixtureRows` | Read-only table inspection for fixture tests. For WAL readback, open a disposable copy of the database and WAL together so SQLite can create its shared-memory file there. |
-
-Use the same account, provider, conversation, and item ID on related rows. For
-a collision test, change the account and keep the provider item ID. Derive a
-fresh subject key for the colliding account. To make L8 discover a sidecar under
-a different domain, write that domain's store too. For a legacy `.db` store,
-append the sidecar suffix to the whole filename, as in
-`connector-store.db.tier-ledger.sqlite`.

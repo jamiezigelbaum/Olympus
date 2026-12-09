@@ -158,13 +158,14 @@ func TestCaptureStatusTellsConnectedCaptureFromStopped(t *testing.T) {
 }
 
 func TestCaptureStatusCarriesNoIdentifiers(t *testing.T) {
-	spoolDir := t.TempDir()
+	helperDir := t.TempDir()
+	spoolDir := filepath.Join(helperDir, spoolDirName)
 	writer := newSpoolWriter(spoolDir)
 	go writer.run()
 	handleEvent(context.Background(), nil, nil, writer, make(chan string, 1), nil, nil, &events.Connected{})
 	handleEvent(context.Background(), nil, nil, writer, make(chan string, 1), nil, nil, captionEvent("x-1", &waE2E.Message{Conversation: proto.String("hello there")}))
 	writer.close()
-	raw, err := os.ReadFile(filepath.Join(spoolDir, captureStatusName))
+	raw, err := os.ReadFile(filepath.Join(helperDir, captureStatusName))
 	if err != nil {
 		t.Fatal(err)
 	}
