@@ -41,6 +41,8 @@ systemd-run --wait --pipe --uid=proving -p PrivateNetwork=yes \
   /path/to/Olympus/v2/proving-ground/m0/run.sh 4 /home/proving/data/snap /home/proving/results
 ```
 
+Tests 1a, 2a, 2b and 8 rewrite their validated JSON (status `partial`) as each arm finishes, so a kill loses only the running arm. On test-omarchy, `m0-remote.sh` (kept here; installed at `/opt/m0/m0-remote.sh`) runs one test as `proving` with no network on a fresh snapshot: `sudo /opt/m0/m0-remote.sh <test> [synthetic-dir] [M0_KEY=value ...]`.
+
 Only schema-validated `<out-dir>/<test>.json` files leave the proving ground. Full diagnostic logs stay in `<out-dir>/logs/<test>.log`.
 
 ## Optional Environment Knobs (Scale / Backends)
@@ -51,7 +53,8 @@ No pass-mark threshold from the decision guides exists anywhere in test code (Ru
 - `M0_OLYMPUS_CONFIG_DIR` — override directory holding `tier-rules.json` / `privacy.json` (default `<data-dir>/olympus-config`)
 - `M0_1B_DURATION_SEC` — per-arm duration for Test 1b (default `7200` = 2 hours)
 - `M0_2A_QUERIES` — query count for Test 2a (default `200`)
+- `M0_2A_SCALES` (`1x`, `3x` or `1x,3x`, default both) and `M0_2A_ARMS` (`inproc` = engine_* and sqlite_vec, `pg`, or `all`) — which part of Test 2a runs; Postgres arms always run last. Before each arm Test 2a estimates its memory need and records `does_not_fit` with `needed_gb` instead of running it when it exceeds available RAM minus `M0_2A_MEM_MARGIN_GB` (default `1.5`); typed arrays are chunked below 2^31 elements (`M0_2A_CHUNK_ELEMS` only shrinks chunks, for proving)
 - `M0_PG_URL` — optional Postgres 17 + `pgvector` connection URL for Tests 2a and 2b
-- `M0_2B_ITEMS`, `M0_2B_CHUNKS`, `M0_2B_READER_HOLD_SEC` — Test 2b scale (defaults `230731`, `1380000`, `60`)
+- `M0_2B_ITEMS`, `M0_2B_NAMES_ONLY`, `M0_2B_CHUNKS`, `M0_2B_READER_HOLD_SEC` — Test 2b scale (defaults `1530000`, `533000` names-only items with no text or chunks, `1380000`, `60`)
 - `M0_RERANKER_GGUF`, `M0_LLAMA_SERVER_BIN`, `M0_7_SYNTHETIC` — Test 7 `Qwen3-Reranker-0.6B` model/server paths & made-up mode for `test-mac`
 - `M0_11_ITEMS`, `M0_11_RAISE_COUNT`, `M0_11_READERS` — Test 11 scale (defaults `230000`, `50000`, `4`)

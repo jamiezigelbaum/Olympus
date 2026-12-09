@@ -57,6 +57,7 @@ export const STATUS_CODES = [
   'partial',
   'skipped',
   'not_available',
+  'does_not_fit',
   'runtime_missing',
   'model_missing',
   'failed',
@@ -85,6 +86,7 @@ export const ERROR_CODES = [
   'file_too_large',
   'empty_output',
   'oom_killed',
+  'insufficient_memory',
   'validation_failed',
   'unexpected_error',
 ] as const;
@@ -329,7 +331,9 @@ export const TEST_SCHEMAS: Record<TestId, SchemaNode> = {
             p99_ms: numOrNull,
             rss_mb: numOrNull,
             index_bytes: intOrNull,
+            needed_gb: numOrNull,
           },
+          optional: ['needed_gb'],
         },
       },
     },
@@ -337,9 +341,11 @@ export const TEST_SCHEMAS: Record<TestId, SchemaNode> = {
 
   '2b': {
     kind: 'object',
+    optional: ['target_names_only'],
     properties: {
       ...baseHeaderProps,
       target_items: int,
+      target_names_only: int,
       target_chunks: int,
       reader_hold_sec: int,
       arms: {

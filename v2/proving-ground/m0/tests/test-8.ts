@@ -456,7 +456,70 @@ async function main(): Promise<void> {
   const finalSample = sampled.slice(0, 50);
   for (const s of finalSample) formatCounts[s.format]++;
 
-  const benchmarks = [];
+  // Full iWork inventory across ALL Pages & Keynote files
+  const tallyIwork = (paths: Set<string>) => {
+    let total = 0;
+    let pdf = 0;
+    let xml = 0;
+    let either = 0;
+    let iwaOnly = 0;
+    let unreadable = 0;
+    for (const p of paths) {
+      total++;
+      const kind = inspectIworkZip(p);
+      if (kind === 'both') { pdf++; xml++; either++; }
+      else if (kind === 'pdf_preview') { pdf++; either++; }
+      else if (kind === 'index_xml') { xml++; either++; }
+      else if (kind === 'iwa_only') iwaOnly++;
+      else unreadable++;
+    }
+    return {
+      total,
+      pdf,
+      xml,
+      either,
+      iwaOnly,
+      unreadable,
+      share: total > 0 ? round(either / total, 4) : null,
+    };
+  };
+
+  const pagesInv = tallyIwork(allPagesPaths);
+  const keynoteInv = tallyIwork(allKeynotePaths);
+
+  const write = (final: boolean) =>
+    writeValidatedResult(outDir, '8', {
+    test_id: '8' as const,
+    status: !final ? ('partial' as const) : finalSample.length > 0 ? ('ok' as const) : ('skipped' as const),
+    data_mode: detectDataMode(dataDir),
+    platform: detectPlatform(),
+    arch: detectArch(),
+    seed,
+    elapsed_ms: round(nowMs() - t0, 2),
+    errors,
+    sampled_files: finalSample.length,
+    format_counts: formatCounts,
+    benchmarks,
+    iwork_inventory: {
+      pages_total: pagesInv.total,
+      pages_with_pdf_preview: pagesInv.pdf,
+      pages_with_index_xml: pagesInv.xml,
+      pages_with_either: pagesInv.either,
+      pages_with_iwa_only: pagesInv.iwaOnly,
+      pages_unreadable: pagesInv.unreadable,
+      pages_preview_or_xml_share: pagesInv.share,
+      keynote_total: keynoteInv.total,
+      keynote_with_pdf_preview: keynoteInv.pdf,
+      keynote_with_index_xml: keynoteInv.xml,
+      keynote_with_either: keynoteInv.either,
+      keynote_with_iwa_only: keynoteInv.iwaOnly,
+      keynote_unreadable: keynoteInv.unreadable,
+      keynote_preview_or_xml_share: keynoteInv.share,
+    },
+    licenses: LICENSE_TABLE,
+  });
+
+  const benchmarks: Array<Record<string, unknown>> = [];
   for (const fmt of Object.keys(READERS_BY_FORMAT) as FileFormat[]) {
     const files = finalSample.filter((f) => f.format === fmt);
     if (files.length === 0) continue;
@@ -502,72 +565,12 @@ async function main(): Promise<void> {
         ms_p95: percentile(times, 95),
         peak_rss_mb: peakRssMb(),
       });
+      // Each finished reader is written at once, so a kill loses only the running one.
+      write(false);
     }
   }
 
-  // Full iWork inventory across ALL Pages & Keynote files
-  const tallyIwork = (paths: Set<string>) => {
-    let total = 0;
-    let pdf = 0;
-    let xml = 0;
-    let either = 0;
-    let iwaOnly = 0;
-    let unreadable = 0;
-    for (const p of paths) {
-      total++;
-      const kind = inspectIworkZip(p);
-      if (kind === 'both') { pdf++; xml++; either++; }
-      else if (kind === 'pdf_preview') { pdf++; either++; }
-      else if (kind === 'index_xml') { xml++; either++; }
-      else if (kind === 'iwa_only') iwaOnly++;
-      else unreadable++;
-    }
-    return {
-      total,
-      pdf,
-      xml,
-      either,
-      iwaOnly,
-      unreadable,
-      share: total > 0 ? round(either / total, 4) : null,
-    };
-  };
-
-  const pagesInv = tallyIwork(allPagesPaths);
-  const keynoteInv = tallyIwork(allKeynotePaths);
-
-  const payload = {
-    test_id: '8' as const,
-    status: finalSample.length > 0 ? ('ok' as const) : ('skipped' as const),
-    data_mode: detectDataMode(dataDir),
-    platform: detectPlatform(),
-    arch: detectArch(),
-    seed,
-    elapsed_ms: round(nowMs() - t0, 2),
-    errors,
-    sampled_files: finalSample.length,
-    format_counts: formatCounts,
-    benchmarks,
-    iwork_inventory: {
-      pages_total: pagesInv.total,
-      pages_with_pdf_preview: pagesInv.pdf,
-      pages_with_index_xml: pagesInv.xml,
-      pages_with_either: pagesInv.either,
-      pages_with_iwa_only: pagesInv.iwaOnly,
-      pages_unreadable: pagesInv.unreadable,
-      pages_preview_or_xml_share: pagesInv.share,
-      keynote_total: keynoteInv.total,
-      keynote_with_pdf_preview: keynoteInv.pdf,
-      keynote_with_index_xml: keynoteInv.xml,
-      keynote_with_either: keynoteInv.either,
-      keynote_with_iwa_only: keynoteInv.iwaOnly,
-      keynote_unreadable: keynoteInv.unreadable,
-      keynote_preview_or_xml_share: keynoteInv.share,
-    },
-    licenses: LICENSE_TABLE,
-  };
-
-  writeValidatedResult(outDir, '8', payload);
+  write(true);
   console.log(
     `Test 8 complete: ${finalSample.length} files across ${Object.values(formatCounts).filter((n) => n > 0).length} formats; ` +
       `Pages preview/xml=${pagesInv.either}/${pagesInv.total}, Keynote preview/xml=${keynoteInv.either}/${keynoteInv.total}`,

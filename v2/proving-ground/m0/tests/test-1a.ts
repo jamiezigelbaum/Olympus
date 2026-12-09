@@ -508,13 +508,41 @@ async function main(): Promise<void> {
     helperSettings = { mode: 'synthetic_stub', dim: vectorDim };
   }
 
-  const arms = [];
+  const arms: ReturnType<typeof summarizeArm>[] = [];
+  const write = (final: boolean) =>
+    writeValidatedResult(outDir, '1a', {
+      test_id: '1a' as const,
+      status: !final
+        ? ('partial' as const)
+        : helperSettings && errors.length === 0
+          ? ('ok' as const)
+          : helperSettings
+            ? ('partial' as const)
+            : ('model_missing' as const),
+      data_mode: dataMode,
+      platform: detectPlatform(),
+      arch: detectArch(),
+      seed,
+      elapsed_ms: round(nowMs() - t0, 2),
+      errors,
+      model_mode: modelMode,
+      vector_dim: vectorDim,
+      sampled_texts: sampledTexts,
+      sampled_photos: sampledPhotos,
+      sampled_non_english: sampledNonEnglish,
+      arms,
+    });
+  // Each finished arm is written at once, so a kill loses only the running arm.
+  const addArm = (a: ReturnType<typeof summarizeArm>) => {
+    arms.push(a);
+    write(false);
+  };
   if (helperSettings) {
     const bunRun = await runBunHelperArm(helperScript, helperSettings, samples);
-    arms.push(summarizeArm('bun_litert_helper', bunRun, samples));
+    addArm(summarizeArm('bun_litert_helper', bunRun, samples));
 
     const nodeRun = await runNodeChildHelperArm(nodeDriverScript, helperScript, helperSettings, samples);
-    arms.push(summarizeArm('node_bun_helper', nodeRun, samples));
+    addArm(summarizeArm('node_bun_helper', nodeRun, samples));
   } else {
     errors.push(makeError('model_missing', 'tests/test-1a.ts', 345));
     const missing = {
@@ -526,12 +554,12 @@ async function main(): Promise<void> {
       outputs: [],
       errorCode: 'model_missing' as const,
     };
-    arms.push(summarizeArm('bun_litert_helper', missing, samples));
-    arms.push(summarizeArm('node_bun_helper', missing, samples));
+    addArm(summarizeArm('bun_litert_helper', missing, samples));
+    addArm(summarizeArm('node_bun_helper', missing, samples));
   }
 
   // Arm 3: Node native runtime check (Google provides no official Node native addon for LiteRT-LM)
-  arms.push(
+  addArm(
     summarizeArm(
       'node_native_runtime',
       {
@@ -547,24 +575,7 @@ async function main(): Promise<void> {
     ),
   );
 
-  const payload = {
-    test_id: '1a' as const,
-    status: helperSettings && errors.length === 0 ? ('ok' as const) : helperSettings ? ('partial' as const) : ('model_missing' as const),
-    data_mode: dataMode,
-    platform: detectPlatform(),
-    arch: detectArch(),
-    seed,
-    elapsed_ms: round(nowMs() - t0, 2),
-    errors,
-    model_mode: modelMode,
-    vector_dim: vectorDim,
-    sampled_texts: sampledTexts,
-    sampled_photos: sampledPhotos,
-    sampled_non_english: sampledNonEnglish,
-    arms,
-  };
-
-  writeValidatedResult(outDir, '1a', payload);
+  write(true);
   console.log(
     `Test 1a complete (${modelMode}): ${sampledTexts} texts (${sampledNonEnglish} non-EN), ${sampledPhotos} photos; ` +
       arms.map((a) => `${a.arm}=${a.status}(text_min=${a.text_cosine_min},photo_min=${a.photo_cosine_min})`).join(' '),

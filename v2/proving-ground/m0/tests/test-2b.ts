@@ -1,8 +1,10 @@
 /**
  * M0 Test 2b: The store's hard cases (R14), on made-up rows at real counts.
  *
- * Defaults: 230,731 items and 1,380,000 chunks, 60s reader hold
- * (override via M0_2B_ITEMS, M0_2B_CHUNKS, M0_2B_READER_HOLD_SEC for smoke tests).
+ * Defaults: 1,530,000 items (v1's 1,529,335 active items), of which 533,000 are
+ * names-only files (no text, no chunks; v1 holds 532,668), 1,380,000 chunks over
+ * the text items, 60s reader hold (override via M0_2B_ITEMS, M0_2B_NAMES_ONLY,
+ * M0_2B_CHUNKS, M0_2B_READER_HOLD_SEC for smoke tests).
  *
  * Cases per arm (bun_sqlite, node_better_sqlite3, postgres_pgvector):
  *   1. kill_9_mid_write       (SIGKILL during acknowledged writes; lost acked writes?)
@@ -34,7 +36,7 @@ function fileSize(p: string): number {
   return existsSync(p) ? statSync(p).size : 0;
 }
 
-function seedBaseDb(dbPath: string, itemCount: number, chunkCount: number): number {
+function seedBaseDb(dbPath: string, itemCount: number, namesOnlyCount: number, chunkCount: number): number {
   const t0 = nowMs();
   const db = new Database(dbPath, { create: true });
   db.exec(V2_SCHEMA_SQL);
@@ -51,6 +53,10 @@ function seedBaseDb(dbPath: string, itemCount: number, chunkCount: number): numb
     `INSERT INTO items (id, account_id, source, external_id, media_kind, title, body_text, saved_at, updated_at, tier, tier_source, extract_status)
      VALUES (?, ?, 'synthetic', ?, 'text', ?, ?, ?, ?, 0, 'judge', 'ready')`,
   );
+  const insNameOnly = db.query(
+    `INSERT INTO items (id, account_id, source, external_id, media_kind, title, body_text, saved_at, updated_at, tier, tier_source, extract_status)
+     VALUES (?, ?, 'synthetic', ?, 'file', ?, NULL, ?, ?, 0, 'judge', 'skipped')`,
+  );
   const insChunk = db.query(
     `INSERT INTO chunks (id, item_id, chunk_index, text, text_hash, index_version, created_at)
      VALUES (?, ?, ?, ?, 'h', 'v2-m0', ?)`,
@@ -58,19 +64,28 @@ function seedBaseDb(dbPath: string, itemCount: number, chunkCount: number): numb
   const insFts = db.query(`INSERT INTO chunks_fts (rowid, chunk_id, item_id, title, text) VALUES (?, ?, ?, ?, ?)`);
 
   const largestItems = Math.floor(itemCount * 0.6);
-  const chunksPerItem = Math.max(1, Math.floor(chunkCount / Math.max(1, itemCount)));
-  const extraChunks = Math.max(0, chunkCount - chunksPerItem * itemCount);
+  const textCount = itemCount - namesOnlyCount;
+  const chunksPerItem = Math.max(1, Math.floor(chunkCount / Math.max(1, textCount)));
+  const extraChunks = Math.max(0, chunkCount - chunksPerItem * textCount);
+  // Names-only items are spread evenly through both accounts: item i is names-only
+  // when floor((i+1)*N/T) > floor(i*N/T), which marks exactly N of T items.
+  const isNameOnly = (i: number) => Math.floor(((i + 1) * namesOnlyCount) / itemCount) > Math.floor((i * namesOnlyCount) / itemCount);
 
   db.exec('BEGIN');
   let cTotal = 0;
+  let textIdx = 0;
   for (let i = 0; i < itemCount; i++) {
     const id = `item-${i}`;
     const acct = i < largestItems ? 'acct-largest' : 'acct-small';
     const title = `Document ${i}`;
+    if (isNameOnly(i)) {
+      insNameOnly.run(id, acct, id, `Scan ${i}.jpg`, now - i * 100, now);
+      continue;
+    }
     const body = `Synthetic milestone budget schedule item ${i} topic ${i % 32}`;
     insItem.run(id, acct, id, title, body, now - i * 100, now);
 
-    const nChunks = chunksPerItem + (i < extraChunks ? 1 : 0);
+    const nChunks = chunksPerItem + (textIdx++ < extraChunks ? 1 : 0);
     for (let ci = 0; ci < nChunks; ci++) {
       const cid = `ch-${i}-${ci}`;
       const info = insChunk.run(cid, id, ci, body, now);
@@ -475,8 +490,9 @@ async function main(): Promise<void> {
     process.exit(2);
   }
   const seed = Number(process.env.M0_SEED ?? '20261208');
-  const targetItems = Math.max(500, Number(process.env.M0_2B_ITEMS ?? '230731'));
-  const targetChunks = Math.max(targetItems, Number(process.env.M0_2B_CHUNKS ?? '1380000'));
+  const targetItems = Math.max(500, Number(process.env.M0_2B_ITEMS ?? '1530000'));
+  const namesOnly = Math.min(targetItems - 1, Math.max(0, Number(process.env.M0_2B_NAMES_ONLY ?? '533000')));
+  const targetChunks = Math.max(targetItems - namesOnly, Number(process.env.M0_2B_CHUNKS ?? '1380000'));
   const holdSec = Math.max(1, Number(process.env.M0_2B_READER_HOLD_SEC ?? '60'));
   const errors: SafeError[] = [];
 
@@ -485,33 +501,42 @@ async function main(): Promise<void> {
 
   try {
     const baseDbPath = join(workDir, 'base-v2.sqlite');
-    const seedMs = seedBaseDb(baseDbPath, targetItems, targetChunks);
+    const seedMs = seedBaseDb(baseDbPath, targetItems, namesOnly, targetChunks);
 
-    const bunArm = await runBunSqliteArm(baseDbPath, workDir, holdSec, seedMs);
-    const nodeArm = await runNodeBetterSqliteArm(baseDbPath, workDir, holdSec, seedMs);
-    const pgArm = await runPostgresArm(targetItems, outDir);
+    type Arm = Awaited<ReturnType<typeof runBunSqliteArm>> | Awaited<ReturnType<typeof runNodeBetterSqliteArm>> | Awaited<ReturnType<typeof runPostgresArm>>;
+    const arms: Arm[] = [];
+    const write = (status: 'ok' | 'partial') =>
+      writeValidatedResult(outDir, '2b', {
+        test_id: '2b' as const,
+        status,
+        data_mode: 'synthetic' as const,
+        platform: detectPlatform(),
+        arch: detectArch(),
+        seed,
+        elapsed_ms: round(nowMs() - t0, 2),
+        errors,
+        target_items: targetItems,
+        target_names_only: namesOnly,
+        target_chunks: targetChunks,
+        reader_hold_sec: holdSec,
+        arms,
+      });
+    // Each finished arm is written at once, so a kill loses only the running arm.
+    const addArm = <T extends Arm>(a: T): T => {
+      arms.push(a);
+      write('partial');
+      return a;
+    };
+
+    const bunArm = addArm(await runBunSqliteArm(baseDbPath, workDir, holdSec, seedMs));
+    const nodeArm = addArm(await runNodeBetterSqliteArm(baseDbPath, workDir, holdSec, seedMs));
+    addArm(await runPostgresArm(targetItems, outDir));
 
     if (bunArm.status !== 'ok') errors.push(makeError(bunArm.reason_code, 'tests/test-2b.ts', 330));
     if (nodeArm.status !== 'ok') errors.push(makeError(nodeArm.reason_code, 'tests/test-2b.ts', 331));
-
-    const payload = {
-      test_id: '2b' as const,
-      status: bunArm.status === 'ok' && nodeArm.status === 'ok' ? ('ok' as const) : ('partial' as const),
-      data_mode: 'synthetic' as const,
-      platform: detectPlatform(),
-      arch: detectArch(),
-      seed,
-      elapsed_ms: round(nowMs() - t0, 2),
-      errors,
-      target_items: targetItems,
-      target_chunks: targetChunks,
-      reader_hold_sec: holdSec,
-      arms: [bunArm, nodeArm, pgArm],
-    };
-
-    writeValidatedResult(outDir, '2b', payload);
+    write(bunArm.status === 'ok' && nodeArm.status === 'ok' ? 'ok' : 'partial');
     console.log(
-      `Test 2b complete (items=${targetItems}, chunks=${targetChunks}, hold=${holdSec}s): ` +
+      `Test 2b complete (items=${targetItems}, names_only=${namesOnly}, chunks=${targetChunks}, hold=${holdSec}s): ` +
         `bun lost=${bunArm.kill_9_mid_write.lost_acked_writes} del=${bunArm.delete_largest_account.delete_ms}ms | ` +
         `node lost=${nodeArm.kill_9_mid_write.lost_acked_writes} del=${nodeArm.delete_largest_account?.delete_ms}ms`,
     );
