@@ -16,7 +16,6 @@ import type {
   SortStage,
   Store,
   Verbs,
-  VerbsDeps,
 } from '@olympus/memory-core';
 import type {
   Gate,
@@ -28,10 +27,9 @@ import type {
   StatusParts,
 } from '../contracts.ts';
 
-export interface UnsandboxedShellObservation {
-  readonly detected: boolean;
-  readonly detail: string;
-}
+/** Closed list of background parts the daemon starts after HTTP reads are live. */
+export const BACKGROUND_START_PARTS = ['queue'] as const;
+export type BackgroundStartPart = (typeof BACKGROUND_START_PARTS)[number];
 
 /** Structural contract for the single-writer OS folder hold (`@olympus/lifecycle` `holdDataFolder`). */
 export interface EngineDataFolderHold {
@@ -102,12 +100,6 @@ export interface EngineQueueConfig {
   readonly deps: EngineQueueExtraDeps;
 }
 
-/** Optional extra `VerbsDeps` fields beyond the engine-composed core dependencies. */
-export type EngineVerbsOptions = Omit<
-  VerbsDeps,
-  'store' | 'models' | 'limits' | 'connectorRegistry' | 'freshness' | 'nowMs'
->;
-
 /** Made parts handed to step 10 (`createExecutors` and `SignInDoor`, Amendments 43 & 44). */
 export interface EngineExecutorsDeps {
   readonly dataDir: string;
@@ -157,10 +149,7 @@ export interface EngineDependencies {
   readonly createSortStage: (deps: EngineSortStageDeps) => SortStage | Promise<SortStage>;
   readonly queue: EngineQueueConfig;
   readonly createVerbs: CreateVerbs;
-  readonly verbsOptions?: EngineVerbsOptions;
   readonly createExecutors: EngineCreateExecutors;
   readonly ingest: (deps: EnginePostGateDeps) => IngestHandler | Promise<IngestHandler>;
   readonly statusParts: (deps: EnginePostGateDeps) => StatusParts | Promise<StatusParts>;
-  readonly onBackgroundScope?: (scope: ReadScope) => void;
-  readonly inspectUnsandboxedShell?: () => Promise<UnsandboxedShellObservation>;
 }

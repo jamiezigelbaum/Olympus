@@ -15,8 +15,6 @@ import {
   type Queue,
   type QueueStageCounts,
   type ResolvedLimits,
-  type SurfaceTokenRecord,
-  type TurnFacts,
 } from '@olympus/memory-core';
 import {
   EngineApiError,
@@ -33,9 +31,9 @@ import type {
   ManageSetupOp,
   StatusResponse,
 } from './api-types.ts';
-import type { UnsandboxedShellObservation } from './deps.ts';
+import type { BackgroundStartPart } from './deps.ts';
 import { type PolicyStore, reconcileApprovedLimitRaises, writeFileAtomic } from './policy.ts';
-import { defaultInspectUnsandboxedShell, runEngineDoctor } from './service-files.ts';
+import { runEngineDoctor } from './service-files.ts';
 import type { TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
 
@@ -61,7 +59,7 @@ export interface SettingsExecutorDeps {
   readonly getHealth: () => HealthResponse;
   readonly getPort: () => number;
   readonly isStoreOpen: () => boolean;
-  readonly inspectUnsandboxedShell?: () => Promise<UnsandboxedShellObservation>;
+  readonly getFailedBackgroundParts: () => readonly BackgroundStartPart[];
   readonly requestRestart: () => Promise<void> | void;
 }
 
@@ -165,43 +163,18 @@ function prepareLimitsYamlUpdate(
 }
 
 export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): ManageExecutor {
-  const resolveGateCaller = async (caller: CallerContext): Promise<GateCaller> => {
+  const requireGateCaller = (caller: CallerContext): GateCaller => {
     const active = activeGateCaller.getStore();
-    if (active && active.token.id === caller.surface_token_id) return active;
-    const listed = await deps.tokens.list();
-    const token: SurfaceTokenRecord = listed.find((t) => t.id === caller.surface_token_id) ?? {
-      id: caller.surface_token_id,
-      surface: caller.surface,
-      label: caller.surface,
-      is_secure_model_agent: caller.is_secure_model_agent,
-      may_vouch_owner_turn: caller.sender_is_owner,
-      approval_channels: [],
-      created_at: 0,
-      revoked_at: null,
-    };
-    const turn: TurnFacts = {
-      session_id: caller.session_id,
-      ...(caller.turn_id !== undefined ? { turn_id: caller.turn_id } : {}),
-      session_kind: caller.session_kind,
-      sender_is_owner: caller.sender_is_owner,
-      ...(caller.scheduled_job !== undefined ? { scheduled_job: caller.scheduled_job } : {}),
-      supports_direct_send: caller.supports_direct_send,
-      approval_channel: caller.approval_channel,
-    };
-    return {
-      token,
-      turn,
-      unlock: {
-        unlocked: caller.session_kind === 'dashboard' && caller.sender_is_owner,
-        fresh_touch: false,
-      },
-    };
+    if (!active || active.token.id !== caller.surface_token_id) {
+      throw new EngineApiError('engine_unavailable', 'No active request caller');
+    }
+    return active;
   };
 
   const buildStatus = async (caller: CallerContext): Promise<StatusResponse> => {
     const health = deps.getHealth();
     const statusParts = deps.getStatusParts();
-    const gateCaller = await resolveGateCaller(caller);
+    const gateCaller = requireGateCaller(caller);
     const [sources, needs_you, spending, downloading_models, estimated_remaining_ms, qs] =
       await Promise.all([
         statusParts.sources(),
@@ -478,8 +451,8 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           pendingRestartLimits,
           savedLimitsError,
           journalClearOwedSince: qs.journal_clear_owed_since,
-          inspectUnsandboxedShell:
-            deps.inspectUnsandboxedShell ?? (() => defaultInspectUnsandboxedShell(deps.homeDir)),
+          failedBackgroundParts: deps.getFailedBackgroundParts(),
+          homeDir: deps.homeDir,
         });
         return { status: 'settled', outcome: { status: 'done', action: 'doctor', ...doc } };
       }

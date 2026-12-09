@@ -77,9 +77,14 @@ test('must-hold: limits.yaml change reaches store, queue, model router, and conn
         });
       }
       const listed = await captured.store!.listItems(createPrivateReadScope('limits-check'), {
-        limit: customCap + 5,
+        limit: customCap,
       });
       expect(listed.total_matching).toBe(`${customCap}+`);
+      await expect(
+        captured.store!.listItems(createPrivateReadScope('limits-check'), {
+          limit: customCap + 1,
+        }),
+      ).rejects.toThrow(/TOTAL_MATCHING_CAP/);
 
       // 2. Queue received the same merged limits object.
       expect(harness.capturedQueueDeps?.limits).toBe(merged);
