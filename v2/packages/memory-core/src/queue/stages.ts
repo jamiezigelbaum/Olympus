@@ -1,0 +1,289 @@
+// Derived queue stage runners: screen, judge, and embed
+// (Plan 3.2, 7, R9, P12, Amendments 2, 4, 5, 9).
+
+import { orderByParent } from '../connectors/ingest.ts';
+import type { ConnectorRegistryView } from '../connectors/registry.ts';
+import type { CredentialStore } from '../contracts/credential-store.ts';
+import type { Extractor } from '../contracts/extractor.ts';
+import {
+  isModelCallError,
+  type ModelRouter,
+  type ModelRunResult,
+} from '../contracts/model-provider.ts';
+import type { SortStage, SortStageItem } from '../contracts/sort-stage.ts';
+import type { ScopedItem, Store, UpsertChunkInput } from '../contracts/store.ts';
+import type { Limits } from '../limits.ts';
+import type { OwnedDir } from '../owned-dir.ts';
+import { LEVEL_SECRET, type ReadScope, type WorkStage } from '../types.ts';
+import { WorkerDiedError, type WorkerSupervisor } from './spawn.ts';
+import type { PreparedChunkDraft, WorkerEmbedItem } from './worker.ts';
+
+export interface StageContext {
+  readonly store: Store;
+  readonly models: ModelRouter;
+  readonly extractors: readonly Extractor[];
+  readonly sortStage: SortStage;
+  readonly connectorRegistry: ConnectorRegistryView;
+  readonly credentialStore: CredentialStore;
+  readonly limits: Limits;
+  readonly elevatedScope: ReadScope;
+  readonly activeIndexVersion?: string;
+  readonly dataDir?: string;
+  readonly extractWorkDir?: OwnedDir;
+  readonly nowMs: () => number;
+  readonly supervisor: WorkerSupervisor;
+  readonly signal: AbortSignal;
+  readonly trackedWrite: <T>(fn: () => Promise<T>) => Promise<T>;
+  readonly setStageInFlight: (stage: WorkStage, count: number) => void;
+  readonly recordFailure: (itemId: string, stage: WorkStage, err: unknown) => Promise<void>;
+  readonly onPreempted: () => void;
+}
+
+export async function loadPending(ctx: StageContext, stage: WorkStage): Promise<ScopedItem[]> {
+  const pending = await ctx.store.nextPendingWork(stage, {
+    limit: ctx.limits.JUDGE_BATCH_SIZE,
+    now_ms: ctx.nowMs(),
+  });
+  if (pending.length === 0) return [];
+  const items = await ctx.store.getItems(
+    ctx.elevatedScope,
+    pending.map((p) => p.item_id),
+  );
+  return orderByParent(
+    items,
+    (i) => i.id,
+    (i) => i.parent_item_id,
+  );
+}
+
+export async function handleStageErr(
+  ctx: StageContext,
+  stage: WorkStage,
+  ids: readonly string[],
+  err: unknown,
+): Promise<void> {
+  if (err instanceof WorkerDiedError) return;
+  if (isModelCallError(err) && err.kind === 'cancelled') {
+    ctx.onPreempted();
+    return;
+  }
+  if (!ctx.signal.aborted) {
+    for (const id of ids) await ctx.recordFailure(id, stage, err);
+  }
+}
+
+export async function withStageFlight(
+  ctx: StageContext,
+  stage: WorkStage,
+  count: number,
+  fn: () => Promise<void>,
+): Promise<boolean> {
+  ctx.setStageInFlight(stage, count);
+  try {
+    await fn();
+  } finally {
+    ctx.setStageInFlight(stage, 0);
+  }
+  return true;
+}
+
+export async function runScreenStage(ctx: StageContext): Promise<boolean> {
+  const pending = await ctx.store.nextPendingWork('screen', {
+    limit: ctx.limits.JUDGE_BATCH_SIZE,
+    now_ms: ctx.nowMs(),
+  });
+  if (pending.length === 0) return false;
+  return withStageFlight(ctx, 'screen', pending.length, async () => {
+    for (const work of pending) {
+      if (ctx.signal.aborted) break;
+      try {
+        await ctx.trackedWrite(() => ctx.store.rescreenItem(work.item_id));
+      } catch (err) {
+        await ctx.recordFailure(work.item_id, 'screen', err);
+      }
+    }
+  });
+}
+
+function toSortItem(item: ScopedItem): SortStageItem | null {
+  if (
+    item.status !== 'live' ||
+    item.tier === LEVEL_SECRET ||
+    item.tier_source !== 'pending' ||
+    item.body_text === null ||
+    item.body_hash === null
+  ) {
+    return null;
+  }
+  const meta = [
+    item.resolved_sender?.display_name && `sender: ${item.resolved_sender.display_name}`,
+    item.conversation_title && `conversation: ${item.conversation_title}`,
+    item.folder_names.length > 0 && `folders: ${item.folder_names.join(', ')}`,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  return {
+    item_id: item.id,
+    body_hash: item.body_hash,
+    title: item.title,
+    body_text: item.body_text,
+    source: item.source,
+    media_kind: item.media_kind,
+    ...(meta ? { metadata_summary: meta } : {}),
+  };
+}
+
+export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
+  const inputs = (await loadPending(ctx, 'judge'))
+    .map(toSortItem)
+    .filter((x): x is SortStageItem => x !== null);
+  if (inputs.length === 0) return false;
+  return withStageFlight(ctx, 'judge', inputs.length, async () => {
+    try {
+      const res = await ctx.supervisor.run<SortStageItem[], Awaited<ReturnType<SortStage['sort']>>>(
+        'judge',
+        inputs,
+        (batch) => ctx.sortStage.sort(batch, { signal: ctx.signal }),
+        ctx.signal,
+      );
+      const seen = new Set<string>();
+      for (const v of res.verdicts) {
+        seen.add(v.item_id);
+        await ctx.trackedWrite(() =>
+          ctx.store.recordJudgeVerdict({ ...v, judged_at: ctx.nowMs() }),
+        );
+      }
+      for (const u of res.undecided) {
+        seen.add(u.item_id);
+        await ctx.recordFailure(u.item_id, 'judge', new Error(`undecided:${u.kind}`));
+      }
+      for (const item of inputs) {
+        if (!seen.has(item.item_id)) {
+          await ctx.recordFailure(item.item_id, 'judge', new Error('undecided:missing'));
+        }
+      }
+    } catch (err) {
+      await handleStageErr(
+        ctx,
+        'judge',
+        inputs.map((i) => i.item_id),
+        err,
+      );
+    }
+  });
+}
+
+export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
+  const items: WorkerEmbedItem[] = (await loadPending(ctx, 'embed'))
+    .filter(
+      (i) =>
+        i.status === 'live' &&
+        i.tier !== LEVEL_SECRET &&
+        i.body_text !== null &&
+        i.body_hash !== null,
+    )
+    .map((i) => ({
+      item_id: i.id,
+      account_id: i.account_id,
+      conversation_id: i.conversation_id,
+      media_kind: i.media_kind,
+      body_text: i.body_text!,
+      body_hash: i.body_hash!,
+      timestamp_ms: i.authored_at ?? i.saved_at,
+    }));
+  if (items.length === 0) return false;
+  const version = ctx.activeIndexVersion ?? (await ctx.store.getActiveIndexVersion());
+  if (!version) return false;
+  return withStageFlight(ctx, 'embed', items.length, async () => {
+    try {
+      const out = await ctx.supervisor.run<
+        PreparedChunkDraft[],
+        {
+          readonly drafts: readonly PreparedChunkDraft[];
+          readonly modelRes: ModelRunResult<'embed'>;
+        }
+      >(
+        'embed',
+        {
+          items,
+          chunkTargetChars: ctx.limits.CHUNK_TARGET_CHARS,
+          chunkOverlapChars: ctx.limits.CHUNK_OVERLAP_CHARS,
+          chatStretchMaxMessages: ctx.limits.CHAT_STRETCH_MAX_MESSAGES,
+          chatStretchMaxGapMs: ctx.limits.CHAT_STRETCH_MAX_GAP_MS,
+        },
+        async (drafts) => ({
+          drafts,
+          modelRes: await ctx.models.run(
+            'embed',
+            {
+              items: drafts.map((d) => ({
+                id: d.embedId,
+                text: d.text,
+                task: 'document' as const,
+              })),
+            },
+            { signal: ctx.signal, priority: 'background' },
+          ),
+        }),
+        ctx.signal,
+      );
+      const vecs = new Map(out.modelRes.output.vectors.map((v) => [v.id, v]));
+      const groups = new Map<
+        string,
+        {
+          readonly hash: string;
+          readonly chunks: UpsertChunkInput[];
+          readonly members: Set<string>;
+        }
+      >();
+      for (const d of out.drafts) {
+        const vec = vecs.get(d.embedId);
+        if (!vec) continue;
+        const g = groups.get(d.anchorItemId) ?? {
+          hash: d.anchorBodyHash,
+          chunks: [],
+          members: new Set<string>(),
+        };
+        const buf = vec.vector.buffer;
+        g.chunks.push({
+          last_item_id: d.lastItemId,
+          chunk_index: d.chunkIndex,
+          start_char: d.startChar,
+          end_char: d.endChar,
+          text: d.text,
+          text_hash: d.textHash,
+          embedding: new Uint8Array(
+            buf.slice(vec.vector.byteOffset, vec.vector.byteOffset + vec.vector.byteLength),
+          ),
+          embedding_model: out.modelRes.model_short_name,
+          embedding_dim: vec.dim,
+          index_version: version,
+          members: d.members,
+        });
+        for (const m of d.members) g.members.add(m.item_id);
+        groups.set(d.anchorItemId, g);
+      }
+      for (const [anchorId, g] of groups) {
+        const res = await ctx.trackedWrite(() =>
+          ctx.store.replaceChunks({
+            item_id: anchorId,
+            expected_body_hash: g.hash,
+            chunks: g.chunks,
+          }),
+        );
+        if (res.applied) {
+          for (const id of g.members) {
+            await ctx.trackedWrite(() => ctx.store.clearWorkFailure(id, 'embed'));
+          }
+        }
+      }
+    } catch (err) {
+      await handleStageErr(
+        ctx,
+        'embed',
+        items.map((i) => i.item_id),
+        err,
+      );
+    }
+  });
+}
