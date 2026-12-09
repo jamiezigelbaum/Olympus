@@ -139,6 +139,12 @@ export interface NormalizedSenderFact {
 
 export interface NormalizedConversation {
   readonly external_id: string;
+  /**
+   * Other ids the provider itself gives this same conversation (L0 Amendment 18): a chat with
+   * two addresses, a group whose id changed. Stated by the provider, never guessed, never from
+   * a name. A connector lists them on every record that carries them and keeps no memory of them.
+   */
+  readonly alias_external_ids?: readonly string[];
   readonly parent_external_id?: string | null;
   readonly kind: ConversationKind;
   readonly title: string;

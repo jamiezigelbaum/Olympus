@@ -65,6 +65,7 @@ import {
   type ItemCard,
   type ItemFilter,
   type Limits,
+  type NormalizedConversation,
   type NormalizedSenderFact,
   type OpenStore,
   type Queue,
@@ -100,6 +101,7 @@ import {
   type StoreVectorQuery,
   type StoreVectorResult,
   type UpsertChunkInput,
+  type UpsertConversationInput,
   type UpsertItemInput,
   type UpsertOwnerRuleInput,
   type VerbCallOptions,
@@ -115,6 +117,7 @@ import {
   runSortStageConformance,
   runStoreExportsConformance,
   runVerbsConformance,
+  validateNormalizedBatch,
   verifyConnectorFollowsChangedLimit,
   type ConnectorTestHarness,
   type ExtractorFactoryOptions,
@@ -1000,6 +1003,48 @@ describe('L0 memory-core contracts, types, and limits', () => {
       { kind: 'remove', arg: 'spool/0001.jsonl' },
       { kind: 'run', arg: 'unlink' },
     ]);
+  });
+
+  test('Amendment 18 (1/2): conversation alias_external_ids contracts and batch validator', () => {
+    const normalized: NormalizedConversation = {
+      external_id: 'chat-phone@s.whatsapp.net',
+      alias_external_ids: ['chat-lid@lid'],
+      kind: 'dm',
+      title: 'Direct Chat',
+    };
+    const upsert: UpsertConversationInput = {
+      account_id: 'acct-1',
+      external_id: normalized.external_id,
+      alias_external_ids: normalized.alias_external_ids,
+      kind: 'dm',
+      title: normalized.title,
+    };
+    expect(upsert.alias_external_ids).toEqual(['chat-lid@lid']);
+    expect(validateNormalizedBatch({ conversations: [normalized], items: [] })).toBeNull();
+    expect(
+      validateNormalizedBatch({
+        conversations: [{ ...normalized, alias_external_ids: [] }],
+        items: [],
+      }),
+    ).toBeNull();
+    expect(
+      validateNormalizedBatch({
+        conversations: [{ ...normalized, alias_external_ids: [''] }],
+        items: [],
+      }),
+    ).not.toBeNull();
+    expect(
+      validateNormalizedBatch({
+        conversations: [{ ...normalized, alias_external_ids: ['a', 'a'] }],
+        items: [],
+      }),
+    ).not.toBeNull();
+    expect(
+      validateNormalizedBatch({
+        conversations: [{ ...normalized, alias_external_ids: [normalized.external_id] }],
+        items: [],
+      }),
+    ).not.toBeNull();
   });
 });
 

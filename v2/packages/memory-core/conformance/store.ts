@@ -15,6 +15,7 @@ import type {
 } from '../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../src/limits.ts';
 import { LEVEL_PRIVATE, LEVEL_SECURE } from '../src/types.ts';
+import { registerStoreAliasesConformance } from './store-aliases.ts';
 import { registerStoreAttachmentsConformance } from './store-attachments.ts';
 import { registerStoreEditsConformance } from './store-edits-reactions.ts';
 import { registerStoreFoldersConformance } from './store-folders.ts';
@@ -300,5 +301,6 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     registerStoreMembersConformance(shared);
     registerStoreWallsConformance(shared);
     registerStoreFoldersConformance(shared);
+    registerStoreAliasesConformance(shared);
   });
 }

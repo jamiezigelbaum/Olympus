@@ -23,6 +23,7 @@ export type {
 export {
   createScriptedConnectorContext,
   runConnectorConformance,
+  validateNormalizedBatch,
   verifyConnectorFollowsChangedLimit,
 } from './connector.ts';
 export type {

@@ -4,6 +4,7 @@
 import { describe, expect, test } from '../../../testkit.ts';
 import { checkLocalRelPath, localRelInside } from '../src/connectors/local-path.ts';
 import { DEFAULT_LIMITS, type LimitName, type Limits } from '../src/limits.ts';
+import { registerConnectorLocalAndAliasConformance } from './connector-local.ts';
 import type {
   AuthCompleteInput,
   Connector,
@@ -42,6 +43,35 @@ const LOCAL_CALL_EMIT_COUNTS = new WeakMap<ScriptedConnectorContextHandle, numbe
 
 function isFileUrl(url: string): boolean {
   return /^\s*file:/i.test(url);
+}
+
+/**
+ * Validates a NormalizedBatch before acceptance (L0 Amendment 18).
+ * Returns `null` when valid, or the refusal reason when invalid.
+ */
+export function validateNormalizedBatch(batch: NormalizedBatch): string | null {
+  if (batch.conversations !== undefined) {
+    for (const conv of batch.conversations) {
+      if (conv.alias_external_ids === undefined) continue;
+      if (!Array.isArray(conv.alias_external_ids)) {
+        return `conversation "${conv.external_id}" alias_external_ids must be a list of strings`;
+      }
+      const seen = new Set<string>();
+      for (const alias of conv.alias_external_ids) {
+        if (typeof alias !== 'string' || alias.trim().length === 0) {
+          return `conversation "${conv.external_id}" alias_external_ids must not contain empty or non-string entries`;
+        }
+        if (alias === conv.external_id) {
+          return `conversation "${conv.external_id}" alias_external_ids must not contain the conversation's own external_id`;
+        }
+        if (seen.has(alias)) {
+          return `conversation "${conv.external_id}" alias_external_ids must not contain duplicates ("${alias}")`;
+        }
+        seen.add(alias);
+      }
+    }
+  }
+  return null;
 }
 
 export interface ScriptedConnectorOptions {
@@ -208,6 +238,10 @@ export function createScriptedConnectorContext(
       return knownIds.has(externalId);
     },
     async emit(batch: NormalizedBatch): Promise<{ readonly accepted: number }> {
+      const validationError = validateNormalizedBatch(batch);
+      if (validationError !== null) {
+        throw new Error(validationError);
+      }
       emittedBatches.push(batch);
       if (batch.cursor !== undefined) {
         currentCursor = batch.cursor;
@@ -595,98 +629,6 @@ export function runConnectorConformance(
       await verifyConnectorFollowsChangedLimit(harness);
     });
 
-    test('A17: scripted local guards paths and hand-over removes; scripted http refuses file: addresses', async () => {
-      const { connector } = await makeConnector();
-      const handover = connector.descriptor.local?.handover ?? 'spool';
-      const spec: SourceLocalSpec = connector.descriptor.local ?? {
-        helper: 'synthetic-helper',
-        handover,
-      };
-
-      // 1. No handler on a local descriptor -> every call returns item_bad.
-      const bareHandle = createScriptedConnectorContext(connector.descriptor.sourceId, {
-        local: spec,
-      });
-      expect((await bareHandle.ctx.local!.list('')).outcome).toBe('item_bad');
-      expect((await bareHandle.ctx.local!.read(`${handover}/a.jsonl`)).outcome).toBe('item_bad');
-      expect((await bareHandle.ctx.local!.remove(`${handover}/a.jsonl`)).outcome).toBe('item_bad');
-      expect((await bareHandle.ctx.local!.run('pair')).outcome).toBe('item_bad');
-
-      // 2. Bad paths refused before the handler is called; empty string valid for list only.
-      let handlerCalls = 0;
-      const guardedHandle = createScriptedConnectorContext(connector.descriptor.sourceId, {
-        local: spec,
-        localHandler: {
-          list: () => {
-            handlerCalls += 1;
-            return { outcome: 'ok', entries: [] };
-          },
-          read: () => {
-            handlerCalls += 1;
-            return { outcome: 'ok', bytes: new Uint8Array(), modified_ms: 0 };
-          },
-          remove: () => {
-            handlerCalls += 1;
-            return { outcome: 'ok', removed: true };
-          },
-          run: () => {
-            handlerCalls += 1;
-            return { outcome: 'ok', exit_code: 0, output: '' };
-          },
-        },
-        httpHandler: () => {
-          handlerCalls += 1;
-          return { outcome: 'ok', status: 200, headers: {}, bodyText: '{}' };
-        },
-      });
-
-      const badPaths = [
-        '/abs',
-        '/',
-        'a/',
-        'a//b',
-        '.',
-        './a',
-        'a/.',
-        'a/./b',
-        '..',
-        '../a',
-        'a/..',
-        'a/../b',
-        'a\\b',
-        '\\a',
-        'a\0b',
-        '\0',
-      ];
-      for (const bad of badPaths) {
-        expect((await guardedHandle.ctx.local!.list(bad)).outcome).toBe('item_bad');
-        expect((await guardedHandle.ctx.local!.read(bad)).outcome).toBe('item_bad');
-        expect((await guardedHandle.ctx.local!.remove(bad)).outcome).toBe('item_bad');
-      }
-      expect((await guardedHandle.ctx.local!.read('')).outcome).toBe('item_bad');
-      expect((await guardedHandle.ctx.local!.remove('')).outcome).toBe('item_bad');
-
-      // 3. remove refuses handover itself, a file beside it, and <handover>x/a without calling handler.
-      expect((await guardedHandle.ctx.local!.remove(handover)).outcome).toBe('item_bad');
-      expect((await guardedHandle.ctx.local!.remove('beside.txt')).outcome).toBe('item_bad');
-      expect((await guardedHandle.ctx.local!.remove(`${handover}x/a`)).outcome).toBe('item_bad');
-
-      // 4. http refuses file: addresses without calling handler.
-      expect(
-        (await guardedHandle.ctx.http({ method: 'GET', url: 'file:///tmp/secret' })).outcome,
-      ).toBe('item_bad');
-      expect(
-        (await guardedHandle.ctx.http({ method: 'POST', url: 'FILE:///tmp/unlink' })).outcome,
-      ).toBe('item_bad');
-
-      expect(handlerCalls).toBe(0);
-
-      // 5. Valid empty string for list and valid file inside handover for remove invoke handler.
-      expect((await guardedHandle.ctx.local!.list('')).outcome).toBe('ok');
-      expect((await guardedHandle.ctx.local!.remove(`${handover}/batch-001.jsonl`)).outcome).toBe(
-        'ok',
-      );
-      expect(handlerCalls).toBe(2);
-    });
+    registerConnectorLocalAndAliasConformance(makeConnector);
   });
 }
