@@ -18,6 +18,7 @@ import {
   startEngineDaemon,
 } from '../src/engine/index.ts';
 import { createPolicyStore } from '../src/engine/policy.ts';
+import { turn } from './engine-wall-fixture.ts';
 import {
   allocateTestInstall,
   createFakeEngineHarness,
@@ -140,12 +141,14 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         expect(daemon.queue).not.toBeNull();
         expect(harness.capturedVerbsDeps?.freshness).toBe(daemon.queue ?? undefined);
 
-        // /v1/status reads content-free stage counts directly from Queue.status().
+        // Management status reports content-free stage counts from Queue.status().
         harness.queueStages.extract = { pending: 2, in_flight: 1, retrying: 0, parked: 0 };
         harness.queueStages.judge = { pending: 4, in_flight: 1, retrying: 1, parked: 0 };
         harness.queueStages.embed = { pending: 3, in_flight: 0, retrying: 0, parked: 0 };
-        const stRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.status}`, {
-          headers: { Authorization: `Bearer ${tok}` },
+        const stRes = await fetch(`${daemon.url}${ENGINE_V1_ROUTES.manage}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ operation: { action: 'status' }, turn }),
         });
         expect(stRes.status).toBe(200);
         const stJson = (await stRes.json()) as Extract<ManageResponse, { action: 'status' }>;

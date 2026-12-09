@@ -1,6 +1,7 @@
 // Must-hold class tests for Amendment 44 (GET /v1/sign-in/callback, POST /v1/sign-in/secret,
-// Host header enforcement) and Amendment 43 Gate.needsYou(caller) on /v1/status.
+// Host header enforcement) and Amendment 43 Gate.needsYou(caller) on management status.
 
+import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { request as httpRequest } from 'node:http';
 import { expect, test, withTempDir } from '../../../testkit.ts';
 import type { GateCaller, SignInCallbackInput, SignInDoor } from '../src/contracts.ts';
@@ -34,11 +35,13 @@ function sendRawHttp(opts: {
   readonly path: string;
   readonly hostHeader: string;
   readonly bearer?: string;
+  readonly cookie?: string;
   readonly body?: string;
 }): Promise<RawHttpResult> {
   return new Promise((resolve, reject) => {
     const headers: Record<string, string> = { Host: opts.hostHeader };
     if (opts.bearer) headers.Authorization = `Bearer ${opts.bearer}`;
+    if (opts.cookie) headers.Cookie = opts.cookie;
     if (opts.body !== undefined) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = String(Buffer.byteLength(opts.body));
@@ -121,15 +124,6 @@ test('must-hold: status reads needs_you from Gate.needsYou with the caller', asy
     });
     try {
       const cli = await daemon.tokens.issue({ surface: 'cli', label: 'cli' });
-      const statusRes = await endpoint(daemon.url, routes.status, cli.token);
-      expect(statusRes.status).toBe(200);
-      const statusBody = await json<Extract<ManageResponse, { action: 'status' }>>(statusRes);
-      expect(statusBody.data.needs_you).toEqual([expectedItem]);
-      expect(statusBody.data.summary_line).toContain('1');
-      expect(seenCallers).toHaveLength(1);
-      expect(seenCallers[0]!.token).toEqual(cli.record);
-      expect(seenCallers[0]!.turn?.session_kind).toBe('cli');
-
       const manageRes = await endpoint(daemon.url, routes.manage, cli.token, {
         operation: { action: 'status' },
         turn,
@@ -137,8 +131,10 @@ test('must-hold: status reads needs_you from Gate.needsYou with the caller', asy
       expect(manageRes.status).toBe(200);
       const manageBody = await json<Extract<ManageResponse, { action: 'status' }>>(manageRes);
       expect(manageBody.data.needs_you).toEqual([expectedItem]);
-      expect(seenCallers).toHaveLength(2);
-      expect(seenCallers[1]!.turn).toEqual(turn);
+      expect(manageBody.data.summary_line).toContain('1');
+      expect(seenCallers).toHaveLength(1);
+      expect(seenCallers[0]!.token).toEqual(cli.record);
+      expect(seenCallers[0]!.turn).toEqual(turn);
     } finally {
       await daemon.stop();
     }
@@ -157,8 +153,18 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
     let credentialWrites = 0;
     const credentials = createMemoryCredentialStore();
 
+    const cookieValue = 'fixture-callback-cookie';
     const signInDoor: SignInDoor = {
+      async openSignIn() {
+        return {
+          kind: 'redirect',
+          location: 'http://127.0.0.1/unused-provider',
+          cookie_value: cookieValue,
+          expires_at: Date.now() + DEFAULT_LIMITS.APPROVAL_EXPIRY_MS,
+        };
+      },
       async completeCallback(input) {
+        if (input.cookie !== cookieValue) throw new Error('Expected the sign-in cookie');
         callbackCalls.push(input);
         const mode = pendingStates.get(input.state);
         if (!mode) return 'refused';
@@ -187,6 +193,14 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
     });
 
     try {
+      const open = await fetch(`${daemon.url}${routes.signInOpen}?token=fixture`, {
+        redirect: 'manual',
+      });
+      expect(open.status).toBe(302);
+      const cookie = open.headers.getSetCookie()[0]?.split(';')[0];
+      expect(cookie).toBeDefined();
+      await open.text();
+      const callbackGet = (url: string) => fetch(url, { headers: { Cookie: cookie ?? '' } });
       const { logs } = await captureConsole(async () => {
         const sensitiveTokens = [
           'state-good-secret-1',
@@ -207,7 +221,7 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
         };
 
         // Baseline refused page: unknown state (no bearer required).
-        const unknownRes = await fetch(
+        const unknownRes = await callbackGet(
           `${daemon.url}${routes.signInCallback}?state=unknown-state-secret&code=code-secret-value-xyz`,
         );
         const refusedStatus = unknownRes.status;
@@ -221,7 +235,7 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
 
         // Missing state -> same fixed refused page, SignInDoor not called.
         const callsBeforeMissing = callbackCalls.length;
-        const missingRes = await fetch(
+        const missingRes = await callbackGet(
           `${daemon.url}${routes.signInCallback}?code=code-secret-value-xyz`,
         );
         expect(missingRes.status).toBe(refusedStatus);
@@ -230,7 +244,7 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
 
         // Extra query key -> same fixed refused page, SignInDoor not called, valid state NOT consumed!
         const callsBeforeExtra = callbackCalls.length;
-        const extraRes = await fetch(
+        const extraRes = await callbackGet(
           `${daemon.url}${routes.signInCallback}?state=state-good-secret-1&code=code-secret-value-xyz&extra=extra-param-secret-xyz`,
         );
         const extraBody = await extraRes.text();
@@ -242,7 +256,7 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
         expect(credentialWrites).toBe(0);
 
         // Duplicate query key -> same fixed refused page, SignInDoor not called.
-        const dupRes = await fetch(
+        const dupRes = await callbackGet(
           `${daemon.url}${routes.signInCallback}?state=state-good-secret-1&state=second&code=code-secret-value-xyz`,
         );
         expect(dupRes.status).toBe(refusedStatus);
@@ -261,6 +275,7 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
             method: 'GET',
             path: `${routes.signInCallback}?state=state-good-secret-1&code=code-secret-value-xyz`,
             hostHeader: badHost,
+            cookie,
           });
           expect(badHostRes.status).toBe(refusedStatus);
           expect(badHostRes.body).toBe(refusedBody);
@@ -271,7 +286,7 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
         }
 
         // Provider error on valid state -> same fixed refused page, error not echoed.
-        const errRes = await fetch(
+        const errRes = await callbackGet(
           `${daemon.url}${routes.signInCallback}?state=state-err-secret-2&error=provider-err-secret-xyz`,
         );
         const errBody = await errRes.text();
@@ -280,7 +295,7 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
         assertNoLeak(errBody, errRes.headers);
 
         // Throwing SignInDoor -> same fixed refused page, thrown message not echoed or logged.
-        const throwRes = await fetch(
+        const throwRes = await callbackGet(
           `${daemon.url}${routes.signInCallback}?state=state-throw-secret-3&code=code-secret-value-xyz`,
         );
         const throwBody = await throwRes.text();
@@ -289,7 +304,7 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
         assertNoLeak(throwBody, throwRes.headers);
 
         // Valid single-use state (still unconsumed!) -> 200 done page, no query echoed.
-        const goodRes = await fetch(
+        const goodRes = await callbackGet(
           `${daemon.url}${routes.signInCallback}?state=state-good-secret-1&code=code-secret-value-xyz`,
         );
         const goodBody = await goodRes.text();
@@ -301,7 +316,7 @@ test('must-hold: sign-in callback enforces state, query keys, Host, and fixed pa
         expect(credentialWrites).toBe(1);
 
         // Replaying the consumed state -> exact same refused page, no second exchange or write!
-        const replayRes = await fetch(
+        const replayRes = await callbackGet(
           `${daemon.url}${routes.signInCallback}?state=state-good-secret-1&code=code-secret-value-xyz`,
         );
         expect(replayRes.status).toBe(refusedStatus);
@@ -328,6 +343,9 @@ test('must-hold: POST /v1/sign-in/secret allows CLI or unlocked dashboard only a
     let failNextStore = false;
 
     const signInDoor: SignInDoor = {
+      async openSignIn() {
+        return { kind: 'refused' };
+      },
       async completeCallback() {
         return 'refused';
       },

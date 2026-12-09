@@ -1,3 +1,7 @@
+// must-hold: every frozen route enforces its bearer rule — daemon HTTP, all frozen routes.
+// must-hold: gate refusal touches only bearer and dashboard session checks — daemon HTTP, owner routes.
+// must-hold: no route reply carries a bearer key — daemon HTTP, frozen routes and management ops.
+
 import { readFile, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
@@ -28,10 +32,12 @@ type RouteName = keyof typeof routes;
 type Rule =
   | 'owner'
   | 'health'
+  | 'limits'
+  | 'dashboard-status'
   | 'push'
   | 'dashboard'
   | 'dashboard-or-cli'
-  | 'sign-in-callback'
+  | 'sign-in-page'
   | 'sign-in-secret';
 type Row = { rule: Rule; body?: unknown; result?: string; gate?: keyof Gate };
 
@@ -55,7 +61,8 @@ const rows: Record<RouteName, Row> = {
   },
   deliveryAck: { rule: 'owner', body: { status: 'sent' }, gate: 'acknowledgeDelivery' },
   ingest: { rule: 'push', body: pushBody },
-  status: { rule: 'owner', gate: 'manage' },
+  limits: { rule: 'limits' },
+  status: { rule: 'dashboard-status', gate: 'manage' },
   health: { rule: 'health' },
   unlockStatus: { rule: 'dashboard-or-cli' },
   unlockChallenge: { rule: 'dashboard', body: { purpose: 'register', origin } },
@@ -67,7 +74,8 @@ const rows: Record<RouteName, Row> = {
   unlockVerifyPhrase: { rule: 'dashboard', body: { purpose: 'setup', phrase } },
   unlockRedeemLink: { rule: 'dashboard', body: { token: 'missing-link' } },
   unlockRevoke: { rule: 'dashboard', body: {} },
-  signInCallback: { rule: 'sign-in-callback' },
+  signInOpen: { rule: 'sign-in-page' },
+  signInCallback: { rule: 'sign-in-page' },
   signInSecret: {
     rule: 'sign-in-secret',
     body: {
@@ -179,11 +187,11 @@ test('must-hold: every frozen route enforces its bearer rule', async () => {
               differences.push(`${prefix}: reached a handler dependency`);
             continue;
           }
-          if (row.rule === 'sign-in-callback') {
+          if (row.rule === 'sign-in-page') {
             const html = await response.text();
             const isHtml = (response.headers.get('content-type') ?? '').includes('text/html');
             if (response.status !== 400 || !isHtml || !html.includes('Sign-in not completed')) {
-              differences.push(`${prefix}: expected fixed refused callback page`);
+              differences.push(`${prefix}: expected fixed refused sign-in page`);
             }
             if (gateCalls.length || pushes.length) {
               differences.push(`${prefix}: reached a handler dependency`);
@@ -193,6 +201,9 @@ test('must-hold: every frozen route enforces its bearer rule', async () => {
           let expected = 'forbidden';
           if (kind === 'invalid') expected = 'unauthorized';
           if (row.rule === 'owner' && kind === 'surface') expected = 'rate_limited';
+          if (row.rule === 'limits' && kind === 'surface') expected = 'ok';
+          if (row.rule === 'dashboard-status' && label === 'dashboard')
+            expected = 'unlock_required';
           if (row.rule === 'push' && kind === 'push') expected = 'ok';
           if (row.rule === 'dashboard' && label === 'dashboard') expected = row.result ?? 'ok';
           if (row.rule === 'dashboard-or-cli' && ['dashboard', 'cli'].includes(label))
@@ -265,8 +276,9 @@ test('must-hold: gate refusal touches only bearer and dashboard session checks',
       const differences: string[] = [];
       for (const name of routeNames) {
         const row: Row = rows[name];
-        if (row.rule !== 'owner') continue;
-        for (const token of [cli, dashboard]) {
+        if (row.rule !== 'owner' && row.rule !== 'dashboard-status') continue;
+        const tokens = row.rule === 'dashboard-status' ? [dashboard] : [cli, dashboard];
+        for (const token of tokens) {
           const session = token === dashboard ? cookie : undefined;
           const unlockPath = join(dir, 'unlock.json');
           const before = await readFile(unlockPath, 'utf8');

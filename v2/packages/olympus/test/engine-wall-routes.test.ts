@@ -12,6 +12,7 @@ import {
   ENGINE_V1_ROUTES as routes,
   type ApiErrorResponse,
   type HealthResponse,
+  type StatusResponse,
   type ApprovalRecord,
 } from '../src/engine/api-types.ts';
 import { extractSessionCookie } from './engine-test-helpers.ts';
@@ -39,6 +40,24 @@ const approval = {
   expires_at: DEFAULT_LIMITS.APPROVAL_EXPIRY_MS,
   decided_at: null,
 } satisfies ApprovalRecord;
+
+const status = {
+  engine_version: 'fixture',
+  uptime_ms: 0,
+  summary_line: 'Gate status marker',
+  sources: [],
+  needs_you: [],
+  in_progress: {
+    extracting: 0,
+    judging: 0,
+    embedding: 0,
+    downloading_models: 0,
+    estimated_remaining_ms: null,
+  },
+  spending: [],
+  models: [],
+  limits: [],
+} satisfies StatusResponse;
 
 const ownerRows = {
   verbList: [
@@ -85,7 +104,7 @@ const ownerRows = {
       summary: 'Gate marker',
     },
   ],
-  status: [undefined, 'manage', { status: 'done', action: 'undo', summary: 'Gate marker' }],
+  status: [undefined, 'manage', status],
   approvals: [undefined, 'listApprovals', { approvals: [approval] }],
   approvalById: [undefined, 'getApproval', { approval }],
   approvalDecide: [{ decision: 'deny', channel: 'openclaw' }, 'decideApproval', { approval }],
@@ -121,7 +140,13 @@ test('must-hold: every frozen route resolves and unknown routes are not_found', 
       async (engine) => {
         const known = { ...ownerRows, ...otherRows };
         // Post-Amendment 11 routes are covered in their own suites and the full route grid.
-        const postA11 = new Set(['approvalCheck', 'signInCallback', 'signInSecret']);
+        const postA11 = new Set([
+          'approvalCheck',
+          'limits',
+          'signInOpen',
+          'signInCallback',
+          'signInSecret',
+        ]);
         const amendment11Routes = Object.keys(routes).filter((name) => !postA11.has(name));
         expect(Object.keys(known).sort()).toEqual(amendment11Routes.sort());
         const dashboard = await engine.tokens.issue({
@@ -223,7 +248,10 @@ test('must-hold: bearer token rules cover every route and surface', async () => 
         ];
         const routesToTry = {
           ...Object.fromEntries(
-            Object.entries(ownerRows).map(([row, [body]]) => [row, [body, 'surface']]),
+            Object.entries(ownerRows).map(([row, [body]]) => [
+              row,
+              [body, row === 'status' ? 'dashboard_status' : 'surface'],
+            ]),
           ),
           ...otherRows,
         } as Record<keyof typeof routes, readonly [unknown, string]>;
@@ -268,6 +296,10 @@ test('must-hold: bearer token rules cover every route and surface', async () => 
                 mismatches.push(
                   `${name}/${kind}: expected unauthorized, got HTTP ${response.status}`,
                 );
+              }
+            } else if (rule === 'dashboard_status' && kind === 'dashboard') {
+              if (data.error?.code !== 'unlock_required') {
+                mismatches.push(`${name}/${kind}: expected dashboard unlock`);
               }
             } else if (!allowed) {
               if (data.error?.code !== 'forbidden') {
@@ -316,7 +348,9 @@ test('must-hold: owner routes return one gate decision with the original caller 
   }
   gate.manage = async (caller, operation, callId) => {
     calls.push({ method: 'manage', caller, args: [operation, callId] });
-    return operation.action === 'status' ? ownerRows.status[2] : ownerRows.manage[2];
+    return operation.action === 'status'
+      ? { status: 'done', action: 'status', summary: 'Gate marker', data: status }
+      : ownerRows.manage[2];
   };
   await withTempDir('engine-gate-caller-', async (dir) => {
     await inFixture(
@@ -343,6 +377,7 @@ test('must-hold: owner routes return one gate decision with the original caller 
             [cli, undefined],
             [relay, undefined],
           ] as const) {
+            if (name === 'status' && !session) continue;
             const before = calls.length;
             const response = await endpoint(
               engine.url,
@@ -397,7 +432,10 @@ test('must-hold: a refusing gate prevents owner status reads', async () => {
       dir,
       async (engine) => {
         const { token } = await engine.tokens.issue({ surface: 'cli', label: 'fixture CLI' });
-        const response = await endpoint(engine.url, routes.status, token);
+        const response = await endpoint(engine.url, routes.manage, token, {
+          operation: { action: 'status' },
+          turn,
+        });
         expect(reads).toEqual([]);
         expect(await errorCode(response)).toBe('forbidden');
       },

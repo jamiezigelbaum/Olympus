@@ -121,6 +121,7 @@ export async function startSecondStep(
   const install = options.install ?? (await allocateTestInstall(dataDir));
   return startEngineDaemon({
     ...install,
+    dashboardBaseUrl: `http://localhost:${install.port}`,
     holdDataFolder: options.holdDataFolder ?? createMemoryFolderHolder(),
     allowedOrigins: [origin],
     passkeyVerifier: createTestWebAuthnVerifier(),

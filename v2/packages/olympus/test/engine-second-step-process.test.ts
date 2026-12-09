@@ -93,12 +93,15 @@ test('must-hold: every acknowledged holder change survives SIGKILL', async () =>
           limit_value: limitValue,
         }),
       );
-      const status = await json<ManageResponse>(await endpoint(url, routes.status, cli));
+      const status = await json<ManageResponse>(await manage({ action: 'status' }));
       if (status.status !== 'done' || status.action !== 'status')
         throw new Error('Expected status data');
       expect(status.data.limits.find(({ name }) => name === limitName)?.value).toBe(limitValue);
 
-      const beforeRevoke = await endpoint(url, routes.status, agent);
+      const beforeRevoke = await endpoint(url, routes.manage, agent, {
+        operation: { action: 'status' },
+        turn,
+      });
       expect(beforeRevoke.ok).toBe(true);
       await beforeRevoke.text();
       const revokeReply = await json<ApiErrorResponse>(
@@ -112,7 +115,10 @@ test('must-hold: every acknowledged holder change survives SIGKILL', async () =>
         'Action "setup" requires a valid op (connect_source, disconnect_source, sync_now, ' +
           'open_dashboard_link, set_limit, set_policy, continue_spending_cap)',
       );
-      const stillActive = await endpoint(url, routes.status, agent);
+      const stillActive = await endpoint(url, routes.manage, agent, {
+        operation: { action: 'status' },
+        turn,
+      });
       expect(stillActive.ok).toBe(true);
       await stillActive.text();
 

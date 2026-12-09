@@ -59,7 +59,7 @@ import { ENGINE_DEFAULT_HOST, resolveInstall } from '../src/install-defaults.ts'
 
 export async function allocateTestInstall(
   dataDir: string,
-): Promise<ReturnType<typeof resolveInstall>> {
+): Promise<ReturnType<typeof resolveInstall> & { dashboardBaseUrl: string }> {
   const port = await new Promise<number>((resolve, reject) => {
     const probe = createServer();
     probe.once('error', reject);
@@ -74,7 +74,8 @@ export async function allocateTestInstall(
       });
     });
   });
-  return resolveInstall({ dataDir, port }, { platform: 'darwin', home: dataDir, env: {} });
+  const install = resolveInstall({ dataDir, port }, { platform: 'darwin', home: dataDir, env: {} });
+  return { ...install, dashboardBaseUrl: `http://localhost:${port}` };
 }
 
 export function createMemoryFolderHolder(): HoldDataFolder {
@@ -588,7 +589,7 @@ export function createFakeEngineHarness(opts: {
       return { verdicts: [], undecided: [] };
     },
   };
-  const queueExtra: EngineQueueExtraDeps = {
+  const queueExtra: EngineQueueExtraDeps & { sortStage: SortStage } = {
     dataDir: opts.dataDir,
     installBinDir: join(opts.dataDir, 'bin'),
     extractors: () => [],
@@ -621,6 +622,9 @@ export function createFakeEngineHarness(opts: {
   };
 
   const defaultSignInDoor: SignInDoor = opts.signInDoor ?? {
+    async openSignIn() {
+      return { kind: 'refused' };
+    },
     async completeCallback() {
       return 'refused';
     },
@@ -629,7 +633,7 @@ export function createFakeEngineHarness(opts: {
     },
   };
 
-  (harness as { deps: HarnessDependencies }).deps = {
+  const assembled = {
     credentials: () => credentials,
     async openStore(limits) {
       const store = await openFixtureStore(opts.dataDir, limits);
@@ -647,6 +651,7 @@ export function createFakeEngineHarness(opts: {
     gate: gateModule,
     createVerbs,
     createExecutors: () => ({ executors: [], signInDoor: defaultSignInDoor }),
+    createSortStage: () => sortStage,
     queue: { createQueue, deps: queueExtra },
     ingest: () => ingest,
     statusParts: () => statusParts,
@@ -656,7 +661,8 @@ export function createFakeEngineHarness(opts: {
         ? 'Agent harness shares OS account with engine (cannot inspect external sandbox flags).'
         : 'No agent harness seen on OS account (cannot inspect external processes).',
     }),
-  };
+  } satisfies HarnessDependencies & { createSortStage: () => SortStage };
+  (harness as { deps: HarnessDependencies }).deps = assembled;
 
   return harness;
 }

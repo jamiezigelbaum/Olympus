@@ -127,6 +127,7 @@ async function startupFixture(dataDir: string, fault?: Stage) {
     },
     connectorRegistry: createConnectorRegistry([]),
     gate,
+    createSortStage: () => ({ sort: unexpectedUse }),
     queue: {
       deps: {
         dataDir,
@@ -146,6 +147,7 @@ async function startupFixture(dataDir: string, fault?: Stage) {
           },
           requestFreshness: unexpectedUse,
           status: unexpectedUse,
+          withConnector: unexpectedUse,
         };
       },
     },
@@ -159,10 +161,17 @@ async function startupFixture(dataDir: string, fault?: Stage) {
         resolveNames: unexpectedUse,
       };
     },
-    createExecutors(): readonly ManageExecutor[] {
+    createExecutors() {
       record('executors');
       externalExecutor = { handles: () => false, execute: unexpectedUse };
-      return [externalExecutor];
+      return {
+        executors: [externalExecutor],
+        signInDoor: {
+          openSignIn: unexpectedUse,
+          completeCallback: unexpectedUse,
+          storeSecret: unexpectedUse,
+        },
+      };
     },
     ingest(): IngestHandler {
       record('ingest');
@@ -183,6 +192,7 @@ async function startupFixture(dataDir: string, fault?: Stage) {
     dataDir,
     host: install.host,
     port: install.port,
+    dashboardBaseUrl: install.dashboardBaseUrl,
     holdDataFolder: createMemoryFolderHolder(),
     // Amendment 43 makes these dependencies factories. Run that input on the old daemon too.
     deps: deps as unknown as EngineDaemonConfig['deps'],

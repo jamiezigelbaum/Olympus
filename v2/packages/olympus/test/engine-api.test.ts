@@ -472,9 +472,14 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         expect(daemon.getLimits().values.LIST_DEFAULT_LIMIT).toBe(25);
         expect(daemon.getLimits().unapprovedRaises).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
 
-        // /v1/status shows unapproved_limit_raises (Wall 1: returned through Gate.manage).
+        // Management status shows unapproved_limit_raises through Gate.manage.
         const st = (await (
-          await getJson(daemon.url, ENGINE_V1_ROUTES.status, dashTok.token)
+          await postJson(
+            daemon.url,
+            ENGINE_V1_ROUTES.manage,
+            { operation: { action: 'status' }, turn: ownerTurn() },
+            dashTok.token,
+          )
         ).json()) as Extract<ManageResponse, { action: 'status' }>;
         expect(st.data.unapproved_limit_raises).toEqual(['PRIVATE_MODEL_ANSWER_FLOW_CHARS']);
 
@@ -559,9 +564,10 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         expect(daemon2.getLimits().unapprovedRaises).toHaveLength(0);
         const statusData: StatusResponse = (
           (await (
-            await getJson(
+            await postJson(
               daemon2.url,
-              ENGINE_V1_ROUTES.status,
+              ENGINE_V1_ROUTES.manage,
+              { operation: { action: 'status' }, turn: ownerTurn() },
               (
                 await daemon2.tokens.issue({ surface: 'cli', label: 'CLI' })
               ).token,
