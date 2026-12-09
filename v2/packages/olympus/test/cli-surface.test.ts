@@ -1,11 +1,12 @@
 // L5b tests: CLI SurfaceClient conformance, R36 single wait, Amendment 22 defaults,
-// single-gate privacy enforcement (with deliberate-break receipt), Amendment 8 & 9, engine down.
+// CLI Secure withholding, Amendment 8 & 9, engine down.
 import { execFile, spawn } from 'node:child_process';
 import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { runSurfaceClientConformance } from '../../memory-core/conformance/surface-client.ts';
 import { ENGINE_V1_ROUTES } from '../src/engine/api-types.ts';
@@ -39,6 +40,57 @@ runSurfaceClientConformance(
   () => createCliSurfaceClient({ baseUrl: sharedEngine.url, token: 'oly_test_cli_token' }),
   'L5b CLI SurfaceClient',
 );
+
+test('must-hold: spawned CLI withholds Secure text in plain and JSON output', async () => {
+  await withTempDir('olympus-cli-secure-', async (dir) => {
+    const token = 'oly_test_cli_token';
+    const tokenPath = surfaceTokenPath(dir, 'cli');
+    await mkdir(join(dir, 'tokens'));
+    await writeFile(tokenPath, token);
+    const engine = await startFakeEngine({
+      tokens: { [token]: { surface: 'cli' } },
+      includeSecure: true,
+      unsafeLeakSecureToCli: true,
+    });
+    try {
+      const entry = fileURLToPath(new URL('../src/surfaces/cli/main.ts', import.meta.url));
+      const run = promisify(execFile);
+      const commands = [
+        ['read', 'item-sec-1'],
+        ['search', 'quarterly'],
+        ['list'],
+        ['answer', 'What is the quarterly plan?'],
+      ];
+      const problems: string[] = [];
+      for (const command of commands) {
+        for (const format of ['plain', 'json']) {
+          const flags = format === 'json' ? ['--json'] : [];
+          const { stdout, stderr } = await run(process.execPath, [entry, ...command, ...flags], {
+            cwd: dir,
+            env: { HOME: dir, OLYMPUS_DATA_DIR: dir, OLYMPUS_PORT: String(engine.port) },
+          });
+          if (format === 'json') {
+            JSON.parse(stdout);
+          }
+          const label = `${command[0]} (${format})`;
+          if (stdout.includes(SECURE_CANARY) || stderr.includes(SECURE_CANARY)) {
+            problems.push(`${label}: printed Secure text`);
+          }
+          if (
+            !stdout.includes(
+              'Secure, needs your approval. Approval from the command line arrives with the dashboard.',
+            )
+          ) {
+            problems.push(`${label}: missing Secure approval message`);
+          }
+        }
+      }
+      expect(problems).toEqual([]);
+    } finally {
+      await engine.close();
+    }
+  });
+});
 
 async function pickFreePort(): Promise<number> {
   const srv = createServer();
@@ -215,7 +267,7 @@ describe('L5b command line (`olympus`)', () => {
     });
   });
 
-  test('engine gate enforces CLI Milestone 1 Secure withholding (plain + --json) with Plan §14 deliberate-break proof', async () => {
+  test('engine gate enforces CLI Milestone 1 Secure withholding (plain + --json)', async () => {
     const scenarios: Array<{ readMode: 'normal' | 'messages'; mode: 'send_it' | 'ask_me_first' }> =
       [
         { readMode: 'normal', mode: 'send_it' },
@@ -255,24 +307,6 @@ describe('L5b command line (`olympus`)', () => {
       } finally {
         await engine.close();
       }
-    }
-
-    // Plan §14 deliberate-break receipt: if the engine gate is broken and leaks Secure text,
-    // CLI does NOT mask it via after-the-fact scrubbing — the canary assertion catches the leak!
-    const brokenGate = await startFakeEngine({
-      includeSecure: true,
-      mode: 'send_it',
-      unsafeLeakSecureToCli: true,
-    });
-    try {
-      const client = createCliSurfaceClient({
-        baseUrl: brokenGate.url,
-        token: 'oly_test_cli_token',
-      });
-      const leaked = await runCli(['read', 'item-sec-1', '--json'], { client });
-      expect(leaked.stdout).toContain(SECURE_CANARY);
-    } finally {
-      await brokenGate.close();
     }
   });
 

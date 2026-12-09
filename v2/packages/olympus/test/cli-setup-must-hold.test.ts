@@ -128,3 +128,28 @@ test('must-hold: the CLI refuses setup without an installer and writes nothing',
     );
   });
 });
+
+test('must-hold: CLI setup names the program missing from PATH and writes nothing', async () => {
+  await withTempDir('olympus-cli-setup-empty-path-', async (home) => {
+    const dataDir = join(home, 'data');
+    const provisioner: CliSetupProvisioner = {
+      renderServiceFile(facts) {
+        expect(facts.homeDir).toBe(home);
+        return { path: join(home, 'service', 'olympus.plist'), content: 'Synthetic service' };
+      },
+      async issueCliToken() {
+        throw new Error('Setup must stop before issuing a token');
+      },
+    };
+
+    const result = await runCli(['setup', '--data-dir', dataDir], {
+      installFacts: { platform: 'darwin', home, env: { PATH: '' } },
+      setupProvisioner: provisioner,
+    });
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(/\blaunchctl\b.*\bPATH\b/);
+    expect(await readdir(home)).toEqual([]);
+  });
+});
