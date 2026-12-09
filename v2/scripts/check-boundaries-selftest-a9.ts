@@ -49,7 +49,7 @@ export function runAmendment9SelfTests(helpers: SelfTestHelpers): boolean {
   );
   writeFixture(
     passDir,
-    'packages/olympus/src/engine/boot.ts',
+    'packages/olympus/src/engine/main.ts',
     [
       "import { openStore } from '@olympus/memory-core/store';",
       'export const boot = openStore;',
