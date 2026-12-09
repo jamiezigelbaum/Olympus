@@ -4,12 +4,20 @@
 import type { SecretScreen } from '../contracts/secret-screen.ts';
 import type {
   ImportSettledItemInput,
+  ItemOriginal,
   RecordExtractResultInput,
   UpsertItemInput,
 } from '../contracts/store.ts';
-import { LEVEL_SECRET, LEVEL_SECURE, type Item, type Level, type TierSource } from '../types.ts';
+import {
+  LEVEL_SECRET,
+  LEVEL_SECURE,
+  type Item,
+  type ItemStatus,
+  type Level,
+  type TierSource,
+} from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { parseJsonObject } from './helpers.ts';
+import { parseJsonObject, serializeItemOriginal } from './helpers.ts';
 import {
   queryItemDescendants,
   recomputeItems,
@@ -23,7 +31,22 @@ export type DbItemRow = Omit<Item, 'is_from_me' | 'saved_at_estimated' | 'extrac
   readonly is_from_me: number;
   readonly saved_at_estimated: number;
   readonly extract_partial: number;
+  readonly original?: string | null;
 };
+
+export function resolveNextOriginalJson(params: {
+  readonly kind: 'upsert' | 'extract' | 'import_settled';
+  readonly status: ItemStatus;
+  readonly tier: Level;
+  readonly inputOriginal: ItemOriginal | null | undefined;
+  readonly existingOriginal: string | null | undefined;
+}): string | null {
+  if (params.status !== 'live' || params.tier === LEVEL_SECRET) return null;
+  if (params.kind === 'extract') return params.existingOriginal ?? null;
+  if (params.inputOriginal === null) return null;
+  if (params.inputOriginal !== undefined) return serializeItemOriginal(params.inputOriginal);
+  return params.existingOriginal ?? null;
+}
 
 export interface ParentRow {
   readonly id: string;

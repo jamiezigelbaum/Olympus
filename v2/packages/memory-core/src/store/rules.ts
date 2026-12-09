@@ -15,6 +15,7 @@ import {
 import { purgeDerivedForItems } from './chunks.ts';
 import type { SqliteDatabase, SqlParam } from './driver.ts';
 import { placeholders } from './filters.ts';
+import { hasOriginalsTable } from './helpers.ts';
 import {
   loadRuleLookup,
   resolveEffectiveTierForItem,
@@ -192,12 +193,15 @@ function recomputeByWhere(
       ? loadLinkMap(db, 'item_people', 'person_id', baseWhere, whereParams)
       : null;
 
+  const origCol = hasOriginalsTable(db)
+    ? `, original = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE original END`
+    : '';
   const upd = db.prepare(
     `UPDATE items SET tier = ?, tier_source = ?,
        body_text = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE body_text END,
        title = CASE WHEN ? = ${LEVEL_SECRET} THEN NULL ELSE title END,
        metadata_json = CASE WHEN ? = ${LEVEL_SECRET} THEN '{}' ELSE metadata_json END,
-       tier_model = ?, judge_version = ?, judged_hash = ?, judged_at = ?, updated_at = ?
+       tier_model = ?, judge_version = ?, judged_hash = ?, judged_at = ?, updated_at = ?${origCol}
      WHERE id = ?`,
     'rule_rec_upd',
   );
@@ -217,7 +221,7 @@ function recomputeByWhere(
       personIds: peopleByItem?.get(r.id) ?? [],
     });
     if (r.tier !== next.tier || r.tier_source !== next.tierSource) {
-      upd.run(
+      const args: SqlParam[] = [
         next.tier,
         next.tierSource,
         next.tier,
@@ -228,8 +232,10 @@ function recomputeByWhere(
         next.judgedHash,
         next.judgedAt,
         now,
-        r.id,
-      );
+      ];
+      if (origCol) args.push(next.tier);
+      args.push(r.id);
+      upd.run(...args);
       if (next.tier === LEVEL_SECRET) secretIds.push(r.id);
       affected += 1;
     }
@@ -277,6 +283,16 @@ export function recomputeItems(
     now,
     vectorOps,
   );
+}
+
+export function recomputeConversationSubtree(
+  db: SqliteDatabase,
+  conversationId: string,
+  now: number,
+  vectorOps: VectorOps,
+): number {
+  const sel = targetSelector('conversation', conversationId);
+  return recomputeByWhere(db, sel.sql, sel.params, now, vectorOps);
 }
 
 export function applyUpsertOwnerRule(

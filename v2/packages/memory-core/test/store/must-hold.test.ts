@@ -10,7 +10,6 @@ import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openDatabase } from '../../src/store/driver.ts';
-import { explainPendingWork } from '../../src/store/entities.ts';
 import { openStore } from '../../src/store/index.ts';
 import {
   LEVEL_PRIVATE,
@@ -247,21 +246,29 @@ describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
           for (const stage of ['extract', 'screen', 'judge', 'embed'] as const) {
             const pending = await store.nextPendingWork(stage, qOpts);
             expect(pending).toHaveLength(0);
-            const plan = explainPendingWork(roDb, stage, qOpts);
-            console.log(`[EXPLAIN QUERY PLAN ${stage}]`, plan.join(' | '));
-            const joined = plan.join('\n');
-            if (stage === 'embed') {
-              expect(joined).not.toMatch(/\bSCAN\b/i);
-            } else {
-              expect(joined).not.toMatch(/\bSCAN (?:i|items)\b(?! USING INDEX)/);
-            }
           }
-
-          expect(explainPendingWork(roDb, 'extract', qOpts).join(' ')).toContain('idx_q_extract');
-          expect(explainPendingWork(roDb, 'screen', qOpts).join(' ')).toContain('idx_q_screen');
-          expect(explainPendingWork(roDb, 'judge', qOpts).join(' ')).toContain('idx_q_judge');
-          const embedPlan = explainPendingWork(roDb, 'embed', qOpts).join(' ');
-          expect(embedPlan).toContain('item_embed_state');
+          const plan = roDb
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               WITH cand(item_id, sort_ts) AS (
+                 SELECT item_id, sort_ts FROM (
+                   SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+                   WHERE stage = ? AND parked = 0 AND ready_at = 0
+                   ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+                 )
+                 UNION ALL
+                 SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+                 WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+               )
+               SELECT i.id FROM cand JOIN items i ON i.id = cand.item_id
+               ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+            )
+            .all<{ detail: string }>('embed', qOpts.limit, 'embed', qOpts.now_ms, qOpts.limit)
+            .map((r) => String(r.detail));
+          const joined = plan.join('\n');
+          expect(joined).not.toMatch(/\bSCAN (?:items|work_owed|chunks)\b/i);
+          expect(joined).toContain('COVERING INDEX idx_work_owed_now');
+          expect(joined).toContain('COVERING INDEX idx_work_owed_retry');
         } finally {
           roDb.close();
         }

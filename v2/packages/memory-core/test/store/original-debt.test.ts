@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { lstat, mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -265,6 +265,25 @@ function registerTests() {
       await writeFile(fixture.path, 'replacement original');
       assert.deepEqual(await store.settleJournal(), paid);
       assert.equal(await readFile(fixture.path, 'utf8'), 'replacement original');
+      await assertUnrelatedFilesRemain(fixture);
+    }));
+
+  test('original debt: a symbolic link at an original path stays owed and leaves its target untouched', () =>
+    withWriter(async (dir, store) => {
+      const fixture = await setup(store, dir, 'symlink target untouched');
+      const target = join(dir, 'symlink-target.txt');
+      const targetBytes = 'TARGET_MUST_STAY_UNTOUCHED';
+      await writeFile(target, targetBytes);
+      await unlink(fixture.path);
+      await symlink(target, fixture.path);
+
+      await store.upsertItem({ ...fixture.input, original: null });
+
+      const settled = await store.settleJournal();
+      assert.equal(settled.originals_owed, 1);
+      assert.equal(typeof settled.clear_owed_since, 'number');
+      assert.ok((await lstat(fixture.path)).isSymbolicLink());
+      assert.equal(await readFile(target, 'utf8'), targetBytes);
       await assertUnrelatedFilesRemain(fixture);
     }));
 
