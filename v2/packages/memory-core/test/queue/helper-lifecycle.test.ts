@@ -2,7 +2,6 @@ import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { expect, test } from '../../../../testkit.ts';
 import { accountHelperFolder, accountOriginalPath } from '../../src/account-files.ts';
-import { createConnectorContext } from '../../src/connectors/context.ts';
 import { createBuiltinHelperTable } from '../../src/connectors/helpers.ts';
 import { createConnectorRegistry } from '../../src/connectors/registry.ts';
 import type { Extractor } from '../../src/contracts/extractor.ts';
@@ -203,17 +202,24 @@ test('10(c): crash between commit and original move is repaired by re-emitting t
     const destPath = accountOriginalPath(dataDir, account.id, committed.item_id);
     await expect(lstat(destPath)).rejects.toThrow('ENOENT');
 
-    // Re-emitting the same batch moves the file from handover to accountOriginalPath.
-    const ctx = createConnectorContext({
-      store,
-      account,
-      descriptor: { ...descriptor, local: localSpec },
-      credentialStore: queueDeps(store).credentialStore,
-      limits,
-      signal: new AbortController().signal,
+    const connector = scriptedConnector(
+      async (ctx) => {
+        const { accepted } = await ctx.emit({ items: [localItem] });
+        return { outcome: 'ok', items_emitted: accepted };
+      },
+      { ...descriptor, local: localSpec },
+    );
+    const queue = createQueue({
+      ...queueDeps(store, [connector]),
       dataDir,
+      helpers: { [localSpec.helper]: { program: process.execPath, actions: {} } },
     });
-    await ctx.emit({ items: [localItem] });
+    try {
+      const report = await queue.requestFreshness({ source }, { force: true });
+      expect(report.sources.map(({ outcome }) => outcome)).toEqual(['synced']);
+    } finally {
+      await queue.stop();
+    }
 
     await expect(lstat(join(handoverDir, 'photo.txt'))).rejects.toThrow('ENOENT');
     expect(await readFile(destPath, 'utf8')).toBe('recovered attachment bytes');

@@ -1,6 +1,7 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { lstat, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, test } from '../../../../testkit.ts';
+import { accountHelperFolder } from '../../src/account-files.ts';
 import { createQueue } from '../../src/queue/index.ts';
 import { observeStore } from './class-store.ts';
 import {
@@ -136,3 +137,69 @@ for (const hasScope of [false, true]) {
     });
   });
 }
+
+test('queue starter and local handle leave the hand-over directory for the helper to create', async () => {
+  await withStore(async (store, dataDir) => {
+    const account = await addAccount(store);
+    await store.updateAccountHealth(account.id, {
+      config_json: JSON.stringify({ capture_scope: 'chat:fixture-east' }),
+    });
+    const handover = 'handover';
+    const dir = join(accountHelperFolder(dataDir, account.id), handover);
+    const reportPath = join(dataDir, 'capture-directory-report.json');
+    const program = join(dataDir, 'fixture-directory-check.ts');
+    await writeFile(
+      program,
+      `
+      import { existsSync, writeFileSync } from 'node:fs';
+      const [report, handover] = process.argv.slice(2);
+      writeFileSync(report, JSON.stringify({ handoverExists: existsSync(handover) }));
+      setInterval(() => {}, 1000);
+      `,
+    );
+
+    const localOutcomes: string[] = [];
+    const connector = scriptedConnector(
+      async (ctx) => {
+        if (!ctx.local) throw new Error('Configured helper did not get a local context');
+        localOutcomes.push((await ctx.local.list(handover)).outcome);
+        return { outcome: 'ok', items_emitted: 0 };
+      },
+      { ...descriptor, local: { helper, handover } },
+    );
+    const queue = createQueue({
+      ...queueDeps(store, [connector]),
+      dataDir,
+      helpers: {
+        [helper]: {
+          program: process.execPath,
+          actions: {
+            capture: {
+              args: [program, reportPath, dir],
+              wait: false,
+              envFromConfig: { capture_scope: captureEnv },
+            },
+          },
+        },
+      },
+    });
+    try {
+      await queue.start();
+      await until(async () => {
+        try {
+          return (await lstat(reportPath)).size > 0;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw error;
+        }
+      }, 'capture helper to inspect the hand-over');
+      expect(JSON.parse(await readFile(reportPath, 'utf8'))).toEqual({ handoverExists: false });
+      const report = await queue.requestFreshness({ source }, { force: true });
+      expect(report.sources.map(({ outcome }) => outcome)).toEqual(['synced']);
+      expect(localOutcomes).toEqual(['item_bad']);
+      await expect(lstat(dir)).rejects.toThrow('ENOENT');
+    } finally {
+      await queue.stop();
+    }
+  });
+});
