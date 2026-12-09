@@ -11,7 +11,7 @@ const dataDir = process.env.OLYMPUS_DATA_DIR;
 const port = Number(process.env.OLYMPUS_PORT);
 
 if (!dataDir || !Number.isInteger(port) || port <= 0) {
-  process.stderr.write('setup-test-engine requires OLYMPUS_DATA_DIR and OLYMPUS_PORT\n');
+  process.stderr.write('cli-setup-engine requires OLYMPUS_DATA_DIR and OLYMPUS_PORT\n');
   process.exit(2);
 }
 

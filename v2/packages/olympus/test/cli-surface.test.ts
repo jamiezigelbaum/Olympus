@@ -22,7 +22,7 @@ import {
   type FakeEngineHandle,
 } from './surface-fake-engine.ts';
 
-const SETUP_ENGINE_SCRIPT = fileURLToPath(new URL('./setup-test-engine.ts', import.meta.url));
+const SETUP_ENGINE_SCRIPT = fileURLToPath(new URL('./cli-setup-engine.ts', import.meta.url));
 
 let sharedEngine: FakeEngineHandle;
 
