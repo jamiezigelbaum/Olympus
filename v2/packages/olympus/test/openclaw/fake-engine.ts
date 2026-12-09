@@ -55,6 +55,8 @@ export interface RecordedEngineRequest {
 }
 
 export interface FakeEngineOptions {
+  readonly port?: number;
+  readonly reply?: (request: RecordedEngineRequest, response: ServerResponse) => boolean;
   readonly expectedBearer?: string;
   readonly askMeFirst?: boolean;
   readonly approvalChannels?: readonly ApprovalDecisionChannel[];
@@ -310,7 +312,9 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
       typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
     const rawBody = method === 'POST' ? await readBody(req) : '';
     const body = rawBody.length > 0 ? (JSON.parse(rawBody) as unknown) : undefined;
-    requests.push({ method, path, authorization: auth, body });
+    const request = { method, path, authorization: auth, body };
+    requests.push(request);
+    if (options.reply?.(request, res)) return;
 
     if (redirectTarget) {
       res.statusCode = 302;
@@ -591,7 +595,10 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(options.port ?? 0, '127.0.0.1', resolve);
+  });
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Failed to bind fake engine');
   const baseUrl = `http://127.0.0.1:${address.port}`;

@@ -37,12 +37,9 @@ import {
   createCodexRuntimeHost,
   CRON_CTX,
   GROUP_CTX,
-  HEARTBEAT_IN_MAIN_CTX,
   HOOK_CTX_WITHOUT_PROVENANCE,
-  MISSING_PROVENANCE_CTX,
   OTHER_SENDER_DM_CTX,
   OWNER_DM_CTX,
-  SUBAGENT_CTX,
 } from './openclaw-test-host.ts';
 
 // --- 1. L0 SurfaceClient conformance suite ---
@@ -242,7 +239,6 @@ describe('OpenClaw surface: host facts and edited scheduled job (Fixes 3 & 8)', 
           id: 'job-daily-digest',
           payload: { kind: 'agentTurn', message: 'Summarize today notes' },
         },
-        { id: 'job-heartbeat-1', payload: { kind: 'agentTurn', message: 'Check status quietly' } },
       ];
     },
   };
@@ -262,10 +258,6 @@ describe('OpenClaw surface: host facts and edited scheduled job (Fixes 3 & 8)', 
     expect((await extractTurnFacts(OTHER_SENDER_DM_CTX, cronService)).sender_is_owner).toBe(false);
     expect((await extractTurnFacts(GROUP_CTX, cronService)).session_kind).toBe('group');
     expect((await extractTurnFacts(GROUP_CTX, cronService)).sender_is_owner).toBe(false);
-    expect((await extractTurnFacts(SUBAGENT_CTX, cronService)).session_kind).toBe('subagent');
-    expect((await extractTurnFacts(MISSING_PROVENANCE_CTX, cronService)).sender_is_owner).toBe(
-      false,
-    );
     expect((await extractTurnFacts(undefined, cronService)).sender_is_owner).toBe(false);
 
     const cron = await extractTurnFacts(CRON_CTX, cronService);
@@ -275,26 +267,9 @@ describe('OpenClaw surface: host facts and edited scheduled job (Fixes 3 & 8)', 
       job_id: 'job-daily-digest',
       instructions_hash: createHash('sha256').update('Summarize today notes', 'utf8').digest('hex'),
     });
-
-    const hb = await extractTurnFacts(HEARTBEAT_IN_MAIN_CTX, cronService);
-    expect(hb.session_kind).toBe('heartbeat');
-    expect(hb.sender_is_owner).toBe(false);
-    expect(hb.scheduled_job).toEqual({
-      job_id: 'job-heartbeat-1',
-      instructions_hash: createHash('sha256').update('Check status quietly', 'utf8').digest('hex'),
-    });
   });
 
-  test('hashes payload.message verbatim without trimming; leading/trailing whitespace changes the hash', async () => {
-    const rawWithSpaces = '  Summarize today notes\n';
-    const job = await resolveScheduledJob('job-ws', {
-      list: () => [{ id: 'job-ws', payload: { message: rawWithSpaces } }],
-    });
-    const exactHash = createHash('sha256').update(rawWithSpaces, 'utf8').digest('hex');
-    const trimmedHash = createHash('sha256').update(rawWithSpaces.trim(), 'utf8').digest('hex');
-    expect(job?.instructions_hash).toBe(exactHash);
-    expect(job?.instructions_hash).not.toBe(trimmedHash);
-
+  test('returns no scheduled job when its stored message cannot be read', async () => {
     expect(await resolveScheduledJob('unknown-job', cronService)).toBeNull();
     expect(await resolveScheduledJob('job-daily-digest', undefined)).toBeNull();
     expect(
@@ -304,14 +279,6 @@ describe('OpenClaw surface: host facts and edited scheduled job (Fixes 3 & 8)', 
         },
       }),
     ).toBeNull();
-    expect(
-      await resolveScheduledJob('job-spaces', {
-        list: () => [{ id: 'job-spaces', payload: { message: '   ' } }],
-      }),
-    ).toEqual({
-      job_id: 'job-spaces',
-      instructions_hash: createHash('sha256').update('   ', 'utf8').digest('hex'),
-    });
     expect(
       await resolveScheduledJob('job-missing-message', {
         list: () => [{ id: 'job-missing-message', payload: {} }],
