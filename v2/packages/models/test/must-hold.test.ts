@@ -1,3 +1,4 @@
+// Class test doors: loadModelsRegistry reads the on-disk fixture; ModelRouter.run drives providers.
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -382,8 +383,9 @@ jobs: { answer: [sealed-chat], sort: [sealed-decisions] }
   expect(outcomes).toEqual(expectedOutcomes);
 });
 
-test('must-hold: the loader refuses answer on an embed-only runner', () => {
-  const yaml = `
+test('must-hold: the loader refuses answer on an embed-only runner', async () => {
+  await withTempDir('models-loader-', async (dir) => {
+    const yaml = `
 models:
   embed-only:
     provider: local
@@ -394,8 +396,11 @@ models:
     quirks: { runner: embed-stdio }
 jobs: { answer: [embed-only] }
 `;
-  const reason = /(?=.*embed-only)(?=.*answer).*(runner|support|implement|only embed)/i;
-  expect(() => parseModelsYaml(yaml)).toThrow(reason);
+    const path = join(dir, 'models.yaml');
+    await writeFile(path, yaml);
+    const reason = /(?=.*embed-only)(?=.*answer).*(runner|support|implement|only embed)/i;
+    await expect(loadModelsRegistry({ defaultFilePath: path })).rejects.toThrow(reason);
+  });
 });
 
 test('must-hold: media requests omit metadata and honor audio and stream rules', async () => {

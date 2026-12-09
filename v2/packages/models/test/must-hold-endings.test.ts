@@ -47,15 +47,18 @@ async function warm(f: Fixture) {
   f.rows.length = 0;
 }
 
-async function expectNext(f: Fixture, rechecks: boolean) {
-  expect(f.backup.requests).toHaveLength(0);
-  f.restore();
-  f.traffic.length = 0;
-  // Leave precisely one estimate of headroom after the first call's settled cost.
+function leaveOneEstimateOfHeadroom(f: Fixture) {
   f.onRead(async () => {
     const settled = f.rows.reduce((total, row) => total + row.cost_microusd, 0);
     return DEFAULT_LIMITS.PROVIDER_DAILY_CAP_MICROUSD - settled - reservation;
   });
+}
+
+async function expectNext(f: Fixture, rechecks: boolean) {
+  expect(f.backup.requests).toHaveLength(0);
+  f.restore();
+  f.traffic.length = 0;
+  leaveOneEstimateOfHeadroom(f);
   const next = await f.run();
   if (next instanceof ModelCallError) {
     fail(`The next request fits exactly under the cap, but got ${next.kind}: ${next.message}`);
@@ -116,6 +119,121 @@ async function runWhileAdmissionWaits(f: Fixture, changeProof: () => void) {
   return call;
 }
 
+const faultPoints = ['progress callback', 'response hook', 'ledger write', 'fetch'] as const;
+type FaultPoint = (typeof faultPoints)[number];
+
+const thrownValues = {
+  error: () => new Error('injected fixture fault'),
+  'no prototype': () => Object.create(null),
+  'throwing message getter': (describe: () => never) =>
+    Object.defineProperty(new Error(), 'message', { get: describe }),
+  'throwing toString': (describe: () => never) => ({ toString: describe }),
+  symbol: () => Symbol('injected fixture fault'),
+  undefined: () => undefined,
+  'revoked proxy': () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  },
+} satisfies Record<string, (describe: () => never) => unknown>;
+
+async function expectReservationEnds(
+  fault: FaultPoint,
+  thrownValue: (describe: () => never) => unknown,
+) {
+  let armed = false;
+  let descriptionsBeforeSettlement = 0;
+  const reason = thrownValue(() => {
+    if (fault !== 'ledger write' && f.rows.length === 0) descriptionsBeforeSettlement += 1;
+    throw new Error('describing the fixture fault threw');
+  });
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const response = await fetch(input, init);
+    if (armed && init?.method === 'POST' && fault === 'fetch') {
+      // The loopback server saw the request, but the router never got response headers.
+      await response.arrayBuffer();
+      throw reason;
+    }
+    if (armed && init?.method === 'POST' && fault === 'response hook') {
+      Object.defineProperty(response, 'ok', {
+        get() {
+          throw reason;
+        },
+      });
+    }
+    return response;
+  };
+  const f = await fixture({ fetchImpl });
+  await warm(f);
+  armed = true;
+  if (fault === 'progress callback') {
+    f.onSend((_req, res) => {
+      streamUsage(res);
+      finishStream(res);
+    });
+  }
+  let attemptedWrites = 0;
+  const ledgerFault = fault === 'ledger write';
+  if (ledgerFault) {
+    f.onWrite(async () => {
+      attemptedWrites += 1;
+      throw reason;
+    });
+  }
+
+  // Capture an unexpected rejection without inspecting the thrown object.
+  const outcome = await f
+    .run(undefined, undefined, () => {
+      if (fault === 'progress callback') throw reason;
+    })
+    .catch(() => undefined);
+  const firstRows = f.rows.map((row) => row.cost_microusd);
+  const firstTraffic = f.traffic.splice(0);
+  const firstCost = fault === 'response hook' || fault === 'fetch' ? reservation : usageCost;
+
+  armed = false;
+  f.restore();
+  leaveOneEstimateOfHeadroom(f);
+  f.onSend((_req, res) => {
+    json(res, {
+      choices: [{ message: { content: 'Follow-up answer' } }],
+      usage: { completion_tokens: reservation / usageCost },
+    });
+  });
+  const next = await f.run();
+
+  const typed = outcome instanceof ModelCallError;
+  expect({
+    firstOutcome: typed ? outcome.kind : outcome && 'result',
+    firstRetryable: typed && fault !== 'fetch' ? outcome.retryable : undefined,
+    firstMessageIsString: typed ? typeof outcome.message === 'string' : undefined,
+    firstSpend: outcome?.spend?.cost_microusd,
+    firstTraffic,
+    firstRows,
+    attemptedWrites,
+    descriptionsBeforeSettlement,
+    nextOutcome: next instanceof ModelCallError ? next.kind : next.model_short_name,
+    nextSpend: next.spend?.cost_microusd,
+    nextTraffic: f.traffic,
+    backupTraffic: f.backup.requests,
+    finalRows: f.rows.map((row) => row.cost_microusd),
+  }).toEqual({
+    firstOutcome: ledgerFault ? 'result' : 'provider_error',
+    firstRetryable: ledgerFault || fault === 'fetch' ? undefined : false,
+    firstMessageIsString: ledgerFault ? undefined : true,
+    firstSpend: firstCost,
+    firstTraffic: ['send'],
+    firstRows: ledgerFault ? [] : [firstCost],
+    attemptedWrites: ledgerFault ? 1 : 0,
+    descriptionsBeforeSettlement: 0,
+    nextOutcome: 'primary',
+    nextSpend: reservation,
+    nextTraffic: fault === 'fetch' ? ['prove', 'send'] : ['send'],
+    backupTraffic: [],
+    finalRows: [firstCost, reservation],
+  });
+}
+
 // Row identifiers come from the Third step ruling. Expected outcomes stay independent
 // of the product table, so editing the table cannot silently change the oracle.
 const cases = {
@@ -164,59 +282,14 @@ const cases = {
   },
 
   'any: unexpected fault and reservation settlement': async () => {
-    const reason = new Error('injected fixture fault');
-    const faults = ['progress callback', 'response hook', 'ledger write'] as const;
     const failures: string[] = [];
-    for (const fault of faults) {
-      try {
-        let armed = false;
-        const fetchImpl: typeof fetch = async (input, init) => {
-          const response = await fetch(input, init);
-          if (armed && fault === 'response hook' && init?.method === 'POST') {
-            Object.defineProperty(response, 'ok', {
-              get() {
-                throw reason;
-              },
-            });
-          }
-          return response;
-        };
-        const f = await fixture({ fetchImpl });
-        await warm(f);
-        armed = true;
-        if (fault === 'progress callback') {
-          f.onSend((_req, res) => {
-            streamUsage(res);
-            finishStream(res);
-          });
+    for (const fault of faultPoints) {
+      for (const [name, thrownValue] of Object.entries(thrownValues)) {
+        try {
+          await expectReservationEnds(fault, thrownValue);
+        } catch (error) {
+          failures.push(`${fault}, ${name}: ${error instanceof Error ? error.stack : 'raw throw'}`);
         }
-        let attempted = 0;
-        if (fault === 'ledger write') {
-          f.onWrite(async () => {
-            attempted += 1;
-            throw reason;
-          });
-        }
-        const outcome = await f.run(undefined, undefined, () => {
-          if (fault === 'progress callback') throw reason;
-        });
-        armed = false;
-        const retryable = outcome instanceof ModelCallError ? outcome.retryable : undefined;
-        const kind = outcome instanceof ModelCallError ? outcome.kind : 'result';
-        const firstRows = f.rows.map((row) => row.cost_microusd);
-        const firstTraffic = [...f.traffic];
-        const firstCost = fault === 'response hook' ? reservation : usageCost;
-        const ledgerFault = fault === 'ledger write';
-        await expectNext(f, false);
-        expectSpend(f, [firstCost, usageCost]);
-        expect(firstTraffic).toEqual(['send']);
-        expect(firstRows).toEqual(ledgerFault ? [] : [firstCost]);
-        expect(attempted).toBe(ledgerFault ? 1 : 0);
-        expect(kind).toBe(ledgerFault ? 'result' : 'provider_error');
-        expect(retryable).toBe(ledgerFault ? undefined : false);
-        expect(outcome.spend?.cost_microusd).toBe(firstCost);
-      } catch (error) {
-        failures.push(`${fault}: ${error instanceof Error ? error.stack : String(error)}`);
       }
     }
     if (failures.length > 0) fail(failures.join('\n'));
