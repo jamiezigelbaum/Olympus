@@ -501,12 +501,21 @@ export interface Store {
     changeId: string,
     nowMs: number,
   ): Promise<{ readonly undone: boolean; readonly affected_item_count: number }>;
-  /** His configuration, returned whole (L0 Amendment 31). */
-  listOwnerRules(filter?: {
-    readonly target_kind?: OwnerRuleTargetKind;
-    readonly target_id?: string;
-    readonly rule_kind?: OwnerRuleKind;
-  }): Promise<readonly OwnerRule[]>;
+  /**
+   * His rules are listed by page (L0 Amendment 41; it corrects Amendment 31 point 4 for this
+   * method only). The answer is in a fixed order; `next_cursor` is null on the last page. One
+   * statement reads at most `limit` plus one rows. A `limit` above `STORE_PAGE_ROWS` is refused with
+   * a `RangeError`. Following the cursor returns every rule once; a rule written between two pages
+   * is returned at most once.
+   */
+  listOwnerRules(
+    filter: {
+      readonly target_kind?: OwnerRuleTargetKind;
+      readonly target_id?: string;
+      readonly rule_kind?: OwnerRuleKind;
+    } | null,
+    page: { readonly limit: number; readonly cursor?: string },
+  ): Promise<{ readonly rules: readonly OwnerRule[]; readonly next_cursor: string | null }>;
 
   // Derived queue "next work" reads and failure tracking (Plan 3.2, R9)
   /**

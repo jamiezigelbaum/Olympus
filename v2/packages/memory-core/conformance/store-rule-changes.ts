@@ -17,6 +17,7 @@ import {
   snapshotItemTiers,
 } from './store-rule-changes-ranks.ts';
 import type { StoreCoreHelpers } from './store.ts';
+import { allOwnerRules } from './owner-rules-pages.ts';
 
 export function registerStoreRuleChangesConformance(helpers: StoreCoreHelpers): void {
   const { makeStore, makeOptions, seedAccount, settlePrivateViaJudge } = helpers;
@@ -188,7 +189,7 @@ export function registerStoreRuleChangesConformance(helpers: StoreCoreHelpers): 
 
             for (let step = 0; step < 14; step += 1) {
               const nowMs = baseTs + 100_000 + step * 1000;
-              const existingRules = await store.listOwnerRules({ rule_kind: 'tier' });
+              const existingRules = await allOwnerRules(store, { rule_kind: 'tier' });
               const roll = rng();
 
               let change: OwnerRuleChange;
