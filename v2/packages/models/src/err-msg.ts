@@ -1,6 +1,9 @@
 // Sole thrown-value formatter for @olympus/models (Fifth step, rule 2).
 // Total: any value gives a string and it never throws.
 
+export const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
 export function safeInstanceOf<T>(
   value: unknown,
   ctor: abstract new (...args: never[]) => T,

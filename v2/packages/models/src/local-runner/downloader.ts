@@ -5,7 +5,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { Limits, ModelSpec } from '@olympus/memory-core';
-import { errMsg } from '../err-msg.ts';
+import { errMsg, isObj } from '../err-msg.ts';
 import { runnerCancel, runnerFail, unrefTimer } from './process.ts';
 import { extractZipEntry } from './zip.ts';
 
@@ -42,23 +42,24 @@ export interface DownloadOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+const trimStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+
 function parsePinnedArtifact(raw: unknown): PinnedArtifact | null {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
-  const { name, url, bytes, sha256 } = raw as Record<string, unknown>;
+  if (!isObj(raw)) return null;
+  const name = trimStr(raw.name);
+  const url = trimStr(raw.url);
+  const sha256 = trimStr(raw.sha256);
+  const bytes = raw.bytes;
   if (
-    typeof name !== 'string' ||
-    !name.trim() ||
-    typeof url !== 'string' ||
-    !url.trim() ||
+    !name ||
+    !url ||
+    !sha256 ||
     typeof bytes !== 'number' ||
     !Number.isInteger(bytes) ||
-    bytes < 0 ||
-    typeof sha256 !== 'string' ||
-    !sha256.trim()
-  ) {
+    bytes < 0
+  )
     return null;
-  }
-  return { name: name.trim(), url: url.trim(), bytes, sha256: sha256.trim() };
+  return { name, url, bytes, sha256 };
 }
 
 export function extractPinnedArtifact(spec: ModelSpec): PinnedArtifact | null {
@@ -70,19 +71,18 @@ export function extractPinnedRuntimeArtifact(
   platformKey: string = `${process.platform}-${process.arch}`,
 ): PinnedRuntimeArtifact | null {
   const map = spec.quirks?.runtime_downloads;
-  if (typeof map !== 'object' || map === null || Array.isArray(map)) return null;
-  const raw = (map as Record<string, unknown>)[platformKey];
+  if (!isObj(map)) return null;
+  const raw = map[platformKey];
   const base = parsePinnedArtifact(raw);
-  if (!base) return null;
-  const rec = raw as Record<string, unknown>;
-  const entry = typeof rec.archive_entry === 'string' ? rec.archive_entry.trim() : '';
-  const extracted = typeof rec.extracted_name === 'string' ? rec.extracted_name.trim() : '';
-  const extractedSha = typeof rec.extracted_sha256 === 'string' ? rec.extracted_sha256.trim() : '';
+  if (!base || !isObj(raw)) return null;
+  const archiveEntry = trimStr(raw.archive_entry);
+  const extractedName = trimStr(raw.extracted_name);
+  const extractedSha256 = trimStr(raw.extracted_sha256);
   return {
     ...base,
-    ...(entry ? { archiveEntry: entry } : {}),
-    ...(extracted ? { extractedName: extracted } : {}),
-    ...(extractedSha ? { extractedSha256: extractedSha } : {}),
+    ...(archiveEntry ? { archiveEntry } : {}),
+    ...(extractedName ? { extractedName } : {}),
+    ...(extractedSha256 ? { extractedSha256 } : {}),
   };
 }
 
@@ -229,9 +229,7 @@ export async function downloadPinnedRuntimeArtifact(
   artifact: PinnedRuntimeArtifact,
   options: DownloadOptions,
 ): Promise<string> {
-  if (!artifact.archiveEntry) {
-    return downloadPinnedArtifact(artifact, options);
-  }
+  if (!artifact.archiveEntry) return downloadPinnedArtifact(artifact, options);
   const expectedExtractedSha = artifact.extractedSha256?.trim().toLowerCase();
   if (!expectedExtractedSha) {
     throw new Error(
@@ -242,18 +240,14 @@ export async function downloadPinnedRuntimeArtifact(
   const fileName = artifact.extractedName ?? basename(artifact.archiveEntry);
   const outPath = join(outDir, fileName);
   if ((await fileSizeOrZero(outPath)) > 0) {
-    if ((await sha256File(outPath)) === expectedExtractedSha) {
-      return outPath;
-    }
+    if ((await sha256File(outPath)) === expectedExtractedSha) return outPath;
     await unlink(outPath).catch(() => undefined);
   }
   const archivePath = await downloadPinnedArtifact(artifact, options);
   await mkdir(outDir, { recursive: true });
-  const archiveBytes = await readFile(archivePath);
-  const extracted = extractZipEntry(archiveBytes, artifact.archiveEntry);
-  if (!extracted) {
+  const extracted = extractZipEntry(await readFile(archivePath), artifact.archiveEntry);
+  if (!extracted)
     throw new Error(`Archive ${artifact.name} does not contain ${artifact.archiveEntry}`);
-  }
   const actualSha = createHash('sha256').update(extracted).digest('hex');
   if (actualSha !== expectedExtractedSha) {
     throw new Error(
