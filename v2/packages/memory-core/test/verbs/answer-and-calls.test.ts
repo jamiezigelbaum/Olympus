@@ -75,11 +75,12 @@ describe('Answer evidence and verb continuation (real Store)', () => {
         if (finished.status !== 'done') return;
         expect(finished.answer).toContain('Delayed answer evidence');
 
-        // Advance clock past ASYNC_CALL_TTL_MS -> expired.
+        // Advance clock past ASYNC_CALL_TTL_MS -> entry is dropped (no tombstone) and runs fresh.
+        const callsBeforeExpiry = fakeModels.getCalls().length;
         now += 1_500;
-        await expect(verbs.answer(scope, { ...input, call_id: first.call_id })).rejects.toThrow(
-          /expired|unknown/i,
-        );
+        const rerun = await verbs.answer(scope, { ...input, call_id: first.call_id });
+        expect(rerun.status).toBe('done');
+        expect(fakeModels.getCalls().length).toBe(callsBeforeExpiry + 1);
 
         // Aborted signal ends the wait cleanly without crashing the engine.
         const abortAc = new AbortController();

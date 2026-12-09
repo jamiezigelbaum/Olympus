@@ -5,8 +5,16 @@
 import { isModelCallError } from '../contracts/model-provider.ts';
 import type { ScopedItem, StoreVectorHit } from '../contracts/store.ts';
 import type { VerbsDeps } from '../contracts/verbs.ts';
-import type { ItemFilter, PersonMatchTag, ReadScope, SearchDegradation } from '../types.ts';
+import {
+  LEVEL_PRIVATE,
+  type ItemFilter,
+  type Level,
+  type PersonMatchTag,
+  type ReadScope,
+  type SearchDegradation,
+} from '../types.ts';
 import { normalizeName } from './format.ts';
+import { getItemsBounded } from './shared.ts';
 
 const RRF_K = 60; // number-ok: standard RRF rank smoothing constant (Cormack et al. 2009)
 
@@ -18,6 +26,7 @@ export interface RetrievedCandidate {
   end_char: number;
   heading: string | null;
   chunk_text: string | null;
+  tier: Level;
   content_withheld: boolean;
   person_tag?: PersonMatchTag;
 }
@@ -34,6 +43,7 @@ const makeCand = (
   end_char: 0,
   heading: null,
   chunk_text: null,
+  tier: LEVEL_PRIVATE,
   content_withheld: false,
   ...over,
 });
@@ -129,6 +139,7 @@ export async function retrieveCandidates(
     const cur = byChunk.get(h.chunk_id);
     if (cur) {
       cur.score += add;
+      if (h.tier > cur.tier) cur.tier = h.tier;
     } else {
       byChunk.set(
         h.chunk_id,
@@ -138,6 +149,7 @@ export async function retrieveCandidates(
           end_char: h.end_char,
           heading: h.content_withheld ? null : h.heading,
           chunk_text: h.content_withheld ? null : h.snippet,
+          tier: h.tier,
           content_withheld: h.content_withheld,
         }),
       );
@@ -148,6 +160,7 @@ export async function retrieveCandidates(
     const cur = byChunk.get(h.chunk_id);
     if (cur) {
       cur.score += add;
+      if (h.tier > cur.tier) cur.tier = h.tier;
       if (h.content_withheld) {
         cur.content_withheld = true;
         cur.chunk_text = null;
@@ -162,6 +175,7 @@ export async function retrieveCandidates(
           end_char: h.end_char,
           heading: h.content_withheld ? null : h.heading,
           chunk_text: h.content_withheld ? null : h.snippet,
+          tier: h.tier,
           content_withheld: h.content_withheld,
         }),
       );
@@ -183,13 +197,11 @@ export async function retrieveCandidates(
   let ranked = [...byItem.values()].sort(
     (a, b) => b.score - a.score || a.item_id.localeCompare(b.item_id),
   );
-  const items =
-    ranked.length > 0
-      ? await deps.store.getItems(
-          scope,
-          ranked.map((c) => c.item_id),
-        )
-      : [];
+  const items = await getItemsBounded(
+    scope,
+    ranked.map((c) => c.item_id),
+    deps,
+  );
   const itemsById = new Map(items.map((it) => [it.id, it]));
   ranked = ranked.filter((c) => itemsById.has(c.item_id));
 

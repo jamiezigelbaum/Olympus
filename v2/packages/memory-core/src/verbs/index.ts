@@ -6,6 +6,7 @@ import type { CreateVerbs, VerbCallOptions, Verbs, VerbsDeps } from '../contract
 import {
   LEVEL_PRIVATE,
   assertMintedReadScope,
+  type AnswerInput,
   type DisambiguationCandidate,
   type ItemCard,
   type ListInput,
@@ -26,6 +27,7 @@ import {
   formatTotalMatching,
   prepareFilter,
   resolveNameCandidates,
+  resolveNamingForm,
   resolveOmittedReason,
   throwIfAborted,
 } from './shared.ts';
@@ -121,7 +123,7 @@ async function executeList(
   const previewMax = deps.limits.SNIPPET_MAX_CHARS;
   const items: ItemCard[] = page.items.map((it) => {
     const att = attMap.get(it.id);
-    const secure = it.content_withheld || it.tier > LEVEL_PRIVATE;
+    const secure = it.tier > LEVEL_PRIVATE;
     const omittedReason = resolveOmittedReason(it, {
       text: it.body_text,
       alwaysWithholdSecure: true,
@@ -183,16 +185,30 @@ export const createVerbs: CreateVerbs = (deps: VerbsDeps): Verbs => {
     list: wrap('list', executeList),
     async read(scope: ReadScope, input: ReadInput, options?: VerbCallOptions) {
       assertMintedReadScope(scope);
+      if (options?.probe && !scope.metadataOnly) {
+        throw new Error('read probe requires a metadata-only ReadScope');
+      }
+      const target = resolveNamingForm('read', input, deps.limits.READ_MAX_ITEMS);
       if (options?.probe) {
         throwIfAborted(options.signal);
-        return { status: 'done', ...(await executeRead(scope, input, deps, options.signal, true)) };
+        return {
+          status: 'done',
+          ...(await executeRead(scope, input, target, deps, options.signal, true)),
+        };
       }
       return calls.run('read', scope, input, options?.signal, () =>
-        executeRead(scope, input, deps, options?.signal, false),
+        executeRead(scope, input, target, deps, options?.signal, false),
       );
     },
     search: wrap('search', executeSearch),
-    answer: wrap('answer', executeAnswer),
+    async answer(scope: ReadScope, input: AnswerInput, options?: VerbCallOptions) {
+      assertMintedReadScope(scope);
+      rejectProbe('answer', options);
+      const target = resolveNamingForm('answer', input, deps.limits.READ_MAX_ITEMS);
+      return calls.run('answer', scope, input, options?.signal, () =>
+        executeAnswer(scope, input, target, deps, options?.signal),
+      );
+    },
     async resolveNames(
       scope: ReadScope,
       query: string,

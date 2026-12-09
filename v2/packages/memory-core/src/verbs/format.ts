@@ -65,7 +65,7 @@ export function toFormattedMessage(item: ScopedItem): FormattedMessage {
     message_kind: item.message_kind,
     formatted_line: ok ? formatMessageLine(ts, sender, item.body_text!) : null,
     text: ok ? item.body_text : null,
-    secure: item.content_withheld || item.tier > LEVEL_PRIVATE,
+    secure: item.tier > LEVEL_PRIVATE,
     ...(omitted ? { omitted_reason: omitted } : {}),
   };
 }

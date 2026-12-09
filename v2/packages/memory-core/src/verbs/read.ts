@@ -22,6 +22,7 @@ import {
   clampLimit,
   prepareFilter,
   resolveOmittedReason,
+  type ReadTarget,
 } from './shared.ts';
 
 interface SelectedPage {
@@ -38,7 +39,7 @@ function buildProbeResult(rows: readonly ScopedItem[]): ReadResult {
   const secureUnits: SecureUnitRef[] = [];
   let omittedSecure = 0;
   for (const row of rows) {
-    if (!row.content_withheld && row.tier <= LEVEL_PRIVATE) continue;
+    if (row.tier <= LEVEL_PRIVATE) continue;
     omittedSecure += 1;
     const unit = secureUnitKey({ id: row.id, conversation_id: row.conversation_id });
     if (seen.has(unit)) continue;
@@ -77,7 +78,7 @@ function buildPayload(
   return {
     ...baseItemMeta(item, att),
     attachments: att?.attachments ?? [],
-    secure: item.content_withheld || item.tier > LEVEL_PRIVATE,
+    secure: item.tier > LEVEL_PRIVATE,
     verbatim,
     text: verbatim ? text : null,
     start_char: blank ? 0 : start,
@@ -99,7 +100,7 @@ function selectBudgetedRows(
 ): { readonly kept: number; readonly stopped: boolean } {
   let kept = 0;
   for (const item of rows) {
-    const len = !item.content_withheld && item.body_text ? item.body_text.length : 0;
+    const len = item.body_chars;
     if (len > maxChars && page.rows.length === 0) {
       page.rows.push(item);
       page.firstTruncated = true;
@@ -130,14 +131,14 @@ async function formatSelectedPage(
       items: [payload],
       messages: [],
       ...(nextCursor ? { next_cursor: nextCursor } : {}),
-      omitted_secure_count: first.content_withheld ? 1 : 0,
+      omitted_secure_count: first.content_withheld && first.tier > LEVEL_PRIVATE ? 1 : 0,
     };
   }
   const messages: FormattedMessage[] = [];
   let omittedSecure = 0;
   for (const item of page.rows) {
     const msg = toFormattedMessage(item);
-    if (msg.omitted_reason === 'secure_withheld') omittedSecure += 1;
+    if (item.content_withheld && item.tier > LEVEL_PRIVATE) omittedSecure += 1;
     messages.push(msg);
   }
   return {
@@ -162,7 +163,7 @@ async function executeSpanRead(
   if (item.content_withheld || item.names_only || item.body_text === null) {
     return {
       items: [buildPayload(item, att, null, maxChars)],
-      omitted_secure_count: item.content_withheld ? 1 : 0,
+      omitted_secure_count: item.content_withheld && item.tier > LEVEL_PRIVATE ? 1 : 0,
     };
   }
   const body = item.body_text;
@@ -178,9 +179,26 @@ async function executeSpanRead(
   }
   let [start, end] = [start_char, end_char];
   let heading: string | null = null;
-  if (span.widen === 'section') {
-    const chunks = await deps.store.getChunksForItem(scope, item.id);
-    const hit = chunks.find((c) => c.start_char <= end_char && c.end_char >= start_char);
+  if (span.widen === 'section' && body.length > 0) {
+    const pad = deps.limits.CHUNK_OVERLAP_CHARS;
+    const winFrom = Math.max(0, start_char - pad);
+    const winTo = Math.min(body.length, Math.max(end_char + pad, winFrom + 1));
+    let chunks = await deps.store.getChunksForItem(scope, item.id, {
+      from_char: winFrom,
+      to_char: winTo,
+      limit: deps.limits.LIST_MAX_LIMIT,
+    });
+    let hit = chunks.find((c) => c.start_char <= end_char && c.end_char >= start_char);
+    if (!hit && (winFrom < start_char || winTo > end_char)) {
+      const exactFrom = start_char === body.length && start_char > 0 ? start_char - 1 : start_char;
+      const exactTo = Math.min(body.length, Math.max(end_char, exactFrom + 1));
+      chunks = await deps.store.getChunksForItem(scope, item.id, {
+        from_char: exactFrom,
+        to_char: exactTo,
+        limit: deps.limits.LIST_MAX_LIMIT,
+      });
+      hit = chunks.find((c) => c.start_char <= end_char && c.end_char >= start_char);
+    }
     if (hit?.heading) {
       heading = hit.heading;
       const grp = chunks.filter((c) => c.heading === heading);
@@ -206,11 +224,11 @@ async function executeSpanRead(
 export async function executeRead(
   scope: ReadScope,
   input: ReadInput,
+  target: ReadTarget,
   deps: VerbsDeps,
   signal?: AbortSignal,
   probe = false,
 ): Promise<ReadResult> {
-  if (input.span) return executeSpanRead(scope, input.span, deps, probe);
   const maxChars = deps.limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
   const windowLimit = () =>
     clampLimit(
@@ -219,84 +237,92 @@ export async function executeRead(
       deps.limits.READ_MAX_WINDOW_MESSAGES,
     );
 
-  if (input.filter) {
-    const prep = await prepareFilter(scope, input.filter, deps, { skipFreshness: probe, signal });
-    if (prep.unresolved) {
-      if (prep.unresolved.length > 1) throw new Error('Ambiguous name filter in read');
-      return probe
-        ? buildProbeResult([])
-        : attachFreshness({ items: [], messages: [], omitted_secure_count: 0 }, prep.freshness);
-    }
-    const target = windowLimit();
-    const sort: ListSort = input.order === 'oldest_first' ? 'oldest_authored' : 'newest_authored';
-    const selected: SelectedPage = { rows: [], usedChars: 0, firstTruncated: false };
-    let cursor = input.cursor;
-    let nextCursor: string | null = null;
-    while (selected.rows.length < target) {
-      const fetchPage = (limit: number) =>
-        deps.store.listItems(scope, { filter: prep.filter, sort, limit, cursor });
-      const page = await fetchPage(
-        Math.min(target - selected.rows.length, deps.limits.LIST_MAX_LIMIT),
-      );
-      if (page.items.length === 0) {
-        nextCursor = null;
-        break;
+  switch (target.kind) {
+    case 'span':
+      return executeSpanRead(scope, target.span, deps, probe);
+    case 'filter': {
+      const prep = await prepareFilter(scope, target.filter, deps, {
+        skipFreshness: probe,
+        signal,
+      });
+      if (prep.unresolved) {
+        if (prep.unresolved.length > 1) throw new Error('Ambiguous name filter in read');
+        return probe
+          ? buildProbeResult([])
+          : attachFreshness({ items: [], messages: [], omitted_secure_count: 0 }, prep.freshness);
       }
-      const { kept, stopped } = selectBudgetedRows(page.items, maxChars, selected);
-      if (stopped) {
-        if (!probe) {
-          nextCursor =
-            kept > 0 && kept < page.items.length
-              ? (await fetchPage(kept)).next_cursor
-              : page.next_cursor;
+      const limitTarget = windowLimit();
+      const sort: ListSort = input.order === 'oldest_first' ? 'oldest_authored' : 'newest_authored';
+      const selected: SelectedPage = { rows: [], usedChars: 0, firstTruncated: false };
+      let cursor = input.cursor;
+      let nextCursor: string | null = null;
+      while (selected.rows.length < limitTarget) {
+        const fetchPage = (limit: number) =>
+          deps.store.listItems(scope, { filter: prep.filter, sort, limit, cursor });
+        const page = await fetchPage(
+          Math.min(limitTarget - selected.rows.length, deps.limits.LIST_MAX_LIMIT),
+        );
+        if (page.items.length === 0) {
+          nextCursor = null;
+          break;
         }
-        break;
+        const { kept, stopped } = selectBudgetedRows(page.items, maxChars, selected);
+        if (stopped) {
+          if (!probe) {
+            nextCursor =
+              kept === 0
+                ? (cursor ?? null)
+                : kept < page.items.length
+                  ? (await fetchPage(kept)).next_cursor
+                  : page.next_cursor;
+          }
+          break;
+        }
+        nextCursor = page.next_cursor;
+        cursor = page.next_cursor ?? undefined;
+        if (!page.next_cursor) break;
       }
-      nextCursor = page.next_cursor;
-      cursor = page.next_cursor ?? undefined;
-      if (!page.next_cursor) break;
+      if (probe) return buildProbeResult(selected.rows);
+      return attachFreshness(
+        await formatSelectedPage(scope, selected, deps, nextCursor),
+        prep.freshness,
+      );
     }
-    if (probe) return buildProbeResult(selected.rows);
-    return attachFreshness(
-      await formatSelectedPage(scope, selected, deps, nextCursor),
-      prep.freshness,
-    );
+    case 'conversation_id': {
+      const prep = probe
+        ? undefined
+        : await prepareFilter(scope, { conversation_id: target.conversation_id }, deps, {
+            signal,
+          });
+      const rows = await deps.store.getConversationWindow(
+        scope,
+        target.conversation_id,
+        windowLimit(),
+      );
+      const selected: SelectedPage = { rows: [], usedChars: 0, firstTruncated: false };
+      selectBudgetedRows(rows, maxChars, selected);
+      if (probe) return buildProbeResult(selected.rows);
+      return attachFreshness(await formatSelectedPage(scope, selected, deps), prep?.freshness);
+    }
+    case 'item_ids': {
+      const ids = target.item_ids;
+      if (ids.length === 0) {
+        return probe ? buildProbeResult([]) : { items: [], omitted_secure_count: 0 };
+      }
+      const items = await deps.store.getItems(scope, ids);
+      if (probe) return buildProbeResult(items);
+      const attMap = await deps.store.getItemAttachments(scope, ids);
+      let remaining = maxChars;
+      let omittedSecure = 0;
+      const payloads: ReadItemPayload[] = [];
+      for (const item of items) {
+        if (item.content_withheld && item.tier > LEVEL_PRIVATE) omittedSecure += 1;
+        const body = item.content_withheld || item.names_only ? null : item.body_text;
+        const p = buildPayload(item, attMap.get(item.id), body, remaining);
+        if (p.verbatim && p.text) remaining -= p.text.length;
+        payloads.push(p);
+      }
+      return { items: payloads, omitted_secure_count: omittedSecure };
+    }
   }
-
-  if (input.conversation_id) {
-    const prep = probe
-      ? undefined
-      : await prepareFilter(scope, { conversation_id: input.conversation_id }, deps, { signal });
-    const rows = await deps.store.getConversationWindow(
-      scope,
-      input.conversation_id,
-      windowLimit(),
-    );
-    const selected: SelectedPage = { rows: [], usedChars: 0, firstTruncated: false };
-    selectBudgetedRows(rows, maxChars, selected);
-    if (probe) return buildProbeResult(selected.rows);
-    return attachFreshness(await formatSelectedPage(scope, selected, deps), prep?.freshness);
-  }
-
-  const ids = input.item_ids ?? [];
-  if (ids.length === 0) {
-    return probe ? buildProbeResult([]) : { items: [], omitted_secure_count: 0 };
-  }
-  if (ids.length > deps.limits.READ_MAX_ITEMS) {
-    throw new RangeError(`Too many item_ids (${ids.length}); max is ${deps.limits.READ_MAX_ITEMS}`);
-  }
-  const items = await deps.store.getItems(scope, ids);
-  if (probe) return buildProbeResult(items);
-  const attMap = await deps.store.getItemAttachments(scope, ids);
-  let remaining = maxChars;
-  let omittedSecure = 0;
-  const payloads: ReadItemPayload[] = [];
-  for (const item of items) {
-    if (item.content_withheld) omittedSecure += 1;
-    const body = item.content_withheld || item.names_only ? null : item.body_text;
-    const p = buildPayload(item, attMap.get(item.id), body, remaining);
-    if (p.verbatim && p.text) remaining -= p.text.length;
-    payloads.push(p);
-  }
-  return { items: payloads, omitted_secure_count: omittedSecure };
 }

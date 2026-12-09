@@ -18,6 +18,7 @@ import {
   attachFreshness,
   baseItemMeta,
   clampLimit,
+  getItemsBounded,
   prepareFilter,
   resolveOmittedReason,
 } from './shared.ts';
@@ -56,7 +57,7 @@ function buildReplies(
       title: other.title,
       sender: other.resolved_sender,
       authored_at: other.authored_at,
-      secure: withheld || other.tier > LEVEL_PRIVATE,
+      secure: e.effective_tier > LEVEL_PRIVATE || other.tier > LEVEL_PRIVATE,
       snippet:
         !withheld && other.body_text ? formatItemExcerpt(other, other.body_text, snippetMax) : null,
     });
@@ -111,19 +112,26 @@ export async function executeSearch(
 
   const page = ordered.slice(offset, offset + limit);
   const pageIds = page.map((c) => c.item_id);
+  const perItem = deps.limits.READ_MAX_ITEMS;
+  const fetchEdges = async (ids: readonly string[]): Promise<readonly ScopedEdge[]> => {
+    const batchMax = Math.max(1, Math.floor(deps.limits.TOTAL_MATCHING_CAP / (perItem * 2)));
+    if (ids.length <= batchMax) return deps.store.getReplyEdges(scope, ids, perItem);
+    const out: ScopedEdge[] = [];
+    for (let i = 0; i < ids.length; i += batchMax) {
+      out.push(...(await deps.store.getReplyEdges(scope, ids.slice(i, i + batchMax), perItem)));
+    }
+    return out;
+  };
   const [attMap, edges] =
     pageIds.length > 0
-      ? await Promise.all([
-          deps.store.getItemAttachments(scope, pageIds),
-          deps.store.getReplyEdges(scope, pageIds),
-        ])
+      ? await Promise.all([deps.store.getItemAttachments(scope, pageIds), fetchEdges(pageIds)])
       : [new Map(), []];
   const missing = [
     ...new Set(edges.flatMap((e) => [e.src_id, e.dst_id]).filter((id) => !itemsById.has(id))),
   ];
   const allItems = new Map(itemsById);
   if (missing.length > 0) {
-    for (const n of await deps.store.getItems(scope, missing)) allItems.set(n.id, n);
+    for (const n of await getItemsBounded(scope, missing, deps)) allItems.set(n.id, n);
   }
 
   const snippetMax = deps.limits.SNIPPET_MAX_CHARS;
@@ -144,7 +152,7 @@ export async function executeSearch(
       attachment_count: att?.attachment_count ?? 0,
       conversation_id: it.conversation_id,
       conversation_title: it.conversation_title,
-      secure: withheld || it.tier > LEVEL_PRIVATE,
+      secure: c.tier > LEVEL_PRIVATE || it.tier > LEVEL_PRIVATE,
       snippet,
       ...(omittedReason ? { omitted_reason: omittedReason } : {}),
       span: {

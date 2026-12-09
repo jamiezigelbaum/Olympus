@@ -6,10 +6,12 @@ import type { ItemAttachmentInfo, ScopedItem } from '../contracts/store.ts';
 import type { VerbsDeps } from '../contracts/verbs.ts';
 import {
   LEVEL_PRIVATE,
+  type AnswerInput,
   type DisambiguationCandidate,
   type ItemFilter,
   type ListInput,
   type OmittedReason,
+  type ReadInput,
   type ReadScope,
   type TotalMatching,
 } from '../types.ts';
@@ -68,7 +70,88 @@ export function resolveOmittedReason(
   if (item.names_only) return 'names_only';
   if (opts.truncated) return 'truncated_to_link';
   if (opts.text === null && item.extract_status === 'pending') return 'pending_extract';
+  if (
+    opts.text === null &&
+    (item.extract_status === 'failed' || item.extract_status === 'skipped')
+  ) {
+    return 'unreadable';
+  }
   return undefined;
+}
+
+export type NamingForm =
+  | { readonly kind: 'span'; readonly span: NonNullable<ReadInput['span']> }
+  | { readonly kind: 'item_ids'; readonly item_ids: readonly string[] }
+  | { readonly kind: 'conversation_id'; readonly conversation_id: string }
+  | { readonly kind: 'filter'; readonly filter: ItemFilter }
+  | { readonly kind: 'all' };
+
+export type ReadTarget = Exclude<NamingForm, { readonly kind: 'all' }>;
+export type AnswerTarget = Exclude<NamingForm, { readonly kind: 'span' }>;
+
+export function resolveNamingForm(verb: 'read', input: ReadInput, maxItems: number): ReadTarget;
+export function resolveNamingForm(
+  verb: 'answer',
+  input: AnswerInput,
+  maxItems: number,
+): AnswerTarget;
+export function resolveNamingForm(
+  verb: 'read' | 'answer',
+  input: ReadInput | AnswerInput,
+  maxItems: number,
+): NamingForm {
+  const forms: { readonly field: string; readonly form: NamingForm }[] = [];
+  if (verb === 'read' && (input as ReadInput).span !== undefined) {
+    forms.push({ field: 'span', form: { kind: 'span', span: (input as ReadInput).span! } });
+  }
+  if (input.item_ids !== undefined) {
+    forms.push({ field: 'item_ids', form: { kind: 'item_ids', item_ids: input.item_ids } });
+  }
+  if (input.conversation_id !== undefined) {
+    forms.push({
+      field: 'conversation_id',
+      form: { kind: 'conversation_id', conversation_id: input.conversation_id },
+    });
+  }
+  if (input.filter !== undefined) {
+    forms.push({ field: 'filter', form: { kind: 'filter', filter: input.filter } });
+  }
+  if (forms.length > 1) {
+    const names = forms.map((f) => f.field).join(', ');
+    throw new Error(
+      `Invalid ${verb} input: specify ${verb === 'read' ? 'exactly one' : 'at most one'} naming field, got ${names}`,
+    );
+  }
+  if (forms.length === 0) {
+    if (verb === 'read') {
+      throw new Error(
+        'Invalid read input: must provide exactly one of span, item_ids, conversation_id, filter',
+      );
+    }
+    return { kind: 'all' };
+  }
+  const chosen = forms[0]!.form;
+  if (chosen.kind === 'item_ids' && chosen.item_ids.length > maxItems) {
+    throw new RangeError(
+      `Invalid ${verb} input: too many item_ids (${chosen.item_ids.length}); max is ${maxItems}`,
+    );
+  }
+  return chosen;
+}
+
+export async function getItemsBounded(
+  scope: ReadScope,
+  ids: readonly string[],
+  deps: VerbsDeps,
+): Promise<ScopedItem[]> {
+  const cap = deps.limits.TOTAL_MATCHING_CAP;
+  if (ids.length === 0) return [];
+  if (ids.length <= cap) return [...(await deps.store.getItems(scope, ids))];
+  const out: ScopedItem[] = [];
+  for (let i = 0; i < ids.length; i += cap) {
+    out.push(...(await deps.store.getItems(scope, ids.slice(i, i + cap))));
+  }
+  return out;
 }
 
 export const baseItemMeta = (item: ScopedItem, att?: ItemAttachmentInfo) => ({

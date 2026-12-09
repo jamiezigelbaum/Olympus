@@ -32,8 +32,11 @@ function stableJson(v: unknown): string {
 function fingerprintOf(verb: VerbName, scope: ReadScope, input: object): string {
   const clean = Object.fromEntries(Object.entries(input).filter(([k]) => k !== 'call_id'));
   const unitsKey = scope.secureUnits === undefined ? '*' : [...scope.secureUnits].sort().join(',');
+  const metaKey = scope.metadataOnly ? 'meta' : 'full';
   return createHash('sha256')
-    .update(`${verb}:${scope.maxLevel}:${scope.callerId}:${unitsKey}:${stableJson(clean)}`)
+    .update(
+      `${verb}:${scope.maxLevel}:${metaKey}:${scope.callerId}:${unitsKey}:${stableJson(clean)}`,
+    )
     .digest('hex');
 }
 
@@ -65,7 +68,6 @@ function waitBudget(
 
 export function createAsyncCallRegistry(limits: Limits, nowMs: () => number) {
   const entries = new Map<string, CallEntry>();
-  const expiredIds = new Set<string>();
   return {
     async run<T extends object>(
       verb: VerbName,
@@ -79,15 +81,11 @@ export function createAsyncCallRegistry(limits: Limits, nowMs: () => number) {
       for (const [id, e] of entries) {
         if (e.finishedAt !== null && now - e.finishedAt >= limits.ASYNC_CALL_TTL_MS) {
           entries.delete(id);
-          expiredIds.add(id);
         }
       }
       const fp = fingerprintOf(verb, scope, input);
       let entry: CallEntry | undefined;
       if (input.call_id !== undefined) {
-        if (expiredIds.has(input.call_id)) {
-          throw new Error(`Expired call_id: ${input.call_id}`);
-        }
         const existing = entries.get(input.call_id);
         if (existing) {
           if (existing.verb !== verb || existing.fingerprint !== fp) {

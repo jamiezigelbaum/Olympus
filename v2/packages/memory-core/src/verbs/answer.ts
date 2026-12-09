@@ -10,12 +10,13 @@ import {
   type AnswerCitation,
   type AnswerInput,
   type AnswerResult,
+  type Level,
   type ReadScope,
   type SearchDegradation,
 } from '../types.ts';
 import { formatSenderLine, itemTimestampMs } from './format.ts';
 import { retrieveCandidates, type RetrievedCandidate } from './retrieve.ts';
-import { attachFreshness, prepareFilter } from './shared.ts';
+import { attachFreshness, prepareFilter, type AnswerTarget } from './shared.ts';
 
 export const DEFAULT_ANSWER_SYSTEM_PROMPT = [
   'Answer the question using ONLY the provided evidence.',
@@ -35,43 +36,58 @@ const toCands = (items: readonly ScopedItem[]): RetrievedCandidate[] =>
     end_char: !it.content_withheld && it.body_text ? it.body_text.length : 0,
     heading: null,
     chunk_text: it.content_withheld ? null : it.body_text,
+    tier: it.tier as Level,
     content_withheld: it.content_withheld,
   }));
 
 export async function executeAnswer(
   scope: ReadScope,
   input: AnswerInput,
+  target: AnswerTarget,
   deps: VerbsDeps,
   signal?: AbortSignal,
 ): Promise<AnswerResult> {
-  const merged =
-    input.conversation_id !== undefined
-      ? { ...input.filter, conversation_id: input.conversation_id }
-      : input.filter;
-  const prep = await prepareFilter(scope, merged, deps, { signal });
+  const filterArg =
+    target.kind === 'filter'
+      ? target.filter
+      : target.kind === 'conversation_id'
+        ? { conversation_id: target.conversation_id }
+        : undefined;
+  const prep = await prepareFilter(scope, filterArg, deps, { signal });
   const covStats = await deps.store.getCoverageStats(scope, prep.filter);
 
   let itemsById = new Map<string, ScopedItem>();
   let ordered: RetrievedCandidate[] = [];
   let degraded: readonly SearchDegradation[] = [];
-  if (input.item_ids?.length) {
-    const rows = await deps.store.getItems(scope, input.item_ids);
-    itemsById = new Map(rows.map((it) => [it.id, it]));
-    ordered = toCands(rows);
-  } else if (input.conversation_id && !input.filter) {
-    const lim = input.deep_read
-      ? deps.limits.READ_MAX_WINDOW_MESSAGES
-      : deps.limits.READ_DEFAULT_WINDOW_MESSAGES;
-    const rows = await deps.store.getConversationWindow(scope, input.conversation_id, lim);
-    itemsById = new Map(rows.map((it) => [it.id, it]));
-    ordered = toCands(rows);
-  } else if (!prep.unresolved) {
-    const ret = await retrieveCandidates(scope, input.question, prep.filter, deps, signal, {
-      fallbackTerms: true,
-    });
-    itemsById = new Map(ret.itemsById);
-    ordered = [...ret.candidates];
-    degraded = ret.degraded;
+  switch (target.kind) {
+    case 'item_ids': {
+      const rows =
+        target.item_ids.length > 0 ? await deps.store.getItems(scope, target.item_ids) : [];
+      itemsById = new Map(rows.map((it) => [it.id, it]));
+      ordered = toCands(rows);
+      break;
+    }
+    case 'conversation_id': {
+      const lim = input.deep_read
+        ? deps.limits.READ_MAX_WINDOW_MESSAGES
+        : deps.limits.READ_DEFAULT_WINDOW_MESSAGES;
+      const rows = await deps.store.getConversationWindow(scope, target.conversation_id, lim);
+      itemsById = new Map(rows.map((it) => [it.id, it]));
+      ordered = toCands(rows);
+      break;
+    }
+    case 'filter':
+    case 'all': {
+      if (!prep.unresolved) {
+        const ret = await retrieveCandidates(scope, input.question, prep.filter, deps, signal, {
+          fallbackTerms: true,
+        });
+        itemsById = new Map(ret.itemsById);
+        ordered = [...ret.candidates];
+        degraded = ret.degraded;
+      }
+      break;
+    }
   }
 
   const active = deps.models.getActiveModel('answer');
@@ -117,7 +133,7 @@ export async function executeAnswer(
     const item = itemsById.get(c.item_id);
     if (!item) continue;
     if (c.content_withheld || item.content_withheld) {
-      omittedSecure += 1;
+      if (c.tier > LEVEL_PRIVATE || item.tier > LEVEL_PRIVATE) omittedSecure += 1;
       continue;
     }
     if (item.names_only) {
@@ -125,23 +141,59 @@ export async function executeAnswer(
       continue;
     }
     if (input.deep_read) {
-      const chunks = await deps.store.getChunksForItem(scope, item.id);
-      const secs =
-        chunks.length > 0
-          ? chunks.map((ch) => ({ start: ch.start_char, text: ch.text }))
-          : item.body_text
-            ? [{ start: 0, text: item.body_text }]
-            : [];
-      for (const sec of secs) {
-        if (
-          deepSections >= deps.limits.DEEP_READ_MAX_SECTIONS ||
-          (sec.text.length > remaining && evidence.length > 0)
-        ) {
+      const maxSections = deps.limits.DEEP_READ_MAX_SECTIONS;
+      const itemChars = item.body_text?.length ?? item.body_chars ?? 0;
+      if (deepSections >= maxSections) {
+        if (itemChars > 0) {
           deepTruncated = true;
           break;
         }
-        pushChunk(item, sec.start, sec.text);
-        deepSections += 1;
+        continue;
+      }
+      const seenChunks = new Set<string>();
+      let fromChar = 0;
+      let anyChunk = false;
+      while (deepSections < maxSections) {
+        const ask = Math.min(maxSections - deepSections, deps.limits.LIST_MAX_LIMIT);
+        const batch = await deps.store.getChunksForItem(scope, item.id, {
+          from_char: fromChar,
+          limit: ask,
+        });
+        const fresh = batch.filter((ch) => !seenChunks.has(ch.id));
+        if (fresh.length === 0) break;
+        anyChunk = true;
+        let lastEnd = fromChar;
+        let pushedAll = true;
+        for (const ch of fresh) {
+          seenChunks.add(ch.id);
+          if (deepSections >= maxSections || (ch.text.length > remaining && evidence.length > 0)) {
+            deepTruncated = true;
+            pushedAll = false;
+            break;
+          }
+          pushChunk(item, ch.start_char, ch.text);
+          deepSections += 1;
+          if (ch.end_char > lastEnd) lastEnd = ch.end_char;
+        }
+        if (!pushedAll) break;
+        if (batch.length < ask) break;
+        if (deepSections >= maxSections) {
+          if (lastEnd < itemChars) deepTruncated = true;
+          break;
+        }
+        if (lastEnd <= fromChar) break;
+        fromChar = lastEnd;
+      }
+      if (!anyChunk && item.body_text) {
+        if (
+          deepSections >= maxSections ||
+          (item.body_text.length > remaining && evidence.length > 0)
+        ) {
+          deepTruncated = true;
+        } else {
+          pushChunk(item, 0, item.body_text);
+          deepSections += 1;
+        }
       }
       if (deepTruncated) break;
     } else if (c.chunk_text ?? item.body_text) {
