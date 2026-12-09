@@ -354,7 +354,9 @@ export interface ConnectorLocal {
  * - `http` automatically signs requests from stored credentials per SourceAuthSpec and refreshes once before reporting `auth_expired`.
  * - `http` is for the network. A `file:` address is `item_bad`.
  * - No credential getters/setters exist; declarative connectors never see a credential.
- * - Cursors advance exclusively inside `emit({ ..., cursor })` in the batch's transaction.
+ * - A cursor is written only by `emit`, after the last write of the batch it came with has
+ *   committed; every write of a batch can be repeated, so a batch written twice leaves the store
+ *   as written once.
  */
 export interface ConnectorContext {
   readonly accountId: string;
