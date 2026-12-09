@@ -4,6 +4,7 @@
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from '../../../testkit.ts';
 import {
+  DEFAULT_LIMITS,
   LEVEL_PRIVATE,
   LEVEL_RESERVED_LOCAL,
   LEVEL_SECRET,
@@ -818,5 +819,43 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
     // Compile-time: ConnectorContext has no recordSpend (this line fails typecheck if it returns).
     const noRecordSpend: 'recordSpend' extends keyof ConnectorContext ? never : true = true;
     expect(noRecordSpend).toBe(true);
+  });
+
+  test('Amendment 37: Store.placeOriginal answers placed, not_wanted or failed', () => {
+    type Answer = Awaited<ReturnType<Store['placeOriginal']>>;
+    const answers: readonly Answer[] = ['placed', 'not_wanted', 'failed'];
+    expect(answers).toHaveLength(3);
+    expect(STORE_CONTRACT_METHODS).toContain('placeOriginal');
+  });
+
+  test('Amendment 38: folder membership has its own door', () => {
+    const page = {
+      folder_external_id: 'f-1',
+      part: 'bookmarks',
+      item_external_ids: ['p-1', 'p-2'],
+      listing: 'pass-1',
+      last: true,
+    };
+    expect(validateNormalizedBatch({ items: [], folder_members: [page] })).toBeNull();
+    const tooMany = Array.from(
+      { length: DEFAULT_LIMITS.PUSH_BATCH_MAX_ITEMS + 1 },
+      (_, i) => `p-${i}`,
+    );
+    expect(
+      validateNormalizedBatch({
+        items: [],
+        folder_members: [{ ...page, item_external_ids: tooMany }],
+      }),
+    ).not.toBeNull();
+    expect(
+      validateNormalizedBatch({ items: [], folder_members: [{ ...page, listing: '' }] }),
+    ).not.toBeNull();
+    const result: Awaited<ReturnType<Store['applyFolderMembers']>> = {
+      stamped: 2,
+      skipped: 0,
+      removed: 1,
+    };
+    expect(Object.keys(result)).toHaveLength(3);
+    expect(STORE_CONTRACT_METHODS).toContain('applyFolderMembers');
   });
 });
