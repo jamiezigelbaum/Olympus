@@ -39,6 +39,14 @@ export interface VerbCallOptions {
   readonly probe?: boolean;
 }
 
+/**
+ * Every set of items a verb returns, counts or groups was selected by one store read that took
+ * the scope, the filter and the query together. A verb ranks and cuts what the store returned.
+ * It never intersects, widens, subtracts or counts sets of items, and it drops no field of the
+ * filter in any arm (L0 Amendment 26). In Milestone 1 `person_tag` is `sent_by` when the hit's
+ * sender is the person asked for, else absent; `mentions` and `possibly_about` are written at
+ * indexing time by Milestone 2.
+ */
 export interface Verbs {
   /**
    * List items, conversations, folders, or counts under `scope` (Amendment 14):
@@ -95,8 +103,6 @@ export interface VerbsDeps {
   readonly freshness?: Pick<Queue, 'requestFreshness'>;
   /** Optional Analyst system prompt override for `answer`. */
   readonly answerSystemPrompt?: string;
-  /** Active vector index version for `search` and `answer` retrieval. */
-  readonly activeIndexVersion?: string | (() => string | undefined);
   /** Optional injectable clock (epoch ms) for deterministic `call_id` TTL handling; defaults to Date.now. */
   readonly nowMs?: () => number;
 }

@@ -67,6 +67,32 @@ export function secureUnitKey(row: {
 
 declare const READ_SCOPE_BRAND: unique symbol;
 
+/**
+ * Immutable read-only view over a private copy of allowed Secure unit keys on a minted
+ * `ReadScope` (L0 Amendment 24). Intentionally a small frozen object (`has`, `size`, iteration)
+ * rather than a `Set` instance so callers holding a scope cannot widen membership via
+ * `Set.prototype.add.call(...)` or type casts.
+ */
+export interface ReadonlySecureUnits extends Iterable<string> {
+  readonly size: number;
+  has(unit: string): boolean;
+  [Symbol.iterator](): IterableIterator<string>;
+}
+
+function createReadonlySecureUnits(units: ReadonlySecureUnits): ReadonlySecureUnits {
+  const copy = new Set<string>(units);
+  const snapshot = Object.freeze([...copy]);
+  return Object.freeze<ReadonlySecureUnits>({
+    size: copy.size,
+    has(unit: string): boolean {
+      return copy.has(unit);
+    },
+    [Symbol.iterator](): IterableIterator<string> {
+      return snapshot[Symbol.iterator]();
+    },
+  });
+}
+
 export interface ReadScope {
   readonly [READ_SCOPE_BRAND]: true;
   readonly maxLevel: ReadableLevel;
@@ -74,11 +100,11 @@ export interface ReadScope {
   readonly reason?: string;
   /**
    * Present only on a scope minted for a caller under the raw Secure limit (L0 Amendment 24).
-   * A row above Private is returned with its content only if `secureUnitKey(row)` is in the set.
+   * A row above Private is returned with its content only if `secureUnitKey(row)` is in the view.
    * Every other row above Private is returned exactly as a Private scope returns it.
    * Absent: the scope's `maxLevel` alone decides, as before.
    */
-  readonly secureUnits?: ReadonlySet<string>;
+  readonly secureUnits?: ReadonlySecureUnits;
 }
 
 /** Module-private registry of minted ReadScopes so plain/spread objects are rejected at runtime. */
@@ -107,14 +133,15 @@ export function createPrivateReadScope(callerId: string): ReadScope {
  * Sole constructor for a ReadScope with maxLevel > 0.
  * Enforced by check-boundaries rule 3: only `olympus/src/gate/**` (plus tests/conformance) may call this.
  * Secret (30) is never readable and is rejected at runtime.
- * With `secureUnits` present (L0 Amendment 24), `maxLevel` must be `LEVEL_SECURE`; the set is copied
- * and the scope is frozen. An empty set is allowed.
+ * With `secureUnits` present (L0 Amendment 24), `maxLevel` must be `LEVEL_SECURE`; the units are
+ * copied into a private set exposed only through a frozen `ReadonlySecureUnits` view, and the
+ * scope is frozen. An empty set is allowed.
  */
 export function createElevatedReadScope(params: {
   readonly maxLevel: ReadableLevel;
   readonly callerId: string;
   readonly reason: string;
-  readonly secureUnits?: ReadonlySet<string>;
+  readonly secureUnits?: ReadonlySecureUnits;
 }): ReadScope {
   if (!params.callerId.trim()) {
     throw new Error('ReadScope requires a non-empty callerId');
@@ -131,9 +158,7 @@ export function createElevatedReadScope(params: {
     );
   }
   const copiedUnits =
-    params.secureUnits !== undefined
-      ? Object.freeze(new Set<string>(params.secureUnits))
-      : undefined;
+    params.secureUnits !== undefined ? createReadonlySecureUnits(params.secureUnits) : undefined;
   const scope = Object.freeze({
     maxLevel: params.maxLevel,
     callerId: params.callerId,
@@ -239,6 +264,12 @@ export interface Person {
 }
 
 export type IdentityKind = 'phone' | 'email' | 'handle' | 'provider_id' | (string & {});
+/** The identity kinds that are the same wherever they are seen (L0 Amendment 25). Closed. */
+export const STRONG_IDENTITY_KINDS = ['email', 'phone'] as const;
+export type StrongIdentityKind = (typeof STRONG_IDENTITY_KINDS)[number];
+export function isStrongIdentityKind(kind: string): kind is StrongIdentityKind {
+  return (STRONG_IDENTITY_KINDS as readonly string[]).includes(kind);
+}
 export type IdentityNameSource = 'contact' | 'profile' | 'raw';
 
 export interface Identity {

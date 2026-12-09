@@ -83,6 +83,7 @@ export async function seedScopeUnitsArchive(
 ): Promise<SeededScopeUnitsArchive> {
   const { seedAccount, settlePrivateViaJudge } = helpers;
   const accountId = await seedAccount(store);
+  await store.setActiveIndexVersion('v1');
   const baseTs = Date.UTC(2026, 11, 9, 4, 0);
 
   const folder = await store.upsertFolder({

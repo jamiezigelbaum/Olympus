@@ -58,8 +58,8 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         const listed = await store.listConversations(privateScope, {
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
         });
-        expect(listed).toHaveLength(1);
-        expect(listed[0]?.conversation_id).toBe(primary.id);
+        expect(listed.conversations).toHaveLength(1);
+        expect(listed.conversations[0]?.conversation_id).toBe(primary.id);
 
         const window = await store.getConversationWindow(privateScope, primary.id, 10);
         expect(window.map((i) => i.id)).toEqual([written.item_id]);
@@ -159,9 +159,9 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         const listed = await store.listConversations(privateScope, {
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
         });
-        expect(listed).toHaveLength(1);
-        expect(listed[0]?.conversation_id).toBe(convA.id);
-        expect(listed.some((c) => c.conversation_id === convB.id)).toBe(false);
+        expect(listed.conversations).toHaveLength(1);
+        expect(listed.conversations[0]?.conversation_id).toBe(convA.id);
+        expect(listed.conversations.some((c) => c.conversation_id === convB.id)).toBe(false);
       } finally {
         await store.close();
       }
@@ -271,8 +271,8 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         const listed = await store.listConversations(privateScope, {
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
         });
-        expect(listed).toHaveLength(1);
-        expect(listed[0]?.conversation_id).toBe(convC.id);
+        expect(listed.conversations).toHaveLength(1);
+        expect(listed.conversations[0]?.conversation_id).toBe(convC.id);
 
         const window = await store.getConversationWindow(privateScope, convC.id, 10);
         expect(window.map((i) => i.id)).toEqual([itemA.item_id, itemB.item_id, itemC.item_id]);
@@ -505,10 +505,10 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         });
         expect(replaced.applied).toBe(true);
 
+        await store.setActiveIndexVersion('v1');
         const pendingBefore = await store.nextPendingWork('embed', {
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
           now_ms: baseTs + 3000,
-          active_index_version: 'v1',
         });
         const beforeIds = new Set(pendingBefore.map((p) => p.item_id));
         expect(beforeIds.has(b1.item_id)).toBe(false);
@@ -540,7 +540,6 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         const pendingAfter = await store.nextPendingWork('embed', {
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
           now_ms: baseTs + 4000,
-          active_index_version: 'v1',
         });
         const afterIds = new Set(pendingAfter.map((p) => p.item_id));
         expect(afterIds.has(b1.item_id)).toBe(true);
@@ -675,9 +674,9 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         const listed = await store.listConversations(privateScope, {
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
         });
-        expect(listed).toHaveLength(2);
-        const dmCard = listed.find((c) => c.conversation_id === dmConv.id);
-        const groupCard = listed.find((c) => c.conversation_id === groupConv.id);
+        expect(listed.conversations).toHaveLength(2);
+        const dmCard = listed.conversations.find((c) => c.conversation_id === dmConv.id);
+        const groupCard = listed.conversations.find((c) => c.conversation_id === groupConv.id);
         expect(dmCard?.title).toBe('Direct Chat');
         expect(groupCard?.title).toBe('Group Chat');
         expect(
