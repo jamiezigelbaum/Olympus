@@ -29,6 +29,7 @@ import {
   readTextFile,
   validateRecordDoc,
   type RunInputs,
+  type SealedRunInputs,
 } from './schema.ts';
 
 export type RecordValidationStatus = 'pass' | 'incomplete' | 'fail';
@@ -144,8 +145,7 @@ const percentile = (vals: readonly number[], p: number): number | null => {
   return round(s[Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))]!, 4); // number-ok: pct
 };
 const sha256Bytes = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-function readBytesOpt(filePath: string, inputs?: RunInputs): Buffer | null {
-  if (inputs) return inputs.readBytesOptional(filePath);
+function readBytesOpt(filePath: string): Buffer | null {
   try {
     return readBytesFile(filePath);
   } catch (err) {
@@ -154,13 +154,25 @@ function readBytesOpt(filePath: string, inputs?: RunInputs): Buffer | null {
   }
 }
 
+function readBytesForValidation(filePath: string, inputs?: SealedRunInputs): Buffer | null {
+  if (inputs) return inputs.has(filePath) ? inputs.readBytes(filePath) : null;
+  return readBytesOpt(filePath);
+}
+
+export function readCommitSha(repoRoot: string): string {
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+}
+
 export function countStatuses(list: readonly CheckStatus[]): StatusCounts {
   const c: StatusCounts = { pass: 0, fail: 0, not_graded: 0 };
   for (const s of list) c[s]++;
   return c;
 }
 
-export function loadP10Result(filePath: string, inputs?: RunInputs): P10TestResult {
+export function loadP10Result(
+  filePath: string,
+  inputs?: RunInputs | SealedRunInputs,
+): P10TestResult {
   const doc = inputs
     ? inputs.loadDocument<P10TestResult>(filePath, 'p10')
     : loadDocument<P10TestResult>(filePath, 'p10');
@@ -228,7 +240,7 @@ export function measurePackageLines(
   repoRoot: string,
   ceilings: Record<string, number>,
   threshold: number,
-  inputs?: RunInputs,
+  inputs?: RunInputs | SealedRunInputs,
 ): MilestoneRecord['package_lines'] {
   assertKnownCeilings(ceilings);
   const packages: Record<string, { lines: number; ceiling: number | null }> = {};
@@ -248,9 +260,12 @@ export function measurePackageLines(
   return { packages, files_over_threshold: over, threshold_lines: threshold };
 }
 
-export function countNamedLimits(repoRoot: string, inputs?: RunInputs): number | null {
+export function countNamedLimits(
+  repoRoot: string,
+  inputs?: RunInputs | SealedRunInputs,
+): number | null {
   const p = join(repoRoot, 'v2', 'packages', 'memory-core', 'src', 'limits.ts');
-  const bytes = readBytesOpt(p, inputs);
+  const bytes = inputs ? inputs.readBytes(p) : readBytesOpt(p);
   return bytes ? (bytes.toString('utf8').match(/^\s*[A-Z][A-Z0-9_]+\s*:/gm) ?? []).length : null;
 }
 
@@ -291,16 +306,17 @@ export function computeRssSlope(samples: readonly RssSample[]): RssSlopeReport {
 export function hashProtectedFiles(
   repoRoot: string,
   listPath?: string,
-  inputs?: RunInputs,
+  inputs?: RunInputs | SealedRunInputs,
 ): Record<string, string | null> {
   if (!listPath) return {};
-  const listBytes = readBytesOpt(listPath, inputs);
+  const listBytes = inputs ? inputs.readBytes(listPath) : readBytesOpt(listPath);
   if (!listBytes) return {};
   const out: Record<string, string | null> = {};
   for (const raw of listBytes.toString('utf8').split('\n')) {
     const rel = raw.trim();
     if (!rel || rel.startsWith('#')) continue;
-    const bytes = readBytesOpt(join(repoRoot, rel), inputs);
+    const full = join(repoRoot, rel);
+    const bytes = inputs ? inputs.readBytes(full) : readBytesOpt(full);
     out[rel] = bytes ? sha256Bytes(bytes) : null;
   }
   return out;
@@ -327,11 +343,16 @@ type VerifiedExternalReceipt =
 function loadVerifiedExternalReceipt(
   spec: TargetSpec,
   ev: TargetEvidenceRow | undefined,
-  opts: { repoRoot: string; runId: string; commitSha: string; inputs?: RunInputs },
+  opts: {
+    repoRoot: string;
+    runId: string;
+    commitSha: string;
+    inputs?: RunInputs | SealedRunInputs;
+  },
 ): VerifiedExternalReceipt | null {
   if (!ev || !spec.producer || spec.source_file.startsWith('grader:')) return null;
   const full = isAbsolute(ev.source_file) ? ev.source_file : join(opts.repoRoot, ev.source_file);
-  const bytes = readBytesOpt(full, opts.inputs);
+  const bytes = opts.inputs ? opts.inputs.readBytes(full) : readBytesOpt(full);
   if (!bytes || sha256Bytes(bytes) !== ev.sha256.toLowerCase()) return null;
   try {
     if (spec.id === 'P13') {
@@ -405,11 +426,12 @@ export function buildMilestoneRecord(inp: {
   longFileLines: number;
   loadLabel: string;
   measurementPoint: string;
-  inputs?: RunInputs;
+  inputs?: RunInputs | SealedRunInputs;
+  packageLines?: MilestoneRecord['package_lines'];
+  namedLimitsCount?: number | null;
+  protectedFileChecksums?: Record<string, string | null>;
 }): MilestoneRecord {
-  const sha =
-    inp.commitSha ??
-    execFileSync('git', ['rev-parse', 'HEAD'], { cwd: inp.repoRoot, encoding: 'utf8' }).trim();
+  const sha = inp.commitSha ?? readCommitSha(inp.repoRoot);
   const kept = inp.askResults.filter((r) => r.status === 'kept');
   const open = inp.askResults.filter((r) => r.status === 'open');
   const byVerb = (t: string) =>
@@ -596,10 +618,17 @@ export function buildMilestoneRecord(inp: {
       results: inp.askResults,
     },
     targets,
-    package_lines: measurePackageLines(inp.repoRoot, inp.ceilings, inp.longFileLines, inp.inputs),
-    named_limits_count: countNamedLimits(inp.repoRoot, inp.inputs),
+    package_lines:
+      inp.packageLines ??
+      measurePackageLines(inp.repoRoot, inp.ceilings, inp.longFileLines, inp.inputs),
+    named_limits_count:
+      inp.namedLimitsCount !== undefined
+        ? inp.namedLimitsCount
+        : countNamedLimits(inp.repoRoot, inp.inputs),
     indexing_rss_slope: rssSlope,
-    protected_file_checksums: hashProtectedFiles(inp.repoRoot, inp.protectedFilesList, inp.inputs),
+    protected_file_checksums:
+      inp.protectedFileChecksums ??
+      hashProtectedFiles(inp.repoRoot, inp.protectedFilesList, inp.inputs),
   };
 }
 
@@ -613,7 +642,7 @@ export interface RecordVerdict {
 
 export function validateMilestoneRecord(
   raw: unknown,
-  opts: { repoRoot?: string; inputs?: RunInputs } = {},
+  opts: { repoRoot?: string; inputs?: SealedRunInputs } = {},
 ): RecordVerdict {
   const schemaErrs = checkSchema(validateRecordDoc, raw);
   if (schemaErrs.length) {
@@ -685,7 +714,7 @@ export function validateMilestoneRecord(
         : opts.repoRoot
           ? join(opts.repoRoot, row.source_file)
           : row.source_file;
-      const bytes = readBytesOpt(full, opts.inputs);
+      const bytes = readBytesForValidation(full, opts.inputs);
       if (!bytes) incomplete.push(`targets.file_missing:${spec.id}`);
       else if (sha256Bytes(bytes) !== row.sha256.toLowerCase()) {
         incomplete.push(`targets.checksum_mismatch:${spec.id}`);
@@ -703,7 +732,7 @@ export function validateMilestoneRecord(
 
   if (opts.repoRoot) {
     for (const [rel, expected] of Object.entries(rec.protected_file_checksums)) {
-      const bytes = readBytesOpt(join(opts.repoRoot, rel), opts.inputs);
+      const bytes = readBytesForValidation(join(opts.repoRoot, rel), opts.inputs);
       if (!expected || !bytes || sha256Bytes(bytes) !== expected.toLowerCase()) {
         err.push(`protected_file_checksum_mismatch:${rel}`);
       }

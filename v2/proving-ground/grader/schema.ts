@@ -5,7 +5,7 @@
  * (`wx`) and written solely through its open handle; run inputs are opened once and
  * read through one handle.
  */
-import { closeSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { closeSync, openSync, readSync, writeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { Ajv, type SchemaObject, type ValidateFunction } from 'ajv';
 import ts from 'typescript';
@@ -33,10 +33,19 @@ const TYPE_FILES = [
 const decls = new Map<string, ts.InterfaceDeclaration | ts.TypeAliasDeclaration>();
 const consts = new Map<string, ts.Expression>();
 
+const READ_CHUNK_BYTES = 65536; // number-ok: handle read buffer size
+
 function readBytesViaHandle(filePath: string): Buffer {
   const fd = openSync(filePath, 'r');
   try {
-    return readFileSync(fd);
+    const chunks: Buffer[] = [];
+    const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
   } finally {
     closeSync(fd);
   }
@@ -47,9 +56,12 @@ export const readTextFile = (filePath: string): string =>
   readBytesViaHandle(filePath).toString('utf8');
 export const parseJson = (raw: string): unknown => JSON.parse(raw);
 
+const TYPE_FILE_SEED: Array<readonly [string, Buffer]> = [];
 for (const rel of TYPE_FILES) {
-  const txt = readTextFile(resolve(V2_DIR, rel));
-  const sf = ts.createSourceFile(rel, txt, ts.ScriptTarget.Latest, true);
+  const full = resolve(V2_DIR, rel);
+  const bytes = readBytesViaHandle(full);
+  TYPE_FILE_SEED.push([full, bytes]);
+  const sf = ts.createSourceFile(rel, bytes.toString('utf8'), ts.ScriptTarget.Latest, true);
   for (const st of sf.statements) {
     if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) decls.set(st.name.text, st);
     else if (ts.isVariableStatement(st)) {
@@ -93,7 +105,7 @@ const NON_EMPTY = wSet(
     'approval_id approval_url source account_id conversation_id conversation_query folder person ' +
     'author parent_item_id display_name fact commit_sha generated_at promise how_checked detail ' +
     'test_file run_at name unit load measurement_point source_file path result_file kind ' +
-    'engine_url token_file secure_token_file archive_dir output_file models_file proxy_log ' +
+    'engine_url token_file secure_token_file archive_dir output_dir models_file ' +
     'transcript_file rss_log ceilings_file p10_result target_evidence upstream_url token ' +
     'provider_item_id method run_id producer host target_id',
 );
@@ -414,12 +426,9 @@ export const FILTER_KEYS = Object.keys(
   schemaFromType('ItemFilter').properties ?? {},
 ) as readonly (keyof ItemFilter)[];
 export const MEDIA_KINDS = schemaFromType('MediaKind').enum as readonly MediaKind[];
-type RunOutKey = 'output_file' | 'proxy_log';
 const runKeys = Object.keys(schemaFromType('RunConfig').properties ?? {}) as (keyof RunConfig)[];
-const runOutSet = wSet('output_file proxy_log');
-const runNonPath = wSet('run_id engine_url poll_max_attempts poll_interval_ms');
-export const RUN_OUTPUT_FIELDS = runKeys.filter((k) => runOutSet.has(k)) as readonly RunOutKey[];
-export const RUN_INPUT_PATH_FIELDS = runKeys.filter((k) => !runOutSet.has(k) && !runNonPath.has(k));
+const runNonInputPath = wSet('run_id engine_url output_dir poll_max_attempts poll_interval_ms');
+export const RUN_INPUT_PATH_FIELDS = runKeys.filter((k) => !runNonInputPath.has(k));
 
 export interface GraderOutputHandle {
   write(chunk: string): void;
@@ -469,34 +478,25 @@ export function createGraderFile(filePath: string, content = ''): GraderOutputHa
   };
 }
 
-export class RunInputs {
-  private readonly cache = new Map<string, Buffer | null>();
+const SEAL_TOKEN: unique symbol = Symbol('SealedRunInputs');
 
-  constructor(seed: ReadonlyArray<readonly [string, Buffer]> = []) {
-    for (const [filePath, bytes] of seed) this.cache.set(resolve(filePath), bytes);
+export class SealedRunInputs {
+  readonly [SEAL_TOKEN] = true;
+  private readonly cache: ReadonlyMap<string, Buffer>;
+
+  constructor(cache: ReadonlyMap<string, Buffer>, token: typeof SEAL_TOKEN) {
+    if (token !== SEAL_TOKEN) throw new Error('sealed_run_inputs_requires_seal');
+    this.cache = new Map(cache);
   }
 
-  readBytesOptional(filePath: string): Buffer | null {
-    const key = resolve(filePath);
-    if (this.cache.has(key)) return this.cache.get(key)!;
-    try {
-      const bytes = readBytesViaHandle(key);
-      this.cache.set(key, bytes);
-      return bytes;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        this.cache.set(key, null);
-        return null;
-      }
-      throw err;
-    }
+  has(filePath: string): boolean {
+    return this.cache.has(resolve(filePath));
   }
 
   readBytes(filePath: string): Buffer {
-    const bytes = this.readBytesOptional(filePath);
-    if (bytes === null) {
-      throw Object.assign(new Error(`ENOENT:${filePath}`), { code: 'ENOENT' });
-    }
+    const key = resolve(filePath);
+    const bytes = this.cache.get(key);
+    if (bytes === undefined) throw new Error(`run_inputs_sealed:${key}`);
     return bytes;
   }
 
@@ -505,14 +505,49 @@ export class RunInputs {
   }
 
   loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
-    const bytes = this.readBytesOptional(filePath);
-    if (bytes === null) throw new Error(`document_missing:${name}:${filePath}`);
+    return parseDocumentBytes<T>(this.readBytes(filePath), name);
+  }
+}
+
+export class RunInputs {
+  private readonly cache = new Map<string, Buffer>();
+  private sealed = false;
+
+  constructor(seed: ReadonlyArray<readonly [string, Buffer]> = []) {
+    for (const [filePath, bytes] of TYPE_FILE_SEED) this.cache.set(resolve(filePath), bytes);
+    for (const [filePath, bytes] of seed) this.cache.set(resolve(filePath), bytes);
+  }
+
+  readBytes(filePath: string): Buffer {
+    const key = resolve(filePath);
+    const cached = this.cache.get(key);
+    if (cached !== undefined) return cached;
+    if (this.sealed) throw new Error(`run_inputs_sealed:${key}`);
+    const bytes = readBytesViaHandle(key);
+    this.cache.set(key, bytes);
+    return bytes;
+  }
+
+  readText(filePath: string): string {
+    return this.readBytes(filePath).toString('utf8');
+  }
+
+  loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
+    let bytes: Buffer;
+    try {
+      bytes = this.readBytes(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new Error(`document_missing:${name}:${filePath}`);
+      }
+      throw err;
+    }
     return parseDocumentBytes<T>(bytes, name);
   }
 
-  loadDocumentOptional<T>(filePath: string, name: DocumentSchemaName): T | null {
-    const bytes = this.readBytesOptional(filePath);
-    return bytes === null ? null : parseDocumentBytes<T>(bytes, name);
+  seal(): SealedRunInputs {
+    this.sealed = true;
+    return new SealedRunInputs(this.cache, SEAL_TOKEN);
   }
 }
 
@@ -717,7 +752,15 @@ export const REPLY_VALIDATORS: Readonly<Record<string, ValidateFunction>> = comp
 export const checkSchema = (fn: ValidateFunction, data: unknown): string[] =>
   fn(data)
     ? []
-    : (fn.errors ?? []).map((e) => `${e.instancePath || '/'}:${e.keyword}:${e.message ?? ''}`);
+    : (fn.errors ?? []).map((e) => {
+        const extra =
+          e.keyword === 'additionalProperties' &&
+          typeof (e.params as { additionalProperty?: unknown } | undefined)?.additionalProperty ===
+            'string'
+            ? `:${(e.params as { additionalProperty: string }).additionalProperty}`
+            : '';
+        return `${e.instancePath || '/'}:${e.keyword}:${e.message ?? ''}${extra}`;
+      });
 export function assertSchema(fn: ValidateFunction, data: unknown, tag: string): void {
   const errs = checkSchema(fn, data);
   if (errs.length) throw new Error(`${tag}:${errs.join(';')}`);

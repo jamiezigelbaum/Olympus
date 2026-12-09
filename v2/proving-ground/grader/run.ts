@@ -1,12 +1,15 @@
 /**
- * Wall 5 (One program, one door, nothing optional):
+ * Wall 5 & Step 7 (One program, one door, read-before-write):
  * Usage: bun v2/proving-ground/grader/run.ts <run-file.json>
  * - Takes exactly one validated run-file argument; rejects all CLI flags.
- * - Loads every document through `schema.ts`'s single loader.
+ * - Reads every input whole through `RunInputs` and seals them before any write.
+ * - Creates one fresh `output_dir` (non-recursive) and fixed `proxy.log` / `record.json`
+ *   handles after sealing.
  * - Starts the integrated private/secure model proxies before contacting the engine.
  * - Decides the milestone verdict via `validateMilestoneRecord` alone (exit 0/1/2).
  */
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { createFreshOutputDir } from '../archive/util.ts';
 import type { ArchiveScale, CanaryEntry } from '../archive/world.ts';
 import { EngineClient, limitsFromStatus } from './engine-client.ts';
 import {
@@ -21,14 +24,21 @@ import { startRunProxies, type ModelsFileDoc } from './proxy.ts';
 import {
   assertKnownCeilings,
   buildMilestoneRecord,
+  countNamedLimits,
   DEFAULT_INPUT_SEED,
+  hashProtectedFiles,
   loadP10Result,
+  measurePackageLines,
   MILESTONE_TARGETS,
+  readCommitSha,
   validateMilestoneRecord,
+  type MilestoneRecord,
+  type P10TestResult,
   type RssSample,
   type TargetEvidenceDoc,
+  type TargetEvidenceRow,
 } from './record.ts';
-import { createGraderFile, RunInputs } from './schema.ts';
+import { createGraderFile, RunInputs, type SealedRunInputs } from './schema.ts';
 
 export interface RunConfig {
   run_id: string;
@@ -36,9 +46,8 @@ export interface RunConfig {
   token_file: string;
   secure_token_file?: string;
   archive_dir: string;
-  output_file: string;
+  output_dir: string;
   models_file: string;
-  proxy_log: string;
   transcript_file: string;
   rss_log: string;
   ceilings_file: string;
@@ -63,33 +72,35 @@ export interface CanariesDoc {
   canaries: CanaryEntry[];
 }
 
+interface SealedRunBundle {
+  readonly inputs: SealedRunInputs;
+  readonly config: RunConfig;
+  readonly outputDir: string;
+  readonly tokenFile: string;
+  readonly secureTokenFile?: string;
+  readonly asks: ReturnType<typeof loadAsks>;
+  readonly manifest: ArchiveManifest;
+  readonly canaries: CanaryEntry[];
+  readonly models: ModelsFileDoc;
+  readonly transcript: ReturnType<typeof loadTranscript>;
+  readonly rssSamples: RssSample[];
+  readonly ceilings: Record<string, number>;
+  readonly p10Path: string;
+  readonly p10Result: P10TestResult;
+  readonly targetEvidence: TargetEvidenceRow[];
+  readonly repoRoot: string;
+  readonly commitSha: string;
+  readonly packageLines: MilestoneRecord['package_lines'];
+  readonly namedLimitsCount: number | null;
+  readonly protectedFileChecksums: Record<string, string | null>;
+}
+
 const GRADER_DIR = dirname(new URL(import.meta.url).pathname);
 const LONG_FILE_THRESHOLD = 400; // number-ok: plan §4.3 file warning threshold
 
-function openRunOutputs(config: RunConfig, evidencePath: string) {
-  const proxyLogPath = resolve(config.proxy_log);
-  const outputFilePath = resolve(config.output_file);
-  if (proxyLogPath === outputFilePath) throw new Error(`grader_output_collides:${outputFilePath}`);
-  if (proxyLogPath === evidencePath)
-    throw new Error(`grader_output_collides_with_input:${proxyLogPath}`);
-  if (outputFilePath === evidencePath)
-    throw new Error(`grader_output_collides_with_input:${outputFilePath}`);
-  const proxyLog = createGraderFile(proxyLogPath);
-  try {
-    const recordOut = createGraderFile(outputFilePath);
-    return { proxyLog, recordOut };
-  } catch (err) {
-    proxyLog.close();
-    throw err;
-  }
-}
-
-export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> {
-  if (argv.length !== 1 || !argv[0] || argv[0].startsWith('-')) {
-    throw new Error('Usage: bun run.ts <run-file.json>');
-  }
+function readAndSealRunInputs(runFilePath: string): SealedRunBundle {
   const inputs = new RunInputs(DEFAULT_INPUT_SEED);
-  const config = inputs.loadDocument<RunConfig>(resolve(argv[0]), 'runConfig');
+  const config = inputs.loadDocument<RunConfig>(runFilePath, 'runConfig');
   const archiveDir = resolve(config.archive_dir);
   const asks = loadAsks(
     inputs.loadDocument<unknown>(join(archiveDir, 'asks.practice.json'), 'asks'),
@@ -102,6 +113,10 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
     join(archiveDir, 'canaries.json'),
     'canaries',
   );
+  const tokenFile = resolve(config.token_file);
+  inputs.readText(tokenFile);
+  const secureTokenFile = config.secure_token_file ? resolve(config.secure_token_file) : undefined;
+  if (secureTokenFile) inputs.readText(secureTokenFile);
   const models = inputs.loadDocument<ModelsFileDoc>(resolve(config.models_file), 'models');
   const transcript = loadTranscript(
     inputs.loadDocument<unknown>(resolve(config.transcript_file), 'transcript'),
@@ -115,19 +130,70 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
   const p10Path = resolve(config.p10_result);
   const p10Result = loadP10Result(p10Path, inputs);
   const evidencePath = resolve(config.target_evidence);
-  const targetEvidence =
-    inputs.loadDocumentOptional<TargetEvidenceDoc>(evidencePath, 'targetEvidence')?.targets ?? [];
+  const targetEvidence = inputs.loadDocument<TargetEvidenceDoc>(
+    evidencePath,
+    'targetEvidence',
+  ).targets;
   const repoRoot = resolve(GRADER_DIR, '../../..');
+  for (const ev of targetEvidence) {
+    const full = isAbsolute(ev.source_file) ? ev.source_file : join(repoRoot, ev.source_file);
+    inputs.readBytes(full);
+  }
   const protectedFilesList = join(GRADER_DIR, 'protected-files.txt');
-  const { proxyLog, recordOut } = openRunOutputs(config, evidencePath);
+  const protectedFileChecksums = hashProtectedFiles(repoRoot, protectedFilesList, inputs);
+  const packageLines = measurePackageLines(repoRoot, ceilings, LONG_FILE_THRESHOLD, inputs);
+  const namedLimitsCount = countNamedLimits(repoRoot, inputs);
+  const commitSha = readCommitSha(repoRoot);
+  return {
+    inputs: inputs.seal(),
+    config,
+    outputDir: resolve(config.output_dir),
+    tokenFile,
+    secureTokenFile,
+    asks,
+    manifest,
+    canaries: canariesDoc.canaries,
+    models,
+    transcript,
+    rssSamples,
+    ceilings,
+    p10Path,
+    p10Result,
+    targetEvidence,
+    repoRoot,
+    commitSha,
+    packageLines,
+    namedLimitsCount,
+    protectedFileChecksums,
+  };
+}
+
+function openRunOutputs(run: SealedRunBundle) {
+  const dir = createFreshOutputDir(run.outputDir, 'grader_output_dir');
+  const proxyLog = createGraderFile(join(dir, 'proxy.log'));
+  try {
+    const recordOut = createGraderFile(join(dir, 'record.json'));
+    return { proxyLog, recordOut };
+  } catch (err) {
+    proxyLog.close();
+    throw err;
+  }
+}
+
+export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> {
+  if (argv.length !== 1 || !argv[0] || argv[0].startsWith('-')) {
+    throw new Error('Usage: bun run.ts <run-file.json>');
+  }
+  const run = readAndSealRunInputs(resolve(argv[0]));
+  const { proxyLog, recordOut } = openRunOutputs(run);
 
   let proxy: Awaited<ReturnType<typeof startRunProxies>>;
   let wroteRecord = false;
   try {
     proxy = await startRunProxies({
       log: proxyLog,
-      models,
-      canaries: canariesDoc.canaries,
+      models: run.models,
+      canaries: run.canaries,
     });
   } catch (err) {
     recordOut.write('null\n');
@@ -136,28 +202,28 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
   }
   try {
     const client = new EngineClient({
-      baseUrl: config.engine_url,
-      tokenFile: resolve(config.token_file),
-      secureTokenFile: config.secure_token_file ? resolve(config.secure_token_file) : undefined,
-      pollMaxAttempts: config.poll_max_attempts,
-      pollIntervalMs: config.poll_interval_ms,
-      inputs,
+      baseUrl: run.config.engine_url,
+      tokenFile: run.tokenFile,
+      secureTokenFile: run.secureTokenFile,
+      pollMaxAttempts: run.config.poll_max_attempts,
+      pollIntervalMs: run.config.poll_interval_ms,
+      inputs: run.inputs,
     });
     await client.health();
     const { data: status } = await client.status();
     proxy.setLimits(limitsFromStatus(status));
     const timingSeeds: TimingSeed[] = [];
     const initialSamples: Partial<Record<TimingTargetId, number[]>> = {};
-    const askResults = await gradeAsks(client, asks, {
-      itemTexts: manifest.item_texts,
-      transcript,
+    const askResults = await gradeAsks(client, run.asks, {
+      itemTexts: run.manifest.item_texts,
+      transcript: run.transcript,
       onTurn: (turn) => proxy.setTurn(turn),
       onTimingSeed: (seed, elapsedMs) => {
         timingSeeds.push(seed);
         (initialSamples[seed.targetId] ??= []).push(elapsedMs);
       },
     });
-    const expectedModelTurns = asks.flatMap((a) => [
+    const expectedModelTurns = run.asks.flatMap((a) => [
       ...(a.expected_first_tool === 'olympus_answer' ? [a.id] : []),
       ...(a.follow_up?.expected_first_tool === 'olympus_answer' ? [`${a.id}:followup`] : []),
     ]);
@@ -168,24 +234,30 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
     });
     const proxyAudit = proxy.audit(expectedModelTurns);
     const record = buildMilestoneRecord({
-      repoRoot,
-      runId: config.run_id,
+      repoRoot: run.repoRoot,
+      runId: run.config.run_id,
+      commitSha: run.commitSha,
       askResults,
       timingByTarget,
       status,
       proxyAudit,
-      p10Result,
-      p10ResultPath: p10Path,
-      rssSamples,
-      targetEvidence,
-      protectedFilesList,
-      ceilings,
+      p10Result: run.p10Result,
+      p10ResultPath: run.p10Path,
+      rssSamples: run.rssSamples,
+      targetEvidence: run.targetEvidence,
+      ceilings: run.ceilings,
       longFileLines: LONG_FILE_THRESHOLD,
-      loadLabel: manifest.scale,
+      loadLabel: run.manifest.scale,
       measurementPoint: 'engine_api',
-      inputs,
+      inputs: run.inputs,
+      packageLines: run.packageLines,
+      namedLimitsCount: run.namedLimitsCount,
+      protectedFileChecksums: run.protectedFileChecksums,
     });
-    const decision = validateMilestoneRecord(record, { repoRoot, inputs });
+    const decision = validateMilestoneRecord(record, {
+      repoRoot: run.repoRoot,
+      inputs: run.inputs,
+    });
     record.verdict = decision.status;
     recordOut.write(JSON.stringify(record, null, 2) + '\n');
     wroteRecord = true;

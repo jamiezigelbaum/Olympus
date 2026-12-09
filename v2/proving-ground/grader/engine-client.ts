@@ -35,7 +35,12 @@ import {
   type VerbSearchRequest,
 } from '../../packages/olympus/src/engine/api-types.ts';
 import type { TurnContext } from '../archive/asks.ts';
-import { readTextFile, validateReplyByRoute, type RunInputs } from './schema.ts';
+import {
+  readTextFile,
+  validateReplyByRoute,
+  type RunInputs,
+  type SealedRunInputs,
+} from './schema.ts';
 
 export class EngineHttpError extends Error {
   readonly status: number;
@@ -141,7 +146,7 @@ export class EngineClient {
     secureTokenFile?: string;
     pollIntervalMs?: number;
     pollMaxAttempts?: number;
-    inputs?: RunInputs;
+    inputs?: RunInputs | SealedRunInputs;
   }) {
     const read = (p: string) => (opts.inputs ? opts.inputs.readText(p) : readTextFile(p));
     this.base = opts.baseUrl.replace(/\/+$/, '');
