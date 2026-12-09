@@ -1,10 +1,9 @@
 // ManageExecutor for source setup operations: connect_source, disconnect_source, sync_now
-// (Lane L16, Amendments 11, 13, 21, 43, 44). Source-agnostic: dispatches solely on auth.kind.
+// (Lane L16, Amendments 11, 13, 21, 43, 44, 46). Source-agnostic: dispatches solely on auth.kind.
 
 import type {
   Account,
   CallerContext,
-  Connector,
   FreshnessReport,
   SourceDescriptor,
 } from '@olympus/memory-core';
@@ -17,7 +16,7 @@ import {
 import type { ManageOperation, ManageSetupOp, SignInStep } from '../engine/api-types.ts';
 import { createOAuthCoordinator } from './oauth.ts';
 import { createSessionCoordinator } from './session.ts';
-import type { SourceOperations, SourceOperationsDeps } from './types.ts';
+import type { AccountLock, SourceOperations, SourceOperationsDeps } from './types.ts';
 
 const HANDLED_OPS = new Set<ManageSetupOp['op']>([
   'connect_source',
@@ -25,52 +24,146 @@ const HANDLED_OPS = new Set<ManageSetupOp['op']>([
   'sync_now',
 ]);
 
-function settledSetup(summary: string, signIn?: SignInStep): ManageExecution {
+type SyncAccountOutcome = 'done' | 'timed_out' | 'failed';
+
+interface SyncAccountEntry {
+  readonly account_id: string;
+  readonly source: string;
+  readonly outcome: SyncAccountOutcome;
+  readonly reason?: string;
+}
+
+function settledSetup(
+  summary: string,
+  options?: { readonly signIn?: SignInStep; readonly detail?: Readonly<Record<string, unknown>> },
+): ManageExecution {
   return {
     status: 'settled',
-    outcome: { status: 'done', action: 'setup', summary, ...(signIn ? { sign_in: signIn } : {}) },
+    outcome: {
+      status: 'done',
+      action: 'setup',
+      summary,
+      ...(options?.signIn ? { sign_in: options.signIn } : {}),
+      ...(options?.detail ? { detail: options.detail } : {}),
+    },
   };
 }
 
-function summarizeFreshness(displayName: string, report: FreshnessReport): string {
-  const entry = report.sources[0];
-  if (!entry) return `Sync completed for ${displayName}.`;
-  if (entry.outcome === 'cap_reached')
-    return `Daily spend cap reached while syncing ${displayName}.`;
-  if (entry.outcome === 'timed_out')
-    return `Sync for ${displayName} is continuing in the background.`;
-  if (entry.outcome === 'failed') {
-    return entry.error === 'auth_expired'
-      ? `Sign-in for ${displayName} expired. Reconnect it to sync again.`
-      : `Sync for ${displayName} did not finish (${entry.error ?? 'error'}).`;
+function createAccountLock(): AccountLock {
+  const tails = new Map<string, Promise<void>>();
+  return async <T>(accountId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = tails.get(accountId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => next);
+    tails.set(accountId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (tails.get(accountId) === tail) tails.delete(accountId);
+    }
+  };
+}
+
+function classifyFreshness(account: Account, report: FreshnessReport): SyncAccountEntry {
+  const entry = report.sources.find((s) => s.account_id === account.id) ?? report.sources[0];
+  if (!entry) {
+    return {
+      account_id: account.id,
+      source: account.source,
+      outcome: report.all_fresh ? 'done' : 'failed',
+    };
   }
-  return `Sync completed for ${displayName}.`;
+  if (entry.outcome === 'fresh' || entry.outcome === 'synced') {
+    return { account_id: account.id, source: account.source, outcome: 'done' };
+  }
+  if (entry.outcome === 'timed_out') {
+    return { account_id: account.id, source: account.source, outcome: 'timed_out' };
+  }
+  return {
+    account_id: account.id,
+    source: account.source,
+    outcome: 'failed',
+    reason: entry.error ?? entry.outcome,
+  };
+}
+
+function summarizeSingleSync(account: Account, entry: SyncAccountEntry): string {
+  if (entry.outcome === 'done') return `Sync completed for ${account.display_name}.`;
+  if (entry.outcome === 'timed_out') {
+    return `Sync for ${account.display_name} is continuing in the background.`;
+  }
+  if (entry.reason === 'cap_reached') {
+    return `Daily spend cap reached while syncing ${account.display_name}.`;
+  }
+  if (entry.reason === 'auth_expired') {
+    return `Sign-in for ${account.display_name} expired. Reconnect it to sync again.`;
+  }
+  return `Sync for ${account.display_name} did not finish (${entry.reason ?? 'error'}).`;
+}
+
+function summarizeMultiSync(entries: readonly SyncAccountEntry[]): string {
+  let done = 0;
+  let timedOut = 0;
+  let failed = 0;
+  for (const entry of entries) {
+    if (entry.outcome === 'done') done += 1;
+    else if (entry.outcome === 'timed_out') timedOut += 1;
+    else failed += 1;
+  }
+  if (timedOut === 0 && failed === 0) return `Sync completed for ${done} accounts.`;
+  const parts: string[] = [];
+  if (done > 0) parts.push(`${done} done`);
+  if (timedOut > 0) parts.push(`${timedOut} timed out`);
+  if (failed > 0) parts.push(`${failed} failed`);
+  return `Sync results for ${entries.length} accounts: ${parts.join(', ')}.`;
+}
+
+function needsTapForConnect(descriptor: SourceDescriptor, existing?: Account): ManageExecution {
+  return {
+    status: 'needs_tap',
+    kind: 'connect_source',
+    summary: `Connect ${descriptor.displayName}`,
+    metadata: {
+      op: 'connect_source',
+      source: descriptor.sourceId,
+      ...(existing ? { account_id: existing.id } : {}),
+    },
+  };
 }
 
 export function createSourceOperations(deps: SourceOperationsDeps): SourceOperations {
-  const connectorsBySource = new Map<string, Connector>();
-  for (const connector of deps.connectors) {
-    connectorsBySource.set(connector.descriptor.sourceId, connector);
+  const descriptorsBySource = new Map<string, SourceDescriptor>();
+  for (const connector of deps.connectors ?? []) {
+    descriptorsBySource.set(connector.descriptor.sourceId, connector.descriptor);
   }
   const getDescriptor = (sourceId: string): SourceDescriptor | undefined =>
-    deps.connectorRegistry.find(sourceId) ?? connectorsBySource.get(sourceId)?.descriptor;
+    deps.connectorRegistry.find(sourceId) ?? descriptorsBySource.get(sourceId);
 
+  const withAccountLock = createAccountLock();
   const oauth = createOAuthCoordinator({
     store: deps.store,
     credentialStore: deps.credentialStore,
     limits: deps.limits,
     getDescriptor,
     dashboardBaseUrl: deps.dashboardBaseUrl,
+    host: deps.host,
+    port: deps.port,
     signInCallbackPath: deps.signInCallbackPath,
+    signInOpenPath: deps.signInOpenPath,
     nowMs: deps.nowMs,
+    withAccountLock,
   });
   const sessions = createSessionCoordinator({
     store: deps.store,
-    credentialStore: deps.credentialStore,
+    queue: deps.queue,
     limits: deps.limits,
-    dataDir: deps.dataDir,
     nowMs: deps.nowMs,
-    localForAccount: deps.localForAccount,
+    withAccountLock,
   });
   const activeSyncIds = new Set<string>();
 
@@ -111,41 +204,28 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
 
     if (
       descriptor.auth.kind === 'custom_session' &&
-      sessions.hasPending(descriptor.sourceId, existing?.id)
+      existing &&
+      sessions.hasPending(descriptor.sourceId, existing.id)
     ) {
       if (tap === 'check') return { status: 'no_tap_needed' };
-      const connector = connectorsBySource.get(descriptor.sourceId);
-      if (!connector) throw new EngineApiError('not_found', 'Connector is not registered.');
-      const res = await sessions.complete(connector, existing);
-      return settledSetup(res.summary, res.signIn);
+      const res = await sessions.complete(descriptor, existing);
+      if (res) return settledSetup(res.summary, { signIn: res.signIn });
+      if (tap !== 'given') return needsTapForConnect(descriptor, existing);
     }
 
-    if (tap !== 'given') {
-      return {
-        status: 'needs_tap',
-        kind: 'connect_source',
-        summary: `Connect ${descriptor.displayName}`,
-        metadata: {
-          op: 'connect_source',
-          source: descriptor.sourceId,
-          ...(existing ? { account_id: existing.id } : {}),
-        },
-      };
-    }
+    if (tap !== 'given') return needsTapForConnect(descriptor, existing);
 
     if (descriptor.auth.kind === 'oauth2') {
-      const step = await oauth.begin(descriptor, descriptor.auth, existing?.id);
+      const step = await oauth.begin(descriptor, descriptor.auth, existing);
       const summary =
         step.kind === 'owner_step'
           ? `Register app credentials for ${descriptor.displayName} at the terminal before connecting.`
           : `Open the sign-in address on this machine to connect ${descriptor.displayName}.`;
-      return settledSetup(summary, step);
+      return settledSetup(summary, { signIn: step });
     }
     if (descriptor.auth.kind === 'custom_session') {
-      const connector = connectorsBySource.get(descriptor.sourceId);
-      if (!connector) throw new EngineApiError('not_found', 'Connector is not registered.');
-      const res = await sessions.begin(connector, existing);
-      return settledSetup(res.summary, res.signIn);
+      const res = await sessions.begin(descriptor, existing);
+      return settledSetup(res.summary, { signIn: res.signIn });
     }
     throw new EngineApiError('bad_request', 'This source does not use interactive sign-in.');
   }
@@ -153,22 +233,54 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
   async function handleDisconnect(op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> {
     if (tap === 'check') return { status: 'no_tap_needed' };
     const account = await resolveDisconnectTarget(op);
-    oauth.cancelForAccount(account.id);
-    sessions.cancelForAccount(account.id);
+    return withAccountLock(account.id, async () => {
+      oauth.cancelForAccount(account.id);
+      sessions.cancelForAccount(account.id);
 
-    const descriptor = getDescriptor(account.source);
-    const connector = connectorsBySource.get(account.source);
-    if (descriptor?.auth.kind === 'oauth2') {
-      await oauth.revoke(descriptor, descriptor.auth, account.id);
-    } else if (descriptor?.auth.kind === 'custom_session' && connector) {
-      await sessions.revoke(connector, account.id);
+      const descriptor = getDescriptor(account.source);
+      if (descriptor?.auth.kind === 'oauth2') {
+        await oauth.revoke(descriptor, descriptor.auth, account.id);
+      } else if (descriptor?.auth.kind === 'custom_session') {
+        const unlinked = await sessions.revoke(account.id);
+        if (!unlinked.ok) {
+          return settledSetup(
+            `Could not disconnect ${descriptor.displayName}: not unlinked (${unlinked.reason}).`,
+          );
+        }
+      }
+
+      const keys = await deps.credentialStore.listKeys(account.id);
+      const owned = keys.filter((k) => k === account.id || k.startsWith(`${account.id}.`));
+      await Promise.all(owned.map((k) => deps.credentialStore.delete(k)));
+      await deps.store.updateAccountHealth(account.id, { status: 'paused', next_attempt_at: null });
+
+      if (descriptor?.auth.kind === 'custom_session') {
+        return settledSetup(
+          `Disconnected ${descriptor.displayName} here, held items stay searchable, and if the app still lists this device, remove it there.`,
+        );
+      }
+      return settledSetup(`Disconnected ${account.display_name}. Held items remain searchable.`);
+    });
+  }
+
+  async function runOneSync(account: Account): Promise<SyncAccountEntry> {
+    activeSyncIds.add(account.id);
+    try {
+      const report = await deps.queue.requestFreshness(
+        { account_id: account.id, source: account.source },
+        { force: true },
+      );
+      return classifyFreshness(account, report);
+    } catch {
+      return {
+        account_id: account.id,
+        source: account.source,
+        outcome: 'failed',
+        reason: 'transient',
+      };
+    } finally {
+      activeSyncIds.delete(account.id);
     }
-
-    const keys = await deps.credentialStore.listKeys(account.id);
-    const owned = keys.filter((k) => k === account.id || k.startsWith(`${account.id}.`));
-    await Promise.all(owned.map((k) => deps.credentialStore.delete(k)));
-    await deps.store.updateAccountHealth(account.id, { status: 'paused', next_attempt_at: null });
-    return settledSetup(`Disconnected ${account.display_name}. Held items remain searchable.`);
   }
 
   async function syncAccount(account: Account): Promise<ManageExecution> {
@@ -183,16 +295,8 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     if (activeSyncIds.has(account.id)) {
       return settledSetup(`${account.display_name} is already syncing.`);
     }
-    activeSyncIds.add(account.id);
-    try {
-      const report = await deps.queue.requestFreshness(
-        { account_id: account.id, source: account.source },
-        { force: true },
-      );
-      return settledSetup(summarizeFreshness(account.display_name, report));
-    } finally {
-      activeSyncIds.delete(account.id);
-    }
+    const entry = await runOneSync(account);
+    return settledSetup(summarizeSingleSync(account, entry), { detail: { accounts: [entry] } });
   }
 
   async function handleSyncNow(op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> {
@@ -215,17 +319,9 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     }
     const toSync = eligible.filter((a) => !activeSyncIds.has(a.id));
     if (toSync.length === 0) return settledSetup('Sync is already in progress.');
-    for (const acct of toSync) activeSyncIds.add(acct.id);
-    try {
-      await Promise.all(
-        toSync.map((a) =>
-          deps.queue.requestFreshness({ account_id: a.id, source: a.source }, { force: true }),
-        ),
-      );
-    } finally {
-      for (const acct of toSync) activeSyncIds.delete(acct.id);
-    }
-    return settledSetup(`Sync completed for ${toSync.length} accounts.`);
+
+    const entries = await Promise.all(toSync.map((account) => runOneSync(account)));
+    return settledSetup(summarizeMultiSync(entries), { detail: { accounts: entries } });
   }
 
   const executor: ManageExecutor = {
@@ -246,6 +342,7 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
   return {
     executor,
     signInDoor: {
+      openSignIn: (input) => oauth.openSignIn(input),
       completeCallback: (input) => oauth.completeCallback(input),
       storeSecret: (request) => oauth.storeSecret(request),
     },

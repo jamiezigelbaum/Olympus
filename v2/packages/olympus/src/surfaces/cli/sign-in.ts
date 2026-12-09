@@ -3,6 +3,7 @@
 
 import {
   ENGINE_V1_ROUTES,
+  type ApiErrorCode,
   type ApiErrorResponse,
   type SignInSecretRequest,
 } from '../../engine/api-types.ts';
@@ -33,6 +34,28 @@ interface TtyReadable {
   pause(): void;
   on(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
   off(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
+}
+
+const SIGN_IN_ERROR_LINES: Readonly<Record<ApiErrorCode, string>> = {
+  unauthorized: 'Sign-in registration refused: invalid or missing CLI token.',
+  forbidden: 'Sign-in registration refused: this token cannot save app credentials.',
+  not_found: 'Sign-in registration failed: unknown source.',
+  bad_request: 'Sign-in registration failed: invalid source or app registration.',
+  unlock_required: 'Sign-in registration refused: dashboard unlock is required.',
+  fresh_touch_required: 'Sign-in registration refused: fresh dashboard touch is required.',
+  approval_required: 'Sign-in registration refused: owner approval is required.',
+  spending_cap_reached: 'Sign-in registration refused: spending cap reached.',
+  rate_limited: 'Sign-in registration refused: too many requests; try again later.',
+  engine_unavailable: 'Sign-in registration failed: Olympus engine is unavailable.',
+  internal_error: 'Sign-in registration failed: engine error.',
+};
+
+const DEFAULT_SIGN_IN_ERROR = 'Sign-in registration failed.';
+
+function fixedErrorLine(code: unknown): string {
+  return typeof code === 'string' && Object.hasOwn(SIGN_IN_ERROR_LINES, code)
+    ? SIGN_IN_ERROR_LINES[code as ApiErrorCode]
+    : DEFAULT_SIGN_IN_ERROR;
 }
 
 function readHiddenLine(
@@ -124,16 +147,14 @@ export async function runCliSignIn(options: CliSignInOptions): Promise<CliSignIn
     throw new EngineUnavailableError(err);
   }
   if (!response.ok) {
-    let message = `Sign-in registration failed (HTTP ${response.status}).`;
+    let code: unknown;
     try {
       const errBody = (await response.json()) as Partial<ApiErrorResponse>;
-      if (typeof errBody.error?.message === 'string' && errBody.error.message.length > 0) {
-        message = errBody.error.message;
-      }
+      code = errBody.error?.code;
     } catch {
-      // Keep fixed safe error message.
+      // Keep fixed safe error message without reading server text.
     }
-    throw new Error(message);
+    throw new Error(fixedErrorLine(code));
   }
   return { ok: true, source };
 }
