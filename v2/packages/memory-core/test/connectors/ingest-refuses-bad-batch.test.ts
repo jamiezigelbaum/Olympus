@@ -48,10 +48,10 @@ test('pushed batch reports the bad external ID and field before writing any rows
       reply.errors?.find((error) => error.external_id === invalid.external_id)?.message,
     ).toMatch(/\bsaved_at\b/);
     expect(await storedItems(store)).toEqual([]);
-    expect(await store.listConversations(elevatedScope, { filter: { source }, limit: 10 })).toEqual(
-      [],
-    );
-    expect(await store.listFolders(elevatedScope, { filter: { source }, limit: 10 })).toEqual([]);
+    // Amendment 30: list doors return paged envelopes.
+    const options = { filter: { source }, limit: 10 };
+    expect((await store.listConversations(elevatedScope, options)).conversations).toEqual([]);
+    expect((await store.listFolders(elevatedScope, options)).folders).toEqual([]);
     expect(JSON.parse((await store.getAccount(account.id))!.cursor_json)).toEqual({ page: 7 });
 
     const corrected = await handler.ingest(envelope, validBatch, token);

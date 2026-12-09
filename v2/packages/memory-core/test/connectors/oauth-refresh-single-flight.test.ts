@@ -36,6 +36,8 @@ test('two syncs for one expired OAuth account make one refresh request', async (
       },
       {
         ...descriptor,
+        // Amendment 21: only the declared origin receives signed requests.
+        http: { signed: ['https://fixture.invalid'] },
         auth: {
           kind: 'oauth2',
           authUrl: 'https://fixture.invalid/authorize',

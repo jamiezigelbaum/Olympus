@@ -5,6 +5,7 @@ import { describe, expect, test } from '../../../../testkit.ts';
 import { createConnectorRegistry } from '../../src/connectors/registry.ts';
 import { createQueue } from '../../src/queue/index.ts';
 import { LEVEL_PRIVATE } from '../../src/types.ts';
+import { observeStore } from './class-store.ts';
 import {
   addAccount,
   descriptor,
@@ -186,5 +187,59 @@ describe('L11 queue embed stretches and freshness', () => {
         await q2.stop();
       }
     });
+  });
+});
+
+test('queue owes no embed work and stamps no index version when the engine supplies none', async () => {
+  await withStore(async (store) => {
+    const acct = await addAccount(store);
+    const row = await store.upsertItem({
+      ...item('unversioned'),
+      source,
+      account_id: acct.id,
+      extract_status: 'ready',
+    });
+    await store.recordJudgeVerdict({
+      item_id: row.item_id,
+      judged_hash: row.body_hash!,
+      level: LEVEL_PRIVATE,
+      judge_version: 'fixture',
+      model: 'fixture-model',
+    });
+    let settled = false;
+    let embedCalls = 0;
+    const writes: unknown[] = [];
+    const observed = observeStore(store, async (method, args, run) => {
+      if (method === 'replaceChunks') writes.push(args[0]);
+      const result = await run();
+      if (method === 'settleJournal') settled = true;
+      return result;
+    });
+    const deps = queueDeps(observed);
+    const queue = createQueue({
+      ...deps,
+      models: {
+        ...deps.models,
+        run(job, input, options) {
+          if (job === 'embed') embedCalls += 1;
+          return deps.models.run(job, input, options);
+        },
+      },
+    });
+    try {
+      await queue.start();
+      await until(() => settled || writes.length > 0, 'the first work cycle');
+      const status = await queue.status();
+      await queue.stop();
+      expect({
+        embedCalls,
+        writes,
+        pending: status.stages.embed.pending,
+        chunks: await store.getChunksForItem(elevatedScope, row.item_id, { limit: 10 }),
+        activeVersion: await store.getActiveIndexVersion(),
+      }).toEqual({ embedCalls: 0, writes: [], pending: 0, chunks: [], activeVersion: null });
+    } finally {
+      await queue.stop();
+    }
   });
 });

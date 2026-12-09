@@ -83,6 +83,8 @@ const batch = {
   conversations: [{ external_id: 'camp-chat', kind: 'group', title: 'Camp Chat' }, conversation],
   folders: [{ external_id: 'camp-folder', grouping_kind: 'folder', name: 'Camp' }, folder],
   items: [item('valid-prefix'), fullItem],
+  // Amendment 38 adds membership pages to the complete batch shape.
+  folder_members: [],
   cursor: { after: 'full-item' },
   done: false,
 } satisfies Complete<NormalizedBatch>;
@@ -147,7 +149,7 @@ function* mutations(): Iterable<Mutation> {
       if (Object.hasOwn(required, field)) {
         yield { path: [...path, field], remove: true };
       }
-      if (Array.isArray(value)) {
+      if (Array.isArray(value) && value.length > 0) {
         const index = value.length - 1;
         yield { path: [...path, field, index], wrongValue: 42 };
       }

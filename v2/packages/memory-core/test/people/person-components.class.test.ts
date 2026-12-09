@@ -77,8 +77,8 @@ function expectedComponents(rows: readonly Appearance[]) {
     if (!identity.is_shared && identity.kind === 'phone') {
       return `phone:${value.replace(/[^+\d]/g, '')}`;
     }
-    const scope = !identity.is_shared && identity.link_reason ? 'linked' : source;
-    return `${scope}:${identity.kind}:${value}`;
+    // Amendment 25: a non-strong identity has one row per source, even with a link reason.
+    return `${source}:${identity.kind}:${value}`;
   };
   const connect = (a: string, b: string) => {
     const from = edges.get(a) ?? new Set<string>();

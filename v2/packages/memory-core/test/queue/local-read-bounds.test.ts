@@ -1,4 +1,13 @@
-import { mkdir, readdir, readFile, stat, utimes, writeFile } from 'node:fs/promises';
+import {
+  appendFile,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, test } from '../../../../testkit.ts';
 import { accountHelperFolder } from '../../src/account-files.ts';
@@ -73,3 +82,67 @@ for (const [label, operation, rel] of [
     });
   });
 }
+
+test('queue local read refuses a growing file after reading at most cap plus one byte', async () => {
+  await withStore(async (store, dataDir) => {
+    const account = await addAccount(store);
+    const handover = join(accountHelperFolder(dataDir, account.id), local.handover);
+    const path = join(handover, 'growing.txt');
+    const cap = 4;
+    await mkdir(handover, { recursive: true });
+    await writeFile(path, '1234');
+    const { ino, dev } = await stat(path);
+
+    const probe = await open(path);
+    type FileHandle = typeof probe;
+    const methods: FileHandle = Object.getPrototypeOf(probe);
+    const original = { stat: methods.stat, read: methods.read, readFile: methods.readFile };
+    await probe.close();
+    const watched = new WeakSet<FileHandle>();
+    let grew = false;
+    let bytesRead = 0;
+    let outcome: string | undefined;
+    const connector = scriptedConnector(
+      async (ctx) => {
+        outcome = (await ctx.local!.read('handover/growing.txt')).outcome;
+        return { outcome: 'ok', items_emitted: 0 };
+      },
+      { ...descriptor, local },
+    );
+    const queue = createQueue({
+      ...queueDeps(store, [connector]),
+      dataDir,
+      limits: { ...limits, EXTRACT_MAX_FILE_BYTES: cap },
+      helpers: { [local.helper]: { program: process.execPath, actions: {} } },
+    });
+
+    try {
+      // Return the size the handle really saw, then grow that same inode before its first read.
+      methods.stat = async function (this: FileHandle, ...args: unknown[]) {
+        const size = await Reflect.apply(original.stat, this, args);
+        if (!grew && size.ino === ino && size.dev === dev) {
+          watched.add(this);
+          grew = true;
+          await appendFile(path, '567890abcdef');
+        }
+        return size;
+      } as FileHandle['stat'];
+      methods.read = async function (this: FileHandle, ...args: unknown[]) {
+        const result = await Reflect.apply(original.read, this, args);
+        if (watched.has(this)) bytesRead += result.bytesRead;
+        return result;
+      } as FileHandle['read'];
+      methods.readFile = async function (this: FileHandle, ...args: unknown[]) {
+        const result = await Reflect.apply(original.readFile, this, args);
+        if (watched.has(this)) bytesRead += Buffer.byteLength(result);
+        return result;
+      } as FileHandle['readFile'];
+      await queue.requestFreshness({ source }, { force: true });
+    } finally {
+      Object.assign(methods, original);
+      await queue.stop();
+    }
+    expect({ grew, outcome }).toEqual({ grew: true, outcome: 'item_bad' });
+    expect(bytesRead).toBeLessThanOrEqual(cap + 1);
+  });
+});

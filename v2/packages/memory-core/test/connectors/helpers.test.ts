@@ -112,14 +112,13 @@ test('local read and list refuse traversal, absolute paths and symlink targets',
       expect((await local.read('link/outside.txt')).outcome).toBe('item_bad');
       expect((await local.list('link')).outcome).toBe('item_bad');
 
-      const listing = await local.list('');
-      if (listing.outcome !== 'ok') {
-        throw new Error('Expected to list the account folder');
-      }
+      // Amendment 35: only the declared handover can be listed.
+      expect((await local.list('')).outcome).toBe('item_bad');
+      const listing = await local.list(localSpec.handover);
+      if (listing.outcome !== 'ok') throw new Error('Expected to list the handover');
       expect(listing.entries.map(({ name, kind }) => [name, kind])).toEqual([
-        ['handover', 'dir'],
-        ['inside.txt', 'file'],
-        ['link', 'other'],
+        ['media-link.txt', 'other'],
+        ['ready.txt', 'file'],
       ]);
       const result = await local.read('inside.txt');
       if (result.outcome !== 'ok') {
@@ -300,7 +299,7 @@ test('10(c) emit sets remote original metadata and clears the original on deleti
   });
 });
 
-test('10(c) emit moves a kept local original after its batch commits and before returning', async () => {
+test('10(c) emit places a kept local original before moving the cursor', async () => {
   await withStore(async (store, dir) => {
     let saved: UpsertItemResult | undefined;
     let inputOriginal: ItemOriginal | null | undefined;
@@ -337,8 +336,9 @@ test('10(c) emit moves a kept local original after its batch commits and before 
       ).toBe(1);
       expect(inputOriginal).toEqual({ kind: 'local', mime_type: 'text/plain' });
       expect(saved?.original).toBe('local');
-      expect(stillHandedOverAtCursor).toBe(true);
-      expect(alreadyKeptAtCursor).toBe(false);
+      // Amendment 37: the cursor now follows placement.
+      expect(stillHandedOverAtCursor).toBe(false);
+      expect(alreadyKeptAtCursor).toBe(true);
       expect(await exists(join(handover, 'ready.txt'))).toBe(false);
       expect(await readFile(accountOriginalPath(dir, account.id, saved!.item_id), 'utf8')).toBe(
         'made-up attachment',

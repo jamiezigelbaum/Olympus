@@ -8,6 +8,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { createConnectorContext } from '../../src/connectors/context.ts';
 import { dirname, join, relative, sep } from 'node:path';
 import { expect, test, withTempDir } from '../../../../testkit.ts';
 import { accountHelperFolder, accountOriginalPath } from '../../src/account-files.ts';
@@ -171,18 +172,15 @@ for (const [index, component] of components.entries()) {
               },
               { ...descriptor, local },
             );
-            const queue = createQueue({
-              ...queueDeps(store, [connector]),
-              dataDir,
-              helpers: {
-                [local.helper]: {
-                  program: process.execPath,
-                  actions: {
-                    probe: { args: ['-e', 'process.stdout.write("fixture")'], wait: true },
-                  },
+            const helpers = {
+              [local.helper]: {
+                program: process.execPath,
+                actions: {
+                  probe: { args: ['-e', 'process.stdout.write("fixture")'], wait: true },
                 },
               },
-            });
+            };
+            const queue = createQueue({ ...queueDeps(store, [connector]), dataDir, helpers });
             let outerError: string | undefined;
             try {
               await queue.requestFreshness({ source }, { force: true });
@@ -196,6 +194,22 @@ for (const [index, component] of components.entries()) {
               expect({ healthy, healthyOriginal }).toEqual({
                 healthy: { list: 'ok', read: 'ok', run: 'ok', remove: 'ok' },
                 healthyOriginal: 1,
+              });
+            }
+            if (index !== 5) {
+              const ctx = createConnectorContext({
+                ...queueDeps(store, [connector]),
+                account,
+                descriptor: connector.descriptor,
+                dataDir,
+                signal: new AbortController().signal,
+                helpers,
+              });
+              expect(await localOperations(ctx)).toEqual({
+                list: 'item_bad',
+                read: 'item_bad',
+                run: 'item_bad',
+                remove: 'item_bad',
               });
             }
             const original = index === 5 ? testedOriginal : join(held!, localPath, attachment);
@@ -333,6 +347,72 @@ for (const kind of targets) {
               });
             },
           );
+        });
+      });
+    });
+  }
+}
+
+for (const door of ['context', 'queue'] as const) {
+  for (const rootIsLink of [true, false]) {
+    test(`${door} ${rootIsLink ? 'refuses a linked data folder' : 'allows a link above the data folder'}`, async () => {
+      await withTempDir('olympus-link-parent-', async (parent) => {
+        await withStore(async (store, actual) => {
+          const link = join(parent, 'alias');
+          await symlink(rootIsLink ? actual : dirname(actual), link, 'dir');
+          const dataDir = rootIsLink ? link : join(link, relative(dirname(actual), actual));
+          const account = await addAccount(store);
+          const handover = join(accountHelperFolder(actual, account.id), local.handover);
+          await mkdir(handover, { recursive: true });
+          await writeFile(join(handover, attachment), bytes);
+          const discard = join(handover, 'discard.txt');
+          await writeFile(discard, 'keep if refused');
+          const helpers = {
+            [local.helper]: {
+              program: process.execPath,
+              actions: { probe: { args: ['-e', 'process.stdout.write("fixture")'], wait: true } },
+            },
+          };
+          const before = await snapshot(actual);
+          let operations: Awaited<ReturnType<typeof localOperations>> | undefined;
+          let kept: number | undefined;
+          const connector = scriptedConnector(
+            async (ctx) => {
+              operations = await localOperations(ctx);
+              kept = await emitOriginal(ctx, 'fixture');
+              return { outcome: 'ok', items_emitted: kept };
+            },
+            { ...descriptor, local },
+          );
+          const deps = { ...queueDeps(store, [connector]), dataDir, helpers };
+          if (door === 'context') {
+            const ctx = createConnectorContext({
+              ...deps,
+              account,
+              descriptor: connector.descriptor,
+              signal: new AbortController().signal,
+            });
+            await connector.sync(ctx);
+          } else {
+            const queue = createQueue(deps);
+            try {
+              await queue.requestFreshness({ source }, { force: true });
+            } finally {
+              await queue.stop();
+            }
+          }
+          const outcome = rootIsLink ? 'item_bad' : 'ok';
+          expect({ operations, kept }).toEqual({
+            operations: { list: outcome, read: outcome, run: outcome, remove: outcome },
+            kept: rootIsLink ? 0 : 1,
+          });
+          if (rootIsLink) {
+            expect(await snapshot(actual)).toEqual(before);
+            expect(await readFile(discard, 'utf8')).toBe('keep if refused');
+            expect(await readFile(join(handover, attachment), 'utf8')).toBe(bytes);
+          } else {
+            await expect(lstat(discard)).rejects.toThrow('ENOENT');
+          }
         });
       });
     });

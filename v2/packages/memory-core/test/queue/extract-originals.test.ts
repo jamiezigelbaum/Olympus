@@ -1,6 +1,7 @@
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { expect, test } from '../../../../testkit.ts';
+import { openOwnedDir } from '../../src/owned-dir.ts';
 import { accountOriginalPath } from '../../src/account-files.ts';
 import type { Extractor, ExtractRequest } from '../../src/contracts/extractor.ts';
 import type { ItemOriginal, Store } from '../../src/contracts/store.ts';
@@ -137,7 +138,9 @@ for (const ending of cleanupCases) {
             url: `${origin}/original`,
             mime_type: mimeType,
           });
-          let read: { req: ExtractRequest; text: string; dirMode: number } | undefined;
+          let read:
+            | { req: ExtractRequest; text: string; dirMode: number; realWorkDir: string }
+            | undefined;
           const connector = scriptedConnector(async () => ({ outcome: 'ok', items_emitted: 0 }), {
             ...descriptor,
             http: { signed: [origin] },
@@ -157,6 +160,8 @@ for (const ending of cleanupCases) {
                   req,
                   text: await readFile(req.file_path, 'utf8'),
                   dirMode: (await lstat(dirname(req.file_path))).mode & 0o777,
+                  // Amendment 27: the leaf is removed on release. Observe it while owned.
+                  realWorkDir: await realpath(dirname(req.file_path)),
                 };
                 switch (ending) {
                   case 'ready':
@@ -206,9 +211,9 @@ for (const ending of cleanupCases) {
               requests,
               extractorRead: read?.text,
             }).toEqual({ requests: ['/original'], extractorRead: payload });
-            const { req, dirMode } = read!;
+            const { req, dirMode, realWorkDir } = read!;
             const root = await realpath(dataDir);
-            const rel = relative(root, await realpath(dirname(req.file_path)));
+            const rel = relative(root, realWorkDir);
             expect(
               rel !== '' && !rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel),
             ).toBe(true);
@@ -235,14 +240,21 @@ for (const ending of cleanupCases) {
             // Recreate a leftover at the path this queue used, then open a fresh queue on that root.
             if (ending === 'ready') {
               await queue.stop();
-              await mkdir(dirname(req.file_path), { recursive: true });
-              await writeFile(req.file_path, 'fixture left by an interrupted extract');
+              // Amendment 27: only a tagged leaf is eligible for crash cleanup.
+              const work = openOwnedDir({
+                parent: dataDir,
+                name: 'extract-work',
+                owner: '@olympus/memory-core/queue',
+              });
+              const leftover = work.makeLeaf('item');
+              const leftoverFile = join(leftover, 'original.bin');
+              await writeFile(leftoverFile, 'fixture left by an interrupted extract');
               const unrelated = join(dataDir, 'unrelated.txt');
               await writeFile(unrelated, 'keep');
               const reopened = createQueue(deps);
               try {
                 await reopened.start();
-                await expect(lstat(req.file_path)).rejects.toThrow('ENOENT');
+                await expect(lstat(leftoverFile)).rejects.toThrow('ENOENT');
                 expect(await readFile(unrelated, 'utf8')).toBe('keep');
               } finally {
                 await reopened.stop();
