@@ -29,7 +29,7 @@ func TestFourthAuditNameChangesPublishOnAllFourRoads(t *testing.T) {
 		spool := filepath.Join(helper, spoolDirName)
 		names := []string{"Studio", "Studio", "Workshop", "Workshop"}
 		changedGroup := group
-		if road == "first-message lookup" {
+		if road == "first-message lookup" || road == "history" {
 			changedGroup = other
 		}
 
@@ -96,8 +96,15 @@ func TestFourthAuditNameChangesPublishOnAllFourRoads(t *testing.T) {
 					case "history":
 						conversation := historyConversation(group.String(), fmt.Sprintf("history-%d", i))
 						conversation.Name = proto.String(name)
+						conversations := []*waHistorySync.Conversation{conversation}
+						if i >= 2 {
+							// The same history fills the other group's name and leaves Studio intact.
+							otherConversation := historyConversation(changedGroup.String(), fmt.Sprintf("history-other-%d", i))
+							otherConversation.Name = proto.String(name)
+							conversations = append(conversations, otherConversation)
+						}
 						c.emit(&events.HistorySync{Data: &waHistorySync.HistorySync{
-							Conversations: []*waHistorySync.Conversation{conversation},
+							Conversations: conversations,
 						}})
 					case "group info":
 						c.emit(&events.GroupInfo{JID: group, Name: &types.GroupName{Name: name}})

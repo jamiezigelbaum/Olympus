@@ -244,7 +244,11 @@ func TestL7SeventhUnlinkInterruptionCannotCrossIntoNextLink(t *testing.T) {
 					state := filepath.Join(t.TempDir(), "helper")
 					jid := seed(t, state)
 					out, err := seventhCutRun(t, binary, state, "unlink", scenario, cut)
-					if seventhRequiresReport(cut) && (err == nil || strings.Contains(out, `{"unlinked":true}`)) {
+					if cut.Action == "enospc" && strings.HasSuffix(cut.Point, "/Logout") {
+						if reply := l7UnlinkReply(out); err != nil || reply != `{"removed_here":true}` {
+							t.Errorf("unlink after failed %s: reply = %q, err = %v, want removed_here with exit 0", cut.Point, reply, err)
+						}
+					} else if seventhRequiresReport(cut) && (err == nil || strings.Contains(out, `{"unlinked":true}`)) {
 						t.Errorf("unlink reported success despite failed %s", cut.Point)
 					}
 					if slices.Contains(beforeRetirement, cut) {
