@@ -539,17 +539,20 @@ test('must-hold: inspection calls only explainItemLevel once', async () => {
     },
     {
       wrapStore: (store) =>
-        new Proxy(store, {
-          get(_target, method) {
-            if (method === 'explainItemLevel') {
-              return async (...args: Parameters<Store['explainItemLevel']>) => {
-                calls.push(args);
-                return reason;
-              };
-            }
-            throw new Error(`Inspection attempted Store.${String(method)}`);
+        new Proxy(
+          { ...store },
+          {
+            get(_target, method) {
+              if (method === 'explainItemLevel') {
+                return async (...args: Parameters<Store['explainItemLevel']>) => {
+                  calls.push(args);
+                  return reason;
+                };
+              }
+              throw new Error(`Inspection attempted Store.${String(method)}`);
+            },
           },
-        }),
+        ),
     },
   );
 });
