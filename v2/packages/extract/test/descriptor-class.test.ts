@@ -80,3 +80,57 @@ test('extract child cannot read a canary on a descriptor held open by its parent
     }
   });
 });
+
+// Skip unless Linux: /proc/self/fd enumerates descriptors without relying on a /dev/fd sandbox grant.
+if (process.platform === 'linux') {
+  test('wall 1(a) extract child has exactly three open pipes', async () => {
+    await withTempDir('l9-descriptor-table-', async (temp) => {
+      const allowedRoot = join(temp, 'inputs');
+      const scratchRoot = join(temp, 'scratch');
+      const modulePath = join(temp, 'reader.ts');
+      const input = join(allowedRoot, 'probe.txt');
+      const content = 'Synthetic descriptor probe.';
+      await Promise.all([mkdir(allowedRoot), mkdir(scratchRoot)]);
+      await writeFile(input, content);
+      await writeFile(
+        modulePath,
+        `
+        import { fstatSync, readdirSync } from 'node:fs';
+        import { runReaderChildIfMain } from ${JSON.stringify(entry)};
+        runReaderChildIfMain(import.meta.url, async () => {
+          const descriptors = [];
+          // readdirSync closes its own directory descriptor before returning.
+          for (const name of readdirSync('/proc/self/fd')) {
+            const fd = Number(name);
+            try {
+              fstatSync(fd);
+            } catch (error) {
+              if (error.code === 'EBADF') continue;
+              throw error;
+            }
+            descriptors.push(fd);
+          }
+          descriptors.sort((a, b) => a - b);
+          return { status: 'ready', partial: false, text: JSON.stringify(descriptors) };
+        });
+        `,
+      );
+      const runner = createExtractRunner({
+        allowedRoot,
+        scratchRoot,
+        searchPath: (process.env.PATH ?? '').split(':').filter((path) => path.startsWith('/')),
+        limits: DEFAULT_LIMITS,
+        readers: [{ name: 'descriptor-table', modulePath, supportedMimeTypes: ['text/plain'] }],
+      });
+      const result = await runner.extract({
+        item_id: 'descriptor-table',
+        file_path: input,
+        mime_type: 'text/plain',
+        size_bytes: Buffer.byteLength(content),
+      });
+      if (result.status !== 'ready')
+        fail(`Descriptor inventory did not run: ${JSON.stringify(result)}`);
+      expect(JSON.parse(result.text)).toEqual([0, 1, 2]);
+    });
+  });
+}
