@@ -11,7 +11,12 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect } from '../../../testkit.ts';
 
-export function prepareReader(dir: string, pageSize?: number, batchBytes?: number) {
+export function prepareReader(
+  dir: string,
+  pageSize?: number,
+  batchBytes?: number,
+  probe: 'pages' | 'schema' = 'pages',
+) {
   const from = fileURLToPath(new URL('../src/read/', import.meta.url));
   cpSync(from, dir, { recursive: true });
   mkdirSync(join(dir, 'node_modules'));
@@ -23,10 +28,20 @@ export function prepareReader(dir: string, pageSize?: number, batchBytes?: numbe
   const before = readFileSync(sqlFile, 'utf8');
   const open = /const db = (new BunSqlite\(target, \{ readonly: true, create: false \}\));/;
   expect(before).toMatch(open);
-  const counter = JSON.stringify(new URL('./reader-page-counter.ts', import.meta.url).href);
+  const { module, wrap, run } =
+    probe === 'pages'
+      ? { module: './reader-page-counter.ts', wrap: 'countV1Reads', run: 'runPageProbe' }
+      : { module: './reader-sql-audit.ts', wrap: 'auditV1Preparations', run: 'runSchemaProbe' };
+  const helper = JSON.stringify(new URL(module, import.meta.url).href);
+  // Expose the reader's SQLite constructor only in the throwaway schema probe.
+  // TEST A needs write access solely to populate the empty, in-memory tagged schema.
+  const schemaDriver =
+    probe === 'schema'
+      ? '\nexport const openEmptyAuditDb = () => new BunSqlite(":memory:", { readonly: false, create: true });\n'
+      : '';
   writeFileSync(
     sqlFile,
-    `import { countV1Reads } from ${counter};\n${before.replace(open, 'const db = countV1Reads($1);')}`,
+    `import { ${wrap} } from ${helper};\n${before.replace(open, 'const db = ' + wrap + '($1);')}${schemaDriver}`,
   );
   const files = readdirSync(dir).filter((file) => file.endsWith('.ts'));
   const declarations = files.map((name) => {
@@ -56,8 +71,9 @@ export function prepareReader(dir: string, pageSize?: number, batchBytes?: numbe
     entry,
     `
     import { createV1Reader } from './index.ts';
-    import { runPageProbe } from ${counter};
-    runPageProbe(createV1Reader);
+    import { ${run} } from ${helper};
+    ${probe === 'schema' ? "import { openEmptyAuditDb } from './v1-sql.ts';" : ''}
+    ${run}(createV1Reader${probe === 'schema' ? ', openEmptyAuditDb' : ''});
   `,
   );
   return { entry, changedCommonPageSize, changedBatchBytes };

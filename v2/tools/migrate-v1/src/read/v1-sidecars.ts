@@ -4,7 +4,6 @@
 // Rule 8: page buffer holds item rows' own columns only; per-item chunks, vectors, media and
 //         single-row SQL level facts are loaded at the item's turn and let go after batching.
 
-import { createHash } from 'node:crypto';
 import { LEVEL_SECURE, type Level } from '@olympus/memory-core';
 import {
   V1_LEDGER_TIER_MAP,
@@ -14,6 +13,19 @@ import {
   V1_WINDOW_VERDICT_MAP,
   sqlLevelCaseExpr,
 } from './v1-levels.ts';
+import type {
+  IntentFact,
+  Keyed,
+  LedgerFact,
+  OverrideFact,
+  RawChunk,
+  RawRow,
+  SecretLocRow,
+  SnifferFact,
+  StoreCopy,
+  TierCopyFact,
+  WindowFact,
+} from './v1-records.ts';
 import type { V1TierSet, V1TrustDomainName } from './v1-sources.ts';
 import {
   V1_READ_PAGE_SIZE,
@@ -41,102 +53,6 @@ export const buildV1JoinKey = (p: V1JoinKeyParts): string =>
 export const joinKey = (a: string, s: string, id: string, copy?: string): string =>
   buildV1JoinKey({ account: a, source: s, providerItemId: id, copy });
 
-export interface Keyed {
-  provider: string;
-  account_scope: string;
-  conversation_key?: string;
-  conv?: string;
-  provider_item_id: string;
-}
-export interface RawRow extends Keyed {
-  item_pk: number;
-  family: string | null;
-  conv: string;
-  title: string | null;
-  locator_uri: string | null;
-  mime_type: string | null;
-  authored_at: string | null;
-  fetched_at: string | null;
-  indexed_at: string | null;
-  content_hash: string | null;
-  trust_tier: string | null;
-  tombstoned: number;
-  sync_run_id: string | null;
-  sender_id: string | null;
-  sender_label: string | null;
-  sender_is_owner: number | null;
-  folder_keys_json: string | null;
-  labels_json: string | null;
-  bytes_available: number | null;
-  size_bytes: number | null;
-  source_version: string | null;
-}
-export interface RawChunk {
-  chunk_index: number;
-  bounded_text: string;
-  content_hash: string;
-  media_path: string | null;
-  media_sha256: string | null;
-  media_verdicts: readonly string[];
-  embedding: Uint8Array | null;
-  embedding_model: string | null;
-  embedding_provider: string | null;
-  embedding_backend: string | null;
-  embedding_dim: number | null;
-  embedding_epoch: string | null;
-  embedding_current: boolean;
-  embedding_stored_numbers: number;
-}
-export interface LedgerFact {
-  readonly autoMetaClaim: Level | null;
-  readonly autoMetaOkClaim: Level | null;
-  readonly autoContClaim: Level | null;
-  readonly autoContOkClaim: Level | null;
-  readonly ovMetaClaim: Level | null;
-  readonly ovMetaOkClaim: Level | null;
-  readonly ovContClaim: Level | null;
-  readonly ovContOkClaim: Level | null;
-  readonly ruleMetaClaim: Level | null;
-  readonly ruleMetaOkClaim: Level | null;
-  readonly ruleContClaim: Level | null;
-  readonly ruleContOkClaim: Level | null;
-  readonly targetMetaClaim: Level | null;
-  readonly targetContClaim: Level | null;
-  readonly storedDomainClaim: Level | null;
-  readonly storedTrustClaim: Level | null;
-  readonly anyPending: boolean;
-  readonly anyRouted: boolean;
-  readonly anyUnread: boolean;
-  readonly convKeys: readonly string[];
-}
-export interface TierCopyFact {
-  readonly curBodyClaim: Level | null;
-  readonly oldBodyClaim: Level | null;
-  readonly curMetaClaim: Level | null;
-  readonly oldMetaClaim: Level | null;
-  readonly convKeys: readonly string[];
-}
-export interface OverrideFact {
-  readonly maxClaim: Level | null;
-  readonly maxKnownClaim: Level | null;
-  readonly hasUnreadable: boolean;
-}
-export type IntentFact = { readonly hasSecret: boolean; readonly hasDeletion: boolean };
-export type SnifferFact = { readonly curMax: Level | null; readonly oldMax: Level | null };
-export type WindowFact = SnifferFact & { readonly curKnown: boolean };
-export interface SecretLocRow extends Keyed {
-  locator: string | null;
-  detected_at: string;
-}
-export interface StoreCopy {
-  readonly domain: V1TrustDomainName;
-  readonly row: RawRow;
-  readonly maxTrustClaim: Level;
-  readonly anyTombstoned: boolean;
-  readonly chunks: readonly RawChunk[];
-  readonly connectorId: string | null;
-  readonly active: boolean;
-}
 export interface V1LoadedItem {
   readonly allCopies: readonly StoreCopy[];
   readonly ledgerFacts: readonly LedgerFact[];
@@ -153,6 +69,11 @@ export interface V1LoadedItem {
     readonly windowFacts: readonly WindowFact[];
   };
   readonly hasWindowVerdict: (subj: string, hash: string, idx: number) => boolean;
+  readonly lookupParentExternalId: (
+    provider: string,
+    account: string,
+    parentLocalId: string,
+  ) => string | null;
 }
 export interface V1TierSetSession {
   streamItems(pageSize: number): Generator<V1LoadedItem, void, void>;
@@ -200,6 +121,8 @@ const SECRET_SQL = `SELECT COUNT(*) AS cnt, MIN(conversation_key) AS ck, MIN(loc
 const WIN_SQL =
   'SELECT 1 FROM chunk_window_verdicts WHERE subject_key = ? AND content_hash = ? AND window_index = ? LIMIT 1';
 const CONN_SQL = 'SELECT connector_id FROM sync_runs WHERE sync_run_id = ? LIMIT 1';
+const PARENT_SQL =
+  'SELECT provider_item_id FROM items WHERE provider = ? AND account_scope = ? AND local_item_id = ? LIMIT 1';
 const COPY_DOM_EXPR = sqlLevelCaseExpr(V1_TRUST_DOMAIN_MAP, 'trust_domain');
 const COPY_AGG_SQL =
   'SELECT COUNT(*) AS cnt, ' +
@@ -279,11 +202,6 @@ function* streamDistinctItemKeys(
   }
 }
 
-export const v1SubjectKey = (p: string, a: string, c: string, id: string): string =>
-  createHash('sha256')
-    .update(JSON.stringify([p, a, c, id]))
-    .digest('hex');
-
 const ldgPair = (cond: string, ex: { claimSql: string; knownSql: string }, a: string) =>
   `MAX(CASE WHEN ${cond} THEN ${ex.claimSql} END) AS ${a}, ` +
   `MAX(CASE WHEN ${cond} AND NOT ${LEDGER_PENDING} AND ${ex.knownSql} = 1 THEN ${ex.claimSql} END) AS ${a}k`;
@@ -352,7 +270,7 @@ function openStoreHandle(
       `items.mime_type, items.authored_at, items.fetched_at, items.indexed_at, ${opt('content_hash')}, items.trust_tier, items.tombstoned, ${opt('sync_run_id')}, ` +
       `${opt('sender_id')}, ${opt('sender_label')}, ${opt('sender_is_owner')}, ` +
       `${opt('source_scope_folder_keys_json', 'folder_keys_json')}, ${opt('classification_labels_json', 'labels_json')}, ` +
-      `${opt('bytes_available')}, ${opt('size_bytes')}, ${opt('source_version')}`
+      `${opt('bytes_available')}, ${opt('size_bytes')}, ${opt('source_version')}, ${opt('parent_local_item_id')}, ${opt('deferred_locator')}`
     : '';
   const hasChunks = hasItems && tableExists(db, 'chunks');
   const hasMediaCols =
@@ -623,6 +541,18 @@ export function openV1TierSetSession(
 
   const hasWindowVerdict = (subj: string, hash: string, idx: number) =>
     sniffers.some((h) => h.win && Boolean(h.db.get(WIN_SQL, subj, hash, idx)));
+  const lookupParentExternalId = (provider: string, account: string, parentLocalId: string) => {
+    for (const s of activeStores) {
+      const hit = s.db.get<{ provider_item_id: string }>(
+        PARENT_SQL,
+        provider,
+        account,
+        parentLocalId,
+      );
+      if (hit?.provider_item_id) return hit.provider_item_id;
+    }
+    return null;
+  };
   const queryVerdicts = (
     subjs: readonly string[],
     pSubj: string | null,
@@ -764,6 +694,7 @@ export function openV1TierSetSession(
       secRows,
       queryVerdicts,
       hasWindowVerdict,
+      lookupParentExternalId,
     };
   };
 

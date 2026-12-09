@@ -60,7 +60,8 @@ export interface V1ExtractionInfo {
   readonly status: string;
   readonly policyDecision: string | null;
   readonly error: string | null;
-  readonly ocrText: string | null;
+  readonly ocr: boolean;
+  readonly partial: boolean;
 }
 export interface V1ExtractionReader {
   lookupItem(key: {
@@ -247,6 +248,17 @@ export function* streamV1PeoplePages(
   }
 }
 
+const ART_FACT_SQL =
+  'SELECT COUNT(*) AS cnt, ' +
+  "COALESCE(MAX(CASE WHEN artifact_kind = 'ocr_text' OR LOWER(COALESCE(extractor_kind, '')) LIKE '%ocr%' THEN 1 ELSE 0 END), 0) AS has_ocr, " +
+  'COALESCE(MAX(CASE WHEN ' +
+  "(json_valid(warnings_json) = 1 AND json_type(warnings_json) = 'array' AND INSTR(json(warnings_json), '\"bounded_text_truncated\"') > 0) " +
+  "OR (json_valid(structural_ref_json) = 1 AND json_type(structural_ref_json) = 'object' " +
+  "AND json_type(structural_ref_json, '$.sourceChars') IN ('integer', 'real') " +
+  "AND json_extract(structural_ref_json, '$.sourceChars') > chars) " +
+  'THEN 1 ELSE 0 END), 0) AS is_cut ' +
+  'FROM extraction_artifacts WHERE job_id = ?';
+
 /** Opens a SQL-fact reader for `file-extraction-jobs.sqlite` (newest winning job per item+copy). */
 export function openV1ExtractionReader(
   resolved: V1ResolvedRoots,
@@ -258,23 +270,20 @@ export function openV1ExtractionReader(
   const db = openV1ReadOnly(dbPath, ctx);
   const hasJobs = tableExists(db, 'extraction_jobs');
   const col = (c: string) => hasJobs && columnExists(db, 'extraction_jobs', c);
-  const hasTextPreview =
-    hasJobs &&
-    tableExists(db, 'extraction_artifacts') &&
-    columnExists(db, 'extraction_artifacts', 'text_preview');
+  const hasArts = hasJobs && tableExists(db, 'extraction_artifacts');
   const hasAccountScope = !hasJobs || col('account_scope');
   const hasSourceVersion = col('source_version');
   const hasUpdatedAt = col('updated_at');
-  const errCol = col('last_error_kind') ? 'last_error_kind' : col('error') ? 'error' : 'NULL';
+  const errCol = col('last_error_kind') ? 'last_error_kind' : 'NULL';
+  const extKindCol = col('extractor_kind') ? 'extractor_kind' : 'NULL';
   const hasAnyJob = hasJobs && Boolean(db.get('SELECT 1 FROM extraction_jobs LIMIT 1'));
   const jobSql =
-    `SELECT job_id, status, ${col('policy_decision') ? 'policy_decision' : 'NULL'} AS policy_decision, ${errCol} AS err ` +
+    `SELECT job_id, status, ${col('policy_decision') ? 'policy_decision' : 'NULL'} AS policy_decision, ` +
+    `${errCol} AS err, ${extKindCol} AS extractor_kind ` +
     `FROM extraction_jobs WHERE provider = ? AND provider_item_id = ?` +
     `${hasAccountScope ? " AND COALESCE(account_scope, '') = ?" : ''}` +
     `${hasSourceVersion ? " AND COALESCE(source_version, '') = ?" : ''} ` +
     `ORDER BY ${hasUpdatedAt ? "COALESCE(updated_at, '') DESC, " : ''}rowid DESC LIMIT 1`;
-  const artSql =
-    "SELECT text_preview FROM extraction_artifacts WHERE job_id = ? AND text_preview IS NOT NULL AND text_preview != '' ORDER BY rowid DESC LIMIT 1";
 
   const provHasJob = new Map<string, boolean>();
   const hasProv = (prov: string) => {
@@ -296,16 +305,21 @@ export function openV1ExtractionReader(
         status: string;
         policy_decision: string | null;
         err: string | null;
+        extractor_kind: string | null;
       }>(jobSql, ...params);
       if (!win) return null;
-      const ocrText = hasTextPreview
-        ? (db.get<{ text_preview: string }>(artSql, win.job_id)?.text_preview ?? null)
+      const art = hasArts
+        ? db.get<{ cnt: number; has_ocr: number; is_cut: number }>(ART_FACT_SQL, win.job_id)
         : null;
+      const ocr =
+        art?.has_ocr === 1 ||
+        (Boolean(art && art.cnt > 0) && /ocr/i.test(win.extractor_kind ?? ''));
       return {
         status: win.status,
         policyDecision: win.policy_decision ?? null,
         error: win.err ?? null,
-        ocrText,
+        ocr,
+        partial: art?.is_cut === 1,
       };
     },
     close: () => db.close(),

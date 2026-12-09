@@ -18,7 +18,7 @@ Anything not on this list is streamed in bounded pages or queried per item as a 
 
 1. **Accounts and frozen roots**: resolved v1 root paths, staging directory handle, and per-source account metadata.
 2. **Sources**: discovered `V1TierSet` store/sidecar paths for the ten v1 sources (`V1_SOURCE_TABLE`).
-3. **The six v1 settings files**: `tier-rules.json`, `privacy.json`, `chat-floors.json`, `mail-source-scopes.json`, `file-source-scopes.json`, `sources/ingestion-exclusions.json`. Every shape field carries an explicit role (`identity`, `selector`, `effect`, or `note`); every copy is checked whole before reading entries, and one function applies any entry through `SELECTOR_TABLE` and `EFFECT_TABLE` (verified at shape load).
+3. **The seven v1 settings files**: `tier-rules.json`, `privacy.json`, `chat-floors.json`, `mail-source-scopes.json`, `file-source-scopes.json`, `sources/ingestion-exclusions.json`, `messaging-capture.whatsapp.json`. Every shape field carries an explicit role (`identity`, `selector`, `effect`, or `note`); every copy is checked whole before reading entries, and one function applies any entry through `SELECTOR_TABLE` and `EFFECT_TABLE` (verified at shape load).
 4. **Owner rules**: rules resolved from the settings files plus per-item manual choices from `tier_overrides`.
 5. **Names of X bookmark folders**: `x_reconcile_completed_folders` (queried directly by SQL winner lookup per folder).
 
