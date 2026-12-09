@@ -4,12 +4,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 
 import { join as joinPath } from 'node:path';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import { FIXTURE_CFG } from '../../../proving-ground/archive/formats.ts';
-import { PLANTED_FACTS, buildCanaries } from '../../../proving-ground/archive/world.ts';
-import { SeededRng } from '../../../proving-ground/m0/lib/rng.ts';
 import { runSecretScreenConformance } from '../conformance/secret-screen.ts';
 import { SECRET_PATTERNS, createSecretScreen, defaultSecretScreen } from '../src/secrets/index.ts';
 
+import { buildCanaries, FIXTURE_CFG, PLANTED_FACTS, SeededRng } from './fixtures/secret-screen.ts';
 import { NAMED_REFERENCES } from './l2-html-entities.fixture.ts';
 
 runSecretScreenConformance(() => ({ screen: createSecretScreen() }), 'memory-core SecretScreen');

@@ -1,8 +1,5 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { FIXTURE_CFG } from '../../../proving-ground/archive/formats.ts';
-import { buildCanaries, PLANTED_FACTS } from '../../../proving-ground/archive/world.ts';
-import { SeededRng } from '../../../proving-ground/m0/lib/rng.ts';
 import { expect, test, withTempDir } from '../../../testkit.ts';
 import type { SecretScreenInput } from '../src/contracts/secret-screen.ts';
 import { defaultSecretScreen } from '../src/secrets/index.ts';
@@ -11,6 +8,7 @@ import {
   secretScreeningVariants,
   SHARED_SECRET_PATTERNS,
 } from '../src/secrets/patterns.ts';
+import { buildCanaries, FIXTURE_CFG, PLANTED_FACTS, SeededRng } from './fixtures/secret-screen.ts';
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 type Metadata = Record<string, Json>;
