@@ -43,6 +43,7 @@ import {
   requiresOwnerTapToRaise,
   secureUnitKey,
   type AnswerCoverage,
+  type ApplyOwnerRuleChangeResult,
   type AttachmentSummary,
   type ChunkMemberInput,
   type ChunkWriteRefusal,
@@ -61,6 +62,7 @@ import {
   type CreateSortStage,
   type CreateVerbs,
   type CustomSessionContext,
+  type DeleteOwnerRuleChange,
   type DisambiguationCandidate,
   type FreshnessReport,
   type FreshnessRequestOptions,
@@ -77,6 +79,8 @@ import {
   type NormalizedConversation,
   type NormalizedSenderFact,
   type OpenStore,
+  type OwnerRuleChange,
+  type OwnerRuleChangeCheck,
   type PendingWorkItem,
   type Queue,
   type QueueDeps,
@@ -92,6 +96,7 @@ import {
   type SearchFacets,
   type SearchHit,
   type SecureUnitRef,
+  type SetOwnerRuleChange,
   type SortStage,
   type SortStageDeps,
   type SortStageItem,
@@ -113,6 +118,7 @@ import {
   type StoreVectorHit,
   type StoreVectorQuery,
   type StoreVectorResult,
+  type UndoOwnerRuleChange,
   type UpsertChunkInput,
   type UpsertConversationInput,
   type UpsertItemInput,
@@ -464,7 +470,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
-    expect(STORE_CONTRACT_METHODS).toHaveLength(51);
+    expect(STORE_CONTRACT_METHODS).toHaveLength(53);
     expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
@@ -1304,6 +1310,50 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(probeResult.secure_units).toEqual([unitChat, unitStandalone]);
     expect(probeResult.omitted_secure_count).toBe(2);
     expect(normalResult.secure_units).toBeUndefined();
+  });
+
+  test('Amendment 24 (part C): OwnerRuleChange shapes, check/apply result types, and Store methods', () => {
+    const setChange: SetOwnerRuleChange = {
+      kind: 'set_rule',
+      rule: {
+        target_kind: 'folder',
+        target_id: 'fld-1',
+        rule_kind: 'tier',
+        tier: LEVEL_SECURE,
+        source_origin: 'agent',
+      },
+      summary: 'Raise folder to Secure',
+    };
+    const delChange: DeleteOwnerRuleChange = {
+      kind: 'delete_rule',
+      rule_id: 'rule-1',
+    };
+    const undoChange: UndoOwnerRuleChange = {
+      kind: 'undo',
+      change_id: 'chg-1',
+    };
+    const allChanges: readonly OwnerRuleChange[] = [setChange, delChange, undoChange];
+    const check: OwnerRuleChangeCheck = { found: true, lowers: false };
+    const applied: ApplyOwnerRuleChangeResult = {
+      status: 'applied',
+      rule: null,
+      affected_item_count: 1,
+      change_id: 'chg-2',
+    };
+    const needsTap: ApplyOwnerRuleChangeResult = { status: 'needs_tap' };
+    const notFound: ApplyOwnerRuleChangeResult = { status: 'not_found' };
+    const applyRef: Store['applyOwnerRuleChange'] | undefined = undefined;
+    const checkRef: Store['checkOwnerRuleChange'] | undefined = undefined;
+
+    expect(allChanges).toHaveLength(3);
+    expect(check.found).toBe(true);
+    expect(applied.status).toBe('applied');
+    expect(needsTap.status).toBe('needs_tap');
+    expect(notFound.status).toBe('not_found');
+    expect(applyRef).toBeUndefined();
+    expect(checkRef).toBeUndefined();
+    expect(STORE_CONTRACT_METHODS).toContain('applyOwnerRuleChange');
+    expect(STORE_CONTRACT_METHODS).toContain('checkOwnerRuleChange');
   });
 });
 

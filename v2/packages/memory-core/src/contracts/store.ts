@@ -30,9 +30,12 @@ import type {
 import type { SecretScreen } from './secret-screen.ts';
 import type {
   AccountHealthPatch,
+  ApplyOwnerRuleChangeResult,
   ImportSettledItemInput,
   ItemAttachmentInfo,
   NextPendingWorkOptions,
+  OwnerRuleChange,
+  OwnerRuleChangeCheck,
   PendingWorkItem,
   RecordChangeInput,
   RecordExtractResultInput,
@@ -263,17 +266,18 @@ export interface Store {
   listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
   // Owner rules (raising rules update matching items in the same transaction, R40,
-  // L0 Amendments 5 & 9).
+  // L0 Amendments 5, 9 & 24).
   // Rule 3: `upsertOwnerRule`, `deleteOwnerRule`, and `undoOwnerRuleChange` are callable only
-  // under `olympus/src/gate/` and `tools/migrate-v1/` (plus tests/conformance).
+  // under `tools/migrate-v1/` (plus tests and conformance); the gate uses `applyOwnerRuleChange`
+  // and `checkOwnerRuleChange` and nothing else.
   // Parent-child item-rule propagation (Amendment 5):
   // - A tier rule that names one item (`target_kind: 'item'`) also covers that item's children,
   //   upward only: it can raise a child's level, never lower one.
-  // - Marking an email Secure via `upsertOwnerRule` makes its attachments Secure in the same
+  // - Marking an email Secure via an owner rule makes its attachments Secure in the same
   //   transaction.
-  // - Removing that rule via `deleteOwnerRule` re-evaluates the parent and its children in the
-  //   same transaction, letting each child fall back to its own judged level (subject to any
-  //   other still-active rules and P10 Secret immutability).
+  // - Removing that rule re-evaluates the parent and its children in the same transaction, letting
+  //   each child fall back to its own judged level (subject to any other still-active rules and
+  //   P10 Secret immutability).
   // - Lowering a parent item via an owner click (`target_kind: 'item'`, e.g. to Private) lowers
   //   only that parent item and leaves any Secure (or Secret) child at its own level.
   // Atomic undo ledger (Amendment 9):
@@ -281,11 +285,37 @@ export interface Store {
   //   `changes` row (before and after worked out by the Store) in the same transaction and
   //   returns `change_id`.
   // - `undoOwnerRuleChange` restores the rule and marks the change undone in one transaction.
+  /**
+   * One transaction (L0 Amendment 24): works out whether the change lowers, then either applies it
+   * and writes its `changes` row, or returns `needs_tap` having written nothing.
+   *
+   * A change lowers when either is true:
+   * - for its target, the rule in force after ranks below the rule in force before, where the ranks
+   *   are: a Private rule 0, no rule (each item judged) 1, a Secure rule 2, a Secret rule 3;
+   * - applying it would leave at least one item at a lower level than it has now.
+   * A change that lowers is applied only with `tap: 'given'`.
+   *
+   * The actor and the op written to the `changes` row are `opts`'; a `change` inside `rule` is
+   * ignored. Bad input (a tier that is not a level) throws as `upsertOwnerRule` does today.
+   */
+  applyOwnerRuleChange(
+    change: OwnerRuleChange,
+    opts: {
+      readonly tap: 'given' | 'none';
+      readonly actor: ChangeActor;
+      readonly op: string;
+      readonly nowMs: number;
+    },
+  ): Promise<ApplyOwnerRuleChangeResult>;
+  /** The same working-out as `applyOwnerRuleChange`, and no write. */
+  checkOwnerRuleChange(change: OwnerRuleChange): Promise<OwnerRuleChangeCheck>;
+  /** Callable only under `tools/migrate-v1/` (plus tests and conformance); the gate uses `applyOwnerRuleChange` and `checkOwnerRuleChange` and nothing else. */
   upsertOwnerRule(input: UpsertOwnerRuleInput): Promise<{
     readonly rule: OwnerRule;
     readonly affected_item_count: number;
     readonly change_id?: string;
   }>;
+  /** Callable only under `tools/migrate-v1/` (plus tests and conformance); the gate uses `applyOwnerRuleChange` and `checkOwnerRuleChange` and nothing else. */
   deleteOwnerRule(
     ruleId: string,
     change?: { readonly actor: ChangeActor; readonly op: string },
@@ -294,6 +324,7 @@ export interface Store {
     readonly affected_item_count: number;
     readonly change_id?: string;
   }>;
+  /** Callable only under `tools/migrate-v1/` (plus tests and conformance); the gate uses `applyOwnerRuleChange` and `checkOwnerRuleChange` and nothing else. */
   undoOwnerRuleChange(
     changeId: string,
     nowMs: number,
