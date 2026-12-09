@@ -21,7 +21,7 @@ import {
   type ConnectorLocalReadResult,
   type ConnectorLocalRemoveResult,
   type ConnectorSyncResult,
-  type CustomSessionContext,
+  isCustomSessionContext,
   type CustomSessionStore,
   type NormalizedBatch,
   type SourceAuthSpec,
@@ -600,7 +600,10 @@ export function runConnectorConformance(
 
       if (isCustom) {
         expect(connector.session).toBeDefined();
-        const sessionCtx = handle.ctx as CustomSessionContext;
+        if (!isCustomSessionContext(handle.ctx)) {
+          throw new Error('a custom-session connector was handed a context with no session store');
+        }
+        const sessionCtx = handle.ctx;
         const begin = await connector.session!.begin(sessionCtx);
         expect(['qr', 'code', 'instructions']).toContain(begin.kind);
         const completed = await connector.session!.complete(
