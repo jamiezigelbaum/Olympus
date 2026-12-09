@@ -69,7 +69,7 @@ test('revoke rejects other replies with one local reason and keeps the session',
         exit_code: 1,
         output: '{"status":"unlinked_locally","message":"made-up phone warning"}',
       },
-      { outcome: 'transient', message: 'made-up transport error' },
+      { outcome: 'transient', message: 'made-up local error' },
     ] as const;
     const reasons: string[] = [];
     const sessions: (string | null)[] = [];
