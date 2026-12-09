@@ -343,10 +343,3 @@ test('must-hold: no host tool-call id means no approval card', async () => {
   expect(result?.requireApproval).toBeUndefined();
   expect(decisions()).toHaveLength(0);
 });
-
-test('approval card wording states that denial is recorded at once', async () => {
-  await checkRead(first);
-  const card = await cardFor(first, 'card-wording-call');
-  expect(card.description).toMatch(/deny.*at once/i);
-  expect(card.description).not.toMatch(/unanswered or denied/i);
-});

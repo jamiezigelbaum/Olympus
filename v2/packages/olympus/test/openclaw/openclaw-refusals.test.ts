@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import type { ServerResponse } from 'node:http';
 import { inspect } from 'node:util';
 import type { DirectSendHandoff } from '@olympus/memory-core';
 import { expect, test } from '../../../../testkit.ts';
@@ -34,6 +35,25 @@ const refusals = [
   { name: 'cut connection', code: null, status: 503 },
 ];
 
+function sendRefusal(response: ServerResponse, { name, code, status }: (typeof refusals)[number]) {
+  response.statusCode = status;
+  if (name === 'cut connection') {
+    response.setHeader('content-type', 'application/json');
+    response.write(`{"error":{"message":"${canary}`, () => response.destroy());
+  } else if (code === null) {
+    response.end(canary);
+  } else {
+    response.setHeader('content-type', 'application/json');
+    response.end(
+      JSON.stringify({
+        ok: false,
+        error: { code, message: canary, detail: { extra: canary } },
+        extra: canary,
+      }),
+    );
+  }
+}
+
 test('must-hold: engine refusals map to a closed list of kinds', async () => {
   const part = 'Synthetic delivery text.';
   const handoff: DirectSendHandoff = {
@@ -50,7 +70,8 @@ test('must-hold: engine refusals map to a closed list of kinds', async () => {
   const logLevels = ['trace', 'debug', 'log', 'info', 'warn', 'error'] as const;
   const savedConsole = logLevels.map((level) => [level, console[level]] as const);
 
-  for (const { name, code, status } of refusals) {
+  for (const refusal of refusals) {
+    const { name } = refusal;
     const logs: unknown[][] = [];
     const capture = (...args: unknown[]) => {
       logs.push(args);
@@ -69,22 +90,7 @@ test('must-hold: engine refusals map to a closed list of kinds', async () => {
           return false;
         }
         refusalPaths.push(path);
-        response.statusCode = status;
-        if (name === 'cut connection') {
-          response.setHeader('content-type', 'application/json');
-          response.write(`{"error":{"message":"${canary}`, () => response.destroy());
-        } else if (code === null) {
-          response.end(canary);
-        } else {
-          response.setHeader('content-type', 'application/json');
-          response.end(
-            JSON.stringify({
-              ok: false,
-              error: { code, message: canary, detail: { extra: canary } },
-              extra: canary,
-            }),
-          );
-        }
+        sendRefusal(response, refusal);
         return true;
       },
     });
@@ -159,6 +165,63 @@ test('must-hold: engine refusals map to a closed list of kinds', async () => {
   }
 
   expect({ leaks, rejected }).toEqual({ leaks: {}, rejected: [] });
+});
+
+test('must-hold: a failed approval decision is never silent', async () => {
+  const tool = 'olympus_read';
+  const input = { item_ids: ['fixture-item'] };
+  const missingNotice: string[] = [];
+  const cardDescriptions = new Set<string>();
+
+  for (const decision of ['deny', 'allow-once'] as const) {
+    for (const refusal of refusals) {
+      let decidePath: string | undefined;
+      const engine = await startFakeEngine({
+        askMeFirst: true,
+        reply({ path }, response) {
+          if (path !== decidePath) return false;
+          sendRefusal(response, refusal);
+          return true;
+        },
+      });
+      try {
+        const host = createCodexRuntimeHost({ pluginConfig: { baseUrl: engine.baseUrl } });
+        openClawPlugin.register(host.api);
+        await host.startServices();
+        const hook = await host.runBeforeToolCall(tool, input, OWNER_DM_CTX, 'card-call');
+        const card = hook?.requireApproval;
+        if (!card?.onResolution) throw new Error('Expected an engine-backed approval card');
+        cardDescriptions.add(card.description);
+        expect(engine.approvals.size).toBe(1);
+        const pending = [...engine.approvals.values()][0]!;
+        expect(pending.status).toBe('pending');
+        decidePath = ENGINE_V1_ROUTES.approvalDecide.replace(':approval_id', pending.approval_id);
+
+        await card.onResolution(decision);
+        const nextRead = await host.executeTool(tool, input, OWNER_DM_CTX, 'next-call');
+
+        expect(
+          engine.requests.filter(({ path }) => path === decidePath).map(({ body }) => body),
+        ).toEqual([{ decision: decision === 'deny' ? 'deny' : 'approve', channel: 'openclaw' }]);
+        expect([...engine.approvals.values()]).toEqual([pending]);
+        expect(JSON.stringify(nextRead)).not.toContain(canary);
+        const message = nextRead.content.map(({ text }) => text).join(' ');
+        const decisionFailed =
+          /(?:could not|couldn't|unable to) record|(?:was|has) not been recorded|was not recorded/i;
+        const stillWaiting = /still (?:waiting|pending)|remains pending|still under Needs you/i;
+        if (!decisionFailed.test(message) || !stillWaiting.test(message)) {
+          missingNotice.push(`${decision}: ${refusal.name}`);
+        }
+      } finally {
+        await engine.close();
+      }
+    }
+  }
+
+  expect(missingNotice).toEqual([]);
+  for (const description of cardDescriptions) {
+    expect(description).not.toMatch(/deny to record a denial at once/i);
+  }
 });
 
 test('must-hold: register refuses port 28090', async () => {
