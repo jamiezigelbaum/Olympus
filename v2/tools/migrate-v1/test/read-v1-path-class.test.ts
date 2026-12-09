@@ -17,13 +17,13 @@ for (const escape of ['symlink', '..'] as const) {
       mkdirSync(sibling);
       mkdirSync(workDir, { mode: 0o700 });
 
-      const readRoot = (options?: ReadV1Options) =>
+      const readRoot = (options?: ReadV1Options, ownerConfigDir: string | null = null) =>
         createV1Reader({
           limits: DEFAULT_LIMITS,
           v1Roots: [root],
           workDir,
           v2DataDir: sibling,
-          ownerConfigDir: null,
+          ownerConfigDir,
         }).readDataRoot(root, options);
 
       const normalPath = join(root, 'tier-rules.json');
@@ -35,8 +35,8 @@ for (const escape of ['symlink', '..'] as const) {
       const opened: string[] = [];
       const options: ReadV1Options = {
         onReadPath: (path) => opened.push(path),
-        ...(escape === '..' ? { ownerConfigDir: `${root}/../v2-data` } : {}),
       };
+      const escapedConfigDir = escape === '..' ? `${root}/../v2-data` : null;
       if (escape === 'symlink') {
         const configDir = join(root, 'olympus-config');
         mkdirSync(configDir);
@@ -45,7 +45,7 @@ for (const escape of ['symlink', '..'] as const) {
 
       let rules: readonly { readonly id: string }[] = [];
       try {
-        rules = readRoot(options).ownerRules;
+        rules = readRoot(options, escapedConfigDir).ownerRules;
       } catch {
         // Rejecting the candidate or aborting the migration are both safe.
       }

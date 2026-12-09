@@ -100,11 +100,18 @@ export function resolveV1FolderModeMatch(
     return { key: bestExcl.key, syncMode: bestExcl.syncMode, place: 'ingestion_exclusions' };
   }
 
-  // 2. File source scopes (longest prefix wins; ties pick strictest disposition).
+  // 2. File source scopes (longest prefix wins within chosen copy; unchosen copies only protect).
   let bestScope: { len: number; key: string; syncMode: SyncMode } | null = null;
+  let bestUnchosen: { key: string; syncMode: SyncMode } | null = null;
   for (const sel of settings.fileSourceScopes) {
     if (sel.sourceId !== null && sel.sourceId !== srcLower && sel.provider !== provLower) continue;
     if (!isPrefixMatch(norm, sel.normKey)) continue;
+    if (sel.fromUnchosenCopy) {
+      if (!bestUnchosen || MODE_STRICTNESS[sel.syncMode] > MODE_STRICTNESS[bestUnchosen.syncMode]) {
+        bestUnchosen = { key: sel.rawKey, syncMode: sel.syncMode };
+      }
+      continue;
+    }
     if (!bestScope || sel.normKey.length > bestScope.len) {
       bestScope = { len: sel.normKey.length, key: sel.rawKey, syncMode: sel.syncMode };
     } else if (sel.normKey.length === bestScope.len) {
@@ -115,8 +122,13 @@ export function resolveV1FolderModeMatch(
       };
     }
   }
-  if (bestScope) {
-    return { key: bestScope.key, syncMode: bestScope.syncMode, place: 'file_source_scopes' };
+  if (bestScope || bestUnchosen) {
+    const winner =
+      bestUnchosen &&
+      (!bestScope || MODE_STRICTNESS[bestUnchosen.syncMode] > MODE_STRICTNESS[bestScope.syncMode])
+        ? bestUnchosen
+        : bestScope!;
+    return { key: winner.key, syncMode: winner.syncMode, place: 'file_source_scopes' };
   }
 
   // 3. Source default folder policy (e.g. Dropbox /Archive -> names_only).

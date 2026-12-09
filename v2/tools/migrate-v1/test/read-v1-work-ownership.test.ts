@@ -214,7 +214,7 @@ test('Wall 5 structure: migrator source does not read the environment', () => {
   expect(offenders).toEqual([]);
 });
 
-test('Work ownership structure: all removal calls belong to one cleanup function', () => {
+test('Work ownership structure: migrator source has zero direct removal calls (delegates to owned-dir)', () => {
   const src = new URL('../src/', import.meta.url);
   const owners = new Set<string>();
   for (const file of readdirSync(src, { recursive: true, encoding: 'utf8' })) {
@@ -242,5 +242,5 @@ test('Work ownership structure: all removal calls belong to one cleanup function
     };
     walk(source);
   }
-  expect([...owners]).toHaveLength(1);
+  expect([...owners]).toHaveLength(0);
 });

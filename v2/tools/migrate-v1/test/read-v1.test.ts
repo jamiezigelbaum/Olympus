@@ -115,17 +115,18 @@ function makeWorkDir(base: string, name: string): string {
 function readViaDoor(
   root: string,
   workDir: string,
-  options: ReadV1Options = {},
+  options: ReadV1Options & { readonly v2DataDir?: string } = {},
   limits: Limits = DEFAULT_LIMITS,
 ) {
+  const { v2DataDir, ...readOpts } = options;
   const reader = createV1Reader({
     limits,
     v1Roots: [root],
     workDir,
-    v2DataDir: options.v2DataDir ?? defaultV2Dir,
+    v2DataDir: v2DataDir ?? defaultV2Dir,
     ownerConfigDir: null,
   });
-  return reader.readDataRoot(root, options);
+  return reader.readDataRoot(root, readOpts);
 }
 
 function makeRawCtx(root: string, workDir: string): V1ReadContext {
@@ -1784,5 +1785,38 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect(() => [...readViaDoor(sparseRoot, sharedWorkDir).batches()]).toThrow(
       new RegExp(`v1_stage_insufficient_space.*${expectedNeeded}`),
     );
+  });
+
+  test('Amendment 27 by-names cleanup: refuses and preserves a planted note inside a staged leaf', () => {
+    const noteWork = makeWorkDir(tmp.dir, 'owned-dir-leaf-stranger');
+    const firstReader = createV1Reader({
+      limits: DEFAULT_LIMITS,
+      v1Roots: [v1Root],
+      workDir: noteWork,
+      v2DataDir: defaultV2Dir,
+      ownerConfigDir: null,
+    });
+    expect(
+      firstReader.readDataRoot(v1Root, { v1Sources: ['local.files'] }).roots.length,
+    ).toBeGreaterThan(0);
+    const stageDir = join(noteWork, 'olympus-v1-stage');
+    const tagBytes = readFileSync(join(stageDir, 'CACHEDIR.TAG'));
+    const fakeLeaf = join(stageDir, `v1stage-${'a'.repeat(32)}`);
+    mkdirSync(fakeLeaf, { mode: 0o700 });
+    writeFileSync(join(fakeLeaf, 'CACHEDIR.TAG'), tagBytes, { mode: 0o600 });
+    const plantedNote = join(fakeLeaf, 'caller-note.txt');
+    writeFileSync(plantedNote, 'do-not-delete', { mode: 0o600 });
+
+    expect(() =>
+      createV1Reader({
+        limits: DEFAULT_LIMITS,
+        v1Roots: [v1Root],
+        workDir: noteWork,
+        v2DataDir: defaultV2Dir,
+        ownerConfigDir: null,
+      }),
+    ).toThrow(/owned_dir_leaf_stranger/);
+    expect(existsSync(plantedNote)).toBe(true);
+    expect(readFileSync(plantedNote, 'utf8')).toBe('do-not-delete');
   });
 });

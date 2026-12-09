@@ -46,15 +46,19 @@ afterAll(async () => {
   await temp.cleanup();
 });
 
-function readRoot(root: string, options: ReadV1Options = {}): V1DataRootSnapshot {
+function readRoot(
+  root: string,
+  options: ReadV1Options & { readonly v2DataDir?: string } = {},
+): V1DataRootSnapshot {
+  const { v2DataDir, ...readOpts } = options;
   const reader = createV1Reader({
     limits: DEFAULT_LIMITS,
     v1Roots: [root],
     workDir,
-    v2DataDir: options.v2DataDir ?? defaultV2Dir,
+    v2DataDir: v2DataDir ?? defaultV2Dir,
     ownerConfigDir: null,
   });
-  return reader.readDataRoot(root, options);
+  return reader.readDataRoot(root, readOpts);
 }
 
 function readLocal(root: string) {

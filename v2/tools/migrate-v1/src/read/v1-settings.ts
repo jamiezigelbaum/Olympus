@@ -41,8 +41,8 @@ export interface MigratedOwnerRule {
   readonly ruleInput: UpsertOwnerRuleInput;
 }
 export interface V1OwnerRulesOptions {
-  readonly ownerConfigDir?: string | null;
-  readonly homeDir?: string;
+  readonly ownerConfigDir: string | null;
+  readonly homeConfigRoots: readonly string[];
 }
 export interface V1EntryOutcomeCount {
   read: number;
@@ -51,7 +51,12 @@ export interface V1EntryOutcomeCount {
   notUnderstood: number;
 }
 export type V1IgnoredSettingsCopy =
-  | { readonly path: string; readonly entries: number; readonly levelRaises: number }
+  | {
+      readonly path: string;
+      readonly entries: number;
+      readonly levelRaises: number;
+      readonly protectiveEntriesApplied: number;
+    }
   | { readonly path: string; readonly readable: false };
 
 export interface V1FolderScopeSelection {
@@ -60,6 +65,7 @@ export interface V1FolderScopeSelection {
   readonly rawKey: string;
   readonly normKey: string;
   readonly syncMode: SyncMode;
+  readonly fromUnchosenCopy?: boolean;
 }
 export interface V1IngestionExclusionRule {
   readonly sources: readonly string[];
@@ -220,9 +226,7 @@ function collectCandidateDirs(
     join(resolved.primaryRoot, 'olympus-config'),
     resolved.primaryRoot,
     ...resolved.configRoots,
-    ...(opts.homeDir
-      ? [join(opts.homeDir, '.olympus'), join(opts.homeDir, '.config', 'olympus')]
-      : []),
+    ...opts.homeConfigRoots,
   ];
 }
 
@@ -580,10 +584,25 @@ export function loadV1Settings(
       if (!summary) {
         ignoredSettingsCopies.push({ path: copy.realPath, readable: false });
       } else {
+        const protectiveRules = summary.rules.filter(
+          (r) => (r.ruleInput.tier ?? LEVEL_PRIVATE) > LEVEL_PRIVATE,
+        );
+        const protectiveScopes = summary.fileSourceScopes.filter(
+          (s) => s.syncMode === 'names_only' || s.syncMode === 'skip',
+        );
+        const protectiveExclusions = summary.ingestionExclusions;
+        ownerRules.push(...protectiveRules);
+        for (const s of protectiveScopes) {
+          fileSourceScopes.push({ ...s, fromUnchosenCopy: true });
+        }
+        ingestionExclusions.push(...protectiveExclusions);
+        const protectiveEntriesApplied =
+          protectiveRules.length + protectiveScopes.length + protectiveExclusions.length;
         ignoredSettingsCopies.push({
           path: copy.realPath,
           entries: summary.counts.read,
           levelRaises: summary.levelRaises,
+          protectiveEntriesApplied,
         });
       }
     }

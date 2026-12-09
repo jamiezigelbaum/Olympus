@@ -55,7 +55,7 @@ test('Wall 4: an empty root allowlist cannot authorize a read', () =>
     writeV1Store(`${storeStem(paths.root)}.sqlite`, storeRows({ id: 'outside-allowlist' }, BODY));
     expect(() => {
       const reader = createV1Reader({ ...doorDeps(paths), ...{ v1Roots: [] } });
-      [...reader.readDataRoot(paths.root, { v2DataDir: paths.v2DataDir }).batches()];
+      [...reader.readDataRoot(paths.root).batches()];
     }).toThrow();
   }));
 
@@ -75,7 +75,7 @@ test('Wall 4: a per-call override cannot raise the injected batch cap', () =>
       );
     };
     assertCapped(readFixture(paths));
-    const override = { v2DataDir: paths.v2DataDir, batchSize: 2 };
+    const override = { batchSize: 2 };
     let snapshot: ReturnType<typeof readFixture>;
     try {
       snapshot = readFixture(paths, override);

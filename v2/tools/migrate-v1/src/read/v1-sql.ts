@@ -1,26 +1,20 @@
 // Strictly read-only plain SQLite and file opener for v1 roots (Plan 12, R24d, Walls 3-5).
-// Roots and the reader's own tagged staging directory are frozen into real-path values at
-// construction; one guard checks every open/create; one cleanup function removes only owned copies.
+// Roots and the reader's owned staging directory are frozen into real-path values at construction;
+// one guard checks every open/create; staging and cleanup delegate to @olympus/memory-core/owned-dir.
 
-import { randomBytes } from 'node:crypto';
 import {
-  chmodSync,
   constants,
   copyFileSync,
   existsSync,
   lstatSync,
-  mkdirSync,
-  readdirSync,
   readFileSync,
   realpathSync,
-  rmSync,
   statfsSync,
   statSync,
-  type Stats,
-  writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { openOwnedDir, OwnedDirError, type OwnedDir } from '@olympus/memory-core/owned-dir';
 
 export interface V1ReadOnlyDb {
   all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): T[];
@@ -35,6 +29,7 @@ export interface V1StagedStoreReport {
 
 export interface V1FrozenPlaces {
   readonly readRoots: readonly string[];
+  readonly ownedDir: OwnedDir;
   readonly writeStageDir: string;
   readonly rawWorkDir: string;
   readonly rawStageDir: string;
@@ -57,22 +52,33 @@ export interface V1ResolvedRoots {
   readonly standaloneLinux: boolean;
 }
 
+export interface V1ExtraRootDeps {
+  readonly ownerConfigDir?: string | null;
+  readonly homeDir?: string | null;
+  readonly whatsappStateDir?: string | null;
+}
+
 export interface V1FrozenRootSet {
   readonly roots: readonly string[];
   readonly skippedRoots: readonly string[];
   readonly v2DataDir: string;
+  readonly ownerConfigDir: string | null;
+  readonly homeConfigRoots: readonly string[];
+  readonly whatsappStateDir: string | null;
+  readonly whatsappLegacyDirs: readonly string[];
   readonly byPrimary: ReadonlyMap<string, V1ResolvedRoots>;
 }
 
 const OWNER_ONLY_MASK = 0o077; // number-ok: POSIX group/other permission bits
-const OWNER_DIR_MODE = 0o700; // number-ok: owner-only directory mode
-const OWNER_FILE_MODE = 0o600; // number-ok: owner-only file mode
-const STAGE_ID_BYTES = 8; // number-ok: 64-bit random staged-copy suffix
 const STAGE_DIR_NAME = 'olympus-v1-stage';
-const STAGE_TAG_FILE = 'CACHEDIR.TAG';
-const STAGE_TAG_CONTENT =
-  'Signature: 8a477f597d28d172789f06886806bc55\n# Created by Olympus v1 reader staging.\n';
-const OWNED_STAGE_ENTRY_RE = /^v1-stage-[0-9a-f]{16}$/;
+const STAGE_OWNER = '@olympus/migrate-v1';
+const STAGE_LEAF_PREFIX = 'v1stage';
+const STAGE_DB_FILES = Object.freeze([
+  'db.sqlite',
+  'db.sqlite-wal',
+  'db.sqlite-journal',
+  'db.sqlite-shm',
+]);
 
 const FORBIDDEN_BASENAMES = new Set([
   'secrets.enc',
@@ -107,6 +113,16 @@ function isForbiddenV1Path(absPath: string): boolean {
   );
 }
 
+export function assertAbsolutePath(raw: unknown, label: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`v1_invalid_path: ${label} must be a non-empty absolute path`);
+  }
+  if (!isAbsolute(raw)) {
+    throw new Error(`v1_relative_path_refused: ${label} must be an absolute path: ${raw}`);
+  }
+  return raw;
+}
+
 export function resolveRealTarget(absPath: string): string {
   try {
     return realpathSync(absPath);
@@ -121,8 +137,24 @@ export function isInsideRealDir(child: string, parent: string): boolean {
   return rel === '' || (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('/'));
 }
 
+const pathsOverlap = (a: string, b: string): boolean =>
+  isInsideRealDir(a, b) || isInsideRealDir(b, a);
+
 function formatPathPair(rawPath: string, realPath: string): string {
   return rawPath === realPath ? realPath : `${rawPath} (${realPath})`;
+}
+
+function rethrowOwnedDirError(err: unknown, rawStageDir: string, realStageDir: string): never {
+  if (err instanceof OwnedDirError) {
+    const rawPath =
+      err.path === realStageDir
+        ? rawStageDir
+        : err.path.startsWith(`${realStageDir}/`)
+          ? join(rawStageDir, err.path.slice(realStageDir.length + 1))
+          : err.path;
+    throw new Error(`${err.code}: ${formatPathPair(rawPath, err.path)}`, { cause: err });
+  }
+  throw err;
 }
 
 export function inferHomeFromV1DataDir(
@@ -153,25 +185,51 @@ function inspectDiscoveredDir(realHome: string, segs: readonly string[]) {
   return { kind: 'real' as const, path: realpathSync(candidate) };
 }
 
+function collectHomeSubdirs(
+  realHome: string,
+  standaloneLinux: boolean,
+  configRoots: string[],
+  whatsappLegacyDirs: string[],
+  roots: string[],
+  skippedRoots: string[],
+): void {
+  const specs: ReadonlyArray<readonly [readonly string[], string[]]> = standaloneLinux
+    ? [
+        [['.config', 'olympus'], configRoots],
+        [['.olympus'], configRoots],
+      ]
+    : [
+        [['.olympus'], configRoots],
+        [['.config', 'olympus'], configRoots],
+        [['.local', 'share', 'olympus', 'whatsapp-live'], whatsappLegacyDirs],
+      ];
+  for (const [segs, bucket] of specs) {
+    const res = inspectDiscoveredDir(realHome, segs);
+    if (res.kind === 'real') {
+      if (!bucket.includes(res.path)) bucket.push(res.path);
+      if (!roots.includes(res.path)) roots.push(res.path);
+    } else if (res.kind === 'skipped' && !skippedRoots.includes(res.path)) {
+      skippedRoots.push(res.path);
+    }
+  }
+}
+
 /** Verifies none of the frozen v1 roots or work/stage dirs overlaps the required v2 data folder. */
 export function assertNoV2Overlap(
   roots: readonly string[],
   workOrStageDirs: readonly string[],
   rawV2Dir: string,
 ): string {
-  if (typeof rawV2Dir !== 'string' || !rawV2Dir.trim()) {
-    throw new Error('v1_v2_data_dir_required: v2DataDir must be a non-empty path string');
-  }
-  const realV2 = resolveRealTarget(resolve(rawV2Dir));
+  const realV2 = resolveRealTarget(resolve(assertAbsolutePath(rawV2Dir, 'v2DataDir')));
   for (const root of roots) {
-    if (isInsideRealDir(root, realV2) || isInsideRealDir(realV2, root)) {
+    if (pathsOverlap(root, realV2)) {
       throw new Error(
         `v1_root_overlaps_v2_data_dir: v1 root ${root} overlaps v2 data dir ${realV2}`,
       );
     }
   }
   for (const dir of workOrStageDirs) {
-    if (isInsideRealDir(dir, realV2) || isInsideRealDir(realV2, dir)) {
+    if (pathsOverlap(dir, realV2)) {
       throw new Error(
         `v1_work_dir_overlaps_v2_data_dir: work dir ${dir} overlaps v2 data dir ${realV2}`,
       );
@@ -180,20 +238,30 @@ export function assertNoV2Overlap(
   return realV2;
 }
 
+function resolveOptionalRoot(
+  raw: string | null | undefined,
+  label: string,
+  allRoots: string[],
+): string | null {
+  if (raw === undefined || raw === null) return null;
+  const real = resolveRealTarget(resolve(assertAbsolutePath(raw, label)));
+  if (!allRoots.includes(real)) allRoots.push(real);
+  return real;
+}
+
 /** Resolves all caller roots and auto-discovered real dirs once at reader creation and freezes them. */
 export function resolveV1RootSet(
   callerRoots: readonly string[],
   rawV2Dir: string,
+  extra: V1ExtraRootDeps = {},
 ): V1FrozenRootSet {
+  assertAbsolutePath(rawV2Dir, 'v2DataDir');
   const allRoots: string[] = [];
   const allSkipped: string[] = [];
   const byPrimary = new Map<string, V1ResolvedRoots>();
 
   for (const rawRoot of callerRoots) {
-    if (typeof rawRoot !== 'string' || !rawRoot.trim()) {
-      throw new Error('v1_invalid_root: each caller root must be a non-empty path string');
-    }
-    const primaryRoot = resolveRealTarget(resolve(rawRoot));
+    const primaryRoot = resolveRealTarget(resolve(assertAbsolutePath(rawRoot, 'v1Roots')));
     const roots = [primaryRoot];
     const skippedRoots: string[] = [];
     const configRoots: string[] = [];
@@ -201,26 +269,14 @@ export function resolveV1RootSet(
     const inf = inferHomeFromV1DataDir(primaryRoot);
     const standaloneLinux = inf?.standaloneLinux ?? false;
     if (inf) {
-      const realHome = resolveRealTarget(inf.home);
-      const specs: ReadonlyArray<readonly [readonly string[], string[]]> = standaloneLinux
-        ? [
-            [['.config', 'olympus'], configRoots],
-            [['.olympus'], configRoots],
-          ]
-        : [
-            [['.olympus'], configRoots],
-            [['.config', 'olympus'], configRoots],
-            [['.local', 'share', 'olympus', 'whatsapp-live'], whatsappLegacyDirs],
-          ];
-      for (const [segs, bucket] of specs) {
-        const res = inspectDiscoveredDir(realHome, segs);
-        if (res.kind === 'real') {
-          bucket.push(res.path);
-          if (!roots.includes(res.path)) roots.push(res.path);
-        } else if (res.kind === 'skipped' && !skippedRoots.includes(res.path)) {
-          skippedRoots.push(res.path);
-        }
-      }
+      collectHomeSubdirs(
+        resolveRealTarget(inf.home),
+        standaloneLinux,
+        configRoots,
+        whatsappLegacyDirs,
+        roots,
+        skippedRoots,
+      );
     }
     for (const r of roots) if (!allRoots.includes(r)) allRoots.push(r);
     for (const s of skippedRoots) if (!allSkipped.includes(s)) allSkipped.push(s);
@@ -239,29 +295,80 @@ export function resolveV1RootSet(
     }
   }
 
+  const ownerConfigDir = resolveOptionalRoot(extra.ownerConfigDir, 'ownerConfigDir', allRoots);
+  const homeConfigRoots: string[] = [];
+  const extraWhatsappDirs: string[] = [];
+  if (extra.homeDir !== undefined && extra.homeDir !== null) {
+    collectHomeSubdirs(
+      resolveRealTarget(resolve(assertAbsolutePath(extra.homeDir, 'homeDir'))),
+      false,
+      homeConfigRoots,
+      extraWhatsappDirs,
+      allRoots,
+      allSkipped,
+    );
+  }
+  const whatsappStateDir = resolveOptionalRoot(
+    extra.whatsappStateDir,
+    'whatsappStateDir',
+    allRoots,
+  );
+
   const frozenRoots = Object.freeze(allRoots);
   const v2DataDir = assertNoV2Overlap(frozenRoots, [], rawV2Dir);
   return Object.freeze({
     roots: frozenRoots,
     skippedRoots: Object.freeze(allSkipped),
     v2DataDir,
+    ownerConfigDir,
+    homeConfigRoots: Object.freeze(homeConfigRoots),
+    whatsappStateDir,
+    whatsappLegacyDirs: Object.freeze(extraWhatsappDirs),
     byPrimary,
   });
 }
 
-function hasValidStageTag(stageDir: string): boolean {
-  const tagPath = join(stageDir, STAGE_TAG_FILE);
+/** Compares a target's real path directly against frozen read roots without re-resolving roots. */
+export function resolveV1PathInRoots(targetPath: string, allowedRoots: readonly string[]): string {
+  if (!Array.isArray(allowedRoots) || allowedRoots.length === 0) {
+    throw new Error('v1_roots_required: allowed roots allowlist is empty');
+  }
+  const abs = resolve(targetPath);
+  if (isForbiddenV1Path(abs)) throw new Error(`v1_forbidden_secret_path:${abs}`);
+  const real = resolveRealTarget(abs);
+  if (isForbiddenV1Path(real)) throw new Error(`v1_forbidden_secret_path:${real}`);
+  if (!allowedRoots.some((r) => isInsideRealDir(real, r))) {
+    throw new Error(
+      `v1_path_outside_root: target ${real} is outside allowed roots [${allowedRoots.join(', ')}]`,
+    );
+  }
+  return real;
+}
+
+function assertDirUnmoved(rawPath: string, expectedReal: string, label: string): void {
   let st: ReturnType<typeof lstatSync>;
   try {
-    st = lstatSync(tagPath);
+    st = lstatSync(rawPath);
   } catch {
-    return false;
+    throw new Error(
+      `v1_stage_path_changed: ${label} ${expectedReal} is no longer present at ${rawPath}`,
+    );
   }
-  if (st.isSymbolicLink() || !st.isFile()) return false;
+  const currentReal = resolveRealTarget(rawPath);
+  if (st.isSymbolicLink() || !st.isDirectory() || currentReal !== expectedReal) {
+    throw new Error(
+      `v1_stage_path_changed: ${label} changed from ${expectedReal} to ${currentReal}`,
+    );
+  }
+}
+
+function verifyWriteStage(places: V1FrozenPlaces): void {
+  assertDirUnmoved(places.rawWorkDir, dirname(places.writeStageDir), 'work dir');
+  assertDirUnmoved(places.rawStageDir, places.writeStageDir, 'stage dir');
   try {
-    return readFileSync(tagPath, 'utf8') === STAGE_TAG_CONTENT;
-  } catch {
-    return false;
+    places.ownedDir.verify();
+  } catch (err) {
+    rethrowOwnedDirError(err, places.rawStageDir, places.writeStageDir);
   }
 }
 
@@ -271,69 +378,14 @@ export function assertV1PlaceAllowed(
   mode: 'read' | 'write',
   places: V1FrozenPlaces,
 ): string {
-  if (mode === 'read') {
-    if (!Array.isArray(places.readRoots) || places.readRoots.length === 0) {
-      throw new Error('v1_roots_required: allowed roots allowlist is empty');
-    }
-    const abs = resolve(targetPath);
-    if (isForbiddenV1Path(abs)) throw new Error(`v1_forbidden_secret_path:${abs}`);
-    const real = resolveRealTarget(abs);
-    if (isForbiddenV1Path(real)) throw new Error(`v1_forbidden_secret_path:${real}`);
-    if (!places.readRoots.some((r) => isInsideRealDir(real, r))) {
-      throw new Error(
-        `v1_path_outside_root: target ${real} is outside allowed roots [${places.readRoots.join(', ')}]`,
-      );
-    }
-    return real;
-  }
+  if (mode === 'read') return resolveV1PathInRoots(targetPath, places.readRoots);
 
-  const expectedWorkReal = dirname(places.writeStageDir);
-  let workSt: ReturnType<typeof lstatSync>;
-  try {
-    workSt = lstatSync(places.rawWorkDir);
-  } catch {
-    throw new Error(
-      `v1_stage_path_changed: work dir ${expectedWorkReal} is no longer present at ${places.rawWorkDir}`,
-    );
-  }
-  const currentWorkReal = resolveRealTarget(places.rawWorkDir);
-  if (workSt.isSymbolicLink() || !workSt.isDirectory() || currentWorkReal !== expectedWorkReal) {
-    throw new Error(
-      `v1_stage_path_changed: work dir changed from ${expectedWorkReal} to ${currentWorkReal}`,
-    );
-  }
-
-  let stageSt: ReturnType<typeof lstatSync>;
-  try {
-    stageSt = lstatSync(places.rawStageDir);
-  } catch {
-    throw new Error(
-      `v1_stage_path_changed: stage dir ${places.writeStageDir} is no longer present at ${places.rawStageDir}`,
-    );
-  }
-  const currentStageReal = resolveRealTarget(places.rawStageDir);
-  if (
-    stageSt.isSymbolicLink() ||
-    !stageSt.isDirectory() ||
-    (stageSt.mode & OWNER_ONLY_MASK) !== 0 ||
-    currentStageReal !== places.writeStageDir
-  ) {
-    throw new Error(
-      `v1_stage_path_changed: stage dir changed from ${places.writeStageDir} to ${currentStageReal}`,
-    );
-  }
-  if (!hasValidStageTag(places.writeStageDir)) {
-    throw new Error(
-      `v1_stage_untagged: stage dir ${places.writeStageDir} lost its tag file; refusing write`,
-    );
-  }
-
+  verifyWriteStage(places);
   const abs = resolve(targetPath);
   const parentReal = resolveRealTarget(dirname(abs));
   if (
     !isInsideRealDir(parentReal, places.writeStageDir) ||
-    isInsideRealDir(parentReal, places.v2DataDir) ||
-    isInsideRealDir(places.v2DataDir, parentReal)
+    pathsOverlap(parentReal, places.v2DataDir)
   ) {
     throw new Error(
       `v1_stage_path_outside: write target parent ${parentReal} is outside stage dir ${places.writeStageDir}`,
@@ -349,39 +401,14 @@ export function assertV1PlaceAllowed(
   return safeTarget;
 }
 
-/** Sole removal function in the migrator: deletes only a reader-generated copy inside its tagged dir. */
-function removeOwnedStagedCopy(places: V1FrozenPlaces, entryName: string): string {
-  if (!OWNED_STAGE_ENTRY_RE.test(entryName)) {
-    throw new Error(
-      `v1_stage_unknown_entry: refusing to remove non-owned entry ${join(places.rawStageDir, entryName)}`,
-    );
-  }
-  const target = assertV1PlaceAllowed(join(places.writeStageDir, entryName), 'write', places);
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(target);
-  } catch {
-    return target;
-  }
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error(
-      `v1_stage_unknown_entry: refusing to remove non-directory entry ${join(places.rawStageDir, entryName)}`,
-    );
-  }
-  rmSync(target, { recursive: true, force: true });
-  return target;
-}
-
-/** Validates workDir, creates or verifies its tagged stage subdir, and removes only owned leftovers. */
+/** Validates workDir, opens its owned stage subdir, and removes only owned DB leaves by names. */
 export function prepareV1WorkDir(
   rawWorkDir: string,
   frozenRoots: readonly string[],
   rawV2Dir: string,
 ): { readonly places: V1FrozenPlaces; readonly removedStagedCopies: readonly string[] } {
-  if (typeof rawWorkDir !== 'string' || !rawWorkDir.trim()) {
-    throw new Error('v1_work_dir_required: workDir must be a non-empty directory path');
-  }
-  const absWork = resolve(rawWorkDir);
+  const absWork = resolve(assertAbsolutePath(rawWorkDir, 'workDir'));
+  assertAbsolutePath(rawV2Dir, 'v2DataDir');
   let lst: ReturnType<typeof lstatSync>;
   try {
     lst = lstatSync(absWork);
@@ -398,7 +425,7 @@ export function prepareV1WorkDir(
   }
   const realWorkDir = realpathSync(absWork);
   for (const root of frozenRoots) {
-    if (isInsideRealDir(realWorkDir, root) || isInsideRealDir(root, realWorkDir)) {
+    if (pathsOverlap(realWorkDir, root)) {
       throw new Error(
         `v1_work_dir_overlaps_v1_root: work dir ${realWorkDir} overlaps v1 root ${root}`,
       );
@@ -408,86 +435,33 @@ export function prepareV1WorkDir(
 
   const rawStageDir = join(absWork, STAGE_DIR_NAME);
   const expectedStageDir = join(realWorkDir, STAGE_DIR_NAME);
-  let stageSt: Stats | null = null;
+  let ownedDir: OwnedDir;
   try {
-    stageSt = lstatSync(rawStageDir);
-  } catch {
-    stageSt = null;
+    ownedDir = openOwnedDir({ parent: absWork, name: STAGE_DIR_NAME, owner: STAGE_OWNER });
+  } catch (err) {
+    rethrowOwnedDirError(err, rawStageDir, expectedStageDir);
   }
+  assertNoV2Overlap(frozenRoots, [realWorkDir, ownedDir.path], rawV2Dir);
 
-  if (stageSt === null) {
-    mkdirSync(expectedStageDir, { mode: OWNER_DIR_MODE });
-    chmodSync(expectedStageDir, OWNER_DIR_MODE);
-    writeFileSync(join(expectedStageDir, STAGE_TAG_FILE), STAGE_TAG_CONTENT, {
-      mode: OWNER_FILE_MODE,
-      flag: 'wx',
-    });
-  } else {
-    if (
-      stageSt.isSymbolicLink() ||
-      !stageSt.isDirectory() ||
-      (stageSt.mode & OWNER_ONLY_MASK) !== 0
-    ) {
-      throw new Error(
-        `v1_stage_untagged: stage directory ${formatPathPair(rawStageDir, expectedStageDir)} is not an owner-only real directory; nothing removed`,
-      );
-    }
-    if (!hasValidStageTag(expectedStageDir)) {
-      throw new Error(
-        `v1_stage_untagged: stage directory ${formatPathPair(rawStageDir, expectedStageDir)} lacks the reader tag; nothing removed`,
-      );
-    }
-  }
-
-  const writeStageDir = realpathSync(expectedStageDir);
-  assertNoV2Overlap(frozenRoots, [realWorkDir, writeStageDir], rawV2Dir);
   const places: V1FrozenPlaces = Object.freeze({
     readRoots: frozenRoots,
-    writeStageDir,
+    ownedDir,
+    writeStageDir: ownedDir.path,
     rawWorkDir: absWork,
     rawStageDir,
     v2DataDir: realV2,
   });
 
-  // Verify every entry in the tagged directory BEFORE removing any owned leftover.
-  const entries = readdirSync(writeStageDir).sort();
-  const ownedToRemove: string[] = [];
-  for (const entry of entries) {
-    if (entry === STAGE_TAG_FILE) continue;
-    const rawEntry = join(rawStageDir, entry);
-    const realEntry = join(writeStageDir, entry);
-    let entrySt: ReturnType<typeof lstatSync>;
-    try {
-      entrySt = lstatSync(realEntry);
-    } catch {
-      throw new Error(
-        `v1_stage_unknown_entry: unexpected entry ${formatPathPair(rawEntry, realEntry)}; nothing removed`,
-      );
-    }
-    if (!OWNED_STAGE_ENTRY_RE.test(entry) || entrySt.isSymbolicLink() || !entrySt.isDirectory()) {
-      throw new Error(
-        `v1_stage_unknown_entry: foreign entry ${formatPathPair(rawEntry, realEntry)} inside tagged stage dir; nothing removed`,
-      );
-    }
-    ownedToRemove.push(entry);
-  }
-
   const removedStagedCopies: string[] = [];
-  for (const entry of ownedToRemove) {
-    removedStagedCopies.push(removeOwnedStagedCopy(places, entry));
+  for (const leaf of ownedDir.leaves()) {
+    try {
+      ownedDir.removeLeafFiles(leaf, STAGE_DB_FILES);
+    } catch (err) {
+      rethrowOwnedDirError(err, rawStageDir, ownedDir.path);
+    }
+    removedStagedCopies.push(leaf);
   }
   return { places, removedStagedCopies: Object.freeze(removedStagedCopies) };
-}
-
-/** Compares a target's real path directly against frozen read roots without re-resolving roots. */
-export function resolveV1PathInRoots(targetPath: string, allowedRoots: readonly string[]): string {
-  return assertV1PlaceAllowed(targetPath, 'read', {
-    readRoots: allowedRoots,
-    writeStageDir: '',
-    rawWorkDir: '',
-    rawStageDir: '',
-    v2DataDir: '',
-  });
 }
 
 export function assertAllowedV1Path(targetPath: string, ctx: V1ReadContext): string {
@@ -545,17 +519,11 @@ export function openV1ReadOnly(dbPath: string, ctx: V1ReadContext): V1ReadOnlyDb
   if (sidecars.length > 0) {
     const totalBytes =
       statSync(real).size + sidecars.reduce((sum, s) => sum + statSync(s.path).size, 0);
-    const entryName = `v1-stage-${randomBytes(STAGE_ID_BYTES).toString('hex')}`;
-    const stageDir = assertV1PlaceAllowed(
-      join(ctx.places.writeStageDir, entryName),
-      'write',
-      ctx.places,
-    );
+    verifyWriteStage(ctx.places);
     assertStageSpace(ctx.places.writeStageDir, totalBytes);
-    mkdirSync(stageDir, { mode: OWNER_DIR_MODE });
-    chmodSync(stageDir, OWNER_DIR_MODE);
+    const stageLeaf = ctx.places.ownedDir.makeLeaf(STAGE_LEAF_PREFIX);
     try {
-      const staged = assertV1PlaceAllowed(join(stageDir, 'db.sqlite'), 'write', ctx.places);
+      const staged = assertV1PlaceAllowed(join(stageLeaf, 'db.sqlite'), 'write', ctx.places);
       copyFileSync(real, staged, constants.COPYFILE_EXCL);
       for (const s of sidecars) {
         const dest = assertV1PlaceAllowed(`${staged}${s.suffix}`, 'write', ctx.places);
@@ -574,12 +542,13 @@ export function openV1ReadOnly(dbPath: string, ctx: V1ReadContext): V1ReadOnlyDb
           try {
             db.close();
           } finally {
-            removeOwnedStagedCopy(ctx.places, entryName);
+            verifyWriteStage(ctx.places);
+            ctx.places.ownedDir.removeLeafFiles(stageLeaf, STAGE_DB_FILES);
           }
         },
       };
     } catch (err) {
-      removeOwnedStagedCopy(ctx.places, entryName);
+      ctx.places.ownedDir.removeLeafFiles(stageLeaf, STAGE_DB_FILES);
       throw err;
     }
   }

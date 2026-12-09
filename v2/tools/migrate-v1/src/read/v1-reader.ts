@@ -79,12 +79,11 @@ import {
   type V1TrustDomainName,
 } from './v1-sources.ts';
 import {
-  assertNoV2Overlap,
+  assertAbsolutePath,
   prepareV1WorkDir,
   resolveV1PathInRoots,
   resolveV1RootSet,
   type V1ReadContext,
-  type V1ResolvedRoots,
   type V1StagedStoreReport,
 } from './v1-sql.ts';
 
@@ -155,10 +154,6 @@ export interface ReadV1Options {
   readonly compatibleEmbeddingModels?: ReadonlySet<string>;
   readonly batchSize?: number;
   readonly v1Sources?: readonly string[];
-  readonly ownerConfigDir?: string | null;
-  readonly homeDir?: string;
-  readonly whatsappStateDir?: string;
-  readonly v2DataDir?: string;
   readonly onReadPath?: (absPath: string) => void;
 }
 export interface V1ReaderDeps {
@@ -167,6 +162,8 @@ export interface V1ReaderDeps {
   readonly workDir: string;
   readonly v2DataDir: string;
   readonly ownerConfigDir: string | null;
+  readonly homeDir?: string | null;
+  readonly whatsappStateDir?: string | null;
 }
 export interface V1DataRootSnapshot {
   readonly roots: readonly string[];
@@ -377,6 +374,46 @@ function* readTierSetBatches(
           ? (parseMs(row.fetched_at) ?? parseMs(row.indexed_at) ?? authoredMs ?? 0)
           : (parseMs(sec?.detected_at ?? null) ?? 0);
 
+        const pathScope = resolveV1FolderModeMatch(
+          folderModeSettings,
+          set.spec.v1SourceId,
+          provider,
+          locator,
+        );
+        const fKeyModes = fKeys.map((fk) =>
+          resolveV1FolderMode(folderModeSettings, set.spec.v1SourceId, provider, fk),
+        );
+        const underSkip = pathScope?.syncMode === 'skip' || fKeyModes.includes('skip');
+        const underNamesOnly =
+          pathScope?.syncMode === 'names_only' || fKeyModes.includes('names_only');
+        const extFail = !isDel && ext !== null && FAILED_EXTRACT_STATUSES.has(ext.status);
+        const neverRead =
+          ledgerRows.some((l) => l.content_read === 0) ||
+          row?.bytes_available === 0 ||
+          ext?.status === 'metadata_only' ||
+          ext?.policyDecision === 'metadata_only';
+        const fileState =
+          row && !isDel
+            ? resolveV1FileState({
+                underNamesOnly: underNamesOnly || underSkip,
+                hasText: rawBody.length > 0,
+                hasFailedExtract: extFail,
+                neverRead,
+              })
+            : null;
+        if (fileState && (isV1FileSource(set.spec.v1SourceId) || row!.family === 'file')) {
+          report.fileStateCounts[fileState.id].count += 1;
+          report.fileStateCounts[fileState.id].ids.push(itemId);
+        }
+
+        const parity: V1ItemParityFact = {
+          v1_source_id: set.spec.v1SourceId,
+          v1_provider: provider,
+          v1_trust_domains:
+            allCopies.length > 0 ? [...new Set(allCopies.map((c) => c.domain))] : ['secure_local'],
+          min_expected_level: resolved.minExpectedLevel,
+        };
+
         if (isSecret) {
           buf.items.push(
             buildSecretItem({ externalId: itemId, part, authoredAt: authoredMs, savedAt }),
@@ -391,41 +428,13 @@ function* readTierSetBatches(
             extract_error: null,
             chunks: [],
             level_records: levelRecords,
-            v1_parity: {
-              v1_source_id: set.spec.v1SourceId,
-              v1_provider: provider,
-              v1_trust_domains:
-                allCopies.length > 0
-                  ? [...new Set(allCopies.map((c) => c.domain))]
-                  : ['secure_local'],
-              min_expected_level: resolved.minExpectedLevel,
-            },
+            v1_parity: parity,
           });
           continue;
         }
 
-        const pathScope = resolveV1FolderModeMatch(
-          folderModeSettings,
-          set.spec.v1SourceId,
-          provider,
-          locator,
-        );
-        const underNamesOnly =
-          pathScope?.syncMode === 'names_only' ||
-          fKeys.some(
-            (fk) =>
-              resolveV1FolderMode(folderModeSettings, set.spec.v1SourceId, provider, fk) ===
-              'names_only',
-          );
-        const extFail = !isDel && ext !== null && FAILED_EXTRACT_STATUSES.has(ext.status);
-        const neverRead =
-          ledgerRows.some((l) => l.content_read === 0) ||
-          row?.bytes_available === 0 ||
-          ext?.status === 'metadata_only' ||
-          ext?.policyDecision === 'metadata_only';
-
         const outFolders = [...new Set([...fKeys, ...labels])];
-        if (!isDel && underNamesOnly && fKeys.length === 0) {
+        if (!isDel && (underNamesOnly || underSkip) && fKeys.length === 0) {
           const fallbackFolder =
             pathScope?.key ??
             (locator && dirname(locator) !== '.' ? dirname(locator) : 'names-only');
@@ -455,26 +464,10 @@ function* readTierSetBatches(
           });
         }
 
-        let bodyText: string | null = null;
-        let extractStatus: ExtractStatus = 'skipped';
-        let extractError: string | null = null;
-        let outChunks: MigratedChunk[] = [];
-        if (row && !isDel) {
-          const fileState = resolveV1FileState({
-            underNamesOnly,
-            hasText: rawBody.length > 0,
-            hasFailedExtract: extFail,
-            neverRead,
-          });
-          if (isV1FileSource(set.spec.v1SourceId) || row.family === 'file') {
-            report.fileStateCounts[fileState.id].count += 1;
-            report.fileStateCounts[fileState.id].ids.push(itemId);
-          }
-          bodyText = fileState.keepText ? rawBody : null;
-          extractStatus = fileState.extractStatus;
-          extractError = fileState.keepError ? (ext?.error ?? 'extract_failed') : null;
-          outChunks = fileState.keepText ? buildMigratedChunks(chosenChunks) : [];
-        }
+        const bodyText = fileState?.keepText ? rawBody : null;
+        const extractStatus: ExtractStatus = fileState ? fileState.extractStatus : 'skipped';
+        const extractError = fileState?.keepError ? (ext?.error ?? 'extract_failed') : null;
+        const outChunks = fileState?.keepText ? buildMigratedChunks(chosenChunks) : [];
 
         buf.items.push({
           part,
@@ -505,15 +498,7 @@ function* readTierSetBatches(
           extract_error: extractError,
           chunks: outChunks,
           level_records: levelRecords,
-          v1_parity: {
-            v1_source_id: set.spec.v1SourceId,
-            v1_provider: provider,
-            v1_trust_domains:
-              allCopies.length > 0
-                ? [...new Set(allCopies.map((c) => c.domain))]
-                : ['secure_local'],
-            min_expected_level: resolved.minExpectedLevel,
-          },
+          v1_parity: parity,
         });
       }
     }
@@ -558,11 +543,14 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
       'v1_owner_config_dir_required: createV1Reader requires ownerConfigDir (a non-empty path or null)',
     );
   }
+  const homeDir = deps.homeDir === undefined ? null : deps.homeDir;
+  const whatsappStateDir = deps.whatsappStateDir === undefined ? null : deps.whatsappStateDir;
 
-  const frozenRootSet = resolveV1RootSet(deps.v1Roots, deps.v2DataDir);
-  if (deps.ownerConfigDir !== null && frozenRootSet.roots.length > 0) {
-    resolveV1PathInRoots(deps.ownerConfigDir, frozenRootSet.roots);
-  }
+  const frozenRootSet = resolveV1RootSet(deps.v1Roots, deps.v2DataDir, {
+    ownerConfigDir: deps.ownerConfigDir,
+    homeDir,
+    whatsappStateDir,
+  });
   const { places, removedStagedCopies } = prepareV1WorkDir(
     deps.workDir,
     frozenRootSet.roots,
@@ -570,6 +558,7 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
   );
 
   const readDataRoot = (dataDir: string, options: ReadV1Options = {}): V1DataRootSnapshot => {
+    assertAbsolutePath(dataDir, 'dataDir');
     if (frozenRootSet.roots.length === 0) {
       throw new Error('v1_roots_required: cannot read with an empty v1Roots allowlist');
     }
@@ -585,21 +574,14 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
       }
     }
     const batchSize = options.batchSize ?? maxBatch;
-    if (options.v2DataDir !== undefined) {
-      assertNoV2Overlap(frozenRootSet.roots, [places.writeStageDir], options.v2DataDir);
-    }
 
     const primaryRoot = resolveV1PathInRoots(dataDir, frozenRootSet.roots);
-    const resolvedRoots: V1ResolvedRoots =
-      frozenRootSet.byPrimary.get(primaryRoot) ??
-      Object.freeze({
-        primaryRoot,
-        roots: frozenRootSet.roots,
-        skippedRoots: frozenRootSet.skippedRoots,
-        configRoots: Object.freeze([]),
-        whatsappLegacyDirs: Object.freeze([]),
-        standaloneLinux: false,
-      });
+    const resolvedRoots = frozenRootSet.byPrimary.get(primaryRoot);
+    if (!resolvedRoots) {
+      throw new Error(
+        `v1_root_not_in_allowlist: ${dataDir} (${primaryRoot}) is not one of the configured v1Roots`,
+      );
+    }
 
     const stagedStores: V1StagedStoreReport[] = [];
     const ctx: V1ReadContext = {
@@ -610,15 +592,14 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
     };
 
     const filter = options.v1Sources ? new Set(options.v1Sources) : null;
-    const effectiveOwnerConfigDir =
-      options.ownerConfigDir !== undefined ? options.ownerConfigDir : deps.ownerConfigDir;
     const settings = loadV1Settings(resolvedRoots, ctx, {
-      ownerConfigDir: effectiveOwnerConfigDir,
-      homeDir: options.homeDir,
+      ownerConfigDir: frozenRootSet.ownerConfigDir,
+      homeConfigRoots: frozenRootSet.homeConfigRoots,
     });
     const people = readV1People(resolvedRoots, ctx);
     const tierSets = discoverV1TierSets(resolvedRoots, ctx, {
-      whatsappStateDir: options.whatsappStateDir,
+      whatsappStateDir: frozenRootSet.whatsappStateDir,
+      extraWhatsappDirs: frozenRootSet.whatsappLegacyDirs,
     }).filter((s) => !filter || filter.has(s.spec.v1SourceId));
     const { rules: manualRules, counts: manualChoiceCounts } = readV1ManualChoiceRules(
       tierSets,

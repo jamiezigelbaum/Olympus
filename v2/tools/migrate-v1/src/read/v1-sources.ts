@@ -116,7 +116,10 @@ function parseStoreFile(file: string): { family: string | null; domain: V1TrustD
 export function discoverV1TierSets(
   resolved: V1ResolvedRoots,
   ctx: V1ReadContext,
-  options: { readonly whatsappStateDir?: string } = {},
+  options: {
+    readonly whatsappStateDir?: string | null;
+    readonly extraWhatsappDirs?: readonly string[];
+  } = {},
 ): V1TierSet[] {
   const dataDir = resolved.primaryRoot;
   const safeDir = (p: string): string | null => {
@@ -200,6 +203,7 @@ export function discoverV1TierSets(
       join(dataDir, 'whatsapp-live'),
       ...(options.whatsappStateDir ? [options.whatsappStateDir] : []),
       ...resolved.whatsappLegacyDirs,
+      ...(options.extraWhatsappDirs ?? []),
     ];
     for (const dir of waDirs) {
       for (const [file, dom] of LEGACY_WA) {
