@@ -29,6 +29,7 @@ import {
 import {
   allocateTestInstall,
   createFakeEngineHarness,
+  createMemoryFolderHolder,
   createSoftAuthenticator,
   createTestWebAuthnVerifier,
   extractSessionCookie,
@@ -81,6 +82,7 @@ describe('Engine /v1 HTTP API conforms to SurfaceClient', () => {
     const harness = createFakeEngineHarness({ dataDir: tmp.dir });
     daemon = await startEngineDaemon({
       ...(await allocateTestInstall(tmp.dir)),
+      holdDataFolder: createMemoryFolderHolder(),
       deps: harness.deps,
     });
     openclawToken = (
@@ -154,6 +156,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
       const harness = createFakeEngineHarness({ dataDir: dir });
       const daemon = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder: createMemoryFolderHolder(),
         deps: harness.deps,
       });
       try {
@@ -205,6 +208,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
 
       const daemon = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder: createMemoryFolderHolder(),
         deps: harness.deps,
       });
       try {
@@ -363,6 +367,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
 
       const daemon = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder: createMemoryFolderHolder(),
         deps: {
           ...harness.deps,
           gate: {
@@ -444,6 +449,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
       const harness = createFakeEngineHarness({ dataDir: dir });
       const daemon = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder: createMemoryFolderHolder(),
         deps: harness.deps,
         passkeyVerifier: createTestWebAuthnVerifier(),
         restart: () => {
@@ -540,6 +546,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
       const harness2 = createFakeEngineHarness({ dataDir: dir });
       const daemon2 = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder: createMemoryFolderHolder(),
         deps: harness2.deps,
       });
       try {

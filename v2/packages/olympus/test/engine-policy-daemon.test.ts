@@ -21,6 +21,7 @@ import { createPolicyStore } from '../src/engine/policy.ts';
 import {
   allocateTestInstall,
   createFakeEngineHarness,
+  createMemoryFolderHolder,
   createSoftAuthenticator,
   createTestWebAuthnVerifier,
 } from './engine-test-helpers.ts';
@@ -90,6 +91,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
 
       const daemon = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder: createMemoryFolderHolder(),
         deps: {
           ...harness.deps,
           onBackgroundScope: (scope) => receivedJudgeScopes.push(scope),
@@ -193,6 +195,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       const harness = createFakeEngineHarness({ dataDir: dir, unsandboxedDetected: true });
       const daemon = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder: createMemoryFolderHolder(),
         deps: harness.deps,
         passkeyVerifier: createTestWebAuthnVerifier(),
         nowMs: () => fixedNow,
@@ -289,9 +292,11 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       const { inspectUnsandboxedShell: _unused, ...depsWithoutShellOverride } = harness.deps;
 
       const install = await allocateTestInstall(dataDir);
+      const holdDataFolder = createMemoryFolderHolder();
       await expect(
         startEngineDaemon({
           ...install,
+          holdDataFolder,
           dataDir: 'relative/data',
           deps: depsWithoutShellOverride,
         }),
@@ -299,14 +304,24 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       await expect(
         startEngineDaemon({
           ...install,
+          holdDataFolder,
           homeDir: 'relative/home',
           deps: depsWithoutShellOverride,
         }),
       ).rejects.toThrow(/absolute/i);
-      await expect(resetEngineUnlock('relative/data')).rejects.toThrow(/absolute/i);
+      await expect(resetEngineUnlock('relative/data', holdDataFolder)).rejects.toThrow(/absolute/i);
+      await expect(
+        Reflect.apply(startEngineDaemon, undefined, [
+          { ...install, deps: depsWithoutShellOverride },
+        ]),
+      ).rejects.toThrow(/holdDataFolder/i);
+      await expect(Reflect.apply(resetEngineUnlock, undefined, [dataDir])).rejects.toThrow(
+        /holdDataFolder/i,
+      );
 
       const daemon = await startEngineDaemon({
         ...install,
+        holdDataFolder,
         homeDir: fakeHome,
         deps: depsWithoutShellOverride,
       });
@@ -372,17 +387,86 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         )}\n`,
         'utf8',
       );
+      const holdDataFolder = createMemoryFolderHolder();
       await chmod(dir, 0o500);
       try {
         await expect(
           startEngineDaemon({
             ...install,
+            holdDataFolder,
             deps: createFakeEngineHarness({ dataDir: dir }).deps,
           }),
         ).rejects.toThrow(/policy\.json/);
       } finally {
         await chmod(dir, 0o700);
       }
+      // Failed startup must have released the folder hold.
+      const afterFailedStart = holdDataFolder(dir);
+      expect(afterFailedStart.released).toBe(false);
+      afterFailedStart.release();
+    });
+  });
+
+  test('writeFileAtomic reports temp-file unlink failure with the primary error', async () => {
+    await withTempDir('olympus-l4-atomic-cleanup-', async (dir) => {
+      const policyModule = resolve(import.meta.dirname, '../src/engine/policy.ts');
+      const target = join(dir, 'policy.json');
+      const script = `
+        const fs = require('node:fs/promises');
+        const origUnlink = fs.unlink;
+        let capturedTmp = '';
+        fs.rename = async (from) => {
+          capturedTmp = String(from);
+          throw Object.assign(new Error('primary rename failed'), { code: 'EACCES' });
+        };
+        fs.unlink = async (p) => {
+          if (String(p) === capturedTmp) {
+            throw Object.assign(new Error('temp unlink failed'), { code: 'EPERM' });
+          }
+          return origUnlink(p);
+        };
+        const { writeFileAtomic } = await import(${JSON.stringify(policyModule)});
+        try {
+          await writeFileAtomic(${JSON.stringify(target)}, '{"ok":true}\\n');
+          process.exit(2);
+        } catch (err) {
+          const out = {
+            isAggregate: err instanceof AggregateError,
+            message: err instanceof Error ? err.message : String(err),
+            count: err instanceof AggregateError ? err.errors.length : 0,
+          };
+          process.stdout.write(JSON.stringify(out));
+        } finally {
+          if (capturedTmp) await origUnlink(capturedTmp).catch(() => {});
+        }
+      `;
+      const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+        (res, rej) => {
+          const child = spawn(process.execPath, ['-e', script], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (chunk: Buffer) => {
+            stdout += chunk.toString('utf8');
+          });
+          child.stderr.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+          });
+          child.once('error', rej);
+          child.once('close', (code) => res({ code, stdout, stderr }));
+        },
+      );
+      expect(result.code).toBe(0);
+      const parsed = JSON.parse(result.stdout) as {
+        isAggregate: boolean;
+        message: string;
+        count: number;
+      };
+      expect(parsed.isAggregate).toBe(true);
+      expect(parsed.count).toBe(2);
+      expect(parsed.message).toContain('primary rename failed');
+      expect(parsed.message).toContain('temp unlink failed');
     });
   });
 });

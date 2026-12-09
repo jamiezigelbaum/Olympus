@@ -42,8 +42,10 @@ import {
 } from '../src/contracts.ts';
 import type { ApprovalRecord, ManageOperation, ManageResponse } from '../src/engine/api-types.ts';
 import type {
+  EngineDataFolderHold,
   EngineDependencies,
   EngineQueueExtraDeps,
+  HoldDataFolder,
   PasskeyVerifier,
 } from '../src/engine/index.ts';
 import { ENGINE_DEFAULT_HOST, resolveInstall } from '../src/install-defaults.ts';
@@ -66,6 +68,34 @@ export async function allocateTestInstall(
     });
   });
   return resolveInstall({ dataDir, port }, { platform: 'darwin', home: dataDir, env: {} });
+}
+
+export function createMemoryFolderHolder(): HoldDataFolder {
+  const held = new Set<string>();
+  return (dataDir: string): EngineDataFolderHold => {
+    if (held.has(dataDir)) {
+      throw Object.assign(new Error(`data folder "${dataDir}" is already held`), {
+        name: 'DataFolderLockedError',
+        code: 'data_folder_locked',
+        dataDir,
+      });
+    }
+    held.add(dataDir);
+    let released = false;
+    return {
+      dataDir,
+      canonicalDir: dataDir,
+      lockPath: `memory://${dataDir}`,
+      get released() {
+        return released;
+      },
+      release() {
+        if (released) return;
+        released = true;
+        held.delete(dataDir);
+      },
+    };
+  };
 }
 
 export function createMemoryCredentialStore(): CredentialStore {

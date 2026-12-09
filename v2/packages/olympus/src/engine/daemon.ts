@@ -16,6 +16,7 @@ import type {
   EngineConnectorContext,
   EngineConnectorContextInput,
   EngineDependencies,
+  HoldDataFolder,
 } from './deps.ts';
 import { type LoopbackHttpServer, startLoopbackHttpServer } from './http-server.ts';
 import { createPolicyStore, type PolicyStore, reconcileApprovedLimitRaises } from './policy.ts';
@@ -30,6 +31,7 @@ export interface EngineDaemonConfig {
   readonly dataDir: string;
   readonly host: string;
   readonly port: number;
+  readonly holdDataFolder: HoldDataFolder;
   readonly homeDir?: string;
   readonly engineVersion?: string;
   readonly allowedOrigins?: readonly string[];
@@ -80,188 +82,213 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   ) {
     throw new Error(`Invalid port: ${String(requestedPort)}`);
   }
+  if (typeof config.holdDataFolder !== 'function') {
+    throw new Error('holdDataFolder is required to start the engine');
+  }
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
-  const policy = await createPolicyStore(dataDir, nowMs);
-  const resolvedLimits = await policy.transact(async (current, writePolicy) => {
-    let loaded: ResolvedLimits;
-    try {
-      loaded = await loadLimitsFromDataDir(dataDir, current.approved_limit_raises);
-    } catch (err) {
-      const filePath = join(dataDir, 'limits.yaml');
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `Damaged limits file ${filePath}: ${detail}. Repair or remove the invalid entry before starting the engine.`,
-        { cause: err },
-      );
-    }
-    try {
-      const reconciled = await reconcileApprovedLimitRaises(dataDir, current, writePolicy, loaded);
-      return { write: false, result: reconciled };
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `Cannot write policy file ${policy.filePath}: ${detail}. Repair permissions before starting the engine.`,
-        { cause: err },
-      );
-    }
-  });
-  const allowedOrigins = [...(config.allowedOrigins ?? [])];
-  const unlock = await createUnlockManager({
-    dataDir,
-    limits: resolvedLimits.values,
-    allowedOrigins,
-    verifier: config.passkeyVerifier,
-    nowMs,
-  });
-
-  let store: Store | null = await config.deps.openStore(resolvedLimits.values);
-  let readyForReads = false;
+  const folderHold = config.holdDataFolder(dataDir);
+  let store: Store | null = null;
   let server: LoopbackHttpServer | null = null;
-
-  const models: ModelRouter = await config.deps.createModels(resolvedLimits.values);
-
-  // Wall 3 startup order: scope -> queue -> verbs -> settings -> gate.
-  const elevatedScope = config.deps.gate.mintEngineBackgroundReadScope();
-  config.deps.onBackgroundScope?.(elevatedScope);
-
-  const queue: Queue = config.deps.queue.createQueue({
-    ...config.deps.queue.deps,
-    store,
-    models,
-    connectorRegistry: config.deps.connectorRegistry,
-    credentialStore: config.deps.credentials,
-    limits: resolvedLimits.values,
-    elevatedScope,
-    nowMs,
-  });
-
-  const verbs: Verbs = config.deps.createVerbs({
-    ...config.deps.verbsOptions,
-    store,
-    models,
-    limits: resolvedLimits.values,
-    connectorRegistry: config.deps.connectorRegistry,
-    freshness: queue,
-    nowMs,
-  });
-
-  const tokens = createTokenManager(config.deps.credentials, nowMs);
-
-  const getHealth = (): HealthResponse => ({
-    status: readyForReads && store !== null ? 'ok' : store === null ? 'degraded' : 'starting',
-    ready_for_reads: readyForReads && store !== null,
-    engine_version: engineVersion,
-    uptime_ms: Math.max(0, nowMs() - startedAt),
-    pid: process.pid,
-    started_at: startedAt,
-  });
-
-  let stopFn: () => Promise<void> = async () => {};
-  const requestRestart = (): Promise<void> | void => {
-    if (config.restart) return config.restart();
-    setImmediate(() => {
-      void stopFn().finally(() => process.exit(0));
+  try {
+    const policy = await createPolicyStore(dataDir, nowMs);
+    const resolvedLimits = await policy.transact(async (current, writePolicy) => {
+      let loaded: ResolvedLimits;
+      try {
+        loaded = await loadLimitsFromDataDir(dataDir, current.approved_limit_raises);
+      } catch (err) {
+        const filePath = join(dataDir, 'limits.yaml');
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Damaged limits file ${filePath}: ${detail}. Repair or remove the invalid entry before starting the engine.`,
+          { cause: err },
+        );
+      }
+      try {
+        const reconciled = await reconcileApprovedLimitRaises(
+          dataDir,
+          current,
+          writePolicy,
+          loaded,
+        );
+        return { write: false, result: reconciled };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Cannot write policy file ${policy.filePath}: ${detail}. Repair permissions before starting the engine.`,
+          { cause: err },
+        );
+      }
     });
-  };
+    const allowedOrigins = [...(config.allowedOrigins ?? [])];
+    const unlock = await createUnlockManager({
+      dataDir,
+      limits: resolvedLimits.values,
+      allowedOrigins,
+      verifier: config.passkeyVerifier,
+      nowMs,
+    });
 
-  const settings = createEngineSettingsExecutor({
-    dataDir,
-    homeDir: config.homeDir,
-    engineVersion,
-    limits: resolvedLimits,
-    policy,
-    tokens,
-    unlock,
-    queue,
-    models,
-    statusParts: config.deps.statusParts,
-    getHealth,
-    getPort: () => server?.port ?? requestedPort,
-    isStoreOpen: () => store !== null,
-    inspectUnsandboxedShell: config.deps.inspectUnsandboxedShell,
-    requestRestart,
-  });
+    store = await config.deps.openStore(resolvedLimits.values);
+    let readyForReads = false;
 
-  const gate = config.deps.gate.createGate({
-    verbs,
-    policy,
-    settings,
-    limits: resolvedLimits.values,
-    nowMs,
-  });
+    const models: ModelRouter = await config.deps.createModels(resolvedLimits.values);
 
-  const router = createEngineRouter({
-    gate,
-    ingest: config.deps.ingest,
-    tokens,
-    unlock,
-    limits: resolvedLimits.values,
-    getHealth,
-  });
+    // Wall 3 startup order: scope -> queue -> verbs -> settings -> gate.
+    const elevatedScope = config.deps.gate.mintEngineBackgroundReadScope();
+    config.deps.onBackgroundScope?.(elevatedScope);
 
-  server = await startLoopbackHttpServer(host, requestedPort, router);
-  const localOrigin = `http://localhost:${server.port}`;
-  if (!allowedOrigins.includes(localOrigin)) allowedOrigins.push(localOrigin);
-  readyForReads = true;
+    const queue: Queue = config.deps.queue.createQueue({
+      ...config.deps.queue.deps,
+      store,
+      models,
+      connectorRegistry: config.deps.connectorRegistry,
+      credentialStore: config.deps.credentials,
+      limits: resolvedLimits.values,
+      elevatedScope,
+      nowMs,
+    });
 
-  // Background queue work starts ONLY after HTTP reads are live (P16).
-  let stopped = false;
-  const bgStarted = Promise.resolve().then(async () => {
-    if (stopped) return;
-    await queue.start();
-  });
+    const verbs: Verbs = config.deps.createVerbs({
+      ...config.deps.verbsOptions,
+      store,
+      models,
+      limits: resolvedLimits.values,
+      connectorRegistry: config.deps.connectorRegistry,
+      freshness: queue,
+      nowMs,
+    });
 
-  let stopPromise: Promise<void> | null = null;
-  let onSignal: (() => void) | null = null;
-  const stop = (): Promise<void> => {
-    if (stopPromise) return stopPromise;
-    stopped = true;
-    readyForReads = false;
-    stopPromise = (async () => {
-      if (onSignal) {
-        process.off('SIGTERM', onSignal);
-        process.off('SIGINT', onSignal);
-      }
-      await bgStarted.catch(() => {});
-      await queue.stop();
-      if (server) await server.close();
-      if (store) {
-        const s = store;
-        store = null;
-        await s.close();
-      }
-    })();
-    return stopPromise;
-  };
-  stopFn = stop;
+    const tokens = createTokenManager(config.deps.credentials, nowMs);
 
-  if (config.installSignalHandlers) {
-    onSignal = () => {
-      void stop().finally(() => {
-        config.onSignalStop?.();
+    const getHealth = (): HealthResponse => ({
+      status: readyForReads && store !== null ? 'ok' : store === null ? 'degraded' : 'starting',
+      ready_for_reads: readyForReads && store !== null,
+      engine_version: engineVersion,
+      uptime_ms: Math.max(0, nowMs() - startedAt),
+      pid: process.pid,
+      started_at: startedAt,
+    });
+
+    let stopFn: () => Promise<void> = async () => {};
+    const requestRestart = (): Promise<void> | void => {
+      if (config.restart) return config.restart();
+      setImmediate(() => {
+        void stopFn().finally(() => process.exit(0));
       });
     };
-    process.on('SIGTERM', onSignal);
-    process.on('SIGINT', onSignal);
-  }
 
-  return {
-    dataDir,
-    port: server.port,
-    url: server.url,
-    policy,
-    tokens,
-    unlock,
-    models,
-    verbs,
-    queue,
-    getLimits: () => resolvedLimits,
-    createConnectorContext: (input: EngineConnectorContextInput): EngineConnectorContext => ({
-      ...input,
+    const settings = createEngineSettingsExecutor({
+      dataDir,
+      homeDir: config.homeDir,
+      engineVersion,
+      limits: resolvedLimits,
+      policy,
+      tokens,
+      unlock,
+      queue,
+      models,
+      statusParts: config.deps.statusParts,
+      getHealth,
+      getPort: () => server?.port ?? requestedPort,
+      isStoreOpen: () => store !== null,
+      inspectUnsandboxedShell: config.deps.inspectUnsandboxedShell,
+      requestRestart,
+    });
+
+    const gate = config.deps.gate.createGate({
+      verbs,
+      policy,
+      settings,
       limits: resolvedLimits.values,
-    }),
-    getHealth,
-    stop,
-  };
+      nowMs,
+    });
+
+    const router = createEngineRouter({
+      gate,
+      ingest: config.deps.ingest,
+      tokens,
+      unlock,
+      limits: resolvedLimits.values,
+      getHealth,
+    });
+
+    server = await startLoopbackHttpServer(host, requestedPort, router);
+    const localOrigin = `http://localhost:${server.port}`;
+    if (!allowedOrigins.includes(localOrigin)) allowedOrigins.push(localOrigin);
+    readyForReads = true;
+
+    // Background queue work starts ONLY after HTTP reads are live (P16).
+    let stopped = false;
+    const bgStarted = Promise.resolve().then(async () => {
+      if (stopped) return;
+      await queue.start();
+    });
+
+    let stopPromise: Promise<void> | null = null;
+    let onSignal: (() => void) | null = null;
+    const stop = (): Promise<void> => {
+      if (stopPromise) return stopPromise;
+      stopped = true;
+      readyForReads = false;
+      stopPromise = (async () => {
+        try {
+          if (onSignal) {
+            process.off('SIGTERM', onSignal);
+            process.off('SIGINT', onSignal);
+          }
+          await bgStarted.catch(() => {});
+          await queue.stop();
+          if (server) await server.close();
+          if (store) {
+            const s = store;
+            store = null;
+            await s.close();
+          }
+        } finally {
+          folderHold.release();
+        }
+      })();
+      return stopPromise;
+    };
+    stopFn = stop;
+
+    if (config.installSignalHandlers) {
+      onSignal = () => {
+        void stop().finally(() => {
+          config.onSignalStop?.();
+        });
+      };
+      process.on('SIGTERM', onSignal);
+      process.on('SIGINT', onSignal);
+    }
+
+    return {
+      dataDir,
+      port: server.port,
+      url: server.url,
+      policy,
+      tokens,
+      unlock,
+      models,
+      verbs,
+      queue,
+      getLimits: () => resolvedLimits,
+      createConnectorContext: (input: EngineConnectorContextInput): EngineConnectorContext => ({
+        ...input,
+        limits: resolvedLimits.values,
+      }),
+      getHealth,
+      stop,
+    };
+  } catch (err) {
+    if (server) await server.close().catch(() => {});
+    if (store) {
+      const s = store;
+      store = null;
+      await s.close().catch(() => {});
+    }
+    folderHold.release();
+    throw err;
+  }
 }

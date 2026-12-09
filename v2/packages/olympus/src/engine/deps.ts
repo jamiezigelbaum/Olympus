@@ -21,6 +21,17 @@ export interface UnsandboxedShellObservation {
   readonly detail: string;
 }
 
+/** Structural contract for the single-writer OS folder hold (`@olympus/lifecycle` `holdDataFolder`). */
+export interface EngineDataFolderHold {
+  readonly dataDir: string;
+  readonly canonicalDir: string;
+  readonly lockPath: string;
+  readonly released: boolean;
+  release(): void;
+}
+
+export type HoldDataFolder = (dataDir: string) => EngineDataFolderHold;
+
 /** ConnectorContext guaranteed to carry the engine's merged Limits (Amendment 8). */
 export type EngineConnectorContext = ConnectorContext & { readonly limits: Limits };
 

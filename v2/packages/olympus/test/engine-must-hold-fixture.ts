@@ -1,7 +1,11 @@
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { withTempDir } from '../../../testkit.ts';
 import { startEngineDaemon, type EngineDaemonConfig } from '../src/engine/index.ts';
-import { allocateTestInstall, createFakeEngineHarness } from './engine-test-helpers.ts';
+import {
+  allocateTestInstall,
+  createFakeEngineHarness,
+  createMemoryFolderHolder,
+} from './engine-test-helpers.ts';
 
 type FixtureOptions = Partial<Pick<EngineDaemonConfig, 'nowMs'>> & {
   readonly dependencies?: (deps: EngineDaemonConfig['deps']) => EngineDaemonConfig['deps'];
@@ -18,6 +22,7 @@ export async function withEngine<T>(
     const engine = await startEngineDaemon({
       ...config,
       ...install,
+      holdDataFolder: createMemoryFolderHolder(),
       deps: dependencies?.(deps) ?? deps,
     });
     try {

@@ -1,11 +1,15 @@
 // Engine settings ManageExecutor (Walls 2 & 3, Amendments 11, 13, 16).
 // Every management call has one commit point; tap: 'check' writes nothing.
 
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  type ApprovedLimitRaises,
   type LimitName,
   loadLimitsFromDataDir,
+  mergeLimitsOverrides,
   type ModelRouter,
+  parseLimitsYaml,
   type Queue,
   type QueueStageCounts,
   type ResolvedLimits,
@@ -64,6 +68,86 @@ function tapDecision(
   if (tap === 'check') return needsTap ? prompt : { status: 'no_tap_needed' };
   if (needsTap && tap === 'none') return prompt;
   return null;
+}
+
+function requestedValuesFromResolved(resolved: ResolvedLimits): Record<LimitName, number> {
+  const values: Record<string, number> = { ...resolved.values };
+  for (const detail of resolved.unapprovedRaiseDetails) {
+    values[detail.name] = detail.requested;
+  }
+  return values as Record<LimitName, number>;
+}
+
+function editSingleLimitRow(
+  existingText: string | null,
+  name: LimitName,
+  value: number,
+  limitsPath: string,
+): string {
+  if (existingText === null || existingText.length === 0) {
+    return `${name}: ${value}\n`;
+  }
+  const lines = existingText.match(/[^\n]*\n|[^\n]+/g) ?? [];
+  const lineRe = new RegExp(
+    `^([ \\t]*)${name}[ \\t]*:[ \\t]*([^\\r\\n]*?)([ \\t]+#[^\\r\\n]*)?(\\r?\\n?)$`,
+  );
+  let matchIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lineRe.test(lines[i]!)) {
+      if (matchIdx !== -1) {
+        throw new EngineApiError(
+          'bad_request',
+          `Cannot update ${name} in ${limitsPath}: multiple matching rows found`,
+        );
+      }
+      matchIdx = i;
+    }
+  }
+  if (matchIdx >= 0) {
+    const match = lineRe.exec(lines[matchIdx]!)!;
+    const [, indent = '', , trailingComment = '', eol = ''] = match;
+    const nextLines = [...lines];
+    nextLines[matchIdx] = `${indent}${name}: ${value}${trailingComment}${eol}`;
+    return nextLines.join('');
+  }
+  const eol = existingText.includes('\r\n') ? '\r\n' : '\n';
+  const prefix = existingText.endsWith('\n') ? existingText : `${existingText}${eol}`;
+  return `${prefix}${name}: ${value}${eol}`;
+}
+
+function prepareLimitsYamlUpdate(
+  existingText: string | null,
+  beforeResolved: ResolvedLimits,
+  approvedRaises: ApprovedLimitRaises,
+  name: LimitName,
+  value: number,
+  limitsPath: string,
+): string {
+  const nextText = editSingleLimitRow(existingText, name, value, limitsPath);
+  let afterResolved: ResolvedLimits;
+  try {
+    afterResolved = parseLimitsYaml(nextText, approvedRaises);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new EngineApiError(
+      'bad_request',
+      `Cannot update ${name} in ${limitsPath} with a single-line edit: ${detail}`,
+      undefined,
+      { cause: err },
+    );
+  }
+  const beforeRequested = requestedValuesFromResolved(beforeResolved);
+  const afterRequested = requestedValuesFromResolved(afterResolved);
+  for (const entry of beforeResolved.entries) {
+    const expected = entry.name === name ? value : beforeRequested[entry.name];
+    if (afterRequested[entry.name] !== expected) {
+      throw new EngineApiError(
+        'bad_request',
+        `Cannot update ${name} in ${limitsPath} without altering other rows`,
+      );
+    }
+  }
+  return nextText;
 }
 
 export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): ManageExecutor {
@@ -167,10 +251,31 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       const outcome = await deps.policy.transact<ManageExecution>(
         async (currentPolicy, writePolicy) => {
           let latestPolicy = currentPolicy;
-          const persisted = await loadLimitsFromDataDir(
-            deps.dataDir,
-            latestPolicy.approved_limit_raises,
-          );
+          let existingText: string | null = null;
+          try {
+            existingText = await readFile(limitsPath, 'utf8');
+          } catch (err) {
+            if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
+              throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
+                cause: err,
+              });
+            }
+          }
+          let persisted: ResolvedLimits;
+          try {
+            persisted =
+              existingText === null
+                ? mergeLimitsOverrides(undefined, latestPolicy.approved_limit_raises)
+                : parseLimitsYaml(existingText, latestPolicy.approved_limit_raises);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new EngineApiError(
+              'bad_request',
+              `Cannot update ${known.name} in ${limitsPath}: ${detail}`,
+              undefined,
+              { cause: err },
+            );
+          }
           const entry = persisted.entries.find((e) => e.name === known.name)!;
           const needsTap =
             entry.requiresOwnerTapToRaise && value > entry.defaultValue && value > entry.value;
@@ -182,20 +287,67 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           });
           if (gated) return { write: false, result: gated };
 
-          const nextOverrides = { ...persisted.overrides, [entry.name]: value };
-          const yamlBody = `${Object.entries(nextOverrides)
-            .map(([k, v]) => `${k}: ${v}`)
-            .join('\n')}\n`;
+          const beforeRequested = requestedValuesFromResolved(persisted);
+          const fileValue = beforeRequested[entry.name];
+          const currentApproval = latestPolicy.approved_limit_raises[entry.name];
+          const effectiveApproval =
+            currentApproval !== undefined && currentApproval > entry.defaultValue
+              ? currentApproval
+              : entry.defaultValue;
+          const needsLimitsWrite = fileValue !== value;
+          const needsPolicyWrite = needsTap && currentApproval !== value;
+          const policyBinds = needsTap && fileValue > effectiveApproval;
 
-          if (needsTap) {
-            latestPolicy = await writePolicy({ approved_limit_raises: { [entry.name]: value } });
-          }
+          const nextYamlText = needsLimitsWrite
+            ? prepareLimitsYamlUpdate(
+                existingText,
+                persisted,
+                latestPolicy.approved_limit_raises,
+                entry.name,
+                value,
+                limitsPath,
+              )
+            : null;
 
-          let writeErr: unknown = null;
-          try {
-            await writeFileAtomic(limitsPath, yamlBody);
-          } catch (err) {
-            writeErr = err;
+          let commitErr: unknown = null;
+          if (policyBinds) {
+            if (nextYamlText !== null) {
+              try {
+                await writeFileAtomic(limitsPath, nextYamlText);
+              } catch (err) {
+                throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
+                  cause: err,
+                });
+              }
+            }
+            if (needsPolicyWrite) {
+              try {
+                latestPolicy = await writePolicy({
+                  approved_limit_raises: { [entry.name]: value },
+                });
+              } catch (err) {
+                commitErr = err;
+              }
+            }
+          } else {
+            if (needsPolicyWrite) {
+              try {
+                latestPolicy = await writePolicy({
+                  approved_limit_raises: { [entry.name]: value },
+                });
+              } catch (err) {
+                throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
+                  cause: err,
+                });
+              }
+            }
+            if (nextYamlText !== null) {
+              try {
+                await writeFileAtomic(limitsPath, nextYamlText);
+              } catch (err) {
+                commitErr = err;
+              }
+            }
           }
 
           try {
@@ -204,9 +356,9 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
             console.error('[olympus-engine] policy approval reconcile failed:', reconcileErr);
           }
 
-          if (writeErr !== null) {
+          if (commitErr !== null) {
             throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
-              cause: writeErr,
+              cause: commitErr,
             });
           }
 

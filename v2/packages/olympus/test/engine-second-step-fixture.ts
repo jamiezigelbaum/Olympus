@@ -7,6 +7,7 @@ import type { folderHoldOnPort } from './engine-folder-hold-fixture.ts';
 import {
   allocateTestInstall,
   createFakeEngineHarness,
+  createMemoryFolderHolder,
   createTestWebAuthnVerifier,
 } from './engine-test-helpers.ts';
 import { refusingGate, turn } from './engine-wall-fixture.ts';
@@ -119,7 +120,7 @@ export async function startSecondStep(
   const install = options.install ?? (await allocateTestInstall(dataDir));
   return startEngineDaemon({
     ...install,
-    ...{ holdDataFolder: options.holdDataFolder },
+    holdDataFolder: options.holdDataFolder ?? createMemoryFolderHolder(),
     allowedOrigins: [origin],
     passkeyVerifier: createTestWebAuthnVerifier(),
     nowMs: options.nowMs,

@@ -16,6 +16,7 @@ import { resetEngineUnlock, startEngineDaemon } from '../src/engine/index.ts';
 import {
   allocateTestInstall,
   createFakeEngineHarness,
+  createMemoryFolderHolder,
   createSoftAuthenticator,
   createTestWebAuthnVerifier,
   extractSessionCookie,
@@ -81,8 +82,10 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
       });
 
       const remoteOrigin = 'https://sparta.tailnet.ts.net';
+      const holdDataFolder = createMemoryFolderHolder();
       const daemon = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder,
         allowedOrigins: [remoteOrigin, 'http://127.0.0.1:9999', 'http://sparta.tailnet.ts.net'],
         passkeyVerifier: createTestWebAuthnVerifier(),
         deps: harness.deps,
@@ -428,12 +431,13 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
       }
 
       // 11. Terminal-only reset clears passkeys and sessions; restarted daemon is unclaimed.
-      const cleared = await resetEngineUnlock(dir);
+      const cleared = await resetEngineUnlock(dir, holdDataFolder);
       expect(cleared.cleared_passkeys).toBe(2);
       expect(cleared.cleared_sessions).toBeGreaterThan(0);
 
       const daemon2 = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder,
         passkeyVerifier: createTestWebAuthnVerifier(),
         deps: harness.deps,
         nowMs: () => now,
@@ -457,6 +461,7 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
       const harness = createFakeEngineHarness({ dataDir: dir });
       const daemon = await startEngineDaemon({
         ...(await allocateTestInstall(dir)),
+        holdDataFolder: createMemoryFolderHolder(),
         deps: harness.deps,
       });
       try {
@@ -509,6 +514,55 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
           await req(daemon.url, 'GET', ENGINE_V1_ROUTES.unlockStatus, dashTok, undefined, cookie)
         ).json()) as UnlockStatusResponse;
         expect(st.unlocked).toBe(false);
+      } finally {
+        await daemon.stop();
+      }
+    });
+  });
+
+  test('expired pending passkey challenges are dropped whenever a new challenge is added', async () => {
+    await withTempDir('olympus-l4-ch-prune-', async (dir) => {
+      let now = 1_770_000_000_000;
+      const harness = createFakeEngineHarness({ dataDir: dir });
+      const daemon = await startEngineDaemon({
+        ...(await allocateTestInstall(dir)),
+        holdDataFolder: createMemoryFolderHolder(),
+        passkeyVerifier: createTestWebAuthnVerifier(),
+        deps: harness.deps,
+        nowMs: () => now,
+      });
+      try {
+        const dashTok = (await daemon.tokens.issue({ surface: 'dashboard', label: 'Dash' })).token;
+        const origin = `http://localhost:${daemon.port}`;
+        const firstRes = await req(daemon.url, 'POST', ENGINE_V1_ROUTES.unlockChallenge, dashTok, {
+          purpose: 'register',
+          origin,
+        });
+        expect(firstRes.status).toBe(200);
+        const first = (await firstRes.json()) as UnlockChallengeResponse;
+
+        // Advance past expiry and issue a second challenge; the expired first challenge is pruned.
+        now += DEFAULT_LIMITS.ONE_TIME_DASHBOARD_LINK_TTL_MS + 1;
+        const secondRes = await req(daemon.url, 'POST', ENGINE_V1_ROUTES.unlockChallenge, dashTok, {
+          purpose: 'register',
+          origin,
+        });
+        expect(secondRes.status).toBe(200);
+
+        // Even if the clock moves back before first.expires_at, first was already dropped on add.
+        now = first.expires_at - 1;
+        const auth = createSoftAuthenticator('localhost', origin);
+        const verifyExpired = await req(
+          daemon.url,
+          'POST',
+          ENGINE_V1_ROUTES.unlockVerifyPasskey,
+          dashTok,
+          {
+            challenge_id: first.challenge_id,
+            response_json: auth.register(first.challenge),
+          },
+        );
+        expect(verifyExpired.status).toBe(401);
       } finally {
         await daemon.stop();
       }

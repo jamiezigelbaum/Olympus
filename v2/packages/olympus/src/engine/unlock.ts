@@ -17,6 +17,7 @@ import type {
   UnlockSessionResponse,
   UnlockStatusResponse,
 } from './api-types.ts';
+import type { EngineDataFolderHold, HoldDataFolder } from './deps.ts';
 import { writeFileAtomic } from './policy.ts';
 
 const ENTROPY_BYTES = 32; // number-ok: 256-bit challenge/session/link entropy
@@ -522,9 +523,13 @@ export async function createUnlockManager(opts: {
         } else if (!state.passkeys.some((p) => p.rp_id === rpId)) {
           throw new EngineApiError('bad_request', `No passkey for RP ID "${rpId}"`);
         }
+        const now = nowMs();
+        for (const [id, pending] of challenges) {
+          if (pending.expires_at < now) challenges.delete(id);
+        }
         const challenge_id = `ch_${randomUUID()}`;
         const challengeBytes = randomBytes(ENTROPY_BYTES);
-        const expires_at = nowMs() + opts.limits.ONE_TIME_DASHBOARD_LINK_TTL_MS;
+        const expires_at = now + opts.limits.ONE_TIME_DASHBOARD_LINK_TTL_MS;
         const matching = state.passkeys
           .filter((p) => p.rp_id === rpId)
           .map((p) => ({ id: p.credential_id }));
@@ -738,7 +743,10 @@ export async function createUnlockManager(opts: {
 }
 
 /** Terminal-only reset run under the engine's OS account; reachable from no HTTP API route. */
-export async function resetEngineUnlock(dataDir: string): Promise<{
+export async function resetEngineUnlock(
+  dataDir: string,
+  holdDataFolder: HoldDataFolder,
+): Promise<{
   readonly cleared_passkeys: number;
   readonly cleared_phrase: boolean;
   readonly cleared_sessions: number;
@@ -746,24 +754,43 @@ export async function resetEngineUnlock(dataDir: string): Promise<{
   if (!isAbsolute(dataDir)) {
     throw new Error(`data folder must be an absolute path: ${dataDir}`);
   }
-  const filePath = join(dataDir, 'unlock.json');
-  let prev: Partial<DiskState> | null = null;
+  if (typeof holdDataFolder !== 'function') {
+    throw new Error('holdDataFolder is required to reset engine unlock state');
+  }
+  let hold: EngineDataFolderHold;
   try {
-    prev = JSON.parse(await readFile(filePath, 'utf8')) as Partial<DiskState>;
+    hold = holdDataFolder(dataDir);
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
-      // Allow terminal reset to clear even a damaged unlock.json file.
-      prev = null;
+    const rec = err as { code?: unknown; name?: unknown } | null;
+    if (rec?.code === 'data_folder_locked' || rec?.name === 'DataFolderLockedError') {
+      throw new Error(
+        `Cannot reset unlock state for ${dataDir}: the engine is running and holds this data folder. Stop the engine and run the reset again.`,
+        { cause: err },
+      );
     }
+    throw err;
   }
   try {
-    await unlink(filePath);
-  } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    const filePath = join(dataDir, 'unlock.json');
+    let prev: Partial<DiskState> | null = null;
+    try {
+      prev = JSON.parse(await readFile(filePath, 'utf8')) as Partial<DiskState>;
+    } catch (err) {
+      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
+        prev = null;
+      }
+    }
+    try {
+      await unlink(filePath);
+    } catch (err) {
+      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    }
+    return {
+      cleared_passkeys: Array.isArray(prev?.passkeys) ? prev.passkeys.length : 0,
+      cleared_phrase: Boolean(prev?.phrase),
+      cleared_sessions: Array.isArray(prev?.sessions) ? prev.sessions.length : 0,
+    };
+  } finally {
+    hold.release();
   }
-  return {
-    cleared_passkeys: Array.isArray(prev?.passkeys) ? prev.passkeys.length : 0,
-    cleared_phrase: Boolean(prev?.phrase),
-    cleared_sessions: Array.isArray(prev?.sessions) ? prev.sessions.length : 0,
-  };
 }

@@ -76,8 +76,46 @@ export async function writeFileAtomic(
     await handle.close();
     await rename(tmpPath, filePath);
   } catch (err) {
-    if (opened) await handle.close().catch(() => {});
-    await unlink(tmpPath).catch(() => {});
+    let closeErr: unknown = null;
+    if (opened) {
+      try {
+        await handle.close();
+      } catch (e) {
+        closeErr = e;
+      }
+    }
+    let unlinkErr: unknown = null;
+    try {
+      await unlink(tmpPath);
+    } catch (e) {
+      if ((e as { code?: unknown } | null)?.code !== 'ENOENT') {
+        unlinkErr = e;
+      }
+    }
+    if (closeErr !== null || unlinkErr !== null) {
+      const cleanupParts: string[] = [];
+      const errors: unknown[] = [err];
+      if (closeErr !== null) {
+        errors.push(closeErr);
+        cleanupParts.push(
+          `close temp ${tmpPath}: ${closeErr instanceof Error ? closeErr.message : String(closeErr)}`,
+        );
+      }
+      if (unlinkErr !== null) {
+        errors.push(unlinkErr);
+        cleanupParts.push(
+          `unlink temp ${tmpPath}: ${unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr)}`,
+        );
+      }
+      const primaryMsg = err instanceof Error ? err.message : String(err);
+      throw new AggregateError(
+        errors,
+        `${primaryMsg} (cleanup failed: ${cleanupParts.join('; ')})`,
+        {
+          cause: err,
+        },
+      );
+    }
     throw err;
   }
   await syncDir(dir);

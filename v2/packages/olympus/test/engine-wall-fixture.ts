@@ -7,7 +7,11 @@ import {
   type StatusParts,
 } from '../src/contracts.ts';
 import { startEngineDaemon, type EngineDaemonConfig } from '../src/engine/index.ts';
-import { allocateTestInstall, createFakeEngineHarness } from './engine-test-helpers.ts';
+import {
+  allocateTestInstall,
+  createFakeEngineHarness,
+  createMemoryFolderHolder,
+} from './engine-test-helpers.ts';
 
 export const turn: TurnFacts = {
   session_id: 'fixture-session',
@@ -128,6 +132,7 @@ export async function startFixture(dataDir: string, options: WallOptions = {}) {
   const install = await allocateTestInstall(dataDir);
   const config = {
     ...install,
+    holdDataFolder: createMemoryFolderHolder(),
     installSignalHandlers: options.onClose !== undefined,
     restart: options.restart,
     deps: {
