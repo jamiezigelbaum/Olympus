@@ -11,5 +11,5 @@ Entry point: `bun v2/proving-ground/grader/run.ts <run-file.json>`
 
 ## Output and Input Handles
 
-- Both grader outputs (`proxy_log` and `output_file`) are created up front with exclusive create (`openSync(..., 'wx')`) in `schema.ts:createGraderFile`, and every byte written to them goes solely through their open file descriptors (`writeSync`) with no subsequent path operations.
+- Both grader outputs (`proxy_log` and `output_file`) are created up front with exclusive create (`openSync(..., 'ax')`) in `schema.ts:createGraderFile`, and every byte written to them goes solely through their open file descriptors (`writeSync`) with no subsequent path operations.
 - Run inputs are opened once and read through a single handle via `RunInputs` in `schema.ts`.
