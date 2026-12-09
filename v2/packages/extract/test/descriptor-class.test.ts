@@ -134,3 +134,64 @@ if (process.platform === 'linux') {
     });
   });
 }
+
+// Skip unless macOS: there is no /proc/self/fd, so the reader probes descriptor numbers directly.
+if (process.platform === 'darwin') {
+  test('wall 1(a) macOS extract child has exactly three open pipes', async () => {
+    await withTempDir('l9-macos-descriptor-table-', async (temp) => {
+      const allowedRoot = join(temp, 'inputs');
+      const scratchRoot = join(temp, 'scratch');
+      const modulePath = join(temp, 'reader.ts');
+      const input = join(allowedRoot, 'probe.txt');
+      const canary = join(temp, 'canary.bin');
+      const content = 'Synthetic descriptor probe.';
+      const descriptorCeiling = 1024; // number-ok: exclusive descriptor probe bound
+      await Promise.all([mkdir(allowedRoot), mkdir(scratchRoot)]);
+      await writeFile(input, content);
+      await writeFile(canary, 'synthetic descriptor canary');
+      await writeFile(
+        modulePath,
+        `
+        import { fstatSync } from 'node:fs';
+        import { runReaderChildIfMain } from ${JSON.stringify(entry)};
+        runReaderChildIfMain(import.meta.url, async () => {
+          const descriptors = [];
+          for (let fd = 0; fd < ${descriptorCeiling}; fd++) {
+            try {
+              fstatSync(fd);
+            } catch (error) {
+              if (error.code === 'EBADF') continue;
+              throw error;
+            }
+            descriptors.push(fd);
+          }
+          return { status: 'ready', partial: false, text: JSON.stringify(descriptors) };
+        });
+        `,
+      );
+      const runner = createExtractRunner({
+        allowedRoot,
+        scratchRoot,
+        searchPath: (process.env.PATH ?? '').split(':').filter((path) => path.startsWith('/')),
+        limits: DEFAULT_LIMITS,
+        readers: [{ name: 'descriptor-table', modulePath, supportedMimeTypes: ['text/plain'] }],
+      });
+      const parentHandle = await open(canary, 'r');
+      try {
+        expect(parentHandle.fd).toBeGreaterThan(2);
+        expect(parentHandle.fd).toBeLessThan(descriptorCeiling);
+        const result = await runner.extract({
+          item_id: 'descriptor-table',
+          file_path: input,
+          mime_type: 'text/plain',
+          size_bytes: Buffer.byteLength(content),
+        });
+        if (result.status !== 'ready')
+          fail(`Descriptor inventory did not run: ${JSON.stringify(result)}`);
+        expect(JSON.parse(result.text)).toEqual([0, 1, 2]);
+      } finally {
+        await parentHandle.close();
+      }
+    });
+  });
+}
