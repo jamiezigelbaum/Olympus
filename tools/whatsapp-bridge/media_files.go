@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -224,6 +225,96 @@ func (store *audioMediaStore) sweepTemps(now time.Time) {
 	}
 }
 
+// sweepAllStartupTemps unconditionally removes every media temp file in the
+// hand-over at bridge start, once the bridge holds the session lock and before
+// any capture download begins. Never follows symlinks.
+func (store *audioMediaStore) sweepAllStartupTemps() {
+	if store == nil {
+		return
+	}
+	for _, each := range []*audioMediaStore{store, store.images, store.video} {
+		if each == nil {
+			continue
+		}
+		root, err := openHelperDirRoot(each.dir)
+		if err != nil {
+			continue
+		}
+		entries, err := os.ReadDir(each.dir)
+		if err == nil {
+			for _, entry := range entries {
+				name := entry.Name()
+				if !isMediaTemp(name) {
+					continue
+				}
+				if info, err := root.Lstat(name); err == nil && info.Mode().IsRegular() {
+					_ = root.Remove(name)
+				}
+			}
+		}
+		_ = root.Close()
+	}
+}
+
+// sweepOrphanMedia removes completed media files inside spool/media/ that are
+// not referenced by any published batch file in spoolDir (e.g. left behind
+// when a kill tore a batch temp or dropped an out-of-scope record at start).
+func (store *audioMediaStore) sweepOrphanMedia(spoolDir string) {
+	if store == nil || store.helperDir == "" {
+		return
+	}
+	referenced := map[string]struct{}{}
+	if entries, err := os.ReadDir(spoolDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".jsonl") {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(spoolDir, name))
+			if err != nil {
+				continue
+			}
+			for _, line := range bytes.Split(raw, []byte("\n")) {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) == 0 {
+					continue
+				}
+				var rec spoolRecord
+				if json.Unmarshal(trimmed, &rec) == nil && rec.MediaPath != "" {
+					referenced[filepath.ToSlash(filepath.Clean(rec.MediaPath))] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, each := range []*audioMediaStore{store, store.images, store.video} {
+		if each == nil {
+			continue
+		}
+		root, err := openHelperDirRoot(each.dir)
+		if err != nil {
+			continue
+		}
+		entries, err := os.ReadDir(each.dir)
+		if err == nil {
+			for _, entry := range entries {
+				name := entry.Name()
+				info, err := root.Lstat(name)
+				if err != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				rel, err := filepath.Rel(store.helperDir, filepath.Join(each.dir, name))
+				if err != nil {
+					continue
+				}
+				if _, ok := referenced[filepath.ToSlash(filepath.Clean(rel))]; !ok {
+					_ = root.Remove(name)
+				}
+			}
+		}
+		_ = root.Close()
+	}
+}
+
 // download streams one attachment into a temp and saves it under the
 // message's name. It returns the saved path and its size; the temp is gone
 // whatever happened. Below the free-space floor it returns errWaitingForDisk.
@@ -265,6 +356,9 @@ func (store *audioMediaStore) downloadPath(ctx context.Context, chatJID string, 
 	}
 	if err := tmp.Close(); err != nil {
 		return "", 0, err
+	}
+	if store.onWrite != nil {
+		store.onWrite("media_temp")
 	}
 	path, err := store.linkTemp(tmpPath, stem, extensionFromMime(mediaMime))
 	if err != nil {

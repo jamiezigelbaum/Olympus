@@ -31,6 +31,10 @@ type availableChats struct {
 // registered, and no spool or message content is read or written here. A
 // history-sync notification that arrives is kept, undownloaded, for capture.
 func runListChatsMode(ctx context.Context, container *sqlstore.Container, stateDir string) error {
+	return runListChatsModeWith(ctx, container, stateDir, defaultBridgeDeps())
+}
+
+func runListChatsModeWith(ctx context.Context, container *sqlstore.Container, stateDir string, deps bridgeDeps) error {
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return errors.New("session_store_failed")
@@ -38,8 +42,8 @@ func runListChatsMode(ctx context.Context, container *sqlstore.Container, stateD
 	if device == nil || device.ID == nil {
 		return errors.New("session_not_paired")
 	}
-	client := newWhatsmeowClient(device, waLog.Noop)
-	keepHistoryForCapture(client, stateDir)
+	client := deps.newClient(device, waLog.Noop)
+	keepHistoryForCapture(client, stateDir, deps.writeHook)
 	defer client.Disconnect()
 	stopCancellation := context.AfterFunc(ctx, client.Disconnect)
 	defer stopCancellation()
@@ -49,7 +53,7 @@ func runListChatsMode(ctx context.Context, container *sqlstore.Container, stateD
 	if !waitForPairingAuthentication(ctx, func() bool { return client.IsConnected() && client.IsLoggedIn() }, 20*time.Second) {
 		return errors.New("authorization_not_confirmed")
 	}
-	contacts, err := device.Contacts.GetAllContacts(ctx)
+	contacts, err := client.AllContacts(ctx)
 	if err != nil {
 		return errors.New("contact_list_failed")
 	}

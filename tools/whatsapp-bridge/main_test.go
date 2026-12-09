@@ -26,171 +26,48 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-// nativeInstance and otherNativeInstance are canonical lower-case UUIDs; the
-// daemon refuses anything else.
+// otherInstance and rejectedPhonish are synthetic test fixtures.
 const (
 	nativeInstance  = "019f6ff4-2fb0-70a3-91dd-3ef3ada9354f"
 	otherInstance   = "019f6ff4-2fb0-70a3-91dd-3ef3ada93550"
 	rejectedPhonish = "15551230003@s.whatsapp.net"
 )
 
-func TestNativeCaptureRequiresExplicitModeFlag(t *testing.T) {
-	for _, explicit := range []string{"1", "true", "TRUE", " Yes ", "on"} {
-		t.Run("explicit "+explicit, func(t *testing.T) {
-			t.Setenv(nativeCaptureEnv, explicit)
-			t.Setenv(instanceIDEnv, nativeInstance)
-			config, err := readNativeCaptureConfig()
-			if err != nil {
-				t.Fatalf("explicit native mode rejected: %v", err)
-			}
-			if !config.Active || config.InstanceID != nativeInstance {
-				t.Fatalf("config = %#v, want active native capture for %s", config, nativeInstance)
-			}
-		})
-	}
-	for _, disabled := range []string{"", "0", "false", "no"} {
-		t.Run("disabled "+disabled, func(t *testing.T) {
-			t.Setenv(nativeCaptureEnv, disabled)
-			t.Setenv(instanceIDEnv, nativeInstance)
-			config, err := readNativeCaptureConfig()
-			if err != nil {
-				t.Fatalf("manual mode must never error on the nonce: %v", err)
-			}
-			if config.Active {
-				t.Fatalf("config = %#v, want native capture inactive", config)
-			}
-		})
-	}
-}
-
-// An ordinary pairing run can inherit a source worker's nonce through its
-// environment. That must never move it off the manual QR path.
-func TestInheritedServiceNonceAloneDoesNotActivateNativeCapture(t *testing.T) {
-	t.Setenv(instanceIDEnv, nativeInstance)
-	config, err := readNativeCaptureConfig()
-	if err != nil {
-		t.Fatalf("inherited nonce rejected manual mode: %v", err)
-	}
-	if config.Active {
-		t.Fatalf("config = %#v, want native capture inactive with only %s set", config, instanceIDEnv)
-	}
-	if config.InstanceID != "" {
-		t.Fatalf("inactive config carried an instance id: %#v", config)
-	}
-}
-
-func TestNativeCaptureRejectsNonCanonicalInstanceNonce(t *testing.T) {
-	tests := []struct {
-		name   string
-		nonce  string
-		reason string
-	}{
-		{name: "missing", nonce: "", reason: "unset nonce"},
-		{name: "whitespace only", nonce: "   ", reason: "blank nonce"},
-		{name: "not a uuid", nonce: "not-an-instance", reason: "opaque string"},
-		{name: "uppercase", nonce: strings.ToUpper(nativeInstance), reason: "non-canonical case"},
-		{name: "padded", nonce: " " + nativeInstance + "\n", reason: "surrounding whitespace"},
-		{name: "braced", nonce: "{" + nativeInstance + "}", reason: "braced form"},
-		{name: "urn", nonce: "urn:uuid:" + nativeInstance, reason: "urn form"},
-		{name: "bad separator", nonce: strings.Replace(nativeInstance, "-", "_", 1), reason: "wrong separator"},
-		{name: "non hex digit", nonce: strings.Replace(nativeInstance, "f", "z", 1), reason: "non-hex digit"},
-		{name: "short", nonce: nativeInstance[:35], reason: "truncated"},
-		{name: "long", nonce: nativeInstance + "f", reason: "over-long"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Setenv(nativeCaptureEnv, "true")
-			t.Setenv(instanceIDEnv, test.nonce)
-			config, err := readNativeCaptureConfig()
-			if err == nil {
-				t.Fatalf("nonce %q (%s) was accepted: %#v", test.nonce, test.reason, config)
-			}
-			if config.Active {
-				t.Fatalf("rejected nonce %q still produced an active config", test.nonce)
-			}
-			if !strings.Contains(err.Error(), instanceIDEnv) || !strings.Contains(err.Error(), "UUID") {
-				t.Fatalf("error %q must name %s and the required UUID shape", err, instanceIDEnv)
-			}
-			trimmed := strings.TrimSpace(test.nonce)
-			if trimmed != "" && strings.Contains(err.Error(), trimmed) {
-				t.Fatalf("error %q echoed the rejected nonce", err)
-			}
-		})
-	}
-}
-
-// trackedFactory records whether a capture client was ever built. Tests wire it
-// in so "refused before provider connection" is observable instead of implied.
-func trackedFactory() (sessionFactory, *int32) {
-	var calls int32
-	return func(device *store.Device, logger waLog.Logger) *whatsmeow.Client {
-		atomic.AddInt32(&calls, 1)
-		return whatsmeow.NewClient(device, logger)
-	}, &calls
-}
-
-func TestNativeCaptureRefusesUnpairedStoreBeforeConnecting(t *testing.T) {
+func TestCaptureRefusesUnpairedStoreBeforeConnecting(t *testing.T) {
 	stateDir := t.TempDir()
 	spoolDir := filepath.Join(stateDir, spoolDirName)
-	factory, calls := trackedFactory()
+	var calls int32
+	deps := defaultBridgeDeps()
+	deps.newClient = func(device *store.Device, logger waLog.Logger) providerClient {
+		atomic.AddInt32(&calls, 1)
+		return wrapWhatsmeowClient(whatsmeow.NewClient(device, logger))
+	}
 	container, err := openSessionContainer(filepath.Join(stateDir, sessionDBName))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = container.Close() })
 
-	_, _, _, err = startNativeCapture(stateDir, spoolDir, nativeCaptureConfig{
-		Active:     true,
-		InstanceID: nativeInstance,
-	}, nil, container, factory)
-	if err == nil {
-		t.Fatal("unpaired store must refuse to start native capture")
+	err = startCapture(stateDir, spoolDir, map[string]struct{}{"*": {}}, container, deps)
+	if err == nil || err.Error() != "session_not_paired" {
+		t.Fatalf("unpaired store err = %v, want session_not_paired", err)
 	}
-	for _, want := range []string{"unpaired", "pair it manually", nativeCaptureEnv} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error %q must tell the operator about %q", err, want)
-		}
-	}
-	if strings.Contains(err.Error(), nativeInstance) {
-		t.Fatalf("error %q leaked the service instance nonce", err)
-	}
-	if got := atomic.LoadInt32(calls); got != 0 {
+	if got := atomic.LoadInt32(&calls); got != 0 {
 		t.Fatalf("capture client constructed %d times, want 0 before a paired store", got)
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, readinessName)); !os.IsNotExist(err) {
 		t.Fatalf("readiness receipt exists after a refused start: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, qrFileName)); !os.IsNotExist(err) {
-		t.Fatalf("QR artifact exists after a refused native start: %v", err)
+		t.Fatalf("QR artifact exists after a refused capture start: %v", err)
 	}
 }
 
-func TestNativeCaptureRefusalPrecedesSpoolSideEffects(t *testing.T) {
-	stateDir := t.TempDir()
-	factory, calls := trackedFactory()
-	container, err := openSessionContainer(filepath.Join(stateDir, sessionDBName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = container.Close() })
-	// Deliberately point the spool at an unwritable path: native mode must
-	// refuse before it touches capture state at all.
-	if _, _, _, err := startNativeCapture(stateDir, filepath.Join(stateDir, "missing", spoolDirName), nativeCaptureConfig{
-		Active:     true,
-		InstanceID: nativeInstance,
-	}, nil, container, factory); err == nil {
-		t.Fatal("unpaired store must refuse before opening capture state")
-	}
-	if got := atomic.LoadInt32(calls); got != 0 {
-		t.Fatalf("capture client constructed %d times, want 0", got)
-	}
-}
-
-func TestNativeReadinessWaitsForAuthenticatedSession(t *testing.T) {
+func TestReadinessWaitsForAuthenticatedSession(t *testing.T) {
 	stateDir := t.TempDir()
 	authenticated := false
 	fatalEvents := make(chan string, 1)
-	publish := nativeReadinessPublisher(stateDir, nativeInstance, func() bool { return authenticated }, fatalEvents)
+	publish := readinessPublisher(stateDir, func() bool { return authenticated }, fatalEvents, nil)
 	publish()
 	if _, err := os.Stat(filepath.Join(stateDir, readinessName)); !os.IsNotExist(err) {
 		t.Fatal("unauthenticated session published readiness")
@@ -202,14 +79,6 @@ func TestNativeReadinessWaitsForAuthenticatedSession(t *testing.T) {
 	}
 	if len(fatalEvents) != 0 {
 		t.Fatal("unexpected readiness failure")
-	}
-}
-
-func TestMalformedNativeModeNeverFallsBackToPairing(t *testing.T) {
-	t.Setenv(nativeCaptureEnv, "tru")
-	t.Setenv(instanceIDEnv, nativeInstance)
-	if _, err := readNativeCaptureConfig(); err == nil {
-		t.Fatal("malformed native mode was accepted")
 	}
 }
 
@@ -289,17 +158,6 @@ func TestOperationalLogsDoNotExposeWhatsAppIdentifiers(t *testing.T) {
 		if strings.Contains(line, sensitive) {
 			t.Fatalf("operational log contains identifier %q: %q", sensitive, line)
 		}
-	}
-}
-
-func TestQRStdoutCanBeDisabledForServiceMode(t *testing.T) {
-	t.Setenv(qrStdoutEnv, "false")
-	if qrStdoutEnabled() {
-		t.Fatal("QR stdout should be disabled in service mode")
-	}
-	t.Setenv(qrStdoutEnv, "true")
-	if !qrStdoutEnabled() {
-		t.Fatal("QR stdout should remain available for an intentional foreground pairing run")
 	}
 }
 
@@ -1087,12 +945,11 @@ func audioMessage(fileLength uint64) *waE2E.AudioMessage {
 // dispatchRecorder stands in for every entry point run can reach, so a test can
 // prove which mode a command line selects without any provider connection.
 type dispatchRecorder struct {
-	calls         []string
-	pairStateDir  string
-	pairErr       error
-	unlinkErr     error
-	nativeAllowed map[string]struct{}
-	manualAllowed map[string]struct{}
+	calls          []string
+	pairStateDir   string
+	pairErr        error
+	unlinkErr      error
+	captureAllowed map[string]struct{}
 }
 
 func (r *dispatchRecorder) deps() bridgeDeps {
@@ -1106,31 +963,21 @@ func (r *dispatchRecorder) deps() bridgeDeps {
 			r.pairStateDir = stateDir
 			return r.pairErr
 		},
-		native: func(_, _ string, _ nativeCaptureConfig, allowed map[string]struct{}, _ *sqlstore.Container) (*whatsmeow.Client, *spoolWriter, chan string, error) {
-			r.calls = append(r.calls, "native")
-			r.nativeAllowed = allowed
-			return nil, nil, nil, nil
-		},
-		manual: func(_, _ string, allowed map[string]struct{}, _ *sqlstore.Container) (*whatsmeow.Client, *spoolWriter, chan string) {
-			r.calls = append(r.calls, "manual")
-			r.manualAllowed = allowed
-			return nil, nil, nil
-		},
-		wait: func(*whatsmeow.Client, *spoolWriter, chan string) {
-			r.calls = append(r.calls, "wait")
+		capture: func(_, _ string, allowed map[string]struct{}, _ *sqlstore.Container) error {
+			r.calls = append(r.calls, "capture")
+			r.captureAllowed = allowed
+			return nil
 		},
 	}
 }
 
 // dispatchState points the daemon at a state directory that does not exist yet,
 // so a test can tell "refused before touching state" from "created state then
-// refused", and clears every mode switch inherited from the environment.
+// refused", and clears the scope variable.
 func dispatchState(t *testing.T) string {
 	t.Helper()
 	stateDir := filepath.Join(t.TempDir(), "state")
 	t.Setenv(stateDirEnv, stateDir)
-	t.Setenv(nativeCaptureEnv, "")
-	t.Setenv(instanceIDEnv, "")
 	t.Setenv(allowedChatsEnv, "")
 	// run applies a private umask to the whole process; do not leak it into
 	// other tests.
@@ -1149,9 +996,6 @@ func requireNoState(t *testing.T, stateDir string) {
 
 func TestRunPairOnlyPairsAndNeverStartsCapture(t *testing.T) {
 	stateDir := dispatchState(t)
-	// Pairing must ignore the native-capture switch entirely, even a malformed
-	// one inherited from a service environment.
-	t.Setenv(nativeCaptureEnv, "tru")
 	recorder := &dispatchRecorder{}
 	if err := run([]string{"--pair-only"}, recorder.deps()); err != nil {
 		t.Fatal(err)
@@ -1219,39 +1063,21 @@ func TestRunCaptureApprovedFailsClosedWithoutAUsableScope(t *testing.T) {
 	}
 }
 
-func TestRunCaptureApprovedHandsTheScopeToManualCapture(t *testing.T) {
+func TestRunCaptureApprovedHandsTheScopeToCapture(t *testing.T) {
 	dispatchState(t)
 	t.Setenv(allowedChatsEnv, "chat-1@s.whatsapp.net, 12036303990000000000@g.us")
 	recorder := &dispatchRecorder{}
 	if err := run([]string{"--capture-approved"}, recorder.deps()); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(recorder.calls, ",") != "manual,wait" {
-		t.Fatalf("calls = %v, want manual capture then wait", recorder.calls)
+	if strings.Join(recorder.calls, ",") != "capture" {
+		t.Fatalf("calls = %v, want capture", recorder.calls)
 	}
-	if len(recorder.manualAllowed) != 2 ||
-		!chatCaptureAllowed("chat-1@s.whatsapp.net", recorder.manualAllowed) ||
-		!chatCaptureAllowed("12036303990000000000@g.us", recorder.manualAllowed) ||
-		chatCaptureAllowed("other@s.whatsapp.net", recorder.manualAllowed) {
-		t.Fatalf("manual capture got scope %v", recorder.manualAllowed)
-	}
-}
-
-func TestRunCaptureApprovedHandsTheScopeToNativeCapture(t *testing.T) {
-	dispatchState(t)
-	t.Setenv(nativeCaptureEnv, "true")
-	t.Setenv(instanceIDEnv, nativeInstance)
-	t.Setenv(allowedChatsEnv, "chat-1@s.whatsapp.net")
-	recorder := &dispatchRecorder{}
-	if err := run([]string{"--capture-approved"}, recorder.deps()); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(recorder.calls, ",") != "native,wait" {
-		t.Fatalf("calls = %v, want native capture then wait", recorder.calls)
-	}
-	if !chatCaptureAllowed("chat-1@s.whatsapp.net", recorder.nativeAllowed) ||
-		chatCaptureAllowed("other@s.whatsapp.net", recorder.nativeAllowed) {
-		t.Fatalf("native capture got scope %v", recorder.nativeAllowed)
+	if len(recorder.captureAllowed) != 2 ||
+		!chatCaptureAllowed("chat-1@s.whatsapp.net", recorder.captureAllowed) ||
+		!chatCaptureAllowed("12036303990000000000@g.us", recorder.captureAllowed) ||
+		chatCaptureAllowed("other@s.whatsapp.net", recorder.captureAllowed) {
+		t.Fatalf("capture got scope %v", recorder.captureAllowed)
 	}
 }
 
@@ -1262,34 +1088,22 @@ func TestRunCaptureApprovedWholeAccountScope(t *testing.T) {
 	if err := run([]string{"--capture-approved"}, recorder.deps()); err != nil {
 		t.Fatal(err)
 	}
-	if !chatCaptureAllowed("anyone@s.whatsapp.net", recorder.manualAllowed) {
-		t.Fatalf("whole-account scope rejected a chat: %v", recorder.manualAllowed)
+	if !chatCaptureAllowed("anyone@s.whatsapp.net", recorder.captureAllowed) {
+		t.Fatalf("whole-account scope rejected a chat: %v", recorder.captureAllowed)
 	}
 }
 
-// Without --capture-approved the historic behaviour stays: every chat, and the
-// scope variable is not consulted even when something left it in the
-// environment.
-func TestRunWithoutFlagsKeepsUnscopedCapture(t *testing.T) {
-	dispatchState(t)
+func TestRunWithoutFlagsRefusesUnscopedCapture(t *testing.T) {
+	stateDir := dispatchState(t)
 	t.Setenv(allowedChatsEnv, "chat-1@s.whatsapp.net")
-	manual := &dispatchRecorder{}
-	if err := run(nil, manual.deps()); err != nil {
-		t.Fatal(err)
+	recorder := &dispatchRecorder{}
+	if err := run(nil, recorder.deps()); err == nil || err.Error() != "approved_chat_scope_required" {
+		t.Fatalf("err = %v, want approved_chat_scope_required", err)
 	}
-	if strings.Join(manual.calls, ",") != "manual,wait" || manual.manualAllowed != nil {
-		t.Fatalf("calls = %v scope = %v, want unscoped manual capture", manual.calls, manual.manualAllowed)
+	if len(recorder.calls) != 0 {
+		t.Fatalf("calls = %v, want none", recorder.calls)
 	}
-
-	t.Setenv(nativeCaptureEnv, "true")
-	t.Setenv(instanceIDEnv, nativeInstance)
-	native := &dispatchRecorder{}
-	if err := run(nil, native.deps()); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(native.calls, ",") != "native,wait" || native.nativeAllowed != nil {
-		t.Fatalf("calls = %v scope = %v, want unscoped native capture", native.calls, native.nativeAllowed)
-	}
+	requireNoState(t, stateDir)
 }
 
 func TestRunRejectsUnknownFlagsWithoutStartingAnything(t *testing.T) {
@@ -1328,7 +1142,6 @@ func TestMainReportsStartupFailuresAsParsableStderrCodes(t *testing.T) {
 				"OLYMPUS_BRIDGE_TEST_MAIN_ARGS="+test.args,
 				stateDirEnv+"="+stateDir,
 				allowedChatsEnv+"=",
-				nativeCaptureEnv+"=",
 			)
 			output, err := command.CombinedOutput()
 			var exit *exec.ExitError

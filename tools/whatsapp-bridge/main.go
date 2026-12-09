@@ -42,6 +42,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -55,6 +56,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,7 +66,6 @@ import (
 	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -77,24 +78,17 @@ import (
 )
 
 const (
+	// Only the two environment names in WhatsApp's row of the engine's table of
+	// helpers are read by the bridge: the helper's folder and its chat scope.
 	allowedChatsEnv = "OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS"
-	pairTTYQREnv    = "OLYMPUS_WHATSAPP_PAIR_TTY_QR"
 	stateDirEnv     = "OLYMPUS_WHATSAPP_STATE_DIR"
-	qrStdoutEnv     = "OLYMPUS_WHATSAPP_QR_STDOUT"
-	// nativeCaptureEnv is the ONLY switch that turns this daemon into a
-	// managed native capture service. The service instance nonce below is
-	// inherited by ordinary pairing runs too, so the nonce alone must never
-	// decide the mode.
-	nativeCaptureEnv = "OLYMPUS_WHATSAPP_NATIVE_CAPTURE"
-	instanceIDEnv    = "OLYMPUS_NATIVE_SERVICE_INSTANCE_ID"
 
-	defaultStateRel = ".local/share/olympus/whatsapp-live"
-	spoolDirName    = "spool"
-	spoolSeqName    = "spool-seq"
-	qrFileName      = "qr.txt"
-	qrPNGFileName   = "qr.png"
-	sessionDBName   = "session.db"
-	readinessName   = "native-service-readiness.json"
+	spoolDirName  = "spool"
+	spoolSeqName  = "spool-seq"
+	qrFileName    = "qr.txt"
+	qrPNGFileName = "qr.png"
+	sessionDBName = "session.db"
+	readinessName = "native-service-readiness.json"
 
 	whatsappCaptureReadinessKind = "whatsapp_capture_service_readiness"
 	readinessFileMode            = 0o600
@@ -122,62 +116,6 @@ const (
 	reactionTargetChatJIDMaxBytes = 256
 )
 
-// nativeCaptureConfig is the resolved startup mode. Native capture is active
-// only when OLYMPUS_WHATSAPP_NATIVE_CAPTURE is explicitly truthy; a service
-// instance nonce is REQUIRED in that mode and ignored otherwise.
-type nativeCaptureConfig struct {
-	Active     bool
-	InstanceID string
-}
-
-// readNativeCaptureConfig decides the startup mode before any state-directory,
-// session-store, or network work happens. An instance nonce on its own never
-// activates native capture: ordinary service or manual runs can inherit a
-// source worker's nonce, and hijacking them out of QR pairing would strand a
-// fresh install with no way to pair.
-func readNativeCaptureConfig() (nativeCaptureConfig, error) {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(nativeCaptureEnv))) {
-	case "", "0", "false", "no", "off":
-		return nativeCaptureConfig{}, nil
-	case "1", "true", "yes", "on":
-	default:
-		return nativeCaptureConfig{}, fmt.Errorf("%s must explicitly select true or false", nativeCaptureEnv)
-	}
-	instanceID := os.Getenv(instanceIDEnv)
-	if !isCanonicalLowerUUID(instanceID) {
-		// Never echo the value: the nonce is an operator-supplied instance
-		// identity and logging it back is how it leaks into journals.
-		return nativeCaptureConfig{}, fmt.Errorf(
-			"%s=true requires a canonical lower-case UUID in %s",
-			nativeCaptureEnv, instanceIDEnv,
-		)
-	}
-	return nativeCaptureConfig{Active: true, InstanceID: instanceID}, nil
-}
-
-// isCanonicalLowerUUID accepts exactly the 8-4-4-4-12 hex form with lower-case
-// hex digits and no surrounding whitespace. Uppercase, braces, or a missing
-// version nibble would let two spellings of one nonce disagree with the
-// service's registration, so they are refused instead of normalized.
-func isCanonicalLowerUUID(value string) bool {
-	if len(value) != 36 {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			if c != '-' {
-				return false
-			}
-			continue
-		}
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 // spoolRecord is the wire format of one spool line. Field names are a contract
 // with v2/connectors/whatsapp/ — fields are added, never renamed or removed.
 type spoolRecord struct {
@@ -199,6 +137,7 @@ type spoolRecord struct {
 	SenderContactName     string            `json:"sender_contact_name,omitempty"`
 	FromMe                bool              `json:"from_me"`
 	Timestamp             string            `json:"timestamp"`
+	SavedAt               string            `json:"saved_at,omitempty"`
 	Text                  string            `json:"text"`
 	Mentions              map[string]string `json:"mentions,omitempty"`
 	QuotedMessageID       string            `json:"quoted_message_id,omitempty"`
@@ -244,55 +183,62 @@ func main() {
 	}
 }
 
-// bridgeDeps are the entry points run dispatches to. main wires the real ones;
-// tests substitute recorders so flag handling is provable without a provider
-// connection.
+// bridgeDeps holds the narrow seams between run() and the host/provider.
+// Production uses defaultBridgeDeps(); tests supply a scripted providerClient
+// (and optional clock, disk-space, stop signal, or write hook) and call run()
+// directly — the exact function main() calls with nothing between.
 type bridgeDeps struct {
+	newClient      func(device *store.Device, logger waLog.Logger) providerClient
+	now            func() time.Time
+	space          func(dir string) (free uint64, total uint64, err error)
+	stop           <-chan struct{}
+	writeHook      func(point string)
+	checkWAVersion func(ctx context.Context)
+	// Optional mode overrides kept for narrow dispatch/locking unit tests.
 	listChats func(stateDir string, container *sqlstore.Container) error
 	unlink    func(stateDir string, container *sqlstore.Container) error
 	pairOnly  func(stateDir string, container *sqlstore.Container) error
-	native    func(stateDir, spoolDir string, native nativeCaptureConfig, allowed map[string]struct{}, container *sqlstore.Container) (*whatsmeow.Client, *spoolWriter, chan string, error)
-	manual    func(stateDir, spoolDir string, allowed map[string]struct{}, container *sqlstore.Container) (*whatsmeow.Client, *spoolWriter, chan string)
-	wait      func(client *whatsmeow.Client, writer *spoolWriter, fatalEvents chan string)
+	capture   func(stateDir, spoolDir string, allowed map[string]struct{}, container *sqlstore.Container) error
 }
 
 func defaultBridgeDeps() bridgeDeps {
 	return bridgeDeps{
-		pairOnly: runPairOnlyMode,
-		unlink: func(stateDir string, container *sqlstore.Container) error {
-			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-			defer cancel()
-			if err := runUnlinkMode(ctx, container); err != nil {
-				return err
-			}
-			_ = container.Close()
-			clearHelperState(stateDir)
-			fmt.Println(`{"unlinked":true}`)
-			return nil
+		newClient: func(device *store.Device, logger waLog.Logger) providerClient {
+			return wrapWhatsmeowClient(whatsmeow.NewClient(device, logger))
 		},
-		listChats: func(stateDir string, container *sqlstore.Container) error {
-			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-			defer cancel()
-			return runListChatsMode(ctx, container, stateDir)
-		},
-		native: func(stateDir, spoolDir string, native nativeCaptureConfig, allowed map[string]struct{}, container *sqlstore.Container) (*whatsmeow.Client, *spoolWriter, chan string, error) {
-			return startNativeCapture(stateDir, spoolDir, native, allowed, container, newWhatsmeowClient)
-		},
-		manual: startManualPairing,
-		wait:   runUntilExit,
+		now:            time.Now,
+		space:          defaultVolumeSpace,
+		checkWAVersion: useCurrentWAVersion,
 	}
+}
+
+func fillBridgeDeps(deps bridgeDeps) bridgeDeps {
+	def := defaultBridgeDeps()
+	if deps.newClient == nil {
+		deps.newClient = def.newClient
+	}
+	if deps.now == nil {
+		deps.now = def.now
+	}
+	if deps.space == nil {
+		deps.space = def.space
+	}
+	return deps
 }
 
 // run parses the command line and starts exactly one mode:
 //
 //	--pair-only         pair or verify the linked device, then exit; never captures
 //	--unlink            log the linked device out of WhatsApp and forget it; never captures
-//	--capture-approved  capture, but only for the chats named in the approved scope
-//	(no flags)          historic manual/native capture of every chat
+//	--list-chats        list contact and joined-group metadata; never captures
+//	--capture-approved  capture, only for the chats named in the approved scope
 //
-// A failed scope load is returned before any state directory, session store, or
-// provider is touched.
+// Only the two environment names in WhatsApp's row of the engine's table of
+// helpers are read here (OLYMPUS_WHATSAPP_STATE_DIR and
+// OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS). A missing folder or scope fails before
+// touching disk or any provider.
 func run(args []string, deps bridgeDeps) error {
+	deps = fillBridgeDeps(deps)
 	flags := flag.NewFlagSet("olympus-whatsapp-bridge", flag.ContinueOnError)
 	listChats := flags.Bool("list-chats", false, "list contact and joined-group metadata from an already linked account; never captures messages")
 	pairOnly := flags.Bool("pair-only", false, "pair or verify the linked device, then exit without capturing messages")
@@ -301,34 +247,45 @@ func run(args []string, deps bridgeDeps) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if (*pairOnly && *captureApproved) || (*listChats && (*pairOnly || *captureApproved)) || (*unlink && (*pairOnly || *captureApproved || *listChats)) {
+	modeCount := 0
+	for _, on := range []bool{*listChats, *pairOnly, *captureApproved, *unlink} {
+		if on {
+			modeCount++
+		}
+	}
+	if modeCount > 1 {
 		return errors.New("incompatible_modes")
 	}
+	if modeCount == 0 {
+		return errors.New("approved_chat_scope_required")
+	}
+
 	var allowed map[string]struct{}
 	if *captureApproved {
 		var err error
-		if allowed, err = approvedCaptureChats(true); err != nil {
+		if allowed, err = parseApprovedCaptureChats(os.Getenv(allowedChatsEnv)); err != nil {
 			return err
 		}
 		if allowed == nil {
-			// chatCaptureAllowed treats a nil scope as "everything"; never let an
-			// approved-scope run reach capture without an explicit one.
 			return errors.New("approved_chat_scope_required")
 		}
 	}
+
+	rawStateDir := os.Getenv(stateDirEnv)
+	createStateDir := *pairOnly || *captureApproved
+	stateDir, err := resolveStateDir(rawStateDir, createStateDir)
+	if err != nil {
+		return err
+	}
+
 	// The linked-device store and every derivative written by this process are
-	// secret-bearing local state. Keep safe modes even when the daemon is run
-	// manually instead of through the systemd unit (which also sets UMask=0077).
+	// secret-bearing local state. Keep owner-only modes on every write.
 	syscall.Umask(0o077)
 	configureDeviceIdentity()
 
 	if *listChats {
-		stateDir, err := resolveStateDir()
-		if err != nil {
-			return errors.New("state_dir_unavailable")
-		}
 		dbPath := filepath.Join(stateDir, sessionDBName)
-		if info, err := os.Stat(dbPath); err != nil || !info.Mode().IsRegular() {
+		if info, err := os.Lstat(dbPath); err != nil || !info.Mode().IsRegular() {
 			return errors.New("session_not_paired")
 		}
 		release, err := holdBridgeSessionLock(stateDir)
@@ -341,16 +298,17 @@ func run(args []string, deps bridgeDeps) error {
 			return errors.New("session_store_failed")
 		}
 		defer container.Close()
-		return deps.listChats(stateDir, container)
+		if deps.listChats != nil {
+			return deps.listChats(stateDir, container)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		return runListChatsModeWith(ctx, container, stateDir, deps)
 	}
 
 	if *unlink {
-		stateDir, err := resolveStateDir()
-		if err != nil {
-			return errors.New("state_dir_unavailable")
-		}
 		dbPath := filepath.Join(stateDir, sessionDBName)
-		if info, err := os.Stat(dbPath); err != nil || !info.Mode().IsRegular() {
+		if info, err := os.Lstat(dbPath); err != nil || !info.Mode().IsRegular() {
 			// Nothing was ever linked from here.
 			clearHelperState(stateDir)
 			fmt.Println(`{"unlinked":true}`)
@@ -366,42 +324,49 @@ func run(args []string, deps bridgeDeps) error {
 			return errors.New("session_store_failed")
 		}
 		defer container.Close()
-		return deps.unlink(stateDir, container)
+		if deps.unlink != nil {
+			return deps.unlink(stateDir, container)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		if err := runUnlinkModeWith(ctx, container, deps); err != nil {
+			return err
+		}
+		_ = container.Close()
+		clearHelperState(stateDir)
+		fmt.Println(`{"unlinked":true}`)
+		return nil
 	}
 
 	if *pairOnly {
-		// Pairing never captures: it ignores the native-capture switch and
-		// creates no spool directory.
-		stateDir, err := resolveStateDir()
+		release, err := holdBridgeSessionLock(stateDir)
 		if err != nil {
 			return err
 		}
+		defer release()
+		sweepHelperTemps(stateDir)
 		dbPath := filepath.Join(stateDir, sessionDBName)
 		container, err := openSessionContainer(dbPath)
 		if err != nil {
 			return fmt.Errorf("opening session store %s: %w", dbPath, err)
 		}
-		return deps.pairOnly(stateDir, container)
+		defer container.Close()
+		if deps.pairOnly != nil {
+			return deps.pairOnly(stateDir, container)
+		}
+		return runPairOnlyModeWith(stateDir, container, deps)
 	}
 
-	// Resolve the startup mode before touching the state dir, the session
-	// store, or the provider: an unusable native-mode request must fail without
-	// creating state or opening a session.
-	native, err := readNativeCaptureConfig()
+	release, err := holdBridgeSessionLock(stateDir)
 	if err != nil {
 		return err
 	}
+	defer release()
 
-	stateDir, err := resolveStateDir()
-	if err != nil {
-		return err
-	}
 	spoolDir := filepath.Join(stateDir, spoolDirName)
 	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
 		return fmt.Errorf("creating spool dir %s: %w", spoolDir, err)
 	}
-	// Owner-only even when the folder was made by something else first: the spool is append-only for this
-	// process and rewritten only by Olympus's own clearing of Secrets, so no other local user may write it.
 	if err := os.Chmod(spoolDir, 0o700); err != nil {
 		return fmt.Errorf("making spool dir %s owner-only: %w", spoolDir, err)
 	}
@@ -411,38 +376,45 @@ func run(args []string, deps bridgeDeps) error {
 	if err != nil {
 		return fmt.Errorf("opening session store %s: %w", dbPath, err)
 	}
+	defer container.Close()
 
-	if native.Active {
-		client, writer, fatalEvents, err := deps.native(stateDir, spoolDir, native, allowed, container)
-		if err != nil {
-			return err
-		}
-		deps.wait(client, writer, fatalEvents)
-		return nil
+	if deps.capture != nil {
+		return deps.capture(stateDir, spoolDir, allowed, container)
 	}
-
-	client, writer, fatalEvents := deps.manual(stateDir, spoolDir, allowed, container)
-	deps.wait(client, writer, fatalEvents)
-	return nil
+	return startCapture(stateDir, spoolDir, allowed, container, deps)
 }
 
-// runPairOnlyMode is the --pair-only entry point: it builds a client whose
+// runPairOnlyModeWith is the --pair-only entry point: it builds a client whose
 // logger can emit only the fixed unsupported-step indicators and runs the
 // pairing flow under a signal-cancelled context, so SIGINT/SIGTERM end it as
 // pairing_cancelled instead of leaving a half-open session.
-func runPairOnlyMode(stateDir string, container *sqlstore.Container) error {
+func runPairOnlyModeWith(stateDir string, container *sqlstore.Container, deps bridgeDeps) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if deps.stop != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-deps.stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
-		writePairingStatus(stateDir, map[string]string{"status": "failed", "reason": "session_store_failed"})
+		writePairingStatusWith(stateDir, map[string]string{"status": "failed", "reason": "session_store_failed"}, deps.writeHook)
 		return errors.New("session_store_failed")
 	}
 	unsupported := make(chan string, 1)
-	useCurrentWAVersion(ctx)
-	client := newWhatsmeowClient(device, &pairingDiagnosticLogger{stateDir: stateDir, unsupported: unsupported})
-	keepHistoryForCapture(client, stateDir)
-	return runPairOnly(ctx, client, container, stateDir, unsupported)
+	if deps.checkWAVersion != nil {
+		deps.checkWAVersion(ctx)
+	}
+	client := deps.newClient(device, &pairingDiagnosticLogger{stateDir: stateDir, unsupported: unsupported, onWrite: deps.writeHook})
+	keepHistoryForCapture(client, stateDir, deps.writeHook)
+	return runPairOnly(ctx, client, container, stateDir, unsupported, deps.writeHook)
 }
 
 // openSessionContainer opens (and migrates) the upstream session store. It is
@@ -472,112 +444,7 @@ func (l stderrWarnLogger) write(level, msg string, args []interface{}) {
 	fmt.Fprintf(l.w, "[%s %s] %s\n", l.module, level, fmt.Sprintf(msg, args...))
 }
 
-// newWhatsmeowClient is the only place a capture client is constructed, so the
-// startup paths can be exercised with a stub that can never reach a provider.
-func newWhatsmeowClient(device *store.Device, logger waLog.Logger) *whatsmeow.Client {
-	return whatsmeow.NewClient(device, logger)
-}
-
-// startManualPairing is the historic operator path: reuse a paired session, or
-// run QR pairing when the store has no device yet. It returns the fatal-exit
-// channel for the steady-state loop.
-func startManualPairing(stateDir string, spoolDir string, allowed map[string]struct{}, container *sqlstore.Container) (*whatsmeow.Client, *spoolWriter, chan string) {
-	ctx := context.Background()
-	device, err := container.GetFirstDevice(ctx)
-	if err != nil {
-		log.Fatalf("olympus-whatsapp-bridge: loading device from session store: %v", err)
-	}
-
-	client := newWhatsmeowClient(device, waLog.Stdout("Client", "INFO", true))
-	writer := newSpoolWriter(spoolDir)
-	audioStore := newAudioMediaStore(stateDir, client)
-	// What a bridge killed mid-download left behind goes before anything is captured.
-	audioStore.sweepTemps(time.Now())
-	audioStore.floor.status = writer.status
-	audioStore.floor.onRoom = func() { audioStore.drainWaiting(ctx, writer.enqueueWait) }
-	go audioStore.floor.watch(ctx)
-	go writer.run()
-
-	fatalEvents := make(chan string, 1)
-	client.AddEventHandler(func(evt any) {
-		handleEvent(ctx, client, audioStore, writer, fatalEvents, nil, allowed, evt)
-	})
-
-	if client.Store.ID == nil {
-		// First run: pair as a linked device. The QR channel must be opened
-		// before Connect. Each fresh code always goes to ${state}/qr.txt and
-		// only reaches stdout during an intentional foreground pairing run.
-		qrChan, err := client.GetQRChannel(ctx)
-		if err != nil {
-			log.Fatalf("olympus-whatsapp-bridge: opening QR channel: %v", err)
-		}
-		connectWithBackoff(client)
-		paired := false
-		for item := range qrChan {
-			if err := rejectUnsupportedPairing(item.Event, stateDir); err != nil {
-				client.Disconnect()
-				log.Fatalf("olympus-whatsapp-bridge: %v", err)
-			}
-			switch item.Event {
-			case whatsmeow.QRChannelEventCode:
-				emitQR(item.Code, stateDir, qrStdoutEnabled())
-			case whatsmeow.QRChannelSuccess.Event:
-				paired = true
-				removeQRFile(stateDir)
-				log.Printf("olympus-whatsapp-bridge: paired successfully; capturing messages")
-			case whatsmeow.QRChannelTimeout.Event:
-				removeQRFile(stateDir)
-				log.Fatalf("olympus-whatsapp-bridge: pairing timed out before the QR code was scanned; restart the daemon to get a fresh code")
-			case whatsmeow.QRChannelEventError:
-				removeQRFile(stateDir)
-				log.Fatalf("olympus-whatsapp-bridge: pairing failed: %v", item.Error)
-			default:
-				log.Printf("olympus-whatsapp-bridge: pairing event %q", item.Event)
-			}
-		}
-		if !paired {
-			log.Fatalf("olympus-whatsapp-bridge: pairing did not complete; restart the daemon to retry")
-		}
-	} else {
-		connectWithBackoff(client)
-		// Never put a WhatsApp account identifier into operational logs.
-		log.Print(existingSessionConnectedLogLine())
-		// History the pair-only run kept, now read with the owner's chat choice.
-		go drainKeptHistory(ctx, client, audioStore, writer, allowed, stateDir)
-		go audioStore.drainWaiting(ctx, writer.enqueueWait)
-	}
-	return client, writer, fatalEvents
-}
-
-// steady state: whatsmeow's auto-reconnect handles transient drops with its own
-// backoff. We only exit on signals or on fatal session events (logged out,
-// stream replaced) — systemd's Restart=always brings the daemon back.
-// A passkey challenge requires a real authenticator and explicit user flow.
-// Never leave an obsolete QR visible or pretend that headless pairing finished.
-func rejectUnsupportedPairing(event, stateDir string) error {
-	if event != whatsmeow.QRChannelEventPasskeyRequest && event != whatsmeow.QRChannelEventPasskeyResponse {
-		return nil
-	}
-	removeQRFile(stateDir)
-	return errors.New("interactive passkey authentication is required and is not supported by this bridge; pairing stopped")
-}
-
-func runUntilExit(client *whatsmeow.Client, writer *spoolWriter, fatalEvents chan string) {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	select {
-	case s := <-sig:
-		log.Printf("olympus-whatsapp-bridge: received %v, shutting down", s)
-		client.Disconnect()
-		writer.close()
-	case reason := <-fatalEvents:
-		client.Disconnect()
-		writer.close()
-		log.Fatalf("olympus-whatsapp-bridge: %s", reason)
-	}
-}
-
-func runPairOnly(ctx context.Context, client *whatsmeow.Client, container *sqlstore.Container, stateDir string, unsupported <-chan string) (resultErr error) {
+func runPairOnly(ctx context.Context, client providerClient, container *sqlstore.Container, stateDir string, unsupported <-chan string, onWrite func(string)) (resultErr error) {
 	defer removePairOnlyQR(stateDir)
 	defer client.Disconnect()
 	stopCancellation := context.AfterFunc(ctx, client.Disconnect)
@@ -587,11 +454,9 @@ func runPairOnly(ctx context.Context, client *whatsmeow.Client, container *sqlst
 		if resultErr != nil {
 			status = map[string]string{"status": "failed", "reason": resultErr.Error()}
 		}
-		writePairingStatus(stateDir, status)
+		writePairingStatusWith(stateDir, status, onWrite)
 	}()
-	terminal := openPairingTerminal()
-	defer terminal.close()
-	if client.Store.ID == nil {
+	if client.DeviceID() == nil {
 		qrCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 		incoming, overflow, removeHandler := pairingEvents(client)
@@ -609,11 +474,10 @@ func runPairOnly(ctx context.Context, client *whatsmeow.Client, container *sqlst
 			if !ok {
 				return errors.New("pairing_timeout")
 			}
-			path, err := writeQRPNG(code, stateDir)
+			path, err := writeQRPNGWith(code, stateDir, onWrite)
 			if err != nil {
 				return errors.New("qr_artifact_failed")
 			}
-			terminal.showQR(code, lifetime)
 			emitPairingEvent(map[string]any{"event": "qr", "qr_png_path": path})
 			timer.Reset(lifetime)
 			expires = timer.C
@@ -648,7 +512,7 @@ func runPairOnly(ctx context.Context, client *whatsmeow.Client, container *sqlst
 					if !qr.rotate(event.OldSecret, event.NewSecret) {
 						return errors.New("qr_refresh_invalid")
 					}
-					writePairingStatus(stateDir, map[string]string{"status": "qr_refreshed", "step": "companion_reg_refresh"})
+					writePairingStatusWith(stateDir, map[string]string{"status": "qr_refreshed", "step": "companion_reg_refresh"}, onWrite)
 					if err := displayNext(); err != nil {
 						return err
 					}
@@ -684,7 +548,7 @@ func runPairOnly(ctx context.Context, client *whatsmeow.Client, container *sqlst
 		return errors.New("authenticated_connection_not_confirmed")
 	}
 	persisted, err := container.GetFirstDevice(ctx)
-	if err != nil || persisted == nil || !pairingReceiptReady(client.IsLoggedIn(), client.Store.ID, persisted.ID) {
+	if err != nil || persisted == nil || !pairingReceiptReady(client.IsLoggedIn(), client.DeviceID(), persisted.ID) {
 		removePairOnlyQR(stateDir)
 		return errors.New("session_not_persisted")
 	}
@@ -723,7 +587,7 @@ func waitForPairingAuthentication(ctx context.Context, ready func() bool, timeou
 // version. Consume public SDK events directly; all authentication and crypto
 // remain in the SDK. This queue never carries message events or closes on a QR
 // refresh, and overload refuses instead of dropping a consequential event.
-func pairingEvents(client *whatsmeow.Client) (<-chan any, <-chan struct{}, func()) {
+func pairingEvents(client providerClient) (<-chan any, <-chan struct{}, func()) {
 	incoming := make(chan any, 16)
 	overflow := make(chan struct{}, 1)
 	id := client.AddEventHandler(func(raw any) {
@@ -798,11 +662,12 @@ func pairingEventError(raw any) string {
 type pairingDiagnosticLogger struct {
 	stateDir    string
 	unsupported chan<- string
+	onWrite     func(string)
 }
 
 func (l *pairingDiagnosticLogger) Debugf(format string, args ...interface{}) {
 	if format == "Rotating ADV secrets in remaining QR codes" && len(args) == 0 {
-		writePairingStatus(l.stateDir, map[string]string{"status": "qr_refreshed", "step": "companion_reg_refresh"})
+		writePairingStatusWith(l.stateDir, map[string]string{"status": "qr_refreshed", "step": "companion_reg_refresh"}, l.onWrite)
 		return
 	}
 	if format != "Unhandled notification with type %s" || len(args) != 1 {
@@ -813,7 +678,7 @@ func (l *pairingDiagnosticLogger) Debugf(format string, args ...interface{}) {
 		return
 	}
 	// This contains a fixed protocol name only, never the notification body.
-	writePairingStatus(l.stateDir, map[string]string{"status": "unsupported_link_step", "step": kind})
+	writePairingStatusWith(l.stateDir, map[string]string{"status": "unsupported_link_step", "step": kind}, l.onWrite)
 	emitPairingEvent(map[string]any{"event": "link_status", "status": "unsupported_link_step", "step": kind})
 	select {
 	case l.unsupported <- kind:
@@ -826,21 +691,16 @@ func (l *pairingDiagnosticLogger) Errorf(string, ...interface{}) {}
 func (l *pairingDiagnosticLogger) Sub(string) waLog.Logger       { return l }
 
 func writePairingStatus(stateDir string, status map[string]string) {
+	writePairingStatusWith(stateDir, status, nil)
+}
+
+func writePairingStatusWith(stateDir string, status map[string]string, onWrite func(string)) {
 	data, _ := json.Marshal(status)
-	file, err := os.CreateTemp(stateDir, ".pairing-status-*")
-	if err != nil {
-		return
+	var beforeRename func()
+	if onWrite != nil {
+		beforeRename = func() { onWrite("pairing_status") }
 	}
-	name := file.Name()
-	defer os.Remove(name)
-	if _, err = file.Write(append(data, '\n')); err != nil {
-		file.Close()
-		return
-	}
-	if err = file.Close(); err != nil {
-		return
-	}
-	_ = os.Rename(name, filepath.Join(stateDir, "pairing-status.json"))
+	_ = writeFileAtomicInDir(stateDir, "pairing-status.json", append(data, '\n'), beforeRename)
 }
 
 func pairingReceiptReady(authenticated bool, currentID, persistedID *types.JID) bool {
@@ -856,7 +716,11 @@ func approvedCaptureChats(required bool) (map[string]struct{}, error) {
 	if !required {
 		return nil, nil
 	}
-	value := strings.TrimSpace(os.Getenv(allowedChatsEnv))
+	return parseApprovedCaptureChats(os.Getenv(allowedChatsEnv))
+}
+
+func parseApprovedCaptureChats(raw string) (map[string]struct{}, error) {
+	value := strings.TrimSpace(raw)
 	if value == "*" {
 		return map[string]struct{}{"*": {}}, nil
 	}
@@ -907,83 +771,142 @@ func existingSessionConnectedLogLine() string {
 	return "olympus-whatsapp-bridge: connected with existing session"
 }
 
-// sessionFactory builds the capture client from an already paired device.
-type sessionFactory func(device *store.Device, logger waLog.Logger) *whatsmeow.Client
+// startCapture runs the one 2.0 capture mode (--capture-approved). It refuses
+// an unpaired store before touching capture state, recovers/clears all temp
+// files and prunes out-of-scope waiting media before starting capture, enforces
+// one scope gate on every road into the hand-over, and exits cleanly on signal,
+// deps.stop, or a fatal session event.
+func startCapture(stateDir string, spoolDir string, allowed map[string]struct{}, container *sqlstore.Container, deps bridgeDeps) error {
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-// startNativeCapture is the managed-service startup path. It NEVER initiates QR
-// pairing: an unpaired session store is a categorical configuration error, not
-// something to "fix" by starting a login flow a service must not drive. The
-// readiness receipt is published only after the provider has authenticated the
-// reused session and reported Connected.
-func startNativeCapture(stateDir string, spoolDir string, native nativeCaptureConfig, allowed map[string]struct{}, container *sqlstore.Container, newSession sessionFactory) (*whatsmeow.Client, *spoolWriter, chan string, error) {
-	ctx := context.Background()
-	device, err := container.GetFirstDevice(ctx)
+	device, err := container.GetFirstDevice(runCtx)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("loading device from session store: %w", err)
+		return fmt.Errorf("loading device from session store: %w", err)
 	}
 	if device == nil || device.ID == nil {
-		return nil, nil, nil, fmt.Errorf(
-			"native capture requires an already paired WhatsApp session in the session store, but the store is unpaired; pair it manually first (run without %s=true and scan the QR), then start the service again",
-			nativeCaptureEnv,
-		)
+		return errors.New("session_not_paired")
 	}
 
-	// Only a paired store reaches the provider, and only the factory below can
-	// open a connection.
-	client := newSession(device, waLog.Stdout("Client", "INFO", true))
+	client := deps.newClient(device, waLog.Stdout("Client", "INFO", true))
+	allow := newScopeGate(allowed, communityLookupFor(runCtx, client))
+
 	writer := newSpoolWriter(spoolDir)
+	writer.now = deps.now
+	writer.allow = allow
+	writer.onWrite = deps.writeHook
+	writer.status.now = deps.now
+	writer.status.onWrite = deps.writeHook
+
 	audioStore := newAudioMediaStore(stateDir, client)
-	// What a bridge killed mid-download left behind goes before anything is captured.
-	audioStore.sweepTemps(time.Now())
+	audioStore.allow = allow
+	audioStore.floor.space = deps.space
 	audioStore.floor.status = writer.status
-	audioStore.floor.onRoom = func() { audioStore.drainWaiting(ctx, writer.enqueueWait) }
-	go audioStore.floor.watch(ctx)
+	audioStore.floor.onWrite = deps.writeHook
+	audioStore.setWriteHook(deps.writeHook)
+
+	if cache := groupNamesFor(runCtx, client, stateDir); cache != nil {
+		cache.now = deps.now
+		cache.onWrite = deps.writeHook
+	}
+
+	// Startup cleanup and recovery before any capture begins (items 2 and 3).
+	sweepHelperTemps(stateDir)
+	audioStore.sweepAllStartupTemps()
+	if err := writer.recoverBatchTemps(); err != nil {
+		return err
+	}
+	audioStore.sweepOrphanMedia(spoolDir)
+	audioStore.pruneWaiting()
+
+	audioStore.floor.onRoom = func() { audioStore.drainWaiting(runCtx, writer.enqueueWait) }
+	go audioStore.floor.watch(runCtx)
 	go writer.run()
 
 	fatalEvents := make(chan string, 1)
-	markReady := nativeReadinessPublisher(stateDir, native.InstanceID, client.IsLoggedIn, fatalEvents)
+	markReady := readinessPublisher(stateDir, client.IsLoggedIn, fatalEvents, deps.writeHook)
+	var bg sync.WaitGroup
 	client.AddEventHandler(func(evt any) {
-		handleEvent(ctx, client, audioStore, writer, fatalEvents, markReady, allowed, evt)
+		handleEventWithBG(runCtx, client, audioStore, writer, fatalEvents, markReady, allowed, &bg, evt)
 	})
 
-	connectWithBackoff(client)
+	if err := connectWithBackoff(runCtx, client); err != nil {
+		cancel()
+		client.Disconnect()
+		writer.close()
+		return err
+	}
 	log.Print(existingSessionConnectedLogLine())
-	// History the pair-only run kept, now read with the owner's chat choice.
-	go drainKeptHistory(ctx, client, audioStore, writer, allowed, stateDir)
-	go audioStore.drainWaiting(ctx, writer.enqueueWait)
-	return client, writer, fatalEvents, nil
+
+	// Drain kept history and waiting media under the current scope.
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		drainKeptHistory(runCtx, client, audioStore, writer, allowed, stateDir)
+		audioStore.drainWaiting(runCtx, writer.enqueueWait)
+	}()
+
+	if deps.stop != nil {
+		select {
+		case <-deps.stop:
+			bg.Wait()
+			cancel()
+			client.Disconnect()
+			writer.close()
+			return nil
+		case reason := <-fatalEvents:
+			cancel()
+			client.Disconnect()
+			writer.close()
+			return errors.New(reason)
+		}
+	}
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	select {
+	case s := <-sig:
+		log.Printf("olympus-whatsapp-bridge: received %v, shutting down", s)
+		cancel()
+		client.Disconnect()
+		writer.close()
+		return nil
+	case reason := <-fatalEvents:
+		cancel()
+		client.Disconnect()
+		writer.close()
+		return errors.New(reason)
+	}
 }
 
 // Readiness requires the library's authenticated session state, never just an
 // open socket. The callback is invoked only for the Connected event.
-func nativeReadinessPublisher(stateDir, instanceID string, authenticated func() bool, fatalEvents chan string) func() {
+func readinessPublisher(stateDir string, authenticated func() bool, fatalEvents chan string, onWrite func(string)) func() {
 	var readyOnce sync.Once
 	return func() {
 		if !authenticated() {
 			return
 		}
 		readyOnce.Do(func() {
-			if err := writeReadinessReceipt(stateDir, instanceID); err != nil {
-				reportFatal(fatalEvents, "could not publish native capture readiness; check the private state directory")
+			if err := writeReadinessReceiptWith(stateDir, onWrite); err != nil {
+				reportFatal(fatalEvents, "could not publish capture readiness; check the private state directory")
 			}
 		})
 	}
 }
 
-// nativeServiceReadiness is the startup-proof receipt the Olympus native
-// service reads from the state dir. It carries process identity only: no phone
-// number, JID, device keys, or any captured content may be added here.
+// nativeServiceReadiness is the startup-proof receipt read from the state dir.
+// It carries process identity only: no phone number, JID, device keys, or any
+// captured content may be added here.
 type nativeServiceReadiness struct {
 	Kind       string `json:"kind"`
-	InstanceID string `json:"instance_id"`
+	InstanceID string `json:"instance_id,omitempty"`
 	PID        int    `json:"pid"`
 	Paired     bool   `json:"paired"`
 	Connected  bool   `json:"connected"`
 }
 
-// writeReadinessReceipt publishes the receipt atomically (temp file + rename)
-// with 0600 mode so a reader never observes a partially written file and no
-// other local user can read the service identity.
 func writeReadinessReceipt(stateDir string, instanceID string) error {
 	payload, err := json.Marshal(nativeServiceReadiness{
 		Kind:       whatsappCaptureReadinessKind,
@@ -995,73 +918,67 @@ func writeReadinessReceipt(stateDir string, instanceID string) error {
 	if err != nil {
 		return fmt.Errorf("encoding readiness receipt: %w", err)
 	}
-	payload = append(payload, '\n')
-	return writeFileAtomicPrivate(filepath.Join(stateDir, readinessName), payload)
+	return writeFileAtomicInDir(stateDir, readinessName, append(payload, '\n'), nil)
+}
+
+func writeReadinessReceiptWith(stateDir string, onWrite func(string)) error {
+	payload, err := json.Marshal(nativeServiceReadiness{
+		Kind:      whatsappCaptureReadinessKind,
+		PID:       os.Getpid(),
+		Paired:    true,
+		Connected: true,
+	})
+	if err != nil {
+		return fmt.Errorf("encoding readiness receipt: %w", err)
+	}
+	var beforeRename func()
+	if onWrite != nil {
+		beforeRename = func() { onWrite("readiness") }
+	}
+	return writeFileAtomicInDir(stateDir, readinessName, append(payload, '\n'), beforeRename)
 }
 
 func writeFileAtomicPrivate(path string, payload []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(readinessFileMode); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(payload); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	return os.Chmod(path, readinessFileMode)
+	return writeFileAtomicInDir(filepath.Dir(path), filepath.Base(path), payload, nil)
 }
 
-func qrStdoutEnabled() bool {
-	value, configured := os.LookupEnv(qrStdoutEnv)
-	if !configured {
-		return true
+// resolveStateDir validates the handed-in helper folder. The 2.0 bridge has no
+// fallback directory and never opens a legacy home folder.
+func resolveStateDir(raw string, create bool) (string, error) {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		return "", errors.New("state_dir_required")
 	}
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", errors.New("state_dir_invalid")
+		}
+		return dir, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("state_dir_unavailable")
 	}
+	if !create {
+		return dir, nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
-func resolveStateDir() (string, error) {
-	if dir := os.Getenv(stateDirEnv); dir != "" {
-		return dir, os.MkdirAll(dir, 0o700)
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("%s is unset and the home directory is unknown: %w", stateDirEnv, err)
-	}
-	dir := filepath.Join(home, defaultStateRel)
-	return dir, os.MkdirAll(dir, 0o700)
-}
-
-func connectWithBackoff(client *whatsmeow.Client) {
+func connectWithBackoff(ctx context.Context, client providerClient) error {
 	backoff := connectBackoffMin
 	for {
 		err := client.Connect()
 		if err == nil || errors.Is(err, whatsmeow.ErrAlreadyConnected) {
-			return
+			return nil
 		}
 		log.Printf("olympus-whatsapp-bridge: connect failed (%v); retrying in %s", err, backoff)
-		time.Sleep(backoff)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
 		backoff *= 2
 		if backoff > connectBackoffMax {
 			backoff = connectBackoffMax
@@ -1075,7 +992,11 @@ func connectWithBackoff(client *whatsmeow.Client) {
 // to those chats: messages AND reactions both arrive as *events.Message, and an
 // out-of-scope one is dropped before any other work, including the audio
 // download, so nothing about it reaches the spool or the media cache.
-func handleEvent(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, writer *spoolWriter, fatalEvents chan<- string, markReady func(), allowed map[string]struct{}, evt any) {
+func handleEvent(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, fatalEvents chan<- string, markReady func(), allowed map[string]struct{}, evt any) {
+	handleEventWithBG(ctx, client, audioStore, writer, fatalEvents, markReady, allowed, nil, evt)
+}
+
+func handleEventWithBG(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, fatalEvents chan<- string, markReady func(), allowed map[string]struct{}, bg *sync.WaitGroup, evt any) {
 	switch v := evt.(type) {
 	case *events.Message:
 		if !captureAllowed(v.Info.Chat, allowed, communityLookupFor(ctx, client)) {
@@ -1103,12 +1024,17 @@ func handleEvent(ctx context.Context, client *whatsmeow.Client, audioStore *audi
 		log.Printf("olympus-whatsapp-bridge: connected")
 		if writer != nil {
 			if cache := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)); cache != nil {
-				go cache.seedFromJoined()
+				if bg != nil {
+					bg.Add(1)
+					go func() {
+						defer bg.Done()
+						cache.seedFromJoined()
+					}()
+				} else {
+					go cache.seedFromJoined()
+				}
 			}
 		}
-		// Native capture publishes its startup proof here and nowhere earlier:
-		// Connected means this process authenticated the reused session, so a
-		// receipt can never outrun provider authentication.
 		if markReady != nil {
 			markReady()
 		}
@@ -1128,7 +1054,7 @@ func reportFatal(fatalEvents chan<- string, reason string) {
 	}
 }
 
-func recordFromMessage(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, evt *events.Message) (spoolRecord, bool) {
+func recordFromMessage(ctx context.Context, client providerClient, audioStore *audioMediaStore, evt *events.Message) (spoolRecord, bool) {
 	return buildSpoolRecord(ctx, lookupsFromClient(ctx, client, nil), audioStore, evt)
 }
 
@@ -1242,7 +1168,7 @@ func classifyPayload(msg *waE2E.Message) (text string, mediaType string, ok bool
 
 type mentionResolver func(types.JID) string
 
-func resolveMessageMentions(ctx context.Context, client *whatsmeow.Client, msg *waE2E.Message, text string) (string, map[string]string) {
+func resolveMessageMentions(ctx context.Context, client providerClient, msg *waE2E.Message, text string) (string, map[string]string) {
 	mentionedJIDs := mentionedJIDsFromMessage(msg)
 	if len(mentionedJIDs) == 0 || text == "" {
 		return text, nil
@@ -1302,21 +1228,21 @@ func parseMentionJID(raw string) (types.JID, bool) {
 	return types.JID{}, false
 }
 
-func mentionDisplayName(ctx context.Context, client *whatsmeow.Client, jid types.JID) string {
-	if client == nil || client.Store == nil {
+func mentionDisplayName(ctx context.Context, client providerClient, jid types.JID) string {
+	if client == nil {
 		return ""
 	}
 	if isOwnJID(client, jid) {
 		return "you"
 	}
 	contactJID := jid
-	if jid.Server == types.HiddenUserServer && client.Store.LIDs != nil {
-		if pn, err := client.Store.LIDs.GetPNForLID(ctx, jid); err == nil && pn.User != "" {
+	if jid.Server == types.HiddenUserServer && client.LIDs() != nil {
+		if pn, err := client.LIDs().GetPNForLID(ctx, jid); err == nil && pn.User != "" {
 			contactJID = pn
 		}
 	}
-	if contactJID.Server == types.DefaultUserServer && client.Store.Contacts != nil {
-		contact, err := client.Store.Contacts.GetContact(ctx, contactJID)
+	if contactJID.Server == types.DefaultUserServer && client.Contacts() != nil {
+		contact, err := client.Contacts().GetContact(ctx, contactJID)
 		if err == nil && contact.Found {
 			return contactInfoDisplayName(contact)
 		}
@@ -1324,14 +1250,14 @@ func mentionDisplayName(ctx context.Context, client *whatsmeow.Client, jid types
 	return ""
 }
 
-func isOwnJID(client *whatsmeow.Client, jid types.JID) bool {
-	if client == nil || client.Store == nil || jid.User == "" {
+func isOwnJID(client providerClient, jid types.JID) bool {
+	if client == nil || jid.User == "" {
 		return false
 	}
-	if ownLID := client.Store.GetLID(); ownLID.User != "" && ownLID.User == jid.User && ownLID.Server == jid.Server {
+	if ownLID := client.OwnLID(); ownLID.User != "" && ownLID.User == jid.User && ownLID.Server == jid.Server {
 		return true
 	}
-	ownPN := client.Store.GetJID()
+	ownPN := client.OwnPN()
 	return ownPN.User != "" && ownPN.User == jid.User && ownPN.Server == jid.Server
 }
 
@@ -1355,11 +1281,26 @@ type audioMediaStore struct {
 	dir        string
 	downloader mediaDownloader
 	// The free-space floor and the downloads waiting for it, shared by every kind (media_waiting.go).
-	floor *mediaFloor
+	floor   *mediaFloor
+	allow   scopeGate
+	onWrite func(string)
 	// Pictures and videos are saved beside the voice notes inside the hand-over,
 	// each kind in its own folder (nil: that kind keeps metadata only).
 	images *audioMediaStore
 	video  *audioMediaStore
+}
+
+func (store *audioMediaStore) setWriteHook(fn func(string)) {
+	if store == nil {
+		return
+	}
+	store.onWrite = fn
+	if store.images != nil {
+		store.images.onWrite = fn
+	}
+	if store.video != nil {
+		store.video.onWrite = fn
+	}
 }
 
 // capturableMedia is what a voice note, a picture and a video share: the
@@ -1520,7 +1461,7 @@ func extensionFromMime(mediaMime string) string {
 // contact store (an offline read) and for group chats from the cached joined-
 // group / GroupInfo map (populated on connect and persisted to
 // spool/group-names.json). Falls back to empty string when unavailable.
-func chatDisplayName(ctx context.Context, client *whatsmeow.Client, chat types.JID) string {
+func chatDisplayName(ctx context.Context, client providerClient, chat types.JID) string {
 	if client == nil {
 		return ""
 	}
@@ -1530,10 +1471,7 @@ func chatDisplayName(ctx context.Context, client *whatsmeow.Client, chat types.J
 		}
 		return ""
 	}
-	if client.Store == nil {
-		return ""
-	}
-	return chatDisplayNameFromStores(ctx, client.Store.Contacts, client.Store.LIDs, chat)
+	return chatDisplayNameFromStores(ctx, client.Contacts(), client.LIDs(), chat)
 }
 
 type contactLookup interface {
@@ -1567,11 +1505,11 @@ func chatDisplayNameFromStores(ctx context.Context, contacts contactLookup, lids
 
 // senderSavedName is the sender's name as saved in the phone's contacts (an
 // offline read of the contact store), or "" when it is not saved.
-func senderSavedName(ctx context.Context, client *whatsmeow.Client, sender types.JID) string {
-	if client == nil || client.Store == nil {
+func senderSavedName(ctx context.Context, client providerClient, sender types.JID) string {
+	if client == nil {
 		return ""
 	}
-	return savedNameFromStores(ctx, client.Store.Contacts, client.Store.LIDs, sender)
+	return savedNameFromStores(ctx, client.Contacts(), client.LIDs(), sender)
 }
 
 func savedNameFromStores(ctx context.Context, contacts contactLookup, lids lidLookup, sender types.JID) string {
@@ -1641,24 +1579,23 @@ func readSpoolSeq(path string) uint64 {
 	return n
 }
 
-// clearHelperState removes helper-owned state files when unlinking an account.
-func clearHelperState(stateDir string) {
-	for _, name := range []string{
-		sessionDBName,
-		sessionDBName + "-wal",
-		sessionDBName + "-shm",
-		mediaWaitingFileName,
-		groupNamesFileName,
-		captureStatusName,
-		"pairing-status.json",
-		readinessName,
-		qrPNGFileName,
-		qrFileName,
-		spoolSeqName,
-	} {
-		_ = os.Remove(filepath.Join(stateDir, name))
+func maxExistingSpoolSeq(spoolDir string) uint64 {
+	entries, err := os.ReadDir(spoolDir)
+	if err != nil {
+		return 0
 	}
-	_ = os.RemoveAll(filepath.Join(stateDir, historyPendingDir))
+	var highest uint64
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		stem := strings.TrimSuffix(name, ".jsonl")
+		if n, err := strconv.ParseUint(stem, 10, 64); err == nil && n > highest {
+			highest = n
+		}
+	}
+	return highest
 }
 
 // spoolWriter serializes all hand-over writes through one goroutine. Each batch
@@ -1671,21 +1608,63 @@ type spoolWriter struct {
 	records  chan spoolRecord
 	done     chan struct{}
 	status   *captureStatus
+	now      func() time.Time
+	allow    scopeGate
+	onWrite  func(string)
 }
 
 func newSpoolWriter(spoolDir string) *spoolWriter {
 	seqPath := spoolSeqPath(spoolDir)
+	seq := readSpoolSeq(seqPath)
+	if existing := maxExistingSpoolSeq(spoolDir); existing > seq {
+		seq = existing
+	}
 	return &spoolWriter{
 		spoolDir: spoolDir,
 		seqPath:  seqPath,
-		seq:      readSpoolSeq(seqPath),
+		seq:      seq,
 		records:  make(chan spoolRecord, spoolQueueSize),
 		done:     make(chan struct{}),
 		status:   newCaptureStatus(spoolDir),
+		now:      time.Now,
+	}
+}
+
+func (w *spoolWriter) allowRecord(rec spoolRecord) bool {
+	if w == nil || w.allow == nil {
+		return true
+	}
+	chat, err := types.ParseJID(rec.ChatJID)
+	if err == nil && !chat.IsEmpty() && w.allow(chat) {
+		return true
+	}
+	w.removeDisallowedMedia(rec.MediaPath)
+	return false
+}
+
+func (w *spoolWriter) removeDisallowedMedia(mediaPath string) {
+	if mediaPath == "" || w == nil {
+		return
+	}
+	clean := filepath.ToSlash(filepath.Clean(mediaPath))
+	rel, ok := strings.CutPrefix(clean, spoolDirName+"/")
+	if !ok || rel == "" || strings.HasPrefix(rel, "..") {
+		return
+	}
+	root, err := openHelperDirRoot(w.spoolDir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	if info, err := root.Lstat(rel); err == nil && info.Mode().IsRegular() {
+		_ = root.Remove(rel)
 	}
 }
 
 func (w *spoolWriter) enqueue(rec spoolRecord) {
+	if !w.allowRecord(rec) {
+		return
+	}
 	select {
 	case w.records <- rec:
 	default:
@@ -1746,58 +1725,165 @@ func (w *spoolWriter) close() {
 	<-w.done
 }
 
+// recoverBatchTemps finishes every leftover .batch-*.tmp from an earlier killed
+// run before capture starts: complete newline-terminated JSON records are
+// published as the next batch through rule 3 (w.writeBatch), any torn last
+// record is dropped, and the temp file is removed.
+func (w *spoolWriter) recoverBatchTemps() error {
+	root, err := openHelperDirRoot(w.spoolDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	entries, err := os.ReadDir(w.spoolDir)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".batch-") || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		if info, err := root.Lstat(name); err == nil && info.Mode().IsRegular() {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		raw, err := root.ReadFile(name)
+		if err != nil {
+			_ = root.Remove(name)
+			continue
+		}
+		var whole []spoolRecord
+		if nl := bytes.LastIndexByte(raw, '\n'); nl >= 0 {
+			for _, line := range bytes.Split(raw[:nl], []byte("\n")) {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) == 0 {
+					continue
+				}
+				var rec spoolRecord
+				if json.Unmarshal(trimmed, &rec) == nil && rec.ID != "" && rec.ChatJID != "" {
+					whole = append(whole, rec)
+				}
+			}
+		}
+		if len(whole) > 0 {
+			if err := w.writeBatch(whole); err != nil {
+				return err
+			}
+		}
+		_ = root.Remove(name)
+	}
+	return nil
+}
+
 func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
 	if len(batch) == 0 {
+		return nil
+	}
+	clock := w.now
+	if clock == nil {
+		clock = time.Now
+	}
+	nowStr := clock().UTC().Format(time.RFC3339Nano)
+	allowedBatch := make([]spoolRecord, 0, len(batch))
+	for _, rec := range batch {
+		if !w.allowRecord(rec) {
+			continue
+		}
+		if rec.SavedAt == "" {
+			rec.SavedAt = nowStr
+		}
+		allowedBatch = append(allowedBatch, rec)
+	}
+	if len(allowedBatch) == 0 {
 		return nil
 	}
 	if err := os.MkdirAll(w.spoolDir, 0o700); err != nil {
 		return fmt.Errorf("creating spool dir %s: %w", w.spoolDir, err)
 	}
-	tmp, err := os.CreateTemp(w.spoolDir, ".batch-*.tmp")
+	root, err := openHelperDirRoot(w.spoolDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return err
+	}
+	tmpBase := fmt.Sprintf(".batch-%s.tmp", suffix)
+	tmp, err := root.OpenFile(tmpBase, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollowFlag, 0o600)
 	if err != nil {
 		return fmt.Errorf("creating batch temp in %s: %w", w.spoolDir, err)
 	}
-	tmpName := tmp.Name()
 	renamed := false
 	defer func() {
 		if !renamed {
-			_ = os.Remove(tmpName)
+			_ = root.Remove(tmpBase)
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
 		return err
 	}
-	for _, rec := range batch {
+	for i, rec := range allowedBatch {
 		line, err := json.Marshal(rec)
 		if err != nil {
 			tmp.Close()
 			return fmt.Errorf("encoding spool record: %w", err)
 		}
+		if w.onWrite != nil && i == len(allowedBatch)-1 && len(line) > 2 {
+			half := len(line) / 2
+			if _, err := tmp.Write(line[:half]); err != nil {
+				tmp.Close()
+				return fmt.Errorf("writing batch temp %s: %w", tmpBase, err)
+			}
+			w.onWrite("batch_temp_before_sync")
+			if _, err := tmp.Write(append(line[half:], '\n')); err != nil {
+				tmp.Close()
+				return fmt.Errorf("writing batch temp %s: %w", tmpBase, err)
+			}
+			continue
+		}
 		if _, err := tmp.Write(append(line, '\n')); err != nil {
 			tmp.Close()
-			return fmt.Errorf("writing batch temp %s: %w", tmpName, err)
+			return fmt.Errorf("writing batch temp %s: %w", tmpBase, err)
 		}
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("fsync %s: %w", tmpName, err)
+		return fmt.Errorf("fsync %s: %w", tmpBase, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("closing %s: %w", tmpName, err)
+		return fmt.Errorf("closing %s: %w", tmpBase, err)
+	}
+	if w.onWrite != nil {
+		w.onWrite("batch_temp_after_sync")
 	}
 	next := w.seq
 	if onDisk := readSpoolSeq(w.seqPath); onDisk > next {
 		next = onDisk
 	}
+	if existing := maxExistingSpoolSeq(w.spoolDir); existing > next {
+		next = existing
+	}
 	next++
-	if err := writeFileAtomicPrivate(w.seqPath, []byte(fmt.Sprintf("%d\n", next))); err != nil {
+	var beforeSeqRename func()
+	if w.onWrite != nil {
+		beforeSeqRename = func() { w.onWrite("spool_seq") }
+	}
+	if err := writeFileAtomicInDir(filepath.Dir(w.seqPath), filepath.Base(w.seqPath), []byte(fmt.Sprintf("%d\n", next)), beforeSeqRename); err != nil {
 		return fmt.Errorf("persisting spool sequence %s: %w", w.seqPath, err)
 	}
 	w.seq = next
-	finalPath := filepath.Join(w.spoolDir, fmt.Sprintf("%020d.jsonl", next))
-	if err := os.Rename(tmpName, finalPath); err != nil {
-		return fmt.Errorf("publishing batch %s: %w", finalPath, err)
+	finalBase := fmt.Sprintf("%020d.jsonl", next)
+	if err := root.Rename(tmpBase, finalBase); err != nil {
+		return fmt.Errorf("publishing batch %s: %w", finalBase, err)
 	}
 	renamed = true
 	if dir, err := os.Open(w.spoolDir); err == nil {
@@ -1810,124 +1896,27 @@ func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
 // --- Pairing QR ---------------------------------------------------------------
 
 func writeQRPNG(code string, stateDir string) (string, error) {
+	return writeQRPNGWith(code, stateDir, nil)
+}
+
+func writeQRPNGWith(code string, stateDir string, onWrite func(string)) (string, error) {
 	encoded, err := qr.Encode(code, qr.L)
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(stateDir, qrPNGFileName)
-	temporary := path + ".tmp"
-	file, err := os.OpenFile(temporary, os.O_TRUNC|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
+	var beforeRename func()
+	if onWrite != nil {
+		beforeRename = func() { onWrite("pairing_qr") }
+	}
+	if err := writeFileAtomicInDir(stateDir, qrPNGFileName, encoded.PNG(), beforeRename); err != nil {
 		return "", err
 	}
-	removeTemporary := true
-	defer func() {
-		file.Close()
-		if removeTemporary {
-			_ = os.Remove(temporary)
-		}
-	}()
-	if _, err := file.Write(encoded.PNG()); err != nil {
-		return "", err
-	}
-	if err := file.Sync(); err != nil {
-		return "", err
-	}
-	if err := file.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Rename(temporary, path); err != nil {
-		return "", err
-	}
-	removeTemporary = false
-	if err := os.Chmod(path, 0o600); err != nil {
-		return "", err
-	}
-	return path, nil
-}
-
-type pairingTerminal struct {
-	writer io.WriteCloser
-	shown  bool
-	count  int
-}
-
-func openPairingTerminal() *pairingTerminal {
-	terminal := &pairingTerminal{}
-	if pairTTYQREnabled() {
-		terminal.writer, _ = os.OpenFile("/dev/tty", os.O_WRONLY, 0)
-	}
-	return terminal
-}
-
-func (terminal *pairingTerminal) showQR(code string, lifetime time.Duration) {
-	if terminal.writer == nil {
-		return
-	}
-	if !terminal.shown {
-		// Alternate screen preserves the user's shell and removes expired QR
-		// codes from view when pairing ends, without clearing scrollback.
-		fmt.Fprint(terminal.writer, "\033[?1049h")
-		terminal.shown = true
-	}
-	terminal.count++
-	fmt.Fprint(terminal.writer, "\033[2J\033[H")
-	fmt.Fprintf(terminal.writer, "WhatsApp pairing — current QR %d (refreshes in %ds)\n", terminal.count, int(lifetime.Seconds()))
-	fmt.Fprintln(terminal.writer, "Scan with WhatsApp: Settings > Linked devices > Link a device")
-	fmt.Fprintln(terminal.writer, "Only this QR is current. Waiting for WhatsApp to confirm linking…")
-	qrterminal.GenerateHalfBlock(code, qrterminal.L, terminal.writer)
-}
-
-func (terminal *pairingTerminal) close() {
-	if terminal.writer == nil {
-		return
-	}
-	if terminal.shown {
-		fmt.Fprint(terminal.writer, "\033[?1049l")
-	}
-	terminal.writer.Close()
-	terminal.writer = nil
-}
-
-func pairTTYQREnabled() bool {
-	value := strings.ToLower(strings.TrimSpace(os.Getenv(pairTTYQREnv)))
-	return value == "" || value == "1" || value == "true" || value == "yes" || value == "on"
+	return filepath.Join(stateDir, qrPNGFileName), nil
 }
 
 func removePairOnlyQR(stateDir string) {
-	if err := os.Remove(filepath.Join(stateDir, qrPNGFileName)); err != nil && !os.IsNotExist(err) {
+	if err := removeRegularInDir(stateDir, qrPNGFileName); err != nil {
 		log.Print("olympus-whatsapp-bridge: could not remove pairing QR")
-	}
-}
-
-func emitQR(code string, stateDir string, showOnStdout bool) {
-	if showOnStdout {
-		fmt.Println("Scan this QR with WhatsApp on the phone: Settings > Linked Devices > Link a Device")
-		qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
-	}
-
-	path := filepath.Join(stateDir, qrFileName)
-	file, err := os.OpenFile(path, os.O_TRUNC|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		log.Printf("olympus-whatsapp-bridge: cannot write %s: %v", path, err)
-		return
-	}
-	defer file.Close()
-	// Plain block characters (no ANSI escapes) so `cat qr.txt` works anywhere.
-	qrterminal.GenerateWithConfig(code, qrterminal.Config{
-		Level:     qrterminal.L,
-		Writer:    file,
-		BlackChar: "██",
-		WhiteChar: "  ",
-		QuietZone: 2,
-	})
-	fmt.Fprintln(file, "Scan with WhatsApp: Settings > Linked Devices > Link a Device")
-	log.Printf("olympus-whatsapp-bridge: QR code written to %s (codes rotate ~every 20s; re-read the file if scanning fails)", path)
-}
-
-func removeQRFile(stateDir string) {
-	if err := os.Remove(filepath.Join(stateDir, qrFileName)); err != nil && !os.IsNotExist(err) {
-		log.Printf("olympus-whatsapp-bridge: could not remove qr.txt: %v", err)
 	}
 }
 
@@ -1936,6 +1925,10 @@ func removeQRFile(stateDir string) {
 // session store. When WhatsApp cannot be reached it still forgets the device
 // here and says unlink_offline, so the owner knows the phone entry remains.
 func runUnlinkMode(ctx context.Context, container *sqlstore.Container) error {
+	return runUnlinkModeWith(ctx, container, defaultBridgeDeps())
+}
+
+func runUnlinkModeWith(ctx context.Context, container *sqlstore.Container, deps bridgeDeps) error {
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return errors.New("session_store_failed")
@@ -1943,7 +1936,7 @@ func runUnlinkMode(ctx context.Context, container *sqlstore.Container) error {
 	if device == nil || device.ID == nil {
 		return nil
 	}
-	client := newWhatsmeowClient(device, waLog.Noop)
+	client := deps.newClient(device, waLog.Noop)
 	defer client.Disconnect()
 	if err := client.ConnectContext(ctx); err == nil &&
 		waitForPairingAuthentication(ctx, func() bool { return client.IsConnected() && client.IsLoggedIn() }, 20*time.Second) {

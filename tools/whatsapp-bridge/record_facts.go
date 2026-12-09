@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
@@ -38,7 +37,7 @@ type recordLookups struct {
 	ownLID    types.JID
 }
 
-func lookupsFromClient(ctx context.Context, client *whatsmeow.Client, extraLIDs lidLookup) recordLookups {
+func lookupsFromClient(ctx context.Context, client providerClient, extraLIDs lidLookup) recordLookups {
 	l := recordLookups{extraLIDs: extraLIDs}
 	if client == nil {
 		return l
@@ -49,13 +48,10 @@ func lookupsFromClient(ctx context.Context, client *whatsmeow.Client, extraLIDs 
 		}
 		return ""
 	}
-	if client.Store == nil {
-		return l
-	}
-	l.contacts = client.Store.Contacts
-	l.lids = client.Store.LIDs
-	l.ownPN = client.Store.GetJID().ToNonAD()
-	l.ownLID = client.Store.GetLID().ToNonAD()
+	l.contacts = client.Contacts()
+	l.lids = client.LIDs()
+	l.ownPN = client.OwnPN().ToNonAD()
+	l.ownLID = client.OwnLID().ToNonAD()
 	return l
 }
 

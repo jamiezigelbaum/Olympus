@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -37,6 +36,7 @@ type groupNameCache struct {
 	lookup     func(chat types.JID) (*types.GroupInfo, error)
 	listJoined func() ([]*types.GroupInfo, error)
 	now        func() time.Time
+	onWrite    func(string)
 }
 
 func newGroupNameCache(
@@ -117,7 +117,11 @@ func (c *groupNameCache) persistSnapshot(snapshot map[string]string, dir string)
 		return
 	}
 	payload = append(payload, '\n')
-	_ = writeFileAtomicPrivate(filepath.Join(dir, groupNamesFileName), payload)
+	var beforeRename func()
+	if c.onWrite != nil {
+		beforeRename = func() { c.onWrite("group_names") }
+	}
+	_ = writeFileAtomicInDir(dir, groupNamesFileName, payload, beforeRename)
 }
 
 func (c *groupNameCache) cloneNamesLocked() map[string]string {
@@ -230,10 +234,10 @@ func (c *groupNameCache) nameFor(chat types.JID) string {
 
 var (
 	clientGroupNamesMu sync.Mutex
-	clientGroupNames   = map[*whatsmeow.Client]*groupNameCache{}
+	clientGroupNames   = map[providerClient]*groupNameCache{}
 )
 
-func groupNamesFor(ctx context.Context, client *whatsmeow.Client, spoolDir string) *groupNameCache {
+func groupNamesFor(ctx context.Context, client providerClient, spoolDir string) *groupNameCache {
 	if client == nil {
 		return nil
 	}

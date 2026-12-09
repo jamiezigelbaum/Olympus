@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types"
 )
 
 const (
@@ -118,6 +119,7 @@ type mediaFloor struct {
 	space       func(dir string) (free uint64, total uint64, err error)
 	status      *captureStatus
 	onRoom      func()
+	onWrite     func(string)
 	mu          sync.Mutex
 	// A capture or a download met the floor since the volume last had room.
 	metFloor bool
@@ -235,7 +237,11 @@ func (q *mediaFloor) saveWaitingLocked(entries []waitingMediaEntry) {
 	if err != nil {
 		return
 	}
-	_ = writeFileAtomicPrivate(q.waitingPath, append(payload, '\n'))
+	var beforeRename func()
+	if q.onWrite != nil {
+		beforeRename = func() { q.onWrite("media_waiting") }
+	}
+	_ = writeFileAtomicInDir(filepath.Dir(q.waitingPath), filepath.Base(q.waitingPath), append(payload, '\n'), beforeRename)
 }
 
 // watch clears the status and fetches waiting media once the volume has room
@@ -294,6 +300,47 @@ func (store *audioMediaStore) forMediaType(mediaType string) *audioMediaStore {
 	return nil
 }
 
+func (store *audioMediaStore) entryAllowed(chatJID string) bool {
+	if store == nil || store.allow == nil {
+		return true
+	}
+	chat, err := types.ParseJID(chatJID)
+	if err != nil || chat.IsEmpty() {
+		return false
+	}
+	return store.allow(chat)
+}
+
+// pruneWaiting removes entries in media-waiting.json for chats outside the
+// scope in force at startup before any deferred download can run.
+func (store *audioMediaStore) pruneWaiting() {
+	if store == nil || store.floor == nil || store.allow == nil {
+		return
+	}
+	store.floor.mu.Lock()
+	entries := store.floor.loadWaitingLocked()
+	var kept []waitingMediaEntry
+	changed := false
+	for _, entry := range entries {
+		if store.entryAllowed(entry.ChatJID) {
+			kept = append(kept, entry)
+		} else {
+			changed = true
+		}
+	}
+	if changed {
+		store.floor.saveWaitingLocked(kept)
+		if len(kept) == 0 {
+			store.floor.metFloor = false
+		}
+	}
+	waiting := store.floor.metFloor
+	store.floor.mu.Unlock()
+	if changed && store.floor.status != nil {
+		store.floor.status.setMediaWaiting(waiting)
+	}
+}
+
 // drainWaiting fetches media from the helper's waiting list once disk room is
 // available, handing over a follow-up record for each completed file (same
 // message id, helper-relative path inside the hand-over, no keys).
@@ -304,6 +351,7 @@ func (store *audioMediaStore) drainWaiting(ctx context.Context, emit func(spoolR
 	store.floor.drainMu.Lock()
 	defer store.floor.drainMu.Unlock()
 
+	store.pruneWaiting()
 	if !store.floor.hasRoom(store.dir) {
 		store.floor.noteWaiting()
 		return
@@ -319,6 +367,9 @@ func (store *audioMediaStore) drainWaiting(ctx context.Context, emit func(spoolR
 		if ctx.Err() != nil {
 			remaining = append(remaining, entries[i:]...)
 			break
+		}
+		if !store.entryAllowed(entry.ChatJID) {
+			continue
 		}
 		target := store.forMediaType(entry.MediaType)
 		if target == nil || entry.MediaDirectPath == "" {

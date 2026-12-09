@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+const noFollowFlag = syscall.O_NOFOLLOW
+
 // Take the same flock as the pairing/capture spawner. Keep the inode after
 // release so a contender never locks a replacement file beside an existing lock.
 func holdBridgeSessionLock(stateDir string) (func(), error) {

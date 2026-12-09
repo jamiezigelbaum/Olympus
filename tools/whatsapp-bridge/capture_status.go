@@ -37,9 +37,10 @@ type captureStatusReceipt struct {
 }
 
 type captureStatus struct {
-	path string
-	now  func() time.Time
-	wake chan struct{}
+	path    string
+	now     func() time.Time
+	onWrite func(string)
+	wake    chan struct{}
 
 	mu               sync.Mutex
 	connected        bool
@@ -151,7 +152,11 @@ func (s *captureStatus) receipt() captureStatusReceipt {
 func (s *captureStatus) write() {
 	payload, err := json.Marshal(s.receipt())
 	if err == nil {
-		err = writeFileAtomicPrivate(s.path, append(payload, '\n'))
+		var beforeRename func()
+		if s.onWrite != nil {
+			beforeRename = func() { s.onWrite("capture_status") }
+		}
+		err = writeFileAtomicInDir(filepath.Dir(s.path), filepath.Base(s.path), append(payload, '\n'), beforeRename)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

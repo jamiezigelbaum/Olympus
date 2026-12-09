@@ -45,8 +45,8 @@ func TestListChatsRejectsUnpairedSessionWithoutConnecting(t *testing.T) {
 func TestListChatsDispatchDoesNotCaptureOrCreateSpool(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv(stateDirEnv, stateDir)
-	t.Setenv(nativeCaptureEnv, "true")
-	t.Setenv(instanceIDEnv, "invalid-but-irrelevant")
+	t.Setenv("OLYMPUS_WHATSAPP_NATIVE_CAPTURE", "true")
+	t.Setenv("OLYMPUS_NATIVE_SERVICE_INSTANCE_ID", "invalid-but-irrelevant")
 	// Seed an existing database: listing must never create a fresh linked-device store.
 	container, err := openSessionContainer(filepath.Join(stateDir, sessionDBName))
 	if err != nil {

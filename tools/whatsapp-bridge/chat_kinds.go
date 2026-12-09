@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 
-	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -104,14 +103,24 @@ func (c *communityCache) isCommunity(chat types.JID) (bool, error) {
 	return answer, nil
 }
 
+// scopeGate is the single predicate every road into the hand-over passes
+// (live messages, history sync, waiting media and recovered batch temps).
+type scopeGate func(chat types.JID) bool
+
+func newScopeGate(allowed map[string]struct{}, isCommunity communityLookup) scopeGate {
+	return func(chat types.JID) bool {
+		return captureAllowed(chat, allowed, isCommunity)
+	}
+}
+
 var (
 	clientCommunitiesMu sync.Mutex
-	clientCommunities   = map[*whatsmeow.Client]*communityCache{}
+	clientCommunities   = map[providerClient]*communityCache{}
 )
 
 // communityLookupFor is the cached lookup for one capture client, or nil
 // without a client (a nil lookup fails closed when it is needed).
-func communityLookupFor(ctx context.Context, client *whatsmeow.Client) communityLookup {
+func communityLookupFor(ctx context.Context, client providerClient) communityLookup {
 	if client == nil {
 		return nil
 	}

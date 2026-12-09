@@ -38,7 +38,7 @@ const (
 // stand in for the client.
 type historyMessageParser func(chat types.JID, msg *waHistorySync.HistorySyncMsg) (*events.Message, bool)
 
-func clientHistoryParser(client *whatsmeow.Client) historyMessageParser {
+func clientHistoryParser(client providerClient) historyMessageParser {
 	return func(chat types.JID, msg *waHistorySync.HistorySyncMsg) (*events.Message, bool) {
 		web := msg.GetMessage()
 		if web == nil {
@@ -91,7 +91,7 @@ func captureHistorySyncNamed(data *waHistorySync.HistorySync, allowed map[string
 	return spooled
 }
 
-func spoolHistorySync(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, data *waHistorySync.HistorySync) {
+func spoolHistorySync(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, data *waHistorySync.HistorySync) {
 	var onGroupName func(types.JID, string)
 	if writer != nil {
 		if cache := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)); cache != nil {
@@ -121,6 +121,10 @@ func historySyncNotificationOf(evt *events.Message) *waE2E.HistorySyncNotificati
 // keepHistorySyncNotification writes one notification to the private state
 // dir (0700, like the session store, which holds the same kind of keys).
 func keepHistorySyncNotification(stateDir, messageID string, notif *waE2E.HistorySyncNotification) error {
+	return keepHistorySyncNotificationWith(stateDir, messageID, notif, nil)
+}
+
+func keepHistorySyncNotificationWith(stateDir, messageID string, notif *waE2E.HistorySyncNotification, onWrite func(string)) error {
 	dir := filepath.Join(stateDir, historyPendingDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -130,11 +134,11 @@ func keepHistorySyncNotification(stateDir, messageID string, notif *waE2E.Histor
 		return err
 	}
 	name := safeHistoryFileName(messageID)
-	tmp := filepath.Join(dir, "."+name+".tmp")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
+	var beforeRename func()
+	if onWrite != nil {
+		beforeRename = func() { onWrite("history_staging") }
 	}
-	return os.Rename(tmp, filepath.Join(dir, name))
+	return writeFileAtomicInDir(dir, name, data, beforeRename)
 }
 
 func safeHistoryFileName(messageID string) string {
@@ -186,7 +190,7 @@ func readKeptHistoryNotifications(stateDir string, now time.Time) []keptHistoryN
 // drainKeptHistory reads what the pair-only run kept. A blob that downloads is
 // spooled and deleted from the server; one that fails is retried at the next
 // start until it is a week old.
-func drainKeptHistory(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, stateDir string) {
+func drainKeptHistory(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, stateDir string) {
 	drainKeptHistoryWith(
 		ctx,
 		stateDir,
@@ -237,21 +241,24 @@ func drainKeptHistoryWith(
 // enqueueWait spools a history line without dropping it: history arrives in
 // its own goroutine, never on the live event loop, so it may wait for room.
 func (w *spoolWriter) enqueueWait(rec spoolRecord) {
+	if !w.allowRecord(rec) {
+		return
+	}
 	w.records <- rec
 }
 
 // keepHistoryForCapture makes a short-lived connection (pairing, listing
 // chats) keep history-sync notifications instead of downloading and deleting
 // their blobs, which would lose that history before capture runs.
-func keepHistoryForCapture(client *whatsmeow.Client, stateDir string) {
-	client.ManualHistorySyncDownload = true
+func keepHistoryForCapture(client providerClient, stateDir string, onWrite func(string)) {
+	client.SetManualHistorySyncDownload(true)
 	client.AddEventHandler(func(raw any) {
 		evt, ok := raw.(*events.Message)
 		if !ok {
 			return
 		}
 		if notif := historySyncNotificationOf(evt); notif != nil {
-			if err := keepHistorySyncNotification(stateDir, string(evt.Info.ID), notif); err != nil {
+			if err := keepHistorySyncNotificationWith(stateDir, string(evt.Info.ID), notif, onWrite); err != nil {
 				log.Printf("olympus-whatsapp-bridge: could not keep a history sync for capture (%v)", err)
 			}
 		}

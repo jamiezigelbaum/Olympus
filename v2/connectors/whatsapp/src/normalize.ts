@@ -128,7 +128,11 @@ export type NormCtx = {
   gn: Map<string, string>;
   selfJid: string;
   selfLid: string;
-  nowMs: () => number;
+};
+
+const parseMs = (v: unknown) => {
+  const n = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : Number.NaN;
+  return Number.isFinite(n) ? n : null;
 };
 
 export function normalizeEvents(events: readonly RawBridgeEvent[], c: NormCtx) {
@@ -159,9 +163,8 @@ export function normalizeEvents(events: readonly RawBridgeEvent[], c: NormCtx) {
     const rawT = verbatimTitle(evt['chat_name']);
     if (isGrp(chat) && rawT !== undefined) c.gn.set(chat, rawT);
     const { sender, names, unmappedLid } = buildSender(evt, sJids, c.selfJid, c.selfLid);
-    const ts = evt['timestamp'];
-    const ms = typeof ts === 'number' ? ts : typeof ts === 'string' ? Date.parse(ts) : NaN;
-    const at = Number.isFinite(ms) ? ms : null;
+    const at = parseMs(evt['timestamp']);
+    const savedAt = parseMs(evt['saved_at']) ?? at ?? 0;
     const ed = nonEmpty(evt['edited_target_id']);
     const mt = typeof evt['media_type'] === 'string' ? evt['media_type'] : '';
     const mk0 = String(evt['message_kind']);
@@ -225,7 +228,7 @@ export function normalizeEvents(events: readonly RawBridgeEvent[], c: NormCtx) {
       sender,
       body_text: body,
       authored_at: at,
-      saved_at: c.nowMs(),
+      saved_at: savedAt,
       status: del ? 'deleted' : 'live',
       metadata,
       ...repO,

@@ -151,7 +151,7 @@ func TestEveryCapturePathDrainsKeptHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, starter := range []string{"func startManualPairing(", "func startNativeCapture("} {
+	for _, starter := range []string{"func startCapture("} {
 		body := string(src)
 		start := strings.Index(body, starter)
 		if start < 0 {

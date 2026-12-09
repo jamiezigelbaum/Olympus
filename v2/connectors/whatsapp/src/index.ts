@@ -222,7 +222,6 @@ export function createWhatsAppConnector(): M.Connector {
         gn,
         selfJid,
         selfLid,
-        nowMs: ctx.nowMs,
       };
       let [total, skipped] = [0, 0];
 
