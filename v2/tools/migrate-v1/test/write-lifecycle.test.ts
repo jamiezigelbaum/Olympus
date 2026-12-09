@@ -27,29 +27,47 @@ function child(p: ReturnType<typeof paths>, mode: 'run' | 'kill' | 'hold') {
   const signals: Record<string, boolean>[] = [];
   let receive: (() => void) | undefined;
   const entry = fileURLToPath(new URL('./write-process-fixture.ts', import.meta.url));
-  const proc = Bun.spawn(
-    [
-      process.execPath,
-      entry,
-      mode,
-      JSON.stringify({
-        ...p,
-        limits: DEFAULT_LIMITS,
+  const personIds = new Set<string>();
+  const helpers = new URL('./write-door-fixtures.ts', import.meta.url).href;
+  const instrumentedRun = `
+    import { migrate, watchStore } from ${JSON.stringify(helpers)};
+    const { kill, p } = JSON.parse(process.argv.at(-1));
+    const result = await migrate(p, {
+      openStore: watchStore(() => {}, async (method, _args, receipt) => {
+        if (method === 'upsertPerson' || method === 'ensureOwnerPerson') {
+          process.send({ personId: receipt.id });
+        }
+        if (method === 'upsertIdentity') process.send({ personId: receipt.person_id });
+        if (kill && method === 'importSettledItem') {
+          process.send({ committed: true });
+          await new Promise(() => {});
+        }
       }),
-    ],
-    {
-      stdout: 'pipe',
-      stderr: 'pipe',
-      ipc(message) {
-        signals.push(message as Record<string, boolean>);
-        receive?.();
-      },
+    });
+    console.log(JSON.stringify(result));
+    process.exitCode = result.exitCode;
+  `;
+  const args =
+    mode === 'hold'
+      ? [entry, mode, JSON.stringify({ ...p, limits: DEFAULT_LIMITS })]
+      : ['--eval', instrumentedRun, JSON.stringify({ p, kill: mode === 'kill' })];
+  // Bun is pinned by testkit. This TS project uses Node types.
+  // @ts-ignore Bun runtime API
+  const proc = Bun.spawn([process.execPath, ...args], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    ipc(message: unknown) {
+      const row = message as { personId?: string };
+      if (row.personId) personIds.add(row.personId);
+      else signals.push(message as Record<string, boolean>);
+      receive?.();
     },
-  );
+  });
   const stdout = new Response(proc.stdout).text();
   const stderr = new Response(proc.stderr).text();
   return {
     proc,
+    personIds,
     async signal(key: string) {
       await Promise.race([
         new Promise<void>((resolve) => {
@@ -179,15 +197,20 @@ for (const scale of ['small', 'full'] as const) {
       await archive(p.root, scale);
       const sourceBefore = fileHashes(p.root);
       assert.ok(Object.keys(sourceBefore).length > 0);
-      assert.equal((await child(p, 'run').result()).status, 0);
+      const initial = child(p, 'run');
+      assert.equal((await initial.result()).status, 0);
       assert.deepEqual(fileHashes(p.root), sourceBefore);
-      const first = await snapshotDigest(p);
+      const first = await snapshotDigest(p, initial.personIds);
       assert.ok(first.items > 0);
-      const replay = await child(p, 'run').result();
+      const replayJob = child(p, 'run');
+      const replay = await replayJob.result();
       assert.equal(replay.status, 0);
       assert.equal(replay.report.writes, 0);
       assert.ok(replay.report.codes.includes('no_changes'));
-      assert.deepEqual(await snapshotDigest(p), first);
+      assert.deepEqual(
+        await snapshotDigest(p, new Set([...initial.personIds, ...replayJob.personIds])),
+        first,
+      );
       assert.deepEqual(fileHashes(p.root), sourceBefore);
 
       const interrupted = paths(join(dir, 'interrupted'), p.root);
@@ -199,12 +222,16 @@ for (const scale of ['small', 'full'] as const) {
         await job.proc.exited;
       }
       assert.equal(job.proc.signalCode, 'SIGKILL');
-      const partial = await snapshotDigest(interrupted);
+      const partial = await snapshotDigest(interrupted, job.personIds);
       assert.ok(partial.items > 0, 'kill occurred after a commit');
       assert.ok(partial.items < first.items, 'kill was partial');
       assert.deepEqual(fileHashes(p.root), sourceBefore);
-      assert.equal((await child(interrupted, 'run').result()).status, 0);
-      assert.deepEqual(await snapshotDigest(interrupted), first);
+      const resumed = child(interrupted, 'run');
+      assert.equal((await resumed.result()).status, 0);
+      assert.deepEqual(
+        await snapshotDigest(interrupted, new Set([...job.personIds, ...resumed.personIds])),
+        first,
+      );
       assert.deepEqual(fileHashes(p.root), sourceBefore);
     }));
 }

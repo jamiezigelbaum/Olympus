@@ -13,6 +13,7 @@ import { embedSpaceId, parseModelsYaml } from '../../../packages/models/src/regi
 import { encodeFloat32Vector } from '../../../proving-ground/archive/util.ts';
 import { writeV1Ledger, writeV1Store } from '../../../proving-ground/archive/v1-writer.ts';
 import { test, withTempDir } from '../../../testkit.ts';
+import { runMigrationCli } from './write-cli-run.ts';
 import { BODY, TIMESTAMP, ledgerRow, storeRows, storeStem } from './reader-door-fixtures.ts';
 import {
   migrationDoor,
@@ -307,3 +308,55 @@ for (const policy of ['shipped', 'checksum', 'space'] as const) {
       }
     }));
 }
+
+test('The CLI emits per-item rows and counts only vectors present at the destination', () =>
+  withTempDir('l14-cli-vector-parity-', async (dir) => {
+    const p = paths(dir);
+    const fixtures = vectorArchive(p.root);
+    const yaml = readFileSync(
+      new URL('../../../packages/models/models.yaml', import.meta.url),
+      'utf8',
+    );
+    const changed = yaml.replace(weights, 'a'.repeat(weights.length));
+    assert.notEqual(changed, yaml);
+    const shippedModelsFile = join(dir, 'different-weights.yaml');
+    writeFileSync(shippedModelsFile, changed);
+    await successful(p, { shippedModelsFile });
+
+    const inspected = await withEvidenceStore(p.dataDir, async (store) => {
+      const items = await readItems(store);
+      return inspectImportedItems(
+        store,
+        items.map(({ account_id, source, part, external_id }) => ({
+          account_id,
+          source,
+          part,
+          external_id,
+        })),
+      );
+    });
+    assert.equal(inspected.length, fixtures.length);
+    assert.ok(inspected.every((row) => row !== null && !row.holds.vectors));
+
+    const { status, stdout, stderr } = await runMigrationCli(p, '--verify-only');
+    assert.equal(status, 0, stderr || stdout);
+    const lines = stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const report = lines.find((line) => line.counts);
+    assert.ok(report, stdout);
+    const rows = report.rows ?? lines.filter((line) => 'v1Id' in line);
+    assert.deepEqual(
+      {
+        subjects: rows.map((row: { v1Id: string }) => row.v1Id).sort(),
+        carried: report.counts.carriedVectors,
+        owed: report.counts.owedVectors,
+      },
+      {
+        subjects: fixtures.map(({ id }) => id).sort(),
+        carried: 0,
+        owed: fixtures.length,
+      },
+    );
+  }));

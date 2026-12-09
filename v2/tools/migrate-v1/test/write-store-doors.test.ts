@@ -2,11 +2,18 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  DEFAULT_LIMITS,
+  LEVEL_PRIVATE,
+  LEVEL_SECURE,
   type ImportSettledItemInput,
   type IdentityKey,
   LEVEL_SECRET,
   type UpsertItemResult,
 } from '@olympus/memory-core';
+import { createScriptedSecretScreen } from '@olympus/memory-core/conformance/store';
+import { openStore } from '@olympus/memory-core/store';
+import { V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
+import { plantSettingsCopy } from './settings-writer-fixtures.ts';
 import { accountOriginalPath } from '../../../packages/memory-core/src/account-files.ts';
 import { test, withTempDir } from '../../../testkit.ts';
 import { writeFiles, setFolderMode } from './file-state-fixtures.ts';
@@ -264,4 +271,57 @@ test('Extract errors stop as closed codes, Secret metadata and hashes are stripp
     const outputs = JSON.stringify({ data, ended, result, captured });
     assert.ok(!outputs.includes(rawError));
     assert.ok(!outputs.includes(secret));
+  }));
+
+test('The Store enforces a migrated owner rule on an item written after the move', () =>
+  withTempDir('l14-owner-enforcement-', async (dir) => {
+    const p = paths(dir);
+    const folderKey = '/Protected';
+    plantSettingsCopy(p.root, 'tier-rules.json', {
+      rules: [
+        {
+          id: 'keep-protected-secure',
+          strength: 'force',
+          tier: V1_TIERS.mid,
+          match: { folderKey },
+        },
+      ],
+    });
+    writeFiles({ ...p, v2DataDir: p.dataDir }, [
+      { id: 'older-item', folder: folderKey, body: 'Synthetic document from before migration' },
+    ]);
+    await successful(p);
+    const store = await openStore(p.dataDir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createScriptedSecretScreen(),
+    });
+    try {
+      const folders = (
+        await store.listFolders(evidenceScope, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT })
+      ).folders;
+      const folder = folders.find(({ name }) => name === folderKey);
+      assert.ok(folder);
+      const account = await store.getAccount(folder.account_id);
+      assert.ok(account);
+      const receipt = await store.importSettledItem({
+        account_id: account.id,
+        source: account.source,
+        part: account.part,
+        external_id: 'new-item-covered-by-the-restored-rule',
+        folder_ids: [folder.folder_id],
+        media_kind: 'text',
+        body_text: 'Synthetic document written after migration',
+        settled_tier: LEVEL_PRIVATE,
+        settled_tier_source: 'judge',
+        saved_at: 1,
+      });
+      const row = await store.getItem(evidenceScope, receipt.item_id);
+      assert.ok(row);
+      assert.ok(
+        row.tier >= LEVEL_SECURE,
+        `restored folder rule let a new item land at ${row.tier}`,
+      );
+    } finally {
+      await store.close();
+    }
   }));

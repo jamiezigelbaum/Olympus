@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
-import { DEFAULT_LIMITS, LEVEL_PRIVATE, LEVEL_SECRET } from '@olympus/memory-core';
+import {
+  DEFAULT_LIMITS,
+  LEVEL_PRIVATE,
+  LEVEL_SECRET,
+  type ImportedItemKey,
+} from '@olympus/memory-core';
 import { openStore } from '@olympus/memory-core/store';
+import { writeFiles } from './file-state-fixtures.ts';
 import { test, withTempDir } from '../../../testkit.ts';
 import {
   archive,
@@ -100,8 +106,13 @@ for (const scale of ['small', 'full'] as const) {
       assert.equal(result.counts.rejudge, old.filter((item) => item.rejudge).length);
       assert.ok(result.counts.transcripts > 0);
       assert.ok(result.counts.ocr > 0);
-      assert.ok(result.counts.carriedVectors > 0);
-      assert.ok(result.counts.owedVectors > 0);
+      if (scale === 'small') {
+        assert.equal(result.counts.carriedVectors, 2359);
+        assert.equal(result.counts.owedVectors, 0);
+      } else {
+        assert.ok(result.counts.carriedVectors > 0);
+        assert.ok(result.counts.owedVectors > 0);
+      }
     }));
 }
 
@@ -117,7 +128,13 @@ for (const [fault, flag, code] of [
     withTempDir('l14-parity-fault-', async (dir) => {
       migrationDoor();
       const p = paths(dir);
-      await archive(p.root);
+      if (fault === 'secret_vector') {
+        writeFiles({ ...p, v2DataDir: p.dataDir }, [
+          { id: 'secret-vector', secret: true, body: 'Synthetic ended document' },
+        ]);
+      } else {
+        await archive(p.root);
+      }
       const old = [...oracle(p).batches()].find((batch) =>
         batch.settlements.some(({ v1_parity }) => {
           const floor = v1_parity.min_expected_level;
@@ -198,18 +215,38 @@ for (const [fault, flag, code] of [
       const result = await migrate(p, {
         verifyOnly: true,
         onParityRow: (row) => after.push(row),
-        openStore: watchStore((method, args) => {
-          if (String(method) === 'inspectImportedItems') {
-            const [keys] = args as readonly [readonly unknown[]];
-            assert.ok(keys.length <= DEFAULT_LIMITS.STORE_PAGE_ROWS);
-            inspected += keys.length;
-          } else {
-            assert.ok(
-              ['close', 'getAccount', 'listAccounts'].includes(method),
-              `verifyOnly used an unexpected Store method: ${method}`,
-            );
-          }
-        }),
+        openStore: async (...openArgs) => {
+          const observed = await watchStore((method, args) => {
+            if (String(method) === 'inspectImportedItems') {
+              const [keys] = args as readonly [readonly unknown[]];
+              assert.ok(keys.length <= DEFAULT_LIMITS.STORE_PAGE_ROWS);
+              inspected += keys.length;
+            } else {
+              assert.ok(
+                ['close', 'getAccount', 'listAccounts'].includes(method),
+                `verifyOnly used an unexpected Store method: ${method}`,
+              );
+            }
+          })(...openArgs);
+          if (flag !== 'vectors') return observed;
+          // The shared broken-row fixture stores a vector on a piece. The raw Store
+          // assertion above proves both are present. Isolate the parity check's vector
+          // input so a separate piece violation cannot make this case pass.
+          return {
+            ...observed,
+            async inspectImportedItems(keys: readonly ImportedItemKey[]) {
+              const rows = await observed.inspectImportedItems(keys);
+              return rows.map((row, i) =>
+                row &&
+                keys[i]?.external_id === external_id &&
+                keys[i]?.source === source &&
+                keys[i]?.part === part
+                  ? { ...row, holds: { ...row.holds, pieces: false } }
+                  : row,
+              );
+            },
+          };
+        },
       });
       assert.ok(inspected > 0, 'verifyOnly used Store.inspectImportedItems');
       assert.notEqual(result.exitCode, 0);

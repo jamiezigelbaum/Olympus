@@ -11,7 +11,6 @@ import { openStore } from '@olympus/memory-core/store';
 import type { ImportedItemInspection, ImportedItemKey } from '@olympus/memory-core';
 import { createScriptedSecretScreen } from '@olympus/memory-core/conformance/store';
 import { allOwnerRules } from '../../../packages/memory-core/conformance/owner-rules-pages.ts';
-import { collectPeople } from './reader-page-counter.ts';
 import { oracle, type paths } from './write-door-fixtures.ts';
 
 export const evidenceScope = createElevatedReadScope({
@@ -59,8 +58,17 @@ export async function readChunks(store: Store, items: Awaited<ReturnType<typeof 
   return (
     await Promise.all(
       items.map(async (item) => {
-        const chunks = await store.getChunksForItem(evidenceScope, item.id, { limit });
-        assert.ok(chunks.length < limit, 'use explicit windows for a fixture with many pieces');
+        const chunks = [];
+        let from_char = 0;
+        for (;;) {
+          const page = await store.getChunksForItem(evidenceScope, item.id, { limit, from_char });
+          chunks.push(...page);
+          if (page.length < limit) break;
+          // The v1 reader emits consecutive, non-overlapping character ranges.
+          const next = page.at(-1)!.end_char;
+          assert.ok(next > from_char, 'chunk inspection must advance');
+          from_char = next;
+        }
         return chunks;
       }),
     )
@@ -126,7 +134,7 @@ export async function archiveKeys(store: Store, p: ReturnType<typeof paths>) {
   return keys;
 }
 
-export function snapshotDigest(p: ReturnType<typeof paths>) {
+export function snapshotDigest(p: ReturnType<typeof paths>, personIds: ReadonlySet<string>) {
   return withEvidenceStore(p.dataDir, async (store) => {
     const sha = createHash('sha256');
     function hashRows(label: string, rows: Iterable<unknown>) {
@@ -209,42 +217,22 @@ export function snapshotDigest(p: ReturnType<typeof paths>) {
         .sort(),
     );
 
-    const people = collectPeople(oracle(p));
-    const evidence = new Map<string, unknown>();
-    for (const query of new Set([
-      ...people.persons.map(({ displayName }) => displayName),
-      ...people.identities.flatMap(({ senderId, senderLabel, keys, names }) => [
-        senderId,
-        senderLabel,
-        ...keys,
-        ...names,
-      ]),
-    ])) {
-      if (!query) continue;
-      const matches = await store.findPeopleByQuery(query, DEFAULT_LIMITS.LIST_MAX_LIMIT);
-      assert.ok(matches.length < DEFAULT_LIMITS.LIST_MAX_LIMIT, 'fixture people search was capped');
-      for (const { id } of matches) {
-        if (evidence.has(id)) continue;
-        const row = await store.getPersonWithIdentities(id);
-        assert.ok(row, id);
-        const { display_name, is_owner, is_exchanged } = row.person;
-        evidence.set(id, [
-          id,
-          display_name,
-          is_owner,
-          is_exchanged,
-          row.identities
-            .map(({ person_id, kind, value_norm, source }) =>
-              JSON.stringify([person_id, kind, value_norm, source]),
-            )
-            .sort(),
-        ]);
+    // The test process records every successful person-creation door, including
+    // sender-only people and the owner. Read each resulting row and all its identities
+    // by key. A joined-away id legitimately has no remaining row.
+    const people = [];
+    const identities = [];
+    for (const id of [...personIds].sort()) {
+      const row = await store.getPersonWithIdentities(id);
+      if (!row) continue;
+      const { display_name, is_owner, is_exchanged } = row.person;
+      people.push([id, display_name, is_owner, is_exchanged]);
+      for (const { person_id, kind, value_norm, source } of row.identities) {
+        identities.push(JSON.stringify([person_id, kind, value_norm, source]));
       }
     }
-    hashRows(
-      'people and identities',
-      [...evidence.values()].map((row) => JSON.stringify(row)).sort(),
-    );
+    hashRows('people', people);
+    hashRows('identities', identities.sort());
     return { items: imported.length, digest: sha.digest('hex') };
   });
 }
