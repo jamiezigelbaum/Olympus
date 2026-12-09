@@ -5,7 +5,9 @@
 // Provider-shaped fixtures are assembled at run time so this file holds no literal
 // that a secret scanner would mistake for a real token.
 
-import { describe, expect, test } from '../../../testkit.ts';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join as joinPath } from 'node:path';
+import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { SECRET_PATTERNS, defaultSecretScreen, hasSecretPatternHit } from '../src/secrets/index.ts';
 
 const join = (...parts: string[]): string => parts.join('');
@@ -541,5 +543,132 @@ describe('v1 carried regression suite: adversarial inputs stay linear', () => {
       const elapsedMs = performance.now() - started;
       expect([name, elapsedMs < 2000]).toEqual([name, true]);
     }
+  });
+});
+
+// Previous floor and cross-product from v1-archive:test/content-policy-secrets.test.ts.
+const OLD_FLOOR: RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{20,}\b/g,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/g,
+  /\b(api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|password)\b\s*[:=]\s*['"]?[^'"\s]{12,}/gi,
+];
+
+function oldFloorFlags(text: string): boolean {
+  return OLD_FLOOR.some((pattern) => {
+    pattern.lastIndex = 0;
+    return pattern.test(text);
+  });
+}
+
+test('v1 assignment shape x separator x value stays Secret except for named differences', async () => {
+  const keywords = [
+    'api key',
+    'api_key',
+    'api-key',
+    'apikey',
+    'API_KEY',
+    'Api Key',
+    'access token',
+    'access_token',
+    'access-token',
+    'accesstoken',
+    'ACCESS_TOKEN',
+    'refresh token',
+    'refresh_token',
+    'refreshtoken',
+    'client secret',
+    'client_secret',
+    'clientsecret',
+    'CLIENT_SECRET',
+    'password',
+    'Password',
+    'PASSWORD',
+  ];
+  const separators = [': ', ':', '=', ' = ', ' : ', '= "', ": '", ':\n  ', '=\t', '="'];
+  const values = [
+    '@Moonlight927!',
+    'correct.horse.battery.staple',
+    'user.passwordValue',
+    '********************',
+    'xxxxxxxxxxxxxxxx',
+    '${SOME_VARIABLE_X}',
+    '<your-token-here>',
+    'process.env.DB_PASSWORD_VALUE',
+    'https://auth.example.com/x',
+    '/run/secrets/db_password',
+    'YOUR_API_KEY_HERE',
+    'changeme-changeme',
+    'getPasswordFromVault(request)',
+    'authentication-provider',
+    'abcdefghijkl',
+    '12345678901234',
+    '%(password_value)s',
+    'Optional[str]',
+    'password_confirmation',
+    'null,null,null,null',
+    '$HOME/.secret/pw',
+    '(hidden-by-admin)',
+    '{{secrets.PW_VALUE}}',
+    'example_api_key_value',
+    '....................',
+  ];
+
+  // Named difference (d): without the unfiltered assignment rule, these values
+  // stay clear under every key/separator combination in the carried matrix.
+  const legacyOnlyValues = new Set([
+    'user.passwordValue',
+    '********************',
+    'xxxxxxxxxxxxxxxx',
+    '${SOME_VARIABLE_X}',
+    '<your-token-here>',
+    'process.env.DB_PASSWORD_VALUE',
+    'https://auth.example.com/x',
+    '/run/secrets/db_password',
+    'YOUR_API_KEY_HERE',
+    'changeme-changeme',
+    'getPasswordFromVault(request)',
+    '%(password_value)s',
+    'Optional[str]',
+    'password_confirmation',
+    '$HOME/.secret/pw',
+    '{{secrets.PW_VALUE}}',
+    'example_api_key_value',
+    '....................',
+  ]);
+
+  // Named difference (d) also exposes v1's existing quoted-value parsing:
+  // these values depended on the unfiltered rule only under an unclosed quote.
+  const openQuotes = new Set(['= "', ": '", '="']);
+  const legacyOnlyWhenUnclosed = new Set([
+    '@Moonlight927!',
+    'correct.horse.battery.staple',
+    'authentication-provider',
+    'abcdefghijkl',
+    '12345678901234',
+    'null,null,null,null',
+    '(hidden-by-admin)',
+  ]);
+
+  await withTempDir('l2-v1-assignments-', async (dir) => {
+    const cases: { text: string; expected: boolean }[] = [];
+    for (const keyword of keywords) {
+      for (const separator of separators) {
+        for (const value of values) {
+          const text = `${keyword}${separator}${value}`;
+          if (!oldFloorFlags(text)) continue;
+          const legacyOnly =
+            legacyOnlyValues.has(value) ||
+            (openQuotes.has(separator) && legacyOnlyWhenUnclosed.has(value));
+          cases.push({ text, expected: !legacyOnly });
+        }
+      }
+    }
+    const path = joinPath(dir, 'assignments.json');
+    await writeFile(path, JSON.stringify(cases));
+    const recorded: typeof cases = JSON.parse(await readFile(path, 'utf8'));
+    const mismatches = recorded.filter(({ text, expected }) => screenFlags(text) !== expected);
+    expect(mismatches).toEqual([]);
   });
 });
