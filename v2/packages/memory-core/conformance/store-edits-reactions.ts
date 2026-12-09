@@ -11,21 +11,13 @@ import {
   createElevatedReadScope,
   createPrivateReadScope,
 } from '../src/types.ts';
-import {
-  SCRIPTED_SECRET_CANARY,
-  type StoreFactory,
-  type StoreFactoryOptions,
-} from './store.ts';
+import { SCRIPTED_SECRET_CANARY, type StoreFactory, type StoreFactoryOptions } from './store.ts';
 
 export interface StoreEditsHelpers {
   readonly makeStore: StoreFactory;
   readonly makeOptions: () => StoreFactoryOptions;
   readonly seedAccount: (store: Store) => Promise<string>;
-  readonly settlePrivateViaJudge: (
-    store: Store,
-    itemId: string,
-    bodyHash: string,
-  ) => Promise<void>;
+  readonly settlePrivateViaJudge: (store: Store, itemId: string, bodyHash: string) => Promise<void>;
   readonly makeChunk: (text: string, hash: string) => UpsertChunkInput;
 }
 
@@ -284,55 +276,52 @@ export function registerStoreEditsConformance(helpers: StoreEditsHelpers): void 
     },
   );
 
-  test(
-    'A7: edit of an unknown external_id is stored as a message (edit is never a stored kind)',
-    async () => {
-      await withTempDir('olympus-store-a7-edit-unknown-', async (dir) => {
-        const store = await helpers.makeStore(dir, helpers.makeOptions());
-        try {
-          const accountId = await helpers.seedAccount(store);
-          const elevatedScope = createElevatedReadScope({
-            maxLevel: LEVEL_SECURE,
-            callerId: 'conformance-a7-unknown-edit',
-            reason: 'verify edit for unknown id stores as message',
-          });
+  test('A7: edit of an unknown external_id is stored as a message (edit is never a stored kind)', async () => {
+    await withTempDir('olympus-store-a7-edit-unknown-', async (dir) => {
+      const store = await helpers.makeStore(dir, helpers.makeOptions());
+      try {
+        const accountId = await helpers.seedAccount(store);
+        const elevatedScope = createElevatedReadScope({
+          maxLevel: LEVEL_SECURE,
+          callerId: 'conformance-a7-unknown-edit',
+          reason: 'verify edit for unknown id stores as message',
+        });
 
-          const token = 'UNKNOWN_TARGET_EDIT_TOKEN_5541';
-          const body = `Edited text arriving before original ${token}`;
-          const res = await store.upsertItem({
-            account_id: accountId,
-            source: 'synthetic-source',
-            part: 'default',
-            external_id: 'msg-a7-never-seen-before',
-            media_kind: 'text',
-            message_kind: 'edit',
-            body_text: body,
-            body_hash: 'hash-a7-unknown-edit',
-            saved_at: Date.UTC(2026, 2, 3, 8, 0),
-            extract_status: 'ready',
-            chunks: [helpers.makeChunk(body, 'ch-a7-unknown-edit')],
-          });
+        const token = 'UNKNOWN_TARGET_EDIT_TOKEN_5541';
+        const body = `Edited text arriving before original ${token}`;
+        const res = await store.upsertItem({
+          account_id: accountId,
+          source: 'synthetic-source',
+          part: 'default',
+          external_id: 'msg-a7-never-seen-before',
+          media_kind: 'text',
+          message_kind: 'edit',
+          body_text: body,
+          body_hash: 'hash-a7-unknown-edit',
+          saved_at: Date.UTC(2026, 2, 3, 8, 0),
+          extract_status: 'ready',
+          chunks: [helpers.makeChunk(body, 'ch-a7-unknown-edit')],
+        });
 
-          expect(res.created).toBe(true);
-          expect(res.tier).toBe(LEVEL_SECURE);
-          expect(res.tier_source).toBe('pending');
+        expect(res.created).toBe(true);
+        expect(res.tier).toBe(LEVEL_SECURE);
+        expect(res.tier_source).toBe('pending');
 
-          const stored = await store.getItem(elevatedScope, res.item_id);
-          expect(stored).not.toBeNull();
-          expect(stored?.message_kind).toBe('message');
-          expect(stored?.body_text).toBe(body);
+        const stored = await store.getItem(elevatedScope, res.item_id);
+        expect(stored).not.toBeNull();
+        expect(stored?.message_kind).toBe('message');
+        expect(stored?.body_text).toBe(body);
 
-          const hits = await store.searchFts(elevatedScope, {
-            query: token,
-            limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
-          });
-          expect(hits.hits.some((h) => h.item_id === res.item_id)).toBe(true);
-        } finally {
-          await store.close();
-        }
-      });
-    },
-  );
+        const hits = await store.searchFts(elevatedScope, {
+          query: token,
+          limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
+        });
+        expect(hits.hits.some((h) => h.item_id === res.item_id)).toBe(true);
+      } finally {
+        await store.close();
+      }
+    });
+  });
 
   test(
     'A7: reaction naming an unknown or known target via reply_to_external_ids is written, ' +

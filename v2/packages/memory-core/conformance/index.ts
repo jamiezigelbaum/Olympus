@@ -1,11 +1,12 @@
 export {
   SCRIPTED_SECRET_CANARY,
+  assertStoreModuleExports,
+  collectStoreModuleExportIssues,
   createScriptedSecretScreen,
   runStoreConformance,
+  runStoreExportsConformance,
 } from './store.ts';
 export type {
-  ScopedVectorSearch,
-  StoreConformanceOptions,
   StoreFactory,
   StoreFactoryOptions,
 } from './store.ts';

@@ -271,13 +271,12 @@ export interface CustomSessionContext extends ConnectorContext {
 
 // --- Custom-session sign-in lifecycle (ONLY for `auth.kind === 'custom_session'`, freeze review B.4) ---
 
-export type AuthBeginResult =
-  | {
-      readonly kind: 'qr' | 'code' | 'instructions';
-      readonly prompt: string;
-      readonly data?: string;
-      readonly sessionId: string;
-    };
+export type AuthBeginResult = {
+  readonly kind: 'qr' | 'code' | 'instructions';
+  readonly prompt: string;
+  readonly data?: string;
+  readonly sessionId: string;
+};
 
 export interface AuthCompleteInput {
   readonly code?: string;
