@@ -1,3 +1,4 @@
+// Class doors: Gate.manage (rule paging), Gate.read (delivery notice), Gate.read and Gate.answer (caps).
 import { expect, test } from '../../../../../testkit.ts';
 import { LEVEL_SECURE, type Store, type Verbs } from '../../../../memory-core/src/index.ts';
 import type { GateEngineDeps, SecureSendMode } from '../../../src/contracts.ts';
@@ -13,27 +14,18 @@ import {
   type Fixture,
 } from './fixture.ts';
 
-// These are engine-facing observations. The round-four status projection does not exist yet.
-interface GateStatus {
-  readonly approval_index_entries: number;
-  readonly pending_deliveries: number;
-  readonly failed_deliveries: number;
-  readonly raw_turn_buckets: number;
-  readonly answer_turn_buckets: number;
-}
-
-type StatusBundle = GateBundle & { status?: () => GateStatus };
-
 const sampleCount = limits.STORE_PAGE_ROWS + 1;
 
 async function withObservedGate(
   run: (
     fixture: Fixture,
-    open: (mode?: SecureSendMode, store?: Store) => StatusBundle,
+    open: (mode?: SecureSendMode, store?: Store) => GateBundle,
     advance: (ms: number) => void,
+    wrapRead: (wrap: (read: Verbs['read']) => Verbs['read']) => void,
   ) => Promise<void>,
 ) {
   let now = 1;
+  let readOverride: Verbs['read'] | undefined;
   let realVerbs: Verbs | undefined;
   await withGate(
     {
@@ -44,9 +36,9 @@ async function withObservedGate(
       },
     },
     async (fixture) => {
-      const open = (mode: SecureSendMode = 'send_it', store = fixture.store): StatusBundle => {
+      const open = (mode: SecureSendMode = 'send_it', store = fixture.store): GateBundle => {
         const deps: GateEngineDeps = {
-          verbs: required(realVerbs),
+          verbs: { ...required(realVerbs), read: readOverride ?? required(realVerbs).read },
           policy: {
             get: () => ({
               version: 1,
@@ -67,40 +59,74 @@ async function withObservedGate(
         };
         return createGateBundle({ ...deps, store, dataDir: fixture.dataDir });
       };
-      await run(fixture, open, (ms) => {
-        now += ms;
-      });
+      await run(
+        fixture,
+        open,
+        (ms) => {
+          now += ms;
+        },
+        (wrap) => {
+          readOverride = wrap(required(realVerbs).read);
+        },
+      );
     },
   );
 }
 
-test('must-hold: untargeted rule listing reads one page and reports more', async () => {
+test('must-hold: rule listing reads one bounded page and visits each rule once', async () => {
   await withObservedGate(async ({ store }, open) => {
-    for (let index = 0; index < sampleCount; index += 1) {
-      await store.upsertOwnerRule({
+    const limit = 2;
+    const ids: string[] = [];
+    for (const title of ['Orchard', 'Garden', 'Field', 'Wood']) {
+      const { rule } = await store.upsertOwnerRule({
         target_kind: 'item',
-        target_id: `document to be imported ${index}`,
+        target_id: title,
         rule_kind: 'tier',
         tier: LEVEL_SECURE,
         source_origin: 'dashboard',
       });
+      ids.push(rule.id);
     }
-    const rowsRead: number[] = [];
+    const reads: { rows: number; page: Parameters<Store['listOwnerRules']>[1] }[] = [];
     const observed: Store = {
       ...store,
-      async listOwnerRules(filter) {
-        const rules = await store.listOwnerRules(filter);
-        rowsRead.push(rules.length);
-        return rules;
+      async listOwnerRules(...args: Parameters<Store['listOwnerRules']>) {
+        const response = await store.listOwnerRules(...args);
+        // The dependency lane may still return the old whole-table array.
+        const rules = Array.isArray(response) ? response : response.rules;
+        reads.push({ rows: rules.length, page: args[1] });
+        return response;
       },
     };
     const { gate } = open('send_it', observed);
-    const result = done(await gate.manage(owner(), { action: 'privacy', op: 'list_rules' }));
-    if (result.action !== 'privacy') throw new Error('Expected the privacy result');
-    expect(rowsRead).toEqual([limits.STORE_PAGE_ROWS]);
-    expect(result.rules).toHaveLength(limits.STORE_PAGE_ROWS);
-    const omittedReason = Reflect.get(result, 'omitted_reason');
-    expect(typeof omittedReason === 'string' && omittedReason.length > 0).toBe(true);
+    const caller = owner();
+    const seen: string[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      reads.length = 0;
+      const operation = { action: 'privacy', op: 'list_rules', limit, cursor } as const;
+      const result = done(await gate.manage(caller, operation));
+      if (result.action !== 'privacy') throw new Error('Expected the privacy result');
+      expect(reads).toHaveLength(1);
+      const read = required(reads[0]);
+      expect(read.rows).toBeLessThanOrEqual(limit + 1);
+      expect(read.page?.limit).toBe(limit);
+      expect(read.page?.cursor ?? undefined).toBe(cursor);
+      const rules = required(result.rules);
+      expect(rules.length).toBeLessThanOrEqual(limit);
+      expect('omitted_reason' in result).toBe(false);
+      for (const rule of rules) {
+        expect(seen).not.toContain(rule.id);
+        seen.push(rule.id);
+      }
+      cursor = result.next_cursor ?? undefined;
+      if (cursor !== undefined) {
+        expect(cursors).not.toContain(cursor);
+        cursors.add(cursor);
+      }
+    } while (cursor !== undefined);
+    expect(seen.sort()).toEqual(ids.sort());
   });
 });
 
@@ -207,26 +233,58 @@ test('must-hold: the next owner turn names and counts an undelivered answer', as
   });
 });
 
-test('must-hold: raw and answer counters retain only the current turn', async () => {
-  await withObservedGate(async (fixture, open) => {
-    const bundle = open();
-    const { gate } = bundle;
+test('must-hold: a running read preserves the failed delivery notice', async () => {
+  await withObservedGate(async (fixture, open, _advance, wrapRead) => {
+    const [sentId, nextId] = await seedCanaries(fixture);
+    const callId = 'running extract fixture';
+    wrapRead((read) => async (scope, input, options) => {
+      if (!options?.probe && input.item_ids?.includes(nextId) && !input.call_id) {
+        return { status: 'running', call_id: callId };
+      }
+      return read(scope, input, options);
+    });
+    const { gate, status } = open();
+    const first = done(await gate.read(owner(), { item_ids: [sentId], send_to_owner: true }));
+    expect(first.direct_send_handoff).toBeDefined();
+    const before = status().failed_deliveries;
+
+    const caller = owner({ turn_id: 'next owner request' });
+    const input = { item_ids: [nextId] };
+    const waiting = await gate.read(caller, input);
+    expect(waiting.status).toBe('running');
+    const retried = done(await gate.read(caller, { ...input, call_id: callId }));
+    const laterCaller = owner({ turn_id: 'later owner request' });
+    const later = done(await gate.read(laterCaller, { ...input, call_id: callId }));
+    expect(status().failed_deliveries).toBe(before + 1);
+    const notice = String(Reflect.get(retried, 'delivery_notice') ?? '');
+    expect(notice.split(sentId)).toHaveLength(2);
+    expect(Reflect.get(later, 'delivery_notice')).toBeUndefined();
+  });
+});
+
+test('must-hold: raw and answer counters retain the current turn per live session', async () => {
+  await withObservedGate(async (fixture, open, advance) => {
+    const { gate, status } = open();
     const [, itemId] = await seedCanaries(fixture);
     const input = { item_ids: [itemId] };
-    for (let index = 0; index < sampleCount; index += 1) {
-      const caller = owner({ turn_id: `cap fixture ${index}` });
-      const read = done(await gate.read(caller, input));
-      expect(read.items[0]?.secure).toBe(true);
-      expect(read.items[0]?.text).toBeTruthy();
-      const answer = done(
-        await gate.answer(caller, { ...input, question: 'Summarize the fixture' }),
-      );
-      expect(answer.secure).toBe(true);
-      expect(answer.answer).toBeTruthy();
+    const sessions = ['first owner session', 'second owner session'];
+    for (const turn_id of ['initial owner turn', 'next owner turn']) {
+      for (const session_id of sessions) {
+        const caller = owner({ session_id, turn_id });
+        const read = done(await gate.read(caller, input));
+        expect(read.items[0]?.secure).toBe(true);
+        expect(read.items[0]?.text).toBeTruthy();
+        const answer = done(
+          await gate.answer(caller, { ...input, question: 'Summarize the fixture' }),
+        );
+        expect(answer.secure).toBe(true);
+        expect(answer.answer).toBeTruthy();
+      }
     }
-    expect(bundle.status?.()).toBeDefined();
-    const status = required(bundle.status?.());
-    expect(status.raw_turn_buckets).toBe(1);
-    expect(status.answer_turn_buckets).toBe(1);
+    expect(status().raw_turn_buckets).toBe(sessions.length);
+    expect(status().answer_turn_buckets).toBe(sessions.length);
+    advance(limits.TURN_FALLBACK_WINDOW_MS + 1);
+    expect(status().raw_turn_buckets).toBe(0);
+    expect(status().answer_turn_buckets).toBe(0);
   });
 });

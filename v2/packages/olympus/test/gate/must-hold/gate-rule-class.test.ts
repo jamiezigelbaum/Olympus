@@ -8,7 +8,7 @@ import {
   type Store,
 } from '../../../../memory-core/src/index.ts';
 import type { ManageOperation } from '../../../src/engine/api-types.ts';
-import { done, owner, required, withGate } from './fixture.ts';
+import { readFixtureRules, done, owner, required, withGate } from './fixture.ts';
 
 function setRule(itemId: string, level: Level): ManageOperation {
   return {
@@ -65,7 +65,7 @@ test('must-hold: interleaved rule changes cannot lower an item without a tap', a
             await judge(item, LEVEL_PRIVATE);
             const observe = async () => {
               const row = await store.getItem(scope, item.item_id);
-              const rules = await store.listOwnerRules({
+              const rules = await readFixtureRules(store, {
                 target_kind: 'item',
                 target_id: item.item_id,
                 rule_kind: 'tier',

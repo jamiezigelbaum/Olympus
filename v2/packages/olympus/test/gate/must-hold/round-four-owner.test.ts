@@ -1,3 +1,4 @@
+// Class door: every method on the frozen Gate interface, including Gate.list and Gate.search.
 import { isDeepStrictEqual } from 'node:util';
 import { expect, test } from '../../../../../testkit.ts';
 import {
@@ -7,7 +8,7 @@ import {
   type SessionKind,
 } from '../../../../memory-core/src/index.ts';
 import type { Gate, GateCaller } from '../../../src/contracts.ts';
-import { done, limits, owner, required, seedCanaries, withGate } from './fixture.ts';
+import { done, limits, owner, required, seedCanaries, topic, withGate } from './fixture.ts';
 
 const nonOwnerKinds = [
   'group',
@@ -43,7 +44,7 @@ const otherCallers = {
   },
 } satisfies Record<string, GateCaller>;
 
-test('must-hold: one owner door', async () => {
+test('must-hold: one owner door covers every state-changing gate method', async () => {
   const answerText = 'a'.repeat(limits.PRIVATE_MODEL_ANSWER_FLOW_CHARS + 1);
   await withGate({ mode: 'ask_me_first', answerText, requireRealVerbs: true }, async (fixture) => {
     const [privateId, secureId] = await seedCanaries(fixture);
@@ -51,9 +52,34 @@ test('must-hold: one owner door', async () => {
     const secureRead = { item_ids: [secureId] };
     const scope = createPrivateReadScope('rule change observer');
     let ruleCase = 0;
+    const browse = (method: 'list' | 'search') => async (gate: Gate, other: GateCaller) => {
+      const first = done(await gate.read(caller, { item_ids: [privateId], send_to_owner: true }));
+      const deliveryId = required(first.direct_send_handoff).delivery_id;
+      const browseFrom = (from: GateCaller) =>
+        method === 'list'
+          ? gate.list(from, { kind: 'items' })
+          : gate.search(from, { query: topic });
+      const background = await browseFrom(other);
+      const next = owner({ turn_id: 'owner browses after a send' });
+      const accepted = await browseFrom(next);
+      const after = await browseFrom(owner({ turn_id: 'owner browses again' }));
+      const ack = await gate.acknowledgeDelivery(caller, deliveryId, { status: 'sent' }).then(
+        (result) => result.acknowledged,
+        () => false,
+      );
+      return {
+        actual: [
+          Reflect.get(background, 'delivery_notice'),
+          String(Reflect.get(accepted, 'delivery_notice')).includes(privateId),
+          Reflect.get(after, 'delivery_notice'),
+          ack,
+        ],
+        expected: [undefined, true, undefined, false],
+      };
+    };
     const methods = {
-      list: 'read-only',
-      search: 'read-only',
+      list: browse('list'),
+      search: browse('search'),
       listApprovals: 'read-only',
       getApproval: 'read-only',
       read: async (gate, other) => {
@@ -159,9 +185,11 @@ test('must-hold: one owner door', async () => {
       | ((gate: Gate, other: GateCaller) => Promise<{ actual: unknown; expected: unknown }>)
     >;
 
-    expect(Object.keys(fixture.gate).sort()).toEqual(Object.keys(methods).sort());
+    const gateMethods = Object.keys(fixture.gate) as (keyof Gate)[];
+    expect(gateMethods.sort()).toEqual(Object.keys(methods).sort());
     const failures: Record<string, { actual: unknown; expected: unknown }> = {};
-    for (const [name, run] of Object.entries(methods)) {
+    for (const name of gateMethods) {
+      const run = methods[name];
       if (run === 'read-only') continue;
       for (const [kind, other] of Object.entries(otherCallers)) {
         const key = `${name} / ${kind}`;

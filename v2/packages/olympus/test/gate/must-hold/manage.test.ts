@@ -9,7 +9,7 @@ import {
 import type { ManageExecutor, TapProof } from '../../../src/contracts.ts';
 import type { ManageOperation } from '../../../src/engine/api-types.ts';
 import { getOwnerTapSpec } from '../../../src/gate/index.ts';
-import { done, limits, owner, required, withGate } from './fixture.ts';
+import { readFixtureRules, done, limits, owner, required, withGate } from './fixture.ts';
 
 const policyText = '  Keep draft lists Secure.\n\nPreserve accents in résumés.\n';
 const tapCases = [
@@ -131,7 +131,7 @@ async function checkLowering(op: 'set_item_level' | 'set_rule'): Promise<void> {
     } else {
       await judge(fixture, LEVEL_SECURE);
     }
-    const before = await store.listOwnerRules(ruleTarget);
+    const before = await readFixtureRules(store, ruleTarget);
     expect((await store.getItem(scope, fixture.item_id))?.tier).toBe(LEVEL_SECURE);
     const lower =
       op === 'set_rule'
@@ -141,7 +141,7 @@ async function checkLowering(op: 'set_item_level' | 'set_rule'): Promise<void> {
     const heldItem = await store.getItem(scope, fixture.item_id);
     expect(heldItem?.tier).toBe(LEVEL_SECURE);
     expect(heldItem?.body_text).toBeNull();
-    expect(await store.listOwnerRules(ruleTarget)).toEqual(before);
+    expect(await readFixtureRules(store, ruleTarget)).toEqual(before);
 
     const pending = (await gate.listApprovals(caller)).filter(({ status }) => status === 'pending');
     expect(pending).toHaveLength(1);
@@ -173,11 +173,11 @@ test('must-hold: a saved rule has a working undo row', async () => {
       throw new Error('Expected a privacy result');
     }
     const changeId = required(result.change_id);
-    expect(await store.listOwnerRules(target)).toHaveLength(1);
+    expect(await readFixtureRules(store, target)).toHaveLength(1);
     expect((await store.getChange(changeId))?.id).toBe(changeId);
     const undone = await store.undoOwnerRuleChange(changeId, Date.now());
     expect(undone.undone).toBe(true);
-    expect(await store.listOwnerRules(target)).toHaveLength(0);
+    expect(await readFixtureRules(store, target)).toHaveLength(0);
     const scope = createPrivateReadScope('undo-check');
     expect((await store.getItem(scope, item.item_id))?.tier).toBe(LEVEL_PRIVATE);
   });

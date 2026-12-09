@@ -3,7 +3,7 @@ import { LEVEL_SECRET, LEVEL_SECURE, type Store } from '../../../../memory-core/
 import type { ManageExecutor } from '../../../src/contracts.ts';
 import type { ManageOperation } from '../../../src/engine/api-types.ts';
 import { OWNER_TAP_OPS } from '../../../src/gate/index.ts';
-import { done, owner, required, withGate } from './fixture.ts';
+import { readFixtureRules, done, owner, required, withGate } from './fixture.ts';
 
 test('must-hold: lowering check and rule write share one Store transaction', async () => {
   await withGate({}, async ({ store, gate, makeGate, put }) => {
@@ -19,8 +19,8 @@ test('must-hold: lowering check and rule write share one Store transaction', asy
     const raised = Promise.withResolvers<void>();
     const wrapped: Store = {
       ...store,
-      async listOwnerRules(filter) {
-        const snapshot = await store.listOwnerRules(filter);
+      async listOwnerRules(...args: Parameters<Store['listOwnerRules']>) {
+        const snapshot = await store.listOwnerRules(...args);
         observed.resolve();
         await raised.promise;
         return snapshot;
@@ -40,7 +40,7 @@ test('must-hold: lowering check and rule write share one Store transaction', asy
       await first;
     }
 
-    const rules = await store.listOwnerRules({ target_kind: 'item', target_id: item.item_id });
+    const rules = await readFixtureRules(store, { target_kind: 'item', target_id: item.item_id });
     expect(rules.map(({ tier }) => tier)).toEqual([LEVEL_SECRET]);
   });
 });

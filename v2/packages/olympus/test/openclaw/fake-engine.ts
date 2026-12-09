@@ -56,7 +56,10 @@ export interface RecordedEngineRequest {
 
 export interface FakeEngineOptions {
   readonly port?: number;
-  readonly reply?: (request: RecordedEngineRequest, response: ServerResponse) => boolean;
+  readonly reply?: (
+    request: RecordedEngineRequest,
+    response: ServerResponse,
+  ) => boolean | Promise<boolean>;
   readonly expectedBearer?: string;
   readonly askMeFirst?: boolean;
   readonly approvalChannels?: readonly ApprovalDecisionChannel[];
@@ -314,7 +317,7 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
     const body = rawBody.length > 0 ? (JSON.parse(rawBody) as unknown) : undefined;
     const request = { method, path, authorization: auth, body };
     requests.push(request);
-    if (options.reply?.(request, res)) return;
+    if (await options.reply?.(request, res)) return;
 
     if (redirectTarget) {
       res.statusCode = 302;

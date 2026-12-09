@@ -10,6 +10,7 @@ import {
   type ModelJobOutputMap,
   type ModelRouter,
   type ModelRunResult,
+  type OwnerRule,
   type SortVerdictLevel,
   type Store,
   type TurnFacts,
@@ -27,6 +28,18 @@ import type {
 } from '../../../src/contracts.ts';
 
 export const limits = Object.freeze({ ...DEFAULT_LIMITS });
+// These observers target individual fixtures. The Store dependency may still return an array
+// until its implementation of Amendment 41 lands.
+export async function readFixtureRules(
+  store: Store,
+  filter: Parameters<Store['listOwnerRules']>[0],
+): Promise<readonly OwnerRule[]> {
+  const page = await store.listOwnerRules(filter, { limit: limits.STORE_PAGE_ROWS });
+  if (Array.isArray(page)) return page;
+  expect(page.next_cursor).toBeNull();
+  return page.rules;
+}
+
 export const topic = 'orchard';
 export const privateText = `${topic} privatecanary résumé 🍐\r\n\r\n  indented notes\r\n`;
 export const secureText = `${topic} securecanary`;
