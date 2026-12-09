@@ -494,6 +494,13 @@ export interface StatusResponse {
 
 // --- /v1/health (Plan 11.8, P16) ---
 
+/**
+ * The parts the engine starts after it answers (L0 Amendment 49), named from the start order written
+ * beside `GateModule` (Amendment 43). A part added to that background start is a one-line amendment.
+ */
+export const ENGINE_PARTS = ['queue'] as const;
+export type EnginePart = (typeof ENGINE_PARTS)[number];
+
 export interface HealthResponse {
   readonly status: 'ok' | 'degraded' | 'starting';
   readonly ready_for_reads: boolean;
@@ -501,6 +508,11 @@ export interface HealthResponse {
   readonly uptime_ms: number;
   readonly pid: number;
   readonly started_at: number;
+  /**
+   * The parts that failed to start (L0 Amendment 49): present only when `status` is `degraded`.
+   * Codes only, never the text of an error; doctor names the same codes.
+   */
+  readonly failed_parts?: readonly EnginePart[];
 }
 
 // --- /v1/unlock/* (Plan 11.11, engine side only) ---

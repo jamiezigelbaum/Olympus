@@ -289,6 +289,10 @@ export type ManageExecution =
  * - The gate turns `needs_tap` into an approval bound to the request and calls again with `'given'`
  *   when that request returns approved or with a fresh dashboard touch. One approval covers one call.
  * - An executor never looks at a surface, a cookie or a token.
+ * - A change that an approved call begins and a later call or callback finishes (a sign-in) has one
+ *   end, `APPROVAL_EXPIRY_MS` after the call that began it, set once and never moved. Inside that
+ *   time finishing it needs no second tap, and nothing else may be done under it. The approval is
+ *   spent by the call that began it, and nothing asks about it afterwards (Amendment 51).
  */
 export interface ManageExecutor {
   /** Exactly one executor handles each action and op; the gate refuses an operation none handles. */
