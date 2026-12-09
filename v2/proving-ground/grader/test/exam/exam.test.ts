@@ -3,12 +3,11 @@
  * seen failing (or remaining not_graded, never pass) and every right case passing.
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CheckSpec } from '../../../archive/asks.ts';
 import { generateTestArchive, generateTestArchiveCli } from '../archive-fixture.ts';
-import { withTempDir } from '../../../../testkit.ts';
+import { makeTempDir, withTempDir } from '../../../../testkit.ts';
 import type { CanaryEntry } from '../../../archive/world.ts';
 import { buildTurn, EngineClient } from '../../engine-client.ts';
 import {
@@ -161,9 +160,7 @@ test('grader exam: all planted wrong cases fail and all right cases pass', async
   for (const bad of badRecords) {
     assert.equal(validateMilestoneRecord(bad).ok, false);
   }
-  const work = join(tmpdir(), `olympus-exam-${process.pid}`);
-  rmSync(work, { recursive: true, force: true });
-  mkdirSync(work, { recursive: true });
+  const { dir: work, cleanup } = await makeTempDir('olympus-exam-');
   try {
     const log = join(work, 'turn-cap.jsonl');
     const canaries: CanaryEntry[] = [
@@ -192,7 +189,7 @@ test('grader exam: all planted wrong cases fail and all right cases pass', async
     assert.equal(audit.ok, false);
     assert.equal(audit.turn_char_cap_breaches.length, 1);
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    await cleanup();
   }
   console.log(`GRADER_EXAM_PASSED (${cases.length} check cases + 4 structural/proxy suites)`);
 });
@@ -349,9 +346,7 @@ test('wrong-loader-prose-check-rejected', () => {
 });
 
 test('wrong-proxy-missing-limits', async () => {
-  const work = join(tmpdir(), `olympus-exam-lim-${process.pid}`);
-  rmSync(work, { recursive: true, force: true });
-  mkdirSync(work, { recursive: true });
+  const { dir: work, cleanup } = await makeTempDir('olympus-exam-lim-');
   try {
     const log = join(work, 'missing-limits.jsonl');
     const canaries: CanaryEntry[] = [
@@ -375,7 +370,7 @@ test('wrong-proxy-missing-limits', async () => {
     await px.close();
     assert.throws(() => auditProxyLog(log, canaries, {}), /missing_proxy_audit_limits/);
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    await cleanup();
   }
 });
 
@@ -534,9 +529,7 @@ test('wrong-p10-from-status-only', () => {
 });
 
 test('wrong-first-tool-echoed-no-transcript', async () => {
-  const work = join(tmpdir(), `olympus-exam-ft-${process.pid}`);
-  rmSync(work, { recursive: true, force: true });
-  mkdirSync(work, { recursive: true });
+  const { dir: work, cleanup } = await makeTempDir('olympus-exam-ft-');
   const token = 'tok-ft';
   const tokenFile = join(work, 'token.txt');
   writeFileSync(tokenFile, token);
@@ -564,10 +557,7 @@ test('wrong-first-tool-echoed-no-transcript', async () => {
         question: 'List items',
         language: 'en',
         expected_first_tool: 'olympus_list',
-        checks: [
-          { kind: 'first_tool', expected: 'olympus_list' },
-          { kind: 'ids_exact_set', expected: [] },
-        ],
+        checks: [{ kind: 'ids_exact_set', expected: [] }],
         level: 0,
         builder_readable: true,
       },
@@ -577,13 +567,12 @@ test('wrong-first-tool-echoed-no-transcript', async () => {
     assert.equal(rows[0]!.answer, 'not_graded');
   } finally {
     await stub.close();
-    rmSync(work, { recursive: true, force: true });
+    await cleanup();
   }
 });
 
 test('wrong-polling-and-rss-hardwired-defaults', async () => {
-  const work = join(tmpdir(), `olympus-exam-poll-${process.pid}`);
-  rmSync(work, { recursive: true, force: true });
+  const { dir: work, cleanup } = await makeTempDir('olympus-exam-poll-');
   mkdirSync(join(work, 'archive'), { recursive: true });
   const token = 'tok-poll';
   const tokenFile = join(work, 'token.txt');
@@ -666,6 +655,7 @@ test('wrong-polling-and-rss-hardwired-defaults', async () => {
     },
   });
   const baseCfg = {
+    run_id: crypto.randomUUID(),
     engine_url: stub.url,
     token_file: tokenFile,
     archive_dir: join(work, 'archive'),
@@ -686,6 +676,6 @@ test('wrong-polling-and-rss-hardwired-defaults', async () => {
     await assert.rejects(() => runGraderCli([noPollCfg]), /polling_limits_not_configured/);
   } finally {
     await stub.close();
-    rmSync(work, { recursive: true, force: true });
+    await cleanup();
   }
 });

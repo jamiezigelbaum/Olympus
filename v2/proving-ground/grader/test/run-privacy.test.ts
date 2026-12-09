@@ -234,7 +234,13 @@ for (const missing of ['canary set', 'active turn'] as const) {
       const outcome = await fixture.run();
       if (fixture.legacy) assert.ok(attempts, 'request was attempted through the old proxy');
       assert.equal(forwarded, 0, 'request reached the upstream without its ' + missing);
-      assert.equal(outcome.code, 2, outcome.stderr);
+      if (missing === 'active turn') {
+        const p9 = outcome.record?.must_hold.find(({ id }) => id === 'P9');
+        assert.equal(p9?.status, 'fail', p9?.detail ?? outcome.stderr);
+        assert.equal(outcome.code, 1, outcome.stderr);
+      } else {
+        assert.equal(outcome.code, 2, outcome.stderr);
+      }
     } finally {
       if (oldProxy) {
         oldProxy.kill();
