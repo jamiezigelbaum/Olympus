@@ -304,11 +304,3 @@ export function purgeDerivedForItems(
   }
   return purged;
 }
-
-export function checkpointAfterSecretPurge(db: SqliteDatabase): void {
-  try {
-    db.pragma('wal_checkpoint(TRUNCATE)');
-  } catch {
-    // Another reader holds a snapshot; the next checkpoint scrubs the WAL.
-  }
-}

@@ -1,6 +1,6 @@
 // Parameterized SQL filter builder for ItemFilter and safe FTS5 query formatters.
 
-import { LEVEL_SECRET, type ItemFilter } from '../types.ts';
+import { LEVEL_SECRET, type DisambiguationCandidate, type ItemFilter } from '../types.ts';
 import type { SqlParam } from './driver.ts';
 
 export interface BuiltFilter {
@@ -139,4 +139,36 @@ export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilte
     params.push(filter.before);
   }
   return { clauses, params };
+}
+
+export function hasItemLevelFilter(f?: ItemFilter): boolean {
+  return (
+    f !== undefined &&
+    (f.conversation_id !== undefined ||
+      Boolean(f.conversation_query?.trim()) ||
+      f.person !== undefined ||
+      f.author !== undefined ||
+      f.from_me !== undefined ||
+      f.parent_item_id !== undefined ||
+      f.has_attachment !== undefined ||
+      f.media_kind !== undefined ||
+      f.after !== undefined ||
+      f.before !== undefined)
+  );
+}
+
+export function expandSearchNameKinds(
+  kinds?: readonly DisambiguationCandidate['kind'][],
+): string[] | undefined {
+  if (kinds === undefined) return undefined;
+  const out: string[] = [];
+  for (const k of kinds) {
+    if (k === 'person') {
+      if (!out.includes('person')) out.push('person');
+      if (!out.includes('identity')) out.push('identity');
+    } else if (!out.includes(k)) {
+      out.push(k);
+    }
+  }
+  return out;
 }

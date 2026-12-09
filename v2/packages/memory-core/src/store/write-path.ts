@@ -25,7 +25,6 @@ import {
   type TierSource,
 } from '../types.ts';
 import {
-  checkpointAfterSecretPurge,
   deleteChunksForMembers,
   purgeDerivedForItems,
   writeChunksForItem,
@@ -76,12 +75,134 @@ ON CONFLICT(id) DO UPDATE SET
   extract_model = excluded.extract_model, extract_error = excluded.extract_error,
   metadata_json = excluded.metadata_json`;
 
+const EDIT_ITEM_SQL = `UPDATE items SET
+  title = ?, body_text = ?, body_hash = ?, updated_at = ?,
+  tier = ?, tier_source = ?, tier_model = ?, judge_version = ?,
+  judged_hash = ?, judged_at = ?, screened_hash = ?, metadata_json = ?
+WHERE id = ?`;
+
+function writeEditExisting(
+  db: SqliteDatabase,
+  secretScreen: SecretScreen,
+  ex: DbItemRow,
+  input: UpsertItemInput,
+  now: number,
+  vectorOps: VectorOps,
+): UpsertItemResult {
+  const candBody = input.body_text !== undefined ? input.body_text : ex.body_text;
+  const bodyHash =
+    input.body_hash !== undefined
+      ? input.body_hash
+      : input.body_text !== undefined
+        ? input.body_text !== null
+          ? sha256Text(input.body_text)
+          : null
+        : ex.body_hash;
+  const bodyChanged = ex.body_hash !== bodyHash;
+  const rawMeta = JSON.stringify({ ...parseJsonObject(ex.metadata_json), edited_at: now });
+  const folderIds = db
+    .prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'write_f')
+    .all<{ folder_id: string }>(ex.id)
+    .map((r) => r.folder_id);
+  const personIds = db
+    .prepare('SELECT person_id FROM item_people WHERE item_id = ?', 'write_p')
+    .all<{ person_id: string }>(ex.id)
+    .map((r) => r.person_id);
+
+  const resolved = resolveWriteTier({
+    db,
+    secretScreen,
+    kind: 'upsert',
+    input,
+    ex,
+    itemId: ex.id,
+    accountId: ex.account_id,
+    source: ex.source,
+    parentItemId: ex.parent_item_id,
+    convId: ex.conversation_id,
+    senderId: ex.sender_identity_id,
+    folderIds,
+    personIds,
+    rawTitle: ex.title,
+    rawMeta,
+    candBody,
+    bodyHash,
+    bodyChanged,
+  });
+
+  db.prepare(EDIT_ITEM_SQL, 'write_edit_item').run(
+    resolved.title,
+    resolved.body,
+    bodyHash,
+    now,
+    resolved.tier,
+    resolved.tierSource,
+    resolved.tierModel,
+    resolved.judgeVersion,
+    resolved.judgedHash,
+    resolved.judgedAt,
+    resolved.screenedHash,
+    resolved.metaJson,
+    ex.id,
+  );
+
+  let chunksReplaced = false;
+  let purgedDerived = false;
+  const releasedSet = new Set<string>();
+  const anchor: ChunkAnchor = {
+    id: ex.id,
+    account_id: ex.account_id,
+    conversation_id: ex.conversation_id,
+    status: ex.status,
+    tier: resolved.tier,
+    body_hash: bodyHash,
+    body_text: resolved.body,
+  };
+
+  if (ex.status !== 'live' || resolved.tier === LEVEL_SECRET) {
+    const purged = purgeDerivedForItems(db, [ex.id], vectorOps);
+    purgedDerived =
+      purged.hadChunks || Boolean(input.chunks?.length) || resolved.tier === LEVEL_SECRET;
+    for (const sha of purged.released) releasedSet.add(sha);
+  } else if (input.chunks !== undefined) {
+    if (bodyChanged) {
+      const del = deleteChunksForMembers(db, [ex.id], vectorOps);
+      for (const sha of del.released) releasedSet.add(sha);
+    }
+    const writeRes = writeChunksForItem(db, anchor, input.chunks, now, vectorOps);
+    if (!writeRes.applied) {
+      throw new Error(`Chunk write refused: ${writeRes.reason ?? 'member_not_eligible'}`);
+    }
+    for (const sha of writeRes.released) releasedSet.add(sha);
+    chunksReplaced = true;
+  } else {
+    const del = deleteChunksForMembers(db, [ex.id], vectorOps);
+    purgedDerived = del.hadChunks;
+    for (const sha of del.released) releasedSet.add(sha);
+  }
+
+  return {
+    item_id: ex.id,
+    tier: resolved.tier,
+    tier_source: resolved.tierSource,
+    saved_at: ex.saved_at,
+    body_hash: bodyHash,
+    screened_hash: resolved.screenedHash,
+    secret_detected: resolved.secretDetected,
+    created: false,
+    body_changed: bodyChanged,
+    chunks_replaced: chunksReplaced,
+    purged_derived: purgedDerived,
+    released_media_sha256s: [...releasedSet],
+  };
+}
+
 function writeItemContent(
   db: SqliteDatabase,
   secretScreen: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'upsert' | 'extract' | 'import_settled' }>,
   vectorOps: VectorOps,
-): { readonly result: UpsertItemResult; readonly purgedSecret: boolean } {
+): UpsertItemResult {
   const now = Date.now();
   const isExt = cmd.kind === 'extract';
   const isImp = cmd.kind === 'import_settled';
@@ -94,19 +215,20 @@ function writeItemContent(
   if (isExt && !ex) throw new Error(`Item not found: ${itemId}`);
 
   const u = isExt ? undefined : cmd.input;
-  const pick = <T>(v: T | undefined, fb: T): T => (v !== undefined ? v : fb);
-  const isEditExisting =
+  if (
     cmd.kind === 'upsert' &&
     u?.message_kind === 'edit' &&
     ex !== undefined &&
     ex.source === u.source &&
-    ex.part === (u.part ?? 'default');
+    ex.part === (u.part ?? 'default')
+  ) {
+    return writeEditExisting(db, secretScreen, ex, u, now, vectorOps);
+  }
 
-  const parentItemId = isEditExisting
-    ? ex.parent_item_id
-    : pick(u?.parent_item_id, ex?.parent_item_id ?? null);
+  const pick = <T>(v: T | undefined, fb: T): T => (v !== undefined ? v : fb);
+  const parentItemId = pick(u?.parent_item_id, ex?.parent_item_id ?? null);
   const parent =
-    !isExt && !isEditExisting && parentItemId
+    !isExt && parentItemId
       ? db
           .prepare(
             'SELECT id, conversation_id, sender_identity_id, is_from_me, authored_at, saved_at, saved_at_estimated FROM items WHERE id = ?',
@@ -114,12 +236,12 @@ function writeItemContent(
           )
           .get<ParentRow>(parentItemId)
       : undefined;
-  if (!isExt && !isEditExisting && parentItemId && !parent) {
+  if (!isExt && parentItemId && !parent) {
     throw new Error(`Parent item not found: ${parentItemId}`);
   }
 
   const exInh =
-    !isExt && !isEditExisting && ex && parent
+    !isExt && ex && parent
       ? db
           .prepare(
             'SELECT follows_conv, follows_folders FROM child_inheritance WHERE item_id = ?',
@@ -128,49 +250,48 @@ function writeItemContent(
           .get<{ follows_conv: number; follows_folders: number }>(itemId)
       : undefined;
 
-  const inh = isEditExisting
-    ? {
-        followsConv: 0,
-        followsFolders: 0,
-        convId: ex.conversation_id,
-        senderId: ex.sender_identity_id,
-        isFromMe: ex.is_from_me,
-        authoredAt: ex.authored_at,
-        savedAt: ex.saved_at,
-        savedAtEstimated: ex.saved_at_estimated,
-      }
-    : resolveChildFields(u, ex, parent, exInh, now);
+  const inh = resolveChildFields(u, ex, parent, exInh, now);
 
   const accountId = u ? u.account_id : ex!.account_id;
   const source = u ? u.source : ex!.source;
   const externalId = u ? u.external_id : ex!.external_id;
-  const part = isEditExisting ? ex.part : (u?.part ?? ex?.part ?? 'default');
-  const mediaKind = isEditExisting ? ex.media_kind : u ? u.media_kind : ex!.media_kind;
-  const rawKind: MessageKind = isEditExisting
-    ? ex.message_kind
-    : (u?.message_kind ?? ex?.message_kind ?? 'message');
+  const part = u?.part ?? ex?.part ?? 'default';
+  const mediaKind = u ? u.media_kind : ex!.media_kind;
+  const rawKind: MessageKind = u?.message_kind ?? ex?.message_kind ?? 'message';
   const messageKind: MessageKind = rawKind === 'edit' ? 'message' : rawKind;
-  const rawTitle = isEditExisting ? ex.title : pick(u?.title, ex?.title ?? null);
-  const status: ItemStatus = isEditExisting ? ex.status : (u?.status ?? ex?.status ?? 'live');
-  const rawMeta = isEditExisting
-    ? JSON.stringify({ ...parseJsonObject(ex.metadata_json), edited_at: now })
-    : (u?.metadata_json ?? ex?.metadata_json ?? '{}');
+  const rawTitle = pick(u?.title, ex?.title ?? null);
+  const status: ItemStatus = u?.status ?? ex?.status ?? 'live';
+  const rawMeta = u?.metadata_json ?? ex?.metadata_json ?? '{}';
+
+  const keepExistingExtract = !isExt && !isImp && ex !== undefined;
   const extractStatus: ExtractStatus = isExt
     ? cmd.input.extract_status
-    : (u?.extract_status ?? ex?.extract_status ?? 'pending');
+    : keepExistingExtract
+      ? ex.extract_status
+      : (u?.extract_status ?? ex?.extract_status ?? 'pending');
   const extractPartial = isExt
     ? cmd.input.extract_partial !== undefined
       ? cmd.input.extract_partial
         ? 1
         : 0
       : ex!.extract_partial
-    : isEditExisting
+    : keepExistingExtract
       ? ex.extract_partial
       : u?.extract_partial !== undefined
         ? u.extract_partial
           ? 1
           : 0
         : (ex?.extract_partial ?? 0);
+  const extractModel = isExt
+    ? pick(cmd.input.extract_model, ex!.extract_model)
+    : keepExistingExtract
+      ? ex.extract_model
+      : pick(u?.extract_model, ex?.extract_model ?? null);
+  const extractError = isExt
+    ? pick(cmd.input.extract_error, ex!.extract_error)
+    : keepExistingExtract
+      ? ex.extract_error
+      : pick(u?.extract_error, ex?.extract_error ?? null);
 
   const candBody = pick(cmd.input.body_text, ex?.body_text ?? null);
   const bodyHash =
@@ -183,12 +304,8 @@ function writeItemContent(
         : (ex?.body_hash ?? null);
   const bodyChanged = ex ? ex.body_hash !== bodyHash : bodyHash !== null;
 
-  const folderIds = isEditExisting
-    ? db
-        .prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'write_f')
-        .all<{ folder_id: string }>(itemId)
-        .map((r) => r.folder_id)
-    : inh.followsFolders && parent
+  const folderIds =
+    inh.followsFolders && parent
       ? db
           .prepare('SELECT folder_id FROM item_folders WHERE item_id = ?', 'write_pf')
           .all<{ folder_id: string }>(parent.id)
@@ -203,7 +320,7 @@ function writeItemContent(
           : [];
 
   let writePeople: { person_id: string; role: ItemPersonRole }[] | undefined;
-  if (!isExt && !isEditExisting && (!ex || u?.people !== undefined)) {
+  if (!isExt && (!ex || u?.people !== undefined)) {
     const base = u?.people ? [...u.people] : [];
     if (!ex && parent) {
       const hasS = base.some((p) => p.role === 'sender');
@@ -266,9 +383,9 @@ function writeItemContent(
     resolved.title,
     inh.senderId,
     inh.isFromMe,
-    isEditExisting ? ex.forwarded_from : pick(u?.forwarded_from, ex?.forwarded_from ?? null),
-    isEditExisting ? ex.quoted_author : pick(u?.quoted_author, ex?.quoted_author ?? null),
-    isEditExisting ? ex.canonical_url : pick(u?.canonical_url, ex?.canonical_url ?? null),
+    pick(u?.forwarded_from, ex?.forwarded_from ?? null),
+    pick(u?.quoted_author, ex?.quoted_author ?? null),
+    pick(u?.canonical_url, ex?.canonical_url ?? null),
     resolved.body,
     bodyHash,
     inh.authoredAt,
@@ -276,8 +393,8 @@ function writeItemContent(
     inh.savedAtEstimated,
     now,
     status,
-    isEditExisting ? ex.superseded_by : pick(u?.superseded_by, ex?.superseded_by ?? null),
-    isEditExisting ? ex.deleted_at : pick(u?.deleted_at, ex?.deleted_at ?? null),
+    pick(u?.superseded_by, ex?.superseded_by ?? null),
+    pick(u?.deleted_at, ex?.deleted_at ?? null),
     resolved.tier,
     resolved.tierSource,
     resolved.tierModel,
@@ -287,8 +404,8 @@ function writeItemContent(
     resolved.screenedHash,
     extractStatus,
     extractPartial,
-    pick(isExt ? cmd.input.extract_model : u?.extract_model, ex?.extract_model ?? null),
-    pick(isExt ? cmd.input.extract_error : u?.extract_error, ex?.extract_error ?? null),
+    extractModel,
+    extractError,
     resolved.metaJson,
   );
 
@@ -312,19 +429,21 @@ function writeItemContent(
       cmd.input.judged_at ?? now,
     );
   }
-  if (!isExt && !isEditExisting && parent) {
+  if (!isExt && parent) {
     db.prepare(
       'INSERT OR REPLACE INTO child_inheritance(item_id, follows_conv, follows_folders) VALUES (?, ?, ?)',
       'write_inh',
     ).run(itemId, inh.followsConv, inh.followsFolders);
+  } else if (!isExt && ex && !parent && ex.parent_item_id !== null) {
+    db.prepare('DELETE FROM child_inheritance WHERE item_id = ?', 'write_del_inh').run(itemId);
   }
-  if (inh.convId && status === 'live' && !isEditExisting) {
+  if (inh.convId && status === 'live') {
     db.prepare(
       'UPDATE conversations SET last_item_at = MAX(COALESCE(last_item_at, 0), ?) WHERE id = ?',
       'write_conv_ts',
     ).run(inh.authoredAt ?? inh.savedAt, inh.convId);
   }
-  if (!isExt && !isEditExisting && (u?.folder_ids !== undefined || inh.followsFolders === 1)) {
+  if (!isExt && (u?.folder_ids !== undefined || inh.followsFolders === 1)) {
     if (ex) db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
     const ins = db.prepare(
       'INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at) VALUES (?, ?, ?)',
@@ -340,7 +459,7 @@ function writeItemContent(
     );
     for (const p of writePeople) ins.run(itemId, p.person_id, p.role, now);
   }
-  if (!isEditExisting && u?.reply_to_external_ids !== undefined) {
+  if (u?.reply_to_external_ids !== undefined) {
     const findDst = db.prepare(
       'SELECT id FROM items WHERE account_id = ? AND external_id = ?',
       'write_find_dst',
@@ -362,12 +481,10 @@ function writeItemContent(
       );
     }
   }
-  if (!isEditExisting) {
-    db.prepare(
-      'UPDATE edges SET dst_id = ? WHERE account_id = ? AND dst_external_id = ? AND dst_id IS NULL',
-      'write_backfill_edges',
-    ).run(itemId, accountId, externalId);
-  }
+  db.prepare(
+    'UPDATE edges SET dst_id = ? WHERE account_id = ? AND dst_external_id = ? AND dst_id IS NULL',
+    'write_backfill_edges',
+  ).run(itemId, accountId, externalId);
   if (isExt && (extractStatus === 'ready' || extractStatus === 'skipped')) {
     db.prepare(
       "DELETE FROM work_failures WHERE item_id = ? AND stage = 'extract'",
@@ -377,7 +494,6 @@ function writeItemContent(
 
   let chunksReplaced = false;
   let purgedDerived = false;
-  let purgedSecret = resolved.tier === LEVEL_SECRET;
   const releasedSet = new Set<string>();
   const anchor: ChunkAnchor = {
     id: itemId,
@@ -405,7 +521,7 @@ function writeItemContent(
     }
     for (const sha of writeRes.released) releasedSet.add(sha);
     chunksReplaced = true;
-  } else if (isEditExisting || (bodyChanged && ex)) {
+  } else if (bodyChanged && ex) {
     const del = deleteChunksForMembers(db, [itemId], vectorOps);
     purgedDerived = del.hadChunks;
     for (const sha of del.released) releasedSet.add(sha);
@@ -413,38 +529,35 @@ function writeItemContent(
 
   if (
     !isExt &&
-    !isEditExisting &&
     ex &&
-    (ex.conversation_id !== inh.convId || u?.folder_ids !== undefined)
+    (ex.parent_item_id !== parentItemId ||
+      ex.conversation_id !== inh.convId ||
+      u?.folder_ids !== undefined ||
+      inh.followsFolders === 1)
   ) {
-    if (propagateParentChanges(db, itemId, inh.convId, folderIds, now, vectorOps)) {
-      purgedSecret = true;
-    }
+    propagateParentChanges(db, itemId, inh.convId, folderIds, now, vectorOps);
   }
 
   return {
-    result: {
-      item_id: itemId,
-      tier: resolved.tier,
-      tier_source: resolved.tierSource,
-      saved_at: inh.savedAt,
-      body_hash: bodyHash,
-      screened_hash: resolved.screenedHash,
-      secret_detected: resolved.secretDetected,
-      created: !ex,
-      body_changed: bodyChanged,
-      chunks_replaced: chunksReplaced,
-      purged_derived: purgedDerived,
-      released_media_sha256s: [...releasedSet],
-    },
-    purgedSecret,
+    item_id: itemId,
+    tier: resolved.tier,
+    tier_source: resolved.tierSource,
+    saved_at: inh.savedAt,
+    body_hash: bodyHash,
+    screened_hash: resolved.screenedHash,
+    secret_detected: resolved.secretDetected,
+    created: !ex,
+    body_changed: bodyChanged,
+    chunks_replaced: chunksReplaced,
+    purged_derived: purgedDerived,
+    released_media_sha256s: [...releasedSet],
   };
 }
 
 function handleVerdict(
   db: SqliteDatabase,
   input: RecordJudgeVerdictInput,
-): { readonly result: RecordJudgeVerdictResult; readonly purgedSecret: boolean } {
+): RecordJudgeVerdictResult {
   const ex = db
     .prepare(
       'SELECT id, status, tier, tier_source, body_hash FROM items WHERE id = ?',
@@ -466,10 +579,7 @@ function handleVerdict(
     ex.body_hash !== null &&
     ex.body_hash === input.judged_hash;
   if (!ok) {
-    return {
-      result: { applied: false, item_id: ex.id, tier: ex.tier, tier_source: ex.tier_source },
-      purgedSecret: false,
-    };
+    return { applied: false, item_id: ex.id, tier: ex.tier, tier_source: ex.tier_source };
   }
   const now = Date.now();
   const judgedAt = input.judged_at ?? now;
@@ -488,17 +598,14 @@ function handleVerdict(
     "DELETE FROM work_failures WHERE item_id = ? AND stage = 'judge'",
     'verdict_clr_wf',
   ).run(ex.id);
-  return {
-    result: { applied: true, item_id: ex.id, tier: input.level, tier_source: 'judge' },
-    purgedSecret: false,
-  };
+  return { applied: true, item_id: ex.id, tier: input.level, tier_source: 'judge' };
 }
 
 function handleReplaceChunks(
   db: SqliteDatabase,
   input: ReplaceChunksInput,
   vectorOps: VectorOps,
-): { readonly result: ReplaceChunksResult; readonly purgedSecret: boolean } {
+): ReplaceChunksResult {
   const ex = db
     .prepare(
       'SELECT id, account_id, conversation_id, status, tier, body_hash, body_text FROM items WHERE id = ?',
@@ -506,28 +613,16 @@ function handleReplaceChunks(
     )
     .get<ChunkAnchor>(input.item_id);
   if (!ex || ex.status !== 'live' || Number(ex.tier) === LEVEL_SECRET) {
-    return {
-      result: { applied: false, reason: 'member_not_eligible', released_media_sha256s: [] },
-      purgedSecret: false,
-    };
+    return { applied: false, reason: 'member_not_eligible', released_media_sha256s: [] };
   }
   if (ex.body_hash !== input.expected_body_hash) {
-    return {
-      result: { applied: false, reason: 'stale_body', released_media_sha256s: [] },
-      purgedSecret: false,
-    };
+    return { applied: false, reason: 'stale_body', released_media_sha256s: [] };
   }
   const written = writeChunksForItem(db, ex, input.chunks, Date.now(), vectorOps);
   if (!written.applied) {
-    return {
-      result: { applied: false, reason: written.reason, released_media_sha256s: [] },
-      purgedSecret: false,
-    };
+    return { applied: false, reason: written.reason, released_media_sha256s: [] };
   }
-  return {
-    result: { applied: true, released_media_sha256s: written.released },
-    purgedSecret: false,
-  };
+  return { applied: true, released_media_sha256s: written.released };
 }
 
 function handleRescreen(
@@ -535,21 +630,18 @@ function handleRescreen(
   secretScreen: SecretScreen,
   itemId: string,
   vectorOps: VectorOps,
-): { readonly result: RescreenItemResult; readonly purgedSecret: boolean } {
+): RescreenItemResult {
   const ex = db.prepare('SELECT * FROM items WHERE id = ?', 'rescreen_get').get<DbItemRow>(itemId);
   if (!ex || ex.status !== 'live' || ex.tier === LEVEL_SECRET) {
     return {
-      result: {
-        applied: false,
-        item_id: itemId,
-        tier: ex ? (Number(ex.tier) as Level) : LEVEL_SECURE,
-        tier_source: ex?.tier_source ?? 'pending',
-        screened_hash: ex?.screened_hash ?? null,
-        secret_detected: false,
-        purged_derived: false,
-        released_media_sha256s: [],
-      },
-      purgedSecret: false,
+      applied: false,
+      item_id: itemId,
+      tier: ex ? (Number(ex.tier) as Level) : LEVEL_SECURE,
+      tier_source: ex?.tier_source ?? 'pending',
+      screened_hash: ex?.screened_hash ?? null,
+      secret_detected: false,
+      purged_derived: false,
+      released_media_sha256s: [],
     };
   }
   const now = Date.now();
@@ -575,17 +667,14 @@ function handleRescreen(
     );
     const purged = purgeDerivedForItems(db, [ex.id], vectorOps);
     return {
-      result: {
-        applied: true,
-        item_id: ex.id,
-        tier: LEVEL_SECRET,
-        tier_source: 'secret_screen',
-        screened_hash: nextScreened,
-        secret_detected: true,
-        purged_derived: true,
-        released_media_sha256s: purged.released,
-      },
-      purgedSecret: true,
+      applied: true,
+      item_id: ex.id,
+      tier: LEVEL_SECRET,
+      tier_source: 'secret_screen',
+      screened_hash: nextScreened,
+      secret_detected: true,
+      purged_derived: true,
+      released_media_sha256s: purged.released,
     };
   }
   db.prepare(
@@ -597,17 +686,14 @@ function handleRescreen(
     'rescreen_clr_wf',
   ).run(ex.id);
   return {
-    result: {
-      applied: true,
-      item_id: ex.id,
-      tier: Number(ex.tier) as Level,
-      tier_source: ex.tier_source,
-      screened_hash: nextScreened,
-      secret_detected: false,
-      purged_derived: false,
-      released_media_sha256s: [],
-    },
-    purgedSecret: false,
+    applied: true,
+    item_id: ex.id,
+    tier: Number(ex.tier) as Level,
+    tier_source: ex.tier_source,
+    screened_hash: nextScreened,
+    secret_detected: false,
+    purged_derived: false,
+    released_media_sha256s: [],
   };
 }
 
@@ -617,39 +703,44 @@ export function runItemWrite(
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'upsert' | 'extract' | 'import_settled' }>,
   onVec?: (ops: VectorOps) => void,
+  afterWrite?: () => void,
 ): UpsertItemResult;
 export function runItemWrite(
   db: SqliteDatabase,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'verdict' }>,
   onVec?: (ops: VectorOps) => void,
+  afterWrite?: () => void,
 ): RecordJudgeVerdictResult;
 export function runItemWrite(
   db: SqliteDatabase,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'replace_chunks' }>,
   onVec?: (ops: VectorOps) => void,
+  afterWrite?: () => void,
 ): ReplaceChunksResult;
 export function runItemWrite(
   db: SqliteDatabase,
   s: SecretScreen,
   cmd: Extract<ItemWriteCommand, { kind: 'rescreen' }>,
   onVec?: (ops: VectorOps) => void,
+  afterWrite?: () => void,
 ): RescreenItemResult;
 export function runItemWrite(
   db: SqliteDatabase,
   secretScreen: SecretScreen,
   cmd: ItemWriteCommand,
   onVec?: (ops: VectorOps) => void,
+  afterWrite?: () => void,
 ): UpsertItemResult | RecordJudgeVerdictResult | ReplaceChunksResult | RescreenItemResult {
   const vectorOps = createVectorOps();
-  const outcome = db.transaction(() => {
+  const result = db.transaction(() => {
     if (cmd.kind === 'verdict') return handleVerdict(db, cmd.input);
     if (cmd.kind === 'replace_chunks') return handleReplaceChunks(db, cmd.input, vectorOps);
     if (cmd.kind === 'rescreen') return handleRescreen(db, secretScreen, cmd.itemId, vectorOps);
     return writeItemContent(db, secretScreen, cmd, vectorOps);
   })();
   onVec?.(vectorOps);
-  if (outcome.purgedSecret) checkpointAfterSecretPurge(db);
-  return outcome.result;
+  afterWrite?.();
+  return result;
 }

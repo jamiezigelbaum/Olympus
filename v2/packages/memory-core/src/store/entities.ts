@@ -125,39 +125,45 @@ export function explainPendingWork(
     .map((r) => String(r.detail));
 }
 
-export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
+export function createStoreEntities(db: SqliteDatabase, limits: Limits, afterWrite?: () => void) {
+  const written = <T>(res: T): T => {
+    afterWrite?.();
+    return res;
+  };
   return {
     async upsertAccount(i: UpsertAccountInput): Promise<Account> {
       const now = Date.now();
-      return db
-        .prepare(
-          `INSERT INTO accounts(id, source, part, external_account_id, display_name, status,
-             cursor_json, config_json, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(source, part, external_account_id) DO UPDATE SET
-             display_name = excluded.display_name,
-             status = COALESCE(?, accounts.status),
-             cursor_json = COALESCE(?, accounts.cursor_json),
-             config_json = COALESCE(?, accounts.config_json),
-             updated_at = excluded.updated_at
-           RETURNING *`,
-          'acct_upsert',
-        )
-        .get<Account>(
-          i.id ?? randomUUID(),
-          i.source,
-          i.part ?? 'default',
-          i.external_account_id,
-          i.display_name,
-          i.status ?? 'active',
-          i.cursor_json ?? '{}',
-          i.config_json ?? '{}',
-          now,
-          now,
-          i.status ?? null,
-          i.cursor_json ?? null,
-          i.config_json ?? null,
-        )!;
+      return written(
+        db
+          .prepare(
+            `INSERT INTO accounts(id, source, part, external_account_id, display_name, status,
+               cursor_json, config_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(source, part, external_account_id) DO UPDATE SET
+               display_name = excluded.display_name,
+               status = COALESCE(?, accounts.status),
+               cursor_json = COALESCE(?, accounts.cursor_json),
+               config_json = COALESCE(?, accounts.config_json),
+               updated_at = excluded.updated_at
+             RETURNING *`,
+            'acct_upsert',
+          )
+          .get<Account>(
+            i.id ?? randomUUID(),
+            i.source,
+            i.part ?? 'default',
+            i.external_account_id,
+            i.display_name,
+            i.status ?? 'active',
+            i.cursor_json ?? '{}',
+            i.config_json ?? '{}',
+            now,
+            now,
+            i.status ?? null,
+            i.cursor_json ?? null,
+            i.config_json ?? null,
+          )!,
+      );
     },
 
     async getAccount(id: string): Promise<Account | null> {
@@ -178,162 +184,174 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
     },
 
     async updateAccountHealth(id: string, patch: AccountHealthPatch): Promise<Account> {
-      return db.transaction(() => {
-        const cur = db.prepare('SELECT * FROM accounts WHERE id = ?', 'acct_get').get<Account>(id);
-        if (!cur) throw new Error(`Account not found: ${id}`);
-        return db
-          .prepare(
-            `UPDATE accounts SET status = ?, cursor_json = ?, config_json = ?,
-               last_success_at = ?, last_attempt_at = ?, next_attempt_at = ?,
-               consecutive_failures = ?, last_error = ?, updated_at = ?
-             WHERE id = ? RETURNING *`,
-            'acct_health',
-          )
-          .get<Account>(
-            patch.status ?? cur.status,
-            patch.cursor_json ?? cur.cursor_json,
-            patch.config_json ?? cur.config_json,
-            patch.last_success_at !== undefined ? patch.last_success_at : cur.last_success_at,
-            patch.last_attempt_at !== undefined ? patch.last_attempt_at : cur.last_attempt_at,
-            patch.next_attempt_at !== undefined ? patch.next_attempt_at : cur.next_attempt_at,
-            patch.consecutive_failures ?? cur.consecutive_failures,
-            patch.last_error !== undefined ? patch.last_error : cur.last_error,
-            Date.now(),
-            id,
-          )!;
-      })();
+      return written(
+        db.transaction(() => {
+          const cur = db
+            .prepare('SELECT * FROM accounts WHERE id = ?', 'acct_get')
+            .get<Account>(id);
+          if (!cur) throw new Error(`Account not found: ${id}`);
+          return db
+            .prepare(
+              `UPDATE accounts SET status = ?, cursor_json = ?, config_json = ?,
+                 last_success_at = ?, last_attempt_at = ?, next_attempt_at = ?,
+                 consecutive_failures = ?, last_error = ?, updated_at = ?
+               WHERE id = ? RETURNING *`,
+              'acct_health',
+            )
+            .get<Account>(
+              patch.status ?? cur.status,
+              patch.cursor_json ?? cur.cursor_json,
+              patch.config_json ?? cur.config_json,
+              patch.last_success_at !== undefined ? patch.last_success_at : cur.last_success_at,
+              patch.last_attempt_at !== undefined ? patch.last_attempt_at : cur.last_attempt_at,
+              patch.next_attempt_at !== undefined ? patch.next_attempt_at : cur.next_attempt_at,
+              patch.consecutive_failures ?? cur.consecutive_failures,
+              patch.last_error !== undefined ? patch.last_error : cur.last_error,
+              Date.now(),
+              id,
+            )!;
+        })(),
+      );
     },
 
     async upsertConversation(i: UpsertConversationInput): Promise<Conversation> {
-      return db
-        .prepare(
-          `INSERT INTO conversations(id, account_id, external_id, parent_conversation_id,
-             kind, title, last_item_at, metadata_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(account_id, external_id) DO UPDATE SET
-             parent_conversation_id = CASE WHEN ? = 1 THEN excluded.parent_conversation_id
-               ELSE conversations.parent_conversation_id END,
-             kind = excluded.kind,
-             title = excluded.title,
-             last_item_at = CASE WHEN ? = 1 THEN excluded.last_item_at
-               ELSE conversations.last_item_at END,
-             metadata_json = COALESCE(?, conversations.metadata_json)
-           RETURNING *`,
-          'conv_upsert',
-        )
-        .get<Conversation>(
-          i.id ?? randomUUID(),
-          i.account_id,
-          i.external_id,
-          i.parent_conversation_id ?? null,
-          i.kind,
-          i.title,
-          i.last_item_at ?? null,
-          i.metadata_json ?? '{}',
-          i.parent_conversation_id !== undefined ? 1 : 0,
-          i.last_item_at !== undefined ? 1 : 0,
-          i.metadata_json ?? null,
-        )!;
+      return written(
+        db
+          .prepare(
+            `INSERT INTO conversations(id, account_id, external_id, parent_conversation_id,
+               kind, title, last_item_at, metadata_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, external_id) DO UPDATE SET
+               parent_conversation_id = CASE WHEN ? = 1 THEN excluded.parent_conversation_id
+                 ELSE conversations.parent_conversation_id END,
+               kind = excluded.kind,
+               title = excluded.title,
+               last_item_at = CASE WHEN ? = 1 THEN excluded.last_item_at
+                 ELSE conversations.last_item_at END,
+               metadata_json = COALESCE(?, conversations.metadata_json)
+             RETURNING *`,
+            'conv_upsert',
+          )
+          .get<Conversation>(
+            i.id ?? randomUUID(),
+            i.account_id,
+            i.external_id,
+            i.parent_conversation_id ?? null,
+            i.kind,
+            i.title,
+            i.last_item_at ?? null,
+            i.metadata_json ?? '{}',
+            i.parent_conversation_id !== undefined ? 1 : 0,
+            i.last_item_at !== undefined ? 1 : 0,
+            i.metadata_json ?? null,
+          )!,
+      );
     },
 
     async upsertFolder(i: UpsertFolderInput): Promise<Folder> {
-      return db
-        .prepare(
-          `INSERT INTO folders(id, account_id, external_id, grouping_kind, name,
-             parent_folder_id, path, sync_mode, metadata_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(account_id, grouping_kind, external_id) DO UPDATE SET
-             name = excluded.name,
-             parent_folder_id = CASE WHEN ? = 1 THEN excluded.parent_folder_id
-               ELSE folders.parent_folder_id END,
-             path = CASE WHEN ? = 1 THEN excluded.path ELSE folders.path END,
-             sync_mode = CASE WHEN ? = 1 THEN excluded.sync_mode ELSE folders.sync_mode END,
-             metadata_json = COALESCE(?, folders.metadata_json)
-           RETURNING *`,
-          'folder_upsert',
-        )
-        .get<Folder>(
-          i.id ?? randomUUID(),
-          i.account_id,
-          i.external_id,
-          i.grouping_kind ?? 'folder',
-          i.name,
-          i.parent_folder_id ?? null,
-          i.path ?? null,
-          i.sync_mode ?? null,
-          i.metadata_json ?? '{}',
-          i.parent_folder_id !== undefined ? 1 : 0,
-          i.path !== undefined ? 1 : 0,
-          i.sync_mode !== undefined ? 1 : 0,
-          i.metadata_json ?? null,
-        )!;
+      return written(
+        db
+          .prepare(
+            `INSERT INTO folders(id, account_id, external_id, grouping_kind, name,
+               parent_folder_id, path, sync_mode, metadata_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, grouping_kind, external_id) DO UPDATE SET
+               name = excluded.name,
+               parent_folder_id = CASE WHEN ? = 1 THEN excluded.parent_folder_id
+                 ELSE folders.parent_folder_id END,
+               path = CASE WHEN ? = 1 THEN excluded.path ELSE folders.path END,
+               sync_mode = CASE WHEN ? = 1 THEN excluded.sync_mode ELSE folders.sync_mode END,
+               metadata_json = COALESCE(?, folders.metadata_json)
+             RETURNING *`,
+            'folder_upsert',
+          )
+          .get<Folder>(
+            i.id ?? randomUUID(),
+            i.account_id,
+            i.external_id,
+            i.grouping_kind ?? 'folder',
+            i.name,
+            i.parent_folder_id ?? null,
+            i.path ?? null,
+            i.sync_mode ?? null,
+            i.metadata_json ?? '{}',
+            i.parent_folder_id !== undefined ? 1 : 0,
+            i.path !== undefined ? 1 : 0,
+            i.sync_mode !== undefined ? 1 : 0,
+            i.metadata_json ?? null,
+          )!,
+      );
     },
 
     async upsertPerson(i: UpsertPersonInput): Promise<Person> {
       const now = Date.now();
-      return mapPerson(
-        db
-          .prepare(
-            `INSERT INTO people(id, display_name, is_owner, is_exchanged, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-               display_name = excluded.display_name,
-               is_owner = CASE WHEN ? = 1 THEN excluded.is_owner ELSE people.is_owner END,
-               is_exchanged = CASE WHEN ? = 1 THEN excluded.is_exchanged
-                 ELSE people.is_exchanged END,
-               updated_at = excluded.updated_at
-             RETURNING *`,
-            'person_upsert',
-          )
-          .get<Record<string, unknown>>(
-            i.id ?? randomUUID(),
-            i.display_name,
-            i.is_owner ? 1 : 0,
-            i.is_exchanged ? 1 : 0,
-            now,
-            now,
-            i.is_owner !== undefined ? 1 : 0,
-            i.is_exchanged !== undefined ? 1 : 0,
-          )!,
+      return written(
+        mapPerson(
+          db
+            .prepare(
+              `INSERT INTO people(id, display_name, is_owner, is_exchanged, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 display_name = excluded.display_name,
+                 is_owner = CASE WHEN ? = 1 THEN excluded.is_owner ELSE people.is_owner END,
+                 is_exchanged = CASE WHEN ? = 1 THEN excluded.is_exchanged
+                   ELSE people.is_exchanged END,
+                 updated_at = excluded.updated_at
+               RETURNING *`,
+              'person_upsert',
+            )
+            .get<Record<string, unknown>>(
+              i.id ?? randomUUID(),
+              i.display_name,
+              i.is_owner ? 1 : 0,
+              i.is_exchanged ? 1 : 0,
+              now,
+              now,
+              i.is_owner !== undefined ? 1 : 0,
+              i.is_exchanged !== undefined ? 1 : 0,
+            )!,
+        ),
       );
     },
 
     async upsertIdentity(i: UpsertIdentityInput): Promise<Identity> {
       const now = Date.now();
-      return mapIdentity(
-        db
-          .prepare(
-            `INSERT INTO identities(id, person_id, kind, value_norm, display_name, name_source,
-               is_shared, link_reason, source, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(kind, value_norm) DO UPDATE SET
-               person_id = excluded.person_id,
-               display_name = CASE WHEN ? = 1 THEN excluded.display_name
-                 ELSE identities.display_name END,
-               name_source = COALESCE(?, identities.name_source),
-               is_shared = CASE WHEN ? = 1 THEN excluded.is_shared ELSE identities.is_shared END,
-               link_reason = excluded.link_reason,
-               source = excluded.source,
-               updated_at = excluded.updated_at
-             RETURNING *`,
-            'identity_upsert',
-          )
-          .get<Record<string, unknown>>(
-            i.id ?? randomUUID(),
-            i.person_id,
-            i.kind,
-            i.value_norm,
-            i.display_name ?? null,
-            i.name_source ?? 'raw',
-            i.is_shared ? 1 : 0,
-            i.link_reason,
-            i.source,
-            now,
-            now,
-            i.display_name !== undefined ? 1 : 0,
-            i.name_source ?? null,
-            i.is_shared !== undefined ? 1 : 0,
-          )!,
+      return written(
+        mapIdentity(
+          db
+            .prepare(
+              `INSERT INTO identities(id, person_id, kind, value_norm, display_name, name_source,
+                 is_shared, link_reason, source, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(kind, value_norm) DO UPDATE SET
+                 person_id = excluded.person_id,
+                 display_name = CASE WHEN ? = 1 THEN excluded.display_name
+                   ELSE identities.display_name END,
+                 name_source = COALESCE(?, identities.name_source),
+                 is_shared = CASE WHEN ? = 1 THEN excluded.is_shared ELSE identities.is_shared END,
+                 link_reason = excluded.link_reason,
+                 source = excluded.source,
+                 updated_at = excluded.updated_at
+               RETURNING *`,
+              'identity_upsert',
+            )
+            .get<Record<string, unknown>>(
+              i.id ?? randomUUID(),
+              i.person_id,
+              i.kind,
+              i.value_norm,
+              i.display_name ?? null,
+              i.name_source ?? 'raw',
+              i.is_shared ? 1 : 0,
+              i.link_reason,
+              i.source,
+              now,
+              now,
+              i.display_name !== undefined ? 1 : 0,
+              i.name_source ?? null,
+              i.is_shared !== undefined ? 1 : 0,
+            )!,
+        ),
       );
     },
 
@@ -373,12 +391,14 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
         'INSERT OR IGNORE INTO people_exclusions(person_a_id, person_b_id, created_at) VALUES (?, ?, ?)',
         'excl_add',
       ).run(a, b, Date.now());
-      return db
-        .prepare(
-          'SELECT * FROM people_exclusions WHERE person_a_id = ? AND person_b_id = ?',
-          'excl_get',
-        )
-        .get<PeopleExclusion>(a, b)!;
+      return written(
+        db
+          .prepare(
+            'SELECT * FROM people_exclusions WHERE person_a_id = ? AND person_b_id = ?',
+            'excl_get',
+          )
+          .get<PeopleExclusion>(a, b)!,
+      );
     },
 
     async listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]> {
@@ -462,31 +482,33 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
     },
 
     async recordWorkFailure(i: RecordWorkFailureInput): Promise<WorkFailure> {
-      return db.transaction(() => {
-        const prev = db
-          .prepare('SELECT attempts FROM work_failures WHERE item_id = ? AND stage = ?', 'wf_get')
-          .get<{ attempts: number }>(i.item_id, i.stage);
-        const attempts = Number(prev?.attempts ?? 0) + 1;
-        const parked = attempts >= limits.WORK_MAX_ATTEMPTS ? 1 : 0;
-        const backoff = Math.min(
-          limits.WORK_RETRY_MAX_MS,
-          limits.WORK_RETRY_BASE_MS * 2 ** (attempts - 1),
-        );
-        const nextAt = i.now_ms + backoff;
-        return mapWorkFailure(
-          db
-            .prepare(
-              `INSERT INTO work_failures(item_id, stage, attempts, next_attempt_at, last_error, parked)
-               VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(item_id, stage) DO UPDATE SET
-                 attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
-                 last_error = excluded.last_error, parked = excluded.parked
-               RETURNING *`,
-              'wf_upsert',
-            )
-            .get<Record<string, unknown>>(i.item_id, i.stage, attempts, nextAt, i.error, parked)!,
-        );
-      })();
+      return written(
+        db.transaction(() => {
+          const prev = db
+            .prepare('SELECT attempts FROM work_failures WHERE item_id = ? AND stage = ?', 'wf_get')
+            .get<{ attempts: number }>(i.item_id, i.stage);
+          const attempts = Number(prev?.attempts ?? 0) + 1;
+          const parked = attempts >= limits.WORK_MAX_ATTEMPTS ? 1 : 0;
+          const backoff = Math.min(
+            limits.WORK_RETRY_MAX_MS,
+            limits.WORK_RETRY_BASE_MS * 2 ** (attempts - 1),
+          );
+          const nextAt = i.now_ms + backoff;
+          return mapWorkFailure(
+            db
+              .prepare(
+                `INSERT INTO work_failures(item_id, stage, attempts, next_attempt_at, last_error, parked)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(item_id, stage) DO UPDATE SET
+                   attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
+                   last_error = excluded.last_error, parked = excluded.parked
+                 RETURNING *`,
+                'wf_upsert',
+              )
+              .get<Record<string, unknown>>(i.item_id, i.stage, attempts, nextAt, i.error, parked)!,
+          );
+        })(),
+      );
     },
 
     async clearWorkFailure(itemId: string, stage: WorkStage): Promise<void> {
@@ -494,6 +516,7 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
         itemId,
         stage,
       );
+      afterWrite?.();
     },
 
     async listWorkFailures(f?: {
@@ -515,22 +538,24 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
     },
 
     async recordChange(i: RecordChangeInput): Promise<Change> {
-      return db
-        .prepare(
-          `INSERT INTO changes(id, actor, op, target_kind, target_id, before_json, after_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-          'change_ins',
-        )
-        .get<Change>(
-          i.id ?? randomUUID(),
-          i.actor,
-          i.op,
-          i.target_kind,
-          i.target_id,
-          i.before_json,
-          i.after_json,
-          Date.now(),
-        )!;
+      return written(
+        db
+          .prepare(
+            `INSERT INTO changes(id, actor, op, target_kind, target_id, before_json, after_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+            'change_ins',
+          )
+          .get<Change>(
+            i.id ?? randomUUID(),
+            i.actor,
+            i.op,
+            i.target_kind,
+            i.target_id,
+            i.before_json,
+            i.after_json,
+            Date.now(),
+          )!,
+      );
     },
 
     async getChange(id: string): Promise<Change | null> {
@@ -553,7 +578,7 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
         .prepare('UPDATE changes SET undone_at = ? WHERE id = ? RETURNING *', 'change_undo')
         .get<Change>(undoneAt, id);
       if (!row) throw new Error(`Change not found: ${id}`);
-      return row;
+      return written(row);
     },
 
     async listChanges(limit = limits.LIST_DEFAULT_LIMIT): Promise<readonly Change[]> {
@@ -563,22 +588,24 @@ export function createStoreEntities(db: SqliteDatabase, limits: Limits) {
     },
 
     async recordSpending(i: RecordSpendingInput): Promise<Spending> {
-      return db
-        .prepare(
-          `INSERT INTO spending(id, bucket, job, model_short_name, day_utc, cost_microusd, units, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-          'spend_ins',
-        )
-        .get<Spending>(
-          i.id ?? randomUUID(),
-          i.bucket,
-          i.job ?? null,
-          i.model_short_name ?? null,
-          i.day_utc,
-          i.cost_microusd,
-          i.units ?? 0,
-          Date.now(),
-        )!;
+      return written(
+        db
+          .prepare(
+            `INSERT INTO spending(id, bucket, job, model_short_name, day_utc, cost_microusd, units, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+            'spend_ins',
+          )
+          .get<Spending>(
+            i.id ?? randomUUID(),
+            i.bucket,
+            i.job ?? null,
+            i.model_short_name ?? null,
+            i.day_utc,
+            i.cost_microusd,
+            i.units ?? 0,
+            Date.now(),
+          )!,
+      );
     },
 
     async getDailySpending(bucket: string, dayUtc: string) {

@@ -35,6 +35,7 @@ interface RawStmt {
   run(...p: SqlParam[]): { changes?: number | bigint; lastInsertRowid?: number | bigint };
   get(...p: SqlParam[]): unknown;
   all(...p: SqlParam[]): unknown[];
+  finalize?: () => void;
 }
 
 interface RawDb {
@@ -74,7 +75,12 @@ function wrapDatabase(
       raw.exec(`PRAGMA ${s.trim()}`);
       return undefined;
     }
-    return raw.prepare(`PRAGMA ${s.trim()}`).all();
+    const st = raw.prepare(`PRAGMA ${s.trim()}`);
+    try {
+      return st.all();
+    } finally {
+      st.finalize?.();
+    }
   };
 
   const prepare = (sql: string, name?: string): SqliteStatement => {
@@ -133,6 +139,7 @@ function wrapDatabase(
     pragma,
     transaction,
     close: () => {
+      for (const st of stmtCache.values()) st.finalize?.();
       stmtCache.clear();
       raw.close();
     },

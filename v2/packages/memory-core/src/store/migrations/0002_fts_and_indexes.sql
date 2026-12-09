@@ -232,20 +232,20 @@ CREATE INDEX idx_q_judge
 
 CREATE INDEX idx_chunks_media_sha256 ON chunks(media_sha256) WHERE media_sha256 IS NOT NULL;
 
--- Tracks each eligible item's embedded index_version(s), or '' when it has no embedded chunk.
--- Querying index_version < active OR index_version > active is O(1) with zero SCAN when idle.
+-- Tracks each eligible item's single covered index_version, or '' when it has no embedded chunk.
+-- One row per eligible item so querying index_version < active OR index_version > active is O(1)
+-- with zero SCAN and flat VM steps when idle, even when old and active embeddings coexist.
 CREATE TABLE item_embed_state (
-  index_version TEXT NOT NULL,
-  item_id       TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
-  PRIMARY KEY (index_version, item_id)
+  item_id       TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  index_version TEXT NOT NULL
 ) WITHOUT ROWID;
 
-CREATE INDEX idx_item_embed_state_item ON item_embed_state(item_id, index_version);
+CREATE INDEX idx_item_embed_state_ver ON item_embed_state(index_version, item_id);
 
 CREATE TRIGGER trg_items_embed_ai AFTER INSERT ON items
 WHEN new.status = 'live' AND new.extract_status = 'ready' AND new.body_hash IS NOT NULL
   AND new.screened_hash = new.body_hash AND new.tier != 30 BEGIN
-  INSERT OR IGNORE INTO item_embed_state(index_version, item_id) VALUES ('', new.id);
+  INSERT OR REPLACE INTO item_embed_state(item_id, index_version) VALUES (new.id, '');
 END;
 
 CREATE TRIGGER trg_items_embed_au AFTER UPDATE OF status, extract_status, body_hash, screened_hash, tier ON items
@@ -253,32 +253,29 @@ WHEN old.status != new.status OR old.extract_status != new.extract_status
   OR old.body_hash IS NOT new.body_hash OR old.screened_hash IS NOT new.screened_hash
   OR (old.tier = 30) != (new.tier = 30) BEGIN
   DELETE FROM item_embed_state WHERE item_id = new.id;
-  INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
-  SELECT DISTINCT c.index_version, new.id
-  FROM chunk_members cm
-  JOIN chunks c ON c.id = cm.chunk_id
-  WHERE cm.item_id = new.id
-    AND c.embedding IS NOT NULL
-    AND new.status = 'live' AND new.extract_status = 'ready'
-    AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash AND new.tier != 30;
-  INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
-  SELECT '', new.id
+  INSERT INTO item_embed_state(item_id, index_version)
+  SELECT new.id, COALESCE((
+    SELECT c.index_version
+    FROM chunk_members cm
+    JOIN chunks c ON c.id = cm.chunk_id
+    WHERE cm.item_id = new.id AND c.embedding IS NOT NULL
+    ORDER BY c.created_at DESC, c.index_version DESC
+    LIMIT 1
+  ), '')
   WHERE new.status = 'live' AND new.extract_status = 'ready'
-    AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash AND new.tier != 30
-    AND NOT EXISTS (
-      SELECT 1 FROM chunk_members cm
-      JOIN chunks c ON c.id = cm.chunk_id
-      WHERE cm.item_id = new.id AND c.embedding IS NOT NULL
-    );
+    AND new.body_hash IS NOT NULL AND new.screened_hash = new.body_hash AND new.tier != 30;
 END;
 
 CREATE TRIGGER trg_cm_embed_ai AFTER INSERT ON chunk_members BEGIN
-  DELETE FROM item_embed_state
-  WHERE item_id = new.item_id
-    AND index_version = ''
-    AND EXISTS (SELECT 1 FROM chunks c WHERE c.id = new.chunk_id AND c.embedding IS NOT NULL);
-  INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
-  SELECT c.index_version, new.item_id
+  INSERT OR REPLACE INTO item_embed_state(item_id, index_version)
+  SELECT i.id, (
+    SELECT c2.index_version
+    FROM chunk_members cm2
+    JOIN chunks c2 ON c2.id = cm2.chunk_id
+    WHERE cm2.item_id = i.id AND c2.embedding IS NOT NULL
+    ORDER BY c2.created_at DESC, c2.index_version DESC
+    LIMIT 1
+  )
   FROM chunks c
   JOIN items i ON i.id = new.item_id
   WHERE c.id = new.chunk_id
@@ -289,31 +286,39 @@ END;
 
 CREATE TRIGGER trg_chunks_embed_bd BEFORE DELETE ON chunks
 WHEN old.embedding IS NOT NULL BEGIN
-  DELETE FROM item_embed_state
-  WHERE index_version = old.index_version
-    AND item_id IN (SELECT item_id FROM chunk_members WHERE chunk_id = old.id)
-    AND NOT EXISTS (
-      SELECT 1 FROM chunk_members cm2
-      JOIN chunks c2 ON c2.id = cm2.chunk_id
-      WHERE cm2.item_id = item_embed_state.item_id
-        AND c2.id != old.id
-        AND c2.embedding IS NOT NULL
-        AND c2.index_version = old.index_version
-    );
-  INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
-  SELECT '', i.id
+  INSERT OR REPLACE INTO item_embed_state(item_id, index_version)
+  SELECT i.id, COALESCE((
+    SELECT c2.index_version
+    FROM chunk_members cm2
+    JOIN chunks c2 ON c2.id = cm2.chunk_id
+    WHERE cm2.item_id = i.id AND c2.id != old.id AND c2.embedding IS NOT NULL
+    ORDER BY c2.created_at DESC, c2.index_version DESC
+    LIMIT 1
+  ), '')
   FROM chunk_members cm
   JOIN items i ON i.id = cm.item_id
   WHERE cm.chunk_id = old.id
     AND i.status = 'live' AND i.extract_status = 'ready'
-    AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30
-    AND NOT EXISTS (
-      SELECT 1 FROM chunk_members cm2
-      JOIN chunks c2 ON c2.id = cm2.chunk_id
-      WHERE cm2.item_id = i.id
-        AND c2.id != old.id
-        AND c2.embedding IS NOT NULL
-    );
+    AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30;
+END;
+
+-- 5b. Journal clear debt table and trigger (Wall 4, Amendment 16)
+-- Records in the same write transaction when any item transitions into Secret from a non-Secret level.
+CREATE TABLE journal_state (
+  id               INTEGER PRIMARY KEY CHECK (id = 1),
+  clear_owed_since INTEGER
+);
+
+INSERT OR IGNORE INTO journal_state(id, clear_owed_since) VALUES (1, NULL);
+
+CREATE TRIGGER trg_items_secret_journal_au AFTER UPDATE OF tier ON items
+WHEN old.tier != 30 AND new.tier = 30 BEGIN
+  UPDATE journal_state
+  SET clear_owed_since = COALESCE(
+    clear_owed_since,
+    CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+  )
+  WHERE id = 1;
 END;
 
 -- 6. Read, paging, parent-child, rule-raise, and ledger indexes
@@ -366,24 +371,18 @@ INSERT OR IGNORE INTO names_fts_entries(entity_kind, entity_id, target_id, name,
 SELECT 'item', id, id, title, source, media_kind FROM items
 WHERE status = 'live' AND tier != 30 AND title IS NOT NULL AND title != '';
 
-INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
-SELECT DISTINCT c.index_version, cm.item_id
-FROM chunk_members cm
-JOIN chunks c ON c.id = cm.chunk_id
-JOIN items i ON i.id = cm.item_id
-WHERE c.embedding IS NOT NULL
-  AND i.status = 'live' AND i.extract_status = 'ready'
-  AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30;
-
-INSERT OR IGNORE INTO item_embed_state(index_version, item_id)
-SELECT '', i.id FROM items i
+INSERT OR REPLACE INTO item_embed_state(item_id, index_version)
+SELECT i.id, COALESCE((
+  SELECT c.index_version
+  FROM chunk_members cm
+  JOIN chunks c ON c.id = cm.chunk_id
+  WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
+  ORDER BY c.created_at DESC, c.index_version DESC
+  LIMIT 1
+), '')
+FROM items i
 WHERE i.status = 'live' AND i.extract_status = 'ready'
-  AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30
-  AND NOT EXISTS (
-    SELECT 1 FROM chunk_members cm
-    JOIN chunks c ON c.id = cm.chunk_id
-    WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
-  );
+  AND i.body_hash IS NOT NULL AND i.screened_hash = i.body_hash AND i.tier != 30;
 
 INSERT OR IGNORE INTO item_judge_verdicts(item_id, judged_hash, level, judge_version, tier_model, judged_at)
 SELECT id, judged_hash, tier, COALESCE(judge_version, ''), COALESCE(tier_model, ''), COALESCE(judged_at, updated_at)
