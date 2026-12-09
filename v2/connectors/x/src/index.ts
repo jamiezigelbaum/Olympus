@@ -6,6 +6,7 @@ import * as N from './normalize.ts';
 const PART = 'bookmarks';
 const X_API_MAX_RESULTS = 100; // number-ok: X API v2 max_results and /2/tweets ids cap (1-100)
 export const X_LOOKUP_BATCH_SIZE = 10; // number-ok: caps /2/tweets hold at $0.05 (1/10 of $0.50 cap)
+export const X_LOOKUP_MAX_IDS = 200; // number-ok: bounds explicit lookup_ids retained in memory/cursor
 export const X_COST_MICROUSD_BY_CALL = Object.freeze({
   owned_read: 1_000, // number-ok: X API v2 owned-account read price ($0.001/resource)
   post_lookup: 5_000, // number-ok: X API v2 post-read price ($0.005/post)
@@ -112,9 +113,8 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
   }
   async function fetchMe(ctx: Ctx) {
     const sp = spendFor('user_read', 1, (p) => (N.parseUser(p) ? 1 : 0));
-    const id = N.parseUser(
-      await getJson(ctx, 'users/me', { 'user.fields': 'id,name,username' }, sp),
-    );
+    const p = await getJson(ctx, 'users/me', { 'user.fields': 'id,name,username' }, sp);
+    const id = N.parseUser(p);
     if (!id) throw bad('No user id');
     return id;
   }
@@ -136,6 +136,8 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
     };
     try {
       const [cur, now] = [await ctx.getCursor(), ctx.nowMs()];
+      if (Array.isArray(cur.lookup_ids) && cur.lookup_ids.length > X_LOOKUP_MAX_IDS)
+        throw bad(`Explicit lookup exceeds X_LOOKUP_MAX_IDS (${X_LOOKUP_MAX_IDS})`);
       const userId = N.idStr(cur.user_id) ?? (await fetchMe(ctx)).external_account_id;
       const uid = encodeURIComponent(userId);
       const [phase, prevHW] = [N.str(cur.phase), N.num(cur.high_water_ms)];
@@ -228,8 +230,7 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
               if (!keep.has(id)) members.push(...chunkMembers(id, [], listing, true, maxB));
             [foldersAt, knownF] = [ctx.nowMs(), nextIds];
           }
-          const batch: Batch = { items: [] };
-          if (emitF?.length) Object.assign(batch, { folders: emitF });
+          const batch: Batch = { items: [], ...(emitF?.length ? { folders: emitF } : {}) };
           if (members.length) Object.assign(batch, { folder_members: members });
           const ex: N.Rec = fDone
             ? {}
@@ -251,11 +252,11 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
         const q = { ids: chunk.join(','), ...RICH_QUERY };
         const lp = N.parsePostsPage(await getJson(ctx, 'tweets', q, sp));
         const got = new Set([...lp.posts.map((r) => N.idStr(r.id)!), ...lp.deletedIds]);
-        const miss = chunk.filter((c) => !got.has(c));
+        const tomb = (r: string) => (id: string) => N.makeTombstone(id, nextTs(), r);
         const items = [
           ...lp.posts.map((raw) => N.normalizePost(raw, lp, userId, nextTs())),
-          ...lp.deletedIds.map((id) => N.makeTombstone(id, nextTs(), 'not_found')),
-          ...miss.map((id) => N.makeTombstone(id, nextTs(), 'unavailable')),
+          ...lp.deletedIds.map(tomb('not_found')),
+          ...chunk.filter((c) => !got.has(c)).map(tomb('unavailable')),
         ];
         await save({ items }, afterF());
       }

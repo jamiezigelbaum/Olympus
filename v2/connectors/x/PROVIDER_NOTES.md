@@ -50,15 +50,18 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
   stops before emitting `last: true`, leaving existing memberships intact until a resumed or
   retried pass finishes.
 - **Explicit post lookup (`GET /2/tweets?ids=...`):** Runs only when posts are explicitly
-  asked for by ID via `cursor.lookup_ids`, never for folder memberships. Requests are bounded
+  asked for by ID via `cursor.lookup_ids`, never for folder memberships. Total lookup IDs are
+  bounded by the exported named constant `X_LOOKUP_MAX_IDS = 200` (refused with `item_bad`
+  before any request if exceeded; never silently truncated), and per-call requests are bounded
   by the exported named constant `X_LOOKUP_BATCH_SIZE = 10` (holding at most $0.05 per call,
   1/10 of the $0.50 daily cap).
 - **O(1) cursor (rule 8):** The cursor holds only `user_id`, `high_water_ms`,
   `folders_synced_at`, `known_folder_ids` (configuration), an in-progress bookmark walk
   (`phase`, `walk_anchor_ms`, `walk_offset`, `emitted_in_walk`, `next_token`,
   `consecutive_known`), an in-progress folder pass (`next_folder_ids`, `folder_index`,
-  `folder_token`, `folder_listing`), and remaining explicit `lookup_ids`. Nothing in the
-  cursor or in memory is keyed by a bookmark or grows with bookmark or membership count.
+  `folder_token`, `folder_listing`), and remaining explicit `lookup_ids` (at most
+  `X_LOOKUP_MAX_IDS`). Nothing in the cursor or in memory is keyed by a bookmark or grows with
+  bookmark or membership count.
 
 ## Rate Limits and Pay-Per-Use Pricing (Amendment 34)
 - **Rate limits (`https://docs.x.com/x-api/fundamentals/rate-limits`):** 15-minute per-user

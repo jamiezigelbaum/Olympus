@@ -52,12 +52,25 @@ function okJson(body: unknown): ConnectorHttpResponse {
   return { outcome: 'ok', status: 200, headers: {}, bodyText: JSON.stringify(body) };
 }
 
+const SPEECH_PROGRAM = process.platform === 'darwin' ? '/usr/bin/say' : '/usr/bin/espeak-ng';
+
 function loadGeneratedLhXFixture(): LhXFixture {
-  const outDir = mkdtempSync(join(tmpdir(), 'olympus-l6-lh-'));
+  const parentDir = mkdtempSync(join(tmpdir(), 'olympus-l6-lh-'));
+  const outDir = join(parentDir, 'archive');
   const here = dirname(fileURLToPath(import.meta.url));
   const script = resolve(here, '../../../proving-ground/archive/generate.ts');
   try {
-    const args = [script, '--seed', '42', '--out', outDir, '--scale', 'small'];
+    const args = [
+      script,
+      '--seed',
+      '42',
+      '--out',
+      outDir,
+      '--speech-program',
+      SPEECH_PROGRAM,
+      '--scale',
+      'small',
+    ];
     const res = spawnSync(process.execPath, args, { encoding: 'utf8' });
     if (res.status !== 0) {
       throw new Error(`LH generator failed (${String(res.status)}): ${res.stderr || res.stdout}`);
@@ -65,7 +78,7 @@ function loadGeneratedLhXFixture(): LhXFixture {
     const raw = readFileSync(join(outDir, 'connectors', 'x-bookmarks.json'), 'utf8');
     return JSON.parse(raw) as LhXFixture;
   } finally {
-    rmSync(outDir, { recursive: true, force: true });
+    rmSync(parentDir, { recursive: true, force: true });
   }
 }
 

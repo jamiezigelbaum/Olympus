@@ -20,12 +20,14 @@ const OK = 200; // number-ok: HTTP success
 const source = createXConnector({ pageSize: 2 });
 const firstFolder = X_FOLDERS[0]!;
 const secondFolder = X_FOLDERS[1]!;
+const SPEECH_PROGRAM = process.platform === 'darwin' ? '/usr/bin/say' : '/usr/bin/espeak-ng';
 let archive: ArchiveReplay;
 
 beforeAll(async () => {
   archive = await withTempDir('olympus-l6c-', (dir) => {
-    generateArchive({ seed: 1, outDir: dir, scale: 'small' });
-    const raw = readFileSync(join(dir, 'connectors', 'x-bookmarks.json'), 'utf8');
+    const outDir = join(dir, 'archive');
+    generateArchive({ seed: 1, outDir, scale: 'small', speechProgram: SPEECH_PROGRAM });
+    const raw = readFileSync(join(outDir, 'connectors', 'x-bookmarks.json'), 'utf8');
     return JSON.parse(raw) as ArchiveReplay;
   });
 });
