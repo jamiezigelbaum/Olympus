@@ -167,7 +167,14 @@ export interface Store {
    */
   rescreenItem(itemId: string): Promise<RescreenItemResult>;
 
-  // Scoped reads: every method calls assertMintedReadScope(scope) first (R15, freeze review D)
+  // Scoped reads (R15, freeze review D, L0 Amendment 24):
+  // - Every method taking a `ReadScope` calls `assertMintedReadScope(scope)` first.
+  // - One predicate decides whether a row's content is withheld, and every method that takes a
+  //   `ReadScope` uses it: a row above Private is returned with its content only if
+  //   `scope.maxLevel >= row.tier` and, when `scope.secureUnits` is present,
+  //   `scope.secureUnits.has(secureUnitKey(row))`. Every other row above Private is returned
+  //   byte-identical to what a Private scope returns for it, and every count in the result agrees.
+  // - The level is read in the same statement as the content.
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
   getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]>;
   listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult>;

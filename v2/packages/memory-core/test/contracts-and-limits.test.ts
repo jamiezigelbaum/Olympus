@@ -41,6 +41,7 @@ import {
   mergeLimitsOverrides,
   parseLimitsYaml,
   requiresOwnerTapToRaise,
+  secureUnitKey,
   type AnswerCoverage,
   type AttachmentSummary,
   type ChunkMemberInput,
@@ -144,6 +145,7 @@ import {
   VERBS_CONTRACT_METHODS,
   collectSideDoorIssues,
 } from '../conformance/no-side-doors.ts';
+import { extractScopedStoreMethods } from '../conformance/store-scope-units.ts';
 
 describe('L0 memory-core contracts, types, and limits', () => {
   let hookCount = 0;
@@ -1187,6 +1189,99 @@ describe('L0 memory-core contracts, types, and limits', () => {
     );
     expect(out.accepted).toBe(1);
     expect(out.errors?.[0]?.external_id).toBe('ext-bad');
+  });
+
+  test('Amendment 24 (part A): secureUnitKey, ReadScope.secureUnits minting rules, and scoped method extraction', () => {
+    expect(secureUnitKey({ id: 'item-1', conversation_id: 'chat-42' })).toBe('conv:chat-42');
+    expect(secureUnitKey({ id: 'item-1', conversation_id: null })).toBe('item:item-1');
+
+    const priv = createPrivateReadScope('a24-priv');
+    expect('secureUnits' in priv).toBe(false);
+    expect(priv.secureUnits).toBeUndefined();
+
+    const unrestricted = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-sec',
+      reason: 'unrestricted secure scope',
+    });
+    expect('secureUnits' in unrestricted).toBe(false);
+    expect(unrestricted.secureUnits).toBeUndefined();
+
+    const inputSet = new Set(['conv:chat-1', 'item:item-2']);
+    const unitScoped = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-units',
+      reason: 'under raw secure limit',
+      secureUnits: inputSet,
+    });
+    expect(Object.isFrozen(unitScoped)).toBe(true);
+    expect(isMintedReadScope(unitScoped)).toBe(true);
+    expect(() => assertMintedReadScope(unitScoped)).not.toThrow();
+    expect(unitScoped.secureUnits?.has('conv:chat-1')).toBe(true);
+    expect(unitScoped.secureUnits?.has('item:item-2')).toBe(true);
+    // Copying: mutating the caller's set after minting must not affect the minted scope.
+    inputSet.add('item:sneaky');
+    expect(unitScoped.secureUnits?.has('item:sneaky')).toBe(false);
+
+    // Empty set is allowed.
+    const emptyScoped = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-empty',
+      reason: 'empty secureUnits allowed',
+      secureUnits: new Set<string>(),
+    });
+    expect(emptyScoped.secureUnits?.size).toBe(0);
+    expect(isMintedReadScope(emptyScoped)).toBe(true);
+
+    // Non-Secure maxLevel with secureUnits throws.
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_PRIVATE,
+        callerId: 'a24-bad',
+        reason: 'private with secureUnits',
+        secureUnits: new Set(['item:1']),
+      }),
+    ).toThrow(/LEVEL_SECURE|secureUnits/i);
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_RESERVED_LOCAL,
+        callerId: 'a24-bad',
+        reason: 'reserved with secureUnits',
+        secureUnits: new Set(['item:1']),
+      }),
+    ).toThrow(/LEVEL_SECURE|secureUnits/i);
+    expect(() =>
+      createElevatedReadScope({
+        maxLevel: LEVEL_SECRET as never,
+        callerId: 'a24-bad',
+        reason: 'secret with secureUnits',
+        secureUnits: new Set(['item:1']),
+      }),
+    ).toThrow();
+
+    // Hand-made and spread objects carrying secureUnits are rejected as unminted.
+    const forgedPlain = {
+      maxLevel: LEVEL_SECURE,
+      callerId: 'forger',
+      reason: 'forged',
+      secureUnits: new Set(['item:1']),
+    } as unknown as ReadScope;
+    const forgedSpread = { ...unrestricted, secureUnits: new Set(['item:1']) } as ReadScope;
+    const forgedCopy = { ...unitScoped } as ReadScope;
+    for (const forged of [forgedPlain, forgedSpread, forgedCopy]) {
+      expect(isMintedReadScope(forged)).toBe(false);
+      expect(() => assertMintedReadScope(forged)).toThrow('Unminted');
+    }
+
+    // Scoped method extraction from contracts/store.ts finds all 15 ReadScope methods.
+    const scopedMethods = extractScopedStoreMethods();
+    expect(scopedMethods).toHaveLength(15);
+    expect(scopedMethods).toContain('getItem');
+    expect(scopedMethods).toContain('listItems');
+    expect(scopedMethods).toContain('searchFts');
+    expect(scopedMethods).toContain('searchVectors');
+    expect(scopedMethods).toContain('getReplyEdges');
+    expect(scopedMethods).toContain('getCoverageStats');
   });
 });
 
