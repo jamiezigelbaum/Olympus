@@ -1,13 +1,4 @@
-/**
- * Wall 5 & Step 7 (One program, one door, read-before-write):
- * Usage: bun v2/proving-ground/grader/run.ts <run-file.json>
- * - Takes exactly one validated run-file argument; rejects all CLI flags.
- * - Reads every input whole through `RunInputs` and seals them before any write.
- * - Creates one fresh `output_dir` (non-recursive) and fixed `proxy.log` / `record.json`
- *   handles after sealing.
- * - Starts the integrated private/secure model proxies before contacting the engine.
- * - Decides the milestone verdict via `validateMilestoneRecord` alone (exit 0/1/2).
- */
+// Usage: bun v2/proving-ground/grader/run.ts <run-file.json> — seal all inputs before creating outputs.
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createFreshOutputDir } from '../archive/util.ts';
 import type { ArchiveScale, CanaryEntry } from '../archive/world.ts';
@@ -22,7 +13,6 @@ import {
 } from './grade.ts';
 import { startRunProxies, type ModelsFileDoc } from './proxy.ts';
 import {
-  assertKnownCeilings,
   buildMilestoneRecord,
   countNamedLimits,
   DEFAULT_INPUT_SEED,
@@ -126,7 +116,6 @@ function readAndSealRunInputs(runFilePath: string): SealedRunBundle {
     resolve(config.ceilings_file),
     'ceilings',
   );
-  assertKnownCeilings(ceilings);
   const p10Path = resolve(config.p10_result);
   const p10Result = loadP10Result(p10Path, inputs);
   const evidencePath = resolve(config.target_evidence);
@@ -188,7 +177,6 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
   const { proxyLog, recordOut } = openRunOutputs(run);
 
   let proxy: Awaited<ReturnType<typeof startRunProxies>>;
-  let wroteRecord = false;
   try {
     proxy = await startRunProxies({
       log: proxyLog,
@@ -260,10 +248,9 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
     });
     record.verdict = decision.status;
     recordOut.write(JSON.stringify(record, null, 2) + '\n');
-    wroteRecord = true;
     return decision.exitCode;
   } catch (err) {
-    if (!wroteRecord) recordOut.write('null\n');
+    recordOut.write('null\n');
     throw err;
   } finally {
     recordOut.close();

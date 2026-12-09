@@ -1,17 +1,12 @@
-/**
- * Wall 1, Wall 5.2 & Step 6 (One decode, one loader, one handle writer): single
- * Ajv JSON Schema validator and the SOLE file in the grader that opens/reads/writes
- * files or calls `JSON.parse`. Every grader output is created with exclusive create
- * (`wx`) and written solely through its open handle; run inputs are opened once and
- * read through one handle.
- */
+// Sole file-I/O and JSON.parse boundary: outputs use exclusive handle creation,
+// and run inputs are read once through a single handle before sealing.
 import { closeSync, openSync, readSync, writeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { Ajv, type SchemaObject, type ValidateFunction } from 'ajv';
 import ts from 'typescript';
-import type { ItemFilter, MediaKind } from '../../packages/memory-core/src/types.ts';
+import type { ItemFilter } from '../../packages/memory-core/src/types.ts';
 import { ENGINE_V1_ROUTES } from '../../packages/olympus/src/engine/api-types.ts';
-import type { AskSpec, CheckSpec, ToolName, TurnContext } from '../archive/asks.ts';
+import type { AskSpec, CheckSpec, ToolName } from '../archive/asks.ts';
 import type { RunConfig } from './run.ts';
 
 const V2_DIR = resolve(dirname(new URL(import.meta.url).pathname), '../..');
@@ -410,7 +405,6 @@ export function schemaFromType(
 }
 
 export const TOOLS = schemaFromType('ToolName').enum as readonly ToolName[];
-export const TURN_CONTEXTS = schemaFromType('TurnContext').enum as readonly TurnContext[];
 export const TARGET_STATES = [
   'live',
   'superseded',
@@ -425,7 +419,6 @@ export const TARGET_STATES = [
 export const FILTER_KEYS = Object.keys(
   schemaFromType('ItemFilter').properties ?? {},
 ) as readonly (keyof ItemFilter)[];
-export const MEDIA_KINDS = schemaFromType('MediaKind').enum as readonly MediaKind[];
 const runKeys = Object.keys(schemaFromType('RunConfig').properties ?? {}) as (keyof RunConfig)[];
 const runNonInputPath = wSet('run_id engine_url output_dir poll_max_attempts poll_interval_ms');
 export const RUN_INPUT_PATH_FIELDS = runKeys.filter((k) => !runNonInputPath.has(k));
@@ -503,9 +496,20 @@ export class SealedRunInputs {
   readText(filePath: string): string {
     return this.readBytes(filePath).toString('utf8');
   }
+}
 
-  loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
-    return parseDocumentBytes<T>(this.readBytes(filePath), name);
+function readDocumentBytes(
+  filePath: string,
+  name: DocumentSchemaName,
+  read: (p: string) => Buffer = readBytesViaHandle,
+): Buffer {
+  try {
+    return read(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`document_missing:${name}:${filePath}`);
+    }
+    throw err;
   }
 }
 
@@ -533,16 +537,10 @@ export class RunInputs {
   }
 
   loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
-    let bytes: Buffer;
-    try {
-      bytes = this.readBytes(filePath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        throw new Error(`document_missing:${name}:${filePath}`);
-      }
-      throw err;
-    }
-    return parseDocumentBytes<T>(bytes, name);
+    return parseDocumentBytes<T>(
+      readDocumentBytes(filePath, name, (p) => this.readBytes(p)),
+      name,
+    );
   }
 
   seal(): SealedRunInputs {
@@ -694,28 +692,11 @@ export function parseDocumentBytes<T>(bytes: Buffer, name: DocumentSchemaName): 
 }
 
 export function loadDocument<T>(filePath: string, name: DocumentSchemaName): T {
-  let bytes: Buffer;
-  try {
-    bytes = readBytesViaHandle(filePath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error(`document_missing:${name}:${filePath}`);
-    }
-    throw err;
-  }
-  return parseDocumentBytes<T>(bytes, name);
+  return parseDocumentBytes<T>(readDocumentBytes(filePath, name), name);
 }
 
 export function loadJsonLines<T>(filePath: string, name: DocumentSchemaName) {
-  let text: string;
-  try {
-    text = readTextFile(filePath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error(`document_missing:${name}:${filePath}`);
-    }
-    throw err;
-  }
+  const text = readDocumentBytes(filePath, name).toString('utf8');
   const fn = DOCUMENT_VALIDATORS[name];
   const records: T[] = [];
   let unparseable = 0;
