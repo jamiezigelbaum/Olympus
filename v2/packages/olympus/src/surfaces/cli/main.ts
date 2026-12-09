@@ -1,16 +1,15 @@
-// Local Olympus CLI (`olympus`): setup, status, doctor, list, read, search, answer, import.
+// Local Olympus CLI (`olympus`): setup, status, doctor, list, read, search, answer.
 // Client of /v1 only; uses only its own registered CLI bearer; single wait budget per call (R36).
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   AnswerInput,
   ListGroupBy,
   ListInput,
   ListKind,
   ListSort,
-  NormalizedBatch,
-  NormalizedItem,
   ReadInput,
   ReadOrder,
   SearchInput,
@@ -18,12 +17,14 @@ import type {
   TurnFacts,
   VerbOutcome,
 } from '@olympus/memory-core';
-import type { IngestRequest, IngestResponse, ManageResult } from '../../engine/api-types.ts';
+import type { ManageResult } from '../../engine/api-types.ts';
+import type { InstallFacts } from '../../install-defaults.ts';
 import {
   ENGINE_DOWN_MESSAGE,
   EngineUnavailableError,
   createEngineSurfaceClient,
-  findLimitValue,
+  readInstallFacts,
+  resolveSurfaceInstall,
   type EngineSurfaceClient,
   type EngineSurfaceClientOptions,
 } from '../mcp/client.ts';
@@ -39,7 +40,6 @@ import {
 import {
   formatAnswerPlain,
   formatDoctorPlain,
-  formatImportPlain,
   formatJson,
   formatListPlain,
   formatReadPlain,
@@ -59,6 +59,7 @@ export interface RunCliOptions {
   readonly client?: EngineSurfaceClient;
   readonly setupProvisioner?: CliSetupProvisioner;
   readonly sessionId?: string;
+  readonly installFacts?: InstallFacts;
 }
 
 export interface RunCliResult {
@@ -67,87 +68,8 @@ export interface RunCliResult {
   readonly stderr: string;
 }
 
-const USAGE =
-  'Usage: olympus <setup|status|doctor|list|read|search|answer|import> [options] [--json]\n';
-
-async function runImportFile(
-  filePath: string,
-  p: ParsedArgs,
-  client: EngineSurfaceClient,
-): Promise<IngestResponse> {
-  const raw = (await readFile(filePath, 'utf8')).trim();
-  if (!raw) {
-    throw new Error(`Import file is empty: ${filePath}`);
-  }
-  let accountId = flagStr(p, 'account-id');
-  let source = flagStr(p, 'source');
-  let part = flagStr(p, 'part') ?? 'import';
-  let doc: Record<string, unknown> | null = null;
-  try {
-    const v = JSON.parse(raw) as unknown;
-    if (v && typeof v === 'object' && !Array.isArray(v)) {
-      doc = v as Record<string, unknown>;
-    }
-  } catch {
-    // Treat as JSONL when not a single JSON object.
-  }
-
-  let batch: NormalizedBatch;
-  if (doc?.batch && typeof doc.batch === 'object' && !Array.isArray(doc.batch)) {
-    accountId ??= typeof doc.account_id === 'string' ? doc.account_id : undefined;
-    source ??= typeof doc.source === 'string' ? doc.source : undefined;
-    part = flagStr(p, 'part') ?? (typeof doc.part === 'string' ? doc.part : 'import');
-    batch = doc.batch as NormalizedBatch;
-  } else if (doc) {
-    batch = Array.isArray(doc.items)
-      ? (doc as unknown as NormalizedBatch)
-      : { items: [doc as unknown as NormalizedItem] };
-  } else {
-    const items = raw
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as NormalizedItem);
-    batch = { items };
-  }
-  if (!accountId || !source) {
-    throw new Error('import requires --source and --account-id (or fields in JSON envelope)');
-  }
-
-  const status = await client.status();
-  const maxItems = Math.max(1, findLimitValue(status.limits, 'PUSH_BATCH_MAX_ITEMS'));
-  let accepted = 0;
-  let created = 0;
-  let updated = 0;
-  let rejected = 0;
-  const errors: NonNullable<IngestResponse['errors']>[number][] = [];
-  for (let i = 0; i < Math.max(1, batch.items.length); i += maxItems) {
-    const res = await client.ingest({
-      account_id: accountId,
-      source,
-      part,
-      batch: {
-        ...batch,
-        items: batch.items.slice(i, i + maxItems),
-        ...(i > 0 ? { conversations: undefined, folders: undefined, edges: undefined } : {}),
-      },
-    } satisfies IngestRequest);
-    accepted += res.accepted;
-    created += res.created;
-    updated += res.updated;
-    rejected += res.rejected;
-    if (res.errors) {
-      errors.push(...res.errors);
-    }
-  }
-  return {
-    accepted,
-    created,
-    updated,
-    rejected,
-    ...(errors.length > 0 ? { errors } : {}),
-  };
-}
+const KNOWN_COMMANDS = new Set(['setup', 'status', 'doctor', 'list', 'read', 'search', 'answer']);
+const USAGE = 'Usage: olympus <setup|status|doctor|list|read|search|answer> [options] [--json]\n';
 
 export async function runCli(
   argv: readonly string[],
@@ -164,6 +86,9 @@ export async function runCli(
   if (!p.command || p.bools.get('help') === true) {
     return { exitCode: 0, stdout: USAGE, stderr: '' };
   }
+  if (!KNOWN_COMMANDS.has(p.command)) {
+    return { exitCode: 2, stdout: '', stderr: `Unknown command: ${p.command}\n${USAGE}` };
+  }
 
   const emit = (data: unknown, plain: string): RunCliResult => ({
     exitCode: 0,
@@ -176,6 +101,7 @@ export async function runCli(
       const res = await runCliSetup({
         dataDir: flagStr(p, 'data-dir'),
         port: flagInt(p, 'port'),
+        installFacts: options.installFacts,
         provisioner: options.setupProvisioner,
       });
       return emit(res, formatSetupPlain(res));
@@ -183,7 +109,17 @@ export async function runCli(
 
     const client =
       options.client ??
-      createCliSurfaceClient({ dataDir: flagStr(p, 'data-dir'), port: flagInt(p, 'port') });
+      (() => {
+        const install = resolveSurfaceInstall(
+          { dataDir: flagStr(p, 'data-dir'), port: flagInt(p, 'port') },
+          options.installFacts,
+        );
+        return createCliSurfaceClient({
+          dataDir: install.dataDir,
+          host: install.host,
+          port: install.port,
+        });
+      })();
     const turn: TurnFacts = {
       session_id: options.sessionId ?? `cli_${randomUUID()}`,
       session_kind: 'cli',
@@ -292,14 +228,6 @@ export async function runCli(
           formatAnswerPlain,
         );
       }
-      case 'import': {
-        const filePath = p.positionals[0];
-        if (!filePath) {
-          return { exitCode: 2, stdout: '', stderr: 'import requires a file path\n' };
-        }
-        const res = await runImportFile(filePath, p, client);
-        return emit(res, formatImportPlain(res));
-      }
       default:
         return { exitCode: 2, stdout: '', stderr: `Unknown command: ${p.command}\n${USAGE}` };
     }
@@ -319,10 +247,11 @@ export async function runCli(
 const isMain =
   typeof process !== 'undefined' &&
   typeof process.argv[1] === 'string' &&
-  resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
   const res = await runCli(process.argv.slice(2), {
+    installFacts: readInstallFacts(process.platform, homedir(), process.env),
     setupProvisioner: DEFAULT_SETUP_PROVISIONER,
   });
   if (res.stdout) {

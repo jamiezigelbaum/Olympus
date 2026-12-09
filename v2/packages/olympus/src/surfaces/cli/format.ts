@@ -8,7 +8,7 @@ import type {
   SearchHit,
   SearchResult,
 } from '@olympus/memory-core';
-import type { IngestResponse, ManageResult, StatusResponse } from '../../engine/api-types.ts';
+import type { ManageResult, StatusResponse } from '../../engine/api-types.ts';
 import type { CliSetupResult } from './setup.ts';
 
 export const CLI_SECURE_NOTICE =
@@ -196,12 +196,4 @@ export function formatAnswerPlain(res: AnswerResult): string {
   }
   lines.push(`Model: ${res.model_used} (${res.coverage.items_considered} item(s) considered)`);
   return `${lines.join('\n')}\n`;
-}
-
-export function formatImportPlain(res: IngestResponse): string {
-  return [
-    `Imported: ${res.accepted} accepted (${res.created} created, ${res.updated} updated, ${res.rejected} rejected)`,
-    ...(res.errors ?? []).map((e) => `  error ${e.external_id}: ${e.message}`),
-    '',
-  ].join('\n');
 }

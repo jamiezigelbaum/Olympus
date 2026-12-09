@@ -1,16 +1,21 @@
-// L5b tests: CLI SurfaceClient conformance, R36 single wait,
+// L5b tests: CLI SurfaceClient conformance, R36 single wait, Amendment 22 defaults,
 // single-gate privacy enforcement (with deliberate-break receipt), Amendment 8 & 9, engine down.
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { runSurfaceClientConformance } from '../../memory-core/conformance/surface-client.ts';
-import { ENGINE_V1_ROUTES, type IngestRequest } from '../src/engine/api-types.ts';
-import { ENGINE_DOWN_MESSAGE, resolveSurfaceTokenPath } from '../src/surfaces/mcp/client.ts';
+import { ENGINE_V1_ROUTES } from '../src/engine/api-types.ts';
+import { resolveInstall, surfaceTokenPath } from '../src/install-defaults.ts';
+import { ENGINE_DOWN_MESSAGE } from '../src/surfaces/mcp/client.ts';
 import {
   CLI_SECURE_NOTICE,
   createCliSurfaceClient,
   runCli,
+  runCliSetup,
   type CliSetupProvisioner,
 } from '../src/surfaces/cli/index.ts';
 import {
@@ -182,79 +187,6 @@ describe('L5b command line (`olympus`)', () => {
     } finally {
       await engine.close();
     }
-  });
-
-  test('Amendment 8: import chunks JSONL using PUSH_BATCH_MAX_ITEMS from StatusResponse.limits', async () => {
-    await withTempDir('olympus-cli-import-', async (dir) => {
-      const engine = await startFakeEngine({ limitOverrides: { PUSH_BATCH_MAX_ITEMS: 3 } });
-      try {
-        const client = createCliSurfaceClient({ baseUrl: engine.url, token: 'oly_test_cli_token' });
-
-        const jsonFile = join(dir, 'envelope.json');
-        const envelope: IngestRequest = {
-          account_id: 'acc-import',
-          source: 'synth_archive',
-          part: 'export',
-          batch: {
-            items: [
-              {
-                external_id: 'ext-1',
-                part: 'export',
-                media_kind: 'text',
-                message_kind: 'message',
-                title: 'Exported Note',
-                body_text: 'Body',
-                saved_at: 1_700_000_000_000,
-              },
-            ],
-          },
-        };
-        await writeFile(jsonFile, JSON.stringify(envelope), 'utf8');
-        const res1 = await runCli(['import', jsonFile], { client });
-        expect(res1.exitCode).toBe(0);
-        expect(res1.stdout).toContain('1 accepted');
-
-        // 7 items with engine PUSH_BATCH_MAX_ITEMS=3 must produce 3 /v1/ingest calls (3 + 3 + 1).
-        const total = 7;
-        const jsonlFile = join(dir, 'items.jsonl');
-        const lines = Array.from({ length: total }, (_, i) =>
-          JSON.stringify({
-            external_id: `line-${i}`,
-            media_kind: 'text',
-            message_kind: 'message',
-            title: `Item ${i}`,
-            body_text: `Text ${i}`,
-            saved_at: 1_700_000_000_000 + i,
-          }),
-        );
-        await writeFile(jsonlFile, `${lines.join('\n')}\n`, 'utf8');
-
-        const ingestBefore = engine.requests.filter(
-          (r) => r.path === ENGINE_V1_ROUTES.ingest,
-        ).length;
-        const res2 = await runCli(
-          [
-            'import',
-            jsonlFile,
-            '--source',
-            'synth_archive',
-            '--account-id',
-            'acc-import',
-            '--json',
-          ],
-          { client },
-        );
-        expect(res2.exitCode).toBe(0);
-        const parsed = JSON.parse(res2.stdout) as { accepted: number };
-        expect(parsed.accepted).toBe(total);
-        const ingestAfter = engine.requests.filter(
-          (r) => r.path === ENGINE_V1_ROUTES.ingest,
-        ).length;
-        expect(ingestAfter - ingestBefore).toBe(3);
-      } finally {
-        await engine.close();
-      }
-    });
   });
 
   test('CLI rejects arbitrary --token-path bearer files (must use only its own registered CLI bearer)', async () => {
@@ -439,7 +371,7 @@ describe('L5b command line (`olympus`)', () => {
         // First attempt returns an unregistered token: status fails and setup cleans up the token file.
         const rejected = await runCli(['setup', ...flags], { setupProvisioner: provisioner });
         expect(rejected.exitCode).toBe(1);
-        const tokenPath = resolveSurfaceTokenPath(dataDir, 'cli');
+        const tokenPath = surfaceTokenPath(dataDir, 'cli');
         await expect(readFile(tokenPath, 'utf8')).rejects.toThrow();
 
         // Retry with valid token succeeds, then a second run leaves service and token untouched.
@@ -470,6 +402,178 @@ describe('L5b command line (`olympus`)', () => {
         expect(unreachable.exitCode).toBe(1);
         expect(unreachable.stderr.trim()).toBe(ENGINE_DOWN_MESSAGE);
         expect(issuedCount).toBe(2);
+      } finally {
+        await engine.close();
+      }
+    });
+  });
+
+  test('Amendment 22: CLI entry resolves platform defaults, reads surfaceTokenPath, and refuses ~/.olympus', async () => {
+    const cliEntry = fileURLToPath(new URL('../src/surfaces/cli/main.ts', import.meta.url));
+    const mcpEntry = fileURLToPath(new URL('../src/surfaces/mcp/server.ts', import.meta.url));
+    const runEntry = (entryPath: string, args: string[], env: Record<string, string>) =>
+      new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolveProc, reject) => {
+        execFile(process.execPath, [entryPath, ...args], { env }, (error, stdout, stderr) => {
+          const exitCode = error ? error.code : 0;
+          if (typeof exitCode !== 'number') {
+            reject(error);
+            return;
+          }
+          resolveProc({ exitCode, stdout, stderr });
+        });
+      });
+
+    await withTempDir('olympus-a22-defaults-', async (home) => {
+      const platform = process.platform as 'darwin' | 'linux';
+      const defaultDir = resolveInstall({}, { platform, home, env: {} }).dataDir;
+      const cliTokenFile = surfaceTokenPath(defaultDir, 'cli');
+      await mkdir(join(defaultDir, 'tokens'), { recursive: true });
+      await writeFile(cliTokenFile, 'oly_test_cli_token\n', 'utf8');
+
+      // Real CLI entry uses Amendment 22 default data folder (not ~/.olympus) and OLYMPUS_PORT.
+      const okRes = await runEntry(cliEntry, ['status', '--json'], {
+        HOME: home,
+        OLYMPUS_PORT: String(sharedEngine.port),
+      });
+      expect(okRes.exitCode).toBe(0);
+      expect((JSON.parse(okRes.stdout) as { summary_line: string }).summary_line).toBe(
+        'All sources healthy',
+      );
+
+      // Refuses ~/.olympus both as literal relative path and as expanded <home>/.olympus.
+      const legacyDir = join(home, '.olympus');
+      const refusedEnv = await runEntry(cliEntry, ['status'], {
+        HOME: home,
+        OLYMPUS_DATA_DIR: legacyDir,
+        OLYMPUS_PORT: String(sharedEngine.port),
+      });
+      expect(refusedEnv.exitCode).toBe(1);
+      expect(refusedEnv.stderr).toContain('.olympus');
+
+      const refusedTilde = await runEntry(cliEntry, ['status', '--data-dir', '~/.olympus'], {
+        HOME: home,
+        OLYMPUS_PORT: String(sharedEngine.port),
+      });
+      expect(refusedTilde.exitCode).toBe(1);
+      expect(refusedTilde.stderr).toContain('absolute path');
+
+      // Real MCP entry uses Amendment 22 default data folder and OLYMPUS_PORT over stdio.
+      const mcpTokenFile = surfaceTokenPath(defaultDir, 'mcp');
+      await writeFile(mcpTokenFile, 'oly_test_mcp_token\n', 'utf8');
+      const mcpChild = spawn(process.execPath, [mcpEntry], {
+        env: { HOME: home, OLYMPUS_PORT: String(sharedEngine.port) },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const mcpLines = createInterface({ input: mcpChild.stdout! })[Symbol.asyncIterator]();
+      try {
+        mcpChild.stdin!.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-03-26',
+              capabilities: {},
+              clientInfo: { name: 'a22-probe', version: '1.0.0' },
+            },
+          })}\n`,
+        );
+        const initMsg = JSON.parse((await mcpLines.next()).value) as { id: number };
+        expect(initMsg.id).toBe(1);
+        mcpChild.stdin!.write(
+          `${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`,
+        );
+        mcpChild.stdin!.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`,
+        );
+        const listMsg = JSON.parse((await mcpLines.next()).value) as {
+          id: number;
+          result: { tools: Array<{ name: string }> };
+        };
+        expect(listMsg.id).toBe(2);
+        expect(listMsg.result.tools.map((t) => t.name)).toContain('olympus_list');
+      } finally {
+        mcpChild.stdin!.end();
+        mcpChild.kill();
+      }
+
+      // Real MCP entry also refuses ~/.olympus at startup.
+      const mcpRefused = await runEntry(mcpEntry, [], {
+        HOME: home,
+        OLYMPUS_DATA_DIR: legacyDir,
+        OLYMPUS_PORT: String(sharedEngine.port),
+      });
+      expect(mcpRefused.exitCode).not.toBe(0);
+      expect(mcpRefused.stderr).toContain('.olympus');
+    });
+  });
+
+  test('Amendment 22: setup uses passed-in home and PATH, and errors naming missing program', async () => {
+    await withTempDir('olympus-setup-path-', async (dir) => {
+      const tokens: Record<string, FakeTokenInfo> = {};
+      const engine = await startFakeEngine({ tokens });
+      try {
+        const dataDir = join(dir, 'data');
+        const emptyBin = join(dir, 'empty-bin');
+        const fakeBin = join(dir, 'fake-bin');
+        const servicePath = join(dir, 'service', 'olympus.plist');
+        const callLog = join(dir, 'launchctl-args.log');
+        await mkdir(emptyBin, { recursive: true });
+        await mkdir(fakeBin, { recursive: true });
+
+        const provisioner: CliSetupProvisioner = {
+          renderServiceFile: () => ({ path: servicePath, content: 'plist-content\n' }),
+          issueCliToken: async () => {
+            const tok = 'oly_setup_path_token';
+            tokens[tok] = { surface: 'cli' };
+            return { token: tok };
+          },
+        };
+
+        // Missing launchctl in passed-in PATH throws an error naming launchctl.
+        await expect(
+          runCliSetup({
+            dataDir,
+            port: engine.port,
+            platform: 'darwin',
+            homeDir: dir,
+            pathEnv: emptyBin,
+            provisioner,
+          }),
+        ).rejects.toThrow(/launchctl/);
+
+        // Missing systemctl on linux throws an error naming systemctl.
+        await expect(
+          runCliSetup({
+            dataDir,
+            port: engine.port,
+            platform: 'linux',
+            homeDir: dir,
+            pathEnv: emptyBin,
+            provisioner,
+          }),
+        ).rejects.toThrow(/systemctl/);
+
+        // With launchctl present in passed-in PATH, setup executes it with passed-in HOME and PATH.
+        const fakeLaunchctl = join(fakeBin, 'launchctl');
+        await writeFile(
+          fakeLaunchctl,
+          `#!/bin/sh\nprintf '%s|%s|%s\n' "$HOME" "$PATH" "$*" > "${callLog}"\n`,
+          'utf8',
+        );
+        await chmod(fakeLaunchctl, 0o755);
+
+        const res = await runCliSetup({
+          dataDir,
+          port: engine.port,
+          platform: 'darwin',
+          homeDir: dir,
+          pathEnv: fakeBin,
+          provisioner,
+        });
+        expect(res.authenticated).toBe(true);
+        const logged = (await readFile(callLog, 'utf8')).trim();
+        expect(logged).toBe(`${dir}|${fakeBin}|load -w ${servicePath}`);
       } finally {
         await engine.close();
       }

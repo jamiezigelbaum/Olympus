@@ -33,7 +33,6 @@ const VALUE_FLAGS = new Set([
   'last-n',
   'order',
   'span',
-  'part',
 ]);
 
 const BOOL_FLAGS = new Set(['json', 'help', 'fix', 'from-me', 'has-attachment', 'deep-read']);

@@ -1,17 +1,25 @@
 // Milestone 1 `olympus setup`: install engine service, start and wait for engine,
 // issue CLI token, verify bearer auth, and print dashboard URL (Plan 11.8, 11.11, R17, R27).
 import { execFile } from 'node:child_process';
-import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { basename, dirname } from 'node:path';
+import {
+  access,
+  chmod,
+  constants as fsConstants,
+  mkdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { type InstallFacts, surfaceTokenPath } from '../../install-defaults.ts';
 import {
   EngineUnavailableError,
   createEngineSurfaceClient,
   readSurfaceToken,
-  resolveDataDir,
-  resolveEnginePort,
-  resolveSurfaceTokenPath,
+  rejectLegacyOlympusDir,
+  resolveSurfaceInstall,
 } from '../mcp/client.ts';
 
 const execFileAsync = promisify(execFile);
@@ -58,6 +66,17 @@ export interface CliSetupProvisioner {
   }): Promise<string> | string;
 }
 
+export interface RunCliSetupOptions {
+  readonly dataDir?: string;
+  readonly host?: string;
+  readonly port?: number;
+  readonly platform?: 'darwin' | 'linux';
+  readonly homeDir?: string;
+  readonly pathEnv?: string;
+  readonly installFacts?: InstallFacts;
+  readonly provisioner?: CliSetupProvisioner;
+}
+
 export interface CliSetupResult {
   readonly data_dir: string;
   readonly port: number;
@@ -80,20 +99,57 @@ async function readFileIfPresent(path: string): Promise<string | null> {
   }
 }
 
-export async function runCliSetup(options: {
-  readonly dataDir?: string;
-  readonly port?: number;
-  readonly provisioner?: CliSetupProvisioner;
-}): Promise<CliSetupResult> {
+export async function resolveProgramOnPath(
+  program: string,
+  pathEnv: string | undefined,
+): Promise<string> {
+  const dirs = (pathEnv ?? '').split(delimiter).filter((dir) => dir.length > 0);
+  for (const dir of dirs) {
+    const candidate = join(dir, program);
+    try {
+      const info = await stat(candidate);
+      if (!info.isFile()) {
+        continue;
+      }
+      await access(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // Keep checking the remaining directories in PATH.
+    }
+  }
+  const searched = dirs.length > 0 ? dirs.join(delimiter) : '(empty PATH)';
+  throw new Error(`Program "${program}" not found in PATH: ${searched}`);
+}
+
+export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetupResult> {
   const provisioner = options.provisioner;
   if (!provisioner) {
     throw new Error(SETUP_NO_INSTALLER_MESSAGE);
   }
 
-  const platform = provisioner.platform ?? process.platform;
-  const homeDir = provisioner.homeDir ?? homedir();
-  const dataDir = resolveDataDir(options.dataDir);
-  const port = resolveEnginePort(options.port);
+  const install = resolveSurfaceInstall(
+    { dataDir: options.dataDir, port: options.port },
+    options.installFacts,
+  );
+  const dataDir = install.dataDir;
+  const host = options.host ?? install.host;
+  const port = install.port;
+  const homeDir = options.homeDir ?? options.installFacts?.home ?? provisioner.homeDir;
+  if (!homeDir) {
+    throw new Error('setup requires homeDir to be provided');
+  }
+  rejectLegacyOlympusDir(dataDir, homeDir);
+
+  const rawPlatform = options.platform ?? provisioner.platform ?? options.installFacts?.platform;
+  if (rawPlatform !== undefined && rawPlatform !== 'darwin' && rawPlatform !== 'linux') {
+    throw new Error(`Unsupported platform: ${rawPlatform}`);
+  }
+  if (rawPlatform === undefined && !provisioner.startEngine) {
+    throw new Error(
+      'setup requires platform ("darwin" or "linux") when startEngine is not provided',
+    );
+  }
+  const platform: 'darwin' | 'linux' = rawPlatform ?? 'linux';
 
   // 1. Install the engine service file (no-op if identical on a repeat run).
   const spec = await provisioner.renderServiceFile({ platform, homeDir, dataDir, port });
@@ -105,20 +161,34 @@ export async function runCliSetup(options: {
   // 2. Start the engine service and verify it answers before issuing a token.
   if (provisioner.startEngine) {
     await provisioner.startEngine({ platform, servicePath: spec.path, dataDir, port });
-  } else if (platform === 'darwin') {
-    await execFileAsync('launchctl', ['load', '-w', spec.path]);
   } else {
-    await execFileAsync('systemctl', ['--user', 'enable', '--now', basename(spec.path)]);
+    const pathEnv = options.pathEnv ?? options.installFacts?.env.PATH;
+    const program = platform === 'darwin' ? 'launchctl' : 'systemctl';
+    const programPath = await resolveProgramOnPath(program, pathEnv);
+    const args =
+      platform === 'darwin'
+        ? ['load', '-w', spec.path]
+        : ['--user', 'enable', '--now', basename(spec.path)];
+    try {
+      await execFileAsync(programPath, args, {
+        env: { HOME: homeDir, PATH: pathEnv ?? '' },
+      });
+    } catch (err) {
+      if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
+        throw new Error(`Program "${program}" could not be executed at ${programPath}`);
+      }
+      throw err;
+    }
   }
 
-  const verifyClient = createEngineSurfaceClient({ surfaceKind: 'cli', dataDir, port });
+  const verifyClient = createEngineSurfaceClient({ surfaceKind: 'cli', dataDir, host, port });
   const health = await verifyClient.health();
   if (!health.reachable) {
     throw new EngineUnavailableError();
   }
 
   // 3. Issue and store the CLI bearer token if not already present, then verify auth.
-  const tokenPath = resolveSurfaceTokenPath(dataDir, 'cli');
+  const tokenPath = surfaceTokenPath(dataDir, 'cli');
   let tokenCreated = false;
   if (!(await readSurfaceToken(tokenPath))) {
     const issued = await provisioner.issueCliToken({ dataDir, label: 'Local CLI' });

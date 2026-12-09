@@ -1,8 +1,10 @@
 // Local MCP stdio server built on the official MIT-licensed MCP TypeScript SDK
 // (Plan 5, 6, 11.8, R18, R27, R36, Amendment 8 & 9).
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
@@ -40,6 +42,8 @@ import {
   EngineUnavailableError,
   createEngineSurfaceClient,
   findLimitValue,
+  readInstallFacts,
+  resolveSurfaceInstall,
   type EngineSurfaceClient,
   type EngineSurfaceClientOptions,
 } from './client.ts';
@@ -342,8 +346,16 @@ export async function startMcpStdioServer(
 const isMain =
   typeof process !== 'undefined' &&
   typeof process.argv[1] === 'string' &&
-  resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
-  await startMcpStdioServer({ client: createMcpSurfaceClient() });
+  const facts = readInstallFacts(process.platform, homedir(), process.env);
+  const install = resolveSurfaceInstall({}, facts);
+  await startMcpStdioServer({
+    client: createMcpSurfaceClient({
+      dataDir: install.dataDir,
+      host: install.host,
+      port: install.port,
+    }),
+  });
 }

@@ -18,8 +18,6 @@ import {
   type DecideApprovalResponse,
   type EngineReadResult,
   type HealthResponse,
-  type IngestRequest,
-  type IngestResponse,
   type ManageOperation,
   type ManageResult,
   type StatusResponse,
@@ -207,13 +205,6 @@ export async function startFakeEngine(
           limits: resolvedLimits.entries,
         };
         return json(res, 200, status);
-      }
-
-      if (method === 'POST' && path === ENGINE_V1_ROUTES.ingest) {
-        const ingest = body as unknown as IngestRequest;
-        const count = ingest.batch.items.length;
-        const resp: IngestResponse = { accepted: count, created: count, updated: 0, rejected: 0 };
-        return json(res, 200, resp);
       }
 
       if (method === 'POST' && /^\/v1\/approvals\/[^/]+\/decide$/.test(path)) {

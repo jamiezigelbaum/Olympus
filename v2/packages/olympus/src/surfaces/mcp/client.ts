@@ -1,7 +1,6 @@
 // Shared /v1 loopback HTTP client for local surfaces (MCP and CLI; Plan 11.8, R27, freeze review C).
 import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
 import type {
   AnswerInput,
   AnswerResult,
@@ -30,17 +29,18 @@ import {
   type DecideApprovalRequest,
   type DecideApprovalResponse,
   type HealthResponse,
-  type IngestRequest,
-  type IngestResponse,
   type ManageOperation,
   type ManageRequest,
   type ManageResult,
   type StatusResponse,
   type VerbReadResponse,
 } from '../../engine/api-types.ts';
-
-export const DEFAULT_ENGINE_PORT = 41_900; // number-ok: default loopback port when OLYMPUS_PORT unset
-const MAX_TCP_PORT = 65_535; // number-ok: TCP port ceiling
+import {
+  ENGINE_DEFAULT_HOST,
+  type InstallFacts,
+  resolveInstall,
+  surfaceTokenPath,
+} from '../../install-defaults.ts';
 
 export const ENGINE_DOWN_MESSAGE =
   'Olympus engine is not running or unreachable. ' +
@@ -77,6 +77,7 @@ export interface EngineSurfaceClientOptions {
   readonly surfaceKind: SurfaceKind;
   readonly baseUrl?: string;
   readonly dataDir?: string;
+  readonly host?: string;
   readonly port?: number;
   readonly token?: string;
   readonly fetchImpl?: typeof fetch;
@@ -86,7 +87,6 @@ export interface EngineSurfaceClient
   extends SurfaceClient<SurfaceManageInput | ManageOperation, SurfaceManageResult> {
   readonly baseUrl: string;
   status(): Promise<StatusResponse>;
-  ingest(request: IngestRequest): Promise<IngestResponse>;
   manageTyped(
     operation: ManageOperation,
     turn: TurnFacts,
@@ -94,25 +94,55 @@ export interface EngineSurfaceClient
   ): Promise<VerbOutcome<ManageResult>>;
 }
 
-export function resolveDataDir(explicit?: string): string {
-  return explicit ?? process.env.OLYMPUS_DATA_DIR ?? join(homedir(), '.olympus');
+export interface ResolvedSurfaceInstall {
+  readonly dataDir: string;
+  readonly host: string;
+  readonly port: number;
 }
 
-export function resolveSurfaceTokenPath(dataDir: string, surface: SurfaceKind): string {
-  return join(dataDir, 'tokens', `${surface}.token`);
-}
-
-export function resolveEnginePort(explicit?: number): number {
-  const port =
-    explicit !== undefined
-      ? explicit
-      : process.env.OLYMPUS_PORT
-        ? Number(process.env.OLYMPUS_PORT)
-        : DEFAULT_ENGINE_PORT;
-  if (!Number.isInteger(port) || port < 0 || port > MAX_TCP_PORT) {
-    throw new Error(`Invalid engine port: ${String(port)}`);
+export function readInstallFacts(
+  platform: string,
+  home: string,
+  env: Readonly<Record<string, string | undefined>>,
+): InstallFacts {
+  if (platform !== 'darwin' && platform !== 'linux') {
+    throw new Error(`Unsupported platform: ${platform}`);
   }
-  return port;
+  return { platform, home, env };
+}
+
+export function rejectLegacyOlympusDir(dataDir: string, home?: string): void {
+  const normalized = resolve(dataDir);
+  if (home !== undefined) {
+    const legacy = resolve(home, '.olympus');
+    const rel = relative(legacy, normalized);
+    if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
+      throw new Error(`Legacy data folder "${dataDir}" (~/.olympus) is refused in Olympus 2`);
+    }
+  }
+  if (basename(normalized) === '.olympus') {
+    throw new Error(`Legacy data folder "${dataDir}" (~/.olympus) is refused in Olympus 2`);
+  }
+}
+
+export function resolveSurfaceInstall(
+  explicit: { readonly dataDir?: string; readonly port?: number },
+  facts?: InstallFacts,
+): ResolvedSurfaceInstall {
+  if (facts) {
+    const resolved = resolveInstall(explicit, facts);
+    rejectLegacyOlympusDir(resolved.dataDir, facts.home);
+    return resolved;
+  }
+  if (explicit.dataDir === undefined) {
+    throw new Error('dataDir is required when install facts are not provided');
+  }
+  const resolved = resolveInstall(
+    { dataDir: explicit.dataDir, port: explicit.port },
+    { platform: 'linux', home: '/', env: {} },
+  );
+  rejectLegacyOlympusDir(resolved.dataDir);
+  return resolved;
 }
 
 export async function readSurfaceToken(tokenPath: string): Promise<string | null> {
@@ -159,11 +189,28 @@ function normalizeManageOp(op: SurfaceManageInput | ManageOperation): ManageOper
 export function createEngineSurfaceClient(
   options: EngineSurfaceClientOptions,
 ): EngineSurfaceClient {
-  const dataDir = resolveDataDir(options.dataDir);
-  const baseUrl = (
-    options.baseUrl ?? `http://127.0.0.1:${resolveEnginePort(options.port)}`
-  ).replace(/\/+$/, '');
-  const tokenPath = resolveSurfaceTokenPath(dataDir, options.surfaceKind);
+  let tokenPath: string | null = null;
+  if (options.dataDir !== undefined) {
+    if (!isAbsolute(options.dataDir)) {
+      throw new Error(`data folder must be an absolute path: ${options.dataDir}`);
+    }
+    rejectLegacyOlympusDir(options.dataDir);
+    tokenPath = surfaceTokenPath(options.dataDir, options.surfaceKind);
+  } else if (options.token === undefined) {
+    throw new Error('EngineSurfaceClient requires either dataDir or token');
+  }
+
+  let baseUrl: string;
+  if (options.baseUrl !== undefined) {
+    baseUrl = options.baseUrl.replace(/\/+$/, '');
+  } else {
+    const validated = resolveInstall(
+      { dataDir: options.dataDir ?? '/olympus-unused', port: options.port },
+      { platform: 'linux', home: '/', env: {} },
+    );
+    const host = options.host ?? ENGINE_DEFAULT_HOST;
+    baseUrl = `http://${host}:${validated.port}`;
+  }
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
   async function sendJson<T>(
@@ -236,7 +283,12 @@ export function createEngineSurfaceClient(
     body?: unknown,
     requireAuth = true,
   ): Promise<T> {
-    const token = options.token !== undefined ? options.token : await readSurfaceToken(tokenPath);
+    const token =
+      options.token !== undefined
+        ? options.token
+        : tokenPath !== null
+          ? await readSurfaceToken(tokenPath)
+          : null;
     if (!token && requireAuth) {
       // Check reachability before reporting missing bearer so a fresh install gets ENGINE_DOWN_MESSAGE.
       await sendJson<HealthResponse>('GET', ENGINE_V1_ROUTES.health, undefined, null);
@@ -320,7 +372,5 @@ export function createEngineSurfaceClient(
       } satisfies DecideApprovalRequest);
       return { approval_id: res.approval.approval_id, status: res.approval.status };
     },
-    ingest: (request: IngestRequest) =>
-      requestJson<IngestResponse>('POST', ENGINE_V1_ROUTES.ingest, request),
   };
 }
