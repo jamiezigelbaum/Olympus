@@ -230,6 +230,13 @@ export interface DirectSendHandoff {
   readonly receipt: DirectSendReceipt;
 }
 
+export interface SecureUnitRef {
+  /** `secureUnitKey` of the rows it stands for. */
+  readonly unit: string;
+  /** The chat's title for a chat, else the item's title. Metadata. */
+  readonly title: string | null;
+}
+
 export interface ReadResult {
   readonly items: readonly ReadItemPayload[];
   readonly messages?: readonly import('./types.ts').FormattedMessage[];
@@ -240,6 +247,8 @@ export interface ReadResult {
   readonly omitted_secure_count: number;
   readonly approval_required?: ApprovalPromptRef;
   readonly denied_reason?: string;
+  /** Present only on a probe: the distinct units of the rows above Private that the input resolves to, in the result's order of first appearance. */
+  readonly secure_units?: readonly SecureUnitRef[];
 }
 
 // --- Verb 3: search ---

@@ -5,18 +5,22 @@
 import { readFileSync } from 'node:fs';
 import type {
   ApprovalPromptRef,
+  DeleteOwnerRuleChange as CoreDeleteOwnerRuleChange,
   DisambiguationCandidate,
   IngestEnvelope as CoreIngestEnvelope,
   IngestHandler as CoreIngestHandler,
   IngestItemError as CoreIngestItemError,
   IngestResponse as CoreIngestResponse,
   NormalizedBatch,
+  OwnerRuleChange as CoreOwnerRuleChange,
   ReadInput,
+  SetOwnerRuleChange as CoreSetOwnerRuleChange,
   SurfaceApprovalCheck,
   SurfaceClient,
   SurfaceManageInput,
   SurfaceManageResult,
   TurnFacts,
+  UndoOwnerRuleChange as CoreUndoOwnerRuleChange,
 } from '@olympus/memory-core';
 import { runSurfaceClientConformance } from '@olympus/memory-core/conformance/surface-client';
 import ts from 'typescript';
@@ -27,6 +31,7 @@ import {
 } from '../conformance/gate-manage-names.ts';
 import {
   EngineApiError,
+  type DeleteOwnerRuleChange as ContractsDeleteOwnerRuleChange,
   type EnginePolicy,
   type Gate,
   type GateCaller,
@@ -38,10 +43,13 @@ import {
   type IngestResponse as ContractsIngestResponse,
   type ManageExecution,
   type ManageExecutor,
+  type OwnerRuleChange as ContractsOwnerRuleChange,
   type PolicyReader,
   type SecureSendMode,
+  type SetOwnerRuleChange as ContractsSetOwnerRuleChange,
   type StatusParts,
   type TapProof,
+  type UndoOwnerRuleChange as ContractsUndoOwnerRuleChange,
   type UnlockFacts,
 } from '../src/contracts.ts';
 import {
@@ -299,6 +307,36 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
 
     expect(collectDeclaredIngestTypes('../src/engine/api-types.ts')).toEqual(['IngestRequest']);
     expect(collectDeclaredIngestTypes('../src/contracts.ts')).toEqual([]);
+  });
+
+  test('Amendment 24 (part C): OwnerRuleChange shapes live in memory-core, re-exported identically by olympus/src/contracts.ts without declaring them', () => {
+    type ExactSame<A, B> =
+      (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+
+    const sameSet: ExactSame<CoreSetOwnerRuleChange, ContractsSetOwnerRuleChange> = true;
+    const sameDelete: ExactSame<CoreDeleteOwnerRuleChange, ContractsDeleteOwnerRuleChange> = true;
+    const sameUndo: ExactSame<CoreUndoOwnerRuleChange, ContractsUndoOwnerRuleChange> = true;
+    const sameUnion: ExactSame<CoreOwnerRuleChange, ContractsOwnerRuleChange> = true;
+    expect([sameSet, sameDelete, sameUndo, sameUnion].every(Boolean)).toBe(true);
+
+    const movedNames = new Set([
+      'SetOwnerRuleChange',
+      'DeleteOwnerRuleChange',
+      'UndoOwnerRuleChange',
+      'OwnerRuleChange',
+    ]);
+    const source = readFileSync(new URL('../src/contracts.ts', import.meta.url), 'utf8');
+    const sf = ts.createSourceFile('contracts.ts', source, ts.ScriptTarget.Latest, true);
+    const declared: string[] = [];
+    for (const stmt of sf.statements) {
+      if (
+        (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) &&
+        movedNames.has(stmt.name.text)
+      ) {
+        declared.push(stmt.name.text);
+      }
+    }
+    expect(declared).toEqual([]);
   });
 });
 
