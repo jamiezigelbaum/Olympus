@@ -68,24 +68,41 @@ function pendingStatementStatus(path: string, sql: string, params: readonly unkn
   }
 }
 
-async function seed(store: Store, accountId: string, from: number, to: number) {
+async function seed(store: Store, accountId: string, from: number, to: number, keepOld: boolean) {
   for (let n = from; n < to; n++) {
     const item = await message(store, accountId, `embedded-${n}`);
-    const data = chunk(`idle-${n}`, item.input.body_text!);
-    assert.equal((await replace(store, item, data)).applied, true);
+    const active = chunk(`idle-${n}`, item.input.body_text!);
+    const old = {
+      ...active,
+      id: `old-idle-${n}`,
+      chunk_index: 1,
+      index_version: 'fixture-retired',
+    };
+    assert.equal((await replace(store, item, active, ...(keepOld ? [old] : []))).applied, true);
   }
 }
 
-storeTest(
-  'idle embed plans have no SCAN and statement work stays flat at 10x',
-  async (store, dir) => {
+for (const keepOld of [false, true]) {
+  const versions = keepOld ? 'old and active embeddings' : 'active embeddings only';
+  storeTest(`idle embed VM work stays flat at 10x with ${versions}`, async (store, dir) => {
     const owner = await account(store);
     const path = join(dir, 'olympus.db');
     const { sql, params } = buildPendingWorkQuery('embed', opts);
-    const measure = async () => {
+    const measure = async (itemCount: number) => {
       assert.deepEqual(await store.nextPendingWork('embed', opts), []);
       const db = new Database(path, { readonly: true });
       try {
+        const embedded = db
+          .query(
+            'SELECT index_version, count(DISTINCT item_id) AS items FROM chunks ' +
+              'WHERE embedding IS NOT NULL GROUP BY index_version ORDER BY index_version',
+          )
+          .all();
+        const active = { index_version: indexVersion, items: itemCount };
+        assert.deepEqual(
+          embedded,
+          keepOld ? [{ index_version: 'fixture-retired', items: itemCount }, active] : [active],
+        );
         const plan = db.query(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[];
         const status = pendingStatementStatus(path, sql, params);
         return { plan: plan.map(({ detail }) => detail), ...status };
@@ -94,15 +111,18 @@ storeTest(
       }
     };
     const n = 32;
-    await seed(store, owner.id, 0, n);
-    const small = await measure();
-    await seed(store, owner.id, n, 10 * n);
-    const large = await measure();
-    assert.equal(large.fullScanRows, small.fullScanRows);
-    assert.equal(large.vmSteps, small.vmSteps);
+    await seed(store, owner.id, 0, n, keepOld);
+    const small = await measure(n);
+    await seed(store, owner.id, n, 10 * n, keepOld);
+    const large = await measure(10 * n);
+    assert.equal(
+      large.vmSteps,
+      small.vmSteps,
+      `SQLite VM steps grew from ${small.vmSteps} to ${large.vmSteps}`,
+    );
     for (const result of [small, large]) {
       assert.equal(result.fullScanRows, 0);
       assert.doesNotMatch(result.plan.join('\n'), /\bSCAN\b/i);
     }
-  },
-);
+  });
+}

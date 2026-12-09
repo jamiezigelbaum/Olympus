@@ -1,5 +1,6 @@
 // Fixtures for the scoped reads and explicit chunk membership walls.
 import { strict as assert } from 'node:assert';
+import { createHash } from 'node:crypto';
 import { test, withTempDir } from '../../../../testkit.ts';
 import { createScriptedSecretScreen } from '../../conformance/store.ts';
 import type { Store, UpsertChunkInput, UpsertItemInput } from '../../src/contracts/store.ts';
@@ -57,16 +58,17 @@ export async function message(
   store: Store,
   accountId: string,
   id: string,
-  fields: Partial<UpsertItemInput> = {},
+  fields: Omit<Partial<UpsertItemInput>, 'external_id'> = {},
   level: typeof LEVEL_PRIVATE | typeof LEVEL_SECURE = LEVEL_PRIVATE,
 ) {
+  const opaqueId = createHash('sha256').update(id).digest('hex');
   const input = {
     account_id: accountId,
     source: 'synthetic',
-    external_id: id,
+    external_id: `fixture-${opaqueId}`,
     media_kind: 'text',
     body_text: `Synthetic message ${id}`,
-    body_hash: `hash-${id}`,
+    body_hash: `hash-${opaqueId}`,
     extract_status: 'ready',
     ...fields,
   } as const;
