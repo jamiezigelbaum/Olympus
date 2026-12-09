@@ -222,7 +222,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
           is_secure_model_agent: true,
           approval_channels: [],
         });
-        const cliTok = await createInitialCliToken(harness.deps.credentials);
+        const cliTok = await createInitialCliToken(harness.credentials);
         const pushTok = await daemon.tokens.issue({
           surface: 'cli',
           label: 'Synthetic Push',

@@ -26,9 +26,6 @@ export const emptyStatus: StatusParts = {
   async sources() {
     return [];
   },
-  async needsYou() {
-    return [];
-  },
   async spending() {
     return [];
   },
@@ -55,6 +52,7 @@ export const refusingGate = {
   decideApproval: refuse,
   acknowledgeDelivery: refuse,
   checkApproval: refuse,
+  needsYou: refuse,
 } satisfies Gate & { checkApproval: () => never };
 
 type Dependencies = EngineDaemonConfig['deps'];
@@ -91,7 +89,11 @@ export async function startFixture(dataDir: string, options: WallOptions = {}) {
               surface_token_id: caller.token.id,
               is_secure_model_agent: caller.token.is_secure_model_agent,
             };
-            const result = await engine.settings.execute(operation, context, 'none', callId);
+            const executor = engine.executors.find((part) => part.handles(operation));
+            if (!executor) {
+              throw new EngineApiError('not_found', 'No fixture executor for this operation');
+            }
+            const result = await executor.execute(operation, context, 'none', callId);
             if (result.status === 'settled') return result.outcome;
             throw new EngineApiError('approval_required', 'Fixture settings require a tap');
           },
@@ -139,7 +141,7 @@ export async function startFixture(dataDir: string, options: WallOptions = {}) {
       ...configured,
       // Amendment 11 extends the startup boundary. The old gate lets today's routes run.
       gate: { ...configured.gate, ...gateModule },
-      statusParts: options.statusParts ?? emptyStatus,
+      statusParts: () => options.statusParts ?? emptyStatus,
     },
   };
   return startEngineDaemon(config);

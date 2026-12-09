@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { CredentialStore, Store, SurfaceKind } from '@olympus/memory-core';
-import { EngineApiError, type Gate, type GateEngineDeps, type TapProof } from '../src/contracts.ts';
+import {
+  EngineApiError,
+  type Gate,
+  type GateEngineDeps,
+  type SignInDoor,
+  type TapProof,
+} from '../src/contracts.ts';
 import { type EngineDaemonConfig, startEngineDaemon } from '../src/engine/index.ts';
 import type { resolveInstall } from '../src/install-defaults.ts';
 import type { folderHoldOnPort } from './engine-folder-hold-fixture.ts';
@@ -95,6 +101,7 @@ export async function startSecondStep(
   dataDir: string,
   options: {
     credentials?: CredentialStore;
+    signInDoor?: SignInDoor;
     createGate?: EngineDaemonConfig['deps']['gate']['createGate'];
     calls?: string[];
     observePush?: (source: string) => void;
@@ -106,17 +113,11 @@ export async function startSecondStep(
     holdDataFolder?: ReturnType<typeof folderHoldOnPort>;
   } = {},
 ) {
-  const { deps } = createFakeEngineHarness({ dataDir, credentials: options.credentials });
-  const ingest = {
-    async ingest(...args: Parameters<typeof deps.ingest.ingest>) {
-      options.observePush?.(args[0].source);
-      return deps.ingest.ingest(...args);
-    },
-  };
-  if (options.calls) {
-    recordMethods(deps.statusParts, 'status', options.calls);
-    recordMethods(ingest, 'ingest', options.calls);
-  }
+  const { deps } = createFakeEngineHarness({
+    dataDir,
+    credentials: options.credentials,
+    signInDoor: options.signInDoor,
+  });
   const install = options.install ?? (await allocateTestInstall(dataDir));
   return startEngineDaemon({
     ...install,
@@ -127,12 +128,37 @@ export async function startSecondStep(
     restart: options.restart ?? (() => {}),
     deps: {
       ...deps,
-      ingest,
+      async createExecutors(execDeps) {
+        const res = await deps.createExecutors(execDeps);
+        const signInDoor = 'signInDoor' in res ? res.signInDoor : undefined;
+        if (options.calls && signInDoor) recordMethods(signInDoor, 'signIn', options.calls);
+        return res;
+      },
+      async ingest(postGate) {
+        const base = await deps.ingest(postGate);
+        const wrapped = {
+          async ingest(...args: Parameters<typeof base.ingest>) {
+            options.observePush?.(args[0].source);
+            return base.ingest(...args);
+          },
+        };
+        if (options.calls) recordMethods(wrapped, 'ingest', options.calls);
+        return wrapped;
+      },
+      async statusParts(postGate) {
+        const base = await deps.statusParts(postGate);
+        if (options.calls) recordMethods(base, 'status', options.calls);
+        return base;
+      },
       openStore: async () => ({ close: async () => {} }) as Store,
       gate: {
         ...deps.gate,
         createGate(engine) {
-          if (options.calls) recordMethods(engine.settings, 'settings', options.calls);
+          if (options.calls) {
+            for (const executor of engine.executors) {
+              recordMethods(executor, 'settings', options.calls);
+            }
+          }
           return (
             options.createGate?.(engine) ??
             settingsGate(engine, options.tap ?? 'given', options.includePolicyPrompt ?? false)
@@ -143,9 +169,12 @@ export async function startSecondStep(
   });
 }
 
-function settingsGate(engine: GateEngineDeps, tap: TapProof, includePolicyPrompt: boolean) {
+function settingsGate(engine: GateEngineDeps, tap: TapProof, includePolicyPrompt: boolean): Gate {
   return {
     ...refusingGate,
+    async needsYou() {
+      return [];
+    },
     async manage(...[caller, operation, callId]: Parameters<Gate['manage']>) {
       if (operation.action === 'status' && operation.detail === 'summary') {
         // Expose the frozen policy reader through this fixture gate for the restart check.
@@ -157,10 +186,11 @@ function settingsGate(engine: GateEngineDeps, tap: TapProof, includePolicyPrompt
           ...(includePolicyPrompt ? { detail: { policy_prompt: policy.policy_prompt } } : {}),
         };
       }
-      if (!engine.settings.handles(operation)) {
+      const executor = engine.executors.find((part) => part.handles(operation));
+      if (!executor) {
         throw new EngineApiError('not_found', 'No fixture executor for this operation');
       }
-      const result = await engine.settings.execute(
+      const result = await executor.execute(
         operation,
         {
           ...turn,

@@ -1,6 +1,9 @@
-// Single engine daemon lifecycle (Plan 11.8, P16, P21, R27, freeze review D/F, Wall 3).
-// Loads limits once, composes Store -> Models -> Scope -> Queue -> Verbs -> Settings -> Gate,
-// serves reads before background work starts, and stops cleanly on SIGTERM.
+// Single engine daemon lifecycle (Plan 11.8, P16, P21, R27, freeze review D/F, Wall 3, Amendments 43 & 44).
+// Written startup order:
+//   1. limits -> 2. credentials -> 3. store -> 4. models -> 5. background scope ->
+//   6. extractors -> 7. queue -> 8. verbs -> 9. settings -> 10. executors & sign-in door ->
+//   11. gate -> 12. ingest -> 13. status parts.
+// Serves reads before background work starts and stops cleanly on SIGTERM.
 
 import { isAbsolute, join } from 'node:path';
 import {
@@ -11,11 +14,21 @@ import {
   type Store,
   type Verbs,
 } from '@olympus/memory-core';
+import {
+  EngineApiError,
+  type Gate,
+  type ManageExecutor,
+  type SignInDoor,
+  type StatusParts,
+} from '../contracts.ts';
 import type { HealthResponse } from './api-types.ts';
 import type {
   EngineConnectorContext,
   EngineConnectorContextInput,
   EngineDependencies,
+  EngineExecutorsDeps,
+  EngineExecutorsResult,
+  EnginePostGateDeps,
   HoldDataFolder,
 } from './deps.ts';
 import { type LoopbackHttpServer, startLoopbackHttpServer } from './http-server.ts';
@@ -27,11 +40,40 @@ import { createUnlockManager, type PasskeyVerifier, type UnlockManager } from '.
 
 const MAX_TCP_PORT = 65_535; // number-ok: TCP port ceiling
 
+const activeDaemonFolders = new Set<string>();
+
+class EngineFolderLockedError extends Error {
+  readonly code = 'data_folder_locked' as const;
+  readonly dataDir: string;
+
+  constructor(dataDir: string) {
+    super(`data_folder_locked: data folder "${dataDir}" is already running an engine`);
+    this.name = 'DataFolderLockedError';
+    this.dataDir = dataDir;
+  }
+}
+
+function isExecutorList(
+  value: readonly ManageExecutor[] | EngineExecutorsResult,
+): value is readonly ManageExecutor[] {
+  return Array.isArray(value);
+}
+
+async function runStartupStage<T>(stage: string, build: () => T | Promise<T>): Promise<T> {
+  try {
+    return await build();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Engine startup failed at stage "${stage}": ${detail}`, { cause: err });
+  }
+}
+
 export interface EngineDaemonConfig {
   readonly dataDir: string;
   readonly host: string;
   readonly port: number;
   readonly holdDataFolder: HoldDataFolder;
+  readonly dashboardBaseUrl?: string;
   readonly homeDir?: string;
   readonly engineVersion?: string;
   readonly allowedOrigins?: readonly string[];
@@ -87,10 +129,17 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   }
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
-  config.holdDataFolder(dataDir);
+  const hold = config.holdDataFolder(dataDir);
+  if (activeDaemonFolders.has(hold.canonicalDir)) {
+    throw new EngineFolderLockedError(dataDir);
+  }
+  activeDaemonFolders.add(hold.canonicalDir);
+
+  const unwind: Array<() => Promise<void> | void> = [];
   let store: Store | null = null;
   let server: LoopbackHttpServer | null = null;
   try {
+    // 1. limits (plus policy and unlock holders)
     const policy = await createPolicyStore(dataDir, nowMs);
     const resolvedLimits = await policy.transact(async (current, writePolicy) => {
       let loaded: ResolvedLimits;
@@ -129,38 +178,86 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       nowMs,
     });
 
-    store = await config.deps.openStore(resolvedLimits.values);
+    // 2. credentials
+    const credentials = await runStartupStage('credentials', () =>
+      config.deps.credentials({ dataDir, limits: resolvedLimits.values }),
+    );
+
+    // 3. store
+    const openedStore = await runStartupStage('store', () =>
+      config.deps.openStore(resolvedLimits.values),
+    );
+    store = openedStore;
+    unwind.push(async () => {
+      if (!store) return;
+      const s = store;
+      store = null;
+      await s.close();
+    });
     let readyForReads = false;
 
-    const models: ModelRouter = await config.deps.createModels(resolvedLimits.values);
+    // 4. models (with the spend ledger over the store)
+    const models: ModelRouter = await runStartupStage('models', () =>
+      config.deps.createModels(resolvedLimits.values, {
+        dataDir,
+        store: openedStore,
+        credentials,
+        limits: resolvedLimits.values,
+        nowMs,
+      }),
+    );
 
-    // Wall 3 startup order: scope -> queue -> verbs -> settings -> gate.
-    const elevatedScope = config.deps.gate.mintEngineBackgroundReadScope();
-    config.deps.onBackgroundScope?.(elevatedScope);
-
-    const queue: Queue = config.deps.queue.createQueue({
-      ...config.deps.queue.deps,
-      store,
-      models,
-      connectorRegistry: config.deps.connectorRegistry,
-      credentialStore: config.deps.credentials,
-      limits: resolvedLimits.values,
-      elevatedScope,
-      nowMs,
+    // 5. background scope
+    const elevatedScope = await runStartupStage('background scope', () => {
+      const scope = config.deps.gate.mintEngineBackgroundReadScope();
+      config.deps.onBackgroundScope?.(scope);
+      return scope;
     });
 
-    const verbs: Verbs = config.deps.createVerbs({
-      ...config.deps.verbsOptions,
-      store,
-      models,
-      limits: resolvedLimits.values,
-      connectorRegistry: config.deps.connectorRegistry,
-      freshness: queue,
-      nowMs,
-    });
+    // 6. extractors
+    const extractors = await runStartupStage('extractors', () =>
+      config.deps.queue.deps.extractors({
+        dataDir,
+        limits: resolvedLimits.values,
+        store: openedStore,
+        models,
+        credentials,
+        elevatedScope,
+        nowMs,
+      }),
+    );
 
-    const tokens = createTokenManager(config.deps.credentials, nowMs);
+    // 7. queue
+    const queue: Queue = await runStartupStage('queue', () =>
+      config.deps.queue.createQueue({
+        ...config.deps.queue.deps,
+        extractors,
+        store: openedStore,
+        models,
+        connectorRegistry: config.deps.connectorRegistry,
+        credentialStore: credentials,
+        limits: resolvedLimits.values,
+        elevatedScope,
+        nowMs,
+      }),
+    );
+    unwind.push(() => queue.stop());
 
+    // 8. verbs
+    const verbs: Verbs = await runStartupStage('verbs', () =>
+      config.deps.createVerbs({
+        ...config.deps.verbsOptions,
+        store: openedStore,
+        models,
+        limits: resolvedLimits.values,
+        connectorRegistry: config.deps.connectorRegistry,
+        freshness: queue,
+        nowMs,
+      }),
+    );
+
+    // 9. settings
+    const tokens = createTokenManager(credentials, nowMs);
     const getHealth = (): HealthResponse => ({
       status: readyForReads && store !== null ? 'ok' : store === null ? 'degraded' : 'starting',
       ready_for_reads: readyForReads && store !== null,
@@ -182,6 +279,8 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       });
     };
 
+    let builtGate: Gate | null = null;
+    let builtStatusParts: StatusParts | null = null;
     const settings = createEngineSettingsExecutor({
       dataDir,
       homeDir: config.homeDir,
@@ -192,7 +291,16 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       unlock,
       queue,
       models,
-      statusParts: config.deps.statusParts,
+      getGate: () => {
+        if (!builtGate) throw new EngineApiError('engine_unavailable', 'Gate not initialized');
+        return builtGate;
+      },
+      getStatusParts: () => {
+        if (!builtStatusParts) {
+          throw new EngineApiError('engine_unavailable', 'Status parts not initialized');
+        }
+        return builtStatusParts;
+      },
       getHealth,
       getPort: () => server?.port ?? requestedPort,
       isStoreOpen: () => store !== null,
@@ -200,24 +308,103 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       requestRestart,
     });
 
-    const gate = config.deps.gate.createGate({
+    // 10. executors and sign-in door
+    const dashboardBaseUrl = config.dashboardBaseUrl ?? `http://localhost:${requestedPort}`;
+    const executorDeps: EngineExecutorsDeps = {
+      dataDir,
+      host,
+      port: requestedPort,
+      dashboardBaseUrl,
+      limits: resolvedLimits.values,
+      credentials,
+      store: openedStore,
+      models,
+      elevatedScope,
+      connectorRegistry: config.deps.connectorRegistry,
+      queue,
       verbs,
       policy,
-      settings,
-      limits: resolvedLimits.values,
       nowMs,
-    });
+    };
+    const executorBundle = await runStartupStage('executors', () =>
+      config.deps.createExecutors(executorDeps),
+    );
+    const extraExecutors: readonly ManageExecutor[] = isExecutorList(executorBundle)
+      ? executorBundle
+      : executorBundle.executors;
+    const signInDoor: SignInDoor | undefined = isExecutorList(executorBundle)
+      ? undefined
+      : executorBundle.signInDoor;
+
+    // 11. gate
+    const gate = await runStartupStage('gate', () =>
+      config.deps.gate.createGate({
+        store: openedStore,
+        dataDir,
+        dashboardBaseUrl,
+        verbs,
+        policy,
+        executors: [settings, ...extraExecutors],
+        limits: resolvedLimits.values,
+        nowMs,
+      }),
+    );
+    builtGate = gate;
+
+    // 12. ingest handler
+    const postGateDeps: EnginePostGateDeps = { ...executorDeps, gate };
+    const ingest = await runStartupStage('ingest', () => config.deps.ingest(postGateDeps));
+
+    // 13. status parts
+    const statusParts = await runStartupStage('status parts', () =>
+      config.deps.statusParts(postGateDeps),
+    );
+    builtStatusParts = statusParts;
+
+    const isAllowedHost = (rawHeader: string | undefined): boolean => {
+      if (!rawHeader) return false;
+      const trimmed = rawHeader.trim().toLowerCase();
+      if (!trimmed || /[\s/@?#\\]/.test(trimmed)) return false;
+      const activePort = server?.port ?? requestedPort;
+      const allowed = new Set<string>([
+        `127.0.0.1:${activePort}`,
+        `localhost:${activePort}`,
+        `[::1]:${activePort}`,
+        `${host.toLowerCase()}:${activePort}`,
+      ]);
+      for (const candidate of [
+        `http://127.0.0.1:${activePort}`,
+        `http://localhost:${activePort}`,
+        `http://[::1]:${activePort}`,
+        ...allowedOrigins,
+      ]) {
+        try {
+          allowed.add(new URL(candidate).host.toLowerCase());
+        } catch {
+          // Ignore malformed configured origin entries.
+        }
+      }
+      return allowed.has(trimmed);
+    };
 
     const router = createEngineRouter({
       gate,
-      ingest: config.deps.ingest,
+      ingest,
+      signInDoor,
       tokens,
       unlock,
       limits: resolvedLimits.values,
       getHealth,
+      isAllowedHost,
     });
 
     server = await startLoopbackHttpServer(host, requestedPort, router);
+    unwind.push(async () => {
+      if (!server) return;
+      const srv = server;
+      server = null;
+      await srv.close();
+    });
     const localOrigin = `http://localhost:${server.port}`;
     if (!allowedOrigins.includes(localOrigin)) allowedOrigins.push(localOrigin);
     readyForReads = true;
@@ -246,22 +433,26 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
             errors.push(err);
           }
         };
-        if (onSignal) {
-          process.off('SIGTERM', onSignal);
-          process.off('SIGINT', onSignal);
-          onSignal = null;
-        }
-        if (server) {
-          const srv = server;
-          server = null;
-          await runStep(() => srv.close());
-        }
-        await runStep(() => bgStarted);
-        await runStep(() => queue.stop());
-        if (store) {
-          const s = store;
-          store = null;
-          await runStep(() => s.close());
+        try {
+          if (onSignal) {
+            process.off('SIGTERM', onSignal);
+            process.off('SIGINT', onSignal);
+            onSignal = null;
+          }
+          if (server) {
+            const srv = server;
+            server = null;
+            await runStep(() => srv.close());
+          }
+          await runStep(() => bgStarted);
+          await runStep(() => queue.stop());
+          if (store) {
+            const s = store;
+            store = null;
+            await runStep(() => s.close());
+          }
+        } finally {
+          activeDaemonFolders.delete(hold.canonicalDir);
         }
         if (errors.length === 1) throw errors[0];
         if (errors.length > 1) {
@@ -306,23 +497,14 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     };
   } catch (err) {
     const errors: unknown[] = [err];
-    const runCleanup = async (fn: () => Promise<void> | void): Promise<void> => {
+    for (let i = unwind.length - 1; i >= 0; i -= 1) {
       try {
-        await fn();
+        await unwind[i]!();
       } catch (cleanupErr) {
         errors.push(cleanupErr);
       }
-    };
-    if (server) {
-      const srv = server;
-      server = null;
-      await runCleanup(() => srv.close());
     }
-    if (store) {
-      const s = store;
-      store = null;
-      await runCleanup(() => s.close());
-    }
+    activeDaemonFolders.delete(hold.canonicalDir);
     if (errors.length === 1) throw errors[0];
     throw new AggregateError(errors, `Engine startup failed with ${errors.length} errors`);
   }

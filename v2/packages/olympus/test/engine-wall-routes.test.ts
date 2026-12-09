@@ -120,8 +120,9 @@ test('must-hold: every frozen route resolves and unknown routes are not_found', 
       dir,
       async (engine) => {
         const known = { ...ownerRows, ...otherRows };
-        // The separately tested Amendment 13 route may land while the builder works.
-        const amendment11Routes = Object.keys(routes).filter((name) => name !== 'approvalCheck');
+        // Post-Amendment 11 routes are covered in their own suites and the full route grid.
+        const postA11 = new Set(['approvalCheck', 'signInCallback', 'signInSecret']);
+        const amendment11Routes = Object.keys(routes).filter((name) => !postA11.has(name));
         expect(Object.keys(known).sort()).toEqual(amendment11Routes.sort());
         const dashboard = await engine.tokens.issue({
           surface: 'dashboard',
@@ -471,7 +472,7 @@ test('must-hold: ingest delegates batch validation to the connector spine', asyn
         expect(calls).toEqual([[envelope, malformedBatch, issued.record]]);
         expect(await errorCode(response)).toBe('bad_request');
       },
-      { dependencies: (deps) => ({ ...deps, ingest: handler as unknown as typeof deps.ingest }) },
+      { dependencies: (deps) => ({ ...deps, ingest: () => handler }) },
     );
   });
 });

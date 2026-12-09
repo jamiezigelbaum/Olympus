@@ -25,7 +25,14 @@ import { createMemoryCredentialStore, extractSessionCookie } from './engine-test
 import { endpoint, json, refusingGate, turn } from './engine-wall-fixture.ts';
 
 type RouteName = keyof typeof routes;
-type Rule = 'owner' | 'health' | 'push' | 'dashboard' | 'dashboard-or-cli';
+type Rule =
+  | 'owner'
+  | 'health'
+  | 'push'
+  | 'dashboard'
+  | 'dashboard-or-cli'
+  | 'sign-in-callback'
+  | 'sign-in-secret';
 type Row = { rule: Rule; body?: unknown; result?: string; gate?: keyof Gate };
 
 const rows: Record<RouteName, Row> = {
@@ -60,6 +67,16 @@ const rows: Record<RouteName, Row> = {
   unlockVerifyPhrase: { rule: 'dashboard', body: { purpose: 'setup', phrase } },
   unlockRedeemLink: { rule: 'dashboard', body: { token: 'missing-link' } },
   unlockRevoke: { rule: 'dashboard', body: {} },
+  signInCallback: { rule: 'sign-in-callback' },
+  signInSecret: {
+    rule: 'sign-in-secret',
+    body: {
+      kind: 'oauth_app',
+      source,
+      client_id: 'fixture-client-id',
+      client_secret: 'fixture-client-secret',
+    },
+  },
 };
 
 const routeNames = Object.keys(routes) as RouteName[];
@@ -162,6 +179,17 @@ test('must-hold: every frozen route enforces its bearer rule', async () => {
               differences.push(`${prefix}: reached a handler dependency`);
             continue;
           }
+          if (row.rule === 'sign-in-callback') {
+            const html = await response.text();
+            const isHtml = (response.headers.get('content-type') ?? '').includes('text/html');
+            if (response.status !== 400 || !isHtml || !html.includes('Sign-in not completed')) {
+              differences.push(`${prefix}: expected fixed refused callback page`);
+            }
+            if (gateCalls.length || pushes.length) {
+              differences.push(`${prefix}: reached a handler dependency`);
+            }
+            continue;
+          }
           let expected = 'forbidden';
           if (kind === 'invalid') expected = 'unauthorized';
           if (row.rule === 'owner' && kind === 'surface') expected = 'rate_limited';
@@ -169,6 +197,10 @@ test('must-hold: every frozen route enforces its bearer rule', async () => {
           if (row.rule === 'dashboard' && label === 'dashboard') expected = row.result ?? 'ok';
           if (row.rule === 'dashboard-or-cli' && ['dashboard', 'cli'].includes(label))
             expected = 'ok';
+          if (row.rule === 'sign-in-secret') {
+            if (label === 'cli') expected = 'ok';
+            else if (label === 'dashboard') expected = 'unlock_required';
+          }
           const actual = await reply(response);
           if (actual !== expected)
             differences.push(`${prefix}: expected ${expected}, got ${actual}`);

@@ -106,7 +106,11 @@ test('must-hold: a settings tap check decides without writing', async () => {
             operation: ManageRequest['operation'],
             tap: TapProof,
           ) {
-            return deps.settings.execute(
+            const executor = deps.executors.find((part) => part.handles(operation));
+            if (!executor) {
+              throw new EngineApiError('not_found', 'No fixture executor for this operation');
+            }
+            return executor.execute(
               operation,
               {
                 ...turn,

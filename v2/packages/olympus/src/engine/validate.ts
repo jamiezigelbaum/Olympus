@@ -20,6 +20,7 @@ import type {
   ManageOperation,
   ManageRequest,
   RedeemOneTimeLinkRequest,
+  SignInSecretRequest,
   UnlockChallengeRequest,
   UnlockRevokeRequest,
   UnlockVerifyPasskeyRequest,
@@ -52,6 +53,7 @@ export interface EngineValidators {
   readonly unlockVerifyPhrase: (raw: unknown) => UnlockVerifyPhraseRequest;
   readonly redeemOneTimeLink: (raw: unknown) => RedeemOneTimeLinkRequest;
   readonly unlockRevoke: (raw: unknown) => UnlockRevokeRequest;
+  readonly signInSecret: (raw: unknown) => SignInSecretRequest;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -157,6 +159,18 @@ const REDEEM_LINK_VALIDATOR = compileSchema<RedeemOneTimeLinkRequest>(
   'body',
 );
 const UNLOCK_REVOKE_VALIDATOR = compileSchema<UnlockRevokeRequest>(obj({ all: bool }), 'body');
+const SIGN_IN_SECRET_VALIDATOR = compileSchema<SignInSecretRequest>(
+  obj(
+    {
+      kind: strEnum(['oauth_app']),
+      source: str(1),
+      client_id: str(1),
+      client_secret: str(1),
+    },
+    ['kind', 'source', 'client_id'],
+  ),
+  'body',
+);
 
 export function decodePathParam(raw: string, name: string): string {
   try {
@@ -319,5 +333,6 @@ export function createEngineValidators(limits: Limits): EngineValidators {
     unlockVerifyPhrase: UNLOCK_PHRASE_VALIDATOR,
     redeemOneTimeLink: REDEEM_LINK_VALIDATOR,
     unlockRevoke: UNLOCK_REVOKE_VALIDATOR,
+    signInSecret: SIGN_IN_SECRET_VALIDATOR,
   };
 }

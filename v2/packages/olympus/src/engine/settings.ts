@@ -1,10 +1,12 @@
 // Engine settings ManageExecutor (Walls 2 & 3, Amendments 11, 13, 16).
 // Every management call has one commit point; tap: 'check' writes nothing.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   type ApprovedLimitRaises,
+  type CallerContext,
   type LimitName,
   loadLimitsFromDataDir,
   mergeLimitsOverrides,
@@ -13,9 +15,13 @@ import {
   type Queue,
   type QueueStageCounts,
   type ResolvedLimits,
+  type SurfaceTokenRecord,
+  type TurnFacts,
 } from '@olympus/memory-core';
 import {
   EngineApiError,
+  type Gate,
+  type GateCaller,
   type ManageExecution,
   type ManageExecutor,
   type StatusParts,
@@ -49,12 +55,19 @@ export interface SettingsExecutorDeps {
   readonly unlock: UnlockManager;
   readonly queue: Queue;
   readonly models: ModelRouter;
-  readonly statusParts: StatusParts;
+  readonly getGate: () => Gate;
+  readonly getStatusParts: () => StatusParts;
   readonly getHealth: () => HealthResponse;
   readonly getPort: () => number;
   readonly isStoreOpen: () => boolean;
   readonly inspectUnsandboxedShell?: () => Promise<UnsandboxedShellObservation>;
   readonly requestRestart: () => Promise<void> | void;
+}
+
+const activeGateCaller = new AsyncLocalStorage<GateCaller>();
+
+export function runWithActiveGateCaller<T>(caller: GateCaller, fn: () => Promise<T>): Promise<T> {
+  return activeGateCaller.run(caller, fn);
 }
 
 const stageActive = (s?: QueueStageCounts): number =>
@@ -151,15 +164,50 @@ function prepareLimitsYamlUpdate(
 }
 
 export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): ManageExecutor {
-  const buildStatus = async (): Promise<StatusResponse> => {
+  const resolveGateCaller = async (caller: CallerContext): Promise<GateCaller> => {
+    const active = activeGateCaller.getStore();
+    if (active && active.token.id === caller.surface_token_id) return active;
+    const listed = await deps.tokens.list();
+    const token: SurfaceTokenRecord = listed.find((t) => t.id === caller.surface_token_id) ?? {
+      id: caller.surface_token_id,
+      surface: caller.surface,
+      label: caller.surface,
+      is_secure_model_agent: caller.is_secure_model_agent,
+      may_vouch_owner_turn: caller.sender_is_owner,
+      approval_channels: [],
+      created_at: 0,
+      revoked_at: null,
+    };
+    const turn: TurnFacts = {
+      session_id: caller.session_id,
+      ...(caller.turn_id !== undefined ? { turn_id: caller.turn_id } : {}),
+      session_kind: caller.session_kind,
+      sender_is_owner: caller.sender_is_owner,
+      ...(caller.scheduled_job !== undefined ? { scheduled_job: caller.scheduled_job } : {}),
+      supports_direct_send: caller.supports_direct_send,
+      approval_channel: caller.approval_channel,
+    };
+    return {
+      token,
+      turn,
+      unlock: {
+        unlocked: caller.session_kind === 'dashboard' && caller.sender_is_owner,
+        fresh_touch: false,
+      },
+    };
+  };
+
+  const buildStatus = async (caller: CallerContext): Promise<StatusResponse> => {
     const health = deps.getHealth();
+    const statusParts = deps.getStatusParts();
+    const gateCaller = await resolveGateCaller(caller);
     const [sources, needs_you, spending, downloading_models, estimated_remaining_ms, qs] =
       await Promise.all([
-        deps.statusParts.sources(),
-        deps.statusParts.needsYou(),
-        deps.statusParts.spending(),
-        deps.statusParts.downloadingModels(),
-        deps.statusParts.estimatedRemainingMs(),
+        statusParts.sources(),
+        deps.getGate().needsYou(gateCaller),
+        statusParts.spending(),
+        statusParts.downloadingModels(),
+        statusParts.estimatedRemainingMs(),
         deps.queue.status(),
       ]);
     return {
@@ -401,10 +449,10 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       if (operation.action === 'status' || operation.action === 'doctor') return true;
       return operation.action === 'setup' && ENGINE_SETUP_OPS.has(operation.op);
     },
-    async execute(operation, _caller, tap) {
+    async execute(operation, caller, tap) {
       if (operation.action === 'status') {
         if (tap === 'check') return { status: 'no_tap_needed' };
-        const data = await buildStatus();
+        const data = await buildStatus(caller);
         return {
           status: 'settled',
           outcome: { status: 'done', action: 'status', summary: data.summary_line, data },

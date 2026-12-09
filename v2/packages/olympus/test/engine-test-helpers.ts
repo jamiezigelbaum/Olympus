@@ -3,6 +3,7 @@
 
 import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { createServer } from 'node:net';
+import { join } from 'node:path';
 import {
   assertMintedReadScope,
   type CallerContext,
@@ -38,9 +39,15 @@ import {
   type GateCaller,
   type GateModule,
   type IngestHandler,
+  type SignInDoor,
   type StatusParts,
 } from '../src/contracts.ts';
-import type { ApprovalRecord, ManageOperation, ManageResponse } from '../src/engine/api-types.ts';
+import type {
+  ApprovalRecord,
+  ManageOperation,
+  ManageResponse,
+  NeedsYouItem,
+} from '../src/engine/api-types.ts';
 import type {
   EngineDataFolderHold,
   EngineDependencies,
@@ -196,6 +203,7 @@ export type HarnessDependencies = EngineDependencies & { readonly models: ModelR
 
 export interface FakeEngineHarness {
   readonly deps: HarnessDependencies;
+  readonly credentials: CredentialStore;
   readonly observedCallers: CallerContext[];
   readonly observedVerbScopes: ReadScope[];
   readonly observedApprovals: Array<{
@@ -209,6 +217,7 @@ export interface FakeEngineHarness {
   readonly backgroundScopes: ReadScope[];
   readonly queueEvents: string[];
   readonly lifecycleEvents: string[];
+  readonly needsYouItems: NeedsYouItem[];
   capturedVerbsDeps: VerbsDeps | null;
   capturedQueueDeps: QueueDeps | null;
   queueStages: Record<'extract' | 'screen' | 'judge' | 'embed', QueueStageCounts>;
@@ -228,6 +237,7 @@ const FALLBACK_TURN: TurnFacts = {
 export function createFakeEngineHarness(opts: {
   readonly dataDir: string;
   readonly credentials?: CredentialStore;
+  readonly signInDoor?: SignInDoor;
   readonly queueStartDelayMs?: number;
   readonly unsandboxedDetected?: boolean;
 }): FakeEngineHarness {
@@ -245,9 +255,11 @@ export function createFakeEngineHarness(opts: {
   const backgroundScopes: ReadScope[] = [];
   const queueEvents: string[] = [];
   const lifecycleEvents: string[] = [];
+  const needsYouItems: NeedsYouItem[] = [];
   const models = createFakeModelRouter();
 
   const harness: FakeEngineHarness = {
+    credentials,
     observedCallers,
     observedVerbScopes,
     observedApprovals,
@@ -256,6 +268,7 @@ export function createFakeEngineHarness(opts: {
     backgroundScopes,
     queueEvents,
     lifecycleEvents,
+    needsYouItems,
     capturedVerbsDeps: null,
     capturedQueueDeps: null,
     queueStages: {
@@ -373,9 +386,10 @@ export function createFakeEngineHarness(opts: {
         },
         async manage(caller, operation: ManageOperation, callId?: string): Promise<ManageResponse> {
           const ctx = toCallerContext(caller);
-          if (engine.settings.handles(operation)) {
+          const executor = engine.executors.find((part) => part.handles(operation));
+          if (executor) {
             const tap = caller.unlock.fresh_touch ? 'given' : 'none';
-            const res = await engine.settings.execute(operation, ctx, tap, callId);
+            const res = await executor.execute(operation, ctx, tap, callId);
             if (res.status === 'settled') return res.outcome;
             if (res.status === 'needs_tap') {
               if (caller.token.surface === 'dashboard') {
@@ -395,18 +409,31 @@ export function createFakeEngineHarness(opts: {
         },
         async checkApproval(caller, request) {
           const ctx = toCallerContext(caller);
-          if (request.verb === 'manage' && engine.settings.handles(request.operation)) {
-            const res = await engine.settings.execute(request.operation, ctx, 'check');
-            if (res.status === 'needs_tap') {
-              return {
-                approval_id: 'fake-check',
-                approval_url: '/approvals/fake-check',
-                expires_at: engine.nowMs() + engine.limits.APPROVAL_EXPIRY_MS,
-                summary: res.summary,
-              };
+          if (request.verb === 'manage') {
+            const executor = engine.executors.find((part) => part.handles(request.operation));
+            if (executor) {
+              const res = await executor.execute(request.operation, ctx, 'check');
+              if (res.status === 'needs_tap') {
+                return {
+                  approval_id: 'fake-check',
+                  approval_url: '/approvals/fake-check',
+                  expires_at: engine.nowMs() + engine.limits.APPROVAL_EXPIRY_MS,
+                  summary: res.summary,
+                };
+              }
             }
           }
           return null;
+        },
+        async needsYou(caller) {
+          const turn = caller.turn ?? FALLBACK_TURN;
+          const isOwner =
+            caller.token.surface === 'dashboard'
+              ? caller.unlock.unlocked
+              : caller.token.may_vouch_owner_turn
+                ? turn.sender_is_owner
+                : false;
+          return isOwner ? [...needsYouItems] : [];
         },
         async listApprovals() {
           return [...approvals.values()];
@@ -558,7 +585,12 @@ export function createFakeEngineHarness(opts: {
       return { verdicts: [], undecided: [] };
     },
   };
-  const queueExtra: EngineQueueExtraDeps = { extractors: [], sortStage };
+  const queueExtra: EngineQueueExtraDeps = {
+    dataDir: opts.dataDir,
+    installBinDir: join(opts.dataDir, 'bin'),
+    extractors: () => [],
+    sortStage,
+  };
 
   const ingest: IngestHandler = {
     async ingest(_envelope, batch) {
@@ -574,9 +606,6 @@ export function createFakeEngineHarness(opts: {
     async sources() {
       return [];
     },
-    async needsYou() {
-      return [];
-    },
     async spending() {
       return [];
     },
@@ -588,7 +617,17 @@ export function createFakeEngineHarness(opts: {
     },
   };
 
+  const defaultSignInDoor: SignInDoor = opts.signInDoor ?? {
+    async completeCallback() {
+      return 'refused';
+    },
+    async storeSecret(request) {
+      await credentials.set(`sign_in_secret:${request.source}`, JSON.stringify(request));
+    },
+  };
+
   (harness as { deps: HarnessDependencies }).deps = {
+    credentials: () => credentials,
     async openStore(limits) {
       const store = await openFixtureStore(opts.dataDir, limits);
       return {
@@ -601,13 +640,13 @@ export function createFakeEngineHarness(opts: {
     },
     models,
     createModels: () => models,
-    credentials,
     connectorRegistry: createConnectorRegistry([]),
     gate: gateModule,
     createVerbs,
+    createExecutors: () => ({ executors: [], signInDoor: defaultSignInDoor }),
     queue: { createQueue, deps: queueExtra },
-    ingest,
-    statusParts,
+    ingest: () => ingest,
+    statusParts: () => statusParts,
     inspectUnsandboxedShell: async () => ({
       detected: opts.unsandboxedDetected ?? false,
       detail: opts.unsandboxedDetected

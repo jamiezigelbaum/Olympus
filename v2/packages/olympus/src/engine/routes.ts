@@ -8,6 +8,8 @@ import {
   type Gate,
   type GateCaller,
   type IngestHandler,
+  type SignInCallbackInput,
+  type SignInDoor,
   type UnlockFacts,
 } from '../contracts.ts';
 import {
@@ -15,6 +17,7 @@ import {
   type ApiErrorResponse,
   ENGINE_V1_ROUTES,
   type HealthResponse,
+  type SignInSecretResponse,
 } from './api-types.ts';
 import {
   BodyTooLargeError,
@@ -23,6 +26,7 @@ import {
   type HttpResponseSpec,
   SESSION_COOKIE_NAME,
 } from './http-server.ts';
+import { runWithActiveGateCaller } from './settings.ts';
 import type { AuthenticatedToken, TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
 import {
@@ -32,15 +36,23 @@ import {
   type IngestEnvelopeBody,
 } from './validate.ts';
 
-export type TokenRule = 'health' | 'ingest' | 'dashboard' | 'dashboard_or_cli' | 'surface';
+export type TokenRule =
+  | 'health'
+  | 'ingest'
+  | 'dashboard'
+  | 'dashboard_or_cli'
+  | 'surface'
+  | 'sign_in_callback';
 
 export interface RouteRuntime {
   readonly gate: Gate;
   readonly ingest: IngestHandler;
+  readonly signInDoor?: SignInDoor;
   readonly tokens: TokenManager;
   readonly unlock: UnlockManager;
   readonly limits: Limits;
   readonly getHealth: () => HealthResponse;
+  readonly isAllowedHost: (hostHeader: string | undefined) => boolean;
 }
 
 interface TokenRuleProof {
@@ -49,12 +61,14 @@ interface TokenRuleProof {
   readonly surface: { readonly caller: GateCaller };
   readonly dashboard: Readonly<Record<string, never>>;
   readonly dashboard_or_cli: Readonly<Record<string, never>>;
+  readonly sign_in_callback: Readonly<Record<string, never>>;
 }
 
 interface HandlerContext<R extends TokenRule = TokenRule, B = unknown> {
   readonly rt: RouteRuntime;
   readonly proof: TokenRuleProof[R];
   readonly params: Readonly<Record<string, string>>;
+  readonly query: URLSearchParams;
   readonly body: B;
   readonly cookie: string | null;
   readonly isHttps: boolean;
@@ -64,6 +78,7 @@ interface RouteRow<R extends TokenRule = TokenRule> {
   readonly method: 'GET' | 'POST';
   readonly pattern: string;
   readonly rule: R;
+  readonly requireUnlockedDashboard?: boolean;
   readonly validateBody?: (raw: unknown) => unknown;
   readonly handle: (ctx: HandlerContext<R>) => Promise<HttpResponseSpec>;
 }
@@ -73,7 +88,8 @@ type AnyRouteRow =
   | RouteRow<'ingest'>
   | RouteRow<'surface'>
   | RouteRow<'dashboard'>
-  | RouteRow<'dashboard_or_cli'>;
+  | RouteRow<'dashboard_or_cli'>
+  | RouteRow<'sign_in_callback'>;
 
 type AuthGateResult =
   | { readonly ok: false; readonly response: HttpResponseSpec }
@@ -85,7 +101,51 @@ type AuthGateResult =
       readonly record: SurfaceTokenRecord;
     }
   | { readonly ok: true; readonly kind: 'surface'; readonly record: SurfaceTokenRecord }
+  | { readonly ok: true; readonly kind: 'dashboard_or_cli'; readonly surface: 'dashboard' | 'cli' }
   | { readonly ok: true; readonly kind: 'empty' };
+
+const SIGN_IN_CALLBACK_KEYS = new Set(['state', 'code', 'error']);
+const SIGN_IN_PAGE_HEADERS: Readonly<Record<string, string>> = {
+  'Cache-Control': 'no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'",
+};
+const SIGN_IN_DONE_RESPONSE: HttpResponseSpec = {
+  status: 200,
+  html: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign-in complete</title></head><body><h1>Sign-in complete</h1><p>You can close this tab and return to Olympus.</p></body></html>',
+  headers: SIGN_IN_PAGE_HEADERS,
+};
+const SIGN_IN_REFUSED_RESPONSE: HttpResponseSpec = {
+  status: 400,
+  html: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign-in not completed</title></head><body><h1>Sign-in not completed</h1><p>This sign-in link is no longer valid. Start again from Olympus.</p></body></html>',
+  headers: SIGN_IN_PAGE_HEADERS,
+};
+
+function parseSignInCallbackQuery(query: URLSearchParams): SignInCallbackInput | null {
+  let state: string | undefined;
+  let code: string | undefined;
+  let error: string | undefined;
+  for (const [key, value] of query.entries()) {
+    if (!SIGN_IN_CALLBACK_KEYS.has(key)) return null;
+    if (key === 'state') {
+      if (state !== undefined) return null;
+      state = value;
+    } else if (key === 'code') {
+      if (code !== undefined) return null;
+      code = value;
+    } else if (key === 'error') {
+      if (error !== undefined) return null;
+      error = value;
+    }
+  }
+  if (!state || !state.trim()) return null;
+  return {
+    state,
+    ...(code !== undefined ? { code } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
 
 const okJson = (
   body: unknown,
@@ -124,6 +184,9 @@ function sessionCookieHeader(rt: RouteRuntime, value: string, isHttps: boolean):
 }
 
 function applyTokenRule(rule: TokenRule, auth: AuthenticatedToken | null): AuthGateResult {
+  if (rule === 'sign_in_callback') {
+    return { ok: true, kind: 'empty' };
+  }
   if (rule === 'health') {
     return { ok: true, kind: 'health', full: auth !== null && auth.grant.kind === 'surface' };
   }
@@ -140,12 +203,11 @@ function applyTokenRule(rule: TokenRule, auth: AuthenticatedToken | null): AuthG
   if (rule === 'dashboard' && auth.record.surface !== 'dashboard') {
     return { ok: false, response: errorResponse('forbidden', 'Dashboard token required') };
   }
-  if (
-    rule === 'dashboard_or_cli' &&
-    auth.record.surface !== 'dashboard' &&
-    auth.record.surface !== 'cli'
-  ) {
-    return { ok: false, response: errorResponse('forbidden', 'Dashboard or CLI token required') };
+  if (rule === 'dashboard_or_cli') {
+    if (auth.record.surface !== 'dashboard' && auth.record.surface !== 'cli') {
+      return { ok: false, response: errorResponse('forbidden', 'Dashboard or CLI token required') };
+    }
+    return { ok: true, kind: 'dashboard_or_cli', surface: auth.record.surface };
   }
   if (rule === 'surface') {
     return { ok: true, kind: 'surface', record: auth.record };
@@ -209,10 +271,12 @@ const post = <R extends TokenRule, T>(
   rule: R,
   validateBody: (raw: unknown) => T,
   handle: (ctx: HandlerContext<R, T>) => Promise<HttpResponseSpec>,
+  requireUnlockedDashboard = false,
 ): RouteRow<R> => ({
   method: 'POST',
   pattern,
   rule,
+  ...(requireUnlockedDashboard ? { requireUnlockedDashboard } : {}),
   validateBody,
   handle: handle as (ctx: HandlerContext<R>) => Promise<HttpResponseSpec>,
 });
@@ -240,10 +304,18 @@ function buildRouteTable(
       async ({ rt, proof, body }) => okJson(await rt.gate.answer(proof.caller, body.input)),
     ),
     manage: post(ENGINE_V1_ROUTES.manage, 'surface', v.manage, async ({ rt, proof, body }) =>
-      okJson(await rt.gate.manage(proof.caller, body.operation, body.call_id)),
+      okJson(
+        await runWithActiveGateCaller(proof.caller, () =>
+          rt.gate.manage(proof.caller, body.operation, body.call_id),
+        ),
+      ),
     ),
     status: get(ENGINE_V1_ROUTES.status, 'surface', async ({ rt, proof }) =>
-      okJson(await rt.gate.manage(proof.caller, { action: 'status' })),
+      okJson(
+        await runWithActiveGateCaller(proof.caller, () =>
+          rt.gate.manage(proof.caller, { action: 'status' }),
+        ),
+      ),
     ),
     approvals: get(ENGINE_V1_ROUTES.approvals, 'surface', async ({ rt, proof }) =>
       okJson({ approvals: await rt.gate.listApprovals(proof.caller) }),
@@ -359,6 +431,39 @@ function buildRouteTable(
         return okJson({ revoked }, { 'Set-Cookie': formatSessionCookie('', 0) });
       },
     ),
+    signInCallback: get(
+      ENGINE_V1_ROUTES.signInCallback,
+      'sign_in_callback',
+      async ({ rt, query }) => {
+        const input = parseSignInCallbackQuery(query);
+        if (!input || !rt.signInDoor) return SIGN_IN_REFUSED_RESPONSE;
+        try {
+          const outcome = await rt.signInDoor.completeCallback(input);
+          return outcome === 'done' ? SIGN_IN_DONE_RESPONSE : SIGN_IN_REFUSED_RESPONSE;
+        } catch {
+          return SIGN_IN_REFUSED_RESPONSE;
+        }
+      },
+    ),
+    signInSecret: post(
+      ENGINE_V1_ROUTES.signInSecret,
+      'dashboard_or_cli',
+      v.signInSecret,
+      async ({ rt, body }) => {
+        if (!rt.signInDoor) {
+          throw new EngineApiError('engine_unavailable', 'Sign-in is not available');
+        }
+        try {
+          await rt.signInDoor.storeSecret(body);
+        } catch (err) {
+          if (err instanceof EngineApiError) throw err;
+          throw new EngineApiError('internal_error', 'Failed to store sign-in secret');
+        }
+        const reply: SignInSecretResponse = { ok: true };
+        return okJson(reply);
+      },
+      true,
+    ),
   };
 }
 
@@ -369,9 +474,9 @@ export function createEngineRouter(
     buildRouteTable(createEngineValidators(rt.limits)),
   );
   return async (req: HttpRequestContext): Promise<HttpResponseSpec> => {
+    let matched: AnyRouteRow | null = null;
     try {
       // 1. Match route row in the single table.
-      let matched: AnyRouteRow | null = null;
       let params: Readonly<Record<string, string>> = {};
       for (const row of routes) {
         if (row.method !== req.method) continue;
@@ -382,15 +487,34 @@ export function createEngineRouter(
           break;
         }
       }
+
+      // 2. Enforce the allowed Host header on every route.
+      if (!rt.isAllowedHost(req.headers.host)) {
+        if (matched?.rule === 'sign_in_callback') return SIGN_IN_REFUSED_RESPONSE;
+        return errorResponse('forbidden', 'Invalid Host header');
+      }
       if (!matched) return errorResponse('not_found', 'Not found');
 
-      // 2. Authenticate bearer token.
-      const bearer = bearerFrom(req.headers.authorization);
+      // 3. Authenticate bearer token (skipped for the bearerless callback rule) and apply rule.
+      const bearer =
+        matched.rule === 'sign_in_callback' ? '' : bearerFrom(req.headers.authorization);
       const auth = bearer ? await rt.tokens.authenticate(bearer) : null;
-
-      // 3. Apply the row's token rule.
       const ruleResult = applyTokenRule(matched.rule, auth);
       if (!ruleResult.ok) return ruleResult.response;
+
+      const cookie = req.cookies[SESSION_COOKIE_NAME] ?? null;
+      const isHttps = req.headers['x-forwarded-proto'] === 'https';
+      let dashboardUnlocked = false;
+      if (
+        matched.requireUnlockedDashboard &&
+        ruleResult.kind === 'dashboard_or_cli' &&
+        ruleResult.surface === 'dashboard'
+      ) {
+        if (!cookie) return errorResponse('unlock_required', 'Dashboard unlock required');
+        const chk = await rt.unlock.checkSession(cookie, false);
+        if (!chk.unlocked) return errorResponse('unlock_required', 'Dashboard unlock required');
+        dashboardUnlocked = true;
+      }
 
       // 4. Read and validate body (if any) under the route's byte cap.
       let body: unknown = undefined;
@@ -410,10 +534,7 @@ export function createEngineRouter(
       }
 
       // 5. Finalize the rule's proof (source check for ingest; GateCaller for surface without saving renewal).
-      const cookie = req.cookies[SESSION_COOKIE_NAME] ?? null;
-      const isHttps = req.headers['x-forwarded-proto'] === 'https';
       let proof: TokenRuleProof[TokenRule];
-      let dashboardUnlocked = false;
       if (ruleResult.kind === 'health') {
         proof = { full: ruleResult.full };
       } else if (ruleResult.kind === 'ingest') {
@@ -442,6 +563,7 @@ export function createEngineRouter(
         rt,
         proof,
         params,
+        query: req.query,
         body,
         cookie,
         isHttps,
@@ -466,6 +588,9 @@ export function createEngineRouter(
       }
       return spec;
     } catch (err) {
+      if (matched?.rule === 'sign_in_callback') {
+        return SIGN_IN_REFUSED_RESPONSE;
+      }
       if (err instanceof BodyTooLargeError) {
         return {
           status: 400,
@@ -478,11 +603,19 @@ export function createEngineRouter(
       }
       if (err instanceof EngineApiError) {
         if (err.code === 'internal_error') {
-          console.error('[olympus-engine] internal error:', err);
+          if (matched?.pattern === ENGINE_V1_ROUTES.signInSecret) {
+            console.error('[olympus-engine] sign-in secret storage failed');
+          } else {
+            console.error('[olympus-engine] internal error:', err);
+          }
         }
         return errorResponse(err.code, err.message, err.detail);
       }
-      console.error('[olympus-engine] unexpected request error:', err);
+      if (matched?.pattern === ENGINE_V1_ROUTES.signInSecret) {
+        console.error('[olympus-engine] unexpected sign-in secret request error');
+      } else {
+        console.error('[olympus-engine] unexpected request error:', err);
+      }
       return errorResponse('internal_error', 'Internal server error');
     }
   };

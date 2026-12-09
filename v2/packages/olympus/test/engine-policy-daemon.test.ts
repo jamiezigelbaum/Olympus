@@ -133,7 +133,7 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         // VerbsDeps received store/models/vectorIndex/limits/connectorRegistry and freshness wired to queue.
         expect(harness.capturedQueueDeps).not.toBeNull();
         expect(harness.capturedQueueDeps?.elevatedScope).toBe(harness.backgroundScopes[0]);
-        expect(harness.capturedQueueDeps?.credentialStore).toBe(harness.deps.credentials);
+        expect(harness.capturedQueueDeps?.credentialStore).toBe(harness.credentials);
         expect(harness.capturedQueueDeps?.models).toBe(harness.deps.models);
         expect(harness.capturedVerbsDeps).not.toBeNull();
         expect(harness.capturedVerbsDeps?.store).toBe(harness.capturedQueueDeps?.store);
