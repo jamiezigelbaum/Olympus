@@ -8,7 +8,8 @@ import {
 } from '../connectors/helpers.ts';
 import { createSpendGuard } from '../connectors/spend.ts';
 import { validateSourceLocalDescriptors } from '../connectors/validate.ts';
-import type { Connector } from '../contracts/connector.ts';
+import type { Connector, ConnectorLocal, CustomSessionStore } from '../contracts/connector.ts';
+import { isModelCallError } from '../contracts/model-provider.ts';
 import type {
   CreateQueue,
   Queue,
@@ -17,11 +18,18 @@ import type {
   QueueState,
 } from '../contracts/queue.ts';
 import type { OwnedDir } from '../owned-dir.ts';
-import { type Account, assertMintedReadScope, type WorkStage } from '../types.ts';
+import {
+  type Account,
+  assertMintedReadScope,
+  WORK_FAILURE_CODES,
+  type WorkFailureCode,
+  type WorkStage,
+} from '../types.ts';
 import {
   accountNextScheduledMs,
   runAccountSync,
   runFreshnessRequest,
+  runWithConnector,
   type SyncRunnerDeps,
 } from './freshness.ts';
 import { runPrepareStage, sweepExtractWorkDir } from './prepare.ts';
@@ -30,10 +38,33 @@ import { runEmbedStage, runJudgeStage, runScreenStage, type StageContext } from 
 
 const STAGES: readonly WorkStage[] = ['extract', 'screen', 'judge', 'embed'];
 
-export interface QueueRuntimeDeps extends QueueDeps {
+export interface QueueRuntimeDeps extends Omit<QueueDeps, 'dataDir' | 'installBinDir'> {
   readonly dataDir?: string;
   readonly helpers?: HelperTable;
   readonly installBinDir?: string;
+}
+
+function toWorkFailureCode(err: unknown): WorkFailureCode {
+  if (typeof err === 'string' && Object.hasOwn(WORK_FAILURE_CODES, err)) {
+    return err as WorkFailureCode;
+  }
+  if (isModelCallError(err)) {
+    switch (err.kind) {
+      case 'unavailable':
+        return 'model_unavailable';
+      case 'cap_reached':
+        return 'model_cap_reached';
+      case 'stalled':
+        return 'stalled';
+      case 'cancelled':
+        return 'cancelled';
+      case 'bad_output':
+        return 'model_bad_output';
+      case 'provider_error':
+        return 'provider_error';
+    }
+  }
+  return 'internal';
 }
 
 export function createQueue(deps: QueueRuntimeDeps): Queue {
@@ -41,6 +72,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   if (!deps.limits || typeof deps.limits !== 'object')
     throw new Error('createQueue requires deps.limits');
 
+  const limits = Object.isFrozen(deps.limits) ? deps.limits : Object.freeze({ ...deps.limits });
   const nowMs = deps.nowMs ?? Date.now;
   const connectorsBySource = new Map<string, Connector>();
   for (const c of deps.connectors ?? []) connectorsBySource.set(c.descriptor.sourceId, c);
@@ -58,7 +90,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   const helperSupervisor = createHelperSupervisor({
     dataDir: deps.dataDir,
     helpers,
-    limits: deps.limits,
+    limits,
   });
   const spendGuard = createSpendGuard();
 
@@ -83,6 +115,27 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   const deferredWakeMs = new Map<string, number>();
   const inFlightSyncAccounts = new Set<string>();
   const activeSyncTasks = new Set<Promise<unknown>>();
+  const accountHolds = new Map<string, Promise<void>>();
+  const localHandles = new Map<string, ConnectorLocal>();
+  const sessionStores = new Map<string, CustomSessionStore>();
+
+  async function withAccountHold<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = accountHolds.get(accountId);
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    accountHolds.set(accountId, next);
+    try {
+      if (previous) await previous;
+      return await fn();
+    } finally {
+      release();
+      if (accountHolds.get(accountId) === next) {
+        accountHolds.delete(accountId);
+      }
+    }
+  }
 
   const wake = (): void => {
     if (wakeResolve) {
@@ -117,10 +170,12 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
 
   const syncDeps = (): SyncRunnerDeps => ({
     ...deps,
+    limits,
     connectorsBySource,
     spendGuard,
     trackedWrite,
     trackSync,
+    withAccountHold,
     isStopping: () => state === 'stopping' || state === 'stopped',
     nowMs,
     onEmit: wake,
@@ -137,7 +192,9 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       if (activeSyncs === 0 && settlePending) wake();
       void rearmWakeTimer(true).catch(() => undefined);
     },
-    signal: bgAbort.signal,
+    getSignal: () => bgAbort.signal,
+    localHandles,
+    sessionStores,
     dataDir: deps.dataDir,
     helpers,
     helperSupervisor,
@@ -216,7 +273,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       deps.store.recordWorkFailure({
         item_id: itemId,
         stage,
-        error: err instanceof Error ? err.message || err.name : String(err),
+        error: toWorkFailureCode(err),
         now_ms: nowMs(),
       }),
     );
@@ -228,6 +285,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   async function runLoop(): Promise<void> {
     const ctx: StageContext = {
       ...deps,
+      limits,
       extractWorkDir,
       nowMs,
       supervisor,
@@ -279,11 +337,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       deferredWakeMs.clear();
       settlePending = false;
       extractWorkDir = deps.dataDir ? sweepExtractWorkDir(deps.dataDir) : undefined;
-      if (
-        deps.activeIndexVersion !== undefined &&
-        typeof deps.store.getActiveIndexVersion === 'function' &&
-        typeof deps.store.setActiveIndexVersion === 'function'
-      ) {
+      if (deps.activeIndexVersion !== undefined && deps.activeIndexVersion.trim() !== '') {
         const current = await deps.store.getActiveIndexVersion();
         if (current !== deps.activeIndexVersion) {
           await deps.store.setActiveIndexVersion(deps.activeIndexVersion);
@@ -330,6 +384,8 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     },
 
     requestFreshness: (filter, options) => runFreshnessRequest(syncDeps(), filter, options),
+
+    withConnector: (accountId, fn) => runWithConnector(syncDeps(), accountId, fn),
 
     async status() {
       const now = nowMs();

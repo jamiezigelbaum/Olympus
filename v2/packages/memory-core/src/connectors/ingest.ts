@@ -143,6 +143,12 @@ function inferExtractStatus(item: NormalizedItem): ExtractStatus {
   return hasBody || !EXTRACT_MEDIA.has(item.media_kind) ? 'ready' : 'pending';
 }
 
+const hasBatchPayload = (batch: NormalizedBatch): boolean =>
+  (batch.conversations?.length ?? 0) > 0 ||
+  (batch.folders?.length ?? 0) > 0 ||
+  batch.items.length > 0 ||
+  (batch.folder_members?.length ?? 0) > 0;
+
 function recordCommittedPayload(store: Store, accountId: string, payloadHash: string): void {
   let byAccount = lastCommittedPayload.get(store);
   if (!byAccount) {
@@ -221,7 +227,8 @@ export async function commitNormalizedBatch(
   };
 
   const runWrites = async () => {
-    if (lastCommittedPayload.get(store)?.get(accountId) === payloadHash) {
+    const nonEmpty = hasBatchPayload(batch);
+    if (nonEmpty && lastCommittedPayload.get(store)?.get(accountId) === payloadHash) {
       await advanceCursorIfNeeded();
       return { accepted: 0, created: 0, updated: 0, rejected: 0, validationFailed: false };
     }
@@ -373,7 +380,7 @@ export async function commitNormalizedBatch(
     }
 
     if (rejected === 0) {
-      recordCommittedPayload(store, accountId, payloadHash);
+      if (nonEmpty) recordCommittedPayload(store, accountId, payloadHash);
       await advanceCursorIfNeeded();
     }
     if (accepted > 0) opts.onEmit?.();

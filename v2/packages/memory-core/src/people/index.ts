@@ -6,7 +6,13 @@
 
 import type { NormalizedSenderFact, NormalizedSenderIdentity } from '../contracts/connector.ts';
 import type { Store } from '../contracts/store.ts';
-import { type Identity, isStrongIdentityKind, type Person } from '../types.ts';
+import {
+  type Identity,
+  isStrongIdentityKind,
+  LINK_REASON_CODES,
+  type LinkReasonCode,
+  type Person,
+} from '../types.ts';
 
 const SHARED_EMAIL_RE =
   /^(?:no-?reply|donotreply|info|support|notifications?|mailer-daemon|admin)@/i;
@@ -39,12 +45,34 @@ export const isSharedIdentity = (id: NormalizedSenderIdentity, norm: string): bo
 const isStrongKey = (id: NormalizedSenderIdentity, norm: string): boolean =>
   !isSharedIdentity(id, norm) && (isStrongIdentityKind(id.kind) || Boolean(id.link_reason?.trim()));
 
+function toLinkReasonCode(
+  input:
+    | {
+        readonly link_reason?: string;
+        readonly kind?: string;
+        readonly useStrongKind?: boolean;
+      }
+    | LinkReasonCode,
+): LinkReasonCode {
+  if (typeof input === 'string') {
+    return Object.hasOwn(LINK_REASON_CODES, input) ? input : 'self';
+  }
+  if (input.link_reason !== undefined && input.link_reason.trim().length > 0) {
+    return 'explicit_link';
+  }
+  if (input.useStrongKind) {
+    if (input.kind === 'email') return 'shared_email';
+    if (input.kind === 'phone') return 'shared_phone';
+  }
+  return 'self';
+}
+
 async function upsertEntry(
   store: Store,
   entry: PreparedEntry,
   hit: Identity | null,
   personId: string,
-  linkReason: string,
+  linkReason: LinkReasonCode,
   source: string,
 ): Promise<Identity> {
   return store.upsertIdentity({
@@ -54,7 +82,7 @@ async function upsertEntry(
     display_name: entry.raw.display_name?.trim() || null,
     name_source: entry.raw.name_source,
     is_shared: entry.shared || Boolean(hit?.is_shared),
-    link_reason: linkReason,
+    link_reason: toLinkReasonCode(linkReason),
     source,
   });
 }
@@ -93,13 +121,13 @@ export async function resolveSenderPeople(
   }
 
   let targetId: string | null = null;
-  let strongReason: string | null = null;
+  let strongReason: LinkReasonCode | null = null;
   const linkedEntries = [...linked].map((i) => ({ i, e: entries[i]!, hit: hits[i] ?? null }));
 
   if (sender.is_from_me && linkedEntries.length > 0) {
     const owner = await store.ensureOwnerPerson();
     targetId = owner.id;
-    strongReason = 'owner_self';
+    strongReason = 'self';
   } else if (linkedEntries.length > 0) {
     const strongHit = linkedEntries.find(({ e, hit }) => e.strong && hit !== null);
     const anyHit = strongHit ?? linkedEntries.find(({ hit }) => hit !== null);
@@ -107,7 +135,11 @@ export async function resolveSenderPeople(
       linkedEntries.find(({ e }) => Boolean(e.raw.link_reason?.trim()))?.e ??
       linkedEntries.find(({ e }) => e.strong)?.e;
     if (strongEntry) {
-      strongReason = strongEntry.raw.link_reason?.trim() || `shared_${strongEntry.raw.kind}`;
+      strongReason = toLinkReasonCode({
+        link_reason: strongEntry.raw.link_reason,
+        kind: strongEntry.raw.kind,
+        useStrongKind: true,
+      });
     }
     if (anyHit?.hit) {
       targetId = anyHit.hit.person_id;
@@ -128,11 +160,11 @@ export async function resolveSenderPeople(
     const isShared = e.shared || Boolean(hit?.is_shared);
     const label = e.raw.display_name?.trim() || e.norm;
     let personId: string;
-    let linkReason = e.raw.link_reason?.trim() || 'self';
+    let linkReason: LinkReasonCode = toLinkReasonCode({ link_reason: e.raw.link_reason });
 
     if (isShared) {
       personId = hit?.person_id ?? (await makePerson(label, false)).id;
-      linkReason = 'shared_identity';
+      linkReason = 'self';
     } else if (!linked.has(i)) {
       personId = hit?.person_id ?? (await makePerson(label, isExchanged)).id;
     } else if (hit && targetId && hit.person_id !== targetId) {

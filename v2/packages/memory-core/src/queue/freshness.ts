@@ -1,13 +1,21 @@
 // On-ask freshness checks and scheduled connector syncs (Plan 9, P14, R3, R34, Amendment 2).
 
-import { createConnectorContext, isDailySpendCapReached } from '../connectors/context.ts';
+import {
+  createConnectorContext,
+  isDailySpendCapReached,
+  unconfiguredLocal,
+} from '../connectors/context.ts';
 import type { HelperSupervisor, HelperTable } from '../connectors/helpers.ts';
 import { InvalidBatchError } from '../connectors/ingest.ts';
+import { createConnectorLocal } from '../connectors/local-files.ts';
+import { createCustomSessionStore } from '../connectors/oauth.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
 import type { SpendGuard } from '../connectors/spend.ts';
 import type {
   Connector,
-  ConnectorHttpOutcome,
+  ConnectorContext,
+  ConnectorLocal,
+  CustomSessionStore,
   SourceDescriptor,
   SourcePartDescriptor,
 } from '../contracts/connector.ts';
@@ -21,7 +29,13 @@ import type {
 } from '../contracts/queue.ts';
 import type { Store } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
-import type { Account, ItemFilter, ReadScope } from '../types.ts';
+import {
+  ACCOUNT_ERROR_CODES,
+  type Account,
+  type AccountErrorCode,
+  type ItemFilter,
+  type ReadScope,
+} from '../types.ts';
 
 export interface SyncRunnerDeps {
   readonly store: Store;
@@ -33,12 +47,15 @@ export interface SyncRunnerDeps {
   readonly spendGuard: SpendGuard;
   readonly trackedWrite: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly trackSync: <T>(promise: Promise<T>) => Promise<T>;
+  readonly withAccountHold: <T>(accountId: string, fn: () => Promise<T>) => Promise<T>;
   readonly isStopping: () => boolean;
   readonly nowMs: () => number;
   readonly onEmit: () => void;
   readonly onSyncStart: (accountId: string) => void;
   readonly onSyncEnd: (accountId: string, updated: Account | null, deferUntilMs?: number) => void;
-  readonly signal: AbortSignal;
+  readonly getSignal: () => AbortSignal;
+  readonly localHandles: Map<string, ConnectorLocal>;
+  readonly sessionStores: Map<string, CustomSessionStore>;
   readonly dataDir?: string;
   readonly helpers?: HelperTable;
   readonly helperSupervisor?: HelperSupervisor;
@@ -93,22 +110,118 @@ export function accountNextScheduledMs(
   if (account.status === 'paused' || account.status === 'auth_error') return null;
   const interval = accountScheduledIntervalMs(descriptor, account.part, limits);
   if (interval <= 0) return null;
-  const due = (account.last_success_at ?? account.last_attempt_at ?? account.created_at) + interval;
+  const last = account.last_success_at ?? account.last_attempt_at;
+  const due = last !== null ? last + interval : account.created_at;
   return account.next_attempt_at !== null && account.next_attempt_at > due
     ? account.next_attempt_at
     : due;
 }
 
-const mapErrorCode = (o: ConnectorHttpOutcome): SourceFreshnessErrorCode =>
-  o === 'auth_expired' || o === 'rate_limited' || o === 'item_bad' ? o : 'transient';
+function toAccountErrorCode(raw: string | undefined): AccountErrorCode {
+  return raw !== undefined && Object.hasOwn(ACCOUNT_ERROR_CODES, raw)
+    ? (raw as AccountErrorCode)
+    : 'transient';
+}
+
+function getOrMakeLocal(
+  deps: SyncRunnerDeps,
+  account: Account,
+  descriptor: SourceDescriptor,
+): ConnectorLocal | undefined {
+  const localSpec = descriptor.local;
+  if (!localSpec) return undefined;
+  const key = `${account.id}\0${descriptor.sourceId}\0${localSpec.helper}\0${localSpec.handover}`;
+  const existing = deps.localHandles.get(key);
+  if (existing) return existing;
+  const handle = deps.dataDir
+    ? createConnectorLocal({
+        accountId: account.id,
+        localSpec,
+        dataDir: deps.dataDir,
+        store: deps.store,
+        limits: deps.limits,
+        signal: deps.getSignal(),
+        getSignal: deps.getSignal,
+        helpers: deps.helpers,
+        beforeAction: async (accountId, _helper, action) => {
+          if (action === 'unlink') await deps.helperSupervisor?.stopAccount(accountId);
+        },
+        onDetachedStart: (child) => {
+          deps.helperSupervisor?.trackDetached(child);
+        },
+      })
+    : unconfiguredLocal();
+  deps.localHandles.set(key, handle);
+  return handle;
+}
+
+function getOrMakeSessionStore(
+  deps: SyncRunnerDeps,
+  account: Account,
+  descriptor: SourceDescriptor,
+): CustomSessionStore | undefined {
+  if (descriptor.auth.kind !== 'custom_session') return undefined;
+  const existing = deps.sessionStores.get(account.id);
+  if (existing) return existing;
+  const created = createCustomSessionStore(deps.credentialStore, account.id);
+  deps.sessionStores.set(account.id, created);
+  return created;
+}
+
+export function makeAccountConnectorContext(
+  deps: SyncRunnerDeps,
+  account: Account,
+  descriptor: SourceDescriptor,
+  part: SourcePartDescriptor,
+): ConnectorContext {
+  return createConnectorContext({
+    store: deps.store,
+    account,
+    descriptor,
+    part,
+    credentialStore: deps.credentialStore,
+    limits: deps.limits,
+    signal: deps.getSignal(),
+    nowMs: deps.nowMs,
+    readScope: deps.elevatedScope,
+    spendGuard: deps.spendGuard,
+    trackedWrite: deps.trackedWrite,
+    onEmit: deps.onEmit,
+    dataDir: deps.dataDir,
+    helpers: deps.helpers,
+    local: getOrMakeLocal(deps, account, descriptor),
+    sessionStore: getOrMakeSessionStore(deps, account, descriptor),
+  });
+}
+
+export async function runWithConnector<T>(
+  deps: SyncRunnerDeps,
+  accountId: string,
+  fn: (connector: Connector, ctx: ConnectorContext) => Promise<T>,
+): Promise<T> {
+  const account = await deps.store.getAccount(accountId);
+  if (!account) throw new Error(`Account not found: ${accountId}`);
+  const descriptor = deps.connectorRegistry.find(account.source);
+  const part = findPart(descriptor, account.part);
+  const connector = deps.connectorsBySource.get(account.source);
+  if (!connector || !descriptor || !part) {
+    throw new Error(`No connector registered for source: ${account.source}`);
+  }
+  return deps.withAccountHold(account.id, async () => {
+    const latest = (await deps.store.getAccount(account.id)) ?? account;
+    const ctx = makeAccountConnectorContext(deps, latest, descriptor, part);
+    return fn(connector, ctx);
+  });
+}
 
 async function recordSyncFailure(
   deps: SyncRunnerDeps,
   account: Account,
-  code: SourceFreshnessErrorCode,
+  rawCode: string | undefined,
   itemsEmitted: number,
   retryAfterMs?: number | null,
 ): Promise<{ readonly entry: SourceFreshnessEntry; readonly updated: Account | null }> {
+  const code = toAccountErrorCode(rawCode);
   const now = deps.nowMs();
   const failures = account.consecutive_failures + 1;
   const status =
@@ -149,68 +262,60 @@ export function runAccountSync(
     let updated: Account | null = null;
     let deferUntilMs: number | undefined;
     try {
-      if (
-        await isDailySpendCapReached(
-          deps.store,
-          part.costModel,
-          deps.limits,
-          deps.nowMs(),
-          deps.spendGuard,
-        )
-      ) {
+      const checkCap = async (): Promise<SourceFreshnessEntry | null> => {
+        if (
+          !(await isDailySpendCapReached(
+            deps.store,
+            part.costModel,
+            deps.limits,
+            deps.nowMs(),
+            deps.spendGuard,
+          ))
+        ) {
+          return null;
+        }
         const now = deps.nowMs();
         const nextDay = nextUtcDayStartMs(now);
         const interval = accountScheduledIntervalMs(descriptor, account.part, deps.limits);
         deferUntilMs = interval > 0 ? Math.min(nextDay, now + interval) : nextDay;
         return makeEntry(account, 'cap_reached', now);
-      }
-      const ctx = createConnectorContext({
-        store: deps.store,
-        account,
-        descriptor,
-        part,
-        credentialStore: deps.credentialStore,
-        limits: deps.limits,
-        signal: deps.signal,
-        nowMs: deps.nowMs,
-        readScope: deps.elevatedScope,
-        spendGuard: deps.spendGuard,
-        trackedWrite: deps.trackedWrite,
-        onEmit: deps.onEmit,
-        dataDir: deps.dataDir,
-        helpers: deps.helpers,
-        beforeHelperAction: async (accountId, _helper, action) => {
-          if (action === 'unlink') await deps.helperSupervisor?.stopAccount(accountId);
-        },
-        onDetachedHelper: (child) => {
-          deps.helperSupervisor?.trackDetached(child);
-        },
-      });
-      await deps.helperSupervisor?.reconcileAccount(account, descriptor);
-      const res = await connector.sync(ctx);
-      const now = deps.nowMs();
-      if (res.outcome === 'ok') {
-        updated = await deps.trackedWrite(() =>
-          deps.store.updateAccountHealth(account.id, {
-            status: 'active',
-            last_success_at: now,
-            last_attempt_at: now,
-            next_attempt_at: null,
-            consecutive_failures: 0,
-            last_error: null,
-          }),
+      };
+      const earlyCap = await checkCap();
+      if (earlyCap) return earlyCap;
+      return await deps.withAccountHold(account.id, async () => {
+        if (deps.isStopping()) {
+          return makeEntry(account, 'skipped', deps.nowMs());
+        }
+        const heldCap = await checkCap();
+        if (heldCap) return heldCap;
+        const current = (await deps.store.getAccount(account.id)) ?? account;
+        const ctx = makeAccountConnectorContext(deps, current, descriptor, part);
+        await deps.helperSupervisor?.reconcileAccount(current, descriptor);
+        const res = await connector.sync(ctx);
+        const now = deps.nowMs();
+        if (res.outcome === 'ok') {
+          updated = await deps.trackedWrite(() =>
+            deps.store.updateAccountHealth(current.id, {
+              status: 'active',
+              last_success_at: now,
+              last_attempt_at: now,
+              next_attempt_at: null,
+              consecutive_failures: 0,
+              last_error: null,
+            }),
+          );
+          return makeEntry(current, 'synced', now, res.items_emitted);
+        }
+        const fail = await recordSyncFailure(
+          deps,
+          current,
+          res.outcome,
+          res.items_emitted,
+          res.retry_after_ms,
         );
-        return makeEntry(account, 'synced', now, res.items_emitted);
-      }
-      const fail = await recordSyncFailure(
-        deps,
-        account,
-        mapErrorCode(res.outcome),
-        res.items_emitted,
-        res.retry_after_ms,
-      );
-      updated = fail.updated;
-      return fail.entry;
+        updated = fail.updated;
+        return fail.entry;
+      });
     } catch (err) {
       const code: SourceFreshnessErrorCode =
         err instanceof InvalidBatchError ? 'item_bad' : 'transient';

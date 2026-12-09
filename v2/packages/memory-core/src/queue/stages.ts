@@ -27,7 +27,6 @@ export interface StageContext {
   readonly credentialStore: CredentialStore;
   readonly limits: Limits;
   readonly elevatedScope: ReadScope;
-  readonly activeIndexVersion?: string;
   readonly dataDir?: string;
   readonly extractWorkDir?: OwnedDir;
   readonly nowMs: () => number;
@@ -155,11 +154,11 @@ export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
       }
       for (const u of res.undecided) {
         seen.add(u.item_id);
-        await ctx.recordFailure(u.item_id, 'judge', new Error(`undecided:${u.kind}`));
+        await ctx.recordFailure(u.item_id, 'judge', 'model_bad_output');
       }
       for (const item of inputs) {
         if (!seen.has(item.item_id)) {
-          await ctx.recordFailure(item.item_id, 'judge', new Error('undecided:missing'));
+          await ctx.recordFailure(item.item_id, 'judge', 'model_bad_output');
         }
       }
     } catch (err) {
@@ -192,7 +191,7 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
       timestamp_ms: i.authored_at ?? i.saved_at,
     }));
   if (items.length === 0) return false;
-  const version = ctx.activeIndexVersion ?? (await ctx.store.getActiveIndexVersion());
+  const version = await ctx.store.getActiveIndexVersion();
   if (!version) return false;
   return withStageFlight(ctx, 'embed', items.length, async () => {
     try {

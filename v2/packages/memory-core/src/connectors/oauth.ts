@@ -2,7 +2,11 @@
 // (Plan 9, R12, freeze review B). Credentials never leave CredentialStore to connectors.
 
 import { createHash, randomBytes } from 'node:crypto';
-import type { CustomSessionStore, SourceAuthSpec } from '../contracts/connector.ts';
+import {
+  checkConnectorUrl,
+  type CustomSessionStore,
+  type SourceAuthSpec,
+} from '../contracts/connector.ts';
 import type { CredentialMetadata, CredentialStore } from '../contracts/credential-store.ts';
 import type { Limits } from '../limits.ts';
 
@@ -35,6 +39,42 @@ export function createCustomSessionStore(
   };
 }
 
+async function sendOAuthRequest(
+  rawUrl: string,
+  init: {
+    readonly headers: Record<string, string>;
+    readonly body: string;
+    readonly stallMs: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<Response> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('OAuth endpoint URL is invalid');
+  }
+  const checked = checkConnectorUrl(
+    parsed.origin !== 'null' ? { signed: [parsed.origin] } : undefined,
+    rawUrl,
+  );
+  if (!checked.ok) {
+    throw new Error(`OAuth endpoint refused: ${checked.reason}`);
+  }
+  const timeout = AbortSignal.timeout(init.stallMs);
+  const res = await fetch(parsed.href, {
+    method: 'POST',
+    headers: init.headers,
+    body: init.body,
+    redirect: 'manual',
+    signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
+  });
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    throw new Error(`OAuth endpoint redirected (${res.status})`);
+  }
+  return res;
+}
+
 export interface BeginOAuth2Options {
   readonly redirectUri: string;
   readonly clientId?: string;
@@ -46,8 +86,7 @@ export async function beginOAuth2(auth: OAuth2Spec, opts: BeginOAuth2Options) {
   let clientId = opts.clientId ?? '';
   let clientSecret: string | undefined;
   if (auth.dcr && !clientId && opts.registrationUrl) {
-    const res = await fetch(opts.registrationUrl, {
-      method: 'POST',
+    const res = await sendOAuthRequest(opts.registrationUrl, {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         client_name: 'Olympus',
@@ -56,7 +95,7 @@ export async function beginOAuth2(auth: OAuth2Spec, opts: BeginOAuth2Options) {
         response_types: ['code'],
         token_endpoint_auth_method: auth.clientAuth === 'none' ? 'none' : 'client_secret_post',
       }),
-      signal: AbortSignal.timeout(opts.limits.CONNECTOR_HTTP_STALL_MS),
+      stallMs: opts.limits.CONNECTOR_HTTP_STALL_MS,
     });
     if (!res.ok) throw new Error(`OAuth DCR failed (${res.status})`);
     const data = (await res.json()) as { client_id?: string; client_secret?: string };
@@ -103,12 +142,11 @@ async function exchangeToken(
   } else if (auth.clientAuth === 'body' && opts.clientSecret) {
     params.set('client_secret', opts.clientSecret);
   }
-  const timeout = AbortSignal.timeout(opts.stallMs);
-  const res = await fetch(auth.tokenUrl, {
-    method: 'POST',
+  const res = await sendOAuthRequest(auth.tokenUrl, {
     headers,
     body: params.toString(),
-    signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+    stallMs: opts.stallMs,
+    signal: opts.signal,
   });
   return res.ok ? ((await res.json()) as TokenPayload) : null;
 }
@@ -230,18 +268,20 @@ export async function revokeOAuth2(
   await store.withRefreshLock(accountId, async () => {
     const token =
       (await store.get(oauthRefreshKey(accountId))) ?? (await store.get(oauthAccessKey(accountId)));
-    if (auth.revocationUrl && token) {
-      await fetch(auth.revocationUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ token: token.secret }).toString(),
-        signal: AbortSignal.timeout(limits.CONNECTOR_HTTP_STALL_MS),
-      }).catch(() => undefined);
+    try {
+      if (auth.revocationUrl && token) {
+        await sendOAuthRequest(auth.revocationUrl, {
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: token.secret }).toString(),
+          stallMs: limits.CONNECTOR_HTTP_STALL_MS,
+        });
+      }
+    } finally {
+      await Promise.all([
+        store.delete(oauthAccessKey(accountId)),
+        store.delete(oauthRefreshKey(accountId)),
+        store.delete(oauthClientSecretKey(accountId)),
+      ]);
     }
-    await Promise.all([
-      store.delete(oauthAccessKey(accountId)),
-      store.delete(oauthRefreshKey(accountId)),
-      store.delete(oauthClientSecretKey(accountId)),
-    ]);
   });
 }

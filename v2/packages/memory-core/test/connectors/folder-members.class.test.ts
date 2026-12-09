@@ -5,6 +5,7 @@ import type { ApplyFolderMembersInput, UpsertItemInput } from '../../src/contrac
 import { observeStore } from '../queue/class-store.ts';
 import {
   addAccount,
+  elevatedScope,
   item,
   limits,
   part,
@@ -25,20 +26,11 @@ test('ingest sends each folder page to the store and omits folder_ids when no fo
     const account = await addAccount(store);
     const memberships: ApplyFolderMembersInput[] = [];
     const writes: UpsertItemInput[] = [];
-    const recorded = observeStore(
-      {
-        ...store,
-        // Record the Amendment 38 door even on a baseline predating its store implementation.
-        async applyFolderMembers(input) {
-          memberships.push(input);
-          return { stamped: input.item_external_ids.length, skipped: 0, removed: 0 };
-        },
-      },
-      (method, args, run) => {
-        if (method === 'upsertItem') writes.push(args[0] as UpsertItemInput);
-        return run();
-      },
-    );
+    const recorded = observeStore(store, (method, args, run) => {
+      if (method === 'applyFolderMembers') memberships.push(args[0] as ApplyFolderMembersInput);
+      if (method === 'upsertItem') writes.push(args[0] as UpsertItemInput);
+      return run();
+    });
     const pages: NormalizedFolderMembers[] = [
       {
         folder_external_id: folder.external_id,
@@ -76,12 +68,31 @@ test('ingest sends each folder page to the store and omits folder_ids when no fo
       );
       expect(result.rejected).toBe(0);
     }
+    const { folders } = await store.listFolders(elevatedScope, {
+      filter: { account_id: account.id },
+      limit: 10,
+    });
+    expect(folders).toHaveLength(1);
+    const folderFilter = { account_id: account.id, folder: folders[0]!.folder_id };
+    const folderItems = async () =>
+      (await store.listItems(elevatedScope, { filter: folderFilter, limit: 10 })).items
+        .map(({ external_id }) => external_id)
+        .sort();
+    expect(await folderItems()).toEqual(['first', 'second']);
+
+    const updated = await ingest(
+      envelope,
+      { items: [{ ...item('first'), body_text: 'A new made-up note.' }] },
+      token,
+    );
+    expect(updated.updated).toBe(1);
+    expect(await folderItems()).toEqual(['first', 'second']);
     expect({
       memberships,
       folderIds: writes.map((input) => Object.hasOwn(input, 'folder_ids')),
     }).toEqual({
       memberships: pages.map((page) => ({ account_id: account.id, ...page })),
-      folderIds: [false, false],
+      folderIds: [false, false, false],
     });
   });
 });
