@@ -21,13 +21,13 @@ import type { MigratedOwnerRule } from './v1-settings.ts';
 import {
   v1SubjectKey,
   type IntentFact,
-  type LedgerRow,
-  type OverrideEntry,
+  type LedgerFact,
+  type OverrideFact,
   type RawChunk,
   type SecretLocRow,
   type SnifferFact,
   type StoreCopy,
-  type TierCopyRow,
+  type TierCopyFact,
   type WindowFact,
 } from './v1-sidecars.ts';
 import type { V1TrustDomainName } from './v1-sources.ts';
@@ -42,7 +42,12 @@ export interface MigratedChunk {
   readonly media_sha256: string | null;
   readonly embedding: Uint8Array | null;
   readonly embedding_model: string | null;
+  readonly embedding_provider: string | null;
+  readonly embedding_backend: string | null;
   readonly embedding_dim: number | null;
+  readonly embedding_epoch: string | null;
+  readonly embedding_current: boolean;
+  readonly embedding_stored_numbers: number;
 }
 export interface MigratedSecretItem {
   readonly external_id: string;
@@ -123,7 +128,12 @@ export function buildMigratedChunks(chunks: readonly RawChunk[]): MigratedChunk[
       media_sha256: c.media_sha256,
       embedding: c.embedding,
       embedding_model: c.embedding_model,
+      embedding_provider: c.embedding_provider,
+      embedding_backend: c.embedding_backend,
       embedding_dim: c.embedding_dim,
+      embedding_epoch: c.embedding_epoch,
+      embedding_current: c.embedding_current,
+      embedding_stored_numbers: c.embedding_stored_numbers,
     };
   });
 }
@@ -132,9 +142,14 @@ export const inferConvKind = (id: string, fallback: ConversationKind): Conversat
   id.endsWith('@g.us') ? 'group' : id.includes('topic') ? 'topic' : fallback;
 
 export function collectSubjectKeys(
+  key: {
+    readonly provider: string;
+    readonly account_scope: string;
+    readonly provider_item_id: string;
+  },
   copies: readonly StoreCopy[],
-  ledgerRows: readonly LedgerRow[],
-  tierCopyRows: readonly TierCopyRow[],
+  ledgerFacts: readonly LedgerFact[],
+  tierCopyFacts: readonly TierCopyFact[],
   secRows: readonly SecretLocRow[],
 ): string[] {
   const seen = new Set<string>();
@@ -147,7 +162,9 @@ export function collectSubjectKeys(
   };
   for (const c of copies)
     add(c.row.provider, c.row.account_scope, c.row.conv, c.row.provider_item_id);
-  for (const r of [...ledgerRows, ...tierCopyRows, ...secRows])
+  for (const f of [...ledgerFacts, ...tierCopyFacts])
+    for (const ck of f.convKeys) add(key.provider, key.account_scope, ck, key.provider_item_id);
+  for (const r of secRows)
     add(r.provider, r.account_scope, r.conversation_key ?? '', r.provider_item_id);
   return out;
 }
@@ -220,9 +237,9 @@ function areCurrentWindowsComplete(
 
 export interface CollectLevelInput {
   readonly allCopies: readonly StoreCopy[];
-  readonly tierCopyRows: readonly TierCopyRow[];
-  readonly ledgerRows: readonly LedgerRow[];
-  readonly overrideEntries: readonly OverrideEntry[];
+  readonly tierCopyFacts: readonly TierCopyFact[];
+  readonly ledgerFacts: readonly LedgerFact[];
+  readonly overrideFacts: readonly OverrideFact[];
   readonly intentFact: IntentFact;
   readonly secRows: readonly SecretLocRow[];
   readonly snifferFacts: readonly SnifferFact[];
@@ -254,49 +271,47 @@ export function collectItemLevelRecords(p: CollectLevelInput): V1LevelRecord[] {
   for (const c of p.allCopies) {
     const about: V1RecordAbout = c.active ? 'current_body' : 'older_copy';
     mapAdd('store_domain', c.domain, about, false);
-    mapAdd('store_trust_tier', c.row.trust_tier, about, false);
+    add('store_trust_tier', c.maxTrustClaim, about, false);
   }
-  for (const tc of p.tierCopyRows)
-    mapAdd(
-      'tier_copy_domain',
-      tc.trust_domain,
-      tc.copy_state === 'current' ? 'current_body' : 'older_copy',
-      false,
-    );
-  for (const l of p.ledgerRows) {
-    const reasons = parseJsonArr(l.reasons_json);
-    const pending =
-      l.metadata_pending === 1 ||
-      l.content_pending === 1 ||
-      reasons.bad ||
-      reasons.values.includes('content:owner_override_secret_review');
-    const isOv = l.decided_by === 'override';
-    const isRule =
-      l.decided_by === 'owner_rule' ||
-      reasons.values.some((r) => r.startsWith('metadata:owner_rule:'));
-    for (const [f, raw] of [
-      ['ledger_metadata_tier', l.metadata_tier],
-      ['ledger_content_tier', l.content_tier],
-    ] as const) {
-      const place: V1LevelPlaceId = isOv ? 'ledger_override' : isRule ? 'ledger_owner_rule' : f;
-      const m = V1_LEVEL_PLACE_BY_ID[place].mapRaw(raw);
-      const covers =
-        isOv || isRule || m.claim >= LEVEL_SECURE || p.rawBody.length <= V1_EXCERPT_MAX_CHARS;
-      add(place, m.claim, isOv || isRule ? 'item' : 'current_body', !pending && m.known && covers);
-    }
-    const optFields: readonly [V1LevelPlaceId, string | null][] = [
-      ['ledger_target_metadata_tier', l.target_metadata_tier],
-      ['ledger_target_content_tier', l.target_content_tier],
-      ['ledger_stored_domain', l.stored_trust_domain],
-      ['ledger_stored_trust_tier', l.stored_trust_tier],
-    ];
-    for (const [place, raw] of optFields)
-      if (raw != null) mapAdd(place, raw, 'current_body', false);
-    if (pending) add('ledger_pending', LEVEL_SECURE, 'current_body', false);
+  for (const tc of p.tierCopyFacts) {
+    if (tc.curBodyClaim !== null) add('tier_copy_domain', tc.curBodyClaim, 'current_body', false);
+    if (tc.oldBodyClaim !== null) add('tier_copy_domain', tc.oldBodyClaim, 'older_copy', false);
+    if (tc.curMetaClaim !== null) add('tier_copy_domain', tc.curMetaClaim, 'current_body', false);
+    if (tc.oldMetaClaim !== null) add('tier_copy_domain', tc.oldMetaClaim, 'older_copy', false);
   }
-  for (const ov of p.overrideEntries) {
-    if (ov.unreadable) add('unreadable_record', LEVEL_SECURE, 'item', false);
-    else mapAdd('tier_override', ov.tierRaw, 'item', true);
+  const shortBody = p.rawBody.length <= V1_EXCERPT_MAX_CHARS;
+  const addLdg = (
+    place: V1LevelPlaceId,
+    claim: Level | null,
+    okClaim: Level | null,
+    about: V1RecordAbout,
+    alwaysCovers: boolean,
+  ) => {
+    if (claim === null) return;
+    const covers = alwaysCovers || claim >= LEVEL_SECURE || shortBody;
+    add(place, claim, about, okClaim === claim && covers);
+  };
+  for (const l of p.ledgerFacts) {
+    addLdg('ledger_metadata_tier', l.autoMetaClaim, l.autoMetaOkClaim, 'current_body', false);
+    addLdg('ledger_content_tier', l.autoContClaim, l.autoContOkClaim, 'current_body', false);
+    addLdg('ledger_override', l.ovMetaClaim, l.ovMetaOkClaim, 'item', true);
+    addLdg('ledger_override', l.ovContClaim, l.ovContOkClaim, 'item', true);
+    addLdg('ledger_owner_rule', l.ruleMetaClaim, l.ruleMetaOkClaim, 'item', true);
+    addLdg('ledger_owner_rule', l.ruleContClaim, l.ruleContOkClaim, 'item', true);
+    if (l.targetMetaClaim !== null)
+      add('ledger_target_metadata_tier', l.targetMetaClaim, 'current_body', false);
+    if (l.targetContClaim !== null)
+      add('ledger_target_content_tier', l.targetContClaim, 'current_body', false);
+    if (l.storedDomainClaim !== null)
+      add('ledger_stored_domain', l.storedDomainClaim, 'current_body', false);
+    if (l.storedTrustClaim !== null)
+      add('ledger_stored_trust_tier', l.storedTrustClaim, 'current_body', false);
+    if (l.anyPending) add('ledger_pending', LEVEL_SECURE, 'current_body', false);
+  }
+  for (const ov of p.overrideFacts) {
+    if (ov.maxClaim !== null)
+      add('tier_override', ov.maxClaim, 'item', ov.maxKnownClaim === ov.maxClaim);
+    if (ov.hasUnreadable) add('unreadable_record', LEVEL_SECURE, 'item', false);
   }
   if (p.intentFact.hasSecret) add('tier_write_intent', LEVEL_SECRET, 'item', true);
   for (let i = 0; i < p.secRows.length; i += 1) add('secret_location', LEVEL_SECRET, 'item', true);

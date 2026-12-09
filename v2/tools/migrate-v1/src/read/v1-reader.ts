@@ -245,14 +245,12 @@ function* readTierSetBatches(
   report: V1ReadReport,
   opts: {
     carryVectors: boolean;
-    compatibleModels?: ReadonlySet<string>;
     batchSize: number;
     ctx: V1ReadContext;
   },
 ): Generator<MigratedSourceBatch, void, void> {
   const xFolderReader = openV1XFolderReader(set.reconcileDbPath, opts.ctx);
-  const canCarry = opts.carryVectors && Boolean(opts.compatibleModels?.size);
-  const session = openV1TierSetSession(set, opts.ctx, canCarry, opts.compatibleModels);
+  const session = openV1TierSetSession(set, opts.ctx, opts.carryVectors);
   const part = set.family ?? set.spec.defaultPart;
   let activeAccount: string | null = null;
   const buf: BatchBuf = {
@@ -265,13 +263,13 @@ function* readTierSetBatches(
 
   try {
     for (const loaded of session.streamItems(opts.batchSize)) {
-      const { allCopies, ledgerRows, tierCopyRows, overrideEntries, intentFact, secRows } = loaded;
+      const { allCopies, ledgerFacts, tierCopyFacts, overrideFacts, intentFact, secRows } = loaded;
       if (!allCopies.length && !secRows.length) continue;
       if (
         intentFact.hasDeletion &&
         !intentFact.hasSecret &&
         !secRows.length &&
-        !allCopies.some((c) => c.row.tombstoned === 1)
+        !allCopies.some((c) => c.row.tombstoned === 1 || c.anyTombstoned)
       )
         continue;
 
@@ -314,7 +312,13 @@ function* readTierSetBatches(
       const primarySubj = row
         ? v1SubjectKey(row.provider, row.account_scope, row.conv, row.provider_item_id)
         : null;
-      const subjectKeys = collectSubjectKeys(allCopies, ledgerRows, tierCopyRows, secRows);
+      const subjectKeys = collectSubjectKeys(
+        { provider, account_scope: account, provider_item_id: itemId },
+        allCopies,
+        ledgerFacts,
+        tierCopyFacts,
+        secRows,
+      );
       const hashes = [
         ...new Set([
           ...chosenChunks.map((c) => c.content_hash),
@@ -338,9 +342,9 @@ function* readTierSetBatches(
 
       const levelRecords = collectItemLevelRecords({
         allCopies,
-        tierCopyRows,
-        ledgerRows,
-        overrideEntries,
+        tierCopyFacts,
+        ledgerFacts,
+        overrideFacts,
         intentFact,
         secRows,
         snifferFacts,
@@ -370,7 +374,7 @@ function* readTierSetBatches(
       const underNamesOnly = accessMode === 'names_only' || accessMode === 'skip';
       const isFile = isV1FileSource(set.spec.v1SourceId) || row?.family === 'file';
       const neverRead =
-        ledgerRows.some((l) => l.content_read === 0) ||
+        ledgerFacts.some((l) => l.anyUnread) ||
         row?.bytes_available === 0 ||
         ext?.status === 'metadata_only' ||
         ext?.policyDecision === 'metadata_only';
@@ -471,21 +475,29 @@ function* readTierSetBatches(
         },
       };
 
+      const metaBytes = () =>
+        (emitted.conv && !buf.convs.has(emitted.conv.external_id)
+          ? measureValueBytes(emitted.conv)
+          : 0) +
+        emitted.folders.reduce(
+          (n, f) => n + (buf.folders.has(f.external_id) ? 0 : measureValueBytes(f)),
+          0,
+        );
       const itemBytes = measureItemBytes(emitted.item, settlement);
       const overCap =
         activeAccount !== account ||
         buf.items.length >= opts.batchSize ||
-        buf.bytes + itemBytes > V1_BATCH_MAX_BYTES;
+        buf.bytes + itemBytes + metaBytes() > V1_BATCH_MAX_BYTES;
       if (activeAccount !== null && buf.items.length > 0 && overCap)
         yield flushBuf(set, part, activeAccount, buf, false);
       activeAccount = account;
+      buf.bytes += itemBytes + metaBytes();
       for (const f of emitted.folders)
         if (!buf.folders.has(f.external_id)) buf.folders.set(f.external_id, f);
       if (emitted.conv && !buf.convs.has(emitted.conv.external_id))
         buf.convs.set(emitted.conv.external_id, emitted.conv);
       buf.items.push(emitted.item);
       buf.settlements.push(settlement);
-      buf.bytes += itemBytes;
     }
     if (activeAccount !== null && buf.items.length > 0)
       yield flushBuf(set, part, activeAccount, buf, true);
@@ -594,7 +606,6 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
       try {
         const bOpts = {
           carryVectors: options.carryVectors === true,
-          compatibleModels: options.compatibleEmbeddingModels,
           batchSize,
           ctx,
         };

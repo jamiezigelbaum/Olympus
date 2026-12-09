@@ -1440,16 +1440,20 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
         [...readViaDoor(v1Root, sharedWorkDir, opts).batches()]
           .flatMap((b) => b.settlements.flatMap((s) => s.chunks))
           .filter((c) => c.embedding !== null).length;
-      expect(countVecs({ carryVectors: true })).toBe(0);
-      expect(
-        countVecs({ carryVectors: true, compatibleEmbeddingModels: new Set(['other-embed']) }),
-      ).toBe(0);
-      expect(
-        countVecs({
-          carryVectors: true,
-          compatibleEmbeddingModels: new Set([FIXTURE_EMBED_MODEL]),
-        }),
-      ).toBe(1859);
+      expect(countVecs({ carryVectors: false })).toBe(0);
+      expect(countVecs({ carryVectors: true })).toBe(1859);
+      const carriedChunks = [
+        ...readViaDoor(v1Root, sharedWorkDir, { carryVectors: true }).batches(),
+      ]
+        .flatMap((b) => b.settlements.flatMap((s) => s.chunks))
+        .filter((c) => c.embedding !== null);
+      expect(carriedChunks[0]?.embedding_model).toBe(FIXTURE_EMBED_MODEL);
+      expect(carriedChunks[0]?.embedding_provider).toBe('built-in');
+      expect(carriedChunks[0]?.embedding_backend).toBe('local');
+      expect(carriedChunks[0]?.embedding_current).toBe(true);
+      expect(carriedChunks[0]?.embedding_stored_numbers).toBe(
+        carriedChunks[0]!.embedding!.byteLength / Float32Array.BYTES_PER_ELEMENT,
+      );
     },
   );
 
@@ -1530,10 +1534,23 @@ describe('migrate-v1 reader: LH made-up fixture, audit fixes, names-only, and le
     expect(dual.settle.tier).toBe(LEVEL_SECURE);
     expect(dual.item.body_text).toBe('AUTHORITATIVE_SECURE_BODY');
 
-    // 6. Vector compatibility + chunk hash check
-    expect(itemsById.get('vec-good')!.settle.chunks[0]?.embedding).not.toBeNull();
-    expect(itemsById.get('vec-bad-hash')!.settle.chunks[0]?.embedding).toBeNull();
-    expect(itemsById.get('vec-incompat')!.settle.chunks[0]?.embedding).toBeNull();
+    // 6. Stored vector facts + strict chunk hash check (no caller compatibility list)
+    const vecGood = itemsById.get('vec-good')!.settle.chunks[0]!;
+    expect(vecGood.embedding).not.toBeNull();
+    expect(vecGood.embedding_model).toBe('compat-embed');
+    expect(vecGood.embedding_provider).toBe('fixture');
+    expect(vecGood.embedding_backend).toBe('local');
+    expect(vecGood.embedding_epoch).toBe('1');
+    expect(vecGood.embedding_current).toBe(true);
+    expect(vecGood.embedding_stored_numbers).toBe(2);
+    const vecBad = itemsById.get('vec-bad-hash')!.settle.chunks[0]!;
+    expect(vecBad.embedding).toBeNull();
+    expect(vecBad.embedding_current).toBe(false);
+    expect(vecBad.embedding_stored_numbers).toBe(0);
+    const vecOther = itemsById.get('vec-incompat')!.settle.chunks[0]!;
+    expect(vecOther.embedding).not.toBeNull();
+    expect(vecOther.embedding_model).toBe('incompat-embed');
+    expect(vecOther.embedding_current).toBe(true);
 
     // 8. Missing media_judgments row -> Secure (10) pending
     const missingImg = itemsById.get('photo-missing-judgment')!;
