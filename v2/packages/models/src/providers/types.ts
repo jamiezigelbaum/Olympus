@@ -3,6 +3,7 @@
 
 import type * as MC from '@olympus/memory-core';
 import { readNonNegativeQuirk, type HttpJobPlan, type PreparedMedia } from '../codecs.ts';
+import { resolveEmbedEntry } from '../local-runner/embed-config.ts';
 import type { LocalRunnerSupervisor } from '../local-runner/supervisor.ts';
 import type { SpendGate } from './spend-gate.ts';
 
@@ -140,6 +141,8 @@ export function admitBaseJob(
       if (spec.calibrated_thresholds?.[k] === undefined)
         return `${prefix}: missing required threshold "${k}"`;
     }
+    const resolved = resolveEmbedEntry(spec);
+    if (typeof resolved === 'string') return resolved;
   }
   return null;
 }

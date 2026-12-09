@@ -555,7 +555,7 @@ export interface FormattedMessage {
   readonly formatted_line: string | null;
   readonly text: string | null;
   readonly secure: boolean;
-  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'deleted';
+  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'deleted' | 'sent_to_owner';
 }
 
 // Re-export the four verbs' inputs and results from verb-types.ts (freeze review section J).

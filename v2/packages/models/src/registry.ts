@@ -8,7 +8,7 @@ import yaml from 'js-yaml';
 import { MODEL_JOBS } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
 import { readNonNegativeQuirk, readPositiveIntQuirk } from './codecs.ts';
-import { errMsg } from './err-msg.ts';
+import { errMsg, isObj } from './err-msg.ts';
 import {
   KNOWN_PROVIDERS,
   PRICING_QUIRK_KEYS,
@@ -47,12 +47,13 @@ export function getTranscribeAudioLimits(
   limits: MC.Limits,
 ): { readonly maxSeconds: number; readonly maxBytes: number | null } {
   const qSec = readModelCapQuirk(spec, 'max_audio_seconds');
-  const maxSeconds =
-    qSec !== undefined
-      ? Math.min(limits.AUDIO_CHUNK_MAX_SECONDS, qSec)
-      : limits.AUDIO_CHUNK_MAX_SECONDS;
-  return { maxSeconds, maxBytes: readModelCapQuirk(spec, 'max_audio_bytes') ?? null };
+  return {
+    maxSeconds: Math.min(limits.AUDIO_CHUNK_MAX_SECONDS, qSec ?? limits.AUDIO_CHUNK_MAX_SECONDS),
+    maxBytes: readModelCapQuirk(spec, 'max_audio_bytes') ?? null,
+  };
 }
+
+export { embedSpaceId } from './local-runner/embed-config.ts';
 
 export interface JobCalibrationStatus {
   readonly status: 'calibrated' | 'uncalibrated' | 'not_applicable';
@@ -84,14 +85,9 @@ export interface LoadModelsOptions extends RegistryBuildOptions {
 }
 
 export class ModelsConfigError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ModelsConfigError';
-  }
+  override name = 'ModelsConfigError';
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 function fail(msg: string): never {
   throw new ModelsConfigError(msg);
 }
@@ -158,14 +154,10 @@ function validateModelEntry(
   if (typeof providerModelId !== 'string' || !providerModelId.trim())
     bad('missing non-empty provider_model_id');
   const trustKind = raw.trust_kind;
-  if (
-    trustKind !== 'local' &&
-    trustKind !== 'sealed_hardware' &&
-    trustKind !== 'provider_promise'
-  ) {
+  if (typeof trustKind !== 'string' || !(trustKind in TRUST_LABELS))
     bad(`invalid trust_kind "${String(trustKind)}"`);
-  }
-  const expectedLabel = TRUST_LABELS[trustKind];
+  const checkedTrustKind = trustKind as MC.ModelTrustKind;
+  const expectedLabel = TRUST_LABELS[checkedTrustKind];
   const trustLabel = raw.trust_label ?? expectedLabel;
   if (trustLabel !== expectedLabel)
     bad(`trust_label "${String(trustLabel)}" must be "${expectedLabel}"`);
@@ -214,7 +206,7 @@ function validateModelEntry(
     short_name: name,
     provider,
     provider_model_id: providerModelId,
-    trust_kind: trustKind,
+    trust_kind: checkedTrustKind,
     trust_label: trustLabel,
     capabilities: capOut,
     ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
@@ -299,30 +291,26 @@ export function buildModelsRegistry(
       fail('Job "embed": may list at most one model (embed never fails over at runtime)');
     }
     const specs: MC.ModelSpec[] = [];
-    const names: string[] = [];
     for (const item of listRaw) {
       if (typeof item !== 'string' || !item.trim())
         fail(`Job "${job}": entry must be a short name`);
       const spec = models[item];
       if (!spec) fail(`Job "${job}" entry "${item}": unknown model short name`);
-      const desc = getProviderDescriptor(spec.provider);
-      if (!desc)
-        fail(`Job "${job}" entry "${item}": provider "${spec.provider}" has no descriptor`);
-      const admitErr = desc.admit(spec, job, { photoSearchEnabled });
+      const admitErr = getProviderDescriptor(spec.provider)!.admit(spec, job, {
+        photoSearchEnabled,
+      });
       if (admitErr) fail(admitErr);
       if (job === 'embed' && !calibrationSets[item]) {
         fail(`Job "embed" entry "${item}": missing calibration_set for calibrated thresholds`);
       }
       specs.push(spec);
-      names.push(item);
     }
     jobs[job] = specs;
-    jobShortNames[job] = names;
+    jobShortNames[job] = specs.map((s) => s.short_name);
   }
 
-  const rawCal = isObj(overrides.job_calibration ?? defaultsRaw.job_calibration)
-    ? ((overrides.job_calibration ?? defaultsRaw.job_calibration) as Record<string, unknown>)
-    : {};
+  const rawCalVal = overrides.job_calibration ?? defaultsRaw.job_calibration;
+  const rawCal = isObj(rawCalVal) ? rawCalVal : {};
   const jobCalibration = {} as Record<MC.ModelJob, JobCalibrationStatus>;
   for (const job of MODEL_JOBS) {
     const e = rawCal[job];
@@ -331,9 +319,8 @@ export function buildModelsRegistry(
       continue;
     }
     const s = e.status;
-    if (s !== 'calibrated' && s !== 'uncalibrated' && s !== 'not_applicable') {
+    if (s !== 'calibrated' && s !== 'uncalibrated' && s !== 'not_applicable')
       fail(`job_calibration.${job}: invalid status "${String(s)}"`);
-    }
     jobCalibration[job] = {
       status: s,
       ...(typeof e.calibration_set === 'string' ? { calibration_set: e.calibration_set } : {}),

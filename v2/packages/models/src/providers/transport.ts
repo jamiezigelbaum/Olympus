@@ -6,7 +6,7 @@ import { ModelCallError } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
 import * as codecs from '../codecs.ts';
 import { safeInstanceOf } from '../err-msg.ts';
-import { unrefTimer, type LocalRunnerFailure } from '../local-runner/process.ts';
+import { raceAbort, unrefTimer, type LocalRunnerFailure } from '../local-runner/process.ts';
 import {
   CALL_ENDINGS,
   createProofStore,
@@ -22,7 +22,6 @@ import {
   classifyBodyErr,
   isLoopback,
   isRedirect,
-  raceAbort,
   specKey,
   stallMsg,
 } from './transport-helpers.ts';
@@ -648,8 +647,8 @@ export function createTransportProvider(
       const out = await runPreflight(spec, signal);
       if (!out.ok) await endPreflightFailure(out, localBase);
     }
-    const onFail = (f: LocalRunnerFailure): Promise<never> =>
-      finishLocalRunnerCause({ ...localBase, ...f });
+    const onFail = ({ runnerCause, message, cause }: LocalRunnerFailure): Promise<never> =>
+      finishLocalRunnerCause({ ...localBase, runnerCause, message, cause });
 
     return await adapter.supervisor!.withRunner(
       spec,
