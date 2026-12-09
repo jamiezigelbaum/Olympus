@@ -3,6 +3,7 @@
 // life of the process. No PID file, no file content, nothing to clean after a crash: the
 // kernel drops the lock immediately when the process exits or is killed with SIGKILL.
 
+/// <reference path="./bun-ffi.d.ts" />
 import { dlopen } from 'bun:ffi';
 import {
   closeSync,

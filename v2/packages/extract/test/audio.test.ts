@@ -18,17 +18,13 @@ import { runExtractorConformance } from '@olympus/memory-core/conformance/extrac
 import { makeSpeechWav } from '../../../proving-ground/archive/formats.ts';
 import { generateArchive } from '../../../proving-ground/archive/generate.ts';
 import { PLANTED_FACTS } from '../../../proving-ground/archive/world.ts';
-import {
-  afterAll,
-  beforeAll,
-  describe,
-  expect,
-  makeTempDir,
-  test,
-  withTempDir,
-} from '../../../testkit.ts';
+import { afterAll, describe, expect, makeTempDir, test, withTempDir } from '../../../testkit.ts';
 import type { TempDirHandle } from '../../../testkit.ts';
 import { makeWav } from './fixtures/media-boundary.ts';
+
+declare const Bun: {
+  jest(path: string): { beforeAll(run: () => Promise<void>, timeout: number): void };
+};
 
 interface TestWavInfo {
   readonly sampleRate: number;
@@ -170,14 +166,20 @@ runExtractorConformance(async ({ limits }) => {
 }, 'AudioExtractor');
 
 describe('AudioExtractor proofs (L9)', () => {
-  // Warm LH's in-memory speechCache once so each later speech call is a cache hit.
-  beforeAll(async () => {
-    await withTempDir('olympus-l9-speech-', async (dir) => {
-      makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en', SPEECH_PROGRAM, dir);
-      makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt', SPEECH_PROGRAM, dir);
-      makeSpeechWav(PLANTED_FACTS.selfVoiceTranscript, 'en', SPEECH_PROGRAM, dir);
-    });
-  });
+  // Under load, one macOS speech call took over 100 seconds.
+  const speechTimeoutMs = 180_000; // number-ok: per-fixture speech synthesis test budget
+  const { beforeAll } = Bun.jest(import.meta.filename);
+  for (const [text, lang] of [
+    [PLANTED_FACTS.voiceTranscript, 'en'],
+    [PLANTED_FACTS.ptVoiceTranscript, 'pt'],
+    [PLANTED_FACTS.selfVoiceTranscript, 'en'],
+  ] as const) {
+    beforeAll(async () => {
+      await withTempDir('olympus-l9-speech-', (dir) => {
+        makeSpeechWav(text, lang, SPEECH_PROGRAM, dir);
+      });
+    }, speechTimeoutMs);
+  }
 
   test('transcribes LH connector voice-note fixtures re-encoded to 16kHz mono inside sandbox', async () => {
     await withTempDir('olympus-l9-lh-voice-', async (dir) => {
