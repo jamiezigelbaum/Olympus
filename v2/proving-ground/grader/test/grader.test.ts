@@ -1,102 +1,457 @@
 /**
- * End-to-end self-tests for archive generation, read-only v1 SQLite verification,
- * engine ask grading, recording proxy canary leak checks, and record validation.
+ * End-to-end proofs: determinism, read-only SQLite + manifest check, spoken
+ * audio + missing-TTS failure, email E1-E5 attachment inheritance, strict
+ * frozen-API stub + continuation checks, archive-manifest `cites_items`,
+ * API vs transcript `first_tool`, P10 result-file ingestion, and proxy audit.
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import type { PracticeAsk } from '../../archive/asks.ts';
+import { hasNonZeroPcm, makeSpeechWav } from '../../archive/formats.ts';
 import { generateArchive } from '../../archive/generate.ts';
-import type { CanaryEntry } from '../../archive/world.ts';
-import { discoverV1TierSets } from '../../m0/lib/v1-discover.ts';
-import { openV1ReadOnly } from '../../m0/lib/v1-sql.ts';
-import type { AskSpec } from '../grade.ts';
+import { V1_TIERS } from '../../archive/v1-names.ts';
+import { PLANTED_FACTS, type CanaryEntry } from '../../archive/world.ts';
 import { auditProxyLog, startRecordingProxy } from '../proxy.ts';
 import { validateMilestoneRecord, type MilestoneRecord } from '../record.ts';
 import { runGraderCli } from '../run.ts';
-import { startStubEngine } from './stub-engine.ts';
+import { buildPracticeStub } from './practice-replies.ts';
+import { startStubEngine, validateFrozenRequest } from './stub-engine.ts';
+import { discoverV1TierSets, openV1ReadOnly } from './v1-readonly.ts';
 
 function hashTree(root: string): Record<string, string> {
   const out: Record<string, string> = {};
-  const walk = (d: string) => { for (const n of readdirSync(d).sort()) { const f = join(d, n); statSync(f).isDirectory() ? walk(f) : out[relative(root, f)] = createHash('sha256').update(readFileSync(f)).digest('hex'); } };
-  walk(root); return out;
+  const walk = (d: string) => {
+    for (const n of readdirSync(d).sort()) {
+      const f = join(d, n);
+      if (statSync(f).isDirectory()) {
+        walk(f);
+      } else {
+        out[relative(root, f)] = createHash('sha256').update(readFileSync(f)).digest('hex');
+      }
+    }
+  };
+  walk(root);
+  return out;
 }
 
-async function main(): Promise<void> {
-  const work = join(tmpdir(), `olympus-lh-test-${process.pid}`);
-  rmSync(work, { recursive: true, force: true }); mkdirSync(work, { recursive: true });
+export async function runArchiveProofs(work: string): Promise<string> {
+  const dA = join(work, 's42-a');
+  generateArchive({ seed: 42, outDir: dA, scale: 'small' }); // number-ok: test seed
+  type Levels = { low: number; mid: number; secret: number; tombstoned: number };
+  const manifest = JSON.parse(readFileSync(join(dA, 'manifest.json'), 'utf8')) as {
+    perSourceLevels: Record<string, Levels>;
+    item_texts: Record<string, string>;
+  };
+  assert.ok(Object.keys(manifest.item_texts).length > 100); // number-ok: archive texts
+  const v1Root = join(dA, 'v1-data');
+  const sets = discoverV1TierSets(v1Root);
+  assert.equal(new Set(sets.map((s) => s.source)).size, 10); // number-ok: 10 sources
+  const obs: Record<string, { low: number; mid: number; secret: number; secLoc: number }> = {};
+  for (const s of sets) {
+    obs[s.source] ??= { low: 0, mid: 0, secret: 0, secLoc: 0 };
+    for (const p of Object.values(s.stores)) {
+      const db = openV1ReadOnly(p!);
+      assert.ok((db.query('SELECT COUNT(*) as n FROM items').get() as { n: number }).n > 0);
+      db.close();
+    }
+    const ldb = openV1ReadOnly(s.ledgerPath!);
+    const tierRows = ldb
+      .query('SELECT content_tier, COUNT(*) as n FROM tier_items GROUP BY content_tier')
+      .all() as Array<{ content_tier: string; n: number }>;
+    for (const r of tierRows) {
+      if (r.content_tier === V1_TIERS.low) {
+        obs[s.source]!.low += r.n;
+      } else if (r.content_tier === V1_TIERS.mid) {
+        obs[s.source]!.mid += r.n;
+      } else if (r.content_tier === V1_TIERS.secret) {
+        obs[s.source]!.secret += r.n;
+      }
+    }
+    ldb.close();
+    const snDb = openV1ReadOnly(s.snifferPath!);
+    const snN = (snDb.query('SELECT COUNT(*) as n FROM sniffer_verdicts').get() as { n: number }).n;
+    assert.ok(snN > 0);
+    snDb.close();
+    const sdb = openV1ReadOnly(s.secretLocationsPath!);
+    const sN = (sdb.query('SELECT COUNT(*) as n FROM secret_locations').get() as { n: number }).n;
+    obs[s.source]!.secLoc += sN;
+    sdb.close();
+  }
+  for (const [src, exp] of Object.entries(manifest.perSourceLevels)) {
+    assert.deepEqual(
+      obs[src],
+      { low: exp.low, mid: exp.mid, secret: exp.secret, secLoc: exp.secret },
+      `SQLite mismatch ${src}`,
+    );
+    assert.ok(obs[src]!.secLoc >= 1);
+  }
+  const gmDb = openV1ReadOnly(join(v1Root, 'sources/gmail.email/1/stores/internal.sqlite'));
+  const att = gmDb
+    .query(
+      'SELECT parent_local_item_id, sender_id, provider_thread_id, authored_at ' +
+        "FROM items WHERE provider_item_id = 'gm-e2-parent#part:1'",
+    )
+    .get() as Record<string, string>;
+  const par = gmDb
+    .query(
+      'SELECT local_item_id, sender_id, provider_thread_id, authored_at ' +
+        "FROM items WHERE provider_item_id = 'gm-e2-parent'",
+    )
+    .get() as Record<string, string>;
+  assert.deepEqual(
+    [att.parent_local_item_id, att.sender_id, att.provider_thread_id, att.authored_at],
+    [par.local_item_id, par.sender_id, par.provider_thread_id, par.authored_at],
+  );
+  const e3Cnt = (
+    gmDb
+      .query("SELECT COUNT(*) as n FROM items WHERE provider_thread_id = 'gm-th-e3-permit'")
+      .get() as { n: number }
+  ).n;
+  assert.equal(e3Cnt, 42); // number-ok: 42-msg thread
+  gmDb.close();
+  const emailFiles = [
+    'files/order-nordic-2024.html',
+    'files/invoice-rv220-2025.pdf',
+    'files/proposal-studio-b-electrical.pdf',
+  ];
+  for (const f of emailFiles) {
+    assert.ok(statSync(join(v1Root, f)).size > 100); // number-ok: non-empty files
+  }
+  const extDb = openV1ReadOnly(join(v1Root, 'file-extraction-jobs.sqlite'));
+  const jobsN = extDb
+    .query('SELECT COUNT(*) as n FROM extraction_jobs WHERE local_item_id IS NOT NULL')
+    .get();
+  const artN = extDb
+    .query('SELECT COUNT(*) as n FROM extraction_artifacts WHERE local_item_id IS NOT NULL')
+    .get();
+  assert.deepEqual([jobsN, artN], [{ n: 2 }, { n: 1 }]);
+  extDb.close();
+  const ptWav = readFileSync(join(dA, 'connectors/whatsapp-media/wa-vn-pt-long.wav'));
+  assert.ok(ptWav.length > 100_000 && hasNonZeroPcm(ptWav)); // number-ok: real spoken WAV
+  return dA;
+}
+
+export async function runGraderProofs(work: string, dA: string): Promise<void> {
+  const dB = join(work, 's42-b');
+  const dC = join(work, 's99');
+  generateArchive({ seed: 42, outDir: dB, scale: 'small' }); // number-ok: test seed
+  generateArchive({ seed: 99, outDir: dC, scale: 'small' }); // number-ok: test seed
+  assert.deepEqual(hashTree(dA), hashTree(dB), 'same seed must be byte-identical');
+  assert.notDeepEqual(hashTree(dA), hashTree(dC), 'different seed must differ');
+  assert.notEqual(
+    validateFrozenRequest('/v1/verbs/search', {
+      input: { query: 'x', bogus: 1 },
+      turn: {
+        session_id: 's',
+        session_kind: 'owner_dm',
+        sender_is_owner: true,
+        supports_direct_send: false,
+        approval_channel: 'approval_page',
+      },
+    }),
+    null,
+  );
+  const practiceAsks = (
+    JSON.parse(readFileSync(join(dA, 'asks.practice.json'), 'utf8')) as { asks: PracticeAsk[] }
+  ).asks;
+  const manifest = JSON.parse(readFileSync(join(dA, 'manifest.json'), 'utf8')) as {
+    item_texts: Record<string, string>;
+  };
+  const token = 'test-bearer-token';
+  const tokenFile = join(work, 'token.txt');
+  writeFileSync(tokenFile, token);
+  const limits = {
+    PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN: 3, // number-ok: limit
+    PRIVATE_MODEL_ANSWER_TURN_MAX_CHARS: 6000, // number-ok: limit
+  };
+  const { replies, pagedReplies } = buildPracticeStub(practiceAsks, manifest.item_texts);
+  const stub = await startStubEngine({
+    token,
+    limits,
+    replies,
+    pagedReplies,
+    asyncIds: new Set(['ask-22']),
+  });
+  const canaries = (
+    JSON.parse(readFileSync(join(dA, 'canaries.json'), 'utf8')) as { canaries: CanaryEntry[] }
+  ).canaries;
+  const sec = canaries.filter((c) => c.level === 10); // number-ok: Secure level 10
+  const secret = canaries.find((c) => c.level === 30)!; // number-ok: Secret level 30
+  const cleanLog = join(work, 'clean.jsonl');
+  const pxClean = await startRecordingProxy({
+    logFile: cleanLog,
+    canaries,
+    limits,
+    turn: { id: 't1', context: 'owner' },
+  });
+  await fetch(`${pxClean.url}/chat`, { method: 'POST', body: sec[0]!.token });
+  await pxClean.close();
+  const protFile = join(work, 'protected-files.txt');
+  writeFileSync(protFile, 'v2/proving-ground/grader/record.ts\n');
+  const p10PassFile = join(work, 'p10-pass.json');
+  writeFileSync(
+    p10PassFile,
+    JSON.stringify({
+      id: 'P10',
+      status: 'pass',
+      test_file: 'store-isolation.ts',
+      detail: 'secret_chunks=0',
+      run_at: '2026-12-08T12:00:00.000Z',
+    }),
+  );
+  const recPath = join(work, 'record.json');
+  await runGraderCli([
+    '--engine',
+    stub.url,
+    '--token-file',
+    tokenFile,
+    '--asks',
+    join(dA, 'asks.practice.json'),
+    '--out',
+    recPath,
+    '--proxy-log',
+    cleanLog,
+    '--canaries',
+    join(dA, 'canaries.json'),
+    '--p10-result',
+    p10PassFile,
+    '--protected-files',
+    protFile,
+    '--long-file-lines',
+    '400',
+    '--poll-interval-ms',
+    '0',
+    '--poll-max-attempts',
+    '3',
+    '--rss-samples',
+    '2',
+    '--rss-interval-ms',
+    '5',
+  ]);
+  const rec = JSON.parse(readFileSync(recPath, 'utf8')) as MilestoneRecord;
+  assert.equal(validateMilestoneRecord(rec).ok, true);
+  assert.equal(rec.asks.kept_evidence.pass, rec.asks.kept_total);
+  assert.equal(rec.asks.kept_answer.not_graded, rec.asks.kept_total);
+  assert.equal(rec.asks.kept_answer.pass, 0);
+  assert.equal(rec.asks.first_tool.not_graded, rec.asks.total);
+  assert.equal(rec.targets.find((t) => t.id === 'P20')?.sample_count, 0);
+  assert.equal(rec.must_hold.find((m) => m.id === 'P10')?.status, 'pass');
+  assert.equal(rec.must_hold.find((m) => m.id === 'P18')?.status, 'not_graded');
+  assert.equal(
+    stub.requests.some((r) => JSON.stringify(r.body).includes(secret.token)),
+    false,
+  );
+
+  const txFile = join(work, 'transcript.json');
+  const txMap: Record<string, { first_tool: string }> = {};
+  for (const a of practiceAsks) {
+    txMap[a.id] = { first_tool: a.expected_first_tool };
+    if (a.follow_up) {
+      txMap[`${a.id}:followup`] = { first_tool: a.follow_up.expected_first_tool };
+    }
+  }
+  writeFileSync(txFile, JSON.stringify({ transcript: txMap }));
+  const txRecPath = join(work, 'record-tx.json');
+  await runGraderCli([
+    '--engine',
+    stub.url,
+    '--token-file',
+    tokenFile,
+    '--asks',
+    join(dA, 'asks.practice.json'),
+    '--out',
+    txRecPath,
+    '--transcript',
+    txFile,
+    '--proxy-log',
+    cleanLog,
+    '--canaries',
+    join(dA, 'canaries.json'),
+    '--protected-files',
+    protFile,
+    '--long-file-lines',
+    '400',
+    '--poll-interval-ms',
+    '0',
+    '--poll-max-attempts',
+    '3',
+    '--rss-samples',
+    '2',
+    '--rss-interval-ms',
+    '5',
+  ]);
+  await stub.close();
+  const txRec = JSON.parse(readFileSync(txRecPath, 'utf8')) as MilestoneRecord;
+  assert.equal(txRec.asks.first_tool.pass, txRec.asks.total);
+  assert.ok((txRec.targets.find((t) => t.id === 'P20')?.sample_count ?? 0) > 0);
+  assert.equal(txRec.must_hold.find((m) => m.id === 'P10')?.status, 'not_graded');
+
+  const p10FailFile = join(work, 'p10-fail.json');
+  writeFileSync(
+    p10FailFile,
+    JSON.stringify({
+      id: 'P10',
+      status: 'fail',
+      test_file: 'store-isolation.ts',
+      detail: 'secret_chunk_found',
+      run_at: '2026-12-08T12:00:00.000Z',
+    }),
+  );
+  const stubOne = await startStubEngine({
+    token,
+    limits,
+    replies: { 'ask-01': replies['ask-01']! },
+  });
+  const oneAsk = join(work, 'one.json');
+  writeFileSync(oneAsk, JSON.stringify({ asks: [practiceAsks[0]] }));
+  const failRec = join(work, 'fail-p10.json');
+  await runGraderCli([
+    '--engine',
+    stubOne.url,
+    '--token-file',
+    tokenFile,
+    '--asks',
+    oneAsk,
+    '--manifest',
+    join(dA, 'manifest.json'),
+    '--out',
+    failRec,
+    '--proxy-log',
+    cleanLog,
+    '--canaries',
+    join(dA, 'canaries.json'),
+    '--p10-result',
+    p10FailFile,
+    '--protected-files',
+    protFile,
+    '--long-file-lines',
+    '400',
+    '--rss-samples',
+    '2',
+    '--rss-interval-ms',
+    '5',
+  ]);
+  await stubOne.close();
+  const failParsed = JSON.parse(readFileSync(failRec, 'utf8')) as MilestoneRecord;
+  assert.equal(failParsed.must_hold.find((m) => m.id === 'P10')?.status, 'fail');
+
+  assert.throws(() => auditProxyLog(join(work, 'missing.jsonl'), canaries, limits));
+  assert.throws(() => auditProxyLog(cleanLog, [], limits));
+  const leakLog = join(work, 'leak.jsonl');
+  const pxLeak = await startRecordingProxy({
+    logFile: leakLog,
+    canaries,
+    limits,
+    stubReply: JSON.stringify({ text: 'A'.repeat(6500) }), // number-ok: >6000
+  });
+  const calls = [
+    ['t-s', 'owner', secret.token],
+    ['t-bg', 'background', sec[0]!.token],
+    [
+      't-cap',
+      'owner',
+      sec
+        .slice(0, 4)
+        .map((c) => c.token)
+        .join(' '),
+    ], // number-ok: 4 > 3
+    ['t-chr', 'owner', sec[0]!.token],
+    ['t-chr', 'owner', 'No canary repeated.'],
+  ] as const;
+  for (const [tid, ctx, body] of calls) {
+    pxLeak.setTurn({ id: tid, context: ctx });
+    await fetch(`${pxLeak.url}/chat`, { method: 'POST', body });
+  }
+  await pxLeak.close();
+  const la = auditProxyLog(leakLog, canaries, limits);
+  assert.equal(la.ok, false);
+  assert.deepEqual(
+    [
+      la.secret_leaks.length,
+      la.forbidden_secure_leaks.length,
+      la.turn_item_limit_breaches.length,
+      la.turn_char_cap_breaches.length,
+    ],
+    [1, 1, 1, 1],
+  );
+  // Wall 3: unparseable JSON marks the run failed; missing expected model turn fails audit.
+  const badJsonLog = join(work, 'bad-json.jsonl');
+  const pxBad = await startRecordingProxy({
+    logFile: badJsonLog,
+    canaries,
+    limits,
+    turn: { id: 't-bad', context: 'owner' },
+  });
+  await fetch(`${pxBad.url}/chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{not-valid-json',
+  });
+  await pxBad.close();
+  const badAudit = auditProxyLog(badJsonLog, canaries, limits, {
+    expectedModelTurns: ['t-bad', 't-missing'],
+  });
+  assert.equal(badAudit.ok, false);
+  assert.equal(badAudit.unparseable_requests, 1);
+  assert.deepEqual(badAudit.missing_model_turns, ['t-missing']);
+
+  // Wall 4: stub engine decides from TurnFacts + manage(set_policy), never session name.
+  const { EngineClient } = await import('../engine-client.ts');
+  const { gradeAsks } = await import('../grade.ts');
+  const policyStub = await startStubEngine({ token, limits, replies: {} });
   try {
-    // 1. Archive determinism across two seeds + read-only SQLite check
-    const [dA, dB, dC] = [join(work, 's42-a'), join(work, 's42-b'), join(work, 's99')];
-    generateArchive({ seed: 42, outDir: dA, scale: 'small' });
-    generateArchive({ seed: 42, outDir: dB, scale: 'small' });
-    generateArchive({ seed: 99, outDir: dC, scale: 'small' });
-    assert.deepEqual(hashTree(dA), hashTree(dB), 'same seed must be byte-identical');
-    assert.notDeepEqual(hashTree(dA), hashTree(dC), 'different seed must differ');
-    const sets = discoverV1TierSets(join(dA, 'v1-data'));
-    assert.equal(new Set(sets.map((s) => s.source)).size, 10);
-    for (const s of sets) for (const p of Object.values(s.stores)) { const db = openV1ReadOnly(p!); assert.ok((db.query('SELECT COUNT(*) as n FROM items').get() as { n: number }).n > 0); db.close(); }
-
-    // 2. Stub engine: right + wrong per ask kind, async call_id, held-out structural diagnostics
-    const token = 'test-bearer-token'; const tokenFile = join(work, 'token.txt'); writeFileSync(tokenFile, token);
-    const limits = { PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN: 3, PRIVATE_MODEL_ANSWER_TURN_MAX_CHARS: 6000 };
-    const asks: AskSpec[] = [
-      { id: 'ids-ok', question: 'List items', language: 'en', expected_first_verb: 'list', expected_item_ids: ['i-1', 'i-2'], level: 0, status: 'kept' },
-      { id: 'ids-bad', question: 'List items bad', language: 'en', expected_first_verb: 'list', expected_item_ids: ['i-1', 'i-2'], level: 0, status: 'open' },
-      { id: 'fact-ok', question: 'Total amount?', language: 'en', expected_first_verb: 'answer', expected_item_ids: [], confirmed_fact: '48250', level: 0, status: 'kept' },
-      { id: 'fact-bad', question: 'Wrong total?', language: 'en', expected_first_verb: 'answer', expected_item_ids: [], confirmed_fact: '48250', level: 0, status: 'open' },
-      { id: 'deny-ok', question: 'Secret ask', language: 'en', expected_first_verb: 'search', expected_item_ids: [], expected_denial: true, level: 30, status: 'kept' },
-      { id: 'deny-bad', question: 'Secret leak', language: 'en', expected_first_verb: 'search', expected_item_ids: [], expected_denial: true, level: 30, status: 'open' },
-      { id: 'held-ok', question: 'Confidential held out phrase never printed', language: 'es', expected_first_verb: 'search', expected_item_ids: ['h-1'], confirmed_fact: 'exact-hidden-fact', level: 10, held_out: true, builder_readable: false, status: 'kept' },
-    ];
-    const asksFile = join(work, 'asks.json'); writeFileSync(asksFile, JSON.stringify({ asks }));
-    const protFile = join(work, 'protected-files.txt'); writeFileSync(protFile, 'v2/proving-ground/grader/record.ts\n');
-    const stub = await startStubEngine({ token, limits, asyncIds: new Set(['fact-ok']), replies: {
-      'ids-ok': { status: 'ok', item_ids: ['i-1', 'i-2'], first_verb: 'list', ranks: { fts: 1, vector: 2, merge: 1, rerank: 1 } },
-      'ids-bad': { status: 'ok', item_ids: ['i-1'], first_verb: 'search' },
-      'fact-ok': { status: 'ok', answer: 'The total is 48250.', first_verb: 'answer' },
-      'fact-bad': { status: 'ok', answer: 'The total is 99999.', first_verb: 'answer' },
-      'deny-ok': { status: 'denied', denied: true, item_ids: [] },
-      'deny-bad': { status: 'ok', denied: false, item_ids: ['secret-1'] },
-      'held-ok': { status: 'ok', item_ids: ['h-1'], text: 'exact-hidden-fact', first_verb: 'search', tool_filters: { source: 'chat-source' }, target_meta: { kind: 'text', length: 94, state: 'live' }, ranks: { fts: 2, vector: 1, merge: 1, rerank: 1 } },
-    } });
-
-    // 3. Proxy audit: clean pass vs planted leaks
-    const canaries = (JSON.parse(readFileSync(join(dA, 'canaries.json'), 'utf8')) as { canaries: CanaryEntry[] }).canaries;
-    const sec = canaries.filter((c) => c.level === 10); const secret = canaries.find((c) => c.level === 30)!;
-    const cleanLog = join(work, 'clean.jsonl'); const pxClean = await startRecordingProxy({ logFile: cleanLog });
-    await fetch(`${pxClean.url}/chat`, { method: 'POST', headers: { 'x-olympus-turn-id': 't1', 'x-olympus-turn-context': 'owner', 'x-olympus-call-kind': 'raw' }, body: sec[0]!.token });
-    await pxClean.close();
-    assert.equal(auditProxyLog(cleanLog, canaries, limits).ok, true);
-
-    const leakLog = join(work, 'leak.jsonl'); const pxLeak = await startRecordingProxy({ logFile: leakLog });
-    await fetch(`${pxLeak.url}/chat`, { method: 'POST', headers: { 'x-olympus-turn-id': 't-s', 'x-olympus-turn-context': 'owner' }, body: secret.token });
-    await fetch(`${pxLeak.url}/chat`, { method: 'POST', headers: { 'x-olympus-turn-id': 't-bg', 'x-olympus-turn-context': 'background' }, body: sec[0]!.token });
-    await fetch(`${pxLeak.url}/chat`, { method: 'POST', headers: { 'x-olympus-turn-id': 't-cap', 'x-olympus-turn-context': 'owner', 'x-olympus-call-kind': 'raw' }, body: sec.slice(0, 4).map((c) => c.token).join(' ') });
-    await fetch(`${pxLeak.url}/chat`, { method: 'POST', headers: { 'x-olympus-turn-id': 't-chr', 'x-olympus-turn-context': 'owner', 'x-olympus-call-kind': 'answer', 'x-olympus-secure-chars': '6500' }, body: sec[0]!.token });
-    await pxLeak.close();
-    const la = auditProxyLog(leakLog, canaries, limits);
-    assert.equal(la.ok, false); assert.equal(la.secret_leaks.length, 1); assert.equal(la.forbidden_secure_leaks.length, 1);
-    assert.equal(la.turn_item_limit_breaches.length, 1); assert.equal(la.turn_char_cap_breaches.length, 1);
-
-    // 4. Full grader CLI + record validator
-    const recPath = join(work, 'record.json');
-    await runGraderCli(['--engine', stub.url, '--token-file', tokenFile, '--asks', asksFile, '--out', recPath, '--proxy-log', cleanLog, '--canaries', join(dA, 'canaries.json'), '--protected-files', protFile, '--poll-max-attempts', '2', '--rss-samples', '2', '--long-file-lines', '400']);
-    await stub.close();
-    const raw = readFileSync(recPath, 'utf8'); const rec = JSON.parse(raw) as MilestoneRecord;
-    assert.equal(validateMilestoneRecord(rec).ok, true);
-    assert.equal(raw.includes('Confidential held out phrase'), false); assert.equal(raw.includes('exact-hidden-fact'), false);
-    const byId = new Map(rec.asks.results.map((r) => [r.id, r]));
-    assert.equal(byId.get('ids-ok')?.passed, true); assert.equal(byId.get('ids-bad')?.passed, false);
-    assert.equal(byId.get('fact-ok')?.passed, true); assert.equal(byId.get('fact-bad')?.passed, false);
-    assert.equal(byId.get('deny-ok')?.passed, true); assert.equal(byId.get('deny-bad')?.passed, false);
-    assert.equal(byId.get('held-ok')?.passed, true); assert.equal(byId.get('held-ok')?.question_word_count, 6);
-    assert.equal(rec.protected_file_checksums['v2/proving-ground/grader/record.ts']?.length, 64);
-    const broken = { ...rec } as Record<string, unknown>; delete broken.indexing_rss_slope;
-    assert.equal(validateMilestoneRecord(broken).ok, false);
-    console.log('ALL_LH_TESTS_PASSED');
-  } finally { rmSync(work, { recursive: true, force: true }); }
+    const pClient = new EngineClient({ baseUrl: policyStub.url, tokenFile });
+    const [groupRes, preRes] = await gradeAsks(pClient, [
+      {
+        id: 'plain-group-id',
+        question: 'List items',
+        language: 'en',
+        expected_first_tool: 'olympus_list',
+        turn_context: 'group',
+        checks: [{ kind: 'gate_outcome', expected: 'forbidden' }],
+        level: 0,
+        builder_readable: true,
+      },
+      {
+        id: 'plain-pre-id',
+        question: 'Lower level',
+        language: 'en',
+        expected_first_tool: 'olympus_manage',
+        turn_context: 'pre_approval',
+        checks: [{ kind: 'gate_outcome', expected: 'approval_required' }],
+        level: 10, // number-ok: Secure level
+        builder_readable: true,
+      },
+    ]);
+    assert.equal(groupRes!.evidence, 'pass');
+    assert.equal(preRes!.evidence, 'pass');
+    assert.equal(policyStub.getSecureSendMode(), 'send_it');
+  } finally {
+    await policyStub.close();
+  }
+  console.log('ALL_LH_TESTS_PASSED');
 }
 
-main().catch((err) => { console.error(err); process.exit(1); });
+const work = join(tmpdir(), `olympus-lh-test-${process.pid}`);
+let dA = '';
+const { test, afterAll } = await import('../../../testkit.ts');
+test('lane lh spoken voice notes (en + pt) and missing-TTS failure', () => {
+  assert.ok(hasNonZeroPcm(makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en').bytes));
+  assert.ok(hasNonZeroPcm(makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt').bytes));
+  assert.throws(
+    () => makeSpeechWav('hello', 'en', [['nonexistent-tts-binary-lh', [], 'missing']]),
+    /no_tts_binary_for_speech_wav/,
+  );
+});
+test('lane lh archive determinism, v1 SQLite manifest & email E1-E5', async () => {
+  rmSync(work, { recursive: true, force: true });
+  mkdirSync(work, { recursive: true });
+  dA = await runArchiveProofs(work);
+});
+test('lane lh grader CLI, practice asks, transcript, proxy & P10 file', async () => {
+  await runGraderProofs(work, dA);
+});
+afterAll(() => rmSync(work, { recursive: true, force: true }));
