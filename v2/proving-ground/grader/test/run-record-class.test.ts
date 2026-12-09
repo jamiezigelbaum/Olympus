@@ -88,9 +88,21 @@ async function runCandidate(mutation?: RecordMutation) {
       return checked;
     }
 
-    if (mutation?.kind === 'missing file') {
+    if (
+      mutation?.kind === 'missing file' ||
+      mutation?.kind === 'changed byte in unsealed evidence'
+    ) {
       const file = fixture.path('made-up-evidence.json');
       const original = '{"sample":1}\n';
+      if (mutation.kind === 'changed byte in unsealed evidence') {
+        await Bun.write(file, original);
+        const handle = await open(file, 'r+');
+        try {
+          assert.equal((await handle.write('2', original.indexOf('1'), 'utf8')).bytesWritten, 1);
+        } finally {
+          await handle.close();
+        }
+      }
       mutation = {
         ...mutation,
         source: {
@@ -154,6 +166,11 @@ for (const spec of MILESTONE_TARGETS) {
     test('Wall 4: the CLI refuses ' + target + ' with ' + kind, () =>
       refuse({ target, kind, minimum: spec.min_samples }),
     );
+  }
+  if (target === 'P5') {
+    // This proves the CLI refuses a changed input outside the sealed set.
+    test('Wall 4: the CLI refuses P5 with a changed byte in unsealed evidence', () =>
+      refuse({ target, kind: 'changed byte in unsealed evidence' }));
   }
   if (spec.min_window_sec !== undefined) {
     test('Wall 4: the CLI refuses ' + target + ' below its minimum window', () =>

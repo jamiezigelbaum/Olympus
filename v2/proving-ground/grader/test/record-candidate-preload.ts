@@ -15,6 +15,7 @@ export type RecordMutation =
         | 'unmeasured row'
         | 'missing file'
         | 'changed byte'
+        | 'changed byte in unsealed evidence'
         | 'below samples'
         | 'below window';
       source?: Pick<TargetRow, 'source_file' | 'sha256'>;
@@ -54,6 +55,7 @@ function mutate(record: MilestoneRecord) {
         break;
       case 'missing file':
       case 'changed byte':
+      case 'changed byte in unsealed evidence':
         Object.assign(row, mutation.source);
         break;
       case 'below samples':
