@@ -798,4 +798,10 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
     const owed: StoreJournalState = { clear_owed_since: 1, originals_owed: 0, media_owed: 2 };
     expect(owed.media_owed).toBe(2);
   });
+
+  test('Amendment 33: Store.findConversation is a contract method', () => {
+    const findRef: Store['findConversation'] | undefined = undefined;
+    expect(findRef).toBeUndefined();
+    expect(STORE_CONTRACT_METHODS).toContain('findConversation');
+  });
 });
