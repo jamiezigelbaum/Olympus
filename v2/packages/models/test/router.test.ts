@@ -60,10 +60,21 @@ models:
     calibrated_thresholds: { relevance_bar: 0.73, photo_margin_high: 0.04, photo_margin_low: 0.025 }
     quirks:
       runner: embed-stdio
+      dimension: 768
+      vision_tokens_per_image: 140
+      max_input_length: 2048
+      min_input_length: 128
+      max_image_bytes: 16777216
+      num_threads: 2
+      activation_data_type: float32
+      overflow_strategy: chunk_and_average
+      normalize: true
+      min_log_level: 4
       query_prefix: "query: "
       document_prefix: "document: "
-      overflow_strategy: chunk_and_average
-      vision_tokens_per_image: 140
+      device_order:
+        - device: cpu
+          vision: true
       download:
         name: fixture-embed.litertlm
         url: "https://example.test/fixture-embed.litertlm"

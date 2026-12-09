@@ -9,6 +9,8 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { errMsg, isObj } from '../err-msg.ts';
 import {
+  ACTIVATION_MODES,
+  OVERFLOW_MODES,
   parseEmbedHelperArgs,
   parseEmbedHelperConfig,
   type EmbedHelperConfig,
@@ -142,7 +144,7 @@ function createEngine(
       lib.litert_lm_embedding_engine_settings_set_max_input_length(es, cfg.max_input_length);
       lib.litert_lm_embedding_engine_settings_set_min_input_length(es, cfg.min_input_length);
       const setAct = lib.litert_lm_embedding_engine_settings_set_activation_data_type;
-      setAct(es, cfg.activation_data_type);
+      setAct(es, ACTIVATION_MODES[cfg.activation_data_type]);
       if (vision) {
         const setVis = lib.litert_lm_embedding_engine_settings_set_vision_tokens_per_image;
         setVis(es, cfg.vision_tokens_per_image);
@@ -204,7 +206,7 @@ function embedPreparedItem(
   options: Pointer,
   { text, imageBuf }: PreparedEmbedInput,
   cfg: EmbedHelperConfig,
-): { dim: number; vector: Float32Array } {
+): Float32Array {
   const handles: Pointer[] = [];
   const pinned: Buffer[] = [];
   const pushInput = (kind: number, buf: Buffer, label: string): void => {
@@ -240,12 +242,15 @@ function embedPreparedItem(
       const response = lib.litert_lm_embedding_responses_get_at(responses, 0n) as Pointer | null;
       if (!response) throw new Error('LiteRT-LM returned null embedding response');
       const dim = Number(lib.litert_lm_embedding_response_get_size(response));
+      if (dim !== cfg.dimension) {
+        throw new Error(`LiteRT-LM returned embedding dimension ${dim}, expected ${cfg.dimension}`);
+      }
       const valPtr = lib.litert_lm_embedding_response_get_values(response) as Pointer | null;
-      if (!valPtr || dim <= 0) throw new Error('LiteRT-LM returned empty embedding vector');
+      if (!valPtr) throw new Error('LiteRT-LM returned empty embedding vector');
       const rawBuf = toArrayBuffer(valPtr, 0, dim * Float32Array.BYTES_PER_ELEMENT);
       const copy = new Float32Array(new Float32Array(rawBuf));
       if (cfg.normalize) l2NormalizeInPlace(copy);
-      return { dim, vector: copy };
+      return copy;
     } finally {
       lib.litert_lm_embedding_responses_delete(responses);
     }
@@ -302,7 +307,8 @@ function main(): void {
     emitFatal('LiteRT-LM failed to create embedding options');
   }
   lib.litert_lm_embedding_options_set_normalize(options, cfg.normalize);
-  lib.litert_lm_embedding_options_set_input_overflow_strategy(options, cfg.overflow_strategy);
+  const setOverflow = lib.litert_lm_embedding_options_set_input_overflow_strategy;
+  setOverflow(options, OVERFLOW_MODES[cfg.overflow_strategy]);
 
   let cleaned = false;
   const shutdown = (): void => {
@@ -331,20 +337,14 @@ function main(): void {
         return prepareEmbedItem(rawItem, vision, cfg);
       });
       const vectors: Float32Array[] = [];
-      let outDim = 0;
       for (const item of prepared) {
-        const one = embedPreparedItem(lib, engine, options, item, cfg);
-        if (vectors.length === 0) outDim = one.dim;
-        else if (one.dim !== outDim) {
-          throw new Error(`Inconsistent embedding dimension: expected ${outDim}, got ${one.dim}`);
-        }
-        vectors.push(one.vector);
+        vectors.push(embedPreparedItem(lib, engine, options, item, cfg));
         if (prepared.length > 1) emitFrame({ id: reqId, progress: true });
       }
-      const flat = new Float32Array(vectors.length * outDim);
-      for (let i = 0; i < vectors.length; i += 1) flat.set(vectors[i]!, i * outDim);
+      const flat = new Float32Array(vectors.length * cfg.dimension);
+      for (let i = 0; i < vectors.length; i += 1) flat.set(vectors[i]!, i * cfg.dimension);
       const b64 = Buffer.from(flat.buffer, flat.byteOffset, flat.byteLength).toString('base64');
-      emitFrame({ id: reqId, dimension: outDim, vectors: b64 });
+      emitFrame({ id: reqId, dimension: cfg.dimension, vectors: b64 });
     } catch (err) {
       emitFrame({ id: reqId, error: errMsg(err) });
     }

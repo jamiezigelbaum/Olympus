@@ -647,8 +647,8 @@ export function createTransportProvider(
       const out = await runPreflight(spec, signal);
       if (!out.ok) await endPreflightFailure(out, localBase);
     }
-    const onFail = (f: LocalRunnerFailure): Promise<never> =>
-      finishLocalRunnerCause({ ...localBase, ...f });
+    const onFail = ({ runnerCause, message, cause }: LocalRunnerFailure): Promise<never> =>
+      finishLocalRunnerCause({ ...localBase, runnerCause, message, cause });
 
     return await adapter.supervisor!.withRunner(
       spec,

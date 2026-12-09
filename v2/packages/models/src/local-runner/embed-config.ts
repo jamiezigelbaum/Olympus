@@ -1,4 +1,4 @@
-// Shared embed-helper config and sole effective-settings resolver (zero hardcoded model numbers).
+// Shared embed-helper config and sole acceptance/hash authority (zero hardcoded model numbers).
 
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -10,140 +10,135 @@ export interface DeviceAttempt {
   readonly vision: boolean;
 }
 
+export const ACTIVATION_MODES = Object.freeze({ float32: 0 } as const);
+export const OVERFLOW_MODES = Object.freeze({ chunk_and_average: 0 } as const);
+
 export interface EmbedHelperConfig {
+  readonly activation_data_type: keyof typeof ACTIVATION_MODES;
+  readonly device_order: readonly DeviceAttempt[];
   readonly dimension: number;
-  readonly vision_tokens_per_image: number;
+  readonly document_prefix: string;
+  readonly max_image_bytes: number;
   readonly max_input_length: number;
   readonly min_input_length: number;
-  readonly max_image_bytes: number;
-  readonly num_threads: number;
-  readonly activation_data_type: number;
-  readonly overflow_strategy: number;
-  readonly normalize: boolean;
   readonly min_log_level: number;
+  readonly normalize: boolean;
+  readonly num_threads: number;
+  readonly overflow_strategy: keyof typeof OVERFLOW_MODES;
   readonly query_prefix: string;
-  readonly document_prefix: string;
-  readonly device_order: readonly DeviceAttempt[];
+  readonly vision_tokens_per_image: number;
 }
 
-export type ParsedEmbedHelperArgs = Partial<
-  Record<'modelPath' | 'libraryPath' | 'librarySha256' | 'cacheDir' | 'configRaw', string>
->;
-
-const ACTIVATION_MODES: Readonly<Record<string, number>> = { float32: 0 };
-const OVERFLOW_MODES: Readonly<Record<string, number>> = { chunk_and_average: 0 };
-const EMBED_SPACE_KEYS = [
-  'query_prefix',
-  'document_prefix',
-  'max_input_length',
-  'overflow_strategy',
-  'vision_tokens_per_image',
-] as const;
-const POS_INT_KEYS = [
-  'dimension',
-  'vision_tokens_per_image',
-  'max_input_length',
-  'min_input_length',
-  'max_image_bytes',
+// Closed list of helper settings that cannot change a vector; every other setting is hashed.
+const VECTOR_NEUTRAL_KEYS: ReadonlySet<string> = new Set([
   'num_threads',
-] as const;
-const FLAG_MAP: Readonly<Record<string, keyof ParsedEmbedHelperArgs>> = {
+  'min_log_level',
+  'max_image_bytes',
+  'device_order',
+]);
+const INT_FIELDS: readonly [string, number][] = [
+  ['dimension', 1],
+  ['vision_tokens_per_image', 1],
+  ['max_input_length', 1],
+  ['min_input_length', 1],
+  ['max_image_bytes', 1],
+  ['num_threads', 1],
+  ['min_log_level', 0],
+];
+const MODE_TABLES = {
+  activation_data_type: ACTIVATION_MODES,
+  overflow_strategy: OVERFLOW_MODES,
+} as const;
+const STR_FIELDS = ['query_prefix', 'document_prefix'] as const;
+const FLAG_MAP = {
   '--model': 'modelPath',
   '--library': 'libraryPath',
   '--library-sha256': 'librarySha256',
   '--cache-dir': 'cacheDir',
   '--config': 'configRaw',
-};
+} as const;
 
-const isInt = (v: unknown, min: number): v is number =>
-  typeof v === 'number' && Number.isInteger(v) && v >= min;
-const readMode = (v: unknown, table: Readonly<Record<string, number>>): number | undefined =>
-  typeof v === 'string' ? table[v] : isInt(v, 0) ? v : undefined;
+export type ParsedEmbedHelperArgs = Partial<
+  Record<(typeof FLAG_MAP)[keyof typeof FLAG_MAP], string>
+>;
 
-/** Sole resolver for an embed entry's six effective settings (read by embedSpaceId and helper). */
-export function resolveEmbedSettings(spec: ModelSpec) {
-  const q = spec.quirks;
-  const dl = q?.download;
-  const sha =
-    isObj(dl) && typeof dl.sha256 === 'string' ? dl.sha256.trim().toLowerCase() || null : null;
-  const cut = q?.max_input_length ?? spec.context_window;
-  const identity: readonly ['local', string | null] | readonly ['remote', string, string] =
-    spec.provider === 'local' ? ['local', sha] : ['remote', spec.provider, spec.provider_model_id];
-  return {
-    identity,
-    query_prefix: typeof q?.query_prefix === 'string' ? q.query_prefix : undefined,
-    document_prefix: typeof q?.document_prefix === 'string' ? q.document_prefix : undefined,
-    max_input_length: isInt(cut, 1) ? cut : undefined,
-    overflow_strategy: readMode(q?.overflow_strategy, OVERFLOW_MODES),
-    vision_tokens_per_image: isInt(q?.vision_tokens_per_image, 1)
-      ? q.vision_tokens_per_image
-      : undefined,
-  };
-}
-
-export function missingEmbedSetting(spec: ModelSpec): string | null {
-  const s = resolveEmbedSettings(spec);
-  if (s.identity[0] === 'local' && s.identity[1] === null) return 'download.sha256';
-  return EMBED_SPACE_KEYS.find((k) => s[k] === undefined) ?? null;
-}
-
-/** Sole embed space identity: sha256 over resolved effective model identity and input settings. */
-export function embedSpaceId(entry: ModelSpec): string {
-  const s = resolveEmbedSettings(entry);
-  const payload = JSON.stringify([s.identity, ...EMBED_SPACE_KEYS.map((k) => s[k] ?? null)]);
-  return createHash('sha256').update(payload).digest('hex');
-}
+const own = (obj: Readonly<Record<string, unknown>>, key: string): unknown =>
+  Object.hasOwn(obj, key) ? obj[key] : undefined;
+const isInt32 = (v: unknown, min: number): v is number =>
+  typeof v === 'number' && Object.is(v | 0, v) && v >= min;
 
 function readDeviceOrder(value: unknown): readonly DeviceAttempt[] | undefined {
   if (!Array.isArray(value) || value.length === 0) return undefined;
   const out: DeviceAttempt[] = [];
   for (const item of value) {
     if (!isObj(item)) return undefined;
-    const { device, vision } = item;
+    const device = own(item, 'device');
+    const vision = own(item, 'vision');
     if ((device !== 'gpu' && device !== 'cpu') || typeof vision !== 'boolean') return undefined;
     out.push({ device, vision });
   }
   return out;
 }
 
+/** Sole settings parser used at load time, space hashing, and helper startup. */
 export function parseEmbedHelperConfig(raw: unknown): EmbedHelperConfig | string {
   if (!isObj(raw)) return 'Embedding model configuration must be a JSON object';
   const out: Record<string, unknown> = {};
-  for (const key of POS_INT_KEYS) {
-    if (!isInt(raw[key], 1)) return `Missing positive integer setting: ${key}`;
-    out[key] = raw[key];
+  for (const [key, min] of INT_FIELDS) {
+    const val = own(raw, key);
+    if (!isInt32(val, min)) return `invalid signed 32-bit integer setting "${key}"`;
+    out[key] = val;
   }
-  const activation_data_type = readMode(raw.activation_data_type, ACTIVATION_MODES);
-  if (activation_data_type === undefined) return 'Missing valid setting: activation_data_type';
-  const overflow_strategy = readMode(raw.overflow_strategy, OVERFLOW_MODES);
-  if (overflow_strategy === undefined) return 'Missing valid setting: overflow_strategy';
-  if (typeof raw.normalize !== 'boolean') return 'Missing boolean setting: normalize';
-  if (!isInt(raw.min_log_level, 0)) return 'Missing non-negative integer setting: min_log_level';
-  if (typeof raw.query_prefix !== 'string') return 'Missing string setting: query_prefix';
-  if (typeof raw.document_prefix !== 'string') return 'Missing string setting: document_prefix';
-  const device_order = readDeviceOrder(raw.device_order);
-  if (!device_order) return 'Missing non-empty setting: device_order';
-  return {
-    ...out,
-    activation_data_type,
-    overflow_strategy,
-    normalize: raw.normalize,
-    min_log_level: raw.min_log_level,
-    query_prefix: raw.query_prefix,
-    document_prefix: raw.document_prefix,
-    device_order,
-  } as unknown as EmbedHelperConfig;
+  for (const [key, table] of Object.entries(MODE_TABLES)) {
+    const val = own(raw, key);
+    if (typeof val !== 'string' || !Object.hasOwn(table, val)) return `invalid mode "${key}"`;
+    out[key] = val;
+  }
+  for (const key of STR_FIELDS) {
+    const val = own(raw, key);
+    if (typeof val !== 'string') return `invalid string setting "${key}"`;
+    out[key] = val;
+  }
+  const normalize = own(raw, 'normalize');
+  if (typeof normalize !== 'boolean') return 'invalid boolean setting "normalize"';
+  const device_order = readDeviceOrder(own(raw, 'device_order'));
+  if (!device_order) return 'invalid non-empty setting "device_order"';
+  return { ...out, normalize, device_order } as unknown as EmbedHelperConfig;
 }
 
-export function extractEmbedHelperConfig(spec: ModelSpec): Record<string, unknown> | null {
-  const q = spec.quirks;
-  if (!q || (q.device_order === undefined && q.vision_tokens_per_image === undefined)) return null;
-  const { identity: _id, ...effective } = resolveEmbedSettings(spec);
-  const merged: Record<string, unknown> = { ...q, ...effective };
-  const parsed = parseEmbedHelperConfig(merged);
-  if (typeof parsed !== 'string') return parsed as unknown as Record<string, unknown>;
-  const { download: _d, runtime_downloads: _r, ...rest } = merged;
-  return rest;
+/** Sole embed entry acceptance: resolves model identity and validated helper settings, or refuses. */
+export function resolveEmbedEntry(spec: ModelSpec):
+  | {
+      readonly identity: readonly ['local', string] | readonly ['remote', string, string];
+      readonly config: EmbedHelperConfig;
+    }
+  | string {
+  const dl = spec.quirks ? own(spec.quirks, 'download') : undefined;
+  const rawSha = isObj(dl) ? own(dl, 'sha256') : undefined;
+  const sha = typeof rawSha === 'string' ? rawSha.trim().toLowerCase() : '';
+  if (spec.provider === 'local' && !sha)
+    return `Model "${spec.short_name}": missing "download.sha256"`;
+  const config = parseEmbedHelperConfig(spec.quirks);
+  if (typeof config === 'string') return `Model "${spec.short_name}": ${config}`;
+  const identity =
+    spec.provider === 'local'
+      ? (['local', sha] as const)
+      : (['remote', spec.provider, spec.provider_model_id] as const);
+  return { identity, config };
+}
+
+/** Sole embed space identity: sha256 of [identity, helper settings minus VECTOR_NEUTRAL_KEYS]. */
+export function embedSpaceId(entry: ModelSpec): string {
+  const resolved = resolveEmbedEntry(entry);
+  if (typeof resolved === 'string') throw new Error(resolved);
+  const hashed = Object.fromEntries(
+    Object.entries(resolved.config)
+      .filter(([key]) => !VECTOR_NEUTRAL_KEYS.has(key))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
+  return createHash('sha256')
+    .update(JSON.stringify([resolved.identity, hashed]))
+    .digest('hex');
 }
 
 export function buildEmbedCommand(
@@ -167,14 +162,12 @@ export function buildEmbedCommand(
   if (ctx.modelPath) cmd.push('--model', ctx.modelPath);
   const isShipped = !cfg || (typeof base[1] === 'string' && resolve(base[1]) === shippedPath);
   if (isShipped) {
-    const flags: readonly [string, string | null | undefined][] = [
-      ['--library', ctx.libraryPath],
-      ['--library-sha256', ctx.librarySha256],
-      ['--cache-dir', ctx.cacheDir],
-    ];
-    for (const [flag, val] of flags) if (val) cmd.push(flag, val);
-    const embedConfig = extractEmbedHelperConfig(spec);
-    if (embedConfig) cmd.push('--config', JSON.stringify(embedConfig));
+    const resolved = resolveEmbedEntry(spec);
+    if (typeof resolved === 'string') throw new Error(resolved);
+    if (ctx.libraryPath) cmd.push('--library', ctx.libraryPath);
+    if (ctx.librarySha256) cmd.push('--library-sha256', ctx.librarySha256);
+    if (ctx.cacheDir) cmd.push('--cache-dir', ctx.cacheDir);
+    cmd.push('--config', JSON.stringify(resolved.config));
   }
   return cmd;
 }
@@ -182,7 +175,8 @@ export function buildEmbedCommand(
 export function parseEmbedHelperArgs(argv: readonly string[]): ParsedEmbedHelperArgs {
   const out: ParsedEmbedHelperArgs = {};
   for (let i = 0; i < argv.length; i += 1) {
-    const key = FLAG_MAP[argv[i]!];
+    const flag = argv[i]!;
+    const key = Object.hasOwn(FLAG_MAP, flag) ? FLAG_MAP[flag as keyof typeof FLAG_MAP] : undefined;
     if (key && argv[i + 1] !== undefined) {
       out[key] = argv[i + 1]!;
       i += 1;
