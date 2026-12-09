@@ -15,6 +15,7 @@ import { account, chunk, deps, indexVersion, message, replace } from './stepback
 
 const stages: readonly WorkStage[] = ['extract', 'screen', 'judge', 'embed'];
 const now = 10_000;
+const versions = ['fixture-a', indexVersion, 'fixture-z'];
 
 function compileProbe(dir: string) {
   const path = join(dir, 'sqlite-step-probe.so');
@@ -24,7 +25,7 @@ function compileProbe(dir: string) {
   return path;
 }
 
-async function openProfiledStore(dir: string, probe: string) {
+async function openProfiledStore(dir: string, probe: string, readonly = false) {
   // Attach SQLite's PROFILE hook to the real connection as openStore opens it.
   // Restore prepare immediately; every statement still runs through Bun's driver.
   const prepare = Database.prototype.prepare;
@@ -36,7 +37,7 @@ async function openProfiledStore(dir: string, probe: string) {
     return Reflect.apply(prepare, this, args);
   };
   try {
-    const store = await openStore(dir, deps);
+    const store = await openStore(dir, { ...deps, readonly });
     assert.ok(attached, 'SQLite step probe never reached the Store connection');
     return store;
   } finally {
@@ -59,6 +60,25 @@ async function seed(store: Store, dir: string, accountId: string, from: number, 
       const direction = n % 2 === 0 ? 1 : -1;
       dateChunk.run(-direction, older.id);
       dateChunk.run(direction, newer.id);
+
+      const retiredOnly = await message(store, accountId, `retired-only-${n}`);
+      const retired = chunk(`retired-${n}`, retiredOnly.input.body_text!);
+      assert.equal(
+        (
+          await replace(store, retiredOnly, {
+            ...retired,
+            index_version: n % 2 === 0 ? versions[0]! : versions[2]!,
+          })
+        ).applied,
+        true,
+      );
+      // These rows lack a vector in some active versions, but none is due at now_ms.
+      await store.recordWorkFailure({
+        item_id: retiredOnly.item_id,
+        stage: 'embed',
+        error: 'Synthetic retry with only a retired vector',
+        now_ms: now,
+      });
 
       const secret = await message(store, accountId, `secret-${n}`);
       await store.upsertOwnerRule({
@@ -107,7 +127,7 @@ async function seed(store: Store, dir: string, accountId: string, from: number, 
         }
         if (n === 0) priority.push(item_id);
       }
-      if (n === 0) priority.push(covered.item_id, secret.item_id);
+      if (n === 0) priority.push(covered.item_id, retiredOnly.item_id, secret.item_id);
     }
     return priority;
   } finally {
@@ -129,57 +149,86 @@ async function checkIdleQueue() {
       l1_end_probe: { args: [], returns: 'i32' },
     });
     try {
-      const store = await openProfiledStore(dir, probe);
-      try {
-        const owner = await account(store);
-        const n = 12;
-        const priority = await seed(store, dir, owner.id, 0, n);
-        const measure = async () => {
-          const results: { stage: WorkStage; priority: boolean; steps: number; owed: string[] }[] =
-            [];
-          for (const stage of stages) {
-            for (const priority_item_ids of [undefined, priority]) {
-              const opts = {
-                active_index_version: indexVersion,
-                limit: 10,
-                now_ms: now,
-                priority_item_ids,
-              };
-              // Warm each call shape before comparing steady-state work.
-              await store.nextPendingWork(stage, opts);
-              lib.symbols.l1_begin_probe();
-              let steps: number;
-              let rows: Awaited<ReturnType<Store['nextPendingWork']>>;
-              try {
-                rows = await store.nextPendingWork(stage, opts);
-              } finally {
-                steps = lib.symbols.l1_end_probe();
+      async function measure(dataDir: string, count: number) {
+        const writer = await openProfiledStore(dataDir, probe);
+        try {
+          const owner = await account(writer);
+          const priority = await seed(writer, dataDir, owner.id, 0, count);
+          const reader = await openProfiledStore(dataDir, probe, true);
+          try {
+            const results: {
+              previous: string | null;
+              active: string | null;
+              handle: string;
+              stage: WorkStage;
+              priority: boolean;
+              steps: number;
+              owed: string[];
+            }[] = [];
+            const measureStages = async (previous: string | null, active: string | null) => {
+              for (const [handle, connection] of [
+                ['writer', writer],
+                ['reader', reader],
+              ] as const) {
+                for (const stage of stages) {
+                  for (const priority_item_ids of [undefined, priority]) {
+                    const opts = { limit: 10, now_ms: now, priority_item_ids };
+                    // Warm statement preparation before comparing executed SQLite work.
+                    await connection.nextPendingWork(stage, opts);
+                    lib.symbols.l1_begin_probe();
+                    let steps: number;
+                    let rows: Awaited<ReturnType<Store['nextPendingWork']>>;
+                    try {
+                      rows = await connection.nextPendingWork(stage, opts);
+                    } finally {
+                      steps = lib.symbols.l1_end_probe();
+                    }
+                    results.push({
+                      previous,
+                      active,
+                      handle,
+                      stage,
+                      priority: priority_item_ids !== undefined,
+                      steps,
+                      owed: rows.map(({ item_id }) => item_id),
+                    });
+                  }
+                }
               }
-              assert.ok(steps > 0, `No SQLite steps captured for ${stage}`);
-              results.push({
-                stage,
-                priority: priority_item_ids !== undefined,
-                steps,
-                owed: rows.map(({ item_id }) => item_id),
-              });
+            };
+
+            await measureStages(null, null);
+            for (const previous of versions) {
+              for (const active of versions) {
+                await writer.setActiveIndexVersion(previous);
+                await writer.setActiveIndexVersion(active);
+                await measureStages(previous, active);
+              }
             }
+            return results;
+          } finally {
+            await reader.close();
           }
-          return results;
-        };
-        const small = await measure();
-        await seed(store, dir, owner.id, n, 10 * n);
-        const large = await measure();
-        const failures = small.flatMap((first, index) => {
-          const second = large[index]!;
-          if (first.owed.length === 0 && second.owed.length === 0 && first.steps === second.steps) {
-            return [];
-          }
-          return [{ small: first, large: second }];
-        });
-        assert.deepEqual(failures, [], 'idle queue results or VM steps changed');
-      } finally {
-        await store.close();
+        } finally {
+          await writer.close();
+        }
       }
+
+      const n = 12;
+      const small = await measure(join(dir, 'small'), n);
+      const large = await measure(join(dir, 'large'), 10 * n);
+      const failures = small.flatMap((first, index) => {
+        const second = large[index]!;
+        if (first.owed.length === 0 && second.owed.length === 0 && first.steps === second.steps) {
+          return [];
+        }
+        return [{ small: first, large: second }];
+      });
+      assert.ok(
+        small.some(({ steps }) => steps > 0),
+        'SQLite step probe recorded no statements',
+      );
+      assert.deepEqual(failures, [], 'idle queue results or VM steps changed');
     } finally {
       lib.close();
     }

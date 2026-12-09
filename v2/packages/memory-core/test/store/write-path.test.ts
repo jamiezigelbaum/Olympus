@@ -349,6 +349,7 @@ describe('Store single write path and rule precedence', () => {
   test('out-of-order reply edges resolve when target arrives, and SQLite vectors persist and purge', async () => {
     await withTempDir('olympus-edges-vec-', async (dir) => {
       const store = await openStore(dir, opts());
+      await store.setActiveIndexVersion('v1');
       const acct = await store.upsertAccount({
         source: 'syn-src',
         external_account_id: 'a1',

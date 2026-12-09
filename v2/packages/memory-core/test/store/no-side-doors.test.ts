@@ -20,13 +20,14 @@ const storeMethods = {
   getItem: true,
   getItems: true,
   listItems: true,
-  listMatchingItemIds: true,
   listConversations: true,
   listFolders: true,
   countItems: true,
   getConversationWindow: true,
   getChunksForItem: true,
   searchFts: true,
+  searchTitles: true,
+  countSearchMatches: true,
   searchVectors: true,
   searchNames: true,
   getReplyEdges: true,
@@ -40,6 +41,8 @@ const storeMethods = {
   upsertFolder: true,
   upsertPerson: true,
   upsertIdentity: true,
+  findIdentity: true,
+  joinPeople: true,
   getPersonWithIdentities: true,
   findPeopleByQuery: true,
   addPeopleExclusion: true,
@@ -50,6 +53,8 @@ const storeMethods = {
   deleteOwnerRule: true,
   undoOwnerRuleChange: true,
   listOwnerRules: true,
+  getActiveIndexVersion: true,
+  setActiveIndexVersion: true,
   nextPendingWork: true,
   recordWorkFailure: true,
   clearWorkFailure: true,
@@ -106,6 +111,7 @@ test('a chunk insert failure rolls back FTS and vector search to their pre-write
         reason: 'verify synthetic indexes',
       });
       const indexVersion = 'rollback-v1';
+      await store.setActiveIndexVersion(indexVersion);
       const originalVector = new Float32Array([1, 0]);
       const replacementVector = new Float32Array([0, 1]);
       const makeChunk = (
@@ -149,14 +155,12 @@ test('a chunk insert failure rolls back FTS and vector search to their pre-write
             await store.searchVectors(scope, {
               vector: originalVector,
               limit: 5,
-              index_version: indexVersion,
             })
           ).hits,
           replacementVectors: (
             await store.searchVectors(scope, {
               vector: replacementVector,
               limit: 5,
-              index_version: indexVersion,
             })
           ).hits,
         };

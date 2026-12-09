@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { lstat, mkdir, readFile, rename, symlink, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { test, withTempDir } from '../../../../testkit.ts';
@@ -286,6 +286,56 @@ function registerTests() {
       assert.equal(await readFile(target, 'utf8'), targetBytes);
       await assertUnrelatedFilesRemain(fixture);
     }));
+
+  for (const [component, depth] of [
+    ['originals folder', 1],
+    ['account folder', 2],
+    ['parent of the account folder', 3],
+  ] as const) {
+    test(`settleJournal keeps debt when the ${component} is a symbolic link`, () =>
+      withWriter(async (dir, store) => {
+        await withTempDir('l1-original-outside-', async (outside) => {
+          const fixture = await setup(store, dir, component);
+          const restoreLeaf = await blockRemoval(fixture.path);
+          await store.upsertItem({ ...fixture.input, original: null });
+          assert.equal((await store.settleJournal()).originals_owed, 1, 'seed debt at leaf link');
+
+          let link = fixture.path;
+          for (let i = 0; i < depth; i++) link = dirname(link);
+          const parked = `${link}.parked`;
+          const targetFile = join(outside, relative(link, fixture.path));
+          const targetBytes = 'synthetic file outside the account tree';
+          await mkdir(dirname(targetFile), { recursive: true });
+          await writeFile(targetFile, targetBytes);
+          await restoreLeaf();
+          await rename(link, parked);
+          await symlink(outside, link, 'dir');
+          try {
+            const receipt = await store.settleJournal();
+            const file = await readFile(targetFile, 'utf8').catch(
+              (error: NodeJS.ErrnoException) => {
+                if (error.code === 'ENOENT') return null;
+                throw error;
+              },
+            );
+            assert.deepEqual(
+              {
+                owed: receipt.originals_owed,
+                target: file,
+                link: (await lstat(link)).isSymbolicLink(),
+              },
+              { owed: 1, target: targetBytes, link: true },
+            );
+            assert.equal(typeof receipt.clear_owed_since, 'number');
+          } finally {
+            await unlink(link);
+            await rename(parked, link);
+          }
+          assert.deepEqual(await store.settleJournal(), paid);
+          await assertRemoved(fixture.path);
+        });
+      }));
+  }
 
   test('original debt: open pays a committed purge after SIGKILL', async () => {
     await withTempDir('l1-original-crash-', async (dir) => {

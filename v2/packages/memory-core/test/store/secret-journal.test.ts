@@ -103,6 +103,7 @@ async function setup(
     conversation_id: room.id,
     ...(inheritFolder ? { parent_item_id: parent.item_id } : { folder_ids: [folder.id] }),
   } as const;
+  await store.setActiveIndexVersion(indexVersion);
   const { fts, vectors } = canaryQueries();
   const embedding = vectors.vector;
   const embeddingBytes = new Uint8Array(embedding.buffer);
@@ -228,7 +229,7 @@ function canaryQueries() {
   new Uint8Array(vector.buffer).set(Buffer.from(canary));
   return {
     fts: { query: canary, limit: 10 },
-    vectors: { vector, limit: 10, index_version: indexVersion },
+    vectors: { vector, limit: 10 },
   };
 }
 
