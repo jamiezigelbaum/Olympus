@@ -55,7 +55,6 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
           await expect(store.getItem(forged, secureWrite.item_id)).rejects.toThrow();
           await expect(store.getItems(forged, [secureWrite.item_id])).rejects.toThrow();
           await expect(store.listItems(forged, { limit: 10 })).rejects.toThrow();
-          await expect(store.listMatchingItemIds(forged)).rejects.toThrow();
           await expect(store.listConversations(forged, { limit: 10 })).rejects.toThrow();
           await expect(store.listFolders(forged, { limit: 10 })).rejects.toThrow();
           await expect(store.countItems(forged, {})).rejects.toThrow();
@@ -70,6 +69,10 @@ export function registerStoreScopeDurabilityConformance(helpers: StoreCoreHelper
               limit: 10,
             }),
           ).rejects.toThrow();
+          await expect(
+            store.searchTitles(forged, { query: 'Secure', limit: 10 }),
+          ).rejects.toThrow();
+          await expect(store.countSearchMatches(forged, { query: 'Secure' })).rejects.toThrow();
           await expect(store.searchNames(forged, 'Secure')).rejects.toThrow();
           await expect(store.getReplyEdges(forged, [secureWrite.item_id])).rejects.toThrow();
           await expect(store.getItemAttachments(forged, [secureWrite.item_id])).rejects.toThrow();

@@ -222,9 +222,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
     ).toThrow('Invalid readable maxLevel');
   });
 
-  test('limits table has 72 entries within the 75 cap and flags rows 12, 14, 15', () => {
+  test('limits table has 73 entries within the 75 cap and flags rows 12, 14, 15', () => {
     const count = assertLimitsCountWithinCap(DEFAULT_LIMITS);
-    expect(count).toBe(72);
+    expect(count).toBe(73);
     expect(count).toBeLessThanOrEqual(LIMITS_MAX_COUNT);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_FREQUENT_MS).toBe(900_000);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS).toBe(86_400_000);
@@ -235,6 +235,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(DEFAULT_LIMITS.API_REQUEST_MAX_BYTES).toBe(1_048_576);
     expect(DEFAULT_LIMITS.KEYRING_COMMAND_STALL_MS).toBe(15_000);
     expect(DEFAULT_LIMITS.HELPER_COMMAND_STALL_MS).toBe(60_000);
+    expect(DEFAULT_LIMITS.SNIPPET_MAX_CHARS).toBe(200);
 
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_FLOW_CHARS')).toBe(true);
@@ -243,6 +244,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(requiresOwnerTapToRaise('LIST_DEFAULT_LIMIT')).toBe(false);
     expect(requiresOwnerTapToRaise('API_REQUEST_MAX_BYTES')).toBe(false);
     expect(requiresOwnerTapToRaise('HELPER_COMMAND_STALL_MS')).toBe(false);
+    expect(requiresOwnerTapToRaise('SNIPPET_MAX_CHARS')).toBe(false);
 
     const tooMany: Record<string, number> = {};
     for (let i = 0; i < LIMITS_MAX_COUNT + 1; i += 1) {
@@ -470,7 +472,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
-    expect(STORE_CONTRACT_METHODS).toHaveLength(53);
+    expect(STORE_CONTRACT_METHODS).toHaveLength(58);
     expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
@@ -776,14 +778,17 @@ describe('L0 memory-core contracts, types, and limits', () => {
       const vecQuery: StoreVectorQuery = {
         vector: new Float32Array([1, 0, 0, 0]),
         limit: 5,
-        index_version: 'v1',
       };
       const vecHit: StoreVectorHit = {
         item_id: 'i1',
         chunk_id: 'c1',
         score: 0.99,
+        start_char: 0,
+        end_char: 5,
+        heading: null,
         tier: LEVEL_SECURE,
         content_withheld: true,
+        snippet: null,
       };
       const vecRes: StoreVectorResult = { hits: [vecHit] };
       const ruleInput: UpsertOwnerRuleInput = {
@@ -1225,11 +1230,61 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(Object.isFrozen(unitScoped)).toBe(true);
     expect(isMintedReadScope(unitScoped)).toBe(true);
     expect(() => assertMintedReadScope(unitScoped)).not.toThrow();
-    expect(unitScoped.secureUnits?.has('conv:chat-1')).toBe(true);
-    expect(unitScoped.secureUnits?.has('item:item-2')).toBe(true);
+    const units = unitScoped.secureUnits;
+    expect(units).toBeDefined();
+    expect(units instanceof Set).toBe(false);
+    expect(Object.isFrozen(units)).toBe(true);
+    expect(units?.has('conv:chat-1')).toBe(true);
+    expect(units?.has('item:item-2')).toBe(true);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+    // Repeated iteration works cleanly.
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    // Type-level check: secureUnits is a read-only interface, not a ReadonlySet backed by a Set.
+    type ScopeUnits = NonNullable<ReadScope['secureUnits']>;
+    type AssertFalse<T extends false> = T;
+    const _notReadonlySet: AssertFalse<ScopeUnits extends ReadonlySet<string> ? true : false> =
+      false;
+    const _noAddMethod: AssertFalse<'add' extends keyof ScopeUnits ? true : false> = false;
+    expect(_notReadonlySet).toBe(false);
+    expect(_noAddMethod).toBe(false);
+
     // Copying: mutating the caller's set after minting must not affect the minted scope.
     inputSet.add('item:sneaky');
-    expect(unitScoped.secureUnits?.has('item:sneaky')).toBe(false);
+    expect(units?.has('item:sneaky')).toBe(false);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    // Tamper resistance: Set.prototype.add.call and cast-and-add cannot widen the minted scope.
+    expect(() => Set.prototype.add.call(units, 'item:tampered-proto')).toThrow();
+    expect(units?.has('item:tampered-proto')).toBe(false);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    expect(() => (units as unknown as Set<string>).add('item:tampered-cast')).toThrow();
+    expect(units?.has('item:tampered-cast')).toBe(false);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    expect(() => Set.prototype.delete.call(units, 'conv:chat-1')).toThrow();
+    expect(() => Set.prototype.clear.call(units)).toThrow();
+    expect(units?.has('conv:chat-1')).toBe(true);
+    expect(units?.size).toBe(2);
+    expect(units ? [...units] : []).toEqual(['conv:chat-1', 'item:item-2']);
+
+    // A minted scope's secureUnits view can itself be passed to createElevatedReadScope.
+    const copiedFromView = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'a24-units-copy',
+      reason: 'copy from ReadonlySecureUnits view',
+      secureUnits: units,
+    });
+    expect(copiedFromView.secureUnits?.size).toBe(2);
+    expect(copiedFromView.secureUnits ? [...copiedFromView.secureUnits] : []).toEqual([
+      'conv:chat-1',
+      'item:item-2',
+    ]);
 
     // Empty set is allowed.
     const emptyScoped = createElevatedReadScope({
@@ -1239,6 +1294,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       secureUnits: new Set<string>(),
     });
     expect(emptyScoped.secureUnits?.size).toBe(0);
+    expect(emptyScoped.secureUnits ? [...emptyScoped.secureUnits] : null).toEqual([]);
     expect(isMintedReadScope(emptyScoped)).toBe(true);
 
     // Non-Secure maxLevel with secureUnits throws.
@@ -1281,9 +1337,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
       expect(() => assertMintedReadScope(forged)).toThrow('Unminted');
     }
 
-    // Scoped method extraction from contracts/store.ts finds all 15 ReadScope methods.
+    // Scoped method extraction from contracts/store.ts finds all 16 ReadScope methods.
     const scopedMethods = extractScopedStoreMethods();
-    expect(scopedMethods).toHaveLength(15);
+    expect(scopedMethods).toHaveLength(16);
     expect(scopedMethods).toContain('getItem');
     expect(scopedMethods).toContain('listItems');
     expect(scopedMethods).toContain('searchFts');
