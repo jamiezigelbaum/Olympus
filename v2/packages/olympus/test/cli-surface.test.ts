@@ -14,7 +14,9 @@ import { resolveInstall, surfaceTokenPath } from '../src/install-defaults.ts';
 import { ENGINE_DOWN_MESSAGE } from '../src/surfaces/mcp/client.ts';
 import {
   CLI_SECURE_NOTICE,
+  CliSetupError,
   createCliSurfaceClient,
+  formatSetupErrorPlain,
   runCli,
   runCliSetup,
   type CliSetupProvisioner,
@@ -378,7 +380,7 @@ describe('L5b command line (`olympus`)', () => {
     });
   });
 
-  test('setup repeat run changes nothing and unreachable or rejected auth leaves no token behind', async () => {
+  test('setup repeat run changes nothing, failed auth leaves created paths for retry, and unreachable engine stops before issuing a token', async () => {
     await withTempDir('olympus-cli-setup-idempotent-', async (dir) => {
       const tokens: Record<string, FakeTokenInfo> = {};
       const engine = await startFakeEngine({ tokens });
@@ -387,47 +389,55 @@ describe('L5b command line (`olympus`)', () => {
         const servicePath = join(dir, 'service', 'engine');
         const flags = ['--data-dir', dataDir, '--port', String(engine.port)];
         let issuedCount = 0;
-        let registerToken = false;
+        let lastToken = '';
         const provisioner: CliSetupProvisioner = {
           homeDir: dir,
           renderServiceFile: () => ({ path: servicePath, content: 'service-unit\n' }),
           startEngine: async () => {},
           issueCliToken: async () => {
             issuedCount += 1;
-            const tok = `oly_cli_tok_${issuedCount}`;
-            if (registerToken) {
-              tokens[tok] = { surface: 'cli' };
-            }
-            return { token: tok };
+            lastToken = `oly_cli_tok_${issuedCount}`;
+            return { token: lastToken };
           },
         };
 
-        // First attempt returns an unregistered token: status fails and setup cleans up the token file.
+        // First attempt returns an unregistered token: status fails, setup leaves created paths in place and reports them.
         const rejected = await runCli(['setup', ...flags], { setupProvisioner: provisioner });
         expect(rejected.exitCode).toBe(1);
         const tokenPath = surfaceTokenPath(dataDir, 'cli');
-        await expect(readFile(tokenPath, 'utf8')).rejects.toThrow();
+        expect(await readFile(servicePath, 'utf8')).toBe('service-unit\n');
+        expect(await readFile(tokenPath, 'utf8')).toBe(`${lastToken}\n`);
+        expect(rejected.stderr).toContain(servicePath);
+        expect(rejected.stderr).toContain(tokenPath);
+        expect(rejected.stderr).toMatch(/left in place/i);
+        expect(rejected.stderr).toMatch(/second run/i);
 
-        // Retry with valid token succeeds, then a second run leaves service and token untouched.
-        registerToken = true;
-        const first = await runCli(['setup', ...flags, '--json'], {
-          setupProvisioner: provisioner,
-        });
-        expect(first.exitCode).toBe(0);
-        expect((JSON.parse(first.stdout) as { token_created: boolean }).token_created).toBe(true);
+        // Once the cause is cleared, a second run succeeds without changing what the first run made.
         const serviceStatBefore = await stat(servicePath);
         const tokenBefore = await readFile(tokenPath, 'utf8');
+        tokens[lastToken] = { surface: 'cli' };
+        const retried = await runCli(['setup', ...flags, '--json'], {
+          setupProvisioner: provisioner,
+        });
+        expect(retried.exitCode).toBe(0);
+        expect((JSON.parse(retried.stdout) as { token_created: boolean }).token_created).toBe(
+          false,
+        );
+        expect(issuedCount).toBe(1);
+        expect((await stat(servicePath)).mtimeMs).toBe(serviceStatBefore.mtimeMs);
+        expect(await readFile(tokenPath, 'utf8')).toBe(tokenBefore);
 
+        // Repeat run changes nothing.
         const second = await runCli(['setup', ...flags, '--json'], {
           setupProvisioner: provisioner,
         });
         expect(second.exitCode).toBe(0);
         expect((JSON.parse(second.stdout) as { token_created: boolean }).token_created).toBe(false);
-        expect(issuedCount).toBe(2);
+        expect(issuedCount).toBe(1);
         expect((await stat(servicePath)).mtimeMs).toBe(serviceStatBefore.mtimeMs);
         expect(await readFile(tokenPath, 'utf8')).toBe(tokenBefore);
 
-        // Unreachable engine fails before issuing a token.
+        // Unreachable engine fails before creating new data dir or issuing a token.
         const closedPort = await pickFreePort();
         const unreachable = await runCli(
           ['setup', '--data-dir', join(dir, 'down-data'), '--port', String(closedPort)],
@@ -435,10 +445,55 @@ describe('L5b command line (`olympus`)', () => {
         );
         expect(unreachable.exitCode).toBe(1);
         expect(unreachable.stderr.trim()).toBe(ENGINE_DOWN_MESSAGE);
-        expect(issuedCount).toBe(2);
+        expect(issuedCount).toBe(1);
       } finally {
         await engine.close();
       }
+    });
+  });
+
+  test('setup failure reports closed created shape in --json and names incomplete files', async () => {
+    await withTempDir('olympus-cli-setup-json-err-', async (dir) => {
+      const dataDir = join(dir, 'data');
+      const serviceDir = join(dir, 'service');
+      const servicePath = join(serviceDir, 'engine');
+      const provisioner: CliSetupProvisioner = {
+        homeDir: dir,
+        renderServiceFile: () => ({ path: servicePath, content: 'service-unit\n' }),
+        startEngine: async () => {
+          throw new Error('Synthetic start failure');
+        },
+        issueCliToken: async () => ({ token: 'oly_unused' }),
+      };
+
+      const res = await runCli(['setup', '--data-dir', dataDir, '--port', '41234', '--json'], {
+        setupProvisioner: provisioner,
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toBe('');
+      const parsed = JSON.parse(res.stdout) as {
+        ok: boolean;
+        error: string;
+        created: Array<{ path: string; kind: string; complete: boolean }>;
+      };
+      expect(parsed).toEqual({
+        ok: false,
+        error: 'Synthetic start failure',
+        created: [
+          { path: serviceDir, kind: 'directory', complete: true },
+          { path: servicePath, kind: 'file', complete: true },
+        ],
+      });
+
+      const incompleteErr = new CliSetupError('disk full', [
+        { path: serviceDir, kind: 'directory', complete: true },
+        { path: servicePath, kind: 'file', complete: false },
+      ]);
+      const formatted = formatSetupErrorPlain(incompleteErr);
+      expect(formatted).toContain(`${servicePath} (incomplete)`);
+      expect(formatted).toMatch(/left in place/i);
+      expect(formatted).toMatch(/remove incomplete/i);
+      expect(formatted).toMatch(/second run/i);
     });
   });
 

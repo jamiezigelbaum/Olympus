@@ -45,10 +45,16 @@ import {
   formatListPlain,
   formatReadPlain,
   formatSearchPlain,
+  formatSetupErrorPlain,
   formatSetupPlain,
   formatStatusPlain,
 } from './format.ts';
-import { DEFAULT_SETUP_PROVISIONER, runCliSetup, type CliSetupProvisioner } from './setup.ts';
+import {
+  CliSetupError,
+  DEFAULT_SETUP_PROVISIONER,
+  runCliSetup,
+  type CliSetupProvisioner,
+} from './setup.ts';
 
 export function createCliSurfaceClient(
   options: Omit<EngineSurfaceClientOptions, 'surfaceKind'> = {},
@@ -230,6 +236,15 @@ export async function runCli(
         return { exitCode: 2, stdout: '', stderr: `Unknown command: ${p.command}\n${USAGE}` };
     }
   } catch (err) {
+    if (err instanceof CliSetupError) {
+      return asJson
+        ? {
+            exitCode: 1,
+            stdout: formatJson({ ok: false, error: err.message, created: err.created }),
+            stderr: '',
+          }
+        : { exitCode: 1, stdout: '', stderr: formatSetupErrorPlain(err) };
+    }
     const msg =
       err instanceof EngineUnavailableError
         ? ENGINE_DOWN_MESSAGE

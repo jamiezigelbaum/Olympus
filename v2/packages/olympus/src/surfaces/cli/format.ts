@@ -10,7 +10,7 @@ import {
   type SearchResult,
 } from '@olympus/memory-core';
 import type { ManageResult, StatusResponse } from '../../engine/api-types.ts';
-import type { CliSetupResult } from './setup.ts';
+import type { CliSetupError, CliSetupResult } from './setup.ts';
 
 export const CLI_SECURE_NOTICE =
   'Secure, needs your approval. Approval from the command line arrives with the dashboard.';
@@ -128,6 +128,24 @@ export function formatSetupPlain(res: CliSetupResult): string {
     `Dashboard: ${res.dashboard_url}`,
     '',
   ].join('\n');
+}
+
+export function formatSetupErrorPlain(err: CliSetupError): string {
+  const lines: string[] = [err.message];
+  if (err.created.length > 0) {
+    lines.push('Created during this run:');
+    for (const entry of err.created) {
+      lines.push(`  ${entry.path}${entry.complete ? '' : ' (incomplete)'}`);
+    }
+    lines.push('These were left in place, and a second run goes on from them.');
+    const incomplete = err.created.filter((entry) => !entry.complete);
+    if (incomplete.length > 0) {
+      lines.push(
+        `Remove incomplete file(s) before the second run: ${incomplete.map((entry) => entry.path).join(', ')}`,
+      );
+    }
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 export function formatStatusPlain(res: StatusResponse): string {

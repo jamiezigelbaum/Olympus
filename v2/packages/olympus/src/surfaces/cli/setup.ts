@@ -1,15 +1,14 @@
 // Milestone 1 `olympus setup`: install engine service, start and wait for engine,
 // issue CLI token, verify bearer auth, and print dashboard URL (Plan 11.8, 11.11, R17, R27).
+// Setup removes nothing and replaces nothing: every target is made by exclusive create,
+// written, synced, and closed through its handle; a failure stops and reports what was created.
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import {
   access,
   constants as fsConstants,
-  link,
   mkdir,
   open,
   stat,
-  unlink,
   type FileHandle,
 } from 'node:fs/promises';
 import { basename, delimiter, dirname, join } from 'node:path';
@@ -35,6 +34,26 @@ export const DEFAULT_SETUP_PROVISIONER: CliSetupProvisioner | undefined = undefi
 export interface CliSetupServiceSpec {
   readonly path: string;
   readonly content: string;
+}
+
+export interface CliSetupCreatedEntry {
+  readonly path: string;
+  readonly kind: 'file' | 'directory';
+  readonly complete: boolean;
+}
+
+export class CliSetupError extends Error {
+  readonly created: readonly CliSetupCreatedEntry[];
+
+  constructor(
+    message: string,
+    created: readonly CliSetupCreatedEntry[],
+    options?: { readonly cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = 'CliSetupError';
+    this.created = created;
+  }
 }
 
 export interface CliSetupProvisioner {
@@ -88,8 +107,22 @@ export interface CliSetupResult {
   readonly dashboard_url: string;
 }
 
+interface MutableCreatedEntry {
+  readonly path: string;
+  readonly kind: 'file' | 'directory';
+  complete: boolean;
+}
+
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function freezeCreated(entries: readonly MutableCreatedEntry[]): readonly CliSetupCreatedEntry[] {
+  return Object.freeze(
+    entries.map((entry) =>
+      Object.freeze({ path: entry.path, kind: entry.kind, complete: entry.complete }),
+    ),
+  );
 }
 
 function targetExistsError(targetPath: string): Error {
@@ -112,77 +145,97 @@ async function readExistingTarget(targetPath: string): Promise<Buffer | null> {
     throw targetExistsError(targetPath);
   }
   try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw targetExistsError(targetPath);
+    }
     return await handle.readFile();
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Refusing to replace existing entry at ')) {
+      throw err;
+    }
     throw targetExistsError(targetPath);
   } finally {
     await handle.close();
   }
 }
 
+async function ensureDir(dir: string, created: MutableCreatedEntry[]): Promise<void> {
+  const parent = dirname(dir);
+  if (parent === dir) {
+    return;
+  }
+  try {
+    await mkdir(dir);
+    created.push({ path: dir, kind: 'directory', complete: true });
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code === 'EEXIST') {
+      return;
+    }
+    if (code === 'ENOENT') {
+      await ensureDir(parent, created);
+      try {
+        await mkdir(dir);
+        created.push({ path: dir, kind: 'directory', complete: true });
+      } catch (retryErr) {
+        if ((retryErr as { code?: unknown } | null)?.code === 'EEXIST') {
+          return;
+        }
+        throw retryErr;
+      }
+      return;
+    }
+    throw err;
+  }
+}
+
 async function createSetupFile(
   targetPath: string,
   content: string,
-  createdFiles: string[],
+  created: MutableCreatedEntry[],
   mode?: number,
 ): Promise<void> {
-  const dir = dirname(targetPath);
-  await mkdir(dir, { recursive: true });
-  const tempPath = join(dir, `.${basename(targetPath)}.tmp-${randomUUID()}`);
-  let tempCreated = false;
-  let handle: FileHandle | null = null;
-  let primaryErr: unknown;
-  let failed = false;
-
+  await ensureDir(dirname(targetPath), created);
+  let handle: FileHandle;
   try {
-    handle = await open(tempPath, 'wx', mode);
-    tempCreated = true;
+    handle = await open(targetPath, 'wx', mode);
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === 'EEXIST') {
+      throw targetExistsError(targetPath);
+    }
+    throw err;
+  }
+
+  const entry: MutableCreatedEntry = { path: targetPath, kind: 'file', complete: false };
+  created.push(entry);
+  let writeErr: unknown;
+  let writeFailed = false;
+  try {
     await handle.writeFile(content, 'utf8');
     if (mode !== undefined) {
       await handle.chmod(mode);
     }
-    await handle.close();
-    handle = null;
-    try {
-      await link(tempPath, targetPath);
-    } catch (err) {
-      if ((err as { code?: unknown } | null)?.code === 'EEXIST') {
-        throw targetExistsError(targetPath);
-      }
-      throw err;
-    }
-    createdFiles.push(targetPath);
+    await handle.sync();
+    entry.complete = true;
   } catch (err) {
-    failed = true;
-    primaryErr = err;
+    writeFailed = true;
+    writeErr = err;
   }
 
-  const cleanupErrors: string[] = [];
-  if (handle !== null) {
-    try {
-      await handle.close();
-    } catch (closeErr) {
-      cleanupErrors.push(`close ${tempPath}: ${errorMessage(closeErr)}`);
+  try {
+    await handle.close();
+  } catch (closeErr) {
+    entry.complete = false;
+    if (!writeFailed) {
+      throw closeErr;
     }
+    throw new Error(`${errorMessage(writeErr)} (close failed: ${errorMessage(closeErr)})`, {
+      cause: writeErr,
+    });
   }
-  if (tempCreated) {
-    try {
-      await unlink(tempPath);
-    } catch (unlinkErr) {
-      cleanupErrors.push(`unlink ${tempPath}: ${errorMessage(unlinkErr)}`);
-    }
-  }
-
-  if (failed) {
-    if (cleanupErrors.length > 0) {
-      throw new Error(`${errorMessage(primaryErr)} (cleanup failed: ${cleanupErrors.join('; ')})`, {
-        cause: primaryErr,
-      });
-    }
-    throw primaryErr;
-  }
-  if (cleanupErrors.length > 0) {
-    throw new Error(`Failed to remove temporary setup file: ${cleanupErrors.join('; ')}`);
+  if (writeFailed) {
+    throw writeErr;
   }
 }
 
@@ -209,56 +262,59 @@ export async function resolveProgramOnPath(
 }
 
 export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetupResult> {
-  const provisioner = options.provisioner;
-  if (!provisioner) {
-    throw new Error(SETUP_NO_INSTALLER_MESSAGE);
-  }
-
-  const install = resolveSurfaceInstall(
-    { dataDir: options.dataDir, port: options.port },
-    options.installFacts,
-  );
-  const dataDir = install.dataDir;
-  const host = options.host ?? install.host;
-  const port = install.port;
-  const homeDir = options.homeDir ?? options.installFacts?.home ?? provisioner.homeDir;
-  if (!homeDir) {
-    throw new Error('setup requires homeDir to be provided');
-  }
-  rejectLegacyOlympusDir(dataDir, homeDir);
-
-  const rawPlatform = options.platform ?? provisioner.platform ?? options.installFacts?.platform;
-  if (rawPlatform !== undefined && rawPlatform !== 'darwin' && rawPlatform !== 'linux') {
-    throw new Error(`Unsupported platform: ${rawPlatform}`);
-  }
-  if (rawPlatform === undefined && !provisioner.startEngine) {
-    throw new Error(
-      'setup requires platform ("darwin" or "linux") when startEngine is not provided',
-    );
-  }
-  const platform: 'darwin' | 'linux' = rawPlatform ?? 'linux';
-
-  // 1. Render service file, verify OS service manager, and check both targets before writing.
-  const spec = await provisioner.renderServiceFile({ platform, homeDir, dataDir, port });
-  const pathEnv = options.pathEnv ?? options.installFacts?.env.PATH;
-  const program = platform === 'darwin' ? 'launchctl' : 'systemctl';
-  const programPath = provisioner.startEngine ? null : await resolveProgramOnPath(program, pathEnv);
-
-  const tokenPath = surfaceTokenPath(dataDir, 'cli');
-  const existingService = await readExistingTarget(spec.path);
-  if (existingService !== null && !existingService.equals(Buffer.from(spec.content, 'utf8'))) {
-    throw targetExistsError(spec.path);
-  }
-  const existingTokenBuf = await readExistingTarget(tokenPath);
-  const existingToken = existingTokenBuf !== null ? existingTokenBuf.toString('utf8').trim() : null;
-  if (existingTokenBuf !== null && existingToken === '') {
-    throw targetExistsError(tokenPath);
-  }
-
-  const createdFiles: string[] = [];
+  const created: MutableCreatedEntry[] = [];
   try {
+    const provisioner = options.provisioner;
+    if (!provisioner) {
+      throw new Error(SETUP_NO_INSTALLER_MESSAGE);
+    }
+
+    const install = resolveSurfaceInstall(
+      { dataDir: options.dataDir, port: options.port },
+      options.installFacts,
+    );
+    const dataDir = install.dataDir;
+    const host = options.host ?? install.host;
+    const port = install.port;
+    const homeDir = options.homeDir ?? options.installFacts?.home ?? provisioner.homeDir;
+    if (!homeDir) {
+      throw new Error('setup requires homeDir to be provided');
+    }
+    rejectLegacyOlympusDir(dataDir, homeDir);
+
+    const rawPlatform = options.platform ?? provisioner.platform ?? options.installFacts?.platform;
+    if (rawPlatform !== undefined && rawPlatform !== 'darwin' && rawPlatform !== 'linux') {
+      throw new Error(`Unsupported platform: ${rawPlatform}`);
+    }
+    if (rawPlatform === undefined && !provisioner.startEngine) {
+      throw new Error(
+        'setup requires platform ("darwin" or "linux") when startEngine is not provided',
+      );
+    }
+    const platform: 'darwin' | 'linux' = rawPlatform ?? 'linux';
+
+    // 1. Render service file, verify OS service manager, and check both targets before writing.
+    const spec = await provisioner.renderServiceFile({ platform, homeDir, dataDir, port });
+    const pathEnv = options.pathEnv ?? options.installFacts?.env.PATH;
+    const program = platform === 'darwin' ? 'launchctl' : 'systemctl';
+    const programPath = provisioner.startEngine
+      ? null
+      : await resolveProgramOnPath(program, pathEnv);
+
+    const tokenPath = surfaceTokenPath(dataDir, 'cli');
+    const existingService = await readExistingTarget(spec.path);
+    if (existingService !== null && !existingService.equals(Buffer.from(spec.content, 'utf8'))) {
+      throw targetExistsError(spec.path);
+    }
+    const existingTokenBuf = await readExistingTarget(tokenPath);
+    const existingToken =
+      existingTokenBuf !== null ? existingTokenBuf.toString('utf8').trim() : null;
+    if (existingTokenBuf !== null && existingToken === '') {
+      throw targetExistsError(tokenPath);
+    }
+
     if (existingService === null) {
-      await createSetupFile(spec.path, spec.content, createdFiles);
+      await createSetupFile(spec.path, spec.content, created);
     }
 
     // 2. Start the engine service and verify it answers before issuing a token.
@@ -295,7 +351,7 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
       if (!trimmed) {
         throw new Error('Engine token issuer returned an empty CLI bearer token');
       }
-      await createSetupFile(tokenPath, `${trimmed}\n`, createdFiles, TOKEN_FILE_MODE);
+      await createSetupFile(tokenPath, `${trimmed}\n`, created, TOKEN_FILE_MODE);
       tokenCreated = true;
     }
 
@@ -317,20 +373,6 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
       dashboard_url: dashboardUrl,
     };
   } catch (err) {
-    const cleanupErrors: string[] = [];
-    for (let i = createdFiles.length - 1; i >= 0; i -= 1) {
-      const createdPath = createdFiles[i]!;
-      try {
-        await unlink(createdPath);
-      } catch (unlinkErr) {
-        cleanupErrors.push(`unlink ${createdPath}: ${errorMessage(unlinkErr)}`);
-      }
-    }
-    if (cleanupErrors.length > 0) {
-      throw new Error(`${errorMessage(err)} (cleanup failed: ${cleanupErrors.join('; ')})`, {
-        cause: err,
-      });
-    }
-    throw err;
+    throw new CliSetupError(errorMessage(err), freezeCreated(created), { cause: err });
   }
 }
