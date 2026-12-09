@@ -10,6 +10,7 @@ import {
 import {
   EngineApiError,
   type Gate,
+  type GateCaller,
   type GateEngineDeps,
   type ManageExecutor,
   type OwnerRuleWriter,
@@ -99,51 +100,50 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
   const responseDeps = { policy, limits, dashboardBaseUrl, audit, caps, approvals, nowMs };
   const handlers = createGateHandlers({ ...responseDeps, verbs, importRoot, findExecutor });
 
+  const inTurn = <R>(caller: GateCaller, fn: (asker: Asker) => Promise<R>): Promise<R> => {
+    audit.expireDeliveries(nowMs());
+    const asker = whoAsks(caller, standingGrants);
+    return caps.withLive(asker, nowMs, () => fn(asker));
+  };
+
   const gate: Gate = {
-    async list(caller, rawInput) {
-      audit.expireDeliveries(nowMs());
-      const asker = whoAsks(caller, standingGrants);
-      if (asker.permissions.browse === 'none') return emptyList(rawInput);
-      const { scope: _, ...input } = rawInput as typeof rawInput & { scope?: unknown };
-      return verbs.list(
-        browseScope(asker, asker.permissions.browse, 'secure-model agent list'),
-        input,
-      );
-    },
-
-    async search(caller, rawInput) {
-      audit.expireDeliveries(nowMs());
-      const asker = whoAsks(caller, standingGrants);
-      if (asker.permissions.browse === 'none') return emptySearch();
-      const { scope: _, ...input } = rawInput as typeof rawInput & { scope?: unknown };
-      const out = await verbs.search(
-        browseScope(asker, asker.permissions.browse, 'secure-model agent search'),
-        input,
-      );
-      return out.status === 'done' ? { status: 'done', ...normalizeSearchDelivery(out) } : out;
-    },
-
-    async read(caller, rawInput) {
-      audit.expireDeliveries(nowMs());
-      return handlers.read(whoAsks(caller, standingGrants), rawInput);
-    },
-
-    async answer(caller, rawInput) {
-      audit.expireDeliveries(nowMs());
-      const asker = whoAsks(caller, standingGrants);
-      const input = sanitizeAnswerInput(rawInput);
-      const { callerId, permissions } = asker;
-      if (permissions.read === 'none') return emptyAnswer();
-      if (permissions.read === 'private') {
-        const res = await verbs.answer(mintCallerScope(callerId, LEVEL_PRIVATE), input);
-        if (res.status !== 'done') return res;
-        const jobPrompt = handlers.maybeCreateJobGrant(
-          asker,
-          res.coverage.omitted_secure_count ?? 0,
+    list: (caller, rawInput) =>
+      inTurn(caller, async (asker) => {
+        if (asker.permissions.browse === 'none') return emptyList(rawInput);
+        const { scope: _, ...input } = rawInput as typeof rawInput & { scope?: unknown };
+        return verbs.list(
+          browseScope(asker, asker.permissions.browse, 'secure-model agent list'),
+          input,
         );
-        return jobPrompt ? { ...res, approval_required: jobPrompt } : res;
-      }
-      const runAnswer = async () => {
+      }),
+
+    search: (caller, rawInput) =>
+      inTurn(caller, async (asker) => {
+        if (asker.permissions.browse === 'none') return emptySearch();
+        const { scope: _, ...input } = rawInput as typeof rawInput & { scope?: unknown };
+        const out = await verbs.search(
+          browseScope(asker, asker.permissions.browse, 'secure-model agent search'),
+          input,
+        );
+        return out.status === 'done' ? { status: 'done', ...normalizeSearchDelivery(out) } : out;
+      }),
+
+    read: (caller, rawInput) => inTurn(caller, (asker) => handlers.read(asker, rawInput)),
+
+    answer: (caller, rawInput) =>
+      inTurn(caller, async (asker) => {
+        const input = sanitizeAnswerInput(rawInput);
+        const { callerId, permissions } = asker;
+        if (permissions.read === 'none') return emptyAnswer();
+        if (permissions.read === 'private') {
+          const res = await verbs.answer(mintCallerScope(callerId, LEVEL_PRIVATE), input);
+          if (res.status !== 'done') return res;
+          const jobPrompt = handlers.maybeCreateJobGrant(
+            asker,
+            res.coverage.omitted_secure_count ?? 0,
+          );
+          return jobPrompt ? { ...res, approval_required: jobPrompt } : res;
+        }
         const outcome = await verbs.answer(
           mintCallerScope(callerId, LEVEL_SECURE, 'owner answer synthesis'),
           input,
@@ -158,16 +158,10 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
               handlers.needsInteractiveApproval(asker),
             )
           : outcome;
-      };
-      return permissions.readCapped
-        ? caps.withLive('answer', asker, nowMs, runAnswer)
-        : runAnswer();
-    },
+      }),
 
-    async manage(caller, operation, callId) {
-      audit.expireDeliveries(nowMs());
-      return handlers.manage(whoAsks(caller, standingGrants), operation, callId);
-    },
+    manage: (caller, operation, callId) =>
+      inTurn(caller, (asker) => handlers.manage(asker, operation, callId)),
 
     checkApproval: (caller, request: ApprovalCheckRequest): Promise<ApprovalPromptRef | null> =>
       handlers.checkApproval(whoAsks(caller, standingGrants), request),
@@ -222,13 +216,13 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
     status(): GateStatus {
       const now = nowMs();
       const d = audit.counts(now);
-      const c = caps.bucketCounts(now);
+      const turnBuckets = caps.count(now);
       return {
         approval_index_entries: approvals.count(now),
         pending_deliveries: d.pending,
         failed_deliveries: d.failed,
-        raw_turn_buckets: c.raw,
-        answer_turn_buckets: c.answer,
+        raw_turn_buckets: turnBuckets,
+        answer_turn_buckets: turnBuckets,
       };
     },
   };

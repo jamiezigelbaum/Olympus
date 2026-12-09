@@ -318,12 +318,10 @@ export function createGateHandlers(deps: GateHandlerDeps) {
           skipMarker: true,
         });
       }
-      return caps.withLive('raw', asker, nowMs, async () =>
-        executeScopedRead(
-          asker,
-          input,
-          (await planInteractiveRead(asker, input, 'execute')) as ScopedReadPlan,
-        ),
+      return executeScopedRead(
+        asker,
+        input,
+        (await planInteractiveRead(asker, input, 'execute')) as ScopedReadPlan,
       );
     },
     manage: (asker: Asker, operation: ManageOperation, callId?: string) =>
