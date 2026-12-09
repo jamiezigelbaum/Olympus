@@ -16,13 +16,13 @@ import type {
   Limits,
   ListInput,
   ListResult,
+  OwnerRuleChange,
   ReadInput,
   ReadScope,
   SearchInput,
   SearchResult,
   SurfaceTokenRecord,
   TurnFacts,
-  UpsertOwnerRuleInput,
   VerbOutcome,
   Verbs,
 } from '@olympus/memory-core';
@@ -41,29 +41,12 @@ import type {
   StatusSpendingEntry,
 } from './engine/api-types.ts';
 
-/** Set or replace an owner rule (including a single-item rule with `target_kind: 'item'`). */
-export interface SetOwnerRuleChange {
-  readonly kind: 'set_rule';
-  readonly rule: UpsertOwnerRuleInput;
-  readonly summary?: string;
-}
-
-/** Delete an existing owner rule by id (e.g. returning a grouping to "Judge each item"). */
-export interface DeleteOwnerRuleChange {
-  readonly kind: 'delete_rule';
-  readonly rule_id: string;
-  readonly summary?: string;
-}
-
-/** Undo a previously recorded owner-rule change (by id, or the latest undoable change when omitted). */
-export interface UndoOwnerRuleChange {
-  readonly kind: 'undo';
-  readonly change_id?: string;
-  readonly summary?: string;
-}
-
-/** Discriminated union of owner-rule mutations accepted by `OwnerRuleWriter.apply`. */
-export type OwnerRuleChange = SetOwnerRuleChange | DeleteOwnerRuleChange | UndoOwnerRuleChange;
+export type {
+  DeleteOwnerRuleChange,
+  OwnerRuleChange,
+  SetOwnerRuleChange,
+  UndoOwnerRuleChange,
+} from '@olympus/memory-core';
 
 export interface OwnerRuleAppliedResult {
   readonly status: 'applied';
