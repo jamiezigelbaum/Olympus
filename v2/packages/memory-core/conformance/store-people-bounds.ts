@@ -55,6 +55,13 @@ export function registerStorePeopleBoundsConformance(helpers: StoreCoreHelpers):
         const owner = await store.ensureOwnerPerson();
         expect(owner.id).toBe(made.id);
         expect((await store.ensureOwnerPerson()).id).toBe(made.id);
+
+        // A second owner cannot be made by a direct write: refused, and one owner stands.
+        await expect(
+          store.upsertPerson({ display_name: 'Tamsin Reye', is_owner: true }),
+        ).rejects.toThrow();
+        expect(await store.findPeopleByQuery('Tamsin', 5)).toHaveLength(0);
+        expect((await store.ensureOwnerPerson()).id).toBe(made.id);
       } finally {
         await store.close();
       }
