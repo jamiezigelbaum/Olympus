@@ -25,15 +25,29 @@ export function buildExactTextUrl(
   return `${base}/items/${encodeURIComponent(item.item_id)}/exact?start=${item.start_char}&end=${item.end_char}`;
 }
 
-export function formatWithheldSearchNotice(
-  hit: Pick<SearchHit, 'secure' | 'snippet'>,
-): string | null {
-  return hit.secure && hit.snippet === null ? WITHHELD_SECURE_NOTICE : null;
+export interface WithheldSearchHit extends SearchHit {
+  readonly content_withheld?: boolean;
+  readonly notice?: string;
 }
 
+export function formatWithheldSearchNotice(
+  hit: Pick<SearchHit, 'secure' | 'snippet'> & { readonly content_withheld?: boolean },
+): string | null {
+  const withheld =
+    typeof hit.content_withheld === 'boolean'
+      ? hit.content_withheld
+      : hit.secure && hit.snippet === null;
+  return withheld ? WITHHELD_SECURE_NOTICE : null;
+}
+
+/**
+ * Attaches the live approval notice for Store-flagged `content_withheld` search hits.
+ * Performs no post-retrieval content stripping (the Store already enforces scope in SQL).
+ */
 export function normalizeSearchDelivery(result: SearchResult): SearchResult {
-  const hits = result.hits.map((hit) =>
-    hit.secure && hit.snippet === null && hit.heading !== null ? { ...hit, heading: null } : hit,
-  );
+  const hits: WithheldSearchHit[] = result.hits.map((hit) => {
+    const notice = formatWithheldSearchNotice(hit);
+    return notice ? { ...hit, notice } : hit;
+  });
   return { ...result, hits };
 }

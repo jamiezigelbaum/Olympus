@@ -132,6 +132,29 @@ export function buildCallerContext(caller: GateCaller): CallerContext {
 }
 
 /**
+ * Single positive owner-turn predicate shared by content release and approval decisions.
+ * Rejects revoked tokens, missing turns (except unlocked dashboard), groups/channels,
+ * background/scheduled sessions, empty session ids, and unvouched tokens.
+ */
+export function isOwnerTurn(caller: GateCaller, context: CallerContext): boolean {
+  if (caller.token.revoked_at !== null) {
+    return false;
+  }
+  if (caller.turn === null) {
+    return caller.token.surface === 'dashboard' && caller.unlock.unlocked;
+  }
+  const rawKind = caller.turn.session_kind as string;
+  if (rawKind === 'dashboard') {
+    return caller.token.surface === 'dashboard' && caller.unlock.unlocked;
+  }
+  return (
+    context.sender_is_owner &&
+    context.session_id.trim().length > 0 &&
+    OWNER_INTERACTIVE_KINDS.has(rawKind)
+  );
+}
+
+/**
  * Classifies a caller according to M0 test 3 and Jamie's privacy rule:
  * - Other people, groups, channels, revoked tokens, or unvouched turns -> `other_person` (nothing).
  * - Owner interactive turns (or unlocked dashboard) -> `owner_turn`.
@@ -143,30 +166,20 @@ export function classifyCaller(
   grants: StandingJobGrantStore,
 ): { readonly context: CallerContext; readonly classification: TurnClassification } {
   const context = buildCallerContext(caller);
-  if (caller.token.revoked_at !== null) {
-    return { context, classification: 'other_person' };
+  if (isOwnerTurn(caller, context)) {
+    return { context, classification: 'owner_turn' };
   }
-  if (caller.turn === null) {
-    const isDashboardOwner = caller.token.surface === 'dashboard' && caller.unlock.unlocked;
-    return { context, classification: isDashboardOwner ? 'owner_turn' : 'other_person' };
+  if (caller.token.revoked_at !== null || caller.turn === null) {
+    return { context, classification: 'other_person' };
   }
 
   const rawKind = caller.turn.session_kind as string;
-  if (OTHER_PERSON_KINDS.has(rawKind)) {
+  if (
+    OTHER_PERSON_KINDS.has(rawKind) ||
+    !context.sender_is_owner ||
+    context.session_id.trim().length === 0
+  ) {
     return { context, classification: 'other_person' };
-  }
-  if (!context.sender_is_owner) {
-    return { context, classification: 'other_person' };
-  }
-  if (rawKind === 'dashboard') {
-    const ok = caller.token.surface === 'dashboard' && caller.unlock.unlocked;
-    return { context, classification: ok ? 'owner_turn' : 'other_person' };
-  }
-  if (context.session_id.trim().length === 0) {
-    return { context, classification: 'other_person' };
-  }
-  if (OWNER_INTERACTIVE_KINDS.has(rawKind)) {
-    return { context, classification: 'owner_turn' };
   }
   if (JOB_SESSION_KINDS.has(rawKind)) {
     if (context.is_secure_model_agent) {
@@ -215,10 +228,8 @@ export function assertCanDecideApproval(
     }
     return;
   }
-  if (!caller.token.may_vouch_owner_turn) {
-    throw new EngineApiError('forbidden', 'Token may not vouch for owner approvals.');
-  }
-  if (caller.turn !== null && caller.turn.sender_is_owner !== true) {
-    throw new EngineApiError('forbidden', 'Only the owner may decide approvals.');
+  const context = buildCallerContext(caller);
+  if (caller.turn === null || !isOwnerTurn(caller, context)) {
+    throw new EngineApiError('forbidden', 'Only a host-vouched owner turn may decide approvals.');
   }
 }

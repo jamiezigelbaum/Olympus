@@ -339,11 +339,11 @@ export function createOwnerRuleEngine(params: {
         'owner_rule',
         change as unknown as Record<string, unknown>,
       );
-      const approved = approvals.findApprovedUnconsumed(callerKey, requestHash, now);
+      const claimed = approvals.claimApproved(callerKey, requestHash, now);
       const step = await runRuleChange(
         change,
         actorForCaller(caller),
-        approved ? 'given' : 'none',
+        claimed ? 'given' : 'none',
         change.kind,
       );
       if (step.status === 'needs_tap') {
@@ -360,7 +360,6 @@ export function createOwnerRuleEngine(params: {
       }
       if (step.status === 'not_found') return { status: 'refused', reason: step.summary };
       if (step.status === 'applied') {
-        if (approved) approvals.consumeApproved(approved.approval_id);
         return {
           status: 'applied',
           affected_item_count: step.affected,

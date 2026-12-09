@@ -23,6 +23,8 @@ export {
   getOwnerTapSpec,
   OWNER_TAP_OPS,
   resolveImportArchivePath,
+  resolveRequiredTapFromTable,
+  type GateTapRequirement,
   type OwnerTapOpSpec,
 } from './ops.ts';
 export { createOwnerRuleEngine, type OwnerRuleEngine } from './rules.ts';
@@ -33,6 +35,7 @@ export {
   classifyCaller,
   createStandingJobGrantStore,
   isFreshDashboardTouch,
+  isOwnerTurn,
   type StandingJobGrantStore,
   type TurnClassification,
 } from './turn.ts';

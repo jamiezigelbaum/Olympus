@@ -2,6 +2,7 @@
 
 import {
   LEVEL_PRIVATE,
+  LEVEL_SECURE,
   type AnswerInput,
   type AnswerResult,
   type CallerContext,
@@ -33,46 +34,142 @@ export interface SecureUnitsResult {
   readonly titles: readonly string[];
 }
 
-export async function collectSecureUnits(params: {
-  readonly probe: ReadResult;
+/**
+ * Inspects which Secure units a read request would touch using metadata only.
+ * Never calls `verbs.read` and never retains or returns item text (Amendment 13 rule 2).
+ */
+export async function inspectSecureReadMetadata(params: {
   readonly input: ReadInput;
   readonly callerId: string;
+  readonly limits: Limits;
+  readonly verbs: Verbs;
   readonly store?: Store;
 }): Promise<SecureUnitsResult> {
-  const { probe, input, callerId, store } = params;
+  const { input, callerId, limits, verbs, store } = params;
   const unitByItemId = new Map<string, string>();
   const unitSet = new Set<string>();
   const titles: string[] = [];
-  const secureIds = Array.from(
-    new Set([
-      ...probe.items.filter((i) => i.secure).map((i) => i.item_id),
-      ...(probe.messages ?? []).filter((m) => m.secure).map((m) => m.item_id),
-    ]),
-  );
-  const convById = new Map<string, string>();
-  if (store && secureIds.length > 0) {
-    const rows = await store.getItems(mintCallerScope(callerId, LEVEL_PRIVATE), secureIds);
+  const privateScope = mintCallerScope(callerId, LEVEL_PRIVATE);
+  const fallbackConv = input.conversation_id ?? input.filter?.conversation_id ?? null;
+
+  const recordUnit = (itemId: string, convId: string | null, title: string | null): void => {
+    const resolvedConv = convId ?? fallbackConv;
+    const unitKey = resolvedConv ? `conv:${resolvedConv}` : `item:${itemId}`;
+    unitByItemId.set(itemId, unitKey);
+    unitSet.add(unitKey);
+    if (title) titles.push(title);
+  };
+
+  if (store) {
+    let rows: readonly {
+      readonly id: string;
+      readonly tier: number;
+      readonly conversation_id: string | null;
+      readonly title: string | null;
+    }[] = [];
+    if (input.item_ids && input.item_ids.length > 0) {
+      rows = await store.getItems(privateScope, input.item_ids);
+    } else if (input.span) {
+      const single = await store.getItem(privateScope, input.span.item_id);
+      rows = single ? [single] : [];
+    } else if (input.conversation_id) {
+      rows = await store.getConversationWindow(
+        privateScope,
+        input.conversation_id,
+        input.last_n ?? limits.READ_DEFAULT_WINDOW_MESSAGES,
+      );
+    } else if (input.filter) {
+      const listed = await store.listItems(privateScope, {
+        filter: input.filter,
+        limit: input.last_n ?? limits.READ_DEFAULT_WINDOW_MESSAGES,
+      });
+      rows = listed.items;
+    }
     for (const row of rows) {
-      if (row.conversation_id) convById.set(row.id, row.conversation_id);
+      if (row.tier >= LEVEL_SECURE) {
+        recordUnit(row.id, row.conversation_id, row.title);
+      }
+    }
+    return { unitByItemId, units: Array.from(unitSet), titles };
+  }
+
+  const listQuery = input.conversation_id
+    ? {
+        kind: 'items' as const,
+        conversation_id: input.conversation_id,
+        limit: input.last_n ?? limits.READ_DEFAULT_WINDOW_MESSAGES,
+      }
+    : input.filter
+      ? {
+          kind: 'items' as const,
+          ...input.filter,
+          limit: input.last_n ?? limits.READ_DEFAULT_WINDOW_MESSAGES,
+        }
+      : { kind: 'items' as const, limit: limits.LIST_MAX_LIMIT };
+  const listed = await verbs.list(privateScope, listQuery);
+  if (listed.status !== 'done' || !listed.items) {
+    return { unitByItemId, units: [], titles };
+  }
+  const wantedIds =
+    input.item_ids && input.item_ids.length > 0
+      ? new Set(input.item_ids)
+      : input.span
+        ? new Set([input.span.item_id])
+        : null;
+  for (const card of listed.items) {
+    if (wantedIds && !wantedIds.has(card.item_id)) continue;
+    if (card.secure) {
+      recordUnit(card.item_id, card.conversation_id, card.title);
     }
   }
-  const fallbackConv = input.conversation_id ?? input.filter?.conversation_id ?? null;
-  for (const item of probe.items) {
-    if (!item.secure) continue;
-    const convId = convById.get(item.item_id) ?? fallbackConv;
-    const unitKey = convId ? `conv:${convId}` : `item:${item.item_id}`;
-    unitByItemId.set(item.item_id, unitKey);
-    unitSet.add(unitKey);
-    if (item.title) titles.push(item.title);
-  }
-  for (const msg of probe.messages ?? []) {
-    if (!msg.secure) continue;
-    const convId = convById.get(msg.item_id) ?? fallbackConv;
-    const unitKey = convId ? `conv:${convId}` : `item:${msg.item_id}`;
-    unitByItemId.set(msg.item_id, unitKey);
-    unitSet.add(unitKey);
-  }
   return { unitByItemId, units: Array.from(unitSet), titles };
+}
+
+/**
+ * Ensures a Secure read returns only items/messages whose units were reserved by the gate.
+ */
+export function restrictReadToAllowedUnits(params: {
+  readonly result: ReadResult;
+  readonly unitByItemId: ReadonlyMap<string, string>;
+  readonly allowedUnits: ReadonlySet<string>;
+  readonly fallbackConv: string | null;
+}): ReadResult {
+  const { result, unitByItemId, allowedUnits, fallbackConv } = params;
+  let extraOmitted = 0;
+  const isAllowed = (itemId: string): boolean => {
+    const unitKey =
+      unitByItemId.get(itemId) ?? (fallbackConv ? `conv:${fallbackConv}` : `item:${itemId}`);
+    return allowedUnits.has(unitKey);
+  };
+  const items = result.items.map((item) => {
+    if (!item.secure || item.text === null || isAllowed(item.item_id)) return item;
+    extraOmitted += 1;
+    return {
+      ...item,
+      text: null,
+      end_char: item.start_char,
+      total_chars: 0,
+      omitted_reason: 'secure_withheld' as const,
+    };
+  });
+  const messages = result.messages?.map((msg) => {
+    if (!msg.secure || msg.text === null || isAllowed(msg.item_id)) return msg;
+    extraOmitted += 1;
+    return {
+      ...msg,
+      text: null,
+      formatted_line: null,
+      omitted_reason: 'secure_withheld' as const,
+    };
+  });
+  if (extraOmitted === 0) return result;
+  return {
+    ...result,
+    items,
+    messages,
+    omitted_secure_count: result.omitted_secure_count + extraOmitted,
+    denied_reason: result.denied_reason ?? FOURTH_ITEM_REFUSAL,
+  };
 }
 
 export async function executePartialRead(params: {
@@ -257,8 +354,8 @@ export async function finalizeSecureAnswer(params: {
   if (requiresApprovalMode && effectiveLen > limits.PRIVATE_MODEL_ANSWER_FLOW_CHARS) {
     const callerKey = callerBindingKey(context);
     const requestHash = hashGateRequest('answer', input);
-    const approved = approvals.findApprovedUnconsumed(callerKey, requestHash, now);
-    if (!approved) {
+    const claimed = approvals.claimApproved(callerKey, requestHash, now);
+    if (!claimed) {
       const pending = approvals.getOrCreatePending({
         callerKey,
         callerLabel: caller.token.label,
@@ -278,7 +375,6 @@ export async function finalizeSecureAnswer(params: {
         approval_required: approvals.toPromptRef(pending),
       };
     }
-    approvals.consumeApproved(approved.approval_id);
   }
   caps.commitAnswerChars(context, effectiveLen, now);
   await recordAudit(effectiveLen);

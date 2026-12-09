@@ -7,7 +7,6 @@ import {
   type CallerContext,
   type Limits,
   type ReadInput,
-  type ReadResult,
   type Store,
   type VerbOutcome,
   type Verbs,
@@ -20,12 +19,12 @@ import {
   type TapProof,
 } from '../contracts.ts';
 import { FOURTH_ITEM_REFUSAL } from '../delivery/index.ts';
-import type { ManageOperation, ManageResult } from '../engine/api-types.ts';
+import type { ApprovalKind, ManageOperation, ManageResult } from '../engine/api-types.ts';
 import { callerBindingKey, hashGateRequest, type ApprovalStore } from './approvals.ts';
 import type { TurnCapTracker } from './caps.ts';
 import { attachResolvedLabels, resolveManageTargets } from './manage-names.ts';
-import { resolveImportArchivePath } from './ops.ts';
-import { collectSecureUnits } from './read-helpers.ts';
+import { resolveImportArchivePath, resolveRequiredTapFromTable } from './ops.ts';
+import { inspectSecureReadMetadata } from './read-helpers.ts';
 import { mintCallerScope } from './scope.ts';
 import {
   classifyCaller,
@@ -48,20 +47,16 @@ export type GateDecision =
       readonly kind: 'flow_private';
       readonly context: CallerContext;
       readonly classification: TurnClassification;
-      readonly probe?: ReadResult;
     }
-  | { readonly kind: 'running'; readonly outcome: VerbOutcome<ReadResult> }
   | {
       readonly kind: 'refuse_cap';
       readonly context: CallerContext;
-      readonly probe: ReadResult;
       readonly reason: string;
     }
   | {
       readonly kind: 'needs_approval';
       readonly context: CallerContext;
       readonly prompt: ApprovalPromptRef;
-      readonly probe?: ReadResult;
       readonly action?: ManageOperation['action'];
       readonly summary?: string;
     }
@@ -72,11 +67,9 @@ export type GateDecision =
       readonly skipCaps: boolean;
       readonly skipMarker: boolean;
       readonly requiresApprovalMode: boolean;
-      readonly probe?: ReadResult;
       readonly unitByItemId?: ReadonlyMap<string, string>;
       readonly allowedUnits?: ReadonlySet<string>;
       readonly blockedUnits?: ReadonlySet<string>;
-      readonly approvedId?: string;
     }
   | { readonly kind: 'ambiguous'; readonly result: ManageResult }
   | { readonly kind: 'settled'; readonly outcome: VerbOutcome<ManageResult> };
@@ -169,57 +162,48 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
     }
 
     const callerId = callerIdLabel(context);
-    const probeOutcome = await verbs.read(mintCallerScope(callerId, LEVEL_PRIVATE), input);
-    if (probeOutcome.status !== 'done') {
-      return mode === 'check'
-        ? { kind: 'no_tap_needed' }
-        : { kind: 'running', outcome: probeOutcome };
-    }
-    const { unitByItemId, units, titles } = await collectSecureUnits({
-      probe: probeOutcome,
+    const { unitByItemId, units, titles } = await inspectSecureReadMetadata({
       input,
       callerId,
+      limits: deps.limits,
+      verbs,
       store,
     });
     if (units.length === 0) {
       return mode === 'check'
         ? { kind: 'no_tap_needed' }
-        : { kind: 'flow_private', context, classification, probe: probeOutcome };
+        : { kind: 'flow_private', context, classification };
     }
 
-    const budget = caps.inspectReadUnits(context, units, now);
-    if (budget.allowedUnits.size === 0) {
-      return {
-        kind: 'refuse_cap',
-        context,
-        probe: probeOutcome,
-        reason: FOURTH_ITEM_REFUSAL,
-      };
+    const previewBudget = caps.inspectReadUnits(context, units, now);
+    if (previewBudget.allowedUnits.size === 0) {
+      return mode === 'check'
+        ? { kind: 'refused' }
+        : { kind: 'refuse_cap', context, reason: FOURTH_ITEM_REFUSAL };
     }
 
-    let approvedId: string | undefined;
-    if (requiresApprovalMode) {
-      const approved = approvals.findApprovedUnconsumed(callerKey, requestHash, now);
-      if (!approved) {
-        const label =
-          titles.length > 0 ? titles.join(', ') : `${budget.allowedUnits.size} Secure item(s)`;
-        const pending = approvals.getOrCreatePending({
-          callerKey,
-          callerLabel: caller.token.label,
-          requestHash,
-          kind: 'send_secure',
-          summary: `Send Secure content (${label}) to private model`,
-          metadata: { item_count: budget.allowedUnits.size },
-          nowMs: now,
-        });
-        return {
-          kind: 'needs_approval',
-          context,
-          probe: probeOutcome,
-          prompt: approvals.toPromptRef(pending),
-        };
-      }
-      approvedId = approved.approval_id;
+    if (
+      requiresApprovalMode &&
+      (mode === 'check' || !approvals.claimApproved(callerKey, requestHash, now))
+    ) {
+      const label =
+        titles.length > 0 ? titles.join(', ') : `${previewBudget.allowedUnits.size} Secure item(s)`;
+      const pending = approvals.getOrCreatePending({
+        callerKey,
+        callerLabel: caller.token.label,
+        requestHash,
+        kind: 'send_secure',
+        summary: `Send Secure content (${label}) to private model`,
+        metadata: { item_count: previewBudget.allowedUnits.size },
+        nowMs: now,
+      });
+      return { kind: 'needs_approval', context, prompt: approvals.toPromptRef(pending) };
+    }
+
+    // Reserve eligible raw Secure units atomically before any Secure text is fetched.
+    const reserved = caps.reserveReadUnits(context, units, now);
+    if (reserved.allowedUnits.size === 0) {
+      return { kind: 'refuse_cap', context, reason: FOURTH_ITEM_REFUSAL };
     }
 
     return {
@@ -229,11 +213,9 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
       skipCaps: false,
       skipMarker: false,
       requiresApprovalMode,
-      probe: probeOutcome,
       unitByItemId,
-      allowedUnits: budget.allowedUnits,
-      blockedUnits: budget.blockedUnits,
-      approvedId,
+      allowedUnits: reserved.allowedUnits,
+      blockedUnits: reserved.blockedUnits,
     };
   };
 
@@ -275,18 +257,14 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
     const callerKey = callerBindingKey(context);
     const requestHash = hashGateRequest('manage', operation);
     const freshTouch = isFreshDashboardTouch(caller);
-    const approved = freshTouch
-      ? null
-      : approvals.findApprovedUnconsumed(callerKey, requestHash, now);
+    const tableTap = resolveRequiredTapFromTable(operation, deps.limits);
 
-    if (mode === 'check' && (freshTouch || approved !== null)) {
-      return { kind: 'no_tap_needed' };
-    }
-    const tap: TapProof =
-      mode === 'check' ? 'check' : freshTouch || approved !== null ? 'given' : 'none';
-    const execRes = await executor.execute(operation, context, tap, callId);
-    if (execRes.status === 'needs_tap') {
-      const metadata: Record<string, unknown> = { ...(execRes.metadata ?? {}) };
+    const holdTap = (req: {
+      readonly kind: ApprovalKind;
+      readonly summary: string;
+      readonly metadata?: Readonly<Record<string, unknown>>;
+    }): GateDecision => {
+      const metadata: Record<string, unknown> = { ...(req.metadata ?? {}) };
       if (
         operation.action === 'setup' &&
         operation.op === 'set_policy' &&
@@ -295,16 +273,14 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
       ) {
         metadata['policy_prompt'] = operation.policy_prompt;
       }
-      const missingLabels = resolved.resolvedLabels.filter((l) => !execRes.summary.includes(l));
+      const missingLabels = resolved.resolvedLabels.filter((l) => !req.summary.includes(l));
       const summary =
-        missingLabels.length > 0
-          ? `${execRes.summary} (${missingLabels.join(', ')})`
-          : execRes.summary;
+        missingLabels.length > 0 ? `${req.summary} (${missingLabels.join(', ')})` : req.summary;
       const pending = approvals.getOrCreatePending({
         callerKey,
         callerLabel: caller.token.label,
         requestHash,
-        kind: execRes.kind,
+        kind: req.kind,
         summary,
         metadata,
         nowMs: now,
@@ -316,8 +292,23 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
         summary,
         prompt: approvals.toPromptRef(pending),
       };
+    };
+
+    if (mode === 'check') {
+      if (freshTouch || approvals.findApprovedUnconsumed(callerKey, requestHash, now) !== null) {
+        return { kind: 'no_tap_needed' };
+      }
+      if (tableTap) return holdTap(tableTap);
+      const checkRes = await executor.execute(operation, context, 'check', callId);
+      return checkRes.status === 'needs_tap' ? holdTap(checkRes) : { kind: 'no_tap_needed' };
     }
-    if (mode === 'execute' && approved !== null) approvals.consumeApproved(approved.approval_id);
+
+    const claimed = freshTouch ? null : approvals.claimApproved(callerKey, requestHash, now);
+    const tapGiven = freshTouch || claimed !== null;
+    if (tableTap && !tapGiven) return holdTap(tableTap);
+    const tap: TapProof = tapGiven ? 'given' : 'none';
+    const execRes = await executor.execute(operation, context, tap, callId);
+    if (execRes.status === 'needs_tap') return holdTap(execRes);
     if (execRes.status === 'no_tap_needed') return { kind: 'no_tap_needed' };
     const outcome =
       execRes.outcome.status === 'done'

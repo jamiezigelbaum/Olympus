@@ -137,7 +137,8 @@ export interface ApprovalStore {
     requestHash: string,
     nowMs: number,
   ): ApprovalRecord | null;
-  consumeApproved(approvalId: string): void;
+  /** Atomically locates and consumes one unconsumed approved record for an executing call. */
+  claimApproved(callerKey: string, requestHash: string, nowMs: number): ApprovalRecord | null;
   list(nowMs: number): readonly ApprovalRecord[];
   get(approvalId: string, nowMs: number): ApprovalRecord | null;
   decide(
@@ -225,11 +226,20 @@ export function createApprovalStore(params: {
       return null;
     },
 
-    consumeApproved(approvalId) {
-      const rec = records.get(approvalId);
-      if (rec) {
-        rec.consumed = true;
+    claimApproved(callerKey, requestHash, nowMs) {
+      for (const rec of records.values()) {
+        refreshExpiry(rec, nowMs);
+        if (
+          rec.caller_key === callerKey &&
+          rec.request_hash === requestHash &&
+          rec.status === 'approved' &&
+          !rec.consumed
+        ) {
+          rec.consumed = true;
+          return toPublicRecord(rec);
+        }
       }
+      return null;
     },
 
     list(nowMs) {

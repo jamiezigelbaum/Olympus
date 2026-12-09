@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   DirectSendHandoff,
   DirectSendPart,
+  FormattedMessage,
   Limits,
   ReadItemPayload,
   ReadResult,
@@ -26,24 +27,25 @@ function formatPartHeader(unit: DeliverableUnit, index: number, total: number): 
   return `${unit.title} | ${unit.sender} | ${unit.dateIso} | part ${index} of ${total}`;
 }
 
-function findBoundarySplit(text: string, maxChars: number): number {
+function findParagraphOrMessageBoundary(text: string, maxChars: number): number | null {
   if (text.length <= maxChars) return text.length;
   const win = text.slice(0, maxChars);
-  for (const sep of ['\r\n\r\n', '\n\n', '\n', ' ']) {
+  for (const sep of ['\r\n\r\n', '\n\n', '\n']) {
     const pos = win.lastIndexOf(sep);
     if (pos > 0) return pos + sep.length;
   }
-  return maxChars;
+  return null;
 }
 
-function splitExactText(unit: DeliverableUnit, maxPartChars: number): readonly string[] {
+function splitExactText(unit: DeliverableUnit, maxPartChars: number): readonly string[] | null {
   const overhead = formatPartHeader(unit, maxPartChars, maxPartChars).length + '\n\n'.length;
   const maxBody = Math.max(1, maxPartChars - overhead);
   if (unit.text.length <= maxBody) return [unit.text];
   const slices: string[] = [];
   for (let offset = 0; offset < unit.text.length; ) {
     const remaining = unit.text.slice(offset);
-    const step = findBoundarySplit(remaining, maxBody);
+    const step = findParagraphOrMessageBoundary(remaining, maxBody);
+    if (step === null) return null;
     slices.push(remaining.slice(0, step));
     offset += step;
   }
@@ -55,6 +57,7 @@ function sanitizeFilename(title: string): string {
   return `${cleaned.length > 0 ? cleaned : 'olympus-text'}.txt`;
 }
 
+/** Collects raw text units identically from either `items` or `messages` (never `formatted_line`). */
 function collectDeliverableUnits(result: ReadResult): readonly DeliverableUnit[] {
   const units: DeliverableUnit[] = [];
   for (const item of result.items) {
@@ -67,19 +70,13 @@ function collectDeliverableUnits(result: ReadResult): readonly DeliverableUnit[]
     });
   }
   if (units.length === 0 && result.messages && result.messages.length > 0) {
-    const lines = result.messages
-      .filter((m) => m.text !== null)
-      .map(
-        (m) =>
-          m.formatted_line ??
-          `${formatDateIso(m.timestamp_ms)} ${m.sender.display_name}: ${m.text}`,
-      );
-    if (lines.length > 0) {
+    for (const msg of result.messages) {
+      if (msg.text === null) continue;
       units.push({
-        title: 'Conversation excerpt',
-        sender: 'Multiple senders',
-        dateIso: formatDateIso(result.messages[0]?.timestamp_ms ?? null),
-        text: lines.join('\n'),
+        title: msg.item_id,
+        sender: msg.sender.display_name,
+        dateIso: formatDateIso(msg.timestamp_ms),
+        text: msg.text,
       });
     }
   }
@@ -97,16 +94,23 @@ export function buildDirectSendHandoff(params: {
 
   const slices: { readonly unit: DeliverableUnit; readonly slice: string }[] = [];
   let totalChars = 0;
+  let mustAttach = false;
   for (const unit of units) {
     totalChars += unit.text.length;
-    for (const slice of splitExactText(unit, params.limits.DIRECT_SEND_PART_MAX_CHARS)) {
+    if (mustAttach) continue;
+    const unitSlices = splitExactText(unit, params.limits.DIRECT_SEND_PART_MAX_CHARS);
+    if (unitSlices === null) {
+      mustAttach = true;
+      continue;
+    }
+    for (const slice of unitSlices) {
       slices.push({ unit, slice });
     }
   }
 
   const deliveryId = params.deliveryId ?? `dlv_${randomUUID()}`;
   const totalParts = slices.length;
-  if (totalParts > params.limits.DIRECT_SEND_MAX_INLINE_PARTS) {
+  if (mustAttach || totalParts > params.limits.DIRECT_SEND_MAX_INLINE_PARTS) {
     return {
       delivery_id: deliveryId,
       owner_target: params.ownerTarget,
@@ -135,30 +139,110 @@ export function buildDirectSendHandoff(params: {
   };
 }
 
+interface DeliveredMessage extends FormattedMessage {
+  readonly verbatim?: boolean;
+  readonly total_chars?: number;
+  readonly exact_text_url?: string | null;
+}
+
+interface DeliveredReadResult extends EngineReadResult {
+  readonly verbatim_instruction?: string;
+}
+
+function formatVerbatimRaw(
+  entry: {
+    readonly item_id: string;
+    readonly text: string | null;
+    readonly start_char: number;
+    readonly end_char: number;
+    readonly omitted_reason?: string;
+    readonly exact_text_url?: string | null;
+  },
+  limits: Limits,
+  baseUrl: string,
+): {
+  readonly text: string | null;
+  readonly totalChars: number;
+  readonly truncated: boolean;
+  readonly exactUrl: string | null;
+} {
+  const exactUrl =
+    entry.omitted_reason === 'names_only'
+      ? null
+      : (entry.exact_text_url ??
+        buildExactTextUrl(baseUrl, {
+          item_id: entry.item_id,
+          start_char: entry.start_char,
+          end_char: entry.end_char,
+        }));
+  if (entry.text === null) {
+    return { text: null, totalChars: 0, truncated: false, exactUrl };
+  }
+  const totalChars = entry.text.length;
+  if (totalChars > limits.TOOL_RESULT_VERBATIM_MAX_CHARS) {
+    return { text: null, totalChars, truncated: true, exactUrl };
+  }
+  return { text: entry.text, totalChars, truncated: false, exactUrl };
+}
+
 function applyVerbatimItem(
   item: ReadItemPayload,
   limits: Limits,
   baseUrl: string,
 ): ReadItemPayload {
-  const exactUrl =
-    item.omitted_reason === 'names_only'
-      ? null
-      : (item.exact_text_url ?? buildExactTextUrl(baseUrl, item));
-  if (item.text === null) {
-    return { ...item, verbatim: true, exact_text_url: exactUrl };
-  }
-  const totalChars = item.text.length;
-  if (totalChars > limits.TOOL_RESULT_VERBATIM_MAX_CHARS) {
+  const formatted = formatVerbatimRaw(item, limits, baseUrl);
+  if (formatted.truncated) {
     return {
       ...item,
       verbatim: true,
       text: null,
-      total_chars: totalChars,
+      total_chars: formatted.totalChars,
       omitted_reason: 'truncated_to_link',
-      exact_text_url: exactUrl,
+      exact_text_url: formatted.exactUrl,
     };
   }
-  return { ...item, verbatim: true, total_chars: totalChars, exact_text_url: exactUrl };
+  return {
+    ...item,
+    verbatim: true,
+    text: formatted.text,
+    total_chars: item.text === null ? item.total_chars : formatted.totalChars,
+    exact_text_url: formatted.exactUrl,
+  };
+}
+
+function applyVerbatimMessage(
+  msg: FormattedMessage,
+  limits: Limits,
+  baseUrl: string,
+): DeliveredMessage {
+  const formatted = formatVerbatimRaw(
+    {
+      item_id: msg.item_id,
+      text: msg.text,
+      start_char: 0,
+      end_char: msg.text?.length ?? 0,
+      omitted_reason: msg.omitted_reason,
+    },
+    limits,
+    baseUrl,
+  );
+  if (formatted.truncated) {
+    return {
+      ...msg,
+      text: null,
+      formatted_line: null,
+      verbatim: true,
+      total_chars: formatted.totalChars,
+      exact_text_url: formatted.exactUrl,
+    };
+  }
+  return {
+    ...msg,
+    text: formatted.text,
+    verbatim: true,
+    total_chars: formatted.totalChars,
+    exact_text_url: formatted.exactUrl,
+  };
 }
 
 export interface ReadDeliveryOptions {
@@ -232,9 +316,19 @@ export function applyReadDelivery(options: ReadDeliveryOptions): ReadDeliveryOut
   const items = result.items.map((item) =>
     applyVerbatimItem(item, limits, options.dashboardBaseUrl),
   );
+  const messages = result.messages?.map((msg) =>
+    applyVerbatimMessage(msg, limits, options.dashboardBaseUrl),
+  );
+  const verbatimInstruction = sendToOwner ? VERBATIM_INSTRUCTION : undefined;
+  const deliveredResult: DeliveredReadResult = {
+    ...result,
+    items,
+    ...(messages !== undefined ? { messages } : {}),
+    ...(verbatimInstruction !== undefined ? { verbatim_instruction: verbatimInstruction } : {}),
+  };
   return {
-    result: { ...result, items },
+    result: deliveredResult,
     directSendChars: 0,
-    verbatimInstruction: sendToOwner ? VERBATIM_INSTRUCTION : undefined,
+    verbatimInstruction,
   };
 }

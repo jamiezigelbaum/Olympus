@@ -23,7 +23,12 @@ export interface TurnCapTracker {
     unitKeys: readonly string[],
     nowMs: number,
   ): ReadBudgetInspection;
-  commitReadUnits(caller: CallerContext, unitKeys: readonly string[], nowMs: number): void;
+  /** Atomically computes eligible units and reserves them before any Secure read executes. */
+  reserveReadUnits(
+    caller: CallerContext,
+    unitKeys: readonly string[],
+    nowMs: number,
+  ): ReadBudgetInspection;
   getRemainingAnswerChars(caller: CallerContext, nowMs: number): number;
   commitAnswerChars(caller: CallerContext, chars: number, nowMs: number): void;
 }
@@ -101,18 +106,33 @@ export function createTurnCapTracker(limits: Limits): TurnCapTracker {
       return { allowedUnits, blockedUnits };
     },
 
-    commitReadUnits(caller, unitKeys, nowMs) {
+    reserveReadUnits(caller, unitKeys, nowMs) {
       const bucket = resolveTurnBucket(caller);
       const active = activeRawUnits(bucket, nowMs);
-      const seen = new Set(active.map((entry) => entry.unitKey));
+      const alreadyReleased = new Set(active.map((entry) => entry.unitKey));
+      const allowedUnits = new Set<string>();
+      const blockedUnits = new Set<string>();
+      const maxUnits = limits.PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN;
       const updated = [...active];
+
+      const plannedNew = new Set<string>();
       for (const unit of unitKeys) {
-        if (!seen.has(unit)) {
-          seen.add(unit);
+        if (alreadyReleased.has(unit) || plannedNew.has(unit)) {
+          allowedUnits.add(unit);
+          continue;
+        }
+        if (alreadyReleased.size + plannedNew.size < maxUnits) {
+          plannedNew.add(unit);
+          allowedUnits.add(unit);
           updated.push({ unitKey: unit, ts: nowMs });
+        } else {
+          blockedUnits.add(unit);
         }
       }
-      rawUnitsByBucket.set(bucket.key, updated);
+      if (plannedNew.size > 0) {
+        rawUnitsByBucket.set(bucket.key, updated);
+      }
+      return { allowedUnits, blockedUnits };
     },
 
     getRemainingAnswerChars(caller, nowMs) {

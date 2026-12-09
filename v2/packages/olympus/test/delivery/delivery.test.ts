@@ -7,6 +7,7 @@ import {
   DEFAULT_LIMITS,
   type ReadItemPayload,
   type ReadResult,
+  type SearchHit,
 } from '../../../memory-core/src/index.ts';
 import {
   applyReadDelivery,
@@ -207,7 +208,7 @@ describe('delivery audit log and withheld search notice', () => {
     });
   });
 
-  test('formats withheld search hits as Secure, needs your approval and strips leaked headings', () => {
+  test('attaches live Secure, needs your approval notice for content_withheld hits without post-retrieval stripping', () => {
     const normalized = normalizeSearchDelivery({
       hits: [
         {
@@ -227,18 +228,19 @@ describe('delivery audit log and withheld search notice', () => {
           authored_at: null,
           saved_at: 1,
           canonical_url: null,
+          content_withheld: true,
           secure: true,
           snippet: null,
           span: { item_id: 'sec-1', start_char: 0, end_char: 10 },
-          heading: 'Confidential section heading',
+          heading: null,
           replies_to: [],
-        },
+        } as SearchHit,
       ],
       total_matching: 1,
       facets: { by_source: [], by_year: [], by_person: [], by_folder: [] },
       pool_capped: false,
     });
-    expect(normalized.hits[0]?.heading).toBeNull();
+    expect(JSON.stringify(normalized.hits[0])).toContain(WITHHELD_SECURE_NOTICE);
     expect(formatWithheldSearchNotice(normalized.hits[0]!)).toBe(WITHHELD_SECURE_NOTICE);
     expect(WITHHELD_SECURE_NOTICE).toBe('Secure, needs your approval');
   });

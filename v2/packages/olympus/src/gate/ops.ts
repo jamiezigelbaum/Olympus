@@ -2,7 +2,7 @@
 
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve } from 'node:path';
-import { LEVEL_PRIVATE, requiresOwnerTapToRaise } from '@olympus/memory-core';
+import { LEVEL_PRIVATE, requiresOwnerTapToRaise, type Limits } from '@olympus/memory-core';
 import { EngineApiError } from '../contracts.ts';
 import type { ApprovalKind, ManageAction, ManageOperation } from '../engine/api-types.ts';
 
@@ -13,6 +13,12 @@ export interface OwnerTapOpSpec {
   /** True when whether a tap is required depends on current stored state or requested values. */
   readonly conditional: boolean;
   readonly summary: string;
+}
+
+export interface GateTapRequirement {
+  readonly kind: ApprovalKind;
+  readonly summary: string;
+  readonly metadata: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -128,6 +134,84 @@ export function getOwnerTapSpec(operation: ManageOperation): OwnerTapOpSpec | nu
       }
       return spec;
     }
+  }
+  return null;
+}
+
+function buildOperationTapMetadata(operation: ManageOperation): Readonly<Record<string, unknown>> {
+  const out: Record<string, unknown> = { action: operation.action };
+  if ('op' in operation) out['op'] = operation.op;
+  if (operation.action === 'setup') {
+    if (operation.source !== undefined) out['source'] = operation.source;
+    if (operation.agent_name !== undefined) out['agent_name'] = operation.agent_name;
+    if (operation.bucket !== undefined) out['bucket'] = operation.bucket;
+    if (operation.new_daily_cap_microusd !== undefined) {
+      out['new_daily_cap_microusd'] = operation.new_daily_cap_microusd;
+    }
+    if (operation.limit_name !== undefined) out['limit_name'] = operation.limit_name;
+    if (operation.limit_value !== undefined) out['limit_value'] = operation.limit_value;
+    if (operation.policy_prompt !== undefined) out['policy_prompt'] = operation.policy_prompt;
+    if (operation.secure_send_mode !== undefined) {
+      out['secure_send_mode'] = operation.secure_send_mode;
+    }
+  } else if (operation.action === 'models') {
+    if (operation.job !== undefined) out['job'] = operation.job;
+    if (operation.model_short_names !== undefined) {
+      out['model_short_names'] = operation.model_short_names;
+    }
+  }
+  return out;
+}
+
+/**
+ * Evaluates `OWNER_TAP_OPS` for a management operation before any executor runs.
+ * Returns a tap requirement when the table alone determines a tap is needed (all unconditional
+ * ops plus request-decidable `set_policy` / `set_limit` raises); returns `null` when no tap
+ * is needed or when stored state must be checked by the domain executor.
+ */
+export function resolveRequiredTapFromTable(
+  operation: ManageOperation,
+  limits: Limits,
+): GateTapRequirement | null {
+  const spec = getOwnerTapSpec(operation);
+  if (!spec) return null;
+  if (!spec.conditional) {
+    return {
+      kind: spec.kind,
+      summary: spec.summary,
+      metadata: buildOperationTapMetadata(operation),
+    };
+  }
+  if (operation.action === 'setup' && operation.op === 'set_policy') {
+    if (operation.policy_prompt !== undefined) {
+      return {
+        kind: spec.kind,
+        summary: spec.summary,
+        metadata: buildOperationTapMetadata(operation),
+      };
+    }
+    if (operation.secure_send_mode === 'send_it') {
+      return {
+        kind: spec.kind,
+        summary: 'Switch Secure send mode to Send it',
+        metadata: buildOperationTapMetadata(operation),
+      };
+    }
+    return null;
+  }
+  if (operation.action === 'setup' && operation.op === 'set_limit') {
+    if (
+      operation.limit_name !== undefined &&
+      operation.limit_value !== undefined &&
+      operation.limit_value > limits[operation.limit_name]
+    ) {
+      return {
+        kind: spec.kind,
+        summary: `Raise ${operation.limit_name} to ${operation.limit_value}`,
+        metadata: buildOperationTapMetadata(operation),
+      };
+    }
+    return null;
   }
   return null;
 }

@@ -5,7 +5,6 @@ import {
   LEVEL_SECURE,
   type ApprovalDecisionChannel,
   type ApprovalPromptRef,
-  type ReadResult,
   type Store,
 } from '@olympus/memory-core';
 import {
@@ -45,7 +44,12 @@ import {
   emptyManageResult,
   emptySearchResult,
 } from './empty.ts';
-import { executePartialRead, finalizeReadDelivery, finalizeSecureAnswer } from './read-helpers.ts';
+import {
+  executePartialRead,
+  finalizeReadDelivery,
+  finalizeSecureAnswer,
+  restrictReadToAllowedUnits,
+} from './read-helpers.ts';
 import { createOwnerRuleEngine } from './rules.ts';
 import { mintCallerScope } from './scope.ts';
 import {
@@ -106,31 +110,38 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
     findExecutor,
   });
 
+  const listOrSearchScope = (
+    context: ReturnType<typeof classifyCaller>['context'],
+    classification: ReturnType<typeof classifyCaller>['classification'],
+    reason: string,
+  ) => {
+    const level =
+      context.is_secure_model_agent &&
+      (classification === 'owner_turn' || classification === 'owner_job')
+        ? LEVEL_SECURE
+        : LEVEL_PRIVATE;
+    return mintCallerScope(callerIdLabel(context), level, reason);
+  };
+
+  const readDeps = { policy, limits, dashboardBaseUrl, audit, nowMs };
+
   const gate: Gate = {
-    async list(caller, input) {
+    async list(caller, rawInput) {
       const { context, classification } = classifyCaller(caller, standingGrants);
-      if (classification === 'other_person') return emptyListResult(input);
-      const level =
-        context.is_secure_model_agent &&
-        (classification === 'owner_turn' || classification === 'owner_job')
-          ? LEVEL_SECURE
-          : LEVEL_PRIVATE;
+      if (classification === 'other_person') return emptyListResult(rawInput);
+      const { scope: _forged, ...input } = rawInput as typeof rawInput & { scope?: unknown };
       return verbs.list(
-        mintCallerScope(callerIdLabel(context), level, 'secure-model agent list'),
+        listOrSearchScope(context, classification, 'secure-model agent list'),
         input,
       );
     },
 
-    async search(caller, input) {
+    async search(caller, rawInput) {
       const { context, classification } = classifyCaller(caller, standingGrants);
       if (classification === 'other_person') return emptySearchResult();
-      const level =
-        context.is_secure_model_agent &&
-        (classification === 'owner_turn' || classification === 'owner_job')
-          ? LEVEL_SECURE
-          : LEVEL_PRIVATE;
+      const { scope: _forged, ...input } = rawInput as typeof rawInput & { scope?: unknown };
       const out = await verbs.search(
-        mintCallerScope(callerIdLabel(context), level, 'secure-model agent search'),
+        listOrSearchScope(context, classification, 'secure-model agent search'),
         input,
       );
       return out.status === 'done' ? { status: 'done', ...normalizeSearchDelivery(out) } : out;
@@ -150,46 +161,41 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
           denied_reason: decision.reason,
         };
       }
-      if (decision.kind === 'running') return decision.outcome;
       if (decision.kind === 'flow_private') {
-        const res =
-          decision.probe ??
-          (await verbs.read(
-            mintCallerScope(callerIdLabel(decision.context), LEVEL_PRIVATE),
-            input,
-          ));
-        if ('status' in res && res.status === 'running') return res;
-        const readRes = res as ReadResult;
+        const res = await verbs.read(
+          mintCallerScope(callerIdLabel(decision.context), LEVEL_PRIVATE),
+          input,
+        );
+        if (res.status !== 'done') return res;
         const jobPrompt = decisions.maybeCreateJobGrant(
           caller,
           decision.context,
-          readRes.omitted_secure_count,
+          res.omitted_secure_count,
         );
         return finalizeReadDelivery({
+          ...readDeps,
           context: decision.context,
           input,
-          result: jobPrompt ? { ...readRes, approval_required: jobPrompt } : readRes,
+          result: jobPrompt ? { ...res, approval_required: jobPrompt } : res,
           isOwnerTurn: decision.classification === 'owner_turn',
           secureIds: [],
           skipMarker: true,
-          policy,
-          limits,
-          dashboardBaseUrl,
-          audit,
-          nowMs,
         });
       }
       if (decision.kind === 'refuse_cap' || decision.kind === 'needs_approval') {
-        const probe = decision.probe!;
-        const base: ReadResult = {
-          items: input.send_to_owner ? [] : probe.items,
-          messages: input.send_to_owner ? undefined : probe.messages,
-          omitted_secure_count: probe.omitted_secure_count,
-          denied_reason: decision.kind === 'refuse_cap' ? decision.reason : undefined,
-          approval_required: decision.kind === 'needs_approval' ? decision.prompt : undefined,
-        };
+        const probeOutcome = await verbs.read(
+          mintCallerScope(callerIdLabel(decision.context), LEVEL_PRIVATE),
+          input,
+        );
+        if (probeOutcome.status !== 'done') return probeOutcome;
         const delivered = applyReadDelivery({
-          result: base,
+          result: {
+            items: input.send_to_owner ? [] : probeOutcome.items,
+            messages: input.send_to_owner ? undefined : probeOutcome.messages,
+            omitted_secure_count: probeOutcome.omitted_secure_count,
+            denied_reason: decision.kind === 'refuse_cap' ? decision.reason : undefined,
+            approval_required: decision.kind === 'needs_approval' ? decision.prompt : undefined,
+          },
           sendToOwner: false,
           supportsDirectSend: false,
           ownerDirectSendTarget: null,
@@ -203,52 +209,61 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
         return { status: 'done', items: [], omitted_secure_count: 0 };
       }
 
-      if (decision.approvedId) approvals.consumeApproved(decision.approvedId);
+      const callerId = callerIdLabel(decision.context);
       const secureScope = mintCallerScope(
-        callerIdLabel(decision.context),
+        callerId,
         LEVEL_SECURE,
         decision.context.is_secure_model_agent
           ? 'secure-model agent read'
           : 'owner-authorized secure read',
       );
-      const readOutcome =
+      let readOutcome: Awaited<ReturnType<typeof verbs.read>>;
+      if (
+        !decision.skipCaps &&
         decision.blockedUnits &&
         decision.blockedUnits.size > 0 &&
-        decision.probe &&
         decision.unitByItemId &&
         decision.allowedUnits
-          ? await executePartialRead({
-              verbs,
-              secureScope,
-              input,
-              probe: decision.probe,
-              unitByItemId: decision.unitByItemId,
-              allowedUnits: decision.allowedUnits,
-            })
-          : await verbs.read(secureScope, input);
+      ) {
+        const privateProbe = await verbs.read(mintCallerScope(callerId, LEVEL_PRIVATE), input);
+        if (privateProbe.status !== 'done') return privateProbe;
+        readOutcome = await executePartialRead({
+          verbs,
+          secureScope,
+          input,
+          probe: privateProbe,
+          unitByItemId: decision.unitByItemId,
+          allowedUnits: decision.allowedUnits,
+        });
+      } else {
+        readOutcome = await verbs.read(secureScope, input);
+      }
       if (readOutcome.status !== 'done') return readOutcome;
 
-      if (!decision.skipCaps && decision.allowedUnits && decision.allowedUnits.size > 0) {
-        caps.commitReadUnits(decision.context, Array.from(decision.allowedUnits), nowMs());
-      }
+      const boundedResult =
+        !decision.skipCaps && decision.unitByItemId && decision.allowedUnits
+          ? restrictReadToAllowedUnits({
+              result: readOutcome,
+              unitByItemId: decision.unitByItemId,
+              allowedUnits: decision.allowedUnits,
+              fallbackConv: input.conversation_id ?? input.filter?.conversation_id ?? null,
+            })
+          : readOutcome;
+
       const secureIds = [
-        ...readOutcome.items.filter((i) => i.secure && i.text !== null).map((i) => i.item_id),
-        ...(readOutcome.messages ?? [])
+        ...boundedResult.items.filter((i) => i.secure && i.text !== null).map((i) => i.item_id),
+        ...(boundedResult.messages ?? [])
           .filter((m) => m.secure && m.text !== null)
           .map((m) => m.item_id),
       ];
       return finalizeReadDelivery({
+        ...readDeps,
         context: decision.context,
         input,
-        result: readOutcome,
+        result: boundedResult,
         isOwnerTurn: decision.classification === 'owner_turn',
         secureIds,
         skipMarker: decision.skipMarker,
-        policy,
-        limits,
-        dashboardBaseUrl,
-        audit,
-        nowMs,
       });
     },
 
@@ -278,6 +293,7 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
       );
       if (outcome.status !== 'done' || !outcome.secure) return outcome;
       return finalizeSecureAnswer({
+        ...readDeps,
         caller,
         context,
         input,
@@ -285,12 +301,8 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
         skipCaps,
         skipMarker,
         requiresApprovalMode,
-        policy,
-        limits,
         caps,
         approvals,
-        audit,
-        nowMs,
       });
     },
 
