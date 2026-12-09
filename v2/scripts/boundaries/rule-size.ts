@@ -13,9 +13,9 @@ import {
 } from './types.ts';
 
 const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
-  // Working ceiling: measured 18,848 at lane L11's merge (9 Dec), rounded up to the next 500 as ruled
-  // (rulings-1227); final ceilings are Gate 1's, with Jamie.
-  'packages/memory-core': 19_000,
+  // Working ceiling (Amendment 61, 9 Dec 23:39Z): moved before lanes L10, L1 and L11's rounds merge,
+  // so no round stops on a number already ruled; final ceilings are Gate 1's, with Jamie.
+  'packages/memory-core': 21_500,
   // Working ceiling for Milestone 1, as for the core (Amendment 46 part 6c); final ceilings are
   // Gate 1's, with Jamie.
   'packages/olympus': 15_000,
@@ -26,7 +26,7 @@ const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/relay-bridge': 3_000,
   // Working ceiling: the measured size at L8's merge (lead 18:08Z); the final one comes from its
   // size review.
-  'tools/migrate-v1': 4_965,
+  'tools/migrate-v1': 4_783,
   // Working ceiling: the measured size of the grader and the made-up archive after the grader's
   // slimming round (Amendment 55; 6,359 at Amendment 50); final at Gate 1. A package with no src/
   // folder is counted by its non-test .ts files.

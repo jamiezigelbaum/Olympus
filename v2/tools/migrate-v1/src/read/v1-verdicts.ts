@@ -1,7 +1,3 @@
-// Paged conversation-key traversal and single-row SQL verdict folding for v1 sniffer sidecars.
-// Eighth step: every conversation key for an item is visited by bounded pages (Rule 8) and folded
-// into the item's most restrictive level; never sampled by MIN/MAX.
-
 import type { Level } from '@olympus/memory-core';
 import { V1_SNIFFER_VERDICT_MAP, V1_WINDOW_VERDICT_MAP, sqlLevelCaseExpr } from './v1-levels.ts';
 import { v1SubjectKey, type SnifferFact, type StoreCopy, type WindowFact } from './v1-records.ts';
@@ -30,7 +26,6 @@ export type SnifferHandle = {
 type VerdictAcc = {
   curMax: Level | null;
   curKnown: boolean;
-  hasCur: boolean;
   oldMax: Level | null;
 };
 
@@ -46,12 +41,12 @@ const WIN_SPEC: VerdictSpec = {
   allowNull: false,
 };
 
-const hasRows = (db: V1ReadOnlyDb, tbl: string, w = '') =>
+export const hasRows = (db: V1ReadOnlyDb, tbl: string, w = '') =>
   tableExists(db, tbl) && Boolean(db.get(`SELECT 1 FROM ${tbl}${w ? ` WHERE ${w}` : ''} LIMIT 1`));
-const maxLvl = (a: Level | null, b: number | null | undefined): Level | null =>
+export const maxLvl = (a: Level | null, b: number | null | undefined): Level | null =>
   b == null ? a : a === null || b > a ? (b as Level) : a;
 const ph = (n: number) => Array(n).fill('?').join(',');
-const newAcc = (): VerdictAcc => ({ curMax: null, curKnown: true, hasCur: false, oldMax: null });
+const newAcc = (): VerdictAcc => ({ curMax: null, curKnown: true, oldMax: null });
 
 export function openSnifferHandles(
   paths: readonly string[],
@@ -167,7 +162,6 @@ function queryVerdictOneRow(
 function foldVerdict(acc: VerdictAcc, f: WindowFact): void {
   if (f.curMax !== null) {
     acc.curMax = maxLvl(acc.curMax, f.curMax);
-    acc.hasCur = true;
     if (!f.curKnown) acc.curKnown = false;
   }
   acc.oldMax = maxLvl(acc.oldMax, f.oldMax);
@@ -219,6 +213,10 @@ export function queryPagedVerdicts(
       snifferFacts.push({ curMax: a.curMax, oldMax: a.oldMax });
   for (const a of wAcc)
     if (a && (a.curMax !== null || a.oldMax !== null))
-      windowFacts.push({ curMax: a.curMax, curKnown: a.hasCur && a.curKnown, oldMax: a.oldMax });
+      windowFacts.push({
+        curMax: a.curMax,
+        curKnown: a.curMax !== null && a.curKnown,
+        oldMax: a.oldMax,
+      });
   return { snifferFacts, windowFacts };
 }
