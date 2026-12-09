@@ -400,10 +400,6 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
       } finally {
         await chmod(dir, 0o700);
       }
-      // Failed startup must have released the folder hold.
-      const afterFailedStart = holdDataFolder(dir);
-      expect(afterFailedStart.released).toBe(false);
-      afterFailedStart.release();
     });
   });
 
@@ -470,25 +466,14 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
     });
   });
 
-  test('daemon.stop runs every step in order, releases folder hold last, and aggregates all errors', async () => {
+  test('daemon.stop runs every step in order and aggregates all errors', async () => {
     await withTempDir('olympus-l4-stop-order-', async (dir) => {
       const install = await allocateTestInstall(dir);
       const events: string[] = [];
-      const baseHold = createMemoryFolderHolder();
       const { deps } = createFakeEngineHarness({ dataDir: dir });
       const daemon = await startEngineDaemon({
         ...install,
-        holdDataFolder: (targetDir) => {
-          const hold = baseHold(targetDir);
-          return {
-            ...hold,
-            release() {
-              events.push('hold.release');
-              hold.release();
-              throw new Error('hold release fault');
-            },
-          };
-        },
+        holdDataFolder: createMemoryFolderHolder(),
         deps: {
           ...deps,
           async openStore(limits) {
@@ -530,22 +515,12 @@ describe('policy.json crash safety, daemon startup, service files, and doctor', 
         caught = err;
       }
 
-      expect(events).toEqual(['queue.start', 'queue.stop', 'store.close', 'hold.release']);
+      expect(events).toEqual(['queue.start', 'queue.stop', 'store.close']);
       expect(caught instanceof AggregateError).toBe(true);
       const messages = (caught as AggregateError).errors.map((e) =>
         e instanceof Error ? e.message : String(e),
       );
-      expect(messages).toEqual([
-        'queue start fault',
-        'queue stop fault',
-        'store close fault',
-        'hold release fault',
-      ]);
-
-      // Hold was released despite every step failing.
-      const reacquired = baseHold(dir);
-      expect(reacquired.released).toBe(false);
-      reacquired.release();
+      expect(messages).toEqual(['queue start fault', 'queue stop fault', 'store close fault']);
     });
   });
 });

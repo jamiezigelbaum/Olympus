@@ -17,7 +17,7 @@ import type {
   UnlockSessionResponse,
   UnlockStatusResponse,
 } from './api-types.ts';
-import type { EngineDataFolderHold, HoldDataFolder } from './deps.ts';
+import type { HoldDataFolder } from './deps.ts';
 import { writeFileAtomic } from './policy.ts';
 
 const ENTROPY_BYTES = 32; // number-ok: 256-bit challenge/session/link entropy
@@ -757,9 +757,8 @@ export async function resetEngineUnlock(
   if (typeof holdDataFolder !== 'function') {
     throw new Error('holdDataFolder is required to reset engine unlock state');
   }
-  let hold: EngineDataFolderHold;
   try {
-    hold = holdDataFolder(dataDir);
+    holdDataFolder(dataDir);
   } catch (err) {
     const rec = err as { code?: unknown; name?: unknown } | null;
     if (rec?.code === 'data_folder_locked' || rec?.name === 'DataFolderLockedError') {
@@ -770,27 +769,23 @@ export async function resetEngineUnlock(
     }
     throw err;
   }
+  const filePath = join(dataDir, 'unlock.json');
+  let prev: Partial<DiskState> | null = null;
   try {
-    const filePath = join(dataDir, 'unlock.json');
-    let prev: Partial<DiskState> | null = null;
-    try {
-      prev = JSON.parse(await readFile(filePath, 'utf8')) as Partial<DiskState>;
-    } catch (err) {
-      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
-        prev = null;
-      }
+    prev = JSON.parse(await readFile(filePath, 'utf8')) as Partial<DiskState>;
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
+      prev = null;
     }
-    try {
-      await unlink(filePath);
-    } catch (err) {
-      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
-    }
-    return {
-      cleared_passkeys: Array.isArray(prev?.passkeys) ? prev.passkeys.length : 0,
-      cleared_phrase: Boolean(prev?.phrase),
-      cleared_sessions: Array.isArray(prev?.sessions) ? prev.sessions.length : 0,
-    };
-  } finally {
-    hold.release();
   }
+  try {
+    await unlink(filePath);
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+  }
+  return {
+    cleared_passkeys: Array.isArray(prev?.passkeys) ? prev.passkeys.length : 0,
+    cleared_phrase: Boolean(prev?.phrase),
+    cleared_sessions: Array.isArray(prev?.sessions) ? prev.sessions.length : 0,
+  };
 }

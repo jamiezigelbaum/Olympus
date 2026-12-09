@@ -26,8 +26,6 @@ export interface EngineDataFolderHold {
   readonly dataDir: string;
   readonly canonicalDir: string;
   readonly lockPath: string;
-  readonly released: boolean;
-  release(): void;
 }
 
 export type HoldDataFolder = (dataDir: string) => EngineDataFolderHold;

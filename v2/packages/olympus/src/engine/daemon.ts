@@ -87,7 +87,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   }
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
-  const folderHold = config.holdDataFolder(dataDir);
+  config.holdDataFolder(dataDir);
   let store: Store | null = null;
   let server: LoopbackHttpServer | null = null;
   try {
@@ -263,7 +263,6 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
           store = null;
           await runStep(() => s.close());
         }
-        await runStep(() => folderHold.release());
         if (errors.length === 1) throw errors[0];
         if (errors.length > 1) {
           throw new AggregateError(errors, `Engine shutdown failed with ${errors.length} errors`);
@@ -324,7 +323,6 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       store = null;
       await runCleanup(() => s.close());
     }
-    await runCleanup(() => folderHold.release());
     if (errors.length === 1) throw errors[0];
     throw new AggregateError(errors, `Engine startup failed with ${errors.length} errors`);
   }

@@ -71,30 +71,17 @@ export async function allocateTestInstall(
 }
 
 export function createMemoryFolderHolder(): HoldDataFolder {
-  const held = new Set<string>();
+  const holds = new Map<string, EngineDataFolderHold>();
   return (dataDir: string): EngineDataFolderHold => {
-    if (held.has(dataDir)) {
-      throw Object.assign(new Error(`data folder "${dataDir}" is already held`), {
-        name: 'DataFolderLockedError',
-        code: 'data_folder_locked',
-        dataDir,
-      });
-    }
-    held.add(dataDir);
-    let released = false;
-    return {
+    const existing = holds.get(dataDir);
+    if (existing) return existing;
+    const hold: EngineDataFolderHold = {
       dataDir,
       canonicalDir: dataDir,
       lockPath: `memory://${dataDir}`,
-      get released() {
-        return released;
-      },
-      release() {
-        if (released) return;
-        released = true;
-        held.delete(dataDir);
-      },
     };
+    holds.set(dataDir, hold);
+    return hold;
   };
 }
 

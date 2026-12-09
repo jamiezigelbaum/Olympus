@@ -243,30 +243,36 @@ export async function startLoopbackHttpServer(
       if (closePromise) return closePromise;
       closing = true;
       closePromise = (async () => {
-        let closeError: unknown;
-        let hasCloseError = false;
+        const errors: unknown[] = [];
         const closed = new Promise<void>((resolve) => {
           try {
             server.close((err) => {
-              if (err) {
-                closeError = err;
-                hasCloseError = true;
-              }
+              if (err) errors.push(err);
               resolve();
             });
           } catch (err) {
-            closeError = err;
-            hasCloseError = true;
+            errors.push(err);
             resolve();
           }
         });
-        server.closeIdleConnections?.();
+        try {
+          server.closeIdleConnections?.();
+        } catch (err) {
+          errors.push(err);
+        }
         while (inFlight.size > 0) {
           await Promise.allSettled([...inFlight]);
         }
-        server.closeAllConnections?.();
+        try {
+          server.closeAllConnections?.();
+        } catch (err) {
+          errors.push(err);
+        }
         await closed;
-        if (hasCloseError) throw closeError;
+        if (errors.length === 1) throw errors[0];
+        if (errors.length > 1) {
+          throw new AggregateError(errors, `HTTP server close failed with ${errors.length} errors`);
+        }
       })();
       return closePromise;
     },

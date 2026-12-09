@@ -1,6 +1,7 @@
+import type { EngineDataFolderHold } from '../src/engine/index.ts';
 import { ENGINE_DEFAULT_HOST } from '../src/install-defaults.ts';
 
-type Listener = { stop(closeActiveConnections?: boolean): void };
+type Listener = { unref(): void };
 const bun = (
   globalThis as unknown as {
     Bun: {
@@ -10,9 +11,11 @@ const bun = (
 ).Bun;
 
 // Stand in for the lifecycle dependency with a kernel-held loopback socket.
-// Both entries use the same test port for this folder. Exit releases it even on SIGKILL.
+// Both entries use the same test port for this folder. Exit frees it even on SIGKILL.
 export function folderHoldOnPort(port: number) {
-  return (dataDir: string) => {
+  let held: EngineDataFolderHold | null = null;
+  return (dataDir: string): EngineDataFolderHold => {
+    if (held) return held;
     let listener: Listener;
     try {
       listener = bun.listen({ hostname: ENGINE_DEFAULT_HOST, port, socket: { data() {} } });
@@ -24,18 +27,12 @@ export function folderHoldOnPort(port: number) {
         dataDir,
       });
     }
-    let released = false;
-    return {
+    listener.unref();
+    held = {
       dataDir,
       canonicalDir: dataDir,
       lockPath: `tcp://${ENGINE_DEFAULT_HOST}:${port}`,
-      get released() {
-        return released;
-      },
-      release() {
-        listener.stop(true);
-        released = true;
-      },
     };
+    return held;
   };
 }
