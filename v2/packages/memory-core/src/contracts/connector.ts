@@ -76,6 +76,23 @@ export interface SourcePartDescriptor {
   readonly costModel: SourceCostModel;
 }
 
+/**
+ * A source whose data reaches Olympus through a helper program Olympus ships (L0 Amendment 17).
+ *
+ * A name the engine's table does not have is refused when the registry is built, and so is a
+ * `handover` that `checkLocalRelPath(handover, false)` refuses. Only a source built into Olympus
+ * may declare `local`.
+ */
+export interface SourceLocalSpec {
+  /** The helper's name in the engine's one table of helpers. */
+  readonly helper: string;
+  /**
+   * The one folder, relative to the helper's folder, where the helper hands over records and
+   * media files it has not yet given to Olympus. `remove` works only inside it.
+   */
+  readonly handover: string;
+}
+
 export interface SourceDescriptor {
   readonly sourceId: string;
   readonly displayName: string;
@@ -84,6 +101,7 @@ export interface SourceDescriptor {
   readonly capabilities: SourceCapabilities;
   readonly ruleGroupings: readonly OwnerRuleTargetKind[];
   readonly parts: readonly SourcePartDescriptor[];
+  readonly local?: SourceLocalSpec;
 }
 
 // --- Normalized item batch (R31, R42, L0 Amendment 7) ---
@@ -121,6 +139,12 @@ export interface NormalizedSenderFact {
 
 export interface NormalizedConversation {
   readonly external_id: string;
+  /**
+   * Other ids the provider itself gives this same conversation (L0 Amendment 18): a chat with
+   * two addresses, a group whose id changed. Stated by the provider, never guessed, never from
+   * a name. A connector lists them on every record that carries them and keeps no memory of them.
+   */
+  readonly alias_external_ids?: readonly string[];
   readonly parent_external_id?: string | null;
   readonly kind: ConversationKind;
   readonly title: string;
@@ -141,6 +165,13 @@ export interface NormalizedFolder {
 
 export interface NormalizedAttachmentRef {
   readonly url?: string;
+  /**
+   * Honoured only for a source that declares `local` (L0 Amendment 17). It is relative to the
+   * helper's folder, never absolute, passes `checkLocalRelPath`, lies inside the hand-over
+   * (`localRelInside`), and names a regular file that is not a link; otherwise the item is
+   * refused where the batch is taken, with an item error. A batch that arrives through
+   * `/v1/ingest` carries no `local_path`.
+   */
   readonly local_path?: string;
   readonly mime_type: string;
   readonly filename?: string;
@@ -236,9 +267,92 @@ export interface CustomSessionStore {
   keys(): Promise<readonly string[]>;
 }
 
+// --- Connector local helper handle (L0 Amendment 17) ---
+
+export type ConnectorLocalEntryKind = 'file' | 'dir' | 'other';
+
+export interface ConnectorLocalEntry {
+  /** One path segment, exactly as stored. */
+  readonly name: string;
+  readonly kind: ConnectorLocalEntryKind;
+  /** Regular files only; null otherwise. */
+  readonly size_bytes: number | null;
+  readonly modified_ms: number | null;
+}
+
+export type ConnectorLocalFailure =
+  /** Not there, not that kind, a path the folder does not hold, or an action the helper does not have. */
+  | { readonly outcome: 'item_bad'; readonly message: string }
+  /** Could not be read or run now. */
+  | { readonly outcome: 'transient'; readonly message: string };
+
+export type ConnectorLocalListResult =
+  | { readonly outcome: 'ok'; readonly entries: readonly ConnectorLocalEntry[] }
+  | ConnectorLocalFailure;
+
+export type ConnectorLocalReadResult =
+  | { readonly outcome: 'ok'; readonly bytes: Uint8Array; readonly modified_ms: number }
+  | ConnectorLocalFailure;
+
+export type ConnectorLocalRemoveResult =
+  /** `removed` is false when no file was there: a repeat after a crash is not an error. */
+  { readonly outcome: 'ok'; readonly removed: boolean } | ConnectorLocalFailure;
+
+export type ConnectorHelperRunResult =
+  | { readonly outcome: 'ok'; readonly exit_code: number | null; readonly output: string }
+  | ConnectorLocalFailure;
+
+/**
+ * Local helper folder and action handle (L0 Amendment 17).
+ *
+ * - The engine makes one folder for each account of a source that declares `local`, inside its
+ *   data folder, owner-only, and gives the helper that folder. It is the helper's folder: `local`
+ *   reaches it and nothing else. A connector never learns the folder's path and never names a
+ *   place outside it.
+ * - What a helper may keep: its sign-in and what it needs for its own fetching, and what it has
+ *   not yet handed over. Message text and media are in the helper's folder only inside the
+ *   hand-over. Every file in the hand-over is complete when it can be listed (the helper writes
+ *   it under a name starting with `.` and renames it in; `list` leaves out names starting with
+ *   `.` inside the hand-over). Record files sort by name, in byte order, in the order they were
+ *   written, also across a restart of the helper.
+ * - Taking the hand-over: a connector reads whole files in name order, emits their records, and
+ *   after that `emit` returns removes each media file those records named and then the record
+ *   file. It keeps no position inside a file, and nothing may depend on reading a file again
+ *   after its removal.
+ * - `rel` is a relative path with `/` between segments. The empty string is the folder itself and
+ *   is valid for `list` only. A leading `/`, a `..` or `.` segment, an empty segment, a backslash
+ *   or a NUL makes the call `item_bad` before the disk is touched. One function decides this,
+ *   `checkLocalRelPath`, and every implementation calls it.
+ * - A target is used only when its real path lies inside the folder's real path, which is worked
+ *   out once when the context is made. A link is listed as `other` and is never followed, by
+ *   `list` or by `read`.
+ * - `list` returns one directory's entries, sorted by name in byte order. It does not descend.
+ * - `read` returns a whole regular file.
+ * - `remove` unlinks one regular file inside the hand-over: `rel` must lie under the descriptor's
+ *   `handover`, at least one segment deeper, decided by one function, `localRelInside`. Anywhere
+ *   else in the helper's folder is `item_bad` and nothing is removed. A directory, a link or
+ *   anything that is not a regular file is `item_bad`. No file there is `ok` with
+ *   `removed: false`.
+ * - `run` starts one of the helper's named actions. The engine's table holds, for each action,
+ *   the program (shipped with Olympus and found at the engine's own install path, never looked up
+ *   by name on the machine), its fixed arguments, and whether the call waits for the program to
+ *   end (`exit_code` is its code) or returns once it has started (`exit_code` is null). A
+ *   connector passes no argument and no environment. `output` is the program's standard output as
+ *   text. A program that has neither ended nor written output for `HELPER_COMMAND_STALL_MS` is
+ *   stopped and the call is `transient`.
+ * - `http` is for the network. A `file:` address is `item_bad`.
+ */
+export interface ConnectorLocal {
+  list(rel: string): Promise<ConnectorLocalListResult>;
+  read(rel: string): Promise<ConnectorLocalReadResult>;
+  remove(rel: string): Promise<ConnectorLocalRemoveResult>;
+  run(action: string): Promise<ConnectorHelperRunResult>;
+}
+
 /**
  * Spine-supplied runtime context for connectors (freeze review B).
  * - `http` automatically signs requests from stored credentials per SourceAuthSpec and refreshes once before reporting `auth_expired`.
+ * - `http` is for the network. A `file:` address is `item_bad`.
  * - No credential getters/setters exist; declarative connectors never see a credential.
  * - Cursors advance exclusively inside `emit({ ..., cursor })` in the batch's transaction.
  */
@@ -263,6 +377,8 @@ export interface ConnectorContext {
   recordSpend(entry: ConnectorSpendInput): Promise<void>;
   /** Provided by the spine ONLY when `descriptor.auth.kind === 'custom_session'`; undefined otherwise. */
   readonly sessionStore?: CustomSessionStore;
+  /** Provided by the spine ONLY when the descriptor declares `local`; undefined otherwise. */
+  readonly local?: ConnectorLocal;
 }
 
 export interface CustomSessionContext extends ConnectorContext {
@@ -306,6 +422,11 @@ export interface ConnectorAccountIdentity {
 export interface ConnectorSyncResult {
   readonly outcome: ConnectorHttpOutcome;
   readonly items_emitted: number;
+  /**
+   * Records the connector read and did not emit because the source had already withheld their
+   * content (L0 Amendment 17). A count and nothing else.
+   */
+  readonly items_skipped?: number;
   readonly retry_after_ms?: number | null;
   readonly message?: string;
 }
