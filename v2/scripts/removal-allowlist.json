@@ -12,7 +12,7 @@
   {
     "file": "packages/memory-core/src/store/journal.ts",
     "call": "unlinkSync",
-    "reason": "Removes the one regular original file a debt row names under accounts/<account>/originals/<item>, after every path component is checked as a real directory under the account's folder; a link anywhere stays owed."
+    "reason": "Removes the one regular file a debt row names: an original under accounts/<account>/originals/<item>, or a media-cache file media-cache/<sha256>.jpg the database wrote as disk debt (Amendment 32), after every path component is checked as a real directory under the data folder; a link anywhere stays owed."
   },
   {
     "file": "packages/memory-core/src/connectors/local-files.ts",

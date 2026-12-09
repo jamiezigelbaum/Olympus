@@ -12,7 +12,11 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
   - Client auth: HTTP Basic header (`clientAuth: 'header'`) for confidential X apps, PKCE
     required (`pkce: true`).
   - Scopes (matching v1): `tweet.read`, `users.read`, `bookmark.read`, `offline.access`.
-  - **Signed HTTP host (Amendment 21):** `http: { signed: ['https://api.x.com'] }`.
+  - **Signed HTTP host (Amendment 21):** Derived from the connector's `apiBaseUrl` origin
+    (`http: { signed: ['https://api.x.com'] }` by default; when constructed in code with an
+    `apiBaseUrl` stand-in, only that stand-in's origin is declared and signed, and
+    `https://api.x.com` is not). `apiBaseUrl` comes only from code (composition root or test),
+    never from a settings file or the environment.
   - **Refresh-token rotation quirk:** X rotates refresh tokens on every refresh; a concurrent
     refresh revokes the live session. The spine's per-account refresh lock prevents races,
     and the connector never handles credentials.
