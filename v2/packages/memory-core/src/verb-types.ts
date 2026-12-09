@@ -38,7 +38,9 @@ export type OmittedReason =
   | 'truncated_to_link'
   | 'names_only'
   /** No text because its extract failed or was skipped, and the item is not names-only. */
-  | 'unreadable';
+  | 'unreadable'
+  /** Its text went to the owner by direct send and is not in this reply (L0 Amendment 40). */
+  | 'sent_to_owner';
 
 export type SearchDegradation = 'meaning_unavailable' | 'rerank_unavailable';
 
@@ -238,8 +240,9 @@ export interface DirectSendAttachment {
 
 /**
  * Host-only direct-send handoff produced by the engine from policy.json's owner target.
- * Surfaces execute the outbound send, acknowledge via /v1/delivery/:delivery_id/ack,
- * and return only `receipt` to the agent (never exposing owner_target or parts to the model).
+ * A surface sends, acknowledges via /v1/delivery/:delivery_id/ack, removes this field and passes
+ * the rest of the engine's reply on unchanged; it composes nothing (L0 Amendment 40). The model
+ * never sees owner_target or parts.
  */
 export interface DirectSendHandoff {
   readonly delivery_id: string;
@@ -257,6 +260,10 @@ export interface SecureUnitRef {
   readonly title: string | null;
 }
 
+/**
+ * `items` and `messages` hold one entry for every item the read resolved, at every scope and in
+ * every delivery mode; an entry has its text or says why not (`omitted_reason`) (L0 Amendment 40).
+ */
 export interface ReadResult {
   readonly items: readonly ReadItemPayload[];
   readonly messages?: readonly import('./types.ts').FormattedMessage[];

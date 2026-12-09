@@ -67,7 +67,7 @@ boundedStoreTest('getPersonWithIdentities refuses above TOTAL_MATCHING_CAP', asy
       kind: 'handle',
       value_norm: `identity-${i}`,
       source: 'synthetic',
-      link_reason: 'synthetic fixture',
+      link_reason: 'explicit_link',
     });
     if (i === cap - 1) {
       assert.equal((await store.getPersonWithIdentities(person.id))?.identities.length, cap);

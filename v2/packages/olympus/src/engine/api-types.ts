@@ -1,4 +1,4 @@
-// Engine local loopback HTTP API types (`/v1/*`, Plan 5.2, 6, 11.8, 11.10, 11.11).
+// Engine local loopback HTTP API types (`/v1/*`, Plan 5.2, 6, 11.8, 11.10, 11.11, Amendment 44).
 // Reuses all verb and domain types from `@olympus/memory-core`; never restates them.
 
 import type {
@@ -16,19 +16,16 @@ import type {
   LimitName,
   ListInput,
   ListResult,
-  ModelJob,
   ModelJobAssignment,
   NormalizedBatch,
   OwnerRule,
   OwnerRuleTargetKind,
-  Person,
   ReadInput,
   ReadOrder,
   ReadResult,
   ResolvedLimitEntry,
   SearchInput,
   SearchResult,
-  SyncMode,
   TurnFacts,
   VerbOutcome,
 } from '@olympus/memory-core';
@@ -59,6 +56,20 @@ export const ENGINE_V1_ROUTES = {
   unlockVerifyPhrase: '/v1/unlock/verify-phrase',
   unlockRedeemLink: '/v1/unlock/redeem-link',
   unlockRevoke: '/v1/unlock/revoke',
+  /**
+   * `GET /v1/sign-in/callback`, no bearer (L0 Amendment 44).
+   * Its only authority is the `state` of one sign-in that an approved `connect_source` began,
+   * used once, ended with that approval and with the process; anything else gets one fixed page,
+   * no outbound request and no write. The query is never logged or echoed; the reply carries no
+   * value from the request, the provider or an error.
+   */
+  signInCallback: '/v1/sign-in/callback',
+  /**
+   * `POST /v1/sign-in/secret`, rule `dashboard_or_cli`, never a surface token (L0 Amendment 44).
+   * Body is `SignInSecretRequest`; reply is `SignInSecretResponse` (`{ ok: true }`). Values are
+   * stored only through the credential store and appear in no reply and no log line.
+   */
+  signInSecret: '/v1/sign-in/secret',
 } as const;
 
 // --- Shared error envelope ---
@@ -100,7 +111,11 @@ export interface VerbReadRequest {
   readonly input: ReadInput;
   readonly turn: TurnFacts;
 }
-/** Host-only wire result for /v1/verbs/read; surfaces execute direct_send_handoff and strip it before returning to the agent. */
+/**
+ * Host-only wire result for /v1/verbs/read. A surface sends `direct_send_handoff`, acknowledges it,
+ * removes this field and passes the rest of the engine's reply on unchanged; it composes nothing
+ * (L0 Amendment 40).
+ */
 export interface EngineReadResult extends ReadResult {
   readonly direct_send_handoff?: DirectSendHandoff;
 }
@@ -136,39 +151,23 @@ export type ManageSetupOp = {
     | 'connect_source'
     | 'disconnect_source'
     | 'sync_now'
-    | 'set_folder_sync_mode'
-    | 'import_archive'
     | 'open_dashboard_link'
     | 'set_limit'
     | 'set_policy'
-    | 'continue_spending_cap'
-    | 'register_secure_agent'
-    | 'revoke_secure_agent';
+    | 'continue_spending_cap';
   readonly source?: string;
   readonly account_id?: string;
-  readonly folder_id?: string;
-  /** A folder's name or path, for `set_folder_sync_mode` (Amendment 15; mutually exclusive with `folder_id`). */
-  readonly folder?: string;
-  readonly sync_mode?: SyncMode | null;
-  readonly archive_path?: string;
   readonly limit_name?: LimitName;
   readonly limit_value?: number;
   readonly policy_prompt?: string;
   readonly secure_send_mode?: SecureSendMode;
   readonly bucket?: string;
   readonly new_daily_cap_microusd?: number;
-  readonly agent_name?: string;
 };
 
 export type ManagePrivacyOp = {
   readonly action: 'privacy';
-  readonly op:
-    | 'set_item_level'
-    | 'set_rule'
-    | 'remove_rule'
-    | 'inspect_item'
-    | 'sample_labelled'
-    | 'list_rules';
+  readonly op: 'set_item_level' | 'set_rule' | 'remove_rule' | 'inspect_item' | 'list_rules';
   readonly item_id?: string;
   /** An item's title (Amendment 15; mutually exclusive with `item_id`). */
   readonly item?: string;
@@ -178,38 +177,13 @@ export type ManagePrivacyOp = {
   /** The name of the rule's target, with `target_kind` (Amendment 15; mutually exclusive with `target_id`). */
   readonly target?: string;
   readonly rule_id?: string;
-  readonly sample_size?: number;
-};
-
-export type ManagePeopleOp = {
-  readonly action: 'people';
-  readonly op: 'list' | 'merge' | 'split' | 'rename' | 'not_the_same' | 'tag_about';
-  readonly person_id?: string;
-  /** A person's name (Amendment 15; mutually exclusive with `person_id`). */
-  readonly person?: string;
-  readonly other_person_id?: string;
-  /** The other person's name (Amendment 15; mutually exclusive with `other_person_id`). */
-  readonly other_person?: string;
-  readonly identity_id?: string;
-  readonly display_name?: string;
-  readonly target_kind?: 'item' | 'folder';
-  readonly target_id?: string;
-  /** The target item's title or folder's name (Amendment 15; mutually exclusive with `target_id`). */
-  readonly target?: string;
   /**
-   * `op: 'list'` only (Amendment 29): the page size, `LIST_DEFAULT_LIMIT` when absent, refused
+   * `op: 'list_rules'` only (Amendment 41): the page size, `LIST_DEFAULT_LIMIT` when absent, refused
    * above `LIST_MAX_LIMIT`.
    */
   readonly limit?: number;
-  /** `op: 'list'` only (Amendment 29): the `next_cursor` of the page before. */
+  /** `op: 'list_rules'` only (Amendment 41): the `next_cursor` of the page before. */
   readonly cursor?: string;
-};
-
-export type ManageModelsOp = {
-  readonly action: 'models';
-  readonly op: 'show' | 'set_job_models';
-  readonly job?: ModelJob;
-  readonly model_short_names?: readonly string[];
 };
 
 export type ManageUndoOp = {
@@ -237,8 +211,6 @@ export type ManageOperation =
   | ManageDoctorOp
   | ManageSetupOp
   | ManagePrivacyOp
-  | ManagePeopleOp
-  | ManageModelsOp
   | ManageUndoOp;
 
 export type ManageAction = ManageOperation['action'];
@@ -255,14 +227,14 @@ export interface DoctorCheck {
   readonly message: string;
 }
 
-export interface LabelSampleEntry {
-  readonly item_id: string;
-  readonly source: string;
-  readonly title: string | null;
-  readonly level: Level;
-  readonly tier_source: string;
-  readonly reason?: string;
-}
+/**
+ * Closed next-step union for a source sign-in on a `setup` management result (L0 Amendment 44).
+ */
+export type SignInStep =
+  | { readonly kind: 'open_address'; readonly address: string }
+  | { readonly kind: 'show_code'; readonly form: 'qr' | 'code'; readonly code: string }
+  | { readonly kind: 'owner_step'; readonly step: 'app_registration_at_terminal' }
+  | { readonly kind: 'done' };
 
 export type ManageResult =
   | {
@@ -283,6 +255,9 @@ export type ManageResult =
       readonly dashboard_url?: string;
       readonly approval_required?: ApprovalPromptRef;
       readonly candidates?: readonly DisambiguationCandidate[];
+      /** Typed next step for a source sign-in (L0 Amendment 44). */
+      readonly sign_in?: SignInStep;
+      /** Open detail bag; never carries an address, a code or a secret (L0 Amendment 44). */
       readonly detail?: Readonly<Record<string, unknown>>;
     }
   | {
@@ -290,28 +265,11 @@ export type ManageResult =
       readonly summary: string;
       readonly change_id?: string;
       readonly rules?: readonly OwnerRule[];
-      readonly sample?: readonly LabelSampleEntry[];
-      readonly approval_required?: ApprovalPromptRef;
-      readonly candidates?: readonly DisambiguationCandidate[];
-      readonly detail?: Readonly<Record<string, unknown>>;
-    }
-  | {
-      readonly action: 'people';
-      readonly summary: string;
-      readonly change_id?: string;
-      readonly people?: readonly Person[];
-      /** More people follow (`op: 'list'`, Amendment 29); absent on the last page. */
+      /** More rules follow (`op: 'list_rules'`, Amendment 41); absent on the last page. */
       readonly next_cursor?: string;
       readonly approval_required?: ApprovalPromptRef;
       readonly candidates?: readonly DisambiguationCandidate[];
-    }
-  | {
-      readonly action: 'models';
-      readonly summary: string;
-      readonly change_id?: string;
-      readonly assignments: readonly ModelJobAssignment[];
-      readonly test_score?: Readonly<Record<string, number | string>>;
-      readonly approval_required?: ApprovalPromptRef;
+      readonly detail?: Readonly<Record<string, unknown>>;
     }
   | {
       readonly action: 'undo';
@@ -328,10 +286,8 @@ export type ApprovalKind =
   | 'send_secure'
   | 'lower_level'
   | 'connect_source'
-  | 'move_model_to_provider'
   | 'continue_spending_cap'
   | 'raise_privacy_limit'
-  | 'register_secure_agent'
   | 'scheduled_job_grant'
   | 'switch_to_send_it';
 
@@ -566,4 +522,33 @@ export interface UnlockRevokeRequest {
 
 export interface UnlockRevokeResponse {
   readonly revoked: boolean;
+}
+
+// --- /v1/sign-in/* (L0 Amendment 44) ---
+// `GET /v1/sign-in/callback` (no bearer): its only authority is the `state` of one sign-in that
+// an approved `connect_source` began, used once (consumed before any code exchange), ended with
+// that approval and with the process. Anything else gets one fixed page, no outbound request and
+// no write. The query is never logged or echoed; the reply is one of two fixed pages and carries
+// no value from the request, the provider or an error.
+
+/**
+ * Request body for `POST /v1/sign-in/secret` (rule `dashboard_or_cli`, never a surface token;
+ * L0 Amendment 44).
+ * One member now (`oauth_app`); a pasted key joins this union with the first source that needs
+ * one. The values are stored only through the credential store and appear in no reply and no
+ * log line.
+ */
+export type SignInSecretRequest = {
+  readonly kind: 'oauth_app';
+  readonly source: string;
+  readonly client_id: string;
+  readonly client_secret?: string;
+};
+
+/**
+ * Fixed reply for `POST /v1/sign-in/secret` (L0 Amendment 44).
+ * Carries no value from the request or the credential store.
+ */
+export interface SignInSecretResponse {
+  readonly ok: true;
 }

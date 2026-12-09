@@ -295,11 +295,12 @@ async function generatedArchive(store: Store, dir: string, limits: Limits, cycli
     const previous = rules.get(changedKey);
     const rank = (level: Level | undefined) =>
       level === undefined ? 1 : level === 0 ? 0 : level === LEVEL_SECURE ? 2 : 3;
-    const before = decideWith();
+    const decideBefore = decideWith();
+    const before = new Map([...items].map(([id, facts]) => [id, decideBefore(id, facts)]));
     const after = decideWith(proposed);
     const lowers =
       rank(tier) < rank(previous) ||
-      [...items].some(([id, facts]) => after(id, facts).tier < before(id, facts).tier);
+      [...items].some(([id, facts]) => after(id, facts).tier < before.get(id)!.tier);
     const ruleId = writtenRules.get(changedKey);
     if (tier === undefined) assert.ok(ruleId, `missing rule to delete: ${changedKey}`);
     const change =
@@ -335,7 +336,7 @@ async function generatedArchive(store: Store, dir: string, limits: Limits, cycli
       rules.set(changedKey, tier);
     }
     for (const [id, facts] of items) {
-      if (after(id, facts).tier === LEVEL_SECRET && before(id, facts).tier !== LEVEL_SECRET) {
+      if (after(id, facts).tier === LEVEL_SECRET && before.get(id)!.tier !== LEVEL_SECRET) {
         facts.secret = true;
       }
     }

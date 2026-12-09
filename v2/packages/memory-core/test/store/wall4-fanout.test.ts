@@ -73,6 +73,28 @@ const doors: Record<string, (store: Store, hub: Hub) => Promise<unknown>> = {
       source_origin: 'dashboard',
       tier: LEVEL_SECRET,
     }),
+  applyFolderMembers: async (store, { owner, input }) => {
+    const secretFolder = await store.upsertFolder({
+      account_id: owner.id,
+      external_id: 'wall4-secret-folder',
+      name: 'Wall 4 Secret Folder',
+    });
+    await store.upsertOwnerRule({
+      target_kind: 'folder',
+      target_id: secretFolder.id,
+      rule_kind: 'tier',
+      source_origin: 'dashboard',
+      tier: LEVEL_SECRET,
+    });
+    return store.applyFolderMembers({
+      account_id: owner.id,
+      folder_external_id: 'wall4-secret-folder',
+      part: 'default',
+      listing: 'wall4-listing',
+      item_external_ids: [input.external_id],
+      last: false,
+    });
+  },
   removal: (store, { input }) =>
     store.upsertItem({
       account_id: input.account_id,
@@ -138,9 +160,10 @@ for (const [label, limits] of [
                 .prepare('SELECT tier, status, body_text FROM items WHERE id = ?')
                 .get<{ tier: number; status: string; body_text: string | null }>(hub.item_id);
               if (door === 'removal') {
-                assert.ok(row === undefined || row.status === 'deleted');
-              }
-              if (door !== 'removal' || row !== undefined) {
+                assert.equal(row?.status, 'deleted');
+                assert.equal(row?.tier, LEVEL_SECURE);
+                assert.equal(row?.body_text, null);
+              } else {
                 assert.equal(row?.tier, LEVEL_SECRET);
                 assert.equal(row?.body_text, null);
               }

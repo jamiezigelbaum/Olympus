@@ -366,8 +366,6 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
       'ManageDoctorOp',
       'ManageSetupOp',
       'ManagePrivacyOp',
-      'ManagePeopleOp',
-      'ManageModelsOp',
       'ManageUndoOp',
     ]) {
       for (const k of extractTypeMembers(apiSf, name).all) expectedManageKeys.add(k);
@@ -377,11 +375,8 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
     // Amendment 15: every name field appears before its *_id counterpart in olympus_manage.
     const orderedKeys = propKeys(manageSchema);
     for (const [nameKey, idKey] of [
-      ['folder', 'folder_id'],
       ['item', 'item_id'],
       ['target', 'target_id'],
-      ['person', 'person_id'],
-      ['other_person', 'other_person_id'],
     ] as const) {
       expect(orderedKeys.indexOf(nameKey)).toBeGreaterThan(-1);
       expect(orderedKeys.indexOf(nameKey)).toBeLessThan(orderedKeys.indexOf(idKey));
@@ -453,7 +448,6 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
       [answerS, {}],
       [manageS, {}],
       [manageS, { action: 'bogus' }],
-      [manageS, { action: 'models', bogus_field: 1 }],
     ] as const) {
       expect(validateSchema(s, bad).length).toBeGreaterThan(0);
     }
@@ -572,10 +566,6 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
       ['olympus_manage', { action: 'setup', op: 'open_dashboard_link' }],
       [
         'olympus_manage',
-        { action: 'setup', op: 'import_archive', archive_path: '/tmp/chat-export.zip' },
-      ],
-      [
-        'olympus_manage',
         {
           action: 'privacy',
           op: 'set_rule',
@@ -596,58 +586,7 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
       ],
       ['olympus_manage', { action: 'privacy', op: 'inspect_item', item: 'Northstar contract' }],
       ['olympus_manage', { action: 'privacy', op: 'inspect_item', item_id: 'item_northstar_1' }],
-      [
-        'olympus_manage',
-        { action: 'people', op: 'merge', person: 'Tomasz Novak', other_person: 'Tomasz N.' },
-      ],
-      [
-        'olympus_manage',
-        { action: 'people', op: 'merge', person_id: 'p_1', other_person_id: 'p_2' },
-      ],
-      [
-        'olympus_manage',
-        {
-          action: 'people',
-          op: 'tag_about',
-          person: 'Haruto Sato',
-          target_kind: 'folder',
-          target: 'Cedar Road',
-        },
-      ],
-      [
-        'olympus_manage',
-        {
-          action: 'people',
-          op: 'tag_about',
-          person_id: 'p_h',
-          target_kind: 'folder',
-          target_id: 'fld_c',
-        },
-      ],
-      [
-        'olympus_manage',
-        {
-          action: 'models',
-          op: 'set_job_models',
-          job: 'answer',
-          model_short_names: ['demo-answer'],
-        },
-      ],
-      ['olympus_manage', { action: 'models', op: 'show' }],
       ['olympus_manage', { action: 'undo', change_id: 'chg_001' }],
-      [
-        'olympus_manage',
-        {
-          action: 'setup',
-          op: 'set_folder_sync_mode',
-          folder: 'Cedar Road',
-          sync_mode: 'names_only',
-        },
-      ],
-      [
-        'olympus_manage',
-        { action: 'setup', op: 'set_folder_sync_mode', folder_id: 'fld_1', sync_mode: null },
-      ],
       [
         'olympus_read',
         {
@@ -717,17 +656,10 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
     expect(manageTool.description.toLowerCase()).toContain('candidates');
     expect(manageTool.description).not.toContain('limit_name');
     for (const frag of [
-      'set_folder_sync_mode(folder, sync_mode)',
       'set_item_level(item, level)',
       'set_rule(target_kind, target, level)',
       'inspect_item(item)',
-      'list_rules(target_kind?, target?)',
-      'merge(person, other_person)',
-      'split(person, identity_id, display_name?)',
-      'rename(person, display_name)',
-      'not_the_same(person, other_person)',
-      'tag_about(person, target_kind, target)',
-      'set_job_models(job, model_short_names)',
+      'list_rules(target_kind?, target?, limit?, cursor?)',
       '*_id',
     ]) {
       expect(opDesc).toContain(frag);
@@ -841,13 +773,6 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
       { action: 'status', detail: 'full' },
       { action: 'doctor', fix: true },
       { action: 'setup', op: 'sync_now', source: 'mail-demo' },
-      {
-        action: 'setup',
-        op: 'set_folder_sync_mode',
-        folder: 'Cedar Road',
-        sync_mode: 'names_only',
-      },
-      { action: 'setup', op: 'set_folder_sync_mode', folder_id: 'fld_1', sync_mode: null },
       { action: 'privacy', op: 'set_item_level', item: 'Northstar', level: LEVEL_PRIVATE },
       { action: 'privacy', op: 'set_item_level', item_id: 'item_1', level: LEVEL_PRIVATE },
       {
@@ -860,20 +785,6 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
       { action: 'privacy', op: 'inspect_item', item: 'Northstar' },
       { action: 'privacy', op: 'list_rules' },
       { action: 'privacy', op: 'list_rules', target_kind: 'folder', target: 'Cedar Road' },
-      { action: 'people', op: 'merge', person: 'Tomasz Novak', other_person: 'Tomasz N.' },
-      { action: 'people', op: 'merge', person_id: 'p_1', other_person: 'Tomasz N.' },
-      { action: 'people', op: 'split', person: 'Tomasz', identity_id: 'id_1', display_name: 'T' },
-      { action: 'people', op: 'rename', person: 'Tomasz', display_name: 'Tomasz Novak' },
-      { action: 'people', op: 'not_the_same', person: 'Alex A', other_person: 'Alex B' },
-      {
-        action: 'people',
-        op: 'tag_about',
-        person: 'Haruto Sato',
-        target_kind: 'folder',
-        target: 'Cedar Road',
-      },
-      { action: 'models', op: 'show' },
-      { action: 'models', op: 'set_job_models', job: 'answer', model_short_names: ['demo-answer'] },
       { action: 'undo', change_id: 'chg_1' },
     ];
     const manageS = getToolDefinition('olympus_manage', buildDefaultTable())!.inputSchema;
@@ -883,18 +794,6 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
     }
 
     const invalidCalls: readonly Record<string, unknown>[] = [
-      { action: 'models' },
-      { action: 'models', op: 'unknown_op' },
-      { action: 'models', op: 'show', job: 'answer' },
-      { action: 'models', op: 'set_job_models', job: 'answer' },
-      { action: 'setup', op: 'set_folder_sync_mode', sync_mode: 'names_only' },
-      {
-        action: 'setup',
-        op: 'set_folder_sync_mode',
-        folder: 'Cedar Road',
-        folder_id: 'fld_1',
-        sync_mode: 'names_only',
-      },
       {
         action: 'privacy',
         op: 'set_item_level',
@@ -906,22 +805,6 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
       {
         action: 'privacy',
         op: 'list_rules',
-        target_kind: 'folder',
-        target: 'Cedar Road',
-        target_id: 'fld_1',
-      },
-      { action: 'people', op: 'merge', person: 'Tomasz Novak' },
-      {
-        action: 'people',
-        op: 'merge',
-        person: 'Tomasz',
-        person_id: 'p_1',
-        other_person: 'Tomasz N.',
-      },
-      {
-        action: 'people',
-        op: 'tag_about',
-        person: 'Haruto',
         target_kind: 'folder',
         target: 'Cedar Road',
         target_id: 'fld_1',

@@ -149,10 +149,13 @@ if (process.argv[2] === '--crash-writer') {
               (folder) => folder.folder_id === folderId && folder.name === 'Ruled folder',
             ),
           );
-          const rules = await recovered.listOwnerRules({
-            target_kind: 'folder',
-            target_id: folderId,
-          });
+          const { rules } = await recovered.listOwnerRules(
+            {
+              target_kind: 'folder',
+              target_id: folderId,
+            },
+            { limit: 10 },
+          );
           assert.ok(rules.some((rule) => rule.id === ruleId && rule.tier === LEVEL_SECURE));
           for (const [index, id] of ackIds.entries()) {
             assert.equal(

@@ -26,12 +26,12 @@ import {
 import type { SqliteDatabase } from './driver.ts';
 import { walkResolvedCandidates, type RuleOverride } from './rule-resolver.ts';
 import {
+  execDeleteRule,
+  execUpsertRule,
   parseRuleSnapshot,
-  recomputeByWhere,
-  recordRuleChangeRow,
+  recomputeTarget,
   restoreRuleRow,
   targetSelector,
-  upsertRuleRow,
 } from './rules.ts';
 
 export interface ApplyOwnerRuleChangeOpts {
@@ -298,50 +298,20 @@ export function applyOwnerRuleChangeTx(
 
     const changeSpec = { actor: opts.actor, op: opts.op };
     if (plan.kind === 'set_rule') {
-      const nextTier: Level | null = plan.input.tier ?? null;
-      const rule = upsertRuleRow(db, plan.input, opts.nowMs, 'rc_upsert');
-      let affected = 0;
-      if (plan.ruleKind === 'tier' && (nextTier !== null || plan.beforeTier !== null)) {
-        const sel = targetSelector(plan.targetKind, plan.targetId);
-        affected = recomputeByWhere(db, limits, sel.sql, sel.params, opts.nowMs);
-      }
-      const changeId = recordRuleChangeRow(
+      const res = execUpsertRule(
         db,
-        changeSpec,
-        rule.id,
+        limits,
+        plan.input,
         plan.prevRule,
-        rule,
-        opts.nowMs,
-      );
-      return {
-        status: 'applied',
-        rule,
-        affected_item_count: affected,
-        change_id: changeId,
-      };
-    }
-
-    if (plan.kind === 'delete_rule') {
-      db.prepare('DELETE FROM owner_rules WHERE id = ?', 'rc_del').run(plan.existing.id);
-      let affected = 0;
-      if (plan.ruleKind === 'tier') {
-        const sel = targetSelector(plan.targetKind, plan.targetId);
-        affected = recomputeByWhere(db, limits, sel.sql, sel.params, opts.nowMs);
-      }
-      const changeId = recordRuleChangeRow(
-        db,
         changeSpec,
-        plan.existing.id,
-        plan.existing,
-        null,
         opts.nowMs,
+        'rc_upsert',
       );
-      return {
-        status: 'applied',
-        rule: null,
-        affected_item_count: affected,
-        change_id: changeId,
-      };
+      return { status: 'applied', ...res, change_id: res.change_id! };
+    }
+    if (plan.kind === 'delete_rule') {
+      const res = execDeleteRule(db, limits, plan.existing, changeSpec, opts.nowMs, 'rc_del');
+      return { status: 'applied', rule: null, ...res, change_id: res.change_id! };
     }
 
     let restoredRule: OwnerRule | null;
@@ -352,11 +322,10 @@ export function applyOwnerRuleChangeTx(
       restoredRule = restoreRuleRow(db, plan.origBefore, opts.nowMs, 'rc_undo_restore');
     }
 
-    let affected = 0;
-    if (plan.ruleKind === 'tier') {
-      const sel = targetSelector(plan.targetKind, plan.targetId);
-      affected = recomputeByWhere(db, limits, sel.sql, sel.params, opts.nowMs);
-    }
+    const affected =
+      plan.ruleKind === 'tier'
+        ? recomputeTarget(db, limits, plan.targetKind, plan.targetId, opts.nowMs)
+        : 0;
     db.prepare(
       'UPDATE changes SET undone_at = ? WHERE id = ? AND undone_at IS NULL',
       'rc_undo_mk',

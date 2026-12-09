@@ -70,7 +70,7 @@ storeTest(
       kind: 'handle',
       value_norm: 'harbor-author',
       source: includedSource,
-      link_reason: 'synthetic fixture',
+      link_reason: 'explicit_link',
     });
     const parent = await message(store, included.id, 'harbor parent', { source: includedSource });
     const matchingFields: Partial<UpsertItemInput> = {

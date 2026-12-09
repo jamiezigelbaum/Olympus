@@ -1,10 +1,12 @@
-// Internal contracts between modules inside `@olympus/olympus` (freeze review A.7, Amendment 11).
+// Internal contracts between modules inside `@olympus/olympus`
+// (freeze review A.7, Amendments 11, 43, 44).
 // Holds types and the one `EngineApiError` class — no other implementation.
 //
 // `olympus/src/privacy/` (lane L13) resolves what an owner rule means and calls
 // `OwnerRuleWriter.apply(change, caller)`.
 // `olympus/src/gate/` (lane L12) implements `OwnerRuleWriter`, `Gate`, and `GateModule`, and is
 // the sole runtime caller of the Store's owner-rule write methods (enforced by check-boundaries rule 3).
+// `olympus/src/sources/` (lane L16) implements `SignInDoor`.
 
 import type {
   AnswerInput,
@@ -21,6 +23,7 @@ import type {
   ReadScope,
   SearchInput,
   SearchResult,
+  Store,
   SurfaceTokenRecord,
   TurnFacts,
   VerbOutcome,
@@ -37,6 +40,7 @@ import type {
   ManageOperation,
   ManageResult,
   NeedsYouItem,
+  SignInSecretRequest,
   StatusSourceEntry,
   StatusSpendingEntry,
 } from './engine/api-types.ts';
@@ -104,12 +108,12 @@ export interface GateCaller {
  * Seam between the engine (caller) and `olympus/src/gate/` (lane L12, implementer).
  * The engine calls `Gate` and nothing else on an owner-facing route.
  *
- * Rules (Amendment 11):
+ * Rules (Amendments 11, 43):
  * - Every method takes the caller, and no method returns owner data without one.
  * - The gate is the one place that decides who the owner is and whether a tap came with a request;
  *   `CallerContext` is built inside it.
- * - A caller who is not the owner gets each method's empty answer (no items, no approvals, `null`),
- *   never an error that tells "not allowed" from "nothing there".
+ * - A caller who is not the owner gets each method's empty answer (no items, no approvals, empty
+ *   list, `null`), never an error that tells "not allowed" from "nothing there".
  * - The gate does not take the verbs per call; it is built with them.
  */
 export interface Gate {
@@ -174,19 +178,62 @@ export interface Gate {
     deliveryId: string,
     ack: DeliveryAckRequest,
   ): Promise<DeliveryAckResponse>;
+  /**
+   * Items that need the owner's attention for `/v1/status` (Amendment 43).
+   * Answered only to the owner like every owner-facing answer; any other caller gets an empty
+   * list.
+   */
+  needsYou(caller: GateCaller): Promise<readonly NeedsYouItem[]>;
 }
 
-/** Dependencies the engine hands to `GateModule.createGate` when building the gate. */
+/**
+ * Dependencies the engine hands to `GateModule.createGate` when building the gate
+ * (Amendments 11, 43).
+ */
 export interface GateEngineDeps {
+  readonly store: Store;
+  readonly dataDir: string;
+  readonly dashboardBaseUrl: string;
   readonly verbs: Verbs;
   readonly policy: PolicyReader;
-  /** The engine's own settings: status, doctor, the dashboard link, limits, policy, secure-agent tokens. */
-  readonly settings: ManageExecutor;
+  /**
+   * All management executors, made by the engine from its made parts: the engine's own settings
+   * executor (status, doctor, the dashboard link, limits, policy, secure-agent tokens) as one
+   * entry alongside the other lanes' executors.
+   */
+  readonly executors: readonly ManageExecutor[];
   readonly limits: Limits;
   readonly nowMs: () => number;
 }
 
-/** Startup seam implemented by `olympus/src/gate/` (lane L12) to mint the engine's one background scope and create `Gate`. */
+/**
+ * Startup seam implemented by `olympus/src/gate/` (lane L12) to mint the engine's one background
+ * scope and create `Gate`.
+ *
+ * Engine startup order (Amendment 43):
+ * - Nothing the engine is handed is built before the engine has loaded its limits, and nothing is
+ *   built on first use.
+ * - Every part that needs the limits, the store, the models, the queue, or the gate is handed to
+ *   the engine as a function of them.
+ * - The daemon calls each function once, in one written order:
+ *   1. limits
+ *   2. credentials
+ *   3. store
+ *   4. models (with the spend ledger over the store)
+ *   5. the background scope (`mintEngineBackgroundReadScope`)
+ *   6. extractors
+ *   7. queue
+ *   8. verbs
+ *   9. settings
+ *   10. executors and sign-in door (`SignInDoor`, Amendment 44)
+ *   11. gate (`createGate`)
+ *   12. ingest handler
+ *   13. status parts
+ * - A function that throws stops the start.
+ * - One engine for a folder in one process: a second start on a folder this process already runs
+ *   is refused with the same typed message as the folder's hold (`data_folder_locked`); the claim
+ *   ends at `stop`.
+ */
 export interface GateModule {
   /** Minted once, before the queue is built. */
   mintEngineBackgroundReadScope(): ReadScope;
@@ -274,13 +321,48 @@ export type {
   IngestResponse,
 } from '@olympus/memory-core';
 
-/** Seam for `/v1/status` projections not owned by `Queue.status()` or `ModelRouter`. */
+/** Seam for `/v1/status` projections not owned by `Queue.status()`, `ModelRouter`, or `Gate`. */
 export interface StatusParts {
   sources(): Promise<readonly StatusSourceEntry[]>;
-  needsYou(): Promise<readonly NeedsYouItem[]>;
   spending(): Promise<readonly StatusSpendingEntry[]>;
   downloadingModels(): Promise<number>;
   estimatedRemainingMs(): Promise<number | null>;
+}
+
+/**
+ * Query values forwarded from `GET /v1/sign-in/callback` to `SignInDoor.completeCallback`
+ * (L0 Amendment 44). Never logged or echoed; a provider's `error` is mapped to a closed code
+ * where it arrives and never returned in any reply.
+ */
+export interface SignInCallbackInput {
+  readonly state: string;
+  readonly code?: string;
+  readonly error?: string;
+}
+
+/**
+ * Closed result of `SignInDoor.completeCallback` (L0 Amendment 44).
+ * Selects one of two fixed pages and carries no value from the request, the provider or an error.
+ */
+export type SignInCallbackOutcome = 'done' | 'refused';
+
+/**
+ * Seam between the engine's `/v1/sign-in/*` routes (caller, lane L4) and `olympus/src/sources/`
+ * (implementer, lane L16; L0 Amendment 44).
+ * Made once in the engine's startup order with the executors (Amendment 43).
+ *
+ * Rules:
+ * - `completeCallback`: `state` is the callback's only authority — one sign-in begun by an
+ *   approved `connect_source`, used once (consumed before any token exchange), ended with that
+ *   approval and with the process. An unknown, used or expired `state` returns `'refused'` with
+ *   no outbound request and no write. The query is never logged or echoed; the outcome carries
+ *   no value from the request, the provider or an error.
+ * - `storeSecret`: stores the submitted values only through the credential store; they appear
+ *   in no reply and no log line.
+ */
+export interface SignInDoor {
+  completeCallback(input: SignInCallbackInput): Promise<SignInCallbackOutcome>;
+  storeSecret(request: SignInSecretRequest): Promise<void>;
 }
 
 /**

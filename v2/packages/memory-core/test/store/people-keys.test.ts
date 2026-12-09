@@ -19,7 +19,7 @@ function identity(
   store: Store,
   fields: Pick<UpsertIdentityInput, 'person_id' | 'kind' | 'value_norm' | 'source'>,
 ) {
-  return store.upsertIdentity({ ...fields, link_reason: 'synthetic fixture' });
+  return store.upsertIdentity({ ...fields, link_reason: 'self' });
 }
 
 for (const [kind, value_norm, strong] of examples) {
@@ -41,7 +41,7 @@ for (const [kind, value_norm, strong] of examples) {
         display_name: 'Updated display',
         name_source: 'contact',
         is_shared: true,
-        link_reason: 'updated display provenance',
+        link_reason: 'explicit_link',
       });
       const assignment = (row: typeof original) => ({
         id: row.id,
@@ -73,7 +73,7 @@ for (const [kind, value_norm, strong] of examples) {
       assert.equal(onFirstSource.display_name, 'Updated display');
       assert.equal(onFirstSource.name_source, 'contact');
       assert.equal(onFirstSource.is_shared, true);
-      assert.equal(onFirstSource.link_reason, 'updated display provenance');
+      assert.equal(onFirstSource.link_reason, 'explicit_link');
     },
   );
 }
@@ -177,7 +177,7 @@ for (const [fromTier, intoTier] of [
         LEVEL_PRIVATE,
         Math.max(fromTier, intoTier ?? LEVEL_PRIVATE),
       ]);
-      assert.equal((await store.joinPeople(from.id, into.id, 'synthetic merge')).status, 'joined');
+      assert.equal((await store.joinPeople(from.id, into.id, 'explicit_link')).status, 'joined');
       assert.equal(await store.getPersonWithIdentities(from.id), null);
       const survivor = await store.getPersonWithIdentities(into.id);
       assert.equal(survivor?.person.is_exchanged, true);
@@ -209,18 +209,25 @@ for (const [fromTier, intoTier] of [
       );
       const joinedTier = Math.max(fromTier, intoTier ?? LEVEL_PRIVATE);
       assert.deepEqual(
-        await store.listOwnerRules({ target_kind: 'person', target_id: from.id }),
+        (await store.listOwnerRules({ target_kind: 'person', target_id: from.id }, { limit: 10 }))
+          .rules,
         [],
       );
-      const rules = await store.listOwnerRules({ target_kind: 'person', target_id: into.id });
+      const { rules } = await store.listOwnerRules(
+        { target_kind: 'person', target_id: into.id },
+        { limit: 10 },
+      );
       assert.deepEqual(
         rules.map(({ tier }) => tier),
         [joinedTier],
       );
-      const embeddedPeople = await store.listOwnerRules({
-        target_kind: 'item',
-        target_id: rows[0]!.item_id,
-      });
+      const { rules: embeddedPeople } = await store.listOwnerRules(
+        {
+          target_kind: 'item',
+          target_id: rows[0]!.item_id,
+        },
+        { limit: 10 },
+      );
       assert.equal(embeddedPeople.length, 2);
       for (const { value_json } of embeddedPeople) {
         assert.deepEqual(JSON.parse(value_json), { person_id: into.id });
@@ -237,12 +244,12 @@ storeTest(
     const snapshot = () =>
       Promise.all([from, into, owner, onlyFrom].map(({ id }) => store.getPersonWithIdentities(id)));
     const before = await snapshot();
-    assert.deepEqual(await store.joinPeople(from.id, onlyFrom.id, 'excluded fixture'), {
+    assert.deepEqual(await store.joinPeople(from.id, onlyFrom.id, 'explicit_link'), {
       status: 'refused',
       reason: 'excluded',
     });
     assert.deepEqual(await snapshot(), before);
-    assert.deepEqual(await store.joinPeople(owner.id, into.id, 'owner fixture'), {
+    assert.deepEqual(await store.joinPeople(owner.id, into.id, 'explicit_link'), {
       status: 'refused',
       reason: 'from_is_owner',
     });
@@ -260,7 +267,7 @@ storeTest(
         store.getPersonWithIdentities(into.id),
         store.listPeopleExclusions(from.id),
         store.listPeopleExclusions(into.id),
-        store.listOwnerRules(),
+        store.listOwnerRules(null, { limit: 100 }),
         store.listItems(high, { filter: { person: from.id }, limit: 10 }),
         store.listItems(high, { filter: { person: into.id }, limit: 10 }),
         store.getItem(high, rows[1]!.item_id),
@@ -272,7 +279,7 @@ storeTest(
       db.exec(`CREATE TRIGGER abort_test_person_removal BEFORE DELETE ON people
       BEGIN SELECT RAISE(ABORT, 'synthetic join abort'); END`);
       await assert.rejects(
-        async () => store.joinPeople(from.id, into.id, 'rollback fixture'),
+        async () => store.joinPeople(from.id, into.id, 'explicit_link'),
         /synthetic join abort/,
       );
       assert.deepEqual(await snapshot(), before);
