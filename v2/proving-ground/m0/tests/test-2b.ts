@@ -36,7 +36,7 @@ function fileSize(p: string): number {
   return existsSync(p) ? statSync(p).size : 0;
 }
 
-function seedBaseDb(dbPath: string, itemCount: number, namesOnlyCount: number, chunkCount: number): number {
+export function seedBaseDb(dbPath: string, itemCount: number, namesOnlyCount: number, chunkCount: number): number {
   const t0 = nowMs();
   const db = new Database(dbPath, { create: true });
   db.exec(V2_SCHEMA_SQL);
@@ -545,7 +545,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

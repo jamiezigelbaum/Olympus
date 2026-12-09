@@ -21,6 +21,7 @@ export type SchemaNode =
 export const TEST_IDS = [
   'generate',
   '1a',
+  '1a-prep',
   '1b',
   '2a',
   '2a-readers',
@@ -29,6 +30,8 @@ export const TEST_IDS = [
   '7',
   '8',
   '11',
+  '11-writers',
+  '2b-kill9',
   '12',
 ] as const;
 
@@ -101,6 +104,7 @@ export const SCRIPT_FILE_IDS = [
   'lib/v1-discover.ts',
   'lib/litert-stdio-helper.ts',
   'tests/test-1a.ts',
+  'tests/test-1a-prep.ts',
   'tests/test-1a-node.mjs',
   'tests/test-1b.ts',
   'tests/test-1b-node.mjs',
@@ -115,6 +119,8 @@ export const SCRIPT_FILE_IDS = [
   'tests/test-7.ts',
   'tests/test-8.ts',
   'tests/test-11.ts',
+  'tests/test-11-writers.ts',
+  'tests/test-2b-kill9.ts',
   'tests/test-11-node.mjs',
 ] as const;
 
@@ -187,6 +193,23 @@ export const LICENSES_8 = [
   'GPL-2.0-or-later',
   'OS-builtin',
   'unknown',
+] as const;
+
+export const VARIANTS_1AP = [
+  'base',
+  'device_cpu',
+  'cpu_threads_4',
+  'max_tokens_512',
+  'max_tokens_1024',
+  'max_tokens_8192',
+  'no_doc_prefix',
+  'title_newline',
+  'no_meta_header',
+  'no_context_line',
+  'no_modified_line',
+  'image_only',
+  'text_only',
+  'vision_tokens_70',
 ] as const;
 
 export const ARM_11 = ['bun_sqlite', 'node_better_sqlite3'] as const;
@@ -590,6 +613,11 @@ export const TEST_SCHEMAS: Record<TestId, SchemaNode> = {
       n100_ms_per_doc: numOrNull,
       peak_rss_mb: numOrNull,
       reason_code: { kind: 'enum', values: ERROR_CODES },
+      server_ctx_size: numOrNull,
+      server_batch: numOrNull,
+      server_ubatch: numOrNull,
+      call_timeout_s: numOrNull,
+      calls_done: numOrNull,
     },
   },
 
@@ -682,6 +710,135 @@ export const TEST_SCHEMAS: Record<TestId, SchemaNode> = {
             wal_bytes_after: int,
             wal_growth_bytes: int,
             rss_peak_mb: numOrNull,
+          },
+        },
+      },
+    },
+  },
+
+  '1a-prep': {
+    kind: 'object',
+    properties: {
+      ...baseHeaderProps,
+      model_mode: { kind: 'enum', values: MODEL_MODES },
+      vector_dim: int,
+      sampled_texts: int,
+      sampled_photos: int,
+      planted_variant: { kind: 'enum', values: VARIANTS_1AP, nullable: true },
+      planted_found: { kind: 'boolean', nullable: true },
+      items: {
+        kind: 'array',
+        maxItems: 64,
+        item: {
+          kind: 'object',
+          properties: {
+            index: int,
+            item_kind: { kind: 'enum', values: ITEM_KINDS_1A },
+            source: { kind: 'enum', values: SOURCE_IDS },
+            char_len: int,
+            base_input_hash_match: { kind: 'boolean', nullable: true },
+            photo_bytes_match: { kind: 'boolean', nullable: true },
+            best_variant: { kind: 'enum', values: VARIANTS_1AP, nullable: true },
+            best_cosine: numOrNull,
+          },
+        },
+      },
+      variants: {
+        kind: 'array',
+        maxItems: 64,
+        item: {
+          kind: 'object',
+          properties: {
+            variant: { kind: 'enum', values: VARIANTS_1AP },
+            applies_to: { kind: 'enum', values: ['text', 'photo', 'both'] },
+            status: { kind: 'enum', values: STATUS_CODES },
+            device: { kind: 'enum', values: DEVICE_KINDS },
+            item_count: int,
+            cosine_min: numOrNull,
+            cosine_p50: numOrNull,
+            cosine_max: numOrNull,
+          },
+        },
+      },
+      cells: {
+        kind: 'array',
+        maxItems: 1024,
+        item: {
+          kind: 'object',
+          properties: {
+            index: int,
+            variant: { kind: 'enum', values: VARIANTS_1AP },
+            cosine: numOrNull,
+            input_hash_match: { kind: 'boolean', nullable: true },
+          },
+        },
+      },
+    },
+  },
+
+  '11-writers': {
+    kind: 'object',
+    properties: {
+      ...baseHeaderProps,
+      total_items: int,
+      raise_count: int,
+      ordinary_writers: int,
+      busy_timeout_ms: int,
+      stagger_ms: num,
+      arms: {
+        kind: 'array',
+        item: {
+          kind: 'object',
+          properties: {
+            arm: { kind: 'enum', values: ARM_11 },
+            status: { kind: 'enum', values: STATUS_CODES },
+            reason_code: { kind: 'enum', values: ERROR_CODES },
+            tx_ms: numOrNull,
+            rows_updated: int,
+            writes_total: int,
+            writes_ok: int,
+            writes_failed: int,
+            writes_busy: int,
+            writes_arrived_during_tx: int,
+            ordinary_wait_p50_ms: numOrNull,
+            ordinary_wait_max_ms: numOrNull,
+            approval_ok: bool,
+            approval_wait_ms: numOrNull,
+            longest_wait_ms: numOrNull,
+          },
+        },
+      },
+    },
+  },
+
+  '2b-kill9': {
+    kind: 'object',
+    properties: {
+      ...baseHeaderProps,
+      total_items: int,
+      names_only_items: int,
+      chunks: int,
+      vectors_in_store: int,
+      arms: {
+        kind: 'array',
+        item: {
+          kind: 'object',
+          properties: {
+            arm: { kind: 'enum', values: ARM_11 },
+            status: { kind: 'enum', values: STATUS_CODES },
+            reason_code: { kind: 'enum', values: ERROR_CODES },
+            acked_writes: int,
+            wal_bytes_after_kill: int,
+            process_start_ms: numOrNull,
+            open_ms: numOrNull,
+            first_list_ms: numOrNull,
+            first_read_ms: numOrNull,
+            first_search_ms: numOrNull,
+            load_vectors_ms: numOrNull,
+            recovered_writes: int,
+            lost_acked_writes: int,
+            integrity_ok: bool,
+            wal_bytes_after_open: int,
           },
         },
       },

@@ -28,7 +28,7 @@ function fileSize(p: string): number {
   return existsSync(p) ? statSync(p).size : 0;
 }
 
-function seedRuleRaiseDb(dbPath: string, totalItems: number, raiseCount: number): void {
+export function seedRuleRaiseDb(dbPath: string, totalItems: number, raiseCount: number): void {
   const db = new Database(dbPath, { create: true });
   db.exec(V2_SCHEMA_SQL);
   db.exec('PRAGMA synchronous = OFF;');
@@ -278,7 +278,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

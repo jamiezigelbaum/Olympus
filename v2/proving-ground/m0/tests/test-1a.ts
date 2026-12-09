@@ -48,16 +48,26 @@ import { columnExists, openV1ReadOnly, tableExists } from '../lib/v1-sql.ts';
 
 type ItemKind1a = (typeof ITEM_KINDS_1A)[number];
 
-interface SampledChunk {
+export interface SampledChunk {
   itemKind: ItemKind1a;
   source: KnownSourceId;
   prompt: string;
   imagePath?: string;
   charLen: number;
   storedVector: Float32Array;
+  /** The parts of the prompt, for Test 1a-prep's variants (never written to any result). */
+  prep: {
+    title: string | null;
+    searchText: string | null;
+    mimeType: string;
+    modified: string | null;
+    boundedText: string;
+    embeddingInputHash: string | null;
+    mediaSha256: string | null;
+  };
 }
 
-function buildV1EmbeddingText(row: {
+export function buildV1EmbeddingText(row: {
   title: string | null;
   search_text: string | null;
   mime_type: string;
@@ -75,7 +85,7 @@ function buildV1EmbeddingText(row: {
   return parts.join('\n');
 }
 
-function formatV1DocumentPrompt(title: string | null, embeddingText: string): string {
+export function formatV1DocumentPrompt(title: string | null, embeddingText: string): string {
   const cleanTitle = title?.replace(/\s+/g, ' ').trim() || 'none';
   return `title: ${cleanTitle} | text: ${embeddingText}`;
 }
@@ -101,7 +111,7 @@ function classifyTextKind(source: KnownSourceId, text: string): ItemKind1a {
   return 'text_other';
 }
 
-function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: SafeError[]): SampledChunk[] {
+export function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: SafeError[]): SampledChunk[] {
   const textBuckets: Record<Exclude<ItemKind1a, 'photo'>, SampledChunk[]> = {
     non_english: [],
     short_chat: [],
@@ -130,7 +140,7 @@ function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: S
           .query(
             `SELECT i.title, ${hasSearchText ? 'i.search_text' : 'NULL AS search_text'},
                     i.mime_type, i.authored_at, i.updated_at,
-                    c.bounded_text,
+                    c.bounded_text, c.embedding_input_hash,
                     ${hasMediaPath ? 'c.media_path' : 'NULL AS media_path'},
                     ${hasMediaSha ? 'c.media_sha256' : 'NULL AS media_sha256'},
                     e.embedding
@@ -149,6 +159,7 @@ function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: S
             authored_at: string | null;
             updated_at: string | null;
             bounded_text: string;
+            embedding_input_hash: string | null;
             media_path: string | null;
             media_sha256: string | null;
             embedding: Uint8Array;
@@ -164,6 +175,15 @@ function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: S
           const vec = decodeFloat32Vector(r.embedding);
           const embedText = buildV1EmbeddingText(r);
           const prompt = formatV1DocumentPrompt(r.title, embedText);
+          const prep = {
+            title: r.title,
+            searchText: r.search_text,
+            mimeType: r.mime_type,
+            modified: r.updated_at ?? r.authored_at,
+            boundedText: r.bounded_text,
+            embeddingInputHash: r.embedding_input_hash,
+            mediaSha256: r.media_sha256,
+          };
 
           if (r.media_sha256 || r.media_path) {
             // Photos come from the photo-only query, so none is counted twice.
@@ -177,6 +197,7 @@ function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: S
                 imagePath: resolved,
                 charLen: r.bounded_text.length,
                 storedVector: new Float32Array(vec),
+                prep,
               });
             }
             continue;
@@ -190,6 +211,7 @@ function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: S
             prompt,
             charLen: r.bounded_text.length,
             storedVector: new Float32Array(vec),
+            prep,
           });
         }
       } finally {
@@ -197,7 +219,7 @@ function sampleFromV1(dataDir: string, rng: SeededRng, outDir: string, errors: S
       }
     } catch (err) {
       localLog(outDir, '1a', `store scan error (${sf.source}): ${String(err)}`);
-      errors.push(makeError('sqlite_query_failed', 'tests/test-1a.ts', 135));
+      errors.push(makeError('sqlite_query_failed', 'tests/test-1a.ts', 222));
     }
   }
 
@@ -544,7 +566,7 @@ async function main(): Promise<void> {
     const nodeRun = await runNodeChildHelperArm(nodeDriverScript, helperScript, helperSettings, samples);
     addArm(summarizeArm('node_bun_helper', nodeRun, samples));
   } else {
-    errors.push(makeError('model_missing', 'tests/test-1a.ts', 345));
+    errors.push(makeError('model_missing', 'tests/test-1a.ts', 569));
     const missing = {
       ok: false,
       device: 'unknown' as const,
@@ -582,7 +604,9 @@ async function main(): Promise<void> {
   );
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

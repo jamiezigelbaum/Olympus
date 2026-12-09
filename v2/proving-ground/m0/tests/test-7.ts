@@ -31,6 +31,12 @@ import { maxVal, minVal, nowMs, peakRssMb, percentile, round } from '../lib/stat
 import { discoverAllStoreFiles } from '../lib/v1-discover.ts';
 import { openV1ReadOnly, tableExists } from '../lib/v1-sql.ts';
 
+const SERVER_CTX = Number(process.env.M0_7_CTX ?? '8192');
+// A whole piece (up to ~4,000 chars, plus the ask and the reranker's template) must fit one
+// micro-batch: rank pooling cannot split a sequence across micro-batches.
+const SERVER_BATCH = Number(process.env.M0_7_BATCH ?? '4096');
+const CALL_TIMEOUT_S = Number(process.env.M0_7_CALL_TIMEOUT_SEC ?? '3600');
+
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = createServer();
@@ -122,7 +128,7 @@ function sampleRealPassages(dataDir: string, rng: SeededRng, count: number, outD
       }
     } catch (err) {
       localLog(outDir, '7', `chunk scan error (${sf.source}): ${String(err)}`);
-      errors.push(makeError('sqlite_query_failed', 'tests/test-7.ts', 110));
+      errors.push(makeError('sqlite_query_failed', 'tests/test-7.ts', 131));
     }
   }
   if (pool.length === 0) return [];
@@ -143,12 +149,17 @@ async function runLlamaServerRerank(
   n100Times: number[];
   device: 'cpu' | 'gpu' | 'metal' | 'unknown';
   errorCode: ErrorCode;
+  callsDone: number;
 }> {
   const port = await getFreePort();
   const useGpu = process.platform === 'darwin' ? '99' : process.env.M0_LLAMA_NGL ?? '0';
   const device: 'cpu' | 'gpu' | 'metal' = process.platform === 'darwin' ? 'metal' : useGpu !== '0' ? 'gpu' : 'cpu';
 
   const tStart = nowMs();
+  let loadMs = 0;
+  let callsDone = 0;
+  const n50Times: number[] = [];
+  const n100Times: number[] = [];
   const proc = spawn(
     llamaBin,
     [
@@ -162,7 +173,11 @@ async function runLlamaServerRerank(
       '--port',
       String(port),
       '--ctx-size',
-      '4096',
+      String(SERVER_CTX),
+      '--batch-size',
+      String(SERVER_BATCH),
+      '--ubatch-size',
+      String(SERVER_BATCH),
       '--n-gpu-layers',
       useGpu,
       '--no-webui',
@@ -189,27 +204,28 @@ async function runLlamaServerRerank(
       await Bun.sleep(200);
     }
     if (!ready) {
-      return { ok: false, loadMs: 0, n50Times: [], n100Times: [], device, errorCode: 'helper_timeout' };
+      return { ok: false, loadMs: 0, n50Times: [], n100Times: [], device, errorCode: 'helper_timeout', callsDone: 0 };
     }
-    const loadMs = nowMs() - tStart;
+    loadMs = nowMs() - tStart;
 
     const callRerank = async (docs: string[]): Promise<number> => {
       const t0 = nowMs();
       const body = JSON.stringify({ model: 'qwen3-reranker', query, documents: docs });
-      let res = await fetch(`http://127.0.0.1:${port}/v1/rerank`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body,
-      });
-      if (res.status === 404) {
-        res = await fetch(`http://127.0.0.1:${port}/reranking`, {
+      // Bun's fetch gives up after 300 s by default; a CPU-only rerank of 100 real pieces takes
+      // longer than that, so the default is off and the bound is our own, explicit one.
+      const post = (path: string) =>
+        fetch(`http://127.0.0.1:${port}${path}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body,
-        });
-      }
+          timeout: false,
+          signal: AbortSignal.timeout(CALL_TIMEOUT_S * 1000),
+        } as RequestInit);
+      let res = await post('/v1/rerank');
+      if (res.status === 404) res = await post('/reranking');
       if (!res.ok) throw new Error(`http_${res.status}`);
       await res.json();
+      callsDone++;
       return nowMs() - t0;
     };
 
@@ -218,17 +234,18 @@ async function runLlamaServerRerank(
 
     const n50Docs = passages.slice(0, Math.min(50, passages.length));
     const n100Docs = passages.slice(0, Math.min(100, passages.length));
-    const n50Times: number[] = [];
-    const n100Times: number[] = [];
 
     for (let r = 0; r < rounds; r++) {
       n50Times.push(await callRerank(n50Docs));
       n100Times.push(await callRerank(n100Docs));
     }
-    return { ok: true, loadMs, n50Times, n100Times, device, errorCode: 'none' };
+    return { ok: true, loadMs, n50Times, n100Times, device, errorCode: 'none', callsDone };
   } catch (err) {
     localLog(outDir, '7', `llama rerank error: ${String(err)}`);
-    return { ok: false, loadMs: 0, n50Times: [], n100Times: [], device, errorCode: 'helper_protocol_error' };
+    const name = err instanceof Error ? err.name : '';
+    const code: ErrorCode = name === 'TimeoutError' || name === 'AbortError' ? 'helper_timeout' : 'helper_protocol_error';
+    // Keep what finished: load time and any rounds done before the failing call.
+    return { ok: false, loadMs, n50Times, n100Times, device, errorCode: code, callsDone };
   } finally {
     proc.kill('SIGTERM');
     await new Promise((r) => proc.on('close', r));
@@ -299,21 +316,23 @@ async function main(): Promise<void> {
   let loadMs: number | null = null;
   let n50Times: number[] = [];
   let n100Times: number[] = [];
+  let callsDone: number | null = null;
 
   if (llamaBin && ggufPath) {
     modelMode = 'real_llama';
     const res = await runLlamaServerRerank(llamaBin, ggufPath, query, passages, rounds, outDir);
     device = res.device;
+    callsDone = res.callsDone;
+    if (res.loadMs > 0) loadMs = round(res.loadMs, 2);
+    n50Times = res.n50Times;
+    n100Times = res.n100Times;
     if (res.ok) {
       status = 'ok';
       reasonCode = 'none';
-      loadMs = round(res.loadMs, 2);
-      n50Times = res.n50Times;
-      n100Times = res.n100Times;
     } else {
       status = 'failed';
       reasonCode = res.errorCode;
-      errors.push(makeError(res.errorCode, 'tests/test-7.ts', 274));
+      errors.push(makeError(res.errorCode, 'tests/test-7.ts', 335));
     }
   } else if (dataMode === 'synthetic') {
     modelMode = 'synthetic_stub';
@@ -325,7 +344,7 @@ async function main(): Promise<void> {
     n50Times = stub.n50Times;
     n100Times = stub.n100Times;
   } else {
-    errors.push(makeError('model_missing', 'tests/test-7.ts', 292));
+    errors.push(makeError('model_missing', 'tests/test-7.ts', 347));
   }
 
   const n50P50 = percentile(n50Times, 50);
@@ -360,6 +379,11 @@ async function main(): Promise<void> {
     n100_ms_per_doc: n100P50 !== null ? round(n100P50 / Math.min(100, passages.length), 3) : null,
     peak_rss_mb: peakRssMb(),
     reason_code: reasonCode,
+    server_ctx_size: modelMode === 'real_llama' ? SERVER_CTX : null,
+    server_batch: modelMode === 'real_llama' ? SERVER_BATCH : null,
+    server_ubatch: modelMode === 'real_llama' ? SERVER_BATCH : null,
+    call_timeout_s: modelMode === 'real_llama' ? CALL_TIMEOUT_S : null,
+    calls_done: callsDone,
   };
 
   writeValidatedResult(outDir, '7', payload);

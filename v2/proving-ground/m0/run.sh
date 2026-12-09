@@ -8,7 +8,7 @@ set -euo pipefail
 #   run.sh validate-self-test
 #
 # Supported <test>:
-#   generate | 1a | 1b | 2a | 2a-readers | 2b | 4 | 7 | 8 | 11 | 12 | all
+#   generate | 1a | 1a-prep | 1b | 2a | 2a-readers | 2b | 2b-kill9 | 4 | 7 | 8 | 11 | 11-writers | 12 | all
 #
 # Works on Linux x86-64 and macOS arm64. Never calls v1 store code.
 # Every test validates its JSON output against its strict Rule-2 schema
@@ -51,6 +51,7 @@ run_one() {
   case "$test_id" in
     generate) script="$SCRIPT_DIR/generate.ts" ;;
     1a) script="$SCRIPT_DIR/tests/test-1a.ts" ;;
+    1a-prep) script="$SCRIPT_DIR/tests/test-1a-prep.ts" ;;
     1b) script="$SCRIPT_DIR/tests/test-1b.ts" ;;
     2a) script="$SCRIPT_DIR/tests/test-2a.ts" ;;
     2a-readers) script="$SCRIPT_DIR/tests/test-2a-readers.ts" ;;
@@ -59,6 +60,8 @@ run_one() {
     7)  script="$SCRIPT_DIR/tests/test-7.ts" ;;
     8)  script="$SCRIPT_DIR/tests/test-8.ts" ;;
     11) script="$SCRIPT_DIR/tests/test-11.ts" ;;
+    11-writers) script="$SCRIPT_DIR/tests/test-11-writers.ts" ;;
+    2b-kill9) script="$SCRIPT_DIR/tests/test-2b-kill9.ts" ;;
     *)
       echo "Unknown test: $test_id" >&2
       return 2

@@ -30,6 +30,7 @@ interface HelperSettings {
   device?: 'auto' | 'cpu' | 'gpu';
   vision?: boolean;
   visionTokensPerImage?: number;
+  maxInputTokens?: number;
   dim?: number;
 }
 
@@ -199,7 +200,7 @@ function main(): void {
     try {
       if (cacheBuf) lib.litert_lm_embedding_engine_settings_set_cache_dir(es, ptr(cacheBuf));
       lib.litert_lm_embedding_engine_settings_set_num_threads(es, settings.threads ?? 2);
-      lib.litert_lm_embedding_engine_settings_set_max_input_length(es, 2048);
+      lib.litert_lm_embedding_engine_settings_set_max_input_length(es, settings.maxInputTokens ?? 2048);
       lib.litert_lm_embedding_engine_settings_set_min_input_length(es, 128);
       lib.litert_lm_embedding_engine_settings_set_activation_data_type(es, ACTIVATION_FLOAT32);
       if (useVision) {
