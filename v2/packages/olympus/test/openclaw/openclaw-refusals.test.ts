@@ -140,11 +140,13 @@ test('must-hold: engine refusals map to a closed list of kinds', async () => {
           rejected.push(`${name} via ${where}`);
         }
       }
-      for (const output of [read, delivery]) {
-        if (output.status === 'fulfilled') {
-          expect(output.value.isError).toBe(true);
-          expect(output.value.content.some(({ text }) => text.trim().length > 0)).toBe(true);
-        }
+      if (read.status === 'fulfilled') {
+        expect(read.value.isError).toBe(true);
+        expect(read.value.content.some(({ text }) => text.trim().length > 0)).toBe(true);
+      }
+      if (delivery.status === 'fulfilled') {
+        expect(delivery.value.content.some(({ text }) => text.trim().length > 0)).toBe(true);
+        expect(JSON.stringify(delivery.value)).not.toContain(part);
       }
       for (const [where, value] of Object.entries({
         hook,
