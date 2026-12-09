@@ -1,5 +1,5 @@
 // Wall 1 & Wall 2 sandboxed media preparation via ffmpeg (audio -> 16 kHz mono WAV, image -> clean PNG).
-// Magic-byte format allowlist (never playlists/concat) and raw PCM silence chunk planning; zero container parsing.
+// Magic-byte format allowlist (never playlists/concat) and bounded chunk-by-chunk PCM silence cutting.
 
 import { open, readFile, stat, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
@@ -27,18 +27,10 @@ export interface AudioProgress {
   readonly cutAtSilence: boolean;
 }
 
-interface SilenceInterval {
-  readonly startSec: number;
-  readonly endSec: number;
-}
-
-interface PcmChunkPlan {
-  readonly index: number;
-  readonly startByte: number;
-  readonly endByte: number;
-  readonly startSec: number;
-  readonly endSec: number;
+interface WindowCutDecision {
+  readonly cutByte: number;
   readonly cutAtSilence: boolean;
+  readonly nextCarrySilenceStart: number | null;
 }
 
 export interface PreparedAudioChunk {
@@ -73,7 +65,8 @@ const RIFF_TYPE_OFFSET = 8; // number-ok: RIFF/FORM subtype tag offset
 const PCM_SAMPLE_RATE = 16000; // number-ok: canonical 16 kHz transcribe rate
 const PCM_BLOCK_ALIGN = 2;
 const PCM_BYTE_RATE = PCM_SAMPLE_RATE * PCM_BLOCK_ALIGN;
-const SILENCE_FILTER = 'silencedetect=noise=-35dB:d=0.3';
+const SILENCE_AMPLITUDE_THRESHOLD = 582; // number-ok: -35 dBFS threshold for signed 16-bit PCM
+const SILENCE_MIN_BYTES = Math.round(0.3 * PCM_BYTE_RATE);
 const MPEG_SYNC_HI = 0xff; // number-ok: MPEG/ADTS frame sync high byte
 const MPEG_SYNC_MASK = 0xe0; // number-ok: MPEG frame sync mask
 const MPEG_LAYER_MASK = 0x06; // number-ok: MPEG layer bits mask
@@ -163,99 +156,64 @@ export async function sniffMediaDemuxer(
   }
 }
 
-function parseSilenceDetect(stderr: string, durationSec: number): readonly SilenceInterval[] {
-  const intervals: SilenceInterval[] = [];
-  let pendingStart: number | null = null;
-  for (const line of stderr.split('\n')) {
-    const startMatch = /silence_start:\s*([0-9.+-]+)/.exec(line);
-    if (startMatch) {
-      const start = Number(startMatch[1]);
-      if (Number.isFinite(start)) pendingStart = Math.max(0, start);
-      continue;
-    }
-    const endMatch = /silence_end:\s*([0-9.+-]+)/.exec(line);
-    if (endMatch) {
-      const end = Number(endMatch[1]);
-      const start = pendingStart ?? Math.max(0, end);
-      if (Number.isFinite(end) && end >= start) {
-        intervals.push({ startSec: start, endSec: Math.min(durationSec, end) });
+/**
+ * Scans one PCM window (<= AUDIO_CHUNK_MAX_SECONDS) for the latest qualifying silence,
+ * carrying any silence run that started before this window in O(1) state.
+ */
+function chooseChunkCut(
+  buf: Buffer,
+  windowStartByte: number,
+  windowLength: number,
+  carrySilenceStart: number | null,
+): WindowCutDecision {
+  const windowEndByte = windowStartByte + windowLength;
+  let openStart = carrySilenceStart;
+  let bestStart = -1;
+  let bestEnd = -1;
+  for (let off = 0; off < windowLength; off += PCM_BLOCK_ALIGN) {
+    const silent = Math.abs(buf.readInt16LE(off)) <= SILENCE_AMPLITUDE_THRESHOLD;
+    if (silent) {
+      if (openStart === null) openStart = windowStartByte + off;
+    } else if (openStart !== null) {
+      const endByte = windowStartByte + off;
+      if (endByte > windowStartByte && endByte - openStart >= SILENCE_MIN_BYTES) {
+        bestStart = openStart;
+        bestEnd = endByte;
       }
-      pendingStart = null;
+      openStart = null;
     }
   }
-  if (pendingStart !== null && durationSec >= pendingStart) {
-    intervals.push({ startSec: pendingStart, endSec: durationSec });
+  if (openStart !== null && windowEndByte - openStart >= SILENCE_MIN_BYTES) {
+    bestStart = openStart;
+    bestEnd = windowEndByte;
   }
-  return intervals;
+  if (bestEnd > windowStartByte) {
+    const overlapStart = Math.max(bestStart, windowStartByte);
+    const overlapEnd = Math.min(bestEnd, windowEndByte);
+    const rawCut = bestStart > windowStartByte ? (overlapStart + overlapEnd) / 2 : overlapEnd;
+    const cutByte = Math.floor(rawCut / PCM_BLOCK_ALIGN) * PCM_BLOCK_ALIGN;
+    if (cutByte > windowStartByte && cutByte <= windowEndByte) {
+      const nextCarrySilenceStart =
+        cutByte < bestEnd || bestEnd === windowEndByte ? bestStart : null;
+      return { cutByte, cutAtSilence: true, nextCarrySilenceStart };
+    }
+  }
+  return { cutByte: windowEndByte, cutAtSilence: false, nextCarrySilenceStart: openStart };
 }
 
-/** Plans sample-aligned raw PCM chunks bounded only by AUDIO_CHUNK_MAX_SECONDS. */
-function planPcmChunks(
-  totalBytes: number,
-  maxChunkSec: number,
-  silences: readonly SilenceInterval[],
-): readonly PcmChunkPlan[] {
-  const durationSec = totalBytes / PCM_BYTE_RATE;
-  const maxStep = Math.max(
-    PCM_BLOCK_ALIGN,
-    Math.floor(Math.floor(maxChunkSec * PCM_BYTE_RATE) / PCM_BLOCK_ALIGN) * PCM_BLOCK_ALIGN,
-  );
-  if (totalBytes <= maxStep) {
-    return [
-      {
-        index: 0,
-        startByte: 0,
-        endByte: totalBytes,
-        startSec: 0,
-        endSec: durationSec,
-        cutAtSilence: false,
-      },
-    ];
+async function readPcmWindow(
+  fh: Awaited<ReturnType<typeof open>>,
+  buf: Buffer,
+  length: number,
+  position: number,
+): Promise<number> {
+  let total = 0;
+  while (total < length) {
+    const { bytesRead } = await fh.read(buf, total, length - total, position + total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
   }
-  const sorted = [...silences].sort((a, b) => a.startSec - b.startSec);
-  const plans: PcmChunkPlan[] = [];
-  for (let startByte = 0, index = 0; startByte < totalBytes; index += 1) {
-    if (totalBytes - startByte <= maxStep) {
-      plans.push({
-        index,
-        startByte,
-        endByte: totalBytes,
-        startSec: startByte / PCM_BYTE_RATE,
-        endSec: durationSec,
-        cutAtSilence: false,
-      });
-      break;
-    }
-    const startSec = startByte / PCM_BYTE_RATE;
-    const limitByte = startByte + maxStep;
-    const limitSec = limitByte / PCM_BYTE_RATE;
-    let cutByte = limitByte;
-    let cutAtSilence = false;
-    for (let j = sorted.length - 1; j >= 0; j -= 1) {
-      const s = sorted[j]!;
-      const overlapStart = Math.max(s.startSec, startSec);
-      const overlapEnd = Math.min(s.endSec, limitSec);
-      if (overlapEnd <= overlapStart) continue;
-      const cutSec = s.startSec > startSec ? (overlapStart + overlapEnd) / 2 : overlapEnd;
-      const aligned =
-        Math.floor(Math.floor(cutSec * PCM_BYTE_RATE) / PCM_BLOCK_ALIGN) * PCM_BLOCK_ALIGN;
-      if (aligned > startByte && aligned <= limitByte) {
-        cutByte = aligned;
-        cutAtSilence = true;
-        break;
-      }
-    }
-    plans.push({
-      index,
-      startByte,
-      endByte: cutByte,
-      startSec,
-      endSec: cutByte / PCM_BYTE_RATE,
-      cutAtSilence,
-    });
-    startByte = cutByte;
-  }
-  return plans;
+  return Math.floor(total / PCM_BLOCK_ALIGN) * PCM_BLOCK_ALIGN;
 }
 
 interface FfmpegBaseOpts {
@@ -306,7 +264,6 @@ export async function prepareAudioInSandbox(
   const demuxer = await sniffMediaDemuxer(opts.inputPath, 'audio').catch(() => null);
   if (!demuxer) return { ok: false, error: 'invalid_media', retryable: false };
   const samplesPath = join(opts.scratchDir, 'samples.s16le');
-  let silenceStderr = '';
   let sawCorrupt = false;
   const decodeArgs = [
     ...'-y -nostdin -hide_banner -protocol_whitelist file -f'.split(' '),
@@ -314,8 +271,6 @@ export async function prepareAudioInSandbox(
     '-i',
     opts.inputPath,
     ...FFMPEG_AUDIO_DEC_OUT,
-    '-af',
-    SILENCE_FILTER,
     '-ar',
     String(PCM_SAMPLE_RATE),
     samplesPath,
@@ -327,9 +282,6 @@ export async function prepareAudioInSandbox(
     'audio-decode',
     'audio_prep_failed',
     (line) => {
-      if (line.includes('silence_start:') || line.includes('silence_end:')) {
-        silenceStderr += `${line}\n`;
-      }
       if (/packet corrupt|corrupt input packet/i.test(line)) sawCorrupt = true;
     },
   );
@@ -337,20 +289,20 @@ export async function prepareAudioInSandbox(
   const st = await stat(samplesPath).catch(() => null);
   const alignedSize = st ? Math.floor(st.size / PCM_BLOCK_ALIGN) * PCM_BLOCK_ALIGN : 0;
   if (alignedSize === 0) return { ok: false, error: 'audio_truncated', retryable: false };
-  const plans = planPcmChunks(
-    alignedSize,
-    opts.maxChunkSeconds,
-    parseSilenceDetect(silenceStderr, alignedSize / PCM_BYTE_RATE),
+  const maxStep = Math.max(
+    PCM_BLOCK_ALIGN,
+    Math.floor(Math.floor(opts.maxChunkSeconds * PCM_BYTE_RATE) / PCM_BLOCK_ALIGN) *
+      PCM_BLOCK_ALIGN,
   );
-  const rawPcm = plans.length > 1 || alignedSize !== st!.size ? await readFile(samplesPath) : null;
   const chunks: PreparedAudioChunk[] = [];
-  for (const plan of plans) {
-    let pcmPath = samplesPath;
-    if (rawPcm) {
-      pcmPath = join(opts.scratchDir, `chunk-${plan.index}.s16le`);
-      await writeFile(pcmPath, rawPcm.subarray(plan.startByte, plan.endByte), { flag: 'wx' });
-    }
-    const wavPath = join(opts.scratchDir, `chunk-${plan.index}.wav`);
+  const encodeChunk = async (
+    pcmPath: string,
+    index: number,
+    startSec: number,
+    endSec: number,
+    cutAtSilence: boolean,
+  ): Promise<PrepFailure | null> => {
+    const wavPath = join(opts.scratchDir, `chunk-${index}.wav`);
     const encArgs = [
       ...FFMPEG_QUIET_IN,
       ...'-f s16le -ac 1 -ar'.split(' '),
@@ -368,13 +320,44 @@ export async function prepareAudioInSandbox(
       'audio_prep_failed',
     );
     if (!enc.ok) return enc;
-    chunks.push({
-      path: wavPath,
-      startSec: plan.startSec,
-      endSec: plan.endSec,
-      cutAtSilence: plan.cutAtSilence,
-    });
+    chunks.push({ path: wavPath, startSec, endSec, cutAtSilence });
+    return null;
+  };
+  if (alignedSize <= maxStep && alignedSize === st!.size) {
+    const fail = await encodeChunk(samplesPath, 0, 0, alignedSize / PCM_BYTE_RATE, false);
+    if (fail) return fail;
+  } else {
+    const fh = await open(samplesPath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(Math.min(alignedSize, maxStep));
+      let startByte = 0;
+      let carrySilenceStart: number | null = null;
+      for (let index = 0; startByte < alignedSize; index += 1) {
+        const want = Math.min(maxStep, alignedSize - startByte);
+        const readLen = await readPcmWindow(fh, buf, want, startByte);
+        if (readLen === 0) break;
+        const isFinalWindow = startByte + readLen >= alignedSize;
+        const decision: WindowCutDecision = isFinalWindow
+          ? { cutByte: startByte + readLen, cutAtSilence: false, nextCarrySilenceStart: null }
+          : chooseChunkCut(buf, startByte, readLen, carrySilenceStart);
+        const pcmPath = join(opts.scratchDir, `chunk-${index}.s16le`);
+        await writeFile(pcmPath, buf.subarray(0, decision.cutByte - startByte), { flag: 'wx' });
+        const fail = await encodeChunk(
+          pcmPath,
+          index,
+          startByte / PCM_BYTE_RATE,
+          decision.cutByte / PCM_BYTE_RATE,
+          decision.cutAtSilence,
+        );
+        if (fail) return fail;
+        startByte = decision.cutByte;
+        carrySilenceStart = decision.nextCarrySilenceStart;
+      }
+    } finally {
+      await fh.close();
+    }
   }
+  if (chunks.length === 0) return { ok: false, error: 'audio_truncated', retryable: false };
   return {
     ok: true,
     chunks,
