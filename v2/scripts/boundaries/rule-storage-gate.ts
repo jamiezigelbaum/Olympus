@@ -9,12 +9,13 @@ import {
   isModuleSpecifierNode,
   isUnitTestFile,
   matchedMethodReference,
+  matchedStoreFactoryImport,
   matchedStoreInternalImport,
   staticStringValue,
   templateSqlText,
   type ModuleEdge,
 } from '../check-boundaries-ast.ts';
-import { isCheckerFile, isTestOrConformance, type AddBreach } from './types.ts';
+import { COMPOSITION_ROOT, isCheckerFile, isTestOrConformance, type AddBreach } from './types.ts';
 
 const IMPORT_SETTLED_METHODS = new Set(['importSettledItem']);
 const OWNER_RULE_WRITE_METHODS = new Set([
@@ -25,6 +26,7 @@ const OWNER_RULE_WRITE_METHODS = new Set([
 
 export interface Rule3FileContext {
   readonly inStore: boolean;
+  readonly inStoreTest: boolean;
   readonly isV1ArchiveWriter: boolean;
   readonly inReadOnlySqlExemption: boolean;
   readonly inCoreIndex: boolean;
@@ -49,6 +51,7 @@ export function prepareRule3File(params: {
 }): Rule3FileContext {
   const { rootDir, rel, edges, add } = params;
   const inStore = rel.startsWith('packages/memory-core/src/store/');
+  const inStoreTest = rel.startsWith('packages/memory-core/test/store/');
   const inGate = rel.startsWith('packages/olympus/src/gate/');
   const inMigrator = rel.startsWith('tools/migrate-v1/');
   const inMigratorRead = rel.startsWith('tools/migrate-v1/src/read/');
@@ -66,11 +69,13 @@ export function prepareRule3File(params: {
   const allowElevatedScope = inGate || inTypesDef || isTestFile;
   const allowImportSettled = inMigrator || inStore || inContracts || isTestFile;
   const allowOwnerRuleWrite = inGate || inMigrator || inStore || inContracts || isTestFile;
+  const allowStoreFactoryImport =
+    rel === COMPOSITION_ROOT || inStore || isUnitTestFile(rel) || isChecker;
 
   const elevatedAliases = new Set<string>(['createElevatedReadScope']);
   for (const edge of edges) {
     const allowedBuiltinSqliteDriver =
-      (inReadOnlySqlExemption || isV1ArchiveWriter) &&
+      (inReadOnlySqlExemption || isV1ArchiveWriter || inStoreTest) &&
       edge.kind !== 'export' &&
       edge.specifier !== null &&
       BUILTIN_SQLITE_DRIVER_PACKAGES.has(edge.specifier);
@@ -87,9 +92,14 @@ export function prepareRule3File(params: {
         `imports SQL driver "${edge.specifier}" outside memory-core/src/store/**`,
       );
     }
-    if (!inStore && !isUnitTestFile(rel) && !isChecker && edge.specifier) {
+    if (!inStore && !isChecker && edge.specifier) {
       const internalMod = matchedStoreInternalImport(rootDir, rel, edge.specifier);
-      if (internalMod !== null) {
+      const allowedInternal =
+        internalMod !== null &&
+        (internalMod === 'store/driver.ts'
+          ? inStoreTest && edge.kind !== 'export'
+          : isUnitTestFile(rel));
+      if (internalMod !== null && !allowedInternal) {
         add(
           3,
           rel,
@@ -97,6 +107,19 @@ export function prepareRule3File(params: {
           `imports store internal "${internalMod}" outside memory-core/src/store/**`,
         );
       }
+    }
+    if (
+      !allowStoreFactoryImport &&
+      !edge.isTypeOnly &&
+      edge.specifier &&
+      matchedStoreFactoryImport(rootDir, rel, edge.specifier)
+    ) {
+      add(
+        3,
+        rel,
+        edge.line,
+        `value-imports store factory "${edge.specifier}" outside ${COMPOSITION_ROOT}`,
+      );
     }
     if (!allowElevatedScope && !inCoreIndex) {
       for (const b of edge.namedBindings) {
@@ -115,6 +138,7 @@ export function prepareRule3File(params: {
 
   return {
     inStore,
+    inStoreTest,
     isV1ArchiveWriter,
     inReadOnlySqlExemption,
     inCoreIndex,
@@ -133,7 +157,13 @@ export function checkRule3AstNode(
   ctx: Rule3FileContext,
   add: AddBreach,
 ): void {
-  if (!ctx.inStore && !ctx.isV1ArchiveWriter && !ctx.isChecker && !isModuleSpecifierNode(node)) {
+  if (
+    !ctx.inStore &&
+    !ctx.inStoreTest &&
+    !ctx.isV1ArchiveWriter &&
+    !ctx.isChecker &&
+    !isModuleSpecifierNode(node)
+  ) {
     const sqlText =
       staticStringValue(node) ?? (ts.isTemplateExpression(node) ? templateSqlText(node) : null);
     if (sqlText !== null) {

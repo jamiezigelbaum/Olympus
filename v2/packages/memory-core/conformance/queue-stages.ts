@@ -247,4 +247,227 @@ export function registerQueueStageConformance(helpers: QueueStageHelpers): void 
       }
     });
   });
+
+  test('A16: idle cycle calls Store.settleJournal(), status() carries its last answer, and it is not called while work is in flight', async () => {
+    await withTempDir('olympus-queue-journal-', async (dir) => {
+      const harness = await makeQueue(dir);
+      try {
+        const elevatedScope = makeElevatedScope('conformance-queue-journal');
+        const owedSince = Date.UTC(2026, 11, 9, 0, 15, 0);
+        const noopSort: SortStage = {
+          async sort() {
+            return { verdicts: [], undecided: [] };
+          },
+        };
+
+        // 1. Store answering a timestamp: status().journal_clear_owed_since carries it after one idle cycle.
+        let owedCalls = 0;
+        const owedStore: Store = new Proxy(harness.store, {
+          get(target, prop, receiver) {
+            if (prop === 'settleJournal') {
+              return async () => {
+                owedCalls += 1;
+                return { clear_owed_since: owedSince };
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+        const queueOwed = harness.createQueue(
+          buildDeps(harness, {
+            store: owedStore,
+            sortStage: noopSort,
+            elevatedScope,
+          }),
+        );
+        await queueOwed.start();
+        try {
+          await waitUntil(async () => {
+            if (owedCalls < 1) return false;
+            return (await queueOwed.status()).journal_clear_owed_since === owedSince;
+          }, 'idle cycle called settleJournal() and updated status().journal_clear_owed_since');
+        } finally {
+          await queueOwed.stop();
+        }
+        expect((await queueOwed.status()).journal_clear_owed_since).toBe(owedSince);
+
+        // 2. Store answering null: status().journal_clear_owed_since is null after one idle cycle.
+        let nullCalls = 0;
+        const nullStore: Store = new Proxy(harness.store, {
+          get(target, prop, receiver) {
+            if (prop === 'settleJournal') {
+              return async () => {
+                nullCalls += 1;
+                return { clear_owed_since: null };
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+        const queueNull = harness.createQueue(
+          buildDeps(harness, {
+            store: nullStore,
+            sortStage: noopSort,
+            elevatedScope,
+          }),
+        );
+        await queueNull.start();
+        try {
+          await waitUntil(
+            () => nullCalls >= 1,
+            'idle cycle called settleJournal() when clear_owed_since is null',
+          );
+          expect((await queueNull.status()).journal_clear_owed_since).toBeNull();
+        } finally {
+          await queueNull.stop();
+        }
+
+        // 3. settleJournal() is not called while work is in flight, and runs once idle.
+        const account = await harness.store.upsertAccount({
+          source: 'synthetic-source',
+          part: 'default',
+          external_account_id: 'acct-queue-journal',
+          display_name: 'Queue Journal Account',
+        });
+        const itemBody = 'Item pending judge while settleJournal must wait for idle';
+        const seeded = await harness.store.upsertItem({
+          account_id: account.id,
+          source: 'synthetic-source',
+          external_id: 'ext-queue-journal-work',
+          media_kind: 'text',
+          title: 'Journal work item',
+          body_text: itemBody,
+          body_hash: 'hash-journal-work-1',
+          saved_at: Date.UTC(2026, 11, 9, 0, 16),
+          extract_status: 'ready',
+          chunks: [
+            {
+              chunk_index: 0,
+              start_char: 0,
+              end_char: itemBody.length,
+              text: itemBody,
+              text_hash: 'ch-journal-work-1',
+              embedding: new Uint8Array(new Float32Array([1, 0, 0, 0]).buffer),
+              embedding_model: 'synthetic-embed',
+              embedding_dim: 4,
+              index_version: 'v1',
+            },
+          ],
+        });
+        const workItemId = seeded.item_id;
+
+        let workInFlight = false;
+        let calledWhileInFlight = false;
+        let workSettleCalls = 0;
+
+        let markSortEntered!: () => void;
+        const sortEntered = new Promise<void>((resolve) => {
+          markSortEntered = resolve;
+        });
+        let releaseSort!: () => void;
+        const sortGate = new Promise<void>((resolve) => {
+          releaseSort = resolve;
+        });
+        let markWriteEntered!: () => void;
+        const writeEntered = new Promise<void>((resolve) => {
+          markWriteEntered = resolve;
+        });
+        let releaseWrite!: () => void;
+        const writeGate = new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+
+        const gatedStore: Store = new Proxy(harness.store, {
+          get(target, prop, receiver) {
+            if (prop === 'settleJournal') {
+              return async () => {
+                workSettleCalls += 1;
+                if (workInFlight) calledWhileInFlight = true;
+                return { clear_owed_since: null };
+              };
+            }
+            if (prop === 'recordJudgeVerdict') {
+              return async (input: RecordJudgeVerdictInput) => {
+                if (input.item_id === workItemId) {
+                  markWriteEntered();
+                  await writeGate;
+                }
+                try {
+                  return await target.recordJudgeVerdict(input);
+                } finally {
+                  if (input.item_id === workItemId) {
+                    workInFlight = false;
+                  }
+                }
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+
+        const gatedSort: SortStage = {
+          async sort(items) {
+            workInFlight = true;
+            markSortEntered();
+            await sortGate;
+            return {
+              verdicts: items.map((item) => ({
+                item_id: item.item_id,
+                judged_hash: item.body_hash,
+                level: LEVEL_PRIVATE,
+                judge_version: 'conformance-v1',
+                model: 'synthetic-sort',
+                reason: 'benign',
+              })),
+              undecided: [],
+            };
+          },
+        };
+
+        const queueWork = harness.createQueue(
+          buildDeps(harness, {
+            store: gatedStore,
+            sortStage: gatedSort,
+            elevatedScope,
+            activeIndexVersion: 'v1',
+          }),
+        );
+        await queueWork.start();
+        try {
+          await waitUntil(() => workInFlight, 'queue started sort work');
+          await sortEntered;
+          await sleepMs(50);
+          expect(workSettleCalls).toBe(0);
+          expect(calledWhileInFlight).toBe(false);
+          releaseSort();
+
+          await writeEntered;
+          await sleepMs(50);
+          expect(workSettleCalls).toBe(0);
+          expect(calledWhileInFlight).toBe(false);
+          releaseWrite();
+
+          await waitUntil(async () => {
+            const item = await harness.store.getItem(elevatedScope, workItemId);
+            return (
+              item?.tier === LEVEL_PRIVATE && item.tier_source === 'judge' && workSettleCalls >= 1
+            );
+          }, 'work finished and subsequent idle cycle called settleJournal()');
+        } finally {
+          releaseSort();
+          releaseWrite();
+          await queueWork.stop();
+        }
+
+        expect(calledWhileInFlight).toBe(false);
+        expect(workSettleCalls).toBeGreaterThanOrEqual(1);
+        expect((await queueWork.status()).journal_clear_owed_since).toBeNull();
+      } finally {
+        await harness.cleanup?.();
+      }
+    });
+  });
 }
