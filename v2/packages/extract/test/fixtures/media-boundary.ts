@@ -12,7 +12,7 @@ import type {
   SeeJobInput,
   TranscribeJobInput,
 } from '@olympus/memory-core';
-import { makeMultiPagePdf, makeWav } from '../../../../proving-ground/archive/formats.ts';
+import { makeMultiPagePdf } from '../../../../proving-ground/archive/formats.ts';
 import { toRecordExtractResultInput } from '../../src/boundary.ts';
 
 export const canary = {
@@ -108,9 +108,18 @@ export function taggedPng(): Buffer {
 }
 
 export function taggedWav(seconds: number): Buffer {
-  const sourceRate = 8000; // number-ok: made-up archive WAV format
+  const sourceRate = 8000; // number-ok: synthetic unsigned PCM sample rate
   const toneHz = 440; // number-ok: synthetic fixture tone
-  const wav = Buffer.from(makeWav(seconds * sourceRate, toneHz));
+  // Keep the original unsigned mono PCM fixture after LH moved to generated speech.
+  const samples = Buffer.alloc(seconds * sourceRate);
+  for (let i = 0; i < samples.length; i++) {
+    samples[i] = Math.round(128 + 48 * Math.sin((2 * Math.PI * toneHz * i) / sourceRate)); // number-ok: unsigned PCM offset and tone amplitude
+  }
+  const header = Buffer.from(
+    '524946460000000057415645666d74201000000001000100401f0000401f0000010008006461746100000000',
+    'hex',
+  );
+  header.writeUInt32LE(samples.length, 40); // number-ok: WAV data length field
   const tag = Buffer.from(canary.audio + '\0');
   const info = Buffer.alloc(20); // number-ok: RIFF LIST/INFO and INAM headers
   info.write('LIST');
@@ -119,7 +128,12 @@ export function taggedWav(seconds: number): Buffer {
   info.writeUInt32LE(tag.length, 16); // number-ok: INAM length offset
   const list = Buffer.concat([info, tag, Buffer.alloc(tag.length % 2)]);
   const dataOffset = 36; // number-ok: archive WAV data chunk offset
-  const result = Buffer.concat([wav.subarray(0, dataOffset), list, wav.subarray(dataOffset)]);
+  const result = Buffer.concat([
+    header.subarray(0, dataOffset),
+    list,
+    header.subarray(dataOffset),
+    samples,
+  ]);
   result.writeUInt32LE(result.length - 8, 4); // number-ok: RIFF size field
   return result;
 }
