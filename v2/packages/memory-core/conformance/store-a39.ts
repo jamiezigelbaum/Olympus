@@ -41,7 +41,7 @@ function writeIdentity(store: Store, personId: string, value: string, write: Nam
     ...identityKey(value),
     ...write,
     person_id: personId,
-    link_reason: 'synthetic observation',
+    link_reason: 'explicit_link',
   });
 }
 
@@ -133,7 +133,7 @@ export function registerStoreA39Conformance({ makeStore, makeOptions }: StoreCor
               } else if (step === 'right') {
                 await write('right', rightWrite);
               } else {
-                const join = await store.joinPeople(left.id, right.id, 'synthetic match');
+                const join = await store.joinPeople(left.id, right.id, 'explicit_link');
                 expect(join.status).toBe('joined');
                 people.delete(left.id);
                 for (const history of histories.values()) {

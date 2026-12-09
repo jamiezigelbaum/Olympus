@@ -71,7 +71,7 @@ export async function seedEmailWithTwoAttachments(
     value_norm: 'alice@example.test',
     display_name: 'Alice Vance',
     name_source: 'contact',
-    link_reason: 'exact_email',
+    link_reason: 'shared_email',
     source: 'synthetic-source',
   });
 

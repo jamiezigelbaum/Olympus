@@ -41,7 +41,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             value_norm: 'walker-1',
             display_name: 'Walker (Alpha)',
             name_source: 'profile',
-            link_reason: 'source_handle',
+            link_reason: 'explicit_link',
             source: 'synthetic-alpha',
           });
           const handleSrc2 = await store.upsertIdentity({
@@ -50,7 +50,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             value_norm: 'walker-1',
             display_name: 'Walker (Beta)',
             name_source: 'profile',
-            link_reason: 'source_handle',
+            link_reason: 'explicit_link',
             source: 'synthetic-beta',
           });
           expect(handleSrc1.id).not.toBe(handleSrc2.id);
@@ -95,7 +95,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             display_name: 'Sam Raw',
             name_source: 'raw',
             is_shared: false,
-            link_reason: 'email_seen',
+            link_reason: 'shared_email',
             source: 'synthetic-mail-a',
           });
           const emailSecond = await store.upsertIdentity({
@@ -105,7 +105,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             display_name: 'Sam Contact',
             name_source: 'contact',
             is_shared: true,
-            link_reason: 'address_book',
+            link_reason: 'explicit_link',
             source: 'synthetic-mail-b',
           });
           expect(emailSecond.id).toBe(emailFirst.id);
@@ -114,7 +114,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
           expect(emailSecond.display_name).toBe('Sam Contact');
           expect(emailSecond.name_source).toBe('contact');
           expect(emailSecond.is_shared).toBe(true);
-          expect(emailSecond.link_reason).toBe('address_book');
+          expect(emailSecond.link_reason).toBe('explicit_link');
 
           // findIdentity ignores source for strong kinds (email and phone).
           expect(
@@ -133,7 +133,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             value_norm: '+15550001111',
             display_name: null,
             name_source: 'raw',
-            link_reason: 'phone_seen',
+            link_reason: 'shared_phone',
             source: 'synthetic-chat-a',
           });
           const phoneSecond = await store.upsertIdentity({
@@ -142,7 +142,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             value_norm: '+15550001111',
             display_name: 'Sam Phone',
             name_source: 'contact',
-            link_reason: 'contact_card',
+            link_reason: 'explicit_link',
             source: 'synthetic-chat-b',
           });
           expect(phoneSecond.id).toBe(phoneFirst.id);
@@ -166,7 +166,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             display_name: 'Walker Renamed',
             name_source: 'contact',
             is_shared: false,
-            link_reason: 'updated_profile',
+            link_reason: 'explicit_link',
             source: 'synthetic-alpha',
           });
           expect(handleAttemptMove.id).toBe(handleSrc1.id);
@@ -227,7 +227,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             value_norm: 'from@example.test',
             display_name: 'From',
             name_source: 'contact',
-            link_reason: 'seed',
+            link_reason: 'explicit_link',
             source: 'synthetic-mail-a',
           });
           const idInto = await store.upsertIdentity({
@@ -236,7 +236,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             value_norm: 'into-handle',
             display_name: 'Into',
             name_source: 'profile',
-            link_reason: 'seed',
+            link_reason: 'explicit_link',
             source: 'synthetic-chat-a',
           });
           await store.upsertIdentity({
@@ -245,7 +245,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
             value_norm: 'excl@example.test',
             display_name: 'Excluded',
             name_source: 'contact',
-            link_reason: 'seed',
+            link_reason: 'explicit_link',
             source: 'synthetic-mail-a',
           });
 
@@ -325,21 +325,25 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
           expect(await store.joinPeople(personFrom.id, personFrom.id, 'self')).toEqual({
             status: 'same',
           });
-          expect(await store.joinPeople('missing-person-id', personInto.id, 'missing')).toEqual({
+          expect(
+            await store.joinPeople('missing-person-id', personInto.id, 'explicit_link'),
+          ).toEqual({
             status: 'refused',
             reason: 'not_found',
           });
-          expect(await store.joinPeople(personFrom.id, 'missing-person-id', 'missing')).toEqual({
+          expect(
+            await store.joinPeople(personFrom.id, 'missing-person-id', 'explicit_link'),
+          ).toEqual({
             status: 'refused',
             reason: 'not_found',
           });
-          expect(await store.joinPeople(owner.id, personInto.id, 'owner-from')).toEqual({
+          expect(await store.joinPeople(owner.id, personInto.id, 'explicit_link')).toEqual({
             status: 'refused',
             reason: 'from_is_owner',
           });
 
           // Refused for excluded pair with nothing changed.
-          expect(await store.joinPeople(personFrom.id, personExcluded.id, 'excluded-pair')).toEqual(
+          expect(await store.joinPeople(personFrom.id, personExcluded.id, 'explicit_link')).toEqual(
             {
               status: 'refused',
               reason: 'excluded',
@@ -359,7 +363,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
           expect((await store.getItem(privScope, itemInto.item_id))?.tier).toBe(LEVEL_PRIVATE);
 
           // Actual join: personFrom -> personInto.
-          const joined = await store.joinPeople(personFrom.id, personInto.id, 'same_email');
+          const joined = await store.joinPeople(personFrom.id, personInto.id, 'shared_email');
           expect(joined.status).toBe('joined');
           if (joined.status === 'joined') {
             expect(joined.affected_item_count).toBeGreaterThanOrEqual(1);
@@ -383,10 +387,12 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
                 (e.person_a_id === personExcluded.id && e.person_b_id === personInto.id),
             ),
           ).toBe(true);
-          expect(await store.joinPeople(personInto.id, personExcluded.id, 'blocked-now')).toEqual({
-            status: 'refused',
-            reason: 'excluded',
-          });
+          expect(await store.joinPeople(personInto.id, personExcluded.id, 'explicit_link')).toEqual(
+            {
+              status: 'refused',
+              reason: 'excluded',
+            },
+          );
 
           // Rules moved to personInto; person_about value_json updated to personInto.
           const intoTierRules = await allOwnerRules(store, {
@@ -473,7 +479,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
                 value_norm: `gen-from-${seq}`,
                 display_name: `GenFrom ${seq}`,
                 name_source: 'profile',
-                link_reason: 'seed',
+                link_reason: 'explicit_link',
                 source: 'synthetic-source',
               });
               const idInto = await store.upsertIdentity({
@@ -482,7 +488,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
                 value_norm: `gen-into-${seq}`,
                 display_name: `GenInto ${seq}`,
                 name_source: 'profile',
-                link_reason: 'seed',
+                link_reason: 'explicit_link',
                 source: 'synthetic-source',
               });
 
@@ -568,7 +574,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
                 beforeTiers.set(id, await effectiveTier(store, secScope, id));
               }
 
-              const joinRes = await store.joinPeople(pFrom.id, pInto.id, `gen-join-${seq}`);
+              const joinRes = await store.joinPeople(pFrom.id, pInto.id, 'explicit_link');
               expect(joinRes.status).toBe('joined');
 
               // Invariant: no item is ever lowered by a join.
