@@ -2,7 +2,7 @@
 // Zero network calls, zero timers, zero provider names.
 
 import { readFile } from 'node:fs/promises';
-import { LEVEL_PRIVATE, LEVEL_SECURE, ModelCallError } from '@olympus/memory-core';
+import { ModelCallError, readJudgeReply } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
 import { errMsg, safeInstanceOf } from './err-msg.ts';
 
@@ -235,55 +235,20 @@ export function validatePreparedWav(
   return { durationSeconds: sec };
 }
 
-/** Strict sort parser: every verdict must match an input (item_id, window_index) once each. */
-export function parseSortOutput(
-  rawText: string,
-  input: MC.SortJobInput,
-  spec: MC.ModelSpec,
-): MC.SortJobOutput {
-  function bad(d: string, cause?: unknown): never {
-    decodeFail(`${spec.short_name}: ${d}`, cause);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(
-      rawText
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/, '')
-        .trim(),
-    );
-  } catch (err) {
-    bad('returned non-JSON sort output', err);
-  }
-  const rawList = (parsed as { verdicts?: unknown } | null)?.verdicts;
-  const list = Array.isArray(rawList) ? rawList : Array.isArray(parsed) ? parsed : null;
-  if (!list) bad('sort output missing verdicts array');
-  const expected = new Set(input.items.map((i) => `${i.item_id}\0${i.window_index}`));
-  if (list.length !== expected.size) bad(`sort verdict count ${list.length} !== ${expected.size}`);
-
-  const seen = new Set<string>();
+/** Reads a text sort reply strictly through L0's `readJudgeReply` contract. */
+export function parseSortOutput(rawText: string, input: MC.SortJobInput): MC.SortJobOutput {
+  const expected = new Set<number>();
+  for (let i = 1; i <= input.items.length; i++) expected.add(i);
   const verdicts: MC.SortVerdict[] = [];
-  for (const entry of list) {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
-      bad('sort verdict must be an object');
-    const r = entry as Record<string, unknown>;
-    const okId = typeof r.item_id === 'string' && r.item_id.length > 0;
-    const okWin = typeof r.window_index === 'number' && Number.isInteger(r.window_index);
-    if (!okId || !okWin) bad('sort verdict missing item_id or integer window_index');
-    const id = r.item_id as string;
-    const win = r.window_index as number;
-    const key = `${id}\0${win}`;
-    if (!expected.has(key) || seen.has(key))
-      bad(`sort verdict invalid or duplicate (${id}, ${win})`);
-    seen.add(key);
-    const level: MC.SortVerdictLevel =
-      r.level === LEVEL_PRIVATE || r.level === 'Private'
-        ? LEVEL_PRIVATE
-        : r.level === LEVEL_SECURE || r.level === 'Secure'
-          ? LEVEL_SECURE
-          : bad(`invalid level ${JSON.stringify(r.level)} for "${id}"`);
-    if (typeof r.reason !== 'string') bad(`missing reason for "${id}"`);
-    verdicts.push({ item_id: id, window_index: win, level, reason: r.reason });
+  for (const [index, v] of readJudgeReply(rawText, expected)) {
+    const item = input.items[index - 1];
+    if (!item) continue;
+    verdicts.push({
+      item_id: item.item_id,
+      window_index: item.window_index,
+      level: v.level,
+      reason: v.category,
+    });
   }
   return { verdicts };
 }
@@ -364,6 +329,14 @@ function chatStep(
   };
 }
 
+export function decodeJsonBody(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    decodeFail('Malformed JSON response');
+  }
+}
+
 export function decodeSseLine(raw: string): unknown | undefined {
   const line = raw.trim();
   if (!line.startsWith('data:')) return undefined;
@@ -371,8 +344,8 @@ export function decodeSseLine(raw: string): unknown | undefined {
   if (!payload || payload === '[DONE]') return undefined;
   try {
     return JSON.parse(payload);
-  } catch (err) {
-    decodeFail('Malformed SSE JSON', err);
+  } catch {
+    decodeFail('Malformed SSE JSON');
   }
 }
 
@@ -397,8 +370,8 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
 
   if (job === 'sort') {
     const req = input as MC.SortJobInput;
-    const sys = `${req.policy_prompt}\nReturn JSON {"verdicts":[{"item_id":string,"window_index":number,"level":0|10,"reason":string}]}.`;
-    const usr = JSON.stringify(req.items);
+    const sys = req.policy_prompt;
+    const usr = JSON.stringify(req.items.map((item, idx) => ({ i: idx + 1, ...item })));
     assertMaxInputChars([sys, usr], spec);
     const body = {
       temperature: 0,
@@ -409,7 +382,7 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
       ],
     };
     return single(
-      chatStep(spec, body, extras, sys.length + usr.length, (t) => parseSortOutput(t, req, spec)),
+      chatStep(spec, body, extras, sys.length + usr.length, (t) => parseSortOutput(t, req)),
     );
   }
 

@@ -4,7 +4,6 @@ import type { ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import {
-  LEVEL_SECURE,
   MODEL_JOBS,
   ModelCallError,
   type ModelJob,
@@ -12,12 +11,12 @@ import {
   type ModelSpendReport,
 } from '@olympus/memory-core';
 import { expect, fail, test, withTempDir } from '../../../testkit.ts';
-import { makeSyntheticPcmWav } from './helpers.ts';
+import { judgeVerdict, makeSyntheticPcmWav } from './helpers.ts';
 import { bucket, finishStream, fixture, http, json } from './must-hold-endings-fixture.ts';
 
 const itemId = 'fixture-item';
 const text = 'Synthetic reply';
-const verdicts = [{ item_id: itemId, window_index: 0, level: LEVEL_SECURE, reason: text }];
+const verdicts = [judgeVerdict];
 const choices = (content: string) => ({ choices: [{ message: { content } }] });
 const deltas = (content: string) => ({ choices: [{ delta: { content } }] });
 const rank = { results: [{ index: 0, relevance_score: 1 }] };

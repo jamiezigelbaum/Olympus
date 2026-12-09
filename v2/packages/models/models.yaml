@@ -213,7 +213,6 @@ jobs:
     - venice-deepseek-v4-flash
     - local-qwen3-5-4b
     - local-qwen3-5-2b
-    - tinfoil-decision-medium
   answer:
     - tinfoil-kimi-k3-1-pro
     - tinfoil-glm-5-3
