@@ -240,7 +240,6 @@ export function createFakeEngineHarness(opts: {
   readonly credentials?: CredentialStore;
   readonly signInDoor?: SignInDoor;
   readonly queueStartDelayMs?: number;
-  readonly unsandboxedDetected?: boolean;
 }): FakeEngineHarness {
   const credentials = opts.credentials ?? createMemoryCredentialStore();
   const observedCallers: CallerContext[] = [];
@@ -655,12 +654,6 @@ export function createFakeEngineHarness(opts: {
     queue: { createQueue, deps: queueExtra },
     ingest: () => ingest,
     statusParts: () => statusParts,
-    inspectUnsandboxedShell: async () => ({
-      detected: opts.unsandboxedDetected ?? false,
-      detail: opts.unsandboxedDetected
-        ? 'Agent harness shares OS account with engine (cannot inspect external sandbox flags).'
-        : 'No agent harness seen on OS account (cannot inspect external processes).',
-    }),
   } satisfies HarnessDependencies & { createSortStage: () => SortStage };
   (harness as { deps: HarnessDependencies }).deps = assembled;
 

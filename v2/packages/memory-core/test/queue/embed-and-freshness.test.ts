@@ -3,6 +3,8 @@
 
 import { describe, expect, test } from '../../../../testkit.ts';
 import { createConnectorRegistry } from '../../src/connectors/registry.ts';
+import type { ReplaceChunksInput } from '../../src/contracts/store.ts';
+import { makeIndexVersion } from '../../src/index-version.ts';
 import { createQueue } from '../../src/queue/index.ts';
 import { LEVEL_PRIVATE } from '../../src/types.ts';
 import { observeStore } from './class-store.ts';
@@ -15,6 +17,7 @@ import {
   limits,
   part,
   queueDeps,
+  queueRoots,
   scriptedConnector,
   signal,
   source,
@@ -187,6 +190,71 @@ describe('L11 queue embed stretches and freshness', () => {
         await q2.stop();
       }
     });
+  });
+});
+
+test('embed stamps pieces and vectors with the active version already in the store', async () => {
+  await withStore(async (store, dir) => {
+    const account = await addAccount(store);
+    const version = makeIndexVersion('fixture-space');
+    await store.setActiveIndexVersion(version);
+    const ids: string[] = [];
+    for (const name of ['north', 'south']) {
+      const saved = await store.upsertItem({
+        ...item(name),
+        body_text: `A fixture observation from the ${name} trail.`,
+        source,
+        account_id: account.id,
+        extract_status: 'ready',
+      });
+      await store.recordJudgeVerdict({
+        item_id: saved.item_id,
+        judged_hash: saved.body_hash!,
+        level: LEVEL_PRIVATE,
+        judge_version: 'fixture',
+        model: 'fixture-model',
+      });
+      ids.push(saved.item_id);
+    }
+
+    const writes: ReplaceChunksInput[] = [];
+    let settled = false;
+    const recorded = observeStore(store, async (method, args, run) => {
+      if (method === 'replaceChunks') writes.push(args[0] as ReplaceChunksInput);
+      const result = await run();
+      if (method === 'settleJournal') settled = true;
+      return result;
+    });
+    const queue = createQueue({ ...queueDeps(recorded), ...queueRoots(dir) });
+    try {
+      await queue.start();
+      await until(() => settled, 'embed cycle to drain');
+    } finally {
+      await queue.stop();
+    }
+
+    const chunks = writes.flatMap((write) => write.chunks);
+    expect([...new Set(writes.map(({ item_id }) => item_id))].sort()).toEqual([...ids].sort());
+    expect(chunks.length).toBeGreaterThan(0);
+    expect(chunks.map(({ index_version }) => index_version)).toEqual(chunks.map(() => version));
+    expect(chunks.every(({ embedding }) => embedding != null && embedding.byteLength > 0)).toBe(
+      true,
+    );
+    for (const id of ids) {
+      const pieces = await store.getChunksForItem(elevatedScope, id, {
+        limit: limits.LIST_MAX_LIMIT,
+      });
+      expect(pieces.length).toBeGreaterThan(0);
+      expect(pieces.every(({ index_version }) => index_version === version)).toBe(true);
+    }
+    const vectors = await store.searchVectors(elevatedScope, {
+      vector: new Float32Array([1, 0]),
+      limit: limits.LIST_MAX_LIMIT,
+    });
+    expect([...new Set(vectors.hits.map(({ item_id }) => item_id))].sort()).toEqual(
+      [...ids].sort(),
+    );
+    expect(await store.getActiveIndexVersion()).toBe(version);
   });
 });
 

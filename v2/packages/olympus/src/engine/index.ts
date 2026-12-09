@@ -16,9 +16,7 @@ export type {
   EngineQueueConfig,
   EngineQueueExtraDeps,
   EngineSortStageDeps,
-  EngineVerbsOptions,
   HoldDataFolder,
-  UnsandboxedShellObservation,
 } from './deps.ts';
 export type { PolicyPatch, PolicyStep, PolicyStore, PolicyWriter } from './policy.ts';
 export {

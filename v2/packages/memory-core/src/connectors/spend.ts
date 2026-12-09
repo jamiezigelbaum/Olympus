@@ -29,7 +29,7 @@ export interface SpendGuard {
     limits: Limits,
     nowMs: number,
     maxCostMicrousd: number,
-    trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>,
+    isOpen?: () => boolean,
   ): Promise<{ readonly allowed: true; readonly hold: SpendHold } | { readonly allowed: false }>;
 }
 
@@ -110,13 +110,15 @@ export function createSpendGuard(): SpendGuard {
       });
     },
 
-    async tryHold(store, costModel, limits, nowMs, maxCostMicrousd, trackedWrite) {
+    async tryHold(store, costModel, limits, nowMs, maxCostMicrousd, isOpen) {
       const dayUtc = utcDayString(nowMs);
       const key = `${costModel.bucket}\0${dayUtc}`;
       const cap = costModel.daily_cap_limit_name ? limits[costModel.daily_cap_limit_name] : null;
       return withLock(key, async () => {
+        if (isOpen && !isOpen()) throw new Error('Connector context is closed');
         if (cap !== null) {
           const spent = await store.getDailySpending(costModel.bucket, dayUtc);
+          if (isOpen && !isOpen()) throw new Error('Connector context is closed');
           const effective = spent.total_microusd + (heldByKey.get(key) ?? 0) + maxCostMicrousd;
           if (effective > cap) return { allowed: false };
         }
@@ -128,16 +130,18 @@ export function createSpendGuard(): SpendGuard {
               if (settled) return;
               settled = true;
               try {
-                if (booking && (booking.cost_microusd > 0 || booking.units > 0)) {
-                  const write = () =>
-                    store.recordSpending({
-                      bucket: costModel.bucket,
-                      job: 'sync',
-                      day_utc: dayUtc,
-                      cost_microusd: booking.cost_microusd,
-                      units: booking.units,
-                    });
-                  await (trackedWrite ? trackedWrite(write) : write());
+                if (
+                  booking &&
+                  (booking.cost_microusd > 0 || booking.units > 0) &&
+                  (!isOpen || isOpen())
+                ) {
+                  await store.recordSpending({
+                    bucket: costModel.bucket,
+                    job: 'sync',
+                    day_utc: dayUtc,
+                    cost_microusd: booking.cost_microusd,
+                    units: booking.units,
+                  });
                 }
               } finally {
                 if (maxCostMicrousd > 0) addHeld(key, -maxCostMicrousd);

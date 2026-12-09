@@ -17,6 +17,7 @@ import {
 import { EngineApiError, type Gate, type StatusParts } from '../contracts.ts';
 import type { HealthResponse } from './api-types.ts';
 import type {
+  BackgroundStartPart,
   EngineConnectorContext,
   EngineConnectorContextInput,
   EngineDependencies,
@@ -208,11 +209,9 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     );
 
     // 5. background scope
-    const elevatedScope = await runStartupStage('background scope', () => {
-      const scope = config.deps.gate.mintEngineBackgroundReadScope();
-      config.deps.onBackgroundScope?.(scope);
-      return scope;
-    });
+    const elevatedScope = await runStartupStage('background scope', () =>
+      config.deps.gate.mintEngineBackgroundReadScope(),
+    );
 
     // 6. extractors and sort stage
     const extractorsDeps = {
@@ -254,7 +253,6 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     // 8. verbs
     const verbs: Verbs = await runStartupStage('verbs', () =>
       config.deps.createVerbs({
-        ...config.deps.verbsOptions,
         store: openedStore,
         models,
         limits: resolvedLimits.values,
@@ -266,14 +264,21 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
 
     // 9. settings
     const tokens = createTokenManager(credentials, nowMs);
-    const getHealth = (): HealthResponse => ({
-      status: readyForReads && store !== null ? 'ok' : store === null ? 'degraded' : 'starting',
-      ready_for_reads: readyForReads && store !== null,
-      engine_version: engineVersion,
-      uptime_ms: Math.max(0, nowMs() - startedAt),
-      pid: process.pid,
-      started_at: startedAt,
-    });
+    const failedBackgroundParts = new Set<BackgroundStartPart>();
+    const getHealth = (): HealthResponse => {
+      const failed = [...failedBackgroundParts];
+      const health: HealthResponse & { readonly failed_parts?: readonly BackgroundStartPart[] } = {
+        status:
+          store === null || failed.length > 0 ? 'degraded' : readyForReads ? 'ok' : 'starting',
+        ready_for_reads: readyForReads && store !== null,
+        engine_version: engineVersion,
+        uptime_ms: Math.max(0, nowMs() - startedAt),
+        pid: process.pid,
+        started_at: startedAt,
+        ...(failed.length > 0 ? { failed_parts: failed } : {}),
+      };
+      return health;
+    };
 
     let stopFn: () => Promise<void> = async () => {};
     const requestRestart = (): Promise<void> | void => {
@@ -313,7 +318,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       getHealth,
       getPort: () => server?.port ?? requestedPort,
       isStoreOpen: () => store !== null,
-      inspectUnsandboxedShell: config.deps.inspectUnsandboxedShell,
+      getFailedBackgroundParts: () => [...failedBackgroundParts],
       requestRestart,
     });
 
@@ -421,14 +426,24 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     if (!allowedOrigins.includes(localOrigin)) allowedOrigins.push(localOrigin);
     readyForReads = true;
 
-    // Background queue work starts ONLY after HTTP reads are live (P16).
+    // Background work starts ONLY after HTTP reads are live (P16).
     let stopped = false;
-    const bgStarted = Promise.resolve().then(async () => {
-      if (stopped) return;
-      await queue.start();
-    });
-    // Mark rejections handled while running; stop() awaits bgStarted so no error is lost.
-    bgStarted.catch(() => {});
+    const startBackground = (
+      part: BackgroundStartPart,
+      start: () => Promise<void>,
+    ): Promise<void> => {
+      const task = Promise.resolve().then(async () => {
+        if (stopped) return;
+        await start();
+      });
+      // Report failure immediately via closed code only (never error text); stop() still awaits task.
+      task.catch(() => {
+        failedBackgroundParts.add(part);
+        console.error(`[olympus-engine] background start failed: ${part}`);
+      });
+      return task;
+    };
+    const bgStarted = startBackground('queue', () => queue.start());
 
     let stopPromise: Promise<void> | null = null;
     let onSignal: (() => void) | null = null;

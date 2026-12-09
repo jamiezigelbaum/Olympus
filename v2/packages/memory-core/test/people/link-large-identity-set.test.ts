@@ -36,7 +36,7 @@ test('a known strong identity links another identity without expanding the whole
           person_id: person.id,
           name_source: 'contact',
           is_shared: false,
-          link_reason: 'fixture directory',
+          link_reason: 'self',
         });
       }
       const expansions: unknown[] = [];

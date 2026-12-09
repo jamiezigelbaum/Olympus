@@ -228,6 +228,7 @@ export interface HelperSupervisor {
   reconcileAll(
     accounts: readonly Account[],
     findDescriptor: (sourceId: string) => SourceDescriptor | undefined,
+    signal?: AbortSignal,
   ): Promise<void>;
   stopAccount(accountId: string): Promise<void>;
   trackDetached(child: ChildProcess): void;
@@ -366,9 +367,10 @@ export function createHelperSupervisor(opts: {
       launchCapture(account.id, spec, capture, rootReal, env, envKey, 0);
     },
 
-    async reconcileAll(accounts, findDescriptor) {
+    async reconcileAll(accounts, findDescriptor, signal) {
       closed = false;
       for (const account of accounts) {
+        if (signal?.aborted) return;
         await this.reconcileAccount(account, findDescriptor(account.source));
       }
     },

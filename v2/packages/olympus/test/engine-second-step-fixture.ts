@@ -105,6 +105,7 @@ export async function startSecondStep(
     createGate?: EngineDaemonConfig['deps']['gate']['createGate'];
     calls?: string[];
     observePush?: (source: string) => void;
+    onQueueStart?: () => Promise<void>;
     nowMs?: () => number;
     restart?: EngineDaemonConfig['restart'];
     tap?: TapProof;
@@ -129,6 +130,19 @@ export async function startSecondStep(
     restart: options.restart ?? (() => {}),
     deps: {
       ...deps,
+      queue: {
+        ...deps.queue,
+        createQueue(input) {
+          const queue = deps.queue.createQueue(input);
+          return {
+            ...queue,
+            async start() {
+              await options.onQueueStart?.();
+              await queue.start();
+            },
+          };
+        },
+      },
       async createExecutors(execDeps) {
         const res = await deps.createExecutors(execDeps);
         const signInDoor = 'signInDoor' in res ? res.signInDoor : undefined;
