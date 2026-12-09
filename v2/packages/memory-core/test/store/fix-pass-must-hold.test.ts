@@ -26,7 +26,7 @@ import {
 const opts = () => ({ secretScreen: createScriptedSecretScreen(), limits: DEFAULT_LIMITS });
 
 describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offsets, Secret rule purge)', () => {
-  test('Audit #4: regular and priority embed work obey Plan 3.2 NOT EXISTS predicate identically', async () => {
+  test('Audit #4: regular and priority embed work both require complete active-version coverage', async () => {
     await withTempDir('l1-embed-predicate-', async (dir) => {
       const store = await openStore(dir, opts());
       try {
@@ -124,7 +124,7 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
           ],
         });
 
-        // 5. Has a current-version embedded chunk PLUS an unembedded chunk -> NOT requeued (Plan 3.2)
+        // 5. A current-version vector for only one chunk leaves the item owed.
         const hasCurrentPlusNull = await store.upsertItem({
           account_id: acct.id,
           source: 'syn-embed',
@@ -163,12 +163,13 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
           active_index_version: 'v2',
         });
         expect(regular.map((w) => w.item_id)).toEqual([
+          hasCurrentPlusNull.item_id,
           staleVer.item_id,
           unembedded.item_id,
           noChunks.item_id,
         ]);
 
-        // Priority request naming already-embedded items MUST NOT requeue them.
+        // Priority uses the same completeness rule as the ordinary queue.
         const priority = await store.nextPendingWork('embed', {
           limit: 20,
           now_ms: now + 100,
@@ -176,10 +177,10 @@ describe('Fix pass 1 must-hold proofs (embed predicate, 0002 backfill, FTS offse
           priority_item_ids: [fullyEmbedded.item_id, hasCurrentPlusNull.item_id, noChunks.item_id],
         });
         expect(priority.filter((w) => w.priority).map((w) => w.item_id)).toEqual([
+          hasCurrentPlusNull.item_id,
           noChunks.item_id,
         ]);
         expect(priority.some((w) => w.item_id === fullyEmbedded.item_id)).toBe(false);
-        expect(priority.some((w) => w.item_id === hasCurrentPlusNull.item_id)).toBe(false);
       } finally {
         await store.close();
       }

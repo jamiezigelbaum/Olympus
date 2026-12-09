@@ -176,8 +176,19 @@ storeTest(
         judged_at: null,
       });
       assert.deepEqual(relations(), beforeRelations);
-      assert.equal(receipt.chunks_replaced, false);
-      assert.deepEqual(await store.getChunksForItem(high, item.item_id), []);
+      assert.equal(receipt.chunks_replaced, true);
+      const stored = await store.getChunksForItem(high, item.item_id);
+      assert.deepEqual(
+        stored.map(({ created_at, ...data }) => data),
+        edit.chunks.map((data) => ({
+          ...data,
+          item_id: item.item_id,
+          last_item_id: null,
+          media_path: null,
+          media_sha256: null,
+          embedding_model: null,
+        })),
+      );
     } finally {
       db.close();
     }
