@@ -292,6 +292,22 @@ export interface ImportSettledItemInput extends UpsertItemInput {
 }
 
 /**
+ * Why an import wrote a rule on the item itself (L0 Amendment 58). Ids and codes only.
+ * - `would_lower`: the rules in place answer below the settled level; `rule_id` is the rule that
+ *   would have decided.
+ * - `no_deciding_rule`: a v1 `manual` or `owner_rule` level that no rule decides.
+ */
+export type ImportKeptByRule =
+  | { readonly reason: 'would_lower'; readonly rule_id: string }
+  | { readonly reason: 'no_deciding_rule' };
+
+/** What `importSettledItem` returns: `upsertItem`'s receipt and whether the import kept the level. */
+export interface ImportSettledItemResult extends UpsertItemResult {
+  /** null: the import wrote no rule. Otherwise why it wrote the one rule on the item. */
+  readonly kept_by_rule: ImportKeptByRule | null;
+}
+
+/**
  * Why an item has its level (L0 Amendment 48), read in one statement from the store's one resolver.
  * `rule` is the owner rule the resolver's order picked, or null when no rule decided (`judge`,
  * `pending`, `secret_screen`). When it is not null, `rule.tier === tier`.
