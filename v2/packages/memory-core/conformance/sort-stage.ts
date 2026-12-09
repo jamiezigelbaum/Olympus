@@ -72,8 +72,20 @@ function createScriptedSortRouter(
   return { router, calls };
 }
 
+/**
+ * Which of two written behaviours for an item longer than the model's input the stage claims
+ * (Amendment 46 part 6a).
+ * `pending` (Milestone 1): the item stays pending, with no model call and no verdict.
+ * `windowed` (Milestone 2): the item is judged in windows.
+ * `pending` is removed when Milestone 2's sort stage lands.
+ */
+export interface SortStageConformanceOptions {
+  readonly overlong: 'pending' | 'windowed';
+}
+
 export function runSortStageConformance(
   makeSortStage: SortStageFactory,
+  options: SortStageConformanceOptions,
   label = 'SortStage',
 ): void {
   describe(`${label} conformance`, () => {
@@ -220,147 +232,181 @@ export function runSortStageConformance(
       ]);
     });
 
-    test('R24/A2-fix: windowed items settle Secure if any window is Secure, otherwise any unreadable window makes it undecided', async () => {
-      const tailMarker = 'SENSITIVE_TAIL_BANK_ACCOUNT_CLAUSE';
-      const filler = 'Public annual report filler paragraph with benign facts. '.repeat(120);
-      const longSecureBody = `${filler}\n${tailMarker}\n`;
-      const longPrivateBody = `${filler}\nBenign closing remarks.\n`;
-
-      const seenTexts: string[] = [];
-      const smallWindowSpec = makeSyntheticSortSpec(512);
-      const { router } = createScriptedSortRouter(
-        (input) => ({
-          verdicts: input.items.map((w) => {
-            seenTexts.push(w.text);
-            return {
-              item_id: w.item_id,
-              window_index: w.window_index,
-              level: w.text.includes(tailMarker) ? LEVEL_SECURE : LEVEL_PRIVATE,
-              reason: w.text.includes(tailMarker) ? 'sensitive tail window' : 'benign window',
-            };
-          }),
-        }),
-        smallWindowSpec,
-      );
-
-      const stage = await makeSortStage({
-        models: router,
-        limits: DEFAULT_LIMITS,
-        getPolicyPrompt: () => 'Keep financial accounts Secure.',
-      });
-
-      const secureRes = await stage.sort([
-        {
-          item_id: 'item-long-sec',
-          body_hash: 'hash-long-sec',
-          title: 'Long report',
-          body_text: longSecureBody,
-        },
-      ]);
-      expect(seenTexts.some((t) => t.includes(tailMarker))).toBe(true);
-      expect(seenTexts.length).toBeGreaterThan(1);
-      expect(secureRes.undecided).toHaveLength(0);
-      expect(secureRes.verdicts).toHaveLength(1);
-      expect(secureRes.verdicts[0]?.level).toBe(LEVEL_SECURE);
-      expect(secureRes.verdicts[0]?.judged_hash).toBe('hash-long-sec');
-
-      const privateRes = await stage.sort([
-        {
-          item_id: 'item-long-priv',
-          body_hash: 'hash-long-priv',
-          title: 'Long public report',
-          body_text: longPrivateBody,
-        },
-      ]);
-      expect(privateRes.undecided).toHaveLength(0);
-      expect(privateRes.verdicts).toHaveLength(1);
-      expect(privateRes.verdicts[0]?.level).toBe(LEVEL_PRIVATE);
-      expect(privateRes.verdicts[0]?.judged_hash).toBe('hash-long-priv');
-
-      // Window 0 unreadable (invalid level) + tail window Secure -> any window Secure settles it Secure.
-      const mixedWinRouter = createScriptedSortRouter(
-        (input) => ({
-          verdicts: input.items.map((w) => {
-            if (w.text.includes(tailMarker)) {
-              return {
-                item_id: w.item_id,
-                window_index: w.window_index,
-                level: LEVEL_SECURE,
-                reason: 'sensitive tail',
-              };
-            }
-            if (w.window_index === 0) {
-              return {
-                item_id: w.item_id,
-                window_index: w.window_index,
-                level: 99 as never,
-                reason: 'corrupted w0',
-              };
-            }
-            return {
+    if (options.overlong === 'pending') {
+      test('A46: an item longer than the model input stays pending with no model call', async () => {
+        const body_text = 'Public annual report filler paragraph with benign facts. '.repeat(120);
+        const { router, calls } = createScriptedSortRouter(
+          (input) => ({
+            verdicts: input.items.map((w) => ({
               item_id: w.item_id,
               window_index: w.window_index,
               level: LEVEL_PRIVATE,
               reason: 'benign',
-            };
+            })),
           }),
-        }),
-        smallWindowSpec,
-      );
-      const stageMixedWin = await makeSortStage({
-        models: mixedWinRouter.router,
-        limits: DEFAULT_LIMITS,
-        getPolicyPrompt: () => 'Keep financial accounts Secure.',
+          makeSyntheticSortSpec(512),
+        );
+        const stage = await makeSortStage({
+          models: router,
+          limits: DEFAULT_LIMITS,
+          getPolicyPrompt: () => 'Keep financial accounts Secure.',
+        });
+        const res = await stage.sort([
+          { item_id: 'item-overlong', body_hash: 'hash-overlong', title: 'Long report', body_text },
+        ]);
+        expect(calls).toHaveLength(0);
+        expect(res.verdicts).toHaveLength(0);
+        expect(res.undecided).toHaveLength(1);
+        expect(res.undecided[0]?.item_id).toBe('item-overlong');
+        expect(res.undecided[0]?.judged_hash).toBe('hash-overlong');
       });
-      const mixedWinRes = await stageMixedWin.sort([
-        {
-          item_id: 'item-long-sec-partial-bad',
-          body_hash: 'hash-long-sec-partial-bad',
-          title: 'Long report with one bad window',
-          body_text: longSecureBody,
-        },
-      ]);
-      expect(mixedWinRes.undecided).toHaveLength(0);
-      expect(mixedWinRes.verdicts).toHaveLength(1);
-      expect(mixedWinRes.verdicts[0]?.level).toBe(LEVEL_SECURE);
-      expect(mixedWinRes.verdicts[0]?.judged_hash).toBe('hash-long-sec-partial-bad');
+    } else {
+      test('R24/A2-fix: windowed items settle Secure if any window is Secure, otherwise any unreadable window makes it undecided', async () => {
+        const tailMarker = 'SENSITIVE_TAIL_BANK_ACCOUNT_CLAUSE';
+        const filler = 'Public annual report filler paragraph with benign facts. '.repeat(120);
+        const longSecureBody = `${filler}\n${tailMarker}\n`;
+        const longPrivateBody = `${filler}\nBenign closing remarks.\n`;
 
-      // No window Secure, one window unreadable (missing) -> undecided, never settled Private.
-      const missingWinRouter = createScriptedSortRouter(
-        (input) => ({
-          verdicts: input.items.flatMap((w) =>
-            w.window_index === 0
-              ? [
-                  {
-                    item_id: w.item_id,
-                    window_index: w.window_index,
-                    level: LEVEL_PRIVATE,
-                    reason: 'benign w0',
-                  },
-                ]
-              : [],
-          ),
-        }),
-        smallWindowSpec,
-      );
-      const stageMissingWin = await makeSortStage({
-        models: missingWinRouter.router,
-        limits: DEFAULT_LIMITS,
-        getPolicyPrompt: () => 'Keep financial accounts Secure.',
+        const seenTexts: string[] = [];
+        const smallWindowSpec = makeSyntheticSortSpec(512);
+        const { router } = createScriptedSortRouter(
+          (input) => ({
+            verdicts: input.items.map((w) => {
+              seenTexts.push(w.text);
+              return {
+                item_id: w.item_id,
+                window_index: w.window_index,
+                level: w.text.includes(tailMarker) ? LEVEL_SECURE : LEVEL_PRIVATE,
+                reason: w.text.includes(tailMarker) ? 'sensitive tail window' : 'benign window',
+              };
+            }),
+          }),
+          smallWindowSpec,
+        );
+
+        const stage = await makeSortStage({
+          models: router,
+          limits: DEFAULT_LIMITS,
+          getPolicyPrompt: () => 'Keep financial accounts Secure.',
+        });
+
+        const secureRes = await stage.sort([
+          {
+            item_id: 'item-long-sec',
+            body_hash: 'hash-long-sec',
+            title: 'Long report',
+            body_text: longSecureBody,
+          },
+        ]);
+        expect(seenTexts.some((t) => t.includes(tailMarker))).toBe(true);
+        expect(seenTexts.length).toBeGreaterThan(1);
+        expect(secureRes.undecided).toHaveLength(0);
+        expect(secureRes.verdicts).toHaveLength(1);
+        expect(secureRes.verdicts[0]?.level).toBe(LEVEL_SECURE);
+        expect(secureRes.verdicts[0]?.judged_hash).toBe('hash-long-sec');
+
+        const privateRes = await stage.sort([
+          {
+            item_id: 'item-long-priv',
+            body_hash: 'hash-long-priv',
+            title: 'Long public report',
+            body_text: longPrivateBody,
+          },
+        ]);
+        expect(privateRes.undecided).toHaveLength(0);
+        expect(privateRes.verdicts).toHaveLength(1);
+        expect(privateRes.verdicts[0]?.level).toBe(LEVEL_PRIVATE);
+        expect(privateRes.verdicts[0]?.judged_hash).toBe('hash-long-priv');
+
+        // Window 0 unreadable (invalid level) + tail window Secure -> any window Secure settles it Secure.
+        const mixedWinRouter = createScriptedSortRouter(
+          (input) => ({
+            verdicts: input.items.map((w) => {
+              if (w.text.includes(tailMarker)) {
+                return {
+                  item_id: w.item_id,
+                  window_index: w.window_index,
+                  level: LEVEL_SECURE,
+                  reason: 'sensitive tail',
+                };
+              }
+              if (w.window_index === 0) {
+                return {
+                  item_id: w.item_id,
+                  window_index: w.window_index,
+                  level: 99 as never,
+                  reason: 'corrupted w0',
+                };
+              }
+              return {
+                item_id: w.item_id,
+                window_index: w.window_index,
+                level: LEVEL_PRIVATE,
+                reason: 'benign',
+              };
+            }),
+          }),
+          smallWindowSpec,
+        );
+        const stageMixedWin = await makeSortStage({
+          models: mixedWinRouter.router,
+          limits: DEFAULT_LIMITS,
+          getPolicyPrompt: () => 'Keep financial accounts Secure.',
+        });
+        const mixedWinRes = await stageMixedWin.sort([
+          {
+            item_id: 'item-long-sec-partial-bad',
+            body_hash: 'hash-long-sec-partial-bad',
+            title: 'Long report with one bad window',
+            body_text: longSecureBody,
+          },
+        ]);
+        expect(mixedWinRes.undecided).toHaveLength(0);
+        expect(mixedWinRes.verdicts).toHaveLength(1);
+        expect(mixedWinRes.verdicts[0]?.level).toBe(LEVEL_SECURE);
+        expect(mixedWinRes.verdicts[0]?.judged_hash).toBe('hash-long-sec-partial-bad');
+
+        // No window Secure, one window unreadable (missing) -> undecided, never settled Private.
+        const missingWinRouter = createScriptedSortRouter(
+          (input) => ({
+            verdicts: input.items.flatMap((w) =>
+              w.window_index === 0
+                ? [
+                    {
+                      item_id: w.item_id,
+                      window_index: w.window_index,
+                      level: LEVEL_PRIVATE,
+                      reason: 'benign w0',
+                    },
+                  ]
+                : [],
+            ),
+          }),
+          smallWindowSpec,
+        );
+        const stageMissingWin = await makeSortStage({
+          models: missingWinRouter.router,
+          limits: DEFAULT_LIMITS,
+          getPolicyPrompt: () => 'Keep financial accounts Secure.',
+        });
+        const missingWinRes = await stageMissingWin.sort([
+          {
+            item_id: 'item-long-missing-win',
+            body_hash: 'hash-long-missing-win',
+            title: 'Long report with missing tail verdict',
+            body_text: longPrivateBody,
+          },
+        ]);
+        expect(missingWinRes.verdicts).toHaveLength(0);
+        expect(missingWinRes.undecided).toEqual([
+          {
+            item_id: 'item-long-missing-win',
+            judged_hash: 'hash-long-missing-win',
+            kind: 'missing',
+          },
+        ]);
       });
-      const missingWinRes = await stageMissingWin.sort([
-        {
-          item_id: 'item-long-missing-win',
-          body_hash: 'hash-long-missing-win',
-          title: 'Long report with missing tail verdict',
-          body_text: longPrivateBody,
-        },
-      ]);
-      expect(missingWinRes.verdicts).toHaveLength(0);
-      expect(missingWinRes.undecided).toEqual([
-        { item_id: 'item-long-missing-win', judged_hash: 'hash-long-missing-win', kind: 'missing' },
-      ]);
-    });
+    }
 
     test('P12/M0 test 5: aborted sort rejects with ModelCallError(kind: cancelled) so queue can re-queue', async () => {
       const { router } = createScriptedSortRouter((_input, options) => {

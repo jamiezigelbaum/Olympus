@@ -196,7 +196,7 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
       inspect_item: fieldSpec([], ['item', 'item_id'], [pair('item', 'item_id')]),
       list_rules: fieldSpec(
         [],
-        ['target_kind', 'target', 'target_id'],
+        ['target_kind', 'target', 'target_id', 'limit', 'cursor'],
         [pair('target', 'target_id', false)],
       ),
     }),
@@ -320,6 +320,8 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     target: str('Target name.'),
     target_id: priorId('target', 'target'),
     rule_id: str(),
+    limit: int('Page size for list_rules.', 1),
+    cursor: str('Next page cursor for list_rules.'),
     change_id: str('For undo.'),
     call_id: CALL_ID,
   };
