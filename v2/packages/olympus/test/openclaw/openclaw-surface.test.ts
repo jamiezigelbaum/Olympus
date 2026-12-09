@@ -1,5 +1,5 @@
 // OpenClaw surface tests (L5a): SurfaceClient conformance, native plugin manifest & OpenClaw-style
-// loading, Amendment 8 limits from StatusResponse, hook-to-execute boundary, owner-verified
+// loading, engine-supplied limits, hook-to-execute boundary, owner-verified
 // approvals, edited-job standing-grant invalidation, durable direct send reconciliation,
 // loopback-only + no-redirect transport, Amendment 9 withheld search hits, and engine down.
 
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, test } from '../../../../testkit.ts';
 import {
   DEFAULT_LIMITS,
+  mergeLimitsOverrides,
   LEVEL_SECURE,
   type SurfaceManageInput,
   type SurfaceManageResult,
@@ -71,9 +72,9 @@ runSurfaceClientConformance(
   },
 );
 
-// --- 2. Fix 6 & 7: Native plugin manifest, OpenClaw-style loading, and StatusResponse.limits ---
+// --- 2. Fix 6 & 7: Native plugin manifest, OpenClaw-style loading, and limits ---
 
-describe('OpenClaw surface: native manifest, OpenClaw loading, and StatusResponse.limits', () => {
+describe('OpenClaw surface: native manifest, OpenClaw loading, and engine limits', () => {
   test('loads the plugin via openclaw.plugin.json + default export and registers the five olympus_ tools', async () => {
     const manifestPath = resolve(PLUGIN_DIR, 'openclaw.plugin.json');
     expect(existsSync(manifestPath)).toBe(true);
@@ -105,9 +106,13 @@ describe('OpenClaw surface: native manifest, OpenClaw loading, and StatusRespons
       expect(existsSync(resolve(PLUGIN_DIR, relSkillDir, 'SKILL.md'))).toBe(true);
     }
 
+    const limitOverrides = {
+      LIST_MAX_LIMIT: DEFAULT_LIMITS.LIST_MAX_LIMIT + 1,
+      READ_MAX_ITEMS: DEFAULT_LIMITS.READ_MAX_ITEMS + 1,
+    };
     const engine = await startFakeEngine({
       expectedBearer: 'native-tok',
-      limitOverrides: { LIST_MAX_LIMIT: 240, READ_MAX_ITEMS: 18 },
+      limitOverrides,
     });
     try {
       expect(existsSync(resolve(PLUGIN_DIR, 'index.ts'))).toBe(true);
@@ -127,13 +132,9 @@ describe('OpenClaw surface: native manifest, OpenClaw loading, and StatusRespons
 
       await host.startServices();
 
-      const statusRes = await fetch(`${engine.baseUrl}${ENGINE_V1_ROUTES.status}`, {
-        headers: { Authorization: 'Bearer native-tok' },
+      const expectedTools = createToolTable({
+        limits: mergeLimitsOverrides(limitOverrides).entries,
       });
-      const statusJson = (await statusRes.json()) as {
-        limits: readonly { name: string; value: number }[];
-      };
-      const expectedTools = createToolTable({ limits: statusJson.limits as never });
 
       const turnTools = host.prepareTurnTools(OWNER_DM_CTX);
       for (const def of expectedTools) {
@@ -144,9 +145,12 @@ describe('OpenClaw surface: native manifest, OpenClaw loading, and StatusRespons
         expect(tool.parameters).toEqual(def.inputSchema);
       }
 
-      // Amendment 8: descriptions reflect engine's StatusResponse.limits, not shipped defaults.
-      expect(JSON.stringify(turnTools.get('olympus_list')!.parameters)).toContain('240');
-      expect(JSON.stringify(turnTools.get('olympus_read')!.parameters)).toContain('18');
+      expect(JSON.stringify(turnTools.get('olympus_list')!.parameters)).toContain(
+        String(limitOverrides.LIST_MAX_LIMIT),
+      );
+      expect(JSON.stringify(turnTools.get('olympus_read')!.parameters)).toContain(
+        String(limitOverrides.READ_MAX_ITEMS),
+      );
 
       const listRes = await turnTools
         .get('olympus_list')!
@@ -587,8 +591,8 @@ describe('OpenClaw surface: call_id polling, Amendment 9 withheld search hits, e
       defaultHost.api,
     );
     await defaultHost.startServices();
-    expect(seenUrls.at(-1)).toBe(
-      `http://${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}${ENGINE_V1_ROUTES.status}`,
+    expect(new URL(seenUrls.at(-1)!).origin).toBe(
+      `http://${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}`,
     );
 
     const envHost = createCodexRuntimeHost();
@@ -597,7 +601,7 @@ describe('OpenClaw surface: call_id polling, Amendment 9 withheld search hits, e
       installFacts: { ...baseFacts, env: { [ENV_PORT]: '42123' } },
     }).register(envHost.api);
     await envHost.startServices();
-    expect(seenUrls.at(-1)).toBe(`http://${ENGINE_DEFAULT_HOST}:42123${ENGINE_V1_ROUTES.status}`);
+    expect(new URL(seenUrls.at(-1)!).origin).toBe(`http://${ENGINE_DEFAULT_HOST}:42123`);
 
     const explicitHost = createCodexRuntimeHost({ pluginConfig: { port: 42124 } });
     createOpenClawPlugin({
@@ -605,7 +609,7 @@ describe('OpenClaw surface: call_id polling, Amendment 9 withheld search hits, e
       installFacts: { ...baseFacts, env: { [ENV_PORT]: '42123' } },
     }).register(explicitHost.api);
     await explicitHost.startServices();
-    expect(seenUrls.at(-1)).toBe(`http://${ENGINE_DEFAULT_HOST}:42124${ENGINE_V1_ROUTES.status}`);
+    expect(new URL(seenUrls.at(-1)!).origin).toBe(`http://${ENGINE_DEFAULT_HOST}:42124`);
 
     for (const badPort of [0, 65536, 'abc']) {
       const badHost = createCodexRuntimeHost({ pluginConfig: { port: badPort } });
