@@ -26,10 +26,10 @@ func TestRecordFromMessageSavesPicturesAndVideosInTheirOwnFolders(t *testing.T) 
 		MediaKey:   []byte{1, 2, 3},
 		DirectPath: proto.String("/mms/image"),
 	}}))
-	if !ok || photo.DownloadStatus != "ok" || filepath.Dir(photo.MediaPath) != filepath.Join(dir, "media", "images") {
+	if !ok || photo.DownloadStatus != "ok" || filepath.Dir(photo.MediaPath) != filepath.Join("spool", "media", "images") {
 		t.Fatalf("photo record = %#v", photo)
 	}
-	if photo.Text != "the harbour" || photo.MediaMime != "image/jpeg" || photo.MediaDirectPath != "/mms/image" {
+	if photo.Text != "the harbour" || photo.MediaMime != "image/jpeg" {
 		t.Fatalf("photo fields = %#v", photo)
 	}
 
@@ -38,7 +38,7 @@ func TestRecordFromMessageSavesPicturesAndVideosInTheirOwnFolders(t *testing.T) 
 		FileLength: proto.Uint64(21),
 		Seconds:    proto.Uint32(12),
 	}}))
-	if !ok || clip.DownloadStatus != "ok" || filepath.Dir(clip.MediaPath) != filepath.Join(dir, "media", "video") || clip.MediaDurationSeconds != 12 {
+	if !ok || clip.DownloadStatus != "ok" || filepath.Dir(clip.MediaPath) != filepath.Join("spool", "media", "video") || clip.MediaDurationSeconds != 12 {
 		t.Fatalf("video record = %#v", clip)
 	}
 	if downloader.calls != 2 {

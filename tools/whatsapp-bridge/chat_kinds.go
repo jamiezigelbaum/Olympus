@@ -4,14 +4,9 @@ import (
 	"context"
 	"sync"
 
-	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 )
 
-// Chat kinds in an approved capture scope (#1075). A kind token in the
-// allowed list ("kind:dm") covers every chat of that kind, including chats
-// started after pairing; an exact JID covers that chat only. Choosing chats
-// never sets a privacy tier: each message is still judged on its own.
 const (
 	chatKindDM        = "dm"
 	chatKindGroup     = "group"
@@ -19,62 +14,66 @@ const (
 	kindTokenPrefix   = "kind:"
 )
 
-// validChatKind is the closed set the bridge can tell apart.
-func validChatKind(kind string) bool {
-	return kind == chatKindDM || kind == chatKindGroup || kind == chatKindCommunity
-}
+type scopeDecision int
 
-// groupIsCommunity reports whether a group belongs to a community: the
-// community itself (its parent) or a group linked under one.
+const (
+	scopeNo scopeDecision = iota
+	scopeYes
+	scopeUnknown
+)
+
+func validChatKind(k string) bool {
+	return k == chatKindDM || k == chatKindGroup || k == chatKindCommunity
+}
 func groupIsCommunity(info *types.GroupInfo) bool {
 	return info != nil && (info.IsParent || !info.LinkedParentJID.IsEmpty())
 }
 
-// communityLookup answers whether a group chat belongs to a community.
 type communityLookup func(chat types.JID) (bool, error)
 
-// captureAllowed decides one chat against the approved scope. Status
-// broadcasts and other non-chat servers are never matched by a kind. A group
-// is a community or a plain group; when only one of the two kinds is on, the
-// lookup decides, and an unknown answer fails closed.
-func captureAllowed(chat types.JID, allowed map[string]struct{}, isCommunity communityLookup) bool {
+func decideCaptureScope(chat types.JID, allowed map[string]struct{}, isCommunity communityLookup) scopeDecision {
 	if allowed == nil {
-		return true
+		return scopeYes
 	}
 	if _, all := allowed["*"]; all {
-		return true
+		return scopeYes
 	}
 	if _, ok := allowed[chat.String()]; ok {
-		return true
+		return scopeYes
 	}
 	_, dm := allowed[kindTokenPrefix+chatKindDM]
 	_, group := allowed[kindTokenPrefix+chatKindGroup]
 	_, community := allowed[kindTokenPrefix+chatKindCommunity]
 	switch chat.Server {
 	case types.DefaultUserServer, types.HiddenUserServer:
-		return dm && chat.User != ""
+		if dm && chat.User != "" {
+			return scopeYes
+		}
 	case types.GroupServer:
 		if chat.User == "" || (!group && !community) {
-			return false
+			return scopeNo
 		}
 		if group && community {
-			return true
+			return scopeYes
 		}
 		if isCommunity == nil {
-			return false
+			return scopeUnknown
 		}
 		inCommunity, err := isCommunity(chat)
 		if err != nil {
-			return false
+			return scopeUnknown
 		}
-		return inCommunity == community
+		if inCommunity == community {
+			return scopeYes
+		}
 	}
-	return false
+	return scopeNo
 }
 
-// communityCache asks WhatsApp once per group whether it belongs to a
-// community, and remembers the answer for the life of the process. A failed
-// lookup is not remembered, so the next message asks again.
+func captureAllowed(chat types.JID, allowed map[string]struct{}, isCommunity communityLookup) bool {
+	return decideCaptureScope(chat, allowed, isCommunity) == scopeYes
+}
+
 type communityCache struct {
 	mu     sync.Mutex
 	known  map[string]bool
@@ -82,9 +81,8 @@ type communityCache struct {
 }
 
 func newCommunityCache(lookup func(chat types.JID) (*types.GroupInfo, error)) *communityCache {
-	return &communityCache{known: make(map[string]bool), lookup: lookup}
+	return &communityCache{known: map[string]bool{}, lookup: lookup}
 }
-
 func (c *communityCache) isCommunity(chat types.JID) (bool, error) {
 	key := chat.String()
 	c.mu.Lock()
@@ -104,14 +102,22 @@ func (c *communityCache) isCommunity(chat types.JID) (bool, error) {
 	return answer, nil
 }
 
+type scopeGate func(chat types.JID) bool
+type scopeDecider func(chat types.JID) scopeDecision
+
+func newScopeGate(allowed map[string]struct{}, isCommunity communityLookup) scopeGate {
+	return func(chat types.JID) bool { return captureAllowed(chat, allowed, isCommunity) }
+}
+func newScopeDecider(allowed map[string]struct{}, isCommunity communityLookup) scopeDecider {
+	return func(chat types.JID) scopeDecision { return decideCaptureScope(chat, allowed, isCommunity) }
+}
+
 var (
 	clientCommunitiesMu sync.Mutex
-	clientCommunities   = map[*whatsmeow.Client]*communityCache{}
+	clientCommunities   = map[providerClient]*communityCache{}
 )
 
-// communityLookupFor is the cached lookup for one capture client, or nil
-// without a client (a nil lookup fails closed when it is needed).
-func communityLookupFor(ctx context.Context, client *whatsmeow.Client) communityLookup {
+func communityLookupFor(ctx context.Context, client providerClient) communityLookup {
 	if client == nil {
 		return nil
 	}
@@ -119,10 +125,15 @@ func communityLookupFor(ctx context.Context, client *whatsmeow.Client) community
 	defer clientCommunitiesMu.Unlock()
 	cache, ok := clientCommunities[client]
 	if !ok {
-		cache = newCommunityCache(func(chat types.JID) (*types.GroupInfo, error) {
-			return client.GetGroupInfo(ctx, chat)
-		})
+		cache = newCommunityCache(func(chat types.JID) (*types.GroupInfo, error) { return client.GetGroupInfo(ctx, chat) })
 		clientCommunities[client] = cache
 	}
 	return cache.isCommunity
+}
+func forgetClientCommunities(client providerClient) {
+	if client != nil {
+		clientCommunitiesMu.Lock()
+		delete(clientCommunities, client)
+		clientCommunitiesMu.Unlock()
+	}
 }

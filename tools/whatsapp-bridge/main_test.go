@@ -26,171 +26,48 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-// nativeInstance and otherNativeInstance are canonical lower-case UUIDs; the
-// daemon refuses anything else.
+// otherInstance and rejectedPhonish are synthetic test fixtures.
 const (
 	nativeInstance  = "019f6ff4-2fb0-70a3-91dd-3ef3ada9354f"
 	otherInstance   = "019f6ff4-2fb0-70a3-91dd-3ef3ada93550"
 	rejectedPhonish = "15551230003@s.whatsapp.net"
 )
 
-func TestNativeCaptureRequiresExplicitModeFlag(t *testing.T) {
-	for _, explicit := range []string{"1", "true", "TRUE", " Yes ", "on"} {
-		t.Run("explicit "+explicit, func(t *testing.T) {
-			t.Setenv(nativeCaptureEnv, explicit)
-			t.Setenv(instanceIDEnv, nativeInstance)
-			config, err := readNativeCaptureConfig()
-			if err != nil {
-				t.Fatalf("explicit native mode rejected: %v", err)
-			}
-			if !config.Active || config.InstanceID != nativeInstance {
-				t.Fatalf("config = %#v, want active native capture for %s", config, nativeInstance)
-			}
-		})
-	}
-	for _, disabled := range []string{"", "0", "false", "no"} {
-		t.Run("disabled "+disabled, func(t *testing.T) {
-			t.Setenv(nativeCaptureEnv, disabled)
-			t.Setenv(instanceIDEnv, nativeInstance)
-			config, err := readNativeCaptureConfig()
-			if err != nil {
-				t.Fatalf("manual mode must never error on the nonce: %v", err)
-			}
-			if config.Active {
-				t.Fatalf("config = %#v, want native capture inactive", config)
-			}
-		})
-	}
-}
-
-// An ordinary pairing run can inherit a source worker's nonce through its
-// environment. That must never move it off the manual QR path.
-func TestInheritedServiceNonceAloneDoesNotActivateNativeCapture(t *testing.T) {
-	t.Setenv(instanceIDEnv, nativeInstance)
-	config, err := readNativeCaptureConfig()
-	if err != nil {
-		t.Fatalf("inherited nonce rejected manual mode: %v", err)
-	}
-	if config.Active {
-		t.Fatalf("config = %#v, want native capture inactive with only %s set", config, instanceIDEnv)
-	}
-	if config.InstanceID != "" {
-		t.Fatalf("inactive config carried an instance id: %#v", config)
-	}
-}
-
-func TestNativeCaptureRejectsNonCanonicalInstanceNonce(t *testing.T) {
-	tests := []struct {
-		name   string
-		nonce  string
-		reason string
-	}{
-		{name: "missing", nonce: "", reason: "unset nonce"},
-		{name: "whitespace only", nonce: "   ", reason: "blank nonce"},
-		{name: "not a uuid", nonce: "not-an-instance", reason: "opaque string"},
-		{name: "uppercase", nonce: strings.ToUpper(nativeInstance), reason: "non-canonical case"},
-		{name: "padded", nonce: " " + nativeInstance + "\n", reason: "surrounding whitespace"},
-		{name: "braced", nonce: "{" + nativeInstance + "}", reason: "braced form"},
-		{name: "urn", nonce: "urn:uuid:" + nativeInstance, reason: "urn form"},
-		{name: "bad separator", nonce: strings.Replace(nativeInstance, "-", "_", 1), reason: "wrong separator"},
-		{name: "non hex digit", nonce: strings.Replace(nativeInstance, "f", "z", 1), reason: "non-hex digit"},
-		{name: "short", nonce: nativeInstance[:35], reason: "truncated"},
-		{name: "long", nonce: nativeInstance + "f", reason: "over-long"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Setenv(nativeCaptureEnv, "true")
-			t.Setenv(instanceIDEnv, test.nonce)
-			config, err := readNativeCaptureConfig()
-			if err == nil {
-				t.Fatalf("nonce %q (%s) was accepted: %#v", test.nonce, test.reason, config)
-			}
-			if config.Active {
-				t.Fatalf("rejected nonce %q still produced an active config", test.nonce)
-			}
-			if !strings.Contains(err.Error(), instanceIDEnv) || !strings.Contains(err.Error(), "UUID") {
-				t.Fatalf("error %q must name %s and the required UUID shape", err, instanceIDEnv)
-			}
-			trimmed := strings.TrimSpace(test.nonce)
-			if trimmed != "" && strings.Contains(err.Error(), trimmed) {
-				t.Fatalf("error %q echoed the rejected nonce", err)
-			}
-		})
-	}
-}
-
-// trackedFactory records whether a capture client was ever built. Tests wire it
-// in so "refused before provider connection" is observable instead of implied.
-func trackedFactory() (sessionFactory, *int32) {
-	var calls int32
-	return func(device *store.Device, logger waLog.Logger) *whatsmeow.Client {
-		atomic.AddInt32(&calls, 1)
-		return whatsmeow.NewClient(device, logger)
-	}, &calls
-}
-
-func TestNativeCaptureRefusesUnpairedStoreBeforeConnecting(t *testing.T) {
+func TestCaptureRefusesUnpairedStoreBeforeConnecting(t *testing.T) {
 	stateDir := t.TempDir()
 	spoolDir := filepath.Join(stateDir, spoolDirName)
-	factory, calls := trackedFactory()
+	var calls int32
+	deps := defaultBridgeDeps()
+	deps.newClient = func(device *store.Device, logger waLog.Logger) providerClient {
+		atomic.AddInt32(&calls, 1)
+		return wrapWhatsmeowClient(whatsmeow.NewClient(device, logger))
+	}
 	container, err := openSessionContainer(filepath.Join(stateDir, sessionDBName))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = container.Close() })
 
-	_, _, _, err = startNativeCapture(stateDir, spoolDir, nativeCaptureConfig{
-		Active:     true,
-		InstanceID: nativeInstance,
-	}, nil, container, factory)
-	if err == nil {
-		t.Fatal("unpaired store must refuse to start native capture")
+	err = startCapture(stateDir, spoolDir, "", map[string]struct{}{"*": {}}, container, deps)
+	if err == nil || err.Error() != "session_not_paired" {
+		t.Fatalf("unpaired store err = %v, want session_not_paired", err)
 	}
-	for _, want := range []string{"unpaired", "pair it manually", nativeCaptureEnv} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error %q must tell the operator about %q", err, want)
-		}
-	}
-	if strings.Contains(err.Error(), nativeInstance) {
-		t.Fatalf("error %q leaked the service instance nonce", err)
-	}
-	if got := atomic.LoadInt32(calls); got != 0 {
+	if got := atomic.LoadInt32(&calls); got != 0 {
 		t.Fatalf("capture client constructed %d times, want 0 before a paired store", got)
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, readinessName)); !os.IsNotExist(err) {
 		t.Fatalf("readiness receipt exists after a refused start: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, qrFileName)); !os.IsNotExist(err) {
-		t.Fatalf("QR artifact exists after a refused native start: %v", err)
+		t.Fatalf("QR artifact exists after a refused capture start: %v", err)
 	}
 }
 
-func TestNativeCaptureRefusalPrecedesSpoolSideEffects(t *testing.T) {
-	stateDir := t.TempDir()
-	factory, calls := trackedFactory()
-	container, err := openSessionContainer(filepath.Join(stateDir, sessionDBName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = container.Close() })
-	// Deliberately point the spool at an unwritable path: native mode must
-	// refuse before it touches capture state at all.
-	if _, _, _, err := startNativeCapture(stateDir, filepath.Join(stateDir, "missing", spoolDirName), nativeCaptureConfig{
-		Active:     true,
-		InstanceID: nativeInstance,
-	}, nil, container, factory); err == nil {
-		t.Fatal("unpaired store must refuse before opening capture state")
-	}
-	if got := atomic.LoadInt32(calls); got != 0 {
-		t.Fatalf("capture client constructed %d times, want 0", got)
-	}
-}
-
-func TestNativeReadinessWaitsForAuthenticatedSession(t *testing.T) {
+func TestReadinessWaitsForAuthenticatedSession(t *testing.T) {
 	stateDir := t.TempDir()
 	authenticated := false
 	fatalEvents := make(chan string, 1)
-	publish := nativeReadinessPublisher(stateDir, nativeInstance, func() bool { return authenticated }, fatalEvents)
+	publish := readinessPublisher(stateDir, func() bool { return authenticated }, fatalEvents, nil)
 	publish()
 	if _, err := os.Stat(filepath.Join(stateDir, readinessName)); !os.IsNotExist(err) {
 		t.Fatal("unauthenticated session published readiness")
@@ -202,14 +79,6 @@ func TestNativeReadinessWaitsForAuthenticatedSession(t *testing.T) {
 	}
 	if len(fatalEvents) != 0 {
 		t.Fatal("unexpected readiness failure")
-	}
-}
-
-func TestMalformedNativeModeNeverFallsBackToPairing(t *testing.T) {
-	t.Setenv(nativeCaptureEnv, "tru")
-	t.Setenv(instanceIDEnv, nativeInstance)
-	if _, err := readNativeCaptureConfig(); err == nil {
-		t.Fatal("malformed native mode was accepted")
 	}
 }
 
@@ -278,8 +147,13 @@ func TestNativeReadinessReceiptReplacesExistingFileAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != readinessName {
-		t.Fatalf("temp artifacts left behind: %v", entries)
+	for _, entry := range entries {
+		if entry.Name() != readinessName && entry.Name() != spoolDirName {
+			t.Fatalf("temp artifacts left behind: %v", entries)
+		}
+	}
+	if leaves := auditLeaves(t, filepath.Join(stateDir, spoolDirName, spoolTmpDirName)); len(leaves) != 0 {
+		t.Fatalf("temp leaves left behind: %v", leaves)
 	}
 }
 
@@ -289,17 +163,6 @@ func TestOperationalLogsDoNotExposeWhatsAppIdentifiers(t *testing.T) {
 		if strings.Contains(line, sensitive) {
 			t.Fatalf("operational log contains identifier %q: %q", sensitive, line)
 		}
-	}
-}
-
-func TestQRStdoutCanBeDisabledForServiceMode(t *testing.T) {
-	t.Setenv(qrStdoutEnv, "false")
-	if qrStdoutEnabled() {
-		t.Fatal("QR stdout should be disabled in service mode")
-	}
-	t.Setenv(qrStdoutEnv, "true")
-	if !qrStdoutEnabled() {
-		t.Fatal("QR stdout should remain available for an intentional foreground pairing run")
 	}
 }
 
@@ -441,13 +304,22 @@ func TestChatDisplayNameLeavesUnmappedLIDUnnamed(t *testing.T) {
 	}
 }
 
+func publishTestMediaRecord(t *testing.T, helperDir string, store *audioMediaStore, rec spoolRecord) string {
+	t.Helper()
+	writer := newSpoolWriter(filepath.Join(helperDir, spoolDirName))
+	writer.leaf = store.leaf
+	if err := writer.writeBatch([]spoolRecord{rec}); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(helperDir, rec.MediaPath)
+}
+
 func TestRecordFromMessageDownloadsAudioAndKeepsRetryFields(t *testing.T) {
 	dir := t.TempDir()
 	downloader := &fakeDownloader{bytes: []byte("voice-bytes")}
-	store := &audioMediaStore{
-		dir:        filepath.Join(dir, "media", "audio"),
-		downloader: downloader,
-	}
+	store := newAudioMediaStore(dir, downloader)
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
 
 	rec, ok := recordFromMessage(context.Background(), nil, store, audioEvent("voice:1", audioMessage(10)))
 	if !ok {
@@ -472,17 +344,24 @@ func TestRecordFromMessageDownloadsAudioAndKeepsRetryFields(t *testing.T) {
 	if rec.MediaMime != "audio/ogg; codecs=opus" || rec.MediaDurationSeconds != 7 || rec.MediaSizeBytes != int64(len(downloader.bytes)) {
 		t.Fatalf("unexpected metadata: %#v", rec)
 	}
-	if rec.MediaKey != "AQID" || rec.MediaFileSHA256 != "BAUG" || rec.MediaFileEncSHA256 != "BwgJ" || rec.MediaDirectPath != "/mms/audio" {
-		t.Fatalf("retry fields were not persisted: %#v", rec)
+	encoded, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal record: %v", err)
 	}
-	info, err := os.Stat(rec.MediaPath)
+	for _, forbidden := range []string{"media_key", "media_direct_path", "media_file_sha256", "media_file_enc_sha256", "media_key_timestamp", "secret_redacted"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("record carried forbidden field %s: %s", forbidden, encoded)
+		}
+	}
+	published := publishTestMediaRecord(t, dir, store, rec)
+	info, err := os.Stat(published)
 	if err != nil {
 		t.Fatalf("stat media: %v", err)
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("media mode = %o, want 0600", info.Mode().Perm())
 	}
-	parent, err := os.Stat(filepath.Dir(rec.MediaPath))
+	parent, err := os.Stat(filepath.Dir(published))
 	if err != nil {
 		t.Fatalf("stat media dir: %v", err)
 	}
@@ -494,10 +373,9 @@ func TestRecordFromMessageDownloadsAudioAndKeepsRetryFields(t *testing.T) {
 // Every piece of media is kept (owner, 2026-10-26): a voice note said to be huge is downloaded like any other.
 func TestRecordFromMessageDownloadsAudioWhateverItsStatedSize(t *testing.T) {
 	downloader := &fakeDownloader{bytes: []byte("a long voice note")}
-	store := &audioMediaStore{
-		dir:        filepath.Join(t.TempDir(), "media", "audio"),
-		downloader: downloader,
-	}
+	store := newAudioMediaStore(t.TempDir(), downloader)
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
 	audio := audioMessage(8 * 1024 * 1024 * 1024)
 	rec, ok := recordFromMessage(context.Background(), nil, store, audioEvent("voice-2", audio))
 	if !ok || downloader.calls != 1 || rec.DownloadStatus != "ok" || rec.MediaPath == "" {
@@ -509,10 +387,9 @@ func TestRecordFromMessageDownloadsAudioWhateverItsStatedSize(t *testing.T) {
 }
 
 func TestRecordFromMessageFailedDownloadKeepsMetadataOnlyRecord(t *testing.T) {
-	store := &audioMediaStore{
-		dir:        filepath.Join(t.TempDir(), "media", "audio"),
-		downloader: &fakeDownloader{err: errors.New("network unavailable")},
-	}
+	store := newAudioMediaStore(t.TempDir(), &fakeDownloader{err: errors.New("network unavailable")})
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
 
 	rec, ok := recordFromMessage(context.Background(), nil, store, audioEvent("voice-3", audioMessage(4)))
 	if !ok {
@@ -529,15 +406,18 @@ func TestRecordFromMessageFailedDownloadKeepsMetadataOnlyRecord(t *testing.T) {
 // Nothing is evicted: media saved earlier stays however much there is.
 func TestAudioMediaStoreKeepsEveryEarlierFile(t *testing.T) {
 	dir := t.TempDir()
-	audioDir := filepath.Join(dir, "media", "audio")
-	if err := os.MkdirAll(audioDir, 0o700); err != nil {
+	root, err := ensureTaggedParent(dir, spoolDirName, "media", "audio")
+	if err != nil {
 		t.Fatal(err)
 	}
-	old := filepath.Join(audioDir, "old-1.ogg")
+	_ = root.Close()
+	old := filepath.Join(dir, spoolDirName, "media", "audio", "old-1.ogg")
 	if err := os.WriteFile(old, []byte("1111"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store := &audioMediaStore{dir: audioDir, downloader: &fakeDownloader{bytes: []byte("33333")}}
+	store := newAudioMediaStore(dir, &fakeDownloader{bytes: []byte("33333")})
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
 	rec := store.capture(context.Background(), "15551234567@s.whatsapp.net", "new-voice", audioMessage(5))
 	if rec.DownloadStatus != "ok" {
 		t.Fatalf("capture status = %q, want ok", rec.DownloadStatus)
@@ -553,11 +433,11 @@ func audioEventInChat(chat types.JID, id string, audio *waE2E.AudioMessage) *eve
 	return evt
 }
 
-func newTestAudioStore(dir string, downloader *fakeDownloader) *audioMediaStore {
-	return &audioMediaStore{
-		dir:        dir,
-		downloader: downloader,
-	}
+func newTestAudioStore(helperDir string, downloader *fakeDownloader) *audioMediaStore {
+	store := newAudioMediaStore(helperDir, downloader)
+	free := uint64(testVolume)
+	store.floor.space = spaceOf(&free, testVolume)
+	return store
 }
 
 func readFileOrFail(t *testing.T, path string) string {
@@ -573,8 +453,9 @@ func readFileOrFail(t *testing.T, path string) string {
 // chats must land in two files, and the second capture must not overwrite the
 // first one's audio.
 func TestAudioMediaStoreKeepsSameMessageIDInTwoChatsApart(t *testing.T) {
+	helperDir := t.TempDir()
 	downloader := &fakeDownloader{bytes: []byte("first-chat-voice")}
-	store := newTestAudioStore(filepath.Join(t.TempDir(), "audio"), downloader)
+	store := newTestAudioStore(helperDir, downloader)
 	chatA := types.JID{User: "15551230001", Server: types.DefaultUserServer}
 	chatB := types.NewJID("120363000000000001", types.GroupServer)
 
@@ -591,35 +472,48 @@ func TestAudioMediaStoreKeepsSameMessageIDInTwoChatsApart(t *testing.T) {
 	if first.MediaPath == second.MediaPath {
 		t.Fatalf("both chats share media_path %q", first.MediaPath)
 	}
-	if got := readFileOrFail(t, first.MediaPath); got != "first-chat-voice" {
+	firstPath := publishTestMediaRecord(t, helperDir, store, first)
+	secondPath := publishTestMediaRecord(t, helperDir, store, second)
+	if got := readFileOrFail(t, firstPath); got != "first-chat-voice" {
 		t.Fatalf("first chat's audio = %q, want it untouched", got)
 	}
-	if got := readFileOrFail(t, second.MediaPath); got != "second-chat-voice" {
+	if got := readFileOrFail(t, secondPath); got != "second-chat-voice" {
 		t.Fatalf("second chat's audio = %q", got)
 	}
 }
 
-// The chat part of the name is normalized like the TypeScript identity, so a
-// re-delivered message (device suffix, case) reuses its file instead of
-// writing a second copy.
-func TestAudioMediaStoreReusesFileForRedeliveredMessage(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "audio")
-	store := newTestAudioStore(dir, &fakeDownloader{bytes: []byte("voice")})
+// Each delivery owns its media through its own record file’s emit.
+func TestAudioMediaStoreKeepsTwoFilesForRedeliveredMessage(t *testing.T) {
+	helperDir := t.TempDir()
+	store := newTestAudioStore(helperDir, &fakeDownloader{bytes: []byte("voice")})
 
 	first := store.capture(context.Background(), "15551230001@s.whatsapp.net", "3EB0REDELIVER", audioMessage(5))
+	firstPath := publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "3EB0REDELIVER", ChatJID: "15551230001@s.whatsapp.net", MediaPath: first.MediaPath})
 	again := store.capture(context.Background(), "15551230001:7@S.WhatsApp.net", "3EB0REDELIVER", audioMessage(5))
+	secondPath := publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "3EB0REDELIVER", ChatJID: "15551230001@s.whatsapp.net", MediaPath: again.MediaPath})
 	if first.DownloadStatus != "ok" || again.DownloadStatus != "ok" {
 		t.Fatalf("statuses = %q, %q", first.DownloadStatus, again.DownloadStatus)
 	}
-	if first.MediaPath != again.MediaPath {
-		t.Fatalf("redelivery wrote %q, want reuse of %q", again.MediaPath, first.MediaPath)
+	if firstPath == secondPath {
+		t.Errorf("two record files share their published media at %q", firstPath)
 	}
-	entries, err := os.ReadDir(dir)
+	for _, path := range []string{firstPath, secondPath} {
+		if got := readFileOrFail(t, path); got != "voice" {
+			t.Errorf("delivery media = %q, want voice", got)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(helperDir, spoolDirName, "media", "audio"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("media dir holds %d entries, want 1 (no leftover temp files)", len(entries))
+	var nonTag []string
+	for _, e := range entries {
+		if e.Name() != bridgeDirTagName {
+			nonTag = append(nonTag, e.Name())
+		}
+	}
+	if len(nonTag) != 2 {
+		t.Fatalf("media dir holds %d files (%v), want 2", len(nonTag), nonTag)
 	}
 }
 
@@ -628,28 +522,32 @@ func TestAudioMediaStoreReusesFileForRedeliveredMessage(t *testing.T) {
 // name and its spool line points there. Files saved under the old
 // message-id-only names stay where their spool lines recorded them.
 func TestAudioMediaStoreNeverOverwritesExistingFiles(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "audio")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	helperDir := t.TempDir()
+	root, err := ensureTaggedParent(helperDir, spoolDirName, "media", "audio")
+	if err != nil {
 		t.Fatal(err)
 	}
+	_ = root.Close()
+	audioDir := filepath.Join(helperDir, spoolDirName, "media", "audio")
 	chat := "15551230001@s.whatsapp.net"
-	occupied := filepath.Join(dir, mediaFileStem(chat, "3EB0TAKEN")+".ogg")
-	legacy := filepath.Join(dir, safeMediaFileStem("3EB0TAKEN")+".ogg")
+	occupied := filepath.Join(audioDir, mediaFileStem(chat, "3EB0TAKEN")+".ogg")
+	legacy := filepath.Join(audioDir, safeMediaFileStem("3EB0TAKEN")+".ogg")
 	for path, body := range map[string]string{occupied: "someone-else", legacy: "legacy-voice"} {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	store := newTestAudioStore(dir, &fakeDownloader{bytes: []byte("new-voice")})
+	store := newTestAudioStore(helperDir, &fakeDownloader{bytes: []byte("new-voice")})
 
 	rec := store.capture(context.Background(), chat, "3EB0TAKEN", audioMessage(9))
 	if rec.DownloadStatus != "ok" {
 		t.Fatalf("capture status = %q", rec.DownloadStatus)
 	}
-	if want := filepath.Join(dir, mediaFileStem(chat, "3EB0TAKEN")+"-1.ogg"); rec.MediaPath != want {
+	if want := filepath.ToSlash(filepath.Join(spoolDirName, "media", "audio", mediaFileStem(chat, "3EB0TAKEN")+"-1.ogg")); rec.MediaPath != want {
 		t.Fatalf("media_path = %q, want %q", rec.MediaPath, want)
 	}
-	if got := readFileOrFail(t, rec.MediaPath); got != "new-voice" {
+	published := publishTestMediaRecord(t, helperDir, store, spoolRecord{ID: "3EB0TAKEN", ChatJID: chat, MediaPath: rec.MediaPath})
+	if got := readFileOrFail(t, published); got != "new-voice" {
 		t.Fatalf("new audio = %q", got)
 	}
 	if got := readFileOrFail(t, occupied); got != "someone-else" {
@@ -658,7 +556,7 @@ func TestAudioMediaStoreNeverOverwritesExistingFiles(t *testing.T) {
 	if got := readFileOrFail(t, legacy); got != "legacy-voice" {
 		t.Fatalf("legacy file overwritten: %q", got)
 	}
-	info, err := os.Stat(rec.MediaPath)
+	info, err := os.Stat(published)
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("new media mode: info=%v err=%v", info, err)
 	}
@@ -1081,12 +979,11 @@ func audioMessage(fileLength uint64) *waE2E.AudioMessage {
 // dispatchRecorder stands in for every entry point run can reach, so a test can
 // prove which mode a command line selects without any provider connection.
 type dispatchRecorder struct {
-	calls         []string
-	pairStateDir  string
-	pairErr       error
-	unlinkErr     error
-	nativeAllowed map[string]struct{}
-	manualAllowed map[string]struct{}
+	calls          []string
+	pairStateDir   string
+	pairErr        error
+	unlinkErr      error
+	captureAllowed map[string]struct{}
 }
 
 func (r *dispatchRecorder) deps() bridgeDeps {
@@ -1100,31 +997,21 @@ func (r *dispatchRecorder) deps() bridgeDeps {
 			r.pairStateDir = stateDir
 			return r.pairErr
 		},
-		native: func(_, _ string, _ nativeCaptureConfig, allowed map[string]struct{}, _ *sqlstore.Container) (*whatsmeow.Client, *spoolWriter, chan string, error) {
-			r.calls = append(r.calls, "native")
-			r.nativeAllowed = allowed
-			return nil, nil, nil, nil
-		},
-		manual: func(_, _ string, allowed map[string]struct{}, _ *sqlstore.Container) (*whatsmeow.Client, *spoolWriter, chan string) {
-			r.calls = append(r.calls, "manual")
-			r.manualAllowed = allowed
-			return nil, nil, nil
-		},
-		wait: func(*whatsmeow.Client, *spoolWriter, chan string) {
-			r.calls = append(r.calls, "wait")
+		capture: func(_, _ string, allowed map[string]struct{}, _ *sqlstore.Container) error {
+			r.calls = append(r.calls, "capture")
+			r.captureAllowed = allowed
+			return nil
 		},
 	}
 }
 
 // dispatchState points the daemon at a state directory that does not exist yet,
 // so a test can tell "refused before touching state" from "created state then
-// refused", and clears every mode switch inherited from the environment.
+// refused", and clears the scope variable.
 func dispatchState(t *testing.T) string {
 	t.Helper()
 	stateDir := filepath.Join(t.TempDir(), "state")
 	t.Setenv(stateDirEnv, stateDir)
-	t.Setenv(nativeCaptureEnv, "")
-	t.Setenv(instanceIDEnv, "")
 	t.Setenv(allowedChatsEnv, "")
 	// run applies a private umask to the whole process; do not leak it into
 	// other tests.
@@ -1143,9 +1030,6 @@ func requireNoState(t *testing.T, stateDir string) {
 
 func TestRunPairOnlyPairsAndNeverStartsCapture(t *testing.T) {
 	stateDir := dispatchState(t)
-	// Pairing must ignore the native-capture switch entirely, even a malformed
-	// one inherited from a service environment.
-	t.Setenv(nativeCaptureEnv, "tru")
 	recorder := &dispatchRecorder{}
 	if err := run([]string{"--pair-only"}, recorder.deps()); err != nil {
 		t.Fatal(err)
@@ -1159,8 +1043,11 @@ func TestRunPairOnlyPairsAndNeverStartsCapture(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(stateDir, sessionDBName)); err != nil {
 		t.Fatalf("pairing needs the session store: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, spoolDirName)); !os.IsNotExist(err) {
-		t.Fatalf("pair-only created a spool dir: %v", err)
+	if names := handoverRecordNames(t, filepath.Join(stateDir, spoolDirName)); len(names) != 0 {
+		t.Fatalf("pair-only published hand-over records: %v", names)
+	}
+	if leaves := auditLeaves(t, filepath.Join(stateDir, spoolDirName, spoolTmpDirName)); len(leaves) != 0 {
+		t.Fatalf("pair-only left a run leaf behind: %v", leaves)
 	}
 }
 
@@ -1213,39 +1100,21 @@ func TestRunCaptureApprovedFailsClosedWithoutAUsableScope(t *testing.T) {
 	}
 }
 
-func TestRunCaptureApprovedHandsTheScopeToManualCapture(t *testing.T) {
+func TestRunCaptureApprovedHandsTheScopeToCapture(t *testing.T) {
 	dispatchState(t)
 	t.Setenv(allowedChatsEnv, "chat-1@s.whatsapp.net, 12036303990000000000@g.us")
 	recorder := &dispatchRecorder{}
 	if err := run([]string{"--capture-approved"}, recorder.deps()); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(recorder.calls, ",") != "manual,wait" {
-		t.Fatalf("calls = %v, want manual capture then wait", recorder.calls)
+	if strings.Join(recorder.calls, ",") != "capture" {
+		t.Fatalf("calls = %v, want capture", recorder.calls)
 	}
-	if len(recorder.manualAllowed) != 2 ||
-		!chatCaptureAllowed("chat-1@s.whatsapp.net", recorder.manualAllowed) ||
-		!chatCaptureAllowed("12036303990000000000@g.us", recorder.manualAllowed) ||
-		chatCaptureAllowed("other@s.whatsapp.net", recorder.manualAllowed) {
-		t.Fatalf("manual capture got scope %v", recorder.manualAllowed)
-	}
-}
-
-func TestRunCaptureApprovedHandsTheScopeToNativeCapture(t *testing.T) {
-	dispatchState(t)
-	t.Setenv(nativeCaptureEnv, "true")
-	t.Setenv(instanceIDEnv, nativeInstance)
-	t.Setenv(allowedChatsEnv, "chat-1@s.whatsapp.net")
-	recorder := &dispatchRecorder{}
-	if err := run([]string{"--capture-approved"}, recorder.deps()); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(recorder.calls, ",") != "native,wait" {
-		t.Fatalf("calls = %v, want native capture then wait", recorder.calls)
-	}
-	if !chatCaptureAllowed("chat-1@s.whatsapp.net", recorder.nativeAllowed) ||
-		chatCaptureAllowed("other@s.whatsapp.net", recorder.nativeAllowed) {
-		t.Fatalf("native capture got scope %v", recorder.nativeAllowed)
+	if len(recorder.captureAllowed) != 2 ||
+		!chatCaptureAllowed("chat-1@s.whatsapp.net", recorder.captureAllowed) ||
+		!chatCaptureAllowed("12036303990000000000@g.us", recorder.captureAllowed) ||
+		chatCaptureAllowed("other@s.whatsapp.net", recorder.captureAllowed) {
+		t.Fatalf("capture got scope %v", recorder.captureAllowed)
 	}
 }
 
@@ -1256,34 +1125,22 @@ func TestRunCaptureApprovedWholeAccountScope(t *testing.T) {
 	if err := run([]string{"--capture-approved"}, recorder.deps()); err != nil {
 		t.Fatal(err)
 	}
-	if !chatCaptureAllowed("anyone@s.whatsapp.net", recorder.manualAllowed) {
-		t.Fatalf("whole-account scope rejected a chat: %v", recorder.manualAllowed)
+	if !chatCaptureAllowed("anyone@s.whatsapp.net", recorder.captureAllowed) {
+		t.Fatalf("whole-account scope rejected a chat: %v", recorder.captureAllowed)
 	}
 }
 
-// Without --capture-approved the historic behaviour stays: every chat, and the
-// scope variable is not consulted even when something left it in the
-// environment.
-func TestRunWithoutFlagsKeepsUnscopedCapture(t *testing.T) {
-	dispatchState(t)
+func TestRunWithoutFlagsRefusesUnscopedCapture(t *testing.T) {
+	stateDir := dispatchState(t)
 	t.Setenv(allowedChatsEnv, "chat-1@s.whatsapp.net")
-	manual := &dispatchRecorder{}
-	if err := run(nil, manual.deps()); err != nil {
-		t.Fatal(err)
+	recorder := &dispatchRecorder{}
+	if err := run(nil, recorder.deps()); err == nil || err.Error() != "approved_chat_scope_required" {
+		t.Fatalf("err = %v, want approved_chat_scope_required", err)
 	}
-	if strings.Join(manual.calls, ",") != "manual,wait" || manual.manualAllowed != nil {
-		t.Fatalf("calls = %v scope = %v, want unscoped manual capture", manual.calls, manual.manualAllowed)
+	if len(recorder.calls) != 0 {
+		t.Fatalf("calls = %v, want none", recorder.calls)
 	}
-
-	t.Setenv(nativeCaptureEnv, "true")
-	t.Setenv(instanceIDEnv, nativeInstance)
-	native := &dispatchRecorder{}
-	if err := run(nil, native.deps()); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(native.calls, ",") != "native,wait" || native.nativeAllowed != nil {
-		t.Fatalf("calls = %v scope = %v, want unscoped native capture", native.calls, native.nativeAllowed)
-	}
+	requireNoState(t, stateDir)
 }
 
 func TestRunRejectsUnknownFlagsWithoutStartingAnything(t *testing.T) {
@@ -1322,7 +1179,6 @@ func TestMainReportsStartupFailuresAsParsableStderrCodes(t *testing.T) {
 				"OLYMPUS_BRIDGE_TEST_MAIN_ARGS="+test.args,
 				stateDirEnv+"="+stateDir,
 				allowedChatsEnv+"=",
-				nativeCaptureEnv+"=",
 			)
 			output, err := command.CombinedOutput()
 			var exit *exec.ExitError
@@ -1353,14 +1209,27 @@ func textEvent(chat types.JID, id string, text string) *events.Message {
 
 // captureThroughHandler drives events through the real event handler and spool
 // writer under the given scope, returning every record that reached the spool.
-func captureThroughHandler(t *testing.T, allowed map[string]struct{}, downloader *fakeDownloader, mediaDir string, incoming ...*events.Message) []spoolRecord {
+func captureThroughHandler(t *testing.T, allowed map[string]struct{}, downloader *fakeDownloader, _ string, incoming ...*events.Message) []spoolRecord {
 	t.Helper()
-	spoolDir := t.TempDir()
+	helperDir := t.TempDir()
+	spoolDir := filepath.Join(helperDir, spoolDirName)
+	leaf, err := createTaggedLeaf(helperDir, spoolTmpRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = removeBridgeOwned(helperDir, removeLeafTree, spoolTmpRel, leaf, nil)
+	}()
 	writer := newSpoolWriter(spoolDir)
+	writer.leaf = leaf
+	writer.status.leaf = leaf
 	go writer.run()
-	audio := &audioMediaStore{
-		dir:        mediaDir,
-		downloader: downloader,
+	var audio *audioMediaStore
+	if downloader != nil {
+		audio = newAudioMediaStore(helperDir, downloader)
+		free := uint64(testVolume)
+		audio.floor.space = spaceOf(&free, testVolume)
+		audio.setLeaf(leaf)
 	}
 	for _, evt := range incoming {
 		handleEvent(context.Background(), nil, audio, writer, make(chan string, 1), nil, allowed, evt)
