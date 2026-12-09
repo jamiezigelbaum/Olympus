@@ -8,6 +8,7 @@ import type {
   SurfaceKind,
   SurfaceTokenRecord,
 } from '@olympus/memory-core';
+import { createSerialQueue } from './policy.ts';
 
 const TOKEN_KEY_PREFIX = 'surface_token:';
 const TOKEN_ENTROPY_BYTES = 32; // number-ok: 256-bit bearer token entropy
@@ -137,15 +138,7 @@ export function createTokenManager(
   credentials: CredentialStore,
   nowMs: () => number = Date.now,
 ): TokenManager {
-  let chain: Promise<void> = Promise.resolve();
-  const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = chain.then(fn, fn);
-    chain = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
-  };
+  const serialize = createSerialQueue();
 
   const loadEntries = async (): Promise<StoredTokenEntry[]> => {
     const out: StoredTokenEntry[] = [];
