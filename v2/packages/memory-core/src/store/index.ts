@@ -4,14 +4,20 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Store, StoreDeps } from '../contracts/store.ts';
+import { assertItemSchemaPolicy } from './chunks.ts';
 import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
-import { createJournalSettler } from './journal.ts';
+import { createJournalSettler, placeOriginalLocked } from './journal.ts';
 import { readSchemaVersion, runMigrations } from './migrate.ts';
 import { createStoreReaders } from './reads.ts';
 import { applyOwnerRuleChangeTx, evaluateOwnerRuleChange } from './rule-changes.ts';
-import { applyDeleteOwnerRule, applyUndoOwnerRuleChange, applyUpsertOwnerRule } from './rules.ts';
-import { runItemWrite } from './write-path.ts';
+import {
+  applyDeleteOwnerRule,
+  applyFolderMembersTx,
+  applyUndoOwnerRuleChange,
+  applyUpsertOwnerRule,
+} from './rules.ts';
+import { createItemWriters } from './write-path.ts';
 
 export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store> {
   if (!deps || !deps.limits || typeof deps.limits !== 'object') {
@@ -28,6 +34,7 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
   });
   if (!readonly) runMigrations(db);
   else readSchemaVersion(db);
+  assertItemSchemaPolicy(db);
   const journal = createJournalSettler(db, dataDir, limits, readonly);
   journal.onOpen();
   const after = journal.afterWrite;
@@ -35,23 +42,18 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
   const storeImpl: Store = {
     ...createStoreReaders(db, limits),
     ...createStoreEntities(db, limits, after, readonly),
+    ...createItemWriters(db, dataDir, limits, secretScreen, after),
     close: async () => {
       journal.onClose();
       db.close();
     },
     settleJournal: async () => journal.settle(),
-    upsertItem: async (input) =>
-      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'upsert', input }, after),
-    recordJudgeVerdict: async (input) =>
-      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'verdict', input }, after),
-    recordExtractResult: async (input) =>
-      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'extract', input }, after),
-    importSettledItem: async (input) =>
-      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'import_settled', input }, after),
-    replaceChunks: async (input) =>
-      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'replace_chunks', input }, after),
-    rescreenItem: async (itemId) =>
-      runItemWrite(db, dataDir, limits, secretScreen, { kind: 'rescreen', itemId }, after),
+    placeOriginal: async (input) => placeOriginalLocked(db, dataDir, limits, readonly, input),
+    applyFolderMembers: async (input) => {
+      const result = applyFolderMembersTx(db, limits, input);
+      after();
+      return result;
+    },
     applyOwnerRuleChange: async (change, opts) => {
       const result = applyOwnerRuleChangeTx(db, limits, change, opts);
       if (result.status === 'applied') after();

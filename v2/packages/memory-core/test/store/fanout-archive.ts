@@ -166,7 +166,12 @@ export function plantFanout(db: SqliteDatabase, hub: Hub, size: number, mediaOnl
         `old-${row}`,
         id,
       );
-      sql('INSERT INTO item_folders VALUES (?,?,1),(?,?,1)').run(id, row, row, folder.id);
+      sql('INSERT INTO item_folders(item_id, folder_id, added_at) VALUES (?,?,1),(?,?,1)').run(
+        id,
+        row,
+        row,
+        folder.id,
+      );
       sql("INSERT INTO item_people VALUES (?,?,'recipient',1),(?,?,'participant',1)").run(
         id,
         row,

@@ -36,6 +36,7 @@ import {
   pushInFilter,
 } from './filters.ts';
 import {
+  MS_PER_SECOND,
   assertWithinLimit,
   decodeCursor,
   encodeCursor,
@@ -75,8 +76,24 @@ function scopedItemSelect(metaOnly: boolean): string {
 const SCOPED_ITEM_SELECT_FULL = scopedItemSelect(false);
 const SCOPED_ITEM_SELECT_META = scopedItemSelect(true);
 
-const ONE_SECOND = 1;
-const MS_PER_SECOND = ONE_SECOND * 1_000;
+function scopedSelect(scope: ReadScope): {
+  readonly sql: string;
+  readonly head: readonly SqlParam[];
+  readonly suffix: '' | '_meta';
+} {
+  return scope.metadataOnly
+    ? { sql: SCOPED_ITEM_SELECT_META, head: [], suffix: '_meta' }
+    : { sql: SCOPED_ITEM_SELECT_FULL, head: [sqlMaxLevelForScope(scope)], suffix: '' };
+}
+
+function slicePage<T>(
+  rows: readonly T[],
+  limit: number,
+): { readonly items: T[]; readonly last?: T } {
+  const hasMore = rows.length > limit;
+  const items = hasMore ? rows.slice(0, limit) : [...rows];
+  return { items, last: hasMore ? items[items.length - 1] : undefined };
+}
 
 function hydrate(
   db: SqliteDatabase,
@@ -116,17 +133,13 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
 
     async getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null> {
       assertMintedReadScope(scope);
-      const meta = Boolean(scope.metadataOnly);
-      const selectSql = meta ? SCOPED_ITEM_SELECT_META : SCOPED_ITEM_SELECT_FULL;
-      const params: SqlParam[] = meta
-        ? [itemId, LEVEL_SECRET]
-        : [sqlMaxLevelForScope(scope), itemId, LEVEL_SECRET];
+      const s = scopedSelect(scope);
       const row = db
         .prepare(
-          `${selectSql} WHERE i.id = ? AND i.status = 'live' AND i.tier != ?`,
-          meta ? 'read_get_item_meta' : 'read_get_item',
+          `${s.sql} WHERE i.id = ? AND i.status = 'live' AND i.tier != ?`,
+          `read_get_item${s.suffix}`,
         )
-        .get<Record<string, unknown>>(...params);
+        .get<Record<string, unknown>>(...s.head, itemId, LEVEL_SECRET);
       return row ? (hydrate(db, [row], scope, limits)[0] ?? null) : null;
     },
 
@@ -134,17 +147,13 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       assertMintedReadScope(scope);
       assertWithinLimit(itemIds.length, 'TOTAL_MATCHING_CAP', limits);
       if (!itemIds.length) return [];
-      const meta = Boolean(scope.metadataOnly);
-      const selectSql = meta ? SCOPED_ITEM_SELECT_META : SCOPED_ITEM_SELECT_FULL;
-      const params: SqlParam[] = meta
-        ? [...itemIds, LEVEL_SECRET]
-        : [sqlMaxLevelForScope(scope), ...itemIds, LEVEL_SECRET];
+      const s = scopedSelect(scope);
       const rows = db
         .prepare(
-          `${selectSql} WHERE i.id IN (${placeholders(itemIds.length)}) AND i.status = 'live' AND i.tier != ?`,
-          meta ? 'read_get_items_meta' : 'read_get_items',
+          `${s.sql} WHERE i.id IN (${placeholders(itemIds.length)}) AND i.status = 'live' AND i.tier != ?`,
+          `read_get_items${s.suffix}`,
         )
-        .all<Record<string, unknown>>(itemIds.length, ...params);
+        .all<Record<string, unknown>>(itemIds.length, ...s.head, ...itemIds, LEVEL_SECRET);
       const byId = new Map(hydrate(db, rows, scope, limits).map((it) => [it.id, it]));
       return itemIds.map((id) => byId.get(id)).filter((x): x is ScopedItem => x !== undefined);
     },
@@ -157,22 +166,22 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       const built = buildItemFilterSql(query.filter, 'i');
       const base = ["i.status = 'live'", 'i.tier != ?', ...built.clauses];
       const baseP: SqlParam[] = [LEVEL_SECRET, ...built.params];
-      const cntRow = db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM items i WHERE ${base.join(' AND ')} LIMIT ?)`,
-          'read_list_cnt',
-        )
-        .get<{ cnt: number }>(...baseP, limits.TOTAL_MATCHING_CAP + 1);
-      const cnt = Number(cntRow?.cnt ?? 0);
+      const cnt = Number(
+        db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM items i WHERE ${base.join(' AND ')} LIMIT ?)`,
+            'read_list_cnt',
+          )
+          .get<{ cnt: number }>(...baseP, limits.TOTAL_MATCHING_CAP + 1)?.cnt ?? 0,
+      );
       const sortExpr =
         sort === 'newest_saved' ? 'i.saved_at' : 'COALESCE(i.authored_at, i.saved_at)';
       const asc = sort === 'oldest_authored';
       const dir = asc ? 'ASC' : 'DESC';
       const op = asc ? '>' : '<';
-      const meta = Boolean(scope.metadataOnly);
-      const selectSql = meta ? SCOPED_ITEM_SELECT_META : SCOPED_ITEM_SELECT_FULL;
+      const s = scopedSelect(scope);
       const pageC = [...base];
-      const pageP: SqlParam[] = meta ? [...baseP] : [sqlMaxLevelForScope(scope), ...baseP];
+      const pageP: SqlParam[] = [...s.head, ...baseP];
       if (query.cursor) {
         const cur = decodeCursor<{ s?: string; k?: number; id?: string }>(query.cursor);
         if (cur.s !== sort || typeof cur.k !== 'number' || typeof cur.id !== 'string') {
@@ -183,13 +192,13 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       }
       const rows = db
         .prepare(
-          `${selectSql} WHERE ${pageC.join(' AND ')} ORDER BY ${sortExpr} ${dir}, i.id ${dir} LIMIT ?`,
-          meta ? 'read_list_items_meta' : 'read_list_items',
+          `${s.sql} WHERE ${pageC.join(' AND ')} ORDER BY ${sortExpr} ${dir}, i.id ${dir} LIMIT ?`,
+          `read_list_items${s.suffix}`,
         )
         .all<Record<string, unknown>>(limit + 1, ...pageP, limit + 1);
-      const hasMore = rows.length > limit;
-      const items = hydrate(db, hasMore ? rows.slice(0, limit) : rows, scope, limits);
-      const last = hasMore ? items[items.length - 1] : undefined;
+      const page = slicePage(rows, limit);
+      const items = hydrate(db, page.items, scope, limits);
+      const last = page.last ? items[items.length - 1] : undefined;
       return {
         items,
         total_matching: formatTotalMatching(cnt, limits.TOTAL_MATCHING_CAP),
@@ -262,14 +271,12 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
           'read_list_convs',
         )
         .all<ConversationCard>(bounded + 1, LEVEL_SECRET, ...pageP, bounded + 1);
-      const hasMore = rows.length > bounded;
-      const conversations = hasMore ? rows.slice(0, bounded) : rows;
-      const last = hasMore ? conversations[conversations.length - 1] : undefined;
+      const page = slicePage(rows, bounded);
       return {
-        conversations,
+        conversations: page.items,
         total_matching: formatTotalMatching(cnt, limits.TOTAL_MATCHING_CAP),
-        next_cursor: last
-          ? encodeCursor({ t: last.last_item_at ?? 0, id: last.conversation_id })
+        next_cursor: page.last
+          ? encodeCursor({ t: page.last.last_item_at ?? 0, id: page.last.conversation_id })
           : null,
       };
     },
@@ -306,78 +313,67 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       }
       const bounded = Math.max(1, query.limit);
       type FolderCardRow = FolderCard & { readonly _sort_name: string };
+      const fldCols =
+        'fld.id AS folder_id, fld.account_id, a.source, fld.grouping_kind, fld.name, ' +
+        'fld.path, fld.parent_folder_id, fld.sync_mode, LOWER(fld.name) AS _sort_name';
       let cnt: number;
       let rows: FolderCardRow[];
       if (hasItemLevelFilter(f)) {
         const ib = buildItemFilterSql(f, 'i');
-        const baseAllC = ["i.status = 'live'", 'i.tier != ?', ...ib.clauses, ...baseC];
-        const cntRow = db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM (
-               SELECT 1 FROM folders fld
-               JOIN accounts a ON a.id = fld.account_id
-               JOIN item_folders ifd ON ifd.folder_id = fld.id
-               JOIN items i ON i.id = ifd.item_id
-               WHERE ${baseAllC.join(' AND ')}
-               GROUP BY fld.id
-               LIMIT ?
-             )`,
-            'read_list_folders_filtered_cnt',
-          )
-          .get<{ cnt: number }>(
-            LEVEL_SECRET,
-            ...ib.params,
-            ...baseP,
-            limits.TOTAL_MATCHING_CAP + 1,
-          );
-        cnt = Number(cntRow?.cnt ?? 0);
-        const pageAllC = ["i.status = 'live'", 'i.tier != ?', ...ib.clauses, ...pageC];
+        const joinSql =
+          'FROM folders fld JOIN accounts a ON a.id = fld.account_id ' +
+          'JOIN item_folders ifd ON ifd.folder_id = fld.id JOIN items i ON i.id = ifd.item_id';
+        const baseW = ["i.status = 'live'", 'i.tier != ?', ...ib.clauses, ...baseC].join(' AND ');
+        cnt = Number(
+          db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM (SELECT 1 ${joinSql} WHERE ${baseW} GROUP BY fld.id LIMIT ?)`,
+              'read_list_folders_filtered_cnt',
+            )
+            .get<{ cnt: number }>(
+              LEVEL_SECRET,
+              ...ib.params,
+              ...baseP,
+              limits.TOTAL_MATCHING_CAP + 1,
+            )?.cnt ?? 0,
+        );
+        const pageW = ["i.status = 'live'", 'i.tier != ?', ...ib.clauses, ...pageC].join(' AND ');
         rows = db
           .prepare(
-            `SELECT fld.id AS folder_id, fld.account_id, a.source, fld.grouping_kind, fld.name,
-               fld.path, fld.parent_folder_id, fld.sync_mode, LOWER(fld.name) AS _sort_name,
-               COUNT(DISTINCT i.id) AS item_count
-             FROM folders fld
-             JOIN accounts a ON a.id = fld.account_id
-             JOIN item_folders ifd ON ifd.folder_id = fld.id
-             JOIN items i ON i.id = ifd.item_id
-             WHERE ${pageAllC.join(' AND ')}
-             GROUP BY fld.id
-             ORDER BY LOWER(fld.name) ASC, fld.id ASC LIMIT ?`,
+            `SELECT ${fldCols}, COUNT(DISTINCT i.id) AS item_count ${joinSql}
+             WHERE ${pageW} GROUP BY fld.id ORDER BY LOWER(fld.name) ASC, fld.id ASC LIMIT ?`,
             'read_list_folders_filtered',
           )
           .all<FolderCardRow>(bounded + 1, LEVEL_SECRET, ...ib.params, ...pageP, bounded + 1);
       } else {
         const baseWhere = baseC.length > 0 ? `WHERE ${baseC.join(' AND ')}` : '';
-        const cntRow = db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM folders fld JOIN accounts a ON a.id = fld.account_id ${baseWhere} LIMIT ?)`,
-            'read_list_folders_cnt',
-          )
-          .get<{ cnt: number }>(...baseP, limits.TOTAL_MATCHING_CAP + 1);
-        cnt = Number(cntRow?.cnt ?? 0);
+        cnt = Number(
+          db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM folders fld JOIN accounts a ON a.id = fld.account_id ${baseWhere} LIMIT ?)`,
+              'read_list_folders_cnt',
+            )
+            .get<{ cnt: number }>(...baseP, limits.TOTAL_MATCHING_CAP + 1)?.cnt ?? 0,
+        );
         const pageWhere = pageC.length > 0 ? `WHERE ${pageC.join(' AND ')}` : '';
         rows = db
           .prepare(
-            `SELECT fld.id AS folder_id, fld.account_id, a.source, fld.grouping_kind, fld.name,
-               fld.path, fld.parent_folder_id, fld.sync_mode, LOWER(fld.name) AS _sort_name,
+            `SELECT ${fldCols},
                (SELECT COUNT(*) FROM item_folders ifd JOIN items i ON i.id = ifd.item_id
                 WHERE ifd.folder_id = fld.id AND i.status = 'live' AND i.tier != ?) AS item_count
              FROM folders fld JOIN accounts a ON a.id = fld.account_id
-             ${pageWhere}
-             ORDER BY LOWER(fld.name) ASC, fld.id ASC LIMIT ?`,
+             ${pageWhere} ORDER BY LOWER(fld.name) ASC, fld.id ASC LIMIT ?`,
             'read_list_folders',
           )
           .all<FolderCardRow>(bounded + 1, LEVEL_SECRET, ...pageP, bounded + 1);
       }
-      const hasMore = rows.length > bounded;
-      const sliced = hasMore ? rows.slice(0, bounded) : rows;
-      const last = hasMore ? sliced[sliced.length - 1] : undefined;
-      const folders: FolderCard[] = sliced.map(({ _sort_name: _, ...card }) => card);
+      const page = slicePage(rows, bounded);
       return {
-        folders,
+        folders: page.items.map(({ _sort_name: _, ...card }) => card),
         total_matching: formatTotalMatching(cnt, limits.TOTAL_MATCHING_CAP),
-        next_cursor: last ? encodeCursor({ n: last._sort_name, id: last.folder_id }) : null,
+        next_cursor: page.last
+          ? encodeCursor({ n: page.last._sort_name, id: page.last.folder_id })
+          : null,
       };
     },
 
@@ -431,11 +427,8 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       assertMintedReadScope(scope);
       assertWithinLimit(limit, 'READ_MAX_WINDOW_MESSAGES', limits, true);
       const bounded = Math.max(1, limit);
-      const meta = Boolean(scope.metadataOnly);
-      const selectSql = meta ? SCOPED_ITEM_SELECT_META : SCOPED_ITEM_SELECT_FULL;
-      const p: SqlParam[] = meta
-        ? [conversationId, LEVEL_SECRET]
-        : [sqlMaxLevelForScope(scope), conversationId, LEVEL_SECRET];
+      const s = scopedSelect(scope);
+      const p: SqlParam[] = [...s.head, conversationId, LEVEL_SECRET];
       let before = '';
       if (beforeTimestampMs !== undefined) {
         p.push(beforeTimestampMs);
@@ -443,11 +436,11 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       }
       const rows = db
         .prepare(
-          `SELECT * FROM (${selectSql}
+          `SELECT * FROM (${s.sql}
              WHERE i.conversation_id = ? AND i.status = 'live' AND i.tier != ? ${before}
              ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC LIMIT ?) w
            ORDER BY COALESCE(w.authored_at, w.saved_at) ASC, w.id ASC`,
-          meta ? 'read_conv_window_meta' : 'read_conv_window',
+          `read_conv_window${s.suffix}`,
         )
         .all<Record<string, unknown>>(bounded, ...p, bounded);
       return hydrate(db, rows, scope, limits);

@@ -300,7 +300,7 @@ describe('Store must-hold proofs (P6, P21, Plan 3.4)', () => {
           value_norm: '@jgarcia',
           display_name: 'José García',
           name_source: 'contact',
-          link_reason: 'exact_handle',
+          link_reason: 'explicit_link',
           source: 'syn-chat',
         });
 

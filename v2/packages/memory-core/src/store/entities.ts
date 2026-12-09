@@ -18,13 +18,16 @@ import type {
 } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import {
+  ACCOUNT_ERROR_CODES,
   LEVEL_SECRET,
+  WORK_FAILURE_CODES,
   type Account,
   type AccountStatus,
   type Change,
   type Conversation,
   type Folder,
   type Identity,
+  type LinkReasonCode,
   type MediaKind,
   type OwnerRule,
   type OwnerRuleKind,
@@ -39,7 +42,10 @@ import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
 import { applyUpsertConversation, resolveConversationByExternalId } from './conversations.ts';
 import { escapeLike, placeholders, whereEq } from './filters.ts';
 import {
+  assertClosedCode,
   assertWithinLimit,
+  decodeCursor,
+  encodeCursor,
   mapIdentity,
   mapPerson,
   mapWorkFailure,
@@ -192,6 +198,9 @@ export function createStoreEntities(
     },
 
     async updateAccountHealth(id: string, patch: AccountHealthPatch): Promise<Account> {
+      if (patch.last_error !== undefined && patch.last_error !== null) {
+        assertClosedCode(patch.last_error, ACCOUNT_ERROR_CODES, 'account last_error');
+      }
       return written(
         db.transaction(() => {
           const cur = db
@@ -274,7 +283,8 @@ export function createStoreEntities(
               `INSERT INTO people(id, display_name, is_owner, is_exchanged, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
-                 display_name = excluded.display_name,
+                 display_name = CASE WHEN people.is_owner = 1 OR (? = 1 AND excluded.is_owner = 1)
+                   THEN excluded.display_name ELSE people.display_name END,
                  is_owner = CASE WHEN ? = 1 THEN excluded.is_owner ELSE people.is_owner END,
                  is_exchanged = CASE WHEN ? = 1 THEN excluded.is_exchanged
                    ELSE people.is_exchanged END,
@@ -289,6 +299,7 @@ export function createStoreEntities(
               i.is_exchanged ? 1 : 0,
               now,
               now,
+              i.is_owner !== undefined ? 1 : 0,
               i.is_owner !== undefined ? 1 : 0,
               i.is_exchanged !== undefined ? 1 : 0,
             )!,
@@ -307,7 +318,7 @@ export function createStoreEntities(
     async joinPeople(
       fromPersonId: string,
       intoPersonId: string,
-      reason: string,
+      reason: LinkReasonCode,
     ): Promise<JoinPeopleResult> {
       const result = applyJoinPeople(db, limits, fromPersonId, intoPersonId, reason);
       if (result.status === 'joined') {
@@ -410,34 +421,37 @@ export function createStoreEntities(
       return rows;
     },
 
-    async listOwnerRules(f?: {
-      readonly target_kind?: OwnerRuleTargetKind;
-      readonly target_id?: string;
-      readonly rule_kind?: OwnerRuleKind;
-    }): Promise<readonly OwnerRule[]> {
+    async listOwnerRules(
+      f: {
+        readonly target_kind?: OwnerRuleTargetKind;
+        readonly target_id?: string;
+        readonly rule_kind?: OwnerRuleKind;
+      } | null,
+      page: { readonly limit: number; readonly cursor?: string },
+    ): Promise<{ readonly rules: readonly OwnerRule[]; readonly next_cursor: string | null }> {
+      assertWithinLimit(page.limit, 'STORE_PAGE_ROWS', limits);
+      const lim = Math.max(1, Math.floor(page.limit));
+      const afterId = page.cursor ? decodeCursor<{ i: string }>(page.cursor).i : null;
       const { where, params } = whereEq([
         ['target_kind', f?.target_kind],
         ['target_id', f?.target_id],
         ['rule_kind', f?.rule_kind],
       ]);
-      const prefix = where ? `${where} AND` : 'WHERE';
-      const stmt = db.prepare(
-        `SELECT * FROM owner_rules ${prefix} (? = 1 OR created_at > ? OR (created_at = ? AND id > ?))
-         ORDER BY created_at ASC, id ASC LIMIT ?`,
-        'rule_list',
-      );
-      const out: OwnerRule[] = [];
-      walkKeysetPages<OwnerRule, readonly [number, number, string]>(
-        stmt,
-        limits.STORE_PAGE_ROWS,
-        [1, 0, ''],
-        (last) => [0, last.created_at, last.id],
-        ([first, ts, id], lim) => [...params, first, ts, ts, id, lim],
-        (rows) => {
-          out.push(...rows);
-        },
-      );
-      return out;
+      const conds: string[] = [];
+      if (where) conds.push(where.slice('WHERE '.length));
+      if (afterId !== null) {
+        conds.push('id > ?');
+        params.push(afterId);
+      }
+      const clause = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+      const rows = db
+        .prepare(`SELECT * FROM owner_rules ${clause} ORDER BY id ASC LIMIT ?`, 'rule_list_page')
+        .all<OwnerRule>(lim + 1, ...params, lim + 1);
+      const hasMore = rows.length > lim;
+      const rules = hasMore ? rows.slice(0, lim) : rows;
+      const next_cursor =
+        hasMore && rules.length > 0 ? encodeCursor({ i: rules[rules.length - 1]!.id }) : null;
+      return { rules, next_cursor };
     },
 
     async getActiveIndexVersion(): Promise<string | null> {
@@ -456,6 +470,7 @@ export function createStoreEntities(
       stage: WorkStage,
       opts: NextPendingWorkOptions,
     ): Promise<readonly PendingWorkItem[]> {
+      if (stage === 'embed' && readActiveIndexVersion(db) === null) return [];
       const limit = Math.max(1, opts.limit);
       const mapRow = (r: Record<string, unknown>, priority: boolean): PendingWorkItem => {
         const original = stage === 'extract' ? parseItemOriginal(r.original) : null;
@@ -471,7 +486,7 @@ export function createStoreEntities(
           ...(original !== null ? { original } : {}),
         };
       };
-      const origCol = stage === 'extract' ? ', i.original' : '';
+      const cols = `i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${stage === 'extract' ? ', i.original' : ''}`;
       const out: PendingWorkItem[] = [];
       const seen = new Set<string>();
       if (opts.priority_item_ids?.length) {
@@ -485,13 +500,10 @@ export function createStoreEntities(
                      SELECT item_id, sort_ts FROM work_owed
                      WHERE stage = 'embed' AND item_id IN (${ph}) AND parked = 0 AND ready_at <= ?
                      UNION
-                     SELECT r.item_id, r.sort_ts FROM embed_rechunk_owed r
-                     WHERE r.item_id IN (${ph}) AND r.parked = 0 AND r.ready_at <= ?
-                       AND EXISTS (SELECT 1 FROM embed_active_version v WHERE v.id = 1 AND v.index_version IS NOT NULL)
+                     SELECT item_id, sort_ts FROM embed_rechunk_owed
+                     WHERE item_id IN (${ph}) AND parked = 0 AND ready_at <= ?
                    )
-                   SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at
-                   FROM owed
-                   JOIN items i ON i.id = owed.item_id
+                   SELECT ${cols} FROM owed JOIN items i ON i.id = owed.item_id
                    ORDER BY owed.sort_ts DESC, owed.item_id DESC LIMIT ?`,
                   'queue_priority_embed',
                 )
@@ -505,11 +517,8 @@ export function createStoreEntities(
                 )
             : db
                 .prepare(
-                  `SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
-                   FROM work_owed w
-                   JOIN items i ON i.id = w.item_id
-                   WHERE w.stage = ? AND w.item_id IN (${ph})
-                     AND w.parked = 0 AND w.ready_at <= ?
+                  `SELECT ${cols} FROM work_owed w JOIN items i ON i.id = w.item_id
+                   WHERE w.stage = ? AND w.item_id IN (${ph}) AND w.parked = 0 AND w.ready_at <= ?
                    ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
                   'queue_priority',
                 )
@@ -537,21 +546,15 @@ export function createStoreEntities(
                    WHERE stage = 'embed' AND parked = 0 AND ready_at > 0 AND ready_at <= ?
                    UNION
                    SELECT item_id, sort_ts FROM (
-                     SELECT r.item_id, r.sort_ts
-                     FROM embed_rechunk_owed r INDEXED BY idx_embed_rechunk_owed_now
-                     WHERE r.parked = 0 AND r.ready_at = 0
-                       AND EXISTS (SELECT 1 FROM embed_active_version v WHERE v.id = 1 AND v.index_version IS NOT NULL)
-                     ORDER BY r.sort_ts DESC, r.item_id DESC LIMIT ?
+                     SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_now
+                     WHERE parked = 0 AND ready_at = 0
+                     ORDER BY sort_ts DESC, item_id DESC LIMIT ?
                    )
                    UNION
-                   SELECT r.item_id, r.sort_ts
-                   FROM embed_rechunk_owed r INDEXED BY idx_embed_rechunk_owed_retry
-                   WHERE r.parked = 0 AND r.ready_at > 0 AND r.ready_at <= ?
-                     AND EXISTS (SELECT 1 FROM embed_active_version v WHERE v.id = 1 AND v.index_version IS NOT NULL)
+                   SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_retry
+                   WHERE parked = 0 AND ready_at > 0 AND ready_at <= ?
                  )
-                 SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at
-                 FROM cand
-                 JOIN items i ON i.id = cand.item_id
+                 SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
                  ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
                 'queue_embed',
               )
@@ -575,9 +578,7 @@ export function createStoreEntities(
                    SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
                    WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
                  )
-                 SELECT i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${origCol}
-                 FROM cand
-                 JOIN items i ON i.id = cand.item_id
+                 SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
                  ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
                 `queue_${stage}`,
               )
@@ -601,6 +602,7 @@ export function createStoreEntities(
     },
 
     async recordWorkFailure(i: RecordWorkFailureInput): Promise<WorkFailure> {
+      assertClosedCode(i.error, WORK_FAILURE_CODES, 'work failure error');
       return written(
         db.transaction(() => {
           const prev = db

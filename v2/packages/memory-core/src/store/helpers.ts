@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import type { ItemOriginal, ScopedItem, UpsertChunkInput } from '../contracts/store.ts';
 import type { LimitName, Limits } from '../limits.ts';
 import {
+  IDENTITY_NAME_SOURCE_ORDER,
   LEVEL_PRIVATE,
   secureUnitKey,
   type Chunk,
@@ -16,6 +17,22 @@ import {
   type TotalMatching,
   type WorkFailure,
 } from '../types.ts';
+
+const ONE_SECOND = 1;
+export const MS_PER_SECOND = ONE_SECOND * 1_000;
+
+/** Single SQL expression ranking `identities.name_source` from `IDENTITY_NAME_SOURCE_ORDER` (A39). */
+export const IDENTITY_NAME_SOURCE_RANK_SQL = `CASE name_source ${IDENTITY_NAME_SOURCE_ORDER.map((s, i) => `WHEN '${s}' THEN ${i}`).join(' ')} ELSE -1 END`;
+
+export function assertClosedCode(
+  value: unknown,
+  codes: Readonly<Record<string, string>>,
+  label: string,
+): void {
+  if (typeof value !== 'string' || !Object.hasOwn(codes, value)) {
+    throw new RangeError(`Invalid ${label}`);
+  }
+}
 
 export function assertWithinLimit(
   value: number,

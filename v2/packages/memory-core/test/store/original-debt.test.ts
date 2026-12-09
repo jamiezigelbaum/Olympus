@@ -64,7 +64,7 @@ async function setup(store: Store, dir: string, route: string) {
     kind: 'handle',
     value_norm: 'synthetic-sender',
     source: 'synthetic',
-    link_reason: 'synthetic fixture',
+    link_reason: 'explicit_link',
   });
   const parentInput = {
     account_id: owner.id,
