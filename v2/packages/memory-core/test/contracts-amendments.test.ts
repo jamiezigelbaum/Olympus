@@ -17,6 +17,7 @@ import {
   createPrivateReadScope,
   isMintedReadScope,
   localRelInside,
+  mediaCachePath,
   secureUnitKey,
   type AnswerCoverage,
   type ApplyOwnerRuleChangeResult,
@@ -127,7 +128,6 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
       const replaceRes: ReplaceChunksResult = {
         applied: false,
         reason: refusals[1],
-        released_media_sha256s: [],
       };
       const ftsHit: StoreFtsHit = {
         item_id: 'i1',
@@ -242,10 +242,11 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
   });
 
   test('Amendment 16: StoreJournalState, Store.settleJournal, and QueueStatus.journal_clear_owed_since', () => {
-    const clean: StoreJournalState = { clear_owed_since: null, originals_owed: 0 };
+    const clean: StoreJournalState = { clear_owed_since: null, originals_owed: 0, media_owed: 0 };
     const owed: StoreJournalState = {
       clear_owed_since: Date.UTC(2026, 11, 9, 0, 21),
       originals_owed: 0,
+      media_owed: 0,
     };
     type SettleReturn =
       ReturnType<Store['settleJournal']> extends Promise<StoreJournalState> ? true : never;
@@ -519,7 +520,11 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
     };
     const resShape: UpsertItemResult['original'] = 'local';
     const pendingShape: PendingWorkItem['original'] = remoteOrig;
-    const journalState: StoreJournalState = { clear_owed_since: null, originals_owed: 0 };
+    const journalState: StoreJournalState = {
+      clear_owed_since: null,
+      originals_owed: 0,
+      media_owed: 0,
+    };
 
     expect(upsertLocal.original?.kind).toBe('local');
     expect(upsertClear.original).toBeNull();
@@ -775,5 +780,28 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
     expect(checkRef).toBeUndefined();
     expect(STORE_CONTRACT_METHODS).toContain('applyOwnerRuleChange');
     expect(STORE_CONTRACT_METHODS).toContain('checkOwnerRuleChange');
+  });
+
+  test('Amendment 32: mediaCachePath and the media debt count', () => {
+    const dataDir = join('/', 'tmp', 'olympus-a32');
+    const sha = 'ab'.repeat(32);
+    expect(mediaCachePath(dataDir, sha)).toBe(join(dataDir, 'media-cache', `${sha}.jpg`));
+    for (const bad of ['', 'AB'.repeat(32), 'ab'.repeat(31), `${'ab'.repeat(32)}0`, '../x']) {
+      let caught: unknown;
+      try {
+        mediaCachePath(dataDir, bad);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught instanceof RangeError).toBe(true);
+    }
+    const owed: StoreJournalState = { clear_owed_since: 1, originals_owed: 0, media_owed: 2 };
+    expect(owed.media_owed).toBe(2);
+  });
+
+  test('Amendment 33: Store.findConversation is a contract method', () => {
+    const findRef: Store['findConversation'] | undefined = undefined;
+    expect(findRef).toBeUndefined();
+    expect(STORE_CONTRACT_METHODS).toContain('findConversation');
   });
 });
