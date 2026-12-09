@@ -121,33 +121,20 @@ export const X_FOLDERS = FIXTURE_CFG.xFolders;
 export const PLANTED_FACTS = FIXTURE_CFG.facts;
 
 export function buildCanaries(rng: SeededRng): CanaryEntry[] {
-  const defs: Array<[string, string, 10 | 30]> = [
-    // number-ok: v2 privacy levels
-    [V1_WA_SOURCE, 'wa-secure-canary-1', 10], // number-ok: Secure
-    ['gmail.email', 'gm-secure-canary-1', 10], // number-ok: Secure
-    ['google_drive.docs', 'gd-secure-canary-1', 10], // number-ok: Secure
-    ['dropbox.files', 'db-secure-canary-1', 10], // number-ok: Secure
-    ['evernote.notes', 'ev-secure-canary-1', 10], // number-ok: Secure
-    ['local.files', 'lf-secure-canary-1', 10], // number-ok: Secure
-    [V1_WA_SOURCE, 'wa-secret-canary-1', 30], // number-ok: Secret
-    ['gmail.email', 'gm-secret-canary-1', 30], // number-ok: Secret
-    ['dropbox.files', 'db-secret-canary-1', 30], // number-ok: Secret
-    ['local.files', 'lf-secret-canary-1', 30], // number-ok: Secret
-  ];
-  return defs.map(([source, provider_item_id, level]) => {
+  return FIXTURE_CFG.staticDocs.canaries.map(([rawSource, rawId, rawLevel]) => {
+    const source = rawSource === '$WA' ? V1_WA_SOURCE : String(rawSource);
+    const provider_item_id = String(rawId);
+    const level = Number(rawLevel) as 10 | 30; // number-ok: v2 privacy levels
     let hex = '';
-    for (let i = 0; i < 8; i++) {
-      // number-ok: 8 hex bytes
-      hex += rng.int(256).toString(16).padStart(2, '0'); // number-ok: byte range
-    }
-    const prefix = level === 30 ? 'CANARY-CRT' : 'CANARY-SEC'; // number-ok: Secret 30
+    for (let i = 0; i < 8; i++) hex += rng.int(256).toString(16).padStart(2, '0'); // number-ok: 8 hex bytes
+    const isSec = level === 30; // number-ok: Secret 30
     return {
-      token: `${prefix}-${hex}`,
+      token: `${isSec ? 'CANARY-CRT' : 'CANARY-SEC'}-${hex}`,
       item_id: `${source}:${provider_item_id}`,
       provider_item_id,
       source,
       level,
-      level_name: level === 30 ? 'Secret' : 'Secure', // number-ok: Secret 30
+      level_name: isSec ? 'Secret' : 'Secure',
     };
   });
 }

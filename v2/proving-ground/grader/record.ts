@@ -189,20 +189,23 @@ function walkTs(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+const MEASURED_PACKAGE_SET = new Set(MEASURED_PACKAGES.map(([pkg]) => pkg));
+
+export function assertKnownCeilings(ceilings: Readonly<Record<string, number>>): void {
+  for (const pkg of Object.keys(ceilings).sort()) {
+    if (!MEASURED_PACKAGE_SET.has(pkg)) throw new Error(`unknown_ceiling_package:${pkg}`);
+  }
+}
+
 export function measurePackageLines(
   repoRoot: string,
   ceilings: Record<string, number>,
   threshold: number,
 ): MilestoneRecord['package_lines'] {
+  assertKnownCeilings(ceilings);
   const packages: Record<string, { lines: number; ceiling: number | null }> = {};
   const over: Array<{ path: string; lines: number }> = [];
-  const list = new Map<string, string>(MEASURED_PACKAGES);
-  for (const pkg of Object.keys(ceilings).sort()) {
-    if (!list.has(pkg) && /^v2\/(?:packages|connectors|tools)\/[a-z0-9-]+$/.test(pkg)) {
-      list.set(pkg, `${pkg}/src`);
-    }
-  }
-  for (const [pkg, scanRel] of list) {
+  for (const [pkg, scanRel] of MEASURED_PACKAGES) {
     const pkgDir = safeDirNoLinks(repoRoot, pkg);
     if (!pkgDir) continue;
     const scan = safeDirNoLinks(repoRoot, scanRel);

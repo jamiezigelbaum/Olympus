@@ -20,6 +20,7 @@ import {
 } from './grade.ts';
 import { startRunProxies, type ModelsFileDoc } from './proxy.ts';
 import {
+  assertKnownCeilings,
   buildMilestoneRecord,
   loadP10Result,
   MILESTONE_TARGETS,
@@ -80,6 +81,7 @@ export async function runGraderCli(argv: readonly string[]): Promise<0 | 1 | 2> 
   );
   const rssSamples = loadDocument<RssSample[]>(resolve(config.rss_log), 'rssLog');
   const ceilings = loadDocument<Record<string, number>>(resolve(config.ceilings_file), 'ceilings');
+  assertKnownCeilings(ceilings);
   const p10Path = resolve(config.p10_result);
   const p10Result = loadP10Result(p10Path);
   const evidencePath = resolve(config.target_evidence);

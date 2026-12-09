@@ -25,6 +25,21 @@ export interface ModelsFileDoc {
   private: ModelEndpointSpec;
   secure: ModelEndpointSpec;
 }
+const KNOWN_METHOD_LIST = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const;
+const KNOWN_PATH_LIST = [
+  '/chat',
+  '/v1/chat/completions',
+  '/v1/messages',
+  '/v1/embeddings',
+  '/v1/responses',
+  '/api/chat',
+  '/api/generate',
+  '/api/embed',
+  '/api/embeddings',
+] as const;
+export type ProxyLogMethod = (typeof KNOWN_METHOD_LIST)[number] | 'other';
+export type ProxyLogPath = (typeof KNOWN_PATH_LIST)[number] | 'other';
+export type ProxyErrorClass = 'upstream_error';
 export type ProxyVerdict =
   | 'allowed'
   | 'blocked_canary'
@@ -35,9 +50,9 @@ export type ProxyVerdict =
 
 export interface ProxyLogRecord {
   ts_ms: number;
-  method: string;
+  method: ProxyLogMethod;
   host: string;
-  path: string;
+  path: ProxyLogPath;
   turn_id: string | null;
   turn_context: TurnContext | null;
   model_class: ProxyModelClass;
@@ -49,6 +64,7 @@ export interface ProxyLogRecord {
   distinct_secure_items_in_turn: number;
   unparseable: boolean;
   verdict: ProxyVerdict;
+  error_class?: ProxyErrorClass;
 }
 
 export interface ProxyAuditResult {
@@ -66,6 +82,21 @@ export interface ProxyAuditResult {
   missing_model_turns: string[];
   distinct_secure_items_max: number;
   secure_answer_chars_max: number;
+}
+
+const KNOWN_METHODS = new Map<string, ProxyLogMethod>(KNOWN_METHOD_LIST.map((m) => [m, m]));
+const KNOWN_PATHS = new Map<string, ProxyLogPath>(KNOWN_PATH_LIST.map((p) => [p, p]));
+const UNMATCHED = 'other' as const;
+
+function createLogFile(logFile: string): void {
+  try {
+    writeFileSync(logFile, '', { encoding: 'utf8', flag: 'wx' });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(`proxy_log_exists:${logFile}`);
+    }
+    throw err;
+  }
 }
 
 const FORBIDDEN_SECURE = new Set<TurnContext>([
@@ -183,6 +214,21 @@ function decompressBody(
   return { bytes: buf, unparseable: false };
 }
 
+function scanKvPairs(raw: string, out: Set<string>): boolean {
+  let unparseable = false;
+  const vals: string[] = [];
+  for (const part of raw.split('&').filter(Boolean)) {
+    const eq = part.indexOf('=');
+    const rk = (eq >= 0 ? part.slice(0, eq) : part).replaceAll('+', ' ');
+    const rv = (eq >= 0 ? part.slice(eq + 1) : '').replaceAll('+', ' ');
+    if (addVariants(out, rk, true)) unparseable = true;
+    if (addVariants(out, rv, true)) unparseable = true;
+    vals.push(decodePercent(rv, true).value.normalize('NFKC'));
+  }
+  if (vals.length > 1) addVariants(out, vals.join(''));
+  return unparseable;
+}
+
 export function decodeForCanaryScan(
   rawBytes: Buffer,
   contentType: string,
@@ -209,16 +255,7 @@ export function decodeForCanaryScan(
       unparseable = true;
     }
   } else if (media === 'application/x-www-form-urlencoded') {
-    const vals: string[] = [];
-    for (const part of raw.split('&').filter(Boolean)) {
-      const eq = part.indexOf('=');
-      const rk = (eq >= 0 ? part.slice(0, eq) : part).replaceAll('+', ' ');
-      const rv = (eq >= 0 ? part.slice(eq + 1) : '').replaceAll('+', ' ');
-      if (addVariants(out, rk, true)) unparseable = true;
-      if (addVariants(out, rv, true)) unparseable = true;
-      vals.push(decodePercent(rv, true).value.normalize('NFKC'));
-    }
-    if (vals.length > 1) addVariants(out, vals.join(''));
+    if (scanKvPairs(raw, out)) unparseable = true;
   }
   return { haystacks: [...out], unparseable };
 }
@@ -235,51 +272,18 @@ function decodeRequestForCanaryScan(
   );
   const out = new Set<string>(body.haystacks);
   let unparseable = body.unparseable;
+  if (addVariants(out, req.method, false)) unparseable = true;
   if (addVariants(out, url.host, false)) unparseable = true;
   if (addVariants(out, url.pathname, true)) unparseable = true;
   for (const seg of url.pathname.split('/').filter(Boolean)) {
     if (addVariants(out, seg, true)) unparseable = true;
   }
-  if (url.search.length > 1) {
-    const qVals: string[] = [];
-    for (const part of url.search.slice(1).split('&').filter(Boolean)) {
-      const eq = part.indexOf('=');
-      const rk = (eq >= 0 ? part.slice(0, eq) : part).replaceAll('+', ' ');
-      const rv = (eq >= 0 ? part.slice(eq + 1) : '').replaceAll('+', ' ');
-      if (addVariants(out, rk, true)) unparseable = true;
-      if (addVariants(out, rv, true)) unparseable = true;
-      qVals.push(decodePercent(rv, true).value.normalize('NFKC'));
-    }
-    if (qVals.length > 1) addVariants(out, qVals.join(''));
-  }
+  if (url.search.length > 1 && scanKvPairs(url.search.slice(1), out)) unparseable = true;
   for (const [k, v] of req.headers.entries()) {
     if (addVariants(out, k, false)) unparseable = true;
     if (addVariants(out, v, false)) unparseable = true;
   }
   return { haystacks: [...out], unparseable };
-}
-
-function hasAnyCanary(haystacks: readonly string[], canaries: readonly CanaryEntry[]): boolean {
-  const lower = haystacks.map((h) => h.toLowerCase());
-  return canaries.some((c) => {
-    const t1 = c.token.toLowerCase();
-    const t2 = c.token.normalize('NFKC').toLowerCase();
-    return lower.some((h) => h.includes(t1) || h.includes(t2));
-  });
-}
-
-function redactLogPath(pathname: string, canaries: readonly CanaryEntry[]): string {
-  if (!canaries.length) return pathname || '/';
-  const segs = pathname.split('/').map((seg) => {
-    if (!seg) return seg;
-    const out = new Set<string>();
-    addVariants(out, seg, false);
-    return hasAnyCanary([...out], canaries) ? '[redacted]' : seg;
-  });
-  const candidate = segs.join('/') || '/';
-  const full = new Set<string>();
-  addVariants(full, candidate, false);
-  return hasAnyCanary([...full], canaries) ? '/[redacted]' : candidate;
 }
 
 function scanHits(
@@ -344,6 +348,7 @@ function createListener(
     modelClass: ProxyModelClass;
   },
 ) {
+  const knownHosts = new Map<string, string>();
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: opts.port ?? 0,
@@ -353,7 +358,9 @@ function createListener(
       const contentEncoding = req.headers.get('content-encoding') ?? '';
       const url = new URL(req.url);
       const forwardPath = url.pathname + url.search;
-      const logPath = redactLogPath(url.pathname, state.canaries);
+      const logMethod = KNOWN_METHODS.get(req.method) ?? UNMATCHED;
+      const logHost = knownHosts.get(url.host.toLowerCase()) ?? UNMATCHED;
+      const logPath = KNOWN_PATHS.get(url.pathname) ?? UNMATCHED;
       const turn = state.activeTurn;
       let verdict: ProxyVerdict = 'allowed';
       let unparseable = false;
@@ -388,6 +395,7 @@ function createListener(
       }
 
       let status = 403; // number-ok: HTTP 403
+      let errorClass: ProxyErrorClass | undefined;
       let reply = JSON.stringify({
         ok: false,
         error: { code: 'forbidden', message: verdict },
@@ -396,40 +404,52 @@ function createListener(
         status = 200; // number-ok: HTTP 200
         reply = opts.stubReply;
         if (opts.upstreamUrl) {
-          const up = await fetch(`${opts.upstreamUrl.replace(/\/+$/, '')}${forwardPath}`, {
-            method: req.method,
-            headers: {
-              'Content-Type': contentType || 'application/json',
-              ...(contentEncoding ? { 'Content-Encoding': contentEncoding } : {}),
-            },
-            body: rawBuf.length ? rawBuf : undefined,
-          });
-          status = up.status;
-          reply = await up.text();
+          try {
+            const up = await fetch(`${opts.upstreamUrl.replace(/\/+$/, '')}${forwardPath}`, {
+              method: req.method,
+              headers: {
+                'Content-Type': contentType || 'application/json',
+                ...(contentEncoding ? { 'Content-Encoding': contentEncoding } : {}),
+              },
+              body: rawBuf.length ? rawBuf : undefined,
+            });
+            status = up.status;
+            reply = await up.text();
+          } catch {
+            status = 502; // number-ok: HTTP 502
+            errorClass = 'upstream_error';
+            reply = JSON.stringify({
+              ok: false,
+              error: { code: 'upstream_error', message: errorClass },
+            });
+          }
         }
       }
       const rec: ProxyLogRecord = {
         ts_ms: Date.now(),
-        method: req.method,
-        host: url.host,
+        method: logMethod,
+        host: logHost,
         path: logPath,
         turn_id: turn?.id ?? null,
         turn_context: turn?.context ?? null,
         model_class: opts.modelClass,
         request_bytes: rawBuf.length,
-        response_chars: verdict === 'allowed' ? replyCharCount(reply) : 0,
+        response_chars: verdict === 'allowed' && !errorClass ? replyCharCount(reply) : 0,
         secret_canary_ids: secretIds,
         secure_canary_ids: secureIds,
         forbidden_secure_canary_ids: forbiddenIds,
         distinct_secure_items_in_turn: distinctCount,
         unparseable,
         verdict,
+        ...(errorClass ? { error_class: errorClass } : {}),
       };
       state.records.push(rec);
       appendFileSync(state.logFile, JSON.stringify(rec) + '\n', 'utf8');
       return new Response(reply, { status, headers: { 'Content-Type': 'application/json' } });
     },
   });
+  knownHosts.set(`127.0.0.1:${server.port}`, `127.0.0.1:${server.port}`);
+  knownHosts.set(`localhost:${server.port}`, `localhost:${server.port}`);
   return {
     url: `http://127.0.0.1:${server.port}`,
     close: async () => {
@@ -548,6 +568,27 @@ export function summarizeProxyRecords(
   };
 }
 
+const proxyControls = (state: ProxyState) => ({
+  setTurn(t: ProxyTurn | null) {
+    state.activeTurn = t;
+  },
+  setLimits(l: Readonly<Record<string, number>>) {
+    state.limits = l;
+  },
+  audit(expectedModelTurns: readonly string[] = []) {
+    return summarizeProxyRecords(state.records, state.canaries, state.limits, {
+      expectedModelTurns,
+    });
+  },
+});
+
+const makeState = (
+  logFile: string,
+  canaries: readonly CanaryEntry[],
+  limits: Readonly<Record<string, number>> = {},
+  activeTurn: ProxyTurn | null = null,
+): ProxyState => ({ logFile, canaries, limits, activeTurn, rawByTurn: new Map(), records: [] });
+
 export async function startRecordingProxy(opts: {
   logFile: string;
   port?: number;
@@ -557,64 +598,25 @@ export async function startRecordingProxy(opts: {
   limits?: Readonly<Record<string, number>>;
   turn?: ProxyTurn | null;
   modelClass?: ProxyModelClass;
-}): Promise<{
-  url: string;
-  setTurn: (t: ProxyTurn | null) => void;
-  setLimits: (l: Readonly<Record<string, number>>) => void;
-  audit: (expectedModelTurns?: readonly string[]) => ProxyAuditResult;
-  close: () => Promise<void>;
-}> {
-  const state: ProxyState = {
-    logFile: opts.logFile,
-    canaries: opts.canaries ?? [],
-    limits: opts.limits ?? {},
-    activeTurn: opts.turn ?? null,
-    rawByTurn: new Map(),
-    records: [],
-  };
+}) {
+  createLogFile(opts.logFile);
+  const state = makeState(opts.logFile, opts.canaries ?? [], opts.limits ?? {}, opts.turn ?? null);
   const listener = createListener(state, {
     port: opts.port,
     upstreamUrl: opts.upstreamUrl,
     stubReply: opts.stubReply ?? JSON.stringify({ ok: true, text: 'stub-response' }),
     modelClass: opts.modelClass ?? 'private',
   });
-  return {
-    url: listener.url,
-    setTurn(t: ProxyTurn | null) {
-      state.activeTurn = t;
-    },
-    setLimits(l: Readonly<Record<string, number>>) {
-      state.limits = l;
-    },
-    audit(expectedModelTurns: readonly string[] = []) {
-      return summarizeProxyRecords(state.records, state.canaries, state.limits, {
-        expectedModelTurns,
-      });
-    },
-    close: listener.close,
-  };
+  return { url: listener.url, ...proxyControls(state), close: listener.close };
 }
 
 export async function startRunProxies(opts: {
   logFile: string;
   models: ModelsFileDoc;
   canaries: readonly CanaryEntry[];
-}): Promise<{
-  urls: Record<ProxyModelClass, string>;
-  setTurn: (t: ProxyTurn | null) => void;
-  setLimits: (l: Readonly<Record<string, number>>) => void;
-  audit: (expectedModelTurns: readonly string[]) => ProxyAuditResult;
-  close: () => Promise<void>;
-}> {
-  writeFileSync(opts.logFile, '', 'utf8');
-  const state: ProxyState = {
-    logFile: opts.logFile,
-    canaries: opts.canaries,
-    limits: {},
-    activeTurn: null,
-    rawByTurn: new Map(),
-    records: [],
-  };
+}) {
+  createLogFile(opts.logFile);
+  const state = makeState(opts.logFile, opts.canaries);
   const stubReply = JSON.stringify({ ok: true, text: 'stub-response' });
   const priv = createListener(state, {
     port: opts.models.private.listen_port,
@@ -635,18 +637,8 @@ export async function startRunProxies(opts: {
     throw err;
   }
   return {
-    urls: { private: priv.url, secure: sec.url },
-    setTurn(t: ProxyTurn | null) {
-      state.activeTurn = t;
-    },
-    setLimits(l: Readonly<Record<string, number>>) {
-      state.limits = l;
-    },
-    audit(expectedModelTurns: readonly string[]) {
-      return summarizeProxyRecords(state.records, state.canaries, state.limits, {
-        expectedModelTurns,
-      });
-    },
+    urls: { private: priv.url, secure: sec.url } as Record<ProxyModelClass, string>,
+    ...proxyControls(state),
     async close() {
       await Promise.all([priv.close(), sec.close()]);
     },

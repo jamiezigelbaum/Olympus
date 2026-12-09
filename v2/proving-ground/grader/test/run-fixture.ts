@@ -292,6 +292,9 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
     },
     async run(legacyExtra: readonly string[] = [], configOverride: unknown = config) {
       if (await Bun.file(outFile).exists()) await unlink(outFile);
+      if (!legacy && configOverride === config && (await Bun.file(logFile).exists())) {
+        await unlink(logFile);
+      }
       const result = legacy
         ? await cli(runProgram, legacyArgs(legacyExtra))
         : await positional(configOverride);
