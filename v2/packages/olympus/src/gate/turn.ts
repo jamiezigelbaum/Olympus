@@ -5,7 +5,6 @@ import type {
   CallerContext,
   ScheduledJobContext,
   SessionKind,
-  TurnFacts,
 } from '@olympus/memory-core';
 import { EngineApiError, type GateCaller } from '../contracts.ts';
 import type { StandingJobGrantStore } from './standing-grants.ts';
@@ -19,12 +18,19 @@ export {
 const BACKGROUND_KINDS = new Set(['subagent', 'acp', 'hook', 'hooks']);
 const JOB_KINDS = new Set(['cron', 'heartbeat']);
 const OWNER_KINDS = new Set(['owner_dm', 'local_mcp', 'cli']);
-const OTHER_KINDS = new Set(['group', 'channel']);
+const VALID_KINDS = new Set([
+  ...OWNER_KINDS,
+  ...JOB_KINDS,
+  ...BACKGROUND_KINDS,
+  'group',
+  'channel',
+  'dashboard',
+]);
 
 export type AskerKind = 'nobody' | 'background' | 'owner_job' | 'owner_turn' | 'owner_at_dashboard';
 export type ScopeRight = 'none' | 'private' | 'secure';
-export type ApprovalDecisionRight = 'none' | 'held_channel' | 'fresh_touch';
-export type AskerColumn =
+type DecideRight = 'none' | 'held_channel' | 'fresh_touch';
+type AskerColumn =
   | 'nobody'
   | 'background'
   | 'owner_job_private'
@@ -39,29 +45,29 @@ export interface AskerPermissions {
   readonly readCapped: boolean;
   readonly readFollowsSetting: boolean;
   readonly manage: boolean;
-  readonly decide: ApprovalDecisionRight;
+  readonly decide: DecideRight;
   readonly directSend: boolean;
 }
 
-const perm = (
+const p = (
   browse: ScopeRight,
   read: ScopeRight,
   readCapped: boolean,
   readFollowsSetting: boolean,
   manage: boolean,
-  decide: ApprovalDecisionRight,
+  decide: DecideRight,
   directSend: boolean,
 ): AskerPermissions =>
   Object.freeze({ browse, read, readCapped, readFollowsSetting, manage, decide, directSend });
 
 export const ASKER_PERMISSIONS: Readonly<Record<AskerColumn, AskerPermissions>> = Object.freeze({
-  nobody: perm('none', 'none', false, false, false, 'none', false),
-  background: perm('private', 'private', false, false, false, 'none', false),
-  owner_job_private: perm('private', 'secure', true, false, false, 'none', false),
-  owner_turn_private: perm('private', 'secure', true, true, true, 'held_channel', true),
-  owner_job_secure: perm('secure', 'secure', false, false, false, 'none', false),
-  owner_turn_secure: perm('secure', 'secure', false, false, true, 'held_channel', true),
-  owner_at_dashboard: perm('private', 'private', false, false, true, 'fresh_touch', false),
+  nobody: p('none', 'none', false, false, false, 'none', false),
+  background: p('private', 'private', false, false, false, 'none', false),
+  owner_job_private: p('private', 'secure', true, false, false, 'none', false),
+  owner_turn_private: p('private', 'secure', true, true, true, 'held_channel', true),
+  owner_job_secure: p('secure', 'secure', false, false, false, 'none', false),
+  owner_turn_secure: p('secure', 'secure', false, false, true, 'held_channel', true),
+  owner_at_dashboard: p('private', 'private', false, false, true, 'fresh_touch', false),
 });
 
 export interface Asker {
@@ -69,48 +75,37 @@ export interface Asker {
   readonly freshTouch: boolean;
   readonly permissions: AskerPermissions;
   readonly context: CallerContext;
+  readonly callerId: string;
   readonly callerLabel: string;
   readonly tokenId: string;
   readonly tokenRevoked: boolean;
   readonly approvalChannels: readonly ApprovalDecisionChannel[];
   readonly dashboardUnlocked: boolean;
+  readonly sessionKey: string;
+  readonly turnKey: string;
+  readonly hasTurnId: boolean;
 }
 
-const nonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
+const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
 
 function sanitizeJob(raw: unknown): ScheduledJobContext | null {
   if (!raw || typeof raw !== 'object') return null;
   const { job_id, instructions_hash } = raw as Record<string, unknown>;
-  return nonEmptyStr(job_id) && nonEmptyStr(instructions_hash)
+  return nonEmpty(job_id) && nonEmpty(instructions_hash)
     ? Object.freeze({ job_id, instructions_hash })
     : null;
 }
 
-function sanitizeSessionKind(raw: unknown): SessionKind | null {
-  if (typeof raw !== 'string') return null;
-  if (
-    OWNER_KINDS.has(raw) ||
-    JOB_KINDS.has(raw) ||
-    BACKGROUND_KINDS.has(raw) ||
-    OTHER_KINDS.has(raw) ||
-    raw === 'dashboard'
-  ) {
-    return (raw === 'hooks' ? 'hook' : raw) as SessionKind;
-  }
-  return null;
-}
+const sanitizeSessionKind = (raw: unknown): SessionKind =>
+  typeof raw === 'string' && VALID_KINDS.has(raw)
+    ? ((raw === 'hooks' ? 'hook' : raw) as SessionKind)
+    : 'group';
 
 /** Sole reader of `caller.token`, `caller.turn`, and `caller.unlock` (Wall 1). */
-export function whoAsks(
-  caller: GateCaller,
-  grants: StandingJobGrantStore,
-  turnFromRequest?: TurnFacts | null,
-): Asker {
-  const { token, turn: callerTurn, unlock } = caller;
+export function whoAsks(caller: GateCaller, grants: StandingJobGrantStore): Asker {
+  const { token, turn, unlock } = caller;
   const tokenRevoked = token.revoked_at !== null;
-  const isDashboard = token.surface === 'dashboard';
   const dashboardUnlocked = unlock.unlocked === true;
-  const turn = callerTurn !== null ? callerTurn : isDashboard ? null : (turnFromRequest ?? null);
   const scheduledJob = turn ? sanitizeJob(turn.scheduled_job) : null;
 
   let kind: AskerKind = 'nobody';
@@ -119,7 +114,7 @@ export function whoAsks(
   let freshTouch = false;
 
   if (!tokenRevoked) {
-    if (isDashboard) {
+    if (token.surface === 'dashboard') {
       if (dashboardUnlocked && (turn === null || turn.session_kind === 'dashboard')) {
         kind = 'owner_at_dashboard';
         column = 'owner_at_dashboard';
@@ -129,7 +124,7 @@ export function whoAsks(
       turn !== null &&
       token.may_vouch_owner_turn === true &&
       turn.sender_is_owner === true &&
-      nonEmptyStr(turn.session_id)
+      nonEmpty(turn.session_id)
     ) {
       const rawKind = turn.session_kind as string;
       if (OWNER_KINDS.has(rawKind)) {
@@ -158,22 +153,21 @@ export function whoAsks(
     }
   }
 
-  const sessionKind: SessionKind =
-    kind === 'owner_at_dashboard'
-      ? 'dashboard'
-      : (sanitizeSessionKind(turn?.session_kind) ?? 'group');
+  const sessionKind =
+    kind === 'owner_at_dashboard' ? 'dashboard' : sanitizeSessionKind(turn?.session_kind);
   const sessionId =
     kind === 'owner_at_dashboard'
-      ? nonEmptyStr(turn?.session_id)
+      ? nonEmpty(turn?.session_id)
         ? turn.session_id
         : 'dashboard'
       : typeof turn?.session_id === 'string'
         ? turn.session_id
         : 'anonymous';
+  const turnId = nonEmpty(turn?.turn_id) ? turn.turn_id : null;
   const ch = turn?.approval_channel;
   const context: CallerContext = Object.freeze({
     session_id: sessionId,
-    ...(nonEmptyStr(turn?.turn_id) ? { turn_id: turn.turn_id } : {}),
+    ...(turnId ? { turn_id: turnId } : {}),
     session_kind: sessionKind,
     sender_is_owner: kind !== 'nobody',
     scheduled_job: scheduledJob,
@@ -186,17 +180,22 @@ export function whoAsks(
     surface_token_id: token.id,
     is_secure_model_agent: secureAgent,
   });
+  const sessionKey = `${token.id}\0${sessionId}`;
 
   return Object.freeze({
     kind,
     freshTouch,
     permissions: ASKER_PERMISSIONS[column],
     context,
+    callerId: `${token.surface}:${token.id}:${sessionId}`,
     callerLabel: token.label,
     tokenId: token.id,
     tokenRevoked,
     approvalChannels: Object.freeze([...token.approval_channels]),
     dashboardUnlocked,
+    sessionKey,
+    turnKey: turnId !== null ? `${sessionKey}\0t:${turnId}` : `${sessionKey}\0w`,
+    hasTurnId: turnId !== null,
   });
 }
 
@@ -211,9 +210,8 @@ export function assertOwnerDoor(
   door: 'direct_send' | 'decide_approval',
   channel?: ApprovalDecisionChannel,
 ): void {
-  if (asker.tokenRevoked) {
+  if (asker.tokenRevoked)
     throw new EngineApiError('unauthorized', 'Bearer token has been revoked.');
-  }
   if (door === 'direct_send') {
     if (!asker.permissions.directSend) {
       throw new EngineApiError(

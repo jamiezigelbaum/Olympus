@@ -31,27 +31,25 @@ function canonicalize(value: unknown): unknown {
   return out;
 }
 
-export const sanitizeReadInput = (input: ReadInput): ReadInput => ({
-  ...(Array.isArray(input.item_ids) ? { item_ids: [...input.item_ids] } : {}),
-  ...(typeof input.conversation_id === 'string' ? { conversation_id: input.conversation_id } : {}),
-  ...(typeof input.last_n === 'number' ? { last_n: input.last_n } : {}),
-  ...(input.filter !== undefined ? { filter: input.filter } : {}),
-  ...(input.order === 'newest_first' || input.order === 'oldest_first'
-    ? { order: input.order }
-    : {}),
-  ...(typeof input.cursor === 'string' ? { cursor: input.cursor } : {}),
-  ...(input.span !== undefined ? { span: input.span } : {}),
-  ...(typeof input.send_to_owner === 'boolean' ? { send_to_owner: input.send_to_owner } : {}),
-  ...(typeof input.call_id === 'string' ? { call_id: input.call_id } : {}),
+export const sanitizeReadInput = (i: ReadInput): ReadInput => ({
+  ...(Array.isArray(i.item_ids) ? { item_ids: [...i.item_ids] } : {}),
+  ...(typeof i.conversation_id === 'string' ? { conversation_id: i.conversation_id } : {}),
+  ...(typeof i.last_n === 'number' ? { last_n: i.last_n } : {}),
+  ...(i.filter !== undefined ? { filter: i.filter } : {}),
+  ...(i.order === 'newest_first' || i.order === 'oldest_first' ? { order: i.order } : {}),
+  ...(typeof i.cursor === 'string' ? { cursor: i.cursor } : {}),
+  ...(i.span !== undefined ? { span: i.span } : {}),
+  ...(typeof i.send_to_owner === 'boolean' ? { send_to_owner: i.send_to_owner } : {}),
+  ...(typeof i.call_id === 'string' ? { call_id: i.call_id } : {}),
 });
 
-export const sanitizeAnswerInput = (input: AnswerInput): AnswerInput => ({
-  question: input.question,
-  ...(Array.isArray(input.item_ids) ? { item_ids: [...input.item_ids] } : {}),
-  ...(input.filter !== undefined ? { filter: input.filter } : {}),
-  ...(typeof input.conversation_id === 'string' ? { conversation_id: input.conversation_id } : {}),
-  ...(typeof input.deep_read === 'boolean' ? { deep_read: input.deep_read } : {}),
-  ...(typeof input.call_id === 'string' ? { call_id: input.call_id } : {}),
+export const sanitizeAnswerInput = (i: AnswerInput): AnswerInput => ({
+  question: i.question,
+  ...(Array.isArray(i.item_ids) ? { item_ids: [...i.item_ids] } : {}),
+  ...(i.filter !== undefined ? { filter: i.filter } : {}),
+  ...(typeof i.conversation_id === 'string' ? { conversation_id: i.conversation_id } : {}),
+  ...(typeof i.deep_read === 'boolean' ? { deep_read: i.deep_read } : {}),
+  ...(typeof i.call_id === 'string' ? { call_id: i.call_id } : {}),
 });
 
 export function hashGateRequest(
@@ -82,17 +80,17 @@ interface StoredApproval extends ApprovalRecord {
 }
 
 function normalizeUnits(units: readonly string[] | undefined): readonly string[] | undefined {
-  if (!units || units.length === 0) return undefined;
+  if (!units?.length) return undefined;
   const out = Array.from(new Set(units.filter((u) => typeof u === 'string' && u.length > 0)));
   return out.length > 0 ? Object.freeze(out) : undefined;
 }
 
-export function approvedUnitsOf(record: ApprovalRecord): readonly string[] | undefined {
+export const approvedUnitsOf = (record: ApprovalRecord): readonly string[] | undefined => {
   const raw = record.metadata['units'];
   return Array.isArray(raw)
     ? normalizeUnits(raw.filter((v): v is string => typeof v === 'string'))
     : undefined;
-}
+};
 
 const toPublic = ({ bucket_key: _, consumed: _c, ...pub }: StoredApproval): ApprovalRecord => pub;
 
@@ -149,10 +147,6 @@ export function createApprovalStore(params: {
       const existing = find(p.callerKey, p.requestHash, p.nowMs, (r) => r.status === 'pending');
       if (existing) return toPublic(existing);
       const units = normalizeUnits(p.units);
-      const metadata: Record<string, unknown> = {
-        ...(p.metadata ?? {}),
-        ...(units ? { units } : {}),
-      };
       const bucketKey = `${p.callerKey}\0${p.requestHash}`;
       const created: StoredApproval = {
         approval_id: `apr_${randomUUID()}`,
@@ -162,7 +156,7 @@ export function createApprovalStore(params: {
         bucket_key: bucketKey,
         caller_label: p.callerLabel,
         summary: p.summary,
-        metadata: Object.freeze(metadata),
+        metadata: Object.freeze({ ...(p.metadata ?? {}), ...(units ? { units } : {}) }),
         created_at: p.nowMs,
         expires_at: p.nowMs + limits.APPROVAL_EXPIRY_MS,
         decided_at: null,
@@ -215,23 +209,23 @@ export function createApprovalStore(params: {
       rec.decided_by = channel;
       return toPublic(rec);
     },
-    toPromptRef: (record: ApprovalRecord): ApprovalPromptRef => ({
-      approval_id: record.approval_id,
-      approval_url: buildApprovalUrl(dashboardBaseUrl, record.approval_id),
-      expires_at: record.expires_at,
-      summary: record.summary,
+    toPromptRef: (r: ApprovalRecord): ApprovalPromptRef => ({
+      approval_id: r.approval_id,
+      approval_url: buildApprovalUrl(dashboardBaseUrl, r.approval_id),
+      expires_at: r.expires_at,
+      summary: r.summary,
     }),
     listNeedsYou(nowMs: number): readonly NeedsYouItem[] {
       pruneExpired(nowMs);
       return Array.from(records.values())
-        .filter((rec) => rec.status === 'pending')
-        .map((rec) => ({
-          id: `needs_${rec.approval_id}`,
+        .filter((r) => r.status === 'pending')
+        .map((r) => ({
+          id: `needs_${r.approval_id}`,
           kind: 'pending_approval' as const,
-          title: rec.summary,
-          detail: `Requested by ${rec.caller_label}`,
+          title: r.summary,
+          detail: `Requested by ${r.caller_label}`,
           action_label: 'Review',
-          target_id: rec.approval_id,
+          target_id: r.approval_id,
         }));
     },
     count(nowMs: number): number {

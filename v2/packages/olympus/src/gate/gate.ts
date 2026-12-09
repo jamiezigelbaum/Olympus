@@ -33,7 +33,7 @@ import type {
 } from '../engine/api-types.ts';
 import { createApprovalStore, sanitizeAnswerInput, type ApprovalStore } from './approvals.ts';
 import { createTurnCapTracker } from './caps.ts';
-import { callerIdLabel, createGateHandlers } from './decision.ts';
+import { createGateHandlers } from './decision.ts';
 import { emptyAnswer, emptyList, emptySearch, finalizeAnswer, withNotice } from './responses.ts';
 import { createOwnerRuleEngine } from './rules.ts';
 import { mintCallerScope } from './scope.ts';
@@ -92,38 +92,27 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
 
   const findExecutor = (op: ManageOperation): ManageExecutor => {
     const matched = executors.find((exec) => exec.handles(op));
-    if (!matched) {
+    if (!matched)
       throw new EngineApiError('bad_request', `Unsupported management operation: ${op.action}`);
-    }
     return matched;
   };
-
-  const retireNotice = async (asker: Asker): Promise<string | undefined> =>
-    asker.permissions.directSend
-      ? formatFailedDeliveryNotice(await audit.failStaleDeliveries(asker.context, nowMs()))
-      : undefined;
 
   const finish = async <T extends object>(
     asker: Asker,
     outcome: VerbOutcome<T>,
   ): Promise<VerbOutcome<T>> =>
-    outcome.status === 'done' ? withNotice(outcome, await retireNotice(asker)) : outcome;
+    outcome.status === 'done' && asker.permissions.directSend
+      ? withNotice(
+          outcome,
+          formatFailedDeliveryNotice(await audit.takeFailedDeliveries(asker.context, nowMs())),
+        )
+      : outcome;
 
   const browseScope = (asker: Asker, right: Exclude<ScopeRight, 'none'>, reason: string) =>
-    mintCallerScope(
-      callerIdLabel(asker.context),
-      right === 'secure' ? LEVEL_SECURE : LEVEL_PRIVATE,
-      reason,
-    );
+    mintCallerScope(asker.callerId, right === 'secure' ? LEVEL_SECURE : LEVEL_PRIVATE, reason);
 
   const responseDeps = { policy, limits, dashboardBaseUrl, audit, caps, approvals, nowMs };
-  const handlers = createGateHandlers({
-    ...responseDeps,
-    verbs,
-    importRoot,
-    findExecutor,
-    retireNotice,
-  });
+  const handlers = createGateHandlers({ ...responseDeps, verbs, importRoot, findExecutor, finish });
 
   const gate: Gate = {
     async list(caller, rawInput) {
@@ -151,9 +140,8 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
     async answer(caller, rawInput) {
       const asker = whoAsks(caller, standingGrants);
       const input = sanitizeAnswerInput(rawInput);
-      const { context, permissions } = asker;
+      const { callerId, permissions } = asker;
       if (permissions.read === 'none') return emptyAnswer();
-      const callerId = callerIdLabel(context);
       if (permissions.read === 'private') {
         const res = await verbs.answer(mintCallerScope(callerId, LEVEL_PRIVATE), input);
         if (res.status !== 'done') return res;
@@ -163,29 +151,34 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
         );
         return finish(asker, jobPrompt ? { ...res, approval_required: jobPrompt } : res);
       }
-      const outcome = await verbs.answer(
-        mintCallerScope(callerId, LEVEL_SECURE, 'owner answer synthesis'),
-        input,
-      );
-      if (outcome.status !== 'done') return outcome;
-      return finish(
-        asker,
-        outcome.secure
-          ? await finalizeAnswer(
-              responseDeps,
-              asker,
-              input,
-              outcome,
-              handlers.needsInteractiveApproval(asker),
-            )
-          : outcome,
-      );
+      const runAnswer = async () => {
+        const outcome = await verbs.answer(
+          mintCallerScope(callerId, LEVEL_SECURE, 'owner answer synthesis'),
+          input,
+        );
+        if (outcome.status !== 'done') return outcome;
+        return finish(
+          asker,
+          outcome.secure
+            ? await finalizeAnswer(
+                responseDeps,
+                asker,
+                input,
+                outcome,
+                handlers.needsInteractiveApproval(asker),
+              )
+            : outcome,
+        );
+      };
+      return permissions.readCapped
+        ? caps.withLive('answer', asker, nowMs, runAnswer)
+        : runAnswer();
     },
 
     manage: (caller, operation, callId) =>
       handlers.manage(whoAsks(caller, standingGrants), operation, callId),
     checkApproval: (caller, request: ApprovalCheckRequest): Promise<ApprovalPromptRef | null> =>
-      handlers.checkApproval(whoAsks(caller, standingGrants, request.turn), request),
+      handlers.checkApproval(whoAsks(caller, standingGrants), request),
 
     async listApprovals(caller): Promise<readonly ApprovalRecord[]> {
       return whoAsks(caller, standingGrants).permissions.manage ? approvals.list(nowMs()) : [];

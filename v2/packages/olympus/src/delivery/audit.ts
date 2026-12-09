@@ -42,6 +42,7 @@ export type AuditLogger = ReturnType<typeof createAuditLogger>;
 export function createAuditLogger(params: { readonly dataDir?: string; readonly limits: Limits }) {
   const filePath = params.dataDir ? join(params.dataDir, 'audit.jsonl') : null;
   const pending = new Map<string, PendingDelivery>();
+  const unnotifiedFailed: FailedDeliveryRef[] = [];
   let failedCount = 0;
   let dirReady = false;
   let currentBytes: number | null = null;
@@ -76,14 +77,21 @@ export function createAuditLogger(params: { readonly dataDir?: string; readonly 
     await writeChain;
   };
 
-  const recordAck = (
+  /** Single path that ends any pending delivery; every non-sent ending stays until noticed. */
+  const endDelivery = async (
     deliveryId: string,
-    info: PendingDelivery,
     status: 'sent' | 'failed',
     nowMs: number,
     partsSent?: number,
-  ) =>
-    record({
+  ): Promise<boolean> => {
+    const info = pending.get(deliveryId);
+    if (!info) return false;
+    pending.delete(deliveryId);
+    if (status !== 'sent') {
+      failedCount += 1;
+      unnotifiedFailed.push({ deliveryId, itemIds: info.itemIds });
+    }
+    await record({
       ts: nowMs,
       event: 'delivery_ack',
       item_ids: info.itemIds,
@@ -97,47 +105,38 @@ export function createAuditLogger(params: { readonly dataDir?: string; readonly 
       status,
       parts_sent: partsSent,
     });
+    return true;
+  };
 
   return {
     record,
-    registerDelivery(deliveryId: string, info: PendingDelivery): void {
-      pending.set(deliveryId, info);
-    },
+    registerDelivery: (id: string, info: PendingDelivery): void => void pending.set(id, info),
     async acknowledgeDelivery(p: {
       readonly deliveryId: string;
       readonly surfaceTokenId: string;
       readonly ack: DeliveryAckRequest;
       readonly nowMs: number;
     }): Promise<boolean> {
-      const entry = pending.get(p.deliveryId);
-      if (!entry || entry.surfaceTokenId !== p.surfaceTokenId) return false;
-      pending.delete(p.deliveryId);
-      if (p.ack.status === 'failed') failedCount += 1;
-      await recordAck(p.deliveryId, entry, p.ack.status, p.nowMs, p.ack.parts_sent);
-      return true;
+      const info = pending.get(p.deliveryId);
+      if (!info || info.surfaceTokenId !== p.surfaceTokenId) return false;
+      return endDelivery(p.deliveryId, p.ack.status, p.nowMs, p.ack.parts_sent);
     },
-    async failStaleDeliveries(
-      context: CallerContext,
+    async takeFailedDeliveries(
+      c: CallerContext,
       nowMs: number,
     ): Promise<readonly FailedDeliveryRef[]> {
-      if (pending.size === 0) return [];
-      const curTurn = context.turn_id ?? null;
-      const failed: FailedDeliveryRef[] = [];
+      const curTurn = c.turn_id ?? null;
       for (const [id, info] of Array.from(pending.entries())) {
         const sameTurn =
-          info.surfaceTokenId === context.surface_token_id &&
-          info.sessionId === context.session_id &&
+          info.surfaceTokenId === c.surface_token_id &&
+          info.sessionId === c.session_id &&
           info.turnId === curTurn &&
           (info.turnId !== null ||
             info.createdAt === undefined ||
             nowMs < info.createdAt + params.limits.TURN_FALLBACK_WINDOW_MS);
-        if (sameTurn) continue;
-        pending.delete(id);
-        failedCount += 1;
-        failed.push({ deliveryId: id, itemIds: info.itemIds });
-        await recordAck(id, info, 'failed', nowMs);
+        if (!sameTurn) await endDelivery(id, 'failed', nowMs);
       }
-      return failed;
+      return unnotifiedFailed.splice(0);
     },
     counts: () => ({ pending: pending.size, failed: failedCount }),
   };

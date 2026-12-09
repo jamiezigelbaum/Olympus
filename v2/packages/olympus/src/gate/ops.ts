@@ -20,13 +20,9 @@ export interface GateTapRequirement {
   readonly metadata: Readonly<Record<string, unknown>>;
 }
 
-const RAW_TAP_SPECS: readonly (readonly [
-  ManageAction,
-  string | undefined,
-  ApprovalKind,
-  boolean,
-  string,
-])[] = [
+type TapRow = readonly [ManageAction, string | undefined, ApprovalKind, boolean, string];
+
+const ROWS: readonly TapRow[] = [
   [
     'setup',
     'set_policy',
@@ -72,25 +68,31 @@ const RAW_TAP_SPECS: readonly (readonly [
 
 /** The ONE list of management operations that require the owner's tap. */
 export const OWNER_TAP_OPS: readonly OwnerTapOpSpec[] = Object.freeze(
-  RAW_TAP_SPECS.map(([action, op, kind, conditional, summary]) =>
+  ROWS.map(([action, op, kind, conditional, summary]) =>
     Object.freeze({ action, ...(op ? { op } : {}), kind, conditional, summary }),
   ),
 );
 
 export function getOwnerTapSpec(operation: ManageOperation): OwnerTapOpSpec | null {
   const opName = 'op' in operation ? operation.op : undefined;
-  const spec = OWNER_TAP_OPS.find(
+  const hit = OWNER_TAP_OPS.find(
     (entry) => entry.action === operation.action && (entry.op === undefined || entry.op === opName),
   );
-  if (!spec) return null;
-  if (operation.action === 'setup' && operation.op === 'set_policy') {
-    if (operation.policy_prompt === undefined) {
-      if (operation.secure_send_mode === 'ask_me_first') return null;
-      if (operation.secure_send_mode === 'send_it') return { ...spec, kind: 'switch_to_send_it' };
-    }
+  if (!hit) return null;
+  if (
+    operation.action === 'setup' &&
+    operation.op === 'set_policy' &&
+    operation.policy_prompt === undefined
+  ) {
+    if (operation.secure_send_mode === 'ask_me_first') return null;
+    if (operation.secure_send_mode === 'send_it') return { ...hit, kind: 'switch_to_send_it' };
   }
-  if (operation.action === 'setup' && operation.op === 'set_limit') {
-    if (!operation.limit_name || !requiresOwnerTapToRaise(operation.limit_name)) return null;
+  if (
+    operation.action === 'setup' &&
+    operation.op === 'set_limit' &&
+    (!operation.limit_name || !requiresOwnerTapToRaise(operation.limit_name))
+  ) {
+    return null;
   }
   if (
     operation.action === 'privacy' &&
@@ -98,9 +100,9 @@ export function getOwnerTapSpec(operation: ManageOperation): OwnerTapOpSpec | nu
     operation.level !== undefined &&
     operation.level > LEVEL_PRIVATE
   ) {
-    return { ...spec, conditional: true };
+    return { ...hit, conditional: true };
   }
-  return spec;
+  return hit;
 }
 
 const TAP_META_KEYS = [
@@ -121,17 +123,17 @@ export function resolveRequiredTapFromTable(
   operation: ManageOperation,
   limits: Limits,
 ): GateTapRequirement | null {
-  const spec = getOwnerTapSpec(operation);
-  if (!spec) return null;
+  const hit = getOwnerTapSpec(operation);
+  if (!hit) return null;
   const raw = operation as unknown as Readonly<Record<string, unknown>>;
   const metadata: Record<string, unknown> = { action: operation.action };
   for (const key of TAP_META_KEYS) {
     if (raw[key] !== undefined) metadata[key] = raw[key];
   }
-  const req = (summary: string): GateTapRequirement => ({ kind: spec.kind, summary, metadata });
-  if (!spec.conditional) return req(spec.summary);
+  const req = (summary: string): GateTapRequirement => ({ kind: hit.kind, summary, metadata });
+  if (!hit.conditional) return req(hit.summary);
   if (operation.action === 'setup' && operation.op === 'set_policy') {
-    if (operation.policy_prompt !== undefined) return req(spec.summary);
+    if (operation.policy_prompt !== undefined) return req(hit.summary);
     if (operation.secure_send_mode === 'send_it') return req('Switch Secure send mode to Send it');
   }
   if (
@@ -150,13 +152,12 @@ export async function resolveImportArchivePath(
   archivePath: string | undefined,
   importRoot: string | undefined,
 ): Promise<string> {
-  if (typeof archivePath !== 'string' || archivePath.trim().length === 0) {
+  if (typeof archivePath !== 'string' || !archivePath.trim()) {
     throw new EngineApiError('bad_request', 'import_archive requires a non-empty archive_path.');
   }
   if (archivePath.includes('\0')) throw new EngineApiError('bad_request', 'Invalid archive path.');
-  if (!importRoot || importRoot.trim().length === 0) {
+  if (!importRoot?.trim())
     throw new EngineApiError('bad_request', 'Import root is not configured.');
-  }
   if (!isAbsolute(importRoot)) {
     throw new EngineApiError('bad_request', 'Configured import_root must be an absolute path.');
   }

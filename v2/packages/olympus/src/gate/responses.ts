@@ -4,6 +4,7 @@ import type {
   AnswerInput,
   AnswerResult,
   ApprovalPromptRef,
+  CallerContext,
   Limits,
   ListInput,
   ListResult,
@@ -12,7 +13,7 @@ import type {
   SearchResult,
   VerbOutcome,
 } from '@olympus/memory-core';
-import type { PolicyReader } from '../contracts.ts';
+import type { PolicyReader, SecureSendMode } from '../contracts.ts';
 import {
   ANSWER_TURN_CAP_HINT,
   applyReadDelivery,
@@ -94,9 +95,8 @@ export function emptyManage(
     };
   }
   if (action === 'doctor') return { status: 'done', action, summary, checks: [], passkeys: [] };
-  if (action === 'models') {
+  if (action === 'models')
     return { status: 'done', action, summary, assignments: [], approval_required };
-  }
   return { status: 'done', action, summary, approval_required };
 }
 
@@ -107,6 +107,15 @@ export const withNotice = <T extends object>(
   notice && outcome.status === 'done'
     ? ({ ...outcome, delivery_notice: notice } as VerbOutcome<T>)
     : outcome;
+
+const auditMeta = (c: CallerContext, mode: SecureSendMode, ts: number) => ({
+  ts,
+  mode,
+  surface: c.surface,
+  surface_token_id: c.surface_token_id,
+  session_id: c.session_id,
+  turn_id: c.turn_id ?? null,
+});
 
 export interface ResponseDeps {
   readonly policy: PolicyReader;
@@ -162,15 +171,10 @@ export async function deliverRead(
       ? handoff.receipt.chars
       : deliveredEntries.reduce((sum, e) => sum + (e.secure && e.text ? e.text.length : 0), 0);
     await deps.audit.record({
-      ts: now,
+      ...auditMeta(context, mode, now),
       event: handoff ? 'secure_direct_send' : 'secure_read',
       item_ids: secureIds,
       chars,
-      mode,
-      surface: context.surface,
-      surface_token_id: context.surface_token_id,
-      session_id: context.session_id,
-      turn_id: context.turn_id ?? null,
       delivery_id: handoff?.delivery_id,
     });
   }
@@ -189,21 +193,16 @@ export async function finalizeAnswer(
   const mode = deps.policy.get().secure_send_mode;
   const recordAudit = (chars: number) =>
     deps.audit.record({
-      ts: now,
+      ...auditMeta(context, mode, now),
       event: 'secure_answer',
       item_ids: outcome.citations.filter((c) => c.secure).map((c) => c.item_id),
       chars,
-      mode,
-      surface: context.surface,
-      surface_token_id: context.surface_token_id,
-      session_id: context.session_id,
-      turn_id: context.turn_id ?? null,
     });
   if (!permissions.readCapped) {
     await recordAudit(outcome.answer.length);
     return outcome;
   }
-  const remaining = deps.caps.getRemainingAnswerChars(context, now);
+  const remaining = deps.caps.getRemainingAnswerChars(asker, now);
   if (remaining === 0) {
     return {
       ...outcome,
@@ -238,7 +237,7 @@ export async function finalizeAnswer(
       };
     }
   }
-  deps.caps.commitAnswerChars(context, effectiveLen, now);
+  deps.caps.commitAnswerChars(asker, effectiveLen, now);
   await recordAudit(effectiveLen);
   if (outcome.answer.length > remaining) {
     return {

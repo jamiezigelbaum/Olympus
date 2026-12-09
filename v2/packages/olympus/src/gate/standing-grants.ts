@@ -19,25 +19,23 @@ function loadGrants(filePath: string): Map<string, string> {
     if ((err as { code?: unknown } | null)?.code === 'ENOENT') return grants;
     throw err;
   }
-  let entries: unknown;
   try {
-    const parsed = JSON.parse(raw) as { readonly grants?: unknown } | null;
-    entries = parsed && typeof parsed === 'object' ? parsed.grants : null;
+    const entries = (JSON.parse(raw) as { readonly grants?: unknown } | null)?.grants;
+    if (!Array.isArray(entries)) return grants;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') continue;
+      const { job_id, instructions_hash } = entry as Record<string, unknown>;
+      if (
+        typeof job_id === 'string' &&
+        job_id.trim() &&
+        typeof instructions_hash === 'string' &&
+        instructions_hash.trim()
+      ) {
+        grants.set(job_id, instructions_hash);
+      }
+    }
   } catch {
     return grants;
-  }
-  if (!Array.isArray(entries)) return grants;
-  for (const entry of entries) {
-    if (!entry || typeof entry !== 'object') continue;
-    const { job_id, instructions_hash } = entry as Record<string, unknown>;
-    if (
-      typeof job_id === 'string' &&
-      job_id.trim().length > 0 &&
-      typeof instructions_hash === 'string' &&
-      instructions_hash.trim().length > 0
-    ) {
-      grants.set(job_id, instructions_hash);
-    }
   }
   return grants;
 }
@@ -60,24 +58,21 @@ export function createStandingJobGrantStore(dataDir?: string, nowMs: () => numbe
         granted_at: now,
       })),
     };
-    const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+    const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+    writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, {
       encoding: 'utf8',
       mode: OWNER_ONLY_FILE_MODE,
     });
-    renameSync(tmpPath, filePath);
+    renameSync(tmp, filePath);
   };
   return {
     grant(jobId: string, instructionsHash: string): void {
-      if (jobId.trim().length === 0 || instructionsHash.trim().length === 0) return;
+      if (!jobId.trim() || !instructionsHash.trim()) return;
       grants.set(jobId, instructionsHash);
       persist();
     },
-    revoke(jobId: string): void {
-      if (grants.delete(jobId)) persist();
-    },
-    isGranted: (jobId: string, instructionsHash: string): boolean =>
-      grants.get(jobId) === instructionsHash,
+    revoke: (jobId: string): void => void (grants.delete(jobId) && persist()),
+    isGranted: (jobId: string, hash: string): boolean => grants.get(jobId) === hash,
     list: (): readonly ScheduledJobContext[] =>
       Array.from(grants, ([job_id, instructions_hash]) => ({ job_id, instructions_hash })),
   };

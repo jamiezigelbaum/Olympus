@@ -8,7 +8,6 @@ import {
   type ChangeActor,
   type Level,
   type Limits,
-  type OwnerRuleOrigin,
   type Store,
 } from '@olympus/memory-core';
 import {
@@ -26,9 +25,6 @@ import { isOwnerContext } from './turn.ts';
 
 const actorFor = (c: CallerContext): ChangeActor =>
   c.surface === 'dashboard' ? 'owner_dashboard' : c.surface === 'cli' ? 'owner_cli' : 'owner_agent';
-
-const originFor = (c: CallerContext): OwnerRuleOrigin =>
-  c.surface === 'dashboard' ? 'dashboard' : 'agent';
 
 const isLevel = (v: unknown): v is Level =>
   v === LEVEL_PRIVATE || v === LEVEL_SECURE || v === LEVEL_SECRET;
@@ -53,6 +49,42 @@ function tapPrompt(change: OwnerRuleChange) {
       (change.change_id ? `Undo change ${change.change_id}` : 'Undo latest privacy rule change'),
     metadata: change.change_id ? { change_id: change.change_id } : {},
   };
+}
+
+function toRuleChange(operation: ManageOperation, caller: CallerContext) {
+  if (operation.action === 'undo') {
+    return { change: { kind: 'undo' as const, change_id: operation.change_id }, opLabel: 'undo' };
+  }
+  if (operation.action === 'privacy' && operation.op === 'remove_rule') {
+    if (!operation.rule_id)
+      throw new EngineApiError('bad_request', 'remove_rule requires rule_id.');
+    return {
+      change: { kind: 'delete_rule' as const, rule_id: operation.rule_id },
+      opLabel: 'remove_rule',
+    };
+  }
+  if (operation.action === 'privacy') {
+    const target_kind = operation.op === 'set_item_level' ? 'item' : operation.target_kind;
+    const target_id = operation.op === 'set_item_level' ? operation.item_id : operation.target_id;
+    if (!target_kind || !target_id || !isLevel(operation.level)) {
+      throw new EngineApiError('bad_request', `${operation.op} requires target and valid level.`);
+    }
+    return {
+      change: {
+        kind: 'set_rule' as const,
+        rule: {
+          target_kind,
+          target_id,
+          rule_kind: 'tier' as const,
+          tier: operation.level,
+          source_origin:
+            caller.surface === 'dashboard' ? ('dashboard' as const) : ('agent' as const),
+        },
+      },
+      opLabel: operation.op,
+    };
+  }
+  throw new EngineApiError('bad_request', `Unsupported operation: ${operation.action}`);
 }
 
 export interface OwnerRuleEngine {
@@ -93,13 +125,11 @@ export function createOwnerRuleEngine(params: {
     const res = await store.applyOwnerRuleChange(change, { tap, actor, op, nowMs: nowMs() });
     if (res.status === 'needs_tap') return { status: 'needs_tap', ...tapPrompt(change) } as const;
     if (res.status === 'not_found') {
-      return {
-        status: 'not_found',
-        summary:
-          change.kind === 'delete_rule'
-            ? `Rule ${change.rule_id} not found.`
-            : 'No undoable change found.',
-      } as const;
+      const summary =
+        change.kind === 'delete_rule'
+          ? `Rule ${change.rule_id} not found.`
+          : 'No undoable change found.';
+      return { status: 'not_found', summary } as const;
     }
     const summary =
       change.kind === 'set_rule'
@@ -116,14 +146,11 @@ export function createOwnerRuleEngine(params: {
     } as const;
   };
 
+  const PRIVACY_OPS = new Set(['set_item_level', 'set_rule', 'remove_rule', 'list_rules']);
+
   const executor: ManageExecutor = {
     handles: (op: ManageOperation): boolean =>
-      op.action === 'undo' ||
-      (op.action === 'privacy' &&
-        (op.op === 'set_item_level' ||
-          op.op === 'set_rule' ||
-          op.op === 'remove_rule' ||
-          op.op === 'list_rules')),
+      op.action === 'undo' || (op.action === 'privacy' && PRIVACY_OPS.has(op.op)),
 
     async execute(operation, caller, tap): Promise<ManageExecution> {
       if (operation.action === 'privacy' && operation.op === 'list_rules') {
@@ -138,13 +165,12 @@ export function createOwnerRuleEngine(params: {
             `limit must be an integer between 1 and ${limits.LIST_MAX_LIMIT}.`,
           );
         }
-        const limit = rawLimit ?? limits.LIST_DEFAULT_LIMIT;
         const filter =
           operation.target_kind !== undefined || operation.target_id !== undefined
             ? { target_kind: operation.target_kind, target_id: operation.target_id }
             : null;
         const page = await store.listOwnerRules(filter, {
-          limit,
+          limit: rawLimit ?? limits.LIST_DEFAULT_LIMIT,
           ...(operation.cursor !== undefined ? { cursor: operation.cursor } : {}),
         });
         return {
@@ -159,42 +185,7 @@ export function createOwnerRuleEngine(params: {
         };
       }
 
-      let change: OwnerRuleChange;
-      let opLabel: string;
-      if (operation.action === 'undo') {
-        change = { kind: 'undo', change_id: operation.change_id };
-        opLabel = 'undo';
-      } else if (operation.action === 'privacy' && operation.op === 'remove_rule') {
-        if (!operation.rule_id) {
-          throw new EngineApiError('bad_request', 'remove_rule requires rule_id.');
-        }
-        change = { kind: 'delete_rule', rule_id: operation.rule_id };
-        opLabel = 'remove_rule';
-      } else if (operation.action === 'privacy') {
-        const targetKind = operation.op === 'set_item_level' ? 'item' : operation.target_kind;
-        const targetId =
-          operation.op === 'set_item_level' ? operation.item_id : operation.target_id;
-        if (!targetKind || !targetId || !isLevel(operation.level)) {
-          throw new EngineApiError(
-            'bad_request',
-            `${operation.op} requires target and valid level.`,
-          );
-        }
-        change = {
-          kind: 'set_rule',
-          rule: {
-            target_kind: targetKind,
-            target_id: targetId,
-            rule_kind: 'tier',
-            tier: operation.level,
-            source_origin: originFor(caller),
-          },
-        };
-        opLabel = operation.op;
-      } else {
-        throw new EngineApiError('bad_request', `Unsupported operation: ${operation.action}`);
-      }
-
+      const { change, opLabel } = toRuleChange(operation, caller);
       const step = await runChange(change, actorFor(caller), tap, opLabel);
       if (step.status === 'needs_tap') {
         return {
@@ -205,30 +196,25 @@ export function createOwnerRuleEngine(params: {
         };
       }
       if (step.status === 'no_tap_needed') return { status: 'no_tap_needed' };
-      if (operation.action === 'undo') {
-        return {
-          status: 'settled',
-          outcome: {
-            status: 'done',
-            action: 'undo',
-            summary: step.summary,
-            undone_change_id: step.status === 'applied' ? step.changeId : undefined,
-          },
-        };
-      }
-      return {
-        status: 'settled',
-        outcome: {
-          status: 'done',
-          action: 'privacy',
-          summary: step.summary,
-          change_id: step.status === 'applied' ? step.changeId : undefined,
-          detail:
-            step.status === 'applied'
-              ? { rule_id: step.ruleId, affected_item_count: step.affected }
-              : undefined,
-        },
-      };
+      const applied = step.status === 'applied';
+      const outcome =
+        operation.action === 'undo'
+          ? {
+              status: 'done' as const,
+              action: 'undo' as const,
+              summary: step.summary,
+              undone_change_id: applied ? step.changeId : undefined,
+            }
+          : {
+              status: 'done' as const,
+              action: 'privacy' as const,
+              summary: step.summary,
+              change_id: applied ? step.changeId : undefined,
+              detail: applied
+                ? { rule_id: step.ruleId, affected_item_count: step.affected }
+                : undefined,
+            };
+      return { status: 'settled', outcome };
     },
   };
 
@@ -243,13 +229,8 @@ export function createOwnerRuleEngine(params: {
         'owner_rule',
         change as unknown as Record<string, unknown>,
       );
-      const claimed = approvals.claimApproved(callerKey, requestHash, now);
-      const step = await runChange(
-        change,
-        actorFor(caller),
-        claimed ? 'given' : 'none',
-        change.kind,
-      );
+      const tap: TapProof = approvals.claimApproved(callerKey, requestHash, now) ? 'given' : 'none';
+      const step = await runChange(change, actorFor(caller), tap, change.kind);
       if (step.status === 'needs_tap') {
         const pending = approvals.getOrCreatePending({
           callerKey,
@@ -262,10 +243,13 @@ export function createOwnerRuleEngine(params: {
         });
         return { status: 'needs_approval', approval_id: pending.approval_id };
       }
-      if (step.status === 'not_found') return { status: 'refused', reason: step.summary };
-      return step.status === 'applied'
-        ? { status: 'applied', affected_item_count: step.affected, change_id: step.changeId }
-        : { status: 'refused', reason: 'No rule change applied.' };
+      if (step.status === 'applied') {
+        return { status: 'applied', affected_item_count: step.affected, change_id: step.changeId };
+      }
+      return {
+        status: 'refused',
+        reason: step.status === 'not_found' ? step.summary : 'No rule change applied.',
+      };
     },
   };
 

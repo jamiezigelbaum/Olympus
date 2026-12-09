@@ -15,11 +15,7 @@ export type GateScopeLevel = typeof LEVEL_PRIVATE | typeof LEVEL_SECURE;
 export const mintMetadataScope = (callerId: string): ReadScope => createMetadataReadScope(callerId);
 
 /** Single call site for `createElevatedReadScope` across the entire codebase. */
-const mintElevated = (
-  callerId: string,
-  reason: string,
-  secureUnits?: ReadonlySecureUnits,
-): ReadScope =>
+const mintElevated = (callerId: string, reason: string, secureUnits?: ReadonlySecureUnits) =>
   createElevatedReadScope({
     maxLevel: LEVEL_SECURE,
     callerId,
@@ -38,11 +34,7 @@ export function mintCallerScope(
 ): ReadScope {
   if (level === LEVEL_PRIVATE) return createPrivateReadScope(callerId);
   if (level === LEVEL_SECURE) {
-    return mintElevated(
-      callerId,
-      reason && reason.trim().length > 0 ? reason : 'authorized secure read',
-      secureUnits,
-    );
+    return mintElevated(callerId, reason?.trim() ? reason : 'authorized secure read', secureUnits);
   }
   throw new Error(`Refused to mint ReadScope for unsupported level: ${String(level)}`);
 }

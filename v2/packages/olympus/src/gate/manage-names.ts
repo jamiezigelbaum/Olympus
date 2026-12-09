@@ -11,8 +11,8 @@ import type { ManageOperation, ManageResult } from '../engine/api-types.ts';
 
 type CandidateKind = DisambiguationCandidate['kind'];
 
-const normalizeName = (value: string): string =>
-  value
+const normalizeName = (v: string): string =>
+  v
     .normalize('NFD')
     .replace(/\p{Diacritic}/gu, '')
     .trim()

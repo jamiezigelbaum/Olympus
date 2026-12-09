@@ -1,11 +1,16 @@
 // Per-turn raw Secure item cap (3 items) and per-turn Secure answer char cap (6,000 chars) (R18, R20).
 
-import type { CallerContext, Limits } from '@olympus/memory-core';
+import type { Limits } from '@olympus/memory-core';
+import type { Asker } from './turn.ts';
+
+export type TurnIdentity = Pick<Asker, 'sessionKey' | 'turnKey' | 'hasTurnId'>;
 
 interface TurnBucket<T> {
-  readonly turnId: string | null;
-  readonly lastTs: number;
-  readonly entries: T[];
+  readonly sessionKey: string;
+  readonly hasTurnId: boolean;
+  inFlight: number;
+  lastTs: number;
+  entries: T[];
 }
 
 export interface ReadBudgetInspection {
@@ -15,56 +20,101 @@ export interface ReadBudgetInspection {
 
 export type TurnCapTracker = ReturnType<typeof createTurnCapTracker>;
 
-const sessionKeyOf = (c: CallerContext): string => `${c.surface_token_id}|${c.session_id}`;
-const turnIdOf = (c: CallerContext): string | null =>
-  c.turn_id && c.turn_id.trim().length > 0 ? c.turn_id : null;
+function createTurnStore<T extends { readonly ts: number }>(windowMs: number) {
+  const buckets = new Map<string, TurnBucket<T>>();
+  const latest = new Map<string, string>();
 
-export function createTurnCapTracker(limits: Limits) {
-  const rawUnits = new Map<string, TurnBucket<{ readonly unitKey: string; readonly ts: number }>>();
-  const answerChars = new Map<
-    string,
-    TurnBucket<{ readonly chars: number; readonly ts: number }>
-  >();
-
-  const pruneStale = <T extends { readonly ts: number }>(
-    store: Map<string, TurnBucket<T>>,
-    nowMs: number,
-  ): void => {
-    const cutoff = nowMs - limits.TURN_FALLBACK_WINDOW_MS;
-    for (const [key, bucket] of store) {
-      if (bucket.turnId !== null) {
-        if (bucket.lastTs <= cutoff) store.delete(key);
+  const prune = (nowMs: number): void => {
+    const cutoff = nowMs - windowMs;
+    for (const [key, b] of buckets) {
+      if (b.inFlight > 0) continue;
+      if (b.hasTurnId) {
+        if (b.entries.length === 0 || b.lastTs <= cutoff || latest.get(b.sessionKey) !== key) {
+          buckets.delete(key);
+        }
         continue;
       }
-      const kept = bucket.entries.filter((e) => e.ts > cutoff);
-      if (kept.length === 0) store.delete(key);
-      else if (kept.length !== bucket.entries.length) {
-        store.set(key, { turnId: null, lastTs: bucket.lastTs, entries: kept });
-      }
+      const kept = b.entries.filter((e) => e.ts > cutoff);
+      if (kept.length === 0) buckets.delete(key);
+      else b.entries = kept;
+    }
+    for (const [sess, key] of latest) {
+      if (!buckets.has(key)) latest.delete(sess);
     }
   };
 
-  const activeEntries = <T extends { readonly ts: number }>(
-    store: Map<string, TurnBucket<T>>,
-    caller: CallerContext,
-    nowMs: number,
-  ): T[] => {
-    const bucket = store.get(sessionKeyOf(caller));
-    if (!bucket) return [];
-    const turnId = turnIdOf(caller);
-    if (turnId !== null) return bucket.turnId === turnId ? bucket.entries : [];
-    if (bucket.turnId !== null) return [];
-    const cutoff = nowMs - limits.TURN_FALLBACK_WINDOW_MS;
-    return bucket.entries.filter((e) => e.ts > cutoff);
+  const ensure = (turn: TurnIdentity, nowMs: number): TurnBucket<T> => {
+    let b = buckets.get(turn.turnKey);
+    if (!b) {
+      b = {
+        sessionKey: turn.sessionKey,
+        hasTurnId: turn.hasTurnId,
+        inFlight: 0,
+        lastTs: nowMs,
+        entries: [],
+      };
+      buckets.set(turn.turnKey, b);
+      latest.set(turn.sessionKey, turn.turnKey);
+    }
+    return b;
   };
 
+  const active = (turn: TurnIdentity, nowMs: number): T[] => {
+    const b = buckets.get(turn.turnKey);
+    if (!b) return [];
+    const cutoff = nowMs - windowMs;
+    if (b.hasTurnId) return b.inFlight > 0 || b.lastTs > cutoff ? b.entries : [];
+    return b.entries.filter((e) => e.ts > cutoff);
+  };
+
+  const withLive = async <R>(
+    turn: TurnIdentity,
+    nowMs: () => number,
+    fn: () => Promise<R>,
+  ): Promise<R> => {
+    const b = ensure(turn, nowMs());
+    b.inFlight += 1;
+    try {
+      return await fn();
+    } finally {
+      b.inFlight = Math.max(0, b.inFlight - 1);
+      prune(nowMs());
+    }
+  };
+
+  return {
+    active,
+    withLive,
+    write(turn: TurnIdentity, entries: T[], nowMs: number): void {
+      if (entries.length > 0) {
+        const b = ensure(turn, nowMs);
+        b.entries = entries;
+        b.lastTs = nowMs;
+      }
+      prune(nowMs);
+    },
+    size(nowMs: number): number {
+      prune(nowMs);
+      return buckets.size;
+    },
+  };
+}
+
+export function createTurnCapTracker(limits: Limits) {
+  const raw = createTurnStore<{ readonly unitKey: string; readonly ts: number }>(
+    limits.TURN_FALLBACK_WINDOW_MS,
+  );
+  const answer = createTurnStore<{ readonly chars: number; readonly ts: number }>(
+    limits.TURN_FALLBACK_WINDOW_MS,
+  );
+
   const planRead = (
-    caller: CallerContext,
+    turn: TurnIdentity,
     unitKeys: readonly string[],
     nowMs: number,
     commit: boolean,
   ): ReadBudgetInspection => {
-    const active = activeEntries(rawUnits, caller, nowMs);
+    const active = raw.active(turn, nowMs);
     const seen = new Set(active.map((e) => e.unitKey));
     const allowedUnits = new Set<string>();
     const blockedUnits = new Set<string>();
@@ -77,45 +127,29 @@ export function createTurnCapTracker(limits: Limits) {
         added.push({ unitKey: unit, ts: nowMs });
       } else blockedUnits.add(unit);
     }
-    if (commit) {
-      pruneStale(rawUnits, nowMs);
-      const next = added.length > 0 ? [...active, ...added] : active;
-      if (next.length > 0) {
-        rawUnits.set(sessionKeyOf(caller), {
-          turnId: turnIdOf(caller),
-          lastTs: nowMs,
-          entries: next,
-        });
-      } else {
-        rawUnits.delete(sessionKeyOf(caller));
-      }
-    }
+    if (commit) raw.write(turn, added.length > 0 ? [...active, ...added] : active, nowMs);
     return { allowedUnits, blockedUnits };
   };
 
   return {
-    inspectReadUnits: (caller: CallerContext, units: readonly string[], nowMs: number) =>
-      planRead(caller, units, nowMs, false),
-    reserveReadUnits: (caller: CallerContext, units: readonly string[], nowMs: number) =>
-      planRead(caller, units, nowMs, true),
-    getRemainingAnswerChars(caller: CallerContext, nowMs: number): number {
-      const used = activeEntries(answerChars, caller, nowMs).reduce((s, e) => s + e.chars, 0);
+    withLive: <R>(
+      kind: 'raw' | 'answer',
+      turn: TurnIdentity,
+      nowMs: () => number,
+      fn: () => Promise<R>,
+    ) => (kind === 'raw' ? raw : answer).withLive(turn, nowMs, fn),
+    inspectReadUnits: (turn: TurnIdentity, units: readonly string[], nowMs: number) =>
+      planRead(turn, units, nowMs, false),
+    reserveReadUnits: (turn: TurnIdentity, units: readonly string[], nowMs: number) =>
+      planRead(turn, units, nowMs, true),
+    getRemainingAnswerChars(turn: TurnIdentity, nowMs: number): number {
+      const used = answer.active(turn, nowMs).reduce((s, e) => s + e.chars, 0);
       return Math.max(0, limits.PRIVATE_MODEL_ANSWER_TURN_MAX_CHARS - used);
     },
-    commitAnswerChars(caller: CallerContext, chars: number, nowMs: number): void {
-      if (chars <= 0) return;
-      pruneStale(answerChars, nowMs);
-      const active = activeEntries(answerChars, caller, nowMs);
-      answerChars.set(sessionKeyOf(caller), {
-        turnId: turnIdOf(caller),
-        lastTs: nowMs,
-        entries: [...active, { chars, ts: nowMs }],
-      });
+    commitAnswerChars(turn: TurnIdentity, chars: number, nowMs: number): void {
+      if (chars > 0)
+        answer.write(turn, [...answer.active(turn, nowMs), { chars, ts: nowMs }], nowMs);
     },
-    bucketCounts(nowMs: number) {
-      pruneStale(rawUnits, nowMs);
-      pruneStale(answerChars, nowMs);
-      return { raw: rawUnits.size, answer: answerChars.size };
-    },
+    bucketCounts: (nowMs: number) => ({ raw: raw.size(nowMs), answer: answer.size(nowMs) }),
   };
 }

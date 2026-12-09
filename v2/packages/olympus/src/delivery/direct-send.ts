@@ -55,26 +55,31 @@ export function sanitizeAttachmentFilename(title: string): string {
 }
 
 function collectUnits(result: ReadResult): readonly DeliverableUnit[] {
-  const units: DeliverableUnit[] = [];
-  for (const item of result.items) {
-    if (item.text === null) continue;
-    units.push({
-      title: item.title ?? item.item_id,
-      sender: item.sender?.display_name ?? 'Unknown sender',
-      dateIso: formatIso(item.authored_at ?? item.saved_at),
-      text: item.text,
-    });
-  }
-  for (const msg of result.messages ?? []) {
-    if (msg.text === null) continue;
-    units.push({
-      title: msg.item_id,
-      sender: msg.sender.display_name,
-      dateIso: formatIso(msg.timestamp_ms),
-      text: msg.text,
-    });
-  }
-  return units;
+  const itemUnits = result.items.flatMap((i) =>
+    i.text === null
+      ? []
+      : [
+          {
+            title: i.title ?? i.item_id,
+            sender: i.sender?.display_name ?? 'Unknown sender',
+            dateIso: formatIso(i.authored_at ?? i.saved_at),
+            text: i.text,
+          },
+        ],
+  );
+  const msgUnits = (result.messages ?? []).flatMap((m) =>
+    m.text === null
+      ? []
+      : [
+          {
+            title: m.item_id,
+            sender: m.sender.display_name,
+            dateIso: formatIso(m.timestamp_ms),
+            text: m.text,
+          },
+        ],
+  );
+  return [...itemUnits, ...msgUnits];
 }
 
 export function buildDirectSendHandoff(params: {
@@ -141,16 +146,9 @@ export interface ReadDeliveryOutcome {
 }
 
 export function applyReadDelivery(options: ReadDeliveryOptions): ReadDeliveryOutcome {
-  const {
-    result,
-    sendToOwner,
-    supportsDirectSend,
-    ownerDirectSendTarget,
-    limits,
-    dashboardBaseUrl,
-  } = options;
+  const { result, sendToOwner, supportsDirectSend, limits, dashboardBaseUrl } = options;
   const direct = sendToOwner && supportsDirectSend;
-  const target = ownerDirectSendTarget?.trim() ?? '';
+  const target = options.ownerDirectSendTarget?.trim() ?? '';
   if (direct && (!options.isOwnerTurn || !target)) {
     const reason = options.isOwnerTurn
       ? MISSING_OWNER_TARGET_REASON
@@ -208,14 +206,12 @@ export function applyReadDelivery(options: ReadDeliveryOptions): ReadDeliveryOut
     } as FormattedMessage;
   };
 
-  const items = result.items.map(deliverItem);
-  const messages = result.messages?.map(deliverMessage);
   const verbatimInstruction = !direct && sendToOwner ? VERBATIM_INSTRUCTION : undefined;
   return {
     result: {
       ...result,
-      items,
-      ...(messages !== undefined ? { messages } : {}),
+      items: result.items.map(deliverItem),
+      ...(result.messages !== undefined ? { messages: result.messages.map(deliverMessage) } : {}),
       ...(handoff ? { direct_send: handoff.receipt, direct_send_handoff: handoff } : {}),
       ...(verbatimInstruction ? { verbatim_instruction: verbatimInstruction } : {}),
     } as EngineReadResult,
