@@ -7,14 +7,12 @@ import {
   LEVEL_SECURE,
   levelLabel,
   type CallerContext,
-  type ItemFilter,
   type Level,
   type Limits,
   type OwnerRuleChange,
   type OwnerRuleTargetKind,
   type ReadScope,
   type Store,
-  type TierSource,
 } from '@olympus/memory-core';
 import {
   EngineApiError,
@@ -224,57 +222,6 @@ async function listRulesPage(
   });
 }
 
-type AffectedItemSummary = {
-  readonly item_id: string;
-  readonly level: Level;
-  readonly tier_source: TierSource;
-};
-
-function targetFilter(targetKind: OwnerRuleTargetKind, targetId: string): ItemFilter | null {
-  if (targetKind === 'source') return { source: targetId };
-  if (targetKind === 'account') return { account_id: targetId };
-  if (targetKind === 'conversation') return { conversation_id: targetId };
-  if (targetKind === 'person') return { person: targetId };
-  if (targetKind === 'item') return null;
-  return { folder: targetId };
-}
-
-async function readAffectedItems(
-  deps: PrivacyExecutorDeps,
-  change: OwnerRuleChange,
-  count: number,
-): Promise<readonly AffectedItemSummary[] | undefined> {
-  if (change.kind !== 'set_rule') return undefined;
-  if (count === 0) return [];
-  const { target_kind, target_id } = change.rule;
-  const filter = targetFilter(target_kind, target_id);
-  if (filter === null) {
-    const row = await deps.store.getItem(deps.readScope, target_id);
-    const out: AffectedItemSummary[] = row
-      ? [{ item_id: row.id, level: row.tier, tier_source: row.tier_source }]
-      : [];
-    if (count > out.length) {
-      const children = await deps.store.listItems(deps.readScope, {
-        filter: { parent_item_id: target_id },
-        limit: deps.limits.LIST_MAX_LIMIT,
-      });
-      for (const c of children.items) {
-        out.push({ item_id: c.id, level: c.tier, tier_source: c.tier_source });
-      }
-    }
-    return out;
-  }
-  const page = await deps.store.listItems(deps.readScope, {
-    filter,
-    limit: deps.limits.LIST_MAX_LIMIT,
-  });
-  return page.items.map((row) => ({
-    item_id: row.id,
-    level: row.tier,
-    tier_source: row.tier_source,
-  }));
-}
-
 export function createPrivacyExecutor(deps: PrivacyExecutorDeps): ManageExecutor {
   return {
     handles: (op) => op.action === 'undo' || (op.action === 'privacy' && PRIVACY_OPS.has(op.op)),
@@ -322,14 +269,13 @@ export function createPrivacyExecutor(deps: PrivacyExecutorDeps): ManageExecutor
           undone_change_id: applied.change_id,
         });
       }
-      const affectedItems = await readAffectedItems(deps, change, applied.affected_item_count);
       return settled({
         action: 'privacy',
         summary: `${change.summary ?? 'Updated privacy rule'} (${applied.affected_item_count} item(s) updated).`,
         change_id: applied.change_id,
         detail: {
           affected_item_count: applied.affected_item_count,
-          ...(affectedItems !== undefined ? { affected_items: affectedItems } : {}),
+          ...(change.kind === 'set_rule' ? { rule: change.rule } : {}),
         },
       });
     },
