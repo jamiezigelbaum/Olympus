@@ -187,7 +187,11 @@ export interface ReadItemPayload {
   readonly end_char: number;
   readonly total_chars: number;
   readonly heading: string | null;
-  readonly omitted_reason?: 'secure_withheld' | 'pending_extract' | 'truncated_to_link';
+  readonly omitted_reason?:
+    | 'secure_withheld'
+    | 'pending_extract'
+    | 'truncated_to_link'
+    | 'names_only';
   readonly exact_text_url?: string | null;
 }
 
@@ -269,6 +273,7 @@ export interface SearchFacets {
   readonly by_source: readonly SearchFacetBucket[];
   readonly by_year: readonly SearchFacetBucket[];
   readonly by_person: readonly SearchFacetBucket[];
+  readonly by_folder: readonly SearchFacetBucket[];
 }
 
 export interface ReplyContext {
@@ -355,6 +360,8 @@ export interface AnswerCoverage {
   readonly parked_failure_count: number;
   readonly unreadable_count: number;
   readonly partial_extract_count: number;
+  /** Items that matched by name and have no text because their folder is stored by name only. */
+  readonly names_only_count: number;
   readonly stale_accounts: readonly StaleAccountRef[];
   readonly deep_read_sections_read?: number;
   readonly deep_read_truncated?: boolean;

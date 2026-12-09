@@ -32,6 +32,8 @@ export interface ParsedCodeFile {
   readonly sf: ts.SourceFile;
 }
 
+export const COMPOSITION_ROOT = 'packages/olympus/src/engine/main.ts';
+
 export const isCodeFile = (rel: string): boolean => /\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(rel);
 export const isTextScannedFile = (rel: string): boolean =>
   /\.(ts|tsx|mts|cts|js|mjs|cjs|sql|yaml|yml|md|json)$/.test(rel);

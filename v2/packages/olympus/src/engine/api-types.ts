@@ -9,6 +9,7 @@ import type {
   ApprovalPromptRef,
   AttachmentSummary,
   DirectSendHandoff,
+  DisambiguationCandidate,
   ItemFilter,
   Level,
   LimitName,
@@ -31,7 +32,9 @@ import type {
   VerbOutcome,
 } from '@olympus/memory-core';
 
-export type { ApprovalDecisionChannel, AttachmentSummary, ItemFilter, ReadOrder };
+import type { SecureSendMode } from '../contracts.ts';
+
+export type { ApprovalDecisionChannel, AttachmentSummary, ItemFilter, ReadOrder, SecureSendMode };
 
 // --- Canonical /v1 route paths ---
 
@@ -42,6 +45,7 @@ export const ENGINE_V1_ROUTES = {
   verbAnswer: '/v1/verbs/answer',
   manage: '/v1/manage',
   approvals: '/v1/approvals',
+  approvalCheck: '/v1/approvals/check',
   approvalById: '/v1/approvals/:approval_id',
   approvalDecide: '/v1/approvals/:approval_id/decide',
   deliveryAck: '/v1/delivery/:delivery_id/ack',
@@ -115,8 +119,6 @@ export type VerbAnswerResponse = VerbOutcome<AnswerResult>;
 
 // --- /v1/manage/* (Plan 5.2: single tagged union for both Arm A and Arm B of M0 test 6) ---
 
-export type SecureSendMode = 'send_it' | 'ask_me_first';
-
 export type ManageStatusOp = {
   readonly action: 'status';
   readonly detail?: 'summary' | 'full';
@@ -144,6 +146,8 @@ export type ManageSetupOp = {
   readonly source?: string;
   readonly account_id?: string;
   readonly folder_id?: string;
+  /** A folder's name or path, for `set_folder_sync_mode` (Amendment 15; mutually exclusive with `folder_id`). */
+  readonly folder?: string;
   readonly sync_mode?: SyncMode | null;
   readonly archive_path?: string;
   readonly limit_name?: LimitName;
@@ -165,9 +169,13 @@ export type ManagePrivacyOp = {
     | 'sample_labelled'
     | 'list_rules';
   readonly item_id?: string;
+  /** An item's title (Amendment 15; mutually exclusive with `item_id`). */
+  readonly item?: string;
   readonly level?: Level;
   readonly target_kind?: OwnerRuleTargetKind;
   readonly target_id?: string;
+  /** The name of the rule's target, with `target_kind` (Amendment 15; mutually exclusive with `target_id`). */
+  readonly target?: string;
   readonly rule_id?: string;
   readonly sample_size?: number;
 };
@@ -176,11 +184,17 @@ export type ManagePeopleOp = {
   readonly action: 'people';
   readonly op: 'list' | 'merge' | 'split' | 'rename' | 'not_the_same' | 'tag_about';
   readonly person_id?: string;
+  /** A person's name (Amendment 15; mutually exclusive with `person_id`). */
+  readonly person?: string;
   readonly other_person_id?: string;
+  /** The other person's name (Amendment 15; mutually exclusive with `other_person_id`). */
+  readonly other_person?: string;
   readonly identity_id?: string;
   readonly display_name?: string;
   readonly target_kind?: 'item' | 'folder';
   readonly target_id?: string;
+  /** The target item's title or folder's name (Amendment 15; mutually exclusive with `target_id`). */
+  readonly target?: string;
 };
 
 export type ManageModelsOp = {
@@ -195,6 +209,21 @@ export type ManageUndoOp = {
   readonly change_id?: string;
 };
 
+/**
+ * Tagged union of management operations (Plan 5.2, Amendment 15).
+ *
+ * Target-by-name rules (Amendment 15):
+ * 1. For each target a caller gives the id or the name, never both (`bad_request`).
+ * 2. The gate resolves a name before any executor is called, through `Verbs.resolveNames`, which
+ *    is the same code that resolves `conversation_query`. One resolver.
+ * 3. A match on the whole name, ignoring case and accents, wins. Otherwise the only match wins.
+ *    A candidate marked `possibly_same` never wins on its own.
+ * 4. No match, or several: nothing changes, and the result carries `candidates` and a summary
+ *    that says so. The agent asks him or calls again with an id.
+ * 5. An executor only ever receives ids. The summary of a change made through a name names what
+ *    it resolved to.
+ * 6. A source is named by its id, and the tool table's description lists the ids from the registry.
+ */
 export type ManageOperation =
   | ManageStatusOp
   | ManageDoctorOp
@@ -245,6 +274,7 @@ export type ManageResult =
       readonly change_id?: string;
       readonly dashboard_url?: string;
       readonly approval_required?: ApprovalPromptRef;
+      readonly candidates?: readonly DisambiguationCandidate[];
       readonly detail?: Readonly<Record<string, unknown>>;
     }
   | {
@@ -254,6 +284,7 @@ export type ManageResult =
       readonly rules?: readonly OwnerRule[];
       readonly sample?: readonly LabelSampleEntry[];
       readonly approval_required?: ApprovalPromptRef;
+      readonly candidates?: readonly DisambiguationCandidate[];
       readonly detail?: Readonly<Record<string, unknown>>;
     }
   | {
@@ -262,6 +293,7 @@ export type ManageResult =
       readonly change_id?: string;
       readonly people?: readonly Person[];
       readonly approval_required?: ApprovalPromptRef;
+      readonly candidates?: readonly DisambiguationCandidate[];
     }
   | {
       readonly action: 'models';
@@ -290,7 +322,8 @@ export type ApprovalKind =
   | 'continue_spending_cap'
   | 'raise_privacy_limit'
   | 'register_secure_agent'
-  | 'scheduled_job_grant';
+  | 'scheduled_job_grant'
+  | 'switch_to_send_it';
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
 
@@ -328,6 +361,17 @@ export interface DecideApprovalRequest {
 
 export interface DecideApprovalResponse {
   readonly approval: ApprovalRecord;
+}
+
+/** The call a surface is about to make, exactly as it will make it (Amendment 13). */
+export type ApprovalCheckRequest =
+  | { readonly verb: 'read'; readonly input: ReadInput; readonly turn: TurnFacts }
+  | { readonly verb: 'answer'; readonly input: AnswerInput; readonly turn: TurnFacts }
+  | { readonly verb: 'manage'; readonly operation: ManageOperation; readonly turn: TurnFacts };
+
+export interface ApprovalCheckResponse {
+  /** Present when this call, by this caller, would be held for the owner's tap now. */
+  readonly approval_required?: ApprovalPromptRef;
 }
 
 // --- /v1/delivery/:delivery_id/ack (Plan 6, P8, P11) ---
