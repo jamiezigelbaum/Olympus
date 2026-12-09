@@ -1,6 +1,6 @@
 // Doors: (a), (c), (d), (e), (g) Gate.manage; (b) Gate.manage and callback HTTP;
 // (h) CLI process and secret HTTP; (i), (j) callback HTTP after Gate.manage.
-// (f), (k) inspect the owned source tree.
+// (f), (k) inspect the owned source tree. Round two CLI error case: CLI process and secret HTTP.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -389,6 +389,59 @@ test('must-hold: source operations take callback addresses and paths from compos
     }
   }
   expect(violations).toEqual([]);
+});
+
+test('must-hold: CLI sign-in errors keep submitted app values out of the terminal', async () => {
+  await withTempDir('olympus-sign-in-refused-', async (dir) => {
+    const path = surfaceTokenPath(dir, 'cli');
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, 'synthetic-cli-bearer\n', { mode: 0o600 });
+    const requests: unknown[] = [];
+    const server = bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(request) {
+        const submitted = (await request.json()) as { client_id: string; client_secret: string };
+        requests.push(submitted);
+        return Response.json(
+          {
+            error: {
+              code: 'forbidden',
+              message: `Synthetic refusal: ${submitted.client_id} ${submitted.client_secret}`,
+            },
+          },
+          { status: 403 },
+        );
+      },
+    });
+    try {
+      const entry = fileURLToPath(new URL('../../src/surfaces/cli/main.ts', import.meta.url));
+      const output = await runTerminal([
+        process.execPath,
+        entry,
+        'sign-in',
+        oauthSource,
+        '--data-dir',
+        dir,
+        '--port',
+        server.url.port,
+      ]);
+      expect(requests).toEqual([
+        {
+          kind: 'oauth_app',
+          source: oauthSource,
+          client_id: clientId,
+          client_secret: clientSecret,
+        },
+      ]);
+      expect(output.code).not.toBe(0);
+      assert.ok(!output.text.includes(clientId), 'CLI printed the submitted app identifier');
+      assert.ok(!output.text.includes(clientSecret), 'CLI printed the submitted app secret');
+      expect(output.text).not.toContain('Synthetic refusal');
+    } finally {
+      server.stop(true);
+    }
+  });
 });
 
 type Terminal = { write(input: string): void; close(): void };

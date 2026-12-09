@@ -4,6 +4,7 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type {
   Connector,
+  ConnectorContext,
   CredentialMetadata,
   CustomSessionAuth,
   ItemFilter,
@@ -33,6 +34,13 @@ const turn: TurnFacts = {
 const bun = (
   globalThis as unknown as {
     Bun: {
+      spawn(
+        argv: string[],
+        options: { stdout: 'pipe' },
+      ): {
+        exited: Promise<number>;
+        stdout: ReadableStream<Uint8Array>;
+      };
       file(url: URL): { exists(): Promise<boolean> };
       serve(options: {
         hostname: string;
@@ -181,9 +189,11 @@ function recordingCredentials() {
   };
 }
 
-function provider() {
+function provider(holdToken: boolean) {
   const requests: { path: string; authorization: string | null; body: string }[] = [];
   const undeclaredRequests: string[] = [];
+  const tokenEntered = Promise.withResolvers<void>();
+  const tokenRelease = Promise.withResolvers<void>();
   const undeclared = bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -203,6 +213,8 @@ function provider() {
         if (new URLSearchParams(body).get('code') === 'redirect-me') {
           return Response.redirect(undeclared.url, 307);
         }
+        tokenEntered.resolve();
+        if (holdToken) await tokenRelease.promise;
         return Response.json({
           access_token: access,
           refresh_token: refresh,
@@ -212,7 +224,7 @@ function provider() {
       return new Response(path === '/revoke' ? null : 'synthetic provider');
     },
   });
-  return { server, requests, undeclared, undeclaredRequests };
+  return { server, requests, undeclared, undeclaredRequests, tokenEntered, tokenRelease };
 }
 
 export interface SourceOperationsDeps {
@@ -253,7 +265,14 @@ async function absentFromFiles(dir: string, values: readonly string[]): Promise<
   }
 }
 
-async function startFixture(dataDir: string) {
+interface FixtureOptions {
+  holdToken?: boolean;
+  runPair?: boolean;
+  failUnlink?: boolean;
+  freshness?: Queue['requestFreshness'];
+}
+
+async function startFixture(dataDir: string, options: FixtureOptions) {
   const createSourceOperations = await sourceOperationsFactory();
   const { startEngineDaemon } = await import('../../src/engine/index.ts');
   const { allocateTestInstall, createFakeEngineHarness, createMemoryFolderHolder } = await import(
@@ -266,7 +285,9 @@ async function startFixture(dataDir: string) {
   const { openStore } = await import('../../../memory-core/src/store/index.ts');
   const { createScriptedSecretScreen } = await import('../../../memory-core/conformance/store.ts');
   const credentials = recordingCredentials();
-  const { server, requests, undeclared, undeclaredRequests } = provider();
+  const { server, requests, undeclared, undeclaredRequests, tokenEntered, tokenRelease } = provider(
+    options.holdToken ?? false,
+  );
   const origin = server.url.origin;
   const oauth = fakeConnector({
     ...descriptor(oauthSource, {
@@ -281,9 +302,21 @@ async function startFixture(dataDir: string) {
     http: { signed: [origin] },
   });
   const sessionCalls: string[] = [];
+  const helperOutput: string[] = [];
+  const unlinkFailure = 'synthetic unlink provider text';
   const custom: CustomSessionAuth = {
-    async begin() {
+    async begin(ctx) {
       sessionCalls.push('begin');
+      if (options.runPair) {
+        const paired = await ctx.local?.run('pair');
+        if (paired?.outcome !== 'ok') {
+          return {
+            kind: 'instructions',
+            prompt: 'Pairing helper did not run',
+            sessionId: 'fixture',
+          };
+        }
+      }
       return { kind: 'qr', prompt: 'Scan to pair', data: pairing, sessionId: 'fixture-pairing' };
     },
     async complete(ctx) {
@@ -304,6 +337,11 @@ async function startFixture(dataDir: string) {
       return { status: (await ctx.sessionStore.get('session')) === session ? 'ok' : 'needs_owner' };
     },
     async revoke(ctx) {
+      if (options.failUnlink) {
+        sessionCalls.push('unlink');
+        await ctx.local?.run('unlink');
+        throw new Error(unlinkFailure);
+      }
       await ctx.sessionStore.delete('session');
     },
   };
@@ -324,7 +362,10 @@ async function startFixture(dataDir: string) {
   let realGate: Gate | undefined;
   const nowMs = () => now;
   const install = await allocateTestInstall(dataDir);
+  const baseUrl = `http://${install.host}:${install.port}`;
   const { deps } = createFakeEngineHarness({ dataDir, credentials: credentials.store });
+  let queue: Queue;
+  let composedByDaemon = false;
   const logs: string[] = [];
   const methods = ['log', 'info', 'warn', 'error', 'debug'] as const;
   const original = methods.map((method) => [method, console[method]] as const);
@@ -333,6 +374,7 @@ async function startFixture(dataDir: string) {
       logs.push(format(...args));
     };
   const restore = () => {
+    tokenRelease.resolve();
     for (const [method, log] of original) console[method] = log;
     server.stop(true);
     undeclared.stop(true);
@@ -356,27 +398,116 @@ async function startFixture(dataDir: string) {
         gate: {
           ...gateModule,
           createGate(engineDeps) {
-            realGate = gateModule.createGate(engineDeps);
+            if (composedByDaemon) {
+              realGate = gateModule.createGate(engineDeps);
+              return realGate;
+            }
+            // Before L4 step ten, compose the real gate for manage-only tests here.
+            // HTTP requests always go to the daemon's own router.
+            const store = realStore;
+            if (!store) throw new Error('Expected the daemon to open the store before the gate');
+            const { executor } = createSourceOperations({
+              store,
+              queue,
+              connectorRegistry,
+              connectors,
+              dataDir,
+              dashboardBaseUrl: baseUrl,
+              signInCallbackPath: route('signInCallback'),
+              credentialStore: credentials.store,
+              limits: engineDeps.limits,
+              nowMs,
+            });
+            realGate = gateModule.createGate({
+              ...engineDeps,
+              store,
+              dataDir,
+              dashboardBaseUrl: baseUrl,
+              executors: [...(engineDeps.executors ?? []), executor],
+            });
             return realGate;
           },
         },
         queue: {
           ...deps.queue,
           createQueue(queueDeps) {
-            return {
+            const fixtureQueue = {
               ...deps.queue.createQueue(queueDeps),
-              async requestFreshness(filter, options) {
-                queueCalls.push({ filter, force: options?.force });
+              async requestFreshness(
+                ...[filter, requestOptions]: Parameters<Queue['requestFreshness']>
+              ) {
+                queueCalls.push({ filter, force: requestOptions?.force });
                 entered.resolve();
+                if (options.freshness) return options.freshness(filter, requestOptions);
                 return release.promise;
               },
+              // Amendment 46's queue seam. The local action really starts a Bun process.
+              async withConnector<T>(
+                accountId: string,
+                run: (connector: Connector, ctx: ConnectorContext) => Promise<T>,
+              ) {
+                const unavailable = async () => ({
+                  outcome: 'item_bad' as const,
+                  message: 'Fixture helper only runs actions',
+                });
+                const prefix = `${accountId}.session.`;
+                return run(chat, {
+                  accountId,
+                  sourceId: sessionSource,
+                  partId: part,
+                  limits: queueDeps.limits,
+                  signal: new AbortController().signal,
+                  nowMs,
+                  http: async () => ({ outcome: 'item_bad', status: 0, message: 'Fixture' }),
+                  getCursor: async () => ({}),
+                  isKnownExternalId: async () => false,
+                  emit: async () => ({ accepted: 0 }),
+                  sessionStore: {
+                    get: async (key) => (await credentials.store.get(prefix + key))?.secret ?? null,
+                    set: (key, secret) =>
+                      credentials.store.set(prefix + key, secret, { account_id: accountId }),
+                    delete: (key) => credentials.store.delete(prefix + key),
+                    keys: async () =>
+                      (await credentials.store.listKeys(prefix)).map((key) =>
+                        key.slice(prefix.length),
+                      ),
+                  },
+                  local: {
+                    list: unavailable,
+                    async read(rel) {
+                      if (rel !== join(handover, handoverFile)) return unavailable();
+                      const path = join(accountHelperFolder(dataDir, accountId), rel);
+                      try {
+                        const bytes = await readFile(path);
+                        return { outcome: 'ok', bytes, modified_ms: nowMs() };
+                      } catch (error) {
+                        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+                        return unavailable();
+                      }
+                    },
+                    remove: unavailable,
+                    async run(action) {
+                      const helper = bun.spawn(
+                        [process.execPath, '-e', 'console.log(process.argv.at(-1))', action],
+                        { stdout: 'pipe' },
+                      );
+                      const output = (await new Response(helper.stdout).text()).trim();
+                      helperOutput.push(output);
+                      return { outcome: 'ok', exit_code: await helper.exited, output };
+                    },
+                  },
+                });
+              },
             };
+            queue = fixtureQueue;
+            return fixtureQueue;
           },
         },
         // Amendment 43/44 composition: the daemon builds the executor and the sign-in handlers
         // together from the same made parts. The fixture never handles either HTTP route.
         ...{
           createSourceOperations(parts: SourceOperationsDeps) {
+            composedByDaemon = true;
             return createSourceOperations({
               ...parts,
               connectors,
@@ -401,6 +532,10 @@ async function startFixture(dataDir: string) {
       undeclaredRequests,
       oauth,
       sessionCalls,
+      helperOutput,
+      unlinkFailure,
+      tokenEntered,
+      tokenRelease,
       issue: (surface: Parameters<typeof issue>[1]) => issue(engine, surface),
       credentials,
       logs,
@@ -409,6 +544,7 @@ async function startFixture(dataDir: string) {
       entered,
       session,
       async close() {
+        tokenRelease.resolve();
         release.resolve({ sources: [], all_fresh: true });
         try {
           await engine.stop();
@@ -416,15 +552,19 @@ async function startFixture(dataDir: string) {
           restore();
         }
       },
-      async tap(operation: ManageOperation) {
+      async tap(operation: ManageOperation, beforeManage?: (expiry: number) => void) {
         const check = await gate.checkApproval(owner, { verb: 'manage', operation, turn });
         if (!check) throw new Error('Expected the gate to ask for a tap');
         const approved = await gate.decideApproval(owner, check.approval_id, 'approve', 'openclaw');
+        beforeManage?.(approved.expires_at);
         const reply = await gate.manage(owner, operation);
         return { reply, expires: approved.expires_at };
       },
       expire(expires: number) {
         now = expires + 1;
+      },
+      setNow(ms: number) {
+        now = ms;
       },
       async register(token?: string) {
         const bearer = token ?? (await issue(engine, 'cli'));
@@ -439,10 +579,14 @@ async function startFixture(dataDir: string) {
           }),
         });
       },
-      async callback(state: string, params: Record<string, string> = { code: callbackCode }) {
+      async callback(
+        state: string,
+        params: Record<string, string> = { code: callbackCode },
+        cookie?: string,
+      ) {
         const url = new URL(route('signInCallback'), base);
         url.search = new URLSearchParams({ state, ...params }).toString();
-        const response = await fetch(url);
+        const response = await fetch(url, { headers: cookie ? { cookie } : undefined });
         return { status: response.status, text: await response.text() };
       },
       async plantHandover(accountId: string) {
@@ -488,9 +632,12 @@ async function startFixture(dataDir: string) {
 
 export type Fixture = Awaited<ReturnType<typeof startFixture>>;
 
-export async function withSources(run: (fixture: Fixture) => Promise<void>) {
+export async function withSources(
+  run: (fixture: Fixture) => Promise<void>,
+  options: FixtureOptions = {},
+) {
   await withTempDir('olympus-source-must-hold-', async (dir) => {
-    const fixture = await startFixture(dir);
+    const fixture = await startFixture(dir, options);
     try {
       await run(fixture);
     } finally {
