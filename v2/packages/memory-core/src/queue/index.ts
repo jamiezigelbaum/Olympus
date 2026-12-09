@@ -95,8 +95,8 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   const spendGuard = createSpendGuard();
 
   let state: QueueState = 'idle';
-  let bgAbort = new AbortController();
-  let inFlightWrites = 0;
+  let accepting = true;
+  const stopAbort = new AbortController();
   let activeSyncs = 0;
   let preemptedCount = 0;
   let journalClearOwedSince: number | null = null;
@@ -108,14 +108,14 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
   let rearmSeq = 0;
   let extractWorkDir: OwnedDir | undefined;
-  let loopPromise: Promise<void> | null = null;
+  let startTask: Promise<void> | null = null;
   let stopPromise: Promise<void> | null = null;
-  let writeWaiters: (() => void)[] = [];
+  const inFlight = new Set<Promise<unknown>>();
   const knownAccounts = new Map<string, Account>();
   const deferredWakeMs = new Map<string, number>();
   const inFlightSyncAccounts = new Set<string>();
-  const activeSyncTasks = new Set<Promise<unknown>>();
   const accountHolds = new Map<string, Promise<void>>();
+  const activeAccountSignals = new Map<string, AbortSignal>();
   const localHandles = new Map<string, ConnectorLocal>();
   const sessionStores = new Map<string, CustomSessionStore>();
 
@@ -147,25 +147,21 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     }
   };
 
-  async function trackedWrite<T>(fn: () => Promise<T>): Promise<T> {
-    inFlightWrites += 1;
+  function admit<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> | null {
+    if (!accepting) return null;
+    let task: Promise<T>;
     try {
-      return await fn();
-    } finally {
-      inFlightWrites -= 1;
-      if (inFlightWrites === 0 && writeWaiters.length > 0) {
-        for (const resolve of writeWaiters.splice(0)) resolve();
-      }
+      task = fn(stopAbort.signal);
+    } catch (err) {
+      return Promise.reject(err);
     }
-  }
-
-  function trackSync<T>(promise: Promise<T>): Promise<T> {
-    activeSyncTasks.add(promise);
+    inFlight.add(task);
     const cleanup = (): void => {
-      activeSyncTasks.delete(promise);
+      inFlight.delete(task);
+      if (settlePending && inFlight.size <= 1) wake();
     };
-    void promise.then(cleanup, cleanup);
-    return promise;
+    void task.then(cleanup, cleanup);
+    return task;
   }
 
   const syncDeps = (): SyncRunnerDeps => ({
@@ -173,10 +169,9 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     limits,
     connectorsBySource,
     spendGuard,
-    trackedWrite,
-    trackSync,
+    admit,
     withAccountHold,
-    isStopping: () => state === 'stopping' || state === 'stopped',
+    activeAccountSignals,
     nowMs,
     onEmit: wake,
     onSyncStart: (accountId) => {
@@ -189,10 +184,9 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       if (updated) knownAccounts.set(accountId, updated);
       if (deferUntilMs !== undefined) deferredWakeMs.set(accountId, deferUntilMs);
       else deferredWakeMs.delete(accountId);
-      if (activeSyncs === 0 && settlePending) wake();
-      void rearmWakeTimer(true).catch(() => undefined);
+      if (state === 'running') void rearmWakeTimer(true).catch(() => undefined);
     },
-    getSignal: () => bgAbort.signal,
+    getSignal: () => stopAbort.signal,
     localHandles,
     sessionStores,
     dataDir: deps.dataDir,
@@ -203,7 +197,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   function startDueSyncs(accounts: readonly Account[]): void {
     const sDeps = syncDeps();
     for (const acct of accounts) {
-      if (state !== 'running') break;
+      if (!accepting || state !== 'running') break;
       const d = deps.connectorRegistry.find(acct.source);
       const part = d?.parts.find((p) => p.partId === acct.part) ?? d?.parts[0];
       const conn = connectorsBySource.get(acct.source);
@@ -213,84 +207,84 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   }
 
   async function rearmWakeTimer(wakeIfRetryDue: boolean): Promise<void> {
-    rearmSeq += 1;
-    const seq = rearmSeq;
-    if (wakeTimer !== undefined) {
-      clearTimeout(wakeTimer);
-      wakeTimer = undefined;
-    }
-    if (state !== 'running') return;
-    const [nextRetry] = await deps.store.listWorkFailures({ parked: false, limit: 1 });
-    if (seq !== rearmSeq || state !== 'running') return;
-    const now = nowMs();
-    let shouldWake = false;
-    let earliest: number | null = null;
-    if (nextRetry) {
-      if (nextRetry.next_attempt_at <= now) {
-        if (wakeIfRetryDue) shouldWake = true;
-      } else {
-        earliest = nextRetry.next_attempt_at;
+    const admitted = admit(async (signal) => {
+      rearmSeq += 1;
+      const seq = rearmSeq;
+      if (wakeTimer !== undefined) {
+        clearTimeout(wakeTimer);
+        wakeTimer = undefined;
       }
-    }
-    const dueAccounts: Account[] = [];
-    for (const acct of knownAccounts.values()) {
-      if (inFlightSyncAccounts.has(acct.id)) continue;
-      const scheduled = accountNextScheduledMs(
-        acct,
-        deps.connectorRegistry.find(acct.source),
-        deps.limits,
-      );
-      if (scheduled === null) continue;
-      const deferred = deferredWakeMs.get(acct.id);
-      const due =
-        deferred !== undefined
-          ? scheduled > now
-            ? Math.min(scheduled, deferred)
-            : deferred
-          : scheduled;
-      if (due <= now) {
-        deferredWakeMs.delete(acct.id);
-        dueAccounts.push(acct);
-      } else if (earliest === null || due < earliest) {
-        earliest = due;
+      if (signal.aborted || state !== 'running') return;
+      const [nextRetry] = await deps.store.listWorkFailures({ parked: false, limit: 1 });
+      if (signal.aborted || seq !== rearmSeq || state !== 'running') return;
+      const now = nowMs();
+      let shouldWake = false;
+      let earliest: number | null = null;
+      if (nextRetry) {
+        if (nextRetry.next_attempt_at <= now) {
+          if (wakeIfRetryDue) shouldWake = true;
+        } else {
+          earliest = nextRetry.next_attempt_at;
+        }
       }
-    }
-    if (shouldWake) wake();
-    if (dueAccounts.length > 0) startDueSyncs(dueAccounts);
-    if (earliest !== null && seq === rearmSeq && state === 'running') {
-      wakeTimer = setTimeout(
-        () => {
-          wakeTimer = undefined;
-          void rearmWakeTimer(true).catch(() => undefined);
-        },
-        Math.max(0, earliest - now),
-      );
-    }
+      const dueAccounts: Account[] = [];
+      for (const acct of knownAccounts.values()) {
+        if (inFlightSyncAccounts.has(acct.id)) continue;
+        const scheduled = accountNextScheduledMs(
+          acct,
+          deps.connectorRegistry.find(acct.source),
+          deps.limits,
+        );
+        if (scheduled === null) continue;
+        const deferred = deferredWakeMs.get(acct.id);
+        const due =
+          deferred !== undefined
+            ? scheduled > now
+              ? Math.min(scheduled, deferred)
+              : deferred
+            : scheduled;
+        if (due <= now) {
+          deferredWakeMs.delete(acct.id);
+          dueAccounts.push(acct);
+        } else if (earliest === null || due < earliest) {
+          earliest = due;
+        }
+      }
+      if (shouldWake) wake();
+      if (dueAccounts.length > 0) startDueSyncs(dueAccounts);
+      if (earliest !== null && !signal.aborted && seq === rearmSeq && state === 'running') {
+        wakeTimer = setTimeout(
+          () => {
+            wakeTimer = undefined;
+            void rearmWakeTimer(true).catch(() => undefined);
+          },
+          Math.max(0, earliest - now),
+        );
+      }
+    });
+    if (admitted) await admitted;
   }
 
   async function recordFailure(itemId: string, stage: WorkStage, err: unknown): Promise<void> {
-    await trackedWrite(() =>
-      deps.store.recordWorkFailure({
-        item_id: itemId,
-        stage,
-        error: toWorkFailureCode(err),
-        now_ms: nowMs(),
-      }),
-    );
+    await deps.store.recordWorkFailure({
+      item_id: itemId,
+      stage,
+      error: toWorkFailureCode(err),
+      now_ms: nowMs(),
+    });
     await rearmWakeTimer(true);
   }
 
   const runStageList = [runScreenStage, runPrepareStage, runJudgeStage, runEmbedStage] as const;
 
-  async function runLoop(): Promise<void> {
+  async function runLoop(signal: AbortSignal): Promise<void> {
     const ctx: StageContext = {
       ...deps,
       limits,
       extractWorkDir,
       nowMs,
       supervisor,
-      signal: bgAbort.signal,
-      trackedWrite,
+      signal,
       setStageInFlight: (stage, count) => {
         stageInFlight[stage] = count;
       },
@@ -299,28 +293,26 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         preemptedCount += 1;
       },
     };
-    while (state === 'running') {
+    while (!signal.aborted && state === 'running') {
       wakeupQueued = false;
       let worked = false;
       for (const stageFn of runStageList) {
-        if (state !== 'running') break;
+        if (signal.aborted || state !== 'running') break;
         if (await stageFn(ctx)) worked = true;
       }
-      if (state !== 'running') break;
+      if (signal.aborted || state !== 'running') break;
       if (worked || wakeupQueued) continue;
 
-      const busy =
-        inFlightWrites + activeSyncs + STAGES.reduce((sum, s) => sum + stageInFlight[s], 0);
-      if (busy === 0) {
+      const busy = inFlight.size > 1 || STAGES.some((s) => stageInFlight[s] > 0);
+      if (!busy) {
         settlePending = false;
-        journalClearOwedSince = (await trackedWrite(() => deps.store.settleJournal()))
-          .clear_owed_since;
+        journalClearOwedSince = (await deps.store.settleJournal()).clear_owed_since;
       } else {
         settlePending = true;
       }
-      if (state !== 'running' || wakeupQueued) continue;
+      if (signal.aborted || state !== 'running' || wakeupQueued) continue;
       await rearmWakeTimer(false);
-      if (state !== 'running' || wakeupQueued) continue;
+      if (signal.aborted || state !== 'running' || wakeupQueued) continue;
       await new Promise<void>((resolve) => {
         wakeResolve = resolve;
       });
@@ -329,51 +321,72 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
 
   const queue: Queue = {
     async start() {
-      if (state === 'running') return;
-      state = 'running';
-      stopPromise = null;
-      bgAbort = new AbortController();
-      knownAccounts.clear();
-      deferredWakeMs.clear();
-      settlePending = false;
-      extractWorkDir = deps.dataDir ? sweepExtractWorkDir(deps.dataDir) : undefined;
-      if (deps.activeIndexVersion !== undefined && deps.activeIndexVersion.trim() !== '') {
-        const current = await deps.store.getActiveIndexVersion();
-        if (current !== deps.activeIndexVersion) {
-          await deps.store.setActiveIndexVersion(deps.activeIndexVersion);
-        }
+      if (state === 'running') {
+        await startTask;
+        return;
       }
-      for (const acct of await deps.store.listAccounts()) knownAccounts.set(acct.id, acct);
-      await helperSupervisor.reconcileAll([...knownAccounts.values()], (sourceId) =>
-        deps.connectorRegistry.find(sourceId),
-      );
-      await rearmWakeTimer(true);
-      loopPromise = runLoop();
+      if (!accepting) return;
+      state = 'running';
+      const prelude = admit(async (signal) => {
+        knownAccounts.clear();
+        deferredWakeMs.clear();
+        settlePending = false;
+        extractWorkDir = deps.dataDir ? sweepExtractWorkDir(deps.dataDir) : undefined;
+        if (deps.activeIndexVersion !== undefined && deps.activeIndexVersion.trim() !== '') {
+          const current = await deps.store.getActiveIndexVersion();
+          if (signal.aborted) return;
+          if (current !== deps.activeIndexVersion) {
+            await deps.store.setActiveIndexVersion(deps.activeIndexVersion);
+            if (signal.aborted) return;
+          }
+        }
+        const accounts = await deps.store.listAccounts();
+        if (signal.aborted) return;
+        for (const acct of accounts) knownAccounts.set(acct.id, acct);
+        await helperSupervisor.reconcileAll(
+          [...knownAccounts.values()],
+          (sourceId) => deps.connectorRegistry.find(sourceId),
+          signal,
+        );
+        if (signal.aborted) return;
+        await rearmWakeTimer(true);
+      });
+      if (!prelude) {
+        if (state === 'running') state = 'idle';
+        return;
+      }
+      startTask = prelude;
+      try {
+        await prelude;
+      } catch (err) {
+        if (state === 'running') state = 'idle';
+        throw err;
+      } finally {
+        if (startTask === prelude) startTask = null;
+      }
+      if (accepting && state === 'running') {
+        void admit((signal) => runLoop(signal));
+      }
     },
 
     async stop() {
       if (state === 'stopped') return;
       if (stopPromise) return stopPromise;
+      accepting = false;
+      state = 'stopping';
+      rearmSeq += 1;
+      if (wakeTimer !== undefined) {
+        clearTimeout(wakeTimer);
+        wakeTimer = undefined;
+      }
+      stopAbort.abort();
+      wake();
       stopPromise = (async () => {
-        state = 'stopping';
-        rearmSeq += 1;
-        if (wakeTimer !== undefined) {
-          clearTimeout(wakeTimer);
-          wakeTimer = undefined;
-        }
-        bgAbort.abort();
-        wake();
-        const activeLoop = loopPromise;
-        loopPromise = null;
         try {
-          if (activeLoop) await activeLoop;
+          while (inFlight.size > 0) {
+            await Promise.allSettled([...inFlight]);
+          }
         } finally {
-          while (activeSyncTasks.size > 0) {
-            await Promise.allSettled([...activeSyncTasks]);
-          }
-          if (inFlightWrites > 0) {
-            await new Promise<void>((resolve) => writeWaiters.push(resolve));
-          }
           await helperSupervisor.stopAll();
           await supervisor.stop();
           extractWorkDir = undefined;
@@ -409,7 +422,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       return {
         state,
         stages,
-        in_flight_writes: inFlightWrites,
+        in_flight_writes: Math.max(0, inFlight.size - (wakeResolve !== null ? 1 : 0)),
         active_syncs: activeSyncs,
         total_pending: totalPending,
         total_parked: totalParked,

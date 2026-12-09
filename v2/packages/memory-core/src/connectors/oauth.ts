@@ -29,13 +29,29 @@ interface TokenPayload {
 export function createCustomSessionStore(
   store: CredentialStore,
   accountId: string,
+  isOpen?: () => boolean,
 ): CustomSessionStore {
   const prefix = `${accountId}.session.`;
+  const assertOpen = (): void => {
+    if (isOpen && !isOpen()) throw new Error('Connector context is closed');
+  };
   return {
-    get: async (key) => (await store.get(`${prefix}${key}`))?.secret ?? null,
-    set: (key, val) => store.set(`${prefix}${key}`, val, { account_id: accountId }),
-    delete: (key) => store.delete(`${prefix}${key}`),
-    keys: async () => (await store.listKeys(prefix)).map((k) => k.slice(prefix.length)),
+    get: async (key) => {
+      assertOpen();
+      return (await store.get(`${prefix}${key}`))?.secret ?? null;
+    },
+    set: async (key, val) => {
+      assertOpen();
+      await store.set(`${prefix}${key}`, val, { account_id: accountId });
+    },
+    delete: async (key) => {
+      assertOpen();
+      return store.delete(`${prefix}${key}`);
+    },
+    keys: async () => {
+      assertOpen();
+      return (await store.listKeys(prefix)).map((k) => k.slice(prefix.length));
+    },
   };
 }
 

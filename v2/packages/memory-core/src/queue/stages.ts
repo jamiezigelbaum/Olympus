@@ -32,7 +32,6 @@ export interface StageContext {
   readonly nowMs: () => number;
   readonly supervisor: WorkerSupervisor;
   readonly signal: AbortSignal;
-  readonly trackedWrite: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly setStageInFlight: (stage: WorkStage, count: number) => void;
   readonly recordFailure: (itemId: string, stage: WorkStage, err: unknown) => Promise<void>;
   readonly onPreempted: () => void;
@@ -96,7 +95,7 @@ export async function runScreenStage(ctx: StageContext): Promise<boolean> {
     for (const work of pending) {
       if (ctx.signal.aborted) break;
       try {
-        await ctx.trackedWrite(() => ctx.store.rescreenItem(work.item_id));
+        await ctx.store.rescreenItem(work.item_id);
       } catch (err) {
         await ctx.recordFailure(work.item_id, 'screen', err);
       }
@@ -148,9 +147,7 @@ export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
       const seen = new Set<string>();
       for (const v of res.verdicts) {
         seen.add(v.item_id);
-        await ctx.trackedWrite(() =>
-          ctx.store.recordJudgeVerdict({ ...v, judged_at: ctx.nowMs() }),
-        );
+        await ctx.store.recordJudgeVerdict({ ...v, judged_at: ctx.nowMs() });
       }
       for (const u of res.undecided) {
         seen.add(u.item_id);
@@ -263,16 +260,14 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
         groups.set(d.anchorItemId, g);
       }
       for (const [anchorId, g] of groups) {
-        const res = await ctx.trackedWrite(() =>
-          ctx.store.replaceChunks({
-            item_id: anchorId,
-            expected_body_hash: g.hash,
-            chunks: g.chunks,
-          }),
-        );
+        const res = await ctx.store.replaceChunks({
+          item_id: anchorId,
+          expected_body_hash: g.hash,
+          chunks: g.chunks,
+        });
         if (res.applied) {
           for (const id of g.members) {
-            await ctx.trackedWrite(() => ctx.store.clearWorkFailure(id, 'embed'));
+            await ctx.store.clearWorkFailure(id, 'embed');
           }
         }
       }

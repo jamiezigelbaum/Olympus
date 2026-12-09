@@ -45,10 +45,9 @@ export interface SyncRunnerDeps {
   readonly limits: Limits;
   readonly elevatedScope: ReadScope;
   readonly spendGuard: SpendGuard;
-  readonly trackedWrite: <T>(fn: () => Promise<T>) => Promise<T>;
-  readonly trackSync: <T>(promise: Promise<T>) => Promise<T>;
+  readonly admit: <T>(fn: (signal: AbortSignal) => Promise<T>) => Promise<T> | null;
   readonly withAccountHold: <T>(accountId: string, fn: () => Promise<T>) => Promise<T>;
-  readonly isStopping: () => boolean;
+  readonly activeAccountSignals: Map<string, AbortSignal>;
   readonly nowMs: () => number;
   readonly onEmit: () => void;
   readonly onSyncStart: (accountId: string) => void;
@@ -123,6 +122,34 @@ function toAccountErrorCode(raw: string | undefined): AccountErrorCode {
     : 'transient';
 }
 
+interface UnitScope {
+  readonly signal: AbortSignal;
+  readonly isOpen: () => boolean;
+  readonly close: () => void;
+}
+
+function createUnitScope(parentSignal: AbortSignal): UnitScope {
+  const controller = new AbortController();
+  let open = true;
+  const onParentAbort = (): void => {
+    controller.abort(parentSignal.reason);
+  };
+  if (parentSignal.aborted) {
+    controller.abort(parentSignal.reason);
+  } else {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    isOpen: () => open,
+    close: () => {
+      open = false;
+      parentSignal.removeEventListener('abort', onParentAbort);
+      if (!controller.signal.aborted) controller.abort();
+    },
+  };
+}
+
 function getOrMakeLocal(
   deps: SyncRunnerDeps,
   account: Account,
@@ -133,6 +160,7 @@ function getOrMakeLocal(
   const key = `${account.id}\0${descriptor.sourceId}\0${localSpec.helper}\0${localSpec.handover}`;
   const existing = deps.localHandles.get(key);
   if (existing) return existing;
+  const isOpen = (): boolean => deps.activeAccountSignals.has(account.id);
   const handle = deps.dataDir
     ? createConnectorLocal({
         accountId: account.id,
@@ -141,7 +169,8 @@ function getOrMakeLocal(
         store: deps.store,
         limits: deps.limits,
         signal: deps.getSignal(),
-        getSignal: deps.getSignal,
+        getSignal: () => deps.activeAccountSignals.get(account.id) ?? deps.getSignal(),
+        isOpen,
         helpers: deps.helpers,
         beforeAction: async (accountId, _helper, action) => {
           if (action === 'unlink') await deps.helperSupervisor?.stopAccount(accountId);
@@ -150,7 +179,7 @@ function getOrMakeLocal(
           deps.helperSupervisor?.trackDetached(child);
         },
       })
-    : unconfiguredLocal();
+    : unconfiguredLocal(isOpen);
   deps.localHandles.set(key, handle);
   return handle;
 }
@@ -163,16 +192,19 @@ function getOrMakeSessionStore(
   if (descriptor.auth.kind !== 'custom_session') return undefined;
   const existing = deps.sessionStores.get(account.id);
   if (existing) return existing;
-  const created = createCustomSessionStore(deps.credentialStore, account.id);
+  const created = createCustomSessionStore(deps.credentialStore, account.id, () =>
+    deps.activeAccountSignals.has(account.id),
+  );
   deps.sessionStores.set(account.id, created);
   return created;
 }
 
-export function makeAccountConnectorContext(
+function makeAccountConnectorContext(
   deps: SyncRunnerDeps,
   account: Account,
   descriptor: SourceDescriptor,
   part: SourcePartDescriptor,
+  scope: UnitScope,
 ): ConnectorContext {
   return createConnectorContext({
     store: deps.store,
@@ -181,11 +213,11 @@ export function makeAccountConnectorContext(
     part,
     credentialStore: deps.credentialStore,
     limits: deps.limits,
-    signal: deps.getSignal(),
+    signal: scope.signal,
+    isOpen: scope.isOpen,
     nowMs: deps.nowMs,
     readScope: deps.elevatedScope,
     spendGuard: deps.spendGuard,
-    trackedWrite: deps.trackedWrite,
     onEmit: deps.onEmit,
     dataDir: deps.dataDir,
     helpers: deps.helpers,
@@ -194,24 +226,50 @@ export function makeAccountConnectorContext(
   });
 }
 
+async function withAccountContext<T>(
+  deps: SyncRunnerDeps,
+  account: Account,
+  descriptor: SourceDescriptor,
+  part: SourcePartDescriptor,
+  parentSignal: AbortSignal,
+  fn: (ctx: ConnectorContext) => Promise<T>,
+): Promise<T> {
+  const scope = createUnitScope(parentSignal);
+  deps.activeAccountSignals.set(account.id, scope.signal);
+  const ctx = makeAccountConnectorContext(deps, account, descriptor, part, scope);
+  try {
+    return await fn(ctx);
+  } finally {
+    deps.activeAccountSignals.delete(account.id);
+    scope.close();
+  }
+}
+
 export async function runWithConnector<T>(
   deps: SyncRunnerDeps,
   accountId: string,
   fn: (connector: Connector, ctx: ConnectorContext) => Promise<T>,
 ): Promise<T> {
-  const account = await deps.store.getAccount(accountId);
-  if (!account) throw new Error(`Account not found: ${accountId}`);
-  const descriptor = deps.connectorRegistry.find(account.source);
-  const part = findPart(descriptor, account.part);
-  const connector = deps.connectorsBySource.get(account.source);
-  if (!connector || !descriptor || !part) {
-    throw new Error(`No connector registered for source: ${account.source}`);
-  }
-  return deps.withAccountHold(account.id, async () => {
-    const latest = (await deps.store.getAccount(account.id)) ?? account;
-    const ctx = makeAccountConnectorContext(deps, latest, descriptor, part);
-    return fn(connector, ctx);
+  const admitted = deps.admit(async (signal) => {
+    const account = await deps.store.getAccount(accountId);
+    if (!account) throw new Error(`Account not found: ${accountId}`);
+    const descriptor = deps.connectorRegistry.find(account.source);
+    const part = findPart(descriptor, account.part);
+    const connector = deps.connectorsBySource.get(account.source);
+    if (!connector || !descriptor || !part) {
+      throw new Error(`No connector registered for source: ${account.source}`);
+    }
+    return deps.withAccountHold(account.id, async () => {
+      if (signal.aborted) throw new Error('Queue is stopping or stopped');
+      const latest = (await deps.store.getAccount(account.id)) ?? account;
+      if (signal.aborted) throw new Error('Queue is stopping or stopped');
+      return withAccountContext(deps, latest, descriptor, part, signal, (ctx) =>
+        fn(connector, ctx),
+      );
+    });
   });
+  if (!admitted) throw new Error('Queue is stopping or stopped');
+  return admitted;
 }
 
 async function recordSyncFailure(
@@ -232,17 +290,15 @@ async function recordSyncFailure(
         : failures >= deps.limits.ACCOUNT_STALE_MISSED_INTERVALS
           ? 'stale'
           : 'error';
-  const updated = await deps
-    .trackedWrite(() =>
-      deps.store.updateAccountHealth(account.id, {
-        status,
-        last_attempt_at: now,
-        next_attempt_at:
-          code === 'auth_expired' ? null : now + (retryAfterMs ?? deps.limits.WORK_RETRY_BASE_MS),
-        consecutive_failures: failures,
-        last_error: code,
-      }),
-    )
+  const updated = await deps.store
+    .updateAccountHealth(account.id, {
+      status,
+      last_attempt_at: now,
+      next_attempt_at:
+        code === 'auth_expired' ? null : now + (retryAfterMs ?? deps.limits.WORK_RETRY_BASE_MS),
+      consecutive_failures: failures,
+      last_error: code,
+    })
     .catch(() => null);
   return { entry: makeEntry(account, 'failed', now, itemsEmitted, code), updated };
 }
@@ -254,10 +310,7 @@ export function runAccountSync(
   part: SourcePartDescriptor,
   connector: Connector,
 ): Promise<SourceFreshnessEntry> {
-  if (deps.isStopping()) {
-    return Promise.resolve(makeEntry(account, 'skipped', deps.nowMs()));
-  }
-  const task = (async (): Promise<SourceFreshnessEntry> => {
+  const admitted = deps.admit(async (signal): Promise<SourceFreshnessEntry> => {
     deps.onSyncStart(account.id);
     let updated: Account | null = null;
     let deferUntilMs: number | undefined;
@@ -282,28 +335,34 @@ export function runAccountSync(
       };
       const earlyCap = await checkCap();
       if (earlyCap) return earlyCap;
+      if (signal.aborted) return makeEntry(account, 'skipped', deps.nowMs());
       return await deps.withAccountHold(account.id, async () => {
-        if (deps.isStopping()) {
+        if (signal.aborted) {
           return makeEntry(account, 'skipped', deps.nowMs());
         }
         const heldCap = await checkCap();
         if (heldCap) return heldCap;
         const current = (await deps.store.getAccount(account.id)) ?? account;
-        const ctx = makeAccountConnectorContext(deps, current, descriptor, part);
+        if (signal.aborted) {
+          return makeEntry(current, 'skipped', deps.nowMs());
+        }
         await deps.helperSupervisor?.reconcileAccount(current, descriptor);
-        const res = await connector.sync(ctx);
+        if (signal.aborted) {
+          return makeEntry(current, 'skipped', deps.nowMs());
+        }
+        const res = await withAccountContext(deps, current, descriptor, part, signal, (ctx) =>
+          connector.sync(ctx),
+        );
         const now = deps.nowMs();
         if (res.outcome === 'ok') {
-          updated = await deps.trackedWrite(() =>
-            deps.store.updateAccountHealth(current.id, {
-              status: 'active',
-              last_success_at: now,
-              last_attempt_at: now,
-              next_attempt_at: null,
-              consecutive_failures: 0,
-              last_error: null,
-            }),
-          );
+          updated = await deps.store.updateAccountHealth(current.id, {
+            status: 'active',
+            last_success_at: now,
+            last_attempt_at: now,
+            next_attempt_at: null,
+            consecutive_failures: 0,
+            last_error: null,
+          });
           return makeEntry(current, 'synced', now, res.items_emitted);
         }
         const fail = await recordSyncFailure(
@@ -325,8 +384,8 @@ export function runAccountSync(
     } finally {
       deps.onSyncEnd(account.id, updated, deferUntilMs);
     }
-  })();
-  return deps.trackSync(task);
+  });
+  return admitted ?? Promise.resolve(makeEntry(account, 'skipped', deps.nowMs()));
 }
 
 export async function runFreshnessRequest(
@@ -334,71 +393,80 @@ export async function runFreshnessRequest(
   filter?: ItemFilter,
   options?: FreshnessRequestOptions,
 ): Promise<FreshnessReport> {
-  const filterSources =
-    filter?.source === undefined
-      ? null
-      : Array.isArray(filter.source)
-        ? filter.source
-        : [filter.source];
-  const targets = (await deps.store.listAccounts())
-    .filter(
-      (a) =>
-        (!filter?.account_id || a.id === filter.account_id) &&
-        (!filterSources || filterSources.includes(a.source)),
-    )
-    .map((account) => {
-      const descriptor = deps.connectorRegistry.find(account.source);
-      return { account, descriptor, part: findPart(descriptor, account.part) };
-    })
-    .filter(({ part }) => !part || part.freshness.mode === 'on_ask' || Boolean(options?.force));
+  const admitted = deps.admit(async (signal): Promise<FreshnessReport> => {
+    const filterSources =
+      filter?.source === undefined
+        ? null
+        : Array.isArray(filter.source)
+          ? filter.source
+          : [filter.source];
+    const targets = (await deps.store.listAccounts())
+      .filter(
+        (a) =>
+          (!filter?.account_id || a.id === filter.account_id) &&
+          (!filterSources || filterSources.includes(a.source)),
+      )
+      .map((account) => {
+        const descriptor = deps.connectorRegistry.find(account.source);
+        return { account, descriptor, part: findPart(descriptor, account.part) };
+      })
+      .filter(({ part }) => !part || part.freshness.mode === 'on_ask' || Boolean(options?.force));
 
-  const sources = await Promise.all(
-    targets.map(async ({ account, descriptor, part }): Promise<SourceFreshnessEntry> => {
-      try {
-        const now = deps.nowMs();
-        if (deps.isStopping()) {
-          return makeEntry(account, 'skipped', now);
+    const sources = await Promise.all(
+      targets.map(async ({ account, descriptor, part }): Promise<SourceFreshnessEntry> => {
+        try {
+          const now = deps.nowMs();
+          if (signal.aborted) {
+            return makeEntry(account, 'skipped', now);
+          }
+          await deps.helperSupervisor?.reconcileAccount(account, descriptor);
+          if (signal.aborted) {
+            return makeEntry(account, 'skipped', deps.nowMs());
+          }
+          if (
+            !options?.force &&
+            account.last_success_at !== null &&
+            now - account.last_success_at < deps.limits.ON_ASK_FRESHNESS_MIN_AGE_MS
+          ) {
+            return makeEntry(account, 'fresh', now);
+          }
+          const connector = deps.connectorsBySource.get(account.source);
+          if (!connector || !descriptor || !part) {
+            return makeEntry(account, 'failed', now, 0, 'no_connector');
+          }
+          const syncPromise = runAccountSync(deps, account, descriptor, part, connector);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let onOptAbort: (() => void) | undefined;
+          const wait = new Promise<'timed_out'>((resolve) => {
+            const done = (): void => resolve('timed_out');
+            onOptAbort = done;
+            options?.signal?.addEventListener('abort', done, { once: true });
+            timer = setTimeout(() => {
+              options?.signal?.removeEventListener('abort', done);
+              done();
+            }, deps.limits.ON_ASK_FRESHNESS_WAIT_MS);
+          });
+          const winner = await Promise.race([syncPromise, wait]);
+          if (timer !== undefined) clearTimeout(timer);
+          if (onOptAbort) options?.signal?.removeEventListener('abort', onOptAbort);
+          if (winner === 'timed_out') {
+            void syncPromise.catch(() => undefined);
+            return makeEntry(account, 'timed_out', deps.nowMs());
+          }
+          return winner;
+        } catch {
+          const fail = await recordSyncFailure(deps, account, 'transient', 0);
+          return fail.entry;
         }
-        await deps.helperSupervisor?.reconcileAccount(account, descriptor);
-        if (
-          !options?.force &&
-          account.last_success_at !== null &&
-          now - account.last_success_at < deps.limits.ON_ASK_FRESHNESS_MIN_AGE_MS
-        ) {
-          return makeEntry(account, 'fresh', now);
-        }
-        const connector = deps.connectorsBySource.get(account.source);
-        if (!connector || !descriptor || !part) {
-          return makeEntry(account, 'failed', now, 0, 'no_connector');
-        }
-        const syncPromise = runAccountSync(deps, account, descriptor, part, connector);
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const wait = new Promise<'timed_out'>((resolve) => {
-          const done = (): void => resolve('timed_out');
-          options?.signal?.addEventListener('abort', done, { once: true });
-          timer = setTimeout(() => {
-            options?.signal?.removeEventListener('abort', done);
-            done();
-          }, deps.limits.ON_ASK_FRESHNESS_WAIT_MS);
-        });
-        const winner = await Promise.race([syncPromise, wait]);
-        if (timer !== undefined) clearTimeout(timer);
-        if (winner === 'timed_out') {
-          void syncPromise.catch(() => undefined);
-          return makeEntry(account, 'timed_out', deps.nowMs());
-        }
-        return winner;
-      } catch {
-        const fail = await recordSyncFailure(deps, account, 'transient', 0);
-        return fail.entry;
-      }
-    }),
-  );
+      }),
+    );
 
-  return {
-    sources,
-    all_fresh: sources.every(
-      (s) => s.outcome === 'fresh' || s.outcome === 'synced' || s.outcome === 'skipped',
-    ),
-  };
+    return {
+      sources,
+      all_fresh: sources.every(
+        (s) => s.outcome === 'fresh' || s.outcome === 'synced' || s.outcome === 'skipped',
+      ),
+    };
+  });
+  return admitted ?? { sources: [], all_fresh: true };
 }

@@ -40,7 +40,6 @@ export interface BatchCommitOptions {
   readonly defaultPart: string;
   readonly mode: 'connector' | 'push';
   readonly readScope?: ReadScope;
-  readonly trackedWrite?: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly onEmit?: () => void;
   readonly dataDir?: string;
   readonly localSpec?: SourceLocalSpec;
@@ -394,7 +393,7 @@ export async function commitNormalizedBatch(
     };
   };
 
-  return opts.trackedWrite ? opts.trackedWrite(runWrites) : runWrites();
+  return runWrites();
 }
 
 export function createIngestHandler(deps: {

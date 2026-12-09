@@ -160,14 +160,12 @@ async function resolveExtractFile(
 }
 
 const writeExtract = (ctx: StageContext, input: RecordExtractResultInput) =>
-  ctx.trackedWrite(() =>
-    ctx.store.recordExtractResult({
-      ...input,
-      ...(input.extract_error !== undefined && input.extract_error !== null
-        ? { extract_error: toExtractErrorCode(input.extract_error) }
-        : {}),
-    }),
-  );
+  ctx.store.recordExtractResult({
+    ...input,
+    ...(input.extract_error !== undefined && input.extract_error !== null
+      ? { extract_error: toExtractErrorCode(input.extract_error) }
+      : {}),
+  });
 
 const skipExtract = (ctx: StageContext, itemId: string, reason: string) =>
   writeExtract(ctx, {
