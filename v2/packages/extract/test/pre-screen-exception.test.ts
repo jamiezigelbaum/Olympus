@@ -115,6 +115,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
 
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         models: spy.router,
         readers: [
           {
@@ -211,7 +212,11 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
 
       for (const trustKind of ['local', 'sealed_hardware', 'provider_promise'] as const) {
         const spy = makeInspectingRouter({ trustKind });
-        const extractor = createExtractRunner({ limits: DEFAULT_LIMITS, models: spy.router });
+        const extractor = createExtractRunner({
+          limits: DEFAULT_LIMITS,
+          scratchRoot: join(dir, 'extract-scratch'),
+          models: spy.router,
+        });
         const audioRes = await extractor.extract({
           item_id: `tk-a-${trustKind}`,
           file_path: wavPath,
@@ -285,7 +290,11 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
           return { text: 'clean transcript' };
         },
       });
-      const extractor = createExtractRunner({ limits: DEFAULT_LIMITS, models: audioSpy.router });
+      const extractor = createExtractRunner({
+        limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
+        models: audioSpy.router,
+      });
       const taggedStat = await stat(taggedWavPath);
       const richAudioReq = {
         item_id: 'msg-meta-rich-99',
@@ -310,7 +319,11 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       await writeFile(imgPath, taggedPng());
       const imgStat = await stat(imgPath);
       const seeSpy = makeInspectingRouter();
-      const seeExtractor = createExtractRunner({ limits: DEFAULT_LIMITS, models: seeSpy.router });
+      const seeExtractor = createExtractRunner({
+        limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
+        models: seeSpy.router,
+      });
       const seeOut = await seeExtractor.extract({
         item_id: 'msg-meta-rich-100',
         file_path: imgPath,
@@ -369,6 +382,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
         });
         const audio = createExtractRunner({
           models: audioSpy.router,
+          scratchRoot: join(dir, 'extract-scratch'),
           limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
           onProgress: (p) => progressEvents.push(p),
         });
@@ -402,6 +416,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
         const seeSpy = makeInspectingRouter({ onRun: async () => ({ text: `${token}-see` }) });
         const seeOut = await createExtractRunner({
           limits: DEFAULT_LIMITS,
+          scratchRoot: join(dir, 'extract-scratch'),
           models: seeSpy.router,
         }).extract({
           item_id: 'b4-see',
@@ -444,6 +459,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       });
       const audioRes = await createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         models: audioSpy.router,
       }).extract({
         item_id: 'b5-audio',
@@ -463,6 +479,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       });
       const seeRes = await createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         models: seeSpy.router,
       }).extract({
         item_id: 'b5-see',
@@ -476,6 +493,7 @@ describe('P9 pre-screen media exception — five must-hold bounds (L9)', () => {
       const txtSt = await stat(txtPath);
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'good-text',

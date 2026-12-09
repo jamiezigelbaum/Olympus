@@ -2,7 +2,16 @@
 // and Wall 3 tested export list constant.
 
 import { spawnSync } from 'node:child_process';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as extract from '@olympus/extract';
@@ -17,6 +26,7 @@ import {
   DARWIN_RUNTIME_READS,
   LINUX_RUNTIME_READS,
 } from '../src/sandbox.ts';
+import { SCRATCH_OWNED_DIR, SCRATCH_TAG_CONTENT, SCRATCH_TAG_FILE } from '../src/scratch.ts';
 import { mediaExtractor, readMedia, recordingRouter } from './fixtures/decoded-media.ts';
 import { canary, taggedPng } from './fixtures/media-boundary.ts';
 
@@ -176,6 +186,7 @@ test('wall 1 child view, macOS profile, and Linux bwrap command obey the from-no
       expect(profile).not.toContain(forbidden);
     }
     expect(DARWIN_RUNTIME_READS.every((r) => r.reason.length > 0)).toBe(true);
+    expect(DARWIN_RUNTIME_READS.some((r) => r.path === '/dev/fd')).toBe(false);
 
     const linuxView = buildChildView('linux', '/usr/bin/ffmpeg', {
       inputPath: input,
@@ -183,7 +194,7 @@ test('wall 1 child view, macOS profile, and Linux bwrap command obey the from-no
     });
     expect(LINUX_RUNTIME_READS.every((r) => r.reason.length > 0)).toBe(true);
     expect(LINUX_RUNTIME_READS.some((r) => r.path === '/opt')).toBe(false);
-    const bwrap = buildBwrapCommand(linuxView, ['-version']);
+    const bwrap = buildBwrapCommand(linuxView, ['-version'], '/usr/bin/bwrap');
     expect(bwrap.args).toContain('--unshare-all');
     expect(bwrap.args).toContain('--tmpfs');
     expect(bwrap.args).toContain('--clearenv');
@@ -208,6 +219,7 @@ test('wall 1 refuses a reader module whose Bun.build produces more than one outp
     await writeFile(input, 'hello');
     const runner = extract.createExtractRunner({
       limits: DEFAULT_LIMITS,
+      scratchRoot: join(dir, 'extract-scratch'),
       readers: [{ name: 'multi-out', supportedMimeTypes: ['text/plain'], modulePath: mod }],
     });
     const res = await runner.extract({
@@ -217,5 +229,109 @@ test('wall 1 refuses a reader module whose Bun.build produces more than one outp
       size_bytes: 5,
     });
     expect(res).toEqual({ status: 'failed', error: 'child_failed', retryable: false });
+  });
+});
+
+test('third step refuses untagged scratch directory and unexpected entries without deleting anything', async () => {
+  await withTempDir('l9-scratch-tag-', async (work) => {
+    const scratchRoot = join(work, 'extract-scratch');
+    const owned = join(scratchRoot, SCRATCH_OWNED_DIR);
+    await mkdir(owned, { recursive: true });
+    const precious = join(owned, 'keep-me.txt');
+    await writeFile(precious, 'do-not-delete', 'utf8');
+
+    expect(() => extract.createExtractRunner({ limits: DEFAULT_LIMITS, scratchRoot })).toThrow(
+      /untagged|CACHEDIR\.TAG/i,
+    );
+    expect(await readFile(precious, 'utf8')).toBe('do-not-delete');
+
+    // Adding our tag beside an unexpected entry must still refuse without removing anything.
+    await writeFile(join(owned, SCRATCH_TAG_FILE), SCRATCH_TAG_CONTENT, 'utf8');
+    const leftover = join(owned, 'run-00000000-0000-0000-0000-000000000000');
+    await mkdir(leftover);
+    await writeFile(join(leftover, 'tmp.bin'), 'leftover', 'utf8');
+    expect(() => extract.createExtractRunner({ limits: DEFAULT_LIMITS, scratchRoot })).toThrow(
+      /unexpected/i,
+    );
+    expect(await readFile(precious, 'utf8')).toBe('do-not-delete');
+    expect(await readFile(join(leftover, 'tmp.bin'), 'utf8')).toBe('leftover');
+
+    // Removing the unexpected entry lets startup clean only the generated leftover leaf.
+    await unlink(precious);
+    extract.createExtractRunner({ limits: DEFAULT_LIMITS, scratchRoot });
+    expect(await readdir(owned)).toEqual([SCRATCH_TAG_FILE]);
+  });
+});
+
+test('third step resolves ffmpeg and bwrap once from handed-in searchPath and reports them in doctor', async () => {
+  await withTempDir('l9-tool-search-', async (work) => {
+    const binDir = join(work, 'bin');
+    const realDir = join(work, 'real-bin');
+    const scratchRoot = join(work, 'extract-scratch');
+    await mkdir(binDir);
+    await mkdir(realDir);
+    const realFfmpeg = join(realDir, 'real-ffmpeg');
+    const realBwrap = join(realDir, 'real-bwrap');
+    await writeFile(realFfmpeg, '#!/bin/sh\nexit 0\n', 'utf8');
+    await writeFile(realBwrap, '#!/bin/sh\nexit 0\n', 'utf8');
+    await chmod(realFfmpeg, 0o755);
+    await chmod(realBwrap, 0o755);
+    await symlink(realFfmpeg, join(binDir, 'ffmpeg'));
+    await symlink(realBwrap, join(binDir, 'bwrap'));
+
+    const runner = extract.createExtractRunner({
+      limits: DEFAULT_LIMITS,
+      scratchRoot,
+      searchPath: [binDir],
+    });
+    // Removing symlinks after creation proves paths were resolved once to real absolute paths.
+    await unlink(join(binDir, 'ffmpeg'));
+    await unlink(join(binDir, 'bwrap'));
+
+    const report = runner.doctor();
+    expect(report.ffmpegPath).toBe(await realpath(realFfmpeg));
+    expect(report.bwrapPath).toBe(await realpath(realBwrap));
+    expect(report.checks.find((c) => c.name === 'extract.ffmpeg')?.status).toBe('ok');
+    expect(report.checks.find((c) => c.name === 'extract.ffmpeg')?.message).toBe(
+      await realpath(realFfmpeg),
+    );
+    expect(report.checks.find((c) => c.name === 'extract.bwrap')?.message).toBe(
+      await realpath(realBwrap),
+    );
+    expect(report.checks.find((c) => c.name === 'extract.scratch')?.message).toBe(
+      report.scratchDir,
+    );
+
+    const emptySearchRunner = extract.createExtractRunner({
+      limits: DEFAULT_LIMITS,
+      scratchRoot,
+      searchPath: [],
+    });
+    const emptyReport = emptySearchRunner.doctor();
+    expect(emptyReport.ffmpegPath).toBeNull();
+    expect(emptyReport.bwrapPath).toBeNull();
+    expect(emptyReport.checks.find((c) => c.name === 'extract.ffmpeg')?.status).toBe('fail');
+
+    expect(() =>
+      extract.createExtractRunner({
+        limits: DEFAULT_LIMITS,
+        scratchRoot,
+        searchPath: ['relative/bin'],
+      }),
+    ).toThrow(/absolute/i);
+    expect(() =>
+      extract.createExtractRunner({
+        limits: DEFAULT_LIMITS,
+        scratchRoot,
+        ffmpegCommand: './ffmpeg',
+      }),
+    ).toThrow(/absolute/i);
+    expect(() =>
+      runner.register({
+        name: 'rel',
+        supportedMimeTypes: ['text/plain'],
+        modulePath: 'relative/reader.ts',
+      }),
+    ).toThrow(/absolute/i);
   });
 });

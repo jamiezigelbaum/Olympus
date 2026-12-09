@@ -221,7 +221,12 @@ async function observe(
         await writeFile(audioPath, wav);
         size = wav.length;
       }
-      const extractor = createExtractRunner({ models, allowedRoot, limits: DEFAULT_LIMITS });
+      const extractor = createExtractRunner({
+        models,
+        allowedRoot,
+        scratchRoot: join(dir, 'extract-scratch'),
+        limits: DEFAULT_LIMITS,
+      });
       const extraction = await extractor.extract({
         item_id: itemId,
         file_path: targetPath,
@@ -241,6 +246,7 @@ async function observe(
       const extractor = createExtractRunner({
         models,
         allowedRoot,
+        scratchRoot: join(dir, 'extract-scratch'),
         limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
       });
       const extraction = await extractor.extract({
@@ -263,7 +269,12 @@ async function observe(
         await writeFile(imagePath, png);
         size = png.length;
       }
-      const extractor = createExtractRunner({ models, allowedRoot, limits: DEFAULT_LIMITS });
+      const extractor = createExtractRunner({
+        models,
+        allowedRoot,
+        scratchRoot: join(dir, 'extract-scratch'),
+        limits: DEFAULT_LIMITS,
+      });
       const extraction = await extractor.extract({
         item_id: itemId,
         file_path: isPdf ? pdfPath : imagePath,

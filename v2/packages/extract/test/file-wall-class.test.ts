@@ -65,11 +65,13 @@ function ancestorFolders(start: string, top: string): string[] {
 
 async function observeProbe(
   root: string,
+  scratchRoot: string,
   path: string,
   paths: Record<string, string>,
 ): Promise<ProbeReport> {
   const runner = createExtractRunner({
     allowedRoot: root,
+    scratchRoot,
     readers: [probeReader],
     limits: DEFAULT_LIMITS,
   });
@@ -111,7 +113,7 @@ test('wall 1 denies access to canaries beside the input and throughout the check
           paths[folder] = canaryPath;
         }
 
-        const report = await observeProbe(root, input, paths);
+        const report = await observeProbe(root, join(data, 'extract-scratch'), input, paths);
         expect(report.writable).toEqual(['scratch']);
         expect(report.readable).toEqual(['input']);
       } finally {
@@ -129,7 +131,12 @@ test('wall 1 starts the reader with a fixed environment', async () => {
   process.env[environmentMarker] = 'synthetic test marker';
   try {
     await withTempDir('l9-environment-', async (root) => {
-      const report = await observeProbe(root, join(root, 'permissions.json'), {});
+      const report = await observeProbe(
+        root,
+        join(root, 'extract-scratch'),
+        join(root, 'permissions.json'),
+        {},
+      );
       expect(report.envNames.includes(environmentMarker)).toBe(false);
       expect(report.envNames).toEqual(['HOME', 'LC_ALL', 'TMPDIR']);
       expect(report.homeInScratch).toBe(true);
@@ -150,6 +157,7 @@ test('wall 1 every registered reader refuses links to files outside the allowed 
       const { models, calls } = recordingRouter();
       const runner = createExtractRunner({
         allowedRoot: root,
+        scratchRoot: join(work, 'extract-scratch'),
         readers: [probeReader],
         limits: DEFAULT_LIMITS,
       });

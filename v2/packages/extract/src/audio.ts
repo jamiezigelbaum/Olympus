@@ -348,7 +348,7 @@ export async function prepareAudioInSandbox(
     let pcmPath = samplesPath;
     if (rawPcm) {
       pcmPath = join(opts.scratchDir, `chunk-${plan.index}.s16le`);
-      await writeFile(pcmPath, rawPcm.subarray(plan.startByte, plan.endByte));
+      await writeFile(pcmPath, rawPcm.subarray(plan.startByte, plan.endByte), { flag: 'wx' });
     }
     const wavPath = join(opts.scratchDir, `chunk-${plan.index}.wav`);
     const encArgs = [

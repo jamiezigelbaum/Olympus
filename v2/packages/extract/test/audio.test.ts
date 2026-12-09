@@ -17,7 +17,16 @@ import { runExtractorConformance } from '@olympus/memory-core/conformance/extrac
 import { makeSpeechWav } from '../../../proving-ground/archive/formats.ts';
 import { generateArchive } from '../../../proving-ground/archive/generate.ts';
 import { PLANTED_FACTS } from '../../../proving-ground/archive/world.ts';
-import { beforeAll, describe, expect, test, withTempDir } from '../../../testkit.ts';
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  makeTempDir,
+  test,
+  withTempDir,
+} from '../../../testkit.ts';
+import type { TempDirHandle } from '../../../testkit.ts';
 import { makeWav } from './fixtures/media-boundary.ts';
 
 interface TestWavInfo {
@@ -128,18 +137,25 @@ function boundaryPeakAmplitude(
   return peak;
 }
 
-runExtractorConformance(
-  ({ limits }) => ({
+const audioConfDirs: TempDirHandle[] = [];
+afterAll(async () => {
+  await Promise.all(audioConfDirs.map((h) => h.cleanup()));
+});
+
+runExtractorConformance(async ({ limits }) => {
+  const scratch = await makeTempDir('olympus-l9-aconf-');
+  audioConfDirs.push(scratch);
+  return {
     extractor: createExtractRunner({
       limits,
+      scratchRoot: join(scratch.dir, 'extract-scratch'),
       models: makeStubRouter(() => 'Sample conformance transcript.'),
     }),
     sampleFilename: 'sample.wav',
     sampleMimeType: 'audio/wav',
     sampleContent: makeWav(4000, 440),
-  }),
-  'AudioExtractor',
-);
+  };
+}, 'AudioExtractor');
 
 describe('AudioExtractor proofs (L9)', () => {
   // Warm LH's in-memory speechCache in separate hooks so each macOS `say` call stays well under 5s.
@@ -172,6 +188,7 @@ describe('AudioExtractor proofs (L9)', () => {
       let currentExpected = '';
       const extractor = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         models: makeStubRouter(async (input) => {
           seenCalls.push(input);
           const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
@@ -227,6 +244,7 @@ describe('AudioExtractor proofs (L9)', () => {
       let inspectedBits = 0;
       const extractor = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         models: makeStubRouter(async (input) => {
           const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
           expect(info).not.toBeNull();
@@ -278,6 +296,7 @@ describe('AudioExtractor proofs (L9)', () => {
       const progressEvents: AudioProgress[] = [];
       const extractor = createExtractRunner({
         limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 5 },
+        scratchRoot: join(dir, 'extract-scratch'),
         onProgress: (p) => progressEvents.push(p),
         models: makeStubRouter(async (input, idx) => {
           const bytes = new Uint8Array(await readFile(input.audio_path));
@@ -340,6 +359,7 @@ describe('AudioExtractor proofs (L9)', () => {
       const progressEvents: AudioProgress[] = [];
       const fullExtractor = createExtractRunner({
         limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 3 },
+        scratchRoot: join(dir, 'extract-scratch'),
         onProgress: (p) => progressEvents.push(p),
         models: makeStubRouter(async (input, idx) => {
           const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
@@ -382,6 +402,7 @@ describe('AudioExtractor proofs (L9)', () => {
       const partialProgress: number[] = [];
       const partialExtractor = createExtractRunner({
         limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 3 },
+        scratchRoot: join(dir, 'extract-scratch'),
         onProgress: (p) => partialProgress.push(p.completedChunks),
         models: makeStubRouter((_input, idx) => {
           if (idx === 2) throw new Error('transcribe service interrupted');
@@ -413,6 +434,7 @@ describe('AudioExtractor proofs (L9)', () => {
 
       const extractor = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         models: makeStubRouter(async (input) => {
           const info = inspectCanonicalWav(new Uint8Array(await readFile(input.audio_path)));
           expect(info?.sampleRate).toBe(16000);
@@ -452,6 +474,7 @@ describe('AudioExtractor proofs (L9)', () => {
       let called = 0;
       const extractor = createExtractRunner({
         limits: { ...DEFAULT_LIMITS, EXTRACT_MAX_FILE_BYTES: 1024 },
+        scratchRoot: join(dir, 'extract-scratch'),
         models: makeStubRouter(() => {
           called += 1;
           return 'never';
@@ -484,6 +507,7 @@ describe('AudioExtractor proofs (L9)', () => {
       await writeFile(validWavPath, validWav);
       const noSandboxAudio = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         sandbox: () => ({ ok: false, reason: 'sandbox unavailable for test' }),
         models: makeStubRouter(() => {
           called += 1;

@@ -2,6 +2,8 @@
 
 export { createExtractRunner, runReaderChildIfMain } from './runner.ts';
 export type {
+  ExtractDoctorCheck,
+  ExtractDoctorReport,
   ExtractLimits,
   ExtractRunner,
   ExtractRunnerOptions,
@@ -18,6 +20,7 @@ export type {
   SandboxCommand,
   SandboxFileScope,
   SandboxProbe,
+  SandboxProbeContext,
   SandboxReadEntry,
   SandboxResolution,
   SandboxServiceEntry,

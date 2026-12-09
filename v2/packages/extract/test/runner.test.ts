@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { createExtractRunner } from '@olympus/extract';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { runExtractorConformance } from '@olympus/memory-core/conformance/extractor';
-import { describe, expect, test, withTempDir } from '../../../testkit.ts';
+import { afterAll, describe, expect, makeTempDir, test, withTempDir } from '../../../testkit.ts';
+import type { TempDirHandle } from '../../../testkit.ts';
 import { buildBwrapCommand, buildChildView, resolveFileSandbox } from '../src/sandbox.ts';
 
 const FIXTURES_MODULE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'readers.ts');
@@ -18,10 +19,18 @@ const PROGRESS_MODULE = join(
   'progress-reader.mjs',
 );
 
-runExtractorConformance(
-  ({ limits }) => ({
+const conformanceDirs: TempDirHandle[] = [];
+afterAll(async () => {
+  await Promise.all(conformanceDirs.map((h) => h.cleanup()));
+});
+
+runExtractorConformance(async ({ limits }) => {
+  const scratch = await makeTempDir('olympus-l9-conf-');
+  conformanceDirs.push(scratch);
+  return {
     extractor: createExtractRunner({
       limits,
+      scratchRoot: join(scratch.dir, 'extract-scratch'),
       readers: [
         {
           name: 'good-text',
@@ -34,9 +43,8 @@ runExtractorConformance(
     sampleFilename: 'hello.txt',
     sampleMimeType: 'text/plain',
     sampleContent: 'Hello from sandboxed conformance child.',
-  }),
-  'ExtractRunner',
-);
+  };
+}, 'ExtractRunner');
 
 describe('ExtractRunner proofs (L9)', () => {
   test('good file extracts inside no-network child and routes by MIME type', async () => {
@@ -46,6 +54,7 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, content, 'utf8');
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'good-text',
@@ -89,6 +98,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const expected = 'Real framed reply payload.';
       await writeFile(filePath, expected, 'utf8');
       const runner = createExtractRunner({
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'noisy-text',
@@ -120,6 +130,7 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, 'first line\nsecond unreadable line', 'utf8');
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'partial-reader',
@@ -149,6 +160,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const filePath = join(dir, 'hang.txt');
       await writeFile(filePath, 'trigger hang', 'utf8');
       const runner = createExtractRunner({
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'hang-reader',
@@ -178,6 +190,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const filePath = join(dir, 'prog.txt');
       await writeFile(filePath, '10,300', 'utf8');
       const runner = createExtractRunner({
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'prog-reader',
@@ -207,6 +220,7 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, 'payload', 'utf8');
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'thrower',
@@ -282,6 +296,7 @@ describe('ExtractRunner proofs (L9)', () => {
         await writeFile(filePath, body, 'utf8');
         const runner = createExtractRunner({
           limits: DEFAULT_LIMITS,
+          scratchRoot: join(dir, 'extract-scratch'),
           readers: [
             {
               name: 'net-reader',
@@ -314,6 +329,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const data = 'a'.repeat(256);
       await writeFile(filePath, data, 'utf8');
       const runner = createExtractRunner({
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'good',
@@ -364,6 +380,7 @@ describe('ExtractRunner proofs (L9)', () => {
         const runner = createExtractRunner({
           limits: DEFAULT_LIMITS,
           allowedRoot: root,
+          scratchRoot: join(dir, 'extract-scratch'),
           readers: [
             {
               name: 'good',
@@ -410,7 +427,7 @@ describe('ExtractRunner proofs (L9)', () => {
         inputPath: filePath,
         scratchDir: dir,
       });
-      const bwrapCmd = buildBwrapCommand(view, ['-version']);
+      const bwrapCmd = buildBwrapCommand(view, ['-version'], '/usr/bin/bwrap');
       expect(bwrapCmd.backend).toBe('linux-bwrap');
       expect(bwrapCmd.args).toContain('--unshare-all');
       expect(bwrapCmd.args).toContain('--tmpfs');
@@ -420,6 +437,7 @@ describe('ExtractRunner proofs (L9)', () => {
 
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'good',
@@ -450,6 +468,7 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, 'a', 'utf8');
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
+        scratchRoot: join(dir, 'extract-scratch'),
         readers: [
           {
             name: 'hang',

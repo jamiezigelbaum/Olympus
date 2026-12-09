@@ -79,6 +79,12 @@ export async function resolveAllowedFile(
   if (typeof filePath !== 'string' || filePath.length === 0) {
     throw new ExtractBoundaryError('file_not_found');
   }
+  if (!isAbsolute(filePath)) {
+    throw new ExtractBoundaryError('path_outside_root');
+  }
+  if (allowedRoot !== undefined && (typeof allowedRoot !== 'string' || !isAbsolute(allowedRoot))) {
+    throw new ExtractBoundaryError('path_outside_root');
+  }
   let realTarget: string;
   try {
     realTarget = await realpath(filePath);

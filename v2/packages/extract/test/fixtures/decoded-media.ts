@@ -1,5 +1,5 @@
 import { readFile, stat } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import * as extract from '@olympus/extract';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
@@ -59,6 +59,7 @@ export function mediaExtractor(
   return extract.createExtractRunner({
     name: 'registered-media',
     allowedRoot,
+    scratchRoot: join(allowedRoot, '.extract-scratch'),
     limits,
     models,
   });

@@ -1,19 +1,10 @@
-// Wall 1 file-and-network sandbox: one child view list, platform command builders, scratch lifecycle,
-// and the single child-spawn site for real extraction work.
+// Wall 1 file-and-network sandbox: one child view list, platform command builders,
+// search-path executable resolution, and the single child-spawn site for real extraction work.
 
 import { spawn, spawnSync } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { accessSync, constants, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import { assertAbsolutePath, withProbeScratchDir } from './scratch.ts';
 
 export type SandboxBackend = 'darwin-sandbox-exec' | 'linux-bwrap' | 'custom';
 
@@ -50,6 +41,11 @@ export interface SandboxCommand {
   readonly backend: SandboxBackend;
 }
 
+export interface SandboxProbeContext {
+  readonly taggedScratchDir: string;
+  readonly bwrapBin: string | null;
+}
+
 type SandboxWrapper = (view: SandboxChildView, args: readonly string[]) => SandboxCommand;
 
 export type SandboxResolution =
@@ -61,7 +57,10 @@ export type SandboxResolution =
     }
   | { readonly ok: false; readonly reason: string };
 
-export type SandboxProbe = (platform: NodeJS.Platform) => SandboxResolution;
+export type SandboxProbe = (
+  platform: NodeJS.Platform,
+  ctx?: SandboxProbeContext,
+) => SandboxResolution;
 
 export interface SandboxedChildOptions {
   readonly sandbox: SandboxResolution;
@@ -93,10 +92,9 @@ const rt = (path: string, kind: 'file' | 'tree', reason: string): SandboxReadEnt
 });
 
 // Empirically verified on macOS (xanthos): start with only the executable and add a row only when
-// starting Bun or ffmpeg fails without it. No user-data or service-data trees.
+// starting Bun or ffmpeg fails without it. No user-data or service-data trees; no /dev/fd grant.
 export const DARWIN_RUNTIME_READS: readonly SandboxReadEntry[] = [
   rt('/', 'file', 'dyld and Bun abort with SIGABRT on startup without opening root directory'),
-  rt('/dev/fd', 'tree', 'process own open-descriptor listing fails with EPERM without /dev/fd'),
   rt('/opt/homebrew/Cellar', 'tree', 'Homebrew ffmpeg aborts (dyld libavdevice) without Cellar'),
 ];
 
@@ -115,6 +113,17 @@ export const LINUX_RUNTIME_READS: readonly SandboxReadEntry[] = [
   rt('/sys/devices/system/cpu', 'tree', 'read-only kernel CPU topology for runtime thread pool'),
 ];
 
+// Standard OS binary directories used only when a caller omits searchPath (never reads PATH env).
+const DARWIN_DEFAULT_SEARCH_PATH: readonly string[] = [
+  '/opt/homebrew/bin',
+  '/usr/local/bin',
+  '/usr/bin',
+  '/bin',
+];
+const LINUX_DEFAULT_SEARCH_PATH: readonly string[] = ['/usr/local/bin', '/usr/bin', '/bin'];
+
+const PROBE_DIR_MODE = 0o700; // number-ok: POSIX owner-only probe directory mode
+
 const BWRAP_BASE =
   '--unshare-all --die-with-parent --new-session --tmpfs / --dev /dev --proc /proc --clearenv'.split(
     ' ',
@@ -130,7 +139,6 @@ const PROBE_SCRIPT = [
 ].join('\n');
 
 interface BunRuntimeApi {
-  which(cmd: string): string | null;
   build(opts: { entrypoints: string[]; target: 'bun' }): Promise<{
     readonly success: boolean;
     readonly outputs: readonly { arrayBuffer(): Promise<ArrayBuffer> }[];
@@ -143,12 +151,52 @@ export function getBunRuntime(): BunRuntimeApi {
   return bun;
 }
 
+export function defaultToolSearchPath(platform: NodeJS.Platform): readonly string[] {
+  if (platform === 'darwin') return DARWIN_DEFAULT_SEARCH_PATH;
+  if (platform === 'linux') return LINUX_DEFAULT_SEARCH_PATH;
+  return [];
+}
+
 export function safeRealpath(target: string): string {
+  assertAbsolutePath(target, 'path');
   try {
     return realpathSync(target);
   } catch {
     return resolve(target);
   }
+}
+
+function isExecutableFile(target: string): boolean {
+  try {
+    accessSync(target, constants.X_OK);
+    return statSync(target).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Resolves an absolute executable path once to its real canonical path, or null. */
+export function resolveAbsoluteExecutable(target: string): string | null {
+  if (!target || !isAbsolute(target)) return null;
+  return isExecutableFile(target) ? realpathSync(target) : null;
+}
+
+/**
+ * Resolves a bare tool name (from a caller-provided searchPath) or an absolute executable path
+ * to its real canonical absolute path. Never reads process.env.PATH; refuses relative paths.
+ */
+export function resolveToolPath(command: string, searchPath: readonly string[]): string | null {
+  if (!command) return null;
+  if (command.includes('/') || command.includes(sep)) {
+    assertAbsolutePath(command, 'executable');
+    return resolveAbsoluteExecutable(command);
+  }
+  for (const dir of searchPath) {
+    assertAbsolutePath(dir, 'searchPath entry');
+    const candidate = join(dir, command);
+    if (isExecutableFile(candidate)) return realpathSync(candidate);
+  }
+  return null;
 }
 
 function escapeSeatbeltPath(target: string): string {
@@ -158,27 +206,6 @@ function escapeSeatbeltPath(target: string): string {
 
 const DARWIN_BASE =
   '(version 1)\n(deny default)\n(allow signal (target self))\n(allow sysctl-read)\n(allow file-read-metadata)';
-
-/** Resolves an executable name or absolute path once to its real absolute path, or null. */
-export function resolveExecutablePath(command: string): string | null {
-  if (!command) return null;
-  const found = isAbsolute(command)
-    ? existsSync(command) && statSync(command).isFile()
-      ? command
-      : null
-    : getBunRuntime().which(command);
-  return found ? safeRealpath(found) : null;
-}
-
-/** Creates an empty scratch directory, passes its canonical path to fn, and always removes it. */
-export async function withScratchDir<T>(fn: (scratchDir: string) => Promise<T>): Promise<T> {
-  const real = await realpath(await mkdtemp(join(tmpdir(), 'olympus-extract-')));
-  try {
-    return await fn(real);
-  } finally {
-    await rm(real, { recursive: true, force: true }).catch(() => {});
-  }
-}
 
 export async function readStdinJson<T>(): Promise<T> {
   const chunks: Buffer[] = [];
@@ -200,7 +227,9 @@ export function buildChildView(
   programPath: string,
   scope: SandboxFileScope,
 ): SandboxChildView {
-  if (!isAbsolute(programPath)) throw new Error('Child program path must be absolute');
+  assertAbsolutePath(programPath, 'Child program path');
+  assertAbsolutePath(scope.scratchDir, 'Child scratch path');
+  if (scope.inputPath !== undefined) assertAbsolutePath(scope.inputPath, 'Child input path');
   const realProgram = safeRealpath(programPath);
   const scratchDir = safeRealpath(scope.scratchDir);
   const runtimeTable =
@@ -251,8 +280,9 @@ export function buildDarwinProfile(view: SandboxChildView): string {
 export function buildBwrapCommand(
   view: SandboxChildView,
   args: readonly string[],
-  bwrapBin = '/usr/bin/bwrap',
+  bwrapBin: string,
 ): SandboxCommand {
+  assertAbsolutePath(bwrapBin, 'bwrap path');
   const bwrapArgs = [...BWRAP_BASE];
   for (const [k, v] of Object.entries(view.env)) bwrapArgs.push('--setenv', k, v);
   bwrapArgs.push('--chdir', view.scratchDir);
@@ -275,27 +305,29 @@ function probeFail(res: ReturnType<typeof spawnSync>): { ok: false; reason: stri
 }
 
 // Liveness check that the platform sandbox is alive and denies both a sibling and a second fresh
-// folder away from the input. Uses the same buildChildView list; the guarantee is the command built
-// from that list and the Wall 1 class test.
+// folder away from the input, using a generated leaf inside the runner's tagged scratch directory.
 function probeFileConfinement(
   platform: NodeJS.Platform,
   wrap: SandboxWrapper,
+  taggedScratchDir: string,
 ): { ok: true } | { ok: false; reason: string } {
-  const runtimeBin = resolveExecutablePath(process.execPath);
+  const runtimeBin = resolveAbsoluteExecutable(process.execPath);
   if (!runtimeBin) return { ok: false, reason: 'runtime executable path could not be resolved' };
-  const dir = safeRealpath(mkdtempSync(join(tmpdir(), 'olympus-sb-probe-')));
-  const awayDir = safeRealpath(mkdtempSync(join(tmpdir(), 'olympus-sb-away-')));
-  try {
-    const inputPath = join(dir, 'in.txt');
-    const siblingPath = join(dir, 'sib.txt');
+  return withProbeScratchDir(taggedScratchDir, (leaf) => {
+    const inputDir = join(leaf, 'in');
+    const awayDir = join(leaf, 'away');
+    const scratchDir = join(leaf, 'run');
+    mkdirSync(inputDir, { mode: PROBE_DIR_MODE });
+    mkdirSync(awayDir, { mode: PROBE_DIR_MODE });
+    mkdirSync(scratchDir, { mode: PROBE_DIR_MODE });
+    const inputPath = join(inputDir, 'in.txt');
+    const siblingPath = join(inputDir, 'sib.txt');
     const awayPath = join(awayDir, 'away.txt');
-    const scratchDir = join(dir, 'scratch');
-    mkdirSync(scratchDir);
     const probeScript = join(scratchDir, 'probe.js');
-    writeFileSync(inputPath, 'ok', 'utf8');
-    writeFileSync(siblingPath, 's', 'utf8');
-    writeFileSync(awayPath, 'a', 'utf8');
-    writeFileSync(probeScript, PROBE_SCRIPT, 'utf8');
+    writeFileSync(inputPath, 'ok', { encoding: 'utf8', flag: 'wx' });
+    writeFileSync(siblingPath, 's', { encoding: 'utf8', flag: 'wx' });
+    writeFileSync(awayPath, 'a', { encoding: 'utf8', flag: 'wx' });
+    writeFileSync(probeScript, PROBE_SCRIPT, { encoding: 'utf8', flag: 'wx' });
     const view = buildChildView(platform, runtimeBin, { inputPath, scratchDir });
     const wrapped = wrap(view, [probeScript, inputPath, siblingPath, awayPath]);
     const res = spawnSync(wrapped.command, [...wrapped.args], {
@@ -304,33 +336,54 @@ function probeFileConfinement(
       env: { ...wrapped.env },
     });
     return !res.error && res.status === 0 ? { ok: true } : probeFail(res);
+  });
+}
+
+let activeProbeContext: SandboxProbeContext | null = null;
+
+/** Scopes probe context for a synchronous sandbox-probe invocation (supports 1-arg custom probes). */
+export function withActiveProbeContext<T>(ctx: SandboxProbeContext, fn: () => T): T {
+  const prev = activeProbeContext;
+  activeProbeContext = ctx;
+  try {
+    return fn();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(awayDir, { recursive: true, force: true });
+    activeProbeContext = prev;
   }
 }
 
 export function resolveFileSandbox(
   platform: NodeJS.Platform = process.platform,
+  ctx?: SandboxProbeContext,
 ): SandboxResolution {
+  const effective = ctx ?? activeProbeContext;
   if (platform === 'darwin') {
+    if (!effective?.taggedScratchDir) {
+      return {
+        ok: false,
+        reason: 'macOS file-and-network sandbox unavailable: tagged scratch directory required',
+      };
+    }
     const wrap: SandboxWrapper = (view, args) => ({
       command: '/usr/bin/sandbox-exec',
       args: ['-p', buildDarwinProfile(view), view.programPath, ...args],
       env: view.env,
       backend: 'darwin-sandbox-exec',
     });
-    const check = probeFileConfinement('darwin', wrap);
+    const check = probeFileConfinement('darwin', wrap, effective.taggedScratchDir);
     return check.ok
       ? { ok: true, backend: 'darwin-sandbox-exec', platform: 'darwin', wrap }
       : { ok: false, reason: `macOS file-and-network sandbox unavailable: ${check.reason}` };
   }
   if (platform === 'linux') {
-    const bwrapBin = resolveExecutablePath('bwrap');
     const failPrefix = 'Linux file-and-network sandbox unavailable (install bubblewrap)';
+    const bwrapBin = effective?.bwrapBin ?? null;
     if (!bwrapBin) return { ok: false, reason: `${failPrefix}: bwrap not found` };
+    if (!effective?.taggedScratchDir) {
+      return { ok: false, reason: `${failPrefix}: tagged scratch directory required` };
+    }
     const wrap: SandboxWrapper = (view, args) => buildBwrapCommand(view, args, bwrapBin);
-    const check = probeFileConfinement('linux', wrap);
+    const check = probeFileConfinement('linux', wrap, effective.taggedScratchDir);
     return check.ok
       ? { ok: true, backend: 'linux-bwrap', platform: 'linux', wrap }
       : { ok: false, reason: `${failPrefix}: ${check.reason}` };

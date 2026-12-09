@@ -22,6 +22,7 @@ test('Audio cuts within silence that began before the current chunk', async () =
     await writeFile(path, voice);
     const progress: AudioProgress[] = [];
     const extractor = createExtractRunner({
+      scratchRoot: join(dir, 'extract-scratch'),
       limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
       models: {
         async run<J extends ModelJob>(job: J): Promise<ModelRunResult<J>> {
