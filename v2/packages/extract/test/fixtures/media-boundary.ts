@@ -4,6 +4,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { createExtractRunner } from '@olympus/extract';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import type {
+  ExtractResult,
   ModelCallOptions,
   ModelJob,
   ModelJobInputMap,
@@ -13,7 +14,6 @@ import type {
   TranscribeJobInput,
 } from '@olympus/memory-core';
 import { makeMultiPagePdf } from '../../../../proving-ground/archive/formats.ts';
-import { toRecordExtractResultInput } from '../../src/boundary.ts';
 
 export const canary = {
   text: 'l9_selectable_text_canary',
@@ -168,7 +168,7 @@ interface RecordedCall {
 
 export interface BoundaryObservation {
   readonly calls: RecordedCall[];
-  readonly result: unknown;
+  readonly result: ExtractResult | { readonly rejected: true; readonly details: unknown };
 }
 
 async function observe(
@@ -213,7 +213,7 @@ async function observe(
   const audioPath = join(allowedRoot, canary.file + '.wav');
   const pdfPath = join(allowedRoot, canary.file + '.pdf');
   const itemId = 'l9-synthetic-item';
-  let result: unknown;
+  let result: BoundaryObservation['result'];
   try {
     if (scenario === 'missing-audio' || scenario === 'raw-audio') {
       const targetPath =
@@ -231,14 +231,13 @@ async function observe(
         searchPath,
         limits: DEFAULT_LIMITS,
       });
-      const extraction = await extractor.extract({
+      result = await extractor.extract({
         item_id: itemId,
         file_path: targetPath,
         filename: basename(targetPath),
         mime_type: 'audio/wav',
         size_bytes: size,
       });
-      result = { extraction, receipt: toRecordExtractResultInput(itemId, extraction) };
     } else if (
       scenario === 'audio' ||
       scenario === 'first-audio-error' ||
@@ -254,14 +253,13 @@ async function observe(
         searchPath,
         limits: { ...DEFAULT_LIMITS, AUDIO_CHUNK_MAX_SECONDS: 1 },
       });
-      const extraction = await extractor.extract({
+      result = await extractor.extract({
         item_id: itemId,
         file_path: audioPath,
         filename: basename(audioPath),
         mime_type: 'audio/wav',
         size_bytes: wav.length,
       });
-      result = { extraction, receipt: toRecordExtractResultInput(itemId, extraction) };
     } else {
       const isPdf = scenario === 'pdf';
       let size = 0;
@@ -281,14 +279,13 @@ async function observe(
         searchPath,
         limits: DEFAULT_LIMITS,
       });
-      const extraction = await extractor.extract({
+      result = await extractor.extract({
         item_id: itemId,
         file_path: isPdf ? pdfPath : imagePath,
         filename: basename(isPdf ? pdfPath : imagePath),
         mime_type: isPdf ? 'application/pdf' : 'image/png',
         size_bytes: size,
       });
-      result = { extraction, receipt: toRecordExtractResultInput(itemId, extraction) };
     }
   } catch (error) {
     result = {
