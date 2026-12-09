@@ -13,6 +13,7 @@ import {
   source,
   withStore,
 } from '../queue/fixture.ts';
+import { batchPairs, observeBatchPair } from './batch-pair-fixture.ts';
 import { token } from './push-fixture.ts';
 
 const payloadMethods = new Set<keyof Store>([
@@ -151,6 +152,21 @@ test('(f) replay after an interruption at any write converges and advances the c
         expect(result.snapshot).toEqual(control.snapshot);
       }
     }
+  }
+  expect(failures).toEqual([]);
+});
+
+test('(f) pushed batches preserve the item union and count each newly stored item once', async () => {
+  const failures: string[] = [];
+  for (const { label, batches } of batchPairs()) {
+    await withStore(async (store) => {
+      const { id } = await addAccount(store);
+      const { ingest } = createIngestHandler({ store, limits });
+      const { differences } = await observeBatchPair(store, batches, (batch) =>
+        ingest({ account_id: id, source, part }, batch, token),
+      );
+      failures.push(...differences.map((difference) => `${label}, ${difference}`));
+    });
   }
   expect(failures).toEqual([]);
 });
