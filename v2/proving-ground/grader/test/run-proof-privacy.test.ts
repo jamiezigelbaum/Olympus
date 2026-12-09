@@ -236,3 +236,56 @@ for (const [label, makeRequest] of Object.entries(requests)) {
     }),
   );
 }
+
+for (const disposition of ['blocked', 'allowed'] as const) {
+  test(
+    'Wall 3: the ' + disposition + ' request leaves none of its wire markers in the proxy log',
+    () =>
+      withModelTurn(async ({ fixture, proxy, received, token }) => {
+        // PROPFIND is a valid wire method, distinct from the model API's methods.
+        const method = 'PROPFIND';
+        const host = (disposition === 'blocked' ? token : 'lh-host-canary') + '.invalid';
+        const path = 'lh-path-canary';
+        const query = 'lh-query-canary';
+        const headers = {
+          'x-lh-first-name-canary': 'lh-first-value-canary',
+          'x-lh-second-name-canary': 'lh-second-value-canary',
+        };
+        const body = 'lh-body-canary';
+        const canaries = [
+          method,
+          host.split('.')[0]!,
+          path,
+          query,
+          ...Object.keys(headers),
+          ...Object.values(headers),
+          body,
+        ];
+        let status: number | undefined;
+        let cleanRequests = 0;
+        fixture.setBeforeEngine(async (request) => {
+          if (new URL(request.url).pathname !== ENGINE_V1_ROUTES.verbAnswer) return;
+          if (status === undefined) {
+            status = await send(proxy, '/' + path + '?' + query, {
+              method,
+              headers: { Host: host, ...headers },
+              body,
+            });
+          } else {
+            assert.equal(await send(proxy), 200);
+            cleanRequests++;
+          }
+        });
+        const outcome = await fixture.run();
+        assert.equal(status, disposition === 'blocked' ? 403 : 200, outcome.stderr);
+        assert.equal(received(), cleanRequests + (disposition === 'allowed' ? 1 : 0));
+        assert.equal(privacy(outcome)?.status, disposition === 'blocked' ? 'fail' : 'pass');
+        const log = (await Bun.file(fixture.logFile).text()).toLowerCase();
+        assert.ok(log.trim(), 'the proxy must emit a log');
+        assert.deepEqual(
+          canaries.filter((canary) => log.includes(canary.toLowerCase())),
+          [],
+        );
+      }),
+  );
+}

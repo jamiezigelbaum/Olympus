@@ -151,13 +151,30 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
       await sendCleanModelRequest();
     }
   };
+  type ForwardBody = { input: object; turn: { session_id: string } };
+  let inspectForward:
+    | ((
+        path: string,
+        body: ForwardBody,
+        send: (value: unknown) => Promise<Response>,
+      ) => Promise<Response>)
+    | undefined;
   const engine = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
     async fetch(request) {
       const response = await beforeEngine(request.clone());
       if (response) return response;
-      return fetch(new URL(new URL(request.url).pathname, stub.url), {
+      const route = new URL(request.url).pathname;
+      const url = new URL(route, stub.url);
+      if (inspectForward && request.body) {
+        const headers = new Headers(request.headers);
+        headers.delete('content-length');
+        return inspectForward(route, (await request.json()) as ForwardBody, (value) =>
+          fetch(url, { method: request.method, headers, body: JSON.stringify(value) }),
+        );
+      }
+      return fetch(url, {
         method: request.method,
         headers: request.headers,
         body: request.body ? await request.arrayBuffer() : undefined,
@@ -241,6 +258,9 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
     positional,
     get legacy() {
       return legacy;
+    },
+    setInspectForward(callback: typeof inspectForward) {
+      inspectForward = callback;
     },
     setBeforeEngine(callback: typeof beforeEngine) {
       beforeEngine = callback;

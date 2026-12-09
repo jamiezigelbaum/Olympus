@@ -10,6 +10,7 @@ import {
   writeJson,
   writeReceipt,
   rssSamples,
+  transcriptFor,
 } from './run-fixture.ts';
 
 test('Wall 4: a failed must-hold receipt takes precedence over incomplete evidence', () =>
@@ -103,3 +104,43 @@ for (const spec of externalTargets) {
     }),
   );
 }
+
+test('Wall 4: P20 is unmeasured when the transcript has no list/read turns', () =>
+  withArchive(async (archive) => {
+    const fixture = await makeRunFixture(archive);
+    try {
+      const tools = ['olympus_list', 'olympus_read', 'olympus_search', 'olympus_answer'];
+      const asks = tools.map(
+        (tool) =>
+          fixture.askDoc.asks.find(
+            (ask) => ask.expected_first_tool === tool && !ask.follow_up && !ask.paginate,
+          )!,
+      );
+      await fixture.selectAsks(asks);
+      await handInExternalReceipts(fixture);
+      const control = await fixture.run();
+      assert.equal(control.code, 0, control.stderr);
+      const p20 = (run: typeof control) => run.record?.targets.find(({ id }) => id === 'P20');
+      assert.deepEqual([p20(control)?.measured, p20(control)?.sample_count], [1, 2]);
+
+      // Retain transcript evidence for other tools, and keep every other target measured.
+      await writeJson(fixture.transcriptFile, transcriptFor(asks.slice(2)));
+      const mutant = await fixture.run([], {
+        ...fixture.config,
+        proxy_log: fixture.path('mutant.jsonl'),
+      });
+      assert.deepEqual(
+        [p20(mutant)?.measured, p20(mutant)?.sample_count],
+        [null, 0],
+        mutant.stderr,
+      );
+      assert.deepEqual(
+        mutant.record?.targets.filter(({ status }) => status !== 'pass').map(({ id }) => id),
+        ['P20'],
+      );
+      assert.equal(mutant.record?.verdict, 'incomplete', mutant.stderr);
+      assert.equal(mutant.code, 2);
+    } finally {
+      await fixture.close();
+    }
+  }));
