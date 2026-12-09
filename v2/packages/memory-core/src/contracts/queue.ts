@@ -103,9 +103,13 @@ export interface Queue {
   /** Returns content-free counts across all derived queue stages and active syncs. */
   status(): Promise<QueueStatus>;
   /**
-   * Runs `fn` with the `Connector` of the account's source and the `ConnectorContext` a sync of
-   * that account gets (the same `http`, the same `local` handle, the same `sessionStore`), made by
-   * the same code as a sync's (L0 Amendment 46, part 5).
+   * Runs `fn` with the `Connector` of the account's source and a `ConnectorContext` made by the same
+   * code as a sync's, over the same account state: the same sign-in on `http`, the same session
+   * keys through `sessionStore`, the same helper folder through `local` (L0 Amendments 46 part 5
+   * and 53).
+   * A context belongs to one unit, one sync or one call. Every door on it works only until its unit
+   * has settled and refuses after that. A unit has settled only when every door call it began has.
+   * No handle is shared between two units.
    * A call is serialised with that account's syncs and never overlaps one.
    * `fn` narrows the context with `isCustomSessionContext` before it calls `CustomSessionAuth`;
    * no lane casts a context.
