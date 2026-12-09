@@ -38,7 +38,7 @@ import (
 type scriptedProviderClient struct {
 	mu                   sync.Mutex
 	device               *store.Device
-	handlers             map[uint32]whatsmeow.EventHandler
+	handlers             map[uint32]whatsmeow.EventHandlerWithSuccessStatus
 	nextID               uint32
 	connected            bool
 	loggedIn             bool
@@ -57,37 +57,46 @@ type scriptedProviderClient struct {
 func newScriptedClient(device *store.Device) *scriptedProviderClient {
 	return &scriptedProviderClient{
 		device:      device,
-		handlers:    map[uint32]whatsmeow.EventHandler{},
+		handlers:    map[uint32]whatsmeow.EventHandlerWithSuccessStatus{},
 		mediaBytes:  map[string][]byte{},
 		historyByDP: map[string]*waHistorySync.HistorySync{},
 		groups:      map[types.JID]*types.GroupInfo{},
 	}
 }
 
+// whatsmeow client.go:1010 dispatches in registration order and stops at refusal.
 func (c *scriptedProviderClient) emit(evt any) {
 	c.mu.Lock()
-	hs := make([]whatsmeow.EventHandler, 0, len(c.handlers))
-	for _, h := range c.handlers {
-		hs = append(hs, h)
+	ids := make([]uint32, 0, len(c.handlers))
+	for id := range c.handlers {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	handlers := make([]whatsmeow.EventHandlerWithSuccessStatus, 0, len(ids))
+	for _, id := range ids {
+		handlers = append(handlers, c.handlers[id])
 	}
 	c.mu.Unlock()
-	for _, h := range hs {
-		h(evt)
+	for _, handler := range handlers {
+		if !handler(evt) {
+			return
+		}
 	}
 }
 
 func (c *scriptedProviderClient) AddEventHandler(handler whatsmeow.EventHandler) uint32 {
+	return c.AddEventHandlerWithSuccessStatus(func(evt any) bool {
+		handler(evt)
+		return true
+	})
+}
+
+func (c *scriptedProviderClient) AddEventHandlerWithSuccessStatus(handler whatsmeow.EventHandlerWithSuccessStatus) uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.nextID++
 	c.handlers[c.nextID] = handler
 	return c.nextID
-}
-
-func (c *scriptedProviderClient) AddEventHandlerWithSuccessStatus(handler whatsmeow.EventHandlerWithSuccessStatus) uint32 {
-	return c.AddEventHandler(func(evt any) {
-		_ = handler(evt)
-	})
 }
 
 func (c *scriptedProviderClient) RemoveEventHandler(id uint32) bool {

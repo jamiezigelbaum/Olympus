@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -15,14 +16,24 @@ func TestFourthAuditRecordFilesStayWithinTheSpoolQueueSize(t *testing.T) {
 	}
 	writer := newSpoolWriter(spool)
 	const total = 3 * spoolQueueSize
-	// Supply a large burst directly. The publisher must impose its own per-file bound.
-	burst := make([]spoolRecord, total)
-	for i := range total {
-		burst[i] = handoverTextRecord(fmt.Sprintf("burst-%d", i), "made-up burst message")
+	// Two independent producers each supply more than one file can hold.
+	start := make(chan struct{})
+	var producers sync.WaitGroup
+	for producer := range 2 {
+		producers.Go(func() {
+			burst := make([]spoolRecord, total/2)
+			for i := range burst {
+				id := fmt.Sprintf("burst-%d-%d", producer, i)
+				burst[i] = handoverTextRecord(id, "made-up burst message")
+			}
+			<-start
+			if err := writer.writeBatch(burst); err != nil {
+				t.Errorf("producer %d: %v", producer, err)
+			}
+		})
 	}
-	if err := writer.writeBatch(burst); err != nil {
-		t.Fatal(err)
-	}
+	close(start)
+	producers.Wait()
 
 	count := 0
 	for _, name := range handoverRecordNames(t, spool) {

@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -40,11 +41,13 @@ type eighthProvider struct {
 // This fake models the provider seam. The SDK's void registration treats
 // return as success. Its automatic history receipt may run before dispatch.
 func (c *eighthProvider) AddEventHandlerWithSuccessStatus(handler whatsmeow.EventHandlerWithSuccessStatus) uint32 {
-	return c.AddEventHandler(func(event any) {
-		if !handler(event) {
+	return c.seventhProvider.AddEventHandlerWithSuccessStatus(func(event any) bool {
+		accepted := handler(event)
+		if !accepted {
 			fmt.Fprintln(os.Stderr, "eighth handler refused")
 			c.refused.Store(true)
 		}
+		return accepted
 	})
 }
 
@@ -302,8 +305,11 @@ func eighthFailedHistoryLookupLeavesInboxFile(t *testing.T, binary string) {
 }
 
 func TestL7EighthOnlyDrainRetiresHistoryInboxEntries(t *testing.T) {
-	// Unlink/no-session cleanup disposes of a link. Expiry is the
-	// drain's separately specified exception to ready-before-retirement.
+	// Link teardown is the only separate road allowed to clear the inbox.
+	allowed := map[string][]string{
+		"inbox entry":      {"drainKeptHistoryLoop", "clearKeptHistory"},
+		"clearKeptHistory": {"clearLinkState", "clearHelperState"},
+	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -319,20 +325,30 @@ func TestL7EighthOnlyDrainRetiresHistoryInboxEntries(t *testing.T) {
 		}
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil || strings.HasPrefix(fn.Name.Name, "drain") {
+			if !ok || fn.Body == nil {
 				continue
 			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
-				if !ok || len(call.Args) < 3 {
+				if !ok {
 					return true
 				}
 				callee, ok := call.Fun.(*ast.Ident)
-				kind, directKind := call.Args[1].(*ast.Ident)
-				parent, directParent := call.Args[2].(*ast.Ident)
-				if ok && callee.Name == "removeBridgeOwned" && directKind && directParent &&
-					kind.Name == "removeFileInLeaf" && parent.Name == "historyPendingRel" {
-					t.Errorf("%s: %s can retire an inbox entry outside the drain", fset.Position(call.Pos()), fn.Name.Name)
+				if !ok {
+					return true
+				}
+				operation := callee.Name
+				if (operation == "removeBridgeOwned" || operation == "removeBridgeOwnedAt") && len(call.Args) >= 3 {
+					kind, _ := call.Args[1].(*ast.Ident)
+					parent, _ := call.Args[2].(*ast.Ident)
+					if kind != nil && (kind.Name == "removeInboxFile" ||
+						kind.Name == "removeFileInLeaf" && parent != nil && parent.Name == "historyPendingRel") {
+						operation = "inbox entry"
+					}
+				}
+				if callers, tracked := allowed[operation]; tracked && !slices.Contains(callers, fn.Name.Name) {
+					t.Errorf("%s: %s retires history through %s outside the drain or link teardown",
+						fset.Position(call.Pos()), fn.Name.Name, callee.Name)
 				}
 				return true
 			})

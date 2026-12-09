@@ -90,8 +90,8 @@ func l7BuildFaultBinary(t *testing.T) string {
 				}
 				start, end := fset.Position(statement.Pos()), fset.Position(statement.End())
 				site := fmt.Sprintf("%s:%d:%d/queue", name, start.Line, start.Column)
-				replacement := fmt.Sprintf("if seventhIsWorkerCaller() { seventhQueueBoundary(%q, 1, 1, false) }\n%s\nif seventhIsWorkerCaller() { seventhQueueBoundary(%q, 1, 1, true) }",
-					site, raw[start.Offset:end.Offset], site)
+				replacement := fmt.Sprintf("seventhLeaveWriter := seventhEnterWriter(%q)\n%s\nseventhLeaveWriter()",
+					site, raw[start.Offset:end.Offset])
 				edits = append(edits, edit{start.Offset, end.Offset, replacement})
 				break
 			}
@@ -182,6 +182,7 @@ var l7OverlayActive bool
 var l7Action, l7Target string
 var l7FailedRows sync.Map
 var l7Injected atomic.Bool
+var l7UnlinkOccurrences = make(map[string]int)
 var l7ErrorType = reflect.TypeFor[error]()
 
 // Match the nearest road in the stack so the same disk primitive is tested
@@ -285,6 +286,13 @@ func l7Intercept[F any](site string, fn F, rows ...*sql.Rows) F {
 				}
 			}
 			point = seventhNameBoundary(point, args)
+			if strings.HasPrefix(os.Getenv(l7FixtureEnv), "fix-point-unlink-") &&
+				(l7Action == "trace-after" || l7Action == "kill-after") {
+				// Repeated calls at one source line (e.g. deleting several
+				// inbox files) are separate crash boundaries.
+				l7UnlinkOccurrences[point]++
+				point = fmt.Sprintf("%s#%d", point, l7UnlinkOccurrences[point])
+			}
 			switch {
 			case l7Action == "trace-after" || l7Action == "kill-after":
 				result := invoke(args)
@@ -308,6 +316,9 @@ func l7Intercept[F any](site string, fn F, rows ...*sql.Rows) F {
 				fmt.Fprintf(os.Stderr, "%s%t %s\n", l7TracePrefix, canFail, point)
 			case point == l7Target && l7Injected.CompareAndSwap(false, true):
 				fmt.Fprintln(os.Stderr, l7FaultPrefix+point)
+				if strings.HasPrefix(os.Getenv(l7FixtureEnv), "fix-point-exit") {
+					fmt.Fprintf(os.Stderr, "ready records at refusal: %d\n", len(l7ReadyRecords(os.Getenv(stateDirEnv))))
+				}
 				if l7Action == "kill" {
 					if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
 						panic(err)

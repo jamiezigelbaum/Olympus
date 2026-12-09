@@ -45,6 +45,8 @@ var seventhObserveCalls bool
 var seventhPause, seventhPressureOnce sync.Once
 var seventhWriterBuilding = make(chan struct{})
 var seventhBackpressured = make(chan struct{})
+var seventhBurstAtWriter = make(chan struct{})
+var seventhPendingWrites atomic.Int32
 
 func seventhKill() {
 	if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
@@ -67,19 +69,34 @@ func seventhIsWorkerCaller() bool {
 	}
 }
 
-func seventhQueueBoundary(site string, pending, capacity int, after bool) {
+// The synchronous writer has a mutex rather than an ingress channel. Count
+// live calls blocked at the writer while the primer holds that mutex.
+func seventhEnterWriter(site string) func() {
 	if !seventhObserveCalls {
-		return
+		return func() {}
 	}
-	if !after {
-		if pending == capacity && strings.HasPrefix(os.Getenv(l7FixtureEnv), "seventh-pressure-") {
-			seventhPressureOnce.Do(func() {
-				fmt.Fprintln(os.Stderr, seventhObservation+"worker reached full queue")
-				close(seventhBackpressured)
-			})
+	pressure := strings.HasPrefix(os.Getenv(l7FixtureEnv), "seventh-pressure-")
+	if !seventhIsWorkerCaller() {
+		if !pressure {
+			return func() {}
 		}
-		return
+		if seventhPendingWrites.Add(1) == spoolQueueSize {
+			close(seventhBurstAtWriter)
+		}
+		return func() { seventhPendingWrites.Add(-1) }
 	}
+	if pressure {
+		<-seventhBurstAtWriter
+		pending := seventhPendingWrites.Load()
+		seventhPressureOnce.Do(func() {
+			fmt.Fprintf(os.Stderr, "%sworker reached full queue (%d/%d)\n", seventhObservation, pending, spoolQueueSize)
+			close(seventhBackpressured)
+		})
+	}
+	return func() { seventhQueueBoundary(site) }
+}
+
+func seventhQueueBoundary(site string) {
 	if l7Action != "trace-after" && l7Action != "kill-after" {
 		return
 	}
@@ -273,9 +290,26 @@ func seventhDeps(scenario string) bridgeDeps {
 			case "voice":
 				c.emit(doorAudioEvent(removalChat, "seventh-redelivery", seventhVoiceURL, len(seventhVoiceBytes)))
 			case "pressure-history", "pressure-waiting":
-				go c.emit(textEvent(removalChat, "seventh-pressure-primer", "made-up primer"))
+				var ingress sync.WaitGroup
+				ingress.Go(func() {
+					c.emit(textEvent(removalChat, "seventh-pressure-primer", "made-up primer"))
+				})
 				<-seventhWriterBuilding
-				fmt.Fprintln(os.Stderr, seventhObservation+"filled live queue")
+				for i := range spoolQueueSize {
+					ingress.Go(func() {
+						c.emit(textEvent(removalChat, fmt.Sprintf("seventh-pressure-%d", i), "made-up pressure"))
+					})
+				}
+				<-seventhBurstAtWriter
+				fmt.Fprintf(os.Stderr, "%sfilled live queue (%d/%d)\n", seventhObservation,
+					seventhPendingWrites.Load(), spoolQueueSize)
+				go func() {
+					ingress.Wait()
+					close(stop)
+				}()
+				return nil
+			case "live-name":
+				c.emit(&events.GroupInfo{JID: sixthNameChat, Name: &types.GroupName{Name: sixthNewName}})
 			case "next":
 				c.emit(textEvent(removalChat, "seventh-next", "made-up next link message"))
 			}

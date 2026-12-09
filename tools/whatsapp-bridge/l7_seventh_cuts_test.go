@@ -424,7 +424,7 @@ func TestL7SeventhConnectorFixtures(t *testing.T) {
 		}
 		out, err := seventhRun(t, binary, state, "capture-approved", "pressure-"+kind, "", "")
 		if err == nil || !strings.Contains(out, seventhObservation+"filled live queue") ||
-			!strings.Contains(out, seventhObservation+"worker reached full queue") {
+			!strings.Contains(out, fmt.Sprintf("%sworker reached full queue (%d/%d)", seventhObservation, spoolQueueSize, spoolQueueSize)) {
 			t.Fatalf("full-queue %s did not reach a reported publish failure: %v\n%s", kind, err, out)
 		}
 		if err := os.Remove(spoolSeqPath(state)); err != nil {

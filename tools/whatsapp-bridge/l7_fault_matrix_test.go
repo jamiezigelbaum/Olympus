@@ -44,6 +44,10 @@ func l7Write(t *testing.T, path string, body []byte) {
 
 func l7MainDeps() bridgeDeps {
 	scenario := os.Getenv(l7FixtureEnv)
+	if name, ok := strings.CutPrefix(scenario, "fix-point-"); ok {
+		seventhObserveCalls = true
+		return l7FixPointDeps(name)
+	}
 	if name, ok := strings.CutPrefix(scenario, "eighth-"); ok {
 		seventhObserveCalls = true
 		return eighthDeps(name)
