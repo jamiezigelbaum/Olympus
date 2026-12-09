@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,8 +29,9 @@ type groupNamesReceipt struct {
 
 // groupNameCache holds the bridge's own memory of WhatsApp group subjects
 // (@g.us), persisted in group-names.json (0600). One writer (remember) changes
-// the table and, whenever the value differs from what was held, publishes a
-// standalone name record to the hand-over writer.
+// the table, and one publisher (publishChat) makes every standalone name
+// record by reading the table at the moment it writes — callers pass only the
+// chat JID, never a name (13:18Z correction).
 type groupNameCache struct {
 	mu         sync.Mutex
 	names      map[string]string
@@ -40,6 +43,7 @@ type groupNameCache struct {
 	listJoined func() ([]*types.GroupInfo, error)
 	allow      scopeGate
 	publish    func(spoolRecord)
+	status     *captureStatus
 	now        func() time.Time
 	onWrite    func(string)
 }
@@ -83,6 +87,7 @@ func (c *groupNameCache) attachSpoolDir(spoolDir string) {
 func (c *groupNameCache) loadFromDisk() {
 	c.mu.Lock()
 	dir := c.spoolDir
+	status := c.status
 	if dir == "" || c.loaded {
 		c.mu.Unlock()
 		return
@@ -92,10 +97,23 @@ func (c *groupNameCache) loadFromDisk() {
 
 	raw, err := os.ReadFile(filepath.Join(dir, groupNamesFileName))
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("olympus-whatsapp-bridge: read group names snapshot: %v", err)
+			if status != nil {
+				status.recordError()
+			}
+		}
 		return
 	}
 	var receipt groupNamesReceipt
-	if err := json.Unmarshal(raw, &receipt); err != nil || len(receipt.Groups) == 0 {
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		log.Printf("olympus-whatsapp-bridge: decode group names snapshot: %v", err)
+		if status != nil {
+			status.recordError()
+		}
+		return
+	}
+	if len(receipt.Groups) == 0 {
 		return
 	}
 	c.mu.Lock()
@@ -119,6 +137,10 @@ func (c *groupNameCache) persistSnapshot(snapshot map[string]string, dir, leaf s
 		Groups:    snapshot,
 	})
 	if err != nil {
+		log.Printf("olympus-whatsapp-bridge: encode group names snapshot: %v", err)
+		if c.status != nil {
+			c.status.recordError()
+		}
 		return
 	}
 	payload = append(payload, '\n')
@@ -126,7 +148,12 @@ func (c *groupNameCache) persistSnapshot(snapshot map[string]string, dir, leaf s
 	if c.onWrite != nil {
 		beforeRename = func() { c.onWrite("group_names") }
 	}
-	_ = writeFileAtomicInDir(dir, leaf, groupNamesFileName, payload, beforeRename)
+	if err := writeFileAtomicInDir(dir, leaf, groupNamesFileName, payload, beforeRename); err != nil {
+		log.Printf("olympus-whatsapp-bridge: save group names snapshot: %v", err)
+		if c.status != nil {
+			c.status.recordError()
+		}
+	}
 }
 
 func (c *groupNameCache) cloneNamesLocked() map[string]string {
@@ -137,9 +164,34 @@ func (c *groupNameCache) cloneNamesLocked() map[string]string {
 	return out
 }
 
+// publishChat is the single writer that makes and enqueues every standalone
+// chat_name record. Callers pass only the chat JID, never a name: it reads
+// the latest name from c.names and enqueues while holding c.mu so an older
+// name can never be enqueued after a newer one (13:18Z correction).
+func (c *groupNameCache) publishChat(chat types.JID) {
+	if c == nil || chat.Server != types.GroupServer || chat.User == "" {
+		return
+	}
+	c.mu.Lock()
+	allow := c.allow
+	publish := c.publish
+	c.mu.Unlock()
+	if publish == nil || (allow != nil && !allow(chat)) {
+		return
+	}
+	key := normalizeChatJID(chat.String())
+	c.mu.Lock()
+	name := c.names[key]
+	clock := c.now
+	if name != "" && c.publish != nil {
+		c.publish(newGroupNameRecord(chat, name, clock))
+	}
+	c.mu.Unlock()
+}
+
 // remember is the single writer of the group-name table. When the sanitized
 // name differs from the value currently held, it persists the snapshot and
-// hands a standalone name record to publish.
+// asks publishChat to emit the current name for chat.
 func (c *groupNameCache) remember(chat types.JID, rawName string) {
 	if chat.Server != types.GroupServer || chat.User == "" {
 		return
@@ -159,54 +211,44 @@ func (c *groupNameCache) remember(chat types.JID, rawName string) {
 	snapshot := c.cloneNamesLocked()
 	dir := c.spoolDir
 	leaf := c.leaf
-	allow := c.allow
-	publish := c.publish
-	clock := c.now
 	onWrite := c.onWrite
 	c.mu.Unlock()
 	c.persistSnapshot(snapshot, dir, leaf)
 	if onWrite != nil {
 		onWrite("group_names_after_write")
 	}
-	if publish != nil && (allow == nil || allow(chat)) {
-		publish(newGroupNameRecord(chat, clean, clock))
-	}
+	c.publishChat(chat)
 }
 
-func (c *groupNameCache) cloneNames() map[string]string {
+// knownChats returns the sorted list of group JIDs currently in the table,
+// without copying their names (13:18Z correction).
+func (c *groupNameCache) knownChats() []types.JID {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.cloneNamesLocked()
-}
-
-// publishApprovedSnapshot publishes one standalone name record for each
-// approved chat in the given snapshot (loaded from group-names.json at start,
-// Ruling 3) so a kill between writing group-names.json and enqueuing a name
-// record never loses the title.
-func (c *groupNameCache) publishApprovedSnapshot(snapshot map[string]string, allow scopeGate, publish func(spoolRecord)) {
-	if c == nil || publish == nil || len(snapshot) == 0 {
-		return
-	}
-	c.mu.Lock()
-	clock := c.now
-	c.mu.Unlock()
-	keys := make([]string, 0, len(snapshot))
-	for k := range snapshot {
+	keys := make([]string, 0, len(c.names))
+	for k := range c.names {
 		keys = append(keys, k)
 	}
+	c.mu.Unlock()
 	sort.Strings(keys)
+	out := make([]types.JID, 0, len(keys))
 	for _, k := range keys {
 		chat, err := types.ParseJID(k)
-		if err != nil || chat.Server != types.GroupServer || chat.User == "" {
-			continue
+		if err == nil && chat.Server == types.GroupServer && chat.User != "" {
+			out = append(out, chat)
 		}
-		if allow != nil && !allow(chat) {
-			continue
-		}
-		publish(newGroupNameRecord(chat, snapshot[k], clock))
+	}
+	return out
+}
+
+// publishApprovedChats asks publishChat to emit the current name for each
+// chat in chats. Because publishChat reads c.names at emit time under c.mu, a
+// startup replay can never publish a stale title after a newer one.
+func (c *groupNameCache) publishApprovedChats(chats []types.JID) {
+	for _, chat := range chats {
+		c.publishChat(chat)
 	}
 }
 
@@ -215,7 +257,11 @@ func (c *groupNameCache) seedFromJoined() {
 		return
 	}
 	groups, err := c.listJoined()
-	if err != nil || len(groups) == 0 {
+	if err != nil {
+		log.Printf("olympus-whatsapp-bridge: list joined groups: %v", err)
+		if c.status != nil {
+			c.status.recordError()
+		}
 		return
 	}
 	for _, group := range groups {
@@ -247,6 +293,12 @@ func (c *groupNameCache) nameFor(chat types.JID) string {
 	}
 	info, err := lookup(chat)
 	if err != nil || info == nil {
+		if err != nil {
+			log.Printf("olympus-whatsapp-bridge: lookup group name: %v", err)
+			if c.status != nil {
+				c.status.recordError()
+			}
+		}
 		c.mu.Lock()
 		c.failed[key] = c.now()
 		c.mu.Unlock()

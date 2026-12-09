@@ -24,15 +24,15 @@ func holdBridgeSessionLock(stateDir string) (func(), error) {
 	file := os.NewFile(uintptr(fd), lockFileName)
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		file.Close()
+		closeReadOnly(file)
 		return nil, errors.New("session_lock_failed")
 	}
 	if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		file.Close()
+		closeReadOnly(file)
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return nil, errors.New("session_busy")
 		}
 		return nil, errors.New("session_lock_failed")
 	}
-	return func() { _ = file.Close() }, nil
+	return func() { closeReadOnly(file) }, nil
 }

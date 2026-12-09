@@ -24,7 +24,7 @@ which keeps the rest of Olympus under MIT. Never publish or host a prebuilt
 bridge binary: a binary that links libsignal is a GPL-3.0 work that needs the
 GPL text and a source offer.
 
-## Build
+## Build and Checks
 
 Requires Go >= 1.26 and a C compiler (both `session.db` and `media-waiting.db`
 use `mattn/go-sqlite3`, which is CGO).
@@ -36,6 +36,24 @@ CGO_ENABLED=1 go build -o olympus-whatsapp-bridge .
 
 Dependencies resolve from the public module proxy (`go.mod`/`go.sum` are
 committed; nothing is vendored).
+
+### Static error checking (`errcheck`)
+
+The bridge is checked with `errcheck -blank -ignoretests` at pinned version
+`v1.30.0` (run by `tools/whatsapp-bridge/scripts/check.sh`):
+
+```sh
+go install github.com/kisielk/errcheck@v1.30.0
+cd tools/whatsapp-bridge
+errcheck -blank -ignoretests -exclude config/errcheck-exclude.txt ./...
+```
+
+The written allowance in `config/errcheck-exclude.txt` contains a single entry:
+`(olympus/whatsapp-bridge.readOnlyCloser).release` (called solely by
+`closeReadOnly` in `helper_fs.go:88`), the one helper used for closing a
+read-only handle (read descriptor, directory handle, read rows, or advisory
+lock release). There is no blanket `Close` allowance; every writable file and
+database `Close()` is checked.
 
 ## Environment and Command-Line Modes
 
@@ -53,27 +71,47 @@ are read:
 Exactly one mode flag is required:
 
 - `--capture-approved`: capture only chats matching the approved scope,
-  enforced where each record is made (before media fetch). Never captures
+  enforced where each record is made (before media fetch). Sets manual history
+  download so history follows the single kept-history road. Never captures
   without a scope.
 - `--pair-only`: pair (or verify an existing link), emit JSON events on stdout
   (`qr`, `linked`, `ready`), keep incoming history-sync notifications under
-  `history-pending/` for capture, and exit without capturing.
+  `spool/.history-pending/` for capture, and exit without capturing.
 - `--list-chats`: list contact and joined-group metadata as JSON on stdout;
-  never captures messages.
-- `--unlink`: log the linked device out of WhatsApp, empty `media-waiting.db`,
-  and remove helper-owned root state files and `history-pending/` leaves while
-  leaving published hand-over files untouched.
+  keeps any incoming history-sync notifications under `spool/.history-pending/`
+  and never captures messages.
+- `--unlink`: always takes `bridge.lock` when the state folder exists, logs the
+  linked device out of WhatsApp (with manual history download enabled), removes
+  session files and receipts, empties `media-waiting.db`, clears kept history
+  and `group-names.json`, and prints `{"unlinked":true}` only when every step
+  succeeds. Leaves `spool-seq` and published hand-over files untouched.
 
-Every mode that takes `bridge.lock` goes through the single `acquireBridgeRun`
-entry point: under the lock, it settles and removes every earlier tagged leaf
-under `spool/.tmp/` and creates this run's one tagged leaf. A mode that exits
-before taking the lock touches no leaf.
+Every mode that takes `bridge.lock` goes through `acquireBridgeRun`: under the
+lock, it settles and removes every earlier tagged leaf (and reaps any
+unfinished-make or stranded empty generated leaf) under `spool/.tmp/`, checks
+whether `session.db` holds a linked device (clearing old link state if not),
+and creates this run's one tagged leaf.
 
-## Path Inventory
+## Error Disposition (Rule 5: an error is never an answer)
+
+A failed `stat`, `read`, `decode`, SQL query, row iteration, `sync`, or lookup
+error (such as `ENOSPC`) is never interpreted as "absent", "empty", "no",
+"not ours", or "done". Only `os.ErrNotExist` from the call itself means absent.
+
+| Call kind | Disposition | Behavior |
+|---|---|---|
+| File `stat`, `read`, and `decode` (`spool-seq`, `completion.json`, kept history `.pb`, directory tags, `session.db`) | **Stop** | Abort the step, leave the target file/directory in place, and report the error in stderr/status (exits non-zero on startup, publish, or unlink roads). |
+| Database SQL query, `Exec`, `Scan`, and row iteration (`media-waiting.db`, `session.db`) | **Stop** | Abort the step, preserve all rows in place, and report the error; never treat a failed query or row iteration as empty. |
+| Disk mutations and durability sync (`mkdir`, `write`, `sync`, `chmod`, `rename`, `link`, `unlink`, `rmdir`) | **Stop** | Abort the step, preserve the source (ready batch, waiting row, kept notification, or session state), and report the error. |
+| Community lookup and approval scope (`decideCaptureScope`) | **Not known (hold)** | Scope has three answers: `yes`, `no`, `not known`. Only a connected `no` removes a waiting row; `not known` fetches nothing, removes nothing, and asks again on the next pass. |
+| Write-only receipts (`capture-status.json` heartbeat, `pairing-status.json`, `native-service-readiness.json`, `qr.png`) | **Report and continue** | Log the error, count it for the next receipt (`reported_errors`), and continue running (pairing QR write failure still stops pairing with `qr_artifact_failed`). |
+| Refetchable provider facts (`group names` snapshot/lookup, `community marks`, provider history `DeleteMedia`) | **Report and continue** | Log the error, count it in the next receipt, and continue; provider facts are asked again / refetched on the next pass and provider history blobs expire on WhatsApp's servers. |
+
+## Durable State, Path Inventory, and Retirement Owners
 
 Every path the bridge derives or the connector accesses is rooted inside the
-required absolute `OLYMPUS_WHATSAPP_STATE_DIR` (or walked upward from it for
-volume free space):
+required absolute `OLYMPUS_WHATSAPP_STATE_DIR` (or walked upward read-only from
+it for `statfs` volume free space):
 
 ### State-folder root (closed table: `bridgeRootFiles` in `helper_fs.go`)
 
@@ -82,51 +120,52 @@ Every file the bridge may write, replace, or remove directly in
 symlinks followed; all replacements go through `replaceBridgeOwned`, all
 removals through `removeBridgeOwnedAt`):
 
-| Path | Role |
+| Path | Role & Retirement Owner |
 |---|---|
-| `bridge.lock` | Advisory `flock` lock file (kept after release so contenders lock the same inode) |
-| `session.db`, `session.db-wal`, `session.db-shm`, `session.db-journal` | whatsmeow linked-device session store (SQLite, secret material) |
-| `media-waiting.db`, `media-waiting.db-wal`, `media-waiting.db-shm`, `media-waiting.db-journal` | Bridge-owned SQLite backlog (`media_waiting` table) for media deferred below the disk floor; never holds message text; queried strictly in bounded pages |
-| `capture-status.json` | Heartbeat receipt (`connected`, `connected_through`, `dropped_messages`, `media_waiting_for_disk`, `unrecognized_files`; no identifiers or text) |
-| `pairing-status.json` | Fixed, content-free pairing diagnostic state |
-| `native-service-readiness.json` | Authenticated startup receipt (`pid`, `paired`, `connected`) |
-| `qr.png` (and `qr.txt` cleanup-only) | Pairing QR image; removed via the closed table when pairing finishes or fails |
-| `spool-seq` | Monotonic batch counter (the single counter path; no alternate path under `spool/`) |
-| `group-names.json` | Bridge's latest known group subjects (`@g.us`); replayed as standalone `chat_name` records for approved chats on every capturing start |
+| `bridge.lock` | Advisory `flock` lock file; kept permanently (never unlinked/removed) so contenders always lock the same inode. |
+| `session.db` | whatsmeow linked-device session store (SQLite, secret material); retired on `--unlink` / logout when the session ends. |
+| `session.db-wal`, `session.db-shm`, `session.db-journal` | SQLite WAL/SHM/journal sidecars for `session.db`; retired on `--unlink` / logout when the session ends. |
+| `media-waiting.db`, `media-waiting.db-wal`, `media-waiting.db-shm`, `media-waiting.db-journal` | Bridge-owned SQLite backlog (`media_waiting` table, never holds message text, queried strictly in bounded pages); each waiting row is retired only by the ready batch's `completion.json` matching `(seq, chat_jid, msg_id)` so an older completion never removes a newer revision, or by a connected `scopeNo` / permanent download failure; emptied and sidecars removed on `--unlink` or start without a linked device. |
+| `capture-status.json` | Heartbeat receipt (`connected`, `connected_through`, `dropped_messages`, `media_waiting_for_disk`, `unrecognized_files`, `reported_errors`, `expired_history_notifications`; no identifiers or text); replaced atomically as a write-only receipt and removed on `--unlink`. |
+| `pairing-status.json` | Fixed, content-free pairing status receipt; replaced atomically and removed on `--unlink`. |
+| `native-service-readiness.json` | Authenticated startup readiness receipt (`pid`, `paired`, `connected`); replaced atomically and removed on `--unlink`. |
+| `qr.png` (and `qr.txt` cleanup-only) | Pairing QR picture; replaced atomically during pairing and removed when pairing ends or on `--unlink`. |
+| `spool-seq` | Monotonic hand-over high-water counter (the single counter path); preserved across `--unlink` and re-pairing, never reset or removed, outlives any session. If absent, seeded from the highest issued batch number in `spool/`. |
+| `group-names.json` | Bridge's latest known group subjects (`@g.us`) name snapshot; one writer (`remember`) updates it and one publisher (`publishChat`) reads it at emit time; retired on `--unlink` or any start when no linked device exists. |
 
 ### Hand-over directory (`spool/`)
 
-| Path | Role |
+| Path | Role & Retirement Owner |
 |---|---|
-| `spool/.olympus-bridge-owned` | Ownership tag proving the bridge created `spool/` (untagged pre-existing directories stop the bridge) |
-| `spool/<20-digit-seq>.jsonl` | Published record batches, named monotonically from `spool-seq` and moved in atomically after all batch media are linked; removed only by the connector after full emission |
-| `spool/media/.olympus-bridge-owned` | Ownership tag on the hand-over media directory |
-| `spool/media/{audio,images,video}/.olympus-bridge-owned` | Ownership tags on per-kind media directories |
-| `spool/media/{audio,images,video}/<stem><ext>` | Hard-linked media files named by `media_path` in published records; removed only by the connector after the naming record file is emitted whole |
+| `spool/.olympus-bridge-owned` | Directory ownership tag proving the bridge created `spool/` (unfinished empty/partial-tag makes are finished; other untagged dirs stop the bridge). |
+| `spool/<20-digit-seq>.jsonl` | Published hand-over record batches (`records.jsonl` moved in atomically after all batch media are hard-linked); retired/removed only by the connector's `sync` after whole-file emit. |
+| `spool/media/.olympus-bridge-owned` | Ownership tag on the hand-over media directory. |
+| `spool/media/{audio,images,video}/.olympus-bridge-owned` | Ownership tags on per-kind media directories. |
+| `spool/media/{audio,images,video}/<stem>-<token><ext>` | Unique per-batch attachment media file hard-linked into `spool/media/` (one unique path per delivery; never shared across batches); retired/removed only by the connector's `sync` after emitting the naming record file whole. |
 
 ### Run temporary leaf (`spool/.tmp/<32-hex-leaf>/`)
 
 Every temporary file of a run lives inside that run's one tagged 32-hex leaf:
 
-| Path | Role |
+| Path | Role & Retirement Owner |
 |---|---|
-| `spool/.tmp/.olympus-bridge-owned` | Ownership tag on the temporary parent (dot-prefixed so `ctx.local.list('spool')` hides it) |
-| `spool/.tmp/<leaf>/.olympus-bridge-owned` | Ownership tag on the run leaf (removed last during leaf teardown) |
-| `spool/.tmp/<leaf>/atomic/<16-hex>.tmp` | Staged bytes for atomic root-file replacements (`writeFileAtomicInDir` -> `replaceBridgeOwned`) |
-| `spool/.tmp/<leaf>/media/{audio,images,video}/<16-hex>.tmp` | In-progress streaming media downloads |
-| `spool/.tmp/<leaf>/media/{audio,images,video}/<stem><ext>` | Completed downloads awaiting inclusion in a batch directory |
-| `spool/.tmp/<leaf>/building/<20-digit-batch>/records.jsonl` | Batch record file under construction (discarded if killed before ready rename) |
-| `spool/.tmp/<leaf>/building/<20-digit-batch>/media/{audio,images,video}/<stem><ext>` | Media files moved into the batch directory before ready rename |
-| `spool/.tmp/<leaf>/ready/<20-digit-batch>/{records.jsonl,media/...}` | Ready batch directory created by one rename from `building/`; published by `publishReadyBatch` on both live writes and startup settlement |
-| `spool/.tmp/<leaf>/history/<safe-id>.pb.<16-hex>.tmp` | Staged history-sync notification before move into `history-pending/` |
+| `spool/.tmp/.olympus-bridge-owned` | Ownership tag on the temporary parent (dot-prefixed so `ctx.local.list('spool')` hides it). |
+| `spool/.tmp/<leaf>/.olympus-bridge-owned` | Leaf ownership tag (removed last right before `rmdir`; an empty or partial-tag-only generated leaf is reaped by settle's `rmdir`). |
+| `spool/.tmp/<leaf>/atomic/<16-hex>.tmp` | Atomic staging file for root-file replacements (`writeFileAtomicInDir` -> `replaceBridgeOwned`); promoted by rename or discarded on settle. |
+| `spool/.tmp/<leaf>/media/{audio,images,video}/<16-hex>.tmp` | In-progress streaming media downloads; discarded on settle if interrupted. |
+| `spool/.tmp/<leaf>/media/{audio,images,video}/<stem>-<token><ext>` | Completed downloads awaiting inclusion in a batch directory; moved into `building/` or discarded on settle. |
+| `spool/.tmp/<leaf>/building/<20-digit-batch>/{records.jsonl,completion.json,media/...}` | Unready batch directory under construction; promoted by one atomic rename to `ready/` or discarded whole by settle. |
+| `spool/.tmp/<leaf>/ready/<20-digit-batch>/{records.jsonl,completion.json,media/...}` | Ready batch directory and completion file; published by `publishReadyBatch` (live or at settle), which links media, moves `records.jsonl`, applies `completion.json`, and retires/removes the ready directory last. |
+| `spool/.tmp/<leaf>/history/<safe-id>.pb.<16-hex>.tmp` | Staged history-sync notification moved into `spool/.history-pending/` (recovered on settle if whole; otherwise discarded with the run leaf). |
 
-### Kept history (`history-pending/`)
+### Kept history (`spool/.history-pending/`) and provider copies
 
-| Path | Role |
+| Path | Role & Retirement Owner |
 |---|---|
-| `history-pending/.olympus-bridge-owned` | Ownership tag on the kept-history parent |
-| `history-pending/<32-hex-leaf>/.olympus-bridge-owned` | Ownership tag on the one kept-history leaf |
-| `history-pending/<32-hex-leaf>/<safe-id>.pb` | Undownloaded `HistorySyncNotification` protobuf kept during `--pair-only` or `--list-chats`, drained one at a time by capture and removed whole when empty or older than 7 days |
+| `spool/.history-pending/.olympus-bridge-owned` | Ownership tag on the kept-history parent inside the hand-over (dot-prefixed so `ctx.local.list('spool')` never shows it; `history-pending/` at the helper root is gone). |
+| `spool/.history-pending/<32-hex-leaf>/.olympus-bridge-owned` | Ownership tag on the kept-history leaf; removed whole once empty or on `--unlink` / unlinked start. |
+| `spool/.history-pending/<32-hex-leaf>/<safe-id>.pb` | Kept `HistorySyncNotification` protobuf (remote or inline); retired only by the ready batch's `completion.json` carrying its last record (or immediately if zero allowed messages), after 7-day provider expiry (counted), or on `--unlink` / start without a linked device. |
+| Provider's history blob/copy (on WhatsApp's servers) | Asked to be deleted (`DeleteMedia`) only after the kept file is gone while connected; if that fails or is killed, the provider's own expiry ends it and nothing is lost. |
 
 ### Volume free-space ancestor lookup
 
@@ -150,6 +189,25 @@ only relative paths validated by `checkLocalRelPath` / `localRelInside`:
   whole with `item_bad` naming only the filename; removed only after emitting
   the naming record file whole)
 
+## Left by Design (Intentional Recovery Boundaries)
+
+The following boundaries are intentional and accepted by design:
+
+- **Live messages or records in memory at a kill:** a live message still in the
+  in-memory queue or in an unready `building/` directory when the process is
+  killed is not yet captured; ready is the only acceptance boundary.
+- **A kill between two media links of one publish:** startup settle finishes
+  publishing the ready batch, accepting an already-present hard link only when
+  it is the same inode (`os.SameFile`) and completing the remaining links and
+  record move.
+- **A repeat / replay of a published record file after connector emit:** if the
+  connector crashes after `emit` returns and before removing the record file,
+  the next `sync` reads and emits the same file again and the store absorbs the
+  duplicate by external ID.
+- **The provider SDK / library's own writes during pairing:** whatsmeow manages
+  its own SQLite transactions into `session.db` while negotiating and storing a
+  new linked-device identity during pairing.
+
 ## Record Format and Media Handling
 
 Each line in `spool/<20-digit-seq>.jsonl` is a JSON object (`record_version: 2`,
@@ -162,7 +220,8 @@ no media decryption keys, hashes, direct paths, or `secret_redacted` flags):
 - Standalone group-name records carry `record_kind: "chat_name"`, `chat_jid`,
   `chat_name`, `timestamp`, `saved_at`, and `message_kind: "system"`.
 - Every piece of media (voice notes, images, videos, video notes) is streamed
-  into the run leaf and kept without quota; below the free-space floor, the
-  message is still handed over with `download_status: "waiting_for_disk"` and
-  download credentials stay exclusively in `media-waiting.db` until disk room
-  returns.
+  into the run leaf under a unique per-delivery filename and kept without quota;
+  below the free-space floor, the message is handed over with
+  `download_status: "waiting_for_disk"` (only if persisting the waiting row
+  succeeded) and download credentials stay exclusively in `media-waiting.db`
+  until disk room returns.

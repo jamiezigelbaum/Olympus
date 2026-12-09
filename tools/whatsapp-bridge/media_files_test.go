@@ -319,6 +319,15 @@ func TestWaitingMediaDrainsAtStartAcrossRestart(t *testing.T) {
 	if len(emitted) != 1 || emitted[0].ID != "wait-restart-1" || emitted[0].DownloadStatus != "ok" {
 		t.Fatalf("restarted drain emitted = %#v", emitted)
 	}
+	if got := waitingRowCount(t, helper); got != 1 {
+		t.Fatalf("waiting row was retired before ready batch: %d rows", got)
+	}
+	writer := newSpoolWriter(filepath.Join(helper, spoolDirName))
+	writer.leaf = restarted.floor.leaf
+	writer.floor = restarted.floor
+	if err := writer.writeBatch(emitted); err != nil {
+		t.Fatal(err)
+	}
 	if got := waitingRowCount(t, helper); got != 0 {
 		t.Fatalf("waiting list survived startup drain: %d rows", got)
 	}

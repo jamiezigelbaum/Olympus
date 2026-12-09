@@ -37,6 +37,10 @@ type captureStatusReceipt struct {
 	// Entries found in the helper folder or bridge subdirectories that the
 	// bridge did not generate and therefore left untouched (Rule 7).
 	UnrecognizedFiles int `json:"unrecognized_files,omitempty"`
+	// Non-fatal recoverable errors reported to status (Rule 5).
+	ReportedErrors int64 `json:"reported_errors,omitempty"`
+	// Kept history notifications dropped after the provider's 7-day expiry (Rule 1).
+	ExpiredHistoryNotifications int64 `json:"expired_history_notifications,omitempty"`
 }
 
 type captureStatus struct {
@@ -53,6 +57,8 @@ type captureStatus struct {
 	lastDropped      time.Time
 	mediaWaiting     bool
 	unrecognized     int
+	reportedErrors   int64
+	expiredHistory   int64
 	writeFailed      bool
 }
 
@@ -146,6 +152,28 @@ func (s *captureStatus) recordDrop() {
 	s.poke()
 }
 
+// recordError notes a reported error on the next status receipt (Rule 5).
+func (s *captureStatus) recordError() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.reportedErrors++
+	s.mu.Unlock()
+	s.poke()
+}
+
+// recordExpiredHistory counts a kept history notification given up after 7 days (Rule 1).
+func (s *captureStatus) recordExpiredHistory() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.expiredHistory++
+	s.mu.Unlock()
+	s.poke()
+}
+
 func (s *captureStatus) receipt() captureStatusReceipt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -154,12 +182,14 @@ func (s *captureStatus) receipt() captureStatusReceipt {
 		s.connectedThrough = now
 	}
 	receipt := captureStatusReceipt{
-		Kind:                captureStatusKind,
-		UpdatedAt:           now.Format(time.RFC3339),
-		Connected:           s.connected,
-		DroppedMessages:     s.dropped,
-		MediaWaitingForDisk: s.mediaWaiting,
-		UnrecognizedFiles:   s.unrecognized,
+		Kind:                        captureStatusKind,
+		UpdatedAt:                   now.Format(time.RFC3339),
+		Connected:                   s.connected,
+		DroppedMessages:             s.dropped,
+		MediaWaitingForDisk:         s.mediaWaiting,
+		UnrecognizedFiles:           s.unrecognized,
+		ReportedErrors:              s.reportedErrors,
+		ExpiredHistoryNotifications: s.expiredHistory,
 	}
 	if !s.connectedThrough.IsZero() {
 		receipt.ConnectedThrough = s.connectedThrough.UTC().Format(time.RFC3339)
@@ -184,7 +214,7 @@ func (s *captureStatus) write() {
 	if err != nil && !s.writeFailed {
 		// Logged once per failure run: a disk that refuses this file is
 		// refusing the spool too, and the spool writer reports that loudly.
-		log.Print("olympus-whatsapp-bridge: could not write the capture status receipt")
+		log.Printf("olympus-whatsapp-bridge: could not write the capture status receipt: %v", err)
 	}
 	s.writeFailed = err != nil
 }

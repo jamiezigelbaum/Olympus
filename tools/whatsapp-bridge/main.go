@@ -84,6 +84,7 @@ const (
 
 	spoolDirName       = "spool"
 	spoolSeqName       = "spool-seq"
+	completionFileName = "completion.json"
 	recordKindChatName = "chat_name"
 	qrFileName         = "qr.txt"
 	qrPNGFileName      = "qr.png"
@@ -169,6 +170,28 @@ type spoolRecord struct {
 	ReactionKey               string `json:"reaction_key,omitempty"`
 	ReactionRemoved           bool   `json:"reaction_removed,omitempty"`
 	ReactionSenderTimestampMS int64  `json:"reaction_sender_timestamp_ms,omitempty"`
+
+	// Unexported acceptance completions carried through the queue into the
+	// batch's completion.json before ready rename (Rule 1). Never serialized
+	// into records.jsonl.
+	retireWaiting *waitingRowCompletion
+	retireHistory *historyFileCompletion
+}
+
+type waitingRowCompletion struct {
+	Seq     int64  `json:"seq"`
+	ChatJID string `json:"chat_jid"`
+	MsgID   string `json:"msg_id"`
+}
+
+type historyFileCompletion struct {
+	Leaf string `json:"leaf"`
+	Name string `json:"name"`
+}
+
+type batchCompletion struct {
+	WaitingRows  []waitingRowCompletion  `json:"waiting_rows,omitempty"`
+	HistoryFiles []historyFileCompletion `json:"history_files,omitempty"`
 }
 
 func configureDeviceIdentity() {
@@ -232,8 +255,9 @@ func fillBridgeDeps(deps bridgeDeps) bridgeDeps {
 // acquireBridgeRun is the single lock-taking entry point for every bridge mode
 // (Ruling 2). Holding the session lock, it verifies the spool/.tmp parent,
 // settles and removes every earlier leaf, and creates this run's one leaf.
-// The returned release function removes this run's leaf and releases the lock.
-func acquireBridgeRun(stateDir string, onWrite func(string)) (string, func(), error) {
+// The returned release function removes this run's leaf, releases the lock,
+// and reports any cleanup error.
+func acquireBridgeRun(stateDir string, onWrite func(string)) (string, func() error, error) {
 	unlock, err := holdBridgeSessionLock(stateDir)
 	if err != nil {
 		return "", nil, err
@@ -243,7 +267,7 @@ func acquireBridgeRun(stateDir string, onWrite func(string)) (string, func(), er
 		unlock()
 		return "", nil, fmt.Errorf("preparing spool temp parent: %w", err)
 	}
-	_ = tmpRoot.Close()
+	closeReadOnly(tmpRoot)
 	if err := settleEarlierLeaves(stateDir, onWrite); err != nil {
 		unlock()
 		return "", nil, err
@@ -253,11 +277,69 @@ func acquireBridgeRun(stateDir string, onWrite func(string)) (string, func(), er
 		unlock()
 		return "", nil, err
 	}
-	release := func() {
-		_ = removeBridgeOwnedAt(stateDir, removeLeafTree, spoolTmpRel, runLeaf, nil, onWrite)
+	release := func() error {
+		rmErr := removeBridgeOwnedAt(stateDir, removeLeafTree, spoolTmpRel, runLeaf, nil, onWrite)
 		unlock()
+		return rmErr
 	}
 	return runLeaf, release, nil
+}
+
+// closeContainer closes a whatsmeow session container and logs any close error.
+func closeContainer(container *sqlstore.Container) error {
+	if container == nil {
+		return nil
+	}
+	if err := container.Close(); err != nil {
+		log.Printf("olympus-whatsapp-bridge: close session store: %v", err)
+		return err
+	}
+	return nil
+}
+
+// cleanupUnlinkedState inspects session.db while holding bridge.lock (Rule 6).
+// An unreadable session store is an error (Rule 5), never an absent link. If
+// no linked device is present, link-owned state (waiting rows, kept history,
+// group-names.json) is cleared before anything else runs.
+func cleanupUnlinkedState(ctx context.Context, stateDir string, onRowsRead func(int)) (bool, error) {
+	stateRoot, err := openHelperDirRoot(stateDir)
+	if err != nil {
+		return false, err
+	}
+	info, lerr := stateRoot.Lstat(sessionDBName)
+	closeReadOnly(stateRoot)
+	if errors.Is(lerr, os.ErrNotExist) {
+		if err := clearLinkState(stateDir, onRowsRead); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if lerr != nil {
+		return false, fmt.Errorf("session_store_failed: %w", lerr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, errors.New("session_store_failed")
+	}
+	dbPath := filepath.Join(stateDir, sessionDBName)
+	container, err := openSessionContainer(dbPath)
+	if err != nil {
+		return false, fmt.Errorf("session_store_failed: %w", err)
+	}
+	device, derr := container.GetFirstDevice(ctx)
+	cerr := closeContainer(container)
+	if derr != nil {
+		return false, fmt.Errorf("session_store_failed: %w", derr)
+	}
+	if cerr != nil {
+		return false, fmt.Errorf("session_store_failed: %w", cerr)
+	}
+	if device == nil || device.ID == nil {
+		if err := clearLinkState(stateDir, onRowsRead); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	return true, nil
 }
 
 // run parses the command line and starts exactly one mode:
@@ -271,7 +353,7 @@ func acquireBridgeRun(stateDir string, onWrite func(string)) (string, func(), er
 // helpers are read here (OLYMPUS_WHATSAPP_STATE_DIR and
 // OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS). A missing or relative folder or missing
 // scope fails before touching disk or any provider.
-func run(args []string, deps bridgeDeps) error {
+func run(args []string, deps bridgeDeps) (retErr error) {
 	deps = fillBridgeDeps(deps)
 	flags := flag.NewFlagSet("olympus-whatsapp-bridge", flag.ContinueOnError)
 	listChats := flags.Bool("list-chats", false, "list contact and joined-group metadata from an already linked account; never captures messages")
@@ -318,20 +400,43 @@ func run(args []string, deps bridgeDeps) error {
 	configureDeviceIdentity()
 
 	if *listChats {
-		dbPath := filepath.Join(stateDir, sessionDBName)
-		if info, err := os.Lstat(dbPath); err != nil || !info.Mode().IsRegular() {
+		if _, err := os.Lstat(stateDir); errors.Is(err, os.ErrNotExist) {
 			return errors.New("session_not_paired")
+		} else if err != nil {
+			return fmt.Errorf("state_dir_unavailable: %w", err)
 		}
 		runLeaf, release, err := acquireBridgeRun(stateDir, deps.writeHook)
 		if err != nil {
 			return err
 		}
-		defer release()
+		defer func() {
+			if rerr := release(); rerr != nil {
+				log.Printf("olympus-whatsapp-bridge: cleanup failed: %v", rerr)
+				if retErr == nil {
+					retErr = rerr
+				}
+			}
+		}()
+		hasLinked, err := cleanupUnlinkedState(context.Background(), stateDir, deps.WaitingRowsRead)
+		if err != nil {
+			return err
+		}
+		if !hasLinked && deps.listChats == nil {
+			return errors.New("session_not_paired")
+		}
+		dbPath := filepath.Join(stateDir, sessionDBName)
+		if info, err := os.Lstat(dbPath); err != nil || !info.Mode().IsRegular() {
+			return errors.New("session_not_paired")
+		}
 		container, err := openSessionContainer(dbPath)
 		if err != nil {
-			return errors.New("session_store_failed")
+			return fmt.Errorf("session_store_failed: %w", err)
 		}
-		defer container.Close()
+		defer func() {
+			if cerr := closeContainer(container); cerr != nil && retErr == nil {
+				retErr = cerr
+			}
+		}()
 		if deps.listChats != nil {
 			return deps.listChats(stateDir, container)
 		}
@@ -341,35 +446,82 @@ func run(args []string, deps bridgeDeps) error {
 	}
 
 	if *unlink {
-		dbPath := filepath.Join(stateDir, sessionDBName)
-		if info, err := os.Lstat(dbPath); err != nil || !info.Mode().IsRegular() {
-			// Nothing was ever linked from here; no lock taken so no leaf is touched.
-			emptyWaitingStore(stateDir, deps.WaitingRowsRead)
-			clearHelperState(stateDir, false)
+		if _, err := os.Lstat(stateDir); errors.Is(err, os.ErrNotExist) {
 			fmt.Println(`{"unlinked":true}`)
 			return nil
+		} else if err != nil {
+			return fmt.Errorf("state_dir_unavailable: %w", err)
 		}
 		_, release, err := acquireBridgeRun(stateDir, deps.writeHook)
 		if err != nil {
 			return err
 		}
-		defer release()
-		container, err := openSessionContainer(dbPath)
+		released := false
+		defer func() {
+			if !released {
+				if rerr := release(); rerr != nil {
+					log.Printf("olympus-whatsapp-bridge: cleanup failed: %v", rerr)
+					if retErr == nil {
+						retErr = rerr
+					}
+				}
+			}
+		}()
+
+		stateRoot, err := openHelperDirRoot(stateDir)
 		if err != nil {
-			return errors.New("session_store_failed")
-		}
-		defer container.Close()
-		if deps.unlink != nil {
-			return deps.unlink(stateDir, container)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
-		if err := runUnlinkModeWith(ctx, container, deps); err != nil {
 			return err
 		}
-		_ = container.Close()
-		emptyWaitingStore(stateDir, deps.WaitingRowsRead)
-		clearHelperState(stateDir, true)
+		info, lerr := stateRoot.Lstat(sessionDBName)
+		closeReadOnly(stateRoot)
+		if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("session_store_failed: %w", lerr)
+		}
+
+		var unlinkErr error
+		if lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return errors.New("session_store_failed")
+			}
+			dbPath := filepath.Join(stateDir, sessionDBName)
+			container, err := openSessionContainer(dbPath)
+			if err != nil {
+				return fmt.Errorf("session_store_failed: %w", err)
+			}
+			if deps.unlink != nil {
+				uerr := deps.unlink(stateDir, container)
+				cerr := closeContainer(container)
+				if uerr != nil {
+					return uerr
+				}
+				return cerr
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			unlinkErr = runUnlinkModeWith(ctx, container, deps)
+			cancel()
+			if cerr := closeContainer(container); cerr != nil {
+				if unlinkErr == nil {
+					return cerr
+				}
+				return fmt.Errorf("%w: close session store: %v", unlinkErr, cerr)
+			}
+			if unlinkErr != nil && unlinkErr.Error() != "unlink_offline" {
+				return unlinkErr
+			}
+		}
+		if err := emptyWaitingStore(stateDir, deps.WaitingRowsRead); err != nil {
+			return fmt.Errorf("empty_waiting_store: %w", err)
+		}
+		if err := clearHelperState(stateDir, true); err != nil {
+			return err
+		}
+		if unlinkErr != nil {
+			return unlinkErr
+		}
+		released = true
+		if err := release(); err != nil {
+			return err
+		}
 		fmt.Println(`{"unlinked":true}`)
 		return nil
 	}
@@ -379,13 +531,27 @@ func run(args []string, deps bridgeDeps) error {
 		if err != nil {
 			return err
 		}
-		defer release()
+		defer func() {
+			if rerr := release(); rerr != nil {
+				log.Printf("olympus-whatsapp-bridge: cleanup failed: %v", rerr)
+				if retErr == nil {
+					retErr = rerr
+				}
+			}
+		}()
+		if _, err := cleanupUnlinkedState(context.Background(), stateDir, deps.WaitingRowsRead); err != nil {
+			return err
+		}
 		dbPath := filepath.Join(stateDir, sessionDBName)
 		container, err := openSessionContainer(dbPath)
 		if err != nil {
 			return fmt.Errorf("opening session store %s: %w", dbPath, err)
 		}
-		defer container.Close()
+		defer func() {
+			if cerr := closeContainer(container); cerr != nil && retErr == nil {
+				retErr = cerr
+			}
+		}()
 		if deps.pairOnly != nil {
 			return deps.pairOnly(stateDir, container)
 		}
@@ -396,15 +562,33 @@ func run(args []string, deps bridgeDeps) error {
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer func() {
+		if rerr := release(); rerr != nil {
+			log.Printf("olympus-whatsapp-bridge: cleanup failed: %v", rerr)
+			if retErr == nil {
+				retErr = rerr
+			}
+		}
+	}()
 
+	hasLinked, err := cleanupUnlinkedState(context.Background(), stateDir, deps.WaitingRowsRead)
+	if err != nil {
+		return err
+	}
 	spoolDir := filepath.Join(stateDir, spoolDirName)
 	dbPath := filepath.Join(stateDir, sessionDBName)
+	if !hasLinked && deps.capture == nil {
+		return errors.New("session_not_paired")
+	}
 	container, err := openSessionContainer(dbPath)
 	if err != nil {
 		return fmt.Errorf("opening session store %s: %w", dbPath, err)
 	}
-	defer container.Close()
+	defer func() {
+		if cerr := closeContainer(container); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
 	if deps.capture != nil {
 		return deps.capture(stateDir, spoolDir, allowed, container)
 	}
@@ -441,7 +625,7 @@ func runPairOnlyModeWith(stateDir, runLeaf string, container *sqlstore.Container
 		deps.checkWAVersion(ctx)
 	}
 	client := deps.newClient(device, &pairingDiagnosticLogger{stateDir: stateDir, leaf: runLeaf, unsupported: unsupported, onWrite: deps.writeHook})
-	keepHistoryForCapture(client, stateDir, runLeaf, deps.writeHook)
+	keepHistoryForCapture(client, stateDir, runLeaf, deps.writeHook, nil, nil)
 	return runPairOnly(ctx, client, container, stateDir, runLeaf, unsupported, deps.writeHook)
 }
 
@@ -469,7 +653,9 @@ func (l stderrWarnLogger) Sub(module string) waLog.Logger {
 	return stderrWarnLogger{w: l.w, module: l.module + "/" + module}
 }
 func (l stderrWarnLogger) write(level, msg string, args []interface{}) {
-	fmt.Fprintf(l.w, "[%s %s] %s\n", l.module, level, fmt.Sprintf(msg, args...))
+	if _, err := fmt.Fprintf(l.w, "[%s %s] %s\n", l.module, level, fmt.Sprintf(msg, args...)); err != nil {
+		return
+	}
 }
 
 func runPairOnly(ctx context.Context, client providerClient, container *sqlstore.Container, stateDir, runLeaf string, unsupported <-chan string, onWrite func(string)) (resultErr error) {
@@ -724,12 +910,18 @@ func writePairingStatus(stateDir string, status map[string]string) {
 }
 
 func writePairingStatusWith(stateDir, leaf string, status map[string]string, onWrite func(string)) {
-	data, _ := json.Marshal(status)
+	data, err := json.Marshal(status)
+	if err != nil {
+		log.Printf("olympus-whatsapp-bridge: encode pairing status: %v", err)
+		return
+	}
 	var beforeRename func()
 	if onWrite != nil {
 		beforeRename = func() { onWrite("pairing_status") }
 	}
-	_ = writeFileAtomicInDir(stateDir, leaf, pairingStatusName, append(data, '\n'), beforeRename)
+	if err := writeFileAtomicInDir(stateDir, leaf, pairingStatusName, append(data, '\n'), beforeRename); err != nil {
+		log.Printf("olympus-whatsapp-bridge: write pairing status: %v", err)
+	}
 }
 
 func pairingReceiptReady(authenticated bool, currentID, persistedID *types.JID) bool {
@@ -737,7 +929,11 @@ func pairingReceiptReady(authenticated bool, currentID, persistedID *types.JID) 
 }
 
 func emitPairingEvent(event map[string]any) {
-	payload, _ := json.Marshal(event)
+	payload, err := json.Marshal(event)
+	if err != nil {
+		log.Printf("olympus-whatsapp-bridge: encode pairing event: %v", err)
+		return
+	}
 	fmt.Println(string(payload))
 }
 
@@ -802,10 +998,11 @@ func existingSessionConnectedLogLine() string {
 
 // startCapture runs the one 2.0 capture mode (--capture-approved). Earlier
 // leaves have already been settled and runLeaf created by acquireBridgeRun.
-// It refuses an unpaired store, prunes out-of-scope waiting media, enforces
-// scope where each record is made, publishes one name record per approved chat
-// in the group-name snapshot, and exits cleanly on signal, deps.stop, or a
-// fatal session event.
+// It refuses an unpaired store, enforces scope where each record is made (and
+// for waiting media only while connected), uses manual history download so
+// history has one road (Rules 1-3), publishes one name record per approved
+// chat through the single name writer (13:18Z), and exits cleanly on signal,
+// deps.stop, or a fatal session event.
 func startCapture(stateDir, spoolDir, runLeaf string, allowed map[string]struct{}, container *sqlstore.Container, deps bridgeDeps) error {
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -821,7 +1018,8 @@ func startCapture(stateDir, spoolDir, runLeaf string, allowed map[string]struct{
 	client := deps.newClient(device, waLog.Stdout("Client", "INFO", true))
 	defer forgetClientGroupNames(client)
 	defer forgetClientCommunities(client)
-	allow := newScopeGate(allowed, communityLookupFor(runCtx, client))
+	communityLookup := communityLookupFor(runCtx, client)
+	allow := newScopeGate(allowed, communityLookup)
 
 	writer := newSpoolWriter(spoolDir)
 	writer.leaf = runLeaf
@@ -834,6 +1032,7 @@ func startCapture(stateDir, spoolDir, runLeaf string, allowed map[string]struct{
 	audioStore := newAudioMediaStore(stateDir, client)
 	defer audioStore.close()
 	audioStore.allow = allow
+	audioStore.decideScope = newScopeDecider(allowed, communityLookup)
 	audioStore.allowed = allowed
 	audioStore.setLeaf(runLeaf)
 	audioStore.floor.space = deps.space
@@ -841,20 +1040,27 @@ func startCapture(stateDir, spoolDir, runLeaf string, allowed map[string]struct{
 	audioStore.floor.onWrite = deps.writeHook
 	audioStore.floor.configureWaiting(deps.WaitingPageSize, deps.WaitingRowsRead)
 	audioStore.setWriteHook(deps.writeHook)
+	writer.floor = audioStore.floor
 
 	cache := groupNamesFor(runCtx, client, stateDir)
-	var initialNames map[string]string
+	var initialChats []types.JID
 	if cache != nil {
 		cache.leaf = runLeaf
 		cache.allow = allow
 		cache.now = deps.now
 		cache.onWrite = deps.writeHook
+		cache.status = writer.status
 		cache.publish = writer.enqueue
-		initialNames = cache.cloneNames()
+		initialChats = cache.knownChats()
 	}
 
-	audioStore.pruneWaiting()
-	writer.status.setUnrecognizedFiles(countUnrecognizedHelperFiles(stateDir))
+	if unrecognized, uerr := countUnrecognizedHelperFiles(stateDir); uerr != nil {
+		log.Printf("olympus-whatsapp-bridge: count unrecognized helper files: %v", uerr)
+		writer.status.recordError()
+		writer.status.setUnrecognizedFiles(unrecognized)
+	} else {
+		writer.status.setUnrecognizedFiles(unrecognized)
+	}
 
 	audioStore.floor.onRoom = func() { audioStore.drainWaiting(runCtx, writer.enqueueWait) }
 	watchDone := make(chan struct{})
@@ -864,32 +1070,61 @@ func startCapture(stateDir, spoolDir, runLeaf string, allowed map[string]struct{
 	}()
 	go writer.run()
 
+	wakeHistory := make(chan struct{}, 1)
+	pokeHistory := func() {
+		select {
+		case wakeHistory <- struct{}{}:
+		default:
+		}
+	}
+	keepHistoryForCapture(client, stateDir, runLeaf, deps.writeHook, pokeHistory, writer.status.recordError)
+
 	fatalEvents := make(chan string, 1)
 	markReady := readinessPublisherWithLeaf(stateDir, runLeaf, client.IsLoggedIn, fatalEvents, deps.writeHook)
+	startupNamesDone := make(chan struct{})
 	var bg sync.WaitGroup
 	client.AddEventHandler(func(evt any) {
-		handleEventWithBG(runCtx, client, audioStore, writer, fatalEvents, markReady, allowed, &bg, evt)
+		handleEventWithCapture(runCtx, client, audioStore, writer, fatalEvents, markReady, allowed, &bg, stateDir, runLeaf, deps.writeHook, pokeHistory, startupNamesDone, evt)
 	})
 
 	if err := connectWithBackoff(runCtx, client); err != nil {
+		close(startupNamesDone)
 		cancel()
 		client.Disconnect()
+		bg.Wait()
 		<-watchDone
 		writer.close()
 		return err
 	}
 	log.Print(existingSessionConnectedLogLine())
 
-	// Publish one name record per approved chat in the startup snapshot
-	// (Ruling 3), then drain kept history and waiting media under the current scope.
+	// Publish one name record per approved chat from the single name table
+	// (13:18Z), then drain kept history and waiting media while connected.
 	bg.Add(1)
 	go func() {
 		defer bg.Done()
 		if cache != nil {
-			cache.publishApprovedSnapshot(initialNames, allow, writer.enqueueWait)
+			cache.publishApprovedChats(initialChats)
 		}
+		close(startupNamesDone)
 		drainKeptHistory(runCtx, client, audioStore, writer, allowed, stateDir)
 		audioStore.drainWaiting(runCtx, writer.enqueueWait)
+		if deps.stop != nil {
+			select {
+			case <-wakeHistory:
+				drainKeptHistory(runCtx, client, audioStore, writer, allowed, stateDir)
+			default:
+			}
+			return
+		}
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-wakeHistory:
+				drainKeptHistory(runCtx, client, audioStore, writer, allowed, stateDir)
+			}
+		}
 	}()
 
 	if deps.stop != nil {
@@ -1012,7 +1247,7 @@ func resolveStateDir(raw string, create bool) (string, error) {
 		}
 		return dir, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", errors.New("state_dir_unavailable")
+		return "", fmt.Errorf("state_dir_unavailable: %w", err)
 	}
 	if !create {
 		return dir, nil
@@ -1050,10 +1285,10 @@ func connectWithBackoff(ctx context.Context, client providerClient) error {
 // out-of-scope one is dropped before any other work, including the audio
 // download, so nothing about it reaches the spool or the media cache.
 func handleEvent(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, fatalEvents chan<- string, markReady func(), allowed map[string]struct{}, evt any) {
-	handleEventWithBG(ctx, client, audioStore, writer, fatalEvents, markReady, allowed, nil, evt)
+	handleEventWithCapture(ctx, client, audioStore, writer, fatalEvents, markReady, allowed, nil, "", "", nil, nil, nil, evt)
 }
 
-func handleEventWithBG(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, fatalEvents chan<- string, markReady func(), allowed map[string]struct{}, bg *sync.WaitGroup, evt any) {
+func handleEventWithCapture(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, fatalEvents chan<- string, markReady func(), allowed map[string]struct{}, bg *sync.WaitGroup, stateDir, runLeaf string, onWrite func(string), wakeHistory func(), startupNamesDone <-chan struct{}, evt any) {
 	switch v := evt.(type) {
 	case *events.Message:
 		if !captureAllowed(v.Info.Chat, allowed, communityLookupFor(ctx, client)) {
@@ -1072,9 +1307,11 @@ func handleEventWithBG(ctx context.Context, client providerClient, audioStore *a
 			}
 		}
 	case *events.HistorySync:
-		// The SDK dispatches these from its own history goroutine, never the
-		// live event loop, so spooling may wait for queue room (#852).
-		spoolHistorySync(ctx, client, audioStore, writer, allowed, v.Data)
+		// Capture sets manual history download so whatsmeow never fires this
+		// event in production (Rule 2); synthetic test events spool directly.
+		if v.Data != nil && writer != nil {
+			spoolHistorySyncWithCompletion(ctx, client, audioStore, writer, allowed, v.Data, nil)
+		}
 	case *events.Disconnected:
 		writer.markConnected(false)
 		log.Printf("olympus-whatsapp-bridge: disconnected; whatsmeow auto-reconnect will retry with backoff")
@@ -1083,14 +1320,24 @@ func handleEventWithBG(ctx context.Context, client providerClient, audioStore *a
 		log.Printf("olympus-whatsapp-bridge: connected")
 		if writer != nil {
 			if cache := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)); cache != nil {
+				seed := func() {
+					if startupNamesDone != nil {
+						select {
+						case <-startupNamesDone:
+						case <-ctx.Done():
+							return
+						}
+					}
+					cache.seedFromJoined()
+				}
 				if bg != nil {
 					bg.Add(1)
 					go func() {
 						defer bg.Done()
-						cache.seedFromJoined()
+						seed()
 					}()
 				} else {
-					go cache.seedFromJoined()
+					go seed()
 				}
 			}
 		}
@@ -1365,10 +1612,11 @@ type audioMediaStore struct {
 	leaf       string
 	downloader mediaDownloader
 	// The free-space floor and the downloads waiting for it, shared by every kind (media_waiting.go).
-	floor   *mediaFloor
-	allow   scopeGate
-	allowed map[string]struct{}
-	onWrite func(string)
+	floor       *mediaFloor
+	allow       scopeGate
+	decideScope scopeDecider
+	allowed     map[string]struct{}
+	onWrite     func(string)
 	// Pictures and videos are saved beside the voice notes inside the hand-over,
 	// each kind in its own folder (nil: that kind keeps metadata only).
 	images *audioMediaStore
@@ -1641,7 +1889,11 @@ func savedNameFromStores(ctx context.Context, contacts contactLookup, lids lidLo
 		return ""
 	}
 	contact, err := contacts.GetContact(ctx, jid)
-	if err != nil || !contact.Found {
+	if err != nil {
+		log.Printf("olympus-whatsapp-bridge: lookup sender contact: %v", err)
+		return ""
+	}
+	if !contact.Found {
 		return ""
 	}
 	return sanitizePreviewField(contact.FullName, senderContactNameMaxBytes)
@@ -1649,7 +1901,11 @@ func savedNameFromStores(ctx context.Context, contacts contactLookup, lids lidLo
 
 func contactDisplayName(ctx context.Context, contacts contactLookup, jid types.JID) string {
 	contact, err := contacts.GetContact(ctx, jid)
-	if err != nil || !contact.Found {
+	if err != nil {
+		log.Printf("olympus-whatsapp-bridge: lookup contact display name: %v", err)
+		return ""
+	}
+	if !contact.Found {
 		return ""
 	}
 	return contactInfoDisplayName(contact)
@@ -1672,12 +1928,50 @@ func spoolSeqPath(stateDir string) string {
 	return filepath.Join(stateDir, spoolSeqName)
 }
 
-func readSpoolSeq(path string) uint64 {
-	raw, err := os.ReadFile(path)
+// readSpoolSeqStrict reads spool-seq strictly (13:18Z and Rule 5): a file that
+// cannot be read or parsed stops the bridge. Only an absent file (os.ErrNotExist)
+// is seeded from the highest issued batch number currently in spool/.
+func readSpoolSeqStrict(stateDir string) (uint64, error) {
+	stateRoot, err := openHelperDirRoot(stateDir)
 	if err != nil {
-		return 0
+		return 0, err
 	}
-	n, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	defer closeReadOnly(stateRoot)
+	raw, err := stateRoot.ReadFile(spoolSeqName)
+	if err == nil {
+		n, perr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+		if perr != nil {
+			return 0, fmt.Errorf("parsing %s: %w", spoolSeqName, perr)
+		}
+		return n, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("reading %s: %w", spoolSeqName, err)
+	}
+	spoolRoot, oerr := openNoFollowDir(stateRoot, spoolDirName)
+	if oerr != nil {
+		if errors.Is(oerr, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, oerr
+	}
+	defer closeReadOnly(spoolRoot)
+	var maxSeq uint64
+	err = forEachRootDirName(spoolRoot, func(name string) error {
+		if len(name) != 26 || !strings.HasSuffix(name, ".jsonl") {
+			return nil
+		}
+		n, perr := strconv.ParseUint(name[:20], 10, 64)
+		if perr == nil && n > maxSeq {
+			maxSeq = n
+		}
+		return nil
+	})
+	return maxSeq, err
+}
+
+func readSpoolSeq(path string) uint64 {
+	n, err := readSpoolSeqStrict(filepath.Dir(path))
 	if err != nil {
 		return 0
 	}
@@ -1686,14 +1980,18 @@ func readSpoolSeq(path string) uint64 {
 
 // spoolWriter serializes all hand-over writes through one goroutine. Each batch
 // is built inside the run's leaf as one directory (building/<id>/) holding its
-// records.jsonl and media files, marked ready by one rename (ready/<id>/), and
-// published by publishReadyBatch. Scope is checked only where a record is made.
+// records.jsonl, media files, and optional completion.json, marked ready by
+// one rename (ready/<id>/), and published by publishReadyBatch. Scope is
+// checked only where a record is made.
 type spoolWriter struct {
 	spoolDir     string
 	leaf         string
 	leafBatchSeq uint64
+	floor        *mediaFloor
 	records      chan spoolRecord
 	done         chan struct{}
+	compMu       sync.Mutex
+	compCh       chan struct{}
 	status       *captureStatus
 	now          func() time.Time
 	onWrite      func(string)
@@ -1704,8 +2002,36 @@ func newSpoolWriter(spoolDir string) *spoolWriter {
 		spoolDir: spoolDir,
 		records:  make(chan spoolRecord, spoolQueueSize),
 		done:     make(chan struct{}),
+		compCh:   make(chan struct{}),
 		status:   newCaptureStatus(spoolDir),
 		now:      time.Now,
+	}
+}
+
+func (w *spoolWriter) notifyCompletion() {
+	if w == nil {
+		return
+	}
+	w.compMu.Lock()
+	close(w.compCh)
+	w.compCh = make(chan struct{})
+	w.compMu.Unlock()
+}
+
+func (w *spoolWriter) waitCompletion(ctx context.Context) bool {
+	if w == nil {
+		return false
+	}
+	w.compMu.Lock()
+	ch := w.compCh
+	w.compMu.Unlock()
+	select {
+	case <-ch:
+		return true
+	case <-w.done:
+		return false
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -1717,7 +2043,9 @@ func (w *spoolWriter) removeStagedMedia(leaf, mediaPath string) {
 	if !ok {
 		return
 	}
-	_ = removeBridgeOwned(helperDirOf(w.spoolDir), removeFileInLeaf, spoolTmpRel, leaf, rel)
+	if err := removeBridgeOwned(helperDirOf(w.spoolDir), removeFileInLeaf, spoolTmpRel, leaf, rel); err != nil {
+		log.Printf("olympus-whatsapp-bridge: remove dropped staged media %s: %v", mediaPath, err)
+	}
 }
 
 func (w *spoolWriter) enqueue(rec spoolRecord) {
@@ -1782,12 +2110,13 @@ func (w *spoolWriter) close() {
 	<-w.done
 }
 
-// settleEarlierLeaves settles and removes every earlier tagged leaf under
-// spool/.tmp/ before a run creates its own leaf (Rulings 1 and 2). It moves
-// staged history notifications, publishes each ready batch directory in order
-// without reading any record, and removes each leaf tree whole.
+// settleEarlierLeaves settles and removes every earlier tagged leaf (and reaps
+// any unfinished/stranded empty generated leaf, Rule 7) under spool/.tmp/
+// before a run creates its own leaf. It moves staged history notifications,
+// publishes each ready batch directory in order (including applying its
+// completion.json), and removes each leaf tree whole.
 func settleEarlierLeaves(stateDir string, onWrite func(string)) error {
-	return forEachTaggedLeaf(stateDir, spoolTmpRel, func(oldLeaf string) error {
+	if err := forEachTaggedLeafAt(stateDir, spoolTmpRel, onWrite, func(oldLeaf string) error {
 		if err := moveStagedHistoryFromLeaf(stateDir, oldLeaf); err != nil {
 			return err
 		}
@@ -1795,7 +2124,44 @@ func settleEarlierLeaves(stateDir string, onWrite func(string)) error {
 			return err
 		}
 		return removeBridgeOwnedAt(stateDir, removeLeafTree, spoolTmpRel, oldLeaf, nil, onWrite)
+	}); err != nil {
+		return err
+	}
+	return reapUnfinishedHistoryLeaves(stateDir, onWrite)
+}
+
+func reapUnfinishedHistoryLeaves(stateDir string, onWrite func(string)) error {
+	parent, err := openTaggedParent(stateDir, historyPendingRel...)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var unfinished []string
+	err = forEachRootDirName(parent, func(name string) error {
+		if name == bridgeDirTagName || !isHex32(name) || len(unfinished) >= dirScanPageSize {
+			return nil
+		}
+		state, serr := leafDirState(parent, name)
+		if serr != nil {
+			return serr
+		}
+		if state == dirUnfinishedMake {
+			unfinished = append(unfinished, name)
+		}
+		return nil
 	})
+	closeReadOnly(parent)
+	if err != nil {
+		return err
+	}
+	for _, leaf := range unfinished {
+		if err := removeBridgeOwnedAt(stateDir, removeUnfinishedLeaf, historyPendingRel, leaf, nil, onWrite); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func settleReadyBatchesInLeaf(stateDir, oldLeaf string, onWrite func(string)) error {
@@ -1808,7 +2174,7 @@ func settleReadyBatchesInLeaf(stateDir, oldLeaf string, onWrite func(string)) er
 			return err
 		}
 		readyRoot, err := openNoFollowDir(leafRoot, "ready")
-		_ = leafRoot.Close()
+		closeReadOnly(leafRoot)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -1818,7 +2184,13 @@ func settleReadyBatchesInLeaf(stateDir, oldLeaf string, onWrite func(string)) er
 		var nextBatch string
 		err = forEachRootDirName(readyRoot, func(name string) error {
 			info, lerr := readyRoot.Lstat(name)
-			if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			if lerr != nil {
+				if errors.Is(lerr, os.ErrNotExist) {
+					return nil
+				}
+				return lerr
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 				return nil
 			}
 			if nextBatch == "" || name < nextBatch {
@@ -1826,7 +2198,7 @@ func settleReadyBatchesInLeaf(stateDir, oldLeaf string, onWrite func(string)) er
 			}
 			return nil
 		})
-		_ = readyRoot.Close()
+		closeReadOnly(readyRoot)
 		if err != nil || nextBatch == "" {
 			return err
 		}
@@ -1836,80 +2208,126 @@ func settleReadyBatchesInLeaf(stateDir, oldLeaf string, onWrite func(string)) er
 	}
 }
 
+func readBatchCompletion(batchRoot *os.Root) (batchCompletion, error) {
+	var comp batchCompletion
+	raw, err := batchRoot.ReadFile(completionFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return comp, nil
+	}
+	if err != nil {
+		return comp, err
+	}
+	if err := json.Unmarshal(raw, &comp); err != nil {
+		return comp, fmt.Errorf("decoding %s: %w", completionFileName, err)
+	}
+	return comp, nil
+}
+
+func applyBatchCompletion(stateDir string, floor *mediaFloor, comp batchCompletion) error {
+	for _, row := range comp.WaitingRows {
+		if err := deleteWaitingRowAt(stateDir, floor, row); err != nil {
+			return err
+		}
+	}
+	for _, hf := range comp.HistoryFiles {
+		if err := removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, hf.Leaf, []string{hf.Name}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // publishReadyBatch is the single publisher of a ready batch directory
-// spool/.tmp/<leaf>/ready/<batchID>/ (Ruling 1): link each media file into
-// spool/media/, move records.jsonl into spool/<seq>.jsonl, then remove the
-// ready batch directory. If records.jsonl is already gone (a crash after the
-// record move), it skips publishing and removes the leftover directory.
+// spool/.tmp/<leaf>/ready/<batchID>/ (Ruling 1, Seventh Step Rule 1): link
+// each media file into spool/media/, move records.jsonl into spool/<seq>.jsonl,
+// apply completion.json (retiring waiting rows and kept history notifications),
+// and remove the ready batch directory last.
 func publishReadyBatch(stateDir, leaf, batchID string, onWrite func(string)) error {
+	return publishReadyBatchWithFloor(stateDir, leaf, batchID, nil, onWrite)
+}
+
+func publishReadyBatchWithFloor(stateDir, leaf, batchID string, floor *mediaFloor, onWrite func(string)) error {
 	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, leaf)
 	if err != nil {
 		return err
 	}
 	readyRoot, err := openNoFollowDir(leafRoot, "ready")
-	_ = leafRoot.Close()
+	closeReadOnly(leafRoot)
 	if err != nil {
 		return err
 	}
 	batchRoot, err := openNoFollowDir(readyRoot, batchID)
-	_ = readyRoot.Close()
+	closeReadOnly(readyRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
-	recInfo, err := batchRoot.Lstat("records.jsonl")
-	_ = batchRoot.Close()
-	if errors.Is(err, os.ErrNotExist) {
-		return removeBridgeOwned(stateDir, removeDirInLeaf, spoolTmpRel, leaf, []string{"ready", batchID})
+	comp, cerr := readBatchCompletion(batchRoot)
+	if cerr != nil {
+		closeReadOnly(batchRoot)
+		return cerr
 	}
-	if err != nil {
-		return err
+	recInfo, rerr := batchRoot.Lstat("records.jsonl")
+	closeReadOnly(batchRoot)
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return rerr
 	}
-	if recInfo.Mode()&os.ModeSymlink != 0 || !recInfo.Mode().IsRegular() {
-		return fmt.Errorf("non-regular ready batch record file in %s", batchID)
-	}
-
-	if _, err := linkBatchMediaToHandover(stateDir, leaf, batchID, onWrite); err != nil {
-		return err
-	}
-
-	spoolRoot, err := openTaggedParent(stateDir, spoolDirName)
-	if err != nil {
-		return err
-	}
-	defer spoolRoot.Close()
-
-	seqPath := spoolSeqPath(stateDir)
-	next := readSpoolSeq(seqPath) + 1
-	for {
-		finalBase := fmt.Sprintf("%020d.jsonl", next)
-		if _, statErr := spoolRoot.Lstat(finalBase); errors.Is(statErr, os.ErrNotExist) {
-			break
+	if rerr == nil {
+		if recInfo.Mode()&os.ModeSymlink != 0 || !recInfo.Mode().IsRegular() {
+			return fmt.Errorf("non-regular ready batch record file in %s", batchID)
 		}
-		next++
+		if _, err := linkBatchMediaToHandover(stateDir, leaf, batchID, onWrite); err != nil {
+			return err
+		}
+		spoolRoot, err := openTaggedParent(stateDir, spoolDirName)
+		if err != nil {
+			return err
+		}
+		defer closeReadOnly(spoolRoot)
+
+		seqPath := spoolSeqPath(stateDir)
+		curSeq, err := readSpoolSeqStrict(stateDir)
+		if err != nil {
+			return err
+		}
+		next := curSeq + 1
+		for {
+			finalBase := fmt.Sprintf("%020d.jsonl", next)
+			if _, statErr := spoolRoot.Lstat(finalBase); errors.Is(statErr, os.ErrNotExist) {
+				break
+			} else if statErr != nil {
+				return statErr
+			}
+			next++
+		}
+		var beforeSeqRename func()
+		if onWrite != nil {
+			beforeSeqRename = func() { onWrite("spool_seq") }
+		}
+		if err := writeFileAtomicInDir(stateDir, leaf, spoolSeqName, []byte(fmt.Sprintf("%d\n", next)), beforeSeqRename); err != nil {
+			return fmt.Errorf("persisting spool sequence %s: %w", seqPath, err)
+		}
+		finalBase := fmt.Sprintf("%020d.jsonl", next)
+		srcRel := spoolTmpDirName + "/" + leaf + "/ready/" + batchID + "/records.jsonl"
+		if err := renameToNewInRoot(spoolRoot, srcRel, finalBase); err != nil {
+			return fmt.Errorf("publishing batch %s: %w", finalBase, err)
+		}
+		if err := syncDir(filepath.Join(stateDir, spoolDirName)); err != nil {
+			return err
+		}
+		if onWrite != nil {
+			onWrite("batch_after_record_move")
+		}
 	}
-	var beforeSeqRename func()
-	if onWrite != nil {
-		beforeSeqRename = func() { onWrite("spool_seq") }
-	}
-	if err := writeFileAtomicInDir(stateDir, leaf, spoolSeqName, []byte(fmt.Sprintf("%d\n", next)), beforeSeqRename); err != nil {
-		return fmt.Errorf("persisting spool sequence %s: %w", seqPath, err)
-	}
-	finalBase := fmt.Sprintf("%020d.jsonl", next)
-	srcRel := spoolTmpDirName + "/" + leaf + "/ready/" + batchID + "/records.jsonl"
-	if err := renameToNewInRoot(spoolRoot, srcRel, finalBase); err != nil {
-		return fmt.Errorf("publishing batch %s: %w", finalBase, err)
-	}
-	syncDir(filepath.Join(stateDir, spoolDirName))
-	if onWrite != nil {
-		onWrite("batch_after_record_move")
+	if err := applyBatchCompletion(stateDir, floor, comp); err != nil {
+		return err
 	}
 	return removeBridgeOwned(stateDir, removeDirInLeaf, spoolTmpRel, leaf, []string{"ready", batchID})
 }
 
-func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
+func (w *spoolWriter) writeBatch(batch []spoolRecord) (retErr error) {
 	if len(batch) == 0 {
 		return nil
 	}
@@ -1919,9 +2337,16 @@ func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
 	}
 	nowStr := clock().UTC().Format(time.RFC3339Nano)
 	prepared := make([]spoolRecord, len(batch))
+	var comp batchCompletion
 	for i, rec := range batch {
 		if rec.SavedAt == "" {
 			rec.SavedAt = nowStr
+		}
+		if rec.retireWaiting != nil {
+			comp.WaitingRows = append(comp.WaitingRows, *rec.retireWaiting)
+		}
+		if rec.retireHistory != nil {
+			comp.HistoryFiles = append(comp.HistoryFiles, *rec.retireHistory)
 		}
 		prepared[i] = rec
 	}
@@ -1931,7 +2356,7 @@ func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
 	if err != nil {
 		return fmt.Errorf("preparing spool dir %s: %w", w.spoolDir, err)
 	}
-	_ = tmpParent.Close()
+	closeReadOnly(tmpParent)
 
 	useLeaf := w.leaf
 	if useLeaf == "" {
@@ -1940,14 +2365,16 @@ func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
 			return err
 		}
 		defer func() {
-			_ = removeBridgeOwned(helperDir, removeLeafTree, spoolTmpRel, useLeaf, nil)
+			if cerr := removeBridgeOwned(helperDir, removeLeafTree, spoolTmpRel, useLeaf, nil); cerr != nil && retErr == nil {
+				retErr = cerr
+			}
 		}()
 	}
 	leafRoot, err := openTaggedLeaf(helperDir, spoolTmpRel, useLeaf)
 	if err != nil {
 		return err
 	}
-	defer leafRoot.Close()
+	defer closeReadOnly(leafRoot)
 
 	w.leafBatchSeq++
 	batchID := fmt.Sprintf("%020d", w.leafBatchSeq)
@@ -1955,17 +2382,19 @@ func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
 	if err != nil {
 		return err
 	}
-	defer buildDir.Close()
+	defer closeReadOnly(buildDir)
 	promoted := false
 	defer func() {
 		if !promoted {
-			_ = removeBridgeOwned(helperDir, removeDirInLeaf, spoolTmpRel, useLeaf, []string{"building", batchID})
+			if cerr := removeBridgeOwned(helperDir, removeDirInLeaf, spoolTmpRel, useLeaf, []string{"building", batchID}); cerr != nil {
+				log.Printf("olympus-whatsapp-bridge: cleanup unready batch %s: %v", batchID, cerr)
+			}
 		}
 	}()
 
 	for _, rec := range prepared {
 		if rec.MediaPath != "" {
-			if err := moveMediaIntoBatch(leafRoot, batchID, rec.MediaPath); err != nil {
+			if err := moveMediaIntoBatch(leafRoot, batchID, rec.MediaPath, w.leaf != ""); err != nil {
 				return fmt.Errorf("staging batch media %s: %w", rec.MediaPath, err)
 			}
 		}
@@ -1976,56 +2405,70 @@ func (w *spoolWriter) writeBatch(batch []spoolRecord) error {
 		return fmt.Errorf("creating batch records in %s: %w", w.spoolDir, err)
 	}
 	if err := recFile.Chmod(0o600); err != nil {
-		_ = recFile.Close()
-		return err
+		return errors.Join(err, recFile.Close())
 	}
 	for i, rec := range prepared {
 		line, err := json.Marshal(rec)
 		if err != nil {
-			_ = recFile.Close()
-			return fmt.Errorf("encoding spool record: %w", err)
+			return errors.Join(fmt.Errorf("encoding spool record: %w", err), recFile.Close())
 		}
 		if w.onWrite != nil && i == len(prepared)-1 && len(line) > 2 {
 			half := len(line) / 2
 			if _, err := recFile.Write(line[:half]); err != nil {
-				_ = recFile.Close()
-				return fmt.Errorf("writing batch records %s: %w", batchID, err)
+				return errors.Join(fmt.Errorf("writing batch records %s: %w", batchID, err), recFile.Close())
 			}
 			w.onWrite("batch_temp_before_sync")
 			if _, err := recFile.Write(append(line[half:], '\n')); err != nil {
-				_ = recFile.Close()
-				return fmt.Errorf("writing batch records %s: %w", batchID, err)
+				return errors.Join(fmt.Errorf("writing batch records %s: %w", batchID, err), recFile.Close())
 			}
 			continue
 		}
 		if _, err := recFile.Write(append(line, '\n')); err != nil {
-			_ = recFile.Close()
-			return fmt.Errorf("writing batch records %s: %w", batchID, err)
+			return errors.Join(fmt.Errorf("writing batch records %s: %w", batchID, err), recFile.Close())
 		}
 	}
 	if err := recFile.Sync(); err != nil {
-		_ = recFile.Close()
-		return fmt.Errorf("fsync batch %s: %w", batchID, err)
+		return errors.Join(fmt.Errorf("fsync batch %s: %w", batchID, err), recFile.Close())
 	}
 	if err := recFile.Close(); err != nil {
 		return fmt.Errorf("closing batch %s: %w", batchID, err)
 	}
-	syncDir(filepath.Join(helperDir, spoolDirName, spoolTmpDirName, useLeaf, "building", batchID))
+	hasCompletion := len(comp.WaitingRows) > 0 || len(comp.HistoryFiles) > 0
+	if hasCompletion {
+		compBytes, err := json.Marshal(comp)
+		if err != nil {
+			return fmt.Errorf("encoding batch completion %s: %w", batchID, err)
+		}
+		if err := writePrivateFile(buildDir, completionFileName, append(compBytes, '\n')); err != nil {
+			return fmt.Errorf("writing batch completion %s: %w", batchID, err)
+		}
+	}
+	if err := syncDir(filepath.Join(helperDir, spoolDirName, spoolTmpDirName, useLeaf, "building", batchID)); err != nil {
+		return err
+	}
 
 	readyParent, err := ensureSubdirInLeaf(leafRoot, "ready")
 	if err != nil {
 		return err
 	}
-	_ = readyParent.Close()
+	closeReadOnly(readyParent)
 	if err := renameToNewInRoot(leafRoot, "building/"+batchID, "ready/"+batchID); err != nil {
 		return fmt.Errorf("marking batch ready %s: %w", batchID, err)
 	}
 	promoted = true
-	syncDir(filepath.Join(helperDir, spoolDirName, spoolTmpDirName, useLeaf, "ready"))
+	if err := syncDir(filepath.Join(helperDir, spoolDirName, spoolTmpDirName, useLeaf, "ready")); err != nil {
+		return err
+	}
 	if w.onWrite != nil {
 		w.onWrite("batch_temp_after_sync")
 	}
-	return publishReadyBatch(helperDir, useLeaf, batchID, w.onWrite)
+	if err := publishReadyBatchWithFloor(helperDir, useLeaf, batchID, w.floor, w.onWrite); err != nil {
+		return err
+	}
+	if hasCompletion {
+		w.notifyCompletion()
+	}
+	return nil
 }
 
 // --- Pairing QR ---------------------------------------------------------------
@@ -2072,6 +2515,7 @@ func runUnlinkModeWith(ctx context.Context, container *sqlstore.Container, deps 
 		return nil
 	}
 	client := deps.newClient(device, waLog.Noop)
+	client.SetManualHistorySyncDownload(true)
 	defer client.Disconnect()
 	if err := client.ConnectContext(ctx); err == nil &&
 		waitForPairingAuthentication(ctx, func() bool { return client.IsConnected() && client.IsLoggedIn() }, 20*time.Second) {

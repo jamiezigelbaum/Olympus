@@ -13,9 +13,11 @@ package main
 //   - Keys stay inside the helper: media waiting for disk room lives in the
 //     bridge's own SQLite file beside session.db (media-waiting.db, mode 0600,
 //     no message text), never loaded whole into memory (Rule 8). Adding is one
-//     insert, fetching reads bounded pages, finishing is one delete, pruning
-//     by scope is one SQL statement (or paged distinct-group prune when a
-//     community lookup is required), and unlink empties the table.
+//     INSERT OR REPLACE (advancing seq so an older completion never deletes a
+//     newer row), fetching reads bounded pages, scope is asked only while
+//     connected in drainWaiting with a three-state decision (yes/no/unknown;
+//     only "no" removes), and finishing a fetched row is applied by the ready
+//     batch's completion file (Rule 1).
 //   - The capture status receipt says media is waiting for disk space, with
 //     no count, while media is waiting and the volume is below the floor.
 
@@ -25,9 +27,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -181,7 +183,9 @@ func (q *mediaFloor) close() {
 	q.db = nil
 	q.mu.Unlock()
 	if db != nil {
-		_ = db.Close()
+		if err := db.Close(); err != nil {
+			log.Printf("olympus-whatsapp-bridge: close waiting media database: %v", err)
+		}
 	}
 }
 
@@ -218,7 +222,7 @@ func openWaitingSQLite(stateDir string, create bool) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer stateRoot.Close()
+	defer closeReadOnly(stateRoot)
 	for _, name := range []string{
 		waitingDBName,
 		waitingDBName + "-wal",
@@ -242,10 +246,11 @@ func openWaitingSQLite(stateDir string, create bool) (*sql.DB, error) {
 	db.SetMaxOpenConns(1)
 	if create {
 		if _, err := db.Exec(waitingSchemaSQL); err != nil {
-			_ = db.Close()
-			return nil, err
+			return nil, errors.Join(err, db.Close())
 		}
-		_ = os.Chmod(dbPath, 0o600)
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
 	}
 	return db, nil
 }
@@ -262,40 +267,89 @@ func (q *mediaFloor) openDBLocked(create bool) (*sql.DB, error) {
 	return db, nil
 }
 
-// emptyWaitingStore clears every row from media-waiting.db on --unlink with
-// one statement (Ruling 5).
-func emptyWaitingStore(stateDir string, onRowsRead func(int)) {
+// emptyWaitingStore clears every row from media-waiting.db with one statement
+// (Rule 6 and Rule 8). Returns an error if the database cannot be opened or
+// cleared (Rule 5); an absent database is already empty.
+func emptyWaitingStore(stateDir string, onRowsRead func(int)) error {
 	db, err := openWaitingSQLite(stateDir, false)
 	if err != nil {
-		if onRowsRead != nil && errors.Is(err, os.ErrNotExist) {
-			onRowsRead(0)
+		if errors.Is(err, os.ErrNotExist) {
+			if onRowsRead != nil {
+				onRowsRead(0)
+			}
+			return nil
 		}
-		return
+		return err
 	}
-	defer db.Close()
-	_, _ = db.Exec("DELETE FROM media_waiting")
+	_, execErr := db.Exec("DELETE FROM media_waiting")
+	closeErr := db.Close()
 	if onRowsRead != nil {
 		onRowsRead(0)
 	}
+	return errors.Join(execErr, closeErr)
+}
+
+// deleteWaitingRowAt deletes one waiting row by sequence number and message
+// key (Rule 1), so an older completion can never remove a newer row for the
+// same message. Used both by live publish (via mediaFloor) and startup settle.
+func deleteWaitingRowAt(stateDir string, floor *mediaFloor, row waitingRowCompletion) error {
+	if floor != nil {
+		return floor.deleteWaitingRow(row.Seq, row.ChatJID, row.MsgID)
+	}
+	db, err := openWaitingSQLite(stateDir, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	_, execErr := db.Exec(
+		"DELETE FROM media_waiting WHERE seq = ? AND chat_jid = ? AND msg_id = ?",
+		row.Seq, row.ChatJID, row.MsgID,
+	)
+	closeErr := db.Close()
+	return errors.Join(execErr, closeErr)
 }
 
 // hasRoom says whether the volume holding dir is above the floor. A volume
-// whose space cannot be read is never paused for it.
+// whose space cannot be read is logged and reported, and never paused for it.
 func (q *mediaFloor) hasRoom(dir string) bool {
 	if q == nil || q.space == nil {
 		return true
 	}
-	free, total, err := q.space(existingAncestor(dir))
-	if err != nil || total == 0 {
+	ancestor, aerr := existingAncestor(dir)
+	if aerr != nil {
+		log.Printf("olympus-whatsapp-bridge: stat disk space ancestor %s: %v", dir, aerr)
+		if q.status != nil {
+			q.status.recordError()
+		}
+		return true
+	}
+	free, total, err := q.space(ancestor)
+	if err != nil {
+		log.Printf("olympus-whatsapp-bridge: check disk space %s: %v", ancestor, err)
+		if q.status != nil {
+			q.status.recordError()
+		}
+		return true
+	}
+	if total == 0 {
 		return true
 	}
 	return free >= diskFloor(total)
 }
 
-func existingAncestor(dir string) string {
+func existingAncestor(dir string) (string, error) {
 	for current := dir; ; current = filepath.Dir(current) {
-		if _, err := os.Stat(current); err == nil || filepath.Dir(current) == current {
-			return current
+		_, err := os.Stat(current)
+		if err == nil {
+			return current, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if filepath.Dir(current) == current {
+			return current, nil
 		}
 	}
 }
@@ -313,51 +367,27 @@ func (q *mediaFloor) noteWaiting() {
 	}
 }
 
-func (q *mediaFloor) hasWaiting() bool {
-	if q == nil || q.stateDir == "" {
-		return false
-	}
-	q.mu.Lock()
-	db, err := q.openDBLocked(false)
-	if err != nil {
-		q.mu.Unlock()
-		return false
-	}
-	rows, qerr := db.Query("SELECT 1 FROM media_waiting LIMIT 1")
-	stepped := 0
-	found := false
-	if qerr == nil {
-		for rows.Next() {
-			stepped++
-			found = true
-		}
-		_ = rows.Close()
-	}
-	q.mu.Unlock()
-	q.observeRows(stepped)
-	return found
-}
-
 // addWaiting persists one media fetch entry into media-waiting.db with one
-// INSERT statement (never message text, never loading the table whole).
-func (q *mediaFloor) addWaiting(entry waitingMediaEntry) {
+// INSERT OR REPLACE statement (advancing AUTOINCREMENT seq so an older
+// completion never deletes a replacement row). Any error is returned to the
+// caller rather than swallowed (Rule 5).
+func (q *mediaFloor) addWaiting(entry waitingMediaEntry) error {
 	if q == nil || q.stateDir == "" || entry.ID == "" {
-		return
+		return nil
 	}
 	encoded, err := json.Marshal(entry)
 	if err != nil {
-		return
+		return err
 	}
 	q.mu.Lock()
 	db, err := q.openDBLocked(true)
 	if err != nil {
 		q.mu.Unlock()
-		return
+		return err
 	}
 	onWrite := q.onWrite
 	_, err = db.Exec(
-		`INSERT INTO media_waiting (chat_jid, msg_id, entry_json) VALUES (?, ?, ?)
-		 ON CONFLICT(chat_jid, msg_id) DO UPDATE SET entry_json = excluded.entry_json`,
+		`INSERT OR REPLACE INTO media_waiting (chat_jid, msg_id, entry_json) VALUES (?, ?, ?)`,
 		entry.ChatJID, entry.ID, string(encoded),
 	)
 	if err == nil {
@@ -365,12 +395,16 @@ func (q *mediaFloor) addWaiting(entry waitingMediaEntry) {
 	}
 	q.mu.Unlock()
 	q.observeRows(0)
+	if err != nil {
+		return err
+	}
 	if onWrite != nil {
 		onWrite("media_waiting")
 	}
-	if err == nil && q.status != nil {
+	if q.status != nil {
 		q.status.setMediaWaiting(true)
 	}
+	return nil
 }
 
 func (q *mediaFloor) readWaitingPage(afterSeq int64, limit int) ([]waitingMediaRow, error) {
@@ -398,30 +432,43 @@ func (q *mediaFloor) readWaitingPage(afterSeq int64, limit int) ([]waitingMediaR
 		var row waitingMediaRow
 		var raw string
 		if serr := rows.Scan(&row.seq, &raw); serr != nil {
-			_ = rows.Close()
+			closeReadOnly(rows)
 			q.mu.Unlock()
 			q.observeRows(stepped)
 			return nil, serr
 		}
-		if uerr := json.Unmarshal([]byte(raw), &row.entry); uerr == nil {
-			page = append(page, row)
+		if uerr := json.Unmarshal([]byte(raw), &row.entry); uerr != nil {
+			closeReadOnly(rows)
+			q.mu.Unlock()
+			q.observeRows(stepped)
+			return nil, uerr
 		}
+		page = append(page, row)
 	}
 	rerr := rows.Err()
-	_ = rows.Close()
+	closeReadOnly(rows)
 	q.mu.Unlock()
 	q.observeRows(stepped)
 	return page, rerr
 }
 
-func (q *mediaFloor) deleteWaitingBySeq(seq int64) {
+func (q *mediaFloor) deleteWaitingRow(seq int64, chatJID, msgID string) error {
 	q.mu.Lock()
 	db, err := q.openDBLocked(false)
-	if err == nil {
-		_, _ = db.Exec("DELETE FROM media_waiting WHERE seq = ?", seq)
+	if err != nil {
+		q.mu.Unlock()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
+	_, execErr := db.Exec(
+		"DELETE FROM media_waiting WHERE seq = ? AND chat_jid = ? AND msg_id = ?",
+		seq, chatJID, msgID,
+	)
 	q.mu.Unlock()
 	q.observeRows(0)
+	return execErr
 }
 
 // watch clears the status and fetches waiting media once the volume has room
@@ -480,159 +527,31 @@ func (store *audioMediaStore) forMediaType(mediaType string) *audioMediaStore {
 	return nil
 }
 
-func (store *audioMediaStore) entryAllowed(chatJID string) bool {
-	if store == nil || store.allow == nil {
-		return true
+func (store *audioMediaStore) entryScope(chatJID string) scopeDecision {
+	if store == nil {
+		return scopeYes
+	}
+	if store.decideScope == nil && store.allow == nil {
+		return scopeYes
 	}
 	chat, err := types.ParseJID(chatJID)
 	if err != nil || chat.IsEmpty() {
-		return false
+		return scopeNo
 	}
-	return store.allow(chat)
+	if store.decideScope != nil {
+		return store.decideScope(chat)
+	}
+	if store.allow(chat) {
+		return scopeYes
+	}
+	return scopeNo
 }
 
-// pruneWaiting removes entries in media-waiting.db for chats outside the scope
-// in force at startup before any deferred download can run (Ruling 5).
-func (store *audioMediaStore) pruneWaiting() {
-	if store == nil || store.floor == nil || (store.allow == nil && store.allowed == nil) {
-		return
-	}
-	q := store.floor
-	if store.allowed != nil {
-		if _, all := store.allowed["*"]; all {
-			return
-		}
-		store.pruneWaitingBySQL(store.allowed)
-	} else {
-		store.pruneWaitingPaged("")
-	}
-	stillWaiting := q.hasWaiting()
-	q.mu.Lock()
-	if !stillWaiting {
-		q.metFloor = false
-	}
-	waiting := q.metFloor
-	q.mu.Unlock()
-	if q.status != nil {
-		q.status.setMediaWaiting(waiting)
-	}
-}
-
-func (store *audioMediaStore) pruneWaitingBySQL(allowed map[string]struct{}) {
-	q := store.floor
-	_, allowDM := allowed[kindTokenPrefix+chatKindDM]
-	_, allowGroup := allowed[kindTokenPrefix+chatKindGroup]
-	_, allowCommunity := allowed[kindTokenPrefix+chatKindCommunity]
-
-	var exact []any
-	for token := range allowed {
-		if token != "*" && !strings.HasPrefix(token, kindTokenPrefix) {
-			exact = append(exact, token)
-		}
-	}
-	var keepClauses []string
-	var args []any
-	if len(exact) > 0 {
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(exact)), ",")
-		keepClauses = append(keepClauses, "chat_jid IN ("+placeholders+")")
-		args = append(args, exact...)
-	}
-	if allowDM {
-		keepClauses = append(keepClauses, "((chat_jid LIKE '%@s.whatsapp.net' OR chat_jid LIKE '%@lid') AND chat_jid NOT LIKE '@%')")
-	}
-	if allowGroup || allowCommunity {
-		keepClauses = append(keepClauses, "(chat_jid LIKE '%@g.us' AND chat_jid NOT LIKE '@%')")
-	}
-
-	q.mu.Lock()
-	db, err := q.openDBLocked(false)
-	if err != nil {
-		q.mu.Unlock()
-		return
-	}
-	if len(keepClauses) == 0 {
-		_, _ = db.Exec("DELETE FROM media_waiting")
-	} else {
-		_, _ = db.Exec("DELETE FROM media_waiting WHERE NOT ("+strings.Join(keepClauses, " OR ")+")", args...)
-	}
-	q.mu.Unlock()
-	q.observeRows(0)
-
-	// When only one of group/community is enabled, page distinct remaining group
-	// JIDs so community membership can be checked without loading the table whole.
-	if allowGroup != allowCommunity && store.allow != nil {
-		store.pruneWaitingPaged("%@g.us")
-	}
-}
-
-func (store *audioMediaStore) pruneWaitingPaged(likeFilter string) {
-	q := store.floor
-	pageSize := q.waitingPageSize()
-	afterChat := ""
-	for {
-		q.mu.Lock()
-		db, err := q.openDBLocked(false)
-		if err != nil {
-			q.mu.Unlock()
-			return
-		}
-		var rows *sql.Rows
-		if likeFilter != "" {
-			rows, err = db.Query(
-				"SELECT DISTINCT chat_jid FROM media_waiting WHERE chat_jid LIKE ? AND chat_jid > ? ORDER BY chat_jid ASC LIMIT ?",
-				likeFilter, afterChat, pageSize,
-			)
-		} else {
-			rows, err = db.Query(
-				"SELECT DISTINCT chat_jid FROM media_waiting WHERE chat_jid > ? ORDER BY chat_jid ASC LIMIT ?",
-				afterChat, pageSize,
-			)
-		}
-		if err != nil {
-			q.mu.Unlock()
-			return
-		}
-		var chats []string
-		stepped := 0
-		for rows.Next() {
-			stepped++
-			var chat string
-			if serr := rows.Scan(&chat); serr == nil {
-				chats = append(chats, chat)
-			}
-		}
-		_ = rows.Close()
-		q.mu.Unlock()
-		q.observeRows(stepped)
-		if len(chats) == 0 {
-			return
-		}
-		afterChat = chats[len(chats)-1]
-		var disallowed []any
-		for _, chat := range chats {
-			if !store.entryAllowed(chat) {
-				disallowed = append(disallowed, chat)
-			}
-		}
-		if len(disallowed) > 0 {
-			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(disallowed)), ",")
-			q.mu.Lock()
-			if db, err := q.openDBLocked(false); err == nil {
-				_, _ = db.Exec("DELETE FROM media_waiting WHERE chat_jid IN ("+placeholders+")", disallowed...)
-			}
-			q.mu.Unlock()
-			q.observeRows(0)
-		}
-		if len(chats) < pageSize {
-			return
-		}
-	}
-}
-
-// drainWaiting fetches media from media-waiting.db one bounded page at a time
-// once disk room is available, checking scope before each fetch, handing over
-// a follow-up record for each completed file (no keys), and deleting finished
-// rows one by one.
+// drainWaiting scans media-waiting.db one bounded page at a time while
+// connected. Scope is asked here and nowhere else (Rule 5): only a definite
+// scopeNo retires a row; scopeUnknown leaves it untouched; scopeYes fetches
+// when disk room is available and attaches a waitingRowCompletion so the ready
+// batch retires the row only after ready (Rule 1).
 func (store *audioMediaStore) drainWaiting(ctx context.Context, emit func(spoolRecord)) {
 	if store == nil || store.floor == nil || store.downloader == nil {
 		return
@@ -640,47 +559,80 @@ func (store *audioMediaStore) drainWaiting(ctx context.Context, emit func(spoolR
 	store.floor.drainMu.Lock()
 	defer store.floor.drainMu.Unlock()
 
-	store.pruneWaiting()
-	if !store.floor.hasRoom(store.dir) {
-		store.floor.noteWaiting()
-		return
-	}
-
 	pageSize := store.floor.waitingPageSize()
 	var afterSeq int64
-	hitFloor := false
-drainPages:
+	hitFloor := !store.floor.hasRoom(store.dir)
 	for {
 		if ctx.Err() != nil {
 			break
 		}
 		page, err := store.floor.readWaitingPage(afterSeq, pageSize)
-		if err != nil || len(page) == 0 {
+		if err != nil {
+			log.Printf("olympus-whatsapp-bridge: read waiting media page: %v", err)
+			if store.floor.status != nil {
+				store.floor.status.recordError()
+			}
+			break
+		}
+		if len(page) == 0 {
 			break
 		}
 		for _, row := range page {
 			afterSeq = row.seq
 			if ctx.Err() != nil {
-				break drainPages
+				break
 			}
 			entry := row.entry
-			if !store.entryAllowed(entry.ChatJID) {
-				store.floor.deleteWaitingBySeq(row.seq)
+			switch store.entryScope(entry.ChatJID) {
+			case scopeNo:
+				if derr := store.floor.deleteWaitingRow(row.seq, entry.ChatJID, entry.ID); derr != nil {
+					log.Printf("olympus-whatsapp-bridge: retire out-of-scope waiting row: %v", derr)
+					if store.floor.status != nil {
+						store.floor.status.recordError()
+					}
+					return
+				}
+				continue
+			case scopeUnknown:
+				if store.floor.status != nil {
+					store.floor.status.recordError()
+				}
+				continue
+			}
+			if hitFloor || !store.floor.hasRoom(store.dir) {
+				hitFloor = true
 				continue
 			}
 			target := store.forMediaType(entry.MediaType)
 			if target == nil || entry.MediaDirectPath == "" {
-				store.floor.deleteWaitingBySeq(row.seq)
+				if derr := store.floor.deleteWaitingRow(row.seq, entry.ChatJID, entry.ID); derr != nil {
+					log.Printf("olympus-whatsapp-bridge: retire invalid waiting row: %v", derr)
+					if store.floor.status != nil {
+						store.floor.status.recordError()
+					}
+					return
+				}
 				continue
 			}
 			path, size, derr := target.downloadPath(ctx, entry.ChatJID, entry.ID, entry.MediaMime, waitingMediaRequest(entry))
 			if errors.Is(derr, errWaitingForDisk) {
 				hitFloor = true
-				break drainPages
+				continue
 			}
 			if derr != nil {
 				if permanentDownloadError(derr) {
-					store.floor.deleteWaitingBySeq(row.seq)
+					if rerr := store.floor.deleteWaitingRow(row.seq, entry.ChatJID, entry.ID); rerr != nil {
+						log.Printf("olympus-whatsapp-bridge: retire permanently failed waiting row: %v", rerr)
+						if store.floor.status != nil {
+							store.floor.status.recordError()
+						}
+						return
+					}
+				} else {
+					log.Printf("olympus-whatsapp-bridge: waiting media fetch failed: %v", derr)
+					if store.floor.status != nil {
+						store.floor.status.recordError()
+					}
 				}
 				continue
 			}
@@ -704,11 +656,15 @@ drainPages:
 				MediaDurationSeconds: entry.MediaDurationSeconds,
 				MediaSizeBytes:       size,
 				DownloadStatus:       "ok",
+				retireWaiting: &waitingRowCompletion{
+					Seq:     row.seq,
+					ChatJID: entry.ChatJID,
+					MsgID:   entry.ID,
+				},
 			}
 			if emit != nil {
 				emit(followUp)
 			}
-			store.floor.deleteWaitingBySeq(row.seq)
 		}
 		if len(page) < pageSize {
 			break

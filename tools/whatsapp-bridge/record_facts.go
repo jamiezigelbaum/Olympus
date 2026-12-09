@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"strings"
 	"time"
 
@@ -84,11 +85,17 @@ func (l recordLookups) counterpart(ctx context.Context, jid types.JID) (types.JI
 			continue
 		}
 		if p.Server == types.HiddenUserServer {
-			if pn, err := store.GetPNForLID(ctx, p); err == nil && isCounterpartUserJID(p, pn) {
+			pn, err := store.GetPNForLID(ctx, p)
+			if err != nil {
+				log.Printf("olympus-whatsapp-bridge: lookup PN for LID: %v", err)
+			} else if isCounterpartUserJID(p, pn) {
 				return pn.ToNonAD(), true
 			}
 		} else if rev, ok := store.(lidReverseLookup); ok {
-			if lid, err := rev.GetLIDForPN(ctx, p); err == nil && isCounterpartUserJID(p, lid) {
+			lid, err := rev.GetLIDForPN(ctx, p)
+			if err != nil {
+				log.Printf("olympus-whatsapp-bridge: lookup LID for PN: %v", err)
+			} else if isCounterpartUserJID(p, lid) {
 				return lid.ToNonAD(), true
 			}
 		}
@@ -321,7 +328,13 @@ func buildSpoolRecord(
 			}
 		}
 		if waitingMedia != nil && audioStore != nil && audioStore.floor != nil {
-			audioStore.floor.addWaiting(waitingEntryFor(rec, waitingMedia, waitingSeconds))
+			if err := audioStore.floor.addWaiting(waitingEntryFor(rec, waitingMedia, waitingSeconds)); err != nil {
+				log.Printf("olympus-whatsapp-bridge: persist waiting media entry: %v", err)
+				if audioStore.floor.status != nil {
+					audioStore.floor.status.recordError()
+				}
+				return spoolRecord{}, false
+			}
 		}
 	}
 	return rec, true

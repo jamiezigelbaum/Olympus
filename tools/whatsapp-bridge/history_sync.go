@@ -1,17 +1,13 @@
 package main
 
-// Pairing's history sync (#852). WhatsApp sends a newly linked device recent
-// history as history-sync notifications. Their blobs are deleted from the
-// server once downloaded, so a notification nobody handles is history lost.
-//
-// - The capture daemon turns each HistorySync event into spool lines for the
-//   chats the owner allowed, exactly like live messages.
-// - The pair-only run exits seconds after pairing, before the owner has chosen
-//   chats. It downloads nothing: it stages each notification in its run leaf
-//   under spool/.tmp/<leaf>/ and moves it into a tagged leaf under
-//   history-pending/<leaf>/; capture drains each leaf one notification at a
-//   time under the owner's chat scope and removes the leaf whole when empty
-//   or a week old.
+// Pairing and capture history sync (#852, Rules 1–3). Every mode sets manual
+// history download so whatsmeow never deletes the provider's blob on callback
+// return. Every incoming HistorySyncNotification is kept in a tagged leaf
+// under spool/.history-pending/ (inside the hand-over, dot-prefixed so
+// ctx.local.list('spool') never shows it). One worker drains kept
+// notifications one at a time; a kept file is retired ONLY by the ready batch
+// carrying its last record (completion.json), and the provider's copy is asked
+// to be deleted only after that kept file is gone.
 
 import (
 	"context"
@@ -19,6 +15,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +29,8 @@ import (
 )
 
 const (
-	historyPendingDir = "history-pending"
+	historyPendingDirName = ".history-pending"
+	historyPendingDir     = spoolDirName + "/" + historyPendingDirName
 	// A kept notification whose blob is still unreadable after this long is
 	// gone from WhatsApp's servers; stop retrying it.
 	historyPendingMaxAge = 7 * 24 * time.Hour
@@ -95,7 +93,7 @@ func captureHistorySyncNamed(data *waHistorySync.HistorySync, allowed map[string
 	return spooled
 }
 
-func spoolHistorySync(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, data *waHistorySync.HistorySync) {
+func spoolHistorySyncWithCompletion(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, data *waHistorySync.HistorySync, completion *historyFileCompletion) int {
 	var onGroupName func(types.JID, string)
 	if writer != nil {
 		if cache := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)); cache != nil {
@@ -103,10 +101,23 @@ func spoolHistorySync(ctx context.Context, client providerClient, audioStore *au
 		}
 	}
 	lookups := lookupsFromClient(ctx, client, historySyncLIDLookup(data))
+	var pending *spoolRecord
 	n := captureHistorySyncNamed(data, allowed, communityLookupFor(ctx, client), onGroupName, clientHistoryParser(client),
 		func(evt *events.Message) (spoolRecord, bool) { return buildSpoolRecord(ctx, lookups, audioStore, evt) },
-		writer.enqueueWait)
+		func(rec spoolRecord) {
+			if pending != nil {
+				writer.enqueueWait(*pending)
+			}
+			copyRec := rec
+			pending = &copyRec
+		},
+	)
+	if pending != nil {
+		pending.retireHistory = completion
+		writer.enqueueWait(*pending)
+	}
 	log.Printf("olympus-whatsapp-bridge: history sync (%s, chunk %d): %d messages from allowed chats", data.GetSyncType(), data.GetChunkOrder(), n)
+	return n
 }
 
 // historySyncNotificationOf is the history-sync notification a message carries,
@@ -127,8 +138,9 @@ func keepHistorySyncNotification(stateDir, messageID string, notif *waE2E.Histor
 	return err
 }
 
-// ensureHistoryPendingLeaf returns the one tagged leaf under history-pending/,
-// reusing an existing leaf when present or creating one otherwise (Ruling 2).
+// ensureHistoryPendingLeaf returns the one tagged leaf under
+// spool/.history-pending/, reusing an existing leaf when present or creating
+// one otherwise (Ruling 2, Rule 3).
 func ensureHistoryPendingLeaf(stateDir string) (string, error) {
 	parent, err := ensureTaggedParent(stateDir, historyPendingRel...)
 	if err != nil {
@@ -136,12 +148,19 @@ func ensureHistoryPendingLeaf(stateDir string) (string, error) {
 	}
 	var existing string
 	err = forEachRootDirName(parent, func(name string) error {
-		if existing == "" && isTaggedLeafDir(parent, name) {
+		if existing != "" || name == bridgeDirTagName || !isHex32(name) {
+			return nil
+		}
+		state, serr := leafDirState(parent, name)
+		if serr != nil {
+			return serr
+		}
+		if state == dirOwned {
 			existing = name
 		}
 		return nil
 	})
-	_ = parent.Close()
+	closeReadOnly(parent)
 	if err != nil {
 		return "", err
 	}
@@ -153,8 +172,8 @@ func ensureHistoryPendingLeaf(stateDir string) (string, error) {
 
 // keepHistorySyncNotificationWith stages one notification in the run's leaf
 // spool/.tmp/<runLeaf>/history/ and moves it into the tagged leaf under
-// history-pending/<histLeaf>/ via replaceBridgeOwned.
-func keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, messageID string, notif *waE2E.HistorySyncNotification, onWrite func(string)) (string, error) {
+// spool/.history-pending/<histLeaf>/ via replaceBridgeOwned.
+func keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, messageID string, notif *waE2E.HistorySyncNotification, onWrite func(string)) (outLeaf string, retErr error) {
 	data, err := proto.Marshal(notif)
 	if err != nil {
 		return histLeaf, err
@@ -167,19 +186,21 @@ func keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, messageID stri
 			return histLeaf, err
 		}
 		defer func() {
-			_ = removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, useRunLeaf, nil)
+			if cerr := removeBridgeOwned(stateDir, removeLeafTree, spoolTmpRel, useRunLeaf, nil); cerr != nil && retErr == nil {
+				retErr = cerr
+			}
 		}()
 	}
 	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, useRunLeaf)
 	if err != nil {
 		return histLeaf, err
 	}
-	defer leafRoot.Close()
+	defer closeReadOnly(leafRoot)
 	histStage, err := ensureSubdirInLeaf(leafRoot, "history")
 	if err != nil {
 		return histLeaf, err
 	}
-	defer histStage.Close()
+	defer closeReadOnly(histStage)
 
 	name := safeHistoryFileName(messageID)
 	suffix, err := randomHex(8)
@@ -190,7 +211,9 @@ func keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, messageID stri
 	renamed := false
 	defer func() {
 		if !renamed {
-			_ = removeBridgeOwned(stateDir, removeFileInLeaf, spoolTmpRel, useRunLeaf, []string{"history", tmpName})
+			if cerr := removeBridgeOwned(stateDir, removeFileInLeaf, spoolTmpRel, useRunLeaf, []string{"history", tmpName}); cerr != nil {
+				log.Printf("olympus-whatsapp-bridge: cleanup staged history %s: %v", tmpName, cerr)
+			}
 		}
 	}()
 	if err := writePrivateFile(histStage, tmpName, data); err != nil {
@@ -212,19 +235,25 @@ func keepHistorySyncNotificationWith(stateDir, runLeaf, histLeaf, messageID stri
 		return useHistLeaf, err
 	}
 	renamed = true
-	syncDir(filepath.Join(stateDir, historyPendingDir, useHistLeaf))
+	if err := syncDir(filepath.Join(stateDir, spoolDirName, historyPendingDirName, useHistLeaf)); err != nil {
+		return useHistLeaf, err
+	}
 	return useHistLeaf, nil
 }
 
 // moveStagedHistoryFromLeaf moves any whole protobuf notification left inside
 // an earlier run leaf's history/ directory into the tagged leaf under
-// history-pending/ before the earlier run leaf is removed whole.
+// spool/.history-pending/ before the earlier run leaf is removed whole. Any
+// disk or rename error stops settlement so the only copy is never lost (Rule 5).
 func moveStagedHistoryFromLeaf(stateDir, oldLeaf string) error {
 	leafRoot, err := openTaggedLeaf(stateDir, spoolTmpRel, oldLeaf)
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
-	defer leafRoot.Close()
+	defer closeReadOnly(leafRoot)
 	stageRoot, err := openNoFollowDir(leafRoot, "history")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -232,22 +261,34 @@ func moveStagedHistoryFromLeaf(stateDir, oldLeaf string) error {
 		}
 		return err
 	}
-	defer stageRoot.Close()
+	defer closeReadOnly(stageRoot)
 	stateRoot, err := openHelperDirRoot(stateDir)
 	if err != nil {
 		return err
 	}
-	defer stateRoot.Close()
+	defer closeReadOnly(stateRoot)
 
 	var histLeaf string
 	err = forEachRootDirName(stageRoot, func(name string) error {
 		info, lerr := stageRoot.Lstat(name)
-		if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return nil
+			}
+			return lerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return nil
 		}
 		raw, rerr := stageRoot.ReadFile(name)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return nil
+			}
+			return rerr
+		}
 		var notif waE2E.HistorySyncNotification
-		if rerr != nil || len(raw) == 0 || proto.Unmarshal(raw, &notif) != nil ||
+		if len(raw) == 0 || proto.Unmarshal(raw, &notif) != nil ||
 			(notif.GetDirectPath() == "" && len(notif.GetInitialHistBootstrapInlinePayload()) == 0) {
 			return nil
 		}
@@ -269,13 +310,18 @@ func moveStagedHistoryFromLeaf(stateDir, oldLeaf string) error {
 		}
 		srcRel := spoolDirName + "/" + spoolTmpDirName + "/" + oldLeaf + "/history/" + name
 		dstRel := historyPendingDir + "/" + histLeaf + "/" + target
-		_ = renameToNewInRoot(stateRoot, srcRel, dstRel)
+		if rerr := renameToNewInRoot(stateRoot, srcRel, dstRel); rerr != nil && !errors.Is(rerr, os.ErrExist) {
+			return rerr
+		}
 		return nil
 	})
-	if histLeaf != "" {
-		syncDir(filepath.Join(stateDir, historyPendingDir, histLeaf))
+	if err != nil {
+		return err
 	}
-	return err
+	if histLeaf != "" {
+		return syncDir(filepath.Join(stateDir, spoolDirName, historyPendingDirName, histLeaf))
+	}
+	return nil
 }
 
 func safeHistoryFileName(messageID string) string {
@@ -291,23 +337,69 @@ func safeHistoryFileName(messageID string) string {
 	return b.String() + ".pb"
 }
 
-// drainKeptHistory drains every tagged leaf under history-pending/ one
-// notification at a time (never building a list of decoded notifications) and
-// removes each leaf whole when empty or a week old.
+func keptHistoryFileGone(stateDir, leaf, name string) (bool, error) {
+	leafRoot, err := openTaggedLeaf(stateDir, historyPendingRel, leaf)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}
+	defer closeReadOnly(leafRoot)
+	_, err = leafRoot.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func waitForKeptHistoryGone(ctx context.Context, writer *spoolWriter, stateDir, leaf, name string) (bool, error) {
+	for {
+		gone, err := keptHistoryFileGone(stateDir, leaf, name)
+		if err != nil || gone {
+			return gone, err
+		}
+		if !writer.waitCompletion(ctx) {
+			return keptHistoryFileGone(stateDir, leaf, name)
+		}
+	}
+}
+
+// drainKeptHistory drains every tagged leaf under spool/.history-pending/ one
+// notification at a time through Rule 1: the kept file is retired only by the
+// ready batch carrying its last record, the worker waits (holding no lock) for
+// that kept file to be gone before asking the provider to delete its blob and
+// before decoding the next notification.
 func drainKeptHistory(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, stateDir string) {
-	drainKeptHistoryWith(
-		ctx,
-		stateDir,
+	var status *captureStatus
+	if writer != nil {
+		status = writer.status
+	}
+	drainKeptHistoryLoop(
+		ctx, stateDir, status,
 		func(ctx context.Context, notif *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error) {
 			return client.DownloadHistorySync(ctx, notif, false)
 		},
 		func(ctx context.Context, notif *waE2E.HistorySyncNotification) {
-			if notif.InitialHistBootstrapInlinePayload == nil {
-				_ = client.DeleteMedia(ctx, whatsmeow.MediaHistory, notif.GetDirectPath(), notif.GetFileEncSHA256(), notif.GetEncHandle())
+			if len(notif.GetInitialHistBootstrapInlinePayload()) == 0 && notif.GetDirectPath() != "" {
+				if err := client.DeleteMedia(ctx, whatsmeow.MediaHistory, notif.GetDirectPath(), notif.GetFileEncSHA256(), notif.GetEncHandle()); err != nil {
+					log.Printf("olympus-whatsapp-bridge: delete provider history blob: %v", err)
+					status.recordError()
+				}
 			}
 		},
-		func(data *waHistorySync.HistorySync) {
-			spoolHistorySync(ctx, client, audioStore, writer, allowed, data)
+		func(leaf, name string, decoded *waHistorySync.HistorySync) (bool, error) {
+			spooled := spoolHistorySyncWithCompletion(ctx, client, audioStore, writer, allowed, decoded, &historyFileCompletion{Leaf: leaf, Name: name})
+			if spooled == 0 {
+				if err := removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, leaf, []string{name}); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+			return waitForKeptHistoryGone(ctx, writer, stateDir, leaf, name)
 		},
 	)
 }
@@ -319,26 +411,65 @@ func drainKeptHistoryWith(
 	deleteMedia func(context.Context, *waE2E.HistorySyncNotification),
 	spool func(*waHistorySync.HistorySync),
 ) {
+	drainKeptHistoryLoop(ctx, stateDir, nil, download, deleteMedia, func(leaf, name string, decoded *waHistorySync.HistorySync) (bool, error) {
+		if spool != nil {
+			spool(decoded)
+		}
+		if err := removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, leaf, []string{name}); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
+func drainKeptHistoryLoop(
+	ctx context.Context,
+	stateDir string,
+	status *captureStatus,
+	download func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error),
+	deleteMedia func(context.Context, *waE2E.HistorySyncNotification),
+	deliver func(leaf, name string, decoded *waHistorySync.HistorySync) (bool, error),
+) {
 	now := time.Now()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		parent, err := openTaggedParent(stateDir, historyPendingRel...)
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Printf("olympus-whatsapp-bridge: open kept history parent: %v", err)
+				status.recordError()
+			}
 			return
 		}
 		var page []string
-		_ = forEachRootDirName(parent, func(name string) error {
-			if len(page) < dirScanPageSize && isTaggedLeafDir(parent, name) {
+		err = forEachRootDirName(parent, func(name string) error {
+			if name == bridgeDirTagName || !isHex32(name) || len(page) >= dirScanPageSize {
+				return nil
+			}
+			state, serr := leafDirState(parent, name)
+			if serr != nil {
+				return serr
+			}
+			if state == dirOwned {
 				page = append(page, name)
 			}
 			return nil
 		})
-		_ = parent.Close()
+		closeReadOnly(parent)
+		if err != nil {
+			log.Printf("olympus-whatsapp-bridge: scan kept history leaves: %v", err)
+			status.recordError()
+			return
+		}
 		if len(page) == 0 {
 			return
 		}
+		sort.Strings(page)
 		removedAny := false
 		for _, leaf := range page {
-			if drainHistoryLeaf(ctx, stateDir, leaf, now, download, deleteMedia, spool) {
+			if drainHistoryLeaf(ctx, stateDir, leaf, now, status, download, deleteMedia, deliver) {
 				removedAny = true
 			}
 		}
@@ -352,63 +483,138 @@ func drainHistoryLeaf(
 	ctx context.Context,
 	stateDir, leaf string,
 	now time.Time,
+	status *captureStatus,
 	download func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error),
 	deleteMedia func(context.Context, *waE2E.HistorySyncNotification),
-	spool func(*waHistorySync.HistorySync),
+	deliver func(leaf, name string, decoded *waHistorySync.HistorySync) (bool, error),
 ) bool {
-	parentRoot, err := openTaggedParent(stateDir, historyPendingDir)
-	if err != nil {
-		return false
-	}
-	leafInfo, lerr := parentRoot.Lstat(leaf)
-	_ = parentRoot.Close()
-	if lerr != nil {
-		return false
-	}
-	leafExpired := now.Sub(leafInfo.ModTime()) > historyPendingMaxAge
 	leafRoot, err := openTaggedLeaf(stateDir, historyPendingRel, leaf)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("olympus-whatsapp-bridge: open kept history leaf %s: %v", leaf, err)
+			status.recordError()
+		}
 		return false
 	}
+	var names []string
+	err = forEachRootDirName(leafRoot, func(name string) error {
+		if name != bridgeDirTagName && len(names) < dirScanPageSize {
+			names = append(names, name)
+		}
+		return nil
+	})
+	closeReadOnly(leafRoot)
+	if err != nil {
+		log.Printf("olympus-whatsapp-bridge: list kept history leaf %s: %v", leaf, err)
+		status.recordError()
+		return false
+	}
+	sort.Strings(names)
 	anyKept := false
-	_ = forEachRootDirName(leafRoot, func(name string) error {
-		if name == bridgeDirTagName {
-			return nil
+	for _, name := range names {
+		if ctx.Err() != nil {
+			anyKept = true
+			break
 		}
-		info, err := leafRoot.Lstat(name)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return nil
+		lr, oerr := openTaggedLeaf(stateDir, historyPendingRel, leaf)
+		if oerr != nil {
+			if errors.Is(oerr, os.ErrNotExist) {
+				return true
+			}
+			log.Printf("olympus-whatsapp-bridge: open kept history leaf %s: %v", leaf, oerr)
+			status.recordError()
+			anyKept = true
+			break
 		}
-		data, err := leafRoot.ReadFile(name)
+		info, lerr := lr.Lstat(name)
+		if lerr != nil {
+			closeReadOnly(lr)
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			log.Printf("olympus-whatsapp-bridge: stat kept history %s: %v", name, lerr)
+			status.recordError()
+			anyKept = true
+			break
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			closeReadOnly(lr)
+			anyKept = true
+			continue
+		}
+		data, rerr := lr.ReadFile(name)
+		closeReadOnly(lr)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			// Rule 5: an unreadable kept file is an error, never a reason to remove it.
+			log.Printf("olympus-whatsapp-bridge: read kept history %s: %v", name, rerr)
+			status.recordError()
+			anyKept = true
+			break
+		}
 		var notif waE2E.HistorySyncNotification
-		if err != nil || proto.Unmarshal(data, &notif) != nil {
-			_ = removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, leaf, []string{name})
-			return nil
+		if uerr := proto.Unmarshal(data, &notif); uerr != nil {
+			// Rule 5: a decode error is never a reason to remove a kept file.
+			log.Printf("olympus-whatsapp-bridge: decode kept history %s: %v", name, uerr)
+			status.recordError()
+			anyKept = true
+			continue
 		}
-		decoded, err := download(ctx, &notif)
-		if err != nil {
-			log.Printf("olympus-whatsapp-bridge: kept history sync could not be read yet (%v)", err)
+		decoded, derr := download(ctx, &notif)
+		if derr != nil {
+			log.Printf("olympus-whatsapp-bridge: kept history sync could not be read yet: %v", derr)
+			status.recordError()
 			if now.Sub(info.ModTime()) > historyPendingMaxAge {
-				_ = removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, leaf, []string{name})
+				if rmErr := removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, leaf, []string{name}); rmErr != nil {
+					log.Printf("olympus-whatsapp-bridge: remove expired kept history %s: %v", name, rmErr)
+					anyKept = true
+				} else {
+					status.recordExpiredHistory()
+				}
 			} else {
 				anyKept = true
 			}
-			return nil
+			continue
 		}
-		if spool != nil {
-			spool(decoded)
+		retired, rerr := deliver(leaf, name, decoded)
+		if rerr != nil {
+			log.Printf("olympus-whatsapp-bridge: retire kept history %s: %v", name, rerr)
+			status.recordError()
+			anyKept = true
+			break
+		}
+		if !retired {
+			anyKept = true
+			break
 		}
 		if deleteMedia != nil {
 			deleteMedia(ctx, &notif)
 		}
-		_ = removeBridgeOwned(stateDir, removeFileInLeaf, historyPendingRel, leaf, []string{name})
-		return nil
-	})
-	_ = leafRoot.Close()
-	if !anyKept || leafExpired {
-		return removeBridgeOwned(stateDir, removeLeafTree, historyPendingRel, leaf, nil) == nil
 	}
-	return false
+	if anyKept {
+		return false
+	}
+	lr, oerr := openTaggedLeaf(stateDir, historyPendingRel, leaf)
+	if oerr != nil {
+		return errors.Is(oerr, os.ErrNotExist)
+	}
+	onlyTag, cerr := dirContainsOnlyOptionalName(lr, bridgeDirTagName)
+	closeReadOnly(lr)
+	if cerr != nil || !onlyTag {
+		if cerr != nil {
+			log.Printf("olympus-whatsapp-bridge: check kept history leaf %s: %v", leaf, cerr)
+			status.recordError()
+		}
+		return false
+	}
+	if rmErr := removeBridgeOwned(stateDir, removeLeafTree, historyPendingRel, leaf, nil); rmErr != nil {
+		log.Printf("olympus-whatsapp-bridge: remove empty history leaf %s: %v", leaf, rmErr)
+		status.recordError()
+		return false
+	}
+	return true
 }
 
 // enqueueWait spools a record without dropping it: history, snapshot name
@@ -418,10 +624,11 @@ func (w *spoolWriter) enqueueWait(rec spoolRecord) {
 	w.records <- rec
 }
 
-// keepHistoryForCapture makes a short-lived connection (pairing, listing
-// chats) keep history-sync notifications instead of downloading and deleting
-// their blobs, which would lose that history before capture runs.
-func keepHistoryForCapture(client providerClient, stateDir, runLeaf string, onWrite func(string)) {
+// keepHistoryForCapture configures manual history download on client so the
+// SDK never auto-downloads or deletes provider history blobs, and keeps every
+// incoming HistorySyncNotification under spool/.history-pending/. When onKept
+// is non-nil (capture mode), it notifies the single history drain worker.
+func keepHistoryForCapture(client providerClient, stateDir, runLeaf string, onWrite func(string), onKept func(), onErr func()) {
 	var mu sync.Mutex
 	var histLeaf string
 	client.SetManualHistorySyncDownload(true)
@@ -438,7 +645,14 @@ func keepHistoryForCapture(client providerClient, stateDir, runLeaf string, onWr
 			}
 			mu.Unlock()
 			if err != nil {
-				log.Printf("olympus-whatsapp-bridge: could not keep a history sync for capture (%v)", err)
+				log.Printf("olympus-whatsapp-bridge: could not keep a history sync for capture: %v", err)
+				if onErr != nil {
+					onErr()
+				}
+				return
+			}
+			if onKept != nil {
+				onKept()
 			}
 		}
 	})

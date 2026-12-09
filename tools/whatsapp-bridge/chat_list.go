@@ -43,7 +43,7 @@ func runListChatsModeWith(ctx context.Context, container *sqlstore.Container, st
 		return errors.New("session_not_paired")
 	}
 	client := deps.newClient(device, waLog.Noop)
-	keepHistoryForCapture(client, stateDir, runLeaf, deps.writeHook)
+	keepHistoryForCapture(client, stateDir, runLeaf, deps.writeHook, nil, nil)
 	defer client.Disconnect()
 	stopCancellation := context.AfterFunc(ctx, client.Disconnect)
 	defer stopCancellation()

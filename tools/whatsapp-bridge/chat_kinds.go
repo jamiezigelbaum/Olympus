@@ -18,6 +18,17 @@ const (
 	kindTokenPrefix   = "kind:"
 )
 
+// scopeDecision is the three-state result of asking whether a chat belongs to
+// the approved scope (Rule 5): yes, no, or not known. Only scopeNo may retire
+// a waiting-media row; scopeUnknown fetches nothing and removes nothing.
+type scopeDecision int
+
+const (
+	scopeNo scopeDecision = iota
+	scopeYes
+	scopeUnknown
+)
+
 // validChatKind is the closed set the bridge can tell apart.
 func validChatKind(kind string) bool {
 	return kind == chatKindDM || kind == chatKindGroup || kind == chatKindCommunity
@@ -32,43 +43,56 @@ func groupIsCommunity(info *types.GroupInfo) bool {
 // communityLookup answers whether a group chat belongs to a community.
 type communityLookup func(chat types.JID) (bool, error)
 
-// captureAllowed decides one chat against the approved scope. Status
-// broadcasts and other non-chat servers are never matched by a kind. A group
-// is a community or a plain group; when only one of the two kinds is on, the
-// lookup decides, and an unknown answer fails closed.
-func captureAllowed(chat types.JID, allowed map[string]struct{}, isCommunity communityLookup) bool {
+// decideCaptureScope decides one chat against the approved scope with three
+// distinct answers: scopeYes, scopeNo, or scopeUnknown when a required
+// community lookup is unavailable or fails (Rule 5).
+func decideCaptureScope(chat types.JID, allowed map[string]struct{}, isCommunity communityLookup) scopeDecision {
 	if allowed == nil {
-		return true
+		return scopeYes
 	}
 	if _, all := allowed["*"]; all {
-		return true
+		return scopeYes
 	}
 	if _, ok := allowed[chat.String()]; ok {
-		return true
+		return scopeYes
 	}
 	_, dm := allowed[kindTokenPrefix+chatKindDM]
 	_, group := allowed[kindTokenPrefix+chatKindGroup]
 	_, community := allowed[kindTokenPrefix+chatKindCommunity]
 	switch chat.Server {
 	case types.DefaultUserServer, types.HiddenUserServer:
-		return dm && chat.User != ""
+		if dm && chat.User != "" {
+			return scopeYes
+		}
+		return scopeNo
 	case types.GroupServer:
 		if chat.User == "" || (!group && !community) {
-			return false
+			return scopeNo
 		}
 		if group && community {
-			return true
+			return scopeYes
 		}
 		if isCommunity == nil {
-			return false
+			return scopeUnknown
 		}
 		inCommunity, err := isCommunity(chat)
 		if err != nil {
-			return false
+			return scopeUnknown
 		}
-		return inCommunity == community
+		if inCommunity == community {
+			return scopeYes
+		}
+		return scopeNo
 	}
-	return false
+	return scopeNo
+}
+
+// captureAllowed reports whether a chat is definitely approved for immediate
+// capture. Both scopeNo and scopeUnknown return false (fail closed without
+// fetching or writing); callers that may retire waiting state use
+// decideCaptureScope so only scopeNo removes.
+func captureAllowed(chat types.JID, allowed map[string]struct{}, isCommunity communityLookup) bool {
+	return decideCaptureScope(chat, allowed, isCommunity) == scopeYes
 }
 
 // communityCache asks WhatsApp once per group whether it belongs to a
@@ -103,13 +127,23 @@ func (c *communityCache) isCommunity(chat types.JID) (bool, error) {
 	return answer, nil
 }
 
-// scopeGate is the single predicate every road into the hand-over passes
-// (live messages, history sync, waiting media and recovered batch temps).
+// scopeGate is the boolean predicate used when deciding whether to capture or
+// publish a chat's record right now.
 type scopeGate func(chat types.JID) bool
+
+// scopeDecider is the three-state predicate used when deciding whether to
+// fetch, keep, or retire a waiting-media row (Rule 5).
+type scopeDecider func(chat types.JID) scopeDecision
 
 func newScopeGate(allowed map[string]struct{}, isCommunity communityLookup) scopeGate {
 	return func(chat types.JID) bool {
 		return captureAllowed(chat, allowed, isCommunity)
+	}
+}
+
+func newScopeDecider(allowed map[string]struct{}, isCommunity communityLookup) scopeDecider {
+	return func(chat types.JID) scopeDecision {
+		return decideCaptureScope(chat, allowed, isCommunity)
 	}
 }
 
@@ -119,7 +153,7 @@ var (
 )
 
 // communityLookupFor is the cached lookup for one capture client, or nil
-// without a client (a nil lookup fails closed when it is needed).
+// without a client (a nil lookup returns scopeUnknown when it is needed).
 func communityLookupFor(ctx context.Context, client providerClient) communityLookup {
 	if client == nil {
 		return nil
