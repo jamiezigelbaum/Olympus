@@ -18,6 +18,7 @@ import {
 } from '../src/types.ts';
 import { canonicalBytes } from './store-scope-units-fixture.ts';
 import { SCRIPTED_SECRET_CANARY, type StoreCoreHelpers } from './store.ts';
+import { allOwnerRules } from './owner-rules-pages.ts';
 
 type RuleRank = 0 | 1 | 2 | 3;
 
@@ -83,7 +84,7 @@ async function snapshotAllTables(
       store.listConversations(scope, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT }),
       store.listFolders(scope, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT }),
       store.listItems(scope, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT }),
-      store.listOwnerRules(),
+      allOwnerRules(store),
       store.listChanges(DEFAULT_LIMITS.LIST_MAX_LIMIT),
       store.listSpending({ limit: DEFAULT_LIMITS.LIST_MAX_LIMIT }),
       store.listWorkFailures({ limit: DEFAULT_LIMITS.LIST_MAX_LIMIT }),

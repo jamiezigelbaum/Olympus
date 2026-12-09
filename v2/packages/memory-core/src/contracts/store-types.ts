@@ -3,11 +3,15 @@
 
 import type { SortVerdictLevel } from './model-provider.ts';
 import type {
+  AccountErrorCode,
+  LinkReasonCode,
   AccountStatus,
+  WorkFailureCode,
   AttachmentSummary,
   ChangeActor,
   ConversationCard,
   ConversationKind,
+  ExtractErrorCode,
   ExtractStatus,
   FolderCard,
   GroupingKind,
@@ -196,6 +200,10 @@ export interface UpsertItemInput {
   readonly body_hash?: string | null;
   readonly authored_at?: number | null;
   readonly saved_at?: number;
+  /**
+   * A write with `saved_at_estimated: true` never replaces the save date of an item the store
+   * already holds (L0 Amendment 38).
+   */
   readonly saved_at_estimated?: boolean;
   readonly status?: ItemStatus;
   readonly superseded_by?: string | null;
@@ -203,8 +211,12 @@ export interface UpsertItemInput {
   readonly extract_status?: ExtractStatus;
   readonly extract_partial?: boolean;
   readonly extract_model?: string | null;
-  readonly extract_error?: string | null;
+  readonly extract_error?: ExtractErrorCode | null;
   readonly metadata_json?: string;
+  /**
+   * Absent: the item's folders stay as they are (L0 Amendment 38). A list replaces them; an empty
+   * list clears them.
+   */
   readonly folder_ids?: readonly string[];
   readonly people?: readonly { readonly person_id: string; readonly role: ItemPersonRole }[];
   /**
@@ -260,7 +272,7 @@ export interface RecordExtractResultInput {
   readonly body_hash?: string | null;
   readonly extract_partial?: boolean;
   readonly extract_model?: string | null;
-  readonly extract_error?: string | null;
+  readonly extract_error?: ExtractErrorCode | null;
   /** Same member checks as `replaceChunks` hold when chunks ride on this write (Amendment 9). */
   readonly chunks?: readonly UpsertChunkInput[];
 }
@@ -521,7 +533,7 @@ export interface AccountHealthPatch {
   readonly last_attempt_at?: number | null;
   readonly next_attempt_at?: number | null;
   readonly consecutive_failures?: number;
-  readonly last_error?: string | null;
+  readonly last_error?: AccountErrorCode | null;
 }
 
 export interface UpsertConversationInput {
@@ -565,7 +577,7 @@ export interface UpsertIdentityInput {
   readonly display_name?: string | null;
   readonly name_source?: IdentityNameSource;
   readonly is_shared?: boolean;
-  readonly link_reason: string;
+  readonly link_reason: LinkReasonCode;
   readonly source: string;
 }
 
@@ -665,7 +677,8 @@ export interface PendingWorkItem {
 export interface RecordWorkFailureInput {
   readonly item_id: string;
   readonly stage: WorkStage;
-  readonly error: string;
+  /** A code, never the words of whoever failed (L0 Amendment 42). */
+  readonly error: WorkFailureCode;
   readonly now_ms: number;
 }
 
@@ -687,4 +700,25 @@ export interface RecordSpendingInput {
   readonly day_utc: string;
   readonly cost_microusd: number;
   readonly units?: number;
+}
+
+/** One page of folder membership, as `Store.applyFolderMembers` takes it (L0 Amendment 38). */
+export interface ApplyFolderMembersInput {
+  readonly account_id: string;
+  readonly folder_external_id: string;
+  readonly part: string;
+  /** At most `PUSH_BATCH_MAX_ITEMS`. */
+  readonly item_external_ids: readonly string[];
+  readonly listing: string;
+  readonly last: boolean;
+}
+
+/** Three numbers, never a list (L0 Amendment 38). */
+export interface ApplyFolderMembersResult {
+  /** Named items the store holds that are now stamped with this listing. */
+  readonly stamped: number;
+  /** Named items the store does not hold; they gain the folder at the next pass. */
+  readonly skipped: number;
+  /** On `last`: items the folder was taken from because their stamp was not this listing. */
+  readonly removed: number;
 }

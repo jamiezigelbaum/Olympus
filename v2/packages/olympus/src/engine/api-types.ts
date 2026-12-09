@@ -100,7 +100,11 @@ export interface VerbReadRequest {
   readonly input: ReadInput;
   readonly turn: TurnFacts;
 }
-/** Host-only wire result for /v1/verbs/read; surfaces execute direct_send_handoff and strip it before returning to the agent. */
+/**
+ * Host-only wire result for /v1/verbs/read. A surface sends `direct_send_handoff`, acknowledges it,
+ * removes this field and passes the rest of the engine's reply on unchanged; it composes nothing
+ * (L0 Amendment 40).
+ */
 export interface EngineReadResult extends ReadResult {
   readonly direct_send_handoff?: DirectSendHandoff;
 }
@@ -179,6 +183,13 @@ export type ManagePrivacyOp = {
   readonly target?: string;
   readonly rule_id?: string;
   readonly sample_size?: number;
+  /**
+   * `op: 'list_rules'` only (Amendment 41): the page size, `LIST_DEFAULT_LIMIT` when absent, refused
+   * above `LIST_MAX_LIMIT`.
+   */
+  readonly limit?: number;
+  /** `op: 'list_rules'` only (Amendment 41): the `next_cursor` of the page before. */
+  readonly cursor?: string;
 };
 
 export type ManagePeopleOp = {
@@ -290,6 +301,8 @@ export type ManageResult =
       readonly summary: string;
       readonly change_id?: string;
       readonly rules?: readonly OwnerRule[];
+      /** More rules follow (`op: 'list_rules'`, Amendment 41); absent on the last page. */
+      readonly next_cursor?: string;
       readonly sample?: readonly LabelSampleEntry[];
       readonly approval_required?: ApprovalPromptRef;
       readonly candidates?: readonly DisambiguationCandidate[];

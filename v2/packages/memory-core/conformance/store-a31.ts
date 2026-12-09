@@ -93,7 +93,7 @@ export function registerStoreA31Conformance(helpers: StoreCoreHelpers): void {
             person_id: person.id,
             kind: 'email',
             value_norm: `rowan-${index}@example.test`,
-            link_reason: 'email_seen',
+            link_reason: 'shared_email',
             source: 'synthetic-source',
           });
         const identityIds: string[] = [];
