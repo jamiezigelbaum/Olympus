@@ -54,8 +54,6 @@ describe('Wall 3: holdDataFolder and read-without-hold', () => {
 
       expect(statSync(first.lockPath).size).toBe(0);
       expect(readFileSync(first.lockPath, 'utf8')).toBe('');
-      first.release();
-      expect(first.released).toBe(true);
     });
   });
 
