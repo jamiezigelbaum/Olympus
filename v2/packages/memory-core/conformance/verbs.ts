@@ -2,7 +2,7 @@
 // Runs through v2/testkit.ts on both Bun and Node.
 
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
-import type { Verbs } from '../src/contracts/verbs.ts';
+import type { CreateVerbs, Verbs } from '../src/contracts/verbs.ts';
 import {
   LEVEL_SECURE,
   createElevatedReadScope,
@@ -11,6 +11,9 @@ import {
   type VerbOutcome,
 } from '../src/types.ts';
 import { VERBS_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
+import type { StoreFactory } from './store.ts';
+import { registerVerbsProbeConformance } from './verbs-probe.ts';
+import { registerVerbsSearchDoorConformance } from './verbs-search-door.ts';
 
 export interface VerbsFoldersAndNamesOnlyFixture {
   /** Parent folder containing `videoChildFolderId` (and no matching video items directly). */
@@ -49,6 +52,10 @@ export interface VerbsSeededFixture {
 export interface VerbsTestHarness {
   readonly verbs: Verbs;
   readonly fixture: VerbsSeededFixture;
+  /** Factory for constructing `Verbs` over conformance-generated archives and recording stand-ins (L0 Amendment 24). */
+  readonly createVerbs: CreateVerbs;
+  /** Store factory for conformance-generated archives (L0 Amendment 24). */
+  readonly makeStore: StoreFactory;
   /**
    * Optional hook returning the raw evidence strings handed to the `answer` model on the last call,
    * allowing conformance to prove `answer` never feeds Secure text under a level-0 scope.
@@ -463,5 +470,8 @@ export function runVerbsConformance(makeVerbs: VerbsFactory, label = 'Verbs'): v
         }
       });
     });
+
+    registerVerbsProbeConformance(makeVerbs);
+    registerVerbsSearchDoorConformance(makeVerbs);
   });
 }
