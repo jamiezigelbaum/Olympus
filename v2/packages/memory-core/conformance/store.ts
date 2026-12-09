@@ -22,6 +22,7 @@ import { registerStoreEditsConformance } from './store-edits-reactions.ts';
 import { registerStoreFoldersConformance } from './store-folders.ts';
 import { registerStoreIdentitiesConformance } from './store-identities.ts';
 import { registerStoreIsolationConformance } from './store-isolation.ts';
+import { registerStorePeopleBoundsConformance } from './store-people-bounds.ts';
 import { registerStoreMembersConformance } from './store-members.ts';
 import { registerStoreOriginalsConformance } from './store-originals.ts';
 import { registerStorePagingConformance } from './store-paging.ts';
@@ -313,6 +314,7 @@ export function runStoreConformance(makeStore: StoreFactory, label = 'Store'): v
     registerStoreRuleChangesConformance(shared);
     registerStoreActiveIndexConformance(shared);
     registerStoreIdentitiesConformance(shared);
+    registerStorePeopleBoundsConformance(shared);
     registerStoreSearchDoorConformance(shared);
   });
 }

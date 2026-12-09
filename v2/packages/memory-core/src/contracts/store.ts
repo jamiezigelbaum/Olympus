@@ -307,7 +307,14 @@ export interface Store {
   getPersonWithIdentities(
     personId: string,
   ): Promise<{ readonly person: Person; readonly identities: readonly Identity[] } | null>;
-  findPeopleByQuery(query: string): Promise<readonly Person[]>;
+  /**
+   * People reads have a bound, and the owner has one read (L0 Amendment 29):
+   * - `findPeopleByQuery` returns at most `limit` people, in a fixed order (display name, then id).
+   * - `ensureOwnerPerson` returns the one owner row and makes it when the table has none. The
+   *   table holds at most one owner row. The owner is never found by a name.
+   */
+  findPeopleByQuery(query: string, limit: number): Promise<readonly Person[]>;
+  ensureOwnerPerson(): Promise<Person>;
   addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
   listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
