@@ -2,20 +2,10 @@
 import { readFile } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 import type {
-  AnswerInput,
-  AnswerResult,
   LimitName,
-  ListInput,
-  ListResult,
-  ReadInput,
-  ReadResult,
+  LimitsResponse,
   ResolvedLimitEntry,
-  SearchInput,
-  SearchResult,
-  SurfaceApprovalDecisionInput,
-  SurfaceApprovalDecisionResult,
   SurfaceClient,
-  SurfaceHealth,
   SurfaceKind,
   SurfaceManageInput,
   SurfaceManageResult,
@@ -32,7 +22,6 @@ import {
   type ManageOperation,
   type ManageRequest,
   type ManageResult,
-  type StatusResponse,
   type VerbReadResponse,
 } from '../../engine/api-types.ts';
 import {
@@ -86,7 +75,6 @@ export interface EngineSurfaceClientOptions {
 export interface EngineSurfaceClient
   extends SurfaceClient<SurfaceManageInput | ManageOperation, SurfaceManageResult> {
   readonly baseUrl: string;
-  status(): Promise<StatusResponse>;
   manageTyped(
     operation: ManageOperation,
     turn: TurnFacts,
@@ -94,11 +82,7 @@ export interface EngineSurfaceClient
   ): Promise<VerbOutcome<ManageResult>>;
 }
 
-export interface ResolvedSurfaceInstall {
-  readonly dataDir: string;
-  readonly host: string;
-  readonly port: number;
-}
+export type ResolvedSurfaceInstall = ReturnType<typeof resolveInstall>;
 
 export function readInstallFacts(
   platform: string,
@@ -113,14 +97,11 @@ export function readInstallFacts(
 
 export function rejectLegacyOlympusDir(dataDir: string, home?: string): void {
   const normalized = resolve(dataDir);
-  if (home !== undefined) {
-    const legacy = resolve(home, '.olympus');
-    const rel = relative(legacy, normalized);
-    if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
-      throw new Error(`Legacy data folder "${dataDir}" (~/.olympus) is refused in Olympus 2`);
-    }
-  }
-  if (basename(normalized) === '.olympus') {
+  const rel = home !== undefined ? relative(resolve(home, '.olympus'), normalized) : null;
+  if (
+    basename(normalized) === '.olympus' ||
+    (rel !== null && (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))))
+  ) {
     throw new Error(`Legacy data folder "${dataDir}" (~/.olympus) is refused in Olympus 2`);
   }
 }
@@ -129,19 +110,11 @@ export function resolveSurfaceInstall(
   explicit: { readonly dataDir?: string; readonly port?: number },
   facts?: InstallFacts,
 ): ResolvedSurfaceInstall {
-  if (facts) {
-    const resolved = resolveInstall(explicit, facts);
-    rejectLegacyOlympusDir(resolved.dataDir, facts.home);
-    return resolved;
-  }
-  if (explicit.dataDir === undefined) {
+  if (!facts && explicit.dataDir === undefined) {
     throw new Error('dataDir is required when install facts are not provided');
   }
-  const resolved = resolveInstall(
-    { dataDir: explicit.dataDir, port: explicit.port },
-    { platform: 'linux', home: '/', env: {} },
-  );
-  rejectLegacyOlympusDir(resolved.dataDir);
+  const resolved = resolveInstall(explicit, facts ?? { platform: 'linux', home: '/', env: {} });
+  rejectLegacyOlympusDir(resolved.dataDir, facts?.home);
   return resolved;
 }
 
@@ -160,7 +133,7 @@ export async function readSurfaceToken(tokenPath: string): Promise<string | null
 export function findLimitValue(entries: readonly ResolvedLimitEntry[], name: LimitName): number {
   const entry = entries.find((item) => item.name === name);
   if (!entry || !Number.isFinite(entry.value) || entry.value < 0) {
-    throw new Error(`Engine status did not report limit "${name}"`);
+    throw new Error(`Engine limits did not report limit "${name}"`);
   }
   return entry.value;
 }
@@ -179,10 +152,7 @@ export function sanitizeTurnFacts(t: TurnFacts): TurnFacts {
 
 function normalizeManageOp(op: SurfaceManageInput | ManageOperation): ManageOperation {
   const { params, call_id: _ignored, ...rest } = op as unknown as Record<string, unknown>;
-  const extra =
-    params && typeof params === 'object' && !Array.isArray(params)
-      ? (params as Record<string, unknown>)
-      : {};
+  const extra = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
   return { ...rest, ...extra } as unknown as ManageOperation;
 }
 
@@ -200,17 +170,15 @@ export function createEngineSurfaceClient(
     throw new Error('EngineSurfaceClient requires either dataDir or token');
   }
 
-  let baseUrl: string;
-  if (options.baseUrl !== undefined) {
-    baseUrl = options.baseUrl.replace(/\/+$/, '');
-  } else {
-    const validated = resolveInstall(
-      { dataDir: options.dataDir ?? '/olympus-unused', port: options.port },
-      { platform: 'linux', home: '/', env: {} },
-    );
-    const host = options.host ?? ENGINE_DEFAULT_HOST;
-    baseUrl = `http://${host}:${validated.port}`;
-  }
+  const baseUrl =
+    options.baseUrl !== undefined
+      ? options.baseUrl.replace(/\/+$/, '')
+      : `http://${options.host ?? ENGINE_DEFAULT_HOST}:${
+          resolveInstall(
+            { dataDir: options.dataDir ?? '/olympus-unused', port: options.port },
+            { platform: 'linux', home: '/', env: {} },
+          ).port
+        }`;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
   async function sendJson<T>(
@@ -219,13 +187,11 @@ export function createEngineSurfaceClient(
     body: unknown,
     token: string | null,
   ): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-    }
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
 
     let res: Response;
     try {
@@ -257,39 +223,23 @@ export function createEngineSurfaceClient(
 
     if (!res.ok) {
       const apiErr = parsed as Partial<ApiErrorResponse> | null;
-      if (apiErr?.ok === false && apiErr.error?.code) {
-        if (apiErr.error.code === 'engine_unavailable') {
-          throw new EngineUnavailableError();
-        }
-        throw new EngineApiError({
-          code: apiErr.error.code,
-          status: res.status,
-          message: apiErr.error.message,
-          detail: apiErr.error.detail,
-        });
+      const err = apiErr?.ok === false ? apiErr.error : undefined;
+      if (err?.code === 'engine_unavailable') {
+        throw new EngineUnavailableError();
       }
       throw new EngineApiError({
-        code: 'internal_error',
+        code: err?.code ?? 'internal_error',
         status: res.status,
-        message: `Engine HTTP ${res.status}`,
+        message: err?.message ?? `Engine HTTP ${res.status}`,
+        detail: err?.detail,
       });
     }
     return parsed as T;
   }
 
-  async function requestJson<T>(
-    method: 'GET' | 'POST',
-    path: string,
-    body?: unknown,
-    requireAuth = true,
-  ): Promise<T> {
-    const token =
-      options.token !== undefined
-        ? options.token
-        : tokenPath !== null
-          ? await readSurfaceToken(tokenPath)
-          : null;
-    if (!token && requireAuth) {
+  async function requestJson<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+    const token = options.token ?? (tokenPath !== null ? await readSurfaceToken(tokenPath) : null);
+    if (!token) {
       // Check reachability before reporting missing bearer so a fresh install gets ENGINE_DOWN_MESSAGE.
       await sendJson<HealthResponse>('GET', ENGINE_V1_ROUTES.health, undefined, null);
       throw new EngineApiError({
@@ -301,7 +251,7 @@ export function createEngineSurfaceClient(
     return sendJson<T>(method, path, body, token);
   }
 
-  const postVerb = <TIn, TOut>(route: string, input: TIn, turn: TurnFacts) =>
+  const postVerb = <TOut>(route: string, input: unknown, turn: TurnFacts) =>
     requestJson<VerbOutcome<TOut>>('POST', route, { input, turn: sanitizeTurnFacts(turn) });
 
   const manageTyped = (operation: ManageOperation, turn: TurnFacts, callId?: string) =>
@@ -314,19 +264,15 @@ export function createEngineSurfaceClient(
   return {
     surfaceKind: options.surfaceKind,
     baseUrl,
-    async health(): Promise<SurfaceHealth> {
+    async health() {
       try {
-        const res = await requestJson<HealthResponse>(
+        const { engine_version, status } = await sendJson<HealthResponse>(
           'GET',
           ENGINE_V1_ROUTES.health,
           undefined,
-          false,
+          null,
         );
-        return {
-          reachable: true,
-          engine_version: res.engine_version,
-          status: res.status,
-        };
+        return { reachable: true, engine_version, status };
       } catch (err) {
         if (err instanceof EngineUnavailableError) {
           return { reachable: false, message: ENGINE_DOWN_MESSAGE };
@@ -334,24 +280,18 @@ export function createEngineSurfaceClient(
         throw err;
       }
     },
-    status: () => requestJson<StatusResponse>('GET', ENGINE_V1_ROUTES.status),
-    list: (input: ListInput, turn: TurnFacts) =>
-      postVerb<ListInput, ListResult>(ENGINE_V1_ROUTES.verbList, input, turn),
-    async read(input: ReadInput, turn: TurnFacts): Promise<VerbOutcome<ReadResult>> {
-      const out = await requestJson<VerbReadResponse>('POST', ENGINE_V1_ROUTES.verbRead, {
-        input,
-        turn: sanitizeTurnFacts(turn),
-      });
+    limits: () => requestJson<LimitsResponse>('GET', ENGINE_V1_ROUTES.limits),
+    list: (input, turn) => postVerb(ENGINE_V1_ROUTES.verbList, input, turn),
+    async read(input, turn) {
+      const out = (await postVerb(ENGINE_V1_ROUTES.verbRead, input, turn)) as VerbReadResponse;
       if (out.status === 'running') {
         return out;
       }
       const { direct_send_handoff: _stripped, ...rest } = out;
       return rest;
     },
-    search: (input: SearchInput, turn: TurnFacts) =>
-      postVerb<SearchInput, SearchResult>(ENGINE_V1_ROUTES.verbSearch, input, turn),
-    answer: (input: AnswerInput, turn: TurnFacts) =>
-      postVerb<AnswerInput, AnswerResult>(ENGINE_V1_ROUTES.verbAnswer, input, turn),
+    search: (input, turn) => postVerb(ENGINE_V1_ROUTES.verbSearch, input, turn),
+    answer: (input, turn) => postVerb(ENGINE_V1_ROUTES.verbAnswer, input, turn),
     manage: async (op, turn, callId) =>
       (await manageTyped(
         normalizeManageOp(op),
@@ -359,18 +299,16 @@ export function createEngineSurfaceClient(
         callId,
       )) as unknown as VerbOutcome<SurfaceManageResult>,
     manageTyped,
-    async decideApproval(
-      input: SurfaceApprovalDecisionInput,
-    ): Promise<SurfaceApprovalDecisionResult> {
+    async decideApproval({ approval_id, decision, channel }) {
       const path = ENGINE_V1_ROUTES.approvalDecide.replace(
         ':approval_id',
-        encodeURIComponent(input.approval_id),
+        encodeURIComponent(approval_id),
       );
-      const res = await requestJson<DecideApprovalResponse>('POST', path, {
-        decision: input.decision,
-        channel: input.channel,
+      const { approval } = await requestJson<DecideApprovalResponse>('POST', path, {
+        decision,
+        channel,
       } satisfies DecideApprovalRequest);
-      return { approval_id: res.approval.approval_id, status: res.approval.status };
+      return { approval_id: approval.approval_id, status: approval.status };
     },
   };
 }
