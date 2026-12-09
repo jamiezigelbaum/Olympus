@@ -63,7 +63,7 @@ test('TEST A: SQLite prepares the reader SQL on the empty tagged v1 schema', () 
 
 test('TEST B: the generated archive uses only tagged v1 tables and columns', () =>
   withTempDir('l8-generated-schema-', async (dir) => {
-    const v1Root = join(dir, 'v1-data');
+    const { root: v1Root, workDir, v2DataDir } = makePaths(dir);
     await writeReaderArchive(
       dir,
       {
@@ -74,7 +74,7 @@ test('TEST B: the generated archive uses only tagged v1 tables and columns', () 
       },
       fixtureAudio,
     );
-    const { databases, differences } = inspectArchiveSchema(v1Root);
+    const { databases, differences } = inspectArchiveSchema(v1Root, workDir, v2DataDir);
     assert.ok(databases > 0);
     assert.deepEqual(differences, []);
   }));

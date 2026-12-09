@@ -1,21 +1,21 @@
-import { Database } from 'bun:sqlite';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import ts from 'typescript';
 import type { createV1Reader } from '../src/read/index.ts';
+import { openV1ReadOnly, prepareV1WorkDir, type V1ReadContext } from '../src/read/v1-sql.ts';
+import auditSql from './reader-sql-audit-statements.json' with { type: 'json' };
 import schema from './v1-archive-schema.json' with { type: 'json' };
 
 const sourceDir = new URL('../src/read/', import.meta.url);
 const sqlIdent = (name: string) => '"' + name.replaceAll('"', '""') + '"';
 const taggedTables: Readonly<Record<string, { columns: readonly string[] }>> = schema.tables;
 
-function emptyV1() {
-  const db = new Database(':memory:');
-  for (const [table, { columns }] of Object.entries(taggedTables)) {
-    db.exec(`CREATE TABLE ${sqlIdent(table)} (${columns.map(sqlIdent).join(', ')})`);
-  }
-  return db;
-}
+type AuditDb = {
+  query(sql: string): unknown;
+  exec(sql: string): void;
+  prepare(sql: string): { finalize(): void };
+  close(): void;
+};
 
 type Statement = { sql: string; at: string };
 const preparations = new Map<string, Statement>();
@@ -31,7 +31,7 @@ function record(sql: string) {
   preparations.set(sql, { sql, at });
 }
 
-export function auditV1Preparations<Db extends Database>(db: Db): Db {
+export function auditV1Preparations<Db extends Pick<AuditDb, 'query' | 'exec'>>(db: Db): Db {
   const query = db.query.bind(db);
   const exec = db.exec.bind(db);
   db.query = ((sql: string) => {
@@ -113,7 +113,7 @@ function matchesOrigin(sql: string, [first, ...rest]: string[]): boolean {
   return true;
 }
 
-export function runSchemaProbe(factory: typeof createV1Reader) {
+export function runSchemaProbe(factory: typeof createV1Reader, openEmptyDatabase: () => AuditDb) {
   const { deps, models } = JSON.parse(process.argv[2]!) as {
     deps: Parameters<typeof factory>[0];
     models: string[];
@@ -141,8 +141,15 @@ export function runSchemaProbe(factory: typeof createV1Reader) {
       uncovered.push(`${statement.at}: ${fragments.join('…')}`);
     }
   }
-  const db = emptyV1();
+  const db = openEmptyDatabase();
   try {
+    for (const [table, { columns }] of Object.entries(taggedTables)) {
+      db.exec(
+        auditSql.createTable
+          .replace('$table', () => sqlIdent(table))
+          .replace('$columns', () => columns.map(sqlIdent).join(', ')),
+      );
+    }
     const failures: string[] = [];
     for (const { sql, at } of preparations.values()) {
       try {
@@ -172,26 +179,21 @@ function* sqliteFiles(dir: string): Generator<string> {
   }
 }
 
-export function inspectArchiveSchema(root: string) {
+export function inspectArchiveSchema(root: string, workDir: string, v2DataDir: string) {
+  const { places } = prepareV1WorkDir(workDir, [realpathSync(root)], v2DataDir);
+  const ctx: V1ReadContext = { places, stagedStores: [], stagedSeen: new Set() };
   const differences = new Set<string>();
   let databases = 0;
   for (const path of sqliteFiles(root)) {
-    const db = new Database(path, { readonly: true });
+    const db = openV1ReadOnly(path, ctx);
     databases++;
     try {
-      const tables = db
-        .query<{ name: string }, []>(
-          "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-        )
-        .all();
-      const columns = db.query<{ name: string }, [string]>(
-        'SELECT name FROM pragma_table_xinfo(?)',
-      );
+      const tables = db.all<{ name: string }>(auditSql.tables);
       for (const { name } of tables) {
         const tagged = taggedTables[name];
         if (!tagged) differences.add(`${basename(path)}: unknown table ${name}`);
         else
-          for (const column of columns.all(name)) {
+          for (const column of db.all<{ name: string }>(auditSql.columns, name)) {
             if (!tagged.columns.includes(column.name)) differences.add(`${name}.${column.name}`);
           }
       }
