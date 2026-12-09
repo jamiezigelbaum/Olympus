@@ -1,13 +1,16 @@
-import { join } from 'node:path';
+import { basename, dirname } from 'node:path';
 import type { resolveInstall } from '../src/install-defaults.ts';
+
+const holders = ['policy.json', 'limits.yaml', 'unlock.json'] as const;
+type Holder = (typeof holders)[number];
+export type FaultMode = 'fail' | 'before' | 'after';
 
 export interface ChildConfig {
   readonly install: ReturnType<typeof resolveInstall>;
   readonly now: number;
-  readonly failReplace?: string;
-  readonly failRestore?: string;
-  readonly killAfterWrites?: number;
-  readonly watchHolders?: readonly string[];
+  readonly fault?: { readonly index: number; readonly mode: FaultMode };
+  readonly rejectRestart?: boolean;
+  readonly noTap?: boolean;
 }
 
 export type ChildMessage =
@@ -17,60 +20,54 @@ export type ChildMessage =
       readonly cli: string;
       readonly dashboard: string;
     }
-  | { readonly event: 'replace-failed' | 'replaced' | 'interrupt'; readonly holder: string };
+  | { readonly event: 'write'; readonly holder: Holder }
+  | { readonly event: 'interrupt'; readonly temp?: string }
+  | { readonly event: 'restart' };
 
 const [, , configArg] = process.argv;
 if (!configArg) throw new Error('Expected the test install configuration');
 const config = JSON.parse(configArg) as ChildConfig;
 
+// Observe atomic replaces at the filesystem boundary before the engine module loads.
+const fs = require('node:fs/promises') as typeof import('node:fs/promises');
+const rename = fs.rename;
 let armed = false;
-if (config.failReplace || config.watchHolders) {
-  // Inject faults at the filesystem boundary before the engine loads.
-  const fs = require('node:fs/promises') as typeof import('node:fs/promises');
-  const rename = fs.rename;
-  const watched = new Map(
-    [...(config.watchHolders ?? []), config.failReplace, config.failRestore]
-      .filter((holder) => holder !== undefined)
-      .map((holder) => [join(config.install.dataDir, holder), holder]),
-  );
-  let replacements = 0;
-  let replaceFailed = false;
-  let restoreFailed = false;
-  fs.rename = async (from, to) => {
-    const holder = watched.get(String(to));
-    if (!armed || !holder) {
-      await rename(from, to);
-      return;
-    }
-    const failReplace = !replaceFailed && holder === config.failReplace;
-    const failRestore = replaceFailed && holder === config.failRestore;
-    if (failReplace || failRestore) {
-      await fs.stat(from);
-      if (failReplace || !restoreFailed) {
-        process.send?.({ event: 'replace-failed', holder } satisfies ChildMessage);
-      }
-      replaceFailed = true;
-      restoreFailed ||= failRestore;
-      throw Object.assign(new Error(`Fixture refused the replacement of ${holder}`), {
-        code: 'EACCES',
-      });
-    }
-    if (replacements === config.killAfterWrites) {
-      await fs.stat(from);
-      process.send?.({ event: 'interrupt', holder } satisfies ChildMessage);
-      // The parent kills this process while the replacement is still pending.
-      await new Promise<never>(() => {});
-    }
-    await rename(from, to);
-    replacements += 1;
-    process.send?.({ event: 'replaced', holder } satisfies ChildMessage);
-  };
+let index = 0;
+
+async function interrupt(temp?: string): Promise<never> {
+  process.send?.({ event: 'interrupt', temp } satisfies ChildMessage);
+  return new Promise<never>(() => {});
 }
+
+fs.rename = async (from, to) => {
+  const holder = holders.find((name) => name === basename(String(to)));
+  if (!armed || !holder || dirname(String(to)) !== config.install.dataDir) {
+    await rename(from, to);
+    return;
+  }
+  const fault = config.fault?.index === index ? config.fault.mode : undefined;
+  index += 1;
+  process.send?.({ event: 'write', holder } satisfies ChildMessage);
+  if (fault === 'fail') {
+    throw Object.assign(new Error(`Fixture refused the replacement of ${holder}`), {
+      code: 'EACCES',
+    });
+  }
+  if (fault === 'before') await interrupt(basename(String(from)));
+  await rename(from, to);
+  if (fault === 'after') await interrupt();
+};
 
 const { issue, startSecondStep } = await import('./engine-second-step-fixture.ts');
 const engine = await startSecondStep(config.install.dataDir, {
   install: config.install,
   nowMs: () => config.now,
+  tap: config.noTap ? 'none' : 'given',
+  includePolicyPrompt: true,
+  async restart() {
+    process.send?.({ event: 'restart' } satisfies ChildMessage);
+    if (config.rejectRestart) throw new Error('Fixture restart hook rejected');
+  },
 });
 const cli = await issue(engine, 'cli');
 const dashboard = await issue(engine, 'dashboard');

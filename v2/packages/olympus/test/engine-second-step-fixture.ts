@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { CredentialStore, Store, SurfaceKind } from '@olympus/memory-core';
-import { EngineApiError, type Gate, type GateEngineDeps } from '../src/contracts.ts';
+import { EngineApiError, type Gate, type GateEngineDeps, type TapProof } from '../src/contracts.ts';
 import { type EngineDaemonConfig, startEngineDaemon } from '../src/engine/index.ts';
 import type { resolveInstall } from '../src/install-defaults.ts';
 import {
@@ -97,6 +97,9 @@ export async function startSecondStep(
     calls?: string[];
     observePush?: (source: string) => void;
     nowMs?: () => number;
+    restart?: EngineDaemonConfig['restart'];
+    tap?: TapProof;
+    includePolicyPrompt?: boolean;
     install?: ReturnType<typeof resolveInstall>;
   } = {},
 ) {
@@ -117,7 +120,7 @@ export async function startSecondStep(
     allowedOrigins: [origin],
     passkeyVerifier: createTestWebAuthnVerifier(),
     nowMs: options.nowMs,
-    restart: () => {},
+    restart: options.restart ?? (() => {}),
     deps: {
       ...deps,
       ingest,
@@ -126,23 +129,28 @@ export async function startSecondStep(
         ...deps.gate,
         createGate(engine) {
           if (options.calls) recordMethods(engine.settings, 'settings', options.calls);
-          return options.createGate?.(engine) ?? settingsGate(engine);
+          return (
+            options.createGate?.(engine) ??
+            settingsGate(engine, options.tap ?? 'given', options.includePolicyPrompt ?? false)
+          );
         },
       },
     },
   });
 }
 
-function settingsGate(engine: GateEngineDeps) {
+function settingsGate(engine: GateEngineDeps, tap: TapProof, includePolicyPrompt: boolean) {
   return {
     ...refusingGate,
     async manage(...[caller, operation, callId]: Parameters<Gate['manage']>) {
       if (operation.action === 'status' && operation.detail === 'summary') {
         // Expose the frozen policy reader through this fixture gate for the restart check.
+        const policy = engine.policy.get();
         return {
           status: 'done' as const,
           action: 'setup' as const,
-          summary: engine.policy.get().secure_send_mode,
+          summary: policy.secure_send_mode,
+          ...(includePolicyPrompt ? { detail: { policy_prompt: policy.policy_prompt } } : {}),
         };
       }
       if (!engine.settings.handles(operation)) {
@@ -157,9 +165,12 @@ function settingsGate(engine: GateEngineDeps) {
           surface_token_id: caller.token.id,
           is_secure_model_agent: caller.token.is_secure_model_agent,
         },
-        'given',
+        tap,
         callId,
       );
+      if (result.status === 'needs_tap') {
+        return { status: 'done' as const, action: 'setup' as const, summary: result.status };
+      }
       if (result.status !== 'settled') throw new Error('Expected a settled setting');
       return result.outcome;
     },
