@@ -313,7 +313,7 @@ test('must-hold: setup removes and replaces nothing', async () => {
             }
             const expectedRequests: string[] = shouldCheckHealth ? [ENGINE_V1_ROUTES.health] : [];
             if (shouldCheckStatus) {
-              expectedRequests.push(ENGINE_V1_ROUTES.status);
+              expectedRequests.push(ENGINE_V1_ROUTES.limits);
             }
             if (
               !isDeepStrictEqual(steps, expectedSteps) ||

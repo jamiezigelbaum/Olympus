@@ -1,10 +1,12 @@
 // Engine settings ManageExecutor (Walls 2 & 3, Amendments 11, 13, 16).
 // Every management call has one commit point; tap: 'check' writes nothing.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   type ApprovedLimitRaises,
+  type CallerContext,
   type LimitName,
   loadLimitsFromDataDir,
   mergeLimitsOverrides,
@@ -16,6 +18,8 @@ import {
 } from '@olympus/memory-core';
 import {
   EngineApiError,
+  type Gate,
+  type GateCaller,
   type ManageExecution,
   type ManageExecutor,
   type StatusParts,
@@ -27,9 +31,9 @@ import type {
   ManageSetupOp,
   StatusResponse,
 } from './api-types.ts';
-import type { UnsandboxedShellObservation } from './deps.ts';
+import type { BackgroundStartPart } from './deps.ts';
 import { type PolicyStore, reconcileApprovedLimitRaises, writeFileAtomic } from './policy.ts';
-import { defaultInspectUnsandboxedShell, runEngineDoctor } from './service-files.ts';
+import { runEngineDoctor } from './service-files.ts';
 import type { TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
 
@@ -41,6 +45,7 @@ const ENGINE_SETUP_OPS = new Set<ManageSetupOp['op']>([
 
 export interface SettingsExecutorDeps {
   readonly dataDir: string;
+  readonly dashboardBaseUrl: string;
   readonly homeDir?: string;
   readonly engineVersion: string;
   readonly limits: ResolvedLimits;
@@ -49,12 +54,19 @@ export interface SettingsExecutorDeps {
   readonly unlock: UnlockManager;
   readonly queue: Queue;
   readonly models: ModelRouter;
-  readonly statusParts: StatusParts;
+  readonly getGate: () => Gate;
+  readonly getStatusParts: () => StatusParts;
   readonly getHealth: () => HealthResponse;
   readonly getPort: () => number;
   readonly isStoreOpen: () => boolean;
-  readonly inspectUnsandboxedShell?: () => Promise<UnsandboxedShellObservation>;
+  readonly getFailedBackgroundParts: () => readonly BackgroundStartPart[];
   readonly requestRestart: () => Promise<void> | void;
+}
+
+const activeGateCaller = new AsyncLocalStorage<GateCaller>();
+
+export function runWithActiveGateCaller<T>(caller: GateCaller, fn: () => Promise<T>): Promise<T> {
+  return activeGateCaller.run(caller, fn);
 }
 
 const stageActive = (s?: QueueStageCounts): number =>
@@ -151,15 +163,25 @@ function prepareLimitsYamlUpdate(
 }
 
 export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): ManageExecutor {
-  const buildStatus = async (): Promise<StatusResponse> => {
+  const requireGateCaller = (caller: CallerContext): GateCaller => {
+    const active = activeGateCaller.getStore();
+    if (!active || active.token.id !== caller.surface_token_id) {
+      throw new EngineApiError('engine_unavailable', 'No active request caller');
+    }
+    return active;
+  };
+
+  const buildStatus = async (caller: CallerContext): Promise<StatusResponse> => {
     const health = deps.getHealth();
+    const statusParts = deps.getStatusParts();
+    const gateCaller = requireGateCaller(caller);
     const [sources, needs_you, spending, downloading_models, estimated_remaining_ms, qs] =
       await Promise.all([
-        deps.statusParts.sources(),
-        deps.statusParts.needsYou(),
-        deps.statusParts.spending(),
-        deps.statusParts.downloadingModels(),
-        deps.statusParts.estimatedRemainingMs(),
+        statusParts.sources(),
+        deps.getGate().needsYou(gateCaller),
+        statusParts.spending(),
+        statusParts.downloadingModels(),
+        statusParts.estimatedRemainingMs(),
         deps.queue.status(),
       ]);
     return {
@@ -189,7 +211,10 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
     if (op.op === 'open_dashboard_link') {
       if (tap === 'check') return { status: 'no_tap_needed' };
       const link = await deps.unlock.createOneTimeLink('/', false);
-      const dashboard_url = `http://localhost:${deps.getPort()}/?link=${encodeURIComponent(link.token)}`;
+      const dashboard_url = new URL(
+        `/?link=${encodeURIComponent(link.token)}`,
+        deps.dashboardBaseUrl,
+      ).toString();
       return {
         status: 'settled',
         outcome: {
@@ -309,44 +334,34 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
               )
             : null;
 
+          const writeLimitsFile =
+            nextYamlText !== null ? () => writeFileAtomic(limitsPath, nextYamlText) : null;
+          const writeApproval = needsPolicyWrite
+            ? async () => {
+                latestPolicy = await writePolicy({
+                  approved_limit_raises: { [entry.name]: value },
+                });
+              }
+            : null;
+          const [firstWrite, commitWrite] = policyBinds
+            ? [writeLimitsFile, writeApproval]
+            : [writeApproval, writeLimitsFile];
+
+          if (firstWrite) {
+            try {
+              await firstWrite();
+            } catch (err) {
+              throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
+                cause: err,
+              });
+            }
+          }
           let commitErr: unknown = null;
-          if (policyBinds) {
-            if (nextYamlText !== null) {
-              try {
-                await writeFileAtomic(limitsPath, nextYamlText);
-              } catch (err) {
-                throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
-                  cause: err,
-                });
-              }
-            }
-            if (needsPolicyWrite) {
-              try {
-                latestPolicy = await writePolicy({
-                  approved_limit_raises: { [entry.name]: value },
-                });
-              } catch (err) {
-                commitErr = err;
-              }
-            }
-          } else {
-            if (needsPolicyWrite) {
-              try {
-                latestPolicy = await writePolicy({
-                  approved_limit_raises: { [entry.name]: value },
-                });
-              } catch (err) {
-                throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
-                  cause: err,
-                });
-              }
-            }
-            if (nextYamlText !== null) {
-              try {
-                await writeFileAtomic(limitsPath, nextYamlText);
-              } catch (err) {
-                commitErr = err;
-              }
+          if (commitWrite) {
+            try {
+              await commitWrite();
+            } catch (err) {
+              commitErr = err;
             }
           }
 
@@ -401,10 +416,10 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       if (operation.action === 'status' || operation.action === 'doctor') return true;
       return operation.action === 'setup' && ENGINE_SETUP_OPS.has(operation.op);
     },
-    async execute(operation, _caller, tap) {
+    async execute(operation, caller, tap) {
       if (operation.action === 'status') {
         if (tap === 'check') return { status: 'no_tap_needed' };
-        const data = await buildStatus();
+        const data = await buildStatus(caller);
         return {
           status: 'settled',
           outcome: { status: 'done', action: 'status', summary: data.summary_line, data },
@@ -436,8 +451,8 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           pendingRestartLimits,
           savedLimitsError,
           journalClearOwedSince: qs.journal_clear_owed_since,
-          inspectUnsandboxedShell:
-            deps.inspectUnsandboxedShell ?? (() => defaultInspectUnsandboxedShell(deps.homeDir)),
+          failedBackgroundParts: deps.getFailedBackgroundParts(),
+          homeDir: deps.homeDir,
         });
         return { status: 'settled', outcome: { status: 'done', action: 'doctor', ...doc } };
       }

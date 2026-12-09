@@ -821,4 +821,39 @@ describe('L5b command line (`olympus`)', () => {
       await engine.close();
     }
   });
+
+  test('A46: read, search, and answer help and defaults come from GET /v1/limits', async () => {
+    const engine = await startFakeEngine({
+      limitOverrides: {
+        SEARCH_DEFAULT_LIMIT: 11,
+        SEARCH_MAX_LIMIT: 33,
+        READ_DEFAULT_WINDOW_MESSAGES: 17,
+        READ_MAX_WINDOW_MESSAGES: 44,
+        READ_MAX_ITEMS: 6,
+      },
+    });
+    const client = createCliSurfaceClient({ baseUrl: engine.url, token: 'oly_test_cli_token' });
+    const last = () => (engine.requests.at(-1)!.body as { input: Record<string, unknown> }).input;
+    try {
+      expect((await runCli(['search', '--help'], { client })).stdout).toContain('11, max 33');
+      expect((await runCli(['read', '--help'], { client })).stdout).toMatch(
+        /max 6[\s\S]*17, max 44/,
+      );
+      expect((await runCli(['answer', '--help'], { client })).stdout).toContain('max 6');
+      await runCli(['search', 'roadmap'], { client });
+      expect(last().limit).toBe(11);
+      await runCli(['read', '--conversation-id', 'conv-1'], { client });
+      expect(last().last_n).toBe(17);
+    } finally {
+      await engine.close();
+    }
+    for (const verb of ['read', 'search', 'answer']) {
+      const { exitCode, stdout } = await runCli([verb, '--help'], { client });
+      expect([exitCode, stdout.includes(ENGINE_DOWN_MESSAGE), stdout.match(/\d+/g)]).toEqual([
+        0,
+        true,
+        null,
+      ]);
+    }
+  });
 });
