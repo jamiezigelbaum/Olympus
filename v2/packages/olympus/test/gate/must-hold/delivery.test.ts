@@ -27,7 +27,12 @@ test('must-hold: direct send uses only the policy target and preserves exact byt
     expect(handoff.receipt).toEqual({ sent: true, chars: privateText.length, parts: 1 });
     const { direct_send_handoff: _handoff, ...agentResult } = result;
     expect(JSON.stringify(agentResult)).not.toContain(privateText.trim());
-    expect(result.items).toHaveLength(0);
+    expect(result.items).toHaveLength(1);
+    const sentItem = required(result.items[0]);
+    expect(sentItem.item_id).toBe(item.item_id);
+    expect(sentItem.text).toBeNull();
+    expect(sentItem.heading).toBeNull();
+    expect(sentItem.omitted_reason).toBe('sent_to_owner');
 
     const noDirectSend = owner({ supports_direct_send: false });
     const fallback = done(await gate.read(noDirectSend, input));
