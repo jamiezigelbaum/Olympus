@@ -212,8 +212,7 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         const pushTok = await daemon.tokens.issue({
           surface: 'cli',
           label: 'Synthetic Push',
-          scope: 'ingest',
-          ingest_source: 'synthetic-push',
+          grant: { kind: 'ingest', source: 'synthetic-push' },
         });
 
         // 1. Plugin token gets is_secure_model_agent: false, its own surface_token_id, and level-0 ReadScope into Verbs.

@@ -4,9 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
-  OWNER_TAP_TO_RAISE_LIMITS,
   type ApprovedLimitRaises,
   type LimitName,
+  OWNER_TAP_TO_RAISE_LIMITS,
 } from '@olympus/memory-core';
 import type { EnginePolicy, PolicyReader, SecureSendMode } from '../contracts.ts';
 
@@ -76,61 +76,77 @@ export function defaultPolicy(nowMs: number): EnginePolicy {
   });
 }
 
-function validateIntMap(raw: unknown, label: string): Record<string, number> {
-  if (raw === undefined) return {};
+function damagedPolicy(filePath: string, reason: string, cause?: unknown): Error {
+  return new Error(
+    `Damaged policy file ${filePath}: ${reason}. Repair or restore it before starting the engine.`,
+    cause !== undefined ? { cause } : undefined,
+  );
+}
+
+function validateIntMap(raw: unknown, label: string, filePath: string): Record<string, number> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error(`Invalid policy.${label}`);
+    throw damagedPolicy(filePath, `missing or invalid "${label}"`);
   }
   const out: Record<string, number> = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
-      throw new Error(`Invalid policy.${label}["${key}"]`);
+      throw damagedPolicy(filePath, `invalid "${label}[${key}]"`);
     }
     out[key] = val;
   }
   return out;
 }
 
-function parsePolicy(raw: unknown, fallbackNow: number): EnginePolicy {
+function parsePolicy(raw: unknown, filePath: string): EnginePolicy {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('Invalid policy.json');
+    throw damagedPolicy(filePath, 'expected a JSON object');
   }
   const obj = raw as Record<string, unknown>;
-  const mode = obj.secure_send_mode ?? 'send_it';
-  if (mode !== 'send_it' && mode !== 'ask_me_first') {
-    throw new Error(`Invalid secure_send_mode: ${String(mode)}`);
+  if (obj.version !== 1) {
+    throw damagedPolicy(filePath, `unsupported or missing version (${String(obj.version)})`);
   }
-  const prompt = obj.policy_prompt ?? '';
-  const target = obj.owner_direct_send_target ?? null;
-  if (typeof prompt !== 'string' || (target !== null && typeof target !== 'string')) {
-    throw new Error('Invalid policy fields');
+  if (typeof obj.policy_prompt !== 'string') {
+    throw damagedPolicy(filePath, 'missing or invalid "policy_prompt"');
   }
-  const caps = validateIntMap(obj.spending_caps_microusd, 'spending_caps_microusd');
+  if (obj.secure_send_mode !== 'send_it' && obj.secure_send_mode !== 'ask_me_first') {
+    throw damagedPolicy(filePath, `missing or invalid "secure_send_mode"`);
+  }
+  if (
+    !('owner_direct_send_target' in obj) ||
+    (obj.owner_direct_send_target !== null && typeof obj.owner_direct_send_target !== 'string')
+  ) {
+    throw damagedPolicy(filePath, 'missing or invalid "owner_direct_send_target"');
+  }
+  const caps = validateIntMap(obj.spending_caps_microusd, 'spending_caps_microusd', filePath);
   const raises: Partial<Record<LimitName, number>> = {};
   for (const [key, val] of Object.entries(
-    validateIntMap(obj.approved_limit_raises, 'approved_limit_raises'),
+    validateIntMap(obj.approved_limit_raises, 'approved_limit_raises', filePath),
   )) {
     if (!OWNER_TAP_TO_RAISE_LIMITS.has(key as LimitName)) {
-      throw new Error(`Invalid approved_limit_raises key: ${key}`);
+      throw damagedPolicy(filePath, `unknown approved_limit_raises key "${key}"`);
     }
     raises[key as LimitName] = val;
   }
-  const updatedAt =
-    typeof obj.updated_at === 'number' && Number.isFinite(obj.updated_at)
-      ? obj.updated_at
-      : fallbackNow;
+  if (typeof obj.updated_at !== 'number' || !Number.isFinite(obj.updated_at)) {
+    throw damagedPolicy(filePath, 'missing or invalid "updated_at"');
+  }
   return Object.freeze({
     version: 1,
-    policy_prompt: prompt,
-    secure_send_mode: mode,
-    owner_direct_send_target: target,
+    policy_prompt: obj.policy_prompt,
+    secure_send_mode: obj.secure_send_mode,
+    owner_direct_send_target: obj.owner_direct_send_target,
     spending_caps_microusd: Object.freeze(caps),
     approved_limit_raises: Object.freeze(raises),
-    updated_at: updatedAt,
+    updated_at: obj.updated_at,
   });
 }
 
-function applyPatch(current: EnginePolicy, patch: PolicyPatch, now: number): EnginePolicy {
+function applyPatch(
+  current: EnginePolicy,
+  patch: PolicyPatch,
+  now: number,
+  filePath: string,
+): EnginePolicy {
   return parsePolicy(
     {
       version: 1,
@@ -148,7 +164,7 @@ function applyPatch(current: EnginePolicy, patch: PolicyPatch, now: number): Eng
         : current.approved_limit_raises,
       updated_at: now,
     },
-    now,
+    filePath,
   );
 }
 
@@ -169,10 +185,22 @@ export async function createPolicyStore(
     return next;
   };
 
+  let rawText: string | null = null;
   try {
-    current = parsePolicy(JSON.parse(await readFile(filePath, 'utf8')), nowMs());
+    rawText = await readFile(filePath, 'utf8');
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
+      throw damagedPolicy(filePath, err instanceof Error ? err.message : String(err), err);
+    }
+  }
+  if (rawText !== null) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      throw damagedPolicy(filePath, 'invalid JSON', err);
+    }
+    current = parsePolicy(parsed, filePath);
   }
 
   return {
@@ -182,7 +210,7 @@ export async function createPolicyStore(
       serialize(async () => {
         const step = await fn(current);
         if (!step.write) return step.result;
-        const next = applyPatch(current, step.patch, nowMs());
+        const next = applyPatch(current, step.patch, nowMs(), filePath);
         await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
         current = next;
         if (step.afterWrite) await step.afterWrite(next);

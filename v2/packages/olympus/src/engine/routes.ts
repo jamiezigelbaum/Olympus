@@ -1,8 +1,8 @@
 // Wall 1 (one door): single route table covering every ENGINE_V1_ROUTES entry and one
-// request function (find row -> auth -> token rule -> body -> GateCaller -> handler).
-// No owner data leaves the engine except through a single call to Gate.
+// request function (find row -> auth -> token rule -> body -> proof -> handler).
+// No handler sees the token; no owner data leaves the engine except through a single call to Gate.
 
-import type { Limits, TurnFacts } from '@olympus/memory-core';
+import type { Limits, SurfaceTokenRecord, TurnFacts } from '@olympus/memory-core';
 import {
   EngineApiError,
   type Gate,
@@ -25,7 +25,12 @@ import {
 } from './http-server.ts';
 import type { AuthenticatedToken, TokenManager } from './tokens.ts';
 import type { UnlockManager } from './unlock.ts';
-import { createEngineValidators, decodePathParam, type EngineValidators } from './validate.ts';
+import {
+  createEngineValidators,
+  decodePathParam,
+  type EngineValidators,
+  type IngestEnvelopeBody,
+} from './validate.ts';
 
 export type TokenRule = 'health' | 'ingest' | 'dashboard' | 'dashboard_or_cli' | 'surface';
 
@@ -38,23 +43,49 @@ export interface RouteRuntime {
   readonly getHealth: () => HealthResponse;
 }
 
-interface HandlerContext {
+interface TokenRuleProof {
+  readonly health: { readonly full: boolean };
+  readonly ingest: { readonly source: string; readonly record: SurfaceTokenRecord };
+  readonly surface: { readonly caller: GateCaller };
+  readonly dashboard: Readonly<Record<string, never>>;
+  readonly dashboard_or_cli: Readonly<Record<string, never>>;
+}
+
+interface HandlerContext<R extends TokenRule = TokenRule, B = unknown> {
   readonly rt: RouteRuntime;
-  readonly auth: AuthenticatedToken | null;
+  readonly proof: TokenRuleProof[R];
   readonly params: Readonly<Record<string, string>>;
-  readonly body: unknown;
-  readonly caller: GateCaller | null;
+  readonly body: B;
   readonly cookie: string | null;
   readonly isHttps: boolean;
 }
 
-interface RouteRow {
+interface RouteRow<R extends TokenRule = TokenRule> {
   readonly method: 'GET' | 'POST';
   readonly pattern: string;
-  readonly rule: TokenRule;
+  readonly rule: R;
   readonly validateBody?: (raw: unknown) => unknown;
-  readonly handle: (ctx: HandlerContext) => Promise<HttpResponseSpec>;
+  readonly handle: (ctx: HandlerContext<R>) => Promise<HttpResponseSpec>;
 }
+
+type AnyRouteRow =
+  | RouteRow<'health'>
+  | RouteRow<'ingest'>
+  | RouteRow<'surface'>
+  | RouteRow<'dashboard'>
+  | RouteRow<'dashboard_or_cli'>;
+
+type AuthGateResult =
+  | { readonly ok: false; readonly response: HttpResponseSpec }
+  | { readonly ok: true; readonly kind: 'health'; readonly full: boolean }
+  | {
+      readonly ok: true;
+      readonly kind: 'ingest';
+      readonly source: string;
+      readonly record: SurfaceTokenRecord;
+    }
+  | { readonly ok: true; readonly kind: 'surface'; readonly record: SurfaceTokenRecord }
+  | { readonly ok: true; readonly kind: 'empty' };
 
 const okJson = (
   body: unknown,
@@ -92,41 +123,49 @@ function sessionCookieHeader(rt: RouteRuntime, value: string, isHttps: boolean):
   return formatSessionCookie(value, maxAgeSec, isHttps);
 }
 
-function checkTokenRule(rule: TokenRule, auth: AuthenticatedToken | null): HttpResponseSpec | null {
-  if (rule === 'health') return null;
-  if (!auth) return errorResponse('unauthorized', 'Unauthorized');
-  if (rule === 'ingest') {
-    return auth.scope === 'ingest' ? null : errorResponse('forbidden', 'Ingest token required');
+function applyTokenRule(rule: TokenRule, auth: AuthenticatedToken | null): AuthGateResult {
+  if (rule === 'health') {
+    return { ok: true, kind: 'health', full: auth !== null && auth.grant.kind === 'surface' };
   }
-  if (auth.scope !== 'surface') {
-    return errorResponse('forbidden', 'Token scoped to /v1/ingest only');
+  if (!auth) return { ok: false, response: errorResponse('unauthorized', 'Unauthorized') };
+  if (rule === 'ingest') {
+    if (auth.grant.kind !== 'ingest') {
+      return { ok: false, response: errorResponse('forbidden', 'Ingest token required') };
+    }
+    return { ok: true, kind: 'ingest', source: auth.grant.source, record: auth.record };
+  }
+  if (auth.grant.kind !== 'surface') {
+    return { ok: false, response: errorResponse('forbidden', 'Token scoped to /v1/ingest only') };
   }
   if (rule === 'dashboard' && auth.record.surface !== 'dashboard') {
-    return errorResponse('forbidden', 'Dashboard token required');
+    return { ok: false, response: errorResponse('forbidden', 'Dashboard token required') };
   }
   if (
     rule === 'dashboard_or_cli' &&
     auth.record.surface !== 'dashboard' &&
     auth.record.surface !== 'cli'
   ) {
-    return errorResponse('forbidden', 'Dashboard or CLI token required');
+    return { ok: false, response: errorResponse('forbidden', 'Dashboard or CLI token required') };
   }
-  return null;
+  if (rule === 'surface') {
+    return { ok: true, kind: 'surface', record: auth.record };
+  }
+  return { ok: true, kind: 'empty' };
 }
 
-function vouchTurn(auth: AuthenticatedToken, unlock: UnlockFacts): TurnFacts | null {
-  if (auth.record.surface === 'dashboard' && unlock.unlocked) {
+function vouchTurn(record: SurfaceTokenRecord, unlock: UnlockFacts): TurnFacts | null {
+  if (record.surface === 'dashboard' && unlock.unlocked) {
     return {
-      session_id: `dashboard:${auth.record.id}`,
+      session_id: `dashboard:${record.id}`,
       session_kind: 'dashboard',
       sender_is_owner: true,
       supports_direct_send: false,
       approval_channel: 'approval_page',
     };
   }
-  if (auth.record.surface === 'cli') {
+  if (record.surface === 'cli') {
     return {
-      session_id: `cli:${auth.record.id}`,
+      session_id: `cli:${record.id}`,
       session_kind: 'cli',
       sender_is_owner: false,
       supports_direct_send: false,
@@ -154,67 +193,72 @@ function matchPath(pattern: string, actual: string): Readonly<Record<string, str
   return params;
 }
 
-const get = (
+const get = <R extends TokenRule>(
   pattern: string,
-  rule: TokenRule,
-  handle: (ctx: HandlerContext) => Promise<HttpResponseSpec>,
-): RouteRow => ({ method: 'GET', pattern, rule, handle });
+  rule: R,
+  handle: (ctx: HandlerContext<R, undefined>) => Promise<HttpResponseSpec>,
+): RouteRow<R> => ({
+  method: 'GET',
+  pattern,
+  rule,
+  handle: handle as (ctx: HandlerContext<R>) => Promise<HttpResponseSpec>,
+});
 
-const post = <T>(
+const post = <R extends TokenRule, T>(
   pattern: string,
-  rule: TokenRule,
+  rule: R,
   validateBody: (raw: unknown) => T,
-  handle: (ctx: Omit<HandlerContext, 'body'> & { readonly body: T }) => Promise<HttpResponseSpec>,
-): RouteRow => ({
+  handle: (ctx: HandlerContext<R, T>) => Promise<HttpResponseSpec>,
+): RouteRow<R> => ({
   method: 'POST',
   pattern,
   rule,
   validateBody,
-  handle: handle as (ctx: HandlerContext) => Promise<HttpResponseSpec>,
+  handle: handle as (ctx: HandlerContext<R>) => Promise<HttpResponseSpec>,
 });
 
 function buildRouteTable(
   v: EngineValidators,
-): Readonly<Record<keyof typeof ENGINE_V1_ROUTES, RouteRow>> {
+): Readonly<Record<keyof typeof ENGINE_V1_ROUTES, AnyRouteRow>> {
   return {
-    verbList: post(ENGINE_V1_ROUTES.verbList, 'surface', v.verbList, async ({ rt, caller, body }) =>
-      okJson(await rt.gate.list(caller!, body.input)),
+    verbList: post(ENGINE_V1_ROUTES.verbList, 'surface', v.verbList, async ({ rt, proof, body }) =>
+      okJson(await rt.gate.list(proof.caller, body.input)),
     ),
-    verbRead: post(ENGINE_V1_ROUTES.verbRead, 'surface', v.verbRead, async ({ rt, caller, body }) =>
-      okJson(await rt.gate.read(caller!, body.input)),
+    verbRead: post(ENGINE_V1_ROUTES.verbRead, 'surface', v.verbRead, async ({ rt, proof, body }) =>
+      okJson(await rt.gate.read(proof.caller, body.input)),
     ),
     verbSearch: post(
       ENGINE_V1_ROUTES.verbSearch,
       'surface',
       v.verbSearch,
-      async ({ rt, caller, body }) => okJson(await rt.gate.search(caller!, body.input)),
+      async ({ rt, proof, body }) => okJson(await rt.gate.search(proof.caller, body.input)),
     ),
     verbAnswer: post(
       ENGINE_V1_ROUTES.verbAnswer,
       'surface',
       v.verbAnswer,
-      async ({ rt, caller, body }) => okJson(await rt.gate.answer(caller!, body.input)),
+      async ({ rt, proof, body }) => okJson(await rt.gate.answer(proof.caller, body.input)),
     ),
-    manage: post(ENGINE_V1_ROUTES.manage, 'surface', v.manage, async ({ rt, caller, body }) =>
-      okJson(await rt.gate.manage(caller!, body.operation, body.call_id)),
+    manage: post(ENGINE_V1_ROUTES.manage, 'surface', v.manage, async ({ rt, proof, body }) =>
+      okJson(await rt.gate.manage(proof.caller, body.operation, body.call_id)),
     ),
-    status: get(ENGINE_V1_ROUTES.status, 'surface', async ({ rt, caller }) =>
-      okJson(await rt.gate.manage(caller!, { action: 'status' })),
+    status: get(ENGINE_V1_ROUTES.status, 'surface', async ({ rt, proof }) =>
+      okJson(await rt.gate.manage(proof.caller, { action: 'status' })),
     ),
-    approvals: get(ENGINE_V1_ROUTES.approvals, 'surface', async ({ rt, caller }) =>
-      okJson({ approvals: await rt.gate.listApprovals(caller!) }),
+    approvals: get(ENGINE_V1_ROUTES.approvals, 'surface', async ({ rt, proof }) =>
+      okJson({ approvals: await rt.gate.listApprovals(proof.caller) }),
     ),
     approvalCheck: post(
       ENGINE_V1_ROUTES.approvalCheck,
       'surface',
       v.approvalCheck,
-      async ({ rt, caller, body }) => {
-        const approval = await rt.gate.checkApproval(caller!, body);
+      async ({ rt, proof, body }) => {
+        const approval = await rt.gate.checkApproval(proof.caller, body);
         return okJson(approval ? { approval_required: approval } : {});
       },
     ),
-    approvalById: get(ENGINE_V1_ROUTES.approvalById, 'surface', async ({ rt, caller, params }) => {
-      const approval = await rt.gate.getApproval(caller!, params.approval_id!);
+    approvalById: get(ENGINE_V1_ROUTES.approvalById, 'surface', async ({ rt, proof, params }) => {
+      const approval = await rt.gate.getApproval(proof.caller, params.approval_id ?? '');
       if (!approval) return errorResponse('not_found', 'Approval not found');
       return okJson({ approval });
     }),
@@ -222,10 +266,10 @@ function buildRouteTable(
       ENGINE_V1_ROUTES.approvalDecide,
       'surface',
       v.decideApproval,
-      async ({ rt, caller, params, body }) => {
+      async ({ rt, proof, params, body }) => {
         const approval = await rt.gate.decideApproval(
-          caller!,
-          params.approval_id!,
+          proof.caller,
+          params.approval_id ?? '',
           body.decision,
           body.channel,
         );
@@ -236,24 +280,21 @@ function buildRouteTable(
       ENGINE_V1_ROUTES.deliveryAck,
       'surface',
       v.deliveryAck,
-      async ({ rt, caller, params, body }) =>
-        okJson(await rt.gate.acknowledgeDelivery(caller!, params.delivery_id!, body)),
+      async ({ rt, proof, params, body }) =>
+        okJson(await rt.gate.acknowledgeDelivery(proof.caller, params.delivery_id ?? '', body)),
     ),
-    ingest: post(
-      ENGINE_V1_ROUTES.ingest,
-      'ingest',
-      v.ingestEnvelope,
-      async ({ rt, auth, body }) => {
-        if (auth!.ingest_source && auth!.ingest_source !== body.source) {
-          return errorResponse('forbidden', 'Ingest token scoped to different source');
-        }
-        const envelope = { account_id: body.account_id, source: body.source, part: body.part };
-        return okJson(await rt.ingest.ingest(envelope, body.batch, auth!.record));
-      },
+    ingest: post(ENGINE_V1_ROUTES.ingest, 'ingest', v.ingestEnvelope, async ({ rt, proof, body }) =>
+      okJson(
+        await rt.ingest.ingest(
+          { account_id: body.account_id, source: proof.source, part: body.part },
+          body.batch,
+          proof.record,
+        ),
+      ),
     ),
-    health: get(ENGINE_V1_ROUTES.health, 'health', async ({ rt, auth }) => {
+    health: get(ENGINE_V1_ROUTES.health, 'health', async ({ rt, proof }) => {
       const health = rt.getHealth();
-      return okJson(auth ? health : { status: health.status });
+      return okJson(proof.full ? health : { status: health.status });
     }),
     unlockStatus: get(
       ENGINE_V1_ROUTES.unlockStatus,
@@ -324,13 +365,13 @@ function buildRouteTable(
 export function createEngineRouter(
   rt: RouteRuntime,
 ): (req: HttpRequestContext) => Promise<HttpResponseSpec> {
-  const routes: readonly RouteRow[] = Object.values(
+  const routes: readonly AnyRouteRow[] = Object.values(
     buildRouteTable(createEngineValidators(rt.limits)),
   );
   return async (req: HttpRequestContext): Promise<HttpResponseSpec> => {
     try {
       // 1. Match route row in the single table.
-      let matched: RouteRow | null = null;
+      let matched: AnyRouteRow | null = null;
       let params: Readonly<Record<string, string>> = {};
       for (const row of routes) {
         if (row.method !== req.method) continue;
@@ -348,8 +389,8 @@ export function createEngineRouter(
       const auth = bearer ? await rt.tokens.authenticate(bearer) : null;
 
       // 3. Apply the row's token rule.
-      const ruleRejection = checkTokenRule(matched.rule, auth);
-      if (ruleRejection) return ruleRejection;
+      const ruleResult = applyTokenRule(matched.rule, auth);
+      if (!ruleResult.ok) return ruleResult.response;
 
       // 4. Read and validate body (if any) under the route's byte cap.
       let body: unknown = undefined;
@@ -368,32 +409,53 @@ export function createEngineRouter(
         body = matched.validateBody(parsed);
       }
 
-      // 5. Build GateCaller on surface routes without altering turn facts.
+      // 5. Finalize the rule's proof (source check for ingest; GateCaller for surface without saving renewal).
       const cookie = req.cookies[SESSION_COOKIE_NAME] ?? null;
       const isHttps = req.headers['x-forwarded-proto'] === 'https';
-      let caller: GateCaller | null = null;
-      let renewed = false;
-      if (matched.rule === 'surface' && auth) {
+      let proof: TokenRuleProof[TokenRule];
+      let dashboardUnlocked = false;
+      if (ruleResult.kind === 'health') {
+        proof = { full: ruleResult.full };
+      } else if (ruleResult.kind === 'ingest') {
+        if ((body as IngestEnvelopeBody).source !== ruleResult.source) {
+          return errorResponse('forbidden', 'Ingest token scoped to different source');
+        }
+        proof = { source: ruleResult.source, record: ruleResult.record };
+      } else if (ruleResult.kind === 'surface') {
         let unlock: UnlockFacts = { unlocked: false, fresh_touch: false };
-        if (auth.record.surface === 'dashboard' && cookie) {
-          const chk = await rt.unlock.checkSession(cookie, true);
+        if (ruleResult.record.surface === 'dashboard' && cookie) {
+          const chk = await rt.unlock.checkSession(cookie, false);
           unlock = { unlocked: chk.unlocked, fresh_touch: chk.fresh_touch };
-          renewed = chk.renewed;
+          dashboardUnlocked = chk.unlocked;
         }
         const rawTurn =
           body && typeof body === 'object' && 'turn' in body
             ? (body as { readonly turn: TurnFacts }).turn
-            : vouchTurn(auth, unlock);
-        caller = { token: auth.record, turn: rawTurn, unlock };
+            : vouchTurn(ruleResult.record, unlock);
+        proof = { caller: { token: ruleResult.record, turn: rawTurn, unlock } };
+      } else {
+        proof = {};
       }
 
-      // 6. Call the row's handler.
-      const spec = await matched.handle({ rt, auth, params, body, caller, cookie, isHttps });
-      if (renewed && cookie && !spec.headers?.['Set-Cookie']) {
-        return {
-          ...spec,
-          headers: { ...spec.headers, 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps) },
-        };
+      // 6. Call the row's handler with only what the rule proved.
+      const spec = await (matched.handle as (ctx: HandlerContext) => Promise<HttpResponseSpec>)({
+        rt,
+        proof,
+        params,
+        body,
+        cookie,
+        isHttps,
+      });
+
+      // 7. Renew an active dashboard session only after the request succeeded.
+      if (dashboardUnlocked && cookie && spec.status === 200 && !spec.headers?.['Set-Cookie']) {
+        const renewed = await rt.unlock.checkSession(cookie, true);
+        if (renewed.renewed) {
+          return {
+            ...spec,
+            headers: { ...spec.headers, 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps) },
+          };
+        }
       }
       return spec;
     } catch (err) {

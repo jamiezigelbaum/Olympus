@@ -82,7 +82,25 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
   const policy = await createPolicyStore(dataDir, nowMs);
-  const resolvedLimits = await loadLimitsFromDataDir(dataDir, policy.get().approved_limit_raises);
+  let resolvedLimits: ResolvedLimits;
+  try {
+    resolvedLimits = await loadLimitsFromDataDir(dataDir, policy.get().approved_limit_raises);
+  } catch (err) {
+    const filePath = join(dataDir, 'limits.yaml');
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Damaged limits file ${filePath}: ${detail}. Repair or remove the invalid entry before starting the engine.`,
+      { cause: err },
+    );
+  }
+  const allowedOrigins = [...(config.allowedOrigins ?? [])];
+  const unlock = await createUnlockManager({
+    dataDir,
+    limits: resolvedLimits.values,
+    allowedOrigins,
+    verifier: config.passkeyVerifier,
+    nowMs,
+  });
 
   let store: Store | null = await config.deps.openStore(resolvedLimits.values);
   let readyForReads = false;
@@ -116,14 +134,6 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   });
 
   const tokens = createTokenManager(config.deps.credentials, nowMs);
-  const allowedOrigins = [...(config.allowedOrigins ?? [])];
-  const unlock = await createUnlockManager({
-    dataDir,
-    limits: resolvedLimits.values,
-    allowedOrigins,
-    verifier: config.passkeyVerifier,
-    nowMs,
-  });
 
   const getHealth = (): HealthResponse => ({
     status: readyForReads && store !== null ? 'ok' : store === null ? 'degraded' : 'starting',

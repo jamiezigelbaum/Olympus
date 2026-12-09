@@ -11,6 +11,7 @@
     "./conformance/gate-manage-names": "./conformance/gate-manage-names.ts"
   },
   "dependencies": {
+    "@cfworker/json-schema": "4.1.8",
     "@olympus/memory-core": "workspace:*",
     "@simplewebauthn/server": "^14.1.0"
   },

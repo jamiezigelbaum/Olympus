@@ -1,10 +1,11 @@
 // Engine-side passkey (@simplewebauthn/server) + phrase unlock, cookie sessions,
-// fresh-touch, single-use links, and terminal reset (Plan 11.11, freeze review C.4, Wall 2).
+// fresh-touch, durable single-use links, and terminal reset (Plan 11.11, freeze review C.4, Wall 2).
 
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
+import { type Schema, Validator } from '@cfworker/json-schema';
 import type { Limits } from '@olympus/memory-core';
 import {
   type AuthenticationResponseJSON,
@@ -121,11 +122,18 @@ interface StoredSession {
   readonly last_touch_at: number;
   readonly fresh_touch_expires_at: number;
 }
+interface StoredLink {
+  readonly token_hash: string;
+  readonly target_path: string;
+  readonly requires_fresh_touch: boolean;
+  readonly expires_at: number;
+}
 interface DiskState {
   readonly version: 1;
   readonly passkeys: readonly StoredPasskey[];
   readonly phrase: StoredPhrase | null;
   readonly sessions: readonly StoredSession[];
+  readonly links: readonly StoredLink[];
 }
 interface PendingChallenge {
   readonly challenge_id: string;
@@ -135,12 +143,6 @@ interface PendingChallenge {
   readonly rp_id: string;
   readonly label?: string;
   readonly expires_at: number;
-}
-interface LinkRecord {
-  readonly target_path: string;
-  readonly requires_fresh_touch: boolean;
-  readonly expires_at: number;
-  consumed: boolean;
 }
 
 export interface UnlockSessionCheck {
@@ -177,13 +179,105 @@ export interface UnlockManager {
   createOneTimeLink(
     targetPath: string,
     requiresFreshTouch?: boolean,
-  ): { readonly token: string; readonly expires_at: number };
+  ): Promise<{ readonly token: string; readonly expires_at: number }>;
   redeemOneTimeLink(
     token: string,
     sessionCookie: string | null,
   ): Promise<{ readonly response: RedeemOneTimeLinkResponse; readonly renewed: boolean }>;
   revokeSession(sessionCookie: string | null, all?: boolean): Promise<boolean>;
 }
+
+const NON_EMPTY_STR: Schema = { type: 'string', minLength: 1, pattern: '\\S' };
+const HEX_STR: Schema = { type: 'string', pattern: '^([0-9a-fA-F]{2})+$' };
+const UNLOCK_STATE_VALIDATOR = new Validator(
+  {
+    type: 'object',
+    additionalProperties: false,
+    required: ['version', 'passkeys', 'phrase', 'sessions', 'links'],
+    properties: {
+      version: { const: 1 },
+      passkeys: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'credential_id',
+            'rp_id',
+            'public_key',
+            'counter',
+            'label',
+            'created_at',
+            'last_used_at',
+          ],
+          properties: {
+            credential_id: NON_EMPTY_STR,
+            rp_id: NON_EMPTY_STR,
+            public_key: NON_EMPTY_STR,
+            counter: { type: 'integer', minimum: 0 },
+            label: NON_EMPTY_STR,
+            created_at: { type: 'number' },
+            last_used_at: { type: ['number', 'null'] },
+          },
+        },
+      },
+      phrase: {
+        oneOf: [
+          { type: 'null' },
+          {
+            type: 'object',
+            additionalProperties: false,
+            required: ['salt_b64u', 'hash_b64u', 'created_at'],
+            properties: {
+              salt_b64u: NON_EMPTY_STR,
+              hash_b64u: NON_EMPTY_STR,
+              created_at: { type: 'number' },
+            },
+          },
+        ],
+      },
+      sessions: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'id_hash',
+            'method',
+            'created_at',
+            'expires_at',
+            'last_touch_at',
+            'fresh_touch_expires_at',
+          ],
+          properties: {
+            id_hash: HEX_STR,
+            method: { type: 'string', enum: ['passkey', 'phrase'] },
+            created_at: { type: 'number' },
+            expires_at: { type: 'number' },
+            last_touch_at: { type: 'number' },
+            fresh_touch_expires_at: { type: 'number' },
+          },
+        },
+      },
+      links: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['token_hash', 'target_path', 'requires_fresh_touch', 'expires_at'],
+          properties: {
+            token_hash: HEX_STR,
+            target_path: { type: 'string' },
+            requires_fresh_touch: { type: 'boolean' },
+            expires_at: { type: 'number' },
+          },
+        },
+      },
+    },
+  },
+  '7',
+  true,
+);
 
 const sha256Hex = (s: string): string => createHash('sha256').update(s, 'utf8').digest('hex');
 
@@ -199,6 +293,21 @@ const derivePhrase = (phrase: string, salt: Buffer): Promise<Buffer> =>
       (err, key) => (err ? rej(err) : res(key)),
     );
   });
+
+function damagedUnlock(filePath: string, reason: string, cause?: unknown): Error {
+  return new Error(
+    `Damaged unlock file ${filePath}: ${reason}. Repair it or run the terminal unlock reset before starting the engine.`,
+    cause !== undefined ? { cause } : undefined,
+  );
+}
+
+function parseUnlockState(raw: unknown, filePath: string): DiskState {
+  const res = UNLOCK_STATE_VALIDATOR.validate(raw);
+  if (!res.valid) {
+    throw damagedUnlock(filePath, res.errors[0]?.error ?? 'invalid unlock state');
+  }
+  return raw as DiskState;
+}
 
 /** Validates origin against allowlist and derives RP ID; refuses IPs and non-HTTPS remote origins. */
 export function resolveAllowedRpId(origin: string, allowedOrigins: readonly string[]): string {
@@ -232,16 +341,24 @@ export async function createUnlockManager(opts: {
   const nowMs = opts.nowMs ?? Date.now;
   const verifier = opts.verifier ?? createSimpleWebAuthnVerifier();
   const challenges = new Map<string, PendingChallenge>();
-  const links = new Map<string, LinkRecord>();
-  let state: DiskState = { version: 1, passkeys: [], phrase: null, sessions: [] };
+  let state: DiskState = { version: 1, passkeys: [], phrase: null, sessions: [], links: [] };
 
+  let rawText: string | null = null;
   try {
-    const raw = JSON.parse(await readFile(filePath, 'utf8')) as DiskState;
-    if (raw?.version === 1 && Array.isArray(raw.passkeys) && Array.isArray(raw.sessions)) {
-      state = raw;
-    }
+    rawText = await readFile(filePath, 'utf8');
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
+      throw damagedUnlock(filePath, err instanceof Error ? err.message : String(err), err);
+    }
+  }
+  if (rawText !== null) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      throw damagedUnlock(filePath, 'invalid JSON', err);
+    }
+    state = parseUnlockState(parsed, filePath);
   }
 
   let lock: Promise<void> = Promise.resolve();
@@ -253,8 +370,10 @@ export async function createUnlockManager(opts: {
     );
     return next;
   };
-  const persist = (): Promise<void> =>
-    writeFileAtomic(filePath, `${JSON.stringify(state, null, 2)}\n`);
+  const persistState = async (next: DiskState): Promise<void> => {
+    await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+    state = next;
+  };
   const claimed = (): boolean => state.passkeys.length > 0 || state.phrase !== null;
   const toSummary = (p: StoredPasskey): PasskeySummary => ({
     credential_id: p.credential_id,
@@ -271,44 +390,67 @@ export async function createUnlockManager(opts: {
     fresh_touch_expires_at: s.fresh_touch_expires_at,
   });
 
-  const findSessionIdx = (cookie: string | null): number => {
-    const live = state.sessions.filter((s) => s.expires_at > nowMs());
-    if (live.length !== state.sessions.length) state = { ...state, sessions: live };
+  const liveSessions = (now: number): StoredSession[] =>
+    state.sessions.filter((s) => s.expires_at > now);
+
+  const findLiveSessionIdx = (
+    sessions: readonly StoredSession[],
+    cookie: string | null,
+  ): number => {
     if (!cookie) return -1;
     const target = Buffer.from(sha256Hex(cookie), 'hex');
-    return state.sessions.findIndex((s) => safeEq(Buffer.from(s.id_hash, 'hex'), target));
+    return sessions.findIndex((s) => safeEq(Buffer.from(s.id_hash, 'hex'), target));
+  };
+
+  const evaluateSession = (
+    cookie: string | null,
+    renew: boolean,
+  ): UnlockSessionCheck & { readonly nextSessions: readonly StoredSession[] } => {
+    const now = nowMs();
+    const live = liveSessions(now);
+    const idx = findLiveSessionIdx(live, cookie);
+    if (idx < 0) {
+      return {
+        unlocked: false,
+        fresh_touch: false,
+        session: null,
+        renewed: false,
+        nextSessions: live,
+      };
+    }
+    const cur = live[idx]!;
+    const nextExpires = now + opts.limits.DASHBOARD_SESSION_TTL_MS;
+    const updated = renew ? { ...cur, expires_at: nextExpires } : cur;
+    const renewed = renew && updated.expires_at !== cur.expires_at;
+    const nextSessions = renewed ? live.map((s, i) => (i === idx ? updated : s)) : live;
+    return {
+      unlocked: true,
+      fresh_touch: now <= updated.fresh_touch_expires_at,
+      session: toResp(updated),
+      renewed,
+      nextSessions,
+    };
   };
 
   const checkSessionInLane = async (
     cookie: string | null,
     renew = true,
   ): Promise<UnlockSessionCheck> => {
-    const idx = findSessionIdx(cookie);
-    if (idx < 0) {
-      return { unlocked: false, fresh_touch: false, session: null, renewed: false };
-    }
-    const now = nowMs();
-    const cur = state.sessions[idx]!;
-    const nextExpires = now + opts.limits.DASHBOARD_SESSION_TTL_MS;
-    const updated = renew ? { ...cur, expires_at: nextExpires } : cur;
-    const renewed = renew && updated.expires_at !== cur.expires_at;
-    if (renewed) {
-      const next = [...state.sessions];
-      next[idx] = updated;
-      state = { ...state, sessions: next };
-      await persist();
+    const res = evaluateSession(cookie, renew);
+    if (res.renewed) {
+      await persistState({ ...state, sessions: res.nextSessions });
     }
     return {
-      unlocked: true,
-      fresh_touch: now <= updated.fresh_touch_expires_at,
-      session: toResp(updated),
-      renewed,
+      unlocked: res.unlocked,
+      fresh_touch: res.fresh_touch,
+      session: res.session,
+      renewed: res.renewed,
     };
   };
 
-  const requireFreshIfClaimed = async (cookie: string | null): Promise<void> => {
+  const requireFreshIfClaimed = (cookie: string | null): void => {
     if (!claimed()) return;
-    const chk = await checkSessionInLane(cookie, false);
+    const chk = evaluateSession(cookie, false);
     if (!chk.unlocked) {
       throw new EngineApiError('unlock_required', 'Engine already claimed; unlock first');
     }
@@ -317,24 +459,24 @@ export async function createUnlockManager(opts: {
     }
   };
 
-  const issueSession = async (
+  const issueSessionWithState = async (
+    base: DiskState,
     method: UnlockMethod,
     existing: string | null,
   ): Promise<{ sessionCookie: string; session: UnlockSessionResponse }> => {
     const now = nowMs();
-    const idx = findSessionIdx(existing);
+    const live = base.sessions.filter((s) => s.expires_at > now);
+    const idx = findLiveSessionIdx(live, existing);
     if (idx >= 0 && existing) {
       const upd: StoredSession = {
-        ...state.sessions[idx]!,
+        ...live[idx]!,
         method,
         expires_at: now + opts.limits.DASHBOARD_SESSION_TTL_MS,
         last_touch_at: now,
         fresh_touch_expires_at: now + opts.limits.UNLOCK_FRESH_TOUCH_MS,
       };
-      const next = [...state.sessions];
-      next[idx] = upd;
-      state = { ...state, sessions: next };
-      await persist();
+      const nextSessions = live.map((s, i) => (i === idx ? upd : s));
+      await persistState({ ...base, sessions: nextSessions });
       return { sessionCookie: existing, session: toResp(upd) };
     }
     const rawCookie = randomBytes(ENTROPY_BYTES).toString('base64url');
@@ -346,8 +488,7 @@ export async function createUnlockManager(opts: {
       last_touch_at: now,
       fresh_touch_expires_at: now + opts.limits.UNLOCK_FRESH_TOUCH_MS,
     };
-    state = { ...state, sessions: [...state.sessions, created] };
-    await persist();
+    await persistState({ ...base, sessions: [...live, created] });
     return { sessionCookie: rawCookie, session: toResp(created) };
   };
 
@@ -378,7 +519,7 @@ export async function createUnlockManager(opts: {
       serialize(async () => {
         const rpId = resolveAllowedRpId(origin, opts.allowedOrigins);
         if (purpose === 'register') {
-          await requireFreshIfClaimed(sessionCookie);
+          requireFreshIfClaimed(sessionCookie);
         } else if (!state.passkeys.some((p) => p.rp_id === rpId)) {
           throw new EngineApiError('bad_request', `No passkey for RP ID "${rpId}"`);
         }
@@ -431,7 +572,7 @@ export async function createUnlockManager(opts: {
           throw new EngineApiError('unauthorized', 'Challenge missing or expired');
         }
         if (ch.purpose === 'register') {
-          await requireFreshIfClaimed(sessionCookie);
+          requireFreshIfClaimed(sessionCookie);
           let verified: Awaited<ReturnType<PasskeyVerifier['verifyRegistration']>>;
           try {
             verified = await verifier.verifyRegistration({
@@ -460,8 +601,11 @@ export async function createUnlockManager(opts: {
             created_at: now,
             last_used_at: now,
           };
-          state = { ...state, passkeys: [...state.passkeys, entry] };
-          return issueSession('passkey', sessionCookie);
+          return issueSessionWithState(
+            { ...state, passkeys: [...state.passkeys, entry] },
+            'passkey',
+            sessionCookie,
+          );
         }
         let credId: string | undefined;
         try {
@@ -489,23 +633,28 @@ export async function createUnlockManager(opts: {
             err instanceof Error ? err.message : 'Authentication verification failed',
           );
         }
-        const next = [...state.passkeys];
-        next[idx] = { ...cred, counter: verified.new_counter, last_used_at: nowMs() };
-        state = { ...state, passkeys: next };
-        return issueSession('passkey', sessionCookie);
+        const nextPasskeys = state.passkeys.map((p, i) =>
+          i === idx ? { ...cred, counter: verified.new_counter, last_used_at: nowMs() } : p,
+        );
+        return issueSessionWithState(
+          { ...state, passkeys: nextPasskeys },
+          'passkey',
+          sessionCookie,
+        );
       }),
     verifyPhrase: ({ purpose, phrase, sessionCookie }) =>
       serialize(async () => {
         if (!phrase.trim()) throw new EngineApiError('bad_request', 'Phrase must be non-empty');
         if (purpose === 'setup') {
-          await requireFreshIfClaimed(sessionCookie);
+          requireFreshIfClaimed(sessionCookie);
           const salt = randomBytes(SCRYPT_CFG.saltBytes);
           const hash = (await derivePhrase(phrase, salt)).toString('base64url');
-          state = {
-            ...state,
-            phrase: { salt_b64u: salt.toString('base64url'), hash_b64u: hash, created_at: nowMs() },
+          const nextPhrase: StoredPhrase = {
+            salt_b64u: salt.toString('base64url'),
+            hash_b64u: hash,
+            created_at: nowMs(),
           };
-          return issueSession('phrase', sessionCookie);
+          return issueSessionWithState({ ...state, phrase: nextPhrase }, 'phrase', sessionCookie);
         }
         if (!state.phrase) throw new EngineApiError('unauthorized', 'No unlock phrase configured');
         const derived = await derivePhrase(
@@ -516,29 +665,36 @@ export async function createUnlockManager(opts: {
         if (!safeEq(derived, expected)) {
           throw new EngineApiError('unauthorized', 'Invalid unlock phrase');
         }
-        return issueSession('phrase', sessionCookie);
+        return issueSessionWithState(state, 'phrase', sessionCookie);
       }),
-    createOneTimeLink(targetPath, requiresFreshTouch = false) {
-      const token = randomBytes(ENTROPY_BYTES).toString('base64url');
-      const expires_at = nowMs() + opts.limits.ONE_TIME_DASHBOARD_LINK_TTL_MS;
-      links.set(sha256Hex(token), {
-        target_path: targetPath,
-        requires_fresh_touch: requiresFreshTouch,
-        expires_at,
-        consumed: false,
-      });
-      return { token, expires_at };
-    },
+    createOneTimeLink: (targetPath, requiresFreshTouch = false) =>
+      serialize(async () => {
+        const now = nowMs();
+        const token = randomBytes(ENTROPY_BYTES).toString('base64url');
+        const expires_at = now + opts.limits.ONE_TIME_DASHBOARD_LINK_TTL_MS;
+        const entry: StoredLink = {
+          token_hash: sha256Hex(token),
+          target_path: targetPath,
+          requires_fresh_touch: requiresFreshTouch,
+          expires_at,
+        };
+        const liveLinks = state.links.filter((l) => l.expires_at >= now);
+        await persistState({ ...state, links: [...liveLinks, entry] });
+        return { token, expires_at };
+      }),
     redeemOneTimeLink: (token, sessionCookie) =>
       serialize(async () => {
-        const rec = links.get(sha256Hex(token));
-        if (!rec || rec.consumed || rec.expires_at < nowMs()) {
+        const now = nowMs();
+        const target = Buffer.from(sha256Hex(token), 'hex');
+        const idx = state.links.findIndex((l) => safeEq(Buffer.from(l.token_hash, 'hex'), target));
+        const rec = idx >= 0 ? state.links[idx] : undefined;
+        if (!rec || rec.expires_at < now) {
           return {
             response: { valid: false, unlocked: false, fresh_touch_required: false },
             renewed: false,
           };
         }
-        const chk = await checkSessionInLane(sessionCookie, true);
+        const chk = evaluateSession(sessionCookie, true);
         if (!chk.unlocked) {
           return {
             response: {
@@ -551,7 +707,8 @@ export async function createUnlockManager(opts: {
             renewed: false,
           };
         }
-        rec.consumed = true;
+        const nextLinks = state.links.filter((l, i) => i !== idx && l.expires_at >= now);
+        await persistState({ ...state, sessions: chk.nextSessions, links: nextLinks });
         return {
           response: {
             valid: true,
@@ -565,16 +722,16 @@ export async function createUnlockManager(opts: {
       }),
     revokeSession: (cookie, all = false) =>
       serialize(async () => {
+        const now = nowMs();
         if (all) {
           const had = state.sessions.length > 0;
-          state = { ...state, sessions: [] };
-          await persist();
+          await persistState({ ...state, sessions: [] });
           return had;
         }
-        const idx = findSessionIdx(cookie);
+        const live = liveSessions(now);
+        const idx = findLiveSessionIdx(live, cookie);
         if (idx < 0) return false;
-        state = { ...state, sessions: state.sessions.filter((_, i) => i !== idx) };
-        await persist();
+        await persistState({ ...state, sessions: live.filter((_, i) => i !== idx) });
         return true;
       }),
   };
@@ -587,16 +744,19 @@ export async function resetEngineUnlock(dataDir: string): Promise<{
   readonly cleared_sessions: number;
 }> {
   const filePath = join(dataDir, 'unlock.json');
-  let prev: DiskState | null = null;
+  let prev: Partial<DiskState> | null = null;
   try {
-    prev = JSON.parse(await readFile(filePath, 'utf8')) as DiskState;
+    prev = JSON.parse(await readFile(filePath, 'utf8')) as Partial<DiskState>;
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
+      // Allow terminal reset to clear even a damaged unlock.json file.
+      prev = null;
+    }
   }
   await rm(filePath, { force: true });
   return {
-    cleared_passkeys: prev?.passkeys?.length ?? 0,
+    cleared_passkeys: Array.isArray(prev?.passkeys) ? prev.passkeys.length : 0,
     cleared_phrase: Boolean(prev?.phrase),
-    cleared_sessions: prev?.sessions?.length ?? 0,
+    cleared_sessions: Array.isArray(prev?.sessions) ? prev.sessions.length : 0,
   };
 }

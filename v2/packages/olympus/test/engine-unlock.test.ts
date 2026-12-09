@@ -243,7 +243,7 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
         expect(regRemote.status).toBe(200);
 
         // 6. Single-use dashboard link carries NO unlock of its own.
-        const link = daemon.unlock.createOneTimeLink('/approvals/apr-touch', true);
+        const link = await daemon.unlock.createOneTimeLink('/approvals/apr-touch', true);
         const redeemNoSession = (await (
           await req(daemon.url, 'POST', ENGINE_V1_ROUTES.unlockRedeemLink, dashTok, {
             token: link.token,
@@ -306,20 +306,6 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
           'fresh_touch_required',
         );
 
-        // Registering secure agent refused without fresh touch.
-        const regAgentStale = await req(
-          daemon.url,
-          'POST',
-          ENGINE_V1_ROUTES.manage,
-          dashTok,
-          {
-            operation: { action: 'setup', op: 'register_secure_agent', agent_name: 'Argus-1' },
-            turn: dashTurn(),
-          },
-          cookie,
-        );
-        expect(regAgentStale.status).toBe(403);
-
         // Stricter actions succeed without fresh touch: deny approval & set ask_me_first!
         const denyOk = await req(
           daemon.url,
@@ -344,7 +330,21 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
         expect(strictModeOk.status).toBe(200);
         expect(daemon.policy.get().secure_send_mode).toBe('ask_me_first');
 
-        // 8. Complete a fresh_touch challenge -> approval & register_secure_agent now succeed!
+        // Switching back to send_it (less strict) refused without fresh touch.
+        const relaxStale = await req(
+          daemon.url,
+          'POST',
+          ENGINE_V1_ROUTES.manage,
+          dashTok,
+          {
+            operation: { action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' },
+            turn: dashTurn(),
+          },
+          cookie,
+        );
+        expect(relaxStale.status).toBe(403);
+
+        // 8. Complete a fresh_touch challenge -> approval & switch_to_send_it now succeed!
         const chFresh = (await (
           await req(
             daemon.url,
@@ -378,18 +378,19 @@ describe('Engine unlock (Plan 11.11, software authenticator)', () => {
         );
         expect(approveOk.status).toBe(200);
 
-        const regAgentOk = await req(
+        const relaxOk = await req(
           daemon.url,
           'POST',
           ENGINE_V1_ROUTES.manage,
           dashTok,
           {
-            operation: { action: 'setup', op: 'register_secure_agent', agent_name: 'Argus-1' },
+            operation: { action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' },
             turn: dashTurn(),
           },
           cookie,
         );
-        expect(regAgentOk.status).toBe(200);
+        expect(relaxOk.status).toBe(200);
+        expect(daemon.policy.get().secure_send_mode).toBe('send_it');
 
         // 9. Advance past DASHBOARD_SESSION_TTL_MS -> session expires!
         now += DEFAULT_LIMITS.DASHBOARD_SESSION_TTL_MS + 1_000;

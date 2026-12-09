@@ -131,8 +131,7 @@ test('must-hold: every frozen route resolves and unknown routes are not_found', 
         const push = await engine.tokens.issue({
           surface: 'cli',
           label: 'push',
-          scope: 'ingest',
-          ingest_source: source,
+          grant: { kind: 'ingest', source },
         });
         const missing: string[] = [];
         for (const [name, [body]] of Object.entries(known)) {
@@ -197,8 +196,7 @@ test('must-hold: bearer token rules cover every route and surface', async () => 
         const push = await engine.tokens.issue({
           surface: 'cli',
           label: 'push',
-          scope: 'ingest',
-          ingest_source: source,
+          grant: { kind: 'ingest', source },
         });
         const revoked = await engine.tokens.issue({ surface: 'cli', label: 'revoked' });
         await engine.tokens.revoke(revoked.record.id);
@@ -258,7 +256,9 @@ test('must-hold: bearer token rules cover every route and surface', async () => 
             if (rule === 'health') {
               if (
                 !response.ok ||
-                (invalid ? Object.keys(data).join() !== 'status' : !data.ready_for_reads)
+                (invalid || kind === 'push'
+                  ? Object.keys(data).join() !== 'status'
+                  : !data.ready_for_reads)
               ) {
                 mismatches.push(`${name}/${kind}: wrong health projection`);
               }
@@ -461,8 +461,7 @@ test('must-hold: ingest delegates batch validation to the connector spine', asyn
         const issued = await engine.tokens.issue({
           surface: 'cli',
           label: 'push',
-          scope: 'ingest',
-          ingest_source: source,
+          grant: { kind: 'ingest', source },
         });
         const malformedBatch = { items: [{ external_id: 'missing-other-fields' }] };
         const response = await endpoint(engine.url, routes.ingest, issued.token, {
@@ -494,8 +493,7 @@ test('must-hold: oversized bodies receive bad_request before the connection clos
       const push = await engine.tokens.issue({
         surface: 'cli',
         label: 'push',
-        scope: 'ingest',
-        ingest_source: source,
+        grant: { kind: 'ingest', source },
       });
       const cases = [
         {

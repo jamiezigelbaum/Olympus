@@ -32,7 +32,6 @@ const ENGINE_SETUP_OPS = new Set<ManageSetupOp['op']>([
   'open_dashboard_link',
   'set_policy',
   'set_limit',
-  'register_secure_agent',
   'revoke_secure_agent',
 ]);
 
@@ -104,7 +103,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
   const executeSetup = async (op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> => {
     if (op.op === 'open_dashboard_link') {
       if (tap === 'check') return { status: 'no_tap_needed' };
-      const link = deps.unlock.createOneTimeLink('/', false);
+      const link = await deps.unlock.createOneTimeLink('/', false);
       const dashboard_url = `http://localhost:${deps.getPort()}/?link=${encodeURIComponent(link.token)}`;
       return {
         status: 'settled',
@@ -202,34 +201,6 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
         await deps.requestRestart();
       }
       return outcome;
-    }
-
-    if (op.op === 'register_secure_agent') {
-      const name = op.agent_name?.trim();
-      if (!name) throw new EngineApiError('bad_request', 'agent_name is required');
-      const gated = tapDecision(tap, true, {
-        status: 'needs_tap',
-        kind: 'register_secure_agent',
-        summary: `Registering secure-model agent "${name}" requires owner approval`,
-        metadata: { agent_name: name },
-      });
-      if (gated) return gated;
-      const issued = await deps.tokens.issue({
-        surface: 'openclaw',
-        label: name,
-        is_secure_model_agent: true,
-        may_vouch_owner_turn: true,
-        approval_channels: [],
-      });
-      return {
-        status: 'settled',
-        outcome: {
-          status: 'done',
-          action: 'setup',
-          summary: `Registered secure-model agent ${issued.record.label}`,
-          detail: { token_id: issued.record.id, token: issued.token, record: issued.record },
-        },
-      };
     }
 
     if (op.op === 'revoke_secure_agent') {

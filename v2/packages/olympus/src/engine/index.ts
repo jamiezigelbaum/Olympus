@@ -21,8 +21,8 @@ export {
   createInitialCliToken,
   type IssuedSurfaceToken,
   type IssueTokenInput,
+  type TokenGrant,
   type TokenManager,
-  type TokenScope,
 } from './tokens.ts';
 export {
   type PasskeyVerifier,
