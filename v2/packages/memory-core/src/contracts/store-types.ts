@@ -3,11 +3,15 @@
 
 import type { SortVerdictLevel } from './model-provider.ts';
 import type {
+  AccountErrorCode,
+  LinkReasonCode,
   AccountStatus,
+  WorkFailureCode,
   AttachmentSummary,
   ChangeActor,
   ConversationCard,
   ConversationKind,
+  ExtractErrorCode,
   ExtractStatus,
   FolderCard,
   GroupingKind,
@@ -207,7 +211,7 @@ export interface UpsertItemInput {
   readonly extract_status?: ExtractStatus;
   readonly extract_partial?: boolean;
   readonly extract_model?: string | null;
-  readonly extract_error?: string | null;
+  readonly extract_error?: ExtractErrorCode | null;
   readonly metadata_json?: string;
   /**
    * Absent: the item's folders stay as they are (L0 Amendment 38). A list replaces them; an empty
@@ -268,7 +272,7 @@ export interface RecordExtractResultInput {
   readonly body_hash?: string | null;
   readonly extract_partial?: boolean;
   readonly extract_model?: string | null;
-  readonly extract_error?: string | null;
+  readonly extract_error?: ExtractErrorCode | null;
   /** Same member checks as `replaceChunks` hold when chunks ride on this write (Amendment 9). */
   readonly chunks?: readonly UpsertChunkInput[];
 }
@@ -529,7 +533,7 @@ export interface AccountHealthPatch {
   readonly last_attempt_at?: number | null;
   readonly next_attempt_at?: number | null;
   readonly consecutive_failures?: number;
-  readonly last_error?: string | null;
+  readonly last_error?: AccountErrorCode | null;
 }
 
 export interface UpsertConversationInput {
@@ -573,7 +577,7 @@ export interface UpsertIdentityInput {
   readonly display_name?: string | null;
   readonly name_source?: IdentityNameSource;
   readonly is_shared?: boolean;
-  readonly link_reason: string;
+  readonly link_reason: LinkReasonCode;
   readonly source: string;
 }
 
@@ -673,7 +677,8 @@ export interface PendingWorkItem {
 export interface RecordWorkFailureInput {
   readonly item_id: string;
   readonly stage: WorkStage;
-  readonly error: string;
+  /** A code, never the words of whoever failed (L0 Amendment 42). */
+  readonly error: WorkFailureCode;
   readonly now_ms: number;
 }
 

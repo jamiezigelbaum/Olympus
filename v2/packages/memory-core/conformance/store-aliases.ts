@@ -11,6 +11,7 @@ import {
 } from '../src/types.ts';
 import { makeEmbeddedChunk } from './store-isolation.ts';
 import type { StoreCoreHelpers } from './store.ts';
+import { allOwnerRules } from './owner-rules-pages.ts';
 
 export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void {
   const { makeStore, makeOptions, seedAccount, settlePrivateViaJudge } = helpers;
@@ -372,7 +373,7 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
           title: 'Stay Chat',
         });
 
-        const stayRules = await store.listOwnerRules({
+        const stayRules = await allOwnerRules(store, {
           target_kind: 'conversation',
           target_id: convStay.id,
           rule_kind: 'tier',
@@ -380,7 +381,7 @@ export function registerStoreAliasesConformance(helpers: StoreCoreHelpers): void
         expect(stayRules).toHaveLength(1);
         expect(stayRules[0]?.tier).toBe(LEVEL_SECURE);
         expect(
-          await store.listOwnerRules({
+          await allOwnerRules(store, {
             target_kind: 'conversation',
             target_id: convGo.id,
           }),
