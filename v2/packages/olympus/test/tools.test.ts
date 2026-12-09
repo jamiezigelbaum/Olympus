@@ -721,7 +721,7 @@ describe('L5t single tool table (Arm B, Round 4)', () => {
       'set_item_level(item, level)',
       'set_rule(target_kind, target, level)',
       'inspect_item(item)',
-      'list_rules(target_kind?, target?)',
+      'list_rules(target_kind?, target?, limit?, cursor?)',
       'merge(person, other_person)',
       'split(person, identity_id, display_name?)',
       'rename(person, display_name)',
