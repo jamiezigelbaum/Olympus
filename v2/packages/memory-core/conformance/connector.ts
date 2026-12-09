@@ -175,9 +175,15 @@ export function createScriptedConnectorContext(
     local = {
       async list(rel: string): Promise<ConnectorLocalListResult> {
         recordLocal({ kind: 'list', arg: rel });
-        const reason = checkLocalRelPath(rel, true);
+        const reason = checkLocalRelPath(rel, false);
         if (reason !== null) {
           return { outcome: 'item_bad', message: reason };
+        }
+        if (rel !== handover) {
+          return {
+            outcome: 'item_bad',
+            message: `local list answers for handover "${handover}" only (Amendment 35)`,
+          };
         }
         if (!handler?.list) {
           return { outcome: 'item_bad', message: 'no local list handler configured' };
