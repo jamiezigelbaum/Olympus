@@ -125,7 +125,7 @@ async function embed(supervisor: LocalRunnerSupervisor, value: number) {
     if (handle.kind !== 'embed-stdio' || !('embed' in handle)) {
       throw new Error('Expected the stdio embedding runner');
     }
-    return handle.embed({ items: [{ id, text: id }] }, signal);
+    return handle.embed({ items: [{ id, text: id, task: 'document' }] }, signal);
   });
 }
 
