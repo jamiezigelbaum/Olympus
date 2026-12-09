@@ -18,6 +18,7 @@ import {
   ENGINE_V1_ROUTES,
   type ApiErrorResponse,
   type HealthResponse,
+  type LimitsResponse,
   type ManageResponse,
   type StatusResponse,
 } from '../src/engine/api-types.ts';
@@ -102,6 +103,10 @@ describe('Engine /v1 HTTP API conforms to SurfaceClient', () => {
         const res = await getJson(daemon.url, ENGINE_V1_ROUTES.health);
         const data = (await res.json()) as HealthResponse;
         return { reachable: res.ok, engine_version: data.engine_version, status: data.status };
+      },
+      async limits() {
+        const res = await getJson(daemon.url, ENGINE_V1_ROUTES.limits, openclawToken);
+        return (await res.json()) as LimitsResponse;
       },
       async list(input, turn) {
         return (await (

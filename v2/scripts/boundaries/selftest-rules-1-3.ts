@@ -76,6 +76,18 @@ export const RULES_1_3_MUST_CATCH: readonly MustCatchCase[] = [
   },
   {
     rule: 3,
+    label: 'inspectImportedItems outside tools/migrate-v1/ (Amendment 47)',
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'packages/olympus/src/engine/bad-inspect.ts',
+        'export async function f(store: { inspectImportedItems: () => void }) { store.inspectImportedItems(); }\n',
+      );
+      return { rootDir: dir };
+    },
+  },
+  {
+    rule: 3,
     label: 'upsertOwnerRule & deleteOwnerRule outside gate/migrator (I / A.5)',
     minCount: 2,
     setup: (dir) => {

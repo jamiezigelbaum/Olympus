@@ -416,9 +416,15 @@ describe('L0 memory-core contracts, types, and limits', () => {
   });
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
-    expect(STORE_CONTRACT_METHODS).toHaveLength(62);
+    expect(STORE_CONTRACT_METHODS).toHaveLength(63);
     expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
-    expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
+    expect(QUEUE_CONTRACT_METHODS).toEqual([
+      'start',
+      'stop',
+      'requestFreshness',
+      'status',
+      'withConnector',
+    ]);
 
     // Clean plain object and clean class with JS #private state pass.
     const cleanPlainVerbs = {
@@ -438,6 +444,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       async stop() {}
       async requestFreshness() {}
       async status() {}
+      async withConnector() {}
     }
     expect(collectSideDoorIssues(new CleanQueue(), QUEUE_CONTRACT_METHODS, 'Queue')).toEqual([]);
 
