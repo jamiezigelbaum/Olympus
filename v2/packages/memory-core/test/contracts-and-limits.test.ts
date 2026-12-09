@@ -222,9 +222,9 @@ describe('L0 memory-core contracts, types, and limits', () => {
     ).toThrow('Invalid readable maxLevel');
   });
 
-  test('limits table has 72 entries within the 75 cap and flags rows 12, 14, 15', () => {
+  test('limits table has 73 entries within the 75 cap and flags rows 12, 14, 15', () => {
     const count = assertLimitsCountWithinCap(DEFAULT_LIMITS);
-    expect(count).toBe(72);
+    expect(count).toBe(73);
     expect(count).toBeLessThanOrEqual(LIMITS_MAX_COUNT);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_FREQUENT_MS).toBe(900_000);
     expect(DEFAULT_LIMITS.SYNC_INTERVAL_DAILY_MS).toBe(86_400_000);
@@ -235,6 +235,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(DEFAULT_LIMITS.API_REQUEST_MAX_BYTES).toBe(1_048_576);
     expect(DEFAULT_LIMITS.KEYRING_COMMAND_STALL_MS).toBe(15_000);
     expect(DEFAULT_LIMITS.HELPER_COMMAND_STALL_MS).toBe(60_000);
+    expect(DEFAULT_LIMITS.SNIPPET_MAX_CHARS).toBe(200);
 
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_FLOW_CHARS')).toBe(true);
@@ -243,6 +244,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(requiresOwnerTapToRaise('LIST_DEFAULT_LIMIT')).toBe(false);
     expect(requiresOwnerTapToRaise('API_REQUEST_MAX_BYTES')).toBe(false);
     expect(requiresOwnerTapToRaise('HELPER_COMMAND_STALL_MS')).toBe(false);
+    expect(requiresOwnerTapToRaise('SNIPPET_MAX_CHARS')).toBe(false);
 
     const tooMany: Record<string, number> = {};
     for (let i = 0; i < LIMITS_MAX_COUNT + 1; i += 1) {

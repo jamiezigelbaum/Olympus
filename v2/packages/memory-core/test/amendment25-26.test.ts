@@ -1,16 +1,29 @@
 // L0 unit tests for Amendments 25 and 26 contract types, helpers, limits, and exports.
 // Runs green under both `bun test` and `node --test`.
 
+import { readFileSync } from 'node:fs';
 import { describe, expect, test } from '../../../testkit.ts';
 import {
+  DEFAULT_LIMITS,
   LEVEL_PRIVATE,
   STRONG_IDENTITY_KINDS,
   isStrongIdentityKind,
+  type AnswerCoverage,
+  type AnswerResult,
+  type FreshnessReport,
   type IdentityKey,
+  type ItemCard,
   type JoinPeopleResult,
+  type ListResult,
   type NextPendingWorkOptions,
+  type OmittedReason,
   type QueueDeps,
+  type ReadItemPayload,
+  type ReadResult,
   type ScopedItem,
+  type SearchDegradation,
+  type SearchHit,
+  type SearchResult,
   type Store,
   type StoreListConversationsResult,
   type StoreListFoldersResult,
@@ -138,5 +151,56 @@ describe('L0 Amendments 25 & 26 contracts', () => {
     expect(STORE_CONTRACT_METHODS).not.toContain('listMatchingItemIds');
     expect(STORE_CONTRACT_METHODS).toContain('searchTitles');
     expect(STORE_CONTRACT_METHODS).toContain('countSearchMatches');
+  });
+
+  test('Amendment 26 (verbs side): OmittedReason, SearchDegradation, freshness on four results, SNIPPET_MAX_CHARS, and ./verbs export', () => {
+    const reasons: readonly OmittedReason[] = [
+      'secure_withheld',
+      'pending_extract',
+      'truncated_to_link',
+      'names_only',
+    ];
+    const degradations: readonly SearchDegradation[] = [
+      'meaning_unavailable',
+      'rerank_unavailable',
+    ];
+    const freshness: FreshnessReport = { sources: [], all_fresh: true };
+
+    type CardOmitted = NonNullable<ItemCard['omitted_reason']> extends OmittedReason ? true : never;
+    type HitOmitted = NonNullable<SearchHit['omitted_reason']> extends OmittedReason ? true : never;
+    type ReadOmitted =
+      NonNullable<ReadItemPayload['omitted_reason']> extends OmittedReason ? true : never;
+    type SearchDeg =
+      NonNullable<SearchResult['degraded']> extends readonly SearchDegradation[] ? true : never;
+    type AnswerDeg =
+      NonNullable<AnswerCoverage['degraded']> extends readonly SearchDegradation[] ? true : never;
+    type ListFresh = NonNullable<ListResult['freshness']> extends FreshnessReport ? true : never;
+    type ReadFresh = NonNullable<ReadResult['freshness']> extends FreshnessReport ? true : never;
+    type SearchFresh =
+      NonNullable<SearchResult['freshness']> extends FreshnessReport ? true : never;
+    type AnswerFresh =
+      NonNullable<AnswerResult['freshness']> extends FreshnessReport ? true : never;
+
+    const checks: readonly [
+      CardOmitted,
+      HitOmitted,
+      ReadOmitted,
+      SearchDeg,
+      AnswerDeg,
+      ListFresh,
+      ReadFresh,
+      SearchFresh,
+      AnswerFresh,
+    ] = [true, true, true, true, true, true, true, true, true];
+    expect(checks.every(Boolean)).toBe(true);
+    expect(reasons).toHaveLength(4);
+    expect(degradations).toHaveLength(2);
+    expect(freshness.all_fresh).toBe(true);
+    expect(DEFAULT_LIMITS.SNIPPET_MAX_CHARS).toBe(200);
+
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      readonly exports: Readonly<Record<string, string>>;
+    };
+    expect(pkg.exports['./verbs']).toBe('./src/verbs/index.ts');
   });
 });
