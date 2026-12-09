@@ -1,5 +1,4 @@
-// Class tests through runCli: setup rejects linked destinations before writing,
-// and failed setup cleans up only files it created.
+// Class test through runCli: setup rejects linked destinations before writing.
 import { mkdir, readdir, readFile, readlink, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -92,57 +91,4 @@ test('must-hold: setup rejects linked service and token paths before writing', a
     await engine.close();
   }
   expect(failures).toEqual([]);
-});
-
-test('must-hold: failed setup removes only files it created', async () => {
-  const engine = await startFakeEngine();
-  const remainingChanges: string[] = [];
-  try {
-    for (const existingToken of [false, true]) {
-      await withTempDir('olympus-cli-setup-cleanup-', async (home) => {
-        const dataDir = join(home, 'data');
-        const servicePath = join(home, 'service', 'engine');
-        const tokenPath = surfaceTokenPath(dataDir, 'cli');
-        await mkdir(dirname(servicePath), { recursive: true });
-        await mkdir(dirname(tokenPath), { recursive: true });
-        await writeFile(servicePath, serviceContent);
-        await writeFile(join(dirname(tokenPath), 'keep.txt'), 'Unrelated file beside the token\n');
-        if (existingToken) {
-          await writeFile(tokenPath, `${token}\n`);
-        }
-        const before = await snapshot(home);
-        const failure = 'Test provisioner could not report the dashboard address';
-        const provisioner: CliSetupProvisioner = {
-          homeDir: home,
-          renderServiceFile() {
-            return { path: servicePath, content: serviceContent };
-          },
-          async startEngine() {},
-          async issueCliToken() {
-            return { token };
-          },
-          async dashboardUrl() {
-            expect(await readFile(tokenPath, 'utf8')).toBe(`${token}\n`);
-            throw new Error(failure);
-          },
-        };
-
-        const result = await runCli(
-          ['setup', '--data-dir', dataDir, '--port', String(engine.port)],
-          {
-            setupProvisioner: provisioner,
-          },
-        );
-
-        expect(result.exitCode).not.toBe(0);
-        expect(result.stderr).toContain(failure);
-        if (!isDeepStrictEqual(await snapshot(home), before)) {
-          remainingChanges.push(existingToken ? 'existing token' : 'new token');
-        }
-      });
-    }
-  } finally {
-    await engine.close();
-  }
-  expect(remainingChanges).toEqual([]);
 });

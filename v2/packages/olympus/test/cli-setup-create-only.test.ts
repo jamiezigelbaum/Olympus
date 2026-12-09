@@ -1,11 +1,22 @@
-// Class test: "setup never replaces a file" goes through the exported runCli.
-import { lstat, mkdir, readdir, readFile, readlink, symlink, writeFile } from 'node:fs/promises';
+// Class test: "setup removes and replaces nothing" goes through runCli.
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  readlink,
+  rename,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { expect, test, withTempDir } from '../../../testkit.ts';
+import { ENGINE_V1_ROUTES } from '@olympus/olympus/api-types';
+import { fail, test, withTempDir } from '../../../testkit.ts';
 import { surfaceTokenPath } from '../src/install-defaults.ts';
 import { runCli, type CliSetupProvisioner } from '../src/surfaces/cli/index.ts';
-import { startFakeEngine } from './surface-fake-engine.ts';
+import { type FakeTokenInfo, startFakeEngine } from './surface-fake-engine.ts';
 
 type TreeEntry =
   | { kind: 'file'; mode: number; bytes: Buffer }
@@ -55,6 +66,9 @@ async function placeTarget(
   expectedBytes: string,
   otherBytes: string,
 ): Promise<string> {
+  if (state === 'absent') {
+    return path;
+  }
   const parent = dirname(path);
   await mkdir(dirname(parent), { recursive: true });
   const backing = join(root, 'backing');
@@ -96,17 +110,70 @@ async function placeTarget(
   return path;
 }
 
-test('must-hold: setup never replaces a file', async () => {
-  const engine = await startFakeEngine();
+const failureSteps = [
+  'none',
+  'service file create',
+  'start',
+  'start with swapped parent',
+  'engine unavailable',
+  'token issue',
+  'token file create',
+  'status',
+] as const;
+
+const token = 'oly_test_cli_token';
+const serviceBytes = 'Synthetic engine service\n';
+const tokenBytes = `${token}\n`;
+
+function changedPaths(before: Map<string, TreeEntry>, after: Map<string, TreeEntry>): string[] {
+  return [...before]
+    .filter(([path, entry]) => !isDeepStrictEqual(after.get(path), entry))
+    .map(([path]) => path);
+}
+
+function expectFiles(
+  tree: Map<string, TreeEntry>,
+  paths: Map<string, string>,
+  report: (message: string) => void,
+): void {
+  for (const [path, bytes] of paths) {
+    const entry = tree.get(path);
+    if (entry?.kind !== 'file' || !entry.bytes.equals(Buffer.from(bytes))) {
+      report(`expected the completed file at ${path}`);
+    }
+  }
+}
+
+test('must-hold: setup removes and replaces nothing', async () => {
+  const tokens: Record<string, FakeTokenInfo> = {};
+  const engine = await startFakeEngine({ tokens });
+  const unavailable = await startFakeEngine({ return503: true });
   const failures: string[] = [];
-  const token = 'oly_test_cli_token';
-  const serviceBytes = 'Synthetic engine service\n';
-  const tokenBytes = `${token}\n`;
   try {
     for (const target of ['service', 'token'] as const) {
       for (const state of targetStates) {
-        for (const failAt of ['neither', 'start', 'token issue'] as const) {
+        for (const failure of failureSteps) {
+          const reusable = state === 'equal bytes';
+          const canCreate = state === 'absent' || state === 'linked parent without file';
+          const conflict = !reusable && !canCreate;
+          if (conflict && failure !== 'none') {
+            // The conflict is resolved before any of the injected failures can occur.
+            continue;
+          }
+          if (reusable && target === 'service' && failure === 'service file create') {
+            continue;
+          }
+          if (
+            reusable &&
+            target === 'token' &&
+            (failure === 'token issue' || failure === 'token file create')
+          ) {
+            continue;
+          }
           await withTempDir('olympus-cli-create-only-', async (home) => {
+            const report = (message: string) => {
+              failures.push(`${target}, ${state}, ${failure}: ${message}`);
+            };
             const dataDir = join(home, 'data');
             const servicePath = join(home, 'service', 'engine');
             const tokenPath = surfaceTokenPath(dataDir, 'cli');
@@ -118,13 +185,37 @@ test('must-hold: setup never replaces a file', async () => {
               target === 'service' ? serviceBytes : tokenBytes,
               target === 'service' ? 'Existing service definition\n' : ' \n',
             );
-            const otherPath = target === 'service' ? tokenPath : servicePath;
-            await mkdir(dirname(otherPath), { recursive: true });
-            await writeFile(join(dirname(otherPath), 'keep'), 'Unrelated fixture\n');
+            const serviceEntry = target === 'service' ? fixturePath : servicePath;
+            const tokenEntry = target === 'token' ? fixturePath : tokenPath;
+            const expectedFiles = new Map([
+              [relative(home, serviceEntry), serviceBytes],
+              [relative(home, tokenEntry), tokenBytes],
+            ]);
+            await writeFile(join(home, 'keep'), 'Unrelated fixture\n');
+
+            const blockedFile = failure === 'service file create' ? serviceEntry : tokenEntry;
+            const blocked = failure === 'service file create' || failure === 'token file create';
+            const blockedDir = dirname(blockedFile);
+            let originalMode: number | undefined;
+            if (blocked) {
+              await mkdir(blockedDir, { recursive: true });
+              originalMode = (await lstat(blockedDir)).mode;
+              await chmod(blockedDir, 0o555);
+            }
+
+            const serviceDir = dirname(servicePath);
+            const parked = join(home, 'parked');
+            const replacement = join(home, 'replacement');
+            const replacementFile = join(replacement, basename(servicePath));
+            if (failure === 'start with swapped parent') {
+              await mkdir(replacement);
+              await writeFile(replacementFile, 'Independent service file\n');
+            }
 
             const before = await snapshot(home);
+            let failAt = failure;
+            let swapped = false;
             const steps: string[] = [];
-            const injectedFailure = `Synthetic setup failure at ${failAt}`;
             const provisioner: CliSetupProvisioner = {
               homeDir: home,
               renderServiceFile() {
@@ -132,88 +223,165 @@ test('must-hold: setup never replaces a file', async () => {
               },
               async startEngine() {
                 steps.push('start');
-                if (failAt === 'start') {
-                  throw new Error(injectedFailure);
+                if (failAt === 'start with swapped parent') {
+                  await rename(serviceDir, parked);
+                  await rename(replacement, serviceDir);
+                  swapped = true;
+                }
+                if (failAt === 'start' || failAt === 'start with swapped parent') {
+                  throw new Error('Synthetic start failure');
                 }
               },
               async issueCliToken() {
                 steps.push('token issue');
                 if (failAt === 'token issue') {
-                  throw new Error(injectedFailure);
+                  throw new Error('Synthetic token issue failure');
                 }
                 return { token };
               },
             };
-            const result = await runCli(
-              ['setup', '--data-dir', dataDir, '--port', String(engine.port)],
-              { setupProvisioner: provisioner },
-            );
-            const after = await snapshot(home);
+            const firstEngine = failure === 'engine unavailable' ? unavailable : engine;
+            const requestOffset = firstEngine.requests.length;
+            if (failure === 'status') {
+              delete tokens[token];
+            } else {
+              tokens[token] = { surface: 'cli' };
+            }
+            const setup = (port: number) =>
+              runCli(['setup', '--data-dir', dataDir, '--port', String(port)], {
+                setupProvisioner: provisioner,
+              });
 
-            const label = `${target}, ${state}, fail at ${failAt}`;
-            const canCreate = state === 'absent' || state === 'linked parent without file';
-            const conflict = !canCreate && state !== 'equal bytes';
-            const reuseToken = target === 'token' && state === 'equal bytes';
-            const injected = failAt === 'start' || (failAt === 'token issue' && !reuseToken);
-            const expectedSteps = conflict ? [] : ['start'];
-            if (!conflict && failAt !== 'start' && !reuseToken) {
+            let first: Awaited<ReturnType<typeof runCli>>;
+            try {
+              first = await setup(firstEngine.port);
+            } finally {
+              if (swapped) {
+                // Undo the test's own fixture move before comparing the two trees.
+                await rename(serviceDir, replacement);
+                await rename(parked, serviceDir);
+              }
+            }
+            const after = await snapshot(home);
+            for (const path of changedPaths(before, after)) {
+              report(`changed or removed pre-existing path ${path}`);
+            }
+
+            const shouldSucceed = !conflict && failure === 'none';
+            if ((first.exitCode === 0) !== shouldSucceed) {
+              report(`unexpected exit ${first.exitCode}: ${first.stderr}`);
+            }
+            const added = [...after.keys()].filter((path) => !before.has(path));
+            if (conflict) {
+              if (added.length || steps.length) {
+                report('wrote files or started the service before refusing an existing entry');
+              }
+              if (!first.stderr.includes(targetPath) || !/\bremove\b/i.test(first.stderr)) {
+                report(`expected a diagnostic telling the user to remove ${targetPath}`);
+              }
+              return;
+            }
+
+            const requests = firstEngine.requests.slice(requestOffset).map(({ path }) => path);
+            const shouldStart = failure !== 'service file create';
+            const shouldCheckHealth =
+              shouldStart && failure !== 'start' && failure !== 'start with swapped parent';
+            const shouldIssue =
+              shouldCheckHealth &&
+              failure !== 'engine unavailable' &&
+              !(reusable && target === 'token');
+            const shouldCheckStatus =
+              shouldCheckHealth &&
+              failure !== 'engine unavailable' &&
+              failure !== 'token issue' &&
+              failure !== 'token file create';
+            const expectedSteps = shouldStart ? ['start'] : [];
+            if (shouldIssue) {
               expectedSteps.push('token issue');
             }
-            if (!isDeepStrictEqual(steps, expectedSteps)) {
-              failures.push(`${label}: expected steps [${expectedSteps}], saw [${steps}]`);
-            }
-
-            const success = !conflict && !injected;
-            if ((result.exitCode === 0) !== success) {
-              failures.push(`${label}: unexpected exit ${result.exitCode} ${result.stderr}`);
+            const expectedRequests: string[] = shouldCheckHealth ? [ENGINE_V1_ROUTES.health] : [];
+            if (shouldCheckStatus) {
+              expectedRequests.push(ENGINE_V1_ROUTES.status);
             }
             if (
-              conflict &&
-              (!result.stderr.includes(targetPath) || !/\bremove\b/i.test(result.stderr))
+              !isDeepStrictEqual(steps, expectedSteps) ||
+              !isDeepStrictEqual(requests, expectedRequests)
             ) {
-              failures.push(
-                `${label}: expected a diagnostic telling the user to remove ${targetPath}`,
-              );
-            }
-            if (!conflict && injected && !result.stderr.includes(injectedFailure)) {
-              failures.push(`${label}: setup did not report the injected failure`);
+              report(`wrong failure boundary, saw [${steps}] and [${requests}]`);
             }
 
-            const additions = new Map<string, string>();
-            if (success) {
-              additions.set(
-                relative(home, otherPath),
-                target === 'service' ? tokenBytes : serviceBytes,
-              );
-              if (canCreate) {
-                additions.set(
-                  relative(home, fixturePath),
-                  target === 'service' ? serviceBytes : tokenBytes,
-                );
+            const retained = new Map<string, string>();
+            if (shouldStart) {
+              retained.set(relative(home, serviceEntry), serviceBytes);
+            }
+            if (shouldCheckStatus) {
+              retained.set(relative(home, tokenEntry), tokenBytes);
+            }
+            expectFiles(after, retained, report);
+            const tokenName = relative(home, tokenEntry);
+            const writtenToken = after.get(tokenName);
+            if (!before.has(tokenName) && writtenToken && (writtenToken.mode & 0o077) !== 0) {
+              report('a newly created token was accessible to users other than its owner');
+            }
+
+            const printedPaths = first.stderr.split(/[\s,;"'`\[\]():]+/);
+            for (const path of added) {
+              const directory = after.get(path)?.kind === 'directory';
+              const setupPath = directory
+                ? [...expectedFiles.keys()].some((file) => file.startsWith(`${path}/`))
+                : expectedFiles.has(path);
+              if (!setupPath) {
+                report(`left an unexpected path ${path}`);
+              }
+              // A path through a linked parent can be reported by its configured name.
+              const absolute = join(home, path);
+              const names = [absolute];
+              if (absolute === serviceEntry) {
+                names.push(servicePath);
+              }
+              if (absolute === tokenEntry) {
+                names.push(tokenPath);
+              }
+              if (!shouldSucceed && !names.some((name) => printedPaths.includes(name))) {
+                report(`failure did not report created path ${path}`);
               }
             }
-            for (const [path, entry] of before) {
-              if (!isDeepStrictEqual(after.get(path), entry)) {
-                failures.push(`${label}: changed pre-existing path ${path}`);
+            if (!shouldSucceed && added.length) {
+              if (
+                !/\bleft in place\b/i.test(first.stderr) ||
+                !/\b(?:run again|second run|retry|rerun|run .*again)\b/i.test(first.stderr)
+              ) {
+                report('failure did not tell the user that setup left its work in place for retry');
               }
             }
-            for (const path of after.keys()) {
-              if (!before.has(path) && !additions.has(path)) {
-                failures.push(`${label}: left unexpected new path ${path}`);
-              }
+
+            if (shouldSucceed) {
+              return;
             }
-            for (const [path, bytes] of additions) {
-              const entry = after.get(path);
-              if (entry?.kind !== 'file' || !entry.bytes.equals(Buffer.from(bytes))) {
-                failures.push(`${label}: expected a new file with the setup bytes at ${path}`);
-              }
+            if (originalMode !== undefined) {
+              await chmod(blockedDir, originalMode);
             }
+            const beforeRetry = await snapshot(home);
+            failAt = 'none';
+            tokens[token] = { surface: 'cli' };
+            const retried = await setup(engine.port);
+            if (retried.exitCode !== 0) {
+              report(`retry failed: ${retried.stderr}`);
+            }
+            const afterRetry = await snapshot(home);
+            for (const path of changedPaths(beforeRetry, afterRetry)) {
+              report(`retry changed or removed existing path ${path}`);
+            }
+            expectFiles(afterRetry, expectedFiles, report);
           });
         }
       }
     }
   } finally {
+    await unavailable.close();
     await engine.close();
   }
-  expect(failures).toEqual([]);
+  if (failures.length) {
+    fail(failures.join('\n'));
+  }
 });
