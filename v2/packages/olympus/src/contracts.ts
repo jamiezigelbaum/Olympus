@@ -34,7 +34,6 @@ import type {
   DeliveryAckRequest,
   DeliveryAckResponse,
   EngineReadResult,
-  IngestResponse,
   ManageOperation,
   ManageResult,
   NeedsYouItem,
@@ -285,15 +284,12 @@ export interface PolicyReader {
   get(): EnginePolicy;
 }
 
-/** Seam for pushed batches on `/v1/ingest`. The engine checks the envelope and size, then hands the batch here. */
-export interface IngestHandler {
-  /** The batch arrives unchecked; the handler's first step is the connector spine's one batch validator. */
-  ingest(
-    envelope: { readonly account_id: string; readonly source: string; readonly part: string },
-    batch: unknown,
-    token: SurfaceTokenRecord,
-  ): Promise<IngestResponse>;
-}
+export type {
+  IngestEnvelope,
+  IngestHandler,
+  IngestItemError,
+  IngestResponse,
+} from '@olympus/memory-core';
 
 /** Seam for `/v1/status` projections not owned by `Queue.status()` or `ModelRouter`. */
 export interface StatusParts {
