@@ -40,7 +40,8 @@ export const DEFAULT_LIMITS = {
   PRIVATE_MODEL_ANSWER_FLOW_CHARS: 1_500,
   // 15. Hard per-turn Secure answer cap for private-model agents (R20 default) [owner tap to raise]
   PRIVATE_MODEL_ANSWER_TURN_MAX_CHARS: 6_000,
-  // 16. Lifetime of a pending approval (10 min, R18)
+  // 16. Lifetime of a pending approval, and of a sign-in that an approved call began, counted from
+  // that call (10 min, R18; Amendment 51)
   APPROVAL_EXPIRY_MS: 600_000,
   // 17. OpenClaw card wait before falling back to Home -> Needs you (R18)
   OPENCLAW_APPROVAL_CARD_WAIT_MS: 120_000,
