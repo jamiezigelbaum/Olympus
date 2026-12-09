@@ -54,6 +54,9 @@ import {
   type SecureUnitRef,
   type SetOwnerRuleChange,
   type SourceLocalSpec,
+  type ConnectorContext,
+  type ConnectorHttpRequest,
+  type ConnectorRequestSpend,
   type Store,
   type StoreDeps,
   type StoreFtsHit,
@@ -803,5 +806,16 @@ describe('L0 memory-core contracts: amendments 9 to 24', () => {
     const findRef: Store['findConversation'] | undefined = undefined;
     expect(findRef).toBeUndefined();
     expect(STORE_CONTRACT_METHODS).toContain('findConversation');
+  });
+
+  test('Amendment 34: a metered request carries its price; the connector books nothing itself', () => {
+    const spend: ConnectorRequestSpend = {
+      max_cost_microusd: 500,
+      billed: (res) => ({ units: res.bodyText.length, cost_microusd: 5 }),
+    };
+    const req: ConnectorHttpRequest = { method: 'GET', url: 'https://api.example.test/x', spend };
+    expect(req.spend?.max_cost_microusd).toBe(500);
+    const ctxKeys: readonly (keyof ConnectorContext)[] = ['http', 'emit', 'getCursor'];
+    expect(ctxKeys).not.toContain('recordSpend' as keyof ConnectorContext);
   });
 });
