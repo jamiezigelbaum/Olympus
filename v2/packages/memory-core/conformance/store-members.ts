@@ -32,6 +32,7 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
     await withTempDir('olympus-store-a9-9a-', async (dir) => {
       const store = await makeStore(dir, makeOptions());
       try {
+        await store.setActiveIndexVersion('v1');
         const accountId = await seedAccount(store);
         const conv = await store.upsertConversation({
           account_id: accountId,
@@ -211,10 +212,10 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
           });
           expect(writeRes.applied).toBe(true);
 
+          await store.setActiveIndexVersion('v1');
           const pendingBefore = await store.nextPendingWork('embed', {
             limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
             now_ms: baseTs + 3000,
-            active_index_version: 'v1',
           });
           const beforeIds = new Set(pendingBefore.map((p) => p.item_id));
           expect(beforeIds.has(m1.item_id)).toBe(false);
@@ -264,7 +265,6 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
           const pendingAfter = await store.nextPendingWork('embed', {
             limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
             now_ms: baseTs + 4000,
-            active_index_version: 'v1',
           });
           const afterIds = new Set(pendingAfter.map((p) => p.item_id));
           expect(afterIds.has(m1.item_id)).toBe(true);
@@ -281,6 +281,7 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
     await withTempDir('olympus-store-a9-9c-', async (dir) => {
       const store = await makeStore(dir, makeOptions());
       try {
+        await store.setActiveIndexVersion('v1');
         const accountId = await seedAccount(store);
         const convA = await store.upsertConversation({
           account_id: accountId,
@@ -451,6 +452,7 @@ export function registerStoreMembersConformance(helpers: StoreMembersHelpers): v
     await withTempDir('olympus-store-a9-9d-', async (dir) => {
       const store = await makeStore(dir, makeOptions());
       try {
+        await store.setActiveIndexVersion('v1');
         const accountId = await seedAccount(store);
         const conv = await store.upsertConversation({
           account_id: accountId,
