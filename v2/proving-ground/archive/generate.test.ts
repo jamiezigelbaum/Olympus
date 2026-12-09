@@ -1,9 +1,11 @@
+import { Database } from 'bun:sqlite';
 import assert from 'node:assert/strict';
 import { chmod, mkdir, readdir, stat, symlink, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, withTempDir } from '../../testkit.ts';
 import { generateTestArchiveCli } from '../grader/test/archive-fixture.ts';
 import { diskTree } from '../grader/test/disk-tree.ts';
+import { V1_DOMAINS } from './v1-names.ts';
 
 test('Rule 7: archive CLI refuses a pre-existing empty output directory', () =>
   withTempDir('olympus-lh-existing-output-', async (root) => {
@@ -75,4 +77,63 @@ test('Rule 6: archive CLI generates into one fresh directory under an existing p
     assert.equal(result.exitCode, 0, result.stderr.toString());
     assert.deepEqual(await readdir(root), ['archive']);
     assert.ok(await Bun.file(join(output, 'manifest.json')).exists());
+  }));
+
+test('archive preserves v1 truncation metadata and all 500 bounded text pieces', () =>
+  withTempDir('olympus-lh-bounded-text-', async (root) => {
+    const output = join(root, 'archive');
+    const result = generateTestArchiveCli(output);
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+
+    const v1Root = join(output, 'v1-data');
+    const domain = V1_DOMAINS.internal;
+    const localId = 'local_files:lf-bounded-text';
+    using extraction = new Database(join(v1Root, 'file-extraction-jobs.sqlite'), {
+      readonly: true,
+    });
+    const artifacts = extraction
+      .query<
+        {
+          chars: number;
+          structural_ref_json: string;
+          warnings_json: string;
+        },
+        [string, string]
+      >(`
+      SELECT a.chars, a.structural_ref_json, a.warnings_json
+      FROM extraction_artifacts a
+      JOIN extraction_jobs j USING (job_id, corpus_id, local_item_id)
+      WHERE a.corpus_id = ? AND a.local_item_id = ? AND j.status = 'indexed'
+    `)
+      .all(`local.files:${domain}`, localId);
+    assert.equal(artifacts.length, 1);
+    const artifact = artifacts[0]!;
+    assert.equal(artifact.chars, 2_000_000);
+    assert.deepEqual(JSON.parse(artifact.warnings_json), ['bounded_text_truncated']);
+    assert.deepEqual(JSON.parse(artifact.structural_ref_json), {
+      kind: 'whole_file',
+      artifact: 'text',
+      sourceChars: 2_020_000,
+      truncationReason: 'max_bounded_text_chars',
+    });
+
+    using store = new Database(
+      join(v1Root, 'sources', 'local.files', '1', 'stores', `${domain}.sqlite`),
+      {
+        readonly: true,
+      },
+    );
+    const pieces = store
+      .query<{ bounded_text: string }, [string]>(`
+      SELECT bounded_text FROM chunks JOIN items USING (item_pk)
+      WHERE local_item_id = ? ORDER BY chunk_index
+    `)
+      .all(localId);
+    assert.equal(pieces.length, 500);
+    assert.ok(pieces.every(({ bounded_text }) => bounded_text.length === 4_000));
+    const text = pieces.map(({ bounded_text }) => bounded_text).join('');
+    assert.equal(Buffer.byteLength(text), 2_200_000);
+    const source = await Bun.file(join(v1Root, 'files', 'fictional-sample-log.txt')).text();
+    assert.equal(source.length, 2_020_000);
+    assert.equal(text, source.slice(0, 2_000_000));
   }));
