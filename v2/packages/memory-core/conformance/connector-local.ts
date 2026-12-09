@@ -96,8 +96,13 @@ export function registerConnectorLocalAndAliasConformance(makeConnector: Connect
 
     expect(handlerCalls).toBe(0);
 
-    // 5. Valid empty string for list and valid file inside handover for remove invoke handler.
-    expect((await guardedHandle.ctx.local!.list('')).outcome).toBe('ok');
+    // 5. list answers for the hand-over only (Amendment 35): the folder itself and any other
+    // directory are item_bad before the handler; the hand-over and a file inside it for remove
+    // invoke the handler.
+    expect((await guardedHandle.ctx.local!.list('')).outcome).toBe('item_bad');
+    expect((await guardedHandle.ctx.local!.list('beside')).outcome).toBe('item_bad');
+    expect(handlerCalls).toBe(0);
+    expect((await guardedHandle.ctx.local!.list(handover)).outcome).toBe('ok');
     expect((await guardedHandle.ctx.local!.remove(`${handover}/batch-001.jsonl`)).outcome).toBe(
       'ok',
     );

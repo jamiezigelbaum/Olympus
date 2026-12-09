@@ -27,6 +27,7 @@ import {
   type ReadScope,
 } from '../src/types.ts';
 import { QUEUE_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
+import { registerQueueSpendConformance } from './queue-spend.ts';
 import { registerQueueStageConformance } from './queue-stages.ts';
 
 export interface QueueConformanceHarness {
@@ -762,5 +763,6 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
       waitUntil,
       sleepMs,
     });
+    registerQueueSpendConformance({ makeQueue, buildDeps, makeElevatedScope, makeOnAskDescriptor });
   });
 }
