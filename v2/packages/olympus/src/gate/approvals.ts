@@ -10,7 +10,7 @@ import type {
   ReadInput,
 } from '@olympus/memory-core';
 import { EngineApiError } from '../contracts.ts';
-import { buildApprovalUrl } from '../delivery/format.ts';
+import { buildApprovalUrl } from '../delivery/index.ts';
 import type {
   ApprovalKind,
   ApprovalRecord,
@@ -19,20 +19,18 @@ import type {
   NeedsYouItem,
 } from '../engine/api-types.ts';
 
-function canonicalizeValue(value: unknown): unknown {
+function canonicalize(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((item) => canonicalizeValue(item));
+  if (Array.isArray(value)) return value.map(canonicalize);
   const out: Record<string, unknown> = {};
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+  for (const [k, v] of Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
     a.localeCompare(b),
-  );
-  for (const [key, val] of entries) {
-    if (val !== undefined) out[key] = canonicalizeValue(val);
+  )) {
+    if (v !== undefined) out[k] = canonicalize(v);
   }
   return out;
 }
 
-/** Strips unknown or forged properties from `ReadInput` before hashing or executing. */
 export function sanitizeReadInput(input: ReadInput): ReadInput {
   const out: ReadInput = {};
   if (Array.isArray(input.item_ids)) out.item_ids = [...input.item_ids];
@@ -47,7 +45,6 @@ export function sanitizeReadInput(input: ReadInput): ReadInput {
   return out;
 }
 
-/** Strips unknown or forged properties from `AnswerInput` before hashing or executing. */
 export function sanitizeAnswerInput(input: AnswerInput): AnswerInput {
   const out: AnswerInput = { question: input.question };
   if (Array.isArray(input.item_ids)) out.item_ids = [...input.item_ids];
@@ -58,10 +55,6 @@ export function sanitizeAnswerInput(input: AnswerInput): AnswerInput {
   return out;
 }
 
-/**
- * Single request-hash function shared by `read`, `answer`, `manage`, and `checkApproval` (A13 rule 5).
- * Always omits `call_id` so retries and pre-call checks bind to the exact same hash.
- */
 export function hashGateRequest(
   verb: 'read' | 'answer' | 'manage' | 'owner_rule',
   payload: ReadInput | AnswerInput | ManageOperation | Readonly<Record<string, unknown>>,
@@ -74,25 +67,17 @@ export function hashGateRequest(
         : payload;
   const copy = { ...(normalized as Record<string, unknown>) };
   delete copy['call_id'];
-  const serialized = `${verb}:${JSON.stringify(canonicalizeValue(copy))}`;
-  return createHash('sha256').update(serialized).digest('hex');
+  return createHash('sha256')
+    .update(`${verb}:${JSON.stringify(canonicalize(copy))}`)
+    .digest('hex');
 }
 
-export function callerBindingKey(caller: CallerContext): string {
-  return `${caller.surface_token_id}|${caller.session_id}`;
-}
+export const callerBindingKey = (c: CallerContext): string =>
+  `${c.surface_token_id}|${c.session_id}`;
 
-interface StoredApproval {
-  readonly approval_id: string;
-  readonly kind: ApprovalKind;
+interface StoredApproval extends ApprovalRecord {
   status: ApprovalStatus;
-  readonly request_hash: string;
-  readonly caller_key: string;
-  readonly caller_label: string;
-  readonly summary: string;
-  readonly metadata: Readonly<Record<string, unknown>>;
-  readonly created_at: number;
-  readonly expires_at: number;
+  readonly bucket_key: string;
   decided_at: number | null;
   decided_by?: ApprovalDecisionChannel;
   consumed: boolean;
@@ -104,147 +89,116 @@ function normalizeUnits(units: readonly string[] | undefined): readonly string[]
   return out.length > 0 ? Object.freeze(out) : undefined;
 }
 
-/** Reads the immutable Secure unit list kept on an approval record, if any. */
 export function approvedUnitsOf(record: ApprovalRecord): readonly string[] | undefined {
   const raw = record.metadata['units'];
-  if (!Array.isArray(raw)) return undefined;
-  return normalizeUnits(raw.filter((v): v is string => typeof v === 'string'));
+  return Array.isArray(raw)
+    ? normalizeUnits(raw.filter((v): v is string => typeof v === 'string'))
+    : undefined;
 }
 
-function toPublicRecord(rec: StoredApproval): ApprovalRecord {
-  return {
-    approval_id: rec.approval_id,
-    kind: rec.kind,
-    status: rec.status,
-    request_hash: rec.request_hash,
-    caller_label: rec.caller_label,
-    summary: rec.summary,
-    metadata: rec.metadata,
-    created_at: rec.created_at,
-    expires_at: rec.expires_at,
-    decided_at: rec.decided_at,
-    decided_by: rec.decided_by,
-  };
-}
+const toPublic = ({ bucket_key: _, consumed: _c, ...pub }: StoredApproval): ApprovalRecord => pub;
 
-export interface ApprovalStore {
-  getOrCreatePending(params: {
-    readonly callerKey: string;
-    readonly callerLabel: string;
-    readonly requestHash: string;
-    readonly kind: ApprovalKind;
-    readonly summary: string;
-    readonly metadata?: Readonly<Record<string, unknown>>;
-    readonly units?: readonly string[];
-    readonly nowMs: number;
-  }): ApprovalRecord;
-  findExistingPending(callerKey: string, requestHash: string, nowMs: number): ApprovalRecord | null;
-  findApprovedUnconsumed(
-    callerKey: string,
-    requestHash: string,
-    nowMs: number,
-  ): ApprovalRecord | null;
-  /** Atomically locates and consumes one unconsumed approved record for an executing call. */
-  claimApproved(callerKey: string, requestHash: string, nowMs: number): ApprovalRecord | null;
-  list(nowMs: number): readonly ApprovalRecord[];
-  get(approvalId: string, nowMs: number): ApprovalRecord | null;
-  decide(
-    approvalId: string,
-    decision: 'approve' | 'deny',
-    channel: ApprovalDecisionChannel,
-    nowMs: number,
-  ): ApprovalRecord;
-  toPromptRef(record: ApprovalRecord): ApprovalPromptRef;
-  listNeedsYou(nowMs: number): readonly NeedsYouItem[];
-}
+export type ApprovalStore = ReturnType<typeof createApprovalStore>;
 
 export function createApprovalStore(params: {
   readonly limits: Limits;
   readonly dashboardBaseUrl: string;
-}): ApprovalStore {
+}) {
   const { limits, dashboardBaseUrl } = params;
   const records = new Map<string, StoredApproval>();
   const byCallerHash = new Map<string, StoredApproval[]>();
+  let nextExpiryMs = Number.POSITIVE_INFINITY;
 
-  const refreshExpiry = (rec: StoredApproval, nowMs: number): void => {
-    if (
-      (rec.status === 'pending' || (rec.status === 'approved' && !rec.consumed)) &&
-      nowMs >= rec.expires_at
-    ) {
-      rec.status = 'expired';
+  const pruneExpired = (nowMs: number): void => {
+    if (nowMs < nextExpiryMs) return;
+    let minExp = Number.POSITIVE_INFINITY;
+    for (const [id, rec] of records) {
+      if (nowMs >= rec.expires_at) {
+        records.delete(id);
+        const bucket = byCallerHash.get(rec.bucket_key);
+        if (bucket) {
+          const kept = bucket.filter((e) => e.approval_id !== id);
+          if (kept.length === 0) byCallerHash.delete(rec.bucket_key);
+          else byCallerHash.set(rec.bucket_key, kept);
+        }
+      } else if (rec.expires_at < minExp) {
+        minExp = rec.expires_at;
+      }
     }
+    nextExpiryMs = minExp;
   };
 
-  const findRecord = (
+  const find = (
     callerKey: string,
     requestHash: string,
     nowMs: number,
     match: (rec: StoredApproval) => boolean,
   ): StoredApproval | null => {
-    const bucket = byCallerHash.get(`${callerKey}\0${requestHash}`);
-    if (!bucket) return null;
-    for (const rec of bucket) {
-      refreshExpiry(rec, nowMs);
-      if (match(rec)) return rec;
-    }
-    return null;
+    pruneExpired(nowMs);
+    return byCallerHash.get(`${callerKey}\0${requestHash}`)?.find(match) ?? null;
   };
 
   return {
-    getOrCreatePending({
-      callerKey,
-      callerLabel,
-      requestHash,
-      kind,
-      summary,
-      metadata,
-      units,
-      nowMs,
-    }) {
-      const existing = findRecord(callerKey, requestHash, nowMs, (r) => r.status === 'pending');
-      if (existing) return toPublicRecord(existing);
-      const normalizedUnits = normalizeUnits(units);
-      const storedMetadata: Record<string, unknown> = metadata ? { ...metadata } : {};
-      if (normalizedUnits !== undefined) storedMetadata['units'] = normalizedUnits;
+    getOrCreatePending(p: {
+      readonly callerKey: string;
+      readonly callerLabel: string;
+      readonly requestHash: string;
+      readonly kind: ApprovalKind;
+      readonly summary: string;
+      readonly metadata?: Readonly<Record<string, unknown>>;
+      readonly units?: readonly string[];
+      readonly nowMs: number;
+    }): ApprovalRecord {
+      const existing = find(p.callerKey, p.requestHash, p.nowMs, (r) => r.status === 'pending');
+      if (existing) return toPublic(existing);
+      const units = normalizeUnits(p.units);
+      const metadata: Record<string, unknown> = p.metadata ? { ...p.metadata } : {};
+      if (units !== undefined) metadata['units'] = units;
+      const bucketKey = `${p.callerKey}\0${p.requestHash}`;
       const created: StoredApproval = {
         approval_id: `apr_${randomUUID()}`,
-        kind,
+        kind: p.kind,
         status: 'pending',
-        request_hash: requestHash,
-        caller_key: callerKey,
-        caller_label: callerLabel,
-        summary,
-        metadata: Object.freeze(storedMetadata),
-        created_at: nowMs,
-        expires_at: nowMs + limits.APPROVAL_EXPIRY_MS,
+        request_hash: p.requestHash,
+        bucket_key: bucketKey,
+        caller_label: p.callerLabel,
+        summary: p.summary,
+        metadata: Object.freeze(metadata),
+        created_at: p.nowMs,
+        expires_at: p.nowMs + limits.APPROVAL_EXPIRY_MS,
         decided_at: null,
         consumed: false,
       };
       records.set(created.approval_id, created);
-      const bucketKey = `${callerKey}\0${requestHash}`;
       const bucket = byCallerHash.get(bucketKey);
       if (bucket) bucket.push(created);
       else byCallerHash.set(bucketKey, [created]);
-      return toPublicRecord(created);
+      if (created.expires_at < nextExpiryMs) nextExpiryMs = created.expires_at;
+      return toPublic(created);
     },
-
-    findExistingPending(callerKey, requestHash, nowMs) {
-      const rec = findRecord(callerKey, requestHash, nowMs, (r) => r.status === 'pending');
-      return rec ? toPublicRecord(rec) : null;
+    findExistingPending(
+      callerKey: string,
+      requestHash: string,
+      nowMs: number,
+    ): ApprovalRecord | null {
+      const rec = find(callerKey, requestHash, nowMs, (r) => r.status === 'pending');
+      return rec ? toPublic(rec) : null;
     },
-
-    findApprovedUnconsumed(callerKey, requestHash, nowMs) {
-      const rec = findRecord(
+    findApprovedUnconsumed(
+      callerKey: string,
+      requestHash: string,
+      nowMs: number,
+    ): ApprovalRecord | null {
+      const rec = find(
         callerKey,
         requestHash,
         nowMs,
         (r) => r.status === 'approved' && !r.consumed,
       );
-      return rec ? toPublicRecord(rec) : null;
+      return rec ? toPublic(rec) : null;
     },
-
-    claimApproved(callerKey, requestHash, nowMs) {
-      const rec = findRecord(
+    claimApproved(callerKey: string, requestHash: string, nowMs: number): ApprovalRecord | null {
+      const rec = find(
         callerKey,
         requestHash,
         nowMs,
@@ -252,52 +206,44 @@ export function createApprovalStore(params: {
       );
       if (!rec) return null;
       rec.consumed = true;
-      return toPublicRecord(rec);
+      return toPublic(rec);
     },
-
-    list(nowMs) {
-      const out: ApprovalRecord[] = [];
-      for (const rec of records.values()) {
-        refreshExpiry(rec, nowMs);
-        out.push(toPublicRecord(rec));
-      }
-      return out;
+    list(nowMs: number): readonly ApprovalRecord[] {
+      pruneExpired(nowMs);
+      return Array.from(records.values(), toPublic);
     },
-
-    get(approvalId, nowMs) {
+    get(approvalId: string, nowMs: number): ApprovalRecord | null {
+      pruneExpired(nowMs);
       const rec = records.get(approvalId);
-      if (!rec) return null;
-      refreshExpiry(rec, nowMs);
-      return toPublicRecord(rec);
+      return rec ? toPublic(rec) : null;
     },
-
-    decide(approvalId, decision, channel, nowMs) {
+    decide(
+      approvalId: string,
+      decision: 'approve' | 'deny',
+      channel: ApprovalDecisionChannel,
+      nowMs: number,
+    ): ApprovalRecord {
+      pruneExpired(nowMs);
       const rec = records.get(approvalId);
       if (!rec) throw new EngineApiError('not_found', 'Approval request not found.');
-      refreshExpiry(rec, nowMs);
-      if (rec.status === 'expired') {
-        throw new EngineApiError('bad_request', 'Approval request has expired.');
-      }
       if (rec.status !== 'pending') {
         throw new EngineApiError('bad_request', `Approval request is already ${rec.status}.`);
       }
       rec.status = decision === 'approve' ? 'approved' : 'denied';
       rec.decided_at = nowMs;
       rec.decided_by = channel;
-      return toPublicRecord(rec);
+      return toPublic(rec);
     },
-
-    toPromptRef: (record) => ({
+    toPromptRef: (record: ApprovalRecord): ApprovalPromptRef => ({
       approval_id: record.approval_id,
       approval_url: buildApprovalUrl(dashboardBaseUrl, record.approval_id),
       expires_at: record.expires_at,
       summary: record.summary,
     }),
-
-    listNeedsYou(nowMs) {
+    listNeedsYou(nowMs: number): readonly NeedsYouItem[] {
+      pruneExpired(nowMs);
       const items: NeedsYouItem[] = [];
       for (const rec of records.values()) {
-        refreshExpiry(rec, nowMs);
         if (rec.status !== 'pending') continue;
         items.push({
           id: `needs_${rec.approval_id}`,
@@ -309,6 +255,10 @@ export function createApprovalStore(params: {
         });
       }
       return items;
+    },
+    count(nowMs: number): number {
+      pruneExpired(nowMs);
+      return records.size;
     },
   };
 }

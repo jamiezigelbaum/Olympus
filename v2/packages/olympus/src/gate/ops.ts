@@ -10,7 +10,6 @@ export interface OwnerTapOpSpec {
   readonly action: ManageAction;
   readonly op?: string;
   readonly kind: ApprovalKind;
-  /** True when whether a tap is required depends on current stored state or requested values. */
   readonly conditional: boolean;
   readonly summary: string;
 }
@@ -21,73 +20,62 @@ export interface GateTapRequirement {
   readonly metadata: Readonly<Record<string, unknown>>;
 }
 
-const tapSpec = (
-  action: ManageAction,
-  op: string | undefined,
-  kind: ApprovalKind,
-  conditional: boolean,
-  summary: string,
-): OwnerTapOpSpec => Object.freeze({ action, ...(op ? { op } : {}), kind, conditional, summary });
-
-/**
- * The ONE list of management operations that require the owner's tap.
- * Surfaces and the tool table read this list directly instead of restating it.
- */
-export const OWNER_TAP_OPS: readonly OwnerTapOpSpec[] = Object.freeze([
-  tapSpec(
+const RAW_TAP_SPECS: readonly (readonly [
+  ManageAction,
+  string | undefined,
+  ApprovalKind,
+  boolean,
+  string,
+])[] = [
+  [
     'setup',
     'set_policy',
     'lower_level',
     true,
     'Update privacy sorting policy or switch Secure send mode to Send it',
-  ),
-  tapSpec(
-    'setup',
-    'set_limit',
-    'raise_privacy_limit',
-    true,
-    'Raise a privacy limit above its default',
-  ),
-  tapSpec(
+  ],
+  ['setup', 'set_limit', 'raise_privacy_limit', true, 'Raise a privacy limit above its default'],
+  [
     'setup',
     'register_secure_agent',
     'register_secure_agent',
     false,
     'Register a secure-model agent connection',
-  ),
-  tapSpec(
+  ],
+  [
     'setup',
     'continue_spending_cap',
     'continue_spending_cap',
     false,
     'Continue past a daily spending cap',
-  ),
-  tapSpec('setup', 'connect_source', 'connect_source', false, 'Connect a new data source'),
-  tapSpec('privacy', 'set_item_level', 'lower_level', true, 'Lower an item privacy level'),
-  tapSpec('privacy', 'set_rule', 'lower_level', true, 'Lower a privacy grouping rule'),
-  tapSpec(
+  ],
+  ['setup', 'connect_source', 'connect_source', false, 'Connect a new data source'],
+  ['privacy', 'set_item_level', 'lower_level', true, 'Lower an item privacy level'],
+  ['privacy', 'set_rule', 'lower_level', true, 'Lower a privacy grouping rule'],
+  [
     'privacy',
     'remove_rule',
     'lower_level',
     true,
     'Remove a rule holding items at Secure or Secret',
-  ),
-  tapSpec(
-    'people',
-    'merge',
-    'lower_level',
-    true,
-    'Merge people when a rule would lower item levels',
-  ),
-  tapSpec(
+  ],
+  ['people', 'merge', 'lower_level', true, 'Merge people when a rule would lower item levels'],
+  [
     'models',
     'set_job_models',
     'move_model_to_provider',
     false,
     'Change model assignments for a job',
+  ],
+  ['undo', undefined, 'lower_level', true, 'Undo a change that raised privacy levels'],
+];
+
+/** The ONE list of management operations that require the owner's tap. */
+export const OWNER_TAP_OPS: readonly OwnerTapOpSpec[] = Object.freeze(
+  RAW_TAP_SPECS.map(([action, op, kind, conditional, summary]) =>
+    Object.freeze({ action, ...(op ? { op } : {}), kind, conditional, summary }),
   ),
-  tapSpec('undo', undefined, 'lower_level', true, 'Undo a change that raised privacy levels'),
-]);
+);
 
 export function getOwnerTapSpec(operation: ManageOperation): OwnerTapOpSpec | null {
   const opName = 'op' in operation ? operation.op : undefined;
@@ -117,7 +105,7 @@ export function getOwnerTapSpec(operation: ManageOperation): OwnerTapOpSpec | nu
   return spec;
 }
 
-const TAP_METADATA_KEYS = [
+const TAP_META_KEYS = [
   'op',
   'source',
   'agent_name',
@@ -131,31 +119,18 @@ const TAP_METADATA_KEYS = [
   'model_short_names',
 ] as const;
 
-function buildOperationTapMetadata(operation: ManageOperation): Readonly<Record<string, unknown>> {
-  const raw = operation as unknown as Readonly<Record<string, unknown>>;
-  const out: Record<string, unknown> = { action: operation.action };
-  for (const key of TAP_METADATA_KEYS) {
-    if (raw[key] !== undefined) out[key] = raw[key];
-  }
-  return out;
-}
-
-/**
- * Evaluates `OWNER_TAP_OPS` for a management operation before any executor runs.
- * Returns a tap requirement when the table alone determines a tap is needed; returns `null` when
- * no tap is needed or when stored state must be checked by the domain executor.
- */
 export function resolveRequiredTapFromTable(
   operation: ManageOperation,
   limits: Limits,
 ): GateTapRequirement | null {
   const spec = getOwnerTapSpec(operation);
   if (!spec) return null;
-  const req = (summary: string): GateTapRequirement => ({
-    kind: spec.kind,
-    summary,
-    metadata: buildOperationTapMetadata(operation),
-  });
+  const raw = operation as unknown as Readonly<Record<string, unknown>>;
+  const metadata: Record<string, unknown> = { action: operation.action };
+  for (const key of TAP_META_KEYS) {
+    if (raw[key] !== undefined) metadata[key] = raw[key];
+  }
+  const req = (summary: string): GateTapRequirement => ({ kind: spec.kind, summary, metadata });
   if (!spec.conditional) return req(spec.summary);
   if (operation.action === 'setup' && operation.op === 'set_policy') {
     if (operation.policy_prompt !== undefined) return req(spec.summary);
@@ -173,10 +148,6 @@ export function resolveRequiredTapFromTable(
   return null;
 }
 
-/**
- * Resolves `archivePath` to its real filesystem path (following symlinks) and verifies it
- * stays strictly inside the resolved `importRoot`.
- */
 export async function resolveImportArchivePath(
   archivePath: string | undefined,
   importRoot: string | undefined,
@@ -184,39 +155,28 @@ export async function resolveImportArchivePath(
   if (typeof archivePath !== 'string' || archivePath.trim().length === 0) {
     throw new EngineApiError('bad_request', 'import_archive requires a non-empty archive_path.');
   }
-  if (archivePath.includes('\0')) {
-    throw new EngineApiError('bad_request', 'Invalid archive path.');
-  }
+  if (archivePath.includes('\0')) throw new EngineApiError('bad_request', 'Invalid archive path.');
   if (!importRoot || importRoot.trim().length === 0) {
     throw new EngineApiError('bad_request', 'Import root is not configured.');
   }
   if (!isAbsolute(importRoot)) {
     throw new EngineApiError('bad_request', 'Configured import_root must be an absolute path.');
   }
-
-  let realRoot: string;
-  try {
-    realRoot = await realpath(importRoot);
-  } catch {
-    throw new EngineApiError('bad_request', 'Configured import root path does not exist.');
-  }
-
+  const resolveReal = async (target: string, message: string): Promise<string> => {
+    try {
+      return await realpath(target);
+    } catch {
+      throw new EngineApiError('bad_request', message);
+    }
+  };
+  const realRoot = await resolveReal(importRoot, 'Configured import root path does not exist.');
   const candidate = isAbsolute(archivePath) ? archivePath : resolve(realRoot, archivePath);
-  let realTarget: string;
-  try {
-    realTarget = await realpath(candidate);
-  } catch {
-    throw new EngineApiError('bad_request', 'Archive path does not exist inside import root.');
-  }
-
+  const realTarget = await resolveReal(
+    candidate,
+    'Archive path does not exist inside import root.',
+  );
   const rel = relative(realRoot, realTarget);
-  if (
-    rel.length === 0 ||
-    rel === '..' ||
-    rel.startsWith('../') ||
-    rel.startsWith('..\\') ||
-    isAbsolute(rel)
-  ) {
+  if (!rel || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
     throw new EngineApiError(
       'bad_request',
       'Archive path resolves outside the configured import root.',

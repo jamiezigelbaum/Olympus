@@ -7,6 +7,7 @@ import {
   type CallerContext,
   type ChangeActor,
   type Level,
+  type Limits,
   type OwnerRuleOrigin,
   type Store,
 } from '@olympus/memory-core';
@@ -21,44 +22,26 @@ import {
 } from '../contracts.ts';
 import type { ManageOperation } from '../engine/api-types.ts';
 import { callerBindingKey, hashGateRequest, type ApprovalStore } from './approvals.ts';
+import { isOwnerContext } from './turn.ts';
 
-function actorForCaller(caller: CallerContext): ChangeActor {
-  if (caller.surface === 'dashboard') return 'owner_dashboard';
-  return caller.surface === 'cli' ? 'owner_cli' : 'owner_agent';
-}
+const actorFor = (c: CallerContext): ChangeActor =>
+  c.surface === 'dashboard' ? 'owner_dashboard' : c.surface === 'cli' ? 'owner_cli' : 'owner_agent';
 
-function originForCaller(caller: CallerContext): OwnerRuleOrigin {
-  return caller.surface === 'dashboard' ? 'dashboard' : 'agent';
-}
+const originFor = (c: CallerContext): OwnerRuleOrigin =>
+  c.surface === 'dashboard' ? 'dashboard' : 'agent';
 
-function isOwnerTurnCaller(caller: CallerContext): boolean {
-  return (
-    caller.sender_is_owner &&
-    (caller.session_kind === 'owner_dm' ||
-      caller.session_kind === 'local_mcp' ||
-      caller.session_kind === 'cli' ||
-      caller.session_kind === 'dashboard')
-  );
-}
+const isLevel = (v: unknown): v is Level =>
+  v === LEVEL_PRIVATE || v === LEVEL_SECURE || v === LEVEL_SECRET;
 
-function isOwnerSelectableLevel(level: unknown): level is Level {
-  return level === LEVEL_PRIVATE || level === LEVEL_SECURE || level === LEVEL_SECRET;
-}
-
-function tapPromptForChange(change: OwnerRuleChange): {
+function tapPrompt(change: OwnerRuleChange): {
   readonly summary: string;
   readonly metadata: Readonly<Record<string, unknown>>;
 } {
   if (change.kind === 'set_rule') {
+    const { target_kind, target_id, tier } = change.rule;
     return {
-      summary:
-        change.summary ??
-        `Lower privacy level of ${change.rule.target_kind} ${change.rule.target_id}`,
-      metadata: {
-        target_kind: change.rule.target_kind,
-        target_id: change.rule.target_id,
-        level: change.rule.tier,
-      },
+      summary: change.summary ?? `Lower privacy level of ${target_kind} ${target_id}`,
+      metadata: { target_kind, target_id, level: tier },
     };
   }
   if (change.kind === 'delete_rule') {
@@ -75,22 +58,6 @@ function tapPromptForChange(change: OwnerRuleChange): {
   };
 }
 
-type RuleStepOutcome =
-  | {
-      readonly status: 'applied';
-      readonly affected: number;
-      readonly changeId: string;
-      readonly ruleId?: string;
-      readonly summary: string;
-    }
-  | {
-      readonly status: 'needs_tap';
-      readonly summary: string;
-      readonly metadata: Readonly<Record<string, unknown>>;
-    }
-  | { readonly status: 'no_tap_needed' }
-  | { readonly status: 'not_found'; readonly summary: string };
-
 export interface OwnerRuleEngine {
   readonly writer: OwnerRuleWriter;
   readonly executor: ManageExecutor;
@@ -99,43 +66,35 @@ export interface OwnerRuleEngine {
 export function createOwnerRuleEngine(params: {
   readonly store: Store;
   readonly approvals: ApprovalStore;
+  readonly limits: Limits;
   readonly nowMs: () => number;
 }): OwnerRuleEngine {
-  const { store, approvals, nowMs } = params;
+  const { store, approvals, limits, nowMs } = params;
 
-  const runRuleChange = async (
+  const runChange = async (
     change: OwnerRuleChange,
     actor: ChangeActor,
     tap: TapProof,
-    opLabel: string,
-  ): Promise<RuleStepOutcome> => {
+    op: string,
+  ) => {
     if (
       change.kind === 'set_rule' &&
       change.rule.rule_kind === 'tier' &&
-      !isOwnerSelectableLevel(change.rule.tier)
+      !isLevel(change.rule.tier)
     ) {
       throw new EngineApiError(
         'bad_request',
         'Tier rule requires a valid privacy level (0, 10, 30).',
       );
     }
-
     if (tap === 'check') {
       const check = await store.checkOwnerRuleChange(change);
       return check.found && check.lowers
-        ? { status: 'needs_tap', ...tapPromptForChange(change) }
-        : { status: 'no_tap_needed' };
+        ? ({ status: 'needs_tap', ...tapPrompt(change) } as const)
+        : ({ status: 'no_tap_needed' } as const);
     }
-
-    const res = await store.applyOwnerRuleChange(change, {
-      tap,
-      actor,
-      op: opLabel,
-      nowMs: nowMs(),
-    });
-    if (res.status === 'needs_tap') {
-      return { status: 'needs_tap', ...tapPromptForChange(change) };
-    }
+    const res = await store.applyOwnerRuleChange(change, { tap, actor, op, nowMs: nowMs() });
+    if (res.status === 'needs_tap') return { status: 'needs_tap', ...tapPrompt(change) } as const;
     if (res.status === 'not_found') {
       return {
         status: 'not_found',
@@ -143,7 +102,7 @@ export function createOwnerRuleEngine(params: {
           change.kind === 'delete_rule'
             ? `Rule ${change.rule_id} not found.`
             : 'No undoable change found.',
-      };
+      } as const;
     }
     const summary =
       change.kind === 'set_rule'
@@ -157,37 +116,38 @@ export function createOwnerRuleEngine(params: {
       changeId: res.change_id,
       ruleId: res.rule?.id,
       summary,
-    };
+    } as const;
   };
 
   const executor: ManageExecutor = {
-    handles(operation: ManageOperation): boolean {
-      if (operation.action === 'undo') return true;
+    handles(op: ManageOperation): boolean {
       return (
-        operation.action === 'privacy' &&
-        (operation.op === 'set_item_level' ||
-          operation.op === 'set_rule' ||
-          operation.op === 'remove_rule' ||
-          operation.op === 'list_rules')
+        op.action === 'undo' ||
+        (op.action === 'privacy' &&
+          (op.op === 'set_item_level' ||
+            op.op === 'set_rule' ||
+            op.op === 'remove_rule' ||
+            op.op === 'list_rules'))
       );
     },
     async execute(operation, caller, tap): Promise<ManageExecution> {
-      const actor = actorForCaller(caller);
       if (operation.action === 'privacy' && operation.op === 'list_rules') {
         if (tap === 'check') return { status: 'no_tap_needed' };
-        const rules = await store.listOwnerRules({
+        const targeted = operation.target_kind !== undefined || operation.target_id !== undefined;
+        const allRules = await store.listOwnerRules({
           target_kind: operation.target_kind,
           target_id: operation.target_id,
         });
-        return {
-          status: 'settled',
-          outcome: {
-            status: 'done',
-            action: 'privacy',
-            summary: `Found ${rules.length} owner rule(s).`,
-            rules,
-          },
+        const truncated = !targeted && allRules.length > limits.STORE_PAGE_ROWS;
+        const rules = truncated ? allRules.slice(0, limits.STORE_PAGE_ROWS) : allRules;
+        const outcome = {
+          status: 'done' as const,
+          action: 'privacy' as const,
+          summary: `Found ${rules.length} owner rule(s).`,
+          rules,
+          ...(truncated ? { omitted_reason: 'page_limit_reached' } : {}),
         };
+        return { status: 'settled', outcome };
       }
 
       let change: OwnerRuleChange;
@@ -196,21 +156,15 @@ export function createOwnerRuleEngine(params: {
         change = { kind: 'undo', change_id: operation.change_id };
         opLabel = 'undo';
       } else if (operation.action === 'privacy' && operation.op === 'remove_rule') {
-        if (!operation.rule_id) {
+        if (!operation.rule_id)
           throw new EngineApiError('bad_request', 'remove_rule requires rule_id.');
-        }
         change = { kind: 'delete_rule', rule_id: operation.rule_id };
         opLabel = 'remove_rule';
       } else if (operation.action === 'privacy') {
         const targetKind = operation.op === 'set_item_level' ? 'item' : operation.target_kind;
         const targetId =
           operation.op === 'set_item_level' ? operation.item_id : operation.target_id;
-        if (
-          !targetKind ||
-          !targetId ||
-          operation.level === undefined ||
-          !isOwnerSelectableLevel(operation.level)
-        ) {
+        if (!targetKind || !targetId || !isLevel(operation.level)) {
           throw new EngineApiError(
             'bad_request',
             `${operation.op} requires target and valid level.`,
@@ -223,7 +177,7 @@ export function createOwnerRuleEngine(params: {
             target_id: targetId,
             rule_kind: 'tier',
             tier: operation.level,
-            source_origin: originForCaller(caller),
+            source_origin: originFor(caller),
           },
         };
         opLabel = operation.op;
@@ -231,7 +185,7 @@ export function createOwnerRuleEngine(params: {
         throw new EngineApiError('bad_request', `Unsupported operation: ${operation.action}`);
       }
 
-      const step = await runRuleChange(change, actor, tap, opLabel);
+      const step = await runChange(change, actorFor(caller), tap, opLabel);
       if (step.status === 'needs_tap') {
         return {
           status: 'needs_tap',
@@ -270,7 +224,7 @@ export function createOwnerRuleEngine(params: {
 
   const writer: OwnerRuleWriter = {
     async apply(change: OwnerRuleChange, caller: CallerContext): Promise<OwnerRuleApplyResult> {
-      if (!isOwnerTurnCaller(caller)) {
+      if (!isOwnerContext(caller)) {
         return { status: 'refused', reason: 'Owner rules may only be changed on an owner turn.' };
       }
       const now = nowMs();
@@ -280,9 +234,9 @@ export function createOwnerRuleEngine(params: {
         change as unknown as Record<string, unknown>,
       );
       const claimed = approvals.claimApproved(callerKey, requestHash, now);
-      const step = await runRuleChange(
+      const step = await runChange(
         change,
-        actorForCaller(caller),
+        actorFor(caller),
         claimed ? 'given' : 'none',
         change.kind,
       );
@@ -300,11 +254,7 @@ export function createOwnerRuleEngine(params: {
       }
       if (step.status === 'not_found') return { status: 'refused', reason: step.summary };
       if (step.status === 'applied') {
-        return {
-          status: 'applied',
-          affected_item_count: step.affected,
-          change_id: step.changeId,
-        };
+        return { status: 'applied', affected_item_count: step.affected, change_id: step.changeId };
       }
       return { status: 'refused', reason: 'No rule change applied.' };
     },

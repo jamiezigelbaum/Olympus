@@ -11,31 +11,29 @@ import type { ManageOperation, ManageResult } from '../engine/api-types.ts';
 
 type CandidateKind = DisambiguationCandidate['kind'];
 
-function normalizeName(value: string): string {
-  return value
+const normalizeName = (value: string): string =>
+  value
     .normalize('NFD')
     .replace(/\p{Diacritic}/gu, '')
     .trim()
     .toLowerCase();
-}
 
 export function pickUniqueCandidate(
   query: string,
   candidates: readonly DisambiguationCandidate[],
 ): DisambiguationCandidate | null {
-  const normQuery = normalizeName(query);
-  const exact = candidates.filter((c) => !c.possibly_same && normalizeName(c.title) === normQuery);
+  const norm = normalizeName(query);
+  const exact = candidates.filter((c) => !c.possibly_same && normalizeName(c.title) === norm);
   if (exact.length === 1) return exact[0]!;
-  if (candidates.length === 1 && !candidates[0]!.possibly_same) return candidates[0]!;
-  return null;
+  return candidates.length === 1 && !candidates[0]!.possibly_same ? candidates[0]! : null;
 }
 
 function kindsForPrivacyTarget(
   targetKind: OwnerRuleTargetKind | undefined,
 ): readonly CandidateKind[] | 'id_only' {
-  if (targetKind === 'person') return ['person'];
-  if (targetKind === 'conversation') return ['conversation'];
-  if (targetKind === 'item') return ['item'];
+  if (targetKind === 'person' || targetKind === 'conversation' || targetKind === 'item') {
+    return [targetKind];
+  }
   if (targetKind === 'source' || targetKind === 'account') return 'id_only';
   return targetKind ? ['folder'] : ['folder', 'conversation', 'person', 'item'];
 }
@@ -47,43 +45,6 @@ export type ResolveManageResult =
       readonly resolvedLabels: readonly string[];
     }
   | { readonly status: 'ambiguous'; readonly result: ManageResult };
-
-async function resolveTargetPair(params: {
-  readonly action: 'setup' | 'privacy' | 'people';
-  readonly bag: Record<string, unknown>;
-  readonly idKey: string;
-  readonly nameKey: string;
-  readonly kinds: readonly CandidateKind[] | 'id_only';
-  readonly targetKindLabel?: string;
-  readonly verbs: Verbs;
-  readonly scope: ReadScope;
-  readonly labels: string[];
-}): Promise<ResolveManageResult | null> {
-  const { action, bag, idKey, nameKey, kinds, targetKindLabel, verbs, scope, labels } = params;
-  const query = bag[nameKey];
-  if (typeof query !== 'string') return null;
-  if (kinds === 'id_only') {
-    throw new EngineApiError(
-      'bad_request',
-      `Specify ${targetKindLabel ?? 'this target'} by ${idKey}, not ${nameKey}.`,
-    );
-  }
-  const matches = query.trim().length > 0 ? await verbs.resolveNames(scope, query, kinds) : [];
-  const winner = pickUniqueCandidate(query, matches);
-  if (!winner) {
-    const summary =
-      matches.length === 0
-        ? `No match found for "${query}".`
-        : matches.length === 1
-          ? `Possible match found for "${query}". Confirm by id.`
-          : `Multiple matches found for "${query}". Choose one by id.`;
-    return { status: 'ambiguous', result: { action, summary, candidates: matches } };
-  }
-  labels.push(winner.title);
-  delete bag[nameKey];
-  bag[idKey] = winner.id;
-  return null;
-}
 
 export async function resolveManageTargets(
   operation: ManageOperation,
@@ -113,11 +74,9 @@ export async function resolveManageTargets(
             [
               'target_id',
               'target',
-              operation.target_kind === 'item'
-                ? ['item']
-                : operation.target_kind === 'folder'
-                  ? ['folder']
-                  : ['folder', 'item'],
+              operation.target_kind === 'item' || operation.target_kind === 'folder'
+                ? [operation.target_kind]
+                : ['folder', 'item'],
             ],
           ];
 
@@ -126,20 +85,33 @@ export async function resolveManageTargets(
       throw new EngineApiError('bad_request', `Give ${idKey} or ${nameKey}, never both.`);
     }
   }
-
+  const targetKindLabel = 'target_kind' in operation ? operation.target_kind : undefined;
   for (const [idKey, nameKey, kinds] of pairs) {
-    const ambiguous = await resolveTargetPair({
-      action: operation.action,
-      bag,
-      idKey,
-      nameKey,
-      kinds,
-      targetKindLabel: 'target_kind' in operation ? operation.target_kind : undefined,
-      verbs,
-      scope,
-      labels,
-    });
-    if (ambiguous) return ambiguous;
+    const query = bag[nameKey];
+    if (typeof query !== 'string') continue;
+    if (kinds === 'id_only') {
+      throw new EngineApiError(
+        'bad_request',
+        `Specify ${targetKindLabel ?? 'this target'} by ${idKey}, not ${nameKey}.`,
+      );
+    }
+    const matches = query.trim().length > 0 ? await verbs.resolveNames(scope, query, kinds) : [];
+    const winner = pickUniqueCandidate(query, matches);
+    if (!winner) {
+      const summary =
+        matches.length === 0
+          ? `No match found for "${query}".`
+          : matches.length === 1
+            ? `Possible match found for "${query}". Confirm by id.`
+            : `Multiple matches found for "${query}". Choose one by id.`;
+      return {
+        status: 'ambiguous',
+        result: { action: operation.action, summary, candidates: matches },
+      };
+    }
+    labels.push(winner.title);
+    delete bag[nameKey];
+    bag[idKey] = winner.id;
   }
   return {
     status: 'resolved',
@@ -153,6 +125,7 @@ export function attachResolvedLabels(
   resolvedLabels: readonly string[],
 ): ManageResult {
   const missing = resolvedLabels.filter((label) => !result.summary.includes(label));
-  if (missing.length === 0) return result;
-  return { ...result, summary: `${result.summary} (${missing.join(', ')})` };
+  return missing.length === 0
+    ? result
+    : { ...result, summary: `${result.summary} (${missing.join(', ')})` };
 }

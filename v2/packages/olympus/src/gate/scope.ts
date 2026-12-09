@@ -12,13 +12,10 @@ import {
 
 export type GateScopeLevel = typeof LEVEL_PRIVATE | typeof LEVEL_SECURE;
 
-/** Mints a metadata-only ReadScope that returns no content for any row (Amendment 30). */
-export function mintMetadataScope(callerId: string): ReadScope {
-  return createMetadataReadScope(callerId);
-}
+export const mintMetadataScope = (callerId: string): ReadScope => createMetadataReadScope(callerId);
 
 /** Single call site for `createElevatedReadScope` across the entire codebase. */
-function mintElevatedScope(
+function mintElevated(
   callerId: string,
   reason: string,
   secureUnits?: ReadonlySecureUnits,
@@ -31,9 +28,8 @@ function mintElevatedScope(
   });
 }
 
-export function mintBackgroundScope(): ReadScope {
-  return mintElevatedScope('engine:background', 'engine background queue and judge');
-}
+export const mintBackgroundScope = (): ReadScope =>
+  mintElevated('engine:background', 'engine background queue and judge');
 
 export function mintCallerScope(
   callerId: string,
@@ -41,11 +37,9 @@ export function mintCallerScope(
   reason?: string,
   secureUnits?: ReadonlySecureUnits,
 ): ReadScope {
-  if (level === LEVEL_PRIVATE) {
-    return createPrivateReadScope(callerId);
-  }
+  if (level === LEVEL_PRIVATE) return createPrivateReadScope(callerId);
   if (level === LEVEL_SECURE) {
-    return mintElevatedScope(
+    return mintElevated(
       callerId,
       reason && reason.trim().length > 0 ? reason : 'authorized secure read',
       secureUnits,

@@ -16,16 +16,15 @@ export {
   type StandingJobGrantStore,
 } from './standing-grants.ts';
 
-const BACKGROUND_SESSION_KINDS = new Set<string>(['subagent', 'acp', 'hook', 'hooks']);
-const JOB_SESSION_KINDS = new Set<string>(['cron', 'heartbeat']);
-const OWNER_INTERACTIVE_KINDS = new Set<string>(['owner_dm', 'local_mcp', 'cli']);
-const OTHER_PERSON_KINDS = new Set<string>(['group', 'channel']);
+const BACKGROUND_KINDS = new Set(['subagent', 'acp', 'hook', 'hooks']);
+const JOB_KINDS = new Set(['cron', 'heartbeat']);
+const OWNER_KINDS = new Set(['owner_dm', 'local_mcp', 'cli']);
+const OTHER_KINDS = new Set(['group', 'channel']);
 
 export type AskerKind = 'nobody' | 'background' | 'owner_job' | 'owner_turn' | 'owner_at_dashboard';
 export type AgentTrust = 'private' | 'secure';
 export type ScopeRight = 'none' | 'private' | 'secure';
 export type ApprovalDecisionRight = 'none' | 'held_channel' | 'fresh_touch';
-
 export type AskerColumn =
   | 'nobody'
   | 'background'
@@ -45,7 +44,7 @@ export interface AskerPermissions {
   readonly directSend: boolean;
 }
 
-const perm = (
+const p = (
   browse: ScopeRight,
   read: ScopeRight,
   readCapped: boolean,
@@ -56,15 +55,14 @@ const perm = (
 ): AskerPermissions =>
   Object.freeze({ browse, read, readCapped, readFollowsSetting, manage, decide, directSend });
 
-/** Single authoritative permissions table for every asker column (L12 step-back, Wall 1). */
 export const ASKER_PERMISSIONS: Readonly<Record<AskerColumn, AskerPermissions>> = Object.freeze({
-  nobody: perm('none', 'none', false, false, false, 'none', false),
-  background: perm('private', 'private', false, false, false, 'none', false),
-  owner_job_private: perm('private', 'secure', true, false, false, 'none', false),
-  owner_turn_private: perm('private', 'secure', true, true, true, 'held_channel', true),
-  owner_job_secure: perm('secure', 'secure', false, false, false, 'none', false),
-  owner_turn_secure: perm('secure', 'secure', false, false, true, 'held_channel', true),
-  owner_at_dashboard: perm('private', 'private', false, false, true, 'fresh_touch', false),
+  nobody: p('none', 'none', false, false, false, 'none', false),
+  background: p('private', 'private', false, false, false, 'none', false),
+  owner_job_private: p('private', 'secure', true, false, false, 'none', false),
+  owner_turn_private: p('private', 'secure', true, true, true, 'held_channel', true),
+  owner_job_secure: p('secure', 'secure', false, false, false, 'none', false),
+  owner_turn_secure: p('secure', 'secure', false, false, true, 'held_channel', true),
+  owner_at_dashboard: p('private', 'private', false, false, true, 'fresh_touch', false),
 });
 
 export interface Asker {
@@ -81,12 +79,9 @@ export interface Asker {
   readonly dashboardUnlocked: boolean;
 }
 
-function sanitizeScheduledJob(raw: unknown): ScheduledJobContext | null {
-  if (raw === null || typeof raw !== 'object') return null;
-  const { job_id, instructions_hash } = raw as {
-    readonly job_id?: unknown;
-    readonly instructions_hash?: unknown;
-  };
+function sanitizeJob(raw: unknown): ScheduledJobContext | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const { job_id, instructions_hash } = raw as Record<string, unknown>;
   if (
     typeof job_id !== 'string' ||
     job_id.trim().length === 0 ||
@@ -101,10 +96,10 @@ function sanitizeScheduledJob(raw: unknown): ScheduledJobContext | null {
 function sanitizeSessionKind(raw: unknown): SessionKind | null {
   if (typeof raw !== 'string') return null;
   if (
-    OWNER_INTERACTIVE_KINDS.has(raw) ||
-    JOB_SESSION_KINDS.has(raw) ||
-    BACKGROUND_SESSION_KINDS.has(raw) ||
-    OTHER_PERSON_KINDS.has(raw) ||
+    OWNER_KINDS.has(raw) ||
+    JOB_KINDS.has(raw) ||
+    BACKGROUND_KINDS.has(raw) ||
+    OTHER_KINDS.has(raw) ||
     raw === 'dashboard'
   ) {
     return (raw === 'hooks' ? 'hook' : raw) as SessionKind;
@@ -112,10 +107,7 @@ function sanitizeSessionKind(raw: unknown): SessionKind | null {
   return null;
 }
 
-/**
- * The ONE function in the gate that reads `caller.token`, `caller.turn`, and `caller.unlock` (Wall 1).
- * Builds the frozen `CallerContext` and resolves the caller's `Asker` value and permissions table entry.
- */
+/** Sole reader of `caller.token`, `caller.turn`, and `caller.unlock` (Wall 1). */
 export function whoAsks(
   caller: GateCaller,
   grants: StandingJobGrantStore,
@@ -125,9 +117,9 @@ export function whoAsks(
   const tokenRevoked = token.revoked_at !== null;
   const isDashboardSurface = token.surface === 'dashboard';
   const dashboardUnlocked = unlock.unlocked === true;
-  const turn: TurnFacts | null =
+  const turn =
     callerTurn !== null ? callerTurn : isDashboardSurface ? null : (turnFromRequest ?? null);
-  const scheduledJob = turn ? sanitizeScheduledJob(turn.scheduled_job) : null;
+  const scheduledJob = turn ? sanitizeJob(turn.scheduled_job) : null;
 
   let kind: AskerKind = 'nobody';
   let agent: AgentTrust = 'private';
@@ -149,27 +141,26 @@ export function whoAsks(
       turn.session_id.trim().length > 0
     ) {
       const rawKind = turn.session_kind as string;
-      if (OWNER_INTERACTIVE_KINDS.has(rawKind)) {
+      if (OWNER_KINDS.has(rawKind)) {
         kind = 'owner_turn';
         agent = token.is_secure_model_agent ? 'secure' : 'private';
         column = agent === 'secure' ? 'owner_turn_secure' : 'owner_turn_private';
-      } else if (JOB_SESSION_KINDS.has(rawKind)) {
+      } else if (JOB_KINDS.has(rawKind)) {
         if (token.is_secure_model_agent) {
           kind = 'owner_job';
           agent = 'secure';
           column = 'owner_job_secure';
         } else if (
-          scheduledJob !== null &&
+          scheduledJob &&
           grants.isGranted(scheduledJob.job_id, scheduledJob.instructions_hash)
         ) {
           kind = 'owner_job';
-          agent = 'private';
           column = 'owner_job_private';
         } else {
           kind = 'background';
           column = 'background';
         }
-      } else if (BACKGROUND_SESSION_KINDS.has(rawKind)) {
+      } else if (BACKGROUND_KINDS.has(rawKind)) {
         kind = 'background';
         column = 'background';
       }
@@ -224,22 +215,42 @@ export function whoAsks(
   });
 }
 
-/** Enforces the approval-decision row of `ASKER_PERMISSIONS` without re-reading raw caller fields. */
-export function assertCanDecideApproval(asker: Asker, channel: ApprovalDecisionChannel): void {
+/** Single positive owner check for `CallerContext` callers (e.g. `OwnerRuleWriter.apply`). */
+export function isOwnerContext(caller: CallerContext): boolean {
+  return (
+    caller.sender_is_owner &&
+    (OWNER_KINDS.has(caller.session_kind) || caller.session_kind === 'dashboard')
+  );
+}
+
+/** Single positive owner-door check for state-mutating Gate methods (`decideApproval`, `acknowledgeDelivery`). */
+export function assertOwnerDoor(
+  asker: Asker,
+  door: 'direct_send' | 'decide_approval',
+  channel?: ApprovalDecisionChannel,
+): void {
   if (asker.tokenRevoked) {
     throw new EngineApiError('unauthorized', 'Bearer token has been revoked.');
   }
-  if (!asker.approvalChannels.includes(channel)) {
+  if (door === 'direct_send') {
+    if (!asker.permissions.directSend) {
+      throw new EngineApiError(
+        'forbidden',
+        'Only a host-vouched owner turn may acknowledge delivery.',
+      );
+    }
+    return;
+  }
+  if (!channel || !asker.approvalChannels.includes(channel)) {
     throw new EngineApiError('forbidden', 'Token is not authorized for this approval channel.');
   }
   if (channel === 'dashboard_touch') {
     if (asker.permissions.decide !== 'fresh_touch') {
-      if (asker.isDashboardSurface && !asker.dashboardUnlocked) {
-        throw new EngineApiError('unlock_required', 'Dashboard unlock is required to approve.');
-      }
       throw new EngineApiError(
-        'forbidden',
-        'Only an unlocked dashboard session may decide approvals via dashboard_touch.',
+        asker.isDashboardSurface && !asker.dashboardUnlocked ? 'unlock_required' : 'forbidden',
+        asker.isDashboardSurface && !asker.dashboardUnlocked
+          ? 'Dashboard unlock is required to approve.'
+          : 'Only an unlocked dashboard session may decide approvals via dashboard_touch.',
       );
     }
     if (!asker.freshTouch) {
@@ -254,3 +265,6 @@ export function assertCanDecideApproval(asker: Asker, channel: ApprovalDecisionC
     throw new EngineApiError('forbidden', 'Only a host-vouched owner turn may decide approvals.');
   }
 }
+
+export const assertCanDecideApproval = (asker: Asker, channel: ApprovalDecisionChannel): void =>
+  assertOwnerDoor(asker, 'decide_approval', channel);

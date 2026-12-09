@@ -1,14 +1,17 @@
 // Single gate decision function shared by read, answer, manage, and checkApproval (A13, A24, Walls 1-2).
 
-import {
-  type AnswerInput,
-  type ApprovalPromptRef,
-  type CallerContext,
-  type Limits,
-  type ReadInput,
-  type SecureUnitRef,
-  type VerbOutcome,
-  type Verbs,
+import type {
+  AnswerInput,
+  ApprovalPromptRef,
+  CallerContext,
+  Limits,
+  ReadInput,
+  ReadResult,
+  ReadScope,
+  SecureUnitRef,
+  VerbCallOptions,
+  VerbOutcome,
+  Verbs,
 } from '@olympus/memory-core';
 import {
   EngineApiError,
@@ -27,9 +30,18 @@ import {
 import type { TurnCapTracker } from './caps.ts';
 import { attachResolvedLabels, resolveManageTargets } from './manage-names.ts';
 import { resolveImportArchivePath, resolveRequiredTapFromTable } from './ops.ts';
-import { invokeVerbsRead } from './read-helpers.ts';
 import { mintMetadataScope } from './scope.ts';
 import type { Asker } from './turn.ts';
+
+/** Sole call site for `verbs.read` inside `gate/` (L12 step-back structural invariant). */
+export function invokeVerbsRead(
+  verbs: Verbs,
+  scope: ReadScope,
+  input: ReadInput,
+  options?: VerbCallOptions,
+): Promise<VerbOutcome<ReadResult>> {
+  return verbs.read(scope, input, options);
+}
 
 export type DecisionRequest =
   | { readonly verb: 'read'; readonly input: ReadInput }
@@ -37,16 +49,10 @@ export type DecisionRequest =
   | { readonly verb: 'manage'; readonly operation: ManageOperation; readonly callId?: string };
 
 export type GateDecision =
-  | { readonly kind: 'other_person' }
-  | { readonly kind: 'refused' }
+  | { readonly kind: 'other_person' | 'refused' | 'no_tap_needed' }
   | { readonly kind: 'refuse_direct_send'; readonly reason: string }
-  | { readonly kind: 'no_tap_needed' }
   | { readonly kind: 'flow_private'; readonly asker: Asker }
-  | {
-      readonly kind: 'refuse_cap';
-      readonly asker: Asker;
-      readonly reason: string;
-    }
+  | { readonly kind: 'refuse_cap'; readonly asker: Asker; readonly reason: string }
   | {
       readonly kind: 'needs_approval';
       readonly asker: Asker;
@@ -66,9 +72,8 @@ export type GateDecision =
   | { readonly kind: 'ambiguous'; readonly result: ManageResult }
   | { readonly kind: 'settled'; readonly outcome: VerbOutcome<ManageResult> };
 
-export function callerIdLabel(context: CallerContext): string {
-  return `${context.surface}:${context.surface_token_id}:${context.session_id}`;
-}
+export const callerIdLabel = (c: CallerContext): string =>
+  `${c.surface}:${c.surface_token_id}:${c.session_id}`;
 
 export interface GateDecisionDeps {
   readonly verbs: Verbs;
@@ -86,15 +91,12 @@ export interface GateDecisionEngine {
   maybeCreateJobGrant(asker: Asker, omittedSecureCount: number): ApprovalPromptRef | undefined;
 }
 
-function summarizeUnits(
-  probeUnits: readonly SecureUnitRef[],
-  allowedUnits: ReadonlySet<string>,
-): string {
-  const titles = probeUnits
-    .filter((entry) => allowedUnits.has(entry.unit))
+function summarizeUnits(probe: readonly SecureUnitRef[], allowed: ReadonlySet<string>): string {
+  const titles = probe
+    .filter((entry) => allowed.has(entry.unit))
     .map((entry) => entry.title)
     .filter((title): title is string => title !== null && title.length > 0);
-  return titles.length > 0 ? titles.join(', ') : `${allowedUnits.size} Secure item(s)`;
+  return titles.length > 0 ? titles.join(', ') : `${allowed.size} Secure item(s)`;
 }
 
 export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEngine {
@@ -137,24 +139,20 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
 
     const requiresApprovalMode = needsInteractiveApproval(asker);
     const now = nowMs();
-
-    // Step 1: metadata-only probe under a metadata scope (Amendments 24 & 30, Wall 2).
     const probeOutcome = await invokeVerbsRead(
       verbs,
       mintMetadataScope(callerIdLabel(context)),
       input,
-      { probe: true },
+      {
+        probe: true,
+      },
     );
-    if (probeOutcome.status !== 'done') {
-      return mode === 'check' ? { kind: 'no_tap_needed' } : { kind: 'flow_private', asker };
-    }
-    const probeUnits = probeOutcome.secure_units ?? [];
+    const probeUnits = probeOutcome.status === 'done' ? (probeOutcome.secure_units ?? []) : [];
     if (probeUnits.length === 0) {
       return mode === 'check' ? { kind: 'no_tap_needed' } : { kind: 'flow_private', asker };
     }
     const units = probeUnits.map((entry) => entry.unit);
 
-    // Step 2: compute the grant from probe order, turn cap, and (in Ask-me / CLI) named approval card.
     if (!requiresApprovalMode) {
       if (mode === 'check') return { kind: 'no_tap_needed' };
       const reserved = caps.reserveReadUnits(context, units, now);
@@ -175,14 +173,13 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
     const callerKey = callerBindingKey(context);
     const requestHash = hashGateRequest('read', input);
     const preview = caps.inspectReadUnits(context, units, now);
-    const buildPending = (): GateDecision => {
-      const label = summarizeUnits(probeUnits, preview.allowedUnits);
+    const holdPending = (): GateDecision => {
       const pending = approvals.getOrCreatePending({
         callerKey,
         callerLabel: asker.callerLabel,
         requestHash,
         kind: 'send_secure',
-        summary: `Send Secure content (${label}) to private model`,
+        summary: `Send Secure content (${summarizeUnits(probeUnits, preview.allowedUnits)}) to private model`,
         metadata: { item_count: preview.allowedUnits.size },
         units: Array.from(preview.allowedUnits),
         nowMs: now,
@@ -191,24 +188,19 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
     };
 
     if (mode === 'check') {
-      if (approvals.findApprovedUnconsumed(callerKey, requestHash, now)) {
+      if (approvals.findApprovedUnconsumed(callerKey, requestHash, now))
         return { kind: 'no_tap_needed' };
-      }
-      return preview.allowedUnits.size === 0 ? { kind: 'refused' } : buildPending();
+      return preview.allowedUnits.size === 0 ? { kind: 'refused' } : holdPending();
     }
-
     if (preview.allowedUnits.size === 0) {
       return { kind: 'refuse_cap', asker, reason: FOURTH_ITEM_REFUSAL };
     }
     const claimed = approvals.claimApproved(callerKey, requestHash, now);
-    if (!claimed) return buildPending();
+    if (!claimed) return holdPending();
 
-    // Release only the Secure units named on the approved card that fit under the turn cap.
     const namedSet = new Set(approvedUnitsOf(claimed) ?? []);
     const candidateUnits = units.filter((unit) => namedSet.has(unit));
-    if (candidateUnits.length === 0) {
-      return { kind: 'flow_private', asker };
-    }
+    if (candidateUnits.length === 0) return { kind: 'flow_private', asker };
     const reserved = caps.reserveReadUnits(context, candidateUnits, now);
     if (reserved.allowedUnits.size === 0) {
       return { kind: 'refuse_cap', asker, reason: FOURTH_ITEM_REFUSAL };
@@ -241,9 +233,7 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
         verbs,
         mintMetadataScope(callerIdLabel(context)),
       );
-      if (resolved.status === 'ambiguous') {
-        return { kind: 'ambiguous', result: resolved.result };
-      }
+      if (resolved.status === 'ambiguous') return { kind: 'ambiguous', result: resolved.result };
       operation = resolved.operation;
       if (operation.action === 'setup' && operation.op === 'import_archive') {
         operation = {
@@ -260,7 +250,6 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
     const now = nowMs();
     const callerKey = callerBindingKey(context);
     const requestHash = hashGateRequest('manage', operation);
-    const freshTouch = asker.freshTouch;
     const tableTap = resolveRequiredTapFromTable(operation, deps.limits);
 
     const holdTap = (req: {
@@ -299,7 +288,7 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
     };
 
     if (mode === 'check') {
-      if (freshTouch || approvals.findApprovedUnconsumed(callerKey, requestHash, now) !== null) {
+      if (asker.freshTouch || approvals.findApprovedUnconsumed(callerKey, requestHash, now)) {
         return { kind: 'no_tap_needed' };
       }
       if (tableTap) return holdTap(tableTap);
@@ -307,8 +296,8 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
       return checkRes.status === 'needs_tap' ? holdTap(checkRes) : { kind: 'no_tap_needed' };
     }
 
-    const claimed = freshTouch ? null : approvals.claimApproved(callerKey, requestHash, now);
-    const tapGiven = freshTouch || claimed !== null;
+    const tapGiven =
+      asker.freshTouch || approvals.claimApproved(callerKey, requestHash, now) !== null;
     if (tableTap && !tapGiven) return holdTap(tableTap);
     const tap: TapProof = tapGiven ? 'given' : 'none';
     const execRes = await executor.execute(operation, context, tap, callId);
@@ -354,7 +343,6 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
       }
       return decideManage(asker, request.operation, mode, request.callId);
     },
-
     maybeCreateJobGrant(asker, omittedSecureCount) {
       const { context } = asker;
       const job = context.scheduled_job;
