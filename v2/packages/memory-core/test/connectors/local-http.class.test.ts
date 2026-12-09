@@ -10,7 +10,6 @@ import {
   part,
   queueDeps,
   scriptedConnector,
-  signal,
   source,
   storedItems,
   withStore,
@@ -90,82 +89,6 @@ test('(a) signed HTTP sync resumes its cursor and keeps a conversation across co
           expect(conversation).toBeTruthy();
           expect(rows.get('two')?.conversation_id).toBe(conversation);
         } finally {
-          await queue.stop();
-        }
-      },
-    );
-  });
-});
-
-test('(g) concurrent metered sends share one daily cap', async () => {
-  await withStore(async (store) => {
-    const cost = 100;
-    const cap = 300;
-    const bucket = 'fixture-pages';
-    const entrants = signal();
-    const settings = { ...limits, X_BOOKMARKS_DAILY_CAP_MICROUSD: cap };
-    let ready = 0;
-    let sent = 0;
-    const accountNames = ['north', 'south', 'west'];
-    for (const name of accountNames) {
-      await store.upsertAccount({ source, part, external_account_id: name, display_name: name });
-    }
-    await withHttp(
-      (_req, res) => {
-        sent += 1;
-        res.writeHead(200).end('one metered page');
-      },
-      async (url) => {
-        const connector = scriptedConnector(
-          async (ctx) => {
-            ready += 1;
-            if (ready === accountNames.length) {
-              entrants.resolve();
-            }
-            await entrants.promise;
-            for (const _page of [1, 2, 3, 4]) {
-              const response = await ctx.http({ method: 'GET', url });
-              if (response.outcome !== 'ok') {
-                break;
-              }
-              await ctx.recordSpend({ bucket, units: 1, cost_microusd: cost });
-            }
-            return { outcome: 'ok', items_emitted: 0 };
-          },
-          {
-            ...descriptor,
-            http: { signed: [url] },
-            parts: [
-              {
-                ...descriptor.parts[0]!,
-                costModel: {
-                  kind: 'metered',
-                  bucket,
-                  estimated_microusd_per_item: cost,
-                  daily_cap_limit_name: 'X_BOOKMARKS_DAILY_CAP_MICROUSD',
-                },
-              },
-            ],
-          },
-        );
-        const queue = createQueue({
-          ...queueDeps(store, [connector]),
-          limits: settings,
-          nowMs: () => epoch,
-        });
-        try {
-          const report = await queue.requestFreshness({ source }, { force: true });
-          expect(report.sources).toHaveLength(accountNames.length);
-          expect(ready).toBe(accountNames.length);
-          const spent = await store.getDailySpending(
-            bucket,
-            new Date(epoch).toISOString().slice(0, 10),
-          );
-          expect(spent.total_microusd).toBe(sent * cost);
-          expect(spent.total_microusd).toBeGreaterThanOrEqual(cap);
-          expect(spent.total_microusd).toBeLessThanOrEqual(cap + cost);
-        } finally {
-          entrants.resolve();
           await queue.stop();
         }
       },

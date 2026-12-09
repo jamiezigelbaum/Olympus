@@ -88,11 +88,18 @@ test('each metered request spends or releases its reservation before the next re
         const connector = scriptedConnector(
           async (ctx) => {
             for (const path of ['/paid-first', '/unused', '/refused', '/paid-last']) {
-              const reply = await ctx.http({ method: 'GET', url: origin + path });
+              const reply = await ctx.http({
+                method: 'GET',
+                url: origin + path,
+                spend:
+                  path === '/unused'
+                    ? { max_cost_microusd: 0 }
+                    : {
+                        max_cost_microusd: cost,
+                        billed: () => ({ units: 1, cost_microusd: cost }),
+                      },
+              });
               outcomes.push(reply.outcome);
-              if (reply.outcome === 'ok' && path.startsWith('/paid-')) {
-                await ctx.recordSpend({ bucket, units: 1, cost_microusd: cost });
-              }
               spendAfterRequest.push((await store.getDailySpending(bucket, day)).total_microusd);
             }
             return { outcome: 'ok', items_emitted: 0 };
@@ -106,7 +113,6 @@ test('each metered request spends or releases its reservation before the next re
                 costModel: {
                   kind: 'metered',
                   bucket,
-                  estimated_microusd_per_item: cost,
                   daily_cap_limit_name: 'X_BOOKMARKS_DAILY_CAP_MICROUSD',
                 },
               },

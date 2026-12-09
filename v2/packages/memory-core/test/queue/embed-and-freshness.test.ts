@@ -108,7 +108,6 @@ describe('L11 queue embed stretches and freshness', () => {
             costModel: {
               kind: 'metered' as const,
               bucket: 'fixture.metered',
-              estimated_microusd_per_item: 1_000,
               daily_cap_limit_name: 'X_BOOKMARKS_DAILY_CAP_MICROUSD' as const,
             },
           },
