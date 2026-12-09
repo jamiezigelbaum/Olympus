@@ -340,20 +340,31 @@ test('must-hold: a rule raise commits the rule items and receipt together', asyn
 
 test('must-hold: a folder raise returns the committed count and receipt without an item list', async () => {
   await withPrivacy(async (f) => {
-    const folderId = await folder(f, 'Garden plans');
-    const membership = { folder_ids: [folderId] };
-    const excluded = await seedItem(f, 'Public schedule', membership, LEVEL_PRIVATE);
-    const raised = await seedItem(f, 'Committee minutes', membership, LEVEL_PRIVATE);
-    completed(await f.manage(setItem(excluded.item_id, LEVEL_PRIVATE), 'given'));
+    const replies = [];
+    for (const narrowerRule of [false, true]) {
+      const folderId = await folder(f, narrowerRule ? 'Garden plans' : 'Garden minutes');
+      const membership = { folder_ids: [folderId] };
+      const schedule = await seedItem(f, `Schedule ${folderId}`, membership, LEVEL_PRIVATE);
+      const minutes = await seedItem(f, `Minutes ${folderId}`, membership, LEVEL_PRIVATE);
+      if (narrowerRule) {
+        completed(await f.manage(setItem(schedule.item_id, LEVEL_PRIVATE), 'given'));
+      }
 
-    const reply = await f.manage(setRule('folder', folderId, LEVEL_SECURE));
-    const outcome = privacyOutcome(reply);
-    expect(outcome.detail?.affected_item_count).toBe(1);
-    expect(outcome.change_id).toBeTruthy();
-    expect(outcome.change_id).toBe(f.appliedChangeIds.at(-1));
-    expect((await itemRow(f, excluded.item_id))?.tier).toBe(LEVEL_PRIVATE);
-    expect((await itemRow(f, raised.item_id))?.tier).toBe(LEVEL_SECURE);
-    expect(outcome.detail?.affected_items).toBeUndefined();
+      const reply = await f.manage(setRule('folder', folderId, LEVEL_SECURE));
+      const outcome = privacyOutcome(reply);
+      const id = changeId(reply);
+      expect(outcome.detail?.affected_item_count).toBe(narrowerRule ? 1 : 2);
+      expect(f.appliedChangeIds.at(-1)).toBe(id);
+      expect(await f.reader.getChange(id)).toBeTruthy();
+      expect((await itemRow(f, schedule.item_id))?.tier).toBe(
+        narrowerRule ? LEVEL_PRIVATE : LEVEL_SECURE,
+      );
+      expect((await itemRow(f, minutes.item_id))?.tier).toBe(LEVEL_SECURE);
+      replies.push(outcome);
+    }
+    for (const reply of replies) {
+      expect(reply.detail?.affected_items).toBeUndefined();
+    }
   });
 });
 
