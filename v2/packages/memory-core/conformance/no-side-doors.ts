@@ -18,6 +18,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   recordJudgeVerdict: true,
   recordExtractResult: true,
   importSettledItem: true,
+  inspectImportedItems: true,
   replaceChunks: true,
   rescreenItem: true,
   // Scoped reads

@@ -34,6 +34,8 @@ import type {
   ApplyOwnerRuleChangeResult,
   IdentityKey,
   ImportSettledItemInput,
+  ImportedItemInspection,
+  ImportedItemKey,
   ItemAttachmentInfo,
   JoinPeopleResult,
   NextPendingWorkOptions,
@@ -225,6 +227,17 @@ export interface Store {
   recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
   /** Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance). */
   importSettledItem(input: ImportSettledItemInput): Promise<UpsertItemResult>;
+  /**
+   * Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance), as `importSettledItem`
+   * (L0 Amendment 47 part 2). The mover checks what it wrote without reading it.
+   * One entry for each key, in the order given: `null` when the store holds no row for the key,
+   * otherwise what the row holds. It answers for every level and status, Secret and removed
+   * included, and returns no string except ids. More keys than `STORE_PAGE_ROWS` are refused
+   * (`RangeError`) before anything is read.
+   */
+  inspectImportedItems(
+    keys: readonly ImportedItemKey[],
+  ): Promise<readonly (ImportedItemInspection | null)[]>;
   replaceChunks(input: ReplaceChunksInput): Promise<ReplaceChunksResult>;
   /**
    * Re-runs the Store's in-transaction secret screen on an existing item's stored title, body, and metadata.
