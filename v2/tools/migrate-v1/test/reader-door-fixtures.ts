@@ -158,6 +158,7 @@ export function makePaths(dir: string) {
 export const doorDeps = ({ root, workDir, v2DataDir }: ReturnType<typeof makePaths>) => ({
   limits: { ...DEFAULT_LIMITS, PUSH_BATCH_MAX_ITEMS: 1 },
   v1Roots: [root],
+  ownerConfigDir: null,
   workDir,
   v2DataDir,
 });
@@ -182,4 +183,13 @@ export function yieldedItem(
     if (item && settlement) return { item, settlement, envelope };
   }
   return fail(`No item ${id} in account ${account}`);
+}
+
+export function refusal(run: () => unknown): string {
+  try {
+    run();
+    return '';
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }

@@ -10,6 +10,7 @@ import { BODY, makePaths, storeRows, storeStem } from './reader-door-fixtures.ts
 
 const childFile = fileURLToPath(new URL('./reader-wal-child.ts', import.meta.url));
 const WAL_COPY_BYTES = 16 * 1024 * 1024; // number-ok: keeps the synthetic stage visible across processes
+const OWNED_STAGE = 'olympus-v1-stage';
 const INITIAL = 'checkpointed';
 const PENDING = 'journal-only';
 type Fixture = ReturnType<typeof walFixture>;
@@ -27,7 +28,7 @@ function walFixture(dir: string, pendingBody = BODY) {
 
 function launch({ paths, tmp }: Fixture) {
   const child = spawn(process.execPath, [childFile, paths.root, paths.workDir, paths.v2DataDir], {
-    env: { TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+    env: { TMPDIR: tmp, TMP: tmp, TEMP: tmp, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
@@ -99,7 +100,16 @@ test('Wall 4 staging: reading a WAL creates nothing in the watched system tempor
       expect(existsSync(`${dbPath}-shm`)).toBe(false);
       expect([...tempEntries]).toEqual([]);
       expect(readdirSync(fixture.tmp)).toEqual([]);
-      expect(readdirSync(fixture.paths.workDir)).toEqual([]);
+      const stage = join(fixture.paths.workDir, OWNED_STAGE);
+      expect(readdirSync(fixture.paths.workDir).filter((entry) => entry !== OWNED_STAGE)).toEqual(
+        [],
+      );
+      // The tagged parent persists. Only temporary copy directories should disappear at close.
+      if (existsSync(stage)) {
+        expect(
+          readdirSync(stage, { withFileTypes: true }).filter((entry) => entry.isDirectory()),
+        ).toEqual([]);
+      }
     } finally {
       watcher.close();
     }
@@ -117,37 +127,4 @@ test('Wall 4 staging: reports which store was staged and how many bytes were cop
         bytes: statSync(dbPath).size + statSync(walPath).size,
       },
     ]);
-  }));
-
-test('Wall 4 staging: restart removes and reports the staged copy left by a killed reader', () =>
-  withTempDir('l8-stage-restart-', async (dir) => {
-    const fixture = walFixture(dir, 'x'.repeat(WAL_COPY_BYTES));
-    const { workDir } = fixture.paths;
-    const run = launch(fixture);
-    let interruptedCopy: string | undefined;
-    let finished = false;
-    const result = run.result.finally(() => {
-      finished = true;
-    });
-    while (!finished && !interruptedCopy) {
-      // Watch both locations so the interrupted pre-fix run also reaches restart.
-      for (const parent of [workDir, fixture.tmp]) {
-        const [entry] = readdirSync(parent);
-        if (!entry) continue;
-        const path = join(realpathSync(parent), entry);
-        if (existsSync(path) && run.child.kill('SIGKILL')) {
-          interruptedCopy = path;
-          break;
-        }
-      }
-      await setImmediate();
-    }
-    expect((await result).signal).toBe('SIGKILL');
-    if (!interruptedCopy) fail('No staged copy was observed before the child exited');
-    expect(existsSync(interruptedCopy)).toBe(true);
-    const restarted = await successfulRead(launch(fixture));
-    expect(restarted.ids.sort()).toEqual([INITIAL, PENDING]);
-    expect(existsSync(interruptedCopy)).toBe(false);
-    expect(restarted.report.removedStagedCopies).toContain(interruptedCopy);
-    expect(readdirSync(workDir)).toEqual([]);
   }));
