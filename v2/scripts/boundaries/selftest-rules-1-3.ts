@@ -239,4 +239,29 @@ export const RULES_1_3_MUST_CATCH: readonly MustCatchCase[] = [
       return { rootDir: dir };
     },
   },
+  {
+    rule: 3,
+    label: 'SQLite read in a proving-ground/archive/ test other than generate.test.ts caught (A50)',
+    minCount: 2,
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'proving-ground/archive/other.test.ts',
+        "import { Database } from 'bun:sqlite';\nexport const db = Database;\nexport const q = 'SELECT id FROM items';\n",
+      );
+      return { rootDir: dir };
+    },
+  },
+  {
+    rule: 3,
+    label: 'write in proving-ground/archive/generate.test.ts still caught (A50)',
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'proving-ground/archive/generate.test.ts',
+        "export const q = 'INSERT INTO items (id) VALUES (1)';\n",
+      );
+      return { rootDir: dir };
+    },
+  },
 ];
