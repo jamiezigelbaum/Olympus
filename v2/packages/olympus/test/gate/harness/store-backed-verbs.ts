@@ -97,6 +97,9 @@ export function createLocalFallbackVerbs(deps: VerbsDeps): Verbs {
 
     async read(scope, input, options) {
       assertMintedReadScope(scope);
+      if (options?.probe && !scope.metadataOnly) {
+        throw new Error('read probe requires a metadata-only ReadScope');
+      }
       let rows: readonly ScopedItem[] = [];
       if (input.item_ids && input.item_ids.length > 0) {
         rows = await store.getItems(scope, input.item_ids);
@@ -122,7 +125,7 @@ export function createLocalFallbackVerbs(deps: VerbsDeps): Verbs {
         const secureUnits: SecureUnitRef[] = [];
         let omittedSecure = 0;
         for (const row of rows) {
-          if (!row.content_withheld && row.tier <= LEVEL_PRIVATE) continue;
+          if (row.tier <= LEVEL_PRIVATE) continue;
           omittedSecure += 1;
           const unit = secureUnitKey({ id: row.id, conversation_id: row.conversation_id });
           if (seen.has(unit)) continue;

@@ -29,7 +29,12 @@ export {
   type OwnerTapOpSpec,
 } from './ops.ts';
 export { createOwnerRuleEngine, type OwnerRuleEngine } from './rules.ts';
-export { mintBackgroundScope, mintCallerScope, type GateScopeLevel } from './scope.ts';
+export {
+  mintBackgroundScope,
+  mintCallerScope,
+  mintMetadataScope,
+  type GateScopeLevel,
+} from './scope.ts';
 export {
   ASKER_PERMISSIONS,
   assertCanDecideApproval,

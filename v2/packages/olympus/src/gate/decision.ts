@@ -1,7 +1,6 @@
 // Single gate decision function shared by read, answer, manage, and checkApproval (A13, A24, Walls 1-2).
 
 import {
-  LEVEL_PRIVATE,
   type AnswerInput,
   type ApprovalPromptRef,
   type CallerContext,
@@ -29,7 +28,7 @@ import type { TurnCapTracker } from './caps.ts';
 import { attachResolvedLabels, resolveManageTargets } from './manage-names.ts';
 import { resolveImportArchivePath, resolveRequiredTapFromTable } from './ops.ts';
 import { invokeVerbsRead } from './read-helpers.ts';
-import { mintCallerScope } from './scope.ts';
+import { mintMetadataScope } from './scope.ts';
 import type { Asker } from './turn.ts';
 
 export type DecisionRequest =
@@ -139,10 +138,10 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
     const requiresApprovalMode = needsInteractiveApproval(asker);
     const now = nowMs();
 
-    // Step 1: metadata-only probe at Private scope (Amendment 24, Wall 2).
+    // Step 1: metadata-only probe under a metadata scope (Amendments 24 & 30, Wall 2).
     const probeOutcome = await invokeVerbsRead(
       verbs,
-      mintCallerScope(callerIdLabel(context), LEVEL_PRIVATE),
+      mintMetadataScope(callerIdLabel(context)),
       input,
       { probe: true },
     );
@@ -240,7 +239,7 @@ export function createGateDecisionEngine(deps: GateDecisionDeps): GateDecisionEn
       resolved = await resolveManageTargets(
         rawOp,
         verbs,
-        mintCallerScope(callerIdLabel(context), LEVEL_PRIVATE),
+        mintMetadataScope(callerIdLabel(context)),
       );
       if (resolved.status === 'ambiguous') {
         return { kind: 'ambiguous', result: resolved.result };
