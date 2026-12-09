@@ -1,14 +1,19 @@
 import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { expect, test } from '../../../../testkit.ts';
 import { accountHelperFolder, accountOriginalPath } from '../../src/account-files.ts';
 import { createConnectorContext } from '../../src/connectors/context.ts';
 import { createBuiltinHelperTable } from '../../src/connectors/helpers.ts';
 import { createConnectorRegistry } from '../../src/connectors/registry.ts';
+import type { Extractor } from '../../src/contracts/extractor.ts';
+import { OwnedDirError, openOwnedDir } from '../../src/owned-dir.ts';
 import { createQueue } from '../../src/queue/index.ts';
+import { withHttp } from '../connectors/local-http-fixture.ts';
 import {
   addAccount,
   descriptor,
+  elevatedScope,
+  epoch,
   item,
   limits,
   queueDeps,
@@ -215,7 +220,7 @@ test('10(c): crash between commit and original move is repaired by re-emitting t
   });
 });
 
-test('10: built-in helper table defines bridge actions and registry refuses unknown helper or bad handover', () => {
+test('10: built-in helper table defines bridge actions and createQueue refuses empty/unknown helper or bad handover', async () => {
   const table = createBuiltinHelperTable('/opt/olympus/bin');
   const bridge = table['whatsapp-bridge'];
   expect(bridge).toBeDefined();
@@ -227,22 +232,133 @@ test('10: built-in helper table defines bridge actions and registry refuses unkn
     envFromConfig: { capture_scope: 'OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS' },
   });
 
-  expect(() =>
-    createConnectorRegistry([{ ...descriptor, local: { helper: 'unlisted', handover: 'spool' } }], {
-      helpers: table,
-    }),
-  ).toThrow(/unknown helper/);
+  await withStore(async (store) => {
+    const make = (local: { readonly helper: string; readonly handover: string }, helpers = table) =>
+      createQueue({
+        ...queueDeps(store),
+        connectorRegistry: createConnectorRegistry([{ ...descriptor, local }]),
+        helpers,
+      });
 
-  expect(() =>
-    createConnectorRegistry(
-      [{ ...descriptor, local: { helper: 'whatsapp-bridge', handover: '../escape' } }],
-      { helpers: table },
-    ),
-  ).toThrow(/invalid local\.handover/);
+    expect(() => make({ helper: '', handover: 'spool' })).toThrow(/empty local\.helper/);
+    expect(() => make({ helper: '   ', handover: 'spool' })).toThrow(/empty local\.helper/);
+    expect(() => make({ helper: 'unlisted', handover: 'spool' })).toThrow(/unknown helper/);
+    expect(() => make({ helper: 'toString', handover: 'spool' })).toThrow(/unknown helper/);
+    expect(() =>
+      createQueue({
+        ...queueDeps(store),
+        connectorRegistry: createConnectorRegistry([
+          { ...descriptor, local: { helper: 'whatsapp-bridge', handover: 'spool' } },
+        ]),
+      }),
+    ).toThrow(/unknown helper/);
+    expect(() => make({ helper: 'whatsapp-bridge', handover: '../escape' })).toThrow(
+      /invalid local\.handover/,
+    );
+    expect(() => make({ helper: 'whatsapp-bridge', handover: '' })).toThrow(
+      /invalid local\.handover/,
+    );
+    expect(() => make({ helper: 'whatsapp-bridge', handover: '/abs' })).toThrow(
+      /invalid local\.handover/,
+    );
 
-  const valid = createConnectorRegistry(
-    [{ ...descriptor, local: { helper: 'whatsapp-bridge', handover: 'spool' } }],
-    { helpers: table },
-  );
-  expect(valid.find(source)?.local?.helper).toBe('whatsapp-bridge');
+    const queue = make({ helper: 'whatsapp-bridge', handover: 'spool' });
+    await queue.stop();
+  });
+});
+
+test('10(d)/A27: extract-work is an owned dir that sweeps tagged leaves on start, cleans per-item leaves, and refuses strangers', async () => {
+  await withStore(async (store, dataDir) => {
+    const owned = openOwnedDir({
+      parent: dataDir,
+      name: 'extract-work',
+      owner: '@olympus/memory-core/queue',
+    });
+    const leftover = owned.makeLeaf('item');
+    const nested = join(leftover, 'nested');
+    await mkdir(nested);
+    await writeFile(join(leftover, 'original.bin'), 'leftover remote bytes');
+    await writeFile(join(nested, 'extra.tmp'), 'leftover nested bytes');
+    const unrelated = join(dataDir, 'unrelated.txt');
+    await writeFile(unrelated, 'keep');
+
+    const account = await addAccount(store);
+    await withHttp(
+      (_req, res) => {
+        res.writeHead(200).end('remote owned-dir payload');
+      },
+      async (origin) => {
+        const saved = await store.upsertItem({
+          ...item('remote-owned'),
+          source,
+          account_id: account.id,
+          media_kind: 'document',
+          body_text: null,
+          extract_status: 'pending',
+          original: { kind: 'remote', url: `${origin}/doc`, mime_type: 'text/plain' },
+        });
+        let seenLeaf: string | undefined;
+        let seenLeafMode = 0;
+        let seenTag = '';
+        const ext: Extractor = {
+          name: 'fixture-owned-ext',
+          supportedMimeTypes: ['text/plain'],
+          supports: (m) => m === 'text/plain',
+          async extract(req) {
+            seenLeaf = dirname(req.file_path);
+            seenLeafMode = (await lstat(seenLeaf)).mode & 0o777;
+            seenTag = await readFile(join(seenLeaf, 'CACHEDIR.TAG'), 'utf8');
+            const text = await readFile(req.file_path, 'utf8');
+            return { status: 'ready', text, partial: false };
+          },
+        };
+        const connector = scriptedConnector(async () => ({ outcome: 'ok', items_emitted: 0 }), {
+          ...descriptor,
+          http: { signed: [origin] },
+        });
+        const queue = createQueue({
+          ...queueDeps(store, [connector]),
+          dataDir,
+          nowMs: () => epoch,
+          extractors: [ext],
+        });
+        try {
+          await queue.start();
+          await expect(lstat(leftover)).rejects.toThrow('ENOENT');
+          expect(await readFile(unrelated, 'utf8')).toBe('keep');
+          await until(
+            async () =>
+              (await store.getItem(elevatedScope, saved.item_id))?.extract_status === 'ready',
+            'remote owned-dir extract to complete',
+          );
+          await until(
+            async () => (await queue.status()).stages.extract.in_flight === 0,
+            'remote owned-dir extract to settle',
+          );
+          expect(seenLeaf).toBeDefined();
+          expect(seenLeafMode).toBe(0o700);
+          expect(seenTag).toContain('@olympus/memory-core/queue');
+          await expect(lstat(seenLeaf!)).rejects.toThrow('ENOENT');
+          expect(owned.leaves()).toEqual([]);
+        } finally {
+          await queue.stop();
+        }
+      },
+    );
+
+    const stranger = join(owned.path, 'stranger.txt');
+    await writeFile(stranger, 'must not delete');
+    const reopened = createQueue({ ...queueDeps(store), dataDir });
+    let thrown: unknown;
+    try {
+      await reopened.start();
+    } catch (err) {
+      thrown = err;
+    } finally {
+      await reopened.stop();
+    }
+    expect(thrown instanceof OwnedDirError).toBe(true);
+    expect((thrown as OwnedDirError).code).toBe('owned_dir_stranger');
+    expect(await readFile(stranger, 'utf8')).toBe('must not delete');
+  });
 });

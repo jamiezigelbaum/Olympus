@@ -7,6 +7,7 @@ import {
   type HelperTable,
 } from '../connectors/helpers.ts';
 import { createSpendGuard } from '../connectors/spend.ts';
+import { validateSourceLocalDescriptors } from '../connectors/validate.ts';
 import type { Connector } from '../contracts/connector.ts';
 import type {
   CreateQueue,
@@ -15,6 +16,7 @@ import type {
   QueueStageCounts,
   QueueState,
 } from '../contracts/queue.ts';
+import type { OwnedDir } from '../owned-dir.ts';
 import { type Account, assertMintedReadScope, type WorkStage } from '../types.ts';
 import {
   accountNextScheduledMs,
@@ -46,6 +48,13 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   const supervisor = createWorkerSupervisor();
   const helpers =
     deps.helpers ?? (deps.installBinDir ? createBuiltinHelperTable(deps.installBinDir) : undefined);
+  validateSourceLocalDescriptors(deps.connectorRegistry.descriptors, helpers);
+  if (deps.connectors) {
+    validateSourceLocalDescriptors(
+      deps.connectors.map((c) => c.descriptor),
+      helpers,
+    );
+  }
   const helperSupervisor = createHelperSupervisor({
     dataDir: deps.dataDir,
     helpers,
@@ -66,6 +75,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   let wakeResolve: (() => void) | null = null;
   let wakeupQueued = false;
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  let extractWorkDir: OwnedDir | undefined;
   let loopPromise: Promise<void> | null = null;
   let stopPromise: Promise<void> | null = null;
   let writeWaiters: (() => void)[] = [];
@@ -207,6 +217,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   async function runLoop(): Promise<void> {
     const ctx: StageContext = {
       ...deps,
+      extractWorkDir,
       nowMs,
       supervisor,
       signal: bgAbort.signal,
@@ -252,7 +263,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       bgAbort = new AbortController();
       knownAccounts.clear();
       retryDeadlines.clear();
-      if (deps.dataDir) await sweepExtractWorkDir(deps.dataDir);
+      extractWorkDir = deps.dataDir ? sweepExtractWorkDir(deps.dataDir) : undefined;
       if (
         deps.activeIndexVersion !== undefined &&
         typeof deps.store.getActiveIndexVersion === 'function' &&
@@ -303,6 +314,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
           }
           await helperSupervisor.stopAll();
           await supervisor.stop();
+          extractWorkDir = undefined;
           state = 'stopped';
         }
       })();

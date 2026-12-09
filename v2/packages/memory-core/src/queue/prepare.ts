@@ -1,19 +1,22 @@
 // Extract/prepare stage runner, original file resolution, work-folder lifecycle,
 // and extract-before-screen media exception (Plan 3.2, 7, P9, L0 Amendments 17 & 18).
 
-import { randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, readdir, rm, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { accountOriginalPath } from '../account-files.ts';
 import { createConnectorHttp } from '../connectors/http.ts';
 import { orderByParent } from '../connectors/ingest.ts';
-import { errnoCode, OWNER_DIR_MODE } from '../connectors/local-files.ts';
+import { errnoCode } from '../connectors/local-files.ts';
 import type { ModelRunResult } from '../contracts/model-provider.ts';
 import type { ItemOriginal, RecordExtractResultInput, ScopedItem } from '../contracts/store.ts';
+import { type OwnedDir, openOwnedDir } from '../owned-dir.ts';
 import { handleStageErr, type StageContext, withStageFlight } from './stages.ts';
 
 const OWNER_FILE_MODE = 0o600; // number-ok: POSIX owner-only file permissions
 const EXTRACT_WORK_DIR = 'extract-work';
+const EXTRACT_WORK_OWNER = '@olympus/memory-core/queue';
+const EXTRACT_WORK_LEAF_PREFIX = 'item';
+const EXTRACT_WORK_FILENAME = 'original.bin';
 const FIXED_SEE_PROMPT =
   'Transcribe any visible text verbatim and briefly describe what the image shows.';
 
@@ -31,16 +34,20 @@ type ResolveExtractOutcome =
   | { readonly kind: 'retry'; readonly error: Error }
   | { readonly kind: 'failed'; readonly error: string };
 
-export async function sweepExtractWorkDir(dataDir: string): Promise<void> {
-  const workDir = join(dataDir, EXTRACT_WORK_DIR);
-  let names: string[];
-  try {
-    names = await readdir(workDir);
-  } catch (e) {
-    if (errnoCode(e) === 'ENOENT') return;
-    throw e;
+export function openExtractWorkDir(dataDir: string): OwnedDir {
+  return openOwnedDir({
+    parent: resolve(dataDir),
+    name: EXTRACT_WORK_DIR,
+    owner: EXTRACT_WORK_OWNER,
+  });
+}
+
+export function sweepExtractWorkDir(dataDir: string): OwnedDir {
+  const workDir = openExtractWorkDir(dataDir);
+  for (const leaf of workDir.leaves()) {
+    workDir.removeLeafTree(leaf);
   }
-  await Promise.all(names.map((name) => rm(join(workDir, name), { recursive: true, force: true })));
+  return workDir;
 }
 
 async function resolveExtractFile(
@@ -111,11 +118,15 @@ async function resolveExtractFile(
   if (bytes.byteLength > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
     return { kind: 'skip', reason: 'too_large' };
   }
-  const workDir = join(ctx.dataDir, EXTRACT_WORK_DIR);
-  await mkdir(workDir, { recursive: true, mode: OWNER_DIR_MODE });
-  await chmod(workDir, OWNER_DIR_MODE);
-  const tempPath = join(workDir, `${randomUUID()}.bin`);
-  await writeFile(tempPath, bytes, { mode: OWNER_FILE_MODE });
+  const workDir = ctx.extractWorkDir ?? openExtractWorkDir(ctx.dataDir);
+  const leaf = workDir.makeLeaf(EXTRACT_WORK_LEAF_PREFIX);
+  const tempPath = join(leaf, EXTRACT_WORK_FILENAME);
+  try {
+    await writeFile(tempPath, bytes, { mode: OWNER_FILE_MODE });
+  } catch (err) {
+    workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
+    throw err;
+  }
   return {
     kind: 'file',
     file: {
@@ -124,7 +135,7 @@ async function resolveExtractFile(
       filename: original.filename,
       size_bytes: bytes.byteLength,
       release: async () => {
-        await unlink(tempPath).catch(() => undefined);
+        workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
       },
     },
   };

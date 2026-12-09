@@ -1,8 +1,9 @@
 // Single NormalizedBatch validator shared by connector emit, user sources, and /v1/ingest
 // (Plan 9, R31, Amendments 11, 17, 18). Refuses invalid batches before any store write occurs.
 
-import type { NormalizedBatch, SourceLocalSpec } from '../contracts/connector.ts';
+import type { NormalizedBatch, SourceDescriptor, SourceLocalSpec } from '../contracts/connector.ts';
 import type { Limits } from '../limits.ts';
+import type { HelperTable } from './helpers.ts';
 import { checkLocalRelPath, localRelInside } from './local-path.ts';
 
 export interface BatchValidationError {
@@ -148,6 +149,32 @@ function checkItem(
     }
   }
   if (raw.metadata !== undefined && !isObj(raw.metadata)) add('metadata must be an object');
+}
+
+export function validateSourceLocalDescriptors(
+  descriptors: readonly SourceDescriptor[],
+  helpers?: HelperTable,
+): void {
+  const table = helpers ?? {};
+  for (const descriptor of descriptors) {
+    const local = descriptor.local;
+    if (!local) continue;
+    const helper = typeof local.helper === 'string' ? local.helper.trim() : '';
+    if (!helper) {
+      throw new Error(`SourceDescriptor "${descriptor.sourceId}" has empty local.helper`);
+    }
+    const handoverErr = checkLocalRelPath(local.handover, false);
+    if (handoverErr !== null) {
+      throw new Error(
+        `SourceDescriptor "${descriptor.sourceId}" has invalid local.handover: ${handoverErr}`,
+      );
+    }
+    if (local.helper !== helper || !Object.hasOwn(table, helper)) {
+      throw new Error(
+        `SourceDescriptor "${descriptor.sourceId}" references unknown helper "${local.helper}"`,
+      );
+    }
+  }
 }
 
 export function validateNormalizedBatch(

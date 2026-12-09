@@ -13,6 +13,7 @@ import {
 import type { SortStage, SortStageItem } from '../contracts/sort-stage.ts';
 import type { ScopedItem, Store, UpsertChunkInput } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
+import type { OwnedDir } from '../owned-dir.ts';
 import { LEVEL_SECRET, type ReadScope, type WorkStage } from '../types.ts';
 import { WorkerDiedError, type WorkerSupervisor } from './spawn.ts';
 import type { PreparedChunkDraft, WorkerEmbedItem } from './worker.ts';
@@ -28,6 +29,7 @@ export interface StageContext {
   readonly elevatedScope: ReadScope;
   readonly activeIndexVersion?: string;
   readonly dataDir?: string;
+  readonly extractWorkDir?: OwnedDir;
   readonly nowMs: () => number;
   readonly supervisor: WorkerSupervisor;
   readonly signal: AbortSignal;
