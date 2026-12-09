@@ -2,7 +2,6 @@
 // Every management call has one commit point; tap: 'check' writes nothing.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   type ApprovedLimitRaises,
@@ -33,7 +32,9 @@ import type {
 } from './api-types.ts';
 import { logEngineEvent, summarizeUnexpectedError } from './log.ts';
 import {
+  LIMITS_SCHEMA,
   type PolicyStore,
+  readHolderFile,
   readLimitsHolder,
   reconcileApprovedLimitRaises,
   writeFileAtomic,
@@ -280,27 +281,24 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       const outcome = await deps.policy.transact<ManageExecution>(
         async (currentPolicy, writePolicy) => {
           let latestPolicy = currentPolicy;
-          let existingText: string | null = null;
-          try {
-            existingText = await readFile(limitsPath, 'utf8');
-          } catch (err) {
-            if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw saveErr(err);
-          }
-          let persisted: ResolvedLimits;
-          try {
-            persisted =
-              existingText === null
-                ? mergeLimitsOverrides(undefined, latestPolicy.approved_limit_raises)
-                : parseLimitsYaml(existingText, latestPolicy.approved_limit_raises);
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
+          const loadedLimits = await readHolderFile<Partial<Record<LimitName, number>>>(
+            'limits',
+            limitsPath,
+            LIMITS_SCHEMA,
+          );
+          if (loadedLimits.kind === 'damaged') {
             throw new EngineApiError(
               'bad_request',
-              `Cannot update ${known.name} in ${limitsPath}: ${detail}`,
+              `Cannot update ${known.name} in ${limitsPath}: ${loadedLimits.error.message}`,
               undefined,
-              { cause: err },
+              { cause: loadedLimits.error },
             );
           }
+          const existingText = loadedLimits.kind === 'ok' ? loadedLimits.rawText : null;
+          const persisted = mergeLimitsOverrides(
+            loadedLimits.kind === 'ok' ? loadedLimits.value : undefined,
+            latestPolicy.approved_limit_raises,
+          );
           const entry = persisted.entries.find((e) => e.name === known.name)!;
           const needsTap =
             entry.requiresOwnerTapToRaise && value > entry.defaultValue && value > entry.value;
@@ -315,34 +313,29 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           const beforeRequested = requestedValuesFromResolved(persisted);
           const fileValue = beforeRequested[entry.name];
           const currentApproval = latestPolicy.approved_limit_raises[entry.name];
-          const effectiveApproval =
-            currentApproval !== undefined && currentApproval > entry.defaultValue
-              ? currentApproval
-              : entry.defaultValue;
-          const needsLimitsWrite = fileValue !== value;
-          const needsPolicyWrite = needsTap && currentApproval !== value;
+          const effectiveApproval = Math.max(currentApproval ?? 0, entry.defaultValue);
           const policyBinds = needsTap && fileValue > effectiveApproval;
-
-          const nextYamlText = needsLimitsWrite
-            ? prepareLimitsYamlUpdate(
-                existingText,
-                persisted,
-                latestPolicy.approved_limit_raises,
-                entry.name,
-                value,
-                limitsPath,
-              )
-            : null;
-
+          const nextYamlText =
+            fileValue !== value
+              ? prepareLimitsYamlUpdate(
+                  existingText,
+                  persisted,
+                  latestPolicy.approved_limit_raises,
+                  entry.name,
+                  value,
+                  limitsPath,
+                )
+              : null;
           const writeLimitsFile =
             nextYamlText !== null ? () => writeFileAtomic(limitsPath, nextYamlText) : null;
-          const writeApproval = needsPolicyWrite
-            ? async () => {
-                latestPolicy = await writePolicy({
-                  approved_limit_raises: { [entry.name]: value },
-                });
-              }
-            : null;
+          const writeApproval =
+            needsTap && currentApproval !== value
+              ? async () => {
+                  latestPolicy = await writePolicy({
+                    approved_limit_raises: { [entry.name]: value },
+                  });
+                }
+              : null;
           const [firstWrite, commitWrite] = policyBinds
             ? [writeLimitsFile, writeApproval]
             : [writeApproval, writeLimitsFile];

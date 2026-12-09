@@ -2,10 +2,10 @@
 // fresh-touch, durable single-use links, and terminal reset (Plan 11.11, freeze review C.4, Wall 2).
 
 import { randomBytes, randomUUID, scrypt } from 'node:crypto';
-import { readFile, unlink } from 'node:fs/promises';
+import { unlink } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { isAbsolute, join } from 'node:path';
-import { type Schema, Validator } from '@cfworker/json-schema';
+import type { Schema } from '@cfworker/json-schema';
 import type { Limits } from '@olympus/memory-core';
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { EngineApiError } from '../contracts.ts';
@@ -70,14 +70,13 @@ const loadWebAuthn = (): Promise<typeof import('@simplewebauthn/server')> =>
 /** Production WebAuthn verifier backed by @simplewebauthn/server (MIT). */
 export function createSimpleWebAuthnVerifier(): PasskeyVerifier {
   return {
-    async verifyRegistration({ responseJson, expectedChallenge, expectedOrigin, expectedRpId }) {
+    async verifyRegistration(p) {
       const { verifyRegistrationResponse } = await loadWebAuthn();
-      const response = JSON.parse(responseJson) as RegistrationResponseJSON;
       const res = await verifyRegistrationResponse({
-        response,
-        expectedChallenge,
-        expectedOrigin,
-        expectedRPID: expectedRpId,
+        response: JSON.parse(p.responseJson) as RegistrationResponseJSON,
+        expectedChallenge: p.expectedChallenge,
+        expectedOrigin: p.expectedOrigin,
+        expectedRPID: p.expectedRpId,
         requireUserVerification: true,
       });
       if (!res.verified || !res.registrationInfo) {
@@ -90,30 +89,21 @@ export function createSimpleWebAuthnVerifier(): PasskeyVerifier {
         counter: credential.counter,
       };
     },
-    async verifyAuthentication({
-      responseJson,
-      credential,
-      expectedChallenge,
-      expectedOrigin,
-      expectedRpId,
-    }) {
+    async verifyAuthentication(p) {
       const { verifyAuthenticationResponse } = await loadWebAuthn();
-      const response = JSON.parse(responseJson) as AuthenticationResponseJSON;
       const res = await verifyAuthenticationResponse({
-        response,
-        expectedChallenge,
-        expectedOrigin,
-        expectedRPID: expectedRpId,
+        response: JSON.parse(p.responseJson) as AuthenticationResponseJSON,
+        expectedChallenge: p.expectedChallenge,
+        expectedOrigin: p.expectedOrigin,
+        expectedRPID: p.expectedRpId,
         requireUserVerification: true,
         credential: {
-          id: credential.credential_id,
-          publicKey: Buffer.from(credential.public_key, 'base64url'),
-          counter: credential.counter,
+          id: p.credential.credential_id,
+          publicKey: Buffer.from(p.credential.public_key, 'base64url'),
+          counter: p.credential.counter,
         },
       });
-      if (!res.verified) {
-        throw new Error('Passkey authentication verification failed');
-      }
+      if (!res.verified) throw new Error('Passkey authentication verification failed');
       return { new_counter: res.authenticationInfo.newCounter };
     },
   };
@@ -198,51 +188,47 @@ export interface UnlockManager {
 }
 
 const NUM: Schema = { type: 'number' };
-const UNLOCK_STATE_VALIDATOR = new Validator(
-  strictObj({
-    version: { const: 1 },
-    passkeys: {
-      type: 'array',
-      items: strictObj({
-        credential_id: NON_EMPTY_STR,
-        rp_id: NON_EMPTY_STR,
-        public_key: NON_EMPTY_STR,
-        counter: { type: 'integer', minimum: 0 },
-        label: NON_EMPTY_STR,
-        created_at: NUM,
-        last_used_at: { type: ['number', 'null'] },
-      }),
-    },
-    phrase: {
-      oneOf: [
-        { type: 'null' },
-        strictObj({ salt_b64u: NON_EMPTY_STR, hash_b64u: NON_EMPTY_STR, created_at: NUM }),
-      ],
-    },
-    sessions: {
-      type: 'array',
-      items: strictObj({
-        id_hash: HEX_STR,
-        method: { type: 'string', enum: ['passkey', 'phrase'] },
-        created_at: NUM,
-        expires_at: NUM,
-        last_touch_at: NUM,
-        fresh_touch_expires_at: NUM,
-      }),
-    },
-    links: {
-      type: 'array',
-      items: strictObj({
-        token_hash: HEX_STR,
-        target_path: { type: 'string' },
-        requires_fresh_touch: { type: 'boolean' },
-        expires_at: NUM,
-      }),
-    },
-  }),
-  '7',
-  true,
-);
+const UNLOCK_STATE_SCHEMA: Schema = strictObj({
+  version: { const: 1 },
+  passkeys: {
+    type: 'array',
+    items: strictObj({
+      credential_id: NON_EMPTY_STR,
+      rp_id: NON_EMPTY_STR,
+      public_key: NON_EMPTY_STR,
+      counter: { type: 'integer', minimum: 0 },
+      label: NON_EMPTY_STR,
+      created_at: NUM,
+      last_used_at: { type: ['number', 'null'] },
+    }),
+  },
+  phrase: {
+    oneOf: [
+      { type: 'null' },
+      strictObj({ salt_b64u: NON_EMPTY_STR, hash_b64u: NON_EMPTY_STR, created_at: NUM }),
+    ],
+  },
+  sessions: {
+    type: 'array',
+    items: strictObj({
+      id_hash: HEX_STR,
+      method: { type: 'string', enum: ['passkey', 'phrase'] },
+      created_at: NUM,
+      expires_at: NUM,
+      last_touch_at: NUM,
+      fresh_touch_expires_at: NUM,
+    }),
+  },
+  links: {
+    type: 'array',
+    items: strictObj({
+      token_hash: HEX_STR,
+      target_path: { type: 'string' },
+      requires_fresh_touch: { type: 'boolean' },
+      expires_at: NUM,
+    }),
+  },
+});
 
 const derivePhrase = (phrase: string, salt: Buffer): Promise<Buffer> =>
   new Promise((res, rej) => {
@@ -254,13 +240,6 @@ const derivePhrase = (phrase: string, salt: Buffer): Promise<Buffer> =>
       (err, key) => (err ? rej(err) : res(key)),
     );
   });
-
-function parseUnlockState(rawText: string): DiskState {
-  const raw: unknown = JSON.parse(rawText);
-  const res = UNLOCK_STATE_VALIDATOR.validate(raw);
-  if (!res.valid) throw new Error(res.errors[0]?.error ?? 'invalid unlock state');
-  return raw as DiskState;
-}
 
 /** Validates origin against allowlist and derives RP ID; refuses IPs and non-HTTPS remote origins. */
 export function resolveAllowedRpId(origin: string, allowedOrigins: readonly string[]): string {
@@ -304,7 +283,7 @@ export async function createUnlockManager(opts: {
   const challenges = new Map<string, PendingChallenge>();
   let state: DiskState = { version: 1, passkeys: [], phrase: null, sessions: [], links: [] };
 
-  const loaded = await readHolderFile('unlock', filePath, parseUnlockState);
+  const loaded = await readHolderFile<DiskState>('unlock', filePath, UNLOCK_STATE_SCHEMA);
   if (loaded.kind === 'damaged') throw loaded.error;
   if (loaded.kind === 'ok') state = loaded.value;
 
@@ -671,22 +650,16 @@ export async function resetEngineUnlock(
     throw err;
   }
   const filePath = join(dataDir, 'unlock.json');
-  let prev: Partial<DiskState> | null = null;
-  try {
-    prev = JSON.parse(await readFile(filePath, 'utf8')) as Partial<DiskState>;
-  } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
-      prev = null;
-    }
-  }
+  const loaded = await readHolderFile<DiskState>('unlock', filePath, UNLOCK_STATE_SCHEMA);
+  const prev = loaded.kind === 'ok' ? loaded.value : null;
   try {
     await unlink(filePath);
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
   }
   return {
-    cleared_passkeys: Array.isArray(prev?.passkeys) ? prev.passkeys.length : 0,
+    cleared_passkeys: prev ? prev.passkeys.length : 0,
     cleared_phrase: Boolean(prev?.phrase),
-    cleared_sessions: Array.isArray(prev?.sessions) ? prev.sessions.length : 0,
+    cleared_sessions: prev ? prev.sessions.length : 0,
   };
 }

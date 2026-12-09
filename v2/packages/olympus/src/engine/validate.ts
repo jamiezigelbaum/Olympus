@@ -3,7 +3,7 @@
 // (one description of each input). Small non-tool bodies are schemas as data below,
 // evaluated by @cfworker/json-schema (MIT, zero dependencies, Draft-07).
 
-import { type Schema, Validator } from '@cfworker/json-schema';
+import type { Schema } from '@cfworker/json-schema';
 import type { Limits } from '@olympus/memory-core';
 import { EngineApiError } from '../contracts.ts';
 import {
@@ -13,6 +13,7 @@ import {
   MANAGE_OP_FIELDS,
   type ManageFieldSpec,
 } from '../surfaces/tools.ts';
+import { validatorFor } from './policy.ts';
 import type {
   ApprovalCheckRequest,
   DecideApprovalRequest,
@@ -60,7 +61,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
 function compileSchema<T>(schema: JsonSchema, label: string): (raw: unknown) => T {
-  const validator = new Validator(schema as Schema, '7', true);
+  const validator = validatorFor(schema as Schema);
   return (raw: unknown): T => {
     const res = validator.validate(raw);
     if (!res.valid) {

@@ -49,23 +49,16 @@ export interface EngineCredentialsDeps {
 }
 
 /** Made parts handed to `createModels` alongside the merged limits (Amendment 43). */
-export interface EngineModelsContext {
-  readonly dataDir: string;
+export interface EngineModelsContext extends EngineCredentialsDeps {
   readonly store: Store;
   readonly credentials: CredentialStore;
-  readonly limits: Limits;
   readonly nowMs: () => number;
 }
 
 /** Made parts handed to the queue's extractors factory (Amendment 43). */
-export interface EngineExtractorsDeps {
-  readonly dataDir: string;
-  readonly limits: Limits;
-  readonly store: Store;
+export interface EngineExtractorsDeps extends EngineModelsContext {
   readonly models: ModelRouter;
-  readonly credentials: CredentialStore;
   readonly elevatedScope: ReadScope;
-  readonly nowMs: () => number;
 }
 
 /** Made parts handed to `createSortStage` before the queue starts (Amendment 43). */
@@ -97,21 +90,13 @@ export interface EngineQueueConfig {
 }
 
 /** Made parts handed to step 10 (`createExecutors` and `SignInDoor`, Amendments 43 & 44). */
-export interface EngineExecutorsDeps {
-  readonly dataDir: string;
+export interface EngineExecutorsDeps extends EngineSortStageDeps {
   readonly host: string;
   readonly port: number;
   readonly dashboardBaseUrl: string;
-  readonly limits: Limits;
-  readonly credentials: CredentialStore;
-  readonly store: Store;
-  readonly models: ModelRouter;
-  readonly elevatedScope: ReadScope;
   readonly connectorRegistry: ConnectorRegistryView;
   readonly queue: Queue;
   readonly verbs: Verbs;
-  readonly policy: PolicyReader;
-  readonly nowMs: () => number;
 }
 
 /** Step 10 output carrying external management executors and the required `SignInDoor` (Amendments 43 & 44). */

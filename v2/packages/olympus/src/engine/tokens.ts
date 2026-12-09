@@ -2,7 +2,6 @@
 // (Plan 11.8, freeze review C.3, Wall 1, Wall 2).
 
 import { randomBytes, randomUUID } from 'node:crypto';
-import { Validator } from '@cfworker/json-schema';
 import type {
   ApprovalDecisionChannel,
   CredentialStore,
@@ -16,11 +15,12 @@ import {
   safeHexEq,
   sha256Hex,
   strictObj,
+  validatorFor,
 } from './policy.ts';
 
 const TOKEN_KEY_PREFIX = 'surface_token:';
 const TOKEN_ENTROPY_BYTES = 32; // number-ok: 256-bit bearer token entropy
-const TOKEN_ENTRY_VALIDATOR = new Validator(
+const TOKEN_ENTRY_VALIDATOR = validatorFor(
   strictObj({
     token_hash: HEX_STR,
     record: strictObj({
@@ -43,8 +43,6 @@ const TOKEN_ENTRY_VALIDATOR = new Validator(
       ],
     },
   }),
-  '7',
-  true,
 );
 
 export type TokenGrant =
@@ -91,7 +89,13 @@ const defaultChannels = (surface: SurfaceKind): readonly ApprovalDecisionChannel
   return [];
 };
 
-function parseStoredEntry(raw: unknown): StoredTokenEntry | null {
+function parseStoredJson(secret: string): StoredTokenEntry | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(secret);
+  } catch {
+    return null;
+  }
   if (!TOKEN_ENTRY_VALIDATOR.validate(raw).valid) return null;
   const entry = raw as StoredTokenEntry;
   const record: SurfaceTokenRecord = Object.freeze({
@@ -111,13 +115,8 @@ export function createTokenManager(
     const out: StoredTokenEntry[] = [];
     for (const key of await credentials.listKeys(TOKEN_KEY_PREFIX)) {
       const rec = await credentials.get(key);
-      if (!rec) continue;
-      try {
-        const entry = parseStoredEntry(JSON.parse(rec.secret));
-        if (entry) out.push(entry);
-      } catch {
-        // Skip corrupt record so damaged entries never authenticate.
-      }
+      const entry = rec ? parseStoredJson(rec.secret) : null;
+      if (entry) out.push(entry);
     }
     return out;
   };
@@ -177,13 +176,7 @@ export function createTokenManager(
         if (!tokenId.trim()) return false;
         const key = `${TOKEN_KEY_PREFIX}${tokenId}`;
         const existing = await credentials.get(key);
-        if (!existing) return false;
-        let parsed: StoredTokenEntry | null = null;
-        try {
-          parsed = parseStoredEntry(JSON.parse(existing.secret));
-        } catch {
-          parsed = null;
-        }
+        const parsed = existing ? parseStoredJson(existing.secret) : null;
         if (!parsed || parsed.record.id !== tokenId) return false;
         if (parsed.record.revoked_at !== null) return true;
         const revoked = Object.freeze({ ...parsed.record, revoked_at: nowMs() });

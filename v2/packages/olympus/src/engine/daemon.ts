@@ -51,16 +51,11 @@ export const ENGINE_STOP_STEPS = [
 
 const activeDaemonFolders = new Set<string>();
 
-class EngineFolderLockedError extends Error {
-  readonly code = 'data_folder_locked' as const;
-  readonly dataDir: string;
-
-  constructor(dataDir: string) {
-    super(`data_folder_locked: data folder "${dataDir}" is already running an engine`);
-    this.name = 'DataFolderLockedError';
-    this.dataDir = dataDir;
-  }
-}
+const folderLockedError = (dataDir: string): Error =>
+  Object.assign(
+    new Error(`data_folder_locked: data folder "${dataDir}" is already running an engine`),
+    { name: 'DataFolderLockedError', code: 'data_folder_locked' as const, dataDir },
+  );
 
 async function runStartupStage<T>(stage: string, build: () => T | Promise<T>): Promise<T> {
   try {
@@ -114,12 +109,7 @@ function assertDaemonConfig(config: EngineDaemonConfig): void {
   if (config.homeDir !== undefined && !isAbsolute(config.homeDir)) {
     throw new Error(`home folder must be an absolute path: ${config.homeDir}`);
   }
-  if (
-    typeof config.port !== 'number' ||
-    !Number.isInteger(config.port) ||
-    config.port < 1 ||
-    config.port > MAX_TCP_PORT
-  ) {
+  if (!Number.isInteger(config.port) || config.port < 1 || config.port > MAX_TCP_PORT) {
     throw new Error(`Invalid port: ${String(config.port)}`);
   }
   if (typeof config.holdDataFolder !== 'function') {
@@ -147,9 +137,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
   const hold = config.holdDataFolder(dataDir);
-  if (activeDaemonFolders.has(hold.canonicalDir)) {
-    throw new EngineFolderLockedError(dataDir);
-  }
+  if (activeDaemonFolders.has(hold.canonicalDir)) throw folderLockedError(dataDir);
   activeDaemonFolders.add(hold.canonicalDir);
 
   let store: Store | null = null;
@@ -192,14 +180,15 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     let readyForReads = false;
 
     // 4. models (with the spend ledger over the store)
+    const modelsCtx = {
+      dataDir,
+      store: openedStore,
+      credentials,
+      limits: resolvedLimits.values,
+      nowMs,
+    };
     const models: ModelRouter = await runStartupStage('models', () =>
-      config.deps.createModels(resolvedLimits.values, {
-        dataDir,
-        store: openedStore,
-        credentials,
-        limits: resolvedLimits.values,
-        nowMs,
-      }),
+      config.deps.createModels(resolvedLimits.values, modelsCtx),
     );
 
     // 5. background scope
@@ -208,15 +197,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     );
 
     // 6. extractors and sort stage
-    const extractorsDeps = {
-      dataDir,
-      limits: resolvedLimits.values,
-      store: openedStore,
-      models,
-      credentials,
-      elevatedScope,
-      nowMs,
-    };
+    const extractorsDeps = { ...modelsCtx, models, elevatedScope };
     const extractors = await runStartupStage('extractors', () =>
       config.deps.queue.deps.extractors(extractorsDeps),
     );
@@ -231,15 +212,11 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     const openedQueue: Queue = await runStartupStage('queue', () =>
       config.deps.queue.createQueue({
         ...config.deps.queue.deps,
+        ...extractorsDeps,
         extractors,
         sortStage,
-        store: openedStore,
-        models,
         connectorRegistry: config.deps.connectorRegistry,
         credentialStore: credentials,
-        limits: resolvedLimits.values,
-        elevatedScope,
-        nowMs,
       }),
     );
     queue = openedQueue;
@@ -247,12 +224,9 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     // 8. verbs
     const verbs: Verbs = await runStartupStage('verbs', () =>
       config.deps.createVerbs({
-        store: openedStore,
-        models,
-        limits: resolvedLimits.values,
+        ...extractorsDeps,
         connectorRegistry: config.deps.connectorRegistry,
         freshness: openedQueue,
-        nowMs,
       }),
     );
 
@@ -345,14 +319,8 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     // 11. gate
     const gate = await runStartupStage('gate', () =>
       config.deps.gate.createGate({
-        store: openedStore,
-        dataDir,
-        dashboardBaseUrl,
-        verbs,
-        policy,
+        ...executorDeps,
         executors: [settings, ...extraExecutors],
-        limits: resolvedLimits.values,
-        nowMs,
       }),
     );
     builtGate = gate;
@@ -407,23 +375,17 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
 
     // Background work starts ONLY after HTTP reads are live (P16).
     let stopped = false;
-    const startBackground = (part: EnginePart, start: () => Promise<void>): Promise<void> => {
-      const task = Promise.resolve().then(async () => {
-        if (stopped) return;
-        await start();
+    const bgStarted = Promise.resolve().then(async () => {
+      if (!stopped) await openedQueue.start();
+    });
+    bgStarted.catch((err) => {
+      failedBackgroundParts.add('queue');
+      logEngineEvent({
+        code: 'background_start_failed',
+        place: 'queue',
+        fault: summarizeUnexpectedError(err),
       });
-      // Report failure immediately via closed code and stack frames only; stop() still awaits task.
-      task.catch((err) => {
-        failedBackgroundParts.add(part);
-        logEngineEvent({
-          code: 'background_start_failed',
-          place: part,
-          fault: summarizeUnexpectedError(err),
-        });
-      });
-      return task;
-    };
-    const bgStarted = startBackground('queue', () => openedQueue.start());
+    });
 
     let stopPromise: Promise<void> | null = null;
     let onSignal: (() => void) | null = null;

@@ -2,7 +2,8 @@
 // (Plan 3.3, 6, P17, P21, Wall 2).
 
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { type Schema, Validator } from '@cfworker/json-schema';
 import {
@@ -10,7 +11,6 @@ import {
   type LimitName,
   mergeLimitsOverrides,
   OWNER_TAP_TO_RAISE_LIMITS,
-  parseLimitsYaml,
   type ResolvedLimits,
 } from '@olympus/memory-core';
 import type { EnginePolicy, PolicyReader, SecureSendMode } from '../contracts.ts';
@@ -77,11 +77,12 @@ export class DamagedHolderError extends Error {
 
 export type HolderReadResult<T> =
   | { readonly kind: 'absent' }
-  | { readonly kind: 'ok'; readonly value: T }
+  | { readonly kind: 'ok'; readonly value: T; readonly rawText: string }
   | { readonly kind: 'damaged'; readonly error: DamagedHolderError };
 
 export const NON_EMPTY_STR: Schema = { type: 'string', minLength: 1, pattern: '\\S' };
 export const HEX_STR: Schema = { type: 'string', pattern: '^([0-9a-fA-F]{2})+$' };
+const NON_NEG_INT: Schema = { type: 'integer', minimum: 0 };
 export const sha256Hex = (raw: string): string =>
   createHash('sha256').update(raw, 'utf8').digest('hex');
 export const safeEq = (a: Buffer, b: Buffer): boolean =>
@@ -96,11 +97,38 @@ export const strictObj = (properties: Readonly<Record<string, Schema>>): Schema 
   properties: { ...properties },
 });
 
-/** Single holder parser for policy.json, unlock.json, and limits.yaml (Thirteenth step). */
+const schemaValidators = new WeakMap<Schema, Validator>();
+export function validatorFor(schema: Schema): Validator {
+  let validator = schemaValidators.get(schema);
+  if (!validator) {
+    validator = new Validator(schema, '7', true);
+    schemaValidators.set(schema, validator);
+  }
+  return validator;
+}
+
+type BunYamlGlobal = { readonly Bun?: { readonly YAML?: { parse(text: string): unknown } } };
+
+const isPlainMapping = (v: unknown): v is Record<string, unknown> => {
+  if (typeof v !== 'object' || v === null) return false;
+  const proto: unknown = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+
+function parseHolderText(holder: HolderName, rawText: string): unknown {
+  if (holder !== 'limits') return JSON.parse(rawText);
+  const lines = rawText.split('\n');
+  if (lines.every((line) => line.trim() === '' || line.trim().startsWith('#'))) return {};
+  const yamlParser = (globalThis as BunYamlGlobal).Bun?.YAML;
+  if (!yamlParser) throw new Error('YAML parser unavailable');
+  return yamlParser.parse(rawText);
+}
+
+/** Single holder reader for policy.json, unlock.json, and limits.yaml (Fourteenth step). */
 export async function readHolderFile<T>(
   holder: HolderName,
   filePath: string,
-  parse: (rawText: string) => T,
+  schema: Schema,
 ): Promise<HolderReadResult<T>> {
   const damaged = (err: unknown): HolderReadResult<T> => ({
     kind: 'damaged',
@@ -111,30 +139,52 @@ export async function readHolderFile<T>(
       err instanceof Error ? err : undefined,
     ),
   });
-  let rawText: string;
   try {
-    rawText = await readFile(filePath, 'utf8');
+    const info = await lstat(filePath);
+    if (!info.isFile()) return damaged('not a regular file');
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code === 'ENOENT') return { kind: 'absent' };
     return damaged(err);
   }
-  if (rawText.trim().length === 0) return damaged('empty file');
   try {
-    return { kind: 'ok', value: parse(rawText) };
+    const handle = await open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    let rawText: string;
+    try {
+      if (!(await handle.stat()).isFile()) return damaged('not a regular file');
+      rawText = await handle.readFile({ encoding: 'utf8' });
+    } finally {
+      await handle.close();
+    }
+    if (rawText.trim().length === 0) return damaged('empty file');
+    const parsed = parseHolderText(holder, rawText);
+    if (!isPlainMapping(parsed)) return damaged('root must be a mapping');
+    const res = validatorFor(schema).validate(parsed);
+    if (!res.valid) return damaged(res.errors[0]?.error ?? 'invalid shape');
+    return { kind: 'ok', value: parsed as T, rawText };
   } catch (err) {
     return damaged(err);
   }
 }
 
+export const LIMITS_SCHEMA: Schema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: Object.fromEntries(
+    mergeLimitsOverrides(undefined).entries.map((entry) => [entry.name, NON_NEG_INT]),
+  ),
+};
+
 export async function readLimitsHolder(
   dataDir: string,
   approvedRaises: ApprovedLimitRaises,
 ): Promise<ResolvedLimits> {
-  const res = await readHolderFile('limits', join(dataDir, 'limits.yaml'), (raw) =>
-    parseLimitsYaml(raw, approvedRaises),
+  const res = await readHolderFile<Partial<Record<LimitName, number>>>(
+    'limits',
+    join(dataDir, 'limits.yaml'),
+    LIMITS_SCHEMA,
   );
   if (res.kind === 'damaged') throw res.error;
-  return res.kind === 'ok' ? res.value : mergeLimitsOverrides(undefined, approvedRaises);
+  return mergeLimitsOverrides(res.kind === 'ok' ? res.value : undefined, approvedRaises);
 }
 
 async function syncDir(dir: string): Promise<void> {
@@ -170,17 +220,13 @@ export async function writeFileAtomic(
     const cleanupErrs: unknown[] = [];
     const parts: string[] = [];
     const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-    if (opened) {
-      await handle.close().catch((e: unknown) => {
-        cleanupErrs.push(e);
-        parts.push(`close temp ${tmpPath}: ${msg(e)}`);
-      });
-    }
+    const recordCleanup = (action: string, e: unknown): void => {
+      cleanupErrs.push(e);
+      parts.push(`${action} temp ${tmpPath}: ${msg(e)}`);
+    };
+    if (opened) await handle.close().catch((e: unknown) => recordCleanup('close', e));
     await unlink(tmpPath).catch((e: unknown) => {
-      if ((e as { code?: unknown } | null)?.code !== 'ENOENT') {
-        cleanupErrs.push(e);
-        parts.push(`unlink temp ${tmpPath}: ${msg(e)}`);
-      }
+      if ((e as { code?: unknown } | null)?.code !== 'ENOENT') recordCleanup('unlink', e);
     });
     if (cleanupErrs.length === 0) throw err;
     throw new AggregateError(
@@ -248,42 +294,28 @@ export function defaultPolicy(nowMs: number): EnginePolicy {
   });
 }
 
-const NON_NEG_INT: Schema = { type: 'integer', minimum: 0 };
-const POLICY_VALIDATOR = new Validator(
-  strictObj({
-    version: { const: 1 },
-    policy_prompt: { type: 'string' },
-    secure_send_mode: { type: 'string', enum: ['send_it', 'ask_me_first'] },
-    owner_direct_send_target: { type: ['string', 'null'] },
-    spending_caps_microusd: { type: 'object', additionalProperties: NON_NEG_INT },
-    approved_limit_raises: {
-      type: 'object',
-      additionalProperties: false,
-      properties: Object.fromEntries(
-        [...OWNER_TAP_TO_RAISE_LIMITS].map((name) => [name, NON_NEG_INT]),
-      ),
-    },
-    updated_at: { type: 'number' },
-  }),
-  '7',
-  true,
-);
+const POLICY_SCHEMA: Schema = strictObj({
+  version: { const: 1 },
+  policy_prompt: { type: 'string' },
+  secure_send_mode: { type: 'string', enum: ['send_it', 'ask_me_first'] },
+  owner_direct_send_target: { type: ['string', 'null'] },
+  spending_caps_microusd: { type: 'object', additionalProperties: NON_NEG_INT },
+  approved_limit_raises: {
+    type: 'object',
+    additionalProperties: false,
+    properties: Object.fromEntries(
+      [...OWNER_TAP_TO_RAISE_LIMITS].map((name) => [name, NON_NEG_INT]),
+    ),
+  },
+  updated_at: { type: 'number' },
+});
 
-function parsePolicy(raw: unknown, filePath: string): EnginePolicy {
-  const res = POLICY_VALIDATOR.validate(raw);
-  if (!res.valid) {
-    throw new DamagedHolderError('policy', filePath, res.errors[0]?.error ?? 'invalid policy');
-  }
-  const obj = raw as EnginePolicy;
-  if (!Number.isFinite(obj.updated_at)) {
-    throw new DamagedHolderError('policy', filePath, 'missing or invalid "updated_at"');
-  }
-  return Object.freeze({
+const freezePolicy = (obj: EnginePolicy): EnginePolicy =>
+  Object.freeze({
     ...obj,
     spending_caps_microusd: Object.freeze({ ...obj.spending_caps_microusd }),
     approved_limit_raises: Object.freeze({ ...obj.approved_limit_raises }),
   });
-}
 
 function applyPatch(
   current: EnginePolicy,
@@ -296,23 +328,25 @@ function applyPatch(
       ? { ...patch.approved_limit_raises }
       : { ...current.approved_limit_raises, ...patch.approved_limit_raises }
     : current.approved_limit_raises;
-  return parsePolicy(
-    {
-      version: 1,
-      policy_prompt: patch.policy_prompt ?? current.policy_prompt,
-      secure_send_mode: patch.secure_send_mode ?? current.secure_send_mode,
-      owner_direct_send_target:
-        patch.owner_direct_send_target !== undefined
-          ? patch.owner_direct_send_target
-          : current.owner_direct_send_target,
-      spending_caps_microusd: patch.spending_caps_microusd
-        ? { ...current.spending_caps_microusd, ...patch.spending_caps_microusd }
-        : current.spending_caps_microusd,
-      approved_limit_raises: nextApproved,
-      updated_at: now,
-    },
-    filePath,
-  );
+  const candidate = {
+    version: 1,
+    policy_prompt: patch.policy_prompt ?? current.policy_prompt,
+    secure_send_mode: patch.secure_send_mode ?? current.secure_send_mode,
+    owner_direct_send_target:
+      patch.owner_direct_send_target !== undefined
+        ? patch.owner_direct_send_target
+        : current.owner_direct_send_target,
+    spending_caps_microusd: patch.spending_caps_microusd
+      ? { ...current.spending_caps_microusd, ...patch.spending_caps_microusd }
+      : current.spending_caps_microusd,
+    approved_limit_raises: nextApproved,
+    updated_at: now,
+  };
+  const res = validatorFor(POLICY_SCHEMA).validate(candidate);
+  if (!res.valid || !Number.isFinite(candidate.updated_at)) {
+    throw new DamagedHolderError('policy', filePath, res.errors[0]?.error ?? 'invalid policy');
+  }
+  return freezePolicy(candidate as EnginePolicy);
 }
 
 export async function createPolicyStore(
@@ -321,11 +355,9 @@ export async function createPolicyStore(
 ): Promise<PolicyStore> {
   const filePath = join(dataDir, 'policy.json');
   const serialize = createSerialQueue();
-  const loaded = await readHolderFile('policy', filePath, (raw) =>
-    parsePolicy(JSON.parse(raw), filePath),
-  );
+  const loaded = await readHolderFile<EnginePolicy>('policy', filePath, POLICY_SCHEMA);
   if (loaded.kind === 'damaged') throw loaded.error;
-  let current = loaded.kind === 'ok' ? loaded.value : defaultPolicy(nowMs());
+  let current = loaded.kind === 'ok' ? freezePolicy(loaded.value) : defaultPolicy(nowMs());
 
   const writePolicy: PolicyWriter = async (patch) => {
     const next = applyPatch(current, patch, nowMs(), filePath);

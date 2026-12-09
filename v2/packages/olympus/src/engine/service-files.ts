@@ -70,12 +70,11 @@ export function renderLaunchdAgentPlist(opts: ServiceFileOptions): string {
 async function inspectUnsandboxedShell(
   homeDir?: string,
 ): Promise<{ readonly detected: boolean; readonly detail: string }> {
+  const blindNote = '(cannot see sandboxing settings of external processes or other accounts).';
   if (!homeDir || !isAbsolute(homeDir)) {
     return {
       detected: false,
-      detail:
-        'Home folder not passed to engine; cannot check for local agent harness state ' +
-        '(cannot see sandboxing settings of external processes or other accounts).',
+      detail: `Home folder not passed to engine; cannot check for local agent harness state ${blindNote}`,
     };
   }
   let user = 'current account';
@@ -85,11 +84,8 @@ async function inspectUnsandboxedShell(
     // Strip-down environments may lack /etc/passwd entries.
   }
   const found: string[] = [];
-  for (const dir of [
-    join(homeDir, '.openclaw'),
-    join(homeDir, '.claude'),
-    join(homeDir, '.codex'),
-  ]) {
+  for (const name of ['.openclaw', '.claude', '.codex']) {
+    const dir = join(homeDir, name);
     try {
       await access(dir);
       found.push(dir);
@@ -97,21 +93,17 @@ async function inspectUnsandboxedShell(
       // Directory absent.
     }
   }
-  if (found.length > 0) {
-    return {
-      detected: true,
-      detail:
-        `Agent harness state (${found.join(', ')}) shares OS account "${user}" with the engine; ` +
-        'an unsandboxed shell on this account is outside P9 ' +
-        '(cannot inspect external harness sandbox flags).',
-    };
-  }
-  return {
-    detected: false,
-    detail:
-      `No local agent harness state seen under OS account "${user}" ` +
-      '(cannot see sandboxing settings of external processes or other accounts).',
-  };
+  return found.length > 0
+    ? {
+        detected: true,
+        detail:
+          `Agent harness state (${found.join(', ')}) shares OS account "${user}" with the engine; ` +
+          'an unsandboxed shell on this account is outside P9 (cannot inspect external harness sandbox flags).',
+      }
+    : {
+        detected: false,
+        detail: `No local agent harness state seen under OS account "${user}" ${blindNote}`,
+      };
 }
 
 export interface DoctorContext {
@@ -143,24 +135,19 @@ export async function runEngineDoctor(ctx: DoctorContext): Promise<{
       ? ctx.passkeys.map((p) => `${p.label} (${p.rp_id}, added ${day(p.created_at)})`).join('; ')
       : 'No passkeys registered (unclaimed)';
 
-  const limitIssues: string[] = [];
-  if (ctx.limits.unapprovedRaises.length > 0) {
-    limitIssues.push(
-      `Unapproved privacy limit raise(s) ignored: ${ctx.limits.unapprovedRaises.join(', ')}`,
-    );
-  }
-  if (ctx.pendingRestartLimits && ctx.pendingRestartLimits.length > 0) {
-    limitIssues.push(
-      `Saved limits differ from limits in force (restart required): ${ctx.pendingRestartLimits.join(', ')}`,
-    );
-  }
-  if (ctx.savedLimitsError) {
-    limitIssues.push(`Saved limits.yaml could not be read: ${ctx.savedLimitsError}`);
-  }
-  const limitsCheck: DoctorCheck =
-    limitIssues.length > 0
-      ? { name: 'limits', status: 'warn', message: limitIssues.join('; ') }
-      : { name: 'limits', status: 'ok', message: 'All limits within approved caps' };
+  const limitIssues: string[] = [
+    ...(ctx.limits.unapprovedRaises.length > 0
+      ? [`Unapproved privacy limit raise(s) ignored: ${ctx.limits.unapprovedRaises.join(', ')}`]
+      : []),
+    ...(ctx.pendingRestartLimits?.length
+      ? [
+          `Saved limits differ from limits in force (restart required): ${ctx.pendingRestartLimits.join(', ')}`,
+        ]
+      : []),
+    ...(ctx.savedLimitsError
+      ? [`Saved limits.yaml could not be read: ${ctx.savedLimitsError}`]
+      : []),
+  ];
 
   const checks: DoctorCheck[] = [
     {
@@ -188,7 +175,11 @@ export async function runEngineDoctor(ctx: DoctorContext): Promise<{
       status: ctx.passkeys.length > 0 ? 'ok' : 'warn',
       message: passkeyMsg,
     },
-    limitsCheck,
+    {
+      name: 'limits',
+      status: limitIssues.length > 0 ? 'warn' : 'ok',
+      message: limitIssues.length > 0 ? limitIssues.join('; ') : 'All limits within approved caps',
+    },
     {
       name: 'os_shell_isolation',
       status: shellObs.detected ? 'warn' : 'ok',
