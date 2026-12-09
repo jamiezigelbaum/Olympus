@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./owned-dir": "./src/owned-dir.ts",
     "./store": "./src/store/index.ts",
     "./verbs": "./src/verbs/index.ts",
     "./conformance": "./conformance/index.ts",
