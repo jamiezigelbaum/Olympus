@@ -56,7 +56,8 @@ export function prepareRule9File(params: {
 
   return {
     checkRule9Numbers,
-    checkRule9Env: isProductScope(rel),
+    // Amendment 23's checker line: a test may read the environment (to show a child inherits nothing).
+    checkRule9Env: isProductScope(rel) && !/(^|\/)test\//.test(rel) && !/\.test\.ts$/.test(rel),
   };
 }
 

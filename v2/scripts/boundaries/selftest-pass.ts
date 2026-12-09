@@ -21,6 +21,11 @@ export function runPassSelfTests(
   writeFixture(cleanDir, 'connectors/files/src/helper.ts', 'export const helper = 1;\n');
   writeFixture(
     cleanDir,
+    'packages/extract/test/child-env.test.ts',
+    'export const inherited = Object.keys(process.env).length + (process.env.HOME ?? "").length;\n',
+  );
+  writeFixture(
+    cleanDir,
     'packages/olympus/src/engine/safe-places.ts',
     [
       "import { type Store } from '@olympus/memory-core';",
