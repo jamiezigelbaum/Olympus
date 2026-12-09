@@ -47,6 +47,11 @@ import {
   type PolicyReader,
   type SecureSendMode,
   type SetOwnerRuleChange as ContractsSetOwnerRuleChange,
+  type SignInCallbackInput,
+  type SignInCallbackOutcome,
+  type SignInDoor,
+  type SignInOpenInput,
+  type SignInOpenOutcome,
   type StatusParts,
   type TapProof,
   type UndoOwnerRuleChange as ContractsUndoOwnerRuleChange,
@@ -64,11 +69,12 @@ import {
   type IngestRequest,
   type IngestResponse as WireIngestResponse,
   type ManageOperation,
-  type ManagePeopleOp,
   type ManagePrivacyOp,
   type ManageResult,
-  type ManageSetupOp,
   type SecureSendMode as WireSecureSendMode,
+  type SignInSecretRequest,
+  type SignInSecretResponse,
+  type SignInStep,
 } from '../src/engine/api-types.ts';
 
 describe('Amendment 11: olympus engine meeting places and api-types', () => {
@@ -209,13 +215,7 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
     expect(hostClientRef).toBeUndefined();
   });
 
-  test('Amendment 15: management target name fields and candidates on setup, privacy, and people results', () => {
-    const setupOp: ManageSetupOp = {
-      action: 'setup',
-      op: 'set_folder_sync_mode',
-      folder: 'Cold Archive',
-      sync_mode: 'names_only',
-    };
+  test('Amendment 15: management target name fields and candidates on privacy results', () => {
     const privacyOp: ManagePrivacyOp = {
       action: 'privacy',
       op: 'set_rule',
@@ -223,32 +223,16 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
       target_kind: 'folder',
       target: 'Taxes',
     };
-    const peopleOp: ManagePeopleOp = {
-      action: 'people',
-      op: 'tag_about',
-      person: 'José',
-      other_person: 'Maya',
-      target_kind: 'folder',
-      target: 'Family',
-    };
     const cand: DisambiguationCandidate = { kind: 'folder', id: 'fld-1', title: 'Cold Archive' };
-    const setupRes: ManageResult = { action: 'setup', summary: 'Choose one', candidates: [cand] };
     const privacyRes: ManageResult = {
       action: 'privacy',
       summary: 'Choose one',
       candidates: [cand],
     };
-    const peopleRes: ManageResult = { action: 'people', summary: 'Choose one', candidates: [cand] };
 
-    expect(setupOp.folder).toBe('Cold Archive');
     expect(privacyOp.item).toBe('Passport Scan');
     expect(privacyOp.target).toBe('Taxes');
-    expect(peopleOp.person).toBe('José');
-    expect(peopleOp.other_person).toBe('Maya');
-    expect(peopleOp.target).toBe('Family');
-    expect(setupRes.candidates).toHaveLength(1);
     expect(privacyRes.candidates).toHaveLength(1);
-    expect(peopleRes.candidates).toHaveLength(1);
   });
 
   test('Amendment 21 (1/2): ingest shapes live in memory-core, re-exported identically, and api-types declares only IngestRequest', () => {
@@ -338,6 +322,73 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
     }
     expect(declared).toEqual([]);
   });
+
+  test('Amendment 44: sign-in routes, secret request/reply, setup sign_in steps, and SignInDoor', async () => {
+    expect(ENGINE_V1_ROUTES.signInCallback).toBe('/v1/sign-in/callback');
+    expect(ENGINE_V1_ROUTES.signInSecret).toBe('/v1/sign-in/secret');
+
+    const withSecret: SignInSecretRequest = {
+      kind: 'oauth_app',
+      source: 'demo-source',
+      client_id: 'client-1',
+      client_secret: 'secret-1',
+    };
+    const withoutSecret: SignInSecretRequest = {
+      kind: 'oauth_app',
+      source: 'demo-source',
+      client_id: 'client-2',
+    };
+    const secretReply: SignInSecretResponse = { ok: true };
+
+    const steps: readonly SignInStep[] = [
+      { kind: 'open_address', address: 'https://auth.example.test/authorize' },
+      { kind: 'show_code', form: 'qr', code: 'QR-DATA' },
+      { kind: 'show_code', form: 'code', code: '1234-5678' },
+      { kind: 'owner_step', step: 'app_registration_at_terminal' },
+      { kind: 'done' },
+    ];
+    const setupResults: readonly ManageResult[] = steps.map((sign_in) => ({
+      action: 'setup',
+      summary: 'Next sign-in step',
+      sign_in,
+    }));
+
+    const stored: SignInSecretRequest[] = [];
+    const door: SignInDoor = {
+      async openSignIn(input: SignInOpenInput): Promise<SignInOpenOutcome> {
+        if (!input.token) {
+          return { kind: 'refused' };
+        }
+        return {
+          kind: 'redirect',
+          location: 'https://auth.example.test/authorize',
+          cookie_value: 'ck-1',
+          expires_at: 2_000_000,
+        };
+      },
+      async completeCallback(input: SignInCallbackInput): Promise<SignInCallbackOutcome> {
+        if (input.cookie !== 'ck-1' || input.error !== undefined || !input.code) {
+          return 'refused';
+        }
+        return 'done';
+      },
+      async storeSecret(request: SignInSecretRequest): Promise<void> {
+        stored.push(request);
+      },
+    };
+
+    expect(await door.completeCallback({ state: 'st-1', cookie: 'ck-1', code: 'cd-1' })).toBe(
+      'done',
+    );
+    expect(
+      await door.completeCallback({ state: 'st-1', cookie: 'ck-1', error: 'access_denied' }),
+    ).toBe('refused');
+    await door.storeSecret(withSecret);
+    await door.storeSecret(withoutSecret);
+    expect(stored).toHaveLength(2);
+    expect(secretReply.ok).toBe(true);
+    expect(setupResults).toHaveLength(5);
+  });
 });
 
 // Synthetic fake engine client exercising Amendment 13 SurfaceClient conformance
@@ -419,6 +470,9 @@ function createSyntheticApprovalSurfaceClient(): SurfaceClient<
     surfaceKind: 'openclaw',
     async health() {
       return { reachable: true, status: 'ok', engine_version: '2.0.0-alpha.0' };
+    },
+    async limits() {
+      return { engine_version: '2.0.0-alpha.0', limits: [] };
     },
     async list(input, turn) {
       return {
@@ -585,30 +639,12 @@ function createSyntheticManageNameCase(): ReturnType<GateManageNameFactory> {
     getApproval: notUsed,
     decideApproval: notUsed,
     acknowledgeDelivery: notUsed,
+    needsYou: notUsed,
     async manage(_caller, op) {
       const resolvedLabels: string[] = [];
       let nextOp: ManageOperation = op;
 
-      if (op.action === 'setup') {
-        if (op.folder_id !== undefined && op.folder !== undefined) {
-          throw new EngineApiError('bad_request', 'Give folder_id or folder, never both');
-        }
-        if (op.folder !== undefined) {
-          const matches = resolveNames(op.folder, ['folder']);
-          const winner = pickUniqueCandidate(op.folder, matches);
-          if (!winner) {
-            return {
-              status: 'done',
-              action: 'setup',
-              summary: `Could not uniquely resolve folder "${op.folder}"`,
-              candidates: matches,
-            };
-          }
-          resolvedLabels.push(winner.title);
-          const { folder: _dropped, ...rest } = op;
-          nextOp = { ...rest, folder_id: winner.id };
-        }
-      } else if (op.action === 'privacy') {
+      if (op.action === 'privacy') {
         if (op.item_id !== undefined && op.item !== undefined) {
           throw new EngineApiError('bad_request', 'Give item_id or item, never both');
         }
@@ -638,46 +674,12 @@ function createSyntheticManageNameCase(): ReturnType<GateManageNameFactory> {
           const { target: _dropped, ...rest } = op;
           nextOp = { ...rest, target_id: winner.id };
         }
-      } else if (op.action === 'people') {
-        if (op.person_id !== undefined && op.person !== undefined) {
-          throw new EngineApiError('bad_request', 'Give person_id or person, never both');
-        }
-        if (op.other_person_id !== undefined && op.other_person !== undefined) {
-          throw new EngineApiError(
-            'bad_request',
-            'Give other_person_id or other_person, never both',
-          );
-        }
-        if (op.target_id !== undefined && op.target !== undefined) {
-          throw new EngineApiError('bad_request', 'Give target_id or target, never both');
-        }
-        if (op.person !== undefined) {
-          const matches = resolveNames(op.person, ['person']);
-          const winner = pickUniqueCandidate(op.person, matches);
-          if (!winner) {
-            return {
-              status: 'done',
-              action: 'people',
-              summary: `Multiple or no matches for "${op.person}"`,
-              candidates: matches,
-            };
-          }
-          resolvedLabels.push(winner.title);
-          const { person: _dropped, ...rest } = op;
-          nextOp = { ...rest, person_id: winner.id };
-        }
       }
 
       executorCalls.push(nextOp);
       const suffix = resolvedLabels.length > 0 ? ` (${resolvedLabels.join(', ')})` : '';
-      if (nextOp.action === 'setup') {
-        return { status: 'done', action: 'setup', summary: `Applied${suffix}` };
-      }
       if (nextOp.action === 'privacy') {
         return { status: 'done', action: 'privacy', summary: `Applied${suffix}` };
-      }
-      if (nextOp.action === 'people') {
-        return { status: 'done', action: 'people', summary: `Applied${suffix}` };
       }
       throw new EngineApiError('bad_request', 'Unsupported action');
     },

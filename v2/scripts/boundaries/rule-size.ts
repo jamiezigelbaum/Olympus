@@ -13,7 +13,9 @@ import {
 
 const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
   'packages/memory-core': 15_000,
-  'packages/olympus': 10_000,
+  // Working ceiling for Milestone 1, as for the core (Amendment 46 part 6c); final ceilings are
+  // Gate 1's, with Jamie.
+  'packages/olympus': 15_000,
   'packages/models': 5_000,
   'packages/extract': 2_500,
   'packages/lifecycle': 1_500,

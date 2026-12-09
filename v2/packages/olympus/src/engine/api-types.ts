@@ -1,4 +1,4 @@
-// Engine local loopback HTTP API types (`/v1/*`, Plan 5.2, 6, 11.8, 11.10, 11.11).
+// Engine local loopback HTTP API types (`/v1/*`, Plan 5.2, 6, 11.8, 11.10, 11.11, Amendments 44, 46).
 // Reuses all verb and domain types from `@olympus/memory-core`; never restates them.
 
 import type {
@@ -14,28 +14,33 @@ import type {
   ItemFilter,
   Level,
   LimitName,
+  LimitsResponse,
   ListInput,
   ListResult,
-  ModelJob,
   ModelJobAssignment,
   NormalizedBatch,
   OwnerRule,
   OwnerRuleTargetKind,
-  Person,
   ReadInput,
   ReadOrder,
   ReadResult,
   ResolvedLimitEntry,
   SearchInput,
   SearchResult,
-  SyncMode,
   TurnFacts,
   VerbOutcome,
 } from '@olympus/memory-core';
 
 import type { SecureSendMode } from '../contracts.ts';
 
-export type { ApprovalDecisionChannel, AttachmentSummary, ItemFilter, ReadOrder, SecureSendMode };
+export type {
+  ApprovalDecisionChannel,
+  AttachmentSummary,
+  ItemFilter,
+  LimitsResponse,
+  ReadOrder,
+  SecureSendMode,
+};
 
 // --- Canonical /v1 route paths ---
 
@@ -51,6 +56,18 @@ export const ENGINE_V1_ROUTES = {
   approvalDecide: '/v1/approvals/:approval_id/decide',
   deliveryAck: '/v1/delivery/:delivery_id/ack',
   ingest: '/v1/ingest',
+  /**
+   * `GET /v1/limits`, rule `surface` (any token not revoked, no turn; L0 Amendment 46, part 1).
+   * The engine answers `LimitsResponse` from the limits it loaded at step 1 of its startup order;
+   * the gate is not asked; the reply holds limit names and numbers and nothing of the owner's.
+   */
+  limits: '/v1/limits',
+  /**
+   * `GET /v1/status`, dashboard only (rule `dashboard`; L0 Amendment 46, part 2).
+   * Answers the bare `StatusResponse`, which is the `data` of the gate's status result for that
+   * unlocked session; no surface client calls it. Surfaces and the CLI ask `manage` with
+   * `{ action: 'status' }` and their turn.
+   */
   status: '/v1/status',
   health: '/v1/health',
   unlockStatus: '/v1/unlock/status',
@@ -59,6 +76,29 @@ export const ENGINE_V1_ROUTES = {
   unlockVerifyPhrase: '/v1/unlock/verify-phrase',
   unlockRedeemLink: '/v1/unlock/redeem-link',
   unlockRevoke: '/v1/unlock/revoke',
+  /**
+   * `GET /v1/sign-in/open`, no bearer (L0 Amendment 46, part 4).
+   * Its only authority is one open token made with the sign-in that an approved `connect_source`
+   * began, used once, ended with that approval and with the process; it answers a redirect to the
+   * provider's sign-in address and sets one cookie holding a random value kept with the sign-in
+   * that names nothing; anything else gets the fixed page, no outbound request and no write.
+   */
+  signInOpen: '/v1/sign-in/open',
+  /**
+   * `GET /v1/sign-in/callback`, no bearer (L0 Amendments 44, 46).
+   * Answered only to a request that carries the cookie set by `GET /v1/sign-in/open` for that
+   * sign-in and the single-use `state` of that sign-in begun by an approved `connect_source`,
+   * ended with that approval and with the process; anything else gets one fixed page, no outbound
+   * request and no write. The query is never logged or echoed; the reply carries no value from the
+   * request, the provider or an error.
+   */
+  signInCallback: '/v1/sign-in/callback',
+  /**
+   * `POST /v1/sign-in/secret`, rule `dashboard_or_cli`, never a surface token (L0 Amendment 44).
+   * Body is `SignInSecretRequest`; reply is `SignInSecretResponse` (`{ ok: true }`). Values are
+   * stored only through the credential store and appear in no reply and no log line.
+   */
+  signInSecret: '/v1/sign-in/secret',
 } as const;
 
 // --- Shared error envelope ---
@@ -101,9 +141,12 @@ export interface VerbReadRequest {
   readonly turn: TurnFacts;
 }
 /**
- * Host-only wire result for /v1/verbs/read. A surface sends `direct_send_handoff`, acknowledges it,
- * removes this field and passes the rest of the engine's reply on unchanged; it composes nothing
- * (L0 Amendment 40).
+ * Host-only wire result for `/v1/verbs/read` (L0 Amendments 40, 46).
+ * In a read reply that carries `direct_send_handoff`, the handed-over items' entries say
+ * `send_not_confirmed` and the reply has no `direct_send` receipt. The surface sends,
+ * acknowledges via `/v1/delivery/:delivery_id/ack` and gives the model the acknowledgement's
+ * `result`, or, when it cannot acknowledge, the read's reply with `direct_send_handoff` removed;
+ * it composes nothing (Amendment 40 stands).
  */
 export interface EngineReadResult extends ReadResult {
   readonly direct_send_handoff?: DirectSendHandoff;
@@ -140,39 +183,23 @@ export type ManageSetupOp = {
     | 'connect_source'
     | 'disconnect_source'
     | 'sync_now'
-    | 'set_folder_sync_mode'
-    | 'import_archive'
     | 'open_dashboard_link'
     | 'set_limit'
     | 'set_policy'
-    | 'continue_spending_cap'
-    | 'register_secure_agent'
-    | 'revoke_secure_agent';
+    | 'continue_spending_cap';
   readonly source?: string;
   readonly account_id?: string;
-  readonly folder_id?: string;
-  /** A folder's name or path, for `set_folder_sync_mode` (Amendment 15; mutually exclusive with `folder_id`). */
-  readonly folder?: string;
-  readonly sync_mode?: SyncMode | null;
-  readonly archive_path?: string;
   readonly limit_name?: LimitName;
   readonly limit_value?: number;
   readonly policy_prompt?: string;
   readonly secure_send_mode?: SecureSendMode;
   readonly bucket?: string;
   readonly new_daily_cap_microusd?: number;
-  readonly agent_name?: string;
 };
 
 export type ManagePrivacyOp = {
   readonly action: 'privacy';
-  readonly op:
-    | 'set_item_level'
-    | 'set_rule'
-    | 'remove_rule'
-    | 'inspect_item'
-    | 'sample_labelled'
-    | 'list_rules';
+  readonly op: 'set_item_level' | 'set_rule' | 'remove_rule' | 'inspect_item' | 'list_rules';
   readonly item_id?: string;
   /** An item's title (Amendment 15; mutually exclusive with `item_id`). */
   readonly item?: string;
@@ -182,7 +209,6 @@ export type ManagePrivacyOp = {
   /** The name of the rule's target, with `target_kind` (Amendment 15; mutually exclusive with `target_id`). */
   readonly target?: string;
   readonly rule_id?: string;
-  readonly sample_size?: number;
   /**
    * `op: 'list_rules'` only (Amendment 41): the page size, `LIST_DEFAULT_LIMIT` when absent, refused
    * above `LIST_MAX_LIMIT`.
@@ -190,37 +216,6 @@ export type ManagePrivacyOp = {
   readonly limit?: number;
   /** `op: 'list_rules'` only (Amendment 41): the `next_cursor` of the page before. */
   readonly cursor?: string;
-};
-
-export type ManagePeopleOp = {
-  readonly action: 'people';
-  readonly op: 'list' | 'merge' | 'split' | 'rename' | 'not_the_same' | 'tag_about';
-  readonly person_id?: string;
-  /** A person's name (Amendment 15; mutually exclusive with `person_id`). */
-  readonly person?: string;
-  readonly other_person_id?: string;
-  /** The other person's name (Amendment 15; mutually exclusive with `other_person_id`). */
-  readonly other_person?: string;
-  readonly identity_id?: string;
-  readonly display_name?: string;
-  readonly target_kind?: 'item' | 'folder';
-  readonly target_id?: string;
-  /** The target item's title or folder's name (Amendment 15; mutually exclusive with `target_id`). */
-  readonly target?: string;
-  /**
-   * `op: 'list'` only (Amendment 29): the page size, `LIST_DEFAULT_LIMIT` when absent, refused
-   * above `LIST_MAX_LIMIT`.
-   */
-  readonly limit?: number;
-  /** `op: 'list'` only (Amendment 29): the `next_cursor` of the page before. */
-  readonly cursor?: string;
-};
-
-export type ManageModelsOp = {
-  readonly action: 'models';
-  readonly op: 'show' | 'set_job_models';
-  readonly job?: ModelJob;
-  readonly model_short_names?: readonly string[];
 };
 
 export type ManageUndoOp = {
@@ -248,8 +243,6 @@ export type ManageOperation =
   | ManageDoctorOp
   | ManageSetupOp
   | ManagePrivacyOp
-  | ManagePeopleOp
-  | ManageModelsOp
   | ManageUndoOp;
 
 export type ManageAction = ManageOperation['action'];
@@ -266,14 +259,17 @@ export interface DoctorCheck {
   readonly message: string;
 }
 
-export interface LabelSampleEntry {
-  readonly item_id: string;
-  readonly source: string;
-  readonly title: string | null;
-  readonly level: Level;
-  readonly tier_source: string;
-  readonly reason?: string;
-}
+/**
+ * Closed next-step union for a source sign-in on a `setup` management result
+ * (L0 Amendments 44, 46).
+ * `open_address` carries the engine's own open address (`/v1/sign-in/open`), never the provider's,
+ * so the app's id, the sign-in's `state` and its challenge reach no reply and no model.
+ */
+export type SignInStep =
+  | { readonly kind: 'open_address'; readonly address: string }
+  | { readonly kind: 'show_code'; readonly form: 'qr' | 'code'; readonly code: string }
+  | { readonly kind: 'owner_step'; readonly step: 'app_registration_at_terminal' }
+  | { readonly kind: 'done' };
 
 export type ManageResult =
   | {
@@ -294,6 +290,9 @@ export type ManageResult =
       readonly dashboard_url?: string;
       readonly approval_required?: ApprovalPromptRef;
       readonly candidates?: readonly DisambiguationCandidate[];
+      /** Typed next step for a source sign-in (L0 Amendment 44). */
+      readonly sign_in?: SignInStep;
+      /** Open detail bag; never carries an address, a code or a secret (L0 Amendment 44). */
       readonly detail?: Readonly<Record<string, unknown>>;
     }
   | {
@@ -303,28 +302,9 @@ export type ManageResult =
       readonly rules?: readonly OwnerRule[];
       /** More rules follow (`op: 'list_rules'`, Amendment 41); absent on the last page. */
       readonly next_cursor?: string;
-      readonly sample?: readonly LabelSampleEntry[];
       readonly approval_required?: ApprovalPromptRef;
       readonly candidates?: readonly DisambiguationCandidate[];
       readonly detail?: Readonly<Record<string, unknown>>;
-    }
-  | {
-      readonly action: 'people';
-      readonly summary: string;
-      readonly change_id?: string;
-      readonly people?: readonly Person[];
-      /** More people follow (`op: 'list'`, Amendment 29); absent on the last page. */
-      readonly next_cursor?: string;
-      readonly approval_required?: ApprovalPromptRef;
-      readonly candidates?: readonly DisambiguationCandidate[];
-    }
-  | {
-      readonly action: 'models';
-      readonly summary: string;
-      readonly change_id?: string;
-      readonly assignments: readonly ModelJobAssignment[];
-      readonly test_score?: Readonly<Record<string, number | string>>;
-      readonly approval_required?: ApprovalPromptRef;
     }
   | {
       readonly action: 'undo';
@@ -341,10 +321,8 @@ export type ApprovalKind =
   | 'send_secure'
   | 'lower_level'
   | 'connect_source'
-  | 'move_model_to_provider'
   | 'continue_spending_cap'
   | 'raise_privacy_limit'
-  | 'register_secure_agent'
   | 'scheduled_job_grant'
   | 'switch_to_send_it';
 
@@ -397,7 +375,7 @@ export interface ApprovalCheckResponse {
   readonly approval_required?: ApprovalPromptRef;
 }
 
-// --- /v1/delivery/:delivery_id/ack (Plan 6, P8, P11) ---
+// --- /v1/delivery/:delivery_id/ack (Plan 6, P8, P11, L0 Amendment 46, part 3) ---
 
 export interface DeliveryAckRequest {
   readonly status: 'sent' | 'failed';
@@ -405,8 +383,31 @@ export interface DeliveryAckRequest {
   readonly parts_sent?: number;
 }
 
+/**
+ * Closed list of refusal codes for `POST /v1/delivery/:delivery_id/ack` and
+ * `Gate.acknowledgeDelivery` (L0 Amendment 46, part 3).
+ * An acknowledgement the gate does not know, from another token, or after the record's time
+ * (`TURN_FALLBACK_WINDOW_MS`) is refused with a code from this list (carried in
+ * `EngineApiError.detail` as `{ reason: DeliveryAckRefusalCode }`) and changes nothing.
+ */
+export const DELIVERY_ACK_REFUSAL_CODES = {
+  unknown_delivery: 'the gate holds no pending delivery record for this id',
+  expired: 'the delivery record window has passed',
+  caller_mismatch: 'the caller token does not match the token that received the handoff',
+} as const;
+export type DeliveryAckRefusalCode = keyof typeof DELIVERY_ACK_REFUSAL_CODES;
+
+/**
+ * Reply for `POST /v1/delivery/:delivery_id/ack` (L0 Amendment 46, part 3).
+ * For `status: 'sent'`, `result` is the read's reply with the handed-over entries at
+ * `sent_to_owner` and the `direct_send` receipt; for `status: 'failed'`, `result` is the read's
+ * reply as it was (`send_not_confirmed`, no receipt). The surface sends, acknowledges and gives
+ * the model this `result`, or, when it cannot acknowledge, the read's reply with the handoff
+ * removed; it composes nothing (Amendment 40 stands).
+ */
 export interface DeliveryAckResponse {
   readonly acknowledged: true;
+  readonly result: ReadResult;
 }
 
 // --- /v1/ingest (Plan 11.8, 11.10, R31, L0 Amendment 21) ---
@@ -422,7 +423,16 @@ export interface IngestRequest extends IngestEnvelope {
   readonly batch: NormalizedBatch;
 }
 
-// --- /v1/status (Plan 5.2, 10, 11.8, 13) ---
+// --- /v1/limits (L0 Amendment 46, part 1) ---
+// `GET /v1/limits`, rule `surface` (any token not revoked, no turn). The engine answers
+// `LimitsResponse` (re-exported from `@olympus/memory-core`) from the limits it loaded at step 1
+// of its startup order; the gate is not asked; the reply holds limit names and numbers and nothing
+// of the owner's.
+
+// --- /v1/status (Plan 5.2, 10, 11.8, 13, L0 Amendment 46, part 2) ---
+// `GET /v1/status` is dashboard only (rule `dashboard`) and answers the bare `StatusResponse`,
+// which is the `data` of the gate's status result for that unlocked session; no surface client
+// calls it. Surfaces and the CLI ask `manage` with `{ action: 'status' }` and their turn.
 
 export type NeedsYouKind =
   | 'reconnect_source'
@@ -579,4 +589,38 @@ export interface UnlockRevokeRequest {
 
 export interface UnlockRevokeResponse {
   readonly revoked: boolean;
+}
+
+// --- /v1/sign-in/* (L0 Amendments 44, 46) ---
+// `GET /v1/sign-in/open` (no bearer): its only authority is one open token made with the sign-in
+// that an approved `connect_source` began, used once, ended with that approval and with the
+// process. It answers a redirect to the provider's sign-in address and sets one cookie holding a
+// random value kept with the sign-in that names nothing; anything else gets the fixed page, no
+// outbound request and no write.
+// `GET /v1/sign-in/callback` (no bearer): answered only to a request that carries that cookie and
+// the single-use `state` of that sign-in (consumed before any code exchange), ended with that
+// approval and with the process. Anything else gets one fixed page, no outbound request and no
+// write. The query is never logged or echoed; the reply is one of two fixed pages and carries no
+// value from the request, the provider or an error.
+
+/**
+ * Request body for `POST /v1/sign-in/secret` (rule `dashboard_or_cli`, never a surface token;
+ * L0 Amendment 44).
+ * One member now (`oauth_app`); a pasted key joins this union with the first source that needs
+ * one. The values are stored only through the credential store and appear in no reply and no
+ * log line.
+ */
+export type SignInSecretRequest = {
+  readonly kind: 'oauth_app';
+  readonly source: string;
+  readonly client_id: string;
+  readonly client_secret?: string;
+};
+
+/**
+ * Fixed reply for `POST /v1/sign-in/secret` (L0 Amendment 44).
+ * Carries no value from the request or the credential store.
+ */
+export interface SignInSecretResponse {
+  readonly ok: true;
 }
