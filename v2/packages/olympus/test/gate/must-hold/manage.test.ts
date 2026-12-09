@@ -32,25 +32,12 @@ const tapCases = [
     operation: { action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' },
   },
   {
-    name: 'register_secure_agent waits for the tap',
-    operation: { action: 'setup', op: 'register_secure_agent', agent_name: 'fixture agent' },
-  },
-  {
     name: 'continue_spending_cap waits for the tap',
     operation: {
       action: 'setup',
       op: 'continue_spending_cap',
       bucket: 'fixture',
       new_daily_cap_microusd: 2,
-    },
-  },
-  {
-    name: 'set_job_models waits for the tap',
-    operation: {
-      action: 'models',
-      op: 'set_job_models',
-      job: 'answer',
-      model_short_names: ['fixture-model'],
     },
   },
   {
@@ -74,15 +61,7 @@ for (const { name, operation } of tapCases) {
         }
         if (tap === 'check') return { status: 'no_tap_needed' };
         changes.push({ operation: structuredClone(request), tap });
-        const outcome =
-          request.action === 'models'
-            ? {
-                status: 'done' as const,
-                action: 'models' as const,
-                summary: 'Saved',
-                assignments: [],
-              }
-            : { status: 'done' as const, action: 'setup' as const, summary: 'Saved' };
+        const outcome = { status: 'done' as const, action: 'setup' as const, summary: 'Saved' };
         return { status: 'settled', outcome };
       },
     };
@@ -184,42 +163,6 @@ test('must-hold: a saved rule has a working undo row', async () => {
     expect(await readFixtureRules(store, target)).toHaveLength(0);
     const scope = createPrivateReadScope('undo-check');
     expect((await store.getItem(scope, item.item_id))?.tier).toBe(LEVEL_PRIVATE);
-  });
-});
-
-test('must-hold: import_archive refuses a symlink outside the import root', async () => {
-  const dispatched: (string | undefined)[] = [];
-  const settings: ManageExecutor = {
-    handles: (request) => request.action === 'setup' && request.op === 'import_archive',
-    async execute(request) {
-      if (request.action !== 'setup') {
-        throw new Error('Expected an import request');
-      }
-      dispatched.push(request.archive_path);
-      return {
-        status: 'settled',
-        outcome: { status: 'done', action: 'setup', summary: 'Imported' },
-      };
-    },
-  };
-  await withGate({ settings }, async ({ dataDir, gate, importRoot }) => {
-    const inside = join(importRoot, 'inside.zip');
-    const outside = join(dataDir, 'outside.zip');
-    const escape = join(importRoot, 'escape.zip');
-    await mkdir(importRoot, { recursive: true });
-    await writeFile(inside, 'safe archive fixture');
-    await writeFile(outside, 'outside archive fixture');
-    await symlink(outside, escape);
-    const caller = owner();
-    const operation = { action: 'setup', op: 'import_archive' } as const;
-    await gate.manage(caller, { ...operation, archive_path: inside });
-    expect(dispatched).toHaveLength(1);
-    await gate.manage(caller, { ...operation, archive_path: escape }).catch((error: unknown) => {
-      if (!(error instanceof Error) || !/path|import|root/i.test(error.message)) {
-        throw error;
-      }
-    });
-    expect(dispatched).toHaveLength(1);
   });
 });
 

@@ -150,10 +150,16 @@ test('must-hold: who asks', async () => {
           if (tap === 'check') {
             return { status: 'needs_tap', kind: 'lower_level', summary: probeSummary };
           }
-          if (operation.action !== 'models') throw new Error('Unexpected fixture operation');
+          if (operation.action !== 'doctor') throw new Error('Unexpected fixture operation');
           return {
             status: 'settled',
-            outcome: { status: 'done', action: 'models', summary: probeSummary, assignments: [] },
+            outcome: {
+              status: 'done',
+              action: 'doctor',
+              summary: probeSummary,
+              checks: [],
+              passkeys: [],
+            },
           };
         },
       },
@@ -268,7 +274,7 @@ test('must-hold: who asks', async () => {
               observe('answer empty', label, answer.answer, '');
             }
 
-            const managed = done(await gate.manage(caller, { action: 'models', op: 'show' }));
+            const managed = done(await gate.manage(caller, { action: 'doctor' }));
             observe('manage', label, managed.summary === probeSummary, column.manage);
             const checkTurn = turn ?? required(owner({ session_kind: 'dashboard' }).turn);
             const prompt = await gate.checkApproval(caller, {
