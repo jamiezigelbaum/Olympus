@@ -11,6 +11,7 @@ import type { Verbs } from '../src/contracts/verbs.ts';
 const STORE_METHOD_MAP: Record<keyof Store, true> = {
   // Lifecycle
   close: true,
+  settleJournal: true,
   // Single write path
   upsertItem: true,
   recordJudgeVerdict: true,
@@ -74,6 +75,7 @@ const VERBS_METHOD_MAP: Record<keyof Verbs, true> = {
   read: true,
   search: true,
   answer: true,
+  resolveNames: true,
 };
 
 const QUEUE_METHOD_MAP: Record<keyof Queue, true> = {

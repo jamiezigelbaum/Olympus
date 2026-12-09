@@ -9,7 +9,7 @@ import {
   resolveImportRelativeToV2,
   type ModuleEdge,
 } from '../check-boundaries-ast.ts';
-import { isTestOrConformance, type AddBreach } from './types.ts';
+import { COMPOSITION_ROOT, isTestOrConformance, type AddBreach } from './types.ts';
 
 const SIDE_PACKAGES = new Set(['models', 'extract', 'lifecycle', 'dashboard', 'relay-bridge']);
 const CORE_PACKAGES = new Set(['memory-core', 'olympus']);
@@ -86,6 +86,7 @@ export function checkImportEdges(params: {
     if (
       coreName &&
       CORE_PACKAGES.has(coreName) &&
+      rel !== COMPOSITION_ROOT &&
       importedPkg &&
       SIDE_PACKAGES.has(importedPkg) &&
       !edge.isTypeOnly
@@ -94,7 +95,7 @@ export function checkImportEdges(params: {
         2,
         rel,
         edge.line,
-        `core package "${coreName}" value-imports side package "${importedPkg}" (must be type-only)`,
+        `core package "${coreName}" value-imports side package "${importedPkg}" (must be type-only; only ${COMPOSITION_ROOT} may value-import side packages)`,
       );
     }
 
