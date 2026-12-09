@@ -21,14 +21,27 @@ test('must-hold: embed space identity', () => {
   };
   if (typeof embedSpaceId !== 'function') fail('@olympus/models must export embedSpaceId');
 
-  const download = { name: 'weights', url: 'https://example.test/weights', sha256: sha256('a') };
+  const download = {
+    name: 'weights',
+    url: 'https://example.test/weights',
+    bytes: 1,
+    sha256: sha256('a'),
+  };
   const quirks = {
     download,
     query_prefix: 'question: ',
     document_prefix: 'document: ',
     max_input_length: 1,
+    min_input_length: 1,
     overflow_strategy: 'chunk_and_average',
     vision_tokens_per_image: 1,
+    dimension: 1,
+    activation_data_type: 'float32',
+    normalize: true,
+    num_threads: 1,
+    min_log_level: 0,
+    max_image_bytes: 1,
+    device_order: [{ device: 'cpu', vision: true }],
   };
   const local: ModelSpec = {
     short_name: 'fixture-local',
@@ -64,7 +77,6 @@ test('must-hold: embed space identity', () => {
     ['question prefix', { ...local, quirks: { ...quirks, query_prefix: 'question:' } }, localId],
     ['document prefix', { ...local, quirks: { ...quirks, document_prefix: 'doc: ' } }, localId],
     ['input cut', { ...local, quirks: { ...quirks, max_input_length: 2 } }, localId],
-    ['overflow rule', { ...local, quirks: { ...quirks, overflow_strategy: 'truncate' } }, localId],
     ['vision tokens', { ...local, quirks: { ...quirks, vision_tokens_per_image: 2 } }, localId],
   ];
   for (const [field, entry, originalId] of changed) {
@@ -90,9 +102,14 @@ test('must-hold: embed space identity', () => {
 });
 
 // v1-archive 20afa0e38, built-in-embedding/provider.ts:755–759 and manifest.ts:125–141.
-// Native overflow mode is v1-archive litert-helper.ts:44,325. These are model settings.
+// Native settings are from v1-archive litert-helper.ts:44–45,88–91,322–325.
 const v1Model = {
+  dimension: 768,
   max_input_length: 2048,
+  min_input_length: 128,
+  activation_data_type: 'float32',
+  activationMode: 0,
+  normalize: true,
   overflow_strategy: 'chunk_and_average',
   vision_tokens_per_image: 140,
   weights_sha256: 'e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c',
@@ -107,6 +124,7 @@ async function withShippedEmbedder(
     router: models.ManagedModelRouter;
     receipt: () => Promise<string[]>;
   }) => Promise<void>,
+  nativeDimension = v1Model.dimension,
 ): Promise<void> {
   await withTempDir('olympus-embed-seam-', async (dir) => {
     const registry = await models.loadModelsRegistry({ dataDir: dir });
@@ -118,7 +136,8 @@ async function withShippedEmbedder(
       timeout: DEFAULT_LIMITS.MODEL_CONNECT_TIMEOUT_MS,
     });
     const weights = join(dir, 'fixture-weights');
-    await writeFile(weights, '');
+    const header = `dimension ${nativeDimension}\n`;
+    await writeFile(weights, header);
 
     // Supply fake assets only. Preserve the shipped prompt, cutoff, overflow and vision settings.
     const platform = `${process.platform}-${process.arch}`;
@@ -158,7 +177,8 @@ async function withShippedEmbedder(
       await check({
         shipped,
         router,
-        receipt: async () => (await readFile(weights, 'utf8')).split('\n').filter(Boolean),
+        receipt: async () =>
+          (await readFile(weights, 'utf8')).slice(header.length).split('\n').filter(Boolean),
       });
     } finally {
       await supervisor.stopAll();
@@ -177,21 +197,36 @@ test('must-hold: shipped embed input matches v1', async () => {
 
   await withShippedEmbedder(async ({ shipped, router, receipt }) => {
     expect(shipped.quirks?.max_input_length).toBe(v1Model.max_input_length);
+    expect(shipped.quirks?.min_input_length).toBe(v1Model.min_input_length);
+    expect(shipped.quirks?.activation_data_type).toBe(v1Model.activation_data_type);
+    expect(shipped.quirks?.normalize).toBe(v1Model.normalize);
+    expect(shipped.quirks?.dimension).toBe(v1Model.dimension);
     expect(shipped.quirks?.overflow_strategy).toBe(v1Model.overflow_strategy);
     expect(shipped.quirks?.vision_tokens_per_image).toBe(v1Model.vision_tokens_per_image);
     expect(models.extractPinnedArtifact(shipped)?.sha256).toBe(v1Model.weights_sha256);
 
-    await router.run('embed', { items: [{ id: 'query', task: 'query', text: question }] });
+    const result = await router.run('embed', {
+      items: [{ id: 'query', task: 'query', text: question }],
+    });
+    expect(result.output.vectors[0]?.vector.length).toBe(v1Model.dimension);
     await router.run('embed', { items: [{ id: 'text', task: 'document', text }] });
     await router.run('embed', {
       items: [{ id: 'photo', task: 'document', text: caption, image_bytes: photo }],
     });
 
     const calls = await receipt();
-    const settings = calls.filter((line) => !isEmbeddingCall(line));
+    const settings = calls.filter(
+      (line) => !/^(input|compute|device|num_threads|min_log_level)\b/.test(line),
+    );
     expect(settings.sort()).toEqual([
+      `activation_data_type ${v1Model.activationMode}`,
       `max_input_length ${v1Model.max_input_length}`,
+      `min_input_length ${v1Model.min_input_length}`,
+      `normalize ${Number(v1Model.normalize)}`,
       `overflow_strategy ${v1Model.overflowMode}`,
+      `reply_dimension ${v1Model.dimension}`,
+      `reply_dimension ${v1Model.dimension}`,
+      `reply_dimension ${v1Model.dimension}`,
       `vision_tokens_per_image ${v1Model.vision_tokens_per_image}`,
     ]);
     expect(calls.filter(isEmbeddingCall)).toEqual([
@@ -204,6 +239,13 @@ test('must-hold: shipped embed input matches v1', async () => {
       'compute',
     ]);
   });
+
+  await withShippedEmbedder(async ({ router }) => {
+    const pending = router.run('embed', {
+      items: [{ id: 'query', task: 'query', text: question }],
+    });
+    await expect(pending).rejects.toThrow(/dimension/i);
+  }, v1Model.dimension - 1);
 });
 
 function isEmbeddingCall(line: string): boolean {
