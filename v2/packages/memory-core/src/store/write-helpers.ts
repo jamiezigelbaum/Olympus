@@ -345,17 +345,22 @@ export function resolveWriteTier(p: {
   let screenedHash: string | null = p.bodyHash ?? p.ex?.screened_hash ?? null;
 
   if (imp) {
-    const effRule =
-      ownTier !== null && ancTier !== null && ancTier > ownTier
-        ? { tier: ancTier, tierSource: 'owner_rule' as const }
-        : ownTier !== null
-          ? { tier: ownTier, tierSource: row.own_source! }
-          : ancTier !== null
-            ? { tier: ancTier, tierSource: 'owner_rule' as const }
-            : null;
-    if (effRule && effRule.tier > imp.settled_tier) {
-      tier = effRule.tier;
-      tierSource = effRule.tierSource;
+    screenedHash = imp.screened_hash ?? screenedHash;
+    if (ownTier !== null) {
+      if (ancTier !== null && ancTier > ownTier) {
+        tier = ancTier;
+        tierSource = 'owner_rule';
+      } else {
+        tier = ownTier;
+        tierSource = row.own_source!;
+      }
+    } else if (
+      ancTier !== null &&
+      (ancTier > imp.settled_tier ||
+        (imp.settled_tier_source === 'pending' && ancTier === imp.settled_tier))
+    ) {
+      tier = ancTier;
+      tierSource = 'owner_rule';
     } else {
       tier = imp.settled_tier;
       tierSource = imp.settled_tier_source;
@@ -363,7 +368,6 @@ export function resolveWriteTier(p: {
       judgeVersion = imp.judge_version ?? null;
       judgedHash = imp.judged_hash ?? null;
       judgedAt = imp.judged_at ?? null;
-      screenedHash = imp.screened_hash ?? screenedHash;
     }
   } else if (ownTier === null && p.ex && !p.bodyChanged && p.ex.tier_source !== 'owner_rule') {
     tier = p.ex.tier;

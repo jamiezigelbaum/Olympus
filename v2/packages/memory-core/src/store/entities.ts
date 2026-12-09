@@ -52,6 +52,7 @@ import {
   parseItemOriginal,
 } from './helpers.ts';
 import { applyJoinPeople, applyUpsertIdentity, findIdentityByKey } from './people.ts';
+import { recomputeFolderSubtree } from './rules.ts';
 
 function readActiveIndexVersion(db: SqliteDatabase): string | null {
   const row = db
@@ -240,37 +241,50 @@ export function createStoreEntities(
     },
 
     async upsertFolder(i: UpsertFolderInput): Promise<Folder> {
+      const groupingKind = i.grouping_kind ?? 'folder';
       return written(
-        db
-          .prepare(
-            `INSERT INTO folders(id, account_id, external_id, grouping_kind, name,
-               parent_folder_id, path, sync_mode, metadata_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(account_id, grouping_kind, external_id) DO UPDATE SET
-               name = excluded.name,
-               parent_folder_id = CASE WHEN ? = 1 THEN excluded.parent_folder_id
-                 ELSE folders.parent_folder_id END,
-               path = CASE WHEN ? = 1 THEN excluded.path ELSE folders.path END,
-               sync_mode = CASE WHEN ? = 1 THEN excluded.sync_mode ELSE folders.sync_mode END,
-               metadata_json = COALESCE(?, folders.metadata_json)
-             RETURNING *`,
-            'folder_upsert',
-          )
-          .get<Folder>(
-            i.id ?? randomUUID(),
-            i.account_id,
-            i.external_id,
-            i.grouping_kind ?? 'folder',
-            i.name,
-            i.parent_folder_id ?? null,
-            i.path ?? null,
-            i.sync_mode ?? null,
-            i.metadata_json ?? '{}',
-            i.parent_folder_id !== undefined ? 1 : 0,
-            i.path !== undefined ? 1 : 0,
-            i.sync_mode !== undefined ? 1 : 0,
-            i.metadata_json ?? null,
-          )!,
+        db.transaction(() => {
+          const prev = db
+            .prepare(
+              'SELECT parent_folder_id FROM folders WHERE account_id = ? AND grouping_kind = ? AND external_id = ?',
+              'folder_get_prev',
+            )
+            .get<{ parent_folder_id: string | null }>(i.account_id, groupingKind, i.external_id);
+          const folder = db
+            .prepare(
+              `INSERT INTO folders(id, account_id, external_id, grouping_kind, name,
+                 parent_folder_id, path, sync_mode, metadata_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(account_id, grouping_kind, external_id) DO UPDATE SET
+                 name = excluded.name,
+                 parent_folder_id = CASE WHEN ? = 1 THEN excluded.parent_folder_id
+                   ELSE folders.parent_folder_id END,
+                 path = CASE WHEN ? = 1 THEN excluded.path ELSE folders.path END,
+                 sync_mode = CASE WHEN ? = 1 THEN excluded.sync_mode ELSE folders.sync_mode END,
+                 metadata_json = COALESCE(?, folders.metadata_json)
+               RETURNING *`,
+              'folder_upsert',
+            )
+            .get<Folder>(
+              i.id ?? randomUUID(),
+              i.account_id,
+              i.external_id,
+              groupingKind,
+              i.name,
+              i.parent_folder_id ?? null,
+              i.path ?? null,
+              i.sync_mode ?? null,
+              i.metadata_json ?? '{}',
+              i.parent_folder_id !== undefined ? 1 : 0,
+              i.path !== undefined ? 1 : 0,
+              i.sync_mode !== undefined ? 1 : 0,
+              i.metadata_json ?? null,
+            )!;
+          if (prev && prev.parent_folder_id !== folder.parent_folder_id) {
+            recomputeFolderSubtree(db, limits, folder.id, Date.now());
+          }
+          return folder;
+        })(),
       );
     },
 

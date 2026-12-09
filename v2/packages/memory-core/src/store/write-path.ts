@@ -181,7 +181,7 @@ function writeItemContent(
 
   const inh = resolveChildFields(u, ex, effectiveEx, parent, exInh, now);
   const accountId = u ? u.account_id : ex!.account_id;
-  const source = u ? u.source : ex!.source;
+  const source = ex ? ex.source : u!.source;
   const externalId = u ? u.external_id : ex!.external_id;
   const part = u?.part ?? effectiveEx?.part ?? ex?.part ?? 'default';
   const mediaKind = u ? u.media_kind : ex!.media_kind;
@@ -326,7 +326,7 @@ function writeItemContent(
       db.prepare('DELETE FROM child_inheritance WHERE item_id = ?', 'write_del_inh').run(itemId);
     }
     if (!isExt && inh.followsFolders === 1 && parent) {
-      if (effectiveEx) {
+      if (ex) {
         db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
       }
       db.prepare(
@@ -335,7 +335,7 @@ function writeItemContent(
         'write_copy_pf',
       ).run(itemId, now, parent.id);
     } else if (!isExt && u?.folder_ids !== undefined) {
-      if (effectiveEx) {
+      if (ex) {
         db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
       }
       const ins = db.prepare(
@@ -344,8 +344,8 @@ function writeItemContent(
       );
       for (const fid of u.folder_ids) ins.run(itemId, fid, now);
     }
-    if (!isExt && (callerPeople !== undefined || inheritSender || inheritRecipient)) {
-      if (effectiveEx) {
+    if (!isExt && (callerPeople !== undefined || inheritSender || inheritRecipient || wasDeleted)) {
+      if (ex) {
         db.prepare('DELETE FROM item_people WHERE item_id = ?', 'write_clr_p').run(itemId);
       }
       if (callerPeople && callerPeople.length > 0) {

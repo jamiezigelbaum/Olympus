@@ -179,6 +179,7 @@ export function applyUpsertConversation(
     }
 
     const primary = resolveConversationByExternalId(db, input.account_id, input.external_id);
+    const prevParentId = primary ? primary.conversation.parent_conversation_id : null;
     const stayKind = primary
       ? primary.viaAlias
         ? primary.conversation.kind
@@ -260,7 +261,9 @@ export function applyUpsertConversation(
     for (const go of joined) {
       stay = joinConversationInto(db, stay, go, now);
     }
-    if (joined.length > 0) {
+    const parentChanged =
+      primary !== null && !primary.viaAlias && prevParentId !== stay.parent_conversation_id;
+    if (joined.length > 0 || parentChanged) {
       recomputeConversationSubtree(db, limits, stay.id, now);
     }
 
