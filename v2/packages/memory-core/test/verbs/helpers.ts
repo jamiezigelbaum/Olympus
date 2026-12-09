@@ -3,6 +3,7 @@
 
 import type {
   AnswerEvidenceChunk,
+  AnswerJobCitation,
   ModelCallOptions,
   ModelJob,
   ModelJobAssignment,
@@ -58,6 +59,9 @@ export interface FakeModelRouterOptions {
   ) => number;
   readonly answerDelayMs?: number;
   readonly answerGate?: { readonly wait: () => Promise<void> };
+  readonly answerCitations?: (
+    evidence: readonly AnswerEvidenceChunk[],
+  ) => readonly AnswerJobCitation[];
   readonly onSignal?: (signal?: AbortSignal) => void;
 }
 
@@ -155,11 +159,13 @@ export function createFakeModelRouter(opts: FakeModelRouterOptions = {}): FakeMo
             : 'No readable evidence found for this question.';
         output = {
           text: summary,
-          citations: inp.evidence.map((ev) => ({
-            item_id: ev.item_id,
-            start_char: ev.start_char,
-            end_char: ev.end_char,
-          })),
+          citations:
+            opts.answerCitations?.(inp.evidence) ??
+            inp.evidence.map((ev) => ({
+              item_id: ev.item_id,
+              start_char: ev.start_char,
+              end_char: ev.end_char,
+            })),
         };
       } else {
         throw new Error(`Unsupported fake model job: ${job}`);
