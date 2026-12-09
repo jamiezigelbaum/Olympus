@@ -14,6 +14,7 @@ import {
   type ReadScope,
 } from '../src/types.ts';
 import type { StoreCoreHelpers } from './store.ts';
+import { allOwnerRules } from './owner-rules-pages.ts';
 
 async function effectiveTier(store: Store, scope: ReadScope, itemId: string): Promise<Level> {
   const row = await store.getItem(scope, itemId);
@@ -388,7 +389,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
           });
 
           // Rules moved to personInto; person_about value_json updated to personInto.
-          const intoTierRules = await store.listOwnerRules({
+          const intoTierRules = await allOwnerRules(store, {
             target_kind: 'person',
             target_id: personInto.id,
             rule_kind: 'tier',
@@ -396,9 +397,9 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
           expect(intoTierRules).toHaveLength(1);
           expect(intoTierRules[0]?.tier).toBe(LEVEL_SECURE);
           expect(
-            await store.listOwnerRules({ target_kind: 'person', target_id: personFrom.id }),
+            await allOwnerRules(store, { target_kind: 'person', target_id: personFrom.id }),
           ).toHaveLength(0);
-          const aboutRules = await store.listOwnerRules({
+          const aboutRules = await allOwnerRules(store, {
             target_kind: 'item',
             target_id: itemFrom.item_id,
             rule_kind: 'person_about',
@@ -577,7 +578,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
               }
 
               // When both sides had a tier rule, the more private tier stands on into.
-              const afterTierRules = await store.listOwnerRules({
+              const afterTierRules = await allOwnerRules(store, {
                 target_kind: 'person',
                 target_id: pInto.id,
                 rule_kind: 'tier',
@@ -587,7 +588,7 @@ export function registerStoreIdentitiesConformance(helpers: StoreCoreHelpers): v
                 expect(afterTierRules[0]?.tier).toBe(fromTier > intoTier ? fromTier : intoTier);
               }
               expect(
-                await store.listOwnerRules({ target_kind: 'person', target_id: pFrom.id }),
+                await allOwnerRules(store, { target_kind: 'person', target_id: pFrom.id }),
               ).toHaveLength(0);
             }
           }

@@ -183,6 +183,13 @@ export type ManagePrivacyOp = {
   readonly target?: string;
   readonly rule_id?: string;
   readonly sample_size?: number;
+  /**
+   * `op: 'list_rules'` only (Amendment 41): the page size, `LIST_DEFAULT_LIMIT` when absent, refused
+   * above `LIST_MAX_LIMIT`.
+   */
+  readonly limit?: number;
+  /** `op: 'list_rules'` only (Amendment 41): the `next_cursor` of the page before. */
+  readonly cursor?: string;
 };
 
 export type ManagePeopleOp = {
@@ -294,6 +301,8 @@ export type ManageResult =
       readonly summary: string;
       readonly change_id?: string;
       readonly rules?: readonly OwnerRule[];
+      /** More rules follow (`op: 'list_rules'`, Amendment 41); absent on the last page. */
+      readonly next_cursor?: string;
       readonly sample?: readonly LabelSampleEntry[];
       readonly approval_required?: ApprovalPromptRef;
       readonly candidates?: readonly DisambiguationCandidate[];
