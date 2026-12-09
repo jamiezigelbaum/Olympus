@@ -19,6 +19,10 @@ import {
   type Store,
   type StoreDeps,
 } from '@olympus/memory-core';
+import { createIngestHandler } from '@olympus/memory-core/connectors/ingest';
+import { oauthAccessKey } from '@olympus/memory-core/connectors/oauth';
+import { utcDayString } from '@olympus/memory-core/connectors/spend';
+import { createQueue } from '@olympus/memory-core/queue';
 import { openStore } from '@olympus/memory-core/store';
 // TRIAL-SHIM L4/L6: @olympus/olympus/package.json omits @olympus/connector-x dependency
 import { createXConnector } from '../../../../connectors/x/src/index.ts';
@@ -32,13 +36,6 @@ import {
   holdDataFolder,
   type FileCredentialStoreOptions,
 } from '../../../lifecycle/src/index.ts';
-// TRIAL-SHIM L0/L11: @olympus/memory-core/package.json exports omits ./connectors/ingest, ./connectors/oauth, ./connectors/spend, and ./queue
-import { createIngestHandler } from '../../../memory-core/src/connectors/ingest.ts';
-import { oauthAccessKey } from '../../../memory-core/src/connectors/oauth.ts';
-import { utcDayString } from '../../../memory-core/src/connectors/spend.ts';
-import { createQueue } from '../../../memory-core/src/queue/index.ts';
-// TRIAL-SHIM L0/L2: @olympus/memory-core/package.json exports omits ./secrets
-export { defaultSecretScreen } from '../../../memory-core/src/secrets/index.ts';
 // TRIAL-SHIM L4/L3: @olympus/olympus/package.json omits @olympus/models dependency
 export {
   createDefaultProviders,
@@ -161,14 +158,14 @@ export function createTrialXConnector(apiBaseUrl?: string): Connector {
   if (!apiBaseUrl) return connector;
   const origin = new URL(apiBaseUrl).origin;
   const signed = connector.descriptor.http?.signed ?? [];
-  if (signed.includes(origin)) return connector;
+  if (signed.length === 1 && signed[0] === origin) return connector;
   return {
     ...connector,
     descriptor: Object.freeze({
       ...connector.descriptor,
       http: Object.freeze({
         ...connector.descriptor.http,
-        signed: Object.freeze([...signed, origin]),
+        signed: Object.freeze([origin]),
       }),
     }),
   };
@@ -326,6 +323,8 @@ export function createTrialStatusParts(opts: {
   };
 }
 
+// TRIAL-SHIM L4/L3: EngineDependencies.createModels receives only limits (not store) and no lane
+// exports a ModelSpendLedger backed by Store.
 export function createStoreSpendLedger(getStore: () => Store, limits: Limits): ModelSpendLedger {
   return {
     async checkDailyCap(bucket, dayUtc) {
@@ -351,8 +350,9 @@ export function createStoreSpendLedger(getStore: () => Store, limits: Limits): M
   };
 }
 
-// TRIAL-SHIM L4/trial: no setup connect_source executor exists yet; seed fixture accounts passed
-// via StartEngineOptions.accounts and a synthetic OAuth access token for oauth2 fixture accounts.
+// TRIAL-SHIM L16/trial: no setup source-operations executor exists yet (lane L16); seed fixture
+// accounts passed via StartEngineOptions.accounts and a synthetic OAuth access token for oauth2
+// fixture accounts.
 export async function seedTrialAccounts(opts: {
   readonly store: Store;
   readonly credentials: CredentialStore;

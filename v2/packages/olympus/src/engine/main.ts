@@ -11,6 +11,7 @@ import {
   type ReadScope,
   type Store,
 } from '@olympus/memory-core';
+import { defaultSecretScreen } from '@olympus/memory-core/secrets';
 import { createVerbs } from '@olympus/memory-core/verbs';
 import type { GateBundle } from '../gate/index.ts';
 import { resolveInstall } from '../install-defaults.ts';
@@ -28,7 +29,6 @@ import {
   createTrialStatusParts,
   createTrialXConnector,
   createWhatsAppConnector,
-  defaultSecretScreen,
   embedSpaceId,
   extractPinnedArtifact,
   holdDataFolder,
@@ -61,7 +61,8 @@ function collectOwedParts(modelsDir: string, registry: ModelsRegistry): readonly
     'sort stage',
     'provisioner',
     'privacy inspect_item executor',
-    'people/models/setup manage executors',
+    'source operations executor (L16)',
+    'setup continue_spending_cap executor',
   ];
   const embedSpec = registry.jobs.embed[0];
   const embedArtifact = embedSpec ? extractPinnedArtifact(embedSpec) : null;
