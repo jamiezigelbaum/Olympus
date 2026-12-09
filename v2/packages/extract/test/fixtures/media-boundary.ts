@@ -28,12 +28,22 @@ export const canary = {
   ocr: 'l9_ocr_output_canary',
 } as const;
 
-export type Scenario = 'pdf' | 'missing-audio' | 'raw-audio' | 'image' | 'audio' | 'ocr' |
-  'see-error' | 'first-audio-error' | 'later-audio-error' | 'bad-image' |
-  'outside-link' | 'outside-audio-link';
+export type Scenario =
+  | 'pdf'
+  | 'missing-audio'
+  | 'raw-audio'
+  | 'image'
+  | 'audio'
+  | 'ocr'
+  | 'see-error'
+  | 'first-audio-error'
+  | 'later-audio-error'
+  | 'bad-image'
+  | 'outside-link'
+  | 'outside-audio-link';
 
 // PNG chunks have a length, four-byte name, data, and a CRC over name and data.
-function pngChunk(name: string, data: Buffer): Buffer {
+export function pngChunk(name: string, data: Buffer): Buffer {
   const payload = Buffer.concat([Buffer.from(name), data]);
   const word = Buffer.alloc(4); // number-ok: PNG word size
   word.writeUInt32BE(data.length);
@@ -76,10 +86,13 @@ export function taggedPng(): Buffer {
   const signature = Buffer.from('89504e470d0a1a0a', 'hex');
   const header = Buffer.from('00000001000000010802000000', 'hex'); // One RGB pixel.
   const scanline = Buffer.from('00527a9b', 'hex'); // Unfiltered RGB row.
-  const xmp = '<x:xmpmeta xmlns:x="adobe:ns:meta/">' +
+  const xmp =
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/">' +
     '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' +
     '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">' +
-    '<dc:creator><rdf:Seq><rdf:li>' + canary.xmp + '</rdf:li></rdf:Seq></dc:creator>' +
+    '<dc:creator><rdf:Seq><rdf:li>' +
+    canary.xmp +
+    '</rdf:li></rdf:Seq></dc:creator>' +
     '</rdf:Description></rdf:RDF></x:xmpmeta>';
   return Buffer.concat([
     signature,
@@ -132,15 +145,18 @@ async function observe(
     async run<J extends ModelJob>(job: J, input: ModelJobInputMap[J], options?: ModelCallOptions) {
       const see = input as SeeJobInput;
       const path = job === 'see' ? see.image_path : (input as TranscribeJobInput).audio_path;
-      const media = see.image_bytes ??
-        (path ? await readFile(path).catch(() => undefined) : undefined);
+      const media =
+        see.image_bytes ?? (path ? await readFile(path).catch(() => undefined) : undefined);
       calls.push({ job, input, options, media: media && Buffer.from(media).toString('latin1') });
-      const shouldFail = scenario === 'see-error' || scenario === 'first-audio-error' ||
+      const shouldFail =
+        scenario === 'see-error' ||
+        scenario === 'first-audio-error' ||
         (scenario === 'later-audio-error' && calls.length > 1);
       if (shouldFail) throw new Error(providerToken);
-      const output = scenario === 'ocr'
-        ? { text: 'An ordinary photograph.', extracted_text: canary.ocr }
-        : { text: 'Synthetic media read.' };
+      const output =
+        scenario === 'ocr'
+          ? { text: 'An ordinary photograph.', extracted_text: canary.ocr }
+          : { text: 'Synthetic media read.' };
       return {
         job,
         output: output as ModelRunResult<J>['output'],
@@ -165,11 +181,17 @@ async function observe(
       const call = {
         job: 'transcribe',
         audio_path: scenario === 'raw-audio' ? audioPath : join(allowedRoot, canary.file + '.txt'),
-        mime_type: 'audio/wav', hasTextLayer: false, allowedRoot,
+        mime_type: 'audio/wav',
+        hasTextLayer: false,
+        allowedRoot,
       } as const;
       result = await runPreScreenMediaModel(models, call);
-    } else if (scenario === 'audio' || scenario === 'first-audio-error' ||
-               scenario === 'later-audio-error' || scenario === 'outside-audio-link') {
+    } else if (
+      scenario === 'audio' ||
+      scenario === 'first-audio-error' ||
+      scenario === 'later-audio-error' ||
+      scenario === 'outside-audio-link'
+    ) {
       const wav = taggedWav(scenario === 'later-audio-error' ? 2 : 1);
       if (scenario !== 'outside-audio-link') await writeFile(audioPath, wav);
       // The class requirement needs an explicit root; the current options ignore it.
@@ -190,14 +212,21 @@ async function observe(
         await writeFile(imagePath, taggedPng());
       }
       const call = {
-        job: 'see', image_path: isPdf ? pdfPath : imagePath, hasTextLayer: false,
-        scannedPage: isPdf, mime_type: isPdf ? 'application/pdf' : 'image/png', allowedRoot,
+        job: 'see',
+        image_path: isPdf ? pdfPath : imagePath,
+        hasTextLayer: false,
+        scannedPage: isPdf,
+        mime_type: isPdf ? 'application/pdf' : 'image/png',
+        allowedRoot,
       } as const;
       const output = await runPreScreenMediaModel(models, call);
       result = {
         output,
         receipt: toRecordExtractResultInput(itemId, {
-          status: 'ready', partial: false, text: output.text, model_used: output.model_used,
+          status: 'ready',
+          partial: false,
+          text: output.text,
+          model_used: output.model_used,
         }),
       };
     }
@@ -218,8 +247,5 @@ function includeErrorDetails(_key: string, value: unknown): unknown {
 if (import.meta.main) {
   const [scenario, dir, providerToken] = process.argv.slice(2) as [Scenario, string, string];
   const observation = await observe(scenario, dir, providerToken);
-  await writeFile(
-    join(dir, 'observation.json'),
-    JSON.stringify(observation, includeErrorDetails),
-  );
+  await writeFile(join(dir, 'observation.json'), JSON.stringify(observation, includeErrorDetails));
 }
