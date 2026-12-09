@@ -14,6 +14,14 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@olympus/memory-core": "workspace:*"
   },
+  "peerDependencies": {
+    "openclaw": ">=2026.12.5"
+  },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "openclaw": "2026.12.5"
   }
