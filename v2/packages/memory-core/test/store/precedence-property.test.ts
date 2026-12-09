@@ -1,9 +1,21 @@
 import { strict as assert } from 'node:assert';
 import { join } from 'node:path';
-import type { UpsertItemInput, UpsertOwnerRuleInput } from '../../src/contracts/store.ts';
-import { openDatabase } from '../../src/store/driver.ts';
-import { LEVEL_PRIVATE, LEVEL_SECURE, type Level } from '../../src/types.ts';
-import { account, chat, deps, message, storeTest } from './stepback-fixtures.ts';
+import { test, withTempDir } from '../../../../testkit.ts';
+import type { Store, UpsertItemInput, UpsertOwnerRuleInput } from '../../src/contracts/store.ts';
+import { openDatabase, type SqliteDatabase } from '../../src/store/driver.ts';
+import { openStore } from '../../src/store/index.ts';
+import { walkResolvedCandidates, type ResolvedItemRow } from '../../src/store/rule-resolver.ts';
+import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE, type Level } from '../../src/types.ts';
+import { resolverInputWrites } from './resolver-input-writes.ts';
+import {
+  drawSequence,
+  folderFixture,
+  generatedWrites,
+  generatorNames,
+  type Operation,
+  propertyFixture,
+} from './resolver-property-draws.ts';
+import { account, chat, deps, high, low, message, storeTest } from './stepback-fixtures.ts';
 
 type RuleKind = 'account' | 'item' | 'folder' | 'conversation';
 type Placement = Pick<UpsertItemInput, 'parent_item_id' | 'conversation_id' | 'folder_ids'>;
@@ -194,3 +206,176 @@ for (let batch = 0; batch < 4; batch++) {
     },
   );
 }
+
+storeTest(
+  'upsertFolder moves items under a Secure parent and names the parent rule',
+  async (store) => {
+    const owner = await account(store);
+    const { ruled, moved, descendant, rule, folder } = await folderFixture(store, owner.id);
+    const direct = await message(store, owner.id, 'direct', { folder_ids: [moved.id] });
+    const nested = await message(store, owner.id, 'nested', { folder_ids: [descendant.id] });
+    for (const { item_id, input } of [direct, nested]) {
+      assert.equal((await store.getItem(low, item_id))?.body_text, input.body_text);
+    }
+
+    await folder(moved.external_id, ruled.id);
+    const problems: string[] = [];
+    for (const { item_id, input } of [direct, nested]) {
+      const secure = await store.getItem(high, item_id);
+      const privateRead = await store.getItem(low, item_id);
+      const explanation = await store.explainItemLevel(high, item_id);
+      if (secure?.tier !== LEVEL_SECURE || secure.body_text !== input.body_text) {
+        problems.push(`Secure read did not return the item at Secure: ${secure?.tier}`);
+      }
+      if (privateRead?.body_text !== null || privateRead.content_withheld !== true) {
+        problems.push('Private read did not withhold the body');
+      }
+      if (explanation?.tier_source !== 'owner_rule' || explanation.rule?.id !== rule.id) {
+        problems.push('explainItemLevel did not name the parent rule');
+      }
+    }
+    assert.deepEqual(problems, []);
+
+    await folder(moved.external_id);
+    for (const { item_id, input } of [direct, nested]) {
+      const item = await store.getItem(low, item_id);
+      assert.equal(item?.tier, LEVEL_PRIVATE);
+      assert.equal(item.body_text, input.body_text);
+      assert.equal((await store.explainItemLevel(low, item_id))?.rule, null);
+    }
+  },
+);
+
+type StoredRow = {
+  id: string;
+  external_id: string;
+  status: string;
+  tier: number;
+  tier_source: string;
+};
+
+test('resolver input classification and property generators cover the same writes', () => {
+  const classified = Object.entries(resolverInputWrites)
+    .filter(([, changesResolverInput]) => changesResolverInput)
+    .map(([write]) => write);
+  assert.deepEqual([...generatorNames].sort(), classified.sort());
+});
+
+async function checkState(store: Store, db: SqliteDatabase, secretBefore: ReadonlySet<string>) {
+  const rows = db
+    .prepare('SELECT id, external_id, status, tier, tier_source FROM items ORDER BY external_id')
+    .all<StoredRow>(deps.limits.STORE_PAGE_ROWS);
+  const fresh = new Map<string, ResolvedItemRow>();
+  const issues: string[] = [];
+  walkResolvedCandidates(db, deps.limits, '1', [], 'property_resolve_live', (resolved) => {
+    for (const row of resolved) fresh.set(row.id, row);
+  });
+
+  const stillSecret = new Set(rows.filter(({ tier }) => tier === LEVEL_SECRET).map(({ id }) => id));
+  for (const id of secretBefore) {
+    if (!stillSecret.has(id)) issues.push('an item that was Secret is no longer Secret');
+  }
+  for (const row of rows) {
+    const label = row.external_id;
+    if (row.tier === LEVEL_SECRET) {
+      // Secret is terminal. Scoped reads, including explanations, omit the tombstone.
+      for (const scope of [low, high]) {
+        if ((await store.getItem(scope, row.id)) !== null) issues.push(`${label}: visible Secret`);
+        if ((await store.explainItemLevel(scope, row.id)) !== null) {
+          issues.push(`${label}: visible Secret explanation`);
+        }
+      }
+      continue;
+    }
+    if (row.status !== 'live') continue;
+
+    const expected = fresh.get(row.id);
+    assert.ok(expected, `${label}: resolver omitted a live, non-Secret item`);
+    if (row.tier !== expected.eff_tier || row.tier_source !== expected.eff_source) {
+      issues.push(
+        `${label}: stored ${row.tier}/${row.tier_source}, fresh ${expected.eff_tier}/${expected.eff_source}`,
+      );
+    }
+    for (const scope of [low, high]) {
+      const explanation = await store.explainItemLevel(scope, row.id);
+      if (
+        explanation?.tier !== expected.eff_tier ||
+        explanation.tier_source !== expected.eff_source
+      ) {
+        issues.push(`${label}: explanation disagrees with fresh level or source`);
+      }
+      const noRule = ['judge', 'pending', 'secret_screen'].includes(expected.eff_source);
+      if (
+        noRule
+          ? explanation?.rule !== null
+          : explanation?.rule?.tier !== expected.eff_tier ||
+            explanation.rule.id !== expected.eff_rule_id
+      ) {
+        issues.push(`${label}: explanation disagrees with the deciding rule`);
+      }
+      // Check against the fresh level so a stale Private row cannot evade the read assertion.
+      if (scope.maxLevel < Math.max(row.tier, expected.eff_tier)) {
+        const item = await store.getItem(scope, row.id);
+        if (item?.body_text !== null || item.content_withheld !== true) {
+          issues.push(`${label}: reader below level received an unwithheld item`);
+        }
+      }
+    }
+  }
+  return { issues, stillSecret };
+}
+
+async function replay(sequence: readonly Operation[]) {
+  return withTempDir('l1-resolver-property-', async (dir) => {
+    const store = await openStore(dir, deps);
+    try {
+      const fixture = await propertyFixture(store);
+      const db = await openDatabase(join(dir, 'olympus.db'), { ...deps, readonly: true });
+      try {
+        let { issues, stillSecret } = await checkState(
+          store,
+          db,
+          new Set([fixture.secret.item_id]),
+        );
+        assert.deepEqual(issues, [], 'property fixture');
+        for (const [step, { write, draw }] of sequence.entries()) {
+          await generatedWrites[write](store, fixture, draw);
+          ({ issues, stillSecret } = await checkState(store, db, stillSecret));
+          if (issues.length) return { step, write, issues };
+        }
+        return null;
+      } finally {
+        db.close();
+      }
+    } finally {
+      await store.close();
+    }
+  });
+}
+
+test('every generated resolver-input write leaves levels, explanations and scoped reads current', async () => {
+  for (const seed of [0x4c315230, 0x4c315231, 0x4c315232, 0x4c315233]) {
+    let sequence = drawSequence(seed);
+    let failure = await replay(sequence);
+    if (!failure) continue;
+    sequence = sequence.slice(0, failure.step + 1);
+    // Drop blocks of earlier operations, then single operations. Keep the failing
+    // operation and its draw fixed, and replay each candidate against a fresh store.
+    for (let width = sequence.length - 1; width >= 1; width = Math.floor(width / 2)) {
+      for (let start = 0; start + width < sequence.length; ) {
+        const reduced = [...sequence.slice(0, start), ...sequence.slice(start + width)];
+        const candidate = await replay(reduced);
+        if (candidate?.write === failure.write && candidate.step === reduced.length - 1) {
+          sequence = reduced;
+          failure = candidate;
+          start = 0;
+        } else {
+          start += width;
+        }
+      }
+    }
+    assert.fail(
+      `seed ${seed}; shrunk draw ${JSON.stringify(sequence)}\n${failure.issues.join('\n')}`,
+    );
+  }
+});
