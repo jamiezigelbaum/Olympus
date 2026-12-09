@@ -29,9 +29,9 @@ import {
   type DeliveryAckResponse,
   type EngineReadResult,
   type HealthResponse,
+  type LimitsResponse,
   type ManageOperation,
   type ManageResult,
-  type StatusResponse,
   type VerbReadResponse,
 } from '../../engine/api-types.ts';
 import { sanitizeTurnFacts } from './host-facts.ts';
@@ -44,7 +44,7 @@ import {
   transportJson,
   type TransportCallOptions,
 } from './http.ts';
-import type { OpenClawClientOptions } from './types.ts';
+import type { OpenClawClientOptions, OpenClawTransportOptions } from './types.ts';
 
 export {
   ENGINE_UNAVAILABLE_MESSAGE,
@@ -54,7 +54,6 @@ export {
   UnconfirmedDecisionError,
   assertLoopbackBaseUrl,
   classifyRefusalKind,
-  fetchEngineStatus,
   formatDecisionFailureNotice,
   limitsFromStatusEntries,
   parseConfigPort,
@@ -65,6 +64,23 @@ export {
   type FailedApprovalDecision,
   type ResolvedInstallEndpoint,
 } from './http.ts';
+
+export function fetchEngineLimits(
+  options: OpenClawTransportOptions = {},
+  signal?: AbortSignal,
+): Promise<LimitsResponse> {
+  return transportJson<LimitsResponse>(
+    {
+      baseUrl: resolveLoopbackBaseUrl(options.baseUrl),
+      fetchFn: options.fetchImpl ?? globalThis.fetch,
+      bearerToken: options.bearerToken,
+    },
+    'GET',
+    ENGINE_V1_ROUTES.limits,
+    undefined,
+    signal,
+  );
+}
 
 const APPROVAL_KINDS: Readonly<Record<ApprovalKind, true>> = {
   send_secure: true,
@@ -147,7 +163,7 @@ export function stripDirectSendHandoff(result: EngineReadResult): ReadResult {
 export interface OpenClawSurfaceClient<TManageOp = ManageOperation, TManageRes = ManageResult>
   extends SurfaceClient<TManageOp, TManageRes, EngineReadResult> {
   readonly surfaceKind: 'openclaw';
-  status(signal?: AbortSignal): Promise<StatusResponse>;
+  limits(signal?: AbortSignal): Promise<LimitsResponse>;
   list(input: ListInput, turn: TurnFacts, signal?: AbortSignal): Promise<VerbOutcome<ListResult>>;
   read(input: ReadInput, turn: TurnFacts, signal?: AbortSignal): Promise<VerbReadResponse>;
   search(
@@ -171,7 +187,9 @@ export interface OpenClawSurfaceClient<TManageOp = ManageOperation, TManageRes =
     turn: TurnFacts,
     signal?: AbortSignal,
   ): Promise<ApprovalPromptRef | null>;
-  acknowledgeDirectSend(input: SurfaceDeliveryAckInput): Promise<{ readonly acknowledged: true }>;
+  acknowledgeDirectSend(
+    input: SurfaceDeliveryAckInput,
+  ): Promise<{ readonly acknowledged: true; readonly result: ReadResult }>;
 }
 
 export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = ManageResult>(
@@ -205,8 +223,8 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
         throw err;
       }
     },
-    status: (signal) =>
-      transportJson<StatusResponse>(wire, 'GET', ENGINE_V1_ROUTES.status, undefined, signal),
+    limits: (signal) =>
+      transportJson<LimitsResponse>(wire, 'GET', ENGINE_V1_ROUTES.limits, undefined, signal),
     list: (input, turn, signal) => postVerb(ENGINE_V1_ROUTES.verbList, input, turn, signal),
     read: (input, turn, signal) => postVerb(ENGINE_V1_ROUTES.verbRead, input, turn, signal),
     search: (input, turn, signal) => postVerb(ENGINE_V1_ROUTES.verbSearch, input, turn, signal),
@@ -259,7 +277,7 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
         ...(input.parts_sent !== undefined ? { parts_sent: input.parts_sent } : {}),
       };
       const res = await transportJson<DeliveryAckResponse>(wire, 'POST', path, body);
-      return { acknowledged: res.acknowledged };
+      return { acknowledged: res.acknowledged, result: res.result };
     },
   };
 }

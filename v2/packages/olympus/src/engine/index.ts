@@ -4,13 +4,19 @@ export { type EngineDaemon, type EngineDaemonConfig, startEngineDaemon } from '.
 export type {
   EngineConnectorContext,
   EngineConnectorContextInput,
+  EngineCreateExecutors,
+  EngineCredentialsDeps,
   EngineDataFolderHold,
   EngineDependencies,
+  EngineExecutorsDeps,
+  EngineExecutorsResult,
+  EngineExtractorsDeps,
+  EngineModelsContext,
+  EnginePostGateDeps,
   EngineQueueConfig,
   EngineQueueExtraDeps,
-  EngineVerbsOptions,
+  EngineSortStageDeps,
   HoldDataFolder,
-  UnsandboxedShellObservation,
 } from './deps.ts';
 export type { PolicyPatch, PolicyStep, PolicyStore, PolicyWriter } from './policy.ts';
 export {
