@@ -36,6 +36,31 @@ const D_INT = V1.V1_DOMAINS.internal;
 const D_SEC = V1.V1_DOMAINS.secureLocal;
 const D_PUB = V1.V1_DOMAINS.publicSafe;
 const SQL = v1Schemas.sql;
+const BOUNDED_TEXT_CHARS = 2_000_000;
+
+function writeBoundedTextFile(v1Root: string) {
+  const title = 'fictional-sample-log.txt';
+  const locator = `files/${title}`;
+  // Each 100-character record adds ten extra UTF-8 bytes.
+  const source = Array.from({ length: 20_200 }, (_, index) =>
+    `Sample ${index}. Échantillon fictif. Café, thé, été, forêt, déjà, Noël, façade.`.padEnd(
+      100,
+      '.',
+    ),
+  ).join('');
+  writeFileSync(join(v1Root, locator), source);
+  const item = {
+    id: 'lf-bounded-text',
+    domain: D_INT,
+    tier: T_LOW,
+    title,
+    locator,
+    mime: 'text/plain',
+    sizeBytes: Buffer.byteLength(source),
+    text: source.slice(0, BOUNDED_TEXT_CHARS),
+  } satisfies ItemInput;
+  return { item, sourceChars: source.length };
+}
 
 type SchemaKey = Exclude<keyof typeof v1Schemas, 'pragma' | 'sql'>;
 function ddl(key: SchemaKey): string {
@@ -104,6 +129,7 @@ export function writeV1DataRoot(opts: {
     canaryBySource.set(c.source, [...(canaryBySource.get(c.source) ?? []), c]);
   }
   const { photos, pdfText, xlsxRows, emailAssets } = writeStaticAssets(v1Root, ts);
+  const boundedTextFile = writeBoundedTextFile(v1Root);
   const bulkVecs = Array.from(
     { length: 16 }, // number-ok: 16 clusters
     (_, i) => buildVectorPair(`bulk-cluster-${i}`),
@@ -395,6 +421,8 @@ export function writeV1DataRoot(opts: {
         );
       }
 
+      if (spec.sourceId === 'local.files') writeOne(boundedTextFile.item);
+
       if (spec.sourceId === 'x.bookmarks' && xPlanted) {
         xTracked.sort((a, b) => b.fetchedMin - a.fetchedMin || b.id.localeCompare(a.id));
         const folderCounts: Record<string, number> = Object.fromEntries(
@@ -435,6 +463,7 @@ export function writeV1DataRoot(opts: {
     join(v1Root, 'registry.json'),
     JSON.stringify({ schema: 2, accounts: registryAccounts }, null, 2) + '\n',
   );
+  writeExtractionDb(v1Root, ts, boundedTextFile);
   writeAuxDbsAndSpools(v1Root, ts, xSummary, opts.speechProgram, opts.workDir);
   const itemTexts = Object.fromEntries(
     Object.keys(itemTextsRaw)
@@ -442,6 +471,60 @@ export function writeV1DataRoot(opts: {
       .map((k) => [k, itemTextsRaw[k]!]),
   );
   return { totalItems, perSource, perSourceLevels, itemTexts, xSummary, chatSummary, emailSummary };
+}
+
+function writeExtractionDb(
+  v1Root: string,
+  ts: string,
+  { item, sourceChars }: ReturnType<typeof writeBoundedTextFile>,
+): void {
+  withDb(join(v1Root, 'file-extraction-jobs.sqlite'), 'extraction', (db) => {
+    const lfCorpus = `local.files:${D_INT}`;
+    db.query(SQL.insExtJob).run(lfCorpus, ts, ts, lfCorpus, ts, ts);
+    db.query(SQL.insExtArt).run(lfCorpus, W.PLANTED_FACTS.scanFact.length, ts);
+    const ref = {
+      job_id: 'job-3',
+      corpus_id: lfCorpus,
+      local_item_id: `local_files:${item.id}`,
+      extractor_kind: 'local_text',
+      extractor_version: '2026-05-22',
+    };
+    insertFixtureRows(db, {
+      extraction_jobs: [
+        {
+          ...ref,
+          provider: 'local_files',
+          account_scope: 'acct-1',
+          approved_scope_key: 'local:files',
+          provider_item_id: item.id,
+          name: item.title,
+          mime_type: item.mime,
+          size_bytes: item.sizeBytes,
+          policy_decision: 'index_allowed',
+          status: 'indexed',
+          attempts: 1,
+          created_at: ts,
+          updated_at: ts,
+        },
+      ],
+      extraction_artifacts: [
+        {
+          ...ref,
+          artifact_index: 0,
+          artifact_kind: 'document',
+          structural_ref_json: JSON.stringify({
+            kind: 'whole_file',
+            artifact: 'text',
+            sourceChars,
+            truncationReason: 'max_bounded_text_chars',
+          }),
+          warnings_json: JSON.stringify(['bounded_text_truncated']),
+          chars: item.text.length,
+          derived_at: ts,
+        },
+      ],
+    });
+  });
 }
 
 function writeAuxDbsAndSpools(
@@ -515,11 +598,6 @@ function writeAuxDbsAndSpools(
       ts,
       waCorpus,
     );
-  });
-  withDb(join(v1Root, 'file-extraction-jobs.sqlite'), 'extraction', (db) => {
-    const lfCorpus = `local.files:${D_INT}`;
-    db.query(SQL.insExtJob).run(lfCorpus, ts, ts, lfCorpus, ts, ts);
-    db.query(SQL.insExtArt).run(lfCorpus, W.PLANTED_FACTS.scanFact.length, ts);
   });
   withDb(join(v1Root, 'x-bookmarks-api-usage.sqlite'), 'xUsage', (db) => {
     const tot = xSummary.totalActive;
