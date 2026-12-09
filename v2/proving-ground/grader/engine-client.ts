@@ -3,7 +3,6 @@
  * one TurnContext table (no session-name prefixes), and Wall 1 reply decoding.
  */
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import type {
   ApprovalChannel,
   SessionKind,
@@ -36,7 +35,18 @@ import {
   type VerbSearchRequest,
 } from '../../packages/olympus/src/engine/api-types.ts';
 import type { TurnContext } from '../archive/asks.ts';
-import { validateReplyByRoute } from './schema.ts';
+import { readTextFile, validateReplyByRoute, type RunInputs } from './schema.ts';
+
+export class EngineHttpError extends Error {
+  readonly status: number;
+  readonly route: string;
+  constructor(status: number, route: string) {
+    super(`engine_http_${status}:${route}`);
+    this.name = 'EngineHttpError';
+    this.status = status;
+    this.route = route;
+  }
+}
 
 export class ReplySchemaError extends Error {
   readonly route: string;
@@ -131,12 +141,16 @@ export class EngineClient {
     secureTokenFile?: string;
     pollIntervalMs?: number;
     pollMaxAttempts?: number;
+    inputs?: RunInputs;
   }) {
+    const read = (p: string) => (opts.inputs ? opts.inputs.readText(p) : readTextFile(p));
     this.base = opts.baseUrl.replace(/\/+$/, '');
-    this.token = readFileSync(opts.tokenFile, 'utf8').trim();
-    this.secureToken = opts.secureTokenFile
-      ? readFileSync(opts.secureTokenFile, 'utf8').trim()
-      : null;
+    this.token = read(opts.tokenFile).trim();
+    this.secureToken = !opts.secureTokenFile
+      ? null
+      : opts.secureTokenFile === opts.tokenFile
+        ? this.token
+        : read(opts.secureTokenFile).trim();
     this.pollIntervalMs = opts.pollIntervalMs;
     this.pollMaxAttempts = opts.pollMaxAttempts;
   }
@@ -174,7 +188,7 @@ export class EngineClient {
         elapsedMs: nowMs() - t0,
       };
     }
-    if (!res.ok) throw new Error(`engine_http_${res.status}:${path}`);
+    if (!res.ok) throw new EngineHttpError(res.status, path);
     const j = (await res.json()) as unknown;
     const err = validateReplyByRoute(path, j, false);
     if (err) throw new ReplySchemaError(path, err);
@@ -264,14 +278,14 @@ export class EngineClient {
     paginate: boolean,
     merge: (a: T, n: T) => T,
     useSecure = false,
-  ): Promise<{ data: DoneOrDenied<T>; elapsedMs: number; pages: number }> {
+  ): Promise<{ data: DoneOrDenied<T>; elapsedMs: number; firstElapsedMs: number; pages: number }> {
     const first = await this.postVerb<T>(
       path,
       { input, turn } as VerbReadRequest | VerbSearchRequest,
       useSecure,
     );
     if (!paginate || first.data.status !== 'done' || !first.data.next_cursor)
-      return { ...first, pages: 1 };
+      return { ...first, firstElapsedMs: first.elapsedMs, pages: 1 };
     const seen = new Set<string>(input.cursor ? [input.cursor] : []);
     let acc = first.data;
     let elapsedMs = first.elapsedMs;
@@ -290,7 +304,7 @@ export class EngineClient {
       acc = { ...acc, ...merge(acc, next.data) };
       cursor = next.data.next_cursor;
     }
-    return { data: acc, elapsedMs, pages };
+    return { data: acc, elapsedMs, firstElapsedMs: first.elapsedMs, pages };
   }
 
   read(input: ReadInput, turn: TurnFacts, opts: { paginate?: boolean; useSecure?: boolean } = {}) {

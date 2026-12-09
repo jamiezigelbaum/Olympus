@@ -103,6 +103,7 @@ const cov = {
   parked_failure_count: 0,
   unreadable_count: 0,
   partial_extract_count: 0,
+  names_only_count: 0,
   stale_accounts: [],
 };
 const matchFields = (exp: Record<string, unknown>, act: Record<string, unknown>) =>
@@ -115,7 +116,7 @@ function mkCheckedReply(
   checkReq?: StubReply['checkRequest'],
   paginate?: boolean,
 ): { single?: StubReply; p1?: StubReply; p2?: StubReply } {
-  const facets = { by_source: [], by_year: [], by_person: [] };
+  const facets = { by_source: [], by_year: [], by_person: [], by_folder: [] };
   const idCheck = checks.find(
     (c) => c.kind === 'ids_exact_set' || c.kind === 'ids_exact_sequence',
   ) as { expected: readonly string[]; senders?: readonly ExpectedMessageSender[] } | undefined;

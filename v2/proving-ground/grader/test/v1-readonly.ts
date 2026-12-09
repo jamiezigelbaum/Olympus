@@ -8,9 +8,13 @@ import { join } from 'node:path';
 import type { V1Domain } from '../../archive/v1-names.ts';
 
 export interface V1TierSet {
-  source: string; slot: string; family: string | null;
+  source: string;
+  slot: string;
+  family: string | null;
   stores: Partial<Record<V1Domain, string>>;
-  ledgerPath: string | null; snifferPath: string | null; secretLocationsPath: string | null;
+  ledgerPath: string | null;
+  snifferPath: string | null;
+  secretLocationsPath: string | null;
 }
 
 export function openV1ReadOnly(dbPath: string): Database {
@@ -24,10 +28,10 @@ export function openV1ReadOnly(dbPath: string): Database {
     return db;
   } catch {
     const encoded = encodeURI(dbPath).replace(/\?/g, '%3F').replace(/#/g, '%23');
-    const db = new Database(
-      `file:${encoded}?mode=ro&immutable=1`,
-      { readonly: true, create: false },
-    );
+    const db = new Database(`file:${encoded}?mode=ro&immutable=1`, {
+      readonly: true,
+      create: false,
+    });
     db.exec('PRAGMA query_only = ON;');
     db.query('SELECT 1 FROM sqlite_master LIMIT 1').get();
     return db;
@@ -36,8 +40,10 @@ export function openV1ReadOnly(dbPath: string): Database {
 
 function parseStoreName(file: string): { family: string | null; domain: V1Domain } | null {
   if (
-    !file.endsWith('.sqlite') || file.endsWith('.tier-ledger.sqlite') ||
-    file.endsWith('.tier-sniffer.sqlite') || file.endsWith('.secret-locations.sqlite')
+    !file.endsWith('.sqlite') ||
+    file.endsWith('.tier-ledger.sqlite') ||
+    file.endsWith('.tier-sniffer.sqlite') ||
+    file.endsWith('.secret-locations.sqlite')
   ) {
     return null;
   }
@@ -80,8 +86,13 @@ export function discoverV1TierSets(dataDir: string): V1TierSet[] {
         let set = byKey.get(key);
         if (!set) {
           set = {
-            source, slot, family: parsed.family, stores: {},
-            ledgerPath: null, snifferPath: null, secretLocationsPath: null,
+            source,
+            slot,
+            family: parsed.family,
+            stores: {},
+            ledgerPath: null,
+            snifferPath: null,
+            secretLocationsPath: null,
           };
           byKey.set(key, set);
         }

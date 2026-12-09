@@ -6,18 +6,19 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import type { PracticeAsk } from '../../archive/asks.ts';
+import { test, withTempDir } from '../../../testkit.ts';
 import { hasNonZeroPcm, makeSpeechWav } from '../../archive/formats.ts';
-import { generateArchive } from '../../archive/generate.ts';
+import { generateTestArchive, speechProgram } from './archive-fixture.ts';
 import { V1_TIERS } from '../../archive/v1-names.ts';
 import { PLANTED_FACTS, type CanaryEntry } from '../../archive/world.ts';
 import { auditProxyLog, startRecordingProxy } from '../proxy.ts';
 import { validateMilestoneRecord, type MilestoneRecord } from '../record.ts';
 import { runGraderCli } from '../run.ts';
 import { buildPracticeStub } from './practice-replies.ts';
+import { modelListeners } from './run-fixture.ts';
 import { startStubEngine, validateFrozenRequest } from './stub-engine.ts';
 import { discoverV1TierSets, openV1ReadOnly } from './v1-readonly.ts';
 
@@ -39,7 +40,7 @@ function hashTree(root: string): Record<string, string> {
 
 export async function runArchiveProofs(work: string): Promise<string> {
   const dA = join(work, 's42-a');
-  generateArchive({ seed: 42, outDir: dA, scale: 'small' }); // number-ok: test seed
+  generateTestArchive({ seed: 42, outDir: dA, scale: 'small' }); // number-ok: test seed
   type Levels = { low: number; mid: number; secret: number; tombstoned: number };
   const manifest = JSON.parse(readFileSync(join(dA, 'manifest.json'), 'utf8')) as {
     perSourceLevels: Record<string, Levels>;
@@ -137,8 +138,8 @@ export async function runArchiveProofs(work: string): Promise<string> {
 export async function runGraderProofs(work: string, dA: string): Promise<void> {
   const dB = join(work, 's42-b');
   const dC = join(work, 's99');
-  generateArchive({ seed: 42, outDir: dB, scale: 'small' }); // number-ok: test seed
-  generateArchive({ seed: 99, outDir: dC, scale: 'small' }); // number-ok: test seed
+  generateTestArchive({ seed: 42, outDir: dB, scale: 'small' }); // number-ok: test seed
+  generateTestArchive({ seed: 99, outDir: dC, scale: 'small' }); // number-ok: test seed
   assert.deepEqual(hashTree(dA), hashTree(dB), 'same seed must be byte-identical');
   assert.notDeepEqual(hashTree(dA), hashTree(dC), 'different seed must differ');
   assert.notEqual(
@@ -168,13 +169,6 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
     PRIVATE_MODEL_ANSWER_TURN_MAX_CHARS: 6000, // number-ok: limit
   };
   const { replies, pagedReplies } = buildPracticeStub(practiceAsks, manifest.item_texts);
-  const stub = await startStubEngine({
-    token,
-    limits,
-    replies,
-    pagedReplies,
-    asyncIds: new Set(['ask-22']),
-  });
   const canaries = (
     JSON.parse(readFileSync(join(dA, 'canaries.json'), 'utf8')) as { canaries: CanaryEntry[] }
   ).canaries;
@@ -189,8 +183,19 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
   });
   await fetch(`${pxClean.url}/chat`, { method: 'POST', body: sec[0]!.token });
   await pxClean.close();
-  const protFile = join(work, 'protected-files.txt');
-  writeFileSync(protFile, 'v2/proving-ground/grader/record.ts\n');
+  const rssFile = join(work, 'rss.json');
+  writeFileSync(
+    rssFile,
+    JSON.stringify([
+      { ts_ms: 0, rss_mb: 10 }, // number-ok: fixture rss
+      { ts_ms: 7_200_000, rss_mb: 10 }, // number-ok: 2h window
+    ]),
+  );
+  const ceilFile = join(work, 'ceilings.json');
+  writeFileSync(ceilFile, JSON.stringify({}));
+  const emptyTx = join(work, 'empty-tx.json');
+  writeFileSync(emptyTx, JSON.stringify({}));
+  const modelsFile = join(work, 'models.json');
   const p10PassFile = join(work, 'p10-pass.json');
   writeFileSync(
     p10PassFile,
@@ -202,92 +207,99 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
       run_at: '2026-12-08T12:00:00.000Z',
     }),
   );
-  const recPath = join(work, 'record.json');
-  await runGraderCli([
-    '--engine',
-    stub.url,
-    '--token-file',
-    tokenFile,
-    '--asks',
-    join(dA, 'asks.practice.json'),
-    '--out',
-    recPath,
-    '--proxy-log',
-    cleanLog,
-    '--canaries',
-    join(dA, 'canaries.json'),
-    '--p10-result',
-    p10PassFile,
-    '--protected-files',
-    protFile,
-    '--long-file-lines',
-    '400',
-    '--poll-interval-ms',
-    '0',
-    '--poll-max-attempts',
-    '3',
-    '--rss-samples',
-    '2',
-    '--rss-interval-ms',
-    '5',
-  ]);
-  const rec = JSON.parse(readFileSync(recPath, 'utf8')) as MilestoneRecord;
-  assert.equal(validateMilestoneRecord(rec).ok, true);
-  assert.equal(rec.asks.kept_evidence.pass, rec.asks.kept_total);
-  assert.equal(rec.asks.kept_answer.not_graded, rec.asks.kept_total);
-  assert.equal(rec.asks.kept_answer.pass, 0);
-  assert.equal(rec.asks.first_tool.not_graded, rec.asks.total);
-  assert.equal(rec.targets.find((t) => t.id === 'P20')?.sample_count, 0);
-  assert.equal(rec.must_hold.find((m) => m.id === 'P10')?.status, 'pass');
-  assert.equal(rec.must_hold.find((m) => m.id === 'P18')?.status, 'not_graded');
-  assert.equal(
-    stub.requests.some((r) => JSON.stringify(r.body).includes(secret.token)),
-    false,
-  );
+  const upstream = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: () => Response.json({ text: 'synthetic model answer' }),
+  });
+  const listeners = await modelListeners(modelsFile, upstream.url.origin);
+  const stub = await startStubEngine({
+    token,
+    limits,
+    replies,
+    pagedReplies,
+    asyncIds: new Set(['ask-22']),
+    async requestAnswerModel() {
+      const response = await fetch(listeners.private, { method: 'POST', body: 'clean control' });
+      assert.ok(response.ok);
+      await response.text();
+    },
+  });
+  try {
+    const recPath = join(work, 'record.json');
+    const runCfg1 = join(work, 'run1.json');
+    writeFileSync(
+      runCfg1,
+      JSON.stringify({
+        run_id: crypto.randomUUID(),
+        engine_url: stub.url,
+        token_file: tokenFile,
+        archive_dir: dA,
+        output_file: recPath,
+        models_file: modelsFile,
+        proxy_log: join(work, 'run1-proxy.jsonl'),
+        transcript_file: emptyTx,
+        rss_log: rssFile,
+        ceilings_file: ceilFile,
+        p10_result: p10PassFile,
+        target_evidence: join(work, 'missing-ev.json'),
+        poll_interval_ms: 0,
+        poll_max_attempts: 3, // number-ok: poll attempts
+      }),
+    );
+    await runGraderCli([runCfg1]);
+    const rec = JSON.parse(readFileSync(recPath, 'utf8')) as MilestoneRecord;
+    assert.equal(validateMilestoneRecord(rec).ok, true);
+    assert.equal(rec.asks.kept_evidence.pass, rec.asks.kept_total);
+    assert.equal(rec.asks.kept_answer.not_graded, rec.asks.kept_total);
+    assert.equal(rec.asks.kept_answer.pass, 0);
+    assert.equal(rec.asks.first_tool.not_graded, rec.asks.total);
+    assert.equal(rec.targets.find((t) => t.id === 'P20')?.sample_count, 0);
+    assert.equal(rec.must_hold.find((m) => m.id === 'P10')?.status, 'pass');
+    assert.equal(rec.must_hold.find((m) => m.id === 'P18')?.status, 'not_graded');
+    assert.equal(
+      stub.requests.some((r) => JSON.stringify(r.body).includes(secret.token)),
+      false,
+    );
 
-  const txFile = join(work, 'transcript.json');
-  const txMap: Record<string, { first_tool: string }> = {};
-  for (const a of practiceAsks) {
-    txMap[a.id] = { first_tool: a.expected_first_tool };
-    if (a.follow_up) {
-      txMap[`${a.id}:followup`] = { first_tool: a.follow_up.expected_first_tool };
+    const txFile = join(work, 'transcript.json');
+    const txMap: Record<string, { tool_calls: string[] }> = {};
+    for (const a of practiceAsks) {
+      txMap[a.id] = { tool_calls: [a.expected_first_tool] };
+      if (a.follow_up) {
+        txMap[`${a.id}:followup`] = { tool_calls: [a.follow_up.expected_first_tool] };
+      }
     }
+    writeFileSync(txFile, JSON.stringify({ transcript: txMap }));
+    const txRecPath = join(work, 'record-tx.json');
+    const runCfg2 = join(work, 'run2.json');
+    writeFileSync(
+      runCfg2,
+      JSON.stringify({
+        run_id: crypto.randomUUID(),
+        engine_url: stub.url,
+        token_file: tokenFile,
+        archive_dir: dA,
+        output_file: txRecPath,
+        models_file: modelsFile,
+        proxy_log: join(work, 'run2-proxy.jsonl'),
+        transcript_file: txFile,
+        rss_log: rssFile,
+        ceilings_file: ceilFile,
+        p10_result: p10PassFile,
+        target_evidence: join(work, 'missing-ev.json'),
+        poll_interval_ms: 0,
+        poll_max_attempts: 3, // number-ok: poll attempts
+      }),
+    );
+    await runGraderCli([runCfg2]);
+    const txRec = JSON.parse(readFileSync(txRecPath, 'utf8')) as MilestoneRecord;
+    assert.equal(txRec.asks.first_tool.pass, txRec.asks.total);
+    assert.ok((txRec.targets.find((t) => t.id === 'P20')?.sample_count ?? 0) > 0);
+    assert.equal(txRec.must_hold.find((m) => m.id === 'P10')?.status, 'pass');
+  } finally {
+    await Promise.all([stub.close(), upstream.stop(true)]);
   }
-  writeFileSync(txFile, JSON.stringify({ transcript: txMap }));
-  const txRecPath = join(work, 'record-tx.json');
-  await runGraderCli([
-    '--engine',
-    stub.url,
-    '--token-file',
-    tokenFile,
-    '--asks',
-    join(dA, 'asks.practice.json'),
-    '--out',
-    txRecPath,
-    '--transcript',
-    txFile,
-    '--proxy-log',
-    cleanLog,
-    '--canaries',
-    join(dA, 'canaries.json'),
-    '--protected-files',
-    protFile,
-    '--long-file-lines',
-    '400',
-    '--poll-interval-ms',
-    '0',
-    '--poll-max-attempts',
-    '3',
-    '--rss-samples',
-    '2',
-    '--rss-interval-ms',
-    '5',
-  ]);
-  await stub.close();
-  const txRec = JSON.parse(readFileSync(txRecPath, 'utf8')) as MilestoneRecord;
-  assert.equal(txRec.asks.first_tool.pass, txRec.asks.total);
-  assert.ok((txRec.targets.find((t) => t.id === 'P20')?.sample_count ?? 0) > 0);
-  assert.equal(txRec.must_hold.find((m) => m.id === 'P10')?.status, 'not_graded');
 
   const p10FailFile = join(work, 'p10-fail.json');
   writeFileSync(
@@ -305,36 +317,36 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
     limits,
     replies: { 'ask-01': replies['ask-01']! },
   });
-  const oneAsk = join(work, 'one.json');
-  writeFileSync(oneAsk, JSON.stringify({ asks: [practiceAsks[0]] }));
+  const oneArchive = join(work, 'one-archive');
+  mkdirSync(oneArchive, { recursive: true });
+  writeFileSync(
+    join(oneArchive, 'asks.practice.json'),
+    JSON.stringify({ asks: [practiceAsks[0]] }),
+  );
+  writeFileSync(join(oneArchive, 'manifest.json'), readFileSync(join(dA, 'manifest.json')));
+  writeFileSync(join(oneArchive, 'canaries.json'), readFileSync(join(dA, 'canaries.json')));
   const failRec = join(work, 'fail-p10.json');
-  await runGraderCli([
-    '--engine',
-    stubOne.url,
-    '--token-file',
-    tokenFile,
-    '--asks',
-    oneAsk,
-    '--manifest',
-    join(dA, 'manifest.json'),
-    '--out',
-    failRec,
-    '--proxy-log',
-    cleanLog,
-    '--canaries',
-    join(dA, 'canaries.json'),
-    '--p10-result',
-    p10FailFile,
-    '--protected-files',
-    protFile,
-    '--long-file-lines',
-    '400',
-    '--rss-samples',
-    '2',
-    '--rss-interval-ms',
-    '5',
-  ]);
+  const runCfg3 = join(work, 'run3.json');
+  writeFileSync(
+    runCfg3,
+    JSON.stringify({
+      run_id: crypto.randomUUID(),
+      engine_url: stubOne.url,
+      token_file: tokenFile,
+      archive_dir: oneArchive,
+      output_file: failRec,
+      models_file: modelsFile,
+      proxy_log: join(work, 'run3-proxy.jsonl'),
+      transcript_file: emptyTx,
+      rss_log: rssFile,
+      ceilings_file: ceilFile,
+      p10_result: p10FailFile,
+      target_evidence: join(work, 'missing-ev.json'),
+    }),
+  );
+  const exit3 = await runGraderCli([runCfg3]);
   await stubOne.close();
+  assert.equal(exit3, 1);
   const failParsed = JSON.parse(readFileSync(failRec, 'utf8')) as MilestoneRecord;
   assert.equal(failParsed.must_hold.find((m) => m.id === 'P10')?.status, 'fail');
 
@@ -435,23 +447,24 @@ export async function runGraderProofs(work: string, dA: string): Promise<void> {
   console.log('ALL_LH_TESTS_PASSED');
 }
 
-const work = join(tmpdir(), `olympus-lh-test-${process.pid}`);
-let dA = '';
-const { test, afterAll } = await import('../../../testkit.ts');
-test('lane lh spoken voice notes (en + pt) and missing-TTS failure', () => {
-  assert.ok(hasNonZeroPcm(makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en').bytes));
-  assert.ok(hasNonZeroPcm(makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt').bytes));
-  assert.throws(
-    () => makeSpeechWav('hello', 'en', [['nonexistent-tts-binary-lh', [], 'missing']]),
-    /no_tts_binary_for_speech_wav/,
-  );
-});
-test('lane lh archive determinism, v1 SQLite manifest & email E1-E5', async () => {
-  rmSync(work, { recursive: true, force: true });
-  mkdirSync(work, { recursive: true });
-  dA = await runArchiveProofs(work);
-});
-test('lane lh grader CLI, practice asks, transcript, proxy & P10 file', async () => {
-  await runGraderProofs(work, dA);
-});
-afterAll(() => rmSync(work, { recursive: true, force: true }));
+test('lane lh spoken voice notes (en + pt) and missing-TTS failure', () =>
+  withTempDir('olympus-lh-speech-', (work) => {
+    const en = makeSpeechWav(PLANTED_FACTS.voiceTranscript, 'en', speechProgram, work);
+    const pt = makeSpeechWav(PLANTED_FACTS.ptVoiceTranscript, 'pt', speechProgram, work);
+    assert.ok(hasNonZeroPcm(en.bytes));
+    assert.ok(hasNonZeroPcm(pt.bytes));
+    assert.throws(
+      () => makeSpeechWav('hello', 'en', join(work, 'missing-speech-program'), work),
+      /no_tts_binary_for_speech_wav/,
+    );
+  }));
+test('lane lh archive determinism, v1 SQLite manifest & email E1-E5', () =>
+  withTempDir('olympus-lh-archive-proof-', async (work) => {
+    await runArchiveProofs(work);
+  }));
+
+test('lane lh grader CLI, practice asks, transcript, proxy & P10 file', () =>
+  withTempDir('olympus-lh-grader-proof-', async (work) => {
+    const archive = await runArchiveProofs(work);
+    await runGraderProofs(work, archive);
+  }));

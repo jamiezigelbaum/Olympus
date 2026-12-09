@@ -282,3 +282,53 @@ test('Wall 1: malformed engine reply fails the program as well as the ask', () =
       await fixture.close();
     }
   }));
+
+test('the run file requires a run_id', () =>
+  withArchive(async (archive) => {
+    const fixture = await makeRunFixture(archive);
+    try {
+      const ask = fixture.askDoc.asks.find(
+        (row) => row.expected_first_tool === 'olympus_answer' && !row.follow_up,
+      )!;
+      await fixture.selectAsks([ask]);
+      const { run_id: _missing, ...withoutRunId } = fixture.config;
+      const rejected = await fixture.run([], withoutRunId);
+      assert.ok(!rejected.record, 'the loader accepted a run file without a run_id');
+      assert.match(rejected.stderr, /run_id/);
+    } finally {
+      await fixture.close();
+    }
+  }));
+
+for (const location of ['ask', 'follow-up'] as const) {
+  test('the asks loader refuses a matching first_tool check on the ' + location, () =>
+    withArchive(async (archive) => {
+      const fixture = await makeRunFixture(archive);
+      try {
+        const original = fixture.askDoc.asks.find((row) => row.follow_up)!;
+        await fixture.selectAsks([original]);
+        const control = await fixture.run();
+        assert.equal(control.record?.asks.results[0]?.first_tool_status, 'pass', control.stderr);
+        const duplicate = <T extends Pick<typeof original, 'checks' | 'expected_first_tool'>>(
+          turn: T,
+        ) => ({
+          ...turn,
+          checks: [
+            ...turn.checks,
+            { kind: 'first_tool' as const, expected: turn.expected_first_tool },
+          ],
+        });
+        const ask =
+          location === 'ask'
+            ? duplicate(original)
+            : { ...original, follow_up: duplicate(original.follow_up!) };
+        await writeJson(fixture.asksFile, { ...fixture.askDoc, asks: [ask] });
+        const rejected = await fixture.run();
+        assert.ok(!rejected.record, 'the loader accepted the duplicate first_tool');
+        assert.match(rejected.stderr, /first_tool/);
+      } finally {
+        await fixture.close();
+      }
+    }),
+  );
+}
