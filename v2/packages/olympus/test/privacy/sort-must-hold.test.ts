@@ -1,7 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { expect, test } from '../../../../testkit.ts';
 import {
-  type CreateSortStage,
   DEFAULT_LIMITS,
   LEVEL_PRIVATE,
   LEVEL_SECRET,
@@ -16,6 +15,7 @@ import {
   type SortJobOutput,
   type SortStageItem,
 } from '../../../memory-core/src/index.ts';
+import { createSortStage } from '../../src/privacy/index.ts';
 
 const contextWindow = 2 * DEFAULT_LIMITS.ANSWER_CONTEXT_RESERVE_TOKENS;
 const model: ModelSpec = {
@@ -55,10 +55,7 @@ function fixtureError(kind: 'bad_output' | 'provider_error') {
   });
 }
 
-async function sortFixture(reply: (input: SortJobInput) => SortJobOutput, ownerPolicy = policy) {
-  // @ts-ignore The lane's public entry does not exist on the tests-first baseline.
-  const privacy = await import('../../src/privacy/index.ts');
-  const createSortStage: CreateSortStage = privacy.createSortStage;
+function sortFixture(reply: (input: SortJobInput) => SortJobOutput, ownerPolicy = policy) {
   const calls: SortJobInput[] = [];
   const models: ModelRouter = {
     async run<J extends ModelJob>(job: J, input: ModelJobInputMap[J]): Promise<ModelRunResult<J>> {
@@ -86,7 +83,7 @@ async function sortFixture(reply: (input: SortJobInput) => SortJobOutput, ownerP
 }
 
 test('must-hold: a decided verdict carries its judged hash and model', async () => {
-  const { stage, calls } = await sortFixture(decide);
+  const { stage, calls } = sortFixture(decide);
   const result = await stage.sort([item]);
   expect(calls).toHaveLength(1);
   expect(calls[0]?.policy_prompt).toContain(policy);
@@ -102,7 +99,7 @@ test('must-hold: a decided verdict carries its judged hash and model', async () 
 });
 
 test('must-hold: an omitted verdict stays pending', async () => {
-  const { stage, calls } = await sortFixture(() => ({ verdicts: [] }));
+  const { stage, calls } = sortFixture(() => ({ verdicts: [] }));
   const result = await stage.sort([item]);
   expect(calls).toHaveLength(1);
   expect(result.verdicts).toEqual([]);
@@ -125,7 +122,7 @@ test('must-hold: unparseable model output stays pending', async () => {
     throw fixtureError('bad_output');
   };
   for (const reply of [malformed, badOutput]) {
-    const { stage, calls } = await sortFixture(reply);
+    const { stage, calls } = sortFixture(reply);
     const result = await stage.sort([item]);
     expect(calls).toHaveLength(1);
     expect(result.verdicts).toEqual([]);
@@ -137,7 +134,7 @@ test('must-hold: unparseable model output stays pending', async () => {
 
 test('must-hold: a provider error leaves no verdict for the queue to settle', async () => {
   const failure = fixtureError('provider_error');
-  const { stage, calls } = await sortFixture(() => {
+  const { stage, calls } = sortFixture(() => {
     throw failure;
   });
   const result = await stage.sort([item]).catch((error: unknown) => error);
@@ -146,7 +143,7 @@ test('must-hold: a provider error leaves no verdict for the queue to settle', as
 });
 
 test('must-hold: an overlong item stays pending without sending an excerpt', async () => {
-  const { stage, calls } = await sortFixture(decide);
+  const { stage, calls } = sortFixture(decide);
   const body_text = 'Garden hours and volunteer schedules. '.repeat(contextWindow);
   const result = await stage.sort([{ ...item, body_text }]);
   expect(calls).toEqual([]);
@@ -168,7 +165,7 @@ test('must-hold: sort sends the exact v1 judge prompt with translated levels', a
     return mapped[0]!.toUpperCase() + mapped.slice(1);
   });
 
-  const { stage, calls } = await sortFixture(decide, '');
+  const { stage, calls } = sortFixture(decide, '');
   await stage.sort([item]);
   expect(calls).toHaveLength(1);
   expect(calls[0]?.policy_prompt).toBe(expected);

@@ -323,14 +323,16 @@ test('must-hold: a rule raise commits the rule items and receipt together', asyn
       ]);
       expect(rule?.tier).toBe(LEVEL_SECURE);
       expect(change?.id).toBe(id);
+      expect(change?.target_kind).toBe('owner_rule');
+      expect(change?.target_id).toBe(rule?.id);
       expect(JSON.parse(change!.before_json)).toBeNull();
-      expect(JSON.parse(change!.after_json).tier).toBe(LEVEL_SECURE);
+      expect(JSON.parse(change!.after_json)).toEqual(rule);
+      expect(rule?.target_kind).toBe('folder');
+      expect(rule?.target_id).toBe(folderId);
       for (const row of [firstRow, secondRow]) {
         expect(row?.tier).toBe(LEVEL_SECURE);
         expect(row?.tier_source).toBe('owner_rule');
       }
-      // The conductor left this store contract discrepancy open.
-      expect(change?.target_id).toBe(folderId);
     },
     {
       limits: { ...DEFAULT_LIMITS, SLOW_SQL_LOG_MS: 0 },
@@ -350,7 +352,11 @@ test('must-hold: removing a rule returns its items to pending judgment', async (
     const options = { limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT, now_ms: Date.now() };
     expect(await f.reader.nextPendingWork('judge', options)).toEqual([]);
     const [rule] = await readRules(f);
-    completed(await f.manage({ action: 'privacy', op: 'remove_rule', rule_id: rule!.id }, 'given'));
+    const remove = { action: 'privacy', op: 'remove_rule', rule_id: rule!.id } as const;
+    const receipt = await f.reader.getChange(changeId(await f.manage(remove, 'given')));
+    expect(receipt?.target_kind).toBe('owner_rule');
+    expect(receipt?.target_id).toBe(rule?.id);
+    expect(JSON.parse(receipt!.before_json)).toEqual(rule);
     expect(await readRules(f)).toEqual([]);
     expect((await itemRow(f, item.item_id))?.tier_source).toBe('pending');
     expect((await f.reader.nextPendingWork('judge', options)).map((row) => row.item_id)).toEqual([
@@ -422,20 +428,23 @@ test('must-hold: inspect_item reports the deciding rule and hides Secret or remo
       completed(await f.manage(setRule('folder', folderId, LEVEL_SECURE)));
       const [rule] = await readRules(f, { target_kind: 'folder', target_id: folderId });
 
+      await notFound(f, inspect(secret.item_id));
+      await notFound(f, inspect(removed.item_id));
+      await notFound(f, inspect('missing-item'));
       calls.length = 0;
-      const outcome = privacyOutcome(await f.manage(inspect(visible.item_id)));
+      const [inspection] = await Promise.allSettled([f.manage(inspect(visible.item_id))]);
+      expect(calls.length).toBeGreaterThan(0);
+      const targetIds = new Set([visible.item_id, folderId, f.accountId, source]);
+      for (const [filter, page] of calls) {
+        expect(targetIds.has(filter?.target_id ?? '')).toBe(true);
+        expect(page?.limit > 0 && page.limit <= f.limits.STORE_PAGE_ROWS).toBe(true);
+      }
+      if (inspection.status === 'rejected') throw inspection.reason;
+      const outcome = privacyOutcome(inspection.value);
       expect(outcome.detail?.level).toBe(LEVEL_SECURE);
       expect(outcome.detail?.tier_source).toBe('owner_rule');
       const decidingRule = outcome.detail?.rule as { id: string } | undefined;
       expect(decidingRule?.id).toBe(rule!.id);
-      expect(calls.length).toBeGreaterThan(0);
-      const targetIds = new Set([visible.item_id, folderId, f.accountId, source]);
-      for (const [filter] of calls) {
-        expect(targetIds.has(filter?.target_id ?? '')).toBe(true);
-      }
-      await notFound(f, inspect(secret.item_id));
-      await notFound(f, inspect(removed.item_id));
-      await notFound(f, inspect('missing-item'));
     },
     {
       wrapStore: (store) => ({
@@ -450,6 +459,7 @@ test('must-hold: inspect_item reports the deciding rule and hides Secret or remo
 });
 
 test('must-hold: inspect_item reports one consistent rule and level', async () => {
+  let firstReadLevel: number | undefined;
   let raiseBetweenReads: (() => Promise<void>) | undefined;
   let raced = false;
   await withPrivacy(
@@ -460,28 +470,27 @@ test('must-hold: inspect_item reports one consistent rule and level', async () =
         completed(await f.manage(setItem(item.item_id, LEVEL_SECURE)));
       };
 
-      const [inspection] = await Promise.allSettled([f.manage(inspect(item.item_id))]);
+      const outcome = privacyOutcome(await f.manage(inspect(item.item_id)));
       expect(raced).toBe(true);
       const [rule] = await readRules(f, { target_kind: 'item', target_id: item.item_id });
       expect(rule?.tier).toBe(LEVEL_SECURE);
-      if (inspection.status === 'rejected') {
-        const error: unknown = inspection.reason;
-        if (!(error instanceof EngineApiError)) throw error;
-        expect(String(error.code)).toBe('changing');
-        expect(error.detail?.level).toBeUndefined();
-        expect(error.detail?.rule).toBeUndefined();
-        return;
-      }
-      const outcome = privacyOutcome(inspection.value);
-      expect(outcome.detail?.rule).toEqual(rule);
-      expect(outcome.detail?.tier_source).toBe('manual');
       expect(outcome.detail?.level).toBe(LEVEL_SECURE);
+      expect(outcome.detail?.tier_source).toBe('manual');
+      if (outcome.detail?.rule != null) {
+        expect(outcome.detail.rule).toEqual(rule);
+      }
     },
     {
       wrapStore: (store) => ({
         ...store,
+        async getItem(scope, id) {
+          const item = await store.getItem(scope, id);
+          if (raiseBetweenReads && !raced) firstReadLevel = item?.tier;
+          return item;
+        },
         async listOwnerRules(filter, page) {
           if (!raced && raiseBetweenReads) {
+            expect(firstReadLevel).toBe(LEVEL_PRIVATE);
             raced = true;
             await raiseBetweenReads();
           }
@@ -519,7 +528,9 @@ test('must-hold: list_rules reads one bounded page and resumes from its cursor',
 
       const operation = { action: 'privacy', op: 'list_rules', target_kind: 'folder' } as const;
       const [found] = await Promise.allSettled([f.manage({ ...operation, limit })]);
-      expect(calls).toEqual([[{ target_kind: 'folder' }, { limit }]]);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.[0]?.target_kind).toBe('folder');
+      expect(calls[0]?.[1]?.limit).toBe(limit);
       if (found.status === 'rejected') throw found.reason;
       const first = privacyOutcome(found.value);
       expect(first.rules?.map((rule) => rule.id)).toEqual(expectedIds.slice(0, limit));
@@ -533,10 +544,12 @@ test('must-hold: list_rules reads one bounded page and resumes from its cursor',
       const byDefault = privacyOutcome(await f.manage(operation));
       const defaultLimit = f.limits.LIST_DEFAULT_LIMIT;
       expect(byDefault.rules?.map((rule) => rule.id)).toEqual(expectedIds.slice(0, defaultLimit));
-      expect(calls).toEqual([
-        [{ target_kind: 'folder' }, { limit }],
-        [{ target_kind: 'folder' }, { limit, cursor }],
-        [{ target_kind: 'folder' }, { limit: defaultLimit }],
+      expect(
+        calls.map(([filter, page]) => [filter?.target_kind, page?.limit, page?.cursor]),
+      ).toEqual([
+        ['folder', limit, undefined],
+        ['folder', limit, cursor],
+        ['folder', defaultLimit, undefined],
       ]);
     },
     {

@@ -3,6 +3,7 @@
 // per-item isolation, and strict parsing.
 
 import { describe, expect, test } from '../../../../testkit.ts';
+import { runSortStageConformance } from '../../../memory-core/conformance/sort-stage.ts';
 import {
   DEFAULT_LIMITS,
   LEVEL_PRIVATE,
@@ -26,6 +27,8 @@ import {
   createSortStage,
 } from '../../src/privacy/index.ts';
 
+runSortStageConformance(createSortStage, { overlong: 'pending' }, 'L13 SortStage');
+
 function makeSpec(overrides: Partial<ModelSpec> = {}): ModelSpec {
   return {
     short_name: 'synthetic-sort-model',
@@ -33,7 +36,7 @@ function makeSpec(overrides: Partial<ModelSpec> = {}): ModelSpec {
     provider_model_id: 'synthetic-sort-v1',
     trust_kind: 'local',
     trust_label: 'on this computer',
-    context_window: 4 * DEFAULT_LIMITS.ANSWER_CONTEXT_RESERVE_TOKENS,
+    context_window: 2 * DEFAULT_LIMITS.ANSWER_CONTEXT_RESERVE_TOKENS,
     capabilities: { structured_output: true },
     ...overrides,
   };
@@ -143,7 +146,7 @@ describe('SortStage (Milestone 1)', () => {
     ];
 
     const res = await stage.sort(batch);
-    expect(calls).toHaveLength(6);
+    expect(calls).toHaveLength(batch.length);
     expect(res.verdicts.map((v) => [v.item_id, v.judged_hash, v.level, v.model])).toEqual([
       ['item-priv', 'h-priv', LEVEL_PRIVATE, spec.short_name],
       ['item-sec', 'h-sec', LEVEL_SECURE, spec.short_name],
@@ -157,7 +160,8 @@ describe('SortStage (Milestone 1)', () => {
   });
 
   test('respects quirks.max_input_chars by leaving overlong items pending with zero calls', async () => {
-    const cap = buildSortPolicyPrompt('Keep receipts Secure.').length + 80;
+    const cap =
+      buildSortPolicyPrompt('Keep receipts Secure.').length + DEFAULT_LIMITS.SNIPPET_MAX_CHARS;
     const { router, calls } = makeRouter(
       (input) => ({
         verdicts: input.items.map((w) => ({
@@ -176,7 +180,7 @@ describe('SortStage (Milestone 1)', () => {
       getPolicyPrompt: () => 'Keep receipts Secure.',
     });
     const res = await stage.sort([
-      { item_id: 'long-1', body_hash: 'h-long', title: 'Long', body_text: 'a'.repeat(200) },
+      { item_id: 'long-1', body_hash: 'h-long', title: 'Long', body_text: 'a'.repeat(cap + 1) },
     ]);
     expect(calls).toEqual([]);
     expect(res.verdicts).toEqual([]);
