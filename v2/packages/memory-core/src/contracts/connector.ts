@@ -230,10 +230,26 @@ export interface NormalizedItem {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
+/**
+ * One page of one pass over a folder's members (L0 Amendment 38). Membership has its own door: a
+ * change of membership sends no item. `item_external_ids` holds at most `PUSH_BATCH_MAX_ITEMS`.
+ * `listing` is the connector's own name for one pass over that folder; `last` is true on the
+ * pass's final page. A pass that never sends `last` removes nothing.
+ */
+export interface NormalizedFolderMembers {
+  readonly folder_external_id: string;
+  readonly part: string;
+  readonly item_external_ids: readonly string[];
+  readonly listing: string;
+  readonly last: boolean;
+}
+
 export interface NormalizedBatch {
   readonly conversations?: readonly NormalizedConversation[];
   readonly folders?: readonly NormalizedFolder[];
   readonly items: readonly NormalizedItem[];
+  /** Folder membership pages (L0 Amendment 38). */
+  readonly folder_members?: readonly NormalizedFolderMembers[];
   readonly cursor?: Readonly<Record<string, unknown>>;
   readonly done?: boolean;
 }
