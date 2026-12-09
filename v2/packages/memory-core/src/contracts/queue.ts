@@ -107,6 +107,8 @@ export interface Queue {
    * that account gets (the same `http`, the same `local` handle, the same `sessionStore`), made by
    * the same code as a sync's (L0 Amendment 46, part 5).
    * A call is serialised with that account's syncs and never overlaps one.
+   * `fn` narrows the context with `isCustomSessionContext` before it calls `CustomSessionAuth`;
+   * no lane casts a context.
    */
   withConnector<T>(
     account_id: string,
