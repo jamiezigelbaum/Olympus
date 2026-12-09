@@ -25,7 +25,8 @@ import {
   mintEngineBackgroundReadScope,
   OWNER_TAP_OPS,
 } from '../../src/gate/index.ts';
-import { createLocalFallbackVerbs, openLocalFallbackStore } from './harness/local-store-verbs.ts';
+import { openLaneStore } from './harness/open-store.ts';
+import { createLocalFallbackVerbs } from './harness/store-backed-verbs.ts';
 import { done, owner, required, secureText, secretText, topic } from './must-hold/fixture.ts';
 
 function sha256(text: string): string {
@@ -41,19 +42,19 @@ async function withBundle(
   },
   run: (ctx: {
     readonly bundle: ReturnType<typeof createGateBundle>;
-    readonly store: Awaited<ReturnType<typeof openLocalFallbackStore>>;
+    readonly store: Awaited<ReturnType<typeof openLaneStore>>;
     readonly dataDir: string;
     readonly accountId: string;
     put(
       key: string,
       text: string,
       extra?: { readonly conversation_id?: string },
-    ): ReturnType<Awaited<ReturnType<typeof openLocalFallbackStore>>['upsertItem']>;
+    ): ReturnType<Awaited<ReturnType<typeof openLaneStore>>['upsertItem']>;
   }) => Promise<void>,
 ): Promise<void> {
   await withTempDir('olympus-l12-contract-', async (dataDir) => {
     const limits = Object.freeze({ ...DEFAULT_LIMITS });
-    const store = await openLocalFallbackStore(dataDir, {
+    const store = await openLaneStore(dataDir, {
       limits,
       secretScreen: createScriptedSecretScreen(secretText),
     });

@@ -8,7 +8,7 @@ import {
 } from '../../../../memory-core/src/index.ts';
 import { done, everyVerb, owner, required, topic, withGate, withStore } from './fixture.ts';
 
-test('must-hold: every scoped Store read refuses a forged scope', async () => {
+test('Store conformance: every scoped read refuses a forged scope', async () => {
   await withStore(async (store) => {
     const privateScope = createPrivateReadScope('fixture');
     const plain = { maxLevel: LEVEL_SECURE, callerId: 'fixture' } as ReadScope;
@@ -45,6 +45,12 @@ test('must-hold: every scoped Store read refuses a forged scope', async () => {
 });
 
 test('must-hold: mixed write sequences preserve the ReadScope wall across all verbs', async () => {
+  for (const reverse of [false, true]) {
+    await checkMixedWrites(reverse);
+  }
+});
+
+async function checkMixedWrites(reverse: boolean): Promise<void> {
   await withGate({}, async (fixture) => {
     const { gate, modelInputs, put, judge } = fixture;
     const caller = owner({ session_kind: 'cron' });
@@ -53,7 +59,6 @@ test('must-hold: mixed write sequences preserve the ReadScope wall across all ve
     const edited = await put('edited', `${topic} editedbefore`);
     await judge(edited, LEVEL_PRIVATE);
     const judged = await put('judged', `${topic} judgedcanary`);
-    await judge(judged, LEVEL_PRIVATE);
     const ruled = await put('ruled', `${topic} ruledcanary`);
     await judge(ruled, LEVEL_PRIVATE);
     const deleted = await put('deleted', `${topic} deletedcanary`);
@@ -73,7 +78,7 @@ test('must-hold: mixed write sequences preserve the ReadScope wall across all ve
       [
         'edit',
         async () => {
-          const result = await put('edited', `${topic} editedcanary`);
+          const result = await put('edited', `${topic} editedcanary`, { message_kind: 'edit' });
           expect(result.item_id).toBe(edited.item_id);
           blocked.add('editedcanary');
           blocked.add('editedbefore');
@@ -117,6 +122,7 @@ test('must-hold: mixed write sequences preserve the ReadScope wall across all ve
       apply,
     }));
     order.sort((left, right) => left.order.localeCompare(right.order));
+    if (reverse) order.reverse();
     for (const { apply } of order) {
       await apply();
       modelInputs.length = 0;
@@ -131,4 +137,4 @@ test('must-hold: mixed write sequences preserve the ReadScope wall across all ve
       }
     }
   });
-});
+}

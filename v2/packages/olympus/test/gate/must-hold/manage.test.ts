@@ -6,8 +6,9 @@ import {
   LEVEL_PRIVATE,
   LEVEL_SECURE,
 } from '../../../../memory-core/src/index.ts';
-import type { ManageExecutor } from '../../../src/contracts.ts';
-import type { ApprovalKind, ManageOperation } from '../../../src/engine/api-types.ts';
+import type { ManageExecutor, TapProof } from '../../../src/contracts.ts';
+import type { ManageOperation } from '../../../src/engine/api-types.ts';
+import { getOwnerTapSpec } from '../../../src/gate/index.ts';
 import { done, limits, owner, required, withGate } from './fixture.ts';
 
 const policyText = '  Keep draft lists Secure.\n\nPreserve accents in résumés.\n';
@@ -15,7 +16,6 @@ const tapCases = [
   {
     name: 'set_policy waits for the tap and displays the exact policy',
     operation: { action: 'setup', op: 'set_policy', policy_prompt: policyText },
-    kind: 'lower_level',
   },
   {
     name: 'a privacy limit raise waits for the tap',
@@ -25,17 +25,14 @@ const tapCases = [
       limit_name: 'PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN',
       limit_value: limits.PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN + 1,
     },
-    kind: 'raise_privacy_limit',
   },
   {
     name: 'switching to Send it waits for the tap',
     operation: { action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' },
-    kind: 'switch_to_send_it',
   },
   {
     name: 'register_secure_agent waits for the tap',
     operation: { action: 'setup', op: 'register_secure_agent', agent_name: 'fixture agent' },
-    kind: 'register_secure_agent',
   },
   {
     name: 'continue_spending_cap waits for the tap',
@@ -45,7 +42,6 @@ const tapCases = [
       bucket: 'fixture',
       new_daily_cap_microusd: 2,
     },
-    kind: 'continue_spending_cap',
   },
   {
     name: 'set_job_models waits for the tap',
@@ -55,36 +51,25 @@ const tapCases = [
       job: 'answer',
       model_short_names: ['fixture-model'],
     },
-    kind: 'move_model_to_provider',
   },
   {
     name: 'connect_source waits for the tap',
     operation: { action: 'setup', op: 'connect_source', source: 'synthetic-source' },
-    kind: 'connect_source',
   },
 ] as const satisfies readonly {
   name: string;
   operation: ManageOperation;
-  kind: ApprovalKind;
 }[];
 
-for (const { name, operation, kind } of tapCases) {
+for (const { name, operation } of tapCases) {
   test(`must-hold: ${name}`, async () => {
-    const changes: ManageOperation[] = [];
+    const changes: { operation: ManageOperation; tap: TapProof }[] = [];
     const settings: ManageExecutor = {
       handles: (request) =>
         request.action === operation.action && 'op' in request && request.op === operation.op,
       async execute(request, _caller, tap) {
-        if (tap !== 'given') {
-          return {
-            status: 'needs_tap',
-            kind,
-            summary: 'Approve the requested change',
-            metadata:
-              'policy_prompt' in operation ? { policy_prompt: operation.policy_prompt } : {},
-          };
-        }
-        changes.push(structuredClone(request));
+        if (tap === 'check') return { status: 'no_tap_needed' };
+        changes.push({ operation: structuredClone(request), tap });
         const outcome =
           request.action === 'models'
             ? {
@@ -106,15 +91,16 @@ for (const { name, operation, kind } of tapCases) {
       );
       expect(pending).toHaveLength(1);
       const approval = required(pending[0]);
+      expect(approval.kind).toBe(required(getOwnerTapSpec(operation)).kind);
       if ('policy_prompt' in operation) {
         const visible = [approval.summary, ...Object.values(approval.metadata)];
         expect(visible).toContain(operation.policy_prompt);
       }
       await gate.decideApproval(caller, approval.approval_id, 'approve', 'openclaw');
       await gate.manage(caller, operation, held.status === 'running' ? held.call_id : undefined);
-      expect(changes).toEqual([operation]);
+      expect(changes).toEqual([{ operation, tap: 'given' }]);
       await gate.manage(caller, operation);
-      expect(changes).toEqual([operation]);
+      expect(changes).toEqual([{ operation, tap: 'given' }]);
     });
   });
 }

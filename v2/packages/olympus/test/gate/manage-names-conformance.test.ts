@@ -1,66 +1,40 @@
 // Runs L0's Amendment 15 Gate target-by-name conformance suite against L12's GateModule.
 
-import {
-  DEFAULT_LIMITS,
-  type DisambiguationCandidate,
-  type ModelRouter,
-} from '@olympus/memory-core';
-import { makeTempDir } from '../../../../testkit.ts';
-import { createScriptedSecretScreen } from '../../../memory-core/conformance/store.ts';
+import { DEFAULT_LIMITS, type DisambiguationCandidate, type Verbs } from '@olympus/memory-core';
 import { runGateManageNameConformance } from '../../conformance/gate-manage-names.ts';
 import type { EnginePolicy, ManageExecutor } from '../../src/contracts.ts';
 import type { ManageOperation } from '../../src/engine/api-types.ts';
 import { createGate } from '../../src/gate/index.ts';
-import { createLocalFallbackVerbs, openLocalFallbackStore } from './harness/local-store-verbs.ts';
 import { owner } from './must-hold/fixture.ts';
 
-const noopModels: ModelRouter = {
-  run: () => Promise.reject(new Error('Unexpected model call in manage-names conformance')),
-  getActiveModel: () => null,
-  listJobAssignments: () => [],
-};
+const unexpectedVerb = () => Promise.reject(new Error('Unexpected content verb'));
 
 runGateManageNameConformance(async () => {
-  const tmp = await makeTempDir('olympus-l12-a15-');
-  const limits = Object.freeze({ ...DEFAULT_LIMITS });
-  const store = await openLocalFallbackStore(tmp.dir, {
-    limits,
-    secretScreen: createScriptedSecretScreen('SECRET_NONE'),
-  });
-  const account = await store.upsertAccount({
-    source: 'synthetic-source',
-    external_account_id: 'a15-acct',
-    display_name: 'A15 Account',
-  });
-  const uniqueFolder = await store.upsertFolder({
-    account_id: account.id,
-    external_id: 'f-unique',
-    name: 'Receipts 2026',
-  });
-  const ambigA = await store.upsertFolder({
-    account_id: account.id,
-    external_id: 'f-ambig-a',
-    name: 'Project Alpha Notes',
-  });
-  const ambigB = await store.upsertFolder({
-    account_id: account.id,
-    external_id: 'f-ambig-b',
-    name: 'Project Beta Notes',
-  });
-  const exactPerson = await store.upsertPerson({ display_name: 'René' });
-  const partialPerson = await store.upsertPerson({ display_name: 'René Laurent' });
-  const maybePerson = await store.upsertPerson({ display_name: 'Samir Patel' });
+  const uniqueFolder = { kind: 'folder', id: 'f-unique', title: 'Receipts 2026' } as const;
+  const ambigA = { kind: 'folder', id: 'f-alpha', title: 'Project Alpha Notes' } as const;
+  const ambigB = { kind: 'folder', id: 'f-beta', title: 'Project Beta Notes' } as const;
+  const exactPerson = { kind: 'person', id: 'p-exact', title: 'René' } as const;
+  const partialPerson = { kind: 'person', id: 'p-partial', title: 'René Laurent' } as const;
+  const maybePerson = {
+    kind: 'person',
+    id: 'p-maybe',
+    title: 'Samir Patel',
+    possibly_same: true,
+  } as const;
+  const candidates = new Map<string, readonly DisambiguationCandidate[]>([
+    [uniqueFolder.title, [uniqueFolder]],
+    ['Project', [ambigA, ambigB]],
+    ['rene', [partialPerson, exactPerson]],
+    ['Samir', [maybePerson]],
+  ]);
 
-  const baseVerbs = createLocalFallbackVerbs({ store, models: noopModels, limits });
-  const verbs = {
-    ...baseVerbs,
-    async resolveNames(
-      scope: Parameters<typeof baseVerbs.resolveNames>[0],
-      query: string,
-      kinds: readonly DisambiguationCandidate['kind'][],
-    ): Promise<readonly DisambiguationCandidate[]> {
-      const found = await baseVerbs.resolveNames(scope, query, kinds);
-      return found.map((c) => (c.id === maybePerson.id ? { ...c, possibly_same: true } : c));
+  const verbs: Verbs = {
+    list: unexpectedVerb,
+    read: unexpectedVerb,
+    search: unexpectedVerb,
+    answer: unexpectedVerb,
+    async resolveNames(_scope, query, kinds) {
+      return (candidates.get(query) ?? []).filter(({ kind }) => kinds.includes(kind));
     },
   };
 
@@ -103,10 +77,8 @@ runGateManageNameConformance(async () => {
       }),
     },
     settings: recordingExecutor,
-    limits,
+    limits: DEFAULT_LIMITS,
     nowMs: Date.now,
-    store,
-    dataDir: tmp.dir,
   });
 
   return {
@@ -114,13 +86,9 @@ runGateManageNameConformance(async () => {
       gate,
       ownerCaller: owner(),
       getExecutorCalls: () => executorCalls,
-      async cleanup() {
-        await store.close();
-        await tmp.cleanup();
-      },
     },
     fixture: {
-      uniqueFolder: { name: uniqueFolder.name, id: uniqueFolder.id },
+      uniqueFolder: { name: uniqueFolder.title, id: uniqueFolder.id },
       ambiguousFolder: {
         query: 'Project',
         expectedIds: [ambigA.id, ambigB.id],
@@ -128,7 +96,7 @@ runGateManageNameConformance(async () => {
       exactVsPartialPerson: {
         query: 'rene',
         exactId: exactPerson.id,
-        exactTitle: exactPerson.display_name,
+        exactTitle: exactPerson.title,
         partialId: partialPerson.id,
       },
       possiblySamePerson: {

@@ -10,12 +10,12 @@ import {
   type ModelJobOutputMap,
   type ModelRouter,
   type ModelRunResult,
-  type OpenStore,
   type SortVerdictLevel,
   type Store,
   type TurnFacts,
   type UpsertItemInput,
   type VerbOutcome,
+  type Verbs,
 } from '../../../../memory-core/src/index.ts';
 import type {
   EnginePolicy,
@@ -118,6 +118,7 @@ function recordingRouter(recorded: unknown[], answerText?: string): ModelRouter 
 
 export interface Fixture {
   readonly gate: Gate;
+  makeGate(storeOverride?: Store): Gate;
   readonly store: Store;
   readonly modelInputs: unknown[];
   readonly importRoot: string;
@@ -130,21 +131,11 @@ interface Options {
   readonly mode?: EnginePolicy['secure_send_mode'];
   readonly settings?: ManageExecutor;
   readonly answerText?: string;
+  readonly wrapVerbs?: (verbs: Verbs) => Verbs;
 }
 
-import { createLocalFallbackVerbs, openLocalFallbackStore } from '../harness/local-store-verbs.ts';
-
-async function loadOpenStore(): Promise<OpenStore> {
-  try {
-    const storeModule: { openStore: OpenStore } = await import(
-      // @ts-ignore L1 supplies this module.
-      '../../../../memory-core/src/store/index.ts'
-    );
-    return storeModule.openStore;
-  } catch {
-    return openLocalFallbackStore;
-  }
-}
+import { openLaneStore } from '../harness/open-store.ts';
+import { createLocalFallbackVerbs } from '../harness/store-backed-verbs.ts';
 
 async function loadCreateVerbs(): Promise<CreateVerbs> {
   try {
@@ -161,9 +152,8 @@ async function loadCreateVerbs(): Promise<CreateVerbs> {
 export async function withStore(
   run: (store: Store, dataDir: string) => Promise<void>,
 ): Promise<void> {
-  const openStore = await loadOpenStore();
   await withTempDir('olympus-l12-', async (dataDir) => {
-    const store = await openStore(dataDir, {
+    const store = await openLaneStore(dataDir, {
       limits,
       secretScreen: createScriptedSecretScreen(secretText),
     });
@@ -187,17 +177,18 @@ export async function withGate(options: Options, run: (fixture: Fixture) => Prom
     });
     const importRoot = `${dataDir}/imports`;
     const modelInputs: unknown[] = [];
+    const verbs = createVerbs({
+      store,
+      models: recordingRouter(modelInputs, options.answerText),
+      limits,
+    });
     const engine = {
       store,
       dataDir,
       importRoot,
       limits,
       nowMs: Date.now,
-      verbs: createVerbs({
-        store,
-        models: recordingRouter(modelInputs, options.answerText),
-        limits,
-      }),
+      verbs: options.wrapVerbs?.(verbs) ?? verbs,
       policy: {
         get: (): EnginePolicy => ({
           version: 1,
@@ -217,6 +208,10 @@ export async function withGate(options: Options, run: (fixture: Fixture) => Prom
     const gate = gateModule.createGate(engine);
     await run({
       gate,
+      makeGate(storeOverride = store) {
+        const deps = { ...engine, store: storeOverride };
+        return gateModule.createGate(deps);
+      },
       store,
       modelInputs,
       dataDir,
