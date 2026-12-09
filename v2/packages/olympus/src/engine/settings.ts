@@ -47,6 +47,7 @@ const ENGINE_SETUP_OPS = new Set<ManageSetupOp['op']>([
 
 export interface SettingsExecutorDeps {
   readonly dataDir: string;
+  readonly dashboardBaseUrl: string;
   readonly homeDir?: string;
   readonly engineVersion: string;
   readonly limits: ResolvedLimits;
@@ -237,7 +238,10 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
     if (op.op === 'open_dashboard_link') {
       if (tap === 'check') return { status: 'no_tap_needed' };
       const link = await deps.unlock.createOneTimeLink('/', false);
-      const dashboard_url = `http://localhost:${deps.getPort()}/?link=${encodeURIComponent(link.token)}`;
+      const dashboard_url = new URL(
+        `/?link=${encodeURIComponent(link.token)}`,
+        deps.dashboardBaseUrl,
+      ).toString();
       return {
         status: 'settled',
         outcome: {
@@ -357,44 +361,34 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
               )
             : null;
 
+          const writeLimitsFile =
+            nextYamlText !== null ? () => writeFileAtomic(limitsPath, nextYamlText) : null;
+          const writeApproval = needsPolicyWrite
+            ? async () => {
+                latestPolicy = await writePolicy({
+                  approved_limit_raises: { [entry.name]: value },
+                });
+              }
+            : null;
+          const [firstWrite, commitWrite] = policyBinds
+            ? [writeLimitsFile, writeApproval]
+            : [writeApproval, writeLimitsFile];
+
+          if (firstWrite) {
+            try {
+              await firstWrite();
+            } catch (err) {
+              throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
+                cause: err,
+              });
+            }
+          }
           let commitErr: unknown = null;
-          if (policyBinds) {
-            if (nextYamlText !== null) {
-              try {
-                await writeFileAtomic(limitsPath, nextYamlText);
-              } catch (err) {
-                throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
-                  cause: err,
-                });
-              }
-            }
-            if (needsPolicyWrite) {
-              try {
-                latestPolicy = await writePolicy({
-                  approved_limit_raises: { [entry.name]: value },
-                });
-              } catch (err) {
-                commitErr = err;
-              }
-            }
-          } else {
-            if (needsPolicyWrite) {
-              try {
-                latestPolicy = await writePolicy({
-                  approved_limit_raises: { [entry.name]: value },
-                });
-              } catch (err) {
-                throw new EngineApiError('internal_error', 'Failed to save limits', undefined, {
-                  cause: err,
-                });
-              }
-            }
-            if (nextYamlText !== null) {
-              try {
-                await writeFileAtomic(limitsPath, nextYamlText);
-              } catch (err) {
-                commitErr = err;
-              }
+          if (commitWrite) {
+            try {
+              await commitWrite();
+            } catch (err) {
+              commitErr = err;
             }
           }
 

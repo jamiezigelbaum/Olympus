@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 
 export const SESSION_COOKIE_NAME = 'olympus_session';
+export const SIGN_IN_COOKIE_NAME = 'olympus_sign_in';
 
 export class BodyTooLargeError extends Error {
   constructor() {
@@ -63,15 +64,25 @@ export function parseCookieHeader(header: string | undefined): {
 }
 
 export function formatSessionCookie(value: string, maxAgeSeconds: number, secure = false): string {
-  const parts = [
+  return [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
     'HttpOnly',
     'SameSite=Strict',
     'Path=/',
     `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
     ...(secure ? ['Secure'] : []),
-  ];
-  return parts.join('; ');
+  ].join('; ');
+}
+
+export function formatSignInCookie(value: string, expiresAtMs: number, secure = false): string {
+  return [
+    `${SIGN_IN_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/v1/sign-in/',
+    `Expires=${new Date(expiresAtMs).toUTCString()}`,
+    ...(secure ? ['Secure'] : []),
+  ].join('; ');
 }
 
 function readRawBody(req: IncomingMessage, maxBytes: number): Promise<string> {
@@ -133,21 +144,21 @@ export async function startLoopbackHttpServer(
   ): Promise<void> => {
     if (res.writableEnded || res.destroyed) return Promise.resolve();
     res.statusCode = spec.status;
-    const isHtml = spec.html !== undefined;
-    res.setHeader(
-      'Content-Type',
-      isHtml ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
-    );
+    let payload = '';
+    if (spec.html !== undefined) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      payload = spec.html;
+    } else if (spec.body !== undefined) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      payload = JSON.stringify(spec.body);
+    }
     if (spec.headers) {
       for (const [key, val] of Object.entries(spec.headers)) {
         res.setHeader(key, Array.isArray(val) ? [...val] : val);
       }
     }
     const closeAfter = Boolean(spec.closeConnection || closing);
-    if (closeAfter) {
-      res.setHeader('Connection', 'close');
-    }
-    const payload = isHtml ? spec.html! : JSON.stringify(spec.body);
+    if (closeAfter) res.setHeader('Connection', 'close');
     return new Promise<void>((resolve) => {
       let settled = false;
       const done = (): void => {
@@ -210,8 +221,8 @@ export async function startLoopbackHttpServer(
     };
     const task = handler(ctx)
       .then((spec) => sendResponse(req, res, spec))
-      .catch(async (err) => {
-        console.error('[olympus-engine] unhandled HTTP error:', err);
+      .catch(async () => {
+        console.error('[olympus-engine] unhandled HTTP error');
         if (!res.headersSent) {
           try {
             await sendResponse(req, res, {
@@ -221,8 +232,8 @@ export async function startLoopbackHttpServer(
                 error: { code: 'internal_error', message: 'Internal server error' },
               },
             });
-          } catch (sendErr) {
-            console.error('[olympus-engine] failed to send error response:', sendErr);
+          } catch {
+            console.error('[olympus-engine] failed to send error response');
           }
         }
       });

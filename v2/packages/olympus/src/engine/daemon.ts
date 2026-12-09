@@ -14,20 +14,13 @@ import {
   type Store,
   type Verbs,
 } from '@olympus/memory-core';
-import {
-  EngineApiError,
-  type Gate,
-  type ManageExecutor,
-  type SignInDoor,
-  type StatusParts,
-} from '../contracts.ts';
+import { EngineApiError, type Gate, type StatusParts } from '../contracts.ts';
 import type { HealthResponse } from './api-types.ts';
 import type {
   EngineConnectorContext,
   EngineConnectorContextInput,
   EngineDependencies,
   EngineExecutorsDeps,
-  EngineExecutorsResult,
   EnginePostGateDeps,
   HoldDataFolder,
 } from './deps.ts';
@@ -53,12 +46,6 @@ class EngineFolderLockedError extends Error {
   }
 }
 
-function isExecutorList(
-  value: readonly ManageExecutor[] | EngineExecutorsResult,
-): value is readonly ManageExecutor[] {
-  return Array.isArray(value);
-}
-
 async function runStartupStage<T>(stage: string, build: () => T | Promise<T>): Promise<T> {
   try {
     return await build();
@@ -73,7 +60,7 @@ export interface EngineDaemonConfig {
   readonly host: string;
   readonly port: number;
   readonly holdDataFolder: HoldDataFolder;
-  readonly dashboardBaseUrl?: string;
+  readonly dashboardBaseUrl: string;
   readonly homeDir?: string;
   readonly engineVersion?: string;
   readonly allowedOrigins?: readonly string[];
@@ -126,6 +113,19 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   }
   if (typeof config.holdDataFolder !== 'function') {
     throw new Error('holdDataFolder is required to start the engine');
+  }
+  const dashboardBaseUrl = config.dashboardBaseUrl;
+  if (typeof dashboardBaseUrl !== 'string' || !dashboardBaseUrl.trim()) {
+    throw new Error('dashboardBaseUrl is required to start the engine');
+  }
+  let parsedDashboardUrl: URL;
+  try {
+    parsedDashboardUrl = new URL(dashboardBaseUrl);
+  } catch (err) {
+    throw new Error(`Invalid dashboardBaseUrl: ${dashboardBaseUrl}`, { cause: err });
+  }
+  if (parsedDashboardUrl.protocol !== 'http:' && parsedDashboardUrl.protocol !== 'https:') {
+    throw new Error(`dashboardBaseUrl must use http or https: ${dashboardBaseUrl}`);
   }
   const engineVersion = config.engineVersion ?? '2.0.0-alpha.0';
 
@@ -214,24 +214,32 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       return scope;
     });
 
-    // 6. extractors
+    // 6. extractors and sort stage
+    const extractorsDeps = {
+      dataDir,
+      limits: resolvedLimits.values,
+      store: openedStore,
+      models,
+      credentials,
+      elevatedScope,
+      nowMs,
+    };
     const extractors = await runStartupStage('extractors', () =>
-      config.deps.queue.deps.extractors({
-        dataDir,
-        limits: resolvedLimits.values,
-        store: openedStore,
-        models,
-        credentials,
-        elevatedScope,
-        nowMs,
-      }),
+      config.deps.queue.deps.extractors(extractorsDeps),
     );
+    const sortStage = await runStartupStage('sort stage', () => {
+      if (typeof config.deps.createSortStage !== 'function') {
+        throw new Error('createSortStage is required to start the engine');
+      }
+      return config.deps.createSortStage({ ...extractorsDeps, policy });
+    });
 
     // 7. queue
     const queue: Queue = await runStartupStage('queue', () =>
       config.deps.queue.createQueue({
         ...config.deps.queue.deps,
         extractors,
+        sortStage,
         store: openedStore,
         models,
         connectorRegistry: config.deps.connectorRegistry,
@@ -283,6 +291,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     let builtStatusParts: StatusParts | null = null;
     const settings = createEngineSettingsExecutor({
       dataDir,
+      dashboardBaseUrl,
       homeDir: config.homeDir,
       engineVersion,
       limits: resolvedLimits,
@@ -309,7 +318,6 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     });
 
     // 10. executors and sign-in door
-    const dashboardBaseUrl = config.dashboardBaseUrl ?? `http://localhost:${requestedPort}`;
     const executorDeps: EngineExecutorsDeps = {
       dataDir,
       host,
@@ -326,15 +334,23 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       policy,
       nowMs,
     };
-    const executorBundle = await runStartupStage('executors', () =>
-      config.deps.createExecutors(executorDeps),
+    const { executors: extraExecutors, signInDoor } = await runStartupStage(
+      'executors',
+      async () => {
+        const bundle = await config.deps.createExecutors(executorDeps);
+        if (
+          !bundle ||
+          !Array.isArray(bundle.executors) ||
+          !bundle.signInDoor ||
+          typeof bundle.signInDoor.openSignIn !== 'function' ||
+          typeof bundle.signInDoor.completeCallback !== 'function' ||
+          typeof bundle.signInDoor.storeSecret !== 'function'
+        ) {
+          throw new Error('createExecutors must return executors and SignInDoor');
+        }
+        return bundle;
+      },
     );
-    const extraExecutors: readonly ManageExecutor[] = isExecutorList(executorBundle)
-      ? executorBundle
-      : executorBundle.executors;
-    const signInDoor: SignInDoor | undefined = isExecutorList(executorBundle)
-      ? undefined
-      : executorBundle.signInDoor;
 
     // 11. gate
     const gate = await runStartupStage('gate', () =>
@@ -372,12 +388,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
         `[::1]:${activePort}`,
         `${host.toLowerCase()}:${activePort}`,
       ]);
-      for (const candidate of [
-        `http://127.0.0.1:${activePort}`,
-        `http://localhost:${activePort}`,
-        `http://[::1]:${activePort}`,
-        ...allowedOrigins,
-      ]) {
+      for (const candidate of allowedOrigins) {
         try {
           allowed.add(new URL(candidate).host.toLowerCase());
         } catch {
@@ -394,6 +405,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       tokens,
       unlock,
       limits: resolvedLimits.values,
+      limitsResponse: { engine_version: engineVersion, limits: resolvedLimits.entries },
       getHealth,
       isAllowedHost,
     });

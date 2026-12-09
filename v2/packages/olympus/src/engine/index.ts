@@ -15,6 +15,7 @@ export type {
   EnginePostGateDeps,
   EngineQueueConfig,
   EngineQueueExtraDeps,
+  EngineSortStageDeps,
   EngineVerbsOptions,
   HoldDataFolder,
   UnsandboxedShellObservation,

@@ -13,6 +13,7 @@ import type {
   Queue,
   QueueDeps,
   ReadScope,
+  SortStage,
   Store,
   Verbs,
   VerbsDeps,
@@ -73,12 +74,18 @@ export interface EngineExtractorsDeps {
   readonly nowMs: () => number;
 }
 
-/** Extra queue deps forwarded to L0's `CreateQueue`, with extractors built in startup order. */
+/** Made parts handed to `createSortStage` before the queue starts (Amendment 43). */
+export interface EngineSortStageDeps extends EngineExtractorsDeps {
+  readonly policy: PolicyReader;
+}
+
+/** Extra queue deps forwarded to L0's `CreateQueue`, with extractors and sortStage built in startup order. */
 export type EngineQueueExtraDeps = Omit<
   QueueDeps,
   | 'store'
   | 'models'
   | 'extractors'
+  | 'sortStage'
   | 'connectorRegistry'
   | 'credentialStore'
   | 'limits'
@@ -119,18 +126,15 @@ export interface EngineExecutorsDeps {
   readonly nowMs: () => number;
 }
 
-/** Step 10 output carrying external management executors and the optional `SignInDoor` (Amendment 44). */
+/** Step 10 output carrying external management executors and the required `SignInDoor` (Amendments 43 & 44). */
 export interface EngineExecutorsResult {
   readonly executors: readonly ManageExecutor[];
-  readonly signInDoor?: SignInDoor;
+  readonly signInDoor: SignInDoor;
 }
 
 export type EngineCreateExecutors = (
   deps: EngineExecutorsDeps,
-) =>
-  | readonly ManageExecutor[]
-  | EngineExecutorsResult
-  | Promise<readonly ManageExecutor[] | EngineExecutorsResult>;
+) => EngineExecutorsResult | Promise<EngineExecutorsResult>;
 
 /** Made parts handed to post-gate factories (`ingest` and `statusParts`, Amendment 43). */
 export interface EnginePostGateDeps extends EngineExecutorsDeps {
@@ -150,6 +154,7 @@ export interface EngineDependencies {
   ) => ModelRouter | Promise<ModelRouter>;
   readonly connectorRegistry: ConnectorRegistryView;
   readonly gate: GateModule;
+  readonly createSortStage: (deps: EngineSortStageDeps) => SortStage | Promise<SortStage>;
   readonly queue: EngineQueueConfig;
   readonly createVerbs: CreateVerbs;
   readonly verbsOptions?: EngineVerbsOptions;

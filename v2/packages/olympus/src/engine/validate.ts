@@ -4,7 +4,7 @@
 // evaluated by @cfworker/json-schema (MIT, zero dependencies, Draft-07).
 
 import { type Schema, Validator } from '@cfworker/json-schema';
-import type { Limits, TurnFacts } from '@olympus/memory-core';
+import type { Limits } from '@olympus/memory-core';
 import { EngineApiError } from '../contracts.ts';
 import {
   createToolTable,
@@ -97,6 +97,11 @@ const obj = (
   properties,
 });
 
+const bodyValidator = <T>(
+  properties: Readonly<Record<string, JsonSchema>>,
+  required?: readonly string[],
+): ((raw: unknown) => T) => compileSchema<T>(obj(properties, required), 'body');
+
 const TURN_SCHEMA = obj(
   {
     session_id: str(1),
@@ -110,66 +115,43 @@ const TURN_SCHEMA = obj(
   ['session_id', 'session_kind', 'sender_is_owner', 'supports_direct_send', 'approval_channel'],
 );
 
-const DECIDE_VALIDATOR = compileSchema<DecideApprovalRequest>(
-  obj(
-    {
-      decision: strEnum(['approve', 'deny']),
-      channel: strEnum(['openclaw', 'dashboard_touch', 'mcp_elicitation']),
-    },
-    ['decision', 'channel'],
-  ),
-  'body',
+const DECIDE_VALIDATOR = bodyValidator<DecideApprovalRequest>(
+  {
+    decision: strEnum(['approve', 'deny']),
+    channel: strEnum(['openclaw', 'dashboard_touch', 'mcp_elicitation']),
+  },
+  ['decision', 'channel'],
 );
-const DELIVERY_ACK_VALIDATOR = compileSchema<DeliveryAckRequest>(
-  obj({ status: strEnum(['sent', 'failed']), error: str(), parts_sent: int(0) }, ['status']),
-  'body',
+const DELIVERY_ACK_VALIDATOR = bodyValidator<DeliveryAckRequest>(
+  { status: strEnum(['sent', 'failed']), error: str(), parts_sent: int(0) },
+  ['status'],
 );
-const INGEST_ENVELOPE_VALIDATOR = compileSchema<IngestEnvelopeBody>(
-  obj({ account_id: str(1), source: str(1), part: str(1), batch: {} }, [
-    'account_id',
-    'source',
-    'part',
-    'batch',
-  ]),
-  'body',
+const INGEST_ENVELOPE_VALIDATOR = bodyValidator<IngestEnvelopeBody>(
+  { account_id: str(1), source: str(1), part: str(1), batch: {} },
+  ['account_id', 'source', 'part', 'batch'],
 );
-const UNLOCK_CHALLENGE_VALIDATOR = compileSchema<UnlockChallengeRequest>(
-  obj(
-    { purpose: strEnum(['register', 'authenticate', 'fresh_touch']), origin: str(1), label: str() },
-    ['purpose', 'origin'],
-  ),
-  'body',
+const UNLOCK_CHALLENGE_VALIDATOR = bodyValidator<UnlockChallengeRequest>(
+  { purpose: strEnum(['register', 'authenticate', 'fresh_touch']), origin: str(1), label: str() },
+  ['purpose', 'origin'],
 );
-const UNLOCK_PASSKEY_VALIDATOR = compileSchema<UnlockVerifyPasskeyRequest>(
-  obj({ challenge_id: str(1), response_json: str(1), label: str() }, [
-    'challenge_id',
-    'response_json',
-  ]),
-  'body',
+const UNLOCK_PASSKEY_VALIDATOR = bodyValidator<UnlockVerifyPasskeyRequest>(
+  { challenge_id: str(1), response_json: str(1), label: str() },
+  ['challenge_id', 'response_json'],
 );
-const UNLOCK_PHRASE_VALIDATOR = compileSchema<UnlockVerifyPhraseRequest>(
-  obj({ purpose: strEnum(['setup', 'authenticate', 'fresh_touch']), phrase: str(1) }, [
-    'purpose',
-    'phrase',
-  ]),
-  'body',
+const UNLOCK_PHRASE_VALIDATOR = bodyValidator<UnlockVerifyPhraseRequest>(
+  { purpose: strEnum(['setup', 'authenticate', 'fresh_touch']), phrase: str(1) },
+  ['purpose', 'phrase'],
 );
-const REDEEM_LINK_VALIDATOR = compileSchema<RedeemOneTimeLinkRequest>(
-  obj({ token: str(1) }, ['token']),
-  'body',
-);
-const UNLOCK_REVOKE_VALIDATOR = compileSchema<UnlockRevokeRequest>(obj({ all: bool }), 'body');
-const SIGN_IN_SECRET_VALIDATOR = compileSchema<SignInSecretRequest>(
-  obj(
-    {
-      kind: strEnum(['oauth_app']),
-      source: str(1),
-      client_id: str(1),
-      client_secret: str(1),
-    },
-    ['kind', 'source', 'client_id'],
-  ),
-  'body',
+const REDEEM_LINK_VALIDATOR = bodyValidator<RedeemOneTimeLinkRequest>({ token: str(1) }, ['token']);
+const UNLOCK_REVOKE_VALIDATOR = bodyValidator<UnlockRevokeRequest>({ all: bool });
+const SIGN_IN_SECRET_VALIDATOR = bodyValidator<SignInSecretRequest>(
+  {
+    kind: strEnum(['oauth_app']),
+    source: str(1),
+    client_id: str(1),
+    client_secret: str(1),
+  },
+  ['kind', 'source', 'client_id'],
 );
 
 export function decodePathParam(raw: string, name: string): string {
@@ -186,71 +168,36 @@ export function createEngineValidators(limits: Limits): EngineValidators {
   const tools = createToolTable({ limits });
   const schemaOf = (name: string): JsonSchema => getToolDefinition(name, tools)!.inputSchema;
 
-  const listInput = schemaOf('olympus_list');
   const readInput = schemaOf('olympus_read');
-  const searchInput = schemaOf('olympus_search');
   const answerInput = schemaOf('olympus_answer');
   const rawManage = schemaOf('olympus_manage');
   const manageProps = { ...(rawManage.properties as Record<string, JsonSchema>) };
   delete manageProps.call_id;
   const manageOpSchema: JsonSchema = { ...rawManage, properties: manageProps };
 
-  const validateList = compileSchema<VerbListRequest>(
-    obj({ input: listInput, turn: TURN_SCHEMA }, ['input', 'turn']),
-    'body',
+  const verbReq = <T>(input: JsonSchema) =>
+    bodyValidator<T>({ input, turn: TURN_SCHEMA }, ['input', 'turn']);
+  const checkReq = <V extends ApprovalCheckRequest['verb']>(
+    verb: V,
+    field: 'input' | 'operation',
+    schema: JsonSchema,
+  ) =>
+    bodyValidator<Extract<ApprovalCheckRequest, { verb: V }>>(
+      { verb: strEnum([verb]), [field]: schema, turn: TURN_SCHEMA },
+      ['verb', field, 'turn'],
+    );
+
+  const validateList = verbReq<VerbListRequest>(schemaOf('olympus_list'));
+  const validateRead = verbReq<VerbReadRequest>(readInput);
+  const validateSearch = verbReq<VerbSearchRequest>(schemaOf('olympus_search'));
+  const validateAnswer = verbReq<VerbAnswerRequest>(answerInput);
+  const validateManageReq = bodyValidator<ManageRequest>(
+    { operation: manageOpSchema, turn: TURN_SCHEMA, call_id: str() },
+    ['operation', 'turn'],
   );
-  const validateRead = compileSchema<VerbReadRequest>(
-    obj({ input: readInput, turn: TURN_SCHEMA }, ['input', 'turn']),
-    'body',
-  );
-  const validateSearch = compileSchema<VerbSearchRequest>(
-    obj({ input: searchInput, turn: TURN_SCHEMA }, ['input', 'turn']),
-    'body',
-  );
-  const validateAnswer = compileSchema<VerbAnswerRequest>(
-    obj({ input: answerInput, turn: TURN_SCHEMA }, ['input', 'turn']),
-    'body',
-  );
-  const validateManageReq = compileSchema<ManageRequest>(
-    obj({ operation: manageOpSchema, turn: TURN_SCHEMA, call_id: str() }, ['operation', 'turn']),
-    'body',
-  );
-  const validateCheckRead = compileSchema<{
-    verb: 'read';
-    input: VerbReadRequest['input'];
-    turn: TurnFacts;
-  }>(
-    obj({ verb: strEnum(['read']), input: readInput, turn: TURN_SCHEMA }, [
-      'verb',
-      'input',
-      'turn',
-    ]),
-    'body',
-  );
-  const validateCheckAnswer = compileSchema<{
-    verb: 'answer';
-    input: VerbAnswerRequest['input'];
-    turn: TurnFacts;
-  }>(
-    obj({ verb: strEnum(['answer']), input: answerInput, turn: TURN_SCHEMA }, [
-      'verb',
-      'input',
-      'turn',
-    ]),
-    'body',
-  );
-  const validateCheckManage = compileSchema<{
-    verb: 'manage';
-    operation: ManageOperation;
-    turn: TurnFacts;
-  }>(
-    obj({ verb: strEnum(['manage']), operation: manageOpSchema, turn: TURN_SCHEMA }, [
-      'verb',
-      'operation',
-      'turn',
-    ]),
-    'body',
-  );
+  const validateCheckRead = checkReq('read', 'input', readInput);
+  const validateCheckAnswer = checkReq('answer', 'input', answerInput);
+  const validateCheckManage = checkReq('manage', 'operation', manageOpSchema);
 
   const checkManageOpFields = (op: Record<string, unknown>): ManageOperation => {
     const action = op.action as keyof typeof MANAGE_OP_FIELDS;

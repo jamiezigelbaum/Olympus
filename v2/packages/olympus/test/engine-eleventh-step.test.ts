@@ -188,7 +188,7 @@ test('must-hold: startup requires the SignInDoor', async () => {
       },
     };
     const start = () =>
-      startThenStop({ ...config, deps: incomplete as EngineDaemonConfig['deps'] });
+      startThenStop({ ...config, deps: incomplete as unknown as EngineDaemonConfig['deps'] });
     const error = await start().then(
       () => undefined,
       (reason: unknown) => reason,
@@ -444,7 +444,7 @@ test('must-hold: sign-in callback forwards the open cookie', async () => {
       const open = await signInOpen(engine.url, 'fixture-callback-open-token');
       const cookie = open.headers.getSetCookie()[0]?.split(';')[0];
       await open.text();
-      const callback = await endpoint(engine.url, path, undefined, cookie);
+      const callback = await endpoint(engine.url, path, undefined, undefined, cookie);
       expect(inputs).toEqual([{ state, code, cookie: cookieValue }]);
       expect(callback.status).toBe(200);
       expect(await callback.text()).toContain('Sign-in complete');
