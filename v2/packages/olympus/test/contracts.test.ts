@@ -4,6 +4,7 @@
 
 import type {
   ApprovalPromptRef,
+  DisambiguationCandidate,
   ReadInput,
   SurfaceApprovalCheck,
   SurfaceClient,
@@ -13,6 +14,10 @@ import type {
 } from '@olympus/memory-core';
 import { runSurfaceClientConformance } from '@olympus/memory-core/conformance/surface-client';
 import { describe, expect, test } from '../../../testkit.ts';
+import {
+  runGateManageNameConformance,
+  type GateManageNameFactory,
+} from '../conformance/gate-manage-names.ts';
 import {
   EngineApiError,
   type EnginePolicy,
@@ -35,6 +40,11 @@ import {
   type ApprovalCheckResponse,
   type ApprovalKind,
   type EngineReadResult,
+  type ManageOperation,
+  type ManagePeopleOp,
+  type ManagePrivacyOp,
+  type ManageResult,
+  type ManageSetupOp,
   type SecureSendMode as WireSecureSendMode,
 } from '../src/engine/api-types.ts';
 
@@ -174,6 +184,48 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
     expect(gateCheckRef).toBeUndefined();
     expect(surfaceCheck.verb).toBe('read');
     expect(hostClientRef).toBeUndefined();
+  });
+
+  test('Amendment 15: management target name fields and candidates on setup, privacy, and people results', () => {
+    const setupOp: ManageSetupOp = {
+      action: 'setup',
+      op: 'set_folder_sync_mode',
+      folder: 'Cold Archive',
+      sync_mode: 'names_only',
+    };
+    const privacyOp: ManagePrivacyOp = {
+      action: 'privacy',
+      op: 'set_rule',
+      item: 'Passport Scan',
+      target_kind: 'folder',
+      target: 'Taxes',
+    };
+    const peopleOp: ManagePeopleOp = {
+      action: 'people',
+      op: 'tag_about',
+      person: 'José',
+      other_person: 'Maya',
+      target_kind: 'folder',
+      target: 'Family',
+    };
+    const cand: DisambiguationCandidate = { kind: 'folder', id: 'fld-1', title: 'Cold Archive' };
+    const setupRes: ManageResult = { action: 'setup', summary: 'Choose one', candidates: [cand] };
+    const privacyRes: ManageResult = {
+      action: 'privacy',
+      summary: 'Choose one',
+      candidates: [cand],
+    };
+    const peopleRes: ManageResult = { action: 'people', summary: 'Choose one', candidates: [cand] };
+
+    expect(setupOp.folder).toBe('Cold Archive');
+    expect(privacyOp.item).toBe('Passport Scan');
+    expect(privacyOp.target).toBe('Taxes');
+    expect(peopleOp.person).toBe('José');
+    expect(peopleOp.other_person).toBe('Maya');
+    expect(peopleOp.target).toBe('Family');
+    expect(setupRes.candidates).toHaveLength(1);
+    expect(privacyRes.candidates).toHaveLength(1);
+    expect(peopleRes.candidates).toHaveLength(1);
   });
 });
 
@@ -341,3 +393,203 @@ runSurfaceClientConformance(
     },
   },
 );
+
+// Synthetic reference Gate exercising Amendment 15 target-by-name conformance.
+function normalizeForExactMatch(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .trim()
+    .toLowerCase();
+}
+
+function pickUniqueCandidate(
+  query: string,
+  candidates: readonly DisambiguationCandidate[],
+): DisambiguationCandidate | null {
+  const normQuery = normalizeForExactMatch(query);
+  const exact = candidates.filter(
+    (c) => !c.possibly_same && normalizeForExactMatch(c.title) === normQuery,
+  );
+  if (exact.length === 1) return exact[0]!;
+  if (candidates.length === 1 && !candidates[0]!.possibly_same) {
+    return candidates[0]!;
+  }
+  return null;
+}
+
+function createSyntheticManageNameCase(): ReturnType<GateManageNameFactory> {
+  const executorCalls: ManageOperation[] = [];
+  const candidatesByKind: readonly DisambiguationCandidate[] = [
+    { kind: 'folder', id: 'fld-cold', title: 'Cold Archive' },
+    { kind: 'folder', id: 'fld-tax-25', title: 'Taxes 2025' },
+    { kind: 'folder', id: 'fld-tax-26', title: 'Taxes 2026' },
+    { kind: 'person', id: 'p-jose', title: 'José' },
+    { kind: 'person', id: 'p-jose-m', title: 'José Martinez' },
+    { kind: 'person', id: 'p-maybe', title: 'Alex Rivera', possibly_same: true },
+  ];
+
+  const resolveNames = (
+    query: string,
+    kinds: readonly DisambiguationCandidate['kind'][],
+  ): readonly DisambiguationCandidate[] => {
+    const q = normalizeForExactMatch(query);
+    return candidatesByKind.filter(
+      (c) => kinds.includes(c.kind) && normalizeForExactMatch(c.title).includes(q),
+    );
+  };
+
+  const ownerCaller: GateCaller = {
+    token: {
+      id: 'tok-owner',
+      surface: 'openclaw',
+      label: 'openclaw',
+      is_secure_model_agent: false,
+      may_vouch_owner_turn: true,
+      approval_channels: ['openclaw'],
+      created_at: 1,
+      revoked_at: null,
+    },
+    turn: {
+      session_id: 'sess-owner',
+      session_kind: 'owner_dm',
+      sender_is_owner: true,
+      supports_direct_send: true,
+      approval_channel: 'openclaw_card',
+    },
+    unlock: { unlocked: false, fresh_touch: false },
+  };
+
+  const notUsed = async (): Promise<never> => {
+    throw new Error('not exercised in manage-name conformance');
+  };
+
+  const gate: Gate = {
+    list: notUsed,
+    read: notUsed,
+    search: notUsed,
+    answer: notUsed,
+    checkApproval: notUsed,
+    listApprovals: notUsed,
+    getApproval: notUsed,
+    decideApproval: notUsed,
+    acknowledgeDelivery: notUsed,
+    async manage(_caller, op) {
+      const resolvedLabels: string[] = [];
+      let nextOp: ManageOperation = op;
+
+      if (op.action === 'setup') {
+        if (op.folder_id !== undefined && op.folder !== undefined) {
+          throw new EngineApiError('bad_request', 'Give folder_id or folder, never both');
+        }
+        if (op.folder !== undefined) {
+          const matches = resolveNames(op.folder, ['folder']);
+          const winner = pickUniqueCandidate(op.folder, matches);
+          if (!winner) {
+            return {
+              status: 'done',
+              action: 'setup',
+              summary: `Could not uniquely resolve folder "${op.folder}"`,
+              candidates: matches,
+            };
+          }
+          resolvedLabels.push(winner.title);
+          const { folder: _dropped, ...rest } = op;
+          nextOp = { ...rest, folder_id: winner.id };
+        }
+      } else if (op.action === 'privacy') {
+        if (op.item_id !== undefined && op.item !== undefined) {
+          throw new EngineApiError('bad_request', 'Give item_id or item, never both');
+        }
+        if (op.target_id !== undefined && op.target !== undefined) {
+          throw new EngineApiError('bad_request', 'Give target_id or target, never both');
+        }
+        if (op.target !== undefined) {
+          const kind: DisambiguationCandidate['kind'] =
+            op.target_kind === 'person'
+              ? 'person'
+              : op.target_kind === 'conversation'
+                ? 'conversation'
+                : op.target_kind === 'item'
+                  ? 'item'
+                  : 'folder';
+          const matches = resolveNames(op.target, [kind]);
+          const winner = pickUniqueCandidate(op.target, matches);
+          if (!winner) {
+            return {
+              status: 'done',
+              action: 'privacy',
+              summary: `Multiple or no matches for "${op.target}"`,
+              candidates: matches,
+            };
+          }
+          resolvedLabels.push(winner.title);
+          const { target: _dropped, ...rest } = op;
+          nextOp = { ...rest, target_id: winner.id };
+        }
+      } else if (op.action === 'people') {
+        if (op.person_id !== undefined && op.person !== undefined) {
+          throw new EngineApiError('bad_request', 'Give person_id or person, never both');
+        }
+        if (op.other_person_id !== undefined && op.other_person !== undefined) {
+          throw new EngineApiError(
+            'bad_request',
+            'Give other_person_id or other_person, never both',
+          );
+        }
+        if (op.target_id !== undefined && op.target !== undefined) {
+          throw new EngineApiError('bad_request', 'Give target_id or target, never both');
+        }
+        if (op.person !== undefined) {
+          const matches = resolveNames(op.person, ['person']);
+          const winner = pickUniqueCandidate(op.person, matches);
+          if (!winner) {
+            return {
+              status: 'done',
+              action: 'people',
+              summary: `Multiple or no matches for "${op.person}"`,
+              candidates: matches,
+            };
+          }
+          resolvedLabels.push(winner.title);
+          const { person: _dropped, ...rest } = op;
+          nextOp = { ...rest, person_id: winner.id };
+        }
+      }
+
+      executorCalls.push(nextOp);
+      const suffix = resolvedLabels.length > 0 ? ` (${resolvedLabels.join(', ')})` : '';
+      if (nextOp.action === 'setup') {
+        return { status: 'done', action: 'setup', summary: `Applied${suffix}` };
+      }
+      if (nextOp.action === 'privacy') {
+        return { status: 'done', action: 'privacy', summary: `Applied${suffix}` };
+      }
+      if (nextOp.action === 'people') {
+        return { status: 'done', action: 'people', summary: `Applied${suffix}` };
+      }
+      throw new EngineApiError('bad_request', 'Unsupported action');
+    },
+  };
+
+  return {
+    harness: {
+      gate,
+      ownerCaller,
+      getExecutorCalls: () => executorCalls,
+    },
+    fixture: {
+      uniqueFolder: { name: 'Cold Archive', id: 'fld-cold' },
+      ambiguousFolder: { query: 'Taxes', expectedIds: ['fld-tax-25', 'fld-tax-26'] },
+      exactVsPartialPerson: {
+        query: 'jose',
+        exactId: 'p-jose',
+        exactTitle: 'José',
+        partialId: 'p-jose-m',
+      },
+      possiblySamePerson: { query: 'Alex Rivera', id: 'p-maybe' },
+    },
+  };
+}
+
+runGateManageNameConformance(createSyntheticManageNameCase, 'SyntheticGate (A15)');

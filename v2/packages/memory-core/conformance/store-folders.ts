@@ -180,4 +180,74 @@ export function registerStoreFoldersConformance(helpers: StoreCoreHelpers): void
       });
     },
   );
+
+  test('A15: searchNames respects optional kinds filter and returns all matching kinds when omitted', async () => {
+    await withTempDir('olympus-store-a15-search-names-', async (dir) => {
+      const store = await makeStore(dir, makeOptions());
+      try {
+        const accountId = await seedAccount(store);
+        const scope = createPrivateReadScope('conformance-a15-search-names');
+
+        const folder = await store.upsertFolder({
+          account_id: accountId,
+          external_id: 'fld-atlas',
+          grouping_kind: 'folder',
+          name: 'Atlas',
+          path: '/Atlas',
+        });
+        const conv = await store.upsertConversation({
+          account_id: accountId,
+          external_id: 'conv-atlas',
+          kind: 'group',
+          title: 'Atlas',
+        });
+        const person = await store.upsertPerson({
+          display_name: 'Atlas',
+          is_exchanged: true,
+        });
+        const item = await store.upsertItem({
+          account_id: accountId,
+          source: 'synthetic-source',
+          external_id: 'item-atlas',
+          media_kind: 'text',
+          title: 'Atlas Notes',
+          body_text: 'Synthetic note',
+          body_hash: 'hash-atlas',
+          saved_at: Date.UTC(2026, 6, 12),
+          extract_status: 'ready',
+        });
+        await settlePrivateViaJudge(store, item.item_id, 'hash-atlas');
+
+        const foldersOnly = await store.searchNames(
+          scope,
+          'Atlas',
+          DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+          ['folder'],
+        );
+        expect(foldersOnly.length).toBeGreaterThanOrEqual(1);
+        expect(foldersOnly.every((c) => c.kind === 'folder')).toBe(true);
+        expect(foldersOnly.some((c) => c.id === folder.id)).toBe(true);
+
+        const peopleAndItems = await store.searchNames(
+          scope,
+          'Atlas',
+          DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
+          ['person', 'item'],
+        );
+        expect(peopleAndItems.every((c) => c.kind === 'person' || c.kind === 'item')).toBe(true);
+        expect(peopleAndItems.some((c) => c.kind === 'person' && c.id === person.id)).toBe(true);
+        expect(peopleAndItems.some((c) => c.kind === 'item' && c.id === item.item_id)).toBe(true);
+        expect(peopleAndItems.some((c) => c.kind === 'conversation')).toBe(false);
+        expect(peopleAndItems.some((c) => c.kind === 'folder')).toBe(false);
+
+        const allKinds = await store.searchNames(scope, 'Atlas', DEFAULT_LIMITS.LIST_DEFAULT_LIMIT);
+        expect(allKinds.some((c) => c.kind === 'folder' && c.id === folder.id)).toBe(true);
+        expect(allKinds.some((c) => c.kind === 'conversation' && c.id === conv.id)).toBe(true);
+        expect(allKinds.some((c) => c.kind === 'person' && c.id === person.id)).toBe(true);
+        expect(allKinds.some((c) => c.kind === 'item' && c.id === item.item_id)).toBe(true);
+      } finally {
+        await store.close();
+      }
+    });
+  });
 }

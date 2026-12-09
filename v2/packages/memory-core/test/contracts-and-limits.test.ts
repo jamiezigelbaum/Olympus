@@ -430,7 +430,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
 
   test('Amendment 6: no-side-doors check passes exact frozen interfaces and rejects extra methods, db handles, and vector indexes', () => {
     expect(STORE_CONTRACT_METHODS).toHaveLength(50);
-    expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer']);
+    expect(VERBS_CONTRACT_METHODS).toEqual(['list', 'read', 'search', 'answer', 'resolveNames']);
     expect(QUEUE_CONTRACT_METHODS).toEqual(['start', 'stop', 'requestFreshness', 'status']);
 
     // Clean plain object and clean class with JS #private state pass.
@@ -439,6 +439,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
       read: async () => ({ status: 'done' }),
       search: async () => ({ status: 'done' }),
       answer: async () => ({ status: 'done' }),
+      resolveNames: async () => [],
     };
     expect(collectSideDoorIssues(cleanPlainVerbs, VERBS_CONTRACT_METHODS, 'Verbs')).toEqual([]);
 
@@ -816,6 +817,16 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(coverage.names_only_count).toBe(1);
     expect(facets.by_folder[0]?.label).toBe('Cold Archive');
     expect(reason).toBe('names_only');
+  });
+
+  test('Amendment 15: Store.searchNames accepts kinds and Verbs exposes resolveNames', () => {
+    type SearchNamesParams = Parameters<Store['searchNames']>;
+    type KindsParam = SearchNamesParams[3];
+    const kinds: KindsParam = ['folder', 'person'];
+    const resolveNamesRef: Verbs['resolveNames'] | undefined = undefined;
+
+    expect(kinds).toEqual(['folder', 'person']);
+    expect(resolveNamesRef).toBeUndefined();
   });
 });
 

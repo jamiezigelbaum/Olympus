@@ -624,6 +624,7 @@ export interface Store {
     scope: ReadScope,
     query: string,
     limit?: number,
+    kinds?: readonly DisambiguationCandidate['kind'][],
   ): Promise<readonly DisambiguationCandidate[]>;
   getReplyEdges(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedEdge[]>;
   /**

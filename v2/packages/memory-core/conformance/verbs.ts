@@ -110,6 +110,9 @@ export function runVerbsConformance(makeVerbs: VerbsFactory, label = 'Verbs'): v
                 item_ids: [harness.fixture.privateItemId],
               }),
             ).rejects.toThrow(/ReadScope|unminted/i);
+            await expect(
+              harness.verbs.resolveNames(forged, 'synthetic', ['folder']),
+            ).rejects.toThrow(/ReadScope|unminted/i);
           }
 
           const okList = await awaitVerbDone((call_id) =>
@@ -433,5 +436,32 @@ export function runVerbsConformance(makeVerbs: VerbsFactory, label = 'Verbs'): v
         });
       },
     );
+
+    test('A15: resolveNames resolves folder and item names strictly within the requested kinds', async () => {
+      await withTempDir('olympus-verbs-a15-resolve-', async (dir) => {
+        const harness = await makeVerbs(dir);
+        try {
+          const { verbs, fixture } = harness;
+          const f = fixture.foldersAndNamesOnly;
+          const privateScope = createPrivateReadScope('conformance-verbs-a15');
+
+          const folderMatches = await verbs.resolveNames(privateScope, f.videoChildFolderName, [
+            'folder',
+          ]);
+          expect(folderMatches.length).toBeGreaterThanOrEqual(1);
+          expect(folderMatches.every((c) => c.kind === 'folder')).toBe(true);
+          expect(folderMatches.some((c) => c.id === f.videoChildFolderId)).toBe(true);
+
+          const itemMatches = await verbs.resolveNames(privateScope, f.namesOnlyTitleWord, [
+            'item',
+          ]);
+          expect(itemMatches.length).toBeGreaterThanOrEqual(1);
+          expect(itemMatches.every((c) => c.kind === 'item')).toBe(true);
+          expect(itemMatches.some((c) => c.id === f.namesOnlyItemId)).toBe(true);
+        } finally {
+          await harness.cleanup?.();
+        }
+      });
+    });
   });
 }

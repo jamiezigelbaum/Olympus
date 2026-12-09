@@ -135,6 +135,21 @@ export interface Gate {
   read(caller: GateCaller, input: ReadInput): Promise<VerbOutcome<EngineReadResult>>;
   search(caller: GateCaller, input: SearchInput): Promise<VerbOutcome<SearchResult>>;
   answer(caller: GateCaller, input: AnswerInput): Promise<VerbOutcome<AnswerResult>>;
+  /**
+   * Execute a management operation under the gate (Amendments 11 & 15).
+   *
+   * Target-by-name rules (Amendment 15):
+   * 1. For each target a caller gives the id or the name, never both (`bad_request`).
+   * 2. The gate resolves a name before any executor is called, through `Verbs.resolveNames`, which
+   *    is the same code that resolves `conversation_query`. One resolver.
+   * 3. A match on the whole name, ignoring case and accents, wins. Otherwise the only match wins.
+   *    A candidate marked `possibly_same` never wins on its own.
+   * 4. No match, or several: nothing changes, and the result carries `candidates` and a summary
+   *    that says so. The agent asks him or calls again with an id.
+   * 5. An executor only ever receives ids. The summary of a change made through a name names what
+   *    it resolved to.
+   * 6. A source is named by its id, and the tool table's description lists the ids from the registry.
+   */
   manage(
     caller: GateCaller,
     operation: ManageOperation,

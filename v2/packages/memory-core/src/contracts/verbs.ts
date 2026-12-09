@@ -15,6 +15,7 @@ import type { ReadScope } from '../types.ts';
 import type {
   AnswerInput,
   AnswerResult,
+  DisambiguationCandidate,
   ListInput,
   ListResult,
   ReadInput,
@@ -61,6 +62,16 @@ export interface Verbs {
     input: AnswerInput,
     options?: VerbCallOptions,
   ): Promise<VerbOutcome<AnswerResult>>;
+  /**
+   * Resolve a name query to disambiguation candidates restricted to `kinds` under `scope`
+   * (Amendment 15). Shared by `conversation_query` and `Gate.manage` (one resolver).
+   */
+  resolveNames(
+    scope: ReadScope,
+    query: string,
+    kinds: readonly DisambiguationCandidate['kind'][],
+    options?: VerbCallOptions,
+  ): Promise<readonly DisambiguationCandidate[]>;
 }
 
 /**
