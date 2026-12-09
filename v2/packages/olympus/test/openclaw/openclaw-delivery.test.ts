@@ -223,7 +223,9 @@ test('must-hold: direct-send handoff stays off the model result', async () => {
   const delivery = await send(inline, sent);
   expect(delivery.payloads).toEqual([{ text: partText }]);
   expect(delivery.result.isError).toBeUndefined();
-  expect(JSON.parse(delivery.result.content[0]!.text)).toEqual(inline.receipt);
+  const reply = JSON.parse(delivery.result.content[0]!.text);
+  expect(reply.direct_send ?? reply).toEqual(inline.receipt);
+  expect(reply.direct_send_handoff).toBeUndefined();
   expect(JSON.stringify(delivery.result)).not.toContain(target);
   expect(JSON.stringify(delivery.result)).not.toContain(partText);
 });
