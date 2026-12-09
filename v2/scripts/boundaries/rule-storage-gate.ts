@@ -9,12 +9,13 @@ import {
   isModuleSpecifierNode,
   isUnitTestFile,
   matchedMethodReference,
+  matchedStoreFactoryImport,
   matchedStoreInternalImport,
   staticStringValue,
   templateSqlText,
   type ModuleEdge,
 } from '../check-boundaries-ast.ts';
-import { isCheckerFile, isTestOrConformance, type AddBreach } from './types.ts';
+import { COMPOSITION_ROOT, isCheckerFile, isTestOrConformance, type AddBreach } from './types.ts';
 
 const IMPORT_SETTLED_METHODS = new Set(['importSettledItem']);
 const OWNER_RULE_WRITE_METHODS = new Set([
@@ -66,6 +67,8 @@ export function prepareRule3File(params: {
   const allowElevatedScope = inGate || inTypesDef || isTestFile;
   const allowImportSettled = inMigrator || inStore || inContracts || isTestFile;
   const allowOwnerRuleWrite = inGate || inMigrator || inStore || inContracts || isTestFile;
+  const allowStoreFactoryImport =
+    rel === COMPOSITION_ROOT || inStore || isUnitTestFile(rel) || isChecker;
 
   const elevatedAliases = new Set<string>(['createElevatedReadScope']);
   for (const edge of edges) {
@@ -97,6 +100,19 @@ export function prepareRule3File(params: {
           `imports store internal "${internalMod}" outside memory-core/src/store/**`,
         );
       }
+    }
+    if (
+      !allowStoreFactoryImport &&
+      !edge.isTypeOnly &&
+      edge.specifier &&
+      matchedStoreFactoryImport(rootDir, rel, edge.specifier)
+    ) {
+      add(
+        3,
+        rel,
+        edge.line,
+        `value-imports store factory "${edge.specifier}" outside ${COMPOSITION_ROOT}`,
+      );
     }
     if (!allowElevatedScope && !inCoreIndex) {
       for (const b of edge.namedBindings) {
