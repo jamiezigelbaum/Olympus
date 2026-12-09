@@ -1,15 +1,6 @@
 import assert from 'node:assert/strict';
-import { afterEach, beforeEach, expect, test } from '../../testkit.ts';
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { afterEach, beforeEach, expect, makeTempDir, test } from '../../testkit.ts';
 import { join } from 'node:path';
 import { sha256Hex, subjectKey } from './formats.ts';
 import { V1_DOMAINS, V1_SNIFFER_TIERS, V1_TIERS, V1_TRUST } from './v1-names.ts';
@@ -28,13 +19,13 @@ import {
   writeV1XReconcile,
 } from './v1-writer.ts';
 
+let temp: Awaited<ReturnType<typeof makeTempDir>>;
 let root: string;
-beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'olympus-v1-writer-'));
+beforeEach(async () => {
+  temp = await makeTempDir('olympus-v1-writer-');
+  root = writeV1Root(join(temp.dir, 'archive'));
 });
-afterEach(() => {
-  rmSync(root, { recursive: true, force: true });
-});
+afterEach(() => temp.cleanup());
 
 function assertRows(actual: readonly unknown[], expected: readonly unknown[]): void {
   expect(actual).toHaveLength(expected.length);
@@ -282,6 +273,16 @@ test('writes archived extraction jobs and artifacts for colliding account item I
   const [readArtifact] = readV1FixtureRows(path, 'extraction_artifacts');
   assert.partialDeepStrictEqual(readArtifact, artifact);
   expect(Object.hasOwn(readArtifact!, 'text_preview')).toBe(false);
+  const withPreview = { ...artifact, artifact_index: 1, text_preview: 'Synthetic OCR text.' };
+  const anotherPreview = { ...withPreview, artifact_index: 2 };
+  writeV1Extraction(path, { extraction_artifacts: [withPreview] });
+  writeV1Extraction(path, { extraction_artifacts: [anotherPreview] });
+  const previews = readV1FixtureRows(path, 'extraction_artifacts');
+  expect(previews.map(({ text_preview }) => text_preview)).toEqual([
+    null,
+    withPreview.text_preview,
+    anotherPreview.text_preview,
+  ]);
 });
 
 test('writes people corrections with their corpus references', () => {

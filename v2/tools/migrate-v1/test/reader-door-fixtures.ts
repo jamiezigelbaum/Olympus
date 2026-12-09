@@ -159,6 +159,8 @@ export const doorDeps = ({ root, workDir, v2DataDir }: ReturnType<typeof makePat
   limits: { ...DEFAULT_LIMITS, PUSH_BATCH_MAX_ITEMS: 1 },
   v1Roots: [root],
   ownerConfigDir: null,
+  homeDir: null,
+  whatsappStateDir: null,
   workDir,
   v2DataDir,
 });
@@ -168,7 +170,7 @@ export function readFixture(
   options: NonNullable<Parameters<ReturnType<typeof createV1Reader>['readDataRoot']>[1]> = {},
 ) {
   const reader = createV1Reader(doorDeps(paths));
-  return reader.readDataRoot(paths.root, { v2DataDir: paths.v2DataDir, ...options });
+  return reader.readDataRoot(paths.root, options);
 }
 
 export function yieldedItem(

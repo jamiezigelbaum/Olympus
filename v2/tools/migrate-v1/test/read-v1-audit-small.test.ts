@@ -56,6 +56,8 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
       plant: (root: string, subject: { id: string }) => void,
       expectedMinTier: Level,
       expectPending: boolean,
+      planted: Record<string, number>,
+      expectedRecord: { place: string; claim: Level; about: string },
     ) => {
       const sub = join(dir, tag);
       const paths = makePaths(sub);
@@ -74,11 +76,28 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
           'saved_at',
         ]);
       }
-      for (const counts of Object.values(snapshot.report.levelRecordCounts)) {
-        expect(counts.recordsHandedOff).toBe(counts.recordsRead);
-      }
+      const counts = Object.fromEntries(
+        Object.entries(snapshot.report.levelRecordCounts).filter(
+          ([, count]) => count.recordsRead !== 0 || count.recordsHandedOff !== 0,
+        ),
+      );
+      const expectedCounts = Object.fromEntries(
+        Object.entries({ store_domain: 1, store_trust_tier: 1, ...planted }).map(
+          ([place, count]) => [place, { recordsRead: count, recordsHandedOff: count }],
+        ),
+      );
+      expect({ tag, counts }).toEqual({ tag, counts: expectedCounts });
+      expect(
+        settlement.level_records.some(
+          ({ place, claim, about }) =>
+            place === expectedRecord.place &&
+            claim === expectedRecord.claim &&
+            about === expectedRecord.about,
+        ),
+      ).toBe(true);
     };
 
+    const ledger = { ledger_metadata_tier: 1, ledger_content_tier: 1 };
     // 1. Store domain & trust tier: current vs older copy (both ways round)
     for (const olderHigher of [false, true]) {
       check(
@@ -118,23 +137,101 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
         },
         LEVEL_SECURE,
         true,
+        { ...ledger, store_domain: 2, store_trust_tier: 2, tier_copy_domain: 2 },
+        {
+          place: 'tier_copy_domain',
+          claim: LEVEL_SECURE,
+          about: olderHigher ? 'older_copy' : 'current_body',
+        },
       );
+      for (const tier of LEVELS) {
+        const trust =
+          tier === LEVEL_SECRET
+            ? 'S5'
+            : V1_TRUST[tier === LEVEL_SECURE ? V1_DOMAINS.secureLocal : V1_DOMAINS.internal];
+        check(
+          `trust-${tier}-${olderHigher ? 'older' : 'current'}`,
+          (root, subject) => {
+            const primary = storeStem(root);
+            const other = storeStem(root, V1_DOMAINS.publicSafe);
+            writeV1Store(
+              `${primary}.sqlite`,
+              storeRows(subject, BODY, 1, olderHigher ? undefined : trust),
+            );
+            writeV1Store(
+              `${other}.sqlite`,
+              storeRows(subject, `${BODY} alternate copy`, 1, olderHigher ? trust : undefined),
+            );
+            writeV1Ledger(`${primary}.tier-ledger.sqlite`, {
+              tier_items: [ledgerRow(subject)],
+              tier_copies: [V1_DOMAINS.internal, V1_DOMAINS.publicSafe].map((domain, index) => ({
+                ...keyed(subject),
+                corpus_id: domain,
+                trust_domain: domain,
+                layers: 'both',
+                copy_state: index === 0 ? 'current' : 'superseded',
+                updated_at: TIMESTAMP,
+              })),
+            });
+          },
+          tier,
+          tier === LEVEL_SECURE,
+          { ...ledger, store_domain: 2, store_trust_tier: 2, tier_copy_domain: 2 },
+          {
+            place: 'store_trust_tier',
+            claim: tier,
+            about: olderHigher ? 'older_copy' : 'current_body',
+          },
+        );
+      }
     }
 
     // 2. Ledger content/metadata tiers, target tiers, overrides, owner rules across all 3 levels
     for (const lvl of LEVELS) {
-      check(
-        `ledger-content-${lvl}`,
-        (root, subject) => {
-          const stem = storeStem(root);
-          writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
-          writeV1Ledger(`${stem}.tier-ledger.sqlite`, {
-            tier_items: [{ ...ledgerRow(subject), content_tier: TIER_BY_LEVEL[lvl] }],
-          });
-        },
-        lvl,
-        false,
-      );
+      for (const field of [
+        'metadata_tier',
+        'content_tier',
+        'target_metadata_tier',
+        'target_content_tier',
+      ] as const) {
+        const place = `ledger_${field}`;
+        const target = field.startsWith('target_');
+        check(
+          `${place}-${lvl}`,
+          (root, subject) => {
+            const stem = storeStem(root);
+            writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
+            writeV1Ledger(`${stem}.tier-ledger.sqlite`, {
+              tier_items: [{ ...ledgerRow(subject), [field]: TIER_BY_LEVEL[lvl] }],
+            });
+          },
+          lvl,
+          target && lvl === LEVEL_SECURE,
+          { ...ledger, [place]: 1 },
+          { place, claim: lvl, about: 'current_body' },
+        );
+      }
+      for (const [decision, place] of [
+        ['override', 'ledger_override'],
+        ['owner_rule', 'ledger_owner_rule'],
+      ] as const) {
+        check(
+          `${place}-${lvl}`,
+          (root, subject) => {
+            const stem = storeStem(root);
+            writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
+            writeV1Ledger(`${stem}.tier-ledger.sqlite`, {
+              tier_items: [
+                { ...ledgerRow(subject), content_tier: TIER_BY_LEVEL[lvl], decided_by: decision },
+              ],
+            });
+          },
+          lvl,
+          false,
+          { [place]: 2 },
+          { place, claim: lvl, about: 'item' },
+        );
+      }
       check(
         `tier-override-${lvl}`,
         (root, subject) => {
@@ -153,6 +250,8 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
         },
         lvl,
         false,
+        { ...ledger, tier_override: 1 },
+        { place: 'tier_override', claim: lvl, about: 'item' },
       );
       check(
         `owner-rule-${lvl}`,
@@ -172,6 +271,8 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
         },
         lvl,
         false,
+        { ...ledger, owner_tier_rule: 1 },
+        { place: 'owner_tier_rule', claim: lvl, about: 'item' },
       );
       check(
         `chat-floor-${lvl}`,
@@ -185,6 +286,8 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
         },
         lvl,
         false,
+        { ...ledger, source_scope_rule: 1 },
+        { place: 'source_scope_rule', claim: lvl, about: 'item' },
       );
       for (const about of ['current', 'older'] as const) {
         check(
@@ -200,36 +303,49 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
           },
           lvl,
           about === 'older' && lvl === LEVEL_SECURE,
+          { ...ledger, chunk_window_verdict: 1 },
+          {
+            place: 'chunk_window_verdict',
+            claim: lvl,
+            about: about === 'older' ? 'older_copy' : 'current_body',
+          },
         );
       }
     }
 
     // 3. Sniffer verdict, secret location, write intent, media judgment, privacy profile
-    check(
-      'sniffer-high',
-      (root, subject) => {
-        const stem = storeStem(root);
-        writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
-        writeV1Ledger(`${stem}.tier-ledger.sqlite`, { tier_items: [ledgerRow(subject)] });
-        writeV1Sniffer(`${stem}.tier-sniffer.sqlite`, {
-          sniffer_verdicts: [
-            {
-              material_hash: 'mat',
-              model_id: MODEL,
-              prompt_version: 'v1',
-              map_revision: 'v1',
-              tier: V1_SNIFFER_TIERS.high,
-              category: 'fixture',
-              confidence: 1,
-              decided_at: TIMESTAMP,
-              model_subject: subjectHash(subject),
-            },
-          ],
-        });
-      },
-      LEVEL_SECURE,
-      true,
-    );
+    for (const [tier, rank] of [
+      [V1_SNIFFER_TIERS.low, LEVEL_PRIVATE],
+      [V1_SNIFFER_TIERS.high, LEVEL_SECURE],
+    ] as const) {
+      check(
+        `sniffer-${rank}`,
+        (root, subject) => {
+          const stem = storeStem(root);
+          writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
+          writeV1Ledger(`${stem}.tier-ledger.sqlite`, { tier_items: [ledgerRow(subject)] });
+          writeV1Sniffer(`${stem}.tier-sniffer.sqlite`, {
+            sniffer_verdicts: [
+              {
+                material_hash: 'mat',
+                model_id: MODEL,
+                prompt_version: 'v1',
+                map_revision: 'v1',
+                tier,
+                category: 'fixture',
+                confidence: 1,
+                decided_at: TIMESTAMP,
+                model_subject: subjectHash(subject),
+              },
+            ],
+          });
+        },
+        rank,
+        rank === LEVEL_SECURE,
+        { ...ledger, sniffer_verdict: 1 },
+        { place: 'sniffer_verdict', claim: rank, about: 'current_body' },
+      );
+    }
     check(
       'secret-location',
       (root, subject) => {
@@ -241,6 +357,8 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
       },
       LEVEL_SECRET,
       false,
+      { secret_location: 1 },
+      { place: 'secret_location', claim: LEVEL_SECRET, about: 'item' },
     );
     check(
       'write-intent-secret',
@@ -254,29 +372,60 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
       },
       LEVEL_SECRET,
       false,
+      { ...ledger, tier_write_intent: 1 },
+      { place: 'tier_write_intent', claim: LEVEL_SECRET, about: 'item' },
     );
-    check(
-      'media-sensitive',
-      (root, subject) => {
-        const stem = storeStem(root);
-        const rows = storeRows(subject, BODY);
-        writeV1Store(`${stem}.sqlite`, {
-          ...rows,
-          chunks: rows.chunks.map((c) => ({ ...c, media_sha256: 'sha-media' })),
-          media_judgments: [
-            {
-              media_sha256: 'sha-media',
-              verdict: 'sensitive',
-              judge_id: MODEL,
-              judged_at: TIMESTAMP,
-            },
-          ],
-        });
-        writeV1Ledger(`${stem}.tier-ledger.sqlite`, { tier_items: [ledgerRow(subject)] });
-      },
-      LEVEL_SECURE,
-      false,
-    );
+    for (const [verdict, claim] of [
+      ['ordinary', LEVEL_PRIVATE],
+      ['sensitive', LEVEL_SECURE],
+      ['unjudged', LEVEL_SECURE],
+    ] as const) {
+      for (const older of [false, true]) {
+        check(
+          `media-${verdict}-${older ? 'older' : 'current'}`,
+          (root, subject) => {
+            const primary = storeStem(root);
+            const other = storeStem(root, V1_DOMAINS.publicSafe);
+            const rows = storeRows(subject, older ? `${BODY} alternate copy` : BODY);
+            writeV1Store(`${older ? other : primary}.sqlite`, {
+              ...rows,
+              chunks: rows.chunks.map((row) => ({ ...row, media_sha256: 'sha-media' })),
+              media_judgments: [
+                { media_sha256: 'sha-media', verdict, judge_id: MODEL, judged_at: TIMESTAMP },
+              ],
+            });
+            if (older) writeV1Store(`${primary}.sqlite`, storeRows(subject, BODY));
+            writeV1Ledger(`${primary}.tier-ledger.sqlite`, {
+              tier_items: [ledgerRow(subject)],
+              ...(older
+                ? {
+                    tier_copies: [V1_DOMAINS.internal, V1_DOMAINS.publicSafe].map(
+                      (domain, index) => ({
+                        ...keyed(subject),
+                        corpus_id: domain,
+                        trust_domain: domain,
+                        layers: 'both',
+                        copy_state: index === 0 ? 'current' : 'superseded',
+                        updated_at: TIMESTAMP,
+                      }),
+                    ),
+                  }
+                : {}),
+            });
+          },
+          claim,
+          claim === LEVEL_SECURE && (older || verdict === 'unjudged'),
+          {
+            ...ledger,
+            store_domain: older ? 2 : 1,
+            store_trust_tier: older ? 2 : 1,
+            media_judgment: 1,
+            ...(older ? { tier_copy_domain: 2 } : {}),
+          },
+          { place: 'media_judgment', claim, about: older ? 'older_copy' : 'current_body' },
+        );
+      }
+    }
     check(
       'privacy-profile',
       (root, subject) => {
@@ -289,6 +438,56 @@ test('Audit-small: Wall 1 place x level x about matrix through the door', () =>
       },
       LEVEL_SECURE,
       false,
+      { ...ledger, privacy_profile_rule: 1 },
+      { place: 'privacy_profile_rule', claim: LEVEL_SECURE, about: 'item' },
+    );
+    for (const [place, field, value, claim] of [
+      ['ledger_stored_domain', 'stored_trust_domain', V1_DOMAINS.internal, LEVEL_PRIVATE],
+      ['ledger_stored_domain', 'stored_trust_domain', V1_DOMAINS.secureLocal, LEVEL_SECURE],
+      [
+        'ledger_stored_trust_tier',
+        'stored_trust_tier',
+        V1_TRUST[V1_DOMAINS.internal],
+        LEVEL_PRIVATE,
+      ],
+      [
+        'ledger_stored_trust_tier',
+        'stored_trust_tier',
+        V1_TRUST[V1_DOMAINS.secureLocal],
+        LEVEL_SECURE,
+      ],
+      ['ledger_stored_trust_tier', 'stored_trust_tier', 'S5', LEVEL_SECRET],
+      ['ledger_pending', 'metadata_pending', 1, LEVEL_SECURE],
+    ] as const) {
+      check(
+        `${place}-${claim}`,
+        (root, subject) => {
+          const stem = storeStem(root);
+          writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
+          writeV1Ledger(`${stem}.tier-ledger.sqlite`, {
+            tier_items: [{ ...ledgerRow(subject), [field]: value }],
+          });
+        },
+        claim,
+        claim === LEVEL_SECURE,
+        { ...ledger, [place]: 1 },
+        { place, claim, about: 'current_body' },
+      );
+    }
+    check(
+      'unreadable-manual-choice',
+      (root, subject) => {
+        const stem = storeStem(root);
+        writeV1Store(`${stem}.sqlite`, storeRows(subject, BODY));
+        writeV1Ledger(`${stem}.tier-ledger.sqlite`, {
+          tier_items: [ledgerRow(subject)],
+          tier_overrides: [{ ...keyed(subject), override_json: '{', set_at: TIMESTAMP }],
+        });
+      },
+      LEVEL_SECURE,
+      true,
+      { ...ledger, unreadable_record: 1 },
+      { place: 'unreadable_record', claim: LEVEL_SECURE, about: 'item' },
     );
   }));
 

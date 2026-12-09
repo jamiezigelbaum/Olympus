@@ -46,7 +46,10 @@ function makeFixture(dir: string, table: string) {
   const paths = makePaths(dir);
   const primary = storeStem(paths.root, V1_DOMAINS.internal, SOURCE);
   const other = storeStem(paths.root, V1_DOMAINS.publicSafe, SOURCE);
-  const firstRows = storeRows(first, table === 'extraction_artifacts' ? '' : BODY);
+  const firstRows =
+    table === 'extraction_artifacts'
+      ? storeRows(first, '', 1, undefined, 'application/pdf')
+      : storeRows(first, BODY);
   writeV1Store(
     `${primary}.sqlite`,
     table === 'media_judgments'
@@ -71,15 +74,16 @@ function makeFixture(dir: string, table: string) {
   return { paths, primary, other };
 }
 
-function addJob({ paths }: Fixture, status: string) {
-  const { conversation_key: _conversation, ...keys } = keyed(second);
+function addJob({ paths }: Fixture, status: string, subject = second, preview = OTHER_BODY) {
+  const { conversation_key: _conversation, ...keys } = keyed(subject);
+  const jobId = `ocr-${keys.account_scope}`;
   writeV1Extraction(join(paths.root, 'file-extraction-jobs.sqlite'), {
     extraction_jobs: [
       {
-        job_id: 'other-job',
+        job_id: jobId,
         ...keys,
-        corpus_id: 'other-corpus',
-        local_item_id: second.id,
+        corpus_id: jobId,
+        local_item_id: subject.id,
         approved_scope_key: 'other-scope',
         extractor_kind: 'ocr',
         extractor_version: 'fixture',
@@ -92,14 +96,15 @@ function addJob({ paths }: Fixture, status: string) {
     ],
     extraction_artifacts: [
       {
-        corpus_id: 'other-corpus',
-        local_item_id: second.id,
-        job_id: 'other-job',
+        corpus_id: jobId,
+        local_item_id: subject.id,
+        job_id: jobId,
         artifact_index: 0,
         extractor_kind: 'ocr',
         extractor_version: 'fixture',
         artifact_kind: 'page_text',
-        chars: OTHER_BODY.length,
+        chars: preview.length,
+        text_preview: preview,
         derived_at: TIMESTAMP,
       },
     ],
@@ -329,6 +334,9 @@ for (const [table, plant] of Object.entries(cases)) {
       const snapshot = read();
       const after = yieldedItem(snapshot, first.id).envelope;
       expect(JSON.stringify(after)).toBe(JSON.stringify(before));
+      if (table === 'extraction_artifacts') {
+        expect(yieldedItem(snapshot, second.id, OTHER_ACCOUNT).item.body_text).toBe(OTHER_BODY);
+      }
       if (table === 'chunks') {
         expect(yieldedItem(snapshot, second.id, OTHER_ACCOUNT).item.body_text).toBe(OTHER_BODY);
       }
@@ -343,8 +351,10 @@ for (const [table, plant] of Object.entries(cases)) {
 test('Wall 2: OCR text in a second account store cannot fill a first account item', () =>
   withTempDir('l8-ocr-collision-', (dir) => {
     const fixture = makeFixture(dir, 'extraction_artifacts');
+    addJob(fixture, 'completed', { ...first, account: ACCOUNT }, BODY);
     const before = yieldedItem(readFixture(fixture.paths), first.id).envelope;
-    cases.chunks(fixture);
+    expect(before.batch.items[0]?.body_text).toBe(BODY);
+    cases.extraction_artifacts(fixture);
     const after = readFixture(fixture.paths);
     expect(yieldedItem(after, second.id, OTHER_ACCOUNT).item.body_text).toBe(OTHER_BODY);
     expect(JSON.stringify(yieldedItem(after, first.id).envelope)).toBe(JSON.stringify(before));

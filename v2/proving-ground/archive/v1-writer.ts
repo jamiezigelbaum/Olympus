@@ -679,13 +679,17 @@ function insertFixtureRows(db: Database, rows: FixtureRows<FixtureSchema>): void
   })();
 }
 
-function fixtureWriter<S extends FixtureSchema>(schema: S) {
+function fixtureWriter<S extends FixtureSchema>(
+  schema: S,
+  prepare?: (db: Database, rows: FixtureRows<S>) => void,
+) {
   return (path: string, rows: FixtureRows<S>): string => {
     mkdirSync(dirname(path), { recursive: true });
     const create = !existsSync(path);
     const db = new Database(path, { create });
     try {
       if (create) db.exec(ddl(schema));
+      prepare?.(db, rows);
       insertFixtureRows(db, rows);
     } finally {
       db.close(false);
@@ -698,7 +702,14 @@ export const writeV1Store = fixtureWriter('store');
 export const writeV1Ledger = fixtureWriter('ledger');
 export const writeV1Sniffer = fixtureWriter('sniffer');
 export const writeV1SecretLocations = fixtureWriter('secrets');
-export const writeV1Extraction = fixtureWriter('extraction');
+export const writeV1Extraction = fixtureWriter('extraction', (db, rows) => {
+  // Preview-bearing archives use the optional column the reader's OCR join recognizes.
+  if (!rows.extraction_artifacts?.some((row) => Object.hasOwn(row, 'text_preview'))) return;
+  const columns = db.query('PRAGMA table_info(extraction_artifacts)').all() as { name: string }[];
+  if (!columns.some(({ name }) => name === 'text_preview')) {
+    db.exec('ALTER TABLE extraction_artifacts ADD COLUMN text_preview TEXT');
+  }
+});
 export const writeV1People = fixtureWriter('people');
 export const writeV1XReconcile = fixtureWriter('xReconcile');
 
