@@ -200,7 +200,7 @@ for (const swapped of ['work folder', 'tagged directory']) {
 test('Wall 5: missing v2 data folder is refused at construction', () =>
   withTempDir('l8-required-v2-', (dir) => {
     const { v2DataDir: _omitted, ...deps } = doorDeps(makePaths(dir));
-    const error = refusal(() => createV1Reader(deps as Parameters<typeof createV1Reader>[0]));
+    const error = refusal(() => createV1Reader(deps as unknown as Parameters<typeof createV1Reader>[0]));
     expect(error).toMatch(/v2.data.dir/i);
   }));
 
