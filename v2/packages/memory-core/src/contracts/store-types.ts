@@ -65,6 +65,8 @@ export type ChunkWriteRefusal =
  *   any check fails, nothing is written.
  * - A chunk's level is the highest level among its members and is never worked out from dates.
  * - `last_item_id` is for display only and decides nothing.
+ * - `members` holds at most `CHAT_STRETCH_MAX_MESSAGES` items; more is a `RangeError` before
+ *   anything is written (L0 Amendment 31).
  */
 export interface UpsertChunkInput {
   readonly id?: string;
@@ -76,7 +78,11 @@ export interface UpsertChunkInput {
   readonly heading?: string | null;
   readonly text: string;
   readonly text_hash: string;
-  readonly media_path?: string | null;
+  /**
+   * Exactly 64 lowercase hex characters, or the write is refused with a `RangeError` before
+   * anything is written (L0 Amendment 32). The store fills the chunk's `media_path` from
+   * `mediaCachePath`; no caller gives a path.
+   */
   readonly media_sha256?: string | null;
   readonly embedding?: Uint8Array | null;
   readonly embedding_model?: string | null;
@@ -225,7 +231,6 @@ export interface UpsertItemResult {
   readonly body_changed: boolean;
   readonly chunks_replaced: boolean;
   readonly purged_derived: boolean;
-  readonly released_media_sha256s: readonly string[];
   /** What the item has after this write. null: none, or released by this write. */
   readonly original: 'local' | 'remote' | null;
 }
@@ -285,7 +290,6 @@ export interface ReplaceChunksResult {
   readonly applied: boolean;
   /** Present when `applied` is false; closed refusal reason for the rejected chunk write. */
   readonly reason?: ChunkWriteRefusal;
-  readonly released_media_sha256s: readonly string[];
 }
 
 /** Content-free receipt returned by `Store.rescreenItem` (L0 Amendment 2 correction). */
@@ -297,12 +301,18 @@ export interface RescreenItemResult {
   readonly screened_hash: string | null;
   readonly secret_detected: boolean;
   readonly purged_derived: boolean;
-  readonly released_media_sha256s: readonly string[];
 }
 
 export interface ScopedItem extends Item {
-  /** True when the item's tier exceeds the caller's ReadScope and content fields were withheld. */
+  /** True when the scope withholds this row's content. */
   readonly content_withheld: boolean;
+  /**
+   * The length of `body_text` as `start_char` and `end_char` count it (a JavaScript string's
+   * `length`); 0 when the store holds no text for the item. Metadata, like a file's size: the
+   * same at every scope, also on a row whose content the scope withholds. Written by the one
+   * statement that writes `body_text`, never worked out at read time (L0 Amendment 30).
+   */
+  readonly body_chars: number;
   /** Resolved sender projection from identities/people (Plan 8, R42). */
   readonly resolved_sender: ResolvedSender | null;
   /** Resolved conversation title when conversation_id is set. */
@@ -355,6 +365,15 @@ export interface StoreListFoldersResult {
   readonly next_cursor: string | null;
 }
 
+/** Window and bound for `Store.getChunksForItem` (L0 Amendment 30). */
+export interface StoreChunkWindow {
+  /** Only chunks that end after this position. Default 0. */
+  readonly from_char?: number;
+  /** Only chunks that start before this position. Default: no upper end. */
+  readonly to_char?: number;
+  readonly limit: number;
+}
+
 export interface StoreTitleQuery {
   readonly query: string;
   readonly filter?: ItemFilter;
@@ -401,13 +420,13 @@ export interface StoreFtsHit {
   readonly rank: number;
   readonly start_char: number;
   readonly end_char: number;
-  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  /** Null whenever the scope withholds this chunk's content. */
   readonly heading: string | null;
   /** The chunk's level (the highest among its members), not the item's. */
   readonly tier: Level;
-  /** True whenever the chunk's level exceeds the caller's ReadScope. */
+  /** True when the scope withholds this chunk's content. */
   readonly content_withheld: boolean;
-  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  /** Null whenever the scope withholds this chunk's content. */
   readonly snippet: string | null;
 }
 
@@ -436,13 +455,13 @@ export interface StoreVectorHit {
   readonly score: number;
   readonly start_char: number;
   readonly end_char: number;
-  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  /** Null whenever the scope withholds this chunk's content. */
   readonly heading: string | null;
   /** The chunk's level (the highest among its members). */
   readonly tier: Level;
-  /** True whenever the chunk's level exceeds the caller's ReadScope. */
+  /** True when the scope withholds this chunk's content. */
   readonly content_withheld: boolean;
-  /** Null whenever the chunk's level exceeds the caller's ReadScope. */
+  /** Null whenever the scope withholds this chunk's content. */
   readonly snippet: string | null;
 }
 
@@ -513,6 +532,7 @@ export interface UpsertConversationInput {
   readonly alias_external_ids?: readonly string[];
   readonly parent_conversation_id?: string | null;
   readonly kind: ConversationKind;
+  /** Empty or blank: not known yet; never replaces a stored title (L0 Amendment 33). */
   readonly title: string;
   readonly last_item_at?: number | null;
   readonly metadata_json?: string;

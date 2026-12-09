@@ -163,7 +163,9 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
             origPath,
           );
           assertNoOriginalKeyOrPath(
-            await store.getChunksForItem(scope, writeRes.item_id),
+            await store.getChunksForItem(scope, writeRes.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
             origPath,
           );
           assertNoOriginalKeyOrPath(
@@ -246,7 +248,7 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
         expect(turnedSecret.original).toBeNull();
 
         const settled = await store.settleJournal();
-        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
         expect(existsSync(filePath)).toBe(false);
         await assertProtectedSiblingsIntact(siblings);
       } finally {
@@ -287,7 +289,7 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
         expect(extractRes.original).toBeNull();
 
         const settled = await store.settleJournal();
-        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
         expect(existsSync(filePath)).toBe(false);
         await assertProtectedSiblingsIntact(siblings);
       } finally {
@@ -363,7 +365,7 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
         });
 
         const settled = await store.settleJournal();
-        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
         expect(existsSync(path1)).toBe(false);
         expect(existsSync(path2)).toBe(false);
         expect(existsSync(pathOutside)).toBe(true);
@@ -421,7 +423,7 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
         expect(res.tier).toBe(LEVEL_SECRET);
 
         const settled = await storeV2.settleJournal();
-        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
         expect(existsSync(filePath)).toBe(false);
         await assertProtectedSiblingsIntact(siblings);
       } finally {
@@ -475,7 +477,7 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
         expect(released.original).toBeNull();
 
         const settled = await store.settleJournal();
-        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
         expect(existsSync(filePath)).toBe(false);
         await assertProtectedSiblingsIntact(siblings);
       } finally {
@@ -546,7 +548,7 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
         await writeRealFile(origPath, 'NEW_ORIGINAL_MUST_SURVIVE_SETTLE');
 
         const settled = await store.settleJournal();
-        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(settled).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
         expect(existsSync(origPath)).toBe(true);
         expect(await readFile(origPath, 'utf8')).toBe('NEW_ORIGINAL_MUST_SURVIVE_SETTLE');
         await assertProtectedSiblingsIntact(siblings);
@@ -604,7 +606,7 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
         // Once the directory is replaced by nothing, settling pays the debt.
         await rmdir(origPath);
         const paid = await store.settleJournal();
-        expect(paid).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(paid).toEqual({ clear_owed_since: null, originals_owed: 0, media_owed: 0 });
         await assertProtectedSiblingsIntact(siblings);
       } finally {
         await store.close();
@@ -653,7 +655,11 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
         expect(secRes.tier).toBe(LEVEL_SECRET);
         expect(secRes.original).toBeNull();
 
-        expect(await store.settleJournal()).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(await store.settleJournal()).toEqual({
+          clear_owed_since: null,
+          originals_owed: 0,
+          media_owed: 0,
+        });
         const pendingAfter = await store.nextPendingWork('extract', {
           limit: DEFAULT_LIMITS.LIST_DEFAULT_LIMIT,
           now_ms: ts + 2000,
@@ -704,14 +710,22 @@ export function registerStoreOriginalsConformance(helpers: StoreCoreHelpers): vo
 
         for (const scope of [privateScope, elevatedScope]) {
           expect(await store.getItem(scope, item.item_id)).toBeNull();
-          expect(await store.getChunksForItem(scope, item.item_id)).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(scope, item.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
           const fts = await store.searchFts(scope, {
             query: lateToken,
             limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
           });
           expect(fts.hits).toHaveLength(0);
         }
-        expect(await store.settleJournal()).toEqual({ clear_owed_since: null, originals_owed: 0 });
+        expect(await store.settleJournal()).toEqual({
+          clear_owed_since: null,
+          originals_owed: 0,
+          media_owed: 0,
+        });
       } finally {
         await store.close();
       }

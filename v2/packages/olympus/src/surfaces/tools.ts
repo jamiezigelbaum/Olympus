@@ -224,7 +224,7 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
   people: Object.freeze({
     requiresOp: true,
     ops: Object.freeze({
-      list: fieldSpec([]),
+      list: fieldSpec([], ['limit', 'cursor']),
       merge: fieldSpec(
         [],
         ['person', 'person_id', 'other_person', 'other_person_id'],
@@ -390,6 +390,8 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     other_person_id: priorId('other person', 'other_person'),
     identity_id: str(),
     display_name: str(),
+    limit: int('Page size for people list.', 1),
+    cursor: str('Next page cursor for people list.'),
     job: strEnum(MODEL_JOBS, 'For set_job_models.'),
     model_short_names: strArray('Ordered names for set_job_models.'),
     change_id: str('For undo.'),
@@ -488,7 +490,9 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
       obj<AnswerInput>(
         {
           question: str('Question to answer with citations.'),
-          item_ids: strArray(),
+          item_ids: strArray(
+            `Item IDs to answer from (max ${lim('READ_MAX_ITEMS')}; not with conversation_id or filter).`,
+          ),
           filter,
           conversation_id: str(),
           deep_read: bool('Read long docs, threads, or folders in sections.'),

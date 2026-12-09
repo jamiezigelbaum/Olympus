@@ -176,8 +176,16 @@ async function seedSecretGoneFixture(
   expect(stretchRes.applied).toBe(true);
 
   const privateScope = createPrivateReadScope(`conformance-${prefix}-pre`);
-  expect(await store.getChunksForItem(privateScope, target.item_id)).toHaveLength(1);
-  expect(await store.getChunksForItem(privateScope, anchor.item_id)).toHaveLength(1);
+  expect(
+    await store.getChunksForItem(privateScope, target.item_id, {
+      limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+    }),
+  ).toHaveLength(1);
+  expect(
+    await store.getChunksForItem(privateScope, anchor.item_id, {
+      limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+    }),
+  ).toHaveLength(1);
   const preFts = await store.searchFts(privateScope, {
     query: uniqueToken,
     limit: DEFAULT_LIMITS.SEARCH_DEFAULT_LIMIT,
@@ -214,9 +222,13 @@ async function assertSecretPurged(
 
   for (const scope of scopes) {
     expect(await store.getItem(scope, fx.targetId)).toBeNull();
-    expect(await store.getChunksForItem(scope, fx.targetId)).toHaveLength(0);
+    expect(
+      await store.getChunksForItem(scope, fx.targetId, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT }),
+    ).toHaveLength(0);
 
-    const anchorChunks = await store.getChunksForItem(scope, fx.anchorId);
+    const anchorChunks = await store.getChunksForItem(scope, fx.anchorId, {
+      limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+    });
     const leakedInAnchor = anchorChunks.some(
       (c) =>
         bannedChunkSet.has(c.id) ||
@@ -241,7 +253,9 @@ async function assertSecretPurged(
       expect(leakedVec).toBe(false);
     }
 
-    expect(await store.getChunksForItem(scope, fx.survivorId)).toHaveLength(1);
+    expect(
+      await store.getChunksForItem(scope, fx.survivorId, { limit: DEFAULT_LIMITS.LIST_MAX_LIMIT }),
+    ).toHaveLength(1);
     const survivorVec = await store.searchVectors(scope, { vector: VEC_SURVIVOR, limit: 10 });
     expect(survivorVec.hits.some((h) => h.chunk_id === fx.survivorChunkId)).toBe(true);
   }
@@ -303,7 +317,9 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
           });
           await settlePrivateViaJudge(store, item.item_id, 'hash-commit-guard');
 
-          const beforeChunks = await store.getChunksForItem(privateScope, item.item_id);
+          const beforeChunks = await store.getChunksForItem(privateScope, item.item_id, {
+            limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+          });
           expect(beforeChunks).toHaveLength(1);
           const beforeFtsOrig = await store.searchFts(privateScope, {
             query: origToken,
@@ -351,7 +367,9 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
             }),
           ).rejects.toThrow();
 
-          const afterChunks = await store.getChunksForItem(privateScope, item.item_id);
+          const afterChunks = await store.getChunksForItem(privateScope, item.item_id, {
+            limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+          });
           expect(afterChunks).toHaveLength(1);
           expect(afterChunks[0]?.id).toBe(beforeChunks[0]?.id);
           expect(afterChunks[0]?.text).toBe(beforeChunks[0]?.text);
@@ -502,9 +520,19 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
           expect(replaced.applied).toBe(true);
 
           // Level-0 scope: getChunksForItem returns no mixed chunk; pure Private returns text.
-          expect(await store.getChunksForItem(privateScope, privItem.item_id)).toHaveLength(0);
-          expect(await store.getChunksForItem(privateScope, secItem.item_id)).toHaveLength(0);
-          const privPureChunks = await store.getChunksForItem(privateScope, purePriv.item_id);
+          expect(
+            await store.getChunksForItem(privateScope, privItem.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
+          expect(
+            await store.getChunksForItem(privateScope, secItem.item_id, {
+              limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+            }),
+          ).toHaveLength(0);
+          const privPureChunks = await store.getChunksForItem(privateScope, purePriv.item_id, {
+            limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+          });
           expect(privPureChunks).toHaveLength(1);
           expect(privPureChunks[0]?.text).toBe(purePrivToken);
 
@@ -588,14 +616,18 @@ export function registerStoreIsolationConformance(helpers: StoreIsolationHelpers
           expect(pureVecPrivHit!.content_withheld).toBe(false);
 
           // Level-10 scope: mixed chunk returns with content; pure Private also returns text.
-          const secChunks = await store.getChunksForItem(elevatedScope, privItem.item_id);
+          const secChunks = await store.getChunksForItem(elevatedScope, privItem.item_id, {
+            limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+          });
           expect(secChunks).toHaveLength(1);
           expect(secChunks[0]?.id).toBe(mixedChunkId);
           expect(secChunks[0]?.heading).toBe(mixedHeading);
           expect(secChunks[0]?.text).toContain(privPartToken);
           expect(secChunks[0]?.text).toContain(secPartToken);
 
-          const secPureChunks = await store.getChunksForItem(elevatedScope, purePriv.item_id);
+          const secPureChunks = await store.getChunksForItem(elevatedScope, purePriv.item_id, {
+            limit: DEFAULT_LIMITS.LIST_MAX_LIMIT,
+          });
           expect(secPureChunks).toHaveLength(1);
           expect(secPureChunks[0]?.text).toBe(purePrivToken);
 

@@ -86,7 +86,7 @@ test('must-hold: usage matrix', async () => {
         items: [{ item_id: itemId, window_index: 0, text }],
       },
       answer: { question: 'What happened?', system_prompt: 'Read evidence', evidence: [] },
-      embed: { items: [{ id: itemId, text }] },
+      embed: { items: [{ id: itemId, text, task: 'document' }] },
       rerank: { query: text, documents: [{ id: itemId, text }] },
       transcribe: { audio_path, mime_type: 'audio/wav' },
       see: { image_bytes: Uint8Array.of(1), mime_type: 'image/png', prompt: 'Read image' },

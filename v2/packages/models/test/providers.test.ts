@@ -681,11 +681,11 @@ describe('Provider-specific guarantees', () => {
       { ...specFor('local', 'embed'), quirks: { runner: 'embed-stdio', max_batch_items: 2 } },
       {
         items: [
-          { id: 'e1', text: 'a' },
-          { id: 'e2', text: 'b' },
-          { id: 'e3', text: 'c' },
-          { id: 'e4', text: 'd' },
-          { id: 'e5', text: 'e' },
+          { id: 'e1', task: 'document', text: 'a' },
+          { id: 'e2', task: 'document', text: 'b' },
+          { id: 'e3', task: 'document', text: 'c' },
+          { id: 'e4', task: 'document', text: 'd' },
+          { id: 'e5', task: 'document', text: 'e' },
         ],
       },
       {
