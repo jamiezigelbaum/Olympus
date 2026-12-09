@@ -179,7 +179,7 @@ describe('L0 memory-core contracts, types, and limits', () => {
     expect(DEFAULT_LIMITS.KEYRING_COMMAND_STALL_MS).toBe(15_000);
     expect(DEFAULT_LIMITS.HELPER_COMMAND_STALL_MS).toBe(60_000);
     expect(DEFAULT_LIMITS.SNIPPET_MAX_CHARS).toBe(200);
-    expect(DEFAULT_LIMITS.VECTOR_SCAN_PAGE_ROWS).toBe(2048);
+    expect(DEFAULT_LIMITS.STORE_PAGE_ROWS).toBe(2048);
 
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_RAW_SECURE_ITEMS_PER_TURN')).toBe(true);
     expect(requiresOwnerTapToRaise('PRIVATE_MODEL_ANSWER_FLOW_CHARS')).toBe(true);

@@ -48,6 +48,7 @@ import type {
   RescreenItemResult,
   ScopedEdge,
   ScopedItem,
+  StoreChunkWindow,
   StoreCoverageStats,
   StoreFtsQuery,
   StoreFtsResult,
@@ -176,18 +177,29 @@ export interface Store {
    */
   rescreenItem(itemId: string): Promise<RescreenItemResult>;
 
-  // Scoped reads (R15, freeze review D, L0 Amendments 24 & 26):
+  // Scoped reads (R15, freeze review D, L0 Amendments 24, 26 & 30):
   // - Every method taking a `ReadScope` calls `assertMintedReadScope(scope)` first.
   // - One predicate decides whether a row's content is withheld, and every method that takes a
-  //   `ReadScope` uses it: a row above Private is returned with its content only if
-  //   `scope.maxLevel >= row.tier` and, when `scope.secureUnits` is present,
-  //   `scope.secureUnits.has(secureUnitKey(row))`. Every other row above Private is returned
-  //   byte-identical to what a Private scope returns for it, and every count in the result agrees.
+  //   `ReadScope` uses it. For a metadata scope (`scope.metadataOnly === true`), the predicate
+  //   answers "withheld" first, for every row, a Private one too. Otherwise, a row above Private
+  //   is returned with its content only if `scope.maxLevel >= row.tier` and, when
+  //   `scope.secureUnits` is present, `scope.secureUnits.has(secureUnitKey(row))`. Every other row
+  //   above Private is returned byte-identical to what a Private scope returns for it, and every
+  //   count in the result agrees.
+  // - Content is `body_text`, a chunk's `text` and `heading`, and every snippet. Under a metadata
+  //   scope each comes back as it does for a withheld row, `content_withheld` is true on every
+  //   row, and every other field, every count, the order and every cursor are what a Private scope
+  //   returns for the same call. The statement reads no text: text is never read and then dropped.
   // - The level is read in the same statement as the content.
-  // - Every scoped read is bounded by a named limit. A set of items that a caller returns, counts
-  //   or groups is selected by one read that takes the scope, the filter and the query together
-  //   (L0 Amendment 26).
+  // - Every scoped read is bounded by a named limit, and the store holds the bound. A call that
+  //   asks for more is refused with a `RangeError` naming the limit; where a list inside a result
+  //   is cut, the result carries the whole count. Whatever its own bound, no scoped read takes
+  //   more than TOTAL_MATCHING_CAP ids or a `limit` above TOTAL_MATCHING_CAP. One list is as long
+  //   as his filing makes it and is named here: the folders one item is in. A set of items that a
+  //   caller returns, counts or groups is selected by one read that takes the scope, the filter
+  //   and the query together (L0 Amendments 26 & 30).
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
+  /** At most TOTAL_MATCHING_CAP ids. */
   getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]>;
   listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult>;
   listConversations(
@@ -195,18 +207,29 @@ export interface Store {
     query: StoreListConversationsQuery,
   ): Promise<StoreListConversationsResult>;
   listFolders(scope: ReadScope, query: StoreListFoldersQuery): Promise<StoreListFoldersResult>;
+  /** `buckets` lists at most LIST_MAX_LIMIT, largest first, then by key. `exact_count` counts everything. */
   countItems(
     scope: ReadScope,
     filter: ItemFilter,
     groupBy?: ListGroupBy,
   ): Promise<{ readonly exact_count: number; readonly buckets: readonly CountBucket[] }>;
+  /** `limit` is refused above READ_MAX_WINDOW_MESSAGES. */
   getConversationWindow(
     scope: ReadScope,
     conversationId: string,
     limit: number,
     beforeTimestampMs?: number,
   ): Promise<readonly ScopedItem[]>;
-  getChunksForItem(scope: ReadScope, itemId: string): Promise<readonly Chunk[]>;
+  /**
+   * The chunks of one item that overlap the window, in order of position, at most `window.limit`
+   * (refused above LIST_MAX_LIMIT). A scoped chunk read returns no vector: `embedding` is null on
+   * every chunk (a chunk's vector has one holder, L0 Amendment 28).
+   */
+  getChunksForItem(
+    scope: ReadScope,
+    itemId: string,
+    window: StoreChunkWindow,
+  ): Promise<readonly Chunk[]>;
   searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult>;
   searchVectors(scope: ReadScope, query: StoreVectorQuery): Promise<StoreVectorResult>;
   /**
@@ -233,7 +256,17 @@ export interface Store {
     limit?: number,
     kinds?: readonly DisambiguationCandidate['kind'][],
   ): Promise<readonly DisambiguationCandidate[]>;
-  getReplyEdges(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedEdge[]>;
+  /**
+   * For each id: at most `perItem` edges in which it is the source and at most `perItem` in which
+   * it is the target. Each side is ordered by the other item's `authored_at` (its `saved_at` when
+   * it has none), earliest first, then by its id. Refused when `itemIds.length * perItem * 2` is
+   * above TOTAL_MATCHING_CAP.
+   */
+  getReplyEdges(
+    scope: ReadScope,
+    itemIds: readonly string[],
+    perItem: number,
+  ): Promise<readonly ScopedEdge[]>;
   /**
    * Batched read of parent metadata and child attachment summaries for a page of item IDs (L0 Amendment 4).
    * Fills `parent_item_id`, `parent_title`, `attachment_count`, and `attachments` in one batched store read,
@@ -241,6 +274,8 @@ export interface Store {
    * Omits missing, non-live, and Secret items; excludes non-live and Secret children from `attachment_count`
    * and `attachments`; sets `parent_title` to null when no live, non-Secret parent exists.
    * Child names and kinds (`AttachmentSummary`) are metadata and show at any minted scope; content stays under the scope.
+   * At most LIST_MAX_LIMIT ids. `attachments` lists at most LIST_DEFAULT_LIMIT per item, by title,
+   * then by id; `attachment_count` is the whole count.
    */
   getItemAttachments(
     scope: ReadScope,
@@ -251,6 +286,7 @@ export interface Store {
   // Accounts, conversations, folders, people
   upsertAccount(input: UpsertAccountInput): Promise<Account>;
   getAccount(accountId: string): Promise<Account | null>;
+  /** His configuration, returned whole (L0 Amendment 31). */
   listAccounts(filter?: {
     readonly source?: string;
     readonly status?: AccountStatus;
@@ -304,6 +340,10 @@ export interface Store {
   upsertIdentity(input: UpsertIdentityInput): Promise<Identity>;
   findIdentity(key: IdentityKey): Promise<Identity | null>;
   joinPeople(fromPersonId: string, intoPersonId: string, reason: string): Promise<JoinPeopleResult>;
+  /**
+   * A person with more than `TOTAL_MATCHING_CAP` identities is refused with a `RangeError` naming
+   * the limit, never cut (L0 Amendment 31). The same holds for `listPeopleExclusions`.
+   */
   getPersonWithIdentities(
     personId: string,
   ): Promise<{ readonly person: Person; readonly identities: readonly Identity[] } | null>;
@@ -316,6 +356,7 @@ export interface Store {
   findPeopleByQuery(query: string, limit: number): Promise<readonly Person[]>;
   ensureOwnerPerson(): Promise<Person>;
   addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
+  /** Refused with a `RangeError` above `TOTAL_MATCHING_CAP` exclusions, never cut (L0 Amendment 31). */
   listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
   // Owner rules (raising rules update matching items in the same transaction, R40,
@@ -382,6 +423,7 @@ export interface Store {
     changeId: string,
     nowMs: number,
   ): Promise<{ readonly undone: boolean; readonly affected_item_count: number }>;
+  /** His configuration, returned whole (L0 Amendment 31). */
   listOwnerRules(filter?: {
     readonly target_kind?: OwnerRuleTargetKind;
     readonly target_id?: string;
@@ -410,6 +452,10 @@ export interface Store {
   ): Promise<readonly PendingWorkItem[]>;
   recordWorkFailure(input: RecordWorkFailureInput): Promise<WorkFailure>;
   clearWorkFailure(itemId: string, stage: WorkStage): Promise<void>;
+  /**
+   * Earliest `next_attempt_at` first, then item id, then stage. `limit` is LIST_MAX_LIMIT when
+   * absent and refused above it.
+   */
   listWorkFailures(filter?: {
     readonly stage?: WorkStage;
     readonly parked?: boolean;

@@ -1,7 +1,9 @@
-// Verbs `read(..., { probe: true })` conformance suite (L0 Amendment 24, part B).
-// Exercises generated archives across all four `ReadInput` forms (`item_ids`, `span`,
-// chat window `conversation_id`, and `filter` with `order` and `cursor`), recording stand-ins
-// for freshness and models, call-registry invariance, and rejection of `probe` on other verbs.
+// Verbs `read(..., { probe: true })` and scope-invariant paging conformance suite
+// (L0 Amendments 24 & 30 — replaces Amendment 24's verbs case 1).
+// Exercises generated archives where Secure texts are long enough to move a page's end,
+// across all four `ReadInput` forms (`item_ids`, `span`, `conversation_id`, `filter` with
+// `order` and `cursor`), recording store and stand-ins for freshness/models, call-registry
+// invariance, metadata-only probe enforcement, and rejection of `probe` on other verbs.
 
 import { expect, test, withTempDir } from '../../../testkit.ts';
 import { createConnectorRegistry } from '../src/connectors/registry.ts';
@@ -21,7 +23,9 @@ import {
   LEVEL_PRIVATE,
   LEVEL_SECURE,
   createElevatedReadScope,
+  createMetadataReadScope,
   createPrivateReadScope,
+  isMintedReadScope,
   secureUnitKey,
   type ReadInput,
   type ReadResult,
@@ -69,6 +73,38 @@ function makeOnAskDescriptor(sourceId: string): SourceDescriptor {
         costModel: { kind: 'free' },
       },
     ],
+  };
+}
+
+export interface RecordedStoreCall {
+  readonly method: string;
+  readonly firstArg: unknown;
+}
+
+export interface RecordingStoreHandle {
+  readonly store: Store;
+  readonly getCalls: () => readonly RecordedStoreCall[];
+  readonly clearCalls: () => void;
+}
+
+export function wrapRecordingStore(inner: Store): RecordingStoreHandle {
+  const calls: RecordedStoreCall[] = [];
+  const store = new Proxy(inner, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        calls.push({ method: String(prop), firstArg: args[0] });
+        return value.apply(target, args);
+      };
+    },
+  });
+  return {
+    store,
+    getCalls: () => [...calls],
+    clearCalls: () => {
+      calls.length = 0;
+    },
   };
 }
 
@@ -140,6 +176,7 @@ interface GeneratedProbeArchive {
   readonly secureStandaloneItems: readonly SeededItemMeta[];
   readonly secureChatItems: readonly SeededItemMeta[];
   readonly privateItems: readonly SeededItemMeta[];
+  readonly allSecureUnits: readonly string[];
 }
 
 async function seedGeneratedArchive(store: Store, seed: number): Promise<GeneratedProbeArchive> {
@@ -167,9 +204,6 @@ async function seedGeneratedArchive(store: Store, seed: number): Promise<Generat
   const items: SeededItemMeta[] = [];
   const metaByItemId = new Map<string, SeededItemMeta>();
 
-  // Guarantee coverage of every interesting combination (Secure in chat, Private in chat,
-  // Secure standalone with title, Secure standalone with null title, Private standalone)
-  // plus randomly generated items for this seed.
   const totalItems = 14;
   for (let i = 0; i < totalItems; i += 1) {
     let conv: { readonly id: string; readonly title: string } | null;
@@ -211,8 +245,13 @@ async function seedGeneratedArchive(store: Store, seed: number): Promise<Generat
       title = rng() < 0.3 ? null : `Gen Item ${seed}-${i}`;
     }
 
-    const bodyCanary = `A24_PROBE_CANARY_${seed}_${i}`;
-    const bodyText = `${bodyCanary} section alpha\n\nsecond paragraph for span slicing`;
+    const bodyCanary = `A30_PROBE_CANARY_${seed}_${i}`;
+    // Secure texts are deliberately long enough (~300 chars) to move a page's end under
+    // TOOL_RESULT_VERBATIM_MAX_CHARS: 650 if a reader measured returned text instead of body_chars.
+    const filler = isSecure
+      ? ' restricted clause detail'.repeat(11)
+      : ' concise public note'.repeat(3);
+    const bodyText = `${bodyCanary} section alpha${filler}\n\nsecond paragraph for span slicing`;
     const bodyHash = `h-probe-${seed}-${i}`;
     const ts = baseTs + (i + 1) * 1_000;
 
@@ -234,7 +273,7 @@ async function seedGeneratedArchive(store: Store, seed: number): Promise<Generat
       item_id: written.item_id,
       judged_hash: bodyHash,
       level: isSecure ? LEVEL_SECURE : LEVEL_PRIVATE,
-      judge_version: 'conformance-a24-probe',
+      judge_version: 'conformance-a30-probe',
       model: 'synthetic-judge',
     });
     expect(verdict.applied).toBe(true);
@@ -251,6 +290,8 @@ async function seedGeneratedArchive(store: Store, seed: number): Promise<Generat
     metaByItemId.set(written.item_id, meta);
   }
 
+  const allSecureUnits = [...new Set(items.filter((it) => it.isSecure).map((it) => it.unit))];
+
   return {
     conversations,
     items,
@@ -258,6 +299,7 @@ async function seedGeneratedArchive(store: Store, seed: number): Promise<Generat
     secureStandaloneItems: items.filter((it) => it.isSecure && it.conversationId === null),
     secureChatItems: items.filter((it) => it.isSecure && it.conversationId !== null),
     privateItems: items.filter((it) => !it.isSecure),
+    allSecureUnits,
   };
 }
 
@@ -286,6 +328,18 @@ function expectedSecureUnitsFromRead(
   return { units, secureRowCount };
 }
 
+function pageSignature(read: ReadResult): {
+  readonly itemIds: readonly string[];
+  readonly messageIds: readonly string[];
+  readonly nextCursor: string | null;
+} {
+  return {
+    itemIds: read.items.map((i) => i.item_id),
+    messageIds: (read.messages ?? []).map((m) => m.item_id),
+    nextCursor: read.next_cursor ?? null,
+  };
+}
+
 async function resolveRealRead(
   invoke: (callId?: string) => Promise<VerbOutcome<ReadResult>>,
 ): Promise<{ readonly status: 'done' } & ReadResult> {
@@ -304,22 +358,24 @@ async function runArchiveProbeCase(params: {
   readonly makeStore: StoreFactory;
 }): Promise<void> {
   const { seed, createVerbs, makeStore } = params;
-  await withTempDir(`olympus-verbs-a24-probe-${seed}-`, async (dir) => {
+  await withTempDir(`olympus-verbs-a30-probe-${seed}-`, async (dir) => {
     const limits = Object.freeze({
       ...DEFAULT_LIMITS,
-      READ_DEFAULT_WINDOW_MESSAGES: 4,
-      LIST_DEFAULT_LIMIT: 4,
+      TOOL_RESULT_VERBATIM_MAX_CHARS: 650,
+      READ_DEFAULT_WINDOW_MESSAGES: 10,
+      LIST_DEFAULT_LIMIT: 10,
     });
-    const store = await makeStore(dir, {
+    const rawStore = await makeStore(dir, {
       secretScreen: createScriptedSecretScreen(),
       limits,
     });
+    const recording = wrapRecordingStore(rawStore);
     try {
-      const archive = await seedGeneratedArchive(store, seed);
+      const archive = await seedGeneratedArchive(rawStore, seed);
       const standIns = createRecordingStandIns();
       const clockMs = Date.UTC(2026, 11, 9, 5, 0);
       const verbs = createVerbs({
-        store,
+        store: recording.store,
         models: standIns.models,
         freshness: standIns.freshness,
         connectorRegistry: createConnectorRegistry([makeOnAskDescriptor(PROBE_SOURCE_ID)]),
@@ -327,71 +383,123 @@ async function runArchiveProbeCase(params: {
         nowMs: () => clockMs,
       });
 
-      const privateScope = createPrivateReadScope(`a24-probe-priv-${seed}`);
+      const metaScope = createMetadataReadScope(`a30-probe-meta-${seed}`);
+      const privateScope = createPrivateReadScope(`a30-probe-priv-${seed}`);
       const elevatedScope = createElevatedReadScope({
         maxLevel: LEVEL_SECURE,
-        callerId: `a24-probe-sec-${seed}`,
+        callerId: `a30-probe-sec-${seed}`,
         reason: 'baseline Secure read without secureUnits for probe equivalence',
+      });
+      const emptyUnitsScope = createElevatedReadScope({
+        maxLevel: LEVEL_SECURE,
+        callerId: `a30-probe-empty-${seed}`,
+        reason: 'Secure read with empty unit subset',
+        secureUnits: new Set<string>(),
+      });
+      const halfUnitsScope = createElevatedReadScope({
+        maxLevel: LEVEL_SECURE,
+        callerId: `a30-probe-half-${seed}`,
+        reason: 'Secure read with partial unit subset',
+        secureUnits: new Set(archive.allSecureUnits.filter((_, idx) => idx % 2 === 0)),
       });
 
       let probeSeq = 0;
-      const assertProbeMatchesRead = async (input: ReadInput): Promise<ReadResult> => {
-        const realRead = await resolveRealRead((call_id) =>
-          verbs.read(elevatedScope, { ...input, call_id }),
-        );
-        expect(realRead.secure_units).toBeUndefined();
-        const { units: expectedUnits, secureRowCount } = expectedSecureUnitsFromRead(
-          realRead,
-          archive.metaByItemId,
-        );
-
+      const assertProbeAndPageInvariance = async (input: ReadInput): Promise<ReadResult> => {
         const freshnessBefore = standIns.getFreshnessCalls();
         const modelsBefore = standIns.getModelCalls();
         probeSeq += 1;
 
-        const probePriv = await verbs.read(
-          privateScope,
-          { ...input, call_id: `probe-ignored-priv-${seed}-${probeSeq}` },
+        // 1. Probe under Private or any elevated scope throws before any store call.
+        for (const badScope of [privateScope, elevatedScope, halfUnitsScope]) {
+          recording.clearCalls();
+          await expect(
+            verbs.read(
+              badScope,
+              { ...input, call_id: `bad-probe-${seed}-${probeSeq}` },
+              {
+                probe: true,
+              },
+            ),
+          ).rejects.toThrow();
+          expect(recording.getCalls()).toEqual([]);
+        }
+
+        // 2. Probe under a metadata scope succeeds, uses only metadata scopes on the store,
+        //    starts no work, and leaks no body marker.
+        recording.clearCalls();
+        const probeMeta = await verbs.read(
+          metaScope,
+          { ...input, call_id: `probe-ignored-meta-${seed}-${probeSeq}` },
           { probe: true },
         );
-        expect(probePriv.status).toBe('done');
-        if (probePriv.status !== 'done') throw new Error('Probe returned non-done outcome');
-        expect(probePriv.items).toEqual([]);
-        expect(probePriv.messages ?? []).toEqual([]);
-        expect(probePriv.secure_units).toEqual(expectedUnits);
-        expect(probePriv.omitted_secure_count).toBe(secureRowCount);
-        const serializedPriv = JSON.stringify(probePriv);
+        expect(probeMeta.status).toBe('done');
+        if (probeMeta.status !== 'done') throw new Error('Probe returned non-done outcome');
+        expect(probeMeta.items).toEqual([]);
+        expect(probeMeta.messages ?? []).toEqual([]);
+        const probeStoreCalls = recording.getCalls();
+        for (const call of probeStoreCalls) {
+          if (isMintedReadScope(call.firstArg)) {
+            expect(call.firstArg.metadataOnly).toBe(true);
+          }
+        }
+        const serializedProbe = JSON.stringify(probeMeta);
         for (const item of archive.items) {
-          expect(serializedPriv).not.toContain(item.bodyCanary);
+          expect(serializedProbe).not.toContain(item.bodyCanary);
         }
         expect(standIns.getFreshnessCalls()).toBe(freshnessBefore);
         expect(standIns.getModelCalls()).toBe(modelsBefore);
 
-        const probeSec = await verbs.read(
-          elevatedScope,
-          { ...input, call_id: `probe-ignored-sec-${seed}-${probeSeq}` },
-          { probe: true },
-        );
-        expect(probeSec.status).toBe('done');
-        if (probeSec.status !== 'done') throw new Error('Probe returned non-done outcome');
-        expect(probeSec.items).toEqual([]);
-        expect(probeSec.messages ?? []).toEqual([]);
-        expect(probeSec.secure_units).toEqual(expectedUnits);
-        expect(standIns.getFreshnessCalls()).toBe(freshnessBefore);
-        expect(standIns.getModelCalls()).toBe(modelsBefore);
+        // 3. Real reads at every scope return the exact same page (row ids in order and next_cursor).
+        const probeUnitsScope = createElevatedReadScope({
+          maxLevel: LEVEL_SECURE,
+          callerId: `a30-probe-exact-${seed}-${probeSeq}`,
+          reason: 'Secure read carrying exactly the probe units',
+          secureUnits: new Set((probeMeta.secure_units ?? []).map((u) => u.unit)),
+        });
 
-        return realRead;
+        const readPriv = await resolveRealRead((call_id) =>
+          verbs.read(privateScope, { ...input, call_id }),
+        );
+        const readSec = await resolveRealRead((call_id) =>
+          verbs.read(elevatedScope, { ...input, call_id }),
+        );
+        const readEmpty = await resolveRealRead((call_id) =>
+          verbs.read(emptyUnitsScope, { ...input, call_id }),
+        );
+        const readHalf = await resolveRealRead((call_id) =>
+          verbs.read(halfUnitsScope, { ...input, call_id }),
+        );
+        const readProbeUnits = await resolveRealRead((call_id) =>
+          verbs.read(probeUnitsScope, { ...input, call_id }),
+        );
+
+        expect(readSec.secure_units).toBeUndefined();
+        const sigSec = pageSignature(readSec);
+        expect(pageSignature(readPriv)).toEqual(sigSec);
+        expect(pageSignature(readEmpty)).toEqual(sigSec);
+        expect(pageSignature(readHalf)).toEqual(sigSec);
+        expect(pageSignature(readProbeUnits)).toEqual(sigSec);
+
+        // 4. Probe's secure_units match BOTH unrestricted Secure read AND exact probe-units Secure read.
+        const fromSec = expectedSecureUnitsFromRead(readSec, archive.metaByItemId);
+        const fromProbeUnits = expectedSecureUnitsFromRead(readProbeUnits, archive.metaByItemId);
+        expect(probeMeta.secure_units).toEqual(fromSec.units);
+        expect(probeMeta.secure_units).toEqual(fromProbeUnits.units);
+        expect(probeMeta.omitted_secure_count).toBe(fromSec.secureRowCount);
+        expect(probeMeta.omitted_secure_count).toBe(fromProbeUnits.secureRowCount);
+
+        return readSec;
       };
 
-      // 1. Input form: `item_ids` (mixed Secure chats, duplicate chat units, standalone Secure, Private).
+      // Form 1: `item_ids`
       const rng = mulberry32(seed ^ 0x55aa);
       const shuffledIds = [...archive.items.map((it) => it.itemId)];
       for (let i = shuffledIds.length - 1; i > 0; i -= 1) {
         const j = Math.floor(rng() * (i + 1));
         [shuffledIds[i], shuffledIds[j]] = [shuffledIds[j]!, shuffledIds[i]!];
       }
-      await assertProbeMatchesRead({ item_ids: shuffledIds.slice(0, 8) });
-      await assertProbeMatchesRead({
+      await assertProbeAndPageInvariance({ item_ids: shuffledIds.slice(0, 8) });
+      await assertProbeAndPageInvariance({
         item_ids: [
           archive.secureChatItems[0]!.itemId,
           archive.secureStandaloneItems[0]!.itemId,
@@ -399,12 +507,12 @@ async function runArchiveProbeCase(params: {
           archive.secureStandaloneItems[1]!.itemId,
         ],
       });
-      await assertProbeMatchesRead({
+      await assertProbeAndPageInvariance({
         item_ids: archive.privateItems.slice(0, 3).map((it) => it.itemId),
       });
 
-      // 2. Input form: `span` (Secure standalone, Secure chat, Private, with both widen modes).
-      await assertProbeMatchesRead({
+      // Form 2: `span`
+      await assertProbeAndPageInvariance({
         span: {
           item_id: archive.secureStandaloneItems[0]!.itemId,
           start_char: 0,
@@ -412,7 +520,7 @@ async function runArchiveProbeCase(params: {
           widen: 'none',
         },
       });
-      await assertProbeMatchesRead({
+      await assertProbeAndPageInvariance({
         span: {
           item_id: archive.secureChatItems[0]!.itemId,
           start_char: 0,
@@ -420,7 +528,7 @@ async function runArchiveProbeCase(params: {
           widen: 'section',
         },
       });
-      await assertProbeMatchesRead({
+      await assertProbeAndPageInvariance({
         span: {
           item_id: archive.privateItems[0]!.itemId,
           start_char: 0,
@@ -429,21 +537,21 @@ async function runArchiveProbeCase(params: {
         },
       });
 
-      // 3. Input form: chat window (`conversation_id`, default and explicit `last_n`).
+      // Form 3: `conversation_id`
       for (const conv of archive.conversations) {
-        await assertProbeMatchesRead({ conversation_id: conv.id });
-        await assertProbeMatchesRead({ conversation_id: conv.id, last_n: 2 });
+        await assertProbeAndPageInvariance({ conversation_id: conv.id });
+        await assertProbeAndPageInvariance({ conversation_id: conv.id, last_n: 2 });
       }
 
-      // 4. Input form: `filter` with `order` and `cursor` across multiple pages.
+      // Form 4: `filter` with `order` and `cursor` across multiple pages (where Secure texts cut pages).
       for (const order of ['newest_first', 'oldest_first'] as const) {
         let cursor: string | undefined;
         let pages = 0;
-        while (pages < 4) {
-          const realPage = await assertProbeMatchesRead({
+        while (pages < 6) {
+          const realPage = await assertProbeAndPageInvariance({
             filter: { source: PROBE_SOURCE_ID },
             order,
-            last_n: 4,
+            last_n: 10,
             ...(cursor !== undefined ? { cursor } : {}),
           });
           pages += 1;
@@ -456,10 +564,10 @@ async function runArchiveProbeCase(params: {
       // Call registry invariance: probe never inserts or overwrites a call_id entry and ignores call_id.
       const privItem = archive.privateItems[0]!;
       const secItem = archive.secureStandaloneItems[0]!;
-      const sharedCallId = `a24-probe-registry-${seed}`;
+      const sharedCallId = `a30-probe-registry-${seed}`;
 
       const probeFirst = await verbs.read(
-        privateScope,
+        metaScope,
         { item_ids: [privItem.itemId], call_id: sharedCallId },
         { probe: true },
       );
@@ -468,7 +576,6 @@ async function runArchiveProbeCase(params: {
         expect(probeFirst.items).toEqual([]);
       }
 
-      // A real read with the same call_id must NOT see the empty probe result.
       const realAfterProbe = await resolveRealRead((call_id) =>
         verbs.read(privateScope, { item_ids: [privItem.itemId], call_id: call_id ?? sharedCallId }),
       );
@@ -476,11 +583,10 @@ async function runArchiveProbeCase(params: {
       expect(realAfterProbe.items[0]?.item_id).toBe(privItem.itemId);
       expect(realAfterProbe.items[0]?.text ?? '').toContain(privItem.bodyCanary);
 
-      // Probing with that already-used call_id ignores it and probes the requested Secure item.
       const freshnessBeforeReuse = standIns.getFreshnessCalls();
       const modelsBeforeReuse = standIns.getModelCalls();
       const probeOnUsedCallId = await verbs.read(
-        privateScope,
+        metaScope,
         { item_ids: [secItem.itemId], call_id: sharedCallId },
         { probe: true },
       );
@@ -494,50 +600,57 @@ async function runArchiveProbeCase(params: {
       expect(standIns.getFreshnessCalls()).toBe(freshnessBeforeReuse);
       expect(standIns.getModelCalls()).toBe(modelsBeforeReuse);
 
-      // Unminted scope with probe: true is still refused.
+      // Unminted scope with probe: true is refused before any store call.
       const forgedScope = {
-        maxLevel: LEVEL_SECURE,
+        maxLevel: LEVEL_PRIVATE,
         callerId: 'forged-probe',
+        metadataOnly: true,
       } as unknown as ReadScope;
+      recording.clearCalls();
       await expect(
         verbs.read(forgedScope, { item_ids: [privItem.itemId] }, { probe: true }),
       ).rejects.toThrow(/ReadScope|unminted/i);
+      expect(recording.getCalls()).toEqual([]);
 
-      // Property 3: probe on list, search, answer, and resolveNames throws without starting work.
+      // probe on list, search, answer, and resolveNames throws without starting work or calling store.
       const freshnessBeforeErr = standIns.getFreshnessCalls();
       const modelsBeforeErr = standIns.getModelCalls();
-      await expect(
-        verbs.list(privateScope, { kind: 'items', source: PROBE_SOURCE_ID }, { probe: true }),
-      ).rejects.toThrow();
-      await expect(
-        verbs.search(privateScope, { query: privItem.bodyCanary }, { probe: true }),
-      ).rejects.toThrow();
-      await expect(
-        verbs.answer(
-          privateScope,
-          { question: 'Summarize', item_ids: [privItem.itemId] },
-          { probe: true },
-        ),
-      ).rejects.toThrow();
-      await expect(
-        verbs.resolveNames(privateScope, 'Atlas', ['conversation'], { probe: true }),
-      ).rejects.toThrow();
+      for (const scope of [metaScope, privateScope]) {
+        recording.clearCalls();
+        await expect(
+          verbs.list(scope, { kind: 'items', source: PROBE_SOURCE_ID }, { probe: true }),
+        ).rejects.toThrow();
+        await expect(
+          verbs.search(scope, { query: privItem.bodyCanary }, { probe: true }),
+        ).rejects.toThrow();
+        await expect(
+          verbs.answer(
+            scope,
+            { question: 'Summarize', item_ids: [privItem.itemId] },
+            { probe: true },
+          ),
+        ).rejects.toThrow();
+        await expect(
+          verbs.resolveNames(scope, 'Atlas', ['conversation'], { probe: true }),
+        ).rejects.toThrow();
+        expect(recording.getCalls()).toEqual([]);
+      }
       expect(standIns.getFreshnessCalls()).toBe(freshnessBeforeErr);
       expect(standIns.getModelCalls()).toBe(modelsBeforeErr);
     } finally {
-      await store.close();
+      await rawStore.close();
     }
   });
 }
 
 export function registerVerbsProbeConformance(makeVerbs: VerbsFactory): void {
   test(
-    'A24/B: read probe matches Secure read units across generated archives and all four input forms,' +
-      ' starts no work, leaves call registry unchanged, and throws on other verbs',
+    'A30/probe & paging: pages are identical across every scope, probe requires metadata scope' +
+      ' with zero store calls on refusal, and matches both Secure and exact-unit Secure reads',
     async () => {
       let createVerbs!: CreateVerbs;
       let makeStore!: StoreFactory;
-      await withTempDir('olympus-verbs-a24-probe-init-', async (initDir) => {
+      await withTempDir('olympus-verbs-a30-probe-init-', async (initDir) => {
         const harness = await makeVerbs(initDir);
         try {
           createVerbs = harness.createVerbs;

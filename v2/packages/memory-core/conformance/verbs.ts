@@ -12,6 +12,7 @@ import {
 } from '../src/types.ts';
 import { VERBS_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
 import type { StoreFactory } from './store.ts';
+import { registerVerbsAmendment30Conformance } from './verbs-amendment30.ts';
 import { registerVerbsProbeConformance } from './verbs-probe.ts';
 import { registerVerbsSearchDoorConformance } from './verbs-search-door.ts';
 
@@ -473,5 +474,6 @@ export function runVerbsConformance(makeVerbs: VerbsFactory, label = 'Verbs'): v
 
     registerVerbsProbeConformance(makeVerbs);
     registerVerbsSearchDoorConformance(makeVerbs);
+    registerVerbsAmendment30Conformance(makeVerbs);
   });
 }
