@@ -88,6 +88,18 @@ export const RULES_1_3_MUST_CATCH: readonly MustCatchCase[] = [
   },
   {
     rule: 3,
+    label: 'withPendingConnector outside olympus/src/sources/ (Amendment 57)',
+    setup: (dir) => {
+      writeFixture(
+        dir,
+        'packages/olympus/src/engine/bad-pending.ts',
+        'export async function f(queue: { withPendingConnector: () => void }) { queue.withPendingConnector(); }\n',
+      );
+      return { rootDir: dir };
+    },
+  },
+  {
+    rule: 3,
     label: 'upsertOwnerRule & deleteOwnerRule outside gate/migrator (I / A.5)',
     minCount: 2,
     setup: (dir) => {

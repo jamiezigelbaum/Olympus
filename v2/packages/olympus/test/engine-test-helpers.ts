@@ -580,6 +580,9 @@ export function createFakeEngineHarness(opts: {
       async withConnector() {
         throw new Error('withConnector not wired in fake engine queue');
       },
+      async withPendingConnector() {
+        throw new Error('withPendingConnector not wired in fake engine queue');
+      },
     };
   };
 
