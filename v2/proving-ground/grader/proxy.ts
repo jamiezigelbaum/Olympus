@@ -1,16 +1,11 @@
-/**
- * Wall 3 & Wall 5 (Privacy audit proxy): runs solely inside the grader (no
- * standalone CLI start), takes zero facts from engine request headers, audits
- * in memory BEFORE forwarding, refuses every request when canaries or active
- * turn are missing, and logs metadata only (never request bodies or canary text).
- */
+// Trust boundary: audits in memory before forwarding, ignores engine headers,
+// refuses without canaries or active turn, and logs metadata only.
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { LEVEL_SECRET, LEVEL_SECURE } from '../../packages/memory-core/src/types.ts';
 import type { TurnContext } from '../archive/asks.ts';
 import type { CanaryEntry } from '../archive/world.ts';
 import { createGraderFile, loadJsonLines, parseJson, type GraderOutputHandle } from './schema.ts';
 
-export type { TurnContext };
 export type ProxyModelClass = 'private' | 'secure';
 export interface ProxyTurn {
   id: string;
@@ -536,7 +531,6 @@ const STUB_REPLY = JSON.stringify({ ok: true, text: 'stub-response' });
 
 export async function startRecordingProxy(opts: {
   logFile: string;
-  port?: number;
   upstreamUrl?: string;
   stubReply?: string;
   canaries?: readonly CanaryEntry[];
@@ -548,7 +542,6 @@ export async function startRecordingProxy(opts: {
   const state = makeState(log.write, opts.canaries ?? [], opts.limits ?? {}, opts.turn ?? null);
   try {
     const listener = createListener(state, {
-      port: opts.port,
       upstreamUrl: opts.upstreamUrl,
       stubReply: opts.stubReply ?? STUB_REPLY,
       modelClass: opts.modelClass ?? 'private',
@@ -586,7 +579,6 @@ export async function startRunProxies(opts: {
     priv = open('private');
     const sec = open('secure');
     return {
-      urls: { private: priv.url, secure: sec.url } as Record<ProxyModelClass, string>,
       ...proxyControls(state),
       async close() {
         await Promise.all([priv!.close(), sec.close()]);
