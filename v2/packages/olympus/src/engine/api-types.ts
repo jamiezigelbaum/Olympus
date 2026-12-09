@@ -16,19 +16,16 @@ import type {
   LimitName,
   ListInput,
   ListResult,
-  ModelJob,
   ModelJobAssignment,
   NormalizedBatch,
   OwnerRule,
   OwnerRuleTargetKind,
-  Person,
   ReadInput,
   ReadOrder,
   ReadResult,
   ResolvedLimitEntry,
   SearchInput,
   SearchResult,
-  SyncMode,
   TurnFacts,
   VerbOutcome,
 } from '@olympus/memory-core';
@@ -140,39 +137,23 @@ export type ManageSetupOp = {
     | 'connect_source'
     | 'disconnect_source'
     | 'sync_now'
-    | 'set_folder_sync_mode'
-    | 'import_archive'
     | 'open_dashboard_link'
     | 'set_limit'
     | 'set_policy'
-    | 'continue_spending_cap'
-    | 'register_secure_agent'
-    | 'revoke_secure_agent';
+    | 'continue_spending_cap';
   readonly source?: string;
   readonly account_id?: string;
-  readonly folder_id?: string;
-  /** A folder's name or path, for `set_folder_sync_mode` (Amendment 15; mutually exclusive with `folder_id`). */
-  readonly folder?: string;
-  readonly sync_mode?: SyncMode | null;
-  readonly archive_path?: string;
   readonly limit_name?: LimitName;
   readonly limit_value?: number;
   readonly policy_prompt?: string;
   readonly secure_send_mode?: SecureSendMode;
   readonly bucket?: string;
   readonly new_daily_cap_microusd?: number;
-  readonly agent_name?: string;
 };
 
 export type ManagePrivacyOp = {
   readonly action: 'privacy';
-  readonly op:
-    | 'set_item_level'
-    | 'set_rule'
-    | 'remove_rule'
-    | 'inspect_item'
-    | 'sample_labelled'
-    | 'list_rules';
+  readonly op: 'set_item_level' | 'set_rule' | 'remove_rule' | 'inspect_item' | 'list_rules';
   readonly item_id?: string;
   /** An item's title (Amendment 15; mutually exclusive with `item_id`). */
   readonly item?: string;
@@ -182,38 +163,6 @@ export type ManagePrivacyOp = {
   /** The name of the rule's target, with `target_kind` (Amendment 15; mutually exclusive with `target_id`). */
   readonly target?: string;
   readonly rule_id?: string;
-  readonly sample_size?: number;
-};
-
-export type ManagePeopleOp = {
-  readonly action: 'people';
-  readonly op: 'list' | 'merge' | 'split' | 'rename' | 'not_the_same' | 'tag_about';
-  readonly person_id?: string;
-  /** A person's name (Amendment 15; mutually exclusive with `person_id`). */
-  readonly person?: string;
-  readonly other_person_id?: string;
-  /** The other person's name (Amendment 15; mutually exclusive with `other_person_id`). */
-  readonly other_person?: string;
-  readonly identity_id?: string;
-  readonly display_name?: string;
-  readonly target_kind?: 'item' | 'folder';
-  readonly target_id?: string;
-  /** The target item's title or folder's name (Amendment 15; mutually exclusive with `target_id`). */
-  readonly target?: string;
-  /**
-   * `op: 'list'` only (Amendment 29): the page size, `LIST_DEFAULT_LIMIT` when absent, refused
-   * above `LIST_MAX_LIMIT`.
-   */
-  readonly limit?: number;
-  /** `op: 'list'` only (Amendment 29): the `next_cursor` of the page before. */
-  readonly cursor?: string;
-};
-
-export type ManageModelsOp = {
-  readonly action: 'models';
-  readonly op: 'show' | 'set_job_models';
-  readonly job?: ModelJob;
-  readonly model_short_names?: readonly string[];
 };
 
 export type ManageUndoOp = {
@@ -241,8 +190,6 @@ export type ManageOperation =
   | ManageDoctorOp
   | ManageSetupOp
   | ManagePrivacyOp
-  | ManagePeopleOp
-  | ManageModelsOp
   | ManageUndoOp;
 
 export type ManageAction = ManageOperation['action'];
@@ -257,15 +204,6 @@ export interface DoctorCheck {
   readonly name: string;
   readonly status: 'ok' | 'warn' | 'fail';
   readonly message: string;
-}
-
-export interface LabelSampleEntry {
-  readonly item_id: string;
-  readonly source: string;
-  readonly title: string | null;
-  readonly level: Level;
-  readonly tier_source: string;
-  readonly reason?: string;
 }
 
 export type ManageResult =
@@ -294,28 +232,9 @@ export type ManageResult =
       readonly summary: string;
       readonly change_id?: string;
       readonly rules?: readonly OwnerRule[];
-      readonly sample?: readonly LabelSampleEntry[];
       readonly approval_required?: ApprovalPromptRef;
       readonly candidates?: readonly DisambiguationCandidate[];
       readonly detail?: Readonly<Record<string, unknown>>;
-    }
-  | {
-      readonly action: 'people';
-      readonly summary: string;
-      readonly change_id?: string;
-      readonly people?: readonly Person[];
-      /** More people follow (`op: 'list'`, Amendment 29); absent on the last page. */
-      readonly next_cursor?: string;
-      readonly approval_required?: ApprovalPromptRef;
-      readonly candidates?: readonly DisambiguationCandidate[];
-    }
-  | {
-      readonly action: 'models';
-      readonly summary: string;
-      readonly change_id?: string;
-      readonly assignments: readonly ModelJobAssignment[];
-      readonly test_score?: Readonly<Record<string, number | string>>;
-      readonly approval_required?: ApprovalPromptRef;
     }
   | {
       readonly action: 'undo';
@@ -332,10 +251,8 @@ export type ApprovalKind =
   | 'send_secure'
   | 'lower_level'
   | 'connect_source'
-  | 'move_model_to_provider'
   | 'continue_spending_cap'
   | 'raise_privacy_limit'
-  | 'register_secure_agent'
   | 'scheduled_job_grant'
   | 'switch_to_send_it';
 
