@@ -19,6 +19,7 @@ import type {
   ListSort,
   MediaKind,
   MessageKind,
+  OwnerRule,
   OwnerRuleKind,
   OwnerRuleOrigin,
   OwnerRuleTargetKind,
@@ -515,6 +516,47 @@ export interface UpsertOwnerRuleInput {
    */
   readonly change?: { readonly actor: ChangeActor; readonly op: string };
 }
+
+/** Set or replace an owner rule (including a single-item rule with `target_kind: 'item'`). */
+export interface SetOwnerRuleChange {
+  readonly kind: 'set_rule';
+  readonly rule: UpsertOwnerRuleInput;
+  readonly summary?: string;
+}
+
+/** Delete an existing owner rule by id (e.g. returning a grouping to "Judge each item"). */
+export interface DeleteOwnerRuleChange {
+  readonly kind: 'delete_rule';
+  readonly rule_id: string;
+  readonly summary?: string;
+}
+
+/** Undo a previously recorded owner-rule change (by id, or the latest undoable change when omitted). */
+export interface UndoOwnerRuleChange {
+  readonly kind: 'undo';
+  readonly change_id?: string;
+  readonly summary?: string;
+}
+
+/** Discriminated union of owner-rule mutations accepted by `Store.applyOwnerRuleChange` and `OwnerRuleWriter.apply`. */
+export type OwnerRuleChange = SetOwnerRuleChange | DeleteOwnerRuleChange | UndoOwnerRuleChange;
+
+export interface OwnerRuleChangeCheck {
+  /** False for a delete or an undo that names something not there. */
+  readonly found: boolean;
+  /** Applying the change now would lower: see `Store.applyOwnerRuleChange`. */
+  readonly lowers: boolean;
+}
+
+export type ApplyOwnerRuleChangeResult =
+  | {
+      readonly status: 'applied';
+      readonly rule: OwnerRule | null;
+      readonly affected_item_count: number;
+      readonly change_id: string;
+    }
+  | { readonly status: 'needs_tap' }
+  | { readonly status: 'not_found' };
 
 export interface NextPendingWorkOptions {
   readonly limit: number;

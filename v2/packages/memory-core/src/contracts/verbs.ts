@@ -30,6 +30,13 @@ import type { Store } from './store.ts';
 
 export interface VerbCallOptions {
   readonly signal?: AbortSignal;
+  /**
+   * `read` only (L0 Amendment 24). The input is resolved exactly as a read resolves it, and the
+   * result holds no item and no message: only `secure_units` and `omitted_secure_count`.
+   * A probe starts no work: no freshness request, no model call, nothing in the call registry,
+   * `call_id` ignored, and it never answers `pending`. On another verb, `probe` throws.
+   */
+  readonly probe?: boolean;
 }
 
 export interface Verbs {
