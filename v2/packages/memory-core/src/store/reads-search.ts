@@ -47,6 +47,7 @@ import {
   encodeCursor,
   formatTotalMatching,
   isContentWithheld,
+  parseProtectedMembers,
   sqlMaxLevelForScope,
 } from './helpers.ts';
 import type { ExactFloat32VectorIndex } from './vectors.ts';
@@ -121,7 +122,7 @@ export function createStoreSearchReaders(
           `WITH scored AS (
              SELECT c.item_id, c.id AS chunk_id, bm25(chunks_fts) AS bm25_score,
                COALESCE(i.authored_at, i.saved_at) AS sort_ts, c.start_char, c.end_char,
-               i.conversation_id,
+               cel.protected_members_json,
                CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading,
                cel.effective_tier AS tier,
                CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet
@@ -139,10 +140,11 @@ export function createStoreSearchReaders(
       const slice = hasMore ? rows.slice(0, limit) : rows;
       const hits: StoreFtsHit[] = slice.map((r) => {
         const tier = Number(r.tier) as Level;
-        const withheld = isContentWithheld(scope, tier, {
-          id: String(r.item_id),
-          conversation_id: r.conversation_id == null ? null : String(r.conversation_id),
-        });
+        const withheld = isContentWithheld(
+          scope,
+          tier,
+          parseProtectedMembers(r.protected_members_json),
+        );
         return {
           item_id: String(r.item_id),
           chunk_id: String(r.chunk_id),
@@ -193,13 +195,12 @@ export function createStoreSearchReaders(
       const sqlMax = sqlMaxLevelForScope(scope);
       const levelRows = db
         .prepare(
-          `SELECT cel.chunk_id, cel.is_live, cel.effective_tier, i.id AS item_id, i.conversation_id,
+          `SELECT cel.chunk_id, cel.is_live, cel.effective_tier, cel.protected_members_json,
              c.start_char, c.end_char,
              CASE WHEN cel.effective_tier <= ? THEN c.heading ELSE NULL END AS heading,
              CASE WHEN cel.effective_tier <= ? THEN c.text ELSE NULL END AS snippet
            FROM chunk_effective_levels cel
            JOIN chunks c ON c.id = cel.chunk_id
-           JOIN items i ON i.id = cel.item_id
            WHERE cel.chunk_id IN (${placeholders(chunkIds.length)})`,
           'read_vec_levels',
         )
@@ -207,8 +208,7 @@ export function createStoreSearchReaders(
           chunk_id: string;
           is_live: number;
           effective_tier: number;
-          item_id: string;
-          conversation_id: string | null;
+          protected_members_json: string;
           start_char: number;
           end_char: number;
           heading: string | null;
@@ -221,10 +221,11 @@ export function createStoreSearchReaders(
         const meta = levelByChunk.get(hit.chunk_id);
         if (!meta || meta.is_live !== 1 || Number(meta.effective_tier) === LEVEL_SECRET) continue;
         const tier = Number(meta.effective_tier) as Level;
-        const withheld = isContentWithheld(scope, tier, {
-          id: meta.item_id,
-          conversation_id: meta.conversation_id,
-        });
+        const withheld = isContentWithheld(
+          scope,
+          tier,
+          parseProtectedMembers(meta.protected_members_json),
+        );
         hits.push({
           item_id: hit.item_id,
           chunk_id: hit.chunk_id,

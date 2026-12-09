@@ -95,6 +95,13 @@ function setActiveEmbedVersion(
                WHERE cm.item_id = i.id AND c.embedding IS NULL
                  AND c.index_version = ?
              )
+             OR EXISTS (
+               SELECT 1 FROM chunks c
+               JOIN chunk_members cm ON cm.chunk_id = c.id
+               JOIN items m ON m.id = cm.item_id
+               WHERE c.item_id = i.id AND m.id != i.id
+                 AND (i.conversation_id IS NULL OR m.conversation_id IS NOT i.conversation_id)
+             )
            )`,
         'embed_owed_rebuild',
       )

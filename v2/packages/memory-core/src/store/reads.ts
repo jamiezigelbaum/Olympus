@@ -40,6 +40,7 @@ import {
   isContentWithheld,
   mapChunk,
   mapScopedItem,
+  parseProtectedMembers,
   sqlMaxLevelForScope,
 } from './helpers.ts';
 import { createStoreSearchReaders } from './reads-search.ts';
@@ -442,10 +443,10 @@ export function createStoreReaders(
       assertMintedReadScope(scope);
       const rows = db
         .prepare(
-          `SELECT c.*, cel.effective_tier AS _effective_tier, i.conversation_id AS _conversation_id
+          `SELECT c.*, cel.effective_tier AS _effective_tier,
+             cel.protected_members_json AS _protected_members_json
            FROM chunks c
            JOIN chunk_effective_levels cel ON cel.chunk_id = c.id
-           JOIN items i ON i.id = c.item_id
            WHERE c.item_id = ? AND cel.is_live = 1 AND cel.effective_tier != ? AND cel.effective_tier <= ?
            ORDER BY c.chunk_index ASC`,
           'read_chunks',
@@ -453,11 +454,12 @@ export function createStoreReaders(
         .all<Record<string, unknown>>(itemId, LEVEL_SECRET, sqlMaxLevelForScope(scope));
       const out: Chunk[] = [];
       for (const row of rows) {
-        const { _effective_tier, _conversation_id, ...chunkRow } = row;
-        const withheld = isContentWithheld(scope, Number(_effective_tier) as Level, {
-          id: String(chunkRow.item_id),
-          conversation_id: _conversation_id == null ? null : String(_conversation_id),
-        });
+        const { _effective_tier, _protected_members_json, ...chunkRow } = row;
+        const withheld = isContentWithheld(
+          scope,
+          Number(_effective_tier) as Level,
+          parseProtectedMembers(_protected_members_json),
+        );
         if (!withheld) out.push(mapChunk(chunkRow));
       }
       return out;

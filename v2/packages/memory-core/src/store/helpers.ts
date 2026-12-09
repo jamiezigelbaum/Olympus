@@ -216,17 +216,50 @@ export interface ScopedUnitRow {
 }
 
 /**
- * Single withholding predicate for every scoped read (L0 Amendment 24, part A).
- * A row above Private is returned with its content only if `scope.maxLevel >= tier`
- * and, when `scope.secureUnits` is present, `scope.secureUnits.has(secureUnitKey(row))`.
+ * Single withholding predicate for every scoped read (L0 Amendment 24, part A; Job C).
+ * A row or chunk above Private is returned with its content only if `scope.maxLevel >= tier`
+ * and, when `scope.secureUnits` is present, every protected member passes
+ * `scope.secureUnits.has(secureUnitKey(row))`.
  */
-export function isContentWithheld(scope: ReadScope, tier: Level, row: ScopedUnitRow): boolean {
+export function isContentWithheld(
+  scope: ReadScope,
+  tier: Level,
+  rows: ScopedUnitRow | readonly ScopedUnitRow[],
+): boolean {
   if (tier <= LEVEL_PRIVATE) return false;
   if (tier > scope.maxLevel) return true;
-  if (scope.secureUnits !== undefined) {
-    return !scope.secureUnits.has(secureUnitKey(row));
+  if (scope.secureUnits === undefined) return false;
+  const list = Array.isArray(rows) ? rows : [rows];
+  if (list.length === 0) return true;
+  for (const row of list) {
+    if (!scope.secureUnits.has(secureUnitKey(row))) return true;
   }
   return false;
+}
+
+export function parseProtectedMembers(raw: unknown): readonly ScopedUnitRow[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: ScopedUnitRow[] = [];
+    for (const entry of parsed) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        typeof (entry as { id?: unknown }).id === 'string'
+      ) {
+        const rec = entry as { id: string; conversation_id?: unknown };
+        out.push({
+          id: rec.id,
+          conversation_id: rec.conversation_id == null ? null : String(rec.conversation_id),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export function sqlMaxLevelForScope(scope: ReadScope): Level {
