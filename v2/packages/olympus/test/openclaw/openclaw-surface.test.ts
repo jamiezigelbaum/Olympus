@@ -399,7 +399,7 @@ test('must-hold: empty stored cron instructions are hashed as stored', async () 
 
 // --- 7. Fix 5: Loopback-only HTTP transport and no redirects ---
 
-describe('OpenClaw surface: loopback-only transport and no redirects (Fix 5)', () => {
+describe('OpenClaw surface: loopback-only HTTP client and no redirects (Fix 5)', () => {
   test('must-hold: refuses non-loopback origins and embedded credentials', async () => {
     const badUrls = [
       'https://remote.example.com',

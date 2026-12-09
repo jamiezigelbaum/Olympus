@@ -1,17 +1,11 @@
-// Shared loopback-only HTTP transport for Olympus /v1 (Plan 11.8, R27).
+// Shared loopback-only HTTP client for Olympus /v1 (Plan 11.8, R27).
 import type { LimitName, Limits, ResolvedLimitEntry } from '@olympus/memory-core';
 import {
   ENGINE_V1_ROUTES,
   type ApiErrorCode,
   type StatusResponse,
 } from '../../engine/api-types.ts';
-import {
-  ENGINE_DEFAULT_HOST,
-  ENGINE_DEFAULT_PORT,
-  ENV_PORT,
-  resolveInstall,
-  type InstallFacts,
-} from '../../install-defaults.ts';
+import { ENGINE_DEFAULT_HOST, ENGINE_DEFAULT_PORT, ENV_PORT } from '../../install-defaults.ts';
 import type { OpenClawTransportOptions } from './types.ts';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -50,6 +44,31 @@ export const REFUSAL_MESSAGES: Readonly<Record<ApiErrorCode, string>> = {
   engine_unavailable: ENGINE_UNAVAILABLE_MESSAGE,
   internal_error: 'The Olympus engine encountered an internal error.',
 };
+
+export type ApprovalDecisionAction = 'approve' | 'deny';
+
+export interface FailedApprovalDecision {
+  readonly decision: ApprovalDecisionAction;
+  readonly kind: ApiErrorCode;
+}
+
+const DECISION_NOUN: Readonly<Record<ApprovalDecisionAction, string>> = {
+  approve: 'approval',
+  deny: 'denial',
+};
+
+export function classifyRefusalKind(err: unknown): ApiErrorCode {
+  if (err instanceof EngineUnavailableError) return 'engine_unavailable';
+  if (err instanceof EngineApiError) return err.code;
+  return 'internal_error';
+}
+
+export function formatDecisionFailureNotice(failure: FailedApprovalDecision): string {
+  return (
+    `The owner's ${DECISION_NOUN[failure.decision]} decision was not recorded by Olympus; ` +
+    `the item is still waiting under Needs you. ${REFUSAL_MESSAGES[failure.kind]}`
+  );
+}
 
 export class EngineUnavailableError extends Error {
   readonly code = 'engine_unavailable' as const;
@@ -197,31 +216,30 @@ export interface TransportCallOptions {
 }
 
 export async function transportJson<T>(
-  transport: TransportCallOptions,
+  call: TransportCallOptions,
   method: 'GET' | 'POST',
   path: string,
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
-  const safeBase = assertLoopbackBaseUrl(transport.baseUrl);
+  const safeBase = assertLoopbackBaseUrl(call.baseUrl);
   const headers: Record<string, string> = { Accept: 'application/json' };
-  const rawToken =
-    typeof transport.bearerToken === 'function' ? transport.bearerToken() : transport.bearerToken;
+  const rawToken = typeof call.bearerToken === 'function' ? call.bearerToken() : call.bearerToken;
   const bearer = rawToken?.trim();
   if (bearer) headers.Authorization = `Bearer ${bearer}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   const signals: AbortSignal[] = [];
   if (signal) signals.push(signal);
-  if (transport.timeoutMs && transport.timeoutMs > 0) {
-    signals.push(AbortSignal.timeout(transport.timeoutMs));
+  if (call.timeoutMs && call.timeoutMs > 0) {
+    signals.push(AbortSignal.timeout(call.timeoutMs));
   }
   const combined =
     signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 
   let response: Response;
   try {
-    response = await transport.fetchFn(`${safeBase}${path}`, {
+    response = await call.fetchFn(`${safeBase}${path}`, {
       method,
       headers,
       redirect: 'manual',
@@ -238,7 +256,7 @@ export async function transportJson<T>(
     throw new EngineApiError({
       code: 'forbidden',
       status,
-      message: 'Olympus engine transport refuses HTTP redirects.',
+      message: 'Olympus engine client refuses HTTP redirects.',
     });
   }
 
@@ -273,7 +291,12 @@ export async function transportJson<T>(
   return parsed as T;
 }
 
-function parseConfigPort(raw: unknown): number | undefined {
+export interface ResolvedInstallEndpoint {
+  readonly host: string;
+  readonly port: number;
+}
+
+export function parseConfigPort(raw: unknown): number | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw === 'number') return raw;
   if (typeof raw === 'string') {
@@ -286,7 +309,7 @@ function parseConfigPort(raw: unknown): number | undefined {
 export function resolveTransportOptions(
   options: OpenClawTransportOptions,
   pluginConfig: unknown,
-  installFacts?: InstallFacts,
+  install?: ResolvedInstallEndpoint,
 ): OpenClawTransportOptions {
   const cfg =
     pluginConfig && typeof pluginConfig === 'object' && !Array.isArray(pluginConfig)
@@ -300,13 +323,8 @@ export function resolveTransportOptions(
   const cfgToken =
     typeof cfg.bearerToken === 'string' ? cfg.bearerToken.trim() || undefined : undefined;
   let baseUrl = options.baseUrl ?? cfgBase;
-  if (baseUrl === undefined && installFacts) {
-    const install = resolveInstall(cfgPort !== undefined ? { port: cfgPort } : {}, installFacts);
+  if (baseUrl === undefined && install) {
     assertNotReservedPort(install.port, cfgPort !== undefined ? 'pluginConfig.port' : ENV_PORT);
-    baseUrl = `http://${install.host}:${install.port}`;
-  } else if (baseUrl === undefined && cfgPort !== undefined) {
-    const install = resolveInstall({ port: cfgPort }, { platform: 'linux', home: '/', env: {} });
-    assertNotReservedPort(install.port, 'pluginConfig.port');
     baseUrl = `http://${install.host}:${install.port}`;
   }
   if (baseUrl !== undefined) {
@@ -320,7 +338,7 @@ export function resolveTransportOptions(
   };
 }
 
-/** Fetches GET /v1/status over the loopback-only transport (used to bootstrap Limits). */
+/** Fetches GET /v1/status over the loopback-only HTTP client (used to bootstrap Limits). */
 export function fetchEngineStatus(
   options: OpenClawTransportOptions = {},
   signal?: AbortSignal,

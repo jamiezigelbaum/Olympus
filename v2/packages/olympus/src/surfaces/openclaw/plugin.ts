@@ -17,19 +17,23 @@ import type {
   VerbOutcome,
 } from '@olympus/memory-core';
 import type { EngineReadResult, ManageOperation, StatusResponse } from '../../engine/api-types.ts';
-import type { InstallFacts } from '../../install-defaults.ts';
+import { resolveInstall, type InstallFacts } from '../../install-defaults.ts';
 import { createToolTable, type OlympusToolDefinition, type OlympusToolName } from '../tools.ts';
 import {
   ENGINE_UNAVAILABLE_MESSAGE,
   EngineApiError,
   EngineUnavailableError,
   REFUSAL_MESSAGES,
+  classifyRefusalKind,
   createOpenClawClient,
   fetchEngineStatus,
+  formatDecisionFailureNotice,
   limitsFromStatusEntries,
+  parseConfigPort,
   resolveTransportOptions,
   stripDirectSendHandoff,
   waitForVerbOutcome,
+  type FailedApprovalDecision,
   type OpenClawSurfaceClient,
 } from './client.ts';
 import { executeDirectSend } from './direct-send.ts';
@@ -63,6 +67,11 @@ interface SurfaceRuntime {
   readonly limits: Limits;
   readonly client: OpenClawSurfaceClient;
   readonly toolsByName: ReadonlyMap<OlympusToolName, OlympusToolDefinition>;
+}
+
+interface PendingDecisionEntry {
+  readonly sessionId: string;
+  readonly promise: Promise<void>;
 }
 
 const asRecord = (value: unknown): Record<string, unknown> =>
@@ -165,6 +174,24 @@ function executeViaClient(
   );
 }
 
+function attachDecisionFailureNotices(
+  result: OpenClawToolResult,
+  failures: readonly FailedApprovalDecision[],
+): OpenClawToolResult {
+  const notice = failures.map(formatDecisionFailureNotice).join(' ');
+  if (result.isError) {
+    const first = result.content[0]?.text ?? '';
+    return {
+      ...result,
+      content: [
+        { type: 'text', text: first ? `${notice}\n\n${first}` : notice },
+        ...result.content.slice(1),
+      ],
+    };
+  }
+  return { ...result, content: [...result.content, { type: 'text', text: notice }] };
+}
+
 function readAmbientInstallFacts(): InstallFacts {
   return {
     platform: process.platform === 'darwin' ? 'darwin' : 'linux',
@@ -181,8 +208,17 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
 
     register(hostApi: OpenClawPluginHostApi): void {
       const api = hostApi as OpenClawPluginApi;
-      const installFacts = options.installFacts ?? readAmbientInstallFacts();
-      const transportOpts = resolveTransportOptions(options, api.pluginConfig, installFacts);
+      const cfg = asRecord(api.pluginConfig);
+      const cfgBase = typeof cfg.baseUrl === 'string' ? cfg.baseUrl.trim() || undefined : undefined;
+      const cfgPort = parseConfigPort(cfg.port);
+      const install =
+        (options.baseUrl ?? cfgBase) === undefined
+          ? resolveInstall(
+              cfgPort !== undefined ? { port: cfgPort } : {},
+              options.installFacts ?? readAmbientInstallFacts(),
+            )
+          : undefined;
+      const transportOpts = resolveTransportOptions(options, api.pluginConfig, install);
 
       const buildRuntime = (status: StatusResponse): SurfaceRuntime => {
         const limits = limitsFromStatusEntries(status.limits);
@@ -212,9 +248,43 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
       };
 
       let hostCron: OpenClawCronService | undefined;
-      const getCron = (): OpenClawCronService | undefined => options.getCron?.() ?? hostCron;
+      const getCron = (): OpenClawCronService | undefined => {
+        try {
+          return options.getCron?.() ?? hostCron;
+        } catch {
+          return undefined;
+        }
+      };
       const factoryContexts = new Map<string, OpenClawToolContext>();
-      const pendingDecisions = new Map<string, Promise<void>>();
+      const pendingDecisions = new Map<string, PendingDecisionEntry>();
+      const failedDecisions = new Map<string, FailedApprovalDecision[]>();
+
+      const recordFailedDecision = (sessionId: string, failure: FailedApprovalDecision): void => {
+        if (!sessionId) return;
+        const list = failedDecisions.get(sessionId) ?? [];
+        if (
+          !list.some((item) => item.decision === failure.decision && item.kind === failure.kind)
+        ) {
+          list.push(failure);
+          failedDecisions.set(sessionId, list);
+        }
+      };
+
+      const finishReadResult = async (
+        sessionId: string,
+        result: OpenClawToolResult,
+      ): Promise<OpenClawToolResult> => {
+        if (!sessionId) return result;
+        const inFlight: Promise<void>[] = [];
+        for (const entry of pendingDecisions.values()) {
+          if (entry.sessionId === sessionId) inFlight.push(entry.promise);
+        }
+        if (inFlight.length > 0) await Promise.all(inFlight);
+        const failures = failedDecisions.get(sessionId);
+        if (!failures || failures.length === 0) return result;
+        failedDecisions.delete(sessionId);
+        return attachDecisionFailureNotices(result, failures);
+      };
 
       api.registerService?.({
         id: 'olympus-gateway-service',
@@ -318,12 +388,13 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
             ? 'This agent is running on a private model.'
             : 'This agent is running on a secure model.';
 
+          const sessionId = turn.session_id;
           return {
             requireApproval: {
               title: 'Olympus approval required',
               description:
                 `${approval.summary}\n\n${modelLine} Approve once to allow this call, ` +
-                'or deny to record a denial at once. If unanswered, it stays under Needs you.',
+                'or deny to send a denial to Olympus. If unanswered or not recorded, it stays under Needs you.',
               severity: 'warning',
               timeoutMs: rt.limits.OPENCLAW_APPROVAL_CARD_WAIT_MS,
               allowedDecisions: ['allow-once', 'deny'],
@@ -338,14 +409,19 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                   })
                   .then(
                     () => undefined,
-                    () => undefined,
+                    (err) => {
+                      recordFailedDecision(sessionId, {
+                        decision,
+                        kind: classifyRefusalKind(err),
+                      });
+                    },
                   )
                   .finally(() => {
-                    if (pendingDecisions.get(toolCallId) === promise) {
+                    if (pendingDecisions.get(toolCallId)?.promise === promise) {
                       pendingDecisions.delete(toolCallId);
                     }
                   });
-                pendingDecisions.set(toolCallId, promise);
+                pendingDecisions.set(toolCallId, { sessionId, promise });
                 return promise;
               },
             },
@@ -373,16 +449,23 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 params: unknown,
                 signal?: AbortSignal,
               ): Promise<OpenClawToolResult> {
-                const pending = toolCallId ? pendingDecisions.get(toolCallId) : undefined;
+                const pending = toolCallId ? pendingDecisions.get(toolCallId)?.promise : undefined;
                 if (pending) await pending;
+                let sessionId =
+                  (typeof toolContext?.sessionId === 'string' && toolContext.sessionId.trim()) ||
+                  (typeof toolContext?.sessionKey === 'string' && toolContext.sessionKey.trim()) ||
+                  '';
+                let result: OpenClawToolResult;
                 try {
                   const rt = await ensureRuntime(signal);
                   const turn = await extractTurnFacts(toolContext, getCron());
+                  sessionId = turn.session_id;
                   const outcome = await executeViaClient(rt, toolName, params, turn, signal);
-                  return await formatDoneResult(rt, toolName, outcome);
+                  result = await formatDoneResult(rt, toolName, outcome);
                 } catch (err) {
-                  return formatError(err, signal);
+                  result = formatError(err, signal);
                 }
+                return toolName === 'olympus_read' ? finishReadResult(sessionId, result) : result;
               },
             };
           },

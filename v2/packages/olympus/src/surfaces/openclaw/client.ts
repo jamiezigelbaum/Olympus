@@ -1,4 +1,4 @@
-// OpenClaw SurfaceClient implementation over the loopback /v1 transport (Plan 5, 6, R27, R36, A13).
+// OpenClaw SurfaceClient implementation over the loopback /v1 HTTP client (Plan 5, 6, R27, R36, A13).
 import type {
   AnswerInput,
   AnswerResult,
@@ -39,7 +39,7 @@ import {
   resolveLoopbackBaseUrl,
   transportJson,
   type TransportCallOptions,
-} from './transport.ts';
+} from './http.ts';
 import type { OpenClawClientOptions } from './types.ts';
 
 export {
@@ -48,11 +48,17 @@ export {
   EngineUnavailableError,
   REFUSAL_MESSAGES,
   assertLoopbackBaseUrl,
+  classifyRefusalKind,
   fetchEngineStatus,
+  formatDecisionFailureNotice,
   limitsFromStatusEntries,
+  parseConfigPort,
   resolveLoopbackBaseUrl,
   resolveTransportOptions,
-} from './transport.ts';
+  type ApprovalDecisionAction,
+  type FailedApprovalDecision,
+  type ResolvedInstallEndpoint,
+} from './http.ts';
 
 export function stripDirectSendHandoff(result: EngineReadResult): ReadResult {
   if (!('direct_send_handoff' in result)) return result;
@@ -93,7 +99,7 @@ export interface OpenClawSurfaceClient<TManageOp = ManageOperation, TManageRes =
 export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = ManageResult>(
   options: OpenClawClientOptions,
 ): OpenClawSurfaceClient<TManageOp, TManageRes> {
-  const transport: TransportCallOptions = {
+  const wire: TransportCallOptions = {
     baseUrl: resolveLoopbackBaseUrl(options.baseUrl),
     fetchFn: options.fetchImpl ?? globalThis.fetch,
     bearerToken: options.bearerToken,
@@ -106,13 +112,13 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
     turn: TurnFacts,
     signal?: AbortSignal,
   ): Promise<VerbOutcome<T>> =>
-    transportJson(transport, 'POST', path, { input, turn: sanitizeTurnFacts(turn) }, signal);
+    transportJson(wire, 'POST', path, { input, turn: sanitizeTurnFacts(turn) }, signal);
 
   return {
     surfaceKind: 'openclaw',
     async health(): Promise<SurfaceHealth> {
       try {
-        const res = await transportJson<HealthResponse>(transport, 'GET', ENGINE_V1_ROUTES.health);
+        const res = await transportJson<HealthResponse>(wire, 'GET', ENGINE_V1_ROUTES.health);
         return { reachable: true, engine_version: res.engine_version, status: res.status };
       } catch (err) {
         if (err instanceof EngineUnavailableError) {
@@ -122,14 +128,14 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
       }
     },
     status: (signal) =>
-      transportJson<StatusResponse>(transport, 'GET', ENGINE_V1_ROUTES.status, undefined, signal),
+      transportJson<StatusResponse>(wire, 'GET', ENGINE_V1_ROUTES.status, undefined, signal),
     list: (input, turn, signal) => postVerb(ENGINE_V1_ROUTES.verbList, input, turn, signal),
     read: (input, turn, signal) => postVerb(ENGINE_V1_ROUTES.verbRead, input, turn, signal),
     search: (input, turn, signal) => postVerb(ENGINE_V1_ROUTES.verbSearch, input, turn, signal),
     answer: (input, turn, signal) => postVerb(ENGINE_V1_ROUTES.verbAnswer, input, turn, signal),
     manage: (operation, turn, callId, signal) =>
       transportJson(
-        transport,
+        wire,
         'POST',
         ENGINE_V1_ROUTES.manage,
         {
@@ -147,7 +153,7 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
           : { verb: check.verb, input: check.input, turn: cleanTurn }
       ) as ApprovalCheckRequest;
       const res = await transportJson<ApprovalCheckResponse>(
-        transport,
+        wire,
         'POST',
         ENGINE_V1_ROUTES.approvalCheck,
         body,
@@ -161,7 +167,7 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
         encodeURIComponent(input.approval_id),
       );
       const body: DecideApprovalRequest = { decision: input.decision, channel: input.channel };
-      const res = await transportJson<DecideApprovalResponse>(transport, 'POST', path, body);
+      const res = await transportJson<DecideApprovalResponse>(wire, 'POST', path, body);
       return { approval_id: res.approval.approval_id, status: res.approval.status };
     },
     async acknowledgeDirectSend(input) {
@@ -174,7 +180,7 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
         ...(input.error !== undefined ? { error: input.error } : {}),
         ...(input.parts_sent !== undefined ? { parts_sent: input.parts_sent } : {}),
       };
-      const res = await transportJson<DeliveryAckResponse>(transport, 'POST', path, body);
+      const res = await transportJson<DeliveryAckResponse>(wire, 'POST', path, body);
       return { acknowledged: res.acknowledged };
     },
   };
