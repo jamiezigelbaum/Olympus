@@ -97,7 +97,7 @@ export async function seedMetadataScopeArchive(
     expect(res.tier).toBe(LEVEL_SECURE);
   };
 
-  const privDocBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_PRIV_DOC')}`;
+  const privDocBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_PRIV_DOC')} ${mk('CHUNK_PRIV_DOC')}`;
   const privDoc = await store.upsertItem({
     account_id: accountId,
     source: 'synthetic-source',
@@ -115,7 +115,7 @@ export async function seedMetadataScopeArchive(
         id: 'ch-a30-priv-doc',
         chunk_index: 0,
         heading: mk('HEADING_PRIV_DOC'),
-        text: `${privDocBody} ${mk('CHUNK_PRIV_DOC')}`,
+        text: privDocBody,
         text_hash: 'ch-h-a30-priv-doc',
         vector: [0.99, 0.14, 0, 0],
       }),
@@ -123,7 +123,7 @@ export async function seedMetadataScopeArchive(
   });
   await settlePrivateViaJudge(store, privDoc.item_id, 'h-a30-priv-doc');
 
-  const secDocBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_SEC_DOC')}`;
+  const secDocBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_SEC_DOC')} ${mk('CHUNK_SEC_DOC')}`;
   const secDoc = await store.upsertItem({
     account_id: accountId,
     source: 'synthetic-source',
@@ -141,7 +141,7 @@ export async function seedMetadataScopeArchive(
         id: 'ch-a30-sec-doc',
         chunk_index: 0,
         heading: mk('HEADING_SEC_DOC'),
-        text: `${secDocBody} ${mk('CHUNK_SEC_DOC')}`,
+        text: secDocBody,
         text_hash: 'ch-h-a30-sec-doc',
         vector: [0.97, 0.24, 0, 0],
       }),
@@ -206,7 +206,7 @@ export async function seedMetadataScopeArchive(
     ).applied,
   ).toBe(true);
 
-  const convPrivFirstBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_CONV_PRIV_1')}`;
+  const convPrivFirstBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_CONV_PRIV_1')} ${mk('CHUNK_CONV_PRIV_1')}`;
   const convPrivFirst = await store.upsertItem({
     account_id: accountId,
     source: 'synthetic-source',
@@ -224,7 +224,7 @@ export async function seedMetadataScopeArchive(
         id: 'ch-a30-priv-msg-1',
         chunk_index: 0,
         heading: mk('HEADING_CONV_PRIV_1'),
-        text: `${convPrivFirstBody} ${mk('CHUNK_CONV_PRIV_1')}`,
+        text: convPrivFirstBody,
         text_hash: 'ch-h-a30-priv-msg-1',
         vector: [0.93, 0.36, 0, 0],
       }),
@@ -232,7 +232,7 @@ export async function seedMetadataScopeArchive(
   });
   await settlePrivateViaJudge(store, convPrivFirst.item_id, 'h-a30-priv-msg-1');
 
-  const convPrivReplyBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_CONV_PRIV_2')}`;
+  const convPrivReplyBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_CONV_PRIV_2')} ${mk('CHUNK_CONV_PRIV_2')}`;
   const convPrivReply = await store.upsertItem({
     account_id: accountId,
     source: 'synthetic-source',
@@ -251,7 +251,7 @@ export async function seedMetadataScopeArchive(
         id: 'ch-a30-priv-msg-2',
         chunk_index: 0,
         heading: mk('HEADING_CONV_PRIV_2'),
-        text: `${convPrivReplyBody} ${mk('CHUNK_CONV_PRIV_2')}`,
+        text: convPrivReplyBody,
         text_hash: 'ch-h-a30-priv-msg-2',
         vector: [0.91, 0.41, 0, 0],
       }),
@@ -259,7 +259,7 @@ export async function seedMetadataScopeArchive(
   });
   await settlePrivateViaJudge(store, convPrivReply.item_id, 'h-a30-priv-msg-2');
 
-  const attPrivBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_ATT_PRIV')}`;
+  const attPrivBody = `${SHARED_META_SEARCH_TOKEN} ${mk('BODY_ATT_PRIV')} ${mk('CHUNK_ATT_PRIV')}`;
   const attPriv = await store.upsertItem({
     account_id: accountId,
     source: 'synthetic-source',
@@ -276,7 +276,7 @@ export async function seedMetadataScopeArchive(
         id: 'ch-a30-att-priv',
         chunk_index: 0,
         heading: mk('HEADING_ATT_PRIV'),
-        text: `${attPrivBody} ${mk('CHUNK_ATT_PRIV')}`,
+        text: attPrivBody,
         text_hash: 'ch-h-a30-att-priv',
         vector: [0.89, 0.45, 0, 0],
       }),
