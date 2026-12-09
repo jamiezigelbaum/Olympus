@@ -3,8 +3,9 @@
 import { Server, ServerResponse } from 'node:http';
 import { basename, join } from 'node:path';
 import type { Store } from '@olympus/memory-core';
+import { logFaults } from './engine-log-faults.ts';
 
-const [, , dataDir, mode = '', stopFault] = process.argv;
+const [, , dataDir, mode = '', ...argumentsForMode] = process.argv;
 if (!dataDir || !mode) throw new Error('Missing fixture arguments');
 
 class FixtureFault extends Error {
@@ -19,6 +20,11 @@ class FixtureFault extends Error {
 
 function fail(): never {
   console.log(`fixture fault reached: ${mode}`);
+  const kind = argumentsForMode[0];
+  if (kind) {
+    if (!(kind in logFaults)) throw new Error(`Unknown fault fixture ${kind}`);
+    throw logFaults[kind as keyof typeof logFaults]();
+  }
   throw new FixtureFault(mode);
 }
 
@@ -27,7 +33,7 @@ let stopping = false;
 function record(step: string) {
   if (!stopping) return;
   observed.push(step);
-  if (step === stopFault) throw new FixtureFault(step);
+  if (argumentsForMode.includes(step)) throw new FixtureFault(step);
 }
 
 // Fault the outer I/O calls. Load the engine only after substituting the filesystem port.
@@ -52,6 +58,10 @@ const {
   extractSessionCookie,
 } = await import('./engine-test-helpers.ts');
 const { endpoint, turn } = await import('./engine-wall-fixture.ts');
+
+if (mode === 'real engine throw') {
+  await writeFile(join(dataDir, 'policy.json'), '');
+}
 
 let limitName = 'DB_BUSY_TIMEOUT_MS' as keyof typeof DEFAULT_LIMITS;
 let limitValue = DEFAULT_LIMITS[limitName] + 1;
@@ -136,7 +146,7 @@ const engine = await startEngineDaemon({
     },
   },
 }).catch((error: unknown) => {
-  if (mode !== 'startup') throw error;
+  if (mode !== 'startup' && mode !== 'real engine throw') throw error;
   return undefined;
 });
 

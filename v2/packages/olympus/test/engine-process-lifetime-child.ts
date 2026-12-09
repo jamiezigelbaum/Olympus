@@ -79,7 +79,7 @@ export async function runEngineLifetimeFixture(holdDataFolder: HoldDataFolder) {
           return {
             ...store,
             close() {
-              step('store close');
+              step('store.close');
               return store.close();
             },
           };
@@ -94,12 +94,12 @@ export async function runEngineLifetimeFixture(holdDataFolder: HoldDataFolder) {
                 await queue.start();
                 if (mode === 'shutdown') {
                   await queueStarted.promise;
-                  step('queue startup');
+                  step('queue.start');
                 }
               },
               async stop() {
                 await queue.stop();
-                step('queue stop');
+                step('queue.stop');
               },
             };
           },
@@ -140,10 +140,25 @@ export async function runEngineLifetimeFixture(holdDataFolder: HoldDataFolder) {
       report({ event: 'armed' });
       await stop;
 
-      const closeIdleConnections = Server.prototype.closeIdleConnections;
+      const { close, closeIdleConnections, closeAllConnections } = Server.prototype;
+      let closingServer = false;
+      Server.prototype.close = function (...args) {
+        closingServer = true;
+        try {
+          const result = close.apply(this, args);
+          step('server.close');
+          return result;
+        } finally {
+          closingServer = false;
+        }
+      };
       Server.prototype.closeIdleConnections = function () {
         closeIdleConnections.call(this);
-        step('HTTP close');
+        if (!closingServer) step('closeIdleConnections');
+      };
+      Server.prototype.closeAllConnections = function () {
+        closeAllConnections.call(this);
+        step('closeAllConnections');
       };
       const resume = once(process, 'message');
       const stopping = daemon.stop().then(
@@ -160,7 +175,9 @@ export async function runEngineLifetimeFixture(holdDataFolder: HoldDataFolder) {
       queueStarted.resolve();
       request.resolve();
       const errors = await stopping;
+      Server.prototype.close = close;
       Server.prototype.closeIdleConnections = closeIdleConnections;
+      Server.prototype.closeAllConnections = closeAllConnections;
       const exit = once(process, 'message');
       report({ event: 'stopped', observed, errors });
       await exit;
