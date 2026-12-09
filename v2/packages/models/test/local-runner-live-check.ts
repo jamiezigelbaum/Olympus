@@ -89,7 +89,13 @@ async function main(): Promise<void> {
         throw new Error(`Expected embed-stdio handle, got ${handle.kind}`);
       }
       return handle.embed({
-        items: [{ id: 'text-1', text: 'The harbor lighthouse blinks twice before dawn.' }],
+        items: [
+          {
+            id: 'text-1',
+            task: 'document',
+            text: 'The harbor lighthouse blinks twice before dawn.',
+          },
+        ],
       });
     });
     const textMs = Math.round(performance.now() - t0);
@@ -100,7 +106,7 @@ async function main(): Promise<void> {
         throw new Error(`Expected embed-stdio handle, got ${handle.kind}`);
       }
       return handle.embed({
-        items: [{ id: 'photo-1', text: '', image_path: photoPath }],
+        items: [{ id: 'photo-1', task: 'document', text: '', image_path: photoPath }],
       });
     });
     const photoMs = Math.round(performance.now() - t1);

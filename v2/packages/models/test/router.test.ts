@@ -411,7 +411,7 @@ describe('ModelRouter', () => {
     });
     let caught: unknown;
     try {
-      await router.run('embed', { items: [{ id: 'c1', text: 'hello' }] });
+      await router.run('embed', { items: [{ id: 'c1', task: 'document', text: 'hello' }] });
     } catch (err) {
       caught = err;
     }
