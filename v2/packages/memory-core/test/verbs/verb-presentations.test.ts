@@ -104,7 +104,7 @@ for (const verb of ['list', 'search'] as const) {
           source: archive.account.source,
           display_name: 'Sam Reed',
           name_source: 'contact',
-          link_reason: 'synthetic fixture',
+          link_reason: 'self',
         });
         const fixtures = [
           { item: { is_from_me: true }, label: 'You' },

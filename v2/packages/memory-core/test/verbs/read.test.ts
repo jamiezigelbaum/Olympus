@@ -131,7 +131,7 @@ describe('Read spans and message formatting (real Store)', () => {
           value_norm: '+15550101',
           display_name: 'Bob Rivera',
           name_source: 'contact',
-          link_reason: 'test',
+          link_reason: 'self',
           source: 'syn-src',
         });
 

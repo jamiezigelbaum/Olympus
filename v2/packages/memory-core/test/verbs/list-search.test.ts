@@ -218,7 +218,7 @@ describe('List and search must-holds (real Store)', () => {
           value_norm: '@elena_v',
           display_name: 'Elena Vance',
           name_source: 'contact',
-          link_reason: 'test',
+          link_reason: 'self',
           source: 'syn-src',
         });
         const marcus = await store.upsertPerson({
@@ -231,7 +231,7 @@ describe('List and search must-holds (real Store)', () => {
           value_norm: '@marcus_c',
           display_name: 'Marcus Cole',
           name_source: 'contact',
-          link_reason: 'test',
+          link_reason: 'self',
           source: 'syn-src',
         });
 

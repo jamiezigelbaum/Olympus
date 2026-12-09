@@ -40,7 +40,7 @@ runVerbsConformance(async (dir) => {
     value_norm: '@alice_v',
     display_name: 'Alice Vance',
     name_source: 'contact',
-    link_reason: 'test',
+    link_reason: 'self',
     source: sourceId,
   });
 

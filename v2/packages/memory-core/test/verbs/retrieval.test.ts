@@ -109,7 +109,7 @@ describe('Retrieval, resolution, and freshness (real Store)', () => {
           value_norm: 'clara@example.com',
           display_name: 'Clara Novak',
           name_source: 'contact',
-          link_reason: 'test',
+          link_reason: 'self',
           source: 'syn-on-ask',
         });
         const claraFolder = await store.upsertFolder({

@@ -1,12 +1,17 @@
 import { afterAll, beforeAll, describe, expect, makeTempDir, test } from '../../../../testkit.ts';
-import { createPrivateReadScope, type Account, type Conversation } from '../../src/types.ts';
+import {
+  LEVEL_PRIVATE,
+  createPrivateReadScope,
+  type Account,
+  type Conversation,
+} from '../../src/types.ts';
 import { createVerbs } from '../../src/verbs/index.ts';
-import { createFakeModelRouter, openTestStore, settlePrivate } from './helpers.ts';
+import { createFakeModelRouter, openTestStore } from './helpers.ts';
 import { observeStore } from './observed-store.ts';
 
 describe('50,000-item synthetic archive', () => {
   const archiveSize = 50_000;
-  const seedBatchSize = 1_000;
+  const seedBatchSize = 100;
   const query = 'basalt';
   let temp: Awaited<ReturnType<typeof makeTempDir>> | undefined;
   let fixture: Awaited<ReturnType<typeof openTestStore>> | undefined;
@@ -28,6 +33,13 @@ describe('50,000-item synthetic archive', () => {
       kind: 'group',
       title: 'Field observations',
     });
+    await store.upsertOwnerRule({
+      target_kind: 'conversation',
+      target_id: conversation.id,
+      rule_kind: 'tier',
+      tier: LEVEL_PRIVATE,
+      source_origin: 'dashboard',
+    });
   });
 
   // Seed in separate hooks so fixture writes do not consume the verb test's timeout.
@@ -37,7 +49,7 @@ describe('50,000-item synthetic archive', () => {
       for (let index = start; index < Math.min(start + seedBatchSize, archiveSize); index += 1) {
         const text = `Field note ${index}: ${index % 10 === 0 ? query : 'granite'}.`;
         const hash = `field-note-${index}`;
-        const { item_id } = await store.upsertItem({
+        await store.upsertItem({
           source: account.source,
           account_id: account.id,
           conversation_id: conversation.id,
@@ -59,7 +71,6 @@ describe('50,000-item synthetic archive', () => {
             },
           ],
         });
-        await settlePrivate(store, item_id, hash);
       }
     });
   }
