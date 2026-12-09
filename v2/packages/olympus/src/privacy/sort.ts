@@ -21,7 +21,7 @@ const CHARS_PER_TOKEN = 4; // number-ok: conservative 4 chars/token estimate for
 
 function maxSingleCallChars(spec: ModelSpec | null, limits: Limits): number | null {
   const caps: number[] = [];
-  if (spec?.context_window !== undefined && spec.context_window > 0) {
+  if (spec?.context_window && spec.context_window > 0) {
     const reserve = limits.ANSWER_CONTEXT_RESERVE_TOKENS;
     const tokens =
       spec.context_window > reserve
@@ -69,10 +69,10 @@ export const createSortStage: CreateSortStage = (deps) => ({
     const spec = deps.models.getActiveModel('sort');
     if (options?.signal?.aborted) throw cancelled(spec);
 
-    const rawPolicy = options?.policy_prompt ?? (await deps.getPolicyPrompt());
-    const policyPrompt = buildSortPolicyPrompt(rawPolicy);
+    const policyPrompt = buildSortPolicyPrompt(
+      options?.policy_prompt ?? (await deps.getPolicyPrompt()),
+    );
     const maxChars = maxSingleCallChars(spec, deps.limits);
-
     const verdicts: SortStageVerdict[] = [];
     const undecided: SortStageUndecided[] = [];
 
