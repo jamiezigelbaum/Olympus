@@ -2,9 +2,15 @@
 // api-types updates, and SurfaceClient approval-check conformance.
 // Runs green under both `bun test` and `node --test`.
 
+import { readFileSync } from 'node:fs';
 import type {
   ApprovalPromptRef,
   DisambiguationCandidate,
+  IngestEnvelope as CoreIngestEnvelope,
+  IngestHandler as CoreIngestHandler,
+  IngestItemError as CoreIngestItemError,
+  IngestResponse as CoreIngestResponse,
+  NormalizedBatch,
   ReadInput,
   SurfaceApprovalCheck,
   SurfaceClient,
@@ -13,6 +19,7 @@ import type {
   TurnFacts,
 } from '@olympus/memory-core';
 import { runSurfaceClientConformance } from '@olympus/memory-core/conformance/surface-client';
+import ts from 'typescript';
 import { describe, expect, test } from '../../../testkit.ts';
 import {
   runGateManageNameConformance,
@@ -25,7 +32,10 @@ import {
   type GateCaller,
   type GateEngineDeps,
   type GateModule,
+  type IngestEnvelope as ContractsIngestEnvelope,
   type IngestHandler,
+  type IngestItemError as ContractsIngestItemError,
+  type IngestResponse as ContractsIngestResponse,
   type ManageExecution,
   type ManageExecutor,
   type PolicyReader,
@@ -40,6 +50,11 @@ import {
   type ApprovalCheckResponse,
   type ApprovalKind,
   type EngineReadResult,
+  type IngestEnvelope as WireIngestEnvelope,
+  type IngestHandler as WireIngestHandler,
+  type IngestItemError as WireIngestItemError,
+  type IngestRequest,
+  type IngestResponse as WireIngestResponse,
   type ManageOperation,
   type ManagePeopleOp,
   type ManagePrivacyOp,
@@ -226,6 +241,64 @@ describe('Amendment 11: olympus engine meeting places and api-types', () => {
     expect(setupRes.candidates).toHaveLength(1);
     expect(privacyRes.candidates).toHaveLength(1);
     expect(peopleRes.candidates).toHaveLength(1);
+  });
+
+  test('Amendment 21 (1/2): ingest shapes live in memory-core, re-exported identically, and api-types declares only IngestRequest', () => {
+    type ExactSame<A, B> =
+      (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+
+    const sameHandlerContracts: ExactSame<CoreIngestHandler, IngestHandler> = true;
+    const sameHandlerWire: ExactSame<CoreIngestHandler, WireIngestHandler> = true;
+    const sameEnvelopeContracts: ExactSame<CoreIngestEnvelope, ContractsIngestEnvelope> = true;
+    const sameEnvelopeWire: ExactSame<CoreIngestEnvelope, WireIngestEnvelope> = true;
+    const sameItemErrorContracts: ExactSame<CoreIngestItemError, ContractsIngestItemError> = true;
+    const sameItemErrorWire: ExactSame<CoreIngestItemError, WireIngestItemError> = true;
+    const sameResponseContracts: ExactSame<CoreIngestResponse, ContractsIngestResponse> = true;
+    const sameResponseWire: ExactSame<CoreIngestResponse, WireIngestResponse> = true;
+
+    type IngestRequestExtendsEnvelope = IngestRequest extends CoreIngestEnvelope ? true : never;
+    type IngestRequestKeys = ExactSame<
+      keyof IngestRequest,
+      'account_id' | 'source' | 'part' | 'batch'
+    >;
+    type IngestRequestBatchField = ExactSame<IngestRequest['batch'], NormalizedBatch>;
+    const reqExtendsEnvelope: IngestRequestExtendsEnvelope = true;
+    const reqKeysOk: IngestRequestKeys = true;
+    const reqBatchOk: IngestRequestBatchField = true;
+
+    expect(
+      [
+        sameHandlerContracts,
+        sameHandlerWire,
+        sameEnvelopeContracts,
+        sameEnvelopeWire,
+        sameItemErrorContracts,
+        sameItemErrorWire,
+        sameResponseContracts,
+        sameResponseWire,
+        reqExtendsEnvelope,
+        reqKeysOk,
+        reqBatchOk,
+      ].every(Boolean),
+    ).toBe(true);
+
+    const collectDeclaredIngestTypes = (relPath: string): readonly string[] => {
+      const source = readFileSync(new URL(relPath, import.meta.url), 'utf8');
+      const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true);
+      const declared: string[] = [];
+      for (const stmt of sf.statements) {
+        if (
+          (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) &&
+          stmt.name.text.startsWith('Ingest')
+        ) {
+          declared.push(stmt.name.text);
+        }
+      }
+      return declared;
+    };
+
+    expect(collectDeclaredIngestTypes('../src/engine/api-types.ts')).toEqual(['IngestRequest']);
+    expect(collectDeclaredIngestTypes('../src/contracts.ts')).toEqual([]);
   });
 });
 
