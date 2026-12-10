@@ -9,8 +9,10 @@ async function disconnect(revocation: Revocation) {
       const account = await f.seed();
       const accessKey = `${account.id}.oauth.access_token`;
       const refreshKey = `${account.id}.oauth.refresh_token`;
+      const clientKey = `${account.id}.oauth.client_secret`;
       await f.credentials.store.set(accessKey, 'held-access');
       await f.credentials.store.set(refreshKey, 'held-refresh');
+      await f.credentials.store.set(clientKey, 'held-client-secret');
       const reply = settled(
         await f.gate.manage(owner, {
           action: 'setup',
@@ -26,12 +28,16 @@ async function disconnect(revocation: Revocation) {
       );
       if (revocation === 'confirmed') {
         assert.match(reply.summary, /revoked|withdrawn|confirm(?:ed|s)/i);
+        assert.doesNotMatch(reply.summary, /unconfirmed|not confirmed|could not confirm/i);
       } else {
         assert.match(reply.summary, /\b(?:here|local(?:ly)?)\b/i);
         assert.match(reply.summary, /(?:unconfirmed|not confirmed|could not confirm)/i);
         assert.match(reply.summary, /remove .*access.*settings/i);
       }
-      await f.assertNoLeak(['held-access', 'held-refresh', 'synthetic revocation rejected'], reply);
+      await f.assertNoLeak(
+        ['held-access', 'held-refresh', 'held-client-secret', 'synthetic revocation rejected'],
+        reply,
+      );
     },
     { revocation },
   );

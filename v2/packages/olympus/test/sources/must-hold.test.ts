@@ -129,54 +129,47 @@ test('must-hold: OAuth connect confines sign-in to declared hosts and credential
   });
 });
 
-test('must-hold: first pairing stays disconnected, reuses its account and stores only the session', async () => {
+test('must-hold: first pairing reuses its pending id and stores an account only on commit', async () => {
   await withSources(
     async (f) => {
       const operation = connect(sessionSource);
       const started = f.nowMs();
       const initial = await f.tap(operation);
       expect(step(initial.reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
-      const accounts = await f.store.listAccounts({ source: sessionSource });
-      expect(accounts).toHaveLength(1);
-      const [unpaired] = accounts;
-      assert.ok(unpaired);
-      expect(unpaired.status).not.toBe('active');
-      const sync = settled(
-        await f.gate.manage(owner, {
-          action: 'setup',
-          op: 'sync_now',
-          account_id: unpaired.id,
-        }),
-      );
-      expect(sync.summary).toMatch(/disconnected|not connected|sign-in|reconnect/i);
-      expect(f.queueCalls).toEqual([]);
+      expect(await f.store.listAccounts({ source: sessionSource })).toEqual([]);
+      const pendingId = f.pairingAccountIds.at(0);
+      assert.ok(pendingId, 'the connector must receive an account id');
       expect(await f.credentials.store.listKeys()).toEqual([]);
-      expect(f.credentials.writes).toEqual([]);
 
       f.setNow(started + limits.APPROVAL_EXPIRY_MS);
+      const key = `${pendingId}.session.session`;
+      await f.credentials.store.set(key, 'abandoned-attempt-session');
       const reply = await f.tap(operation);
       expect(step(reply.reply)).toEqual({ kind: 'show_code', form: 'qr', code: pairing });
       expect(JSON.stringify(settled(reply.reply).detail ?? {})).not.toContain(pairing);
       expect(f.sessionCalls).toEqual(['begin', 'begin']);
-      expect((await f.store.listAccounts()).map(({ id }) => id)).toEqual([unpaired.id]);
-      expect(f.credentials.writes).toEqual([]);
+      expect(f.pairingAccountIds).toEqual([pendingId, pendingId]);
+      expect(await f.store.listAccounts({ source: sessionSource })).toEqual([]);
+      expect(await f.credentials.store.listKeys()).toEqual([]);
 
-      await f.plantHandover(unpaired.id);
-      const finished = await f.gate.manage(owner, connect(sessionSource, unpaired.id));
+      await f.plantHandover(pendingId);
+      const finished = await f.gate.manage(owner, connect(sessionSource, pendingId));
       expect(step(finished)).toEqual({ kind: 'done' });
       expect(f.sessionCalls).toContain('complete');
       expect(f.sessionCalls).toContain('validate');
-      const key = `${unpaired.id}.session.session`;
-      expect(f.credentials.writes).toEqual([key]);
+      const accounts = await f.store.listAccounts({ source: sessionSource });
+      expect(
+        accounts.map(({ id, status, external_account_id }) => ({
+          id,
+          status,
+          external_account_id,
+        })),
+      ).toEqual([{ id: pendingId, status: 'active', external_account_id: 'paired-account' }]);
+      expect(await f.credentials.store.listKeys()).toEqual([key]);
       expect((await f.credentials.store.get(key))?.secret).toBe(f.session);
       await f.assertNoLeak([f.session], initial.reply, reply.reply, finished);
     },
-    {
-      runPair: true,
-      async freshness() {
-        assert.fail('Unpaired account was sent to the queue for syncing');
-      },
-    },
+    { runPair: true },
   );
 });
 

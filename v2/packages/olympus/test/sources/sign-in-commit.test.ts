@@ -88,6 +88,7 @@ async function prepare(f: Fixture, flow: Flow) {
   const operation = connect(source, id);
   const refusal = await f.callback('unissued-state');
   const before = await snapshot(f);
+  if (!flow.reconnect) assert.deepEqual(before.accounts, []);
   return { source, id, operation, refusal, before };
 }
 
@@ -138,8 +139,7 @@ async function runSignIn(
       }
     }
     if (next?.kind === 'show_code') {
-      const accounts = await f.store.listAccounts({ source: setup.source });
-      targetId ??= accounts.at(0)?.id;
+      targetId ??= f.pairingAccountIds.at(-1);
       if (!targetId) return { targetId, offer, completed, refused, address, browser, error };
       await f.plantHandover(targetId);
       mark('finish');
@@ -152,6 +152,7 @@ async function runSignIn(
     error = caught;
     refused = typedRefusal(caught);
   }
+  if (setup.source === sessionSource) targetId ??= f.pairingAccountIds.at(0);
   return { targetId, offer, completed, refused, address, browser, error };
 }
 
@@ -222,7 +223,13 @@ async function learn(flow: Flow) {
       },
     },
   );
-  return { calls, expected };
+  const firstCommit = calls.findIndex((call) => {
+    if (call.phase !== 'finish' || !call.write) return false;
+    // A first pairing can stage session keys before the commit inserts its account.
+    if (flow.kind === 'pairing' && !flow.reconnect) return call.name === 'account.upsertAccount';
+    return true;
+  });
+  return { calls, expected, firstCommit };
 }
 
 async function raceWith(
@@ -289,7 +296,7 @@ async function replay(
   const subsequent: Call[] = [];
   const observed: Call[] = [];
   const target = clean.calls[index]!;
-  const committed = expectedPrefix.some((call) => call.phase === 'finish' && call.write);
+  const committed = clean.firstCommit >= 0 && index >= clean.firstCommit;
   let phase: Phase | undefined;
   let hit = false;
   await withSources(
@@ -403,6 +410,14 @@ async function matrix(faults: readonly Fault[]) {
   for (const flow of flows) {
     const name = `${flow.kind} ${flow.reconnect ? 'reconnect' : 'first connect'}`;
     const clean = await learn(flow);
+    if (flow.kind === 'pairing' && !flow.reconnect) {
+      const firstAccountWrite = clean.calls.findIndex(({ name, write }) => {
+        return write && name.startsWith('account.');
+      });
+      if (firstAccountWrite < 0 || firstAccountWrite !== clean.firstCommit) {
+        failures.push(`${name}: first account write must be the commit's account insert`);
+      }
+    }
     const serial = new Map<Race, { rivalOnly: unknown; finishFirst: unknown }>();
     for (const fault of faults) {
       if (fault !== 'replace' && fault !== 'disconnect') continue;
@@ -427,14 +442,26 @@ async function matrix(faults: readonly Fault[]) {
   assert.deepEqual(failures, []);
 }
 
-test('must-hold: every sign-in door failure restores the pre-begin state', async () => {
-  await matrix(['throw', 'stall']);
-});
+test(
+  'must-hold: every sign-in door failure restores the pre-begin state',
+  async () => {
+    await matrix(['throw', 'stall']);
+  },
+  limits.OPENCLAW_APPROVAL_CARD_WAIT_MS,
+);
 
-test('must-hold: sign-in tests expiry after its last read and before its first commit write', async () => {
-  await matrix(['expire']);
-});
+test(
+  'must-hold: sign-in tests expiry after its last read and before its first commit write',
+  async () => {
+    await matrix(['expire']);
+  },
+  limits.OPENCLAW_APPROVAL_CARD_WAIT_MS,
+);
 
-test('must-hold: a newer begin or disconnect cannot interleave with a sign-in commit', async () => {
-  await matrix(['replace', 'disconnect']);
-});
+test(
+  'must-hold: a newer begin or disconnect cannot interleave with a sign-in commit',
+  async () => {
+    await matrix(['replace', 'disconnect']);
+  },
+  limits.OPENCLAW_APPROVAL_CARD_WAIT_MS,
+);

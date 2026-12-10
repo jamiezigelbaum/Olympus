@@ -65,7 +65,12 @@ async function preparePairing(fixture: Fixture, reconnect: boolean) {
 async function prepareFirstPairing(fixture: Fixture) {
   return async () => {
     const { reply } = await fixture.tap(connect(sessionSource));
-    return step(reply)?.kind === 'show_code';
+    assert.equal(step(reply)?.kind, 'show_code');
+    const pendingId = fixture.pairingAccountIds.at(-1);
+    assert.ok(pendingId);
+    await fixture.plantHandover(pendingId);
+    const finished = await fixture.gate.manage(owner, connect(sessionSource, pendingId));
+    return step(finished)?.kind === 'done';
   };
 }
 
@@ -95,6 +100,7 @@ test('must-hold: every failed connect and reconnect write preserves accounts and
         await withSources(async (fixture) => {
           const run = await prepare(fixture, reconnect);
           const before = await snapshot(fixture);
+          if (prepare === prepareFirstPairing) assert.deepEqual(before.accounts, []);
           const fault = new Error('injected write fault');
           const observed: string[] = [];
           let hit = false;

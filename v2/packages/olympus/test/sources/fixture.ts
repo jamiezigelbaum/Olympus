@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { format } from 'node:util';
 import type {
   Connector,
+  ConnectorContext,
   CredentialMetadata,
   CredentialStore,
   CustomSessionAuth,
@@ -313,6 +314,7 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
     http: { signed: [origin] },
   });
   const sessionCalls: string[] = [];
+  const pairingAccountIds: string[] = [];
   const helperOutput: string[] = [];
   const helperProgram = join(dataDir, helperPath);
   await writeFile(
@@ -336,6 +338,7 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
   const unlinkFailure = 'synthetic unlink provider text';
   const custom: CustomSessionAuth = {
     async begin(ctx) {
+      pairingAccountIds.push(ctx.accountId);
       await visit?.({ name: 'connector.begin', write: false });
       sessionCalls.push('begin');
       if (options.runPair) {
@@ -352,6 +355,7 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
     async complete(ctx) {
       await visit?.({ name: 'connector.complete', write: false });
       sessionCalls.push('complete');
+      await visit?.({ name: 'helper.read', write: false });
       const status = await ctx.local?.read(join(handover, handoverFile));
       if (status?.outcome !== 'ok' || !new TextDecoder().decode(status.bytes).includes('paired')) {
         return { status: 'needs_owner' };
@@ -476,6 +480,35 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
           },
         },
         createExecutors(parts) {
+          function recordSession(ctx: ConnectorContext) {
+            if (!visit || !isCustomSessionContext(ctx)) return ctx;
+            const sessionStore = recordDoors(ctx.sessionStore, 'session', [], visit);
+            return { ...ctx, sessionStore };
+          }
+          const queue: Queue = visit
+            ? {
+                ...parts.queue,
+                async withConnector(accountId, fn) {
+                  await visit({ name: 'queue.withConnector', write: false });
+                  return parts.queue.withConnector(accountId, async (connector, ctx) => {
+                    await visit({ name: 'queue.connectorContext', write: false });
+                    return fn(connector, recordSession(ctx));
+                  });
+                },
+                async withPendingConnector(source, part, accountId, fn) {
+                  await visit({ name: 'queue.withPendingConnector', write: false });
+                  return parts.queue.withPendingConnector(
+                    source,
+                    part,
+                    accountId,
+                    async (connector, ctx) => {
+                      await visit({ name: 'queue.pendingConnectorContext', write: false });
+                      return fn(connector, recordSession(ctx));
+                    },
+                  );
+                },
+              }
+            : parts.queue;
           const { executor, signInDoor } = createSourceOperations({
             ...parts,
             connectors,
@@ -483,20 +516,7 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
               ? recordDoors(parts.store, 'account', ['upsertAccount', 'updateAccountHealth'], visit)
               : parts.store,
             credentialStore: parts.credentials,
-            queue: visit
-              ? {
-                  ...parts.queue,
-                  async withConnector(accountId, fn) {
-                    await visit({ name: 'queue.withConnector', write: false });
-                    return parts.queue.withConnector(accountId, async (connector, ctx) => {
-                      await visit({ name: 'queue.connectorContext', write: false });
-                      if (!isCustomSessionContext(ctx)) return fn(connector, ctx);
-                      const sessionStore = recordDoors(ctx.sessionStore, 'session', [], visit);
-                      return fn(connector, { ...ctx, sessionStore });
-                    });
-                  },
-                }
-              : parts.queue,
+            queue,
             signInCallbackPath: ENGINE_V1_ROUTES.signInCallback,
             ...{ signInOpenPath: ENGINE_V1_ROUTES.signInOpen },
           });
@@ -542,6 +562,7 @@ async function startFixture(dataDir: string, options: FixtureOptions) {
       undeclaredRequests,
       oauth,
       sessionCalls,
+      pairingAccountIds,
       helperOutput,
       unlinkFailure,
       tokenEntered,
