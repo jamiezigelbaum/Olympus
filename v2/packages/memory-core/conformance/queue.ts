@@ -28,6 +28,7 @@ import {
   type ReadScope,
 } from '../src/types.ts';
 import { QUEUE_CONTRACT_METHODS, assertNoSideDoors } from './no-side-doors.ts';
+import { registerQueuePendingConnectorConformance } from './queue-pending-connector.ts';
 import { registerQueueSpendConformance } from './queue-spend.ts';
 import { registerQueueStageConformance } from './queue-stages.ts';
 import { registerQueueWithConnectorConformance } from './queue-with-connector.ts';
@@ -771,6 +772,12 @@ export function runQueueConformance(makeQueue: QueueConformanceFactory, label = 
       sleepMs,
     });
     registerQueueSpendConformance({ makeQueue, buildDeps, makeElevatedScope, makeOnAskDescriptor });
+    registerQueuePendingConnectorConformance({
+      makeQueue,
+      buildDeps,
+      makeElevatedScope,
+      makeOnAskDescriptor,
+    });
     registerQueueWithConnectorConformance({ makeQueue, buildDeps, makeElevatedScope, sleepMs });
   });
 }
