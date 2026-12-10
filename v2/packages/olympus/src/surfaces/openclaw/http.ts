@@ -1,21 +1,26 @@
-// Shared loopback-only HTTP client for Olympus /v1 (Plan 11.8, R27).
+// OpenClaw-specific refusal strings, limit bootstrap, and transport option resolution (Plan 11.8, R27).
 import type { LimitName, Limits, ResolvedLimitEntry } from '@olympus/memory-core';
-import {
-  ENGINE_V1_ROUTES,
-  type ApiErrorCode,
-  type StatusResponse,
-} from '../../engine/api-types.ts';
+import type { ApiErrorCode } from '../../engine/api-types.ts';
 import { ENV_PORT } from '../../install-defaults.ts';
 import {
   EngineApiError,
-  EngineUnavailableError as BaseEngineUnavailableError,
+  EngineUnavailableError,
   assertLoopbackBaseUrl,
   assertNotReservedPort,
   resolveLoopbackBaseUrl,
+  transportJson,
+  type TransportCallOptions,
 } from '../http-client.ts';
 import type { OpenClawTransportOptions } from './types.ts';
 
-export { EngineApiError, assertLoopbackBaseUrl, resolveLoopbackBaseUrl };
+export {
+  EngineApiError,
+  EngineUnavailableError,
+  assertLoopbackBaseUrl,
+  resolveLoopbackBaseUrl,
+  transportJson,
+  type TransportCallOptions,
+};
 
 const DIGITS_ONLY_RE = /^[0-9]+$/;
 
@@ -92,12 +97,6 @@ export function formatDecisionFailureNotice(failure: FailedApprovalDecision): st
   );
 }
 
-export class EngineUnavailableError extends BaseEngineUnavailableError {
-  constructor(message = ENGINE_UNAVAILABLE_MESSAGE) {
-    super(undefined, message);
-  }
-}
-
 /** Builds a frozen Limits object from StatusResponse.limits without touching DEFAULT_LIMITS. */
 export function limitsFromStatusEntries(entries: readonly ResolvedLimitEntry[]): Limits {
   if (!Array.isArray(entries) || entries.length === 0) {
@@ -121,131 +120,6 @@ export function limitsFromStatusEntries(entries: readonly ResolvedLimitEntry[]):
     }
   }
   return Object.freeze(record) as Limits;
-}
-
-function refusalKindFromStatus(status: number): ApiErrorCode {
-  switch (status) {
-    case 400:
-      return 'bad_request';
-    case 401:
-      return 'unauthorized';
-    case 403:
-      return 'forbidden';
-    case 404:
-      return 'not_found';
-    case 429:
-      return 'rate_limited';
-    case 503:
-      return 'engine_unavailable';
-    default:
-      return 'internal_error';
-  }
-}
-
-function extractKnownErrorCode(parsed: unknown): ApiErrorCode | undefined {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-  const rec = parsed as Record<string, unknown>;
-  if (rec.ok !== false) return undefined;
-  const err = rec.error;
-  if (!err || typeof err !== 'object' || Array.isArray(err)) return undefined;
-  const code = (err as Record<string, unknown>).code;
-  if (typeof code === 'string' && Object.hasOwn(REFUSAL_MESSAGES, code)) {
-    return code as ApiErrorCode;
-  }
-  return undefined;
-}
-
-function refusalError(status: number, parsed: unknown): EngineUnavailableError | EngineApiError {
-  const code = extractKnownErrorCode(parsed) ?? refusalKindFromStatus(status);
-  if (code === 'engine_unavailable') return new EngineUnavailableError();
-  return new EngineApiError({
-    code,
-    status,
-    message: REFUSAL_MESSAGES[code],
-  });
-}
-
-export interface TransportCallOptions {
-  readonly baseUrl: string;
-  readonly fetchFn: typeof fetch;
-  readonly bearerToken?: string | (() => string | undefined);
-  readonly timeoutMs?: number;
-}
-
-export async function transportJson<T>(
-  call: TransportCallOptions,
-  method: 'GET' | 'POST',
-  path: string,
-  body?: unknown,
-  signal?: AbortSignal,
-): Promise<T> {
-  const safeBase = assertLoopbackBaseUrl(call.baseUrl);
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  const rawToken = typeof call.bearerToken === 'function' ? call.bearerToken() : call.bearerToken;
-  const bearer = rawToken?.trim();
-  if (bearer) headers.Authorization = `Bearer ${bearer}`;
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-
-  const signals: AbortSignal[] = [];
-  if (signal) signals.push(signal);
-  if (call.timeoutMs && call.timeoutMs > 0) {
-    signals.push(AbortSignal.timeout(call.timeoutMs));
-  }
-  const combined =
-    signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
-
-  let response: Response;
-  try {
-    response = await call.fetchFn(`${safeBase}${path}`, {
-      method,
-      headers,
-      redirect: 'manual',
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      ...(combined ? { signal: combined } : {}),
-    });
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    throw new EngineUnavailableError();
-  }
-
-  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-    const status = response.status >= 300 && response.status < 400 ? response.status : 0;
-    throw new EngineApiError({
-      code: 'forbidden',
-      status,
-      message: 'Olympus engine client refuses HTTP redirects.',
-    });
-  }
-
-  let rawText: string;
-  try {
-    rawText = await response.text();
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    if (!response.ok) throw refusalError(response.status, undefined);
-    throw new EngineUnavailableError();
-  }
-
-  let parsed: unknown;
-  if (rawText.length > 0) {
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      parsed = undefined;
-    }
-  }
-
-  if (!response.ok) {
-    throw refusalError(response.status, parsed);
-  }
-  if (rawText.length > 0 && parsed === undefined) {
-    throw new EngineApiError({
-      code: 'internal_error',
-      status: response.status,
-      message: REFUSAL_MESSAGES.internal_error,
-    });
-  }
-  return parsed as T;
 }
 
 export interface ResolvedInstallEndpoint {
@@ -293,22 +167,4 @@ export function resolveTransportOptions(
     ...(bearerToken !== undefined ? { bearerToken } : {}),
     ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
   };
-}
-
-/** Fetches GET /v1/status over the loopback-only HTTP client (used to bootstrap Limits). */
-export function fetchEngineStatus(
-  options: OpenClawTransportOptions = {},
-  signal?: AbortSignal,
-): Promise<StatusResponse> {
-  return transportJson<StatusResponse>(
-    {
-      baseUrl: resolveLoopbackBaseUrl(options.baseUrl),
-      fetchFn: options.fetchImpl ?? globalThis.fetch,
-      bearerToken: options.bearerToken,
-    },
-    'GET',
-    ENGINE_V1_ROUTES.status,
-    undefined,
-    signal,
-  );
 }

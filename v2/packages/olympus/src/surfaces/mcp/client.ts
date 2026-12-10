@@ -14,8 +14,6 @@ import type {
 } from '@olympus/memory-core';
 import {
   ENGINE_V1_ROUTES,
-  type ApiErrorCode,
-  type ApiErrorResponse,
   type DecideApprovalRequest,
   type DecideApprovalResponse,
   type HealthResponse,
@@ -30,15 +28,16 @@ import {
   resolveInstall,
   surfaceTokenPath,
 } from '../../install-defaults.ts';
-
 import {
   ENGINE_DOWN_MESSAGE,
   EngineApiError,
   EngineUnavailableError,
   assertLoopbackBaseUrl,
+  sanitizeTurnFacts,
+  transportJson,
 } from '../http-client.ts';
 
-export { ENGINE_DOWN_MESSAGE, EngineApiError, EngineUnavailableError };
+export { ENGINE_DOWN_MESSAGE, EngineApiError, EngineUnavailableError, sanitizeTurnFacts };
 
 export interface EngineSurfaceClientOptions {
   readonly surfaceKind: SurfaceKind;
@@ -116,18 +115,6 @@ export function findLimitValue(entries: readonly ResolvedLimitEntry[], name: Lim
   return entry.value;
 }
 
-export function sanitizeTurnFacts(t: TurnFacts): TurnFacts {
-  return {
-    session_id: t.session_id,
-    ...(t.turn_id !== undefined ? { turn_id: t.turn_id } : {}),
-    session_kind: t.session_kind,
-    sender_is_owner: Boolean(t.sender_is_owner),
-    ...(t.scheduled_job !== undefined ? { scheduled_job: t.scheduled_job } : {}),
-    supports_direct_send: Boolean(t.supports_direct_send),
-    approval_channel: t.approval_channel,
-  };
-}
-
 function normalizeManageOp(op: SurfaceManageInput | ManageOperation): ManageOperation {
   const { params, call_id: _ignored, ...rest } = op as unknown as Record<string, unknown>;
   const extra = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
@@ -159,61 +146,12 @@ export function createEngineSurfaceClient(
         }`;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
-  async function sendJson<T>(
+  const sendJson = <T>(
     method: 'GET' | 'POST',
     path: string,
     body: unknown,
     token: string | null,
-  ): Promise<T> {
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    };
-
-    let res: Response;
-    try {
-      res = await fetchFn(`${baseUrl}${path}`, {
-        method,
-        headers,
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
-    } catch (err) {
-      throw new EngineUnavailableError(err);
-    }
-    if (res.status === 503) {
-      throw new EngineUnavailableError();
-    }
-
-    const raw = await res.text();
-    let parsed: unknown = null;
-    if (raw.trim().length > 0) {
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        throw new EngineApiError({
-          code: 'internal_error',
-          status: res.status,
-          message: res.ok ? 'Invalid JSON from engine' : `Engine HTTP ${res.status}`,
-        });
-      }
-    }
-
-    if (!res.ok) {
-      const apiErr = parsed as Partial<ApiErrorResponse> | null;
-      const err = apiErr?.ok === false ? apiErr.error : undefined;
-      if (err?.code === 'engine_unavailable') {
-        throw new EngineUnavailableError();
-      }
-      throw new EngineApiError({
-        code: err?.code ?? 'internal_error',
-        status: res.status,
-        message: err?.message ?? `Engine HTTP ${res.status}`,
-        detail: err?.detail,
-      });
-    }
-    return parsed as T;
-  }
+  ): Promise<T> => transportJson<T>({ baseUrl, fetchFn, bearerToken: token }, method, path, body);
 
   async function requestJson<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
     const token = options.token ?? (tokenPath !== null ? await readSurfaceToken(tokenPath) : null);

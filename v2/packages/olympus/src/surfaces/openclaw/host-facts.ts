@@ -4,6 +4,7 @@
 
 import { createHash } from 'node:crypto';
 import type { ScheduledJobContext, SessionKind, TurnFacts } from '@olympus/memory-core';
+import { sanitizeTurnFacts } from '../http-client.ts';
 import type {
   OpenClawCronJob,
   OpenClawCronService,
@@ -166,28 +167,7 @@ export function extractHookTurnFacts(ctx: PluginHookToolContext | undefined): Tu
   });
 }
 
-/** Strips any extra keys so wire requests carry strictly TurnFacts only (freeze review C.1). */
-export function sanitizeTurnFacts(turn: TurnFacts): TurnFacts {
-  const scheduledJob =
-    turn.scheduled_job === undefined
-      ? undefined
-      : turn.scheduled_job === null
-        ? null
-        : {
-            job_id: turn.scheduled_job.job_id,
-            instructions_hash: turn.scheduled_job.instructions_hash,
-          };
-
-  return {
-    session_id: turn.session_id,
-    ...(turn.turn_id !== undefined ? { turn_id: turn.turn_id } : {}),
-    session_kind: turn.session_kind,
-    sender_is_owner: Boolean(turn.sender_is_owner),
-    ...(scheduledJob !== undefined ? { scheduled_job: scheduledJob } : {}),
-    supports_direct_send: Boolean(turn.supports_direct_send),
-    approval_channel: turn.approval_channel,
-  };
-}
+export { sanitizeTurnFacts };
 
 /** Unidentified models count as private (R18; M4 wires verifySecureModelSlots for R21). */
 export function isPrivateModelAgent(

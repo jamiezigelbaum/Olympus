@@ -4,11 +4,11 @@
 import {
   ENGINE_V1_ROUTES,
   type ApiErrorCode,
-  type ApiErrorResponse,
   type SignInSecretRequest,
 } from '../../engine/api-types.ts';
 import { type InstallFacts, surfaceTokenPath } from '../../install-defaults.ts';
-import { EngineUnavailableError, readSurfaceToken, resolveSurfaceInstall } from '../mcp/client.ts';
+import { transportJson } from '../http-client.ts';
+import { readSurfaceToken, resolveSurfaceInstall } from '../mcp/client.ts';
 
 export interface CliSignInResult {
   readonly ok: true;
@@ -49,14 +49,6 @@ const SIGN_IN_ERROR_LINES: Readonly<Record<ApiErrorCode, string>> = {
   engine_unavailable: 'Sign-in registration failed: Olympus engine is unavailable.',
   internal_error: 'Sign-in registration failed: engine error.',
 };
-
-const DEFAULT_SIGN_IN_ERROR = 'Sign-in registration failed.';
-
-function fixedErrorLine(code: unknown): string {
-  return typeof code === 'string' && Object.hasOwn(SIGN_IN_ERROR_LINES, code)
-    ? SIGN_IN_ERROR_LINES[code as ApiErrorCode]
-    : DEFAULT_SIGN_IN_ERROR;
-}
 
 function readHiddenLine(
   stdin: TtyReadable,
@@ -133,29 +125,17 @@ export async function runCliSignIn(options: CliSignInOptions): Promise<CliSignIn
     client_id: clientId,
     ...(clientSecret ? { client_secret: clientSecret } : {}),
   };
-  const fetchFn = options.fetchImpl ?? fetch;
-  const url = `http://${install.host}:${install.port}${ENGINE_V1_ROUTES.signInSecret}`;
-  let response: Response;
-  try {
-    response = await fetchFn(url, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-      redirect: 'manual',
-    });
-  } catch (err) {
-    throw new EngineUnavailableError(err);
-  }
-  if (!response.ok) {
-    let code: unknown;
-    try {
-      const errBody = (await response.json()) as Partial<ApiErrorResponse>;
-      code = errBody.error?.code;
-    } catch {
-      // Keep fixed safe error message without reading server text.
-    }
-    throw new Error(fixedErrorLine(code));
-  }
+  await transportJson(
+    {
+      baseUrl: `http://${install.host}:${install.port}`,
+      fetchFn: options.fetchImpl ?? fetch,
+      bearerToken: token,
+      fixedMessages: SIGN_IN_ERROR_LINES,
+    },
+    'POST',
+    ENGINE_V1_ROUTES.signInSecret,
+    payload,
+  );
   return { ok: true, source };
 }
 

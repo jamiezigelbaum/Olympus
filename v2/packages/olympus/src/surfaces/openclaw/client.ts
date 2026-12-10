@@ -39,6 +39,7 @@ import {
   ENGINE_UNAVAILABLE_MESSAGE,
   EngineApiError,
   EngineUnavailableError,
+  REFUSAL_MESSAGES,
   UnconfirmedDecisionError,
   resolveLoopbackBaseUrl,
   transportJson,
@@ -74,6 +75,8 @@ export function fetchEngineLimits(
       baseUrl: resolveLoopbackBaseUrl(options.baseUrl),
       fetchFn: options.fetchImpl ?? globalThis.fetch,
       bearerToken: options.bearerToken,
+      fixedMessages: REFUSAL_MESSAGES,
+      unavailableMessage: ENGINE_UNAVAILABLE_MESSAGE,
     },
     'GET',
     ENGINE_V1_ROUTES.limits,
@@ -209,6 +212,8 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
     fetchFn: options.fetchImpl ?? globalThis.fetch,
     bearerToken: options.bearerToken,
     timeoutMs: options.limits.SURFACE_WAIT_BUDGET_MS + options.limits.MODEL_CONNECT_TIMEOUT_MS,
+    fixedMessages: REFUSAL_MESSAGES,
+    unavailableMessage: ENGINE_UNAVAILABLE_MESSAGE,
   };
 
   const postVerb = <T>(
