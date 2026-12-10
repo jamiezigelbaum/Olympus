@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { expect, withTempDir } from '../../../../../testkit.ts';
-import { createScriptedSecretScreen } from '../../../../memory-core/conformance/store.ts';
+import { createScriptedSecretScreen } from '../../../../memory-core/test/fixtures/secret-screen.ts';
 import {
   DEFAULT_LIMITS,
   LEVEL_PRIVATE,

@@ -3,17 +3,19 @@
 // X connector, CLI, MCP, and OpenClaw. Only the external X HTTP API and LLM calls are in-process.
 
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { whatsappConnector } from '@olympus/connector-whatsapp';
 import { createXConnector } from '@olympus/connector-x';
 import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
   LEVEL_SECURE,
+  accountHelperFolder,
   createPrivateReadScope,
   createElevatedReadScope,
   type ModelJob,
@@ -43,6 +45,7 @@ const APOLLO_TEXT = 'Project Apollo launch date is 14 January 2027 in Seattle.';
 const SECURE_TEXT = 'Private medical record: MRI results show a completely clear lumbar spine.';
 const SECRET_TEXT =
   'Backup credential token ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD do not share.';
+const WHATSAPP_TEXT = 'Dinner reservation is confirmed for 8pm at Canlis.';
 
 function createDeterministicModelRouter(): ModelRouter {
   const sortSpec: ModelSpec = {
@@ -120,6 +123,7 @@ function createDeterministicModelRouter(): ModelRouter {
           const v = new Float32Array(8);
           if (/apollo|launch|seattle/i.test(text)) v[0] = 1;
           else if (/medical|mri|lumbar/i.test(text)) v[1] = 1;
+          else if (/canlis|dinner|reservation/i.test(text)) v[3] = 1;
           else v[2] = 1;
           return { id: item.id, vector: v, dim: 8 };
         });
@@ -136,24 +140,29 @@ function createDeterministicModelRouter(): ModelRouter {
 
       if (job === 'answer') {
         const ansIn = input as ModelJobInputMap['answer'];
-        const hit = ansIn.evidence.find((e) => e.text.includes('14 January 2027'));
-        if (hit) {
-          const needle = '14 January 2027 in Seattle';
-          const relStart = hit.text.indexOf(needle);
-          const start = hit.start_char + (relStart >= 0 ? relStart : 0);
-          const end = start + (relStart >= 0 ? needle.length : hit.text.length);
-          return {
-            job,
-            output: {
-              text: `Project Apollo launches on ${needle}.`,
-              citations: [{ item_id: hit.item_id, start_char: start, end_char: end }],
-            },
-            model_short_name: answerSpec.short_name,
-            provider: answerSpec.provider,
-            trust_kind: answerSpec.trust_kind,
-            latency_ms: 1,
-            spend: null,
-          } as unknown as ModelRunResult<J>;
+        const patterns: Array<[string, string]> = [
+          ['14 January 2027 in Seattle', 'Project Apollo launches on 14 January 2027 in Seattle.'],
+          ['8pm at Canlis', 'Dinner reservation is at 8pm at Canlis.'],
+        ];
+        for (const [needle, reply] of patterns) {
+          const hit = ansIn.evidence.find((e) => e.text.includes(needle));
+          if (hit) {
+            const relStart = hit.text.indexOf(needle);
+            const start = hit.start_char + (relStart >= 0 ? relStart : 0);
+            const end = start + (relStart >= 0 ? needle.length : hit.text.length);
+            return {
+              job,
+              output: {
+                text: reply,
+                citations: [{ item_id: hit.item_id, start_char: start, end_char: end }],
+              },
+              model_short_name: answerSpec.short_name,
+              provider: answerSpec.provider,
+              trust_kind: answerSpec.trust_kind,
+              latency_ms: 1,
+              spend: null,
+            } as unknown as ModelRunResult<J>;
+          }
         }
         return {
           job,
@@ -277,6 +286,7 @@ async function getFreePort(): Promise<number> {
 describe('Olympus 2.0 real end-to-end composed engine (L15)', () => {
   let rootDir = '';
   let dataDir = '';
+  let binDir = '';
   let fakeX!: Awaited<ReturnType<typeof startFakeXServer>>;
   let engine!: EngineDaemon;
   let cliToken = '';
@@ -286,9 +296,69 @@ describe('Olympus 2.0 real end-to-end composed engine (L15)', () => {
   let dashboardCookie = '';
   let xConnectorInstance!: ReturnType<typeof createXConnector>;
 
+  async function waitForQueueDrain(): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    let lastQStatus = await engine.queue.status();
+    while (Date.now() < deadline) {
+      lastQStatus = await engine.queue.status();
+      if (
+        lastQStatus.total_pending === 0 &&
+        lastQStatus.in_flight_writes === 0 &&
+        lastQStatus.active_syncs === 0
+      ) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (lastQStatus.total_pending > 0 || lastQStatus.total_parked > 0) {
+      console.error('[e2e] queue did not drain:', JSON.stringify(lastQStatus));
+    }
+  }
+
+  async function approveById(approvalId: string): Promise<void> {
+    const decideRes = await fetch(
+      `${engine.url}${ENGINE_V1_ROUTES.approvalDecide.replace(':approval_id', approvalId)}`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${dashboardToken}`,
+          cookie: dashboardCookie,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ decision: 'approve', channel: 'dashboard_touch' }),
+      },
+    );
+    expect(decideRes.status).toBe(200);
+  }
+
   beforeAll(async () => {
     rootDir = await mkdtemp(join(tmpdir(), 'olympus-v2-e2e-'));
     dataDir = join(rootDir, 'data');
+    binDir = join(rootDir, 'bin');
+    await mkdir(binDir, { recursive: true });
+    // Minimal real executable helper for WhatsApp pairing in E2E.
+    const waBridgePath = join(binDir, 'olympus-whatsapp-bridge');
+    await writeFile(
+      waBridgePath,
+      [
+        '#!/bin/sh',
+        'set -e',
+        'PATH=/bin:/usr/bin',
+        'DIR="$OLYMPUS_WHATSAPP_STATE_DIR"',
+        'mkdir -p "$DIR/spool"',
+        'if [ "$1" = "--pair-only" ]; then',
+        '  printf "PNG_STUB" > "$DIR/qr.png"',
+        '  printf \'{"status":"linked","external_account_id":"15551234567@s.whatsapp.net","display_name":"Jamie WA"}\' > "$DIR/pairing-status.json"',
+        '  printf \'{"paired":true,"connected":true,"jid":"15551234567@s.whatsapp.net","display_name":"Jamie WA"}\' > "$DIR/native-service-readiness.json"',
+        '  exit 0',
+        'fi',
+        'exit 0',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await chmod(waBridgePath, 0o755);
+
     fakeX = await startFakeXServer();
 
     const baseX = createXConnector({ apiBaseUrl: `${fakeX.origin}/2` });
@@ -310,9 +380,10 @@ describe('Olympus 2.0 real end-to-end composed engine (L15)', () => {
     const enginePort = await getFreePort();
     engine = await startComposedEngine({
       dataDir,
+      installBinDir: binDir,
       host: '127.0.0.1',
       port: enginePort,
-      connectors: [xConnectorInstance],
+      connectors: [xConnectorInstance, whatsappConnector],
       createModels: () => createDeterministicModelRouter(),
       installSignalHandlers: false,
     });
@@ -705,4 +776,281 @@ describe('Olympus 2.0 real end-to-end composed engine (L15)', () => {
       await store.close();
     }
   });
+
+  test('6. Approval + OpenClaw byte-exact direct-send + /v1/delivery/ack keeps Secure text off the model', async () => {
+    await engine.policy.transact(() => ({
+      write: true,
+      patch: {
+        owner_direct_send_target: 'telegram:owner_123',
+        secure_send_mode: 'ask_me_first',
+      },
+      result: undefined,
+    }));
+
+    const cliClient = createCliSurfaceClient({ baseUrl: engine.url, token: cliToken });
+    const listRes = await runCli(['list', '--json'], { client: cliClient });
+    expect(listRes.exitCode).toBe(0);
+    const listed = JSON.parse(listRes.stdout) as {
+      items: Array<{ item_id: string; secure: boolean }>;
+    };
+    const secureItem = listed.items.find((i) => i.secure === true);
+    assert.ok(secureItem, 'Secure MRI item should be listed with withheld body');
+
+    const sentBatches: Array<{ channel: string; to: string; texts: string[] }> = [];
+    const registeredTools = new Map<
+      string,
+      (ctx?: OpenClawPluginToolContext) => {
+        execute: (id: string, params: unknown) => Promise<OpenClawToolResult>;
+      }
+    >();
+    const fakeApi: OpenClawPluginApi = {
+      config: {},
+      pluginConfig: { baseUrl: engine.url },
+      registerService: () => {},
+      on: () => {},
+      registerTool(factory, opts) {
+        if (opts?.name && typeof factory === 'function') registeredTools.set(opts.name, factory);
+      },
+    };
+    const plugin = createOpenClawPlugin({
+      baseUrl: engine.url,
+      bearerToken: openclawToken,
+      sendDurableMessageBatch: async (params) => {
+        const texts = params.payloads.map((p) => p.text ?? '');
+        sentBatches.push({ channel: params.channel, to: params.to, texts });
+        return {
+          status: 'sent',
+          results: [],
+          receipt: { channel: params.channel, to: params.to, messageId: 'e2e-msg-1' },
+          payloadOutcomes: params.payloads.map((_, index) => ({ index, status: 'sent' as const })),
+        } as unknown as Awaited<
+          ReturnType<
+            NonNullable<Parameters<typeof createOpenClawPlugin>[0]>['sendDurableMessageBatch'] & {}
+          >
+        >;
+      },
+    });
+    plugin.register(fakeApi);
+
+    const dmCtx: OpenClawPluginToolContext = {
+      sessionId: 'oc-e2e-direct-send',
+      sessionKey: 'agent:main:dm:owner',
+      runId: 'run-e2e-ds-1',
+      senderIsOwner: true,
+    };
+    const readTool = registeredTools.get('olympus_read')!(dmCtx);
+
+    // 6a. Reading Secure item without send_to_owner (to private model) requires owner approval and leaks no Secure text.
+    const modelRead = await readTool.execute('call-ds-0', {
+      item_ids: [secureItem.item_id],
+    });
+    const modelReadText = modelRead.content.map((c) => c.text).join('\n');
+    expect(modelReadText).not.toContain('lumbar spine');
+    const modelApprovalId = (
+      modelRead.details as { approval_required?: { approval_id?: string } } | undefined
+    )?.approval_required?.approval_id;
+    assert.ok(modelApprovalId, 'Reading Secure item to private model must require owner approval');
+
+    // 6b. Reading Secure item with send_to_owner under ask_every_time also requires approval first,
+    // then delivers byte-exact text to owner_target and confirms via /v1/delivery/ack without leaking to the model.
+    const firstRead = await readTool.execute('call-ds-1', {
+      item_ids: [secureItem.item_id],
+      send_to_owner: true,
+    });
+    const firstText = firstRead.content.map((c) => c.text).join('\n');
+    expect(firstText).not.toContain('lumbar spine');
+    const approvalId = (
+      firstRead.details as { approval_required?: { approval_id?: string } } | undefined
+    )?.approval_required?.approval_id;
+    assert.ok(approvalId, 'Direct-send under ask_every_time must require owner approval');
+
+    await approveById(approvalId);
+
+    const secondRead = await readTool.execute('call-ds-2', {
+      item_ids: [secureItem.item_id],
+      send_to_owner: true,
+    });
+    expect(secondRead.isError).not.toBe(true);
+    const secondText = secondRead.content.map((c) => c.text).join('\n');
+    expect(secondText).not.toContain('lumbar spine');
+    expect(secondText).toContain('sent_to_owner');
+    expect(sentBatches.length).toBe(1);
+    expect(sentBatches[0]!.channel).toBe('telegram');
+    expect(sentBatches[0]!.to).toBe('owner_123');
+    expect(sentBatches[0]!.texts.join('\n')).toContain(SECURE_TEXT);
+  }, 15_000);
+
+  test('7. WhatsApp custom_session pairing + spool sync + search/answer end-to-end', async () => {
+    const cliClient = createCliSurfaceClient({ baseUrl: engine.url, token: cliToken });
+    const turn = {
+      session_id: 'e2e-cli-wa',
+      session_kind: 'cli' as const,
+      sender_is_owner: true,
+      supports_direct_send: false,
+      approval_channel: 'approval_page' as const,
+    };
+
+    const waSourceId = whatsappConnector.descriptor.sourceId;
+    const connectWithTap = async () => {
+      const req = await cliClient.manageTyped(
+        { action: 'setup', op: 'connect_source', source: waSourceId },
+        turn,
+      );
+      assert.equal(req.status, 'done');
+      assert.equal(req.action, 'setup');
+      if (req.approval_required?.approval_id) {
+        await approveById(req.approval_required.approval_id);
+        const afterTap = await cliClient.manageTyped(
+          { action: 'setup', op: 'connect_source', source: waSourceId },
+          turn,
+        );
+        assert.equal(afterTap.status, 'done');
+        assert.equal(afterTap.action, 'setup');
+        return afterTap;
+      }
+      return req;
+    };
+
+    // First begin spawns olympus-whatsapp-bridge --pair-only (wait: false). If qr.png is not flushed
+    // before the immediate read, wait briefly and call connect_source again to receive the QR step.
+    let beginRes = await connectWithTap();
+    if (!beginRes.sign_in) {
+      await new Promise((r) => setTimeout(r, 150));
+      beginRes = await connectWithTap();
+    }
+    expect(beginRes.sign_in?.kind).toBe('show_code');
+    const pendingAccountId =
+      typeof beginRes.detail?.account_id === 'string' ? beginRes.detail.account_id : undefined;
+    assert.ok(pendingAccountId, 'custom_session begin should return pending account_id in detail');
+
+    // Finish checks pairing-status.json + native-service-readiness.json and creates the WhatsApp account.
+    const finishRes = await cliClient.manageTyped(
+      { action: 'setup', op: 'connect_source', source: waSourceId, account_id: pendingAccountId },
+      turn,
+    );
+    assert.equal(finishRes.status, 'done');
+    assert.equal(finishRes.action, 'setup');
+    assert.equal(
+      finishRes.sign_in?.kind,
+      'done',
+      `Expected finish sign_in done, got: ${JSON.stringify(finishRes)}`,
+    );
+
+    const statusBefore = JSON.parse(
+      (await runCli(['status', '--json'], { client: cliClient })).stdout,
+    ) as { sources: Array<{ account_id: string; source: string }> };
+    const waAcct = statusBefore.sources.find((s) => s.source === waSourceId);
+    assert.ok(waAcct, 'WhatsApp account should be created after finish');
+
+    // Write a real bridge spool JSONL record into the account's helper directory.
+    const helperDir = accountHelperFolder(dataDir, waAcct.account_id);
+    const spoolDir = join(helperDir, 'spool');
+    await mkdir(spoolDir, { recursive: true });
+    await writeFile(
+      join(spoolDir, '001.jsonl'),
+      `${JSON.stringify({
+        id: 'wa_msg_canlis_1',
+        chat_jid: '15559990000@s.whatsapp.net',
+        chat_name: 'Sam',
+        sender_jid: '15559990000@s.whatsapp.net',
+        sender_name: 'Sam',
+        timestamp: 1_765_000_000_000,
+        text: WHATSAPP_TEXT,
+        message_kind: 'message',
+      })}\n`,
+      'utf8',
+    );
+
+    const syncRes = await cliClient.manage(
+      { action: 'setup', op: 'sync_now', source: waSourceId },
+      turn,
+    );
+    assert.equal(syncRes.status, 'done');
+    await waitForQueueDrain();
+
+    const searchRes = await runCli(['search', 'Canlis', '--json'], { client: cliClient });
+    expect(searchRes.exitCode).toBe(0);
+    expect(searchRes.stdout).toContain('8pm at Canlis');
+
+    const ansRes = await runCli(['answer', 'Where is the dinner reservation?', '--json'], {
+      client: cliClient,
+    });
+    expect(ansRes.exitCode).toBe(0);
+    const ansJson = JSON.parse(ansRes.stdout) as {
+      status: string;
+      answer: string;
+      citations: Array<{ item_id: string }>;
+    };
+    expect(ansJson.status).toBe('done');
+    expect(ansJson.answer).toContain('8pm at Canlis');
+    expect(ansJson.citations.length).toBe(1);
+  }, 20_000);
+
+  test('8. Secret finality + engine restart durability across dataDir', async () => {
+    const cliClient = createCliSurfaceClient({ baseUrl: engine.url, token: cliToken });
+    const searchApollo = JSON.parse(
+      (await runCli(['search', 'Apollo', '--json'], { client: cliClient })).stdout,
+    ) as { hits: Array<{ item_id: string }> };
+    const apolloId = searchApollo.hits[0]?.item_id;
+    assert.ok(apolloId, 'Apollo item should exist before Secret promotion');
+
+    // Mark Apollo as Secret through real privacy manage op -> requires approval, then purges irreversibly.
+    const turn = {
+      session_id: 'e2e-cli-secret',
+      session_kind: 'cli' as const,
+      sender_is_owner: true,
+      supports_direct_send: false,
+      approval_channel: 'approval_page' as const,
+    };
+    const promoteReq = await cliClient.manage(
+      { action: 'privacy', op: 'set_item_level', item_id: apolloId, level: LEVEL_SECRET },
+      turn,
+    );
+    if (promoteReq.status === 'done' && promoteReq.approval_required?.approval_id) {
+      await approveById(promoteReq.approval_required.approval_id);
+      const promoteDone = await cliClient.manage(
+        { action: 'privacy', op: 'set_item_level', item_id: apolloId, level: LEVEL_SECRET },
+        turn,
+      );
+      expect(promoteDone.status).toBe('done');
+    }
+
+    // Apollo must vanish immediately from search.
+    const afterSecret = await runCli(['search', 'Apollo', '--json'], { client: cliClient });
+    expect(afterSecret.stdout).not.toContain('14 January 2027');
+
+    // Stop engine and reboot a fresh composed engine against the same dataDir.
+    await engine.stop();
+    const rebootPort = await getFreePort();
+    engine = await startComposedEngine({
+      dataDir,
+      installBinDir: binDir,
+      host: '127.0.0.1',
+      port: rebootPort,
+      connectors: [xConnectorInstance, whatsappConnector],
+      createModels: () => createDeterministicModelRouter(),
+      installSignalHandlers: false,
+    });
+
+    const rebootCli = createCliSurfaceClient({ baseUrl: engine.url, token: cliToken });
+    const statusAfter = JSON.parse(
+      (await runCli(['status', '--json'], { client: rebootCli })).stdout,
+    ) as { sources: Array<{ source: string }> };
+    const sourceIds = statusAfter.sources.map((s) => s.source).sort();
+    expect(sourceIds).toEqual(
+      [whatsappConnector.descriptor.sourceId, xConnectorInstance.descriptor.sourceId].sort(),
+    );
+
+    // Private WhatsApp item survives restart; Secret Apollo + GitHub token stay permanently gone; Secure MRI stays withheld.
+    const canlisSearch = await runCli(['search', 'Canlis', '--json'], { client: rebootCli });
+    expect(canlisSearch.stdout).toContain('8pm at Canlis');
+
+    const apolloAfterRestart = await runCli(['search', 'Apollo', '--json'], { client: rebootCli });
+    expect(apolloAfterRestart.stdout).not.toContain('14 January 2027');
+
+    const listAfterRestart = await runCli(['list', '--json'], { client: rebootCli });
+    expect(listAfterRestart.stdout).not.toContain('ghp_1234567890');
+    expect(listAfterRestart.stdout).not.toContain('lumbar spine');
+    expect(listAfterRestart.stdout).not.toContain('14 January 2027');
+  }, 20_000);
 });

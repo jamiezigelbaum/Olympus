@@ -1,4 +1,41 @@
 // Synthetic inputs for the memory-core screening tests.
+import type {
+  SecretScreen,
+  SecretScreenInput,
+  SecretScreenResult,
+} from '../../src/contracts/secret-screen.ts';
+
+export const SCRIPTED_SECRET_CANARY = 'SECRET_CANARY_TOKEN_VALUE';
+
+export function createScriptedSecretScreen(
+  canary = SCRIPTED_SECRET_CANARY,
+  rulesVersion = 'scripted-v1',
+): SecretScreen {
+  const maskString = (s: string): string => s.split(canary).join('[REDACTED]');
+  const maskRecord = (
+    rec: Readonly<Record<string, unknown>> | null,
+  ): Readonly<Record<string, unknown>> | null => {
+    if (!rec) return null;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) out[k] = typeof v === 'string' ? maskString(v) : v;
+    return out;
+  };
+  return {
+    rulesVersion,
+    screen(input: SecretScreenInput): SecretScreenResult {
+      const inTitle = typeof input.title === 'string' && input.title.includes(canary);
+      const inBody = typeof input.body_text === 'string' && input.body_text.includes(canary);
+      const inMeta = input.metadata !== null && JSON.stringify(input.metadata).includes(canary);
+      return {
+        secret_detected: inTitle || inBody || inMeta,
+        masked_title: input.title !== null ? maskString(input.title) : null,
+        masked_metadata: maskRecord(input.metadata),
+        rules_version: rulesVersion,
+      };
+    },
+  };
+}
+
 export const FIXTURE_CFG = {
   nearMisses: [
     'Labyrinth gas turbine shaft seals rely on stepped stator teeth and bleed air clearance rather than liquid media.',

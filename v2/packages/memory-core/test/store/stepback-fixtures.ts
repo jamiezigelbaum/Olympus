@@ -2,7 +2,7 @@
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { test, withTempDir } from '../../../../testkit.ts';
-import { createScriptedSecretScreen } from '../../conformance/store.ts';
+import { createScriptedSecretScreen } from '../fixtures/secret-screen.ts';
 import type { Store, UpsertChunkInput, UpsertItemInput } from '../../src/contracts/store.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openStore } from '../../src/store/index.ts';

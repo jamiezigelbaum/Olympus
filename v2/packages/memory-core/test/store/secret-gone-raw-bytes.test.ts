@@ -3,7 +3,7 @@ import { strict as assert } from 'node:assert';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, withTempDir } from '../../../../testkit.ts';
-import { createScriptedSecretScreen } from '../../conformance/store.ts';
+import { createScriptedSecretScreen } from '../fixtures/secret-screen.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openDatabase } from '../../src/store/driver.ts';
 import { openStore } from '../../src/store/index.ts';

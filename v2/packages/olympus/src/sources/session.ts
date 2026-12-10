@@ -33,6 +33,7 @@ import {
 export interface SessionStepOutcome {
   readonly summary: string;
   readonly signIn?: SignInStep;
+  readonly detail?: Readonly<Record<string, unknown>>;
 }
 
 const safePart = (value: string): string => value.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -150,6 +151,7 @@ export function createSessionCoordinator(
       return {
         summary: begun.prompt || `Follow the pairing step for ${descriptor.displayName}.`,
         signIn: step,
+        detail: { account_id: accountId },
       };
     },
 

@@ -5,7 +5,7 @@ import { strict as assert } from 'node:assert';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { describe, expect, test, withTempDir } from '../../../../testkit.ts';
-import { createScriptedSecretScreen, SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
+import { createScriptedSecretScreen, SCRIPTED_SECRET_CANARY } from '../fixtures/secret-screen.ts';
 import { mediaCachePath } from '../../src/account-files.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openStore } from '../../src/store/index.ts';

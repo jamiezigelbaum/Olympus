@@ -331,6 +331,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
         rt: SurfaceRuntime,
         toolName: OlympusToolName,
         result: unknown,
+        turn: TurnFacts,
       ): Promise<OpenClawToolResult> {
         if (toolName === 'olympus_read') {
           const readResult = result as EngineReadResult;
@@ -343,7 +344,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 options.saveMediaBuffer ??
                 api.runtime?.media?.saveMediaBuffer ??
                 api.runtime?.channel?.media?.saveMediaBuffer,
-              acknowledgeDirectSend: (ack) => rt.client.acknowledgeDirectSend(ack),
+              acknowledgeDirectSend: (ack) => rt.client.acknowledgeDirectSend(ack, turn),
             });
             if (acked.acknowledged) modelReply = acked.result;
           }
@@ -417,11 +418,14 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 const decision = resolution === 'allow-once' ? 'approve' : 'deny';
                 const expectedStatus = decision === 'approve' ? 'approved' : 'denied';
                 const promise = rt.client
-                  .decideApproval({
-                    approval_id: approval.approval_id,
-                    decision,
-                    channel: 'openclaw',
-                  })
+                  .decideApproval(
+                    {
+                      approval_id: approval.approval_id,
+                      decision,
+                      channel: 'openclaw',
+                    },
+                    turn,
+                  )
                   .then(
                     (decided) => {
                       if (
@@ -479,7 +483,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                   const turn = await extractToolTurnFacts(toolContext, getCron());
                   sessionId = turn.session_id;
                   const outcome = await executeViaClient(rt, toolName, params, turn, signal);
-                  result = await formatDoneResult(rt, toolName, outcome);
+                  result = await formatDoneResult(rt, toolName, outcome, turn);
                 } catch (err) {
                   result = formatError(err, signal);
                 }

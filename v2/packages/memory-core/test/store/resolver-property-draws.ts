@@ -1,6 +1,6 @@
 // A real store fixture and one generator for each write that changes a resolver input.
 import { strict as assert } from 'node:assert';
-import { SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
+import { SCRIPTED_SECRET_CANARY } from '../fixtures/secret-screen.ts';
 import type {
   ImportSettledItemInput,
   Store,

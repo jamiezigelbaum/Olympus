@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { test, withTempDir } from '../../../../testkit.ts';
-import { SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
+import { SCRIPTED_SECRET_CANARY } from '../fixtures/secret-screen.ts';
 import type {
   ImportKeptByRule,
   Store,

@@ -144,11 +144,12 @@ const DECIDE_VALIDATOR = bodyValidator<DecideApprovalRequest>(
   {
     decision: strEnum(['approve', 'deny']),
     channel: strEnum(['openclaw', 'dashboard_touch', 'mcp_elicitation']),
+    turn: TURN_SCHEMA,
   },
   ['decision', 'channel'],
 );
 const DELIVERY_ACK_VALIDATOR = bodyValidator<DeliveryAckRequest>(
-  { status: strEnum(['sent', 'failed']), error: str(), parts_sent: int(0) },
+  { status: strEnum(['sent', 'failed']), error: str(), parts_sent: int(0), turn: TURN_SCHEMA },
   ['status'],
 );
 const INGEST_ENVELOPE_VALIDATOR = bodyValidator<IngestEnvelopeBody>(

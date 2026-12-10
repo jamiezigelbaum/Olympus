@@ -226,7 +226,7 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
           return settledSetup(summary, { signIn: step });
         }
         const res = await sessions.begin(record, descriptor, existing);
-        return settledSetup(res.summary, { signIn: res.signIn });
+        return settledSetup(res.summary, { signIn: res.signIn, detail: res.detail });
       });
     } catch (err) {
       await lifecycle.end(record);

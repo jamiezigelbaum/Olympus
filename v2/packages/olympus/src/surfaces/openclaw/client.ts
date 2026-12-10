@@ -189,7 +189,16 @@ export interface OpenClawSurfaceClient<TManageOp = ManageOperation, TManageRes =
   ): Promise<ApprovalPromptRef | null>;
   acknowledgeDirectSend(
     input: SurfaceDeliveryAckInput,
+    turn?: TurnFacts,
   ): Promise<{ readonly acknowledged: true; readonly result: ReadResult }>;
+  decideApproval(
+    input: {
+      readonly approval_id: string;
+      readonly decision: 'approve' | 'deny';
+      readonly channel: ApprovalDecisionChannel;
+    },
+    turn?: TurnFacts,
+  ): Promise<SurfaceApprovalDecisionResult>;
 }
 
 export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = ManageResult>(
@@ -257,16 +266,20 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
       );
       return res.approval_required ?? null;
     },
-    async decideApproval(input) {
+    async decideApproval(input, turn?: TurnFacts) {
       const path = ENGINE_V1_ROUTES.approvalDecide.replace(
         ':approval_id',
         encodeURIComponent(input.approval_id),
       );
-      const body: DecideApprovalRequest = { decision: input.decision, channel: input.channel };
+      const body: DecideApprovalRequest = {
+        decision: input.decision,
+        channel: input.channel,
+        ...(turn ? { turn: sanitizeTurnFacts(turn) } : {}),
+      };
       const res = await transportJson<unknown>(wire, 'POST', path, body);
       return parseApprovalDecision(res);
     },
-    async acknowledgeDirectSend(input) {
+    async acknowledgeDirectSend(input, turn?: TurnFacts) {
       const path = ENGINE_V1_ROUTES.deliveryAck.replace(
         ':delivery_id',
         encodeURIComponent(input.delivery_id),
@@ -275,6 +288,7 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
         status: input.status,
         ...(input.error !== undefined ? { error: input.error } : {}),
         ...(input.parts_sent !== undefined ? { parts_sent: input.parts_sent } : {}),
+        ...(turn ? { turn: sanitizeTurnFacts(turn) } : {}),
       };
       const res = await transportJson<DeliveryAckResponse>(wire, 'POST', path, body);
       return { acknowledged: res.acknowledged, result: res.result };

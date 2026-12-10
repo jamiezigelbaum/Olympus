@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { createScriptedSecretScreen } from '../../conformance/store.ts';
+import { createScriptedSecretScreen } from '../fixtures/secret-screen.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { openStore } from '../../src/store/index.ts';
 import { LEVEL_SECURE, createElevatedReadScope, createPrivateReadScope } from '../../src/types.ts';

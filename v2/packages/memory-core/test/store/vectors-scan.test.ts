@@ -4,7 +4,7 @@ import { join } from 'node:path';
 // @ts-ignore Bun built-in, with no @types/bun in this package.
 import { Database } from 'bun:sqlite';
 import { afterAll, beforeAll, describe, makeTempDir, test } from '../../../../testkit.ts';
-import { SCRIPTED_SECRET_CANARY } from '../../conformance/store.ts';
+import { SCRIPTED_SECRET_CANARY } from '../fixtures/secret-screen.ts';
 import type { Store, UpsertChunkInput, UpsertItemInput } from '../../src/contracts/store.ts';
 import { openDatabase } from '../../src/store/driver.ts';
 import { openStore } from '../../src/store/index.ts';

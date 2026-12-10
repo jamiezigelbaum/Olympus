@@ -358,6 +358,7 @@ export interface GetApprovalResponse {
 export interface DecideApprovalRequest {
   readonly decision: 'approve' | 'deny';
   readonly channel: ApprovalDecisionChannel;
+  readonly turn?: TurnFacts;
 }
 
 export interface DecideApprovalResponse {
@@ -381,6 +382,7 @@ export interface DeliveryAckRequest {
   readonly status: 'sent' | 'failed';
   readonly error?: string;
   readonly parts_sent?: number;
+  readonly turn?: TurnFacts;
 }
 
 /**
