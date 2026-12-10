@@ -397,7 +397,30 @@ export interface Store {
     scope: ReadScope,
     itemIds: readonly string[],
   ): Promise<ReadonlyMap<string, ItemAttachmentInfo>>;
+  /**
+   * Coverage of what `filter` selects (L0 Amendment 60). Calls `assertMintedReadScope(scope)`
+   * first. The counts and `searched_sources` are over the live, non-Secret items the filter
+   * selects; with no filter, all of them. `stale_accounts` are the accounts in a stale status that
+   * the filter can reach: an account is out of reach only when the filter names a container
+   * (`source`, `account_id`, `conversation_id`, `conversation_query`, `folder`, `parent_item_id`)
+   * and nothing so named belongs to the account. A field that describes items (`person`, `author`,
+   * `from_me`, `has_attachment`, `media_kind`, `date_field`, `after`, `before`) puts no account
+   * out of reach: a stale account is one whose matching items may not have arrived.
+   * Coverage has one definition, here: the store holds the one list of stale statuses, and each
+   * container field has one predicate from which both the clause on items and the clause on
+   * accounts are made.
+   */
   getCoverageStats(scope: ReadScope, filter?: ItemFilter): Promise<StoreCoverageStats>;
+  /**
+   * The same counts, by the same code, over the listed items (L0 Amendment 60). Missing, non-live
+   * and Secret ids count for nothing. `stale_accounts` are the accounts in a stale status that those
+   * items belong to. At most LIST_MAX_LIMIT ids, refused above it. Calls
+   * `assertMintedReadScope(scope)` first, also for an empty list.
+   */
+  getCoverageStatsForItems(
+    scope: ReadScope,
+    itemIds: readonly string[],
+  ): Promise<StoreCoverageStats>;
 
   // Accounts, conversations, folders, people
   upsertAccount(input: UpsertAccountInput): Promise<Account>;

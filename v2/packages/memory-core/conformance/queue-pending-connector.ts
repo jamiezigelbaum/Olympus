@@ -6,6 +6,7 @@ import { expect, fail, test, withTempDir } from '../../../testkit.ts';
 import { accountHelperFolder } from '../src/account-files.ts';
 import { isCustomSessionContext } from '../src/connectors/session-context.ts';
 import type { Connector, ConnectorContext, SourceDescriptor } from '../src/contracts/connector.ts';
+import type { CredentialStore } from '../src/contracts/credential-store.ts';
 import type { Queue } from '../src/contracts/queue.ts';
 import type { Store } from '../src/contracts/store.ts';
 import type { QueueStageHelpers } from './queue-stages.ts';
@@ -22,6 +23,7 @@ const handover = 'spool';
 const sessionKey = 'fixture-key';
 const sessionValue = 'fixture-value';
 const origin = 'https://pending-session.example.test';
+const signedOrigin = 'https://signed-pending-session.example.test';
 
 function sessionHandles(ctx: ConnectorContext) {
   if (!isCustomSessionContext(ctx) || !ctx.local) {
@@ -44,7 +46,7 @@ export function registerQueuePendingConnectorConformance(helpers: Helpers): void
   const { makeQueue, buildDeps, makeElevatedScope, makeOnAskDescriptor } = helpers;
 
   async function withPendingFixture(
-    fn: (queue: Queue, store: Store, dir: string) => Promise<void>,
+    fn: (queue: Queue, store: Store, dir: string, credentials: CredentialStore) => Promise<void>,
   ) {
     await withTempDir('olympus-queue-pending-connector-', async (dir) => {
       const harness = await makeQueue(dir);
@@ -53,7 +55,7 @@ export function registerQueuePendingConnectorConformance(helpers: Helpers): void
           descriptor: {
             ...makeOnAskDescriptor(source),
             auth: { kind: 'custom_session', label: 'Synthetic session' },
-            http: { signed: [], open: [origin] },
+            http: { signed: [signedOrigin], open: [origin] },
             local: { helper: harness.localHelper ?? 'whatsapp-bridge', handover },
           },
           async sync() {
@@ -88,7 +90,7 @@ export function registerQueuePendingConnectorConformance(helpers: Helpers): void
           }),
         );
         try {
-          await fn(queue, harness.store, dir);
+          await fn(queue, harness.store, dir, harness.credentialStore);
         } finally {
           await queue.stop();
         }
@@ -141,6 +143,43 @@ export function registerQueuePendingConnectorConformance(helpers: Helpers): void
         await expect(ctx.getCursor()).rejects.toThrow();
         await expect(ctx.isKnownExternalId(externalId)).rejects.toThrow();
       });
+    });
+  });
+
+  test('A57: pending HTTP sends no sign-in header to a declared signed origin', async () => {
+    await withPendingFixture(async (queue, _store, _dir, credentials) => {
+      const token = 'synthetic-pending-token';
+      await credentials.set(`${pendingId}.oauth.access_token`, token, {
+        account_id: pendingId,
+      });
+      const url = `${signedOrigin}/fixture`;
+      const calls: { url: string; headers: Headers; body: string }[] = [];
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const request = new Request(input, init);
+          calls.push({ url: request.url, headers: request.headers, body: await request.text() });
+          return new Response('fixture response');
+        },
+        { preconnect: () => {} },
+      );
+      try {
+        await queue.withPendingConnector(source, part, pendingId, async (_connector, ctx) => {
+          expect((await ctx.http({ method: 'GET', url })).outcome).toBe('ok');
+        });
+        expect(calls.map((call) => call.url)).toEqual([url]);
+        for (const call of calls) {
+          expect(call.url).not.toContain(token);
+          expect(call.headers.get('authorization')).toBeNull();
+          for (const [name, value] of call.headers) {
+            expect(name).not.toContain(token);
+            expect(value).not.toContain(token);
+          }
+          expect(call.body).not.toContain(token);
+        }
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
     });
   });
 
