@@ -174,10 +174,15 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
           now: ctx.nowMs,
         });
         supervisors.push(supervisor);
+        const serverBaseUrl = process.env.OLYMPUS_MODEL_SERVER_URL?.trim();
+        const serverApiKey = process.env.OLYMPUS_MODEL_SERVER_API_KEY?.trim() || undefined;
         const providers = options.providers
           ? options.providers({ limits, dataDir: ctx.dataDir, registry, supervisor })
           : createDefaultProviders({
               local: { supervisor, limits },
+              ...(serverBaseUrl
+                ? { server: { baseUrl: serverBaseUrl, apiKey: serverApiKey, limits } }
+                : {}),
             });
         const spending = createStoreSpendLedger(ctx.store, () => activePolicy);
         router = createModelRouter({
