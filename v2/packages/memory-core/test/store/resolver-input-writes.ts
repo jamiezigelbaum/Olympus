@@ -20,7 +20,6 @@ export const resolverInputWrites = {
   upsertIdentity: true, // Establishes the sender identity's link to a person.
   joinPeople: true,
   ensureOwnerPerson: false,
-  addPeopleExclusion: false,
   applyOwnerRuleChange: true,
   upsertOwnerRule: true,
   deleteOwnerRule: true,
@@ -28,8 +27,6 @@ export const resolverInputWrites = {
   setActiveIndexVersion: false,
   recordWorkFailure: false,
   clearWorkFailure: false,
-  recordChange: false,
-  markChangeUndone: false,
   recordSpending: false,
 } as const satisfies Partial<Record<keyof Store, boolean>>;
 

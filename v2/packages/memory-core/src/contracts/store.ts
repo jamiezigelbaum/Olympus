@@ -6,7 +6,6 @@ import type {
   LinkReasonCode,
   Account,
   AccountStatus,
-  Change,
   ChangeActor,
   Chunk,
   Conversation,
@@ -19,7 +18,6 @@ import type {
   OwnerRule,
   OwnerRuleKind,
   OwnerRuleTargetKind,
-  PeopleExclusion,
   Person,
   ReadScope,
   Spending,
@@ -34,8 +32,6 @@ import type {
   ApplyOwnerRuleChangeResult,
   IdentityKey,
   ImportSettledItemInput,
-  ImportedItemInspection,
-  ImportedItemKey,
   ItemLevelReason,
   ItemAttachmentInfo,
   JoinPeopleResult,
@@ -43,7 +39,6 @@ import type {
   OwnerRuleChange,
   OwnerRuleChangeCheck,
   PendingWorkItem,
-  RecordChangeInput,
   RecordExtractResultInput,
   RecordJudgeVerdictInput,
   RecordJudgeVerdictResult,
@@ -247,17 +242,6 @@ export interface Store {
    * `kept_by_rule` says when the import wrote the rule, and why (`ImportKeptByRule`).
    */
   importSettledItem(input: ImportSettledItemInput): Promise<ImportSettledItemResult>;
-  /**
-   * Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance), as `importSettledItem`
-   * (L0 Amendment 47 part 2). The mover checks what it wrote without reading it.
-   * One entry for each key, in the order given: `null` when the store holds no row for the key,
-   * otherwise what the row holds. It answers for every level and status, Secret and removed
-   * included, and returns no string except ids. More keys than `STORE_PAGE_ROWS` are refused
-   * (`RangeError`) before anything is read.
-   */
-  inspectImportedItems(
-    keys: readonly ImportedItemKey[],
-  ): Promise<readonly (ImportedItemInspection | null)[]>;
   replaceChunks(input: ReplaceChunksInput): Promise<ReplaceChunksResult>;
   /**
    * Re-runs the Store's in-transaction secret screen on an existing item's stored title, body, and metadata.
@@ -527,17 +511,7 @@ export interface Store {
   getPersonWithIdentities(
     personId: string,
   ): Promise<{ readonly person: Person; readonly identities: readonly Identity[] } | null>;
-  /**
-   * People reads have a bound, and the owner has one read (L0 Amendment 29):
-   * - `findPeopleByQuery` returns at most `limit` people, in a fixed order (display name, then id).
-   * - `ensureOwnerPerson` returns the one owner row and makes it when the table has none. The
-   *   table holds at most one owner row. The owner is never found by a name.
-   */
-  findPeopleByQuery(query: string, limit: number): Promise<readonly Person[]>;
   ensureOwnerPerson(): Promise<Person>;
-  addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
-  /** Refused with a `RangeError` above `TOTAL_MATCHING_CAP` exclusions, never cut (L0 Amendment 31). */
-  listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
   // Owner rules (raising rules update matching items in the same transaction, R40,
   // L0 Amendments 5, 9 & 24).
@@ -650,14 +624,6 @@ export interface Store {
     readonly parked?: boolean;
     readonly limit?: number;
   }): Promise<readonly WorkFailure[]>;
-
-  // Undo ledger (`changes`, Plan 11.6). `recordChange` and `markChangeUndone` stay for
-  // changes that touch nothing else; owner rule writes use `change` and `undoOwnerRuleChange`.
-  recordChange(input: RecordChangeInput): Promise<Change>;
-  getChange(changeId: string): Promise<Change | null>;
-  getLatestUndoableChange(): Promise<Change | null>;
-  markChangeUndone(changeId: string, undoneAt: number): Promise<Change>;
-  listChanges(limit?: number): Promise<readonly Change[]>;
 
   // Spending ledger (`spending`, Plan 11.6)
   recordSpending(input: RecordSpendingInput): Promise<Spending>;

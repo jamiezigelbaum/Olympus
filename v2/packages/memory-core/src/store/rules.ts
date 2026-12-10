@@ -9,6 +9,7 @@ import type {
 } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import {
+  LEVEL_PRIVATE,
   LEVEL_SECRET,
   type Change,
   type ChangeActor,
@@ -333,6 +334,118 @@ export function parseRuleSnapshot(raw: string): OwnerRule | null {
   return parsed as OwnerRule;
 }
 
+const RANK_SQL = (col: string): string =>
+  `CASE WHEN ${col} IS NULL THEN 1 WHEN ${col} = ${LEVEL_PRIVATE} THEN 0 ELSE ${col} END`;
+
+/**
+ * Privacy-preserving owner-rule merge when folding `goId` into `stayId` (for conversations or
+ * people). Keeps the stricter of the two tier rules (where unruled outranks Private).
+ */
+export function mergeTargetRules(
+  db: SqliteDatabase,
+  targetKind: 'conversation' | 'person',
+  stayId: string,
+  goId: string,
+  now: number,
+): void {
+  const k = targetKind === 'conversation' ? 'conv' : 'pers';
+  // 1. No-rule (rank 1) on `go` outranks Private (rank 0) on `stay`.
+  db.prepare(
+    `DELETE FROM owner_rules
+     WHERE target_kind = '${targetKind}' AND target_id = ? AND rule_kind = 'tier'
+       AND tier = ${LEVEL_PRIVATE}
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules g
+         WHERE g.target_kind = '${targetKind}' AND g.target_id = ? AND g.rule_kind = 'tier'
+       )`,
+    `${k}_join_tier_drop_priv`,
+  ).run(stayId, goId);
+
+  // 2. Both have a tier rule and `go` outranks `stay`: raise `stay`.
+  db.prepare(
+    `UPDATE owner_rules
+     SET tier = (SELECT g.tier FROM owner_rules g
+                 WHERE g.target_kind = '${targetKind}' AND g.target_id = ? AND g.rule_kind = 'tier'),
+         value_json = (SELECT g.value_json FROM owner_rules g
+                       WHERE g.target_kind = '${targetKind}' AND g.target_id = ? AND g.rule_kind = 'tier'),
+         source_origin = (SELECT g.source_origin FROM owner_rules g
+                          WHERE g.target_kind = '${targetKind}' AND g.target_id = ? AND g.rule_kind = 'tier'),
+         updated_at = ?
+     WHERE target_kind = '${targetKind}' AND target_id = ? AND rule_kind = 'tier'
+       AND EXISTS (
+         SELECT 1 FROM owner_rules g
+         WHERE g.target_kind = '${targetKind}' AND g.target_id = ? AND g.rule_kind = 'tier'
+           AND ${RANK_SQL('g.tier')} > ${RANK_SQL('owner_rules.tier')}
+       )`,
+    `${k}_join_tier_raise`,
+  ).run(goId, goId, goId, now, stayId, goId);
+
+  // 3. Only `go` has a tier rule and it outranks no-rule (> Private): move it to `stay`.
+  db.prepare(
+    `UPDATE owner_rules SET target_id = ?, updated_at = ?
+     WHERE target_kind = '${targetKind}' AND target_id = ? AND rule_kind = 'tier'
+       AND tier IS NOT NULL AND tier > ${LEVEL_PRIVATE}
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules s
+         WHERE s.target_kind = '${targetKind}' AND s.target_id = ? AND s.rule_kind = 'tier'
+       )`,
+    `${k}_join_tier_move`,
+  ).run(stayId, now, goId, stayId);
+
+  // 4. Move non-tier rules when `stay` does not already hold that `rule_kind`.
+  db.prepare(
+    `UPDATE owner_rules SET target_id = ?, updated_at = ?
+     WHERE target_kind = '${targetKind}' AND target_id = ? AND rule_kind != 'tier'
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules s
+         WHERE s.target_kind = '${targetKind}' AND s.target_id = ? AND s.rule_kind = owner_rules.rule_kind
+       )`,
+    `${k}_join_other_move`,
+  ).run(stayId, now, goId, stayId);
+
+  // 5. Remove any remaining rules targeting `goId`.
+  db.prepare(
+    `DELETE FROM owner_rules WHERE target_kind = '${targetKind}' AND target_id = ?`,
+    `${k}_join_rule_del`,
+  ).run(goId);
+}
+
+export function execUndoRuleRow(
+  db: SqliteDatabase,
+  limits: Limits,
+  changeId: string,
+  beforeRule: OwnerRule | null,
+  afterRule: OwnerRule | null,
+  removeId: string,
+  nowMs: number,
+): { readonly restoredRule: OwnerRule | null; readonly affected_item_count: number } {
+  let restoredRule: OwnerRule | null;
+  if (beforeRule === null) {
+    db.prepare('DELETE FROM owner_rules WHERE id = ?', 'rule_undo_del').run(removeId);
+    const target = afterRule;
+    restoredRule = target
+      ? (db
+          .prepare(
+            'SELECT * FROM owner_rules WHERE target_kind = ? AND target_id = ? AND rule_kind = ?',
+            'rule_undo_cur',
+          )
+          .get<OwnerRule>(target.target_kind, target.target_id, target.rule_kind) ?? null)
+      : null;
+  } else {
+    restoredRule = restoreRuleRow(db, beforeRule, nowMs, 'rule_undo_restore');
+  }
+  const targetRule = beforeRule ?? afterRule;
+  const affected =
+    targetRule?.rule_kind === 'tier'
+      ? recomputeTarget(db, limits, targetRule.target_kind, targetRule.target_id, nowMs)
+      : 0;
+  db.prepare(
+    'UPDATE changes SET undone_at = ? WHERE id = ? AND undone_at IS NULL',
+    'rule_undo_mk',
+  ).run(nowMs, changeId);
+  return { restoredRule, affected_item_count: affected };
+}
+
 export function applyUndoOwnerRuleChange(
   db: SqliteDatabase,
   limits: Limits,
@@ -346,28 +459,19 @@ export function applyUndoOwnerRuleChange(
     if (!row || row.undone_at !== null || row.target_kind !== 'owner_rule') {
       return { undone: false, affected_item_count: 0 };
     }
-
     const beforeRule = parseRuleSnapshot(row.before_json);
     const afterRule = parseRuleSnapshot(row.after_json);
-    if (beforeRule === null) {
-      const removeId = afterRule?.id ?? row.target_id;
-      db.prepare('DELETE FROM owner_rules WHERE id = ?', 'rule_undo_del').run(removeId);
-    } else {
-      restoreRuleRow(db, beforeRule, nowMs, 'rule_undo_restore');
-    }
-
-    const targetRule = beforeRule ?? afterRule;
-    const affected =
-      targetRule?.rule_kind === 'tier'
-        ? recomputeTarget(db, limits, targetRule.target_kind, targetRule.target_id, nowMs)
-        : 0;
-
-    db.prepare(
-      'UPDATE changes SET undone_at = ? WHERE id = ? AND undone_at IS NULL',
-      'rule_undo_mk',
-    ).run(nowMs, changeId);
-
-    return { undone: true, affected_item_count: affected };
+    const removeId = afterRule?.id ?? row.target_id;
+    const { affected_item_count } = execUndoRuleRow(
+      db,
+      limits,
+      changeId,
+      beforeRule,
+      afterRule,
+      removeId,
+      nowMs,
+    );
+    return { undone: true, affected_item_count };
   })();
 }
 

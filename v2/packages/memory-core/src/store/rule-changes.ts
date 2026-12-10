@@ -27,10 +27,9 @@ import type { SqliteDatabase } from './driver.ts';
 import { walkResolvedCandidates, type RuleOverride } from './rule-resolver.ts';
 import {
   execDeleteRule,
+  execUndoRuleRow,
   execUpsertRule,
   parseRuleSnapshot,
-  recomputeTarget,
-  restoreRuleRow,
   targetSelector,
 } from './rules.ts';
 
@@ -314,27 +313,20 @@ export function applyOwnerRuleChangeTx(
       return { status: 'applied', rule: null, ...res, change_id: res.change_id! };
     }
 
-    let restoredRule: OwnerRule | null;
-    if (plan.origBefore === null) {
-      db.prepare('DELETE FROM owner_rules WHERE id = ?', 'rc_undo_del').run(plan.removeId);
-      restoredRule = findRuleByTarget(db, plan.targetKind, plan.targetId, plan.ruleKind);
-    } else {
-      restoredRule = restoreRuleRow(db, plan.origBefore, opts.nowMs, 'rc_undo_restore');
-    }
-
-    const affected =
-      plan.ruleKind === 'tier'
-        ? recomputeTarget(db, limits, plan.targetKind, plan.targetId, opts.nowMs)
-        : 0;
-    db.prepare(
-      'UPDATE changes SET undone_at = ? WHERE id = ? AND undone_at IS NULL',
-      'rc_undo_mk',
-    ).run(opts.nowMs, plan.changeRow.id);
+    const { restoredRule, affected_item_count } = execUndoRuleRow(
+      db,
+      limits,
+      plan.changeRow.id,
+      plan.origBefore,
+      plan.origAfter,
+      plan.removeId,
+      opts.nowMs,
+    );
 
     return {
       status: 'applied',
       rule: restoredRule,
-      affected_item_count: affected,
+      affected_item_count,
       change_id: plan.changeRow.id,
     };
   })();

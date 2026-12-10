@@ -3,8 +3,6 @@
 
 import type { SecretScreen } from '../contracts/secret-screen.ts';
 import type {
-  ImportedItemInspection,
-  ImportedItemKey,
   RecordJudgeVerdictInput,
   RecordJudgeVerdictResult,
   ReplaceChunksInput,
@@ -23,7 +21,6 @@ import {
   type TierSource,
 } from '../types.ts';
 import {
-  ENDED_ROW_HOLDS_TEXT_SQL,
   endItem,
   resolveChunkMediaPaths,
   runLiveItemStatement,
@@ -31,7 +28,7 @@ import {
   type ChunkAnchor,
 } from './chunks.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { assertWithinLimit, hashItemId, originalKindFromRaw, parseJsonObject } from './helpers.ts';
+import { originalKindFromRaw, parseJsonObject } from './helpers.ts';
 import {
   applyItemChunks,
   computeBodyHash,
@@ -293,117 +290,4 @@ export function handleRescreen(
     secret_detected: false,
     purged_derived: false,
   };
-}
-
-interface InspectRow {
-  readonly req_idx: number;
-  readonly item_id: string;
-  readonly tier: number;
-  readonly status: ItemStatus;
-  readonly holds_text: number;
-  readonly holds_pieces: number;
-  readonly holds_vectors: number;
-  readonly holds_search_rows: number;
-}
-
-const INSPECT_IMPORTED_SQL = `WITH req AS (
-  SELECT
-    CAST(key AS INTEGER) AS req_idx,
-    json_extract(value, '$.id') AS id,
-    json_extract(value, '$.account_id') AS account_id,
-    json_extract(value, '$.source') AS source,
-    json_extract(value, '$.part') AS part,
-    json_extract(value, '$.external_id') AS external_id
-  FROM json_each(?)
-)
-SELECT
-  req.req_idx,
-  i.id AS item_id,
-  i.tier AS tier,
-  i.status AS status,
-  CASE WHEN (${ENDED_ROW_HOLDS_TEXT_SQL}) THEN 1 ELSE 0 END AS holds_text,
-  CASE WHEN EXISTS (SELECT 1 FROM chunks c WHERE c.item_id = i.id)
-    OR EXISTS (SELECT 1 FROM chunk_members cm WHERE cm.item_id = i.id)
-    THEN 1 ELSE 0 END AS holds_pieces,
-  CASE WHEN EXISTS (
-    SELECT 1 FROM chunks c WHERE c.item_id = i.id AND c.embedding IS NOT NULL
-  ) OR EXISTS (
-    SELECT 1 FROM chunk_members cm
-    JOIN chunks c ON c.id = cm.chunk_id
-    WHERE cm.item_id = i.id AND c.embedding IS NOT NULL
-  ) THEN 1 ELSE 0 END AS holds_vectors,
-  CASE WHEN EXISTS (
-    SELECT 1 FROM names_fts_entries n WHERE n.entity_kind = 'item' AND n.entity_id = i.id
-  ) OR EXISTS (
-    SELECT 1 FROM chunks c JOIN chunks_fts_docsize fd ON fd.id = c.rowid WHERE c.item_id = i.id
-  ) OR EXISTS (
-    SELECT 1 FROM chunk_members cm
-    JOIN chunks c ON c.id = cm.chunk_id
-    JOIN chunks_fts_docsize fd ON fd.id = c.rowid
-    WHERE cm.item_id = i.id
-  ) THEN 1 ELSE 0 END AS holds_search_rows
-FROM req
-JOIN items i
-  ON i.id = req.id
- AND i.account_id = req.account_id
- AND i.source = req.source
- AND i.part = req.part
- AND i.external_id = req.external_id`;
-
-/** Mover-only post-import check (L0 Amendment 47 part 2): one bounded query, no text read out. */
-export function handleInspectImportedItems(
-  db: SqliteDatabase,
-  limits: Limits,
-  keys: readonly ImportedItemKey[],
-): readonly (ImportedItemInspection | null)[] {
-  assertWithinLimit(keys.length, 'STORE_PAGE_ROWS', limits);
-  if (keys.length === 0) return [];
-  const unique: {
-    readonly id: string;
-    readonly account_id: string;
-    readonly source: string;
-    readonly part: string;
-    readonly external_id: string;
-  }[] = [];
-  const idxByKey = new Map<string, number>();
-  const keyIndices: number[] = [];
-  for (const key of keys) {
-    const id = hashItemId(key.account_id, key.external_id);
-    const part = key.part ?? 'default';
-    const sig = `${id}\0${key.account_id}\0${key.source}\0${part}\0${key.external_id}`;
-    let idx = idxByKey.get(sig);
-    if (idx === undefined) {
-      idx = unique.length;
-      idxByKey.set(sig, idx);
-      unique.push({
-        id,
-        account_id: key.account_id,
-        source: key.source,
-        part,
-        external_id: key.external_id,
-      });
-    }
-    keyIndices.push(idx);
-  }
-  const rows = db
-    .prepare(INSPECT_IMPORTED_SQL, 'inspect_imported')
-    .all<InspectRow>(unique.length, JSON.stringify(unique));
-  const byIdx: (ImportedItemInspection | null)[] = Array.from(
-    { length: unique.length },
-    () => null,
-  );
-  for (const r of rows) {
-    byIdx[Number(r.req_idx)] = {
-      item_id: r.item_id,
-      tier: Number(r.tier) as Level,
-      status: r.status,
-      holds: {
-        text: Number(r.holds_text) === 1,
-        pieces: Number(r.holds_pieces) === 1,
-        vectors: Number(r.holds_vectors) === 1,
-        search_rows: Number(r.holds_search_rows) === 1,
-      },
-    };
-  }
-  return keyIndices.map((idx) => byIdx[idx] ?? null);
 }

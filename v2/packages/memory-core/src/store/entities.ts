@@ -7,7 +7,6 @@ import type {
   JoinPeopleResult,
   NextPendingWorkOptions,
   PendingWorkItem,
-  RecordChangeInput,
   RecordSpendingInput,
   RecordWorkFailureInput,
   UpsertAccountInput,
@@ -23,7 +22,6 @@ import {
   WORK_FAILURE_CODES,
   type Account,
   type AccountStatus,
-  type Change,
   type Conversation,
   type Folder,
   type Identity,
@@ -32,7 +30,6 @@ import {
   type OwnerRule,
   type OwnerRuleKind,
   type OwnerRuleTargetKind,
-  type PeopleExclusion,
   type Person,
   type Spending,
   type WorkFailure,
@@ -40,7 +37,7 @@ import {
 } from '../types.ts';
 import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
 import { applyUpsertConversation, resolveConversationByExternalId } from './conversations.ts';
-import { escapeLike, placeholders, whereEq } from './filters.ts';
+import { placeholders, whereEq } from './filters.ts';
 import {
   assertClosedCode,
   assertWithinLimit,
@@ -357,30 +354,6 @@ export function createStoreEntities(
       return { person: mapPerson(row), identities: rows.map(mapIdentity) };
     },
 
-    async findPeopleByQuery(query: string, limit: number): Promise<readonly Person[]> {
-      const trimmed = query.trim();
-      if (!trimmed) return [];
-      const bounded = Math.max(0, Math.min(Math.floor(limit), limits.LIST_MAX_LIMIT));
-      if (bounded === 0) return [];
-      const like = `%${escapeLike(trimmed.toLowerCase())}%`;
-      return db
-        .prepare(
-          `SELECT p.* FROM people p
-           WHERE LOWER(p.display_name) LIKE ? ESCAPE '\\'
-              OR EXISTS (
-                SELECT 1 FROM identities i
-                WHERE i.person_id = p.id
-                  AND (LOWER(COALESCE(i.display_name, '')) LIKE ? ESCAPE '\\'
-                    OR LOWER(COALESCE(i.value_norm, '')) LIKE ? ESCAPE '\\')
-              )
-           ORDER BY p.display_name ASC, p.id ASC
-           LIMIT ?`,
-          'people_query',
-        )
-        .all<Record<string, unknown>>(bounded, like, like, like, bounded)
-        .map(mapPerson);
-    },
-
     async ensureOwnerPerson(): Promise<Person> {
       const existing = db
         .prepare('SELECT * FROM people WHERE is_owner = 1 LIMIT 1', 'person_get_owner')
@@ -404,35 +377,6 @@ export function createStoreEntities(
           .get<Record<string, unknown>>(randomUUID(), now, now)!;
       })();
       return written(mapPerson(row));
-    },
-
-    async addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion> {
-      if (personAId === personBId) throw new Error('Cannot exclude a person from themselves');
-      const [a, b] = personAId < personBId ? [personAId, personBId] : [personBId, personAId];
-      db.prepare(
-        'INSERT OR IGNORE INTO people_exclusions(person_a_id, person_b_id, created_at) VALUES (?, ?, ?)',
-        'excl_add',
-      ).run(a, b, Date.now());
-      return written(
-        db
-          .prepare(
-            'SELECT * FROM people_exclusions WHERE person_a_id = ? AND person_b_id = ?',
-            'excl_get',
-          )
-          .get<PeopleExclusion>(a, b)!,
-      );
-    },
-
-    async listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]> {
-      const capPlusOne = limits.TOTAL_MATCHING_CAP + 1;
-      const rows = db
-        .prepare(
-          'SELECT * FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ? ORDER BY created_at ASC LIMIT ?',
-          'excl_list',
-        )
-        .all<PeopleExclusion>(capPlusOne, personId, personId, capPlusOne);
-      assertWithinLimit(rows.length, 'TOTAL_MATCHING_CAP', limits);
-      return rows;
     },
 
     async listOwnerRules(
@@ -673,57 +617,6 @@ export function createStoreEntities(
         )
         .all<Record<string, unknown>>(bounded, ...params, bounded)
         .map(mapWorkFailure);
-    },
-
-    async recordChange(i: RecordChangeInput): Promise<Change> {
-      return written(
-        db
-          .prepare(
-            `INSERT INTO changes(id, actor, op, target_kind, target_id, before_json, after_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-            'change_ins',
-          )
-          .get<Change>(
-            i.id ?? randomUUID(),
-            i.actor,
-            i.op,
-            i.target_kind,
-            i.target_id,
-            i.before_json,
-            i.after_json,
-            Date.now(),
-          )!,
-      );
-    },
-
-    async getChange(id: string): Promise<Change | null> {
-      return db.prepare('SELECT * FROM changes WHERE id = ?', 'change_get').get<Change>(id) ?? null;
-    },
-
-    async getLatestUndoableChange(): Promise<Change | null> {
-      return (
-        db
-          .prepare(
-            'SELECT * FROM changes WHERE undone_at IS NULL ORDER BY created_at DESC LIMIT 1',
-            'change_latest',
-          )
-          .get<Change>() ?? null
-      );
-    },
-
-    async markChangeUndone(id: string, undoneAt: number): Promise<Change> {
-      const row = db
-        .prepare('UPDATE changes SET undone_at = ? WHERE id = ? RETURNING *', 'change_undo')
-        .get<Change>(undoneAt, id);
-      if (!row) throw new Error(`Change not found: ${id}`);
-      return written(row);
-    },
-
-    async listChanges(limit = limits.LIST_DEFAULT_LIMIT): Promise<readonly Change[]> {
-      const bounded = Math.max(1, limit);
-      return db
-        .prepare('SELECT * FROM changes ORDER BY created_at DESC LIMIT ?', 'change_list')
-        .all<Change>(bounded, bounded);
     },
 
     async recordSpending(i: RecordSpendingInput): Promise<Spending> {

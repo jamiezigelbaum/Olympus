@@ -6,8 +6,6 @@ import type {
   ImportKeptByRule,
   ImportSettledItemInput,
   ImportSettledItemResult,
-  ImportedItemInspection,
-  ImportedItemKey,
   RecordExtractResultInput,
   RecordJudgeVerdictInput,
   RecordJudgeVerdictResult,
@@ -44,7 +42,6 @@ import {
   type ParentRow,
 } from './write-helpers.ts';
 import {
-  handleInspectImportedItems,
   handleReplaceChunks,
   handleRescreen,
   handleVerdict,
@@ -114,6 +111,100 @@ function endedReceipt(
     purged_derived: flags.purgedDerived ?? false,
     original: null,
   };
+}
+
+interface ItemRelationsInput {
+  readonly db: SqliteDatabase;
+  readonly isExt: boolean;
+  readonly ex: DbItemRow | undefined;
+  readonly effectiveEx: DbItemRow | undefined;
+  readonly wasDeleted: boolean;
+  readonly parent: ParentRow | undefined;
+  readonly itemId: string;
+  readonly accountId: string;
+  readonly externalId: string;
+  readonly followsConv: number;
+  readonly followsFolders: number;
+  readonly u: UpsertItemInput | ImportSettledItemInput | undefined;
+  readonly callerPeople: UpsertItemInput['people'] | undefined;
+  readonly inheritSender: boolean;
+  readonly inheritRecipient: boolean;
+  readonly now: number;
+}
+
+function writeItemRelations(r: ItemRelationsInput): void {
+  const { db, isExt, ex, effectiveEx, wasDeleted, parent, itemId, accountId, externalId, u, now } =
+    r;
+  if (!isExt && parent) {
+    db.prepare(
+      'INSERT OR REPLACE INTO child_inheritance(item_id, follows_conv, follows_folders) VALUES (?, ?, ?)',
+      'write_inh',
+    ).run(itemId, r.followsConv, r.followsFolders);
+  } else if (!isExt && effectiveEx && !parent && effectiveEx.parent_item_id !== null) {
+    db.prepare('DELETE FROM child_inheritance WHERE item_id = ?', 'write_del_inh').run(itemId);
+  }
+  if (!isExt && r.followsFolders === 1 && parent) {
+    if (ex) db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
+    db.prepare(
+      `INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at)
+       SELECT ?, folder_id, ? FROM item_folders WHERE item_id = ?`,
+      'write_copy_pf',
+    ).run(itemId, now, parent.id);
+  } else if (!isExt && u?.folder_ids !== undefined) {
+    if (ex) db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
+    const ins = db.prepare(
+      'INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at) VALUES (?, ?, ?)',
+      'write_ins_f',
+    );
+    for (const fid of u.folder_ids) ins.run(itemId, fid, now);
+  }
+  if (
+    !isExt &&
+    (r.callerPeople !== undefined || r.inheritSender || r.inheritRecipient || wasDeleted)
+  ) {
+    if (ex) db.prepare('DELETE FROM item_people WHERE item_id = ?', 'write_clr_p').run(itemId);
+    if (r.callerPeople && r.callerPeople.length > 0) {
+      const ins = db.prepare(
+        'INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at) VALUES (?, ?, ?, ?)',
+        'write_ins_p',
+      );
+      for (const p of r.callerPeople) ins.run(itemId, p.person_id, p.role, now);
+    }
+    if (parent && (r.inheritSender || r.inheritRecipient)) {
+      db.prepare(
+        `INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at)
+         SELECT ?, person_id, role, ? FROM item_people
+         WHERE item_id = ? AND ((? = 1 AND role = 'sender') OR (? = 1 AND role = 'recipient'))`,
+        'write_copy_pp',
+      ).run(itemId, now, parent.id, r.inheritSender ? 1 : 0, r.inheritRecipient ? 1 : 0);
+    }
+  }
+  if (u?.reply_to_external_ids !== undefined) {
+    const findDst = db.prepare(
+      'SELECT id FROM items WHERE account_id = ? AND external_id = ?',
+      'write_find_dst',
+    );
+    const insEdge = db.prepare(
+      `INSERT INTO edges(src_id, account_id, dst_external_id, dst_id, kind, created_at)
+       VALUES (?, ?, ?, ?, 'replies_to', ?)
+       ON CONFLICT(src_id, dst_external_id, kind) DO UPDATE SET
+         dst_id = COALESCE(excluded.dst_id, edges.dst_id)`,
+      'write_edge',
+    );
+    for (const dstExt of u.reply_to_external_ids) {
+      insEdge.run(
+        itemId,
+        accountId,
+        dstExt,
+        findDst.get<{ id: string }>(accountId, dstExt)?.id ?? null,
+        now,
+      );
+    }
+  }
+  db.prepare(
+    'UPDATE edges SET dst_id = ? WHERE account_id = ? AND dst_external_id = ? AND dst_id IS NULL',
+    'write_backfill_edges',
+  ).run(itemId, accountId, externalId);
 }
 
 function writeItemContent(
@@ -325,81 +416,25 @@ function writeItemContent(
     bodyChanged,
   });
 
-  const writeRelations = (): void => {
-    if (!isExt && parent) {
-      db.prepare(
-        'INSERT OR REPLACE INTO child_inheritance(item_id, follows_conv, follows_folders) VALUES (?, ?, ?)',
-        'write_inh',
-      ).run(itemId, inh.followsConv, inh.followsFolders);
-    } else if (!isExt && effectiveEx && !parent && effectiveEx.parent_item_id !== null) {
-      db.prepare('DELETE FROM child_inheritance WHERE item_id = ?', 'write_del_inh').run(itemId);
-    }
-    if (!isExt && inh.followsFolders === 1 && parent) {
-      if (ex) {
-        db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
-      }
-      db.prepare(
-        `INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at)
-         SELECT ?, folder_id, ? FROM item_folders WHERE item_id = ?`,
-        'write_copy_pf',
-      ).run(itemId, now, parent.id);
-    } else if (!isExt && u?.folder_ids !== undefined) {
-      if (ex) {
-        db.prepare('DELETE FROM item_folders WHERE item_id = ?', 'write_clr_f').run(itemId);
-      }
-      const ins = db.prepare(
-        'INSERT OR IGNORE INTO item_folders(item_id, folder_id, added_at) VALUES (?, ?, ?)',
-        'write_ins_f',
-      );
-      for (const fid of u.folder_ids) ins.run(itemId, fid, now);
-    }
-    if (!isExt && (callerPeople !== undefined || inheritSender || inheritRecipient || wasDeleted)) {
-      if (ex) {
-        db.prepare('DELETE FROM item_people WHERE item_id = ?', 'write_clr_p').run(itemId);
-      }
-      if (callerPeople && callerPeople.length > 0) {
-        const ins = db.prepare(
-          'INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at) VALUES (?, ?, ?, ?)',
-          'write_ins_p',
-        );
-        for (const p of callerPeople) ins.run(itemId, p.person_id, p.role, now);
-      }
-      if (parent && (inheritSender || inheritRecipient)) {
-        db.prepare(
-          `INSERT OR IGNORE INTO item_people(item_id, person_id, role, created_at)
-           SELECT ?, person_id, role, ? FROM item_people
-           WHERE item_id = ? AND ((? = 1 AND role = 'sender') OR (? = 1 AND role = 'recipient'))`,
-          'write_copy_pp',
-        ).run(itemId, now, parent.id, inheritSender ? 1 : 0, inheritRecipient ? 1 : 0);
-      }
-    }
-    if (u?.reply_to_external_ids !== undefined) {
-      const findDst = db.prepare(
-        'SELECT id FROM items WHERE account_id = ? AND external_id = ?',
-        'write_find_dst',
-      );
-      const insEdge = db.prepare(
-        `INSERT INTO edges(src_id, account_id, dst_external_id, dst_id, kind, created_at)
-         VALUES (?, ?, ?, ?, 'replies_to', ?)
-         ON CONFLICT(src_id, dst_external_id, kind) DO UPDATE SET
-           dst_id = COALESCE(excluded.dst_id, edges.dst_id)`,
-        'write_edge',
-      );
-      for (const dstExt of u.reply_to_external_ids) {
-        insEdge.run(
-          itemId,
-          accountId,
-          dstExt,
-          findDst.get<{ id: string }>(accountId, dstExt)?.id ?? null,
-          now,
-        );
-      }
-    }
-    db.prepare(
-      'UPDATE edges SET dst_id = ? WHERE account_id = ? AND dst_external_id = ? AND dst_id IS NULL',
-      'write_backfill_edges',
-    ).run(itemId, accountId, externalId);
-  };
+  const writeRelations = (): void =>
+    writeItemRelations({
+      db,
+      isExt,
+      ex,
+      effectiveEx,
+      wasDeleted,
+      parent,
+      itemId,
+      accountId,
+      externalId,
+      followsConv: inh.followsConv,
+      followsFolders: inh.followsFolders,
+      u,
+      callerPeople,
+      inheritSender,
+      inheritRecipient,
+      now,
+    });
 
   const maybePropagate = (): void => {
     if (
@@ -592,10 +627,6 @@ export function createItemWriters(
             input,
           }) as ImportSettledItemResult,
       ),
-    inspectImportedItems: async (
-      keys: readonly ImportedItemKey[],
-    ): Promise<readonly (ImportedItemInspection | null)[]> =>
-      handleInspectImportedItems(db, limits, keys),
     replaceChunks: (input: ReplaceChunksInput): Promise<ReplaceChunksResult> =>
       run(() => handleReplaceChunks(db, dataDir, limits, input)),
     rescreenItem: (itemId: string): Promise<RescreenItemResult> =>

@@ -3,10 +3,11 @@
 // Database triggers record debt atomically in `journal_state`, `originals_owed`, and `media_owed`.
 // `clearJournal` holds the sole checkpoint call site and the sole unlink call site.
 
-import { lstatSync, mkdirSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { renameSync, unlinkSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { accountHelperFolder, accountOriginalPath, mediaCachePath } from '../account-files.ts';
 import type { StoreJournalState } from '../contracts/store.ts';
+import { walkPathUnderDataDir } from '../layout-walk.ts';
 import type { Limits } from '../limits.ts';
 import { LEVEL_SECRET } from '../types.ts';
 import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
@@ -18,12 +19,13 @@ interface CheckpointRow {
   readonly checkpointed: number;
 }
 
-interface DebtSummary {
-  readonly count: number;
-  readonly minSince: number | null;
+interface CombinedDebtRow {
+  readonly j: number | null;
+  readonly o_cnt: number;
+  readonly o_min: number | null;
+  readonly m_cnt: number;
+  readonly m_min: number | null;
 }
-
-const OWNER_DIR_MODE = 0o700; // number-ok: POSIX owner-only directory permissions
 
 export function readJournalOwedSince(db: SqliteDatabase): number | null {
   const row = db
@@ -32,17 +34,25 @@ export function readJournalOwedSince(db: SqliteDatabase): number | null {
   return row?.clear_owed_since ?? null;
 }
 
-function readDebtSummary(
-  db: SqliteDatabase,
-  table: 'originals_owed' | 'media_owed',
-  stmtName: string,
-): DebtSummary {
+function readCombinedDebt(db: SqliteDatabase): CombinedDebtRow {
   const row = db
-    .prepare(`SELECT COUNT(*) AS cnt, MIN(owed_since) AS min_since FROM ${table}`, stmtName)
-    .get<{ cnt: number; min_since: number | null }>();
-  const count = Number(row?.cnt ?? 0);
-  const minSince = row?.min_since == null ? null : Number(row.min_since);
-  return { count, minSince };
+    .prepare(
+      `SELECT
+         (SELECT clear_owed_since FROM journal_state WHERE id = 1) AS j,
+         (SELECT COUNT(*) FROM originals_owed) AS o_cnt,
+         (SELECT MIN(owed_since) FROM originals_owed) AS o_min,
+         (SELECT COUNT(*) FROM media_owed) AS m_cnt,
+         (SELECT MIN(owed_since) FROM media_owed) AS m_min`,
+      'journal_combined_debt',
+    )
+    .get<CombinedDebtRow>();
+  return {
+    j: row?.j == null ? null : Number(row.j),
+    o_cnt: Number(row?.o_cnt ?? 0),
+    o_min: row?.o_min == null ? null : Number(row.o_min),
+    m_cnt: Number(row?.m_cnt ?? 0),
+    m_min: row?.m_min == null ? null : Number(row.m_min),
+  };
 }
 
 function minTimestamp(...values: readonly (number | null)[]): number | null {
@@ -54,13 +64,11 @@ function minTimestamp(...values: readonly (number | null)[]): number | null {
 }
 
 function readCombinedState(db: SqliteDatabase): StoreJournalState {
-  const journalOwed = readJournalOwedSince(db);
-  const orig = readDebtSummary(db, 'originals_owed', 'orig_owed_summary');
-  const media = readDebtSummary(db, 'media_owed', 'media_owed_summary');
+  const d = readCombinedDebt(db);
   return {
-    clear_owed_since: minTimestamp(journalOwed, orig.minSince, media.minSince),
-    originals_owed: orig.count,
-    media_owed: media.count,
+    clear_owed_since: minTimestamp(d.j, d.o_min, d.m_min),
+    originals_owed: d.o_cnt,
+    media_owed: d.m_cnt,
   };
 }
 
@@ -86,74 +94,6 @@ function withNoWait<T>(db: SqliteDatabase, limits: Limits, wait: boolean, fn: ()
   } finally {
     if (!wait) db.pragma(`busy_timeout = ${limits.DB_BUSY_TIMEOUT_MS}`);
   }
-}
-
-type WalkResult =
-  | { readonly ok: true; readonly fullPath: string }
-  | { readonly ok: false; readonly notFound: boolean };
-
-// Mirrors `memory-core/src/layout-walk.ts` (`walkPathUnderDataDir`) while `lane/l11` has not
-// landed on `v2-m1`; swap to `import { walkPathUnderDataDir } from '../layout-walk.ts'` once merged.
-function walkPathUnderDataDir(
-  dataDir: string,
-  targetPath: string,
-  opts: { readonly createDirs: boolean; readonly leaf: 'dir' | 'file' },
-): WalkResult {
-  if (!isAbsolute(dataDir) || !isAbsolute(targetPath)) return { ok: false, notFound: false };
-  const cleanBase = dataDir.length > 1 ? dataDir.replace(/\/+$/, '') : dataDir;
-  let baseReal: string;
-  try {
-    const baseStat = lstatSync(cleanBase);
-    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) return { ok: false, notFound: false };
-    baseReal = realpathSync(cleanBase);
-  } catch {
-    return { ok: false, notFound: false };
-  }
-  const rel = relative(cleanBase, targetPath);
-  if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) {
-    return { ok: false, notFound: false };
-  }
-  const segments = rel === '' ? [] : rel.split(sep);
-  for (const seg of segments) {
-    if (seg.length === 0 || seg === '.' || seg === '..' || seg.includes('\0')) {
-      return { ok: false, notFound: false };
-    }
-  }
-  if (segments.length === 0) {
-    return opts.leaf === 'file' ? { ok: false, notFound: false } : { ok: true, fullPath: baseReal };
-  }
-  let cur = baseReal;
-  for (let i = 0; i < segments.length; i += 1) {
-    const mustBeDir = i < segments.length - 1 || opts.leaf === 'dir';
-    cur = join(cur, segments[i]!);
-    let st: ReturnType<typeof lstatSync>;
-    try {
-      st = lstatSync(cur);
-    } catch (err) {
-      if (!isEnoent(err)) return { ok: false, notFound: false };
-      if (!opts.createDirs || !mustBeDir) return { ok: false, notFound: true };
-      try {
-        mkdirSync(cur, { mode: OWNER_DIR_MODE });
-      } catch (mkdirErr) {
-        if ((mkdirErr as NodeJS.ErrnoException | null)?.code !== 'EEXIST') {
-          return { ok: false, notFound: false };
-        }
-      }
-      try {
-        st = lstatSync(cur);
-      } catch {
-        return { ok: false, notFound: false };
-      }
-    }
-    if (st.isSymbolicLink()) return { ok: false, notFound: false };
-    if (mustBeDir ? !st.isDirectory() : !st.isFile()) return { ok: false, notFound: false };
-    try {
-      if (realpathSync(cur) !== cur) return { ok: false, notFound: false };
-    } catch {
-      return { ok: false, notFound: false };
-    }
-  }
-  return { ok: true, fullPath: cur };
 }
 
 function isValidHelperRel(helperRel: string): boolean {
@@ -187,8 +127,7 @@ function tryPayOwedPath(dataDir: string, buildPath: () => string): boolean {
  * Pays owed local-original and media-cache removals under the store's write lock (`BEGIN IMMEDIATE`).
  */
 function payOwedFiles(db: SqliteDatabase, dataDir: string, limits: Limits, wait: boolean): void {
-  const origCount = readDebtSummary(db, 'originals_owed', 'orig_owed_summary').count;
-  const mediaCount = readDebtSummary(db, 'media_owed', 'media_owed_summary').count;
+  const { o_cnt: origCount, m_cnt: mediaCount } = readCombinedDebt(db);
   if (origCount === 0 && mediaCount === 0) return;
   try {
     withNoWait(db, limits, wait, () =>
@@ -375,19 +314,17 @@ export function createJournalSettler(
   return {
     afterWrite: () => {
       if (readonly) return;
-      const journalOwed = readJournalOwedSince(db);
-      const origCount = readDebtSummary(db, 'originals_owed', 'orig_owed_summary').count;
-      const mediaCount = readDebtSummary(db, 'media_owed', 'media_owed_summary').count;
-      if (journalOwed === null && origCount === 0 && mediaCount === 0) {
+      const debt = readCombinedDebt(db);
+      if (debt.j === null && debt.o_cnt === 0 && debt.m_cnt === 0) {
         journalBlocked = false;
         origBlocked = false;
         mediaBlocked = false;
         return;
       }
       const needWait =
-        (journalOwed !== null && !journalBlocked) ||
-        (origCount > 0 && !origBlocked) ||
-        (mediaCount > 0 && !mediaBlocked);
+        (debt.j !== null && !journalBlocked) ||
+        (debt.o_cnt > 0 && !origBlocked) ||
+        (debt.m_cnt > 0 && !mediaBlocked);
       run(needWait);
     },
     settle: () => run(true),

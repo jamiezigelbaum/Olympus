@@ -5,7 +5,6 @@ import type { IdentityKey, JoinPeopleResult, UpsertIdentityInput } from '../cont
 import type { Limits } from '../limits.ts';
 import {
   IDENTITY_NAME_SOURCE_ORDER,
-  LEVEL_PRIVATE,
   LINK_REASON_CODES,
   isStrongIdentityKind,
   type Identity,
@@ -14,7 +13,7 @@ import {
 } from '../types.ts';
 import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
 import { assertClosedCode, IDENTITY_NAME_SOURCE_RANK_SQL, mapIdentity } from './helpers.ts';
-import { recomputeByWhere, targetSelector } from './rules.ts';
+import { mergeTargetRules, recomputeByWhere, targetSelector } from './rules.ts';
 
 const REFRESH_PERSON_NAME_SQL = `UPDATE people
   SET display_name = COALESCE(
@@ -154,9 +153,6 @@ function replacePersonIdInJsonValue(
   return { next: value, changed: false };
 }
 
-const RANK_SQL = (col: string): string =>
-  `CASE WHEN ${col} IS NULL THEN 1 WHEN ${col} = ${LEVEL_PRIVATE} THEN 0 ELSE ${col} END`;
-
 function mergePersonRules(
   db: SqliteDatabase,
   limits: Limits,
@@ -164,67 +160,9 @@ function mergePersonRules(
   intoPersonId: string,
   now: number,
 ): void {
-  // 1. If `from` has no tier rule and `into` has a Private rule, no-rule (rank 1) wins over Private (0).
-  db.prepare(
-    `DELETE FROM owner_rules
-     WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'
-       AND tier = ${LEVEL_PRIVATE}
-       AND NOT EXISTS (
-         SELECT 1 FROM owner_rules f
-         WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'
-       )`,
-    'join_p_tier_drop_priv',
-  ).run(intoPersonId, fromPersonId);
+  mergeTargetRules(db, 'person', intoPersonId, fromPersonId, now);
 
-  // 2. If both have a tier rule and `from` outranks `into`, raise `into` from `from`.
-  db.prepare(
-    `UPDATE owner_rules
-     SET tier = (SELECT f.tier FROM owner_rules f
-                 WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'),
-         value_json = (SELECT f.value_json FROM owner_rules f
-                       WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'),
-         source_origin = (SELECT f.source_origin FROM owner_rules f
-                          WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'),
-         updated_at = ?
-     WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'
-       AND EXISTS (
-         SELECT 1 FROM owner_rules f
-         WHERE f.target_kind = 'person' AND f.target_id = ? AND f.rule_kind = 'tier'
-           AND ${RANK_SQL('f.tier')} > ${RANK_SQL('owner_rules.tier')}
-       )`,
-    'join_p_tier_raise',
-  ).run(fromPersonId, fromPersonId, fromPersonId, now, intoPersonId, fromPersonId);
-
-  // 3. If only `from` has a tier rule and it outranks no-rule (> Private), move it to `into`.
-  db.prepare(
-    `UPDATE owner_rules SET target_id = ?, updated_at = ?
-     WHERE target_kind = 'person' AND target_id = ? AND rule_kind = 'tier'
-       AND tier IS NOT NULL AND tier > ${LEVEL_PRIVATE}
-       AND NOT EXISTS (
-         SELECT 1 FROM owner_rules s
-         WHERE s.target_kind = 'person' AND s.target_id = ? AND s.rule_kind = 'tier'
-       )`,
-    'join_p_tier_move',
-  ).run(intoPersonId, now, fromPersonId, intoPersonId);
-
-  // 4. Move non-tier person rules when `into` does not already hold that `rule_kind`.
-  db.prepare(
-    `UPDATE owner_rules SET target_id = ?, updated_at = ?
-     WHERE target_kind = 'person' AND target_id = ? AND rule_kind != 'tier'
-       AND NOT EXISTS (
-         SELECT 1 FROM owner_rules s
-         WHERE s.target_kind = 'person' AND s.target_id = ? AND s.rule_kind = owner_rules.rule_kind
-       )`,
-    'join_p_other_move',
-  ).run(intoPersonId, now, fromPersonId, intoPersonId);
-
-  // 5. Remove any remaining rules targeting `fromPersonId`.
-  db.prepare(
-    "DELETE FROM owner_rules WHERE target_kind = 'person' AND target_id = ?",
-    'join_p_rule_del',
-  ).run(fromPersonId);
-
-  // 6. Rewrite references to `fromPersonId` inside `person_about` / `person_correction` in pages.
+  // Rewrite references to `fromPersonId` inside `person_about` / `person_correction` in pages.
   const pageStmt = db.prepare(
     `SELECT rowid AS _rowid, id, value_json FROM owner_rules
      WHERE rule_kind IN ('person_about','person_correction')
