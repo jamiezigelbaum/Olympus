@@ -126,10 +126,11 @@ const strEnum = (values: readonly string[], description?: string): JsonSchema =>
   enum: [...values],
   ...(description && { description }),
 });
-const strArray = (description?: string): JsonSchema => ({
+const strArray = (description?: string, maxItems?: number): JsonSchema => ({
   type: 'array',
   items: { type: 'string' },
   ...(description && { description }),
+  ...(maxItems !== undefined && { maxItems }),
 });
 const oneOf = (variants: readonly JsonSchema[], description?: string): JsonSchema => ({
   oneOf: [...variants],
@@ -363,7 +364,10 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
         'folder, sender, person, or date range without a topic query — never olympus_search. ' +
         'Not for browsing/counts (olympus_list) or synthesis (olympus_answer).',
       obj<ReadInput>({
-        item_ids: strArray(`Item IDs to read verbatim (max ${lim('READ_MAX_ITEMS')}).`),
+        item_ids: strArray(
+          `Item IDs to read verbatim (max ${lim('READ_MAX_ITEMS')}).`,
+          lim('READ_MAX_ITEMS'),
+        ),
         conversation_id: str('Chat ID to read in order.'),
         last_n: int(
           `Recent messages (default ${lim('READ_DEFAULT_WINDOW_MESSAGES')}, ` +
@@ -420,6 +424,7 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
           question: str('Question to answer with citations.'),
           item_ids: strArray(
             `Item IDs to answer from (max ${lim('READ_MAX_ITEMS')}; not with conversation_id or filter).`,
+            lim('READ_MAX_ITEMS'),
           ),
           filter,
           conversation_id: str(),

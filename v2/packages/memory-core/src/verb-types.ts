@@ -304,6 +304,7 @@ export interface SearchHit {
   readonly secure: boolean;
   readonly snippet: string | null;
   readonly omitted_reason?: OmittedReason;
+  readonly notice?: string;
   readonly span: CitationSpan;
   readonly heading: string | null;
   readonly replies_to: readonly ReplyContext[];
