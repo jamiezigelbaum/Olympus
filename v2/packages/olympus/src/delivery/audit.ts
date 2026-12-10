@@ -57,6 +57,7 @@ export interface PendingDelivery {
 
 export type AuditLogger = ReturnType<typeof createAuditLogger>;
 
+const OWNER_ONLY_FILE_MODE = 0o600; // number-ok: POSIX owner-only file mode (rw-------)
 const AUDIT_OPEN_FLAGS =
   constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW;
 const NON_REGULAR_ERRNOS = new Set(['ELOOP', 'EISDIR', 'ENOTDIR', 'ENXIO']);
@@ -74,7 +75,7 @@ export function openRegularFileSync(
 ): { readonly fd: number; readonly size: number } | null {
   let fd: number;
   try {
-    fd = openSync(filePath, flags | constants.O_NOFOLLOW);
+    fd = openSync(filePath, flags | constants.O_NOFOLLOW, OWNER_ONLY_FILE_MODE);
   } catch (err) {
     const code = (err as { code?: unknown } | null)?.code;
     if (allowMissing && code === 'ENOENT') return null;

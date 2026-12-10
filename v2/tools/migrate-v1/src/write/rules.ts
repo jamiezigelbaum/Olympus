@@ -4,6 +4,7 @@
 
 import {
   isStrongIdentityKind,
+  LEVEL_SECURE,
   type Identity,
   type IdentityKey,
   type NormalizedConversation,
@@ -115,11 +116,13 @@ export async function writeFolderOwnerRules(
   batch: Pick<MigratedSourceBatch, 'source' | 'v1_source_id'>,
   folder: Pick<MigratedFolder, 'external_id' | 'name' | 'path'>,
   folderId: string,
+  minTier?: number,
 ): Promise<number> {
   const inputs: UpsertOwnerRuleInput[] = [];
   for (const rule of ownerRules) {
     if (!ruleMatchesBatchSource(rule, batch)) continue;
     if (!folderMatchesRule(folder, rule)) continue;
+    if (minTier !== undefined && (rule.ruleInput.tier ?? -1) < minTier) continue;
     inputs.push(mappedRule(rule, folderId));
   }
   let writes = 0;
@@ -135,12 +138,14 @@ export async function writeConversationOwnerRules(
   batch: Pick<MigratedSourceBatch, 'source' | 'v1_source_id'>,
   conv: Pick<NormalizedConversation, 'external_id' | 'alias_external_ids'>,
   convId: string,
+  minTier?: number,
 ): Promise<number> {
   const keys = [conv.external_id, ...(conv.alias_external_ids ?? [])].map(lo);
   const inputs: UpsertOwnerRuleInput[] = [];
   for (const rule of ownerRules) {
     if (rule.match.kind !== 'chat') continue;
     if (!ruleMatchesBatchSource(rule, batch)) continue;
+    if (minTier !== undefined && (rule.ruleInput.tier ?? -1) < minTier) continue;
     if (keys.includes(lo(rule.match.value))) inputs.push(mappedRule(rule, convId));
   }
   let writes = 0;
@@ -251,6 +256,8 @@ export async function upsertFolderWithAncestry(
   batch: Pick<MigratedSourceBatch, 'source' | 'v1_source_id'>,
   folder: MigratedFolder,
   folderIds: Map<string, string>,
+  seenFolderIds?: Set<string>,
+  accountExisted = false,
 ): Promise<number> {
   let writes = 0;
   const grouping = folder.grouping_kind ?? 'folder';
@@ -258,8 +265,9 @@ export async function upsertFolderWithAncestry(
   const parentId = parentExt
     ? (folderIds.get(parentExt) ?? deterministicId('fld', accountId, grouping, parentExt))
     : undefined;
+  const targetId = deterministicId('fld', accountId, grouping, folder.external_id);
   const input = {
-    id: deterministicId('fld', accountId, grouping, folder.external_id),
+    id: targetId,
     account_id: accountId,
     external_id: folder.external_id,
     grouping_kind: grouping,
@@ -274,6 +282,7 @@ export async function upsertFolderWithAncestry(
     row = await store.upsertFolder(input);
   } catch (err) {
     if (!parentExt || !parentId || !isForeignKeyError(err)) throw err;
+    const stubExisted = accountExisted || Boolean(seenFolderIds?.has(parentId));
     const stubParent = await store.upsertFolder({
       id: parentId,
       account_id: accountId,
@@ -281,6 +290,7 @@ export async function upsertFolderWithAncestry(
       grouping_kind: grouping,
       name: parentExt,
     });
+    seenFolderIds?.add(stubParent.id);
     folderIds.set(parentExt, stubParent.id);
     writes += 1;
     writes += await writeFolderOwnerRules(
@@ -289,11 +299,21 @@ export async function upsertFolderWithAncestry(
       batch,
       { external_id: parentExt, name: parentExt },
       stubParent.id,
+      stubExisted ? LEVEL_SECURE : undefined,
     );
     row = await store.upsertFolder({ ...input, parent_folder_id: stubParent.id });
   }
+  const folderExisted = accountExisted || Boolean(seenFolderIds?.has(row.id));
+  seenFolderIds?.add(row.id);
   folderIds.set(folder.external_id, row.id);
   writes += 1;
-  writes += await writeFolderOwnerRules(store, ownerRules, batch, folder, row.id);
+  writes += await writeFolderOwnerRules(
+    store,
+    ownerRules,
+    batch,
+    folder,
+    row.id,
+    folderExisted ? LEVEL_SECURE : undefined,
+  );
   return writes;
 }

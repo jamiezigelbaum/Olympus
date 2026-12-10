@@ -159,7 +159,8 @@ export async function writePeoplePage(
         const linkReason = mapLinkReason(row.linkReason, key.kind);
         const existing = await store.findIdentity(key);
         if (!existing) {
-          if (!(await store.getPersonWithIdentities(row.personId))) {
+          const personCreated = !(await store.getPersonWithIdentities(row.personId));
+          if (personCreated) {
             await store.upsertPerson({
               id: row.personId,
               display_name: name ?? key.value_norm,
@@ -179,7 +180,12 @@ export async function writePeoplePage(
             source: key.source,
           });
           writes += 1;
-          writes += await writePersonOwnerRulesForIdentity(store, ownerRules, created);
+          writes += await writePersonOwnerRulesForIdentity(
+            store,
+            ownerRules,
+            created,
+            personCreated ? undefined : LEVEL_SECURE,
+          );
         } else {
           writes += await updateExistingIdentity(
             store,
@@ -282,7 +288,7 @@ export async function resolveItemSender(
   for (const idFact of sender.identities) {
     const key: IdentityKey = { kind: idFact.kind, value_norm: idFact.value_norm, source };
     let identity = await store.findIdentity(key);
-    let created = false;
+    let personCreated = false;
     if (!identity) {
       const scopeSrc = isStrongIdentityKind(idFact.kind) ? '' : source;
       let personId: string;
@@ -298,6 +304,7 @@ export async function resolveItemSender(
             is_exchanged: false,
           });
           writes += 1;
+          personCreated = true;
         }
       }
       identity = await store.upsertIdentity({
@@ -311,13 +318,12 @@ export async function resolveItemSender(
         source,
       });
       writes += 1;
-      created = true;
     }
     writes += await writePersonOwnerRulesForIdentity(
       store,
       ownerRules,
       identity,
-      created ? undefined : LEVEL_SECURE,
+      personCreated ? undefined : LEVEL_SECURE,
     );
     if (senderIdentityId === null) senderIdentityId = identity.id;
     personIds.add(identity.person_id);

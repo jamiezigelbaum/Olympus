@@ -292,7 +292,10 @@ export async function prepareFilter(
   if (rawFilter) {
     if (rawFilter.source !== undefined && deps.connectorRegistry) {
       for (const src of toList(rawFilter.source)) {
-        if (!deps.connectorRegistry.find(src)) throw new Error(`Unknown source "${src}"`);
+        if (!deps.connectorRegistry.find(src)) {
+          const accounts = await deps.store.listAccounts({ source: src });
+          if (accounts.length === 0) throw new Error(`Unknown source "${src}"`);
+        }
       }
     }
     const after = parseTs(rawFilter.after, 'after');

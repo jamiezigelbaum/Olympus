@@ -74,9 +74,12 @@ export async function migrateV1(options: MigrationOptions): Promise<MigrationRes
 
   try {
     const accounts = new Map<string, Account>();
+    const preExistingAccountIds = new Set<string>();
     for (const acct of await store.listAccounts()) {
       accounts.set(accountKey(acct.source, acct.part, acct.external_account_id), acct);
+      preExistingAccountIds.add(acct.id);
     }
+    const seenFolderIds = new Set<string>();
 
     const reader = (options.createReader ?? createV1Reader)({
       limits: options.limits,
@@ -99,6 +102,8 @@ export async function migrateV1(options: MigrationOptions): Promise<MigrationRes
       dataDir: options.dataDir,
       limits: options.limits,
       accounts,
+      preExistingAccountIds,
+      seenFolderIds,
       ownerRules: snapshot.ownerRules,
       vectorPolicy,
       counts,

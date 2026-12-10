@@ -25,6 +25,7 @@ import { V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
   writeV1OwnerConfig,
+  writeV1People,
   writeV1Store,
 } from '../../../proving-ground/archive/v1-writer.ts';
 import { expect, test, withTempDir } from '../../../testkit.ts';
@@ -396,4 +397,92 @@ test('Kept originals are copied for non-Secret items and never copied for Secret
     } finally {
       await store.close();
     }
+  }));
+
+test('Gate 1 regression: adding a new identity matching a force-lowest sender rule to an existing person never lowers their Secure item', () =>
+  withTempDir('migrate-v1-late-person-rule-', async (dir) => {
+    const p = makePaths(dir);
+    // 1. Pre-populate a Secure item authored by person-alice via her primary email
+    const subject = { id: 'alice-secure-doc', account: 'acct-1', provider: 'gmail' };
+    const base = storeRows(subject, 'Sensitive medical summary for Alice.');
+    const stem = storeStem(p.root, 'internal', 'gmail.email');
+    writeV1Store(`${stem}.sqlite`, {
+      sync_runs: base.sync_runs.map((r) => ({ ...r, connector_id: 'gmail.email' })),
+      items: [
+        {
+          ...base.items[0]!,
+          family: 'email',
+          sender_id: 'alice@primary.example',
+        },
+      ],
+      chunks: base.chunks,
+    });
+    writeV1Ledger(`${stem}.tier-ledger.sqlite`, {
+      tier_items: [
+        {
+          ...ledgerRow(subject),
+          family: 'email',
+          metadata_tier: V1_TIERS.mid,
+          content_tier: V1_TIERS.mid,
+        },
+      ],
+    });
+    // 2. People index links alice@primary.example AND alice@newsletter.example to the SAME person,
+    //    while tier-rules.json sets a force-lowest rule on @newsletter.example.
+    writeV1People(join(p.root, 'people-index.sqlite'), {
+      people_persons: [
+        {
+          person_id: 'person-alice',
+          display_name: 'Alice Example',
+          is_owner: 0,
+          name_shareable: 1,
+          item_count: 1,
+          linked_by_json: '[]',
+        },
+      ],
+      people_identities: [
+        {
+          identity_key: 'sender:gmail:alice@primary.example',
+          person_id: 'person-alice',
+          provider: 'gmail',
+          sender_id: 'alice@primary.example',
+          sender_label: 'Alice',
+          keys_json: JSON.stringify(['alice@primary.example', 'alice@newsletter.example']),
+          names_json: JSON.stringify(['Alice']),
+          is_owner: 0,
+          item_count: 1,
+          link_reason: 'email',
+        },
+      ],
+    });
+    writeV1OwnerConfig(join(p.root, 'olympus-config'), 'tier-rules.json', {
+      schemaVersion: 1,
+      rules: [
+        {
+          id: 'force-low-newsletter',
+          source: 'gmail',
+          match: { sender: '@newsletter.example' },
+          tier: V1_TIERS.low,
+          strength: 'force',
+        },
+      ],
+    });
+
+    const first = await migrateV1({ ...p, limits: DEFAULT_LIMITS });
+    expect(first.exitCode).toBe(0);
+
+    // Re-verify strictly in --verify-only mode: alice-secure-doc MUST remain Secure (10), never lowered to Private (0)
+    const rows: ParityRow[] = [];
+    const verified = await migrateV1({
+      ...p,
+      limits: DEFAULT_LIMITS,
+      verifyOnly: true,
+      onParityRow: (r) => rows.push(r),
+    });
+    expect(verified.exitCode).toBe(0);
+    expect(verified.codes).toEqual([]);
+    const aliceRow = rows.find((r) => r.v1Id === 'alice-secure-doc');
+    assert.ok(aliceRow, 'alice-secure-doc parity row must exist');
+    expect(aliceRow.v1Level).toBe(LEVEL_SECURE);
+    expect(aliceRow.v2Level).toBe(LEVEL_SECURE);
   }));

@@ -2,6 +2,7 @@
 
 import {
   LEVEL_SECRET,
+  LEVEL_SECURE,
   type Account,
   type ImportedItemInspection,
   type ImportedItemKey,
@@ -32,6 +33,8 @@ export interface BatchWriteContext {
   readonly dataDir: string;
   readonly limits: Limits;
   readonly accounts: Map<string, Account>;
+  readonly preExistingAccountIds: ReadonlySet<string>;
+  readonly seenFolderIds: Set<string>;
   readonly ownerRules: readonly MigratedOwnerRule[];
   readonly vectorPolicy: VectorCarryPolicy;
   readonly counts: MigrationCounts;
@@ -260,10 +263,18 @@ export async function writeSourceBatch(
       writes += 1;
     }
     convIds.set(conv.external_id, convId);
-    writes += await writeConversationOwnerRules(ctx.store, ctx.ownerRules, batch, conv, convId);
+    writes += await writeConversationOwnerRules(
+      ctx.store,
+      ctx.ownerRules,
+      batch,
+      conv,
+      convId,
+      existing ? LEVEL_SECURE : undefined,
+    );
   }
 
   const folderIds = new Map<string, string>();
+  const accountExisted = ctx.preExistingAccountIds.has(account.id);
   for (const folder of orderBatchFolders(batch.batch.folders ?? [])) {
     writes += await upsertFolderWithAncestry(
       ctx.store,
@@ -272,6 +283,8 @@ export async function writeSourceBatch(
       batch,
       folder,
       folderIds,
+      ctx.seenFolderIds,
+      accountExisted,
     );
   }
 
