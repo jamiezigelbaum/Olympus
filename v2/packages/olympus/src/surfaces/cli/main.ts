@@ -55,6 +55,7 @@ import {
   runCliSetup,
   type CliSetupProvisioner,
 } from './setup.ts';
+import { formatSignInPlain, runCliSignIn } from './sign-in.ts';
 
 export const createCliSurfaceClient = (
   options: Omit<EngineSurfaceClientOptions, 'surfaceKind'> = {},
@@ -73,8 +74,18 @@ export interface RunCliResult {
   readonly stderr: string;
 }
 
-const KNOWN_COMMANDS = new Set(['setup', 'status', 'doctor', 'list', 'read', 'search', 'answer']);
-const USAGE = 'Usage: olympus <setup|status|doctor|list|read|search|answer> [options] [--json]\n';
+const KNOWN_COMMANDS = new Set([
+  'setup',
+  'sign-in',
+  'status',
+  'doctor',
+  'list',
+  'read',
+  'search',
+  'answer',
+]);
+const USAGE =
+  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer> [options] [--json]\n';
 const LIMITS_UNAVAILABLE_NOTE = 'Engine is not answering with limits; defaults are not shown.';
 
 const VERB_HELP: Readonly<
@@ -175,6 +186,20 @@ export async function runCli(
         provisioner: options.setupProvisioner,
       });
       return emit(res, formatSetupPlain);
+    }
+
+    if (p.command === 'sign-in') {
+      const source = p.positionals[0] ?? flagStr(p, 'source') ?? '';
+      if (!source.trim()) {
+        return { exitCode: 2, stdout: '', stderr: 'sign-in requires a source\n' };
+      }
+      const res = await runCliSignIn({
+        source,
+        dataDir: flagStr(p, 'data-dir'),
+        port: flagInt(p, 'port'),
+        installFacts: options.installFacts,
+      });
+      return emit(res, formatSignInPlain);
     }
 
     const client = getClient();

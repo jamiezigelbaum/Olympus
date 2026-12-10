@@ -74,7 +74,12 @@
       "dependencies": {
         "@cfworker/json-schema": "4.1.8",
         "@modelcontextprotocol/sdk": "^1.32.2",
+        "@olympus/connector-whatsapp": "workspace:*",
+        "@olympus/connector-x": "workspace:*",
+        "@olympus/extract": "workspace:*",
+        "@olympus/lifecycle": "workspace:*",
         "@olympus/memory-core": "workspace:*",
+        "@olympus/models": "workspace:*",
         "@simplewebauthn/server": "^14.1.0",
       },
       "devDependencies": {

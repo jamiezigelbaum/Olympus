@@ -28,8 +28,8 @@ const keepAlive = (...values: readonly unknown[]): void => {
 const emitFrame = (payload: Record<string, unknown>): void => {
   writeSync(1, `${FRAME_SEPARATOR}${JSON.stringify(payload)}\n`);
 };
-function emitFatal(reason: string): never {
-  emitFrame({ fatal: reason });
+function emitFatal(reason: string, code = 'runner_fatal'): never {
+  emitFrame({ fatal: reason, code });
   process.exit(1);
 }
 const cstr = (value: string): Buffer => Buffer.from(`${value}\0`, 'utf8');
@@ -116,6 +116,7 @@ function verifyLibraryChecksum(libraryPath: string, expectedSha256: string | und
   if (actual !== expected) {
     emitFatal(
       `LiteRT-LM native library SHA-256 mismatch at ${libraryPath}: expected ${expected}, got ${actual}`,
+      'runner_library_checksum',
     );
   }
 }
@@ -242,7 +243,14 @@ function embedPreparedItem(
       if (!response) throw new Error('LiteRT-LM returned null embedding response');
       const dim = Number(lib.litert_lm_embedding_response_get_size(response));
       if (dim !== cfg.dimension) {
-        throw new Error(`LiteRT-LM returned embedding dimension ${dim}, expected ${cfg.dimension}`);
+        const err = new Error(
+          `LiteRT-LM returned embedding dimension ${dim}, expected ${cfg.dimension}`,
+        );
+        throw Object.assign(err, {
+          code: 'embed_dimension_mismatch',
+          actual: dim,
+          expected: cfg.dimension,
+        });
       }
       const valPtr = lib.litert_lm_embedding_response_get_values(response) as Pointer | null;
       if (!valPtr) throw new Error('LiteRT-LM returned empty embedding vector');
@@ -269,9 +277,14 @@ function loadConfig(raw: string | undefined): EmbedHelperConfig {
   }
 }
 
-function requireFile(filePath: string | undefined, missingConfig: string, label: string): string {
-  if (!filePath) emitFatal(missingConfig);
-  if (!existsSync(filePath)) emitFatal(`${label} not found at ${filePath}`);
+function requireFile(
+  filePath: string | undefined,
+  missingConfig: string,
+  label: string,
+  code?: string,
+): string {
+  if (!filePath) emitFatal(missingConfig, code);
+  if (!existsSync(filePath)) emitFatal(`${label} not found at ${filePath}`, code);
   return filePath;
 }
 
@@ -281,6 +294,7 @@ function main(): void {
     args.libraryPath,
     `LiteRT-LM native library not configured for ${process.platform}-${process.arch}`,
     'LiteRT-LM native library',
+    'runner_library_missing',
   );
   const modelPath = requireFile(
     args.modelPath,
@@ -294,7 +308,10 @@ function main(): void {
   try {
     lib = openLiteRtLibrary(libraryPath);
   } catch (err) {
-    emitFatal(`Failed to load LiteRT-LM native library at ${libraryPath}: ${errMsg(err)}`);
+    emitFatal(
+      `Failed to load LiteRT-LM native library at ${libraryPath}: ${errMsg(err)}`,
+      'runner_library_load',
+    );
   }
 
   lib.litert_lm_set_min_log_level(cfg.min_log_level);
@@ -345,7 +362,15 @@ function main(): void {
       const b64 = Buffer.from(flat.buffer, flat.byteOffset, flat.byteLength).toString('base64');
       emitFrame({ id: reqId, dimension: cfg.dimension, vectors: b64 });
     } catch (err) {
-      emitFrame({ id: reqId, error: errMsg(err) });
+      const extra =
+        err instanceof Error && 'code' in err
+          ? {
+              code: (err as { code?: unknown }).code,
+              actual: (err as { actual?: unknown }).actual,
+              expected: (err as { expected?: unknown }).expected,
+            }
+          : {};
+      emitFrame({ id: reqId, error: errMsg(err), ...extra });
     }
   });
   rl.on('close', shutdown);

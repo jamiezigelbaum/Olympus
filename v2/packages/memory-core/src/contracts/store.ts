@@ -76,6 +76,7 @@ import type {
   UpsertIdentityInput,
   UpsertItemInput,
   UpsertItemResult,
+  ImportSettledItemResult,
   UpsertOwnerRuleInput,
   UpsertPersonInput,
 } from './store-types.ts';
@@ -226,8 +227,26 @@ export interface Store {
   upsertItem(input: UpsertItemInput): Promise<UpsertItemResult>;
   recordJudgeVerdict(input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult>;
   recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
-  /** Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance). */
-  importSettledItem(input: ImportSettledItemInput): Promise<UpsertItemResult>;
+  /**
+   * Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance).
+   * What holds after an import, for every settled level and source under every set of rules in
+   * place (L0 Amendment 58):
+   * - The stored level and source are what the resolver answers. The import is not an exception
+   *   to the resolver guarantee.
+   * - The stored level is at or above the settled level (plan P15): no item ends below its v1
+   *   level.
+   * - A level that was his own decision in v1 (`manual`, `owner_rule`) is decided by a rule after
+   *   the import: `explainItemLevel` names one, at or above that level.
+   * The only thing the import adds to make these true is one rule on the item itself
+   * (`target_kind: 'item'`, `rule_kind: 'tier'`) at the settled level, with origin `migrator`,
+   * written in the same transaction, and only when one of them would fail without it. A settled
+   * judge's verdict goes in as the judge's verdict. Nothing else: no other resolver input.
+   * A rule on an item is one row: where a rule on the item that already holds the level is in
+   * place, the import adds nothing; a later `upsertOwnerRule` on the item changes that same row
+   * and the store works the level out again.
+   * `kept_by_rule` says when the import wrote the rule, and why (`ImportKeptByRule`).
+   */
+  importSettledItem(input: ImportSettledItemInput): Promise<ImportSettledItemResult>;
   /**
    * Rule 3: callable only under `tools/migrate-v1/` (and tests/conformance), as `importSettledItem`
    * (L0 Amendment 47 part 2). The mover checks what it wrote without reading it.
@@ -378,7 +397,30 @@ export interface Store {
     scope: ReadScope,
     itemIds: readonly string[],
   ): Promise<ReadonlyMap<string, ItemAttachmentInfo>>;
+  /**
+   * Coverage of what `filter` selects (L0 Amendment 60). Calls `assertMintedReadScope(scope)`
+   * first. The counts and `searched_sources` are over the live, non-Secret items the filter
+   * selects; with no filter, all of them. `stale_accounts` are the accounts in a stale status that
+   * the filter can reach: an account is out of reach only when the filter names a container
+   * (`source`, `account_id`, `conversation_id`, `conversation_query`, `folder`, `parent_item_id`)
+   * and nothing so named belongs to the account. A field that describes items (`person`, `author`,
+   * `from_me`, `has_attachment`, `media_kind`, `date_field`, `after`, `before`) puts no account
+   * out of reach: a stale account is one whose matching items may not have arrived.
+   * Coverage has one definition, here: the store holds the one list of stale statuses, and each
+   * container field has one predicate from which both the clause on items and the clause on
+   * accounts are made.
+   */
   getCoverageStats(scope: ReadScope, filter?: ItemFilter): Promise<StoreCoverageStats>;
+  /**
+   * The same counts, by the same code, over the listed items (L0 Amendment 60). Missing, non-live
+   * and Secret ids count for nothing. `stale_accounts` are the accounts in a stale status that those
+   * items belong to. At most LIST_MAX_LIMIT ids, refused above it. Calls
+   * `assertMintedReadScope(scope)` first, also for an empty list.
+   */
+  getCoverageStatsForItems(
+    scope: ReadScope,
+    itemIds: readonly string[],
+  ): Promise<StoreCoverageStats>;
 
   // Accounts, conversations, folders, people
   upsertAccount(input: UpsertAccountInput): Promise<Account>;

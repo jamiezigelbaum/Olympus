@@ -17,14 +17,7 @@ import {
   type FixedEndingKey,
 } from './endings.ts';
 import { createSpendGate, estimateStepSpend, type SpendReservation } from './spend-gate.ts';
-import {
-  BodyErr,
-  classifyBodyErr,
-  isLoopback,
-  isRedirect,
-  specKey,
-  stallMsg,
-} from './transport-helpers.ts';
+import { BodyErr, classifyBodyErr, isLoopback, isRedirect, specKey } from './transport-helpers.ts';
 import type { BillingBinding, ProviderAdapter, TrustCheckFailure } from './types.ts';
 
 const BIND_SYM = Symbol('olympus.models.bindRuntime');
@@ -41,14 +34,13 @@ interface TransportProvider extends MC.ModelProvider {
 
 type PreflightOut =
   | { ok: true; verifiedTrustKind: MC.ModelTrustKind }
-  | { ok: false; cancelled: true; cause?: unknown }
+  | { ok: false; cancelled: true }
   | {
       ok: false;
       cancelled?: false;
       ending: FixedEndingKey;
-      message?: string;
-      messagePrefix?: string;
-      cause?: unknown;
+      detail?: codecs.ModelErrorDetail;
+      nums?: codecs.ModelErrorNumbers;
     };
 
 interface Endpoint {
@@ -59,8 +51,6 @@ interface Endpoint {
 }
 
 interface ReadBase {
-  job: MC.ModelJob;
-  spec: MC.ModelSpec;
   startedMs: number;
   firstMs: number;
   streamMs: number;
@@ -96,11 +86,11 @@ async function readBody(
 
   try {
     while (true) {
-      if (opts.signal?.aborted) throw new BodyErr('cancelled', 'Cancelled', opts.signal.reason);
+      if (opts.signal?.aborted) throw new BodyErr('cancelled');
       const waitMs = gotFirst
         ? opts.streamMs
         : Math.max(0, opts.firstMs - (Date.now() - opts.startedMs));
-      const msg = stallMsg(!gotFirst, opts.job, opts.spec, gotFirst ? opts.streamMs : opts.firstMs);
+      const reportMs = gotFirst ? opts.streamMs : opts.firstMs;
 
       let timer: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
@@ -112,10 +102,10 @@ async function readBody(
           opts.reqAc.abort(e);
           void reader.cancel(e).catch(() => undefined);
         };
-        if (!gotFirst && waitMs === 0) return fail(new BodyErr('stall', msg));
-        timer = setTimeout(() => fail(new BodyErr('stall', msg)), waitMs);
+        if (!gotFirst && waitMs === 0) return fail(new BodyErr('stall', reportMs));
+        timer = setTimeout(() => fail(new BodyErr('stall', reportMs)), waitMs);
         unrefTimer(timer);
-        onAbort = () => fail(new BodyErr('cancelled', 'Cancelled', opts.signal?.reason));
+        onAbort = () => fail(new BodyErr('cancelled'));
         opts.signal?.addEventListener('abort', onAbort, { once: true });
       });
 
@@ -126,10 +116,10 @@ async function readBody(
         chunk = await Promise.race([readP, guard]);
         if (guardErr) throw guardErr;
       } catch (err) {
-        if (opts.signal?.aborted) throw new BodyErr('cancelled', 'Cancelled', opts.signal.reason);
+        if (opts.signal?.aborted) throw new BodyErr('cancelled');
         if (guardErr) throw guardErr;
         if (safeInstanceOf(err, BodyErr) || codecs.isCodecFailure(err)) throw err;
-        throw new BodyErr('reset', undefined, err, 'Stream: ');
+        throw new BodyErr('reset');
       } finally {
         clearTimeout(timer);
         if (onAbort) opts.signal?.removeEventListener('abort', onAbort);
@@ -146,9 +136,9 @@ async function readBody(
       opts.onChunk(decoder.decode(chunk.value, { stream: true }));
       opts.onProgress?.();
       if (opts.signal?.aborted) {
-        opts.reqAc.abort(opts.signal.reason);
-        await reader.cancel(opts.signal.reason).catch(() => undefined);
-        throw new BodyErr('cancelled', 'Cancelled', opts.signal.reason);
+        opts.reqAc.abort();
+        await reader.cancel().catch(() => undefined);
+        throw new BodyErr('cancelled');
       }
     }
   } finally {
@@ -202,16 +192,16 @@ export function createTransportProvider(
     try {
       return await fn();
     } catch (err) {
-      const base = { job, spec, signal, cause: err };
+      const base = { job, spec, signal };
       if (signal?.aborted) {
+        await finishCall({ ...base, ending: 'any: caller cancels', phase: 'check' });
+      } else if (codecs.isCodecFailure(err)) {
         await finishCall({
           ...base,
-          ending: 'any: caller cancels',
-          phase: 'check',
-          cause: signal.reason,
+          ending: 'check: request refused',
+          detail: err.detail,
+          nums: err.nums,
         });
-      } else if (codecs.isCodecFailure(err)) {
-        await finishCall({ ...base, ending: 'check: request refused' });
       } else {
         await finishCall({ ...base, ending: 'any: unexpected fault', phase: 'check' });
       }
@@ -232,10 +222,7 @@ export function createTransportProvider(
     verified: MC.ModelTrustKind,
     atMs: number,
   ): PreflightOut {
-    if (verified !== spec.trust_kind) {
-      const msg = `${spec.provider} verified "${verified}", not "${spec.trust_kind}"; nothing was sent`;
-      return { ok: false, ending: 'prove: trust mismatch', message: msg };
-    }
+    if (verified !== spec.trust_kind) return { ok: false, ending: 'prove: trust mismatch' };
     proofs.setProof(specKey(spec), { verifiedTrustKind: verified, verifiedAtMs: atMs });
     return { ok: true, verifiedTrustKind: verified };
   }
@@ -243,34 +230,29 @@ export function createTransportProvider(
   async function runPreflight(spec: MC.ModelSpec, signal?: AbortSignal): Promise<PreflightOut> {
     const bad = (
       ending: FixedEndingKey,
-      message?: string,
-      cause?: unknown,
-      messagePrefix?: string,
-    ): PreflightOut => ({ ok: false, ending, message, messagePrefix, cause });
-    const aborted = (cause?: unknown): PreflightOut => ({ ok: false, cancelled: true, cause });
-    if (signal?.aborted) return aborted(signal.reason);
-    if (!adapter.configured) {
-      const m =
-        adapter.unconfiguredReason ?? `Provider "${adapter.descriptor.providerId}" not configured`;
-      return bad('prove: no response headers', m);
-    }
+      detail?: codecs.ModelErrorDetail,
+      nums?: codecs.ModelErrorNumbers,
+    ): PreflightOut => ({ ok: false, ending, detail, nums });
+    const aborted = (): PreflightOut => ({ ok: false, cancelled: true });
+    if (signal?.aborted) return aborted();
+    if (!adapter.configured) return bad('prove: no response headers');
     const plan = adapter.preflight;
     if (plan.kind === 'local') {
       const chk = plan.check(spec);
       return chk.available
         ? recordVerifiedProof(spec, 'local', now())
-        : bad('prove: no response headers', chk.reason ?? 'Local runner unavailable');
+        : bad('prove: no response headers');
     }
 
     const ms = limits.MODEL_CONNECT_TIMEOUT_MS;
     const ac = new AbortController();
     let timedOut = false;
     let gotHeaders = false;
-    const onAbort = () => ac.abort(signal?.reason);
+    const onAbort = () => ac.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       timedOut = true;
-      ac.abort(new Error(`Preflight timed out after ${ms}ms`));
+      ac.abort();
     }, ms);
     unrefTimer(timer);
 
@@ -279,7 +261,7 @@ export function createTransportProvider(
       if (plan.kind === 'attested') {
         await raceAbort(plan.getClient().ready(), ac.signal);
         return signal?.aborted
-          ? aborted(signal.reason)
+          ? aborted()
           : recordVerifiedProof(spec, 'sealed_hardware', checkedAt);
       }
       const url = `${(adapter.baseUrl ?? '').replace(/\/+$/, '')}${plan.path}`;
@@ -295,35 +277,32 @@ export function createTransportProvider(
       gotHeaders = true;
       if (isRedirect(res)) {
         void res.body?.cancel().catch(() => undefined);
-        const msg = `${spec.provider} preflight redirected (HTTP ${res.status}); nothing was sent`;
-        return bad('prove: error status or redirect', msg);
+        return bad('prove: error status or redirect', undefined, { status: res.status });
       }
-      const cancelBody = () => void res.body?.cancel(ac.signal.reason).catch(() => undefined);
+      const cancelBody = () => void res.body?.cancel().catch(() => undefined);
       const text = await raceAbort(res.text(), ac.signal, cancelBody);
-      if (signal?.aborted) return aborted(signal.reason);
+      if (signal?.aborted) return aborted();
       const trust = plan.verify(res.status, text, spec);
       return trust.ok
         ? recordVerifiedProof(spec, trust.verifiedTrustKind, checkedAt)
-        : bad(TRUST_ENDING[trust.failure], trust.reason);
+        : bad(
+            TRUST_ENDING[trust.failure],
+            trust.detail,
+            trust.status !== undefined ? { status: trust.status } : undefined,
+          );
     } catch (err) {
-      if (signal?.aborted) return aborted(signal.reason);
+      if (signal?.aborted) return aborted();
       if (gotHeaders) {
         return bad(
           'prove: body cut, silent or unreadable',
-          timedOut ? `${spec.provider} preflight body timed out after ${ms}ms` : undefined,
-          err,
-          timedOut ? undefined : `${spec.provider} preflight body failed: `,
+          undefined,
+          timedOut ? { waitMs: ms } : undefined,
         );
       }
       if (plan.kind === 'attested' && plan.isTrustFailure(err)) {
-        return bad('prove: trust mismatch', undefined, err, plan.trustFailurePrefix);
+        return bad('prove: trust mismatch', 'attestation_failed');
       }
-      return bad(
-        'prove: no response headers',
-        timedOut ? `${spec.provider} preflight timed out after ${ms}ms` : undefined,
-        err,
-        timedOut ? undefined : `${spec.provider} unreachable: `,
-      );
+      return bad('prove: no response headers', undefined, timedOut ? { waitMs: ms } : undefined);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -335,22 +314,14 @@ export function createTransportProvider(
     ctx: FinishCallCommon,
   ): Promise<MC.ModelSpendReport | undefined> {
     if (out.cancelled) {
-      return finishCall({
-        ...ctx,
-        proofs,
-        ending: 'any: caller cancels',
-        phase: 'prove',
-        cause: out.cause,
-      });
+      return finishCall({ ...ctx, proofs, ending: 'any: caller cancels', phase: 'prove' });
     }
     return finishCall({
       ...ctx,
       proofs,
       ending: out.ending,
-      message: out.message,
-      messagePrefix: out.messagePrefix,
-      redactKey: adapter.apiKey,
-      cause: out.cause,
+      detail: out.detail,
+      nums: out.nums,
     });
   }
 
@@ -384,7 +355,6 @@ export function createTransportProvider(
         spendBucket,
         audioSeconds: step.audioSeconds,
         imageCount: step.imageCount,
-        redactKey: ep.apiKey,
       };
       const consume = () => {
         stepEnded = true;
@@ -394,30 +364,33 @@ export function createTransportProvider(
       };
       const end = (
         ending: FixedEndingKey,
-        message?: string,
-        extra?: { messagePrefix?: string; cause?: unknown; usage?: codecs.TokenUsage },
-      ) => finishCall({ ...consume(), ending, message, ...extra });
-      const cancel = (atPhase: CallPhase, cause?: unknown, usage?: codecs.TokenUsage) =>
-        finishCall({ ...consume(), ending: 'any: caller cancels', phase: atPhase, cause, usage });
-      const fault = (atPhase: CallPhase, cause: unknown, usage?: codecs.TokenUsage) =>
-        finishCall({ ...consume(), ending: 'any: unexpected fault', phase: atPhase, cause, usage });
+        extra?: {
+          detail?: codecs.ModelErrorDetail;
+          nums?: codecs.ModelErrorNumbers;
+          usage?: codecs.TokenUsage;
+        },
+      ) => finishCall({ ...consume(), ending, ...extra });
+      const cancel = (atPhase: CallPhase, usage?: codecs.TokenUsage) =>
+        finishCall({ ...consume(), ending: 'any: caller cancels', phase: atPhase, usage });
+      const fault = (atPhase: CallPhase, usage?: codecs.TokenUsage) =>
+        finishCall({ ...consume(), ending: 'any: unexpected fault', phase: atPhase, usage });
       const endBodyErr = async (err: unknown, usage?: codecs.TokenUsage): Promise<never> => {
         const c = classifyBodyErr(err, signal);
-        if (c.kind === 'cancelled') await cancel('body', c.cause, usage);
+        if (c.kind === 'cancelled') await cancel('body', usage);
         else if (c.kind === 'unexpected') throw err;
-        else
-          await end(c.ending, c.message, { messagePrefix: c.messagePrefix, cause: c.cause, usage });
+        else {
+          const nums =
+            c.ending === 'body: undecodable success' && step.undecidedIndices?.length
+              ? { ...c.nums, indices: step.undecidedIndices }
+              : c.nums;
+          await end(c.ending, { detail: c.detail, nums, usage });
+        }
         throw err;
       };
 
       // Phase 0: check
-      if (signal?.aborted) await cancel('check', signal.reason);
-      if (billed && !spending) {
-        await end(
-          'check: request refused',
-          `ModelSpendLedger is required for billed provider "${spec.provider}"`,
-        );
-      }
+      if (signal?.aborted) await cancel('check');
+      if (billed && !spending) await end('check: request refused');
 
       const url = ep.pathPrefix
         ? `${ep.pathPrefix}${step.path}`
@@ -434,7 +407,7 @@ export function createTransportProvider(
       }
 
       const reqAc = new AbortController();
-      const onAbort = () => reqAc.abort(signal?.reason);
+      const onAbort = () => reqAc.abort();
       const firstMs = limits.MODEL_FIRST_BYTE_STALL_MS;
       const streamMs = limits.MODEL_STREAM_STALL_MS;
       let firstTimedOut = false;
@@ -442,8 +415,6 @@ export function createTransportProvider(
       let startedMs = 0;
       let phase: CallPhase = 'prove';
       let stepUsage: codecs.TokenUsage | undefined;
-      let caught: unknown;
-      let hasCaught = false;
 
       // Phase 1: admit
       if (billed) {
@@ -454,8 +425,8 @@ export function createTransportProvider(
           signal,
         });
         if (adm.ok) reservation = adm.reservation;
-        else if (adm.ending === 'any: caller cancels') await cancel('admit', adm.cause);
-        else await end(adm.ending, adm.message, { cause: adm.cause });
+        else if (adm.ending === 'any: caller cancels') await cancel('admit');
+        else await end(adm.ending, { nums: adm.nums });
       }
 
       try {
@@ -472,7 +443,7 @@ export function createTransportProvider(
             if (!out.ok) await endPreflightFailure(out, consume());
           }
           phase = proved ? 'prove' : 'leave';
-          if (signal?.aborted) await cancel(phase, signal.reason);
+          if (signal?.aborted) await cancel(phase);
           phase = 'leave';
           if (!isProofFresh(spec)) {
             if (
@@ -482,13 +453,12 @@ export function createTransportProvider(
               refreshed = true;
               continue;
             }
-            const msg = `Trust proof expired before send (${spec.provider}/${spec.short_name}); nothing was sent`;
-            await end('prove: trust mismatch', msg);
+            await end('prove: trust mismatch');
           }
           startedMs = Date.now();
           firstTimer = setTimeout(() => {
             firstTimedOut = true;
-            reqAc.abort(new Error(`First-byte stall after ${firstMs}ms`));
+            reqAc.abort();
           }, firstMs);
           unrefTimer(firstTimer);
           fetchP = ep.fetchFn(url, {
@@ -510,16 +480,11 @@ export function createTransportProvider(
         } catch (err) {
           clearTimeout(firstTimer);
           if (signal?.aborted) {
-            await cancel('headers', signal.reason);
+            await cancel('headers');
           } else if (firstTimedOut) {
-            await end('headers: first byte stalls', stallMsg(true, job, spec, firstMs), {
-              cause: err,
-            });
+            await end('headers: first byte stalls', { nums: { waitMs: firstMs } });
           } else {
-            await end('headers: connection reset', undefined, {
-              messagePrefix: `${spec.provider} dropped: `,
-              cause: err,
-            });
+            await end('headers: connection reset');
           }
           throw err;
         }
@@ -527,28 +492,23 @@ export function createTransportProvider(
 
         if (isRedirect(res)) {
           void res.body?.cancel().catch(() => undefined);
-          await end(
-            'headers: redirect',
-            `${spec.provider} redirected content request (HTTP ${res.status})`,
-          );
+          await end('headers: redirect', { nums: { status: res.status } });
         }
 
         // Phase 5: body
         phase = 'body';
-        const readBase: ReadBase = { job, spec, startedMs, firstMs, streamMs, reqAc, signal };
+        const readBase: ReadBase = { startedMs, firstMs, streamMs, reqAc, signal };
         if (!res.ok) {
-          let errBody = '';
           try {
-            errBody = await readText(res, readBase);
+            await readText(res, readBase);
           } catch (readErr) {
             await endBodyErr(readErr);
           }
-          const detail = errBody.trim();
           const retry = res.status === 408 || res.status === 429 || res.status >= 500;
           const ending: FixedEndingKey = retry
             ? 'body: retryable HTTP error'
             : 'body: nonretryable HTTP error';
-          await end(ending, `${spec.provider} HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
+          await end(ending, { nums: { status: res.status } });
         }
 
         let stepVal: unknown;
@@ -556,7 +516,7 @@ export function createTransportProvider(
           if ((res.headers.get('content-type') ?? '').includes('text/event-stream') && res.body) {
             if (!step.parseSseEvent || !step.finalizeSse) {
               void res.body.cancel().catch(() => undefined);
-              throw new SyntaxError(`${spec.short_name}: unexpected stream`);
+              throw new codecs.CodecFailure('decode_failed');
             }
             const acc: codecs.StreamAccumulator = { text: '' };
             let buf = '';
@@ -579,7 +539,7 @@ export function createTransportProvider(
             if (buf.trim().length > 0) handleSseLine(buf);
             stepVal = step.finalizeSse(acc);
           } else {
-            const data: unknown = JSON.parse(await readText(res, readBase));
+            const data: unknown = codecs.decodeJsonBody(await readText(res, readBase));
             stepUsage = codecs.extractUsageFromPayload(data) ?? stepUsage;
             stepVal = step.parseJson(data);
             callOptions?.onProgress?.();
@@ -589,23 +549,14 @@ export function createTransportProvider(
         }
 
         // Phase 6: settle (and post-settle caller signal check per ruling 6)
-        totalSpend = await end('body: decoded success', undefined, { usage: stepUsage });
+        totalSpend = await end('body: decoded success', { usage: stepUsage });
         values.push(stepVal);
-      } catch (err) {
-        caught = err;
-        hasCaught = true;
-        throw err;
       } finally {
         clearTimeout(firstTimer);
         signal?.removeEventListener('abort', onAbort);
         if (!stepEnded || reservation !== null) {
-          if (signal?.aborted) await cancel(phase, signal.reason, stepUsage);
-          else
-            await fault(
-              phase,
-              hasCaught ? caught : new Error('Step exited without settling'),
-              stepUsage,
-            );
+          if (signal?.aborted) await cancel(phase, stepUsage);
+          else await fault(phase, stepUsage);
         }
       }
     }
@@ -620,8 +571,6 @@ export function createTransportProvider(
         job,
         spec,
         signal,
-        cause: err,
-        redactKey: ep.apiKey,
         priorSpend: totalSpend,
       });
       throw err;
@@ -640,38 +589,31 @@ export function createTransportProvider(
   ): Promise<MC.ModelRunResult<J>> {
     const signal = callOptions?.signal;
     const localBase = { job, spec, signal, proofs, proofKey: specKey(spec) };
-    const end = (ending: FixedEndingKey, message?: string, cause?: unknown) =>
-      finishCall({ ...localBase, ending, message, cause });
+    const end = (ending: FixedEndingKey, detail?: codecs.ModelErrorDetail) =>
+      finishCall({ ...localBase, ending, detail });
 
     if (!isProofFresh(spec)) {
       const out = await runPreflight(spec, signal);
       if (!out.ok) await endPreflightFailure(out, localBase);
     }
-    const onFail = ({ runnerCause, message, cause }: LocalRunnerFailure): Promise<never> =>
-      finishLocalRunnerCause({ ...localBase, runnerCause, message, cause });
+    const onFail = ({ runnerCause, detail, nums }: LocalRunnerFailure): Promise<never> =>
+      finishLocalRunnerCause({ ...localBase, runnerCause, detail, nums });
 
     return await adapter.supervisor!.withRunner(
       spec,
       signal,
       async (handle) => {
         if (handle.kind === 'embed-stdio' && 'embed' in handle) {
-          if (job !== 'embed')
-            await end('check: request refused', 'embed-stdio only supports embed');
+          if (job !== 'embed') await end('check: request refused');
           const batches = await tryPreSend(job, spec, signal, () =>
             codecs.buildEmbedBatches(input as MC.EmbedJobInput, spec),
           );
           const vectors: MC.EmbedOutputItem[] = [];
           for (const batch of batches) {
             if (signal?.aborted) {
-              await finishCall({
-                ...localBase,
-                ending: 'any: caller cancels',
-                phase: 'body',
-                cause: signal.reason,
-              });
+              await finishCall({ ...localBase, ending: 'any: caller cancels', phase: 'body' });
             }
-            if (!handle.isAlive())
-              await end('headers: connection reset', 'Local embed runner exited');
+            if (!handle.isAlive()) await end('headers: connection reset');
             vectors.push(
               ...(await handle.embed({ items: batch }, signal, callOptions?.onProgress)).vectors,
             );
@@ -683,8 +625,7 @@ export function createTransportProvider(
           });
         }
         if (handle.kind === 'llama-server' && 'baseUrl' in handle) {
-          if (!isLoopback(handle.baseUrl))
-            await end('check: request refused', 'Local runner not on loopback');
+          if (!isLoopback(handle.baseUrl)) await end('check: request refused');
           const plan = await tryPreSend(job, spec, signal, () =>
             codecs.buildOpenAIJobPlan(job, spec, input, limits, media),
           );
@@ -695,8 +636,8 @@ export function createTransportProvider(
           };
           return await executeHttpPlan(job, spec, plan, ep, started, callOptions);
         }
-        await end('check: request refused', `Unsupported runner "${handle.kind}"`);
-        throw new Error(`Unsupported runner "${handle.kind}"`);
+        await end('check: request refused');
+        throw new Error('Unreachable: unsupported runner');
       },
       onFail,
     );
@@ -725,19 +666,12 @@ export function createTransportProvider(
           return { available: false, reason: err.message };
         }
       }
-      return { available: false, reason: (!out.cancelled && out.message) || 'Unavailable' };
+      return { available: false, reason: 'Unavailable' };
     },
     async run(job, spec, input, callOptions) {
       const signal = callOptions?.signal;
       if (signal?.aborted) {
-        await finishCall({
-          ending: 'any: caller cancels',
-          phase: 'check',
-          job,
-          spec,
-          signal,
-          cause: signal.reason,
-        });
+        await finishCall({ ending: 'any: caller cancels', phase: 'check', job, spec, signal });
       }
       const started = Date.now();
       const media = await tryPreSend(job, spec, signal, () =>

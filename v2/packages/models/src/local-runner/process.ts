@@ -2,6 +2,7 @@
 
 import type { ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
+import type { ModelErrorDetail, ModelErrorNumbers } from '../codecs.ts';
 import { safeInstanceOf } from '../err-msg.ts';
 
 export const FRAME_SEPARATOR = '\x1e';
@@ -15,18 +16,24 @@ export type LocalRunnerCause =
 
 export class LocalRunnerFailure extends Error {
   readonly runnerCause: LocalRunnerCause;
-  constructor(runnerCause: LocalRunnerCause, message: string, cause?: unknown) {
-    super(message, cause !== undefined ? { cause } : undefined);
+  readonly detail?: ModelErrorDetail;
+  readonly nums?: ModelErrorNumbers;
+  constructor(runnerCause: LocalRunnerCause, detail?: ModelErrorDetail, nums?: ModelErrorNumbers) {
+    super(detail ?? runnerCause);
     this.runnerCause = runnerCause;
+    this.detail = detail;
+    this.nums = nums;
   }
 }
 
 export const isLocalRunnerFailure = (err: unknown): err is LocalRunnerFailure =>
   safeInstanceOf(err, LocalRunnerFailure);
-export const runnerFail = (cause: LocalRunnerCause, msg: string, err?: unknown) =>
-  new LocalRunnerFailure(cause, msg, err);
-export const runnerCancel = (reason?: unknown) =>
-  new LocalRunnerFailure('cancelled', 'Local runner cancelled', reason);
+export const runnerFail = (
+  cause: LocalRunnerCause,
+  detail?: ModelErrorDetail,
+  nums?: ModelErrorNumbers,
+) => new LocalRunnerFailure(cause, detail, nums);
+export const runnerCancel = () => new LocalRunnerFailure('cancelled');
 
 export interface TrackedChild {
   readonly child: ChildProcess;
@@ -168,6 +175,6 @@ export async function raceAbort<T>(
 export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   return raceAbort(promise, signal).catch((err) => {
-    throw signal.aborted ? runnerCancel(signal.reason) : err;
+    throw signal.aborted ? runnerCancel() : err;
   });
 }

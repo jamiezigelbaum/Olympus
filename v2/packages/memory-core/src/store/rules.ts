@@ -154,6 +154,12 @@ export function recomputeTarget(
   return recomputeByWhere(db, limits, sel.sql, sel.params, now);
 }
 
+const FOLDER_SUBTREE_CTE =
+  'WITH RECURSIVE folder_sub(id) AS (' +
+  'SELECT ? ' +
+  'UNION ' +
+  'SELECT f.id FROM folders f JOIN folder_sub s ON f.parent_folder_id = s.id)';
+
 export function recomputeConversationSubtree(
   db: SqliteDatabase,
   limits: Limits,
@@ -161,6 +167,21 @@ export function recomputeConversationSubtree(
   now: number,
 ): number {
   return recomputeTarget(db, limits, 'conversation', conversationId, now);
+}
+
+export function recomputeFolderSubtree(
+  db: SqliteDatabase,
+  limits: Limits,
+  folderId: string,
+  now: number,
+): number {
+  return recomputeByWhere(
+    db,
+    limits,
+    `EXISTS (SELECT 1 FROM item_folders ifd WHERE ifd.item_id = items.id AND ifd.folder_id IN (${FOLDER_SUBTREE_CTE} SELECT id FROM folder_sub))`,
+    [folderId],
+    now,
+  );
 }
 
 export function upsertRuleRow(

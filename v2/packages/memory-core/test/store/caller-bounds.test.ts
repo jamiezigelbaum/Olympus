@@ -16,6 +16,7 @@ import {
   smallLimits as limits,
   verifyFanout,
 } from './fanout-archive.ts';
+import { resolverInputWrites } from './resolver-input-writes.ts';
 import { account, chat, chunk, deps, high, indexVersion, vector } from './stepback-fixtures.ts';
 
 const size = archiveSize(limits);
@@ -329,7 +330,7 @@ const writes = {
     assert.equal(total.total_microusd, 17);
     assert.equal(total.total_units, 2);
   },
-} satisfies Partial<Record<keyof Store, Case>>;
+} satisfies Record<keyof typeof resolverInputWrites, Case>;
 
 function recordChange(store: Store, hub: Hub) {
   return store.recordChange({
@@ -449,6 +450,17 @@ const reads = {
       new Set(stale.map(({ id }) => id)),
     );
   },
+  getCoverageStatsForItems: async (s, h) => {
+    const coverage = await s.getCoverageStatsForItems(high, [h.item_id]);
+    assert.ok(coverage.searched_sources.length >= 1);
+    await refuses(
+      s.getCoverageStatsForItems(
+        high,
+        Array.from({ length: size }, (_, i) => `item-${i}`),
+      ),
+      /LIST_MAX_LIMIT/,
+    );
+  },
   getAccount: async (s, h) => {
     assert.equal((await s.getAccount(h.owner.id))?.id, h.owner.id);
   },
@@ -516,7 +528,7 @@ const reads = {
     assert.deepEqual(await s.listSpending({ limit: 2 }), []);
     assert.deepEqual(await s.listSpending({ limit: size }), []);
   },
-} satisfies Partial<Record<keyof Store, Case>>;
+} satisfies Partial<Record<Exclude<keyof Store, keyof typeof resolverInputWrites>, Case>>;
 
 const cases: Record<Exclude<keyof Store, 'close'>, Case> = { ...writes, ...reads };
 

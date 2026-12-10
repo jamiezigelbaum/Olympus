@@ -2,7 +2,12 @@
 // Adapters are pure data + pure functions; transport.ts is the sole request sender.
 
 import type * as MC from '@olympus/memory-core';
-import { readNonNegativeQuirk, type HttpJobPlan, type PreparedMedia } from '../codecs.ts';
+import {
+  readNonNegativeQuirk,
+  type HttpJobPlan,
+  type ModelErrorDetail,
+  type PreparedMedia,
+} from '../codecs.ts';
 import { resolveEmbedEntry } from '../local-runner/embed-config.ts';
 import type { LocalRunnerSupervisor } from '../local-runner/supervisor.ts';
 import type { SpendGate } from './spend-gate.ts';
@@ -24,7 +29,12 @@ export interface ProviderDescriptor {
 export type TrustCheckFailure = 'error_status' | 'unreadable' | 'trust_mismatch';
 export type TrustCheckResult =
   | { readonly ok: true; readonly verifiedTrustKind: MC.ModelTrustKind }
-  | { readonly ok: false; readonly failure: TrustCheckFailure; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly failure: TrustCheckFailure;
+      readonly detail?: ModelErrorDetail;
+      readonly status?: number;
+    };
 export type TrustProofLifetime = 'recheck' | 'connection';
 
 export interface AttestedClientHandle {
@@ -45,7 +55,6 @@ export type PreflightSpec =
       readonly proofLifetime: TrustProofLifetime;
       getClient(): AttestedClientHandle;
       isTrustFailure(err: unknown): boolean;
-      readonly trustFailurePrefix: string;
     }
   | {
       readonly kind: 'local';

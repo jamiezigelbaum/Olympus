@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import type { UpsertConversationInput } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
-import type { Conversation } from '../types.ts';
+import { LEVEL_PRIVATE, type Conversation } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { recomputeConversationSubtree } from './rules.ts';
 
@@ -44,12 +44,28 @@ export function resolveConversationByExternalId(
   return { conversation, viaAlias: Number(_via_alias) === 1 };
 }
 
+const RANK_SQL = (col: string): string =>
+  `CASE WHEN ${col} IS NULL THEN 1 WHEN ${col} = ${LEVEL_PRIVATE} THEN 0 ELSE ${col} END`;
+
 function mergeConversationRules(
   db: SqliteDatabase,
   stayId: string,
   goId: string,
   now: number,
 ): void {
+  // 1. If `go` has no tier rule and `stay` has a Private rule, no-rule (rank 1) wins over Private (0).
+  db.prepare(
+    `DELETE FROM owner_rules
+     WHERE target_kind = 'conversation' AND target_id = ? AND rule_kind = 'tier'
+       AND tier = ${LEVEL_PRIVATE}
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules g
+         WHERE g.target_kind = 'conversation' AND g.target_id = ? AND g.rule_kind = 'tier'
+       )`,
+    'conv_join_tier_drop_priv',
+  ).run(stayId, goId);
+
+  // 2. If both have a tier rule and `go` outranks `stay`, raise `stay` from `go`.
   db.prepare(
     `UPDATE owner_rules
      SET tier = (SELECT g.tier FROM owner_rules g
@@ -63,19 +79,35 @@ function mergeConversationRules(
        AND EXISTS (
          SELECT 1 FROM owner_rules g
          WHERE g.target_kind = 'conversation' AND g.target_id = ? AND g.rule_kind = 'tier'
-           AND g.tier IS NOT NULL AND (owner_rules.tier IS NULL OR g.tier > owner_rules.tier)
+           AND ${RANK_SQL('g.tier')} > ${RANK_SQL('owner_rules.tier')}
        )`,
     'conv_join_rule_raise',
   ).run(goId, goId, goId, now, stayId, goId);
+
+  // 3. If only `go` has a tier rule and it outranks no-rule (> Private), move it to `stay`.
   db.prepare(
     `UPDATE owner_rules SET target_id = ?, updated_at = ?
-     WHERE target_kind = 'conversation' AND target_id = ?
+     WHERE target_kind = 'conversation' AND target_id = ? AND rule_kind = 'tier'
+       AND tier IS NOT NULL AND tier > ${LEVEL_PRIVATE}
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules s
+         WHERE s.target_kind = 'conversation' AND s.target_id = ? AND s.rule_kind = 'tier'
+       )`,
+    'conv_join_tier_move',
+  ).run(stayId, now, goId, stayId);
+
+  // 4. Move non-tier conversation rules when `stay` does not already hold that `rule_kind`.
+  db.prepare(
+    `UPDATE owner_rules SET target_id = ?, updated_at = ?
+     WHERE target_kind = 'conversation' AND target_id = ? AND rule_kind != 'tier'
        AND NOT EXISTS (
          SELECT 1 FROM owner_rules s
          WHERE s.target_kind = 'conversation' AND s.target_id = ? AND s.rule_kind = owner_rules.rule_kind
        )`,
     'conv_join_rule_move',
   ).run(stayId, now, goId, stayId);
+
+  // 5. Remove any remaining rules targeting `goId`.
   db.prepare(
     "DELETE FROM owner_rules WHERE target_kind = 'conversation' AND target_id = ?",
     'conv_join_rule_del',
@@ -179,6 +211,7 @@ export function applyUpsertConversation(
     }
 
     const primary = resolveConversationByExternalId(db, input.account_id, input.external_id);
+    const prevParentId = primary ? primary.conversation.parent_conversation_id : null;
     const stayKind = primary
       ? primary.viaAlias
         ? primary.conversation.kind
@@ -260,7 +293,9 @@ export function applyUpsertConversation(
     for (const go of joined) {
       stay = joinConversationInto(db, stay, go, now);
     }
-    if (joined.length > 0) {
+    const parentChanged =
+      primary !== null && !primary.viaAlias && prevParentId !== stay.parent_conversation_id;
+    if (joined.length > 0 || parentChanged) {
       recomputeConversationSubtree(db, limits, stay.id, now);
     }
 

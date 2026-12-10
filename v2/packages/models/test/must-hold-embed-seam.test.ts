@@ -261,14 +261,14 @@ test('must-hold: embed item requires a task', async () => {
       (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
     );
     const nativeCalls = (await receipt()).filter(isEmbeddingCall);
-    expect({ ...outcome, nativeCalls }).toEqual({
-      error:
-        typeof outcome.error === 'string' &&
-        /\btask\b/i.test(outcome.error) &&
-        outcome.error.includes(item.id)
-          ? outcome.error
-          : 'An error naming the item and its missing task',
-      nativeCalls: [],
-    });
+    const message = outcome.error ?? '';
+    const positions =
+      message.match(
+        /\b(?:index|indices|indexes)\b[^\d]*(\d+(?:(?:\s*[,;&]\s*|\s+and\s+)(?:index\s+)?\d+)*)/gi,
+      ) ?? [];
+    const indices = positions.flatMap((part) => (part.match(/\d+/g) ?? []).map(Number));
+    expect(message).toMatch(/\b(?:missing\b.*\btask|task\b.*\bmissing)\b/i);
+    expect(indices).toEqual([0]);
+    expect(nativeCalls).toEqual([]);
   });
 });

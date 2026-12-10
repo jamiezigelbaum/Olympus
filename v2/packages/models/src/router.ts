@@ -82,15 +82,15 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
     ending: FixedEndingKey,
     job: MC.ModelJob,
     spec: MC.ModelSpec,
-    extra?: { signal?: AbortSignal; message?: string; cause?: unknown },
-  ) => finishCall({ ending, job, spec, ...extra });
+    signal?: AbortSignal,
+  ) => finishCall({ ending, job, spec, signal });
   const cancel = (
     job: MC.ModelJob,
     spec: MC.ModelSpec,
     extra?: { signal?: AbortSignal; priorSpend?: MC.ModelSpendReport },
   ) => finishCall({ ending: 'any: caller cancels', phase: 'route', job, spec, ...extra });
-  const fault = (job: MC.ModelJob, spec: MC.ModelSpec, cause: unknown) =>
-    finishCall({ ending: 'any: unexpected fault', phase: 'route', job, spec, cause });
+  const fault = (job: MC.ModelJob, spec: MC.ModelSpec) =>
+    finishCall({ ending: 'any: unexpected fault', phase: 'route', job, spec });
   const failoverKind = CALL_ENDINGS['prove: no response headers'].result;
 
   return {
@@ -101,7 +101,7 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
         const fb =
           registry.jobs[job][0] ?? ({ provider: 'none', short_name: 'none' } as MC.ModelSpec);
         if (signal?.aborted) await cancel(job, fb, { signal });
-        await end('route: no reachable entry', job, fb, { message: buildAssignment(job).reason });
+        await end('route: no reachable entry', job, fb, signal);
       }
 
       const skipped: string[] = [];
@@ -128,13 +128,13 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
             throw err;
           }
           if (signal?.aborted) await cancel(job, spec, { signal });
-          await fault(job, spec, err);
+          await fault(job, spec);
         }
       }
 
       const reason = `${excludedPrefixes[job]}No reachable model for "${job}": ${skipped.join('; ')}`;
       lastActive.set(job, { spec: null, reason });
-      await end('route: no reachable entry', job, chain[0]!, { message: reason });
+      await end('route: no reachable entry', job, chain[0]!, signal);
       throw new Error(reason);
     },
 

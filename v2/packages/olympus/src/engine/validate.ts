@@ -102,13 +102,38 @@ const bodyValidator = <T>(
   required?: readonly string[],
 ): ((raw: unknown) => T) => compileSchema<T>(obj(properties, required), 'body');
 
+const SCHEDULED_JOB_SCHEMA: JsonSchema = {
+  oneOf: [
+    { type: 'null' },
+    obj(
+      {
+        job_id: str(1),
+        instructions_hash: str(1),
+      },
+      ['job_id', 'instructions_hash'],
+    ),
+  ],
+};
+
 const TURN_SCHEMA = obj(
   {
     session_id: str(1),
     turn_id: str(1),
-    session_kind: strEnum(['owner_dm', 'group', 'channel', 'cron', 'dashboard', 'cli']),
+    session_kind: strEnum([
+      'owner_dm',
+      'group',
+      'channel',
+      'cron',
+      'subagent',
+      'acp',
+      'hook',
+      'heartbeat',
+      'local_mcp',
+      'cli',
+      'dashboard',
+    ]),
     sender_is_owner: bool,
-    scheduled_job: str(),
+    scheduled_job: SCHEDULED_JOB_SCHEMA,
     supports_direct_send: bool,
     approval_channel: strEnum(['openclaw_card', 'mcp_elicitation', 'approval_page']),
   },

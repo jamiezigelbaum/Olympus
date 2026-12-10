@@ -3,7 +3,7 @@
 import { freemem } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { ModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
-import { errMsg, safeInstanceOf } from '../err-msg.ts';
+import { safeInstanceOf } from '../err-msg.ts';
 import { finishLocalRunnerCause } from '../providers/index.ts';
 import { resolveModelAssets, type DownloadProgressEvent } from './downloader.ts';
 import { buildEmbedCommand } from './embed-config.ts';
@@ -109,10 +109,7 @@ export class LocalRunnerSupervisor {
     );
 
     this.factories.set('llama-server', async (spec, ctx) => {
-      if (!options.llamaServerBin || !ctx.modelPath) {
-        const msg = `Local llama-server binary or model not installed for "${spec.short_name}"`;
-        throw runnerFail('did_not_start', msg);
-      }
+      if (!options.llamaServerBin || !ctx.modelPath) throw runnerFail('did_not_start');
       return spawnLlamaServer(
         options.llamaServerBin,
         ctx.modelPath,
@@ -202,16 +199,9 @@ export class LocalRunnerSupervisor {
     const startPromise = (async (): Promise<ActiveRunner> => {
       try {
         const assets = await resolveModelAssets(spec, this.opts, controller.signal);
-        if (pending.stopped || this.starting.get(key) !== pending) {
-          throw runnerCancel(controller.signal.reason);
-        }
+        if (pending.stopped || this.starting.get(key) !== pending) throw runnerCancel();
         const factory = this.factories.get(this.runnerKindFor(spec));
-        if (!factory) {
-          throw runnerFail(
-            'did_not_start',
-            `Local runner "${this.runnerKindFor(spec)}" is not available yet`,
-          );
-        }
+        if (!factory) throw runnerFail('did_not_start');
         let handle: RunnerHandle;
         try {
           handle = await factory(spec, {
@@ -220,18 +210,14 @@ export class LocalRunnerSupervisor {
             ...assets,
           });
         } catch (err) {
-          if (controller.signal.aborted) throw runnerCancel(controller.signal.reason);
+          if (controller.signal.aborted) throw runnerCancel();
           if (isLocalRunnerFailure(err) || safeInstanceOf(err, ModelCallError)) throw err;
-          throw runnerFail(
-            'did_not_start',
-            `Failed to start local runner for "${spec.short_name}": ${errMsg(err)}`,
-            err,
-          );
+          throw runnerFail('did_not_start');
         }
         if (pending.stopped || this.starting.get(key) !== pending) {
           await handle.stop().catch(() => undefined);
           await this.reapTrackedChildren(key);
-          throw runnerCancel(controller.signal.reason);
+          throw runnerCancel();
         }
         const entry: ActiveRunner = { spec, handle, inFlight: 0, lastUsedAt: this.now() };
         this.starting.delete(key);
@@ -254,7 +240,7 @@ export class LocalRunnerSupervisor {
   private async acquireRunner(spec: ModelSpec, signal?: AbortSignal): Promise<ActiveRunner> {
     const key = spec.short_name;
     while (true) {
-      if (signal?.aborted) throw runnerCancel(signal.reason);
+      if (signal?.aborted) throw runnerCancel();
 
       const inFlightStop = this.stopping.get(key);
       if (inFlightStop) {
@@ -279,13 +265,7 @@ export class LocalRunnerSupervisor {
         continue;
       }
       if (!pending) {
-        const check = this.checkAvailability(spec);
-        if (!check.available) {
-          throw runnerFail(
-            'did_not_start',
-            check.reason ?? `Local runner unavailable for "${spec.short_name}"`,
-          );
-        }
+        if (!this.checkAvailability(spec).available) throw runnerFail('did_not_start');
         pending = this.beginStart(spec);
       }
 
@@ -315,8 +295,8 @@ export class LocalRunnerSupervisor {
       if (onRunnerFailure) return onRunnerFailure(err);
       return finishLocalRunnerCause({
         runnerCause: err.runnerCause,
-        message: err.message,
-        cause: err.cause,
+        detail: err.detail,
+        nums: err.nums,
         spec,
         signal,
       });

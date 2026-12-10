@@ -269,16 +269,31 @@ describe('Engine routes, token isolation, call_id wait, and limits (Freeze Revie
         );
         expect(smuggle.status).toBe(400);
 
-        // 4. CLI token cannot vouch owner turn: sender_is_owner: true is stripped to false!
-        const cRes = await postJson(
+        const nonVouchTok = await daemon.tokens.issue({
+          surface: 'openclaw',
+          label: 'Non-vouching surface token',
+          may_vouch_owner_turn: false,
+        });
+        // 4. Non-vouching token cannot vouch owner turn: sender_is_owner: true is stripped to false;
+        //    local CLI token can vouch owner turn for CLI commands.
+        const nvRes = await postJson(
           daemon.url,
           ENGINE_V1_ROUTES.verbList,
           { input: { kind: 'items' }, turn: ownerTurn() },
+          nonVouchTok.token,
+        );
+        expect(nvRes.status).toBe(200);
+        expect(harness.observedCallers.at(-1)?.sender_is_owner).toBe(false);
+
+        const cRes = await postJson(
+          daemon.url,
+          ENGINE_V1_ROUTES.verbList,
+          { input: { kind: 'items' }, turn: { ...ownerTurn(), session_kind: 'cli' } },
           cliTok.token,
         );
         expect(cRes.status).toBe(200);
         expect(harness.observedCallers.at(-1)?.surface).toBe('cli');
-        expect(harness.observedCallers.at(-1)?.sender_is_owner).toBe(false);
+        expect(harness.observedCallers.at(-1)?.sender_is_owner).toBe(true);
 
         // 5. Plugin cannot approve on dashboard_touch or mcp_elicitation; CAN approve on openclaw.
         const badChan = await postJson(

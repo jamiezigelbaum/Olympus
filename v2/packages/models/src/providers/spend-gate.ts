@@ -2,8 +2,7 @@
 // Sole file in src/ that calls checkDailyCap() and recordSpend() on ModelSpendLedger.
 
 import type * as MC from '@olympus/memory-core';
-import { readNonNegativeQuirk, type TokenUsage } from '../codecs.ts';
-import { errMsg } from '../err-msg.ts';
+import { readNonNegativeQuirk, type ModelErrorNumbers, type TokenUsage } from '../codecs.ts';
 
 export interface SpendRow {
   readonly bucket: string;
@@ -27,10 +26,9 @@ export type SpendAdmitResult =
   | {
       readonly ok: false;
       readonly ending: 'admit: cap reached' | 'admit: ledger unavailable';
-      readonly message: string;
-      readonly cause?: unknown;
+      readonly nums?: ModelErrorNumbers;
     }
-  | { readonly ok: false; readonly ending: 'any: caller cancels'; readonly cause?: unknown };
+  | { readonly ok: false; readonly ending: 'any: caller cancels' };
 
 export interface SpendGate {
   admit(input: {
@@ -156,18 +154,13 @@ export function createSpendGate(options: { limits: MC.Limits; now?: () => number
 
   const deny = (
     ending: 'admit: cap reached' | 'admit: ledger unavailable',
-    message: string,
-    cause?: unknown,
-  ): SpendAdmitResult => ({ ok: false, ending, message, cause });
+    nums?: ModelErrorNumbers,
+  ): SpendAdmitResult => ({ ok: false, ending, nums });
 
   return {
     admit: ({ bucket, ledger, estimateMicrousd, signal }) =>
       enqueue(bucket, async (): Promise<SpendAdmitResult> => {
-        const cancel = (): SpendAdmitResult => ({
-          ok: false,
-          ending: 'any: caller cancels',
-          cause: signal?.reason,
-        });
+        const cancel = (): SpendAdmitResult => ({ ok: false, ending: 'any: caller cancels' });
         if (signal?.aborted) return cancel();
         const state = stateFor(bucket);
         while (state.pending.length > 0) {
@@ -176,13 +169,9 @@ export function createSpendGate(options: { limits: MC.Limits; now?: () => number
           try {
             await next.ledger.recordSpend(next.row);
             state.pending.shift();
-          } catch (err) {
+          } catch {
             if (signal?.aborted) return cancel();
-            return deny(
-              'admit: ledger unavailable',
-              `Spend could not be recorded for bucket "${bucket}"; refusing to send: ${errMsg(err)}`,
-              err,
-            );
+            return deny('admit: ledger unavailable');
           }
         }
         if (signal?.aborted) return cancel();
@@ -190,13 +179,9 @@ export function createSpendGate(options: { limits: MC.Limits; now?: () => number
         let cap: MC.ModelSpendCapStatus;
         try {
           cap = await ledger.checkDailyCap(bucket, dayUtc);
-        } catch (err) {
+        } catch {
           if (signal?.aborted) return cancel();
-          return deny(
-            'admit: ledger unavailable',
-            `Spend could not be recorded because the ledger read failed for bucket "${bucket}": ${errMsg(err)}`,
-            err,
-          );
+          return deny('admit: ledger unavailable');
         }
         if (signal?.aborted) return cancel();
         const limit = cap.cap_microusd ?? limits.PROVIDER_DAILY_CAP_MICROUSD;
@@ -206,10 +191,7 @@ export function createSpendGate(options: { limits: MC.Limits; now?: () => number
         for (const p of state.pending)
           if (p.row.day_utc === dayUtc) committed += p.row.cost_microusd;
         if (!cap.allowed || committed + estimateMicrousd > limit) {
-          return deny(
-            'admit: cap reached',
-            `Daily cap reached (${committed} + ${estimateMicrousd} > ${limit} microUSD on ${dayUtc})`,
-          );
+          return deny('admit: cap reached', { actual: committed + estimateMicrousd, limit });
         }
         const reservation: SpendReservation = {
           id: nextId++,

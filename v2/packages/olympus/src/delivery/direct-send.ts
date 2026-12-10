@@ -28,27 +28,39 @@ interface DeliverableUnit {
 const ATTACHMENT_STEM_MAX = 80; // number-ok: safe cross-platform attachment filename stem length
 const formatIso = (ts: number | null): string =>
   ts !== null && Number.isFinite(ts) ? new Date(ts).toISOString() : 'unknown date';
-const partHeader = (u: DeliverableUnit, i: number, n: number): string =>
-  `${u.title} | ${u.sender} | ${u.dateIso} | part ${i} of ${n}`;
+const partHeading = (u: DeliverableUnit, i: number, n: number): string =>
+  `${u.title} | ${u.sender} | ${u.dateIso} | part ${i} of ${n}\n\n`;
 
-function splitExactText(unit: DeliverableUnit, maxPartChars: number): readonly string[] | null {
-  const maxBody = Math.max(
-    1,
-    maxPartChars - partHeader(unit, maxPartChars, maxPartChars).length - 2,
-  );
-  if (unit.text.length <= maxBody) return [unit.text];
-  const slices: string[] = [];
-  for (let offset = 0; offset < unit.text.length; ) {
-    const rem = unit.text.slice(offset);
-    const win = rem.slice(0, maxBody);
-    const sep =
-      rem.length <= maxBody ? null : ['\r\n\r\n', '\n\n', '\n'].find((s) => win.lastIndexOf(s) > 0);
-    const step = sep === null ? rem.length : sep ? win.lastIndexOf(sep) + sep.length : null;
-    if (step === null) return null;
-    slices.push(rem.slice(0, step));
-    offset += step;
+function buildInlineParts(
+  units: readonly DeliverableUnit[],
+  limits: Limits,
+): readonly DirectSendPart[] | null {
+  const maxPartChars = limits.DIRECT_SEND_PART_MAX_CHARS;
+  const maxParts = limits.DIRECT_SEND_MAX_INLINE_PARTS;
+  for (let total = units.length; total <= maxParts; ) {
+    const parts: DirectSendPart[] = [];
+    for (const unit of units) {
+      let offset = 0;
+      do {
+        const index = parts.length + 1;
+        const heading = partHeading(unit, index, total);
+        const room = maxPartChars - heading.length;
+        if (index > maxParts || room <= 0) return null;
+        const rem = unit.text.slice(offset);
+        const win = rem.slice(0, room);
+        const sep =
+          rem.length <= room ? '' : ['\r\n\r\n', '\n\n', '\n'].find((s) => win.lastIndexOf(s) > 0);
+        if (sep === undefined) return null;
+        const slice = sep ? rem.slice(0, win.lastIndexOf(sep) + sep.length) : rem;
+        parts.push({ index, total, text: `${heading}${slice}` });
+        offset += slice.length;
+      } while (offset < unit.text.length);
+    }
+    if (parts.length === total) return parts;
+    if (parts.length < total) return null;
+    total = parts.length;
   }
-  return slices;
+  return null;
 }
 
 export function sanitizeAttachmentFilename(title: string): string {
@@ -92,21 +104,13 @@ export function buildDirectSendHandoff(params: {
 }): BuiltDirectSendHandoff | null {
   const units = collectUnits(params.result);
   if (units.length === 0) return null;
-  const slices: { readonly unit: DeliverableUnit; readonly slice: string }[] = [];
-  let totalChars = 0;
-  let mustAttach = false;
-  for (const unit of units) {
-    totalChars += unit.text.length;
-    if (mustAttach) continue;
-    const unitSlices = splitExactText(unit, params.limits.DIRECT_SEND_PART_MAX_CHARS);
-    if (!unitSlices) mustAttach = true;
-    else for (const slice of unitSlices) slices.push({ unit, slice });
-  }
+  const totalChars = units.reduce((sum, u) => sum + u.text.length, 0);
   const base = {
     delivery_id: params.deliveryId ?? `dlv_${randomUUID()}`,
     owner_target: params.ownerTarget,
   };
-  if (mustAttach || slices.length > params.limits.DIRECT_SEND_MAX_INLINE_PARTS) {
+  const parts = buildInlineParts(units, params.limits);
+  if (!parts) {
     return {
       handoff: {
         ...base,
@@ -121,11 +125,6 @@ export function buildDirectSendHandoff(params: {
       receipt: { sent: true, chars: totalChars, parts: 1 },
     };
   }
-  const parts: DirectSendPart[] = slices.map(({ unit, slice }, idx) => ({
-    index: idx + 1,
-    total: slices.length,
-    text: `${partHeader(unit, idx + 1, slices.length)}\n\n${slice}`,
-  }));
   return {
     handoff: { ...base, mode: 'inline_parts', parts },
     receipt: { sent: true, chars: totalChars, parts: parts.length },

@@ -1,0 +1,392 @@
+// L15 composition root: wires all Olympus 2.0 packages into one running engine process.
+
+import { homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { whatsappConnector } from '@olympus/connector-whatsapp';
+import { xConnector } from '@olympus/connector-x';
+import { createExtractRunner } from '@olympus/extract';
+import { createCredentialStore, holdDataFolder } from '@olympus/lifecycle';
+import {
+  createConnectorRegistry,
+  makeIndexVersion,
+  type Connector,
+  type CredentialStore,
+  type Limits,
+  type ModelProvider,
+  type ModelRouter,
+  type ModelSpendLedger,
+  type ReadScope,
+  type Store,
+} from '@olympus/memory-core';
+import { createIngestHandler } from '@olympus/memory-core/connectors/ingest';
+import { createQueue } from '@olympus/memory-core/queue';
+import { createSecretScreen } from '@olympus/memory-core/secrets';
+import { openStore } from '@olympus/memory-core/store';
+import { createVerbs } from '@olympus/memory-core/verbs';
+import {
+  createDefaultProviders,
+  createModelRouter,
+  embedSpaceId,
+  loadModelsRegistry,
+  LocalRunnerSupervisor,
+  type ModelsRegistry,
+} from '@olympus/models';
+import {
+  EngineApiError,
+  type ManageExecutor,
+  type PolicyReader,
+  type StatusParts,
+} from '../contracts.ts';
+import { createGateModule } from '../gate/index.ts';
+import { resolveInstall } from '../install-defaults.ts';
+import { createSortStage, inspectItemPrivacy } from '../privacy/index.ts';
+import { createSourceOperations } from '../sources/index.ts';
+import {
+  ENGINE_V1_ROUTES,
+  type ManageOperation,
+  type StatusSourceEntry,
+  type StatusSpendingEntry,
+} from './api-types.ts';
+import { startEngineDaemon, type EngineDaemon } from './daemon.ts';
+import type {
+  EngineCredentialsDeps,
+  EngineDependencies,
+  EngineModelsContext,
+  HoldDataFolder,
+} from './deps.ts';
+
+export interface ComposeEngineOptions {
+  readonly dataDir: string;
+  readonly host: string;
+  readonly port: number;
+  readonly dashboardBaseUrl?: string;
+  readonly homeDir?: string;
+  readonly installBinDir?: string;
+  readonly searchPath?: readonly string[];
+  readonly connectors?: readonly Connector[];
+  readonly credentials?: (
+    deps: EngineCredentialsDeps,
+  ) => CredentialStore | Promise<CredentialStore>;
+  readonly createModels?: (
+    limits: Limits,
+    ctx: EngineModelsContext,
+  ) => ModelRouter | Promise<ModelRouter>;
+  readonly providers?: (ctx: {
+    readonly limits: Limits;
+    readonly dataDir: string;
+    readonly registry: ModelsRegistry;
+    readonly supervisor: LocalRunnerSupervisor;
+  }) => readonly ModelProvider[];
+  readonly holdDataFolder?: HoldDataFolder;
+  readonly installSignalHandlers?: boolean;
+  readonly onSignalStop?: () => void;
+  readonly nowMs?: () => number;
+}
+
+function utcDay(nowMs: () => number): string {
+  return new Date(nowMs()).toISOString().slice(0, 10);
+}
+
+function createStoreSpendLedger(
+  store: Store,
+  getPolicy: () => PolicyReader | null,
+): ModelSpendLedger {
+  return {
+    async checkDailyCap(bucket, dayUtc) {
+      const daily = await store.getDailySpending(bucket, dayUtc);
+      const cap = getPolicy()?.get().spending_caps_microusd[bucket] ?? null;
+      return {
+        allowed: cap === null || daily.total_microusd < cap,
+        bucket,
+        spent_microusd: daily.total_microusd,
+        cap_microusd: cap,
+      };
+    },
+    async recordSpend(entry) {
+      await store.recordSpending({
+        bucket: entry.bucket,
+        day_utc: entry.day_utc,
+        cost_microusd: entry.cost_microusd,
+        units: entry.units,
+      });
+    },
+  };
+}
+
+function createInspectItemExecutor(store: Store, scope: ReadScope): ManageExecutor {
+  return {
+    handles(op: ManageOperation): boolean {
+      return op.action === 'privacy' && op.op === 'inspect_item';
+    },
+    async execute(op, _caller, tap) {
+      if (op.action !== 'privacy' || op.op !== 'inspect_item') {
+        throw new EngineApiError('bad_request', 'Unsupported operation.');
+      }
+      if (tap === 'check') return { status: 'no_tap_needed' };
+      const itemId = op.item_id?.trim() ?? '';
+      if (!itemId) {
+        throw new EngineApiError('bad_request', 'inspect_item requires item_id.');
+      }
+      const res = await inspectItemPrivacy(store, scope, itemId);
+      return {
+        status: 'settled',
+        outcome: {
+          status: 'done',
+          action: 'privacy',
+          summary: res.summary,
+          detail: res.detail as unknown as Readonly<Record<string, unknown>>,
+        },
+      };
+    },
+  };
+}
+
+export function composeEngineDependencies(options: ComposeEngineOptions): {
+  readonly deps: EngineDependencies;
+  readonly stopRunners: () => Promise<void>;
+} {
+  const connectors = options.connectors ?? [xConnector, whatsappConnector];
+  const connectorRegistry = createConnectorRegistry(connectors.map((c) => c.descriptor));
+  const searchPath = options.searchPath ?? [];
+  const supervisors: LocalRunnerSupervisor[] = [];
+  let activePolicy: PolicyReader | null = null;
+
+  const deps: EngineDependencies = {
+    credentials:
+      options.credentials ??
+      (async ({ dataDir, limits }) => createCredentialStore({ dataDir, limits })),
+
+    openStore: async (limits) =>
+      openStore(options.dataDir, {
+        limits,
+        secretScreen: createSecretScreen(),
+      }),
+
+    createModels: async (limits, ctx) => {
+      let router: ModelRouter;
+      if (options.createModels) {
+        router = await options.createModels(limits, ctx);
+      } else {
+        const registry = await loadModelsRegistry({ dataDir: ctx.dataDir });
+        const supervisor = new LocalRunnerSupervisor({
+          limits,
+          modelsDir: join(ctx.dataDir, 'models'),
+          now: ctx.nowMs,
+        });
+        supervisors.push(supervisor);
+        const providers = options.providers
+          ? options.providers({ limits, dataDir: ctx.dataDir, registry, supervisor })
+          : createDefaultProviders({
+              local: { supervisor, limits },
+            });
+        const spending = createStoreSpendLedger(ctx.store, () => activePolicy);
+        router = createModelRouter({
+          registry,
+          providers,
+          limits,
+          spending,
+          now: ctx.nowMs,
+        });
+      }
+      const embedSpec =
+        router.getActiveModel('embed') ??
+        router.listJobAssignments().find((a) => a.job === 'embed')?.chain[0] ??
+        null;
+      if (embedSpec) {
+        let spaceId: string;
+        try {
+          spaceId = embedSpaceId(embedSpec);
+        } catch {
+          spaceId = `${embedSpec.provider}:${embedSpec.short_name}`;
+        }
+        const version = makeIndexVersion(spaceId);
+        if ((await ctx.store.getActiveIndexVersion()) !== version) {
+          await ctx.store.setActiveIndexVersion(version);
+        }
+      }
+      return router;
+    },
+
+    connectorRegistry,
+    gate: createGateModule(),
+
+    createSortStage: (sortDeps) => {
+      activePolicy = sortDeps.policy;
+      return createSortStage({
+        models: sortDeps.models,
+        limits: sortDeps.limits,
+        getPolicyPrompt: () => sortDeps.policy.get().policy_prompt,
+      });
+    },
+
+    queue: {
+      createQueue: (queueDeps) => createQueue(queueDeps),
+      deps: {
+        dataDir: options.dataDir,
+        installBinDir: options.installBinDir ?? join(options.dataDir, 'bin'),
+        connectors,
+        extractors: (extractDeps) => [
+          createExtractRunner({
+            limits: extractDeps.limits,
+            scratchRoot: extractDeps.dataDir,
+            searchPath,
+            models: extractDeps.models,
+          }),
+        ],
+      },
+    },
+
+    createVerbs: (verbDeps) => createVerbs(verbDeps),
+
+    createExecutors: (execDeps) => {
+      activePolicy = execDeps.policy;
+      const sourceOps = createSourceOperations({
+        store: execDeps.store,
+        credentialStore: execDeps.credentials,
+        queue: execDeps.queue,
+        limits: execDeps.limits,
+        connectorRegistry: execDeps.connectorRegistry,
+        dashboardBaseUrl: execDeps.dashboardBaseUrl,
+        host: execDeps.host,
+        port: execDeps.port,
+        signInCallbackPath: ENGINE_V1_ROUTES.signInCallback,
+        signInOpenPath: ENGINE_V1_ROUTES.signInOpen,
+        nowMs: execDeps.nowMs,
+        connectors,
+      });
+      return {
+        executors: [
+          sourceOps.executor,
+          createInspectItemExecutor(execDeps.store, execDeps.elevatedScope),
+        ],
+        signInDoor: sourceOps.signInDoor,
+      };
+    },
+
+    ingest: (postDeps) =>
+      createIngestHandler({
+        store: postDeps.store,
+        limits: postDeps.limits,
+      }),
+
+    statusParts: (postDeps): StatusParts => ({
+      async sources(): Promise<readonly StatusSourceEntry[]> {
+        const accounts = await postDeps.store.listAccounts();
+        const entries: StatusSourceEntry[] = [];
+        for (const acct of accounts) {
+          const count = await postDeps.store.countItems(postDeps.elevatedScope, {
+            account_id: acct.id,
+          });
+          const cov = await postDeps.store.getCoverageStats(postDeps.elevatedScope, {
+            account_id: acct.id,
+          });
+          entries.push({
+            account_id: acct.id,
+            source: acct.source,
+            part: acct.part,
+            display_name: acct.display_name,
+            status: acct.status,
+            last_success_at: acct.last_success_at,
+            item_count: count.exact_count,
+            pending_extract: cov.pending_extract_count,
+            pending_judge: cov.pending_judge_count,
+            parked_failures: cov.parked_failure_count,
+          });
+        }
+        return entries;
+      },
+
+      async spending(): Promise<readonly StatusSpendingEntry[]> {
+        const day = utcDay(postDeps.nowMs);
+        const caps = postDeps.policy.get().spending_caps_microusd;
+        const rows = await postDeps.store.listSpending({
+          day_utc: day,
+          limit: postDeps.limits.LIST_MAX_LIMIT,
+        });
+        const totals = new Map<string, number>();
+        for (const r of rows) {
+          totals.set(r.bucket, (totals.get(r.bucket) ?? 0) + r.cost_microusd);
+        }
+        const buckets = new Set<string>([...Object.keys(caps), ...totals.keys()]);
+        return [...buckets].sort().map((bucket) => {
+          const spent = totals.get(bucket) ?? 0;
+          const cap = caps[bucket] ?? null;
+          return {
+            bucket,
+            day_utc: day,
+            spent_microusd: spent,
+            cap_microusd: cap,
+            cap_reached: cap !== null && spent >= cap,
+          };
+        });
+      },
+
+      async downloadingModels(): Promise<number> {
+        return 0;
+      },
+
+      async estimatedRemainingMs(): Promise<number | null> {
+        return null;
+      },
+    }),
+  };
+
+  return {
+    deps,
+    stopRunners: async () => {
+      for (const sup of supervisors) {
+        await sup.stopAll();
+      }
+    },
+  };
+}
+
+export async function startComposedEngine(options: ComposeEngineOptions): Promise<EngineDaemon> {
+  const { deps, stopRunners } = composeEngineDependencies(options);
+  const daemon = await startEngineDaemon({
+    dataDir: options.dataDir,
+    host: options.host,
+    port: options.port,
+    dashboardBaseUrl: options.dashboardBaseUrl ?? `http://${options.host}:${options.port}`,
+    homeDir: options.homeDir,
+    holdDataFolder: options.holdDataFolder ?? holdDataFolder,
+    installSignalHandlers: options.installSignalHandlers,
+    onSignalStop: options.onSignalStop,
+    nowMs: options.nowMs,
+    deps,
+  });
+
+  return {
+    ...daemon,
+    async stop() {
+      try {
+        await daemon.stop();
+      } finally {
+        await stopRunners();
+      }
+    },
+  };
+}
+
+if (import.meta.main) {
+  const home = homedir();
+  const resolved = resolveInstall(
+    {},
+    {
+      platform: process.platform === 'darwin' ? 'darwin' : 'linux',
+      home,
+      env: process.env,
+    },
+  );
+  const searchPath = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const engine = await startComposedEngine({
+    dataDir: resolved.dataDir,
+    host: resolved.host,
+    port: resolved.port,
+    homeDir: home,
+    searchPath,
+    installSignalHandlers: true,
+    onSignalStop: () => process.exit(0),
+  });
+  console.log(`[olympus-engine] listening on ${engine.url} (dataDir=${engine.dataDir})`);
+}

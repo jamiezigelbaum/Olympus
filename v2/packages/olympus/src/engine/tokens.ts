@@ -182,7 +182,8 @@ export function createTokenManager(
             : (input.may_vouch_owner_turn ??
               (input.surface === 'openclaw' ||
                 input.surface === 'dashboard' ||
-                input.surface === 'mcp'));
+                input.surface === 'mcp' ||
+                input.surface === 'cli'));
         const channels =
           grant.kind === 'ingest'
             ? []
@@ -249,7 +250,7 @@ export function createInitialCliToken(
     label: options?.label ?? 'Local CLI',
     grant: { kind: 'surface' },
     is_secure_model_agent: false,
-    may_vouch_owner_turn: false,
+    may_vouch_owner_turn: true,
     approval_channels: [],
   });
 }

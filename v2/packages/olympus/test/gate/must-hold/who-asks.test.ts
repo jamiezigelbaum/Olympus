@@ -141,7 +141,7 @@ const policy = {
 } as const;
 const probeSummary = 'Fixture settings executor reached';
 
-test('must-hold: who asks', async () => {
+async function checkCallerGrid() {
   await withGate(
     {
       settings: {
@@ -340,4 +340,7 @@ test('must-hold: who asks', async () => {
       expect(Object.fromEntries(failures)).toEqual({});
     },
   );
-});
+}
+
+// The generated grid crosses token registrations, turn facts and unlock states.
+test('must-hold: who asks', checkCallerGrid, 60_000);

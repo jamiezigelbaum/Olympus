@@ -13,6 +13,7 @@ import {
   secureUnitKey,
   type ReadScope,
 } from '../src/types.ts';
+import { expectLimitRefusal } from './store-bounds-helpers.ts';
 import { makeEmbeddedChunk } from './store-isolation.ts';
 import { QUERY_VEC } from './store-scope-units-fixture.ts';
 import { extractScopedStoreMethods } from './store-scope-units.ts';
@@ -23,38 +24,6 @@ type ScopedStoreMethodName = {
 }[keyof Store];
 
 const ALL_LIMIT_NAMES = Object.keys(DEFAULT_LIMITS) as readonly LimitName[];
-
-async function expectLimitRefusal(
-  call: () => Promise<unknown>,
-  allowedLimitNames: readonly LimitName[],
-  sqlLog: string[],
-  label: string,
-): Promise<void> {
-  sqlLog.length = 0;
-  let threw = false;
-  let thrown: unknown;
-  try {
-    await call();
-  } catch (err) {
-    threw = true;
-    thrown = err;
-  }
-  if (!threw) {
-    throw new Error(`Expected RangeError for ${label}, but call resolved`);
-  }
-  if (!(thrown instanceof RangeError)) {
-    throw new Error(
-      `Expected RangeError for ${label}, got ${thrown instanceof Error ? thrown.constructor.name : typeof thrown}: ${thrown instanceof Error ? thrown.message : String(thrown)}`,
-    );
-  }
-  const matched = allowedLimitNames.some((name) => thrown.message.includes(name));
-  if (!matched) {
-    throw new Error(
-      `Expected RangeError message for ${label} to name one of [${allowedLimitNames.join(', ')}], got: ${thrown.message}`,
-    );
-  }
-  expect(sqlLog).toEqual([]);
-}
 
 function makeSyntheticIds(count: number, prefix = 'id'): readonly string[] {
   const ids: string[] = [];
@@ -240,6 +209,24 @@ const SCOPED_BOUND_SPECS: Record<ScopedStoreMethodName, ScopedBoundSpec> = {
 
   getCoverageStats: async () => {
     // No id list or limit parameter.
+  },
+
+  getCoverageStatsForItems: async ({ store, scope, limits, sqlLog }) => {
+    const atCap = await store.getCoverageStatsForItems(
+      scope,
+      makeSyntheticIds(limits.LIST_MAX_LIMIT, 'coverage'),
+    );
+    expect(atCap.searched_sources).toEqual([]);
+    await expectLimitRefusal(
+      () =>
+        store.getCoverageStatsForItems(
+          scope,
+          makeSyntheticIds(limits.LIST_MAX_LIMIT + 1, 'coverage'),
+        ),
+      ['LIST_MAX_LIMIT'],
+      sqlLog,
+      'getCoverageStatsForItems(LIST_MAX_LIMIT + 1)',
+    );
   },
 };
 

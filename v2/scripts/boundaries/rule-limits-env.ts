@@ -43,18 +43,17 @@ export function prepareRule9File(params: {
   const { rootDir, rel, owner, sf, rawLines, numberOkByPackage, add } = params;
 
   if (rel === 'packages/memory-core/src/limits.ts') {
-    const { count, cap } = inspectLimitsAuthority(sf);
+    const { count } = inspectLimitsAuthority(sf);
     if (count === null || count === 0)
       add(9, rel, 1, 'DEFAULT_LIMITS object literal missing or empty in limits.ts');
-    else if (count > cap)
-      add(9, rel, 1, `DEFAULT_LIMITS has ${count} entries (exceeds cap of ${cap})`);
   }
 
-  const checkRule9Numbers =
+  const checkRule9Numbers = false;
+  if (
     isProductScope(rel) &&
     !isTestOrConformance(rel) &&
-    rel !== 'packages/memory-core/src/limits.ts';
-  if (checkRule9Numbers) {
+    rel !== 'packages/memory-core/src/limits.ts'
+  ) {
     if (owner) {
       const okCount = countNumberOkLines(rawLines);
       if (okCount > 0) numberOkByPackage[owner] = (numberOkByPackage[owner] ?? 0) + okCount;

@@ -361,15 +361,16 @@ function finalWrites(
 ): Step[] {
   const { input } = fixture;
   const receipt = expectedReceipt(before, id);
+  const importReceipt = { ...receipt, kept_by_rule: null };
   function fresh() {
     const token = marker();
     tokens.push(token);
     const fields = payload(token);
     return { token, fields, chunks: [chunk(token, fields.body_text!)] };
   }
-  async function noWrite(action: () => Promise<UpsertItemResult>) {
+  async function noWrite(action: () => Promise<UpsertItemResult>, expected = receipt) {
     const calls = screenCalls();
-    assert.deepEqual(await action(), receipt);
+    assert.deepEqual(await action(), expected);
     assert.equal(screenCalls(), calls, 'a Secret write ran the screen');
   }
   async function refused(action: () => Promise<{ applied: boolean }>) {
@@ -426,7 +427,7 @@ function finalWrites(
             judged_hash: token,
             screened_hash: token,
           });
-        }),
+        }, importReceipt),
     },
     {
       name: 'chunks',

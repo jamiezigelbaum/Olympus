@@ -8,12 +8,18 @@
     ".": "./src/index.ts",
     "./api-types": "./src/engine/api-types.ts",
     "./contracts": "./src/contracts.ts",
+    "./engine/main": "./src/engine/main.ts",
     "./conformance/gate-manage-names": "./conformance/gate-manage-names.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "4.1.8",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@olympus/connector-whatsapp": "workspace:*",
+    "@olympus/connector-x": "workspace:*",
+    "@olympus/extract": "workspace:*",
+    "@olympus/lifecycle": "workspace:*",
     "@olympus/memory-core": "workspace:*",
+    "@olympus/models": "workspace:*",
     "@simplewebauthn/server": "^14.1.0"
   },
   "peerDependencies": {
