@@ -4,7 +4,8 @@
 import { readFile } from 'node:fs/promises';
 import { ModelCallError, readJudgeReply } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
-import { errMsg, safeInstanceOf } from './err-msg.ts';
+import { safeInstanceOf } from './err-msg.ts';
+import type { EndingKey } from './providers/endings.ts';
 
 export const FIXED_SEE_INSTRUCTION =
   'Transcribe all visible text and briefly describe what the image shows.';
@@ -20,21 +21,71 @@ const WAV_RATE = 16_000; // number-ok: prepared WAV format (16 kHz)
 const WAV_BITS = 16; // number-ok: prepared WAV format (16-bit PCM)
 const WAV_FMT = 16; // number-ok: standard RIFF PCM fmt chunk size
 
+const tag = (s: MC.ModelSpec): string => `${s.provider}/${s.short_name}`;
+const fmtIndices = (ids?: readonly number[]): string => {
+  const ok = ids?.filter((x) => Number.isInteger(x) && x >= 0);
+  if (!ok || ok.length === 0) return '';
+  return ok.length === 1 ? ` (index ${ok[0]})` : ` (indices ${ok.join(', ')})`;
+};
+
+export interface ModelErrorNumbers {
+  readonly status?: number;
+  readonly waitMs?: number;
+  readonly indices?: readonly number[];
+  readonly actual?: number;
+  readonly limit?: number;
+}
+
+const DETAIL_MSG = Object.freeze({
+  input_max_chars: (s: MC.ModelSpec, n: ModelErrorNumbers) =>
+    `Input exceeds ${s.short_name} max_input_chars (${n.actual ?? 0} > ${n.limit ?? 0})`,
+  image_max_bytes: (s: MC.ModelSpec, n: ModelErrorNumbers) =>
+    `Image exceeds ${s.short_name} max_image_bytes (${n.actual ?? 0} > ${n.limit ?? 0})`,
+  audio_max_seconds_limit: (s: MC.ModelSpec) =>
+    `Refusing WAV (${s.short_name}): duration exceeds AUDIO_CHUNK_MAX_SECONDS`,
+  audio_max_seconds_quirk: (s: MC.ModelSpec, n: ModelErrorNumbers) =>
+    `Refusing WAV (${s.short_name}): duration exceeds max_audio_seconds (${n.limit ?? 0}s)`,
+  audio_format: (s: MC.ModelSpec) =>
+    `Refusing WAV (${s.short_name}): expected 16 kHz mono 16-bit PCM WAV (44-byte header, no metadata)`,
+  embed_task_missing: (s: MC.ModelSpec, n: ModelErrorNumbers) =>
+    `Refusing embed (${s.short_name}): missing required task${fmtIndices(n.indices)}`,
+  trust_anonymized: (s: MC.ModelSpec) => `${tag(s)}: listed as anonymized; nothing was sent`,
+  attestation_failed: (s: MC.ModelSpec) => `${tag(s)}: attestation check failed; nothing was sent`,
+  runner_library_missing: (s: MC.ModelSpec) =>
+    `Embed helper fatal: native library missing (${s.short_name})`,
+  runner_library_checksum: (s: MC.ModelSpec) =>
+    `Embed helper fatal: native library SHA-256 mismatch (${s.short_name})`,
+  runner_library_load: (s: MC.ModelSpec) =>
+    `Embed helper fatal: failed to load native library (${s.short_name})`,
+  embed_dimension_mismatch: (s: MC.ModelSpec, n: ModelErrorNumbers) =>
+    `Local embed (${s.short_name}): embedding dimension ${n.actual ?? 0}, expected ${n.limit ?? 0}`,
+});
+
+export type ModelErrorDetail = keyof typeof DETAIL_MSG;
+
 export class CodecFailure extends Error {
   readonly failureKind: 'input_refused' | 'decode_failed';
-  constructor(failureKind: 'input_refused' | 'decode_failed', message: string, cause?: unknown) {
-    super(message, cause !== undefined ? { cause } : undefined);
+  readonly detail?: ModelErrorDetail;
+  readonly nums?: ModelErrorNumbers;
+  constructor(
+    failureKind: 'input_refused' | 'decode_failed',
+    detail?: ModelErrorDetail,
+    nums?: ModelErrorNumbers,
+  ) {
+    super(detail ?? failureKind);
     this.failureKind = failureKind;
+    this.detail = detail;
+    this.nums = nums;
   }
 }
 
 export const isCodecFailure = (err: unknown): err is CodecFailure =>
   safeInstanceOf(err, CodecFailure);
-function refuse(msg: string, cause?: unknown): never {
-  throw new CodecFailure('input_refused', msg, cause);
+function refuse(detail?: ModelErrorDetail, nums?: ModelErrorNumbers): never {
+  throw new CodecFailure('input_refused', detail, nums);
 }
-function decodeFail(msg: string, cause?: unknown): never {
-  throw new CodecFailure('decode_failed', msg, cause);
+function decodeFail(): never {
+  throw new CodecFailure('decode_failed');
 }
 
 export interface TokenUsage {
@@ -64,6 +115,7 @@ export interface HttpJobStep {
   readonly maxOutputTokens?: number;
   readonly audioSeconds?: number;
   readonly imageCount?: number;
+  readonly undecidedIndices?: readonly number[];
   parseJson(data: unknown): unknown;
   parseSseEvent?(data: unknown, acc: StreamAccumulator): void;
   finalizeSse?(acc: StreamAccumulator): unknown;
@@ -74,36 +126,70 @@ export interface HttpJobPlan<J extends MC.ModelJob> {
   assemble(values: readonly unknown[]): MC.ModelJobOutputMap[J];
 }
 
-export const modelError = (
+function formatEndingMessage(
+  ending: EndingKey,
+  spec: MC.ModelSpec,
+  detail?: ModelErrorDetail,
+  nums?: ModelErrorNumbers,
+): string {
+  const n = nums ?? {};
+  if (detail) return DETAIL_MSG[detail](spec, n);
+  if (ending === 'admit: ledger unavailable') {
+    return `Spend could not be recorded (${tag(spec)}); nothing was sent`;
+  }
+  if (ending === 'headers: first byte stalls') {
+    return `Stalled waiting for first byte (${tag(spec)})${n.waitMs !== undefined ? ` after ${n.waitMs}ms` : ''}`;
+  }
+  if (ending === 'body: stalls between bytes') {
+    return `Stalled between bytes (${tag(spec)})${n.waitMs !== undefined ? ` after ${n.waitMs}ms` : ''}`;
+  }
+  if (ending === 'body: undecodable success') {
+    return `${tag(spec)}: undecodable response${fmtIndices(n.indices)}`;
+  }
+  if (ending === 'any: caller cancels') return `Cancelled (${tag(spec)})`;
+  if (n.status !== undefined) return `${tag(spec)}: HTTP ${n.status}`;
+  if (n.waitMs !== undefined) return `${tag(spec)}: ${ending} (${n.waitMs}ms)`;
+  return `${tag(spec)}: ${ending}`;
+}
+
+function createModelCallError(
   kind: MC.ModelCallErrorKind,
   spec: MC.ModelSpec,
   retryable: boolean,
-  message: string,
-  cause?: unknown,
+  ending: EndingKey,
+  detail?: ModelErrorDetail,
+  nums?: ModelErrorNumbers,
   spend?: MC.ModelSpendReport,
-): ModelCallError =>
-  new ModelCallError(message, {
+): ModelCallError {
+  return new ModelCallError(formatEndingMessage(ending, spec, detail, nums), {
     kind,
     provider: spec.provider,
     model_short_name: spec.short_name,
     retryable,
-    cause,
     spend,
   });
+}
 
-export const cancelledError = (
+export const modelError = (
+  kind: MC.ModelCallErrorKind,
   spec: MC.ModelSpec,
-  cause?: unknown,
+  retryable: boolean,
+  ending: EndingKey,
+  detail?: ModelErrorDetail,
+  nums?: ModelErrorNumbers,
   spend?: MC.ModelSpendReport,
-): ModelCallError =>
-  new ModelCallError(`Cancelled (${spec.provider}/${spec.short_name})`, {
-    kind: 'cancelled',
-    provider: spec.provider,
-    model_short_name: spec.short_name,
-    retryable: false,
-    cause,
+): ModelCallError => createModelCallError(kind, spec, retryable, ending, detail, nums, spend);
+
+export const cancelledError = (spec: MC.ModelSpec, spend?: MC.ModelSpendReport): ModelCallError =>
+  createModelCallError(
+    'cancelled',
+    spec,
+    false,
+    'any: caller cancels',
+    undefined,
+    undefined,
     spend,
-  });
+  );
 
 export const readPositiveIntQuirk = (spec: MC.ModelSpec, key: string): number | undefined => {
   const v = spec.quirks?.[key];
@@ -134,24 +220,23 @@ export function assertMaxInputChars(
   const cap = readPositiveIntQuirk(spec, 'max_input_chars');
   if (cap === undefined) return;
   for (const t of texts) {
-    if (t !== undefined && t.length > cap) {
-      refuse(`Input exceeds ${spec.short_name} max_input_chars quirk (${t.length} > ${cap})`);
-    }
+    if (t !== undefined && t.length > cap)
+      refuse('input_max_chars', { actual: t.length, limit: cap });
   }
 }
 
 function assertMaxImageBytes(byteLength: number, spec: MC.ModelSpec): void {
   const cap = readPositiveIntQuirk(spec, 'max_image_bytes');
   if (cap !== undefined && byteLength > cap) {
-    refuse(`Image exceeds ${spec.short_name} max_image_bytes quirk (${byteLength} > ${cap})`);
+    refuse('image_max_bytes', { actual: byteLength, limit: cap });
   }
 }
 
-async function readInput(filePath: string, spec: MC.ModelSpec): Promise<Buffer> {
+async function readInput(filePath: string): Promise<Buffer> {
   try {
     return await readFile(filePath);
-  } catch (err) {
-    refuse(`Failed to read file for ${spec.short_name}: ${errMsg(err)}`, err);
+  } catch {
+    refuse();
   }
 }
 
@@ -163,20 +248,20 @@ export async function prepareMedia<J extends MC.ModelJob>(
 ): Promise<PreparedMedia> {
   if (job === 'transcribe') {
     const req = input as MC.TranscribeJobInput;
-    const audioBytes = await readInput(req.audio_path, spec);
+    const audioBytes = await readInput(req.audio_path);
     const { durationSeconds } = validatePreparedWav(audioBytes, spec, limits, req.mime_type);
     return { audioBytes, audioDurationSeconds: durationSeconds };
   }
   if (job === 'see') {
     const req = input as MC.SeeJobInput;
     const imageMimeType = req.mime_type.trim().toLowerCase();
-    if (!IMAGE_MIMES.has(imageMimeType)) refuse(`Unsupported image mime_type "${req.mime_type}"`);
+    if (!IMAGE_MIMES.has(imageMimeType)) refuse();
     const imageBytes = req.image_bytes
       ? Buffer.from(req.image_bytes)
       : req.image_path
-        ? await readInput(req.image_path, spec)
+        ? await readInput(req.image_path)
         : null;
-    if (!imageBytes) refuse('See job requires image_bytes or image_path');
+    if (!imageBytes) refuse();
     assertMaxImageBytes(imageBytes.byteLength, spec);
     return { imageBytes, imageMimeType };
   }
@@ -207,31 +292,21 @@ export function validatePreparedWav(
   limits: MC.Limits,
   mimeType?: string,
 ): { readonly durationSeconds: number } {
-  function deny(d: string): never {
-    refuse(`Refusing WAV (${spec.short_name}): ${d}`);
-  }
-  if (mimeType !== undefined && !WAV_MIMES.has(mimeType.trim().toLowerCase())) {
-    deny(`unsupported mime_type "${mimeType}"; expected audio/wav`);
-  }
+  if (mimeType !== undefined && !WAV_MIMES.has(mimeType.trim().toLowerCase()))
+    refuse('audio_format');
   const maxBytes = readPositiveIntQuirk(spec, 'max_audio_bytes');
-  if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
-    deny(`size ${bytes.byteLength} bytes exceeds max_audio_bytes quirk (${maxBytes})`);
-  }
+  if (maxBytes !== undefined && bytes.byteLength > maxBytes) refuse('audio_format');
   const dataLen = bytes.byteLength - WAV_HDR;
   const expected = Buffer.from(WAV_TEMPLATE);
   expected.writeUInt32LE(Math.max(0, bytes.byteLength - U32 * 2), U32);
   expected.writeUInt32LE(Math.max(0, dataLen), WAV_HDR - U32);
   if (dataLen <= 0 || dataLen % U16 !== 0 || !bytes.subarray(0, WAV_HDR).equals(expected)) {
-    deny(
-      'expected prepared 16 kHz mono 16-bit signed LE PCM WAV (exact 44-byte header, no metadata or trailing bytes)',
-    );
+    refuse('audio_format');
   }
   const sec = dataLen / (WAV_RATE * U16);
-  if (sec > limits.AUDIO_CHUNK_MAX_SECONDS)
-    deny(`duration ${sec.toFixed(1)}s exceeds AUDIO_CHUNK_MAX_SECONDS`);
+  if (sec > limits.AUDIO_CHUNK_MAX_SECONDS) refuse('audio_max_seconds_limit');
   const maxSec = readPositiveIntQuirk(spec, 'max_audio_seconds');
-  if (maxSec !== undefined && sec > maxSec)
-    deny(`duration ${sec.toFixed(1)}s exceeds max_audio_seconds quirk (${maxSec}s)`);
+  if (maxSec !== undefined && sec > maxSec) refuse('audio_max_seconds_quirk', { limit: maxSec });
   return { durationSeconds: sec };
 }
 
@@ -271,9 +346,10 @@ export function buildEmbedBatches(
     input.items.map((i) => i.text),
     spec,
   );
-  for (const item of input.items) {
+  for (let i = 0; i < input.items.length; i++) {
+    const item = input.items[i]!;
     if (item.task !== 'query' && item.task !== 'document') {
-      refuse(`Embed item "${item.id}" is missing required task ("query" or "document")`);
+      refuse('embed_task_missing', { indices: [i] });
     }
     if (item.image_bytes) assertMaxImageBytes(item.image_bytes.byteLength, spec);
   }
@@ -300,6 +376,7 @@ function chatStep(
   parseText: (text: string) => unknown,
   imageCount?: number,
   maxOutputTokens?: number,
+  undecidedIndices?: readonly number[],
 ): HttpJobStep {
   const body = {
     model: spec.provider_model_id,
@@ -314,10 +391,11 @@ function chatStep(
     fallbackInputChars,
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(imageCount !== undefined ? { imageCount } : {}),
+    ...(undecidedIndices !== undefined ? { undecidedIndices } : {}),
     parseJson(data) {
       const r = data as { choices?: Array<{ message?: { content?: string } }> } | null;
       const text = r?.choices?.[0]?.message?.content;
-      if (typeof text !== 'string') decodeFail(`${spec.short_name} missing chat text`);
+      if (typeof text !== 'string') decodeFail();
       return parseText(text);
     },
     parseSseEvent(data, acc) {
@@ -333,7 +411,7 @@ export function decodeJsonBody(raw: string): unknown {
   try {
     return JSON.parse(raw);
   } catch {
-    decodeFail('Malformed JSON response');
+    decodeFail();
   }
 }
 
@@ -345,7 +423,7 @@ export function decodeSseLine(raw: string): unknown | undefined {
   try {
     return JSON.parse(payload);
   } catch {
-    decodeFail('Malformed SSE JSON');
+    decodeFail();
   }
 }
 
@@ -382,7 +460,16 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
       ],
     };
     return single(
-      chatStep(spec, body, extras, sys.length + usr.length, (t) => parseSortOutput(t, req)),
+      chatStep(
+        spec,
+        body,
+        extras,
+        sys.length + usr.length,
+        (t) => parseSortOutput(t, req),
+        undefined,
+        undefined,
+        req.items.map((_, i) => i),
+      ),
     );
   }
 
@@ -417,7 +504,7 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
   }
 
   if (job === 'see') {
-    if (!media.imageBytes || !media.imageMimeType) refuse('See job requires prepared image bytes');
+    if (!media.imageBytes || !media.imageMimeType) refuse();
     assertMaxInputChars([FIXED_SEE_INSTRUCTION], spec);
     const url = `data:${media.imageMimeType};base64,${media.imageBytes.toString('base64')}`;
     const messages = [
@@ -466,7 +553,7 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
         const res = (
           data as { results?: Array<{ index?: number; relevance_score?: number }> } | null
         )?.results;
-        if (!Array.isArray(res)) decodeFail('Rerank response missing results array');
+        if (!Array.isArray(res)) decodeFail();
         const scores: MC.RerankScore[] = [];
         for (const item of res) {
           if (typeof item.index === 'number' && batch[item.index])
@@ -488,8 +575,7 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
   }
 
   if (job === 'transcribe') {
-    if (!media.audioBytes || media.audioDurationSeconds === undefined)
-      refuse('Transcribe job requires prepared WAV bytes');
+    if (!media.audioBytes || media.audioDurationSeconds === undefined) refuse('audio_format');
     const dur = media.audioDurationSeconds;
     return single({
       path: '/audio/transcriptions',
@@ -502,7 +588,7 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
           language?: string;
           segments?: Array<{ start?: number; end?: number; text?: string }>;
         } | null;
-        if (typeof r?.text !== 'string') decodeFail('Transcribe response missing text');
+        if (typeof r?.text !== 'string') decodeFail();
         const segs: MC.TranscribeSegment[] | undefined = Array.isArray(r.segments)
           ? r.segments.map((s) => ({
               start_sec: s.start ?? 0,
@@ -526,5 +612,5 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
     });
   }
 
-  refuse(`Job "${job}" is not supported over HTTP`);
+  refuse();
 }

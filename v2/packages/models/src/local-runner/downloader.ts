@@ -287,28 +287,24 @@ export async function resolveModelAssets(
         fetchImpl: opts.fetchImpl,
       }
     : null;
-  const fetchOne = async (label: string, run: () => Promise<string>): Promise<string> => {
+  const fetchOne = async (run: () => Promise<string>): Promise<string> => {
     try {
       return await run();
-    } catch (err) {
-      if (signal?.aborted) throw runnerCancel(signal.reason);
-      throw runnerFail(
-        'did_not_start',
-        `Failed to fetch pinned ${label} for "${spec.short_name}": ${errMsg(err)}`,
-        err,
-      );
+    } catch {
+      if (signal?.aborted) throw runnerCancel();
+      throw runnerFail('did_not_start');
     }
   };
   const artifact = extractPinnedArtifact(spec);
   const modelPath =
     artifact && dlOpts
-      ? await fetchOne('artifact', () => downloadPinnedArtifact(artifact, dlOpts))
+      ? await fetchOne(() => downloadPinnedArtifact(artifact, dlOpts))
       : (opts.modelPathResolver?.(spec) ?? null);
   const runtime = extractPinnedRuntimeArtifact(spec);
   const libraryPath = opts.libraryPathResolver
     ? opts.libraryPathResolver(spec)
     : runtime && dlOpts
-      ? await fetchOne('runtime library', () => downloadPinnedRuntimeArtifact(runtime, dlOpts))
+      ? await fetchOne(() => downloadPinnedRuntimeArtifact(runtime, dlOpts))
       : modelPath && runtime?.extractedName && runtime.extractedSha256
         ? join(dirname(modelPath), runtime.extractedName)
         : null;

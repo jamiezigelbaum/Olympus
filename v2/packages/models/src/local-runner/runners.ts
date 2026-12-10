@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { EmbedJobInput, EmbedJobOutput, ModelSpec } from '@olympus/memory-core';
-import { errMsg } from '../err-msg.ts';
+import type { ModelErrorDetail } from '../codecs.ts';
 import {
   allocateLoopbackPort,
   parseFramedMessage,
@@ -69,6 +69,12 @@ interface PendingEmbedRequest {
   reject(err: Error): void;
 }
 
+const FATAL_CODES: Readonly<Record<string, ModelErrorDetail>> = Object.freeze({
+  runner_library_missing: 'runner_library_missing',
+  runner_library_checksum: 'runner_library_checksum',
+  runner_library_load: 'runner_library_load',
+});
+
 export function spawnStdioEmbedRunner(
   command: readonly string[],
   spec: ModelSpec,
@@ -76,12 +82,9 @@ export function spawnStdioEmbedRunner(
   signal?: AbortSignal,
   onChildSpawned?: (tracked: TrackedChild) => void,
 ): Promise<EmbedRunnerHandle> {
-  if (signal?.aborted) return Promise.reject(runnerCancel(signal.reason));
+  if (signal?.aborted) return Promise.reject(runnerCancel());
   const [bin, ...args] = command;
-  if (!bin)
-    return Promise.reject(
-      runnerFail('did_not_start', `No embed helper configured for "${spec.short_name}"`),
-    );
+  if (!bin) return Promise.reject(runnerFail('did_not_start'));
 
   return new Promise<EmbedRunnerHandle>((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -95,7 +98,7 @@ export function spawnStdioEmbedRunner(
     let closing = false;
     let settled = false;
     let supportsCancel = false;
-    let startupFatal: string | null = null;
+    let startupFatal = false;
     const pending = new Map<number, PendingEmbedRequest>();
 
     const isAlive = (): boolean => !closing && !tracked.isExited();
@@ -114,14 +117,14 @@ export function spawnStdioEmbedRunner(
       child.stdin?.end();
       void tracked.terminate(connectMs);
     };
-    const failProcess = (message: string, cause?: unknown): void => {
+    const failProcess = (): void => {
       if (!ready) {
-        failStartup(runnerFail('did_not_start', message, cause));
+        failStartup(runnerFail('did_not_start'));
         return;
       }
       closing = true;
       rl.close();
-      const err = runnerFail('exited_after_request', message, cause);
+      const err = runnerFail('exited_after_request');
       for (const req of pending.values()) req.reject(err);
       pending.clear();
     };
@@ -131,38 +134,27 @@ export function spawnStdioEmbedRunner(
       void tracked.terminate(connectMs);
       failStartup(err);
     };
-    const onStartAbort = (): void => abortStart(runnerCancel(signal?.reason));
+    const onStartAbort = (): void => abortStart(runnerCancel());
 
     signal?.addEventListener('abort', onStartAbort, { once: true });
     const startupTimer = setTimeout(() => {
-      abortStart(runnerFail('did_not_start', `Embed helper timed out after ${connectMs}ms`));
+      abortStart(runnerFail('did_not_start', undefined, { waitMs: connectMs }));
     }, connectMs);
     unrefTimer(startupTimer);
 
-    const onChildFail = (message: string, err?: unknown): void => {
-      if (startupFatal === null) failProcess(message, err);
+    const onChildFail = (): void => {
+      if (!startupFatal) failProcess();
     };
-    child.stdin?.on('error', (err) =>
-      onChildFail(`Embed helper stdin failed: ${errMsg(err)}`, err),
-    );
-    child.on('error', (err) => onChildFail(`Embed helper failed: ${errMsg(err)}`, err));
-    child.on('close', (code, sig) =>
-      onChildFail(`Embed helper exited (${code !== null ? `code ${code}` : `signal ${sig}`})`),
-    );
+    child.stdin?.on('error', onChildFail);
+    child.on('error', onChildFail);
+    child.on('close', onChildFail);
 
     const handle: EmbedRunnerHandle = {
       kind: 'embed-stdio',
       isAlive,
       embed(input, callSig, onProgress) {
-        if (callSig?.aborted) return Promise.reject(runnerCancel(callSig.reason));
-        if (!isAlive()) {
-          return Promise.reject(
-            runnerFail(
-              'did_not_start',
-              `Embed helper is no longer running for "${spec.short_name}"`,
-            ),
-          );
-        }
+        if (callSig?.aborted) return Promise.reject(runnerCancel());
+        if (!isAlive()) return Promise.reject(runnerFail('did_not_start'));
         const id = nextId++;
         const payload = { id, items: input.items.map(encodeEmbedItem) };
         return new Promise<EmbedJobOutput>((res, rej) => {
@@ -177,7 +169,7 @@ export function spawnStdioEmbedRunner(
             } catch {
               killHelper();
             }
-            rej(runnerCancel(callSig?.reason));
+            rej(runnerCancel());
           };
           callSig?.addEventListener('abort', onAbort, { once: true });
           pending.set(id, {
@@ -194,10 +186,10 @@ export function spawnStdioEmbedRunner(
           });
           try {
             child.stdin!.write(`${JSON.stringify(payload)}\n`);
-          } catch (err) {
+          } catch {
             pending.delete(id);
             callSig?.removeEventListener('abort', onAbort);
-            rej(runnerFail('did_not_start', `Failed to write embed request: ${errMsg(err)}`, err));
+            rej(runnerFail('did_not_start'));
           }
         });
       },
@@ -219,13 +211,16 @@ export function spawnStdioEmbedRunner(
           signal?.removeEventListener('abort', onStartAbort);
           resolve(handle);
         } else if (typeof msg.fatal === 'string') {
-          const fatalReason = msg.fatal;
-          startupFatal = fatalReason;
+          const detail =
+            typeof msg.code === 'string' && Object.hasOwn(FATAL_CODES, msg.code)
+              ? FATAL_CODES[msg.code]
+              : undefined;
+          startupFatal = true;
           closing = true;
           clearTimeout(startupTimer);
           signal?.removeEventListener('abort', onStartAbort);
           void tracked.terminate(connectMs).finally(() => {
-            failStartup(runnerFail('did_not_start', `Embed helper fatal: ${fatalReason}`));
+            failStartup(runnerFail('did_not_start', detail));
           });
         }
         return;
@@ -239,7 +234,22 @@ export function spawnStdioEmbedRunner(
       if (!req) return;
       pending.delete(msg.id as number);
       if (typeof msg.error === 'string') {
-        req.reject(runnerFail('reply_error', msg.error));
+        if (
+          msg.code === 'embed_dimension_mismatch' &&
+          typeof msg.actual === 'number' &&
+          Number.isInteger(msg.actual) &&
+          typeof msg.expected === 'number' &&
+          Number.isInteger(msg.expected)
+        ) {
+          req.reject(
+            runnerFail('reply_error', 'embed_dimension_mismatch', {
+              actual: msg.actual,
+              limit: msg.expected,
+            }),
+          );
+          return;
+        }
+        req.reject(runnerFail('reply_error'));
         return;
       }
       if (
@@ -248,14 +258,14 @@ export function spawnStdioEmbedRunner(
         !Number.isInteger(msg.dimension) ||
         msg.dimension <= 0
       ) {
-        req.reject(runnerFail('reply_unreadable', 'Embed helper returned malformed vectors'));
+        req.reject(runnerFail('reply_unreadable'));
         return;
       }
       const raw = Buffer.from(msg.vectors, 'base64');
       const dim = msg.dimension;
       const stride = dim * Float32Array.BYTES_PER_ELEMENT;
       if (raw.byteLength < req.ids.length * stride) {
-        req.reject(runnerFail('reply_unreadable', 'Embed helper returned truncated vectors'));
+        req.reject(runnerFail('reply_unreadable'));
         return;
       }
       req.onProgress?.();
@@ -279,7 +289,7 @@ export async function spawnLlamaServer(
   signal?: AbortSignal,
   onChildSpawned?: (tracked: TrackedChild) => void,
 ): Promise<HttpRunnerHandle> {
-  if (signal?.aborted) throw runnerCancel(signal.reason);
+  if (signal?.aborted) throw runnerCancel();
   const port = await allocateLoopbackPort();
   const apiKey = randomUUID().replace(/-/g, '');
   const args = [
@@ -298,35 +308,22 @@ export async function spawnLlamaServer(
   const tracked = trackChildProcess(child);
   onChildSpawned?.(tracked);
 
-  let spawnError: Error | null = null;
-  child.once('error', (err) => {
-    spawnError = err;
-  });
-
   const baseUrl = `http://127.0.0.1:${port}/v1`;
   const healthUrl = `http://127.0.0.1:${port}/health`;
   const deadline = Date.now() + connectMs;
   const pollIntervalMs = Math.min(connectMs, startPollMs);
   const deadlineController = new AbortController();
-  const onAbort = (): void => deadlineController.abort(signal?.reason);
+  const onAbort = (): void => deadlineController.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
-  const deadlineTimer = setTimeout(
-    () => deadlineController.abort(new Error('Connect deadline exceeded')),
-    connectMs,
-  );
+  const deadlineTimer = setTimeout(() => deadlineController.abort(), connectMs);
   unrefTimer(deadlineTimer);
 
   const checkStartupState = async (): Promise<void> => {
     if (signal?.aborted) {
       await tracked.terminate(connectMs);
-      throw runnerCancel(signal.reason);
+      throw runnerCancel();
     }
-    if (tracked.isExited()) {
-      const detail = spawnError
-        ? `failed to start: ${errMsg(spawnError)}`
-        : `exited during startup (code ${String(child.exitCode)})`;
-      throw runnerFail('did_not_start', `llama-server ${detail}`, spawnError ?? undefined);
-    }
+    if (tracked.isExited()) throw runnerFail('did_not_start');
   };
 
   try {
@@ -356,7 +353,7 @@ export async function spawnLlamaServer(
       await sleepUntilEvent(Math.min(remaining, pollIntervalMs), signal, tracked.exitPromise);
     }
     await tracked.terminate(connectMs);
-    throw runnerFail('did_not_start', `llama-server did not become healthy within ${connectMs}ms`);
+    throw runnerFail('did_not_start', undefined, { waitMs: connectMs });
   } finally {
     clearTimeout(deadlineTimer);
     signal?.removeEventListener('abort', onAbort);

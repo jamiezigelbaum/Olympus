@@ -55,13 +55,8 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
   const steps: HttpJobStep[] = [];
   for (let i = 0; i < input.items.length; i++) {
     const item = input.items[i]!;
-    const itemIndex = i + 1;
     const key = `${item.item_id}\0${item.window_index}`;
-    if (seen.has(key))
-      throw new CodecFailure(
-        'input_refused',
-        `Duplicate item/window (${item.item_id}, ${item.window_index}) in sort request`,
-      );
+    if (seen.has(key)) throw new CodecFailure('input_refused');
     seen.add(key);
     const bodyText = [item.title, item.metadata_summary, item.text].filter(Boolean).join('\n');
     assertMaxInputChars([bodyText], spec);
@@ -78,6 +73,7 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
         body: { model: spec.provider_model_id, input: bodyText, questions: [question] },
       },
       fallbackInputChars: Math.max(1, input.policy_prompt.length + bodyText.length),
+      undecidedIndices: Array.from({ length: input.items.length - i }, (_, k) => i + k),
       parseJson(data) {
         const r = data as {
           answers?: Array<{ probabilities?: Array<{ value?: string; probability?: number }> }>;
@@ -96,17 +92,13 @@ function buildDecisionsSortPlan(spec: MC.ModelSpec, input: MC.SortJobInput): Htt
           typeof pSec !== 'number' ||
           !Number.isFinite(pSec)
         ) {
-          throw new CodecFailure(
-            'decode_failed',
-            `tinfoil (${spec.short_name}) decision missing Private/Secure probabilities for index ${itemIndex}`,
-          );
+          throw new CodecFailure('decode_failed');
         }
-        const isPriv = pPriv > pSec;
         return {
           item_id: item.item_id,
           window_index: item.window_index,
-          level: isPriv ? LEVEL_PRIVATE : LEVEL_SECURE,
-          reason: isPriv ? 'Decision favored Private' : 'Decision held Secure',
+          level: pPriv > pSec ? LEVEL_PRIVATE : LEVEL_SECURE,
+          reason: 'other',
         } satisfies MC.SortVerdict;
       },
     });
@@ -142,7 +134,6 @@ export function createTinfoilProvider(options: TinfoilProviderOptions): MC.Model
       getClient,
       isTrustFailure: (err) =>
         safeInstanceOf(err, AttestationError) || safeInstanceOf(err, ConfigurationError),
-      trustFailurePrefix: 'Tinfoil sealed-hardware attestation check failed; refusing to send: ',
     },
     customHttpPlan<J extends MC.ModelJob>(job: J, spec: MC.ModelSpec, input: unknown) {
       return job === 'sort' && spec.quirks?.tinfoil_endpoint === 'decisions'

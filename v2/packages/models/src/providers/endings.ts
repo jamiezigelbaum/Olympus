@@ -2,8 +2,13 @@
 // Owns the only src/ call sites for modelError, cancelledError, clearProof, settle, releaseReservation.
 
 import type * as MC from '@olympus/memory-core';
-import { cancelledError, modelError, type TokenUsage } from '../codecs.ts';
-import { errMsg } from '../err-msg.ts';
+import {
+  cancelledError,
+  modelError,
+  type ModelErrorDetail,
+  type ModelErrorNumbers,
+  type TokenUsage,
+} from '../codecs.ts';
 import type { LocalRunnerCause } from '../local-runner/process.ts';
 import {
   computeUsageSpend,
@@ -106,10 +111,8 @@ export function createProofStore(): ProofStore {
 export interface FinishCallCommon {
   readonly job: MC.ModelJob;
   readonly spec: MC.ModelSpec;
-  readonly message?: string;
-  readonly messagePrefix?: string;
-  readonly redactKey?: string;
-  readonly cause?: unknown;
+  readonly detail?: ModelErrorDetail;
+  readonly nums?: ModelErrorNumbers;
   readonly signal?: AbortSignal;
   readonly proofs?: ProofStore;
   readonly proofKey?: string;
@@ -189,26 +192,11 @@ export async function finishCall(i: FinishCallInput): Promise<MC.ModelSpendRepor
 
   const res = row.result;
   if (res === 'cancelled' || i.signal?.aborted) {
-    throw cancelledError(i.spec, i.signal?.reason ?? i.cause, total);
+    throw cancelledError(i.spec, total);
   }
   if (res === 'result') return total;
   const kind: MC.ModelCallErrorKind = res === 'retry_prove' || res === 'preserve' ? PE : res;
-  const rawMsg =
-    i.message !== undefined
-      ? errMsg(i.message, i.redactKey)
-      : i.messagePrefix !== undefined
-        ? `${i.messagePrefix}${errMsg(i.cause, i.redactKey)}`
-        : i.cause !== undefined
-          ? errMsg(i.cause, i.redactKey)
-          : i.ending;
-  throw modelError(
-    kind,
-    i.spec,
-    row.retryable,
-    rawMsg.length > 0 ? rawMsg : i.ending,
-    i.cause,
-    total,
-  );
+  throw modelError(kind, i.spec, row.retryable, i.ending, i.detail, i.nums, total);
 }
 
 const RUNNER_ENDINGS: Readonly<Record<Exclude<LocalRunnerCause, 'cancelled'>, FixedEndingKey>> =
@@ -221,8 +209,8 @@ const RUNNER_ENDINGS: Readonly<Record<Exclude<LocalRunnerCause, 'cancelled'>, Fi
 
 export async function finishLocalRunnerCause(opts: {
   readonly runnerCause: LocalRunnerCause;
-  readonly message: string;
-  readonly cause?: unknown;
+  readonly detail?: ModelErrorDetail;
+  readonly nums?: ModelErrorNumbers;
   readonly spec: MC.ModelSpec;
   readonly job?: MC.ModelJob;
   readonly signal?: AbortSignal;

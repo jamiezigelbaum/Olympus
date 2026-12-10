@@ -47,30 +47,28 @@ function verifyVeniceModelList(
   bodyText: string,
   spec: MC.ModelSpec,
 ): TrustCheckResult {
-  const id = spec.provider_model_id;
-  const deny = (
-    failure: 'error_status' | 'unreadable' | 'trust_mismatch',
-    detail: string,
-  ): TrustCheckResult => ({ ok: false, failure, reason: `${detail}; nothing was sent` });
-  if (status < 200 || status >= 300)
-    return deny('error_status', `Venice model list returned HTTP ${status} for "${id}"`);
+  if (status < 200 || status >= 300) return { ok: false, failure: 'error_status', status };
   let parsed: unknown;
   try {
     parsed = JSON.parse(bodyText);
   } catch {
-    return deny('unreadable', `Venice model list returned invalid JSON for "${id}"`);
+    return { ok: false, failure: 'unreadable' };
   }
   const data = (parsed as { data?: unknown } | null)?.data;
-  if (!Array.isArray(data))
-    return deny('unreadable', `Venice model list missing data array for "${id}"`);
+  if (!Array.isArray(data)) return { ok: false, failure: 'unreadable' };
   const found = data.find(
     (item): item is { id?: string; model_spec?: { privacy?: string } } =>
-      typeof item === 'object' && item !== null && (item as { id?: unknown }).id === id,
+      typeof item === 'object' &&
+      item !== null &&
+      (item as { id?: unknown }).id === spec.provider_model_id,
   );
-  if (!found) return deny('trust_mismatch', `Venice model list does not list "${id}"`);
+  if (!found) return { ok: false, failure: 'trust_mismatch' };
   const privacy = found.model_spec?.privacy;
   if (privacy === 'private') return { ok: true, verifiedTrustKind: 'provider_promise' };
-  return deny('trust_mismatch', `Venice lists "${id}" as ${String(privacy ?? 'unclassified')}`);
+  if (privacy === 'anonymized') {
+    return { ok: false, failure: 'trust_mismatch', detail: 'trust_anonymized' };
+  }
+  return { ok: false, failure: 'trust_mismatch' };
 }
 
 export function createVeniceProvider(options: VeniceProviderOptions): MC.ModelProvider {
