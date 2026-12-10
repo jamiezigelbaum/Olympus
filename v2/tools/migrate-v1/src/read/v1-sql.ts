@@ -575,7 +575,7 @@ export const tableExists = (db: V1ReadOnlyDb, name: string): boolean =>
 
 export const columnExists = (db: V1ReadOnlyDb, table: string, col: string): boolean =>
   db
-    .all<{ name: string }>('SELECT name FROM pragma_table_info(?)', table)
+    .all<{ name: string }>('SELECT name FROM pragma_table_xinfo(?)', table)
     .some((r) => r.name === col);
 
 /** Streams any v1 SQLite table or filtered slice in keyset pages bounded by V1_READ_PAGE_SIZE. */

@@ -17,9 +17,16 @@ type VerdictSpec = {
   readonly allowNull: boolean;
 };
 
+type SnifferPreloadedRow = {
+  readonly contentHash: string | null;
+  readonly claim: Level;
+  readonly known: boolean;
+};
+
 export type SnifferHandle = {
   readonly db: V1ReadOnlyDb;
   readonly sniff: VerdictSpec | null;
+  readonly sniffBySubject: ReadonlyMap<string, readonly SnifferPreloadedRow[]> | null;
   readonly win: VerdictSpec | null;
 };
 
@@ -48,6 +55,82 @@ export const maxLvl = (a: Level | null, b: number | null | undefined): Level | n
 const ph = (n: number) => Array(n).fill('?').join(',');
 const newAcc = (): VerdictAcc => ({ curMax: null, curKnown: true, oldMax: null });
 
+function loadSnifferVerdictsMap(
+  db: V1ReadOnlyDb,
+  hasHash: boolean,
+): Map<string, SnifferPreloadedRow[]> {
+  const map = new Map<string, SnifferPreloadedRow[]>();
+  const hashCol = hasHash ? 'content_hash' : 'NULL AS content_hash';
+  const base =
+    `SELECT rowid AS _rowid, model_subject AS subj, ${hashCol}, ` +
+    `${SNIFFER_EXPR.claimSql} AS cl, ${SNIFFER_EXPR.knownSql} AS kn ` +
+    'FROM sniffer_verdicts WHERE model_subject IS NOT NULL';
+  const firstSql = `${base} ORDER BY rowid ASC LIMIT ?`;
+  const nextSql = `${base} AND rowid > ? ORDER BY rowid ASC LIMIT ?`;
+  let last: number | null = null;
+  for (;;) {
+    const rows: {
+      _rowid: number;
+      subj: string;
+      content_hash: string | null;
+      cl: number;
+      kn: number;
+    }[] =
+      last === null
+        ? db.all(firstSql, V1_READ_PAGE_SIZE)
+        : db.all(nextSql, last, V1_READ_PAGE_SIZE);
+    if (rows.length === 0) break;
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i]!;
+      const entry: SnifferPreloadedRow = {
+        contentHash: r.content_hash,
+        claim: r.cl as Level,
+        known: r.kn === 1,
+      };
+      const arr = map.get(r.subj);
+      if (arr) arr.push(entry);
+      else map.set(r.subj, [entry]);
+    }
+    last = rows[rows.length - 1]!._rowid;
+    if (rows.length < V1_READ_PAGE_SIZE) break;
+  }
+  return map;
+}
+
+function queryPreloadedSniffer(
+  map: ReadonlyMap<string, readonly SnifferPreloadedRow[]>,
+  hasHash: boolean,
+  subjs: readonly string[],
+  pSubj: string | null,
+  hashes: readonly string[],
+): WindowFact {
+  const hashSet = hasHash && hashes.length > 0 ? new Set(hashes) : null;
+  let curMax: Level | null = null;
+  let curKnown = true;
+  let curCount = 0;
+  let oldMax: Level | null = null;
+  for (let i = 0; i < subjs.length; i += 1) {
+    const subj = subjs[i]!;
+    const rows = map.get(subj);
+    if (!rows) continue;
+    const isPrimary = pSubj !== null && subj === pSubj;
+    for (let j = 0; j < rows.length; j += 1) {
+      const r = rows[j]!;
+      const isCur =
+        isPrimary &&
+        (!hasHash || r.contentHash === null || (hashSet !== null && hashSet.has(r.contentHash)));
+      if (isCur) {
+        curCount += 1;
+        curMax = maxLvl(curMax, r.claim);
+        if (!r.known) curKnown = false;
+      } else {
+        oldMax = maxLvl(oldMax, r.claim);
+      }
+    }
+  }
+  return { curMax, curKnown: curCount > 0 && curKnown, oldMax };
+}
+
 export function openSnifferHandles(
   paths: readonly string[],
   openDb: (path: string) => V1ReadOnlyDb,
@@ -58,16 +141,23 @@ export function openSnifferHandles(
       tableExists(db, 'sniffer_verdicts') &&
       columnExists(db, 'sniffer_verdicts', 'model_subject') &&
       hasRows(db, 'sniffer_verdicts', 'model_subject IS NOT NULL');
+    const hasHash = hasS && columnExists(db, 'sniffer_verdicts', 'content_hash');
     const sniff: VerdictSpec | null = hasS
       ? {
           from: 'FROM sniffer_verdicts',
           col: 'model_subject',
           expr: SNIFFER_EXPR,
-          hasHash: columnExists(db, 'sniffer_verdicts', 'content_hash'),
+          hasHash,
           allowNull: true,
         }
       : null;
-    return { db, sniff, win: hasRows(db, 'chunk_window_verdicts') ? WIN_SPEC : null };
+    const sniffBySubject = hasS ? loadSnifferVerdictsMap(db, hasHash) : null;
+    return {
+      db,
+      sniff,
+      sniffBySubject,
+      win: hasRows(db, 'chunk_window_verdicts') ? WIN_SPEC : null,
+    };
   });
 }
 
@@ -191,7 +281,12 @@ export function queryPagedVerdicts(
     page.clear();
     for (let i = 0; i < sniffers.length; i += 1) {
       const h = sniffers[i]!;
-      if (h.sniff) foldVerdict(sAcc[i]!, queryVerdictOneRow(h.db, h.sniff, subjs, pSubj, hashes));
+      if (h.sniff) {
+        const fact = h.sniffBySubject
+          ? queryPreloadedSniffer(h.sniffBySubject, h.sniff.hasHash, subjs, pSubj, hashes)
+          : queryVerdictOneRow(h.db, h.sniff, subjs, pSubj, hashes);
+        foldVerdict(sAcc[i]!, fact);
+      }
       if (h.win) foldVerdict(wAcc[i]!, queryVerdictOneRow(h.db, h.win, subjs, pSubj, hashes));
     }
   };
