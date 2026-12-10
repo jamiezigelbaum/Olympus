@@ -204,19 +204,19 @@ export async function commitNormalizedBatch(
   const folderMap = new Map<string, string>();
   const itemMap = new Map<string, string>();
 
-  const resolveConvId = async (externalId: string): Promise<string | null> => {
+  const resolveConvId = async (tx: Store, externalId: string): Promise<string | null> => {
     const cached = convMap.get(externalId);
     if (cached !== undefined) return cached;
-    const found = (await store.findConversation(accountId, externalId))?.id ?? null;
+    const found = (await tx.findConversation(accountId, externalId))?.id ?? null;
     if (found) convMap.set(externalId, found);
     return found;
   };
 
-  const resolveFolderId = async (externalId: string): Promise<string | null> => {
+  const resolveFolderId = async (tx: Store, externalId: string): Promise<string | null> => {
     const cached = folderMap.get(externalId);
     if (cached !== undefined) return cached;
     const candidate = hashExternalEntityId('folder', accountId, externalId);
-    const res = await store.listFolders(scope, {
+    const res = await tx.listFolders(scope, {
       filter: { account_id: accountId, folder: candidate },
       limit: 1,
     });
@@ -232,40 +232,6 @@ export async function commitNormalizedBatch(
       await advanceCursorIfNeeded();
       return { accepted: 0, created: 0, updated: 0, rejected: 0, validationFailed: false };
     }
-    for (const c of orderExternal(batch.conversations)) {
-      const parentConvId = c.parent_external_id ? await resolveConvId(c.parent_external_id) : null;
-      const saved = await store.upsertConversation({
-        id: hashExternalEntityId('conv', accountId, c.external_id),
-        account_id: accountId,
-        external_id: c.external_id,
-        ...(c.alias_external_ids ? { alias_external_ids: c.alias_external_ids } : {}),
-        parent_conversation_id: parentConvId,
-        kind: c.kind,
-        title: c.title,
-        last_item_at: c.last_item_at,
-        metadata_json: c.metadata ? JSON.stringify(c.metadata) : undefined,
-      });
-      convMap.set(c.external_id, saved.id);
-      for (const alias of c.alias_external_ids ?? []) convMap.set(alias, saved.id);
-      for (const p of c.participants ?? []) await resolveIdentityPerson(store, p, source, true);
-    }
-
-    for (const f of orderExternal(batch.folders)) {
-      const parentFolderId = f.parent_external_id
-        ? await resolveFolderId(f.parent_external_id)
-        : null;
-      const saved = await store.upsertFolder({
-        id: hashExternalEntityId('folder', accountId, f.external_id),
-        account_id: accountId,
-        external_id: f.external_id,
-        grouping_kind: f.grouping_kind,
-        name: f.name,
-        parent_folder_id: parentFolderId,
-        path: f.path,
-        metadata_json: f.metadata ? JSON.stringify(f.metadata) : undefined,
-      });
-      folderMap.set(f.external_id, saved.id);
-    }
 
     let accepted = 0;
     let created = 0;
@@ -274,103 +240,142 @@ export async function commitNormalizedBatch(
     const errors: IngestItemError[] = [];
     const keptLocalPlacements: { readonly itemId: string; readonly helperRel: string }[] = [];
 
-    for (const item of orderExternal(batch.items)) {
-      const parentItemId = item.parent_external_id
-        ? (itemMap.get(item.parent_external_id) ??
-          hashExternalItemId(accountId, item.parent_external_id))
-        : null;
-      const convId = item.conversation_external_id
-        ? await resolveConvId(item.conversation_external_id)
-        : null;
-      let folderIds: string[] | undefined;
-      if (item.folder_external_ids && item.folder_external_ids.length > 0) {
-        folderIds = [];
-        for (const ext of item.folder_external_ids) {
-          const fid = await resolveFolderId(ext);
-          if (fid !== null) folderIds.push(fid);
-        }
-      }
-      const people: { readonly person_id: string; readonly role: ItemPersonRole }[] = [];
-      let senderId: string | null = null;
-      if (item.sender) {
-        const res = await resolveSenderPeople(
-          store,
-          item.sender,
-          source,
-          Boolean(item.conversation_external_id || item.recipients?.length),
-        );
-        senderId = res.identityId;
-        if (res.personId) people.push({ person_id: res.personId, role: 'sender' });
-      }
-      for (const r of item.recipients ?? []) {
-        const res = await resolveIdentityPerson(store, r, source, true);
-        if (res.personId) people.push({ person_id: res.personId, role: 'recipient' });
-      }
-      const original = buildItemOriginal(item);
-      try {
-        const res = await store.upsertItem({
+    await store.withWriteBatch(async (tx) => {
+      for (const c of orderExternal(batch.conversations)) {
+        const parentConvId = c.parent_external_id
+          ? await resolveConvId(tx, c.parent_external_id)
+          : null;
+        const saved = await tx.upsertConversation({
+          id: hashExternalEntityId('conv', accountId, c.external_id),
           account_id: accountId,
-          source,
-          part: item.part || opts.defaultPart,
-          external_id: item.external_id,
-          parent_item_id: parentItemId,
-          conversation_id: convId,
-          media_kind: item.media_kind,
-          message_kind: item.message_kind,
-          title: item.title,
-          sender_identity_id: senderId,
-          is_from_me: item.sender?.is_from_me,
-          forwarded_from: item.sender?.forwarded_from,
-          quoted_author: item.sender?.quoted_author,
-          canonical_url: item.canonical_url,
-          body_text: item.body_text,
-          authored_at: item.authored_at,
-          saved_at: item.saved_at,
-          saved_at_estimated: item.saved_at_estimated,
-          status: item.status,
-          superseded_by: item.superseded_by_external_id
-            ? (itemMap.get(item.superseded_by_external_id) ??
-              hashExternalItemId(accountId, item.superseded_by_external_id))
-            : null,
-          extract_status: inferExtractStatus(item),
-          metadata_json: item.metadata ? JSON.stringify(item.metadata) : undefined,
-          ...(folderIds && folderIds.length > 0 ? { folder_ids: folderIds } : {}),
-          people: people.length > 0 ? people : undefined,
-          reply_to_external_ids: item.reply_to_external_ids,
-          ...(original !== undefined ? { original } : {}),
+          external_id: c.external_id,
+          ...(c.alias_external_ids ? { alias_external_ids: c.alias_external_ids } : {}),
+          parent_conversation_id: parentConvId,
+          kind: c.kind,
+          title: c.title,
+          last_item_at: c.last_item_at,
+          metadata_json: c.metadata ? JSON.stringify(c.metadata) : undefined,
         });
-        itemMap.set(item.external_id, res.item_id);
-        const helperRel = localCheck.helperRels.get(item);
-        if (res.original === 'local' && helperRel !== undefined) {
-          keptLocalPlacements.push({ itemId: res.item_id, helperRel });
-        }
-        if (res.created) {
-          accepted += 1;
-          created += 1;
-        } else if (res.body_changed) {
-          accepted += 1;
-          updated += 1;
-        }
-      } catch (err) {
-        if (err instanceof ParentItemNotFoundError) {
-          rejected += 1;
-          errors.push({ external_id: item.external_id, message: 'parent_external_id not found' });
-          continue;
-        }
-        throw err;
+        convMap.set(c.external_id, saved.id);
+        for (const alias of c.alias_external_ids ?? []) convMap.set(alias, saved.id);
+        for (const p of c.participants ?? []) await resolveIdentityPerson(tx, p, source, true);
       }
-    }
 
-    for (const page of batch.folder_members ?? []) {
-      await store.applyFolderMembers({
-        account_id: accountId,
-        folder_external_id: page.folder_external_id,
-        part: page.part,
-        item_external_ids: page.item_external_ids,
-        listing: page.listing,
-        last: page.last,
-      });
-    }
+      for (const f of orderExternal(batch.folders)) {
+        const parentFolderId = f.parent_external_id
+          ? await resolveFolderId(tx, f.parent_external_id)
+          : null;
+        const saved = await tx.upsertFolder({
+          id: hashExternalEntityId('folder', accountId, f.external_id),
+          account_id: accountId,
+          external_id: f.external_id,
+          grouping_kind: f.grouping_kind,
+          name: f.name,
+          parent_folder_id: parentFolderId,
+          path: f.path,
+          metadata_json: f.metadata ? JSON.stringify(f.metadata) : undefined,
+        });
+        folderMap.set(f.external_id, saved.id);
+      }
+
+      for (const item of orderExternal(batch.items)) {
+        const parentItemId = item.parent_external_id
+          ? (itemMap.get(item.parent_external_id) ??
+            hashExternalItemId(accountId, item.parent_external_id))
+          : null;
+        const convId = item.conversation_external_id
+          ? await resolveConvId(tx, item.conversation_external_id)
+          : null;
+        let folderIds: string[] | undefined;
+        if (item.folder_external_ids && item.folder_external_ids.length > 0) {
+          folderIds = [];
+          for (const ext of item.folder_external_ids) {
+            const fid = await resolveFolderId(tx, ext);
+            if (fid !== null) folderIds.push(fid);
+          }
+        }
+        const people: { readonly person_id: string; readonly role: ItemPersonRole }[] = [];
+        let senderId: string | null = null;
+        if (item.sender) {
+          const res = await resolveSenderPeople(
+            tx,
+            item.sender,
+            source,
+            Boolean(item.conversation_external_id || item.recipients?.length),
+          );
+          senderId = res.identityId;
+          if (res.personId) people.push({ person_id: res.personId, role: 'sender' });
+        }
+        for (const r of item.recipients ?? []) {
+          const res = await resolveIdentityPerson(tx, r, source, true);
+          if (res.personId) people.push({ person_id: res.personId, role: 'recipient' });
+        }
+        const original = buildItemOriginal(item);
+        try {
+          const res = await tx.upsertItem({
+            account_id: accountId,
+            source,
+            part: item.part || opts.defaultPart,
+            external_id: item.external_id,
+            parent_item_id: parentItemId,
+            conversation_id: convId,
+            media_kind: item.media_kind,
+            message_kind: item.message_kind,
+            title: item.title,
+            sender_identity_id: senderId,
+            is_from_me: item.sender?.is_from_me,
+            forwarded_from: item.sender?.forwarded_from,
+            quoted_author: item.sender?.quoted_author,
+            canonical_url: item.canonical_url,
+            body_text: item.body_text,
+            authored_at: item.authored_at,
+            saved_at: item.saved_at,
+            saved_at_estimated: item.saved_at_estimated,
+            status: item.status,
+            superseded_by: item.superseded_by_external_id
+              ? (itemMap.get(item.superseded_by_external_id) ??
+                hashExternalItemId(accountId, item.superseded_by_external_id))
+              : null,
+            extract_status: inferExtractStatus(item),
+            metadata_json: item.metadata ? JSON.stringify(item.metadata) : undefined,
+            ...(folderIds && folderIds.length > 0 ? { folder_ids: folderIds } : {}),
+            people: people.length > 0 ? people : undefined,
+            reply_to_external_ids: item.reply_to_external_ids,
+            ...(original !== undefined ? { original } : {}),
+          });
+          itemMap.set(item.external_id, res.item_id);
+          const helperRel = localCheck.helperRels.get(item);
+          if (res.original === 'local' && helperRel !== undefined) {
+            keptLocalPlacements.push({ itemId: res.item_id, helperRel });
+          }
+          if (res.created) {
+            accepted += 1;
+            created += 1;
+          } else if (res.body_changed) {
+            accepted += 1;
+            updated += 1;
+          }
+        } catch (err) {
+          if (err instanceof ParentItemNotFoundError) {
+            rejected += 1;
+            errors.push({ external_id: item.external_id, message: 'parent_external_id not found' });
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      for (const page of batch.folder_members ?? []) {
+        await tx.applyFolderMembers({
+          account_id: accountId,
+          folder_external_id: page.folder_external_id,
+          part: page.part,
+          item_external_ids: page.item_external_ids,
+          listing: page.listing,
+          last: page.last,
+        });
+      }
+    });
 
     for (const { itemId, helperRel } of keptLocalPlacements) {
       const outcome = await store.placeOriginal({ item_id: itemId, helper_rel: helperRel });

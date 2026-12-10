@@ -89,6 +89,13 @@ export interface StoreJournalState {
 export interface Store {
   close(): Promise<void>;
   settleJournal(): Promise<StoreJournalState>;
+  /**
+   * Executes multiple Store writes inside a single outer SQLite transaction so
+   * batch syncs and migrations pay one fsync and one post-commit journal check
+   * per batch instead of one per item. Inner Store calls use SQLite savepoints
+   * and concurrent external writes wait until the batch commits or rolls back.
+   */
+  withWriteBatch<T>(fn: (tx: Store) => Promise<T>): Promise<T>;
   placeOriginal(input: {
     readonly item_id: string;
     readonly helper_rel: string;

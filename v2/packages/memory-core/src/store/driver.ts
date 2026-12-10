@@ -41,6 +41,7 @@ export interface SqliteDatabase {
   exec(sql: string): void;
   pragma(statement: string): unknown;
   transaction<T>(fn: () => T): () => T;
+  runAsyncTransaction<T>(fn: () => Promise<T>): Promise<T>;
   close(): void;
 }
 
@@ -193,12 +194,38 @@ function wrapDatabase(
       }
     };
 
+  const runAsyncTransaction = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const outer = txDepth === 0;
+    const sp = `sp_${txDepth}`;
+    raw.exec(outer ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${sp}`);
+    txDepth += 1;
+    try {
+      const res = await fn();
+      raw.exec(outer ? 'COMMIT' : `RELEASE SAVEPOINT ${sp}`);
+      txDepth = outer ? 0 : txDepth - 1;
+      return res;
+    } catch (err) {
+      if (outer) {
+        abortTransaction();
+      } else {
+        try {
+          raw.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+          txDepth -= 1;
+        } catch {
+          abortTransaction();
+        }
+      }
+      throw err;
+    }
+  };
+
   return {
     driver,
     prepare,
     exec: (sql) => raw.exec(sql),
     pragma,
     transaction,
+    runAsyncTransaction,
     close: () => {
       for (const st of stmtCache.values()) st.finalize?.();
       stmtCache.clear();
@@ -245,6 +272,7 @@ export async function openDatabase(
   const db = wrapDatabase(raw, driver, limits, opts.onSlowSql);
   db.pragma(`busy_timeout = ${limits.DB_BUSY_TIMEOUT_MS}`);
   db.pragma('foreign_keys = ON');
+  db.pragma('cache_size = -65536'); // 64 MiB page cache keeps hot B-tree/FTS5 pages warm
   if (readonly) {
     db.pragma('query_only = ON');
   } else {

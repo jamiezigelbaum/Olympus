@@ -467,4 +467,153 @@ describe('Store single write path and rule precedence', () => {
       }
     });
   });
+
+  test('withWriteBatch: atomic commit, rollback on throw, savepoint isolation, Secret WAL settle, and outer write serialization', async () => {
+    await withTempDir('olympus-write-batch-', async (dir) => {
+      const store = await openStore(dir, opts());
+      try {
+        const acct = await store.upsertAccount({
+          id: 'acct-batch',
+          source: 'syn-src',
+          external_account_id: 'u-batch',
+          display_name: 'Batch Acct',
+        });
+
+        // 1. Atomic commit + inner savepoint isolation (bad item caught, good items kept)
+        const ids = await store.withWriteBatch(async (tx) => {
+          const a = await tx.upsertItem({
+            account_id: acct.id,
+            source: 'syn-src',
+            external_id: 'batch-ok-1',
+            media_kind: 'text',
+            body_text: 'First batch item',
+            body_hash: 'hb-1',
+            extract_status: 'ready',
+          });
+          let caughtMissingParent = false;
+          try {
+            await tx.upsertItem({
+              account_id: acct.id,
+              source: 'syn-src',
+              external_id: 'batch-bad-parent',
+              parent_item_id: 'nonexistent-parent-id',
+              media_kind: 'text',
+              body_text: 'Should rollback only inner savepoint',
+              body_hash: 'hb-bad',
+              extract_status: 'ready',
+            });
+          } catch {
+            caughtMissingParent = true;
+          }
+          expect(caughtMissingParent).toBe(true);
+          const b = await tx.upsertItem({
+            account_id: acct.id,
+            source: 'syn-src',
+            external_id: 'batch-secret-2',
+            media_kind: 'text',
+            body_text: `contains ${SCRIPTED_SECRET_CANARY}`,
+            body_hash: 'hb-2',
+            extract_status: 'ready',
+          });
+          expect(b.tier).toBe(LEVEL_SECRET);
+          return [a.item_id, b.item_id] as const;
+        });
+
+        const secScope = createElevatedReadScope({
+          maxLevel: LEVEL_SECURE,
+          callerId: 'test-batch',
+          reason: 'verify committed batch',
+        });
+        expect((await store.getItem(secScope, ids[0]))?.body_text).toBe('First batch item');
+        expect(await store.getItem(secScope, ids[1])).toBeNull();
+        // Secret WAL settlement ran immediately after outer COMMIT (clear_owed_since === null)
+        expect((await store.settleJournal()).clear_owed_since).toBeNull();
+
+        // 2. Uncaught throw rolls back the whole batch cleanly
+        let threw = false;
+        try {
+          await store.withWriteBatch(async (tx) => {
+            await tx.upsertItem({
+              account_id: acct.id,
+              source: 'syn-src',
+              external_id: 'batch-rollback-3',
+              media_kind: 'text',
+              body_text: 'Must be rolled back',
+              body_hash: 'hb-3',
+              extract_status: 'ready',
+            });
+            throw new Error('simulated_batch_failure');
+          });
+        } catch {
+          threw = true;
+        }
+        expect(threw).toBe(true);
+        const inspected = await store.inspectImportedItems([
+          {
+            account_id: acct.id,
+            source: 'syn-src',
+            part: 'default',
+            external_id: 'batch-rollback-3',
+          },
+        ]);
+        expect(inspected[0]).toBeNull();
+
+        // 3. Concurrent external write waits for active batch and survives even if batch rolls back
+        let externalDone = false;
+        let externalPromise!: Promise<unknown>;
+        try {
+          await store.withWriteBatch(async (tx) => {
+            await tx.upsertItem({
+              account_id: acct.id,
+              source: 'syn-src',
+              external_id: 'batch-aborted-4',
+              media_kind: 'text',
+              body_text: 'Will roll back',
+              body_hash: 'hb-4',
+              extract_status: 'ready',
+            });
+            externalPromise = store
+              .upsertItem({
+                account_id: acct.id,
+                source: 'syn-src',
+                external_id: 'external-after-batch-5',
+                media_kind: 'text',
+                body_text: 'Must survive outer batch rollback',
+                body_hash: 'hb-5',
+                extract_status: 'ready',
+              })
+              .then((r) => {
+                externalDone = true;
+                return r;
+              });
+            await Promise.resolve();
+            expect(externalDone).toBe(false);
+            throw new Error('abort_outer_batch');
+          });
+        } catch {
+          // expected
+        }
+        await externalPromise;
+        expect(externalDone).toBe(true);
+        const [aborted, survived] = await store.inspectImportedItems([
+          {
+            account_id: acct.id,
+            source: 'syn-src',
+            part: 'default',
+            external_id: 'batch-aborted-4',
+          },
+          {
+            account_id: acct.id,
+            source: 'syn-src',
+            part: 'default',
+            external_id: 'external-after-batch-5',
+          },
+        ]);
+        expect(aborted).toBeNull();
+        expect(survived).not.toBeNull();
+      } finally {
+        await store.close();
+      }
+    });
+  });
 });

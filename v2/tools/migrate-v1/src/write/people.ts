@@ -119,6 +119,14 @@ export async function writePeoplePage(
   page: MigratedPeoplePage,
   ownerRules: readonly MigratedOwnerRule[] = [],
 ): Promise<number> {
+  return store.withWriteBatch((tx) => writePeoplePageInTx(tx, page, ownerRules));
+}
+
+async function writePeoplePageInTx(
+  store: Store,
+  page: MigratedPeoplePage,
+  ownerRules: readonly MigratedOwnerRule[] = [],
+): Promise<number> {
   let writes = 0;
   if (page.kind === 'persons') {
     for (const row of page.rows) {

@@ -38,43 +38,133 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
   const journal = createJournalSettler(db, dataDir, limits, readonly);
   journal.onOpen();
   const after = journal.afterWrite;
+  const noop = () => {};
+
+  const readers = createStoreReaders(db, limits);
+  const txStoreImpl: Store = {
+    ...readers,
+    ...createStoreEntities(db, limits, noop, readonly),
+    ...createItemWriters(db, dataDir, limits, secretScreen, noop),
+    close: async () => {
+      throw new Error('Cannot close Store inside withWriteBatch');
+    },
+    settleJournal: async () => {
+      throw new Error('Cannot settleJournal inside withWriteBatch');
+    },
+    withWriteBatch: async <T>(fn: (tx: Store) => Promise<T>): Promise<T> => {
+      if (readonly) throw new Error('Store is read-only');
+      return db.runAsyncTransaction(() => fn(txStore));
+    },
+    placeOriginal: async (input) => placeOriginalLocked(db, dataDir, limits, readonly, input),
+    applyFolderMembers: async (input) => applyFolderMembersTx(db, limits, input),
+    applyOwnerRuleChange: async (change, opts) => applyOwnerRuleChangeTx(db, limits, change, opts),
+    checkOwnerRuleChange: async (change) => evaluateOwnerRuleChange(db, limits, change),
+    upsertOwnerRule: async (input) => applyUpsertOwnerRule(db, limits, input),
+    deleteOwnerRule: async (ruleId, change) => applyDeleteOwnerRule(db, limits, ruleId, change),
+    undoOwnerRuleChange: async (changeId, nowMs) =>
+      applyUndoOwnerRuleChange(db, limits, changeId, nowMs),
+  };
+  const txStore: Store = Object.freeze(txStoreImpl);
+
+  // Outer write mutex: zero overhead outside a batch; when a batch is active,
+  // external writers wait until the batch commits/rolls back so no unrelated
+  // write ever interleaves inside an open batch transaction.
+  let batchTail: Promise<void> = Promise.resolve();
+  let batchActive = false;
+  const waitIfBatchActive = async (): Promise<void> => {
+    while (batchActive) await batchTail;
+  };
+  const guardWrite = <Args extends unknown[], R>(
+    fn: (...args: Args) => Promise<R>,
+  ): ((...args: Args) => Promise<R>) => {
+    return (...args: Args) => {
+      if (!batchActive) return fn(...args);
+      return waitIfBatchActive().then(() => fn(...args));
+    };
+  };
+
+  const entities = createStoreEntities(db, limits, after, readonly);
+  const writers = createItemWriters(db, dataDir, limits, secretScreen, after);
 
   const storeImpl: Store = {
-    ...createStoreReaders(db, limits),
-    ...createStoreEntities(db, limits, after, readonly),
-    ...createItemWriters(db, dataDir, limits, secretScreen, after),
+    ...readers,
+    ...entities,
+    ...writers,
+    upsertAccount: guardWrite(entities.upsertAccount),
+    updateAccountHealth: guardWrite(entities.updateAccountHealth),
+    upsertConversation: guardWrite(entities.upsertConversation),
+    upsertFolder: guardWrite(entities.upsertFolder),
+    upsertPerson: guardWrite(entities.upsertPerson),
+    upsertIdentity: guardWrite(entities.upsertIdentity),
+    joinPeople: guardWrite(entities.joinPeople),
+    ensureOwnerPerson: guardWrite(entities.ensureOwnerPerson),
+    addPeopleExclusion: guardWrite(entities.addPeopleExclusion),
+    recordWorkFailure: guardWrite(entities.recordWorkFailure),
+    clearWorkFailure: guardWrite(entities.clearWorkFailure),
+    recordSpending: guardWrite(entities.recordSpending),
+    setActiveIndexVersion: guardWrite(entities.setActiveIndexVersion),
+    upsertItem: guardWrite(writers.upsertItem),
+    recordJudgeVerdict: guardWrite(writers.recordJudgeVerdict),
+    recordExtractResult: guardWrite(writers.recordExtractResult),
+    importSettledItem: guardWrite(writers.importSettledItem),
+    replaceChunks: guardWrite(writers.replaceChunks),
+    rescreenItem: guardWrite(writers.rescreenItem),
     close: async () => {
+      await waitIfBatchActive();
       journal.onClose();
       db.close();
     },
-    settleJournal: async () => journal.settle(),
-    placeOriginal: async (input) => placeOriginalLocked(db, dataDir, limits, readonly, input),
-    applyFolderMembers: async (input) => {
+    settleJournal: async () => {
+      await waitIfBatchActive();
+      return journal.settle();
+    },
+    withWriteBatch: async <T>(fn: (tx: Store) => Promise<T>): Promise<T> => {
+      if (readonly) throw new Error('Store is read-only');
+      const prev = batchTail;
+      let release!: () => void;
+      batchTail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await prev;
+      batchActive = true;
+      try {
+        const result = await db.runAsyncTransaction(() => fn(txStore));
+        after();
+        return result;
+      } finally {
+        batchActive = false;
+        release();
+      }
+    },
+    placeOriginal: guardWrite(async (input) =>
+      placeOriginalLocked(db, dataDir, limits, readonly, input),
+    ),
+    applyFolderMembers: guardWrite(async (input) => {
       const result = applyFolderMembersTx(db, limits, input);
       after();
       return result;
-    },
-    applyOwnerRuleChange: async (change, opts) => {
+    }),
+    applyOwnerRuleChange: guardWrite(async (change, opts) => {
       const result = applyOwnerRuleChangeTx(db, limits, change, opts);
       if (result.status === 'applied') after();
       return result;
-    },
+    }),
     checkOwnerRuleChange: async (change) => evaluateOwnerRuleChange(db, limits, change),
-    upsertOwnerRule: async (input) => {
+    upsertOwnerRule: guardWrite(async (input) => {
       const result = applyUpsertOwnerRule(db, limits, input);
       after();
       return result;
-    },
-    deleteOwnerRule: async (ruleId, change) => {
+    }),
+    deleteOwnerRule: guardWrite(async (ruleId, change) => {
       const result = applyDeleteOwnerRule(db, limits, ruleId, change);
       after();
       return result;
-    },
-    undoOwnerRuleChange: async (changeId, nowMs) => {
+    }),
+    undoOwnerRuleChange: guardWrite(async (changeId, nowMs) => {
       const result = applyUndoOwnerRuleChange(db, limits, changeId, nowMs);
       after();
       return result;
-    },
+    }),
   };
   return Object.freeze(storeImpl);
 }
