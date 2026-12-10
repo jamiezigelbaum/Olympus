@@ -6,6 +6,8 @@ import type {
   ImportKeptByRule,
   ImportSettledItemInput,
   ImportSettledItemResult,
+  ImportedItemInspection,
+  ImportedItemKey,
   RecordExtractResultInput,
   RecordJudgeVerdictInput,
   RecordJudgeVerdictResult,
@@ -44,6 +46,7 @@ import {
   type ParentRow,
 } from './write-helpers.ts';
 import {
+  handleInspectImportedItems,
   handleReplaceChunks,
   handleRescreen,
   handleVerdict,
@@ -606,6 +609,10 @@ export function createItemWriters(
             input,
           }) as ImportSettledItemResult,
       ),
+    inspectImportedItems: async (
+      keys: readonly ImportedItemKey[],
+    ): Promise<readonly (ImportedItemInspection | null)[]> =>
+      handleInspectImportedItems(db, limits, keys),
     replaceChunks: (input: ReplaceChunksInput): Promise<ReplaceChunksResult> =>
       run(() => handleReplaceChunks(db, dataDir, limits, input)),
     rescreenItem: (itemId: string): Promise<RescreenItemResult> =>

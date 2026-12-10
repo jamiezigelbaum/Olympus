@@ -17,6 +17,7 @@ import type {
   OwnerRule,
   OwnerRuleKind,
   OwnerRuleTargetKind,
+  PeopleExclusion,
   Person,
   ReadScope,
   Spending,
@@ -31,6 +32,8 @@ import type {
   ApplyOwnerRuleChangeResult,
   IdentityKey,
   ImportSettledItemInput,
+  ImportedItemInspection,
+  ImportedItemKey,
   ItemLevelReason,
   ItemAttachmentInfo,
   JoinPeopleResult,
@@ -95,6 +98,9 @@ export interface Store {
   recordJudgeVerdict(input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult>;
   recordExtractResult(input: RecordExtractResultInput): Promise<UpsertItemResult>;
   importSettledItem(input: ImportSettledItemInput): Promise<ImportSettledItemResult>;
+  inspectImportedItems(
+    keys: readonly ImportedItemKey[],
+  ): Promise<readonly (ImportedItemInspection | null)[]>;
   replaceChunks(input: ReplaceChunksInput): Promise<ReplaceChunksResult>;
   rescreenItem(itemId: string): Promise<RescreenItemResult>;
 
@@ -171,6 +177,8 @@ export interface Store {
     personId: string,
   ): Promise<{ readonly person: Person; readonly identities: readonly Identity[] } | null>;
   ensureOwnerPerson(): Promise<Person>;
+  addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion>;
+  listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]>;
 
   applyOwnerRuleChange(
     change: OwnerRuleChange,

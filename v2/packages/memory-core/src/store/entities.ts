@@ -30,6 +30,7 @@ import {
   type OwnerRule,
   type OwnerRuleKind,
   type OwnerRuleTargetKind,
+  type PeopleExclusion,
   type Person,
   type Spending,
   type WorkFailure,
@@ -377,6 +378,35 @@ export function createStoreEntities(
           .get<Record<string, unknown>>(randomUUID(), now, now)!;
       })();
       return written(mapPerson(row));
+    },
+
+    async addPeopleExclusion(personAId: string, personBId: string): Promise<PeopleExclusion> {
+      if (personAId === personBId) throw new Error('Cannot exclude a person from themselves');
+      const [a, b] = personAId < personBId ? [personAId, personBId] : [personBId, personAId];
+      db.prepare(
+        'INSERT OR IGNORE INTO people_exclusions(person_a_id, person_b_id, created_at) VALUES (?, ?, ?)',
+        'excl_add',
+      ).run(a, b, Date.now());
+      return written(
+        db
+          .prepare(
+            'SELECT * FROM people_exclusions WHERE person_a_id = ? AND person_b_id = ?',
+            'excl_get',
+          )
+          .get<PeopleExclusion>(a, b)!,
+      );
+    },
+
+    async listPeopleExclusions(personId: string): Promise<readonly PeopleExclusion[]> {
+      const capPlusOne = limits.TOTAL_MATCHING_CAP + 1;
+      const rows = db
+        .prepare(
+          'SELECT * FROM people_exclusions WHERE person_a_id = ? OR person_b_id = ? ORDER BY created_at ASC LIMIT ?',
+          'excl_list',
+        )
+        .all<PeopleExclusion>(capPlusOne, personId, personId, capPlusOne);
+      assertWithinLimit(rows.length, 'TOTAL_MATCHING_CAP', limits);
+      return rows;
     },
 
     async listOwnerRules(

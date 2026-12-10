@@ -177,6 +177,26 @@ export interface ImportSettledItemResult extends UpsertItemResult {
   readonly kept_by_rule: ImportKeptByRule | null;
 }
 
+export interface ImportedItemKey {
+  readonly account_id: string;
+  readonly source: string;
+  readonly part?: string;
+  readonly external_id: string;
+}
+
+export interface ImportedItemInspection {
+  readonly item_id: string;
+  readonly tier: Level;
+  readonly status: ItemStatus;
+  readonly holds: {
+    readonly text: boolean;
+    readonly pieces: boolean;
+    readonly vectors: boolean;
+    readonly vector_count: number;
+    readonly search_rows: boolean;
+  };
+}
+
 export interface ItemLevelReason {
   readonly item_id: string;
   readonly status: ItemStatus;

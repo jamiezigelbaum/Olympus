@@ -52,9 +52,15 @@ const END_ITEM_SQL = `UPDATE items SET
   extract_model = NULL, extract_error = NULL, metadata_json = '{}', original = NULL
 WHERE id = ?`;
 
-const BLANKED_ITEM_COLUMNS: ReadonlySet<string> = new Set(
-  [...END_ITEM_SQL.matchAll(/\b([a-z_]+)\s*=\s*(NULL|0|'[^']*')/g)].map((m) => m[1]!),
-);
+const BLANKED_ITEM_ENTRIES: readonly (readonly [string, string])[] = [
+  ...END_ITEM_SQL.matchAll(/\b([a-z_]+)\s*=\s*(NULL|0|'[^']*')/g),
+].map((m) => [m[1]!, m[2]!] as const);
+
+const BLANKED_ITEM_COLUMNS: ReadonlySet<string> = new Set(BLANKED_ITEM_ENTRIES.map(([col]) => col));
+
+export const ENDED_ROW_HOLDS_TEXT_SQL = BLANKED_ITEM_ENTRIES.map(
+  ([col, blank]) => `i.${col} IS NOT ${blank}`,
+).join(' OR ');
 
 /** Checks every column in `items` against `KEPT_ITEM_COLUMNS` and `END_ITEM_SQL` blanking. */
 export function assertItemSchemaPolicy(db: SqliteDatabase): void {
