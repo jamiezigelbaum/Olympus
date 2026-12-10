@@ -55,6 +55,11 @@ export function runPassSelfTests(
   );
   writeFixture(
     cleanDir,
+    'packages/olympus/src/sources/pairing.ts',
+    'export async function pair(queue: { withPendingConnector: () => void }) { queue.withPendingConnector(); }\n',
+  );
+  writeFixture(
+    cleanDir,
     'tools/migrate-v1/src/write.ts',
     'export async function migrate(store: { importSettledItem: () => void; upsertOwnerRule: () => void }) { store.importSettledItem(); store.upsertOwnerRule(); }\n',
   );

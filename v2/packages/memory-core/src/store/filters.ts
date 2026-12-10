@@ -63,40 +63,103 @@ export function whereEq(pairs: readonly (readonly [string, SqlParam | undefined]
   return { where: c.length ? `WHERE ${c.join(' AND ')}` : '', params: p };
 }
 
-export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilter {
+export interface SqlPredicate {
+  readonly clause: string;
+  readonly params: readonly SqlParam[];
+}
+
+export function folderMatchPredicate(folder: string, alias = 'fld'): SqlPredicate {
+  return {
+    clause: `(${alias}.id = ? OR LOWER(${alias}.name) = LOWER(?) OR LOWER(COALESCE(${alias}.path, '')) = LOWER(?))`,
+    params: [folder, folder, folder],
+  };
+}
+
+export function conversationQueryPredicate(rawQuery: string, alias = 'cq'): SqlPredicate | null {
+  const q = rawQuery.trim();
+  if (!q) return null;
+  const like = `%${escapeLike(q.toLowerCase())}%`;
+  const tri = buildTrigramQuery(q);
+  if (tri) {
+    return {
+      clause: `(LOWER(${alias}.title) LIKE ? ESCAPE '\\' OR ${alias}.id IN (SELECT ne.target_id FROM names_trigram_fts nf JOIN names_fts_entries ne ON ne.rowid = nf.rowid WHERE ne.entity_kind = 'conversation' AND names_trigram_fts MATCH ?))`,
+      params: [like, tri],
+    };
+  }
+  return {
+    clause: `LOWER(${alias}.title) LIKE ? ESCAPE '\\'`,
+    params: [like],
+  };
+}
+
+type ContainerTarget = 'item' | 'account';
+
+function buildContainerFilterSql(
+  target: ContainerTarget,
+  filter?: ItemFilter,
+  alias = target === 'item' ? 'i' : 'a',
+): BuiltFilter {
   const clauses: string[] = [];
   const params: SqlParam[] = [];
   if (!filter) return { clauses, params };
 
   pushInFilter(clauses, params, `${alias}.source`, filter.source);
+
   if (filter.account_id !== undefined) {
-    clauses.push(`${alias}.account_id = ?`);
+    clauses.push(`${target === 'item' ? `${alias}.account_id` : `${alias}.id`} = ?`);
     params.push(filter.account_id);
   }
+
   if (filter.conversation_id !== undefined) {
-    clauses.push(`${alias}.conversation_id = ?`);
+    clauses.push(
+      target === 'item'
+        ? `${alias}.conversation_id = ?`
+        : `EXISTS (SELECT 1 FROM conversations cq WHERE cq.account_id = ${alias}.id AND cq.id = ?)`,
+    );
     params.push(filter.conversation_id);
   }
 
-  if (filter.conversation_query?.trim()) {
-    const q = filter.conversation_query.trim();
-    const like = `%${escapeLike(q.toLowerCase())}%`;
-    const tri = buildTrigramQuery(q);
-    clauses.push(
-      tri
-        ? `EXISTS (SELECT 1 FROM conversations cq WHERE cq.id = ${alias}.conversation_id AND (LOWER(cq.title) LIKE ? ESCAPE '\\' OR cq.id IN (SELECT ne.target_id FROM names_trigram_fts nf JOIN names_fts_entries ne ON ne.rowid = nf.rowid WHERE ne.entity_kind = 'conversation' AND names_trigram_fts MATCH ?)))`
-        : `EXISTS (SELECT 1 FROM conversations cq WHERE cq.id = ${alias}.conversation_id AND LOWER(cq.title) LIKE ? ESCAPE '\\')`,
-    );
-    if (tri) params.push(like, tri);
-    else params.push(like);
+  if (filter.conversation_query !== undefined) {
+    const pred = conversationQueryPredicate(filter.conversation_query, 'cq');
+    if (pred) {
+      const link =
+        target === 'item' ? `cq.id = ${alias}.conversation_id` : `cq.account_id = ${alias}.id`;
+      clauses.push(`EXISTS (SELECT 1 FROM conversations cq WHERE ${link} AND ${pred.clause})`);
+      params.push(...pred.params);
+    }
   }
+
   if (filter.folder !== undefined) {
-    const f = filter.folder;
+    const pred = folderMatchPredicate(filter.folder, 'fld');
     clauses.push(
-      `EXISTS (SELECT 1 FROM item_folders ifd JOIN folders fld ON fld.id = ifd.folder_id WHERE ifd.item_id = ${alias}.id AND (fld.id = ? OR LOWER(fld.name) = LOWER(?) OR LOWER(COALESCE(fld.path, '')) = LOWER(?)))`,
+      target === 'item'
+        ? `EXISTS (SELECT 1 FROM item_folders ifd JOIN folders fld ON fld.id = ifd.folder_id WHERE ifd.item_id = ${alias}.id AND ${pred.clause})`
+        : `EXISTS (SELECT 1 FROM folders fld WHERE fld.account_id = ${alias}.id AND ${pred.clause})`,
     );
-    params.push(f, f, f);
+    params.push(...pred.params);
   }
+
+  if (filter.parent_item_id !== undefined) {
+    clauses.push(
+      target === 'item'
+        ? `${alias}.parent_item_id = ?`
+        : `EXISTS (SELECT 1 FROM items pi WHERE pi.account_id = ${alias}.id AND pi.status = 'live' AND pi.tier != ? AND pi.id = ?)`,
+    );
+    if (target === 'item') params.push(filter.parent_item_id);
+    else params.push(LEVEL_SECRET, filter.parent_item_id);
+  }
+
+  return { clauses, params };
+}
+
+export function buildAccountReachFilterSql(filter?: ItemFilter, alias = 'a'): BuiltFilter {
+  return buildContainerFilterSql('account', filter, alias);
+}
+
+export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilter {
+  const { clauses, params } = buildContainerFilterSql('item', filter, alias);
+  if (!filter) return { clauses, params };
+
   if (filter.person !== undefined) {
     const p = filter.person;
     clauses.push(
@@ -114,10 +177,6 @@ export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilte
   if (filter.from_me !== undefined) {
     clauses.push(`${alias}.is_from_me = ?`);
     params.push(filter.from_me ? 1 : 0);
-  }
-  if (filter.parent_item_id !== undefined) {
-    clauses.push(`${alias}.parent_item_id = ?`);
-    params.push(filter.parent_item_id);
   }
   if (filter.has_attachment !== undefined) {
     const ex = `EXISTS (SELECT 1 FROM items ch WHERE ch.parent_item_id = ${alias}.id AND ch.status = 'live' AND ch.tier != ?)`;
