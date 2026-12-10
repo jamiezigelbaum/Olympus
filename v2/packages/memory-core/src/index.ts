@@ -3,6 +3,15 @@ export type * from './verb-types.ts';
 export * from './limits.ts';
 export * from './index-version.ts';
 export * from './contracts/index.ts';
+export {
+  JUDGE_CATEGORIES,
+  JUDGE_CATEGORY_SYNONYMS,
+  JUDGE_REPLY_FORMAT,
+  JUDGE_SECURE_KINDS,
+  JUDGE_TIER_WORDS,
+  readJudgeReply,
+} from './judge-reply.ts';
+export type * from './judge-reply.ts';
 export { checkConnectorUrl, isCustomSessionContext } from './contracts/connector.ts';
 export type * from './contracts/ingest.ts';
 export * from './connectors/registry.ts';

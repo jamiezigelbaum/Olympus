@@ -1,6 +1,4 @@
 // SecretScreen contract (Plan 3.2, R7, R8, P10, freeze review section A).
-// Pure, synchronous, zero-I/O scanner called inside Store's single write transaction.
-// Implemented by lane L2 (`memory-core/src/secrets/`).
 
 export interface SecretScreenInput {
   readonly title: string | null;

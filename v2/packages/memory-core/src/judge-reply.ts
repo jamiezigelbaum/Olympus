@@ -2,7 +2,7 @@
 // `JUDGE_REPLY_FORMAT`; every text codec reads a reply only through `readJudgeReply`. No lane holds
 // a tier word, a list or a verdict rule of its own.
 
-import { LEVEL_PRIVATE, LEVEL_SECURE } from '../types.ts';
+import { LEVEL_PRIVATE, LEVEL_SECURE } from './types.ts';
 
 /** The two tier words a reply may give, and the level each means. `private` is the lowest level. */
 export const JUDGE_TIER_WORDS = {

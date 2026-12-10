@@ -1,5 +1,4 @@
 // ModelProvider and six-job contract (Plan section 7, R46).
-// Interfaces only. Implemented by lane L3 (`v2/packages/models/`).
 
 import type { LEVEL_PRIVATE, LEVEL_SECURE } from '../types.ts';
 
@@ -37,10 +36,8 @@ export interface ModelSpendReport {
 }
 
 export interface ModelCallOptions {
-  /** AbortSignal for interactive preemption / cancellation (P12, M0 test 5). */
   readonly signal?: AbortSignal;
   readonly priority?: 'interactive' | 'background';
-  /** Called on streamed tokens/bytes to reset stall timers (16 Nov rule). */
   readonly onProgress?: () => void;
 }
 
@@ -109,7 +106,6 @@ export interface EmbedInputItem {
   readonly text?: string;
   readonly image_path?: string;
   readonly image_bytes?: Uint8Array;
-  /** Required (L0 Amendment 36): a question is embedded as 'query', a stored piece as 'document'. */
   readonly task: 'query' | 'document';
 }
 
@@ -232,7 +228,6 @@ export interface ModelCallErrorOptions {
   readonly provider: string;
   readonly model_short_name: string;
   readonly retryable: boolean;
-  /** Present when a failed call still incurred provider billing (e.g. stalled or bad_output). */
   readonly spend?: ModelSpendReport;
   readonly cause?: unknown;
 }

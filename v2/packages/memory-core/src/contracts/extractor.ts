@@ -1,5 +1,4 @@
 // Extractor contract (Plan 4.2, R37).
-// Interfaces only. Implemented by lane L9 (`v2/packages/extract/`).
 
 export interface ExtractRequest {
   readonly item_id: string;
