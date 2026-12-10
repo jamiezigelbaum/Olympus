@@ -81,7 +81,7 @@ function wrapDatabase(
   let txDepth = 0;
   const stmtCache = new Map<string, RawStmt>();
   const slowMs = limits.SLOW_SQL_LOG_MS;
-  const maxStmts = limits.LIST_MAX_LIMIT;
+  const maxStmts = 256;
 
   const timed = <T>(name: string | undefined, fn: () => T): T => {
     if (!onSlow) return fn();

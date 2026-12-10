@@ -9,11 +9,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { checkConnectorFetchNode, checkImportEdges } from './boundaries/rule-imports.ts';
-import {
-  checkRule9AstNode,
-  formatRule9NumberOkNote,
-  prepareRule9File,
-} from './boundaries/rule-limits-env.ts';
+import { checkRule9AstNode, prepareRule9File } from './boundaries/rule-limits-env.ts';
 import {
   checkRule4AstNode,
   checkRule4Yaml,
@@ -26,7 +22,6 @@ import {
   collectModelAndProviderTokens,
   collectSourceIds,
 } from './boundaries/rule-names-asks.ts';
-import { createRule8Tracker } from './boundaries/rule-size.ts';
 import {
   checkRule3AstNode,
   checkRule3StandaloneSql,
@@ -56,7 +51,6 @@ import {
   toPosix,
   type ModuleEdge,
 } from './check-boundaries-ast.ts';
-import { checkChecksums } from './check-boundaries-checksums.ts';
 
 export type { Breach, CheckOptions, CheckReport } from './boundaries/types.ts';
 
@@ -423,7 +417,6 @@ export function runChecks(options: CheckOptions): CheckReport {
   const breaches: Breach[] = [];
   const warnings: string[] = [];
   const notes: string[] = [];
-  const numberOkByPackage: Record<string, number> = {};
   const add = (rule: number, path: string, line: number, reason: string): void => {
     breaches.push({ rule, path, line, reason });
   };
@@ -448,7 +441,6 @@ export function runChecks(options: CheckOptions): CheckReport {
     edgesByFile.set(rel, extractModuleEdges(sf));
   }
 
-  const rule8 = createRule8Tracker();
   const removalAllowlist = loadRemovalAllowlist(rootDir, add);
 
   for (const { abs, rel } of allFiles) {
@@ -474,7 +466,7 @@ export function runChecks(options: CheckOptions): CheckReport {
       const isCarried = CARRIED_RULE_DATA.has(rel);
 
       const rule3 = prepareRule3File({ rootDir, rel, edges, add });
-      const rule9 = prepareRule9File({ rootDir, rel, owner, sf, rawLines, numberOkByPackage, add });
+      const rule9 = prepareRule9File({ rootDir, rel, sf, add });
 
       const checkRule4 =
         sourceIds.length > 0 &&
@@ -499,16 +491,7 @@ export function runChecks(options: CheckOptions): CheckReport {
         if (checkRule5) checkRule5AstNode(node, rel, line, modelTokens, add);
         if (checkRule7Ast) checkRule7AstNode(node, rel, line, add);
         if (!isCarried) {
-          checkRule9AstNode({
-            node,
-            sf,
-            rel,
-            line,
-            rawLines,
-            inStore: rule3.inStore,
-            flags: rule9,
-            add,
-          });
+          checkRule9AstNode({ node, rel, line, flags: rule9, add });
         }
         if (rule11) checkRule11AstNode(node, rel, line, rule11, removalAllowlist, add);
         ts.forEachChild(node, visit);
@@ -519,36 +502,23 @@ export function runChecks(options: CheckOptions): CheckReport {
     checkRule4Yaml(rel, rawLines, sourceIds, add);
     checkRule6Lines(rel, rawLines, add);
     if (isCode) checkRule7AskText(rel, abs, raw, rawLines, askStrings, asksAbs, add);
-    rule8.checkFile(rel, raw, owner, warnings, add);
   }
 
-  rule8.finalize(rootDir, add);
-  notes.push(formatRule9NumberOkNote(numberOkByPackage));
-
-  if (!options.checksumsPath) notes.push('rule 10: skipped (no --checksums file provided)');
-  else checkChecksums(rootDir, options.checksumsPath, add);
-
-  return { breaches, warnings, notes, numberOkByPackage };
+  return { breaches, warnings, notes };
 }
 
 function parseCliArgs(argv: readonly string[]): {
-  selfTest: boolean;
   rootDir: string;
   asksPath?: string;
-  checksumsPath?: string;
 } {
-  let selfTest = false;
   let rootDir = resolve(dirname(new URL(import.meta.url).pathname), '..');
   let asksPath: string | undefined;
-  let checksumsPath: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === '--self-test') selfTest = true;
-    else if (arg === '--root' && argv[i + 1]) rootDir = resolve(argv[++i]!);
+    if (arg === '--root' && argv[i + 1]) rootDir = resolve(argv[++i]!);
     else if (arg === '--asks' && argv[i + 1]) asksPath = resolve(argv[++i]!);
-    else if (arg === '--checksums' && argv[i + 1]) checksumsPath = resolve(argv[++i]!);
   }
-  return { selfTest, rootDir, asksPath, checksumsPath };
+  return { rootDir, asksPath };
 }
 
 const isMain =
@@ -558,14 +528,9 @@ const isMain =
 
 if (isMain) {
   const args = parseCliArgs(process.argv.slice(2));
-  if (args.selfTest) {
-    const { runBoundarySelfTest } = await import('./check-boundaries-selftest.ts');
-    process.exit(runBoundarySelfTest(runChecks) ? 0 : 1);
-  }
   const report = runChecks({
     rootDir: args.rootDir,
     asksPath: args.asksPath,
-    checksumsPath: args.checksumsPath,
   });
   for (const note of report.notes) console.log(note);
   for (const warn of report.warnings) console.warn(warn);

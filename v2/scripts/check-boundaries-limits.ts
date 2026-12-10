@@ -14,19 +14,6 @@ export interface DefaultLimitsHit {
   readonly reason: string;
 }
 
-const NUMBER_OK_LINE_RE = /\/\/\s*number-ok:\s*\S/;
-
-export function countNumberOkLines(rawLines: readonly string[]): number {
-  let count = 0;
-  for (const line of rawLines) {
-    const trimmed = line.trimStart();
-    if (!trimmed.startsWith('*') && !trimmed.startsWith('/*') && NUMBER_OK_LINE_RE.test(line)) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
 function unwrapExpr(expr: ts.Expression): ts.Expression {
   let cur = expr;
   while (

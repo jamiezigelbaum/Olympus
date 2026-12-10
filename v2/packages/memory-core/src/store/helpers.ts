@@ -18,8 +18,7 @@ import {
   type WorkFailure,
 } from '../types.ts';
 
-const ONE_SECOND = 1;
-export const MS_PER_SECOND = ONE_SECOND * 1_000;
+export const MS_PER_SECOND = 1_000;
 
 /** Single SQL expression ranking `identities.name_source` from `IDENTITY_NAME_SOURCE_ORDER` (A39). */
 export const IDENTITY_NAME_SOURCE_RANK_SQL = `CASE name_source ${IDENTITY_NAME_SOURCE_ORDER.map((s, i) => `WHEN '${s}' THEN ${i}`).join(' ')} ELSE -1 END`;

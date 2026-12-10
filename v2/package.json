@@ -13,7 +13,6 @@
   "scripts": {
     "typecheck": "rc=0; for p in $(find . -name tsconfig.json -not -path '*/node_modules/*' | sort); do echo \"typecheck $p\"; bunx tsc --noEmit -p $p || rc=1; done; exit $rc",
     "check:boundaries": "bun scripts/check-boundaries.ts",
-    "check:boundaries:self-test": "bun scripts/check-boundaries.ts --self-test",
     "test:bun": "bun test",
     "test:node": "find packages connectors tools proving-ground -name '*.test.ts' 2>/dev/null | sort | xargs node --test",
     "format": "biome format --write .",

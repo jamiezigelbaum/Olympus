@@ -26,6 +26,8 @@ export type HelperTable = Readonly<Record<string, HelperProgramSpec>>;
 
 export type CaptureHelperStatus = 'running' | 'no_chats_chosen' | 'retrying' | 'parked' | 'stopped';
 
+const HELPER_STOP_GRACE_MS = 3_000;
+
 function parseConfigObject(configJson: string): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(configJson);
@@ -154,7 +156,7 @@ export async function runHelperAction(opts: {
       if (stopping || settled) return;
       stopping = true;
       if (timer !== undefined) clearTimeout(timer);
-      void stopChildProcess(child, limits.WORK_RETRY_BASE_MS).finally(() =>
+      void stopChildProcess(child, HELPER_STOP_GRACE_MS).finally(() =>
         finish({ outcome, message }),
       );
     };
@@ -238,7 +240,7 @@ export function createHelperSupervisor(opts: {
     slot.child = null;
     slot.stopping = true;
     slot.status = nextStatus;
-    if (child) await stopChildProcess(child, opts.limits.WORK_RETRY_BASE_MS);
+    if (child) await stopChildProcess(child, HELPER_STOP_GRACE_MS);
   }
 
   function launchCapture(
@@ -378,7 +380,7 @@ export function createHelperSupervisor(opts: {
       closed = true;
       await Promise.all([
         ...[...slots.keys()].map((id) => stopSlot(id, 'stopped')),
-        ...[...detached].map((child) => stopChildProcess(child, opts.limits.WORK_RETRY_BASE_MS)),
+        ...[...detached].map((child) => stopChildProcess(child, HELPER_STOP_GRACE_MS)),
       ]);
       detached.clear();
     },

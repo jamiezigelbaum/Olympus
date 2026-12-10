@@ -15,13 +15,11 @@ export interface CheckReport {
   readonly breaches: readonly Breach[];
   readonly warnings: readonly string[];
   readonly notes: readonly string[];
-  readonly numberOkByPackage: Readonly<Record<string, number>>;
 }
 
 export interface CheckOptions {
   readonly rootDir: string;
   readonly asksPath?: string;
-  readonly checksumsPath?: string;
 }
 
 export type AddBreach = (rule: number, path: string, line: number, reason: string) => void;
