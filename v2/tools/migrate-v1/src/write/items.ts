@@ -343,9 +343,10 @@ export async function writeSourceBatch(
               external_id: item.parent_external_id,
             },
           ]);
-          parentItemId =
-            parentRow?.item_id ??
-            deterministicId('missing_parent', account.id, item.parent_external_id);
+          // If the parent is genuinely absent in v1 (orphan attachment), detach cleanly
+          // rather than crashing with ParentItemNotFoundError.
+          parentItemId = parentRow?.item_id ?? null;
+          if (parentItemId !== null) batchItemIds.set(item.parent_external_id, parentItemId);
         }
       }
 

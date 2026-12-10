@@ -248,9 +248,10 @@ function* streamRowidItemKeys(
   db: V1ReadOnlyDb,
   from: string,
   limit: number,
+  whereSql = '',
 ): Generator<(KeyRow & { _rowid: number })[], void, void> {
-  const firstSql = `SELECT rowid AS _rowid, provider, account_scope, provider_item_id ${from} ORDER BY rowid ASC LIMIT ?`;
-  const nextSql = `SELECT rowid AS _rowid, provider, account_scope, provider_item_id ${from} WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`;
+  const firstSql = `SELECT rowid AS _rowid, provider, account_scope, provider_item_id ${from}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY rowid ASC LIMIT ?`;
+  const nextSql = `SELECT rowid AS _rowid, provider, account_scope, provider_item_id ${from} WHERE ${whereSql ? `${whereSql} AND ` : ''}rowid > ? ORDER BY rowid ASC LIMIT ?`;
   let last: number | null = null;
   for (;;) {
     const rows: (KeyRow & { _rowid: number })[] =
@@ -370,6 +371,10 @@ function openStoreHandle(
     convIndexCol: hasNormConv ? 'normalized_conversation' : null,
     convIndex,
     hasItems,
+    hasChildren:
+      hasItems &&
+      columnExists(db, 'items', 'parent_local_item_id') &&
+      hasRows(db, 'items', 'parent_local_item_id IS NOT NULL'),
     hasSyncRuns: hasItems && tableExists(db, 'sync_runs'),
     hasChunks,
     hasMedia: hasChunks && hasRows(db, 'media_judgments'),
@@ -755,22 +760,47 @@ export function openV1TierSetSession(
 
   const activeStores = stores.filter((s) => s.hasItems);
   const scanSources = [
-    ...activeStores.map((s) => ({ db: s.db, from: 'FROM items' })),
-    ...secrets.filter((s) => s.has).map((s) => ({ db: s.db, from: 'FROM secret_locations' })),
+    ...activeStores.map((s) => ({ db: s.db, from: 'FROM items', hasChildren: s.hasChildren })),
+    ...secrets
+      .filter((s) => s.has)
+      .map((s) => ({ db: s.db, from: 'FROM secret_locations', hasChildren: false })),
   ];
+  const anyChildren = activeStores.some((s) => s.hasChildren);
 
   return {
     *streamItems(pageSize) {
       const limit = Math.max(1, Math.min(pageSize, V1_READ_PAGE_SIZE));
       const seenKeys = new Set<string>();
+      // Pass 1: yield all top-level items (parents) across every store & secret_locations
+      // before any child/attachment so cross-store and cross-batch parents exist first.
       for (let i = 0; i < scanSources.length; i += 1) {
         const src = scanSources[i]!;
-        for (const rows of streamRowidItemKeys(src.db, src.from, limit)) {
+        const where = anyChildren && src.hasChildren ? 'parent_local_item_id IS NULL' : '';
+        for (const rows of streamRowidItemKeys(src.db, src.from, limit, where)) {
           for (const r of rows) {
             const k = itemMapKey(r.provider, r.account_scope, r.provider_item_id);
             if (seenKeys.has(k)) continue;
             seenKeys.add(k);
             yield loadOneItem(r, i);
+          }
+        }
+      }
+      if (!anyChildren) return;
+      // Pass 2: yield child/attachment items after all parents have been emitted.
+      for (let i = 0; i < activeStores.length; i += 1) {
+        const s = activeStores[i]!;
+        if (!s.hasChildren) continue;
+        for (const rows of streamRowidItemKeys(
+          s.db,
+          'FROM items',
+          limit,
+          'parent_local_item_id IS NOT NULL',
+        )) {
+          for (const r of rows) {
+            const k = itemMapKey(r.provider, r.account_scope, r.provider_item_id);
+            if (seenKeys.has(k)) continue;
+            seenKeys.add(k);
+            yield loadOneItem(r, 0);
           }
         }
       }

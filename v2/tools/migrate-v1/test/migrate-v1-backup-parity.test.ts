@@ -634,3 +634,90 @@ test('Trial 1 regression: tombstoned superseded secure_local copy after move to 
       await store.close();
     }
   }));
+
+test('Trial 2 regression: parents stream before cross-store children and orphaned attachments migrate cleanly without crashing', () =>
+  withTempDir('migrate-v1-parent-order-', async (tmp) => {
+    const p = makePaths(tmp);
+    const parentSubj = { id: 'email-parent-1', account: 'acct-mail' };
+    const childSubj = { id: 'email-att-1', account: 'acct-mail' };
+    const orphanSubj = { id: 'email-att-orphan', account: 'acct-mail' };
+
+    const childRows = storeRows(
+      childSubj,
+      'Attachment body whose parent lives in secure_local.',
+      1,
+      V1_TRUST[V1_DOMAINS.internal],
+    );
+    const orphanRows = storeRows(
+      orphanSubj,
+      'Orphan attachment whose parent was pruned in v1.',
+      2,
+      V1_TRUST[V1_DOMAINS.internal],
+    );
+    // Put BOTH child attachments in internal.sqlite (scanned BEFORE secure_local.sqlite!)
+    writeV1Store(`${storeStem(p.root, V1_DOMAINS.internal)}.sqlite`, {
+      sync_runs: [...childRows.sync_runs, ...orphanRows.sync_runs],
+      items: [
+        { ...childRows.items[0]!, parent_local_item_id: 'file-parent-99' },
+        { ...orphanRows.items[0]!, parent_local_item_id: 'file-missing-999' },
+      ],
+      chunks: [...childRows.chunks, ...orphanRows.chunks],
+    });
+
+    // Put the parent email ONLY in secure_local.sqlite (scanned AFTER internal.sqlite!)
+    const parentRows = storeRows(
+      parentSubj,
+      'Parent email stored in secure_local.',
+      99,
+      V1_TRUST[V1_DOMAINS.secureLocal],
+    );
+    writeV1Store(`${storeStem(p.root, V1_DOMAINS.secureLocal)}.sqlite`, {
+      sync_runs: parentRows.sync_runs,
+      items: [{ ...parentRows.items[0]!, local_item_id: 'file-parent-99' }],
+      chunks: parentRows.chunks,
+    });
+
+    const res = await migrateV1({ ...p, limits: DEFAULT_LIMITS });
+    expect(res.exitCode).toBe(0);
+    expect(res.codes).toEqual([]);
+
+    const verify = await migrateV1({ ...p, limits: DEFAULT_LIMITS, verifyOnly: true });
+    expect(verify.exitCode).toBe(0);
+    expect(verify.codes).toEqual([]);
+
+    const store = await openStore(p.dataDir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createSecretScreen(),
+    });
+    try {
+      const accts = await store.listAccounts({ source: 'local-files' });
+      expect(accts).toHaveLength(1);
+      const [parent, child, orphan] = await store.inspectImportedItems([
+        {
+          account_id: accts[0]!.id,
+          source: 'local-files',
+          part: 'files',
+          external_id: 'email-parent-1',
+        },
+        {
+          account_id: accts[0]!.id,
+          source: 'local-files',
+          part: 'files',
+          external_id: 'email-att-1',
+        },
+        {
+          account_id: accts[0]!.id,
+          source: 'local-files',
+          part: 'files',
+          external_id: 'email-att-orphan',
+        },
+      ]);
+      assert.ok(parent && child && orphan, 'all three items must be migrated');
+      expect(parent.tier).toBe(LEVEL_SECURE);
+      expect(child.tier).toBe(LEVEL_SECURE);
+      expect(child.holds.text).toBe(true);
+      expect(orphan.holds.text).toBe(true);
+    } finally {
+      await store.close();
+    }
+  }));
