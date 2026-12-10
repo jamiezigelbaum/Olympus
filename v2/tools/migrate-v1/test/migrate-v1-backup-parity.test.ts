@@ -18,10 +18,11 @@ import {
   type OpenStore,
   type Store,
 } from '@olympus/memory-core';
+import { createSecretScreen } from '@olympus/memory-core/secrets';
 import { openStore } from '@olympus/memory-core/store';
 import { sha256Hex } from '../../../proving-ground/archive/formats.ts';
 import { encodeFloat32Vector } from '../../../proving-ground/archive/util.ts';
-import { V1_TIERS } from '../../../proving-ground/archive/v1-names.ts';
+import { V1_DOMAINS, V1_TIERS, V1_TRUST } from '../../../proving-ground/archive/v1-names.ts';
 import {
   writeV1Ledger,
   writeV1OwnerConfig,
@@ -485,4 +486,151 @@ test('Gate 1 regression: adding a new identity matching a force-lowest sender ru
     assert.ok(aliceRow, 'alice-secure-doc parity row must exist');
     expect(aliceRow.v1Level).toBe(LEVEL_SECURE);
     expect(aliceRow.v2Level).toBe(LEVEL_SECURE);
+  }));
+
+test('Trial 1 regression: tombstoned superseded secure_local copy after move to internal keeps live body/chunks while preserving Wall 1 floor & Secret finality', () =>
+  withTempDir('migrate-v1-tombstoned-moved-', async (tmp) => {
+    const p = makePaths(tmp);
+    const movedSubj = { id: 'moved-live-1', account: 'acct-moved' };
+    const secretSubj = { id: 'secret-tomb-2', account: 'acct-moved' };
+    const movedLive = storeRows(
+      movedSubj,
+      'Full body text of moved live item that must never be lost.',
+      1,
+      V1_TRUST[V1_DOMAINS.internal],
+    );
+    const secretLive = storeRows(
+      secretSubj,
+      'Secret text that must be stripped by Wall 1 finality.',
+      2,
+      V1_TRUST[V1_DOMAINS.internal],
+    );
+
+    // Live copies in internal.sqlite after v1 moved items from secure_local -> internal
+    const movedChunk = movedLive.chunks[0]!;
+    writeV1Store(`${storeStem(p.root, V1_DOMAINS.internal)}.sqlite`, {
+      sync_runs: [...movedLive.sync_runs, ...secretLive.sync_runs],
+      items: [...movedLive.items, ...secretLive.items],
+      chunks: [...movedLive.chunks, ...secretLive.chunks],
+      embedding_models: [
+        {
+          model_id: V1_VECTOR_MODEL_ID,
+          provider: V1_VECTOR_PROVIDER,
+          embedding_backend: V1_VECTOR_BACKEND,
+          dimension: V1_VECTOR_DIMENSION,
+          embedding_epoch: 'test-epoch',
+          cloud_embedding_eligible: 0,
+          created_at: TIMESTAMP,
+        },
+      ],
+      chunk_embeddings: [
+        {
+          chunk_pk: movedChunk.chunk_pk,
+          item_pk: movedChunk.item_pk,
+          content_hash: movedChunk.embedding_input_hash,
+          model_id: V1_VECTOR_MODEL_ID,
+          embedding: makeVector(1),
+          embedded_at: TIMESTAMP,
+        },
+      ],
+    });
+
+    // Old tombstoned copies in secure_local.sqlite left behind by v1 router
+    const movedOld = storeRows(movedSubj, '', 1, V1_TRUST[V1_DOMAINS.secureLocal]);
+    const secretOld = storeRows(secretSubj, '', 2, 'S'.concat('5'));
+    writeV1Store(`${storeStem(p.root, V1_DOMAINS.secureLocal)}.sqlite`, {
+      sync_runs: [...movedOld.sync_runs, ...secretOld.sync_runs],
+      items: [
+        { ...movedOld.items[0]!, tombstoned: 1 },
+        { ...secretOld.items[0]!, tombstoned: 1 },
+      ],
+    });
+
+    // Ledger confirms both items were routed to internal
+    writeV1Ledger(`${storeStem(p.root, V1_DOMAINS.secureLocal)}.tier-ledger.sqlite`, {
+      tier_items: [
+        {
+          ...ledgerRow(movedSubj),
+          metadata_tier: V1_TIERS.low,
+          content_tier: V1_TIERS.low,
+          stored_trust_domain: V1_DOMAINS.internal,
+          stored_trust_tier: V1_TRUST[V1_DOMAINS.internal],
+          routed: 1,
+        },
+        {
+          ...ledgerRow(secretSubj),
+          metadata_tier: V1_TIERS.low,
+          content_tier: V1_TIERS.low,
+          stored_trust_domain: V1_DOMAINS.internal,
+          stored_trust_tier: V1_TRUST[V1_DOMAINS.internal],
+          routed: 1,
+        },
+      ],
+      tier_copies: [
+        {
+          provider: 'local_files',
+          account_scope: 'acct-moved',
+          conversation_key: 'archive-conversation',
+          provider_item_id: 'moved-live-1',
+          corpus_id: 'internal-corpus',
+          trust_domain: V1_DOMAINS.internal,
+          layers: 'both',
+          copy_state: 'current',
+          generation: 2,
+          updated_at: TIMESTAMP,
+        },
+        {
+          provider: 'local_files',
+          account_scope: 'acct-moved',
+          conversation_key: 'archive-conversation',
+          provider_item_id: 'secret-tomb-2',
+          corpus_id: 'internal-corpus',
+          trust_domain: V1_DOMAINS.internal,
+          layers: 'both',
+          copy_state: 'current',
+          generation: 2,
+          updated_at: TIMESTAMP,
+        },
+      ],
+    });
+
+    const first = await migrateV1({ ...p, limits: DEFAULT_LIMITS });
+    expect(first.exitCode).toBe(0);
+    expect(first.codes).toEqual([]);
+
+    const store = await openStore(p.dataDir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createSecretScreen(),
+    });
+    try {
+      const accts = await store.listAccounts({ source: 'local-files' });
+      expect(accts).toHaveLength(1);
+      const [moved, secret] = await store.inspectImportedItems([
+        {
+          account_id: accts[0]!.id,
+          source: 'local-files',
+          part: 'files',
+          external_id: 'moved-live-1',
+        },
+        {
+          account_id: accts[0]!.id,
+          source: 'local-files',
+          part: 'files',
+          external_id: 'secret-tomb-2',
+        },
+      ]);
+      assert.ok(moved, 'moved-live-1 must exist in v2 store');
+      expect(moved.status).toBe('live');
+      expect(moved.tier).toBe(LEVEL_SECURE); // Wall 1 floor holds
+      expect(moved.holds.text).toBe(true);
+      expect(moved.holds.pieces).toBe(true);
+      expect(moved.holds.vector_count).toBe(1);
+
+      assert.ok(secret, 'secret-tomb-2 must exist in v2 store');
+      expect(secret.tier).toBe(LEVEL_SECRET); // Secret finality from older Secret copy still wins
+      expect(secret.holds.text).toBe(false);
+      expect(secret.holds.pieces).toBe(false);
+    } finally {
+      await store.close();
+    }
   }));

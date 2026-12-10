@@ -570,7 +570,7 @@ export function openV1TierSetSession(
         row.sync_run_id && s.hasSyncRuns
           ? (s.db.get<{ connector_id: string }>(CONN_SQL, row.sync_run_id)?.connector_id ?? null)
           : null;
-      const stale = row.tombstoned !== 1 && anyRouted && curDoms.size > 0 && !curDoms.has(s.domain);
+      const stale = anyRouted && curDoms.size > 0 && !curDoms.has(s.domain);
       const chunks = loadChunksForOneItem(s, row.item_pk);
       const em =
         multi && s.hasMediaTable
