@@ -28,7 +28,8 @@ export interface CreateConnectorLocalOptions {
   readonly accountId: string;
   readonly localSpec: SourceLocalSpec;
   readonly dataDir: string;
-  readonly store: Store;
+  readonly store?: Store;
+  readonly configJson?: string;
   readonly limits: Limits;
   readonly signal: AbortSignal;
   readonly helpers?: HelperTable;
@@ -181,12 +182,12 @@ export function createConnectorLocal(opts: CreateConnectorLocalOptions): Connect
       });
       if (!handoverCheck.ok) return handoverCheck.failure;
       await opts.beforeAction?.(opts.accountId, helper, action);
-      const acct = await opts.store.getAccount(opts.accountId);
+      const acct = opts.store ? await opts.store.getAccount(opts.accountId) : null;
       return runHelperAction({
         spec,
         actionName: action,
         rootReal: helperCheck.fullPath,
-        configJson: acct?.config_json ?? '{}',
+        configJson: acct?.config_json ?? opts.configJson ?? '{}',
         limits: opts.limits,
         signal: opts.signal,
         onDetachedStart: opts.onDetachedStart,

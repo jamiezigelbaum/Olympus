@@ -82,8 +82,7 @@ async function runOAuth(operation: Operation, spec: OAuth2Spec) {
         });
         return (await store.get(oauthAccessKey(accountId)))?.secret;
       case 'revoke':
-        await revokeOAuth2(spec, store, accountId, limits);
-        return 'revoked';
+        return await revokeOAuth2(spec, store, accountId, limits);
     }
   } catch {
     return 'error';
@@ -133,7 +132,11 @@ for (const operation of ['exchange', 'refresh', 'revoke'] as const) {
         tokenUrl: refused,
         revocationUrl: refused,
       });
-      expect({ requests, refused: outcome === 'error' || outcome === null }).toEqual({
+      const wasRefused =
+        operation === 'revoke'
+          ? outcome === 'not_confirmed'
+          : outcome === 'error' || outcome === null;
+      expect({ requests, refused: wasRefused }).toEqual({
         requests: [],
         refused: true,
       });
@@ -145,7 +148,11 @@ for (const operation of ['exchange', 'refresh', 'revoke'] as const) {
     expect(checkConnectorUrl(http, firstUrl).ok).toBe(true);
     await withScriptedRedirect(async (requests) => {
       const outcome = await runOAuth(operation, auth);
-      expect({ requests, refused: outcome === 'error' || outcome === null }).toEqual({
+      const wasRefused =
+        operation === 'revoke'
+          ? outcome === 'not_confirmed'
+          : outcome === 'error' || outcome === null;
+      expect({ requests, refused: wasRefused }).toEqual({
         requests: [{ url: firstUrl, redirect: 'manual' }],
         refused: true,
       });

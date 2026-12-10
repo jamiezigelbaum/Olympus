@@ -38,6 +38,7 @@ export interface CreateConnectorContextOptions {
   readonly limits: Limits;
   readonly signal: AbortSignal;
   readonly part?: SourcePartDescriptor;
+  readonly pending?: boolean;
   readonly nowMs?: () => number;
   readonly readScope?: ReadScope;
   readonly spendGuard?: SpendGuard;
@@ -73,6 +74,15 @@ export function unconfiguredLocal(): ConnectorLocal {
   return Object.freeze({ list: fail, read: fail, remove: fail, run: fail });
 }
 
+const refusePendingDoor = async (): Promise<never> => {
+  throw new Error('Pending account context cannot read or write store account state');
+};
+const PENDING_ACCOUNT_DOORS = Object.freeze({
+  getCursor: refusePendingDoor,
+  isKnownExternalId: refusePendingDoor,
+  emit: refusePendingDoor,
+});
+
 export function createConnectorContext(opts: CreateConnectorContextOptions): ConnectorContext {
   const nowMs = opts.nowMs ?? Date.now;
   const limits = Object.isFrozen(opts.limits) ? opts.limits : Object.freeze({ ...opts.limits });
@@ -86,7 +96,7 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
 
   const rawHttp = createConnectorHttpDetailed({
     accountId: opts.account.id,
-    auth: opts.descriptor.auth,
+    auth: opts.pending ? { kind: 'none' } : opts.descriptor.auth,
     httpSpec: opts.descriptor.http,
     credentialStore: opts.credentialStore,
     limits,
@@ -138,7 +148,8 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
           accountId: opts.account.id,
           localSpec: opts.descriptor.local,
           dataDir: opts.dataDir,
-          store: opts.store,
+          store: opts.pending ? undefined : opts.store,
+          configJson: opts.pending ? opts.account.config_json : undefined,
           limits,
           signal: opts.signal,
           helpers: opts.helpers,
@@ -151,6 +162,45 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
     opts.descriptor.auth.kind === 'custom_session'
       ? createCustomSessionStore(opts.credentialStore, opts.account.id)
       : undefined;
+  const accountDoors = opts.pending
+    ? PENDING_ACCOUNT_DOORS
+    : {
+        async getCursor() {
+          const fresh = await opts.store.getAccount(opts.account.id);
+          try {
+            const parsed = JSON.parse(fresh?.cursor_json ?? opts.account.cursor_json) as unknown;
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? (parsed as Record<string, unknown>)
+              : {};
+          } catch {
+            return {};
+          }
+        },
+        isKnownExternalId: async (externalId: string) =>
+          (await opts.store.getItem(scope, hashExternalItemId(opts.account.id, externalId))) !==
+          null,
+        async emit(batch: Parameters<ConnectorContext['emit']>[0]) {
+          const res = await commitNormalizedBatch(batch, {
+            store: opts.store,
+            limits,
+            accountId: opts.account.id,
+            source: opts.descriptor.sourceId,
+            defaultPart: opts.account.part,
+            mode: 'connector',
+            readScope: scope,
+            onEmit: opts.onEmit,
+            dataDir: opts.dataDir,
+            localSpec: opts.descriptor.local,
+          });
+          if (res.validationFailed) {
+            const first = res.errors?.[0];
+            throw new InvalidBatchError(
+              first ? `Invalid batch (${first.external_id}): ${first.message}` : 'Invalid batch',
+            );
+          }
+          return { accepted: res.accepted };
+        },
+      };
 
   const ctx: ConnectorContext = {
     accountId: opts.account.id,
@@ -160,40 +210,7 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
     limits,
     nowMs,
     http,
-    async getCursor() {
-      const fresh = await opts.store.getAccount(opts.account.id);
-      try {
-        const parsed = JSON.parse(fresh?.cursor_json ?? opts.account.cursor_json) as unknown;
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          ? (parsed as Record<string, unknown>)
-          : {};
-      } catch {
-        return {};
-      }
-    },
-    isKnownExternalId: async (externalId) =>
-      (await opts.store.getItem(scope, hashExternalItemId(opts.account.id, externalId))) !== null,
-    async emit(batch) {
-      const res = await commitNormalizedBatch(batch, {
-        store: opts.store,
-        limits,
-        accountId: opts.account.id,
-        source: opts.descriptor.sourceId,
-        defaultPart: opts.account.part,
-        mode: 'connector',
-        readScope: scope,
-        onEmit: opts.onEmit,
-        dataDir: opts.dataDir,
-        localSpec: opts.descriptor.local,
-      });
-      if (res.validationFailed) {
-        const first = res.errors?.[0];
-        throw new InvalidBatchError(
-          first ? `Invalid batch (${first.external_id}): ${first.message}` : 'Invalid batch',
-        );
-      }
-      return { accepted: res.accepted };
-    },
+    ...accountDoors,
     ...(sessionStore ? { sessionStore } : {}),
     ...(local ? { local } : {}),
   };

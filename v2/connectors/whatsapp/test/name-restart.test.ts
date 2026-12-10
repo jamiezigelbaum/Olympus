@@ -10,7 +10,8 @@ let bridge: string;
 beforeAll(async () => {
   workspace = await makeTempDir('l7-name-restart-binary-');
   bridge = await buildBridgeFixture(workspace.dir);
-});
+  // Audit rule 14: the time is the work itself, compiling the Go bridge fixture.
+}, 120_000);
 afterAll(async () => {
   await workspace?.cleanup();
 });

@@ -1,22 +1,17 @@
 package main
 
-// Pairing's history sync (#852). WhatsApp sends a newly linked device recent
-// history as history-sync notifications. Their blobs are deleted from the
-// server once downloaded, so a notification nobody handles is history lost.
-//
-// - The capture daemon turns each HistorySync event into spool lines for the
-//   chats the owner allowed, exactly like live messages.
-// - The pair-only run exits seconds after pairing, before the owner has chosen
-//   chats. It downloads nothing: it keeps each notification in the private
-//   state dir, and the capture daemon reads them at its next start, with the
-//   owner's chat choice in force.
-
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -28,75 +23,151 @@ import (
 )
 
 const (
-	historyPendingDir = "history-pending"
-	// A kept notification whose blob is still unreadable after this long is
-	// gone from WhatsApp's servers; stop retrying it.
-	historyPendingMaxAge = 7 * 24 * time.Hour
+	historyPendingDirName = ".history-pending"
+	historyPendingDir     = spoolDirName + "/" + historyPendingDirName
+	historyPendingMaxAge  = 7 * 24 * time.Hour
+	historyFrameMagic     = "OLYH\x01"
+	historyFrameHeaderLen = len(historyFrameMagic) + 8
 )
 
-// historyMessageParser is the one SDK call history capture needs, so tests can
-// stand in for the client.
+var (
+	historyInboxSeq        atomic.Uint64
+	errHistoryScopeUnknown = errors.New("history_scope_lookup_failed")
+	errHistoryFrameInvalid = errors.New("history_frame_invalid")
+)
+
 type historyMessageParser func(chat types.JID, msg *waHistorySync.HistorySyncMsg) (*events.Message, bool)
 
-func clientHistoryParser(client *whatsmeow.Client) historyMessageParser {
+func clientHistoryParser(client providerClient) historyMessageParser {
 	return func(chat types.JID, msg *waHistorySync.HistorySyncMsg) (*events.Message, bool) {
-		web := msg.GetMessage()
-		if web == nil {
-			return nil, false
+		if web := msg.GetMessage(); web != nil {
+			evt, err := client.ParseWebMessage(chat, web)
+			return evt, err == nil && evt != nil
 		}
-		evt, err := client.ParseWebMessage(chat, web)
-		return evt, err == nil && evt != nil
+		return nil, false
 	}
 }
-
-// captureHistorySync spools every message of an allowed chat in one history
-// blob and returns how many were spooled. Out-of-scope chats are skipped
-// before any parsing, by the same rule and community lookup live messages use.
 func captureHistorySync(data *waHistorySync.HistorySync, allowed map[string]struct{}, isCommunity communityLookup, parse historyMessageParser, record func(*events.Message) (spoolRecord, bool), spool func(spoolRecord)) int {
 	return captureHistorySyncNamed(data, allowed, isCommunity, nil, parse, record, spool)
 }
-
 func captureHistorySyncNamed(data *waHistorySync.HistorySync, allowed map[string]struct{}, isCommunity communityLookup, onGroupName func(types.JID, string), parse historyMessageParser, record func(*events.Message) (spoolRecord, bool), spool func(spoolRecord)) int {
 	spooled := 0
-	for _, conversation := range data.GetConversations() {
-		chat, err := types.ParseJID(conversation.GetID())
+	for _, conv := range data.GetConversations() {
+		chat, err := types.ParseJID(conv.GetID())
 		if err != nil || chat.IsEmpty() || !captureAllowed(chat, allowed, isCommunity) {
 			continue
 		}
-		if onGroupName != nil && chat.Server == types.GroupServer {
-			if name := strings.TrimSpace(conversation.GetName()); name != "" {
-				onGroupName(chat, name)
-			}
-		}
-		for _, msg := range conversation.GetMessages() {
-			evt, ok := parse(chat, msg)
-			if !ok {
-				continue
-			}
+		walkHistoryConv(chat, conv, onGroupName, parse, func(evt *events.Message) error {
 			if rec, ok := record(evt); ok {
 				spool(rec)
 				spooled++
 			}
-		}
+			return nil
+		})
 	}
 	return spooled
 }
-
-func spoolHistorySync(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, data *waHistorySync.HistorySync) {
-	var onGroupName func(types.JID, string)
-	if writer != nil {
-		if cache := groupNamesFor(ctx, client, writer.spoolDir); cache != nil {
-			onGroupName = cache.remember
+func walkHistoryConv(chat types.JID, conv *waHistorySync.Conversation, onGroupName func(types.JID, string), parse historyMessageParser, onEvt func(*events.Message) error) {
+	if onGroupName != nil && chat.Server == types.GroupServer {
+		if name := strings.TrimSpace(conv.GetName()); name != "" {
+			onGroupName(chat, name)
 		}
 	}
-	n := captureHistorySyncNamed(data, allowed, communityLookupFor(ctx, client), onGroupName, clientHistoryParser(client),
-		func(evt *events.Message) (spoolRecord, bool) { return recordFromMessage(ctx, client, audioStore, evt) },
-		writer.enqueueWait)
-	log.Printf("olympus-whatsapp-bridge: history sync (%s, chunk %d): %d messages from allowed chats", data.GetSyncType(), data.GetChunkOrder(), n)
+	convAlt := historyConversationAltJID(chat, conv)
+	for _, msg := range conv.GetMessages() {
+		if evt, ok := parse(chat, msg); ok {
+			applyHistoryConvAlt(evt, convAlt)
+			if onEvt(evt) != nil {
+				return
+			}
+		}
+	}
+}
+func applyHistoryConvAlt(evt *events.Message, convAlt types.JID) {
+	if convAlt.IsEmpty() {
+		return
+	}
+	if evt.Info.RecipientAlt.IsEmpty() && isCounterpartUserJID(evt.Info.Chat, convAlt) {
+		evt.Info.RecipientAlt = convAlt
+	}
+	if !evt.Info.IsFromMe && evt.Info.SenderAlt.IsEmpty() && isCounterpartUserJID(evt.Info.Sender, convAlt) {
+		evt.Info.SenderAlt = convAlt
+	}
 }
 
-// historySyncNotificationOf is the history-sync notification a message carries,
-// if any. Only the owner's own device sends them.
+func spoolHistorySync(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, data *waHistorySync.HistorySync) (int, error) {
+	isCommunity := communityLookupFor(ctx, client)
+	type approvedConv struct {
+		chat types.JID
+		conv *waHistorySync.Conversation
+	}
+	var approved []approvedConv
+	for _, conv := range data.GetConversations() {
+		chat, err := types.ParseJID(conv.GetID())
+		if err != nil || chat.IsEmpty() {
+			continue
+		}
+		switch decideCaptureScope(chat, allowed, isCommunity) {
+		case scopeUnknown:
+			return 0, errHistoryScopeUnknown
+		case scopeYes:
+			approved = append(approved, approvedConv{chat, conv})
+		}
+	}
+	var onGroupName func(types.JID, string)
+	if writer != nil {
+		if cache := groupNamesFor(ctx, client, helperDirOf(writer.spoolDir)); cache != nil {
+			onGroupName = cache.fill
+		}
+	}
+	lookups, parse := lookupsFromClient(ctx, client, historySyncLIDLookup(data)), clientHistoryParser(client)
+	var batch []spoolRecord
+	spooled := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		err := writer.writeBatch(batch)
+		batch = batch[:0]
+		return err
+	}
+	for _, item := range approved {
+		var loopErr error
+		walkHistoryConv(item.chat, item.conv, onGroupName, parse, func(evt *events.Message) error {
+			if ctx.Err() != nil {
+				loopErr = ctx.Err()
+				return loopErr
+			}
+			rec, ok, err := buildSpoolRecordStrict(ctx, lookups, audioStore, evt)
+			if err != nil {
+				loopErr = err
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			batch = append(batch, rec)
+			spooled++
+			if len(batch) >= spoolQueueSize {
+				loopErr = flush()
+				return loopErr
+			}
+			return nil
+		})
+		if loopErr != nil {
+			return spooled, loopErr
+		}
+		if ctx.Err() != nil {
+			return spooled, ctx.Err()
+		}
+	}
+	if err := flush(); err != nil {
+		return spooled, err
+	}
+	log.Printf("olympus-whatsapp-bridge: history sync (%s, chunk %d): %d messages from allowed chats", data.GetSyncType(), data.GetChunkOrder(), spooled)
+	return spooled, nil
+}
+
 func historySyncNotificationOf(evt *events.Message) *waE2E.HistorySyncNotification {
 	if evt == nil || !evt.Info.IsFromMe {
 		return nil
@@ -108,25 +179,34 @@ func historySyncNotificationOf(evt *events.Message) *waE2E.HistorySyncNotificati
 	return msg.GetProtocolMessage().GetHistorySyncNotification()
 }
 
-// keepHistorySyncNotification writes one notification to the private state
-// dir (0700, like the session store, which holds the same kind of keys).
-func keepHistorySyncNotification(stateDir, messageID string, notif *waE2E.HistorySyncNotification) error {
-	dir := filepath.Join(stateDir, historyPendingDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	data, err := proto.Marshal(notif)
+func encodeHistoryFrame(notif *waE2E.HistorySyncNotification) ([]byte, error) {
+	payload, err := proto.Marshal(notif)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	name := safeHistoryFileName(messageID)
-	tmp := filepath.Join(dir, "."+name+".tmp")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(dir, name))
+	frame := make([]byte, historyFrameHeaderLen+len(payload))
+	copy(frame, historyFrameMagic)
+	binary.BigEndian.PutUint32(frame[len(historyFrameMagic):len(historyFrameMagic)+4], uint32(len(payload)))
+	binary.BigEndian.PutUint32(frame[len(historyFrameMagic)+4:historyFrameHeaderLen], crc32.ChecksumIEEE(payload))
+	copy(frame[historyFrameHeaderLen:], payload)
+	return frame, nil
 }
-
+func decodeHistoryFrame(raw []byte) (*waE2E.HistorySyncNotification, error) {
+	if len(raw) < historyFrameHeaderLen || string(raw[:len(historyFrameMagic)]) != historyFrameMagic {
+		return nil, errHistoryFrameInvalid
+	}
+	wantLen := binary.BigEndian.Uint32(raw[len(historyFrameMagic) : len(historyFrameMagic)+4])
+	wantCRC := binary.BigEndian.Uint32(raw[len(historyFrameMagic)+4 : historyFrameHeaderLen])
+	payload := raw[historyFrameHeaderLen:]
+	if uint32(len(payload)) != wantLen || crc32.ChecksumIEEE(payload) != wantCRC {
+		return nil, errHistoryFrameInvalid
+	}
+	var notif waE2E.HistorySyncNotification
+	if err := proto.Unmarshal(payload, &notif); err != nil {
+		return nil, err
+	}
+	return &notif, nil
+}
 func safeHistoryFileName(messageID string) string {
 	var b strings.Builder
 	for _, r := range messageID {
@@ -139,81 +219,233 @@ func safeHistoryFileName(messageID string) string {
 	}
 	return b.String() + ".pb"
 }
-
-type keptHistoryNotification struct {
-	path  string
-	notif *waE2E.HistorySyncNotification
-	age   time.Duration
+func permanentHistoryBlobGone(err error) bool {
+	var httpErr whatsmeow.DownloadHTTPError
+	if errors.As(err, &httpErr) && httpErr.Response != nil &&
+		(httpErr.Response.StatusCode == 403 || httpErr.Response.StatusCode == 404 || httpErr.Response.StatusCode == 410) {
+		return true
+	}
+	return errors.Is(err, whatsmeow.ErrMediaNotAvailableOnPhone) || errors.Is(err, whatsmeow.ErrNoURLPresent)
 }
 
-func readKeptHistoryNotifications(stateDir string, now time.Time) []keptHistoryNotification {
-	dir := filepath.Join(stateDir, historyPendingDir)
-	entries, err := os.ReadDir(dir)
+func keepHistorySyncNotification(stateDir, messageID string, notif *waE2E.HistorySyncNotification) error {
+	return keepHistorySyncNotificationWith(stateDir, "", messageID, notif, nil)
+}
+func keepHistorySyncNotificationWith(stateDir, runLeaf, messageID string, notif *waE2E.HistorySyncNotification, onWrite func(string)) (retErr error) {
+	frame, err := encodeHistoryFrame(notif)
 	if err != nil {
-		return nil
+		return err
 	}
-	var kept []keptHistoryNotification
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pb") || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		data, err := os.ReadFile(path)
-		var notif waE2E.HistorySyncNotification
-		if err != nil || proto.Unmarshal(data, &notif) != nil {
-			_ = os.Remove(path)
-			continue
-		}
-		age := time.Duration(0)
-		if info, err := entry.Info(); err == nil {
-			age = now.Sub(info.ModTime())
-		}
-		kept = append(kept, keptHistoryNotification{path: path, notif: &notif, age: age})
+	useRunLeaf, leafRoot, releaseLeaf, err := openOrCreateRunLeaf(stateDir, runLeaf)
+	if err != nil {
+		return err
 	}
-	return kept
-}
-
-// drainKeptHistory reads what the pair-only run kept. A blob that downloads is
-// spooled and deleted from the server; one that fails is retried at the next
-// start until it is a week old.
-func drainKeptHistory(ctx context.Context, client *whatsmeow.Client, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, stateDir string) {
-	for _, kept := range readKeptHistoryNotifications(stateDir, time.Now()) {
-		data, err := client.DownloadHistorySync(ctx, kept.notif, false)
-		if err != nil {
-			log.Printf("olympus-whatsapp-bridge: kept history sync could not be read yet (%v)", err)
-			if kept.age > historyPendingMaxAge {
-				_ = os.Remove(kept.path)
+	defer func() {
+		if cerr := releaseLeaf(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
+	histStage, err := ensureSubdirInLeaf(leafRoot, "history")
+	if err != nil {
+		return err
+	}
+	defer closeReadOnly(histStage)
+	suffix, err := randomHex(8)
+	if err != nil {
+		return err
+	}
+	finalName := fmt.Sprintf("%020d-%06d-%s", time.Now().UTC().UnixNano(), historyInboxSeq.Add(1), safeHistoryFileName(messageID))
+	tmpName, renamed := suffix+".tmp", false
+	defer func() {
+		if !renamed {
+			if cerr := removeBridgeOwned(stateDir, removeFileInLeaf, spoolTmpRel, useRunLeaf, []string{"history", tmpName}); cerr != nil {
+				log.Printf("olympus-whatsapp-bridge: cleanup staged history %s: %v", tmpName, cerr)
 			}
-			continue
 		}
-		spoolHistorySync(ctx, client, audioStore, writer, allowed, data)
-		if kept.notif.InitialHistBootstrapInlinePayload == nil {
-			_ = client.DeleteMedia(ctx, whatsmeow.MediaHistory, kept.notif.GetDirectPath(), kept.notif.GetFileEncSHA256(), kept.notif.GetEncHandle())
-		}
-		_ = os.Remove(kept.path)
+	}()
+	if err := writePrivateFile(histStage, tmpName, frame); err != nil {
+		return err
 	}
+	if onWrite != nil {
+		onWrite("history_staging")
+	}
+	inboxRoot, err := ensureTaggedParent(stateDir, historyPendingRel...)
+	if err != nil {
+		return err
+	}
+	closeReadOnly(inboxRoot)
+	stateRoot, err := openHelperDirRoot(stateDir)
+	if err != nil {
+		return err
+	}
+	defer closeReadOnly(stateRoot)
+	srcRel := spoolDirName + "/" + spoolTmpDirName + "/" + useRunLeaf + "/history/" + tmpName
+	if err := renameToNewInRoot(stateRoot, srcRel, historyPendingDir+"/"+finalName); err != nil {
+		return err
+	}
+	renamed = true
+	return syncDir(filepath.Join(stateDir, spoolDirName, historyPendingDirName))
 }
 
-// enqueueWait spools a history line without dropping it: history arrives in
-// its own goroutine, never on the live event loop, so it may wait for room.
-func (w *spoolWriter) enqueueWait(rec spoolRecord) {
-	w.records <- rec
+func drainKeptHistory(ctx context.Context, client providerClient, audioStore *audioMediaStore, writer *spoolWriter, allowed map[string]struct{}, stateDir string) {
+	var status *captureStatus
+	if writer != nil {
+		status = writer.status
+	}
+	drainKeptHistoryLoop(ctx, stateDir, status,
+		func(ctx context.Context, notif *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error) {
+			return client.DownloadHistorySync(ctx, notif, false)
+		},
+		func(ctx context.Context, notif *waE2E.HistorySyncNotification) {
+			if len(notif.GetInitialHistBootstrapInlinePayload()) == 0 && notif.GetDirectPath() != "" {
+				if err := client.DeleteMedia(ctx, whatsmeow.MediaHistory, notif.GetDirectPath(), notif.GetFileEncSHA256(), notif.GetEncHandle()); err != nil {
+					log.Print("olympus-whatsapp-bridge: delete_provider_history_failed")
+					status.recordError()
+				}
+			}
+		},
+		func(decoded *waHistorySync.HistorySync) error {
+			_, err := spoolHistorySync(ctx, client, audioStore, writer, allowed, decoded)
+			return err
+		},
+	)
 }
 
-// keepHistoryForCapture makes a short-lived connection (pairing, listing
-// chats) keep history-sync notifications instead of downloading and deleting
-// their blobs, which would lose that history before capture runs.
-func keepHistoryForCapture(client *whatsmeow.Client, stateDir string) {
-	client.ManualHistorySyncDownload = true
-	client.AddEventHandler(func(raw any) {
-		evt, ok := raw.(*events.Message)
-		if !ok {
+func drainKeptHistoryWith(ctx context.Context, stateDir string, download func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error), deleteMedia func(context.Context, *waE2E.HistorySyncNotification), spool func(*waHistorySync.HistorySync)) {
+	drainKeptHistoryLoop(ctx, stateDir, nil, download, deleteMedia, func(decoded *waHistorySync.HistorySync) error {
+		if spool != nil {
+			spool(decoded)
+		}
+		return nil
+	})
+}
+
+func drainKeptHistoryLoop(ctx context.Context, stateDir string, status *captureStatus, download func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error), deleteMedia func(context.Context, *waE2E.HistorySyncNotification), deliver func(*waHistorySync.HistorySync) error) {
+	now := time.Now()
+	report := func(code string, err error) {
+		log.Printf("olympus-whatsapp-bridge: %s%s", code, safeErrDetail(err))
+		status.recordError()
+	}
+	for ctx.Err() == nil {
+		inboxRoot, err := openTaggedParent(stateDir, historyPendingRel...)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				report("history_inbox_open_failed", err)
+			}
 			return
 		}
-		if notif := historySyncNotificationOf(evt); notif != nil {
-			if err := keepHistorySyncNotification(stateDir, string(evt.Info.ID), notif); err != nil {
-				log.Printf("olympus-whatsapp-bridge: could not keep a history sync for capture (%v)", err)
+		var page []string
+		err = forEachRootDirName(inboxRoot, func(name string) error {
+			if !strings.HasPrefix(name, ".") && len(page) < dirScanPageSize {
+				page = append(page, name)
+			}
+			return nil
+		})
+		closeReadOnly(inboxRoot)
+		if err != nil {
+			report("history_inbox_scan_failed", err)
+			return
+		}
+		if len(page) == 0 {
+			return
+		}
+		sort.Strings(page)
+		progressed := false
+		for _, name := range page {
+			if ctx.Err() != nil {
+				return
+			}
+			ir, oerr := openTaggedParent(stateDir, historyPendingRel...)
+			if oerr != nil {
+				if !errors.Is(oerr, os.ErrNotExist) {
+					report("history_inbox_open_failed", oerr)
+				}
+				return
+			}
+			info, lerr := ir.Lstat(name)
+			if lerr != nil || !isRegular(info) {
+				closeReadOnly(ir)
+				if lerr == nil || errors.Is(lerr, os.ErrNotExist) {
+					continue
+				}
+				report("history_inbox_stat_failed", lerr)
+				return
+			}
+			raw, rerr := ir.ReadFile(name)
+			closeReadOnly(ir)
+			if rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					continue
+				}
+				report("history_inbox_read_failed", rerr)
+				return
+			}
+			notif, uerr := decodeHistoryFrame(raw)
+			if uerr != nil {
+				report("history_inbox_decode_failed", nil)
+				return
+			}
+			decoded, derr := download(ctx, notif)
+			if derr != nil {
+				report("history_download_failed", derr)
+				if permanentHistoryBlobGone(derr) || now.Sub(info.ModTime()) > historyPendingMaxAge {
+					if rmErr := removeBridgeOwned(stateDir, removeInboxFile, historyPendingRel, "", []string{name}); rmErr != nil {
+						log.Printf("olympus-whatsapp-bridge: history_inbox_remove_failed%s", safeErrDetail(rmErr))
+						return
+					}
+					status.recordExpiredHistory()
+					progressed = true
+					continue
+				}
+				return
+			}
+			if err := deliver(decoded); err != nil {
+				report("history_deliver_failed", err)
+				return
+			}
+			if rmErr := removeBridgeOwned(stateDir, removeInboxFile, historyPendingRel, "", []string{name}); rmErr != nil {
+				report("history_inbox_remove_failed", rmErr)
+				return
+			}
+			progressed = true
+			if deleteMedia != nil {
+				deleteMedia(ctx, notif)
 			}
 		}
+		if !progressed {
+			return
+		}
+	}
+}
+
+func keepHistoryForCapture(ctx context.Context, client providerClient, stateDir, runLeaf string, onWrite func(string), onKept func(), onErr func()) {
+	client.SetManualHistorySyncDownload(true)
+	client.SetDisableManualHistorySyncReceipt(true)
+	client.AddEventHandlerWithSuccessStatus(func(raw any) bool {
+		evt, ok := raw.(*events.Message)
+		if !ok {
+			return true
+		}
+		notif := historySyncNotificationOf(evt)
+		if notif == nil {
+			return true
+		}
+		if err := keepHistorySyncNotificationWith(stateDir, runLeaf, string(evt.Info.ID), notif, onWrite); err != nil {
+			log.Printf("olympus-whatsapp-bridge: history_inbox_write_failed%s", safeErrDetail(err))
+			if onErr != nil {
+				onErr()
+			}
+			return false
+		}
+		if err := client.SendProtocolMessageReceipt(ctx, evt.Info.ID, types.ReceiptTypeHistorySync); err != nil {
+			log.Print("olympus-whatsapp-bridge: history_receipt_failed")
+			if onErr != nil {
+				onErr()
+			}
+		}
+		if onKept != nil {
+			onKept()
+		}
+		return true
 	})
 }
