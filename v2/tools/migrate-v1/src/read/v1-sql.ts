@@ -1,9 +1,12 @@
 import {
+  closeSync,
   constants,
   copyFileSync,
   existsSync,
   lstatSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   statfsSync,
   statSync,
@@ -74,6 +77,8 @@ const STAGE_DB_FILES = Object.freeze([
   'db.sqlite-journal',
   'db.sqlite-shm',
 ]);
+const SQLITE_HEADER_BYTES = 20; // number-ok: SQLite header magic (16) + format versions (bytes 18..19)
+const SQLITE_WAL_VERSION = 2; // number-ok: SQLite WAL format write/read version byte
 
 const FORBIDDEN_BASENAMES = new Set([
   'secrets.enc',
@@ -470,6 +475,59 @@ function openRaw(target: string): V1ReadOnlyDb {
   return handle;
 }
 
+function isWalModeSqlite(filePath: string): boolean {
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(SQLITE_HEADER_BYTES);
+    const n = readSync(fd, buf, 0, SQLITE_HEADER_BYTES, 0);
+    if (n < SQLITE_HEADER_BYTES) return false;
+    return buf[18] === SQLITE_WAL_VERSION || buf[19] === SQLITE_WAL_VERSION;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function stageAndOpen(
+  real: string,
+  sidecars: readonly { readonly suffix: string; readonly path: string }[],
+  ctx: V1ReadContext,
+): V1ReadOnlyDb {
+  const totalBytes =
+    statSync(real).size + sidecars.reduce((sum, s) => sum + statSync(s.path).size, 0);
+  verifyWriteStage(ctx.places);
+  assertStageSpace(ctx.places.writeStageDir, totalBytes);
+  const stageLeaf = ctx.places.ownedDir.makeLeaf(STAGE_LEAF_PREFIX);
+  try {
+    const copyFlags = constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE;
+    const staged = assertV1PlaceAllowed(join(stageLeaf, 'db.sqlite'), 'write', ctx.places);
+    copyFileSync(real, staged, copyFlags);
+    for (const s of sidecars) {
+      const dest = assertV1PlaceAllowed(`${staged}${s.suffix}`, 'write', ctx.places);
+      copyFileSync(s.path, dest, copyFlags);
+    }
+    if (!ctx.stagedSeen.has(real)) {
+      ctx.stagedSeen.add(real);
+      ctx.stagedStores.push({ path: real, bytes: totalBytes });
+    }
+    const db = openRaw(staged);
+    return {
+      all: db.all,
+      get: db.get,
+      close: () => {
+        try {
+          db.close();
+        } finally {
+          verifyWriteStage(ctx.places);
+          ctx.places.ownedDir.removeLeafFiles(stageLeaf, STAGE_DB_FILES);
+        }
+      },
+    };
+  } catch (err) {
+    ctx.places.ownedDir.removeLeafFiles(stageLeaf, STAGE_DB_FILES);
+    throw err;
+  }
+}
+
 export function openV1ReadOnly(dbPath: string, ctx: V1ReadContext): V1ReadOnlyDb {
   const real = assertAllowedV1Path(dbPath, ctx);
   if (!existsSync(real)) throw new Error(`sqlite_missing:${real}`);
@@ -478,41 +536,21 @@ export function openV1ReadOnly(dbPath: string, ctx: V1ReadContext): V1ReadOnlyDb
     .map((suffix) => ({ suffix, path: assertAllowedV1Path(`${real}${suffix}`, ctx) }))
     .filter((s) => statSync(s.path).size > 0);
   if (sidecars.length > 0) {
-    const totalBytes =
-      statSync(real).size + sidecars.reduce((sum, s) => sum + statSync(s.path).size, 0);
-    verifyWriteStage(ctx.places);
-    assertStageSpace(ctx.places.writeStageDir, totalBytes);
-    const stageLeaf = ctx.places.ownedDir.makeLeaf(STAGE_LEAF_PREFIX);
-    try {
-      const staged = assertV1PlaceAllowed(join(stageLeaf, 'db.sqlite'), 'write', ctx.places);
-      copyFileSync(real, staged, constants.COPYFILE_EXCL);
-      for (const s of sidecars) {
-        const dest = assertV1PlaceAllowed(`${staged}${s.suffix}`, 'write', ctx.places);
-        copyFileSync(s.path, dest, constants.COPYFILE_EXCL);
-      }
-      if (!ctx.stagedSeen.has(real)) {
-        ctx.stagedSeen.add(real);
-        ctx.stagedStores.push({ path: real, bytes: totalBytes });
-      }
-      const db = openRaw(staged);
-      return {
-        all: db.all,
-        get: db.get,
-        close: () => {
-          try {
-            db.close();
-          } finally {
-            verifyWriteStage(ctx.places);
-            ctx.places.ownedDir.removeLeafFiles(stageLeaf, STAGE_DB_FILES);
-          }
-        },
-      };
-    } catch (err) {
-      ctx.places.ownedDir.removeLeafFiles(stageLeaf, STAGE_DB_FILES);
-      throw err;
-    }
+    return stageAndOpen(real, sidecars, ctx);
   }
-  return openRaw(`${pathToFileURL(real).href}?mode=ro&immutable=1`);
+  try {
+    return openRaw(`${pathToFileURL(real).href}?mode=ro&immutable=1`);
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code !== 'SQLITE_CANTOPEN') throw err;
+    // Linux bun:sqlite builds without SQLITE_OPEN_URI: rollback-mode DBs open
+    // directly with zero sidecar writes; WAL-mode DBs stage via CoW/copy into
+    // workDir so v1 directories are never mutated (even when read-only).
+    if (isWalModeSqlite(real)) {
+      return stageAndOpen(real, [], ctx);
+    }
+    return openRaw(real);
+  }
 }
 
 export function withV1Db<T>(dbPath: string, ctx: V1ReadContext, fn: (db: V1ReadOnlyDb) => T): T {
