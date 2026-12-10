@@ -31,7 +31,8 @@ import {
 import type { SqliteDatabase, SqlParam } from './driver.ts';
 import {
   buildItemFilterSql,
-  escapeLike,
+  conversationQueryPredicate,
+  folderMatchPredicate,
   hasItemLevelFilter,
   placeholders,
   pushInFilter,
@@ -240,9 +241,12 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
         baseC.push('c.id = ?');
         baseP.push(query.filter.conversation_id);
       }
-      if (query.filter?.conversation_query?.trim()) {
-        baseC.push("LOWER(c.title) LIKE ? ESCAPE '\\'");
-        baseP.push(`%${escapeLike(query.filter.conversation_query.trim().toLowerCase())}%`);
+      if (query.filter?.conversation_query !== undefined) {
+        const pred = conversationQueryPredicate(query.filter.conversation_query, 'c');
+        if (pred) {
+          baseC.push(pred.clause);
+          baseP.push(...pred.params);
+        }
       }
       const baseWhere = baseC.length > 0 ? `WHERE ${baseC.join(' AND ')}` : '';
       const cntRow = db
@@ -303,10 +307,9 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
         baseP.push(f.account_id);
       }
       if (f?.folder !== undefined) {
-        baseC.push(
-          "(fld.id = ? OR LOWER(fld.name) = LOWER(?) OR LOWER(COALESCE(fld.path, '')) = LOWER(?))",
-        );
-        baseP.push(f.folder, f.folder, f.folder);
+        const pred = folderMatchPredicate(f.folder, 'fld');
+        baseC.push(pred.clause);
+        baseP.push(...pred.params);
       }
       const pageC = [...baseC];
       const pageP: SqlParam[] = [...baseP];

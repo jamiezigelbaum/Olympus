@@ -22,6 +22,7 @@ import {
   LEVEL_PRIVATE,
   LEVEL_SECRET,
   assertMintedReadScope,
+  type AccountStatus,
   type AttachmentSummary,
   type DisambiguationCandidate,
   type ExtractStatus,
@@ -34,13 +35,14 @@ import {
 } from '../types.ts';
 import { walkKeysetPages, type SqliteDatabase, type SqlParam } from './driver.ts';
 import {
+  buildAccountReachFilterSql,
   buildItemFilterSql,
   buildSearchMatchParts,
   buildTrigramQuery,
   escapeLike,
   expandSearchNameKinds,
   placeholders,
-  pushInFilter,
+  type BuiltFilter,
 } from './filters.ts';
 import {
   MS_PER_SECOND,
@@ -53,6 +55,97 @@ import {
   sqlMaxLevelForScope,
 } from './helpers.ts';
 import { scanVectorsPaged } from './vectors.ts';
+
+/** The one list of account statuses treated as stale in coverage (L0 Amendment 60). */
+const STALE_ACCOUNT_STATUSES: readonly AccountStatus[] = [
+  'stale',
+  'auth_error',
+  'error',
+  'needs_owner',
+  'rate_limited',
+];
+const STALE_ACCOUNT_STATUS_SQL = `a.status IN (${placeholders(STALE_ACCOUNT_STATUSES.length)})`;
+
+function readCoverageStats(
+  db: SqliteDatabase,
+  limits: Limits,
+  itemSel: BuiltFilter,
+  accountSel: BuiltFilter | 'selected_items',
+): StoreCoverageStats {
+  const w = ["i.status = 'live'", 'i.tier != ?', ...itemSel.clauses].join(' AND ');
+  const p: SqlParam[] = [LEVEL_SECRET, ...itemSel.params];
+  const srcStmt = db.prepare(
+    `SELECT DISTINCT i.source FROM items i
+     WHERE ${w} AND (? = 1 OR i.source > ?)
+     ORDER BY i.source ASC LIMIT ?`,
+    'read_cov_src',
+  );
+  const searchedSources: string[] = [];
+  walkKeysetPages<{ source: string }, readonly [number, string]>(
+    srcStmt,
+    limits.STORE_PAGE_ROWS,
+    [1, ''],
+    (last) => [0, last.source],
+    ([first, src], lim) => [...p, first, src, lim],
+    (rows) => {
+      for (const r of rows) searchedSources.push(r.source);
+    },
+  );
+  const cnt = db
+    .prepare(
+      `SELECT SUM(i.extract_status = 'pending') AS pe,
+         SUM(i.extract_status = 'ready' AND i.screened_hash = i.body_hash AND i.tier_source = 'pending') AS pj,
+         SUM(i.extract_status = 'failed') AS un,
+         SUM(i.extract_partial = 1) AS pt
+       FROM items i WHERE ${w}`,
+      'read_cov_cnt',
+    )
+    .get<{ pe: number | null; pj: number | null; un: number | null; pt: number | null }>(...p);
+  const parked = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM work_failures wf JOIN items i ON i.id = wf.item_id WHERE wf.parked = 1 AND ${w}`,
+      'read_cov_park',
+    )
+    .get<{ cnt: number }>(...p);
+  const ac: string[] = [STALE_ACCOUNT_STATUS_SQL];
+  const ap: SqlParam[] = [...STALE_ACCOUNT_STATUSES];
+  if (accountSel === 'selected_items') {
+    ac.push(`EXISTS (SELECT 1 FROM items i WHERE i.account_id = a.id AND ${w})`);
+    ap.push(...p);
+  } else {
+    ac.push(...accountSel.clauses);
+    ap.push(...accountSel.params);
+  }
+  const staleStmt = db.prepare(
+    `SELECT a.id AS account_id, a.source, a.display_name, a.status, a.last_success_at
+     FROM accounts a
+     WHERE ${ac.join(' AND ')}
+       AND (? = 1 OR a.source > ? OR (a.source = ? AND a.display_name > ?)
+         OR (a.source = ? AND a.display_name = ? AND a.id > ?))
+     ORDER BY a.source ASC, a.display_name ASC, a.id ASC LIMIT ?`,
+    'read_cov_stale',
+  );
+  const stale: StaleAccountRef[] = [];
+  walkKeysetPages<StaleAccountRef, readonly [number, string, string, string]>(
+    staleStmt,
+    limits.STORE_PAGE_ROWS,
+    [1, '', '', ''],
+    (last) => [0, last.source, last.display_name, last.account_id],
+    ([first, src, name, id], lim) => [...ap, first, src, src, name, src, name, id, lim],
+    (rows) => {
+      stale.push(...rows);
+    },
+  );
+  return {
+    searched_sources: searchedSources,
+    pending_extract_count: Number(cnt?.pe ?? 0),
+    pending_judge_count: Number(cnt?.pj ?? 0),
+    parked_failure_count: Number(parked?.cnt ?? 0),
+    unreadable_count: Number(cnt?.un ?? 0),
+    partial_extract_count: Number(cnt?.pt ?? 0),
+    stale_accounts: stale,
+  };
+}
 
 interface FacetRow {
   readonly key: string;
@@ -631,80 +724,26 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
 
     async getCoverageStats(scope: ReadScope, filter?: ItemFilter): Promise<StoreCoverageStats> {
       assertMintedReadScope(scope);
-      const b = buildItemFilterSql(filter, 'i');
-      const w = ["i.status = 'live'", 'i.tier != ?', ...b.clauses].join(' AND ');
-      const p: SqlParam[] = [LEVEL_SECRET, ...b.params];
-      const srcStmt = db.prepare(
-        `SELECT DISTINCT i.source FROM items i
-         WHERE ${w} AND (? = 1 OR i.source > ?)
-         ORDER BY i.source ASC LIMIT ?`,
-        'read_cov_src',
+      return readCoverageStats(
+        db,
+        limits,
+        buildItemFilterSql(filter, 'i'),
+        buildAccountReachFilterSql(filter, 'a'),
       );
-      const searchedSources: string[] = [];
-      walkKeysetPages<{ source: string }, readonly [number, string]>(
-        srcStmt,
-        limits.STORE_PAGE_ROWS,
-        [1, ''],
-        (last) => [0, last.source],
-        ([first, src], lim) => [...p, first, src, lim],
-        (rows) => {
-          for (const r of rows) searchedSources.push(r.source);
-        },
-      );
-      const cnt = db
-        .prepare(
-          `SELECT SUM(i.extract_status = 'pending') AS pe,
-             SUM(i.extract_status = 'ready' AND i.screened_hash = i.body_hash AND i.tier_source = 'pending') AS pj,
-             SUM(i.extract_status = 'failed') AS un,
-             SUM(i.extract_partial = 1) AS pt
-           FROM items i WHERE ${w}`,
-          'read_cov_cnt',
-        )
-        .get<{ pe: number | null; pj: number | null; un: number | null; pt: number | null }>(...p);
-      const parked = db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM work_failures wf JOIN items i ON i.id = wf.item_id WHERE wf.parked = 1 AND ${w}`,
-          'read_cov_park',
-        )
-        .get<{ cnt: number }>(...p);
-      const ac: string[] = [
-        "status IN ('stale','auth_error','error','needs_owner','rate_limited')",
-      ];
-      const ap: SqlParam[] = [];
-      pushInFilter(ac, ap, 'source', filter?.source);
-      if (filter?.account_id !== undefined) {
-        ac.push('id = ?');
-        ap.push(filter.account_id);
-      }
-      const staleStmt = db.prepare(
-        `SELECT id AS account_id, source, display_name, status, last_success_at
-         FROM accounts
-         WHERE ${ac.join(' AND ')}
-           AND (? = 1 OR source > ? OR (source = ? AND display_name > ?)
-             OR (source = ? AND display_name = ? AND id > ?))
-         ORDER BY source ASC, display_name ASC, id ASC LIMIT ?`,
-        'read_cov_stale',
-      );
-      const stale: StaleAccountRef[] = [];
-      walkKeysetPages<StaleAccountRef, readonly [number, string, string, string]>(
-        staleStmt,
-        limits.STORE_PAGE_ROWS,
-        [1, '', '', ''],
-        (last) => [0, last.source, last.display_name, last.account_id],
-        ([first, src, name, id], lim) => [...ap, first, src, src, name, src, name, id, lim],
-        (rows) => {
-          stale.push(...rows);
-        },
-      );
-      return {
-        searched_sources: searchedSources,
-        pending_extract_count: Number(cnt?.pe ?? 0),
-        pending_judge_count: Number(cnt?.pj ?? 0),
-        parked_failure_count: Number(parked?.cnt ?? 0),
-        unreadable_count: Number(cnt?.un ?? 0),
-        partial_extract_count: Number(cnt?.pt ?? 0),
-        stale_accounts: stale,
-      };
+    },
+
+    async getCoverageStatsForItems(
+      scope: ReadScope,
+      itemIds: readonly string[],
+    ): Promise<StoreCoverageStats> {
+      assertMintedReadScope(scope);
+      assertWithinLimit(itemIds.length, 'LIST_MAX_LIMIT', limits, true);
+      const uniq = [...new Set(itemIds)];
+      const itemSel: BuiltFilter =
+        uniq.length === 0
+          ? { clauses: ['1 = 0'], params: [] }
+          : { clauses: [`i.id IN (${placeholders(uniq.length)})`], params: uniq };
+      return readCoverageStats(db, limits, itemSel, 'selected_items');
     },
   };
 }
