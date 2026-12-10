@@ -527,6 +527,25 @@ const SCOPED_METHOD_SPECS: Record<ScopedStoreMethodName, ScopedMethodSpec> = {
     },
     callWithForged: (store, forged) => store.getCoverageStats(forged),
   },
+
+  getCoverageStatsForItems: {
+    async verify({ store, fx, priv, sec, scopeS, scopeEmpty, scopeFull, raised }) {
+      const [rPriv, rSec, rS, rEmpty] = await Promise.all([
+        store.getCoverageStatsForItems(priv, fx.allItemIds),
+        store.getCoverageStatsForItems(sec, fx.allItemIds),
+        store.getCoverageStatsForItems(scopeS, fx.allItemIds),
+        store.getCoverageStatsForItems(scopeEmpty, fx.allItemIds),
+      ]);
+      expectByteIdentical(rEmpty, rPriv);
+      expectByteIdentical(rS, rPriv);
+      expectByteIdentical(rS, rSec);
+      if (!raised) {
+        expectByteIdentical(await store.getCoverageStatsForItems(scopeFull, fx.allItemIds), rSec);
+      }
+    },
+    callWithForged: (store, forged, fx) =>
+      store.getCoverageStatsForItems(forged, [fx.standaloneSecInSId]),
+  },
 };
 
 export function registerStoreScopeUnitsConformance(helpers: StoreCoreHelpers): void {

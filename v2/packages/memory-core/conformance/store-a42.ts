@@ -231,7 +231,7 @@ export function registerStoreA42Conformance({
         };
         const beforeCalls = screenCalls();
         const expected = secretReceipt(itemId, tierSource);
-        const importSettled = () =>
+        const importWrite = () =>
           store.importSettledItem({
             ...changed,
             settled_tier: LEVEL_PRIVATE,
@@ -263,7 +263,7 @@ export function registerStoreA42Conformance({
               extract_status: 'failed',
               extract_error: 'failed',
             }),
-          importSettled,
+          importWrite,
           () =>
             store.upsertItem({
               ...changed,
@@ -273,8 +273,9 @@ export function registerStoreA42Conformance({
           () => store.upsertItem({ ...changed, status: 'live' }),
         ];
         for (const write of itemWrites) {
-          const receipt = write === importSettled ? { ...expected, kept_by_rule: null } : expected;
-          expect(await expectNoWrite(fixture, itemId, write)).toEqual(receipt);
+          // Amendment 58: the import's receipt also says it wrote no rule (lead 23:39Z, rule 13b).
+          const want = write === importWrite ? { ...expected, kept_by_rule: null } : expected;
+          expect(await expectNoWrite(fixture, itemId, write)).toEqual(want);
         }
 
         const derivedWrites = [

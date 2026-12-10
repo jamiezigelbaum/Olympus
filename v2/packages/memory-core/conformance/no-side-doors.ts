@@ -39,6 +39,7 @@ const STORE_METHOD_MAP: Record<keyof Store, true> = {
   getReplyEdges: true,
   getItemAttachments: true,
   getCoverageStats: true,
+  getCoverageStatsForItems: true,
   // Accounts, conversations, folders, people
   upsertAccount: true,
   getAccount: true,
@@ -97,6 +98,7 @@ const QUEUE_METHOD_MAP: Record<keyof Queue, true> = {
   requestFreshness: true,
   status: true,
   withConnector: true,
+  withPendingConnector: true,
 };
 
 export const STORE_CONTRACT_METHODS: readonly string[] = Object.freeze(

@@ -24,6 +24,8 @@ import {
 } from './types.ts';
 
 const IMPORT_SETTLED_METHODS = new Set(['importSettledItem', 'inspectImportedItems']);
+// Amendment 57: a context for an account with no row yet is for a first sign-in only.
+const PENDING_CONNECTOR_METHODS = new Set(['withPendingConnector']);
 const OWNER_RULE_WRITE_METHODS = new Set([
   'upsertOwnerRule',
   'deleteOwnerRule',
@@ -39,6 +41,7 @@ export interface Rule3FileContext {
   readonly isChecker: boolean;
   readonly allowElevatedScope: boolean;
   readonly allowImportSettled: boolean;
+  readonly allowPendingConnector: boolean;
   readonly allowOwnerRuleWrite: boolean;
   readonly elevatedAliases: ReadonlySet<string>;
 }
@@ -78,6 +81,11 @@ export function prepareRule3File(params: {
 
   const allowElevatedScope = inGate || inTypesDef || isTestFile;
   const allowImportSettled = inMigrator || inStore || inContracts || isTestFile;
+  const allowPendingConnector =
+    rel.startsWith('packages/olympus/src/sources/') ||
+    rel.startsWith('packages/memory-core/src/queue/') ||
+    inContracts ||
+    isTestFile;
   const allowOwnerRuleWrite = inGate || inMigrator || inStore || inContracts || isTestFile;
   const allowStoreFactoryImport =
     rel === COMPOSITION_ROOT ||
@@ -159,6 +167,7 @@ export function prepareRule3File(params: {
     isChecker,
     allowElevatedScope,
     allowImportSettled,
+    allowPendingConnector,
     allowOwnerRuleWrite,
     elevatedAliases,
   };
@@ -214,6 +223,19 @@ export function checkRule3AstNode(
     matchedMethodReference(node, IMPORT_SETTLED_METHODS)
   ) {
     add(3, rel, line, 'references a mover-only store method outside tools/migrate-v1/**');
+  }
+
+  if (
+    !ctx.allowPendingConnector &&
+    !ctx.isChecker &&
+    matchedMethodReference(node, PENDING_CONNECTOR_METHODS)
+  ) {
+    add(
+      3,
+      rel,
+      line,
+      'references withPendingConnector outside olympus/src/sources/** and memory-core/src/queue/**',
+    );
   }
 
   if (!ctx.allowOwnerRuleWrite && !ctx.isChecker) {
